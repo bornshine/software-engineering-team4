@@ -1,0 +1,76 @@
+# 第一层：讨论层（Deliberation Plane v2.1）热插拔运行配置
+# 所有角色均可在 mock / api / cli 间零代码热切换。
+
+state_root: ".deliberation/"
+handoff_root: "handoff/"
+memory_root: ".deliberation/memory/"
+angle_deck_path: "data/angle_cards.yaml"
+
+runtime_adapters:
+  lead_designer:
+    adapter: cli                        # mock | api | cli
+    runtime: claude-cli
+    model: "strong-creative"
+    api_key_env: "ANTHROPIC_API_KEY"
+    context_policy: reset_per_step
+
+  card_draw_pool:
+    - { adapter: api, provider: "anthropic", model: "creative-a", api_key_env: "ANTHROPIC_API_KEY" }
+    - { adapter: api, provider: "openai",    model: "creative-b", api_key_env: "OPENAI_API_KEY" }
+    - { adapter: api, provider: "google",    model: "creative-c", api_key_env: "GEMINI_API_KEY" }
+
+  feasibility_and_fusion_judge:
+    adapter: cli
+    runtime: codex-cli
+    model: "strong-engineering"
+    api_key_env: "OPENAI_API_KEY"
+    context_policy: reset_per_step
+
+  roundtable_reviewers:
+    commercial_player: { adapter: api, model: "heterogeneous-reasoning", api_key_env: "OPENAI_API_KEY", context_policy: fresh_per_phase }
+    narrative:         { adapter: api, model: "strong-writing",          api_key_env: "ANTHROPIC_API_KEY", context_policy: fresh_per_phase }
+    tech:              { adapter: cli, runtime: codex-cli, model: "strong-engineering", api_key_env: "OPENAI_API_KEY", context_policy: fresh_per_phase }
+    art:               { adapter: api, model: "strong-visual-spec",      api_key_env: "GEMINI_API_KEY", context_policy: fresh_per_phase }
+
+  conflict_triage:
+    adapter: api
+    model: "fast-reasoning"
+    api_key_env: "OPENAI_API_KEY"
+    context_policy: fresh
+
+  tree_fill_specialists:
+    system:    { adapter: cli, runtime: codex-cli, model: "strong-spec-analyst", api_key_env: "OPENAI_API_KEY", context_policy: fresh_per_node }
+    narrative: { adapter: api, model: "strong-writing",     api_key_env: "ANTHROPIC_API_KEY", context_policy: fresh_per_node }
+    art:       { adapter: api, model: "strong-visual-spec", api_key_env: "GEMINI_API_KEY", context_policy: fresh_per_node }
+    audio:     { adapter: api, model: "strong-audio-spec",  api_key_env: "OPENAI_API_KEY", context_policy: fresh_per_node }
+
+  post_write_auditor:
+    adapter: api
+    model: "heterogeneous-reasoning"
+    api_key_env: "OPENAI_API_KEY"
+    context_policy: fresh
+
+policy:
+  max_skeleton_revisions: 2             # Step 2E 硬上限：最多修至 v2，仍踩红线升级人类裁决
+  max_pile_b_rounds: 2                  # Step 2D 堆 B 出口①最多 2 轮折中
+  max_step4_patch_rounds: 2             # Step 4 定向补丁最多 2 轮自动修补，超限熔断交 Step 5A
+  max_first_5min_concepts: 3            # Step 4A 首 5 分钟新概念硬上限
+  max_anchor_systems: 2                 # ANCHOR 高光系统硬上限
+
+safety:
+  env_allowlist:
+    codex-cli: ["OPENAI_API_KEY"]
+    claude-cli: ["ANTHROPIC_API_KEY"]
+    gemini-cli: ["GEMINI_API_KEY"]
+  api_backoff:
+    max_retries: 3
+    base_sec: 2.0
+
+tools:
+  style_reference_image:
+    enabled: false                      # 可按需开启；开启后仅用于美术全局锁参考图
+    provider: "pluggable-image-api"
+    max_images: 2
+
+test_mode:
+  all_adapters_mock: false              # 离线演示 / CI / --mock 启动时置为 true

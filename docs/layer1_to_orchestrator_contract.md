@@ -2,16 +2,17 @@
 
 > [!IMPORTANT]
 > **给第二层编排器开发者的 TL;DR**：
-> 第一层（讨论层）的最终输出接口已彻底固定并锁定（契约版本维持 **`layer1-handoff/v1.2`**，即使第一层内部架构升级至 **v2.0 单树 + 版本改稿收敛制**，本交接契约仍保持 **100% 向后兼容、旧解析器零破坏**）：
+> 第一层（讨论层）的最终输出接口已彻底固定并锁定（契约版本维持 **`layer1-handoff/v1.2`**，即使第一层内部架构升级至 **v2.1 单树 + 版本改稿收敛完善版**，本交接契约仍保持 **100% 向后兼容、旧解析器与严格 `extra="forbid"` 模型零破坏**）：
 > **`1 份 manifest.json` + `1 份 MASTER_GDD.md（附机器可读 gdd_index.yaml）` + `4 张工种纯需求表（叙事 / 美术 / 音频 / 程序系统）` + `外部长期记忆与不可变 ADR`**。
 >
-> 编排器**只需消费这份冻结交接包**，与讨论层内部的多支柱抽卡、五方常驻版本改稿收敛、唯一双主干树单遍填充、写后硬规则审计、底层模型厂商和原生 CLI **100% 物理彻底解耦**。
+> 编排器**只需消费这份冻结交接包**，与讨论层内部的纯角度抽卡、五方常驻版本改稿收敛、唯一双主干树单遍填充、写后硬规则审计、底层模型厂商和原生 CLI **100% 物理彻底解耦**。
+> *注：第一层内部树源码快照持久化在私有目录 `.deliberation/<project_id>/<spec_version>/`，不混入本交接包，专供 Delta RFC 精确重入。*
 
 ---
 
 ## 一、冻结交接包标准目录结构
 
-讨论层完成 Stage 3 确定性对表终审并获得人类导演签字后，会在交接目录原子写入不可变版本快照：
+讨论层完成 Step 4 写后硬规则审计与体验体检并获得 Step 5 人类导演签字后，会在交接目录原子写入不可变版本快照：
 
 ```text
 handoff/<project_id>/<spec_version>/
@@ -58,9 +59,14 @@ handoff/<project_id>/<spec_version>/
 | `lead_pillars` | `string[]` | ✅ | 1~2 个领衔支柱，数组顺序即优先级权重 |
 | `derived_pillars` | `string[]` | ✅ | 顺流衍生支柱补集 |
 | `approval_signature` | `object` | ✅ | 人类导演签字记录（`approved_by`, `approved_at`, `status`） |
-| `interceptors_passed` | `object` | ✅ | Stage 3 三道 $0 脚本拦截器与 `Feasibility Critic` 终审通过证明 |
-| `files` | `object[]` | ✅ | 包内受管文件清单，含相对路径、`role`、`sha256` 与 `item_count` |
+| `interceptors_passed` | `object` | ✅ | Step 4 确定性硬规则拦截器与体验/保真审计通过证明（注：`feasibility_cold_reader_audit` 字段名保留向后兼容，v2.x 对应 Step 4B 异构体验与保真终审） |
+| `files` | `object[]` | ✅ | 包内全部受管文件清单，含相对路径、`role`、`sha256` 与 `item_count`（**必须包含全部 `memory/adr/*.yaml` 与 `references/*` 辅助文件**，支持编排器严格哈希校验） |
 | `diff_summary_ref` | `string \| null` | ✅ | 首版为 `null`；Delta RFC 升版时指向 `"diff_summary.yaml"` |
+
+> [!NOTE]
+> **`canonical_sha256` 确定性计算规范（与第二层 `handoff_loader.py` 严格对齐）**：
+> 1. 文本文件（`.md / .yaml / .yml / .json / .txt`）先剔除 UTF-8 BOM（若有），并将换行统一归一化为 LF（`\n`）后按 UTF-8 字节流计算单文件 `sha256`；二进制文件（如 `.png`）直接按原始字节流计算 `sha256`。
+> 2. 将 `manifest.files` 中所有条目按相对路径（统一使用 `/` 分隔）格式化为 `"{path}:{sha256}"` 并做字典序排序，以 `"\n"` 拼接（无末尾多余换行）后求 UTF-8 SHA-256，即得 `canonical_sha256`。
 
 ```json
 {
@@ -129,7 +135,19 @@ handoff/<project_id>/<spec_version>/
       "path": "memory/canon_registry.yaml",
       "role": "canon_registry",
       "sha256": "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
-      "item_count": 3
+      "item_count": 4
+    },
+    {
+      "path": "memory/adr/ADR-001.yaml",
+      "role": "adr",
+      "sha256": "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      "item_count": 1
+    },
+    {
+      "path": "references/style_ref_01.png",
+      "role": "reference_image",
+      "sha256": "d4735e3a265e16eee03f59718b9b5d03019c07d8b6c51f90da3a666eec13ab35",
+      "item_count": 1
     }
   ],
   "diff_summary_ref": null
@@ -183,10 +201,11 @@ modules:
 ### 3. `requirements/system_requirements.yaml`（程序系统纯需求表 · 权威状态/事件源）
 
 > [!CAUTION]
-> **编排器建图核心锚点**：`system_requirements.yaml` 是全交接包中 **`state_id`（前缀 `ST_`）与 `event_id`（前缀 `EVT_`）的唯一权威声明源**。同时保证 **100% 纯 What、零引擎/框架/类名绑定**（已通过 Stage 3 实现词黑名单扫描）。
+> **编排器建图核心锚点**：`system_requirements.yaml` 是全交接包中 **`state_id`（前缀 `ST_`）与 `event_id`（前缀 `EVT_`）的唯一权威声明源**。同时保证 **100% 纯 What、零引擎/框架/类名绑定**（已通过 Step 4A 实现词黑名单与 Step 4B 抽象层复核）。
 
 * **上栏 `global_constraints`**：跨全生命周期不变的非功能硬指标（帧率/响应延迟/存档确定性/分辨率适配/平台边界）；
-* **下栏 `stage_deliverables`**：本阶段具体系统功能需求卡（含 `linked_gdd_ref`、输入、业务规则、异常边界、`exposed_state_ids`、`emitted_event_ids` 与客观 `acceptance_criteria`）。
+* **下栏 `stage_deliverables`**：本阶段具体系统功能需求卡（含 `linked_gdd_ref`、可选 `size_hint`（`S | M | L`）、输入、业务规则、异常边界、`exposed_state_ids`、`emitted_event_ids` 与客观 `acceptance_criteria`）。
+* **向后兼容机读前缀约定（不破坏 `v1.2` `List[str]` 与 `extra="forbid"`）**：推荐在 `inputs` 每项开头附加 `[IN_<UPPER_SNAKE>]`、在 `acceptance_criteria` 每项开头附加 `[<REQ_ID>-AC<n>]`，既保持老解析器 100% 兼容，又便于编排器精确提取稳定动作 ID 与跨版本验收编号。
 
 ```yaml
 schema_version: "system_requirements/v1.1"
@@ -225,9 +244,10 @@ stage_deliverables:
     title: "子母河因果印记状态机"
     linked_gdd_ref: "GDD-M01"
     priority: "P0"
+    size_hint: "M"                       # 可选规模提示: S | M | L（供编排器工期估算与大卡预警）
     inputs:
-      - "玩家在朝议中选择「隐瞒/伪装」对话选项"
-      - "玩家在宵禁阶段使用「落胎泉试样」道具"
+      - "[IN_CHOOSE_CONCEAL] 玩家在朝议中选择「隐瞒/伪装」对话选项"
+      - "[IN_USE_SPRING_SAMPLE] 玩家在宵禁阶段使用「落胎泉试样」道具"
     business_rules:
       - "印记状态 ST_WATER_CURSE_STAGE 仅取离散整数 0（未染）、1（微澜）、2（显相）、3（满溢）。"
       - "触发 EVT_DRINK_RIVER_WATER 后，ST_WATER_CURSE_STAGE 从 0 立即升至 1。"
@@ -247,17 +267,18 @@ stage_deliverables:
       - id: "EVT_BREAK_CURSE"
         meaning: "成功以真品落胎泉破除因果印记"
     acceptance_criteria:
-      - "给定初始态 0，连续输入误饮 + 2次隐瞒后 ST_WATER_CURSE_STAGE 精确等于 3。"
-      - "同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，最终状态为 0 且不进入暴露结局。"
+      - "[SYS-001-AC1] 给定初始态 0，连续输入误饮 + 2次隐瞒后 ST_WATER_CURSE_STAGE 精确等于 3。"
+      - "[SYS-001-AC2] 同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，最终状态为 0 且不进入暴露结局。"
 
   - req_id: "SYS-002"
     tree_path: "SYSTEMS/SYS-002"
     title: "七日朝议质询与疑心值结算系统"
     linked_gdd_ref: "GDD-M02"
     priority: "P0"
+    size_hint: "M"
     inputs:
-      - "玩家向案台呈递证物卡并盖下朱砂印确认"
-      - "昼夜阶段切换指令（第 1 日至第 7 日）"
+      - "[IN_SUBMIT_EVIDENCE] 玩家向案台呈递证物卡并盖下朱砂印确认"
+      - "[IN_ADVANCE_PHASE] 昼夜阶段切换指令（第 1 日至第 7 日）"
     business_rules:
       - "朝堂疑心值 ST_COURT_SUSPICION 范围锁定为整数 0..100，初始值为 20。"
       - "呈递与当前质询矛盾的伪证导致 ST_COURT_SUSPICION 增加 25；呈递指向太师破绽的实证减少 15。"
@@ -273,8 +294,8 @@ stage_deliverables:
       - id: "EVT_DEBATE_EXPOSED"
         meaning: "身份暴露或疑心值满溢触发的朝堂危机事件"
     acceptance_criteria:
-      - "呈递实证使疑心值低于 0 时精确钳位为 0；达到或超过 100 时当帧触发 EVT_DEBATE_EXPOSED。"
-      - "存读档还原任意一日质询现场时，ST_COURT_SUSPICION 与已呈递证物集合 100% 一致。"
+      - "[SYS-002-AC1] 呈递实证使疑心值低于 0 时精确钳位为 0；达到或超过 100 时当帧触发 EVT_DEBATE_EXPOSED。"
+      - "[SYS-002-AC2] 存读档还原任意一日质询现场时，ST_COURT_SUSPICION 与已呈递证物集合 100% 一致。"
 ```
 
 ---
@@ -311,6 +332,7 @@ stage_deliverables:
     title: "初饮子母河水与三阶段异变心理独白组"
     linked_gdd_ref: "GDD-M01"
     priority: "P0"
+    size_hint: "S"
     linked_state_ids: ["ST_WATER_CURSE_STAGE"]
     trigger_event_ids: ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"]
     canon_refs: ["CANON-LOC-01", "CANON-RULE-01"]
@@ -324,6 +346,7 @@ stage_deliverables:
     title: "太师质询与疑心满溢暴露对峙剧本"
     linked_gdd_ref: "GDD-M02"
     priority: "P0"
+    size_hint: "M"
     linked_state_ids: ["ST_COURT_SUSPICION"]
     trigger_event_ids: ["EVT_DEBATE_EXPOSED"]
     canon_refs: ["CANON-CHAR-01", "CANON-CHAR-02"]
@@ -368,6 +391,7 @@ stage_deliverables:
     title: "因果印记四档水墨纹样与案台状态反馈套件"
     linked_gdd_ref: "GDD-M01"
     priority: "P0"
+    size_hint: "S"
     linked_state_ids: ["ST_WATER_CURSE_STAGE"]
     reuse_group: "UI_INK_SEAL_SET"
     deliverable_spec: "提供对应 ST_WATER_CURSE_STAGE 0/1/2/3 四档的水墨水纹叠加徽记与边缘染墨滤镜规格（2D 矢量/精灵图，共享同一底框复用）。"
@@ -380,6 +404,7 @@ stage_deliverables:
     title: "太师与国主朝议立绘差分及疑心高危视觉警示"
     linked_gdd_ref: "GDD-M02"
     priority: "P0"
+    size_hint: "M"
     linked_state_ids: ["ST_COURT_SUSPICION"]
     reuse_group: "CHAR_PORTRAIT_DIFF"
     deliverable_spec: "两位核心角色各 1 套基础工笔立绘 + 3 档神态差分（平静/试探/峻厉），配合高疑心区间（>=80）案台朱砂裂纹警示框。"
@@ -417,6 +442,7 @@ stage_deliverables:
     title: "子母河异变与破咒音效套件"
     linked_gdd_ref: "GDD-M01"
     priority: "P0"
+    size_hint: "S"
     linked_state_ids: ["ST_WATER_CURSE_STAGE"]
     trigger_event_ids: ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"]
     deliverable_spec: "提供初饮水声异响 SFX（1.2s）、印记每升一档的低频水滴余韵 SFX（复用变调 3 档）以及破咒清越石磬 SFX（2.0s）。"
@@ -428,6 +454,7 @@ stage_deliverables:
     title: "朝堂疑心梯度配乐层与暴露惊堂音效"
     linked_gdd_ref: "GDD-M02"
     priority: "P0"
+    size_hint: "M"
     linked_state_ids: ["ST_COURT_SUSPICION"]
     trigger_event_ids: ["EVT_DEBATE_EXPOSED"]
     deliverable_spec: "提供 2 轨无缝循环古琴/箫 BGM（常态平静轨 + 疑心>=60 叠入紧绷弦音轨）及 EVT_DEBATE_EXPOSED 骤停重击 SFX。"
@@ -474,8 +501,8 @@ schema_version: "adr/v1"
 adr_id: "ADR-001"
 created_at: "2026-11-27T13:30:00Z"
 status: "ACCEPTED"
-trigger: "stage2_round2_deadlock"
-context: "压测第2轮对「第7日满溢与破咒同帧结算」的优先级存在争议：偏严苛派主张直接暴露，偏叙事爽感派主张破咒优先。"
+trigger: "step2_pile_b_deadlock"
+context: "Step 2 堆 B 专场对「第7日满溢与破咒同帧结算」的优先级存在争议：偏严苛派主张直接暴露，偏叙事爽感派主张破咒优先。"
 decision: "同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，强制优先结算 EVT_BREAK_CURSE。"
 rationale: "依据 lead_pillars[0]=narrative 核心抉择主权，玩家冒宵禁高风险取得真品落胎泉的孤注一掷动作应获确定性正向回报。"
 impacted_refs: ["GDD-M01", "SYS-001"]
@@ -488,10 +515,10 @@ impacted_refs: ["GDD-M01", "SYS-001"]
 > 普通灵感仅作未来 DLC 备忘；置顶的 [GOLDEN_SPARK] 为填肉过程中冒出的超体量高光提案（附体量代价），仅在人类导演破格采纳并正式并入总策划案后才生效。
 
 ## [GOLDEN_SPARK] 置顶高光提案（需人类导演显式破格拍板）
-- [Stage 2 / SYS-002] 偏殿药房增加「知情老宫女的秘密交易」分支（代价：+1 次要 NPC 立绘差分与 1 条分支结局）。
+- [Step 3 / SYS-002] 偏殿药房增加「知情老宫女的秘密交易」分支（代价：+1 次要 NPC 立绘差分与 1 条分支结局）。
 
 ## 普通旁路备忘
-- [Stage 2 / Round 1] 未来 DLC 可考虑追加一个市井说书人旁观视角彩蛋，串联前朝旧闻。
+- [Step 2 / Pile A] 未来 DLC 可考虑追加一个市井说书人旁观视角彩蛋，串联前朝旧闻。
 ```
 
 ---
@@ -513,8 +540,8 @@ impacted_refs: ["GDD-M01", "SYS-001"]
 
 1. **Schema 100% 严格合规 + 零偷懒占位词**：全部 JSON/YAML 交付文件已通过严格 Schema 校验（`additionalProperties: false`），且已通过禁用词扫描（零 `TBD / 同上 / 略 / 待定`）；
 2. **零 3D 写实重资产越界**：`scope_tier` 严格限定在中小体量风格化 2D / 轻 2.5D 档位，`art_requirements.yaml` 与 `MASTER_GDD.md` 不包含任何 3A 写实管线或开放世界重资产需求；
-3. **零 How 实现污染**：`system_requirements.yaml` 已通过 Stage 3 实现词黑名单扫描，不包含任何引擎名、类名、节点树或代码实现指令，编排器可自由路由给任意下游技术栈/引擎执行器；
-4. **`linked_gdd_ref` + `explicit_na_refs` 双向全覆盖闭合**：四张纯需求表每一条需求均有效溯源至 `gdd_index.yaml`，且各表均满足 `covered_gdd_ids ∪ explicit_na_ids == ALL_GDD_MODULE_IDS`（零孤儿需求、零静默漏项、零 Stage 3 偷加新玩法）；
+3. **零 How 实现污染**：`system_requirements.yaml` 已通过 Step 4A 实现词黑名单扫描与 Step 4B 抽象层复核，不包含任何引擎名、类名、节点树或代码实现指令，编排器可自由路由给任意下游技术栈/引擎执行器；
+4. **`linked_gdd_ref` + `explicit_na_refs` 双向全覆盖闭合**：四张纯需求表每一条需求均有效溯源至 `gdd_index.yaml`，且各表均满足 `covered_gdd_ids ∪ explicit_na_ids == ALL_GDD_MODULE_IDS`（零孤儿需求、零静默漏项、零 Step 3 偷加新玩法）；
 5. **跨工种 `state_id / event_id` 全量对账闭合 + 树形血缘 `tree_path`**：叙事/美术/音频表引用的每一个 `ST_*` / `EVT_*` 均已在 `system_requirements.yaml` 中权威声明，且 `system_interaction_matrix` 已锁死跨系统并发仲裁优先级；
 6. **全局风格锁 + 四工种 `understanding_echo` 语义对齐**：四张表均在统一冻结的 `Root` 全局风格宪法下经双主干树拆解，且四工种大白话反向复述已与 `MASTER_GDD` 体验意图交叉核验一致；
 7. **人类导演签字冻结 + 确定性哈希锁**：包级 `canonical_sha256` 与逐文件 `sha256` 完整可验证，天然支持编排器幂等消费、缓存命中与断点续跑。
@@ -561,6 +588,21 @@ changes:
 ```
 
 ### 3. 编排器增量热重排规则（Dirty Propagation）
+* `diff_summary.yaml` 由第一层 `$0` 脚本确定性对比新旧版本渲染结果自动生成（禁止手写或 LLM 估算 `unchanged_ids`）；
 * 编排器读取 `diff_summary.yaml`：
   * 对 `modified_ids` 与 `added_ids`（及其直接依赖的联调验收节点）执行**增量传递闭包标脏重跑**；
   * 对 `unchanged_ids`（本例中 `SYS-001 / NAR-001 / ART-001 / ART-002 / AUD-001`）对应且已 `SUCCEEDED` 的下游产出物 **100% 原样保留复用**，彻底避免牵一发动全身的浪费重排！
+
+---
+
+## 五、与第二层编排器接口对齐确认（闭环 `orchestrator_layer_spec.md` §17 Q1~Q10）
+
+| 编号 | 对齐项 | 双方已锁定口径 |
+| :---: | :--- | :--- |
+| **Q1** | `canonical_sha256` 规则 | 文本去 BOM + LF 归一化算单文件 `sha256`，按 `sorted(f"{path}:{sha256}")` 以 `\n` 拼接求总哈希（见 §二.1）。 |
+| **Q2** | `memory/adr/*` 与 `references/*` 哈希保护 | 第一层 Step 5B 打包强制将其纳入 `manifest.files`；编排器兼容模式继续兼容历史 `v1.0` 包，新包可直接通过严格模式。 |
+| **Q3** | `global_constraints_changed` 口径 | 由第一层 `$0` 脚本按工种比对上栏哈希确定性写入；编排器仍按逐工种哈希做独立交叉核对。 |
+| **Q4** | 需求规模提示 | 四张纯需求表均支持可选字段 `size_hint`（`S \| M \| L`），已与编排器 `schemas.py` 对齐。 |
+| **Q5 / Q9** | `ac_id` 与 `input_id`（`IN_*`） | 在保持 `v1.2` `List[str]` 零破坏的前提下，第一层默认在 `inputs` 与 `acceptance_criteria` 中输出 `[IN_*]` / `[<REQ_ID>-ACn]` 标准前缀。 |
+| **Q6 / Q8** | `deprecated_ids` 与 `TIER_C` 升版 | 废弃需求由编排器归档并标脏所属 `INTEG`；`TIER_C` 同样提供 `$0` 自动生成的 `diff_summary.yaml` 并在编排器触发重过 G1。 |
+| **Q7 / Q10** | 跨系统事件引用与 ADR 指向模块 | 跨系统引用由 Step 2 冻结 `symbol_registry` 保证命名唯一、编排器正则扫描 `referenced_by`；ADR `impacted_refs` 命中 `GDD-Mxx` 时约束该模块下全部工种任务。 |

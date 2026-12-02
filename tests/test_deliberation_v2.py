@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import json
+import shutil
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict
+
+from deliberation.engine import DeliberationEngine
+from deliberation.runtime_config import load_runtime_config
+from deliberation.schemas import (
+    DeliberationError,
+    DeliberationStage,
+    DeltaRfcInput,
+    Step0FormInput,
+)
+from deliberation.server import DeliberationHTTPServer
+from orchestrator.contract_validator import validate_handoff_bundle
+from orchestrator.handoff_loader import load_handoff_bundle
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _make_engine(tmp_dir: Path) -> DeliberationEngine:
+    cfg = load_runtime_config(REPO_ROOT / "deliberation_runtime.yaml", REPO_ROOT)
+    cfg["state_root"] = str(tmp_dir / ".deliberation")
+    cfg["memory_root"] = str(tmp_dir / ".deliberation" / "memory")
+    cfg["handoff_root"] = str(tmp_dir / "handoff")
+    return DeliberationEngine(cfg, base_dir=REPO_ROOT, force_mock=True)
+
+
+def _run_to_frozen_v1(eng: DeliberationEngine, project_id: str = "xiyou-nverguo") -> tuple[Path, str]:
+    sess = eng.create_project(
+        Step0FormInput(
+            project_id=project_id,
+            input_mode="form",
+            seed_idea="西游记·女儿国：误饮子母河水的七日朝堂问心局，在冷静国主与保守太师间借礼法破局",
+            negatives=["禁写实3D重资产", "禁低俗猎奇笑料"],
+            scope_tier="indie_stylized_2d",
+            lead_pillars=["narrative", "gameplay"],
+            ideation_mode="diverge",
+        )
+    )
+    # 逐柱选主卡 + 1 副卡并通过融合锁定
+    for _ in range(2):
+        ps = sess.pillar_states[sess.active_pillar_index]
+        greens = [c for c in ps.cards if c.feasibility == "GREEN" and not c.destroyed_by_guard]
+        sess, res = eng.step1_check_fusion(
+            project_id,
+            main_card_id=greens[0].card_id,
+            sub_card_ids=[greens[1].card_id],
+        )
+        assert res.overall == "COMPATIBLE"
+        sess = eng.step1_confirm_pillar(project_id)
+
+    assert sess.stage == DeliberationStage.STEP2_SKELETON_REVIEW
+    # 堆 A 全部采纳，堆 B 走出口①折中
+    for p in list(sess.step2.pile_a_proposals):
+        sess = eng.step2_decide_pile_a(project_id, proposal_id=p.proposal_id, action="ACCEPT")
+    for c in list(sess.step2.pile_b_conflicts):
+        sess = eng.step2_resolve_pile_b(project_id, conflict_id=c.conflict_id, preferred_exit="COMPROMISE_THIRD_WAY")
+    sess = eng.step2_merge_and_verify(project_id)
+    assert sess.stage == DeliberationStage.STEP2_FROZEN
+
+    # Step 3 单遍填肉 + Step 4 写后审计 + Step 5 落印冻结
+    sess = eng.step3_run_tree_fill(project_id)
+    sess, report = eng.step4_run_audit(project_id)
+    assert report.passed
+    sess, out_dir, sha = eng.step5_freeze_handoff(project_id, approved_by="human_director", note="测试签字冻结")
+    assert sess.stage == DeliberationStage.FROZEN
+    return out_dir, sha
+
+
+class TestDeliberationV2(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = Path(tempfile.mkdtemp(prefix="delib_v2_test_"))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    # D1: Step 0 边界校验（表单直通 / 自然语言原文校验 / 3A与矛盾硬伤拦截）
+    def test_d1_step0_boundary_guards(self) -> None:
+        eng = _make_engine(self._tmp)
+        # 1. 拦写实 3A 重 3D
+        with self.assertRaises(DeliberationError) as ctx:
+            eng.create_project(
+                Step0FormInput(
+                    project_id="bad-3a",
+                    seed_idea="做一个次时代写实 3D 开放大世界动作游戏",
+                )
+            )
+        self.assertEqual(ctx.exception.code, "ERR_STEP0_SCOPE_VIOLATION")
+
+        # 2. 拦自相矛盾
+        with self.assertRaises(DeliberationError) as ctx2:
+            eng.create_project(
+                Step0FormInput(
+                    project_id="bad-contra",
+                    seed_idea="一个纯恋爱养成后宫喜剧游戏",
+                    negatives=["禁止恋爱养成后宫"],
+                )
+            )
+        self.assertEqual(ctx2.exception.code, "ERR_STEP0_SELF_CONTRADICTION")
+
+        # 3. 路径 B 自然语言提取强制 source_quote 原文子串
+        sess = eng.create_project(
+            Step0FormInput(
+                project_id="nl-shop",
+                input_mode="natural_language",
+                seed_idea="",
+                raw_paragraph="雨夜复古当铺，玩家典当记忆换线索。不要写实3D。每典当一次都会失去关键人名。",
+                lead_pillars=["narrative"],
+            )
+        )
+        assert sess.boundary is not None
+        self.assertTrue(len(sess.boundary.explicit_anchors) >= 1)
+        for a in sess.boundary.explicit_anchors:
+            self.assertIn(a.source_quote, "雨夜复古当铺，玩家典当记忆换线索。不要写实3D。每典当一次都会失去关键人名。")
+
+    # D2: Step 1 纯角度抽卡（diverge/refine）、$0 销毁 RED、三态融合与解锁柱1回溯
+    def test_d2_step1_ideation_fusion_and_unlock(self) -> None:
+        eng = _make_engine(self._tmp)
+        # refine 快通道仅抽 3 张
+        sess_ref = eng.create_project(
+            Step0FormInput(
+                project_id="refine-proj",
+                seed_idea="像素雨夜侦探事务所，靠监听雨声节奏抓谎言",
+                ideation_mode="refine",
+                lead_pillars=["gameplay"],
+            )
+        )
+        self.assertEqual(len(sess_ref.pillar_states[0].cards), 3)
+
+        # diverge 抽 6 张，其中 1 张 RED 被 $0 物理销毁且禁止选用
+        sess = eng.create_project(
+            Step0FormInput(
+                project_id="diverge-proj",
+                seed_idea="西游女儿国朝堂问心局",
+                ideation_mode="diverge",
+                lead_pillars=["narrative", "gameplay"],
+            )
+        )
+        ps = sess.pillar_states[0]
+        self.assertEqual(len(ps.cards), 6)
+        self.assertEqual(len(ps.destroyed_red_ids), 1)
+        with self.assertRaises(DeliberationError) as err:
+            eng.step1_check_fusion("diverge-proj", main_card_id=ps.destroyed_red_ids[0], sub_card_ids=[])
+        self.assertEqual(err.exception.code, "ERR_STEP1_RED_CARD_FORBIDDEN")
+
+        # GREEN + YELLOW -> ADAPTABLE（带 1 句融合约束）
+        green = next(c for c in ps.cards if c.feasibility == "GREEN")
+        yellow = next(c for c in ps.cards if c.feasibility == "YELLOW")
+        sess, f_res = eng.step1_check_fusion("diverge-proj", main_card_id=green.card_id, sub_card_ids=[yellow.card_id])
+        self.assertEqual(f_res.overall, "ADAPTABLE")
+        self.assertTrue(any(p.adaptation_constraint for p in f_res.pair_results))
+
+        # 锁定柱 1 进入柱 2，然后测试解锁柱 1 回溯
+        sess = eng.step1_confirm_pillar("diverge-proj")
+        self.assertEqual(sess.active_pillar_index, 1)
+        sess = eng.step1_unlock_pillar1("diverge-proj")
+        self.assertEqual(sess.active_pillar_index, 0)
+        self.assertFalse(sess.pillar_states[0].locked)
+
+    # D3: Step 2 硬红线禁止驳回、堆 A 主动升级堆 B、人类 A/B 选择题定调与 Blast Radius
+    def test_d3_step2_roundtable_hard_constraint_and_human_ab(self) -> None:
+        eng = _make_engine(self._tmp)
+        sess = eng.create_project(
+            Step0FormInput(
+                project_id="s2-test",
+                seed_idea="西游女儿国七日朝议问心局",
+                lead_pillars=["narrative"],
+            )
+        )
+        ps = sess.pillar_states[0]
+        green = next(c for c in ps.cards if c.feasibility == "GREEN")
+        eng.step1_check_fusion("s2-test", main_card_id=green.card_id, sub_card_ids=[])
+        sess = eng.step1_confirm_pillar("s2-test")
+
+        # 2A-0 定调备忘已生成，且语义分拣将商业 vs 叙事归入堆 B
+        assert sess.step2.current_skeleton is not None
+        self.assertIsNotNone(sess.step2.current_skeleton.pillar_brief)
+        self.assertGreaterEqual(len(sess.step2.pile_b_conflicts), 1)
+
+        # 堆 A 中程序的 HARD_CONSTRAINT 严禁驳回
+        hard_prop = next(p for p in sess.step2.pile_a_proposals if p.severity == "HARD_CONSTRAINT")
+        with self.assertRaises(DeliberationError) as ctx:
+            eng.step2_decide_pile_a("s2-test", proposal_id=hard_prop.proposal_id, action="REJECT_TO_BACKLOG")
+        self.assertEqual(ctx.exception.code, "ERR_HARD_CONSTRAINT_CANNOT_REJECT")
+
+        # 采纳堆 A 硬红线，驳回体验建议进灵感池
+        for p in list(sess.step2.pile_a_proposals):
+            act = "ACCEPT" if p.severity == "HARD_CONSTRAINT" else "REJECT_TO_BACKLOG"
+            sess = eng.step2_decide_pile_a("s2-test", proposal_id=p.proposal_id, action=act)
+        self.assertTrue(any(b.kind == "NORMAL" for b in sess.backlog_ideas))
+
+        # 堆 B 走出口③人类 A/B 选择题
+        conf = sess.step2.pile_b_conflicts[0]
+        sess = eng.step2_resolve_pile_b("s2-test", conflict_id=conf.conflict_id, preferred_exit="HUMAN_AB_CHOICE")
+        self.assertEqual(sess.stage, DeliberationStage.STEP2_HUMAN_CHOICE)
+        sess = eng.step2_resolve_pile_b("s2-test", conflict_id=conf.conflict_id, human_choice="A")
+        self.assertEqual(sess.step2.pile_b_conflicts[0].status, "RESOLVED")
+        self.assertIsNotNone(sess.step2.pile_b_conflicts[0].adr_ref)
+
+        # 2E 合稿验证 Diff 并附 Root Blast Radius
+        sess = eng.step2_merge_and_verify("s2-test")
+        self.assertEqual(sess.stage, DeliberationStage.STEP2_FROZEN)
+        self.assertTrue(len(sess.step2.diff_reviews[-1].blast_radius_summary) > 0)
+
+    # D4: Step 4 机械拦截（How 黑名单 + TBD）与单节点定向补丁修复闭环
+    def test_d4_step4_mechanical_guard_and_single_node_patch(self) -> None:
+        eng = _make_engine(self._tmp)
+        _run_to_frozen_v1(eng, "patch-test")
+        sess = eng.get_session("patch-test")
+        # 人为向 SYS-001 注入禁止实现词 "Godot" 与占位词 "TBD"，触发 4A 拦截
+        sess.step3.system_fills["SYS-001"].core_rules = "使用 Godot SceneTree 实现 TBD"
+        sess.step3.system_fills["SYS-001"].system_deliverable.business_rules.append("使用 Godot CharacterBody2D 驱动")
+        from deliberation.step3_tree_fill import tree_reduce
+
+        assert sess.boundary and sess.step2.frozen_skeleton
+        tree_reduce(sess.boundary, sess.step2.frozen_skeleton, sess.step3)
+        eng.store.save_session(sess)
+
+        sess, bad_report = eng.step4_run_audit("patch-test")
+        self.assertFalse(bad_report.passed)
+        codes = {i.code for i in bad_report.issues}
+        self.assertIn("HOW_BLACKLIST_HIT", codes)
+        self.assertIn("PLACEHOLDER_WORD_DETECTED", codes)
+
+        # 单节点定向补丁修好，不推倒整篇
+        clean_rules = [r for r in sess.step3.system_fills["SYS-001"].system_deliverable.business_rules if "Godot" not in r]
+        sess, fixed_report = eng.step4_patch_node(
+            "patch-test",
+            tree_path="SYSTEMS/SYS-001",
+            field_updates={
+                "core_rules": "3阶段离散因果印记；每次隐瞒升1档，宵禁验真落胎泉清零锁定",
+                "business_rules": clean_rules,
+            },
+        )
+        self.assertTrue(fixed_report.passed)
+        self.assertEqual(sess.step4_patch_rounds, 1)
+
+    # D5 & D6: 跨层真实联调 —— 冻结包直接过第二层严格校验器（零告警！）+ Delta RFC v1.0.0 -> v1.1.0 确定性算 Diff
+    def test_d5_d6_handoff_strict_layer2_validation_and_delta_rfc(self) -> None:
+        eng = _make_engine(self._tmp)
+        v1_dir, v1_sha = _run_to_frozen_v1(eng, "xiyou-nverguo")
+
+        # 1. 直接用第二层现网加载器与严格校验门验 v1.0.0 交接包（auxiliary_mode="strict"）
+        bundle_v1 = load_handoff_bundle(v1_dir, auxiliary_mode="strict")
+        val_v1 = validate_handoff_bundle(bundle_v1, auxiliary_mode="strict")
+        self.assertTrue(val_v1.passed)
+        self.assertEqual(val_v1.warnings, [])
+        self.assertEqual(bundle_v1.manifest.canonical_sha256, v1_sha)
+
+        # 2. 发起 Tier A Delta RFC 局部修改 SYS-002 与 AUD-002 → 签发 v1.1.0
+        sess_v2 = eng.submit_delta_rfc(
+            DeltaRfcInput(
+                request_id="CR-20261203-01",
+                project_id="xiyou-nverguo",
+                base_spec_version="v1.0.0",
+                trigger_source="playtest_feedback",
+                delta_tier="TIER_A_LOCAL_TUNING",
+                impacted_req_ids=["SYS-002", "AUD-002"],
+                problem_statement="试玩显示朝堂疑心值达到 60 时压迫感提示偏晚。",
+                requested_delta="将高疑心警示与紧绷音乐轨切入阈值从 60 下调至 50。",
+            )
+        )
+        self.assertEqual(sess_v2.spec_version, "v1.1.0")
+        self.assertEqual(sess_v2.stage, DeliberationStage.STEP5_AWAITING_SIGNOFF)
+
+        sess_v2, v2_dir, _ = eng.step5_freeze_handoff("xiyou-nverguo", note="v1.1.0 阈值微调签发")
+        self.assertIsNotNone(sess_v2.last_diff_summary)
+        diff = sess_v2.last_diff_summary or {}
+        self.assertFalse(diff["global_constraints_changed"])
+        mod_ids = sorted(m["req_id"] for m in diff["changes"]["modified_ids"])
+        self.assertEqual(mod_ids, ["AUD-002", "SYS-002"])
+        self.assertIn("SYS-001", diff["changes"]["unchanged_ids"])
+
+        # 3. 用第二层严格校验门直接验证 v1.1.0 升版包
+        bundle_v2 = load_handoff_bundle(v2_dir, auxiliary_mode="strict")
+        val_v2 = validate_handoff_bundle(bundle_v2, auxiliary_mode="strict", force_new_project=True)
+        self.assertTrue(val_v2.passed)
+        self.assertEqual(val_v2.warnings, [])
+        self.assertIsNotNone(bundle_v2.diff_summary)
+
+    # D7: HTTP 服务与静态页面端到端冒烟
+    def test_d7_http_server_smoke(self) -> None:
+        eng = _make_engine(self._tmp)
+        srv = DeliberationHTTPServer(("127.0.0.1", 0), eng, REPO_ROOT / "deliberation_frontend")
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
+                html = r.read().decode("utf-8")
+                self.assertEqual(r.status, 200)
+                self.assertIn("沉静牌桌工作台", html)
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/meta", timeout=5) as r:
+                meta = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(meta["mode"], "mock")
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/projects",
+                data=json.dumps({"project_id": "http-demo", "seed_idea": "雨夜旧书店记忆解谜"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                body = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(body["session"]["project_id"], "http-demo")
+                self.assertEqual(body["session"]["stage"], "STEP1_CARD_PICK")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

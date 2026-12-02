@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import json
+import os
+import queue
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+import yaml
+
+from .schemas import DeliberationSession
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """临时文件 → fsync → os.replace 原子写入，统一 UTF-8 无 BOM + LF 换行。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}.{threading.get_ident()}")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(normalized)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def atomic_write_yaml(path: Path, data: Any) -> None:
+    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
+    atomic_write_text(path, text)
+
+
+class DeliberationStateStore:
+    """
+    第一层讨论层持久化与审计存储：
+    - .deliberation/<project_id>/session.json      唯一运行态事实源（原子写）
+    - .deliberation/<project_id>/events.jsonl      只追加审计事件流 + SSE 广播
+    - .deliberation/<project_id>/<spec_version>/   版本级私有树源码快照（支撑 Delta RFC）
+    - .deliberation/memory/                        跨项目外部长期记忆（Canon / ADR 归档）
+    """
+
+    def __init__(self, state_root: Path, memory_root: Path) -> None:
+        self.state_root = state_root.resolve()
+        self.memory_root = memory_root.resolve()
+        self.state_root.mkdir(parents=True, exist_ok=True)
+        self.memory_root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._subscribers: Dict[str, List[queue.Queue[Dict[str, Any]]]] = {}
+
+    def project_dir(self, project_id: str) -> Path:
+        return self.state_root / project_id
+
+    def session_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "session.json"
+
+    def events_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "events.jsonl"
+
+    def snapshot_dir(self, project_id: str, spec_version: str) -> Path:
+        return self.project_dir(project_id) / "snapshots" / spec_version
+
+    def list_project_ids(self) -> List[str]:
+        out: List[str] = []
+        if not self.state_root.exists():
+            return out
+        for p in sorted(self.state_root.iterdir()):
+            if p.is_dir() and (p / "session.json").exists():
+                out.append(p.name)
+        return out
+
+    def load_session(self, project_id: str) -> Optional[DeliberationSession]:
+        spath = self.session_path(project_id)
+        if not spath.exists():
+            return None
+        raw = json.loads(spath.read_text(encoding="utf-8"))
+        return DeliberationSession.model_validate(raw)
+
+    def save_session(self, session: DeliberationSession) -> None:
+        with self._lock:
+            session.updated_at = utc_now_iso()
+            if not session.created_at:
+                session.created_at = session.updated_at
+            atomic_write_json(self.session_path(session.project_id), session.model_dump(mode="json"))
+
+    def append_event(
+        self,
+        session: DeliberationSession,
+        event_type: str,
+        *,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            session.last_event_seq += 1
+            ev = {
+                "seq": session.last_event_seq,
+                "event_type": event_type,
+                "project_id": session.project_id,
+                "spec_version": session.spec_version,
+                "stage": session.stage.value,
+                "payload": payload or {},
+                "occurred_at": utc_now_iso(),
+            }
+            epath = self.events_path(session.project_id)
+            epath.parent.mkdir(parents=True, exist_ok=True)
+            with open(epath, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                fh.flush()
+            for q in list(self._subscribers.get(session.project_id, [])):
+                try:
+                    q.put_nowait(ev)
+                except queue.Full:
+                    pass
+            return ev
+
+    def read_events(self, project_id: str, *, after_seq: int = 0) -> List[Dict[str, Any]]:
+        epath = self.events_path(project_id)
+        if not epath.exists():
+            return []
+        events: List[Dict[str, Any]] = []
+        for line in epath.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            ev = json.loads(line)
+            if int(ev.get("seq", 0)) > after_seq:
+                events.append(ev)
+        return events
+
+    def subscribe(self, project_id: str) -> queue.Queue[Dict[str, Any]]:
+        q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.setdefault(project_id, []).append(q)
+        return q
+
+    def unsubscribe(self, project_id: str, q: queue.Queue[Dict[str, Any]]) -> None:
+        with self._lock:
+            subs = self._subscribers.get(project_id, [])
+            if q in subs:
+                subs.remove(q)
+
+    # ---- Step 5C：持久化树源码快照 & 跨项目外部长期记忆 ----
+    def save_tree_snapshot(self, session: DeliberationSession) -> Path:
+        """持久化 .deliberation/<project_id>/snapshots/<spec_version>/ 供 Delta RFC 精确重入。"""
+        sdir = self.snapshot_dir(session.project_id, session.spec_version)
+        nodes_dir = sdir / "nodes"
+        nodes_dir.mkdir(parents=True, exist_ok=True)
+        if session.boundary is not None:
+            atomic_write_yaml(sdir / "step0_boundary.yaml", session.boundary.model_dump(mode="json"))
+        if session.step2.frozen_skeleton is not None:
+            atomic_write_yaml(
+                sdir / "frozen_game_tree_skeleton.yaml",
+                session.step2.frozen_skeleton.model_dump(mode="json"),
+            )
+        for sys_id, fill in sorted(session.step3.system_fills.items()):
+            atomic_write_yaml(nodes_dir / f"SYSTEMS_{sys_id}.yaml", fill.model_dump(mode="json"))
+        for scene_id, fill in sorted(session.step3.world_fills.items()):
+            atomic_write_yaml(nodes_dir / f"WORLD_{scene_id}.yaml", fill.model_dump(mode="json"))
+        atomic_write_yaml(
+            sdir / "system_interaction_matrix.yaml",
+            [r.model_dump(mode="json") for r in session.step3.system_interaction_matrix],
+        )
+        atomic_write_json(sdir / "session_frozen_snapshot.json", session.model_dump(mode="json"))
+        return sdir
+
+    def load_tree_snapshot_session(self, project_id: str, spec_version: str) -> Optional[DeliberationSession]:
+        snap_file = self.snapshot_dir(project_id, spec_version) / "session_frozen_snapshot.json"
+        if not snap_file.exists():
+            return None
+        return DeliberationSession.model_validate(json.loads(snap_file.read_text(encoding="utf-8")))
+
+    def writeback_external_memory(self, session: DeliberationSession) -> None:
+        """Step 5C：增量回写外部长期记忆（Canon Registry & ADR 归档）。"""
+        proj_mem = self.memory_root / session.project_id
+        proj_mem.mkdir(parents=True, exist_ok=True)
+        atomic_write_yaml(
+            proj_mem / "canon_registry.yaml",
+            {
+                "schema_version": "canon_registry/v1",
+                "project_id": session.project_id,
+                "entries": [c.model_dump(mode="json") for c in session.canon_entries],
+            },
+        )
+        adr_dir = proj_mem / "adr"
+        adr_dir.mkdir(parents=True, exist_ok=True)
+        for adr in session.adr_entries:
+            atomic_write_yaml(adr_dir / f"{adr.adr_id}.yaml", adr.model_dump(mode="json"))

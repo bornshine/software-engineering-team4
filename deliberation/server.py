@@ -1,0 +1,302 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+import queue
+import re
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+from urllib.parse import unquote, urlparse
+
+from .engine import DeliberationEngine
+from .schemas import DeliberationError, DeltaRfcInput, Step0FormInput
+
+STATIC_FILES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/styles.css": "styles.css",
+    "/app.js": "app.js",
+}
+
+
+class DeliberationHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address: Tuple[str, int], engine: DeliberationEngine, frontend_dir: Path) -> None:
+        self.engine = engine
+        self.frontend_dir = frontend_dir.resolve()
+        super().__init__(server_address, DeliberationRequestHandler)
+
+
+class DeliberationRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, code: int, data: Any) -> None:
+        body = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8")
+        if not raw.strip():
+            return {}
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception as exc:
+            raise DeliberationError("ERR_BAD_JSON", f"JSON 解析失败: {exc}") from exc
+
+    def _serve_static(self, path: str) -> bool:
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        fname = STATIC_FILES.get(path)
+        if not fname:
+            return False
+        fpath = self.server.frontend_dir / fname  # type: ignore[attr-defined]
+        if not fpath.exists():
+            self._send_error_json(404, "ERR_NOT_FOUND", f"静态文件不存在: {fname}")
+            return True
+        data = fpath.read_bytes()
+        ctype, _ = mimetypes.guess_type(fpath.name)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"{ctype or 'text/plain'}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+        return True
+
+    def _handle_sse(self, project_id: str) -> None:
+        engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+        last_id = int(self.headers.get("Last-Event-ID", "0") or 0)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        q = engine.store.subscribe(project_id)
+        try:
+            for ev in engine.store.read_events(project_id, after_seq=last_id):
+                chunk = f"id: {ev['seq']}\nevent: {ev['event_type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                self.wfile.write(chunk.encode("utf-8"))
+            self.wfile.flush()
+            while True:
+                try:
+                    ev = q.get(timeout=15)
+                    chunk = f"id: {ev['seq']}\nevent: {ev['event_type']}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except Exception:
+            pass
+        finally:
+            engine.store.unsubscribe(project_id, q)
+
+    def _session_response(self, engine: DeliberationEngine, project_id: str) -> Dict[str, Any]:
+        sess = engine.get_session(project_id)
+        return {
+            "session": sess.model_dump(mode="json"),
+            "director_review": engine.step5_get_review(project_id),
+        }
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+
+        try:
+            if self._serve_static(path):
+                return
+            if path == "/api/meta":
+                self._send_json(200, engine.get_meta())
+                return
+            if path == "/api/projects":
+                self._send_json(200, {"projects": engine.list_projects()})
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)$", path)
+            if m:
+                self._send_json(200, self._session_response(engine, m.group(1)))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/events$", path)
+            if m:
+                self._send_json(200, {"events": engine.store.read_events(m.group(1))})
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/events/stream$", path)
+            if m:
+                self._handle_sse(m.group(1))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/handoff-files$", path)
+            if m:
+                self._send_json(200, {"files": engine.list_handoff_files(m.group(1))})
+                return
+
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未知路径: {path}")
+        except DeliberationError as exc:
+            self._send_error_json(400, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+
+        try:
+            body = self._read_json()
+
+            if path == "/api/projects":
+                form = Step0FormInput.model_validate(body)
+                sess = engine.create_project(form)
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/reroll$", path)
+            if m:
+                sess = engine.step1_reroll(m.group(1))
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/unlock-pillar1$", path)
+            if m:
+                sess = engine.step1_unlock_pillar1(m.group(1))
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/fuse$", path)
+            if m:
+                sess, res = engine.step1_check_fusion(
+                    m.group(1),
+                    main_card_id=str(body.get("main_card_id", "")),
+                    sub_card_ids=[str(x) for x in body.get("sub_card_ids", [])],
+                )
+                resp = self._session_response(engine, sess.project_id)
+                resp["fusion_result"] = res.model_dump(mode="json")
+                self._send_json(200, resp)
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/confirm$", path)
+            if m:
+                sess = engine.step1_confirm_pillar(
+                    m.group(1),
+                    confirmed_constraints=body.get("confirmed_constraints"),
+                )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step2/pile-a$", path)
+            if m:
+                sess = engine.step2_decide_pile_a(
+                    m.group(1),
+                    proposal_id=str(body.get("proposal_id", "")),
+                    action=str(body.get("action", "ACCEPT")),
+                    lead_note=str(body.get("lead_note", "")),
+                )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step2/pile-b$", path)
+            if m:
+                sess = engine.step2_resolve_pile_b(
+                    m.group(1),
+                    conflict_id=str(body.get("conflict_id", "")),
+                    preferred_exit=str(body.get("preferred_exit", "COMPROMISE_THIRD_WAY")),
+                    human_choice=body.get("human_choice"),
+                )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step2/merge$", path)
+            if m:
+                sess = engine.step2_merge_and_verify(m.group(1))
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step3/fill$", path)
+            if m:
+                sess = engine.step3_run_tree_fill(m.group(1))
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step4/audit$", path)
+            if m:
+                sess, report = engine.step4_run_audit(m.group(1))
+                resp = self._session_response(engine, sess.project_id)
+                resp["audit_report"] = report.model_dump(mode="json")
+                self._send_json(200, resp)
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step4/patch$", path)
+            if m:
+                sess, report = engine.step4_patch_node(
+                    m.group(1),
+                    tree_path=str(body.get("tree_path", "")),
+                    field_updates=dict(body.get("field_updates", {})),
+                )
+                resp = self._session_response(engine, sess.project_id)
+                resp["audit_report"] = report.model_dump(mode="json")
+                self._send_json(200, resp)
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step5/adopt-spark$", path)
+            if m:
+                sess = engine.step5_toggle_spark(
+                    m.group(1),
+                    idea_id=str(body.get("idea_id", "")),
+                    adopted=bool(body.get("adopted", True)),
+                )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step5/freeze$", path)
+            if m:
+                sess, out_dir, sha = engine.step5_freeze_handoff(
+                    m.group(1),
+                    approved_by=str(body.get("approved_by", "human_director")),
+                    note=str(body.get("note", "")),
+                )
+                resp = self._session_response(engine, sess.project_id)
+                resp["handoff_dir"] = out_dir.as_posix()
+                resp["canonical_sha256"] = sha
+                self._send_json(200, resp)
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/delta-rfc$", path)
+            if m:
+                payload = dict(body)
+                payload["project_id"] = m.group(1)
+                rfc = DeltaRfcInput.model_validate(payload)
+                sess = engine.submit_delta_rfc(rfc)
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未知接口: {path}")
+        except DeliberationError as exc:
+            self._send_error_json(400, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(400, "ERR_REQUEST_FAILED", str(exc))

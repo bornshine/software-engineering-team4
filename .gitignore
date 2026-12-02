@@ -33,6 +33,8 @@ desktop.ini
 # 运行期沙箱 Git
 .sandbox_git/
 
-# 编排器运行态与隔离工作区
+# 编排器与讨论层运行态及输出目录
 .orchestrator/
+.deliberation/
+handoff/
 workspace/

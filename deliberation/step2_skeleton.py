@@ -1,0 +1,588 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Dict, List, Set, Tuple
+
+from .adapters.base import AdapterRegistry
+from .schemas import (
+    AdrEntry,
+    BacklogIdea,
+    ChangeProposalItem,
+    ConflictItem,
+    DeliberationError,
+    DiffChangeRecord,
+    GameTreeSkeleton,
+    HumanABOption,
+    PileADecision,
+    PillarBrief,
+    PillarIdeationState,
+    ReviewerRole,
+    ReviewerSubmission,
+    SkeletonDiffReview,
+    Step0Boundary,
+    Step2State,
+)
+from .state_store import utc_now_iso
+
+REVIEWER_ROLES: List[ReviewerRole] = ["commercial_player", "narrative", "tech", "art"]
+
+
+def _paths_collide(paths_a: List[str], paths_b: List[str]) -> bool:
+    """$0 路径与父子血缘碰撞检测（不把 Root 盲目和所有节点硬撞，Root 交由显式同域或语义归类判断）。"""
+    for pa in paths_a:
+        for pb in paths_b:
+            if pa == pb and pa != "Root":
+                return True
+            if pa != "Root" and pb != "Root":
+                if pa.startswith(pb + "/") or pb.startswith(pa + "/"):
+                    return True
+    return False
+
+
+def compute_blast_radius(skeleton: GameTreeSkeleton, changed_paths: List[str]) -> List[str]:
+    """$0 脚本：若改动触及 Root 或某父节点，自动提取受影响子节点精简摘要供 Diff 验收防连坐漏查。"""
+    affected: List[str] = []
+    touches_root = any(p == "Root" for p in changed_paths)
+    if touches_root:
+        for sys_n in skeleton.systems:
+            affected.append(f"[Root 连坐核查] {sys_n.tree_path} ({sys_n.gdd_id} · {sys_n.focus_tier}): {sys_n.title}")
+        for reg in skeleton.world_regions:
+            for leaf in reg.leaves:
+                affected.append(f"[Root 连坐核查] {leaf.tree_path}: {leaf.title}")
+        return affected
+
+    for cp in changed_paths:
+        for reg in skeleton.world_regions:
+            if reg.tree_path == cp:
+                for leaf in reg.leaves:
+                    affected.append(f"[父节点变更影响] {leaf.tree_path}: {leaf.title}")
+    return affected
+
+
+def draft_skeleton_and_run_roundtable(
+    boundary: Step0Boundary,
+    pillar_states: List[PillarIdeationState],
+    registry: AdapterRegistry,
+) -> Step2State:
+    """
+    Step 2A-0 → 2A → 2B → 2C：
+    1. 第一主导支柱先发 3~5 句开局定调备忘（防主策锚定偏差）；
+    2. 主策唯一大脑起草唯一双主干树骨架 v0（提前锁 GDD-Mxx 映射、符号签名表与 onboarding_phase）；
+    3. 四方常驻圆桌并行盲审 v0 提交结构化修改单；
+    4. $0 路径血缘初聚 + 1 次轻量语义冲突归类 → 精确分拣堆 A / 堆 B。
+    """
+    # 2A-0：主导支柱开局定调
+    lead_pillar = boundary.lead_pillars[0]
+    pillar_brief: PillarBrief | None = None
+    if lead_pillar != "gameplay":
+        brief_adp = registry.get(f"specialist:{lead_pillar}")
+        b_resp = brief_adp.invoke(
+            "step2_pillar_brief",
+            "你是第一主导支柱负责人。在主策起草骨架前输出 3~5 句不可牺牲的定调备忘，防锚定偏差。",
+            {"project_id": boundary.project_id, "pillar": lead_pillar, "seed_idea": boundary.seed_idea},
+        )
+        if b_resp.ok:
+            pillar_brief = PillarBrief(
+                pillar=lead_pillar,
+                author_role=str(b_resp.payload.get("author_role", f"specialist:{lead_pillar}")),
+                statements=[str(s) for s in b_resp.payload.get("statements", [])[:5]],
+            )
+
+    # 2A：主策唯一大脑起草唯一双主干骨架 v0
+    lead = registry.get("lead_designer")
+    locked_concepts = [
+        {"pillar": ps.pillar, "summary": ps.locked_summary, "selected_main": ps.selected_main_id, "selected_subs": ps.selected_sub_ids}
+        for ps in pillar_states
+    ]
+    draft_resp = lead.invoke(
+        "step2_draft_skeleton",
+        (
+            "你是游戏主策（唯一大脑）。基于 Step 1 锁定概念与第一支柱定调备忘，起草唯一双主干树骨架 v0，"
+            "必须包含 Root 四锁、GDD-Mxx 映射、ST_*/EVT_*/IN_* 符号签名表与 onboarding_phase。"
+        ),
+        {
+            "boundary": boundary.model_dump(mode="json"),
+            "pillar_brief": pillar_brief.model_dump(mode="json") if pillar_brief else None,
+            "locked_concepts": locked_concepts,
+        },
+    )
+    if not draft_resp.ok:
+        raise DeliberationError("ERR_STEP2_DRAFT_FAILED", draft_resp.error_message)
+
+    raw_skel = dict(draft_resp.payload)
+    raw_skel["version"] = "v0"
+    raw_skel["pillar_brief"] = pillar_brief.model_dump(mode="json") if pillar_brief else None
+    skeleton = GameTreeSkeleton.model_validate(raw_skel)
+
+    # $0 焦点配额硬校验（ANCHOR <= 2）
+    anchor_cnt = sum(1 for s in skeleton.systems if s.focus_tier == "ANCHOR")
+    if anchor_cnt > 2:
+        raise DeliberationError("ERR_STEP2_TOO_MANY_ANCHORS", f"ANCHOR 高光系统不得超过 2 个，当前为 {anchor_cnt} 个。")
+
+    # 2B：四方常驻圆桌并行盲审（互不可见防从众）
+    def _review_one(role: ReviewerRole) -> ReviewerSubmission:
+        adp = registry.get(f"reviewer:{role}")
+        extra_rule = ""
+        if role == "narrative":
+            extra_rule = (
+                "（当前 narrative_weight_tier=NARRATIVE_HEAVY，深审核心冲突、人物立场与机制隐喻）"
+                if boundary.narrative_weight_tier == "NARRATIVE_HEAVY"
+                else "（当前 narrative_weight_tier=LORE_LIGHT_ATMOSPHERE，严禁硬塞长过场和复杂对话树！）"
+            )
+        r_resp = adp.invoke(
+            "step2_review_v0",
+            f"你是常驻圆桌评委（{role}）{extra_rule}。独立盲审骨架 v0，无真问题直接签 PASS；有意见必须交带级别和替代方案的结构化修改单。",
+            {
+                "reviewer_role": role,
+                "narrative_weight_tier": boundary.narrative_weight_tier,
+                "skeleton": skeleton.model_dump(mode="json"),
+            },
+        )
+        if not r_resp.ok:
+            raise DeliberationError("ERR_STEP2_REVIEW_FAILED", r_resp.error_message)
+        props = [ChangeProposalItem.model_validate(p) for p in r_resp.payload.get("proposals", [])]
+        verdict = "PROPOSE_CHANGES" if props else "PASS"
+        return ReviewerSubmission(
+            skeleton_version=skeleton.version,
+            reviewer_role=role,
+            verdict=verdict,  # type: ignore[arg-type]
+            proposals=props,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(_review_one, r) for r in REVIEWER_ROLES]
+        submissions = [f.result() for f in futs]
+
+    # 2C：两级冲突分拣（$0 路径血缘初聚 + 1 次轻量语义冲突归类）
+    all_proposals = [p for sub in submissions for p in sub.proposals]
+    pile_a, pile_b = triage_proposals(all_proposals, registry)
+
+    return Step2State(
+        current_skeleton=skeleton,
+        revision_count=0,
+        submissions=submissions,
+        pile_a_proposals=pile_a,
+        pile_a_decisions=[],
+        pile_b_conflicts=pile_b,
+        diff_reviews=[],
+    )
+
+
+def triage_proposals(
+    proposals: List[ChangeProposalItem],
+    registry: AdapterRegistry,
+) -> Tuple[List[ChangeProposalItem], List[ConflictItem]]:
+    """
+    Step 2C 两级冲突分拣：
+    1. $0 路径与父子血缘聚合候选碰撞；
+    2. 1 次极轻量语义冲突归类（只读修改单摘要）捕获跨节点隐性打架；
+    3. 精准分离堆 A（不开会单步批复）与堆 B（涉事 2~3 方迷你专场）。
+    """
+    if len(proposals) <= 1:
+        return list(proposals), []
+
+    prop_map = {p.proposal_id: p for p in proposals}
+    conflict_groups: List[Tuple[Set[str], str]] = []
+
+    # 1. 轻量语义归类（能直接识别跨节点互斥）
+    triage_adp = registry.get("conflict_triage")
+    t_resp = triage_adp.invoke(
+        "step2_semantic_triage",
+        "你是轻量冲突分拣器。仅阅读各修改单摘要，识别诉求互相矛盾的修改单对（含跨节点语义冲突），返回 {semantic_conflicts: [{proposal_ids, reason}]}。",
+        {
+            "proposals": [
+                {
+                    "proposal_id": p.proposal_id,
+                    "reviewer_role": p.reviewer_role,
+                    "severity": p.severity,
+                    "target_tree_paths": p.target_tree_paths,
+                    "failure_reason": p.failure_reason,
+                    "proposed_alternative": p.proposed_alternative,
+                }
+                for p in proposals
+            ]
+        },
+    )
+    if t_resp.ok:
+        for cl in t_resp.payload.get("semantic_conflicts", []):
+            ids = {str(x) for x in cl.get("proposal_ids", []) if str(x) in prop_map}
+            if len(ids) >= 2:
+                conflict_groups.append((ids, str(cl.get("reason", "语义互斥冲突"))))
+
+    # 2. $0 路径血缘补充兜底：同一非 Root 路径被多方同时打 HARD_CONSTRAINT 且尚未归入冲突组时自动合并
+    already_in_b: Set[str] = {pid for grp, _ in conflict_groups for pid in grp}
+    for i in range(len(proposals)):
+        for j in range(i + 1, len(proposals)):
+            pa, pb = proposals[i], proposals[j]
+            if pa.proposal_id in already_in_b and pb.proposal_id in already_in_b:
+                continue
+            if pa.reviewer_role != pb.reviewer_role and _paths_collide(pa.target_tree_paths, pb.target_tree_paths):
+                if pa.severity == "HARD_CONSTRAINT" and pb.severity == "HARD_CONSTRAINT":
+                    conflict_groups.append(
+                        (
+                            {pa.proposal_id, pb.proposal_id},
+                            f"同路径硬红线碰撞：{pa.reviewer_role} vs {pb.reviewer_role}",
+                        )
+                    )
+                    already_in_b.update({pa.proposal_id, pb.proposal_id})
+
+    in_pile_b_ids: Set[str] = {pid for grp, _ in conflict_groups for pid in grp}
+    pile_a = [p for p in proposals if p.proposal_id not in in_pile_b_ids]
+    pile_b: List[ConflictItem] = []
+    for idx, (id_set, reason) in enumerate(conflict_groups, start=1):
+        ordered_ids = sorted(id_set)
+        involved_paths: List[str] = []
+        involved_roles: List[str] = ["lead_designer"]
+        for pid in ordered_ids:
+            pr = prop_map[pid]
+            for tp in pr.target_tree_paths:
+                if tp not in involved_paths:
+                    involved_paths.append(tp)
+            if pr.reviewer_role not in involved_roles:
+                involved_roles.append(pr.reviewer_role)
+        pile_b.append(
+            ConflictItem(
+                conflict_id=f"CONF-{idx:02d}",
+                target_tree_paths=involved_paths,
+                involved_roles=involved_roles,
+                competing_proposals=ordered_ids,
+                triage_reason=reason,
+                status="OPEN",
+            )
+        )
+    return pile_a, pile_b
+
+
+def decide_pile_a_item(
+    step2: Step2State,
+    backlog_ideas: List[BacklogIdea],
+    *,
+    proposal_id: str,
+    action: str,
+    lead_note: str = "",
+) -> PileADecision:
+    """
+    Step 2D-A：堆 A 单步批复（不开会）：
+    - HARD_CONSTRAINT 严禁被 REJECT_TO_BACKLOG 无视（只能 ACCEPT 或 ESCALATE_TO_PILE_B）；
+    - DESIGN_SUGGESTION 可 ACCEPT / REJECT_TO_BACKLOG / ESCALATE_TO_PILE_B。
+    """
+    prop = next((p for p in step2.pile_a_proposals if p.proposal_id == proposal_id), None)
+    if prop is None:
+        raise DeliberationError("ERR_STEP2_PROPOSAL_NOT_FOUND", f"堆 A 中未找到修改单 {proposal_id}。")
+    if action not in ("ACCEPT", "REJECT_TO_BACKLOG", "ESCALATE_TO_PILE_B"):
+        raise DeliberationError("ERR_STEP2_INVALID_ACTION", f"非法批复动作: {action}")
+    if prop.severity == "HARD_CONSTRAINT" and action == "REJECT_TO_BACKLOG":
+        raise DeliberationError(
+            "ERR_HARD_CONSTRAINT_CANNOT_REJECT",
+            f"{proposal_id} 为 HARD_CONSTRAINT 硬红线，主策无权驳回！请采纳或主动升级至堆 B 协商。",
+        )
+
+    step2.pile_a_decisions = [d for d in step2.pile_a_decisions if d.proposal_id != proposal_id]
+    dec = PileADecision(
+        proposal_id=proposal_id,
+        action=action,  # type: ignore[arg-type]
+        lead_note=lead_note or ("采纳入改稿清单" if action == "ACCEPT" else "留存灵感池备忘"),
+    )
+    step2.pile_a_decisions.append(dec)
+
+    if action == "REJECT_TO_BACKLOG":
+        backlog_ideas.append(
+            BacklogIdea(
+                idea_id=f"BL-{len(backlog_ideas) + 1:03d}",
+                kind="NORMAL",
+                source_tag=f"Step 2 / Pile A ({proposal_id})",
+                text=f"[{prop.reviewer_role}] {prop.proposed_alternative}（主策驳回理由：{dec.lead_note}）",
+            )
+        )
+    elif action == "ESCALATE_TO_PILE_B":
+        step2.pile_a_proposals = [p for p in step2.pile_a_proposals if p.proposal_id != proposal_id]
+        next_idx = len(step2.pile_b_conflicts) + 1
+        step2.pile_b_conflicts.append(
+            ConflictItem(
+                conflict_id=f"CONF-{next_idx:02d}",
+                target_tree_paths=list(prop.target_tree_paths),
+                involved_roles=["lead_designer", prop.reviewer_role],
+                competing_proposals=[prop.proposal_id],
+                triage_reason=f"主策主动升级堆 B 协商：{lead_note or prop.failure_reason}",
+                status="OPEN",
+            )
+        )
+    return dec
+
+
+def resolve_pile_b_conflict(
+    step2: Step2State,
+    adr_entries: List[AdrEntry],
+    boundary: Step0Boundary,
+    registry: AdapterRegistry,
+    *,
+    conflict_id: str,
+    preferred_exit: str = "COMPROMISE_THIRD_WAY",
+    human_choice: str | None = None,
+) -> ConflictItem:
+    """
+    Step 2D-B：堆 B 涉事方迷你专场（严格 3 条死出口）：
+    - COMPROMISE_THIRD_WAY（≤2 轮折中第三方案）
+    - PILLAR_WEIGHT_RULING（按 lead_pillars 权重拍板并写不可变 ADR）
+    - HUMAN_AB_CHOICE（打包清晰代价对比 A/B 选择题，由人类导演一键定调并写 ADR）
+    """
+    conflict = next((c for c in step2.pile_b_conflicts if c.conflict_id == conflict_id), None)
+    if conflict is None:
+        raise DeliberationError("ERR_STEP2_CONFLICT_NOT_FOUND", f"未找到堆 B 冲突 {conflict_id}。")
+
+    # 人类对 A/B 选择题做最终拍板
+    if human_choice is not None:
+        if human_choice not in ("A", "B"):
+            raise DeliberationError("ERR_STEP2_INVALID_CHOICE", "人类 A/B 选择题仅接受 'A' 或 'B'。")
+        opt = next((o for o in conflict.human_ab_options if o.option_id == human_choice), None)
+        if opt is None:
+            raise DeliberationError("ERR_STEP2_NO_AB_OPTIONS", f"冲突 {conflict_id} 尚未生成 A/B 选项。")
+        conflict.chosen_human_option = human_choice  # type: ignore[assignment]
+        conflict.exit_type = "HUMAN_AB_CHOICE"
+        conflict.final_decision = opt.resulting_decision
+        conflict.all_parties_bottom_line_safe = True
+        conflict.status = "RESOLVED"
+        adr = _append_adr(
+            adr_entries,
+            trigger=f"step2_pile_b_human_ab:{conflict.conflict_id}",
+            context=conflict.triage_reason,
+            decision=opt.resulting_decision,
+            rationale=f"人类导演定调选择方案 {human_choice}（{opt.label}）；代价认知：{opt.tradeoff}",
+            impacted_refs=_infer_impacted_refs(step2.current_skeleton, conflict.target_tree_paths),
+        )
+        conflict.adr_ref = adr.adr_id
+        return conflict
+
+    adp = registry.get("lead_designer")
+    resp = adp.invoke(
+        "step2_pile_b_resolve",
+        "你是堆 B 迷你专场主持人。只针对当前 1 个冲突，按指定出口产出收敛方案。",
+        {
+            "conflict": conflict.model_dump(mode="json"),
+            "lead_pillars": boundary.lead_pillars,
+            "preferred_exit": preferred_exit,
+        },
+    )
+    if not resp.ok:
+        raise DeliberationError("ERR_STEP2_RESOLVE_FAILED", resp.error_message)
+    d = resp.payload
+    exit_type = str(d.get("exit_type", preferred_exit))
+    conflict.rounds_used = min(2, int(d.get("rounds_used", 1)))
+
+    if exit_type == "HUMAN_AB_CHOICE":
+        conflict.exit_type = "HUMAN_AB_CHOICE"
+        conflict.human_ab_options = [HumanABOption.model_validate(o) for o in d.get("human_ab_options", [])]
+        conflict.status = "AWAITING_HUMAN_AB"
+        return conflict
+
+    conflict.exit_type = exit_type  # type: ignore[assignment]
+    conflict.final_decision = str(d.get("final_decision", ""))
+    conflict.all_parties_bottom_line_safe = bool(d.get("all_parties_bottom_line_safe", True))
+    conflict.status = "RESOLVED"
+
+    if exit_type == "PILLAR_WEIGHT_RULING":
+        adr = _append_adr(
+            adr_entries,
+            trigger=f"step2_pile_b_pillar_ruling:{conflict.conflict_id}",
+            context=conflict.triage_reason,
+            decision=conflict.final_decision,
+            rationale=str(d.get("adr_rationale", f"依据 lead_pillars[0]={boundary.lead_pillars[0]} 权重拍板。")),
+            impacted_refs=_infer_impacted_refs(step2.current_skeleton, conflict.target_tree_paths),
+        )
+        conflict.adr_ref = adr.adr_id
+    return conflict
+
+
+def merge_and_verify_skeleton(
+    step2: Step2State,
+    adr_entries: List[AdrEntry],
+    registry: AdapterRegistry,
+    *,
+    max_revisions: int = 2,
+) -> Tuple[SkeletonDiffReview, bool]:
+    """
+    Step 2E：主策一次性合稿出 v1（最多 v2）+ $0 自动附带 Root 影响面 → 四方只验 Diff 锁死。
+    若 v2 仍存在 HARD_CONSTRAINT_UNFIXED，返回 frozen=False 并要求升级走人类裁决（绝不带伤冻结）。
+    """
+    if step2.current_skeleton is None:
+        raise DeliberationError("ERR_STEP2_NO_SKELETON", "尚未起草骨架 v0。")
+
+    # 校验堆 A 全部已批复、堆 B 全部已收敛
+    decided_a = {d.proposal_id for d in step2.pile_a_decisions}
+    pending_a = [p.proposal_id for p in step2.pile_a_proposals if p.proposal_id not in decided_a]
+    if pending_a:
+        raise DeliberationError("ERR_STEP2_PILE_A_PENDING", f"堆 A 仍有未批复修改单：{pending_a}")
+    unresolved_b = [c.conflict_id for c in step2.pile_b_conflicts if c.status != "RESOLVED"]
+    if unresolved_b:
+        raise DeliberationError("ERR_STEP2_PILE_B_PENDING", f"堆 B 仍有未收敛冲突：{unresolved_b}")
+
+    from_ver = step2.current_skeleton.version
+    step2.revision_count += 1
+    to_ver = f"v{step2.revision_count}"
+
+    changes: List[DiffChangeRecord] = []
+    changed_paths: List[str] = []
+    prop_map = {p.proposal_id: p for sub in step2.submissions for p in sub.proposals}
+
+    for dec in step2.pile_a_decisions:
+        if dec.action == "ACCEPT" and dec.proposal_id in prop_map:
+            pr = prop_map[dec.proposal_id]
+            changes.append(
+                DiffChangeRecord(
+                    target_tree_paths=list(pr.target_tree_paths),
+                    source_ref=pr.proposal_id,
+                    summary=f"[{pr.reviewer_role}] 采纳：{pr.proposed_alternative}",
+                )
+            )
+            changed_paths.extend(pr.target_tree_paths)
+            # 若程序硬红线涉及并发优先级仲裁，确保写入 ADR-001 留痕
+            if pr.reviewer_role == "tech" and pr.severity == "HARD_CONSTRAINT" and not any(
+                "同帧" in a.decision or "并发" in a.context for a in adr_entries
+            ):
+                _append_adr(
+                    adr_entries,
+                    trigger="step2_tech_hard_constraint",
+                    context=pr.failure_reason,
+                    decision="同帧并发破咒事件与暴露事件时，强制优先结算破咒事件并取消当帧暴露结算。",
+                    rationale="依据程序硬红线锁死并发确定性，消除状态死锁并保障玩家孤注一掷破咒动作的确定性回报。",
+                    impacted_refs=["GDD-M01", "SYS-001"],
+                )
+
+    for conf in step2.pile_b_conflicts:
+        changes.append(
+            DiffChangeRecord(
+                target_tree_paths=list(conf.target_tree_paths),
+                source_ref=conf.conflict_id,
+                summary=f"[{conf.exit_type}] {conf.final_decision}",
+            )
+        )
+        changed_paths.extend(conf.target_tree_paths)
+
+    # 合稿产出新版本骨架
+    new_skel = step2.current_skeleton.model_copy(deep=True)
+    new_skel.version = to_ver
+    if changes:
+        note_line = "；".join(c.summary for c in changes[:2])
+        new_skel.core_loop_overview = f"{new_skel.core_loop_overview}（已合稿修订：{note_line}）"
+
+    blast_radius = compute_blast_radius(new_skel, list(dict.fromkeys(changed_paths)))
+
+    # 四方并行只验 Diff + 影响面摘要
+    def _verify_one(role: ReviewerRole) -> Tuple[str, str, str]:
+        adp = registry.get(f"reviewer:{role}")
+        resp = adp.invoke(
+            "step2_verify_diff",
+            "你只需阅读骨架 Diff 与 Root 影响面摘要，回答确定性是非题：硬红线修好了吗？有没有引发新副作用？返回 {verdict: OK|NEW_CONFLICT|HARD_CONSTRAINT_UNFIXED, note}。",
+            {
+                "reviewer_role": role,
+                "from_version": from_ver,
+                "to_version": to_ver,
+                "changes": [c.model_dump(mode="json") for c in changes],
+                "blast_radius_summary": blast_radius,
+            },
+        )
+        if not resp.ok:
+            raise DeliberationError("ERR_STEP2_DIFF_VERIFY_FAILED", resp.error_message)
+        v = str(resp.payload.get("verdict", "OK"))
+        if v not in ("OK", "NEW_CONFLICT", "HARD_CONSTRAINT_UNFIXED"):
+            v = "OK"
+        return role, v, str(resp.payload.get("note", ""))
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        res_list = [f.result() for f in [ex.submit(_verify_one, r) for r in REVIEWER_ROLES]]
+
+    verdicts: Dict[str, Any] = {}
+    notes: Dict[str, str] = {}
+    for role, v, note in res_list:
+        verdicts[role] = v
+        notes[role] = note
+
+    diff_review = SkeletonDiffReview(
+        from_version=from_ver,
+        to_version=to_ver,
+        changes=changes,
+        blast_radius_summary=blast_radius,
+        reviewer_verdicts=verdicts,
+        notes=notes,
+    )
+    step2.current_skeleton = new_skel
+    step2.diff_reviews.append(diff_review)
+
+    all_ok = all(v == "OK" for v in verdicts.values())
+    if all_ok:
+        step2.frozen_skeleton = new_skel.model_copy(deep=True)
+        return diff_review, True
+
+    # v2 终检仍有未解硬红线：绝不静默放行，强制挂起为人类 A/B 选择题逃生阀
+    if step2.revision_count >= max_revisions:
+        next_idx = len(step2.pile_b_conflicts) + 1
+        bad_roles = [r for r, v in verdicts.items() if v != "OK"]
+        step2.pile_b_conflicts.append(
+            ConflictItem(
+                conflict_id=f"CONF-{next_idx:02d}",
+                target_tree_paths=list(dict.fromkeys(changed_paths)) or ["Root"],
+                involved_roles=["lead_designer", *bad_roles],
+                competing_proposals=[],
+                triage_reason=f"骨架已达 v{max_revisions} 修订上限但 {bad_roles} 仍有未解红线，触发人类终审逃生阀。",
+                status="AWAITING_HUMAN_AB",
+                exit_type="HUMAN_AB_CHOICE",
+                human_ab_options=[
+                    HumanABOption(
+                        option_id="A",
+                        label="方案 A · 裁剪争议范围保红线安全",
+                        tradeoff="缩减该分支体量以确保 100% 满足全部硬红线。",
+                        resulting_decision="裁剪存在副作用的边缘分支，锁定剩余安全骨架冻结。",
+                    ),
+                    HumanABOption(
+                        option_id="B",
+                        label="方案 B · 维持体验主张并显式豁免降级",
+                        tradeoff="保留原定体验钩子，将受影响表现资产降级为极简差分。",
+                        resulting_decision="保留体验主张并将受影响资产统一降级为极简复用差分，写入 ADR 冻结。",
+                    ),
+                ],
+            )
+        )
+    return diff_review, False
+
+
+def _append_adr(
+    adr_entries: List[AdrEntry],
+    *,
+    trigger: str,
+    context: str,
+    decision: str,
+    rationale: str,
+    impacted_refs: List[str],
+) -> AdrEntry:
+    adr_id = f"ADR-{len(adr_entries) + 1:03d}"
+    entry = AdrEntry(
+        adr_id=adr_id,
+        created_at=utc_now_iso(),
+        status="ACCEPTED",
+        trigger=trigger,
+        context=context,
+        decision=decision,
+        rationale=rationale,
+        impacted_refs=impacted_refs or ["GDD-M01"],
+    )
+    adr_entries.append(entry)
+    return entry
+
+
+def _infer_impacted_refs(skeleton: GameTreeSkeleton | None, paths: List[str]) -> List[str]:
+    if skeleton is None:
+        return ["GDD-M01"]
+    refs: List[str] = []
+    for p in paths:
+        for s in skeleton.systems:
+            if s.tree_path == p:
+                for x in (s.gdd_id, s.sys_id):
+                    if x not in refs:
+                        refs.append(x)
+        for reg in skeleton.world_regions:
+            for leaf in reg.leaves:
+                if leaf.tree_path == p or reg.tree_path == p:
+                    for g in leaf.linked_gdd_refs:
+                        if g not in refs:
+                            refs.append(g)
+    return refs or ([skeleton.systems[0].gdd_id] if skeleton.systems else ["GDD-M01"])

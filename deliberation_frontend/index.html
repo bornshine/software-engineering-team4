@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>讨论层 · 沉静牌桌工作台 (Deliberation Plane v2.1)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 极简牌桌暗角边框装饰（极克制，不抢主内容） -->
+    <div class="table-corners" aria-hidden="true">
+      <span class="tc tl"></span><span class="tc tr"></span>
+      <span class="tc bl"></span><span class="tc br"></span>
+    </div>
+
+    <!-- 极简无框顶栏 -->
+    <header class="topbar">
+      <div class="top-left">
+        <span class="brand-suit" aria-hidden="true">✦</span>
+        <select id="project-select" class="quiet-select" title="切换项目"></select>
+        <span id="meta-sub" class="meta-sub">v1.0.0</span>
+        <button id="btn-new-project" class="quiet-btn">+ 开新局</button>
+      </div>
+
+      <nav class="step-nav" id="step-nav" aria-label="六步流程"></nav>
+
+      <div class="top-right">
+        <button id="btn-sound" class="quiet-btn" title="切换轻拟音反馈">拟音 开</button>
+        <button id="btn-archive" class="quiet-btn">牌盒档案</button>
+      </div>
+    </header>
+
+    <!-- 主牌桌舞台：全流程统一围绕「卡牌与牌桌」展开 -->
+    <main id="stage" class="stage"></main>
+
+    <!-- 轻量提示浮标 -->
+    <div id="toast-root" class="toast-root"></div>
+  </div>
+
+  <!-- 按需展开的右侧安静抽屉 -->
+  <div id="drawer-backdrop" class="backdrop hidden"></div>
+  <aside id="side-drawer" class="drawer hidden" aria-hidden="true">
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawer-title">牌盒档案</h3>
+        <p id="drawer-subtitle" class="drawer-sub">按需翻阅已收纳的细节，不影响主牌桌专注</p>
+      </div>
+      <button id="btn-close-drawer" class="icon-close" aria-label="关闭">×</button>
+    </div>
+    <div id="drawer-tabs" class="drawer-tabs"></div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- 居中精装牌面详情弹层 -->
+  <div id="modal-backdrop" class="backdrop hidden"></div>
+  <div id="modal-box" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <div>
+        <h3 id="modal-title">牌面详情</h3>
+        <p id="modal-subtitle" class="drawer-sub"></p>
+      </div>
+      <button id="btn-close-modal" class="icon-close" aria-label="关闭">×</button>
+    </div>
+    <div id="modal-body" class="modal-body"></div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
