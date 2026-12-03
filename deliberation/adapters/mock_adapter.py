@@ -856,8 +856,8 @@ class MockRuntimeAdapter:
                         "reviewer_role": "tech",
                         "severity": "HARD_CONSTRAINT",
                         "target_tree_paths": ["SYSTEMS/SYS-001", "SYSTEMS/SYS-002"],
-                        "failure_reason": "破除印记与终局暴露可能在同一结算帧并发，未锁定优先级会导致状态死锁。",
-                        "proposed_alternative": "在骨架与交互矩阵中明确同帧并发时「破咒事件优先于暴露事件」并落盘 ADR。",
+                        "failure_reason": "「化解危机」与「暴露失败」可能在同一回合同时触发，若不提前定好先后规则会导致结算死锁。",
+                        "proposed_alternative": "提前约定：同一回合同时触发时，优先按「化解危机」结算，并记入项目决策。",
                     }
                 ],
             }
@@ -887,7 +887,7 @@ class MockRuntimeAdapter:
             clusters.append(
                 {
                     "proposal_ids": [p_com["proposal_id"], p_nar["proposal_id"]],
-                    "reason": "商业要求开局 60 秒快节奏交互钩子 ↔ 叙事要求克制悬疑铺垫，在开场节奏上直接语义互斥。",
+                    "reason": "玩家视角希望开局 60 秒立刻给交互爽点，而叙事希望留 90 秒做悬疑铺垫，两者在开场节奏上冲突。",
                 }
             )
         return {"semantic_conflicts": clusters}
@@ -1322,10 +1322,31 @@ class MockRuntimeAdapter:
             return echoes[disc]
 
         topic = _short_topic(seed)
-        return {
-            "summary": f"围绕「{topic}」的克制高张力 2D 博弈体验，{disc} 全表聚焦清晰代价反馈与风格统一。",
-            "anti_examples": ["绝不做成写实 3A 重资产堆料。", "绝不做成无交互单向播片或失控数值刷子。"],
+        generic_echoes = {
+            "system": {
+                "summary": f"围绕「{topic}」搭建紧凑的回合博弈循环，每一步高收益操作都有直观的代价反馈，规则简单但值得反复琢磨。",
+                "anti_examples": ["绝不做成无脑堆数值刷装备的系统。", "绝不做成规则冗长、前期要读满屏教程的复杂界面。"],
+            },
+            "narrative": {
+                "summary": f"聚焦「{topic}」里人物之间克制而带钩子的对话试探，用具体事件推进悬念，避免空洞说教。",
+                "anti_examples": ["绝不写成只点「下一步」的无交互纯电子小说。", "绝不塞入喧宾夺主的冗长世界观百科。"],
+            },
+            "art": {
+                "summary": f"用轻量风格化 2D 画面突出「{topic}」的氛围与主次层次，靠表情差分和清晰视觉警示撑起表现力。",
+                "anti_examples": ["绝不做重资产写实 3D 或过度花哨的光效堆砌。", "绝不为过场动画消耗过多美术制作量。"],
+            },
+            "audio": {
+                "summary": f"以克制有留白的背景音衬托「{topic}」的情绪张力，在关键抉择和危机迫近时给出干脆利落的音效提示。",
+                "anti_examples": ["绝不全程铺满喧闹密集的打击乐。", "绝不做无触发意义的装饰性长音频。"],
+            },
         }
+        return generic_echoes.get(
+            disc,
+            {
+                "summary": f"围绕「{topic}」保持克制高张力的 2D 体验与清晰反馈。",
+                "anti_examples": ["绝不做成重资产堆料或无交互播片。"],
+            },
+        )
 
     # ---- Step 4B：异构轻量体验与保真审计 ----
     def _handle_step4_experience_audit(self, data: Dict[str, Any]) -> Dict[str, Any]:
@@ -1337,7 +1358,7 @@ class MockRuntimeAdapter:
         )
         return {
             "issues": [],
-            "auditor_notes": "首 5 分钟学习曲线平滑，ANCHOR 高光位记忆点明确，四工种整表反向复述语义高度对齐，纯 What 抽象层无代码架构渗透。",
+            "auditor_notes": "前 5 分钟上手顺滑，核心玩法记忆点明确，程序、叙事、美术、音频四个部门的设计方向完全一致，且没有未填占位项或多余的代码细节。",
             "golden_sparks": [
                 {
                     "source_tag": "Step 4 / SYS-002",

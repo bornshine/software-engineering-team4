@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>讨论层 · 沉静卡牌桌工作台</title>
+  <title>游戏策划牌桌</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- 极简无框顶栏：无项目时隐藏左上角切换器，保持绝对干净 -->
+    <!-- 极简顶栏：无项目时隐藏左上角项目切换器 -->
     <header class="topbar">
       <div class="top-left">
         <div id="project-switcher" class="project-switcher hidden" title="切换项目">
@@ -17,14 +17,14 @@
           <span class="select-caret" aria-hidden="true">▾</span>
         </div>
         <span id="meta-sub" class="meta-sub hidden"></span>
-        <button id="btn-new-project" class="quiet-btn hidden">+ 开新局</button>
+        <button id="btn-new-project" class="quiet-btn hidden">+ 新建项目</button>
       </div>
 
-      <nav class="step-nav" id="step-nav" aria-label="六步流程"></nav>
+      <nav class="step-nav" id="step-nav" aria-label="设计步骤"></nav>
 
       <div class="top-right">
-        <button id="btn-sound" class="quiet-btn" title="切换轻拟音反馈">拟音 开</button>
-        <button id="btn-archive" class="quiet-btn hidden">牌盒档案</button>
+        <button id="btn-sound" class="quiet-btn" title="切换轻交互音效">音效 开</button>
+        <button id="btn-archive" class="quiet-btn hidden">项目记录</button>
       </div>
     </header>
 
@@ -35,13 +35,13 @@
     <div id="toast-root" class="toast-root"></div>
   </div>
 
-  <!-- 按需展开的右侧安静抽屉 -->
+  <!-- 按需展开的右侧项目记录抽屉 -->
   <div id="drawer-backdrop" class="backdrop hidden"></div>
   <aside id="side-drawer" class="drawer hidden" aria-hidden="true">
     <div class="drawer-head">
       <div>
-        <h3 id="drawer-title">牌盒档案</h3>
-        <p id="drawer-subtitle" class="drawer-sub">按需翻阅已收纳的细节，不影响主牌桌专注</p>
+        <h3 id="drawer-title">项目记录</h3>
+        <p id="drawer-subtitle" class="drawer-sub">随时查看项目背景、决策历史与导出文件</p>
       </div>
       <button id="btn-close-drawer" class="icon-close" aria-label="关闭">×</button>
     </div>
@@ -49,12 +49,12 @@
     <div id="drawer-body" class="drawer-body"></div>
   </aside>
 
-  <!-- 居中精装详情弹层 -->
+  <!-- 居中详情弹层 -->
   <div id="modal-backdrop" class="backdrop hidden"></div>
   <div id="modal-box" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-head">
       <div>
-        <h3 id="modal-title">牌面详情</h3>
+        <h3 id="modal-title">方案详情</h3>
         <p id="modal-subtitle" class="drawer-sub"></p>
       </div>
       <button id="btn-close-modal" class="icon-close" aria-label="关闭">×</button>

@@ -1,20 +1,29 @@
 /* ============================================================================
-   第一层讨论层 · 沉静卡牌桌交互前端
-   - Step 0：默认只显灵感段落大框，项目名/体量/动态排序支柱折叠可选，不露禁忌，自动判断发散
-   - Step 1：完整一段话思维风暴卡牌（无条条框框、不截断、点击详情展开拆解）
-   - Step 2~5：全流程统一卡牌隐喻与渐进式披露
+   游戏策划牌桌 · 极简易读交互前端
+   - 面向零基础初次使用者：全部采用直白易懂的自然中文，隐藏底层工程术语
+   - 视觉统一：深炭牌桌 + 哑光香槟金 + 高对比清晰排版 + 渐进式展开细节
    ============================================================================ */
 
 (() => {
   const PILLAR_ZH = { narrative: "叙事", gameplay: "玩法", art: "美术", audio: "音频" };
   const PILLAR_SUIT = { narrative: "✦", gameplay: "◆", art: "◈", audio: "♪" };
   const ALL_PILLARS = ["narrative", "gameplay", "art", "audio"];
+
+  const SCOPE_ZH = {
+    indie_stylized_2d: "小型 2D 独立游戏",
+    micro_2d: "超轻量 2D 小游戏",
+    indie_light_25d: "轻 2.5D 风格化游戏",
+  };
+  const IDEATION_ZH = {
+    diverge: "多角度发散脑洞",
+    refine: "紧扣原设微调",
+  };
   const ROLE_ZH = {
-    lead_designer: "主策",
-    commercial_player: "商业/玩家",
-    narrative: "常驻叙事",
-    tech: "程序",
-    art: "美术",
+    lead_designer: "主策划",
+    commercial_player: "玩家视角",
+    narrative: "叙事策划",
+    tech: "程序评估",
+    art: "美术评估",
   };
   const ROLE_SUIT = {
     lead_designer: "★",
@@ -26,13 +35,24 @@
   const DISC_ZH = { system: "程序系统", narrative: "叙事文案", art: "美术视觉", audio: "音频声景" };
   const DISC_SUIT = { system: "⬡", narrative: "✦", art: "◈", audio: "♪" };
 
+  const PILE_A_DECISION_ZH = {
+    ACCEPT: "已采纳",
+    REJECT_TO_BACKLOG: "暂不采用",
+    ESCALATE_TO_PILE_B: "已移入分歧讨论",
+  };
+  const EXIT_ZH = {
+    COMPROMISE_THIRD_WAY: "已采用折中方案",
+    PILLAR_WEIGHT_RULING: "已按核心方向裁定",
+    HUMAN_AB_CHOICE: "已按你的选择定调",
+  };
+
   const STEPS = [
-    { key: "step0", label: "灵感定界" },
-    { key: "step1", label: "思维风暴" },
-    { key: "step2", label: "圆桌审牌" },
-    { key: "step3", label: "展开牌组" },
-    { key: "step4", label: "检印审计" },
-    { key: "step5", label: "封缄牌盒" },
+    { key: "step0", label: "写灵感" },
+    { key: "step1", label: "选点子" },
+    { key: "step2", label: "评审方案" },
+    { key: "step3", label: "展开设计" },
+    { key: "step4", label: "质量体检" },
+    { key: "step5", label: "确认定稿" },
   ];
 
   const state = {
@@ -49,7 +69,7 @@
     sse: null,
   };
 
-  /* ---------------- 轻量 WebAudio 合成拟音 ---------------- */
+  /* ---------------- 轻量 WebAudio 交互音效 ---------------- */
   let audioCtx = null;
   function playTone(kind) {
     if (!state.soundOn) return;
@@ -222,9 +242,8 @@
 
     const hasProjects = state.projects.length > 0;
     switcher.classList.toggle("hidden", !hasProjects);
-    // Step 1 主舞台已有支柱标题，顶栏不再重复占宽，保持 1280px 依然舒展留白
-    const showMetaSub = hasProjects && state.session && state.viewStep !== "step1" && state.viewStep !== "step0";
-    metaSub.classList.toggle("hidden", !showMetaSub);
+    const showVersion = hasProjects && state.session && state.viewStep !== "step1" && state.viewStep !== "step0";
+    metaSub.classList.toggle("hidden", !showVersion);
     btnNew.classList.toggle("hidden", !hasProjects);
     btnArchive.classList.toggle("hidden", !state.session);
 
@@ -240,7 +259,7 @@
     }
 
     const s = state.session;
-    metaSub.textContent = showMetaSub && s ? s.spec_version : "";
+    metaSub.textContent = showVersion && s ? s.spec_version : "";
 
     const nav = $("step-nav");
     nav.innerHTML = "";
@@ -260,7 +279,7 @@
       nav.appendChild(btn);
     }
 
-    $("btn-sound").textContent = state.soundOn ? "拟音 开" : "拟音 关";
+    $("btn-sound").textContent = state.soundOn ? "音效 开" : "音效 关";
   }
 
   function renderAll() {
@@ -275,60 +294,59 @@
     else renderStep5(stage);
   }
 
-  /* ---------------- Step 0 · 极简灵感入口（只显灵感段落，下方可选设定折叠展开） ---------------- */
+  /* ---------------- Step 0 · 写灵感（极简入口，零专业术语） ---------------- */
   function renderStep0(container) {
     let optOpen = false;
-    // 空数组代表由系统按灵感自动推断支柱权重；手选后优先级高的自动动态排在最前面
     let pickedPillars = [];
 
     container.innerHTML = `
       <section class="step0-wrap">
         <div class="cue-block">
-          <h2>写下你的游戏灵感</h2>
-          <p>直接输入一段想法即可发牌开始思维风暴，系统会自动判断是否发散并推断核心支柱</p>
+          <h2>写下你的游戏想法</h2>
+          <p>不需要写得很完整，先写几句核心脑洞，系统会自动帮你发散出几个玩法方向</p>
         </div>
 
         <div class="game-card gold-card contract-card">
           <div class="card-ribbon">
-            <span class="ribbon-tag">✦ 灵感入口</span>
-            <button class="quiet-btn" id="s0-fill-demo">填入一段示例</button>
+            <span class="ribbon-tag">✦ 你的游戏想法</span>
+            <button class="quiet-btn" id="s0-fill-demo">试试示例想法</button>
           </div>
 
           <textarea
             id="s0-nl"
             class="hero-textarea"
-            placeholder="想到什么就直接写在这里，例如：想做一个雨夜复古当铺小游戏，客人来典当记忆换线索，但我每收下一段记忆都会忘掉一件自己的往事……"
+            placeholder="想到什么就直接写在这里，比如：想做一个雨夜复古当铺小游戏，客人来典当记忆换线索，但我每收下一段记忆都会忘掉一件关于自己的往事……"
           ></textarea>
 
           <div>
             <button type="button" class="opt-toggle" id="s0-opt-toggle">
-              <span id="s0-opt-caret">▸</span> 可选设定（项目名称 / 体量 / 抽卡模式 / 主导支柱）
+              <span id="s0-opt-caret">▸</span> 更多设置（项目名称、开发规模、创意方式、侧重方向，均可不填）
             </button>
 
             <div id="s0-opt-panel" class="opt-panel hidden">
               <div class="field-grid cols-3">
                 <div class="field">
-                  <label>项目名称（留空自动提炼）</label>
-                  <input id="s0-name" class="input" placeholder="如：雨夜记忆当铺" />
+                  <label>项目名称</label>
+                  <input id="s0-name" class="input" placeholder="留空则自动起名" />
                 </div>
                 <div class="field">
-                  <label>体量档位</label>
+                  <label>开发规模</label>
                   <select id="s0-scope" class="select-box">
-                    <option value="indie_stylized_2d">风格化 2D 独立</option>
-                    <option value="micro_2d">极简微体量 2D</option>
-                    <option value="indie_light_25d">轻 2.5D 风格化</option>
+                    <option value="indie_stylized_2d">小型 2D 独立游戏（推荐）</option>
+                    <option value="micro_2d">超轻量 2D 小游戏</option>
+                    <option value="indie_light_25d">轻 2.5D 风格化游戏</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label>抽卡模式</label>
+                  <label>创意方式</label>
                   <select id="s0-ideation" class="select-box">
-                    <option value="auto">自动判断（推荐）</option>
-                    <option value="diverge">思维风暴发散（5+1 张）</option>
-                    <option value="refine">原意精炼对照（3 张）</option>
+                    <option value="auto">自动决定（推荐）</option>
+                    <option value="diverge">头脑风暴（给 5 个不同方向）</option>
+                    <option value="refine">紧扣原设（保留原意 + 2 个微调）</option>
                   </select>
                 </div>
                 <div class="field full">
-                  <label>主导支柱优先级（高优先级自动排在最左，最多 2 个，留空自动推断）</label>
+                  <label>最看重哪些方向<span class="field-note">（最多选 2 项，优先级高的自动排在最左；不选则自动判断）</span></label>
                   <div class="pillar-picker" id="s0-pillars"></div>
                 </div>
               </div>
@@ -336,14 +354,14 @@
           </div>
 
           <div class="form-footer">
-            <span class="panel-hint" id="s0-hint">未展开可选设定时，将全自动推断名称、支柱与发散模式</span>
-            <button id="s0-submit" class="primary-btn">洗牌发牌 →</button>
+            <span class="panel-hint" id="s0-hint">其余选项留空时，系统会根据你的想法自动安排</span>
+            <button id="s0-submit" class="primary-btn">生成创意牌 →</button>
           </div>
         </div>
       </section>
     `;
 
-    // 动态排序渲染：已选支柱永远按优先级 1 > 2 排在最左侧，未选的排在分隔符后面
+    // 动态排序：已选方向永远按优先级 1 > 2 排在最左侧，未选的排在分隔符后面
     function renderPillarChips() {
       const box = $("s0-pillars");
       box.innerHTML = "";
@@ -359,7 +377,7 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "pillar-chip picked";
-        btn.title = "点击移除该支柱";
+        btn.title = "点击取消选择";
         btn.textContent = `${idx + 1}. ${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
         btn.onclick = () => {
           playTone("pick");
@@ -380,7 +398,7 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "pillar-chip";
-        btn.title = "点击设为优先支柱";
+        btn.title = "点击设为优先方向";
         btn.textContent = `${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
         btn.onclick = () => {
           playTone("pick");
@@ -395,8 +413,8 @@
       });
 
       $("s0-hint").textContent = pickedPillars.length
-        ? `当前支柱优先级：${pickedPillars.map((p, i) => `${i + 1}.${PILLAR_ZH[p]}`).join(" > ")}`
-        : "留空选项将由系统自动推断";
+        ? `当前优先方向：${pickedPillars.map((p, i) => `${i + 1}.${PILLAR_ZH[p]}`).join(" > ")}`
+        : "其余选项留空时，系统会根据你的想法自动安排";
     }
     renderPillarChips();
 
@@ -416,13 +434,13 @@
     $("s0-submit").onclick = async () => {
       const text = $("s0-nl").value.trim();
       if (!text) {
-        toast("先写一句话游戏灵感吧", "err");
+        toast("先随便写几句游戏想法吧", "err");
         $("s0-nl").focus();
         return;
       }
       const btn = $("s0-submit");
       btn.disabled = true;
-      btn.textContent = "解析灵感并发牌中…";
+      btn.textContent = "正在生成创意牌…";
       try {
         const data = await api("POST", "/api/projects", {
           project_name: $("s0-name").value.trim(),
@@ -435,18 +453,18 @@
         });
         await refreshProjectsList();
         applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
-        const modeLabel = data.session.boundary?.ideation_mode === "refine" ? "原意精炼对照" : "纯角度思维风暴";
+        const modeLabel = IDEATION_ZH[data.session.boundary?.ideation_mode] || "多角度发散脑洞";
         const isAuto = $("s0-ideation").value === "auto";
-        toast(isAuto ? `已自动判定为「${modeLabel}」，手牌已发上桌` : `已进入「${modeLabel}」，手牌已发上桌`, "ok");
+        toast(isAuto ? `已按你的想法自动采用「${modeLabel}」` : `已生成「${modeLabel}」创意牌`, "ok");
       } catch (err) {
         toast(err.message, "err");
         btn.disabled = false;
-        btn.textContent = "洗牌发牌 →";
+        btn.textContent = "生成创意牌 →";
       }
     };
   }
 
-  /* ---------------- Step 1 · 思维风暴牌桌（一段话完整可读 + 点击看详情） ---------------- */
+  /* ---------------- Step 1 · 选点子（一段完整脑洞 + 直白交互引导） ---------------- */
   function renderStep1(container) {
     const s = state.session;
     const ps = activePillarState();
@@ -476,11 +494,12 @@
         const isSub = state.pickSubIds.includes(c.card_id);
         const dotCls = c.feasibility === "GREEN" ? "ok" : "warn";
         const pitchText = c.pitch || `${c.core_verb}；${c.tension_tradeoff}`;
+
         const footLeft = isMain
-          ? `<span class="card-role-mark">已选 · 主卡</span>`
+          ? `<span class="card-role-mark">★ 主方向</span>`
           : isSub
-            ? `<span class="card-role-mark sub">已选 · 副卡</span>`
-            : `<span>${c.feasibility === "GREEN" ? "可行" : "可缩水"}</span>`;
+            ? `<span class="card-role-mark sub">＋ 补充点子</span>`
+            : `<span class="card-status ${dotCls}">${c.feasibility === "GREEN" ? "易落地" : "需精简"}</span>`;
 
         const cls = [
           "game-card interactive play-card",
@@ -493,8 +512,8 @@
         return `
           <article class="${cls}" data-card-id="${esc(c.card_id)}" style="animation-delay:${i * 55}ms;">
             <div class="card-top">
-              <span class="angle-tag">${suit} ${esc(c.angle_name)}${c.is_wildcard ? " · 突变" : ""}</span>
-              <span class="status-dot ${dotCls}" title="${esc(c.feasibility)}"></span>
+              <span class="angle-tag">${suit} ${esc(c.angle_name)}${c.is_wildcard ? " · 脑洞" : ""}</span>
+              <span class="status-dot ${dotCls}" title="${c.feasibility === "GREEN" ? "体量合适，可直接落地" : "创意很棒，建议精简范围后落地"}"></span>
             </div>
             <div class="card-mid">
               <div class="card-title">${esc(c.title)}</div>
@@ -504,7 +523,7 @@
             <div class="card-foot">
               ${footLeft}
               <div class="card-mini-actions">
-                <button class="card-chip-btn${isSub ? " active" : ""}" data-act="toggle-sub" data-id="${esc(c.card_id)}">${isSub ? "✓副" : "+副"}</button>
+                <button class="card-chip-btn${isSub ? " active" : ""}" data-act="toggle-sub" data-id="${esc(c.card_id)}">${isSub ? "✓ 已补充" : "+ 补充"}</button>
                 <button class="card-chip-btn" data-act="inspect-card" data-id="${esc(c.card_id)}">详情</button>
               </div>
             </div>
@@ -514,27 +533,35 @@
       .join("");
 
     let dockExtraCls = "";
-    let captionHtml = "点牌面设为主卡，点「+副」叠加最多 2 张副卡检验融合";
-    let primaryBtnText = "检验融合";
-    let primaryAction = "fuse";
+    let captionHtml = "点击任意卡片选为「主方向」，也可以点「+ 补充」额外叠加 1~2 个点子";
+    let primaryBtnText = "请先选一张卡片";
+    let primaryAction = "single_confirm";
 
-    if (selectionMatchesFusion) {
-      if (fusion.overall === "COMPATIBLE") {
+    if (mainCard) {
+      if (subCards.length === 0) {
+        captionHtml = "只选 1 个主方向可直接进入下一步，也可以继续点「+ 补充」组合更多想法";
+        primaryBtnText = pillarIdx < pillarCount ? "选定此方向，进入下一轮 →" : "选定此方向，开始评审 →";
+        primaryAction = "single_confirm";
+      } else if (!selectionMatchesFusion) {
+        captionHtml = "已叠加补充点子，先点右侧按钮检查这几个想法之间会不会互相打架";
+        primaryBtnText = "检查能否搭配";
+        primaryAction = "fuse";
+      } else if (fusion.overall === "COMPATIBLE") {
         dockExtraCls = " compatible";
-        const reason = fusion.pair_results[0]?.reason || "单卡直通，核心循环与代价闭环清晰。";
-        captionHtml = `<span class="ok">契合度通过</span> · ${esc(reason)}`;
-        primaryBtnText = pillarIdx < pillarCount ? `锁柱 ${pillarIdx} · 发下一柱牌 →` : "锁定融合 · 进入圆桌审牌 →";
+        const reason = fusion.pair_results[0]?.reason || "这几个点子互相配合得很顺，没有玩法冲突。";
+        captionHtml = `<span class="ok">✓ 可以很好搭配</span> · ${esc(reason)}`;
+        primaryBtnText = pillarIdx < pillarCount ? "确认组合，进入下一轮 →" : "确认组合，开始评审 →";
         primaryAction = "confirm";
       } else if (fusion.overall === "ADAPTABLE") {
         const cons = fusion.pair_results.map((p) => p.adaptation_constraint).filter(Boolean).join("；");
-        captionHtml = `<span class="warn">可调和（ADAPTABLE）</span> · 约束：${esc(cons)}`;
-        primaryBtnText = "确认约束并锁定 →";
+        captionHtml = `<span class="warn">⚠ 可以搭配，但需注意：</span>${esc(cons)}`;
+        primaryBtnText = "了解并继续 →";
         primaryAction = "confirm";
       } else {
         dockExtraCls = " rejected";
         const bad = fusion.pair_results.find((p) => p.verdict === "INCOMPATIBLE");
-        captionHtml = `<span class="danger">融合拒收（INCOMPATIBLE）</span> · ${esc(bad?.reason || "节奏冲突，请换牌")}`;
-        primaryBtnText = "重新检验";
+        captionHtml = `<span class="danger">✕ 这几张思路冲突</span> · ${esc(bad?.reason || "节奏或定位互相冲突，建议换一张补充卡")}`;
+        primaryBtnText = "重新检查";
         primaryAction = "fuse";
       }
     }
@@ -543,23 +570,23 @@
       .map((idx) => {
         const sc = subCards[idx];
         return sc
-          ? `<div class="slot-chip"><span class="tag">副</span><span>${esc(sc.title)}</span><button class="rm" data-rm="${esc(sc.card_id)}">×</button></div>`
-          : `<div class="slot-chip empty">+ 可叠副卡</div>`;
+          ? `<div class="slot-chip"><span class="tag">补充</span><span>${esc(sc.title)}</span><button class="rm" data-rm="${esc(sc.card_id)}" title="移除">×</button></div>`
+          : `<div class="slot-chip empty">+ 可选补充</div>`;
       })
-      .join('<span class="fusion-op">×</span>');
+      .join('<span class="fusion-op">＋</span>');
+
+    const subtitleText = upstreamLock
+      ? `第 ${pillarIdx}/${pillarCount} 轮 · 侧重「${PILLAR_ZH[ps.pillar]}」方向 · 已选定：${upstreamLock}`
+      : `第 ${pillarIdx}/${pillarCount} 轮 · 侧重「${PILLAR_ZH[ps.pillar]}」方向 · ${IDEATION_ZH[s.boundary.ideation_mode] || "多角度发散脑洞"}`;
 
     container.innerHTML = `
       <div class="cue-block">
-        <h2>挑出有灵感的玩法切入</h2>
-        <p>${
-          upstreamLock
-            ? `已锁柱 1：${esc(upstreamLock)} · 现在为柱 ${pillarIdx}（${PILLAR_ZH[ps.pillar]}）抽牌`
-            : `支柱 ${pillarIdx}/${pillarCount}（${PILLAR_ZH[ps.pillar]}）· ${s.boundary.ideation_mode === "refine" ? "原意精炼对照" : "纯角度思维风暴"}`
-        }</p>
+        <h2>挑一个你最喜欢的游戏方向</h2>
+        <p>${esc(subtitleText)}</p>
         <div class="cue-tools">
-          <button class="quiet-btn" id="btn-reroll">↻ 换一批角度重抽</button>
-          ${s.active_pillar_index > 0 ? `<button class="quiet-btn" id="btn-unlock-p1">↶ 解锁柱 1 回溯</button>` : ""}
-          ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">废牌堆 (${deadCards.length})</button>` : ""}
+          <button class="quiet-btn" id="btn-reroll">↻ 换一批新点子</button>
+          ${s.active_pillar_index > 0 ? `<button class="quiet-btn" id="btn-unlock-p1">↶ 返回重选第 1 轮</button>` : ""}
+          ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">被筛掉的方案 (${deadCards.length})</button>` : ""}
         </div>
       </div>
 
@@ -569,10 +596,10 @@
         <div class="fusion-dock${dockExtraCls}" id="fusion-dock">
           ${
             mainCard
-              ? `<div class="slot-chip"><span class="tag">主</span><span>${esc(mainCard.title)}</span><button class="rm" data-rm="${esc(mainCard.card_id)}">×</button></div>`
-              : `<div class="slot-chip empty">点选 1 张主卡</div>`
+              ? `<div class="slot-chip"><span class="tag">主方向</span><span>${esc(mainCard.title)}</span><button class="rm" data-rm="${esc(mainCard.card_id)}" title="取消选择">×</button></div>`
+              : `<div class="slot-chip empty">点击上方卡片选 1 个主方向</div>`
           }
-          <span class="fusion-op">×</span>
+          <span class="fusion-op">＋</span>
           ${subSlotsHtml}
           <button class="primary-btn" id="btn-fusion-main" ${!mainCard ? "disabled" : ""}>${primaryBtnText}</button>
         </div>
@@ -598,7 +625,7 @@
             if (state.pickSubIds.includes(cid)) state.pickSubIds = state.pickSubIds.filter((x) => x !== cid);
             else {
               if (state.pickSubIds.length >= 2) {
-                toast("副卡最多叠加 2 张", "err");
+                toast("最多叠加 2 个补充点子", "err");
                 return;
               }
               state.pickSubIds.push(cid);
@@ -633,7 +660,7 @@
         state.pickMainId = null;
         state.pickSubIds = [];
         applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
-        toast("已换一批新角度重新发牌", "ok");
+        toast("已换一批新的创意点子", "ok");
       } catch (err) {
         toast(err.message, "err");
       }
@@ -645,7 +672,7 @@
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/unlock-pillar1`, {});
           applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
-          toast("已解锁柱 1，可重新挑牌", "ok");
+          toast("已回到第 1 轮，可以重新选择", "ok");
         } catch (err) {
           toast(err.message, "err");
         }
@@ -670,7 +697,7 @@
               main_card_id: mainCard.card_id,
               sub_card_ids: state.pickSubIds,
             }),
-            new Promise((r) => setTimeout(r, 400)),
+            new Promise((r) => setTimeout(r, 380)),
           ]);
           if (data.fusion_result?.overall === "INCOMPATIBLE") playTone("reject");
           state.dealAnimKey = 0;
@@ -682,16 +709,23 @@
         }
       } else {
         playTone("stamp");
-        btn.textContent = "锁定并推进中…";
+        btn.textContent = "正在进入下一步…";
         try {
+          // 单卡直通：自动先完成检查再锁定，避免用户无意义点两次
+          if (primaryAction === "single_confirm") {
+            await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/fuse`, {
+              main_card_id: mainCard.card_id,
+              sub_card_ids: [],
+            });
+          }
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/confirm`, {});
-          const movedToPillar2 = data.session.stage === "STEP1_CARD_PICK";
-          if (movedToPillar2) {
+          const movedToNextRound = data.session.stage === "STEP1_CARD_PICK";
+          if (movedToNextRound) {
             state.pickMainId = null;
             state.pickSubIds = [];
           }
-          applySessionPayload(data, { autoFollowStage: true, triggerDeal: movedToPillar2 });
-          toast(movedToPillar2 ? "柱 1 已锁定，已发柱 2 手牌" : "已起草骨架，进入五方圆桌审牌", "ok");
+          applySessionPayload(data, { autoFollowStage: true, triggerDeal: movedToNextRound });
+          toast(movedToNextRound ? "第 1 轮已定，已生成第 2 轮创意牌" : "方向已定，已生成方案评审意见", "ok");
         } catch (err) {
           btn.disabled = false;
           toast(err.message, "err");
@@ -702,25 +736,26 @@
 
   function openCardDetailModal(card) {
     if (!card) return;
+    const feasText = card.feasibility === "GREEN" ? "体量合适，可直接落地" : "创意出彩，建议精简范围落地";
     openModal(
-      `${card.title}（${card.angle_name}）`,
-      `底座：${card.provider_tag} · 1B 灯号：${card.feasibility}`,
+      `${card.title}`,
+      `切入角度：${card.angle_name} · ${feasText}`,
       `
-        <div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">完整想法</div><div class="v">${esc(card.pitch || "")}</div></div>
-        <div class="kv-card"><div class="k">玩家手头在干嘛（Core Verb）</div><div class="v">${esc(card.core_verb)}</div></div>
-        <div class="kv-card"><div class="k">爽点与博弈代价</div><div class="v">${esc(card.tension_tradeoff)}</div></div>
-        <div class="kv-card"><div class="k">反差钩子</div><div class="v">${esc(card.angle_hook)}</div></div>
-        <div class="kv-card"><div class="k">1B 判官评估</div><div class="v">受众：${esc(card.target_audience || "-")}<br/>评语：${esc(card.screen_note || "-")}</div></div>
+        <div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">整体玩法设想</div><div class="v">${esc(card.pitch || "")}</div></div>
+        <div class="kv-card"><div class="k">玩家核心操作</div><div class="v">${esc(card.core_verb)}</div></div>
+        <div class="kv-card"><div class="k">好玩点与风险代价</div><div class="v">${esc(card.tension_tradeoff)}</div></div>
+        <div class="kv-card"><div class="k">最抓人的记忆点</div><div class="v">${esc(card.angle_hook)}</div></div>
+        <div class="kv-card"><div class="k">可行性评估</div><div class="v">适合玩家：${esc(card.target_audience || "-")}<br/>评估说明：${esc(card.screen_note || "-")}</div></div>
         ${
           card.yellow_shrink_plan
-            ? `<div class="kv-card" style="border-color:rgba(207,160,88,0.4)"><div class="k" style="color:var(--warn)">YELLOW 缩水可行改法</div><div class="v">${esc(card.yellow_shrink_plan)}</div></div>`
+            ? `<div class="kv-card" style="border-color:rgba(207,160,88,0.4)"><div class="k" style="color:var(--warn)">轻量化落地建议</div><div class="v">${esc(card.yellow_shrink_plan)}</div></div>`
             : ""
         }
       `
     );
   }
 
-  /* ---------------- Step 2 · 五方圆桌审牌桌 ---------------- */
+  /* ---------------- Step 2 · 评审方案（清晰直白的建议与分歧拍板） ---------------- */
   function renderStep2(container) {
     const s = state.session;
     const s2 = s.step2;
@@ -745,19 +780,19 @@
                 <div>
                   <div class="opinion-head">
                     <span class="opinion-role">${rSuit} ${ROLE_ZH[p.reviewer_role] || p.reviewer_role}</span>
-                    <span class="sev-pill ${isHard ? "hard" : "soft"}">${isHard ? "硬红线" : "建议牌"}</span>
+                    <span class="sev-pill ${isHard ? "hard" : "soft"}">${isHard ? "必须解决" : "优化建议"}</span>
                   </div>
                   <div class="opinion-body" style="margin-top:10px;">${esc(p.failure_reason)}</div>
-                  <div class="opinion-alt">改法：${esc(p.proposed_alternative)}</div>
+                  <div class="opinion-alt">建议改法：${esc(p.proposed_alternative)}</div>
                 </div>
                 <div class="opinion-actions">
                   ${
                     dec
-                      ? `<span class="sev-pill ok">✓ 已批复 · ${esc(dec.action)}</span>`
+                      ? `<span class="sev-pill ok">✓ ${esc(PILE_A_DECISION_ZH[dec.action] || dec.action)}</span>`
                       : `
-                        <button class="quiet-btn gold-outline" data-pa="${esc(p.proposal_id)}" data-act="ACCEPT">收牌采纳</button>
-                        ${isHard ? "" : `<button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="REJECT_TO_BACKLOG">弃入灵感堆</button>`}
-                        <button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="ESCALATE_TO_PILE_B">送对决台</button>
+                        <button class="quiet-btn gold-outline" data-pa="${esc(p.proposal_id)}" data-act="ACCEPT">采纳建议</button>
+                        ${isHard ? "" : `<button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="REJECT_TO_BACKLOG">暂不采用</button>`}
+                        <button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="ESCALATE_TO_PILE_B">加入分歧讨论</button>
                       `
                   }
                 </div>
@@ -765,7 +800,7 @@
             `;
           })
           .join("")
-      : `<div class="panel-hint">堆 A 意见牌已全部清台。</div>`;
+      : `<div class="panel-hint">暂无待处理的单条建议。</div>`;
 
     const pileBDuels = s2.pile_b_conflicts.length
       ? s2.pile_b_conflicts
@@ -778,12 +813,12 @@
                 ? `
                   <div class="duel-arena">
                     <div class="duel-side-card">
-                      <div class="opinion-head"><span class="opinion-role">${ROLE_SUIT[leftP.reviewer_role] || ""} ${ROLE_ZH[leftP.reviewer_role]}</span><span class="sev-pill hard">${esc(leftP.proposal_id)}</span></div>
+                      <div class="opinion-head"><span class="opinion-role">${ROLE_SUIT[leftP.reviewer_role] || ""} ${ROLE_ZH[leftP.reviewer_role]}</span><span class="sev-pill soft">观点 A</span></div>
                       <div class="opinion-body">${esc(leftP.proposed_alternative)}</div>
                     </div>
                     <div class="duel-vs">VS</div>
                     <div class="duel-side-card">
-                      <div class="opinion-head"><span class="opinion-role">${ROLE_SUIT[rightP.reviewer_role] || ""} ${ROLE_ZH[rightP.reviewer_role]}</span><span class="sev-pill hard">${esc(rightP.proposal_id)}</span></div>
+                      <div class="opinion-head"><span class="opinion-role">${ROLE_SUIT[rightP.reviewer_role] || ""} ${ROLE_ZH[rightP.reviewer_role]}</span><span class="sev-pill soft">观点 B</span></div>
                       <div class="opinion-body">${esc(rightP.proposed_alternative)}</div>
                     </div>
                   </div>
@@ -798,9 +833,9 @@
                     .map(
                       (o) => `
                         <button class="game-card interactive gold-card ab-play-card" data-ab-conf="${esc(c.conflict_id)}" data-ab-opt="${esc(o.option_id)}">
-                          <span class="ribbon-tag">抉择牌 · 方案 ${esc(o.option_id)}</span>
+                          <span class="ribbon-tag">方案 ${esc(o.option_id)}</span>
                           <strong>${esc(o.label)}</strong>
-                          <p>代价：${esc(o.tradeoff)}</p>
+                          <p>需要付出的代价：${esc(o.tradeoff)}</p>
                         </button>
                       `
                     )
@@ -812,7 +847,7 @@
             return `
               <div class="game-card ${c.status !== "RESOLVED" ? "gold-card" : ""} duel-table">
                 <div class="opinion-head">
-                  <span class="opinion-role">⚔ 冲突对决台 · ${esc(c.conflict_id)}</span>
+                  <span class="opinion-role">⚔ 观点分歧</span>
                   <span class="panel-hint">${esc(c.triage_reason)}</span>
                 </div>
                 ${arenaHtml}
@@ -820,30 +855,30 @@
                 <div class="duel-exits">
                   ${
                     c.status === "RESOLVED"
-                      ? `<span class="sev-pill ok">✓ 已收敛（${esc(c.exit_type)}）</span><span class="panel-hint" style="flex:1;">${esc(c.final_decision)}</span>`
+                      ? `<span class="sev-pill ok">✓ ${esc(EXIT_ZH[c.exit_type] || "已解决")}</span><span class="panel-hint" style="flex:1;">${esc(c.final_decision)}</span>`
                       : c.status === "OPEN"
                         ? `
-                          <span class="panel-hint">三条死出口强制收敛：</span>
+                          <span class="panel-hint">选择你希望的解决方式：</span>
                           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY">出口① 折中合牌</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING">出口② 支柱裁决</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE">出口③ 翻出 A/B 牌由我选</button>
+                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY">取折中方案</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING">按优先方向裁定</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE">给我两个选项自己选</button>
                           </div>
                         `
-                        : `<span class="panel-hint" style="color:var(--gold);">点选上方 A 或 B 实体牌落印定调</span>`
+                        : `<span class="panel-hint" style="color:var(--gold);">点击上方「方案 A」或「方案 B」即可敲定</span>`
                   }
                 </div>
               </div>
             `;
           })
           .join("")
-      : `<div class="panel-hint" style="text-align:center;">本轮无跨部门冲突对决。</div>`;
+      : `<div class="panel-hint" style="text-align:center;">本轮没有跨部门观点分歧。</div>`;
 
     const verdictHtml = latestDiff
       ? `
         <div class="verdict-strip">
           ${Object.entries(latestDiff.reviewer_verdicts)
-            .map(([r, v]) => `<div class="seal-mini-card"><span class="status-dot ${v === "OK" ? "ok" : "danger"}"></span><span>${ROLE_SUIT[r] || ""} ${ROLE_ZH[r] || r} · ${esc(v)}</span></div>`)
+            .map(([r, v]) => `<div class="seal-mini-card"><span class="status-dot ${v === "OK" ? "ok" : "danger"}"></span><span>${ROLE_SUIT[r] || ""} ${ROLE_ZH[r] || r} · ${v === "OK" ? "确认通过" : "提出异议"}</span></div>`)
             .join("")}
         </div>
       `
@@ -852,26 +887,26 @@
     container.innerHTML = `
       <div class="table-section">
         <div class="cue-block">
-          <h2>五方圆桌审牌 · 骨架 ${esc(skel.version)}</h2>
-          <p>${isFrozen ? "四方已验 Diff 全绿，唯一双主干骨架牌组已冻结" : "先收完堆 A 意见牌，再解决堆 B 对决台，即可合稿出牌验 Diff"}</p>
+          <h2>团队方案评审</h2>
+          <p>${isFrozen ? "所有建议与分歧已达成一致，设计大纲已锁定，可以开始展开细节" : "策划、程序、美术等角色已审阅你的想法，请逐条处理修改建议并拍板解决分歧"}</p>
           <div class="cue-tools">
-            <button class="quiet-btn" id="btn-view-tree">翻看双主干树与符号表</button>
-            ${latestDiff ? `<button class="quiet-btn" id="btn-view-diff">查看 Diff 与影响面 (${esc(latestDiff.to_version)})</button>` : ""}
+            <button class="quiet-btn" id="btn-view-tree">查看设计大纲</button>
+            ${latestDiff ? `<button class="quiet-btn" id="btn-view-diff">查看本次修改记录</button>` : ""}
           </div>
         </div>
 
         <div>
           <div class="section-label-row">
-            <h3>堆 A · 单点意见牌（不开会）</h3>
-            <span class="panel-hint">${pendingA ? `待处理 ${pendingA} 张 · 硬红线不可弃牌` : "全部已收牌"}</span>
+            <h3>修改建议（逐条决定）</h3>
+            <span class="panel-hint">${pendingA ? `还有 ${pendingA} 条待决定 · 标注「必须解决」的技术底线不可跳过` : "已全部处理完成"}</span>
           </div>
           <div class="opinion-spread">${pileACards}</div>
         </div>
 
         <div>
           <div class="section-label-row">
-            <h3>堆 B · 跨部门冲突对决台</h3>
-            <span class="panel-hint">${pendingB ? `待裁决 ${pendingB} 局` : "全部已收敛"}</span>
+            <h3>观点分歧（需要拍板）</h3>
+            <span class="panel-hint">${pendingB ? `还有 ${pendingB} 处分歧待拍板` : "已全部达成一致"}</span>
           </div>
           ${pileBDuels}
         </div>
@@ -881,8 +916,8 @@
         <footer class="fusion-footer">
           ${
             isFrozen
-              ? `<button class="primary-btn" id="btn-goto-step3">骨架已冻结 · 进入展开牌组 →</button>`
-              : `<button class="primary-btn" id="btn-merge-diff" ${pendingA || pendingB ? "disabled" : ""}>合稿出牌 · 四方验 Diff →</button>`
+              ? `<button class="primary-btn" id="btn-goto-step3">评审通过，去展开详细设计 →</button>`
+              : `<button class="primary-btn" id="btn-merge-diff" ${pendingA || pendingB ? "disabled" : ""}>应用以上决定并确认一致 →</button>`
           }
         </footer>
       </div>
@@ -895,11 +930,11 @@
     if (diffBtn && latestDiff) {
       diffBtn.onclick = () =>
         openModal(
-          `骨架 Diff 清单 (${latestDiff.from_version} → ${latestDiff.to_version})`,
-          "四方评委仅验此 Diff 与受影响子节点摘要",
+          "本次大纲修改记录",
+          `从 ${latestDiff.from_version} 更新至 ${latestDiff.to_version}`,
           `
-            <div class="kv-card"><div class="k">改动条目</div><div class="v">${latestDiff.changes.map((c) => `• ${esc(c.summary)}`).join("<br/>") || "无"}</div></div>
-            <div class="kv-card"><div class="k">$0 自动提取受影响子节点（Blast Radius）</div><div class="v">${latestDiff.blast_radius_summary.map((x) => `• ${esc(x)}`).join("<br/>") || "未触及 Root"}</div></div>
+            <div class="kv-card"><div class="k">修改内容</div><div class="v">${latestDiff.changes.map((c) => `• ${esc(c.summary)}`).join("<br/>") || "无"}</div></div>
+            <div class="kv-card"><div class="k">波及的模块范围</div><div class="v">${latestDiff.blast_radius_summary.map((x) => `• ${esc(x)}`).join("<br/>") || "未影响全局设定"}</div></div>
           `
         );
     }
@@ -943,7 +978,7 @@
             human_choice: btn.dataset.abOpt,
           });
           applySessionPayload(data, { autoFollowStage: false });
-          toast(`已落印方案 ${btn.dataset.abOpt} 并归档 ADR`, "ok");
+          toast(`已选定方案 ${btn.dataset.abOpt}`, "ok");
         } catch (err) {
           toast(err.message, "err");
         }
@@ -954,15 +989,15 @@
     if (mergeBtn) {
       mergeBtn.onclick = async () => {
         mergeBtn.disabled = true;
-        mergeBtn.textContent = "合稿验签中…";
+        mergeBtn.textContent = "正在合并并复核…";
         playTone("fuse");
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/merge`, {});
           applySessionPayload(data, { autoFollowStage: false });
-          toast("四方 Diff 全绿，唯一双主干骨架已冻结", "ok");
+          toast("各角色均已确认无异议，大纲已锁定", "ok");
         } catch (err) {
           mergeBtn.disabled = false;
-          mergeBtn.textContent = "合稿出牌 · 四方验 Diff →";
+          mergeBtn.textContent = "应用以上决定并确认一致 →";
           toast(err.message, "err");
         }
       };
@@ -977,7 +1012,7 @@
     }
   }
 
-  /* ---------------- Step 3 · 展开双主干牌组 ---------------- */
+  /* ---------------- Step 3 · 展开设计 ---------------- */
   function renderStep3(container) {
     const s = state.session;
     const skel = s.step2.frozen_skeleton;
@@ -989,29 +1024,29 @@
       const leafCnt = skel.world_regions.reduce((acc, r) => acc + r.leaves.length, 0);
       container.innerHTML = `
         <div class="cue-block">
-          <h2>展开冻结骨架牌组 · 单遍填肉</h2>
-          <p>3A 系统牌并行填规则 · 3B 场景牌两拍接力 · 3C $0 归并 · 3D 四工种整表共鸣复述</p>
+          <h2>生成详细游戏设计</h2>
+          <p>根据刚才确定的方向，自动补全各个核心系统规则、关键场景节奏以及四个部门的工作清单</p>
         </div>
         <div style="display:grid; place-items:center; padding:18px 0;">
           <div class="deck-stack" id="btn-run-step3">
             <div class="deck-emblem">◆</div>
-            <strong>展开牌组填肉 →</strong>
-            <span>${skel.systems.length} 张系统牌 · ${leafCnt} 张场景牌</span>
+            <strong>开始生成详细设计 →</strong>
+            <span>${skel.systems.length} 个核心系统 · ${leafCnt} 个关键场景</span>
           </div>
         </div>
       `;
       $("btn-run-step3").onclick = async () => {
         const el = $("btn-run-step3");
         el.style.pointerEvents = "none";
-        el.querySelector("strong").textContent = "并发展开中…";
+        el.querySelector("strong").textContent = "正在展开设计…";
         playTone("deal");
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step3/fill`, {});
           applySessionPayload(data, { autoFollowStage: true });
-          toast("双主干牌组填肉与整表共鸣复述完成", "ok");
+          toast("详细设计与各部门工作清单已生成", "ok");
         } catch (err) {
           el.style.pointerEvents = "";
-          el.querySelector("strong").textContent = "展开牌组填肉 →";
+          el.querySelector("strong").textContent = "开始生成详细设计 →";
           toast(err.message, "err");
         }
       };
@@ -1022,17 +1057,18 @@
     const sysCards = Object.values(s3.system_fills)
       .map((sf) => {
         const tier = sysTierMap[sf.sys_id] || "FLOW";
+        const tierLabel = tier === "ANCHOR" ? "★ 重点模块" : "常规模块";
         return `
           <article class="game-card interactive ${tier === "ANCHOR" ? "gold-card" : ""} tree-play-card" data-inspect-sys="${esc(sf.sys_id)}">
             <div>
               <div class="card-top">
-                <span class="angle-tag">⬡ ${esc(sf.gdd_id)} · ${tier === "ANCHOR" ? "★ ANCHOR" : tier}</span>
+                <span class="angle-tag">⬡ 核心系统 · ${tierLabel}</span>
                 <span class="status-dot ok"></span>
               </div>
               <h4>${esc(sf.system_deliverable.title)}</h4>
               <p>${esc(sf.core_rules)}</p>
             </div>
-            <div class="card-foot"><span>${esc(sf.sys_id)}</span><span>翻看 5 槽位</span></div>
+            <div class="card-foot"><span>${esc(sf.sys_id)}</span><span>查看规则详情</span></div>
           </article>
         `;
       })
@@ -1044,13 +1080,13 @@
           <article class="game-card interactive tree-play-card" data-inspect-world="${esc(wf.scene_id)}">
             <div>
               <div class="card-top">
-                <span class="angle-tag">✦ 场景牌 · ${wf.deliverables.length} 项交付</span>
+                <span class="angle-tag">✦ 关键场景 · ${wf.deliverables.length} 项清单</span>
                 <span class="status-dot ok"></span>
               </div>
               <h4>${esc(wf.scene_id)}</h4>
-              <p>${esc(wf.emotion_beats[0] || "已生成 5 行场景情绪节拍")}</p>
+              <p>${esc(wf.emotion_beats[0] || "已规划场景节奏与表现要点")}</p>
             </div>
-            <div class="card-foot"><span>${esc(wf.linked_gdd_refs.join(", "))}</span><span>翻看 5 拍节拍</span></div>
+            <div class="card-foot"><span>关联 ${esc(wf.linked_gdd_refs.join(", "))}</span><span>查看场景详情</span></div>
           </article>
         `
       )
@@ -1059,29 +1095,29 @@
     const echoCards = ["system", "narrative", "art", "audio"]
       .map((d) => {
         const ec = s3.understanding_echoes[d];
-        return ec ? `<article class="game-card echo-play-card"><h4>${DISC_SUIT[d]} ${DISC_ZH[d]} · 整表共鸣</h4><p>${esc(ec.summary)}</p></article>` : "";
+        return ec ? `<article class="game-card echo-play-card"><h4>${DISC_SUIT[d]} ${DISC_ZH[d]}</h4><p>${esc(ec.summary)}</p></article>` : "";
       })
       .join("");
 
     container.innerHTML = `
       <div class="table-section">
         <div class="cue-block">
-          <h2>双主干牌组已展开</h2>
-          <p>点击任意牌面翻看完整 5 槽位、情绪节拍与需求卡；下方四枚共鸣印牌核对体验对齐</p>
+          <h2>详细设计已生成</h2>
+          <p>点击任意卡片查看具体规则与场景节奏；下方可快速核对四个部门对这款游戏的理解是否一致</p>
           <div class="cue-tools">
-            <button class="quiet-btn" id="btn-preview-gdd">翻看归并后的 MASTER_GDD</button>
+            <button class="quiet-btn" id="btn-preview-gdd">预览完整策划案</button>
           </div>
         </div>
         <div class="deck-spread-row">${sysCards}${worldCards}</div>
         <div>
           <div class="section-label-row">
-            <h3>Step 3D · 四工种整表共鸣印牌</h3>
-            <span class="panel-hint">确认四张需求表没有各做各的</span>
+            <h3>各部门理解核对</h3>
+            <span class="panel-hint">确认程序、叙事、美术、音频做的是同一款游戏</span>
           </div>
           <div class="echo-card-grid">${echoCards}</div>
         </div>
         <footer class="fusion-footer">
-          <button class="primary-btn" id="btn-run-step4">送检印台 · 运行 Step 4 写后审计 →</button>
+          <button class="primary-btn" id="btn-run-step4">开始质量体检 →</button>
         </footer>
       </div>
     `;
@@ -1092,12 +1128,12 @@
         playTone("pick");
         const sf = s3.system_fills[el.dataset.inspectSys];
         openModal(
-          `${sf.sys_id} · ${sf.system_deliverable.title}`,
-          `${sf.tree_path} · 映射 ${sf.gdd_id}`,
+          sf.system_deliverable.title,
+          `系统编号 ${sf.sys_id} · 对应章节 ${sf.gdd_id}`,
           `
-            <div class="kv-card"><div class="k">5 槽位规则</div><div class="v">入口：${esc(sf.entry_trigger)}<br/>规则：${esc(sf.core_rules)}<br/>胜出：${esc(sf.win_exit)}<br/>失败：${esc(sf.fail_exit)}<br/>验收：${esc(sf.acceptance_oracle)}</div></div>
-            ${sf.anchor_polish_note ? `<div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">★ ANCHOR 微打磨</div><div class="v">${esc(sf.anchor_polish_note)}</div></div>` : ""}
-            <pre class="code-block">${esc(JSON.stringify(sf.system_deliverable, null, 2))}</pre>
+            <div class="kv-card"><div class="k">玩法规则拆解</div><div class="v">何时触发：${esc(sf.entry_trigger)}<br/>核心规则：${esc(sf.core_rules)}<br/>成功条件：${esc(sf.win_exit)}<br/>失败后果：${esc(sf.fail_exit)}<br/>验收标准：${esc(sf.acceptance_oracle)}</div></div>
+            ${sf.anchor_polish_note ? `<div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">★ 重点体验打磨说明</div><div class="v">${esc(sf.anchor_polish_note)}</div></div>` : ""}
+            <details class="kv-card"><summary style="cursor:pointer; color:var(--text-muted); font-size:12px;">展开原始任务数据结构</summary><pre class="code-block" style="margin-top:10px;">${esc(JSON.stringify(sf.system_deliverable, null, 2))}</pre></details>
           `
         );
       };
@@ -1107,52 +1143,52 @@
         playTone("pick");
         const wf = s3.world_fills[el.dataset.inspectWorld];
         openModal(
-          `场景牌 · ${wf.scene_id}`,
-          `${wf.tree_path} · 归属 ${wf.linked_gdd_refs.join(", ")}`,
+          `关键场景 · ${wf.scene_id}`,
+          `关联模块：${wf.linked_gdd_refs.join(", ")}`,
           `
-            <div class="kv-card"><div class="k">第 1 拍 · 牵头方 5 行情绪节拍</div><div class="v">${wf.emotion_beats.map((b) => esc(b)).join("<br/>")}</div></div>
-            <div class="kv-card"><div class="k">第 2 拍 · 唤醒工种场景交付</div><div class="v">${wf.deliverables.map((d) => `• [${esc(d.req_id)} / ${esc(d.size_hint)}] ${esc(d.title)}`).join("<br/>")}</div></div>
+            <div class="kv-card"><div class="k">场景情绪节奏</div><div class="v">${wf.emotion_beats.map((b) => esc(b)).join("<br/>")}</div></div>
+            <div class="kv-card"><div class="k">涉及的制作清单</div><div class="v">${wf.deliverables.map((d) => `• [${esc(d.req_id)}] ${esc(d.title)}`).join("<br/>")}</div></div>
           `
         );
       };
     });
     $("btn-preview-gdd").onclick = () =>
-      openModal("MASTER_GDD.md（3C 归并草稿）", "纯 What 业务规格，零实现词", `<pre class="code-block">${esc(s3.reduced_master_gdd_md)}</pre>`);
+      openModal("完整策划案预览 (MASTER_GDD.md)", "聚焦玩法与体验本身，不绑死底层技术代码", `<pre class="code-block">${esc(s3.reduced_master_gdd_md)}</pre>`);
     $("btn-run-step4").onclick = async () => {
       const b = $("btn-run-step4");
       b.disabled = true;
-      b.textContent = "检印审计中…";
+      b.textContent = "正在全面体检…";
       playTone("fuse");
       try {
         const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step4/audit`, {});
         applySessionPayload(data, { autoFollowStage: false });
         state.viewStep = "step4";
         renderAll();
-        toast("写后硬规则与体验体检完成", "ok");
+        toast("质量体检已完成", "ok");
       } catch (err) {
         b.disabled = false;
-        b.textContent = "送检印台 · 运行 Step 4 写后审计 →";
+        b.textContent = "开始质量体检 →";
         toast(err.message, "err");
       }
     };
   }
 
-  /* ---------------- Step 4 · 硬规则检印符牌台 ---------------- */
+  /* ---------------- Step 4 · 质量体检 ---------------- */
   function renderStep4(container) {
     const s = state.session;
     const report = s.step4_reports.length ? s.step4_reports[s.step4_reports.length - 1] : null;
     if (!report) return renderStep3(container);
 
     const checkLabels = {
-      five_slots_complete: "5 槽位完备",
-      no_placeholder_words_clean: "零 TBD 占位词",
-      linked_gdd_ref_integrity: "需求溯源闭合",
-      gdd_bidirectional_na_closed: "双向 N/A 零漏项",
-      system_no_how_blacklist_clean: "纯 What 零实现词",
-      cross_table_state_event_closed: "ST/EVT/Canon 闭合",
-      pacing_and_cognitive_load_audit: "首 5 分钟 ≤3 概念",
-      understanding_echo_aligned: "四表共鸣对齐",
-      feasibility_cold_reader_audit: "异构体验总评",
+      five_slots_complete: "系统规则完整",
+      no_placeholder_words_clean: "无未填占位词",
+      linked_gdd_ref_integrity: "需求来源可追溯",
+      gdd_bidirectional_na_closed: "各部门清单无遗漏",
+      system_no_how_blacklist_clean: "只写玩法不绑代码",
+      cross_table_state_event_closed: "状态与设定前后一致",
+      pacing_and_cognitive_load_audit: "开局 5 分钟易上手",
+      understanding_echo_aligned: "四部门理解一致",
+      feasibility_cold_reader_audit: "玩家盲测体验通过",
     };
 
     const sealCards = Object.entries(checkLabels)
@@ -1162,20 +1198,20 @@
     container.innerHTML = `
       <div class="table-section" style="max-width:920px;">
         <div class="cue-block">
-          <h2>检印台 · ${report.passed ? "九印全绿通过" : "检出待补丁缺口"}</h2>
-          <p>首 5 分钟新概念 ${report.first_5min_new_concepts}/3 · ANCHOR 配额 ${report.anchor_module_count}/2 · 补丁熔断 ${s.step4_patch_rounds}/2</p>
+          <h2>设计质量体检 · ${report.passed ? "9 项全部通过" : "发现待修改问题"}</h2>
+          <p>开局前 5 分钟新概念数：${report.first_5min_new_concepts}/3 · 重点打磨模块：${report.anchor_module_count}/2</p>
         </div>
         <div class="audit-seal-grid">${sealCards}</div>
         <div class="game-card gold-card" style="padding:18px 22px;">
           <div class="opinion-head" style="margin-bottom:8px;">
-            <span class="opinion-role">✦ Step 4B · 异构体检判官评语</span>
-            <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "PASS" : `${report.issues.length} 项待修`}</span>
+            <span class="opinion-role">✦ 综合体验评估</span>
+            <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "全部通过" : `${report.issues.length} 项待修`}</span>
           </div>
-          <p style="font-size:13px; color:var(--text-sub);">${esc(report.auditor_notes)}</p>
+          <p style="font-size:13.5px; color:var(--text-sub);">${esc(report.auditor_notes)}</p>
         </div>
         <footer class="fusion-footer" style="flex-direction:row; justify-content:center; gap:14px;">
-          <button class="ghost-btn" id="btn-re-audit">重新检印</button>
-          <button class="primary-btn" id="btn-goto-step5" ${report.passed || report.fuse_tripped_for_human ? "" : "disabled"}>前往导演封缄牌盒 →</button>
+          <button class="ghost-btn" id="btn-re-audit">重新检查</button>
+          <button class="primary-btn" id="btn-goto-step5" ${report.passed || report.fuse_tripped_for_human ? "" : "disabled"}>进入最终确认 →</button>
         </footer>
       </div>
     `;
@@ -1192,7 +1228,7 @@
     };
   }
 
-  /* ---------------- Step 5 · 导演终审牌 + 封缄印 / 交付牌盒 ---------------- */
+  /* ---------------- Step 5 · 确认定稿 ---------------- */
   function renderStep5(container) {
     const s = state.session;
     const rev = state.directorReview || {};
@@ -1210,11 +1246,11 @@
         (sp) => `
           <div class="kv-card" style="display:flex; justify-content:space-between; align-items:center; gap:12px; border-color:var(--gold-border-soft);">
             <div>
-              <div class="k" style="color:var(--gold);">★ GOLDEN_SPARK · ${esc(sp.scope_cost)}</div>
+              <div class="k" style="color:var(--gold);">★ 额外亮眼脑洞 · ${esc(sp.scope_cost)}</div>
               <div class="v">${esc(sp.text)}</div>
             </div>
             <button class="quiet-btn${sp.adopted_by_human ? " gold-outline" : ""}" data-spark="${esc(sp.idea_id)}" data-adopted="${sp.adopted_by_human ? "1" : "0"}" ${isFrozen ? "disabled" : ""}>
-              ${sp.adopted_by_human ? "✓ 破格纳入" : "留作旁路"}
+              ${sp.adopted_by_human ? "✓ 已加入本版" : "暂不加入"}
             </button>
           </div>
         `
@@ -1223,17 +1259,17 @@
 
     const rightSealOrBox = isFrozen
       ? `
-        <div class="deck-stack" id="btn-view-bundle" title="点击翻阅交付牌盒内全部冻结文件">
+        <div class="deck-stack" id="btn-view-bundle" title="点击浏览已导出的全部设计文档">
           <div class="deck-emblem">✓</div>
-          <strong>交付牌盒 ${esc(s.spec_version)}</strong>
-          <span>点此翻阅冻结文件</span>
+          <strong>设计包 ${esc(s.spec_version)}</strong>
+          <span>点此浏览全部导出文件</span>
         </div>
       `
       : `
-        <button class="wax-seal-btn" id="btn-freeze-signoff" title="导演落印并冻结交付包">
+        <button class="wax-seal-btn" id="btn-freeze-signoff" title="确认定稿并导出设计文档包">
           <div class="wax-seal-core">
-            <strong>落印</strong>
-            <span>冻结交付</span>
+            <strong>确认定稿</strong>
+            <span>锁定并导出</span>
           </div>
         </button>
       `;
@@ -1241,29 +1277,29 @@
     container.innerHTML = `
       <div class="table-section">
         <div class="cue-block">
-          <h2>${isFrozen ? `已封缄交付牌盒 · ${esc(s.spec_version)}` : `导演终审定稿 · ${esc(s.spec_version)}`}</h2>
+          <h2>${isFrozen ? `方案已定稿导出 · ${esc(s.spec_version)}` : `最终确认并导出 · ${esc(s.spec_version)}`}</h2>
           <p>${esc(rev.ten_sec_store_pitch || "")}</p>
         </div>
 
         <div class="signoff-layout">
           <div class="game-card gold-card signoff-card">
             <div class="card-ribbon" style="margin-bottom:2px;">
-              <span class="ribbon-tag">✦ FINAL MASTER CARD · ${esc(s.spec_version)}</span>
-              <span class="panel-hint">${(rev.adr_summaries || []).length} 条 ADR（右上角牌盒档案可查）</span>
+              <span class="ribbon-tag">✦ 项目总览 · ${esc(s.spec_version)}</span>
+              <span class="panel-hint">${(rev.adr_summaries || []).length} 条重要决策（右上角「项目记录」可查）</span>
             </div>
-            <p style="font-size:13px; color:var(--text-sub);">${esc(rev.core_experience_promise || "")}</p>
+            <p style="font-size:13.5px; color:var(--text-sub);">${esc(rev.core_experience_promise || "")}</p>
             <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">${echoBrief}</div>
             ${sparks}
             ${
               isFrozen
                 ? `
-                  <div class="sha-box">canonical_sha256: ${esc(s.frozen_canonical_sha256 || "")}</div>
+                  <div class="sha-box">文件校验指纹：${esc(s.frozen_canonical_sha256 || "")}</div>
                   <div class="form-footer">
-                    <span class="panel-hint">已归档 .deliberation 树源码快照，编排层可直接严格模式接入</span>
-                    <button class="quiet-btn gold-outline" id="btn-open-delta">发起 Delta RFC 升版新局</button>
+                    <span class="panel-hint">策划案与分部门清单已打包就绪，可直接交由开发流程使用</span>
+                    <button class="quiet-btn gold-outline" id="btn-open-delta">基于当前版本做局部修改</button>
                   </div>
                 `
-                : `<input id="signoff-note" class="input" value="基调清晰，四工种反向复述一致，准予封缄交付编排层。" />`
+                : `<input id="signoff-note" class="input" value="整体方向清晰，各部门理解一致，确认定稿导出。" />`
             }
           </div>
           ${rightSealOrBox}
@@ -1298,7 +1334,7 @@
           });
           await refreshProjectsList();
           applySessionPayload(data, { autoFollowStage: true });
-          toast(`已落印封缄交付牌盒 ${data.session.spec_version}`, "ok");
+          toast(`已定稿并导出设计包 ${data.session.spec_version}`, "ok");
         } catch (err) {
           freezeBtn.disabled = false;
           toast(err.message, "err");
@@ -1312,20 +1348,20 @@
     if (deltaBtn) deltaBtn.onclick = () => openDeltaRfcModal();
   }
 
-  /* ---------------- 右侧抽屉 & 弹层 ---------------- */
+  /* ---------------- 右侧项目记录抽屉 & 详情弹层 ---------------- */
   function openArchiveDrawer(initialTab = "boundary") {
     const s = state.session;
     if (!s) return;
-    $("drawer-title").textContent = "牌盒档案与隐藏细节";
+    $("drawer-title").textContent = "项目记录";
     $("drawer-subtitle").textContent = `${s.project_name || s.project_id} · ${s.spec_version}`;
 
     const tabs = [
-      { id: "boundary", label: "边界与废牌" },
-      { id: "tree", label: "双主干树" },
-      { id: "adr", label: `ADR (${s.adr_entries.length})` },
-      { id: "canon", label: `Canon (${s.canon_entries.length})` },
-      { id: "events", label: "审计事件" },
-      { id: "runtime", label: "底座配置" },
+      { id: "boundary", label: "背景与筛掉方案" },
+      { id: "tree", label: "设计大纲" },
+      { id: "adr", label: `决策记录 (${s.adr_entries.length})` },
+      { id: "canon", label: `核心设定 (${s.canon_entries.length})` },
+      { id: "events", label: "操作日志" },
+      { id: "runtime", label: "运行环境" },
     ];
     const tabsEl = $("drawer-tabs");
     tabsEl.innerHTML = "";
@@ -1353,28 +1389,28 @@
       const ps = activePillarState();
       const dead = ps ? ps.cards.filter((c) => c.destroyed_by_guard) : [];
       body.innerHTML = `
-        <div class="kv-card"><div class="k">灵感原文</div><div class="v">${esc(b.seed_idea)}</div></div>
-        <div class="kv-card"><div class="k">体量 / 支柱优先级 / 发散模式</div><div class="v">${esc(b.scope_tier)} · ${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")} · ${esc(b.ideation_mode)}</div></div>
-        ${b.negatives && b.negatives.length ? `<div class="kv-card"><div class="k">自动提取的排雷边界</div><div class="v">${b.negatives.map((n) => `• ${esc(n)}`).join("<br/>")}</div></div>` : ""}
-        <div class="kv-card"><div class="k">$0 护栏拦截的 RED 废牌（${dead.length} 张）</div><div class="v">${
-          dead.length ? dead.map((c) => `• [${esc(c.title)} / ${esc(c.angle_name)}] ${esc(c.screen_note)}`).join("<br/>") : "当前柱无销毁废牌"
+        <div class="kv-card"><div class="k">你的原始想法</div><div class="v">${esc(b.seed_idea)}</div></div>
+        <div class="kv-card"><div class="k">项目设定</div><div class="v">规模：${esc(SCOPE_ZH[b.scope_tier] || b.scope_tier)}<br/>优先方向：${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")}<br/>创意方式：${esc(IDEATION_ZH[b.ideation_mode] || b.ideation_mode)}</div></div>
+        ${b.negatives && b.negatives.length ? `<div class="kv-card"><div class="k">你提到的避坑要求</div><div class="v">${b.negatives.map((n) => `• ${esc(n)}`).join("<br/>")}</div></div>` : ""}
+        <div class="kv-card"><div class="k">系统自动筛掉的不合适方案（${dead.length} 个）</div><div class="v">${
+          dead.length ? dead.map((c) => `• 「${esc(c.title)}」${esc(c.screen_note)}`).join("<br/>") : "本轮没有被筛掉的方案"
         }</div></div>
       `;
     } else if (tabId === "tree") {
       const skel = s.step2.frozen_skeleton || s.step2.current_skeleton;
       body.innerHTML = skel
-        ? `<div class="kv-card"><div class="k">骨架 ${esc(skel.version)}</div><div class="v">状态 ${skel.symbol_registry.states.length} · 事件 ${skel.symbol_registry.events.length} · 输入 ${skel.symbol_registry.inputs.length}</div></div><pre class="code-block">${esc(JSON.stringify(skel, null, 2))}</pre>`
-        : `<div class="panel-hint">完成 Step 1 后呈现唯一双主干树。</div>`;
+        ? `<div class="kv-card"><div class="k">大纲版本 ${esc(skel.version)}</div><div class="v">系统模块 ${skel.systems.length} 个 · 场景区域 ${skel.world_regions.length} 个 · 共享状态 ${skel.symbol_registry.states.length} 项</div></div><pre class="code-block">${esc(JSON.stringify(skel, null, 2))}</pre>`
+        : `<div class="panel-hint">选完创意方向后，这里会展示完整的设计大纲。</div>`;
     } else if (tabId === "adr") {
       body.innerHTML = s.adr_entries.length
-        ? s.adr_entries.map((a) => `<div class="kv-card"><div class="k">${esc(a.adr_id)} · ${esc(a.trigger)}</div><div class="v"><b>裁决：</b>${esc(a.decision)}<br/><b>依据：</b>${esc(a.rationale)}</div></div>`).join("")
-        : `<div class="panel-hint">暂无 ADR 记录。</div>`;
+        ? s.adr_entries.map((a) => `<div class="kv-card"><div class="k">${esc(a.adr_id)} · ${esc(a.trigger)}</div><div class="v"><b>最终决定：</b>${esc(a.decision)}<br/><b>原因：</b>${esc(a.rationale)}</div></div>`).join("")
+        : `<div class="panel-hint">暂无重要决策记录。</div>`;
     } else if (tabId === "canon") {
       body.innerHTML = s.canon_entries
-        .map((c) => `<div class="kv-card"><div class="k">${esc(c.canon_id)} · ${esc(c.name)}</div><div class="v">${c.immutable_facts.map((f) => `• ${esc(f)}`).join("<br/>")}</div></div>`)
+        .map((c) => `<div class="kv-card"><div class="k">${esc(c.name)}</div><div class="v">${c.immutable_facts.map((f) => `• ${esc(f)}`).join("<br/>")}</div></div>`)
         .join("");
     } else if (tabId === "events") {
-      body.innerHTML = `<div class="panel-hint">读取事件流…</div>`;
+      body.innerHTML = `<div class="panel-hint">正在加载日志…</div>`;
       const res = await api("GET", `/api/projects/${encodeURIComponent(s.project_id)}/events`);
       body.innerHTML = (res.events || [])
         .slice()
@@ -1388,10 +1424,10 @@
 
   async function openHandoffFilesDrawer() {
     const s = state.session;
-    $("drawer-title").textContent = `交付牌盒 · ${s.spec_version}`;
+    $("drawer-title").textContent = `已导出设计包 · ${s.spec_version}`;
     $("drawer-subtitle").textContent = s.frozen_handoff_dir || "";
     $("drawer-tabs").innerHTML = "";
-    $("drawer-body").innerHTML = `<div class="panel-hint">翻阅中…</div>`;
+    $("drawer-body").innerHTML = `<div class="panel-hint">正在读取文件…</div>`;
     $("drawer-backdrop").classList.remove("hidden");
     $("side-drawer").classList.remove("hidden");
     const res = await api("GET", `/api/projects/${encodeURIComponent(s.project_id)}/handoff-files`);
@@ -1408,26 +1444,26 @@
     }
     const defaultImpact = allReqs.includes("SYS-002") ? "SYS-002, AUD-002" : allReqs.slice(0, 2).join(", ");
     openModal(
-      "发起 Delta RFC 增量升版",
-      `基于 ${s.spec_version} 树源码快照局部修订，$0 脚本自动生成 diff_summary.yaml`,
+      "基于当前版本做局部修改",
+      `在 ${s.spec_version} 基础上定向调整部分内容，自动生成新版并对比改动`,
       `
         <div class="field-grid">
-          <div class="field"><label>变更单编号</label><input id="rfc-id" class="input" value="CR-${Date.now().toString().slice(-6)}" /></div>
+          <div class="field"><label>修改编号</label><input id="rfc-id" class="input" value="CR-${Date.now().toString().slice(-6)}" /></div>
           <div class="field">
-            <label>变更级别</label>
+            <label>修改范围</label>
             <select id="rfc-tier" class="select-box">
-              <option value="TIER_A_LOCAL_TUNING">Tier A · 局部微调（跳过 Step 0~2）</option>
-              <option value="TIER_B_CHAPTER_EXTEND">Tier B · 新章节增量扩展</option>
-              <option value="TIER_C_CORE_PIVOT">Tier C · 核心支柱重构</option>
+              <option value="TIER_A_LOCAL_TUNING">小幅微调（直接修改对应模块并出新版）</option>
+              <option value="TIER_B_CHAPTER_EXTEND">新增章节/内容扩展</option>
+              <option value="TIER_C_CORE_PIVOT">大改核心方向</option>
             </select>
           </div>
-          <div class="field full"><label>受影响需求 ID（可选：${esc(allReqs.join(", "))}）</label><input id="rfc-reqs" class="input" value="${esc(defaultImpact)}" /></div>
-          <div class="field full"><label>问题描述</label><input id="rfc-prob" class="input" value="试玩反馈高危警示偏晚，玩家误以为仍处于安全区。" /></div>
-          <div class="field full"><label>诉求变更</label><input id="rfc-delta" class="input" value="将高危警示与紧绷音乐轨切入阈值从 60 下调至 50。" /></div>
+          <div class="field full"><label>涉及的任务编号（可选：${esc(allReqs.join(", "))}）</label><input id="rfc-reqs" class="input" value="${esc(defaultImpact)}" /></div>
+          <div class="field full"><label>发现了什么问题</label><input id="rfc-prob" class="input" value="试玩反馈高危警示偏晚，玩家误以为仍处于安全区。" /></div>
+          <div class="field full"><label>打算怎么改</label><input id="rfc-delta" class="input" value="将高危警示与紧绷音乐轨切入阈值从 60 下调至 50。" /></div>
         </div>
         <div class="form-footer">
-          <span class="panel-hint">Tier A 自动修订单节点并直达终审落印新版</span>
-          <button class="primary-btn" id="btn-submit-rfc">提交升版新局 →</button>
+          <span class="panel-hint">小幅微调会自动更新对应文档并生成对比清单</span>
+          <button class="primary-btn" id="btn-submit-rfc">生成新版本 →</button>
         </div>
       `
     );
@@ -1448,7 +1484,7 @@
         closeModal();
         await refreshProjectsList();
         applySessionPayload(data, { autoFollowStage: true });
-        toast(`已生成升版 ${data.session.spec_version}，请终审落印`, "ok");
+        toast(`已生成新版本 ${data.session.spec_version}，请确认定稿`, "ok");
       } catch (err) {
         btn.disabled = false;
         toast(err.message, "err");
@@ -1509,7 +1545,7 @@
         renderAll();
       }
     } catch (err) {
-      toast(`初始化失败：${err.message}`, "err");
+      toast(`加载失败：${err.message}`, "err");
     }
   }
 

@@ -346,7 +346,7 @@ class TestDeliberationV2(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
                 html = r.read().decode("utf-8")
                 self.assertEqual(r.status, 200)
-                self.assertIn("沉静卡牌桌工作台", html)
+                self.assertIn("游戏策划牌桌", html)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/meta", timeout=5) as r:
                 meta = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(meta["mode"], "mock")
