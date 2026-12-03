@@ -11,13 +11,30 @@
     <!-- 极简顶栏：无项目时隐藏左上角项目切换器 -->
     <header class="topbar">
       <div class="top-left">
-        <div id="project-switcher" class="project-switcher hidden" title="切换项目">
-          <span class="brand-suit" aria-hidden="true">✦</span>
-          <select id="project-select" class="quiet-select" aria-label="切换项目"></select>
-          <span class="select-caret" aria-hidden="true">▾</span>
+        <div id="project-switcher" class="project-switcher hidden">
+          <button
+            id="project-trigger"
+            type="button"
+            class="project-trigger"
+            aria-haspopup="listbox"
+            aria-expanded="false"
+            title="切换或新建项目"
+          >
+            <span class="brand-suit" aria-hidden="true">✦</span>
+            <span id="project-current-name" class="project-current-name"></span>
+            <span class="project-caret" aria-hidden="true">▾</span>
+          </button>
+          <div id="project-menu" class="project-menu hidden" role="listbox" aria-label="切换或新建项目">
+            <div id="project-menu-head" class="project-menu-head"></div>
+            <div id="project-menu-list" class="project-menu-list"></div>
+            <div class="project-menu-divider"></div>
+            <button id="btn-new-project" type="button" class="project-menu-new">
+              <span class="pm-plus" aria-hidden="true">+</span>
+              <span>新建项目</span>
+            </button>
+          </div>
         </div>
         <span id="meta-sub" class="meta-sub hidden"></span>
-        <button id="btn-new-project" class="quiet-btn hidden">+ 新建项目</button>
       </div>
 
       <nav class="step-nav" id="step-nav" aria-label="设计步骤"></nav>

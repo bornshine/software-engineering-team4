@@ -64,6 +64,7 @@
     viewStep: "step0",
     pageMode: "workspace", // "workspace" | "models"
     modelsLayer: "deliberation", // "deliberation" | "orchestrator"
+    projectMenuOpen: false,
     trayCheckedIds: [],
     dealAnimKey: 0,
     soundOn: true,
@@ -208,6 +209,12 @@
     state.session = data.session;
     state.directorReview = data.director_review || null;
     state.currentProjectId = data.session.project_id;
+    const hit = state.projects.find((p) => p.project_id === data.session.project_id);
+    if (hit) {
+      hit.stage = data.session.stage;
+      hit.spec_version = data.session.spec_version;
+      if (data.session.project_name) hit.project_name = data.session.project_name;
+    }
     if (autoFollowStage) state.viewStep = stageToStepKey(data.session.stage);
     if (triggerDeal) {
       state.dealAnimKey += 1;
@@ -231,30 +238,82 @@
     }
   }
 
+  /* ---------------- 项目切换自定义下拉菜单 ---------------- */
+  function projectStageLabel(stage) {
+    if (stage === "FROZEN") return { text: "已定稿", frozen: true };
+    const key = stageToStepKey(stage);
+    const hit = STEPS.find((st) => st.key === key);
+    return { text: hit ? hit.label : "进行中", frozen: false };
+  }
+
+  function setProjectMenuOpen(open) {
+    state.projectMenuOpen = Boolean(open);
+    const switcher = $("project-switcher");
+    const trigger = $("project-trigger");
+    const menu = $("project-menu");
+    if (!switcher || !trigger || !menu) return;
+    switcher.classList.toggle("open", state.projectMenuOpen);
+    trigger.setAttribute("aria-expanded", String(state.projectMenuOpen));
+    menu.classList.toggle("hidden", !state.projectMenuOpen);
+  }
+
   /* ---------------- 顶栏 ---------------- */
   function renderTopbar() {
     const switcher = $("project-switcher");
-    const sel = $("project-select");
+    const trigger = $("project-trigger");
+    const currentNameEl = $("project-current-name");
+    const menuHead = $("project-menu-head");
+    const menuList = $("project-menu-list");
     const metaSub = $("meta-sub");
-    const btnNew = $("btn-new-project");
     const btnArchive = $("btn-archive");
 
     const hasProjects = state.projects.length > 0;
     switcher.classList.toggle("hidden", !hasProjects);
-    const showVersion = hasProjects && state.session && state.viewStep !== "step1" && state.viewStep !== "step0";
+    const showVersion = hasProjects && state.session && state.pageMode === "workspace" && state.viewStep !== "step1" && state.viewStep !== "step0";
     metaSub.classList.toggle("hidden", !showVersion);
-    btnNew.classList.toggle("hidden", !hasProjects);
     btnArchive.classList.toggle("hidden", !state.session);
 
-    sel.innerHTML = "";
+    const isCreatingNew = state.pageMode === "workspace" && state.viewStep === "step0";
+    const activeProj = state.projects.find((p) => p.project_id === state.currentProjectId) || state.projects[0];
     if (hasProjects) {
+      const displayName = isCreatingNew
+        ? "新建项目"
+        : (activeProj?.project_name || activeProj?.project_id || "选择项目");
+      currentNameEl.textContent = displayName;
+      trigger.title = isCreatingNew ? "点击切换已有项目" : `当前项目：${displayName}（点击切换或新建）`;
+      trigger.classList.toggle("is-new", isCreatingNew);
+      menuHead.textContent = `已有项目 · ${state.projects.length}`;
+
+      menuList.innerHTML = "";
       for (const p of state.projects) {
-        const opt = document.createElement("option");
-        opt.value = p.project_id;
-        opt.textContent = p.project_name || p.project_id;
-        if (p.project_id === state.currentProjectId) opt.selected = true;
-        sel.appendChild(opt);
+        const isActive = !isCreatingNew && p.project_id === state.currentProjectId;
+        const stInfo = projectStageLabel(p.stage);
+        const item = document.createElement("button");
+        item.type = "button";
+        item.role = "option";
+        item.setAttribute("aria-selected", String(isActive));
+        item.className = `project-menu-item${isActive ? " active" : ""}`;
+        item.title = p.project_name || p.project_id;
+        item.innerHTML = `
+          <span class="pm-main">
+            <span class="pm-dot" aria-hidden="true"></span>
+            <span class="pm-name">${esc(p.project_name || p.project_id)}</span>
+          </span>
+          <span class="pm-right">
+            <span class="pm-stage${stInfo.frozen ? " frozen" : ""}">${esc(stInfo.text)}</span>
+            ${isActive ? `<span class="pm-check" aria-hidden="true">✓</span>` : ""}
+          </span>
+        `;
+        item.onclick = async () => {
+          setProjectMenuOpen(false);
+          playTone("pick");
+          state.pageMode = "workspace";
+          await loadProject(p.project_id);
+        };
+        menuList.appendChild(item);
       }
+    } else {
+      setProjectMenuOpen(false);
     }
 
     const s = state.session;
@@ -2043,15 +2102,26 @@
       renderTopbar();
       if (state.soundOn) playTone("pick");
     };
+    $("project-trigger").onclick = (e) => {
+      e.stopPropagation();
+      playTone("pick");
+      setProjectMenuOpen(!state.projectMenuOpen);
+    };
     $("btn-new-project").onclick = () => {
+      setProjectMenuOpen(false);
+      playTone("pick");
       state.pageMode = "workspace";
       state.viewStep = "step0";
       renderAll();
     };
-    $("project-select").onchange = async (e) => {
-      state.pageMode = "workspace";
-      if (e.target.value) await loadProject(e.target.value);
-    };
+    document.addEventListener("click", (e) => {
+      if (!state.projectMenuOpen) return;
+      const switcher = $("project-switcher");
+      if (switcher && !switcher.contains(e.target)) setProjectMenuOpen(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && state.projectMenuOpen) setProjectMenuOpen(false);
+    });
 
     try {
       state.meta = await api("GET", "/api/meta");
