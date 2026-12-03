@@ -118,6 +118,9 @@ class DeliberationEngine:
         with self._lock:
             return self.registry.apply_settings(payload)
 
+    def test_agent_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.registry.test_connection(payload)
+
     def get_meta(self) -> Dict[str, Any]:
         return {
             "mode": "mock" if self.is_mock_mode() else "live",

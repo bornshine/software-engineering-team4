@@ -167,12 +167,14 @@ class AdapterRegistry:
             return MockRuntimeAdapter(role=role, provider=provider, model=model)
         if mode == "cli":
             allowlist_map = self.config.get("safety", {}).get("env_allowlist", {})
-            runtime = str(spec.get("runtime", provider or "codex-cli"))
+            runtime = str(spec.get("runtime", provider or "gemini-cli"))
             return CliRuntimeAdapter(
                 role=role,
                 runtime=runtime,
                 model=model,
                 env_allowlist=list(allowlist_map.get(runtime, [spec.get("api_key_env", "OPENAI_API_KEY")])),
+                api_key_env=str(spec.get("api_key_env", "")),
+                api_key=spec.get("api_key") or None,
             )
         backoff = self.config.get("safety", {}).get("api_backoff", {})
         return ApiRuntimeAdapter(
@@ -211,7 +213,9 @@ class AdapterRegistry:
             return list(self._card_pool)
 
     def get_settings_snapshot(self) -> Dict[str, Any]:
-        """返回供前端「设置」面板展示与编辑的安全快照（严禁明文回传已存 API Key）。"""
+        """返回供前端「设置」面板展示与编辑的安全快照（附本机可用 CLI 探测，严禁明文回传已存 API Key）。"""
+        from .cli_adapter import detect_local_runtimes
+
         with self._lock:
             items: List[Dict[str, Any]] = []
             for entry in AGENT_CATALOG:
@@ -238,8 +242,60 @@ class AdapterRegistry:
             return {
                 "force_mock": self.force_mock,
                 "mode": "mock" if self.force_mock else "live",
+                "local_env": detect_local_runtimes(),
                 "agents": items,
             }
+
+    def test_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        实时连接测试（支持测试当前界面未保存草稿，或按 key 测试已保存的单个 Agent）：
+        - 不受全局 force_mock 限制（除非明确测试 adapter=='mock'），让用户在切实时模式前就能先测通！
+        """
+        with self._lock:
+            key = str(payload.get("key", "")).strip()
+            base_spec = dict(self._specs[key]) if key in self._specs else {}
+            merged = dict(base_spec)
+            for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
+                if field_name in payload and payload[field_name] is not None:
+                    merged[field_name] = payload[field_name]
+            if payload.get("api_key"):
+                merged["api_key"] = str(payload["api_key"]).strip()
+            spec = self._normalize_spec(merged)
+
+            # 临时构造目标适配器（直接测用户指定的真实底座，不强行覆盖成 mock）
+            prev_force = self.force_mock
+            self.force_mock = False
+            try:
+                adapter = self._make_adapter(key or "connection_test", spec)
+            finally:
+                self.force_mock = prev_force
+
+        if adapter.mode == "mock":
+            return {
+                "ok": True,
+                "mode": "mock",
+                "provider": "mock",
+                "model": spec["model"],
+                "latency_sec": 0.0,
+                "reply": "离线仿真模式正常就绪",
+                "error_message": "",
+            }
+
+        resp = adapter.invoke(
+            "connection_ping",
+            '你是连接测试助手。请严格只返回 JSON 对象：{"ping":"ok"}，不要输出任何其他字符。',
+            {"ping": "hello"},
+            timeout_sec=35,
+        )
+        return {
+            "ok": resp.ok,
+            "mode": adapter.mode,
+            "provider": resp.provider,
+            "model": resp.model,
+            "latency_sec": resp.runtime_sec,
+            "reply": json.dumps(resp.payload, ensure_ascii=False)[:120] if resp.ok else "",
+            "error_message": resp.error_message,
+        }
 
     def apply_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """零重启热更新全部或单个 Agent 的底座与指定模型，并持久化到本地。"""

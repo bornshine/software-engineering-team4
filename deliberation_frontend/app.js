@@ -1540,7 +1540,7 @@
     };
   }
 
-  /* ---------------- Agent 热插拔模型设置弹窗 ---------------- */
+  /* ---------------- Agent 热插拔模型设置弹窗（逐角色自由指定 CLI/API/Mock + 本机环境探测 + 实时测通） ---------------- */
   async function openAgentSettingsModal() {
     let cfg;
     try {
@@ -1551,9 +1551,54 @@
     }
 
     let forceMock = Boolean(cfg.force_mock);
-    const agents = (cfg.agents || []).map((a) => ({ ...a, _expanded: false, _newKey: "" }));
+    const localEnv = cfg.local_env || { clis: [], env_keys: {} };
+    const installedClis = (localEnv.clis || []).filter((c) => c.installed).map((c) => c.runtime);
+    const defaultCli = installedClis[0] || "gemini-cli";
+
+    const quick = {
+      adapter: installedClis.length ? "cli" : "api",
+      provider: installedClis.length ? defaultCli : "google",
+      model: "",
+      api_base: "",
+      api_key: "",
+      _testing: false,
+      _testRes: null,
+    };
+
+    const agents = (cfg.agents || []).map((a) => ({
+      ...a,
+      _expanded: false,
+      _newKey: "",
+      _testing: false,
+      _testRes: null,
+    }));
+
+    function providersFor(adapter) {
+      if (adapter === "cli") return ["gemini-cli", "claude-cli", "codex-cli"];
+      if (adapter === "mock") return ["mock"];
+      return ["google", "openai", "anthropic", "deepseek", "custom"];
+    }
+
+    function defaultEnvFor(provider) {
+      if (provider === "google" || provider === "gemini-cli") return "GEMINI_API_KEY";
+      if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
+      if (provider === "deepseek") return "DEEPSEEK_API_KEY";
+      return "OPENAI_API_KEY";
+    }
 
     function renderSettingsBody() {
+      const envPillsHtml = (localEnv.clis || [])
+        .map(
+          (c) =>
+            `<span class="env-pill${c.installed ? " ready" : ""}" title="${esc(c.path || "未安装")}">
+               <span class="status-dot ${c.installed ? "ok" : "warn"}"></span>${esc(c.runtime)}
+             </span>`
+        )
+        .join("");
+
+      const qProvOpts = providersFor(quick.adapter);
+      if (!qProvOpts.includes(quick.provider)) quick.provider = qProvOpts[0];
+
       const groups = ["创意发牌", "策划与评审", "设计展开与体检"];
       const listHtml = groups
         .map((g) => {
@@ -1561,41 +1606,49 @@
             .map((a, idx) => ({ a, idx }))
             .filter(({ a }) => a.group === g)
             .map(({ a, idx }) => {
-              const providerOpts =
-                a.adapter === "cli"
-                  ? ["claude-cli", "codex-cli", "gemini-cli"]
-                  : a.adapter === "mock"
-                    ? ["mock"]
-                    : ["openai", "anthropic", "google", "deepseek", "custom"];
+              const providerOpts = providersFor(a.adapter);
               const curProv = providerOpts.includes(a.adapter === "cli" ? a.runtime : a.provider)
                 ? a.adapter === "cli"
                   ? a.runtime
                   : a.provider
                 : providerOpts[0];
 
+              const cliReady = a.adapter === "cli" && installedClis.includes(curProv);
+              const dotCls = forceMock || a.adapter === "mock" ? "warn" : a.adapter === "cli" ? (cliReady ? "ok" : "danger") : a.has_api_key || a._newKey ? "ok" : "danger";
+              const tr = a._testRes;
+              const testMsgHtml = tr
+                ? `<div class="agent-test-msg ${tr.ok ? "ok" : "err"}">${
+                    tr.ok
+                      ? `✓ 连通成功（${esc(tr.provider)} / ${esc(tr.model)} · ${tr.latency_sec}s）`
+                      : `✕ ${esc(tr.error_message || "连接失败")}`
+                  }</div>`
+                : "";
+
               return `
                 <div class="agent-row" data-ag-idx="${idx}">
                   <div class="agent-row-name">
-                    <span class="status-dot ${a.adapter === "mock" || forceMock ? "warn" : a.has_api_key || a.adapter === "cli" ? "ok" : "danger"}"></span>
+                    <span class="status-dot ${dotCls}"></span>
                     <span>${esc(a.label)}</span>
                   </div>
                   <select class="select-box" data-ag-field="adapter" data-ag-idx="${idx}" ${forceMock ? "disabled" : ""}>
-                    <option value="api" ${a.adapter === "api" ? "selected" : ""}>API</option>
                     <option value="cli" ${a.adapter === "cli" ? "selected" : ""}>CLI</option>
+                    <option value="api" ${a.adapter === "api" ? "selected" : ""}>API</option>
                     <option value="mock" ${a.adapter === "mock" ? "selected" : ""}>Mock</option>
                   </select>
                   <select class="select-box" data-ag-field="provider" data-ag-idx="${idx}" ${forceMock || a.adapter === "mock" ? "disabled" : ""}>
                     ${providerOpts.map((p) => `<option value="${p}" ${curProv === p ? "selected" : ""}>${p}</option>`).join("")}
                   </select>
-                  <input class="input" list="model-presets" data-ag-field="model" data-ag-idx="${idx}" value="${esc(a.model)}" placeholder="指定模型名" ${forceMock || a.adapter === "mock" ? "disabled" : ""} />
+                  <input class="input" list="model-presets" data-ag-field="model" data-ag-idx="${idx}" value="${esc(a.model)}" placeholder="${a.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "指定模型名"}" ${forceMock || a.adapter === "mock" ? "disabled" : ""} />
+                  <button type="button" class="agent-test-btn" data-ag-test="${idx}" ${forceMock || a._testing ? "disabled" : ""}>${a._testing ? "…" : "测通"}</button>
                   <button type="button" class="agent-row-expand" data-ag-expand="${idx}" title="配置接口地址与密钥">${a._expanded ? "▾" : "⋯"}</button>
+                  ${testMsgHtml}
                   ${
                     a._expanded
                       ? `
                         <div class="agent-extra">
-                          <input class="input" data-ag-field="api_base" data-ag-idx="${idx}" value="${esc(a.api_base || "")}" placeholder="接口地址 (如 https://api.openai.com/v1)" />
-                          <input class="input" data-ag-field="api_key_env" data-ag-idx="${idx}" value="${esc(a.api_key_env || "OPENAI_API_KEY")}" placeholder="密钥环境变量名" />
-                          <input class="input" type="password" data-ag-field="_newKey" data-ag-idx="${idx}" value="${esc(a._newKey || "")}" placeholder="${a.has_api_key ? "已配密钥（留空保持不变）" : "直接输入 API Key（可选）"}" />
+                          <input class="input" data-ag-field="api_base" data-ag-idx="${idx}" value="${esc(a.api_base || "")}" placeholder="${a.adapter === "cli" ? "CLI 模式无需接口地址" : "接口地址（google/anthropic 留空走原生）"}" ${a.adapter === "cli" ? "disabled" : ""} />
+                          <input class="input" data-ag-field="api_key_env" data-ag-idx="${idx}" value="${esc(a.api_key_env || defaultEnvFor(curProv))}" placeholder="密钥环境变量名" />
+                          <input class="input" type="password" data-ag-field="_newKey" data-ag-idx="${idx}" value="${esc(a._newKey || "")}" placeholder="${a.has_api_key ? "已配密钥（留空保持不变）" : "临时填入密钥（可选）"}" />
                         </div>
                       `
                       : ""
@@ -1608,17 +1661,24 @@
         })
         .join("");
 
+      const qRes = quick._testRes;
+      const qResHtml = qRes
+        ? `<div class="agent-test-msg ${qRes.ok ? "ok" : "err"}">${
+            qRes.ok
+              ? `✓ 连接测试通过（${esc(qRes.provider)} / ${esc(qRes.model)} · ${qRes.latency_sec}s）`
+              : `✕ ${esc(qRes.error_message || "连接失败")}`
+          }</div>`
+        : "";
+
       const bodyHtml = `
         <datalist id="model-presets">
+          <option value="gemini-2.5-flash"></option>
+          <option value="gemini-2.5-pro"></option>
           <option value="gpt-4.1"></option>
           <option value="gpt-4o"></option>
           <option value="o3-mini"></option>
           <option value="claude-sonnet-4-20250514"></option>
-          <option value="claude-3-7-sonnet-latest"></option>
-          <option value="gemini-2.5-pro"></option>
-          <option value="gemini-2.5-flash"></option>
           <option value="deepseek-chat"></option>
-          <option value="deepseek-reasoner"></option>
           <option value="qwen-max"></option>
         </datalist>
 
@@ -1627,25 +1687,40 @@
             <button type="button" id="set-mode-mock" class="${forceMock ? "active" : ""}">离线仿真 (Mock)</button>
             <button type="button" id="set-mode-live" class="${!forceMock ? "active" : ""}">实时模型 (热插拔)</button>
           </div>
-          <span class="panel-hint">${forceMock ? "当前离线演示，切至「实时模型」即可逐个指定模型" : "保存后零重启立即热切换生效"}</span>
+          <div class="local-env-strip">
+            <span class="panel-hint">本机 CLI：</span>${envPillsHtml}
+          </div>
         </div>
 
         ${
           !forceMock
             ? `
               <div class="settings-quick">
-                <div class="agent-group-title" style="margin-top:0;">一键统一配置全部 Agent</div>
+                <div class="agent-group-title" style="margin-top:0;">一键统一配置全部 Agent（每个角色下方仍可单独改）</div>
                 <div class="settings-quick-row">
                   <select id="q-adapter" class="select-box">
-                    <option value="api">API</option>
-                    <option value="cli">CLI</option>
-                    <option value="mock">Mock</option>
+                    <option value="cli" ${quick.adapter === "cli" ? "selected" : ""}>CLI</option>
+                    <option value="api" ${quick.adapter === "api" ? "selected" : ""}>API</option>
+                    <option value="mock" ${quick.adapter === "mock" ? "selected" : ""}>Mock</option>
                   </select>
-                  <input id="q-model" class="input" list="model-presets" placeholder="模型名（如 gpt-4.1）" />
-                  <input id="q-base" class="input" placeholder="接口地址（可选）" />
-                  <input id="q-key" type="password" class="input" placeholder="统一 API Key（可选）" />
+                  <select id="q-provider" class="select-box" ${quick.adapter === "mock" ? "disabled" : ""}>
+                    ${qProvOpts.map((p) => `<option value="${p}" ${quick.provider === p ? "selected" : ""}>${p}</option>`).join("")}
+                  </select>
+                  <input id="q-model" class="input" list="model-presets" value="${esc(quick.model)}" placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${quick.adapter === "mock" ? "disabled" : ""} />
+                  <button type="button" id="q-test" class="quiet-btn" ${quick._testing ? "disabled" : ""}>${quick._testing ? "测试中…" : "测试连接"}</button>
                   <button type="button" id="q-apply" class="quiet-btn gold-outline">套用全部</button>
                 </div>
+                ${
+                  quick.adapter !== "mock"
+                    ? `
+                      <div class="settings-quick-sub">
+                        <input id="q-base" class="input" value="${esc(quick.api_base)}" placeholder="${quick.adapter === "cli" ? "本机 CLI 走本地登录态（无需填接口地址）" : "接口地址（google/anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""} />
+                        <input id="q-key" type="password" class="input" value="${esc(quick.api_key)}" placeholder="${quick.adapter === "cli" ? "已登录 CLI 可留空；或填 API Key 覆盖" : "统一 API Key（可选）"}" />
+                      </div>
+                    `
+                    : ""
+                }
+                ${qResHtml}
               </div>
             `
             : ""
@@ -1654,12 +1729,15 @@
         <div style="display:flex; flex-direction:column; gap:7px;">${listHtml}</div>
 
         <div class="form-footer modal-sticky-footer">
-          <button type="button" class="ghost-btn" id="set-cancel">取消</button>
-          <button type="button" class="primary-btn" id="set-save">保存并立即生效</button>
+          <span class="panel-hint">配置仅存本机 .deliberation，换电脑不冲突</span>
+          <div style="display:flex; gap:10px;">
+            <button type="button" class="ghost-btn" id="set-cancel">取消</button>
+            <button type="button" class="primary-btn" id="set-save">保存并立即生效</button>
+          </div>
         </div>
       `;
 
-      openModal("Agent 模型热插拔设置", "每个角色均可独立指定底座类型与模型，零重启即时生效", bodyHtml, { wide: true });
+      openModal("Agent 模型热插拔设置", "每个角色均可独立混搭 CLI / API / Mock 与指定模型，支持实时测通", bodyHtml, { wide: true });
 
       $("set-mode-mock").onclick = () => {
         forceMock = true;
@@ -1670,24 +1748,63 @@
         renderSettingsBody();
       };
 
-      const qApply = $("q-apply");
-      if (qApply) {
-        qApply.onclick = () => {
-          const adp = $("q-adapter").value;
-          const mdl = $("q-model").value.trim();
-          const base = $("q-base").value.trim();
-          const key = $("q-key").value.trim();
+      const qAdpEl = $("q-adapter");
+      if (qAdpEl) {
+        qAdpEl.onchange = () => {
+          quick.adapter = qAdpEl.value;
+          quick.provider = providersFor(quick.adapter)[0];
+          quick._testRes = null;
+          renderSettingsBody();
+        };
+        $("q-provider").onchange = (e) => {
+          quick.provider = e.target.value;
+          quick._testRes = null;
+        };
+        $("q-model").oninput = (e) => {
+          quick.model = e.target.value;
+        };
+        const qBase = $("q-base");
+        if (qBase) qBase.oninput = (e) => { quick.api_base = e.target.value; };
+        const qKey = $("q-key");
+        if (qKey) qKey.oninput = (e) => { quick.api_key = e.target.value; };
+
+        $("q-test").onclick = async () => {
+          quick._testing = true;
+          quick._testRes = null;
+          renderSettingsBody();
+          try {
+            quick._testRes = await api("POST", "/api/settings/agents/test", {
+              adapter: quick.adapter,
+              provider: quick.provider,
+              runtime: quick.provider,
+              model: quick.model.trim() || "default",
+              api_base: quick.api_base.trim(),
+              api_key_env: defaultEnvFor(quick.provider),
+              ...(quick.api_key.trim() ? { api_key: quick.api_key.trim() } : {}),
+            });
+          } catch (err) {
+            quick._testRes = { ok: false, error_message: err.message };
+          } finally {
+            quick._testing = false;
+            renderSettingsBody();
+          }
+        };
+
+        $("q-apply").onclick = () => {
           agents.forEach((a) => {
-            a.adapter = adp;
-            if (adp === "cli") a.runtime = "codex-cli";
-            if (mdl) a.model = mdl;
-            if (base) a.api_base = base;
-            if (key) {
-              a._newKey = key;
+            a.adapter = quick.adapter;
+            a.provider = quick.provider;
+            if (quick.adapter === "cli") a.runtime = quick.provider;
+            a.model = quick.model.trim() || (quick.adapter === "cli" ? "" : a.model);
+            a.api_key_env = defaultEnvFor(quick.provider);
+            if (quick.api_base.trim()) a.api_base = quick.api_base.trim();
+            if (quick.api_key.trim()) {
+              a._newKey = quick.api_key.trim();
               a.has_api_key = true;
             }
+            a._testRes = null;
           });
-          toast("已填入全部 Agent，点「保存并立即生效」应用", "ok");
+          toast("已套用到全部 Agent，点「保存并立即生效」完成切换", "ok");
           renderSettingsBody();
         };
       }
@@ -1701,18 +1818,51 @@
             const val = el.value;
             if (field === "adapter") {
               agents[idx].adapter = val;
-              if (val === "cli" && !["claude-cli", "codex-cli", "gemini-cli"].includes(agents[idx].runtime)) {
-                agents[idx].runtime = "codex-cli";
-              }
+              const nextProv = providersFor(val)[0];
+              agents[idx].provider = nextProv;
+              if (val === "cli") agents[idx].runtime = nextProv;
+              agents[idx].api_key_env = defaultEnvFor(nextProv);
+              agents[idx]._testRes = null;
               renderSettingsBody();
             } else if (field === "provider") {
               if (agents[idx].adapter === "cli") agents[idx].runtime = val;
               agents[idx].provider = val;
+              agents[idx].api_key_env = defaultEnvFor(val);
+              agents[idx]._testRes = null;
             } else {
               agents[idx][field] = val;
             }
           };
           el.addEventListener(el.tagName === "SELECT" ? "change" : "input", onChange);
+        });
+
+      $("modal-body")
+        .querySelectorAll("[data-ag-test]")
+        .forEach((btn) => {
+          btn.onclick = async () => {
+            const idx = Number(btn.dataset.agTest);
+            const a = agents[idx];
+            a._testing = true;
+            a._testRes = null;
+            renderSettingsBody();
+            try {
+              a._testRes = await api("POST", "/api/settings/agents/test", {
+                key: a.key,
+                adapter: a.adapter,
+                provider: a.provider,
+                runtime: a.runtime,
+                model: a.model.trim() || "default",
+                api_base: a.api_base || "",
+                api_key_env: a.api_key_env || defaultEnvFor(a.adapter === "cli" ? a.runtime : a.provider),
+                ...(a._newKey ? { api_key: a._newKey } : {}),
+              });
+            } catch (err) {
+              a._testRes = { ok: false, error_message: err.message };
+            } finally {
+              a._testing = false;
+              renderSettingsBody();
+            }
+          };
         });
 
       $("modal-body")
@@ -1738,7 +1888,7 @@
               adapter: a.adapter,
               provider: a.provider,
               runtime: a.runtime,
-              model: a.model,
+              model: a.model.trim() || "default",
               api_base: a.api_base,
               api_key_env: a.api_key_env,
               ...(a._newKey ? { api_key: a._newKey } : {}),

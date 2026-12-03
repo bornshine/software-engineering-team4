@@ -178,6 +178,11 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, updated)
                 return
 
+            if path == "/api/settings/agents/test":
+                result = engine.test_agent_connection(body)
+                self._send_json(200, result)
+                return
+
             if path == "/api/projects":
                 form = Step0FormInput.model_validate(body)
                 sess = engine.create_project(form)

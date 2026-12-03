@@ -453,6 +453,36 @@ class TestDeliberationV2(unittest.TestCase):
         snap2 = eng.update_agent_settings({"force_mock": True})
         self.assertTrue(snap2["force_mock"])
         self.assertTrue((self._tmp / ".deliberation" / "_runtime_settings.json").exists())
+        self.assertIn("local_env", snap2)
+        self.assertIn("clis", snap2["local_env"])
+
+        # 6. 验证 CLI 命令构建、JSON 健壮提取、Gemini 原生协议构建与连接测试接口
+        from deliberation.adapters.api_adapter import ApiRuntimeAdapter
+        from deliberation.adapters.cli_adapter import CliRuntimeAdapter, extract_json_object
+
+        g_cmd = CliRuntimeAdapter("test", runtime="gemini-cli", model="gemini-2.5-flash")._build_command("gemini.cmd")
+        self.assertEqual(g_cmd, ["gemini.cmd", "-m", "gemini-2.5-flash", "-p", "", "-o", "text"])
+        c_cmd = CliRuntimeAdapter("test", runtime="claude-cli", model="claude-sonnet-4-20250514")._build_command("claude.cmd")
+        self.assertEqual(c_cmd, ["claude.cmd", "-p", "--output-format", "text", "--no-session-persistence", "--model", "claude-sonnet-4-20250514"])
+        x_cmd = CliRuntimeAdapter("test", runtime="codex-cli", model="o3-mini")._build_command("codex.exe", codex_out_file=Path("out.txt"))
+        self.assertEqual(x_cmd, ["codex.exe", "exec", "--ephemeral", "-s", "read-only", "-o", "out.txt", "-m", "o3-mini", "-"])
+
+        self.assertEqual(extract_json_object('notice line\n```json\n{"ping":"ok"}\n```'), {"ping": "ok"})
+        self.assertEqual(extract_json_object('prefix {"a": 1, "b": {"c": 2}} suffix'), {"a": 1, "b": {"c": 2}})
+
+        g_req, g_proto = ApiRuntimeAdapter("t", provider="google", model="gemini-2.5-flash", api_key="k")._build_http_request("k", "ping", "sys", {"x": 1})
+        self.assertEqual(g_proto, "google_native")
+        self.assertIn("generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent", g_req.full_url)
+
+        a_req, a_proto = ApiRuntimeAdapter("t", provider="anthropic", model="claude-sonnet-4-20250514", api_key="k")._build_http_request("k", "ping", "sys", {"x": 1})
+        self.assertEqual(a_proto, "anthropic_native")
+        self.assertIn("api.anthropic.com/v1/messages", a_req.full_url)
+
+        mock_ping = eng.test_agent_connection({"adapter": "mock", "model": "mock-v2.1"})
+        self.assertTrue(mock_ping["ok"])
+        no_key_ping = eng.test_agent_connection({"adapter": "api", "provider": "google", "model": "gemini-2.5-flash", "api_key_env": "NON_EXISTENT_TEST_KEY_999"})
+        self.assertFalse(no_key_ping["ok"])
+        self.assertIn("未配置 API 密钥", no_key_ping["error_message"])
 
 
 if __name__ == "__main__":
