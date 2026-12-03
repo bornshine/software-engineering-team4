@@ -62,18 +62,18 @@ class ExplicitAnchor(BaseModel):
 
 
 class Step0FormInput(BaseModel):
-    """路径 A：5 行极简表单直通，或路径 B：自然语言灵感段落输入。"""
+    """路径 A：极简表单，或路径 B：纯自然语言灵感段落（支持自动推断发散模式与支柱权重）。"""
 
     model_config = ConfigDict(extra="forbid")
 
     project_id: str = ""
     project_name: str = ""
-    input_mode: Literal["form", "natural_language"] = "form"
-    seed_idea: str
+    input_mode: Literal["form", "natural_language"] = "natural_language"
+    seed_idea: str = ""
     negatives: List[str] = Field(default_factory=list)
     scope_tier: ScopeTier = "indie_stylized_2d"
-    lead_pillars: List[PillarName] = Field(default_factory=lambda: ["narrative", "gameplay"])
-    ideation_mode: IdeationMode = "diverge"
+    lead_pillars: Optional[List[PillarName]] = None
+    ideation_mode: Literal["auto", "diverge", "refine"] = "auto"
     reference_or_parent_project: Optional[str] = None
     raw_paragraph: str = ""
 
@@ -125,9 +125,10 @@ class IdeaCard(BaseModel):
     is_wildcard: bool = False
     card_role_hint: Literal["main", "rule_mutator", "flavor_plugin"] = "main"
     title: str
-    core_verb: str                    # 玩家手头在干嘛（具体可操作动作）
-    tension_tradeoff: str             # 最爽或最纠结的那一下（博弈代价与风险）
-    angle_hook: str                   # 换这个角度带来的反差钩子
+    pitch: str = ""                   # 卡面正面完整一段话想法（不拆条条框框、不截断，一眼读完）
+    core_verb: str                    # 详情拆解：玩家手头在干嘛（具体可操作动作）
+    tension_tradeoff: str             # 详情拆解：最爽或最纠结的那一下（博弈代价与风险）
+    angle_hook: str                   # 详情拆解：换这个角度带来的反差钩子
     # 1B 判官集中算账回填字段
     feasibility: Literal["PENDING", "GREEN", "YELLOW", "RED"] = "PENDING"
     target_audience: str = ""

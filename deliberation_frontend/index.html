@@ -3,18 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>讨论层 · 沉静牌桌工作台 (Deliberation Plane v2.1)</title>
+  <title>讨论层 · 沉静卡牌桌工作台</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- 极简牌桌暗角边框装饰（极克制，不抢主内容） -->
-    <div class="table-corners" aria-hidden="true">
-      <span class="tc tl"></span><span class="tc tr"></span>
-      <span class="tc bl"></span><span class="tc br"></span>
-    </div>
-
-    <!-- 极简无框顶栏（无项目时不显示左上角项目切换器） -->
+    <!-- 极简无框顶栏：无项目时隐藏左上角切换器，保持绝对干净 -->
     <header class="topbar">
       <div class="top-left">
         <div id="project-switcher" class="project-switcher hidden" title="切换项目">
@@ -34,7 +28,7 @@
       </div>
     </header>
 
-    <!-- 主牌桌舞台：全流程统一围绕「卡牌与牌桌」展开 -->
+    <!-- 主舞台 -->
     <main id="stage" class="stage"></main>
 
     <!-- 轻量提示浮标 -->
@@ -55,7 +49,7 @@
     <div id="drawer-body" class="drawer-body"></div>
   </aside>
 
-  <!-- 居中精装牌面详情弹层 -->
+  <!-- 居中精装详情弹层 -->
   <div id="modal-backdrop" class="backdrop hidden"></div>
   <div id="modal-box" class="modal hidden" role="dialog" aria-modal="true">
     <div class="modal-head">

@@ -52,27 +52,45 @@ def _check_hard_flaws(seed: str, negatives: List[str], raw_paragraph: str) -> No
             )
 
 
+def _infer_lead_pillars_from_text(text: str) -> List[PillarName]:
+    """当用户未手选主导支柱时，根据灵感语义动态推断前 1~2 个主导支柱及权重顺序。"""
+    scores: dict[PillarName, int] = {"narrative": 0, "gameplay": 0, "art": 0, "audio": 0}
+    rules: dict[PillarName, tuple[str, ...]] = {
+        "narrative": ("剧情", "故事", "叙事", "悬疑", "对话", "结局", "角色", "推理", "记忆", "人物", "权谋", "真相", "怪谈"),
+        "gameplay": ("玩法", "机制", "策略", "卡牌", "经营", "战斗", "解谜", "肉鸽", "roguelike", "模拟", "资源", "潜行", "动作", "循环"),
+        "art": ("美术", "画风", "水墨", "像素", "视觉", "光影", "手绘", "美学", "色彩", "剪影", "氛围"),
+        "audio": ("音乐", "音效", "节奏", "声音", "音游", "声景", "听觉", "旋律"),
+    }
+    lower = text.lower()
+    for p, kws in rules.items():
+        scores[p] = sum(1 for kw in kws if kw in lower)
+    ranked = sorted(ALL_PILLARS, key=lambda p: (-scores[p], ALL_PILLARS.index(p)))
+    if scores[ranked[0]] == 0:
+        return ["gameplay", "narrative"]
+    if scores[ranked[1]] > 0:
+        return [ranked[0], ranked[1]]
+    second: PillarName = "gameplay" if ranked[0] != "gameplay" else "narrative"
+    return [ranked[0], second]
+
+
 def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0Boundary:
     """
     Step 0 · 轻量定界入口：
-    - 路径 A（form）：5 行极简表单 $0 确定性直通；
-    - 路径 B（natural_language）：仅调 1 次轻量解析，强制 source_quote 原文逐字子串校验。
+    - 路径 A（form）：极简表单 $0 确定性直通；
+    - 路径 B（natural_language）：只需填灵感段落，自动推断项目名、支柱权重与是否发散（diverge/refine），强制 source_quote 校验。
     """
-    raw_id = form.project_id.strip()
-    raw_name = form.project_name.strip()
-    if raw_id:
-        project_id = raw_id if SLUG_RE.match(raw_id) else sanitize_project_id(raw_id)
-    elif raw_name:
-        project_id = sanitize_project_id(raw_name)
-    else:
-        project_id = sanitize_project_id(form.seed_idea or form.raw_paragraph or "indie-game")
-    project_name = raw_name or project_id
+    raw_para = form.raw_paragraph.strip()
+    seed = form.seed_idea.strip()
+    combined_source = raw_para or seed
+
+    # 动态推断或采纳用户排好序的主导支柱
     lead_pillars: List[PillarName] = []
-    for p in form.lead_pillars:
-        if p not in lead_pillars:
-            lead_pillars.append(p)
+    if form.lead_pillars:
+        for p in form.lead_pillars:
+            if p not in lead_pillars:
+                lead_pillars.append(p)
     if not lead_pillars:
-        lead_pillars = ["narrative", "gameplay"]
+        lead_pillars = _infer_lead_pillars_from_text(combined_source)
     if len(lead_pillars) > 2:
         raise DeliberationError("ERR_STEP0_INVALID_PILLARS", "主导支柱最多选择 2 个（顺序即权重）。")
 
@@ -81,31 +99,31 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
         "NARRATIVE_HEAVY" if "narrative" in lead_pillars else "LORE_LIGHT_ATMOSPHERE"
     )
 
-    seed = form.seed_idea.strip()
     negatives = [n.strip() for n in form.negatives if n.strip()]
-    ideation_mode = form.ideation_mode
+    ideation_mode: str = "diverge" if form.ideation_mode == "auto" else form.ideation_mode
     explicit_anchors: List[ExplicitAnchor] = []
     open_slots: List[str] = []
+    auto_name_hint = ""
 
     if form.input_mode == "natural_language":
-        raw_para = form.raw_paragraph.strip() or seed
+        raw_para = raw_para or seed
         if not raw_para:
-            raise DeliberationError("ERR_STEP0_EMPTY_INPUT", "自然语言模式必须提供灵感段落。")
+            raise DeliberationError("ERR_STEP0_EMPTY_INPUT", "请先输入你的游戏灵感段落。")
         adapter = registry.get("lead_designer")
         resp = adapter.invoke(
             "step0_parse_nl",
-            "你是轻量边界提取器。仅提取原文已明确说出口的约束，严禁脑补玩法；每条 explicit_anchors 必须附原文逐字 source_quote。",
+            "你是轻量边界提取器。仅提取原文已明确说出口的约束，严禁脑补玩法；自动判断灵感成熟度推荐 diverge 或 refine，并附原文逐字 source_quote。",
             {"raw_paragraph": raw_para, "scope_tier": form.scope_tier, "lead_pillars": lead_pillars},
         )
         if not resp.ok:
             raise DeliberationError("ERR_ADAPTER_FAILED", resp.error_message)
         parsed = resp.payload
         seed = str(parsed.get("seed_idea", "")).strip() or raw_para[:40]
+        auto_name_hint = str(parsed.get("suggested_project_name", "")).strip()
         if not negatives:
             negatives = [str(x).strip() for x in parsed.get("negatives", []) if str(x).strip()]
         for item in parsed.get("explicit_anchors", []):
             quote = str(item.get("source_quote", "")).strip()
-            # $0 原文逐字子串校验，彻底禁止 AI 脑补
             if not quote or quote not in raw_para:
                 raise DeliberationError(
                     "ERR_STEP0_UNGROUNDED_QUOTE",
@@ -121,8 +139,8 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
             )
         open_slots = [str(x) for x in parsed.get("open_slots_for_step1", [])]
         rec_mode = parsed.get("recommended_ideation_mode")
-        if rec_mode in ("diverge", "refine") and form.ideation_mode == "diverge":
-            ideation_mode = rec_mode
+        if form.ideation_mode == "auto":
+            ideation_mode = rec_mode if rec_mode in ("diverge", "refine") else "diverge"
         _check_hard_flaws(seed, negatives, raw_para)
     else:
         if not seed:
@@ -130,6 +148,16 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
         _check_hard_flaws(seed, negatives, "")
         explicit_anchors.append(ExplicitAnchor(key="seed_idea", value=seed, source_quote=seed))
         open_slots = ["核心操作动词", "博弈代价曲线", "视觉与叙事抓手"]
+
+    raw_id = form.project_id.strip()
+    raw_name = form.project_name.strip() or auto_name_hint
+    if raw_id:
+        project_id = raw_id if SLUG_RE.match(raw_id) else sanitize_project_id(raw_id)
+    elif raw_name:
+        project_id = sanitize_project_id(raw_name)
+    else:
+        project_id = sanitize_project_id(seed or raw_para or "indie-game")
+    project_name = raw_name or (seed[:10] if seed else project_id)
 
     return Step0Boundary(
         project_id=project_id,
@@ -141,7 +169,7 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
         lead_pillars=lead_pillars,
         derived_pillars=derived_pillars,
         narrative_weight_tier=narrative_tier,
-        ideation_mode=ideation_mode,
+        ideation_mode=ideation_mode,  # type: ignore[arg-type]
         reference_or_parent_project=form.reference_or_parent_project,
         explicit_anchors=explicit_anchors,
         open_slots_for_step1=open_slots,

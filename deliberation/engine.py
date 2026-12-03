@@ -218,6 +218,7 @@ class DeliberationEngine:
                 wildcard_angles=self.wildcard_angles,
                 registry=self.registry,
                 reroll_count=cur.reroll_count + 1,
+                pillar_offset=session.active_pillar_index,
                 upstream_pillar_summary=upstream_sum,
             )
             session.pillar_states[session.active_pillar_index] = new_state
@@ -317,6 +318,7 @@ class DeliberationEngine:
                     wildcard_angles=self.wildcard_angles,
                     registry=self.registry,
                     reroll_count=0,
+                    pillar_offset=next_idx,
                     upstream_pillar_summary=cur.locked_summary,
                 )
                 session.pillar_states.append(next_state)

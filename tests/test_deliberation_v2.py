@@ -123,6 +123,34 @@ class TestDeliberationV2(unittest.TestCase):
         for a in sess.boundary.explicit_anchors:
             self.assertIn(a.source_quote, "雨夜复古当铺，玩家典当记忆换线索。不要写实3D。每典当一次都会失去关键人名。")
 
+        # 4. 纯自然语言零选项提交：自动提炼《书名》、动态推断主导支柱、短灵感自动判定 diverge，详尽灵感自动判定 refine
+        sess_short = eng.create_project(
+            Step0FormInput(
+                raw_paragraph="想做一款《雨夜记忆当铺》，顾客典当剧情回忆换情报，靠推理和卡牌机制破案。",
+            )
+        )
+        assert sess_short.boundary is not None
+        self.assertEqual(sess_short.project_name, "雨夜记忆当铺")
+        self.assertEqual(sess_short.boundary.ideation_mode, "diverge")
+        self.assertEqual(len(sess_short.boundary.lead_pillars), 2)
+        self.assertIn("narrative", sess_short.boundary.lead_pillars)
+        self.assertIn("gameplay", sess_short.boundary.lead_pillars)
+
+        sess_detailed = eng.create_project(
+            Step0FormInput(
+                raw_paragraph=(
+                    "想做《雾港信号台》2D 像素解谜经营游戏。"
+                    "玩家每夜在灯塔调频拦截船只加密电报并决定放行或拦截。"
+                    "每拦截一次走私船会赚取修缮资金，但也会推高海盗报复警戒线。"
+                    "整体限定七夜风暴周期，目标是凑齐燃料逃离孤岛并揭开灯塔旧案真相。"
+                ),
+            )
+        )
+        assert sess_detailed.boundary is not None
+        self.assertEqual(sess_detailed.project_name, "雾港信号台")
+        self.assertEqual(sess_detailed.boundary.ideation_mode, "refine")
+        self.assertEqual(len(sess_detailed.pillar_states[0].cards), 3)
+
     # D2: Step 1 纯角度抽卡（diverge/refine）、$0 销毁 RED、三态融合与解锁柱1回溯
     def test_d2_step1_ideation_fusion_and_unlock(self) -> None:
         eng = _make_engine(self._tmp)
@@ -160,9 +188,28 @@ class TestDeliberationV2(unittest.TestCase):
         self.assertEqual(f_res.overall, "ADAPTABLE")
         self.assertTrue(any(p.adaptation_constraint for p in f_res.pair_results))
 
-        # 锁定柱 1 进入柱 2，然后测试解锁柱 1 回溯
+        # 锁定柱 1 进入柱 2，验证柱 2 角度不重复且所有自定义题材牌面均为独立完整一段话 pitch，然后测试解锁柱 1 回溯
+        p1_angles = {c.angle_id for c in ps.cards}
         sess = eng.step1_confirm_pillar("diverge-proj")
         self.assertEqual(sess.active_pillar_index, 1)
+        p2_angles = {c.angle_id for c in sess.pillar_states[1].cards}
+        self.assertEqual(p1_angles & p2_angles, set())
+
+        sess_custom = eng.create_project(
+            Step0FormInput(
+                project_id="pawn-shop",
+                raw_paragraph="雨夜复古当铺，顾客典当记忆换线索。",
+                ideation_mode="diverge",
+                lead_pillars=["narrative", "gameplay"],
+            )
+        )
+        p1_cards = [c for c in sess_custom.pillar_states[0].cards if not c.destroyed_by_guard]
+        self.assertEqual(len(p1_cards), 5)
+        self.assertEqual(len({c.pitch for c in p1_cards}), 5)
+        self.assertEqual(len({c.title for c in p1_cards}), 5)
+        for c in p1_cards:
+            self.assertGreaterEqual(len(c.pitch), 35)
+
         sess = eng.step1_unlock_pillar1("diverge-proj")
         self.assertEqual(sess.active_pillar_index, 0)
         self.assertFalse(sess.pillar_states[0].locked)
@@ -299,7 +346,7 @@ class TestDeliberationV2(unittest.TestCase):
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
                 html = r.read().decode("utf-8")
                 self.assertEqual(r.status, 200)
-                self.assertIn("沉静牌桌工作台", html)
+                self.assertIn("沉静卡牌桌工作台", html)
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/meta", timeout=5) as r:
                 meta = json.loads(r.read().decode("utf-8"))
                 self.assertEqual(meta["mode"], "mock")

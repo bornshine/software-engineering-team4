@@ -22,14 +22,17 @@ def _select_angles(
     *,
     reroll_count: int,
     ideation_mode: str,
+    pillar_offset: int = 0,
 ) -> List[Tuple[AngleCard, Optional[str]]]:
     """
     确定性轮转抽取纯角度词：
     - diverge：5 个常规切入角度 + 1 个高反差野生角度（共 6 张，1B 可能销毁 1 张 RED，留 5 张精品牌）
     - refine：1 张原意精炼 + 2 张微调切入角度对照卡（共 3 张）
+    - 多支柱时通过 pillar_offset 自动错开角度词，避免柱 2 抽到与柱 1 重复的牌面。
     """
+    shift = reroll_count + pillar_offset
     if ideation_mode == "refine":
-        offset = (reroll_count * 2) % len(regular_angles)
+        offset = (shift * 2) % len(regular_angles)
         a1 = regular_angles[offset]
         a2 = regular_angles[(offset + 1) % len(regular_angles)]
         return [
@@ -38,9 +41,9 @@ def _select_angles(
             (a2, "angle_shift_2"),
         ]
 
-    start = (reroll_count * 5) % len(regular_angles)
+    start = (shift * 5) % len(regular_angles)
     picked_reg = [regular_angles[(start + i) % len(regular_angles)] for i in range(5)]
-    picked_wild = wildcard_angles[reroll_count % len(wildcard_angles)]
+    picked_wild = wildcard_angles[shift % len(wildcard_angles)]
     return [(a, None) for a in picked_reg] + [(picked_wild, None)]
 
 
@@ -52,6 +55,7 @@ def draw_and_screen_pillar_cards(
     wildcard_angles: List[AngleCard],
     registry: AdapterRegistry,
     reroll_count: int = 0,
+    pillar_offset: int = 0,
     upstream_pillar_summary: str = "",
 ) -> PillarIdeationState:
     """
@@ -64,17 +68,20 @@ def draw_and_screen_pillar_cards(
         wildcard_angles,
         reroll_count=reroll_count,
         ideation_mode=boundary.ideation_mode,
+        pillar_offset=pillar_offset,
     )
     pool = registry.card_pool()
 
     def _draw_one(idx: int, angle: AngleCard, refine_variant: Optional[str]) -> IdeaCard:
         adapter = pool[idx % len(pool)]
         sys_prompt = (
-            "你是独立游戏创意发散者。只根据给定的单纯切入角度与题材自由发散，不做成本自审，不写长散文。"
-            "严格返回 JSON：{title, card_role_hint, core_verb, tension_tradeoff, angle_hook}，总字数<=220字。"
+            "你是独立游戏思维风暴创意策划。只根据给定的单纯切入角度与用户题材自由发散，给出真正有脑洞、互不雷同的游戏点子，绝不写空洞套话。"
+            "严格返回 JSON：{title, pitch, card_role_hint, core_verb, tension_tradeoff, angle_hook}；"
+            "其中 pitch 是一段 45~70 字自然流畅、完整讲清「玩什么 + 有趣/纠结在哪」的一句话，不要分条；总字数<=220字。"
         )
         payload: Dict[str, Any] = {
             "project_id": boundary.project_id,
+            "project_name": boundary.project_name,
             "seed_idea": boundary.seed_idea,
             "negatives": boundary.negatives,
             "pillar": pillar,
@@ -91,6 +98,10 @@ def draw_and_screen_pillar_cards(
         role_hint = str(d.get("card_role_hint", "main"))
         if role_hint not in ("main", "rule_mutator", "flavor_plugin"):
             role_hint = "main"
+        verb = str(d.get("core_verb", "")).strip()
+        cost = str(d.get("tension_tradeoff", "")).strip()
+        hook = str(d.get("angle_hook", "")).strip()
+        pitch = str(d.get("pitch", "")).strip() or f"{verb}；但{cost}"
         return IdeaCard(
             card_id=card_id,
             pillar=pillar,
@@ -100,9 +111,10 @@ def draw_and_screen_pillar_cards(
             is_wildcard=angle.is_wildcard,
             card_role_hint=role_hint,  # type: ignore[arg-type]
             title=str(d.get("title", angle.name))[:24],
-            core_verb=str(d.get("core_verb", "")).strip(),
-            tension_tradeoff=str(d.get("tension_tradeoff", "")).strip(),
-            angle_hook=str(d.get("angle_hook", "")).strip(),
+            pitch=pitch,
+            core_verb=verb,
+            tension_tradeoff=cost,
+            angle_hook=hook,
         )
 
     with ThreadPoolExecutor(max_workers=min(6, len(chosen))) as ex:

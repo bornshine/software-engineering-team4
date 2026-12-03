@@ -1,12 +1,14 @@
 /* ============================================================================
-   第一层讨论层 · 方案 1「沉静卡牌桌」全流程统一交互前端
-   - Step 0 ~ Step 5 全面贯彻实体卡牌/牌堆/对决台/封缄牌盒美术隐喻
-   - 纯原生 ES6，零前端构建依赖，长期易维护
+   第一层讨论层 · 沉静卡牌桌交互前端
+   - Step 0：默认只显灵感段落大框，项目名/体量/动态排序支柱折叠可选，不露禁忌，自动判断发散
+   - Step 1：完整一段话思维风暴卡牌（无条条框框、不截断、点击详情展开拆解）
+   - Step 2~5：全流程统一卡牌隐喻与渐进式披露
    ============================================================================ */
 
 (() => {
   const PILLAR_ZH = { narrative: "叙事", gameplay: "玩法", art: "美术", audio: "音频" };
   const PILLAR_SUIT = { narrative: "✦", gameplay: "◆", art: "◈", audio: "♪" };
+  const ALL_PILLARS = ["narrative", "gameplay", "art", "audio"];
   const ROLE_ZH = {
     lead_designer: "主策",
     commercial_player: "商业/玩家",
@@ -25,8 +27,8 @@
   const DISC_SUIT = { system: "⬡", narrative: "✦", art: "◈", audio: "♪" };
 
   const STEPS = [
-    { key: "step0", label: "契约定界" },
-    { key: "step1", label: "抽卡融合" },
+    { key: "step0", label: "灵感定界" },
+    { key: "step1", label: "思维风暴" },
     { key: "step2", label: "圆桌审牌" },
     { key: "step3", label: "展开牌组" },
     { key: "step4", label: "检印审计" },
@@ -39,7 +41,7 @@
     currentProjectId: null,
     session: null,
     directorReview: null,
-    viewStep: "step1",
+    viewStep: "step0",
     pickMainId: null,
     pickSubIds: [],
     dealAnimKey: 0,
@@ -137,25 +139,12 @@
     return data;
   }
 
-  /* 给任意 .game-card.interactive 绑定细腻卡面微光与微倾手感 */
-  function attachCardFeel(root, { tilt = true } = {}) {
+  function attachCardGlint(root) {
     root.querySelectorAll(".game-card.interactive").forEach((cardEl) => {
       cardEl.addEventListener("mousemove", (e) => {
         const r = cardEl.getBoundingClientRect();
-        const px = (e.clientX - r.left) / r.width;
-        const py = (e.clientY - r.top) / r.height;
-        cardEl.style.setProperty("--mx", `${(px * 100).toFixed(1)}%`);
-        cardEl.style.setProperty("--my", `${(py * 100).toFixed(1)}%`);
-        if (tilt) {
-          cardEl.style.setProperty("--tilt-x", `${((0.5 - py) * 6.5).toFixed(2)}deg`);
-          cardEl.style.setProperty("--tilt-y", `${((px - 0.5) * 6.5).toFixed(2)}deg`);
-        }
-      });
-      cardEl.addEventListener("mouseleave", () => {
-        if (tilt) {
-          cardEl.style.setProperty("--tilt-x", "0deg");
-          cardEl.style.setProperty("--tilt-y", "0deg");
-        }
+        cardEl.style.setProperty("--mx", `${(((e.clientX - r.left) / r.width) * 100).toFixed(1)}%`);
+        cardEl.style.setProperty("--my", `${(((e.clientY - r.top) / r.height) * 100).toFixed(1)}%`);
       });
     });
   }
@@ -223,7 +212,7 @@
     }
   }
 
-  /* ---------------- 顶部渲染 ---------------- */
+  /* ---------------- 顶栏 ---------------- */
   function renderTopbar() {
     const switcher = $("project-switcher");
     const sel = $("project-select");
@@ -233,7 +222,9 @@
 
     const hasProjects = state.projects.length > 0;
     switcher.classList.toggle("hidden", !hasProjects);
-    metaSub.classList.toggle("hidden", !hasProjects || !state.session);
+    // Step 1 主舞台已有支柱标题，顶栏不再重复占宽，保持 1280px 依然舒展留白
+    const showMetaSub = hasProjects && state.session && state.viewStep !== "step1" && state.viewStep !== "step0";
+    metaSub.classList.toggle("hidden", !showMetaSub);
     btnNew.classList.toggle("hidden", !hasProjects);
     btnArchive.classList.toggle("hidden", !state.session);
 
@@ -249,15 +240,7 @@
     }
 
     const s = state.session;
-    if (s && s.boundary) {
-      const ps = activePillarState();
-      metaSub.textContent =
-        state.viewStep === "step1" && ps
-          ? `支柱 ${s.active_pillar_index + 1}/${s.boundary.lead_pillars.length} · ${PILLAR_SUIT[ps.pillar] || ""} ${PILLAR_ZH[ps.pillar] || ps.pillar}`
-          : s.spec_version;
-    } else {
-      metaSub.textContent = "";
-    }
+    metaSub.textContent = showMetaSub && s ? s.spec_version : "";
 
     const nav = $("step-nav");
     nav.innerHTML = "";
@@ -282,6 +265,7 @@
 
   function renderAll() {
     renderTopbar();
+    window.scrollTo({ top: 0, behavior: "instant" });
     const stage = $("stage");
     if (!state.session || state.viewStep === "step0") renderStep0(stage);
     else if (state.viewStep === "step1") renderStep1(stage);
@@ -291,163 +275,178 @@
     else renderStep5(stage);
   }
 
-  /* ---------------- Step 0 · 开局契约大牌 + 实体牌库 ---------------- */
+  /* ---------------- Step 0 · 极简灵感入口（只显灵感段落，下方可选设定折叠展开） ---------------- */
   function renderStep0(container) {
-    let inputMode = "form";
-    let pickedPillars = ["narrative", "gameplay"];
+    let optOpen = false;
+    // 空数组代表由系统按灵感自动推断支柱权重；手选后优先级高的自动动态排在最前面
+    let pickedPillars = [];
 
     container.innerHTML = `
-      <div class="cue-block">
-        <h2>立下开局契约，马上洗牌入桌</h2>
-        <p>填写 5 行极简边界 $0 直通，或贴一段灵感由 AI 轻量提取</p>
-      </div>
+      <section class="step0-wrap">
+        <div class="cue-block">
+          <h2>写下你的游戏灵感</h2>
+          <p>直接输入一段想法即可发牌开始思维风暴，系统会自动判断是否发散并推断核心支柱</p>
+        </div>
 
-      <section class="contract-table">
         <div class="game-card gold-card contract-card">
           <div class="card-ribbon">
-            <span class="ribbon-tag">✦ CONTRACT · 00</span>
-            <div class="seg-switch">
-              <button class="seg-btn active" id="s0-mode-form">5 行契约</button>
-              <button class="seg-btn" id="s0-mode-nl">自然语言灵感</button>
-            </div>
-            <button class="quiet-btn" id="s0-fill-demo">填入演示样例</button>
+            <span class="ribbon-tag">✦ 灵感入口</span>
+            <button class="quiet-btn" id="s0-fill-demo">填入一段示例</button>
           </div>
 
-          <div class="field-grid">
-            <div class="field">
-              <label>项目名称（支持中文，显示在左上角）</label>
-              <input id="s0-name" class="input" placeholder="如：雨夜记忆当铺" />
-            </div>
-            <div class="field">
-              <label>项目代号 ID（英文，留空自动生成）</label>
-              <input id="s0-pid" class="input" placeholder="如：rainy-pawnshop" />
-            </div>
-            <div class="field">
-              <label>中小体量档位</label>
-              <select id="s0-scope" class="select-box">
-                <option value="indie_stylized_2d">indie_stylized_2d · 风格化 2D</option>
-                <option value="micro_2d">micro_2d · 极简微体量 2D</option>
-                <option value="indie_light_25d">indie_light_25d · 轻 2.5D</option>
-              </select>
-            </div>
-            <div class="field">
-              <label>抽卡模式</label>
-              <select id="s0-ideation" class="select-box">
-                <option value="diverge">diverge · 纯角度自由发散（5+1 牌）</option>
-                <option value="refine">refine · 灵感成熟快通道（1原意+2换角）</option>
-              </select>
-            </div>
+          <textarea
+            id="s0-nl"
+            class="hero-textarea"
+            placeholder="想到什么就直接写在这里，例如：想做一个雨夜复古当铺小游戏，客人来典当记忆换线索，但我每收下一段记忆都会忘掉一件自己的往事……"
+          ></textarea>
 
-            <div class="field full" id="s0-seed-wrap">
-              <label>一句话种子设想</label>
-              <input id="s0-seed" class="input" placeholder="例如：雨夜复古当铺，典当记忆换线索，但每典当一次就忘掉一段真相" />
-            </div>
+          <div>
+            <button type="button" class="opt-toggle" id="s0-opt-toggle">
+              <span id="s0-opt-caret">▸</span> 可选设定（项目名称 / 体量 / 抽卡模式 / 主导支柱）
+            </button>
 
-            <div class="field full hidden" id="s0-nl-wrap">
-              <label>灵感段落（仅提取原文说出口的约束，严禁脑补）</label>
-              <textarea id="s0-nl" class="textarea" placeholder="直接粘贴你的完整想法……"></textarea>
-            </div>
-
-            <div class="field full">
-              <label>排雷禁忌（逗号分隔）</label>
-              <input id="s0-neg" class="input" value="禁写实3D重资产，禁纯播片无交互" />
-            </div>
-
-            <div class="field full">
-              <label>主导支柱牌序（先选为大，最多 2 个）</label>
-              <div class="pillar-picker" id="s0-pillars"></div>
+            <div id="s0-opt-panel" class="opt-panel hidden">
+              <div class="field-grid cols-3">
+                <div class="field">
+                  <label>项目名称（留空自动提炼）</label>
+                  <input id="s0-name" class="input" placeholder="如：雨夜记忆当铺" />
+                </div>
+                <div class="field">
+                  <label>体量档位</label>
+                  <select id="s0-scope" class="select-box">
+                    <option value="indie_stylized_2d">风格化 2D 独立</option>
+                    <option value="micro_2d">极简微体量 2D</option>
+                    <option value="indie_light_25d">轻 2.5D 风格化</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>抽卡模式</label>
+                  <select id="s0-ideation" class="select-box">
+                    <option value="auto">自动判断（推荐）</option>
+                    <option value="diverge">思维风暴发散（5+1 张）</option>
+                    <option value="refine">原意精炼对照（3 张）</option>
+                  </select>
+                </div>
+                <div class="field full">
+                  <label>主导支柱优先级（高优先级自动排在最左，最多 2 个，留空自动推断）</label>
+                  <div class="pillar-picker" id="s0-pillars"></div>
+                </div>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div class="deck-stack" id="s0-deck-submit" title="点击立契发牌">
-          <div class="deck-emblem">✦</div>
-          <strong>立契发牌 →</strong>
-          <span>纯角度词卡库 · ${state.meta?.angle_deck?.regular_count || 10}+${state.meta?.angle_deck?.wildcard_count || 4} 张</span>
+          <div class="form-footer">
+            <span class="panel-hint" id="s0-hint">未展开可选设定时，将全自动推断名称、支柱与发散模式</span>
+            <button id="s0-submit" class="primary-btn">洗牌发牌 →</button>
+          </div>
         </div>
       </section>
-      <div></div>
     `;
 
+    // 动态排序渲染：已选支柱永远按优先级 1 > 2 排在最左侧，未选的排在分隔符后面
     function renderPillarChips() {
       const box = $("s0-pillars");
       box.innerHTML = "";
-      for (const p of ["narrative", "gameplay", "art", "audio"]) {
-        const idx = pickedPillars.indexOf(p);
+      const unselected = ALL_PILLARS.filter((p) => !pickedPillars.includes(p));
+
+      pickedPillars.forEach((p, idx) => {
+        if (idx > 0) {
+          const arrow = document.createElement("span");
+          arrow.className = "pillar-sep";
+          arrow.textContent = ">";
+          box.appendChild(arrow);
+        }
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = `pillar-chip${idx >= 0 ? " picked" : ""}`;
-        btn.textContent = idx >= 0 ? `${idx + 1}. ${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}` : `${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
+        btn.className = "pillar-chip picked";
+        btn.title = "点击移除该支柱";
+        btn.textContent = `${idx + 1}. ${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
         btn.onclick = () => {
           playTone("pick");
-          if (idx >= 0) {
-            if (pickedPillars.length > 1) pickedPillars.splice(idx, 1);
+          pickedPillars = pickedPillars.filter((x) => x !== p);
+          renderPillarChips();
+        };
+        box.appendChild(btn);
+      });
+
+      if (pickedPillars.length > 0 && unselected.length > 0) {
+        const sep = document.createElement("span");
+        sep.className = "pillar-sep";
+        sep.textContent = "|";
+        box.appendChild(sep);
+      }
+
+      unselected.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pillar-chip";
+        btn.title = "点击设为优先支柱";
+        btn.textContent = `${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
+        btn.onclick = () => {
+          playTone("pick");
+          if (pickedPillars.length >= 2) {
+            pickedPillars = [pickedPillars[0], p];
           } else {
-            if (pickedPillars.length >= 2) pickedPillars.shift();
             pickedPillars.push(p);
           }
           renderPillarChips();
         };
         box.appendChild(btn);
-      }
+      });
+
+      $("s0-hint").textContent = pickedPillars.length
+        ? `当前支柱优先级：${pickedPillars.map((p, i) => `${i + 1}.${PILLAR_ZH[p]}`).join(" > ")}`
+        : "留空选项将由系统自动推断";
     }
     renderPillarChips();
 
-    $("s0-mode-form").onclick = () => {
-      inputMode = "form";
-      $("s0-mode-form").classList.add("active");
-      $("s0-mode-nl").classList.remove("active");
-      $("s0-seed-wrap").classList.remove("hidden");
-      $("s0-nl-wrap").classList.add("hidden");
-    };
-    $("s0-mode-nl").onclick = () => {
-      inputMode = "natural_language";
-      $("s0-mode-nl").classList.add("active");
-      $("s0-mode-form").classList.remove("active");
-      $("s0-nl-wrap").classList.remove("hidden");
-      $("s0-seed-wrap").classList.add("hidden");
-    };
-    $("s0-fill-demo").onclick = () => {
-      playTone("pick");
-      $("s0-name").value = "西游 · 女儿国";
-      $("s0-pid").value = "xiyou-nverguo";
-      $("s0-scope").value = "indie_stylized_2d";
-      $("s0-seed").value = "西游记·女儿国：误饮子母河水的七日朝堂问心局，在冷静国主与保守太师间借礼法破局";
-      $("s0-nl").value = "想做一个水墨工笔2D的西游女儿国故事。玩家误饮子母河水后需要在七日朝堂盘问里隐瞒异变并查清落胎泉真相。不要低俗猎奇笑料，不要纯点下一步播片。";
-      $("s0-neg").value = "禁写实3D重资产，禁低俗猎奇笑料，禁纯播片无交互";
-      pickedPillars = ["narrative", "gameplay"];
-      renderPillarChips();
+    $("s0-opt-toggle").onclick = () => {
+      optOpen = !optOpen;
+      $("s0-opt-panel").classList.toggle("hidden", !optOpen);
+      $("s0-opt-caret").textContent = optOpen ? "▾" : "▸";
     };
 
-    $("s0-deck-submit").onclick = async () => {
-      const deck = $("s0-deck-submit");
-      deck.style.pointerEvents = "none";
-      deck.querySelector("strong").textContent = "洗牌发牌中…";
+    $("s0-fill-demo").onclick = () => {
+      playTone("pick");
+      $("s0-nl").value =
+        "想做一款雨夜复古当铺 2D 独立游戏《雨夜记忆当铺》，顾客拿珍贵回忆来典当换情报，但我每收下一段回忆就必须忘掉一件关于自己的真相。";
+      if (optOpen) $("s0-name").value = "雨夜记忆当铺";
+    };
+
+    $("s0-submit").onclick = async () => {
+      const text = $("s0-nl").value.trim();
+      if (!text) {
+        toast("先写一句话游戏灵感吧", "err");
+        $("s0-nl").focus();
+        return;
+      }
+      const btn = $("s0-submit");
+      btn.disabled = true;
+      btn.textContent = "解析灵感并发牌中…";
       try {
-        const negs = $("s0-neg").value.split(/[，,\n]+/).map((x) => x.trim()).filter(Boolean);
         const data = await api("POST", "/api/projects", {
           project_name: $("s0-name").value.trim(),
-          project_id: $("s0-pid").value.trim(),
-          input_mode: inputMode,
-          seed_idea: $("s0-seed").value.trim() || $("s0-nl").value.trim(),
-          raw_paragraph: $("s0-nl").value.trim(),
-          negatives: negs,
+          input_mode: "natural_language",
+          raw_paragraph: text,
+          seed_idea: text,
           scope_tier: $("s0-scope").value,
-          lead_pillars: pickedPillars,
           ideation_mode: $("s0-ideation").value,
+          lead_pillars: pickedPillars.length ? pickedPillars : null,
         });
         await refreshProjectsList();
         applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
-        toast("契约已立，手牌已发上桌", "ok");
+        const modeLabel = data.session.boundary?.ideation_mode === "refine" ? "原意精炼对照" : "纯角度思维风暴";
+        const isAuto = $("s0-ideation").value === "auto";
+        toast(isAuto ? `已自动判定为「${modeLabel}」，手牌已发上桌` : `已进入「${modeLabel}」，手牌已发上桌`, "ok");
       } catch (err) {
         toast(err.message, "err");
-        deck.style.pointerEvents = "";
-        deck.querySelector("strong").textContent = "立契发牌 →";
+        btn.disabled = false;
+        btn.textContent = "洗牌发牌 →";
       }
     };
   }
 
-  /* ---------------- Step 1 · 沉静扇形手牌 + 实体凹槽融合台 ---------------- */
+  /* ---------------- Step 1 · 思维风暴牌桌（一段话完整可读 + 点击看详情） ---------------- */
   function renderStep1(container) {
     const s = state.session;
     const ps = activePillarState();
@@ -469,21 +468,19 @@
     const pillarIdx = s.active_pillar_index + 1;
     const upstreamLock = s.active_pillar_index > 0 ? s.pillar_states[0].locked_summary : "";
     const suit = PILLAR_SUIT[ps.pillar] || "✦";
-    const mid = (aliveCards.length - 1) / 2;
+    const gridCls = aliveCards.length <= 3 ? "card-table-grid cols-3" : "card-table-grid";
 
     const cardsHtml = aliveCards
       .map((c, i) => {
         const isMain = c.card_id === state.pickMainId;
         const isSub = state.pickSubIds.includes(c.card_id);
-        const offset = i - mid;
-        const baseY = Math.round(Math.abs(offset) * Math.abs(offset) * 5.2);
-        const baseRot = (offset * 1.15).toFixed(2);
         const dotCls = c.feasibility === "GREEN" ? "ok" : "warn";
+        const pitchText = c.pitch || `${c.core_verb}；${c.tension_tradeoff}`;
         const footLeft = isMain
           ? `<span class="card-role-mark">已选 · 主卡</span>`
           : isSub
             ? `<span class="card-role-mark sub">已选 · 副卡</span>`
-            : `<span>${c.feasibility === "GREEN" ? "可行" : "需缩水"}</span>`;
+            : `<span>${c.feasibility === "GREEN" ? "可行" : "可缩水"}</span>`;
 
         const cls = [
           "game-card interactive play-card",
@@ -494,9 +491,7 @@
           .join(" ");
 
         return `
-          <article class="${cls}"
-            data-card-id="${esc(c.card_id)}"
-            style="--base-y:${baseY}px; --base-rot:${baseRot}deg; animation-delay:${i * 65}ms;">
+          <article class="${cls}" data-card-id="${esc(c.card_id)}" style="animation-delay:${i * 55}ms;">
             <div class="card-top">
               <span class="angle-tag">${suit} ${esc(c.angle_name)}${c.is_wildcard ? " · 突变" : ""}</span>
               <span class="status-dot ${dotCls}" title="${esc(c.feasibility)}"></span>
@@ -504,16 +499,13 @@
             <div class="card-mid">
               <div class="card-title">${esc(c.title)}</div>
               <div class="card-hairline"></div>
-              <div class="card-lines">
-                <div class="card-line"><em>动作</em>${esc(c.core_verb)}</div>
-                <div class="card-line"><em>代价</em>${esc(c.tension_tradeoff)}</div>
-              </div>
+              <p class="card-pitch">${esc(pitchText)}</p>
             </div>
             <div class="card-foot">
               ${footLeft}
               <div class="card-mini-actions">
                 <button class="card-chip-btn${isSub ? " active" : ""}" data-act="toggle-sub" data-id="${esc(c.card_id)}">${isSub ? "✓副" : "+副"}</button>
-                <button class="card-chip-btn" data-act="inspect-card" data-id="${esc(c.card_id)}">详</button>
+                <button class="card-chip-btn" data-act="inspect-card" data-id="${esc(c.card_id)}">详情</button>
               </div>
             </div>
           </article>
@@ -522,14 +514,14 @@
       .join("");
 
     let dockExtraCls = "";
-    let captionHtml = "点选卡面设为主卡，可叠加最多 2 张副卡检验融合";
+    let captionHtml = "点牌面设为主卡，点「+副」叠加最多 2 张副卡检验融合";
     let primaryBtnText = "检验融合";
     let primaryAction = "fuse";
 
     if (selectionMatchesFusion) {
       if (fusion.overall === "COMPATIBLE") {
         dockExtraCls = " compatible";
-        const reason = fusion.pair_results[0]?.reason || "单卡直通，动作与代价闭环清晰。";
+        const reason = fusion.pair_results[0]?.reason || "单卡直通，核心循环与代价闭环清晰。";
         captionHtml = `<span class="ok">契合度通过</span> · ${esc(reason)}`;
         primaryBtnText = pillarIdx < pillarCount ? `锁柱 ${pillarIdx} · 发下一柱牌 →` : "锁定融合 · 进入圆桌审牌 →";
         primaryAction = "confirm";
@@ -552,26 +544,26 @@
         const sc = subCards[idx];
         return sc
           ? `<div class="slot-chip"><span class="tag">副</span><span>${esc(sc.title)}</span><button class="rm" data-rm="${esc(sc.card_id)}">×</button></div>`
-          : `<div class="slot-chip empty">+ 可再叠副卡</div>`;
+          : `<div class="slot-chip empty">+ 可叠副卡</div>`;
       })
       .join('<span class="fusion-op">×</span>');
 
     container.innerHTML = `
       <div class="cue-block">
-        <h2>挑出打动你的玩法角度</h2>
+        <h2>挑出有灵感的玩法切入</h2>
         <p>${
           upstreamLock
-            ? `已锁柱 1：${esc(upstreamLock)} · 现在为柱 ${pillarIdx}（${PILLAR_ZH[ps.pillar]}）挑牌`
-            : `支柱 ${pillarIdx}/${pillarCount}（${PILLAR_ZH[ps.pillar]}）· 点卡面设主卡，点「+副」叠副卡，点「详」翻看隐藏评语`
+            ? `已锁柱 1：${esc(upstreamLock)} · 现在为柱 ${pillarIdx}（${PILLAR_ZH[ps.pillar]}）抽牌`
+            : `支柱 ${pillarIdx}/${pillarCount}（${PILLAR_ZH[ps.pillar]}）· ${s.boundary.ideation_mode === "refine" ? "原意精炼对照" : "纯角度思维风暴"}`
         }</p>
         <div class="cue-tools">
-          <button class="quiet-btn" id="btn-reroll">↻ 重抽手牌</button>
+          <button class="quiet-btn" id="btn-reroll">↻ 换一批角度重抽</button>
           ${s.active_pillar_index > 0 ? `<button class="quiet-btn" id="btn-unlock-p1">↶ 解锁柱 1 回溯</button>` : ""}
           ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">废牌堆 (${deadCards.length})</button>` : ""}
         </div>
       </div>
 
-      <section class="fan-table" id="fan-table">${cardsHtml}</section>
+      <section class="${gridCls}" id="card-table-grid">${cardsHtml}</section>
 
       <footer class="fusion-footer">
         <div class="fusion-dock${dockExtraCls}" id="fusion-dock">
@@ -588,7 +580,7 @@
       </footer>
     `;
 
-    attachCardFeel(container, { tilt: true });
+    attachCardGlint(container);
 
     container.querySelectorAll(".play-card").forEach((cardEl) => {
       const cid = cardEl.dataset.cardId;
@@ -678,7 +670,7 @@
               main_card_id: mainCard.card_id,
               sub_card_ids: state.pickSubIds,
             }),
-            new Promise((r) => setTimeout(r, 420)),
+            new Promise((r) => setTimeout(r, 400)),
           ]);
           if (data.fusion_result?.overall === "INCOMPATIBLE") playTone("reject");
           state.dealAnimKey = 0;
@@ -699,7 +691,7 @@
             state.pickSubIds = [];
           }
           applySessionPayload(data, { autoFollowStage: true, triggerDeal: movedToPillar2 });
-          toast(movedToPillar2 ? "柱 1 已锁定，已发柱 2 手牌" : "已起草唯一双主干骨架，进入五方圆桌审牌", "ok");
+          toast(movedToPillar2 ? "柱 1 已锁定，已发柱 2 手牌" : "已起草骨架，进入五方圆桌审牌", "ok");
         } catch (err) {
           btn.disabled = false;
           toast(err.message, "err");
@@ -712,12 +704,13 @@
     if (!card) return;
     openModal(
       `${card.title}（${card.angle_name}）`,
-      `来源：${card.provider_tag} · 1B 灯号：${card.feasibility}`,
+      `底座：${card.provider_tag} · 1B 灯号：${card.feasibility}`,
       `
+        <div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">完整想法</div><div class="v">${esc(card.pitch || "")}</div></div>
         <div class="kv-card"><div class="k">玩家手头在干嘛（Core Verb）</div><div class="v">${esc(card.core_verb)}</div></div>
-        <div class="kv-card"><div class="k">最爽或最纠结的那一下（博弈代价）</div><div class="v">${esc(card.tension_tradeoff)}</div></div>
-        <div class="kv-card"><div class="k">这个角度带来的反差钩子</div><div class="v">${esc(card.angle_hook)}</div></div>
-        <div class="kv-card"><div class="k">1B 判官商业与可行性评语</div><div class="v">受众：${esc(card.target_audience || "-")}<br/>10 秒钩子：${esc(card.ten_sec_hook || "-")}<br/>评语：${esc(card.screen_note || "-")}</div></div>
+        <div class="kv-card"><div class="k">爽点与博弈代价</div><div class="v">${esc(card.tension_tradeoff)}</div></div>
+        <div class="kv-card"><div class="k">反差钩子</div><div class="v">${esc(card.angle_hook)}</div></div>
+        <div class="kv-card"><div class="k">1B 判官评估</div><div class="v">受众：${esc(card.target_audience || "-")}<br/>评语：${esc(card.screen_note || "-")}</div></div>
         ${
           card.yellow_shrink_plan
             ? `<div class="kv-card" style="border-color:rgba(207,160,88,0.4)"><div class="k" style="color:var(--warn)">YELLOW 缩水可行改法</div><div class="v">${esc(card.yellow_shrink_plan)}</div></div>`
@@ -727,7 +720,7 @@
     );
   }
 
-  /* ---------------- Step 2 · 五方圆桌审牌桌（意见牌 + 双牌对决台 + A/B 抉择牌） ---------------- */
+  /* ---------------- Step 2 · 五方圆桌审牌桌 ---------------- */
   function renderStep2(container) {
     const s = state.session;
     const s2 = s.step2;
@@ -827,17 +820,17 @@
                 <div class="duel-exits">
                   ${
                     c.status === "RESOLVED"
-                      ? `<span class="sev-pill ok">✓ 已落印收敛（${esc(c.exit_type)}）</span><span class="panel-hint" style="flex:1;">${esc(c.final_decision)}</span>`
+                      ? `<span class="sev-pill ok">✓ 已收敛（${esc(c.exit_type)}）</span><span class="panel-hint" style="flex:1;">${esc(c.final_decision)}</span>`
                       : c.status === "OPEN"
                         ? `
-                          <span class="panel-hint">三条死出口强制收敛，绝不扯皮：</span>
+                          <span class="panel-hint">三条死出口强制收敛：</span>
                           <div style="display:flex; gap:8px; flex-wrap:wrap;">
                             <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY">出口① 折中合牌</button>
                             <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING">出口② 支柱裁决</button>
                             <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE">出口③ 翻出 A/B 牌由我选</button>
                           </div>
                         `
-                        : `<span class="panel-hint" style="color:var(--gold);">请直接点选上方 A 或 B 实体牌落印定调</span>`
+                        : `<span class="panel-hint" style="color:var(--gold);">点选上方 A 或 B 实体牌落印定调</span>`
                   }
                 </div>
               </div>
@@ -850,10 +843,7 @@
       ? `
         <div class="verdict-strip">
           ${Object.entries(latestDiff.reviewer_verdicts)
-            .map(
-              ([r, v]) =>
-                `<div class="seal-mini-card"><span class="status-dot ${v === "OK" ? "ok" : "danger"}"></span><span>${ROLE_SUIT[r] || ""} ${ROLE_ZH[r] || r} · ${esc(v)}</span></div>`
-            )
+            .map(([r, v]) => `<div class="seal-mini-card"><span class="status-dot ${v === "OK" ? "ok" : "danger"}"></span><span>${ROLE_SUIT[r] || ""} ${ROLE_ZH[r] || r} · ${esc(v)}</span></div>`)
             .join("")}
         </div>
       `
@@ -888,7 +878,7 @@
 
         ${verdictHtml}
 
-        <footer class="fusion-footer" style="margin-top:4px;">
+        <footer class="fusion-footer">
           ${
             isFrozen
               ? `<button class="primary-btn" id="btn-goto-step3">骨架已冻结 · 进入展开牌组 →</button>`
@@ -898,7 +888,7 @@
       </div>
     `;
 
-    attachCardFeel(container, { tilt: false });
+    attachCardGlint(container);
     $("btn-view-tree").onclick = () => openArchiveDrawer("tree");
 
     const diffBtn = $("btn-view-diff");
@@ -987,7 +977,7 @@
     }
   }
 
-  /* ---------------- Step 3 · 展开双主干牌组 + 四工种共鸣印牌 ---------------- */
+  /* ---------------- Step 3 · 展开双主干牌组 ---------------- */
   function renderStep3(container) {
     const s = state.session;
     const skel = s.step2.frozen_skeleton;
@@ -1002,14 +992,13 @@
           <h2>展开冻结骨架牌组 · 单遍填肉</h2>
           <p>3A 系统牌并行填规则 · 3B 场景牌两拍接力 · 3C $0 归并 · 3D 四工种整表共鸣复述</p>
         </div>
-        <div style="flex:1; display:grid; place-items:center;">
-          <div class="deck-stack" id="btn-run-step3" style="width:200px; height:270px;">
+        <div style="display:grid; place-items:center; padding:18px 0;">
+          <div class="deck-stack" id="btn-run-step3">
             <div class="deck-emblem">◆</div>
             <strong>展开牌组填肉 →</strong>
             <span>${skel.systems.length} 张系统牌 · ${leafCnt} 张场景牌</span>
           </div>
         </div>
-        <div></div>
       `;
       $("btn-run-step3").onclick = async () => {
         const el = $("btn-run-step3");
@@ -1070,13 +1059,7 @@
     const echoCards = ["system", "narrative", "art", "audio"]
       .map((d) => {
         const ec = s3.understanding_echoes[d];
-        if (!ec) return "";
-        return `
-          <article class="game-card echo-play-card">
-            <h4>${DISC_SUIT[d]} ${DISC_ZH[d]} · 整表共鸣</h4>
-            <p>${esc(ec.summary)}</p>
-          </article>
-        `;
+        return ec ? `<article class="game-card echo-play-card"><h4>${DISC_SUIT[d]} ${DISC_ZH[d]} · 整表共鸣</h4><p>${esc(ec.summary)}</p></article>` : "";
       })
       .join("");
 
@@ -1084,30 +1067,26 @@
       <div class="table-section">
         <div class="cue-block">
           <h2>双主干牌组已展开</h2>
-          <p>点击任意牌面翻看完整 5 槽位、情绪节拍与需求卡；下方四枚共鸣印牌用于一秒核对体验对齐</p>
+          <p>点击任意牌面翻看完整 5 槽位、情绪节拍与需求卡；下方四枚共鸣印牌核对体验对齐</p>
           <div class="cue-tools">
             <button class="quiet-btn" id="btn-preview-gdd">翻看归并后的 MASTER_GDD</button>
           </div>
         </div>
-
         <div class="deck-spread-row">${sysCards}${worldCards}</div>
-
         <div>
           <div class="section-label-row">
-            <h3>Step 3D · 四工种整表共鸣印牌（understanding_echo）</h3>
+            <h3>Step 3D · 四工种整表共鸣印牌</h3>
             <span class="panel-hint">确认四张需求表没有各做各的</span>
           </div>
           <div class="echo-card-grid">${echoCards}</div>
         </div>
-
         <footer class="fusion-footer">
           <button class="primary-btn" id="btn-run-step4">送检印台 · 运行 Step 4 写后审计 →</button>
         </footer>
       </div>
     `;
 
-    attachCardFeel(container, { tilt: false });
-
+    attachCardGlint(container);
     container.querySelectorAll("[data-inspect-sys]").forEach((el) => {
       el.onclick = () => {
         playTone("pick");
@@ -1123,7 +1102,6 @@
         );
       };
     });
-
     container.querySelectorAll("[data-inspect-world]").forEach((el) => {
       el.onclick = () => {
         playTone("pick");
@@ -1138,10 +1116,8 @@
         );
       };
     });
-
     $("btn-preview-gdd").onclick = () =>
       openModal("MASTER_GDD.md（3C 归并草稿）", "纯 What 业务规格，零实现词", `<pre class="code-block">${esc(s3.reduced_master_gdd_md)}</pre>`);
-
     $("btn-run-step4").onclick = async () => {
       const b = $("btn-run-step4");
       b.disabled = true;
@@ -1180,15 +1156,7 @@
     };
 
     const sealCards = Object.entries(checkLabels)
-      .map(([k, label]) => {
-        const ok = Boolean(report.mechanical_checks[k]);
-        return `
-          <div class="game-card audit-seal-card">
-            <span>${label}</span>
-            <span class="status-dot ${ok ? "ok" : "danger"}"></span>
-          </div>
-        `;
-      })
+      .map(([k, label]) => `<div class="game-card audit-seal-card"><span>${label}</span><span class="status-dot ${report.mechanical_checks[k] ? "ok" : "danger"}"></span></div>`)
       .join("");
 
     container.innerHTML = `
@@ -1197,17 +1165,14 @@
           <h2>检印台 · ${report.passed ? "九印全绿通过" : "检出待补丁缺口"}</h2>
           <p>首 5 分钟新概念 ${report.first_5min_new_concepts}/3 · ANCHOR 配额 ${report.anchor_module_count}/2 · 补丁熔断 ${s.step4_patch_rounds}/2</p>
         </div>
-
         <div class="audit-seal-grid">${sealCards}</div>
-
-        <div class="game-card gold-card" style="padding:20px 24px;">
+        <div class="game-card gold-card" style="padding:18px 22px;">
           <div class="opinion-head" style="margin-bottom:8px;">
             <span class="opinion-role">✦ Step 4B · 异构体检判官评语</span>
             <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "PASS" : `${report.issues.length} 项待修`}</span>
           </div>
           <p style="font-size:13px; color:var(--text-sub);">${esc(report.auditor_notes)}</p>
         </div>
-
         <footer class="fusion-footer" style="flex-direction:row; justify-content:center; gap:14px;">
           <button class="ghost-btn" id="btn-re-audit">重新检印</button>
           <button class="primary-btn" id="btn-goto-step5" ${report.passed || report.fuse_tripped_for_human ? "" : "disabled"}>前往导演封缄牌盒 →</button>
@@ -1227,7 +1192,7 @@
     };
   }
 
-  /* ---------------- Step 5 · 导演终审牌 + 圆形香槟金封缄印 / 交付牌盒 ---------------- */
+  /* ---------------- Step 5 · 导演终审牌 + 封缄印 / 交付牌盒 ---------------- */
   function renderStep5(container) {
     const s = state.session;
     const rev = state.directorReview || {};
@@ -1258,7 +1223,7 @@
 
     const rightSealOrBox = isFrozen
       ? `
-        <div class="deck-stack" id="btn-view-bundle" style="width:186px; height:246px;" title="点击翻阅交付牌盒内全部冻结文件">
+        <div class="deck-stack" id="btn-view-bundle" title="点击翻阅交付牌盒内全部冻结文件">
           <div class="deck-emblem">✓</div>
           <strong>交付牌盒 ${esc(s.spec_version)}</strong>
           <span>点此翻阅冻结文件</span>
@@ -1282,7 +1247,7 @@
 
         <div class="signoff-layout">
           <div class="game-card gold-card signoff-card">
-            <div class="card-ribbon" style="margin-bottom:4px;">
+            <div class="card-ribbon" style="margin-bottom:2px;">
               <span class="ribbon-tag">✦ FINAL MASTER CARD · ${esc(s.spec_version)}</span>
               <span class="panel-hint">${(rev.adr_summaries || []).length} 条 ADR（右上角牌盒档案可查）</span>
             </div>
@@ -1293,7 +1258,7 @@
               isFrozen
                 ? `
                   <div class="sha-box">canonical_sha256: ${esc(s.frozen_canonical_sha256 || "")}</div>
-                  <div class="form-footer" style="margin-top:4px;">
+                  <div class="form-footer">
                     <span class="panel-hint">已归档 .deliberation 树源码快照，编排层可直接严格模式接入</span>
                     <button class="quiet-btn gold-outline" id="btn-open-delta">发起 Delta RFC 升版新局</button>
                   </div>
@@ -1301,10 +1266,8 @@
                 : `<input id="signoff-note" class="input" value="基调清晰，四工种反向复述一致，准予封缄交付编排层。" />`
             }
           </div>
-
           ${rightSealOrBox}
         </div>
-        <div></div>
       </div>
     `;
 
@@ -1349,12 +1312,12 @@
     if (deltaBtn) deltaBtn.onclick = () => openDeltaRfcModal();
   }
 
-  /* ---------------- 按需滑出抽屉（隐藏内容随时可读） ---------------- */
+  /* ---------------- 右侧抽屉 & 弹层 ---------------- */
   function openArchiveDrawer(initialTab = "boundary") {
     const s = state.session;
     if (!s) return;
     $("drawer-title").textContent = "牌盒档案与隐藏细节";
-    $("drawer-subtitle").textContent = `${s.project_id} · ${s.spec_version}`;
+    $("drawer-subtitle").textContent = `${s.project_name || s.project_id} · ${s.spec_version}`;
 
     const tabs = [
       { id: "boundary", label: "边界与废牌" },
@@ -1390,9 +1353,9 @@
       const ps = activePillarState();
       const dead = ps ? ps.cards.filter((c) => c.destroyed_by_guard) : [];
       body.innerHTML = `
-        <div class="kv-card"><div class="k">种子设想</div><div class="v">${esc(b.seed_idea)}</div></div>
-        <div class="kv-card"><div class="k">体量 / 支柱 / 叙事档位 / 抽卡模式</div><div class="v">${esc(b.scope_tier)} · ${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")} · ${esc(b.narrative_weight_tier)} · ${esc(b.ideation_mode)}</div></div>
-        <div class="kv-card"><div class="k">排雷禁忌</div><div class="v">${(b.negatives || []).map((n) => `• ${esc(n)}`).join("<br/>") || "无"}</div></div>
+        <div class="kv-card"><div class="k">灵感原文</div><div class="v">${esc(b.seed_idea)}</div></div>
+        <div class="kv-card"><div class="k">体量 / 支柱优先级 / 发散模式</div><div class="v">${esc(b.scope_tier)} · ${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")} · ${esc(b.ideation_mode)}</div></div>
+        ${b.negatives && b.negatives.length ? `<div class="kv-card"><div class="k">自动提取的排雷边界</div><div class="v">${b.negatives.map((n) => `• ${esc(n)}`).join("<br/>")}</div></div>` : ""}
         <div class="kv-card"><div class="k">$0 护栏拦截的 RED 废牌（${dead.length} 张）</div><div class="v">${
           dead.length ? dead.map((c) => `• [${esc(c.title)} / ${esc(c.angle_name)}] ${esc(c.screen_note)}`).join("<br/>") : "当前柱无销毁废牌"
         }</div></div>
@@ -1404,9 +1367,7 @@
         : `<div class="panel-hint">完成 Step 1 后呈现唯一双主干树。</div>`;
     } else if (tabId === "adr") {
       body.innerHTML = s.adr_entries.length
-        ? s.adr_entries
-            .map((a) => `<div class="kv-card"><div class="k">${esc(a.adr_id)} · ${esc(a.trigger)}</div><div class="v"><b>裁决：</b>${esc(a.decision)}<br/><b>依据：</b>${esc(a.rationale)}</div></div>`)
-            .join("")
+        ? s.adr_entries.map((a) => `<div class="kv-card"><div class="k">${esc(a.adr_id)} · ${esc(a.trigger)}</div><div class="v"><b>裁决：</b>${esc(a.decision)}<br/><b>依据：</b>${esc(a.rationale)}</div></div>`).join("")
         : `<div class="panel-hint">暂无 ADR 记录。</div>`;
     } else if (tabId === "canon") {
       body.innerHTML = s.canon_entries
@@ -1435,14 +1396,7 @@
     $("side-drawer").classList.remove("hidden");
     const res = await api("GET", `/api/projects/${encodeURIComponent(s.project_id)}/handoff-files`);
     $("drawer-body").innerHTML = (res.files || [])
-      .map(
-        (f) => `
-          <details class="kv-card">
-            <summary style="cursor:pointer; color:var(--gold); font-size:12.5px;">${esc(f.path)} (${f.size} B)</summary>
-            <pre class="code-block" style="margin-top:10px;">${esc(f.content)}</pre>
-          </details>
-        `
-      )
+      .map((f) => `<details class="kv-card"><summary style="cursor:pointer; color:var(--gold); font-size:12.5px;">${esc(f.path)} (${f.size} B)</summary><pre class="code-block" style="margin-top:10px;">${esc(f.content)}</pre></details>`)
       .join("");
   }
 
@@ -1477,7 +1431,6 @@
         </div>
       `
     );
-
     $("btn-submit-rfc").onclick = async () => {
       const btn = $("btn-submit-rfc");
       btn.disabled = true;
