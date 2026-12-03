@@ -190,16 +190,27 @@
     return s.pillar_states[s.active_pillar_index] || s.pillar_states[0];
   }
 
+  function activePillarTray(session = state.session) {
+    if (!session) return [];
+    const ps = session.pillar_states?.[session.active_pillar_index] || session.pillar_states?.[0];
+    if (!ps) return [];
+    if (Array.isArray(ps.tray_cards) && ps.tray_cards.length > 0) return ps.tray_cards;
+    // 兼容旧会话：仅显示属于当前维度的 drafted_cards
+    return (session.drafted_cards || []).filter((c) => c.pillar === ps.pillar);
+  }
+
   function syncLocalPicksFromSession() {
     const s = state.session;
-    const tray = s?.drafted_cards || [];
+    const ps = activePillarState();
+    const tray = activePillarTray(s);
     const trayIds = new Set(tray.map((c) => c.card_id));
-    // 保留仍在卡槽中的勾选状态；若当前未勾选但卡槽有牌，默认勾上前 4 张方便直接融合
+    const fusion = ps?.fusion_check || s?.tray_fusion_check;
+    // 保留仍在当前维度融合区中的勾选状态；若未勾选但融合区有牌，默认勾上前 4 张方便直接融合
     const kept = state.trayCheckedIds.filter((id) => trayIds.has(id));
     if (kept.length > 0) {
       state.trayCheckedIds = kept;
-    } else if (s?.tray_fusion_check?.selected_card_ids?.length) {
-      state.trayCheckedIds = s.tray_fusion_check.selected_card_ids.filter((id) => trayIds.has(id));
+    } else if (fusion?.selected_card_ids?.length) {
+      state.trayCheckedIds = fusion.selected_card_ids.filter((id) => trayIds.has(id));
     } else {
       state.trayCheckedIds = tray.slice(0, 4).map((c) => c.card_id);
     }
@@ -520,45 +531,106 @@
     };
   }
 
-  /* ---------------- Step 1 · 双维度多轮筛选筛子 + 四维区分卡牌 + 跨轮次卡槽融合 ---------------- */
+  /* ---------------- Step 1 · 逐维顺序定调 + 同维度随机 Roll + 跨 Roll 融合区 ---------------- */
   function renderStep1(container) {
     const s = state.session;
     const ps = activePillarState();
     if (!ps) return renderStep0(container);
 
+    const activeIdx = s.active_pillar_index || 0;
+    const leadPillars = s.boundary?.lead_pillars?.length ? s.boundary.lead_pillars : [ps.pillar];
+    const lockedUpstreams = (s.pillar_states || [])
+      .slice(0, activeIdx)
+      .map((st, idx) => ({ st, idx }))
+      .filter(({ st }) => st && st.locked);
+
+    const nextLeadPillar = activeIdx + 1 < leadPillars.length ? leadPillars[activeIdx + 1] : null;
+    const usedPillars = new Set([
+      ...lockedUpstreams.map(({ st }) => st.pillar),
+      ps.pillar,
+      ...leadPillars,
+    ]);
+    const extraPillars = ALL_PILLARS.filter((p) => !usedPillars.has(p));
+
     const aliveCards = ps.cards.filter((c) => !c.destroyed_by_guard);
     const deadCards = ps.cards.filter((c) => c.destroyed_by_guard);
     const cardMap = Object.fromEntries(aliveCards.map((c) => [c.card_id, c]));
-    const trayCards = s.drafted_cards || [];
+    const trayCards = activePillarTray(s);
+    const trayMap = Object.fromEntries(trayCards.map((c) => [c.card_id, c]));
     const trayIdSet = new Set(trayCards.map((c) => c.card_id));
 
-    const leadPillars = s.boundary?.lead_pillars || [ps.pillar];
-    const extraPillars = ALL_PILLARS.filter((p) => !leadPillars.includes(p));
-    const shownPillars = leadPillars.includes(ps.pillar) ? leadPillars : [...leadPillars, ps.pillar];
-
     const suit = PILLAR_SUIT[ps.pillar] || "✦";
+    const curZh = PILLAR_ZH[ps.pillar] || ps.pillar;
+    const nextZh = nextLeadPillar ? PILLAR_ZH[nextLeadPillar] || nextLeadPillar : "";
     const gridCls = aliveCards.length <= 3 ? "card-table-grid cols-3" : "card-table-grid";
+    const seenCount = (ps.seen_angle_ids?.length || 0) || aliveCards.length;
 
-    // 维度切换标签（AI 选出的 2 个核心维度各自带独立色标与卡槽已收数）
-    const pillarTabsHtml = shownPillars
-      .map((p) => {
-        const cnt = trayCards.filter((c) => c.pillar === p).length;
-        const isActive = p === ps.pillar;
-        return `
-          <button type="button" class="pillar-tab pillar-${p}${isActive ? " active" : ""}" data-switch-pillar="${p}">
-            <span>${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}</span>
-            ${cnt > 0 ? `<span class="pt-count">${cnt}</span>` : ""}
-          </button>
-        `;
+    // 顺序优先级步骤条（先选完主维度，再自动承接进入下一维度）
+    const stepperHtml = leadPillars
+      .map((p, idx) => {
+        const pState = s.pillar_states?.[idx];
+        const isLocked = idx < activeIdx && Boolean(pState?.locked);
+        const isActive = idx === activeIdx;
+        const isPending = idx > activeIdx;
+        const pSuit = PILLAR_SUIT[p] || "✦";
+        const pZh = PILLAR_ZH[p] || p;
+        const stepNum = idx + 1;
+        const arrow = idx > 0 ? `<span class="ps-arrow" aria-hidden="true">→</span>` : "";
+
+        if (isLocked) {
+          return `${arrow}
+            <button type="button" class="pillar-step pillar-${p} done" data-unlock-idx="${idx}" title="已定调：${esc(pState.locked_summary || pZh)}（点击可回退重选）">
+              <span class="ps-badge done">✓</span>
+              <span>${pSuit} ${pZh}</span>
+              <span class="ps-state">已定调</span>
+            </button>`;
+        }
+        if (isActive) {
+          return `${arrow}
+            <div class="pillar-step pillar-${p} active" title="当前正在筛选此维度">
+              <span class="ps-badge">${stepNum}</span>
+              <span>${pSuit} ${pZh}</span>
+              ${trayCards.length > 0 ? `<span class="pt-count">${trayCards.length}</span>` : ""}
+            </div>`;
+        }
+        return `${arrow}
+          <div class="pillar-step pillar-${p} pending" title="请先锁定「${curZh}」维度，再自动承接进入「${pZh}」">
+            <span class="ps-badge">${stepNum}</span>
+            <span>${pSuit} ${pZh}</span>
+            <span class="ps-state">待解锁</span>
+          </div>`;
       })
       .join("");
 
-    // 若想顺手去另外两个非主导维度看牌，折叠成一个低调小选择框，绝不干扰主视角
-    const morePillarHtml = extraPillars.length
-      ? `<select id="s1-more-pillar" class="quiet-btn" style="padding:5px 9px;" title="也可切换查看其他维度">
-           <option value="">+ 其他维度</option>
-           ${extraPillars.map((p) => `<option value="${p}">${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}</option>`).join("")}
-         </select>`
+    // 已锁定前置维度的天然承接条（进入维度 2+ 时自动展示）
+    const upstreamBannerHtml = lockedUpstreams.length
+      ? `
+        <div class="upstream-ribbon">
+          <div class="ur-left">
+            <span class="ur-label">已承接前置定调</span>
+            <div class="ur-chips">
+              ${lockedUpstreams
+                .map(({ st, idx }) => {
+                  const uSuit = PILLAR_SUIT[st.pillar] || "✦";
+                  const uZh = PILLAR_ZH[st.pillar] || st.pillar;
+                  const summary = st.locked_cards?.length
+                    ? st.locked_cards.map((c) => `「${c.title}」`).join(" + ")
+                    : st.locked_summary || uZh;
+                  return `
+                    <button type="button" class="ur-chip pillar-${st.pillar}" data-inspect-upstream="${idx}" title="点击查看已锁定的「${uZh}」卡片详情">
+                      <span class="ur-suit">${uSuit} ${uZh}</span>
+                      <span class="ur-text">${esc(summary)}</span>
+                    </button>
+                  `;
+                })
+                .join("")}
+            </div>
+          </div>
+          <button type="button" class="quiet-btn ur-back" id="btn-unlock-prev" data-unlock-idx="${lockedUpstreams[lockedUpstreams.length - 1].idx}" title="解锁回退重选上一维度">
+            ↩ 重选「${PILLAR_ZH[lockedUpstreams[lockedUpstreams.length - 1].st.pillar]}」
+          </button>
+        </div>
+      `
       : "";
 
     const cardsHtml = aliveCards
@@ -569,7 +641,7 @@
         const dimBadge = c.dimension || c.angle_name;
 
         const footLeft = inTray
-          ? `<span class="card-role-mark" style="color:var(--pc);">✓ 已在卡槽</span>`
+          ? `<span class="card-role-mark" style="color:var(--pc);">✓ 已在融合区</span>`
           : `<span class="card-status ${dotCls}">${c.feasibility === "GREEN" ? "易落地" : "需精简"}</span>`;
 
         const cls = [
@@ -594,7 +666,7 @@
             <div class="card-foot">
               ${footLeft}
               <div class="card-mini-actions">
-                <button class="card-chip-btn${inTray ? " active" : ""}" data-act="toggle-tray" data-id="${esc(c.card_id)}">${inTray ? "移出" : "+ 进卡槽"}</button>
+                <button class="card-chip-btn${inTray ? " active" : ""}" data-act="toggle-tray" data-id="${esc(c.card_id)}">${inTray ? "移出" : "+ 进融合区"}</button>
                 <button class="card-chip-btn" data-act="inspect-card" data-id="${esc(c.card_id)}">详情</button>
               </div>
             </div>
@@ -603,38 +675,46 @@
       })
       .join("");
 
-    // 底部持久化卡槽（可跨轮次、跨维度勾选 1~4 张融合）
+    // 本维度底部融合区（可在本维度内多次随机 Roll 牌，挑牌进融合区融合后锁定，进入下一维度）
     const checkedIds = state.trayCheckedIds.filter((id) => trayIdSet.has(id));
-    const fusion = s.tray_fusion_check;
+    const fusion = ps.fusion_check || s.tray_fusion_check;
     const fusionMatches =
       fusion &&
       checkedIds.length > 0 &&
       fusion.selected_card_ids.join(",") === checkedIds.join(",");
 
+    const lockBtnLabel = nextLeadPillar
+      ? `锁定「${curZh}」→ 进入「${nextZh}」`
+      : `锁定「${curZh}」→ 进入评审`;
+
     let dockExtraCls = "";
     let captionHtml = "";
-    let primaryBtnText = "进入评审 →";
+    let primaryBtnText = lockBtnLabel;
     let primaryAction = "commit";
+    let canCommit = false;
 
     if (checkedIds.length === 0) {
-      primaryBtnText = "勾选卡槽内卡片";
+      primaryBtnText = "勾选融合区卡片";
     } else if (checkedIds.length === 1) {
-      primaryBtnText = "锁定并进入评审 →";
+      primaryBtnText = lockBtnLabel;
       primaryAction = "commit";
+      canCommit = true;
     } else if (!fusionMatches) {
       primaryBtnText = `检查融合 (${checkedIds.length} 张)`;
       primaryAction = "fuse";
     } else if (fusion.overall === "COMPATIBLE") {
       dockExtraCls = " compatible";
-      const okReason = fusion.pair_results[0]?.reason || "所选卡牌跨轮次/跨维度搭配顺畅";
+      const okReason = fusion.pair_results[0]?.reason || "所选多轮卡牌融合顺畅";
       captionHtml = `<span class="ok">✓ 融合通过</span> · ${esc(okReason)}`;
-      primaryBtnText = "锁定融合，进入评审 →";
+      primaryBtnText = lockBtnLabel;
       primaryAction = "commit";
+      canCommit = true;
     } else if (fusion.overall === "ADAPTABLE") {
       const cons = fusion.pair_results.map((p) => p.adaptation_constraint).filter(Boolean).join("；");
       captionHtml = `<span class="warn">⚠ 可融合，注意：</span>${esc(cons)}`;
-      primaryBtnText = "确认并进入评审 →";
+      primaryBtnText = nextLeadPillar ? `确认并进入「${nextZh}」→` : "确认并进入评审 →";
       primaryAction = "commit";
+      canCommit = true;
     } else {
       dockExtraCls = " rejected";
       const bad = fusion.pair_results.find((p) => p.verdict === "INCOMPATIBLE");
@@ -648,44 +728,82 @@
       return m ? `R${Number(m[1]) + 1}` : "R1";
     };
 
+    // 最后一维且仍有未选维度时，提供低调的自定义弹出菜单「+ 顺延下一维度」（绝不用原生灰 select）
+    const extraStepHtml =
+      !nextLeadPillar && extraPillars.length && canCommit
+        ? `
+          <div class="extra-pillar-wrap" id="extra-pillar-wrap">
+            <button type="button" class="quiet-btn" id="btn-extra-pillar" title="锁定当前维度后，继续承接进入另一个维度选牌">
+              + 顺延加选 ▾
+            </button>
+            <div class="extra-pillar-menu hidden" id="extra-pillar-menu">
+              <div class="epm-head">锁定「${curZh}」并继续选下一维度</div>
+              ${extraPillars
+                .map(
+                  (ep) => `
+                  <button type="button" class="epm-item pillar-${ep}" data-commit-next="${ep}">
+                    <span class="epm-suit">${PILLAR_SUIT[ep]}</span>
+                    <span>顺延进入「${PILLAR_ZH[ep]}」</span>
+                  </button>
+                `
+                )
+                .join("")}
+            </div>
+          </div>
+        `
+        : "";
+
     const trayHtml = trayCards.length
       ? `
-        <div class="tray-dock${dockExtraCls}" id="tray-dock">
+        <div class="tray-dock pillar-${ps.pillar}${dockExtraCls}" id="tray-dock">
+          <div class="tray-zone-badge pillar-${ps.pillar}">
+            <span>${suit} ${curZh}融合区</span>
+            <span class="tz-cnt">${trayCards.length}/6</span>
+          </div>
           <div class="tray-cards">
             ${trayCards
               .map((tc) => {
                 const isChecked = checkedIds.includes(tc.card_id);
                 return `
-                  <div class="tray-chip pillar-${tc.pillar}${isChecked ? " checked" : ""}" data-tray-toggle="${esc(tc.card_id)}" title="点击勾选/取消参与融合">
+                  <div class="tray-chip pillar-${tc.pillar}${isChecked ? " checked" : ""}" data-tray-toggle="${esc(tc.card_id)}" title="点击勾选/取消参与融合（双击可查看详情）">
                     <span class="tc-check">${isChecked ? "✓" : ""}</span>
                     <span class="tc-suit">${PILLAR_SUIT[tc.pillar] || "✦"}</span>
                     <span>${esc(tc.title)}</span>
                     <span class="tc-round">${roundLabelOf(tc.card_id)}</span>
-                    <button type="button" class="rm" data-tray-rm="${esc(tc.card_id)}" title="从卡槽移出">×</button>
+                    <button type="button" class="rm" data-tray-rm="${esc(tc.card_id)}" title="从融合区移出">×</button>
                   </div>
                 `;
               })
               .join("")}
           </div>
           <div class="tray-actions">
+            ${extraStepHtml}
             <button class="primary-btn" id="btn-tray-main" ${checkedIds.length === 0 ? "disabled" : ""}>${primaryBtnText}</button>
           </div>
         </div>
         ${captionHtml ? `<div class="fusion-caption">${captionHtml}</div>` : ""}
       `
-      : `<div class="quiet-guide">点卡片收入卡槽 · 可在两个维度间多轮换批筛选，并在卡槽跨轮次融合</div>`;
+      : `<div class="quiet-guide">${
+          nextLeadPillar
+            ? `在「${curZh}」维度可多次随机 Roll 牌，挑中心仪卡片进融合区融合 · 锁定后自动承接进入「${nextZh}」`
+            : lockedUpstreams.length
+              ? `当前「${curZh}」牌面已自动承接前置定调 · 可多次随机 Roll 牌挑进融合区，锁定后进入团队评审`
+              : `点击卡片收入「${curZh}」融合区 · 可多次随机 Roll 牌跨轮挑选并融合定调`
+        }</div>`;
 
     container.innerHTML = `
       <div class="stage-bar">
         <div class="stage-bar-left">
-          <div class="pillar-tabs">${pillarTabsHtml}${morePillarHtml}</div>
-          <span class="stage-tag">第 ${ps.reroll_count + 1} 批 · 已看 ${s.seen_angle_ids?.length || aliveCards.length}/40 视角</span>
+          <div class="pillar-stepper">${stepperHtml}</div>
+          <span class="stage-tag">第 ${ps.reroll_count + 1} 次 Roll · 本维度已看 ${seenCount}/40 视角</span>
         </div>
         <div class="stage-bar-tools">
-          <button class="quiet-btn gold-outline" id="btn-reroll">↻ 下一批筛选</button>
+          <button class="quiet-btn gold-outline" id="btn-reroll" title="在本维度内随机重抽一批全新视角，融合区已挑卡牌不会丢失">↻ 随机 Roll 一批</button>
           ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">已筛除 (${deadCards.length})</button>` : ""}
         </div>
       </div>
+
+      ${upstreamBannerHtml}
 
       <section class="${gridCls}" id="card-table-grid">${cardsHtml}</section>
 
@@ -694,37 +812,52 @@
 
     attachCardGlint(container);
 
-    // 切换维度（保留卡槽）
-    container.querySelectorAll("[data-switch-pillar]").forEach((btn) => {
-      btn.onclick = async () => {
-        const target = btn.dataset.switchPillar;
-        if (target === ps.pillar) return;
-        playTone("pick");
-        try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/switch-pillar`, {
-            pillar: target,
-          });
-          applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
-        } catch (err) {
-          toast(err.message, "err");
-        }
+    // 点击已承接前置维度标签，查看已锁定卡片详情
+    container.querySelectorAll("[data-inspect-upstream]").forEach((btn) => {
+      btn.onclick = () => {
+        const idx = Number(btn.dataset.inspectUpstream);
+        const up = s.pillar_states?.[idx];
+        if (!up) return;
+        const uZh = PILLAR_ZH[up.pillar] || up.pillar;
+        const cards = up.locked_cards?.length
+          ? up.locked_cards
+          : up.cards.filter((c) => c.card_id === up.selected_main_id || (up.selected_sub_ids || []).includes(c.card_id));
+        const bodyHtml = cards.length
+          ? cards
+              .map(
+                (c) => `
+                <div class="kv-card" style="border-color:var(--gold-border-soft)">
+                  <div class="k" style="color:var(--gold)">${PILLAR_SUIT[up.pillar] || "✦"} ${esc(c.title)} · ${esc(c.angle_name)}</div>
+                  <div class="v">${esc(c.pitch || c.core_verb)}</div>
+                </div>`
+              )
+              .join("")
+          : `<div class="kv-card"><div class="v">${esc(up.locked_summary || "已锁定")}</div></div>`;
+        openModal(`已承接 · ${uZh}定调`, "当前维度的抽牌与融合均已自动以此为基础", bodyHtml);
       };
     });
 
-    const moreSel = $("s1-more-pillar");
-    if (moreSel) {
-      moreSel.onchange = async () => {
-        if (!moreSel.value) return;
-        try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/switch-pillar`, {
-            pillar: moreSel.value,
-          });
-          applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
-        } catch (err) {
-          toast(err.message, "err");
-        }
-      };
+    // 解锁回退重选前置维度
+    async function unlockToIndex(targetIdx) {
+      if (trayCards.length > 0) {
+        const ok = window.confirm("回退重选前置维度将清空当前维度进度并重新承接生成，确定继续吗？");
+        if (!ok) return;
+      }
+      playTone("pick");
+      try {
+        const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/unlock-pillar`, {
+          target_index: targetIdx,
+        });
+        state.trayCheckedIds = [];
+        applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
+        toast("已解锁回退至上一维度，可调整融合定调", "ok");
+      } catch (err) {
+        toast(err.message, "err");
+      }
     }
+    container.querySelectorAll("[data-unlock-idx]").forEach((btn) => {
+      btn.onclick = () => unlockToIndex(Number(btn.dataset.unlockIdx));
+    });
 
     async function toggleCardInTray(cid) {
       playTone("pick");
@@ -771,7 +904,7 @@
       });
     });
 
-    // 卡槽勾选参与融合 / 移出卡槽
+    // 融合区勾选参与融合 / 双击看详情 / 移出融合区
     container.querySelectorAll("[data-tray-toggle]").forEach((chip) => {
       const cid = chip.dataset.trayToggle;
       chip.onclick = (e) => {
@@ -789,6 +922,10 @@
         state.dealAnimKey = 0;
         renderStep1(container);
       };
+      chip.ondblclick = (e) => {
+        if (e.target.closest("[data-tray-rm]")) return;
+        if (trayMap[cid]) openCardDetailModal(trayMap[cid]);
+      };
     });
 
     container.querySelectorAll("[data-tray-rm]").forEach((btn) => {
@@ -799,10 +936,15 @@
     });
 
     $("btn-reroll").onclick = async () => {
+      const btn = $("btn-reroll");
+      btn.disabled = true;
+      btn.textContent = "正在随机 Roll…";
       try {
         const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/reroll`, {});
         applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
       } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "↻ 随机 Roll 一批";
         toast(err.message, "err");
       }
     };
@@ -810,14 +952,75 @@
     const redBtn = $("btn-view-red");
     if (redBtn) redBtn.onclick = () => openArchiveDrawer("boundary");
 
+    async function doCommit(extraNextPillar = null) {
+      if (!checkedIds.length) return;
+      const dock = $("tray-dock");
+      const trayMainBtn = $("btn-tray-main");
+      if (trayMainBtn) trayMainBtn.disabled = true;
+      playTone("stamp");
+      const targetNext = extraNextPillar || nextLeadPillar;
+      if (trayMainBtn) {
+        trayMainBtn.textContent = targetNext
+          ? `正在承接并生成「${PILLAR_ZH[targetNext]}」牌…`
+          : "锁定并生成评审中…";
+      }
+      try {
+        const payload = { card_ids: checkedIds };
+        if (extraNextPillar) payload.next_pillar = extraNextPillar;
+        const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/commit`, payload);
+        state.trayCheckedIds = [];
+        applySessionPayload(data, {
+          autoFollowStage: !targetNext,
+          triggerDeal: Boolean(targetNext),
+        });
+        if (targetNext) {
+          toast(`已锁定「${curZh}」，并自动承接进入「${PILLAR_ZH[targetNext]}」维度`, "ok");
+        } else {
+          toast(`已锁定「${curZh}」，进入团队评审`, "ok");
+        }
+      } catch (err) {
+        if (trayMainBtn) {
+          trayMainBtn.disabled = false;
+          trayMainBtn.textContent = primaryBtnText;
+        }
+        if (dock) dock.classList.add("rejected");
+        toast(err.message, "err");
+      }
+    }
+
+    // 「+ 顺延加选」自定义暗色弹出菜单
+    const extraBtn = $("btn-extra-pillar");
+    const extraMenu = $("extra-pillar-menu");
+    if (extraBtn && extraMenu) {
+      extraBtn.onclick = (e) => {
+        e.stopPropagation();
+        playTone("pick");
+        extraMenu.classList.toggle("hidden");
+      };
+      extraMenu.querySelectorAll("[data-commit-next]").forEach((item) => {
+        item.onclick = (e) => {
+          e.stopPropagation();
+          extraMenu.classList.add("hidden");
+          doCommit(item.dataset.commitNext);
+        };
+      });
+      const closeExtra = (e) => {
+        const wrap = $("extra-pillar-wrap");
+        if (!wrap) {
+          document.removeEventListener("click", closeExtra);
+          return;
+        }
+        if (!wrap.contains(e.target)) extraMenu.classList.add("hidden");
+      };
+      document.addEventListener("click", closeExtra);
+    }
+
     const trayMainBtn = $("btn-tray-main");
     if (trayMainBtn) {
       trayMainBtn.onclick = async () => {
         if (!checkedIds.length) return;
-        const dock = $("tray-dock");
-        trayMainBtn.disabled = true;
-
         if (primaryAction === "fuse") {
+          trayMainBtn.disabled = true;
           playTone("fuse");
           try {
             const [data] = await Promise.all([
@@ -834,19 +1037,7 @@
             toast(err.message, "err");
           }
         } else {
-          playTone("stamp");
-          trayMainBtn.textContent = "锁定并生成评审中…";
-          try {
-            const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/commit`, {
-              card_ids: checkedIds,
-            });
-            applySessionPayload(data, { autoFollowStage: true, triggerDeal: false });
-            toast("已锁定卡槽融合组合，进入团队评审", "ok");
-          } catch (err) {
-            trayMainBtn.disabled = false;
-            if (dock) dock.classList.add("rejected");
-            toast(err.message, "err");
-          }
+          await doCommit(null);
         }
       };
     }

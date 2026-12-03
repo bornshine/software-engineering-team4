@@ -91,7 +91,25 @@ def draft_skeleton_and_run_roundtable(
     # 2A：主策唯一大脑起草唯一双主干骨架 v0
     lead = registry.get("lead_designer")
     locked_concepts = [
-        {"pillar": ps.pillar, "summary": ps.locked_summary, "selected_main": ps.selected_main_id, "selected_subs": ps.selected_sub_ids}
+        {
+            "pillar": ps.pillar,
+            "summary": ps.locked_summary,
+            "selected_main": ps.selected_main_id,
+            "selected_subs": ps.selected_sub_ids,
+            "locked_cards": [
+                {
+                    "card_id": c.card_id,
+                    "title": c.title,
+                    "dimension": c.dimension,
+                    "angle_name": c.angle_name,
+                    "pitch": c.pitch,
+                    "core_verb": c.core_verb,
+                    "tension_tradeoff": c.tension_tradeoff,
+                }
+                for c in ps.locked_cards
+            ],
+            "constraints": ps.fusion_check.confirmed_constraints if ps.fusion_check else [],
+        }
         for ps in pillar_states
     ]
     draft_resp = lead.invoke(

@@ -231,7 +231,7 @@ class MockRuntimeAdapter:
             "ANG-11": {
                 "title": "极限死线循环",
                 "role": "main",
-                "pitch": f"把「{topic}」压进 7 天（或 90 秒）死线循环，行动点永远不够，带走情报重开破局。",
+                "pitch": f"把「{topic}」压进 7 天死线循环，行动点永远不够，每次重开都带走情报破局。",
                 "verb": "在严格倒计时内排布有限行动点，记住规律与密码并在重置后走通最优路线",
                 "cost": "每多探一条暗线就少一次保命机会，时间归零即强制清算残局",
                 "hook": "极强紧迫感把平缓题材拧成高密度棋局，每一轮重开都明显比上一轮更聪明",
@@ -478,15 +478,28 @@ class MockRuntimeAdapter:
 
         item = brainstorm_bank.get(angle_id)
         if item:
-            # 同一角度只有当 40 张全耗尽回绕时才加变式角标
+            # 同一角度只有当本维度 40 张全耗尽回绕时才加变式角标
             suffix = f"·变式{reroll}" if reroll >= 6 else ""
+            upstream_list = data.get("upstream_locked_pillars") or []
+            upstream_tag = ""
+            if upstream_list:
+                first_cards = upstream_list[0].get("locked_cards") or []
+                if first_cards:
+                    upstream_tag = str(first_cards[0].get("title", "")).strip()
+                elif upstream_list[0].get("locked_summary"):
+                    upstream_tag = str(upstream_list[0]["locked_summary"]).strip()[:14]
+            pitch_txt = item["pitch"]
+            hook_txt = item["hook"]
+            if upstream_tag:
+                pitch_txt = f"承接「{upstream_tag}」：{pitch_txt}"
+                hook_txt = f"天然衔接前置「{upstream_tag}」；{hook_txt}"
             return {
                 "title": f"{item['title']}{suffix}",
-                "pitch": item["pitch"],
+                "pitch": pitch_txt,
                 "card_role_hint": item["role"],
                 "core_verb": item["verb"],
                 "tension_tradeoff": item["cost"],
-                "angle_hook": item["hook"],
+                "angle_hook": hook_txt,
             }
 
         return {

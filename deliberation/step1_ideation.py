@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -22,17 +23,18 @@ def _stratified_pick(
     count: int,
     *,
     seen_ids: set[str],
-    shift: int,
     avoid_dimensions: set[str] | None = None,
+    rng: Optional[random.Random] = None,
 ) -> List[AngleCard]:
     """
-    跨维度分层不重复抽样：
-    - 优先从未见过（not in seen_ids）的视角中按「不同维度轮转」抽取，保证每一手牌横跨多个完全不同的游戏设计维度；
-    - 只有当未见视角耗尽时才按顺序回绕复用。
+    同维度内随机分层不重复抽样：
+    - 每次 Roll 都对「未见视角」的维度顺序与桶内候选做真随机洗牌，保证不同维度分布均匀且充满惊喜；
+    - 同一维度内绝不重复已 Roll 过的视角，仅当本维度全部未见视角耗尽时才自动开启新一轮随机洗牌。
     """
     if not pool or count <= 0:
         return []
     avoid = avoid_dimensions or set()
+    gen = rng if rng is not None else random.Random()
 
     def _pick_from(candidates: List[AngleCard], needed: int, already_dims: set[str]) -> List[AngleCard]:
         by_dim: "OrderedDict[str, List[AngleCard]]" = OrderedDict()
@@ -42,32 +44,36 @@ def _stratified_pick(
         dims = list(by_dim.keys())
         if not dims:
             return []
-        # 优先把不在 already_dims 的维度排在前面，并按 shift 旋转起始维度
-        rot = shift % len(dims)
-        dims = dims[rot:] + dims[:rot]
-        dims.sort(key=lambda d: 1 if d in already_dims else 0)
+        # 先把不在 already_dims 的维度和已在 already_dims 的维度分开各自随机打乱，优先抽新维度
+        fresh_dims = [d for d in dims if d not in already_dims]
+        used_dims = [d for d in dims if d in already_dims]
+        gen.shuffle(fresh_dims)
+        gen.shuffle(used_dims)
+        ordered_dims = fresh_dims + used_dims
 
         chosen: List[AngleCard] = []
         used_ids: set[str] = set()
-        # 第一轮：每个维度最多取 1 张，最大化跨维度发散
-        for d in dims:
+        # 第一轮：每个维度随机取 1 张，最大化跨视角发散
+        for d in ordered_dims:
             if len(chosen) >= needed:
                 break
-            bucket = by_dim[d]
-            idx = shift % len(bucket)
-            cand = bucket[idx]
-            if cand.angle_id not in used_ids:
-                chosen.append(cand)
-                used_ids.add(cand.angle_id)
-                already_dims.add(d)
-        # 第二轮兜底：若维度数少于 needed，再从剩余候选补齐
+            bucket = list(by_dim[d])
+            gen.shuffle(bucket)
+            for cand in bucket:
+                if cand.angle_id not in used_ids:
+                    chosen.append(cand)
+                    used_ids.add(cand.angle_id)
+                    already_dims.add(d)
+                    break
+        # 第二轮兜底：若维度数少于 needed，从剩余未选候选中随机补齐
         if len(chosen) < needed:
-            for a in candidates:
+            rest = [a for a in candidates if a.angle_id not in used_ids]
+            gen.shuffle(rest)
+            for a in rest:
                 if len(chosen) >= needed:
                     break
-                if a.angle_id not in used_ids:
-                    chosen.append(a)
-                    used_ids.add(a.angle_id)
+                chosen.append(a)
+                used_ids.add(a.angle_id)
         return chosen
 
     unseen = [a for a in pool if a.angle_id not in seen_ids]
@@ -88,17 +94,27 @@ def _select_angles(
     ideation_mode: str,
     pillar_offset: int = 0,
     seen_angle_ids: Optional[Sequence[str]] = None,
-) -> List[Tuple[AngleCard, Optional[str]]]:
+    avoid_angle_ids: Optional[Sequence[str]] = None,
+    rng: Optional[random.Random] = None,
+) -> Tuple[List[Tuple[AngleCard, Optional[str]]], bool]:
     """
-    跨维度分层去重抽卡：
-    - diverge：从 5 个不同维度抽取 5 张常规角度 + 从第 6 个不同维度抽取 1 张高反差野生角度（共 6 张，1B 可能销毁 1 张 RED，留 5 张精品牌）
-    - refine：1 张忠于原设 + 2 张不同维度的换角度对照卡（共 3 张）
+    同维度内随机分层去重抽卡：
+    - diverge：随机从 5 个不同视角大类抽 5 张常规角度 + 从第 6 个不同大类抽 1 张高反差野生角度（共 6 张）；
+    - refine：1 张忠于原设 + 2 张随机不同大类的换角度对照卡（共 3 张）；
+    - avoid_angle_ids 用于跨维度切换首轮软避让上一维度刚看过的视角（不计入本维度已看计数）；
+    - 返回 (chosen, wrapped)，当本维度未见池已耗尽发生回绕时 wrapped=True，便于重置本维度已看计数。
     """
     seen = set(seen_angle_ids or [])
-    shift = reroll_count + pillar_offset * 3 + (len(seen) // 5)
+    avoid = set(avoid_angle_ids or [])
+    gen = rng if rng is not None else random.Random()
 
     if ideation_mode == "refine":
-        picked_two = _stratified_pick(regular_angles, 2, seen_ids=seen, shift=shift)
+        unseen_reg = [a for a in regular_angles if a.angle_id not in seen]
+        wrapped = len(unseen_reg) < 2
+        effective_seen = set() if wrapped else set(seen)
+        if len([a for a in regular_angles if a.angle_id not in (effective_seen | avoid)]) >= 2:
+            effective_seen = effective_seen | avoid
+        picked_two = _stratified_pick(regular_angles, 2, seen_ids=effective_seen, rng=gen)
         return [
             (
                 AngleCard(
@@ -111,18 +127,48 @@ def _select_angles(
             ),
             (picked_two[0], "angle_shift_1"),
             (picked_two[1], "angle_shift_2"),
-        ]
+        ], wrapped
 
-    picked_reg = _stratified_pick(regular_angles, 5, seen_ids=seen, shift=shift)
+    unseen_reg = [a for a in regular_angles if a.angle_id not in seen]
+    unseen_wild = [a for a in wildcard_angles if a.angle_id not in seen]
+    wrapped = len(unseen_reg) < 5 or len(unseen_wild) < 1
+    effective_seen = set() if wrapped else set(seen)
+    reg_avoid_ok = len([a for a in regular_angles if a.angle_id not in (effective_seen | avoid)]) >= 5
+    wild_avoid_ok = len([a for a in wildcard_angles if a.angle_id not in (effective_seen | avoid)]) >= 1
+
+    picked_reg = _stratified_pick(
+        regular_angles,
+        5,
+        seen_ids=(effective_seen | avoid) if reg_avoid_ok else effective_seen,
+        rng=gen,
+    )
     reg_dims = {a.dimension for a in picked_reg if a.dimension}
     picked_wild = _stratified_pick(
         wildcard_angles,
         1,
-        seen_ids=seen,
-        shift=shift + 1,
+        seen_ids=(effective_seen | avoid) if wild_avoid_ok else effective_seen,
         avoid_dimensions=reg_dims,
+        rng=gen,
     )
-    return [(a, None) for a in picked_reg] + [(w, None) for w in picked_wild]
+    return [(a, None) for a in picked_reg] + [(w, None) for w in picked_wild], wrapped
+
+
+def _format_upstream_prompt_block(upstream_locked_pillars: Sequence[Dict[str, Any]], fallback_summary: str = "") -> str:
+    if upstream_locked_pillars:
+        lines: List[str] = []
+        for idx, up in enumerate(upstream_locked_pillars, 1):
+            p_name = up.get("pillar", "")
+            summary = up.get("locked_summary", "")
+            cards = up.get("locked_cards", []) or []
+            card_desc = "；".join(
+                f"「{c.get('title', '')}」({c.get('pitch') or c.get('core_verb', '')})"
+                for c in cards
+            )
+            cons = up.get("constraints", []) or []
+            cons_txt = f"；融合约束：{'；'.join(cons)}" if cons else ""
+            lines.append(f"前置主维度{idx}({p_name})已锁定：{card_desc or summary}{cons_txt}")
+        return "\n".join(lines)
+    return fallback_summary.strip()
 
 
 def draw_and_screen_pillar_cards(
@@ -135,35 +181,50 @@ def draw_and_screen_pillar_cards(
     reroll_count: int = 0,
     pillar_offset: int = 0,
     upstream_pillar_summary: str = "",
+    upstream_locked_pillars: Optional[Sequence[Dict[str, Any]]] = None,
     seen_angle_ids: Optional[Sequence[str]] = None,
+    avoid_angle_ids: Optional[Sequence[str]] = None,
     tray_cards: Optional[Sequence[IdeaCard]] = None,
+    rng: Optional[random.Random] = None,
 ) -> PillarIdeationState:
     """
     Step 1A + 1B：
-    - 1A：跨厂商并行抽卡，按 8 大维度分层去重，给出真正不同品类/视角的游戏脑洞；
+    - 1A：跨厂商并行抽卡，在本维度内随机分层去重 Roll 牌；若存在前置已锁定维度，则天然录入并承接前置选项；
     - 1B：判官一次打包集中算账（超体量 + 去伪玩法 + YELLOW 缩水改法），$0 脚本物理销毁 RED 卡。
     """
-    chosen = _select_angles(
+    chosen, wrapped = _select_angles(
         regular_angles,
         wildcard_angles,
         reroll_count=reroll_count,
         ideation_mode=boundary.ideation_mode,
         pillar_offset=pillar_offset,
         seen_angle_ids=seen_angle_ids,
+        avoid_angle_ids=avoid_angle_ids,
+        rng=rng,
     )
     pool = registry.card_pool()
+    upstream_list = list(upstream_locked_pillars or [])
+    upstream_block = _format_upstream_prompt_block(upstream_list, upstream_pillar_summary)
+    tray_list = [c.model_copy(deep=True) for c in (tray_cards or [])]
     tray_brief = [
         {"title": c.title, "pillar": c.pillar, "dimension": c.dimension, "angle_name": c.angle_name, "pitch": c.pitch}
-        for c in (tray_cards or [])
+        for c in tray_list
     ]
 
     def _draw_one(idx: int, angle: AngleCard, refine_variant: Optional[str]) -> IdeaCard:
         adapter = pool[idx % len(pool)]
+        upstream_rule = (
+            "前置主维度已经定调（见 upstream_locked_pillars），你必须天然承接并呼应这些已锁定的前置选择，"
+            "在其基础上展开当前维度（pillar）的新设计，绝不与前置定调冲突，也不要把当前维度写成前置维度的重复复述。"
+            if upstream_block
+            else ""
+        )
         sys_prompt = (
-            "你是极具想象力的独立游戏创意策划。根据给定的「维度 + 切入角度」与用户题材自由发散，给出真正令人眼前一亮、绝不雷同的游戏玩法点子。"
-            "若用户卡槽里已有选定牌，可自然呼应或与之形成有趣碰撞，但绝不重复既有机制。"
+            "你是极具想象力的独立游戏创意策划。根据给定的「维度 + 切入角度」与用户题材自由发散，给出真正令人眼前一亮、绝不雷同的游戏创意点子。"
+            f"{upstream_rule}"
+            "若本维度融合区（tray_cards）里已有挑好的候选牌，可自然与之互补碰撞，但绝不重复既有机制。"
             "严格返回 JSON：{title, pitch, card_role_hint, core_verb, tension_tradeoff, angle_hook}；"
-            "其中 pitch 必须是一句 24~38 字精炼有力的核心点子（说清怎么玩和纠结点，零废话）；总字数<=180字。"
+            "其中 pitch 必须是一句 24~38 字精炼有力的核心点子（说清体验钩子与张力，零废话）；总字数<=180字。"
         )
         payload: Dict[str, Any] = {
             "project_id": boundary.project_id,
@@ -171,7 +232,8 @@ def draw_and_screen_pillar_cards(
             "seed_idea": boundary.seed_idea,
             "negatives": boundary.negatives,
             "pillar": pillar,
-            "upstream_pillar_summary": upstream_pillar_summary,
+            "upstream_pillar_summary": upstream_block or upstream_pillar_summary,
+            "upstream_locked_pillars": upstream_list,
             "tray_cards": tray_brief,
             "angle": angle.model_dump(mode="json"),
             "reroll_count": reroll_count,
@@ -221,6 +283,7 @@ def draw_and_screen_pillar_cards(
             "scope_tier": boundary.scope_tier,
             "negatives": boundary.negatives,
             "pillar": pillar,
+            "upstream_locked_pillars": upstream_list,
             "cards": [c.model_dump(mode="json") for c in cards],
         },
     )
@@ -250,11 +313,21 @@ def draw_and_screen_pillar_cards(
             c.destroyed_by_guard = True
             destroyed_red_ids.append(c.card_id)
 
+    # 更新本维度已看视角列表（若发生满池回绕，则从本批重新计起）
+    next_seen: List[str] = [] if wrapped else list(seen_angle_ids or [])
+    seen_set = set(next_seen)
+    for c in cards:
+        if c.angle_id != "REF-00" and c.angle_id not in seen_set:
+            next_seen.append(c.angle_id)
+            seen_set.add(c.angle_id)
+
     return PillarIdeationState(
         pillar=pillar,
         reroll_count=reroll_count,
         cards=cards,
         destroyed_red_ids=destroyed_red_ids,
+        tray_cards=tray_list,
+        seen_angle_ids=next_seen,
     )
 
 
@@ -264,8 +337,9 @@ def _run_fusion_over_cards(
     pillar_label: PillarName,
     registry: AdapterRegistry,
     max_cards: int = 4,
+    upstream_locked_pillars: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> FusionCheckResult:
-    """通用的 1~max_cards 张卡片两两融合检验（既支持单柱融合，也支持跨轮次/跨维度卡槽融合）。"""
+    """通用的 1~max_cards 张卡片两两融合检验（支持同维度跨 Roll 融合，并校验与前置锁定维度的承接一致性）。"""
     if not selected_cards:
         raise DeliberationError("ERR_STEP1_EMPTY_SELECTION", "请至少选择 1 张卡片。")
     if len(selected_cards) > max_cards:
@@ -288,11 +362,13 @@ def _run_fusion_over_cards(
     resp = judge.invoke(
         "step1_fusion_check",
         (
-            "你是两两融合兼容判官。遍历全部 C(N,2) 卡片组合（可跨轮次、跨维度），对每一对给出 verdict："
+            "你是两两融合兼容判官。遍历全部 C(N,2) 卡片组合（可跨同维度多次 Roll 挑出的牌），"
+            "并结合已锁定的前置维度（若有），对每一对给出 verdict："
             "COMPATIBLE | ADAPTABLE（附 1 句融合边界约束 adaptation_constraint）| INCOMPATIBLE。"
         ),
         {
             "pillar": pillar_label,
+            "upstream_locked_pillars": list(upstream_locked_pillars or []),
             "selected_cards": [c.model_dump(mode="json") for c in selected_cards],
         },
     )
@@ -364,16 +440,24 @@ def run_step1_tray_fusion_check(
     *,
     selected_card_ids: List[str],
     registry: AdapterRegistry,
+    pillar_label: Optional[PillarName] = None,
+    upstream_locked_pillars: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> FusionCheckResult:
-    """跨轮次、跨维度卡槽融合检验（从卡槽中任意挑 1~4 张卡片组合检验）。"""
+    """本维度融合区两两检验（从当前维度多次 Roll 挑入融合区的卡片中选 1~4 张组合检验，并校验上游维度承接）。"""
     clean_ids = list(dict.fromkeys(selected_card_ids))
     card_map = {c.card_id: c for c in tray_cards}
     selected_cards: List[IdeaCard] = []
     for cid in clean_ids:
         c = card_map.get(cid)
         if c is None:
-            raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", f"卡槽中未找到卡片 {cid}。")
+            raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", f"融合区中未找到卡片 {cid}。")
         selected_cards.append(c)
 
-    lead_pillar: PillarName = selected_cards[0].pillar if selected_cards else "gameplay"
-    return _run_fusion_over_cards(selected_cards, pillar_label=lead_pillar, registry=registry, max_cards=4)
+    resolved_pillar: PillarName = pillar_label or (selected_cards[0].pillar if selected_cards else "gameplay")
+    return _run_fusion_over_cards(
+        selected_cards,
+        pillar_label=resolved_pillar,
+        registry=registry,
+        max_cards=4,
+        upstream_locked_pillars=upstream_locked_pillars,
+    )

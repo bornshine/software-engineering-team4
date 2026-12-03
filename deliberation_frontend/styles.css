@@ -624,40 +624,226 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-/* ---------------- Step 1 · 四维区分卡牌 + 多轮筛子切换 + 跨轮次卡槽 ---------------- */
-.pillar-tabs {
+/* ---------------- Step 1 · 逐维顺序推进 + 前置承接条 + 本维度融合区 ---------------- */
+.pillar-stepper {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
-.pillar-tab {
+.ps-arrow {
+  color: var(--text-faint);
+  font-size: 12px;
+  user-select: none;
+}
+.pillar-step {
+  --pc: var(--gold);
+  --pc-soft: var(--gold-soft);
+  --pc-border: var(--gold-border);
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 6px 14px;
+  padding: 6px 13px;
   border-radius: 10px;
   background: rgba(255, 255, 255, 0.025);
   border: 1px solid var(--border);
   color: var(--text-sub);
   font-family: var(--font-sans);
   font-size: 13px;
-  cursor: pointer;
   transition: all 0.18s ease;
 }
-.pillar-tab:hover { border-color: var(--border-strong); color: var(--text); }
-.pillar-tab .pt-count {
+.pillar-step.pillar-narrative { --pc: var(--p-narrative); --pc-soft: var(--p-narrative-soft); --pc-border: var(--p-narrative-border); }
+.pillar-step.pillar-gameplay  { --pc: var(--p-gameplay);  --pc-soft: var(--p-gameplay-soft);  --pc-border: var(--p-gameplay-border); }
+.pillar-step.pillar-art       { --pc: var(--p-art);       --pc-soft: var(--p-art-soft);       --pc-border: var(--p-art-border); }
+.pillar-step.pillar-audio     { --pc: var(--p-audio);     --pc-soft: var(--p-audio-soft);     --pc-border: var(--p-audio-border); }
+
+.pillar-step .ps-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+.pillar-step.active {
+  border-color: var(--pc-border);
+  background: var(--pc-soft);
+  color: var(--pc);
+  font-weight: 500;
+}
+.pillar-step.active .ps-badge {
+  background: var(--pc);
+  color: #141518;
+}
+.pillar-step.done {
+  cursor: pointer;
+  border-color: rgba(108, 184, 140, 0.34);
+  background: rgba(108, 184, 140, 0.08);
+  color: var(--text);
+}
+.pillar-step.done:hover {
+  border-color: var(--pc-border);
+  background: var(--pc-soft);
+}
+.pillar-step.done .ps-badge.done {
+  background: var(--ok);
+  color: #131614;
+}
+.pillar-step.pending {
+  opacity: 0.46;
+  cursor: not-allowed;
+}
+.pillar-step .ps-state {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.pillar-step.done .ps-state {
+  color: var(--ok);
+}
+.pillar-step .pt-count {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--text-muted);
+  background: rgba(0, 0, 0, 0.3);
+  color: inherit;
 }
-.pillar-tab.pillar-narrative.active { border-color: var(--p-narrative-border); background: var(--p-narrative-soft); color: var(--p-narrative); }
-.pillar-tab.pillar-gameplay.active { border-color: var(--p-gameplay-border); background: var(--p-gameplay-soft); color: var(--p-gameplay); }
-.pillar-tab.pillar-art.active { border-color: var(--p-art-border); background: var(--p-art-soft); color: var(--p-art); }
-.pillar-tab.pillar-audio.active { border-color: var(--p-audio-border); background: var(--p-audio-soft); color: var(--p-audio); }
-.pillar-tab.active .pt-count { background: rgba(0, 0, 0, 0.28); color: inherit; }
+
+/* 前置已锁定维度的天然承接条 */
+.upstream-ribbon {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+}
+.ur-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+.ur-label {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+.ur-chips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.ur-chip {
+  --pc: var(--gold);
+  --pc-soft: var(--gold-soft);
+  --pc-border: var(--gold-border);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 11px;
+  border-radius: 8px;
+  background: var(--pc-soft);
+  border: 1px solid var(--pc-border);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+  transition: filter 0.15s ease;
+}
+.ur-chip:hover { filter: brightness(1.1); }
+.ur-chip.pillar-narrative { --pc: var(--p-narrative); --pc-soft: var(--p-narrative-soft); --pc-border: var(--p-narrative-border); }
+.ur-chip.pillar-gameplay  { --pc: var(--p-gameplay);  --pc-soft: var(--p-gameplay-soft);  --pc-border: var(--p-gameplay-border); }
+.ur-chip.pillar-art       { --pc: var(--p-art);       --pc-soft: var(--p-art-soft);       --pc-border: var(--p-art-border); }
+.ur-chip.pillar-audio     { --pc: var(--p-audio);     --pc-soft: var(--p-audio-soft);     --pc-border: var(--p-audio-border); }
+.ur-suit { color: var(--pc); font-weight: 500; white-space: nowrap; }
+.ur-text { color: var(--text-sub); }
+.ur-back { padding: 5px 11px; font-size: 11.5px; }
+
+/* 融合区维度徽章与顺延加选弹出菜单 */
+.tray-zone-badge {
+  --pc: var(--gold);
+  --pc-soft: var(--gold-soft);
+  --pc-border: var(--gold-border);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  background: var(--pc-soft);
+  border: 1px solid var(--pc-border);
+  color: var(--pc);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tray-zone-badge.pillar-narrative { --pc: var(--p-narrative); --pc-soft: var(--p-narrative-soft); --pc-border: var(--p-narrative-border); }
+.tray-zone-badge.pillar-gameplay  { --pc: var(--p-gameplay);  --pc-soft: var(--p-gameplay-soft);  --pc-border: var(--p-gameplay-border); }
+.tray-zone-badge.pillar-art       { --pc: var(--p-art);       --pc-soft: var(--p-art-soft);       --pc-border: var(--p-art-border); }
+.tray-zone-badge.pillar-audio     { --pc: var(--p-audio);     --pc-soft: var(--p-audio-soft);     --pc-border: var(--p-audio-border); }
+.tray-zone-badge .tz-cnt {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+.extra-pillar-wrap { position: relative; }
+.extra-pillar-menu {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 0;
+  z-index: 50;
+  min-width: 210px;
+  padding: 6px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #1f222a 0%, #15171c 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.epm-head {
+  padding: 5px 9px 6px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.epm-item {
+  --pc: var(--gold);
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-sub);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.epm-item:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+.epm-item.pillar-narrative { --pc: var(--p-narrative); }
+.epm-item.pillar-gameplay  { --pc: var(--p-gameplay); }
+.epm-item.pillar-art       { --pc: var(--p-art); }
+.epm-item.pillar-audio     { --pc: var(--p-audio); }
+.epm-suit { color: var(--pc); font-size: 12px; }
 
 /* 四维卡牌独立色条、纹理角饰与选中态 */
 .play-card {

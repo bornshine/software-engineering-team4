@@ -167,6 +167,10 @@ class PillarIdeationState(BaseModel):
     reroll_count: int = 0
     cards: List[IdeaCard] = Field(default_factory=list)
     destroyed_red_ids: List[str] = Field(default_factory=list)
+    # 本维度专属：跨 Roll 挑进融合区的候选牌、最终锁定的牌、本维度已看视角（彼此独立不污染下一维度）
+    tray_cards: List[IdeaCard] = Field(default_factory=list)
+    locked_cards: List[IdeaCard] = Field(default_factory=list)
+    seen_angle_ids: List[str] = Field(default_factory=list)
     selected_main_id: Optional[str] = None
     selected_sub_ids: List[str] = Field(default_factory=list)
     fusion_check: Optional[FusionCheckResult] = None

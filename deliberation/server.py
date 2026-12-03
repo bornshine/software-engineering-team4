@@ -238,6 +238,7 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 sess = engine.step1_tray_commit(
                     m.group(1),
                     card_ids=[str(x) for x in body.get("card_ids", [])],
+                    next_pillar=body.get("next_pillar") or None,
                 )
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
@@ -245,6 +246,15 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             m = re.match(r"^/api/projects/([^/]+)/step1/reroll$", path)
             if m:
                 sess = engine.step1_reroll(m.group(1))
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/unlock-pillar$", path)
+            if m:
+                sess = engine.step1_unlock_pillar(
+                    m.group(1),
+                    target_index=int(body.get("target_index", 0)),
+                )
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 

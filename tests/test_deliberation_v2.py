@@ -388,31 +388,60 @@ class TestDeliberationV2(unittest.TestCase):
         self.assertGreaterEqual(len(r1_dims), 5)
         r1_angles = {c.angle_id for c in r1_cards}
 
-        # 2. 在维度 1 多轮筛选：R1 收入 1 张 GREEN 卡进卡槽 -> 换第 2 批（零重复视角！）-> R2 再收 1 张 GREEN 卡进卡槽
+        # 2. 顺序护栏：未完成维度 1 定调前，禁止跳到维度 2
+        with self.assertRaises(DeliberationError) as ctx_order:
+            eng.step1_switch_pillar(pid, pillar=p2)
+        self.assertEqual(ctx_order.exception.code, "ERR_STEP1_PILLAR_LOCKED_ORDER")
+
+        # 3. 在维度 1 内随机多轮 Roll：R1 收入 1 张 GREEN 卡进融合区 -> 随机 Roll 第 2 批（零重复视角！）-> R2 再收 1 张 GREEN 卡进融合区
         r1_green = next(c for c in r1_cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
-        sess = eng.step1_tray_add(pid, card_id=r1_green.card_id, deal_next=True)
+        sess = eng.step1_tray_add(pid, card_id=r1_green.card_id, deal_next=False)
+        sess = eng.step1_reroll(pid)
         r2_cards = sess.pillar_states[0].cards
         r2_angles = {c.angle_id for c in r2_cards}
         self.assertEqual(r1_angles & r2_angles, set())
         r2_green = next(c for c in r2_cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
         sess = eng.step1_tray_add(pid, card_id=r2_green.card_id, deal_next=False)
+        self.assertEqual(len(sess.pillar_states[0].tray_cards), 2)
 
-        # 3. 切换到维度 2 继续筛选（卡槽保持不丢失，视角依然不重复），再收 1 张 GREEN 卡进卡槽
-        sess = eng.step1_switch_pillar(pid, pillar=p2)
-        p2_cards = sess.pillar_states[sess.active_pillar_index].cards
-        p2_angles = {c.angle_id for c in p2_cards}
-        self.assertEqual((r1_angles | r2_angles) & p2_angles, set())
-        p2_green = next(c for c in p2_cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
-        sess = eng.step1_tray_add(pid, card_id=p2_green.card_id, deal_next=False)
-        self.assertEqual(len(sess.drafted_cards), 3)
+        # 4. 在维度 1 融合区对跨 Roll 的 2 张卡做融合检验，锁定维度 1 → 自动推进到维度 2 且天然承接维度 1 选项！
+        p1_combo = [r1_green.card_id, r2_green.card_id]
+        sess, fuse1 = eng.step1_tray_fuse(pid, card_ids=p1_combo)
+        self.assertEqual(fuse1.overall, "COMPATIBLE")
+        self.assertEqual(len(fuse1.pair_results), 1)
 
-        # 4. 跨轮次 + 跨维度勾选 3 张卡做融合检验，然后直接锁定进入 Step 2
-        combo_ids = [r1_green.card_id, r2_green.card_id, p2_green.card_id]
-        sess, fuse_res = eng.step1_tray_fuse(pid, card_ids=combo_ids)
-        self.assertEqual(fuse_res.overall, "COMPATIBLE")
-        self.assertEqual(len(fuse_res.pair_results), 3)
-        sess = eng.step1_tray_commit(pid, card_ids=combo_ids)
+        sess = eng.step1_tray_commit(pid, card_ids=p1_combo)
+        self.assertEqual(sess.stage, DeliberationStage.STEP1_CARD_PICK)
+        self.assertEqual(sess.active_pillar_index, 1)
+        self.assertTrue(sess.pillar_states[0].locked)
+        self.assertEqual(len(sess.pillar_states[0].locked_cards), 2)
+        self.assertEqual(sess.pillar_states[1].pillar, p2)
+        self.assertEqual(len(sess.pillar_states[1].tray_cards), 0)
+        # 维度 2 新抽的卡已天然承接维度 1 的已锁定卡片，且已看视角独立从本维首轮计起
+        p2_cards = sess.pillar_states[1].cards
+        self.assertEqual(len(sess.pillar_states[1].seen_angle_ids), len(p2_cards))
+        self.assertTrue(any(r1_green.title in c.pitch for c in p2_cards))
+
+        # 5. 验证维度 2 可以解锁回退维度 1 再重新锁定进入维度 2
+        sess = eng.step1_unlock_pillar(pid, target_index=0)
+        self.assertEqual(sess.active_pillar_index, 0)
+        self.assertFalse(sess.pillar_states[0].locked)
+        self.assertEqual(len(sess.pillar_states[0].tray_cards), 2)
+        sess = eng.step1_tray_commit(pid, card_ids=p1_combo)
+        self.assertEqual(sess.active_pillar_index, 1)
+
+        # 6. 在维度 2 内跨 Roll 挑 2 张卡进入融合区融合并锁定 → 自动进入 Step 2 方案评审
+        p2_r1_green = next(c for c in sess.pillar_states[1].cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
+        sess = eng.step1_tray_add(pid, card_id=p2_r1_green.card_id, deal_next=True)
+        p2_r2_green = next(c for c in sess.pillar_states[1].cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
+        sess = eng.step1_tray_add(pid, card_id=p2_r2_green.card_id, deal_next=False)
+        p2_combo = [p2_r1_green.card_id, p2_r2_green.card_id]
+        sess, fuse2 = eng.step1_tray_fuse(pid, card_ids=p2_combo)
+        self.assertEqual(fuse2.overall, "COMPATIBLE")
+        sess = eng.step1_tray_commit(pid, card_ids=p2_combo)
         self.assertEqual(sess.stage, DeliberationStage.STEP2_SKELETON_REVIEW)
+        self.assertEqual(len(sess.pillar_states), 2)
+        self.assertTrue(all(ps.locked for ps in sess.pillar_states))
 
         # 5. 测试 Agent 热插拔配置接口（零重启即时切换模型、密钥脱敏、本地持久化）
         snap0 = eng.get_agent_settings()

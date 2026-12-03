@@ -260,27 +260,82 @@ class DeliberationEngine:
             return session
 
     # ------------------------------------------------------------------
-    # Step 1 · 重抽 / 解锁柱1回溯 / C(N,2)融合检验 / 锁定当前支柱
+    # Step 1 · 逐维顺序推进 + 同维度随机 Roll + 跨 Roll 融合区 + 上游天然承接
     # ------------------------------------------------------------------
     def _active_pillar_state(self, session: DeliberationSession) -> PillarIdeationState:
         if not session.pillar_states or session.active_pillar_index >= len(session.pillar_states):
             raise DeliberationError("ERR_STEP1_NO_ACTIVE_PILLAR", "当前没有活跃的抽卡支柱。")
         return session.pillar_states[session.active_pillar_index]
 
-    def _record_seen_angles(self, session: DeliberationSession, p_state: PillarIdeationState) -> None:
-        existing = set(session.seen_angle_ids)
-        for c in p_state.cards:
-            if c.angle_id != "REF-00" and c.angle_id not in existing:
-                session.seen_angle_ids.append(c.angle_id)
-                existing.add(c.angle_id)
+    def _ensure_active_tray(self, session: DeliberationSession, cur: PillarIdeationState) -> List[Any]:
+        """兼容旧会话数据：若 cur.tray_cards 为空而 session.drafted_cards 有当前维度的牌，则自动迁入。"""
+        if not cur.tray_cards and session.drafted_cards:
+            migrated = [c.model_copy(deep=True) for c in session.drafted_cards if c.pillar == cur.pillar]
+            if migrated:
+                cur.tray_cards = migrated
+        if not cur.seen_angle_ids and cur.cards:
+            cur.seen_angle_ids = [c.angle_id for c in cur.cards if c.angle_id != "REF-00"]
+        return cur.tray_cards
+
+    def _build_upstream_locked_pillars(
+        self,
+        session: DeliberationSession,
+        *,
+        up_to_index: Optional[int] = None,
+    ) -> Tuple[List[Dict[str, Any]], str]:
+        """提取所有已锁定的前置维度（含卡片完整 pitch/core_verb/代价与约束），供下游维度天然承接。"""
+        limit = session.active_pillar_index if up_to_index is None else up_to_index
+        upstream: List[Dict[str, Any]] = []
+        summaries: List[str] = []
+        for ps in session.pillar_states[:limit]:
+            if not ps.locked:
+                continue
+            cards = list(ps.locked_cards)
+            if not cards:
+                cmap = {c.card_id: c for c in ps.cards}
+                ids = [x for x in [ps.selected_main_id, *ps.selected_sub_ids] if x]
+                cards = [cmap[cid] for cid in ids if cid in cmap]
+            constraints = list(ps.fusion_check.confirmed_constraints) if ps.fusion_check else []
+            upstream.append(
+                {
+                    "pillar": ps.pillar,
+                    "locked_summary": ps.locked_summary,
+                    "locked_cards": [
+                        {
+                            "card_id": c.card_id,
+                            "title": c.title,
+                            "dimension": c.dimension,
+                            "angle_name": c.angle_name,
+                            "pitch": c.pitch,
+                            "core_verb": c.core_verb,
+                            "tension_tradeoff": c.tension_tradeoff,
+                        }
+                        for c in cards
+                    ],
+                    "constraints": constraints,
+                }
+            )
+            if ps.locked_summary:
+                summaries.append(f"{ps.pillar}:{ps.locked_summary}")
+        return upstream, " | ".join(summaries)
+
+    def _sync_session_mirror(self, session: DeliberationSession, cur: PillarIdeationState) -> None:
+        """同步顶层兼容镜像字段（drafted_cards / seen_angle_ids / active_draw_pillar / tray_fusion_check）。"""
+        session.active_draw_pillar = cur.pillar
+        session.drafted_cards = [c.model_copy(deep=True) for c in cur.tray_cards]
+        session.seen_angle_ids = list(cur.seen_angle_ids)
+        session.tray_fusion_check = cur.fusion_check
 
     def step1_reroll(self, project_id: str) -> DeliberationSession:
+        """在当前维度内随机 Roll 下一批未见视角卡片：保留本维度融合区已挑卡牌，并持续承接前置维度定调。"""
         with self._lock:
             session = self.get_session(project_id)
             if session.boundary is None:
                 raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
             cur = self._active_pillar_state(session)
-            upstream_sum = session.pillar_states[0].locked_summary if session.active_pillar_index > 0 else ""
+            self._ensure_active_tray(session, cur)
+            upstream_list, upstream_sum = self._build_upstream_locked_pillars(session)
+
             new_state = draw_and_screen_pillar_cards(
                 session.boundary,
                 cur.pillar,
@@ -290,12 +345,18 @@ class DeliberationEngine:
                 reroll_count=cur.reroll_count + 1,
                 pillar_offset=session.active_pillar_index,
                 upstream_pillar_summary=upstream_sum,
-                seen_angle_ids=session.seen_angle_ids,
-                tray_cards=session.drafted_cards,
+                upstream_locked_pillars=upstream_list,
+                seen_angle_ids=cur.seen_angle_ids,
+                tray_cards=cur.tray_cards,
             )
+            # 保留已检验的融合结果与勾选（除非用户改动融合区内容）
+            new_state.fusion_check = cur.fusion_check
+            new_state.selected_main_id = cur.selected_main_id
+            new_state.selected_sub_ids = list(cur.selected_sub_ids)
+
             session.pillar_states[session.active_pillar_index] = new_state
             session.draft_round += 1
-            self._record_seen_angles(session, new_state)
+            self._sync_session_mirror(session, new_state)
             session.stage = DeliberationStage.STEP1_CARD_PICK
             self.store.append_event(
                 session,
@@ -306,46 +367,20 @@ class DeliberationEngine:
             return session
 
     def step1_switch_pillar(self, project_id: str, *, pillar: PillarName) -> DeliberationSession:
-        """双维度多轮筛选筛子：在当前项目的多个维度之间自由切换发牌桌，保留底部卡槽已收卡牌。"""
+        """逐维顺序推进护栏：必须先完成当前维度定调，再按顺序进入下一维度（若传入当前维度则保持不变）。"""
         with self._lock:
             session = self.get_session(project_id)
             if session.boundary is None:
                 raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
             if pillar not in ALL_PILLARS:
                 raise DeliberationError("ERR_STEP1_INVALID_PILLAR", f"不支持的维度: {pillar}")
-
-            for idx, ps in enumerate(session.pillar_states):
-                if ps.pillar == pillar:
-                    session.active_pillar_index = idx
-                    session.active_draw_pillar = pillar
-                    session.stage = DeliberationStage.STEP1_CARD_PICK
-                    self.store.save_session(session)
-                    return session
-
-            p_offset = len(session.pillar_states)
-            new_state = draw_and_screen_pillar_cards(
-                session.boundary,
-                pillar,
-                regular_angles=self.regular_angles,
-                wildcard_angles=self.wildcard_angles,
-                registry=self.registry,
-                reroll_count=0,
-                pillar_offset=p_offset,
-                seen_angle_ids=session.seen_angle_ids,
-                tray_cards=session.drafted_cards,
+            cur = self._active_pillar_state(session)
+            if cur.pillar == pillar:
+                return session
+            raise DeliberationError(
+                "ERR_STEP1_PILLAR_LOCKED_ORDER",
+                f"请先在「{cur.pillar}」维度完成挑牌与融合定调，再按顺序进入下一维度（会自动承接当前选项）。",
             )
-            session.pillar_states.append(new_state)
-            session.active_pillar_index = len(session.pillar_states) - 1
-            session.active_draw_pillar = pillar
-            self._record_seen_angles(session, new_state)
-            session.stage = DeliberationStage.STEP1_CARD_PICK
-            self.store.append_event(
-                session,
-                "STEP1_PILLAR_SWITCHED",
-                payload={"pillar": pillar, "total_drawn": len(new_state.cards)},
-            )
-            self.store.save_session(session)
-            return session
 
     def step1_tray_add(
         self,
@@ -354,25 +389,27 @@ class DeliberationEngine:
         card_id: str,
         deal_next: bool = False,
     ) -> DeliberationSession:
-        """将当前手牌中的一张卡收入底部持久化卡槽（可跨轮次、跨维度累积）；可选立即发下一批新牌继续筛。"""
+        """将当前维度手牌中的一张卡挑入「本维度融合区」（跨 Roll 持久留存）；可选立即随机 Roll 下一批。"""
         with self._lock:
             session = self.get_session(project_id)
             if session.boundary is None:
                 raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
             cur = self._active_pillar_state(session)
+            self._ensure_active_tray(session, cur)
             target = next((c for c in cur.cards if c.card_id == card_id), None)
             if target is None:
                 raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", f"当前牌桌未找到卡片 {card_id}。")
             if target.destroyed_by_guard or target.feasibility == "RED":
-                raise DeliberationError("ERR_STEP1_RED_CARD_FORBIDDEN", "该卡片已被筛除，不可收入卡槽。")
+                raise DeliberationError("ERR_STEP1_RED_CARD_FORBIDDEN", "该卡片已被筛除，不可收入融合区。")
 
-            if any(c.card_id == card_id for c in session.drafted_cards):
+            if any(c.card_id == card_id for c in cur.tray_cards):
+                self._sync_session_mirror(session, cur)
                 return session
-            if len(session.drafted_cards) >= 6:
-                raise DeliberationError("ERR_STEP1_TRAY_FULL", "卡槽最多暂存 6 张候选牌，请先移出不需要的卡。")
+            if len(cur.tray_cards) >= 6:
+                raise DeliberationError("ERR_STEP1_TRAY_FULL", "本维度融合区最多暂存 6 张候选牌，请先移出不需要的卡。")
 
-            session.drafted_cards.append(target.model_copy(deep=True))
-            session.tray_fusion_check = None
+            cur.tray_cards.append(target.model_copy(deep=True))
+            cur.fusion_check = None
             self.store.append_event(
                 session,
                 "STEP1_TRAY_ADDED",
@@ -380,6 +417,7 @@ class DeliberationEngine:
             )
 
             if deal_next:
+                upstream_list, upstream_sum = self._build_upstream_locked_pillars(session)
                 new_state = draw_and_screen_pillar_cards(
                     session.boundary,
                     cur.pillar,
@@ -388,26 +426,32 @@ class DeliberationEngine:
                     registry=self.registry,
                     reroll_count=cur.reroll_count + 1,
                     pillar_offset=session.active_pillar_index,
-                    seen_angle_ids=session.seen_angle_ids,
-                    tray_cards=session.drafted_cards,
+                    upstream_pillar_summary=upstream_sum,
+                    upstream_locked_pillars=upstream_list,
+                    seen_angle_ids=cur.seen_angle_ids,
+                    tray_cards=cur.tray_cards,
                 )
                 session.pillar_states[session.active_pillar_index] = new_state
+                cur = new_state
                 session.draft_round += 1
-                self._record_seen_angles(session, new_state)
 
+            self._sync_session_mirror(session, cur)
             session.stage = DeliberationStage.STEP1_CARD_PICK
             self.store.save_session(session)
             return session
 
     def step1_tray_remove(self, project_id: str, *, card_id: str) -> DeliberationSession:
-        """从底部卡槽移除一张暂存卡片。"""
+        """从本维度融合区移除一张暂存卡片。"""
         with self._lock:
             session = self.get_session(project_id)
-            before = len(session.drafted_cards)
-            session.drafted_cards = [c for c in session.drafted_cards if c.card_id != card_id]
-            if len(session.drafted_cards) != before:
-                session.tray_fusion_check = None
-                self.store.append_event(session, "STEP1_TRAY_REMOVED", payload={"card_id": card_id})
+            cur = self._active_pillar_state(session)
+            self._ensure_active_tray(session, cur)
+            before = len(cur.tray_cards)
+            cur.tray_cards = [c for c in cur.tray_cards if c.card_id != card_id]
+            if len(cur.tray_cards) != before:
+                cur.fusion_check = None
+                self._sync_session_mirror(session, cur)
+                self.store.append_event(session, "STEP1_TRAY_REMOVED", payload={"pillar": cur.pillar, "card_id": card_id})
                 self.store.save_session(session)
             return session
 
@@ -417,19 +461,28 @@ class DeliberationEngine:
         *,
         card_ids: List[str],
     ) -> Tuple[DeliberationSession, FusionCheckResult]:
-        """对卡槽中勾选的 1~4 张卡（支持跨轮次、跨维度）执行 C(N,2) 融合兼容性检验。"""
+        """对本维度融合区中勾选的 1~4 张卡（可来自本维度不同 Roll 轮次）执行 C(N,2) 融合检验。"""
         with self._lock:
             session = self.get_session(project_id)
+            cur = self._active_pillar_state(session)
+            self._ensure_active_tray(session, cur)
+            upstream_list, _ = self._build_upstream_locked_pillars(session)
+
             res = run_step1_tray_fusion_check(
-                session.drafted_cards,
+                cur.tray_cards,
                 selected_card_ids=card_ids,
                 registry=self.registry,
+                pillar_label=cur.pillar,
+                upstream_locked_pillars=upstream_list,
             )
-            session.tray_fusion_check = res
+            cur.fusion_check = res
+            cur.selected_main_id = res.selected_card_ids[0] if res.selected_card_ids else None
+            cur.selected_sub_ids = res.selected_card_ids[1:] if len(res.selected_card_ids) > 1 else []
+            self._sync_session_mirror(session, cur)
             self.store.append_event(
                 session,
                 "STEP1_TRAY_FUSION_CHECKED",
-                payload={"selected": res.selected_card_ids, "overall": res.overall},
+                payload={"pillar": cur.pillar, "selected": res.selected_card_ids, "overall": res.overall},
             )
             self.store.save_session(session)
             return session, res
@@ -439,94 +492,184 @@ class DeliberationEngine:
         project_id: str,
         *,
         card_ids: List[str],
+        next_pillar: Optional[PillarName] = None,
     ) -> DeliberationSession:
-        """锁定卡槽中选定的 1~4 张融合组合，汇总进各维度并直接进入 Step 2 方案评审。"""
+        """
+        锁定当前维度融合区选定的 1~4 张卡：
+        - 若还有下一优先维度（或用户显式指定了加选的 next_pillar），则自动将当前已锁定的所有维度作为上游上下文天然录入下一维度，发下一维度的首轮随机牌；
+        - 若全部维度均已锁定，则自动进入 Step 2 方案评审。
+        """
         with self._lock:
             session = self.get_session(project_id)
             if session.boundary is None:
                 raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
+            cur = self._active_pillar_state(session)
+            self._ensure_active_tray(session, cur)
+
             clean_ids = list(dict.fromkeys(card_ids))
             if not clean_ids:
-                raise DeliberationError("ERR_STEP1_EMPTY_SELECTION", "请先从卡槽勾选至少 1 张卡片。")
+                raise DeliberationError("ERR_STEP1_EMPTY_SELECTION", "请先在本维度融合区勾选至少 1 张卡片。")
+
+            upstream_list, _ = self._build_upstream_locked_pillars(session)
+
+            # 允许来自本维度融合区（跨 Roll）或当前手牌
+            pool_map: Dict[str, Any] = {c.card_id: c for c in cur.cards}
+            for c in cur.tray_cards:
+                pool_map[c.card_id] = c
+            chosen_cards = [pool_map[cid] for cid in clean_ids if cid in pool_map]
+            if len(chosen_cards) != len(clean_ids):
+                raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", "融合区中存在未找到的卡片 ID。")
 
             # 若尚未对当前组合跑融合检验，则先自动跑一次检验，INCOMPATIBLE 硬拦截
-            f_res = session.tray_fusion_check
+            f_res = cur.fusion_check
             if f_res is None or f_res.selected_card_ids != clean_ids:
                 f_res = run_step1_tray_fusion_check(
-                    session.drafted_cards,
+                    chosen_cards,
                     selected_card_ids=clean_ids,
                     registry=self.registry,
+                    pillar_label=cur.pillar,
+                    upstream_locked_pillars=upstream_list,
                 )
-                session.tray_fusion_check = f_res
+                cur.fusion_check = f_res
             if f_res.overall == "INCOMPATIBLE":
-                raise DeliberationError("ERR_STEP1_INCOMPATIBLE_BLOCKED", "当前组合存在冲突（INCOMPATIBLE），请调整卡槽勾选后再锁定。")
+                raise DeliberationError("ERR_STEP1_INCOMPATIBLE_BLOCKED", "当前组合存在冲突（INCOMPATIBLE），请调整融合区勾选后再锁定。")
 
             auto_cons = [p.adaptation_constraint for p in f_res.pair_results if p.adaptation_constraint]
             f_res.confirmed_constraints = list(auto_cons)
-            session.draft_constraints = list(auto_cons)
+            for con in auto_cons:
+                if con not in session.draft_constraints:
+                    session.draft_constraints.append(con)
 
-            card_map = {c.card_id: c for c in session.drafted_cards}
-            chosen_cards = [card_map[cid] for cid in clean_ids if cid in card_map]
-
-            # 将跨轮次、跨维度选定的卡牌同步写入 pillar_states，无缝衔接 Step 2~5 下游全链路
-            by_pillar: Dict[PillarName, List[Any]] = {}
+            existing_card_ids = {c.card_id for c in cur.cards}
             for c in chosen_cards:
-                by_pillar.setdefault(c.pillar, []).append(c)
+                if c.card_id not in existing_card_ids:
+                    cur.cards.append(c.model_copy(deep=True))
+                    existing_card_ids.add(c.card_id)
 
-            updated_states: List[PillarIdeationState] = []
-            ordered_pillars: List[PillarName] = list(dict.fromkeys([*session.boundary.lead_pillars, *by_pillar.keys()]))
-            existing_map = {ps.pillar: ps for ps in session.pillar_states}
-            for p in ordered_pillars:
-                picked_for_p = by_pillar.get(p, [])
-                if not picked_for_p:
-                    continue
-                ps = existing_map.get(p) or PillarIdeationState(pillar=p)
-                existing_card_ids = {c.card_id for c in ps.cards}
-                for c in picked_for_p:
-                    if c.card_id not in existing_card_ids:
-                        ps.cards.append(c)
-                        existing_card_ids.add(c.card_id)
-                ps.selected_main_id = picked_for_p[0].card_id
-                ps.selected_sub_ids = [c.card_id for c in picked_for_p[1:]]
-                ps.fusion_check = f_res
-                ps.locked = True
-                ps.locked_summary = " + ".join(f"「{c.title}({c.angle_name})」" for c in picked_for_p)
-                updated_states.append(ps)
+            cur.selected_main_id = chosen_cards[0].card_id
+            cur.selected_sub_ids = [c.card_id for c in chosen_cards[1:]]
+            cur.locked_cards = [c.model_copy(deep=True) for c in chosen_cards]
+            cur.locked = True
+            cur.locked_summary = " + ".join(f"「{c.title}({c.angle_name})」" for c in chosen_cards)
 
-            session.pillar_states = updated_states
-            session.active_pillar_index = max(0, len(updated_states) - 1)
-            session.step2 = draft_skeleton_and_run_roundtable(
-                session.boundary,
-                session.pillar_states,
-                self.registry,
-            )
-            session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
             self.store.append_event(
                 session,
-                "STEP1_TRAY_COMMITTED",
+                "STEP1_PILLAR_LOCKED",
                 payload={
-                    "selected_cards": [{"card_id": c.card_id, "pillar": c.pillar, "title": c.title} for c in chosen_cards],
+                    "pillar": cur.pillar,
+                    "locked_summary": cur.locked_summary,
+                    "selected_cards": [{"card_id": c.card_id, "title": c.title} for c in chosen_cards],
                     "constraints": auto_cons,
                 },
+            )
+
+            # 决定下一步：优先按 boundary.lead_pillars 顺序推进；若是最后一维且用户显式指定了加选 next_pillar，则顺延追加
+            next_idx = session.active_pillar_index + 1
+            resolved_next: Optional[PillarName] = None
+            if next_idx < len(session.boundary.lead_pillars):
+                resolved_next = session.boundary.lead_pillars[next_idx]
+            elif next_pillar is not None:
+                if next_pillar not in ALL_PILLARS:
+                    raise DeliberationError("ERR_STEP1_INVALID_PILLAR", f"不支持的维度: {next_pillar}")
+                already_locked = {ps.pillar for ps in session.pillar_states if ps.locked}
+                if next_pillar in already_locked:
+                    raise DeliberationError("ERR_STEP1_PILLAR_ALREADY_LOCKED", f"维度 {next_pillar} 已经完成锁定。")
+                session.boundary.lead_pillars.append(next_pillar)
+                resolved_next = next_pillar
+
+            if resolved_next is not None:
+                # 将包括刚锁定维度在内的全部前置维度天然录入下一维度！
+                all_upstream, all_upstream_sum = self._build_upstream_locked_pillars(
+                    session, up_to_index=next_idx
+                )
+                prev_recent_angles = [c.angle_id for c in cur.cards if c.angle_id != "REF-00"]
+                next_state = draw_and_screen_pillar_cards(
+                    session.boundary,
+                    resolved_next,
+                    regular_angles=self.regular_angles,
+                    wildcard_angles=self.wildcard_angles,
+                    registry=self.registry,
+                    reroll_count=0,
+                    pillar_offset=next_idx,
+                    upstream_pillar_summary=all_upstream_sum,
+                    upstream_locked_pillars=all_upstream,
+                    seen_angle_ids=[],
+                    avoid_angle_ids=prev_recent_angles,
+                    tray_cards=[],
+                )
+                if next_idx < len(session.pillar_states):
+                    session.pillar_states[next_idx] = next_state
+                    session.pillar_states = session.pillar_states[: next_idx + 1]
+                else:
+                    session.pillar_states.append(next_state)
+                session.active_pillar_index = next_idx
+                self._sync_session_mirror(session, next_state)
+                session.stage = DeliberationStage.STEP1_CARD_PICK
+                self.store.append_event(
+                    session,
+                    "STEP1_CARDS_DRAWN",
+                    payload={
+                        "pillar": resolved_next,
+                        "total_drawn": len(next_state.cards),
+                        "inherited_pillars": [u["pillar"] for u in all_upstream],
+                    },
+                )
+            else:
+                # 所有既定维度全部锁定 → 自动进入 Step 2 方案评审
+                session.pillar_states = [ps for ps in session.pillar_states if ps.locked]
+                session.active_pillar_index = max(0, len(session.pillar_states) - 1)
+                self._sync_session_mirror(session, cur)
+                session.step2 = draft_skeleton_and_run_roundtable(
+                    session.boundary,
+                    session.pillar_states,
+                    self.registry,
+                )
+                session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
+                self.store.append_event(
+                    session,
+                    "STEP1_TRAY_COMMITTED",
+                    payload={
+                        "locked_pillars": [
+                            {"pillar": ps.pillar, "summary": ps.locked_summary} for ps in session.pillar_states
+                        ],
+                        "constraints": session.draft_constraints,
+                    },
+                )
+
+            self.store.save_session(session)
+            return session
+
+    def step1_unlock_pillar(self, project_id: str, *, target_index: int = 0) -> DeliberationSession:
+        """顺序回溯阀：当后续维度觉得前置定调不合适时，回退解锁指定前置维度重选（下游维度随之上游失效清空）。"""
+        with self._lock:
+            session = self.get_session(project_id)
+            if session.active_pillar_index == 0 and target_index == 0:
+                raise DeliberationError("ERR_STEP1_ALREADY_PILLAR1", "当前已在第一主导维度。")
+            if target_index < 0 or target_index >= len(session.pillar_states):
+                raise DeliberationError("ERR_STEP1_INVALID_UNLOCK", f"无效的维度索引: {target_index}")
+            target = session.pillar_states[target_index]
+            target.locked = False
+            target.fusion_check = None
+            if not target.tray_cards and target.locked_cards:
+                target.tray_cards = [c.model_copy(deep=True) for c in target.locked_cards]
+            session.pillar_states = session.pillar_states[: target_index + 1]
+            # 若用户曾动态追加超过 2 个可选维度，回溯时清掉尚未到达的可选尾项
+            if session.boundary and len(session.boundary.lead_pillars) > max(2, target_index + 1):
+                session.boundary.lead_pillars = session.boundary.lead_pillars[: max(2, target_index + 1)]
+            session.active_pillar_index = target_index
+            self._sync_session_mirror(session, target)
+            session.stage = DeliberationStage.STEP1_CARD_PICK
+            self.store.append_event(
+                session,
+                "STEP1_PILLAR1_UNLOCKED" if target_index == 0 else "STEP1_PILLAR_UNLOCKED",
+                payload={"pillar": target.pillar, "target_index": target_index},
             )
             self.store.save_session(session)
             return session
 
     def step1_unlock_pillar1(self, project_id: str) -> DeliberationSession:
-        """多支柱回溯阀：在柱 2 配不上时，显式解锁柱 1 回退重选。"""
-        with self._lock:
-            session = self.get_session(project_id)
-            if session.active_pillar_index == 0:
-                raise DeliberationError("ERR_STEP1_ALREADY_PILLAR1", "当前已在第一主导支柱。")
-            p1 = session.pillar_states[0]
-            p1.locked = False
-            p1.fusion_check = None
-            session.pillar_states = [p1]
-            session.active_pillar_index = 0
-            session.stage = DeliberationStage.STEP1_CARD_PICK
-            self.store.append_event(session, "STEP1_PILLAR1_UNLOCKED", payload={"pillar": p1.pillar})
-            self.store.save_session(session)
-            return session
+        """兼容接口：解锁回退至第一主导维度。"""
+        return self.step1_unlock_pillar(project_id, target_index=0)
 
     def step1_check_fusion(
         self,
@@ -580,8 +723,11 @@ class DeliberationEngine:
                 cur.fusion_check.confirmed_constraints = list(confirmed_constraints or auto_cons)
 
             card_map = {c.card_id: c for c in cur.cards}
+            for c in cur.tray_cards:
+                card_map[c.card_id] = c
             picked = [card_map[cid] for cid in cur.fusion_check.selected_card_ids if cid in card_map]
             cur.locked = True
+            cur.locked_cards = [c.model_copy(deep=True) for c in picked]
             cur.locked_summary = " + ".join(f"「{c.title}({c.angle_name})」" for c in picked)
             self.store.append_event(
                 session,
@@ -592,6 +738,10 @@ class DeliberationEngine:
             next_idx = session.active_pillar_index + 1
             if next_idx < len(session.boundary.lead_pillars):
                 next_pillar = session.boundary.lead_pillars[next_idx]
+                all_upstream, all_upstream_sum = self._build_upstream_locked_pillars(
+                    session, up_to_index=next_idx
+                )
+                prev_recent_angles = [c.angle_id for c in cur.cards if c.angle_id != "REF-00"]
                 next_state = draw_and_screen_pillar_cards(
                     session.boundary,
                     next_pillar,
@@ -600,14 +750,15 @@ class DeliberationEngine:
                     registry=self.registry,
                     reroll_count=0,
                     pillar_offset=next_idx,
-                    upstream_pillar_summary=cur.locked_summary,
-                    seen_angle_ids=session.seen_angle_ids,
-                    tray_cards=session.drafted_cards,
+                    upstream_pillar_summary=all_upstream_sum,
+                    upstream_locked_pillars=all_upstream,
+                    seen_angle_ids=[],
+                    avoid_angle_ids=prev_recent_angles,
+                    tray_cards=[],
                 )
                 session.pillar_states.append(next_state)
                 session.active_pillar_index = next_idx
-                session.active_draw_pillar = next_pillar
-                self._record_seen_angles(session, next_state)
+                self._sync_session_mirror(session, next_state)
                 session.stage = DeliberationStage.STEP1_CARD_PICK
                 self.store.append_event(
                     session,
