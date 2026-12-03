@@ -115,6 +115,10 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             if self._handle_static(path):
                 return
 
+            if path == "/api/settings/workers":
+                self._send_json(200, engine.get_worker_settings())
+                return
+
             if path == "/api/projects":
                 self._send_json(
                     200,
@@ -198,6 +202,14 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json_body()
+
+            if path == "/api/settings/workers":
+                self._send_json(200, engine.update_worker_settings(body))
+                return
+
+            if path == "/api/settings/workers/test":
+                self._send_json(200, engine.test_worker_connection(body))
+                return
 
             if path == "/api/projects/load":
                 raw_dir = str(body.get("handoff_dir", "")).strip()

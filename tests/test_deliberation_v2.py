@@ -484,6 +484,36 @@ class TestDeliberationV2(unittest.TestCase):
         self.assertFalse(no_key_ping["ok"])
         self.assertIn("未配置 API 密钥", no_key_ping["error_message"])
 
+        # 7. 验证第一层推荐倾向字段 + 第二层编排器 Worker 热插拔注册表与持久化共享
+        for item in snap2["agents"]:
+            self.assertTrue(item["recommended_trait"])
+            self.assertGreaterEqual(len(item["recommended_models"]), 2)
+
+        orch_snap0 = eng.get_orchestrator_worker_settings()
+        self.assertEqual(len(orch_snap0["agents"]), 6)
+        for w in orch_snap0["agents"]:
+            self.assertTrue(w["recommended_trait"])
+            self.assertGreaterEqual(len(w["recommended_models"]), 2)
+
+        orch_snap1 = eng.update_orchestrator_worker_settings(
+            {
+                "force_mock": False,
+                "agents": [
+                    {"key": "ROLE_TECH_LEAD", "adapter": "cli", "runtime": "gemini-cli", "model": "gemini-2.5-pro"},
+                    {"key": "ROLE_ART_2D", "adapter": "api", "provider": "google", "model": "gemini-2.5-pro", "api_key": "sk-orch-secret"},
+                ],
+            }
+        )
+        self.assertFalse(orch_snap1["force_mock"])
+        tech_w = next(w for w in orch_snap1["agents"] if w["key"] == "ROLE_TECH_LEAD")
+        art_w = next(w for w in orch_snap1["agents"] if w["key"] == "ROLE_ART_2D")
+        self.assertEqual(tech_w["runtime"], "gemini-cli")
+        self.assertEqual(tech_w["model"], "gemini-2.5-pro")
+        self.assertTrue(art_w["has_api_key"])
+        self.assertNotIn("api_key", art_w)
+        self.assertTrue((self._tmp / ".orchestrator" / "_runtime_settings.json").exists())
+        self.assertTrue(eng.test_orchestrator_worker_connection({"adapter": "mock"})["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -51,7 +51,7 @@ from .verifier import (
     should_require_spot_check,
 )
 from .verifier.scenario_runner import load_scenarios_from_dir
-from .workers import ApiWorker, CliWorker, MockWorker, WorkerAdapter, WorkerResult
+from .workers import ApiWorker, CliWorker, MockWorker, WorkerAdapter, WorkerRegistry, WorkerResult
 from .workspace_manager import AttemptWorkspace, WorkspaceManager
 
 
@@ -85,6 +85,11 @@ class OrchestratorEngine:
         self.store = StateStore(state_root, self.guard)
         self.workspace_mgr = WorkspaceManager(ws_root, self.store)
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
+        self.worker_registry = WorkerRegistry(
+            self.config,
+            force_mock=force_mock,
+            settings_path=state_root / "_runtime_settings.json",
+        )
 
         self._lock = threading.RLock()
         self._bundles: Dict[str, HandoffBundle] = {}
@@ -142,7 +147,19 @@ class OrchestratorEngine:
         return evt
 
     def is_mock_mode(self) -> bool:
-        return bool(self.config.get("test_mode", {}).get("all_workers_mock", False))
+        return bool(self.worker_registry.force_mock)
+
+    def get_worker_settings(self) -> Dict[str, Any]:
+        return self.worker_registry.get_settings_snapshot()
+
+    def update_worker_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            snap = self.worker_registry.apply_settings(payload)
+            self.config.setdefault("test_mode", {})["all_workers_mock"] = self.worker_registry.force_mock
+            return snap
+
+    def test_worker_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.worker_registry.test_connection(payload)
 
     def list_projects(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
@@ -1261,25 +1278,7 @@ class OrchestratorEngine:
             return self.worker_overrides[task.task_id]
         if task.role in self.worker_overrides:
             return self.worker_overrides[task.role]
-
-        mode = task.override_worker_mode
-        if self.is_mock_mode() and mode not in ("api", "cli"):
-            return MockWorker(task.role)
-
-        wcfg = self.config.get("workers", {}).get(task.role, {})
-        resolved_mode = mode or wcfg.get("mode", "mock")
-        if resolved_mode == "api":
-            return ApiWorker(
-                task.role,
-                model=str(wcfg.get("model", "gpt-4o-mini")),
-                max_backoff_retries=int(self.config.get("budget", {}).get("api_backoff", {}).get("max_retries", 3)),
-                backoff_base_sec=float(self.config.get("budget", {}).get("api_backoff", {}).get("base_sec", 2.0)),
-            )
-        if resolved_mode == "cli":
-            rt = str(wcfg.get("runtime", "codex-cli"))
-            allow = self.config.get("safety", {}).get("env_allowlist", {}).get(rt, ["OPENAI_API_KEY"])
-            return CliWorker(task.role, runtime=rt, env_allowlist=list(allow))
-        return MockWorker(task.role)
+        return self.worker_registry.build_worker(task.role, override_mode=task.override_worker_mode)
 
     def _record_attempt_failure_locked(
         self,

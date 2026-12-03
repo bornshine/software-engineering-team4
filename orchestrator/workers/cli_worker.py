@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -11,22 +12,155 @@ from typing import Any, Dict, List, Optional
 from ..schemas import ArtifactManifest
 from .base import WorkerResult
 
+GENERIC_MODEL_PLACEHOLDERS = {
+    "",
+    "default",
+    "auto",
+    "strong-creative",
+    "strong-engineering",
+    "strong-spec-analyst",
+    "strong-writing",
+    "strong-visual-spec",
+    "strong-audio-spec",
+    "heterogeneous-reasoning",
+    "fast-reasoning",
+    "mock-v1",
+}
 
-def _build_restricted_env(allowlist: List[str]) -> Dict[str, str]:
-    """§7.5 白名单注入 CLI 运行环境变量，不透传宿主根目录 .env 等无关凭据。"""
-    base_keys = ["PATH", "SystemRoot", "COMSPEC", "TEMP", "TMP", "HOME", "USERPROFILE", "LANG"]
+RUNTIME_EXE_CANDIDATES: Dict[str, List[str]] = {
+    "gemini-cli": ["gemini.cmd", "gemini.exe", "gemini.bat", "gemini"],
+    "claude-cli": ["claude.cmd", "claude.exe", "claude.bat", "claude"],
+    "codex-cli": ["codex.exe", "codex.cmd", "codex.bat", "codex"],
+}
+
+RUNTIME_DEFAULT_ENV_KEYS: Dict[str, List[str]] = {
+    "gemini-cli": ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA", "GOOGLE_CLOUD_PROJECT"],
+    "claude-cli": ["ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"],
+    "codex-cli": ["OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY"],
+}
+
+
+def resolve_cli_executable(runtime: str) -> Optional[str]:
+    """跨平台解析本地 CLI 可执行文件（Windows 下优先 .exe/.cmd/.bat，避免误触无后缀脚本报错）。"""
+    candidates = RUNTIME_EXE_CANDIDATES.get(runtime)
+    if candidates is None:
+        candidates = [f"{runtime}.exe", f"{runtime}.cmd", f"{runtime}.bat", runtime] if os.name == "nt" else [runtime]
+    elif os.name != "nt":
+        base = runtime.replace("-cli", "")
+        candidates = [base, runtime]
+
+    for name in candidates:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def detect_local_runtimes() -> Dict[str, Any]:
+    """探测本机已安装的 CLI 与常见 API 密钥环境变量状态（绝不返回密钥明文）。"""
+    clis: List[Dict[str, Any]] = []
+    for rt in ("gemini-cli", "claude-cli", "codex-cli"):
+        exe = resolve_cli_executable(rt)
+        clis.append({"runtime": rt, "installed": bool(exe), "path": exe or ""})
+    env_keys = [
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENAI_BASE_URL",
+    ]
+    return {"clis": clis, "env_keys": {k: bool(os.environ.get(k, "").strip()) for k in env_keys}}
+
+
+def extract_json_object(raw_text: str) -> Dict[str, Any]:
+    """健壮提取 JSON 对象（兼容代码围栏与前后日志输出）。"""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("返回内容为空")
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {"result": parsed}
+    except Exception:
+        pass
+    if "```" in text:
+        parts = text.split("```")
+        for part in parts[1::2]:
+            cand = part.strip()
+            if cand.lower().startswith("json"):
+                cand = cand[4:].strip()
+            try:
+                parsed = json.loads(cand)
+                return parsed if isinstance(parsed, dict) else {"result": parsed}
+            except Exception:
+                continue
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch == "{":
+            try:
+                obj, _ = decoder.raw_decode(text[idx:])
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    raise ValueError(f"未在输出中解析到合法 JSON 对象：{text[:180]}")
+
+
+def _build_restricted_env(
+    runtime: str,
+    allowlist: List[str],
+    *,
+    inline_api_key: str = "",
+    api_key_env: str = "",
+) -> Dict[str, str]:
+    """§7.5 白名单注入 CLI 运行环境变量：保留本机登录态与代理变量，按白名单注入目标密钥。"""
+    base_keys = [
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "HOME",
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "LANG",
+        "LC_ALL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+    ]
+    extra = list(RUNTIME_DEFAULT_ENV_KEYS.get(runtime, []))
+    if api_key_env:
+        extra.append(api_key_env)
     env: Dict[str, str] = {}
-    for k in [*base_keys, *allowlist]:
+    for k in [*base_keys, *allowlist, *extra]:
         if k in os.environ:
             env[k] = os.environ[k]
+    if inline_api_key:
+        target = api_key_env or (extra[0] if extra else "OPENAI_API_KEY")
+        env[target] = inline_api_key
     return env
 
 
 class CliWorker:
     """
     §7.4 原厂 Agent CLI Worker（codex-cli / claude-cli / gemini-cli）：
-    - 在隔离尝试工作区 workdir 中以独立子进程启动；
-    - 强制白名单环境变量 + 超时整棵进程树终止。
+    - 支持每角色独立指定 runtime 与 model，支持 Windows .cmd/.exe 跨平台调用；
+    - 在隔离尝试工作区 workdir 中以独立子进程启动 + 超时强杀整棵进程树。
     """
 
     mode = "cli"
@@ -36,36 +170,175 @@ class CliWorker:
         role: str,
         *,
         runtime: str = "codex-cli",
+        model: str = "",
         env_allowlist: Optional[List[str]] = None,
+        api_key_env: str = "",
+        api_key: Optional[str] = None,
     ) -> None:
         self.role = role
         self.runtime = runtime
-        self.env_allowlist = env_allowlist or ["OPENAI_API_KEY"]
+        self.provider = runtime
+        self.model = model
+        self.env_allowlist = env_allowlist or list(RUNTIME_DEFAULT_ENV_KEYS.get(runtime, ["OPENAI_API_KEY"]))
+        self.api_key_env = api_key_env
+        self._inline_api_key = (api_key or "").strip()
 
-    def _resolve_command(self, prompt_file: Path) -> List[str]:
-        exe_map = {
-            "codex-cli": ["codex", "exec", "-"],
-            "claude-cli": ["claude", "-p"],
-            "gemini-cli": ["gemini", "-p"],
-        }
-        return exe_map.get(self.runtime, [self.runtime])
+    def _clean_model(self) -> str:
+        m = self.model.strip()
+        return "" if m in GENERIC_MODEL_PLACEHOLDERS else m
+
+    def _build_command(self, exe: str, *, read_only: bool = False, codex_out_file: Optional[Path] = None) -> List[str]:
+        use_model = self._clean_model()
+        if self.runtime == "gemini-cli":
+            return [exe, *(["-m", use_model] if use_model else []), "-p", "", "-o", "text"]
+        if self.runtime == "claude-cli":
+            return [
+                exe,
+                "-p",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
+                *(["--model", use_model] if use_model else []),
+            ]
+        if self.runtime == "codex-cli":
+            sandbox_mode = "read-only" if read_only else "workspace-write"
+            cmd = [exe, "exec", "--ephemeral", "-s", sandbox_mode]
+            if codex_out_file is not None:
+                cmd.extend(["-o", str(codex_out_file)])
+            if use_model:
+                cmd.extend(["-m", use_model])
+            cmd.append("-")
+            return cmd
+        return [exe]
+
+    def ping(self, *, timeout_sec: int = 35) -> Dict[str, Any]:
+        """实时连通性探活（只读无副作用）。"""
+        started = time.perf_counter()
+        exe = resolve_cli_executable(self.runtime)
+        if exe is None:
+            return {
+                "ok": False,
+                "mode": "cli",
+                "provider": self.runtime,
+                "model": self.model or "default",
+                "latency_sec": round(time.perf_counter() - started, 4),
+                "reply": "",
+                "error_message": f"本机未检测到 CLI '{self.runtime}'，请安装或切回其他可用 CLI / API / Mock。",
+            }
+
+        codex_out: Optional[Path] = None
+        if self.runtime == "codex-cli":
+            fd, tmp_name = tempfile.mkstemp(prefix="orch_codex_ping_", suffix=".txt")
+            os.close(fd)
+            codex_out = Path(tmp_name)
+
+        cmd = self._build_command(exe, read_only=True, codex_out_file=codex_out)
+        env = _build_restricted_env(
+            self.runtime,
+            self.env_allowlist,
+            inline_api_key=self._inline_api_key,
+            api_key_env=self.api_key_env,
+        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            try:
+                stdout, stderr = proc.communicate(
+                    input='你是连接测试助手。严格只输出 JSON：{"ping":"ok"}，不要输出其他字符。\n',
+                    timeout=timeout_sec,
+                )
+            except subprocess.TimeoutExpired:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
+                else:
+                    proc.kill()
+                proc.communicate()
+                return {
+                    "ok": False,
+                    "mode": "cli",
+                    "provider": self.runtime,
+                    "model": self.model or "default",
+                    "latency_sec": round(time.perf_counter() - started, 4),
+                    "reply": "",
+                    "error_message": f"{self.runtime} 连接超时 ({timeout_sec}s)",
+                }
+
+            out_text = stdout
+            if codex_out is not None and codex_out.exists():
+                ft = codex_out.read_text(encoding="utf-8", errors="replace").strip()
+                if ft:
+                    out_text = ft
+
+            if proc.returncode != 0:
+                lines = [ln.strip() for ln in (stderr or stdout or "").splitlines() if ln.strip()]
+                brief = " | ".join(lines[:3])[:260] if lines else f"exit={proc.returncode}"
+                return {
+                    "ok": False,
+                    "mode": "cli",
+                    "provider": self.runtime,
+                    "model": self.model or "default",
+                    "latency_sec": round(time.perf_counter() - started, 4),
+                    "reply": "",
+                    "error_message": f"{self.runtime} 执行失败：{brief}",
+                }
+
+            parsed = extract_json_object(out_text)
+            return {
+                "ok": True,
+                "mode": "cli",
+                "provider": self.runtime,
+                "model": self.model or "default",
+                "latency_sec": round(time.perf_counter() - started, 4),
+                "reply": json.dumps(parsed, ensure_ascii=False)[:120],
+                "error_message": "",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "mode": "cli",
+                "provider": self.runtime,
+                "model": self.model or "default",
+                "latency_sec": round(time.perf_counter() - started, 4),
+                "reply": "",
+                "error_message": f"{self.runtime} 测试异常：{exc}",
+            }
+        finally:
+            if codex_out is not None:
+                try:
+                    codex_out.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
     def run(self, ctx: Dict[str, Any], workdir: Path, timeout_sec: int) -> WorkerResult:
         started = time.perf_counter()
         prompt_path = workdir / ".task_prompt.json"
         prompt_path.write_text(json.dumps(ctx, ensure_ascii=False, indent=2), encoding="utf-8")
 
-        cmd = self._resolve_command(prompt_path)
-        if shutil.which(cmd[0]) is None:
+        exe = resolve_cli_executable(self.runtime)
+        if exe is None:
             if prompt_path.exists():
                 prompt_path.unlink()
             return WorkerResult(
                 ok=False,
-                error_message=f"未安装原厂 CLI '{cmd[0]}'（{self.runtime}），请安装或切换 --mock / api 模式。",
+                error_message=f"未安装原厂 CLI '{self.runtime}'，请在「模型配置」切换可用 CLI / API / Mock。",
                 runtime_sec=round(time.perf_counter() - started, 4),
             )
 
-        env = _build_restricted_env(self.env_allowlist)
+        cmd = self._build_command(exe, read_only=False)
+        env = _build_restricted_env(
+            self.runtime,
+            self.env_allowlist,
+            inline_api_key=self._inline_api_key,
+            api_key_env=self.api_key_env,
+        )
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -104,7 +377,7 @@ class CliWorker:
             if proc.returncode != 0:
                 return WorkerResult(
                     ok=False,
-                    error_message=f"CLI 执行失败 (exit={proc.returncode}): {stderr[:400]}",
+                    error_message=f"CLI 执行失败 (exit={proc.returncode}): {(stderr or stdout)[:400]}",
                     api_calls=1,
                     cost=0.1,
                     runtime_sec=round(time.perf_counter() - started, 4),
@@ -116,7 +389,7 @@ class CliWorker:
                     task_id=ctx["task_id"],
                     attempt=int(ctx.get("attempt", 1)),
                     files=[],
-                    summary=f"CLI ({self.runtime}) 完成任务: {stdout.strip()[:200]}",
+                    summary=f"CLI ({self.runtime}/{self.model or 'default'}) 完成任务: {stdout.strip()[:200]}",
                     api_calls=1,
                     cost=0.1,
                 ),

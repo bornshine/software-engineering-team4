@@ -583,6 +583,110 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
 .tray-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 
 /* 设置弹窗（Agent 热插拔模型配置） */
+/* ---------------- 独立全屏「模型配置中心」页面（讨论层 + 编排层双层热插拔） ---------------- */
+.stage.stage-top { justify-content: flex-start; padding-top: 8px; }
+.models-page {
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: 36px;
+}
+.layer-tabs {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  gap: 3px;
+}
+.layer-tabs button {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  padding: 6px 15px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: all 0.16s ease;
+}
+.layer-tabs button:hover { color: var(--text); }
+.layer-tabs button.active { background: var(--gold-soft); color: var(--gold); font-weight: 500; }
+
+.models-control-card {
+  padding: 16px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.models-control-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.model-group-block { display: flex; flex-direction: column; gap: 9px; }
+.model-role-card {
+  padding: 13px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.model-role-main {
+  display: grid;
+  grid-template-columns: 205px 86px 124px 1fr 56px 30px;
+  gap: 9px;
+  align-items: center;
+}
+.model-role-main .input, .model-role-main .select-box { padding: 7px 10px; font-size: 12.5px; border-radius: 8px; }
+
+.model-rec-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 7px;
+  border-top: 1px solid rgba(255, 255, 255, 0.045);
+  font-size: 12px;
+}
+.model-rec-trait { color: var(--text-muted); line-height: 1.5; }
+.model-rec-pills { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rec-pill {
+  background: rgba(212, 180, 117, 0.07);
+  border: 1px solid rgba(212, 180, 117, 0.25);
+  color: #dcc28d;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.rec-pill:hover { background: var(--gold-soft); border-color: var(--gold); color: var(--gold); }
+.rec-pill:disabled { opacity: 0.4; cursor: default; }
+
+.models-sticky-bar {
+  position: sticky;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 18px;
+  border-radius: 13px;
+  background: rgba(20, 22, 26, 0.96);
+  border: 1px solid var(--gold-border-soft);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56);
+  z-index: 15;
+  flex-wrap: wrap;
+}
+
 .modal.wide { width: 880px; max-height: 88vh; }
 .mode-switch {
   display: inline-flex;

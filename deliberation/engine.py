@@ -103,6 +103,35 @@ class DeliberationEngine:
         self.regular_angles, self.wildcard_angles = load_angle_deck(deck_path)
         self._lock = threading.RLock()
         self._pending_delta_reasons: Dict[str, Dict[str, str]] = {}
+        self._orch_registry = self._init_orchestrator_worker_registry(force_mock=force_mock)
+
+    def _init_orchestrator_worker_registry(self, *, force_mock: bool = False) -> Any:
+        """可选挂载第二层编排器 Worker 热插拔注册表，实现独立「模型配置」专页双层统一管理。"""
+        try:
+            import yaml as _yaml
+            from orchestrator.workers.registry import WorkerRegistry
+
+            orch_cfg_path = self.base_dir / "orchestrator_runtime.yaml"
+            orch_cfg = (
+                _yaml.safe_load(orch_cfg_path.read_text(encoding="utf-8")) or {}
+                if orch_cfg_path.exists()
+                else {}
+            )
+            if "orchestrator_state_root" in self.config:
+                orch_state_root = self._resolve_path(str(self.config["orchestrator_state_root"]))
+            else:
+                delib_root = self._resolve_path(self.config.get("state_root", ".deliberation/")).resolve()
+                if delib_root.is_relative_to(self.base_dir):
+                    orch_state_root = self._resolve_path(orch_cfg.get("state_root", ".orchestrator/"))
+                else:
+                    orch_state_root = delib_root.parent / ".orchestrator"
+            return WorkerRegistry(
+                orch_cfg,
+                force_mock=force_mock,
+                settings_path=orch_state_root / "_runtime_settings.json",
+            )
+        except Exception:
+            return None
 
     def _resolve_path(self, raw: str) -> Path:
         p = Path(raw)
@@ -120,6 +149,22 @@ class DeliberationEngine:
 
     def test_agent_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return self.registry.test_connection(payload)
+
+    def get_orchestrator_worker_settings(self) -> Dict[str, Any]:
+        if self._orch_registry is None:
+            raise DeliberationError("ERR_ORCHESTRATOR_UNAVAILABLE", "未检测到第二层编排器模块。")
+        return self._orch_registry.get_settings_snapshot()
+
+    def update_orchestrator_worker_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self._orch_registry is None:
+            raise DeliberationError("ERR_ORCHESTRATOR_UNAVAILABLE", "未检测到第二层编排器模块。")
+        with self._lock:
+            return self._orch_registry.apply_settings(payload)
+
+    def test_orchestrator_worker_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self._orch_registry is None:
+            raise DeliberationError("ERR_ORCHESTRATOR_UNAVAILABLE", "未检测到第二层编排器模块。")
+        return self._orch_registry.test_connection(payload)
 
     def get_meta(self) -> Dict[str, Any]:
         return {

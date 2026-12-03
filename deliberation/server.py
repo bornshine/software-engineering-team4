@@ -135,6 +135,9 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/settings/agents":
                 self._send_json(200, engine.get_agent_settings())
                 return
+            if path == "/api/settings/orchestrator-workers":
+                self._send_json(200, engine.get_orchestrator_worker_settings())
+                return
             if path == "/api/projects":
                 self._send_json(200, {"projects": engine.list_projects()})
                 return
@@ -181,6 +184,14 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/settings/agents/test":
                 result = engine.test_agent_connection(body)
                 self._send_json(200, result)
+                return
+
+            if path == "/api/settings/orchestrator-workers":
+                self._send_json(200, engine.update_orchestrator_worker_settings(body))
+                return
+
+            if path == "/api/settings/orchestrator-workers/test":
+                self._send_json(200, engine.test_orchestrator_worker_connection(body))
                 return
 
             if path == "/api/projects":
