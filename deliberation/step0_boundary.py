@@ -21,7 +21,10 @@ SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 def sanitize_project_id(raw: str) -> str:
     slug = re.sub(r"[^a-z0-9_-]+", "-", raw.strip().lower()).strip("-_")
     if len(slug) < 2:
-        slug = f"proj-{abs(hash(raw)) % 100000:05d}"
+        import hashlib
+
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:6]
+        slug = f"proj-{digest}"
     return slug[:48]
 
 
@@ -55,7 +58,15 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
     - 路径 A（form）：5 行极简表单 $0 确定性直通；
     - 路径 B（natural_language）：仅调 1 次轻量解析，强制 source_quote 原文逐字子串校验。
     """
-    project_id = form.project_id if SLUG_RE.match(form.project_id) else sanitize_project_id(form.project_id)
+    raw_id = form.project_id.strip()
+    raw_name = form.project_name.strip()
+    if raw_id:
+        project_id = raw_id if SLUG_RE.match(raw_id) else sanitize_project_id(raw_id)
+    elif raw_name:
+        project_id = sanitize_project_id(raw_name)
+    else:
+        project_id = sanitize_project_id(form.seed_idea or form.raw_paragraph or "indie-game")
+    project_name = raw_name or project_id
     lead_pillars: List[PillarName] = []
     for p in form.lead_pillars:
         if p not in lead_pillars:
@@ -122,6 +133,7 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
 
     return Step0Boundary(
         project_id=project_id,
+        project_name=project_name,
         input_mode=form.input_mode,
         seed_idea=seed,
         negatives=negatives,

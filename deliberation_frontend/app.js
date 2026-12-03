@@ -225,18 +225,24 @@
 
   /* ---------------- 顶部渲染 ---------------- */
   function renderTopbar() {
+    const switcher = $("project-switcher");
     const sel = $("project-select");
+    const metaSub = $("meta-sub");
+    const btnNew = $("btn-new-project");
+    const btnArchive = $("btn-archive");
+
+    const hasProjects = state.projects.length > 0;
+    switcher.classList.toggle("hidden", !hasProjects);
+    metaSub.classList.toggle("hidden", !hasProjects || !state.session);
+    btnNew.classList.toggle("hidden", !hasProjects);
+    btnArchive.classList.toggle("hidden", !state.session);
+
     sel.innerHTML = "";
-    if (!state.projects.length) {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "新开一局";
-      sel.appendChild(opt);
-    } else {
+    if (hasProjects) {
       for (const p of state.projects) {
         const opt = document.createElement("option");
         opt.value = p.project_id;
-        opt.textContent = p.project_id === "xiyou-nverguo" ? "西游 · 女儿国" : p.project_id;
+        opt.textContent = p.project_name || p.project_id;
         if (p.project_id === state.currentProjectId) opt.selected = true;
         sel.appendChild(opt);
       }
@@ -245,12 +251,12 @@
     const s = state.session;
     if (s && s.boundary) {
       const ps = activePillarState();
-      $("meta-sub").textContent =
+      metaSub.textContent =
         state.viewStep === "step1" && ps
           ? `支柱 ${s.active_pillar_index + 1}/${s.boundary.lead_pillars.length} · ${PILLAR_SUIT[ps.pillar] || ""} ${PILLAR_ZH[ps.pillar] || ps.pillar}`
           : s.spec_version;
     } else {
-      $("meta-sub").textContent = state.meta ? (state.meta.mode === "mock" ? "离线仿真" : "实时底座") : "";
+      metaSub.textContent = "";
     }
 
     const nav = $("step-nav");
@@ -304,13 +310,17 @@
               <button class="seg-btn active" id="s0-mode-form">5 行契约</button>
               <button class="seg-btn" id="s0-mode-nl">自然语言灵感</button>
             </div>
-            <button class="quiet-btn" id="s0-fill-demo">填入「西游·女儿国」</button>
+            <button class="quiet-btn" id="s0-fill-demo">填入演示样例</button>
           </div>
 
           <div class="field-grid">
             <div class="field">
-              <label>项目代号</label>
-              <input id="s0-pid" class="input" placeholder="如：xiyou-nverguo" value="my-indie-game" />
+              <label>项目名称（支持中文，显示在左上角）</label>
+              <input id="s0-name" class="input" placeholder="如：雨夜记忆当铺" />
+            </div>
+            <div class="field">
+              <label>项目代号 ID（英文，留空自动生成）</label>
+              <input id="s0-pid" class="input" placeholder="如：rainy-pawnshop" />
             </div>
             <div class="field">
               <label>中小体量档位</label>
@@ -318,6 +328,13 @@
                 <option value="indie_stylized_2d">indie_stylized_2d · 风格化 2D</option>
                 <option value="micro_2d">micro_2d · 极简微体量 2D</option>
                 <option value="indie_light_25d">indie_light_25d · 轻 2.5D</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>抽卡模式</label>
+              <select id="s0-ideation" class="select-box">
+                <option value="diverge">diverge · 纯角度自由发散（5+1 牌）</option>
+                <option value="refine">refine · 灵感成熟快通道（1原意+2换角）</option>
               </select>
             </div>
 
@@ -336,17 +353,9 @@
               <input id="s0-neg" class="input" value="禁写实3D重资产，禁纯播片无交互" />
             </div>
 
-            <div class="field">
+            <div class="field full">
               <label>主导支柱牌序（先选为大，最多 2 个）</label>
               <div class="pillar-picker" id="s0-pillars"></div>
-            </div>
-
-            <div class="field">
-              <label>抽卡模式</label>
-              <select id="s0-ideation" class="select-box">
-                <option value="diverge">diverge · 纯角度自由发散（5+1 牌）</option>
-                <option value="refine">refine · 灵感成熟快通道（1原意+2换角）</option>
-              </select>
             </div>
           </div>
         </div>
@@ -400,7 +409,8 @@
     };
     $("s0-fill-demo").onclick = () => {
       playTone("pick");
-      $("s0-pid").value = "xiyou-nverguo-demo";
+      $("s0-name").value = "西游 · 女儿国";
+      $("s0-pid").value = "xiyou-nverguo";
       $("s0-scope").value = "indie_stylized_2d";
       $("s0-seed").value = "西游记·女儿国：误饮子母河水的七日朝堂问心局，在冷静国主与保守太师间借礼法破局";
       $("s0-nl").value = "想做一个水墨工笔2D的西游女儿国故事。玩家误饮子母河水后需要在七日朝堂盘问里隐瞒异变并查清落胎泉真相。不要低俗猎奇笑料，不要纯点下一步播片。";
@@ -416,7 +426,8 @@
       try {
         const negs = $("s0-neg").value.split(/[，,\n]+/).map((x) => x.trim()).filter(Boolean);
         const data = await api("POST", "/api/projects", {
-          project_id: $("s0-pid").value.trim() || "indie-game",
+          project_name: $("s0-name").value.trim(),
+          project_id: $("s0-pid").value.trim(),
           input_mode: inputMode,
           seed_idea: $("s0-seed").value.trim() || $("s0-nl").value.trim(),
           raw_paragraph: $("s0-nl").value.trim(),

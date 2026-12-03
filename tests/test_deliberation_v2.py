@@ -105,10 +105,10 @@ class TestDeliberationV2(unittest.TestCase):
             )
         self.assertEqual(ctx2.exception.code, "ERR_STEP0_SELF_CONTRADICTION")
 
-        # 3. 路径 B 自然语言提取强制 source_quote 原文子串
+        # 3. 路径 B 自然语言提取强制 source_quote 原文子串，且支持纯中文项目名自动推算 ID
         sess = eng.create_project(
             Step0FormInput(
-                project_id="nl-shop",
+                project_name="雨夜复古当铺",
                 input_mode="natural_language",
                 seed_idea="",
                 raw_paragraph="雨夜复古当铺，玩家典当记忆换线索。不要写实3D。每典当一次都会失去关键人名。",
@@ -116,6 +116,9 @@ class TestDeliberationV2(unittest.TestCase):
             )
         )
         assert sess.boundary is not None
+        self.assertEqual(sess.project_name, "雨夜复古当铺")
+        self.assertTrue(sess.project_id.startswith("proj-"))
+        self.assertEqual(eng.list_projects()[0]["project_name"], "雨夜复古当铺")
         self.assertTrue(len(sess.boundary.explicit_anchors) >= 1)
         for a in sess.boundary.explicit_anchors:
             self.assertIn(a.source_quote, "雨夜复古当铺，玩家典当记忆换线索。不要写实3D。每典当一次都会失去关键人名。")

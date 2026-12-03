@@ -128,6 +128,7 @@ class DeliberationEngine:
                 out.append(
                     {
                         "project_id": sess.project_id,
+                        "project_name": sess.project_name or (sess.boundary.project_name if sess.boundary else "") or sess.project_id,
                         "spec_version": sess.spec_version,
                         "stage": sess.stage.value,
                         "seed_idea": sess.boundary.seed_idea if sess.boundary else "",
@@ -152,6 +153,7 @@ class DeliberationEngine:
             now = utc_now_iso()
             session = DeliberationSession(
                 project_id=boundary.project_id,
+                project_name=boundary.project_name or boundary.project_id,
                 spec_version="v1.0.0",
                 stage=DeliberationStage.STEP0_BOUNDARY,
                 created_at=now,

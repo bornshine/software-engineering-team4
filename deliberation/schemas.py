@@ -66,7 +66,8 @@ class Step0FormInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    project_id: str
+    project_id: str = ""
+    project_name: str = ""
     input_mode: Literal["form", "natural_language"] = "form"
     seed_idea: str
     negatives: List[str] = Field(default_factory=list)
@@ -82,6 +83,7 @@ class Step0Boundary(BaseModel):
 
     schema_version: str = "step0_boundary/v2.1"
     project_id: str
+    project_name: str = ""
     input_mode: Literal["form", "natural_language"] = "form"
     seed_idea: str
     negatives: List[str] = Field(default_factory=list)
@@ -578,6 +580,7 @@ class DeliberationSession(BaseModel):
 
     schema_version: str = "deliberation_session/v2.1"
     project_id: str
+    project_name: str = ""
     spec_version: str = "v1.0.0"
     parent_version: Optional[str] = None
     active_change_request_id: Optional[str] = None

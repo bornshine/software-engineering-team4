@@ -14,20 +14,23 @@
       <span class="tc bl"></span><span class="tc br"></span>
     </div>
 
-    <!-- 极简无框顶栏 -->
+    <!-- 极简无框顶栏（无项目时不显示左上角项目切换器） -->
     <header class="topbar">
       <div class="top-left">
-        <span class="brand-suit" aria-hidden="true">✦</span>
-        <select id="project-select" class="quiet-select" title="切换项目"></select>
-        <span id="meta-sub" class="meta-sub">v1.0.0</span>
-        <button id="btn-new-project" class="quiet-btn">+ 开新局</button>
+        <div id="project-switcher" class="project-switcher hidden" title="切换项目">
+          <span class="brand-suit" aria-hidden="true">✦</span>
+          <select id="project-select" class="quiet-select" aria-label="切换项目"></select>
+          <span class="select-caret" aria-hidden="true">▾</span>
+        </div>
+        <span id="meta-sub" class="meta-sub hidden"></span>
+        <button id="btn-new-project" class="quiet-btn hidden">+ 开新局</button>
       </div>
 
       <nav class="step-nav" id="step-nav" aria-label="六步流程"></nav>
 
       <div class="top-right">
         <button id="btn-sound" class="quiet-btn" title="切换轻拟音反馈">拟音 开</button>
-        <button id="btn-archive" class="quiet-btn">牌盒档案</button>
+        <button id="btn-archive" class="quiet-btn hidden">牌盒档案</button>
       </div>
     </header>
 
