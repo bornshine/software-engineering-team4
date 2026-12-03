@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import copy
+import json
+import os
+import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Protocol
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional, Protocol
 
 
 @dataclass
@@ -37,15 +42,118 @@ class RuntimeAdapter(Protocol):
         ...
 
 
-class AdapterRegistry:
-    """按角色解析与缓存 RuntimeAdapter，支持 --mock 全局一键离线仿真。"""
+AGENT_CATALOG: List[Dict[str, str]] = [
+    {"key": "card_pool:0", "group": "创意发牌", "label": "创意发牌手 A"},
+    {"key": "card_pool:1", "group": "创意发牌", "label": "创意发牌手 B"},
+    {"key": "card_pool:2", "group": "创意发牌", "label": "创意发牌手 C"},
+    {"key": "feasibility_and_fusion_judge", "group": "创意发牌", "label": "可行性与融合判官"},
+    {"key": "lead_designer", "group": "策划与评审", "label": "主策划（解析/起草/合稿）"},
+    {"key": "reviewer:commercial_player", "group": "策划与评审", "label": "评审 · 玩家视角"},
+    {"key": "reviewer:narrative", "group": "策划与评审", "label": "评审 · 叙事策划"},
+    {"key": "reviewer:tech", "group": "策划与评审", "label": "评审 · 程序评估"},
+    {"key": "reviewer:art", "group": "策划与评审", "label": "评审 · 美术评估"},
+    {"key": "conflict_triage", "group": "策划与评审", "label": "分歧归类助手"},
+    {"key": "specialist:system", "group": "设计展开与体检", "label": "详细设计 · 程序系统"},
+    {"key": "specialist:narrative", "group": "设计展开与体检", "label": "详细设计 · 叙事文案"},
+    {"key": "specialist:art", "group": "设计展开与体检", "label": "详细设计 · 美术视觉"},
+    {"key": "specialist:audio", "group": "设计展开与体检", "label": "详细设计 · 音频声景"},
+    {"key": "post_write_auditor", "group": "设计展开与体检", "label": "质量体检评估员"},
+]
 
-    def __init__(self, config: Dict[str, Any], *, force_mock: bool = False) -> None:
-        self.config = config
+
+class AdapterRegistry:
+    """
+    按角色解析、缓存并支持「零重启实时热插拔」的 RuntimeAdapter 注册表：
+    - 可随时在界面「设置」中切换全局 Mock/实时模式，或为每个 Agent 单独指定 adapter/provider/model/api_base/api_key；
+    - 持久化到本地 .deliberation/_runtime_settings.json（已 gitignore，不污染仓库）。
+    """
+
+    def __init__(
+        self,
+        config: Dict[str, Any],
+        *,
+        force_mock: bool = False,
+        settings_path: Optional[Path] = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.config = copy.deepcopy(config)
+        self.settings_path = settings_path
         self.force_mock = force_mock or bool(config.get("test_mode", {}).get("all_adapters_mock", False))
+        self._specs: Dict[str, Dict[str, Any]] = {}
         self._adapters: Dict[str, RuntimeAdapter] = {}
         self._card_pool: List[RuntimeAdapter] = []
-        self._build_all()
+        self._init_default_specs()
+        self._load_persisted_settings()
+        self._rebuild_all()
+
+    def _normalize_spec(self, spec: Dict[str, Any]) -> Dict[str, Any]:
+        adapter = str(spec.get("adapter", "mock")).lower()
+        if adapter not in ("mock", "api", "cli"):
+            adapter = "mock"
+        provider = str(spec.get("provider", spec.get("runtime", "openai" if adapter == "api" else "mock"))).strip()
+        runtime = str(spec.get("runtime", provider if adapter == "cli" else "codex-cli")).strip()
+        model = str(spec.get("model", "mock-v2.1")).strip() or "mock-v2.1"
+        api_base = str(spec.get("api_base") or "").strip()
+        api_key_env = str(spec.get("api_key_env", "OPENAI_API_KEY")).strip() or "OPENAI_API_KEY"
+        api_key = str(spec.get("api_key") or "").strip()
+        return {
+            "adapter": adapter,
+            "provider": provider or ("codex-cli" if adapter == "cli" else "openai"),
+            "runtime": runtime or "codex-cli",
+            "model": model,
+            "api_base": api_base,
+            "api_key_env": api_key_env,
+            "api_key": api_key,
+        }
+
+    def _init_default_specs(self) -> None:
+        ra = self.config.get("runtime_adapters", {})
+        self._specs["lead_designer"] = self._normalize_spec(ra.get("lead_designer", {}))
+        self._specs["feasibility_and_fusion_judge"] = self._normalize_spec(ra.get("feasibility_and_fusion_judge", {}))
+        self._specs["conflict_triage"] = self._normalize_spec(ra.get("conflict_triage", {}))
+        self._specs["post_write_auditor"] = self._normalize_spec(ra.get("post_write_auditor", {}))
+
+        for role in ("commercial_player", "narrative", "tech", "art"):
+            self._specs[f"reviewer:{role}"] = self._normalize_spec(ra.get("roundtable_reviewers", {}).get(role, {}))
+        for disc in ("system", "narrative", "art", "audio"):
+            self._specs[f"specialist:{disc}"] = self._normalize_spec(ra.get("tree_fill_specialists", {}).get(disc, {}))
+
+        pool_specs = ra.get("card_draw_pool") or [
+            {"adapter": "api", "provider": "anthropic", "model": "claude-sonnet-4-20250514", "api_key_env": "ANTHROPIC_API_KEY"},
+            {"adapter": "api", "provider": "openai", "model": "gpt-4.1", "api_key_env": "OPENAI_API_KEY"},
+            {"adapter": "api", "provider": "google", "model": "gemini-2.5-pro", "api_key_env": "GEMINI_API_KEY"},
+        ]
+        for idx in range(3):
+            raw_item = pool_specs[idx] if idx < len(pool_specs) else pool_specs[-1]
+            self._specs[f"card_pool:{idx}"] = self._normalize_spec(raw_item)
+
+    def _load_persisted_settings(self) -> None:
+        if self.settings_path is None or not self.settings_path.exists():
+            return
+        try:
+            saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                return
+            if "force_mock" in saved:
+                self.force_mock = bool(saved["force_mock"])
+            agents = saved.get("agents", {})
+            if isinstance(agents, dict):
+                for key, override in agents.items():
+                    if key in self._specs and isinstance(override, dict):
+                        merged = dict(self._specs[key])
+                        merged.update(override)
+                        self._specs[key] = self._normalize_spec(merged)
+        except Exception:
+            pass
+
+    def _persist_settings(self) -> None:
+        if self.settings_path is None:
+            return
+        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"force_mock": self.force_mock, "agents": self._specs}
+        tmp = self.settings_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.settings_path)
 
     def _make_adapter(self, role: str, spec: Dict[str, Any]) -> RuntimeAdapter:
         from .api_adapter import ApiRuntimeAdapter
@@ -59,7 +167,7 @@ class AdapterRegistry:
             return MockRuntimeAdapter(role=role, provider=provider, model=model)
         if mode == "cli":
             allowlist_map = self.config.get("safety", {}).get("env_allowlist", {})
-            runtime = str(spec.get("runtime", "codex-cli"))
+            runtime = str(spec.get("runtime", provider or "codex-cli"))
             return CliRuntimeAdapter(
                 role=role,
                 runtime=runtime,
@@ -71,55 +179,137 @@ class AdapterRegistry:
             role=role,
             provider=provider,
             model=model,
-            api_base=spec.get("api_base"),
+            api_base=spec.get("api_base") or None,
             api_key_env=str(spec.get("api_key_env", "OPENAI_API_KEY")),
+            api_key=spec.get("api_key") or None,
             max_retries=int(backoff.get("max_retries", 3)),
             backoff_base_sec=float(backoff.get("base_sec", 2.0)),
         )
 
-    def _build_all(self) -> None:
-        ra = self.config.get("runtime_adapters", {})
-        self._adapters["lead_designer"] = self._make_adapter("lead_designer", ra.get("lead_designer", {}))
-        self._adapters["feasibility_and_fusion_judge"] = self._make_adapter(
-            "feasibility_and_fusion_judge", ra.get("feasibility_and_fusion_judge", {})
-        )
-        self._adapters["conflict_triage"] = self._make_adapter("conflict_triage", ra.get("conflict_triage", {}))
-        self._adapters["post_write_auditor"] = self._make_adapter(
-            "post_write_auditor", ra.get("post_write_auditor", {})
-        )
-
-        for role, spec in ra.get("roundtable_reviewers", {}).items():
-            self._adapters[f"reviewer:{role}"] = self._make_adapter(f"reviewer:{role}", spec)
-        for disc, spec in ra.get("tree_fill_specialists", {}).items():
-            self._adapters[f"specialist:{disc}"] = self._make_adapter(f"specialist:{disc}", spec)
-
-        pool_specs = ra.get("card_draw_pool") or [
-            {"adapter": "mock", "provider": "anthropic", "model": "creative-a"},
-            {"adapter": "mock", "provider": "openai", "model": "creative-b"},
-            {"adapter": "mock", "provider": "google", "model": "creative-c"},
-        ]
-        self._card_pool = [
-            self._make_adapter(f"card_gen:{idx}", spec) for idx, spec in enumerate(pool_specs, start=1)
-        ]
+    def _rebuild_all(self) -> None:
+        new_adapters: Dict[str, RuntimeAdapter] = {}
+        for key, spec in self._specs.items():
+            if not key.startswith("card_pool:"):
+                new_adapters[key] = self._make_adapter(key, spec)
+        new_pool: List[RuntimeAdapter] = []
+        for idx in range(3):
+            spec = self._specs[f"card_pool:{idx}"]
+            new_pool.append(self._make_adapter(f"card_gen:{idx + 1}", spec))
+        self._adapters = new_adapters
+        self._card_pool = new_pool
 
     def get(self, key: str) -> RuntimeAdapter:
-        if key not in self._adapters:
-            from .mock_adapter import MockRuntimeAdapter
+        with self._lock:
+            if key not in self._adapters:
+                from .mock_adapter import MockRuntimeAdapter
 
-            return MockRuntimeAdapter(role=key, provider="mock", model="mock-fallback")
-        return self._adapters[key]
+                return MockRuntimeAdapter(role=key, provider="mock", model="mock-fallback")
+            return self._adapters[key]
 
     def card_pool(self) -> List[RuntimeAdapter]:
-        return list(self._card_pool)
+        with self._lock:
+            return list(self._card_pool)
+
+    def get_settings_snapshot(self) -> Dict[str, Any]:
+        """返回供前端「设置」面板展示与编辑的安全快照（严禁明文回传已存 API Key）。"""
+        with self._lock:
+            items: List[Dict[str, Any]] = []
+            for entry in AGENT_CATALOG:
+                key = entry["key"]
+                spec = self._specs.get(key, self._normalize_spec({}))
+                env_name = spec["api_key_env"]
+                has_key = bool(spec.get("api_key") or os.environ.get(env_name, "").strip())
+                effective_mode = "mock" if self.force_mock else spec["adapter"]
+                items.append(
+                    {
+                        "key": key,
+                        "group": entry["group"],
+                        "label": entry["label"],
+                        "adapter": spec["adapter"],
+                        "effective_mode": effective_mode,
+                        "provider": spec["provider"],
+                        "runtime": spec["runtime"],
+                        "model": spec["model"],
+                        "api_base": spec["api_base"],
+                        "api_key_env": env_name,
+                        "has_api_key": has_key,
+                    }
+                )
+            return {
+                "force_mock": self.force_mock,
+                "mode": "mock" if self.force_mock else "live",
+                "agents": items,
+            }
+
+    def apply_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """零重启热更新全部或单个 Agent 的底座与指定模型，并持久化到本地。"""
+        with self._lock:
+            if "force_mock" in payload:
+                self.force_mock = bool(payload["force_mock"])
+
+            # 可选：一键将同一套模型配置套用到全部 Agent
+            quick = payload.get("apply_all")
+            if isinstance(quick, dict):
+                for key in list(self._specs.keys()):
+                    merged = dict(self._specs[key])
+                    for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
+                        if field_name in quick and quick[field_name] is not None:
+                            merged[field_name] = quick[field_name]
+                    if quick.get("api_key"):
+                        merged["api_key"] = str(quick["api_key"]).strip()
+                    self._specs[key] = self._normalize_spec(merged)
+
+            # 逐个 Agent 精细覆盖
+            agents_payload = payload.get("agents")
+            if isinstance(agents_payload, list):
+                for item in agents_payload:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("key", ""))
+                    if key not in self._specs:
+                        continue
+                    merged = dict(self._specs[key])
+                    for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
+                        if field_name in item and item[field_name] is not None:
+                            merged[field_name] = item[field_name]
+                    # 只有用户显式输入新 api_key 或传 clear_api_key 时才改动密钥
+                    if item.get("clear_api_key"):
+                        merged["api_key"] = ""
+                    elif item.get("api_key"):
+                        merged["api_key"] = str(item["api_key"]).strip()
+                    self._specs[key] = self._normalize_spec(merged)
+            elif isinstance(agents_payload, dict):
+                for key, item in agents_payload.items():
+                    if key not in self._specs or not isinstance(item, dict):
+                        continue
+                    merged = dict(self._specs[key])
+                    for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
+                        if field_name in item and item[field_name] is not None:
+                            merged[field_name] = item[field_name]
+                    if item.get("clear_api_key"):
+                        merged["api_key"] = ""
+                    elif item.get("api_key"):
+                        merged["api_key"] = str(item["api_key"]).strip()
+                    self._specs[key] = self._normalize_spec(merged)
+
+            self._rebuild_all()
+            self._persist_settings()
+            return self.get_settings_snapshot()
 
     def describe(self) -> Dict[str, Dict[str, str]]:
-        info: Dict[str, Dict[str, str]] = {}
-        for k, adp in self._adapters.items():
-            info[k] = {"mode": adp.mode, "provider": adp.provider, "model": adp.model}
-        for idx, adp in enumerate(self._card_pool, start=1):
-            info[f"card_draw_pool[{idx}]"] = {"mode": adp.mode, "provider": adp.provider, "model": adp.model}
-        return info
+        with self._lock:
+            info: Dict[str, Dict[str, str]] = {}
+            for k, adp in self._adapters.items():
+                info[k] = {"mode": adp.mode, "provider": adp.provider, "model": adp.model}
+            for idx, adp in enumerate(self._card_pool, start=1):
+                info[f"card_draw_pool[{idx}]"] = {"mode": adp.mode, "provider": adp.provider, "model": adp.model}
+            return info
 
 
-def build_adapter_registry(config: Dict[str, Any], *, force_mock: bool = False) -> AdapterRegistry:
-    return AdapterRegistry(config, force_mock=force_mock)
+def build_adapter_registry(
+    config: Dict[str, Any],
+    *,
+    force_mock: bool = False,
+    settings_path: Optional[Path] = None,
+) -> AdapterRegistry:
+    return AdapterRegistry(config, force_mock=force_mock, settings_path=settings_path)

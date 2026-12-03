@@ -365,6 +365,95 @@ class TestDeliberationV2(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    # D8: 40 视角 8 维度分层去重抽卡 + 双维度多轮筛选跨轮次卡槽融合 + Agent 热插拔配置持久化
+    def test_d8_multi_round_sieve_tray_fusion_and_agent_hotplug(self) -> None:
+        eng = _make_engine(self._tmp)
+        self.assertEqual(len(eng.regular_angles), 32)
+        self.assertEqual(len(eng.wildcard_angles), 8)
+
+        # 1. 创建自然语言项目（含美术+玩法词，自动识别双维度）
+        sess = eng.create_project(
+            Step0FormInput(
+                raw_paragraph="想做一款水墨光影 2D 策略解谜游戏《墨影折城》，靠玩法机制与水墨美术营造独特体验。",
+            )
+        )
+        pid = sess.project_id
+        assert sess.boundary is not None
+        self.assertEqual(len(sess.boundary.lead_pillars), 2)
+        p1, p2 = sess.boundary.lead_pillars[0], sess.boundary.lead_pillars[1]
+
+        # 验证第 1 批 6 张牌横跨至少 5 个不同游戏设计维度
+        r1_cards = sess.pillar_states[0].cards
+        r1_dims = {c.dimension for c in r1_cards if c.dimension}
+        self.assertGreaterEqual(len(r1_dims), 5)
+        r1_angles = {c.angle_id for c in r1_cards}
+
+        # 2. 在维度 1 多轮筛选：R1 收入 1 张 GREEN 卡进卡槽 -> 换第 2 批（零重复视角！）-> R2 再收 1 张 GREEN 卡进卡槽
+        r1_green = next(c for c in r1_cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
+        sess = eng.step1_tray_add(pid, card_id=r1_green.card_id, deal_next=True)
+        r2_cards = sess.pillar_states[0].cards
+        r2_angles = {c.angle_id for c in r2_cards}
+        self.assertEqual(r1_angles & r2_angles, set())
+        r2_green = next(c for c in r2_cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
+        sess = eng.step1_tray_add(pid, card_id=r2_green.card_id, deal_next=False)
+
+        # 3. 切换到维度 2 继续筛选（卡槽保持不丢失，视角依然不重复），再收 1 张 GREEN 卡进卡槽
+        sess = eng.step1_switch_pillar(pid, pillar=p2)
+        p2_cards = sess.pillar_states[sess.active_pillar_index].cards
+        p2_angles = {c.angle_id for c in p2_cards}
+        self.assertEqual((r1_angles | r2_angles) & p2_angles, set())
+        p2_green = next(c for c in p2_cards if c.feasibility == "GREEN" and not c.destroyed_by_guard)
+        sess = eng.step1_tray_add(pid, card_id=p2_green.card_id, deal_next=False)
+        self.assertEqual(len(sess.drafted_cards), 3)
+
+        # 4. 跨轮次 + 跨维度勾选 3 张卡做融合检验，然后直接锁定进入 Step 2
+        combo_ids = [r1_green.card_id, r2_green.card_id, p2_green.card_id]
+        sess, fuse_res = eng.step1_tray_fuse(pid, card_ids=combo_ids)
+        self.assertEqual(fuse_res.overall, "COMPATIBLE")
+        self.assertEqual(len(fuse_res.pair_results), 3)
+        sess = eng.step1_tray_commit(pid, card_ids=combo_ids)
+        self.assertEqual(sess.stage, DeliberationStage.STEP2_SKELETON_REVIEW)
+
+        # 5. 测试 Agent 热插拔配置接口（零重启即时切换模型、密钥脱敏、本地持久化）
+        snap0 = eng.get_agent_settings()
+        self.assertTrue(snap0["force_mock"])
+        self.assertGreaterEqual(len(snap0["agents"]), 15)
+
+        snap1 = eng.update_agent_settings(
+            {
+                "force_mock": False,
+                "agents": [
+                    {
+                        "key": "lead_designer",
+                        "adapter": "api",
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-4-20250514",
+                        "api_base": "https://api.example.test/v1",
+                        "api_key": "sk-secret-test-key",
+                    },
+                    {
+                        "key": "card_pool:0",
+                        "adapter": "api",
+                        "provider": "openai",
+                        "model": "gpt-4.1",
+                    },
+                ],
+            }
+        )
+        self.assertFalse(snap1["force_mock"])
+        lead_item = next(a for a in snap1["agents"] if a["key"] == "lead_designer")
+        self.assertEqual(lead_item["model"], "claude-sonnet-4-20250514")
+        self.assertEqual(lead_item["adapter"], "api")
+        self.assertTrue(lead_item["has_api_key"])
+        self.assertNotIn("api_key", lead_item)
+        self.assertEqual(eng.registry.get("lead_designer").model, "claude-sonnet-4-20250514")
+        self.assertEqual(eng.registry.card_pool()[0].model, "gpt-4.1")
+
+        # 切回 Mock 并确认持久化文件落盘成功
+        snap2 = eng.update_agent_settings({"force_mock": True})
+        self.assertTrue(snap2["force_mock"])
+        self.assertTrue((self._tmp / ".deliberation" / "_runtime_settings.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

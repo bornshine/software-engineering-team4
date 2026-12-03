@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .adapters.base import AdapterRegistry
 from .schemas import (
@@ -16,6 +17,69 @@ from .schemas import (
 )
 
 
+def _stratified_pick(
+    pool: Sequence[AngleCard],
+    count: int,
+    *,
+    seen_ids: set[str],
+    shift: int,
+    avoid_dimensions: set[str] | None = None,
+) -> List[AngleCard]:
+    """
+    跨维度分层不重复抽样：
+    - 优先从未见过（not in seen_ids）的视角中按「不同维度轮转」抽取，保证每一手牌横跨多个完全不同的游戏设计维度；
+    - 只有当未见视角耗尽时才按顺序回绕复用。
+    """
+    if not pool or count <= 0:
+        return []
+    avoid = avoid_dimensions or set()
+
+    def _pick_from(candidates: List[AngleCard], needed: int, already_dims: set[str]) -> List[AngleCard]:
+        by_dim: "OrderedDict[str, List[AngleCard]]" = OrderedDict()
+        for a in candidates:
+            dim = a.dimension or "通用"
+            by_dim.setdefault(dim, []).append(a)
+        dims = list(by_dim.keys())
+        if not dims:
+            return []
+        # 优先把不在 already_dims 的维度排在前面，并按 shift 旋转起始维度
+        rot = shift % len(dims)
+        dims = dims[rot:] + dims[:rot]
+        dims.sort(key=lambda d: 1 if d in already_dims else 0)
+
+        chosen: List[AngleCard] = []
+        used_ids: set[str] = set()
+        # 第一轮：每个维度最多取 1 张，最大化跨维度发散
+        for d in dims:
+            if len(chosen) >= needed:
+                break
+            bucket = by_dim[d]
+            idx = shift % len(bucket)
+            cand = bucket[idx]
+            if cand.angle_id not in used_ids:
+                chosen.append(cand)
+                used_ids.add(cand.angle_id)
+                already_dims.add(d)
+        # 第二轮兜底：若维度数少于 needed，再从剩余候选补齐
+        if len(chosen) < needed:
+            for a in candidates:
+                if len(chosen) >= needed:
+                    break
+                if a.angle_id not in used_ids:
+                    chosen.append(a)
+                    used_ids.add(a.angle_id)
+        return chosen
+
+    unseen = [a for a in pool if a.angle_id not in seen_ids]
+    dims_used = set(avoid)
+    picked = _pick_from(unseen, count, dims_used)
+    if len(picked) < count:
+        picked_ids = {a.angle_id for a in picked}
+        fallback = [a for a in pool if a.angle_id not in picked_ids]
+        picked.extend(_pick_from(fallback, count - len(picked), dims_used))
+    return picked[:count]
+
+
 def _select_angles(
     regular_angles: List[AngleCard],
     wildcard_angles: List[AngleCard],
@@ -23,28 +87,42 @@ def _select_angles(
     reroll_count: int,
     ideation_mode: str,
     pillar_offset: int = 0,
+    seen_angle_ids: Optional[Sequence[str]] = None,
 ) -> List[Tuple[AngleCard, Optional[str]]]:
     """
-    确定性轮转抽取纯角度词：
-    - diverge：5 个常规切入角度 + 1 个高反差野生角度（共 6 张，1B 可能销毁 1 张 RED，留 5 张精品牌）
-    - refine：1 张原意精炼 + 2 张微调切入角度对照卡（共 3 张）
-    - 多支柱时通过 pillar_offset 自动错开角度词，避免柱 2 抽到与柱 1 重复的牌面。
+    跨维度分层去重抽卡：
+    - diverge：从 5 个不同维度抽取 5 张常规角度 + 从第 6 个不同维度抽取 1 张高反差野生角度（共 6 张，1B 可能销毁 1 张 RED，留 5 张精品牌）
+    - refine：1 张忠于原设 + 2 张不同维度的换角度对照卡（共 3 张）
     """
-    shift = reroll_count + pillar_offset
+    seen = set(seen_angle_ids or [])
+    shift = reroll_count + pillar_offset * 3 + (len(seen) // 5)
+
     if ideation_mode == "refine":
-        offset = (shift * 2) % len(regular_angles)
-        a1 = regular_angles[offset]
-        a2 = regular_angles[(offset + 1) % len(regular_angles)]
+        picked_two = _stratified_pick(regular_angles, 2, seen_ids=seen, shift=shift)
         return [
-            (AngleCard(angle_id="REF-00", name="原意精炼", prompt_hint="严格保留原始核心设想，凝练为可玩循环。"), "faithful"),
-            (a1, "angle_shift_1"),
-            (a2, "angle_shift_2"),
+            (
+                AngleCard(
+                    angle_id="REF-00",
+                    dimension="原设凝练",
+                    name="忠于原设",
+                    prompt_hint="严格保留原始核心设想，凝练为可玩循环。",
+                ),
+                "faithful",
+            ),
+            (picked_two[0], "angle_shift_1"),
+            (picked_two[1], "angle_shift_2"),
         ]
 
-    start = (shift * 5) % len(regular_angles)
-    picked_reg = [regular_angles[(start + i) % len(regular_angles)] for i in range(5)]
-    picked_wild = wildcard_angles[shift % len(wildcard_angles)]
-    return [(a, None) for a in picked_reg] + [(picked_wild, None)]
+    picked_reg = _stratified_pick(regular_angles, 5, seen_ids=seen, shift=shift)
+    reg_dims = {a.dimension for a in picked_reg if a.dimension}
+    picked_wild = _stratified_pick(
+        wildcard_angles,
+        1,
+        seen_ids=seen,
+        shift=shift + 1,
+        avoid_dimensions=reg_dims,
+    )
+    return [(a, None) for a in picked_reg] + [(w, None) for w in picked_wild]
 
 
 def draw_and_screen_pillar_cards(
@@ -57,10 +135,12 @@ def draw_and_screen_pillar_cards(
     reroll_count: int = 0,
     pillar_offset: int = 0,
     upstream_pillar_summary: str = "",
+    seen_angle_ids: Optional[Sequence[str]] = None,
+    tray_cards: Optional[Sequence[IdeaCard]] = None,
 ) -> PillarIdeationState:
     """
     Step 1A + 1B：
-    - 1A：跨厂商并行抽卡，只喂单纯切入角度词，彻底松绑发散，仅卡三句玩法骨架；
+    - 1A：跨厂商并行抽卡，按 8 大维度分层去重，给出真正不同品类/视角的游戏脑洞；
     - 1B：判官一次打包集中算账（超体量 + 去伪玩法 + YELLOW 缩水改法），$0 脚本物理销毁 RED 卡。
     """
     chosen = _select_angles(
@@ -69,13 +149,19 @@ def draw_and_screen_pillar_cards(
         reroll_count=reroll_count,
         ideation_mode=boundary.ideation_mode,
         pillar_offset=pillar_offset,
+        seen_angle_ids=seen_angle_ids,
     )
     pool = registry.card_pool()
+    tray_brief = [
+        {"title": c.title, "pillar": c.pillar, "dimension": c.dimension, "angle_name": c.angle_name, "pitch": c.pitch}
+        for c in (tray_cards or [])
+    ]
 
     def _draw_one(idx: int, angle: AngleCard, refine_variant: Optional[str]) -> IdeaCard:
         adapter = pool[idx % len(pool)]
         sys_prompt = (
-            "你是独立游戏思维风暴创意策划。只根据给定的单纯切入角度与用户题材自由发散，给出真正有脑洞、互不雷同的游戏点子，绝不写空洞套话。"
+            "你是极具想象力的独立游戏创意策划。根据给定的「维度 + 切入角度」与用户题材自由发散，给出真正令人眼前一亮、绝不雷同的游戏玩法点子。"
+            "若用户卡槽里已有选定牌，可自然呼应或与之形成有趣碰撞，但绝不重复既有机制。"
             "严格返回 JSON：{title, pitch, card_role_hint, core_verb, tension_tradeoff, angle_hook}；"
             "其中 pitch 必须是一句 24~38 字精炼有力的核心点子（说清怎么玩和纠结点，零废话）；总字数<=180字。"
         )
@@ -86,6 +172,7 @@ def draw_and_screen_pillar_cards(
             "negatives": boundary.negatives,
             "pillar": pillar,
             "upstream_pillar_summary": upstream_pillar_summary,
+            "tray_cards": tray_brief,
             "angle": angle.model_dump(mode="json"),
             "reroll_count": reroll_count,
             "refine_variant": refine_variant,
@@ -107,6 +194,7 @@ def draw_and_screen_pillar_cards(
             pillar=pillar,
             provider_tag=f"{adapter.provider}/{adapter.model}",
             angle_id=angle.angle_id,
+            dimension=angle.dimension,
             angle_name=angle.name,
             is_wildcard=angle.is_wildcard,
             card_role_hint=role_hint,  # type: ignore[arg-type]
@@ -143,7 +231,6 @@ def draw_and_screen_pillar_cards(
     destroyed_red_ids: List[str] = []
 
     for c in cards:
-        # $0 玩法骨架防空硬护栏：如果连具体动作或代价都写不出来，直接物理判 RED
         if not c.core_verb or not c.tension_tradeoff:
             c.feasibility = "RED"
             c.screen_note = "$0 护栏拦截：缺少具体动作或博弈代价骨架。"
@@ -159,7 +246,6 @@ def draw_and_screen_pillar_cards(
         c.ten_sec_hook = str(info.get("ten_sec_hook", ""))
         c.screen_note = str(info.get("screen_note", ""))
         c.yellow_shrink_plan = info.get("yellow_shrink_plan")
-        # $0 物理销毁 RED 卡（不进手牌，仅留审计档案供用户按需查看）
         if c.feasibility == "RED":
             c.destroyed_by_guard = True
             destroyed_red_ids.append(c.card_id)
@@ -172,36 +258,27 @@ def draw_and_screen_pillar_cards(
     )
 
 
-def run_step1_fusion_check(
-    pillar_state: PillarIdeationState,
+def _run_fusion_over_cards(
+    selected_cards: List[IdeaCard],
     *,
-    main_card_id: str,
-    sub_card_ids: List[str],
+    pillar_label: PillarName,
     registry: AdapterRegistry,
+    max_cards: int = 4,
 ) -> FusionCheckResult:
-    """
-    Step 1C + 1D：
-    - 严禁全自动盲选，必须由人类传入 1 主 + ≤2 副（上限 3 张，严禁选已销毁的 RED 卡）；
-    - 单卡直通；≥2 张强制遍历全部 C(N,2) 组合，返回 COMPATIBLE / ADAPTABLE / INCOMPATIBLE 三态。
-    """
-    clean_subs = [cid for cid in dict.fromkeys(sub_card_ids) if cid != main_card_id]
-    if len(clean_subs) > 2:
-        raise DeliberationError("ERR_STEP1_TOO_MANY_CARDS", "副卡最多选择 2 张（总计上限 3 张）。")
+    """通用的 1~max_cards 张卡片两两融合检验（既支持单柱融合，也支持跨轮次/跨维度卡槽融合）。"""
+    if not selected_cards:
+        raise DeliberationError("ERR_STEP1_EMPTY_SELECTION", "请至少选择 1 张卡片。")
+    if len(selected_cards) > max_cards:
+        raise DeliberationError("ERR_STEP1_TOO_MANY_CARDS", f"单次融合最多选择 {max_cards} 张卡片。")
 
-    card_map = {c.card_id: c for c in pillar_state.cards}
-    selected_ids = [main_card_id, *clean_subs]
-    selected_cards: List[IdeaCard] = []
-    for cid in selected_ids:
-        c = card_map.get(cid)
-        if c is None:
-            raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", f"未找到卡片 {cid}。")
+    for c in selected_cards:
         if c.destroyed_by_guard or c.feasibility == "RED":
-            raise DeliberationError("ERR_STEP1_RED_CARD_FORBIDDEN", f"卡片 {cid} 已被 $0 护栏销毁，禁止选用。")
-        selected_cards.append(c)
+            raise DeliberationError("ERR_STEP1_RED_CARD_FORBIDDEN", f"卡片 {c.card_id} 已被拦截筛除，禁止选用。")
 
+    selected_ids = [c.card_id for c in selected_cards]
     if len(selected_cards) == 1:
         return FusionCheckResult(
-            pillar=pillar_state.pillar,
+            pillar=pillar_label,
             selected_card_ids=selected_ids,
             overall="COMPATIBLE",
             pair_results=[],
@@ -211,11 +288,11 @@ def run_step1_fusion_check(
     resp = judge.invoke(
         "step1_fusion_check",
         (
-            "你是两两融合兼容判官。遍历全部 C(N,2) 卡片组合，对每一对给出 verdict："
+            "你是两两融合兼容判官。遍历全部 C(N,2) 卡片组合（可跨轮次、跨维度），对每一对给出 verdict："
             "COMPATIBLE | ADAPTABLE（附 1 句融合边界约束 adaptation_constraint）| INCOMPATIBLE。"
         ),
         {
-            "pillar": pillar_state.pillar,
+            "pillar": pillar_label,
             "selected_cards": [c.model_dump(mode="json") for c in selected_cards],
         },
     )
@@ -251,8 +328,52 @@ def run_step1_fusion_check(
         overall = "COMPATIBLE"
 
     return FusionCheckResult(
-        pillar=pillar_state.pillar,
+        pillar=pillar_label,
         selected_card_ids=selected_ids,
         overall=overall,  # type: ignore[arg-type]
         pair_results=pair_results,
     )
+
+
+def run_step1_fusion_check(
+    pillar_state: PillarIdeationState,
+    *,
+    main_card_id: str,
+    sub_card_ids: List[str],
+    registry: AdapterRegistry,
+) -> FusionCheckResult:
+    """兼容单柱主+副融合接口。"""
+    clean_subs = [cid for cid in dict.fromkeys(sub_card_ids) if cid != main_card_id]
+    if len(clean_subs) > 2:
+        raise DeliberationError("ERR_STEP1_TOO_MANY_CARDS", "副卡最多选择 2 张（总计上限 3 张）。")
+
+    card_map = {c.card_id: c for c in pillar_state.cards}
+    selected_ids = [main_card_id, *clean_subs]
+    selected_cards: List[IdeaCard] = []
+    for cid in selected_ids:
+        c = card_map.get(cid)
+        if c is None:
+            raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", f"未找到卡片 {cid}。")
+        selected_cards.append(c)
+
+    return _run_fusion_over_cards(selected_cards, pillar_label=pillar_state.pillar, registry=registry, max_cards=3)
+
+
+def run_step1_tray_fusion_check(
+    tray_cards: Sequence[IdeaCard],
+    *,
+    selected_card_ids: List[str],
+    registry: AdapterRegistry,
+) -> FusionCheckResult:
+    """跨轮次、跨维度卡槽融合检验（从卡槽中任意挑 1~4 张卡片组合检验）。"""
+    clean_ids = list(dict.fromkeys(selected_card_ids))
+    card_map = {c.card_id: c for c in tray_cards}
+    selected_cards: List[IdeaCard] = []
+    for cid in clean_ids:
+        c = card_map.get(cid)
+        if c is None:
+            raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", f"卡槽中未找到卡片 {cid}。")
+        selected_cards.append(c)
+
+    lead_pillar: PillarName = selected_cards[0].pillar if selected_cards else "gameplay"
+    return _run_fusion_over_cards(selected_cards, pillar_label=lead_pillar, registry=registry, max_cards=4)

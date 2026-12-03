@@ -61,6 +61,7 @@ def load_angle_deck(deck_path: Path) -> Tuple[List[AngleCard], List[AngleCard]]:
     regular = [
         AngleCard(
             angle_id=str(item["angle_id"]),
+            dimension=str(item.get("dimension", "")),
             name=str(item["name"]),
             prompt_hint=str(item["prompt_hint"]),
             is_wildcard=False,
@@ -70,6 +71,7 @@ def load_angle_deck(deck_path: Path) -> Tuple[List[AngleCard], List[AngleCard]]:
     wildcards = [
         AngleCard(
             angle_id=str(item["angle_id"]),
+            dimension=str(item.get("dimension", "")),
             name=str(item["name"]),
             prompt_hint=str(item["prompt_hint"]),
             is_wildcard=True,

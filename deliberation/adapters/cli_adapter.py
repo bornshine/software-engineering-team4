@@ -39,12 +39,15 @@ class CliRuntimeAdapter:
         self.env_allowlist = env_allowlist or ["OPENAI_API_KEY"]
 
     def _command(self) -> List[str]:
-        exe_map = {
-            "codex-cli": ["codex", "exec", "-"],
-            "claude-cli": ["claude", "-p"],
-            "gemini-cli": ["gemini", "-p"],
-        }
-        return exe_map.get(self.runtime, [self.runtime])
+        generic_placeholders = {"", "strong-creative", "strong-engineering", "strong-spec-analyst", "mock-v2.1"}
+        use_model = self.model.strip() if self.model.strip() not in generic_placeholders else ""
+        if self.runtime == "codex-cli":
+            return ["codex", "exec", *(["-m", use_model] if use_model else []), "-"]
+        if self.runtime == "claude-cli":
+            return ["claude", *(["--model", use_model] if use_model else []), "-p"]
+        if self.runtime == "gemini-cli":
+            return ["gemini", *(["-m", use_model] if use_model else []), "-p"]
+        return [self.runtime]
 
     def invoke(
         self,

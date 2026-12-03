@@ -107,6 +107,7 @@ class AngleCard(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     angle_id: str
+    dimension: str = ""
     name: str
     prompt_hint: str
     is_wildcard: bool = False
@@ -121,6 +122,7 @@ class IdeaCard(BaseModel):
     pillar: PillarName
     provider_tag: str
     angle_id: str
+    dimension: str = ""
     angle_name: str
     is_wildcard: bool = False
     card_role_hint: Literal["main", "rule_mutator", "flavor_plugin"] = "main"
@@ -593,6 +595,13 @@ class DeliberationSession(BaseModel):
     boundary: Optional[Step0Boundary] = None
     active_pillar_index: int = 0
     pillar_states: List[PillarIdeationState] = Field(default_factory=list)
+    # 逐轮渐进式挑牌卡槽状态（支持跨轮次、跨维度收入卡槽并自由选择 1~3 张进行融合）
+    draft_round: int = 1
+    active_draw_pillar: Optional[PillarName] = None
+    drafted_cards: List[IdeaCard] = Field(default_factory=list)
+    tray_fusion_check: Optional[FusionCheckResult] = None
+    draft_constraints: List[str] = Field(default_factory=list)
+    seen_angle_ids: List[str] = Field(default_factory=list)
     step2: Step2State = Field(default_factory=Step2State)
     step3: Step3State = Field(default_factory=Step3State)
     step4_reports: List[Step4AuditReport] = Field(default_factory=list)

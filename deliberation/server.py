@@ -132,6 +132,9 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/meta":
                 self._send_json(200, engine.get_meta())
                 return
+            if path == "/api/settings/agents":
+                self._send_json(200, engine.get_agent_settings())
+                return
             if path == "/api/projects":
                 self._send_json(200, {"projects": engine.list_projects()})
                 return
@@ -170,9 +173,56 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_json()
 
+            if path == "/api/settings/agents":
+                updated = engine.update_agent_settings(body)
+                self._send_json(200, updated)
+                return
+
             if path == "/api/projects":
                 form = Step0FormInput.model_validate(body)
                 sess = engine.create_project(form)
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/switch-pillar$", path)
+            if m:
+                sess = engine.step1_switch_pillar(m.group(1), pillar=body.get("pillar", "gameplay"))
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/tray/add$", path)
+            if m:
+                sess = engine.step1_tray_add(
+                    m.group(1),
+                    card_id=str(body.get("card_id", "")),
+                    deal_next=bool(body.get("deal_next", False)),
+                )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/tray/remove$", path)
+            if m:
+                sess = engine.step1_tray_remove(m.group(1), card_id=str(body.get("card_id", "")))
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/tray/fuse$", path)
+            if m:
+                sess, res = engine.step1_tray_fuse(
+                    m.group(1),
+                    card_ids=[str(x) for x in body.get("card_ids", [])],
+                )
+                resp = self._session_response(engine, sess.project_id)
+                resp["fusion_result"] = res.model_dump(mode="json")
+                self._send_json(200, resp)
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step1/tray/commit$", path)
+            if m:
+                sess = engine.step1_tray_commit(
+                    m.group(1),
+                    card_ids=[str(x) for x in body.get("card_ids", [])],
+                )
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 

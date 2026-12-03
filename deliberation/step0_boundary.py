@@ -83,22 +83,16 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
     seed = form.seed_idea.strip()
     combined_source = raw_para or seed
 
-    # 动态推断或采纳用户排好序的主导支柱
-    lead_pillars: List[PillarName] = []
+    # 先保留用户是否显式手选了主导维度；未手选时自然语言模式优先由 AI 从灵感中判断最适合的 1~2 个维度
+    user_picked_pillars: List[PillarName] = []
     if form.lead_pillars:
         for p in form.lead_pillars:
-            if p not in lead_pillars:
-                lead_pillars.append(p)
-    if not lead_pillars:
-        lead_pillars = _infer_lead_pillars_from_text(combined_source)
-    if len(lead_pillars) > 2:
-        raise DeliberationError("ERR_STEP0_INVALID_PILLARS", "主导支柱最多选择 2 个（顺序即权重）。")
+            if p not in user_picked_pillars:
+                user_picked_pillars.append(p)
+    if len(user_picked_pillars) > 2:
+        raise DeliberationError("ERR_STEP0_INVALID_PILLARS", "主导维度最多选择 2 个（顺序即权重）。")
 
-    derived_pillars: List[PillarName] = [p for p in ALL_PILLARS if p not in lead_pillars]
-    narrative_tier: NarrativeWeightTier = (
-        "NARRATIVE_HEAVY" if "narrative" in lead_pillars else "LORE_LIGHT_ATMOSPHERE"
-    )
-
+    lead_pillars: List[PillarName] = list(user_picked_pillars)
     negatives = [n.strip() for n in form.negatives if n.strip()]
     ideation_mode: str = "diverge" if form.ideation_mode == "auto" else form.ideation_mode
     explicit_anchors: List[ExplicitAnchor] = []
@@ -112,14 +106,24 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
         adapter = registry.get("lead_designer")
         resp = adapter.invoke(
             "step0_parse_nl",
-            "你是轻量边界提取器。仅提取原文已明确说出口的约束，严禁脑补玩法；自动判断灵感成熟度推荐 diverge 或 refine，并附原文逐字 source_quote。",
-            {"raw_paragraph": raw_para, "scope_tier": form.scope_tier, "lead_pillars": lead_pillars},
+            (
+                "你是轻量边界提取器。仅提取原文已明确说出口的约束，严禁脑补玩法；"
+                "自动从 [narrative, gameplay, art, audio] 中判断最适合本作的 1~2 个主导维度（按优先级排序返回 recommended_lead_pillars），"
+                "并自动判断灵感成熟度推荐 diverge 或 refine，同时附原文逐字 source_quote。"
+            ),
+            {"raw_paragraph": raw_para, "scope_tier": form.scope_tier, "lead_pillars": user_picked_pillars or None},
         )
         if not resp.ok:
             raise DeliberationError("ERR_ADAPTER_FAILED", resp.error_message)
         parsed = resp.payload
         seed = str(parsed.get("seed_idea", "")).strip() or raw_para[:40]
         auto_name_hint = str(parsed.get("suggested_project_name", "")).strip()
+        if not lead_pillars:
+            ai_pillars: List[PillarName] = []
+            for p in parsed.get("recommended_lead_pillars", []):
+                if p in ALL_PILLARS and p not in ai_pillars:
+                    ai_pillars.append(p)  # type: ignore[arg-type]
+            lead_pillars = ai_pillars[:2] if ai_pillars else _infer_lead_pillars_from_text(combined_source)
         if not negatives:
             negatives = [str(x).strip() for x in parsed.get("negatives", []) if str(x).strip()]
         for item in parsed.get("explicit_anchors", []):
@@ -145,9 +149,16 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
     else:
         if not seed:
             raise DeliberationError("ERR_STEP0_EMPTY_INPUT", "种子设想不能为空。")
+        if not lead_pillars:
+            lead_pillars = _infer_lead_pillars_from_text(combined_source)
         _check_hard_flaws(seed, negatives, "")
         explicit_anchors.append(ExplicitAnchor(key="seed_idea", value=seed, source_quote=seed))
         open_slots = ["核心操作动词", "博弈代价曲线", "视觉与叙事抓手"]
+
+    derived_pillars: List[PillarName] = [p for p in ALL_PILLARS if p not in lead_pillars]
+    narrative_tier: NarrativeWeightTier = (
+        "NARRATIVE_HEAVY" if "narrative" in lead_pillars else "LORE_LIGHT_ATMOSPHERE"
+    )
 
     raw_id = form.project_id.strip()
     raw_name = form.project_name.strip() or auto_name_hint

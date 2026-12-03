@@ -23,6 +23,7 @@ class ApiRuntimeAdapter:
         model: str = "gpt-4o-mini",
         api_base: Optional[str] = None,
         api_key_env: str = "OPENAI_API_KEY",
+        api_key: Optional[str] = None,
         max_retries: int = 3,
         backoff_base_sec: float = 2.0,
     ) -> None:
@@ -31,8 +32,12 @@ class ApiRuntimeAdapter:
         self.model = model
         self.api_base = (api_base or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         self.api_key_env = api_key_env
+        self._inline_api_key = (api_key or "").strip()
         self.max_retries = max_retries
         self.backoff_base_sec = backoff_base_sec
+
+    def has_api_key(self) -> bool:
+        return bool(self._inline_api_key or os.environ.get(self.api_key_env, "").strip())
 
     def invoke(
         self,
@@ -43,11 +48,11 @@ class ApiRuntimeAdapter:
         timeout_sec: int = 120,
     ) -> AdapterResponse:
         started = time.perf_counter()
-        api_key = os.environ.get(self.api_key_env, "").strip()
+        api_key = self._inline_api_key or os.environ.get(self.api_key_env, "").strip()
         if not api_key:
             return AdapterResponse(
                 ok=False,
-                error_message=f"未检测到环境变量 {self.api_key_env}，请配置真实密钥或使用 --mock 模式。",
+                error_message=f"未配置 API 密钥（环境变量 {self.api_key_env} 为空），请在右上角「设置」填入密钥或切回离线仿真模式。",
                 provider=self.provider,
                 model=self.model,
                 calls_used=0,

@@ -62,8 +62,7 @@
     session: null,
     directorReview: null,
     viewStep: "step0",
-    pickMainId: null,
-    pickSubIds: [],
+    trayCheckedIds: [],
     dealAnimKey: 0,
     soundOn: true,
     sse: null,
@@ -189,19 +188,17 @@
   }
 
   function syncLocalPicksFromSession() {
-    const ps = activePillarState();
-    if (!ps) {
-      state.pickMainId = null;
-      state.pickSubIds = [];
-      return;
-    }
-    const aliveIds = new Set(ps.cards.filter((c) => !c.destroyed_by_guard).map((c) => c.card_id));
-    if (ps.selected_main_id && aliveIds.has(ps.selected_main_id)) {
-      state.pickMainId = ps.selected_main_id;
-      state.pickSubIds = (ps.selected_sub_ids || []).filter((id) => aliveIds.has(id));
-    } else if (!state.pickMainId || !aliveIds.has(state.pickMainId)) {
-      state.pickMainId = null;
-      state.pickSubIds = [];
+    const s = state.session;
+    const tray = s?.drafted_cards || [];
+    const trayIds = new Set(tray.map((c) => c.card_id));
+    // 保留仍在卡槽中的勾选状态；若当前未勾选但卡槽有牌，默认勾上前 4 张方便直接融合
+    const kept = state.trayCheckedIds.filter((id) => trayIds.has(id));
+    if (kept.length > 0) {
+      state.trayCheckedIds = kept;
+    } else if (s?.tray_fusion_check?.selected_card_ids?.length) {
+      state.trayCheckedIds = s.tray_fusion_check.selected_card_ids.filter((id) => trayIds.has(id));
+    } else {
+      state.trayCheckedIds = tray.slice(0, 4).map((c) => c.card_id);
     }
   }
 
@@ -455,7 +452,7 @@
     };
   }
 
-  /* ---------------- Step 1 · 选点子（一段完整脑洞 + 直白交互引导） ---------------- */
+  /* ---------------- Step 1 · 双维度多轮筛选筛子 + 四维区分卡牌 + 跨轮次卡槽融合 ---------------- */
   function renderStep1(container) {
     const s = state.session;
     const ps = activePillarState();
@@ -464,38 +461,53 @@
     const aliveCards = ps.cards.filter((c) => !c.destroyed_by_guard);
     const deadCards = ps.cards.filter((c) => c.destroyed_by_guard);
     const cardMap = Object.fromEntries(aliveCards.map((c) => [c.card_id, c]));
-    const mainCard = state.pickMainId ? cardMap[state.pickMainId] : null;
-    const subCards = state.pickSubIds.map((id) => cardMap[id]).filter(Boolean);
+    const trayCards = s.drafted_cards || [];
+    const trayIdSet = new Set(trayCards.map((c) => c.card_id));
 
-    const fusion = ps.fusion_check;
-    const selectionMatchesFusion =
-      fusion &&
-      mainCard &&
-      fusion.selected_card_ids.join(",") === [mainCard.card_id, ...subCards.map((c) => c.card_id)].join(",");
+    const leadPillars = s.boundary?.lead_pillars || [ps.pillar];
+    const extraPillars = ALL_PILLARS.filter((p) => !leadPillars.includes(p));
+    const shownPillars = leadPillars.includes(ps.pillar) ? leadPillars : [...leadPillars, ps.pillar];
 
-    const pillarCount = s.boundary.lead_pillars.length;
-    const pillarIdx = s.active_pillar_index + 1;
-    const upstreamLock = s.active_pillar_index > 0 ? s.pillar_states[0].locked_summary : "";
     const suit = PILLAR_SUIT[ps.pillar] || "✦";
     const gridCls = aliveCards.length <= 3 ? "card-table-grid cols-3" : "card-table-grid";
 
+    // 维度切换标签（AI 选出的 2 个核心维度各自带独立色标与卡槽已收数）
+    const pillarTabsHtml = shownPillars
+      .map((p) => {
+        const cnt = trayCards.filter((c) => c.pillar === p).length;
+        const isActive = p === ps.pillar;
+        return `
+          <button type="button" class="pillar-tab pillar-${p}${isActive ? " active" : ""}" data-switch-pillar="${p}">
+            <span>${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}</span>
+            ${cnt > 0 ? `<span class="pt-count">${cnt}</span>` : ""}
+          </button>
+        `;
+      })
+      .join("");
+
+    // 若想顺手去另外两个非主导维度看牌，折叠成一个低调小选择框，绝不干扰主视角
+    const morePillarHtml = extraPillars.length
+      ? `<select id="s1-more-pillar" class="quiet-btn" style="padding:5px 9px;" title="也可切换查看其他维度">
+           <option value="">+ 其他维度</option>
+           ${extraPillars.map((p) => `<option value="${p}">${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}</option>`).join("")}
+         </select>`
+      : "";
+
     const cardsHtml = aliveCards
       .map((c, i) => {
-        const isMain = c.card_id === state.pickMainId;
-        const isSub = state.pickSubIds.includes(c.card_id);
+        const inTray = trayIdSet.has(c.card_id);
         const dotCls = c.feasibility === "GREEN" ? "ok" : "warn";
         const pitchText = c.pitch || `${c.core_verb}；${c.tension_tradeoff}`;
+        const dimBadge = c.dimension || c.angle_name;
 
-        const footLeft = isMain
-          ? `<span class="card-role-mark">★ 主方向</span>`
-          : isSub
-            ? `<span class="card-role-mark sub">＋ 补充点子</span>`
-            : `<span class="card-status ${dotCls}">${c.feasibility === "GREEN" ? "易落地" : "需精简"}</span>`;
+        const footLeft = inTray
+          ? `<span class="card-role-mark" style="color:var(--pc);">✓ 已在卡槽</span>`
+          : `<span class="card-status ${dotCls}">${c.feasibility === "GREEN" ? "易落地" : "需精简"}</span>`;
 
         const cls = [
-          "game-card interactive play-card",
+          `game-card interactive play-card pillar-${c.pillar}`,
           state.dealAnimKey > 0 ? "dealing" : "",
-          isMain ? "is-main" : isSub ? "is-sub" : state.pickMainId ? "dimmed" : "",
+          inTray ? "in-tray" : "",
         ]
           .filter(Boolean)
           .join(" ");
@@ -503,8 +515,8 @@
         return `
           <article class="${cls}" data-card-id="${esc(c.card_id)}" style="animation-delay:${i * 55}ms;">
             <div class="card-top">
-              <span class="angle-tag">${suit} ${esc(c.angle_name)}${c.is_wildcard ? " · 脑洞" : ""}</span>
-              <span class="status-dot ${dotCls}" title="${c.feasibility === "GREEN" ? "体量合适，可直接落地" : "创意很棒，建议精简范围后落地"}"></span>
+              <span class="angle-tag">${suit} ${esc(dimBadge)}${c.is_wildcard ? " · 脑洞" : ""}</span>
+              <span class="status-dot ${dotCls}" title="${c.feasibility === "GREEN" ? "体量合适，可直接落地" : "建议精简范围落地"}"></span>
             </div>
             <div class="card-mid">
               <div class="card-title">${esc(c.title)}</div>
@@ -514,7 +526,7 @@
             <div class="card-foot">
               ${footLeft}
               <div class="card-mini-actions">
-                <button class="card-chip-btn${isSub ? " active" : ""}" data-act="toggle-sub" data-id="${esc(c.card_id)}">${isSub ? "✓ 已补充" : "+ 补充"}</button>
+                <button class="card-chip-btn${inTray ? " active" : ""}" data-act="toggle-tray" data-id="${esc(c.card_id)}">${inTray ? "移出" : "+ 进卡槽"}</button>
                 <button class="card-chip-btn" data-act="inspect-card" data-id="${esc(c.card_id)}">详情</button>
               </div>
             </div>
@@ -523,80 +535,154 @@
       })
       .join("");
 
+    // 底部持久化卡槽（可跨轮次、跨维度勾选 1~4 张融合）
+    const checkedIds = state.trayCheckedIds.filter((id) => trayIdSet.has(id));
+    const fusion = s.tray_fusion_check;
+    const fusionMatches =
+      fusion &&
+      checkedIds.length > 0 &&
+      fusion.selected_card_ids.join(",") === checkedIds.join(",");
+
     let dockExtraCls = "";
     let captionHtml = "";
-    let primaryBtnText = "";
-    let primaryAction = "single_confirm";
+    let primaryBtnText = "进入评审 →";
+    let primaryAction = "commit";
 
-    if (mainCard) {
-      if (subCards.length === 0) {
-        primaryBtnText = pillarIdx < pillarCount ? "下一步 →" : "进入评审 →";
-        primaryAction = "single_confirm";
-      } else if (!selectionMatchesFusion) {
-        primaryBtnText = "检查搭配";
-        primaryAction = "fuse";
-      } else if (fusion.overall === "COMPATIBLE") {
-        dockExtraCls = " compatible";
-        captionHtml = `<span class="ok">✓ 搭配通过</span>`;
-        primaryBtnText = pillarIdx < pillarCount ? "下一步 →" : "进入评审 →";
-        primaryAction = "confirm";
-      } else if (fusion.overall === "ADAPTABLE") {
-        const cons = fusion.pair_results.map((p) => p.adaptation_constraint).filter(Boolean).join("；");
-        captionHtml = `<span class="warn">⚠ 注意：</span>${esc(cons)}`;
-        primaryBtnText = "继续 →";
-        primaryAction = "confirm";
-      } else {
-        dockExtraCls = " rejected";
-        const bad = fusion.pair_results.find((p) => p.verdict === "INCOMPATIBLE");
-        captionHtml = `<span class="danger">✕ 冲突：</span>${esc(bad?.reason || "建议更换补充卡")}`;
-        primaryBtnText = "重新检查";
-        primaryAction = "fuse";
-      }
+    if (checkedIds.length === 0) {
+      primaryBtnText = "勾选卡槽内卡片";
+    } else if (checkedIds.length === 1) {
+      primaryBtnText = "锁定并进入评审 →";
+      primaryAction = "commit";
+    } else if (!fusionMatches) {
+      primaryBtnText = `检查融合 (${checkedIds.length} 张)`;
+      primaryAction = "fuse";
+    } else if (fusion.overall === "COMPATIBLE") {
+      dockExtraCls = " compatible";
+      const okReason = fusion.pair_results[0]?.reason || "所选卡牌跨轮次/跨维度搭配顺畅";
+      captionHtml = `<span class="ok">✓ 融合通过</span> · ${esc(okReason)}`;
+      primaryBtnText = "锁定融合，进入评审 →";
+      primaryAction = "commit";
+    } else if (fusion.overall === "ADAPTABLE") {
+      const cons = fusion.pair_results.map((p) => p.adaptation_constraint).filter(Boolean).join("；");
+      captionHtml = `<span class="warn">⚠ 可融合，注意：</span>${esc(cons)}`;
+      primaryBtnText = "确认并进入评审 →";
+      primaryAction = "commit";
+    } else {
+      dockExtraCls = " rejected";
+      const bad = fusion.pair_results.find((p) => p.verdict === "INCOMPATIBLE");
+      captionHtml = `<span class="danger">✕ 融合冲突：</span>${esc(bad?.reason || "建议取消其中一张冲突卡")}`;
+      primaryBtnText = "重新检查";
+      primaryAction = "fuse";
     }
 
-    const pickedChipsHtml = mainCard
-      ? [
-          `<div class="slot-chip"><span class="tag">主</span><span>${esc(mainCard.title)}</span><button class="rm" data-rm="${esc(mainCard.card_id)}" title="移除">×</button></div>`,
-          ...subCards.map(
-            (sc) =>
-              `<span class="fusion-op">＋</span><div class="slot-chip"><span class="tag">补</span><span>${esc(sc.title)}</span><button class="rm" data-rm="${esc(sc.card_id)}" title="移除">×</button></div>`
-          ),
-        ].join("")
-      : "";
+    const roundLabelOf = (cid) => {
+      const m = String(cid).match(/-R(\d+)-/);
+      return m ? `R${Number(m[1]) + 1}` : "R1";
+    };
 
-    const tagText = upstreamLock
-      ? `${PILLAR_ZH[ps.pillar]} · ${pillarIdx}/${pillarCount} · 已选 ${upstreamLock}`
-      : `${PILLAR_ZH[ps.pillar]} · ${pillarIdx}/${pillarCount}`;
-
-    const footerHtml = mainCard
+    const trayHtml = trayCards.length
       ? `
-        <div class="fusion-dock${dockExtraCls}" id="fusion-dock">
-          ${pickedChipsHtml}
-          <button class="primary-btn" id="btn-fusion-main">${primaryBtnText}</button>
+        <div class="tray-dock${dockExtraCls}" id="tray-dock">
+          <div class="tray-cards">
+            ${trayCards
+              .map((tc) => {
+                const isChecked = checkedIds.includes(tc.card_id);
+                return `
+                  <div class="tray-chip pillar-${tc.pillar}${isChecked ? " checked" : ""}" data-tray-toggle="${esc(tc.card_id)}" title="点击勾选/取消参与融合">
+                    <span class="tc-check">${isChecked ? "✓" : ""}</span>
+                    <span class="tc-suit">${PILLAR_SUIT[tc.pillar] || "✦"}</span>
+                    <span>${esc(tc.title)}</span>
+                    <span class="tc-round">${roundLabelOf(tc.card_id)}</span>
+                    <button type="button" class="rm" data-tray-rm="${esc(tc.card_id)}" title="从卡槽移出">×</button>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+          <div class="tray-actions">
+            <button class="primary-btn" id="btn-tray-main" ${checkedIds.length === 0 ? "disabled" : ""}>${primaryBtnText}</button>
+          </div>
         </div>
         ${captionHtml ? `<div class="fusion-caption">${captionHtml}</div>` : ""}
       `
-      : `<div class="quiet-guide">点卡片选为主方向，点「+ 补充」可额外叠加</div>`;
+      : `<div class="quiet-guide">点卡片收入卡槽 · 可在两个维度间多轮换批筛选，并在卡槽跨轮次融合</div>`;
 
     container.innerHTML = `
       <div class="stage-bar">
         <div class="stage-bar-left">
-          <h2>选一个游戏方向</h2>
-          <span class="stage-tag">${esc(tagText)}</span>
+          <div class="pillar-tabs">${pillarTabsHtml}${morePillarHtml}</div>
+          <span class="stage-tag">第 ${ps.reroll_count + 1} 批 · 已看 ${s.seen_angle_ids?.length || aliveCards.length}/40 视角</span>
         </div>
         <div class="stage-bar-tools">
-          <button class="quiet-btn" id="btn-reroll">↻ 换一批</button>
-          ${s.active_pillar_index > 0 ? `<button class="quiet-btn" id="btn-unlock-p1">↶ 重选第 1 轮</button>` : ""}
+          <button class="quiet-btn gold-outline" id="btn-reroll">↻ 下一批筛选</button>
           ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">已筛除 (${deadCards.length})</button>` : ""}
         </div>
       </div>
 
       <section class="${gridCls}" id="card-table-grid">${cardsHtml}</section>
 
-      <footer class="fusion-footer">${footerHtml}</footer>
+      <footer class="fusion-footer">${trayHtml}</footer>
     `;
 
     attachCardGlint(container);
+
+    // 切换维度（保留卡槽）
+    container.querySelectorAll("[data-switch-pillar]").forEach((btn) => {
+      btn.onclick = async () => {
+        const target = btn.dataset.switchPillar;
+        if (target === ps.pillar) return;
+        playTone("pick");
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/switch-pillar`, {
+            pillar: target,
+          });
+          applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    });
+
+    const moreSel = $("s1-more-pillar");
+    if (moreSel) {
+      moreSel.onchange = async () => {
+        if (!moreSel.value) return;
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/switch-pillar`, {
+            pillar: moreSel.value,
+          });
+          applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      };
+    }
+
+    async function toggleCardInTray(cid) {
+      playTone("pick");
+      try {
+        if (trayIdSet.has(cid)) {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/remove`, {
+            card_id: cid,
+          });
+          state.trayCheckedIds = state.trayCheckedIds.filter((x) => x !== cid);
+          state.dealAnimKey = 0;
+          applySessionPayload(data, { autoFollowStage: false, triggerDeal: false });
+        } else {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/add`, {
+            card_id: cid,
+            deal_next: false,
+          });
+          if (state.trayCheckedIds.length < 4 && !state.trayCheckedIds.includes(cid)) {
+            state.trayCheckedIds.push(cid);
+          }
+          state.dealAnimKey = 0;
+          applySessionPayload(data, { autoFollowStage: false, triggerDeal: false });
+        }
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    }
 
     container.querySelectorAll(".play-card").forEach((cardEl) => {
       const cid = cardEl.dataset.cardId;
@@ -608,120 +694,94 @@
             openCardDetailModal(cardMap[cid]);
             return;
           }
-          if (actBtn.dataset.act === "toggle-sub") {
-            playTone("pick");
-            if (state.pickMainId === cid) state.pickMainId = null;
-            if (state.pickSubIds.includes(cid)) state.pickSubIds = state.pickSubIds.filter((x) => x !== cid);
-            else {
-              if (state.pickSubIds.length >= 2) {
-                toast("最多叠加 2 个补充点子", "err");
-                return;
-              }
-              state.pickSubIds.push(cid);
-            }
-            state.dealAnimKey = 0;
-            renderStep1(container);
+          if (actBtn.dataset.act === "toggle-tray") {
+            toggleCardInTray(cid);
             return;
           }
         }
-        playTone("pick");
-        state.pickSubIds = state.pickSubIds.filter((x) => x !== cid);
-        state.pickMainId = state.pickMainId === cid ? null : cid;
-        state.dealAnimKey = 0;
-        renderStep1(container);
+        toggleCardInTray(cid);
       });
     });
 
-    container.querySelectorAll("[data-rm]").forEach((btn) => {
-      btn.onclick = () => {
+    // 卡槽勾选参与融合 / 移出卡槽
+    container.querySelectorAll("[data-tray-toggle]").forEach((chip) => {
+      const cid = chip.dataset.trayToggle;
+      chip.onclick = (e) => {
+        if (e.target.closest("[data-tray-rm]")) return;
         playTone("pick");
-        const id = btn.dataset.rm;
-        if (state.pickMainId === id) state.pickMainId = null;
-        state.pickSubIds = state.pickSubIds.filter((x) => x !== id);
+        if (state.trayCheckedIds.includes(cid)) {
+          state.trayCheckedIds = state.trayCheckedIds.filter((x) => x !== cid);
+        } else {
+          if (state.trayCheckedIds.length >= 4) {
+            toast("单次融合最多勾选 4 张卡片", "err");
+            return;
+          }
+          state.trayCheckedIds.push(cid);
+        }
         state.dealAnimKey = 0;
         renderStep1(container);
+      };
+    });
+
+    container.querySelectorAll("[data-tray-rm]").forEach((btn) => {
+      btn.onclick = async (e) => {
+        e.stopPropagation();
+        await toggleCardInTray(btn.dataset.trayRm);
       };
     });
 
     $("btn-reroll").onclick = async () => {
       try {
         const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/reroll`, {});
-        state.pickMainId = null;
-        state.pickSubIds = [];
-        applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
-        toast("已换一批新的创意点子", "ok");
+        applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
       } catch (err) {
         toast(err.message, "err");
       }
     };
 
-    const unlockBtn = $("btn-unlock-p1");
-    if (unlockBtn) {
-      unlockBtn.onclick = async () => {
-        try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/unlock-pillar1`, {});
-          applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
-          toast("已回到第 1 轮，可以重新选择", "ok");
-        } catch (err) {
-          toast(err.message, "err");
-        }
-      };
-    }
-
     const redBtn = $("btn-view-red");
     if (redBtn) redBtn.onclick = () => openArchiveDrawer("boundary");
 
-    const fuseMainBtn = $("btn-fusion-main");
-    if (fuseMainBtn) fuseMainBtn.onclick = async () => {
-      if (!mainCard) return;
-      const dock = $("fusion-dock");
-      const btn = $("btn-fusion-main");
-      btn.disabled = true;
+    const trayMainBtn = $("btn-tray-main");
+    if (trayMainBtn) {
+      trayMainBtn.onclick = async () => {
+        if (!checkedIds.length) return;
+        const dock = $("tray-dock");
+        trayMainBtn.disabled = true;
 
-      if (primaryAction === "fuse") {
-        dock.classList.add("fusing");
-        playTone("fuse");
-        try {
-          const [data] = await Promise.all([
-            api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/fuse`, {
-              main_card_id: mainCard.card_id,
-              sub_card_ids: state.pickSubIds,
-            }),
-            new Promise((r) => setTimeout(r, 380)),
-          ]);
-          if (data.fusion_result?.overall === "INCOMPATIBLE") playTone("reject");
-          state.dealAnimKey = 0;
-          applySessionPayload(data, { autoFollowStage: false, triggerDeal: false });
-        } catch (err) {
-          dock.classList.remove("fusing");
-          btn.disabled = false;
-          toast(err.message, "err");
-        }
-      } else {
-        playTone("stamp");
-        btn.textContent = "正在进入下一步…";
-        try {
-          // 单卡直通：自动先完成检查再锁定，避免用户无意义点两次
-          if (primaryAction === "single_confirm") {
-            await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/fuse`, {
-              main_card_id: mainCard.card_id,
-              sub_card_ids: [],
+        if (primaryAction === "fuse") {
+          playTone("fuse");
+          try {
+            const [data] = await Promise.all([
+              api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/fuse`, {
+                card_ids: checkedIds,
+              }),
+              new Promise((r) => setTimeout(r, 320)),
+            ]);
+            if (data.fusion_result?.overall === "INCOMPATIBLE") playTone("reject");
+            state.dealAnimKey = 0;
+            applySessionPayload(data, { autoFollowStage: false, triggerDeal: false });
+          } catch (err) {
+            trayMainBtn.disabled = false;
+            toast(err.message, "err");
+          }
+        } else {
+          playTone("stamp");
+          trayMainBtn.textContent = "锁定并生成评审中…";
+          try {
+            const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/commit`, {
+              card_ids: checkedIds,
             });
+            applySessionPayload(data, { autoFollowStage: true, triggerDeal: false });
+            toast("已锁定卡槽融合组合，进入团队评审", "ok");
+          } catch (err) {
+            trayMainBtn.disabled = false;
+            if (dock) dock.classList.add("rejected");
+            toast(err.message, "err");
           }
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/confirm`, {});
-          const movedToNextRound = data.session.stage === "STEP1_CARD_PICK";
-          if (movedToNextRound) {
-            state.pickMainId = null;
-            state.pickSubIds = [];
-          }
-          applySessionPayload(data, { autoFollowStage: true, triggerDeal: movedToNextRound });
-          toast(movedToNextRound ? "第 1 轮已定，已生成第 2 轮创意牌" : "方向已定，已生成方案评审意见", "ok");
-        } catch (err) {
-          btn.disabled = false;
-          toast(err.message, "err");
         }
-      }
-    };
+      };
+    }
   }
 
   function openCardDetailModal(card) {
@@ -1480,16 +1540,237 @@
     };
   }
 
-  function openModal(title, subtitle, html) {
+  /* ---------------- Agent 热插拔模型设置弹窗 ---------------- */
+  async function openAgentSettingsModal() {
+    let cfg;
+    try {
+      cfg = await api("GET", "/api/settings/agents");
+    } catch (err) {
+      toast(`读取设置失败：${err.message}`, "err");
+      return;
+    }
+
+    let forceMock = Boolean(cfg.force_mock);
+    const agents = (cfg.agents || []).map((a) => ({ ...a, _expanded: false, _newKey: "" }));
+
+    function renderSettingsBody() {
+      const groups = ["创意发牌", "策划与评审", "设计展开与体检"];
+      const listHtml = groups
+        .map((g) => {
+          const rows = agents
+            .map((a, idx) => ({ a, idx }))
+            .filter(({ a }) => a.group === g)
+            .map(({ a, idx }) => {
+              const providerOpts =
+                a.adapter === "cli"
+                  ? ["claude-cli", "codex-cli", "gemini-cli"]
+                  : a.adapter === "mock"
+                    ? ["mock"]
+                    : ["openai", "anthropic", "google", "deepseek", "custom"];
+              const curProv = providerOpts.includes(a.adapter === "cli" ? a.runtime : a.provider)
+                ? a.adapter === "cli"
+                  ? a.runtime
+                  : a.provider
+                : providerOpts[0];
+
+              return `
+                <div class="agent-row" data-ag-idx="${idx}">
+                  <div class="agent-row-name">
+                    <span class="status-dot ${a.adapter === "mock" || forceMock ? "warn" : a.has_api_key || a.adapter === "cli" ? "ok" : "danger"}"></span>
+                    <span>${esc(a.label)}</span>
+                  </div>
+                  <select class="select-box" data-ag-field="adapter" data-ag-idx="${idx}" ${forceMock ? "disabled" : ""}>
+                    <option value="api" ${a.adapter === "api" ? "selected" : ""}>API</option>
+                    <option value="cli" ${a.adapter === "cli" ? "selected" : ""}>CLI</option>
+                    <option value="mock" ${a.adapter === "mock" ? "selected" : ""}>Mock</option>
+                  </select>
+                  <select class="select-box" data-ag-field="provider" data-ag-idx="${idx}" ${forceMock || a.adapter === "mock" ? "disabled" : ""}>
+                    ${providerOpts.map((p) => `<option value="${p}" ${curProv === p ? "selected" : ""}>${p}</option>`).join("")}
+                  </select>
+                  <input class="input" list="model-presets" data-ag-field="model" data-ag-idx="${idx}" value="${esc(a.model)}" placeholder="指定模型名" ${forceMock || a.adapter === "mock" ? "disabled" : ""} />
+                  <button type="button" class="agent-row-expand" data-ag-expand="${idx}" title="配置接口地址与密钥">${a._expanded ? "▾" : "⋯"}</button>
+                  ${
+                    a._expanded
+                      ? `
+                        <div class="agent-extra">
+                          <input class="input" data-ag-field="api_base" data-ag-idx="${idx}" value="${esc(a.api_base || "")}" placeholder="接口地址 (如 https://api.openai.com/v1)" />
+                          <input class="input" data-ag-field="api_key_env" data-ag-idx="${idx}" value="${esc(a.api_key_env || "OPENAI_API_KEY")}" placeholder="密钥环境变量名" />
+                          <input class="input" type="password" data-ag-field="_newKey" data-ag-idx="${idx}" value="${esc(a._newKey || "")}" placeholder="${a.has_api_key ? "已配密钥（留空保持不变）" : "直接输入 API Key（可选）"}" />
+                        </div>
+                      `
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("");
+          return `<div class="agent-group-title">${g}</div>${rows}`;
+        })
+        .join("");
+
+      const bodyHtml = `
+        <datalist id="model-presets">
+          <option value="gpt-4.1"></option>
+          <option value="gpt-4o"></option>
+          <option value="o3-mini"></option>
+          <option value="claude-sonnet-4-20250514"></option>
+          <option value="claude-3-7-sonnet-latest"></option>
+          <option value="gemini-2.5-pro"></option>
+          <option value="gemini-2.5-flash"></option>
+          <option value="deepseek-chat"></option>
+          <option value="deepseek-reasoner"></option>
+          <option value="qwen-max"></option>
+        </datalist>
+
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap;">
+          <div class="mode-switch">
+            <button type="button" id="set-mode-mock" class="${forceMock ? "active" : ""}">离线仿真 (Mock)</button>
+            <button type="button" id="set-mode-live" class="${!forceMock ? "active" : ""}">实时模型 (热插拔)</button>
+          </div>
+          <span class="panel-hint">${forceMock ? "当前离线演示，切至「实时模型」即可逐个指定模型" : "保存后零重启立即热切换生效"}</span>
+        </div>
+
+        ${
+          !forceMock
+            ? `
+              <div class="settings-quick">
+                <div class="agent-group-title" style="margin-top:0;">一键统一配置全部 Agent</div>
+                <div class="settings-quick-row">
+                  <select id="q-adapter" class="select-box">
+                    <option value="api">API</option>
+                    <option value="cli">CLI</option>
+                    <option value="mock">Mock</option>
+                  </select>
+                  <input id="q-model" class="input" list="model-presets" placeholder="模型名（如 gpt-4.1）" />
+                  <input id="q-base" class="input" placeholder="接口地址（可选）" />
+                  <input id="q-key" type="password" class="input" placeholder="统一 API Key（可选）" />
+                  <button type="button" id="q-apply" class="quiet-btn gold-outline">套用全部</button>
+                </div>
+              </div>
+            `
+            : ""
+        }
+
+        <div style="display:flex; flex-direction:column; gap:7px;">${listHtml}</div>
+
+        <div class="form-footer modal-sticky-footer">
+          <button type="button" class="ghost-btn" id="set-cancel">取消</button>
+          <button type="button" class="primary-btn" id="set-save">保存并立即生效</button>
+        </div>
+      `;
+
+      openModal("Agent 模型热插拔设置", "每个角色均可独立指定底座类型与模型，零重启即时生效", bodyHtml, { wide: true });
+
+      $("set-mode-mock").onclick = () => {
+        forceMock = true;
+        renderSettingsBody();
+      };
+      $("set-mode-live").onclick = () => {
+        forceMock = false;
+        renderSettingsBody();
+      };
+
+      const qApply = $("q-apply");
+      if (qApply) {
+        qApply.onclick = () => {
+          const adp = $("q-adapter").value;
+          const mdl = $("q-model").value.trim();
+          const base = $("q-base").value.trim();
+          const key = $("q-key").value.trim();
+          agents.forEach((a) => {
+            a.adapter = adp;
+            if (adp === "cli") a.runtime = "codex-cli";
+            if (mdl) a.model = mdl;
+            if (base) a.api_base = base;
+            if (key) {
+              a._newKey = key;
+              a.has_api_key = true;
+            }
+          });
+          toast("已填入全部 Agent，点「保存并立即生效」应用", "ok");
+          renderSettingsBody();
+        };
+      }
+
+      $("modal-body")
+        .querySelectorAll("[data-ag-field]")
+        .forEach((el) => {
+          const idx = Number(el.dataset.agIdx);
+          const field = el.dataset.agField;
+          const onChange = () => {
+            const val = el.value;
+            if (field === "adapter") {
+              agents[idx].adapter = val;
+              if (val === "cli" && !["claude-cli", "codex-cli", "gemini-cli"].includes(agents[idx].runtime)) {
+                agents[idx].runtime = "codex-cli";
+              }
+              renderSettingsBody();
+            } else if (field === "provider") {
+              if (agents[idx].adapter === "cli") agents[idx].runtime = val;
+              agents[idx].provider = val;
+            } else {
+              agents[idx][field] = val;
+            }
+          };
+          el.addEventListener(el.tagName === "SELECT" ? "change" : "input", onChange);
+        });
+
+      $("modal-body")
+        .querySelectorAll("[data-ag-expand]")
+        .forEach((btn) => {
+          btn.onclick = () => {
+            const idx = Number(btn.dataset.agExpand);
+            agents[idx]._expanded = !agents[idx]._expanded;
+            renderSettingsBody();
+          };
+        });
+
+      $("set-cancel").onclick = closeModal;
+      $("set-save").onclick = async () => {
+        const saveBtn = $("set-save");
+        saveBtn.disabled = true;
+        saveBtn.textContent = "正在热更新…";
+        try {
+          const payload = {
+            force_mock: forceMock,
+            agents: agents.map((a) => ({
+              key: a.key,
+              adapter: a.adapter,
+              provider: a.provider,
+              runtime: a.runtime,
+              model: a.model,
+              api_base: a.api_base,
+              api_key_env: a.api_key_env,
+              ...(a._newKey ? { api_key: a._newKey } : {}),
+            })),
+          };
+          await api("POST", "/api/settings/agents", payload);
+          state.meta = await api("GET", "/api/meta");
+          closeModal();
+          toast(forceMock ? "已切换为离线仿真模式" : "Agent 模型配置已热更新生效", "ok");
+        } catch (err) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = "保存并立即生效";
+          toast(err.message, "err");
+        }
+      };
+    }
+
+    renderSettingsBody();
+  }
+
+  function openModal(title, subtitle, html, { wide = false } = {}) {
     $("modal-title").textContent = title;
     $("modal-subtitle").textContent = subtitle || "";
     $("modal-body").innerHTML = html;
+    $("modal-box").classList.toggle("wide", Boolean(wide));
     $("modal-backdrop").classList.remove("hidden");
     $("modal-box").classList.remove("hidden");
   }
   function closeModal() {
     $("modal-backdrop").classList.add("hidden");
     $("modal-box").classList.add("hidden");
+    $("modal-box").classList.remove("wide");
   }
   function closeDrawer() {
     $("drawer-backdrop").classList.add("hidden");
@@ -1511,6 +1792,7 @@
     $("btn-close-modal").onclick = closeModal;
     $("modal-backdrop").onclick = closeModal;
     $("btn-archive").onclick = () => openArchiveDrawer("boundary");
+    $("btn-settings").onclick = () => openAgentSettingsModal();
     $("btn-sound").onclick = () => {
       state.soundOn = !state.soundOn;
       renderTopbar();
@@ -1532,6 +1814,7 @@
         state.viewStep = "step0";
         renderAll();
       }
+      if (location.hash === "#settings") openAgentSettingsModal();
     } catch (err) {
       toast(`加载失败：${err.message}`, "err");
     }
