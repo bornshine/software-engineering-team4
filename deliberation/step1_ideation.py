@@ -77,7 +77,7 @@ def draw_and_screen_pillar_cards(
         sys_prompt = (
             "你是独立游戏思维风暴创意策划。只根据给定的单纯切入角度与用户题材自由发散，给出真正有脑洞、互不雷同的游戏点子，绝不写空洞套话。"
             "严格返回 JSON：{title, pitch, card_role_hint, core_verb, tension_tradeoff, angle_hook}；"
-            "其中 pitch 是一段 45~70 字自然流畅、完整讲清「玩什么 + 有趣/纠结在哪」的一句话，不要分条；总字数<=220字。"
+            "其中 pitch 必须是一句 24~38 字精炼有力的核心点子（说清怎么玩和纠结点，零废话）；总字数<=180字。"
         )
         payload: Dict[str, Any] = {
             "project_id": boundary.project_id,

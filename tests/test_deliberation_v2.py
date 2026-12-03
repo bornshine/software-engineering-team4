@@ -208,7 +208,8 @@ class TestDeliberationV2(unittest.TestCase):
         self.assertEqual(len({c.pitch for c in p1_cards}), 5)
         self.assertEqual(len({c.title for c in p1_cards}), 5)
         for c in p1_cards:
-            self.assertGreaterEqual(len(c.pitch), 35)
+            self.assertGreaterEqual(len(c.pitch), 20)
+            self.assertLessEqual(len(c.pitch), 48)
 
         sess = eng.step1_unlock_pillar1("diverge-proj")
         self.assertEqual(sess.active_pillar_index, 0)

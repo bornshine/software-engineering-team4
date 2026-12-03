@@ -189,20 +189,51 @@ html, body {
 .ghost-btn:hover:not(:disabled) { border-color: var(--border-strong); color: var(--text); }
 .ghost-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 
-/* ---------------- 主舞台（自然舒展，拒绝上下尴尬扯裂） ---------------- */
+/* ---------------- 主舞台（紧凑聚焦，零冗余大留白） ---------------- */
 .stage {
   flex: 1;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 22px;
-  padding: 6px 0 10px;
+  gap: 18px;
+  padding: 4px 0 8px;
+}
+
+.stage-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.stage-bar-left {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.stage-bar h2 {
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  color: #f5f2eb;
+}
+.stage-tag {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  letter-spacing: 0.03em;
+}
+.stage-bar-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .cue-block { text-align: center; }
-.cue-block h2 { font-size: 22px; font-weight: 500; letter-spacing: 0.08em; color: #f5f2eb; }
-.cue-block p { margin-top: 7px; font-size: 13.5px; color: var(--text-muted); letter-spacing: 0.02em; }
-.cue-tools { margin-top: 12px; display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center; }
+.cue-block h2 { font-size: 21px; font-weight: 500; letter-spacing: 0.06em; color: #f5f2eb; }
+.cue-block p { margin-top: 6px; font-size: 13px; color: var(--text-muted); letter-spacing: 0.02em; }
 
 .status-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .status-dot.ok { background: var(--ok); }
@@ -251,21 +282,21 @@ html, body {
   100% { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* ---------------- Step 0 · 极简灵感契约牌（单卡居中，可选设定按需折叠） ---------------- */
+/* ---------------- Step 0 · 极简灵感入口 ---------------- */
 .step0-wrap {
   width: 100%;
-  max-width: 720px;
+  max-width: 680px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 16px;
 }
 
 .contract-card {
-  padding: 26px 30px 24px;
+  padding: 22px 24px 20px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
 .card-ribbon {
@@ -399,8 +430,8 @@ html, body {
 }
 
 .play-card {
-  min-height: 292px;
-  padding: 20px 19px 16px;
+  min-height: 222px;
+  padding: 18px 18px 14px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -468,8 +499,9 @@ html, body {
 .card-chip-btn:hover { border-color: var(--gold-border-soft); color: var(--gold); background: rgba(212, 180, 117, 0.07); }
 .card-chip-btn.active { background: var(--gold-soft); border-color: var(--gold-border); color: var(--gold); }
 
-/* 底部实体凹槽融合台 */
-.fusion-footer { display: flex; flex-direction: column; align-items: center; gap: 9px; }
+/* 底部融合操作条：未选卡时不占空白占位槽，选中后紧凑浮现 */
+.fusion-footer { display: flex; flex-direction: column; align-items: center; gap: 8px; min-height: 54px; justify-content: center; }
+.quiet-guide { font-size: 13px; color: var(--text-muted); letter-spacing: 0.02em; text-align: center; }
 
 @keyframes fusionSweep {
   0% { background-position: -180% 0; }
@@ -533,17 +565,17 @@ html, body {
 }
 .section-label-row h3 { font-size: 13px; font-weight: 500; letter-spacing: 0.08em; color: var(--text-sub); }
 
-.opinion-spread { display: flex; gap: 16px; flex-wrap: wrap; justify-content: center; }
+.opinion-spread { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
 .opinion-card {
-  width: 326px; min-height: 184px; padding: 19px 20px 15px;
-  display: flex; flex-direction: column; justify-content: space-between; gap: 12px;
+  padding: 16px 18px 14px;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 10px;
 }
 .opinion-card.decided { opacity: 0.56; border-color: rgba(108, 184, 140, 0.25); }
-.opinion-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-muted); }
-.opinion-role { display: inline-flex; align-items: center; gap: 6px; color: var(--gold); letter-spacing: 0.05em; }
-.opinion-body { font-size: 13px; color: var(--text); line-height: 1.65; }
-.opinion-alt { font-size: 12px; color: var(--text-muted); margin-top: 6px; line-height: 1.55; }
-.opinion-actions { display: flex; gap: 7px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.05); }
+.opinion-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-muted); }
+.opinion-role { display: inline-flex; align-items: center; gap: 6px; color: var(--gold); letter-spacing: 0.04em; }
+.opinion-body { font-size: 13.5px; color: var(--text); line-height: 1.62; }
+.opinion-alt { font-size: 12.5px; color: var(--text-muted); margin-top: 6px; line-height: 1.55; }
+.opinion-actions { display: flex; gap: 7px; flex-wrap: wrap; padding-top: 10px; border-top: 1px solid rgba(255, 255, 255, 0.055); }
 
 .sev-pill { padding: 2px 8px; border-radius: 999px; font-size: 10.5px; letter-spacing: 0.05em; }
 .sev-pill.hard { background: var(--danger-soft); color: var(--danger); }
@@ -582,64 +614,40 @@ html, body {
   border: 1px solid var(--border); font-size: 12px; color: var(--text-sub);
 }
 
-/* 实体牌堆（Step 3 未展开 / Step 5 交付牌盒） */
-.deck-stack {
-  position: relative;
-  width: 188px; height: 248px; border-radius: 15px;
-  background: linear-gradient(160deg, #1d1f25 0%, #14161a 100%);
-  border: 1px solid var(--gold-border-soft);
-  box-shadow: 0 5px 0 #14161a, 0 6px 0 rgba(255, 255, 255, 0.06), 0 11px 0 #111317, 0 12px 0 rgba(255, 255, 255, 0.045), 0 22px 44px rgba(0, 0, 0, 0.58);
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
-  text-align: center; padding: 18px; cursor: pointer; transition: transform 0.22s ease, border-color 0.22s ease;
+/* Step 3 待生成清单预览 & 已展开卡片 */
+.outline-preview-card { padding: 20px 22px; display: flex; flex-direction: column; gap: 16px; }
+.outline-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.outline-group { display: flex; flex-direction: column; gap: 8px; }
+.outline-group-title { font-size: 12px; color: var(--gold); letter-spacing: 0.04em; }
+.outline-item {
+  padding: 10px 13px; border-radius: 10px; background: var(--surface-well); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 2px;
 }
-.deck-stack::after {
-  content: ""; position: absolute; inset: 9px; border-radius: 9px;
-  border: 1px solid rgba(212, 180, 117, 0.22); pointer-events: none;
-}
-.deck-stack:hover { transform: translateY(-5px); border-color: var(--gold); }
-.deck-emblem {
-  width: 44px; height: 44px; border-radius: 50%; border: 1px solid rgba(212, 180, 117, 0.42);
-  display: grid; place-items: center; color: var(--gold); font-size: 18px;
-}
-.deck-stack strong { font-size: 13.5px; font-weight: 500; letter-spacing: 0.08em; color: var(--text); }
-.deck-stack span { font-size: 11px; color: var(--text-muted); }
+.outline-item strong { font-size: 13px; font-weight: 500; color: var(--text); }
+.outline-item span { font-size: 12px; color: var(--text-muted); }
 
-.deck-spread-row { display: flex; gap: 16px; flex-wrap: wrap; justify-content: center; }
+.deck-spread-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px; }
 .tree-play-card {
-  width: 254px; min-height: 172px; padding: 18px 19px 15px;
-  display: flex; flex-direction: column; justify-content: space-between; cursor: pointer;
+  min-height: 148px; padding: 16px 17px 13px;
+  display: flex; flex-direction: column; justify-content: space-between; gap: 10px; cursor: pointer;
 }
 .tree-play-card:hover { transform: translateY(-4px); border-color: var(--gold-border-soft); }
-.tree-play-card h4 { font-size: 15px; font-weight: 500; color: #f2efe8; margin: 8px 0 6px; }
-.tree-play-card p { font-size: 12px; color: var(--text-muted); line-height: 1.62; }
+.tree-play-card h4 { font-size: 15px; font-weight: 500; color: #f2efe8; margin: 7px 0 5px; }
+.tree-play-card p { font-size: 12.5px; color: var(--text-muted); line-height: 1.6; }
 
-.echo-card-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
-.echo-play-card { padding: 15px 17px; display: flex; flex-direction: column; gap: 7px; }
-.echo-play-card h4 { font-size: 12px; font-weight: 500; color: var(--gold); letter-spacing: 0.06em; }
-.echo-play-card p { font-size: 12px; color: var(--text-sub); line-height: 1.64; }
+.echo-card-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.echo-play-card { padding: 13px 15px; display: flex; flex-direction: column; gap: 5px; }
+.echo-play-card h4 { font-size: 12px; font-weight: 500; color: var(--gold); letter-spacing: 0.04em; }
+.echo-play-card p { font-size: 12.5px; color: var(--text-sub); line-height: 1.6; }
 
-.audit-seal-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 13px; }
-.audit-seal-card { padding: 14px 17px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; color: var(--text-sub); }
+.audit-seal-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 11px; }
+.audit-seal-card { padding: 13px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 13px; color: var(--text-sub); }
 
-.signoff-layout { display: flex; align-items: center; justify-content: center; gap: 28px; flex-wrap: wrap; }
-.signoff-card { flex: 1; min-width: 340px; max-width: 720px; padding: 24px 26px; display: flex; flex-direction: column; gap: 15px; }
-
-.wax-seal-btn {
-  width: 144px; height: 144px; border-radius: 50%;
-  border: 1px solid rgba(212, 180, 117, 0.45);
-  background: radial-gradient(circle, rgba(212, 180, 117, 0.14) 0%, rgba(18, 19, 22, 0.92) 72%);
-  display: grid; place-items: center; cursor: pointer;
-  transition: transform 0.2s ease, box-shadow 0.2s ease; flex-shrink: 0;
-}
-.wax-seal-btn:hover:not(:disabled) { transform: scale(1.04); box-shadow: 0 0 34px rgba(212, 180, 117, 0.22); }
-.wax-seal-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.wax-seal-core {
-  width: 100px; height: 100px; border-radius: 50%; background: var(--gold); color: #151412;
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
-  box-shadow: 0 10px 24px rgba(212, 180, 117, 0.28);
-}
-.wax-seal-core strong { font-size: 16.5px; font-weight: 600; letter-spacing: 0.12em; }
-.wax-seal-core span { font-size: 10.5px; opacity: 0.8; }
+.signoff-card { width: 100%; max-width: 820px; margin: 0 auto; padding: 22px 24px; display: flex; flex-direction: column; gap: 14px; }
+.signoff-echo-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.signoff-pitch { font-size: 14px; color: var(--text); line-height: 1.65; }
+.signoff-bar { display: flex; align-items: center; gap: 12px; padding-top: 8px; border-top: 1px solid rgba(255, 255, 255, 0.06); flex-wrap: wrap; }
+.signoff-bar .input { flex: 1; min-width: 220px; }
 
 .sha-box {
   font-family: var(--font-mono); font-size: 11.5px; color: var(--gold);
@@ -704,7 +712,7 @@ html, body {
   .app-shell { padding: 16px 18px 24px; }
   .topbar { grid-template-columns: 1fr auto; }
   .step-nav { display: none; }
-  .card-table-grid, .card-table-grid.cols-3, .echo-card-grid, .audit-seal-grid, .duel-arena, .ab-card-pair, .field-grid, .field-grid.cols-3 {
+  .card-table-grid, .card-table-grid.cols-3, .echo-card-grid, .audit-seal-grid, .duel-arena, .ab-card-pair, .field-grid, .field-grid.cols-3, .outline-cols, .signoff-echo-grid {
     grid-template-columns: 1fr;
   }
 }

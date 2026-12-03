@@ -294,74 +294,68 @@
     else renderStep5(stage);
   }
 
-  /* ---------------- Step 0 · 写灵感（极简入口，零专业术语） ---------------- */
+  /* ---------------- Step 0 · 写灵感（零废话、零重复标题） ---------------- */
   function renderStep0(container) {
     let optOpen = false;
     let pickedPillars = [];
 
     container.innerHTML = `
       <section class="step0-wrap">
-        <div class="cue-block">
-          <h2>写下你的游戏想法</h2>
-          <p>不需要写得很完整，先写几句核心脑洞，系统会自动帮你发散出几个玩法方向</p>
+        <div class="stage-bar">
+          <div class="stage-bar-left">
+            <h2>你的游戏想法</h2>
+          </div>
+          <div class="stage-bar-tools">
+            <button class="quiet-btn" id="s0-fill-demo">填入示例</button>
+          </div>
         </div>
 
         <div class="game-card gold-card contract-card">
-          <div class="card-ribbon">
-            <span class="ribbon-tag">✦ 你的游戏想法</span>
-            <button class="quiet-btn" id="s0-fill-demo">试试示例想法</button>
-          </div>
-
           <textarea
             id="s0-nl"
             class="hero-textarea"
-            placeholder="想到什么就直接写在这里，比如：想做一个雨夜复古当铺小游戏，客人来典当记忆换线索，但我每收下一段记忆都会忘掉一件关于自己的往事……"
+            placeholder="例如：雨夜复古当铺，客人来典当记忆换情报，我每收下一段回忆都会忘掉一件自己的往事……"
           ></textarea>
 
-          <div>
-            <button type="button" class="opt-toggle" id="s0-opt-toggle">
-              <span id="s0-opt-caret">▸</span> 更多设置（项目名称、开发规模、创意方式、侧重方向，均可不填）
-            </button>
-
-            <div id="s0-opt-panel" class="opt-panel hidden">
-              <div class="field-grid cols-3">
-                <div class="field">
-                  <label>项目名称</label>
-                  <input id="s0-name" class="input" placeholder="留空则自动起名" />
-                </div>
-                <div class="field">
-                  <label>开发规模</label>
-                  <select id="s0-scope" class="select-box">
-                    <option value="indie_stylized_2d">小型 2D 独立游戏（推荐）</option>
-                    <option value="micro_2d">超轻量 2D 小游戏</option>
-                    <option value="indie_light_25d">轻 2.5D 风格化游戏</option>
-                  </select>
-                </div>
-                <div class="field">
-                  <label>创意方式</label>
-                  <select id="s0-ideation" class="select-box">
-                    <option value="auto">自动决定（推荐）</option>
-                    <option value="diverge">头脑风暴（给 5 个不同方向）</option>
-                    <option value="refine">紧扣原设（保留原意 + 2 个微调）</option>
-                  </select>
-                </div>
-                <div class="field full">
-                  <label>最看重哪些方向<span class="field-note">（最多选 2 项，优先级高的自动排在最左；不选则自动判断）</span></label>
-                  <div class="pillar-picker" id="s0-pillars"></div>
-                </div>
+          <div id="s0-opt-panel" class="opt-panel hidden">
+            <div class="field-grid cols-3">
+              <div class="field">
+                <label>项目名称</label>
+                <input id="s0-name" class="input" placeholder="留空自动起名" />
+              </div>
+              <div class="field">
+                <label>开发规模</label>
+                <select id="s0-scope" class="select-box">
+                  <option value="indie_stylized_2d">小型 2D 独立游戏</option>
+                  <option value="micro_2d">超轻量 2D 小游戏</option>
+                  <option value="indie_light_25d">轻 2.5D 风格化</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>创意方式</label>
+                <select id="s0-ideation" class="select-box">
+                  <option value="auto">自动判断</option>
+                  <option value="diverge">头脑风暴（5 方向）</option>
+                  <option value="refine">紧扣原设（3 方向）</option>
+                </select>
+              </div>
+              <div class="field full">
+                <label>优先方向<span class="field-note">（最多选 2 项，优先级高靠左）</span></label>
+                <div class="pillar-picker" id="s0-pillars"></div>
               </div>
             </div>
           </div>
 
           <div class="form-footer">
-            <span class="panel-hint" id="s0-hint">其余选项留空时，系统会根据你的想法自动安排</span>
+            <button type="button" class="opt-toggle" id="s0-opt-toggle">
+              <span id="s0-opt-caret">▸</span> 更多设置<span id="s0-opt-summary" class="field-note"></span>
+            </button>
             <button id="s0-submit" class="primary-btn">生成创意牌 →</button>
           </div>
         </div>
       </section>
     `;
 
-    // 动态排序：已选方向永远按优先级 1 > 2 排在最左侧，未选的排在分隔符后面
     function renderPillarChips() {
       const box = $("s0-pillars");
       box.innerHTML = "";
@@ -377,7 +371,7 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "pillar-chip picked";
-        btn.title = "点击取消选择";
+        btn.title = "点击取消";
         btn.textContent = `${idx + 1}. ${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
         btn.onclick = () => {
           playTone("pick");
@@ -398,23 +392,20 @@
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "pillar-chip";
-        btn.title = "点击设为优先方向";
+        btn.title = "点击设为优先";
         btn.textContent = `${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
         btn.onclick = () => {
           playTone("pick");
-          if (pickedPillars.length >= 2) {
-            pickedPillars = [pickedPillars[0], p];
-          } else {
-            pickedPillars.push(p);
-          }
+          if (pickedPillars.length >= 2) pickedPillars = [pickedPillars[0], p];
+          else pickedPillars.push(p);
           renderPillarChips();
         };
         box.appendChild(btn);
       });
 
-      $("s0-hint").textContent = pickedPillars.length
-        ? `当前优先方向：${pickedPillars.map((p, i) => `${i + 1}.${PILLAR_ZH[p]}`).join(" > ")}`
-        : "其余选项留空时，系统会根据你的想法自动安排";
+      $("s0-opt-summary").textContent = pickedPillars.length
+        ? ` · ${pickedPillars.map((p) => PILLAR_ZH[p]).join(" > ")}`
+        : "";
     }
     renderPillarChips();
 
@@ -533,78 +524,76 @@
       .join("");
 
     let dockExtraCls = "";
-    let captionHtml = "点击任意卡片选为「主方向」，也可以点「+ 补充」额外叠加 1~2 个点子";
-    let primaryBtnText = "请先选一张卡片";
+    let captionHtml = "";
+    let primaryBtnText = "";
     let primaryAction = "single_confirm";
 
     if (mainCard) {
       if (subCards.length === 0) {
-        captionHtml = "只选 1 个主方向可直接进入下一步，也可以继续点「+ 补充」组合更多想法";
-        primaryBtnText = pillarIdx < pillarCount ? "选定此方向，进入下一轮 →" : "选定此方向，开始评审 →";
+        primaryBtnText = pillarIdx < pillarCount ? "下一步 →" : "进入评审 →";
         primaryAction = "single_confirm";
       } else if (!selectionMatchesFusion) {
-        captionHtml = "已叠加补充点子，先点右侧按钮检查这几个想法之间会不会互相打架";
-        primaryBtnText = "检查能否搭配";
+        primaryBtnText = "检查搭配";
         primaryAction = "fuse";
       } else if (fusion.overall === "COMPATIBLE") {
         dockExtraCls = " compatible";
-        const reason = fusion.pair_results[0]?.reason || "这几个点子互相配合得很顺，没有玩法冲突。";
-        captionHtml = `<span class="ok">✓ 可以很好搭配</span> · ${esc(reason)}`;
-        primaryBtnText = pillarIdx < pillarCount ? "确认组合，进入下一轮 →" : "确认组合，开始评审 →";
+        captionHtml = `<span class="ok">✓ 搭配通过</span>`;
+        primaryBtnText = pillarIdx < pillarCount ? "下一步 →" : "进入评审 →";
         primaryAction = "confirm";
       } else if (fusion.overall === "ADAPTABLE") {
         const cons = fusion.pair_results.map((p) => p.adaptation_constraint).filter(Boolean).join("；");
-        captionHtml = `<span class="warn">⚠ 可以搭配，但需注意：</span>${esc(cons)}`;
-        primaryBtnText = "了解并继续 →";
+        captionHtml = `<span class="warn">⚠ 注意：</span>${esc(cons)}`;
+        primaryBtnText = "继续 →";
         primaryAction = "confirm";
       } else {
         dockExtraCls = " rejected";
         const bad = fusion.pair_results.find((p) => p.verdict === "INCOMPATIBLE");
-        captionHtml = `<span class="danger">✕ 这几张思路冲突</span> · ${esc(bad?.reason || "节奏或定位互相冲突，建议换一张补充卡")}`;
+        captionHtml = `<span class="danger">✕ 冲突：</span>${esc(bad?.reason || "建议更换补充卡")}`;
         primaryBtnText = "重新检查";
         primaryAction = "fuse";
       }
     }
 
-    const subSlotsHtml = [0, 1]
-      .map((idx) => {
-        const sc = subCards[idx];
-        return sc
-          ? `<div class="slot-chip"><span class="tag">补充</span><span>${esc(sc.title)}</span><button class="rm" data-rm="${esc(sc.card_id)}" title="移除">×</button></div>`
-          : `<div class="slot-chip empty">+ 可选补充</div>`;
-      })
-      .join('<span class="fusion-op">＋</span>');
+    const pickedChipsHtml = mainCard
+      ? [
+          `<div class="slot-chip"><span class="tag">主</span><span>${esc(mainCard.title)}</span><button class="rm" data-rm="${esc(mainCard.card_id)}" title="移除">×</button></div>`,
+          ...subCards.map(
+            (sc) =>
+              `<span class="fusion-op">＋</span><div class="slot-chip"><span class="tag">补</span><span>${esc(sc.title)}</span><button class="rm" data-rm="${esc(sc.card_id)}" title="移除">×</button></div>`
+          ),
+        ].join("")
+      : "";
 
-    const subtitleText = upstreamLock
-      ? `第 ${pillarIdx}/${pillarCount} 轮 · 侧重「${PILLAR_ZH[ps.pillar]}」方向 · 已选定：${upstreamLock}`
-      : `第 ${pillarIdx}/${pillarCount} 轮 · 侧重「${PILLAR_ZH[ps.pillar]}」方向 · ${IDEATION_ZH[s.boundary.ideation_mode] || "多角度发散脑洞"}`;
+    const tagText = upstreamLock
+      ? `${PILLAR_ZH[ps.pillar]} · ${pillarIdx}/${pillarCount} · 已选 ${upstreamLock}`
+      : `${PILLAR_ZH[ps.pillar]} · ${pillarIdx}/${pillarCount}`;
+
+    const footerHtml = mainCard
+      ? `
+        <div class="fusion-dock${dockExtraCls}" id="fusion-dock">
+          ${pickedChipsHtml}
+          <button class="primary-btn" id="btn-fusion-main">${primaryBtnText}</button>
+        </div>
+        ${captionHtml ? `<div class="fusion-caption">${captionHtml}</div>` : ""}
+      `
+      : `<div class="quiet-guide">点卡片选为主方向，点「+ 补充」可额外叠加</div>`;
 
     container.innerHTML = `
-      <div class="cue-block">
-        <h2>挑一个你最喜欢的游戏方向</h2>
-        <p>${esc(subtitleText)}</p>
-        <div class="cue-tools">
-          <button class="quiet-btn" id="btn-reroll">↻ 换一批新点子</button>
-          ${s.active_pillar_index > 0 ? `<button class="quiet-btn" id="btn-unlock-p1">↶ 返回重选第 1 轮</button>` : ""}
-          ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">被筛掉的方案 (${deadCards.length})</button>` : ""}
+      <div class="stage-bar">
+        <div class="stage-bar-left">
+          <h2>选一个游戏方向</h2>
+          <span class="stage-tag">${esc(tagText)}</span>
+        </div>
+        <div class="stage-bar-tools">
+          <button class="quiet-btn" id="btn-reroll">↻ 换一批</button>
+          ${s.active_pillar_index > 0 ? `<button class="quiet-btn" id="btn-unlock-p1">↶ 重选第 1 轮</button>` : ""}
+          ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">已筛除 (${deadCards.length})</button>` : ""}
         </div>
       </div>
 
       <section class="${gridCls}" id="card-table-grid">${cardsHtml}</section>
 
-      <footer class="fusion-footer">
-        <div class="fusion-dock${dockExtraCls}" id="fusion-dock">
-          ${
-            mainCard
-              ? `<div class="slot-chip"><span class="tag">主方向</span><span>${esc(mainCard.title)}</span><button class="rm" data-rm="${esc(mainCard.card_id)}" title="取消选择">×</button></div>`
-              : `<div class="slot-chip empty">点击上方卡片选 1 个主方向</div>`
-          }
-          <span class="fusion-op">＋</span>
-          ${subSlotsHtml}
-          <button class="primary-btn" id="btn-fusion-main" ${!mainCard ? "disabled" : ""}>${primaryBtnText}</button>
-        </div>
-        <div class="fusion-caption">${captionHtml}</div>
-      </footer>
+      <footer class="fusion-footer">${footerHtml}</footer>
     `;
 
     attachCardGlint(container);
@@ -682,7 +671,8 @@
     const redBtn = $("btn-view-red");
     if (redBtn) redBtn.onclick = () => openArchiveDrawer("boundary");
 
-    $("btn-fusion-main").onclick = async () => {
+    const fuseMainBtn = $("btn-fusion-main");
+    if (fuseMainBtn) fuseMainBtn.onclick = async () => {
       if (!mainCard) return;
       const dock = $("fusion-dock");
       const btn = $("btn-fusion-main");
@@ -790,9 +780,9 @@
                     dec
                       ? `<span class="sev-pill ok">✓ ${esc(PILE_A_DECISION_ZH[dec.action] || dec.action)}</span>`
                       : `
-                        <button class="quiet-btn gold-outline" data-pa="${esc(p.proposal_id)}" data-act="ACCEPT">采纳建议</button>
-                        ${isHard ? "" : `<button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="REJECT_TO_BACKLOG">暂不采用</button>`}
-                        <button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="ESCALATE_TO_PILE_B">加入分歧讨论</button>
+                        <button class="quiet-btn gold-outline" data-pa="${esc(p.proposal_id)}" data-act="ACCEPT">采纳</button>
+                        ${isHard ? "" : `<button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="REJECT_TO_BACKLOG">跳过</button>`}
+                        <button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="ESCALATE_TO_PILE_B">移入分歧</button>
                       `
                   }
                 </div>
@@ -846,10 +836,6 @@
 
             return `
               <div class="game-card ${c.status !== "RESOLVED" ? "gold-card" : ""} duel-table">
-                <div class="opinion-head">
-                  <span class="opinion-role">⚔ 观点分歧</span>
-                  <span class="panel-hint">${esc(c.triage_reason)}</span>
-                </div>
                 ${arenaHtml}
                 ${abHtml}
                 <div class="duel-exits">
@@ -858,14 +844,13 @@
                       ? `<span class="sev-pill ok">✓ ${esc(EXIT_ZH[c.exit_type] || "已解决")}</span><span class="panel-hint" style="flex:1;">${esc(c.final_decision)}</span>`
                       : c.status === "OPEN"
                         ? `
-                          <span class="panel-hint">选择你希望的解决方式：</span>
-                          <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY">取折中方案</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING">按优先方向裁定</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE">给我两个选项自己选</button>
+                          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-left:auto;">
+                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY">折中处理</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING">按优先方向</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE">让我二选一</button>
                           </div>
                         `
-                        : `<span class="panel-hint" style="color:var(--gold);">点击上方「方案 A」或「方案 B」即可敲定</span>`
+                        : `<span class="panel-hint" style="color:var(--gold);">点选上方「方案 A」或「方案 B」</span>`
                   }
                 </div>
               </div>
@@ -886,27 +871,27 @@
 
     container.innerHTML = `
       <div class="table-section">
-        <div class="cue-block">
-          <h2>团队方案评审</h2>
-          <p>${isFrozen ? "所有建议与分歧已达成一致，设计大纲已锁定，可以开始展开细节" : "策划、程序、美术等角色已审阅你的想法，请逐条处理修改建议并拍板解决分歧"}</p>
-          <div class="cue-tools">
-            <button class="quiet-btn" id="btn-view-tree">查看设计大纲</button>
-            ${latestDiff ? `<button class="quiet-btn" id="btn-view-diff">查看本次修改记录</button>` : ""}
+        <div class="stage-bar">
+          <div class="stage-bar-left">
+            <h2>评审方案</h2>
+            <span class="stage-tag">${isFrozen ? "大纲已锁定" : `待处理：${pendingA} 条建议 · ${pendingB} 处分歧`}</span>
+          </div>
+          <div class="stage-bar-tools">
+            <button class="quiet-btn" id="btn-view-tree">设计大纲</button>
+            ${latestDiff ? `<button class="quiet-btn" id="btn-view-diff">修改记录</button>` : ""}
           </div>
         </div>
 
         <div>
           <div class="section-label-row">
-            <h3>修改建议（逐条决定）</h3>
-            <span class="panel-hint">${pendingA ? `还有 ${pendingA} 条待决定 · 标注「必须解决」的技术底线不可跳过` : "已全部处理完成"}</span>
+            <h3>修改建议</h3>
           </div>
           <div class="opinion-spread">${pileACards}</div>
         </div>
 
         <div>
           <div class="section-label-row">
-            <h3>观点分歧（需要拍板）</h3>
-            <span class="panel-hint">${pendingB ? `还有 ${pendingB} 处分歧待拍板` : "已全部达成一致"}</span>
+            <h3>观点分歧</h3>
           </div>
           ${pileBDuels}
         </div>
@@ -916,8 +901,8 @@
         <footer class="fusion-footer">
           ${
             isFrozen
-              ? `<button class="primary-btn" id="btn-goto-step3">评审通过，去展开详细设计 →</button>`
-              : `<button class="primary-btn" id="btn-merge-diff" ${pendingA || pendingB ? "disabled" : ""}>应用以上决定并确认一致 →</button>`
+              ? `<button class="primary-btn" id="btn-goto-step3">展开详细设计 →</button>`
+              : `<button class="primary-btn" id="btn-merge-diff" ${pendingA || pendingB ? "disabled" : ""}>确认以上决定 →</button>`
           }
         </footer>
       </div>
@@ -1021,32 +1006,49 @@
     if (!skel) return renderStep2(container);
 
     if (!isFilled) {
-      const leafCnt = skel.world_regions.reduce((acc, r) => acc + r.leaves.length, 0);
+      const sysList = skel.systems
+        .map((x) => `<div class="outline-item"><strong>${esc(x.title)}</strong><span>${esc(x.brief_goal)}</span></div>`)
+        .join("");
+      const sceneList = skel.world_regions
+        .flatMap((r) => r.leaves)
+        .map((l) => `<div class="outline-item"><strong>${esc(l.title)}</strong><span>${esc(l.delta_brief)}</span></div>`)
+        .join("");
+
       container.innerHTML = `
-        <div class="cue-block">
-          <h2>生成详细游戏设计</h2>
-          <p>根据刚才确定的方向，自动补全各个核心系统规则、关键场景节奏以及四个部门的工作清单</p>
-        </div>
-        <div style="display:grid; place-items:center; padding:18px 0;">
-          <div class="deck-stack" id="btn-run-step3">
-            <div class="deck-emblem">◆</div>
-            <strong>开始生成详细设计 →</strong>
-            <span>${skel.systems.length} 个核心系统 · ${leafCnt} 个关键场景</span>
+        <div class="table-section" style="max-width:860px;">
+          <div class="stage-bar">
+            <div class="stage-bar-left">
+              <h2>展开详细设计</h2>
+              <span class="stage-tag">${skel.systems.length} 个核心系统 · ${skel.world_regions.reduce((a, r) => a + r.leaves.length, 0)} 个关键场景</span>
+            </div>
+            <button class="primary-btn" id="btn-run-step3">生成详细设计 →</button>
+          </div>
+          <div class="game-card gold-card outline-preview-card">
+            <div class="outline-cols">
+              <div class="outline-group">
+                <div class="outline-group-title">⬡ 待补全系统</div>
+                ${sysList}
+              </div>
+              <div class="outline-group">
+                <div class="outline-group-title">✦ 待补全场景</div>
+                ${sceneList}
+              </div>
+            </div>
           </div>
         </div>
       `;
       $("btn-run-step3").onclick = async () => {
         const el = $("btn-run-step3");
-        el.style.pointerEvents = "none";
-        el.querySelector("strong").textContent = "正在展开设计…";
+        el.disabled = true;
+        el.textContent = "生成中…";
         playTone("deal");
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step3/fill`, {});
           applySessionPayload(data, { autoFollowStage: true });
-          toast("详细设计与各部门工作清单已生成", "ok");
+          toast("详细设计已生成", "ok");
         } catch (err) {
-          el.style.pointerEvents = "";
-          el.querySelector("strong").textContent = "开始生成详细设计 →";
+          el.disabled = false;
+          el.textContent = "生成详细设计 →";
           toast(err.message, "err");
         }
       };
@@ -1074,6 +1076,7 @@
       })
       .join("");
 
+    const sceneTitleMap = Object.fromEntries(skel.world_regions.flatMap((r) => r.leaves).map((l) => [l.scene_id, l.title]));
     const worldCards = Object.values(s3.world_fills)
       .map(
         (wf) => `
@@ -1083,10 +1086,10 @@
                 <span class="angle-tag">✦ 关键场景 · ${wf.deliverables.length} 项清单</span>
                 <span class="status-dot ok"></span>
               </div>
-              <h4>${esc(wf.scene_id)}</h4>
-              <p>${esc(wf.emotion_beats[0] || "已规划场景节奏与表现要点")}</p>
+              <h4>${esc(sceneTitleMap[wf.scene_id] || wf.scene_id)}</h4>
+              <p>${esc((wf.emotion_beats[0] || "已规划场景节奏").replace(/^1\.\s*入场定调：\s*/, ""))}</p>
             </div>
-            <div class="card-foot"><span>关联 ${esc(wf.linked_gdd_refs.join(", "))}</span><span>查看场景详情</span></div>
+            <div class="card-foot"><span>场景节奏</span><span>查看详情</span></div>
           </article>
         `
       )
@@ -1101,24 +1104,23 @@
 
     container.innerHTML = `
       <div class="table-section">
-        <div class="cue-block">
-          <h2>详细设计已生成</h2>
-          <p>点击任意卡片查看具体规则与场景节奏；下方可快速核对四个部门对这款游戏的理解是否一致</p>
-          <div class="cue-tools">
-            <button class="quiet-btn" id="btn-preview-gdd">预览完整策划案</button>
+        <div class="stage-bar">
+          <div class="stage-bar-left">
+            <h2>详细设计</h2>
+            <span class="stage-tag">点击卡片看详情</span>
+          </div>
+          <div class="stage-bar-tools">
+            <button class="quiet-btn" id="btn-preview-gdd">预览策划案</button>
+            <button class="primary-btn" id="btn-run-step4">质量体检 →</button>
           </div>
         </div>
         <div class="deck-spread-row">${sysCards}${worldCards}</div>
         <div>
           <div class="section-label-row">
-            <h3>各部门理解核对</h3>
-            <span class="panel-hint">确认程序、叙事、美术、音频做的是同一款游戏</span>
+            <h3>四部门对齐摘要</h3>
           </div>
           <div class="echo-card-grid">${echoCards}</div>
         </div>
-        <footer class="fusion-footer">
-          <button class="primary-btn" id="btn-run-step4">开始质量体检 →</button>
-        </footer>
       </div>
     `;
 
@@ -1196,23 +1198,22 @@
       .join("");
 
     container.innerHTML = `
-      <div class="table-section" style="max-width:920px;">
-        <div class="cue-block">
-          <h2>设计质量体检 · ${report.passed ? "9 项全部通过" : "发现待修改问题"}</h2>
-          <p>开局前 5 分钟新概念数：${report.first_5min_new_concepts}/3 · 重点打磨模块：${report.anchor_module_count}/2</p>
+      <div class="table-section" style="max-width:880px;">
+        <div class="stage-bar">
+          <div class="stage-bar-left">
+            <h2>质量体检</h2>
+            <span class="stage-tag">${report.passed ? "9/9 项全部通过" : `${report.issues.length} 项待修`} · 前5分钟新概念 ${report.first_5min_new_concepts}/3</span>
+          </div>
+          <div class="stage-bar-tools">
+            <button class="ghost-btn" id="btn-re-audit">重检</button>
+            <button class="primary-btn" id="btn-goto-step5" ${report.passed || report.fuse_tripped_for_human ? "" : "disabled"}>确认定稿 →</button>
+          </div>
         </div>
         <div class="audit-seal-grid">${sealCards}</div>
-        <div class="game-card gold-card" style="padding:18px 22px;">
-          <div class="opinion-head" style="margin-bottom:8px;">
-            <span class="opinion-role">✦ 综合体验评估</span>
-            <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "全部通过" : `${report.issues.length} 项待修`}</span>
-          </div>
-          <p style="font-size:13.5px; color:var(--text-sub);">${esc(report.auditor_notes)}</p>
+        <div class="game-card gold-card" style="padding:15px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
+          <span style="font-size:13.5px; color:var(--text-sub);">${esc(report.auditor_notes)}</span>
+          <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "通过" : `${report.issues.length} 待修`}</span>
         </div>
-        <footer class="fusion-footer" style="flex-direction:row; justify-content:center; gap:14px;">
-          <button class="ghost-btn" id="btn-re-audit">重新检查</button>
-          <button class="primary-btn" id="btn-goto-step5" ${report.passed || report.fuse_tripped_for_human ? "" : "disabled"}>进入最终确认 →</button>
-        </footer>
       </div>
     `;
 
@@ -1257,55 +1258,42 @@
       )
       .join("");
 
-    const rightSealOrBox = isFrozen
+    const actionBarHtml = isFrozen
       ? `
-        <div class="deck-stack" id="btn-view-bundle" title="点击浏览已导出的全部设计文档">
-          <div class="deck-emblem">✓</div>
-          <strong>设计包 ${esc(s.spec_version)}</strong>
-          <span>点此浏览全部导出文件</span>
+        <div class="sha-box">校验指纹：${esc(s.frozen_canonical_sha256 || "")}</div>
+        <div class="signoff-bar" style="justify-content:space-between;">
+          <button class="quiet-btn" id="btn-view-bundle">浏览导出文件</button>
+          <button class="quiet-btn gold-outline" id="btn-open-delta">局部修改出新版</button>
         </div>
       `
       : `
-        <button class="wax-seal-btn" id="btn-freeze-signoff" title="确认定稿并导出设计文档包">
-          <div class="wax-seal-core">
-            <strong>确认定稿</strong>
-            <span>锁定并导出</span>
-          </div>
-        </button>
+        <div class="signoff-bar">
+          <input id="signoff-note" class="input" placeholder="定稿备注（可选）" />
+          <button class="primary-btn" id="btn-freeze-signoff">✦ 确认定稿并导出</button>
+        </div>
       `;
 
     container.innerHTML = `
-      <div class="table-section">
-        <div class="cue-block">
-          <h2>${isFrozen ? `方案已定稿导出 · ${esc(s.spec_version)}` : `最终确认并导出 · ${esc(s.spec_version)}`}</h2>
-          <p>${esc(rev.ten_sec_store_pitch || "")}</p>
+      <div class="table-section" style="max-width:820px;">
+        <div class="stage-bar">
+          <div class="stage-bar-left">
+            <h2>${isFrozen ? "已定稿导出" : "确认定稿"}</h2>
+          </div>
+          <div class="stage-bar-tools">
+            <button class="quiet-btn" id="btn-open-adr">决策记录 (${(rev.adr_summaries || []).length})</button>
+          </div>
         </div>
 
-        <div class="signoff-layout">
-          <div class="game-card gold-card signoff-card">
-            <div class="card-ribbon" style="margin-bottom:2px;">
-              <span class="ribbon-tag">✦ 项目总览 · ${esc(s.spec_version)}</span>
-              <span class="panel-hint">${(rev.adr_summaries || []).length} 条重要决策（右上角「项目记录」可查）</span>
-            </div>
-            <p style="font-size:13.5px; color:var(--text-sub);">${esc(rev.core_experience_promise || "")}</p>
-            <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">${echoBrief}</div>
-            ${sparks}
-            ${
-              isFrozen
-                ? `
-                  <div class="sha-box">文件校验指纹：${esc(s.frozen_canonical_sha256 || "")}</div>
-                  <div class="form-footer">
-                    <span class="panel-hint">策划案与分部门清单已打包就绪，可直接交由开发流程使用</span>
-                    <button class="quiet-btn gold-outline" id="btn-open-delta">基于当前版本做局部修改</button>
-                  </div>
-                `
-                : `<input id="signoff-note" class="input" value="整体方向清晰，各部门理解一致，确认定稿导出。" />`
-            }
-          </div>
-          ${rightSealOrBox}
+        <div class="game-card gold-card signoff-card">
+          <p class="signoff-pitch">${esc(rev.ten_sec_store_pitch || rev.core_experience_promise || "")}</p>
+          <div class="signoff-echo-grid">${echoBrief}</div>
+          ${sparks}
+          ${actionBarHtml}
         </div>
       </div>
     `;
+
+    $("btn-open-adr").onclick = () => openArchiveDrawer("adr");
 
     container.querySelectorAll("[data-spark]").forEach((btn) => {
       btn.onclick = async () => {
