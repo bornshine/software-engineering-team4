@@ -1,6 +1,6 @@
 # 2D / 轻 2.5D 风格化游戏多 Agent 工作流（v5.0 架构重构）
 
-> **当前阶段**：v5.0 全链路架构重构中 —— **第一层（讨论层 / Deliberation Plane）已升级至 v2.1（纯角度自由抽卡 + 唯一双主干树单遍两拍填肉 + 五方常驻语义分拣改稿收敛 + 树快照持久化）**，向下游第二层编排器提供的固定输出契约 **100% 向后兼容 `v1.0 / v1.1 / v1.2`**。
+> **当前阶段**：v5.0 全链路分层解耦架构 —— **第一层（讨论层 / Deliberation Plane v2.1）** 与 **第二层（编排层 / Orchestration Plane v5.0 工程控制面与可视化工作台）** 均已落地并完成契约对齐，层间固定输出契约 **100% 兼容 `layer1-handoff/v1.0 ~ v1.2`**（已闭环全部接口对齐项 Q1~Q10）。
 
 > [!TIP]
 > **⭐ 历史代码与文档回溯指南（重要）**
@@ -47,12 +47,46 @@ uv run --with "pydantic>=2.10.0" --with "PyYAML>=6.0.1" python -m unittest tests
 
 ---
 
+## 第二层：编排层（Orchestration Plane）v5.0 工程框架与可视化控制台
+
+```bash
+# 一键启动第二层编排器可视化控制台（默认端口 8000，与第一层 8765 并行不冲突；离线高保真 Mock 仿真，零 API Key 开箱即用）
+python app.py --mock --port 8000
+# 或使用 uv：
+uv run --with "pydantic>=2.10.0" --with "PyYAML>=6.0.1" python app.py --mock --port 8000
+
+# 运行第二层编排器验收单测（15 项，覆盖 O1~O18 核心验收标准与 v1.0~v1.2 契约兼容）
+python -m unittest tests/test_orchestrator_v1.py -v
+
+# 运行一、二层全仓库测试集（22 项）
+python -m unittest discover -s tests -v
+```
+
+* **完整工程规范**：**[docs/orchestrator_layer_spec.md](docs/orchestrator_layer_spec.md)**（v1.1，含 18 章架构规范、5 张 Mermaid 图与 O1~O18 验收清单）
+* **核心编排引擎（`orchestrator/`）**：
+  * **入库校验与隔离**：强制校验人类签字、上游拦截器、逐文件与包级 `canonical_sha256`（兼容 `v1.0 ~ v1.2`），物理隔离 `memory/ideas_backlog.md` 防止废案泄露。
+  * **确定性 DAG 建图与 CPM 排期**：0-Token 从四张纯需求表与 `gdd_index.yaml` 展开 `技术定型 → 四工种生产 → 模块联调 → 封版终验` 四阶段 DAG，基于单最长路径 `max(EF)` 计算主/辅双口径进度、四级派单优先级与独立资源排队等待耗时。
+  * **沙箱 Git 与 `git worktree` 并发隔离**：每个项目在 `workspace/<project_id>/` 下独立建库，每次任务尝试使用独立 `git worktree` 与按 `req_id` / `gdd_id` 划分的独占写目录；越界改动立即拦截保存审计补丁并销毁脏工作树，主线程串行合入、统一生成 `game/src/generated/`、冒烟失败自动回滚、封版打 `spec/<version>` 标签。
+  * **两级独立质检与 G1~G4 零绕过人工门禁**：独立生成 `scenario/v1` 只读验收场景 → L1 确定性脚本校验（标识符、场景回放、色板/位图、WAV 音频解码与削波）→ L2 独立 QA 审阅（判定 `REQUIREMENT_DEFECT` 强制要求原文逐字引用防甩锅）与人工抽检；完整支持 G1 技术定型、G2 异常决策与跳过豁免、G3 变更提单、G4 封版签字或退回闭包。
+  * **Delta RFC 增量热重排与 6 工种热插拔 Worker**：消费新版本交接包与 `diff_summary.yaml` 自动排空在途任务并精准复用未受影响的已完成产物（标准双版本夹具 `xiyou-nverguo v1.0.0 → v1.1.0` 实测 7 复用 / 5 重跑）；内置 `WorkerRegistry` 支持 6 大工种 `mock / api / cli` 零重启热切换、预算守卫（`BudgetGuard`）、密钥脱敏与断点崩溃恢复。
+* **可视化控制面（`frontend/` + `app.py` REST API / SSE 实时流，沉静牌桌风格）**：
+  1. **交接包头与执行控制栏**：项目与双版本夹具（`v1.0.0` / `v1.1.0`）加载/升版/重置、单步 Step / 推进一波 / 自动执行 / 暂停 / 取消在途，以及主/辅双口径进度、预算守卫与门禁计数 KPI 卡片；
+  2. **4 阶段 × 6 工种泳道 DAG**：正交总线 SVG 依赖连线，支持「全部 / 聚焦选中 / 仅主关键路径」过滤与主关键路径高亮；
+  3. **CPM 甘特图**：直观展示 `[ES..EF]` 基线工期、返工延期、`slack` 浮动与独立资源排队等待段；
+  4. **任务详情、全链路血缘与 Mock 故障注入抽屉**：追踪 `Task → req_id → GDD-Mxx → ST_*/EVT_*/IN_* → Canon/ADR → Git Commit`，支持一键注入失败、越界写入或需求缺陷用于现场演示；
+  5. **G1~G4 人工门禁待办栏与变更单（CR）弹窗**：支持在线审批 G1/G2/G4、导出标准 `change_request.yaml`；
+  6. **Delta RFC 增量对比视图**：清晰列出本次升版的保留复用、标脏重跑与废弃归档任务明细；
+  7. **编排内核原理监控视图**：实时高亮 7 态项目状态机、并发槽位占用、真实沙箱 Git 提交历史与 SSE 事件流。
+
+---
+
 ## 仓库核心文档与课程基线清单
 
 | 文档路径 | 角色 / 状态 | 说明 |
 | :--- | :--- | :--- |
 | **[docs/layer1_to_orchestrator_contract.md](docs/layer1_to_orchestrator_contract.md)** | **已锁定契约（v1.2 · 已闭环 Q1~Q10）** | 第一层 → 第二层编排器固定交接包规范、字段级 Schema（含 `focus_tier` / `tree_path` / `size_hint` / `understanding_echo` / `[IN_*]` 前缀与 `canonical_sha256` 算法）与 Delta RFC 升版协议 |
 | **[docs/deliberation_layer_spec.md](docs/deliberation_layer_spec.md)** | **终版规范（v2.1）** | 第一层讨论层 v2.1 工程规范：纯角度自由抽卡与玩法骨架绑定、防锚定与语义分拣改稿收敛、符号前置与两拍接力单遍填肉、写后审计熔断与树快照 Delta RFC |
+| **[docs/orchestrator_layer_spec.md](docs/orchestrator_layer_spec.md)** | **终版规范（v1.1）** | 第二层编排器工程规范：契约入库校验、0-Token DAG/CPM 调度、沙箱 Git/Worktree 隔离并发、两级质检、G1~G4 门禁、Delta 增量热重排、7 视图可视化与 O1~O18 验收清单 |
 | **[docs/assets/deliberation_layer_flowchart.png](docs/assets/deliberation_layer_flowchart.png)** | 架构图（v2.0 基线） | 第一层讨论层单树与版本改稿收敛架构流程图（最新 v2.1 流程见 `deliberation_layer_spec.md` 内嵌 Mermaid） |
 | [docs/group4-process-design.pdf](docs/group4-process-design.pdf) | 课程基线 PDF（保留） | 第四组全流程软件工程过程设计基线文档 |
 | [docs/multi-agent-discussion-workflow-design-v1.2.pdf](docs/multi-agent-discussion-workflow-design-v1.2.pdf) | 课程基线 PDF（保留 · 已停用） | 早期课程基线文档（仅作档案保留，v2.0 讨论架构已彻底独立重构） |
@@ -64,12 +98,29 @@ uv run --with "pydantic>=2.10.0" --with "PyYAML>=6.0.1" python -m unittest tests
 ```text
 software-engineering-team4/
 ├── README.md
+├── requirements.txt
 ├── .gitignore
+├── deliberation_app.py                                    # 第一层讨论层工作台启动入口（默认端口 8765）
+├── deliberation_runtime.yaml                              # 第一层运行与模型配置
+├── deliberation/                                          # 第一层讨论层核心引擎（Step 0~5、Delta RFC、热插拔适配器、HTTP/SSE 服务）
+├── deliberation_frontend/                                 # 第一层「沉静牌桌」可视化工作台前端（含双层模型配置中心）
+├── data/
+│   └── angle_cards.yaml                                   # 第一层 Step 1 纯角度抽卡词卡库
+├── app.py                                                 # 第二层编排器控制台启动入口（默认端口 8000）
+├── orchestrator_runtime.yaml                              # 第二层编排器并发、估算、策略与 Worker 配置
+├── orchestrator/                                          # 第二层编排器核心框架（契约校验、DAG/CPM、Git 沙箱、L1/L2 验收、Delta 复用、Worker 注册表）
+├── frontend/                                              # 第二层编排器 7 视图实时可视化控制面前端
+├── fixtures/
+│   └── handoff/xiyou-nverguo/                             # 标准双版本交接包测试夹具（v1.0.0 与 v1.1.0 Delta 升版包）
+├── tests/
+│   ├── test_deliberation_v2.py                            # 第一层全链路与严格契约联调单测（7 项）
+│   └── test_orchestrator_v1.py                            # 第二层编排器 O1~O18 与 v1.2 兼容单测（15 项）
 └── docs/
-    ├── deliberation_layer_spec.md                       # 第一层讨论层 v2.0 工程设计规范
-    ├── layer1_to_orchestrator_contract.md               # 第一层 → 编排器固定输出契约（纯需求表规范）
+    ├── deliberation_layer_spec.md                         # 第一层讨论层 v2.1 工程设计规范
+    ├── layer1_to_orchestrator_contract.md                 # 第一层 → 第二层固定输出契约（v1.2 · Q1~Q10 闭环）
+    ├── orchestrator_layer_spec.md                         # 第二层编排器 v1.1 工程设计规范
     ├── assets/
-    │   └── deliberation_layer_flowchart.png             # v2.0 单树与版本改稿收敛流程图（HiDPI）
-    ├── group4-process-design.pdf                        # 保留：课程基线设计 PDF
-    └── multi-agent-discussion-workflow-design-v1.2.pdf  # 保留：早期基线 PDF（档案留存）
+    │   └── deliberation_layer_flowchart.png               # 第一层单树与版本改稿收敛流程图（HiDPI）
+    ├── group4-process-design.pdf                          # 保留：课程基线设计 PDF
+    └── multi-agent-discussion-workflow-design-v1.2.pdf    # 保留：早期基线 PDF（档案留存）
 ```
