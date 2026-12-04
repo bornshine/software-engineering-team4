@@ -3,111 +3,125 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>2D/轻2.5D 游戏多 Agent 编排器控制面 (v5.0)</title>
+  <title>编排层 · 沉静牌桌工程台 (Orchestration Plane v5.0)</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div id="app">
-    <!-- 视图 1：交接包头部与项目总控栏 -->
+  <div id="app" class="app-shell">
+    <!-- 桌垫四角极细香槟金压线装饰（与第一层讨论层完全统一） -->
+    <div class="table-corners" aria-hidden="true">
+      <span class="tc tl"></span><span class="tc tr"></span>
+      <span class="tc bl"></span><span class="tc br"></span>
+    </div>
+
+    <!-- 视图 1：极简无框顶栏 + 交接包元数据与总控 -->
     <header class="topbar">
-      <div class="brand-area">
-        <div class="brand-row">
-          <span class="badge badge-brand">ORCHESTRATION PLANE · v5.0</span>
-          <h1>第二层编排器工程控制台</h1>
-          <span id="mode-pill" class="badge badge-mode">MOCK</span>
+      <div class="top-row">
+        <div class="top-left">
+          <span class="brand-suit" aria-hidden="true">✦</span>
+          <select id="project-select" class="quiet-select" title="切换项目"></select>
+          <span id="hdr-spec-version" class="meta-sub">v1.0.0</span>
+          <span class="meta-sep" aria-hidden="true">·</span>
+          <span class="brand-title">第二层编排工程台</span>
+          <span id="mode-pill" class="pill pill-gold">MOCK</span>
+          <span id="hdr-project-state" class="pill pill-state">LOADED</span>
+          <span id="hdr-hash-pill" class="pill pill-ok" title="canonical_sha256">SHA 已校验</span>
+          <button id="btn-warnings" class="pill pill-warn hidden" type="button">
+            <span class="status-dot warn"></span>
+            <span id="hdr-warnings-count">0</span> 条告警
+          </button>
         </div>
-        <div class="handoff-meta" id="handoff-meta-bar">
-          <span>项目：<strong id="hdr-project-id">-</strong></span>
-          <span>版本：<strong id="hdr-spec-version">-</strong></span>
-          <span>父版本：<strong id="hdr-parent-version">-</strong></span>
-          <span>体量：<strong id="hdr-scope-tier">-</strong></span>
-          <span>支柱权重：<strong id="hdr-lead-pillars">-</strong></span>
-          <span id="hdr-hash-pill" class="badge badge-ok" title="canonical_sha256">SHA 已校验</span>
-          <span id="hdr-project-state" class="badge badge-state">LOADED</span>
-          <button id="btn-warnings" class="badge badge-warn hidden">⚠ <span id="hdr-warnings-count">0</span> 条告警</button>
+
+        <div class="top-right">
+          <div class="ctrl-group">
+            <select id="fixture-select" class="compact-select" title="选择内置交接包加载或升版"></select>
+            <button id="btn-load-fixture" class="quiet-btn gold-outline" type="button">加载 / 升版</button>
+            <button id="btn-reset-v1" class="quiet-btn" type="button" title="重新从 v1.0.0 全新初始化">重置 v1.0.0</button>
+          </div>
+          <div class="ctrl-group">
+            <button id="btn-auto-run" class="primary-btn btn-compact" type="button">自动执行</button>
+            <button id="btn-run-wave" class="quiet-btn" type="button">推进一波</button>
+            <button id="btn-step" class="quiet-btn" type="button">单步 Step</button>
+            <button id="btn-pause" class="quiet-btn warn-outline" type="button">暂停</button>
+            <button id="btn-cancel-running" class="quiet-btn danger-outline" type="button">取消在途</button>
+          </div>
         </div>
       </div>
 
-      <div class="controls-area">
-        <div class="ctrl-group">
-          <label for="project-select">项目</label>
-          <select id="project-select"></select>
-          <select id="fixture-select" title="选择内置测试夹具加载或升版"></select>
-          <button id="btn-load-fixture" class="btn btn-secondary">加载 / 升版</button>
-          <button id="btn-reset-v1" class="btn btn-ghost" title="重新从 v1.0.0 全新初始化">重置 v1.0.0</button>
-        </div>
-        <div class="ctrl-group">
-          <button id="btn-auto-run" class="btn btn-primary">▶ 自动执行</button>
-          <button id="btn-run-wave" class="btn btn-secondary">🌊 推进一波</button>
-          <button id="btn-pause" class="btn btn-warn">⏸ 暂停</button>
-          <button id="btn-cancel-running" class="btn btn-danger">⏹ 取消在途</button>
-          <button id="btn-step" class="btn btn-secondary">⏭ 单步 Step</button>
-        </div>
+      <div class="handoff-ribbon" id="handoff-meta-bar">
+        <span>项目 <strong id="hdr-project-id">-</strong></span>
+        <span class="meta-sep" aria-hidden="true">/</span>
+        <span>父版本 <strong id="hdr-parent-version">-</strong></span>
+        <span class="meta-sep" aria-hidden="true">/</span>
+        <span>体量档位 <strong id="hdr-scope-tier">-</strong></span>
+        <span class="meta-sep" aria-hidden="true">/</span>
+        <span>主导支柱 <strong id="hdr-lead-pillars">-</strong></span>
       </div>
     </header>
 
-    <!-- 告警与 Toast 容器 -->
+    <!-- 告警展开条 -->
     <div id="warnings-drawer" class="warnings-banner hidden"></div>
-    <div id="toast-container"></div>
 
     <!-- KPI 指标与防自欺双口径进度条 -->
     <section class="kpi-strip">
-      <div class="kpi-card kpi-gold">
+      <div class="kpi-card game-card gold-card">
         <div class="kpi-head">
-          <span>主口径 · 主关键路径进度 (单最长链 max EF)</span>
-          <strong id="kpi-cp-pct">0%</strong>
+          <span>主口径 · 关键路径进度</span>
+          <strong id="kpi-cp-pct" class="num">0%</strong>
         </div>
         <div class="track"><div id="kpi-cp-bar" class="fill fill-gold" style="width:0%"></div></div>
-        <div class="kpi-sub" id="kpi-cp-detail">预计工期：0h | 基线：0h</div>
+        <div class="kpi-sub num" id="kpi-cp-detail">预计工期：0h | 基线：0h</div>
       </div>
 
-      <div class="kpi-card">
+      <div class="kpi-card game-card">
         <div class="kpi-head">
-          <span>辅口径 · 全图工时吞吐进度</span>
-          <strong id="kpi-all-pct">0%</strong>
+          <span>辅口径 · 全图工时吞吐</span>
+          <strong id="kpi-all-pct" class="num">0%</strong>
         </div>
-        <div class="track"><div id="kpi-all-bar" class="fill fill-sky" style="width:0%"></div></div>
-        <div class="kpi-sub" id="kpi-all-detail">总计划工时：0h</div>
+        <div class="track"><div id="kpi-all-bar" class="fill fill-steel" style="width:0%"></div></div>
+        <div class="kpi-sub num" id="kpi-all-detail">总计划工时：0h</div>
       </div>
 
-      <div class="kpi-card">
+      <div class="kpi-card game-card">
         <div class="kpi-head">
-          <span>预算守卫 (BudgetGuard)</span>
-          <strong id="kpi-budget-cost">$0.00 / $50.00</strong>
+          <span>预算守卫</span>
+          <strong id="kpi-budget-cost" class="num">$0.00 / $50.00</strong>
         </div>
-        <div class="track"><div id="kpi-budget-bar" class="fill fill-emerald" style="width:0%"></div></div>
-        <div class="kpi-sub" id="kpi-budget-calls">调用次数：0 / 2000</div>
+        <div class="track"><div id="kpi-budget-bar" class="fill fill-ok" style="width:0%"></div></div>
+        <div class="kpi-sub num" id="kpi-budget-calls">调用次数：0 / 2000</div>
       </div>
 
-      <div class="kpi-card kpi-gates">
+      <div class="kpi-card game-card kpi-gates">
         <div class="kpi-head">
-          <span>人工门禁队列 (G1~G4 零绕过)</span>
-          <strong id="kpi-gate-count">0 项待处理</strong>
+          <span>人工门禁 · G1–G4</span>
+          <strong id="kpi-gate-count" class="num">0 项待处理</strong>
         </div>
         <div class="kpi-gate-actions">
-          <button id="btn-quick-g1" class="btn btn-purple btn-sm hidden">⚡ 确认 G1 技术定型</button>
-          <button id="btn-quick-g4" class="btn btn-emerald btn-sm hidden">🔏 签署 G4 封版</button>
-          <button id="btn-open-cr-modal" class="btn btn-ghost btn-sm">+ 发起变更单 CR</button>
+          <button id="btn-quick-g1" class="primary-btn btn-xs hidden" type="button">确认 G1 技术定型</button>
+          <button id="btn-quick-g4" class="primary-btn btn-xs hidden" type="button">签署 G4 封版</button>
+          <button id="btn-open-cr-modal" class="quiet-btn btn-xs" type="button">+ 发起变更单 CR</button>
         </div>
       </div>
     </section>
 
-    <!-- 主体两栏工作区 -->
+    <!-- 主体两栏牌桌工作区 -->
     <main class="main-layout">
-      <!-- 左侧多视图区域 -->
-      <section class="center-panel">
+      <!-- 左侧多视图主牌桌 -->
+      <section class="center-panel game-card">
         <div class="tab-bar">
-          <div class="tabs">
-            <button class="tab-btn active" data-tab="dag">工种泳道 DAG</button>
-            <button class="tab-btn" data-tab="gantt">CPM 甘特图</button>
-            <button class="tab-btn" data-tab="delta">Delta RFC 增量对比</button>
-            <button class="tab-btn" data-tab="internals">编排器内部原理</button>
+          <div class="seg-switch tabs" role="tablist">
+            <button class="seg-btn tab-btn active" data-tab="dag" type="button">工种泳道 DAG</button>
+            <button class="seg-btn tab-btn" data-tab="gantt" type="button">CPM 甘特图</button>
+            <button class="seg-btn tab-btn" data-tab="delta" type="button">Delta 增量对比</button>
+            <button class="seg-btn tab-btn" data-tab="internals" type="button">编排内核原理</button>
           </div>
           <div class="edge-controls" id="dag-toolbar">
-            <span>连线：</span>
-            <button class="edge-btn active" data-edge-mode="all">全部</button>
-            <button class="edge-btn" data-edge-mode="focus">聚焦选中</button>
-            <button class="edge-btn" data-edge-mode="critical">仅主关键路径</button>
+            <span class="edge-label">连线</span>
+            <div class="seg-switch seg-compact">
+              <button class="seg-btn edge-btn active" data-edge-mode="all" type="button">全部</button>
+              <button class="seg-btn edge-btn" data-edge-mode="focus" type="button">聚焦选中</button>
+              <button class="seg-btn edge-btn" data-edge-mode="critical" type="button">仅主关键路径</button>
+            </div>
           </div>
         </div>
 
@@ -123,7 +137,7 @@
             <span><i class="dot st-FAILED"></i>FAILED</span>
             <span><i class="dot st-BLOCKED"></i>BLOCKED</span>
             <span><i class="dot st-SKIPPED"></i>SKIPPED</span>
-            <span class="leg-sep">|</span>
+            <span class="leg-sep" aria-hidden="true">|</span>
             <span><i class="line-gold"></i>主关键路径 (Slack=0)</span>
           </div>
           <div id="dag-canvas-wrap" class="dag-wrap"></div>
@@ -152,16 +166,18 @@
         </div>
       </section>
 
-      <!-- 右侧：视图 5 门禁待办栏 + 视图 4 任务详情与血缘 -->
-      <aside class="side-panel">
+      <!-- 右侧：任务详情血缘与门禁待办面板 -->
+      <aside class="side-panel game-card">
         <div class="side-tabs">
-          <button class="side-tab-btn active" data-side="task">任务详情与血缘</button>
-          <button class="side-tab-btn" data-side="gates">门禁待办 (<span id="side-gate-badge">0</span>)</button>
+          <div class="seg-switch seg-full">
+            <button class="seg-btn side-tab-btn active" data-side="task" type="button">任务详情与血缘</button>
+            <button class="seg-btn side-tab-btn" data-side="gates" type="button">门禁待办 (<span id="side-gate-badge">0</span>)</button>
+          </div>
         </div>
 
         <div id="side-task" class="side-content active">
           <div id="task-detail-box" class="detail-box">
-            <div class="empty-tip">请在左侧图表中点击任意任务查看详情。</div>
+            <div class="empty-tip">请在左侧图表中点选任意任务卡牌查看详情与血缘。</div>
           </div>
         </div>
 
@@ -170,14 +186,17 @@
         </div>
       </aside>
     </main>
+
+    <!-- 轻量提示浮标（右下角，与第一层统一） -->
+    <div id="toast-container" class="toast-root"></div>
   </div>
 
-  <!-- 通用门禁与变更弹窗 -->
+  <!-- 居中精装门禁与变更弹层 -->
   <div id="modal-backdrop" class="modal-backdrop hidden">
-    <div class="modal-card">
+    <div class="modal-card" role="dialog" aria-modal="true">
       <div class="modal-header">
         <h3 id="modal-title">门禁确认</h3>
-        <button id="modal-close" class="btn-icon">✕</button>
+        <button id="modal-close" class="icon-close" type="button" aria-label="关闭">×</button>
       </div>
       <div id="modal-body" class="modal-body"></div>
     </div>

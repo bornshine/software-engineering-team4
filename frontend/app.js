@@ -6,12 +6,12 @@ const STAGES = [
 ];
 
 const ROLES = [
-  { id: "ROLE_TECH_LEAD", label: "技术主导", sub: "TECH / INTEG" },
-  { id: "ROLE_SYS_DEV", label: "程序系统", sub: "SYS-*" },
-  { id: "ROLE_NARRATIVE", label: "叙事设计", sub: "NAR-*" },
-  { id: "ROLE_ART_2D", label: "2D 美术", sub: "ART-*" },
-  { id: "ROLE_AUDIO", label: "音频设计", sub: "AUD-*" },
-  { id: "ROLE_QA_INTEG", label: "独立 QA", sub: "场景 / L2 / 终验" },
+  { id: "ROLE_TECH_LEAD", label: "技术主导", sub: "TECH / INTEG", suit: "★" },
+  { id: "ROLE_SYS_DEV", label: "程序系统", sub: "SYS-*", suit: "⬡" },
+  { id: "ROLE_NARRATIVE", label: "叙事设计", sub: "NAR-*", suit: "✦" },
+  { id: "ROLE_ART_2D", label: "2D 美术", sub: "ART-*", suit: "◈" },
+  { id: "ROLE_AUDIO", label: "音频设计", sub: "AUD-*", suit: "♪" },
+  { id: "ROLE_QA_INTEG", label: "独立 QA", sub: "场景 / L2 / 终验", suit: "◎" },
 ];
 
 const PROJECT_STATES = [
@@ -96,7 +96,7 @@ async function refreshProjectsList() {
 
   const pSel = document.getElementById("project-select");
   pSel.innerHTML = projectsMeta
-    .map((p) => `<option value="${esc(p.project_id)}">${esc(p.project_id)} (${esc(p.spec_version)})</option>`)
+    .map((p) => `<option value="${esc(p.project_id)}">${esc(p.project_id)}</option>`)
     .join("");
   if (currentProjectId) pSel.value = currentProjectId;
 
@@ -230,6 +230,7 @@ function renderKpis() {
   document.getElementById("kpi-budget-calls").textContent = `调用次数：${b.calls_used || 0} / ${b.calls_cap || 0}`;
 
   document.getElementById("kpi-gate-count").textContent = `${totalGates} 项待处理`;
+  document.querySelector(".kpi-gates")?.classList.toggle("gold-card", totalGates > 0);
   document.getElementById("side-gate-badge").textContent = String(totalGates);
   document.getElementById("btn-quick-g1").classList.toggle("hidden", sessionData.project_state !== "AWAITING_TECH_CONFIRM");
   document.getElementById("btn-quick-g4").classList.toggle("hidden", sessionData.project_state !== "AWAITING_RELEASE");
@@ -248,7 +249,7 @@ function renderDag() {
   }
 
   for (const role of ROLES) {
-    html += `<div class="lane-hdr">${esc(role.label)}<small>${esc(role.id)} (${esc(role.sub)})</small></div>`;
+    html += `<div class="lane-hdr"><div class="lane-title-row"><span class="lane-suit" aria-hidden="true">${esc(role.suit || "◆")}</span><span>${esc(role.label)}</span></div><small>${esc(role.id)} (${esc(role.sub)})</small></div>`;
     for (const st of STAGES) {
       const cellTasks = tasks
         .filter((t) => t.role === role.id && t.dev_stage === st.id)
@@ -281,6 +282,13 @@ function renderDag() {
 
   wrap.querySelectorAll(".task-node").forEach((el) => {
     el.addEventListener("click", () => selectTask(el.getAttribute("data-task-id")));
+    el.addEventListener("pointermove", (ev) => {
+      const rect = el.getBoundingClientRect();
+      const x = ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+      const y = ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100;
+      el.style.setProperty("--mx", `${x.toFixed(1)}%`);
+      el.style.setProperty("--my", `${y.toFixed(1)}%`);
+    });
   });
 
   requestAnimationFrame(() => drawDagEdges(edges, mainSet));
@@ -365,18 +373,18 @@ function renderGantt() {
     const slackPct = (t.slack / maxSpan) * 100;
     const waitLeftPct = Math.max(0, leftPct - (t.resource_wait_hours / maxSpan) * 100);
     const waitPct = (t.resource_wait_hours / maxSpan) * 100;
-    const barColor = t.on_main_critical_path ? "#f59e0b" : "#0284c7";
+    const barCls = t.on_main_critical_path ? "gantt-bar-cp" : "gantt-bar-base";
 
     html += `
       <div class="gantt-row" data-task-id="${esc(t.task_id)}">
-        <div><strong>${esc(t.task_id)}</strong> <span class="badge st-${esc(t.state)}" style="color:#fff">${esc(t.state)}</span></div>
+        <div class="gantt-id-cell"><strong>${esc(t.task_id)}</strong><span class="state-pill st-${esc(t.state)}">${esc(t.state)}</span></div>
         <div class="gantt-track">
           ${t.resource_wait_hours > 0 ? `<div class="gantt-wait" style="left:${waitLeftPct}%;width:${waitPct}%" title="资源等待 ${t.resource_wait_hours}h"></div>` : ""}
-          <div class="gantt-bar" style="left:${leftPct}%;width:${basePct}%;background:${barColor}"></div>
-          ${t.delay_hours > 0 ? `<div class="gantt-bar" style="left:${leftPct + basePct}%;width:${delayPct}%;background:#e11d48"></div>` : ""}
+          <div class="gantt-bar ${barCls}" style="left:${leftPct}%;width:${basePct}%"></div>
+          ${t.delay_hours > 0 ? `<div class="gantt-bar gantt-bar-delay" style="left:${leftPct + basePct}%;width:${delayPct}%"></div>` : ""}
           ${t.slack > 0 ? `<div class="gantt-slack" style="left:${slackLeftPct}%;width:${slackPct}%"></div>` : ""}
         </div>
-        <div style="font-size:11px;color:var(--text-muted)">[${t.es}..${t.ef}h] S=${t.slack}h${t.resource_wait_hours > 0 ? ` W=${t.resource_wait_hours}h` : ""}</div>
+        <div class="gantt-meta">[${t.es}..${t.ef}h] S=${t.slack}h${t.resource_wait_hours > 0 ? ` W=${t.resource_wait_hours}h` : ""}</div>
       </div>`;
   }
   box.innerHTML = html || `<div class="empty-tip">暂无任务数据。</div>`;
@@ -400,7 +408,7 @@ function renderDeltaView() {
         <div>原样复用：<strong>${latest.reused_ids.length}</strong> 个节点（保留原 SHA-256）</div>
         <div>标脏重跑：<strong>${latest.dirty_ids.length}</strong> 个节点</div>
         <div>新增：<strong>${latest.added_ids.length}</strong> | 废弃墓碑：<strong>${latest.deprecated_ids.length}</strong></div>
-        <div style="margin-top:6px;color:var(--emerald)">节省计划工时：<strong>${latest.saved_estimate_hours} h</strong></div>
+        <div class="saved-hours">节省计划工时：<strong class="num">${latest.saved_estimate_hours} h</strong></div>
       </div>`;
   } else {
     html += `
@@ -450,7 +458,7 @@ function renderInternalsView() {
   for (const r of ROLES) {
     const cap = concurrencyMap[r.id] || 1;
     const used = runningByRole[r.id] || 0;
-    html += `<div style="display:flex;justify-content:space-between;margin:3px 0"><span>${esc(r.label)}</span><strong>${used} / ${cap}</strong></div>`;
+    html += `<div class="slot-row"><span>${esc(r.suit || "◆")} ${esc(r.label)}</span><strong>${used} / ${cap}</strong></div>`;
   }
   html += `</div>`;
 
@@ -484,7 +492,7 @@ function renderSideGates() {
           <input id="g1-render" value="${esc(tp.render || "canvas2d")}" />
         </div>
         <div class="btn-row">
-          <button class="btn btn-purple" onclick="submitG1()">确认技术档案并启动调度</button>
+          <button class="primary-btn" onclick="submitG1()">确认技术档案并启动调度</button>
         </div>
       </div>`;
   }
@@ -501,7 +509,7 @@ function renderSideGates() {
         <div>未处理告警：${warns.length} 条</div>
         <div class="form-row"><label>退回指定任务 ID（逗号分隔，仅退回时填写）</label><input id="g4-reject-ids" placeholder="如 SYS-002" /></div>
         <div class="btn-row">
-          <button class="btn btn-emerald" onclick="submitG4('sign_release')">🔏 签字封版并打标签</button>
+          <button class="primary-btn" onclick="submitG4('sign_release')">签字封版并打标签</button>
           <button class="btn btn-warn" onclick="submitG4('reject_tasks')">退回指定任务</button>
         </div>
       </div>`;
@@ -563,7 +571,7 @@ function renderTaskDetail() {
   let html = `
     <div class="detail-section">
       <h4>${esc(t.task_id)} · ${esc(t.title)}</h4>
-      <div>状态：<span class="badge st-${esc(t.state)}" style="color:#fff">${esc(t.state)}</span> ${t.decision_kind ? `(${esc(t.decision_kind)})` : ""}</div>
+      <div>状态：<span class="state-pill st-${esc(t.state)}">${esc(t.state)}</span> ${t.decision_kind ? `(${esc(t.decision_kind)})` : ""}</div>
       <div style="margin-top:4px;color:var(--text-muted)">工种：${esc(t.role)} | 阶段：${esc(t.dev_stage)} | 失败次数：${t.attempts_failed} | 轮次 Epoch：${t.attempt_epoch}</div>
       <div style="margin-top:4px;color:var(--text-muted)">CPM：[ES ${t.es} .. EF ${t.ef}] · Slack=${t.slack}h · 延期=${t.delay_hours}h · 等待=${t.resource_wait_hours}h</div>
       <div style="margin-top:4px">独占写白名单：<code>${esc((t.writable_paths || []).join(", ") || "只读")}</code></div>
@@ -808,6 +816,22 @@ function bindStaticEvents() {
   document.getElementById("modal-close").addEventListener("click", () => {
     document.getElementById("modal-backdrop").classList.add("hidden");
   });
+  document.getElementById("modal-backdrop").addEventListener("click", (ev) => {
+    if (ev.target === ev.currentTarget) {
+      ev.currentTarget.classList.add("hidden");
+    }
+  });
+  window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      document.getElementById("modal-backdrop").classList.add("hidden");
+    }
+  });
+  window.addEventListener("resize", () => {
+    if (sessionData && document.getElementById("tab-dag")?.classList.contains("active")) {
+      const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
+      requestAnimationFrame(() => drawDagEdges(sessionData.edges || [], mainSet));
+    }
+  });
 
   document.getElementById("btn-open-cr-modal").addEventListener("click", () => {
     const body = document.getElementById("modal-body");
@@ -824,7 +848,7 @@ function bindStaticEvents() {
       <div class="form-row"><label>受影响需求 ID (逗号分隔)</label><input id="cr-reqs" value="SYS-002, AUD-002, NAR-002" /></div>
       <div class="form-row"><label>问题描述</label><textarea id="cr-prob" rows="2">试玩显示疑心值 60 提示偏晚。</textarea></div>
       <div class="form-row"><label>请求变更增量</label><textarea id="cr-delta" rows="2">将警示与紧绷音轨阈值从 60 下调至 50。</textarea></div>
-      <div class="btn-row"><button id="cr-submit" class="btn btn-purple">导出 change_request.yaml</button></div>`;
+      <div class="btn-row"><button id="cr-submit" class="primary-btn">导出 change_request.yaml</button></div>`;
     document.getElementById("modal-backdrop").classList.remove("hidden");
     document.getElementById("cr-submit").addEventListener("click", async () => {
       try {
