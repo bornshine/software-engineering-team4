@@ -16,6 +16,7 @@ from .cpm import KIND_ORDER, compute_cpm, dispatch_priority_key
 from .dag_builder import build_task_graph
 from .delta_reconciler import reconcile_delta_upgrade
 from .estimator import add_rework_delay, apply_estimates, clamp_agent_estimate
+from .execution import ExecutionService
 from .handoff_loader import compute_file_sha256, load_handoff_bundle, stable_json_sha256
 from .project_fsm import transition_project_state
 from .schemas import (
@@ -83,6 +84,7 @@ class OrchestratorEngine:
 
         self.guard = BudgetGuard(redact_patterns)
         self.store = StateStore(state_root, self.guard)
+        self.execution = ExecutionService(state_root)
         self.workspace_mgr = WorkspaceManager(ws_root, self.store)
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
@@ -185,6 +187,15 @@ class OrchestratorEngine:
                 raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"项目 {project_id} 尚未加载。")
             return sess
 
+    def get_execution(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            return self.execution.snapshot(self.get_session(project_id))
+
+    def apply_execution_command(self, project_id: str, action: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            session = self.get_session(project_id)
+            return self.execution.command(session, self._get_bundle(session), action, body)
+
     def _get_bundle(self, session: SessionState) -> HandoffBundle:
         if session.project_id in self._bundles:
             b = self._bundles[session.project_id]
@@ -224,6 +235,7 @@ class OrchestratorEngine:
             if val.load_mode == "NEW":
                 if force_new_project:
                     self.stop_auto_run(pid)
+                    self.execution.reset_project(pid)
                     force_rmtree(self.store.project_dir(pid))
                     force_rmtree(self.workspace_mgr.main_workspace(pid))
                 return self._init_new_project(bundle, val.warnings), "NEW"

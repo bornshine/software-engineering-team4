@@ -4,7 +4,7 @@ import json
 import shutil
 import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
@@ -30,12 +30,12 @@ def _snapshot_tree(root: Path) -> Dict[str, str]:
     return snap
 
 
-def _is_path_allowed(rel_posix: str, allowed_prefixes: List[str]) -> bool:
-    for prefix in allowed_prefixes:
-        norm = prefix.replace("\\", "/")
-        if rel_posix == norm.rstrip("/") or rel_posix.startswith(norm):
-            return True
-    return False
+def is_path_allowed(rel_posix: str, allowed_prefixes: List[str]) -> bool:
+    path = PurePosixPath(rel_posix.replace("\\", "/"))
+    if not path.parts or path.is_absolute() or ".." in path.parts or ":" in rel_posix:
+        return False
+    scopes = (PurePosixPath(prefix.replace("\\", "/")) for prefix in allowed_prefixes)
+    return any(scope.parts and path.is_relative_to(scope) for scope in scopes)
 
 
 @dataclass
@@ -155,7 +155,7 @@ class WorkspaceManager:
         if allow_scenario_write and task.kind == TaskKind.SYS and task.req_id:
             allowed.append(get_scenario_dir(task.req_id))
 
-        violations = [p for p in changed if not _is_path_allowed(p, allowed)]
+        violations = [p for p in changed if not is_path_allowed(p, allowed)]
         patch_rel: Optional[str] = None
         if violations:
             lines = [
@@ -290,7 +290,7 @@ class WorkspaceManager:
         try:
             # 1. 把独占目录变更文件复制到主工作区
             for rel in changed_files:
-                if not _is_path_allowed(rel, task.writable_paths):
+                if not is_path_allowed(rel, task.writable_paths):
                     continue
                 src = attempt_ws.attempt_dir / rel
                 dst = main_ws / rel

@@ -132,6 +132,7 @@ async function refreshSession() {
     }
   }
   renderAll();
+  executionBoard.sync(currentProjectId, sessionData.spec_version);
 }
 
 function connectSSE(projectId) {
@@ -717,6 +718,13 @@ function bindStaticEvents() {
       document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
       document.querySelectorAll(".tab-content").forEach((c) => c.classList.toggle("active", c.id === `tab-${target}`));
       if (target === "dag") renderDag();
+      const executionOpen = target === "execution";
+      document.querySelector(".main-layout").classList.toggle("execution-open", executionOpen);
+      if (executionOpen) {
+        executionBoard.open(currentProjectId, sessionData?.spec_version);
+      } else {
+        executionBoard.close();
+      }
     });
   });
 
