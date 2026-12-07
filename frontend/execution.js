@@ -7,10 +7,10 @@ const executionBoard = (() => {
     BLOCKED: "前置阻塞", FROZEN: "已冻结", WAITING_DISPOSITION: "等待处置", ABANDONED: "已放弃",
     READY: "可派发", DISPATCHED: "已派发",
     DELIVERED: "已交付", TECH_ACCEPTED: "技术接收", TECH_REJECTED: "技术拒收", MILESTONE_ACTIVE: "里程碑生效",
-    system: "程序", narrative: "叙事",
+    system: "程序", narrative: "叙事", art: "美术", audio: "音频",
   };
   const actionLabels = {
-    dispatch: "派发试点组", claim: "领取", submit: "生成并提交", approve: "批准本版", reject: "打回",
+    dispatch: "派发执行组", claim: "领取", submit: "生成并提交", approve: "批准本版", reject: "打回",
     revoke: "撤销批准", candidate: "生成合流候选", deliver: "终验通过并交付",
     receive: "运行技术接收检查", activate: "确认里程碑生效",
     rejectpackage: "打回任务包", rejectmilestone: "打回里程碑", resolve: "确认判责",
@@ -136,7 +136,8 @@ const executionBoard = (() => {
   }
 
   function renderCapacity() {
-    const { slots, pending_review: queue, budget, mock_submissions: mock } = snapshot.capacity;
+    const { slots, project_slots: projectSlots, project_pending_review: projectQueue,
+      pending_review: queue, budget, mock_submissions: mock } = snapshot.capacity;
     const atLimit = queue.limit !== null && queue.count >= queue.limit;
     return `<section class="exec-capacity" aria-labelledby="execution-capacity-title">
       <h2 id="execution-capacity-title">执行容量</h2>
@@ -146,6 +147,10 @@ const executionBoard = (() => {
         <div><span>待人工审批</span><strong>${queue.count}${queue.limit === null ? "" : ` / ${queue.limit}`}</strong>
           <small data-review-age>${esc(reviewAge(queue))}</small>${atLimit ? '<small class="exec-unrun">新增派发与领取已暂停</small>' : ""}</div>
       </div>
+      ${Object.keys(projectSlots).length || projectQueue.limit !== null ? `<p class="exec-note">项目容量 · ${[
+        ...Object.entries(projectSlots).map(([id, slot]) => `${id === "total" ? "总领取" : labels[id]} ${slot.used} / ${slot.limit}`),
+        ...(projectQueue.limit === null ? [] : [`待批 ${projectQueue.count} / ${projectQueue.limit}`]),
+      ].join(" · ")}</p>` : ""}
       <p class="exec-note">编排预算账本（可能含编排模拟估算） · 调用 ${budget.calls_used} / ${budget.calls_cap || "不限"} · 费用 $${budget.cost_used} / ${budget.cost_cap || "不限"}</p>
       <p class="exec-note">执行层模拟提交 ${mock} 次 · 外部调用 ${budget.external_calls_from_execution_mock} 次 · 外部费用 $${budget.external_cost_from_execution_mock}</p>
       ${budget.blocked ? `<p class="exec-unrun">${esc(budget.reason)}</p>` : ""}
@@ -187,12 +192,13 @@ const executionBoard = (() => {
     }[snapshot.dispatch_blocker];
     return `<section class="exec-plan" aria-label="执行计划">
       <div class="exec-between">
-        <h2>执行计划 <small>r${plan.revision_seq}${plan.demo ? " · 本地演示依赖" : ""}</small></h2>
+        <h2>执行计划 <small>r${plan.revision_seq}${plan.demo ? " · 本地示例" : ""}</small></h2>
         ${intro && !plan.error ? `<button class="btn btn-sm" type="button" data-exec-action="${intro[1]}">${intro[2]}</button>` : ""}
       </div>
       ${plan.error ? `<p class="exec-error" role="alert">${esc(plan.error)}</p>` : ""}
       ${legacy ? `<p class="exec-note">首版历史 · ${esc(legacy.group_id)} · ${esc(labels[legacy.delivery_status] || "处理中")} · 仅本地包</p>` : ""}
-      ${!plan.groups.length ? `<p class="exec-note">${esc(intro?.[0] || "当前项目没有同时具备程序与叙事任务的执行组。")}</p>` : ""}
+      ${plan.template ? `<p class="exec-note">模板 ${esc(plan.template.schema_version)} · <code title="${esc(plan.template.sha256)}">${esc(plan.template.sha256.slice(0, 12))}</code></p>` : ""}
+      ${!plan.groups.length ? `<p class="exec-note">${esc(intro?.[0] || "当前项目没有执行模板授权的任务组。")}</p>` : ""}
       <div class="exec-group-list">${plan.groups.map((entry) => `<article class="exec-group" data-group-id="${esc(entry.group_id)}"
         data-group-state="${esc(entry.status)}">
         <div class="exec-between"><strong class="exec-id">${esc(entry.group_id)}</strong><span>${esc(labels[entry.status])}</span></div>
@@ -275,7 +281,7 @@ const executionBoard = (() => {
     return `<article class="exec-discipline">
       <div class="exec-between"><strong>${labels[row.discipline]}</strong><span>${row.approved} / ${row.total} 已批</span></div>
       <progress aria-label="${labels[row.discipline]}审批进度" max="${row.total}" value="${row.approved}"></progress>
-      <p>客观通过 ${row.objective} · 待批 ${row.pending} · 缺件 ${row.missing} · 在做 ${row.executing} · 阻塞 ${row.blocked}</p>
+      <p>客观通过 ${row.objective} · 默认通过 ${row.auto_approved} · 待批 ${row.pending} · 缺件 ${row.missing} · 在做 ${row.executing} · 阻塞 ${row.blocked}</p>
       </article>`;
   }
 
@@ -294,7 +300,7 @@ const executionBoard = (() => {
       actions = `<label class="exec-feedback">审批说明（打回必填）
         <textarea data-feedback="${esc(tid)}" maxlength="2000" rows="2">${esc(drafts.get(tid) || "")}</textarea></label>
         ${btn("approve", tid)}${btn("reject", tid, true)}`;
-    } else if (enabled && item.state === "APPROVED" && item.rigidity === "RIGID") {
+    } else if (enabled && item.state === "APPROVED" && (item.rigidity === "RIGID" || item.sampled)) {
       actions = btn("revoke", tid, true);
     }
     const waiting = item.depends_on.filter((dep) => group.items[dep].state !== "APPROVED");
@@ -306,7 +312,8 @@ const executionBoard = (() => {
       <div class="exec-meta">
         <span>人类打回 ${item.god_reject_count} · 机器缺口 ${item.machine_gap_count}</span>
         ${item.round_rejects !== undefined ? `<span>第 ${item.reject_round || 1} 轮 · 本轮打回 ${item.round_rejects}</span>` : ""}
-        <span>${item.rigidity === "RIGID" ? "人工验收" : "客观验收"}</span>
+        <span>${item.rigidity === "RIGID" ? "人工验收" : item.rigidity === "SAMPLE"
+          ? (item.sampled ? "抽中 · 人工验收" : "未抽中 · 硬检查") : "硬检查"}</span>
         <span>${artifact ? `v${artifact.version} · SHA <code title="${esc(artifact.sha256)}">${esc(artifact.sha256.slice(0, 12))}</code>` : "待首件提交"}</span>
         ${waiting.length ? `<span>等待 ${esc(waiting.join("、"))}</span>` : ""}
         ${item.capacity_wait?.length ? `<span class="exec-unrun">${esc(item.capacity_wait.join("、"))}</span>` : ""}
@@ -415,7 +422,7 @@ const executionBoard = (() => {
   }
 
   function renderTimeline(events) {
-    const eventNames = { group_dispatched: "派发试点组", candidate_ready: "生成合流候选",
+    const eventNames = { group_dispatched: "派发执行组", candidate_ready: "生成合流候选",
       item_authorized: "授权子项领取", candidate_invalidated: "候选作废", task_package_delivered: "终验通过并交付",
       task_package_tech_result: "技术接收回执", project_review_result: "批准里程碑",
       delay_warning: "分级延期警告", downstream_frozen: "下游冻结状态变化",

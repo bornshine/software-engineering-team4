@@ -6,6 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .context_packer import pack_task_context
+from .execution_artifacts import artifact_bytes
 from .handoff_loader import compute_file_sha256
 from .tech_bootstrap import get_scenario_dir
 from .verifier import author_scenarios_for_sys, run_level1_checks
@@ -144,7 +145,7 @@ def _validate_package(manager, session, bundle, group, root, previous_blob):
         scope = item["write_scope"]
         allowed.extend(scope)
         for file in item["versions"][-1]["files"]:
-            _import_file(root, file["path"], file["text"].encode("utf-8"), file["sha256"], scope, previous_blob)
+            _import_file(root, file["path"], artifact_bytes(file), file["sha256"], scope, previous_blob)
             paths.append(file["path"])
         if item["discipline"] != "system" or item.get("derived"):
             continue

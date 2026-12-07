@@ -40,6 +40,7 @@ def fingerprint_items(group):
                 "write_scope": item["write_scope"],
                 "criteria": item["acceptance_criteria"],
                 "rigidity": item["rigidity"],
+                **({"sampled": item["sampled"]} if "sampled" in item else {}),
                 "upstream_groups": group["manifest"]["groups"][0]["depends_on"],
                 "upstream_receipts": group["upstream"],
                 "prerequisites": {dep: fingerprint(dep) for dep in item["depends_on"]},

@@ -17,6 +17,7 @@ from .dag_builder import build_task_graph
 from .delta_reconciler import reconcile_delta_upgrade
 from .estimator import add_rework_delay, apply_estimates, clamp_agent_estimate
 from .execution import ExecutionService
+from .execution_config import load_templates
 from .handoff_loader import compute_file_sha256, load_handoff_bundle, stable_json_sha256
 from .project_fsm import transition_project_state
 from .schemas import (
@@ -86,7 +87,10 @@ class OrchestratorEngine:
         self.guard = BudgetGuard(redact_patterns)
         self.store = StateStore(state_root, self.guard)
         self.workspace_mgr = WorkspaceManager(ws_root, self.store)
-        self.execution = ExecutionService(state_root, self.workspace_mgr, demo=self.config.get("execution_demo", False),
+        template_paths = self.config.get("execution_templates", [])
+        if self.config.get("execution_demo", False) and not template_paths:
+            template_paths = ["examples/execution/xiyou.yaml"]
+        self.execution = ExecutionService(state_root, self.workspace_mgr, templates=load_templates(template_paths, self.base_dir),
                                           freeze_hours=self.config.get("execution_freeze_hours", 72),
                                           capacity=self.config.get("execution_capacity"))
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
@@ -208,7 +212,8 @@ class OrchestratorEngine:
             return result
 
     def _sync_execution(self, session: SessionState) -> Set[str]:
-        owned, groups = self.execution.reconcile(session, self._get_bundle(session) if session.parent_version else None)
+        configured = session.project_id in self.execution.template_projects
+        owned, groups = self.execution.reconcile(session, self._get_bundle(session) if configured or session.parent_version else None)
         changed = False
         for group in groups:
             receipt = group["delivery"]
@@ -262,11 +267,14 @@ class OrchestratorEngine:
         *,
         force_new_project: bool = False,
         auxiliary_mode: Optional[str] = None,
+        require_execution_template: bool = False,
     ) -> Tuple[SessionState, str]:
         with self._lock:
             aux_mode = auxiliary_mode or self.config.get("ingest", {}).get("auxiliary_files", "compat")
             bundle = load_handoff_bundle(handoff_dir, auxiliary_mode=aux_mode)
             pid = bundle.manifest.project_id
+            if require_execution_template and (pid, bundle.manifest.spec_version) not in self.execution.templates:
+                raise OrchestratorError("ERR_EXEC_CONFIG", "显式加载的交接包与执行模板的项目或规格不匹配。")
             existing = None if force_new_project else self.store.load_session(pid)
             if existing is not None:
                 self._sync_execution(existing)
@@ -279,6 +287,8 @@ class OrchestratorEngine:
             )
 
             if val.load_mode == "NEW":
+                if pid in self.execution.template_projects:
+                    self.execution.preflight_template(bundle, build_task_graph(bundle))
                 if force_new_project:
                     self.stop_auto_run(pid)
                     self.execution.reset_project(pid)

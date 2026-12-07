@@ -9,10 +9,13 @@ import time
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from uuid import uuid4
 
 from .context_packer import pack_task_context
+from .execution_artifacts import artifact_bytes, artifact_file
 from .execution_capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
+from .execution_config import DISCIPLINES
 from .execution_integration import IntegrationError, check_delta_workspace, prepare_package, publish_package
 from .execution_plan import build_execution_plan, group_blockers
 from .execution_revision import artifact_input, edit_overlay, fingerprint_items, source_input
@@ -59,13 +62,13 @@ def progress(group):
             "discipline": discipline,
             "total": len(items),
             "approved": sum(item["state"] == "APPROVED" for item in items),
-            "objective": sum(item["state"] == "APPROVED" and item["rigidity"] != "RIGID" for item in items),
+            "objective": sum(item["state"] == "APPROVED" and not human_review(item) and discipline == "system" for item in items),
             "pending": sum(item["state"] == "PENDING_GOD" for item in items),
             "missing": sum(item["state"] == "QUEUED" for item in items),
             "executing": sum(item["state"] == "EXECUTING" for item in items),
             "blocked": sum(item["state"] in {"REJECTED_BY_GOD", "SCREEN_REJECTED", "WAITING_DISPOSITION"} for item in items),
             "waived": 0,
-            "auto_approved": 0,
+            "auto_approved": sum(item["state"] == "APPROVED" and not human_review(item) and discipline != "system" for item in items),
         })
     return rows
 
@@ -74,15 +77,24 @@ def blockers(group):
     return [item["task_id"] for item in group["items"].values() if item["state"] != "APPROVED"]
 
 
+def human_review(item):
+    return item["rigidity"] == "RIGID" or item.get("sampled", False)
+
+
+def group_disciplines(entry):
+    return entry.get("disciplines_present", ["system", "narrative"])
+
+
 class ExecutionService:
-    def __init__(self, state_root: Path, workspace_mgr, *, demo=False, freeze_hours=72, capacity=None):
+    def __init__(self, state_root: Path, workspace_mgr, *, templates=None, freeze_hours=72, capacity=None):
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
-        self.demo = demo
+        self.templates = templates or {}
+        self.template_projects = {project for project, _ in self.templates}
         self.freeze_seconds = freeze_hours * 3600
         self.capacity_limits = {**DEFAULT_LIMITS, **(capacity or {})}
         for name, limit in self.capacity_limits.items():
-            if name not in {*DEFAULT_LIMITS, "narrative", "pending_review"}:
+            if name not in {*DEFAULT_LIMITS, *DISCIPLINES.values(), "pending_review"}:
                 raise ValueError(f"Unsupported execution_capacity option: {name}")
             if limit is None and name == "pending_review":
                 continue
@@ -136,7 +148,24 @@ class ExecutionService:
         )
 
     def _draft(self, session, bundle, plan=None):
-        return build_execution_plan(session, bundle, demo=self.demo, overlays=(plan or {}).get("overlays"))
+        template = self._template(session)
+        draft = build_execution_plan(session, bundle, template=template, overlays=(plan or {}).get("overlays"))
+        if (plan and draft.get("legacy_sha256") == plan["graph_sha256"]
+                and plan.get("template") in (None, draft["template"])):
+            draft["graph_sha256"] = plan["graph_sha256"]
+        return draft
+
+    def _template(self, session):
+        template = self.templates.get((session.project_id, session.spec_version))
+        if template is None and session.project_id in self.template_projects:
+            raise OrchestratorError("ERR_EXEC_CONFIG", f"{session.project_id} {session.spec_version} 没有明确授权的执行模板。")
+        return template
+
+    def preflight_template(self, bundle, graph):
+        if graph.project_id in self.template_projects:
+            prospective = SimpleNamespace(project_id=graph.project_id, spec_version=graph.spec_version,
+                                          tasks={task.task_id: task for task in graph.tasks})
+            self._draft(prospective, bundle)
 
     def _capacity(self, db, session, current):
         plans = [current] if current else []
@@ -146,7 +175,8 @@ class ExecutionService:
             other = self.workspace_mgr.store.load_session(pid)
             if other and other.spec_version == spec:
                 plans.append(json.loads(state))
-        result = capacity_snapshot(plans, session, self.workspace_mgr.store.guard, self.capacity_limits, time.time())
+        result = capacity_snapshot(plans, session, self.workspace_mgr.store.guard, self.capacity_limits, time.time(),
+                                   current=current, template=self.templates.get((session.project_id, session.spec_version)))
         result["mock_submissions"] = (current or {}).get("mock_submissions", 0)
         return result
 
@@ -228,7 +258,7 @@ class ExecutionService:
         for gid, entry in graph["groups"].items():
             missing = group_blockers(session, entry, active) if not plan_error else []
             frozen_by = [block["block_id"] for block in frozen if gid in block["affected_groups"]]
-            waiting_capacity = capacity_reasons(capacity, ("system", "narrative")) if gid not in dispatched else []
+            waiting_capacity = capacity_reasons(capacity, group_disciplines(entry)) if gid not in dispatched else []
             entries.append({
                 **entry,
                 "blockers": missing,
@@ -257,7 +287,8 @@ class ExecutionService:
                     item["artifact"] = {
                         **current,
                         "files": [
-                            {"path": f["path"], "sha256": f["sha256"], "preview": f["text"][:6000]}
+                            {"path": f["path"], "sha256": f["sha256"],
+                             "preview": f["text"][:6000] if "text" in f else f'二进制产物 · {f["bytes"]} 字节'}
                             for f in current["files"]
                         ],
                     }
@@ -292,6 +323,7 @@ class ExecutionService:
             "group": to_show[0] if to_show else None,
             "groups": {group["group_id"]: group for group in to_show},
             "plan": {"groups": entries, "revision_seq": graph["revision_seq"], "demo": graph.get("demo", False),
+                     "template": graph.get("template") or (draft or {}).get("template"),
                      "graph_sha256": graph.get("graph_sha256"), "error": plan_error,
                      "overlays": graph.get("overlays", {}), "last_revision": graph.get("last_revision"),
                      "can_replan": bool(plan and mutable and session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED))},
@@ -301,7 +333,7 @@ class ExecutionService:
 
     def reconcile(self, session, bundle=None):
         """Complete durable human promotion intents, then expose ownership and receipts."""
-        if not self.database.exists():
+        if not self.database.exists() and session.project_id not in self.template_projects:
             return set(), []
         key = (session.project_id, session.spec_version)
         with closing(self._connect()) as db, db:
@@ -309,19 +341,21 @@ class ExecutionService:
             plan = self._load(db, key)
             if not plan:
                 previous = self._load(db, (key[0], session.parent_version)) if bundle else None
-                if not previous:
+                if not previous and session.project_id not in self.template_projects:
                     return set(), []
                 draft = self._draft(session, bundle)
                 if not draft["groups"] or any(not self._tasks_unowned(session, entry) for entry in draft["groups"].values()):
                     return set(), []
-                plan = {**draft, "revision_seq": previous["revision_seq"] + 1, "dispatched": {},
-                        "last_revision": {"from_revision": previous["revision_seq"],
+                plan = {**draft, "dispatched": {}}
+                if previous:
+                    plan.update(revision_seq=previous["revision_seq"] + 1,
+                        last_revision={"from_revision": previous["revision_seq"],
                                           "to_revision": previous["revision_seq"] + 1,
                                           "from_spec_version": session.parent_version,
                                           "affected_groups": sorted(draft["groups"]), "dirty_ids": [],
-                                          "reused_ids": [], "revoked_claim_ids": [], "retained_claim_ids": []}}
+                                          "reused_ids": [], "revoked_claim_ids": [], "retained_claim_ids": []})
+                    self._emit(db, key, None, "execution_plan_revised", plan["last_revision"], "orchestrator", "orchestrator")
                 self._save(db, key, plan)
-                self._emit(db, key, None, "execution_plan_revised", plan["last_revision"], "orchestrator", "orchestrator")
             now = time.time()
             for group in plan["dispatched"].values():
                 for item in group["items"].values():
@@ -402,6 +436,8 @@ class ExecutionService:
             if plan:
                 plan.setdefault("task_edges", draft["task_edges"])
                 plan.setdefault("overlays", draft["overlays"])
+                if not plan.get("template") and draft.get("template"):
+                    plan.update(groups=draft["groups"], template=draft["template"], max_items=draft["max_items"])
             if action == "replan":
                 require(plan and session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED),
                         "请先派发至少一个执行组，运行期才可重排。")
@@ -410,11 +446,9 @@ class ExecutionService:
                 db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
                 return {**self._snapshot(db, key, session, bundle), "replayed": False}
             if action == "dispatch":
-                require(not capacity_reasons(before_capacity, ("system", "narrative")),
-                        "容量背压：" + "、".join(capacity_reasons(before_capacity, ("system", "narrative"))))
                 require(dispatch_blocker(session) is None, "请先通过 G1、完成 TECH-001 并恢复编排。")
                 if plan is None:
-                    require(bool(draft["groups"]), "没有同时包含程序和叙事的可执行模块。")
+                    require(bool(draft["groups"]), "没有授权的可执行组。")
                     for entry in draft["groups"].values():
                         self._require_unowned_tasks(session, entry)
                     plan = {**draft, "dispatched": {}}
@@ -423,12 +457,15 @@ class ExecutionService:
                 gid = body.get("group_id")
                 freezes = {gid for block in active_freezes(plan) for gid in block["affected_groups"]}
                 if gid is None:
-                    gid = next((entry["group_id"] for entry in plan["groups"].values()
-                                if entry["group_id"] not in plan["dispatched"]
-                                and entry["group_id"] not in freezes
-                                and not group_blockers(session, entry, active)), None)
+                    eligible = [entry for entry in plan["groups"].values() if entry["group_id"] not in plan["dispatched"]
+                                and entry["group_id"] not in freezes and not group_blockers(session, entry, active)]
+                    if eligible:
+                        gid = next((entry["group_id"] for entry in eligible
+                                    if not capacity_reasons(before_capacity, group_disciplines(entry))), eligible[0]["group_id"])
                 entry = plan["groups"].get(gid) if isinstance(gid, str) else None
                 require(entry is not None and gid not in plan["dispatched"], "执行组不存在、尚未就绪或已派发。")
+                waiting = capacity_reasons(before_capacity, group_disciplines(entry))
+                require(not waiting, "容量背压：" + "、".join(waiting))
                 missing = group_blockers(session, entry, active)
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
                 require(gid not in freezes, "执行组处于冻结状态。")
@@ -561,7 +598,7 @@ class ExecutionService:
     def _replan(self, db, key, session, bundle, plan, draft, body):
         require(type(body.get("plan_revision")) is int and body["plan_revision"] == plan["revision_seq"]
                 and body.get("graph_sha256") == plan["graph_sha256"], "执行计划版本已变化，请刷新后重试。")
-        revised = build_execution_plan(session, bundle, demo=self.demo, overlays=edit_overlay(draft, body))
+        revised = build_execution_plan(session, bundle, template=self._template(session), overlays=edit_overlay(draft, body))
         revised["revision_seq"] = plan["revision_seq"] + 1
         old_edges, new_edges = draft["task_edges"], revised["task_edges"]
         affected = {gid for gid, entry in revised["groups"].items()
@@ -653,27 +690,36 @@ class ExecutionService:
         }
         items = {}
         for task in sources:
-            discipline, rigidity = ("system", "AUTO") if task.kind == TaskKind.SYS else ("narrative", "RIGID")
+            discipline = DISCIPLINES[task.kind]
+            policy = entry.get("item_policies", {}).get(task.task_id, {})
+            rigidity = policy.get("rigidity", "AUTO" if task.kind == TaskKind.SYS else "RIGID")
+            landing = policy.get("landing", "required" if task.kind == TaskKind.NAR else "none")
             ctx = pack_task_context(session, bundle, task)
             items[task.task_id] = {
                 "task_id": task.task_id, "req_id": task.req_id, "title": task.title,
                 "discipline": discipline, "rigidity": rigidity, "source_task_id": task.task_id,
                 "depends_on": [dep for dep in plan["task_edges"][task.task_id] if dep in source_ids],
                 "source_input": source_input(session, bundle, task, entry["external_tasks"]),
-                "write_scope": task.writable_paths, "acceptance_criteria": ctx["acceptance_criteria"],
+                "write_scope": policy.get("write_scope") or task.writable_paths, "acceptance_criteria": ctx["acceptance_criteria"],
                 "downstream_inter": sorted(t.task_id for t in session.tasks.values()
                                            if task.task_id in plan["task_edges"][t.task_id] and t.task_id not in source_ids),
             }
-            if task.kind != TaskKind.NAR:
+            if rigidity == "SAMPLE":
+                value = stable_json_sha256([session.project_id, session.spec_version, group_id,
+                                            task.task_id, entry["sample_seed"]])
+                items[task.task_id]["sampled"] = int(value, 16) % 100 < entry["sample_rates"][discipline]
+            if landing != "required":
                 continue
             landing_id = f"SYS-LND-{task.task_id}"
             items[task.task_id]["landing"] = {"task_id": landing_id}
             items[landing_id] = {
-                "task_id": landing_id, "req_id": task.req_id, "title": "叙事落地与运行时索引",
+                "task_id": landing_id, "req_id": task.req_id, "title": "内容落地与运行时索引",
                 "discipline": "system", "rigidity": "AUTO", "source_task_id": task.task_id,
                 "derived": True, "depends_on": [*program_ids, task.task_id],
                 "write_scope": [f"game/data/landings/{task.task_id.lower()}/"],
-                "acceptance_criteria": [{"ac_id": f"{landing_id}-AC1", "text": "运行时索引引用本组已批准的叙事文件及版本。"}],
+                "acceptance_criteria": [{"ac_id": f"{landing_id}-AC1", "text": (
+                    "运行时索引引用本组已批准的叙事文件及版本。" if task.kind == TaskKind.NAR
+                    else "运行时索引引用本组已批准的内容文件及版本。") }],
                 "downstream_inter": [],
             }
         for item in items.values():
@@ -687,14 +733,16 @@ class ExecutionService:
             "authorization_id": str(uuid4()),
             "revision_seq": plan["revision_seq"],
             "graph_sha256": plan["graph_sha256"],
-            "grouping_rule": {"basis": "GDD_MODULE", "max_items": 60},
-            "groups": [{"group_id": group_id, "disciplines_present": ["system", "narrative"],
-                        "sample_rates": {}, "sample_seed": 0, "gdd_ref": entry["gdd_ref"],
+            "grouping_rule": {"basis": "GDD_MODULE", "max_items": plan.get("max_items", 60)},
+            "groups": [{"group_id": group_id, "disciplines_present": group_disciplines(entry),
+                        "sample_rates": entry.get("sample_rates", {}), "sample_seed": entry.get("sample_seed", 0), "gdd_ref": entry["gdd_ref"],
                         "depends_on": entry["depends_on"], "approved_upstream": upstream,
                         "checkpoint": entry["checkpoint"], "business_milestones": entry["business_milestones"]}],
             "tasks": [{**{k: v for k, v in item.items() if k != "write_scope"}, "group_id": group_id}
                       for item in items.values()],
         }
+        if plan.get("template"):
+            manifest["template"] = plan["template"]
         group = {
             "group_id": group_id, "manifest": manifest, "baseline": integration_baseline(session),
             "checkpoint": entry["checkpoint"], "upstream": upstream,
@@ -757,8 +805,10 @@ class ExecutionService:
             require(item["state"] == "EXECUTING" and claim and claim["expires_at"] > time.time()
                     and claim["generation"] == body.get("generation") and claim["token"] == body.get("claim_token"),
                     "领取凭证已过期或已被替换。")
-            artifact = self._produce(session, bundle, group, item)
+            budget = self._capacity(db, session, plan)["budget"]
+            artifact = self._produce(session, bundle, group, item, budget)
             artifact["input_sha256"] = artifact_input(group, item)
+            artifact["generation"] = claim["generation"]
             plan["mock_submissions"] = plan.get("mock_submissions", 0) + 1
             item["versions"].append(artifact)
             item["claim"] = None
@@ -767,14 +817,14 @@ class ExecutionService:
             passed = all(check["result"] == "PASS" for check in artifact["checks"])
             if not passed:
                 item["machine_gap_count"] += 1
-            target = ("PENDING_GOD" if item["rigidity"] == "RIGID" else "APPROVED") if passed else "SCREEN_REJECTED"
+            target = ("PENDING_GOD" if human_review(item) else "APPROVED") if passed else "SCREEN_REJECTED"
             self._transition(db, key, group, item, target, "execution", checks=artifact["checks"])
         else:
             current = item["versions"][-1] if item["versions"] else {}
             require(bool(current) and current["version"] == body.get("artifact_version")
                     and current["sha256"] == body.get("sha256"), "审批只适用于当前产物版本和摘要。")
             if action == "revoke":
-                require(item["rigidity"] == "RIGID" and item["state"] == "APPROVED", "只有当前人工批准可以撤销。")
+                require(human_review(item) and item["state"] == "APPROVED", "只有当前人工批准可以撤销。")
             else:
                 require(item["state"] == "PENDING_GOD", "只有待批件可以审批或打回。")
             feedback = str(body.get("reason", "")).strip()
@@ -919,7 +969,7 @@ class ExecutionService:
         group["state_revision"] += 1
 
     @staticmethod
-    def _produce(session, bundle, group, item):
+    def _produce(session, bundle, group, item, budget):
         version = len(item["versions"]) + 1
         with TemporaryDirectory(prefix="se-exec-") as directory:
             root = Path(directory)
@@ -945,6 +995,8 @@ class ExecutionService:
                     scenarios = [scenario.model_dump(mode="json") for scenario in authored]
                 ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
                 ctx.update(attempt=version, injected_faults=[], previous_feedback=item["feedback"])
+                ctx["writable_paths"] = item["write_scope"]
+                ctx["runtime_limits"]["per_attempt_call_cap"] = budget["per_attempt_call_cap"]
                 result = MockWorker(task.role).run(ctx, root, 30)
                 require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
                 declared = {entry.path: entry.sha256 for entry in result.manifest.files}
@@ -960,17 +1012,17 @@ class ExecutionService:
                 require(is_path_allowed(path, item["write_scope"]), "Worker 产物超出子项写域。")
                 raw = canonical_file_bytes(root / path)
                 require(hashlib.sha256(raw).hexdigest() == sha, "Worker 产物与声明哈希不匹配。")
-                files.append({"path": path, "sha256": sha, "text": raw.decode("utf-8")})
+                files.append(artifact_file(path, sha, raw))
             require(bool(files), "产物清单不能为空。")
         bindings = []
         if item.get("derived"):
             bindings.append(payload)
             checks.append({"check_id": "SYS.LANDING.REF.v1", "result": "PASS",
-                           "detail": "已生成指向当前已批叙事的运行时索引", "evidence": payload})
+                           "detail": "已生成指向当前已批内容的运行时索引", "evidence": payload})
         checks.append({"check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
         sha256 = stable_json_sha256(declared)
-        return {"version": version, "sha256": sha256, "files": files, "bindings": bindings,
+        return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
                 "checks": checks, "created_at": utc_now_iso(), "producer": "deterministic_mock"}
 
     @staticmethod
@@ -984,7 +1036,7 @@ class ExecutionService:
             for file in artifact["files"]:
                 path = file["path"]
                 require(path not in paths and is_path_allowed(path, item["write_scope"]), "候选包存在路径冲突或越界。")
-                require(hashlib.sha256(file["text"].encode("utf-8")).hexdigest() == file["sha256"], "候选包文件哈希无效。")
+                require(hashlib.sha256(artifact_bytes(file)).hexdigest() == file["sha256"], "候选包文件哈希无效。")
                 paths.add(path)
                 files[path] = file["sha256"]
             require(files and stable_json_sha256(files) == artifact["sha256"], "候选包产物摘要无效。")

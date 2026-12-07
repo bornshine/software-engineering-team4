@@ -80,16 +80,18 @@ python -m unittest discover -s tests -v
 
 ---
 
-## 执行层试点
+## 执行层模板
 
-从仓库根目录运行 `python app.py --mock --execution-demo --port 8000`，访问 [本地编排控制台](http://127.0.0.1:8000/)。如需与现有项目隔离，可通过 `--config` 传入一份设置了独立 `state_root` 和 `workspace_root` 的运行配置。
+执行层根据部署方提供的版本化 YAML 接管编排 DAG 中的生产任务，支持纯程序组和按需叙事、美术、音频。配置字段、E1–E12 归属和生产接入边界参见[执行层模板与接入](docs/execution_layer_template.md)。从[配置样板](examples/execution/template.yaml)开始，填写实际交接和编排 DAG 的标识。
+
+西游通过同一模板入口运行。从仓库根目录执行 `python app.py --mock --execution-template examples/execution/xiyou.yaml --handoff fixtures/handoff/xiyou-nverguo/v1.0.0 --port 8000`，访问[本地编排控制台](http://127.0.0.1:8000/)。如需与现有项目隔离，可通过 `--config` 传入一份设置了独立 `state_root` 和 `workspace_root` 的运行配置。`--execution-demo` 仍可加载同一外置配置。
 
 1. 加载内置 `xiyou-nverguo v1.0.0`。在编排门禁确认 G1，切到「执行层」，点击「推进技术任务」完成 `TECH-001`，再派发 M01。M02 此时等待 M01 生效。
 2. 领取并生成程序和叙事产物。叙事件可先填写理由打回，再领取、提交并批准新版。程序通过客观检查且叙事获批后，领取并生成派生落地项。
 3. 生成合流候选，依次点击「终验通过并交付」和「运行技术接收检查」。工作台会显示本地工程基线、候选提交和联调检查证据。技术接收期间，工程 `main` 仍指向原基线。
 4. 点击「确认里程碑生效」。候选在干净、基线一致的本地工程 `main` 上快进后，M02 显示可派发。对 M02 重复领取、审批和交付。若发生冲突或基线变化，处理本地工程后重新技术接收，并核对新的候选提交再批准。
 
-试点按 GDD 模块投影程序、叙事和派生落地项。演示开关只对内置西游项目增加 M01 → M02 的依赖。各组使用独立的执行审批检查点，业务里程碑和 CPM 继续由原任务图提供。`GET /api/projects/{project_id}/execution` 的 `plan.groups[].depends_on` 和 `groups[组 ID].items[子项 ID].depends_on` 提供组间和组内依赖，基础 DAG 可通过 `/graph` 查询。
+西游配置显式声明程序、叙事、落地和 M01 → M02 依赖。各组使用独立的执行审批检查点，业务里程碑和 CPM 继续由原任务图提供。`GET /api/projects/{project_id}/execution` 的 `plan.groups[].depends_on` 和 `groups[组 ID].items[子项 ID].depends_on` 提供组间和组内依赖，基础 DAG 可通过 `/graph` 查询。
 
 产物由确定性 Mock Worker 生成。实际导入、写域与摘要核对、落地绑定及 INTEG 场景复跑在隔离工作树执行。构建与冒烟显示「未运行」。批准后只快进编排器的本地项目工程沙箱，生效回执和原调度的源任务状态可以在重启后恢复。首版历史仅保留为本地包记录。
 

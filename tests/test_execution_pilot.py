@@ -11,7 +11,11 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from orchestrator.engine import OrchestratorEngine
+from orchestrator.dag_builder import build_task_graph
+from orchestrator.execution_config import ExecutionTemplate
 from orchestrator.execution_integration import publish_package
+from orchestrator.execution_plan import build_execution_plan
+from orchestrator.handoff_loader import compute_file_sha256, load_handoff_bundle
 from orchestrator.schemas import OrchestratorError, TaskStatus
 from orchestrator.workspace_manager import is_path_allowed
 
@@ -109,6 +113,96 @@ class ExecutionPilotTest(unittest.TestCase):
         plan = self.engine.get_execution(PROJECT)["plan"]
         return self.body(plan_revision=plan["revision_seq"], graph_sha256=plan["graph_sha256"],
                          upstream=upstream, downstream=follower, kind=kind, operation=operation)
+
+    def template_policy(self):
+        return {
+            "schema_version": "execution-template/v1", "project_id": PROJECT, "spec_versions": [SPEC],
+            "max_items_per_group": 5, "capacity": {"total": 1, "pending_review": 1},
+            "budget": {"calls_cap": 30, "per_attempt_call_cap": 10},
+            "groups": [
+                {"group_id": "CORE", "checkpoint": "REVIEW-CORE", "items": [
+                    {"task_id": SYS, "rigidity": "AUTO", "write_scope": ["game/src/systems/sys-001/", "game/tests/systems/sys-001/"]},
+                ]},
+                {"group_id": "MEDIA", "checkpoint": "REVIEW-MEDIA", "depends_on": ["CORE"],
+                 "sample_rates": {"narrative": 0, "art": 100}, "sample_seed": 9, "items": [
+                    {"task_id": "SYS-002", "rigidity": "AUTO"}, {"task_id": "NAR-002", "rigidity": "SAMPLE"},
+                    {"task_id": "ART-002", "rigidity": "SAMPLE"},
+                    {"task_id": "AUD-002", "rigidity": "AUTO", "landing": "required", "depends_on": ["NAR-002"]},
+                ]},
+            ],
+        }
+
+    def test_template_config_drives_pure_group_and_optional_content_acceptance(self):
+        template_path = Path(self.config["state_root"]).parent / "policy.yaml"
+        template_path.write_text(json.dumps(self.template_policy()), encoding="utf-8")
+        self.config["execution_templates"] = [str(template_path)]
+        self.engine = self.new_engine()
+        self.start()
+        self.assertEqual(self.group()["manifest"]["template"]["schema_version"], "execution-template/v1")
+        self.assertEqual(set(self.group()["items"]), {SYS})
+        self.assertEqual([row["discipline"] for row in self.group()["progress"]], ["system"])
+        self.assertEqual(self.plan_entry("MEDIA")["blockers"], ["CORE"])
+        self.produce(SYS)
+        for action in ("candidate", "deliver", "receive", "activate"):
+            self.command(action, **self.group_values())
+        self.assertEqual(self.group()["delivery"]["milestone_id"], "REVIEW-CORE")
+        self.assertEqual(self.plan_entry("MEDIA")["blockers"], [])
+        self.command("dispatch", group_id="MEDIA")
+        self.group_id = "MEDIA"
+        self.assertEqual(len(self.group()["items"]), 5)
+        self.assertNotIn("SYS-LND-NAR-002", self.group()["items"])
+        self.assertFalse(self.item("AUD-002")["can_claim"])
+        self.claim("SYS-002")
+        with self.assertRaisesRegex(OrchestratorError, "项目领取容量"):
+            self.claim("NAR-002")
+        self.submit("SYS-002")
+        self.produce("NAR-002")
+        self.assertFalse(self.item("NAR-002")["sampled"])
+        self.assertEqual(self.item("NAR-002")["state"], "APPROVED")
+        self.produce("ART-002")
+        self.assertTrue(self.item("ART-002")["sampled"])
+        self.assertEqual(self.item("ART-002")["state"], "PENDING_GOD")
+        with self.assertRaisesRegex(OrchestratorError, "项目待批容量"):
+            self.claim("AUD-002")
+        self.command("approve", **self.decision_values("ART-002"))
+        self.produce("AUD-002")
+        wav, = [file for file in self.item("AUD-002")["artifact"]["files"] if file["path"].endswith(".wav")]
+        self.assertIn("二进制产物", wav["preview"])
+        self.produce("SYS-LND-AUD-002")
+        for action in ("candidate", "deliver", "receive", "activate"):
+            self.command(action, **self.group_values())
+        self.assertEqual(self.group()["delivery"]["milestone_id"], "REVIEW-MEDIA")
+        root = self.engine.workspace_mgr.main_workspace(PROJECT)
+        self.assertEqual(compute_file_sha256(root / wav["path"]), wav["sha256"])
+        self.assertEqual(self.engine.get_execution(PROJECT)["capacity"]["budget"]["calls_cap"], 30)
+
+    def test_template_preflight_rejects_illegal_graph_and_write_scope(self):
+        bundle = load_handoff_bundle(FIXTURE)
+        graph = build_task_graph(bundle)
+        for problem in ("cycle", "write_scope", "missing_system", "budget", "sample_rate", "denominator"):
+            with self.subTest(problem=problem):
+                data = self.template_policy()
+                if problem == "cycle":
+                    data["groups"][0]["depends_on"] = ["MEDIA"]
+                elif problem == "write_scope":
+                    data["groups"][0]["items"][0]["write_scope"] = ["game/"]
+                elif problem == "missing_system":
+                    data["groups"][1]["items"].pop(0)
+                elif problem == "budget":
+                    data["budget"]["calls_cap"] = True
+                elif problem == "sample_rate":
+                    data["groups"][1]["sample_rates"].pop("art")
+                else:
+                    data["max_items_per_group"] = 4
+                with self.assertRaises((ValueError, OrchestratorError)):
+                    config = ExecutionTemplate.model_validate(data)
+                    build_execution_plan(self.engine.get_session(PROJECT), bundle, template=config)
+        template_path = Path(self.config["state_root"]).parent / "duplicate.yaml"
+        template_path.write_text("project_id: one\nproject_id: two\n", encoding="utf-8")
+        self.config["execution_templates"] = [str(template_path)]
+        with self.assertRaisesRegex(OrchestratorError, "重复项"):
+            self.new_engine()
+        self.assertEqual(graph.spec_version, self.engine.get_session(PROJECT).spec_version)
 
     def test_capacity_claim_race_restart_review_and_budget_backpressure(self):
         self.config["execution_capacity"] = {"total": 1, "pending_review": 1}

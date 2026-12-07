@@ -15,6 +15,8 @@ def main() -> None:
     parser.add_argument("--config", default="orchestrator_runtime.yaml", help="运行配置文件路径")
     parser.add_argument("--mock", action="store_true", help="强制使用确定性 Mock Worker（无外部 API Key 演示模式）")
     parser.add_argument("--execution-demo", action="store_true", help="为内置西游项目启用两组顺序审批演示")
+    parser.add_argument("--execution-template", action="append", metavar="YAML", help="显式加载执行模板，可传多份互不重叠的项目规格配置")
+    parser.add_argument("--handoff", type=Path, help="启动时加载或恢复指定交接包目录")
     args = parser.parse_args()
 
     base_dir = Path(__file__).resolve().parent
@@ -24,12 +26,16 @@ def main() -> None:
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
     if args.execution_demo:
         cfg["execution_demo"] = True
+    if args.execution_template:
+        cfg["execution_templates"] = [str(Path(path).resolve()) for path in args.execution_template]
 
     engine = OrchestratorEngine(cfg, base_dir=base_dir, force_mock=args.mock)
 
     # 若尚未加载任何项目，则默认预加载 fixtures/handoff/xiyou-nverguo/v1.0.0 至 G1 待确认状态
     default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
-    if not engine.list_projects() and default_v1.exists():
+    if args.handoff:
+        engine.load_project(args.handoff.resolve(), require_execution_template=bool(engine.execution.templates))
+    elif not engine.list_projects() and default_v1.exists():
         engine.load_project(default_v1)
 
     frontend_dir = base_dir / "frontend"
