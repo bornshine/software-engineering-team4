@@ -12,6 +12,9 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .context_packer import pack_task_context
+from .execution_integration import IntegrationError, prepare_package, publish_package
+from .execution_plan import build_execution_plan, group_blockers
+from .execution_rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downstream, evidence_catalog, impacted
 from .handoff_loader import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from .schemas import OrchestratorError, ProjectState, TaskKind, TaskStatus
 from .state_store import utc_now_iso
@@ -58,7 +61,7 @@ def progress(group):
             "pending": sum(item["state"] == "PENDING_GOD" for item in items),
             "missing": sum(item["state"] == "QUEUED" for item in items),
             "executing": sum(item["state"] == "EXECUTING" for item in items),
-            "blocked": sum(item["state"] in {"REJECTED_BY_GOD", "SCREEN_REJECTED"} for item in items),
+            "blocked": sum(item["state"] in {"REJECTED_BY_GOD", "SCREEN_REJECTED", "WAITING_DISPOSITION"} for item in items),
             "waived": 0,
             "auto_approved": 0,
         })
@@ -70,14 +73,21 @@ def blockers(group):
 
 
 class ExecutionService:
-    def __init__(self, state_root: Path):
+    def __init__(self, state_root: Path, workspace_mgr, *, demo=False, freeze_hours=72):
         self.database = state_root / "execution.sqlite3"
+        self.workspace_mgr = workspace_mgr
+        self.demo = demo
+        self.freeze_seconds = freeze_hours * 3600
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=10)
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS execution_groups (
+                project_id TEXT, spec_version TEXT, state TEXT NOT NULL,
+                PRIMARY KEY (project_id, spec_version)
+            );
+            CREATE TABLE IF NOT EXISTS execution_plans (
                 project_id TEXT, spec_version TEXT, state TEXT NOT NULL,
                 PRIMARY KEY (project_id, spec_version)
             );
@@ -97,9 +107,45 @@ class ExecutionService:
     @staticmethod
     def _load(db, key):
         row = db.execute(
+            "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?", key
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _legacy(db, key):
+        row = db.execute(
             "SELECT state FROM execution_groups WHERE project_id=? AND spec_version=?", key
         ).fetchone()
         return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _save(db, key, plan):
+        db.execute(
+            "INSERT INTO execution_plans VALUES (?,?,?) ON CONFLICT(project_id,spec_version) DO UPDATE SET state=excluded.state",
+            (*key, json.dumps(plan, ensure_ascii=False)),
+        )
+
+    def _draft(self, session, bundle):
+        return build_execution_plan(session, bundle, demo=self.demo)
+
+    @staticmethod
+    def _active(plan):
+        return {
+            gid: group["delivery"] for gid, group in plan["dispatched"].items()
+            if group["delivery"] and group["delivery"]["status"] == "MILESTONE_ACTIVE"
+        }
+
+    def _confirmed_active(self, session, plan):
+        active = self._active(plan)
+        if not active:
+            return active
+        git = self.workspace_mgr.git_for(session.project_id)
+        if not (git.repo_dir / ".git").is_dir():
+            return {}
+        return {
+            gid: receipt for gid, receipt in active.items()
+            if git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
+        }
 
     @staticmethod
     def _events(db, key, since, limit=100):
@@ -120,23 +166,55 @@ class ExecutionService:
             return
         with closing(self._connect()) as db, db:
             db.execute("DELETE FROM execution_groups WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM execution_plans WHERE project_id=?", (project_id,))
             db.execute("DELETE FROM execution_commands WHERE project_id=?", (project_id,))
             db.execute("DELETE FROM execution_events WHERE project_id=?", (project_id,))
 
-    def snapshot(self, session):
+    def snapshot(self, session, bundle):
         key = (session.project_id, session.spec_version)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN")
-            return self._snapshot(db, key, session)
+            return self._snapshot(db, key, session, bundle)
 
-    def _snapshot(self, db, key, session):
-        group = self._load(db, key)
+    def _snapshot(self, db, key, session, bundle):
+        plan = self._load(db, key)
         cursor = db.execute(
             "SELECT COALESCE(MAX(seq), 0) FROM execution_events WHERE project_id=? AND spec_version=?", key
         ).fetchone()[0]
-        mutable = session.project_state in MUTABLE_PROJECT_STATES
-        if group:
-            mutable = mutable and group["baseline"] == integration_baseline(session)
+        draft, plan_error = None, None
+        try:
+            draft = self._draft(session, bundle)
+        except OrchestratorError as exc:
+            plan_error = exc.message
+        if plan and draft and draft["graph_sha256"] != plan["graph_sha256"]:
+            plan_error = "任务图或计划配置已变化，已派发的执行计划保持原版本。"
+        graph = plan or draft or {"groups": {}, "revision_seq": 0}
+        dispatched = graph.get("dispatched", {})
+        active = self._confirmed_active(session, plan) if plan else {}
+        frozen = list(active_freezes(graph))
+        mutable = session.project_state in MUTABLE_PROJECT_STATES and not plan_error
+        entries = []
+        for gid, entry in graph["groups"].items():
+            missing = group_blockers(session, entry, active) if not plan_error else []
+            frozen_by = [block["block_id"] for block in frozen if gid in block["affected_groups"]]
+            entries.append({
+                **entry,
+                "blockers": missing,
+                "freeze_reasons": frozen_by,
+                "freeze_causes": [block for block in frozen if block["block_id"] in frozen_by],
+                "status": "FROZEN" if frozen_by else
+                ("ABANDONED" if dispatched[gid].get("abandoned") else
+                 (dispatched[gid]["delivery"] or {}).get("status", "DISPATCHED")) if gid in dispatched
+                else "BLOCKED" if missing else "READY",
+                "can_dispatch": not missing and not frozen_by and gid not in dispatched and not plan_error and dispatch_blocker(session) is None,
+            })
+        to_show = list(dispatched.values())
+        for group in to_show:
+            still_waiting = group_blockers(session, graph["groups"][group["group_id"]], active) if not plan_error else []
+            group["mutable"] = (mutable and group["baseline"] == integration_baseline(session) and not still_waiting
+                                and not group.get("abandoned")
+                                and not any(group["group_id"] in block["affected_groups"] for block in frozen))
+            group["evidence_catalog"] = evidence_catalog(group)
             group["progress"] = progress(group)
             group["blockers"] = blockers(group)
             for item in group["items"].values():
@@ -151,24 +229,73 @@ class ExecutionService:
                     }
                 item["can_claim"] = self._can_claim(group, item)
                 del item["versions"]
-            group["timeline"] = list(reversed([
+            group["timeline"] = [
                 {"seq": seq, **json.loads(event)}
                 for seq, event in db.execute(
                     "SELECT seq, event FROM execution_events WHERE project_id=? AND spec_version=? "
-                    "ORDER BY seq DESC LIMIT 40", key
+                    "AND json_extract(event, '$.payload.authorization_id')=? ORDER BY seq DESC LIMIT 40",
+                    (*key, group["manifest"]["authorization_id"]),
                 )
-            ]))
+            ]
+        legacy = self._legacy(db, key)
         return {
             "interface_version": INTERFACE_VERSION,
             "project_id": key[0],
             "spec_version": key[1],
             "worker_mode": "deterministic_mock",
-            "can_dispatch": not group and dispatch_blocker(session) is None,
-            "dispatch_blocker": dispatch_blocker(session) if not group else None,
-            "mutable": mutable,
+            "can_dispatch": any(entry["can_dispatch"] for entry in entries),
+            "dispatch_blocker": dispatch_blocker(session),
+            "mutable": bool(mutable),
             "last_event_seq": cursor,
-            "group": group,
+            "group": to_show[0] if to_show else None,
+            "groups": {group["group_id"]: group for group in to_show},
+            "plan": {"groups": entries, "revision_seq": graph["revision_seq"], "demo": graph.get("demo", False),
+                     "graph_sha256": graph.get("graph_sha256"), "error": plan_error},
+            "legacy": {"group_id": legacy["group_id"], "delivery_status": (legacy["delivery"] or {}).get("status")}
+            if legacy else None,
         }
+
+    def reconcile(self, session):
+        """Complete durable human promotion intents, then expose ownership and receipts."""
+        if not self.database.exists():
+            return set(), []
+        key = (session.project_id, session.spec_version)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = self._load(db, key)
+            if not plan:
+                return set(), []
+            now = time.time()
+            for group in plan["dispatched"].values():
+                for item in group["items"].values():
+                    block = item.get("blocking")
+                    if block and not block.get("resolved_at") and not block.get("frozen_at") and now >= block["freeze_due_at"]:
+                        block["frozen_at"] = utc_now_iso()
+                        self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": True})
+                        self._save(db, key, plan)
+                delivery = group["delivery"]
+                if not delivery or not delivery.get("promotion_pending"):
+                    continue
+                try:
+                    require(group["baseline"] == integration_baseline(session), "技术基线已变化，须重新验收。")
+                    publish_package(self.workspace_mgr, session, delivery)
+                except IntegrationError as exc:
+                    self._tech_rejected(db, key, group, exc)
+                except OrchestratorError as exc:
+                    self._tech_rejected(db, key, group, IntegrationError("TECH_BASE_CHANGED", exc.message))
+                else:
+                    delivery.update(status="MILESTONE_ACTIVE", milestone_id=group["checkpoint"],
+                                    activated_at=utc_now_iso(), approved_by="human_director")
+                    self._emit(db, key, group, "project_review_result", delivery, "orchestrator", "human_director")
+                    group["state_revision"] += 1
+                delivery.pop("promotion_pending")
+                self._save(db, key, plan)
+            active = self._confirmed_active(session, plan)
+            return (
+                {tid for entry in plan["groups"].values() for tid in entry["task_ids"]}
+                | {tid for block in active_freezes(plan) for tid in block["affected_tasks"]},
+                [group for gid, group in plan["dispatched"].items() if gid in active],
+            )
 
     def _emit(self, db, key, group, event_type, payload, source="execution", actor="execution"):
         event = {
@@ -191,6 +318,7 @@ class ExecutionService:
             "INSERT INTO execution_events(project_id,spec_version,event) VALUES (?,?,?)",
             (*key, json.dumps(event, ensure_ascii=False)),
         )
+        return event["event_id"]
 
     def command(self, session, bundle, action, body):
         key = (session.project_id, session.spec_version)
@@ -206,75 +334,107 @@ class ExecutionService:
             ).fetchone()
             if previous:
                 require(previous[0] == signature, "此命令编号已用于另一操作。")
-                return {**self._snapshot(db, key, session), "replayed": True}
+                return {**self._snapshot(db, key, session, bundle), "replayed": True}
 
-            group = self._load(db, key)
-            before = progress(group) if group else []
+            plan = self._load(db, key)
+            draft = self._draft(session, bundle)
+            require(not plan or plan["graph_sha256"] == draft["graph_sha256"],
+                    "任务图已变化，拒绝修改已发布计划。")
             if action == "dispatch":
-                require(group is None, "每个规格只派发一个试点组。")
                 require(dispatch_blocker(session) is None, "请先通过 G1、完成 TECH-001 并恢复编排。")
-                group = self._dispatch(session, bundle)
+                if plan is None:
+                    require(bool(draft["groups"]), "没有同时包含程序和叙事的可执行模块。")
+                    for entry in draft["groups"].values():
+                        self._require_unowned_tasks(session, entry)
+                    plan = {**draft, "dispatched": {}}
+                require(plan["revision_seq"] == body.get("plan_revision", plan["revision_seq"]), "执行计划版本已变化。")
+                active = self._confirmed_active(session, plan)
+                gid = body.get("group_id")
+                if gid is None:
+                    gid = next((entry["group_id"] for entry in plan["groups"].values()
+                                if entry["group_id"] not in plan["dispatched"]
+                                and not group_blockers(session, entry, active)), None)
+                entry = plan["groups"].get(gid) if isinstance(gid, str) else None
+                require(entry is not None and gid not in plan["dispatched"], "执行组不存在、尚未就绪或已派发。")
+                missing = group_blockers(session, entry, active)
+                require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
+                require(not any(gid in block["affected_groups"] for block in active_freezes(plan)), "执行组处于冻结状态。")
+                self._require_unowned_tasks(session, entry)
+                group = self._dispatch(session, bundle, plan, entry, active)
+                plan["dispatched"][gid] = group
+                before = []
                 self._emit(db, key, group, "group_dispatched", {"manifest": group["manifest"]}, "orchestrator", "orchestrator")
             else:
+                authorization = body.get("authorization_id")
+                group = next((item for item in plan["dispatched"].values()
+                              if item["manifest"]["authorization_id"] == authorization), None) if plan else None
+                require(group is not None or plan is None, "执行组授权已变化，请刷新后重试。")
                 require(group is not None, "请先派发执行组。")
-                require(group["manifest"]["authorization_id"] == body.get("authorization_id"),
-                        "执行组授权已变化，请刷新后重试。")
+                require(body.get("group_id", group["group_id"]) == group["group_id"], "执行组授权与目标不一致。")
                 require(session.project_state in MUTABLE_PROJECT_STATES, "当前编排状态不允许修改执行组。")
+                require(not group.get("abandoned"), "执行组已放弃。")
                 require(group["baseline"] == integration_baseline(session), "技术契约或基线已变化，当前执行组已锁定。")
+                missing = group_blockers(session, plan["groups"][group["group_id"]], self._confirmed_active(session, plan))
+                require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
+                require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
+                        "执行组处于冻结状态。")
+                before = progress(group)
                 if action in {"claim", "submit", "approve", "reject", "revoke"}:
-                    self._item_action(db, key, group, session, bundle, action, body)
+                    self._item_action(db, key, plan, group, session, bundle, action, body)
+                elif action in {"rejectpackage", "rejectmilestone", "resolve", "retryround", "abandongroup"}:
+                    self._rework_action(db, key, plan, group, session, action, body)
                 else:
-                    self._group_action(db, key, group, action, body)
+                    self._group_action(db, key, group, session, bundle, action, body)
 
             after = progress(group)
             for row in after:
                 if row not in before:
                     group["snapshot_seq"] += 1
                     self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
-            db.execute(
-                "INSERT INTO execution_groups VALUES (?,?,?) ON CONFLICT(project_id,spec_version) "
-                "DO UPDATE SET state=excluded.state",
-                (*key, json.dumps(group, ensure_ascii=False)),
-            )
+            self._save(db, key, plan)
             db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
-            return {**self._snapshot(db, key, session), "replayed": False}
+            return {**self._snapshot(db, key, session, bundle), "replayed": False}
 
     @staticmethod
-    def _dispatch(session, bundle):
-        tasks = sorted(session.tasks.values(), key=lambda task: task.task_id)
-        system, narrative = next(
-            ((sys, nar) for sys in tasks if sys.kind == TaskKind.SYS
-             for nar in tasks if nar.kind == TaskKind.NAR and nar.gdd_ref == sys.gdd_ref),
-            (None, None),
-        )
-        require(system and narrative, "试点需要同一 GDD 模块内的程序与叙事任务。")
-        group_id = f"TG-{system.gdd_ref}-PILOT"
-        # Keep the original task DAG as the scheduling authority. The trial group
-        # uses an explicit subset of that module and has its own item prerequisites.
-        source_ids = {system.task_id, narrative.task_id}
+    def _require_unowned_tasks(session, entry):
+        for tid in entry["task_ids"]:
+            require(session.tasks[tid].state in (TaskStatus.PENDING, TaskStatus.READY) and not session.tasks[tid].history,
+                    f"源任务 {tid} 已由原编排器处理，保留其工程产物和状态。")
+
+    @staticmethod
+    def _dispatch(session, bundle, plan, entry, active):
+        group_id = entry["group_id"]
+        source_ids = set(entry["task_ids"])
+        sources = [session.tasks[tid] for tid in entry["task_ids"]]
+        program_ids = [task.task_id for task in sources if task.kind == TaskKind.SYS]
+        upstream = {
+            gid: {key: active[gid][key] for key in ("package_sha256", "candidate_commit", "milestone_id")}
+            for gid in entry["depends_on"]
+        }
         items = {}
-        for task, discipline, rigidity in [(system, "system", "AUTO"), (narrative, "narrative", "RIGID")]:
-            for dep in task.depends_on:
-                require(dep in source_ids or session.tasks[dep].state == TaskStatus.SUCCEEDED,
-                        f"源任务 {task.task_id} 的编排前置 {dep} 尚未通过。")
+        for task in sources:
+            discipline, rigidity = ("system", "AUTO") if task.kind == TaskKind.SYS else ("narrative", "RIGID")
             ctx = pack_task_context(session, bundle, task)
             items[task.task_id] = {
                 "task_id": task.task_id, "req_id": task.req_id, "title": task.title,
                 "discipline": discipline, "rigidity": rigidity, "source_task_id": task.task_id,
                 "depends_on": [dep for dep in task.depends_on if dep in source_ids],
                 "write_scope": task.writable_paths, "acceptance_criteria": ctx["acceptance_criteria"],
-                "downstream_inter": [t.task_id for t in tasks if task.task_id in t.depends_on and t.task_id not in source_ids],
+                "downstream_inter": sorted(t.task_id for t in session.tasks.values()
+                                           if task.task_id in t.depends_on and t.task_id not in source_ids),
             }
-        landing_id = f"SYS-LND-{narrative.task_id}"
-        items[narrative.task_id]["landing"] = {"task_id": landing_id}
-        items[landing_id] = {
-            "task_id": landing_id, "req_id": narrative.req_id, "title": "叙事落地与运行时索引",
-            "discipline": "system", "rigidity": "AUTO", "source_task_id": narrative.task_id,
-            "derived": True, "depends_on": [system.task_id, narrative.task_id],
-            "write_scope": [f"game/data/landings/{narrative.task_id.lower()}/"],
-            "acceptance_criteria": [{"ac_id": f"{landing_id}-AC1", "text": "运行时索引引用本组已批准的叙事文件及版本。"}],
-            "downstream_inter": [],
-        }
+            if task.kind != TaskKind.NAR:
+                continue
+            landing_id = f"SYS-LND-{task.task_id}"
+            items[task.task_id]["landing"] = {"task_id": landing_id}
+            items[landing_id] = {
+                "task_id": landing_id, "req_id": task.req_id, "title": "叙事落地与运行时索引",
+                "discipline": "system", "rigidity": "AUTO", "source_task_id": task.task_id,
+                "derived": True, "depends_on": [*program_ids, task.task_id],
+                "write_scope": [f"game/data/landings/{task.task_id.lower()}/"],
+                "acceptance_criteria": [{"ac_id": f"{landing_id}-AC1", "text": "运行时索引引用本组已批准的叙事文件及版本。"}],
+                "downstream_inter": [],
+            }
         for item in items.values():
             item["downstream_intra"] = [other["task_id"] for other in items.values()
                                         if item["task_id"] in other["depends_on"]]
@@ -284,15 +444,19 @@ class ExecutionService:
             "project_id": session.project_id,
             "spec_version": session.spec_version,
             "authorization_id": str(uuid4()),
-            "revision_seq": 1,
-            "grouping_rule": {"basis": "MANUAL", "max_items": 60},
+            "revision_seq": plan["revision_seq"],
+            "graph_sha256": plan["graph_sha256"],
+            "grouping_rule": {"basis": "GDD_MODULE", "max_items": 60},
             "groups": [{"group_id": group_id, "disciplines_present": ["system", "narrative"],
-                        "sample_rates": {}, "sample_seed": 0, "gdd_ref": system.gdd_ref}],
+                        "sample_rates": {}, "sample_seed": 0, "gdd_ref": entry["gdd_ref"],
+                        "depends_on": entry["depends_on"], "approved_upstream": upstream,
+                        "checkpoint": entry["checkpoint"], "business_milestones": entry["business_milestones"]}],
             "tasks": [{**{k: v for k, v in item.items() if k != "write_scope"}, "group_id": group_id}
                       for item in items.values()],
         }
         return {
             "group_id": group_id, "manifest": manifest, "baseline": integration_baseline(session),
+            "checkpoint": entry["checkpoint"], "upstream": upstream,
             "snapshot_seq": 0, "state_revision": 1, "candidate": None, "delivery": None,
             "items": {tid: {**item, "state": "QUEUED", "state_revision": 0, "generation": 0,
                             "versions": [], "claim": None, "feedback": "",
@@ -305,7 +469,7 @@ class ExecutionService:
         claimable = item["state"] in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"} or (
             item["state"] == "EXECUTING" and item["claim"]["expires_at"] <= time.time()
         )
-        return not group["delivery"] and claimable and all(
+        return not group.get("abandoned") and not group.get("pending_review") and not group["delivery"] and claimable and all(
             group["items"][dep]["state"] == "APPROVED" for dep in item["depends_on"]
         )
 
@@ -317,13 +481,14 @@ class ExecutionService:
         self._emit(db, key, group, "artifact_state_changed", {
             "task_id": item["task_id"], "from_state": previous, "to_state": target,
             "state_revision": item["state_revision"], "artifact_version": version.get("version"),
-            "sha256": version.get("sha256"), **extra,
+            "sha256": version.get("sha256"), "god_reject_count": item["god_reject_count"],
+            "machine_gap_count": item["machine_gap_count"], **extra,
         }, actor=actor)
 
-    def _item_action(self, db, key, group, session, bundle, action, body):
+    def _item_action(self, db, key, plan, group, session, bundle, action, body):
         task_id = body.get("task_id")
         item = group["items"].get(task_id) if isinstance(task_id, str) else None
-        require(item is not None and not group["delivery"], "执行子项不存在或任务包已锁定。")
+        require(item is not None and not group["delivery"] and not group.get("pending_review"), "执行子项不存在或任务包已锁定。")
         revision = body.get("expected_revision")
         require(type(revision) is int and item["state_revision"] == revision, "子项已变化，请刷新后重试。")
         if action == "claim":
@@ -366,18 +531,141 @@ class ExecutionService:
             require(action != "reject" or feedback, "请填写打回原因。")
             require(len(feedback) <= 2000, "审批说明最多 2000 字。")
             item["feedback"] = feedback
-            if action == "reject":
-                item["god_reject_count"] += 1
             target = {"approve": "APPROVED", "reject": "REJECTED_BY_GOD", "revoke": "PENDING_GOD"}[action]
             self._transition(db, key, group, item, target, "human_director", reason=feedback)
+            if action == "reject":
+                self._record_human_reject(db, key, plan, group, session, item)
             if action == "revoke":
-                for dependent in group["items"].values():
-                    if item["task_id"] in dependent["depends_on"] and dependent["state"] != "QUEUED":
-                        dependent["claim"] = None
-                        self._transition(db, key, group, dependent, "QUEUED", "execution", invalidated_by=item["task_id"])
-                if group["candidate"]:
-                    self._emit(db, key, group, "candidate_invalidated", {"candidate_id": group["candidate"]["candidate_id"]})
-                    group["candidate"] = None
+                self._invalidate_dependents(db, key, group, item)
+                self._invalidate_candidate(db, key, group)
+        group["state_revision"] += 1
+
+    def _invalidate_candidate(self, db, key, group):
+        candidate = group["candidate"]
+        if candidate:
+            self._emit(db, key, group, "candidate_invalidated", {"candidate_id": candidate["candidate_id"]})
+            group["candidate"] = group["delivery"] = None
+
+    def _invalidate_dependents(self, db, key, group, item):
+        edges = {tid: entry["downstream_intra"] for tid, entry in group["items"].items()}
+        for tid in sorted(downstream(item["task_id"], edges)):
+            dependent = group["items"][tid]
+            if dependent["state"] not in {"QUEUED", "WAITING_DISPOSITION"}:
+                dependent["claim"] = None
+                self._transition(db, key, group, dependent, "QUEUED", "execution", invalidated_by=item["task_id"])
+
+    def _record_human_reject(self, db, key, plan, group, session, item):
+        item["round_rejects"] = item.get("round_rejects", item["god_reject_count"]) + 1
+        item["god_reject_count"] += 1
+        count = item["round_rejects"]
+        level = WARNING_LEVELS.get(min(count, 7))
+        if level is None:
+            return
+        affected_items, affected_tasks, affected_groups = impacted(plan, session, group, item)
+        warning = {
+            "task_id": item["task_id"], "level": level, "round": item.get("reject_round", 1),
+            "round_rejects": count, "ledger_seq": item["god_reject_count"],
+            "god_reject_count": item["god_reject_count"], "reason": item["feedback"],
+            "task_blocked": level == 3, "affected_items": affected_items,
+            "affected_tasks": affected_tasks, "affected_groups": affected_groups,
+        }
+        if level == 3:
+            warning.update(block_id=str(uuid4()), blocked_since=utc_now_iso(),
+                           blocked_artifact_ids=[item["task_id"]], freeze_due_at=time.time() + self.freeze_seconds)
+            item["blocking"] = dict(warning)
+            self._transition(db, key, group, item, "WAITING_DISPOSITION", "execution")
+        self._emit(db, key, group, "delay_warning", warning)
+
+    def _rework_action(self, db, key, plan, group, session, action, body):
+        revision = body.get("expected_revision")
+        require(type(revision) is int and group["state_revision"] == revision, "执行组已变化，请刷新后重试。")
+        reason = body.get("reason")
+        require(isinstance(reason, str) and 0 < len(reason.strip()) <= 2000, "请填写原因或裁决说明（最多 2000 字）。")
+        reason = reason.strip()
+        if action in {"retryround", "abandongroup"}:
+            task_id = body.get("task_id")
+            item = group["items"].get(task_id) if isinstance(task_id, str) else None
+            block = item.get("blocking") if item else None
+            require(block and not block.get("resolved_at") and block["block_id"] == body.get("block_id"), "阻塞轮次已变化。")
+            block.update(resolved_at=utc_now_iso(), disposition="RETRY_ORIGINAL" if action == "retryround" else "ABANDON_TASK",
+                         disposition_reason=reason)
+            item.setdefault("blocking_history", []).append(dict(block))
+            self._emit(db, key, group, "god_disposition", block, actor="human_director")
+            if block.get("frozen_at"):
+                self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": False})
+            if action == "retryround":
+                item.update(reject_round=block["round"] + 1, round_rejects=0, feedback=reason, claim=None)
+                self._transition(db, key, group, item, "REJECTED_BY_GOD", "human_director", new_round=item["reject_round"])
+            else:
+                group["abandoned"] = {"task_id": task_id, "block_id": block["block_id"], "reason": reason}
+                self._invalidate_candidate(db, key, group)
+                for entry in group["items"].values():
+                    entry["claim"] = None
+                    self._transition(db, key, group, entry, "ABANDONED", "human_director")
+                self._emit(db, key, group, "task_abandoned", group["abandoned"], actor="human_director")
+            group["state_revision"] += 1
+            return
+
+        candidate = group["candidate"]
+        delivery = group["delivery"]
+        require(candidate and candidate["candidate_id"] == body.get("candidate_id")
+                and candidate["package_sha256"] == body.get("package_sha256"), "评审对象已变化。")
+        scope, task_id, evidence = body.get("scope"), body.get("target_task_id"), body.get("evidence")
+        require(evidence is None or isinstance(evidence, str) and len(evidence) <= 512, "证据引用格式无效。")
+        require(scope in (None, "", "item", "merge_itself", "orchestrator_merge"), "判责范围无效。")
+        if scope == "item":
+            require(isinstance(task_id, str) and task_id in candidate["items"], "候选包没有该子项。")
+        else:
+            task_id = None
+        if action == "resolve":
+            pending = group.get("pending_review")
+            require(pending and pending["review_id"] == body.get("review_id"), "待裁决的打回记录已变化。")
+            require(scope in {"item", "merge_itself", "orchestrator_merge"}, "请明确裁定责任范围。")
+            order = {**pending, "resolution_reason": reason, "confirmed_by": "human_director"}
+            group["pending_review"] = None
+            decided = True
+        else:
+            require(not group.get("pending_review"), "已有待人工裁决的打回记录。")
+            if action == "rejectpackage":
+                require(not delivery, "任务包已完成终验。")
+            else:
+                require(delivery and delivery["status"] == "TECH_ACCEPTED" and not delivery.get("promotion_pending")
+                        and delivery["candidate_commit"] == body.get("integration_commit")
+                        and delivery["integration_base"] == body.get("integration_base"), "里程碑候选回执已变化。")
+            payload = {"stage": action, "reason": reason, "candidate_id": candidate["candidate_id"],
+                       "package_sha256": candidate["package_sha256"], "proposed_scope": scope,
+                       "proposed_task_id": task_id, "proposed_evidence": evidence,
+                       "integration_commit": (delivery or {}).get("candidate_commit")}
+            review_id = self._emit(db, key, group, "review_rejected", payload, actor="human_director")
+            matched = evidence_catalog(group).get(evidence)
+            confidence = 0.95 if scope and matched == (scope, task_id) else 0.4
+            order = {**payload, "review_id": review_id, "confidence": confidence, "mode": "deterministic_mock"}
+            decided = confidence >= CONFIDENCE_THRESHOLD
+
+        verdict = {**order, "verdict_id": str(uuid4()), "scope": scope, "task_id": task_id,
+                   "evidence_refs": [evidence] if evidence else [],
+                   "action": ("NOTICE_ONLY" if scope == "orchestrator_merge" else "REWORK") if decided else "ASK_GOD"}
+        if task_id:
+            verdict["reviewed_artifact"] = candidate["items"][task_id]
+        group.setdefault("dispatch_orders", []).append(verdict)
+        self._emit(db, key, group, "dispatch_order", verdict, actor="human_director" if action == "resolve" else "deterministic_mock")
+        if not decided:
+            group["pending_review"] = order
+        elif scope == "orchestrator_merge":
+            self._emit(db, key, group, "orchestrator_notice", verdict)
+            if delivery:
+                self._tech_rejected(db, key, group, IntegrationError("REVIEW_NOTICE", reason), count=False)
+        elif scope == "merge_itself":
+            group["merge_revision"] = group.get("merge_revision", 0) + 1
+            self._invalidate_candidate(db, key, group)
+        else:
+            item = group["items"][task_id]
+            item["feedback"] = order["reason"]
+            item["claim"] = None
+            self._transition(db, key, group, item, "REJECTED_BY_GOD", "human_director", review_id=order["review_id"])
+            self._invalidate_dependents(db, key, group, item)
+            self._invalidate_candidate(db, key, group)
+            self._record_human_reject(db, key, plan, group, session, item)
         group["state_revision"] += 1
 
     @staticmethod
@@ -460,10 +748,22 @@ class ExecutionService:
             require(source["artifact_version"] == binding["source_version"] and source["sha256"] == binding["source_sha256"]
                     and all(source["files"].get(ref["path"]) == ref["sha256"] for ref in binding["references"]),
                     "落地索引引用了过期产物。")
-        return {"items": index, "bindings": bindings, "baseline": group["baseline"],
-                "manifest_sha256": stable_json_sha256(group["manifest"])}
+        package = {"items": index, "bindings": bindings, "baseline": group["baseline"],
+                   "manifest_sha256": stable_json_sha256(group["manifest"])}
+        if "merge_revision" in group:
+            package["merge_revision"] = group["merge_revision"]
+        return package
 
-    def _group_action(self, db, key, group, action, body):
+    def _tech_rejected(self, db, key, group, error, *, count=True):
+        if count:
+            group["machine_gap_count"] = group.get("machine_gap_count", 0) + 1
+        delivery = group["delivery"]
+        delivery.update(status="TECH_REJECTED", failure={"code": error.code, "detail": str(error),
+                                                        "evidence": error.evidence}, rejected_at=utc_now_iso())
+        self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
+
+    def _group_action(self, db, key, group, session, bundle, action, body):
+        require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
         revision = body.get("expected_revision")
         require(type(revision) is int and group["state_revision"] == revision, "执行组已变化，请刷新后重试。")
         candidate = group["candidate"]
@@ -483,18 +783,24 @@ class ExecutionService:
                 group["delivery"] = {**candidate, "status": "DELIVERED", "delivered_at": utc_now_iso()}
                 self._emit(db, key, group, "task_package_delivered", group["delivery"], actor="human_director")
             elif action == "receive":
-                require(delivery and delivery["status"] == "DELIVERED", "需要先由人类终验并交付。")
-                delivery.update(status="TECH_ACCEPTED", accepted_at=utc_now_iso(), verification=[
-                    {"check_id": "PACKAGE.DIGEST.v1", "result": "PASS", "detail": "已复算文件、写域与任务包摘要"},
-                    {"check_id": "PACKAGE.BINDINGS.v1", "result": "PASS", "detail": "已复验落地绑定和版本闭合"},
-                    {"check_id": "PROJECT.BUILD", "result": "NOT_RUN", "detail": "离线试点未运行实际项目构建或冒烟"},
-                ])
-                self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
+                require(delivery and delivery["status"] in {"DELIVERED", "TECH_REJECTED"}, "需要先由人类终验并交付。")
+                for field in ("candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at", "failure"):
+                    delivery.pop(field, None)
+                try:
+                    receipt = prepare_package(self.workspace_mgr, session, bundle, group)
+                except IntegrationError as exc:
+                    self._tech_rejected(db, key, group, exc)
+                except (OSError, ValueError) as exc:
+                    self._tech_rejected(db, key, group, IntegrationError("INTEG_IO", str(exc)))
+                else:
+                    delivery.update(status="TECH_ACCEPTED", accepted_at=utc_now_iso(), **receipt)
+                    self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
             elif action == "activate":
                 require(delivery and delivery["status"] == "TECH_ACCEPTED", "技术接收完成后才可确认里程碑。")
-                delivery.update(status="MILESTONE_ACTIVE", milestone_id=f'{group["group_id"]}-M1',
-                                activated_at=utc_now_iso(), approved_by="human_director")
-                self._emit(db, key, group, "project_review_result", delivery, "orchestrator", "human_director")
+                require(delivery["candidate_commit"] == body.get("integration_commit")
+                        and delivery["integration_base"] == body.get("integration_base"),
+                        "技术接收回执版本已变化。")
+                delivery["promotion_pending"] = {"approved_by": "human_director", "approved_at": utc_now_iso()}
             else:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "未知执行操作。")
         group["state_revision"] += 1

@@ -247,7 +247,7 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 except OrchestratorError as exc:
                     if exc.code != "ERR_EXEC_CONFLICT":
                         raise
-                    self._send_error_json(409, exc.code, exc.message)
+                    self._send_error_json(409, exc.code, exc.message, exc.details)
                 else:
                     self._send_json(200, result)
                 return

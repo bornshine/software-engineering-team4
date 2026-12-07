@@ -27,6 +27,7 @@ from .schemas import (
     DecisionKind,
     DeltaReport,
     GateDecision,
+    GitCommitEntry,
     HandoffBundle,
     OrchestratorError,
     ProjectState,
@@ -84,8 +85,9 @@ class OrchestratorEngine:
 
         self.guard = BudgetGuard(redact_patterns)
         self.store = StateStore(state_root, self.guard)
-        self.execution = ExecutionService(state_root)
         self.workspace_mgr = WorkspaceManager(ws_root, self.store)
+        self.execution = ExecutionService(state_root, self.workspace_mgr, demo=self.config.get("execution_demo", False),
+                                          freeze_hours=self.config.get("execution_freeze_hours", 72))
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
             self.config,
@@ -189,12 +191,53 @@ class OrchestratorEngine:
 
     def get_execution(self, project_id: str) -> Dict[str, Any]:
         with self._lock:
-            return self.execution.snapshot(self.get_session(project_id))
+            session = self.get_session(project_id)
+            self._sync_execution(session)
+            return self.execution.snapshot(session, self._get_bundle(session))
 
     def apply_execution_command(self, project_id: str, action: str, body: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             session = self.get_session(project_id)
-            return self.execution.command(session, self._get_bundle(session), action, body)
+            self._sync_execution(session)
+            bundle = self._get_bundle(session)
+            result = self.execution.command(session, bundle, action, body)
+            if action == "activate":
+                self._sync_execution(session)
+                return {**self.execution.snapshot(session, bundle), "replayed": result["replayed"]}
+            return result
+
+    def _sync_execution(self, session: SessionState) -> Set[str]:
+        owned, groups = self.execution.reconcile(session)
+        changed = False
+        for group in groups:
+            receipt = group["delivery"]
+            commit = receipt["candidate_commit"]
+            for item in group["items"].values():
+                if item.get("derived"):
+                    continue
+                task = session.tasks[item["source_task_id"]]
+                if task.state == TaskStatus.SUCCEEDED and task.last_commit == commit:
+                    continue
+                task.state = TaskStatus.SUCCEEDED
+                task.last_commit = commit
+                task.produced_in_version = session.spec_version
+                task.artifacts = [
+                    ArtifactFile(path=file["path"], sha256=file["sha256"])
+                    for file in item["versions"][-1]["files"]
+                ]
+                changed = True
+            if not any(entry.commit_hash == commit for entry in session.git_commits):
+                session.git_commits.append(GitCommitEntry(
+                    commit_hash=commit, spec_version=session.spec_version, task_id=group["group_id"],
+                    message=f'Execution package {group["group_id"]}', timestamp=receipt["activated_at"],
+                ))
+                changed = True
+        if changed:
+            self._refresh_dependencies_locked(session)
+            session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars,
+                                      concurrency=self.config.get("concurrency", {}))
+            self.store.save_session(session)
+        return owned
 
     def _get_bundle(self, session: SessionState) -> HandoffBundle:
         if session.project_id in self._bundles:
@@ -224,6 +267,8 @@ class OrchestratorEngine:
             bundle = load_handoff_bundle(handoff_dir, auxiliary_mode=aux_mode)
             pid = bundle.manifest.project_id
             existing = None if force_new_project else self.store.load_session(pid)
+            if existing is not None:
+                self._sync_execution(existing)
 
             val = validate_handoff_bundle(
                 bundle,
@@ -824,6 +869,7 @@ class OrchestratorEngine:
         """§7.2 调度循环的一轮完整执行：解锁 -> 派单 -> 并发 Worker -> 确定性顺序验收与合并提交。"""
         with self._lock:
             session = self.get_session(project_id)
+            execution_owned = self._sync_execution(session)
             if session.project_state != ProjectState.RUNNING:
                 return []
             bundle = self._get_bundle(session)
@@ -838,7 +884,8 @@ class OrchestratorEngine:
                 self.store.save_session(session)
                 return []
 
-            ready_tasks = [t for t in session.tasks.values() if t.state == TaskStatus.READY]
+            ready_tasks = [t for t in session.tasks.values()
+                           if t.state == TaskStatus.READY and t.task_id not in execution_owned]
             if not ready_tasks:
                 self.store.save_session(session)
                 return []

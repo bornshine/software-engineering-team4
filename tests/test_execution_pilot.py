@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import json
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from orchestrator.engine import OrchestratorEngine
+from orchestrator.execution_integration import publish_package
 from orchestrator.schemas import OrchestratorError, TaskStatus
 from orchestrator.workspace_manager import is_path_allowed
 
@@ -16,6 +20,7 @@ FIXTURE = ROOT / "fixtures/handoff/xiyou-nverguo/v1.0.0"
 PROJECT = "xiyou-nverguo"
 SPEC = "v1.0.0"
 SYS, NAR, LAND = "SYS-001", "NAR-001", "SYS-LND-NAR-001"
+FIRST, SECOND = "TG-GDD-M01-PILOT", "TG-GDD-M02-PILOT"
 
 
 class ExecutionPilotTest(unittest.TestCase):
@@ -24,6 +29,7 @@ class ExecutionPilotTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         self.config = {"state_root": str(root / "state"), "workspace_root": str(root / "workspace")}
+        self.group_id = None
         self.engine = self.new_engine()
         self.engine.load_project(FIXTURE)
 
@@ -44,7 +50,29 @@ class ExecutionPilotTest(unittest.TestCase):
         return self.command("dispatch")
 
     def group(self):
-        return self.engine.get_execution(PROJECT)["group"]
+        state = self.engine.get_execution(PROJECT)
+        return state["groups"][self.group_id] if self.group_id else state["group"]
+
+    def plan_entry(self, group_id):
+        return next(g for g in self.engine.get_execution(PROJECT)["plan"]["groups"] if g["group_id"] == group_id)
+
+    def git_head(self):
+        ok, head = self.engine.workspace_mgr.git_for(PROJECT)._run_git(["rev-parse", "HEAD"])
+        self.assertTrue(ok)
+        return head
+
+    def start_demo(self):
+        self.config["execution_demo"] = True
+        self.engine = self.new_engine()
+        self.start()
+
+    def deliver(self, system=SYS, narrative=NAR, landing=LAND):
+        self.produce(system)
+        self.produce(narrative)
+        self.command("approve", **self.decision_values(narrative))
+        self.produce(landing)
+        self.command("candidate", **self.group_values())
+        self.command("deliver", **self.group_values())
 
     def item(self, task_id):
         return self.group()["items"][task_id]
@@ -72,6 +100,9 @@ class ExecutionPilotTest(unittest.TestCase):
         if group["candidate"]:
             result.update(candidate_id=group["candidate"]["candidate_id"],
                           package_sha256=group["candidate"]["package_sha256"])
+        if group["delivery"]:
+            result.update(integration_commit=group["delivery"].get("candidate_commit"),
+                          integration_base=group["delivery"].get("integration_base"))
         return result
 
     def test_delivery_prerequisites_rework_and_persisted_receipts(self):
@@ -185,6 +216,255 @@ class ExecutionPilotTest(unittest.TestCase):
         with self.assertRaisesRegex(OrchestratorError, "执行组授权已变化"):
             self.engine.apply_execution_command(PROJECT, "approve", stale)
         self.assertEqual(self.item(NAR)["state"], "PENDING_GOD")
+
+    def test_two_groups_dispatch_after_git_promotion_and_human_gate(self):
+        self.start_demo()
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.assertEqual(self.plan_entry(SECOND)["business_milestones"], ["vertical_slice_act1"])
+        self.assertNotEqual(self.plan_entry(SECOND)["checkpoint"], self.plan_entry(FIRST)["checkpoint"])
+        with self.assertRaisesRegex(OrchestratorError, "仍等待前置生效"):
+            self.command("dispatch", group_id=SECOND)
+        wave = self.engine.run_wave(PROJECT)
+        self.assertTrue(wave)
+        self.assertTrue(set(wave).isdisjoint({SYS, NAR, "SYS-002", "NAR-002"}))
+        self.deliver()
+        base = self.git_head()
+        self.command("receive", **self.group_values())
+        receipt = self.group()["delivery"]
+        self.assertEqual(receipt["status"], "TECH_ACCEPTED")
+        self.assertEqual(receipt["integration_base"], base)
+        self.assertEqual(self.git_head(), base)
+        workspace = self.engine.workspace_mgr.main_workspace(PROJECT)
+        path = "game/data/landings/nar-001/index.json"
+        self.assertFalse((workspace / path).exists())
+        ok, content = self.engine.workspace_mgr.git_for(PROJECT)._run_git(["show", f'{receipt["candidate_commit"]}:{path}'])
+        self.assertTrue(ok)
+        self.assertIn("source_sha256", content)
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.assertNotEqual(self.engine.get_session(PROJECT).tasks[SYS].state, TaskStatus.SUCCEEDED)
+        self.command("activate", **self.group_values())
+        self.assertEqual(self.git_head(), receipt["candidate_commit"])
+        self.assertTrue((workspace / path).is_file())
+        self.engine = self.new_engine()
+        self.assertEqual(self.plan_entry(SECOND)["status"], "READY")
+        dispatched = self.command("dispatch", group_id=SECOND)
+        self.group_id = SECOND
+        self.assertEqual(dispatched["groups"][SECOND]["upstream"][FIRST]["candidate_commit"], receipt["candidate_commit"])
+        with self.assertRaises(OrchestratorError):
+            self.command("dispatch", group_id=SECOND)
+        self.deliver("SYS-002", "NAR-002", "SYS-LND-NAR-002")
+        self.command("receive", **self.group_values())
+        self.assertEqual(self.group()["delivery"]["integration_base"], receipt["candidate_commit"])
+        self.command("activate", **self.group_values())
+        self.assertTrue((workspace / "game/data/landings/nar-002/index.json").is_file())
+        session = self.engine.get_session(PROJECT)
+        self.assertEqual(session.tasks["SYS-002"].state, TaskStatus.SUCCEEDED)
+        self.assertEqual(session.tasks["QA-FINAL"].state, TaskStatus.PENDING)
+        self.assertNotIn([SYS, "SYS-002"], session.edges)
+
+    def test_receive_conflict_and_stale_baseline_leave_main_and_dependencies_intact(self):
+        self.start_demo()
+        self.deliver()
+        workspace = self.engine.workspace_mgr.main_workspace(PROJECT)
+        path = "game/data/landings/nar-001/index.json"
+        existing = workspace / path
+        existing.parent.mkdir(parents=True)
+        existing.write_text("user-owned artifact", encoding="utf-8")
+        git = self.engine.workspace_mgr.git_for(PROJECT)
+        self.assertTrue(git.commit_all("existing project file")[1])
+        protected = self.git_head()
+        self.command("receive", **self.group_values())
+        self.assertEqual(self.group()["delivery"]["failure"]["code"], "FILE_CONFLICT")
+        self.assertEqual(existing.read_text(encoding="utf-8"), "user-owned artifact")
+        self.assertEqual(self.git_head(), protected)
+        with self.assertRaises(OrchestratorError):
+            self.command("activate", **self.group_values())
+        self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+
+        existing.unlink()
+        self.assertTrue(git.commit_all("remove conflicting test file")[1])
+        self.command("receive", **self.group_values())
+        stale = self.group_values()
+        unrelated = workspace / "project-notes.txt"
+        unrelated.write_text("new baseline", encoding="utf-8")
+        self.assertTrue(git.commit_all("advance integration baseline")[1])
+        protected = self.git_head()
+        self.command("activate", **stale)
+        self.assertEqual(self.group()["delivery"]["failure"]["code"], "BASE_CHANGED")
+        self.assertEqual(self.git_head(), protected)
+        self.assertFalse(existing.exists())
+        self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+        self.command("receive", **self.group_values())
+        self.assertEqual(self.group()["delivery"]["integration_base"], protected)
+        with self.assertRaises(OrchestratorError):
+            self.command("activate", **{**stale, "expected_revision": self.group()["state_revision"]})
+        self.command("activate", **self.group_values())
+        self.assertTrue(existing.is_file())
+        self.assertEqual(unrelated.read_text(encoding="utf-8"), "new baseline")
+
+    def test_signed_promotion_recovers_after_git_update_without_duplicate_events(self):
+        self.start_demo()
+        self.deliver()
+        self.command("receive", **self.group_values())
+        body = self.body(**self.group_values())
+        commit = self.group()["delivery"]["candidate_commit"]
+
+        def crash_after_git(manager, session, receipt):
+            publish_package(manager, session, receipt)
+            raise RuntimeError("interrupted before recording activation")
+
+        with patch("orchestrator.execution.publish_package", side_effect=crash_after_git):
+            with self.assertRaises(RuntimeError):
+                self.engine.apply_execution_command(PROJECT, "activate", body)
+        self.assertEqual(self.git_head(), commit)
+        self.engine = self.new_engine()
+        self.assertEqual(self.group()["delivery"]["status"], "MILESTONE_ACTIVE")
+        self.assertTrue(self.engine.apply_execution_command(PROJECT, "activate", body)["replayed"])
+        events = self.engine.execution.read_events(self.engine.get_session(PROJECT), 0)
+        self.assertEqual(sum(event["event_type"] == "project_review_result" for event in events), 1)
+        self.assertEqual(self.plan_entry(SECOND)["status"], "READY")
+
+    def test_projected_cycle_is_rejected_atomically(self):
+        self.start_demo()
+        before = self.engine.get_execution(PROJECT)
+        clean = self.engine.get_session(PROJECT)
+        changed = clean.model_copy(deep=True)
+        changed.tasks[NAR].depends_on.append("SYS-002")
+        self.engine.store.save_session(changed)
+        invalid = self.engine.get_execution(PROJECT)
+        self.assertIn("等待环", invalid["plan"]["error"])
+        self.assertFalse(invalid["mutable"])
+        self.assertEqual(invalid["plan"]["graph_sha256"], before["plan"]["graph_sha256"])
+        with self.assertRaisesRegex(OrchestratorError, "等待环"):
+            self.claim(SYS)
+        self.engine.store.save_session(clean)
+        restored = self.engine.get_execution(PROJECT)
+        self.assertEqual(before["last_event_seq"], restored["last_event_seq"])
+        self.assertEqual(before["group"]["manifest"], restored["group"]["manifest"])
+
+    def test_legacy_local_delivery_is_archived_without_releasing_new_group(self):
+        self.engine.get_execution(PROJECT)
+        with closing(sqlite3.connect(self.engine.execution.database)) as db, db:
+            legacy = {"group_id": FIRST, "delivery": {"status": "MILESTONE_ACTIVE"}}
+            db.execute("INSERT INTO execution_groups VALUES (?,?,?)", (PROJECT, SPEC, json.dumps(legacy)))
+        self.start_demo()
+        state = self.engine.get_execution(PROJECT)
+        self.assertEqual(state["legacy"], {"group_id": FIRST, "delivery_status": "MILESTONE_ACTIVE"})
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.assertIsNone(state["groups"][FIRST]["delivery"])
+
+    def test_review_evidence_replay_and_routes(self):
+        self.start_demo()
+        self.produce(SYS)
+        self.produce(NAR)
+        self.command("approve", **self.decision_values(NAR))
+        self.produce(LAND)
+        self.command("candidate", **self.group_values())
+        self.command("rejectpackage", **self.group_values(), reason="需要定位")
+        pending = self.group()["pending_review"]
+        self.assertEqual(self.group()["dispatch_orders"][-1]["action"], "ASK_GOD")
+        self.assertLess(pending["confidence"], 0.6)
+        with self.assertRaises(OrchestratorError):
+            self.command("deliver", **self.group_values())
+        self.command("resolve", **self.group_values(), reason="确认是绑定问题",
+                     scope="merge_itself", review_id=pending["review_id"])
+        self.assertEqual(self.item(NAR)["god_reject_count"], 0)
+        self.assertIsNone(self.group()["candidate"])
+        self.command("candidate", **self.group_values())
+        evidence = next(iter(self.group()["candidate"]["items"][NAR]["files"]))
+        body = self.body(**self.group_values(), reason="叙事文本应重提", scope="item",
+                         target_task_id=NAR, evidence=evidence)
+        first = self.engine.apply_execution_command(PROJECT, "rejectpackage", body)
+        replay = self.engine.apply_execution_command(PROJECT, "rejectpackage", body)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(first["last_event_seq"], replay["last_event_seq"])
+        self.assertEqual(self.item(NAR)["god_reject_count"], 1)
+        self.assertEqual(self.item(LAND)["state"], "QUEUED")
+        self.assertEqual(self.item(SYS)["state"], "APPROVED")
+        self.produce(NAR)
+        self.assertEqual(self.item(NAR)["artifact"]["version"], 2)
+        self.command("approve", **self.decision_values(NAR))
+        self.produce(LAND)
+        self.command("candidate", **self.group_values())
+        self.command("deliver", **self.group_values())
+        self.command("receive", **self.group_values())
+        base = self.git_head()
+        self.command("rejectmilestone", **self.group_values(), reason="交编排复核",
+                     scope="orchestrator_merge", evidence="INTEG.L1.v1")
+        self.assertEqual(self.group()["dispatch_orders"][-1]["action"], "NOTICE_ONLY")
+        self.assertEqual(self.group()["delivery"]["status"], "TECH_REJECTED")
+        self.assertEqual(self.item(NAR)["god_reject_count"], 1)
+        self.assertEqual(self.group().get("machine_gap_count", 0), 0)
+        self.assertEqual(self.git_head(), base)
+        self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+
+    def test_round_thresholds_two_freezes_restart_and_independent_disposition(self):
+        self.start_demo()
+        self.produce(NAR)
+        self.command("approve", **self.decision_values(NAR))
+        for count in range(7):
+            self.produce(SYS)
+            self.produce(LAND)
+            self.command("candidate", **self.group_values())
+            evidence = next(iter(self.group()["candidate"]["items"][SYS]["files"]))
+            self.command("rejectpackage", **self.group_values(), reason=f"程序返工 {count + 1}",
+                         scope="item", target_task_id=SYS, evidence=evidence)
+        for count in range(7):
+            if count == 0:
+                self.command("revoke", **self.decision_values(NAR))
+            else:
+                self.produce(NAR)
+            self.command("reject", **self.decision_values(NAR), reason=f"叙事返工 {count + 1}")
+        sys_block = self.item(SYS)["blocking"]
+        nar_block = self.item(NAR)["blocking"]
+        self.assertEqual(self.item(SYS)["state"], "WAITING_DISPOSITION")
+        with self.assertRaises(OrchestratorError):
+            self.claim(SYS)
+        self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+        self.engine = self.new_engine()
+        with patch("orchestrator.execution.time.time", return_value=max(sys_block["freeze_due_at"], nar_block["freeze_due_at"]) + 1):
+            self.assertEqual(self.plan_entry(SECOND)["status"], "FROZEN")
+            self.assertCountEqual(self.plan_entry(SECOND)["freeze_reasons"], [sys_block["block_id"], nar_block["block_id"]])
+            self.command("retryround", **self.group_values(), task_id=SYS, block_id=sys_block["block_id"], reason="维持标准")
+            self.assertEqual(self.plan_entry(SECOND)["freeze_reasons"], [nar_block["block_id"]])
+            self.command("retryround", **self.group_values(), task_id=NAR, block_id=nar_block["block_id"], reason="维持标准")
+        self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+        self.assertEqual(self.item(SYS)["god_reject_count"], 7)
+        self.assertEqual(self.item(SYS)["reject_round"], 2)
+        self.assertEqual(self.item(NAR)["machine_gap_count"], 0)
+        session = self.engine.get_session(PROJECT)
+        events = []
+        while page := self.engine.execution.read_events(session, events[-1]["seq"] if events else 0):
+            events.extend(page)
+        warnings = [e["payload"]["level"] for e in events if e["event_type"] == "delay_warning" and e["payload"]["task_id"] == SYS]
+        self.assertEqual(warnings, [1, 2, 3])
+
+    def test_technical_gaps_and_abandonment_never_approve_a_package(self):
+        self.start_demo()
+        from orchestrator.execution import ExecutionService
+
+        produce = ExecutionService._produce
+
+        def failed_screen(*args):
+            artifact = produce(*args)
+            artifact["checks"][0]["result"] = "FAIL"
+            return artifact
+
+        with patch.object(ExecutionService, "_produce", side_effect=failed_screen):
+            self.produce(NAR)
+        self.assertEqual(self.item(NAR)["machine_gap_count"], 1)
+        self.assertEqual(self.item(NAR)["god_reject_count"], 0)
+        for count in range(7):
+            self.produce(NAR)
+            self.command("reject", **self.decision_values(NAR), reason=f"待重提 {count + 1}")
+        block = self.item(NAR)["blocking"]
+        before = self.git_head()
+        self.command("abandongroup", **self.group_values(), task_id=NAR, block_id=block["block_id"], reason="人工终止")
+        self.assertEqual(self.plan_entry(FIRST)["status"], "ABANDONED")
+        self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+        self.assertTrue(all(item["state"] == "ABANDONED" for item in self.group()["items"].values()))
+        self.assertEqual(self.item(NAR)["machine_gap_count"], 1)
+        self.assertEqual(self.git_head(), before)
 
 
 if __name__ == "__main__":

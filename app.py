@@ -14,6 +14,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8000, help="监听端口 (默认 8000)")
     parser.add_argument("--config", default="orchestrator_runtime.yaml", help="运行配置文件路径")
     parser.add_argument("--mock", action="store_true", help="强制使用确定性 Mock Worker（无外部 API Key 演示模式）")
+    parser.add_argument("--execution-demo", action="store_true", help="为内置西游项目启用两组顺序审批演示")
     args = parser.parse_args()
 
     base_dir = Path(__file__).resolve().parent
@@ -21,6 +22,8 @@ def main() -> None:
     if not cfg_path.is_absolute():
         cfg_path = base_dir / cfg_path
     cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    if args.execution_demo:
+        cfg["execution_demo"] = True
 
     engine = OrchestratorEngine(cfg, base_dir=base_dir, force_mock=args.mock)
 

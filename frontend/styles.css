@@ -612,6 +612,23 @@ select option {
 .execution-open > .side-panel, .execution-open #dag-toolbar { display: none; }
 #tab-execution { padding: clamp(14px, 2vw, 28px); }
 .exec-status { color: var(--celadon); min-height: 22px; font-size: 12px; }
+.exec-plan { margin-bottom: 14px; }
+.exec-plan h2 { font-size: 16px; }
+.exec-plan h2 small { color: var(--text-sub); margin-left: 6px; font-size: 11px; font-weight: normal; }
+.exec-group-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 10px; margin-top: 8px; }
+.exec-group { border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface-well); padding: 10px 14px; }
+.exec-group p, .exec-group span { font-size: 12px; }
+.exec-group button { margin-top: 6px; }
+.exec-group[data-group-state="BLOCKED"] .exec-between span, .exec-group[data-group-state="TECH_REJECTED"] .exec-between span { color: var(--warn); }
+.exec-group[data-group-state="MILESTONE_ACTIVE"] .exec-between span { color: var(--ok); }
+.exec-integration { font-size: 12px; color: var(--text-sub); margin: 8px 0; }
+.exec-group[data-group-state="FROZEN"] .exec-between span, .exec-block { color: var(--warn); }
+.exec-block, .exec-review { border: 1px solid var(--border); border-radius: var(--radius-btn); padding: 10px; margin-top: 8px; }
+.exec-review { display: grid; gap: 6px; width: 100%; }
+.exec-review:not([open]) > :not(summary) { display: none; }
+.exec-review summary { cursor: pointer; }
+.exec-review label { display: grid; gap: 4px; font-size: 12px; min-width: 0; }
+.exec-review select { max-width: 100%; }
 .exec-error, .exec-empty { padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-panel); }
 .exec-error { background: var(--danger-soft); margin-bottom: 12px; }
 .exec-error .btn { margin-left: 8px; }
@@ -672,7 +689,7 @@ select option {
 }
 .exec-item details, .exec-note, .exec-timeline { margin-top: 8px; }
 .exec-item summary, .exec-timeline summary { color: var(--text-sub); cursor: pointer; font-size: 12px; }
-.exec-item pre {
+.exec-item pre, .exec-package pre {
   background: var(--surface);
   margin-top: 6px;
   padding: 8px;

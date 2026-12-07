@@ -188,12 +188,12 @@ class WorkspaceManager:
         synced = [f"{rel_dir}{p.name}" for p in sorted(dst.glob("*")) if p.is_file()]
         return synced
 
-    def regenerate_shared_generated_files(self, session: SessionState) -> None:
+    def regenerate_shared_generated_files(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
         """
         §5.4 与 §5.6：主线程合并完成后，统一由编排器汇总各独占目录下的 index 文件并生成到 game/src/generated/，
         避免并发工种或并发联调节点争改公共注册文件。
         """
-        main_ws = self.main_workspace(session.project_id)
+        main_ws = workspace or self.main_workspace(session.project_id)
         gen_dir = main_ws / "game" / "src" / "generated"
         gen_dir.mkdir(parents=True, exist_ok=True)
 
