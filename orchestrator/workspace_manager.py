@@ -4,7 +4,7 @@ import json
 import shutil
 import subprocess
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
@@ -30,12 +30,12 @@ def _snapshot_tree(root: Path) -> Dict[str, str]:
     return snap
 
 
-def _is_path_allowed(rel_posix: str, allowed_prefixes: List[str]) -> bool:
-    for prefix in allowed_prefixes:
-        norm = prefix.replace("\\", "/")
-        if rel_posix == norm.rstrip("/") or rel_posix.startswith(norm):
-            return True
-    return False
+def is_path_allowed(rel_posix: str, allowed_prefixes: List[str]) -> bool:
+    path = PurePosixPath(rel_posix.replace("\\", "/"))
+    if not path.parts or path.is_absolute() or ".." in path.parts or ":" in rel_posix:
+        return False
+    scopes = (PurePosixPath(prefix.replace("\\", "/")) for prefix in allowed_prefixes)
+    return any(scope.parts and path.is_relative_to(scope) for scope in scopes)
 
 
 @dataclass
@@ -155,7 +155,7 @@ class WorkspaceManager:
         if allow_scenario_write and task.kind == TaskKind.SYS and task.req_id:
             allowed.append(get_scenario_dir(task.req_id))
 
-        violations = [p for p in changed if not _is_path_allowed(p, allowed)]
+        violations = [p for p in changed if not is_path_allowed(p, allowed)]
         patch_rel: Optional[str] = None
         if violations:
             lines = [
@@ -188,12 +188,12 @@ class WorkspaceManager:
         synced = [f"{rel_dir}{p.name}" for p in sorted(dst.glob("*")) if p.is_file()]
         return synced
 
-    def regenerate_shared_generated_files(self, session: SessionState) -> None:
+    def regenerate_shared_generated_files(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
         """
         §5.4 与 §5.6：主线程合并完成后，统一由编排器汇总各独占目录下的 index 文件并生成到 game/src/generated/，
         避免并发工种或并发联调节点争改公共注册文件。
         """
-        main_ws = self.main_workspace(session.project_id)
+        main_ws = workspace or self.main_workspace(session.project_id)
         gen_dir = main_ws / "game" / "src" / "generated"
         gen_dir.mkdir(parents=True, exist_ok=True)
 
@@ -252,9 +252,9 @@ class WorkspaceManager:
             json.dumps({"modules": modules}, ensure_ascii=False, indent=2) + "\n",
         )
 
-    def write_contracts_to_main(self, session: SessionState) -> None:
+    def write_contracts_to_main(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
         """把编排器确定的 tech_profile / state_events / asset_schemas 落盘至主工作区 contracts/。"""
-        main_ws = self.main_workspace(session.project_id)
+        main_ws = workspace or self.main_workspace(session.project_id)
         cdir = main_ws / "contracts"
         cdir.mkdir(parents=True, exist_ok=True)
         atomic_write_text(
@@ -290,7 +290,7 @@ class WorkspaceManager:
         try:
             # 1. 把独占目录变更文件复制到主工作区
             for rel in changed_files:
-                if not _is_path_allowed(rel, task.writable_paths):
+                if not is_path_allowed(rel, task.writable_paths):
                     continue
                 src = attempt_ws.attempt_dir / rel
                 dst = main_ws / rel

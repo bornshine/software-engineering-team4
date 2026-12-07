@@ -16,6 +16,8 @@ from .cpm import KIND_ORDER, compute_cpm, dispatch_priority_key
 from .dag_builder import build_task_graph
 from .delta_reconciler import reconcile_delta_upgrade
 from .estimator import add_rework_delay, apply_estimates, clamp_agent_estimate
+from .execution import ExecutionService
+from .execution_config import load_templates
 from .handoff_loader import compute_file_sha256, load_handoff_bundle, stable_json_sha256
 from .project_fsm import transition_project_state
 from .schemas import (
@@ -26,6 +28,7 @@ from .schemas import (
     DecisionKind,
     DeltaReport,
     GateDecision,
+    GitCommitEntry,
     HandoffBundle,
     OrchestratorError,
     ProjectState,
@@ -84,6 +87,12 @@ class OrchestratorEngine:
         self.guard = BudgetGuard(redact_patterns)
         self.store = StateStore(state_root, self.guard)
         self.workspace_mgr = WorkspaceManager(ws_root, self.store)
+        template_paths = self.config.get("execution_templates", [])
+        if self.config.get("execution_demo", False) and not template_paths:
+            template_paths = ["examples/execution/xiyou.yaml"]
+        self.execution = ExecutionService(state_root, self.workspace_mgr, templates=load_templates(template_paths, self.base_dir),
+                                          freeze_hours=self.config.get("execution_freeze_hours", 72),
+                                          capacity=self.config.get("execution_capacity"))
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
             self.config,
@@ -183,7 +192,96 @@ class OrchestratorEngine:
             sess = self.store.load_session(project_id)
             if sess is None:
                 raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"项目 {project_id} 尚未加载。")
+            self._recover_release_rework(sess)
             return sess
+
+    def get_execution(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            session = self.get_session(project_id)
+            self._sync_execution(session)
+            return self.execution.snapshot(session, self._get_bundle(session))
+
+    def apply_execution_command(self, project_id: str, action: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            session = self.get_session(project_id)
+            self._sync_execution(session)
+            bundle = self._get_bundle(session)
+            result = self.execution.command(session, bundle, action, body)
+            if action == "activate":
+                self._sync_execution(session)
+                return {**self.execution.snapshot(session, bundle), "replayed": result["replayed"]}
+            return result
+
+    def _sync_execution(self, session: SessionState) -> Set[str]:
+        self._recover_release_rework(session)
+        configured = session.project_id in self.execution.template_projects
+        owned, groups = self.execution.reconcile(session, self._get_bundle(session) if configured or session.parent_version else None)
+        changed = False
+        for group in groups:
+            receipt = group["delivery"]
+            commit = receipt["candidate_commit"]
+            for item in group["items"].values():
+                if item.get("derived"):
+                    continue
+                task = session.tasks[item["source_task_id"]]
+                if task.state == TaskStatus.SUCCEEDED and task.last_commit == commit:
+                    continue
+                task.state = TaskStatus.SUCCEEDED
+                task.last_commit = commit
+                task.produced_in_version = session.spec_version
+                task.artifacts = [
+                    ArtifactFile(path=file["path"], sha256=file["sha256"])
+                    for file in item["versions"][-1]["files"]
+                ]
+                changed = True
+            if not any(entry.commit_hash == commit for entry in session.git_commits):
+                session.git_commits.append(GitCommitEntry(
+                    commit_hash=commit, spec_version=session.spec_version, task_id=group["group_id"],
+                    message=f'Execution package {group["group_id"]}', timestamp=receipt["activated_at"],
+                ))
+                changed = True
+        if changed:
+            self._refresh_dependencies_locked(session)
+            session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars,
+                                      concurrency=self.config.get("concurrency", {}))
+            self.store.save_session(session)
+        return owned
+
+    def _recover_release_rework(self, session: SessionState) -> None:
+        if session.project_state != ProjectState.AWAITING_RELEASE:
+            return
+        rework = self.execution.pending_release_rework(session)
+        if rework is not None:
+            self._apply_release_rework(session, rework)
+
+    def _apply_release_rework(self, session: SessionState, rework: Dict[str, Any]) -> None:
+        self._reset_release_tasks(session, rework["task_ids"])
+        for tid in rework["source_ids"]:
+            task = session.tasks[tid]
+            task.last_commit = None
+            task.artifacts = []
+            task.produced_in_version = None
+        session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
+        session.gate_decisions.append(GateDecision(
+            gate_id="G4", target=session.project_id, option="reject_tasks", note=rework["note"],
+            decided_by=rework["decided_by"], decided_at=rework["decided_at"],
+            payload={**rework["payload"], "execution_rework_id": rework["rework_id"]},
+        ))
+        session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars,
+                                  concurrency=self.config.get("concurrency", {}),
+                                  baseline_cp_length=session.cpm.baseline_cp_length_hours)
+        self._emit(session, "HUMAN_DECISION", payload={"gate_id": "G4", "option": "reject_tasks",
+                   "note": rework["note"], "execution_rework_id": rework["rework_id"]})
+        self.store.save_session(session)
+
+    @staticmethod
+    def _reset_release_tasks(session: SessionState, task_ids) -> None:
+        for tid in sorted(task_ids):
+            task = session.tasks[tid]
+            task.state = TaskStatus.PENDING
+            task.attempts_failed = 0
+            task.delay_hours = 0.0
+            task.attempt_epoch += 1
 
     def _get_bundle(self, session: SessionState) -> HandoffBundle:
         if session.project_id in self._bundles:
@@ -207,11 +305,14 @@ class OrchestratorEngine:
         *,
         force_new_project: bool = False,
         auxiliary_mode: Optional[str] = None,
+        require_execution_template: bool = False,
     ) -> Tuple[SessionState, str]:
         with self._lock:
             aux_mode = auxiliary_mode or self.config.get("ingest", {}).get("auxiliary_files", "compat")
             bundle = load_handoff_bundle(handoff_dir, auxiliary_mode=aux_mode)
             pid = bundle.manifest.project_id
+            if require_execution_template and (pid, bundle.manifest.spec_version) not in self.execution.templates:
+                raise OrchestratorError("ERR_EXEC_CONFIG", "显式加载的交接包与执行模板的项目或规格不匹配。")
             existing = None if force_new_project else self.store.load_session(pid)
 
             val = validate_handoff_bundle(
@@ -222,14 +323,18 @@ class OrchestratorEngine:
             )
 
             if val.load_mode == "NEW":
+                if pid in self.execution.template_projects:
+                    self.execution.preflight_template(bundle, build_task_graph(bundle))
                 if force_new_project:
                     self.stop_auto_run(pid)
+                    self.execution.reset_project(pid)
                     force_rmtree(self.store.project_dir(pid))
                     force_rmtree(self.workspace_mgr.main_workspace(pid))
                 return self._init_new_project(bundle, val.warnings), "NEW"
 
             assert existing is not None
             if val.load_mode == "RESUME":
+                self._sync_execution(existing)
                 session = self._recover_existing_session(existing, bundle, val.warnings)
                 return session, "RESUME"
 
@@ -347,6 +452,9 @@ class OrchestratorEngine:
         new_bundle: HandoffBundle,
         warnings: List[str],
     ) -> SessionState:
+        draft = self.execution.validate_delta(session, new_bundle, build_task_graph(new_bundle))
+        self._sync_execution(session)
+        reaccept = self.execution.delta_reacceptance(session, draft)
         self.stop_auto_run(session.project_id)
         self.store.archive_handoff_copy(
             session.project_id, new_bundle.manifest.spec_version, Path(new_bundle.source_dir)
@@ -359,6 +467,7 @@ class OrchestratorEngine:
             store=self.store,
             workspace_mgr=self.workspace_mgr,
             aux_warnings=warnings,
+            execution_reaccept=reaccept,
         )
         self._bundles[session.project_id] = new_bundle
         return session
@@ -627,17 +736,16 @@ class OrchestratorEngine:
                         f"项目当前状态 {session.project_state.value} 尚未到达终验待封版阶段。",
                     )
                 if option == "reject_tasks":
-                    reject_ids = list(payload.get("task_ids", []))
-                    if not reject_ids:
-                        raise OrchestratorError("ERR_SCHEMA_INVALID", "G4 退回必须指定至少一个 task_id。")
-                    closure = self._downstream_closure(session, set(reject_ids))
-                    for tid in sorted(closure):
-                        t = session.tasks.get(tid)
-                        if t:
-                            t.state = TaskStatus.PENDING
-                            t.attempts_failed = 0
-                            t.delay_hours = 0.0
-                            t.attempt_epoch += 1
+                    reject_ids = payload.get("task_ids")
+                    if not isinstance(reject_ids, list) or not reject_ids or any(
+                        not isinstance(tid, str) or tid not in session.tasks for tid in reject_ids
+                    ):
+                        raise OrchestratorError("ERR_SCHEMA_INVALID", "G4 退回必须指定至少一个有效的 task_id。")
+                    rework = self.execution.reject_release(session, set(reject_ids), decided_by, note, payload)
+                    if rework is not None:
+                        self._apply_release_rework(session, rework)
+                        return session
+                    self._reset_release_tasks(session, self._downstream_closure(session, set(reject_ids)))
                     session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
                 else:
                     # 封版签字并打版本标签 spec/<spec_version>
@@ -812,6 +920,7 @@ class OrchestratorEngine:
         """§7.2 调度循环的一轮完整执行：解锁 -> 派单 -> 并发 Worker -> 确定性顺序验收与合并提交。"""
         with self._lock:
             session = self.get_session(project_id)
+            execution_owned = self._sync_execution(session)
             if session.project_state != ProjectState.RUNNING:
                 return []
             bundle = self._get_bundle(session)
@@ -826,7 +935,8 @@ class OrchestratorEngine:
                 self.store.save_session(session)
                 return []
 
-            ready_tasks = [t for t in session.tasks.values() if t.state == TaskStatus.READY]
+            ready_tasks = [t for t in session.tasks.values()
+                           if t.state == TaskStatus.READY and t.task_id not in execution_owned]
             if not ready_tasks:
                 self.store.save_session(session)
                 return []

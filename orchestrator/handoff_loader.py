@@ -26,15 +26,22 @@ from .schemas import (
 TEXT_SUFFIXES = {".md", ".yaml", ".yml", ".json", ".txt"}
 
 
-def compute_file_sha256(path: Path) -> str:
-    """按契约计算文件 SHA-256；文本文件归一化为 LF、UTF-8 无 BOM 保证跨平台一致。"""
-    raw = path.read_bytes()
+def canonical_file_bytes(path: Path) -> bytes:
+    """按契约将文本文件归一化为 LF、UTF-8、无 BOM。"""
+    return canonical_content_bytes(path, path.read_bytes())
+
+
+def canonical_content_bytes(path: Path, raw: bytes) -> bytes:
     if path.suffix.lower() in TEXT_SUFFIXES:
         if raw.startswith(b"\xef\xbb\xbf"):
             raw = raw[3:]
         text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
         raw = text.encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
+    return raw
+
+
+def compute_file_sha256(path: Path) -> str:
+    return hashlib.sha256(canonical_file_bytes(path)).hexdigest()
 
 
 def compute_canonical_sha256(entries: List[ManifestFileEntry]) -> str:

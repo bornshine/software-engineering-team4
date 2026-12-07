@@ -1,6 +1,6 @@
 # 2D / 轻 2.5D 风格化游戏多 Agent 工作流（v5.0 架构重构）
 
-> **当前阶段**：v5.0 全链路分层解耦架构 —— **第一层（讨论层 / Deliberation Plane v2.1）** 与 **第二层（编排层 / Orchestration Plane v5.0 工程控制面与可视化工作台）** 均已落地并完成契约对齐，层间固定输出契约 **100% 兼容 `layer1-handoff/v1.0 ~ v1.2`**（已闭环全部接口对齐项 Q1~Q10）。
+> **当前阶段**：v5.0 全链路分层解耦架构 —— **第一层（讨论层 / Deliberation Plane v2.1）** 与 **第二层（编排层 / Orchestration Plane v5.0 工程控制面与可视化工作台）** 均已落地并完成契约对齐，层间固定输出契约 **100% 兼容 `layer1-handoff/v1.0 ~ v1.2`**（已闭环全部接口对齐项 Q1~Q10）；**第三层（执行层 / Execution Plane）** 已按版本化模板打通 E1~E12 的离线 Mock 试点与评审看板，真实工种远程接入待续。
 
 > [!TIP]
 > **⭐ 历史代码与文档回溯指南（重要）**
@@ -58,7 +58,7 @@ uv run --with "pydantic>=2.10.0" --with "PyYAML>=6.0.1" python app.py --mock --p
 # 运行第二层编排器验收单测（15 项，覆盖 O1~O18 核心验收标准与 v1.0~v1.2 契约兼容）
 python -m unittest tests/test_orchestrator_v1.py -v
 
-# 运行一、二层全仓库测试集（22 项）
+# 运行全仓库测试集（49 项 = 第一层 7 + 第二层 15 + 执行层 27；全量约 6~7 分钟）
 python -m unittest discover -s tests -v
 ```
 
@@ -80,6 +80,36 @@ python -m unittest discover -s tests -v
 
 ---
 
+## 执行层模板
+
+执行层根据部署方提供的版本化 YAML 接管编排 DAG 中的生产任务，支持纯程序组和按需叙事、美术、音频。配置字段、E1–E12 归属和生产接入边界参见[执行层模板与接入](docs/execution_layer_template.md)。从[配置样板](examples/execution/template.yaml)开始，填写实际交接和编排 DAG 的标识。
+
+西游通过同一模板入口运行。从仓库根目录执行 `python app.py --mock --execution-template examples/execution/xiyou.yaml --handoff fixtures/handoff/xiyou-nverguo/v1.0.0 --port 8000`，访问[本地编排控制台](http://127.0.0.1:8000/)。如需与现有项目隔离，可通过 `--config` 传入一份设置了独立 `state_root` 和 `workspace_root` 的运行配置。`--execution-demo` 仍可加载同一外置配置。
+
+1. 加载内置 `xiyou-nverguo v1.0.0`。在编排门禁确认 G1，切到「执行层」，点击「推进技术任务」完成 `TECH-001`，再派发 M01。M02 此时等待 M01 生效。
+2. 领取并生成程序和叙事产物。叙事件可先填写理由打回，再领取、提交并批准新版。程序通过客观检查且叙事获批后，领取并生成派生落地项。
+3. 生成合流候选，依次点击「终验通过并交付」和「运行技术接收检查」。工作台会显示本地工程基线、候选提交和联调检查证据。技术接收期间，工程 `main` 仍指向原基线。
+4. 点击「确认里程碑生效」。候选在干净、基线一致的本地工程 `main` 上快进后，M02 显示可派发。对 M02 重复领取、审批和交付。若发生冲突或基线变化，处理本地工程后重新技术接收，并核对新的候选提交再批准。
+
+西游配置显式声明程序、叙事、落地和 M01 → M02 依赖。各组使用独立的执行审批检查点，业务里程碑和 CPM 继续由原任务图提供。`GET /api/projects/{project_id}/execution` 的 `plan.groups[].depends_on` 和 `groups[组 ID].items[子项 ID].depends_on` 提供组间和组内依赖，基础 DAG 可通过 `/graph` 查询。
+
+产物由确定性 Mock Worker 生成。实际导入、写域与摘要核对、落地绑定及 INTEG 场景复跑在隔离工作树执行。构建与冒烟显示「未运行」。批准后只快进编排器的本地项目工程沙箱，生效回执和原调度的源任务状态可以在重启后恢复。首版历史仅保留为本地包记录。
+
+- **判责返工**　在任务包终验或里程碑审批时展开「打回」表单，选择责任范围、候选证据并填写原因。确定性模拟判责按当前候选的证据匹配给出置信度，低于 0.6 时等待人工确认。件级返工重新领取并验收目标件，受影响的派生件随之作废。任务内合流重新生成候选，编排集成判责发通知，已交付包返回技术接收。
+- **延期与冻结**　每轮人类打回达到 3、5、7 次分别发警告，机器缺口独立统计。第 7 次暂停该件，默认 72 小时无人处置后冻结受影响下游，每条原因独立记录。读取看板或编排推进时会核对持久期限。人工可在件卡按原标准开启新轮或放弃整组。解除最后一条冻结原因后，必需下游仍等待上游重新交付、合入和生效。可在隔离演示配置中设置 `execution_freeze_hours` 缩短验证时间。
+- **执行容量**　默认全层 10 个领取槽位，单工种 3 个，程序 4 个。当前规格中有效且未过期的领取占槽。项目预算到顶、没有可用槽位或达到显式配置的待批深度时，新增派发或领取会等待。现有有效领取可继续提交，审批也可继续处理。容量、最早已记录待批年龄和编排预算见看板及 `exec_status` 事件。编排账本可能含模拟估算，执行层单列模拟提交与外部调用。
+- **运行期重排**　发布执行计划后，打开「修改运行期依赖」，可增加组内任务或组间依赖，也可移除运行期新增的边。后端在同一事务比对规格、修订号、图摘要，校验任务图与组/检查点等待关系后再发布新修订。受影响的候选和领取作废，输入指纹匹配的已批件复用。组间依赖仍等待当前规格的上游工程合入和审批生效。已有生效包的输入由正式 Delta 升版，旧规格的交付和审计可查，当前规格照常走验收。旧记录缺少输入指纹时，变更涉及的产物需重做。
+
+把下列两项加到独立运行配置，便可走看板验证容量。派发 M01 后先领取程序，叙事会等待槽位。提交程序后可领取叙事，提交叙事会占满待批队列。批准后可继续落地。在叙事已领取时新增 `SYS-001 → NAR-001`，看板会显示程序已批保留、叙事领取撤销及落地项待重做；新增反向依赖会被拒绝。
+
+```yaml
+execution_capacity:
+  total: 1
+  pending_review: 1
+```
+
+完整工种接管、真实模型判责、Worker 池弹性和验收心跳、按件真实模型计费、降标和单件豁免留待后续接入。
+
 ## 仓库核心文档与课程基线清单
 
 | 文档路径 | 角色 / 状态 | 说明 |
@@ -87,6 +117,7 @@ python -m unittest discover -s tests -v
 | **[docs/layer1_to_orchestrator_contract.md](docs/layer1_to_orchestrator_contract.md)** | **已锁定契约（v1.2 · 已闭环 Q1~Q10）** | 第一层 → 第二层编排器固定交接包规范、字段级 Schema（含 `focus_tier` / `tree_path` / `size_hint` / `understanding_echo` / `[IN_*]` 前缀与 `canonical_sha256` 算法）与 Delta RFC 升版协议 |
 | **[docs/deliberation_layer_spec.md](docs/deliberation_layer_spec.md)** | **终版规范（v2.1）** | 第一层讨论层 v2.1 工程规范：纯角度自由抽卡与玩法骨架绑定、防锚定与语义分拣改稿收敛、符号前置与两拍接力单遍填肉、写后审计熔断与树快照 Delta RFC |
 | **[docs/orchestrator_layer_spec.md](docs/orchestrator_layer_spec.md)** | **终版规范（v1.1）** | 第二层编排器工程规范：契约入库校验、0-Token DAG/CPM 调度、沙箱 Git/Worktree 隔离并发、两级质检、G1~G4 门禁、Delta 增量热重排、7 视图可视化与 O1~O18 验收清单 |
+| **[docs/execution_layer_template.md](docs/execution_layer_template.md)** | **接入说明（v1）** | 执行层版本化模板字段、E1~E12 归属、写域/容量/预算校验、运行期重排限制与生产接入边界 |
 | **[docs/assets/deliberation_layer_flowchart.png](docs/assets/deliberation_layer_flowchart.png)** | 架构图（v2.0 基线） | 第一层讨论层单树与版本改稿收敛架构流程图（最新 v2.1 流程见 `deliberation_layer_spec.md` 内嵌 Mermaid） |
 | [docs/group4-process-design.pdf](docs/group4-process-design.pdf) | 课程基线 PDF（保留） | 第四组全流程软件工程过程设计基线文档 |
 | [docs/multi-agent-discussion-workflow-design-v1.2.pdf](docs/multi-agent-discussion-workflow-design-v1.2.pdf) | 课程基线 PDF（保留 · 已停用） | 早期课程基线文档（仅作档案保留，v2.0 讨论架构已彻底独立重构） |
@@ -102,23 +133,46 @@ software-engineering-team4/
 ├── .gitignore
 ├── deliberation_app.py                                    # 第一层讨论层工作台启动入口（默认端口 8765）
 ├── deliberation_runtime.yaml                              # 第一层运行与模型配置
-├── deliberation/                                          # 第一层讨论层核心引擎（Step 0~5、Delta RFC、热插拔适配器、HTTP/SSE 服务）
+├── deliberation/                                          # 第一层讨论层核心引擎
+│   ├── step0_boundary.py ~ step5_handoff.py               # Step 0~5 全链路（定界 / 抽卡 / 骨架 / 填充 / 审计 / 交付）
+│   ├── delta_rfc.py                                       # Delta RFC 升版与 diff_summary 自动生成
+│   ├── adapters/                                          # mock / api / cli 热插拔模型适配器
+│   ├── engine.py / server.py / state_store.py             # 编排、HTTP/SSE 服务与树快照持久化
+│   └── schemas.py / runtime_config.py                     # 数据模型与运行配置
 ├── deliberation_frontend/                                 # 第一层「沉静牌桌」可视化工作台前端（含双层模型配置中心）
 ├── data/
 │   └── angle_cards.yaml                                   # 第一层 Step 1 纯角度抽卡词卡库
-├── app.py                                                 # 第二层编排器控制台启动入口（默认端口 8000）
-├── orchestrator_runtime.yaml                              # 第二层编排器并发、估算、策略与 Worker 配置
-├── orchestrator/                                          # 第二层编排器核心框架（契约校验、DAG/CPM、Git 沙箱、L1/L2 验收、Delta 复用、Worker 注册表）
-├── frontend/                                              # 第二层编排器 7 视图实时可视化控制面前端
+├── app.py                                                 # 第二层编排器 + 执行层控制台启动入口（默认端口 8000）
+├── orchestrator_runtime.yaml                              # 编排器并发、估算、策略与 Worker 配置
+├── orchestrator/                                          # 第二层编排器核心框架 + 第三层执行层
+│   ├── contract_validator.py / handoff_loader.py          # 契约入库校验与交接包加载（v1.0 ~ v1.2）
+│   ├── dag_builder.py / cpm.py / estimator.py             # 确定性 DAG 建图、CPM 排期与预算估算
+│   ├── engine.py / project_fsm.py / state_store.py        # 7 态项目状态机、调度主循环与状态持久化
+│   ├── git_sandbox.py / workspace_manager.py              # 沙箱 Git 与 git worktree 并发隔离
+│   ├── delta_reconciler.py / change_request.py            # Delta 增量热重排与变更单（CR）导出
+│   ├── context_packer.py / tech_bootstrap.py              # 上下文打包与工程基线初始化
+│   ├── budget_guard.py                                    # 预算守卫（超预算暂停派单）
+│   ├── verifier/                                          # L1 确定性脚本校验与 L2 独立 QA 审阅
+│   ├── workers/                                           # mock / api / cli 6 工种热插拔 Worker 注册表
+│   ├── execution.py                                       # 执行层 E1~E8 计划、领取、提交、审批、交付与技术接收
+│   ├── execution_plan.py / execution_config.py            # 执行模板解析、E1 结构投影与写域授权
+│   ├── execution_capacity.py / execution_revision.py      # 容量槽位控制与运行期依赖重排（修订号 + 摘要 CAS）
+│   ├── execution_rework.py / execution_integration.py     # 判责返工、跨组合流与 E8 隔离导入校验
+│   └── execution_artifacts.py / server.py / schemas.py    # 产物清单、REST/SSE 服务与数据模型
+├── frontend/                                              # 第二层编排器 7 视图实时可视化控制面前端（含执行层看板）
+├── examples/
+│   └── execution/                                         # 执行层模板样板（通用 template.yaml / 西游 xiyou.yaml）
 ├── fixtures/
 │   └── handoff/xiyou-nverguo/                             # 标准双版本交接包测试夹具（v1.0.0 与 v1.1.0 Delta 升版包）
 ├── tests/
 │   ├── test_deliberation_v2.py                            # 第一层全链路与严格契约联调单测（7 项）
-│   └── test_orchestrator_v1.py                            # 第二层编排器 O1~O18 与 v1.2 兼容单测（15 项）
+│   ├── test_orchestrator_v1.py                            # 第二层编排器 O1~O18 与 v1.2 兼容单测（15 项）
+│   └── test_execution_pilot.py                            # 执行层 E1~E12 模板、容量、重排与 Git 交付校验单测（27 项）
 └── docs/
     ├── deliberation_layer_spec.md                         # 第一层讨论层 v2.1 工程设计规范
     ├── layer1_to_orchestrator_contract.md                 # 第一层 → 第二层固定输出契约（v1.2 · Q1~Q10 闭环）
     ├── orchestrator_layer_spec.md                         # 第二层编排器 v1.1 工程设计规范
+    ├── execution_layer_template.md                        # 执行层模板字段、E1~E12 归属与生产接入边界
     ├── assets/
     │   └── deliberation_layer_flowchart.png               # 第一层单树与版本改稿收敛流程图（HiDPI）
     ├── group4-process-design.pdf                          # 保留：课程基线设计 PDF

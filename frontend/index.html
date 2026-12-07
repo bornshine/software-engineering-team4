@@ -114,6 +114,7 @@
             <button class="seg-btn tab-btn" data-tab="gantt" type="button">CPM 甘特图</button>
             <button class="seg-btn tab-btn" data-tab="delta" type="button">Delta 增量对比</button>
             <button class="seg-btn tab-btn" data-tab="internals" type="button">编排内核原理</button>
+            <button class="seg-btn tab-btn" data-tab="execution" type="button">执行层</button>
           </div>
           <div class="edge-controls" id="dag-toolbar">
             <span class="edge-label">连线</span>
@@ -164,6 +165,10 @@
         <div id="tab-internals" class="tab-content">
           <div id="internals-container" class="internals-wrap"></div>
         </div>
+        <div id="tab-execution" class="tab-content" aria-label="执行层工作台">
+          <div id="execution-status" class="exec-status" role="status" aria-live="polite"></div>
+          <div id="execution-board"></div>
+        </div>
       </section>
 
       <!-- 右侧：任务详情血缘与门禁待办面板 -->
@@ -202,6 +207,7 @@
     </div>
   </div>
 
+  <script src="/execution.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

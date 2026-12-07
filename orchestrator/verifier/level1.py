@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Set, Tuple
 import yaml
 
 from ..handoff_loader import compute_file_sha256
+from ..workspace_manager import is_path_allowed
 from ..schemas import (
     ArtifactManifest,
     HandoffBundle,
@@ -59,6 +60,9 @@ def run_level1_checks(
     # 通用检查：manifest 列出的文件存在且 sha256 一致
     allowed = list(task.writable_paths)
     for af in manifest.files:
+        if not is_path_allowed(af.path, allowed):
+            failed.append(f"产物清单引用了独占目录外文件: {af.path}")
+            continue
         fpath = workdir / af.path
         if not fpath.exists() or not fpath.is_file():
             failed.append(f"产物清单声明的文件不存在: {af.path}")
@@ -66,8 +70,6 @@ def run_level1_checks(
         actual_sha = compute_file_sha256(fpath)
         if actual_sha != af.sha256:
             failed.append(f"产物文件哈希不匹配: {af.path}")
-        if not any(af.path == p.rstrip("/") or af.path.startswith(p) for p in allowed):
-            failed.append(f"产物清单引用了独占目录外文件: {af.path}")
 
     contract = session.state_events
     allowed_contract_ids: Set[str] = set()

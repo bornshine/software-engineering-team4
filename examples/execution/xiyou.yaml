@@ -1,0 +1,16 @@
+schema_version: execution-template/v1
+project_id: xiyou-nverguo
+spec_versions: [v1.0.0, v1.1.0]
+example: true
+groups:
+  - group_id: TG-GDD-M01-PILOT
+    checkpoint: TG-GDD-M01-PILOT-M1
+    items:
+      - {task_id: SYS-001, rigidity: AUTO}
+      - {task_id: NAR-001, rigidity: RIGID, landing: required}
+  - group_id: TG-GDD-M02-PILOT
+    checkpoint: TG-GDD-M02-PILOT-M1
+    depends_on: [TG-GDD-M01-PILOT]
+    items:
+      - {task_id: SYS-002, rigidity: AUTO}
+      - {task_id: NAR-002, rigidity: RIGID, landing: required}

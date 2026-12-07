@@ -84,6 +84,7 @@
 html, body {
   min-height: 100vh;
   background: radial-gradient(ellipse 76% 64% at 50% 44%, var(--bg-center) 0%, var(--bg-mid) 70%, var(--bg-edge) 100%);
+  background-color: var(--bg-edge);
   background-attachment: fixed;
   color: var(--text);
   font-family: var(--font-sans);
@@ -605,6 +606,124 @@ select option {
 }
 .tab-content.active, .side-content.active {
   display: block;
+}
+
+.execution-open { grid-template-columns: minmax(0, 1fr); }
+.execution-open > .side-panel, .execution-open #dag-toolbar { display: none; }
+#tab-execution { padding: clamp(14px, 2vw, 28px); }
+.exec-status { color: var(--celadon); min-height: 22px; font-size: 12px; }
+.exec-plan { margin-bottom: 14px; }
+.exec-plan h2 { font-size: 16px; }
+.exec-plan h2 small { color: var(--text-sub); margin-left: 6px; font-size: 11px; font-weight: normal; }
+.exec-capacity { border: 1px solid var(--border); background: var(--surface-well); border-radius: var(--radius-panel); padding: 12px 14px; margin-bottom: 14px; }
+.exec-capacity h2 { font-size: 16px; margin-bottom: 9px; }
+.exec-capacity-grid, .exec-replan-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 8px; }
+.exec-capacity-grid > div { display: grid; border-inline-start: 2px solid var(--border); padding-inline: 10px 4px; gap: 3px; }
+.exec-capacity-grid span, .exec-capacity-grid small { font-size: 12px; }
+.exec-capacity-grid strong { font: 20px var(--font-mono); color: var(--gold); }
+.exec-capacity-grid + .exec-note { margin-top: 8px; }
+.exec-revision-result { margin-top: 8px; border: 1px solid var(--border); border-radius: var(--radius-btn); padding: 8px 10px; }
+.exec-revision-result p { color: var(--text-sub); font-size: 12px; overflow-wrap: anywhere; }
+.exec-replan-fields input { width: 100%; }
+.exec-replan > .btn { justify-self: start; }
+.exec-group-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 10px; margin-top: 8px; }
+.exec-group { border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface-well); padding: 10px 14px; }
+.exec-group p, .exec-group span { font-size: 12px; }
+.exec-group button { margin-top: 6px; }
+.exec-group[data-group-state="BLOCKED"] .exec-between span, .exec-group[data-group-state="TECH_REJECTED"] .exec-between span { color: var(--warn); }
+.exec-group[data-group-state="MILESTONE_ACTIVE"] .exec-between span { color: var(--ok); }
+.exec-integration { font-size: 12px; color: var(--text-sub); margin: 8px 0; }
+.exec-group[data-group-state="FROZEN"] .exec-between span, .exec-block { color: var(--warn); }
+.exec-block, .exec-review { border: 1px solid var(--border); border-radius: var(--radius-btn); padding: 10px; margin-top: 8px; }
+.exec-review { display: grid; gap: 6px; width: 100%; }
+.exec-review:not([open]) > :not(summary) { display: none; }
+.exec-review summary { cursor: pointer; }
+.exec-review label { display: grid; gap: 4px; font-size: 12px; min-width: 0; }
+.exec-review select { max-width: 100%; }
+.exec-error, .exec-empty { padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-panel); }
+.exec-error { background: var(--danger-soft); margin-bottom: 12px; }
+.exec-error .btn { margin-left: 8px; }
+.exec-empty { min-height: 220px; display: grid; gap: 14px; align-content: center; justify-items: start; }
+.exec-overview, .exec-rollup, .exec-between { display: flex; justify-content: space-between; gap: 12px; align-items: center; }
+.exec-overview {
+  padding: 20px 24px;
+  background: linear-gradient(115deg, var(--gold-soft), transparent 65%), var(--surface-top);
+  border: 1px solid var(--gold-frame);
+  border-radius: var(--radius-card);
+}
+.exec-overview h1, .exec-empty h1 { margin: 4px 0; font-size: clamp(23px, 3vw, 34px); }
+.exec-mode, .exec-note, .exec-meta, .exec-discipline p, .exec-candidate p { color: var(--text-sub); font-size: 12px; }
+.exec-rollup { align-items: stretch; flex-wrap: wrap; }
+.exec-rollup > div {
+  min-width: 105px;
+  border-inline-start: 1px solid var(--border-strong);
+  padding-inline: 14px 6px;
+}
+.exec-rollup dt { color: var(--text-sub); font-size: 12px; }
+.exec-rollup dd { color: var(--gold); font-size: 29px; font-family: var(--font-mono); }
+.exec-rollup small { color: var(--text-dim); font-size: 15px; }
+.exec-id { color: var(--gold); font-size: 12px; font-family: var(--font-mono); overflow-wrap: anywhere; }
+.exec-disciplines, .exec-layout { display: grid; gap: 14px; margin-top: 14px; }
+.exec-disciplines { grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); }
+.exec-layout { grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); }
+.exec-layout h2 { font-size: 16px; margin: 6px 0 10px; }
+.exec-discipline, .exec-item, .exec-package, .exec-timeline {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  background: var(--surface-well);
+  padding: 14px;
+  min-width: 0;
+}
+.exec-discipline span { color: var(--text-sub); font-size: 12px; }
+.exec-discipline progress { display: block; width: 100%; height: 8px; accent-color: var(--gold); margin: 8px 0; }
+.exec-item { margin-bottom: 8px; }
+.exec-item[data-state="PENDING_GOD"] { border-color: var(--gold-border-soft); }
+.exec-item h3 { margin: 3px 0 6px; font-size: 14px; }
+.exec-state { flex-shrink: 0; font-size: 12px; color: var(--text-sub); }
+.exec-item[data-state="APPROVED"] .exec-state, .exec-stages .done small { color: var(--ok); }
+.exec-item[data-state="PENDING_GOD"] .exec-state, .exec-unrun { color: var(--warn); }
+.exec-item[data-state="REJECTED_BY_GOD"] .exec-state, .exec-item[data-state="SCREEN_REJECTED"] .exec-state { color: var(--danger); }
+.exec-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; overflow-wrap: anywhere; }
+.exec-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.exec-actions span { color: var(--text-dim); font-size: 11px; }
+.exec-feedback { width: 100%; color: var(--text-sub); font-size: 12px; }
+.exec-feedback textarea {
+  display: block;
+  width: 100%;
+  margin-top: 5px;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-btn);
+  padding: 7px 9px;
+  resize: vertical;
+}
+.exec-item details, .exec-note, .exec-timeline { margin-top: 8px; }
+.exec-item summary, .exec-timeline summary { color: var(--text-sub); cursor: pointer; font-size: 12px; }
+.exec-item pre, .exec-package pre {
+  background: var(--surface);
+  margin-top: 6px;
+  padding: 8px;
+  max-height: 240px;
+  overflow: auto;
+  font-size: 11px;
+}
+.exec-evidence { margin: 7px 0; padding-left: 18px; font-size: 12px; color: var(--text-sub); }
+.exec-evidence li { margin: 4px 0; overflow-wrap: anywhere; }
+.exec-digest { display: block; overflow-wrap: anywhere; color: var(--text-dim); font-size: 11px; margin: 5px 0; }
+.exec-stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); list-style: none; padding: 0; gap: 6px; }
+.exec-stages li { border-top: 2px solid var(--border-strong); padding: 8px 0 2px; color: var(--text-sub); }
+.exec-stages span, .exec-stages small { display: block; font-size: 12px; }
+.exec-stages small { color: var(--text-dim); }
+.exec-stages .done { border-color: var(--ok); }
+.exec-candidate { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 8px; }
+.exec-timeline ol { padding: 0; margin-top: 8px; list-style: none; }
+.exec-timeline li { display: flex; gap: 8px; justify-content: space-between; padding: 3px 0; font-size: 12px; }
+.exec-timeline time { color: var(--text-dim); white-space: nowrap; }
+.execution-open .tabs { flex-wrap: wrap; }
+@media (max-width: 900px) {
+  .exec-layout { grid-template-columns: minmax(0, 1fr); }
+  .exec-overview { align-items: flex-start; flex-direction: column; }
 }
 
 /* ---------------- 9 态克制状态点与图例 ---------------- */

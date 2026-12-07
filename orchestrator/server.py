@@ -4,8 +4,10 @@ import json
 import mimetypes
 import queue
 import re
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse
@@ -18,6 +20,7 @@ STATIC_MAP = {
     "/index.html": "index.html",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
+    "/execution.js": "execution.js",
 }
 
 
@@ -131,6 +134,18 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution(?:/(events)(/stream)?)?", path)
+            if m:
+                pid, events, stream = m.groups()
+                if stream:
+                    self._serve_execution_sse(pid, qs)
+                elif events:
+                    since = self._event_cursor(qs)
+                    self._send_json(200, {"events": engine.execution.read_events(engine.get_session(pid), since)})
+                else:
+                    self._send_json(200, engine.get_execution(pid))
+                return
+
             m = re.match(r"^/api/projects/([^/]+)/session$", path)
             if m:
                 pid = m.group(1)
@@ -225,6 +240,18 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"load_mode": mode, "session": sess.model_dump(mode="json")})
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z]+)", path)
+            if m:
+                try:
+                    result = engine.apply_execution_command(*m.groups(), body)
+                except OrchestratorError as exc:
+                    if exc.code != "ERR_EXEC_CONFLICT":
+                        raise
+                    self._send_error_json(409, exc.code, exc.message, exc.details)
+                else:
+                    self._send_json(200, result)
+                return
+
             m = re.match(r"^/api/projects/([^/]+)/gates/([^/]+)/decision$", path)
             if m:
                 pid, gid = m.group(1), m.group(2)
@@ -283,6 +310,37 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def _event_cursor(self, qs: Dict[str, List[str]]) -> int:
+        value = self.headers.get("Last-Event-ID") or (qs.get("since_seq") or ["0"])[0]
+        if not value.isascii() or not value.isdigit() or len(value) > 18:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "事件游标无效。")
+        return int(value)
+
+    def _serve_execution_sse(self, project_id: str, qs: Dict[str, List[str]]) -> None:
+        engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
+        session = engine.get_session(project_id)
+        cursor = self._event_cursor(qs)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        try:
+            for tick in count():
+                events = engine.execution.read_events(session, cursor)
+                for event in events:
+                    cursor = event["seq"]
+                    data = json.dumps(event, ensure_ascii=False)
+                    self.wfile.write(f"id: {cursor}\nevent: execution\ndata: {data}\n\n".encode("utf-8"))
+                if not events and tick % 10 == 0:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+                time.sleep(1)
+        except (ConnectionError, OSError):
+            pass
 
     def _serve_sse(self, project_id: str, qs: Dict[str, List[str]]) -> None:
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]

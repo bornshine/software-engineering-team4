@@ -1,0 +1,27 @@
+# 将此配置复制到部署目录，并换成编排器提供的项目、规格和任务 ID。
+schema_version: execution-template/v1
+project_id: YOUR-PROJECT
+spec_versions: [v1.0.0]
+max_items_per_group: 60
+
+# 可选。项目额度叠加在执行层总容量和编排预算之上。
+capacity:
+  total: 4
+  pending_review: 2
+budget:
+  calls_cap: 120
+  cost_cap: 10
+  per_attempt_call_cap: 20
+
+groups:
+  - group_id: TG-YOUR-MODULE
+    checkpoint: REVIEW-YOUR-MODULE
+    items:
+      - task_id: SYS-YOUR-TASK
+        rigidity: AUTO
+        landing: none
+        # write_scope: [game/src/systems/sys-your-task/, game/tests/systems/sys-your-task/]
+    # content items may declare AUTO/SAMPLE/RIGID and landing: required.
+    # sample_rates: {narrative: 25}
+    # sample_seed: 17
+    # depends_on: [TG-YOUR-UPSTREAM]

@@ -84,14 +84,14 @@ class GitSandbox:
             timestamp=utc_now_iso(),
         )
 
-    def create_worktree(self, worktree_dir: Path) -> bool:
+    def create_worktree(self, worktree_dir: Path, revision: str = "HEAD") -> bool:
         """创建隔离尝试 worktree；失败则返回 False 由上层回退到目录拷贝隔离。"""
         if worktree_dir.exists():
             self.remove_worktree(worktree_dir)
         worktree_dir.parent.mkdir(parents=True, exist_ok=True)
         if not self.git_available or not (self.repo_dir / ".git").exists():
             return False
-        ok, _ = self._run_git(["worktree", "add", "--detach", str(worktree_dir), "HEAD"])
+        ok, _ = self._run_git(["worktree", "add", "--detach", str(worktree_dir), revision])
         return ok
 
     def remove_worktree(self, worktree_dir: Path) -> None:
