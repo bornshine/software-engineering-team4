@@ -51,6 +51,31 @@ def impacted(plan, session, group, item):
     return sorted(item_ids), sorted(task_ids), sorted(group_ids)
 
 
+def release_rework(plan, session, rejected):
+    """Find affected execution packages and the source DAG projection they gate."""
+    children = defaultdict(list)
+    for tid, task in session.tasks.items():
+        for parent in plan.get("task_edges", {}).get(tid, task.depends_on):
+            children[parent].append(tid)
+
+    def closure(seeds):
+        return seeds | set().union(*(downstream(tid, children) for tid in seeds))
+
+    direct = closure(rejected)
+    groups = plan["groups"]
+    affected = {gid for gid, entry in groups.items() if direct.intersection(entry["task_ids"])}
+    rebuild_all = set()
+    while True:
+        source_ids = {tid for gid in affected for tid in groups[gid]["task_ids"]}
+        reset = closure(direct | source_ids)
+        consumers = {gid for gid, entry in groups.items()
+                     if affected.intersection(entry["depends_on"]) or reset.intersection(entry["external_tasks"])}
+        if consumers <= rebuild_all:
+            return direct, affected, rebuild_all, source_ids, reset
+        rebuild_all.update(consumers)
+        affected.update(consumers)
+
+
 def active_freezes(plan):
     for group in plan.get("dispatched", {}).values():
         for item in group["items"].values():

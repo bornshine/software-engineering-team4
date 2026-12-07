@@ -10,13 +10,15 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
+import yaml
+
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.dag_builder import build_task_graph
 from orchestrator.execution_config import ExecutionTemplate
-from orchestrator.execution_integration import publish_package
+from orchestrator.execution_integration import _git as integration_git, publish_package
 from orchestrator.execution_plan import build_execution_plan
 from orchestrator.handoff_loader import compute_file_sha256, load_handoff_bundle
-from orchestrator.schemas import OrchestratorError, TaskStatus
+from orchestrator.schemas import DecisionKind, OrchestratorError, ProjectState, TaskStatus
 from orchestrator.workspace_manager import is_path_allowed
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,7 +45,8 @@ class ExecutionPilotTest(unittest.TestCase):
     def body(self, **values):
         group = self.group()
         authorization = {"authorization_id": group["manifest"]["authorization_id"]} if group else {}
-        return {"command_id": str(uuid4()), "spec_version": SPEC, **authorization, **values}
+        return {"command_id": str(uuid4()), "spec_version": self.engine.get_session(PROJECT).spec_version,
+                **authorization, **values}
 
     def command(self, action, **values):
         return self.engine.apply_execution_command(PROJECT, action, self.body(**values))
@@ -77,6 +80,42 @@ class ExecutionPilotTest(unittest.TestCase):
         self.produce(landing)
         self.command("candidate", **self.group_values())
         self.command("deliver", **self.group_values())
+
+    def receive_and_activate(self):
+        self.command("receive", **self.group_values())
+        receipt = self.group()["delivery"]
+        self.assertEqual(receipt["status"], "TECH_ACCEPTED", receipt.get("failure"))
+        self.command("activate", **self.group_values())
+        self.assertEqual(self.group()["delivery"]["status"], "MILESTONE_ACTIVE")
+        return receipt["candidate_commit"]
+
+    def deliver_second(self, group_id=SECOND):
+        self.command("dispatch", group_id=group_id)
+        self.group_id = group_id
+        self.deliver("SYS-002", "NAR-002", "SYS-LND-NAR-002")
+
+    def delta_templates(self, edit_target=None):
+        source = yaml.safe_load((ROOT / "examples/execution/xiyou.yaml").read_text(encoding="utf-8"))
+        source["spec_versions"] = [SPEC]
+        base = Path(self.config["state_root"]).parent
+        path = base / "execution-source.yaml"
+        path.write_text(json.dumps(source), encoding="utf-8")
+        self.config["execution_templates"] = [str(path)]
+        if edit_target is not None:
+            source["spec_versions"] = ["v1.1.0"]
+            edit_target(source["groups"])
+            target = base / "execution-target.yaml"
+            target.write_text(json.dumps(source), encoding="utf-8")
+            self.config["execution_templates"].append(str(target))
+        self.engine = self.new_engine()
+
+    def advance_to_release(self):
+        session = self.engine.run_until_settled(PROJECT)
+        for task in session.tasks.values():
+            if task.decision_kind == DecisionKind.SPOT_CHECK:
+                self.engine.apply_gate_decision(PROJECT, "G2", "approve", target=task.task_id)
+        session = self.engine.run_until_settled(PROJECT)
+        self.assertEqual(session.project_state, ProjectState.AWAITING_RELEASE)
 
     def item(self, task_id):
         return self.group()["items"][task_id]
@@ -169,11 +208,15 @@ class ExecutionPilotTest(unittest.TestCase):
         wav, = [file for file in self.item("AUD-002")["artifact"]["files"] if file["path"].endswith(".wav")]
         self.assertIn("二进制产物", wav["preview"])
         self.produce("SYS-LND-AUD-002")
-        for action in ("candidate", "deliver", "receive", "activate"):
+        for action in ("candidate", "deliver"):
             self.command(action, **self.group_values())
+        self.receive_and_activate()
         self.assertEqual(self.group()["delivery"]["milestone_id"], "REVIEW-MEDIA")
         root = self.engine.workspace_mgr.main_workspace(PROJECT)
         self.assertEqual(compute_file_sha256(root / wav["path"]), wav["sha256"])
+        svg = next(file for file in self.item("ART-002")["artifact"]["files"] if file["path"].endswith(".svg"))
+        self.assertEqual(compute_file_sha256(root / svg["path"]), svg["sha256"])
+        self.assertEqual(self.engine.workspace_mgr.git_for(PROJECT)._run_git(["status", "--porcelain"]), (True, ""))
         self.assertEqual(self.engine.get_execution(PROJECT)["capacity"]["budget"]["calls_cap"], 30)
 
     def test_template_preflight_rejects_illegal_graph_and_write_scope(self):
@@ -396,6 +439,187 @@ class ExecutionPilotTest(unittest.TestCase):
         self.assertEqual(self.engine.get_session(PROJECT).spec_version, SPEC)
         self.assertEqual(self.engine.get_execution(PROJECT)["plan"], before["plan"])
         self.assertEqual(untracked.read_text(encoding="utf-8"), "my working file")
+
+    def test_review_p1_delta_preflight_rejects_missing_and_invalid_target_before_writes(self):
+        self.delta_templates()
+        self.start()
+        self.claim(SYS)
+        for edit, error in ((None, "没有明确授权"),
+                            (lambda groups: groups[0]["items"].append({"task_id": "SYS-999", "rigidity": "AUTO"}),
+                             "未知或不受支持")):
+            with self.subTest(error=error):
+                self.delta_templates(edit)
+                before = self.engine.store.load_session(PROJECT)
+                events = self.engine.execution.read_events(before, 0)
+                head = self.git_head()
+                with patch.object(self.engine, "stop_auto_run") as drain, patch.object(self.engine.execution, "reconcile") as sync:
+                    with self.assertRaisesRegex(OrchestratorError, error):
+                        self.engine.load_project(FIXTURE.parent / "v1.1.0")
+                    drain.assert_not_called()
+                    sync.assert_not_called()
+                self.assertEqual(self.engine.store.load_session(PROJECT), before)
+                self.assertEqual(self.engine.execution.read_events(before, 0), events)
+                self.assertEqual(self.git_head(), head)
+                self.assertFalse((self.engine.store.project_dir(PROJECT) / "handoffs/v1.1.0").exists())
+        self.submit(SYS)
+        self.assertEqual(self.item(SYS)["state"], "APPROVED")
+
+    def test_review_p1_delta_preflight_allows_removing_source_from_target_template(self):
+        self.delta_templates(lambda groups: groups[0]["items"].pop())
+        self.start()
+        self.deliver()
+        previous = self.receive_and_activate()
+        session, mode = self.engine.load_project(FIXTURE.parent / "v1.1.0")
+        self.assertEqual(mode, "UPGRADE")
+        self.assertEqual(session.tasks[NAR].last_commit, previous)
+        self.assertEqual(session.tasks[NAR].state, TaskStatus.SUCCEEDED)
+        self.assertNotEqual(session.tasks[SYS].state, TaskStatus.SUCCEEDED)
+        snapshot = self.command("dispatch", group_id=FIRST)
+        self.assertEqual(set(snapshot["group"]["items"]), {SYS})
+        self.assertEqual(snapshot["plan"]["groups"][1]["blockers"], [FIRST])
+
+    def test_review_p1_delta_renamed_group_uses_verified_historical_ownership(self):
+        renamed = "TG-GDD-M02-RENAMED"
+        self.delta_templates(lambda groups: groups[1].update(group_id=renamed, checkpoint=f"{renamed}-M1"))
+        self.start()
+        self.deliver()
+        self.receive_and_activate()
+        self.deliver_second()
+        root = self.engine.workspace_mgr.main_workspace(PROJECT)
+        git = self.engine.workspace_mgr.git_for(PROJECT)
+        rel = "game/src/systems/sys-002/sys-002_system.json"
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        source = next(file for file in self.item("SYS-002")["artifact"]["files"] if file["path"] == rel)
+        path.write_bytes(source["preview"].encode("utf-8"))
+        self.assertEqual(compute_file_sha256(path), source["sha256"])
+        self.assertTrue(git.commit_all("preserve unchanged file in baseline")[1])
+        old = self.receive_and_activate()
+        ok, old_diff = git._run_git(["diff-tree", "--no-commit-id", "--name-only", "-r", old])
+        self.assertTrue(ok)
+        self.assertNotIn(rel, old_diff.splitlines())
+        self.group_id = None
+        self.engine.load_project(FIXTURE.parent / "v1.1.0")
+        self.command("dispatch", group_id=FIRST)
+        self.command("candidate", **self.group_values())
+        self.command("deliver", **self.group_values())
+        self.receive_and_activate()
+        self.deliver_second(renamed)
+        before = path.read_bytes()
+        path.write_text('{"manual_change": true}', encoding="utf-8")
+        self.assertTrue(git.commit_all("local manual change")[1])
+        protected = self.git_head()
+        self.command("receive", **self.group_values())
+        self.assertEqual(self.group()["delivery"]["failure"]["code"], "FILE_CONFLICT")
+        self.assertEqual(self.git_head(), protected)
+        path.unlink()
+        self.assertTrue(git.commit_all("local manual deletion")[1])
+        self.command("receive", **self.group_values())
+        self.assertEqual(self.group()["delivery"]["failure"]["code"], "FILE_CONFLICT")
+        self.assertFalse(path.exists())
+        path.write_bytes(before)
+        self.assertTrue(git.commit_all("restore verified project contents")[1])
+        new = self.receive_and_activate()
+        self.assertNotEqual(new, old)
+        self.assertNotEqual(path.read_bytes(), before)
+        self.assertTrue(git._run_git(["merge-base", "--is-ancestor", old, new])[0])
+
+    def test_review_p1_e8_rejects_git_missing_package_and_generated_files(self):
+        self.start_demo()
+        self.deliver()
+        root = self.engine.workspace_mgr.main_workspace(PROJECT)
+        git = self.engine.workspace_mgr.git_for(PROJECT)
+        ignore = root / ".gitignore"
+        for path in ("game/tests/systems/sys-001/sys-001_unit.json", "game/src/generated/narrative_index.json"):
+            with self.subTest(path=path):
+                generated = root / path
+                if generated.is_file():
+                    generated.unlink()
+                ignore.write_text(f"/{path}\n", encoding="utf-8")
+                self.assertTrue(git.commit_all("ignore required output")[1])
+                base = self.git_head()
+                self.command("receive", **self.group_values())
+                receipt = self.group()["delivery"]
+                self.assertEqual(receipt["status"], "TECH_REJECTED")
+                self.assertEqual(receipt["failure"]["code"], "CANDIDATE_FILE_DIGEST")
+                self.assertEqual(receipt["failure"]["evidence"]["path"], path)
+                self.assertIsNone(receipt["failure"]["evidence"]["actual"])
+                with self.assertRaises(OrchestratorError):
+                    self.command("activate", **self.group_values())
+                self.assertEqual(self.git_head(), base)
+                self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+        ignore.unlink()
+        self.assertTrue(git.commit_all("restore Git staging for outputs")[1])
+        base = self.git_head()
+        changed = "game/tests/systems/sys-001/sys-001_unit.json"
+
+        def change_staged_file(git, args, *, cwd=None):
+            if args[0] == "commit":
+                (cwd / changed).write_bytes(b'{"different": true}\n')
+                integration_git(git, ["add", "--", changed], cwd=cwd)
+            return integration_git(git, args, cwd=cwd)
+
+        with patch("orchestrator.execution_integration._git", side_effect=change_staged_file):
+            self.command("receive", **self.group_values())
+        failure = self.group()["delivery"]["failure"]
+        self.assertEqual(failure["code"], "CANDIDATE_FILE_DIGEST")
+        self.assertEqual(failure["evidence"]["path"], changed)
+        self.assertIsNotNone(failure["evidence"]["actual"])
+        self.assertEqual(self.git_head(), base)
+        self.assertEqual(self.plan_entry(SECOND)["status"], "BLOCKED")
+        self.receive_and_activate()
+        self.assertEqual(self.plan_entry(SECOND)["status"], "READY")
+
+    def test_review_p1_g4_revokes_receipts_through_restart_and_requires_new_delivery(self):
+        self.start_demo()
+        self.deliver()
+        self.command("receive", **self.group_values())
+        old_activation = self.body(**self.group_values())
+        activated = self.engine.apply_execution_command(PROJECT, "activate", old_activation)
+        self.assertEqual(activated["group"]["delivery"]["status"], "MILESTONE_ACTIVE")
+        old_first = activated["group"]["delivery"]["candidate_commit"]
+        self.deliver_second()
+        old_second = self.receive_and_activate()
+        self.advance_to_release()
+        baseline = self.git_head()
+        self.group_id = None
+        with patch.object(self.engine, "_apply_release_rework", side_effect=RuntimeError("interrupted after receipt revocation")):
+            with self.assertRaises(RuntimeError):
+                self.engine.apply_gate_decision(PROJECT, "G4", "reject_tasks", payload={"task_ids": [SYS]})
+        self.assertEqual(self.engine.store.load_session(PROJECT).tasks[SYS].state, TaskStatus.SUCCEEDED)
+        self.engine = self.new_engine()
+        session = self.engine.get_session(PROJECT)
+        self.assertEqual(session.project_state, ProjectState.RUNNING)
+        self.assertIsNone(session.tasks[SYS].last_commit)
+        self.assertEqual(session.tasks[SYS].state, TaskStatus.PENDING)
+        self.assertEqual(session.tasks["SYS-002"].state, TaskStatus.PENDING)
+        self.assertEqual(self.git_head(), baseline)
+        snapshot = self.engine.get_execution(PROJECT)
+        self.assertEqual({row["candidate_commit"] for row in snapshot["historical_deliveries"]}, {old_first, old_second})
+        self.assertTrue(all(row["revoked_at"] for row in snapshot["historical_deliveries"]))
+        self.assertIsNone(snapshot["groups"][FIRST]["delivery"])
+        self.assertIsNone(snapshot["groups"][SECOND]["delivery"])
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.assertEqual(self.item(SYS)["state"], "QUEUED")
+        self.assertEqual(self.item(NAR)["state"], "APPROVED")
+        self.assertEqual(self.item(LAND)["state"], "QUEUED")
+        replay = self.engine.apply_execution_command(PROJECT, "activate", old_activation)
+        self.assertTrue(replay["replayed"])
+        self.assertIsNone(replay["groups"][FIRST]["delivery"])
+        with self.assertRaises(OrchestratorError):
+            self.engine.apply_execution_command(PROJECT, "activate", {**old_activation, "command_id": str(uuid4())})
+        self.assertEqual(self.engine.run_wave(PROJECT), [])
+        self.assertNotEqual(self.engine.get_session(PROJECT).tasks[SYS].state, TaskStatus.SUCCEEDED)
+        self.produce(SYS)
+        self.produce(LAND)
+        self.command("candidate", **self.group_values())
+        self.command("deliver", **self.group_values())
+        self.assertNotEqual(self.receive_and_activate(), old_first)
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [])
+        self.group_id = SECOND
+        self.deliver("SYS-002", "NAR-002", "SYS-LND-NAR-002")
+        self.assertNotEqual(self.receive_and_activate(), old_second)
+        self.advance_to_release()
 
     def test_delivery_prerequisites_rework_and_persisted_receipts(self):
         self.assertEqual(self.engine.get_execution(PROJECT)["dispatch_blocker"], "project_gate")

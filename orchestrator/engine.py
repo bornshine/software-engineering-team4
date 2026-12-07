@@ -192,6 +192,7 @@ class OrchestratorEngine:
             sess = self.store.load_session(project_id)
             if sess is None:
                 raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"项目 {project_id} 尚未加载。")
+            self._recover_release_rework(sess)
             return sess
 
     def get_execution(self, project_id: str) -> Dict[str, Any]:
@@ -212,6 +213,7 @@ class OrchestratorEngine:
             return result
 
     def _sync_execution(self, session: SessionState) -> Set[str]:
+        self._recover_release_rework(session)
         configured = session.project_id in self.execution.template_projects
         owned, groups = self.execution.reconcile(session, self._get_bundle(session) if configured or session.parent_version else None)
         changed = False
@@ -245,6 +247,42 @@ class OrchestratorEngine:
             self.store.save_session(session)
         return owned
 
+    def _recover_release_rework(self, session: SessionState) -> None:
+        if session.project_state != ProjectState.AWAITING_RELEASE:
+            return
+        rework = self.execution.pending_release_rework(session)
+        if rework is not None:
+            self._apply_release_rework(session, rework)
+
+    def _apply_release_rework(self, session: SessionState, rework: Dict[str, Any]) -> None:
+        self._reset_release_tasks(session, rework["task_ids"])
+        for tid in rework["source_ids"]:
+            task = session.tasks[tid]
+            task.last_commit = None
+            task.artifacts = []
+            task.produced_in_version = None
+        session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
+        session.gate_decisions.append(GateDecision(
+            gate_id="G4", target=session.project_id, option="reject_tasks", note=rework["note"],
+            decided_by=rework["decided_by"], decided_at=rework["decided_at"],
+            payload={**rework["payload"], "execution_rework_id": rework["rework_id"]},
+        ))
+        session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars,
+                                  concurrency=self.config.get("concurrency", {}),
+                                  baseline_cp_length=session.cpm.baseline_cp_length_hours)
+        self._emit(session, "HUMAN_DECISION", payload={"gate_id": "G4", "option": "reject_tasks",
+                   "note": rework["note"], "execution_rework_id": rework["rework_id"]})
+        self.store.save_session(session)
+
+    @staticmethod
+    def _reset_release_tasks(session: SessionState, task_ids) -> None:
+        for tid in sorted(task_ids):
+            task = session.tasks[tid]
+            task.state = TaskStatus.PENDING
+            task.attempts_failed = 0
+            task.delay_hours = 0.0
+            task.attempt_epoch += 1
+
     def _get_bundle(self, session: SessionState) -> HandoffBundle:
         if session.project_id in self._bundles:
             b = self._bundles[session.project_id]
@@ -276,8 +314,6 @@ class OrchestratorEngine:
             if require_execution_template and (pid, bundle.manifest.spec_version) not in self.execution.templates:
                 raise OrchestratorError("ERR_EXEC_CONFIG", "显式加载的交接包与执行模板的项目或规格不匹配。")
             existing = None if force_new_project else self.store.load_session(pid)
-            if existing is not None:
-                self._sync_execution(existing)
 
             val = validate_handoff_bundle(
                 bundle,
@@ -298,6 +334,7 @@ class OrchestratorEngine:
 
             assert existing is not None
             if val.load_mode == "RESUME":
+                self._sync_execution(existing)
                 session = self._recover_existing_session(existing, bundle, val.warnings)
                 return session, "RESUME"
 
@@ -415,7 +452,9 @@ class OrchestratorEngine:
         new_bundle: HandoffBundle,
         warnings: List[str],
     ) -> SessionState:
-        reaccept = self.execution.validate_delta(session, new_bundle, build_task_graph(new_bundle))
+        draft = self.execution.validate_delta(session, new_bundle, build_task_graph(new_bundle))
+        self._sync_execution(session)
+        reaccept = self.execution.delta_reacceptance(session, draft)
         self.stop_auto_run(session.project_id)
         self.store.archive_handoff_copy(
             session.project_id, new_bundle.manifest.spec_version, Path(new_bundle.source_dir)
@@ -697,17 +736,16 @@ class OrchestratorEngine:
                         f"项目当前状态 {session.project_state.value} 尚未到达终验待封版阶段。",
                     )
                 if option == "reject_tasks":
-                    reject_ids = list(payload.get("task_ids", []))
-                    if not reject_ids:
-                        raise OrchestratorError("ERR_SCHEMA_INVALID", "G4 退回必须指定至少一个 task_id。")
-                    closure = self._downstream_closure(session, set(reject_ids))
-                    for tid in sorted(closure):
-                        t = session.tasks.get(tid)
-                        if t:
-                            t.state = TaskStatus.PENDING
-                            t.attempts_failed = 0
-                            t.delay_hours = 0.0
-                            t.attempt_epoch += 1
+                    reject_ids = payload.get("task_ids")
+                    if not isinstance(reject_ids, list) or not reject_ids or any(
+                        not isinstance(tid, str) or tid not in session.tasks for tid in reject_ids
+                    ):
+                        raise OrchestratorError("ERR_SCHEMA_INVALID", "G4 退回必须指定至少一个有效的 task_id。")
+                    rework = self.execution.reject_release(session, set(reject_ids), decided_by, note, payload)
+                    if rework is not None:
+                        self._apply_release_rework(session, rework)
+                        return session
+                    self._reset_release_tasks(session, self._downstream_closure(session, set(reject_ids)))
                     session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
                 else:
                     # 封版签字并打版本标签 spec/<spec_version>

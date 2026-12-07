@@ -19,7 +19,7 @@ from .execution_config import DISCIPLINES
 from .execution_integration import IntegrationError, check_delta_workspace, prepare_package, publish_package
 from .execution_plan import build_execution_plan, group_blockers
 from .execution_revision import artifact_input, edit_overlay, fingerprint_items, source_input
-from .execution_rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downstream, evidence_catalog, impacted
+from .execution_rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downstream, evidence_catalog, impacted, release_rework
 from .handoff_loader import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from .schemas import OrchestratorError, ProjectState, TaskKind, TaskStatus
 from .state_store import utc_now_iso
@@ -221,6 +221,65 @@ class ExecutionService:
         with closing(self._connect()) as db:
             return self._events(db, (session.project_id, session.spec_version), since)
 
+    def pending_release_rework(self, session):
+        if not self.database.exists():
+            return None
+        with closing(self._connect()) as db:
+            plan = self._load(db, (session.project_id, session.spec_version))
+        rework = (plan or {}).get("release_rework")
+        if rework and not any(gate.gate_id == "G4" and gate.payload.get("execution_rework_id") == rework["rework_id"]
+                              for gate in session.gate_decisions):
+            return rework
+        return None
+
+    def reject_release(self, session, rejected, actor, note, payload):
+        if not self.database.exists():
+            return None
+        key = (session.project_id, session.spec_version)
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = self._load(db, key)
+            if not plan:
+                return None
+            direct, affected, rebuild_all, source_ids, reset = release_rework(plan, session, rejected)
+            if not affected:
+                return None
+            rework = {"rework_id": str(uuid4()), "task_ids": sorted(reset), "source_ids": sorted(source_ids),
+                      "affected_groups": sorted(affected), "payload": payload, "decided_at": utc_now_iso(),
+                      "decided_by": actor, "note": note}
+            for gid in sorted(affected & plan["dispatched"].keys()):
+                self._reopen_release_group(db, key, plan["dispatched"][gid], None if gid in rebuild_all else direct, rework)
+            self._emit(db, key, None, "project_release_rework", rework, "orchestrator", actor)
+            plan["release_rework"] = rework
+            self._save(db, key, plan)
+            return rework
+
+    def _reopen_release_group(self, db, key, group, direct, rework):
+        affected = set(group["items"]) if direct is None else set(group["items"]) & direct
+        children = {tid: item["downstream_intra"] for tid, item in group["items"].items()}
+        affected |= set().union(*(downstream(tid, children) for tid in affected))
+        delivery = group["delivery"]
+        if delivery and delivery["status"] == "MILESTONE_ACTIVE":
+            group.setdefault("revoked_deliveries", []).append({**delivery, "revoked_at": rework["decided_at"],
+                                                                "rework_id": rework["rework_id"]})
+        self._invalidate_candidate(db, key, group)
+        group.update(delivery=None, pending_review=None, upstream={})
+        group["manifest"]["groups"][0]["approved_upstream"] = {}
+        group["state_revision"] += 1
+        for tid in sorted(affected):
+            item = group["items"][tid]
+            if item["state"] in {"WAITING_DISPOSITION", "ABANDONED"}:
+                continue
+            item.update(claim=None, feedback=rework["note"] or "G4 封版退回")
+            self._transition(db, key, group, item, "QUEUED", rework["decided_by"], rework_id=rework["rework_id"])
+        self._emit(db, key, group, "release_delivery_revoked", {
+            "rework_id": rework["rework_id"], "affected_items": sorted(affected),
+            "candidate_commit": delivery.get("candidate_commit") if delivery else None,
+        }, "orchestrator", rework["decided_by"])
+        for row in progress(group):
+            group["snapshot_seq"] += 1
+            self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
+
     def reset_project(self, project_id):
         if not self.database.exists():
             return
@@ -266,7 +325,7 @@ class ExecutionService:
                 "capacity_wait": waiting_capacity,
                 "freeze_causes": [block for block in frozen if block["block_id"] in frozen_by],
                 "status": "FROZEN" if frozen_by else
-                ("ABANDONED" if dispatched[gid].get("abandoned") else
+                ("ABANDONED" if dispatched[gid].get("abandoned") else "BLOCKED" if missing else
                  (dispatched[gid]["delivery"] or {}).get("status", "DISPATCHED")) if gid in dispatched
                 else "BLOCKED" if missing else "READY",
                 "can_dispatch": (not missing and not waiting_capacity and not frozen_by and gid not in dispatched
@@ -304,11 +363,17 @@ class ExecutionService:
                 )
             ]
         legacy = self._legacy(db, key)
-        history = [{"spec_version": spec, "group_id": gid, **{field: receipt[field] for field in
-                    ("package_sha256", "candidate_commit", "milestone_id", "activated_at")}}
-                   for spec, state in db.execute("SELECT spec_version,state FROM execution_plans WHERE project_id=? "
-                                                "AND spec_version<>? ORDER BY rowid DESC", key)
-                   for gid, receipt in self._active(json.loads(state)).items()]
+        history = []
+        for spec, state in db.execute("SELECT spec_version,state FROM execution_plans WHERE project_id=? ORDER BY rowid DESC", (key[0],)):
+            historical = json.loads(state)
+            for gid, group in historical["dispatched"].items():
+                receipts = list(group.get("revoked_deliveries", []))
+                current = group["delivery"]
+                if spec != key[1] and current and current["status"] == "MILESTONE_ACTIVE":
+                    receipts.append(current)
+                history.extend({"spec_version": spec, "group_id": gid, **{field: receipt.get(field) for field in
+                                ("package_sha256", "candidate_commit", "milestone_id", "activated_at", "revoked_at")}}
+                               for receipt in receipts)
         return {
             "interface_version": INTERFACE_VERSION,
             "project_id": key[0],
@@ -517,37 +582,67 @@ class ExecutionService:
             return {**self._snapshot(db, key, session, bundle), "replayed": False}
 
     def validate_delta(self, session, bundle, graph):
-        prospective = session.model_copy(update={"tasks": {task.task_id: task for task in graph.tasks}})
+        prospective = session.model_copy(update={"spec_version": graph.spec_version,
+                                                 "parent_version": session.spec_version,
+                                                 "tasks": {task.task_id: task for task in graph.tasks}})
         draft = self._draft(prospective, bundle)
-        if not self.database.exists():
+        plan = None
+        if self.database.exists():
+            with closing(self._connect()) as db:
+                plan = self._load(db, (session.project_id, session.spec_version))
+        if draft["template"]:
+            owned = {tid for entry in (plan or {}).get("groups", {}).values() for tid in entry["task_ids"]}
+            for entry in draft["groups"].values():
+                for tid in entry["task_ids"]:
+                    task = session.tasks.get(tid)
+                    if task and tid not in owned and (task.history or task.state not in (TaskStatus.PENDING, TaskStatus.READY)):
+                        raise OrchestratorError("ERR_EXEC_CONFIG", f"目标规格不能接管原编排器已处理的任务 {tid}。")
+        if plan and draft["groups"]:
+            try:
+                check_delta_workspace(self.workspace_mgr, session)
+            except IntegrationError as exc:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
+        return draft
+
+    def delta_reacceptance(self, session, draft):
+        if not draft["groups"] or not self.database.exists():
             return None
         with closing(self._connect()) as db:
             plan = self._load(db, (session.project_id, session.spec_version))
-            if not plan or not draft["groups"]:
-                return None
-            active = self._confirmed_active(session, plan)
-        try:
-            check_delta_workspace(self.workspace_mgr, session)
-        except IntegrationError as exc:
-            raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
+        if not plan:
+            return None
+        active = self._confirmed_active(session, plan)
         new_execution_ids = {tid for entry in draft["groups"].values() for tid in entry["task_ids"]}
         return {tid for gid in active for tid in plan["groups"][gid]["task_ids"] if tid in new_execution_ids and
                 session.tasks[tid].last_commit == active[gid]["candidate_commit"]}
 
+    @staticmethod
+    def _module(group):
+        return group["manifest"]["groups"][0]["gdd_ref"]
+
+    def _historical_packages(self, db, key, group):
+        module = self._module(group)
+        yield from group.get("revoked_deliveries", [])
+        for (state,) in db.execute("SELECT state FROM execution_plans WHERE project_id=? AND spec_version<>?", key):
+            for past in json.loads(state)["dispatched"].values():
+                if self._module(past) != module or not group["items"].keys() & past["items"].keys():
+                    continue
+                receipt = past["delivery"]
+                if receipt and receipt["status"] == "MILESTONE_ACTIVE":
+                    yield receipt
+                yield from past.get("revoked_deliveries", [])
+
     def _carry_delta(self, db, key, session, bundle, plan, group):
         if not session.parent_version or not bundle.diff_summary:
             return
-        gid = group["group_id"]
         previous = self._load(db, (key[0], session.parent_version))
         if not previous:
             return
         group["carried_from_spec"] = session.parent_version
-        old = previous["dispatched"].get(gid)
+        old = next((past for past in previous["dispatched"].values() if self._module(past) == self._module(group)
+                    and group["items"].keys() & past["items"].keys()), None)
         if not old:
             return
-        previous_active = self._confirmed_active(session, previous).get(gid)
-        if previous_active:
-            group["previous_delivery"] = {"candidate_commit": previous_active["candidate_commit"]}
         unchanged = set(bundle.diff_summary.changes.unchanged_ids)
         remaining = set(group["items"])
         reused = set()
@@ -1086,10 +1181,11 @@ class ExecutionService:
                 self._emit(db, key, group, "task_package_delivered", group["delivery"], actor="human_director")
             elif action == "receive":
                 require(delivery and delivery["status"] in {"DELIVERED", "TECH_REJECTED"}, "需要先由人类终验并交付。")
-                for field in ("candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at", "failure"):
+                for field in ("candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at", "failure",
+                              "tree_files", "managed_outputs", "check_version"):
                     delivery.pop(field, None)
                 try:
-                    receipt = prepare_package(self.workspace_mgr, session, bundle, group)
+                    receipt = prepare_package(self.workspace_mgr, session, bundle, group, self._historical_packages(db, key, group))
                 except IntegrationError as exc:
                     self._tech_rejected(db, key, group, exc)
                 except (OSError, ValueError) as exc:

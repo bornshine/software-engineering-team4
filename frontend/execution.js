@@ -212,8 +212,8 @@ const executionBoard = (() => {
           data-task="${esc(entry.group_id)}" aria-pressed="${entry.group_id === selectedGroupId}">查看执行组</button>` : ""}
       </article>`).join("")}</div>
       ${renderRevision(plan)}
-      ${snapshot.historical_deliveries.length ? `<details class="exec-review" data-details="history"><summary>历史规格生效记录</summary>
-        ${snapshot.historical_deliveries.map((row) => `<p class="exec-note">${esc(row.spec_version)} · ${esc(row.group_id)} · <code>${esc(row.candidate_commit)}</code></p>`).join("")}</details>` : ""}
+      ${snapshot.historical_deliveries.length ? `<details class="exec-review" data-details="history"><summary>历史生效记录</summary>
+        ${snapshot.historical_deliveries.map((row) => `<p class="exec-note">${esc(row.spec_version)} · ${esc(row.group_id)} · <code>${esc(row.candidate_commit)}</code>${row.revoked_at ? " · G4 已撤销资格" : ""}</p>`).join("")}</details>` : ""}
     </section>`;
   }
 
@@ -424,7 +424,7 @@ const executionBoard = (() => {
   function renderTimeline(events) {
     const eventNames = { group_dispatched: "派发执行组", candidate_ready: "生成合流候选",
       item_authorized: "授权子项领取", candidate_invalidated: "候选作废", task_package_delivered: "终验通过并交付",
-      task_package_tech_result: "技术接收回执", project_review_result: "批准里程碑",
+      task_package_tech_result: "技术接收回执", project_review_result: "批准里程碑", release_delivery_revoked: "G4 封版退回",
       delay_warning: "分级延期警告", downstream_frozen: "下游冻结状态变化",
       god_disposition: "人工处置", dispatch_order: "判责单", orchestrator_notice: "编排处理通知" };
     const shown = events.filter((event) => event.event_type !== "part_completed").slice(0, 8);

@@ -28,7 +28,10 @@ TEXT_SUFFIXES = {".md", ".yaml", ".yml", ".json", ".txt"}
 
 def canonical_file_bytes(path: Path) -> bytes:
     """按契约将文本文件归一化为 LF、UTF-8、无 BOM。"""
-    raw = path.read_bytes()
+    return canonical_content_bytes(path, path.read_bytes())
+
+
+def canonical_content_bytes(path: Path, raw: bytes) -> bytes:
     if path.suffix.lower() in TEXT_SUFFIXES:
         if raw.startswith(b"\xef\xbb\xbf"):
             raw = raw[3:]
