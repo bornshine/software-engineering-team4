@@ -13,6 +13,7 @@ import yaml
 
 from ..handoff_loader import compute_file_sha256
 from ..schemas import ArtifactFile, ArtifactManifest
+from ..workspace_manager import is_path_allowed
 from .base import WorkerResult
 
 
@@ -37,6 +38,23 @@ def _extract_max_chars(deliverable_spec: str) -> int:
     return int(m.group(1)) if m else 120
 
 
+def mock_output_paths(kind: str, req_id: str, *, audio_events: int = 0) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Required outputs and optional outputs of the production Mock adapter."""
+    slug = req_id.lower()
+    if kind == "SYS":
+        # The scenario runner needs the implementation. The unit stub is supplemental.
+        return (f"game/src/systems/{slug}/{slug}_system.json",), (f"game/tests/systems/{slug}/{slug}_unit.json",)
+    if kind == "NAR":
+        return (f"game/data/narrative/{slug}/index.yaml",), ()
+    if kind == "ART":
+        root = f"game/assets/art/{slug}"
+        return (f"{root}/index.yaml", *(f"{root}/{slug}_{idx:02d}.svg" for idx in range(1, 3))), ()
+    if kind == "AUD":
+        root = f"game/assets/audio/{slug}"
+        return (f"{root}/index.yaml", *(f"{root}/{slug}_{idx:02d}.wav" for idx in range(1, max(1, audio_events) + 1))), ()
+    raise ValueError(f"Unsupported Mock production kind: {kind}")
+
+
 class MockWorker:
     """
     §7.4 确定性离线 MockWorker：
@@ -54,7 +72,6 @@ class MockWorker:
         task_id: str = ctx["task_id"]
         kind: str = ctx["kind"]
         attempt: int = int(ctx.get("attempt", 1))
-        writable: List[str] = list(ctx.get("writable_paths", []))
         faults: List[str] = list(ctx.get("injected_faults", []))
 
         # 支持注入单次故障，例如 fail_attempt_1 / write_violation / scenario_dispute
@@ -197,18 +214,15 @@ class MockWorker:
     def _produce_sys(self, workdir: Path, ctx: Dict[str, Any]) -> List[Path]:
         req = ctx["requirement"]
         req_id: str = req["req_id"]
-        slug = req_id.lower()
-        src_dir = workdir / "game" / "src" / "systems" / slug
-        tst_dir = workdir / "game" / "tests" / "systems" / slug
-        src_dir.mkdir(parents=True, exist_ok=True)
-        tst_dir.mkdir(parents=True, exist_ok=True)
+        (impl_rel,), (unit_rel,) = mock_output_paths("SYS", req_id)
+        impl_path = workdir / impl_rel
+        impl_path.parent.mkdir(parents=True, exist_ok=True)
 
         # 生成合法的状态机数据描述与规则实现（只包含契约登记的 ST_/EVT_/IN_ 标识符）
         states = [s["id"] for s in ctx.get("state_event_contract", {}).get("states", [])]
         events = [e["id"] for e in ctx.get("state_event_contract", {}).get("events", [])]
         inputs = [i["id"] for i in ctx.get("state_event_contract", {}).get("inputs", [])]
 
-        impl_path = src_dir / f"{slug}_system.json"
         impl_data = {
             "req_id": req_id,
             "title": req["title"],
@@ -223,7 +237,10 @@ class MockWorker:
         }
         impl_path.write_text(json.dumps(impl_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        unit_path = tst_dir / f"{slug}_unit.json"
+        if "writable_paths" in ctx and not is_path_allowed(unit_rel, ctx["writable_paths"]):
+            return [impl_path]
+        unit_path = workdir / unit_rel
+        unit_path.parent.mkdir(parents=True, exist_ok=True)
         unit_path.write_text(
             json.dumps({"req_id": req_id, "self_check": "passed"}, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -233,9 +250,9 @@ class MockWorker:
     def _produce_nar(self, workdir: Path, ctx: Dict[str, Any]) -> List[Path]:
         req = ctx["requirement"]
         req_id: str = req["req_id"]
-        slug = req_id.lower()
-        out_dir = workdir / "game" / "data" / "narrative" / slug
-        out_dir.mkdir(parents=True, exist_ok=True)
+        (index_rel,), _ = mock_output_paths("NAR", req_id)
+        idx_file = workdir / index_rel
+        idx_file.parent.mkdir(parents=True, exist_ok=True)
 
         limit = _extract_max_chars(req.get("deliverable_spec", ""))
         items: List[Dict[str, Any]] = []
@@ -272,16 +289,16 @@ class MockWorker:
             )
             seq += 1
 
-        idx_file = out_dir / "index.yaml"
         idx_file.write_text(yaml.safe_dump({"items": items}, allow_unicode=True, sort_keys=False), encoding="utf-8")
         return [idx_file]
 
     def _produce_art(self, workdir: Path, ctx: Dict[str, Any]) -> List[Path]:
         req = ctx["requirement"]
         req_id: str = req["req_id"]
-        slug = req_id.lower()
-        out_dir = workdir / "game" / "assets" / "art" / slug
-        out_dir.mkdir(parents=True, exist_ok=True)
+        required, _ = mock_output_paths("ART", req_id)
+        index_rel, *asset_paths = required
+        idx_file = workdir / index_rel
+        idx_file.parent.mkdir(parents=True, exist_ok=True)
 
         palette_dict = ctx.get("discipline_global_constraints", {}).get("color_palette", {})
         colors = list(palette_dict.values()) or ["#F3EDE0", "#1F2428", "#B83227", "#2E6F7E"]
@@ -293,9 +310,8 @@ class MockWorker:
         items: List[Dict[str, Any]] = []
         created: List[Path] = []
         base_frame_id = f"{req.get('reuse_group') or req_id}-BASE"
-        for idx in range(1, 3):
-            svg_name = f"{slug}_{idx:02d}.svg"
-            svg_path = out_dir / svg_name
+        for idx, asset_rel in enumerate(asset_paths, start=1):
+            svg_path = workdir / asset_rel
             opacity = round(0.35 + idx * 0.25, 2)
             svg_text = (
                 f'<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">\n'
@@ -309,7 +325,7 @@ class MockWorker:
             entry: Dict[str, Any] = {
                 "asset_id": f"{req_id}-A{idx:02d}",
                 "req_id": req_id,
-                "file": f"game/assets/art/{slug}/{svg_name}",
+                "file": asset_rel,
                 "kind": "vector",
                 "size_px": [256, 256],
             }
@@ -320,7 +336,6 @@ class MockWorker:
                 entry["binds"] = {"state_id": req["linked_state_ids"][0], "value": idx}
             items.append(entry)
 
-        idx_file = out_dir / "index.yaml"
         idx_file.write_text(yaml.safe_dump({"items": items}, allow_unicode=True, sort_keys=False), encoding="utf-8")
         created.append(idx_file)
         return created
@@ -328,9 +343,11 @@ class MockWorker:
     def _produce_aud(self, workdir: Path, ctx: Dict[str, Any]) -> List[Path]:
         req = ctx["requirement"]
         req_id: str = req["req_id"]
-        slug = req_id.lower()
-        out_dir = workdir / "game" / "assets" / "audio" / slug
-        out_dir.mkdir(parents=True, exist_ok=True)
+        triggers = req.get("trigger_event_ids", []) or [None]
+        required, _ = mock_output_paths("AUD", req_id, audio_events=len(triggers))
+        index_rel, *audio_paths = required
+        idx_file = workdir / index_rel
+        idx_file.parent.mkdir(parents=True, exist_ok=True)
 
         spec_text = req.get("deliverable_spec", "")
         m = re.search(r"(\d+(?:\.\d+)?)\s*s", spec_text)
@@ -338,16 +355,14 @@ class MockWorker:
 
         created: List[Path] = []
         items: List[Dict[str, Any]] = []
-        triggers = req.get("trigger_event_ids", []) or [None]
-        for idx, ev in enumerate(triggers, start=1):
-            wav_name = f"{slug}_{idx:02d}.wav"
-            wav_path = out_dir / wav_name
+        for idx, (audio_rel, ev) in enumerate(zip(audio_paths, triggers, strict=True), start=1):
+            wav_path = workdir / audio_rel
             wav_path.write_bytes(_build_silent_wav_bytes(duration_sec=target_dur))
             created.append(wav_path)
             entry: Dict[str, Any] = {
                 "asset_id": f"{req_id}-S{idx:02d}",
                 "req_id": req_id,
-                "file": f"game/assets/audio/{slug}/{wav_name}",
+                "file": audio_rel,
                 "kind": "sfx",
                 "duration_sec": target_dur,
             }
@@ -355,7 +370,6 @@ class MockWorker:
                 entry["binds"] = {"event_trigger": {"event_id": ev}}
             items.append(entry)
 
-        idx_file = out_dir / "index.yaml"
         idx_file.write_text(yaml.safe_dump({"items": items}, allow_unicode=True, sort_keys=False), encoding="utf-8")
         created.append(idx_file)
         return created

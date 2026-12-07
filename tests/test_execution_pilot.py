@@ -5,9 +5,12 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import yaml
@@ -19,6 +22,7 @@ from orchestrator.execution_integration import _git as integration_git, publish_
 from orchestrator.execution_plan import build_execution_plan
 from orchestrator.handoff_loader import compute_file_sha256, load_handoff_bundle
 from orchestrator.schemas import DecisionKind, OrchestratorError, ProjectState, TaskStatus
+from orchestrator.server import OrchestratorHTTPServer
 from orchestrator.workspace_manager import is_path_allowed
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,6 +45,29 @@ class ExecutionPilotTest(unittest.TestCase):
 
     def new_engine(self):
         return OrchestratorEngine(self.config, base_dir=ROOT, force_mock=True)
+
+    @contextmanager
+    def http_client(self):
+        with OrchestratorHTTPServer(("127.0.0.1", 0), self.engine, ROOT / "frontend") as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def request(path, body=None):
+                url = f"http://127.0.0.1:{server.server_port}/api/projects/{PROJECT}{path}"
+                data = json.dumps(body).encode("utf-8") if body is not None else None
+                headers = {"Content-Type": "application/json"} if data is not None else {}
+                try:
+                    response = urlopen(Request(url, data=data, headers=headers), timeout=15)
+                except HTTPError as exc:
+                    response = exc
+                with response:
+                    return response.code, json.load(response)
+
+            try:
+                yield request
+            finally:
+                server.shutdown()
+                thread.join()
 
     def body(self, **values):
         group = self.group()
@@ -170,6 +197,100 @@ class ExecutionPilotTest(unittest.TestCase):
                 ]},
             ],
         }
+
+    def use_scoped_template(self, scope):
+        policy = self.template_policy()
+        policy["groups"][0]["items"][0]["write_scope"] = scope
+        path = Path(self.config["state_root"]).parent / "scoped-execution.yaml"
+        path.write_text(json.dumps(policy), encoding="utf-8")
+        self.config["execution_templates"] = [str(path)]
+        self.engine = self.new_engine()
+
+    def test_review_p2_narrow_scope_omits_optional_mock_test_and_can_activate(self):
+        self.use_scoped_template(["game/src/systems/sys-001/"])
+        self.engine.load_project(FIXTURE)
+        self.start()
+        self.produce(SYS)
+        artifact = self.item(SYS)["artifact"]
+        implementation = "game/src/systems/sys-001/sys-001_system.json"
+        self.assertEqual([entry["path"] for entry in artifact["files"]], [implementation])
+        self.assertEqual(self.item(SYS)["state"], "APPROVED")
+        self.command("candidate", **self.group_values())
+        self.command("deliver", **self.group_values())
+        self.receive_and_activate()
+        root = self.engine.workspace_mgr.main_workspace(PROJECT)
+        self.assertTrue((root / implementation).is_file())
+        self.assertFalse((root / "game/tests/systems/sys-001/sys-001_unit.json").exists())
+
+    def test_review_p2_scope_preflight_reports_required_mock_output_before_claim(self):
+        self.use_scoped_template(["game/tests/systems/sys-001/"])
+        before = self.engine.store.load_session(PROJECT)
+        head = self.git_head()
+        with self.assertRaisesRegex(OrchestratorError, "sys-001_system.json") as rejected:
+            self.engine.load_project(FIXTURE)
+        self.assertEqual(rejected.exception.code, "ERR_EXEC_CONFIG")
+        self.assertEqual(rejected.exception.details, {
+            "task_id": SYS, "missing_paths": ["game/src/systems/sys-001/sys-001_system.json"],
+        })
+        session = self.engine.store.load_session(PROJECT)
+        self.assertEqual(session, before)
+        self.assertEqual(self.git_head(), head)
+        self.assertEqual(self.engine.execution.read_events(session, 0), [])
+        with closing(sqlite3.connect(self.engine.execution.database)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM execution_plans").fetchone(), (0,))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM execution_commands").fetchone(), (0,))
+
+    def test_review_p2_legacy_ownership_agrees_between_snapshot_and_dispatch_api(self):
+        # Use the original orchestrator entry points to persist a real, already-produced task.
+        self.engine.apply_gate_decision(PROJECT, "G1", "confirm")
+        self.engine.run_wave(PROJECT, max_tasks=1)
+        self.assertEqual(self.engine.run_wave(PROJECT, max_tasks=1), [SYS])
+        self.assertFalse(self.engine.execution.database.exists())
+        prior = self.engine.get_session(PROJECT).tasks[SYS]
+        head = self.git_head()
+        self.engine = self.new_engine()
+        before = self.engine.store.load_session(PROJECT)
+        with self.http_client() as request:
+            status, data = request("/session")
+            self.assertEqual(status, 200)
+            self.assertEqual(data["session"]["last_event_seq"], before.last_event_seq)
+            self.assertFalse(self.engine.execution.database.exists())
+            self.assertEqual(self.engine.store.load_session(PROJECT), before)
+            status, snapshot = request("/execution")
+            self.assertEqual(status, 200)
+            self.assertFalse(snapshot["can_dispatch"])
+            self.assertTrue(all(not group["can_dispatch"] for group in snapshot["plan"]["groups"]))
+            blocked = snapshot["plan"]["ownership_blocker"]
+            self.assertEqual(blocked["task_ids"], [SYS])
+            for target in (FIRST, SECOND, None):
+                status, error = request("/execution/dispatch", {"spec_version": SPEC, "command_id": str(uuid4()),
+                                                               "group_id": target})
+                self.assertEqual(status, 409)
+                self.assertEqual(error["message"], blocked["message"])
+                self.assertEqual(error["details"]["task_ids"], [SYS])
+            self.assertEqual(request("/execution")[1]["last_event_seq"], snapshot["last_event_seq"])
+        self.assertEqual(self.engine.get_session(PROJECT).tasks[SYS], prior)
+        self.assertEqual(self.git_head(), head)
+        self.assertTrue(self.engine.run_wave(PROJECT, max_tasks=1))
+
+    def test_review_p2_existing_plan_checks_ownership_per_undispatched_group(self):
+        started = self.start()
+        other = next(group for group in started["plan"]["groups"] if group["group_id"] == SECOND)
+        self.assertTrue(other["can_dispatch"])
+        session = self.engine.store.load_session(PROJECT)
+        session.tasks["SYS-002"].state = TaskStatus.SUCCEEDED
+        self.engine.store.save_session(session)
+        snapshot = self.engine.get_execution(PROJECT)
+        self.assertIsNone(snapshot["plan"]["ownership_blocker"])
+        self.assertIn(FIRST, snapshot["groups"])
+        blocked = next(group for group in snapshot["plan"]["groups"] if group["group_id"] == SECOND)
+        self.assertEqual(blocked["status"], "OWNERSHIP_BLOCKED")
+        self.assertFalse(blocked["can_dispatch"])
+        for target in (SECOND, None):
+            with self.assertRaises(OrchestratorError) as rejected:
+                self.command("dispatch", group_id=target)
+            self.assertEqual(rejected.exception.message, blocked["ownership_blocker"]["message"])
+        self.assertEqual(self.engine.get_execution(PROJECT)["last_event_seq"], snapshot["last_event_seq"])
 
     def test_template_config_drives_pure_group_and_optional_content_acceptance(self):
         template_path = Path(self.config["state_root"]).parent / "policy.yaml"
@@ -833,8 +954,28 @@ class ExecutionPilotTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.engine.apply_execution_command(PROJECT, "activate", body)
         self.assertEqual(self.git_head(), commit)
+        before_projection = self.engine.store.load_session(PROJECT)
+        self.assertNotEqual(before_projection.tasks[SYS].state, TaskStatus.SUCCEEDED)
         self.engine = self.new_engine()
+        with self.http_client() as request:
+            for _ in range(2):
+                status, data = request("/session")
+                self.assertEqual(status, 200)
+                self.assertEqual(data["session"]["tasks"][SYS]["state"], TaskStatus.SUCCEEDED.value)
+                self.assertEqual(data["session"]["tasks"][SYS]["last_commit"], commit)
+                self.assertEqual(sum(entry["commit_hash"] == commit for entry in data["session"]["git_commits"]), 1)
+            status, graph = request("/graph")
+            self.assertEqual(status, 200)
+            self.assertEqual(next(task for task in graph["tasks"] if task["task_id"] == SYS)["state"], TaskStatus.SUCCEEDED.value)
         self.assertEqual(self.group()["delivery"]["status"], "MILESTONE_ACTIVE")
+        # Also exercise SQLite already active but the session projection lost before its save.
+        self.engine.store.save_session(before_projection)
+        self.engine = self.new_engine()
+        recovered = self.engine.get_session(PROJECT)
+        self.assertEqual(recovered.tasks[SYS].last_commit, commit)
+        self.assertEqual(recovered.tasks[SYS].state, TaskStatus.SUCCEEDED)
+        self.assertEqual(self.engine.get_session(PROJECT), recovered)
+        self.assertEqual(sum(entry.commit_hash == commit for entry in recovered.git_commits), 1)
         self.assertTrue(self.engine.apply_execution_command(PROJECT, "activate", body)["replayed"])
         events = self.engine.execution.read_events(self.engine.get_session(PROJECT), 0)
         self.assertEqual(sum(event["event_type"] == "project_review_result" for event in events), 1)

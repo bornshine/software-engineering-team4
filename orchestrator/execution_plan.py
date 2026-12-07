@@ -8,6 +8,7 @@ from .dag_builder import validate_dag_acyclic
 from .execution_config import DISCIPLINES
 from .handoff_loader import stable_json_sha256
 from .schemas import OrchestratorError, TaskKind, TaskStatus
+from .workers.mock_worker import mock_output_paths
 from .workspace_manager import is_path_allowed
 
 
@@ -61,6 +62,7 @@ def _legacy_groups(tasks, bundle):
 def _configured_groups(tasks, bundle, template):
     groups = {}
     used_modules = set()
+    audio_events = {item.req_id: len(item.trigger_event_ids) for item in bundle.audio_requirements.stage_deliverables}
     for group in template.groups:
         entries = {item.task_id: item for item in group.items}
         sources = [tasks.get(tid) for tid in entries]
@@ -92,6 +94,12 @@ def _configured_groups(tasks, bundle, template):
                 for path in item.write_scope
             ):
                 raise OrchestratorError("ERR_EXEC_CONFIG", f"{item.task_id} 的写域超出编排授权。")
+            scope = item.write_scope if item.write_scope is not None else source.writable_paths
+            required, _ = mock_output_paths(source.kind.value, source.req_id, audio_events=audio_events.get(source.req_id, 0))
+            missing = [path for path in required if not is_path_allowed(path, scope)]
+            if missing:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"{item.task_id} 的写域缺少 Mock 必需产出路径：" + "、".join(missing),
+                                        {"task_id": item.task_id, "missing_paths": missing})
             tasks[source.task_id] = source.model_copy(update={
                 "depends_on": sorted(set(source.depends_on) | set(item.depends_on))
             })

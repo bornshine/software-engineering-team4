@@ -313,23 +313,26 @@ class ExecutionService:
         active = self._confirmed_active(session, plan) if plan else {}
         frozen = list(active_freezes(graph))
         mutable = session.project_state in MUTABLE_PROJECT_STATES and not plan_error
+        ownership = self._ownership_blocker(session, graph["groups"].values()) if plan is None and not plan_error else None
         entries = []
         for gid, entry in graph["groups"].items():
             missing = group_blockers(session, entry, active) if not plan_error else []
             frozen_by = [block["block_id"] for block in frozen if gid in block["affected_groups"]]
             waiting_capacity = capacity_reasons(capacity, group_disciplines(entry)) if gid not in dispatched else []
+            entry_ownership = None if gid in dispatched or plan_error else ownership or self._ownership_blocker(session, [entry])
             entries.append({
                 **entry,
                 "blockers": missing,
                 "freeze_reasons": frozen_by,
                 "capacity_wait": waiting_capacity,
+                "ownership_blocker": entry_ownership,
                 "freeze_causes": [block for block in frozen if block["block_id"] in frozen_by],
                 "status": "FROZEN" if frozen_by else
                 ("ABANDONED" if dispatched[gid].get("abandoned") else "BLOCKED" if missing else
                  (dispatched[gid]["delivery"] or {}).get("status", "DISPATCHED")) if gid in dispatched
-                else "BLOCKED" if missing else "READY",
+                else "OWNERSHIP_BLOCKED" if entry_ownership else "BLOCKED" if missing else "READY",
                 "can_dispatch": (not missing and not waiting_capacity and not frozen_by and gid not in dispatched
-                                 and not plan_error and dispatch_blocker(session) is None),
+                                 and not entry_ownership and not plan_error and dispatch_blocker(session) is None),
             })
         to_show = list(dispatched.values())
         for group in to_show:
@@ -388,6 +391,7 @@ class ExecutionService:
             "group": to_show[0] if to_show else None,
             "groups": {group["group_id"]: group for group in to_show},
             "plan": {"groups": entries, "revision_seq": graph["revision_seq"], "demo": graph.get("demo", False),
+                     "ownership_blocker": ownership,
                      "template": graph.get("template") or (draft or {}).get("template"),
                      "graph_sha256": graph.get("graph_sha256"), "error": plan_error,
                      "overlays": graph.get("overlays", {}), "last_revision": graph.get("last_revision"),
@@ -396,20 +400,22 @@ class ExecutionService:
             if legacy else None,
         }
 
-    def reconcile(self, session, bundle=None):
+    def reconcile(self, session, bundle=None, *, recovery_only=False):
         """Complete durable human promotion intents, then expose ownership and receipts."""
-        if not self.database.exists() and session.project_id not in self.template_projects:
+        if not self.database.exists() and (recovery_only or session.project_id not in self.template_projects):
             return set(), []
         key = (session.project_id, session.spec_version)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             plan = self._load(db, key)
             if not plan:
+                if recovery_only:
+                    return set(), []
                 previous = self._load(db, (key[0], session.parent_version)) if bundle else None
                 if not previous and session.project_id not in self.template_projects:
                     return set(), []
                 draft = self._draft(session, bundle)
-                if not draft["groups"] or any(not self._tasks_unowned(session, entry) for entry in draft["groups"].values()):
+                if not draft["groups"] or self._ownership_blocker(session, draft["groups"].values()):
                     return set(), []
                 plan = {**draft, "dispatched": {}}
                 if previous:
@@ -423,7 +429,7 @@ class ExecutionService:
                 self._save(db, key, plan)
             now = time.time()
             for group in plan["dispatched"].values():
-                for item in group["items"].values():
+                for item in group["items"].values() if not recovery_only else ():
                     block = item.get("blocking")
                     if block and not block.get("resolved_at") and not block.get("frozen_at") and now >= block["freeze_due_at"]:
                         block["frozen_at"] = utc_now_iso()
@@ -446,7 +452,7 @@ class ExecutionService:
                     group["state_revision"] += 1
                 delivery.pop("promotion_pending")
                 self._save(db, key, plan)
-            if self._report_capacity(db, key, plan, self._capacity(db, session, plan)):
+            if not recovery_only and self._report_capacity(db, key, plan, self._capacity(db, session, plan)):
                 self._save(db, key, plan)
             active = self._confirmed_active(session, plan)
             return (
@@ -514,8 +520,7 @@ class ExecutionService:
                 require(dispatch_blocker(session) is None, "请先通过 G1、完成 TECH-001 并恢复编排。")
                 if plan is None:
                     require(bool(draft["groups"]), "没有授权的可执行组。")
-                    for entry in draft["groups"].values():
-                        self._require_unowned_tasks(session, entry)
+                    self._require_unowned_tasks(session, draft["groups"].values())
                     plan = {**draft, "dispatched": {}}
                 require(plan["revision_seq"] == body.get("plan_revision", plan["revision_seq"]), "执行计划版本已变化。")
                 active = self._confirmed_active(session, plan)
@@ -525,16 +530,19 @@ class ExecutionService:
                     eligible = [entry for entry in plan["groups"].values() if entry["group_id"] not in plan["dispatched"]
                                 and entry["group_id"] not in freezes and not group_blockers(session, entry, active)]
                     if eligible:
-                        gid = next((entry["group_id"] for entry in eligible
-                                    if not capacity_reasons(before_capacity, group_disciplines(entry))), eligible[0]["group_id"])
+                        unowned = [entry for entry in eligible if not self._ownership_blocker(session, [entry])]
+                        if not unowned:
+                            self._require_unowned_tasks(session, eligible)
+                        gid = next((entry["group_id"] for entry in unowned
+                                    if not capacity_reasons(before_capacity, group_disciplines(entry))), unowned[0]["group_id"])
                 entry = plan["groups"].get(gid) if isinstance(gid, str) else None
                 require(entry is not None and gid not in plan["dispatched"], "执行组不存在、尚未就绪或已派发。")
+                self._require_unowned_tasks(session, [entry])
                 waiting = capacity_reasons(before_capacity, group_disciplines(entry))
                 require(not waiting, "容量背压：" + "、".join(waiting))
                 missing = group_blockers(session, entry, active)
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
                 require(gid not in freezes, "执行组处于冻结状态。")
-                self._require_unowned_tasks(session, entry)
                 group = self._dispatch(session, bundle, plan, entry, active)
                 self._carry_delta(db, key, session, bundle, plan, group)
                 plan["dispatched"][gid] = group
@@ -674,9 +682,12 @@ class ExecutionService:
             summary["dirty_ids"] = sorted(set(summary["dirty_ids"]) | (group["items"].keys() - reused))
 
     @staticmethod
-    def _tasks_unowned(session, entry):
-        return all(session.tasks[tid].state in (TaskStatus.PENDING, TaskStatus.READY) and not session.tasks[tid].history
-                   for tid in entry["task_ids"])
+    def _ownership_blocker(session, entries):
+        conflicts = sorted({tid for entry in entries for tid in entry["task_ids"]
+                            if session.tasks[tid].state not in (TaskStatus.PENDING, TaskStatus.READY) or session.tasks[tid].history})
+        if conflicts:
+            return {"task_ids": conflicts, "message": f"源任务 {'、'.join(conflicts)} 已由原编排器处理，保留其工程产物和状态。"}
+        return None
 
     @staticmethod
     def _pin_upstream(group, active):
@@ -767,11 +778,10 @@ class ExecutionService:
         self._report_capacity(db, key, plan, self._capacity(db, session, plan))
         return plan
 
-    @staticmethod
-    def _require_unowned_tasks(session, entry):
-        for tid in entry["task_ids"]:
-            require(session.tasks[tid].state in (TaskStatus.PENDING, TaskStatus.READY) and not session.tasks[tid].history,
-                    f"源任务 {tid} 已由原编排器处理，保留其工程产物和状态。")
+    def _require_unowned_tasks(self, session, entries):
+        blocker = self._ownership_blocker(session, entries)
+        if blocker:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", blocker["message"], {"task_ids": blocker["task_ids"]})
 
     @staticmethod
     def _dispatch(session, bundle, plan, entry, active):
