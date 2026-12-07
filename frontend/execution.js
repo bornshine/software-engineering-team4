@@ -5,7 +5,7 @@ const executionBoard = (() => {
     QUEUED: "待领取", EXECUTING: "已领取", SUBMITTED: "已提交", SCREENING: "检查中",
     SCREEN_REJECTED: "检查阻塞", PENDING_GOD: "待人工审批", APPROVED: "已通过", REJECTED_BY_GOD: "人工打回",
     BLOCKED: "前置阻塞", FROZEN: "已冻结", WAITING_DISPOSITION: "等待处置", ABANDONED: "已放弃",
-    READY: "可派发", DISPATCHED: "已派发",
+    READY: "可派发", DISPATCHED: "已派发", OWNERSHIP_BLOCKED: "原编排已接管",
     DELIVERED: "已交付", TECH_ACCEPTED: "技术接收", TECH_REJECTED: "技术拒收", MILESTONE_ACTIVE: "里程碑生效",
     system: "程序", narrative: "叙事", art: "美术", audio: "音频",
   };
@@ -196,6 +196,7 @@ const executionBoard = (() => {
         ${intro && !plan.error ? `<button class="btn btn-sm" type="button" data-exec-action="${intro[1]}">${intro[2]}</button>` : ""}
       </div>
       ${plan.error ? `<p class="exec-error" role="alert">${esc(plan.error)}</p>` : ""}
+      ${plan.ownership_blocker ? `<p class="exec-note">${esc(plan.ownership_blocker.message)} 当前计划不能接管。</p>` : ""}
       ${legacy ? `<p class="exec-note">首版历史 · ${esc(legacy.group_id)} · ${esc(labels[legacy.delivery_status] || "处理中")} · 仅本地包</p>` : ""}
       ${plan.template ? `<p class="exec-note">模板 ${esc(plan.template.schema_version)} · <code title="${esc(plan.template.sha256)}">${esc(plan.template.sha256.slice(0, 12))}</code></p>` : ""}
       ${!plan.groups.length ? `<p class="exec-note">${esc(intro?.[0] || "当前项目没有执行模板授权的任务组。")}</p>` : ""}
@@ -206,6 +207,7 @@ const executionBoard = (() => {
         ${entry.depends_on.length ? `<p>上游 ${esc(entry.depends_on.join("、"))}</p>` : ""}
         ${entry.blockers.length ? `<p class="exec-unrun">等待 ${esc(entry.blockers.join("、"))} 生效</p>` : ""}
         ${entry.capacity_wait?.length ? `<p class="exec-unrun">${esc(entry.capacity_wait.join("、"))}</p>` : ""}
+        ${!plan.ownership_blocker && entry.ownership_blocker ? `<p class="exec-note">${esc(entry.ownership_blocker.message)}</p>` : ""}
         ${entry.freeze_causes?.map((cause) => `<p class="exec-unrun">冻结原因 · ${esc(cause.task_id)} 第 ${cause.round} 轮</p>`).join("") || ""}
         ${entry.can_dispatch ? btn("dispatch", entry.group_id) : ""}
         ${snapshot.groups[entry.group_id] ? `<button class="btn btn-sm" type="button" data-exec-action="select"

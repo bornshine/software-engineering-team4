@@ -171,39 +171,43 @@ class OrchestratorEngine:
         return self.worker_registry.test_connection(payload)
 
     def list_projects(self) -> List[Dict[str, Any]]:
-        out: List[Dict[str, Any]] = []
-        for pid in self.store.list_project_ids():
-            sess = self.store.load_session(pid)
-            if sess:
-                out.append(
-                    {
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for pid in self.store.list_project_ids():
+                sess = self.store.load_session(pid)
+                if sess is not None:
+                    self._sync_execution(sess, recovery_only=True)
+                    out.append({
                         "project_id": sess.project_id,
                         "spec_version": sess.spec_version,
                         "project_state": sess.project_state.value,
                         "scope_tier": sess.scope_tier,
                         "progress_cp": sess.cpm.progress_cp,
                         "progress_all": sess.cpm.progress_all,
-                    }
-                )
-        return out
+                    })
+            return out
+
+    def _load_session(self, project_id: str) -> SessionState:
+        sess = self.store.load_session(project_id)
+        if sess is None:
+            raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"项目 {project_id} 尚未加载。")
+        return sess
 
     def get_session(self, project_id: str) -> SessionState:
         with self._lock:
-            sess = self.store.load_session(project_id)
-            if sess is None:
-                raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"项目 {project_id} 尚未加载。")
-            self._recover_release_rework(sess)
+            sess = self._load_session(project_id)
+            self._sync_execution(sess, recovery_only=True)
             return sess
 
     def get_execution(self, project_id: str) -> Dict[str, Any]:
         with self._lock:
-            session = self.get_session(project_id)
+            session = self._load_session(project_id)
             self._sync_execution(session)
             return self.execution.snapshot(session, self._get_bundle(session))
 
     def apply_execution_command(self, project_id: str, action: str, body: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
-            session = self.get_session(project_id)
+            session = self._load_session(project_id)
             self._sync_execution(session)
             bundle = self._get_bundle(session)
             result = self.execution.command(session, bundle, action, body)
@@ -212,10 +216,11 @@ class OrchestratorEngine:
                 return {**self.execution.snapshot(session, bundle), "replayed": result["replayed"]}
             return result
 
-    def _sync_execution(self, session: SessionState) -> Set[str]:
+    def _sync_execution(self, session: SessionState, *, recovery_only: bool = False) -> Set[str]:
         self._recover_release_rework(session)
         configured = session.project_id in self.execution.template_projects
-        owned, groups = self.execution.reconcile(session, self._get_bundle(session) if configured or session.parent_version else None)
+        bundle = self._get_bundle(session) if not recovery_only and (configured or session.parent_version) else None
+        owned, groups = self.execution.reconcile(session, bundle, recovery_only=recovery_only)
         changed = False
         for group in groups:
             receipt = group["delivery"]
@@ -919,7 +924,7 @@ class OrchestratorEngine:
     def run_wave(self, project_id: str, *, max_tasks: Optional[int] = None) -> List[str]:
         """§7.2 调度循环的一轮完整执行：解锁 -> 派单 -> 并发 Worker -> 确定性顺序验收与合并提交。"""
         with self._lock:
-            session = self.get_session(project_id)
+            session = self._load_session(project_id)
             execution_owned = self._sync_execution(session)
             if session.project_state != ProjectState.RUNNING:
                 return []
