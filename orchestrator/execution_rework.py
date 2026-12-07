@@ -37,7 +37,7 @@ def impacted(plan, session, group, item):
     item_ids = downstream(item["task_id"], item_children)
     task_children = defaultdict(list)
     for tid, task in session.tasks.items():
-        for parent in task.depends_on:
+        for parent in plan.get("task_edges", {}).get(tid, task.depends_on):
             task_children[parent].append(tid)
     for gid, entry in plan["groups"].items():
         if gid == group["group_id"]:

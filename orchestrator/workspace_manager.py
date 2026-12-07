@@ -252,9 +252,9 @@ class WorkspaceManager:
             json.dumps({"modules": modules}, ensure_ascii=False, indent=2) + "\n",
         )
 
-    def write_contracts_to_main(self, session: SessionState) -> None:
+    def write_contracts_to_main(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
         """把编排器确定的 tech_profile / state_events / asset_schemas 落盘至主工作区 contracts/。"""
-        main_ws = self.main_workspace(session.project_id)
+        main_ws = workspace or self.main_workspace(session.project_id)
         cdir = main_ws / "contracts"
         cdir.mkdir(parents=True, exist_ok=True)
         atomic_write_text(

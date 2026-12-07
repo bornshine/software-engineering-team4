@@ -29,8 +29,14 @@ def _validate_wait_graph(waits):
         visit(node)
 
 
-def build_execution_plan(session, bundle, *, demo=False):
-    tasks = session.tasks
+def build_execution_plan(session, bundle, *, demo=False, overlays=None):
+    overlays = overlays or {"task": [], "group": []}
+    tasks = dict(session.tasks)
+    for upstream, follower in overlays["task"]:
+        if upstream not in tasks or follower not in tasks:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "运行期任务依赖引用了未知任务。")
+        task = tasks[follower]
+        tasks[follower] = task.model_copy(update={"depends_on": sorted(set(task.depends_on) | {upstream})})
     validate_dag_acyclic(list(tasks.values()))
     modules = defaultdict(list)
     for task in sorted(tasks.values(), key=lambda item: item.task_id):
@@ -71,6 +77,11 @@ def build_execution_plan(session, bundle, *, demo=False):
             raise OrchestratorError("ERR_EXEC_CONFLICT", "内置演示需要 GDD-M01 和 GDD-M02 两个执行组。")
         groups[downstream]["depends_on"] = sorted(set(groups[downstream]["depends_on"]) | {upstream})
 
+    for upstream, follower in overlays["group"]:
+        if upstream not in groups or follower not in groups:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "运行期组依赖引用了未知组。")
+        groups[follower]["depends_on"] = sorted(set(groups[follower]["depends_on"]) | {upstream})
+
     # A consumer depends on the approval gate, which in turn waits for its packages.
     # Include legacy tasks so a projected cycle that passes through INTEG is found too.
     waits = {}
@@ -86,7 +97,8 @@ def build_execution_plan(session, bundle, *, demo=False):
         "task_edges": {tid: sorted(task.depends_on) for tid, task in tasks.items()},
         "demo": demo_enabled,
     })
-    return {"revision_seq": 1, "graph_sha256": graph_hash, "groups": groups, "demo": demo_enabled}
+    return {"revision_seq": 1, "graph_sha256": graph_hash, "groups": groups, "demo": demo_enabled,
+            "task_edges": {tid: sorted(task.depends_on) for tid, task in tasks.items()}, "overlays": overlays}
 
 
 def group_blockers(session, entry, active):

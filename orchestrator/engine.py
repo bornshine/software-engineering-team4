@@ -87,7 +87,8 @@ class OrchestratorEngine:
         self.store = StateStore(state_root, self.guard)
         self.workspace_mgr = WorkspaceManager(ws_root, self.store)
         self.execution = ExecutionService(state_root, self.workspace_mgr, demo=self.config.get("execution_demo", False),
-                                          freeze_hours=self.config.get("execution_freeze_hours", 72))
+                                          freeze_hours=self.config.get("execution_freeze_hours", 72),
+                                          capacity=self.config.get("execution_capacity"))
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
             self.config,
@@ -207,7 +208,7 @@ class OrchestratorEngine:
             return result
 
     def _sync_execution(self, session: SessionState) -> Set[str]:
-        owned, groups = self.execution.reconcile(session)
+        owned, groups = self.execution.reconcile(session, self._get_bundle(session) if session.parent_version else None)
         changed = False
         for group in groups:
             receipt = group["delivery"]
@@ -404,6 +405,7 @@ class OrchestratorEngine:
         new_bundle: HandoffBundle,
         warnings: List[str],
     ) -> SessionState:
+        reaccept = self.execution.validate_delta(session, new_bundle, build_task_graph(new_bundle))
         self.stop_auto_run(session.project_id)
         self.store.archive_handoff_copy(
             session.project_id, new_bundle.manifest.spec_version, Path(new_bundle.source_dir)
@@ -416,6 +418,7 @@ class OrchestratorEngine:
             store=self.store,
             workspace_mgr=self.workspace_mgr,
             aux_warnings=warnings,
+            execution_reaccept=reaccept,
         )
         self._bundles[session.project_id] = new_bundle
         return session

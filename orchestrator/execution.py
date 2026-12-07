@@ -12,8 +12,10 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from .context_packer import pack_task_context
-from .execution_integration import IntegrationError, prepare_package, publish_package
+from .execution_capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
+from .execution_integration import IntegrationError, check_delta_workspace, prepare_package, publish_package
 from .execution_plan import build_execution_plan, group_blockers
+from .execution_revision import artifact_input, edit_overlay, fingerprint_items, source_input
 from .execution_rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downstream, evidence_catalog, impacted
 from .handoff_loader import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from .schemas import OrchestratorError, ProjectState, TaskKind, TaskStatus
@@ -73,11 +75,19 @@ def blockers(group):
 
 
 class ExecutionService:
-    def __init__(self, state_root: Path, workspace_mgr, *, demo=False, freeze_hours=72):
+    def __init__(self, state_root: Path, workspace_mgr, *, demo=False, freeze_hours=72, capacity=None):
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
         self.demo = demo
         self.freeze_seconds = freeze_hours * 3600
+        self.capacity_limits = {**DEFAULT_LIMITS, **(capacity or {})}
+        for name, limit in self.capacity_limits.items():
+            if name not in {*DEFAULT_LIMITS, "narrative", "pending_review"}:
+                raise ValueError(f"Unsupported execution_capacity option: {name}")
+            if limit is None and name == "pending_review":
+                continue
+            if type(limit) is not int or limit < 1:
+                raise ValueError(f"execution_capacity.{name} must be a positive integer")
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout=10)
@@ -125,8 +135,28 @@ class ExecutionService:
             (*key, json.dumps(plan, ensure_ascii=False)),
         )
 
-    def _draft(self, session, bundle):
-        return build_execution_plan(session, bundle, demo=self.demo)
+    def _draft(self, session, bundle, plan=None):
+        return build_execution_plan(session, bundle, demo=self.demo, overlays=(plan or {}).get("overlays"))
+
+    def _capacity(self, db, session, current):
+        plans = [current] if current else []
+        for pid, spec, state in db.execute(
+            "SELECT project_id, spec_version, state FROM execution_plans WHERE project_id<>?", (session.project_id,)
+        ):
+            other = self.workspace_mgr.store.load_session(pid)
+            if other and other.spec_version == spec:
+                plans.append(json.loads(state))
+        result = capacity_snapshot(plans, session, self.workspace_mgr.store.guard, self.capacity_limits, time.time())
+        result["mock_submissions"] = (current or {}).get("mock_submissions", 0)
+        return result
+
+    def _report_capacity(self, db, key, plan, capacity, group=None):
+        signature = stable_json_sha256([capacity_signature(capacity), capacity["mock_submissions"]])
+        if plan.get("reported_capacity_sha256") == signature:
+            return False
+        plan["reported_capacity_sha256"] = signature
+        self._emit(db, key, group, "exec_status", capacity)
+        return True
 
     @staticmethod
     def _active(plan):
@@ -178,12 +208,13 @@ class ExecutionService:
 
     def _snapshot(self, db, key, session, bundle):
         plan = self._load(db, key)
+        capacity = self._capacity(db, session, plan)
         cursor = db.execute(
             "SELECT COALESCE(MAX(seq), 0) FROM execution_events WHERE project_id=? AND spec_version=?", key
         ).fetchone()[0]
         draft, plan_error = None, None
         try:
-            draft = self._draft(session, bundle)
+            draft = self._draft(session, bundle, plan)
         except OrchestratorError as exc:
             plan_error = exc.message
         if plan and draft and draft["graph_sha256"] != plan["graph_sha256"]:
@@ -197,16 +228,19 @@ class ExecutionService:
         for gid, entry in graph["groups"].items():
             missing = group_blockers(session, entry, active) if not plan_error else []
             frozen_by = [block["block_id"] for block in frozen if gid in block["affected_groups"]]
+            waiting_capacity = capacity_reasons(capacity, ("system", "narrative")) if gid not in dispatched else []
             entries.append({
                 **entry,
                 "blockers": missing,
                 "freeze_reasons": frozen_by,
+                "capacity_wait": waiting_capacity,
                 "freeze_causes": [block for block in frozen if block["block_id"] in frozen_by],
                 "status": "FROZEN" if frozen_by else
                 ("ABANDONED" if dispatched[gid].get("abandoned") else
                  (dispatched[gid]["delivery"] or {}).get("status", "DISPATCHED")) if gid in dispatched
                 else "BLOCKED" if missing else "READY",
-                "can_dispatch": not missing and not frozen_by and gid not in dispatched and not plan_error and dispatch_blocker(session) is None,
+                "can_dispatch": (not missing and not waiting_capacity and not frozen_by and gid not in dispatched
+                                 and not plan_error and dispatch_blocker(session) is None),
             })
         to_show = list(dispatched.values())
         for group in to_show:
@@ -227,7 +261,8 @@ class ExecutionService:
                             for f in current["files"]
                         ],
                     }
-                item["can_claim"] = self._can_claim(group, item)
+                item["capacity_wait"] = capacity_reasons(capacity, (item["discipline"],)) if self._can_claim(group, item) else []
+                item["can_claim"] = self._can_claim(group, item) and not item["capacity_wait"]
                 del item["versions"]
             group["timeline"] = [
                 {"seq": seq, **json.loads(event)}
@@ -238,11 +273,18 @@ class ExecutionService:
                 )
             ]
         legacy = self._legacy(db, key)
+        history = [{"spec_version": spec, "group_id": gid, **{field: receipt[field] for field in
+                    ("package_sha256", "candidate_commit", "milestone_id", "activated_at")}}
+                   for spec, state in db.execute("SELECT spec_version,state FROM execution_plans WHERE project_id=? "
+                                                "AND spec_version<>? ORDER BY rowid DESC", key)
+                   for gid, receipt in self._active(json.loads(state)).items()]
         return {
             "interface_version": INTERFACE_VERSION,
             "project_id": key[0],
             "spec_version": key[1],
             "worker_mode": "deterministic_mock",
+            "capacity": capacity,
+            "historical_deliveries": history,
             "can_dispatch": any(entry["can_dispatch"] for entry in entries),
             "dispatch_blocker": dispatch_blocker(session),
             "mutable": bool(mutable),
@@ -250,12 +292,14 @@ class ExecutionService:
             "group": to_show[0] if to_show else None,
             "groups": {group["group_id"]: group for group in to_show},
             "plan": {"groups": entries, "revision_seq": graph["revision_seq"], "demo": graph.get("demo", False),
-                     "graph_sha256": graph.get("graph_sha256"), "error": plan_error},
+                     "graph_sha256": graph.get("graph_sha256"), "error": plan_error,
+                     "overlays": graph.get("overlays", {}), "last_revision": graph.get("last_revision"),
+                     "can_replan": bool(plan and mutable and session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED))},
             "legacy": {"group_id": legacy["group_id"], "delivery_status": (legacy["delivery"] or {}).get("status")}
             if legacy else None,
         }
 
-    def reconcile(self, session):
+    def reconcile(self, session, bundle=None):
         """Complete durable human promotion intents, then expose ownership and receipts."""
         if not self.database.exists():
             return set(), []
@@ -264,7 +308,20 @@ class ExecutionService:
             db.execute("BEGIN IMMEDIATE")
             plan = self._load(db, key)
             if not plan:
-                return set(), []
+                previous = self._load(db, (key[0], session.parent_version)) if bundle else None
+                if not previous:
+                    return set(), []
+                draft = self._draft(session, bundle)
+                if not draft["groups"] or any(not self._tasks_unowned(session, entry) for entry in draft["groups"].values()):
+                    return set(), []
+                plan = {**draft, "revision_seq": previous["revision_seq"] + 1, "dispatched": {},
+                        "last_revision": {"from_revision": previous["revision_seq"],
+                                          "to_revision": previous["revision_seq"] + 1,
+                                          "from_spec_version": session.parent_version,
+                                          "affected_groups": sorted(draft["groups"]), "dirty_ids": [],
+                                          "reused_ids": [], "revoked_claim_ids": [], "retained_claim_ids": []}}
+                self._save(db, key, plan)
+                self._emit(db, key, None, "execution_plan_revised", plan["last_revision"], "orchestrator", "orchestrator")
             now = time.time()
             for group in plan["dispatched"].values():
                 for item in group["items"].values():
@@ -290,6 +347,8 @@ class ExecutionService:
                     group["state_revision"] += 1
                 delivery.pop("promotion_pending")
                 self._save(db, key, plan)
+            if self._report_capacity(db, key, plan, self._capacity(db, session, plan)):
+                self._save(db, key, plan)
             active = self._confirmed_active(session, plan)
             return (
                 {tid for entry in plan["groups"].values() for tid in entry["task_ids"]}
@@ -307,12 +366,11 @@ class ExecutionService:
             "spec_version": key[1],
             "emitted_at": utc_now_iso(),
             "emitted_by": actor,
-            "payload": {
+            "payload": ({
                 "group_id": group["group_id"],
                 "authorization_id": group["manifest"]["authorization_id"],
                 "revision_seq": group["manifest"]["revision_seq"],
-                **payload,
-            },
+            } if group else {}) | payload,
         }
         db.execute(
             "INSERT INTO execution_events(project_id,spec_version,event) VALUES (?,?,?)",
@@ -337,10 +395,23 @@ class ExecutionService:
                 return {**self._snapshot(db, key, session, bundle), "replayed": True}
 
             plan = self._load(db, key)
-            draft = self._draft(session, bundle)
+            before_capacity = self._capacity(db, session, plan)
+            draft = self._draft(session, bundle, plan)
             require(not plan or plan["graph_sha256"] == draft["graph_sha256"],
                     "任务图已变化，拒绝修改已发布计划。")
+            if plan:
+                plan.setdefault("task_edges", draft["task_edges"])
+                plan.setdefault("overlays", draft["overlays"])
+            if action == "replan":
+                require(plan and session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED),
+                        "请先派发至少一个执行组，运行期才可重排。")
+                plan = self._replan(db, key, session, bundle, plan, draft, body)
+                self._save(db, key, plan)
+                db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
+                return {**self._snapshot(db, key, session, bundle), "replayed": False}
             if action == "dispatch":
+                require(not capacity_reasons(before_capacity, ("system", "narrative")),
+                        "容量背压：" + "、".join(capacity_reasons(before_capacity, ("system", "narrative"))))
                 require(dispatch_blocker(session) is None, "请先通过 G1、完成 TECH-001 并恢复编排。")
                 if plan is None:
                     require(bool(draft["groups"]), "没有同时包含程序和叙事的可执行模块。")
@@ -350,17 +421,20 @@ class ExecutionService:
                 require(plan["revision_seq"] == body.get("plan_revision", plan["revision_seq"]), "执行计划版本已变化。")
                 active = self._confirmed_active(session, plan)
                 gid = body.get("group_id")
+                freezes = {gid for block in active_freezes(plan) for gid in block["affected_groups"]}
                 if gid is None:
                     gid = next((entry["group_id"] for entry in plan["groups"].values()
                                 if entry["group_id"] not in plan["dispatched"]
+                                and entry["group_id"] not in freezes
                                 and not group_blockers(session, entry, active)), None)
                 entry = plan["groups"].get(gid) if isinstance(gid, str) else None
                 require(entry is not None and gid not in plan["dispatched"], "执行组不存在、尚未就绪或已派发。")
                 missing = group_blockers(session, entry, active)
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
-                require(not any(gid in block["affected_groups"] for block in active_freezes(plan)), "执行组处于冻结状态。")
+                require(gid not in freezes, "执行组处于冻结状态。")
                 self._require_unowned_tasks(session, entry)
                 group = self._dispatch(session, bundle, plan, entry, active)
+                self._carry_delta(db, key, session, bundle, plan, group)
                 plan["dispatched"][gid] = group
                 before = []
                 self._emit(db, key, group, "group_dispatched", {"manifest": group["manifest"]}, "orchestrator", "orchestrator")
@@ -374,12 +448,20 @@ class ExecutionService:
                 require(session.project_state in MUTABLE_PROJECT_STATES, "当前编排状态不允许修改执行组。")
                 require(not group.get("abandoned"), "执行组已放弃。")
                 require(group["baseline"] == integration_baseline(session), "技术契约或基线已变化，当前执行组已锁定。")
-                missing = group_blockers(session, plan["groups"][group["group_id"]], self._confirmed_active(session, plan))
+                active = self._confirmed_active(session, plan)
+                missing = group_blockers(session, plan["groups"][group["group_id"]], active)
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
+                self._pin_upstream(group, active)
                 require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
                         "执行组处于冻结状态。")
                 before = progress(group)
                 if action in {"claim", "submit", "approve", "reject", "revoke"}:
+                    if action == "claim":
+                        tid = body.get("task_id")
+                        item = group["items"].get(tid) if isinstance(tid, str) else None
+                        if item:
+                            waiting = capacity_reasons(before_capacity, (item["discipline"],))
+                            require(not waiting, "容量背压：" + "、".join(waiting))
                     self._item_action(db, key, plan, group, session, bundle, action, body)
                 elif action in {"rejectpackage", "rejectmilestone", "resolve", "retryround", "abandongroup"}:
                     self._rework_action(db, key, plan, group, session, action, body)
@@ -391,9 +473,167 @@ class ExecutionService:
                 if row not in before:
                     group["snapshot_seq"] += 1
                     self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
+            updated_capacity = self._capacity(db, session, plan)
+            self._report_capacity(db, key, plan, updated_capacity, group)
             self._save(db, key, plan)
             db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
             return {**self._snapshot(db, key, session, bundle), "replayed": False}
+
+    def validate_delta(self, session, bundle, graph):
+        prospective = session.model_copy(update={"tasks": {task.task_id: task for task in graph.tasks}})
+        draft = self._draft(prospective, bundle)
+        if not self.database.exists():
+            return None
+        with closing(self._connect()) as db:
+            plan = self._load(db, (session.project_id, session.spec_version))
+            if not plan or not draft["groups"]:
+                return None
+            active = self._confirmed_active(session, plan)
+        try:
+            check_delta_workspace(self.workspace_mgr, session)
+        except IntegrationError as exc:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
+        new_execution_ids = {tid for entry in draft["groups"].values() for tid in entry["task_ids"]}
+        return {tid for gid in active for tid in plan["groups"][gid]["task_ids"] if tid in new_execution_ids and
+                session.tasks[tid].last_commit == active[gid]["candidate_commit"]}
+
+    def _carry_delta(self, db, key, session, bundle, plan, group):
+        if not session.parent_version or not bundle.diff_summary:
+            return
+        gid = group["group_id"]
+        previous = self._load(db, (key[0], session.parent_version))
+        if not previous:
+            return
+        group["carried_from_spec"] = session.parent_version
+        old = previous["dispatched"].get(gid)
+        if not old:
+            return
+        previous_active = self._confirmed_active(session, previous).get(gid)
+        if previous_active:
+            group["previous_delivery"] = {"candidate_commit": previous_active["candidate_commit"]}
+        unchanged = set(bundle.diff_summary.changes.unchanged_ids)
+        remaining = set(group["items"])
+        reused = set()
+        while remaining:
+            for tid in sorted(remaining):
+                item = group["items"][tid]
+                if remaining.intersection(item["depends_on"]):
+                    continue
+                remaining.remove(tid)
+                past = old["items"].get(tid)
+                if not past:
+                    continue
+                item.update({field: past[field] for field in ("god_reject_count", "machine_gap_count", "reject_round",
+                                                              "round_rejects", "blocking_history") if field in past})
+                item["carried_from_version"] = session.parent_version
+                block = past.get("blocking")
+                if block and not block.get("resolved_at"):
+                    item.setdefault("blocking_history", []).append({**block, "superseded_by_spec": key[1]})
+                if (item["req_id"] in unchanged and past["state"] == "APPROVED"
+                        and past.get("input_fingerprint") == item["input_fingerprint"]
+                        and reused.issuperset(item["depends_on"]) and past["versions"][-1].get("input_sha256")
+                        == artifact_input(group, item)):
+                    item["versions"] = list(past["versions"])
+                    self._transition(db, key, group, item, "APPROVED", "orchestrator", carried_from_version=session.parent_version)
+                    reused.add(tid)
+        summary = plan["last_revision"]
+        if summary.get("from_spec_version") == session.parent_version:
+            summary["reused_ids"] = sorted(set(summary["reused_ids"]) | reused)
+            summary["dirty_ids"] = sorted(set(summary["dirty_ids"]) | (group["items"].keys() - reused))
+
+    @staticmethod
+    def _tasks_unowned(session, entry):
+        return all(session.tasks[tid].state in (TaskStatus.PENDING, TaskStatus.READY) and not session.tasks[tid].history
+                   for tid in entry["task_ids"])
+
+    @staticmethod
+    def _pin_upstream(group, active):
+        manifest_entry = group["manifest"]["groups"][0]
+        upstream = {
+            gid: {field: active[gid][field] for field in ("package_sha256", "candidate_commit", "milestone_id")}
+            for gid in manifest_entry["depends_on"]
+        }
+        if upstream != group["upstream"]:
+            group["upstream"] = manifest_entry["approved_upstream"] = upstream
+            for tid, fingerprint in fingerprint_items(group).items():
+                group["items"][tid]["input_fingerprint"] = fingerprint
+
+    def _replan(self, db, key, session, bundle, plan, draft, body):
+        require(type(body.get("plan_revision")) is int and body["plan_revision"] == plan["revision_seq"]
+                and body.get("graph_sha256") == plan["graph_sha256"], "执行计划版本已变化，请刷新后重试。")
+        revised = build_execution_plan(session, bundle, demo=self.demo, overlays=edit_overlay(draft, body))
+        revised["revision_seq"] = plan["revision_seq"] + 1
+        old_edges, new_edges = draft["task_edges"], revised["task_edges"]
+        affected = {gid for gid, entry in revised["groups"].items()
+                    if entry != draft["groups"][gid] or any(old_edges[tid] != new_edges[tid] for tid in entry["task_ids"])}
+        downstream_groups = set()
+        for graph in (draft, revised):
+            children = {gid: [other for other, row in graph["groups"].items() if gid in row["depends_on"]]
+                        for gid in graph["groups"]}
+            for gid in affected:
+                downstream_groups.update(downstream(gid, children))
+        changed_groups = affected | downstream_groups
+        active = self._confirmed_active(session, plan)
+        groups = plan["dispatched"]
+        for gid in changed_groups & groups.keys():
+            group = groups[gid]
+            delivery = group["delivery"] or {}
+            require(delivery.get("status") != "MILESTONE_ACTIVE" and not delivery.get("promotion_pending")
+                    and not group.get("abandoned"), f"{gid} 已生效、正在发布或已终止，不能更改其输入。")
+            require(group["baseline"] == integration_baseline(session), f"{gid} 技术基线已变化。")
+
+        summary = {"from_revision": plan["revision_seq"], "to_revision": revised["revision_seq"],
+                   "kind": body["kind"], "operation": body["operation"], "upstream": body["upstream"],
+                   "downstream": body["downstream"], "affected_groups": sorted(changed_groups),
+                   "reused_ids": [], "dirty_ids": [], "revoked_claim_ids": [], "retained_claim_ids": []}
+        for gid, group in groups.items():
+            if gid not in changed_groups:
+                summary["retained_claim_ids"].extend(tid for tid, item in group["items"].items() if item["claim"])
+                summary["reused_ids"].extend(tid for tid, item in group["items"].items() if item["state"] == "APPROVED")
+                continue
+            target = self._dispatch(session, bundle, revised, revised["groups"][gid], active)
+            target["manifest"]["authorization_id"] = group["manifest"]["authorization_id"]
+            if group.get("pending_review"):
+                self._emit(db, key, group, "rework_review_invalidated", {
+                    "review_id": group["pending_review"]["review_id"], "plan_revision": revised["revision_seq"],
+                })
+            self._invalidate_candidate(db, key, group)
+            group.update(manifest=target["manifest"], upstream=target["upstream"], pending_review=None)
+            group["state_revision"] += 1
+            for tid, item in group["items"].items():
+                fresh = target["items"][tid]
+                reusable = gid not in downstream_groups and item.get("input_fingerprint") == fresh["input_fingerprint"]
+                if reusable and item["state"] == "APPROVED":
+                    reusable = item["versions"][-1].get("input_sha256") == artifact_input(group, item)
+                for field in ("source_input", "input_fingerprint", "depends_on", "downstream_intra", "downstream_inter"):
+                    if field in fresh:
+                        item[field] = fresh[field]
+                if reusable:
+                    if item["state"] == "APPROVED":
+                        summary["reused_ids"].append(tid)
+                    if item["claim"]:
+                        summary["retained_claim_ids"].append(tid)
+                    continue
+                summary["dirty_ids"].append(tid)
+                if item["claim"]:
+                    summary["revoked_claim_ids"].append(tid)
+                item["claim"] = None
+                target_state = "WAITING_DISPOSITION" if item["state"] == "WAITING_DISPOSITION" else "QUEUED"
+                self._transition(db, key, group, item, target_state, "orchestrator", plan_revision=revised["revision_seq"])
+            for row in progress(group):
+                group["snapshot_seq"] += 1
+                self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
+
+        plan.update(revised, last_revision=summary)
+        for group in groups.values():
+            for item in group["items"].values():
+                block = item.get("blocking")
+                if block and not block.get("resolved_at"):
+                    affected_items, affected_tasks, affected_groups = impacted(plan, session, group, item)
+                    block.update(affected_items=affected_items, affected_tasks=affected_tasks, affected_groups=affected_groups)
+        self._emit(db, key, None, "execution_plan_revised", summary, "orchestrator", "human_director")
+        self._report_capacity(db, key, plan, self._capacity(db, session, plan))
+        return plan
 
     @staticmethod
     def _require_unowned_tasks(session, entry):
@@ -409,7 +649,7 @@ class ExecutionService:
         program_ids = [task.task_id for task in sources if task.kind == TaskKind.SYS]
         upstream = {
             gid: {key: active[gid][key] for key in ("package_sha256", "candidate_commit", "milestone_id")}
-            for gid in entry["depends_on"]
+            for gid in entry["depends_on"] if gid in active
         }
         items = {}
         for task in sources:
@@ -418,10 +658,11 @@ class ExecutionService:
             items[task.task_id] = {
                 "task_id": task.task_id, "req_id": task.req_id, "title": task.title,
                 "discipline": discipline, "rigidity": rigidity, "source_task_id": task.task_id,
-                "depends_on": [dep for dep in task.depends_on if dep in source_ids],
+                "depends_on": [dep for dep in plan["task_edges"][task.task_id] if dep in source_ids],
+                "source_input": source_input(session, bundle, task, entry["external_tasks"]),
                 "write_scope": task.writable_paths, "acceptance_criteria": ctx["acceptance_criteria"],
                 "downstream_inter": sorted(t.task_id for t in session.tasks.values()
-                                           if task.task_id in t.depends_on and t.task_id not in source_ids),
+                                           if task.task_id in plan["task_edges"][t.task_id] and t.task_id not in source_ids),
             }
             if task.kind != TaskKind.NAR:
                 continue
@@ -454,7 +695,7 @@ class ExecutionService:
             "tasks": [{**{k: v for k, v in item.items() if k != "write_scope"}, "group_id": group_id}
                       for item in items.values()],
         }
-        return {
+        group = {
             "group_id": group_id, "manifest": manifest, "baseline": integration_baseline(session),
             "checkpoint": entry["checkpoint"], "upstream": upstream,
             "snapshot_seq": 0, "state_revision": 1, "candidate": None, "delivery": None,
@@ -463,6 +704,9 @@ class ExecutionService:
                             "god_reject_count": 0, "machine_gap_count": 0}
                       for tid, item in items.items()},
         }
+        for tid, fingerprint in fingerprint_items(group).items():
+            group["items"][tid]["input_fingerprint"] = fingerprint
+        return group
 
     @staticmethod
     def _can_claim(group, item):
@@ -476,6 +720,10 @@ class ExecutionService:
     def _transition(self, db, key, group, item, target, actor, **extra):
         previous = item["state"]
         item["state"] = target
+        if target == "PENDING_GOD":
+            item["pending_since"] = time.time()
+        elif previous == "PENDING_GOD":
+            item.pop("pending_since", None)
         item["state_revision"] += 1
         version = item["versions"][-1] if item["versions"] else {}
         self._emit(db, key, group, "artifact_state_changed", {
@@ -510,6 +758,8 @@ class ExecutionService:
                     and claim["generation"] == body.get("generation") and claim["token"] == body.get("claim_token"),
                     "领取凭证已过期或已被替换。")
             artifact = self._produce(session, bundle, group, item)
+            artifact["input_sha256"] = artifact_input(group, item)
+            plan["mock_submissions"] = plan.get("mock_submissions", 0) + 1
             item["versions"].append(artifact)
             item["claim"] = None
             self._transition(db, key, group, item, "SUBMITTED", "deterministic_mock", generation=item["generation"])

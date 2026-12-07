@@ -68,6 +68,7 @@ def reconcile_delta_upgrade(
     store: StateStore,
     workspace_mgr: WorkspaceManager,
     aux_warnings: List[str],
+    execution_reaccept: Optional[Set[str]] = None,
 ) -> Tuple[DeltaReport, List[str]]:
     """
     §9.2 增量热重排核心算法（步骤 0 ~ 9）：
@@ -246,6 +247,10 @@ def reconcile_delta_upgrade(
         warnings.append(msg)
         store.append_event(session, "CONSISTENCY_WARNING", task_id=uid, payload={"message": msg})
 
+    # Old execution receipts remain historical. The new specification must earn its own receipt.
+    if execution_reaccept:
+        dirty.update(_collect_downstream_closure(execution_reaccept, new_graph.edges))
+
     # 步骤 6：逐节点状态与产物对账
     reused_ids: List[str] = []
     dirty_ids: List[str] = []
@@ -325,8 +330,10 @@ def reconcile_delta_upgrade(
     session.adr_hashes = new_adr_hashes
     session.warnings.extend(warnings)
 
-    workspace_mgr.write_contracts_to_main(session)
-    workspace_mgr.regenerate_shared_generated_files(session)
+    # An execution-managed upgrade stages these projection files with its next E8 candidate.
+    if execution_reaccept is None:
+        workspace_mgr.write_contracts_to_main(session)
+        workspace_mgr.regenerate_shared_generated_files(session)
 
     # 重算 CPM
     concurrency = config.get("concurrency", {})

@@ -20,6 +20,9 @@ class IntegrationError(Exception):
         self.evidence = evidence or {}
 
 
+CONTRACT_PATHS = ("contracts/tech_profile.yaml", "contracts/state_events.json", "contracts/asset_schemas.json")
+
+
 def _git(git, args, *, cwd=None):
     ok, output = git._run_git(args, cwd=cwd)
     if not ok:
@@ -45,7 +48,7 @@ def _clean_main(git):
     return head
 
 
-def _import_file(root, path, data, sha, scope):
+def _checked_target(root, path, scope):
     target = root / path
     if not is_path_allowed(path, scope) or not target.resolve().is_relative_to(root.resolve()):
         raise IntegrationError("WRITE_SCOPE", f"文件超出写域：{path}")
@@ -54,14 +57,27 @@ def _import_file(root, path, data, sha, scope):
             break
         if node.is_symlink() or node.is_junction():
             raise IntegrationError("PATH_LINK", f"集成路径包含链接：{path}")
+    return target
+
+
+def _import_file(root, path, data, sha, scope, previous_blob):
+    target = _checked_target(root, path, scope)
     if target.exists():
-        if not target.is_file() or compute_file_sha256(target) != sha:
-            raise IntegrationError("FILE_CONFLICT", f"工程已有不同内容：{path}", {"path": path})
+        if not target.is_file():
+            raise IntegrationError("FILE_CONFLICT", f"工程路径已被占用：{path}", {"path": path})
+        if compute_file_sha256(target) != sha:
+            if not previous_blob(path):
+                raise IntegrationError("FILE_CONFLICT", f"工程已有不同内容：{path}", {"path": path})
+            target.write_bytes(data)
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     if compute_file_sha256(target) != sha:
         raise IntegrationError("FILE_DIGEST", f"导入文件校验失败：{path}")
+
+
+def check_delta_workspace(manager, session):
+    _clean_main(manager.git_for(session.project_id))
 
 
 def prepare_package(manager, session, bundle, group):
@@ -72,6 +88,10 @@ def prepare_package(manager, session, bundle, group):
         reachable, _ = git._run_git(["merge-base", "--is-ancestor", dep["candidate_commit"], base])
         if not reachable:
             raise IntegrationError("UPSTREAM_GIT", "上游生效提交已脱离当前工程基线。")
+    previous = group.get("previous_delivery", {}).get("candidate_commit")
+    previous_paths = set()
+    if previous and git._run_git(["merge-base", "--is-ancestor", previous, base])[0]:
+        previous_paths = set(_git(git, ["diff-tree", "--no-commit-id", "--name-only", "-r", previous]).splitlines())
     candidate_ref = f'refs/exec-candidates/{package["candidate_id"]}-{base}'
     # The temporary checkout has the same Git objects and committed baseline as the
     # main project, and is removed regardless of the check outcome.
@@ -82,10 +102,17 @@ def prepare_package(manager, session, bundle, group):
         if not git.create_worktree(workdir, base):
             raise IntegrationError("WORKTREE_CREATE", "无法创建基于工程 HEAD 的隔离候选工作树。")
         try:
-            verification = _validate_package(manager, session, bundle, group, workdir)
+            def previous_blob_matches(path):
+                if path not in previous_paths:
+                    return False
+                found, previous_blob = git._run_git(["rev-parse", "--verify", f"{previous}:{path}"])
+                return found and _git(git, ["hash-object", "--", path], cwd=workdir) == previous_blob
+
+            verification = _validate_package(manager, session, bundle, group, workdir, previous_blob_matches)
             if _clean_main(git) != base:
                 raise IntegrationError("BASE_CHANGED", "技术接收时工程 HEAD 已变化，请重新接收。")
-            _git(git, ["add", "-A", "--", "game"], cwd=workdir)
+            stage = ["game", *CONTRACT_PATHS] if group.get("carried_from_spec") else ["game"]
+            _git(git, ["add", "-A", "--", *stage], cwd=workdir)
             # Keep a receipt-specific commit even if all already imported bytes match.
             _git(git, ["commit", "--allow-empty", "-m",
                        f'Execution package {group["group_id"]} {package["package_sha256"]}'], cwd=workdir)
@@ -104,15 +131,20 @@ def prepare_package(manager, session, bundle, group):
             git.remove_worktree(workdir)
 
 
-def _validate_package(manager, session, bundle, group, root):
+def _validate_package(manager, session, bundle, group, root, previous_blob):
     tracked_before = _snapshot_tree(root)
     allowed = ["game/src/generated/"]
+    if group.get("carried_from_spec"):
+        for path in CONTRACT_PATHS:
+            _checked_target(root, path, CONTRACT_PATHS)
+        manager.write_contracts_to_main(session, workspace=root)
+        allowed.extend(CONTRACT_PATHS)
     paths = []
     for item in group["items"].values():
         scope = item["write_scope"]
         allowed.extend(scope)
         for file in item["versions"][-1]["files"]:
-            _import_file(root, file["path"], file["text"].encode("utf-8"), file["sha256"], scope)
+            _import_file(root, file["path"], file["text"].encode("utf-8"), file["sha256"], scope, previous_blob)
             paths.append(file["path"])
         if item["discipline"] != "system" or item.get("derived"):
             continue
@@ -125,7 +157,7 @@ def _validate_package(manager, session, bundle, group, root):
             _, files = author_scenarios_for_sys(bundle, system, session.state_events, scenario_root)
             for path in files:
                 source = scenario_root / path
-                _import_file(root, path, source.read_bytes(), compute_file_sha256(source), [scenario_dir])
+                _import_file(root, path, source.read_bytes(), compute_file_sha256(source), [scenario_dir], previous_blob)
 
     gdd_ref = group["manifest"]["groups"][0]["gdd_ref"]
     integration = session.tasks.get(f"INTEG-{gdd_ref}")
@@ -140,7 +172,7 @@ def _validate_package(manager, session, bundle, group, root):
         if binding is None:
             raise IntegrationError("INTEG_MANIFEST", "无法生成模块联调绑定。")
         for file in binding.files:
-            _import_file(root, file.path, (source / file.path).read_bytes(), file.sha256, integration.writable_paths)
+            _import_file(root, file.path, (source / file.path).read_bytes(), file.sha256, integration.writable_paths, previous_blob)
 
     # Replay the existing INTEG checks on the combined project tree. INTEG itself
     # remains a legacy DAG gate when other production disciplines are still due.

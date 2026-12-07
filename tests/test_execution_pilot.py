@@ -105,6 +105,204 @@ class ExecutionPilotTest(unittest.TestCase):
                           integration_base=group["delivery"].get("integration_base"))
         return result
 
+    def replan_body(self, upstream, follower, *, kind="task", operation="add"):
+        plan = self.engine.get_execution(PROJECT)["plan"]
+        return self.body(plan_revision=plan["revision_seq"], graph_sha256=plan["graph_sha256"],
+                         upstream=upstream, downstream=follower, kind=kind, operation=operation)
+
+    def test_capacity_claim_race_restart_review_and_budget_backpressure(self):
+        self.config["execution_capacity"] = {"total": 1, "pending_review": 1}
+        self.start_demo()
+        contender = self.new_engine()
+        attempts = [self.body(task_id=tid, expected_revision=0) for tid in (SYS, NAR)]
+
+        def claim_with(engine, body):
+            try:
+                return engine.apply_execution_command(PROJECT, "claim", body)
+            except OrchestratorError as exc:
+                self.assertIn("容量", exc.message)
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(claim_with, engine, body) for engine, body in zip([self.engine, contender], attempts)]
+            results = [future.result() for future in results]
+        self.assertEqual(sum(result is not None for result in results), 1)
+        winner = next(body for body, result in zip(attempts, results) if result)
+        self.engine = self.new_engine()
+        state = self.engine.get_execution(PROJECT)
+        self.assertEqual(state["capacity"]["slots"]["total"], {"used": 1, "limit": 1})
+        replay = self.engine.apply_execution_command(PROJECT, "claim", winner)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["capacity"]["slots"]["total"]["used"], 1)
+        self.submit(winner["task_id"])
+        if winner["task_id"] != NAR:
+            self.produce(NAR)
+        wait = self.engine.get_execution(PROJECT)["capacity"]
+        self.assertEqual(wait["pending_review"]["count"], 1)
+        self.assertIsNotNone(wait["pending_review"]["oldest_seconds"])
+        self.assertEqual(wait["slots"]["total"]["used"], 0)
+        target = SYS if winner["task_id"] == NAR else LAND
+        with self.assertRaisesRegex(OrchestratorError, "待批容量"):
+            self.claim(target)
+        self.command("approve", **self.decision_values(NAR))
+        self.claim(target)
+        session = self.engine.get_session(PROJECT)
+        session.budget.calls_used = session.budget.calls_cap
+        self.engine.store.save_session(session)
+        after = self.submit(target)["capacity"]
+        self.assertEqual(after["slots"]["total"]["used"], 0)
+        self.assertTrue(after["budget"]["blocked"])
+        self.assertEqual(after["mock_submissions"], 2 + int(winner["task_id"] == SYS))
+        self.assertEqual(after["budget"]["external_calls_from_execution_mock"], 0)
+        with self.assertRaisesRegex(OrchestratorError, "模型调用次数"):
+            self.command("dispatch", group_id=SECOND)
+        self.assertTrue(any(event["event_type"] == "exec_status" for event in
+                            self.engine.execution.read_events(self.engine.get_session(PROJECT), 0)))
+
+    def test_lowering_capacity_does_not_revoke_unexpired_claims(self):
+        self.start_demo()
+        self.claim(SYS)
+        self.claim(NAR)
+        self.config["execution_capacity"] = {"total": 1}
+        self.engine = self.new_engine()
+        self.assertEqual(self.engine.get_execution(PROJECT)["capacity"]["slots"]["total"], {"used": 2, "limit": 1})
+        self.submit(NAR)
+        self.submit(SYS)
+        self.command("approve", **self.decision_values(NAR))
+        self.claim(LAND)
+
+    def test_runtime_replan_revokes_only_affected_claims_and_rejects_cycles_and_stale_cas(self):
+        self.start_demo()
+        original_dag = self.engine.get_session(PROJECT).edges
+        self.claim(SYS)
+        self.claim(NAR)
+        item = self.item(NAR)
+        old_submit = self.body(task_id=NAR, expected_revision=item["state_revision"],
+                               generation=item["claim"]["generation"], claim_token=item["claim"]["token"])
+        old_sys = self.item(SYS)["claim"]
+        change = self.replan_body(SYS, NAR)
+        obsolete = self.replan_body(NAR, SYS)
+        revised = self.engine.apply_execution_command(PROJECT, "replan", change)
+        self.assertEqual(revised["plan"]["revision_seq"], 2)
+        self.assertEqual(revised["plan"]["last_revision"]["revoked_claim_ids"], [NAR])
+        self.assertEqual(revised["plan"]["last_revision"]["retained_claim_ids"], [SYS])
+        self.assertEqual(revised["capacity"]["slots"]["total"]["used"], 1)
+        self.assertEqual(self.item(SYS)["claim"], old_sys)
+        self.assertFalse(self.item(NAR)["can_claim"])
+        self.assertEqual(self.engine.get_session(PROJECT).edges, original_dag)
+        self.engine = self.new_engine()
+        self.assertTrue(self.engine.apply_execution_command(PROJECT, "replan", change)["replayed"])
+        with self.assertRaisesRegex(OrchestratorError, "子项已变化"):
+            self.engine.apply_execution_command(PROJECT, "submit", old_submit)
+        with self.assertRaisesRegex(OrchestratorError, "计划版本已变化"):
+            self.engine.apply_execution_command(PROJECT, "replan", obsolete)
+        for reverse in [self.replan_body(NAR, SYS), self.replan_body(SECOND, FIRST, kind="group")]:
+            with self.assertRaises(OrchestratorError):
+                self.engine.apply_execution_command(PROJECT, "replan", reverse)
+        self.assertEqual(self.engine.get_execution(PROJECT)["last_event_seq"], revised["last_event_seq"])
+        self.submit(SYS)
+        self.claim(NAR)
+        self.assertGreater(self.item(NAR)["generation"], item["generation"])
+
+    def test_runtime_replan_reuses_unchanged_approval_and_invalidates_candidate_and_approval(self):
+        self.start_demo()
+        self.deliver()
+        prior_approval = self.body(**self.decision_values(NAR))
+        prior_gate = self.body(**self.group_values())
+        sys_artifact = self.item(SYS)["artifact"]
+        updated = self.engine.apply_execution_command(PROJECT, "replan", self.replan_body(SYS, NAR))
+        self.assertIn(SYS, updated["plan"]["last_revision"]["reused_ids"])
+        self.assertEqual(self.item(SYS)["artifact"], sys_artifact)
+        self.assertIsNone(self.group()["candidate"])
+        self.assertIsNone(self.group()["delivery"])
+        for action, body in [("revoke", prior_approval), ("receive", prior_gate)]:
+            with self.assertRaises(OrchestratorError):
+                self.engine.apply_execution_command(PROJECT, action, body)
+        added = self.engine.get_execution(PROJECT)["plan"]
+        self.engine.apply_execution_command(PROJECT, "replan", self.replan_body(SYS, NAR, operation="remove"))
+        self.assertEqual(self.engine.get_execution(PROJECT)["plan"]["revision_seq"], added["revision_seq"] + 1)
+        self.assertEqual(self.item(NAR)["depends_on"], [])
+        self.produce(NAR)
+        self.command("approve", **self.decision_values(NAR))
+        self.produce(LAND)
+        self.command("candidate", **self.group_values())
+        self.command("deliver", **self.group_values())
+        self.command("receive", **self.group_values())
+        self.command("activate", **self.group_values())
+        with self.assertRaisesRegex(OrchestratorError, "已生效"):
+            self.engine.apply_execution_command(PROJECT, "replan", self.replan_body(SYS, NAR))
+        self.assertEqual(self.plan_entry(SECOND)["status"], "READY")
+
+    def test_runtime_group_dependency_holds_until_new_upstream_engineering_receipt(self):
+        self.start()
+        self.command("dispatch", group_id=SECOND)
+        self.group_id = SECOND
+        self.claim("SYS-002")
+        revised = self.engine.apply_execution_command(PROJECT, "replan", self.replan_body(FIRST, SECOND, kind="group"))
+        self.assertEqual(revised["plan"]["last_revision"]["revoked_claim_ids"], ["SYS-002"])
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.assertFalse(self.group()["mutable"])
+        self.engine.apply_execution_command(PROJECT, "replan", self.replan_body(FIRST, SECOND, kind="group", operation="remove"))
+        self.assertTrue(self.group()["mutable"])
+        self.engine.apply_execution_command(PROJECT, "replan", self.replan_body(FIRST, SECOND, kind="group"))
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.group_id = FIRST
+        self.deliver()
+        self.command("receive", **self.group_values())
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.command("activate", **self.group_values())
+        upstream = self.group()["delivery"]["candidate_commit"]
+        self.group_id = SECOND
+        self.engine = self.new_engine()
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [])
+        self.claim("SYS-002")
+        self.assertEqual(self.group()["upstream"][FIRST]["candidate_commit"], upstream)
+
+    def test_formal_delta_does_not_release_new_spec_with_historical_receipt(self):
+        self.start_demo()
+        self.deliver()
+        self.command("receive", **self.group_values())
+        old = self.body(**self.group_values())
+        self.engine.apply_execution_command(PROJECT, "activate", old)
+        receipt = self.group()["delivery"]
+        _, mode = self.engine.load_project(FIXTURE.parent / "v1.1.0")
+        self.assertEqual(mode, "UPGRADE")
+        current = self.engine.get_execution(PROJECT)
+        self.assertEqual(current["spec_version"], "v1.1.0")
+        self.assertEqual(current["plan"]["revision_seq"], 2)
+        self.assertEqual(current["historical_deliveries"][0]["candidate_commit"], receipt["candidate_commit"])
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        self.assertNotEqual(self.engine.get_session(PROJECT).tasks[SYS].state, TaskStatus.SUCCEEDED)
+        with self.assertRaisesRegex(OrchestratorError, "规格版本"):
+            self.engine.apply_execution_command(PROJECT, "activate", old)
+        current = self.engine.apply_execution_command(PROJECT, "dispatch", self.body(spec_version="v1.1.0", group_id=FIRST))
+        self.assertEqual(current["groups"][FIRST]["manifest"]["revision_seq"], 2)
+        self.assertEqual(set(current["plan"]["last_revision"]["reused_ids"]), {SYS, NAR, LAND})
+        self.assertTrue(all(item["state"] == "APPROVED" for item in current["group"]["items"].values()))
+        self.assertIsNone(current["groups"][FIRST]["delivery"])
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [FIRST])
+        for action in ("candidate", "deliver", "receive"):
+            current = self.engine.apply_execution_command(PROJECT, action, self.body(spec_version="v1.1.0", **self.group_values()))
+        technical = current["group"]["delivery"]
+        self.assertEqual(technical["status"], "TECH_ACCEPTED", technical.get("failure"))
+        self.assertEqual(self.git_head(), receipt["candidate_commit"])
+        current = self.engine.apply_execution_command(PROJECT, "activate", self.body(spec_version="v1.1.0", **self.group_values()))
+        self.assertEqual(current["group"]["delivery"]["status"], "MILESTONE_ACTIVE")
+        self.assertNotEqual(current["group"]["delivery"]["candidate_commit"], receipt["candidate_commit"])
+        self.assertEqual(self.plan_entry(SECOND)["blockers"], [])
+
+    def test_execution_delta_rejects_dirty_project_without_changing_spec(self):
+        self.start_demo()
+        root = self.engine.workspace_mgr.main_workspace(PROJECT)
+        untracked = root / "local-notes.txt"
+        untracked.write_text("my working file", encoding="utf-8")
+        before = self.engine.get_execution(PROJECT)
+        with self.assertRaisesRegex(OrchestratorError, "存在本地改动"):
+            self.engine.load_project(FIXTURE.parent / "v1.1.0")
+        self.assertEqual(self.engine.get_session(PROJECT).spec_version, SPEC)
+        self.assertEqual(self.engine.get_execution(PROJECT)["plan"], before["plan"])
+        self.assertEqual(untracked.read_text(encoding="utf-8"), "my working file")
+
     def test_delivery_prerequisites_rework_and_persisted_receipts(self):
         self.assertEqual(self.engine.get_execution(PROJECT)["dispatch_blocker"], "project_gate")
         with self.assertRaises(OrchestratorError):

@@ -615,6 +615,17 @@ select option {
 .exec-plan { margin-bottom: 14px; }
 .exec-plan h2 { font-size: 16px; }
 .exec-plan h2 small { color: var(--text-sub); margin-left: 6px; font-size: 11px; font-weight: normal; }
+.exec-capacity { border: 1px solid var(--border); background: var(--surface-well); border-radius: var(--radius-panel); padding: 12px 14px; margin-bottom: 14px; }
+.exec-capacity h2 { font-size: 16px; margin-bottom: 9px; }
+.exec-capacity-grid, .exec-replan-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 8px; }
+.exec-capacity-grid > div { display: grid; border-inline-start: 2px solid var(--border); padding-inline: 10px 4px; gap: 3px; }
+.exec-capacity-grid span, .exec-capacity-grid small { font-size: 12px; }
+.exec-capacity-grid strong { font: 20px var(--font-mono); color: var(--gold); }
+.exec-capacity-grid + .exec-note { margin-top: 8px; }
+.exec-revision-result { margin-top: 8px; border: 1px solid var(--border); border-radius: var(--radius-btn); padding: 8px 10px; }
+.exec-revision-result p { color: var(--text-sub); font-size: 12px; overflow-wrap: anywhere; }
+.exec-replan-fields input { width: 100%; }
+.exec-replan > .btn { justify-self: start; }
 .exec-group-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr)); gap: 10px; margin-top: 8px; }
 .exec-group { border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface-well); padding: 10px 14px; }
 .exec-group p, .exec-group span { font-size: 12px; }
