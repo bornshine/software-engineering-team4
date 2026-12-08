@@ -1,0 +1,312 @@
+schema_version: execution-check-registry/v1
+registry_version: 1.0.0
+evidence_contract:
+  required_fields: [check_id, target, result, evidence, check_version, run_mode]
+  results: [PASS, FAIL, NOT_RUN, NOT_APPLICABLE]
+  run_modes: [REAL, MOCK, NONE]
+  production_pass: {result: PASS, run_mode: REAL}
+  archives: [E7_CANDIDATE, E8_RECEIPT, QA_FINAL_REPORT]
+  replay_placeholders: [SYS.SCENARIO.REPLAY, INTEG.SCENARIO.REPLAY, QA_FINAL.SCENARIO.REPLAY]
+  mock_replay_fixture: ../orchestrator/verifier/scenario_runner.py
+
+checks:
+  - number: 1
+    id: FILE.EXISTS
+    level: item
+    stages: [ITEM_L1, E8_RECEIPT]
+    owner: 执行层单件校验；编排层复核 E8 候选 Git 树
+    applies_when: 产物清单列出文件，或 E8 声明编排必需生成文件。
+    pass_when: 清单中的每个规范化路径都有对应文件；E8 核对实际候选提交中的普通文件 blob。
+    failure_policy: BLOCK
+    evidence: [path, target_tree_or_artifact_version, file_type_or_missing_paths]
+    status: IMPLEMENTED
+    current: 共享 L1 检查清单文件；E8 检查提交树中的包文件和必需生成文件。
+  - number: 2
+    id: FILE.HASH
+    level: item
+    stages: [ITEM_L1, E7_CANDIDATE, E8_RECEIPT]
+    owner: 执行层核对产物及候选；编排层核对 E8 候选 Git 对象
+    applies_when: 文件、产物或包进入版本化验收、合流或导入。
+    pass_when: 按契约约定的字节规范化计算 SHA-256，文件和聚合清单摘要与钉住的声明一致；E8 从实际候选 Git blob 计算文件摘要并核对包清单。
+    failure_policy: BLOCK
+    evidence: [path, expected_sha256, actual_sha256, canonicalization, manifest_or_package_sha256, candidate_commit_and_tree_at_e8]
+    status: IMPLEMENTED
+    current: 提交与合流核验产物摘要；E8 技术接收及发布前复核实际 Git 树文件。
+  - number: 3
+    id: FILE.WRITE_SCOPE
+    level: item
+    stages: [ITEM_L1, E7_CANDIDATE, E8_RECEIPT]
+    owner: 编排层提供写域上限；执行层验件和候选；编排层核对隔离导入差异
+    applies_when: 有清单声明、尝试工作区改动或集成候选改动。
+    pass_when: 清单路径与基线对比所得的新增、修改、删除均按规范化路径段匹配有效写域；拒绝越界、穿越和链接逃逸。编排生成文件使用独立授权。
+    failure_policy: BLOCK
+    evidence: [effective_write_scope, baseline, declared_paths, changed_paths, violations]
+    status: PARTIAL
+    current: 现有路径判断按段；执行提交和 E7 核对声明文件，E8 核对实际导入树差异。执行侧单件出包未独立比较整个尝试工作区与基线。
+  - number: 4
+    id: FILE.SCHEMA
+    level: item
+    stages: [ITEM_L1]
+    owner: 编排层提供版本化 Schema 契约；执行层校验产物
+    applies_when: 项目为该文件类型声明了版本化 Schema。
+    pass_when: 文件可解析且满足该规格钉住的 Schema 版本和全部约束。
+    failure_policy: BLOCK
+    evidence: [path, schema_id, schema_version, schema_sha256, validation_errors]
+    status: PARTIAL
+    current: L1 检查 NAR、ART、AUD 索引结构和必填项，尚无统一的项目版本化 Schema 校验入口。
+  - number: 5
+    id: FILE.REF.EXISTS
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 件内结构化字段引用本件产物文件。
+    pass_when: 以项目定义的引用基准解析路径，结果落在本件清单内并指向可读普通文件；拒绝悬挂、越界和链接逃逸。
+    failure_policy: BLOCK
+    evidence: [source_path, reference_field, declared_target, resolved_path, target_manifest_entry]
+    status: PARTIAL
+    current: L1 核对部分 ART 和 AUD 索引的目标是否存在，未统一验证所有引用及本件归属。
+  - number: 6
+    id: CONTRACT.ID.CLOSED
+    level: item
+    stages: [ITEM_L1]
+    owner: 编排层提供版本化技术契约；执行层验件
+    applies_when: 产物使用对外契约命名空间中的标识符。
+    pass_when: 对外状态、事件、输入等受管标识均在当前规格的契约中定义；内部变量不纳入检查。
+    failure_policy: BLOCK
+    evidence: [contract_version, contract_sha256, namespace, reference_locations, unknown_ids]
+    status: PARTIAL
+    current: SYS L1 扫描所支持文本类型中的 ST_、EVT_ 和 IN_；尚未统一校验各工种的对外引用。
+  - number: 7
+    id: AC.EVIDENCE
+    level: item
+    stages: [ITEM_L1, E7_CANDIDATE]
+    owner: 执行层机械核对；独立验收 AI 或人判定语义
+    applies_when: 当前规格为该件声明验收条款。
+    pass_when: 每条适用的 ac_id 都关联存在、可定位且属于本产物版本的证据；语义符合性按既定验收路径另行判定。
+    failure_policy: BLOCK
+    evidence: [artifact_version, ac_ids, evidence_refs_by_ac, missing_or_stale_refs]
+    status: PARTIAL
+    current: 场景定义校验 SYS 条款覆盖，提交保留共享 L1 报告；未按所有工种逐件统一核验证据引用。
+  - number: 8
+    id: NAR.TEXT.LENGTH
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 叙事规格提供结构化数字上限及明确计数单位与规范化口径。
+    pass_when: 对适用文本按已声明口径计数，每条实际长度均不超过上限。
+    failure_policy: BLOCK
+    evidence: [line_id, limit, unit, normalization, measured_length]
+    status: PARTIAL
+    current: 现有 L1 从交付描述提取“≤ N 字”并用 Python 字符串长度计数，未实现正式结构化口径。
+  - number: 9
+    id: NAR.TEXT.FORBIDDEN
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 规格明确声明禁用字面文本及精确匹配范围或口径。
+    pass_when: 未在声明的字段和范围内精确命中禁用项；语义、基调、近似表达交给验收 AI 或人。
+    failure_policy: BLOCK
+    evidence: [line_id, rule_id, match_scope, match_location]
+    status: PARTIAL
+    current: 现有 L1 对禁用样张做字面子串检查，未区分样张参考与显式声明的精确匹配规则。
+  - number: 10
+    id: ART.FORMAT
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 提交了项目声明格式约束的美术资源。
+    pass_when: 文件经指定解析器或解码器实际解析成功，识别格式属于允许范围并与声明一致。
+    failure_policy: BLOCK
+    evidence: [asset_id, path, declared_format, detected_format, decoder_version, parse_diagnostics]
+    status: PARTIAL
+    current: L1 按扩展名分支并检查 PNG 签名，未对支持格式完整解析或解码。
+  - number: 11
+    id: ART.SIZE
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 美术资源的规格声明尺寸约束。
+    pass_when: 解析或解码得到的实际宽高按项目定义的像素或矢量画布口径满足约束。
+    failure_policy: BLOCK
+    evidence: [asset_id, path, dimension_basis, expected_size, actual_size]
+    status: NOT_IMPLEMENTED
+    current: L1 要求部分索引尺寸字段，未测量并比较文件实际尺寸。
+  - number: 12
+    id: ART.PALETTE
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层取证；独立验收 AI 或人审查位图色彩
+    applies_when: 美术资源受项目声明的版本化色板约束。
+    pass_when: 矢量或程序化资产解析出的用色符合色板；位图记录可审阅的颜色信息，越色只作证据。
+    failure_policy: BLOCK_VECTOR_OR_PROCEDURAL_EVIDENCE_ONLY_BITMAP
+    evidence: [asset_id, asset_kind, palette_version, detected_colors_or_bitmap_color_report, out_of_palette_colors]
+    status: PARTIAL
+    current: SVG 文本提取六位十六进制颜色；位图仅记录文件字节数和人工提示，未生成颜色测量或全面检查程序化色板。
+  - number: 13
+    id: ART.REUSE.DECLARED
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 美术资产按项目规格声明属于复用组。
+    pass_when: 每个适用资产声明非空 base_frame_id；未声明复用的资产不触发本检查。
+    failure_policy: BLOCK
+    evidence: [asset_id, reuse_group, base_frame_id]
+    status: IMPLEMENTED
+    current: ART L1 按需求的 reuse_group 检查相关索引项是否含 base_frame_id。
+  - number: 14
+    id: AUD.DECODE
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 提交音频资源。
+    pass_when: 检出的实际格式与声明相符且受项目支持，解码器能完整读取有效音轨。
+    failure_policy: BLOCK
+    evidence: [asset_id, path, declared_format, detected_format, decoder_version, channels, sample_rate, decode_diagnostics]
+    status: PARTIAL
+    current: L1 能打开 WAV 并读取部分帧，未完整解码所有受支持格式。
+  - number: 15
+    id: AUD.DURATION
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 项目为该音频声明目标时长或允许区间及相应容差。
+    pass_when: 解码后的实际时长满足项目声明的范围和容差。
+    failure_policy: BLOCK
+    evidence: [asset_id, path, expected_duration_or_range_sec, actual_duration_sec, tolerance_sec]
+    status: PARTIAL
+    current: 现有 WAV 检查用帧数和采样率估算时长，与声明比较时固定允许 0.5 秒误差。
+  - number: 16
+    id: AUD.CLIP
+    level: item
+    stages: [ITEM_L1]
+    owner: 执行层
+    applies_when: 项目声明了音频削波阈值和测量口径。
+    pass_when: 按声明口径扫描全时长、全声道，所有声道的测量均满足阈值。
+    failure_policy: BLOCK
+    evidence: [asset_id, path, frames_analyzed, channels_analyzed, threshold_and_unit, measured_peak_by_channel, violation_times]
+    status: PARTIAL
+    current: 现有 L1 仅扫描 WAV 前五秒的 16 位样本并比较固定峰值。
+  - number: 17
+    id: LANDING.SOURCE.PINNED
+    level: item
+    stages: [ITEM_L1, E7_CANDIDATE, E8_RECEIPT]
+    owner: 执行层生成与验收落地；编排层在 E8 复核交付绑定与实际文件
+    applies_when: E1 明确要求该内容件做 1 对 1 落地。
+    pass_when: 落地索引钉住有效已批源件的 ID、版本和摘要，引用的路径与文件摘要均匹配该批准版本。
+    failure_policy: BLOCK
+    evidence: [landing_task_id, source_task_id, approved_source_version, source_sha256, referenced_paths_and_hashes]
+    status: IMPLEMENTED
+    current: 执行侧生成源版本索引并在 E7 复核；E8 锁定并核验包文件及其摘要。
+  - number: 18
+    id: TASK.REQUIRED.OUTPUTS
+    level: task
+    stages: [ITEM_L1, E7_CANDIDATE, E8_RECEIPT]
+    owner: 编排层声明源任务应交件；执行层验收；编排层复核 E8 必需生成文件
+    applies_when: 源任务、工种或编排契约声明应交文件、实现或索引。
+    pass_when: 有效 E1 和源任务声明的所有必需输出均存在且可在交付清单中定位，或列为已授权的编排生成项。
+    failure_policy: BLOCK
+    evidence: [source_task_id, requirements_version, required_outputs, observed_manifest_entries, missing_paths]
+    status: PARTIAL
+    current: Mock 预检枚举已知工种的必需写入路径，L1 核查若干索引和实现，E8 检查指定生成文件；尚无通用的源任务必需输出声明与校验。
+  - number: 19
+    id: SYS.SCENARIO.REPLAY
+    level: task
+    stages: [ITEM_L1]
+    owner: 独立验收方编制场景；执行层在单任务尝试工作区运行
+    applies_when: 对生产交付的单个 SYS 任务，在本次实现提交的隔离尝试工作区运行当前规格下的独立验收场景。
+    pass_when: 实际实现被钉住并由真实产物适配器运行，全部适用场景通过且覆盖规定的任务验收条款。
+    failure_policy: BLOCK
+    evidence: [task_id, attempt_generation, artifact_version_and_sha256, attempt_baseline, scenario_bundle_sha256, scenario_ids, ac_coverage, run_log, replay_report]
+    status: PLACEHOLDER
+    current: 共享 SYS L1 在尝试工作区调用同一西游规则桩，仅生成示例 Mock 证据。
+    production_prerequisites: 项目配置钉住独立场景、覆盖口径及适配器版本；适配器在隔离工作区运行该次任务的真实实现。
+  - number: 20
+    id: NAR.INDEX.COVERAGE
+    level: aggregate
+    stages: [E7_CANDIDATE]
+    owner: 执行层
+    applies_when: 当前候选的适用叙事聚合范围声明了须覆盖的状态或事件。
+    pass_when: 该范围内有效且已批的叙事索引合计覆盖全部声明项，引用按当前规格解析。
+    failure_policy: BLOCK
+    evidence: [aggregation_scope, expected_state_ids, expected_event_ids, covered_ids, missing_ids, contributing_index_versions]
+    status: PARTIAL
+    current: NAR L1 按单个叙事任务核对状态和事件，未按正式聚合范围联合计算。
+  - number: 21
+    id: ART.REUSE.CONSISTENCY
+    level: aggregate
+    stages: [E7_CANDIDATE]
+    owner: 执行层；编排部署方确认项目例外
+    applies_when: 当前聚合范围包含声明同一复用组的资产。
+    pass_when: 各已批资产的 base_frame_id 与复用组基准一致；差异必须命中当前规格中明确记录的项目例外。
+    failure_policy: BLOCK
+    evidence: [aggregation_scope, reuse_group, expected_base_frame_id, base_frame_id_by_asset, exception_refs]
+    status: PARTIAL
+    current: ART L1 只检查单任务内基准是否一致，未跨件核对或应用项目例外。
+  - number: 22
+    id: MERGE.BINDINGS.CLOSED
+    level: aggregate
+    stages: [E7_CANDIDATE, E8_RECEIPT]
+    owner: 执行层核对候选绑定；编排层在候选集成树复核
+    applies_when: E1 声明了工种的必需绑定，包括适用的状态、事件、音频事件及运行时落地。
+    pass_when: 绑定全部存在并解析到当前规格的契约和已批产物版本，且技术接收的候选工程中无悬挂或过期引用。
+    failure_policy: BLOCK
+    evidence: [e1_manifest_sha256, required_bindings_by_discipline, actual_bindings, artifact_versions_and_hashes, missing_or_stale_bindings]
+    status: PARTIAL
+    current: 已有落地钉住、AUD 事件覆盖及 INTEG 事件绑定检查；尚无按 E1 声明统一核对各工种闭合的入口。
+  - number: 23
+    id: MERGE.SNAPSHOT.VALID
+    level: aggregate
+    stages: [E7_CANDIDATE]
+    owner: 执行层
+    applies_when: 生成 E7 候选或重验其交付资格。
+    pass_when: 当前 E1 应交分母及适用派生件全部满足有效审批，件版本、状态修订、写域及摘要与冻结候选一致且无冲突或未解除阻塞。
+    failure_policy: BLOCK
+    evidence: [e1_manifest_sha256, expected_item_ids, approvals_and_state_revisions, artifact_versions_and_hashes, scopes, candidate_id, package_sha256]
+    status: IMPLEMENTED
+    current: E7 核对阻塞项、文件冲突、版本、写域和摘要，交付及后续组操作重验候选资格。
+  - number: 24
+    id: INTEG.BUILD.SMOKE
+    level: aggregate
+    stages: [E8_RECEIPT]
+    owner: 编排层技术接收
+    applies_when: 对导入后包含可构建或可运行工程产物的生产模块集成候选，按技术契约实际构建并冒烟。
+    pass_when: 钉住的隔离候选按当前技术契约实际构建成功，且适用冒烟断言通过。
+    failure_policy: BLOCK
+    evidence: [integration_base, candidate_commit, candidate_tree, build_and_smoke_commands, toolchain_version, exit_codes, build_and_smoke_logs]
+    status: NOT_IMPLEMENTED
+    current: E8 Mock 路径记录 PROJECT.BUILD 为 NOT_RUN；隔离导入和 INTEG L1 报告不是构建或冒烟证据。
+  - number: 25
+    id: INTEG.SCENARIO.REPLAY
+    level: aggregate
+    stages: [E8_RECEIPT]
+    owner: 编排层 INTEG 在隔离模块集成候选运行
+    applies_when: 模块集成候选有适用的 SYS 场景或受该模块影响的依赖场景，包括项目声明的跨模块交互。
+    pass_when: 在实际导入后的钉住候选上运行所选真实场景，相关 SYS 和依赖场景全部通过，且选择范围可复核。
+    failure_policy: BLOCK
+    evidence: [module_id, package_sha256, integration_base, candidate_commit, candidate_tree, included_sys_and_dependency_tasks, scenario_selection_and_bundle_hashes, run_log, replay_report]
+    status: PLACEHOLDER
+    current: INTEG L1 为直接 SYS 前置复用同一西游规则桩；E8 记录 INTEG.L1.v1，尚无项目化依赖场景复跑。
+    production_prerequisites: 项目配置基于模块和依赖图指定场景闭包；真实适配器执行候选提交中的集成产物并绑定回执。
+  - number: 26
+    id: QA_FINAL.SCENARIO.REPLAY
+    level: aggregate
+    stages: [QA_FINAL_REPORT]
+    owner: 编排层独立 QA-FINAL；G4 审阅报告并决定是否封版
+    applies_when: 当前规格进入封版验收，覆盖全项目的适用 SYS、跨模块及发布级场景。
+    pass_when: 在实际封版候选上运行全项目场景，满足当前规格发布覆盖要求且全部适用断言通过；报告提交 QA-FINAL 和 G4。
+    failure_policy: BLOCK
+    evidence: [project_id, spec_version, release_candidate_commit, release_candidate_tree, scenario_set_version_and_sha256, scenario_results, release_coverage, run_log, qa_final_report_ref]
+    status: PLACEHOLDER
+    current: QA-FINAL L1 遍历 SYS 并复用同一西游规则桩；这不是封版候选上运行的全项目真实回放。
+    production_prerequisites: QA-FINAL 独立钉住封版候选、全项目验收场景与覆盖矩阵；真实适配器运行该版本并向 G4 提交报告。
+  - number: 27
+    id: VERIFY.EVIDENCE.COMPLETE
+    level: evidence
+    stages: [E7_CANDIDATE, E8_RECEIPT, QA_FINAL_REPORT]
+    owner: 各阶段责任方归档；下游门禁核查所需记录
+    applies_when: E7 候选、E8 技术接收回执或 QA-FINAL 报告归档或提交审批。
+    pass_when: 适用检查的必填字段齐全，记录按阶段绑定不可变目标，证据可解析且结果、版本、运行模式一致。
+    failure_policy: BLOCK
+    evidence: [check_id, target, result, evidence, check_version, run_mode]
+    status: PARTIAL
+    current: E7 候选保留逐件检查，E8 有技术证据，QA-FINAL 有 L1 报告；未统一检查记录结构或强制运行模式。
