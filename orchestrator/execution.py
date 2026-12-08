@@ -10,7 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from .context_packer import pack_task_context
 from .execution_artifacts import artifact_bytes, artifact_file
@@ -18,13 +18,15 @@ from .execution_capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signa
 from .execution_config import DISCIPLINES
 from .execution_integration import IntegrationError, check_delta_workspace, prepare_package, publish_package
 from .execution_plan import build_execution_plan, group_blockers
+from .execution_remote import ROUTES
 from .execution_revision import artifact_input, edit_overlay, fingerprint_items, source_input
 from .execution_rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downstream, evidence_catalog, impacted, release_rework
 from .handoff_loader import canonical_file_bytes, compute_file_sha256, stable_json_sha256
-from .schemas import OrchestratorError, ProjectState, TaskKind, TaskStatus
+from .schemas import ArtifactFile, OrchestratorError, ProjectState, TaskKind, TaskStatus
 from .state_store import utc_now_iso
 from .verifier import author_scenarios_for_sys, run_level1_checks
 from .workers import MockWorker
+from .workers.mock_worker import mock_output_paths
 from .workspace_manager import is_path_allowed
 
 INTERFACE_VERSION = "exec-v2"
@@ -86,9 +88,10 @@ def group_disciplines(entry):
 
 
 class ExecutionService:
-    def __init__(self, state_root: Path, workspace_mgr, *, templates=None, freeze_hours=72, capacity=None):
+    def __init__(self, state_root: Path, workspace_mgr, *, templates=None, freeze_hours=72, capacity=None, remote=None):
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
+        self.remote = remote
         self.templates = templates or {}
         self.template_projects = {project for project, _ in self.templates}
         self.freeze_seconds = freeze_hours * 3600
@@ -124,7 +127,278 @@ class ExecutionService:
                 PRIMARY KEY (project_id, spec_version, command_id)
             );
         """)
+        if self.remote:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS execution_remote_inbox (
+                    project_id TEXT, spec_version TEXT, event_id TEXT, digest TEXT NOT NULL,
+                    PRIMARY KEY (project_id, spec_version, event_id)
+                );
+                CREATE TABLE IF NOT EXISTS execution_remote_outbox (
+                    seq INTEGER PRIMARY KEY, project_id TEXT, spec_version TEXT, event TEXT NOT NULL,
+                    attachment TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE IF NOT EXISTS execution_remote_binding (
+                    slot INTEGER PRIMARY KEY CHECK(slot=1), binding TEXT NOT NULL
+                );
+            """)
+            bound = db.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
+            if not bound and (db.execute("SELECT 1 FROM execution_plans LIMIT 1").fetchone()
+                              or db.execute("SELECT 1 FROM execution_groups LIMIT 1").fetchone()):
+                db.close()
+                raise ValueError("Use a fresh execution state directory for the remote pilot")
+            with db:
+                db.execute("INSERT OR IGNORE INTO execution_remote_binding VALUES (1,?)", (json.dumps(self.remote.binding()),))
+                stored = db.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
+            if json.loads(stored[0]) != self.remote.binding():
+                db.close()
+                raise ValueError("execution_remote requires a separate state directory per role and project/spec")
+        elif db.execute("SELECT 1 FROM sqlite_master WHERE name='execution_remote_binding'").fetchone():
+            db.close()
+            raise ValueError("A remote execution state directory cannot switch to same-process mode")
         return db
+
+    def remote_role(self, session):
+        if self.remote and self.remote.project_id == session.project_id:
+            self.remote.match((session.project_id, session.spec_version))
+            return self.remote.role
+        return None
+
+    @staticmethod
+    def _remote_context(session):
+        return stable_json_sha256({
+            "handoff": session.canonical_sha256,
+            "contracts": session.contract_sha256,
+            "tech_profile": session.tech_profile.model_dump(mode="json", exclude={"confirmed_at", "confirmed_by"}),
+        })
+
+    def _grant_fields(self, session, group, entry):
+        return {"baseline": group["baseline"], "context_sha256": self._remote_context(session),
+                "tech_commit": session.tasks["TECH-001"].last_commit,
+                "write_scopes": {tid: item["write_scope"] for tid, item in group["items"].items()},
+                "external_tasks": {tid: {"commit": session.tasks[tid].last_commit,
+                                         "artifacts": [f.model_dump(mode="json") for f in session.tasks[tid].artifacts]}
+                                   for tid in entry["external_tasks"]}}
+
+    def _baseline_matches(self, session, group):
+        if self.remote_role(session) == "execution":
+            return group.get("remote_context_sha256") == self._remote_context(session)
+        return group["baseline"] == integration_baseline(session)
+
+    @staticmethod
+    def _upstream_matches(group, active):
+        return all(gid in active and all(active[gid].get(k) == v for k, v in receipt.items())
+                   for gid, receipt in group["upstream"].items())
+
+    def _group_waiting(self, session, entry, active):
+        if self.remote_role(session) == "execution":
+            # The authority already verified legacy predecessors before issuing E1.
+            return [gid for gid in entry["depends_on"] if gid not in active]
+        return group_blockers(session, entry, active)
+
+    def sync_remote(self, session, bundle):
+        key = (session.project_id, session.spec_version)
+        require(self.remote and self.remote_role(session), "此项目未配置 E1/E8 远程试点。")
+        errors, received, duplicates = [], 0, 0
+        with closing(self._connect()) as db:
+            for path in self.remote.incoming():
+                try:
+                    sequence, event, attachment, digest = self.remote.decode(path, key)
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        replay = self._receive_remote(db, key, session, bundle, sequence, event, attachment, digest)
+                    # The inbox record, state and audit event have committed.
+                    duplicates += int(replay)
+                    received += int(not replay)
+                    self.remote.ack(path, key, event["event_id"], digest)
+                except (OrchestratorError, OSError, ValueError) as exc:
+                    errors.append({"file": path.name, "reason": exc.message if isinstance(exc, OrchestratorError) else str(exc)})
+            try:
+                confirmed = self.remote.publish(db, key, errors)
+            except (OSError, ValueError) as exc:
+                errors.append({"reason": str(exc)})
+                confirmed = 0
+            pending = db.execute("SELECT COUNT(*) FROM execution_remote_outbox WHERE project_id=? AND spec_version=? "
+                                 "AND acknowledged=0", key).fetchone()[0]
+        return {"role": self.remote.role, "received": received, "duplicates": duplicates,
+                "confirmed": confirmed, "pending": pending, "errors": errors}
+
+    def _receive_remote(self, db, key, session, bundle, sequence, event, attachment, digest):
+        event_id = event["event_id"]
+        previous = db.execute("SELECT digest FROM execution_remote_inbox WHERE project_id=? AND spec_version=? "
+                              "AND event_id=?", (*key, event_id)).fetchone()
+        if previous:
+            require(previous[0] == digest, "远程消息 ID 已绑定其他内容。")
+            return True
+        plan = self._load(db, key)
+        draft = self._draft(session, bundle, plan)
+        payload = event["payload"]
+        kind = event["event_type"]
+        gid = payload.get("group_id")
+        require(isinstance(gid, str) and gid in draft["groups"], "远程消息的执行组不存在。")
+        require(not plan or draft["graph_sha256"] == plan["graph_sha256"], "当前任务图已改变。")
+        plan = plan or {**draft, "dispatched": {}}
+        group = plan["dispatched"].get(gid)
+        active = self._confirmed_active(session, plan)
+        if kind == "group_dispatched":
+            require(group is None and not session.parent_version, "已有授权或规格升级，请使用新的试点通道。")
+            require(event["emitted_by"] == "orchestrator" and not self._group_waiting(session, draft["groups"][gid], active),
+                    "授权方或上游生效回执不符。")
+            self._require_unowned_tasks(session, [draft["groups"][gid]])
+            entry = draft["groups"][gid]
+            external = attachment.get("external_tasks")
+            require(isinstance(external, dict) and external.keys() == set(entry["external_tasks"]),
+                    "E1 外部前置任务集合不符。")
+            # Use signed predecessor references only for the authorization snapshot.
+            auth_tasks = dict(session.tasks)
+            for tid, reference in external.items():
+                require(isinstance(reference, dict) and isinstance(reference.get("commit"), str)
+                        and bool(reference["commit"]) and isinstance(reference.get("artifacts"), list),
+                        "E1 外部前置证据无效。")
+                auth_tasks[tid] = auth_tasks[tid].model_copy(update={
+                    "last_commit": reference["commit"],
+                    "artifacts": [ArtifactFile.model_validate(file) for file in reference["artifacts"]],
+                })
+            tech_commit = attachment.get("tech_commit")
+            require(isinstance(tech_commit, str) and 4 <= len(tech_commit) <= 64
+                    and all(c in "0123456789abcdef" for c in tech_commit)
+                    and ("TECH-001" not in external or external["TECH-001"]["commit"] == tech_commit),
+                    "E1 技术工程提交无效。")
+            auth_tasks["TECH-001"] = auth_tasks["TECH-001"].model_copy(update={"last_commit": tech_commit})
+            authorized_context = session.model_copy(update={"tasks": auth_tasks})
+            group = self._dispatch(authorized_context, bundle, plan, entry, active)
+            auth = payload.get("authorization_id")
+            require(isinstance(auth, str) and str(UUID(auth)) == auth and not any(g["manifest"]["authorization_id"] == auth
+                    for g in plan["dispatched"].values()), "远程授权 ID 无效。")
+            group["manifest"]["authorization_id"] = auth
+            require(type(payload.get("revision_seq")) is int and payload["revision_seq"] == plan["revision_seq"]
+                    and stable_json_sha256(payload.get("manifest")) == stable_json_sha256(group["manifest"])
+                    and attachment == self._grant_fields(authorized_context, group, entry),
+                    "E1 规格、计划修订、契约或写域不一致。")
+            group["remote_context_sha256"] = attachment["context_sha256"]
+            plan["dispatched"][gid] = group
+        else:
+            require(group is not None and sequence > group.get("remote_event_seq", 0)
+                    and type(payload.get("revision_seq")) is int and not group.get("abandoned")
+                    and not group.get("pending_review") and not group.get("revoked_deliveries")
+                    and (group["manifest"]["authorization_id"], group["manifest"]["revision_seq"])
+                    == (payload.get("authorization_id"), payload.get("revision_seq"))
+                    and self._baseline_matches(session, group)
+                    and self._upstream_matches(group, active)
+                    and not self._group_waiting(session, draft["groups"][gid], active),
+                    "授权已变化、已撤回或不再具备接收资格。")
+            if kind == "task_package_delivered":
+                require(session.project_state in MUTABLE_PROJECT_STATES
+                        and event["emitted_by"] == "human_director", "E8 交付必须经过任务包终验。")
+                require(not any(gid in block["affected_groups"] for block in active_freezes(plan)), "执行组处于冻结状态。")
+                self._import_delivery(session, bundle, group, payload, attachment)
+            else:
+                self._import_receipt(group, event, attachment)
+            group["state_revision"] += 1
+        group["remote_event_seq"] = sequence
+        self._emit(db, key, group, kind, {}, received_event=event)
+        self._save(db, key, plan)
+        db.execute("INSERT INTO execution_remote_inbox VALUES (?,?,?,?)", (*key, event_id, digest))
+        return False
+
+    def _import_delivery(self, session, bundle, group, payload, attachment):
+        require(not group["candidate"] and not group["delivery"] and payload.get("status") == "DELIVERED"
+                and isinstance(payload.get("delivered_at"), str) and bool(payload["delivered_at"]),
+                "执行组已有交付或交付状态无效。")
+        artifacts = attachment.get("artifacts")
+        require(isinstance(artifacts, dict) and artifacts.keys() == group["items"].keys(), "远程必需交付项不完整。")
+        for tid, item in group["items"].items():
+            artifact = artifacts[tid]
+            require(isinstance(artifact, dict) and artifact.get("artifact_id") == tid
+                    and type(artifact.get("version")) is int and artifact["version"] > 0
+                    and artifact.get("producer") == "deterministic_mock"
+                    and isinstance(artifact.get("checks"), list) and bool(artifact["checks"])
+                    and all(isinstance(c, dict) and c.get("result") == "PASS" for c in artifact["checks"])
+                    and isinstance(artifact.get("bindings"), list)
+                    and isinstance(artifact.get("files"), list) and bool(artifact["files"]), "远程产物结构或证据无效。")
+            for file in artifact["files"]:
+                require(isinstance(file, dict) and isinstance(file.get("path"), str)
+                        and isinstance(file.get("sha256"), str)
+                        and ((isinstance(file.get("text"), str) and "base64" not in file)
+                             or (isinstance(file.get("base64"), str) and "text" not in file
+                                 and type(file.get("bytes")) is int and file["bytes"] >= 0)),
+                        "远程产物文件结构无效。")
+                require("bytes" not in file or file["bytes"] == len(artifact_bytes(file)), "远程二进制文件长度不符。")
+            if not item.get("derived"):
+                task = session.tasks[item["source_task_id"]]
+                audio_events = (next(len(req.trigger_event_ids) for req in bundle.audio_requirements.stage_deliverables
+                                     if req.req_id == task.req_id) if task.kind == TaskKind.AUD else 0)
+                needed, _ = mock_output_paths(task.kind.value, task.req_id, audio_events=audio_events)
+                require(set(needed) <= {file["path"] for file in artifact["files"]}, "远程产物缺少必需输出。")
+            claimed_items = payload.get("items")
+            claimed = claimed_items.get(tid) if isinstance(claimed_items, dict) else None
+            require(isinstance(claimed, dict) and type(claimed.get("state_revision")) is int
+                    and claimed["state_revision"] > 0, "远程件审批修订无效。")
+            item.update(state="APPROVED", state_revision=claimed["state_revision"], versions=[artifact])
+        for item in group["items"].values():
+            artifact = item["versions"][-1]
+            require(artifact.get("input_sha256") == artifact_input(group, item), "远程产物输入指纹过期。")
+            self._validate_remote_landing(group, item, artifact)
+        package = self._package_index(group)
+        candidate_id = payload.get("candidate_id")
+        require(isinstance(candidate_id, str) and str(UUID(candidate_id)) == candidate_id
+                and payload.get("package_sha256") == stable_json_sha256(package)
+                and all(payload.get(k) == v for k, v in package.items()), "远程包摘要或候选索引不符。")
+        group["candidate"] = {**package, "candidate_id": candidate_id, "package_sha256": payload["package_sha256"]}
+        group["delivery"] = {**group["candidate"], "status": "DELIVERED", "delivered_at": payload.get("delivered_at")}
+
+    @staticmethod
+    def _validate_remote_landing(group, item, artifact):
+        bindings = artifact["bindings"]
+        if not item.get("derived"):
+            require(not bindings, "未授权落地绑定。")
+            return
+        source = group["items"][item["source_task_id"]]["versions"][-1]
+        expected = {"source_task_id": item["source_task_id"], "source_version": source["version"],
+                    "source_sha256": source["sha256"],
+                    "references": [{"path": f["path"], "sha256": f["sha256"]} for f in source["files"]]}
+        files = artifact["files"]
+        require(bindings == [expected] and len(files) == 1 and files[0]["path"] == f'{item["write_scope"][0]}index.json'
+                and json.loads(artifact_bytes(files[0])) == expected, "远程落地索引未绑定已经批准的源件。")
+
+    @staticmethod
+    def _import_receipt(group, event, attachment):
+        delivery = group["delivery"]
+        payload = event["payload"]
+        bound = {"candidate_id", "package_sha256", "manifest_sha256", "baseline"}
+        require(not attachment and delivery and all(payload.get(k) == delivery[k] for k in bound)
+                and delivery["status"] != "MILESTONE_ACTIVE", "E8 回执未绑定当前交付。")
+        technical = {"candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at",
+                     "tree_files", "managed_outputs", "check_version"}
+        status = payload.get("status")
+        if event["event_type"] == "task_package_tech_result":
+            require(event["emitted_by"] == "orchestrator" and status in {"TECH_ACCEPTED", "TECH_REJECTED"},
+                    "技术接收回执无效。")
+            if status == "TECH_ACCEPTED":
+                require(technical <= payload.keys() and all(isinstance(payload.get(k), str) and payload[k]
+                        for k in ("candidate_commit", "candidate_tree", "integration_base", "accepted_at"))
+                        and isinstance(payload["verification"], list) and all(
+                            isinstance(row, dict) and {"result", "detail"} <= row.keys() for row in payload["verification"]),
+                        "技术回执未绑定集成提交及基线。")
+                files = payload["tree_files"]
+                require(isinstance(files, dict) and all(files.get(path) == sha
+                        for item in delivery["items"].values() for path, sha in item["files"].items()),
+                        "技术回执的候选树文件摘要与交付不符。")
+            else:
+                failure = payload.get("failure")
+                require(isinstance(failure, dict) and {"code", "detail", "evidence"} <= failure.keys()
+                        and isinstance(failure["evidence"], dict), "技术拒收回执缺少失败证据。")
+            for field in technical | {"failure", "rejected_at"}:
+                delivery.pop(field, None)
+            delivery.update({k: payload[k] for k in (technical | {"failure", "rejected_at"}) & payload.keys()})
+        else:
+            require(event["emitted_by"] == "human_director" and status == "MILESTONE_ACTIVE"
+                    and delivery["status"] == "TECH_ACCEPTED" and all(payload.get(k) == delivery[k] for k in technical)
+                    and payload.get("milestone_id") == group["checkpoint"] and payload.get("approved_by") == "human_director"
+                    and isinstance(payload.get("activated_at"), str) and bool(payload["activated_at"]),
+                    "生效回执未绑定当前技术接收和里程碑审批。")
+            delivery.update(milestone_id=payload["milestone_id"], approved_by=payload["approved_by"],
+                            activated_at=payload["activated_at"], remote_activation_event=event["event_id"])
+        delivery["status"] = status
 
     @staticmethod
     def _load(db, key):
@@ -199,6 +473,8 @@ class ExecutionService:
         active = self._active(plan)
         if not active:
             return active
+        if self.remote_role(session) == "execution":
+            return {gid: receipt for gid, receipt in active.items() if receipt.get("remote_activation_event")}
         git = self.workspace_mgr.git_for(session.project_id)
         if not (git.repo_dir / ".git").is_dir():
             return {}
@@ -296,6 +572,7 @@ class ExecutionService:
             return self._snapshot(db, key, session, bundle)
 
     def _snapshot(self, db, key, session, bundle):
+        role = self.remote_role(session)
         plan = self._load(db, key)
         capacity = self._capacity(db, session, plan)
         cursor = db.execute(
@@ -312,11 +589,12 @@ class ExecutionService:
         dispatched = graph.get("dispatched", {})
         active = self._confirmed_active(session, plan) if plan else {}
         frozen = list(active_freezes(graph))
-        mutable = session.project_state in MUTABLE_PROJECT_STATES and not plan_error
+        mutable = (session.project_state in MUTABLE_PROJECT_STATES or role == "execution") and not plan_error
         ownership = self._ownership_blocker(session, graph["groups"].values()) if plan is None and not plan_error else None
         entries = []
         for gid, entry in graph["groups"].items():
-            missing = group_blockers(session, entry, active) if not plan_error else []
+            missing = (self._group_waiting(session, entry, active) if gid in dispatched else
+                       group_blockers(session, entry, active)) if not plan_error else []
             frozen_by = [block["block_id"] for block in frozen if gid in block["affected_groups"]]
             waiting_capacity = capacity_reasons(capacity, group_disciplines(entry)) if gid not in dispatched else []
             entry_ownership = None if gid in dispatched or plan_error else ownership or self._ownership_blocker(session, [entry])
@@ -330,14 +608,15 @@ class ExecutionService:
                 "status": "FROZEN" if frozen_by else
                 ("ABANDONED" if dispatched[gid].get("abandoned") else "BLOCKED" if missing else
                  (dispatched[gid]["delivery"] or {}).get("status", "DISPATCHED")) if gid in dispatched
-                else "OWNERSHIP_BLOCKED" if entry_ownership else "BLOCKED" if missing else "READY",
-                "can_dispatch": (not missing and not waiting_capacity and not frozen_by and gid not in dispatched
+                else "OWNERSHIP_BLOCKED" if entry_ownership else "BLOCKED" if missing
+                else "WAITING_AUTHORIZATION" if role == "execution" else "READY",
+                "can_dispatch": (role != "execution" and not missing and not waiting_capacity and not frozen_by and gid not in dispatched
                                  and not entry_ownership and not plan_error and dispatch_blocker(session) is None),
             })
         to_show = list(dispatched.values())
         for group in to_show:
-            still_waiting = group_blockers(session, graph["groups"][group["group_id"]], active) if not plan_error else []
-            group["mutable"] = (mutable and group["baseline"] == integration_baseline(session) and not still_waiting
+            still_waiting = self._group_waiting(session, graph["groups"][group["group_id"]], active) if not plan_error else []
+            group["mutable"] = (mutable and self._baseline_matches(session, group) and not still_waiting
                                 and not group.get("abandoned")
                                 and not any(group["group_id"] in block["affected_groups"] for block in frozen))
             group["evidence_catalog"] = evidence_catalog(group)
@@ -355,7 +634,7 @@ class ExecutionService:
                         ],
                     }
                 item["capacity_wait"] = capacity_reasons(capacity, (item["discipline"],)) if self._can_claim(group, item) else []
-                item["can_claim"] = self._can_claim(group, item) and not item["capacity_wait"]
+                item["can_claim"] = role != "orchestrator" and self._can_claim(group, item) and not item["capacity_wait"]
                 del item["versions"]
             group["timeline"] = [
                 {"seq": seq, **json.loads(event)}
@@ -379,6 +658,7 @@ class ExecutionService:
                                for receipt in receipts)
         return {
             "interface_version": INTERFACE_VERSION,
+            **({"remote_role": role} if role else {}),
             "project_id": key[0],
             "spec_version": key[1],
             "worker_mode": "deterministic_mock",
@@ -395,7 +675,7 @@ class ExecutionService:
                      "template": graph.get("template") or (draft or {}).get("template"),
                      "graph_sha256": graph.get("graph_sha256"), "error": plan_error,
                      "overlays": graph.get("overlays", {}), "last_revision": graph.get("last_revision"),
-                     "can_replan": bool(plan and mutable and session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED))},
+                     "can_replan": bool(not role and plan and mutable and session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED))},
             "legacy": {"group_id": legacy["group_id"], "delivery_status": (legacy["delivery"] or {}).get("status")}
             if legacy else None,
         }
@@ -461,7 +741,8 @@ class ExecutionService:
                 [group for gid, group in plan["dispatched"].items() if gid in active],
             )
 
-    def _emit(self, db, key, group, event_type, payload, source="execution", actor="execution"):
+    def _emit(self, db, key, group, event_type, payload, source="execution", actor="execution", *, attachment=None,
+              received_event=None):
         event = {
             "event_id": str(uuid4()),
             "event_type": event_type,
@@ -477,14 +758,27 @@ class ExecutionService:
                 "revision_seq": group["manifest"]["revision_seq"],
             } if group else {}) | payload,
         }
-        db.execute(
+        if received_event is not None:
+            event = received_event
+        encoded = json.dumps(event, ensure_ascii=False)
+        row = db.execute(
             "INSERT INTO execution_events(project_id,spec_version,event) VALUES (?,?,?)",
-            (*key, json.dumps(event, ensure_ascii=False)),
+            (*key, encoded),
         )
+        if (received_event is None and self.remote and key == (self.remote.project_id, self.remote.spec_version)
+                and source == self.remote.role and event_type in ROUTES[source]):
+            db.execute("INSERT INTO execution_remote_outbox VALUES (?,?,?,?,?,0)",
+                       (row.lastrowid, *key, encoded, json.dumps(attachment or {}, ensure_ascii=False)))
         return event["event_id"]
 
     def command(self, session, bundle, action, body):
         key = (session.project_id, session.spec_version)
+        role = self.remote_role(session)
+        if role:
+            allowed = {"dispatch", "receive", "activate"} if role == "orchestrator" else {
+                "claim", "submit", "approve", "reject", "revoke", "candidate", "deliver",
+            }
+            require(action in allowed, "此操作不属于当前 E1/E8 试点角色。")
         command_id = body.get("command_id")
         require(isinstance(command_id, str) and 0 < len(command_id) <= 128, "需要有效的 command_id。")
         require(body.get("spec_version") == key[1], "规格版本已变化，请刷新后再操作。")
@@ -547,7 +841,9 @@ class ExecutionService:
                 self._carry_delta(db, key, session, bundle, plan, group)
                 plan["dispatched"][gid] = group
                 before = []
-                self._emit(db, key, group, "group_dispatched", {"manifest": group["manifest"]}, "orchestrator", "orchestrator")
+                attachment = self._grant_fields(session, group, entry) if role else None
+                self._emit(db, key, group, "group_dispatched", {"manifest": group["manifest"]}, "orchestrator", "orchestrator",
+                           attachment=attachment)
             else:
                 authorization = body.get("authorization_id")
                 group = next((item for item in plan["dispatched"].values()
@@ -555,13 +851,18 @@ class ExecutionService:
                 require(group is not None or plan is None, "执行组授权已变化，请刷新后重试。")
                 require(group is not None, "请先派发执行组。")
                 require(body.get("group_id", group["group_id"]) == group["group_id"], "执行组授权与目标不一致。")
-                require(session.project_state in MUTABLE_PROJECT_STATES, "当前编排状态不允许修改执行组。")
+                if role == "execution":
+                    require(not group["delivery"], "远程交付已锁定，试点不支持交付后的撤回或返工。")
+                require(role == "execution" or session.project_state in MUTABLE_PROJECT_STATES, "当前编排状态不允许修改执行组。")
                 require(not group.get("abandoned"), "执行组已放弃。")
-                require(group["baseline"] == integration_baseline(session), "技术契约或基线已变化，当前执行组已锁定。")
+                require(self._baseline_matches(session, group), "技术契约或基线已变化，当前执行组已锁定。")
                 active = self._confirmed_active(session, plan)
-                missing = group_blockers(session, plan["groups"][group["group_id"]], active)
+                missing = self._group_waiting(session, plan["groups"][group["group_id"]], active)
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
-                self._pin_upstream(group, active)
+                if role:
+                    require(self._upstream_matches(group, active), "上游生效回执已改变，远程授权已过期。")
+                else:
+                    self._pin_upstream(group, active)
                 require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
                         "执行组处于冻结状态。")
                 before = progress(group)
@@ -1188,7 +1489,9 @@ class ExecutionService:
             if action == "deliver":
                 require(not delivery, "任务包已交付。")
                 group["delivery"] = {**candidate, "status": "DELIVERED", "delivered_at": utc_now_iso()}
-                self._emit(db, key, group, "task_package_delivered", group["delivery"], actor="human_director")
+                attachment = {"artifacts": {tid: item["versions"][-1] for tid, item in group["items"].items()}} if self.remote_role(session) else None
+                self._emit(db, key, group, "task_package_delivered", group["delivery"], actor="human_director",
+                           attachment=attachment)
             elif action == "receive":
                 require(delivery and delivery["status"] in {"DELIVERED", "TECH_REJECTED"}, "需要先由人类终验并交付。")
                 for field in ("candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at", "failure",

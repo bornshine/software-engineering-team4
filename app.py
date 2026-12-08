@@ -29,6 +29,8 @@ def main() -> None:
     if args.execution_template:
         cfg["execution_templates"] = [str(Path(path).resolve()) for path in args.execution_template]
 
+    if "execution_remote" in cfg and args.host not in {"127.0.0.1", "localhost"}:
+        parser.error("execution_remote 试点仅允许绑定本机回环地址")
     engine = OrchestratorEngine(cfg, base_dir=base_dir, force_mock=args.mock)
 
     # 若尚未加载任何项目，则默认预加载 fixtures/handoff/xiyou-nverguo/v1.0.0 至 G1 待确认状态
