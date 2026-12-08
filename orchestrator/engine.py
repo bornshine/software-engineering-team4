@@ -18,6 +18,7 @@ from .delta_reconciler import reconcile_delta_upgrade
 from .estimator import add_rework_delay, apply_estimates, clamp_agent_estimate
 from .execution import ExecutionService
 from .execution_config import load_templates
+from .execution_remote import ExecutionSpool
 from .handoff_loader import compute_file_sha256, load_handoff_bundle, stable_json_sha256
 from .project_fsm import transition_project_state
 from .schemas import (
@@ -90,9 +91,16 @@ class OrchestratorEngine:
         template_paths = self.config.get("execution_templates", [])
         if self.config.get("execution_demo", False) and not template_paths:
             template_paths = ["examples/execution/xiyou.yaml"]
+        remote = None
+        if "execution_remote" in self.config:
+            if not force_mock or worker_overrides:
+                raise ValueError("execution_remote requires --mock without worker overrides")
+            if not {"state_root", "workspace_root"} <= self.config.keys():
+                raise ValueError("execution_remote requires explicit state_root and workspace_root")
+            remote = ExecutionSpool(self.config["execution_remote"], self.base_dir)
         self.execution = ExecutionService(state_root, self.workspace_mgr, templates=load_templates(template_paths, self.base_dir),
                                           freeze_hours=self.config.get("execution_freeze_hours", 72),
-                                          capacity=self.config.get("execution_capacity"))
+                                          capacity=self.config.get("execution_capacity"), remote=remote)
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
             self.config,
@@ -163,11 +171,15 @@ class OrchestratorEngine:
 
     def update_worker_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
+            if self.execution.remote:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "E1/E8 远程试点固定使用 Mock Worker。")
             snap = self.worker_registry.apply_settings(payload)
             self.config.setdefault("test_mode", {})["all_workers_mock"] = self.worker_registry.force_mock
             return snap
 
     def test_worker_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        if self.execution.remote:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "E1/E8 远程试点禁用外部 Worker 连通性测试。")
         return self.worker_registry.test_connection(payload)
 
     def list_projects(self) -> List[Dict[str, Any]]:
@@ -210,6 +222,8 @@ class OrchestratorEngine:
             session = self._load_session(project_id)
             self._sync_execution(session)
             bundle = self._get_bundle(session)
+            if action == "sync":
+                return self.execution.sync_remote(session, bundle)
             result = self.execution.command(session, bundle, action, body)
             if action == "activate":
                 self._sync_execution(session)
@@ -217,6 +231,9 @@ class OrchestratorEngine:
             return result
 
     def _sync_execution(self, session: SessionState, *, recovery_only: bool = False) -> Set[str]:
+        if self.execution.remote_role(session) == "execution":
+            # Only the orchestrator projects accepted commits into its engineering DAG.
+            return set()
         self._recover_release_rework(session)
         configured = session.project_id in self.execution.template_projects
         bundle = self._get_bundle(session) if not recovery_only and (configured or session.parent_version) else None
@@ -316,6 +333,10 @@ class OrchestratorEngine:
             aux_mode = auxiliary_mode or self.config.get("ingest", {}).get("auxiliary_files", "compat")
             bundle = load_handoff_bundle(handoff_dir, auxiliary_mode=aux_mode)
             pid = bundle.manifest.project_id
+            if self.execution.remote:
+                self.execution.remote.match((pid, bundle.manifest.spec_version))
+                if force_new_project or bundle.manifest.parent_version:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", "远程试点仅加载独立初始规格。重置或换版须停止旧通道。")
             if require_execution_template and (pid, bundle.manifest.spec_version) not in self.execution.templates:
                 raise OrchestratorError("ERR_EXEC_CONFIG", "显式加载的交接包与执行模板的项目或规格不匹配。")
             existing = None if force_new_project else self.store.load_session(pid)
@@ -494,6 +515,8 @@ class OrchestratorEngine:
     ) -> SessionState:
         with self._lock:
             session = self.get_session(project_id)
+            if self.execution.remote_role(session) == "execution":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能操作编排门禁。")
             bundle = self._get_bundle(session)
             payload = payload or {}
 
@@ -925,6 +948,8 @@ class OrchestratorEngine:
         """§7.2 调度循环的一轮完整执行：解锁 -> 派单 -> 并发 Worker -> 确定性顺序验收与合并提交。"""
         with self._lock:
             session = self._load_session(project_id)
+            if self.execution.remote_role(session) == "execution":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能运行编排调度。")
             execution_owned = self._sync_execution(session)
             if session.project_state != ProjectState.RUNNING:
                 return []

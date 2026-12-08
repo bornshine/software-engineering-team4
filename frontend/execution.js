@@ -5,7 +5,7 @@ const executionBoard = (() => {
     QUEUED: "待领取", EXECUTING: "已领取", SUBMITTED: "已提交", SCREENING: "检查中",
     SCREEN_REJECTED: "检查阻塞", PENDING_GOD: "待人工审批", APPROVED: "已通过", REJECTED_BY_GOD: "人工打回",
     BLOCKED: "前置阻塞", FROZEN: "已冻结", WAITING_DISPOSITION: "等待处置", ABANDONED: "已放弃",
-    READY: "可派发", DISPATCHED: "已派发", OWNERSHIP_BLOCKED: "原编排已接管",
+    READY: "可派发", DISPATCHED: "已派发", OWNERSHIP_BLOCKED: "原编排已接管", WAITING_AUTHORIZATION: "等待编排授权",
     DELIVERED: "已交付", TECH_ACCEPTED: "技术接收", TECH_REJECTED: "技术拒收", MILESTONE_ACTIVE: "里程碑生效",
     system: "程序", narrative: "叙事", art: "美术", audio: "音频",
   };
@@ -15,7 +15,7 @@ const executionBoard = (() => {
     receive: "运行技术接收检查", activate: "确认里程碑生效",
     rejectpackage: "打回任务包", rejectmilestone: "打回里程碑", resolve: "确认判责",
     retryround: "按原标准开启新轮", abandongroup: "放弃整组",
-    replan: "应用计划修订",
+    replan: "应用计划修订", sync: "同步 E1/E8",
   };
   let visible = false;
   let selection;
@@ -126,7 +126,7 @@ const executionBoard = (() => {
 
   const btn = (action, task = "", muted = false) =>
     `<button type="button" class="btn btn-sm ${muted ? "" : "btn-emerald"}" data-exec-action="${action}" data-task="${esc(task)}"
-       ${busy || (action !== "dispatch" && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
+       ${busy || (!["dispatch", "sync"].includes(action) && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
 
   function reviewAge(queue) {
     const age = queue.oldest_seconds;
@@ -185,7 +185,7 @@ const executionBoard = (() => {
 
   function renderPlan() {
     const { plan, legacy } = snapshot;
-    const intro = {
+    const intro = snapshot.remote_role !== "execution" && {
       tech_task: ["请先完成 TECH-001 技术任务。", "wave", "推进技术任务"],
       resume: ["项目当前暂停。", "resume", "恢复编排"],
       project_gate: ["请先在编排层确认 G1 技术定型。", "g1", "打开编排门禁"],
@@ -194,7 +194,9 @@ const executionBoard = (() => {
       <div class="exec-between">
         <h2>执行计划 <small>r${plan.revision_seq}${plan.demo ? " · 本地示例" : ""}</small></h2>
         ${intro && !plan.error ? `<button class="btn btn-sm" type="button" data-exec-action="${intro[1]}">${intro[2]}</button>` : ""}
+        ${snapshot.remote_role ? btn("sync") : ""}
       </div>
+      ${snapshot.remote_role ? `<p class="exec-note">共享目录试点 · ${snapshot.remote_role === "execution" ? "执行端" : "编排端"}</p>` : ""}
       ${plan.error ? `<p class="exec-error" role="alert">${esc(plan.error)}</p>` : ""}
       ${plan.ownership_blocker ? `<p class="exec-note">${esc(plan.ownership_blocker.message)} 当前计划不能接管。</p>` : ""}
       ${legacy ? `<p class="exec-note">首版历史 · ${esc(legacy.group_id)} · ${esc(labels[legacy.delivery_status] || "处理中")} · 仅本地包</p>` : ""}
@@ -291,7 +293,7 @@ const executionBoard = (() => {
     const tid = item.task_id;
     const artifact = item.artifact;
     const group = activeGroup();
-    const enabled = group.mutable && !group.delivery && !group.pending_review;
+    const enabled = group.mutable && !group.delivery && !group.pending_review && snapshot.remote_role !== "orchestrator";
     const block = item.blocking && !item.blocking.resolved_at ? item.blocking : null;
     let actions = "";
     if (enabled && item.can_claim) {
@@ -357,15 +359,17 @@ const executionBoard = (() => {
     } else if (group.pending_review) {
       action = renderReview(group, "resolve");
     } else if (!candidate) {
-      action = group.blockers.length
+      action = snapshot.remote_role === "orchestrator" ? '<p class="exec-note">等待执行端交付。收到文件后同步 E1/E8。</p>'
+        : group.blockers.length
         ? `<p class="exec-note">合流等待 ${esc(group.blockers.join("、"))}</p>`
         : btn("candidate");
     } else if (!delivery) {
       action = btn("deliver") + renderReview(group, "rejectpackage");
     } else if (position === 0) {
-      action = btn("receive");
+      action = snapshot.remote_role === "execution" ? '<p class="exec-note">等待编排端技术接收。</p>' : btn("receive");
     } else if (position === 1) {
-      action = btn("activate") + renderReview(group, "rejectmilestone");
+      action = snapshot.remote_role === "execution" ? '<p class="exec-note">等待编排端人工批准并生效。</p>'
+        : btn("activate") + renderReview(group, "rejectmilestone");
     } else {
       action = `<p class="exec-note">已批准 · ${esc(delivery.milestone_id)}</p>`;
     }
@@ -402,6 +406,7 @@ const executionBoard = (() => {
   }
 
   function renderReview(group, action) {
+    if (snapshot.remote_role) return "";
     const field = (name) => `${group.group_id}:${action}:${name}`;
     const option = (name, value, label) => `<option value="${esc(value)}" ${drafts.get(field(name)) === value ? "selected" : ""}>${esc(label)}</option>`;
     const pending = group.pending_review;
@@ -441,7 +446,7 @@ const executionBoard = (() => {
   async function apply(action, taskId) {
     if (busy || !selection || !snapshot) return;
     const current = selection;
-    const group = ["dispatch", "replan"].includes(action) ? null : activeGroup();
+    const group = ["dispatch", "replan", "sync"].includes(action) ? null : activeGroup();
     const body = { spec_version: snapshot.spec_version };
     if (action === "dispatch") Object.assign(body, { group_id: taskId, plan_revision: snapshot.plan.revision_seq });
     if (action === "replan") {
@@ -500,6 +505,12 @@ const executionBoard = (() => {
     try {
       const data = await apiPost(`${current.url}/${action}`, body);
       if (current !== selection) return;
+      if (action === "sync") {
+        notice = `同步完成 · 接收 ${data.received} · 确认 ${data.confirmed} · 待确认 ${data.pending}`;
+        error = data.errors.map(({ file, reason }) => file ? `${file} · ${reason}` : reason).join(" · ");
+        await refresh(true);
+        return;
+      }
       if (data.last_event_seq >= snapshot.last_event_seq) snapshot = data;
       if (action === "dispatch" && snapshot.groups[taskId]) selectedGroupId = taskId;
       drafts.delete(taskId);

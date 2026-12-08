@@ -1,0 +1,51 @@
+# E1/E8 双进程共享目录试点
+
+试点沿用 [执行层模板](execution_layer_template.md) 的业务状态机和 [P0 检查契约](execution_check_contract.md)。编排端持有 DAG、规格、写域上限与工程主工作区。执行端使用独立应用进程、SQLite 和工作区，预载同一不可变交接与模板。两端使用 `--mock` 并且只监听本机回环地址。
+
+## 启动与操作
+
+准备一个新的绝对路径目录，其中两端各有独立的 `state_root`、`workspace_root`，另有一个共用的 `spool`。两端的启动环境各设置同样的 `SE_ORCHESTRATOR_KEY` 与 `SE_EXECUTION_KEY` 值。通过 `python -c "import secrets; print(secrets.token_hex(32))"` 分别为两个方向生成独立密钥。环境变量名可以修改，密钥值存放在进程环境中。
+
+```yaml
+state_root: <绝对路径>/orchestrator/state
+workspace_root: <绝对路径>/orchestrator/workspace
+execution_remote:
+  role: orchestrator
+  project_id: xiyou-nverguo
+  spec_version: v1.0.0
+  channel_id: <本次试点的唯一标识>
+  directory: <绝对路径>/spool
+  send_key_env: SE_ORCHESTRATOR_KEY
+  receive_key_env: SE_EXECUTION_KEY
+```
+
+另存一份执行端配置，将状态和工作区目录中的 `orchestrator` 改为 `execution`，保留同一共享 `directory` 和 `channel_id`，设 `role: execution`，并交换收发密钥变量名。在仓库根目录分别启动两端。
+
+```powershell
+python app.py --mock --execution-demo --config <编排端配置.yaml> --port 8000
+python app.py --mock --execution-demo --config <执行端配置.yaml> --port 8001
+```
+
+1. 在编排端批准 G1，推进一次波次完成 TECH-001，派发第一组，再点执行看板的「同步 E1/E8」发布 E1。执行端同步后才可领取这一组。
+2. 在执行端生产程序、叙事和落地件，按既有规则审批，创建候选并人工终验交付。依次同步执行端、编排端，编排端收到 `DELIVERED`。此时再次同步执行端可读到消费确认，工程仍未变更。
+3. 编排端运行技术接收，隔离导入并验证实际 Git 候选树。成功后状态变为 `TECH_ACCEPTED`。同步编排端再同步执行端，下游仍在等待。项目构建及冒烟显示 `NOT_RUN`。
+4. 编排端人工确认里程碑，候选经现有快进流程进入编排主工程后发出生效回执。同步两端，执行端显示生效。第二组还须由编排端派发 E1，随后执行端才能领取。
+
+同一入口可用 `POST /api/projects/{project_id}/execution/sync` 和空 JSON 对象触发同步。返回接收数、重放数、消费确认数、待确认数和校验错误。同步由请求触发。以下回归命令会启动两份临时应用并在结束后关闭。
+
+```powershell
+python -B -m unittest discover -s tests -p test_execution_remote.py -v
+```
+
+## 发送权与消费确认
+
+| 消息 | 发送方与约束 |
+| --- | --- |
+| E1 `group_dispatched` | 编排端现有派发路径签发。信封包含现有清单、授权 ID、图与清单修订，附件包含技术基线、写域以及已核验的外部前置引用。执行端按同版交接与模板重建授权形状，核对契约摘要及范围，并验证所依赖的上游生效回执。 |
+| E8 `task_package_delivered` | 执行端人工终验后发送候选索引、件版本、摘要、文件字节和证据。编排端核对当前 E1 授权、批准版本索引、必需输出、输入指纹、落地版本、写域和实际文件摘要。消费落盘后为 `DELIVERED`。 |
+| E8 `task_package_tech_result` | 编排端运行既有技术接收生成，绑定候选、包与集成基线。结果为技术接收或技术拒收。 |
+| E8 `project_review_result` | 编排端完成现有里程碑人工批准及 Git 合入后发出。执行端以项目、规格、授权、修订、候选、包、技术接收记录和里程碑匹配生效回执，并拒绝过期序号。 |
+
+现有 `exec-v2` 事件置于 `exec-e1-e8-spool/v1` 信封中。发送方同事务记录业务状态、事件和待发送数据，使用同目录临时文件及原子替换发布。接收方核对方向 HMAC-SHA256、项目及规格，在同一 SQLite 事务记录业务状态、审计和事件 ID/消息摘要，事务提交后写消费确认。确认同样经过方向认证并绑定事件及消息摘要。确认缺失可用同一事件重发，已落盘的再次接收只补写确认。单文件上限 16 MiB，试点保留已确认的消息文件和 SQLite 记录，便于重放验证。
+
+试点运行在两个受信任的本地进程中。方向 HMAC 为共享秘密，持有验证密钥的进程也能计算 MAC。部署方需限制目录读写权限，产物字节未经传输加密。生产联调还需编排方确认跨机身份与签发权限、密钥分发和轮换、共享存储权限与持久性、消息限额、保留窗口和在线撤销。两端固定同一项目的独立初始规格、技术档案和初始计划，单进程独占各自的状态和工作区目录。换版或撤销时停止旧通道，后续须用新通道重新授权，旧远程在途交付不能续用。本试点不提供带父版本的远程迁移、重排或交付后撤回返工，现有同进程入口继续支持原流程。
