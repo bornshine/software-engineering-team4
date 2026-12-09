@@ -17,6 +17,20 @@
 
 ---
 
+## ✦ 一键联调：第一层 + 第二层全链路可视化工作台（推荐）
+
+```bash
+# 单端口同时启动第一层（讨论策划）与第二层（编排执行），支持一键送入编排与变更单 CR 回流 Delta RFC
+python studio_app.py --mock --demo-seed --port 8080
+```
+
+* 访问 `http://127.0.0.1:8080/` 即可在同一页面顶栏实时切换 **01 第一层 · 讨论策划** ⇄ **02 第二层 · 编排执行**（同时保留 `/deliberation/` 与 `/orchestrator/` 独立路由，原有 `deliberation_app.py` 与 `app.py` 独立启动方式 100% 兼容）：
+  * **正向交接（L1 → L2）**：第一层 Step 5 点击「确认定稿并导出」后，直接点击 **「✦ 送入第二层编排 →」**（或顶栏居中金标推送按钮 /「项目链路」面板）自动载入或 Delta 升版至第二层，并跳转展开 DAG 与 CPM；第二层交接包下拉框也会自动发现 `handoff/` 下的讨论层产出；
+  * **反向回流（L2 → L1）**：在第二层「发起变更单 CR」弹窗中点击 **「✦ 导出并回流第一层 Delta RFC →」**，自动导出 `change_request.yaml` 并直接拉起第一层 Delta RFC 升版流程（Tier A 自动出新版待定稿）；
+  * **双层模型配置共享**：顶栏「双层模型」直接绑定活体第一层与第二层 `WorkerRegistry`，保存即热生效。
+
+---
+
 ## ⭐ 给第二层（编排器）开发者的快速对接入口
 
 * **固定输出接口契约（必读）**：**[docs/layer1_to_orchestrator_contract.md](docs/layer1_to_orchestrator_contract.md)**
@@ -168,6 +182,9 @@ software-engineering-team4/
 ├── requirements.txt
 ├── .gitignore
 ├── deliberation_app.py                                    # 第一层讨论层工作台启动入口（默认端口 8765）
+├── studio_app.py                                          # 第一层 + 第二层统一全链路可视化工作台入口（默认端口 8080）
+├── studio/                                                # 双层统一服务器与跨层桥接接口（/api/studio/*）
+├── studio_frontend/                                       # 双层统一工作台顶栏外壳与跨层链路看板前端
 ├── deliberation_runtime.yaml                              # 第一层运行与模型配置
 ├── deliberation/                                          # 第一层讨论层核心引擎
 │   ├── step0_boundary.py ~ step5_handoff.py               # Step 0~5 全链路（定界 / 抽卡 / 骨架 / 填充 / 审计 / 交付）

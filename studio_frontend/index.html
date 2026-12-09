@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>沉静牌桌 · 全链路双层工作台 (讨论层 ⇄ 编排层)</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="studio-shell">
+    <header class="studio-bar">
+      <div class="studio-left">
+        <span class="studio-suit" aria-hidden="true">✦</span>
+        <span class="studio-brand">全链路工作台</span>
+        <span id="studio-mode-pill" class="studio-pill">MOCK</span>
+      </div>
+
+      <nav class="pipeline-nav" aria-label="双层工作流切换">
+        <button id="btn-layer-delib" class="layer-tab active" type="button" data-layer="deliberation">
+          <span class="layer-idx">01</span>
+          <span class="layer-name">第一层 · 讨论策划</span>
+          <span id="l1-status-badge" class="layer-badge">加载中…</span>
+        </button>
+
+        <button id="btn-bridge-push" class="bridge-connector" type="button" title="当前无待推送交接包">
+          <span class="bridge-arrow" id="bridge-arrow-text">──→</span>
+        </button>
+
+        <button id="btn-layer-orch" class="layer-tab" type="button" data-layer="orchestrator">
+          <span class="layer-idx">02</span>
+          <span class="layer-name">第二层 · 编排执行</span>
+          <span id="l2-status-badge" class="layer-badge">加载中…</span>
+        </button>
+      </nav>
+
+      <div class="studio-right">
+        <div class="links-wrap">
+          <button id="btn-links-toggle" class="studio-btn" type="button" aria-expanded="false">
+            <span>项目链路</span>
+            <span id="links-count-pill" class="count-dot">0</span>
+          </button>
+          <div id="links-popover" class="links-popover hidden" role="dialog" aria-label="跨层项目链路总览">
+            <div class="popover-head">
+              <div>
+                <strong>跨层项目链路</strong>
+                <span class="popover-sub">第一层交接包与第二层编排状态实时对照</span>
+              </div>
+              <button id="btn-links-refresh" class="studio-btn btn-xs" type="button">刷新</button>
+            </div>
+            <div id="links-list" class="links-list"></div>
+          </div>
+        </div>
+        <button id="btn-studio-models" class="studio-btn" type="button" title="统一配置第一层与第二层模型">双层模型</button>
+      </div>
+    </header>
+
+    <main class="studio-stage">
+      <iframe
+        id="frame-deliberation"
+        class="layer-frame active"
+        src="/deliberation/"
+        title="第一层 · 讨论层策划牌桌"
+      ></iframe>
+      <iframe
+        id="frame-orchestrator"
+        class="layer-frame"
+        src="/orchestrator/"
+        title="第二层 · 编排层与执行层控制台"
+      ></iframe>
+    </main>
+
+    <div id="studio-toast-root" class="studio-toast-root"></div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

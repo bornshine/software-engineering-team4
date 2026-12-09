@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>编排层 · 沉静牌桌工程台 (Orchestration Plane v5.0)</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -34,7 +34,8 @@
 
         <div class="top-right">
           <div class="ctrl-group">
-            <select id="fixture-select" class="compact-select" title="选择内置交接包加载或升版"></select>
+            <button id="btn-back-deliberation" class="quiet-btn hidden" type="button" title="返回第一层查看或修改当前项目策划案">← 讨论层</button>
+            <select id="fixture-select" class="compact-select" title="选择讨论层产出或内置交接包加载/升版"></select>
             <button id="btn-load-fixture" class="quiet-btn gold-outline" type="button">加载 / 升版</button>
             <button id="btn-reset-v1" class="quiet-btn" type="button" title="重新从 v1.0.0 全新初始化">重置 v1.0.0</button>
           </div>
@@ -207,7 +208,7 @@
     </div>
   </div>
 
-  <script src="/execution.js"></script>
-  <script src="/app.js"></script>
+  <script src="execution.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>
