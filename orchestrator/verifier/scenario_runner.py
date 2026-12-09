@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import json
-import re
+import os
+import subprocess
+import tempfile
+import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
+from ..handoff_loader import stable_json_sha256
 from ..schemas import (
     HandoffBundle,
     OrchestratorError,
@@ -16,6 +20,80 @@ from ..schemas import (
     SystemDeliverable,
 )
 from ..tech_bootstrap import get_scenario_dir
+from ..workers.api_worker import extract_json_object
+
+
+def _author_scenarios_via_llm(
+    bundle: HandoffBundle,
+    sys_item: SystemDeliverable,
+    contract: StateEventsContract,
+    qa_config: Dict[str, Any],
+    *,
+    force_revision_note: str = "",
+) -> List[ScenarioSpec]:
+    """真实模式下由独立 QA 模型（绝不接触作者代码）编写声明式 scenario/v1 验收场景。"""
+    key_env = str(qa_config.get("api_key_env") or "").strip()
+    api_key = (
+        str(qa_config.get("api_key") or "").strip()
+        or (os.environ.get(key_env, "").strip() if key_env else "")
+        or os.environ.get("QA_API_KEY")
+        or os.environ.get("OPENAI_API_KEY", "")
+    )
+    if not api_key:
+        raise RuntimeError("未配置 QA_API_KEY / OPENAI_API_KEY，无法调用独立 QA 模型编写验收场景")
+
+    model_name = str(qa_config.get("model") or "gpt-4o-mini")
+    api_base = (
+        str(qa_config.get("api_base") or "").strip()
+        or os.environ.get("QA_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "https://api.openai.com/v1"
+    ).rstrip("/")
+
+    rel_adrs = [
+        a.model_dump(mode="json")
+        for a in bundle.adr_records
+        if sys_item.req_id in a.impacted_refs or sys_item.linked_gdd_ref in a.impacted_refs
+    ]
+    ac_list = [{"ac_id": f"{sys_item.req_id}-AC{i}", "text": txt} for i, txt in enumerate(sys_item.acceptance_criteria, start=1)]
+    user_payload = {
+        "req_id": sys_item.req_id,
+        "requirement": sys_item.model_dump(mode="json"),
+        "acceptance_criteria": ac_list,
+        "contract_states": [s.model_dump(mode="json") for s in contract.states],
+        "contract_events": [e.model_dump(mode="json") for e in contract.events],
+        "contract_inputs": [i.model_dump(mode="json") for i in contract.inputs if i.req_id == sys_item.req_id],
+        "relevant_adrs": rel_adrs,
+        "revision_note": force_revision_note,
+    }
+    sys_prompt = (
+        "你是独立 QA 场景设计师。只根据需求卡、共享契约和 ADR 编写可机读的 scenario/v1 验收场景。"
+        "必须覆盖 acceptance_criteria 中的每一条 ac_id；只能引用契约内声明的状态、事件和输入 ID。"
+        '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
+    )
+    body = json.dumps(
+        {
+            "model": model_name,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+            "temperature": 0.1,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api_base}/chat/completions",
+        data=body,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    parsed = extract_json_object(raw["choices"][0]["message"]["content"])
+    raw_list = parsed.get("scenarios") or []
+    return [ScenarioSpec.model_validate(item) for item in raw_list]
 
 
 def author_scenarios_for_sys(
@@ -25,99 +103,121 @@ def author_scenarios_for_sys(
     target_root: Path,
     *,
     force_revision_note: str = "",
+    is_mock_mode: bool = True,
+    qa_config: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[ScenarioSpec], List[str]]:
     """
     §8.1：由独立 QA 会话编写声明式验收场景（不读取作者代码），写入 game/tests/scenarios/<req_id>/。
-    作者对其只读；编排器校验每个 ac_id 被覆盖且所有状态/事件/输入来自共享契约。
+    - 真实模式（is_mock_mode=False 且配置 QA Key）：调独立 QA 模型生成并经硬契约校验；
+    - Mock / 离线模式：按契约确定性生成（兼容西游女儿国与任意新项目）。
     """
     req_id = sys_item.req_id
-    req_inputs = [i for i in contract.inputs if i.req_id == req_id]
-    first_input = req_inputs[0].id if req_inputs else None
-    second_input = req_inputs[1].id if len(req_inputs) > 1 else first_input
-    exposed_states = [s.id for s in sys_item.exposed_state_ids]
-    emitted_events = [e.id for e in sys_item.emitted_event_ids]
-    all_contract_events = {e.id for e in contract.events}
-
     scenarios: List[ScenarioSpec] = []
-    for idx, ac_text in enumerate(sys_item.acceptance_criteria, start=1):
-        ac_id = f"{req_id}-AC{idx}"
-        scen_id = f"{req_id}-S{idx:02d}"
 
-        if "ST_WATER_CURSE_STAGE" in exposed_states and idx == 1:
-            spec = ScenarioSpec(
-                scenario_id=scen_id,
-                req_id=req_id,
-                covers=[ac_id],
-                initial_state={"ST_WATER_CURSE_STAGE": 0},
-                steps=[
-                    ScenarioStep(frame=1, actions=[{"inject_event": "EVT_DRINK_RIVER_WATER"}]),
-                    ScenarioStep(frame=2, actions=[{"input": first_input or "IN_CHOOSE_CONCEAL"}]),
-                    ScenarioStep(frame=3, actions=[{"input": first_input or "IN_CHOOSE_CONCEAL"}]),
-                ],
-                expect=ScenarioExpect(
-                    final_state={"ST_WATER_CURSE_STAGE": 3},
-                    events_include=["EVT_DRINK_RIVER_WATER"],
-                    events_exclude=[],
-                ),
-            )
-        elif "ST_WATER_CURSE_STAGE" in exposed_states and "EVT_BREAK_CURSE" in emitted_events:
-            excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
-            spec = ScenarioSpec(
-                scenario_id=scen_id,
-                req_id=req_id,
-                covers=[ac_id],
-                initial_state={"ST_WATER_CURSE_STAGE": 3},
-                steps=[
-                    ScenarioStep(
-                        frame=1,
-                        actions=[
-                            {"inject_event": "EVT_BREAK_CURSE"},
-                            {"inject_event": "EVT_DEBATE_EXPOSED"},
-                        ],
-                    )
-                ],
-                expect=ScenarioExpect(
-                    final_state={"ST_WATER_CURSE_STAGE": 0},
-                    events_include=["EVT_BREAK_CURSE"],
-                    events_exclude=excl,
-                ),
-            )
-        elif "ST_COURT_SUSPICION" in exposed_states and idx == 1:
-            spec = ScenarioSpec(
-                scenario_id=scen_id,
-                req_id=req_id,
-                covers=[ac_id],
-                initial_state={"ST_COURT_SUSPICION": 10},
-                steps=[
-                    ScenarioStep(frame=1, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "valid_proof"}]),
-                    ScenarioStep(frame=2, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                    ScenarioStep(frame=3, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                    ScenarioStep(frame=4, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                    ScenarioStep(frame=5, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
-                ],
-                expect=ScenarioExpect(
-                    final_state={"ST_COURT_SUSPICION": 100},
-                    events_include=["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in emitted_events else [],
-                    events_exclude=[],
-                ),
-            )
-        else:
-            init_state = {st: 0 for st in exposed_states}
-            step_actions: List[Dict[str, str]] = []
-            if second_input:
-                step_actions.append({"input": second_input})
-            elif emitted_events:
-                step_actions.append({"inject_event": emitted_events[0]})
-            spec = ScenarioSpec(
-                scenario_id=scen_id,
-                req_id=req_id,
-                covers=[ac_id],
-                initial_state=init_state,
-                steps=[ScenarioStep(frame=1, actions=step_actions)] if step_actions else [],
-                expect=ScenarioExpect(final_state=dict(init_state), events_include=[], events_exclude=[]),
+    if not is_mock_mode and qa_config is not None:
+        key_env = str(qa_config.get("api_key_env") or "").strip()
+        has_key = bool(
+            str(qa_config.get("api_key") or "").strip()
+            or (os.environ.get(key_env, "").strip() if key_env else "")
+            or os.environ.get("QA_API_KEY")
+            or os.environ.get("OPENAI_API_KEY")
+        )
+        if has_key:
+            scenarios = _author_scenarios_via_llm(
+                bundle,
+                sys_item,
+                contract,
+                qa_config,
+                force_revision_note=force_revision_note,
             )
 
-        scenarios.append(spec)
+    if not scenarios:
+        req_inputs = [i for i in contract.inputs if i.req_id == req_id]
+        first_input = req_inputs[0].id if req_inputs else None
+        second_input = req_inputs[1].id if len(req_inputs) > 1 else first_input
+        exposed_states = [s.id for s in sys_item.exposed_state_ids]
+        emitted_events = [e.id for e in sys_item.emitted_event_ids]
+        all_contract_events = {e.id for e in contract.events}
+
+        for idx, _ac_text in enumerate(sys_item.acceptance_criteria, start=1):
+            ac_id = f"{req_id}-AC{idx}"
+            scen_id = f"{req_id}-S{idx:02d}"
+
+            if "ST_WATER_CURSE_STAGE" in exposed_states and idx == 1:
+                spec = ScenarioSpec(
+                    scenario_id=scen_id,
+                    req_id=req_id,
+                    covers=[ac_id],
+                    initial_state={"ST_WATER_CURSE_STAGE": 0},
+                    steps=[
+                        ScenarioStep(frame=1, actions=[{"inject_event": "EVT_DRINK_RIVER_WATER"}]),
+                        ScenarioStep(frame=2, actions=[{"input": first_input or "IN_CHOOSE_CONCEAL"}]),
+                        ScenarioStep(frame=3, actions=[{"input": first_input or "IN_CHOOSE_CONCEAL"}]),
+                    ],
+                    expect=ScenarioExpect(
+                        final_state={"ST_WATER_CURSE_STAGE": 3},
+                        events_include=["EVT_DRINK_RIVER_WATER"],
+                        events_exclude=[],
+                    ),
+                )
+            elif "ST_WATER_CURSE_STAGE" in exposed_states and "EVT_BREAK_CURSE" in emitted_events:
+                excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
+                spec = ScenarioSpec(
+                    scenario_id=scen_id,
+                    req_id=req_id,
+                    covers=[ac_id],
+                    initial_state={"ST_WATER_CURSE_STAGE": 3},
+                    steps=[
+                        ScenarioStep(
+                            frame=1,
+                            actions=[
+                                {"inject_event": "EVT_BREAK_CURSE"},
+                                {"inject_event": "EVT_DEBATE_EXPOSED"},
+                            ],
+                        )
+                    ],
+                    expect=ScenarioExpect(
+                        final_state={"ST_WATER_CURSE_STAGE": 0},
+                        events_include=["EVT_BREAK_CURSE"],
+                        events_exclude=excl,
+                    ),
+                )
+            elif "ST_COURT_SUSPICION" in exposed_states and idx == 1:
+                spec = ScenarioSpec(
+                    scenario_id=scen_id,
+                    req_id=req_id,
+                    covers=[ac_id],
+                    initial_state={"ST_COURT_SUSPICION": 10},
+                    steps=[
+                        ScenarioStep(frame=1, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "valid_proof"}]),
+                        ScenarioStep(frame=2, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
+                        ScenarioStep(frame=3, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
+                        ScenarioStep(frame=4, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
+                        ScenarioStep(frame=5, actions=[{"input": first_input or "IN_SUBMIT_EVIDENCE", "mode": "bad_forged"}]),
+                    ],
+                    expect=ScenarioExpect(
+                        final_state={"ST_COURT_SUSPICION": 100},
+                        events_include=["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in emitted_events else [],
+                        events_exclude=[],
+                    ),
+                )
+            else:
+                init_state = {st: 0 for st in exposed_states}
+                step_actions: List[Dict[str, str]] = []
+                if second_input:
+                    step_actions.append({"input": second_input})
+                elif emitted_events:
+                    step_actions.append({"inject_event": emitted_events[0]})
+                spec = ScenarioSpec(
+                    scenario_id=scen_id,
+                    req_id=req_id,
+                    covers=[ac_id],
+                    initial_state=init_state,
+                    steps=[ScenarioStep(frame=1, actions=step_actions)] if step_actions else [],
+                    expect=ScenarioExpect(final_state=dict(init_state), events_include=[], events_exclude=[]),
+                )
+
+            scenarios.append(spec)
 
     validate_scenarios(scenarios, sys_item, contract)
 
@@ -194,69 +294,287 @@ def load_scenarios_from_dir(root: Path, req_id: str) -> List[ScenarioSpec]:
     return [ScenarioSpec.model_validate(item) for item in data.get("scenarios", [])]
 
 
+def _run_via_external_harness(
+    scenarios: List[ScenarioSpec],
+    workdir: Path,
+    replay_cmd: str,
+    timeout_sec: int = 60,
+) -> Tuple[bool, List[str], List[Dict[str, Any]], str]:
+    """
+    真实执行通道：调用 tech_profile.runtime_harness['scenario_replay'] 声明的命令桩，
+    把每个 scenario/v1 文件交给游戏工程自己的真实回放器运行并校验退出码与 JSON 结果。
+    """
+    errors: List[str] = []
+    per_results: List[Dict[str, Any]] = []
+    log_lines: List[str] = []
+    with tempfile.TemporaryDirectory(prefix="orch_scen_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for sc in scenarios:
+            scen_file = tmp_root / f"{sc.scenario_id}.json"
+            scen_file.write_text(json.dumps(sc.model_dump(mode="json"), ensure_ascii=False, indent=2), encoding="utf-8")
+            cmd = (
+                replay_cmd.replace("{scenario_file}", f'"{scen_file}"')
+                if "{scenario_file}" in replay_cmd
+                else f'{replay_cmd} "{scen_file}"'
+            )
+            sc_errors: List[str] = []
+            exit_code: Optional[int] = None
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(workdir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                )
+                exit_code = proc.returncode
+                log_lines.append(f"=== {sc.scenario_id} (exit={exit_code}) ===\nCMD: {cmd}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+            except subprocess.TimeoutExpired:
+                sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩超时 ({timeout_sec}s)")
+                log_lines.append(f"=== {sc.scenario_id} (TIMEOUT {timeout_sec}s) ===\nCMD: {cmd}")
+            except Exception as exc:
+                sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩启动失败: {exc}")
+                log_lines.append(f"=== {sc.scenario_id} (ERROR) ===\nCMD: {cmd}\n{exc}")
+            else:
+                if proc.returncode != 0:
+                    detail = (proc.stderr or proc.stdout or "").strip()[:300]
+                    sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩失败 (exit={proc.returncode}) {detail}")
+                else:
+                    out_txt = (proc.stdout or "").strip()
+                    if out_txt.startswith("{"):
+                        try:
+                            parsed = json.loads(out_txt)
+                            if parsed.get("passed") is False:
+                                for err_msg in parsed.get("errors") or ["回放器返回 passed=false"]:
+                                    sc_errors.append(f"{sc.scenario_id}: {err_msg}")
+                        except Exception:
+                            pass
+            errors.extend(sc_errors)
+            per_results.append({
+                "scenario_id": sc.scenario_id,
+                "covers": list(sc.covers),
+                "passed": len(sc_errors) == 0,
+                "exit_code": exit_code,
+                "errors": sc_errors,
+            })
+
+    return len(errors) == 0, errors, per_results, "\n".join(log_lines)
+
+
+def _apply_generic_transition_rules(
+    sc: ScenarioSpec,
+    transitions: List[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """
+    通用数据驱动状态迁移解释器：支持任意 2D 游戏在 sys-*_system.json 中声明 transitions 规则表，
+    彻底摆脱对单个案例状态名的硬编码依赖。
+    """
+    state = dict(sc.initial_state)
+    emitted: List[str] = []
+    for step in sc.steps:
+        for act in step.actions:
+            act_input = act.get("input")
+            act_event = act.get("inject_event")
+            if act_event:
+                emitted.append(act_event)
+            for rule in transitions:
+                if rule.get("on_input") and rule.get("on_input") != act_input:
+                    continue
+                if rule.get("on_event") and rule.get("on_event") != act_event:
+                    continue
+                if rule.get("mode") and rule.get("mode") != act.get("mode"):
+                    continue
+                # 检查前置条件 when_state
+                when_st = rule.get("when_state") or {}
+                if any(state.get(k) != v for k, v in when_st.items()):
+                    continue
+                for k, expr in (rule.get("set_state") or {}).items():
+                    if isinstance(expr, str) and (expr.startswith("+") or expr.startswith("-")):
+                        cur = int(state.get(k, 0))
+                        nxt = cur + int(expr)
+                        bounds = rule.get("clamp", {}).get(k)
+                        if isinstance(bounds, list) and len(bounds) == 2:
+                            nxt = max(int(bounds[0]), min(int(bounds[1]), nxt))
+                        state[k] = nxt
+                    else:
+                        state[k] = expr
+                for ev in rule.get("emit_events") or ([] if not rule.get("emit_event") else [rule["emit_event"]]):
+                    emitted.append(str(ev))
+    return state, emitted
+
+
+def run_scenarios_replay_with_evidence(
+    scenarios: List[ScenarioSpec],
+    workdir: Path,
+    req_id: str,
+    *,
+    replay_cmd: Optional[str] = None,
+    is_mock_mode: bool = True,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """
+    §5.5 确定性场景回放测试桩（双通道 + P0 证据输出）：
+    返回 (passed, errors, evidence_dict)，明确区分 run_mode 为 REAL / MOCK / NONE。
+    """
+    scenario_ids = [sc.scenario_id for sc in scenarios]
+    ac_coverage = sorted({ac for sc in scenarios for ac in sc.covers})
+    bundle_sha = stable_json_sha256([sc.model_dump(mode="json") for sc in scenarios]) if scenarios else ""
+
+    if not scenarios:
+        err = f"{req_id} 缺少独立验收场景文件。"
+        return False, [err], {
+            "req_id": req_id,
+            "run_mode": "NONE",
+            "scenario_ids": [],
+            "scenario_bundle_sha256": "",
+            "ac_coverage": [],
+            "per_scenario_results": [],
+            "errors": [err],
+            "run_log": "",
+        }
+
+    if not is_mock_mode and replay_cmd and str(replay_cmd).strip():
+        ok, errs, per_results, run_log = _run_via_external_harness(scenarios, workdir, str(replay_cmd).strip())
+        return ok, errs, {
+            "req_id": req_id,
+            "run_mode": "REAL",
+            "replay_cmd": str(replay_cmd).strip(),
+            "scenario_ids": scenario_ids,
+            "scenario_bundle_sha256": bundle_sha,
+            "ac_coverage": ac_coverage,
+            "per_scenario_results": per_results,
+            "errors": errs,
+            "run_log": run_log[:4000],
+        }
+
+    impl_path = workdir / "game" / "src" / "systems" / req_id.lower() / f"{req_id.lower()}_system.json"
+    if not impl_path.exists():
+        if replay_cmd and str(replay_cmd).strip():
+            ok, errs, per_results, run_log = _run_via_external_harness(scenarios, workdir, str(replay_cmd).strip())
+            return ok, errs, {
+                "req_id": req_id,
+                "run_mode": "REAL",
+                "replay_cmd": str(replay_cmd).strip(),
+                "scenario_ids": scenario_ids,
+                "scenario_bundle_sha256": bundle_sha,
+                "ac_coverage": ac_coverage,
+                "per_scenario_results": per_results,
+                "errors": errs,
+                "run_log": run_log[:4000],
+            }
+        err = f"缺少系统实现文件: {impl_path.relative_to(workdir).as_posix()}"
+        return False, [err], {
+            "req_id": req_id,
+            "run_mode": "MOCK",
+            "scenario_ids": scenario_ids,
+            "scenario_bundle_sha256": bundle_sha,
+            "ac_coverage": ac_coverage,
+            "per_scenario_results": [],
+            "errors": [err],
+            "run_log": "",
+        }
+
+    impl_data = json.loads(impl_path.read_text(encoding="utf-8"))
+    declared_inputs = set(impl_data.get("inputs", []))
+    custom_transitions = impl_data.get("transitions")
+    errors: List[str] = []
+    per_results: List[Dict[str, Any]] = []
+
+    for sc in scenarios:
+        sc_errors: List[str] = []
+        for step in sc.steps:
+            for act in step.actions:
+                if "input" in act and declared_inputs and act["input"] not in declared_inputs:
+                    sc_errors.append(f"{sc.scenario_id}: 系统实现未声明输入 {act['input']}")
+
+        if isinstance(custom_transitions, list) and custom_transitions:
+            state, emitted = _apply_generic_transition_rules(sc, custom_transitions)
+        else:
+            state = dict(sc.initial_state)
+            emitted = []
+            broken_curse = False
+
+            for step in sc.steps:
+                frame_events: Set[str] = set()
+                for act in step.actions:
+                    if "inject_event" in act:
+                        frame_events.add(act["inject_event"])
+                    if act.get("input", "").startswith("IN_CONCEAL") or act.get("input", "").startswith("IN_CHOOSE_CONCEAL"):
+                        if "ST_WATER_CURSE_STAGE" in state and not broken_curse:
+                            state["ST_WATER_CURSE_STAGE"] = min(3, int(state["ST_WATER_CURSE_STAGE"]) + 1)
+                    elif "IN_SUBMIT" in act.get("input", "") and "ST_COURT_SUSPICION" in state:
+                        mode = act.get("mode", "bad_forged")
+                        delta = -15 if mode == "valid_proof" else 25
+                        state["ST_COURT_SUSPICION"] = max(0, min(100, int(state["ST_COURT_SUSPICION"]) + delta))
+                        if state["ST_COURT_SUSPICION"] >= 100:
+                            frame_events.add("EVT_DEBATE_EXPOSED")
+
+                # ADR-001：同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时强制优先破咒
+                if "EVT_BREAK_CURSE" in frame_events:
+                    broken_curse = True
+                    if "ST_WATER_CURSE_STAGE" in state:
+                        state["ST_WATER_CURSE_STAGE"] = 0
+                    emitted.append("EVT_BREAK_CURSE")
+                else:
+                    for ev in sorted(frame_events):
+                        emitted.append(ev)
+                        if ev == "EVT_DRINK_RIVER_WATER" and "ST_WATER_CURSE_STAGE" in state and not broken_curse:
+                            if int(state["ST_WATER_CURSE_STAGE"]) == 0:
+                                state["ST_WATER_CURSE_STAGE"] = 1
+
+        for k, expected_v in sc.expect.final_state.items():
+            if state.get(k) != expected_v:
+                sc_errors.append(f"{sc.scenario_id}: 期望 {k}={expected_v}，实际={state.get(k)}")
+        for req_ev in sc.expect.events_include:
+            if req_ev not in emitted:
+                sc_errors.append(f"{sc.scenario_id}: 期望触发事件 {req_ev} 未触发（实际={emitted}）")
+        for ban_ev in sc.expect.events_exclude:
+            if ban_ev in emitted:
+                sc_errors.append(f"{sc.scenario_id}: 禁用事件 {ban_ev} 被错误触发")
+
+        errors.extend(sc_errors)
+        per_results.append({
+            "scenario_id": sc.scenario_id,
+            "covers": list(sc.covers),
+            "passed": len(sc_errors) == 0,
+            "final_state": state,
+            "emitted_events": emitted,
+            "errors": sc_errors,
+        })
+
+    return len(errors) == 0, errors, {
+        "req_id": req_id,
+        "run_mode": "MOCK",
+        "impl_path": impl_path.relative_to(workdir).as_posix(),
+        "scenario_ids": scenario_ids,
+        "scenario_bundle_sha256": bundle_sha,
+        "ac_coverage": ac_coverage,
+        "per_scenario_results": per_results,
+        "errors": errors,
+        "run_log": "",
+    }
+
+
 def run_scenarios_replay(
     scenarios: List[ScenarioSpec],
     workdir: Path,
     req_id: str,
+    *,
+    replay_cmd: Optional[str] = None,
+    is_mock_mode: bool = True,
 ) -> Tuple[bool, List[str]]:
     """
-    §5.5 确定性场景回放测试桩（离线/mock 与结构化系统规格验证）：
-    读取作者提交的系统实现元数据并逐帧执行场景，核对状态迁移动作与期望结果。
+    §5.5 确定性场景回放测试桩（双通道）：
+    1. 真实模式（is_mock_mode=False）且存在 replay_cmd：直接调用游戏工程自己的真实回放命令桩；
+    2. 离线/Mock 模式或结构化 JSON 规格：优先执行通用数据驱动 transitions 规则表，兼容内置演示规则。
     """
-    if not scenarios:
-        return False, [f"{req_id} 缺少独立验收场景文件。"]
-
-    impl_path = workdir / "game" / "src" / "systems" / req_id.lower() / f"{req_id.lower()}_system.json"
-    if not impl_path.exists():
-        return False, [f"缺少系统实现文件: {impl_path.relative_to(workdir).as_posix()}"]
-
-    impl_data = json.loads(impl_path.read_text(encoding="utf-8"))
-    declared_inputs = set(impl_data.get("inputs", []))
-    errors: List[str] = []
-
-    for sc in scenarios:
-        state = dict(sc.initial_state)
-        emitted: List[str] = []
-        broken_curse = False
-
-        for step in sc.steps:
-            frame_events: Set[str] = set()
-            for act in step.actions:
-                if "inject_event" in act:
-                    frame_events.add(act["inject_event"])
-                if "input" in act and act["input"] not in declared_inputs:
-                    errors.append(f"{sc.scenario_id}: 系统实现未声明输入 {act['input']}")
-                if act.get("input", "").startswith("IN_CONCEAL") or act.get("input", "").startswith("IN_CHOOSE_CONCEAL"):
-                    if "ST_WATER_CURSE_STAGE" in state and not broken_curse:
-                        state["ST_WATER_CURSE_STAGE"] = min(3, int(state["ST_WATER_CURSE_STAGE"]) + 1)
-                elif "IN_SUBMIT" in act.get("input", "") and "ST_COURT_SUSPICION" in state:
-                    mode = act.get("mode", "bad_forged")
-                    delta = -15 if mode == "valid_proof" else 25
-                    state["ST_COURT_SUSPICION"] = max(0, min(100, int(state["ST_COURT_SUSPICION"]) + delta))
-                    if state["ST_COURT_SUSPICION"] >= 100:
-                        frame_events.add("EVT_DEBATE_EXPOSED")
-
-            # ADR-001：同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时强制优先破咒
-            if "EVT_BREAK_CURSE" in frame_events:
-                broken_curse = True
-                if "ST_WATER_CURSE_STAGE" in state:
-                    state["ST_WATER_CURSE_STAGE"] = 0
-                emitted.append("EVT_BREAK_CURSE")
-            else:
-                for ev in sorted(frame_events):
-                    emitted.append(ev)
-                    if ev == "EVT_DRINK_RIVER_WATER" and "ST_WATER_CURSE_STAGE" in state and not broken_curse:
-                        if int(state["ST_WATER_CURSE_STAGE"]) == 0:
-                            state["ST_WATER_CURSE_STAGE"] = 1
-
-        for k, expected_v in sc.expect.final_state.items():
-            if state.get(k) != expected_v:
-                errors.append(f"{sc.scenario_id}: 期望 {k}={expected_v}，实际={state.get(k)}")
-        for req_ev in sc.expect.events_include:
-            if req_ev not in emitted:
-                errors.append(f"{sc.scenario_id}: 期望触发事件 {req_ev} 未触发（实际={emitted}）")
-        for ban_ev in sc.expect.events_exclude:
-            if ban_ev in emitted:
-                errors.append(f"{sc.scenario_id}: 禁用事件 {ban_ev} 被错误触发")
-
-    return len(errors) == 0, errors
+    ok, errs, _ = run_scenarios_replay_with_evidence(
+        scenarios,
+        workdir,
+        req_id,
+        replay_cmd=replay_cmd,
+        is_mock_mode=is_mock_mode,
+    )
+    return ok, errs

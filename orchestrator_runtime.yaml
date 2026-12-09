@@ -82,3 +82,59 @@ estimation:
 
 test_mode:
   all_workers_mock: false             # 单测 / CI / --mock 演示设为 true
+
+execution_integration:                # SE 编排层 <-> 执行层生产联调契约配置（2026-12-08）
+  authority:
+    e1_dispatch_issuer: "orchestrator"
+    e8_tech_receive_issuer: "orchestrator"
+    e8_milestone_activation_issuer: "orchestrator"
+    e8_milestone_approver: "human_director"
+    integ_executor: "orchestrator"
+    qa_final_executor: "orchestrator"
+    g4_approver: "human_director"
+    g4_retains_release_and_reject: true
+  transport:
+    mode: "controlled_shared_directory"
+    protocol: "exec-e1-e8-spool/v1"
+    interface_version: "exec-v2"
+    sync_trigger: "request_triggered"
+    max_message_bytes: 16777216
+    max_file_bytes: 16777216
+    retention_hours: 168
+    replay_window_hours: 72
+    retry_policy:
+      max_attempts: 5
+      backoff_base_sec: 2
+    alert_owner:
+      dispatch_and_receive: "orchestrator"
+      ack_timeout: "orchestrator"
+      worker_claim_and_submit: "execution"
+    auth_and_keys:
+      pilot_mechanism: "directional_hmac_sha256_env_vars"
+      key_rotation_days: 30
+      production_cross_host_requirement: "per_role_identity_tls_and_kms_rotation"
+      artifact_confidentiality: "restricted_dir_acl_in_pilot_tls_encryption_required_in_cross_host_prod"
+    ack_semantics:
+      persist_before_ack: true
+      idempotent_once_only: true
+      reject_and_audit_conflicting_event_id: true
+  lifecycle:
+    authorization_rotation: "stop_old_channel_and_reissue_on_new_channel_for_remote_pilot"
+    same_spec_replan: "cas_by_plan_revision_and_graph_sha256_same_process_only"
+    spec_upgrade_delta: "formal_delta_rfc_clean_git_required_old_receipts_audit_only"
+    post_delivery_rework: "g4_reject_tasks_or_milestone_reject_preserves_git_history_and_revokes_old_receipt"
+    module_split_policy:
+      single_group_per_gdd_module_v1: true
+      shared_generated_owner: "orchestrator"
+      integ_trigger_when_split: "after_all_module_subpackages_accepted"
+      dependency_release_condition: "all_upstream_subpackages_milestone_active"
+  non_blocking_params:
+    pending_review_reminder_hours: 48
+    rework_dispute_window_minutes: 30
+    freeze_timeout_hours: 72
+  checks:
+    registry_path: "docs/execution_checks.v1.yaml"
+    check_version: "orch-check/1.0.0"
+    evidence_archive_subdir: "evidence"
+    audio_duration_tolerance_sec: 0.5
+    audio_clip_peak_16bit: 32767

@@ -8,9 +8,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
+from .check_registry import CHECK_VERSION
 from .git_sandbox import GitSandbox
 from .handoff_loader import compute_file_sha256
-from .schemas import GitCommitEntry, SessionState, TaskKind, TaskRecord, TaskStatus
+from .schemas import CheckEvidenceRecord, GitCommitEntry, SessionState, TaskKind, TaskRecord, TaskStatus
 from .state_store import StateStore, atomic_write_text, force_rmtree
 from .tech_bootstrap import get_scenario_dir
 
@@ -51,6 +52,8 @@ class MergeResult:
     commit: Optional[GitCommitEntry] = None
     git_sync_ok: bool = True
     error_reason: str = ""
+    build_smoke_record: Optional[CheckEvidenceRecord] = None
+    build_smoke_log_path: Optional[str] = None
 
 
 class WorkspaceManager:
@@ -272,6 +275,157 @@ class WorkspaceManager:
                 json.dumps(session.asset_schemas.model_dump(mode="json"), ensure_ascii=False, indent=2) + "\n",
             )
 
+    def run_build_and_smoke(
+        self,
+        session: SessionState,
+        *,
+        target_dir: Path,
+        stage: str,
+        target_id: str,
+        attempt: int = 1,
+        is_mock_mode: bool = True,
+        force_run: bool = False,
+        candidate_commit: Optional[str] = None,
+        candidate_tree: Optional[str] = None,
+        integration_base: Optional[str] = None,
+        timeout_sec: int = 120,
+    ) -> Tuple[bool, CheckEvidenceRecord, Optional[str]]:
+        """
+        执行 24 项 INTEG.BUILD.SMOKE（按技术契约运行构建与冒烟并保存完整日志）：
+        - Mock 模式（且未 force_run）如实记录 NOT_RUN + NONE，不伪造真实构建通过；
+        - 真实模式或显式触发时，优先定位 game/package.json 或根 package.json 执行 build 与 smoke/unit_test，
+          保存完整输出日志到 .orchestrator/<project_id>/evidence/logs/。
+        """
+        harness = session.tech_profile.runtime_harness or {}
+        build_cmd = (harness.get("build") or "").strip()
+        smoke_cmd = (harness.get("smoke") or harness.get("unit_test") or "").strip()
+        target_info: Dict[str, Any] = {
+            "project_id": session.project_id,
+            "spec_version": session.spec_version,
+            "stage": stage,
+            "target_id": target_id,
+            "attempt": attempt,
+            **({"integration_base": integration_base} if integration_base else {}),
+            **({"candidate_commit": candidate_commit} if candidate_commit else {}),
+            **({"candidate_tree": candidate_tree} if candidate_tree else {}),
+        }
+
+        if is_mock_mode and not force_run:
+            rec = CheckEvidenceRecord(
+                check_id="INTEG.BUILD.SMOKE",
+                target=target_info,
+                result="NOT_RUN",
+                evidence={
+                    "reason": "mock_mode_skipped_real_build_smoke",
+                    "build_cmd": build_cmd,
+                    "smoke_cmd": smoke_cmd,
+                },
+                check_version=CHECK_VERSION,
+                run_mode="NONE",
+            )
+            return True, rec, None
+
+        if not build_cmd and not smoke_cmd:
+            rec = CheckEvidenceRecord(
+                check_id="INTEG.BUILD.SMOKE",
+                target=target_info,
+                result="NOT_RUN",
+                evidence={"reason": "no_build_or_smoke_command_configured"},
+                check_version=CHECK_VERSION,
+                run_mode="NONE",
+            )
+            return True, rec, None
+
+        run_cwd = target_dir
+        if (target_dir / "game" / "package.json").is_file() and not (target_dir / "package.json").is_file():
+            run_cwd = target_dir / "game"
+
+        # 若为默认 npm 命令但目录内缺少 package.json 且未显式强制运行，记为 NOT_RUN
+        if not force_run and not (run_cwd / "package.json").is_file() and (
+            build_cmd.startswith("npm ") or smoke_cmd.startswith("npm ")
+        ):
+            rec = CheckEvidenceRecord(
+                check_id="INTEG.BUILD.SMOKE",
+                target=target_info,
+                result="NOT_RUN",
+                evidence={
+                    "reason": "package_json_not_found_for_npm_command",
+                    "checked_dir": run_cwd.as_posix(),
+                    "build_cmd": build_cmd,
+                    "smoke_cmd": smoke_cmd,
+                },
+                check_version=CHECK_VERSION,
+                run_mode="NONE",
+            )
+            return True, rec, None
+
+        steps: List[Tuple[str, str]] = []
+        if build_cmd:
+            steps.append(("build", build_cmd))
+        if smoke_cmd:
+            steps.append(("smoke", smoke_cmd))
+
+        log_chunks: List[str] = [
+            f"# INTEG.BUILD.SMOKE stage={stage} target={target_id} attempt={attempt}",
+            f"# cwd={run_cwd.as_posix()}",
+        ]
+        exit_codes: Dict[str, Optional[int]] = {}
+        ok_all = True
+        fail_summary = ""
+
+        for label, cmd in steps:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    shell=True,
+                    cwd=str(run_cwd),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                )
+                exit_codes[label] = proc.returncode
+                log_chunks.append(
+                    f"\n=== {label.upper()} (exit={proc.returncode}) ===\nCMD: {cmd}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+                )
+                if proc.returncode != 0:
+                    ok_all = False
+                    fail_summary = f"{label} exit={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:300]}"
+                    break
+            except subprocess.TimeoutExpired:
+                exit_codes[label] = None
+                ok_all = False
+                fail_summary = f"{label} timeout after {timeout_sec}s"
+                log_chunks.append(f"\n=== {label.upper()} (TIMEOUT {timeout_sec}s) ===\nCMD: {cmd}")
+                break
+            except Exception as exc:
+                exit_codes[label] = None
+                ok_all = False
+                fail_summary = f"{label} error: {exc}"
+                log_chunks.append(f"\n=== {label.upper()} (ERROR) ===\nCMD: {cmd}\n{exc}")
+                break
+
+        safe_target = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in target_id)
+        log_name = f"{stage.lower()}_{safe_target}_attempt{attempt}_build_smoke.log"
+        log_rel = self.store.write_evidence_log(session.project_id, log_name, "\n".join(log_chunks) + "\n")
+
+        rec = CheckEvidenceRecord(
+            check_id="INTEG.BUILD.SMOKE",
+            target=target_info,
+            result="PASS" if ok_all else "FAIL",
+            evidence={
+                "cwd": run_cwd.relative_to(target_dir).as_posix() if run_cwd != target_dir else ".",
+                "build_and_smoke_commands": {"build": build_cmd, "smoke": smoke_cmd},
+                "exit_codes": exit_codes,
+                "build_and_smoke_log_path": log_rel,
+                **({"error": fail_summary} if fail_summary else {}),
+            },
+            check_version=CHECK_VERSION,
+            run_mode="REAL",
+        )
+        return ok_all, rec, log_rel
+
     def merge_and_commit_task(
         self,
         session: SessionState,
@@ -283,7 +437,7 @@ class WorkspaceManager:
         is_mock_mode: bool = True,
         simulate_merge_break: bool = False,
     ) -> MergeResult:
-        """§7.3 步骤 5：主线程串行合并独占目录 -> 生成汇总文件 -> 构建冒烟 -> 提交 Git。"""
+        """§7.3 步骤 5：主线程串行合并独占目录 -> 生成汇总文件 -> 构建冒烟（保存日志）-> 提交 Git。"""
         main_ws = self.main_workspace(session.project_id)
         git = self.git_for(session.project_id)
 
@@ -310,36 +464,42 @@ class WorkspaceManager:
             task.state = TaskStatus.SUCCEEDED
             self.regenerate_shared_generated_files(session)
 
-            # 4. 构建冒烟（若配置了真实构建命令且非 mock 模式则执行）
+            # 4. 构建冒烟（若配置了真实构建/冒烟命令且非 mock 模式则执行并归档日志）
             if simulate_merge_break:
                 task.state = prev_state
                 git.rollback_uncommitted()
                 return MergeResult(ok=False, error_reason="MERGE_BUILD_BROKEN")
 
-            build_cmd = session.tech_profile.runtime_harness.get("build")
-            if not is_mock_mode and build_cmd and (main_ws / "package.json").exists():
-                proc = subprocess.run(
-                    build_cmd,
-                    shell=True,
-                    cwd=str(main_ws),
-                    capture_output=True,
-                    text=True,
-                    timeout=120,
+            bs_ok, bs_rec, bs_log = self.run_build_and_smoke(
+                session,
+                target_dir=main_ws,
+                stage="MERGE",
+                target_id=task.task_id,
+                attempt=attempt,
+                is_mock_mode=is_mock_mode,
+            )
+            if not bs_ok:
+                task.state = prev_state
+                git.rollback_uncommitted()
+                return MergeResult(
+                    ok=False,
+                    error_reason=f"MERGE_BUILD_BROKEN: {bs_rec.evidence.get('error', '')[:400]}",
+                    build_smoke_record=bs_rec,
+                    build_smoke_log_path=bs_log,
                 )
-                if proc.returncode != 0:
-                    task.state = prev_state
-                    git.rollback_uncommitted()
-                    return MergeResult(
-                        ok=False,
-                        error_reason=f"MERGE_BUILD_BROKEN: {(proc.stderr or proc.stdout)[:400]}",
-                    )
 
             # 5. 提交主工作区 Git
             msg = f"[{session.spec_version}] {task.task_id}: {task.title} (attempt {attempt})"
             commit, sync_ok = git.commit_all(msg, task_id=task.task_id, spec_version=session.spec_version)
             if not sync_ok:
                 session.git_sync_pending = True
-            return MergeResult(ok=True, commit=commit, git_sync_ok=sync_ok)
+            return MergeResult(
+                ok=True,
+                commit=commit,
+                git_sync_ok=sync_ok,
+                build_smoke_record=bs_rec,
+                build_smoke_log_path=bs_log,
+            )
         except Exception as exc:
             git.rollback_uncommitted()
             return MergeResult(ok=False, error_reason=f"MERGE_BUILD_BROKEN: {exc}")

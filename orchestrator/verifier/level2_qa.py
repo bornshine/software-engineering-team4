@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 import json
+import mimetypes
 import os
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from ..schemas import (
     HandoffBundle,
@@ -14,6 +16,26 @@ from ..schemas import (
     TaskRecord,
     VerifyFinding,
 )
+from ..workers.api_worker import extract_json_object
+
+TEXT_ARTIFACT_SUFFIXES = {
+    ".ts",
+    ".tsx",
+    ".js",
+    ".jsx",
+    ".py",
+    ".json",
+    ".yaml",
+    ".yml",
+    ".svg",
+    ".md",
+    ".txt",
+    ".css",
+    ".html",
+    ".gd",
+    ".cs",
+}
+IMAGE_ARTIFACT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 
 
 def should_require_spot_check(
@@ -40,10 +62,20 @@ def _validate_requirement_quote(quote: str | None, bundle: HandoffBundle) -> boo
     return any(norm_q in txt for txt in bundle.raw_searchable_texts)
 
 
-def _normalize_findings(findings: List[VerifyFinding], bundle: HandoffBundle) -> Tuple[List[VerifyFinding], str]:
+def _normalize_findings(
+    findings: List[VerifyFinding],
+    bundle: HandoffBundle,
+    *,
+    allowed_upstream_ids: Optional[set[str]] = None,
+) -> Tuple[List[VerifyFinding], str]:
     normalized: List[VerifyFinding] = []
     extra_notes: List[str] = []
     for f in findings:
+        suspect = f.suspect_upstream_task_id
+        if suspect and allowed_upstream_ids is not None and suspect not in allowed_upstream_ids:
+            extra_notes.append(f"{f.ac_id}: 忽略非上游依赖的 suspect_upstream_task_id={suspect}。")
+            suspect = None
+
         if f.result == "FAIL" and f.defect_type == "REQUIREMENT_DEFECT":
             if not _validate_requirement_quote(f.requirement_quote, bundle):
                 f = VerifyFinding(
@@ -53,10 +85,122 @@ def _normalize_findings(findings: List[VerifyFinding], bundle: HandoffBundle) ->
                     evidence=f.evidence,
                     requirement_quote=f.requirement_quote,
                     fix_hint=f.fix_hint or "QA 未能给出有效原文引用，按实现缺陷打回重做。",
+                    suspect_upstream_task_id=suspect,
                 )
                 extra_notes.append(f"{f.ac_id}: REQUIREMENT_DEFECT 缺少有效原文逐字引用，系统强制降级为 IMPLEMENTATION。")
+            elif suspect != f.suspect_upstream_task_id:
+                f = f.model_copy(update={"suspect_upstream_task_id": suspect})
+        elif suspect != f.suspect_upstream_task_id:
+            f = f.model_copy(update={"suspect_upstream_task_id": suspect})
         normalized.append(f)
     return normalized, " ".join(extra_notes)
+
+
+def collect_artifact_excerpts(
+    workdir: Path,
+    changed_files: List[str],
+    *,
+    include_images: bool = False,
+    max_chars_per_file: int = 4000,
+    max_total_chars: int = 24000,
+    max_image_bytes: int = 2 * 1024 * 1024,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    从尝试工作区真实读取 Worker 产出的文本/代码/SVG 正文及可选视觉预览图，
+    终结 L2 独立 QA 仅凭 L1 报告“盲审”的缺陷。
+    """
+    root_res = workdir.resolve()
+    excerpts: List[Dict[str, Any]] = []
+    image_blocks: List[Dict[str, Any]] = []
+    used_chars = 0
+
+    for rel in sorted(set(changed_files)):
+        norm_rel = str(rel).replace("\\", "/").lstrip("/")
+        fpath = (root_res / norm_rel).resolve()
+        if not fpath.is_relative_to(root_res) or not fpath.exists() or not fpath.is_file():
+            excerpts.append({"path": norm_rel, "kind": "missing"})
+            continue
+
+        suffix = fpath.suffix.lower()
+        size_bytes = fpath.stat().st_size
+        if suffix in TEXT_ARTIFACT_SUFFIXES:
+            raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+            remaining = max(0, max_total_chars - used_chars)
+            limit = min(max_chars_per_file, remaining)
+            truncated = len(raw_text) > limit
+            snippet = raw_text[:limit] + (f"\n... [truncated {len(raw_text) - limit} chars]" if truncated else "")
+            used_chars += len(raw_text[:limit])
+            excerpts.append(
+                {
+                    "path": norm_rel,
+                    "kind": "text",
+                    "size_bytes": size_bytes,
+                    "truncated": truncated,
+                    "content": snippet,
+                }
+            )
+        elif suffix in IMAGE_ARTIFACT_SUFFIXES:
+            entry: Dict[str, Any] = {"path": norm_rel, "kind": "image", "size_bytes": size_bytes}
+            if include_images and size_bytes <= max_image_bytes:
+                mime, _ = mimetypes.guess_type(fpath.name)
+                b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
+                image_blocks.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime or 'image/png'};base64,{b64}"},
+                    }
+                )
+                entry["attached_to_vision"] = True
+            excerpts.append(entry)
+        else:
+            excerpts.append({"path": norm_rel, "kind": "binary", "size_bytes": size_bytes})
+
+    return excerpts, image_blocks
+
+
+def build_l2_review_messages(
+    task: TaskRecord,
+    ctx: Dict[str, Any],
+    l1_report: Level1Report,
+    workdir: Path,
+    changed_files: List[str],
+    *,
+    vision_enabled: bool = False,
+) -> List[Dict[str, Any]]:
+    """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。"""
+    acs = ctx.get("acceptance_criteria", [])
+    excerpts, image_blocks = collect_artifact_excerpts(
+        workdir,
+        changed_files,
+        include_images=vision_enabled,
+    )
+    payload_obj: Dict[str, Any] = {
+        "task_id": task.task_id,
+        "task_kind": task.kind.value,
+        "depends_on": list(task.depends_on),
+        "requirement": ctx.get("requirement", {}),
+        "acceptance_criteria": acs,
+        "l1_report": l1_report.model_dump(mode="json"),
+        "canon_entries": ctx.get("canon_entries", []),
+        "adr_entries": ctx.get("adr_entries", []),
+        "artifact_excerpts": excerpts,
+    }
+    sys_prompt = (
+        "你是独立 QA 验收专家，必须严守作者与评者分离。"
+        "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源，检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。"
+        "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
+        "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
+        "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id, result, defect_type, evidence, requirement_quote, fix_hint, suspect_upstream_task_id}], notes: '...'}"
+    )
+    text_body = json.dumps(payload_obj, ensure_ascii=False)
+    if image_blocks:
+        user_content: Any = [{"type": "text", "text": text_body}, *image_blocks]
+    else:
+        user_content = text_body
+    return [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_content},
+    ]
 
 
 def run_level2_qa(
@@ -66,20 +210,38 @@ def run_level2_qa(
     bundle: HandoffBundle,
     workdir: Path,
     *,
+    changed_files: Optional[List[str]] = None,
     is_mock_mode: bool = True,
     qa_config: Dict[str, Any] | None = None,
 ) -> Level2Report:
     """
     §8.3 独立 QA L2 审阅（与作者不同实例、全新会话）：
-    - mock 模式：默认严谨核对产出摘要并支持故障注入（fail_once / fail_always / req_defect_bad_quote / req_defect_valid）；
-    - api 模式：调用独立异构 LLM 进行验收审阅。
+    - mock 模式：默认严谨核对产出摘要并支持故障注入（fail_once / fail_always / req_defect_bad_quote / req_defect_valid / integ_suspect_upstream）；
+    - api 模式：将 workdir 真实产出文件内容与可选视觉图发给独立异构 LLM 审阅，杜绝盲审。
     """
     faults: List[str] = list(ctx.get("injected_faults", []))
     attempt = int(ctx.get("attempt", 1))
     acs = ctx.get("acceptance_criteria", [])
     first_ac = acs[0]["ac_id"] if acs else f"{task.task_id}-AC1"
+    allowed_up = set(task.depends_on)
+    effective_files = list(changed_files) if changed_files is not None else list(l1_report.details.get("changed_files", []))
 
-    # 故障注入分支（供测试 O8/O9/O10/O12 及前端演练）
+    # 故障注入分支（供测试 O8/O9/O10/O12、联调反打上游及前端演练）
+    if "integ_suspect_upstream" in faults:
+        suspect = next((d for d in task.depends_on if d.startswith("SYS-")), task.depends_on[0] if task.depends_on else None)
+        findings = [
+            VerifyFinding(
+                ac_id=first_ac,
+                result="FAIL",
+                defect_type="IMPLEMENTATION",
+                evidence=f"[联调 QA 归因] 联调失败根因位于上游零件 {suspect} 接口与表现资源不匹配，建议在 G2 反打上游返工。",
+                fix_hint=f"请退回 {suspect} 补齐状态/事件导出接口后重新联调。",
+                suspect_upstream_task_id=suspect,
+            )
+        ]
+        norm_findings, extra = _normalize_findings(findings, bundle, allowed_upstream_ids=allowed_up)
+        return Level2Report(decision="FAIL", reviewer_model="mock-qa", findings=norm_findings, notes=extra)
+
     if "fail_always" in faults or (f"fail_attempt_{attempt}" in faults) or ("fail_once" in faults and attempt == 1):
         findings = [
             VerifyFinding(
@@ -90,7 +252,7 @@ def run_level2_qa(
                 fix_hint="补齐边界分支处理与样式梯度后重交。",
             )
         ]
-        norm_findings, extra = _normalize_findings(findings, bundle)
+        norm_findings, extra = _normalize_findings(findings, bundle, allowed_upstream_ids=allowed_up)
         return Level2Report(decision="FAIL", reviewer_model="mock-qa", findings=norm_findings, notes=extra)
 
     if "req_defect_bad_quote" in faults:
@@ -104,11 +266,10 @@ def run_level2_qa(
                 fix_hint="需退回重做",
             )
         ]
-        norm_findings, extra = _normalize_findings(findings, bundle)
+        norm_findings, extra = _normalize_findings(findings, bundle, allowed_upstream_ids=allowed_up)
         return Level2Report(decision="FAIL", reviewer_model="mock-qa", findings=norm_findings, notes=extra)
 
     if "req_defect_valid" in faults:
-        # 从需求原文精确截取一条合法引用，实测进入 G3 门禁
         real_quote = "女儿国"
         if task.kind == TaskKind.NAR:
             real_quote = bundle.narrative_requirements.stage_deliverables[0].deliverable_spec[:24]
@@ -124,15 +285,16 @@ def run_level2_qa(
                 fix_hint="建议经 G3 导出 change_request.yaml 回流第一层。",
             )
         ]
-        norm_findings, extra = _normalize_findings(findings, bundle)
+        norm_findings, extra = _normalize_findings(findings, bundle, allowed_upstream_ids=allowed_up)
         return Level2Report(decision="FAIL", reviewer_model="mock-qa", findings=norm_findings, notes=extra)
 
     if is_mock_mode:
+        excerpts, _ = collect_artifact_excerpts(workdir, effective_files, include_images=False)
         findings = [
             VerifyFinding(
                 ac_id=ac["ac_id"],
                 result="PASS",
-                evidence=f"L1 脚本已验证，L2 核对 {ac['ac_id']} 与 Canon/ADR 一致。",
+                evidence=f"L1 脚本已验证，L2 审阅 {len(excerpts)} 份真实产出文件并核对 {ac['ac_id']} 与 Canon/ADR 一致。",
             )
             for ac in acs
         ]
@@ -140,45 +302,45 @@ def run_level2_qa(
             decision="PASS",
             reviewer_model="mock-heterogeneous-qa",
             findings=findings,
-            notes="通过独立 L2 审阅。",
+            notes=f"通过独立 L2 审阅（核查产出文件 {len(excerpts)} 份）。",
         )
 
-    # 真实 API 独立审阅
-    api_key = os.environ.get("QA_API_KEY") or os.environ.get("OPENAI_API_KEY", "")
-    model_name = (qa_config or {}).get("model", "gpt-4o-mini")
+    # 真实 API 独立审阅（附真实产出文件内容与可选视觉预览图）
+    cfg = qa_config or {}
+    key_env = str(cfg.get("api_key_env") or "").strip()
+    api_key = (
+        str(cfg.get("api_key") or "").strip()
+        or (os.environ.get(key_env, "").strip() if key_env else "")
+        or os.environ.get("QA_API_KEY")
+        or os.environ.get("OPENAI_API_KEY", "")
+    )
+    model_name = str(cfg.get("model") or "gpt-4o-mini")
     if not api_key:
-        # 未提供外部 QA Key 时返回可识别错误提示由外层暂停而非静默放水
         raise RuntimeError("未配置 QA_API_KEY / OPENAI_API_KEY，无法执行真实 L2 QA 审阅")
 
-    api_base = (os.environ.get("QA_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+    api_base = (
+        str(cfg.get("api_base") or "").strip()
+        or os.environ.get("QA_BASE_URL")
+        or os.environ.get("OPENAI_BASE_URL")
+        or "https://api.openai.com/v1"
+    ).rstrip("/")
+    vision_enabled = bool(cfg.get("vision", True))
+    messages = build_l2_review_messages(
+        task,
+        ctx,
+        l1_report,
+        workdir,
+        effective_files,
+        vision_enabled=vision_enabled,
+    )
     req_body = json.dumps(
         {
             "model": model_name,
             "response_format": {"type": "json_object"},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "你是独立 QA 验收专家，必须严守作者与评者分离。"
-                        "返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id, result, defect_type, evidence, requirement_quote, fix_hint}], notes: '...'}"
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": json.dumps(
-                        {
-                            "task_id": task.task_id,
-                            "acceptance_criteria": acs,
-                            "l1_report": l1_report.model_dump(mode="json"),
-                            "canon_entries": ctx.get("canon_entries", []),
-                            "adr_entries": ctx.get("adr_entries", []),
-                        },
-                        ensure_ascii=False,
-                    ),
-                },
-            ],
+            "messages": messages,
             "temperature": 0.1,
-        }
+        },
+        ensure_ascii=False,
     ).encode("utf-8")
     req = urllib.request.Request(
         f"{api_base}/chat/completions",
@@ -186,15 +348,15 @@ def run_level2_qa(
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=90) as resp:
         data = json.loads(resp.read().decode("utf-8"))
-    parsed = json.loads(data["choices"][0]["message"]["content"])
+    parsed = extract_json_object(data["choices"][0]["message"]["content"])
     raw_findings = [VerifyFinding.model_validate(x) for x in parsed.get("findings", [])]
-    norm_findings, extra = _normalize_findings(raw_findings, bundle)
+    norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
     decision = "FAIL" if any(f.result == "FAIL" for f in norm_findings) else parsed.get("decision", "PASS")
     return Level2Report(
         decision=decision,
         reviewer_model=model_name,
         findings=norm_findings,
-        notes=(parsed.get("notes", "") + " " + extra).strip(),
+        notes=(str(parsed.get("notes", "")) + " " + extra).strip(),
     )

@@ -5,24 +5,29 @@ import re
 import struct
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
-from ..handoff_loader import compute_file_sha256
-from ..workspace_manager import is_path_allowed
+from ..check_registry import CHECK_VERSION, validate_evidence_record
+from ..handoff_loader import compute_file_sha256, stable_json_sha256
 from ..schemas import (
     ArtifactManifest,
+    CheckEvidenceRecord,
     HandoffBundle,
     Level1Report,
     SessionState,
     TaskKind,
     TaskRecord,
 )
-from .scenario_runner import load_scenarios_from_dir, run_scenarios_replay
+from ..workspace_manager import is_path_allowed
+from .scenario_runner import load_scenarios_from_dir, run_scenarios_replay_with_evidence
 
 CONTRACT_IDENT_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
 HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
 MAX_CHARS_RE = re.compile(r"≤\s*(\d+)\s*字")
+SVG_WIDTH_RE = re.compile(r'\bwidth\s*=\s*"([0-9]+(?:\.[0-9]+)?)(?:px)?"')
+SVG_HEIGHT_RE = re.compile(r'\bheight\s*=\s*"([0-9]+(?:\.[0-9]+)?)(?:px)?"')
+SVG_VIEWBOX_RE = re.compile(r'\bviewBox\s*=\s*"\s*[-0-9.]+\s+[-0-9.]+\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)\s*"')
 
 
 def _check_required_index_fields(items: Any, required_fields: List[str], kind_label: str) -> List[str]:
@@ -39,6 +44,51 @@ def _check_required_index_fields(items: Any, required_fields: List[str], kind_la
     return errs
 
 
+def _detect_svg_dimensions(svg_txt: str) -> Optional[Tuple[int, int]]:
+    mw = SVG_WIDTH_RE.search(svg_txt)
+    mh = SVG_HEIGHT_RE.search(svg_txt)
+    if mw and mh:
+        return int(round(float(mw.group(1)))), int(round(float(mh.group(1))))
+    mvb = SVG_VIEWBOX_RE.search(svg_txt)
+    if mvb:
+        return int(round(float(mvb.group(1)))), int(round(float(mvb.group(2))))
+    return None
+
+
+def _detect_png_dimensions(raw: bytes) -> Optional[Tuple[int, int]]:
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n" and raw[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", raw[16:24])
+        return int(w), int(h)
+    return None
+
+
+def _stage_for_task(task: TaskRecord) -> str:
+    if task.kind == TaskKind.QA_FINAL:
+        return "QA_FINAL_REPORT"
+    if task.kind == TaskKind.INTEG:
+        return "E8_RECEIPT"
+    return "ITEM_L1"
+
+
+def _make_record(
+    check_id: str,
+    target: Dict[str, Any],
+    result: str,
+    evidence: Dict[str, Any],
+    *,
+    run_mode: str,
+    check_version: str = CHECK_VERSION,
+) -> CheckEvidenceRecord:
+    return CheckEvidenceRecord(
+        check_id=check_id,
+        target=dict(target),
+        result=result,  # type: ignore[arg-type]
+        evidence=evidence,
+        check_version=check_version,
+        run_mode=run_mode,  # type: ignore[arg-type]
+    )
+
+
 def run_level1_checks(
     session: SessionState,
     bundle: HandoffBundle,
@@ -46,30 +96,100 @@ def run_level1_checks(
     manifest: ArtifactManifest,
     workdir: Path,
     changed_files: List[str],
+    *,
+    is_mock_mode: bool = True,
+    target_meta: Optional[Dict[str, Any]] = None,
 ) -> Level1Report:
     """
-    §8.2 L1 确定性脚本检查（零模型调用，必过）：
+    §8.2 L1 确定性脚本检查（零模型调用，必过）+ 27 项注册表证据输出：
     1. 全部任务：清单文件存在且哈希一致，无独占目录外改动；
-    2. 按工种执行对应的格式、标识符、回放场景、色板/位图、音长/削波及非功能测试桩核查；
-    3. 缺失测试桩或无法自动测量的运行时指标计入 manual_required（不静默判过）。
+    2. 按工种执行对应的格式、尺寸、标识符、回放场景、色板/位图、音长/全时长全声道削波及非功能测试桩核查；
+    3. 按 docs/execution_checks.v1.yaml 生成带 check_id/target/result/evidence/check_version/run_mode 的结构化证据；
+    4. 缺失测试桩或无法自动测量的运行时指标计入 manual_required（不静默判过）。
     """
     failed: List[str] = []
     manual_required: List[str] = []
     details: Dict[str, Any] = {"changed_files": changed_files}
+    check_records: List[CheckEvidenceRecord] = []
 
-    # 通用检查：manifest 列出的文件存在且 sha256 一致
+    base_target: Dict[str, Any] = {
+        "project_id": session.project_id,
+        "spec_version": session.spec_version,
+        "stage": _stage_for_task(task),
+        "task_id": task.task_id,
+        "attempt": manifest.attempt,
+        **({"req_id": task.req_id} if task.req_id else {}),
+        **({"module_id": task.gdd_ref} if task.gdd_ref else {}),
+        **(target_meta or {}),
+    }
+
+    # 1~3. FILE.WRITE_SCOPE / FILE.EXISTS / FILE.HASH
     allowed = list(task.writable_paths)
+    scope_violations: List[str] = []
+    missing_paths: List[str] = []
+    hash_mismatches: List[Dict[str, Any]] = []
+    checked_hashes: List[Dict[str, str]] = []
+
     for af in manifest.files:
         if not is_path_allowed(af.path, allowed):
             failed.append(f"产物清单引用了独占目录外文件: {af.path}")
+            scope_violations.append(af.path)
             continue
         fpath = workdir / af.path
         if not fpath.exists() or not fpath.is_file():
             failed.append(f"产物清单声明的文件不存在: {af.path}")
+            missing_paths.append(af.path)
             continue
         actual_sha = compute_file_sha256(fpath)
         if actual_sha != af.sha256:
             failed.append(f"产物文件哈希不匹配: {af.path}")
+            hash_mismatches.append({"path": af.path, "expected_sha256": af.sha256, "actual_sha256": actual_sha})
+        else:
+            checked_hashes.append({"path": af.path, "sha256": actual_sha})
+
+    for rel in changed_files:
+        if not is_path_allowed(rel, allowed) and rel not in scope_violations:
+            scope_violations.append(rel)
+
+    check_records.append(
+        _make_record(
+            "FILE.WRITE_SCOPE",
+            base_target,
+            "FAIL" if scope_violations else "PASS",
+            {
+                "effective_write_scope": allowed,
+                "declared_paths": [af.path for af in manifest.files],
+                "changed_paths": list(changed_files),
+                "violations": scope_violations,
+            },
+            run_mode="REAL",
+        )
+    )
+    check_records.append(
+        _make_record(
+            "FILE.EXISTS",
+            base_target,
+            "FAIL" if missing_paths else "PASS",
+            {
+                "checked_count": len(manifest.files),
+                "missing_paths": missing_paths,
+            },
+            run_mode="REAL",
+        )
+    )
+    check_records.append(
+        _make_record(
+            "FILE.HASH",
+            base_target,
+            "FAIL" if (hash_mismatches or missing_paths) else "PASS",
+            {
+                "canonicalization": "utf8_no_bom_lf_for_managed_text_else_raw",
+                "verified_files": checked_hashes,
+                "mismatches": hash_mismatches,
+            },
+            run_mode="REAL",
+        )
+    )
 
     contract = session.state_events
     allowed_contract_ids: Set[str] = set()
@@ -79,35 +199,97 @@ def run_level1_checks(
         allowed_contract_ids |= {i.id for i in contract.inputs}
 
     if task.kind == TaskKind.TECH:
-        if not (workdir / "game" / "package.json").exists():
+        has_pkg = (workdir / "game" / "package.json").exists()
+        if not has_pkg:
             failed.append("TECH-001 缺少 game/package.json 工程骨架。")
+        check_records.append(
+            _make_record(
+                "TASK.REQUIRED.OUTPUTS",
+                base_target,
+                "PASS" if has_pkg else "FAIL",
+                {
+                    "source_task_id": task.task_id,
+                    "required_outputs": ["game/package.json"],
+                    "missing_paths": [] if has_pkg else ["game/package.json"],
+                },
+                run_mode="REAL",
+            )
+        )
 
     elif task.kind == TaskKind.SYS and task.req_id:
-        sys_item = next(d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id)
-        # 1. 只检查 ST_/EVT_/IN_ 前缀标识符，不误杀内部变量名
+        # 6. CONTRACT.ID.CLOSED: 只检查 ST_/EVT_/IN_ 前缀标识符，不误杀内部变量名
+        unknown_idents: List[Dict[str, str]] = []
         for rel in changed_files:
             p = workdir / rel
             if p.exists() and p.suffix.lower() in {".json", ".ts", ".js", ".py", ".gd", ".cs", ".yaml", ".yml"}:
                 content = p.read_text(encoding="utf-8", errors="ignore")
-                for ident in set(CONTRACT_IDENT_RE.findall(content)):
+                for ident in sorted(set(CONTRACT_IDENT_RE.findall(content))):
                     if allowed_contract_ids and ident not in allowed_contract_ids:
                         failed.append(f"代码使用了契约外标识符 {ident} ({rel})")
+                        unknown_idents.append({"path": rel, "identifier": ident})
+        check_records.append(
+            _make_record(
+                "CONTRACT.ID.CLOSED",
+                base_target,
+                "FAIL" if unknown_idents else "PASS",
+                {
+                    "contract_sha256": session.contract_sha256.get("state_events", ""),
+                    "namespaces": ["ST_", "EVT_", "IN_"],
+                    "unknown_ids": unknown_idents,
+                },
+                run_mode="REAL",
+            )
+        )
 
-        # 2. 执行独立验收场景回放
+        # 19. SYS.SCENARIO.REPLAY（真实模式下自动透传 tech_profile.runtime_harness['scenario_replay']）
         scenarios = load_scenarios_from_dir(workdir, task.req_id)
-        if not scenarios:
-            # 回退检查主工作区是否已写入场景
-            scenarios = load_scenarios_from_dir(workdir, task.req_id)
-        ok_replay, replay_errs = run_scenarios_replay(scenarios, workdir, task.req_id)
+        replay_cmd = session.tech_profile.runtime_harness.get("scenario_replay")
+        ok_replay, replay_errs, replay_ev = run_scenarios_replay_with_evidence(
+            scenarios,
+            workdir,
+            task.req_id,
+            replay_cmd=replay_cmd,
+            is_mock_mode=is_mock_mode,
+        )
         if not ok_replay:
             failed.extend(replay_errs)
         details["scenarios_checked"] = len(scenarios)
+        details["sys_replay"] = replay_ev
+        rep_mode = replay_ev.get("run_mode", "MOCK")
+        rep_result = "NOT_RUN" if rep_mode == "NONE" else ("PASS" if ok_replay else "FAIL")
+        check_records.append(
+            _make_record(
+                "SYS.SCENARIO.REPLAY",
+                {**base_target, "req_id": task.req_id},
+                rep_result,
+                {
+                    "task_id": task.task_id,
+                    "attempt_generation": manifest.attempt,
+                    "scenario_bundle_sha256": replay_ev.get("scenario_bundle_sha256", ""),
+                    "scenario_ids": replay_ev.get("scenario_ids", []),
+                    "ac_coverage": replay_ev.get("ac_coverage", []),
+                    "per_scenario_results": replay_ev.get("per_scenario_results", []),
+                    "run_log": replay_ev.get("run_log", ""),
+                    "errors": replay_errs,
+                },
+                run_mode=rep_mode,
+            )
+        )
 
     elif task.kind == TaskKind.NAR and task.req_id:
         nar_item = next(d for d in bundle.narrative_requirements.stage_deliverables if d.req_id == task.req_id)
         idx_path = workdir / f"game/data/narrative/{task.req_id.lower()}/index.yaml"
+        schema_errs: List[str] = []
+        len_violations: List[Dict[str, Any]] = []
+        forbid_violations: List[Dict[str, Any]] = []
+        missing_cov: Dict[str, List[str]] = {"states": [], "events": []}
+        max_chars_match = MAX_CHARS_RE.search(nar_item.deliverable_spec)
+        max_chars = int(max_chars_match.group(1)) if max_chars_match else None
+
         if not idx_path.exists():
-            failed.append(f"叙事任务缺少 {idx_path.relative_to(workdir).as_posix()}")
+            msg = f"叙事任务缺少 {idx_path.relative_to(workdir).as_posix()}"
+            failed.append(msg)
+            schema_errs.append(msg)
         else:
             data = yaml.safe_load(idx_path.read_text(encoding="utf-8")) or {}
             items = data.get("items", []) if isinstance(data, dict) else []
@@ -116,9 +298,9 @@ def run_level1_checks(
                 if session.asset_schemas
                 else ["line_id", "req_id", "speaker", "text", "when"]
             )
-            failed.extend(_check_required_index_fields(items, req_fields, "NAR"))
+            schema_errs = _check_required_index_fields(items, req_fields, "NAR")
+            failed.extend(schema_errs)
 
-            # 检查状态与事件覆盖 + 禁用例句 + 可机读字数上限
             covered_states: Set[str] = set()
             covered_events: Set[str] = set()
             forbidden_lines = [
@@ -126,8 +308,6 @@ def run_level1_checks(
                 for f in bundle.narrative_requirements.global_constraints.get("tone_samples", {}).get("forbidden_examples", [])
                 if isinstance(f, dict) and f.get("line")
             ]
-            max_chars_match = MAX_CHARS_RE.search(nar_item.deliverable_spec)
-            max_chars = int(max_chars_match.group(1)) if max_chars_match else None
 
             for entry in items:
                 if not isinstance(entry, dict):
@@ -135,9 +315,11 @@ def run_level1_checks(
                 txt = str(entry.get("text", ""))
                 if max_chars is not None and len(txt) > max_chars:
                     failed.append(f"台词 {entry.get('line_id')} 超过长度上限 {max_chars} 字 (实际 {len(txt)})")
+                    len_violations.append({"line_id": entry.get("line_id"), "limit": max_chars, "measured_length": len(txt)})
                 for ban in forbidden_lines:
                     if ban and ban in txt:
                         failed.append(f"台词 {entry.get('line_id')} 命中全局禁用样张。")
+                        forbid_violations.append({"line_id": entry.get("line_id"), "matched": ban})
                 when = entry.get("when", {})
                 if isinstance(when, dict):
                     sc = when.get("state_condition")
@@ -150,15 +332,74 @@ def run_level1_checks(
             for st in nar_item.linked_state_ids:
                 if st not in covered_states:
                     failed.append(f"叙事产出未覆盖状态 {st}")
+                    missing_cov["states"].append(st)
             for ev in nar_item.trigger_event_ids:
                 if ev not in covered_events:
                     failed.append(f"叙事产出未覆盖触发事件 {ev}")
+                    missing_cov["events"].append(ev)
+
+        check_records.append(
+            _make_record(
+                "FILE.SCHEMA",
+                base_target,
+                "FAIL" if schema_errs else "PASS",
+                {
+                    "path": idx_path.relative_to(workdir).as_posix(),
+                    "schema_id": "narrative_line",
+                    "schema_sha256": session.contract_sha256.get("asset_schemas", ""),
+                    "validation_errors": schema_errs,
+                },
+                run_mode="REAL",
+            )
+        )
+        check_records.append(
+            _make_record(
+                "NAR.TEXT.LENGTH",
+                base_target,
+                "NOT_APPLICABLE" if max_chars is None else ("FAIL" if len_violations else "PASS"),
+                {"limit": max_chars, "unit": "unicode_codepoints", "violations": len_violations},
+                run_mode="NONE" if max_chars is None else "REAL",
+            )
+        )
+        check_records.append(
+            _make_record(
+                "NAR.TEXT.FORBIDDEN",
+                base_target,
+                "FAIL" if forbid_violations else "PASS",
+                {"violations": forbid_violations},
+                run_mode="REAL",
+            )
+        )
+        check_records.append(
+            _make_record(
+                "NAR.INDEX.COVERAGE",
+                base_target,
+                "FAIL" if (missing_cov["states"] or missing_cov["events"] or not idx_path.exists()) else "PASS",
+                {
+                    "expected_state_ids": list(nar_item.linked_state_ids),
+                    "expected_event_ids": list(nar_item.trigger_event_ids),
+                    "missing": missing_cov,
+                },
+                run_mode="REAL",
+            )
+        )
 
     elif task.kind == TaskKind.ART and task.req_id:
         art_item = next(d for d in bundle.art_requirements.stage_deliverables if d.req_id == task.req_id)
         idx_path = workdir / f"game/assets/art/{task.req_id.lower()}/index.yaml"
+        schema_errs = []
+        ref_errs: List[str] = []
+        format_errs: List[str] = []
+        size_errs: List[Dict[str, Any]] = []
+        palette_errs: List[Dict[str, Any]] = []
+        reuse_errs: List[str] = []
+        bitmap_report: List[Dict[str, Any]] = []
+        measured_sizes: List[Dict[str, Any]] = []
+
         if not idx_path.exists():
-            failed.append(f"美术任务缺少 {idx_path.relative_to(workdir).as_posix()}")
+            msg = f"美术任务缺少 {idx_path.relative_to(workdir).as_posix()}"
+            failed.append(msg)
+            schema_errs.append(msg)
         else:
             data = yaml.safe_load(idx_path.read_text(encoding="utf-8")) or {}
             items = data.get("items", []) if isinstance(data, dict) else []
@@ -167,51 +408,120 @@ def run_level1_checks(
                 if session.asset_schemas
                 else ["asset_id", "req_id", "file", "kind", "size_px"]
             )
-            failed.extend(_check_required_index_fields(items, req_fields, "ART"))
+            schema_errs = _check_required_index_fields(items, req_fields, "ART")
+            failed.extend(schema_errs)
             palette = {
                 str(v).upper()
                 for v in bundle.art_requirements.global_constraints.get("color_palette", {}).values()
             }
             base_frames: Set[str] = set()
-            bitmap_report: List[Dict[str, Any]] = []
 
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
                 asset_rel = str(entry.get("file", ""))
+                asset_id = str(entry.get("asset_id", ""))
+                if not is_path_allowed(asset_rel, allowed):
+                    msg = f"美术资源引用越界: {asset_rel}"
+                    failed.append(msg)
+                    ref_errs.append(msg)
+                    continue
                 asset_file = workdir / asset_rel
-                if not asset_file.exists():
-                    failed.append(f"美术资源文件缺失: {asset_rel}")
+                if asset_file.is_symlink() or not asset_file.exists() or not asset_file.is_file():
+                    msg = f"美术资源文件缺失: {asset_rel}"
+                    failed.append(msg)
+                    ref_errs.append(msg)
                     continue
                 if art_item.reuse_group:
                     if not entry.get("base_frame_id"):
-                        failed.append(f"同复用组资产 {entry.get('asset_id')} 缺少 base_frame_id")
+                        msg = f"同复用组资产 {asset_id} 缺少 base_frame_id"
+                        failed.append(msg)
+                        reuse_errs.append(msg)
                     else:
                         base_frames.add(str(entry["base_frame_id"]))
 
-                if asset_file.suffix.lower() == ".svg":
+                declared_size = entry.get("size_px")
+                expected_wh: Optional[Tuple[int, int]] = None
+                if isinstance(declared_size, list) and len(declared_size) == 2:
+                    try:
+                        expected_wh = (int(declared_size[0]), int(declared_size[1]))
+                    except (TypeError, ValueError):
+                        expected_wh = None
+
+                suffix = asset_file.suffix.lower()
+                if suffix == ".svg":
                     svg_txt = asset_file.read_text(encoding="utf-8", errors="ignore")
+                    if "<svg" not in svg_txt.lower():
+                        msg = f"SVG 文件头损坏: {asset_rel}"
+                        failed.append(msg)
+                        format_errs.append(msg)
+                    actual_wh = _detect_svg_dimensions(svg_txt)
+                    measured_sizes.append({"asset_id": asset_id, "path": asset_rel, "expected": expected_wh, "actual": actual_wh})
+                    if expected_wh and actual_wh and actual_wh != expected_wh:
+                        failed.append(f"矢量资产 {asset_rel} 实际尺寸 {list(actual_wh)} 与声明 {list(expected_wh)} 不符")
+                        size_errs.append({"asset_id": asset_id, "path": asset_rel, "expected_size": list(expected_wh), "actual_size": list(actual_wh)})
                     found_colors = {c.upper() for c in HEX_COLOR_RE.findall(svg_txt)}
                     illegal = found_colors - palette
                     if palette and illegal:
                         failed.append(f"矢量资产 {asset_rel} 使用了色板外颜色: {sorted(illegal)}")
-                elif asset_file.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-                    # §8.2 位图/生成式仅核验尺寸/格式并生成辅助色情报告给 L2，不在 L1 死卡色板
+                        palette_errs.append({"asset_id": asset_id, "path": asset_rel, "out_of_palette_colors": sorted(illegal)})
+                elif suffix in {".png", ".jpg", ".jpeg", ".webp"}:
                     raw = asset_file.read_bytes()
-                    if asset_file.suffix.lower() == ".png" and raw[:8] != b"\x89PNG\r\n\x1a\n":
-                        failed.append(f"PNG 文件头损坏: {asset_rel}")
+                    if suffix == ".png":
+                        if raw[:8] != b"\x89PNG\r\n\x1a\n":
+                            msg = f"PNG 文件头损坏: {asset_rel}"
+                            failed.append(msg)
+                            format_errs.append(msg)
+                        else:
+                            actual_wh = _detect_png_dimensions(raw)
+                            measured_sizes.append({"asset_id": asset_id, "path": asset_rel, "expected": expected_wh, "actual": actual_wh})
+                            if expected_wh and actual_wh and actual_wh != expected_wh:
+                                failed.append(f"位图资产 {asset_rel} 实际尺寸 {list(actual_wh)} 与声明 {list(expected_wh)} 不符")
+                                size_errs.append({"asset_id": asset_id, "path": asset_rel, "expected_size": list(expected_wh), "actual_size": list(actual_wh)})
                     bitmap_report.append({"file": asset_rel, "bytes": len(raw), "note": "位图色彩由 L2 结合预览审核"})
 
             if len(base_frames) > 1:
-                failed.append(f"同复用组存在多个不一致的 base_frame_id: {sorted(base_frames)}")
+                msg = f"同复用组存在多个不一致的 base_frame_id: {sorted(base_frames)}"
+                failed.append(msg)
+                reuse_errs.append(msg)
             if bitmap_report:
                 details["bitmap_color_report"] = bitmap_report
+
+        check_records.extend([
+            _make_record("FILE.SCHEMA", base_target, "FAIL" if schema_errs else "PASS",
+                         {"path": idx_path.relative_to(workdir).as_posix(), "schema_id": "art_asset", "validation_errors": schema_errs},
+                         run_mode="REAL"),
+            _make_record("FILE.REF.EXISTS", base_target, "FAIL" if ref_errs else "PASS",
+                         {"errors": ref_errs}, run_mode="REAL"),
+            _make_record("ART.FORMAT", base_target, "FAIL" if format_errs else "PASS",
+                         {"parse_diagnostics": format_errs}, run_mode="REAL"),
+            _make_record("ART.SIZE", base_target, "FAIL" if size_errs else "PASS",
+                         {"measured": measured_sizes, "mismatches": size_errs}, run_mode="REAL"),
+            _make_record("ART.PALETTE", base_target, "FAIL" if palette_errs else "PASS",
+                         {"vector_violations": palette_errs, "bitmap_color_report": bitmap_report}, run_mode="REAL"),
+            _make_record(
+                "ART.REUSE.DECLARED",
+                base_target,
+                "NOT_APPLICABLE" if not art_item.reuse_group else ("FAIL" if reuse_errs else "PASS"),
+                {"reuse_group": art_item.reuse_group, "errors": reuse_errs},
+                run_mode="NONE" if not art_item.reuse_group else "REAL",
+            ),
+        ])
 
     elif task.kind == TaskKind.AUD and task.req_id:
         aud_item = next(d for d in bundle.audio_requirements.stage_deliverables if d.req_id == task.req_id)
         idx_path = workdir / f"game/assets/audio/{task.req_id.lower()}/index.yaml"
+        schema_errs = []
+        ref_errs = []
+        decode_errs: List[str] = []
+        duration_errs: List[Dict[str, Any]] = []
+        clip_errs: List[Dict[str, Any]] = []
+        audio_diagnostics: List[Dict[str, Any]] = []
+
         if not idx_path.exists():
-            failed.append(f"音频任务缺少 {idx_path.relative_to(workdir).as_posix()}")
+            msg = f"音频任务缺少 {idx_path.relative_to(workdir).as_posix()}"
+            failed.append(msg)
+            schema_errs.append(msg)
         else:
             data = yaml.safe_load(idx_path.read_text(encoding="utf-8")) or {}
             items = data.get("items", []) if isinstance(data, dict) else []
@@ -220,32 +530,79 @@ def run_level1_checks(
                 if session.asset_schemas
                 else ["asset_id", "req_id", "file", "kind", "duration_sec"]
             )
-            failed.extend(_check_required_index_fields(items, req_fields, "AUD"))
+            schema_errs = _check_required_index_fields(items, req_fields, "AUD")
+            failed.extend(schema_errs)
             covered_events: Set[str] = set()
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
                 aud_rel = str(entry.get("file", ""))
+                asset_id = str(entry.get("asset_id", ""))
+                if not is_path_allowed(aud_rel, allowed):
+                    msg = f"音频资源引用越界: {aud_rel}"
+                    failed.append(msg)
+                    ref_errs.append(msg)
+                    continue
                 aud_file = workdir / aud_rel
-                if not aud_file.exists():
-                    failed.append(f"音频文件缺失: {aud_rel}")
+                if aud_file.is_symlink() or not aud_file.exists() or not aud_file.is_file():
+                    msg = f"音频文件缺失: {aud_rel}"
+                    failed.append(msg)
+                    ref_errs.append(msg)
                     continue
                 if aud_file.suffix.lower() == ".wav":
                     try:
                         with wave.open(str(aud_file), "rb") as wf:
                             n_frames = wf.getnframes()
                             rate = wf.getframerate()
+                            channels = wf.getnchannels()
+                            sampwidth = wf.getsampwidth()
                             actual_dur = n_frames / float(rate) if rate > 0 else 0.0
-                            raw_frames = wf.readframes(min(n_frames, rate * 5))
-                            if wf.getsampwidth() == 2 and len(raw_frames) >= 2:
-                                samples = struct.unpack(f"<{len(raw_frames)//2}h", raw_frames)
-                                if samples and max(abs(s) for s in samples) >= 32767:
-                                    failed.append(f"音频 {aud_rel} 峰值削波")
+                            peak_by_channel = [0] * max(1, channels)
+                            clipped = False
+                            frames_read = 0
+                            chunk_size = 65536
+                            while frames_read < n_frames:
+                                raw_frames = wf.readframes(min(chunk_size, n_frames - frames_read))
+                                if not raw_frames:
+                                    break
+                                frames_in_chunk = len(raw_frames) // (sampwidth * max(1, channels))
+                                frames_read += frames_in_chunk
+                                if sampwidth == 2 and len(raw_frames) >= 2:
+                                    samples = struct.unpack(f"<{len(raw_frames)//2}h", raw_frames)
+                                    for ch in range(channels):
+                                        ch_samples = samples[ch::channels]
+                                        if ch_samples:
+                                            ch_peak = max(abs(s) for s in ch_samples)
+                                            if ch_peak > peak_by_channel[ch]:
+                                                peak_by_channel[ch] = ch_peak
+                                            if ch_peak >= 32767:
+                                                clipped = True
+                        if clipped:
+                            failed.append(f"音频 {aud_rel} 峰值削波")
+                            clip_errs.append({"asset_id": asset_id, "path": aud_rel, "measured_peak_by_channel": peak_by_channel})
                         declared_dur = float(entry.get("duration_sec", actual_dur))
                         if abs(actual_dur - declared_dur) > 0.5:
                             failed.append(f"音频 {aud_rel} 实际时长 {actual_dur:.2f}s 与声明 {declared_dur:.2f}s 偏差过大")
+                            duration_errs.append({
+                                "asset_id": asset_id,
+                                "path": aud_rel,
+                                "expected_duration_sec": declared_dur,
+                                "actual_duration_sec": round(actual_dur, 4),
+                                "tolerance_sec": 0.5,
+                            })
+                        audio_diagnostics.append({
+                            "asset_id": asset_id,
+                            "path": aud_rel,
+                            "channels": channels,
+                            "sample_rate": rate,
+                            "frames_analyzed": frames_read,
+                            "actual_duration_sec": round(actual_dur, 4),
+                            "measured_peak_by_channel": peak_by_channel,
+                        })
                     except Exception as exc:
-                        failed.append(f"音频解码失败 {aud_rel}: {exc}")
+                        msg = f"音频解码失败 {aud_rel}: {exc}"
+                        failed.append(msg)
+                        decode_errs.append(msg)
                 binds = entry.get("binds", {})
                 if isinstance(binds, dict):
                     et = binds.get("event_trigger")
@@ -255,10 +612,28 @@ def run_level1_checks(
                 if ev not in covered_events:
                     failed.append(f"音频产出未覆盖触发事件 {ev}")
 
+        check_records.extend([
+            _make_record("FILE.SCHEMA", base_target, "FAIL" if schema_errs else "PASS",
+                         {"path": idx_path.relative_to(workdir).as_posix(), "schema_id": "audio_asset", "validation_errors": schema_errs},
+                         run_mode="REAL"),
+            _make_record("FILE.REF.EXISTS", base_target, "FAIL" if ref_errs else "PASS",
+                         {"errors": ref_errs}, run_mode="REAL"),
+            _make_record("AUD.DECODE", base_target, "FAIL" if decode_errs else "PASS",
+                         {"diagnostics": audio_diagnostics, "decode_errors": decode_errs}, run_mode="REAL"),
+            _make_record("AUD.DURATION", base_target, "FAIL" if duration_errs else "PASS",
+                         {"tolerance_sec": 0.5, "violations": duration_errs}, run_mode="REAL"),
+            _make_record("AUD.CLIP", base_target, "FAIL" if clip_errs else "PASS",
+                         {"threshold_16bit": 32767, "scan_scope": "full_duration_all_channels", "violations": clip_errs},
+                         run_mode="REAL"),
+        ])
+
     elif task.kind == TaskKind.INTEG and task.gdd_ref:
         mod_file = workdir / f"game/src/modules/{task.gdd_ref.lower()}/module_binding.json"
+        binding_errs: List[str] = []
         if not mod_file.exists():
-            failed.append(f"模块联调缺少绑定文件 {mod_file.relative_to(workdir).as_posix()}")
+            msg = f"模块联调缺少绑定文件 {mod_file.relative_to(workdir).as_posix()}"
+            failed.append(msg)
+            binding_errs.append(msg)
         else:
             mod_data = json.loads(mod_file.read_text(encoding="utf-8"))
             bound_events = set(mod_data.get("bound_events", []))
@@ -270,24 +645,119 @@ def run_level1_checks(
                 }
                 missing_ev = req_events - bound_events
                 if missing_ev:
-                    failed.append(f"模块联调遗漏事件绑定: {sorted(missing_ev)}")
-        # 在集成状态下复跑本模块相关 SYS 验收场景
-        for dep_id in task.depends_on:
+                    msg = f"模块联调遗漏事件绑定: {sorted(missing_ev)}"
+                    failed.append(msg)
+                    binding_errs.append(msg)
+
+        check_records.append(
+            _make_record(
+                "MERGE.BINDINGS.CLOSED",
+                {**base_target, "module_id": task.gdd_ref},
+                "FAIL" if binding_errs else "PASS",
+                {"module_id": task.gdd_ref, "errors": binding_errs},
+                run_mode="REAL",
+            )
+        )
+
+        # 25. INTEG.SCENARIO.REPLAY
+        replay_cmd = session.tech_profile.runtime_harness.get("scenario_replay")
+        integ_sys_tasks: List[str] = []
+        integ_replay_entries: List[Dict[str, Any]] = []
+        integ_replay_errs: List[str] = []
+        integ_modes: Set[str] = set()
+        for dep_id in sorted(task.depends_on):
             dep_task = session.tasks.get(dep_id)
             if dep_task and dep_task.kind == TaskKind.SYS and dep_task.req_id:
+                integ_sys_tasks.append(dep_task.task_id)
                 scenarios = load_scenarios_from_dir(workdir, dep_task.req_id)
-                ok_replay, errs = run_scenarios_replay(scenarios, workdir, dep_task.req_id)
+                ok_replay, errs, rev = run_scenarios_replay_with_evidence(
+                    scenarios,
+                    workdir,
+                    dep_task.req_id,
+                    replay_cmd=replay_cmd,
+                    is_mock_mode=is_mock_mode,
+                )
+                integ_modes.add(rev.get("run_mode", "MOCK"))
+                integ_replay_entries.append(rev)
                 if not ok_replay:
-                    failed.extend([f"[集成复跑] {e}" for e in errs])
+                    prefixed = [f"[集成复跑] {e}" for e in errs]
+                    failed.extend(prefixed)
+                    integ_replay_errs.extend(prefixed)
+
+        details["integ_replay"] = integ_replay_entries
+        if not integ_sys_tasks:
+            rep_result, rep_mode = "NOT_APPLICABLE", "NONE"
+        elif "NONE" in integ_modes:
+            rep_result, rep_mode = "NOT_RUN", "NONE"
+        else:
+            rep_mode = "REAL" if integ_modes == {"REAL"} else "MOCK"
+            rep_result = "FAIL" if integ_replay_errs else "PASS"
+        check_records.append(
+            _make_record(
+                "INTEG.SCENARIO.REPLAY",
+                {**base_target, "module_id": task.gdd_ref},
+                rep_result,
+                {
+                    "module_id": task.gdd_ref,
+                    "included_sys_tasks": integ_sys_tasks,
+                    "scenario_bundle_hashes": {e["req_id"]: e.get("scenario_bundle_sha256", "") for e in integ_replay_entries},
+                    "replay_entries": integ_replay_entries,
+                    "errors": integ_replay_errs,
+                },
+                run_mode=rep_mode,
+            )
+        )
 
     elif task.kind == TaskKind.QA_FINAL:
-        # 复跑全量 SYS 验收场景
+        # 26. QA_FINAL.SCENARIO.REPLAY
+        replay_cmd = session.tech_profile.runtime_harness.get("scenario_replay")
+        qa_sys_tasks: List[str] = []
+        qa_replay_entries: List[Dict[str, Any]] = []
+        qa_replay_errs: List[str] = []
+        qa_modes: Set[str] = set()
         for t in sorted(session.tasks.values(), key=lambda x: x.task_id):
             if t.kind == TaskKind.SYS and t.req_id:
+                qa_sys_tasks.append(t.task_id)
                 scenarios = load_scenarios_from_dir(workdir, t.req_id)
-                ok_replay, errs = run_scenarios_replay(scenarios, workdir, t.req_id)
+                ok_replay, errs, rev = run_scenarios_replay_with_evidence(
+                    scenarios,
+                    workdir,
+                    t.req_id,
+                    replay_cmd=replay_cmd,
+                    is_mock_mode=is_mock_mode,
+                )
+                qa_modes.add(rev.get("run_mode", "MOCK"))
+                qa_replay_entries.append(rev)
                 if not ok_replay:
-                    failed.extend([f"[终验全量] {e}" for e in errs])
+                    prefixed = [f"[终验全量] {e}" for e in errs]
+                    failed.extend(prefixed)
+                    qa_replay_errs.extend(prefixed)
+
+        details["qa_final_replay"] = qa_replay_entries
+        if not qa_sys_tasks:
+            rep_result, rep_mode = "NOT_APPLICABLE", "NONE"
+        elif "NONE" in qa_modes:
+            rep_result, rep_mode = "NOT_RUN", "NONE"
+        else:
+            rep_mode = "REAL" if qa_modes == {"REAL"} else "MOCK"
+            rep_result = "FAIL" if qa_replay_errs else "PASS"
+        check_records.append(
+            _make_record(
+                "QA_FINAL.SCENARIO.REPLAY",
+                base_target,
+                rep_result,
+                {
+                    "project_id": session.project_id,
+                    "spec_version": session.spec_version,
+                    "included_sys_tasks": qa_sys_tasks,
+                    "scenario_set_sha256": stable_json_sha256([e.get("scenario_bundle_sha256", "") for e in qa_replay_entries]),
+                    "release_coverage": {e["req_id"]: e.get("ac_coverage", []) for e in qa_replay_entries},
+                    "replay_entries": qa_replay_entries,
+                    "errors": qa_replay_errs,
+                },
+                run_mode=rep_mode,
+            )
+        )
 
         # §8.2 runtime_harness 非功能检测：缺失测试桩命令标为 MANUAL_REQUIRED，绝不静默通过 (O17)
         harness = session.tech_profile.runtime_harness
@@ -299,9 +769,30 @@ def run_level1_checks(
             if not cmd or not str(cmd).strip():
                 manual_required.append(label)
 
+    # 27. VERIFY.EVIDENCE.COMPLETE: 校验全部已产出检查记录符合 6 字段证据契约
+    ev_contract_errors: List[str] = []
+    for rec in check_records:
+        ev_contract_errors.extend(validate_evidence_record(rec))
+    check_records.append(
+        _make_record(
+            "VERIFY.EVIDENCE.COMPLETE",
+            base_target,
+            "FAIL" if ev_contract_errors else "PASS",
+            {
+                "record_count": len(check_records),
+                "check_ids": [r.check_id for r in check_records],
+                "contract_errors": ev_contract_errors,
+            },
+            run_mode="REAL",
+        )
+    )
+    if ev_contract_errors:
+        failed.extend(ev_contract_errors)
+
     return Level1Report(
         passed=len(failed) == 0,
         failed_checks=failed,
         manual_required=manual_required,
         details=details,
+        check_records=check_records,
     )

@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ..schemas import ArtifactManifest
+from ..handoff_loader import compute_file_sha256
+from ..schemas import ArtifactFile, ArtifactManifest
 from .base import WorkerResult
 
 GENERIC_MODEL_PLACEHOLDERS = {
@@ -340,17 +342,19 @@ class CliWorker:
             api_key_env=self.api_key_env,
         )
         try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(workdir),
-                env=env,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-            )
+            popen_kwargs: Dict[str, Any] = {
+                "cwd": str(workdir),
+                "env": env,
+                "stdin": subprocess.PIPE,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(cmd, **popen_kwargs)
             prompt_text = (
                 f"请严格按 .task_prompt.json 完成任务 {ctx['task_id']}，仅修改允许目录 {ctx['writable_paths']}。\n"
             )
@@ -360,7 +364,10 @@ class CliWorker:
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
                 else:
-                    proc.kill()
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
                 proc.communicate()
                 return WorkerResult(
                     ok=False,
@@ -383,12 +390,29 @@ class CliWorker:
                     runtime_sec=round(time.perf_counter() - started, 4),
                 )
 
+            # 自动扫描 CLI 在允许独占目录内真实落盘的产物文件并计算 SHA-256
+            scanned_files: List[ArtifactFile] = []
+            seen_rel: set[str] = set()
+            root_res = workdir.resolve()
+            for prefix in ctx.get("writable_paths", []):
+                norm_pref = str(prefix).replace("\\", "/").lstrip("/")
+                target = (root_res / norm_pref).resolve()
+                if not target.is_relative_to(root_res) or not target.exists():
+                    continue
+                candidates = [target] if target.is_file() else sorted(p for p in target.rglob("*") if p.is_file())
+                for fpath in candidates:
+                    rel = fpath.relative_to(root_res).as_posix()
+                    if rel == ".git" or rel.startswith(".git/") or rel in seen_rel:
+                        continue
+                    seen_rel.add(rel)
+                    scanned_files.append(ArtifactFile(path=rel, sha256=compute_file_sha256(fpath)))
+
             return WorkerResult(
                 ok=True,
                 manifest=ArtifactManifest(
                     task_id=ctx["task_id"],
                     attempt=int(ctx.get("attempt", 1)),
-                    files=[],
+                    files=scanned_files,
                     summary=f"CLI ({self.runtime}/{self.model or 'default'}) 完成任务: {stdout.strip()[:200]}",
                     api_calls=1,
                     cost=0.1,

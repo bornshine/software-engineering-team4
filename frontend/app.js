@@ -165,6 +165,7 @@ function connectSSE(projectId) {
     "VERIFY_L2_DONE",
     "MERGE_APPLIED",
     "HUMAN_DECISION",
+    "UPSTREAM_REJECTED",
     "CHANGE_REQUEST_EXPORTED",
     "DELTA_APPLIED",
     "BUDGET_EXHAUSTED",
@@ -518,11 +519,24 @@ function renderSideGates() {
 
   const waiting = Object.values(sessionData.tasks || {}).filter((t) => t.state === "WAITING_DECISION");
   for (const t of waiting) {
+    const suspects = Array.isArray(t.suspect_upstream_ids) ? t.suspect_upstream_ids : [];
+    const canBounceUpstream =
+      t.kind === "INTEG" || t.kind === "QA_FINAL" || suspects.length > 0;
+    const defaultUpstreams = suspects.length
+      ? suspects
+      : (t.depends_on || []).filter((d) => d.startsWith("SYS-") || d.startsWith("TECH-"));
+
     html += `<div class="gate-card">
       <h4>${t.decision_kind === "REQUIREMENT_DEFECT" ? "G3 · 需求缺陷变更提单" : "G2 · 任务异常裁决"} · ${esc(t.task_id)}</h4>
       <div>触发原因：<strong>${esc(t.decision_kind)}</strong></div>
-      <div class="form-row"><label>裁决/指导意见</label><input id="gate-note-${esc(t.task_id)}" placeholder="填写指导意见或豁免原因" /></div>
-      <div class="btn-row">`;
+      ${suspects.length ? `<div style="margin-top:4px;color:var(--warn)">L2 归因疑似上游：<code>${esc(suspects.join(", "))}</code></div>` : ""}
+      <div class="form-row"><label>裁决/指导意见</label><input id="gate-note-${esc(t.task_id)}" placeholder="填写指导意见或豁免原因" /></div>`;
+
+    if (canBounceUpstream && t.decision_kind !== "REQUIREMENT_DEFECT") {
+      html += `<div class="form-row"><label>反打上游任务 ID（逗号分隔，将级联重做其下游）</label><input id="gate-upstream-${esc(t.task_id)}" value="${esc(defaultUpstreams.join(", "))}" placeholder="如 SYS-001" /></div>`;
+    }
+
+    html += `<div class="btn-row">`;
 
     if (t.decision_kind === "REQUIREMENT_DEFECT") {
       html += `
@@ -541,6 +555,10 @@ function renderSideGates() {
         <button class="btn btn-primary btn-sm" onclick="submitG2('${esc(t.task_id)}','retry_with_guidance')">补充指导重做</button>
         <button class="btn btn-warn btn-sm" onclick="submitG2('${esc(t.task_id)}','skip_with_waiver')">跳过(豁免放行)</button>
         <button class="btn btn-danger btn-sm" onclick="submitG2('${esc(t.task_id)}','skip_and_block')">跳过(阻断下游)</button>`;
+    }
+
+    if (canBounceUpstream && t.decision_kind !== "REQUIREMENT_DEFECT") {
+      html += `<button class="btn btn-warn btn-sm" onclick="submitG2Upstream('${esc(t.task_id)}')">反打上游返工</button>`;
     }
     html += `</div></div>`;
   }
@@ -609,6 +627,7 @@ function renderTaskDetail() {
         <button class="btn btn-secondary btn-sm" onclick="injectFault('${esc(t.task_id)}',['fail_once'])">注入失败 1 次</button>
         <button class="btn btn-danger btn-sm" onclick="injectFault('${esc(t.task_id)}',['write_violation'])">注入越界写入</button>
         <button class="btn btn-purple btn-sm" onclick="injectFault('${esc(t.task_id)}',['req_defect_valid'])">注入需求缺陷</button>
+        ${t.kind === "INTEG" ? `<button class="btn btn-warn btn-sm" onclick="injectFault('${esc(t.task_id)}',['integ_suspect_upstream'])">注入联调归因上游</button>` : ""}
         <button class="btn btn-ghost btn-sm" onclick="injectFault('${esc(t.task_id)}',[])">清除注入</button>
       </div>
     </div>`;
@@ -661,6 +680,31 @@ window.submitG2 = async (taskId, option) => {
       note,
     });
     showToast(`已提交 ${taskId} 门禁裁决: ${option}`);
+    await refreshSession();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.submitG2Upstream = async (taskId) => {
+  try {
+    const note = document.getElementById(`gate-note-${taskId}`)?.value || "";
+    const raw = document.getElementById(`gate-upstream-${taskId}`)?.value || "";
+    const upstream_task_ids = raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!upstream_task_ids.length) {
+      showToast("请先填写至少一个上游任务 ID（如 SYS-001）", "error");
+      return;
+    }
+    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G2/decision`, {
+      option: "reject_upstream",
+      target: taskId,
+      note,
+      payload: { upstream_task_ids },
+    });
+    showToast(`已反打上游 [${upstream_task_ids.join(", ")}] 及其下游闭包返工`);
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");

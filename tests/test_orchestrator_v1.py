@@ -2,30 +2,42 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict
 import yaml
 
+from orchestrator.budget_guard import BudgetGuard
 from orchestrator.cpm import compute_cpm
 from orchestrator.dag_builder import build_task_graph
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.handoff_loader import compute_canonical_sha256, compute_file_sha256, load_handoff_bundle
 from orchestrator.schemas import (
+    BudgetState,
     DecisionKind,
+    Level1Report,
     ManifestFileEntry,
     OrchestratorError,
     ProjectState,
+    ScenarioExpect,
+    ScenarioSpec,
+    ScenarioStep,
     TaskKind,
     TaskRecord,
     TaskStatus,
 )
 from orchestrator.server import OrchestratorHTTPServer
 from orchestrator.state_store import force_rmtree
+from orchestrator.verifier.level2_qa import build_l2_review_messages, collect_artifact_excerpts
+from orchestrator.verifier.scenario_runner import run_scenarios_replay
+from orchestrator.workers.api_worker import extract_usage_and_cost
 from orchestrator.workers.base import WorkerResult
+from orchestrator.workers.mock_worker import MockWorker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_V1 = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -600,6 +612,309 @@ class TestOrchestratorV1(unittest.TestCase):
         with self.assertRaises(OrchestratorError) as err:
             eng_bad.load_project(v12_bad, force_new_project=True)
         self.assertEqual(err.exception.code, "ERR_UPSTREAM_INTERCEPTOR_FAILED")
+
+    # 升级项 1：终结 L2 盲审（真实产出正文+视觉图）+ 多厂商真实 Token 计价 + 并发预算预扣
+    def test_upgrade1_l2_artifact_excerpts_and_multivendor_budget_reserve(self) -> None:
+        ws = self._tmp / "l2_ws"
+        code_file = ws / "game" / "src" / "systems" / "sys-001" / "index.ts"
+        code_file.parent.mkdir(parents=True, exist_ok=True)
+        code_file.write_text("export const CURSE_LIMIT = 3;\nexport function tick() { return CURSE_LIMIT; }\n", encoding="utf-8")
+
+        img_file = ws / "game" / "assets" / "art" / "hero.png"
+        img_file.parent.mkdir(parents=True, exist_ok=True)
+        # 最小合法 PNG 头字节（供 base64 data URI 组装验证）
+        img_file.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+        excerpts, images = collect_artifact_excerpts(
+            ws,
+            ["game/src/systems/sys-001/index.ts", "game/assets/art/hero.png"],
+            include_images=True,
+        )
+        self.assertEqual(len(excerpts), 2)
+        self.assertEqual(len(images), 1)
+        self.assertTrue(images[0]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+        task = TaskRecord(
+            task_id="SYS-001",
+            title="因果印记状态机",
+            kind=TaskKind.SYS,
+            dev_stage="DEV_STAGE_2",
+            role="ROLE_SYS_DEV",
+            depends_on=["TECH-001"],
+        )
+        l1 = Level1Report(passed=True, failed_checks=[], manual_required=[], details={})
+        msgs = build_l2_review_messages(
+            task,
+            {"acceptance_criteria": [{"ac_id": "SYS-001-AC1", "text": "状态不超过 3"}]},
+            l1,
+            ws,
+            ["game/src/systems/sys-001/index.ts", "game/assets/art/hero.png"],
+            vision_enabled=True,
+        )
+        self.assertIsInstance(msgs[1]["content"], list)
+        text_part = msgs[1]["content"][0]["text"]
+        self.assertIn("CURSE_LIMIT = 3", text_part)
+        self.assertEqual(msgs[1]["content"][1]["type"], "image_url")
+
+        # 多厂商真实 Token 用量与缓存折扣计价
+        p_oai, c_oai, cost_oai = extract_usage_and_cost(
+            {"usage": {"prompt_tokens": 2000, "completion_tokens": 500, "prompt_tokens_details": {"cached_tokens": 1000}}},
+            "openai_compat",
+            "gpt-4o",
+        )
+        self.assertEqual((p_oai, c_oai), (2000, 500))
+        self.assertAlmostEqual(cost_oai, 0.008125, places=6)
+
+        p_ant, c_ant, cost_ant = extract_usage_and_cost(
+            {"usage": {"input_tokens": 1000, "output_tokens": 400, "cache_read_input_tokens": 0}},
+            "anthropic_native",
+            "claude-sonnet-4-20250514",
+        )
+        self.assertEqual((p_ant, c_ant), (1000, 400))
+        self.assertAlmostEqual(cost_ant, 0.009, places=6)
+
+        p_goo, c_goo, cost_goo = extract_usage_and_cost(
+            {"usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 200}},
+            "google_native",
+            "gemini-2.5-flash",
+        )
+        self.assertEqual((p_goo, c_goo), (1000, 200))
+        self.assertAlmostEqual(cost_goo, 0.00027, places=6)
+
+        # 并发预算预扣防止同时击穿上限
+        guard = BudgetGuard()
+        budget = BudgetState(cost_cap=0.10, calls_cap=2)
+        ok1, _ = guard.reserve_dispatch(budget, est_calls=1, est_cost=0.06)
+        self.assertTrue(ok1)
+        ok2, _ = guard.reserve_dispatch(budget, est_calls=1, est_cost=0.06)
+        self.assertFalse(ok2)
+        settled = guard.settle_dispatch(budget, reserved_calls=1, reserved_cost=0.06, actual_calls=1, actual_cost=0.03)
+        self.assertTrue(settled)
+        self.assertEqual(budget.cost_reserved, 0.0)
+        self.assertEqual(budget.calls_reserved, 0)
+        ok3, _ = guard.reserve_dispatch(budget, est_calls=1, est_cost=0.06)
+        self.assertTrue(ok3)
+
+    # 升级项 2：真实外部回放测试桩执行 + 任意 2D 游戏通用数据驱动 transitions 规则引擎
+    def test_upgrade2_real_external_replay_harness_and_generic_transitions(self) -> None:
+        ws = self._tmp / "scen_ws"
+        ws.mkdir(parents=True, exist_ok=True)
+
+        # Part A: 真实外部回放命令桩（is_mock_mode=False 直接执行子进程）
+        harness = ws / "run_replay.py"
+        harness.write_text(
+            "import json, sys\n"
+            "data = json.load(open(sys.argv[1], encoding='utf-8'))\n"
+            "if 'FAIL_ME' in data.get('initial_state', {}):\n"
+            "    print(json.dumps({'passed': False, 'errors': ['hp mismatch in real engine']}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'passed': True}))\n",
+            encoding="utf-8",
+        )
+        replay_cmd = f'"{sys.executable}" "{harness}" {{scenario_file}}'
+        sc_ok = ScenarioSpec(
+            scenario_id="SYS-999-S01",
+            req_id="SYS-999",
+            covers=["SYS-999-AC1"],
+            initial_state={"ST_HP": 100},
+            steps=[],
+            expect=ScenarioExpect(final_state={"ST_HP": 100}),
+        )
+        passed, errs = run_scenarios_replay([sc_ok], ws, "SYS-999", replay_cmd=replay_cmd, is_mock_mode=False)
+        self.assertTrue(passed, msg=f"expected pass, got {errs}")
+
+        sc_bad = ScenarioSpec(
+            scenario_id="SYS-999-S02",
+            req_id="SYS-999",
+            covers=["SYS-999-AC2"],
+            initial_state={"FAIL_ME": 1},
+            steps=[],
+            expect=ScenarioExpect(final_state={"FAIL_ME": 0}),
+        )
+        passed_bad, errs_bad = run_scenarios_replay([sc_bad], ws, "SYS-999", replay_cmd=replay_cmd, is_mock_mode=False)
+        self.assertFalse(passed_bad)
+        self.assertTrue(any("hp mismatch" in e or "exit=1" in e for e in errs_bad))
+
+        # Part B: 脱离西游硬编码的任意 2D 游戏通用 transitions 规则表
+        sys_json = ws / "game" / "src" / "systems" / "sys-999" / "sys-999_system.json"
+        sys_json.parent.mkdir(parents=True, exist_ok=True)
+        sys_json.write_text(
+            json.dumps(
+                {
+                    "req_id": "SYS-999",
+                    "inputs": ["IN_DASH", "IN_HEAL"],
+                    "transitions": [
+                        {
+                            "on_input": "IN_DASH",
+                            "set_state": {"ST_STAMINA": "-30"},
+                            "clamp": {"ST_STAMINA": [0, 100]},
+                            "emit_event": "EVT_DASHED",
+                        },
+                        {
+                            "on_input": "IN_HEAL",
+                            "set_state": {"ST_STAMINA": "+50"},
+                            "clamp": {"ST_STAMINA": [0, 100]},
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        sc_gen = ScenarioSpec(
+            scenario_id="SYS-999-GEN1",
+            req_id="SYS-999",
+            covers=["SYS-999-AC1"],
+            initial_state={"ST_STAMINA": 100},
+            steps=[
+                ScenarioStep(frame=1, actions=[{"input": "IN_DASH"}]),
+                ScenarioStep(frame=2, actions=[{"input": "IN_DASH"}]),
+                ScenarioStep(frame=3, actions=[{"input": "IN_HEAL"}]),
+            ],
+            expect=ScenarioExpect(final_state={"ST_STAMINA": 90}, events_include=["EVT_DASHED"]),
+        )
+        ok_gen, err_gen = run_scenarios_replay([sc_gen], ws, "SYS-999", is_mock_mode=True)
+        self.assertTrue(ok_gen, msg=f"generic transition failed: {err_gen}")
+
+        sc_gen_wrong = sc_gen.model_copy(
+            update={"expect": ScenarioExpect(final_state={"ST_STAMINA": 99}, events_include=["EVT_DASHED"])}
+        )
+        ok_wrong, err_wrong = run_scenarios_replay([sc_gen_wrong], ws, "SYS-999", is_mock_mode=True)
+        self.assertFalse(ok_wrong)
+        self.assertTrue(any("ST_STAMINA=99" in e for e in err_wrong))
+
+    # 升级项 3：联调 L2 归因上游零件 -> G2 reject_upstream 级联打回上游+下游闭包，不伤及无关模块
+    def test_upgrade3_g2_reject_upstream_bounces_closure(self) -> None:
+        eng = self._new_engine()
+        sess, _ = eng.load_project(FIXTURE_V1)
+        pid = sess.project_id
+        eng.apply_gate_decision(pid, "G1", "confirm")
+        eng.inject_demo_fault(pid, "INTEG-GDD-M01", ["integ_suspect_upstream"])
+
+        s = eng.run_until_settled(pid)
+        integ = s.tasks["INTEG-GDD-M01"]
+        self.assertEqual(integ.state, TaskStatus.WAITING_DECISION)
+        self.assertEqual(integ.decision_kind, DecisionKind.RETRY_EXHAUSTED)
+        self.assertEqual(integ.suspect_upstream_ids, ["SYS-001"])
+
+        # 拒绝反打非上游祖先的任务（SYS-002 不在 INTEG-GDD-M01 上游链中）
+        with self.assertRaises(OrchestratorError) as err:
+            eng.apply_gate_decision(
+                pid,
+                "G2",
+                "reject_upstream",
+                target="INTEG-GDD-M01",
+                note="错误指定上游",
+                payload={"upstream_task_ids": ["SYS-002"]},
+            )
+        self.assertEqual(err.exception.code, "ERR_INVALID_UPSTREAM_TARGET")
+
+        old_sys1_epoch = s.tasks["SYS-001"].attempt_epoch
+        old_integ_epoch = s.tasks["INTEG-GDD-M01"].attempt_epoch
+        old_sys2_commit = s.tasks["SYS-002"].last_commit
+
+        # 反打 SYS-001：只重置 {SYS-001, INTEG-GDD-M01, QA-FINAL}，保留 SYS-002 / ART-001 / NAR-001
+        s2 = eng.apply_gate_decision(
+            pid,
+            "G2",
+            "reject_upstream",
+            target="INTEG-GDD-M01",
+            note="请补齐破咒状态导出接口",
+            payload={"upstream_task_ids": ["SYS-001"]},
+        )
+        self.assertEqual(s2.tasks["SYS-001"].state, TaskStatus.READY)
+        self.assertEqual(s2.tasks["SYS-001"].attempt_epoch, old_sys1_epoch + 1)
+        self.assertTrue(any("破咒状态导出接口" in g for g in s2.tasks["SYS-001"].guidance_notes))
+        self.assertEqual(s2.tasks["INTEG-GDD-M01"].state, TaskStatus.PENDING)
+        self.assertEqual(s2.tasks["INTEG-GDD-M01"].attempt_epoch, old_integ_epoch + 1)
+        self.assertEqual(s2.tasks["INTEG-GDD-M01"].suspect_upstream_ids, [])
+        self.assertEqual(s2.tasks["QA-FINAL"].state, TaskStatus.PENDING)
+        # 无关分支完好保留
+        self.assertEqual(s2.tasks["SYS-002"].state, TaskStatus.SUCCEEDED)
+        self.assertEqual(s2.tasks["SYS-002"].last_commit, old_sys2_commit)
+        self.assertEqual(s2.tasks["ART-001"].state, TaskStatus.SUCCEEDED)
+
+        # 清除联调故障后一键续跑直至封版就绪
+        eng.inject_demo_fault(pid, "INTEG-GDD-M01", [])
+        s_end = eng.run_until_settled(pid)
+        self.assertEqual(s_end.project_state, ProjectState.AWAITING_RELEASE)
+        self.assertEqual(s_end.tasks["SYS-001"].state, TaskStatus.SUCCEEDED)
+        self.assertEqual(s_end.tasks["INTEG-GDD-M01"].state, TaskStatus.SUCCEEDED)
+        self.assertEqual(s_end.tasks["QA-FINAL"].state, TaskStatus.SUCCEEDED)
+
+    # 升级项 4：非阻塞流式并发调度（消除波次木桶效应，快任务完成立刻释放槽位并补派后续任务）
+    def test_upgrade4_streaming_pipeline_eliminates_bucket_wait(self) -> None:
+        class DelayedMockWorker(MockWorker):
+            def __init__(self, role: str, delay_sec: float, finish_log: Dict[str, float]) -> None:
+                super().__init__(role)
+                self._delay_sec = delay_sec
+                self._finish_log = finish_log
+
+            def run(self, task_context: Dict[str, Any], workdir: Path, timeout_sec: int) -> WorkerResult:
+                time.sleep(self._delay_sec)
+                res = super().run(task_context, workdir, timeout_sec)
+                self._finish_log[str(task_context["task_id"])] = time.monotonic()
+                return res
+
+        # Part A: run_wave(stream_complete=True) 快任务先于慢任务完成并提交
+        eng = self._new_engine()
+        sess, _ = eng.load_project(FIXTURE_V1)
+        pid = sess.project_id
+        eng.apply_gate_decision(pid, "G1", "confirm")
+        eng.run_wave(pid)  # TECH-001
+
+        fin_a: Dict[str, float] = {}
+        eng.worker_overrides["SYS-001"] = DelayedMockWorker("ROLE_SYS_DEV", 0.50, fin_a)
+        eng.worker_overrides["NAR-001"] = DelayedMockWorker("ROLE_NARRATIVE", 0.02, fin_a)
+        order = eng.run_wave(pid, stream_complete=True)
+        self.assertIn("NAR-001", order)
+        self.assertIn("SYS-001", order)
+        self.assertLess(order.index("NAR-001"), order.index("SYS-001"))
+
+        # Part B: start_auto_run() 持续流水线补槽（零时间抖动的硬同步证明）：
+        # SYS-001 会一直阻塞等待 nar2_done 事件；ROLE_NARRATIVE 并发=1，
+        # 唯有 NAR-001 完成后立刻释放槽位并派发跑完 NAR-002，才能唤醒 SYS-001 并顺利跑完！
+        nar2_done = threading.Event()
+        sys1_unblocked_by_nar2 = {"ok": False}
+
+        class BlockingSlowWorker(MockWorker):
+            def run(self, task_context: Dict[str, Any], workdir: Path, timeout_sec: int) -> WorkerResult:
+                sys1_unblocked_by_nar2["ok"] = nar2_done.wait(timeout=20.0)
+                return super().run(task_context, workdir, timeout_sec)
+
+        class SignalingFastWorker(MockWorker):
+            def run(self, task_context: Dict[str, Any], workdir: Path, timeout_sec: int) -> WorkerResult:
+                res = super().run(task_context, workdir, timeout_sec)
+                if task_context["task_id"] == "NAR-002":
+                    nar2_done.set()
+                return res
+
+        tmp_b = self._tmp / "stream_b"
+        eng_b = OrchestratorEngine(_make_config(tmp_b), base_dir=REPO_ROOT, force_mock=True)
+        sess_b, _ = eng_b.load_project(FIXTURE_V1)
+        pid_b = sess_b.project_id
+        eng_b.apply_gate_decision(pid_b, "G1", "confirm")
+        eng_b.run_wave(pid_b)  # TECH-001
+
+        eng_b.worker_overrides["SYS-001"] = BlockingSlowWorker("ROLE_SYS_DEV")
+        eng_b.worker_overrides["NAR-001"] = SignalingFastWorker("ROLE_NARRATIVE")
+        eng_b.worker_overrides["NAR-002"] = SignalingFastWorker("ROLE_NARRATIVE")
+
+        eng_b.start_auto_run(pid_b)
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            cur = eng_b.get_session(pid_b)
+            if cur.project_state == ProjectState.AWAITING_RELEASE:
+                break
+            time.sleep(0.1)
+        eng_b.stop_auto_run(pid_b)
+
+        cur_b = eng_b.get_session(pid_b)
+        self.assertTrue(
+            sys1_unblocked_by_nar2["ok"],
+            msg="SYS-001 未被 NAR-002 唤醒，说明调度器仍存在波次木桶等待！",
+        )
+        self.assertEqual(cur_b.project_state, ProjectState.AWAITING_RELEASE)
 
 
 if __name__ == "__main__":

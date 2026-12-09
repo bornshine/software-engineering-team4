@@ -161,6 +161,49 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            m = re.match(r"^/api/projects/([^/]+)/handoff-contract$", path)
+            if m:
+                pid = m.group(1)
+                self._send_json(200, engine.get_execution_handoff_contract(pid))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/baseline$", path)
+            if m:
+                pid = m.group(1)
+                self._send_json(200, engine.get_project_baseline(pid))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/checks/config$", path)
+            if m:
+                pid = m.group(1)
+                persist = (qs.get("persist") or ["false"])[0].lower() in ("1", "true", "yes")
+                self._send_json(200, engine.get_project_check_config(pid, persist=persist))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/evidence$", path)
+            if m:
+                pid = m.group(1)
+                self._send_json(200, engine.get_project_evidence(pid))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/runtime-status$", path)
+            if m:
+                pid = m.group(1)
+                self._send_json(200, engine.get_runtime_status(pid))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs", path)
+            if m:
+                pid = m.group(1)
+                self._send_json(200, {"jobs": engine.job_runner.list_jobs(pid)})
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs/([^/]+)", path)
+            if m:
+                pid, job_id = m.groups()
+                self._send_json(200, {"job": engine.job_runner.get_job(pid, job_id)})
+                return
+
             m = re.match(r"^/api/projects/([^/]+)/graph$", path)
             if m:
                 pid = m.group(1)
@@ -205,7 +248,7 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND") else 400
+            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 400
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
@@ -280,6 +323,19 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"change_request": cr.model_dump(mode="json")})
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs/([a-z_]+)", path)
+            if m:
+                pid, action = m.groups()
+                try:
+                    job = engine.job_runner.submit(pid, action, body)
+                except OrchestratorError as exc:
+                    if exc.code in ("ERR_JOB_CONFLICT", "ERR_EXEC_CONFLICT"):
+                        self._send_error_json(409, exc.code, exc.message, exc.details)
+                        return
+                    raise
+                self._send_json(202, {"job": job})
+                return
+
             m = re.match(r"^/api/projects/([^/]+)/control/([^/]+)$", path)
             if m:
                 pid, action = m.group(1), m.group(2)
@@ -295,6 +351,19 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"dispatched": dispatched, "session": sess.model_dump(mode="json")})
                 return
 
+            m = re.match(r"^/api/projects/([^/]+)/checks/build-smoke$", path)
+            if m:
+                pid = m.group(1)
+                res = engine.run_project_build_smoke(
+                    pid,
+                    target_commit=body.get("target_commit"),
+                    stage=str(body.get("stage") or "E8_RECEIPT"),
+                    group_id=body.get("group_id"),
+                    force_run=bool(body.get("force_run", False)),
+                )
+                self._send_json(200, res)
+                return
+
             m = re.match(r"^/api/projects/([^/]+)/demo/inject$", path)
             if m:
                 pid = m.group(1)
@@ -306,7 +375,7 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND") else 400
+            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 400
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))

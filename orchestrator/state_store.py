@@ -151,3 +151,34 @@ class StateStore:
         dest = self.project_dir(project_id) / "change_requests" / f"{request_id}.yaml"
         atomic_write_text(dest, yaml_text)
         return dest
+
+    def write_evidence_json(self, project_id: str, stage: str, filename: str, data: Dict[str, Any]) -> str:
+        rel = Path("evidence") / stage / filename
+        dest = self.project_dir(project_id) / rel
+        safe = self.guard.redact_obj(data)
+        atomic_write_text(dest, json.dumps(safe, ensure_ascii=False, indent=2) + "\n")
+        return rel.as_posix()
+
+    def write_evidence_log(self, project_id: str, filename: str, log_text: str) -> str:
+        rel = Path("evidence") / "logs" / filename
+        dest = self.project_dir(project_id) / rel
+        atomic_write_text(dest, self.guard.redact_text(log_text))
+        return rel.as_posix()
+
+    def list_evidence_files(self, project_id: str) -> Dict[str, List[str]]:
+        ev_root = self.project_dir(project_id) / "evidence"
+        out: Dict[str, List[str]] = {"config": [], "E8_RECEIPT": [], "QA_FINAL_REPORT": [], "logs": [], "other": []}
+        if not ev_root.exists():
+            return out
+        for p in sorted(ev_root.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(self.project_dir(project_id)).as_posix()
+            parts = p.relative_to(ev_root).parts
+            if len(parts) == 1 and parts[0].startswith("check_config"):
+                out["config"].append(rel)
+            elif parts and parts[0] in ("E8_RECEIPT", "QA_FINAL_REPORT", "logs"):
+                out[parts[0]].append(rel)
+            else:
+                out["other"].append(rel)
+        return out
