@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -20,11 +21,13 @@ import yaml
 
 from orchestrator.check_registry import load_check_registry, validate_evidence_record
 from orchestrator.engine import OrchestratorEngine
+from orchestrator.execution_evidence import run_e8_checks
 from orchestrator.handoff_loader import compute_file_sha256
 from orchestrator.schemas import ArtifactFile, ArtifactManifest, OrchestratorError, ProjectState, TaskStatus
 from orchestrator.server import OrchestratorHTTPServer
 from orchestrator.state_store import force_rmtree
 from orchestrator.verifier import run_level1_checks
+from orchestrator.verifier.scenario_runner import author_scenarios_for_sys
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_V1 = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -71,7 +74,7 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
         body.update(values)
         return eng.apply_execution_command(PROJECT, action, body)
 
-    def _deliver_and_activate_group(self, eng: OrchestratorEngine, group_id: str, item_ids: tuple[str, ...]) -> dict:
+    def _deliver_group(self, eng: OrchestratorEngine, group_id: str, item_ids: tuple[str, ...]) -> None:
         self._exec_cmd(eng, "dispatch", group_id=group_id, group_id_override=None) if False else eng.apply_execution_command(
             PROJECT, "dispatch", {"command_id": str(uuid4()), "spec_version": SPEC, "group_id": group_id}
         )
@@ -102,11 +105,140 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
                 )
         self._exec_cmd(eng, "candidate", group_id=group_id)
         self._exec_cmd(eng, "deliver", group_id=group_id)
+
+    def _deliver_and_activate_group(self, eng: OrchestratorEngine, group_id: str, item_ids: tuple[str, ...]) -> dict:
+        self._deliver_group(eng, group_id, item_ids)
         self._exec_cmd(eng, "receive", group_id=group_id)
         receipt = eng.get_execution(PROJECT)["groups"][group_id]["delivery"]
         self.assertEqual(receipt["status"], "TECH_ACCEPTED")
         self._exec_cmd(eng, "activate", group_id=group_id)
         return eng.get_execution(PROJECT)["groups"][group_id]["delivery"]
+
+    def _formal_e8_fixture(self, *, replay=True):
+        cfg = _make_demo_config(self._tmp, extra={"execution_integration": {"checks": {"require_real_e8": True}}})
+        eng = OrchestratorEngine(cfg, base_dir=REPO_ROOT, force_mock=True)
+        eng.load_project(FIXTURE_V1)
+        py = f'"{sys.executable}"'
+        eng.apply_gate_decision(PROJECT, "G1", "confirm", payload={"tech_profile": {"runtime_harness": {
+            "build": f"{py} ../verify_e8.py build", "smoke": f"{py} ../verify_e8.py smoke",
+            "scenario_replay": f"{py} verify_e8.py replay {{scenario_file}}" if replay else None,
+        }}})
+        eng.run_wave(PROJECT)
+        session = eng.get_session(PROJECT)
+        root = eng.workspace_mgr.main_workspace(PROJECT)
+        (root / "verify_e8.py").write_text(
+            "import json, os, subprocess, sys\n"
+            "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+            "if sys.argv[1] == 'replay':\n"
+            "    with open(sys.argv[2], encoding='utf-8') as src:\n"
+            "        scenario = json.load(src)\n"
+            "    print(json.dumps({'passed': True, 'scenario_id': scenario['scenario_id'],\n"
+            "                      'covers': scenario['covers']}))\n"
+            "    print(head, file=sys.stderr)\n"
+            "else:\n"
+            "    print(sys.argv[1], head)\n"
+            "    sys.exit(int(sys.argv[1] == 'smoke' and os.getenv('SE_TEST_FAIL_E8_SMOKE') == '1'))\n",
+            encoding="utf-8",
+        )
+        bundle = eng._get_bundle(session)
+        for req in bundle.system_requirements.stage_deliverables:
+            author_scenarios_for_sys(bundle, req, session.state_events, root)
+        binding = root / "game/src/modules/gdd-m01/module_binding.json"
+        binding.parent.mkdir(parents=True, exist_ok=True)
+        binding.write_text(json.dumps({"bound_events": [event.id for event in session.state_events.events]}),
+                           encoding="utf-8")
+        git = eng.workspace_mgr.git_for(PROJECT)
+        for args in (["add", "-A"], ["commit", "-m", "Lock independent E8 fixture"]):
+            ok, output = git._run_git(args)
+            self.assertTrue(ok, output)
+        self._deliver_group(eng, FIRST, ("SYS-001", "NAR-001", "SYS-LND-NAR-001"))
+        return cfg, eng, git
+
+    def test_formal_e8_rechecks_frozen_target_and_keeps_reads_available(self):
+        cfg, eng, git = self._formal_e8_fixture()
+        baseline = eng.get_project_baseline(PROJECT)["git_head"]
+        unrelated = eng.run_project_build_smoke(PROJECT, target_commit=baseline, group_id=FIRST, force_run=True)
+        self.assertEqual((unrelated["record"]["result"], unrelated["record"]["run_mode"]), ("PASS", "REAL"))
+        with patch.dict(os.environ, {"SE_TEST_FAIL_E8_SMOKE": "1"}):
+            failed = self._exec_cmd(eng, "receive")["groups"][FIRST]["delivery"]
+        self.assertEqual(failed["status"], "TECH_REJECTED", failed)
+        bad_build = next(r for r in failed["failure"]["evidence"]["checks"] if r["check_id"] == "INTEG.BUILD.SMOKE")
+        self.assertEqual(bad_build["evidence"]["exit_codes"], {"build": 0, "smoke": 1})
+        self.assertNotEqual(bad_build["target"]["candidate_commit"], baseline)
+        with self.assertRaises(OrchestratorError):
+            self._exec_cmd(eng, "activate")
+
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(*args):
+            entered.set()
+            if not release.wait(12):
+                raise AssertionError("timed out waiting for concurrent read")
+            return run_e8_checks(*args)
+
+        with patch("orchestrator.engine.run_e8_checks", side_effect=delayed), ThreadPoolExecutor(2) as pool:
+            pending = pool.submit(self._exec_cmd, eng, "receive")
+            try:
+                self.assertTrue(entered.wait(10))
+                snapshot = pool.submit(eng.get_execution, PROJECT).result(timeout=3)
+                self.assertEqual(snapshot["groups"][FIRST]["delivery"]["status"], "TECH_REJECTED")
+                ok, message = git._run_git(["commit", "--allow-empty", "-m", "Advance base during verification"])
+                self.assertTrue(ok, message)
+            finally:
+                release.set()
+            stale = pending.result(timeout=30)["groups"][FIRST]["delivery"]
+        self.assertEqual(stale["status"], "TECH_REJECTED", stale)
+        self.assertEqual(stale["failure"]["code"], "BASE_CHANGED")
+
+        def mock_record(*args):
+            result = run_e8_checks(*args)
+            replay = next(r for r in result["verification"] if r["check_id"] == "INTEG.SCENARIO.REPLAY")
+            replay["run_mode"] = "MOCK"
+            return result
+
+        with patch("orchestrator.engine.run_e8_checks", side_effect=mock_record):
+            rejected = self._exec_cmd(eng, "receive")["groups"][FIRST]["delivery"]
+        self.assertEqual((rejected["status"], rejected["failure"]["code"]), ("TECH_REJECTED", "E8_EVIDENCE_STALE"))
+
+        receipt = self._exec_cmd(eng, "receive")["groups"][FIRST]["delivery"]
+        self.assertEqual(receipt["status"], "TECH_ACCEPTED", receipt)
+        checked = [r for r in receipt["verification"] if r.get("target")]
+        self.assertEqual(len(checked), 2)
+        self.assertTrue(all(r["result"] == "PASS" and r["run_mode"] == "REAL" for r in checked))
+        self.assertTrue(all(r["target"]["candidate_commit"] == receipt["candidate_commit"]
+                            and r["target"]["candidate_tree"] == receipt["candidate_tree"]
+                            and r["target"]["package_sha256"] == receipt["package_sha256"] for r in checked))
+        for record in checked:
+            self.assertEqual(validate_evidence_record(record), [])
+        build, replay = checked
+        replay_entries = replay["evidence"]["replay_entries"]
+        self.assertTrue(replay_entries)
+        logs = [build["evidence"]["build_and_smoke_log_path"], *(row["run_log_path"] for row in replay_entries)]
+        for log in logs:
+            self.assertIn(receipt["candidate_commit"], (eng.store.project_dir(PROJECT) / log).read_text(encoding="utf-8"))
+        self.assertNotEqual(eng.get_project_baseline(PROJECT)["git_head"], receipt["candidate_commit"])
+
+        cfg["execution_integration"]["checks"]["check_version"] = "regression-config-v2"
+        restart = OrchestratorEngine(cfg, base_dir=REPO_ROOT, force_mock=True)
+        revoked = self._exec_cmd(restart, "activate")["groups"][FIRST]["delivery"]
+        self.assertEqual((revoked["status"], revoked["failure"]["code"]), ("TECH_REJECTED", "E8_EVIDENCE_STALE"))
+        refreshed = self._exec_cmd(restart, "receive")["groups"][FIRST]["delivery"]
+        self.assertEqual(refreshed["status"], "TECH_ACCEPTED", refreshed)
+        self.assertNotEqual(receipt["e8_evidence"]["archive"], refreshed["e8_evidence"]["archive"])
+        final = self._exec_cmd(restart, "activate")["groups"][FIRST]["delivery"]
+        self.assertEqual(final["status"], "MILESTONE_ACTIVE")
+        self.assertEqual(restart.get_project_baseline(PROJECT)["git_head"], refreshed["candidate_commit"])
+
+    def test_formal_e8_not_run_cannot_promote(self):
+        _, eng, _ = self._formal_e8_fixture(replay=False)
+        receipt = self._exec_cmd(eng, "receive")["groups"][FIRST]["delivery"]
+        self.assertEqual(receipt["status"], "TECH_REJECTED", receipt)
+        records = {r["check_id"]: r for r in receipt["failure"]["evidence"]["checks"]}
+        self.assertEqual(records["INTEG.BUILD.SMOKE"]["result"], "PASS")
+        replay = records["INTEG.SCENARIO.REPLAY"]
+        self.assertEqual((replay["result"], replay["run_mode"]), ("NOT_RUN", "NONE"))
+        with self.assertRaises(OrchestratorError):
+            self._exec_cmd(eng, "activate")
 
     def test_1_handoff_contract_baseline_and_27_check_config(self) -> None:
         eng = OrchestratorEngine(_make_demo_config(self._tmp), base_dir=REPO_ROOT, force_mock=True)

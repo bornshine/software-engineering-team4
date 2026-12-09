@@ -22,6 +22,8 @@ from .delta_reconciler import reconcile_delta_upgrade
 from .estimator import add_rework_delay, apply_estimates, clamp_agent_estimate
 from .execution import ExecutionService
 from .execution_config import load_templates
+from .execution_evidence import run_e8_checks
+from .execution_integration import IntegrationError
 from .execution_remote import ExecutionSpool
 from .handoff_loader import compute_file_sha256, load_handoff_bundle, stable_json_sha256
 from .integration_contract import build_handoff_contract_descriptor, resolve_integration_policy
@@ -106,9 +108,13 @@ class OrchestratorEngine:
             remote = ExecutionSpool(self.config["execution_remote"], self.base_dir)
         integ_policy = resolve_integration_policy(self.config)
         default_freeze = integ_policy["non_blocking_params"]["freeze_timeout_hours"]
+        require_real_e8 = integ_policy["checks"].get("require_real_e8", False)
+        if type(require_real_e8) is not bool or (require_real_e8 and remote):
+            raise ValueError("execution_integration.checks.require_real_e8 requires a boolean and a local execution instance")
         self.execution = ExecutionService(state_root, self.workspace_mgr, templates=load_templates(template_paths, self.base_dir),
                                           freeze_hours=self.config.get("execution_freeze_hours", default_freeze),
-                                          capacity=self.config.get("execution_capacity"), remote=remote)
+                                          capacity=self.config.get("execution_capacity"), remote=remote,
+                                          e8_check_config=self._e8_check_config if require_real_e8 else None)
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
             self.config,
@@ -276,11 +282,31 @@ class OrchestratorEngine:
             bundle = self._get_bundle(session)
             if action == "sync":
                 return self.execution.sync_remote(session, bundle)
-            result = self.execution.command(session, bundle, action, body)
+            result = self.execution.command(session, bundle, action, body,
+                                            prepare_e8=action == "receive" and self.execution.e8_check_config is not None)
             if action == "activate":
                 self._sync_execution(session)
                 return {**self.execution.snapshot(session, bundle), "replayed": result["replayed"]}
-            return result
+            if "prepared_e8" not in result:
+                return result
+
+        # This call owns an isolated checkout, with neither the engine lock nor
+        # the execution transaction held while project commands run.
+        try:
+            checked = run_e8_checks(self.workspace_mgr, session, bundle, result["prepared_e8"],
+                                    result["target"], result["check_config"])
+        except IntegrationError as exc:
+            checked = exc
+        except (OSError, ValueError, OrchestratorError) as exc:
+            checked = IntegrationError("E8_CHECK_IO", str(exc))
+        with self._lock:
+            current = self._load_session(project_id)
+            self._sync_execution(current)
+            return self.execution.command(current, self._get_bundle(current), action, body, checked_e8=checked)
+
+    def _e8_check_config(self, session, bundle):
+        return build_project_check_config(session, bundle if bundle is not None else self._get_bundle(session),
+                                          self.config, self.base_dir)
 
     def _git_head_and_tree(self, project_id: str) -> Tuple[Optional[str], Optional[str], Optional[str], bool]:
         git = self.workspace_mgr.git_for(project_id)

@@ -1,12 +1,12 @@
 schema_version: execution-check-registry/v1
-registry_version: 1.0.0
+registry_version: 1.0.1
 evidence_contract:
   required_fields: [check_id, target, result, evidence, check_version, run_mode]
   results: [PASS, FAIL, NOT_RUN, NOT_APPLICABLE]
   run_modes: [REAL, MOCK, NONE]
   production_pass: {result: PASS, run_mode: REAL}
   archives: [E7_CANDIDATE, E8_RECEIPT, QA_FINAL_REPORT]
-  replay_placeholders: [SYS.SCENARIO.REPLAY, INTEG.SCENARIO.REPLAY, QA_FINAL.SCENARIO.REPLAY]
+  replay_placeholders: [SYS.SCENARIO.REPLAY, QA_FINAL.SCENARIO.REPLAY]
   mock_replay_fixture: ../orchestrator/verifier/scenario_runner.py
 
 checks:
@@ -273,8 +273,8 @@ checks:
     pass_when: 钉住的隔离候选按当前技术契约实际构建成功，且适用冒烟断言通过。
     failure_policy: BLOCK
     evidence: [integration_base, candidate_commit, candidate_tree, build_and_smoke_commands, toolchain_version, exit_codes, build_and_smoke_logs]
-    status: NOT_IMPLEMENTED
-    current: E8 Mock 路径记录 PROJECT.BUILD 为 NOT_RUN；隔离导入和 INTEG L1 报告不是构建或冒烟证据。
+    status: PARTIAL
+    current: 显式启用正式本机 E8 后，同候选隔离运行构建和冒烟并归档。默认 Mock 路径仍记录 PROJECT.BUILD 为 NOT_RUN。
   - number: 25
     id: INTEG.SCENARIO.REPLAY
     level: aggregate
@@ -284,8 +284,8 @@ checks:
     pass_when: 在实际导入后的钉住候选上运行所选真实场景，相关 SYS 和依赖场景全部通过，且选择范围可复核。
     failure_policy: BLOCK
     evidence: [module_id, package_sha256, integration_base, candidate_commit, candidate_tree, included_sys_and_dependency_tasks, scenario_selection_and_bundle_hashes, run_log, replay_report]
-    status: PLACEHOLDER
-    current: INTEG L1 为直接 SYS 前置复用同一西游规则桩；E8 记录 INTEG.L1.v1，尚无项目化依赖场景复跑。
+    status: PARTIAL
+    current: 正式本机 E8 在同候选回放模块和依赖闭包的独立 SYS 场景。默认 Mock 路径继续使用示例桩。
     production_prerequisites: 项目配置基于模块和依赖图指定场景闭包；真实适配器执行候选提交中的集成产物并绑定回执。
   - number: 26
     id: QA_FINAL.SCENARIO.REPLAY

@@ -99,6 +99,7 @@ def run_level1_checks(
     *,
     is_mock_mode: bool = True,
     target_meta: Optional[Dict[str, Any]] = None,
+    run_integ_replay: bool = True,
 ) -> Level1Report:
     """
     §8.2 L1 确定性脚本检查（零模型调用，必过）+ 27 项注册表证据输出：
@@ -658,6 +659,11 @@ def run_level1_checks(
                 run_mode="REAL",
             )
         )
+
+        # The formal E8 path runs replay later, on the frozen Git candidate.
+        if not run_integ_replay:
+            return Level1Report(passed=not failed, failed_checks=failed, manual_required=manual_required,
+                                details=details, check_records=check_records)
 
         # 25. INTEG.SCENARIO.REPLAY
         replay_cmd = session.tech_profile.runtime_harness.get("scenario_replay")

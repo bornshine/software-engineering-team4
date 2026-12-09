@@ -291,7 +291,46 @@ def load_scenarios_from_dir(root: Path, req_id: str) -> List[ScenarioSpec]:
     if not idx.exists():
         return []
     data = yaml.safe_load(idx.read_text(encoding="utf-8")) or {}
+    if not isinstance(data, dict) or not isinstance(data.get("scenarios", []), list):
+        raise ValueError(f"无效场景索引：{idx.name}")
     return [ScenarioSpec.model_validate(item) for item in data.get("scenarios", [])]
+
+
+def _timeout_text(value: Any) -> str:
+    """subprocess.TimeoutExpired carries bytes or str depending on how run() was called."""
+    if value is None:
+        return ""
+    return value.decode("utf-8", errors="replace") if isinstance(value, (bytes, bytearray)) else str(value)
+
+
+def _decode_replay_result(stdout: str, scenario: ScenarioSpec) -> Dict[str, Any]:
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("真实回放结果包含重复字段")
+        return obj
+
+    def invalid_constant(value):
+        raise ValueError(f"真实回放结果包含无效 JSON 常量 {value}")
+
+    try:
+        result = json.loads(stdout, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("真实回放标准输出必须是单一 JSON 对象") from exc
+    if not isinstance(result, dict) or type(result.get("passed")) is not bool:
+        raise ValueError("真实回放必须返回显式布尔 passed")
+    if result.get("scenario_id") != scenario.scenario_id or result.get("req_id", scenario.req_id) != scenario.req_id:
+        raise ValueError("真实回放场景或需求标识与输入不符")
+    covers = result.get("covers")
+    if (not isinstance(covers, list) or any(not isinstance(ac, str) for ac in covers)
+            or len(covers) != len(set(covers)) or set(covers) != set(scenario.covers)):
+        raise ValueError("真实回放 covers 与输入场景声明不符")
+    diagnostics = result.get("errors", [])
+    if not isinstance(diagnostics, list) or any(not isinstance(msg, str) for msg in diagnostics):
+        raise ValueError("真实回放 errors 必须是文本列表")
+    if result["passed"] and diagnostics:
+        raise ValueError("真实回放的 passed=true 与错误诊断矛盾")
+    return result
 
 
 def _run_via_external_harness(
@@ -309,8 +348,8 @@ def _run_via_external_harness(
     log_lines: List[str] = []
     with tempfile.TemporaryDirectory(prefix="orch_scen_") as tmp_dir:
         tmp_root = Path(tmp_dir)
-        for sc in scenarios:
-            scen_file = tmp_root / f"{sc.scenario_id}.json"
+        for index, sc in enumerate(scenarios):
+            scen_file = tmp_root / f"scenario-{index}.json"
             scen_file.write_text(json.dumps(sc.model_dump(mode="json"), ensure_ascii=False, indent=2), encoding="utf-8")
             cmd = (
                 replay_cmd.replace("{scenario_file}", f'"{scen_file}"')
@@ -318,6 +357,7 @@ def _run_via_external_harness(
                 else f'{replay_cmd} "{scen_file}"'
             )
             sc_errors: List[str] = []
+            observed_covers: List[str] = []
             exit_code: Optional[int] = None
             try:
                 proc = subprocess.run(
@@ -332,30 +372,38 @@ def _run_via_external_harness(
                 )
                 exit_code = proc.returncode
                 log_lines.append(f"=== {sc.scenario_id} (exit={exit_code}) ===\nCMD: {cmd}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
+                outcome = "TIMEOUT"
                 sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩超时 ({timeout_sec}s)")
-                log_lines.append(f"=== {sc.scenario_id} (TIMEOUT {timeout_sec}s) ===\nCMD: {cmd}")
-            except Exception as exc:
+                stdout = _timeout_text(exc.stdout)
+                stderr = _timeout_text(exc.stderr)
+                log_lines.append(f"=== {sc.scenario_id} (TIMEOUT {timeout_sec}s) ===\nCMD: {cmd}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+            except OSError as exc:
+                outcome = "START_ERROR"
                 sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩启动失败: {exc}")
                 log_lines.append(f"=== {sc.scenario_id} (ERROR) ===\nCMD: {cmd}\n{exc}")
             else:
                 if proc.returncode != 0:
+                    outcome = "COMMAND_FAILED"
                     detail = (proc.stderr or proc.stdout or "").strip()[:300]
                     sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩失败 (exit={proc.returncode}) {detail}")
                 else:
-                    out_txt = (proc.stdout or "").strip()
-                    if out_txt.startswith("{"):
-                        try:
-                            parsed = json.loads(out_txt)
-                            if parsed.get("passed") is False:
-                                for err_msg in parsed.get("errors") or ["回放器返回 passed=false"]:
-                                    sc_errors.append(f"{sc.scenario_id}: {err_msg}")
-                        except Exception:
-                            pass
+                    try:
+                        parsed = _decode_replay_result(proc.stdout, sc)
+                    except ValueError as exc:
+                        outcome = "INVALID_RESULT"
+                        sc_errors.append(f"{sc.scenario_id}: {exc}")
+                    else:
+                        observed_covers = parsed["covers"]
+                        outcome = "PASSED" if parsed["passed"] else "ASSERTION_FAILED"
+                        if not parsed["passed"]:
+                            sc_errors.extend(f"{sc.scenario_id}: {msg}"
+                                             for msg in parsed.get("errors") or ["回放器返回 passed=false"])
             errors.extend(sc_errors)
             per_results.append({
                 "scenario_id": sc.scenario_id,
-                "covers": list(sc.covers),
+                "covers": observed_covers,
+                "outcome": outcome,
                 "passed": len(sc_errors) == 0,
                 "exit_code": exit_code,
                 "errors": sc_errors,
@@ -413,6 +461,7 @@ def run_scenarios_replay_with_evidence(
     *,
     replay_cmd: Optional[str] = None,
     is_mock_mode: bool = True,
+    full_log: bool = False,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
     """
     §5.5 确定性场景回放测试桩（双通道 + P0 证据输出）：
@@ -422,48 +471,47 @@ def run_scenarios_replay_with_evidence(
     ac_coverage = sorted({ac for sc in scenarios for ac in sc.covers})
     bundle_sha = stable_json_sha256([sc.model_dump(mode="json") for sc in scenarios]) if scenarios else ""
 
-    if not scenarios:
-        err = f"{req_id} 缺少独立验收场景文件。"
+    invalid_scope = len(scenario_ids) != len(set(scenario_ids)) or any(
+        sc.schema_version != "scenario/v1" or not sc.scenario_id.strip() or sc.req_id != req_id
+        or len(sc.covers) != len(set(sc.covers)) for sc in scenarios
+    )
+    replay_cmd = (replay_cmd or "").strip()
+    if not scenarios or invalid_scope or (not is_mock_mode and not replay_cmd):
+        if not scenarios:
+            err = f"{req_id} 缺少独立验收场景文件。"
+        elif invalid_scope:
+            err = f"{req_id} 场景标识重复、为空或超出声明范围。"
+        else:
+            err = f"{req_id} 未配置真实回放命令。"
         return False, [err], {
             "req_id": req_id,
             "run_mode": "NONE",
-            "scenario_ids": [],
-            "scenario_bundle_sha256": "",
+            "scenario_ids": scenario_ids,
+            "scenario_bundle_sha256": bundle_sha,
+            "declared_ac_coverage": ac_coverage,
             "ac_coverage": [],
             "per_scenario_results": [],
             "errors": [err],
             "run_log": "",
         }
 
-    if not is_mock_mode and replay_cmd and str(replay_cmd).strip():
-        ok, errs, per_results, run_log = _run_via_external_harness(scenarios, workdir, str(replay_cmd).strip())
+    if not is_mock_mode:
+        ok, errs, per_results, run_log = _run_via_external_harness(scenarios, workdir, replay_cmd)
         return ok, errs, {
             "req_id": req_id,
-            "run_mode": "REAL",
-            "replay_cmd": str(replay_cmd).strip(),
+            "run_mode": "REAL" if any(result["outcome"] != "START_ERROR" for result in per_results) else "NONE",
+            "replay_cmd": replay_cmd,
             "scenario_ids": scenario_ids,
             "scenario_bundle_sha256": bundle_sha,
-            "ac_coverage": ac_coverage,
+            "declared_ac_coverage": ac_coverage,
+            "ac_coverage": sorted({ac for result in per_results if result["passed"] for ac in result["covers"]}),
             "per_scenario_results": per_results,
             "errors": errs,
-            "run_log": run_log[:4000],
+            "run_log": run_log if full_log else run_log[:4000],
         }
 
     impl_path = workdir / "game" / "src" / "systems" / req_id.lower() / f"{req_id.lower()}_system.json"
     if not impl_path.exists():
-        if replay_cmd and str(replay_cmd).strip():
-            ok, errs, per_results, run_log = _run_via_external_harness(scenarios, workdir, str(replay_cmd).strip())
-            return ok, errs, {
-                "req_id": req_id,
-                "run_mode": "REAL",
-                "replay_cmd": str(replay_cmd).strip(),
-                "scenario_ids": scenario_ids,
-                "scenario_bundle_sha256": bundle_sha,
-                "ac_coverage": ac_coverage,
-                "per_scenario_results": per_results,
-                "errors": errs,
-                "run_log": run_log[:4000],
-            }
         err = f"缺少系统实现文件: {impl_path.relative_to(workdir).as_posix()}"
         return False, [err], {
             "req_id": req_id,

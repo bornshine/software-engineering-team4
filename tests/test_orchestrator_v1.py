@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -10,6 +11,7 @@ import unittest
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict
+from unittest.mock import patch
 import yaml
 
 from orchestrator.budget_guard import BudgetGuard
@@ -34,7 +36,7 @@ from orchestrator.schemas import (
 from orchestrator.server import OrchestratorHTTPServer
 from orchestrator.state_store import force_rmtree
 from orchestrator.verifier.level2_qa import build_l2_review_messages, collect_artifact_excerpts
-from orchestrator.verifier.scenario_runner import run_scenarios_replay
+from orchestrator.verifier.scenario_runner import run_scenarios_replay, run_scenarios_replay_with_evidence
 from orchestrator.workers.api_worker import extract_usage_and_cost
 from orchestrator.workers.base import WorkerResult
 from orchestrator.workers.mock_worker import MockWorker
@@ -696,6 +698,54 @@ class TestOrchestratorV1(unittest.TestCase):
         self.assertTrue(ok3)
 
     # 升级项 2：真实外部回放测试桩执行 + 任意 2D 游戏通用数据驱动 transitions 规则引擎
+    def test_real_replay_rejects_empty_malformed_or_unbound_evidence(self) -> None:
+        ws = self._tmp / "replay_output"
+        ws.mkdir()
+        harness = ws / "harness.py"
+        command = f'"{sys.executable}" "{harness}" {{scenario_file}}'
+        scenario = ScenarioSpec(scenario_id="SYS-999-S01", req_id="SYS-999", covers=["SYS-999-AC1"])
+        valid = {"passed": True, "scenario_id": scenario.scenario_id, "covers": scenario.covers}
+        invalid = ("", "success", "{bad json", "[]", "{}", json.dumps({"passed": True}),
+                   json.dumps({**valid, "passed": "true"}), json.dumps({**valid, "scenario_id": "OLD"}),
+                   json.dumps({**valid, "covers": []}), json.dumps({**valid, "covers": ["other"]}),
+                   json.dumps({**valid, "meta": float("nan")}))
+        for output in invalid:
+            with self.subTest(output=output):
+                harness.write_text(f"print({output!r})\n", encoding="utf-8")
+                ok, errors, evidence = run_scenarios_replay_with_evidence(
+                    [scenario], ws, scenario.req_id, replay_cmd=command, is_mock_mode=False,
+                )
+                self.assertFalse(ok)
+                self.assertTrue(errors)
+                self.assertEqual(evidence["run_mode"], "REAL")
+                self.assertEqual(evidence["ac_coverage"], [])
+                self.assertEqual(evidence["per_scenario_results"][0]["outcome"], "INVALID_RESULT")
+
+        for passed, outcome in ((True, "PASSED"), (False, "ASSERTION_FAILED")):
+            value = {**valid, "passed": passed, "errors": [] if passed else ["state mismatch"]}
+            harness.write_text(f"import sys\nprint('runtime note', file=sys.stderr)\nprint({json.dumps(value)!r})\n",
+                               encoding="utf-8")
+            ok, errors, evidence = run_scenarios_replay_with_evidence(
+                [scenario], ws, scenario.req_id, replay_cmd=command, is_mock_mode=False,
+            )
+            self.assertEqual(ok, passed)
+            self.assertEqual(bool(errors), not passed)
+            self.assertEqual(evidence["per_scenario_results"][0]["outcome"], outcome)
+            self.assertIn("runtime note", evidence["run_log"])
+        ok, _, absent = run_scenarios_replay_with_evidence([scenario], ws, scenario.req_id, is_mock_mode=False)
+        self.assertFalse(ok)
+        self.assertEqual(absent["run_mode"], "NONE")
+        for output in (b"partial replay", "partial replay"):
+            timeout = subprocess.TimeoutExpired(command, 60, output=output, stderr=b"runtime diagnostic")
+            with patch("orchestrator.verifier.scenario_runner.subprocess.run", side_effect=timeout):
+                ok, _, evidence = run_scenarios_replay_with_evidence(
+                    [scenario], ws, scenario.req_id, replay_cmd=command, is_mock_mode=False,
+                )
+            self.assertFalse(ok)
+            self.assertEqual(evidence["per_scenario_results"][0]["outcome"], "TIMEOUT")
+            self.assertIn("partial replay", evidence["run_log"])
+            self.assertIn("runtime diagnostic", evidence["run_log"])
+
     def test_upgrade2_real_external_replay_harness_and_generic_transitions(self) -> None:
         ws = self._tmp / "scen_ws"
         ws.mkdir(parents=True, exist_ok=True)
@@ -708,7 +758,7 @@ class TestOrchestratorV1(unittest.TestCase):
             "if 'FAIL_ME' in data.get('initial_state', {}):\n"
             "    print(json.dumps({'passed': False, 'errors': ['hp mismatch in real engine']}))\n"
             "    sys.exit(1)\n"
-            "print(json.dumps({'passed': True}))\n",
+            "print(json.dumps({'passed': True, 'scenario_id': data['scenario_id'], 'covers': data['covers']}))\n",
             encoding="utf-8",
         )
         replay_cmd = f'"{sys.executable}" "{harness}" {{scenario_file}}'
