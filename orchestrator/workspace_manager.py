@@ -289,6 +289,7 @@ class WorkspaceManager:
         candidate_tree: Optional[str] = None,
         integration_base: Optional[str] = None,
         timeout_sec: int = 120,
+        require_both: bool = False,
     ) -> Tuple[bool, CheckEvidenceRecord, Optional[str]]:
         """
         执行 24 项 INTEG.BUILD.SMOKE（按技术契约运行构建与冒烟并保存完整日志）：
@@ -325,12 +326,12 @@ class WorkspaceManager:
             )
             return True, rec, None
 
-        if not build_cmd and not smoke_cmd:
+        if (not build_cmd and not smoke_cmd) or (require_both and not (build_cmd and smoke_cmd)):
             rec = CheckEvidenceRecord(
                 check_id="INTEG.BUILD.SMOKE",
                 target=target_info,
                 result="NOT_RUN",
-                evidence={"reason": "no_build_or_smoke_command_configured"},
+                evidence={"reason": "build_or_smoke_command_missing", "build_cmd": build_cmd, "smoke_cmd": smoke_cmd},
                 check_version=CHECK_VERSION,
                 run_mode="NONE",
             )

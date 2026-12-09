@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from .context_packer import pack_task_context
 from .execution_artifacts import artifact_bytes
 from .handoff_loader import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256
+from .schemas import ArtifactFile, ArtifactManifest
 from .tech_bootstrap import get_scenario_dir
 from .verifier import author_scenarios_for_sys, run_level1_checks
 from .workers import MockWorker
@@ -161,7 +162,7 @@ def _managed_file_matcher(git, base, history):
     return can_replace
 
 
-def prepare_package(manager, session, bundle, group, history=()):
+def prepare_package(manager, session, bundle, group, history=(), *, formal=False):
     git = manager.git_for(session.project_id)
     base = _clean_main(git)
     package = group["delivery"]
@@ -180,7 +181,8 @@ def prepare_package(manager, session, bundle, group, history=()):
         if not git.create_worktree(workdir, base):
             raise IntegrationError("WORKTREE_CREATE", "无法创建基于工程 HEAD 的隔离候选工作树。")
         try:
-            verification, expected, managed = _validate_package(manager, session, bundle, group, workdir, can_replace)
+            verification, expected, managed = _validate_package(manager, session, bundle, group, workdir, can_replace,
+                                                                  formal=formal)
             if _clean_main(git) != base:
                 raise IntegrationError("BASE_CHANGED", "技术接收时工程 HEAD 已变化，请重新接收。")
             stage = ["game", *CONTRACT_PATHS] if group.get("carried_from_spec") else ["game"]
@@ -205,7 +207,7 @@ def prepare_package(manager, session, bundle, group, history=()):
             git.remove_worktree(workdir)
 
 
-def _validate_package(manager, session, bundle, group, root, can_replace):
+def _validate_package(manager, session, bundle, group, root, can_replace, *, formal=False):
     tracked_before = _snapshot_tree(root)
     allowed = ["game/src/generated/"]
     if group.get("carried_from_spec"):
@@ -221,7 +223,7 @@ def _validate_package(manager, session, bundle, group, root, can_replace):
         for file in item["versions"][-1]["files"]:
             _import_file(root, file["path"], artifact_bytes(file), file["sha256"], scope, can_replace, item["task_id"])
             paths.append(file["path"])
-        if item["discipline"] != "system" or item.get("derived"):
+        if formal or item["discipline"] != "system" or item.get("derived"):
             continue
         sys_id = item["req_id"]
         scenario_dir = get_scenario_dir(sys_id)
@@ -241,21 +243,31 @@ def _validate_package(manager, session, bundle, group, root, can_replace):
     if integration is None:
         raise IntegrationError("INTEG_MISSING", f"未找到 {gdd_ref} 的项目联调节点。")
     allowed.extend(integration.writable_paths)
-    with TemporaryDirectory(prefix="se-integ-") as integ_temp:
-        source = Path(integ_temp)
-        ctx = pack_task_context(session, bundle, integration)
-        ctx["injected_faults"] = []
-        binding = MockWorker(integration.role).run(ctx, source, 30).manifest
-        if binding is None:
-            raise IntegrationError("INTEG_MANIFEST", "无法生成模块联调绑定。")
-        for file in binding.files:
-            _import_file(root, file.path, (source / file.path).read_bytes(), file.sha256, integration.writable_paths,
-                         can_replace, integration.task_id, generated=True)
-            managed.setdefault(integration.task_id, {})[file.path] = file.sha256
+    if formal:
+        path = f"game/src/modules/{gdd_ref.lower()}/module_binding.json"
+        target = _checked_target(root, path, integration.writable_paths)
+        if not target.is_file() or tracked_before.get(path) != compute_file_sha256(target):
+            raise IntegrationError("INTEG_MANIFEST", "正式 E8 需要编排方预先提交的模块绑定。", {"path": path})
+        binding = ArtifactManifest(task_id=integration.task_id, attempt=1,
+                                   files=[ArtifactFile(path=path, sha256=compute_file_sha256(target))])
+        managed.setdefault(integration.task_id, {})[path] = binding.files[0].sha256
+    else:
+        with TemporaryDirectory(prefix="se-integ-") as integ_temp:
+            source = Path(integ_temp)
+            ctx = pack_task_context(session, bundle, integration)
+            ctx["injected_faults"] = []
+            binding = MockWorker(integration.role).run(ctx, source, 30).manifest
+            if binding is None:
+                raise IntegrationError("INTEG_MANIFEST", "无法生成模块联调绑定。")
+            for file in binding.files:
+                _import_file(root, file.path, (source / file.path).read_bytes(), file.sha256, integration.writable_paths,
+                             can_replace, integration.task_id, generated=True)
+                managed.setdefault(integration.task_id, {})[file.path] = file.sha256
 
     # Replay the existing INTEG checks on the combined project tree. INTEG itself
     # remains a legacy DAG gate when other production disciplines are still due.
-    report = run_level1_checks(session, bundle, integration, binding, root, [f.path for f in binding.files])
+    report = run_level1_checks(session, bundle, integration, binding, root, [f.path for f in binding.files],
+                               run_integ_replay=not formal)
     if not report.passed or report.manual_required:
         raise IntegrationError("INTEG_L1_FAILED", "联调复验未通过。", report.model_dump(mode="json"))
 
@@ -284,11 +296,25 @@ def _validate_package(manager, session, bundle, group, root, can_replace):
         {"check_id": "PACKAGE.GIT_TREE.v2", "result": "PASS", "detail": "核对 Git 提交中的包文件和必需生成文件",
          "evidence": {"file_count": len(expected)}},
         {"check_id": "PACKAGE.BINDINGS.v1", "result": "PASS", "detail": "已复验落地绑定和版本闭合"},
-        {"check_id": "INTEG.L1.v1", "result": "PASS", "detail": "联调绑定与程序场景复跑通过",
+        {"check_id": "INTEG.L1.v1", "result": "PASS", "run_mode": "REAL" if formal else "MOCK",
+         "detail": "联调绑定已核验" if formal else "模拟联调绑定与程序场景复跑通过",
          "evidence": {"task_id": integration.task_id, **report.model_dump(mode="json")}},
-        {"check_id": "PROJECT.BUILD", "result": "NOT_RUN", "detail": "模拟产物路径未运行项目构建或冒烟"},
     ]
+    if not formal:
+        checks.append({"check_id": "PROJECT.BUILD", "result": "NOT_RUN", "run_mode": "NONE",
+                       "detail": "模拟产物路径未运行项目构建或冒烟"})
     return checks, expected, managed
+
+
+def verify_prepared_package(manager, session, receipt):
+    git = manager.git_for(session.project_id)
+    if _clean_main(git) != receipt["integration_base"]:
+        raise IntegrationError("BASE_CHANGED", "工程 HEAD 已变化，请重新技术接收。")
+    commit = receipt["candidate_commit"]
+    if (_git(git, ["rev-parse", f"{commit}^"]) != receipt["integration_base"]
+            or _git(git, ["rev-parse", f"{commit}^{{tree}}"]) != receipt["candidate_tree"]):
+        raise IntegrationError("CANDIDATE_CHANGED", "证据对应的候选提交已变化。")
+    _verify_candidate_files(git, commit, receipt["tree_files"])
 
 
 def publish_package(manager, session, receipt):

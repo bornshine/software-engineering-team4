@@ -133,6 +133,7 @@ execution_integration:                # SE 编排层 <-> 执行层生产联调�
     rework_dispute_window_minutes: 30
     freeze_timeout_hours: 72
   checks:
+    require_real_e8: false
     registry_path: "docs/execution_checks.v1.yaml"
     check_version: "orch-check/1.0.0"
     evidence_archive_subdir: "evidence"

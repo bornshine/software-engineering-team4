@@ -16,7 +16,8 @@ from .context_packer import pack_task_context
 from .execution_artifacts import artifact_bytes, artifact_file
 from .execution_capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
 from .execution_config import DISCIPLINES
-from .execution_integration import IntegrationError, check_delta_workspace, prepare_package, publish_package
+from .execution_evidence import e8_target, replay_scope, verify_e8_checks
+from .execution_integration import IntegrationError, check_delta_workspace, prepare_package, publish_package, verify_prepared_package
 from .execution_plan import build_execution_plan, group_blockers
 from .execution_remote import ROUTES
 from .execution_revision import artifact_input, edit_overlay, fingerprint_items, source_input
@@ -88,10 +89,12 @@ def group_disciplines(entry):
 
 
 class ExecutionService:
-    def __init__(self, state_root: Path, workspace_mgr, *, templates=None, freeze_hours=72, capacity=None, remote=None):
+    def __init__(self, state_root: Path, workspace_mgr, *, templates=None, freeze_hours=72, capacity=None, remote=None,
+                 e8_check_config=None):
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
         self.remote = remote
+        self.e8_check_config = e8_check_config
         self.templates = templates or {}
         self.template_projects = {project for project, _ in self.templates}
         self.freeze_seconds = freeze_hours * 3600
@@ -480,7 +483,8 @@ class ExecutionService:
             return {}
         return {
             gid: receipt for gid, receipt in active.items()
-            if git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
+            if (not self.e8_check_config or (receipt.get("production_evidence_required") and receipt.get("e8_evidence")))
+            and git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
         }
 
     @staticmethod
@@ -720,6 +724,7 @@ class ExecutionService:
                     continue
                 try:
                     require(group["baseline"] == integration_baseline(session), "技术基线已变化，须重新验收。")
+                    self._verify_production_e8(session, bundle, plan, group)
                     publish_package(self.workspace_mgr, session, delivery)
                 except IntegrationError as exc:
                     self._tech_rejected(db, key, group, exc)
@@ -771,7 +776,7 @@ class ExecutionService:
                        (row.lastrowid, *key, encoded, json.dumps(attachment or {}, ensure_ascii=False)))
         return event["event_id"]
 
-    def command(self, session, bundle, action, body):
+    def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None):
         key = (session.project_id, session.spec_version)
         role = self.remote_role(session)
         if role:
@@ -877,7 +882,10 @@ class ExecutionService:
                 elif action in {"rejectpackage", "rejectmilestone", "resolve", "retryround", "abandongroup"}:
                     self._rework_action(db, key, plan, group, session, action, body)
                 else:
-                    self._group_action(db, key, group, session, bundle, action, body)
+                    prepared = self._group_action(db, key, plan, group, session, bundle, action, body,
+                                                  prepare_e8=prepare_e8, checked_e8=checked_e8)
+                    if prepared is not None:
+                        return prepared
 
             after = progress(group)
             for row in after:
@@ -1470,7 +1478,19 @@ class ExecutionService:
                                                         "evidence": error.evidence}, rejected_at=utc_now_iso())
         self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
 
-    def _group_action(self, db, key, group, session, bundle, action, body):
+    def _verify_production_e8(self, session, bundle, plan, group):
+        receipt = group["delivery"]
+        if not self.e8_check_config:
+            if receipt.get("production_evidence_required"):
+                raise IntegrationError("E8_CHECK_CONFIG", "正式 E8 必须保留真实证据门配置。")
+            return
+        scope = replay_scope(plan, session, group)
+        try:
+            verify_e8_checks(self.workspace_mgr, session, group, receipt, self.e8_check_config(session, bundle), scope)
+        except (OSError, ValueError, OrchestratorError) as exc:
+            raise IntegrationError("E8_CHECK_CONFIG", str(exc)) from exc
+
+    def _group_action(self, db, key, plan, group, session, bundle, action, body, *, prepare_e8, checked_e8):
         require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
         revision = body.get("expected_revision")
         require(type(revision) is int and group["state_revision"] == revision, "执行组已变化，请刷新后重试。")
@@ -1493,15 +1513,48 @@ class ExecutionService:
                 self._emit(db, key, group, "task_package_delivered", group["delivery"], actor="human_director",
                            attachment=attachment)
             elif action == "receive":
-                require(delivery and delivery["status"] in {"DELIVERED", "TECH_REJECTED"}, "需要先由人类终验并交付。")
+                allowed = {"DELIVERED", "TECH_REJECTED"}
+                if self.e8_check_config and delivery and delivery["status"] == "TECH_ACCEPTED" and not delivery.get("promotion_pending"):
+                    try:
+                        self._verify_production_e8(session, bundle, plan, group)
+                    except IntegrationError:
+                        allowed.add("TECH_ACCEPTED")
+                require(delivery and delivery["status"] in allowed, "需要先由人类终验并交付，或既有证据已失效。")
+                require(self.e8_check_config or not delivery.get("production_evidence_required"),
+                        "正式 E8 必须保留真实证据门配置。")
                 for field in ("candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at", "failure",
-                              "tree_files", "managed_outputs", "check_version"):
+                              "tree_files", "managed_outputs", "check_version", "e8_evidence"):
                     delivery.pop(field, None)
                 try:
-                    receipt = prepare_package(self.workspace_mgr, session, bundle, group, self._historical_packages(db, key, group))
+                    if not self.e8_check_config:
+                        receipt = prepare_package(self.workspace_mgr, session, bundle, group,
+                                                  self._historical_packages(db, key, group))
+                    elif prepare_e8:
+                        config = self.e8_check_config(session, bundle)
+                        candidate_receipt = prepare_package(self.workspace_mgr, session, bundle, group,
+                                                            self._historical_packages(db, key, group), formal=True)
+                        candidate_receipt.update(candidate_id=delivery["candidate_id"], package_sha256=delivery["package_sha256"])
+                        target = e8_target(session, group, candidate_receipt, config, replay_scope(plan, session, group), uuid4().hex)
+                        return {"prepared_e8": candidate_receipt, "target": target, "check_config": config}
+                    else:
+                        delivery["production_evidence_required"] = True
+                        if isinstance(checked_e8, IntegrationError):
+                            raise checked_e8
+                        if not checked_e8:
+                            raise IntegrationError("E8_EVIDENCE_STALE", "缺少本次正式验收的候选证据。")
+                        receipt = checked_e8
+                        if any(receipt[field] != delivery[field] for field in ("candidate_id", "package_sha256")):
+                            raise IntegrationError("E8_EVIDENCE_STALE", "本次证据的任务包已变化。")
+                        config = self.e8_check_config(session, bundle)
+                        verify_e8_checks(self.workspace_mgr, session, group, receipt, config, replay_scope(plan, session, group))
+                        verify_prepared_package(self.workspace_mgr, session, receipt)
                 except IntegrationError as exc:
+                    if self.e8_check_config:
+                        delivery["production_evidence_required"] = True
                     self._tech_rejected(db, key, group, exc)
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, OrchestratorError) as exc:
+                    if self.e8_check_config:
+                        delivery["production_evidence_required"] = True
                     self._tech_rejected(db, key, group, IntegrationError("INTEG_IO", str(exc)))
                 else:
                     delivery.update(status="TECH_ACCEPTED", accepted_at=utc_now_iso(), **receipt)
@@ -1511,7 +1564,12 @@ class ExecutionService:
                 require(delivery["candidate_commit"] == body.get("integration_commit")
                         and delivery["integration_base"] == body.get("integration_base"),
                         "技术接收回执版本已变化。")
-                delivery["promotion_pending"] = {"approved_by": "human_director", "approved_at": utc_now_iso()}
+                try:
+                    self._verify_production_e8(session, bundle, plan, group)
+                except IntegrationError as exc:
+                    self._tech_rejected(db, key, group, exc)
+                else:
+                    delivery["promotion_pending"] = {"approved_by": "human_director", "approved_at": utc_now_iso()}
             else:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "未知执行操作。")
         group["state_revision"] += 1
