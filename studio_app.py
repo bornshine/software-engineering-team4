@@ -1,0 +1,109 @@
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import yaml
+
+from deliberation.engine import DeliberationEngine
+from deliberation.runtime_config import load_runtime_config
+from deliberation.schemas import Step0FormInput
+from orchestrator.engine import OrchestratorEngine
+from studio.server import StudioHTTPServer
+
+
+def _seed_demo_project_if_empty(engine: DeliberationEngine) -> None:
+    if engine.list_projects():
+        return
+    engine.create_project(
+        Step0FormInput(
+            project_id="xiyou-nverguo",
+            project_name="西游 · 女儿国",
+            input_mode="form",
+            seed_idea="西游记·女儿国：误饮子母河水的七日朝堂问心局，在冷静国主与保守太师间借礼法破局",
+            negatives=["禁写实3D重资产", "禁低俗猎奇笑料", "禁纯播片无交互"],
+            scope_tier="indie_stylized_2d",
+            lead_pillars=["narrative", "gameplay"],
+            ideation_mode="diverge",
+        )
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="沉静牌桌 · 全链路双层可视化工作台（第一层讨论策划 + 第二层编排执行）"
+    )
+    parser.add_argument("--host", default="127.0.0.1", help="监听主机 (默认 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8080, help="监听端口 (默认 8080)")
+    parser.add_argument("--deliberation-config", default="deliberation_runtime.yaml", help="第一层配置文件路径")
+    parser.add_argument("--orchestrator-config", default="orchestrator_runtime.yaml", help="第二层配置文件路径")
+    parser.add_argument("--mock", action="store_true", help="强制双层均使用确定性高保真 Mock 底座（零 API Key）")
+    parser.add_argument("--demo-seed", action="store_true", help="第一层空工作区时预置西游·女儿国演示项目")
+    parser.add_argument("--execution-demo", action="store_true", help="为第二层内置西游项目启用执行层演示")
+    parser.add_argument("--execution-template", action="append", metavar="YAML", help="显式加载执行层模板 YAML")
+    parser.add_argument("--handoff", type=Path, help="启动时在第二层加载或恢复指定交接包目录")
+    args = parser.parse_args()
+
+    base_dir = Path(__file__).resolve().parent
+
+    # 1. 初始化第一层讨论引擎
+    d_cfg = load_runtime_config(Path(args.deliberation_config), base_dir)
+    d_engine = DeliberationEngine(d_cfg, base_dir=base_dir, force_mock=args.mock)
+    if args.demo_seed:
+        _seed_demo_project_if_empty(d_engine)
+
+    # 2. 初始化第二层编排引擎
+    o_cfg_path = Path(args.orchestrator_config)
+    if not o_cfg_path.is_absolute():
+        o_cfg_path = base_dir / o_cfg_path
+    o_cfg = yaml.safe_load(o_cfg_path.read_text(encoding="utf-8")) if o_cfg_path.exists() else {}
+    if args.execution_demo:
+        o_cfg["execution_demo"] = True
+    if args.execution_template:
+        o_cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
+    if "execution_remote" in o_cfg and args.host not in {"127.0.0.1", "localhost"}:
+        parser.error("execution_remote 试点仅允许绑定本机回环地址")
+
+    o_engine = OrchestratorEngine(o_cfg, base_dir=base_dir, force_mock=args.mock)
+
+    default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
+    if args.handoff:
+        o_engine.load_project(args.handoff.resolve(), require_execution_template=bool(o_engine.execution.templates))
+    elif not o_engine.list_projects() and default_v1.exists():
+        o_engine.load_project(default_v1)
+
+    # 3. 启动统一双层工作台 HTTP 服务
+    bound_port = args.port
+    srv = None
+    for offset in range(20):
+        candidate = args.port + offset
+        try:
+            srv = StudioHTTPServer(
+                (args.host, candidate),
+                d_engine,
+                o_engine,
+                studio_frontend_dir=base_dir / "studio_frontend",
+                deliberation_frontend_dir=base_dir / "deliberation_frontend",
+                orchestrator_frontend_dir=base_dir / "frontend",
+            )
+            bound_port = candidate
+            break
+        except OSError:
+            continue
+    if srv is None:
+        raise RuntimeError(f"无法绑定端口 {args.port}~{args.port + 19}，请通过 --port 指定其他可用端口。")
+
+    mode_tag = "MOCK 仿真模式" if (d_engine.is_mock_mode() and o_engine.is_mock_mode()) else "API+CLI 生产模式"
+    print(f"Unified Studio running at http://{args.host}:{bound_port} [{mode_tag}]", flush=True)
+    print(f"  - Layer 1 (Deliberation): http://{args.host}:{bound_port}/deliberation/", flush=True)
+    print(f"  - Layer 2 (Orchestrator): http://{args.host}:{bound_port}/orchestrator/", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

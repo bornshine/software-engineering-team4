@@ -149,7 +149,50 @@
     setTimeout(() => el.remove(), 3400);
   }
 
+  const API_BASE = window.location.pathname.startsWith("/deliberation") ? "/deliberation" : "";
+  const IN_STUDIO = window.parent !== window && window.location.pathname.startsWith("/deliberation");
+
+  function withApiBase(url) {
+    if (API_BASE && url.startsWith("/api/")) return `${API_BASE}${url}`;
+    return url;
+  }
+
+  function notifyStudio(type, payload = {}) {
+    if (!IN_STUDIO) return;
+    try {
+      window.parent.postMessage({ type, ...payload }, window.location.origin);
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  function emitL1State() {
+    const s = state.session;
+    notifyStudio("studio:l1-state", {
+      project_id: s?.project_id || null,
+      project_name: s?.project_name || s?.boundary?.project_name || s?.project_id || null,
+      spec_version: s?.spec_version || null,
+      stage: s?.stage || null,
+      frozen_handoff_dir: s?.frozen_handoff_dir || null,
+      frozen_canonical_sha256: s?.frozen_canonical_sha256 || null,
+      page_mode: state.pageMode,
+      projects_count: state.projects.length,
+    });
+  }
+
   async function api(method, url, body = null) {
+    const opts = { method, headers: {} };
+    if (body !== null) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(withApiBase(url), opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || `请求失败 (${res.status})`);
+    return data;
+  }
+
+  async function studioApi(method, url, body = null) {
     const opts = { method, headers: {} };
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
@@ -157,7 +200,7 @@
     }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `请求失败 (${res.status})`);
+    if (!res.ok) throw new Error(data.message || `跨层请求失败 (${res.status})`);
     return data;
   }
 
@@ -234,6 +277,7 @@
     syncLocalPicksFromSession();
     connectSSE(state.currentProjectId);
     renderAll();
+    emitL1State();
   }
 
   function connectSSE(projectId) {
@@ -243,7 +287,7 @@
     }
     if (!projectId || new URLSearchParams(location.search).get("nosse") === "1") return;
     try {
-      state.sse = new EventSource(`/api/projects/${encodeURIComponent(projectId)}/events/stream`);
+      state.sse = new EventSource(withApiBase(`/api/projects/${encodeURIComponent(projectId)}/events/stream`));
     } catch (_) {
       /* 忽略 */
     }
@@ -1580,9 +1624,12 @@
     const actionBarHtml = isFrozen
       ? `
         <div class="sha-box">校验指纹：${esc(s.frozen_canonical_sha256 || "")}</div>
-        <div class="signoff-bar" style="justify-content:space-between;">
-          <button class="quiet-btn" id="btn-view-bundle">浏览导出文件</button>
-          <button class="quiet-btn gold-outline" id="btn-open-delta">局部修改出新版</button>
+        <div class="signoff-bar" style="justify-content:space-between; flex-wrap:wrap;">
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="quiet-btn" id="btn-view-bundle">浏览导出文件</button>
+            <button class="quiet-btn gold-outline" id="btn-open-delta">局部修改出新版</button>
+          </div>
+          <button class="primary-btn" id="btn-push-to-orch">✦ 送入第二层编排 →</button>
         </div>
       `
       : `
@@ -1653,6 +1700,42 @@
     if (bundleBtn) bundleBtn.onclick = () => openHandoffFilesDrawer();
     const deltaBtn = $("btn-open-delta");
     if (deltaBtn) deltaBtn.onclick = () => openDeltaRfcModal();
+    const pushBtn = $("btn-push-to-orch");
+    if (pushBtn) {
+      pushBtn.onclick = async () => {
+        if (!IN_STUDIO) {
+          openModal(
+            "交接包已就绪 · 接入第二层编排",
+            "当前为第一层独立启动模式，建议使用 studio_app.py 一键联调双层工作台",
+            `
+              <div class="kv-card"><div class="k">交接包目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>
+              <div class="kv-card"><div class="k">一键双层联合启动命令</div><div class="v"><pre class="code-block">python studio_app.py --mock --port 8080</pre></div></div>
+            `
+          );
+          return;
+        }
+        pushBtn.disabled = true;
+        pushBtn.textContent = "正在送入第二层编排…";
+        playTone("fuse");
+        try {
+          const res = await studioApi("POST", "/api/studio/handoff-to-orchestrator", {
+            project_id: s.project_id,
+            handoff_dir: s.frozen_handoff_dir || "",
+          });
+          notifyStudio("studio:pushed-to-orchestrator", {
+            project_id: res.project_id,
+            spec_version: res.spec_version,
+            load_mode: res.load_mode,
+          });
+          toast(`已送入第二层编排：${res.project_id} ${res.spec_version} (${res.load_mode})`, "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          pushBtn.disabled = false;
+          pushBtn.textContent = "✦ 送入第二层编排 →";
+        }
+      };
+    }
   }
 
   /* ---------------- 右侧项目记录抽屉 & 详情弹层 ---------------- */
@@ -1743,30 +1826,39 @@
       .join("");
   }
 
-  function openDeltaRfcModal() {
+  function openDeltaRfcModal(prefill = null) {
     const s = state.session;
     const allReqs = [];
     for (const d of ["system", "narrative", "art", "audio"]) {
       for (const item of s.step3.reduced_requirements[d]?.stage_deliverables || []) allReqs.push(item.req_id);
     }
     const defaultImpact = allReqs.includes("SYS-002") ? "SYS-002, AUD-002" : allReqs.slice(0, 2).join(", ");
+    const rfcIdVal = prefill?.request_id || `CR-${Date.now().toString().slice(-6)}`;
+    const rfcTierVal = prefill?.delta_tier || "TIER_A_LOCAL_TUNING";
+    const rfcReqsVal = Array.isArray(prefill?.impacted_req_ids)
+      ? prefill.impacted_req_ids.join(", ")
+      : prefill?.impacted_req_ids || defaultImpact;
+    const rfcProbVal = prefill?.problem_statement || "试玩反馈高危警示偏晚，玩家误以为仍处于安全区。";
+    const rfcDeltaVal = prefill?.requested_delta || "将高危警示与紧绷音乐轨切入阈值从 60 下调至 50。";
+    const rfcSourceVal = prefill?.trigger_source || "playtest_feedback";
+
     openModal(
-      "基于当前版本做局部修改",
+      prefill ? `来自第二层的变更回流 · ${rfcIdVal}` : "基于当前版本做局部修改",
       `在 ${s.spec_version} 基础上定向调整部分内容，自动生成新版并对比改动`,
       `
         <div class="field-grid">
-          <div class="field"><label>修改编号</label><input id="rfc-id" class="input" value="CR-${Date.now().toString().slice(-6)}" /></div>
+          <div class="field"><label>修改编号</label><input id="rfc-id" class="input" value="${esc(rfcIdVal)}" /></div>
           <div class="field">
             <label>修改范围</label>
             <select id="rfc-tier" class="select-box">
-              <option value="TIER_A_LOCAL_TUNING">小幅微调（直接修改对应模块并出新版）</option>
-              <option value="TIER_B_CHAPTER_EXTEND">新增章节/内容扩展</option>
-              <option value="TIER_C_CORE_PIVOT">大改核心方向</option>
+              <option value="TIER_A_LOCAL_TUNING" ${rfcTierVal === "TIER_A_LOCAL_TUNING" ? "selected" : ""}>小幅微调（直接修改对应模块并出新版）</option>
+              <option value="TIER_B_CHAPTER_EXTEND" ${rfcTierVal === "TIER_B_CHAPTER_EXTEND" ? "selected" : ""}>新增章节/内容扩展</option>
+              <option value="TIER_C_CORE_PIVOT" ${rfcTierVal === "TIER_C_CORE_PIVOT" ? "selected" : ""}>大改核心方向</option>
             </select>
           </div>
-          <div class="field full"><label>涉及的任务编号（可选：${esc(allReqs.join(", "))}）</label><input id="rfc-reqs" class="input" value="${esc(defaultImpact)}" /></div>
-          <div class="field full"><label>发现了什么问题</label><input id="rfc-prob" class="input" value="试玩反馈高危警示偏晚，玩家误以为仍处于安全区。" /></div>
-          <div class="field full"><label>打算怎么改</label><input id="rfc-delta" class="input" value="将高危警示与紧绷音乐轨切入阈值从 60 下调至 50。" /></div>
+          <div class="field full"><label>涉及的任务编号（可选：${esc(allReqs.join(", "))}）</label><input id="rfc-reqs" class="input" value="${esc(rfcReqsVal)}" /></div>
+          <div class="field full"><label>发现了什么问题</label><input id="rfc-prob" class="input" value="${esc(rfcProbVal)}" /></div>
+          <div class="field full"><label>打算怎么改</label><input id="rfc-delta" class="input" value="${esc(rfcDeltaVal)}" /></div>
         </div>
         <div class="form-footer">
           <span class="panel-hint">小幅微调会自动更新对应文档并生成对比清单</span>
@@ -1782,7 +1874,7 @@
         const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/delta-rfc`, {
           request_id: $("rfc-id").value.trim(),
           base_spec_version: s.spec_version,
-          trigger_source: "playtest_feedback",
+          trigger_source: rfcSourceVal,
           delta_tier: $("rfc-tier").value,
           impacted_req_ids: reqs,
           problem_statement: $("rfc-prob").value.trim(),
@@ -2287,6 +2379,7 @@
     $("btn-settings").onclick = () => {
       state.pageMode = state.pageMode === "models" ? "workspace" : "models";
       renderAll();
+      emitL1State();
     };
     $("btn-sound").onclick = () => {
       state.soundOn = !state.soundOn;
@@ -2327,8 +2420,56 @@
         state.viewStep = "step0";
         renderAll();
       }
+      emitL1State();
     } catch (err) {
       toast(`加载失败：${err.message}`, "err");
+    }
+
+    if (IN_STUDIO) {
+      window.addEventListener("message", async (ev) => {
+        if (ev.origin !== window.location.origin) return;
+        const msg = ev.data || {};
+        if (msg.type === "studio:select-project" && msg.project_id) {
+          try {
+            state.pageMode = "workspace";
+            await refreshProjectsList();
+            if (state.projects.some((p) => p.project_id === msg.project_id)) {
+              await loadProject(msg.project_id);
+            } else {
+              renderAll();
+              toast(`第一层暂无项目 ${msg.project_id}，可在此新建或继续当前项目`, "");
+            }
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        } else if (msg.type === "studio:open-delta-rfc") {
+          try {
+            state.pageMode = "workspace";
+            await refreshProjectsList();
+            const pid = msg.project_id || msg.prefill?.project_id;
+            if (pid && state.projects.some((p) => p.project_id === pid)) {
+              await loadProject(pid);
+              if (msg.submitted) {
+                toast(`已接收第二层变更单 ${msg.prefill?.request_id || ""}，新版 ${state.session?.spec_version || ""} 待确认定稿`, "ok");
+              } else if (msg.prefill) {
+                openDeltaRfcModal(msg.prefill);
+              }
+            } else {
+              renderAll();
+              toast(`项目 ${pid || ""} 暂无第一层树快照（可能来自内置夹具），需先在第一层创建并定稿`, "err");
+            }
+          } catch (err) {
+            toast(err.message, "err");
+          }
+        } else if (msg.type === "studio:open-models") {
+          state.pageMode = "models";
+          state.modelsLayer = msg.layer === "orchestrator" ? "orchestrator" : "deliberation";
+          renderAll();
+          emitL1State();
+        } else if (msg.type === "studio:request-state") {
+          emitL1State();
+        }
+      });
     }
   }
 

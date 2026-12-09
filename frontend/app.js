@@ -53,8 +53,42 @@ function showToast(msg, kind = "ok") {
   setTimeout(() => el.remove(), 4500);
 }
 
+const API_BASE = window.location.pathname.startsWith("/orchestrator") ? "/orchestrator" : "";
+const IN_STUDIO = window.parent !== window && window.location.pathname.startsWith("/orchestrator");
+
+function withApiBase(url) {
+  if (API_BASE && url.startsWith("/api/")) return `${API_BASE}${url}`;
+  return url;
+}
+
+function notifyStudio(type, payload = {}) {
+  if (!IN_STUDIO) return;
+  try {
+    window.parent.postMessage({ type, ...payload }, window.location.origin);
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function emitL2State() {
+  if (!IN_STUDIO) return;
+  const s = sessionData;
+  const tasks = Object.values(s?.tasks || {});
+  const waitingTasks = tasks.filter((t) => t.state === "WAITING_DECISION").length;
+  const projGate = s && (s.project_state === "AWAITING_TECH_CONFIRM" || s.project_state === "AWAITING_RELEASE") ? 1 : 0;
+  notifyStudio("studio:l2-state", {
+    project_id: s?.project_id || currentProjectId || null,
+    spec_version: s?.spec_version || null,
+    project_state: s?.project_state || null,
+    progress_cp: s?.cpm?.progress_cp ?? 0,
+    pending_gates: waitingTasks + projGate,
+    change_requests_count: (s?.change_requests || []).length,
+    projects_count: projectsMeta.length,
+  });
+}
+
 async function apiGet(url) {
-  const resp = await fetch(url);
+  const resp = await fetch(withApiBase(url));
   const data = await resp.json();
   if (!resp.ok) {
     throw new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}`);
@@ -63,7 +97,7 @@ async function apiGet(url) {
 }
 
 async function apiPost(url, payload = {}) {
-  const resp = await fetch(url, {
+  const resp = await fetch(withApiBase(url), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
@@ -71,6 +105,19 @@ async function apiPost(url, payload = {}) {
   const data = await resp.json();
   if (!resp.ok) {
     throw new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}`);
+  }
+  return data;
+}
+
+async function studioPost(url, payload = {}) {
+  const resp = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  const data = await resp.json();
+  if (!resp.ok) {
+    throw new Error(`[${data.error_code || resp.status}] ${data.message || "跨层请求失败"}`);
   }
   return data;
 }
@@ -142,7 +189,7 @@ function connectSSE(projectId) {
   }
   const lastSeq = sseEvents.length ? sseEvents[sseEvents.length - 1].seq : 0;
   eventSource = new EventSource(
-    `/api/projects/${encodeURIComponent(projectId)}/events/stream?since_seq=${lastSeq}`
+    withApiBase(`/api/projects/${encodeURIComponent(projectId)}/events/stream?since_seq=${lastSeq}`)
   );
   const onAnyEvent = (ev) => {
     try {
@@ -183,6 +230,7 @@ function renderAll() {
   renderInternalsView();
   renderSideGates();
   renderTaskDetail();
+  emitL2State();
 }
 
 function renderHeader() {
@@ -814,7 +862,11 @@ function bindStaticEvents() {
 
   document.getElementById("btn-reset-v1").addEventListener("click", async () => {
     try {
-      const v1 = fixturesMeta.find((f) => f.spec_version === "v1.0.0") || fixturesMeta[0];
+      const v1 =
+        fixturesMeta.find((f) => f.project_id === currentProjectId && f.spec_version === "v1.0.0") ||
+        fixturesMeta.find((f) => f.source === "fixture" && f.spec_version === "v1.0.0") ||
+        fixturesMeta.find((f) => f.spec_version === "v1.0.0") ||
+        fixturesMeta[0];
       const res = await apiPost("/api/projects/load", { handoff_dir: v1.path, force_new_project: true });
       currentProjectId = res.session.project_id;
       showToast("已全新初始化 v1.0.0");
@@ -885,9 +937,19 @@ function bindStaticEvents() {
     }
   });
 
+  const backDelibBtn = document.getElementById("btn-back-deliberation");
+  if (backDelibBtn && IN_STUDIO) {
+    backDelibBtn.classList.remove("hidden");
+    backDelibBtn.addEventListener("click", () => {
+      notifyStudio("studio:switch-layer", { layer: "deliberation", project_id: currentProjectId });
+    });
+  }
+
   document.getElementById("btn-open-cr-modal").addEventListener("click", () => {
     const body = document.getElementById("modal-body");
     document.getElementById("modal-title").textContent = "生成变更回流单 (change_request.yaml)";
+    const taskIds = Object.keys(sessionData?.tasks || {}).filter((tid) => /^(SYS|NAR|ART|AUD)-/.test(tid));
+    const defaultReqs = taskIds.includes("SYS-002") ? "SYS-002, AUD-002, NAR-002" : taskIds.slice(0, 2).join(", ");
     body.innerHTML = `
       <div class="form-row"><label>触发来源</label>
         <select id="cr-source">
@@ -897,14 +959,28 @@ function bindStaticEvents() {
           <option value="new_chapter">new_chapter</option>
         </select>
       </div>
-      <div class="form-row"><label>受影响需求 ID (逗号分隔)</label><input id="cr-reqs" value="SYS-002, AUD-002, NAR-002" /></div>
-      <div class="form-row"><label>问题描述</label><textarea id="cr-prob" rows="2">试玩显示疑心值 60 提示偏晚。</textarea></div>
+      ${
+        IN_STUDIO
+          ? `<div class="form-row"><label>回流 Delta 级别（仅推送第一层时使用）</label>
+              <select id="cr-tier">
+                <option value="TIER_A_LOCAL_TUNING">TIER_A · 局部微调（自动修改并直达定稿）</option>
+                <option value="TIER_B_CHAPTER_EXTEND">TIER_B · 新增章节/扩展（打开第一层补充抽卡）</option>
+                <option value="TIER_C_CORE_PIVOT">TIER_C · 大改核心方向（回到第一层重定边界）</option>
+              </select>
+            </div>`
+          : ""
+      }
+      <div class="form-row"><label>受影响需求 ID (逗号分隔)</label><input id="cr-reqs" value="${esc(defaultReqs)}" /></div>
+      <div class="form-row"><label>问题描述</label><textarea id="cr-prob" rows="2">试玩显示高危警示偏晚，玩家误以为仍处于安全区。</textarea></div>
       <div class="form-row"><label>请求变更增量</label><textarea id="cr-delta" rows="2">将警示与紧绷音轨阈值从 60 下调至 50。</textarea></div>
-      <div class="btn-row"><button id="cr-submit" class="primary-btn">导出 change_request.yaml</button></div>`;
+      <div class="btn-row">
+        <button id="cr-submit" class="${IN_STUDIO ? "quiet-btn" : "primary-btn"}">仅导出 change_request.yaml</button>
+        ${IN_STUDIO ? `<button id="cr-push-delib" class="primary-btn">✦ 导出并回流第一层 Delta RFC →</button>` : ""}
+      </div>`;
     document.getElementById("modal-backdrop").classList.remove("hidden");
     document.getElementById("cr-submit").addEventListener("click", async () => {
       try {
-        const reqs = document.getElementById("cr-reqs").value.split(",").map((s) => s.trim()).filter(Boolean);
+        const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
         const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/change-requests`, {
           trigger_source: document.getElementById("cr-source").value,
           impacted_req_ids: reqs,
@@ -918,7 +994,77 @@ function bindStaticEvents() {
         showToast(err.message, "error");
       }
     });
+    const pushDelibBtn = document.getElementById("cr-push-delib");
+    if (pushDelibBtn) {
+      pushDelibBtn.addEventListener("click", async () => {
+        pushDelibBtn.disabled = true;
+        pushDelibBtn.textContent = "正在回流第一层…";
+        try {
+          const reqs = document.getElementById("cr-reqs").value.split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);
+          const tier = document.getElementById("cr-tier")?.value || "TIER_A_LOCAL_TUNING";
+          const res = await studioPost("/api/studio/cr-to-deliberation", {
+            project_id: currentProjectId,
+            trigger_source: document.getElementById("cr-source").value,
+            impacted_req_ids: reqs,
+            problem_statement: document.getElementById("cr-prob").value,
+            requested_delta: document.getElementById("cr-delta").value,
+            delta_tier: tier,
+            auto_submit: tier === "TIER_A_LOCAL_TUNING",
+          });
+          document.getElementById("modal-backdrop").classList.add("hidden");
+          await refreshSession();
+          notifyStudio("studio:cr-to-deliberation", {
+            project_id: currentProjectId,
+            change_request: res.change_request,
+            submitted: res.submitted,
+            has_deliberation_snapshot: res.has_deliberation_snapshot,
+            prefill_rfc: res.prefill_rfc,
+          });
+          showToast(
+            res.submitted
+              ? `已回流第一层并生成新版本，切换至讨论层终审`
+              : `已导出变更单 ${res.change_request.request_id} 并切换至第一层`
+          );
+        } catch (err) {
+          pushDelibBtn.disabled = false;
+          pushDelibBtn.textContent = "✦ 导出并回流第一层 Delta RFC →";
+          showToast(err.message, "error");
+        }
+      });
+    }
   });
+
+  if (IN_STUDIO) {
+    window.addEventListener("message", async (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const msg = ev.data || {};
+      if (msg.type === "studio:select-project") {
+        try {
+          await refreshProjectsList();
+          if (msg.project_id && projectsMeta.some((p) => p.project_id === msg.project_id)) {
+            currentProjectId = msg.project_id;
+            const pSel = document.getElementById("project-select");
+            if (pSel) pSel.value = currentProjectId;
+          }
+          if (currentProjectId) {
+            await refreshSession();
+            connectSSE(currentProjectId);
+          }
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      } else if (msg.type === "studio:shown") {
+        await refreshProjectsList().catch(() => {});
+        if (sessionData && document.getElementById("tab-dag")?.classList.contains("active")) {
+          const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
+          requestAnimationFrame(() => drawDagEdges(sessionData.edges || [], mainSet));
+        }
+        emitL2State();
+      } else if (msg.type === "studio:request-state") {
+        emitL2State();
+      }
+    });
+  }
 }
 
 bootstrap();

@@ -29,6 +29,7 @@ const executionBoard = (() => {
   let lastCommand;
   let leaseTimer;
   let capacityTimer;
+  const apiBase = window.location.pathname.startsWith("/orchestrator") ? "/orchestrator" : "";
   const drafts = new Map();
 
   const selected = (project, version) => project && version
@@ -76,7 +77,7 @@ const executionBoard = (() => {
   function connect() {
     if (!snapshot || stream || !selection) return;
     const current = selection;
-    const connection = new EventSource(`${current.url}/events/stream?since_seq=${snapshot.last_event_seq}`);
+    const connection = new EventSource(`${apiBase}${current.url}/events/stream?since_seq=${snapshot.last_event_seq}`);
     stream = connection;
     connection.onopen = () => {
       if (stream !== connection) return;

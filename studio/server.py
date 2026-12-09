@@ -1,0 +1,455 @@
+from __future__ import annotations
+
+import json
+import mimetypes
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Type
+from urllib.parse import unquote, urlparse
+
+from deliberation.engine import DeliberationEngine
+from deliberation.schemas import DeliberationError, DeltaRfcInput
+from deliberation.server import DeliberationRequestHandler
+from orchestrator.engine import OrchestratorEngine
+from orchestrator.schemas import OrchestratorError
+from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
+
+STUDIO_STATIC = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/styles.css": "styles.css",
+    "/app.js": "app.js",
+}
+
+
+class _MountedServerView:
+    """Lightweight per-request server facade so existing L1/L2 handlers run unmodified."""
+
+    def __init__(self, parent: "StudioHTTPServer", engine: Any, frontend_dir: Path) -> None:
+        self._parent = parent
+        self.engine = engine
+        self.frontend_dir = frontend_dir.resolve()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._parent, name)
+
+
+class StudioHTTPServer(ThreadingHTTPServer):
+    """
+    统一双层可视化工作台服务器：
+    - 单端口同时承载第一层（讨论层 /deliberation/）与第二层（编排与执行层 /orchestrator/）；
+    - 共享实时 WorkerRegistry，使模型配置中心修改立即生效于第二层编排引擎；
+    - 提供 /api/studio/* 跨层联动桥接接口（一键送入编排、CR 一键回流 Delta RFC、跨层状态总览）。
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        deliberation_engine: DeliberationEngine,
+        orchestrator_engine: OrchestratorEngine,
+        *,
+        studio_frontend_dir: Path,
+        deliberation_frontend_dir: Path,
+        orchestrator_frontend_dir: Path,
+    ) -> None:
+        self.deliberation_engine = deliberation_engine
+        self.orchestrator_engine = orchestrator_engine
+        # 让第一层模型配置页直接绑定第二层活体 WorkerRegistry，实现真正零重启热切换
+        self.deliberation_engine._orch_registry = self.orchestrator_engine.worker_registry
+        self.studio_frontend_dir = studio_frontend_dir.resolve()
+        self.deliberation_frontend_dir = deliberation_frontend_dir.resolve()
+        self.orchestrator_frontend_dir = orchestrator_frontend_dir.resolve()
+        super().__init__(server_address, StudioRequestHandler)
+
+
+class StudioRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, code: int, data: Any) -> None:
+        body = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(
+        self,
+        code: int,
+        err_code: str,
+        message: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+
+    def _send_redirect(self, location: str) -> None:
+        self.send_response(HTTPStatus.FOUND)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _read_json(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8")
+        if not raw.strip():
+            return {}
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception as exc:
+            raise ValueError(f"JSON 解析失败: {exc}") from exc
+
+    def _serve_studio_static(self, path: str) -> bool:
+        if path == "/favicon.ico":
+            self.send_response(HTTPStatus.NO_CONTENT)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return True
+        fname = STUDIO_STATIC.get(path)
+        if not fname:
+            return False
+        fpath = self.server.studio_frontend_dir / fname  # type: ignore[attr-defined]
+        if not fpath.exists():
+            self._send_error_json(404, "ERR_NOT_FOUND", f"静态资源不存在: {fname}")
+            return True
+        data = fpath.read_bytes()
+        ctype, _ = mimetypes.guess_type(fpath.name)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"{ctype or 'text/plain'}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+        return True
+
+    def _delegate(
+        self,
+        handler_cls: Type[BaseHTTPRequestHandler],
+        method: str,
+        prefix: str,
+        engine: Any,
+        frontend_dir: Path,
+    ) -> None:
+        parsed = urlparse(self.path)
+        raw_sub = parsed.path[len(prefix) :] or "/"
+        if not raw_sub.startswith("/"):
+            raw_sub = "/" + raw_sub
+        if parsed.query:
+            raw_sub = f"{raw_sub}?{parsed.query}"
+
+        sub = handler_cls.__new__(handler_cls)
+        sub.request = self.request
+        sub.client_address = self.client_address
+        sub.server = _MountedServerView(self.server, engine, frontend_dir)  # type: ignore[arg-type]
+        sub.rfile = self.rfile
+        sub.wfile = self.wfile
+        sub.headers = self.headers
+        sub.command = self.command
+        sub.request_version = self.request_version
+        sub.requestline = self.requestline
+        sub.close_connection = self.close_connection
+        sub.path = raw_sub
+
+        getattr(sub, method)()
+        self.close_connection = sub.close_connection
+
+    def _build_studio_status(self) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+
+        l1_items: List[Dict[str, Any]] = []
+        l1_map: Dict[str, Dict[str, Any]] = {}
+        for item in d_eng.list_projects():
+            pid = item["project_id"]
+            sess = d_eng.store.load_session(pid)
+            frozen_dir = sess.frozen_handoff_dir if sess else ""
+            frozen_sha = sess.frozen_canonical_sha256 if sess else ""
+            has_frozen = bool(frozen_dir and Path(frozen_dir).exists())
+            enriched = {
+                **item,
+                "frozen_handoff_dir": frozen_dir,
+                "frozen_canonical_sha256": frozen_sha,
+                "has_frozen_bundle": has_frozen,
+            }
+            l1_items.append(enriched)
+            l1_map[pid] = enriched
+
+        l2_items: List[Dict[str, Any]] = []
+        l2_map: Dict[str, Dict[str, Any]] = {}
+        for item in o_eng.list_projects():
+            pid = item["project_id"]
+            try:
+                sess = o_eng.get_session(pid)
+                tasks = list(sess.tasks.values())
+                waiting_tasks = sum(1 for t in tasks if t.state.value == "WAITING_DECISION")
+                proj_gate = 1 if sess.project_state.value in ("AWAITING_TECH_CONFIRM", "AWAITING_RELEASE") else 0
+                enriched = {
+                    **item,
+                    "project_state": sess.project_state.value,
+                    "spec_version": sess.spec_version,
+                    "parent_version": sess.parent_version,
+                    "canonical_sha256": sess.canonical_sha256,
+                    "progress_cp": sess.cpm.progress_cp,
+                    "progress_all": sess.cpm.progress_all,
+                    "pending_gates": waiting_tasks + proj_gate,
+                    "change_requests": [cr.model_dump(mode="json") for cr in sess.change_requests],
+                }
+            except Exception:
+                enriched = dict(item)
+            l2_items.append(enriched)
+            l2_map[pid] = enriched
+
+        all_pids = list(dict.fromkeys([*l1_map.keys(), *l2_map.keys()]))
+        links: List[Dict[str, Any]] = []
+        for pid in all_pids:
+            l1 = l1_map.get(pid)
+            l2 = l2_map.get(pid)
+            l1_stage = l1["stage"] if l1 else None
+            l1_ver = l1["spec_version"] if l1 else None
+            l1_frozen_dir = l1["frozen_handoff_dir"] if l1 else ""
+            l1_has_frozen = bool(l1 and l1.get("has_frozen_bundle"))
+            l2_state = l2.get("project_state") if l2 else None
+            l2_ver = l2.get("spec_version") if l2 else None
+
+            l1_has_snap = False
+            if l2_ver:
+                l1_has_snap = d_eng.store.load_tree_snapshot_session(pid, l2_ver) is not None
+            elif l1_ver:
+                l1_has_snap = d_eng.store.load_tree_snapshot_session(pid, l1_ver) is not None
+
+            if l1 and l2:
+                if l1_stage == "FROZEN" and l1_has_frozen and l1_ver != l2_ver:
+                    sync_status = "UPGRADE_AVAILABLE"
+                elif l1_stage == "FROZEN" and l1_ver == l2_ver:
+                    sync_status = "ALIGNED"
+                else:
+                    sync_status = "L1_IN_PROGRESS"
+            elif l1:
+                sync_status = "READY_TO_PUSH" if (l1_stage == "FROZEN" and l1_has_frozen) else "L1_IN_PROGRESS"
+            else:
+                sync_status = "L2_ONLY"
+
+            links.append(
+                {
+                    "project_id": pid,
+                    "project_name": (l1.get("project_name") if l1 else None) or pid,
+                    "l1_stage": l1_stage,
+                    "l1_version": l1_ver,
+                    "l1_frozen_dir": l1_frozen_dir or None,
+                    "l1_has_frozen_bundle": l1_has_frozen,
+                    "l1_has_snapshot": l1_has_snap,
+                    "l2_state": l2_state,
+                    "l2_version": l2_ver,
+                    "l2_progress_cp": l2.get("progress_cp", 0.0) if l2 else 0.0,
+                    "l2_pending_gates": l2.get("pending_gates", 0) if l2 else 0,
+                    "l2_change_requests": l2.get("change_requests", []) if l2 else [],
+                    "sync_status": sync_status,
+                }
+            )
+
+        handoff_root = o_eng._resolve_root(o_eng.config.get("handoff_root", "handoff/"))
+        return {
+            "mode": "mock" if (d_eng.is_mock_mode() and o_eng.is_mock_mode()) else "live",
+            "deliberation_mock": d_eng.is_mock_mode(),
+            "orchestrator_mock": o_eng.is_mock_mode(),
+            "deliberation": {"projects": l1_items, "count": len(l1_items)},
+            "orchestrator": {
+                "projects": l2_items,
+                "fixtures": discover_fixtures(o_eng.base_dir, handoff_root=handoff_root),
+                "count": len(l2_items),
+            },
+            "links": links,
+        }
+
+    def _handle_handoff_to_orchestrator(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+
+        project_id = str(body.get("project_id", "")).strip()
+        raw_dir = str(body.get("handoff_dir", "")).strip()
+        force_new = bool(body.get("force_new_project", False))
+
+        target_dir: Optional[Path] = None
+        if raw_dir:
+            cand = Path(raw_dir)
+            target_dir = cand if cand.is_absolute() else (o_eng.base_dir / cand)
+        elif project_id:
+            d_sess = d_eng.get_session(project_id)
+            if not d_sess.frozen_handoff_dir:
+                raise DeliberationError(
+                    "ERR_NOT_FROZEN",
+                    f"项目 {project_id} 尚未完成 Step 5 定稿冻结，请先点击「确认定稿并导出」。",
+                )
+            target_dir = Path(d_sess.frozen_handoff_dir)
+        else:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 project_id 或 handoff_dir 参数。")
+
+        if not target_dir.exists():
+            raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", f"交接包目录不存在: {target_dir.as_posix()}")
+
+        o_sess, load_mode = o_eng.load_project(
+            target_dir,
+            force_new_project=force_new,
+            auxiliary_mode=body.get("auxiliary_mode"),
+        )
+        return {
+            "load_mode": load_mode,
+            "project_id": o_sess.project_id,
+            "spec_version": o_sess.spec_version,
+            "handoff_dir": target_dir.as_posix(),
+            "session": o_sess.model_dump(mode="json"),
+        }
+
+    def _handle_cr_to_deliberation(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+
+        project_id = str(body.get("project_id", "")).strip()
+        if not project_id:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 project_id 参数。")
+
+        trigger_source = str(body.get("trigger_source", "playtest_feedback")).strip() or "playtest_feedback"
+        impacted_req_ids = [str(x).strip() for x in body.get("impacted_req_ids", []) if str(x).strip()]
+        problem_statement = str(body.get("problem_statement", "")).strip()
+        requested_delta = str(body.get("requested_delta", "")).strip()
+        delta_tier = str(body.get("delta_tier", "TIER_A_LOCAL_TUNING")).strip() or "TIER_A_LOCAL_TUNING"
+        auto_submit = bool(body.get("auto_submit", False))
+
+        cr = o_eng.create_change_request(
+            project_id,
+            trigger_source=trigger_source,
+            impacted_req_ids=impacted_req_ids,
+            problem_statement=problem_statement,
+            requested_delta=requested_delta,
+        )
+
+        has_snapshot = d_eng.store.load_tree_snapshot_session(project_id, cr.base_spec_version) is not None
+        prefill_rfc = {
+            "request_id": cr.request_id,
+            "project_id": project_id,
+            "base_spec_version": cr.base_spec_version,
+            "trigger_source": cr.trigger_source,
+            "delta_tier": delta_tier,
+            "impacted_req_ids": list(cr.impacted_req_ids),
+            "problem_statement": cr.problem_statement,
+            "requested_delta": cr.requested_delta,
+        }
+
+        submitted = False
+        d_sess_payload: Optional[Dict[str, Any]] = None
+        if auto_submit and has_snapshot:
+            rfc = DeltaRfcInput.model_validate(prefill_rfc)
+            d_sess = d_eng.submit_delta_rfc(rfc)
+            submitted = True
+            d_sess_payload = d_sess.model_dump(mode="json")
+
+        return {
+            "change_request": cr.model_dump(mode="json"),
+            "has_deliberation_snapshot": has_snapshot,
+            "submitted": submitted,
+            "deliberation_session": d_sess_payload,
+            "prefill_rfc": prefill_rfc,
+        }
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+
+        try:
+            if path == "/deliberation":
+                self._send_redirect("/deliberation/")
+                return
+            if path == "/orchestrator":
+                self._send_redirect("/orchestrator/")
+                return
+
+            if path.startswith("/deliberation/"):
+                self._delegate(
+                    DeliberationRequestHandler,
+                    "do_GET",
+                    "/deliberation",
+                    srv.deliberation_engine,
+                    srv.deliberation_frontend_dir,
+                )
+                return
+
+            if path.startswith("/orchestrator/"):
+                self._delegate(
+                    OrchestratorRequestHandler,
+                    "do_GET",
+                    "/orchestrator",
+                    srv.orchestrator_engine,
+                    srv.orchestrator_frontend_dir,
+                )
+                return
+
+            if self._serve_studio_static(path):
+                return
+
+            if path == "/api/studio/status":
+                self._send_json(200, self._build_studio_status())
+                return
+
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
+        except (DeliberationError, OrchestratorError) as exc:
+            self._send_error_json(400, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+
+        try:
+            if path.startswith("/deliberation/"):
+                self._delegate(
+                    DeliberationRequestHandler,
+                    "do_POST",
+                    "/deliberation",
+                    srv.deliberation_engine,
+                    srv.deliberation_frontend_dir,
+                )
+                return
+
+            if path.startswith("/orchestrator/"):
+                self._delegate(
+                    OrchestratorRequestHandler,
+                    "do_POST",
+                    "/orchestrator",
+                    srv.orchestrator_engine,
+                    srv.orchestrator_frontend_dir,
+                )
+                return
+
+            body = self._read_json()
+
+            if path == "/api/studio/handoff-to-orchestrator":
+                self._send_json(200, self._handle_handoff_to_orchestrator(body))
+                return
+
+            if path == "/api/studio/cr-to-deliberation":
+                self._send_json(200, self._handle_cr_to_deliberation(body))
+                return
+
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到接口: {path}")
+        except (DeliberationError, OrchestratorError) as exc:
+            self._send_error_json(400, exc.code, exc.message, exc.details)
+        except ValueError as exc:
+            self._send_error_json(400, "ERR_BAD_REQUEST", str(exc))
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))

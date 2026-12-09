@@ -24,24 +24,51 @@ STATIC_MAP = {
 }
 
 
-def discover_fixtures(base_dir: Path) -> List[Dict[str, str]]:
-    fix_root = base_dir / "fixtures" / "handoff"
+def _scan_handoff_root(
+    root: Path,
+    base_dir: Path,
+    *,
+    source: str,
+    prefix: str,
+) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
-    if not fix_root.exists():
+    if not root.exists():
         return out
-    for proj_dir in sorted(fix_root.iterdir()):
+    for proj_dir in sorted(root.iterdir()):
         if not proj_dir.is_dir():
             continue
         for ver_dir in sorted(proj_dir.iterdir()):
             if ver_dir.is_dir() and (ver_dir / "manifest.json").exists():
+                resolved = ver_dir.resolve()
+                try:
+                    rel_path = resolved.relative_to(base_dir.resolve()).as_posix()
+                except ValueError:
+                    rel_path = resolved.as_posix()
                 out.append(
                     {
-                        "label": f"{proj_dir.name} ({ver_dir.name})",
+                        "label": f"{prefix}{proj_dir.name} ({ver_dir.name})",
                         "project_id": proj_dir.name,
                         "spec_version": ver_dir.name,
-                        "path": ver_dir.relative_to(base_dir).as_posix(),
+                        "path": rel_path,
+                        "source": source,
                     }
                 )
+    return out
+
+
+def discover_fixtures(base_dir: Path, handoff_root: Optional[Path] = None) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    seen_paths: set[str] = set()
+    live_root = handoff_root if handoff_root is not None else (base_dir / "handoff")
+    for item in _scan_handoff_root(live_root, base_dir, source="deliberation", prefix="[讨论层产出] "):
+        if item["path"] not in seen_paths:
+            seen_paths.add(item["path"])
+            out.append(item)
+    fix_root = base_dir / "fixtures" / "handoff"
+    for item in _scan_handoff_root(fix_root, base_dir, source="fixture", prefix="[内置夹具] "):
+        if item["path"] not in seen_paths:
+            seen_paths.add(item["path"])
+            out.append(item)
     return out
 
 
@@ -123,11 +150,12 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/projects":
+                handoff_root = engine._resolve_root(engine.config.get("handoff_root", "handoff/"))
                 self._send_json(
                     200,
                     {
                         "projects": engine.list_projects(),
-                        "fixtures": discover_fixtures(engine.base_dir),
+                        "fixtures": discover_fixtures(engine.base_dir, handoff_root=handoff_root),
                         "mock_mode": engine.is_mock_mode(),
                         "concurrency": engine.config.get("concurrency", {}),
                     },
