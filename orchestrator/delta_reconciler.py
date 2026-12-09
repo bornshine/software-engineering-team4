@@ -104,6 +104,8 @@ def reconcile_delta_upgrade(
                 task_id=t.task_id,
                 payload={"reason": "delta_drain", "attempts_failed_unchanged": t.attempts_failed},
             )
+    session.budget.cost_reserved = 0.0
+    session.budget.calls_reserved = 0
     workspace_mgr.cleanup_all_attempts(session.project_id)
 
     # 步骤 2：重算共享状态/事件/输入契约并检测变更 ID
@@ -328,6 +330,7 @@ def reconcile_delta_upgrade(
     session.global_constraints_hashes = dict(new_bundle.global_constraints_hashes)
     session.canon_hashes = new_canon_hashes
     session.adr_hashes = new_adr_hashes
+    session.qa_final_report_ref = None
     session.warnings.extend(warnings)
 
     # An execution-managed upgrade stages these projection files with its next E8 candidate.

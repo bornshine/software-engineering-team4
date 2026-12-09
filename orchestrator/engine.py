@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import logging
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import yaml
 
+logger = logging.getLogger("orchestrator.engine")
+
 from .budget_guard import BudgetGuard
 from .change_request import build_and_export_change_request
+from .check_registry import build_project_check_config
 from .context_packer import pack_task_context
 from .contract_validator import validate_handoff_bundle
 from .cpm import KIND_ORDER, compute_cpm, dispatch_priority_key
@@ -20,6 +24,8 @@ from .execution import ExecutionService
 from .execution_config import load_templates
 from .execution_remote import ExecutionSpool
 from .handoff_loader import compute_file_sha256, load_handoff_bundle, stable_json_sha256
+from .integration_contract import build_handoff_contract_descriptor, resolve_integration_policy
+from .job_runner import OrchestrationJobRunner
 from .project_fsm import transition_project_state
 from .schemas import (
     ArtifactFile,
@@ -98,8 +104,10 @@ class OrchestratorEngine:
             if not {"state_root", "workspace_root"} <= self.config.keys():
                 raise ValueError("execution_remote requires explicit state_root and workspace_root")
             remote = ExecutionSpool(self.config["execution_remote"], self.base_dir)
+        integ_policy = resolve_integration_policy(self.config)
+        default_freeze = integ_policy["non_blocking_params"]["freeze_timeout_hours"]
         self.execution = ExecutionService(state_root, self.workspace_mgr, templates=load_templates(template_paths, self.base_dir),
-                                          freeze_hours=self.config.get("execution_freeze_hours", 72),
+                                          freeze_hours=self.config.get("execution_freeze_hours", default_freeze),
                                           capacity=self.config.get("execution_capacity"), remote=remote)
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
@@ -112,6 +120,8 @@ class OrchestratorEngine:
         self._bundles: Dict[str, HandoffBundle] = {}
         self._sse_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._auto_threads: Dict[str, threading.Event] = {}
+        self._runtime_status: Dict[str, Dict[str, Any]] = {}
+        self.job_runner = OrchestrationJobRunner(self, state_root / "orchestration_jobs")
 
     def _resolve_root(self, raw: str) -> Path:
         p = Path(raw)
@@ -159,9 +169,51 @@ class OrchestratorEngine:
         for cb in list(self._sse_listeners):
             try:
                 cb(evt)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("SSE listener callback failed for project=%s event=%s: %s", session.project_id, event_type, exc, exc_info=True)
         return evt
+
+    def _record_runtime_error(self, project_id: str, source: str, exc: BaseException) -> None:
+        """记录后台调度或运行期异常至独立内存侧车与事件流，绝不修改 SessionState Schema。"""
+        logger.exception("Orchestrator runtime error [project=%s source=%s]: %s", project_id, source, exc)
+        err_entry = {
+            "source": source,
+            "error_type": type(exc).__name__,
+            "message": str(exc),
+            "occurred_at": utc_now_iso(),
+        }
+        with self._lock:
+            prev = self._runtime_status.get(project_id) or {"error_count": 0}
+            self._runtime_status[project_id] = {
+                "project_id": project_id,
+                "status": "ERROR",
+                "error_count": int(prev.get("error_count", 0)) + 1,
+                "last_error": err_entry,
+                "updated_at": err_entry["occurred_at"],
+            }
+            try:
+                sess = self.store.load_session(project_id)
+                if sess is not None:
+                    self._emit(sess, "ORCHESTRATOR_ERROR", payload=err_entry)
+                    self.store.save_session(sess)
+            except Exception as emit_exc:
+                logger.error("Failed to emit ORCHESTRATOR_ERROR for project=%s: %s", project_id, emit_exc)
+
+    def get_runtime_status(self, project_id: str) -> Dict[str, Any]:
+        """读取独立运行态侧车（不写入 session_state.json，不影响交接描述符摘要）。"""
+        with self._lock:
+            self._load_session(project_id)
+            ev = self._auto_threads.get(project_id)
+            auto_running = bool(ev is not None and not ev.is_set())
+            sidecar = self._runtime_status.get(project_id)
+            return {
+                "project_id": project_id,
+                "status": sidecar["status"] if sidecar else "OK",
+                "auto_running": auto_running,
+                "error_count": int(sidecar.get("error_count", 0)) if sidecar else 0,
+                "last_error": sidecar.get("last_error") if sidecar else None,
+                "updated_at": sidecar.get("updated_at") if sidecar else None,
+            }
 
     def is_mock_mode(self) -> bool:
         return bool(self.worker_registry.force_mock)
@@ -230,6 +282,272 @@ class OrchestratorEngine:
                 return {**self.execution.snapshot(session, bundle), "replayed": result["replayed"]}
             return result
 
+    def _git_head_and_tree(self, project_id: str) -> Tuple[Optional[str], Optional[str], Optional[str], bool]:
+        git = self.workspace_mgr.git_for(project_id)
+        if not (git.repo_dir / ".git").is_dir():
+            return None, None, None, False
+        ok_b, branch = git._run_git(["symbolic-ref", "--short", "HEAD"])
+        ok_h, head = git._run_git(["rev-parse", "HEAD"])
+        ok_t, tree = git._run_git(["rev-parse", "HEAD^{tree}"])
+        ok_s, status_out = git._run_git(["status", "--porcelain", "--untracked-files=all"])
+        return (
+            branch.strip() if ok_b else None,
+            head.strip() if ok_h else None,
+            tree.strip() if ok_t else None,
+            ok_s and not status_out.strip(),
+        )
+
+    def get_project_baseline(self, project_id: str) -> Dict[str, Any]:
+        """返回可隔离导入的工程工作区、Git 基线、契约摘要与已生效回执（联调清单 §一.2）。"""
+        with self._lock:
+            session = self._load_session(project_id)
+            self._sync_execution(session, recovery_only=True)
+            main_ws = self.workspace_mgr.main_workspace(project_id)
+            branch, head, tree, is_clean = self._git_head_and_tree(project_id)
+            tech_task = session.tasks.get("TECH-001")
+            tech_commit = tech_task.last_commit if tech_task else None
+            integ_base_sha = stable_json_sha256({
+                "canonical_sha256": session.canonical_sha256,
+                "contracts": session.contract_sha256,
+                "tech_base": tech_commit,
+            })
+
+            def _file_digests(rel_paths: Tuple[str, ...]) -> Dict[str, Optional[str]]:
+                out: Dict[str, Optional[str]] = {}
+                for rel in rel_paths:
+                    fpath = main_ws / rel
+                    out[rel] = compute_file_sha256(fpath) if fpath.is_file() else None
+                return out
+
+            contract_files = _file_digests((
+                "contracts/tech_profile.yaml",
+                "contracts/state_events.json",
+                "contracts/asset_schemas.json",
+            ))
+            generated_files = _file_digests((
+                "game/src/generated/narrative_index.json",
+                "game/src/generated/art_index.json",
+                "game/src/generated/audio_index.json",
+                "game/src/generated/modules_registry.json",
+            ))
+
+            active_receipts: Dict[str, Dict[str, Any]] = {}
+            if self.execution.remote_role(session) != "execution":
+                _, active_groups = self.execution.reconcile(session, recovery_only=True)
+                for grp in active_groups:
+                    deliv = grp.get("delivery") or {}
+                    active_receipts[grp["group_id"]] = {
+                        "checkpoint": grp.get("checkpoint"),
+                        "milestone_id": deliv.get("milestone_id"),
+                        "candidate_commit": deliv.get("candidate_commit"),
+                        "candidate_tree": deliv.get("candidate_tree"),
+                        "package_sha256": deliv.get("package_sha256"),
+                        "activated_at": deliv.get("activated_at"),
+                    }
+
+            return {
+                "project_id": session.project_id,
+                "spec_version": session.spec_version,
+                "workspace_path": main_ws.as_posix(),
+                "git_branch": branch,
+                "git_head": head,
+                "git_tree": tree,
+                "is_clean": is_clean,
+                "isolated_import_ready": bool(branch == "main" and head and is_clean and tech_commit),
+                "tech_commit": tech_commit,
+                "integration_baseline_sha256": integ_base_sha,
+                "contracts_files": contract_files,
+                "generated_files": generated_files,
+                "active_receipts": active_receipts,
+            }
+
+    def get_project_check_config(self, project_id: str, *, persist: bool = False) -> Dict[str, Any]:
+        """返回基于 27 项注册表的项目检查配置、阈值、构建/冒烟命令、场景来源及证据归档位置（联调清单 §一.3）。"""
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            cfg = build_project_check_config(session, bundle, self.config, self.base_dir)
+            if persist:
+                rel = self.store.write_evidence_json(
+                    project_id,
+                    "",
+                    f"check_config_{session.spec_version}.json",
+                    cfg,
+                )
+                cfg = {**cfg, "archived_path": rel}
+            return cfg
+
+    def get_execution_handoff_contract(self, project_id: str) -> Dict[str, Any]:
+        """返回编排层面向执行层的完整联调契约描述（签发权、项目输入、写域上限、基线、27项检查、传输与治理策略）。"""
+        with self._lock:
+            session = self._load_session(project_id)
+            self._sync_execution(session)
+            bundle = self._get_bundle(session)
+            exec_snap = self.execution.snapshot(session, bundle)
+            baseline = self.get_project_baseline(project_id)
+            return build_handoff_contract_descriptor(
+                session,
+                bundle,
+                exec_snap,
+                baseline,
+                self.config,
+                self.base_dir,
+            )
+
+    def run_project_build_smoke(
+        self,
+        project_id: str,
+        *,
+        target_commit: Optional[str] = None,
+        stage: str = "E8_RECEIPT",
+        group_id: Optional[str] = None,
+        force_run: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        针对指定候选提交（隔离 worktree，子进程阶段释放引擎锁，不污染 main）或当前工程基线执行 24 项 INTEG.BUILD.SMOKE，
+        保存构建与冒烟完整日志并归档结构化 CheckEvidenceRecord（联调清单 §一.3、§三）。
+        """
+        from tempfile import TemporaryDirectory
+
+        if target_commit:
+            with self._lock:
+                session = self._load_session(project_id)
+                if self.execution.remote_role(session) == "execution":
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能运行编排层构建与冒烟接收检查。")
+                git = self.workspace_mgr.git_for(project_id)
+                _, head, _, _ = self._git_head_and_tree(project_id)
+                target_id = group_id or target_commit[:12]
+                ok_c, resolved_commit = git._run_git(["rev-parse", "--verify", f"{target_commit}^{{commit}}"])
+                if not ok_c:
+                    raise OrchestratorError("ERR_GIT_TARGET_INVALID", f"找不到目标候选提交: {target_commit}")
+                resolved_commit = resolved_commit.strip()
+                ok_t, resolved_tree = git._run_git(["rev-parse", f"{resolved_commit}^{{tree}}"])
+                resolved_tree = resolved_tree.strip() if ok_t else None
+                attempt_root = self.workspace_mgr.attempts_root(project_id)
+                attempt_root.mkdir(parents=True, exist_ok=True)
+                session_snap = session.model_copy(deep=True)
+                mock_mode = self.is_mock_mode()
+
+            # 隔离 worktree 内的构建/冒烟耗时子进程完全在锁外执行，不阻塞状态查询与执行层接口
+            with TemporaryDirectory(prefix="build-smoke-", dir=attempt_root) as tmp_dir:
+                workdir = Path(tmp_dir) / "candidate"
+                with self._lock:
+                    created = git.create_worktree(workdir, resolved_commit)
+                if not created:
+                    raise OrchestratorError("ERR_WORKTREE_CREATE", f"无法为提交 {resolved_commit} 创建隔离构建工作树。")
+                try:
+                    ok, record, log_rel = self.workspace_mgr.run_build_and_smoke(
+                        session_snap,
+                        target_dir=workdir,
+                        stage=stage,
+                        target_id=target_id,
+                        attempt=1,
+                        is_mock_mode=mock_mode,
+                        force_run=force_run,
+                        candidate_commit=resolved_commit,
+                        candidate_tree=resolved_tree,
+                        integration_base=head,
+                    )
+                finally:
+                    with self._lock:
+                        git.remove_worktree(workdir)
+
+            with self._lock:
+                session = self._load_session(project_id)
+                safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in target_id)
+                archive_stage = stage if stage in ("E8_RECEIPT", "QA_FINAL_REPORT") else "E8_RECEIPT"
+                evidence_rel = self.store.write_evidence_json(
+                    project_id,
+                    archive_stage,
+                    f"build_smoke_{safe_id}.json",
+                    record.model_dump(mode="json"),
+                )
+                self._emit(
+                    session,
+                    "BUILD_SMOKE_RECORDED",
+                    payload={
+                        "stage": archive_stage,
+                        "target_id": target_id,
+                        "result": record.result,
+                        "run_mode": record.run_mode,
+                        "evidence_path": evidence_rel,
+                        "log_path": log_rel,
+                    },
+                )
+                self.store.save_session(session)
+                return {
+                    "ok": ok,
+                    "record": record.model_dump(mode="json"),
+                    "evidence_path": evidence_rel,
+                    "log_path": log_rel,
+                }
+
+        # 未指定 target_commit 时直接作用于主工作区，持锁避免与 E8 receive/activate 的 _clean_main 竞态
+        with self._lock:
+            session = self._load_session(project_id)
+            if self.execution.remote_role(session) == "execution":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能运行编排层构建与冒烟接收检查。")
+            _, head, head_tree, _ = self._git_head_and_tree(project_id)
+            target_id = group_id or session.project_id
+            ok, record, log_rel = self.workspace_mgr.run_build_and_smoke(
+                session,
+                target_dir=self.workspace_mgr.main_workspace(project_id),
+                stage=stage,
+                target_id=target_id,
+                attempt=1,
+                is_mock_mode=self.is_mock_mode(),
+                force_run=force_run,
+                candidate_commit=head,
+                candidate_tree=head_tree,
+                integration_base=head,
+            )
+            safe_id = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in target_id)
+            archive_stage = stage if stage in ("E8_RECEIPT", "QA_FINAL_REPORT") else "E8_RECEIPT"
+            evidence_rel = self.store.write_evidence_json(
+                project_id,
+                archive_stage,
+                f"build_smoke_{safe_id}.json",
+                record.model_dump(mode="json"),
+            )
+            self._emit(
+                session,
+                "BUILD_SMOKE_RECORDED",
+                payload={
+                    "stage": archive_stage,
+                    "target_id": target_id,
+                    "result": record.result,
+                    "run_mode": record.run_mode,
+                    "evidence_path": evidence_rel,
+                    "log_path": log_rel,
+                },
+            )
+            self.store.save_session(session)
+            return {
+                "ok": ok,
+                "record": record.model_dump(mode="json"),
+                "evidence_path": evidence_rel,
+                "log_path": log_rel,
+            }
+
+    def get_project_evidence(self, project_id: str) -> Dict[str, Any]:
+        """查询本项目已归档的检查配置、E8 技术证据、QA-FINAL 封版报告及构建冒烟日志。"""
+        with self._lock:
+            session = self._load_session(project_id)
+            files = self.store.list_evidence_files(project_id)
+            qa_report = None
+            if session.qa_final_report_ref:
+                qpath = self.store.project_dir(project_id) / session.qa_final_report_ref
+                if qpath.is_file():
+                    import json as _json
+                    qa_report = _json.loads(qpath.read_text(encoding="utf-8"))
+            return {
+                "project_id": session.project_id,
+                "spec_version": session.spec_version,
+                "qa_final_report_ref": session.qa_final_report_ref,
+                "qa_final_report": qa_report,
+                "files": files,
+            }
+
     def _sync_execution(self, session: SessionState, *, recovery_only: bool = False) -> Set[str]:
         if self.execution.remote_role(session) == "execution":
             # Only the orchestrator projects accepted commits into its engineering DAG.
@@ -283,6 +601,7 @@ class OrchestratorEngine:
             task.last_commit = None
             task.artifacts = []
             task.produced_in_version = None
+        session.qa_final_report_ref = None
         session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
         session.gate_decisions.append(GateDecision(
             gate_id="G4", target=session.project_id, option="reject_tasks", note=rework["note"],
@@ -448,7 +767,9 @@ class OrchestratorEngine:
     def _recover_existing_session(
         self, session: SessionState, bundle: HandoffBundle, warnings: List[str]
     ) -> SessionState:
-        """§4.3 断点续跑：RUNNING / WAITING_VERIFY 回退为 READY（不计失败），清理残留尝试工作区。"""
+        """§4.3 断点续跑：RUNNING / WAITING_VERIFY 回退为 READY（不计失败），清理残留尝试工作区与预留预算。"""
+        session.budget.cost_reserved = 0.0
+        session.budget.calls_reserved = 0
         cleaned = self.workspace_mgr.cleanup_all_attempts(session.project_id)
         for task in sorted(session.tasks.values(), key=lambda t: t.task_id):
             if task.state in (TaskStatus.RUNNING, TaskStatus.WAITING_VERIFY):
@@ -601,7 +922,10 @@ class OrchestratorEngine:
                 task = session.tasks.get(task_id)
                 if task is None:
                     raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务 {task_id}")
+                owned_ids = self._sync_execution(session)
                 if option == "undo_skip":
+                    if task_id in owned_ids:
+                        raise OrchestratorError("ERR_EXEC_CONFLICT", f"任务 {task_id} 已由执行层接管，不能通过编排 G2 操作跳过状态。")
                     if task.state != TaskStatus.SKIPPED:
                         raise OrchestratorError("ERR_GATE_NOT_READY", f"任务 {task_id} 不处于 SKIPPED 状态。")
                     task.state = TaskStatus.READY
@@ -617,24 +941,89 @@ class OrchestratorEngine:
                         )
                     kind = task.decision_kind
                     if option in ("skip_with_waiver", "skip_and_block"):
+                        if task_id in owned_ids:
+                            raise OrchestratorError("ERR_EXEC_CONFLICT", f"任务 {task_id} 已由执行层接管，不能通过编排 G2 直接跳过。")
                         waiver = option == "skip_with_waiver"
                         task.state = TaskStatus.SKIPPED
                         task.decision_kind = None
                         task.skip.waiver = waiver
                         task.skip.reason = note or ("豁免放行" if waiver else "阻断下游跳过")
                         self._refresh_dependencies_locked(session)
+                    elif option == "reject_upstream":
+                        # 联调/终验反打上游已入库零件返工：将指定上游零件连同下游闭包一起打回 PENDING 并注入故障上下文
+                        raw_up = payload.get("upstream_task_ids")
+                        if isinstance(raw_up, str):
+                            upstream_ids = [s.strip() for s in raw_up.split(",") if s.strip()]
+                        elif isinstance(raw_up, list):
+                            upstream_ids = [str(s).strip() for s in raw_up if str(s).strip()]
+                        else:
+                            upstream_ids = list(task.suspect_upstream_ids)
+                        if not upstream_ids:
+                            raise OrchestratorError(
+                                "ERR_SCHEMA_INVALID",
+                                "G2 反打上游必须指定至少一个 upstream_task_ids。",
+                                {"task_id": task_id},
+                            )
+                        ancestors = self._ancestors_of(session, task_id)
+                        invalid_ids = [uid for uid in upstream_ids if uid not in session.tasks or uid not in ancestors]
+                        if invalid_ids:
+                            raise OrchestratorError(
+                                "ERR_INVALID_UPSTREAM_TARGET",
+                                f"反打目标 {invalid_ids} 不是任务 {task_id} 的合法上游依赖。",
+                                {"task_id": task_id, "invalid": invalid_ids, "valid_ancestors": sorted(ancestors)},
+                            )
+                        closure = self._downstream_closure(session, set(upstream_ids))
+                        exec_conflicts = sorted(
+                            (owned_ids & closure)
+                            | ({"TECH-001"} if "TECH-001" in upstream_ids and owned_ids else set())
+                        )
+                        if exec_conflicts:
+                            raise OrchestratorError(
+                                "ERR_EXEC_CONFLICT",
+                                f"反打目标涉及执行层已接管任务或执行基线 {exec_conflicts}，不能由编排 G2 直接重置，请走执行层里程碑打回或 G4 封版退回流程。",
+                                {"task_id": task_id, "owned_conflicts": exec_conflicts},
+                            )
+                        feedback_text = note.strip() or f"下游 {task_id} 联调发现接口或产物缺陷，请按最新反馈修复。"
+                        for cid in sorted(closure):
+                            ct = session.tasks.get(cid)
+                            if not ct:
+                                continue
+                            ct.state = TaskStatus.PENDING
+                            ct.decision_kind = None
+                            ct.attempts_failed = 0
+                            ct.delay_hours = 0.0
+                            ct.attempt_epoch += 1
+                            ct.suspect_upstream_ids = []
+                            self._clear_staged(project_id, cid)
+                            if cid in upstream_ids:
+                                ct.guidance_notes.append(f"[G2 联调反打自 {task_id}] {feedback_text}")
+                        self._refresh_dependencies_locked(session)
+                        self._emit(
+                            session,
+                            "UPSTREAM_REJECTED",
+                            task_id=task_id,
+                            payload={
+                                "upstream_task_ids": sorted(set(upstream_ids)),
+                                "reset_closure": sorted(closure),
+                                "note": feedback_text,
+                            },
+                        )
+                        payload = {**payload, "upstream_task_ids": sorted(set(upstream_ids)), "reset_closure": sorted(closure)}
                     elif kind == DecisionKind.SCENARIO_DISPUTE:
                         if option == "rewrite_scenario":
                             # 场景有误：QA 重写场景，不计作者尝试次数
                             sys_item = next(
                                 d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
                             )
+                            qa_cfg = self.config.get("workers", {}).get("ROLE_QA_INTEG", {})
                             _, rels = author_scenarios_for_sys(
                                 bundle,
                                 sys_item,
                                 session.state_events,  # type: ignore[arg-type]
                                 self.workspace_mgr.main_workspace(project_id),
                                 force_revision_note=note or "依据 G2 争议裁决重写验收场景",
+                                is_mock_mode=self.is_mock_mode(),
+                                qa_config=qa_cfg,
                             )
                             task.scenario_paths = rels
                             git_sc = self.workspace_mgr.git_for(project_id)
@@ -774,9 +1163,29 @@ class OrchestratorEngine:
                         self._apply_release_rework(session, rework)
                         return session
                     self._reset_release_tasks(session, self._downstream_closure(session, set(reject_ids)))
+                    session.qa_final_report_ref = None
                     session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
                 else:
-                    # 封版签字并打版本标签 spec/<spec_version>
+                    # 封版签字并打版本标签 spec/<spec_version>（E7/E8/里程碑生效不可替代 QA-FINAL 与 G4）
+                    owned_ids = self._sync_execution(session)
+                    qa_task = session.tasks.get("QA-FINAL")
+                    if qa_task is None or qa_task.state != TaskStatus.SUCCEEDED:
+                        raise OrchestratorError("ERR_GATE_NOT_READY", "QA-FINAL 尚未通过，禁止 G4 封版签字。")
+                    unready_owned = sorted(
+                        tid for tid in owned_ids
+                        if tid in session.tasks
+                        and not (
+                            session.tasks[tid].state == TaskStatus.SUCCEEDED
+                            or (session.tasks[tid].state == TaskStatus.SKIPPED and session.tasks[tid].skip.waiver is True)
+                        )
+                    )
+                    if unready_owned:
+                        raise OrchestratorError(
+                            "ERR_GATE_NOT_READY",
+                            f"执行层接管任务 {unready_owned} 尚未完成 E8 生效回执，不能封版。",
+                            {"unready_execution_tasks": unready_owned},
+                        )
+                    _, rel_commit, rel_tree, _ = self._git_head_and_tree(project_id)
                     git = self.workspace_mgr.git_for(project_id)
                     tag_name, sync_ok = git.tag_release(session.spec_version)
                     if not sync_ok:
@@ -788,6 +1197,9 @@ class OrchestratorEngine:
                         payload={
                             "spec_version": session.spec_version,
                             "tag": tag_name,
+                            "release_candidate_commit": rel_commit,
+                            "release_candidate_tree": rel_tree,
+                            "qa_final_report_ref": session.qa_final_report_ref,
                             "manual_required": session.manual_required_items,
                             "waived_tasks": session.cpm.waived_tasks,
                             "warnings": session.warnings,
@@ -832,6 +1244,8 @@ class OrchestratorEngine:
     ) -> ChangeRequest:
         with self._lock:
             session = self.get_session(project_id)
+            if self.execution.remote_role(session) == "execution":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能发起编排层变更单。")
             cr = build_and_export_change_request(
                 session,
                 self.store,
@@ -850,6 +1264,8 @@ class OrchestratorEngine:
     def control(self, project_id: str, action: str) -> Dict[str, Any]:
         with self._lock:
             session = self.get_session(project_id)
+            if self.execution.remote_role(session) == "execution":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能操作编排调度控制。")
             if action == "pause":
                 self.stop_auto_run(project_id)
                 if session.project_state == ProjectState.RUNNING:
@@ -872,6 +1288,8 @@ class OrchestratorEngine:
                             task_id=t.task_id,
                             payload={"reason": "manual_cancel_running"},
                         )
+                session.budget.cost_reserved = 0.0
+                session.budget.calls_reserved = 0
                 self.workspace_mgr.cleanup_all_attempts(project_id)
                 self.store.save_session(session)
                 return {"project_state": session.project_state.value, "canceled": canceled}
@@ -907,23 +1325,107 @@ class OrchestratorEngine:
             raise OrchestratorError("ERR_CONTROL_INVALID", f"未知控制命令: {action}")
 
     def start_auto_run(self, project_id: str) -> None:
+        """
+        持续非阻塞流式并发调度流水线（消除木桶效应）：
+        - 任意一个 Worker 一完成（FIRST_COMPLETED），立刻持锁验收、合并入库、刷新下游并补派新任务；
+        - 快任务无需苦等同波次的慢任务结束即可释放槽位与推进下游。
+        """
         with self._lock:
+            session = self._load_session(project_id)
+            if self.execution.remote_role(session) == "execution":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能启动编排自动调度。")
             self.stop_auto_run(project_id)
             stop_ev = threading.Event()
             self._auto_threads[project_id] = stop_ev
 
         def _loop() -> None:
-            while not stop_ev.is_set():
-                try:
+            timeout_map = self.config.get("workers", {})
+            max_pool = max(2, sum(max(1, int(v)) for v in self.config.get("concurrency", {}).values()) or 6)
+            active_futs: Dict[Future[WorkerResult], Tuple[str, AttemptWorkspace, Dict[str, Any], str, int, int, float]] = {}
+
+            with ThreadPoolExecutor(max_workers=max_pool) as pool:
+                def _dispatch_ready_locked() -> None:
                     sess = self.get_session(project_id)
+                    execution_owned = self._sync_execution(sess)
                     if sess.project_state != ProjectState.RUNNING:
-                        break
-                    dispatched = self.run_wave(project_id)
-                    if not dispatched:
-                        break
-                except Exception:
-                    break
-                time.sleep(0.25)
+                        return
+                    bundle = self._get_bundle(sess)
+                    newly_prepared = self._select_and_prepare_tasks_locked(
+                        sess, bundle, execution_owned=execution_owned
+                    )
+                    for new_tid, prep in newly_prepared.items():
+                        a_ws, t_ctx, c_rel, a_no, r_calls, r_cost = prep
+                        task = sess.tasks[new_tid]
+                        adapter = self._resolve_worker(task)
+                        t_sec = int(timeout_map.get(task.role, {}).get("timeout_sec", 300))
+                        new_fut = pool.submit(adapter.run, t_ctx, a_ws.attempt_dir, t_sec)
+                        active_futs[new_fut] = (new_tid, a_ws, t_ctx, c_rel, a_no, r_calls, r_cost)
+
+                try:
+                    while not stop_ev.is_set():
+                        # 1. 持锁检查是否可补派新任务到当前空闲槽位
+                        with self._lock:
+                            _dispatch_ready_locked()
+
+                        if not active_futs:
+                            break
+
+                        # 2. 非阻塞流式等待：只要任意 1 个 Worker 完成立即收割并补槽
+                        done, _ = wait(list(active_futs.keys()), timeout=0.35, return_when=FIRST_COMPLETED)
+                        if not done:
+                            continue
+
+                        for fut in done:
+                            tid, attempt_ws, ctx, ctx_rel, attempt_no, res_calls, res_cost = active_futs.pop(fut)
+                            try:
+                                wres = fut.result()
+                            except Exception as exc:
+                                wres = WorkerResult(ok=False, error_message=str(exc))
+
+                            self._settle_worker_result(
+                                project_id,
+                                tid,
+                                attempt_ws,
+                                ctx,
+                                ctx_rel,
+                                attempt_no,
+                                wres,
+                                reserved_calls=res_calls,
+                                reserved_cost=res_cost,
+                                refresh=True,
+                            )
+                            # 每收割 1 个任务立刻把释放的槽位补满，不必等同批其他任务 commit 结束
+                            if not stop_ev.is_set():
+                                with self._lock:
+                                    _dispatch_ready_locked()
+                except Exception as exc:
+                    self._record_runtime_error(project_id, "auto_run_loop", exc)
+                finally:
+                    # 若被 stop_ev / 暂停中止，等待已在途的 worker 结束并统一结清预算与工作区，避免预留泄漏
+                    for fut in as_completed(list(active_futs.keys())):
+                        tid, attempt_ws, ctx, ctx_rel, attempt_no, res_calls, res_cost = active_futs.pop(fut)
+                        try:
+                            wres = fut.result()
+                        except Exception as exc:
+                            wres = WorkerResult(ok=False, error_message=str(exc))
+                        try:
+                            self._settle_worker_result(
+                                project_id,
+                                tid,
+                                attempt_ws,
+                                ctx,
+                                ctx_rel,
+                                attempt_no,
+                                wres,
+                                reserved_calls=res_calls,
+                                reserved_cost=res_cost,
+                                refresh=True,
+                            )
+                        except Exception as drain_exc:
+                            self._record_runtime_error(project_id, "auto_run_drain", drain_exc)
+                    with self._lock:
+                        if self._auto_threads.get(project_id) is stop_ev:
+                            self._auto_threads.pop(project_id, None)
 
         t = threading.Thread(target=_loop, daemon=True, name=f"orch-auto-{project_id}")
         t.start()
@@ -944,8 +1446,756 @@ class OrchestratorEngine:
                 return self.get_session(project_id)
         return self.get_session(project_id)
 
-    def run_wave(self, project_id: str, *, max_tasks: Optional[int] = None) -> List[str]:
-        """§7.2 调度循环的一轮完整执行：解锁 -> 派单 -> 并发 Worker -> 确定性顺序验收与合并提交。"""
+    def _select_and_prepare_tasks_locked(
+        self,
+        session: SessionState,
+        bundle: HandoffBundle,
+        *,
+        max_tasks: Optional[int] = None,
+        execution_owned: Optional[Set[str]] = None,
+    ) -> Dict[str, Tuple[AttemptWorkspace, Dict[str, Any], str, int, int, float]]:
+        """持锁执行：依赖解锁 -> 四级优先级排序 -> 并发槽与 C-1 过滤 -> 预算预扣 -> 独立场景锁死 -> 准备 worktree 与最小上下文。"""
+        project_id = session.project_id
+        owned_ids = execution_owned if execution_owned is not None else self._sync_execution(session)
+        self._refresh_dependencies_locked(session)
+
+        qa_final = session.tasks.get("QA-FINAL")
+        if qa_final and qa_final.state == TaskStatus.SUCCEEDED:
+            session.project_state = transition_project_state(
+                session.project_state, ProjectState.AWAITING_RELEASE
+            )
+            self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": "AWAITING_RELEASE"})
+            self.store.save_session(session)
+            return {}
+
+        ready_tasks = [
+            t for t in session.tasks.values()
+            if t.state == TaskStatus.READY and t.task_id not in owned_ids
+        ]
+        if not ready_tasks:
+            self.store.save_session(session)
+            return {}
+
+        ready_tasks.sort(key=lambda t: dispatch_priority_key(t, session.lead_pillars))
+
+        concurrency_cfg = self.config.get("concurrency", {})
+        running_counts: Dict[str, int] = {}
+        active_reuse_groups: Set[str] = set()
+        for t in session.tasks.values():
+            if t.state == TaskStatus.RUNNING:
+                running_counts[t.role] = running_counts.get(t.role, 0) + 1
+                if t.reuse_group:
+                    active_reuse_groups.add(t.reuse_group)
+
+        est_reserve_cost = float(self.config.get("budget", {}).get("reserve_cost_per_dispatch", 0.02))
+        est_reserve_calls = int(self.config.get("budget", {}).get("reserve_calls_per_dispatch", 1))
+        selected: List[Tuple[TaskRecord, int, float]] = []
+
+        for cand in ready_tasks:
+            if max_tasks is not None and len(selected) >= max_tasks:
+                break
+            cap = max(1, int(concurrency_cfg.get(cand.role, 1)))
+            used = running_counts.get(cand.role, 0)
+            if used >= cap:
+                continue
+            if cand.reuse_group and cand.reuse_group in active_reuse_groups:
+                continue
+
+            # 预算预扣：防止并发多任务同时击穿项目上限
+            ok_budget, budget_reason = self.guard.reserve_dispatch(
+                session.budget,
+                est_calls=est_reserve_calls,
+                est_cost=est_reserve_cost,
+            )
+            if not ok_budget:
+                if not selected:
+                    session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
+                    self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": budget_reason})
+                    self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": "PAUSED"})
+                    self.store.save_session(session)
+                    return {}
+                # 已有部分任务在配额内预留成功，其余任务留待结算后再看剩余预算
+                break
+
+            running_counts[cand.role] = used + 1
+            if cand.reuse_group:
+                active_reuse_groups.add(cand.reuse_group)
+            selected.append((cand, est_reserve_calls, est_reserve_cost))
+
+        if not selected:
+            self.store.save_session(session)
+            return {}
+
+        # 为尚未编写独立验收场景的 SYS 任务锁死场景并提交主干
+        scenario_map: Dict[str, List[Dict[str, Any]]] = {}
+        authored_any = False
+        qa_cfg = self.config.get("workers", {}).get("ROLE_QA_INTEG", {})
+        for task, _, _ in selected:
+            if task.kind == TaskKind.SYS and task.req_id:
+                existing_scenarios = load_scenarios_from_dir(
+                    self.workspace_mgr.main_workspace(project_id), task.req_id
+                )
+                if not existing_scenarios:
+                    sys_item = next(
+                        d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
+                    )
+                    assert session.state_events is not None
+                    sc_specs, sc_rels = author_scenarios_for_sys(
+                        bundle,
+                        sys_item,
+                        session.state_events,
+                        self.workspace_mgr.main_workspace(project_id),
+                        is_mock_mode=self.is_mock_mode(),
+                        qa_config=qa_cfg,
+                    )
+                    task.scenario_paths = sc_rels
+                    authored_any = True
+                    self._emit(
+                        session,
+                        "SCENARIO_AUTHORED",
+                        task_id=task.task_id,
+                        payload={"paths": sc_rels, "count": len(sc_specs)},
+                    )
+                    existing_scenarios = sc_specs
+                scenario_map[task.task_id] = [s.model_dump(mode="json") for s in existing_scenarios]
+
+        if authored_any:
+            git_sc = self.workspace_mgr.git_for(project_id)
+            c_sc, ok_sc = git_sc.commit_all(
+                f"[{session.spec_version}] scenarios: lock QA acceptance scenarios",
+                spec_version=session.spec_version,
+            )
+            if not ok_sc:
+                session.git_sync_pending = True
+            if c_sc:
+                session.git_commits.append(c_sc)
+
+        prepared: Dict[str, Tuple[AttemptWorkspace, Dict[str, Any], str, int, int, float]] = {}
+        for task, res_calls, res_cost in selected:
+            task.state = TaskStatus.RUNNING
+            task.next_attempt_seq += 1
+            attempt_no = task.next_attempt_seq - 1
+            if attempt_no < 1:
+                attempt_no = 1
+                task.next_attempt_seq = 2
+
+            scenario_payloads: List[Dict[str, Any]] = list(scenario_map.get(task.task_id, []))
+            if task.kind in (TaskKind.INTEG, TaskKind.QA_FINAL):
+                for tid_other, other in sorted(session.tasks.items()):
+                    if other.kind == TaskKind.SYS and other.req_id:
+                        if task.kind == TaskKind.QA_FINAL or tid_other in task.depends_on:
+                            scs = load_scenarios_from_dir(
+                                self.workspace_mgr.main_workspace(project_id), other.req_id
+                            )
+                            scenario_payloads.extend(s.model_dump(mode="json") for s in scs)
+
+            attempt_ws = self.workspace_mgr.create_attempt_workspace(project_id, task.task_id, attempt_no)
+            ctx = pack_task_context(session, bundle, task, scenario_payloads=scenario_payloads)
+            ctx["attempt"] = attempt_no
+            ctx_rel = self.store.write_context(project_id, task.task_id, attempt_no, ctx)
+
+            self._emit(
+                session,
+                "WORKER_STARTED",
+                task_id=task.task_id,
+                payload={"attempt": attempt_no, "role": task.role, "context_path": ctx_rel},
+            )
+            prepared[task.task_id] = (attempt_ws, ctx, ctx_rel, attempt_no, res_calls, res_cost)
+
+        self.store.save_session(session)
+        return prepared
+
+    def _pre_verify_l1_locked(
+        self,
+        session: SessionState,
+        bundle: HandoffBundle,
+        tid: str,
+        attempt_ws: AttemptWorkspace,
+        ctx: Dict[str, Any],
+        ctx_rel: str,
+        attempt_no: int,
+        wres: WorkerResult,
+        *,
+        max_attempts: int,
+        reserved_calls: int = 0,
+        reserved_cost: float = 0.0,
+    ) -> Tuple[bool, Optional[Tuple[TaskRecord, List[str], Any, Dict[str, Any], bool, int]]]:
+        """持锁阶段 1：预算核销 -> 越界校验 -> 场景争议 -> L1 确定性检查；通过后返回 L2 审阅输入以便锁外运行 L2。"""
+        project_id = session.project_id
+        task = session.tasks.get(tid)
+        if task is None:
+            self.guard.settle_dispatch(
+                session.budget,
+                reserved_calls=reserved_calls,
+                reserved_cost=reserved_cost,
+                actual_calls=wres.api_calls,
+                actual_cost=wres.cost,
+            )
+            self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+            return False, None
+
+        # 若在途期间已被 cancel_running / Delta 排空取消，只核销资源并清理工作区，绝不污染新状态
+        if task.state != TaskStatus.RUNNING:
+            self.guard.settle_dispatch(
+                session.budget,
+                reserved_calls=reserved_calls,
+                reserved_cost=reserved_cost,
+                actual_calls=wres.api_calls,
+                actual_cost=wres.cost,
+            )
+            self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+            return False, None
+
+        task.actual_runtime_sec = round(task.actual_runtime_sec + wres.runtime_sec, 4)
+
+        # 释放预扣并按真实消耗入账，超限立即拒绝产出入库 (O16)
+        within_budget = self.guard.settle_dispatch(
+            session.budget,
+            reserved_calls=reserved_calls,
+            reserved_cost=reserved_cost,
+            actual_calls=wres.api_calls,
+            actual_cost=wres.cost,
+        )
+        if not within_budget:
+            task.state = TaskStatus.READY
+            self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+            return True, None
+
+        self._emit(
+            session,
+            "WORKER_FINISHED",
+            task_id=tid,
+            payload={"attempt": attempt_no, "ok": wres.ok, "runtime_sec": wres.runtime_sec},
+        )
+
+        if not wres.ok or wres.manifest is None:
+            self._record_attempt_failure_locked(
+                session,
+                task,
+                attempt_no,
+                attempt_ws,
+                ctx_rel,
+                reason=wres.error_message or "Worker 执行失败",
+                max_attempts=max_attempts,
+            )
+            return False, None
+
+        manifest = wres.manifest
+        iso_ok, changed_files, violations, patch_rel = self.workspace_mgr.detect_and_check_changes(
+            project_id, task, attempt_no, attempt_ws
+        )
+        if not iso_ok:
+            self._emit(
+                session,
+                "WRITE_VIOLATION",
+                task_id=tid,
+                payload={"attempt": attempt_no, "violations": violations, "patch_path": patch_rel},
+            )
+            self._record_attempt_failure_locked(
+                session,
+                task,
+                attempt_no,
+                attempt_ws,
+                ctx_rel,
+                reason=f"越界写入被拦截: {violations}",
+                max_attempts=max_attempts,
+                patch_rel=patch_rel,
+            )
+            return False, None
+
+        if manifest.scenario_dispute:
+            self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+            task.state = TaskStatus.WAITING_DECISION
+            task.decision_kind = DecisionKind.SCENARIO_DISPUTE
+            task.history.append(
+                TaskAttemptRecord(
+                    attempt=attempt_no,
+                    epoch=task.attempt_epoch,
+                    result="SCENARIO_DISPUTE",
+                    context_path=ctx_rel,
+                    runtime_sec=wres.runtime_sec,
+                    summary=str(manifest.scenario_dispute.get("reason", "场景争议")),
+                    timestamp=utc_now_iso(),
+                )
+            )
+            self._emit(
+                session,
+                "TASK_STATE_CHANGED",
+                task_id=tid,
+                payload={"state": task.state.value, "decision_kind": DecisionKind.SCENARIO_DISPUTE.value},
+            )
+            return False, None
+
+        task.state = TaskStatus.WAITING_VERIFY
+
+        # Level 1 确定性检查（真实模式下自动透传 runtime_harness 回放测试桩，并绑定目标提交/树）
+        _, head_commit, head_tree, _ = self._git_head_and_tree(project_id)
+        target_meta = {
+            **({"candidate_commit": head_commit} if head_commit else {}),
+            **({"candidate_tree": head_tree} if head_tree else {}),
+            **({"integration_base": head_commit} if head_commit and task.kind in (TaskKind.INTEG, TaskKind.QA_FINAL) else {}),
+        }
+        l1 = run_level1_checks(
+            session,
+            bundle,
+            task,
+            manifest,
+            attempt_ws.attempt_dir,
+            changed_files,
+            is_mock_mode=self.is_mock_mode(),
+            target_meta=target_meta,
+        )
+        self._emit(
+            session,
+            "VERIFY_L1_DONE",
+            task_id=tid,
+            payload={"attempt": attempt_no, "passed": l1.passed, "failed": l1.failed_checks},
+        )
+        if not l1.passed:
+            vrep = VerifyReport(
+                task_id=tid,
+                attempt=attempt_no,
+                level1=l1,
+                level2=None,
+                created_at=utc_now_iso(),
+            )
+            rep_rel = self.store.write_report(project_id, tid, attempt_no, vrep.model_dump(mode="json"))
+            patch_rel = self.workspace_mgr.save_failed_patch(
+                project_id, tid, attempt_no, changed_files, "; ".join(l1.failed_checks)
+            )
+            self._record_attempt_failure_locked(
+                session,
+                task,
+                attempt_no,
+                attempt_ws,
+                ctx_rel,
+                reason="; ".join(l1.failed_checks),
+                max_attempts=max_attempts,
+                report_rel=rep_rel,
+                patch_rel=patch_rel,
+            )
+            return False, None
+
+        qa_cfg = dict(self.config.get("workers", {}).get("ROLE_QA_INTEG", {}))
+        return False, (task.model_copy(deep=True), changed_files, l1, qa_cfg, self.is_mock_mode(), task.attempt_epoch)
+
+    def _post_verify_l2_and_merge_locked(
+        self,
+        session: SessionState,
+        bundle: HandoffBundle,
+        tid: str,
+        attempt_ws: AttemptWorkspace,
+        ctx: Dict[str, Any],
+        ctx_rel: str,
+        attempt_no: int,
+        wres: WorkerResult,
+        changed_files: List[str],
+        l1: Any,
+        l2: Any,
+        *,
+        max_attempts: int,
+        expected_epoch: int,
+    ) -> bool:
+        """持锁阶段 2：校验任务未被中途排空/取消 -> 归档 L2 报告 -> 主线程串行合并入库。"""
+        project_id = session.project_id
+        task = session.tasks.get(tid)
+        if task is None or task.state != TaskStatus.WAITING_VERIFY or task.attempt_epoch != expected_epoch:
+            self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+            return False
+        assert wres.manifest is not None
+        manifest = wres.manifest
+
+        self._emit(
+            session,
+            "VERIFY_L2_DONE",
+            task_id=tid,
+            payload={"attempt": attempt_no, "decision": l2.decision},
+        )
+        vrep = VerifyReport(
+            task_id=tid,
+            attempt=attempt_no,
+            level1=l1,
+            level2=l2,
+            created_at=utc_now_iso(),
+        )
+        rep_rel = self.store.write_report(project_id, tid, attempt_no, vrep.model_dump(mode="json"))
+
+        if l2.decision == "FAIL":
+            req_defects = [f for f in l2.findings if f.result == "FAIL" and f.defect_type == "REQUIREMENT_DEFECT"]
+            if req_defects:
+                self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+                task.state = TaskStatus.WAITING_DECISION
+                task.decision_kind = DecisionKind.REQUIREMENT_DEFECT
+                task.history.append(
+                    TaskAttemptRecord(
+                        attempt=attempt_no,
+                        epoch=task.attempt_epoch,
+                        result="REQUIREMENT_DEFECT",
+                        report_path=rep_rel,
+                        context_path=ctx_rel,
+                        runtime_sec=wres.runtime_sec,
+                        summary=req_defects[0].evidence,
+                        timestamp=utc_now_iso(),
+                    )
+                )
+                self._emit(
+                    session,
+                    "TASK_STATE_CHANGED",
+                    task_id=tid,
+                    payload={"state": task.state.value, "decision_kind": DecisionKind.REQUIREMENT_DEFECT.value},
+                )
+                return False
+
+            suspect_ups: List[str] = []
+            for f in l2.findings:
+                if f.result == "FAIL" and f.suspect_upstream_task_id and f.suspect_upstream_task_id not in suspect_ups:
+                    suspect_ups.append(f.suspect_upstream_task_id)
+
+            patch_rel = self.workspace_mgr.save_failed_patch(
+                project_id, tid, attempt_no, changed_files, l2.notes or "L2 FAIL"
+            )
+            reason = "; ".join(f.evidence for f in l2.findings if f.result == "FAIL") or "L2 审阅不通过"
+            if suspect_ups and task.kind in (TaskKind.INTEG, TaskKind.QA_FINAL):
+                self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+                task.suspect_upstream_ids = suspect_ups
+                task.attempts_failed += 1
+                add_rework_delay(task, self.config)
+                task.state = TaskStatus.WAITING_DECISION
+                task.decision_kind = DecisionKind.RETRY_EXHAUSTED
+                task.history.append(
+                    TaskAttemptRecord(
+                        attempt=attempt_no,
+                        epoch=task.attempt_epoch,
+                        result="UPSTREAM_SUSPECT",
+                        report_path=rep_rel,
+                        context_path=ctx_rel,
+                        patch_path=patch_rel,
+                        runtime_sec=wres.runtime_sec,
+                        summary=reason,
+                        timestamp=utc_now_iso(),
+                    )
+                )
+                self._emit(
+                    session,
+                    "TASK_STATE_CHANGED",
+                    task_id=tid,
+                    payload={
+                        "state": task.state.value,
+                        "decision_kind": DecisionKind.RETRY_EXHAUSTED.value,
+                        "suspect_upstream_ids": suspect_ups,
+                    },
+                )
+                return False
+
+            self._record_attempt_failure_locked(
+                session,
+                task,
+                attempt_no,
+                attempt_ws,
+                ctx_rel,
+                reason=reason,
+                max_attempts=max_attempts,
+                report_rel=rep_rel,
+                patch_rel=patch_rel,
+            )
+            return False
+
+        if should_require_spot_check(task.kind, self.config) and "skip_spot_check" not in ctx["injected_faults"]:
+            self._stage_files_for_spot_check(project_id, tid, attempt_ws.attempt_dir, changed_files)
+            self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+            task.state = TaskStatus.WAITING_DECISION
+            task.decision_kind = DecisionKind.SPOT_CHECK
+            task.artifacts = list(manifest.files)
+            task.history.append(
+                TaskAttemptRecord(
+                    attempt=attempt_no,
+                    epoch=task.attempt_epoch,
+                    result="SPOT_CHECK",
+                    report_path=rep_rel,
+                    context_path=ctx_rel,
+                    runtime_sec=wres.runtime_sec,
+                    summary=manifest.summary,
+                    timestamp=utc_now_iso(),
+                )
+            )
+            self._emit(
+                session,
+                "TASK_STATE_CHANGED",
+                task_id=tid,
+                payload={"state": task.state.value, "decision_kind": DecisionKind.SPOT_CHECK.value},
+            )
+            return False
+
+        sim_break = "merge_build_break" in ctx.get("injected_faults", [])
+        mres = self.workspace_mgr.merge_and_commit_task(
+            session,
+            task,
+            attempt_no,
+            attempt_ws,
+            changed_files,
+            is_mock_mode=self.is_mock_mode(),
+            simulate_merge_break=sim_break,
+        )
+        if not mres.ok:
+            self._record_attempt_failure_locked(
+                session,
+                task,
+                attempt_no,
+                attempt_ws,
+                ctx_rel,
+                reason=mres.error_reason,
+                max_attempts=max_attempts,
+                report_rel=rep_rel,
+            )
+            return False
+
+        self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
+        task.state = TaskStatus.SUCCEEDED
+        task.decision_kind = None
+        task.suspect_upstream_ids = []
+        task.artifacts = list(manifest.files)
+        task.produced_in_version = session.spec_version
+        task.delta_tag = None
+        if mres.commit:
+            task.last_commit = mres.commit.commit_hash
+            session.git_commits.append(mres.commit)
+        if task.kind == TaskKind.QA_FINAL:
+            if l1.manual_required:
+                session.manual_required_items = list(l1.manual_required)
+            _, rel_commit, rel_tree, _ = self._git_head_and_tree(project_id)
+            check_cfg = build_project_check_config(session, bundle, self.config, self.base_dir)
+            qa_records = [r.model_dump(mode="json") for r in l1.check_records]
+            if mres.build_smoke_record is not None:
+                qa_records.append(mres.build_smoke_record.model_dump(mode="json"))
+            qa_archive = {
+                "schema_version": "qa_final_report/v1",
+                "project_id": session.project_id,
+                "spec_version": session.spec_version,
+                "attempt": attempt_no,
+                "release_candidate_commit": rel_commit,
+                "release_candidate_tree": rel_tree,
+                "project_check_config_sha256": check_cfg["config_sha256"],
+                "qa_verdict": "PASS",
+                "verify_report_ref": rep_rel,
+                "build_smoke_log_path": mres.build_smoke_log_path,
+                "check_records": qa_records,
+                "manual_required_items": list(session.manual_required_items),
+                "waived_tasks": list(session.cpm.waived_tasks),
+                "warnings": list(session.warnings),
+                "g4_authority": {
+                    "approver": "human_director",
+                    "retains_release_and_reject": True,
+                    "e7_e8_cannot_replace_qa_final_or_g4": True,
+                },
+                "created_at": utc_now_iso(),
+            }
+            session.qa_final_report_ref = self.store.write_evidence_json(
+                project_id,
+                "QA_FINAL_REPORT",
+                f"{session.spec_version}_attempt{attempt_no}.json",
+                qa_archive,
+            )
+        task.history.append(
+            TaskAttemptRecord(
+                attempt=attempt_no,
+                epoch=task.attempt_epoch,
+                result="SUCCEEDED",
+                report_path=rep_rel,
+                context_path=ctx_rel,
+                runtime_sec=wres.runtime_sec,
+                summary=manifest.summary,
+                timestamp=utc_now_iso(),
+            )
+        )
+        self._emit(
+            session,
+            "MERGE_APPLIED",
+            task_id=tid,
+            payload={"attempt": attempt_no, "commit": task.last_commit, "files": len(changed_files)},
+        )
+        self._emit(
+            session,
+            "TASK_STATE_CHANGED",
+            task_id=tid,
+            payload={"state": TaskStatus.SUCCEEDED.value},
+        )
+        return False
+
+    def _settle_worker_result(
+        self,
+        project_id: str,
+        tid: str,
+        attempt_ws: AttemptWorkspace,
+        ctx: Dict[str, Any],
+        ctx_rel: str,
+        attempt_no: int,
+        wres: WorkerResult,
+        *,
+        reserved_calls: int = 0,
+        reserved_cost: float = 0.0,
+        refresh: bool = True,
+    ) -> bool:
+        """
+        三段式结算：持锁 L1 机械检查 -> 锁外执行可能耗时 90s 的 L2 独立 QA 网络审阅 -> 持锁合并提交。
+        主工作区改动仍在锁内串行完成，杜绝与执行层 E8 receive/activate 的主干竞争。
+        """
+        max_attempts = int(self.config.get("policy", {}).get("max_attempts", 3))
+        with self._lock:
+            sess = self.get_session(project_id)
+            bundle = self._get_bundle(sess)
+            budget_exceeded, l2_input = self._pre_verify_l1_locked(
+                sess,
+                bundle,
+                tid,
+                attempt_ws,
+                ctx,
+                ctx_rel,
+                attempt_no,
+                wres,
+                max_attempts=max_attempts,
+                reserved_calls=reserved_calls,
+                reserved_cost=reserved_cost,
+            )
+            if l2_input is None:
+                if refresh:
+                    self._post_settlement_refresh_locked(sess, budget_exceeded=budget_exceeded)
+                else:
+                    self.store.save_session(sess)
+                return budget_exceeded
+            self.store.save_session(sess)
+
+        task_snap, changed_files, l1, qa_cfg, mock_mode, expected_epoch = l2_input
+        l2 = run_level2_qa(
+            task_snap,
+            ctx,
+            l1,
+            bundle,
+            attempt_ws.attempt_dir,
+            changed_files=changed_files,
+            is_mock_mode=mock_mode,
+            qa_config=qa_cfg,
+        )
+
+        with self._lock:
+            sess = self.get_session(project_id)
+            bundle = self._get_bundle(sess)
+            be = self._post_verify_l2_and_merge_locked(
+                sess,
+                bundle,
+                tid,
+                attempt_ws,
+                ctx,
+                ctx_rel,
+                attempt_no,
+                wres,
+                changed_files,
+                l1,
+                l2,
+                max_attempts=max_attempts,
+                expected_epoch=expected_epoch,
+            )
+            if refresh:
+                self._post_settlement_refresh_locked(sess, budget_exceeded=be)
+            else:
+                self.store.save_session(sess)
+            return be
+
+    def _finalize_worker_result_locked(
+        self,
+        session: SessionState,
+        bundle: HandoffBundle,
+        tid: str,
+        attempt_ws: AttemptWorkspace,
+        ctx: Dict[str, Any],
+        ctx_rel: str,
+        attempt_no: int,
+        wres: WorkerResult,
+        *,
+        max_attempts: int,
+        reserved_calls: int = 0,
+        reserved_cost: float = 0.0,
+    ) -> bool:
+        """兼容保留单锁结算入口，内部复用 _pre_verify_l1_locked + run_level2_qa + _post_verify_l2_and_merge_locked。"""
+        budget_exceeded, l2_input = self._pre_verify_l1_locked(
+            session,
+            bundle,
+            tid,
+            attempt_ws,
+            ctx,
+            ctx_rel,
+            attempt_no,
+            wres,
+            max_attempts=max_attempts,
+            reserved_calls=reserved_calls,
+            reserved_cost=reserved_cost,
+        )
+        if l2_input is None:
+            return budget_exceeded
+        task_snap, changed_files, l1, qa_cfg, mock_mode, expected_epoch = l2_input
+        l2 = run_level2_qa(
+            task_snap,
+            ctx,
+            l1,
+            bundle,
+            attempt_ws.attempt_dir,
+            changed_files=changed_files,
+            is_mock_mode=mock_mode,
+            qa_config=qa_cfg,
+        )
+        return self._post_verify_l2_and_merge_locked(
+            session,
+            bundle,
+            tid,
+            attempt_ws,
+            ctx,
+            ctx_rel,
+            attempt_no,
+            wres,
+            changed_files,
+            l1,
+            l2,
+            max_attempts=max_attempts,
+            expected_epoch=expected_epoch,
+        )
+
+    def _post_settlement_refresh_locked(self, session: SessionState, *, budget_exceeded: bool = False) -> None:
+        if budget_exceeded and session.project_state == ProjectState.RUNNING:
+            session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
+            self._emit(
+                session,
+                "BUDGET_EXHAUSTED",
+                payload={"cost": session.budget.cost_used, "calls": session.budget.calls_used},
+            )
+            self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": ProjectState.PAUSED.value})
+
+        self._refresh_dependencies_locked(session)
+        if session.tasks.get("QA-FINAL") and session.tasks["QA-FINAL"].state == TaskStatus.SUCCEEDED:
+            if session.project_state == ProjectState.RUNNING:
+                session.project_state = transition_project_state(
+                    session.project_state, ProjectState.AWAITING_RELEASE
+                )
+                self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": "AWAITING_RELEASE"})
+
+        session.cpm = compute_cpm(
+            list(session.tasks.values()),
+            session.lead_pillars,
+            concurrency=self.config.get("concurrency", {}),
+            baseline_cp_length=session.cpm.baseline_cp_length_hours,
+        )
+        self.store.save_session(session)
+
+    def run_wave(
+        self,
+        project_id: str,
+        *,
+        max_tasks: Optional[int] = None,
+        stream_complete: Optional[bool] = None,
+    ) -> List[str]:
+        """
+        §7.2 调度循环的一轮执行：
+        - stream_complete=True（真实模式默认）：as_completed 完成即立刻持锁验收、合并并推送 SSE，消除快慢任务木桶等待；
+        - stream_complete=False（Mock 模式默认）：波次结束后按 task_id 字典序确定性提交，保证单测逐字节可复现。
+        """
         with self._lock:
             session = self._load_session(project_id)
             if self.execution.remote_role(session) == "execution":
@@ -954,459 +2204,79 @@ class OrchestratorEngine:
             if session.project_state != ProjectState.RUNNING:
                 return []
             bundle = self._get_bundle(session)
-            self._refresh_dependencies_locked(session)
-
-            qa_final = session.tasks.get("QA-FINAL")
-            if qa_final and qa_final.state == TaskStatus.SUCCEEDED:
-                session.project_state = transition_project_state(
-                    session.project_state, ProjectState.AWAITING_RELEASE
-                )
-                self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": "AWAITING_RELEASE"})
-                self.store.save_session(session)
+            prepared = self._select_and_prepare_tasks_locked(
+                session,
+                bundle,
+                max_tasks=max_tasks,
+                execution_owned=execution_owned,
+            )
+            if not prepared:
                 return []
+            task_snapshots = [(tid, session.tasks[tid]) for tid in prepared]
 
-            ready_tasks = [t for t in session.tasks.values()
-                           if t.state == TaskStatus.READY and t.task_id not in execution_owned]
-            if not ready_tasks:
-                self.store.save_session(session)
-                return []
-
-            # 按 §6.5 四级优先级排序
-            ready_tasks.sort(key=lambda t: dispatch_priority_key(t, session.lead_pillars))
-
-            concurrency_cfg = self.config.get("concurrency", {})
-            running_counts: Dict[str, int] = {}
-            active_reuse_groups: Set[str] = set()
-            for t in session.tasks.values():
-                if t.state == TaskStatus.RUNNING:
-                    running_counts[t.role] = running_counts.get(t.role, 0) + 1
-                    if t.reuse_group:
-                        active_reuse_groups.add(t.reuse_group)
-
-            selected: List[TaskRecord] = []
-            for cand in ready_tasks:
-                if max_tasks is not None and len(selected) >= max_tasks:
-                    break
-                cap = max(1, int(concurrency_cfg.get(cand.role, 1)))
-                used = running_counts.get(cand.role, 0)
-                if used >= cap:
-                    continue
-                # C-1 复用组串行约束
-                if cand.reuse_group and cand.reuse_group in active_reuse_groups:
-                    continue
-
-                ok_budget, budget_reason = self.guard.can_dispatch(session.budget)
-                if not ok_budget:
-                    session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
-                    self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": budget_reason})
-                    self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": "PAUSED"})
-                    self.store.save_session(session)
-                    return []
-
-                running_counts[cand.role] = used + 1
-                if cand.reuse_group:
-                    active_reuse_groups.add(cand.reuse_group)
-                selected.append(cand)
-
-            if not selected:
-                self.store.save_session(session)
-                return []
-
-            # 先为本波次内尚未编写验收场景的 SYS 任务独立生成并提交场景，确保后续 worktree 基线完整一致
-            scenario_map: Dict[str, List[Dict[str, Any]]] = {}
-            authored_any = False
-            for task in selected:
-                if task.kind == TaskKind.SYS and task.req_id:
-                    existing_scenarios = load_scenarios_from_dir(
-                        self.workspace_mgr.main_workspace(project_id), task.req_id
-                    )
-                    if not existing_scenarios:
-                        sys_item = next(
-                            d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
-                        )
-                        assert session.state_events is not None
-                        sc_specs, sc_rels = author_scenarios_for_sys(
-                            bundle,
-                            sys_item,
-                            session.state_events,
-                            self.workspace_mgr.main_workspace(project_id),
-                        )
-                        task.scenario_paths = sc_rels
-                        authored_any = True
-                        self._emit(
-                            session,
-                            "SCENARIO_AUTHORED",
-                            task_id=task.task_id,
-                            payload={"paths": sc_rels, "count": len(sc_specs)},
-                        )
-                        existing_scenarios = sc_specs
-                    scenario_map[task.task_id] = [s.model_dump(mode="json") for s in existing_scenarios]
-
-            if authored_any:
-                git_sc = self.workspace_mgr.git_for(project_id)
-                c_sc, ok_sc = git_sc.commit_all(
-                    f"[{session.spec_version}] scenarios: lock QA acceptance scenarios",
-                    spec_version=session.spec_version,
-                )
-                if not ok_sc:
-                    session.git_sync_pending = True
-                if c_sc:
-                    session.git_commits.append(c_sc)
-
-            # 为每个选中任务准备隔离尝试工作区与最小上下文包
-            prepared: Dict[str, Tuple[AttemptWorkspace, Dict[str, Any], str, int]] = {}
-            for task in selected:
-                task.state = TaskStatus.RUNNING
-                task.next_attempt_seq += 1
-                attempt_no = task.next_attempt_seq - 1
-                if attempt_no < 1:
-                    attempt_no = 1
-                    task.next_attempt_seq = 2
-
-                scenario_payloads: List[Dict[str, Any]] = list(scenario_map.get(task.task_id, []))
-                if task.kind in (TaskKind.INTEG, TaskKind.QA_FINAL):
-                    for tid_other, other in sorted(session.tasks.items()):
-                        if other.kind == TaskKind.SYS and other.req_id:
-                            if task.kind == TaskKind.QA_FINAL or tid_other in task.depends_on:
-                                scs = load_scenarios_from_dir(
-                                    self.workspace_mgr.main_workspace(project_id), other.req_id
-                                )
-                                scenario_payloads.extend(s.model_dump(mode="json") for s in scs)
-
-                attempt_ws = self.workspace_mgr.create_attempt_workspace(project_id, task.task_id, attempt_no)
-                ctx = pack_task_context(session, bundle, task, scenario_payloads=scenario_payloads)
-                ctx["attempt"] = attempt_no
-                ctx_rel = self.store.write_context(project_id, task.task_id, attempt_no, ctx)
-
-                self._emit(
-                    session,
-                    "WORKER_STARTED",
-                    task_id=task.task_id,
-                    payload={"attempt": attempt_no, "role": task.role, "context_path": ctx_rel},
-                )
-                prepared[task.task_id] = (attempt_ws, ctx, ctx_rel, attempt_no)
-
-            self.store.save_session(session)
-
-        # 线程池并发执行各 Worker（不持全局锁，允许外部真实并行执行）
-        worker_results: Dict[str, WorkerResult] = {}
+        use_stream = (not self.is_mock_mode()) if stream_complete is None else bool(stream_complete)
         timeout_map = self.config.get("workers", {})
-        with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
-            futs = {}
-            for task in selected:
-                attempt_ws, ctx, _, _ = prepared[task.task_id]
-                adapter = self._resolve_worker(task)
-                timeout_sec = int(timeout_map.get(task.role, {}).get("timeout_sec", 300))
-                futs[task.task_id] = pool.submit(adapter.run, ctx, attempt_ws.attempt_dir, timeout_sec)
-            for tid, fut in futs.items():
+        completion_order: List[str] = []
+
+        with ThreadPoolExecutor(max_workers=max(1, len(prepared))) as pool:
+            fut_to_tid: Dict[Future[WorkerResult], str] = {}
+            for tid, task_snap in task_snapshots:
+                attempt_ws, ctx, _, _, _, _ = prepared[tid]
+                adapter = self._resolve_worker(task_snap)
+                timeout_sec = int(timeout_map.get(task_snap.role, {}).get("timeout_sec", 300))
+                fut = pool.submit(adapter.run, ctx, attempt_ws.attempt_dir, timeout_sec)
+                fut_to_tid[fut] = tid
+
+            if use_stream:
+                for fut in as_completed(fut_to_tid):
+                    tid = fut_to_tid[fut]
+                    try:
+                        wres = fut.result()
+                    except Exception as exc:
+                        wres = WorkerResult(ok=False, error_message=str(exc))
+                    attempt_ws, ctx, ctx_rel, attempt_no, res_calls, res_cost = prepared[tid]
+                    self._settle_worker_result(
+                        project_id,
+                        tid,
+                        attempt_ws,
+                        ctx,
+                        ctx_rel,
+                        attempt_no,
+                        wres,
+                        reserved_calls=res_calls,
+                        reserved_cost=res_cost,
+                        refresh=True,
+                    )
+                    completion_order.append(tid)
+                return completion_order
+
+            worker_results: Dict[str, WorkerResult] = {}
+            for fut, tid in fut_to_tid.items():
                 try:
                     worker_results[tid] = fut.result()
                 except Exception as exc:
                     worker_results[tid] = WorkerResult(ok=False, error_message=str(exc))
 
-        # 主循环单线程按 task_id 字典序验收、状态迁移与合并提交
+        budget_exceeded = False
+        for tid in sorted(prepared.keys()):
+            attempt_ws, ctx, ctx_rel, attempt_no, res_calls, res_cost = prepared[tid]
+            be = self._settle_worker_result(
+                project_id,
+                tid,
+                attempt_ws,
+                ctx,
+                ctx_rel,
+                attempt_no,
+                worker_results[tid],
+                reserved_calls=res_calls,
+                reserved_cost=res_cost,
+                refresh=False,
+            )
+            if be:
+                budget_exceeded = True
         with self._lock:
             session = self.get_session(project_id)
-            bundle = self._get_bundle(session)
-            max_attempts = int(self.config.get("policy", {}).get("max_attempts", 3))
-            budget_exceeded = False
-
-            for tid in sorted(prepared.keys()):
-                task = session.tasks[tid]
-                attempt_ws, ctx, ctx_rel, attempt_no = prepared[tid]
-                wres = worker_results[tid]
-                task.actual_runtime_sec = round(task.actual_runtime_sec + wres.runtime_sec, 4)
-
-                # 先记录资源消耗，超限立即暂停且拒绝让超出产物入库 (O16)
-                within_budget = self.guard.record_usage(
-                    session.budget, calls=wres.api_calls, cost=wres.cost
-                )
-                if not within_budget:
-                    budget_exceeded = True
-                    task.state = TaskStatus.READY
-                    self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
-                    continue
-
-                self._emit(
-                    session,
-                    "WORKER_FINISHED",
-                    task_id=tid,
-                    payload={"attempt": attempt_no, "ok": wres.ok, "runtime_sec": wres.runtime_sec},
-                )
-
-                if not wres.ok or wres.manifest is None:
-                    self._record_attempt_failure_locked(
-                        session,
-                        task,
-                        attempt_no,
-                        attempt_ws,
-                        ctx_rel,
-                        reason=wres.error_message or "Worker 执行失败",
-                        max_attempts=max_attempts,
-                    )
-                    continue
-
-                manifest = wres.manifest
-                # 校验尝试工作区实际发生的文件改动是否越界
-                iso_ok, changed_files, violations, patch_rel = self.workspace_mgr.detect_and_check_changes(
-                    project_id, task, attempt_no, attempt_ws
-                )
-                if not iso_ok:
-                    self._emit(
-                        session,
-                        "WRITE_VIOLATION",
-                        task_id=tid,
-                        payload={"attempt": attempt_no, "violations": violations, "patch_path": patch_rel},
-                    )
-                    self._record_attempt_failure_locked(
-                        session,
-                        task,
-                        attempt_no,
-                        attempt_ws,
-                        ctx_rel,
-                        reason=f"越界写入被拦截: {violations}",
-                        max_attempts=max_attempts,
-                        patch_rel=patch_rel,
-                    )
-                    continue
-
-                # 作者提出场景争议
-                if manifest.scenario_dispute:
-                    self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
-                    task.state = TaskStatus.WAITING_DECISION
-                    task.decision_kind = DecisionKind.SCENARIO_DISPUTE
-                    task.history.append(
-                        TaskAttemptRecord(
-                            attempt=attempt_no,
-                            epoch=task.attempt_epoch,
-                            result="SCENARIO_DISPUTE",
-                            context_path=ctx_rel,
-                            runtime_sec=wres.runtime_sec,
-                            summary=str(manifest.scenario_dispute.get("reason", "场景争议")),
-                            timestamp=utc_now_iso(),
-                        )
-                    )
-                    self._emit(
-                        session,
-                        "TASK_STATE_CHANGED",
-                        task_id=tid,
-                        payload={"state": task.state.value, "decision_kind": DecisionKind.SCENARIO_DISPUTE.value},
-                    )
-                    continue
-
-                # 进 WAITING_VERIFY：作者无法直接置 SUCCEEDED (O9)
-                task.state = TaskStatus.WAITING_VERIFY
-
-                # Level 1 确定性检查
-                l1 = run_level1_checks(session, bundle, task, manifest, attempt_ws.attempt_dir, changed_files)
-                self._emit(
-                    session,
-                    "VERIFY_L1_DONE",
-                    task_id=tid,
-                    payload={"attempt": attempt_no, "passed": l1.passed, "failed": l1.failed_checks},
-                )
-                if not l1.passed:
-                    vrep = VerifyReport(
-                        task_id=tid,
-                        attempt=attempt_no,
-                        level1=l1,
-                        level2=None,
-                        created_at=utc_now_iso(),
-                    )
-                    rep_rel = self.store.write_report(project_id, tid, attempt_no, vrep.model_dump(mode="json"))
-                    patch_rel = self.workspace_mgr.save_failed_patch(
-                        project_id, tid, attempt_no, changed_files, "; ".join(l1.failed_checks)
-                    )
-                    self._record_attempt_failure_locked(
-                        session,
-                        task,
-                        attempt_no,
-                        attempt_ws,
-                        ctx_rel,
-                        reason="; ".join(l1.failed_checks),
-                        max_attempts=max_attempts,
-                        report_rel=rep_rel,
-                        patch_rel=patch_rel,
-                    )
-                    continue
-
-                # Level 2 独立 QA 审阅
-                qa_cfg = self.config.get("workers", {}).get("ROLE_QA_INTEG", {})
-                l2 = run_level2_qa(
-                    task,
-                    ctx,
-                    l1,
-                    bundle,
-                    attempt_ws.attempt_dir,
-                    is_mock_mode=self.is_mock_mode(),
-                    qa_config=qa_cfg,
-                )
-                self._emit(
-                    session,
-                    "VERIFY_L2_DONE",
-                    task_id=tid,
-                    payload={"attempt": attempt_no, "decision": l2.decision},
-                )
-                vrep = VerifyReport(
-                    task_id=tid,
-                    attempt=attempt_no,
-                    level1=l1,
-                    level2=l2,
-                    created_at=utc_now_iso(),
-                )
-                rep_rel = self.store.write_report(project_id, tid, attempt_no, vrep.model_dump(mode="json"))
-
-                if l2.decision == "FAIL":
-                    req_defects = [f for f in l2.findings if f.result == "FAIL" and f.defect_type == "REQUIREMENT_DEFECT"]
-                    if req_defects:
-                        self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
-                        task.state = TaskStatus.WAITING_DECISION
-                        task.decision_kind = DecisionKind.REQUIREMENT_DEFECT
-                        task.history.append(
-                            TaskAttemptRecord(
-                                attempt=attempt_no,
-                                epoch=task.attempt_epoch,
-                                result="REQUIREMENT_DEFECT",
-                                report_path=rep_rel,
-                                context_path=ctx_rel,
-                                runtime_sec=wres.runtime_sec,
-                                summary=req_defects[0].evidence,
-                                timestamp=utc_now_iso(),
-                            )
-                        )
-                        self._emit(
-                            session,
-                            "TASK_STATE_CHANGED",
-                            task_id=tid,
-                            payload={"state": task.state.value, "decision_kind": DecisionKind.REQUIREMENT_DEFECT.value},
-                        )
-                        continue
-
-                    patch_rel = self.workspace_mgr.save_failed_patch(
-                        project_id, tid, attempt_no, changed_files, l2.notes or "L2 FAIL"
-                    )
-                    reason = "; ".join(f.evidence for f in l2.findings if f.result == "FAIL") or "L2 审阅不通过"
-                    self._record_attempt_failure_locked(
-                        session,
-                        task,
-                        attempt_no,
-                        attempt_ws,
-                        ctx_rel,
-                        reason=reason,
-                        max_attempts=max_attempts,
-                        report_rel=rep_rel,
-                        patch_rel=patch_rel,
-                    )
-                    continue
-
-                # 若开启该工种人工抽检，先把产物暂存进 .orchestrator/<id>/staged/<tid>/ 等待 G2(SPOT_CHECK)
-                if should_require_spot_check(task.kind, self.config) and "skip_spot_check" not in ctx["injected_faults"]:
-                    self._stage_files_for_spot_check(project_id, tid, attempt_ws.attempt_dir, changed_files)
-                    self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
-                    task.state = TaskStatus.WAITING_DECISION
-                    task.decision_kind = DecisionKind.SPOT_CHECK
-                    task.artifacts = list(manifest.files)
-                    task.history.append(
-                        TaskAttemptRecord(
-                            attempt=attempt_no,
-                            epoch=task.attempt_epoch,
-                            result="SPOT_CHECK",
-                            report_path=rep_rel,
-                            context_path=ctx_rel,
-                            runtime_sec=wres.runtime_sec,
-                            summary=manifest.summary,
-                            timestamp=utc_now_iso(),
-                        )
-                    )
-                    self._emit(
-                        session,
-                        "TASK_STATE_CHANGED",
-                        task_id=tid,
-                        payload={"state": task.state.value, "decision_kind": DecisionKind.SPOT_CHECK.value},
-                    )
-                    continue
-
-                # 合并进主工作区 + 重新生成汇总文件 + 构建冒烟 + 提交 Git
-                sim_break = "merge_build_break" in ctx.get("injected_faults", [])
-                mres = self.workspace_mgr.merge_and_commit_task(
-                    session,
-                    task,
-                    attempt_no,
-                    attempt_ws,
-                    changed_files,
-                    is_mock_mode=self.is_mock_mode(),
-                    simulate_merge_break=sim_break,
-                )
-                if not mres.ok:
-                    self._record_attempt_failure_locked(
-                        session,
-                        task,
-                        attempt_no,
-                        attempt_ws,
-                        ctx_rel,
-                        reason=mres.error_reason,
-                        max_attempts=max_attempts,
-                        report_rel=rep_rel,
-                    )
-                    continue
-
-                # 成功落定！
-                self.workspace_mgr.cleanup_attempt_workspace(project_id, attempt_ws)
-                task.state = TaskStatus.SUCCEEDED
-                task.decision_kind = None
-                task.artifacts = list(manifest.files)
-                task.produced_in_version = session.spec_version
-                task.delta_tag = None
-                if mres.commit:
-                    task.last_commit = mres.commit.commit_hash
-                    session.git_commits.append(mres.commit)
-                if task.kind == TaskKind.QA_FINAL and l1.manual_required:
-                    session.manual_required_items = list(l1.manual_required)
-                task.history.append(
-                    TaskAttemptRecord(
-                        attempt=attempt_no,
-                        epoch=task.attempt_epoch,
-                        result="SUCCEEDED",
-                        report_path=rep_rel,
-                        context_path=ctx_rel,
-                        runtime_sec=wres.runtime_sec,
-                        summary=manifest.summary,
-                        timestamp=utc_now_iso(),
-                    )
-                )
-                self._emit(
-                    session,
-                    "MERGE_APPLIED",
-                    task_id=tid,
-                    payload={"attempt": attempt_no, "commit": task.last_commit, "files": len(changed_files)},
-                )
-                self._emit(
-                    session,
-                    "TASK_STATE_CHANGED",
-                    task_id=tid,
-                    payload={"state": TaskStatus.SUCCEEDED.value},
-                )
-
-            if budget_exceeded:
-                session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
-                self._emit(session, "BUDGET_EXHAUSTED", payload={"cost": session.budget.cost_used, "calls": session.budget.calls_used})
-                self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": ProjectState.PAUSED.value})
-
-            self._refresh_dependencies_locked(session)
-            if session.tasks.get("QA-FINAL") and session.tasks["QA-FINAL"].state == TaskStatus.SUCCEEDED:
-                if session.project_state == ProjectState.RUNNING:
-                    session.project_state = transition_project_state(
-                        session.project_state, ProjectState.AWAITING_RELEASE
-                    )
-                    self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": "AWAITING_RELEASE"})
-
-            session.cpm = compute_cpm(
-                list(session.tasks.values()),
-                session.lead_pillars,
-                concurrency=self.config.get("concurrency", {}),
-                baseline_cp_length=session.cpm.baseline_cp_length_hours,
-            )
-            self.store.save_session(session)
+            self._post_settlement_refresh_locked(session, budget_exceeded=budget_exceeded)
             return sorted(prepared.keys())
 
     # -----------------------------------------------------------------------
@@ -1561,6 +2431,20 @@ class OrchestratorEngine:
     def _unblock_downstream_if_ready_locked(self, session: SessionState) -> None:
         self._refresh_dependencies_locked(session)
 
+    def _ancestors_of(self, session: SessionState, target_id: str) -> Set[str]:
+        """计算 DAG 中 target_id 的全部传递上游祖先集合（不含自身）。"""
+        rev_adj: Dict[str, List[str]] = {}
+        for src, dst in session.edges:
+            rev_adj.setdefault(dst, []).append(src)
+        visited: Set[str] = set()
+        q = list(rev_adj.get(target_id, []))
+        while q:
+            curr = q.pop(0)
+            if curr not in visited:
+                visited.add(curr)
+                q.extend(rev_adj.get(curr, []))
+        return visited
+
     def _downstream_closure(self, session: SessionState, seeds: Set[str]) -> Set[str]:
         adj: Dict[str, List[str]] = {}
         for src, dst in session.edges:
@@ -1660,6 +2544,8 @@ class OrchestratorEngine:
         """供测试及可视化界面注入演示故障（如 write_violation / req_defect_valid / fail_once 等）。"""
         with self._lock:
             session = self.get_session(project_id)
+            if self.execution.remote_role(session) == "execution":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能注入编排演示故障。")
             if task_id not in session.tasks:
                 raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务 {task_id}")
             if faults:

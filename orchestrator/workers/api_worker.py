@@ -15,6 +15,66 @@ from .base import WorkerResult
 from .cli_worker import extract_json_object
 
 
+MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
+    "gpt-4o": (2.5, 10.0),
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4.1": (2.0, 8.0),
+    "gpt-4.1-mini": (0.4, 1.6),
+    "o3": (2.0, 8.0),
+    "claude-3-5-sonnet": (3.0, 15.0),
+    "claude-sonnet-4": (3.0, 15.0),
+    "claude-opus-4": (15.0, 75.0),
+    "gemini-2.5-pro": (1.25, 10.0),
+    "gemini-2.5-flash": (0.15, 0.60),
+    "deepseek-chat": (0.27, 1.10),
+    "deepseek-reasoner": (0.55, 2.19),
+}
+
+
+def extract_usage_and_cost(raw_resp: Dict[str, Any], protocol: str, model: str) -> Tuple[int, int, float]:
+    """统一提取 OpenAI / Anthropic / Google 原生响应的真实 Token 用量并按模型定价核算费用。"""
+    prompt_tokens = 0
+    completion_tokens = 0
+    cached_tokens = 0
+
+    if protocol == "google_native":
+        meta = raw_resp.get("usageMetadata") or {}
+        prompt_tokens = int(meta.get("promptTokenCount") or 0)
+        completion_tokens = int(meta.get("candidatesTokenCount") or 0)
+        cached_tokens = int(meta.get("cachedContentTokenCount") or 0)
+    elif protocol == "anthropic_native":
+        usage = raw_resp.get("usage") or {}
+        prompt_tokens = int(usage.get("input_tokens") or 0)
+        completion_tokens = int(usage.get("output_tokens") or 0)
+        cached_tokens = int(usage.get("cache_read_input_tokens") or 0)
+    else:
+        usage = raw_resp.get("usage") or {}
+        prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        completion_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        details = usage.get("prompt_tokens_details") or {}
+        if isinstance(details, dict):
+            cached_tokens = int(details.get("cached_tokens") or 0)
+
+    in_rate, out_rate = (2.0, 8.0)
+    low_m = (model or "").lower()
+    for prefix, rates in MODEL_PRICING_PER_1M.items():
+        if prefix in low_m:
+            in_rate, out_rate = rates
+            break
+
+    if prompt_tokens == 0 and completion_tokens == 0:
+        # 供应商未返回 usage 字段时的保守兜底
+        return 0, 0, 0.01
+
+    billable_in = max(0, prompt_tokens - cached_tokens)
+    cost = (
+        (billable_in * in_rate / 1_000_000.0)
+        + (cached_tokens * in_rate * 0.25 / 1_000_000.0)
+        + (completion_tokens * out_rate / 1_000_000.0)
+    )
+    return prompt_tokens, completion_tokens, round(cost, 6)
+
+
 class ApiWorker:
     """
     §7.4 热插拔实时 LLM API Worker：
@@ -272,11 +332,7 @@ class ApiWorker:
             dest.write_text(str(fobj.get("content", "")), encoding="utf-8", newline="\n")
             written.append(ArtifactFile(path=rel, sha256=compute_file_sha256(dest)))
 
-        usage = raw_resp.get("usage", {})
-        est_cost = round(
-            (usage.get("prompt_tokens", 1000) * 0.000002) + (usage.get("completion_tokens", 500) * 0.000008),
-            6,
-        )
+        _, _, est_cost = extract_usage_and_cost(raw_resp, protocol, self.model)
         return WorkerResult(
             ok=True,
             manifest=ArtifactManifest(

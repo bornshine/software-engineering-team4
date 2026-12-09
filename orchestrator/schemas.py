@@ -500,6 +500,18 @@ class VerifyFinding(BaseModel):
     evidence: str = ""
     requirement_quote: Optional[str] = None
     fix_hint: str = ""
+    suspect_upstream_task_id: Optional[str] = None
+
+
+class CheckEvidenceRecord(BaseModel):
+    """符合 docs/execution_checks.v1.yaml 的统一 P0 检查证据记录。"""
+
+    check_id: str
+    target: Dict[str, Any] = Field(default_factory=dict)
+    result: Literal["PASS", "FAIL", "NOT_RUN", "NOT_APPLICABLE"]
+    evidence: Dict[str, Any] = Field(default_factory=dict)
+    check_version: str = "orch-check/1.0.0"
+    run_mode: Literal["REAL", "MOCK", "NONE"] = "NONE"
 
 
 class Level1Report(BaseModel):
@@ -507,6 +519,7 @@ class Level1Report(BaseModel):
     failed_checks: List[str] = Field(default_factory=list)
     manual_required: List[str] = Field(default_factory=list)
     details: Dict[str, Any] = Field(default_factory=dict)
+    check_records: List[CheckEvidenceRecord] = Field(default_factory=list)
 
 
 class Level2Report(BaseModel):
@@ -589,6 +602,7 @@ class TaskRecord(BaseModel):
     scenario_paths: List[str] = Field(default_factory=list)
     history: List[TaskAttemptRecord] = Field(default_factory=list)
     guidance_notes: List[str] = Field(default_factory=list)
+    suspect_upstream_ids: List[str] = Field(default_factory=list)
     override_worker_mode: Optional[str] = None
     delta_tag: Optional[Literal["REUSED", "DIRTY_RERUN", "NEW", "RETAINED"]] = None
 
@@ -602,8 +616,10 @@ class TombstoneRecord(BaseModel):
 
 class BudgetState(BaseModel):
     cost_used: float = 0.0
+    cost_reserved: float = 0.0
     cost_cap: float = 50.0
     calls_used: int = 0
+    calls_reserved: int = 0
     calls_cap: int = 2000
     per_attempt_call_cap: int = 40
 
@@ -681,3 +697,4 @@ class SessionState(BaseModel):
     adr_hashes: Dict[str, str] = Field(default_factory=dict)
     last_event_seq: int = 0
     demo_faults: Dict[str, List[str]] = Field(default_factory=dict)
+    qa_final_report_ref: Optional[str] = None
