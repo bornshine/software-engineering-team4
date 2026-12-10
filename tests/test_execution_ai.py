@@ -1,0 +1,226 @@
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from base64 import b64encode
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+
+from deliberation.engine import DeliberationEngine
+from deliberation.runtime_config import load_runtime_config
+from execution_app import ExecutionProxy
+from orchestrator.engine import OrchestratorEngine
+from orchestrator.execution_ai import Roster, materialize, validated_roster
+from orchestrator.schemas import OrchestratorError
+from orchestrator.state_owner import own_state_root
+from orchestrator.workers import MockWorker
+from studio.server import StudioHTTPServer
+
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = "xiyou-nverguo"
+SPEC = "v1.0.0"
+FIXTURE = ROOT / "fixtures" / "handoff" / PROJECT / SPEC
+
+
+@contextmanager
+def serve(server):
+    with server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextmanager
+def model_key():
+    name = "SE_EXEC_TEST_API_KEY"
+    previous = os.environ.get(name)
+    os.environ[name] = "local-test-key"
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = previous
+
+
+def request(base, path, body=None, *, origin=None):
+    data = json.dumps(body).encode() if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    if origin:
+        headers["Origin"] = origin
+    try:
+        response = urlopen(Request(base + path, data=data, headers=headers), timeout=20)
+    except HTTPError as exc:
+        response = exc
+    with response:
+        content = response.read()
+        return response.status, json.loads(content) if response.headers.get_content_type() == "application/json" else content
+
+
+class ModelEndpoint(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer local-test-key":
+            self.send_error(401)
+            return
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        model = payload["model"]
+        context = json.loads(payload["messages"][1]["content"])
+        self.server.models.append(model)
+        if model == "dispatch":
+            group = context["groups"][0]
+            workers = {agent["discipline"]: agent["id"] for agent in context["producers"]}
+            result = {"group_id": group["group_id"], "reason": "依赖已满足。",
+                      "assignments": {task["task_id"]: workers[task["discipline"]] for task in group["tasks"]}}
+        elif model == "merge":
+            order = []
+            items = context["items"]
+            while len(order) < len(items):
+                order.extend(tid for tid, item in items.items() if tid not in order and set(item["depends_on"]) <= set(order))
+            result = {"order": order, "summary": "接入并保留版本索引。"}
+        elif model.startswith("review-"):
+            result = {"passed": True, "reason": "已核对文件与条款。"}
+        elif "source" in context:
+            result = {"summary": "运行时按当前来源摘要加载内容。"}
+        else:
+            with tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                manifest = MockWorker("test").run(context, root, 10).manifest
+                result = {"files": [{"path": entry.path, "base64": b64encode((root / entry.path).read_bytes()).decode()}
+                                    for entry in manifest.files]}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(result)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+
+class ExecutionAITest(unittest.TestCase):
+    def test_roster_limits_and_artifact_write_scope(self):
+        roster = Roster.defaults().model_dump()
+        roster["producers"].extend({**roster["producers"][0], "id": f"extra-{i}"} for i in range(6))
+        self.assertEqual(len(validated_roster(roster).producers), 10)
+        roster["producers"].append({**roster["producers"][0], "id": "extra"})
+        with self.assertRaises(OrchestratorError):
+            validated_roster(roster)
+        roster = Roster.defaults().model_dump()
+        roster["producers"][3]["discipline"] = "system"
+        with self.assertRaises(OrchestratorError):
+            validated_roster(roster)
+        roster = Roster.defaults().model_dump()
+        del roster["reviewers"]["art"]
+        with self.assertRaises(OrchestratorError):
+            validated_roster(roster)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            context = {"writable_paths": ["game/data/"], "task_id": "SYS-001", "attempt": 1}
+            with self.assertRaises(OrchestratorError):
+                materialize({"files": [{"path": "game/data/../../outside", "content": "bad"}]}, context, root)
+            materialize({"files": [{"path": "game/data/test.bin", "base64": "AP8="}]}, context, root)
+            self.assertEqual((root / "game/data/test.bin").read_bytes(), b"\x00\xff")
+            with own_state_root(root):
+                with self.assertRaises(SystemExit), own_state_root(root.resolve()):
+                    self.fail("duplicate writer")
+
+    def test_http_roles_hot_swap_and_read_only_shared_execution(self):
+        with tempfile.TemporaryDirectory() as directory, model_key():
+            root = Path(directory)
+            config = {"state_root": str(root / "state"), "workspace_root": str(root / "workspace"), "execution_demo": True}
+            mock = OrchestratorEngine(dict(config), base_dir=ROOT, force_mock=True)
+            mock.load_project(FIXTURE)
+            mock.apply_gate_decision(PROJECT, "G1", "confirm")
+            mock.run_wave(PROJECT)
+            engine = OrchestratorEngine(config, base_dir=ROOT)
+            models = ThreadingHTTPServer(("127.0.0.1", 0), ModelEndpoint)
+            models.models = []
+            with serve(models) as provider:
+                roster = Roster.defaults().model_dump()
+                roster["mode"] = "api"
+                settings = {"provider": "compatible", "api_base": provider + "/v1", "api_key_env": "SE_EXEC_TEST_API_KEY"}
+                for agent in roster["producers"]:
+                    agent.update(settings, model=f"producer-{agent['id']}")
+                for role, agent in roster["reviewers"].items():
+                    agent.update(settings, model=f"review-{role}")
+                for role in ("dispatch", "merge"):
+                    roster[role].update(settings, model=role)
+
+                deliberation_cfg = load_runtime_config(Path("deliberation_runtime.yaml"), ROOT)
+                deliberation_cfg.update(state_root=str(root / "deliberation"), memory_root=str(root / "memory"), handoff_root=str(root / "handoff"))
+                studio = StudioHTTPServer(("127.0.0.1", 0), DeliberationEngine(deliberation_cfg, base_dir=ROOT, force_mock=True), engine,
+                                          studio_frontend_dir=ROOT / "studio_frontend", deliberation_frontend_dir=ROOT / "deliberation_frontend",
+                                          orchestrator_frontend_dir=ROOT / "frontend")
+                proxy = ThreadingHTTPServer(("127.0.0.1", 0), ExecutionProxy)
+                proxy.upstream_port = studio.server_port
+                with serve(studio) as base, serve(proxy) as secondary:
+                    path = f"/execution/api/projects/{PROJECT}/execution"
+                    self.assertEqual(request(base, path + "/ai-settings", {"revision": 0, "roster": roster}, origin="https://elsewhere.example")[0], 403)
+                    code, saved = request(secondary, path + "/ai-settings", {"revision": 0, "roster": roster}, origin=secondary)
+                    self.assertEqual(code, 200, saved)
+                    self.assertNotIn("local-test-key", json.dumps(saved))
+                    self.assertEqual(request(base, path + "/ai-settings", {"revision": 0, "roster": roster})[0], 409)
+                    self.assertEqual(len(request(base, path + "/checks")[1]["config"]["checks"]), 27)
+                    self.assertEqual(request(base, f"/execution/api/projects/{PROJECT}/demo/inject", {"task_id": "SYS-001", "faults": ["fail_once"]})[0], 400)
+
+                    def command(action, body=None, **fields):
+                        body = body or {"command_id": uuid4().hex, "spec_version": SPEC, **fields}
+                        status, result = request(secondary, path + "/" + action, body)
+                        self.assertEqual(status, 200, result)
+                        return result["group"]
+
+                    group = command("dispatch")
+                    auth = {"authorization_id": group["manifest"]["authorization_id"]}
+                    for task in ("SYS-001", "NAR-001", "SYS-LND-NAR-001"):
+                        current = group["items"][task]
+                        group = command("claim", task_id=task, expected_revision=current["state_revision"], **auth)
+                        item = group["items"][task]
+                        cmd = {"command_id": uuid4().hex, "spec_version": SPEC, "task_id": task, **auth,
+                               "expected_revision": item["state_revision"], "generation": item["generation"], "claim_token": item["claim"]["token"]}
+                        group = command("submit", cmd)
+                        count = len(models.models)
+                        command("submit", cmd)
+                        self.assertEqual(len(models.models), count)
+                        item = group["items"][task]
+                        self.assertIn("AI.REVIEW.v1", [check["check_id"] for check in item["artifact"]["checks"]])
+                        if task == "SYS-001":
+                            roster["producers"][0]["model"] = "producer-system-hot"
+                            self.assertEqual(request(base, path + "/ai-settings", {"revision": 1, "roster": roster})[0], 200)
+                        if item["state"] == "PENDING_GOD":
+                            artifact = item["artifact"]
+                            group = command("approve", task_id=task, expected_revision=item["state_revision"],
+                                            artifact_version=artifact["version"], sha256=artifact["sha256"], **auth)
+                    group = command("candidate", expected_revision=group["state_revision"], **auth)
+                    self.assertEqual(group["candidate"]["merge_ai"]["model"], "merge")
+                    package = {name: group["candidate"][name] for name in ("candidate_id", "package_sha256")}
+                    group = command("deliver", expected_revision=group["state_revision"], **package, **auth)
+                    group = command("receive", expected_revision=group["state_revision"], **package, **auth)
+                    self.assertEqual(group["delivery"]["status"], "TECH_ACCEPTED", group["delivery"].get("failure"))
+                    group = command("activate", expected_revision=group["state_revision"],
+                                    integration_commit=group["delivery"]["candidate_commit"], integration_base=group["delivery"]["integration_base"],
+                                    **package, **auth)
+                    self.assertEqual(group["delivery"]["status"], "MILESTONE_ACTIVE")
+                    self.assertEqual(models.models, ["dispatch", "producer-system", "review-system", "producer-narrative",
+                                                     "review-narrative", "producer-system-hot", "review-system", "merge"])
+                    self.assertEqual(request(base, path)[1], request(secondary, path)[1])
+                    self.assertTrue(request(base, path)[1]["can_dispatch"])
+                    screen = f"/screen/api/projects/{PROJECT}"
+                    self.assertEqual(request(base, screen)[1], request(secondary, screen)[1])
+                    self.assertNotIn("claim", json.dumps(request(base, screen)[1]))
+                    self.assertEqual(request(base, screen, {})[0], 405)
+                    self.assertEqual(request(secondary, screen, {})[0], 405)
+                    restarted = OrchestratorEngine(config, base_dir=ROOT)
+                    self.assertEqual(restarted.execution_ai_settings(PROJECT)["revision"], 2)

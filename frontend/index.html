@@ -167,6 +167,17 @@
           <div id="internals-container" class="internals-wrap"></div>
         </div>
         <div id="tab-execution" class="tab-content" aria-label="执行层工作台">
+          <div id="execution-tools" class="exec-tools">
+            <details id="execution-settings" class="exec-review">
+              <summary>项目执行 AI 配置</summary>
+              <div id="execution-settings-content"></div>
+            </details>
+            <details id="execution-checks" class="exec-review">
+              <summary>检查索引</summary>
+              <div id="execution-checks-content"></div>
+            </details>
+            <a class="btn btn-sm" href="/screen/" target="_blank" rel="noopener">只读大屏</a>
+          </div>
           <div id="execution-status" class="exec-status" role="status" aria-live="polite"></div>
           <div id="execution-board"></div>
         </div>
@@ -209,6 +220,7 @@
   </div>
 
   <script src="execution.js"></script>
+  <script src="execution-settings.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

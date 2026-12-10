@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>沉静牌桌 · 全链路双层工作台 (讨论层 ⇄ 编排层)</title>
+  <title>沉静牌桌 · 全链路工作台</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -15,7 +15,7 @@
         <span id="studio-mode-pill" class="studio-pill">MOCK</span>
       </div>
 
-      <nav class="pipeline-nav" aria-label="双层工作流切换">
+      <nav class="pipeline-nav" aria-label="工作流切换">
         <button id="btn-layer-delib" class="layer-tab active" type="button" data-layer="deliberation">
           <span class="layer-idx">01</span>
           <span class="layer-name">第一层 · 讨论策划</span>
@@ -28,8 +28,12 @@
 
         <button id="btn-layer-orch" class="layer-tab" type="button" data-layer="orchestrator">
           <span class="layer-idx">02</span>
-          <span class="layer-name">第二层 · 编排执行</span>
+          <span class="layer-name">第二层 · 编排</span>
           <span id="l2-status-badge" class="layer-badge">加载中…</span>
+        </button>
+        <button id="btn-layer-exec" class="layer-tab" type="button" data-layer="execution">
+          <span class="layer-idx">03</span>
+          <span class="layer-name">第三层 · 执行</span>
         </button>
       </nav>
 
@@ -65,8 +69,9 @@
         id="frame-orchestrator"
         class="layer-frame"
         src="/orchestrator/"
-        title="第二层 · 编排层与执行层控制台"
+        title="第二层 · 编排控制台"
       ></iframe>
+      <iframe id="frame-execution" class="layer-frame" title="第三层 · 执行层工作台"></iframe>
     </main>
 
     <div id="studio-toast-root" class="studio-toast-root"></div>

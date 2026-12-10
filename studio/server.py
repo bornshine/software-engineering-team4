@@ -376,6 +376,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/orchestrator":
                 self._send_redirect("/orchestrator/")
                 return
+            if path in {"/execution", "/screen"}:
+                self._send_redirect(path + "/")
+                return
+
+            if path.startswith(("/execution/", "/screen/")):
+                self._delegate(OrchestratorRequestHandler, "do_GET", "/execution" if path.startswith("/execution/") else "",
+                               srv.orchestrator_engine, srv.orchestrator_frontend_dir)
+                return
 
             if path.startswith("/deliberation/"):
                 self._delegate(
@@ -416,6 +424,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
 
         try:
+            if path == "/screen" or path.startswith("/screen/"):
+                self._send_error_json(405, "ERR_READ_ONLY", "执行大屏为只读入口。")
+                return
+            if path.startswith("/execution/"):
+                self._delegate(OrchestratorRequestHandler, "do_POST", "/execution", srv.orchestrator_engine,
+                               srv.orchestrator_frontend_dir)
+                return
             if path.startswith("/deliberation/"):
                 self._delegate(
                     DeliberationRequestHandler,

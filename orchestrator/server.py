@@ -21,7 +21,23 @@ STATIC_MAP = {
     "/styles.css": "styles.css",
     "/app.js": "app.js",
     "/execution.js": "execution.js",
+    "/execution-settings.js": "execution-settings.js",
+    "/screen/index.html": "screen.html",
+    "/screen/screen.js": "screen.js",
+    "/screen/styles.css": "styles.css",
 }
+
+
+def is_local_operator(handler) -> bool:
+    host = handler.headers.get("Host", "")
+    origin = handler.headers.get("Origin")
+    try:
+        local_host = urlparse(f"//{host}").hostname in {"localhost", "127.0.0.1", "::1"}
+    except ValueError:
+        return False
+    return (handler.client_address[0] in {"127.0.0.1", "::1"} and local_host
+            and (not origin or origin in {f"http://{host}", f"https://{host}"})
+            and handler.headers.get("Sec-Fetch-Site") not in {"cross-site", "same-site"})
 
 
 def _scan_handoff_root(
@@ -104,6 +120,8 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
+        if length > 1024 * 1024:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "JSON 请求超过大小上限。")
         raw = self.rfile.read(length).decode("utf-8")
         if not raw.strip():
             return {}
@@ -142,6 +160,24 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
+            if path == "/screen/":
+                self._handle_static("/screen/index.html")
+                return
+            if path == "/screen/api/projects":
+                self._send_json(200, engine.list_execution_screen_projects())
+                return
+            m = re.fullmatch(r"/screen/api/projects/([^/]+)", path)
+            if m:
+                self._send_json(200, engine.get_execution_screen(m[1]))
+                return
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings", path)
+            if m:
+                self._send_json(200, engine.execution_ai_settings(m[1]))
+                return
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/checks", path)
+            if m:
+                self._send_json(200, engine.get_execution_check_index(m[1]))
+                return
             if self._handle_static(path):
                 return
 
@@ -287,7 +323,23 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
+            if path == "/screen" or path.startswith("/screen/"):
+                self._send_error_json(405, "ERR_READ_ONLY", "执行大屏为只读入口。")
+                return
             body = self._read_json_body()
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings", path)
+            if m:
+                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                    self._send_error_json(403, "ERR_EXEC_AI_LOCAL", "仅本机同源工作台可以保存执行 AI 配置。")
+                    return
+                try:
+                    self._send_json(200, engine.execution_ai_settings(m[1], body))
+                except OrchestratorError as exc:
+                    if exc.code != "ERR_EXEC_CONFLICT":
+                        raise
+                    self._send_error_json(409, exc.code, exc.message, exc.details)
+                return
 
             if path == "/api/settings/workers":
                 self._send_json(200, engine.update_worker_settings(body))
@@ -314,7 +366,8 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z]+)", path)
             if m:
                 try:
-                    result = engine.apply_execution_command(*m.groups(), body)
+                    result = engine.apply_execution_command(*m.groups(), body, allow_live=is_local_operator(self)
+                                                            and self.headers.get_content_type() == "application/json")
                 except OrchestratorError as exc:
                     if exc.code != "ERR_EXEC_CONFLICT":
                         raise

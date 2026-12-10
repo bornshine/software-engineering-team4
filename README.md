@@ -17,17 +17,38 @@
 
 ---
 
-## ✦ 一键联调：第一层 + 第二层全链路可视化工作台（推荐）
+## ✦ 一键联调：全链路可视化工作台
 
 ```bash
 # 单端口同时启动第一层（讨论策划）与第二层（编排执行），支持一键送入编排与变更单 CR 回流 Delta RFC
 python studio_app.py --mock --demo-seed --port 8080
 ```
 
-* 访问 `http://127.0.0.1:8080/` 即可在同一页面顶栏实时切换 **01 第一层 · 讨论策划** ⇄ **02 第二层 · 编排执行**（同时保留 `/deliberation/` 与 `/orchestrator/` 独立路由，原有 `deliberation_app.py` 与 `app.py` 独立启动方式 100% 兼容）：
+* 访问 `http://127.0.0.1:8080/`，在顶栏切换 **01 讨论策划**、**02 编排**、**03 执行**。各层可直接访问 `/deliberation/`、`/orchestrator/` 和 `/execution/`。
   * **正向交接（L1 → L2）**：第一层 Step 5 点击「确认定稿并导出」后，直接点击 **「✦ 送入第二层编排 →」**（或顶栏居中金标推送按钮 /「项目链路」面板）自动载入或 Delta 升版至第二层，并跳转展开 DAG 与 CPM；第二层交接包下拉框也会自动发现 `handoff/` 下的讨论层产出；
   * **反向回流（L2 → L1）**：在第二层「发起变更单 CR」弹窗中点击 **「✦ 导出并回流第一层 Delta RFC →」**，自动导出 `change_request.yaml` 并直接拉起第一层 Delta RFC 升版流程（Tier A 自动出新版待定稿）；
   * **双层模型配置共享**：顶栏「双层模型」直接绑定活体第一层与第二层 `WorkerRegistry`，保存即热生效。
+
+### 执行层独立入口与模型配置
+
+从仓库根目录启动 Studio。下面的命令为随仓库提供的「西游·女儿国」加载执行模板，并允许通过工作台把执行层从默认 Mock 模式切换到真实 API。
+
+```powershell
+python -m pip install -r requirements.txt
+python studio_app.py --execution-demo --port 8080
+```
+
+在 **03 执行 → 项目执行 AI 配置** 中，为项目配置 4 至 10 个执行 AI，程序、叙事、美术、音频各至少 1 个。四个工种各有 1 个验收 AI，项目另配 1 个分派 AI 和 1 个合流 AI。为每个实例填写模型、提供商、API Base URL（兼容网关必填）和密钥环境变量名。启动进程前在服务端环境中设置对应密钥，配置页只保存环境变量名。兼容网关的地址需包含 API 前缀，例如 `https://gateway.example/v1`。
+
+在项目开始前选定「真实 API」并保存。项目配置按修订保存，新增调用立即使用最新配置。分派 AI 从满足依赖、容量和权限的候选组中选择，并为各子项推荐同工种执行 AI，派发授权由编排器签发。「生成并提交」调用工种执行 AI，再由对应的验收 AI 审查需求、文件文本和确定性检查证据。二进制文件用 Base64 传回，格式、尺寸和音频等由 L1 校验。合流 AI 给出已批子项的集成顺序与对接说明，候选包仍由系统核对摘要、写域和依赖。RIGID／抽样审批、E8 技术接收和里程碑生效继续使用已有流程。正式 E8 通过 `execution_integration.checks.require_real_e8` 启用。
+
+可在另一个终端启动独立入口，该进程代理已经运行的 Studio，两个入口共用项目、快照和事件流。`/screen/` 提供只读大屏。`--mock` 启动的实例只运行离线流程。
+
+```powershell
+python execution_app.py --port 8081 --studio-port 8080
+```
+
+执行配置接口位于 `GET/POST /execution/api/projects/{project_id}/execution/ai-settings`。保存请求包含上次读取的 `revision` 和完整的 `roster`，修订过期返回 HTTP 409。读取与保存均返回当前生效模式。界面和接口的配置写入仅对本机同源请求开放。
 
 ---
 

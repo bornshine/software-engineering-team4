@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>执行层进度大屏</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="screen.js" defer></script>
+</head>
+<body>
+  <main class="execution-screen">
+    <header class="exec-overview">
+      <div><h1>执行层进度</h1><p id="screen-version" class="exec-note"></p></div>
+      <label>项目 <select id="screen-project" class="quiet-select"></select></label>
+    </header>
+    <p id="screen-status" class="exec-note" role="status"></p>
+    <div id="screen-groups" class="exec-group-list"></div>
+  </main>
+</body>
+</html>

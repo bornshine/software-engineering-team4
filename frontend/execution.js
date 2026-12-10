@@ -29,8 +29,10 @@ const executionBoard = (() => {
   let lastCommand;
   let leaseTimer;
   let capacityTimer;
-  const apiBase = window.location.pathname.startsWith("/orchestrator") ? "/orchestrator" : "";
   const drafts = new Map();
+  let discipline = "";
+  let query = "";
+  let pendingOnly = false;
 
   const selected = (project, version) => project && version
     ? { project, version, url: `/api/projects/${encodeURIComponent(project)}/execution` }
@@ -70,6 +72,8 @@ const executionBoard = (() => {
     error = notice = "";
     lastCommand = null;
     drafts.clear();
+    discipline = query = "";
+    pendingOnly = false;
     render();
     if (selection) void refresh();
   }
@@ -77,7 +81,7 @@ const executionBoard = (() => {
   function connect() {
     if (!snapshot || stream || !selection) return;
     const current = selection;
-    const connection = new EventSource(`${apiBase}${current.url}/events/stream?since_seq=${snapshot.last_event_seq}`);
+    const connection = new EventSource(`${withApiBase(current.url)}/events/stream?since_seq=${snapshot.last_event_seq}`);
     stream = connection;
     connection.onopen = () => {
       if (stream !== connection) return;
@@ -105,6 +109,7 @@ const executionBoard = (() => {
       if (force || !snapshot || data.last_event_seq > snapshot.last_event_seq
           || data.mutable !== snapshot.mutable || data.can_dispatch !== snapshot.can_dispatch
           || data.dispatch_blocker !== snapshot.dispatch_blocker
+          || data.worker_mode !== snapshot.worker_mode
           || data.plan.graph_sha256 !== snapshot.plan.graph_sha256
           || data.plan.error !== snapshot.plan.error
           || JSON.stringify(data.capacity.slots) !== JSON.stringify(snapshot.capacity.slots)
@@ -198,6 +203,8 @@ const executionBoard = (() => {
         ${snapshot.remote_role ? btn("sync") : ""}
       </div>
       ${snapshot.remote_role ? `<p class="exec-note">共享目录试点 · ${snapshot.remote_role === "execution" ? "执行端" : "编排端"}</p>` : ""}
+      <p class="exec-note">E8 验收 · ${snapshot.e8_mode === "real" ? "正式检查" : "试点检查"}
+        ${snapshot.worker_mode === "api" && snapshot.can_dispatch ? `<span class="exec-ai-dispatch">${btn("dispatch")}</span>` : ""}</p>
       ${plan.error ? `<p class="exec-error" role="alert">${esc(plan.error)}</p>` : ""}
       ${plan.ownership_blocker ? `<p class="exec-note">${esc(plan.ownership_blocker.message)} 当前计划不能接管。</p>` : ""}
       ${legacy ? `<p class="exec-note">首版历史 · ${esc(legacy.group_id)} · ${esc(labels[legacy.delivery_status] || "处理中")} · 仅本地包</p>` : ""}
@@ -207,7 +214,7 @@ const executionBoard = (() => {
         data-group-state="${esc(entry.status)}">
         <div class="exec-between"><strong class="exec-id">${esc(entry.group_id)}</strong><span>${esc(labels[entry.status])}</span></div>
         <p>审批检查点 ${esc(entry.checkpoint)} · 源任务 ${entry.task_ids.length}</p>
-        ${entry.depends_on.length ? `<p>上游 ${esc(entry.depends_on.join("、"))}</p>` : ""}
+        ${entry.depends_on.length ? `<p>依赖 ${entry.depends_on.map((gid) => `<button class="btn btn-sm" data-exec-action="jumpgroup" data-task="${esc(gid)}">${esc(gid)}</button>`).join(" ")} → ${esc(entry.group_id)}</p>` : ""}
         ${entry.blockers.length ? `<p class="exec-unrun">等待 ${esc(entry.blockers.join("、"))} 生效</p>` : ""}
         ${entry.capacity_wait?.length ? `<p class="exec-unrun">${esc(entry.capacity_wait.join("、"))}</p>` : ""}
         ${!plan.ownership_blocker && entry.ownership_blocker ? `<p class="exec-note">${esc(entry.ownership_blocker.message)}</p>` : ""}
@@ -215,11 +222,29 @@ const executionBoard = (() => {
         ${entry.can_dispatch ? btn("dispatch", entry.group_id) : ""}
         ${snapshot.groups[entry.group_id] ? `<button class="btn btn-sm" type="button" data-exec-action="select"
           data-task="${esc(entry.group_id)}" aria-pressed="${entry.group_id === selectedGroupId}">查看执行组</button>` : ""}
+        ${snapshot.groups[entry.group_id]?.dispatch_ai ? `<p class="exec-note">分派 AI · ${esc(snapshot.groups[entry.group_id].dispatch_ai.reason)}</p>` : ""}
       </article>`).join("")}</div>
       ${renderRevision(plan)}
-      ${snapshot.historical_deliveries.length ? `<details class="exec-review" data-details="history"><summary>历史生效记录</summary>
-        ${snapshot.historical_deliveries.map((row) => `<p class="exec-note">${esc(row.spec_version)} · ${esc(row.group_id)} · <code>${esc(row.candidate_commit)}</code>${row.revoked_at ? " · G4 已撤销资格" : ""}</p>`).join("")}</details>` : ""}
+      <details class="exec-review" data-details="history"><summary>历史生效记录</summary>
+        ${snapshot.historical_deliveries.map((row) => `<p class="exec-note">${esc(row.spec_version)} · ${esc(row.group_id)} · <code>${esc(row.candidate_commit)}</code>${row.revoked_at ? " · G4 已撤销资格" : ""}</p>`).join("") || '<p class="exec-note">历次生效和撤销回执会显示在这里。</p>'}</details>
     </section>`;
+  }
+
+  function overview() {
+    const totals = { total: 0, approved: 0, missing: 0, pending: 0, frozen: 0 };
+    for (const entry of snapshot.plan.groups) {
+      const group = snapshot.groups[entry.group_id];
+      totals.total += entry.expected_items;
+      if (entry.status === "FROZEN") totals.frozen++;
+      if (!group) totals.missing += entry.expected_items;
+      for (const row of group?.progress || []) {
+        for (const field of ["approved", "missing", "pending"]) totals[field] += row[field];
+      }
+    }
+    return `<section class="exec-overview"><h2>项目执行总览</h2><dl class="exec-rollup">
+      <div><dt>已批 / 应交</dt><dd>${totals.approved} / ${totals.total}</dd></div>
+      <div><dt>待批</dt><dd>${totals.pending}</dd></div><div><dt>缺件</dt><dd>${totals.missing}</dd></div>
+      <div><dt>冻结组</dt><dd>${totals.frozen}</dd></div></dl></section>`;
   }
 
   function render() {
@@ -234,13 +259,21 @@ const executionBoard = (() => {
     }
     if (!activeGroup()) selectedGroupId = Object.keys(snapshot.groups)[0] || null;
     const group = activeGroup();
-    const plan = renderCapacity() + renderPlan();
+    if (EXECUTION_SUMMARY) {
+      board.innerHTML = `${errorBox}${overview()}<div class="exec-plan"><button class="btn btn-emerald" data-exec-action="openexecution">打开第三层执行工作台</button>
+        ${snapshot.plan.groups.map((entry) => `<p><strong>${esc(entry.group_id)}</strong> · ${labels[entry.status] || esc(entry.status)}</p>`).join("")}</div>`;
+      return;
+    }
+    const plan = overview() + renderCapacity() + renderPlan();
     if (!group) {
       board.innerHTML = `${errorBox}${plan}`;
       for (const detail of board.querySelectorAll("details")) detail.open = openDetails.has(detail.dataset.details);
       return;
     }
-    const items = Object.values(group.items);
+    const matches = (item) => (!discipline || item.discipline === discipline) && (!pendingOnly || item.state === "PENDING_GOD")
+      && (!query || `${item.task_id} ${item.title} ${item.req_id}`.toLowerCase().includes(query.toLowerCase()));
+    const filtered = Boolean(query || pendingOnly || discipline);
+    const items = Object.values(group.items).filter(matches);
     const deadlines = Object.values(snapshot.groups).flatMap((record) => Object.values(record.items)).flatMap((item) => [
       item.claim ? item.claim.expires_at * 1000 : 0,
       item.blocking && !item.blocking.resolved_at && !item.blocking.frozen_at ? item.blocking.freeze_due_at * 1000 : 0,
@@ -256,7 +289,7 @@ const executionBoard = (() => {
         <div>
           <p class="exec-id">${esc(group.group_id)} · ${esc(snapshot.spec_version)} · 清单 r${group.manifest.revision_seq}</p>
           <h1>执行层工作台</h1>
-          <p class="exec-mode">确定性模拟 Worker · 本地持久化审批</p>
+          <p class="exec-mode">${snapshot.worker_mode === "api" ? "真实 API Worker" : "确定性模拟 Worker"} · 本地持久化审批</p>
         </div>
         <dl class="exec-rollup">
           <div><dt>已批 / 应交</dt><dd>${totals.approved} <small>/ ${totals.total}</small></dd></div>
@@ -266,10 +299,19 @@ const executionBoard = (() => {
       </section>
       ${group.mutable ? "" : `<p class="exec-note">${group.abandoned ? "执行组已放弃，必需下游继续等待。" : "当前执行组为只读。"}</p>`}
       <div class="exec-disciplines">${group.progress.map(renderProgress).join("")}</div>
+      <form class="exec-tools" data-exec-filter>
+        <label>工种 <select name="discipline"><option value="">全部</option>${[...new Set(snapshot.plan.groups.flatMap((entry) => entry.disciplines_present || []))]
+          .map((id) => `<option value="${esc(id)}" ${id === discipline ? "selected" : ""}>${labels[id]}</option>`).join("")}</select></label>
+        <label>跨组搜索 <input name="query" value="${esc(query)}" placeholder="任务编号或标题"></label>
+        <label><input name="pending" type="checkbox" ${pendingOnly ? "checked" : ""}> 仅待批</label>
+        <button class="btn btn-sm" type="submit">筛选</button>
+      </form>
+      ${filtered ? `<div class="exec-tools" aria-label="跨组结果">${Object.values(snapshot.groups).filter((row) => Object.values(row.items).some(matches))
+        .map((row) => `<button class="btn btn-sm" data-exec-action="select" data-task="${esc(row.group_id)}">${esc(row.group_id)} · ${Object.values(row.items).filter(matches).length} 件</button>`).join("") || "没有匹配的子项。"}</div>` : ""}
       <div class="exec-layout">
         <section aria-labelledby="execution-items-title">
           <h2 id="execution-items-title">子项与证据</h2>
-          ${items.map(renderItem).join("")}
+          ${items.map(renderItem).join("") || '<p class="exec-note">当前执行组没有匹配的子项。</p>'}
         </section>
         <section aria-labelledby="execution-delivery-title">
           <h2 id="execution-delivery-title">任务包交付</h2>
@@ -295,6 +337,7 @@ const executionBoard = (() => {
     const artifact = item.artifact;
     const group = activeGroup();
     const enabled = group.mutable && !group.delivery && !group.pending_review && snapshot.remote_role !== "orchestrator";
+    const dispatchedTo = group.dispatch_ai?.assignments?.[tid];
     const block = item.blocking && !item.blocking.resolved_at ? item.blocking : null;
     let actions = "";
     if (enabled && item.can_claim) {
@@ -316,6 +359,7 @@ const executionBoard = (() => {
       </div>
       <div class="exec-meta">
         <span>人类打回 ${item.god_reject_count} · 机器缺口 ${item.machine_gap_count}</span>
+        ${dispatchedTo ? `<span>分派建议 ${esc(dispatchedTo)}</span>` : ""}
         ${item.round_rejects !== undefined ? `<span>第 ${item.reject_round || 1} 轮 · 本轮打回 ${item.round_rejects}</span>` : ""}
         <span>${item.rigidity === "RIGID" ? "人工验收" : item.rigidity === "SAMPLE"
           ? (item.sampled ? "抽中 · 人工验收" : "未抽中 · 硬检查") : "硬检查"}</span>
@@ -340,7 +384,8 @@ const executionBoard = (() => {
   }
 
   function renderEvidence(artifact) {
-    return `<ul class="exec-evidence">${artifact.checks.map((check) =>
+    return `${artifact.worker_model ? `<p class="exec-note">执行 AI · ${esc(artifact.producer)} · ${esc(artifact.worker_model)}</p>` : ""}
+      <ul class="exec-evidence">${artifact.checks.map((check) =>
       `<li><strong>${check.result === "PASS" ? "通过" : "失败"}</strong> · ${esc(check.detail)}
         <code>${esc(check.check_id)}</code>
         ${check.evidence.failed_checks?.map((failure) => `<div>${esc(failure)}</div>`).join("") || ""}
@@ -383,6 +428,8 @@ const executionBoard = (() => {
         <ul class="exec-evidence">${Object.entries(candidate.items).map(([key, value]) =>
           `<li><code>${esc(key)}</code> <span>v${value.artifact_version} · ${Object.keys(value.files).length} 个文件</span></li>`).join("")}</ul>
         <p>已绑定的落地索引 ${candidate.bindings.length} 项</p>
+        ${candidate.merge_ai ? `<p class="exec-note">合流 AI · ${esc(candidate.merge_ai.model)} · ${esc(candidate.merge_ai.summary)}</p>
+          <p class="exec-note">${esc(candidate.merge_ai.order.join(" → "))}</p>` : ""}
       </div>` : ""}
       ${delivery?.integration_base ? `<dl class="exec-integration">
         <dt>工程基线</dt><dd><code class="exec-digest">${esc(delivery.integration_base)}</code></dd>
@@ -400,9 +447,9 @@ const executionBoard = (() => {
             <pre>${esc(JSON.stringify(check.evidence, null, 2))}</pre></details>` : ""}</li>`).join("")}</ul>` : ""}
       <div class="exec-actions">${action}</div>
       ${group.machine_gap_count ? `<p class="exec-note">工程机器缺口 ${group.machine_gap_count}</p>` : ""}
-      ${group.dispatch_orders?.length ? `<details class="exec-timeline" data-details="dispatch-orders"><summary>判责记录</summary>
-        <ol>${group.dispatch_orders.slice(-8).reverse().map((entry) =>
-          `<li>${esc(entry.action)} · ${esc(entry.task_id || entry.scope || "待定位")} · ${esc(entry.resolution_reason || entry.reason)}</li>`).join("")}</ol></details>` : ""}
+      <details class="exec-timeline" data-details="dispatch-orders"><summary>判责记录</summary>
+        ${group.dispatch_orders?.length ? `<ol>${group.dispatch_orders.slice(-8).reverse().map((entry) =>
+          `<li>${esc(entry.action)} · ${esc(entry.task_id || entry.scope || "待定位")} · ${esc(entry.resolution_reason || entry.reason)}</li>`).join("")}</ol>` : '<p class="exec-note">任务包或里程碑打回后显示判责记录。</p>'}</details>
       </article>`;
   }
 
@@ -449,7 +496,7 @@ const executionBoard = (() => {
     const current = selection;
     const group = ["dispatch", "replan", "sync"].includes(action) ? null : activeGroup();
     const body = { spec_version: snapshot.spec_version };
-    if (action === "dispatch") Object.assign(body, { group_id: taskId, plan_revision: snapshot.plan.revision_seq });
+    if (action === "dispatch") Object.assign(body, { ...(taskId ? { group_id: taskId } : {}), plan_revision: snapshot.plan.revision_seq });
     if (action === "replan") {
       const form = board.querySelector('[data-details="replan"]');
       if (!form) return;
@@ -538,11 +585,24 @@ const executionBoard = (() => {
   }
   board.addEventListener("input", saveDraft);
   board.addEventListener("change", saveDraft);
+  board.addEventListener("submit", (event) => {
+    if (!event.target.matches("[data-exec-filter]")) return;
+    event.preventDefault();
+    const fields = new FormData(event.target);
+    discipline = fields.get("discipline");
+    query = fields.get("query").trim();
+    pendingOnly = fields.has("pending");
+    render();
+  });
   board.addEventListener("click", (event) => {
     const button = event.target.closest("[data-exec-action]");
     if (!button) return;
     const action = button.dataset.execAction;
-    if (action === "g1") {
+    if (action === "openexecution") {
+      notifyStudio("studio:switch-layer", { layer: "execution", project_id: selection.project });
+    } else if (action === "jumpgroup") {
+      board.querySelector(`[data-group-id="${CSS.escape(button.dataset.task)}"]`)?.scrollIntoView({ block: "center" });
+    } else if (action === "g1") {
       document.querySelector('[data-tab="dag"]').click();
       document.querySelector('[data-side="gates"]').click();
     } else if (action === "wave") {
@@ -566,5 +626,5 @@ const executionBoard = (() => {
       void apply(action, button.dataset.task);
     }
   });
-  return { open, close, sync };
+  return { open, close, sync, refresh: () => refresh(true) };
 })();

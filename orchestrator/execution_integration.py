@@ -217,7 +217,9 @@ def _validate_package(manager, session, bundle, group, root, can_replace, *, for
         allowed.extend(CONTRACT_PATHS)
     paths = []
     managed = {}
-    for item in group["items"].values():
+    order = group["delivery"].get("merge_ai", {}).get("order") or group["items"]
+    for task_id in order:
+        item = group["items"][task_id]
         scope = item["write_scope"]
         allowed.extend(scope)
         for file in item["versions"][-1]["files"]:
