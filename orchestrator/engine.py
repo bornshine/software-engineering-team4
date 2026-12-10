@@ -5,6 +5,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, as_completed, wait
+from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import yaml
@@ -21,7 +22,7 @@ from .dag_builder import build_task_graph
 from .delta_reconciler import reconcile_delta_upgrade
 from .estimator import add_rework_delay, apply_estimates, clamp_agent_estimate
 from .execution import ExecutionService
-from .execution_ai import Calls, ProjectWorkers
+from .execution_ai import Calls, Model, ProjectWorkers, validate_model_settings
 from .execution_config import load_templates
 from .execution_evidence import run_e8_checks
 from .execution_integration import IntegrationError
@@ -283,6 +284,19 @@ class OrchestratorEngine:
         with self._lock:
             return self.execution.ai_settings(self._load_session(project_id), body)
 
+    def test_execution_ai_connection(self, project_id, body):
+        with self._lock:
+            self._load_session(project_id)
+        spec = validate_model_settings(Model, body)
+        if spec.adapter == "mock":
+            return {"ok": True, "message": "Mock 模式可用。"}
+        if self.execution.force_mock:
+            raise OrchestratorError("ERR_EXEC_AI_CONFIG", "固定 Mock 实例仅支持 Mock 连接检查。")
+        response = Calls(self.guard).call(spec, '只返回 JSON 对象 {"ping":"ok"}。', {})
+        if response.get("ping") != "ok":
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "已连接，但模型未返回预期响应。")
+        return {"ok": True, "message": "连接成功。"}
+
     def list_execution_screen_projects(self):
         with self._lock:
             return self.store.list_project_ids()
@@ -330,7 +344,13 @@ class OrchestratorEngine:
                 key = (project_id, action, group.get("group_id"), prepared.get("item", {}).get("task_id"))
                 if key in self._execution_ai_inflight:
                     raise OrchestratorError("ERR_EXEC_CONFLICT", "此执行操作正在调用模型，请稍后刷新。")
-                needed = 2 if action == "submit" else 1
+                roster = prepared["roster"]
+                if action == "submit":
+                    discipline = prepared["item"]["discipline"]
+                    needed = int(any(agent.discipline == discipline and agent.adapter != "mock" for agent in roster.producers))
+                    needed += int(roster.reviewers[discipline].adapter != "mock")
+                else:
+                    needed = int((roster.dispatch if action == "dispatch" else roster.merge).adapter != "mock")
                 pending = sum(count for entry, count in self._execution_ai_inflight.items() if entry[0] == project_id)
                 allowed, reason = self.guard.can_dispatch(budget, pending_calls=pending + needed)
                 if not allowed or (budget.per_attempt_call_cap and needed > budget.per_attempt_call_cap):
@@ -389,11 +409,17 @@ class OrchestratorEngine:
             return {"artifact": artifact, "input_sha256": prepared["input_sha256"]}
 
         if action == "dispatch":
-            with self._execution_workers.role(project, "dispatch"):
-                result = calls.call(roster.dispatch, '从符合规则的候选执行组中选一个，将该组每项任务分配给同工种执行 AI。'
-                                    '返回 {"group_id":"...","reason":"...","assignments":{"任务 ID":"执行 AI ID"}}。',
-                                    {"project_id": project, "spec_version": session.spec_version, "groups": prepared["groups"],
-                                     "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers]})
+            if roster.dispatch.adapter == "mock":
+                first = prepared["groups"][0]
+                result = {"group_id": first["group_id"], "reason": "Mock 分派选择首个就绪组。", "assignments": {
+                    task["task_id"]: next(agent.id for agent in roster.producers if agent.discipline == task["discipline"])
+                    for task in first["tasks"]}}
+            else:
+                with self._execution_workers.role(project, "dispatch"):
+                    result = calls.call(roster.dispatch, '从符合规则的候选执行组中选一个，将该组每项任务分配给同工种执行 AI。'
+                                        '返回 {"group_id":"...","reason":"...","assignments":{"任务 ID":"执行 AI ID"}}。',
+                                        {"project_id": project, "spec_version": session.spec_version, "groups": prepared["groups"],
+                                         "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers]})
             group_id = result.get("group_id")
             chosen = next((group for group in prepared["groups"] if group_id == group["group_id"]), None)
             if not chosen:
@@ -405,15 +431,19 @@ class OrchestratorEngine:
                            or disciplines.get(assignments[task["task_id"]]) != task["discipline"] for task in chosen["tasks"])):
                 raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "分派 AI 必须为每项任务选择同工种执行 AI。")
             return {"group_id": group_id, "plan_pin": prepared["plan_pin"],
-                    "decision": {"model": roster.dispatch.model, "reason": calls.note(result.get("reason")), "assignments": assignments}}
+                    "decision": {"model": roster.dispatch.model or roster.dispatch.provider, "reason": calls.note(result.get("reason")), "assignments": assignments}}
 
         group = prepared["group"]
         inputs = {tid: {"depends_on": item["depends_on"], "files": prepared["package"]["items"][tid]["files"]}
                   for tid, item in group["items"].items()}
-        with self._execution_workers.role(project, "merge"):
-            result = calls.call(roster.merge, '为全部已批子项生成符合依赖的集成顺序和对接说明。'
-                                '返回 {"order":["子项 ID"],"summary":"对接说明"}。禁止添加子项或修改产物。',
-                                {"group_id": group["group_id"], "items": inputs, "bindings": prepared["package"]["bindings"]})
+        if roster.merge.adapter == "mock":
+            graph = {tid: item["depends_on"] for tid, item in inputs.items()}
+            result = {"order": list(TopologicalSorter(graph).static_order()), "summary": "Mock 合流按子项依赖排列。"}
+        else:
+            with self._execution_workers.role(project, "merge"):
+                result = calls.call(roster.merge, '为全部已批子项生成符合依赖的集成顺序和对接说明。'
+                                    '返回 {"order":["子项 ID"],"summary":"对接说明"}。禁止添加子项或修改产物。',
+                                    {"group_id": group["group_id"], "items": inputs, "bindings": prepared["package"]["bindings"]})
         order = result.get("order")
         if (not isinstance(order, list) or len(order) != len(inputs)
                 or any(not isinstance(tid, str) or tid not in inputs for tid in order) or len(set(order)) != len(order)):
@@ -422,7 +452,7 @@ class OrchestratorEngine:
         if any(positions[dep] >= positions[tid] for tid in order for dep in inputs[tid]["depends_on"]):
             raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "合流 AI 的执行顺序违反依赖。")
         return {"package_sha256": prepared["package_sha256"],
-                "merge_ai": {"model": roster.merge.model, "order": order, "summary": calls.note(result.get("summary"))}}
+                "merge_ai": {"model": roster.merge.model or roster.merge.provider, "order": order, "summary": calls.note(result.get("summary"))}}
 
     def _e8_check_config(self, session, bundle):
         return build_project_check_config(session, bundle if bundle is not None else self._get_bundle(session),

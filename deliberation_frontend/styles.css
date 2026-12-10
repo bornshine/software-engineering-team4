@@ -946,7 +946,7 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
 .tray-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 
 /* 设置弹窗（Agent 热插拔模型配置） */
-/* ---------------- 独立全屏「模型配置中心」页面（讨论层 + 编排层双层热插拔） ---------------- */
+/* 独立全屏模型配置中心 */
 .stage.stage-top { justify-content: flex-start; padding-top: 8px; }
 .models-page {
   width: 100%;
@@ -959,12 +959,14 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
 }
 .layer-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   padding: 3px;
   border-radius: 11px;
   background: var(--surface-well);
   border: 1px solid var(--border);
   gap: 3px;
 }
+.models-page .stage-bar-left { flex-wrap: wrap; }
 .layer-tabs button {
   border: none;
   background: transparent;
@@ -1007,6 +1009,28 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
   align-items: center;
 }
 .model-role-main .input, .model-role-main .select-box { padding: 7px 10px; font-size: 12.5px; border-radius: 8px; }
+
+.execution-model-editor {
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  gap: 16px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.model-role-main.execution-model-row { grid-template-columns: 205px 86px 124px minmax(0, 1fr) 30px; }
+.execution-model-editor .input, .execution-model-editor .select-box { min-width: 0; }
+.execution-model-details.agent-extra { grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); align-items: end; }
+.execution-model-details label { display: grid; gap: 4px; color: var(--text-muted); font-size: 12px; }
+.execution-model-details .quiet-btn { justify-self: start; }
+@media (max-width: 700px) {
+  .model-role-main.execution-model-row { grid-template-columns: 72px minmax(84px, 1fr) minmax(0, 2fr) 30px; }
+  .execution-model-row .agent-row-name { grid-column: 1 / -1; }
+  .execution-model-editor .settings-quick-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .execution-model-editor .settings-quick-row input { grid-column: 1 / -1; }
+  .execution-model-editor .settings-quick-sub { grid-template-columns: 1fr; }
+}
 
 .model-rec-row {
   display: flex;
