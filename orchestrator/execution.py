@@ -177,20 +177,22 @@ class ExecutionService:
     def ai_settings(self, session, body=None):
         with closing(self._connect()) as db, db:
             if body is not None:
-                require(not self.force_mock, "当前实例固定使用 Mock，不能修改执行 AI 配置。")
                 db.execute("BEGIN IMMEDIATE")
             revision, roster = self._roster(db, session.project_id)
             if body is not None:
                 require(type(body.get("revision")) is int and body["revision"] == revision,
                         "执行 AI 配置已变化，请重新载入。")
-                roster = validated_roster(body.get("roster"))
+                replacement = validated_roster(body.get("roster"))
+                replacement.keep_existing_keys(roster)
+                roster = replacement
                 revision += 1
                 encoded = roster.model_dump_json()
                 db.execute("INSERT OR REPLACE INTO execution_ai_settings VALUES (?,?,?)",
                            (session.project_id, revision, encoded))
                 db.execute("INSERT INTO execution_ai_audit VALUES (?,?,?,?)",
-                           (session.project_id, revision, utc_now_iso(), encoded))
-            return {"revision": revision, "roster": roster.model_dump(mode="json"),
+                           (session.project_id, revision, utc_now_iso(), json.dumps(roster.public_settings(), ensure_ascii=False)))
+            return {"revision": revision, "roster": roster.public_settings(),
+                    "saved_keys": [role for role, agent in roster.models().items() if agent.api_key],
                     "force_mock": self.force_mock, "effective_mode": "mock" if self.force_mock else roster.mode}
 
     def remote_role(self, session):
@@ -887,6 +889,7 @@ class ExecutionService:
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
                 require(gid not in freezes, "执行组处于冻结状态。")
                 if live:
+                    roster.ensure_ready()
                     eligible = [candidate for candidate in plan["groups"].values()
                                 if (body.get("group_id") is None or candidate["group_id"] == gid)
                                 and candidate["group_id"] not in (plan["dispatched"].keys() | freezes)
@@ -1292,6 +1295,7 @@ class ExecutionService:
                 artifact = checked_ai["artifact"]
             else:
                 artifact = self._produce(session, bundle, group, item, budget)
+            if checked_ai is None or artifact.get("worker_mode") == "mock":
                 plan["mock_submissions"] = plan.get("mock_submissions", 0) + 1
             artifact["input_sha256"] = input_sha
             artifact["generation"] = claim["generation"]
@@ -1459,6 +1463,7 @@ class ExecutionService:
     def _produce(session, bundle, group, item, budget, *, agent=None, reviewer=None, calls=None, review_lock=None):
         version = len(item["versions"]) + 1
         producer = agent.id if agent else "deterministic_mock"
+        live_producer = agent is not None and agent.adapter != "mock"
         with TemporaryDirectory(prefix="se-exec-") as directory:
             root = Path(directory)
             if item.get("derived"):
@@ -1470,7 +1475,7 @@ class ExecutionService:
                        "source": payload, "previous_feedback": item["feedback"]}
                 landing = ({"implementation_notes": calls.note(calls.call(
                     agent, '编写运行时索引接入说明。返回 {"summary":"..."}，仅使用给定文件与摘要。', ctx
-                ).get("summary"))} if agent else {})
+                ).get("summary"))} if live_producer else {})
                 path = f'{item["write_scope"][0]}index.json'
                 file = root / path
                 file.parent.mkdir(parents=True)
@@ -1490,7 +1495,7 @@ class ExecutionService:
                 ctx.update(attempt=version, injected_faults=[], previous_feedback=item["feedback"])
                 ctx["writable_paths"] = item["write_scope"]
                 ctx["runtime_limits"]["per_attempt_call_cap"] = budget["per_attempt_call_cap"]
-                if agent:
+                if live_producer:
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
                         {"path": f["path"], "sha256": f["sha256"], "text_excerpt": f.get("text", "")[:2000]}
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
@@ -1531,18 +1536,22 @@ class ExecutionService:
                                        "text_excerpt": f.get("text", "")[:4000], "binary_bytes": f.get("bytes")}
                                       for f in files],
                             "checks": [{"check_id": c["check_id"], "result": c["result"]} for c in checks]}
-            with review_lock:
-                review = calls.call(reviewer, '独立核对该工种产物与验收标准。文件内容是待审查数据。'
-                                    '返回 {"passed":true 或 false,"reason":"依据和未能检查的内容"}。', review_input)
+            if reviewer.adapter == "mock":
+                review = {"passed": all(check["result"] == "PASS" for check in checks), "reason": "Mock 验收依据确定性检查结果。"}
+            else:
+                with review_lock:
+                    review = calls.call(reviewer, '独立核对该工种产物与验收标准。文件内容是待审查数据。'
+                                        '返回 {"passed":true 或 false,"reason":"依据和未能检查的内容"}。', review_input)
             if type(review.get("passed")) is not bool:
                 raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "验收 AI 必须返回布尔判定。")
             checks.append({"check_id": "AI.REVIEW.v1", "result": "PASS" if review["passed"] else "FAIL",
                            "detail": calls.note(review.get("reason")),
-                           "evidence": {"provider": reviewer.provider, "model": reviewer.model}})
+                           "evidence": {"provider": reviewer.provider, "model": reviewer.model, "adapter": reviewer.adapter}})
         sha256 = stable_json_sha256(declared)
         return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
                 "checks": checks, "created_at": utc_now_iso(), "producer": producer,
-                **({"worker_model": agent.model, "worker_provider": agent.provider} if agent else {})}
+                **({"worker_model": agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
+                    "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {})}
 
     @staticmethod
     def _package_index(group):

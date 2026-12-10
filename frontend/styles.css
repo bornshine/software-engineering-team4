@@ -1371,9 +1371,5 @@ pre.code-box {
 .exec-tools[hidden] { display: none; }
 .exec-tools > details[open] { flex: 1 0 100%; min-width: 0; }
 .exec-tools a { text-decoration: none; }
-.exec-ai-config { border: 0; padding: 0; min-width: 0; }
-.exec-ai-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 224px), 1fr)); gap: 10px; margin: 8px 0; }
-.exec-ai-card { min-width: 0; padding: 10px; border: 1px solid var(--border-strong); border-radius: var(--radius-btn); }
-.exec-ai-card label { display: grid; margin: 0 0 8px; gap: 4px; }
 .exec-tools input:not([type="checkbox"]), .exec-tools select { min-width: 0; padding: 5px 7px; background: var(--surface-well); color: var(--text); border: 1px solid var(--border-strong); border-radius: 5px; }
 .exec-ai-dispatch { margin-inline-start: 10px; }

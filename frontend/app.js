@@ -73,7 +73,11 @@ function notifyStudio(type, payload = {}) {
 }
 
 function emitL2State() {
-  if (!IN_STUDIO || EXECUTION_ENTRY) return;
+  if (!IN_STUDIO) return;
+  if (EXECUTION_ENTRY) {
+    notifyStudio("studio:l3-state", { project_id: sessionData?.project_id || currentProjectId });
+    return;
+  }
   const s = sessionData;
   const tasks = Object.values(s?.tasks || {});
   const waitingTasks = tasks.filter((t) => t.state === "WAITING_DECISION").length;
@@ -195,7 +199,7 @@ async function refreshSession() {
   }
   renderAll();
   executionBoard.sync(currentProjectId, sessionData.spec_version);
-  executionSettings.sync(currentProjectId);
+  executionChecks.sync(currentProjectId);
 }
 
 function connectSSE(projectId) {

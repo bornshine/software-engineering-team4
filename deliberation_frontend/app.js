@@ -63,7 +63,9 @@
     directorReview: null,
     viewStep: "step0",
     pageMode: "workspace", // "workspace" | "models"
-    modelsLayer: "deliberation", // "deliberation" | "orchestrator"
+    modelsLayer: "deliberation",
+    modelsProjectId: null,
+    modelsRenderId: 0,
     projectMenuOpen: false,
     trayCheckedIds: [],
     dealAnimKey: 0,
@@ -200,7 +202,10 @@
     }
     const res = await fetch(url, opts);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.message || `跨层请求失败 (${res.status})`);
+    if (!res.ok) {
+      const fields = data.details?.fields?.map(({ loc, msg }) => `${loc.join(".")} ${msg}`).join(" · ");
+      throw new Error([data.message || `跨层请求失败 (${res.status})`, fields].filter(Boolean).join(" · "));
+    }
     return data;
   }
 
@@ -1891,9 +1896,64 @@
     };
   }
 
-  /* ---------------- 独立全屏「模型配置中心」页面（第一层讨论层 + 第二层编排层双层热插拔） ---------------- */
+  const MODEL_LAYERS = {
+    deliberation: "讨论层 · 第一层 (15)",
+    orchestrator: "编排层 · 第二层 (6)",
+    execution: "执行层 · 第三层 (10~16)",
+  };
+
+  function modelPageHeader(extra = "") {
+    return `<div class="stage-bar">
+      <div class="stage-bar-left">
+        <button type="button" class="quiet-btn" id="mp-back">← 返回工作台</button>
+        <h2>模型配置</h2>
+        <div class="layer-tabs" aria-label="模型配置层级">${Object.entries(MODEL_LAYERS).map(([key, label]) =>
+          `<button type="button" data-model-layer="${key}" class="${state.modelsLayer === key ? "active" : ""}"
+            aria-pressed="${state.modelsLayer === key}">${label}</button>`).join("")}</div>
+      </div>
+      ${extra}
+    </div>`;
+  }
+
+  function bindModelPageNavigation(container) {
+    const goBack = () => {
+      state.pageMode = "workspace";
+      if (["#models", "#settings", "#models-orch", "#models-execution"].includes(location.hash)) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+      renderAll();
+    };
+    $("mp-back").onclick = goBack;
+    if ($("mp-back-bottom")) $("mp-back-bottom").onclick = goBack;
+    container.querySelectorAll("[data-model-layer]").forEach((button) => {
+      button.onclick = () => {
+        if (state.modelsLayer === button.dataset.modelLayer) return;
+        state.modelsLayer = button.dataset.modelLayer;
+        void renderModelsPage(container);
+      };
+    });
+  }
+
+  function modelModeSwitch(mock) {
+    return `<div class="mode-switch">
+      <button type="button" id="set-mode-mock" class="${mock ? "active" : ""}" aria-pressed="${mock}">离线仿真 (Mock)</button>
+      <button type="button" id="set-mode-live" class="${!mock ? "active" : ""}" aria-pressed="${!mock}">实时模型 (热插拔)</button>
+    </div>`;
+  }
+
+  function defaultModelEnv(provider) {
+    if (provider === "google" || provider === "gemini-cli") return "GEMINI_API_KEY";
+    if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
+    if (provider === "deepseek") return "DEEPSEEK_API_KEY";
+    return "OPENAI_API_KEY";
+  }
+
   async function renderModelsPage(container) {
-    container.innerHTML = `<div class="models-page"><div class="panel-hint" style="text-align:center; padding:48px 0;">正在读取双层模型配置与本机 CLI 环境…</div></div>`;
+    const renderId = ++state.modelsRenderId;
+    const active = () => state.pageMode === "models" && state.modelsRenderId === renderId;
+    if (state.modelsLayer === "execution") return renderExecutionModelsPage(container, active);
+    container.innerHTML = `<section class="models-page">${modelPageHeader()}<div class="panel-hint" role="status">正在读取模型配置与本机 CLI 环境…</div></section>`;
+    bindModelPageNavigation(container);
 
     const isOrch = state.modelsLayer === "orchestrator";
     const endpointBase = isOrch ? "/api/settings/orchestrator-workers" : "/api/settings/agents";
@@ -1901,9 +1961,12 @@
     try {
       cfg = await api("GET", endpointBase);
     } catch (err) {
-      container.innerHTML = `<div class="models-page"><div class="kv-card"><div class="k">读取失败</div><div class="v">${esc(err.message)}</div></div></div>`;
+      if (!active()) return;
+      container.innerHTML = `<section class="models-page">${modelPageHeader()}<div class="kv-card" role="alert"><div class="k">读取失败</div><div class="v">${esc(err.message)}</div></div></section>`;
+      bindModelPageNavigation(container);
       return;
     }
+    if (!active()) return;
 
     let forceMock = Boolean(cfg.force_mock);
     const localEnv = cfg.local_env || { clis: [], env_keys: {} };
@@ -1934,20 +1997,13 @@
       return ["google", "openai", "anthropic", "deepseek", "custom"];
     }
 
-    function defaultEnvFor(provider) {
-      if (provider === "google" || provider === "gemini-cli") return "GEMINI_API_KEY";
-      if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
-      if (provider === "deepseek") return "DEEPSEEK_API_KEY";
-      return "OPENAI_API_KEY";
-    }
-
     function applyRecommendedPreset(agent, token) {
       if (token.endsWith("-cli")) {
         agent.adapter = "cli";
         agent.runtime = token;
         agent.provider = token;
         agent.model = "";
-        agent.api_key_env = defaultEnvFor(token);
+        agent.api_key_env = defaultModelEnv(token);
       } else {
         agent.adapter = "api";
         if (token.startsWith("gemini")) agent.provider = "google";
@@ -1955,12 +2011,13 @@
         else if (token.startsWith("deepseek")) agent.provider = "deepseek";
         else agent.provider = "openai";
         agent.model = token;
-        agent.api_key_env = defaultEnvFor(agent.provider);
+        agent.api_key_env = defaultModelEnv(agent.provider);
       }
       agent._testRes = null;
     }
 
     function paint() {
+      if (!active()) return;
       const envPillsHtml = (localEnv.clis || [])
         .map(
           (c) =>
@@ -2001,7 +2058,7 @@
               const recPills = (a.recommended_models || [])
                 .map(
                   (m) =>
-                    `<button type="button" class="rec-pill" data-ag-preset="${idx}" data-preset-val="${esc(m)}" ${forceMock ? "disabled" : ""} title="点击一键套用该推荐倾向">${esc(m)}</button>`
+                    `<button type="button" class="rec-pill" data-ag-preset="${idx}" data-preset-val="${esc(m)}" title="点击一键套用该推荐倾向">${esc(m)}</button>`
                 )
                 .join("");
 
@@ -2012,15 +2069,15 @@
                       <span class="status-dot ${dotCls}"></span>
                       <span>${esc(a.label)}</span>
                     </div>
-                    <select class="select-box" data-ag-field="adapter" data-ag-idx="${idx}" ${forceMock ? "disabled" : ""}>
+                    <select class="select-box" data-ag-field="adapter" data-ag-idx="${idx}">
                       <option value="cli" ${a.adapter === "cli" ? "selected" : ""}>CLI</option>
                       <option value="api" ${a.adapter === "api" ? "selected" : ""}>API</option>
                       <option value="mock" ${a.adapter === "mock" ? "selected" : ""}>Mock</option>
                     </select>
-                    <select class="select-box" data-ag-field="provider" data-ag-idx="${idx}" ${forceMock || a.adapter === "mock" ? "disabled" : ""}>
+                    <select class="select-box" data-ag-field="provider" data-ag-idx="${idx}" ${a.adapter === "mock" ? "disabled" : ""}>
                       ${providerOpts.map((p) => `<option value="${p}" ${curProv === p ? "selected" : ""}>${p}</option>`).join("")}
                     </select>
-                    <input class="input" list="model-presets" data-ag-field="model" data-ag-idx="${idx}" value="${esc(a.model)}" placeholder="${a.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "指定模型名"}" ${forceMock || a.adapter === "mock" ? "disabled" : ""} />
+                    <input class="input" list="model-presets" data-ag-field="model" data-ag-idx="${idx}" value="${esc(a.model)}" placeholder="${a.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "指定模型名"}" ${a.adapter === "mock" ? "disabled" : ""} />
                     <button type="button" class="agent-test-btn" data-ag-test="${idx}" ${forceMock || a._testing ? "disabled" : ""}>${a._testing ? "…" : "测通"}</button>
                     <button type="button" class="agent-row-expand" data-ag-expand="${idx}" title="配置接口地址与密钥">${a._expanded ? "▾" : "⋯"}</button>
                   </div>
@@ -2036,7 +2093,7 @@
                       ? `
                         <div class="agent-extra">
                           <input class="input" data-ag-field="api_base" data-ag-idx="${idx}" value="${esc(a.api_base || "")}" placeholder="${a.adapter === "cli" ? "CLI 模式无需接口地址" : "接口地址（google/anthropic 留空走原生）"}" ${a.adapter === "cli" ? "disabled" : ""} />
-                          <input class="input" data-ag-field="api_key_env" data-ag-idx="${idx}" value="${esc(a.api_key_env || defaultEnvFor(curProv))}" placeholder="密钥环境变量名" />
+                          <input class="input" data-ag-field="api_key_env" data-ag-idx="${idx}" value="${esc(a.api_key_env || defaultModelEnv(curProv))}" placeholder="密钥环境变量名" />
                           <input class="input" type="password" data-ag-field="_newKey" data-ag-idx="${idx}" value="${esc(a._newKey || "")}" placeholder="${a.has_api_key ? "已配密钥（留空保持不变）" : "临时填入密钥（可选）"}" />
                         </div>
                       `
@@ -2074,26 +2131,11 @@
         </datalist>
 
         <section class="models-page">
-          <div class="stage-bar">
-            <div class="stage-bar-left">
-              <button type="button" class="quiet-btn" id="mp-back">← 返回工作台</button>
-              <h2>模型配置</h2>
-              <div class="layer-tabs">
-                <button type="button" id="mp-tab-delib" class="${!isOrch ? "active" : ""}">讨论层 · 第一层 (15)</button>
-                <button type="button" id="mp-tab-orch" class="${isOrch ? "active" : ""}">编排层 · 第二层 (6)</button>
-              </div>
-            </div>
-            <div class="local-env-strip">
-              <span class="panel-hint">本机 CLI：</span>${envPillsHtml}
-            </div>
-          </div>
+          ${modelPageHeader(`<div class="local-env-strip"><span class="panel-hint">本机 CLI：</span>${envPillsHtml}</div>`)}
 
           <div class="game-card gold-card models-control-card">
             <div class="models-control-head">
-              <div class="mode-switch">
-                <button type="button" id="set-mode-mock" class="${forceMock ? "active" : ""}">离线仿真 (Mock)</button>
-                <button type="button" id="set-mode-live" class="${!forceMock ? "active" : ""}">实时模型 (热插拔)</button>
-              </div>
+              ${modelModeSwitch(forceMock)}
               <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
                 <span class="panel-hint">${
                   isOrch
@@ -2104,38 +2146,26 @@
               </div>
             </div>
 
-            ${
-              !forceMock
-                ? `
-                  <div class="settings-quick">
-                    <div class="settings-quick-row">
-                      <select id="q-adapter" class="select-box">
-                        <option value="cli" ${quick.adapter === "cli" ? "selected" : ""}>CLI</option>
-                        <option value="api" ${quick.adapter === "api" ? "selected" : ""}>API</option>
-                        <option value="mock" ${quick.adapter === "mock" ? "selected" : ""}>Mock</option>
-                      </select>
-                      <select id="q-provider" class="select-box" ${quick.adapter === "mock" ? "disabled" : ""}>
-                        ${qProvOpts.map((p) => `<option value="${p}" ${quick.provider === p ? "selected" : ""}>${p}</option>`).join("")}
-                      </select>
-                      <input id="q-model" class="input" list="model-presets" value="${esc(quick.model)}" placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${quick.adapter === "mock" ? "disabled" : ""} />
-                      <button type="button" id="q-test" class="quiet-btn" ${quick._testing ? "disabled" : ""}>${quick._testing ? "测试中…" : "测试连接"}</button>
-                      <button type="button" id="q-apply" class="quiet-btn gold-outline">套用本层全部</button>
-                    </div>
-                    ${
-                      quick.adapter !== "mock"
-                        ? `
-                          <div class="settings-quick-sub">
-                            <input id="q-base" class="input" value="${esc(quick.api_base)}" placeholder="${quick.adapter === "cli" ? "本机 CLI 走本地登录态（无需接口地址）" : "接口地址（google/anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""} />
-                            <input id="q-key" type="password" class="input" value="${esc(quick.api_key)}" placeholder="${quick.adapter === "cli" ? "已登录 CLI 可留空；或填 API Key 覆盖" : "统一 API Key（可选）"}" />
-                          </div>
-                        `
-                        : ""
-                    }
-                    ${qResHtml}
-                  </div>
-                `
-                : ""
-            }
+            ${!forceMock ? `<div class="settings-quick">
+              <div class="settings-quick-row">
+                <select id="q-adapter" class="select-box">
+                  <option value="cli" ${quick.adapter === "cli" ? "selected" : ""}>CLI</option>
+                  <option value="api" ${quick.adapter === "api" ? "selected" : ""}>API</option>
+                  <option value="mock" ${quick.adapter === "mock" ? "selected" : ""}>Mock</option>
+                </select>
+                <select id="q-provider" class="select-box" ${quick.adapter === "mock" ? "disabled" : ""}>
+                  ${qProvOpts.map((p) => `<option value="${p}" ${quick.provider === p ? "selected" : ""}>${p}</option>`).join("")}
+                </select>
+                <input id="q-model" class="input" list="model-presets" value="${esc(quick.model)}" placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${quick.adapter === "mock" ? "disabled" : ""} />
+                <button type="button" id="q-test" class="quiet-btn" ${quick._testing ? "disabled" : ""}>${quick._testing ? "测试中…" : "测试连接"}</button>
+                <button type="button" id="q-apply" class="quiet-btn gold-outline">套用本层全部</button>
+              </div>
+              ${quick.adapter !== "mock" ? `<div class="settings-quick-sub">
+                <input id="q-base" class="input" value="${esc(quick.api_base)}" placeholder="${quick.adapter === "cli" ? "本机 CLI 走本地登录态（无需接口地址）" : "接口地址（google/anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""} />
+                <input id="q-key" type="password" class="input" value="${esc(quick.api_key)}" placeholder="${quick.adapter === "cli" ? "已登录 CLI 可留空；或填 API Key 覆盖" : "统一 API Key（可选）"}" />
+              </div>` : ""}
+              ${qResHtml}
+            </div>` : ""}
           </div>
 
           ${groupsHtml}
@@ -2150,24 +2180,7 @@
         </section>
       `;
 
-      const goBack = () => {
-        state.pageMode = "workspace";
-        if (location.hash === "#models" || location.hash === "#settings") history.replaceState(null, "", location.pathname + location.search);
-        renderAll();
-      };
-      $("mp-back").onclick = goBack;
-      $("mp-back-bottom").onclick = goBack;
-
-      $("mp-tab-delib").onclick = () => {
-        if (state.modelsLayer === "deliberation") return;
-        state.modelsLayer = "deliberation";
-        renderModelsPage(container);
-      };
-      $("mp-tab-orch").onclick = () => {
-        if (state.modelsLayer === "orchestrator") return;
-        state.modelsLayer = "orchestrator";
-        renderModelsPage(container);
-      };
+      bindModelPageNavigation(container);
 
       $("set-mode-mock").onclick = () => {
         forceMock = true;
@@ -2207,7 +2220,7 @@
               runtime: quick.provider,
               model: quick.model.trim() || "default",
               api_base: quick.api_base.trim(),
-              api_key_env: defaultEnvFor(quick.provider),
+              api_key_env: defaultModelEnv(quick.provider),
               ...(quick.api_key.trim() ? { api_key: quick.api_key.trim() } : {}),
             });
           } catch (err) {
@@ -2224,7 +2237,7 @@
             a.provider = quick.provider;
             if (quick.adapter === "cli") a.runtime = quick.provider;
             a.model = quick.model.trim() || (quick.adapter === "cli" ? "" : a.model);
-            a.api_key_env = defaultEnvFor(quick.provider);
+            a.api_key_env = defaultModelEnv(quick.provider);
             if (quick.api_base.trim()) a.api_base = quick.api_base.trim();
             if (quick.api_key.trim()) {
               a._newKey = quick.api_key.trim();
@@ -2247,13 +2260,13 @@
             const nextProv = providersFor(val)[0];
             agents[idx].provider = nextProv;
             if (val === "cli") agents[idx].runtime = nextProv;
-            agents[idx].api_key_env = defaultEnvFor(nextProv);
+            agents[idx].api_key_env = defaultModelEnv(nextProv);
             agents[idx]._testRes = null;
             paint();
           } else if (field === "provider") {
             if (agents[idx].adapter === "cli") agents[idx].runtime = val;
             agents[idx].provider = val;
-            agents[idx].api_key_env = defaultEnvFor(val);
+            agents[idx].api_key_env = defaultModelEnv(val);
             agents[idx]._testRes = null;
           } else {
             agents[idx][field] = val;
@@ -2286,7 +2299,7 @@
               runtime: a.runtime,
               model: a.model.trim() || "default",
               api_base: a.api_base || "",
-              api_key_env: a.api_key_env || defaultEnvFor(a.adapter === "cli" ? a.runtime : a.provider),
+              api_key_env: a.api_key_env || defaultModelEnv(a.adapter === "cli" ? a.runtime : a.provider),
               ...(a._newKey ? { api_key: a._newKey } : {}),
             });
           } catch (err) {
@@ -2332,14 +2345,306 @@
           toast(err.message, "err");
         } finally {
           btns.forEach((b) => { b.disabled = false; });
-          if ($("set-save")) $("set-save").textContent = `保存${isOrch ? "编排层" : "讨论层"}配置并生效`;
-          if ($("set-save-top")) $("set-save-top").textContent = "保存生效";
+          if (active()) {
+            $("set-save").textContent = `保存${isOrch ? "编排层" : "讨论层"}配置并生效`;
+            $("set-save-top").textContent = "保存生效";
+          }
         }
       };
       $("set-save").onclick = doSave;
       $("set-save-top").onclick = doSave;
     }
 
+    paint();
+  }
+
+  async function renderExecutionModelsPage(container, active) {
+    const disciplines = { system: "程序", narrative: "叙事", art: "美术", audio: "音频" };
+    const adapters = { cli: "CLI", api: "API", mock: "Mock" };
+    const providers = {
+      cli: { "codex-cli": "codex-cli", "claude-cli": "claude-cli", "gemini-cli": "gemini-cli" },
+      api: { openai: "OpenAI", deepseek: "DeepSeek", google: "Gemini", anthropic: "Anthropic", compatible: "OpenAI 兼容" },
+      mock: { mock: "mock" },
+    };
+    const options = (choices, current) => Object.entries(choices).map(([value, label]) =>
+      `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${esc(label)}</option>`).join("");
+    const input = (field, label, value) => `<label>${label}<input class="input" data-exec-field="${field}"
+      value="${esc(value)}" spellcheck="false"></label>`;
+    const defaultSpec = () => ({ adapter: "api", provider: "openai", model: "", api_base: "", api_key_env: "OPENAI_API_KEY" });
+    const rosterModels = (roster) => [...roster.producers, ...Object.values(roster.reviewers), roster.dispatch, roster.merge];
+    const modeChange = (value, model) => {
+      const provider = Object.keys(providers[value])[0];
+      Object.assign(model, { adapter: value, provider, api_base: "", api_key_env: defaultModelEnv(provider) });
+      delete model.api_key;
+    };
+    const expanded = new Set();
+    const quick = defaultSpec();
+    let testing = false, quickResult = "";
+    let projects = [], settings = null, saving = false, message = "正在读取项目…";
+    const endpoint = () => `/orchestrator/api/projects/${encodeURIComponent(state.modelsProjectId)}/execution/ai-settings`;
+
+    function card(key, label, model, producer = false) {
+      const open = expanded.has(key);
+      const savedKey = settings.saved_keys?.includes(producer ? `producer:${model.id}` : key);
+      const mock = model.adapter === "mock";
+      return `<article class="game-card model-role-card" data-exec-role="${esc(key)}">
+        <div class="model-role-main execution-model-row">
+          <div class="agent-row-name"><span class="status-dot ${settings.effective_mode === "mock" || mock ? "warn" : "ok"}"></span><span>${esc(label)}</span></div>
+          <select class="select-box" data-exec-field="adapter" aria-label="${esc(label)}接入方式">${options(adapters, model.adapter)}</select>
+          <select class="select-box" data-exec-field="provider" aria-label="${esc(label)}提供商" ${mock ? "disabled" : ""}>${options(providers[model.adapter], model.provider)}</select>
+          <input class="input" data-exec-field="model" value="${esc(model.model)}" placeholder="${model.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "指定模型名"}" aria-label="${esc(label)}模型名" ${mock ? "disabled" : ""}>
+          <button type="button" class="agent-row-expand" data-exec-expand aria-expanded="${open}" title="配置接口地址与密钥环境变量">${open ? "▾" : "⋯"}</button>
+        </div>
+        ${open ? `<div class="agent-extra execution-model-details">
+          ${producer ? `${input("id", "实例 ID", model.id)}<label>工种<select class="select-box" data-exec-field="discipline">${options(disciplines, model.discipline)}</select></label>` : ""}
+          ${model.adapter === "api" ? input("api_base", "API Base URL", model.api_base) : ""}
+          ${!mock ? `${input("api_key_env", "密钥环境变量", model.api_key_env)}
+            <label>API Key（可选）<input type="password" class="input" data-exec-field="api_key" autocomplete="new-password"
+              placeholder="${model.api_key === "" ? "保存时清除已保存密钥" : savedKey ? "已保存密钥，留空保留" : "可使用环境变量"}"></label>
+            ${savedKey && model.api_key !== "" ? '<button type="button" class="quiet-btn" data-exec-clear-key>清除已保存密钥</button>' : ""}` : ""}
+          ${producer && settings.roster.producers.length > 4 ? `<button type="button" class="quiet-btn" data-exec-remove>移除执行 AI</button>` : ""}
+        </div>` : ""}
+      </article>`;
+    }
+
+    function quickPanel() {
+      if (settings.roster.mode !== "api") return "";
+      const mock = quick.adapter === "mock";
+      return `<div class="settings-quick">
+        <div class="settings-quick-row">
+          <select class="select-box" id="mp-exec-quick-adapter" aria-label="统一接入方式">${options(adapters, quick.adapter)}</select>
+          <select class="select-box" id="mp-exec-quick-provider" aria-label="统一提供商" ${mock ? "disabled" : ""}>${options(providers[quick.adapter], quick.provider)}</select>
+          <input class="input" id="mp-exec-quick-model" value="${esc(quick.model)}" aria-label="统一模型名"
+            placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${mock ? "disabled" : ""}>
+          <button type="button" class="quiet-btn" id="mp-exec-quick-test" ${testing || (settings.force_mock && !mock) ? "disabled" : ""}>${testing ? "测试中…" : "测试连接"}</button>
+          <button type="button" class="quiet-btn gold-outline" id="mp-exec-quick-apply">套用本层全部</button>
+        </div>
+        ${!mock ? `<div class="settings-quick-sub">
+          <input class="input" id="mp-exec-quick-base" value="${esc(quick.api_base)}" aria-label="统一接口地址"
+            placeholder="${quick.adapter === "cli" ? "CLI 走本机登录态，无需接口地址" : "接口地址（Google/Anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""}>
+          <input class="input" type="password" id="mp-exec-quick-key" aria-label="统一 API Key" placeholder="统一 API Key（可选）" autocomplete="new-password">
+        </div>` : ""}
+        ${quickResult ? `<div class="agent-test-msg ${quickResult.ok ? "ok" : "err"}" role="status">${esc(quickResult.message)}</div>` : ""}
+      </div>`;
+    }
+
+    function paint() {
+      if (!active()) return;
+      const projectPicker = projects.length ? `<label class="local-env-strip"><span class="panel-hint">执行项目</span>
+        <select class="select-box" id="mp-exec-project" ${saving ? "disabled" : ""}>${options(
+          Object.fromEntries(projects.map(({ project_id }) => [project_id, project_id])), state.modelsProjectId)}</select></label>` : "";
+      const roster = settings?.roster;
+      container.innerHTML = `<section class="models-page">${modelPageHeader(projectPicker)}
+        ${roster ? `<fieldset class="execution-model-editor" ${saving ? "disabled" : ""}>
+          <div class="game-card gold-card models-control-card">
+            <div class="models-control-head">${modelModeSwitch(roster.mode === "mock")}
+              <div class="local-env-strip"><span class="panel-hint">配置 r${settings.revision} · 当前生效 ${settings.effective_mode === "mock" ? "离线仿真" : "实时模型"}</span>
+                <button type="button" class="primary-btn" id="set-save-top">保存生效</button></div>
+            </div>
+            ${settings.force_mock ? '<div class="panel-hint">服务以固定 Mock 模式运行。模型配置可保存，实时调用需以普通模式启动 Studio。</div>' : ""}
+            ${message ? `<div class="panel-hint" role="status">${esc(message)}</div>` : ""}
+            ${quickPanel()}
+          </div>
+          <div class="model-group-block">
+            <div class="models-control-head"><div class="agent-group-title">执行 AI (${roster.producers.length}/10)</div>
+              <button type="button" class="quiet-btn gold-outline" id="mp-exec-add" ${roster.producers.length >= 10 ? "disabled" : ""}>添加执行 AI</button></div>
+            ${roster.producers.map((model, index) => card(`producer:${index}`, `${disciplines[model.discipline]}执行 · ${model.id}`, model, true)).join("")}
+          </div>
+          <div class="model-group-block"><div class="agent-group-title">验收 AI</div>
+            ${Object.keys(disciplines).map((kind) => card(`reviewer:${kind}`, `${disciplines[kind]}验收`, roster.reviewers[kind])).join("")}
+          </div>
+          <div class="model-group-block"><div class="agent-group-title">分派与合流</div>
+            ${card("dispatch", "项目分派", roster.dispatch)}${card("merge", "项目合流", roster.merge)}
+          </div>
+          <div class="models-sticky-bar"><span class="panel-hint">每工种至少 1 个执行 AI，共 4 至 10 个。密钥可在本机保存或通过环境变量提供。</span>
+            <div class="local-env-strip"><button type="button" class="ghost-btn" id="mp-exec-reload">重新读取</button>
+              <button type="button" class="ghost-btn" id="mp-back-bottom">返回</button>
+              <button type="button" class="primary-btn" id="set-save">保存执行层配置并生效</button></div>
+          </div>
+        </fieldset>` : `<div class="game-card models-control-card"><p class="panel-hint" role="status">${esc(message)}</p>
+          ${!API_BASE ? '<a class="quiet-btn" href="http://127.0.0.1:8080/deliberation/#models-execution">打开 Studio 执行层配置</a>' : ""}
+          ${projects.length ? '<button type="button" class="quiet-btn" id="mp-exec-reload">重新读取</button>' : ""}
+        </div>`}
+      </section>`;
+      bindModelPageNavigation(container);
+      const picker = $("mp-exec-project");
+      if (picker) picker.onchange = () => {
+        state.modelsProjectId = picker.value;
+        expanded.clear();
+        quick.api_key = "";
+        quickResult = "";
+        void loadSettings();
+      };
+      if ($("mp-exec-reload")) $("mp-exec-reload").onclick = () => void loadSettings();
+      if (!roster) return;
+
+      $("set-mode-mock").onclick = () => { roster.mode = "mock"; paint(); };
+      $("set-mode-live").onclick = () => { roster.mode = "api"; paint(); };
+      bindQuickPanel(roster);
+      $("mp-exec-add").onclick = () => {
+        let n = 1;
+        while (roster.producers.some(({ id }) => id === `worker-${n}`)) n++;
+        roster.producers.push({ ...defaultSpec(), id: `worker-${n}`, discipline: "system" });
+        expanded.add(`producer:${roster.producers.length - 1}`);
+        paint();
+      };
+      container.querySelectorAll("[data-exec-role]").forEach((row) => {
+        const key = row.dataset.execRole;
+        const [role, id] = key.split(":");
+        const model = role === "producer" ? roster.producers[Number(id)] : role === "reviewer" ? roster.reviewers[id] : roster[role];
+        row.querySelectorAll("[data-exec-field]").forEach((field) => {
+          if (field.dataset.execField === "api_key") field.value = model.api_key || "";
+          field.addEventListener(field.tagName === "SELECT" ? "change" : "input", () => {
+            const name = field.dataset.execField;
+            if (name === "adapter") {
+              modeChange(field.value, model);
+              paint();
+              return;
+            }
+            if (name === "api_key") {
+              if (field.value.trim()) model.api_key = field.value.trim();
+              else delete model.api_key;
+              return;
+            }
+            if (name === "provider" && model.api_key_env === defaultModelEnv(model.provider)) {
+              model.api_key_env = defaultModelEnv(field.value);
+              const keyInput = row.querySelector('[data-exec-field="api_key_env"]');
+              if (keyInput) keyInput.value = model.api_key_env;
+            }
+            model[name] = field.value;
+            if (name === "provider") {
+              delete model.api_key;
+              model.api_base = "";
+            }
+            if (name === "discipline" || name === "provider") paint();
+          });
+        });
+        const clear = row.querySelector("[data-exec-clear-key]");
+        if (clear) clear.onclick = () => {
+          model.api_key = "";
+          paint();
+        };
+        row.querySelector("[data-exec-expand]").onclick = () => {
+          if (expanded.has(key)) expanded.delete(key);
+          else expanded.add(key);
+          paint();
+        };
+        const remove = row.querySelector("[data-exec-remove]");
+        if (remove) remove.onclick = () => {
+          roster.producers.splice(Number(id), 1);
+          for (const openKey of expanded) if (openKey.startsWith("producer:")) expanded.delete(openKey);
+          paint();
+        };
+      });
+      $("set-save").onclick = $("set-save-top").onclick = saveSettings;
+    }
+
+    function bindQuickPanel(roster) {
+      const adapter = $("mp-exec-quick-adapter");
+      if (!adapter) return;
+      adapter.onchange = () => { modeChange(adapter.value, quick); quickResult = ""; paint(); };
+      $("mp-exec-quick-provider").onchange = (event) => {
+        quick.provider = event.target.value;
+        quick.api_key_env = defaultModelEnv(quick.provider);
+        quick.api_base = "";
+        delete quick.api_key;
+        quickResult = "";
+        paint();
+      };
+      for (const [id, field] of [["model", "model"], ["base", "api_base"], ["key", "api_key"]]) {
+        const element = $(`mp-exec-quick-${id}`);
+        if (!element) continue;
+        if (id === "key") element.value = quick.api_key || "";
+        element.oninput = () => { quick[field] = element.value; };
+      }
+      $("mp-exec-quick-apply").onclick = () => {
+        for (const agent of rosterModels(roster)) {
+          if (agent.adapter !== quick.adapter || agent.provider !== quick.provider) {
+            Object.assign(agent, defaultSpec(), { adapter: quick.adapter, provider: quick.provider, api_key_env: quick.api_key_env });
+            delete agent.api_key;
+          }
+          if (quick.adapter === "cli" || quick.model.trim()) agent.model = quick.model.trim();
+          if (quick.adapter === "api" && quick.api_base.trim() && agent.api_base !== quick.api_base.trim()) {
+            agent.api_base = quick.api_base.trim();
+            delete agent.api_key;
+          }
+          if (quick.adapter !== "mock" && quick.api_key?.trim()) agent.api_key = quick.api_key.trim();
+        }
+        toast("已套用到本层全部角色，保存后生效。", "ok");
+        paint();
+      };
+      $("mp-exec-quick-test").onclick = async () => {
+        const url = `${endpoint()}/test`;
+        const payload = { ...quick, model: quick.model.trim(), api_base: quick.api_base.trim() };
+        testing = true;
+        quickResult = "";
+        paint();
+        try {
+          quickResult = await studioApi("POST", url, payload);
+        } catch (error) {
+          quickResult = { ok: false, message: error.message };
+        } finally {
+          testing = false;
+          if (url !== `${endpoint()}/test`) quickResult = "";
+          paint();
+        }
+      };
+    }
+
+    async function loadSettings() {
+      const project = state.modelsProjectId;
+      settings = null;
+      message = "正在读取执行 AI 配置…";
+      paint();
+      try {
+        const result = await studioApi("GET", endpoint());
+        if (!active() || project !== state.modelsProjectId) return;
+        settings = result;
+        message = "";
+      } catch (error) {
+        if (!active() || project !== state.modelsProjectId) return;
+        message = error.message;
+      }
+      paint();
+    }
+
+    async function saveSettings() {
+      saving = true;
+      message = "正在保存…";
+      paint();
+      try {
+        settings = await studioApi("POST", endpoint(), { revision: settings.revision, roster: settings.roster });
+        message = "执行 AI 配置已保存。";
+        if (active()) toast(message, "ok");
+      } catch (error) {
+        message = error.message;
+        if (active()) toast(message, "err");
+      } finally {
+        saving = false;
+        paint();
+      }
+    }
+
+    if (!API_BASE) {
+      message = "执行层模型配置由 Studio 管理。";
+      paint();
+      return;
+    }
+    paint();
+    try {
+      const data = await studioApi("GET", "/orchestrator/api/projects");
+      if (!active()) return;
+      projects = data.projects || [];
+      const ids = projects.map(({ project_id }) => project_id);
+      state.modelsProjectId = [state.modelsProjectId, state.currentProjectId, ids[0]].find((id) => ids.includes(id));
+      if (state.modelsProjectId) {
+        await loadSettings();
+        return;
+      }
+      message = "请先在编排层加载项目。";
+    } catch (error) {
+      message = error.message;
+    }
     paint();
   }
 
@@ -2410,9 +2715,9 @@
     try {
       state.meta = await api("GET", "/api/meta");
       await refreshProjectsList();
-      if (location.hash === "#models" || location.hash === "#settings" || location.hash === "#models-orch") {
+      if (["#models", "#settings", "#models-orch", "#models-execution"].includes(location.hash)) {
         state.pageMode = "models";
-        state.modelsLayer = location.hash === "#models-orch" ? "orchestrator" : "deliberation";
+        state.modelsLayer = { "#models-orch": "orchestrator", "#models-execution": "execution" }[location.hash] || "deliberation";
         renderAll();
       } else if (state.projects.length) {
         await loadProject(state.projects[0].project_id);
@@ -2463,7 +2768,8 @@
           }
         } else if (msg.type === "studio:open-models") {
           state.pageMode = "models";
-          state.modelsLayer = msg.layer === "orchestrator" ? "orchestrator" : "deliberation";
+          state.modelsLayer = Object.hasOwn(MODEL_LAYERS, msg.layer) ? msg.layer : "deliberation";
+          if (msg.project_id) state.modelsProjectId = msg.project_id;
           renderAll();
           emitL1State();
         } else if (msg.type === "studio:request-state") {

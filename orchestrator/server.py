@@ -21,7 +21,7 @@ STATIC_MAP = {
     "/styles.css": "styles.css",
     "/app.js": "app.js",
     "/execution.js": "execution.js",
-    "/execution-settings.js": "execution-settings.js",
+    "/execution-checks.js": "execution-checks.js",
     "/screen/index.html": "screen.html",
     "/screen/screen.js": "screen.js",
     "/screen/styles.css": "styles.css",
@@ -328,13 +328,14 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 return
             body = self._read_json_body()
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings(/test)?", path)
             if m:
                 if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
-                    self._send_error_json(403, "ERR_EXEC_AI_LOCAL", "仅本机同源工作台可以保存执行 AI 配置。")
+                    self._send_error_json(403, "ERR_EXEC_AI_LOCAL", "请在本机同源工作台操作执行 AI 配置。")
                     return
                 try:
-                    self._send_json(200, engine.execution_ai_settings(m[1], body))
+                    result = engine.test_execution_ai_connection(m[1], body) if m[2] else engine.execution_ai_settings(m[1], body)
+                    self._send_json(200, result)
                 except OrchestratorError as exc:
                     if exc.code != "ERR_EXEC_CONFLICT":
                         raise

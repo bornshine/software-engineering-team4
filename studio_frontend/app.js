@@ -23,6 +23,7 @@
     activeLayer: "deliberation",
     l1: null,
     l2: null,
+    l3: null,
     studioStatus: null,
     linksOpen: false,
   };
@@ -299,9 +300,10 @@
     $("btn-links-refresh").addEventListener("click", () => refreshStudioStatus());
 
     $("btn-studio-models").addEventListener("click", () => {
-      const targetModelLayer = state.activeLayer === "orchestrator" ? "orchestrator" : "deliberation";
+      const layer = state.activeLayer;
       switchLayer("deliberation");
-      postToFrame("frame-deliberation", { type: "studio:open-models", layer: targetModelLayer });
+      postToFrame("frame-deliberation", { type: "studio:open-models", layer,
+        project_id: (layer === "execution" ? state.l3?.project_id : null) || state.l2?.project_id });
     });
 
     document.addEventListener("click", (e) => {
@@ -329,6 +331,8 @@
       } else if (msg.type === "studio:l2-state") {
         state.l2 = msg;
         await refreshStudioStatus();
+      } else if (msg.type === "studio:l3-state") {
+        state.l3 = msg;
       } else if (msg.type === "studio:pushed-to-orchestrator") {
         await refreshStudioStatus();
         switchLayer("orchestrator", { projectId: msg.project_id });

@@ -200,11 +200,12 @@ class CliRuntimeAdapter:
         m = self.model.strip()
         return "" if m in GENERIC_MODEL_PLACEHOLDERS else m
 
-    def _build_command(self, exe: str, *, codex_out_file: Optional[Path] = None) -> List[str]:
+    def _build_command(self, exe: str, *, codex_out_file: Optional[Path] = None, structured_only: bool = False) -> List[str]:
         use_model = self._clean_model()
         if self.runtime == "gemini-cli":
             # gemini 0.70+ 要求 -p 后必须带字符串参数，完整 prompt 从 stdin 拼接输入
-            return [exe, *(["-m", use_model] if use_model else []), "-p", "", "-o", "text"]
+            return [exe, *(["-m", use_model] if use_model else []), "-p", "", "-o", "text",
+                    *(["--approval-mode", "default"] if structured_only else [])]
         if self.runtime == "claude-cli":
             return [
                 exe,
@@ -212,10 +213,13 @@ class CliRuntimeAdapter:
                 "--output-format",
                 "text",
                 "--no-session-persistence",
+                *(["--tools", "", "--disallowedTools", "mcp__*"] if structured_only else []),
                 *(["--model", use_model] if use_model else []),
             ]
         if self.runtime == "codex-cli":
             cmd = [exe, "exec", "--ephemeral", "-s", "read-only"]
+            if structured_only:
+                cmd.append("--skip-git-repo-check")
             if codex_out_file is not None:
                 cmd.extend(["-o", str(codex_out_file)])
             if use_model:
@@ -231,6 +235,7 @@ class CliRuntimeAdapter:
         user_payload: Dict[str, Any],
         *,
         timeout_sec: int = 180,
+        cwd: Optional[str] = None,
     ) -> AdapterResponse:
         started = time.perf_counter()
         exe = resolve_cli_executable(self.runtime)
@@ -250,7 +255,7 @@ class CliRuntimeAdapter:
             os.close(fd)
             codex_out = Path(tmp_name)
 
-        cmd = self._build_command(exe, codex_out_file=codex_out)
+        cmd = self._build_command(exe, codex_out_file=codex_out, structured_only=cwd is not None)
         prompt = (
             f"{system_prompt}\n\n"
             "请严格只输出一个合法 JSON 对象，不要输出额外解释文字或 Markdown 围栏。\n"
@@ -266,6 +271,7 @@ class CliRuntimeAdapter:
         try:
             proc = subprocess.Popen(
                 cmd,
+                cwd=cwd,
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,

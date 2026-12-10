@@ -7,6 +7,7 @@ import os
 from base64 import b64decode
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Literal
 from urllib.error import HTTPError
@@ -20,19 +21,31 @@ from .execution_config import Discipline, Identifier, Policy
 from .handoff_loader import compute_file_sha256
 from .schemas import ArtifactFile, ArtifactManifest, OrchestratorError
 from .workers.api_worker import ApiWorker, extract_usage_and_cost
+from .workers.cli_worker import RUNTIME_DEFAULT_ENV_KEYS, resolve_cli_executable
 from .workspace_manager import is_path_allowed
 
 
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 CALL_TIMEOUT = 45
+API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible"}
+CLI_PROVIDERS = {"codex-cli", "claude-cli", "gemini-cli"}
 
 
 class Model(Policy):
-    provider: Literal["openai", "deepseek", "google", "anthropic", "compatible"] = "openai"
+    adapter: Literal["api", "cli", "mock"] = "api"
+    provider: Literal["openai", "deepseek", "google", "anthropic", "compatible", "codex-cli", "claude-cli", "gemini-cli", "mock"] = "openai"
     model: str = Field(default="", max_length=128, pattern=r"^[a-zA-Z0-9._/:-]*$")
     api_base: str = Field(default="", max_length=2048)
     api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+    api_key: str | None = Field(default=None, max_length=4096, repr=False)
+
+    @model_validator(mode="after")
+    def match_provider(self):
+        choices = {"api": API_PROVIDERS, "cli": CLI_PROVIDERS, "mock": {"mock"}}
+        if self.provider not in choices[self.adapter]:
+            raise ValueError("提供商与接入方式不匹配")
+        return self
 
     @field_validator("api_base")
     @classmethod
@@ -48,10 +61,25 @@ class Model(Policy):
         return value.rstrip("/")
 
     def check_ready(self):
-        if not self.model or not os.environ.get(self.api_key_env, "").strip():
+        if self.adapter == "mock":
+            return
+        if self.adapter == "cli":
+            if not resolve_cli_executable(self.provider):
+                raise OrchestratorError("ERR_EXEC_AI_CONFIG", f"本机未找到 {self.provider}。")
+            return
+        if not self.model or not self.access_key():
             raise OrchestratorError("ERR_EXEC_AI_CONFIG", f"请填写模型并在服务端设置 {self.api_key_env}。")
         if self.provider == "compatible" and not self.api_base:
             raise OrchestratorError("ERR_EXEC_AI_CONFIG", "兼容服务需要填写 API Base URL。")
+
+    def access_key(self):
+        return (self.api_key or "").strip() or os.environ.get(self.api_key_env, "").strip()
+
+    def credential_target(self):
+        return self.adapter, self.provider, self.api_base, self.api_key_env
+
+    def public_settings(self):
+        return self.model_dump(mode="json", exclude={"api_key"})
 
 
 class Producer(Model):
@@ -81,20 +109,44 @@ class Roster(Policy):
         return cls(producers=[Producer(id=kind, discipline=kind) for kind in DISCIPLINES],
                    reviewers={kind: Model() for kind in DISCIPLINES}, dispatch=Model(), merge=Model())
 
+    def models(self):
+        return {
+            **{f"producer:{agent.id}": agent for agent in self.producers},
+            **{f"reviewer:{kind}": agent for kind, agent in self.reviewers.items()},
+            "dispatch": self.dispatch, "merge": self.merge,
+        }
+
+    def public_settings(self):
+        return {
+            "mode": self.mode,
+            "producers": [agent.public_settings() for agent in self.producers],
+            "reviewers": {kind: agent.public_settings() for kind, agent in self.reviewers.items()},
+            "dispatch": self.dispatch.public_settings(),
+            "merge": self.merge.public_settings(),
+        }
+
+    def keep_existing_keys(self, previous):
+        previous_models = previous.models()
+        for role, agent in self.models().items():
+            old = previous_models.get(role)
+            if agent.api_key is None and old and old.credential_target() == agent.credential_target():
+                agent.api_key = old.api_key
+
     def ensure_ready(self):
-        if self.mode == "api":
-            for agent in [*self.producers, *self.reviewers.values(), self.dispatch, self.merge]:
-                agent.check_ready()
+        for agent in self.models().values():
+            agent.check_ready()
 
 
-def validated_roster(payload):
+def validate_model_settings(schema, payload):
     try:
-        roster = Roster.model_validate(payload)
+        return schema.model_validate(payload)
     except ValidationError as exc:
         errors = exc.errors(include_url=False, include_context=False, include_input=False)
         raise OrchestratorError("ERR_EXEC_AI_CONFIG", "执行 AI 配置无效。", {"fields": errors}) from exc
-    roster.ensure_ready()
-    return roster
+
+
+def validated_roster(payload):
+    return validate_model_settings(Roster, payload)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -111,7 +163,11 @@ class Calls:
 
     def call(self, spec: Model, instructions: str, context: dict) -> dict:
         spec.check_ready()
-        secret = os.environ.get(spec.api_key_env, "").strip()
+        if spec.adapter == "cli":
+            return self._call_cli(spec, instructions, context)
+        if spec.adapter != "api":
+            raise ValueError("Mock roles use the execution workflow's deterministic results")
+        secret = spec.access_key()
         base = spec.api_base or {"openai": "https://api.openai.com/v1", "deepseek": "https://api.deepseek.com/v1"}.get(spec.provider)
         worker = ApiWorker("execution", provider=spec.provider, model=spec.model, api_base=base)
         request, protocol = worker._build_http_request(secret, instructions, json.dumps(context, ensure_ascii=False))
@@ -134,6 +190,21 @@ class Calls:
         except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError):
             reason = "连接失败、响应超限或返回格式无效"
         raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 调用失败：{reason}。")
+
+    def _call_cli(self, spec, instructions, context):
+        from deliberation.adapters.cli_adapter import CliRuntimeAdapter
+
+        worker = CliRuntimeAdapter("execution", runtime=spec.provider, model=spec.model,
+                                   api_key_env=RUNTIME_DEFAULT_ENV_KEYS[spec.provider][0],
+                                   api_key=spec.access_key())
+        with TemporaryDirectory(prefix="se-exec-cli-") as folder:
+            result = worker.invoke("execution", f"{instructions}\n仅返回结果数据，不执行命令或访问文件。",
+                                   context, timeout_sec=CALL_TIMEOUT, cwd=folder)
+        self.count += result.calls_used
+        self.cost += 0.1 * result.calls_used
+        if not result.ok or not isinstance(result.payload, dict):
+            raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"{spec.provider} 调用失败或未返回 JSON 对象。")
+        return result.payload
 
     def note(self, value):
         if not isinstance(value, str) or not value.strip():

@@ -48,8 +48,6 @@ def main() -> None:
 
     # 1. 初始化第一层讨论引擎
     d_cfg = load_runtime_config(Path(args.deliberation_config), base_dir)
-    if args.demo_seed:
-        _seed_demo_project_if_empty(d_engine)
 
     # 2. 初始化第二层编排引擎
     o_cfg_path = Path(args.orchestrator_config)
@@ -68,6 +66,8 @@ def main() -> None:
 
 def serve(args, base_dir, d_cfg, o_cfg):
     d_engine = DeliberationEngine(d_cfg, base_dir=base_dir, force_mock=args.mock)
+    if args.demo_seed:
+        _seed_demo_project_if_empty(d_engine)
     o_engine = OrchestratorEngine(o_cfg, base_dir=base_dir, force_mock=args.mock)
 
     default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
