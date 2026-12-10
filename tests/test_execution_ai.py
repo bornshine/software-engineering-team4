@@ -9,7 +9,6 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -40,6 +39,20 @@ def serve(server):
         finally:
             server.shutdown()
             thread.join()
+
+
+@contextmanager
+def model_key():
+    name = "SE_EXEC_TEST_API_KEY"
+    previous = os.environ.get(name)
+    os.environ[name] = "local-test-key"
+    try:
+        yield
+    finally:
+        if previous is None:
+            del os.environ[name]
+        else:
+            os.environ[name] = previous
 
 
 def request(base, path, body=None, *, origin=None):
@@ -125,7 +138,7 @@ class ExecutionAITest(unittest.TestCase):
                     self.fail("duplicate writer")
 
     def test_http_roles_hot_swap_and_read_only_shared_execution(self):
-        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"SE_EXEC_TEST_API_KEY": "local-test-key"}):
+        with tempfile.TemporaryDirectory() as directory, model_key():
             root = Path(directory)
             config = {"state_root": str(root / "state"), "workspace_root": str(root / "workspace"), "execution_demo": True}
             mock = OrchestratorEngine(dict(config), base_dir=ROOT, force_mock=True)
