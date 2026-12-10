@@ -20,7 +20,7 @@
   };
 
   const state = {
-    activeLayer: "deliberation", // "deliberation" | "orchestrator"
+    activeLayer: "deliberation",
     l1: null,
     l2: null,
     studioStatus: null,
@@ -72,13 +72,15 @@
   }
 
   function switchLayer(layer, { projectId = null, silentHash = false } = {}) {
-    const target = layer === "orchestrator" ? "orchestrator" : "deliberation";
+    const target = ["orchestrator", "execution"].includes(layer) ? layer : "deliberation";
     state.activeLayer = target;
 
     $("btn-layer-delib").classList.toggle("active", target === "deliberation");
     $("btn-layer-orch").classList.toggle("active", target === "orchestrator");
+    $("btn-layer-exec").classList.toggle("active", target === "execution");
     $("frame-deliberation").classList.toggle("active", target === "deliberation");
     $("frame-orchestrator").classList.toggle("active", target === "orchestrator");
+    $("frame-execution").classList.toggle("active", target === "execution");
 
     if (!silentHash) {
       const nextHash = `#layer=${target}`;
@@ -87,7 +89,16 @@
       }
     }
 
-    if (target === "orchestrator") {
+    if (target === "execution") {
+      const frame = $("frame-execution");
+      const pid = projectId || state.l2?.project_id;
+      if (!frame.hasAttribute("src")) {
+        frame.src = `/execution/${pid ? `?project=${encodeURIComponent(pid)}` : ""}`;
+      } else {
+        if (pid) postToFrame("frame-execution", { type: "studio:select-project", project_id: pid });
+        postToFrame("frame-execution", { type: "studio:shown" });
+      }
+    } else if (target === "orchestrator") {
       if (projectId) {
         postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: projectId });
       }
@@ -268,6 +279,7 @@
   function bindEvents() {
     $("btn-layer-delib").addEventListener("click", () => switchLayer("deliberation"));
     $("btn-layer-orch").addEventListener("click", () => switchLayer("orchestrator"));
+    $("btn-layer-exec").addEventListener("click", () => switchLayer("execution"));
 
     $("btn-bridge-push").addEventListener("click", async () => {
       const btn = $("btn-bridge-push");
@@ -344,7 +356,7 @@
 
   function boot() {
     bindEvents();
-    const initLayer = window.location.hash.includes("orchestrator") ? "orchestrator" : "deliberation";
+    const initLayer = new URLSearchParams(window.location.hash.slice(1)).get("layer") || "deliberation";
     switchLayer(initLayer, { silentHash: true });
     refreshStudioStatus();
     setInterval(refreshStudioStatus, 10000);

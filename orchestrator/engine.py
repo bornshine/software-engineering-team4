@@ -21,6 +21,7 @@ from .dag_builder import build_task_graph
 from .delta_reconciler import reconcile_delta_upgrade
 from .estimator import add_rework_delay, apply_estimates, clamp_agent_estimate
 from .execution import ExecutionService
+from .execution_ai import Calls, ProjectWorkers
 from .execution_config import load_templates
 from .execution_evidence import run_e8_checks
 from .execution_integration import IntegrationError
@@ -114,7 +115,8 @@ class OrchestratorEngine:
         self.execution = ExecutionService(state_root, self.workspace_mgr, templates=load_templates(template_paths, self.base_dir),
                                           freeze_hours=self.config.get("execution_freeze_hours", default_freeze),
                                           capacity=self.config.get("execution_capacity"), remote=remote,
-                                          e8_check_config=self._e8_check_config if require_real_e8 else None)
+                                          e8_check_config=self._e8_check_config if require_real_e8 else None,
+                                          force_mock=self.config.get("test_mode", {}).get("all_workers_mock", False))
         self.worker_overrides: Dict[str, WorkerAdapter] = worker_overrides or {}
         self.worker_registry = WorkerRegistry(
             self.config,
@@ -123,6 +125,8 @@ class OrchestratorEngine:
         )
 
         self._lock = threading.RLock()
+        self._execution_workers = ProjectWorkers()
+        self._execution_ai_inflight = {}
         self._bundles: Dict[str, HandoffBundle] = {}
         self._sse_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._auto_threads: Dict[str, threading.Event] = {}
@@ -275,7 +279,36 @@ class OrchestratorEngine:
             self._sync_execution(session)
             return self.execution.snapshot(session, self._get_bundle(session))
 
-    def apply_execution_command(self, project_id: str, action: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    def execution_ai_settings(self, project_id: str, body=None):
+        with self._lock:
+            return self.execution.ai_settings(self._load_session(project_id), body)
+
+    def list_execution_screen_projects(self):
+        with self._lock:
+            return self.store.list_project_ids()
+
+    def get_execution_screen(self, project_id):
+        with self._lock:
+            session = self._load_session(project_id)
+            snapshot = self.execution.snapshot(session, self._get_bundle(session))
+        groups = snapshot["groups"]
+        return {
+            "project_id": project_id, "spec_version": snapshot["spec_version"],
+            "worker_mode": snapshot["worker_mode"], "last_event_seq": snapshot["last_event_seq"],
+            "plan_revision": snapshot["plan"]["revision_seq"],
+            "groups": [{"group_id": entry["group_id"], "status": entry["status"], "depends_on": entry["depends_on"],
+                        "total": entry["expected_items"],
+                        "progress": groups.get(entry["group_id"], {}).get("progress", [])}
+                       for entry in snapshot["plan"]["groups"]],
+        }
+
+    def get_execution_check_index(self, project_id):
+        with self._lock:
+            session = self._load_session(project_id)
+            config = self._e8_check_config(session, self._get_bundle(session))
+            return {"production": bool(self.execution.e8_check_config), "config": config}
+
+    def apply_execution_command(self, project_id: str, action: str, body: Dict[str, Any], *, allow_live=True) -> Dict[str, Any]:
         with self._lock:
             session = self._load_session(project_id)
             self._sync_execution(session)
@@ -283,12 +316,45 @@ class OrchestratorEngine:
             if action == "sync":
                 return self.execution.sync_remote(session, bundle)
             result = self.execution.command(session, bundle, action, body,
-                                            prepare_e8=action == "receive" and self.execution.e8_check_config is not None)
+                                            prepare_e8=action == "receive" and self.execution.e8_check_config is not None,
+                                            prepare_ai=action in {"dispatch", "submit", "candidate"})
             if action == "activate":
                 self._sync_execution(session)
                 return {**self.execution.snapshot(session, bundle), "replayed": result["replayed"]}
-            if "prepared_e8" not in result:
+            prepared = result.get("prepared_ai")
+            if prepared:
+                if not allow_live:
+                    raise OrchestratorError("ERR_EXEC_AI_LOCAL", "真实执行 AI 操作仅供本机同源工作台使用。")
+                budget = session.budget.model_copy(update={name: prepared["budget"][name] for name in type(session.budget).model_fields})
+                group = prepared.get("group", {})
+                key = (project_id, action, group.get("group_id"), prepared.get("item", {}).get("task_id"))
+                if key in self._execution_ai_inflight:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", "此执行操作正在调用模型，请稍后刷新。")
+                needed = 2 if action == "submit" else 1
+                pending = sum(count for entry, count in self._execution_ai_inflight.items() if entry[0] == project_id)
+                allowed, reason = self.guard.can_dispatch(budget, pending_calls=pending + needed)
+                if not allowed or (budget.per_attempt_call_cap and needed > budget.per_attempt_call_cap):
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", reason or "单次尝试的调用预算不足。")
+                self._execution_ai_inflight[key] = needed
+            elif "prepared_e8" not in result:
                 return result
+
+        if prepared:
+            calls = Calls(self.guard)
+            try:
+                checked = self._run_execution_ai(session, bundle, action, prepared, calls)
+                with self._lock:
+                    current = self._load_session(project_id)
+                    self._sync_execution(current)
+                    return self.execution.command(current, self._get_bundle(current), action, body, checked_ai=checked)
+            finally:
+                with self._lock:
+                    self._execution_ai_inflight.pop(key, None)
+                    if calls.count:
+                        current = self.store.load_session(project_id)
+                        if current:
+                            self.guard.record_usage(current.budget, calls=calls.count, cost=calls.cost)
+                            self.store.save_session(current)
 
         # This call owns an isolated checkout, with neither the engine lock nor
         # the execution transaction held while project commands run.
@@ -303,6 +369,60 @@ class OrchestratorEngine:
             current = self._load_session(project_id)
             self._sync_execution(current)
             return self.execution.command(current, self._get_bundle(current), action, body, checked_e8=checked)
+
+    def _run_execution_ai(self, session, bundle, action, prepared, calls):
+        roster = prepared["roster"]
+        project = session.project_id
+        if action == "submit":
+            item = prepared["item"]
+            kind = item["discipline"]
+            preferred = prepared["group"].get("dispatch_ai", {}).get("assignments", {}).get(item["task_id"])
+            agent, slot = self._execution_workers.reserve(project, roster, kind, preferred)
+            try:
+                artifact = self.execution._produce(
+                    session, bundle, prepared["group"], item, prepared["budget"], agent=agent,
+                    reviewer=roster.reviewers[kind], calls=calls,
+                    review_lock=self._execution_workers.role(project, f"review:{kind}"),
+                )
+            finally:
+                slot.release()
+            return {"artifact": artifact, "input_sha256": prepared["input_sha256"]}
+
+        if action == "dispatch":
+            with self._execution_workers.role(project, "dispatch"):
+                result = calls.call(roster.dispatch, '从符合规则的候选执行组中选一个，将该组每项任务分配给同工种执行 AI。'
+                                    '返回 {"group_id":"...","reason":"...","assignments":{"任务 ID":"执行 AI ID"}}。',
+                                    {"project_id": project, "spec_version": session.spec_version, "groups": prepared["groups"],
+                                     "producers": [{"id": agent.id, "discipline": agent.discipline} for agent in roster.producers]})
+            group_id = result.get("group_id")
+            chosen = next((group for group in prepared["groups"] if group_id == group["group_id"]), None)
+            if not chosen:
+                raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "分派 AI 选择了未授权的执行组。")
+            assignments = result.get("assignments")
+            disciplines = {agent.id: agent.discipline for agent in roster.producers}
+            if (not isinstance(assignments, dict) or assignments.keys() != {task["task_id"] for task in chosen["tasks"]}
+                    or any(not isinstance(assignments[task["task_id"]], str)
+                           or disciplines.get(assignments[task["task_id"]]) != task["discipline"] for task in chosen["tasks"])):
+                raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "分派 AI 必须为每项任务选择同工种执行 AI。")
+            return {"group_id": group_id, "plan_pin": prepared["plan_pin"],
+                    "decision": {"model": roster.dispatch.model, "reason": calls.note(result.get("reason")), "assignments": assignments}}
+
+        group = prepared["group"]
+        inputs = {tid: {"depends_on": item["depends_on"], "files": prepared["package"]["items"][tid]["files"]}
+                  for tid, item in group["items"].items()}
+        with self._execution_workers.role(project, "merge"):
+            result = calls.call(roster.merge, '为全部已批子项生成符合依赖的集成顺序和对接说明。'
+                                '返回 {"order":["子项 ID"],"summary":"对接说明"}。禁止添加子项或修改产物。',
+                                {"group_id": group["group_id"], "items": inputs, "bindings": prepared["package"]["bindings"]})
+        order = result.get("order")
+        if (not isinstance(order, list) or len(order) != len(inputs)
+                or any(not isinstance(tid, str) or tid not in inputs for tid in order) or len(set(order)) != len(order)):
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "合流 AI 必须列出全部已批子项，每项一次。")
+        positions = {tid: index for index, tid in enumerate(order)}
+        if any(positions[dep] >= positions[tid] for tid in order for dep in inputs[tid]["depends_on"]):
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "合流 AI 的执行顺序违反依赖。")
+        return {"package_sha256": prepared["package_sha256"],
+                "merge_ai": {"model": roster.merge.model, "order": order, "summary": calls.note(result.get("summary"))}}
 
     def _e8_check_config(self, session, bundle):
         return build_project_check_config(session, bundle if bundle is not None else self._get_bundle(session),
@@ -2570,8 +2690,9 @@ class OrchestratorEngine:
         """供测试及可视化界面注入演示故障（如 write_violation / req_defect_valid / fail_once 等）。"""
         with self._lock:
             session = self.get_session(project_id)
-            if self.execution.remote_role(session) == "execution":
-                raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能注入编排演示故障。")
+            if (self.execution.remote or not self.worker_registry.get_settings_snapshot()["force_mock"]
+                    or self.execution.ai_settings(session)["effective_mode"] == "api"):
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "故障注入仅在隔离的 Mock 演示中可用。")
             if task_id not in session.tasks:
                 raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务 {task_id}")
             if faults:

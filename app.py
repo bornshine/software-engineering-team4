@@ -6,6 +6,7 @@ import yaml
 
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.server import OrchestratorHTTPServer
+from orchestrator.state_owner import own_state_root
 
 
 def main() -> None:
@@ -31,6 +32,11 @@ def main() -> None:
 
     if "execution_remote" in cfg and args.host not in {"127.0.0.1", "localhost"}:
         parser.error("execution_remote 试点仅允许绑定本机回环地址")
+    with own_state_root(base_dir / cfg.get("state_root", ".orchestrator/")):
+        serve(args, base_dir, cfg)
+
+
+def serve(args, base_dir, cfg):
     engine = OrchestratorEngine(cfg, base_dir=base_dir, force_mock=args.mock)
 
     # 若尚未加载任何项目，则默认预加载 fixtures/handoff/xiyou-nverguo/v1.0.0 至 G1 待确认状态

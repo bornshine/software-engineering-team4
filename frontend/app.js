@@ -53,8 +53,10 @@ function showToast(msg, kind = "ok") {
   setTimeout(() => el.remove(), 4500);
 }
 
-const API_BASE = window.location.pathname.startsWith("/orchestrator") ? "/orchestrator" : "";
-const IN_STUDIO = window.parent !== window && window.location.pathname.startsWith("/orchestrator");
+const EXECUTION_ENTRY = window.location.pathname.startsWith("/execution/");
+const API_BASE = EXECUTION_ENTRY ? "/execution" : window.location.pathname.startsWith("/orchestrator/") ? "/orchestrator" : "";
+const IN_STUDIO = window.parent !== window && Boolean(API_BASE);
+const EXECUTION_SUMMARY = IN_STUDIO && !EXECUTION_ENTRY;
 
 function withApiBase(url) {
   if (API_BASE && url.startsWith("/api/")) return `${API_BASE}${url}`;
@@ -71,7 +73,7 @@ function notifyStudio(type, payload = {}) {
 }
 
 function emitL2State() {
-  if (!IN_STUDIO) return;
+  if (!IN_STUDIO || EXECUTION_ENTRY) return;
   const s = sessionData;
   const tasks = Object.values(s?.tasks || {});
   const waitingTasks = tasks.filter((t) => t.state === "WAITING_DECISION").length;
@@ -91,7 +93,8 @@ async function apiGet(url) {
   const resp = await fetch(withApiBase(url));
   const data = await resp.json();
   if (!resp.ok) {
-    throw new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}`);
+    const fields = data.details?.fields?.map(({ loc, msg }) => `${loc.join(".")} ${msg}`).join(" · ");
+    throw new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`);
   }
   return data;
 }
@@ -104,7 +107,8 @@ async function apiPost(url, payload = {}) {
   });
   const data = await resp.json();
   if (!resp.ok) {
-    throw new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}`);
+    const fields = data.details?.fields?.map(({ loc, msg }) => `${loc.join(".")} ${msg}`).join(" · ");
+    throw new Error(`[${data.error_code || resp.status}] ${data.message || "请求失败"}${fields ? ` ${fields}` : ""}`);
   }
   return data;
 }
@@ -125,6 +129,16 @@ async function studioPost(url, payload = {}) {
 async function bootstrap() {
   bindStaticEvents();
   await refreshProjectsList();
+  if (EXECUTION_ENTRY) {
+    document.title = "执行层工作台";
+    document.querySelector(".brand-title").textContent = "执行层工作台";
+    const target = new URLSearchParams(window.location.search).get("project");
+    if (projectsMeta.some(({ project_id }) => project_id === target)) {
+      currentProjectId = target;
+      document.getElementById("project-select").value = target;
+    }
+  }
+  document.getElementById("execution-tools").hidden = EXECUTION_SUMMARY;
   if (projectsMeta.length > 0 && !currentProjectId) {
     currentProjectId = projectsMeta[0].project_id;
   }
@@ -132,6 +146,7 @@ async function bootstrap() {
     await refreshSession();
     connectSSE(currentProjectId);
   }
+  if (EXECUTION_ENTRY) document.querySelector('[data-tab="execution"]').click();
 }
 
 async function refreshProjectsList() {
@@ -180,6 +195,7 @@ async function refreshSession() {
   }
   renderAll();
   executionBoard.sync(currentProjectId, sessionData.spec_version);
+  executionSettings.sync(currentProjectId);
 }
 
 function connectSSE(projectId) {

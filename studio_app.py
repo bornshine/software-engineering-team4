@@ -8,6 +8,7 @@ from deliberation.engine import DeliberationEngine
 from deliberation.runtime_config import load_runtime_config
 from deliberation.schemas import Step0FormInput
 from orchestrator.engine import OrchestratorEngine
+from orchestrator.state_owner import own_state_root
 from studio.server import StudioHTTPServer
 
 
@@ -47,7 +48,6 @@ def main() -> None:
 
     # 1. 初始化第一层讨论引擎
     d_cfg = load_runtime_config(Path(args.deliberation_config), base_dir)
-    d_engine = DeliberationEngine(d_cfg, base_dir=base_dir, force_mock=args.mock)
     if args.demo_seed:
         _seed_demo_project_if_empty(d_engine)
 
@@ -62,7 +62,12 @@ def main() -> None:
         o_cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
     if "execution_remote" in o_cfg and args.host not in {"127.0.0.1", "localhost"}:
         parser.error("execution_remote 试点仅允许绑定本机回环地址")
+    with own_state_root(base_dir / o_cfg.get("state_root", ".orchestrator/")):
+        serve(args, base_dir, d_cfg, o_cfg)
 
+
+def serve(args, base_dir, d_cfg, o_cfg):
+    d_engine = DeliberationEngine(d_cfg, base_dir=base_dir, force_mock=args.mock)
     o_engine = OrchestratorEngine(o_cfg, base_dir=base_dir, force_mock=args.mock)
 
     default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -96,6 +101,8 @@ def main() -> None:
     print(f"Unified Studio running at http://{args.host}:{bound_port} [{mode_tag}]", flush=True)
     print(f"  - Layer 1 (Deliberation): http://{args.host}:{bound_port}/deliberation/", flush=True)
     print(f"  - Layer 2 (Orchestrator): http://{args.host}:{bound_port}/orchestrator/", flush=True)
+    print(f"  - Layer 3 (Execution): http://{args.host}:{bound_port}/execution/", flush=True)
+    print(f"  - Execution screen: http://{args.host}:{bound_port}/screen/", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
