@@ -7,17 +7,20 @@ import unittest
 from base64 import b64encode
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+from unittest.mock import Mock
 from uuid import uuid4
 
 from deliberation.engine import DeliberationEngine
 from deliberation.runtime_config import load_runtime_config
 from execution_app import ExecutionProxy
+from orchestrator.budget_guard import BudgetGuard
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.execution_ai import Roster, materialize, validated_roster
+from orchestrator.execution_ai import Calls, Model, Roster, materialize, validated_roster
 from orchestrator.schemas import OrchestratorError
 from orchestrator.state_owner import own_state_root
 from orchestrator.workers import MockWorker
@@ -111,6 +114,80 @@ class ModelEndpoint(BaseHTTPRequestHandler):
 
 
 class ExecutionAITest(unittest.TestCase):
+    def test_aliyun_flash_disables_thinking_only_for_its_gateway(self):
+        response = {"choices": [{"finish_reason": "stop", "message": {"content": '{"ping":"ok"}'}}]}
+        with model_key():
+            for url, expected in [
+                ("https://workspace.cn-beijing.maas.aliyuncs.com/compatible-mode/v1", False),
+                ("https://gateway.example/v1", None),
+            ]:
+                with self.subTest(url=url):
+                    opener = Mock()
+                    opener.open.return_value = BytesIO(json.dumps(response).encode())
+                    client = Calls(BudgetGuard({}), opener=opener)
+                    spec = Model(provider="compatible", model="qwen3.8-flash", api_base=url,
+                                 api_key_env="SE_EXEC_TEST_API_KEY")
+                    self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
+                    payload = json.loads(opener.open.call_args.args[0].data)
+                    self.assertEqual(payload.get("enable_thinking"), expected)
+                    self.assertEqual(payload["response_format"], {"type": "json_object"})
+                    self.assertNotIn("max_tokens", payload)
+                    self.assertEqual(client.count, 1)
+
+    def test_live_calls_distinguish_timeout_truncation_and_invalid_json(self):
+        cases = [
+            (TimeoutError("local-test-key"), "ERR_EXEC_AI_PROVIDER", "timeout"),
+            (b"<html>local-test-key</html>", "ERR_EXEC_AI_RESPONSE", "invalid_gateway_json"),
+            (b'{"choices":[{"finish_reason":"length","message":{"content":"{"}}]}',
+             "ERR_EXEC_AI_RESPONSE", "output_truncated"),
+            (b'{"choices":[{"finish_reason":"stop","message":{"content":"{"}}]}',
+             "ERR_EXEC_AI_RESPONSE", "invalid_model_json"),
+        ]
+        with model_key():
+            spec = Model(provider="compatible", model="test-model", api_base="https://gateway.example/v1",
+                         api_key_env="SE_EXEC_TEST_API_KEY")
+            for response, code, reason in cases:
+                with self.subTest(reason=reason):
+                    opener = Mock()
+                    if isinstance(response, Exception):
+                        opener.open.side_effect = response
+                    else:
+                        opener.open.return_value = BytesIO(response)
+                    client = Calls(BudgetGuard({}), opener=opener)
+                    with self.assertRaises(OrchestratorError) as raised:
+                        client.call(spec, "Return JSON.", {})
+                    self.assertEqual(raised.exception.code, code)
+                    self.assertEqual(raised.exception.details["reason"], reason)
+                    self.assertNotIn("local-test-key", json.dumps(raised.exception.to_dict()))
+                    self.assertEqual(client.count, 1)
+
+    def test_malformed_narrative_yaml_is_preserved_and_skips_paid_review(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            engine = OrchestratorEngine({"state_root": str(root / "state"),
+                                         "workspace_root": str(root / "workspace")}, base_dir=ROOT)
+            engine.load_project(FIXTURE)
+            session = engine.get_session(PROJECT)
+            task = session.tasks["NAR-001"]
+            item = {"task_id": task.task_id, "source_task_id": task.task_id, "versions": [],
+                    "feedback": "", "write_scope": task.writable_paths, "depends_on": []}
+            input_path = "game/data/narrative/nar-001/index.yaml"
+            calls = Mock()
+            calls.call.return_value = {"files": [{"path": input_path, "content": "items: [\n"}]}
+            roster = Roster.defaults()
+            producer = next(agent for agent in roster.producers if agent.discipline == "narrative")
+            artifact = engine.execution._produce(
+                session, engine._get_bundle(session), {"items": {}}, item, {"per_attempt_call_cap": 2},
+                agent=producer, reviewer=roster.reviewers["narrative"], calls=calls,
+            )
+            self.assertEqual(calls.call.call_count, 1)
+            self.assertEqual([file["path"] for file in artifact["files"]], [input_path])
+            checks = {check["check_id"]: check for check in artifact["checks"]}
+            self.assertNotIn("AI.REVIEW.v1", checks)
+            l1 = checks["NAR.L1.v1"]
+            self.assertEqual(l1["result"], "FAIL")
+            self.assertTrue(any("YAML 语法无效" in note for note in l1["evidence"]["failed_checks"]))
+
     def test_roster_limits_and_artifact_write_scope(self):
         roster = Roster.defaults().model_dump()
         roster["producers"].extend({**roster["producers"][0], "id": f"extra-{i}"} for i in range(6))

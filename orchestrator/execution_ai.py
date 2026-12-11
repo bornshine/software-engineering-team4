@@ -6,11 +6,12 @@ import json
 import os
 from base64 import b64decode
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import Lock
 from typing import Literal
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
@@ -171,25 +172,53 @@ class Calls:
         base = spec.api_base or {"openai": "https://api.openai.com/v1", "deepseek": "https://api.deepseek.com/v1"}.get(spec.provider)
         worker = ApiWorker("execution", provider=spec.provider, model=spec.model, api_base=base)
         request, protocol = worker._build_http_request(secret, instructions, json.dumps(context, ensure_ascii=False))
+        target = urlsplit(request.full_url)
+        if (protocol == "openai_compat" and spec.model == "qwen3.8-flash"
+                and (target.hostname or "").endswith(".maas.aliyuncs.com")
+                and target.path == "/compatible-mode/v1/chat/completions"):
+            payload = json.loads(request.data)
+            payload["enable_thinking"] = False
+            request.data = json.dumps(payload).encode("utf-8")
         self.count += 1
         try:
             with self.opener.open(request, timeout=CALL_TIMEOUT) as response:
                 raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
-            if len(raw_bytes) > MAX_RESPONSE_BYTES:
-                raise ValueError("response limit")
+        except HTTPError as exc:
+            exc.close()
+            raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 的网关返回 HTTP {exc.code}。",
+                                    {"reason": "http_error", "upstream_status": exc.code}) from None
+        except (OSError, HTTPException) as exc:
+            cause = exc.reason if isinstance(exc, URLError) else exc
+            if isinstance(cause, TimeoutError):
+                raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 在 {CALL_TIMEOUT} 秒内未响应。",
+                                        {"reason": "timeout", "timeout_seconds": CALL_TIMEOUT}) from None
+            raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"无法连接模型 {spec.model} 的网关。",
+                                    {"reason": "connection_error"}) from None
+        if len(raw_bytes) > MAX_RESPONSE_BYTES:
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", f"模型 {spec.model} 的响应超过读取上限。",
+                                    {"reason": "body_too_large", "max_bytes": MAX_RESPONSE_BYTES})
+        try:
             raw = json.loads(raw_bytes)
+            if not isinstance(raw, dict):
+                raise ValueError("expected object")
             _, _, cost = extract_usage_and_cost(raw, protocol, spec.model)
-            self.cost += cost
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", f"模型 {spec.model} 的网关响应 JSON 结构无效。",
+                                    {"reason": "invalid_gateway_json"}) from None
+        self.cost += cost
+        choices = raw.get("choices")
+        if (protocol == "openai_compat" and isinstance(choices, list) and choices
+                and isinstance(choices[0], dict) and choices[0].get("finish_reason") == "length"):
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", f"模型 {spec.model} 的输出达到长度上限，结果不完整。",
+                                    {"reason": "output_truncated"})
+        try:
             result = json.loads(worker._extract_content(raw, protocol))
             if not isinstance(result, dict):
                 raise ValueError("expected object")
             return result
-        except HTTPError as exc:
-            exc.close()
-            reason = f"HTTP {exc.code}"
-        except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError):
-            reason = "连接失败、响应超限或返回格式无效"
-        raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 调用失败：{reason}。")
+        except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", f"模型 {spec.model} 没有返回可解析的 JSON 对象。",
+                                    {"reason": "invalid_model_json"}) from None
 
     def _call_cli(self, spec, instructions, context):
         from deliberation.adapters.cli_adapter import CliRuntimeAdapter
