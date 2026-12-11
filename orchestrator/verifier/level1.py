@@ -44,6 +44,20 @@ def _check_required_index_fields(items: Any, required_fields: List[str], kind_la
     return errs
 
 
+def _read_index_items(path: Path, kind: str, required_fields: List[str]) -> tuple[list, list[str]]:
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        location = f"（第 {mark.line + 1} 行，第 {mark.column + 1} 列）" if mark is not None else ""
+        return [], [f"{kind} index.yaml 的 YAML 语法无效{location}。"]
+    except (OSError, UnicodeError):
+        return [], [f"{kind} index.yaml 无法读取为 UTF-8 文本。"]
+    items = data.get("items") if isinstance(data, dict) else None
+    errors = _check_required_index_fields(items, required_fields, kind)
+    return items if isinstance(items, list) else [], errors
+
+
 def _detect_svg_dimensions(svg_txt: str) -> Optional[Tuple[int, int]]:
     mw = SVG_WIDTH_RE.search(svg_txt)
     mh = SVG_HEIGHT_RE.search(svg_txt)
@@ -292,14 +306,12 @@ def run_level1_checks(
             failed.append(msg)
             schema_errs.append(msg)
         else:
-            data = yaml.safe_load(idx_path.read_text(encoding="utf-8")) or {}
-            items = data.get("items", []) if isinstance(data, dict) else []
             req_fields = (
                 session.asset_schemas.schemas["narrative_line"]["required"]
                 if session.asset_schemas
                 else ["line_id", "req_id", "speaker", "text", "when"]
             )
-            schema_errs = _check_required_index_fields(items, req_fields, "NAR")
+            items, schema_errs = _read_index_items(idx_path, "NAR", req_fields)
             failed.extend(schema_errs)
 
             covered_states: Set[str] = set()
@@ -402,14 +414,12 @@ def run_level1_checks(
             failed.append(msg)
             schema_errs.append(msg)
         else:
-            data = yaml.safe_load(idx_path.read_text(encoding="utf-8")) or {}
-            items = data.get("items", []) if isinstance(data, dict) else []
             req_fields = (
                 session.asset_schemas.schemas["art_asset"]["required"]
                 if session.asset_schemas
                 else ["asset_id", "req_id", "file", "kind", "size_px"]
             )
-            schema_errs = _check_required_index_fields(items, req_fields, "ART")
+            items, schema_errs = _read_index_items(idx_path, "ART", req_fields)
             failed.extend(schema_errs)
             palette = {
                 str(v).upper()
@@ -524,14 +534,12 @@ def run_level1_checks(
             failed.append(msg)
             schema_errs.append(msg)
         else:
-            data = yaml.safe_load(idx_path.read_text(encoding="utf-8")) or {}
-            items = data.get("items", []) if isinstance(data, dict) else []
             req_fields = (
                 session.asset_schemas.schemas["audio_asset"]["required"]
                 if session.asset_schemas
                 else ["asset_id", "req_id", "file", "kind", "duration_sec"]
             )
-            schema_errs = _check_required_index_fields(items, req_fields, "AUD")
+            items, schema_errs = _read_index_items(idx_path, "AUD", req_fields)
             failed.extend(schema_errs)
             covered_events: Set[str] = set()
             for entry in items:

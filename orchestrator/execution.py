@@ -1502,6 +1502,7 @@ class ExecutionService:
                     result = calls.call(agent,
                         '按游戏需求、技术契约和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                         '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
+                        '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML。'
                         '不要写场景验收文件或以模拟证明替代实际产物。', ctx)
                     manifest = materialize(result, ctx, root)
                 else:
@@ -1530,7 +1531,7 @@ class ExecutionService:
                            "detail": "已生成指向当前已批内容的运行时索引", "evidence": payload})
         checks.append({"check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
-        if reviewer:
+        if reviewer and all(check["result"] == "PASS" for check in checks):
             review_input = {"task": ctx, "artifact_sha256": stable_json_sha256(declared),
                             "files": [{"path": f["path"], "sha256": f["sha256"],
                                        "text_excerpt": f.get("text", "")[:4000], "binary_bytes": f.get("bytes")}
