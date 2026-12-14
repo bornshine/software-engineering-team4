@@ -229,6 +229,9 @@ def run_step4_audit(
             "你是异构写后体验与保真审计员（零挑刺下限，没真问题直接放行）。检查：紧松心流曲线、"
             "ANCHOR 防平庸 / FLOW 防炫技、纯 What 抽象层（无代码架构渗透）、四表 understanding_echo 语义对齐与 Canon 防吃书。"
             "超体量惊艳好点子严禁回灌正文，放入 golden_sparks。"
+            '严格只输出一个合法 JSON 对象：{"issues": [{"code": str, "severity": "BLOCKING"|"WARNING", '
+            '"target_tree_path": str, "message": str, "suggested_fix": str}], "auditor_notes": str, '
+            '"golden_sparks": [{"source_tag": str, "text": str, "scope_cost": str}]}。无问题时 issues 为 []。'
         ),
         {
             "project_id": boundary.project_id,

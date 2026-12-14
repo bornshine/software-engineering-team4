@@ -21,6 +21,51 @@ from .schemas import (
 
 ALL_DISCIPLINES: List[DisciplineName] = ["system", "narrative", "art", "audio"]
 
+_DELIVERABLE_KEYS = {
+    "req_id",
+    "discipline",
+    "tree_path",
+    "title",
+    "linked_gdd_ref",
+    "priority",
+    "size_hint",
+    "inputs",
+    "business_rules",
+    "edge_cases",
+    "exposed_state_ids",
+    "emitted_event_ids",
+    "linked_state_ids",
+    "trigger_event_ids",
+    "canon_refs",
+    "reuse_group",
+    "deliverable_spec",
+    "acceptance_criteria",
+}
+
+
+def _sanitize_deliverable_dict(
+    raw: Dict[str, Any],
+    *,
+    default_disc: str,
+    default_req_id: str,
+    default_tree_path: str,
+    default_gdd_ref: str,
+) -> Dict[str, Any]:
+    """清理真实 LLM 返回工种需求中的多余字段，确保匹配 DeliverableDraft(extra='forbid')。"""
+    src = raw if isinstance(raw, dict) else {}
+    out = {k: v for k, v in src.items() if k in _DELIVERABLE_KEYS}
+    out.setdefault("req_id", default_req_id)
+    if out.get("discipline") not in ("system", "narrative", "art", "audio"):
+        out["discipline"] = default_disc if default_disc in ("system", "narrative", "art", "audio") else "system"
+    out.setdefault("tree_path", default_tree_path)
+    out.setdefault("title", f"{out['req_id']} 交付需求")
+    out.setdefault("linked_gdd_ref", default_gdd_ref)
+    if out.get("priority") not in ("P0", "P1", "P2"):
+        out["priority"] = "P0"
+    if out.get("size_hint") not in ("S", "M", "L"):
+        out["size_hint"] = "M"
+    return out
+
 
 def run_step3_tree_fill(
     boundary: Step0Boundary,
@@ -45,6 +90,17 @@ def run_step3_tree_fill(
             (
                 "你是程序系统纯需求专家。严格遵循“只写 What 不写 How”，严禁出现任何引擎名/脚本后缀/类名。"
                 "一次性产出本系统的 5 槽位、系统需求卡与跨场景通用表现需求（不得重复拆分具体场景资产）。"
+                '严格只输出一个合法 JSON 对象：{"anchor_heading": str, "entry_trigger": str, "core_rules": str, '
+                '"win_exit": str, "fail_exit": str, "experience_intent": str, "acceptance_oracle": str, "anchor_polish_note": str, '
+                '"system_deliverable": {"req_id": str, "discipline": "system", "tree_path": str, "title": str, '
+                '"linked_gdd_ref": str, "priority": "P0"|"P1"|"P2", "size_hint": "S"|"M"|"L", '
+                '"inputs": [str], "business_rules": [str], "edge_cases": [str], '
+                '"exposed_state_ids": [{"id": str, "value_type": str, "meaning": str}], '
+                '"emitted_event_ids": [{"id": str, "meaning": str}], "acceptance_criteria": [str]}, '
+                '"common_deliverables": [{"req_id": str, "discipline": "art"|"audio", "tree_path": str, "title": str, '
+                '"linked_gdd_ref": str, "priority": "P0"|"P1"|"P2", "size_hint": "S"|"M"|"L", '
+                '"linked_state_ids": [str], "trigger_event_ids": [str], "reuse_group": str|null, '
+                '"deliverable_spec": str, "acceptance_criteria": [str]}]}。'
             ),
             {
                 "project_id": boundary.project_id,
@@ -53,10 +109,29 @@ def run_step3_tree_fill(
                 "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
                 "system_node": sys_node.model_dump(mode="json"),
             },
+            timeout_sec=180,
         )
         if not resp.ok:
             raise DeliberationError("ERR_STEP3_SYS_FILL_FAILED", resp.error_message)
         d = resp.payload
+        sys_deliv_raw = _sanitize_deliverable_dict(
+            d.get("system_deliverable") or {},
+            default_disc="system",
+            default_req_id=sys_node.sys_id,
+            default_tree_path=sys_node.tree_path,
+            default_gdd_ref=sys_node.gdd_id,
+        )
+        common_raws = [
+            _sanitize_deliverable_dict(
+                x,
+                default_disc=str(x.get("discipline", "art")) if isinstance(x, dict) else "art",
+                default_req_id=f"ART-{sys_node.sys_id.split('-')[-1]}",
+                default_tree_path=sys_node.tree_path,
+                default_gdd_ref=sys_node.gdd_id,
+            )
+            for x in d.get("common_deliverables", [])
+            if isinstance(x, dict)
+        ]
         return SystemNodeFill(
             sys_id=sys_node.sys_id,
             tree_path=sys_node.tree_path,
@@ -69,8 +144,8 @@ def run_step3_tree_fill(
             experience_intent=str(d.get("experience_intent", "")),
             acceptance_oracle=str(d.get("acceptance_oracle", "")),
             anchor_polish_note=str(d.get("anchor_polish_note", "")),
-            system_deliverable=DeliverableDraft.model_validate(d["system_deliverable"]),
-            common_deliverables=[DeliverableDraft.model_validate(x) for x in d.get("common_deliverables", [])],
+            system_deliverable=DeliverableDraft.model_validate(sys_deliv_raw),
+            common_deliverables=[DeliverableDraft.model_validate(x) for x in common_raws],
         )
 
     with ThreadPoolExecutor(max_workers=max(1, len(skeleton.systems))) as ex:
@@ -81,15 +156,18 @@ def run_step3_tree_fill(
     # 3A 收口：跨系统并发交互优先级矩阵
     im_resp = registry.get("specialist:system").invoke(
         "step3_interaction_matrix",
-        "汇总全部系统状态与事件，产出 system_interaction_matrix 锁死跨系统同帧并发仲裁规则。",
+        '汇总全部系统状态与事件，产出 system_interaction_matrix 锁死跨系统同帧并发仲裁规则。严格只输出一个合法 JSON 对象：{"rules": [{"pair": ["SYS-001", "SYS-002"], "concurrent_trigger": str, "resolution_rule": str}]}。',
         {
             "system_ids": [s.sys_id for s in skeleton.systems],
             "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
         },
     )
     if im_resp.ok:
+        allowed_rule_keys = {"pair", "concurrent_trigger", "resolution_rule"}
         step3.system_interaction_matrix = [
-            SystemInteractionRuleDraft.model_validate(r) for r in im_resp.payload.get("rules", [])
+            SystemInteractionRuleDraft.model_validate({k: v for k, v in r.items() if k in allowed_rule_keys})
+            for r in im_resp.payload.get("rules", [])
+            if isinstance(r, dict)
         ]
 
     # ---- 3B：主干② WORLD/* 叶子并行，节点内实行「两拍接力（不开会）」 ----
@@ -102,7 +180,7 @@ def run_step3_tree_fill(
         lead_adp = registry.get(f"specialist:{leaf.lead_discipline}")
         beats_resp = lead_adp.invoke(
             "step3_scene_beats",
-            "你是本场景内容牵头方。在唤醒其他工种前，先写 5 行极简场景情绪节拍卡（起承转合与静默/高潮拐点），供其余工种同步对齐。",
+            '你是本场景内容牵头方。在唤醒其他工种前，先写 5 行极简场景情绪节拍卡（起承转合与静默/高潮拐点），供其余工种同步对齐。严格只输出一个合法 JSON 对象：{"emotion_beats": [str, str, str, str, str]}。',
             {
                 "leaf": leaf.model_dump(mode="json"),
                 "parent_summary": parent_summary,
@@ -127,7 +205,13 @@ def run_step3_tree_fill(
             sp = registry.get(f"specialist:{disc}")
             d_resp = sp.invoke(
                 "step3_fill_world_discipline",
-                f"你是 {disc} 纯需求专家。严格依据本场景 5 行情绪节拍卡与冻结符号表产出场景绑定需求，绝不越界重写全局系统。",
+                (
+                    f"你是 {disc} 纯需求专家。严格依据本场景 5 行情绪节拍卡与冻结符号表产出场景绑定需求，绝不越界重写全局系统。"
+                    '严格只输出一个合法 JSON 对象：{"deliverable": {"req_id": str, "discipline": "' + disc + '", '
+                    '"tree_path": str, "title": str, "linked_gdd_ref": str, "priority": "P0"|"P1"|"P2", "size_hint": "S"|"M"|"L", '
+                    '"linked_state_ids": [str], "trigger_event_ids": [str], "canon_refs": [str], "reuse_group": str|null, '
+                    '"deliverable_spec": str, "acceptance_criteria": [str]}}。'
+                ),
                 {
                     "project_id": boundary.project_id,
                     "seed_idea": boundary.seed_idea,
@@ -137,10 +221,18 @@ def run_step3_tree_fill(
                     "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
                     "canon_entries": [c.model_dump(mode="json") for c in canon_entries],
                 },
+                timeout_sec=180,
             )
             if not d_resp.ok:
                 raise DeliberationError("ERR_STEP3_WORLD_FILL_FAILED", d_resp.error_message)
-            return DeliverableDraft.model_validate(d_resp.payload["deliverable"])
+            raw_deliv = _sanitize_deliverable_dict(
+                d_resp.payload.get("deliverable") or {},
+                default_disc=disc,
+                default_req_id=f"{disc[:3].upper()}-{leaf.scene_id}",
+                default_tree_path=leaf.tree_path,
+                default_gdd_ref=leaf.linked_gdd_refs[0] if leaf.linked_gdd_refs else "GDD-M01",
+            )
+            return DeliverableDraft.model_validate(raw_deliv)
 
         deliverables: List[DeliverableDraft] = []
         if active_discs:
@@ -389,7 +481,7 @@ def generate_whole_table_echoes(
         tbl = step3.reduced_requirements.get(disc, {})
         resp = adp.invoke(
             "step3_understanding_echo",
-            f"你是 {disc} 专家。通读已归并的整张 {disc} 纯需求表，用 <=150 字大白话输出反向复述 {{\"summary\", \"anti_examples\"}}（2 条反例），验证对整部游戏体验理解无跑偏。",
+            f'你是 {disc} 专家。通读已归并的整张 {disc} 纯需求表，用 <=150 字大白话输出反向复述，验证对整部游戏体验理解无跑偏。严格只输出一个合法 JSON 对象：{{"summary": str, "anti_examples": [str, str]}}。',
             {
                 "project_id": boundary.project_id,
                 "seed_idea": boundary.seed_idea,

@@ -109,7 +109,12 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
             (
                 "你是轻量边界提取器。仅提取原文已明确说出口的约束，严禁脑补玩法；"
                 "自动从 [narrative, gameplay, art, audio] 中判断最适合本作的 1~2 个主导维度（按优先级排序返回 recommended_lead_pillars），"
-                "并自动判断灵感成熟度推荐 diverge 或 refine，同时附原文逐字 source_quote。"
+                "并自动判断灵感成熟度推荐 diverge 或 refine。"
+                '严格只输出一个合法 JSON 对象：{"seed_idea": str, "suggested_project_name": str, "negatives": [str], '
+                '"explicit_anchors": [{"key": str, "value": str, "source_quote": str}], '
+                '"open_slots_for_step1": [str], "recommended_ideation_mode": "diverge"|"refine", '
+                '"recommended_lead_pillars": ["gameplay"|"narrative"|"art"|"audio"]}。'
+                "注意：explicit_anchors 中每条 source_quote 必须是 raw_paragraph 的原封不动逐字子串（若无则传 []）。"
             ),
             {"raw_paragraph": raw_para, "scope_tier": form.scope_tier, "lead_pillars": user_picked_pillars or None},
         )

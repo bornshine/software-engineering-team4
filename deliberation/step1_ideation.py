@@ -277,7 +277,10 @@ def draw_and_screen_pillar_cards(
         "step1_screen_cards",
         (
             "你是可行性与玩法判官。一次性打包筛查全部卡片：拦下超体量卡和“点下一步”伪玩法卡标 RED；"
-            "好玩但略超体量的标 YELLOW 并附 1 句缩水可行改法；其余标 GREEN。返回 {screen_results: [...]}。"
+            "好玩但略超体量的标 YELLOW 并附 1 句缩水可行改法；其余标 GREEN。"
+            '严格只输出一个合法 JSON 对象：{"screen_results": [{"card_id": str, "feasibility": "GREEN"|"YELLOW"|"RED", '
+            '"target_audience": str, "ten_sec_hook": str, "screen_note": str, "yellow_shrink_plan": str|null}]}。'
+            "card_id 必须原样保留输入卡片的 card_id。"
         ),
         {
             "scope_tier": boundary.scope_tier,
@@ -290,7 +293,7 @@ def draw_and_screen_pillar_cards(
     if not screen_resp.ok:
         raise DeliberationError("ERR_STEP1_SCREEN_FAILED", screen_resp.error_message)
 
-    screen_map = {str(r["card_id"]): r for r in screen_resp.payload.get("screen_results", [])}
+    screen_map = {str(r["card_id"]): r for r in screen_resp.payload.get("screen_results", []) if isinstance(r, dict) and r.get("card_id")}
     destroyed_red_ids: List[str] = []
 
     for c in cards:
@@ -359,12 +362,17 @@ def _run_fusion_over_cards(
         )
 
     judge = registry.get("feasibility_and_fusion_judge")
+    expected_pairs = len(selected_cards) * (len(selected_cards) - 1) // 2
     resp = judge.invoke(
         "step1_fusion_check",
         (
             "你是两两融合兼容判官。遍历全部 C(N,2) 卡片组合（可跨同维度多次 Roll 挑出的牌），"
             "并结合已锁定的前置维度（若有），对每一对给出 verdict："
             "COMPATIBLE | ADAPTABLE（附 1 句融合边界约束 adaptation_constraint）| INCOMPATIBLE。"
+            '严格只输出一个合法 JSON 对象，不要输出 Markdown 或其他文字：'
+            '{"pair_results": [{"pair": ["CARD_ID_A", "CARD_ID_B"], "verdict": "COMPATIBLE"|"ADAPTABLE"|"INCOMPATIBLE", '
+            '"reason": str, "adaptation_constraint": str|null}]}。'
+            f"要求：pair 必须填输入卡片的精确 card_id，pair_results 数量必须精确为 {expected_pairs} 组。"
         ),
         {
             "pillar": pillar_label,
@@ -375,21 +383,25 @@ def _run_fusion_over_cards(
     if not resp.ok:
         raise DeliberationError("ERR_STEP1_FUSION_FAILED", resp.error_message)
 
+    title_to_id = {c.title: c.card_id for c in selected_cards}
     pair_results: List[FusionPairResult] = []
     for pr in resp.payload.get("pair_results", []):
+        if not isinstance(pr, dict):
+            continue
         v = str(pr.get("verdict", "COMPATIBLE")).upper()
         if v not in ("COMPATIBLE", "ADAPTABLE", "INCOMPATIBLE"):
             v = "COMPATIBLE"
+        raw_pair = [title_to_id.get(str(x), str(x)) for x in pr.get("pair", [])]
+        ac = pr.get("adaptation_constraint")
         pair_results.append(
             FusionPairResult(
-                pair=[str(x) for x in pr.get("pair", [])],
+                pair=raw_pair,
                 verdict=v,  # type: ignore[arg-type]
                 reason=str(pr.get("reason", "")),
-                adaptation_constraint=pr.get("adaptation_constraint"),
+                adaptation_constraint=str(ac) if ac is not None else None,
             )
         )
 
-    expected_pairs = len(selected_cards) * (len(selected_cards) - 1) // 2
     if len(pair_results) != expected_pairs:
         raise DeliberationError(
             "ERR_STEP1_INCOMPLETE_PAIRS",

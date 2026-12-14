@@ -1942,6 +1942,7 @@
   }
 
   function defaultModelEnv(provider) {
+    if (provider === "magpie") return "MAGPIE_API_KEY";
     if (provider === "google" || provider === "gemini-cli") return "GEMINI_API_KEY";
     if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
     if (provider === "deepseek") return "DEEPSEEK_API_KEY";
@@ -1969,18 +1970,69 @@
     if (!active()) return;
 
     let forceMock = Boolean(cfg.force_mock);
-    const localEnv = cfg.local_env || { clis: [], env_keys: {} };
+    const localEnv = cfg.local_env || { clis: [], env_keys: {}, magpie: null };
+    const magpieInfo = localEnv.magpie || { installed: false, running: false, api_base: "http://127.0.0.1:3425/v1", models: [] };
     const installedClis = (localEnv.clis || []).filter((c) => c.installed).map((c) => c.runtime);
     const defaultCli = installedClis[0] || "gemini-cli";
 
     const quick = {
-      adapter: installedClis.length ? "cli" : "api",
-      provider: installedClis.length ? defaultCli : "google",
-      model: "",
-      api_base: "",
+      adapter: magpieInfo.running ? "api" : installedClis.length ? "cli" : "api",
+      provider: magpieInfo.running ? "magpie" : installedClis.length ? defaultCli : "google",
+      model: magpieInfo.running ? (magpieInfo.models.find((m) => m === "workbuddy/deepseek-v4.1-flash") || magpieInfo.models.find((m) => m.startsWith("workbuddy/")) || "") : "",
+      api_base: magpieInfo.running ? (magpieInfo.api_base || "http://127.0.0.1:3425/v1") : "",
       api_key: "",
       _testing: false,
       _testRes: null,
+    };
+
+    const MAGPIE_WORKBUDDY_PRESETS = {
+      // 第一层 · 讨论层（分组内全异构、按角色推荐倾向分配，采用 deepseek-v4.1-flash）
+      "card_pool:0": "workbuddy/minimax-m4",
+      "card_pool:1": "workbuddy/deepseek-v4.1-flash",
+      "card_pool:2": "workbuddy/hy4std",
+      feasibility_and_fusion_judge: "workbuddy/glm-5.4",
+      lead_designer: "workbuddy/glm-5.4",
+      "reviewer:commercial_player": "workbuddy/minimax-m4",
+      "reviewer:narrative": "workbuddy/kimi-k3.1-pro",
+      "reviewer:tech": "workbuddy/deepseek-v4.1-flash",
+      "reviewer:art": "workbuddy/hy4std",
+      conflict_triage: "workbuddy/hy4flash-free",
+      "specialist:system": "workbuddy/deepseek-v4.1-flash",
+      "specialist:narrative": "workbuddy/minimax-m4",
+      "specialist:art": "workbuddy/hy4std",
+      "specialist:audio": "workbuddy/glm-5.3-flash",
+      post_write_auditor: "workbuddy/kimi-k3.1-pro",
+      // 第二层 · 编排层（6 工种全异构，主程/系统开发/QA 跨三家厂商且支持视觉）
+      ROLE_TECH_LEAD: "workbuddy/glm-5.4",
+      ROLE_SYS_DEV: "workbuddy/deepseek-v4.1-flash",
+      ROLE_NARRATIVE: "workbuddy/kimi-k3.1-pro",
+      ROLE_ART_2D: "workbuddy/hy4std",
+      ROLE_AUDIO: "workbuddy/hy4flash-free",
+      ROLE_QA_INTEG: "workbuddy/minimax-m4",
+    };
+
+    const MAGPIE_WORKBUDDY_ROLE_RECS = {
+      "card_pool:0": ["workbuddy/minimax-m4", "workbuddy/kimi-k3.1-pro", "workbuddy/glm-5.4"],
+      "card_pool:1": ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/hy4flash"],
+      "card_pool:2": ["workbuddy/hy4std", "workbuddy/minimax-m4", "workbuddy/glm-5.3-flash"],
+      feasibility_and_fusion_judge: ["workbuddy/glm-5.4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4std"],
+      lead_designer: ["workbuddy/glm-5.4", "workbuddy/kimi-k3.1-pro", "workbuddy/hy4std"],
+      "reviewer:commercial_player": ["workbuddy/minimax-m4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4flash"],
+      "reviewer:narrative": ["workbuddy/kimi-k3.1-pro", "workbuddy/minimax-m4", "workbuddy/hy4std"],
+      "reviewer:tech": ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/glm-5.3-flash"],
+      "reviewer:art": ["workbuddy/hy4std", "workbuddy/glm-5.3-flash", "workbuddy/minimax-m4"],
+      conflict_triage: ["workbuddy/hy4flash-free", "workbuddy/glm-5.3-flash", "workbuddy/deepseek-v4.1-flash"],
+      "specialist:system": ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/hy4flash"],
+      "specialist:narrative": ["workbuddy/minimax-m4", "workbuddy/kimi-k3.1-pro", "workbuddy/hy4std"],
+      "specialist:art": ["workbuddy/hy4std", "workbuddy/glm-5.3-flash", "workbuddy/minimax-m4"],
+      "specialist:audio": ["workbuddy/glm-5.3-flash", "workbuddy/hy4flash-free", "workbuddy/hy4flash"],
+      post_write_auditor: ["workbuddy/kimi-k3.1-pro", "workbuddy/deepseek-v4.1-flash", "workbuddy/minimax-m4"],
+      ROLE_TECH_LEAD: ["workbuddy/glm-5.4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4std"],
+      ROLE_SYS_DEV: ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/glm-5.3-flash"],
+      ROLE_NARRATIVE: ["workbuddy/kimi-k3.1-pro", "workbuddy/minimax-m4", "workbuddy/hy4std"],
+      ROLE_ART_2D: ["workbuddy/hy4std", "workbuddy/glm-5.3-flash", "workbuddy/minimax-m4"],
+      ROLE_AUDIO: ["workbuddy/hy4flash-free", "workbuddy/glm-5.3-flash", "workbuddy/hy4flash"],
+      ROLE_QA_INTEG: ["workbuddy/minimax-m4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4std"],
     };
 
     const agents = (cfg.agents || []).map((a) => ({
@@ -1994,7 +2046,7 @@
     function providersFor(adapter) {
       if (adapter === "cli") return ["gemini-cli", "claude-cli", "codex-cli"];
       if (adapter === "mock") return ["mock"];
-      return ["google", "openai", "anthropic", "deepseek", "custom"];
+      return ["magpie", "google", "openai", "anthropic", "deepseek", "custom"];
     }
 
     function applyRecommendedPreset(agent, token) {
@@ -2004,6 +2056,13 @@
         agent.provider = token;
         agent.model = "";
         agent.api_key_env = defaultModelEnv(token);
+      } else if (token.startsWith("workbuddy/") || token.startsWith("auto/") || token.startsWith("doubao-work/")) {
+        agent.adapter = "api";
+        agent.provider = "magpie";
+        agent.model = token;
+        agent.api_base = agent.api_base || magpieInfo.api_base || "http://127.0.0.1:3425/v1";
+        agent.api_key_env = "MAGPIE_API_KEY";
+        agent.has_api_key = true;
       } else {
         agent.adapter = "api";
         if (token.startsWith("gemini")) agent.provider = "google";
@@ -2018,14 +2077,23 @@
 
     function paint() {
       if (!active()) return;
-      const envPillsHtml = (localEnv.clis || [])
-        .map(
-          (c) =>
-            `<span class="env-pill${c.installed ? " ready" : ""}" title="${esc(c.path || "未安装")}">
-               <span class="status-dot ${c.installed ? "ok" : "warn"}"></span>${esc(c.runtime)}
-             </span>`
-        )
-        .join("");
+      const magpiePillHtml = `<span class="env-pill${magpieInfo.running ? " ready" : ""}" title="${esc(
+        magpieInfo.running
+          ? `Magpie 反代网关在线：${magpieInfo.api_base}（可用模型 ${magpieInfo.models.length} 个）`
+          : magpieInfo.installed
+            ? `已安装 Magpie (${magpieInfo.path})，但网关未运行`
+            : "未检测到本机 Magpie"
+      )}"><span class="status-dot ${magpieInfo.running ? "ok" : "warn"}"></span>magpie${magpieInfo.running ? ` (${magpieInfo.models.length})` : ""}</span>`;
+      const envPillsHtml =
+        magpiePillHtml +
+        (localEnv.clis || [])
+          .map(
+            (c) =>
+              `<span class="env-pill${c.installed ? " ready" : ""}" title="${esc(c.path || "未安装")}">
+                 <span class="status-dot ${c.installed ? "ok" : "warn"}"></span>${esc(c.runtime)}
+               </span>`
+          )
+          .join("");
 
       const qProvOpts = providersFor(quick.adapter);
       if (!qProvOpts.includes(quick.provider)) quick.provider = qProvOpts[0];
@@ -2055,10 +2123,14 @@
                   }</div>`
                 : "";
 
-              const recPills = (a.recommended_models || [])
+              const recList =
+                curProv === "magpie" && MAGPIE_WORKBUDDY_ROLE_RECS[a.key]
+                  ? MAGPIE_WORKBUDDY_ROLE_RECS[a.key]
+                  : a.recommended_models || [];
+              const recPills = recList
                 .map(
                   (m) =>
-                    `<button type="button" class="rec-pill" data-ag-preset="${idx}" data-preset-val="${esc(m)}" title="点击一键套用该推荐倾向">${esc(m)}</button>`
+                    `<button type="button" class="rec-pill" data-ag-preset="${idx}" data-preset-val="${esc(m)}" ${forceMock ? "disabled" : ""} title="点击仅为当前角色独立切换该推荐模型">${esc(m)}</button>`
                 )
                 .join("");
 
@@ -2092,9 +2164,9 @@
                     a._expanded
                       ? `
                         <div class="agent-extra">
-                          <input class="input" data-ag-field="api_base" data-ag-idx="${idx}" value="${esc(a.api_base || "")}" placeholder="${a.adapter === "cli" ? "CLI 模式无需接口地址" : "接口地址（google/anthropic 留空走原生）"}" ${a.adapter === "cli" ? "disabled" : ""} />
+                          <input class="input" data-ag-field="api_base" data-ag-idx="${idx}" value="${esc(a.api_base || "")}" placeholder="${a.adapter === "cli" ? "CLI 模式无需接口地址" : curProv === "magpie" ? "默认 http://127.0.0.1:3425/v1（留空即走本机 Magpie）" : "接口地址（google/anthropic 留空走原生）"}" ${a.adapter === "cli" ? "disabled" : ""} />
                           <input class="input" data-ag-field="api_key_env" data-ag-idx="${idx}" value="${esc(a.api_key_env || defaultModelEnv(curProv))}" placeholder="密钥环境变量名" />
-                          <input class="input" type="password" data-ag-field="_newKey" data-ag-idx="${idx}" value="${esc(a._newKey || "")}" placeholder="${a.has_api_key ? "已配密钥（留空保持不变）" : "临时填入密钥（可选）"}" />
+                          <input class="input" type="password" data-ag-field="_newKey" data-ag-idx="${idx}" value="${esc(a._newKey || "")}" placeholder="${curProv === "magpie" ? "本机 Magpie 可留空（或填 Gateway Key）" : a.has_api_key ? "已配密钥（留空保持不变）" : "临时填入密钥（可选）"}" />
                         </div>
                       `
                       : ""
@@ -2116,18 +2188,34 @@
           }</div>`
         : "";
 
+      const presetModels = Array.from(
+        new Set([
+          "workbuddy/glm-5.4",
+          "workbuddy/deepseek-v4.1-flash",
+          "workbuddy/kimi-k3.1-pro",
+          "workbuddy/minimax-m4",
+          "workbuddy/hy4std",
+          "workbuddy/glm-5.3-flash",
+          "workbuddy/hy4flash",
+          "workbuddy/hy4flash-free",
+          ...(magpieInfo.models || []).filter((m) => m.startsWith("workbuddy/")),
+          ...(magpieInfo.models || []).filter((m) => !m.startsWith("workbuddy/")),
+          "gemini-2.5-flash",
+          "gemini-2.5-pro",
+          "gpt-4.1",
+          "gpt-4o",
+          "gpt-4o-mini",
+          "o3-mini",
+          "claude-sonnet-4-20250514",
+          "deepseek-chat",
+          "deepseek-reasoner",
+          "qwen-max",
+        ])
+      );
+
       container.innerHTML = `
         <datalist id="model-presets">
-          <option value="gemini-2.5-flash"></option>
-          <option value="gemini-2.5-pro"></option>
-          <option value="gpt-4.1"></option>
-          <option value="gpt-4o"></option>
-          <option value="gpt-4o-mini"></option>
-          <option value="o3-mini"></option>
-          <option value="claude-sonnet-4-20250514"></option>
-          <option value="deepseek-chat"></option>
-          <option value="deepseek-reasoner"></option>
-          <option value="qwen-max"></option>
+          ${presetModels.map((m) => `<option value="${esc(m)}"></option>`).join("")}
         </datalist>
 
         <section class="models-page">
@@ -2146,26 +2234,39 @@
               </div>
             </div>
 
-            ${!forceMock ? `<div class="settings-quick">
-              <div class="settings-quick-row">
-                <select id="q-adapter" class="select-box">
-                  <option value="cli" ${quick.adapter === "cli" ? "selected" : ""}>CLI</option>
-                  <option value="api" ${quick.adapter === "api" ? "selected" : ""}>API</option>
-                  <option value="mock" ${quick.adapter === "mock" ? "selected" : ""}>Mock</option>
-                </select>
-                <select id="q-provider" class="select-box" ${quick.adapter === "mock" ? "disabled" : ""}>
-                  ${qProvOpts.map((p) => `<option value="${p}" ${quick.provider === p ? "selected" : ""}>${p}</option>`).join("")}
-                </select>
-                <input id="q-model" class="input" list="model-presets" value="${esc(quick.model)}" placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${quick.adapter === "mock" ? "disabled" : ""} />
-                <button type="button" id="q-test" class="quiet-btn" ${quick._testing ? "disabled" : ""}>${quick._testing ? "测试中…" : "测试连接"}</button>
-                <button type="button" id="q-apply" class="quiet-btn gold-outline">套用本层全部</button>
-              </div>
-              ${quick.adapter !== "mock" ? `<div class="settings-quick-sub">
-                <input id="q-base" class="input" value="${esc(quick.api_base)}" placeholder="${quick.adapter === "cli" ? "本机 CLI 走本地登录态（无需接口地址）" : "接口地址（google/anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""} />
-                <input id="q-key" type="password" class="input" value="${esc(quick.api_key)}" placeholder="${quick.adapter === "cli" ? "已登录 CLI 可留空；或填 API Key 覆盖" : "统一 API Key（可选）"}" />
-              </div>` : ""}
-              ${qResHtml}
-            </div>` : ""}
+            ${
+              !forceMock
+                ? `
+                  <div class="settings-quick">
+                    <div class="settings-quick-row">
+                      <select id="q-adapter" class="select-box">
+                        <option value="cli" ${quick.adapter === "cli" ? "selected" : ""}>CLI</option>
+                        <option value="api" ${quick.adapter === "api" ? "selected" : ""}>API</option>
+                        <option value="mock" ${quick.adapter === "mock" ? "selected" : ""}>Mock</option>
+                      </select>
+                      <select id="q-provider" class="select-box" ${quick.adapter === "mock" ? "disabled" : ""}>
+                        ${qProvOpts.map((p) => `<option value="${p}" ${quick.provider === p ? "selected" : ""}>${p}</option>`).join("")}
+                      </select>
+                      <input id="q-model" class="input" list="model-presets" value="${esc(quick.model)}" placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${quick.adapter === "mock" ? "disabled" : ""} />
+                      <button type="button" id="q-test" class="quiet-btn" ${quick._testing ? "disabled" : ""}>${quick._testing ? "测试中…" : "测试连接"}</button>
+                      <button type="button" id="q-apply" class="quiet-btn gold-outline">套用本层全部</button>
+                      <button type="button" id="q-apply-magpie-wb" class="quiet-btn" title="按系统原跨厂商异构与轻重分级标准，一键将本层角色配置为本机 Magpie WorkBuddy 模型">Magpie WorkBuddy 标准</button>
+                    </div>
+                    ${
+                      quick.adapter !== "mock"
+                        ? `
+                          <div class="settings-quick-sub">
+                            <input id="q-base" class="input" value="${esc(quick.api_base)}" placeholder="${quick.adapter === "cli" ? "本机 CLI 走本地登录态（无需接口地址）" : quick.provider === "magpie" ? "默认 http://127.0.0.1:3425/v1（留空即走本机 Magpie）" : "接口地址（google/anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""} />
+                            <input id="q-key" type="password" class="input" value="${esc(quick.api_key)}" placeholder="${quick.adapter === "cli" ? "已登录 CLI 可留空；或填 API Key 覆盖" : quick.provider === "magpie" ? "本机 Magpie 可留空（或填 Gateway Key）" : "统一 API Key（可选）"}" />
+                          </div>
+                        `
+                        : ""
+                    }
+                    ${qResHtml}
+                  </div>
+                `
+                : ""
+            }
           </div>
 
           ${groupsHtml}
@@ -2201,7 +2302,11 @@
         };
         $("q-provider").onchange = (e) => {
           quick.provider = e.target.value;
+          if (quick.provider === "magpie" && !quick.api_base.trim()) {
+            quick.api_base = magpieInfo.api_base || "http://127.0.0.1:3425/v1";
+          }
           quick._testRes = null;
+          paint();
         };
         $("q-model").oninput = (e) => { quick.model = e.target.value; };
         const qBase = $("q-base");
@@ -2248,6 +2353,25 @@
           toast("已套用到本层全部角色，点右下角保存即生效", "ok");
           paint();
         };
+
+        const qMagpieBtn = $("q-apply-magpie-wb");
+        if (qMagpieBtn) {
+          qMagpieBtn.onclick = () => {
+            const baseUrl = (quick.api_base || "").trim() || magpieInfo.api_base || "http://127.0.0.1:3425/v1";
+            agents.forEach((a) => {
+              a.adapter = "api";
+              a.provider = "magpie";
+              a.model = MAGPIE_WORKBUDDY_PRESETS[a.key] || "workbuddy/deepseek-v4.1-flash";
+              a.api_base = baseUrl;
+              a.api_key_env = "MAGPIE_API_KEY";
+              a.has_api_key = true;
+              if (quick.api_key.trim()) a._newKey = quick.api_key.trim();
+              a._testRes = null;
+            });
+            toast("已按原系统异构标准套用 Magpie WorkBuddy 方案，点「保存生效」即可热启用", "ok");
+            paint();
+          };
+        }
       }
 
       container.querySelectorAll("[data-ag-field]").forEach((el) => {
@@ -2267,7 +2391,12 @@
             if (agents[idx].adapter === "cli") agents[idx].runtime = val;
             agents[idx].provider = val;
             agents[idx].api_key_env = defaultModelEnv(val);
+            if (val === "magpie" && !agents[idx].api_base) {
+              agents[idx].api_base = magpieInfo.api_base || "http://127.0.0.1:3425/v1";
+              agents[idx].has_api_key = true;
+            }
             agents[idx]._testRes = null;
+            paint();
           } else {
             agents[idx][field] = val;
           }
