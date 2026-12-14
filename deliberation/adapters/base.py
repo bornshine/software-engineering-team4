@@ -176,6 +176,18 @@ class AdapterRegistry:
         self._load_persisted_settings()
         self._rebuild_all()
 
+    def _default_env_for(self, provider: str) -> str:
+        p = provider.lower()
+        if p == "magpie":
+            return "MAGPIE_API_KEY"
+        if p in ("google", "gemini-cli"):
+            return "GEMINI_API_KEY"
+        if p in ("anthropic", "claude-cli"):
+            return "ANTHROPIC_API_KEY"
+        if p == "deepseek":
+            return "DEEPSEEK_API_KEY"
+        return "OPENAI_API_KEY"
+
     def _normalize_spec(self, spec: Dict[str, Any]) -> Dict[str, Any]:
         adapter = str(spec.get("adapter", "mock")).lower()
         if adapter not in ("mock", "api", "cli"):
@@ -184,7 +196,7 @@ class AdapterRegistry:
         runtime = str(spec.get("runtime", provider if adapter == "cli" else "codex-cli")).strip()
         model = str(spec.get("model", "mock-v2.1")).strip() or "mock-v2.1"
         api_base = str(spec.get("api_base") or "").strip()
-        api_key_env = str(spec.get("api_key_env", "OPENAI_API_KEY")).strip() or "OPENAI_API_KEY"
+        api_key_env = str(spec.get("api_key_env") or self._default_env_for(runtime if adapter == "cli" else provider)).strip() or "OPENAI_API_KEY"
         api_key = str(spec.get("api_key") or "").strip()
         return {
             "adapter": adapter,
@@ -304,6 +316,7 @@ class AdapterRegistry:
 
     def get_settings_snapshot(self) -> Dict[str, Any]:
         """返回供前端「设置」面板展示与编辑的安全快照（附本机可用 CLI 探测，严禁明文回传已存 API Key）。"""
+        from .api_adapter import is_loopback_url
         from .cli_adapter import detect_local_runtimes
 
         with self._lock:
@@ -312,7 +325,10 @@ class AdapterRegistry:
                 key = entry["key"]
                 spec = self._specs.get(key, self._normalize_spec({}))
                 env_name = spec["api_key_env"]
-                has_key = bool(spec.get("api_key") or os.environ.get(env_name, "").strip())
+                is_local_gw = spec["adapter"] == "api" and (
+                    spec["provider"].lower() == "magpie" or is_loopback_url(spec.get("api_base", ""))
+                )
+                has_key = bool(spec.get("api_key") or os.environ.get(env_name, "").strip() or is_local_gw)
                 effective_mode = "mock" if self.force_mock else spec["adapter"]
                 items.append(
                     {

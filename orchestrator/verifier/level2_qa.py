@@ -4,7 +4,9 @@ import base64
 import json
 import mimetypes
 import os
+import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -16,7 +18,13 @@ from ..schemas import (
     TaskRecord,
     VerifyFinding,
 )
-from ..workers.api_worker import extract_json_object
+from ..workers.api_worker import (
+    DEFAULT_MAGPIE_API_BASE,
+    extract_json_object,
+    get_local_gateway_semaphore,
+    is_loopback_url,
+    open_http_request,
+)
 
 TEXT_ARTIFACT_SUFFIXES = {
     ".ts",
@@ -305,25 +313,34 @@ def run_level2_qa(
             notes=f"通过独立 L2 审阅（核查产出文件 {len(excerpts)} 份）。",
         )
 
-    # 真实 API 独立审阅（附真实产出文件内容与可选视觉预览图）
+    # 真实 API 独立审阅（附真实产出文件内容与可选视觉预览图；支持 Magpie 本地反代网关）
     cfg = qa_config or {}
+    provider = str(cfg.get("provider") or "openai").strip().lower()
+    raw_base = str(cfg.get("api_base") or "").strip()
+    if provider == "magpie":
+        api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
+    else:
+        api_base = (
+            raw_base
+            or os.environ.get("QA_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).rstrip("/")
+
     key_env = str(cfg.get("api_key_env") or "").strip()
     api_key = (
         str(cfg.get("api_key") or "").strip()
         or (os.environ.get(key_env, "").strip() if key_env else "")
         or os.environ.get("QA_API_KEY")
+        or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
         or os.environ.get("OPENAI_API_KEY", "")
     )
+    if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
+        api_key = "magpie"
     model_name = str(cfg.get("model") or "gpt-4o-mini")
     if not api_key:
         raise RuntimeError("未配置 QA_API_KEY / OPENAI_API_KEY，无法执行真实 L2 QA 审阅")
 
-    api_base = (
-        str(cfg.get("api_base") or "").strip()
-        or os.environ.get("QA_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL")
-        or "https://api.openai.com/v1"
-    ).rstrip("/")
     vision_enabled = bool(cfg.get("vision", True))
     messages = build_l2_review_messages(
         task,
@@ -333,24 +350,42 @@ def run_level2_qa(
         effective_files,
         vision_enabled=vision_enabled,
     )
-    req_body = json.dumps(
-        {
+
+    def _build_l2_req(with_rf: bool) -> urllib.request.Request:
+        payload: Dict[str, Any] = {
             "model": model_name,
-            "response_format": {"type": "json_object"},
             "messages": messages,
             "temperature": 0.1,
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{api_base}/chat/completions",
-        data=req_body,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    parsed = extract_json_object(data["choices"][0]["message"]["content"])
+        }
+        if with_rf:
+            payload["response_format"] = {"type": "json_object"}
+        return urllib.request.Request(
+            f"{api_base}/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+
+    use_local_sem = is_loopback_url(api_base)
+    guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
+    try:
+        with guard:
+            with open_http_request(_build_l2_req(True), timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        if exc.code == 400 and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid")):
+            with guard:
+                with open_http_request(_build_l2_req(False), timeout=120) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+        else:
+            raise
+    msg_content = (data.get("choices", [{}])[0].get("message", {}) or {}).get("content")
+    parsed = extract_json_object("" if msg_content is None else str(msg_content))
     raw_findings = [VerifyFinding.model_validate(x) for x in parsed.get("findings", [])]
     norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
     decision = "FAIL" if any(f.result == "FAIL" for f in norm_findings) else parsed.get("decision", "PASS")

@@ -2,18 +2,59 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from contextlib import nullcontext
 from typing import Any, Dict, Optional
 
 from .base import AdapterResponse
 from .cli_adapter import extract_json_object
 
+DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+_LOCAL_GATEWAY_LOCK = threading.Lock()
+_LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
+_LOCAL_GATEWAY_SEM_LIMIT: int = 0
+
+
+def is_loopback_url(url: str) -> bool:
+    """判断地址是否为本机回环网关（避免被系统代理劫持，并触发本地网关并发保护）。"""
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _get_local_gateway_semaphore() -> threading.Semaphore:
+    """本机反代网关（如 Magpie）并发闸门，默认 2 路，防多 Agent 嵌套并发瞬时打爆上游 429。"""
+    global _LOCAL_GATEWAY_SEM, _LOCAL_GATEWAY_SEM_LIMIT
+    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "2").strip()
+    try:
+        limit = max(1, int(raw))
+    except ValueError:
+        limit = 2
+    with _LOCAL_GATEWAY_LOCK:
+        if _LOCAL_GATEWAY_SEM is None or _LOCAL_GATEWAY_SEM_LIMIT != limit:
+            _LOCAL_GATEWAY_SEM = threading.Semaphore(limit)
+            _LOCAL_GATEWAY_SEM_LIMIT = limit
+        return _LOCAL_GATEWAY_SEM
+
+
+def _open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
+    """对本机回环地址绕过系统 HTTP/HTTPS 代理，防止 Windows 代理软件拦截 127.0.0.1。"""
+    if is_loopback_url(req.full_url):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
 
 class ApiRuntimeAdapter:
     """
     统一实时 API 底座：
+    - 支持 Magpie 本地统一反代网关（provider='magpie'，默认 http://127.0.0.1:3425/v1，绕过系统代理并自带并发限流）；
     - 支持 OpenAI 兼容协议（OpenAI / DeepSeek / 通义 / OpenRouter / 各类中转站 / Google OpenAI 兼容端点）；
     - 支持 Google Gemini 原生 REST（选 google 且未填自定义 /openai 地址时自动走 :generateContent）；
     - 支持 Anthropic 原生 Messages REST（选 anthropic 且未填自定义地址时自动走 /v1/messages）。
@@ -37,14 +78,24 @@ class ApiRuntimeAdapter:
         self.provider = provider.strip().lower() or "openai"
         self.model = model
         self.raw_api_base = (api_base or "").strip().rstrip("/")
-        self.api_base = (self.raw_api_base or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        if self.provider == "magpie":
+            default_base = os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE
+            self.api_base = (self.raw_api_base or default_base).rstrip("/")
+        else:
+            self.api_base = (self.raw_api_base or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         self.api_key_env = api_key_env
         self._inline_api_key = (api_key or "").strip()
         self.max_retries = max_retries
         self.backoff_base_sec = backoff_base_sec
 
+    def _is_local_gateway(self) -> bool:
+        target = self.raw_api_base or self.api_base
+        return self.provider == "magpie" or is_loopback_url(target)
+
     def has_api_key(self) -> bool:
-        return bool(self._inline_api_key or os.environ.get(self.api_key_env, "").strip())
+        if self._inline_api_key or os.environ.get(self.api_key_env, "").strip():
+            return True
+        return self._is_local_gateway()
 
     def _resolve_api_key(self) -> str:
         if self._inline_api_key:
@@ -52,6 +103,7 @@ class ApiRuntimeAdapter:
         if self.api_key_env and os.environ.get(self.api_key_env, "").strip():
             return os.environ.get(self.api_key_env, "").strip()
         fallback_envs = {
+            "magpie": ("MAGPIE_API_KEY", "OPENAI_API_KEY"),
             "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
             "anthropic": ("ANTHROPIC_API_KEY",),
             "deepseek": ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
@@ -61,6 +113,8 @@ class ApiRuntimeAdapter:
             v = os.environ.get(k, "").strip()
             if v:
                 return v
+        if self._is_local_gateway():
+            return "magpie"
         return ""
 
     def _build_http_request(
@@ -69,6 +123,8 @@ class ApiRuntimeAdapter:
         task_kind: str,
         system_prompt: str,
         user_payload: Dict[str, Any],
+        *,
+        include_response_format: bool = True,
     ) -> tuple[urllib.request.Request, str]:
         temp = 0.7 if task_kind == "step1_draw_card" else 0.25
         user_text = json.dumps(user_payload, ensure_ascii=False)
@@ -119,21 +175,24 @@ class ApiRuntimeAdapter:
             )
             return req, "anthropic_native"
 
-        # 3. 标准 OpenAI 兼容 Chat Completions
+        # 3. 标准 OpenAI 兼容 Chat Completions（含 Magpie / DeepSeek / 自定义中转站）
         base = self.raw_api_base or (
             "https://api.deepseek.com/v1" if self.provider == "deepseek" else self.api_base
         )
-        body = json.dumps(
-            {
-                "model": self.model,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_text},
-                ],
-                "temperature": temp,
-            }
-        ).encode("utf-8")
+        enforced_sys = system_prompt.rstrip()
+        if "严格只输出" not in enforced_sys and "只输出一个合法 JSON" not in enforced_sys:
+            enforced_sys = f"{enforced_sys}\n严格只输出一个合法 JSON 对象，不要输出 Markdown 标题或任何额外解释文字。"
+        req_payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": enforced_sys},
+                {"role": "user", "content": user_text},
+            ],
+            "temperature": temp,
+        }
+        if include_response_format:
+            req_payload["response_format"] = {"type": "json_object"}
+        body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"{base}/chat/completions",
             data=body,
@@ -149,7 +208,9 @@ class ApiRuntimeAdapter:
         if protocol == "anthropic_native":
             blocks = raw.get("content", [])
             return "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-        return str(raw["choices"][0]["message"]["content"])
+        msg = raw.get("choices", [{}])[0].get("message", {}) or {}
+        content = msg.get("content")
+        return "" if content is None else str(content)
 
     def invoke(
         self,
@@ -171,14 +232,27 @@ class ApiRuntimeAdapter:
                 runtime_sec=round(time.perf_counter() - started, 4),
             )
 
-        req, protocol = self._build_http_request(api_key, task_kind, system_prompt, user_payload)
+        include_rf = True
+        cur_sys_prompt = system_prompt
+        req, protocol = self._build_http_request(
+            api_key,
+            task_kind,
+            cur_sys_prompt,
+            user_payload,
+            include_response_format=include_rf,
+        )
+        use_local_sem = is_loopback_url(req.full_url)
+        http_timeout = max(30, min(timeout_sec, 180))
+        json_repair_used = False
         last_err = ""
         calls = 0
         for attempt in range(self.max_retries + 1):
             calls += 1
             try:
-                with urllib.request.urlopen(req, timeout=min(timeout_sec, 120)) as resp:
-                    raw = json.loads(resp.read().decode("utf-8"))
+                guard = _get_local_gateway_semaphore() if use_local_sem else nullcontext()
+                with guard:
+                    with _open_http_request(req, timeout=http_timeout) as resp:
+                        raw = json.loads(resp.read().decode("utf-8"))
                 content = self._extract_content(raw, protocol)
                 parsed = extract_json_object(content)
                 return AdapterResponse(
@@ -190,13 +264,46 @@ class ApiRuntimeAdapter:
                     calls_used=calls,
                     runtime_sec=round(time.perf_counter() - started, 4),
                 )
+            except ValueError as exc:
+                last_err = str(exc)
+                if not json_repair_used:
+                    json_repair_used = True
+                    cur_sys_prompt = (
+                        f"{system_prompt.rstrip()}\n"
+                        "【格式纠偏】上一次回复不是合法 JSON 对象。本次禁止输出任何 # 标题、说明文字或 Markdown 段落，"
+                        "必须以 `{` 开头、以 `}` 结束，严格只输出一个合法 JSON 对象。"
+                    )
+                    req, protocol = self._build_http_request(
+                        api_key,
+                        task_kind,
+                        cur_sys_prompt,
+                        user_payload,
+                        include_response_format=include_rf,
+                    )
+                    continue
+                break
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", errors="replace")[:200]
+                    detail = exc.read().decode("utf-8", errors="replace")[:240]
                 except Exception:
                     pass
                 last_err = f"HTTP {exc.code}: {detail or exc.reason}"
+                if (
+                    exc.code == 400
+                    and protocol == "openai_compat"
+                    and include_rf
+                    and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid"))
+                ):
+                    include_rf = False
+                    req, protocol = self._build_http_request(
+                        api_key,
+                        task_kind,
+                        cur_sys_prompt,
+                        user_payload,
+                        include_response_format=False,
+                    )
+                    continue
                 if (exc.code == 429 or exc.code >= 500) and attempt < self.max_retries:
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     continue

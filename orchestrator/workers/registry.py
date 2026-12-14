@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .api_worker import ApiWorker
+from .api_worker import ApiWorker, is_loopback_url
 from .base import WorkerAdapter
 from .cli_worker import CliWorker, detect_local_runtimes
 from .mock_worker import MockWorker
@@ -83,6 +83,8 @@ class WorkerRegistry:
 
     def _default_env_for(self, provider: str) -> str:
         p = provider.lower()
+        if p == "magpie":
+            return "MAGPIE_API_KEY"
         if p in ("google", "gemini-cli"):
             return "GEMINI_API_KEY"
         if p in ("anthropic", "claude-cli"):
@@ -160,6 +162,12 @@ class WorkerRegistry:
         with self._lock:
             self._load_persisted_settings()
 
+    def get_role_spec(self, role: str) -> Dict[str, Any]:
+        """返回指定工种当前热生效的完整运行规格（供 L2 独立 QA 等内部调用同步读取）。"""
+        with self._lock:
+            self._load_persisted_settings()
+            return dict(self._specs.get(role, self._normalize_spec({})))
+
     def build_worker(self, role: str, *, override_mode: Optional[str] = None) -> WorkerAdapter:
         with self._lock:
             self._load_persisted_settings()
@@ -200,7 +208,10 @@ class WorkerRegistry:
                 role = entry["key"]
                 spec = self._specs.get(role, self._normalize_spec({}))
                 env_name = spec["api_key_env"]
-                has_key = bool(spec.get("api_key") or os.environ.get(env_name, "").strip())
+                is_local_gw = spec["adapter"] == "api" and (
+                    spec["provider"].lower() == "magpie" or is_loopback_url(spec.get("api_base", ""))
+                )
+                has_key = bool(spec.get("api_key") or os.environ.get(env_name, "").strip() or is_local_gw)
                 items.append(
                     {
                         "key": role,

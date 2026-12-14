@@ -58,14 +58,48 @@ def resolve_cli_executable(runtime: str) -> Optional[str]:
     return None
 
 
+def detect_local_magpie() -> Dict[str, Any]:
+    """轻量探测本机 Magpie 反代网关是否已安装及运行（绕过系统代理，超时 ≤0.5s，绝不阻塞）。"""
+    import urllib.request
+
+    exe = shutil.which("magpie.com") or shutil.which("magpie.exe") or shutil.which("magpie")
+    base_url = (os.environ.get("MAGPIE_BASE_URL") or "http://127.0.0.1:3425/v1").strip().rstrip("/")
+    info: Dict[str, Any] = {
+        "installed": bool(exe),
+        "path": exe or "",
+        "running": False,
+        "api_base": base_url,
+        "models": [],
+    }
+    try:
+        key = os.environ.get("MAGPIE_API_KEY", "").strip() or "magpie"
+        req = urllib.request.Request(
+            f"{base_url}/models",
+            headers={"Authorization": f"Bearer {key}"},
+            method="GET",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=0.5) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        data = raw.get("data") if isinstance(raw, dict) else []
+        if isinstance(data, list):
+            info["running"] = True
+            info["models"] = [str(m.get("id", "")) for m in data if isinstance(m, dict) and m.get("id")]
+    except Exception:
+        pass
+    return info
+
+
 def detect_local_runtimes() -> Dict[str, Any]:
-    """探测当前本机已安装的本地 CLI 与已设置的常见 API Key 环境变量（只返回布尔状态，绝不泄露密钥明文）。"""
+    """探测当前本机已安装的本地 CLI、Magpie 网关与已设置的常见 API Key 环境变量（只返回布尔状态，绝不泄露密钥明文）。"""
     clis: List[Dict[str, Any]] = []
     for rt in ("gemini-cli", "claude-cli", "codex-cli"):
         exe = resolve_cli_executable(rt)
         clis.append({"runtime": rt, "installed": bool(exe), "path": exe or ""})
 
     env_keys = [
+        "MAGPIE_API_KEY",
+        "MAGPIE_BASE_URL",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "OPENAI_API_KEY",
@@ -74,7 +108,7 @@ def detect_local_runtimes() -> Dict[str, Any]:
         "OPENAI_BASE_URL",
     ]
     env_status = {k: bool(os.environ.get(k, "").strip()) for k in env_keys}
-    return {"clis": clis, "env_keys": env_status}
+    return {"clis": clis, "env_keys": env_status, "magpie": detect_local_magpie()}
 
 
 def extract_json_object(raw_text: str) -> Dict[str, Any]:

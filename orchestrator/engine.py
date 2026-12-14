@@ -1953,6 +1953,7 @@ class OrchestratorEngine:
             return False, None
 
         qa_cfg = dict(self.config.get("workers", {}).get("ROLE_QA_INTEG", {}))
+        qa_cfg.update(self.worker_registry.get_role_spec("ROLE_QA_INTEG"))
         return False, (task.model_copy(deep=True), changed_files, l1, qa_cfg, self.is_mock_mode(), task.attempt_epoch)
 
     def _post_verify_l2_and_merge_locked(

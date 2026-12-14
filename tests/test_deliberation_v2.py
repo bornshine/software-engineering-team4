@@ -507,6 +507,23 @@ class TestDeliberationV2(unittest.TestCase):
         self.assertEqual(a_proto, "anthropic_native")
         self.assertIn("api.anthropic.com/v1/messages", a_req.full_url)
 
+        m_adp = ApiRuntimeAdapter("t", provider="magpie", model="workbuddy/deepseek-v4.1-flash")
+        self.assertTrue(m_adp.has_api_key())
+        self.assertEqual(m_adp._resolve_api_key(), "magpie")
+        m_req, m_proto = m_adp._build_http_request("magpie", "ping", "sys", {"x": 1})
+        self.assertEqual(m_proto, "openai_compat")
+        self.assertEqual(m_req.full_url, "http://127.0.0.1:3425/v1/chat/completions")
+
+        from orchestrator.workers.api_worker import ApiWorker, extract_usage_and_cost
+
+        mw = ApiWorker("ROLE_AUDIO", provider="magpie", model="workbuddy/hy4flash-free")
+        self.assertEqual(mw._resolve_api_key(), "magpie")
+        mw_req, mw_proto = mw._build_http_request("magpie", "sys", "usr")
+        self.assertEqual(mw_proto, "openai_compat")
+        self.assertEqual(mw_req.full_url, "http://127.0.0.1:3425/v1/chat/completions")
+        _, _, free_cost = extract_usage_and_cost({"usage": {"prompt_tokens": 1000, "completion_tokens": 500}}, "openai_compat", "workbuddy/hy4flash-free")
+        self.assertEqual(free_cost, 0.0)
+
         mock_ping = eng.test_agent_connection({"adapter": "mock", "model": "mock-v2.1"})
         self.assertTrue(mock_ping["ok"])
         no_key_ping = eng.test_agent_connection({"adapter": "api", "provider": "google", "model": "gemini-2.5-flash", "api_key_env": "NON_EXISTENT_TEST_KEY_999"})
