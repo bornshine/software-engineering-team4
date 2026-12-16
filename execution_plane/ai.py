@@ -41,7 +41,7 @@ DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 CALL_TIMEOUT = 150
 API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible", "magpie"}
-CLI_PROVIDERS = {"codex-cli", "claude-cli", "gemini-cli"}
+CLI_PROVIDERS = {"agy-cli", "codex-cli", "claude-cli", "gemini-cli"}
 
 
 def _is_reserved_windows_name(part: str) -> bool:
@@ -59,6 +59,7 @@ class Model(Policy):
         "anthropic",
         "compatible",
         "magpie",
+        "agy-cli",
         "codex-cli",
         "claude-cli",
         "gemini-cli",
@@ -226,6 +227,22 @@ class Calls:
 
     def call(self, spec: Model, instructions: str, context: dict) -> dict:
         spec.check_ready()
+        if isinstance(context, dict):
+            tp_raw = context.get("tech_profile")
+            if isinstance(tp_raw, dict) and tp_raw.get("engine_plugin_id"):
+                try:
+                    from engine_plugins.registry import get_engine_plugin_registry
+                    from se_contracts.schemas import TechProfile
+
+                    plugin = get_engine_plugin_registry().resolve(str(tp_raw["engine_plugin_id"]))
+                    addon = plugin.get_execution_prompt_addon(
+                        str(context.get("kind") or "TASK"),
+                        TechProfile.model_validate(tp_raw),
+                    )
+                    if addon and addon not in instructions:
+                        instructions = f"{instructions}\n\n[引擎插件规范] {addon}"
+                except Exception:
+                    pass
         if spec.adapter == "cli":
             return self._call_cli(spec, instructions, context)
         if spec.adapter != "api":

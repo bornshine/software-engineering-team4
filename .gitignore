@@ -36,5 +36,7 @@ desktop.ini
 # 编排器与讨论层运行态及输出目录
 .orchestrator/
 .deliberation/
+.execution_plane/
+.studio_engine_plugins.json
 handoff/
 workspace/

@@ -500,6 +500,7 @@ class OrchestratorEngine:
         force_new_project: bool = False,
         auxiliary_mode: Optional[str] = None,
         strict_auxiliary: Optional[bool] = None,
+        engine_plugin_id: Optional[str] = None,
     ) -> Tuple[SessionState, str]:
         handoff_dir = handoff_dir.resolve()
         bundle = load_handoff_bundle(handoff_dir)
@@ -522,18 +523,24 @@ class OrchestratorEngine:
             if validation.load_mode == "NEW":
                 if force_new_project and existing is not None:
                     self.store.reset_project(bundle.manifest.project_id)
-                return self._init_new_project(bundle, validation.warnings), "NEW"
+                return self._init_new_project(bundle, validation.warnings, engine_plugin_id=engine_plugin_id), "NEW"
             if validation.load_mode == "RESUME":
                 assert existing is not None
                 return self._recover_existing_session(existing, bundle), "RESUME"
             assert existing is not None
             return self._upgrade_existing_session(existing, bundle, validation.warnings), "UPGRADE"
 
-    def _init_new_project(self, bundle: HandoffBundle, warnings: List[str]) -> SessionState:
+    def _init_new_project(
+        self,
+        bundle: HandoffBundle,
+        warnings: List[str],
+        *,
+        engine_plugin_id: Optional[str] = None,
+    ) -> SessionState:
         graph = build_task_graph(bundle)
         apply_estimates(graph.tasks, self.config)
         cpm = compute_cpm(graph.tasks, bundle.manifest.lead_pillars)
-        tech_profile = propose_tech_profile(bundle)
+        tech_profile = propose_tech_profile(bundle, engine_plugin_id=engine_plugin_id)
         se_contract, contract_warns = build_state_events_contract(bundle)
         asset_contract = build_asset_schemas_contract()
         budget_cfg = self.config.get("budget", {})
@@ -656,9 +663,27 @@ class OrchestratorEngine:
             if gate == "G1":
                 if session.project_state != ProjectState.AWAITING_TECH_CONFIRM:
                     raise OrchestratorError("ERR_GATE_INVALID_STATE", f"当前项目状态 {session.project_state.value} 不能执行 G1 确认。")
-                if isinstance(body.get("tech_profile"), dict):
-                    merged = {**session.tech_profile.model_dump(mode="json"), **body["tech_profile"]}
+                nested_payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                raw_tp = body.get("tech_profile") if isinstance(body.get("tech_profile"), dict) else nested_payload.get("tech_profile")
+                req_plugin_id = str(
+                    body.get("engine_plugin_id")
+                    or (raw_tp.get("engine_plugin_id") if isinstance(raw_tp, dict) else "")
+                    or ""
+                ).strip()
+                base_tp = session.tech_profile
+                if req_plugin_id and (base_tp is None or req_plugin_id != getattr(base_tp, "engine_plugin_id", "web-canvas-ts")):
+                    base_tp = propose_tech_profile(
+                        bundle,
+                        engine_plugin_id=req_plugin_id,
+                        engine_config=(raw_tp.get("engine_config") if isinstance(raw_tp, dict) else None),
+                    )
+                if isinstance(raw_tp, dict):
+                    merged = {**base_tp.model_dump(mode="json"), **raw_tp}
+                    if req_plugin_id:
+                        merged["engine_plugin_id"] = req_plugin_id
                     session.tech_profile = TechProfile.model_validate(merged)
+                else:
+                    session.tech_profile = base_tp
                 session.tech_profile.confirmed_at = utc_now_iso()
                 session.tech_profile.confirmed_by = actor
                 self.workspace_mgr.write_contracts_to_main(session)
@@ -683,17 +708,42 @@ class OrchestratorEngine:
                 )
                 self._load_e1_e8_state(session, bundle)
                 self.store.save_session(session)
-                self._emit(session, "GATE_G1_CONFIRMED", payload={"actor": actor, "project_state": "RUNNING"})
+                self._emit(
+                    session,
+                    "GATE_G1_CONFIRMED",
+                    payload={
+                        "actor": actor,
+                        "project_state": "RUNNING",
+                        "engine_plugin_id": session.tech_profile.engine_plugin_id,
+                    },
+                )
+                if bool(body.get("auto_dispatch") or nested_payload.get("auto_dispatch")):
+                    try:
+                        self.dispatch_ready_groups(project_id)
+                        session = self._load_session(project_id)
+                    except Exception as exc:
+                        self._record_runtime_error(project_id, "g1_auto_dispatch", exc)
                 return session
 
             if gate == "G2":
-                task_id = str(body.get("task_id") or "")
-                action = str(body.get("action") or "rework")
+                task_id = str(body.get("task_id") or body.get("target") or "")
+                raw_action = str(body.get("action") or body.get("option") or "rework")
+                action_alias = {
+                    "retry_with_guidance": "rework",
+                    "reject": "rework",
+                    "reject_dispute": "rework",
+                    "reject_upstream": "rework",
+                    "undo_skip": "rework",
+                    "approve": "approve_spot_check",
+                    "skip_with_waiver": "skip_waive",
+                    "skip_and_block": "skip_block",
+                }
+                action = action_alias.get(raw_action, raw_action)
                 task = session.tasks.get(task_id)
                 if task is None:
                     raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
                 if action in ("rework", "retry"):
-                    if task.state not in (TaskStatus.FAILED, TaskStatus.WAITING_DECISION, TaskStatus.BLOCKED):
+                    if task.state not in (TaskStatus.FAILED, TaskStatus.WAITING_DECISION, TaskStatus.BLOCKED, TaskStatus.SKIPPED):
                         raise OrchestratorError(
                             "ERR_GATE_INVALID_STATE",
                             f"任务 {task_id} 当前状态 {task.state.value} 不能发起返工/重试。",
@@ -775,13 +825,14 @@ class OrchestratorEngine:
                 return session
 
             if gate == "G3":
-                task_id = str(body.get("task_id") or "")
+                nested = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                task_id = str(body.get("task_id") or body.get("target") or "")
                 if task_id and task_id not in session.tasks:
                     raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
-                summary = str(body.get("summary") or note or "E8 独立验收发现需求缺陷")
-                requested_delta = str(body.get("requested_delta") or summary)
+                summary = str(body.get("summary") or nested.get("problem_statement") or note or "E8 独立验收发现需求缺陷")
+                requested_delta = str(body.get("requested_delta") or nested.get("requested_delta") or summary)
                 affected = list(body.get("affected_req_ids") or ([task_id] if task_id else []))
-                raw_source = str(body.get("trigger_source") or "playtest_feedback")
+                raw_source = str(body.get("trigger_source") or nested.get("trigger_source") or "playtest_feedback")
                 valid_sources = {"playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter"}
                 trigger_source = raw_source if raw_source in valid_sources else "playtest_feedback"
                 cr = build_and_export_change_request(
@@ -802,7 +853,9 @@ class OrchestratorEngine:
             if gate == "G4":
                 if session.project_state != ProjectState.AWAITING_RELEASE:
                     raise OrchestratorError("ERR_GATE_INVALID_STATE", f"当前状态 {session.project_state.value} 不能执行 G4 封版门禁。")
-                action = str(body.get("action") or "approve_release")
+                nested = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+                raw_action = str(body.get("action") or body.get("option") or "approve_release")
+                action = "approve_release" if raw_action == "sign_release" else raw_action
                 if action == "approve_release":
                     qa_task = session.tasks.get("QA-FINAL")
                     if not qa_task or qa_task.state != TaskStatus.SUCCEEDED:
@@ -856,7 +909,7 @@ class OrchestratorEngine:
                     return session
 
                 if action == "reject_tasks":
-                    rejected_ids = list(body.get("task_ids") or [])
+                    rejected_ids = list(body.get("task_ids") or nested.get("task_ids") or [])
                     if not rejected_ids:
                         raise OrchestratorError("ERR_SCHEMA_INVALID", "G4 退回必须指定至少一个 task_ids。")
                     closure = self._downstream_closure(session, set(rejected_ids))

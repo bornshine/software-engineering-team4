@@ -651,9 +651,26 @@ class TestModelLibraryAndFixes(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 1. 模型池多厂商智能路由 + 单模型优雅降级
-            pool = ModelPoolStore(root / "_model_pool.json")
-            snap = pool.get_snapshot()
+            # 1. 动态模型池多厂商智能路由 + 单模型优雅降级（使用显式模拟本机扫描结果）
+            pool = ModelPoolStore(root / "_model_pool.json", auto_discover=False)
+            mock_discovery = {
+                "scanned_at": "2026-12-16T00:00:00Z",
+                "sources": [],
+                "discovered_models": [
+                    {"id": "magpie::auto/step-5", "adapter": "api", "provider": "magpie", "model": "auto/step-5", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/deepseek-v4.1-flash", "adapter": "api", "provider": "magpie", "model": "auto/deepseek-v4.1-flash", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/minimax-m4", "adapter": "api", "provider": "magpie", "model": "auto/minimax-m4", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/glm-5.4", "adapter": "api", "provider": "magpie", "model": "auto/glm-5.4", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/qwen3.8-max", "adapter": "api", "provider": "magpie", "model": "auto/qwen3.8-max", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/mimo-v2.6-pro", "adapter": "api", "provider": "magpie", "model": "auto/mimo-v2.6-pro", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/kimi-k3", "adapter": "api", "provider": "magpie", "model": "auto/kimi-k3", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "cli::codex-cli", "adapter": "cli", "provider": "codex-cli", "runtime": "codex-cli", "model": "", "api_key_env": "OPENAI_API_KEY", "source_id": "cli:codex-cli", "source_name": "Codex CLI (本地)", "source_kind": "cli"},
+                ],
+                "clis": [],
+                "magpie": {"running": True, "models": []},
+                "env_keys": {},
+            }
+            snap = pool.refresh_local_models(discovery_override=mock_discovery, save=True)
             diag = snap["diagnostics"]
             self.assertGreaterEqual(diag["enabled_chat_models"], 8)
             self.assertGreaterEqual(diag["enabled_vendors"], 6)

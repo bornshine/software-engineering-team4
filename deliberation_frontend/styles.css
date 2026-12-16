@@ -2016,3 +2016,17 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
     grid-template-columns: 1fr;
   }
 }
+
+/* ---------------- 统一 Studio 门户内嵌对齐：消除重复顶栏按钮，统一视觉节律 ---------------- */
+body.in-studio .app-shell {
+  max-width: 1380px;
+  padding: 16px 34px 28px;
+}
+body.in-studio #btn-settings {
+  display: none !important;
+}
+body.in-studio .topbar {
+  padding-bottom: 12px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>沉静牌桌 · 全链路工作台</title>
+  <link rel="stylesheet" href="theme.css" />
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -12,16 +13,17 @@
       <div class="studio-left">
         <span class="studio-suit" aria-hidden="true">✦</span>
         <span class="studio-brand">游策工作台</span>
+        <span id="studio-active-project" class="studio-project-pill hidden" title="当前项目"></span>
       </div>
 
-      <nav class="pipeline-nav" aria-label="工作阶段切换">
+      <nav class="pipeline-nav" aria-label="三层工作流切换">
         <button id="btn-layer-delib" class="layer-tab active" type="button" data-layer="deliberation">
           <span class="layer-idx">01</span>
           <span class="layer-name">策划构思</span>
           <span id="l1-status-badge" class="layer-badge">加载中…</span>
         </button>
 
-        <button id="btn-bridge-push" class="bridge-connector" type="button" title="完成策划定稿后，可一键送入制作">
+        <button id="btn-bridge-push" class="bridge-connector" type="button" title="完成策划定稿后，可一键送入制作并启动编排">
           <span class="bridge-arrow" id="bridge-arrow-text">→</span>
         </button>
 
@@ -31,13 +33,24 @@
           <span id="l2-status-badge" class="layer-badge">加载中…</span>
         </button>
 
+        <span class="bridge-sep" id="bridge-l2-l3" aria-hidden="true">→</span>
+
         <button id="btn-layer-exec" class="layer-tab" type="button" data-layer="execution">
           <span class="layer-idx">03</span>
           <span class="layer-name">产出验收</span>
+          <span id="l3-status-badge" class="layer-badge">待连接</span>
         </button>
       </nav>
 
       <div class="studio-right">
+        <button id="btn-studio-models" class="studio-btn" type="button" title="扫描本机可用模型与 CLI，查看三层 Agent 智能推荐">
+          <span>模型中心</span>
+          <span id="models-count-pill" class="count-dot">0</span>
+        </button>
+        <button id="btn-studio-plugins" class="studio-btn" type="button" title="管理与扩展游戏引擎插件（Unity / Godot / Unreal 等）">
+          <span>引擎插件</span>
+          <span id="plugins-count-pill" class="count-dot">1</span>
+        </button>
         <div class="links-wrap">
           <button id="btn-links-toggle" class="studio-btn" type="button" aria-expanded="false">
             <span>全部项目</span>
@@ -47,14 +60,13 @@
             <div class="popover-head">
               <div>
                 <strong>我的项目</strong>
-                <span class="popover-sub">在策划、制作与验收阶段间快速切换</span>
+                <span class="popover-sub">在策划、制作排程与产出验收间同步切换</span>
               </div>
               <button id="btn-links-refresh" class="studio-btn btn-xs" type="button">刷新</button>
             </div>
             <div id="links-list" class="links-list"></div>
           </div>
         </div>
-        <button id="btn-studio-models" class="studio-btn" type="button">模型设置</button>
       </div>
     </header>
 
@@ -72,6 +84,12 @@
         title="制作排程"
       ></iframe>
       <iframe id="frame-execution" class="layer-frame" title="产出验收"></iframe>
+
+      <!-- 统一模型中心（动态本地扫描 + 三层 Agent 推荐，直接内嵌在 Studio 工作台，统一视觉） -->
+      <section id="panel-models" class="studio-panel hidden" aria-label="动态模型中心"></section>
+
+      <!-- 游戏引擎插件管理面板 -->
+      <section id="panel-plugins" class="studio-panel hidden" aria-label="游戏引擎插件中心"></section>
     </main>
 
     <div id="studio-toast-root" class="studio-toast-root"></div>

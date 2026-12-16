@@ -1402,9 +1402,95 @@ body.in-studio .table-corners {
 
 body.in-studio .app-shell {
   max-width: 1380px;
-  padding: 16px 34px 26px;
+  padding: 16px 34px 28px;
+}
+
+body.in-studio .topbar {
+  padding-bottom: 12px;
+  margin-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+body.in-studio.execution-only .brand-suit,
+body.in-studio.execution-only .brand-title,
+body.in-studio.execution-only #hdr-spec-version,
+body.in-studio.execution-only .meta-sep,
+body.in-studio.execution-only #hdr-project-state {
+  display: none !important;
 }
 
 body.execution-only #tab-execution {
   padding-top: 4px;
+}
+
+/* 统一第三层产出验收卡片、概览与操作栏视觉语言，与一二层沉静牌桌完全对齐 */
+.exec-overview {
+  background: linear-gradient(175deg, var(--surface-top) 0%, var(--surface) 100%);
+  border: 1px solid var(--gold-border-soft);
+  border-radius: var(--radius-card);
+  padding: 16px 20px;
+  margin-bottom: 14px;
+}
+.exec-overview h1,
+.exec-overview h2 {
+  font-size: 16px !important;
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.02em;
+}
+.exec-rollup > div {
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 8px 14px;
+  min-width: 110px;
+}
+.exec-rollup dd {
+  font-size: 22px !important;
+  color: var(--gold);
+}
+.exec-group {
+  background: linear-gradient(175deg, var(--surface-top) 0%, var(--surface) 100%) !important;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-panel);
+  padding: 14px 16px;
+  transition: border-color 140ms ease;
+}
+.exec-group:hover {
+  border-color: var(--gold-border-soft);
+}
+.exec-item,
+.exec-package,
+.exec-discipline {
+  background: linear-gradient(175deg, var(--surface-top) 0%, var(--surface) 100%) !important;
+  border: 1px solid var(--border) !important;
+  border-radius: var(--radius-panel) !important;
+  padding: 14px 16px !important;
+}
+.exec-state {
+  font-size: 11.5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--gold-soft);
+  border: 1px solid var(--gold-border-soft);
+  color: var(--gold-bright);
+}
+.exec-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.exec-empty {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  color: var(--text-sub);
+}
+.btn-emerald,
+.btn-primary {
+  background: linear-gradient(180deg, var(--gold-bright) 0%, var(--gold) 100%) !important;
+  border-color: var(--gold-bright) !important;
+  color: #151411 !important;
+  font-weight: 600;
 }

@@ -12,6 +12,8 @@ from urllib.parse import unquote, urlparse, urlsplit
 from deliberation.engine import DeliberationEngine
 from deliberation.schemas import DeliberationError, DeltaRfcInput
 from deliberation.server import DeliberationRequestHandler
+from engine_plugins.contracts import PluginValidationError
+from engine_plugins.registry import get_engine_plugin_registry
 from execution_plane.server import ExecutionRequestHandler, StandaloneExecutionRuntime
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.schemas import OrchestratorError
@@ -20,6 +22,7 @@ from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
 STUDIO_STATIC = {
     "/": "index.html",
     "/index.html": "index.html",
+    "/theme.css": "theme.css",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
 }
@@ -280,6 +283,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             )
 
         handoff_root = o_eng._resolve_root(o_eng.config.get("handoff_root", "handoff/"))
+        l3_projects: List[str] = []
+        l3_connected = False
+        if srv.execution_runtime is not None:
+            l3_connected = True
+            l3_projects = srv.execution_runtime.list_projects()
+        elif srv.execution_url:
+            l3_connected, l3_projects = self._probe_execution_projects(srv.execution_url)
+
+        plugin_reg = get_engine_plugin_registry(o_eng.base_dir)
+        plugin_list = plugin_reg.list_plugins(enabled_only=True)
+        pool_models = [
+            m for m in d_eng.model_pool.models
+            if m.get("enabled") and m.get("available", True) and m.get("modality", "chat") == "chat"
+        ]
+
         return {
             "mode": "mock" if (d_eng.is_mock_mode() and o_eng.is_mock_mode()) else "live",
             "deliberation_mock": d_eng.is_mock_mode(),
@@ -290,7 +308,132 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "fixtures": discover_fixtures(o_eng.base_dir, handoff_root=handoff_root),
                 "count": len(l2_items),
             },
+            "execution": {
+                "connected": l3_connected,
+                "projects": l3_projects,
+                "count": len(l3_projects),
+                "url": srv.execution_url or ("in-process" if srv.execution_runtime is not None else None),
+            },
+            "models_summary": {
+                "enabled_count": len(pool_models),
+                "has_live_models": bool(pool_models),
+                "strategy": d_eng.model_pool.strategy,
+            },
+            "engine_plugins_summary": {
+                "default_plugin_id": plugin_reg.default_plugin_id,
+                "enabled_count": len(plugin_list),
+            },
             "links": links,
+        }
+
+    def _probe_execution_projects(self, execution_url: str) -> Tuple[bool, List[str]]:
+        parsed = urlsplit(execution_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8081
+        conn = HTTPConnection(host, port, timeout=1.5)
+        try:
+            conn.request("GET", "/api/health")
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                return False, []
+            data = json.loads(raw.decode("utf-8"))
+            projs = data.get("projects") if isinstance(data, dict) else []
+            return True, [str(x) for x in projs] if isinstance(projs, list) else []
+        except Exception:
+            return False, []
+        finally:
+            conn.close()
+
+    def _load_handoff_in_execution(self, target_dir: Path) -> bool:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        if srv.execution_runtime is not None:
+            try:
+                srv.execution_runtime.load_handoff(target_dir)
+                return True
+            except Exception:
+                return False
+        if srv.execution_url:
+            parsed = urlsplit(srv.execution_url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or 8081
+            origin = f"http://{host}:{port}"
+            payload = json.dumps({"handoff_dir": str(target_dir.resolve())}, ensure_ascii=False).encode("utf-8")
+            conn = HTTPConnection(host, port, timeout=15)
+            try:
+                conn.request(
+                    "POST",
+                    "/execution/api/projects/load",
+                    body=payload,
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                )
+                resp = conn.getresponse()
+                resp.read()
+                return resp.status == 200
+            except Exception:
+                return False
+            finally:
+                conn.close()
+        return False
+
+    def _sync_default_execution_roster_over_http(self, execution_url: str, roster: Dict[str, Any]) -> bool:
+        parsed = urlsplit(execution_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8081
+        origin = f"http://{host}:{port}"
+        payload = json.dumps({"roster": roster}, ensure_ascii=False).encode("utf-8")
+        conn = HTTPConnection(host, port, timeout=15)
+        try:
+            conn.request(
+                "POST",
+                "/execution/api/ai-settings/default",
+                body=payload,
+                headers={"Content-Type": "application/json", "Origin": origin},
+            )
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status == 200
+        except Exception:
+            return False
+        finally:
+            conn.close()
+
+    def _sync_pool_to_l2_and_l3(self, *, project_id: str = "", force_mock: Optional[bool] = None) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+
+        has_live = d_eng.model_pool.has_enabled_live_models()
+        effective_mock = bool(force_mock) if force_mock is not None else (not has_live or d_eng.is_mock_mode())
+        if not has_live:
+            effective_mock = True
+        exec_mode = "mock" if effective_mock else "api"
+
+        orch_agents = d_eng.model_pool.expand_orchestrator_workers()
+        o_eng.qa_registry.apply_settings({"agents": orch_agents, "force_mock": effective_mock})
+
+        default_roster = d_eng.model_pool.expand_execution_roster(mode=exec_mode)
+        updated_l3: List[str] = []
+        if srv.execution_runtime is not None:
+            try:
+                res = srv.execution_runtime.set_default_roster(default_roster)
+                updated_l3 = list(res.get("updated_projects") or [])
+            except Exception:
+                pass
+        elif srv.execution_url:
+            self._sync_default_execution_roster_over_http(srv.execution_url, default_roster)
+            target_pids = [project_id] if project_id else [p["project_id"] for p in o_eng.list_projects()]
+            for pid in target_pids:
+                if self._sync_execution_ai_over_http(
+                    srv.execution_url,
+                    pid,
+                    lambda r, _m=exec_mode: d_eng.model_pool.expand_execution_roster(r, mode=_m),
+                ):
+                    updated_l3.append(pid)
+        return {
+            "orchestrator": len(orch_agents),
+            "execution_mode": exec_mode,
+            "execution_projects": updated_l3,
         }
 
     def _handle_handoff_to_orchestrator(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -301,6 +444,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         project_id = str(body.get("project_id", "")).strip()
         raw_dir = str(body.get("handoff_dir", "")).strip()
         force_new = bool(body.get("force_new_project", False))
+        auto_start = bool(body.get("auto_start", False))
+        req_engine_plugin = str(body.get("engine_plugin_id") or "").strip() or None
 
         target_dir: Optional[Path] = None
         if raw_dir:
@@ -314,8 +459,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     f"项目 {project_id} 尚未完成 Step 5 定稿冻结，请先点击「确认定稿并导出」。",
                 )
             target_dir = Path(d_sess.frozen_handoff_dir)
+            if not req_engine_plugin and d_sess.boundary and d_sess.boundary.preferred_engine_plugin:
+                req_engine_plugin = d_sess.boundary.preferred_engine_plugin
         else:
             raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 project_id 或 handoff_dir 参数。")
+
+        if not req_engine_plugin and project_id:
+            try:
+                d_sess_hint = d_eng.store.load_session(project_id)
+                if d_sess_hint and d_sess_hint.boundary and d_sess_hint.boundary.preferred_engine_plugin:
+                    req_engine_plugin = d_sess_hint.boundary.preferred_engine_plugin
+            except Exception:
+                pass
 
         if not target_dir.exists():
             raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", f"交接包目录不存在: {target_dir.as_posix()}")
@@ -324,12 +479,38 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             target_dir,
             force_new_project=force_new,
             auxiliary_mode=body.get("auxiliary_mode"),
+            engine_plugin_id=req_engine_plugin,
         )
+
+        # 同步加载交接包到第三层执行层，并把当前模型池热同步到 L2 & L3
+        l3_loaded = self._load_handoff_in_execution(target_dir)
+        model_sync: Dict[str, Any] = {}
+        if d_eng.model_pool.has_enabled_live_models() and not d_eng.is_mock_mode():
+            model_sync = self._sync_pool_to_l2_and_l3(project_id=o_sess.project_id, force_mock=False)
+
+        auto_started = False
+        dispatched_groups: List[str] = []
+        if auto_start:
+            if o_sess.project_state.value == "AWAITING_TECH_CONFIRM":
+                g1_body: Dict[str, Any] = {"actor": "human_director", "note": "从策划定稿一键启动编排"}
+                if req_engine_plugin:
+                    g1_body["engine_plugin_id"] = req_engine_plugin
+                o_sess = o_eng.apply_gate_decision(o_sess.project_id, "G1", g1_body)
+            if o_sess.project_state.value == "RUNNING":
+                disp = o_eng.dispatch_ready_groups(o_sess.project_id)
+                dispatched_groups = list(disp.get("dispatched_groups") or [])
+                o_sess = o_eng.get_session(o_sess.project_id)
+                auto_started = True
+
         return {
             "load_mode": load_mode,
             "project_id": o_sess.project_id,
             "spec_version": o_sess.spec_version,
             "handoff_dir": target_dir.as_posix(),
+            "l3_loaded": l3_loaded,
+            "auto_started": auto_started,
+            "dispatched_groups": dispatched_groups,
+            "model_sync": model_sync,
             "session": o_sess.model_dump(mode="json"),
         }
 
@@ -518,6 +699,47 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         return {"library": d_eng.get_model_library(), "applied": applied}
 
+    def _handle_apply_model_pool(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        snap = d_eng.apply_model_pool(body)
+        effective_mock = bool((snap.get("applied") or {}).get("effective_mock", False))
+        l23 = self._sync_pool_to_l2_and_l3(
+            project_id=str(body.get("project_id") or "").strip(),
+            force_mock=effective_mock,
+        )
+        snap["applied"] = {**(snap.get("applied") or {}), **l23}
+        return snap
+
+    def _handle_engine_plugins_get(self, *, probe_env: bool = True) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        reg = get_engine_plugin_registry(srv.orchestrator_engine.base_dir)
+        return reg.get_snapshot(probe_env=probe_env)
+
+    def _handle_engine_plugins_configure(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        reg = get_engine_plugin_registry(srv.orchestrator_engine.base_dir)
+        action = str(body.get("action") or "").strip().lower()
+        pid = str(body.get("plugin_id") or "").strip().lower()
+        if action == "set_default":
+            return reg.set_default(pid)
+        if action == "set_enabled":
+            return reg.set_enabled(pid, bool(body.get("enabled", True)))
+        raise PluginValidationError("ERR_PLUGIN_ACTION", f"不支持的插件操作: {action}")
+
+    def _handle_engine_plugins_scaffold(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        reg = get_engine_plugin_registry(srv.orchestrator_engine.base_dir)
+        return reg.scaffold_plugin(
+            str(body.get("plugin_id") or ""),
+            name=str(body.get("name") or ""),
+            engine_family=str(body.get("engine_family") or "custom"),
+            author=str(body.get("author") or "team-developer"),
+            default_platform=str(body.get("default_platform") or "desktop"),
+            default_language=str(body.get("default_language") or "gdscript"),
+            default_render=str(body.get("default_render") or "2d"),
+        )
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -565,8 +787,24 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self._build_studio_status())
                 return
 
+            if path == "/api/studio/model-pool":
+                from urllib.parse import parse_qs
+
+                qs = parse_qs(parsed.query)
+                do_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, srv.deliberation_engine.get_model_pool(refresh=do_refresh))
+                return
+
+            if path == "/api/studio/engine-plugins":
+                from urllib.parse import parse_qs
+
+                qs = parse_qs(parsed.query)
+                probe_env = (qs.get("probe") or ["1"])[0] not in ("0", "false", "no")
+                self._send_json(200, self._handle_engine_plugins_get(probe_env=probe_env))
+                return
+
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
-        except (DeliberationError, OrchestratorError) as exc:
+        except (DeliberationError, OrchestratorError, PluginValidationError) as exc:
             self._send_error_json(400, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
@@ -618,8 +856,34 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, self._handle_apply_model_library(body))
                 return
 
+            if path == "/api/studio/model-pool/refresh":
+                self._send_json(200, srv.deliberation_engine.refresh_model_pool(body))
+                return
+
+            if path == "/api/studio/model-pool/apply":
+                self._send_json(200, self._handle_apply_model_pool(body))
+                return
+
+            if path == "/api/studio/model-pool/test":
+                self._send_json(200, srv.deliberation_engine.test_agent_connection(body))
+                return
+
+            if path == "/api/studio/engine-plugins/reload":
+                reg = get_engine_plugin_registry(srv.orchestrator_engine.base_dir)
+                reg.reload()
+                self._send_json(200, reg.get_snapshot(probe_env=True))
+                return
+
+            if path == "/api/studio/engine-plugins/configure":
+                self._send_json(200, self._handle_engine_plugins_configure(body))
+                return
+
+            if path == "/api/studio/engine-plugins/scaffold":
+                self._send_json(200, self._handle_engine_plugins_scaffold(body))
+                return
+
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到接口: {path}")
-        except (DeliberationError, OrchestratorError) as exc:
+        except (DeliberationError, OrchestratorError, PluginValidationError) as exc:
             self._send_error_json(400, exc.code, exc.message, exc.details)
         except ValueError as exc:
             self._send_error_json(400, "ERR_BAD_REQUEST", str(exc))

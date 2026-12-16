@@ -12,6 +12,17 @@ from .cli_client import (
     extract_json_object,
     resolve_cli_executable,
 )
+from .discovery import (
+    CLI_METADATA,
+    DEFAULT_LMSTUDIO_BASE,
+    DEFAULT_OLLAMA_HOST,
+    discover_local_ecosystem,
+    probe_lmstudio,
+    probe_local_clis,
+    probe_magpie_gateway,
+    probe_ollama,
+    probe_openai_compat_endpoint,
+)
 from .http_client import (
     DEFAULT_MAGPIE_API_BASE,
     MODEL_PRICING_PER_1M,
@@ -27,7 +38,10 @@ from .http_client import (
 )
 
 __all__ = [
+    "CLI_METADATA",
+    "DEFAULT_LMSTUDIO_BASE",
     "DEFAULT_MAGPIE_API_BASE",
+    "DEFAULT_OLLAMA_HOST",
     "GENERIC_MODEL_PLACEHOLDERS",
     "MODEL_PRICING_PER_1M",
     "RUNTIME_DEFAULT_ENV_KEYS",
@@ -39,6 +53,7 @@ __all__ = [
     "build_llm_http_request",
     "detect_local_magpie",
     "detect_local_runtimes",
+    "discover_local_ecosystem",
     "extract_json_object",
     "extract_llm_content",
     "extract_usage_and_cost",
@@ -46,6 +61,11 @@ __all__ = [
     "is_retryable_http_error",
     "is_loopback_url",
     "open_http_request",
+    "probe_lmstudio",
+    "probe_local_clis",
+    "probe_magpie_gateway",
+    "probe_ollama",
+    "probe_openai_compat_endpoint",
     "resolve_cli_executable",
     "resolve_provider_api_key",
 ]

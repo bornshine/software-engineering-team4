@@ -1,0 +1,191 @@
+"""Core contracts and base classes for extensible Game Engine Plugins.
+
+Third-party or team-authored engine plugins (Godot, Unity, Unreal, Cocos, Phaser,
+PyGame, RPG Maker, etc.) subclass `GameEnginePlugin` and ship a `plugin.yaml`
+manifest inside `plugins/engines/<plugin-dir>/` (or register via Python entry points).
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
+
+PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+
+class PluginValidationError(Exception):
+    """Raised when a game engine plugin manifest or class fails validation."""
+
+    def __init__(self, code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+
+class EngineCapabilities(BaseModel):
+    """Structured capability flags advertised by a game engine plugin."""
+
+    model_config = ConfigDict(extra="allow")
+
+    dimensions: List[Literal["2d", "2.5d", "3d"]] = Field(default_factory=lambda: ["2d"])
+    headless_replay: bool = False
+    auto_build: bool = False
+    auto_test: bool = False
+    asset_formats: List[str] = Field(default_factory=lambda: ["png", "svg"])
+    audio_formats: List[str] = Field(default_factory=lambda: ["wav", "ogg"])
+    script_extensions: List[str] = Field(default_factory=list)
+
+
+class EngineEnvironmentStatus(BaseModel):
+    """Result of probing whether this engine's local CLI / SDK toolchain is installed."""
+
+    detected: bool = False
+    tool_name: str = ""
+    executable_path: str = ""
+    version: str = ""
+    missing_tools: List[str] = Field(default_factory=list)
+    install_hint: str = ""
+    notes: str = ""
+
+
+class EnginePluginManifest(BaseModel):
+    """Declarative metadata loaded from `plugin.yaml` / `plugin.json` or returned by a plugin."""
+
+    model_config = ConfigDict(extra="allow")
+
+    schema_version: str = "engine_plugin/v1"
+    plugin_id: str
+    name: str
+    version: str = "0.1.0"
+    engine_family: str = "custom"
+    description: str = ""
+    author: str = "community"
+    homepage: str = ""
+    entry_point: str = "plugin.py:Plugin"
+    supported_scope_tiers: List[str] = Field(
+        default_factory=lambda: ["micro_2d", "indie_stylized_2d", "indie_light_25d"]
+    )
+    default_platform: str = "desktop"
+    default_language: str = "gdscript"
+    default_render: str = "2d"
+    data_format: Literal["yaml", "json"] = "yaml"
+    capabilities: EngineCapabilities = Field(default_factory=EngineCapabilities)
+    config_schema: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("plugin_id")
+    @classmethod
+    def _validate_plugin_id(cls, value: str) -> str:
+        clean = (value or "").strip().lower()
+        if not PLUGIN_ID_RE.match(clean):
+            raise ValueError(
+                f"plugin_id '{value}' 非法：仅允许小写字母、数字、连字符和下划线（2~64 字符）。"
+            )
+        return clean
+
+
+class DeliberationGuidance(BaseModel):
+    """Engine-specific high-level guidance injected into Layer 1 without leaking HOW into specs."""
+
+    plugin_id: str
+    engine_name: str
+    recommended_scope_tiers: List[str] = Field(default_factory=list)
+    art_constraints: List[str] = Field(default_factory=list)
+    audio_constraints: List[str] = Field(default_factory=list)
+    system_constraints: List[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class GameEnginePlugin(ABC):
+    """
+    游戏引擎插件抽象基类（供外部开发者实现 Unity / Godot / Unreal / Cocos / Phaser 等具体引擎插件）。
+
+    接入方式：
+    1. 在 `plugins/engines/<your-engine>/` 下放置 `plugin.yaml` 和 `plugin.py`；
+    2. 继承 `GameEnginePlugin` 并实现 `manifest()` 与 `build_tech_profile()`（其余钩子均提供默认实现，可按需覆盖）；
+    3. 在工作台「引擎插件」面板点击「刷新扫描插件」即可热加载生效。
+    """
+
+    @abstractmethod
+    def manifest(self) -> EnginePluginManifest:
+        """返回插件声明元数据。"""
+
+    def detect_environment(self) -> EngineEnvironmentStatus:
+        """探测本机是否已安装该引擎的命令行或构建工具（子类可覆盖）。"""
+        meta = self.manifest()
+        return EngineEnvironmentStatus(
+            detected=False,
+            tool_name=meta.engine_family,
+            notes="该插件未实现本机环境探测钩子。",
+        )
+
+    def get_deliberation_guidance(self, scope_tier: str = "indie_stylized_2d") -> DeliberationGuidance:
+        """第一层策划期参考约束（纯边界与资产格式建议，不引入具体代码实现细节）。"""
+        meta = self.manifest()
+        return DeliberationGuidance(
+            plugin_id=meta.plugin_id,
+            engine_name=meta.name,
+            recommended_scope_tiers=list(meta.supported_scope_tiers),
+            art_constraints=[f"推荐美术资源格式：{', '.join(meta.capabilities.asset_formats)}"],
+            audio_constraints=[f"推荐音频资源格式：{', '.join(meta.capabilities.audio_formats)}"],
+            system_constraints=[f"目标平台：{meta.default_platform} / 渲染管线：{meta.default_render}"],
+            notes=meta.description,
+        )
+
+    @abstractmethod
+    def build_tech_profile(
+        self,
+        bundle: HandoffBundle,
+        *,
+        engine_config: Optional[Dict[str, Any]] = None,
+    ) -> TechProfile:
+        """第二层 B-1 / G1 阶段：根据第一层交接包生成该引擎专属的 TechProfile 提案。"""
+
+    def get_task_writable_paths(
+        self,
+        kind: TaskKind,
+        req_id: Optional[str] = None,
+        gdd_ref: Optional[str] = None,
+    ) -> Optional[List[str]]:
+        """
+        可选覆盖：为第二/三层各工种任务返回引擎特定的写域路径白名单。
+        返回 None 表示沿用平台标准 `game/` 目录规范。
+        """
+        return None
+
+    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+        """
+        可选覆盖：在 TECH-001 激活后向项目主工作区注入引擎专属自动化验收/回放夹具。
+        返回修改或新增的相对文件路径列表。
+        """
+        return []
+
+    def get_execution_prompt_addon(self, task_kind: str, tech_profile: TechProfile) -> str:
+        """
+        第三层执行期：向 AI 生产/验收 Agent 追加的引擎专属上下文与工程规范说明。
+        """
+        meta = self.manifest()
+        return (
+            f"目标游戏引擎插件：{meta.name} ({meta.plugin_id}, v{meta.version})。"
+            f"目标平台={tech_profile.platform}，开发语言={tech_profile.language}，"
+            f"渲染后端={tech_profile.render}，数据格式={tech_profile.data_format}。"
+            f"所有产出必须严格遵循 tech_profile.directories 中的目录结构。"
+        )
+
+    def validate_artifact_files(
+        self,
+        task_kind: str,
+        files: Dict[str, bytes],
+        workspace: Path,
+    ) -> List[str]:
+        """
+        可选覆盖：执行引擎特定的静态文件校验。
+        返回错误描述列表；返回空列表表示校验通过。
+        """
+        return []

@@ -1,0 +1,182 @@
+"""Built-in reference Game Engine Plugin: Web Canvas2D / Pixi 2.5D + TypeScript."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+from typing import Any, Dict, List, Optional
+
+from se_contracts.schemas import HandoffBundle, SessionState, TechProfile
+from se_contracts.state_owner import atomic_write_text
+
+from engine_plugins.contracts import (
+    DeliberationGuidance,
+    EngineCapabilities,
+    EngineEnvironmentStatus,
+    EnginePluginManifest,
+    GameEnginePlugin,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+REPLAY_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "scenario_replay.mjs"
+HARNESS_REL_PATH = "game/tools/scenario_replay.mjs"
+CANONICAL_REPLAY_CMD = "npm run replay -- {scenario_file}"
+
+
+class WebCanvasTsPlugin(GameEnginePlugin):
+    """平台内置默认引擎插件（Web + TypeScript + Canvas2D / Pixi 2.5D）。"""
+
+    def manifest(self) -> EnginePluginManifest:
+        return EnginePluginManifest(
+            plugin_id="web-canvas-ts",
+            name="Web HTML5 / TypeScript (Canvas2D & Pixi)",
+            version="1.0.0",
+            engine_family="web",
+            description="内置默认 Web 轻量引擎插件：基于 TypeScript + Canvas2D / Pixi 2.5D 与 Node 无头场景回放。",
+            author="RJGC-Agent Built-in",
+            entry_point="engine_plugins.builtin.web_canvas_ts.plugin:WebCanvasTsPlugin",
+            supported_scope_tiers=["micro_2d", "indie_stylized_2d", "indie_light_25d"],
+            default_platform="web",
+            default_language="typescript",
+            default_render="canvas2d",
+            data_format="yaml",
+            capabilities=EngineCapabilities(
+                dimensions=["2d", "2.5d"],
+                headless_replay=True,
+                auto_build=True,
+                auto_test=True,
+                asset_formats=["svg", "png", "webp"],
+                audio_formats=["wav", "ogg", "mp3"],
+                script_extensions=[".ts", ".tsx", ".mjs", ".js"],
+            ),
+            config_schema={
+                "render_override": {
+                    "type": "string",
+                    "enum": ["canvas2d", "pixi_25d", "webgl2"],
+                    "description": "可选覆盖渲染后端",
+                }
+            },
+        )
+
+    def detect_environment(self) -> EngineEnvironmentStatus:
+        node_path = shutil.which("node.exe") or shutil.which("node")
+        npm_path = shutil.which("npm.cmd") or shutil.which("npm")
+        missing: List[str] = []
+        if not node_path:
+            missing.append("node")
+        if not npm_path:
+            missing.append("npm")
+        ver = ""
+        if node_path:
+            try:
+                out = subprocess.run(
+                    [node_path, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                ver = (out.stdout or "").strip()
+            except Exception:
+                ver = ""
+        return EngineEnvironmentStatus(
+            detected=bool(node_path and npm_path),
+            tool_name="Node.js / npm",
+            executable_path=node_path or "",
+            version=ver,
+            missing_tools=missing,
+            install_hint="安装 Node.js 18+ (https://nodejs.org) 以启用本地构建与无头场景回放。",
+            notes="内置默认 Web 引擎插件，支持零外部引擎安装的浏览器试玩与自动化验收。",
+        )
+
+    def get_deliberation_guidance(self, scope_tier: str = "indie_stylized_2d") -> DeliberationGuidance:
+        return DeliberationGuidance(
+            plugin_id="web-canvas-ts",
+            engine_name="Web HTML5 / TypeScript (Canvas2D & Pixi)",
+            recommended_scope_tiers=["micro_2d", "indie_stylized_2d", "indie_light_25d"],
+            art_constraints=["优先矢量 SVG 或透明底 PNG 精灵图，控制单包体积以便浏览器秒开"],
+            audio_constraints=["使用短循环 WAV/OGG 声景与事件触发音效，适配 Web Audio API"],
+            system_constraints=["逻辑层与渲染层解耦，确保纯状态机可在 Node.js 无头回放验证"],
+            notes="适合 2D 叙事、卡牌策略、轻量解谜与快速 Web 试玩验证。",
+        )
+
+    def build_tech_profile(
+        self,
+        bundle: HandoffBundle,
+        *,
+        engine_config: Optional[Dict[str, Any]] = None,
+    ) -> TechProfile:
+        cfg = dict(engine_config or {})
+        nfr = bundle.system_requirements.global_constraints.get("non_functional_targets", {})
+        default_render = "canvas2d" if bundle.manifest.scope_tier != "indie_light_25d" else "pixi_25d"
+        render = str(cfg.get("render_override") or default_render)
+        return TechProfile(
+            engine_plugin_id="web-canvas-ts",
+            engine_config=cfg,
+            platform="web",
+            language="typescript",
+            render=render,
+            data_format="yaml",
+            directories={
+                "systems": "game/src/systems/",
+                "narrative": "game/data/narrative/",
+                "art": "game/assets/art/",
+                "audio": "game/assets/audio/",
+                "modules": "game/src/modules/",
+                "generated": "game/src/generated/",
+            },
+            runtime_harness={
+                "build": "npm run build",
+                "unit_test": "npm test",
+                "scenario_replay": CANONICAL_REPLAY_CMD,
+                "perf_probe": f"npm run perf -- --fps {nfr.get('target_frame_rate_hz', 60)} --seconds 30",
+                "save_load_roundtrip": "npm run saveload-check",
+                "render_preview": (
+                    f"npm run preview -- {{asset_file}} --size {nfr.get('min_supported_resolution', '1280x720')}"
+                ),
+            },
+        )
+
+    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+        modified: List[str] = []
+        if not REPLAY_TEMPLATE_PATH.is_file():
+            return modified
+
+        target_harness = workspace / HARNESS_REL_PATH
+        target_harness.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target_harness, REPLAY_TEMPLATE_PATH.read_text(encoding="utf-8"))
+        modified.append(HARNESS_REL_PATH)
+
+        pkg_path = workspace / "game" / "package.json"
+        pkg: dict = {}
+        if pkg_path.is_file():
+            try:
+                loaded = json.loads(pkg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    pkg = loaded
+            except Exception:
+                pkg = {}
+        pkg.setdefault("name", session.project_id)
+        pkg.setdefault("version", "0.1.0")
+        pkg.setdefault("private", True)
+        scripts = dict(pkg.get("scripts") or {})
+        scripts["replay"] = "node tools/scenario_replay.mjs"
+        pkg["scripts"] = scripts
+        pkg_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(pkg_path, json.dumps(pkg, ensure_ascii=False, indent=2) + "\n")
+        modified.append("game/package.json")
+
+        if session.tech_profile is not None:
+            harness_cfg = dict(session.tech_profile.runtime_harness or {})
+            harness_cfg["scenario_replay"] = CANONICAL_REPLAY_CMD
+            session.tech_profile.runtime_harness = harness_cfg
+        return modified
+
+    def get_execution_prompt_addon(self, task_kind: str, tech_profile: TechProfile) -> str:
+        base = super().get_execution_prompt_addon(task_kind, tech_profile)
+        return (
+            f"{base} Web/TS 引擎规范：系统逻辑输出可被 Node 场景回放器执行的 JSON/TS 模块，"
+            f"严禁在纯逻辑文件中强依赖 window/document 全局对象。"
+        )

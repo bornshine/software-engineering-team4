@@ -32,12 +32,14 @@ GENERIC_MODEL_PLACEHOLDERS = {
 }
 
 RUNTIME_EXE_CANDIDATES: Dict[str, List[str]] = {
+    "agy-cli": ["agy.exe", "agy.EXE", "agy.cmd", "agy.bat", "agy"],
     "gemini-cli": ["gemini.cmd", "gemini.exe", "gemini.bat", "gemini"],
     "claude-cli": ["claude.cmd", "claude.exe", "claude.bat", "claude"],
     "codex-cli": ["codex.exe", "codex.cmd", "codex.bat", "codex"],
 }
 
 RUNTIME_DEFAULT_ENV_KEYS: Dict[str, List[str]] = {
+    "agy-cli": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "gemini-cli": [
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
@@ -101,7 +103,7 @@ def detect_local_magpie() -> Dict[str, Any]:
 def detect_local_runtimes() -> Dict[str, Any]:
     """Detect locally installed agent CLIs, Magpie gateway, and API key presence (booleans only)."""
     clis: List[Dict[str, Any]] = []
-    for rt in ("gemini-cli", "claude-cli", "codex-cli"):
+    for rt in ("agy-cli", "gemini-cli", "claude-cli", "codex-cli"):
         exe = resolve_cli_executable(rt)
         clis.append({"runtime": rt, "installed": bool(exe), "path": exe or ""})
     env_keys = [
@@ -259,8 +261,23 @@ class CliLlmClient:
         *,
         codex_out_file: Optional[Path] = None,
         structured_only: bool = False,
+        agy_prompt: Optional[str] = None,
+        timeout_sec: int = 180,
     ) -> List[str]:
         use_model = self._clean_model()
+        if self.runtime == "agy-cli":
+            cmd = [
+                exe,
+                "--output-format",
+                "text",
+                "--disable-slash-commands",
+                "--print-timeout",
+                f"{max(15, int(timeout_sec))}s",
+            ]
+            if use_model:
+                cmd.extend(["--model", use_model])
+            cmd.extend(["-p", agy_prompt or ""])
+            return cmd
         if self.runtime == "gemini-cli":
             return [
                 exe,
@@ -315,16 +332,39 @@ class CliLlmClient:
             )
 
         codex_out: Optional[Path] = None
+        agy_prompt_file: Optional[Path] = None
         if self.runtime == "codex-cli":
             fd, tmp_name = tempfile.mkstemp(prefix="se_codex_", suffix=".txt")
             os.close(fd)
             codex_out = Path(tmp_name)
 
-        cmd = self._build_command(exe, codex_out_file=codex_out, structured_only=cwd is not None)
         prompt = (
             f"{system_prompt}\n\n"
             "请严格只输出一个合法 JSON 对象，不要输出额外解释文字或 Markdown 围栏。\n"
             f"输入载荷:\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
+        )
+        agy_prompt_arg: Optional[str] = None
+        stdin_payload: Optional[str] = prompt
+        if self.runtime == "agy-cli":
+            stdin_payload = None
+            if len(prompt) > 22000:
+                fd, tmp_p = tempfile.mkstemp(prefix="se_agy_prompt_", suffix=".txt")
+                os.close(fd)
+                agy_prompt_file = Path(tmp_p)
+                agy_prompt_file.write_text(prompt, encoding="utf-8")
+                agy_prompt_arg = (
+                    f"Read the complete instructions and input payload from {agy_prompt_file} "
+                    "and reply ONLY with the required raw JSON object."
+                )
+            else:
+                agy_prompt_arg = prompt
+
+        cmd = self._build_command(
+            exe,
+            codex_out_file=codex_out,
+            structured_only=cwd is not None,
+            agy_prompt=agy_prompt_arg,
+            timeout_sec=timeout_sec,
         )
         env = build_cli_env(
             self.runtime,
@@ -338,7 +378,7 @@ class CliLlmClient:
                 cmd,
                 cwd=cwd,
                 env=env,
-                stdin=subprocess.PIPE,
+                stdin=subprocess.PIPE if stdin_payload is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -346,7 +386,7 @@ class CliLlmClient:
                 errors="replace",
             )
             try:
-                stdout, stderr = proc.communicate(input=prompt, timeout=timeout_sec)
+                stdout, stderr = proc.communicate(input=stdin_payload, timeout=timeout_sec)
             except subprocess.TimeoutExpired:
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True)
@@ -400,5 +440,10 @@ class CliLlmClient:
             if codex_out is not None:
                 try:
                     codex_out.unlink(missing_ok=True)
+                except Exception:
+                    pass
+            if agy_prompt_file is not None:
+                try:
+                    agy_prompt_file.unlink(missing_ok=True)
                 except Exception:
                     pass

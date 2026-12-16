@@ -10,7 +10,7 @@ const executionBoard = (() => {
     system: "程序", narrative: "叙事", art: "美术", audio: "音频",
   };
   const actionLabels = {
-    dispatch: "开始本组制作", claim: "开始制作", submit: "生成并提交", approve: "批准通过", reject: "退回修改",
+    dispatch: "开始本组制作", autorun: "✦ 一键执行并交付本组", claim: "开始制作", submit: "生成并提交", approve: "批准通过", reject: "退回修改",
     revoke: "撤销批准", candidate: "打包待交付", deliver: "确认交付",
     receive: "运行集成检查", activate: "确认完成生效",
     rejectpackage: "退回任务包", rejectmilestone: "退回重验", resolve: "确认处理",
@@ -34,8 +34,8 @@ const executionBoard = (() => {
   let query = "";
   let pendingOnly = false;
 
-  const selected = (project, version) => project && version
-    ? { project, version, url: `/api/projects/${encodeURIComponent(project)}/execution` }
+  const selected = (project, version) => project
+    ? { project, version: version || null, url: `/api/projects/${encodeURIComponent(project)}/execution` }
     : null;
 
   const activeGroup = () => snapshot?.groups[selectedGroupId];
@@ -104,7 +104,8 @@ const executionBoard = (() => {
     if (!current) return;
     try {
       const data = await apiGet(current.url);
-      if (current !== selection || !visible || data.spec_version !== current.version) return;
+      if (current !== selection || !visible || (current.version && data.spec_version !== current.version)) return;
+      if (!current.version && data.spec_version) current.version = data.spec_version;
       if (snapshot && data.last_event_seq < snapshot.last_event_seq) return;
       if (force || !snapshot || data.last_event_seq > snapshot.last_event_seq
           || data.mutable !== snapshot.mutable || data.can_dispatch !== snapshot.can_dispatch
@@ -118,6 +119,7 @@ const executionBoard = (() => {
           || JSON.stringify(data.plan.groups) !== JSON.stringify(snapshot.plan.groups)) {
         snapshot = data;
         render();
+        emitL3Summary();
       } else {
         const age = board.querySelector("[data-review-age]");
         if (age) age.textContent = reviewAge(data.capacity.pending_review);
@@ -130,9 +132,33 @@ const executionBoard = (() => {
     }
   }
 
+  function emitL3Summary() {
+    if (!snapshot || typeof notifyStudio !== "function") return;
+    let total = 0;
+    let approved = 0;
+    let pending = 0;
+    for (const entry of snapshot.plan.groups || []) {
+      total += entry.expected_items || 0;
+      const g = snapshot.groups?.[entry.group_id];
+      for (const row of g?.progress || []) {
+        approved += row.approved || 0;
+        pending += row.pending || 0;
+      }
+    }
+    notifyStudio("studio:l3-state", {
+      project_id: selection?.project || null,
+      spec_version: snapshot.spec_version,
+      worker_mode: snapshot.worker_mode,
+      approved,
+      total,
+      pending,
+      groups_count: Object.keys(snapshot.groups || {}).length,
+    });
+  }
+
   const btn = (action, task = "", muted = false) =>
-    `<button type="button" class="btn btn-sm ${muted ? "" : "btn-emerald"}" data-exec-action="${action}" data-task="${esc(task)}"
-       ${busy || (!["dispatch", "sync"].includes(action) && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
+    `<button type="button" class="${muted ? "quiet-btn btn-xs" : "primary-btn btn-xs"}" data-exec-action="${action}" data-task="${esc(task)}"
+       ${busy || (!["dispatch", "sync", "autorun"].includes(action) && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
 
   function reviewAge(queue) {
     const age = queue.oldest_seconds;
@@ -169,7 +195,8 @@ const executionBoard = (() => {
         <p>包含 ${entry.task_ids.length} 项产出任务</p>
         ${entry.blockers.length ? `<p class="exec-unrun">等待前置分组完成：${esc(entry.blockers.join("、"))}</p>` : ""}
         ${entry.can_dispatch ? btn("dispatch", entry.group_id) : ""}
-        ${snapshot.groups[entry.group_id] ? `<button class="btn btn-sm" type="button" data-exec-action="select"
+        ${snapshot.groups[entry.group_id] && snapshot.groups[entry.group_id].mutable && !snapshot.groups[entry.group_id].delivery ? btn("autorun", entry.group_id) : ""}
+        ${snapshot.groups[entry.group_id] ? `<button class="quiet-btn btn-xs" type="button" data-exec-action="select"
           data-task="${esc(entry.group_id)}" aria-pressed="${entry.group_id === selectedGroupId}">查看产出</button>` : ""}
       </article>`).join("")}</div>
     </section>`;
@@ -549,6 +576,30 @@ const executionBoard = (() => {
     } else if (action === "refresh") {
       error = "";
       void refresh(true);
+    } else if (action === "autorun") {
+      if (busy || !selection) return;
+      busy = true;
+      error = "";
+      notice = "正在自动执行当前产出组并打包交付…";
+      render();
+      void apiPost(`${selection.url}/autorun`, {
+        group_id: button.dataset.task || selectedGroupId || undefined,
+        approve_pending: true,
+      })
+        .then((res) => {
+          if (res.snapshot) snapshot = res.snapshot;
+          notice = res.delivered
+            ? `已完成 ${res.group_id} 自动产出并交付给第二层编排验收！`
+            : `已推进 ${res.steps?.length || 0} 步执行操作`;
+          emitL3Summary();
+        })
+        .catch((err) => {
+          error = err.message;
+        })
+        .finally(() => {
+          busy = false;
+          render();
+        });
     } else if (action === "select") {
       selectedGroupId = button.dataset.task;
       render();
