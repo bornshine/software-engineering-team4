@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Optional, Tuple
 
 from .adapters.base import AdapterRegistry
+from .live_chat import LiveEmitter, safe_emit
 from .schemas import (
     CanonFactEntry,
     DeliberationError,
@@ -50,20 +51,115 @@ def _sanitize_deliverable_dict(
     default_req_id: str,
     default_tree_path: str,
     default_gdd_ref: str,
+    valid_gdd_ids: Optional[set[str]] = None,
+    valid_canon_ids: Optional[set[str]] = None,
+    state_meta: Optional[Dict[str, Dict[str, str]]] = None,
+    event_meta: Optional[Dict[str, Dict[str, str]]] = None,
+    force_discipline: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """清理真实 LLM 返回工种需求中的多余字段，确保匹配 DeliverableDraft(extra='forbid')。"""
+    """清理真实 LLM 返回工种需求中的多余字段与类型/引用漂移，确保匹配 DeliverableDraft 与第二层严格契约。"""
     src = raw if isinstance(raw, dict) else {}
     out = {k: v for k, v in src.items() if k in _DELIVERABLE_KEYS}
     out.setdefault("req_id", default_req_id)
-    if out.get("discipline") not in ("system", "narrative", "art", "audio"):
+    if force_discipline in ("system", "narrative", "art", "audio"):
+        out["discipline"] = force_discipline
+    elif out.get("discipline") not in ("system", "narrative", "art", "audio"):
         out["discipline"] = default_disc if default_disc in ("system", "narrative", "art", "audio") else "system"
     out.setdefault("tree_path", default_tree_path)
     out.setdefault("title", f"{out['req_id']} 交付需求")
-    out.setdefault("linked_gdd_ref", default_gdd_ref)
+
+    # 1.4 & 1.6: linked_gdd_ref 归一化（兼容 list / 分号拼接 / 非法占位如 GDD-GLOBAL）
+    raw_ref = out.get("linked_gdd_ref")
+    if isinstance(raw_ref, list):
+        raw_ref = raw_ref[0] if raw_ref else default_gdd_ref
+    ref_str = str(raw_ref or default_gdd_ref).strip()
+    for sep in (";", "；", ",", "，", " "):
+        if sep in ref_str:
+            ref_str = ref_str.split(sep)[0].strip()
+    if valid_gdd_ids and ref_str not in valid_gdd_ids:
+        ref_str = default_gdd_ref
+    out["linked_gdd_ref"] = ref_str or default_gdd_ref
+
     if out.get("priority") not in ("P0", "P1", "P2"):
         out["priority"] = "P0"
     if out.get("size_hint") not in ("S", "M", "L"):
         out["size_hint"] = "M"
+
+    # 1.6: canon_refs 白名单过滤
+    if "canon_refs" in out:
+        raw_canons = out.get("canon_refs")
+        if isinstance(raw_canons, str):
+            raw_canons = [raw_canons]
+        if isinstance(raw_canons, list):
+            cleaned_c = [str(c).strip() for c in raw_canons if str(c).strip()]
+            if valid_canon_ids is not None:
+                cleaned_c = [c for c in cleaned_c if c in valid_canon_ids]
+            out["canon_refs"] = list(dict.fromkeys(cleaned_c))
+        else:
+            out["canon_refs"] = []
+
+    st_map = state_meta or {}
+    ev_map = event_meta or {}
+
+    if out["discipline"] == "system":
+        # 2.5: 系统表剥离叙事/美术/音频侧字段
+        for foreign_k in ("linked_state_ids", "trigger_event_ids", "deliverable_spec", "reuse_group"):
+            out.pop(foreign_k, None)
+        # 1.5 & 2.1: exposed_state_ids 归一化为 {id, value_type, meaning}
+        norm_states: List[Dict[str, str]] = []
+        seen_st: set[str] = set()
+        for item in out.get("exposed_state_ids") or []:
+            if isinstance(item, str):
+                sid = item.strip()
+                meta = st_map.get(sid, {})
+                entry = {"id": sid, "value_type": meta.get("value_type", "number"), "meaning": meta.get("meaning", sid)}
+            elif isinstance(item, dict):
+                sid = str(item.get("id") or item.get("state_id") or "").strip()
+                meta = st_map.get(sid, {})
+                entry = {
+                    "id": sid,
+                    "value_type": str(item.get("value_type") or meta.get("value_type") or "number"),
+                    "meaning": str(item.get("meaning") or meta.get("meaning") or sid),
+                }
+            else:
+                continue
+            if entry["id"] and entry["id"] not in seen_st:
+                seen_st.add(entry["id"])
+                norm_states.append(entry)
+        out["exposed_state_ids"] = norm_states
+
+        # 1.5: emitted_event_ids 归一化为 {id, meaning}
+        norm_events: List[Dict[str, str]] = []
+        seen_ev: set[str] = set()
+        for item in out.get("emitted_event_ids") or []:
+            if isinstance(item, str):
+                eid = item.strip()
+                meta = ev_map.get(eid, {})
+                entry = {"id": eid, "meaning": meta.get("meaning", eid)}
+            elif isinstance(item, dict):
+                eid = str(item.get("id") or item.get("event_id") or "").strip()
+                meta = ev_map.get(eid, {})
+                entry = {"id": eid, "meaning": str(item.get("meaning") or meta.get("meaning") or eid)}
+            else:
+                continue
+            if entry["id"] and entry["id"] not in seen_ev and not entry["id"].startswith("IN_"):
+                seen_ev.add(entry["id"])
+                norm_events.append(entry)
+        out["emitted_event_ids"] = norm_events
+    else:
+        for sys_k in ("inputs", "business_rules", "edge_cases", "exposed_state_ids", "emitted_event_ids"):
+            out.pop(sys_k, None)
+        # 2.3: trigger_event_ids 剔除误填的 IN_* 输入与非法未声明事件
+        if "trigger_event_ids" in out and isinstance(out["trigger_event_ids"], list):
+            evs = [str(x).strip() for x in out["trigger_event_ids"] if str(x).strip() and not str(x).strip().startswith("IN_")]
+            if ev_map:
+                evs = [x for x in evs if x in ev_map]
+            out["trigger_event_ids"] = list(dict.fromkeys(evs))
+        if "linked_state_ids" in out and isinstance(out["linked_state_ids"], list):
+            sts = [str(x).strip() for x in out["linked_state_ids"] if str(x).strip()]
+            if st_map:
+                sts = [x for x in sts if x in st_map]
+            out["linked_state_ids"] = list(dict.fromkeys(sts))
     return out
 
 
@@ -72,6 +168,8 @@ def run_step3_tree_fill(
     skeleton: GameTreeSkeleton,
     canon_entries: List[CanonFactEntry],
     registry: AdapterRegistry,
+    *,
+    emit: Optional[LiveEmitter] = None,
 ) -> Step3State:
     """
     Step 3 · 沿同一棵冻结骨架树单遍填充：
@@ -81,6 +179,16 @@ def run_step3_tree_fill(
     - 3D：四工种各自通读归并后的整张纯需求表，独立生成全局 understanding_echo。
     """
     step3 = Step3State()
+    valid_gdd_ids = {s.gdd_id for s in skeleton.systems}
+    valid_canon_ids = {c.canon_id for c in canon_entries}
+    state_meta = {
+        s.id: {"value_type": s.value_type or "number", "meaning": s.meaning, "owner_sys": s.owner_sys}
+        for s in skeleton.symbol_registry.states
+    }
+    event_meta = {
+        e.id: {"meaning": e.meaning, "owner_sys": e.owner_sys}
+        for e in skeleton.symbol_registry.events
+    }
 
     # ---- 3A：并行填充 SYSTEMS/* ----
     def _fill_one_sys(sys_node: Any) -> SystemNodeFill:
@@ -114,12 +222,21 @@ def run_step3_tree_fill(
         if not resp.ok:
             raise DeliberationError("ERR_STEP3_SYS_FILL_FAILED", resp.error_message)
         d = resp.payload
+        raw_sys_deliv = d.get("system_deliverable")
+        if not isinstance(raw_sys_deliv, dict) or not raw_sys_deliv:
+            # 1.3: 响应缺少 system_deliverable 包装时从顶层兜底提取
+            raw_sys_deliv = {k: v for k, v in d.items() if k in _DELIVERABLE_KEYS}
         sys_deliv_raw = _sanitize_deliverable_dict(
-            d.get("system_deliverable") or {},
+            raw_sys_deliv,
             default_disc="system",
             default_req_id=sys_node.sys_id,
             default_tree_path=sys_node.tree_path,
             default_gdd_ref=sys_node.gdd_id,
+            valid_gdd_ids=valid_gdd_ids,
+            valid_canon_ids=valid_canon_ids,
+            state_meta=state_meta,
+            event_meta=event_meta,
+            force_discipline="system",
         )
         common_raws = [
             _sanitize_deliverable_dict(
@@ -128,6 +245,10 @@ def run_step3_tree_fill(
                 default_req_id=f"ART-{sys_node.sys_id.split('-')[-1]}",
                 default_tree_path=sys_node.tree_path,
                 default_gdd_ref=sys_node.gdd_id,
+                valid_gdd_ids=valid_gdd_ids,
+                valid_canon_ids=valid_canon_ids,
+                state_meta=state_meta,
+                event_meta=event_meta,
             )
             for x in d.get("common_deliverables", [])
             if isinstance(x, dict)
@@ -148,32 +269,28 @@ def run_step3_tree_fill(
             common_deliverables=[DeliverableDraft.model_validate(x) for x in common_raws],
         )
 
-    with ThreadPoolExecutor(max_workers=max(1, len(skeleton.systems))) as ex:
-        sys_fills = [f.result() for f in [ex.submit(_fill_one_sys, s) for s in skeleton.systems]]
-    for sf in sys_fills:
-        step3.system_fills[sf.sys_id] = sf
+    # ---- 3A + 3B：SYSTEMS/*、跨系统并发矩阵与 WORLD/* 无依赖，合并为单波次全并行执行 ----
+    all_leaves: List[Tuple[str, WorldSceneLeaf]] = [
+        (reg.shared_kit_summary, leaf) for reg in skeleton.world_regions for leaf in reg.leaves
+    ]
 
-    # 3A 收口：跨系统并发交互优先级矩阵
-    im_resp = registry.get("specialist:system").invoke(
-        "step3_interaction_matrix",
-        '汇总全部系统状态与事件，产出 system_interaction_matrix 锁死跨系统同帧并发仲裁规则。严格只输出一个合法 JSON 对象：{"rules": [{"pair": ["SYS-001", "SYS-002"], "concurrent_trigger": str, "resolution_rule": str}]}。',
-        {
-            "system_ids": [s.sys_id for s in skeleton.systems],
-            "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
-        },
-    )
-    if im_resp.ok:
+    def _fill_interaction_matrix() -> List[SystemInteractionRuleDraft]:
+        im_resp = registry.get("specialist:system").invoke(
+            "step3_interaction_matrix",
+            '汇总全部系统状态与事件，产出 system_interaction_matrix 锁死跨系统同帧并发仲裁规则。严格只输出一个合法 JSON 对象：{"rules": [{"pair": ["SYS-001", "SYS-002"], "concurrent_trigger": str, "resolution_rule": str}]}。',
+            {
+                "system_ids": [s.sys_id for s in skeleton.systems],
+                "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
+            },
+        )
+        if not im_resp.ok:
+            return []
         allowed_rule_keys = {"pair", "concurrent_trigger", "resolution_rule"}
-        step3.system_interaction_matrix = [
+        return [
             SystemInteractionRuleDraft.model_validate({k: v for k, v in r.items() if k in allowed_rule_keys})
             for r in im_resp.payload.get("rules", [])
             if isinstance(r, dict)
         ]
-
-    # ---- 3B：主干② WORLD/* 叶子并行，节点内实行「两拍接力（不开会）」 ----
-    all_leaves: List[Tuple[str, WorldSceneLeaf]] = [
-        (reg.shared_kit_summary, leaf) for reg in skeleton.world_regions for leaf in reg.leaves
-    ]
 
     def _fill_one_leaf(parent_summary: str, leaf: WorldSceneLeaf) -> WorldSceneFill:
         # 第 1 拍：内容牵头方先写 5 行场景情绪节拍卡
@@ -231,6 +348,11 @@ def run_step3_tree_fill(
                 default_req_id=f"{disc[:3].upper()}-{leaf.scene_id}",
                 default_tree_path=leaf.tree_path,
                 default_gdd_ref=leaf.linked_gdd_refs[0] if leaf.linked_gdd_refs else "GDD-M01",
+                valid_gdd_ids=valid_gdd_ids,
+                valid_canon_ids=valid_canon_ids,
+                state_meta=state_meta,
+                event_meta=event_meta,
+                force_discipline=disc,
             )
             return DeliverableDraft.model_validate(raw_deliv)
 
@@ -248,16 +370,70 @@ def run_step3_tree_fill(
             skipped_disciplines=skipped,
         )
 
-    with ThreadPoolExecutor(max_workers=max(1, len(all_leaves))) as ex:
-        world_fills = [f.result() for f in [ex.submit(_fill_one_leaf, ps, lf) for ps, lf in all_leaves]]
-    for wf in world_fills:
-        step3.world_fills[wf.scene_id] = wf
+    safe_emit(
+        emit,
+        "specialist:system",
+        registry.get("specialist:system"),
+        kind="typing",
+        step="step3",
+        text=f"正在并行展开 {len(skeleton.systems)} 个核心系统与并发交互仲裁规则…",
+    )
+    for disc in ("narrative", "art", "audio"):
+        safe_emit(emit, f"specialist:{disc}", registry.get(f"specialist:{disc}"), kind="typing", step="step3", text="正在同步展开关键场景情绪节拍与工种详设清单…")
+
+    sys_map: Dict[str, SystemNodeFill] = {}
+    world_map: Dict[str, WorldSceneFill] = {}
+    total_tasks = len(skeleton.systems) + len(all_leaves) + 1
+    with ThreadPoolExecutor(max_workers=max(1, min(12, total_tasks))) as ex:
+        fut_kinds: Dict[Any, str] = {}
+        for s in skeleton.systems:
+            fut_kinds[ex.submit(_fill_one_sys, s)] = "sys"
+        fut_kinds[ex.submit(_fill_interaction_matrix)] = "matrix"
+        for ps, lf in all_leaves:
+            fut_kinds[ex.submit(_fill_one_leaf, ps, lf)] = "leaf"
+
+        for f in as_completed(fut_kinds):
+            kind = fut_kinds[f]
+            if kind == "sys":
+                sf = f.result()
+                sys_map[sf.sys_id] = sf
+                safe_emit(
+                    emit,
+                    "specialist:system",
+                    registry.get("specialist:system"),
+                    kind="message",
+                    step="step3",
+                    text=f"已完成系统「{sf.system_deliverable.title}」规则与验收拆解。",
+                    tag=sf.sys_id,
+                )
+            elif kind == "matrix":
+                step3.system_interaction_matrix = f.result()
+            else:
+                wf = f.result()
+                world_map[wf.scene_id] = wf
+                first_beat = wf.emotion_beats[0] if wf.emotion_beats else "已完成场景节奏编排"
+                safe_emit(
+                    emit,
+                    "specialist:narrative",
+                    registry.get("specialist:narrative"),
+                    kind="message",
+                    step="step3",
+                    text=f"场景「{wf.scene_id}」节拍定调：{first_beat}（产出 {len(wf.deliverables)} 项跨工种清单）。",
+                    tag=wf.scene_id,
+                )
+
+    for s in skeleton.systems:
+        if s.sys_id in sys_map:
+            step3.system_fills[s.sys_id] = sys_map[s.sys_id]
+    for _, lf in all_leaves:
+        if lf.scene_id in world_map:
+            step3.world_fills[lf.scene_id] = world_map[lf.scene_id]
 
     # ---- 3C：$0 Python DFS Tree Reduce 确定性归并 ----
     tree_reduce(boundary, skeleton, step3)
 
     # ---- 3D：四工种通读各自归并后的整张需求表，生成全局 understanding_echo ----
-    generate_whole_table_echoes(boundary, step3, registry)
+    generate_whole_table_echoes(boundary, step3, registry, emit=emit)
     # 回填进归并草稿
     for disc in ALL_DISCIPLINES:
         if disc in step3.understanding_echoes and disc in step3.reduced_requirements:
@@ -420,6 +596,72 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
                 bucket_map[d.discipline].append(_serialize_deliverable(d))
         md_sections.append("")
 
+    # 2.1 / 2.4 / 2.7: 归并阶段按符号表补全 value_type 并按 owner_sys 去重，防第二层报状态/事件重复声明
+    state_owner = {s.id: s.owner_sys for s in skeleton.symbol_registry.states}
+    state_type = {s.id: (s.value_type or "number") for s in skeleton.symbol_registry.states}
+    state_meaning = {s.id: (s.meaning or s.id) for s in skeleton.symbol_registry.states}
+    event_owner = {e.id: e.owner_sys for e in skeleton.symbol_registry.events}
+    event_meaning = {e.id: (e.meaning or e.id) for e in skeleton.symbol_registry.events}
+    seen_declared_states: set[str] = set()
+    seen_declared_events: set[str] = set()
+    for sys_item in bucket_map["system"]:
+        req_id = sys_item.get("req_id", "")
+        dedup_st = []
+        for s in sys_item.get("exposed_state_ids") or []:
+            sid = s.get("id", "") if isinstance(s, dict) else str(s)
+            if not sid:
+                continue
+            owner = state_owner.get(sid)
+            if owner and owner != req_id:
+                continue
+            if sid in seen_declared_states:
+                continue
+            seen_declared_states.add(sid)
+            if isinstance(s, dict):
+                s = dict(s)
+                s.setdefault("value_type", state_type.get(sid, "number"))
+                s.setdefault("meaning", state_meaning.get(sid, sid))
+                dedup_st.append(s)
+            else:
+                dedup_st.append({"id": sid, "value_type": state_type.get(sid, "number"), "meaning": state_meaning.get(sid, sid)})
+        # 补齐骨架符号表里明确归属本系统但填肉遗漏的状态声明，保障跨表闭合
+        for sym_s in skeleton.symbol_registry.states:
+            if sym_s.owner_sys == req_id and sym_s.id not in seen_declared_states:
+                seen_declared_states.add(sym_s.id)
+                dedup_st.append({"id": sym_s.id, "value_type": sym_s.value_type or "number", "meaning": sym_s.meaning or sym_s.id})
+        sys_item["exposed_state_ids"] = dedup_st
+
+        dedup_ev = []
+        for e in sys_item.get("emitted_event_ids") or []:
+            eid = e.get("id", "") if isinstance(e, dict) else str(e)
+            if not eid or eid.startswith("IN_"):
+                continue
+            owner = event_owner.get(eid)
+            if owner and owner != req_id:
+                continue
+            if eid in seen_declared_events:
+                continue
+            seen_declared_events.add(eid)
+            if isinstance(e, dict):
+                dedup_ev.append({"id": eid, "meaning": e.get("meaning") or event_meaning.get(eid, eid)})
+            else:
+                dedup_ev.append({"id": eid, "meaning": event_meaning.get(eid, eid)})
+        for sym_e in skeleton.symbol_registry.events:
+            if sym_e.owner_sys == req_id and sym_e.id not in seen_declared_events and not sym_e.id.startswith("IN_"):
+                seen_declared_events.add(sym_e.id)
+                dedup_ev.append({"id": sym_e.id, "meaning": sym_e.meaning or sym_e.id})
+        sys_item["emitted_event_ids"] = dedup_ev
+
+    # 跨表引用收口：非系统表仅保留已闭合声明的状态与事件引用，杜绝残留 IN_* 或幻觉符号
+    for disc in ("narrative", "art", "audio"):
+        for item in bucket_map[disc]:
+            if seen_declared_states and "linked_state_ids" in item:
+                item["linked_state_ids"] = [x for x in item["linked_state_ids"] if x in seen_declared_states]
+            if seen_declared_events and "trigger_event_ids" in item:
+                item["trigger_event_ids"] = [
+                    x for x in item["trigger_event_ids"] if not str(x).startswith("IN_") and x in seen_declared_events
+                ]
+
     all_gdd_ids = [m["gdd_id"] for m in gdd_modules]
     first_5min_concepts = sum(s.concept_count for s in skeleton.systems if s.onboarding_phase == "first_5min")
     anchor_count = sum(1 for s in skeleton.systems if s.focus_tier == "ANCHOR")
@@ -473,8 +715,12 @@ def generate_whole_table_echoes(
     boundary: Step0Boundary,
     step3: Step3State,
     registry: AdapterRegistry,
+    *,
+    emit: Optional[LiveEmitter] = None,
 ) -> None:
     """Step 3D：四工种各自通读归并后的整张需求表，独立生成 ≤150 字全局 understanding_echo。"""
+    for d in ALL_DISCIPLINES:
+        safe_emit(emit, f"specialist:{d}", registry.get(f"specialist:{d}"), kind="typing", step="step3", text="正在通读总表并复述理解…")
 
     def _echo_one(disc: DisciplineName) -> Tuple[DisciplineName, UnderstandingEchoDraft]:
         adp = registry.get(f"specialist:{disc}")
@@ -501,5 +747,16 @@ def generate_whole_table_echoes(
         )
 
     with ThreadPoolExecutor(max_workers=4) as ex:
-        for disc, echo in [f.result() for f in [ex.submit(_echo_one, d) for d in ALL_DISCIPLINES]]:
+        futs = [ex.submit(_echo_one, d) for d in ALL_DISCIPLINES]
+        for f in as_completed(futs):
+            disc, echo = f.result()
             step3.understanding_echoes[disc] = echo
+            safe_emit(
+                emit,
+                f"specialist:{disc}",
+                registry.get(f"specialist:{disc}"),
+                kind="message",
+                step="step3",
+                text=f"我理解的这部作品：{echo.summary}",
+                tag="理解对齐",
+            )

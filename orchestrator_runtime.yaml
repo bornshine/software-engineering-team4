@@ -16,8 +16,16 @@ qa_verifier:
   timeout_sec: 600
 
 policy:
-  max_attempts: 3
-  human_spot_check: [AUD]
+  max_attempts: 3                     # 首次 + 2 次重试（默认兜底）
+  max_attempts_by_kind:               # 按工种契约复杂度分档重试上限
+    TECH: 3
+    SYS: 5
+    NAR: 3
+    ART: 2
+    AUD: 2
+    INTEG: 5
+    QA_FINAL: 3
+  human_spot_check: [AUD]             # 未配置视觉模型时自动加入 ART
   oversized_task_hours: 16
 
 budget:

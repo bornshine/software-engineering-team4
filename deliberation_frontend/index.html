@@ -40,7 +40,11 @@
       <nav class="step-nav" id="step-nav" aria-label="设计步骤"></nav>
 
       <div class="top-right">
-        <button id="btn-settings" class="quiet-btn" title="进入独立模型配置页面（讨论层 + 编排层）">模型配置</button>
+        <button id="btn-chat-toggle" class="quiet-btn chat-top-btn" title="查看 AI 策划团队实时讨论与记录">
+          <span class="chat-top-dot" aria-hidden="true"></span>
+          <span id="btn-chat-label">讨论实况</span>
+        </button>
+        <button id="btn-settings" class="quiet-btn" title="配置 AI 模型">模型设置</button>
         <button id="btn-sound" class="quiet-btn" title="切换轻交互音效">音效 开</button>
         <button id="btn-archive" class="quiet-btn hidden">项目记录</button>
       </div>
@@ -48,6 +52,33 @@
 
     <!-- 主舞台 -->
     <main id="stage" class="stage"></main>
+
+    <!-- AI 圆桌实时聊天室（仅在有内容或讨论中显现，可随时收起/复现） -->
+    <div id="chat-shell" class="chat-shell hidden" aria-live="polite">
+      <button id="chat-pill" type="button" class="chat-pill">
+        <span class="chat-pill-dot" aria-hidden="true"></span>
+        <span id="chat-pill-text">💬 AI 讨论实况</span>
+        <span id="chat-pill-count" class="chat-pill-count">0</span>
+      </button>
+
+      <section id="chat-window" class="chat-window hidden" aria-label="AI 策划圆桌聊天室">
+        <header class="chat-head">
+          <div class="chat-head-left">
+            <span class="chat-head-suit" aria-hidden="true">✦</span>
+            <div>
+              <strong>AI 策划圆桌</strong>
+              <span id="chat-head-sub" class="chat-head-sub">实时发言与讨论复现</span>
+            </div>
+          </div>
+          <div class="chat-head-tools">
+            <button id="btn-chat-replay" type="button" class="quiet-btn btn-xs" title="按发言顺序逐步重放本轮团队讨论">▶ 复现讨论</button>
+            <button id="btn-chat-min" type="button" class="icon-close" title="收起为悬浮条" aria-label="收起">−</button>
+          </div>
+        </header>
+        <div id="chat-roster" class="chat-roster"></div>
+        <div id="chat-feed" class="chat-feed"></div>
+      </section>
+    </div>
 
     <!-- 轻量提示浮标 -->
     <div id="toast-root" class="toast-root"></div>

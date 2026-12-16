@@ -119,18 +119,17 @@ def detect_local_runtimes() -> Dict[str, Any]:
 
 
 def extract_json_object(raw_text: str) -> Dict[str, Any]:
-    """Robustly extract a JSON object from model/CLI text (handles fences and surrounding logs)."""
+    """Robustly extract a JSON object from model/CLI text (handles fences, control chars, and largest outer span)."""
     text = (raw_text or "").strip()
     if not text:
         raise ValueError("返回内容为空")
 
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-        return {"result": parsed}
-    except Exception:
-        pass
+    for strict_mode in (True, False):
+        try:
+            parsed = json.loads(text, strict=strict_mode)
+            return parsed if isinstance(parsed, dict) else {"result": parsed}
+        except Exception:
+            pass
 
     if "```" in text:
         parts = text.split("```")
@@ -138,23 +137,33 @@ def extract_json_object(raw_text: str) -> Dict[str, Any]:
             candidate = part.strip()
             if candidate.lower().startswith("json"):
                 candidate = candidate[4:].strip()
-            try:
-                parsed = json.loads(candidate)
-                if isinstance(parsed, dict):
-                    return parsed
-                return {"result": parsed}
-            except Exception:
-                continue
+            for strict_mode in (True, False):
+                try:
+                    parsed = json.loads(candidate, strict=strict_mode)
+                    return parsed if isinstance(parsed, dict) else {"result": parsed}
+                except Exception:
+                    continue
 
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
-        if ch == "{":
+    best_obj: Optional[Dict[str, Any]] = None
+    best_span = -1
+    for strict_mode in (True, False):
+        decoder = json.JSONDecoder(strict=strict_mode)
+        for idx, ch in enumerate(text):
+            if ch != "{":
+                continue
             try:
-                obj, _ = decoder.raw_decode(text[idx:])
+                obj, end = decoder.raw_decode(text, idx)
                 if isinstance(obj, dict):
-                    return obj
+                    span = end - idx
+                    if span > best_span:
+                        best_span = span
+                        best_obj = obj
+                        if span >= int(len(text) * 0.9):
+                            return best_obj
             except Exception:
                 continue
+        if best_obj is not None:
+            return best_obj
     raise ValueError(f"未在输出中解析到合法 JSON 对象：{text[:180]}")
 
 

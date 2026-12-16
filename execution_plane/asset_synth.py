@@ -58,6 +58,17 @@ def synthesize_wav_bytes(
     return buf.getvalue()
 
 
+def _parse_pivot_px(raw: Any, width: int, height: int) -> Optional[Tuple[int, int]]:
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            px = max(0, min(width, int(round(float(raw[0])))))
+            py = max(0, min(height, int(round(float(raw[1])))))
+            return px, py
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def synthesize_svg_bytes(
     *,
     asset_id: str,
@@ -65,26 +76,82 @@ def synthesize_svg_bytes(
     height: int,
     palette: List[str],
     label: str = "",
+    kind: str = "sprite",
+    intent: str = "",
+    pivot_px: Optional[Tuple[int, int]] = None,
 ) -> bytes:
-    """Generate a deterministic, palette-locked SVG with exact width/height."""
+    """Generate a deterministic, palette-locked, transparent-by-default SVG with distinct state geometry."""
     w = max(8, int(width))
     h = max(8, int(height))
     colors = [c.upper() for c in palette if re.fullmatch(r"#[0-9A-Fa-f]{6}", str(c).strip())] or list(DEFAULT_PALETTE)
     seed = int(hashlib.sha256(asset_id.encode("utf-8")).hexdigest()[:8], 16)
-    bg = colors[seed % len(colors)]
-    fg = colors[(seed + 1) % len(colors)]
-    accent = colors[(seed + 2) % len(colors)]
+    bg = colors[0]
+    primary = colors[min(1, len(colors) - 1)]
+    accent = colors[min(2, len(colors) - 1)] if len(colors) > 2 else primary
+    highlight = colors[seed % len(colors)]
+
+    low_meta = f"{asset_id} {kind} {intent}".lower()
+    is_bg = any(k in low_meta for k in ("background", "backdrop", "scene_bg", "sky"))
+    is_off = any(k in low_meta for k in ("_off", "off_", "broken", "outline", "ember", "inactive", "extinguish", "熄灯", "暗"))
+    is_rewind = any(k in low_meta for k in ("rewind", "pilot", "lock", "warn", "alert", "cooldown", "回档", "锁定"))
+    is_burst = any(k in low_meta for k in ("dispel", "hit", "burst", "impact", "flash", "resolve", "shock", "pulse", "驱散", "命中", "爆裂"))
+    is_beam = any(k in low_meta for k in ("beam", "cone", "light", "volume", "flare", "ray"))
+
+    px = pivot_px[0] if pivot_px else max(8, int(w * 0.08))
+    py = pivot_px[1] if pivot_px else (h // 2)
+    px = max(0, min(w, px))
+    py = max(0, min(h, py))
     safe_label = re.sub(r"[<>&\"']", "", (label or asset_id))[:32]
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">'
-        f'<rect width="{w}" height="{h}" fill="{bg}"/>'
-        f'<rect x="{max(2, w // 12)}" y="{max(2, h // 12)}" width="{max(4, w - w // 6)}" '
-        f'height="{max(4, h - h // 6)}" rx="{max(2, min(w, h) // 16)}" fill="{fg}" stroke="{accent}" stroke-width="2"/>'
-        f'<circle cx="{w // 2}" cy="{h // 2}" r="{max(3, min(w, h) // 5)}" fill="{accent}"/>'
-        f'<title>{safe_label}</title>'
-        f"</svg>\n"
-    )
-    return svg.encode("utf-8")
+    lines = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">',
+        f"  <title>{safe_label}</title>",
+    ]
+    if is_bg:
+        lines.append(f'  <rect x="0" y="0" width="{w}" height="{h}" fill="{bg}" />')
+        horizon = int(h * 0.62)
+        lines.append(f'  <rect x="0" y="{horizon}" width="{w}" height="{max(1, h - horizon)}" fill="{primary}" opacity="0.28" />')
+    elif is_off:
+        lines.append(
+            f'  <polygon points="{px},{max(2, py - max(4, h // 24))} {int(w * 0.85)},{max(4, int(h * 0.18))} '
+            f'{int(w * 0.85)},{min(h - 4, int(h * 0.82))} {px},{min(h - 2, py + max(4, h // 24))}" '
+            f'fill="none" stroke="{accent}" stroke-width="2" stroke-dasharray="14 10" opacity="0.65" />'
+        )
+        lines.append(f'  <circle cx="{px}" cy="{py}" r="{max(4, min(w, h) // 32)}" fill="none" stroke="{accent}" stroke-width="2" stroke-dasharray="5 4" />')
+    elif is_rewind:
+        r_out = max(10, min(w, h) // 3)
+        r_in = max(5, r_out // 2)
+        lines.append(f'  <circle cx="{px}" cy="{py}" r="{r_out}" fill="none" stroke="{accent}" stroke-width="3" stroke-dasharray="10 6" opacity="0.85" />')
+        lines.append(f'  <circle cx="{px}" cy="{py}" r="{r_in}" fill="{primary}" fill-opacity="0.35" stroke="{primary}" stroke-width="2" />')
+        lines.append(f'  <line x1="{max(0, px - r_out)}" y1="{py}" x2="{min(w, px + r_out)}" y2="{py}" stroke="{accent}" stroke-width="2" />')
+        lines.append(f'  <line x1="{px}" y1="{max(0, py - r_out)}" x2="{px}" y2="{min(h, py + r_out)}" stroke="{accent}" stroke-width="2" />')
+        lines.append(f'  <circle cx="{px}" cy="{py}" r="{max(3, r_in // 3)}" fill="{accent}" />')
+    elif is_burst:
+        cx, cy = w // 2, h // 2
+        r_ring = max(12, int(min(w, h) * 0.36))
+        r_mid = max(8, int(min(w, h) * 0.22))
+        lines.append(f'  <circle cx="{cx}" cy="{cy}" r="{r_ring}" fill="none" stroke="{primary}" stroke-width="4" stroke-dasharray="16 8" opacity="0.72" />')
+        lines.append(f'  <circle cx="{cx}" cy="{cy}" r="{r_mid}" fill="{accent}" fill-opacity="0.32" stroke="{accent}" stroke-width="2" />')
+        lines.append(f'  <circle cx="{cx}" cy="{cy}" r="{max(4, r_mid // 3)}" fill="{highlight}" opacity="0.95" />')
+    elif is_beam:
+        lines.append(
+            f'  <polygon points="{px},{max(0, py - max(4, h // 32))} {w},{max(4, int(h * 0.06))} '
+            f'{w},{min(h - 4, int(h * 0.94))} {px},{min(h, py + max(4, h // 32))}" '
+            f'fill="{primary}" opacity="0.22" />'
+        )
+        lines.append(
+            f'  <polygon points="{px},{max(0, py - max(2, h // 96))} {w},{int(h * 0.42)} '
+            f'{w},{int(h * 0.58)} {px},{min(h, py + max(2, h // 96))}" '
+            f'fill="{highlight}" opacity="0.78" />'
+        )
+        lines.append(f'  <circle cx="{px}" cy="{py}" r="{max(4, min(w, h) // 24)}" fill="{highlight}" opacity="0.90" />')
+    else:
+        lines.append(
+            f'  <rect x="{max(2, w // 12)}" y="{max(2, h // 12)}" width="{max(4, w - w // 6)}" '
+            f'height="{max(4, h - h // 6)}" rx="{max(2, min(w, h) // 16)}" fill="{primary}" fill-opacity="0.72" stroke="{accent}" stroke-width="2" />'
+        )
+        lines.append(f'  <circle cx="{px}" cy="{py}" r="{max(3, min(w, h) // 6)}" fill="{accent}" />')
+    lines.append("</svg>\n")
+    return "\n".join(lines).encode("utf-8")
 
 
 def _parse_size_px(raw: Any, fallback: Tuple[int, int] = (128, 128)) -> Tuple[int, int]:
@@ -140,7 +207,12 @@ def materialize_assets(
     except Exception as exc:
         raise OrchestratorError("ERR_ASSET_SYNTH", f"意图清单 YAML 解析失败 ({idx_rel}): {exc}") from exc
 
-    items = raw_data.get("items") if isinstance(raw_data, dict) else (raw_data if isinstance(raw_data, list) else None)
+    if isinstance(raw_data, dict):
+        items = raw_data.get("items") or raw_data.get("assets") or raw_data.get("entries")
+    elif isinstance(raw_data, list):
+        items = raw_data
+    else:
+        items = None
     if not isinstance(items, list) or not items:
         raise OrchestratorError("ERR_ASSET_SYNTH", f"意图清单 {idx_rel} 缺少非空 items 列表。")
 
@@ -188,6 +260,9 @@ def materialize_assets(
                     height=h,
                     palette=palette,
                     label=str(item.get("name") or asset_id),
+                    kind=str(item.get("kind") or "sprite"),
+                    intent=str(item.get("intent") or item.get("desc") or ""),
+                    pivot_px=_parse_pivot_px(item.get("pivot_px"), w, h),
                 )
             )
             produced[rel_file] = out_path
@@ -215,7 +290,10 @@ def materialize_assets(
                 dur = float(item.get("duration_sec") or 1.2)
             except (TypeError, ValueError):
                 dur = 1.2
-            dur = max(0.2, min(15.0, round(dur, 2)))
+            if dur > 8.0:
+                item.setdefault("target_loop_sec", round(dur, 2))
+                dur = 8.0
+            dur = max(0.2, min(8.0, round(dur, 2)))
             item["duration_sec"] = dur
             binds = dict(item.get("binds") or {}) if isinstance(item.get("binds"), dict) else {}
             et = binds.get("event_trigger")

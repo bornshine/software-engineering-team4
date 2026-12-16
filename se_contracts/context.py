@@ -5,6 +5,74 @@ from typing import Any, Dict, List, Optional
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
 
 
+def build_output_contract(task: TaskRecord) -> Dict[str, Any]:
+    """§3.3 / §4.1 / §4.2 向 Worker 显式注入精确产物路径、二进制规则与回放词表契约。"""
+    slug = (task.req_id or task.gdd_ref or task.task_id).lower()
+    if task.kind == TaskKind.TECH:
+        return {
+            "required_files": [
+                "game/package.json",
+                "game/tsconfig.json",
+                "game/src/main.ts",
+                "game/tests/replay.test.mjs",
+            ],
+            "notes": (
+                "建立精炼可运行的最小工程骨架：1) game/package.json（scripts 中声明的每个脚本目标必须真实存在，严禁悬空路径）；"
+                "2) game/tsconfig.json（合法 JSON）与 game/src/main.ts（最小可编译入口，使 npm run build 可通过）；"
+                "3) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
+                "严禁依赖自写 game/tools/scenario_replay.mjs 的私有导出，因该文件在合入主线后会由编排器统一覆盖为权威回放器，仅导出 evaluateScenario/runScenario/replayScenario）。"
+            ),
+        }
+    if task.kind == TaskKind.SYS:
+        return {
+            "required_files": [f"game/src/systems/{slug}/{slug}_system.json"],
+            "transitions_rule": (
+                "必须在 *_system.json 中声明 inputs 数组与 transitions 规则表，"
+                "每条规则支持 {on_input?, on_event?, mode?, when_state?, set_state?, clamp?, emit_events?}。"
+            ),
+            "scenario_vocabulary": "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'} 或 {inject_event: 'EVT_*'}。",
+            "symbol_rule": (
+                "严禁在任何 .json/.ts/.js 文件（含注释与类型名）中自造契约外 ST_*/EVT_*/IN_* 标识符，"
+                "只能使用 output_contract.allowed_contract_ids 中已声明的精确 ID；"
+                "且 *_system.json 的 inputs 必须包含 required_scenario_inputs 中的全部输入 ID。"
+            ),
+        }
+    if task.kind == TaskKind.NAR:
+        return {
+            "required_files": [f"game/data/narrative/{slug}/index.yaml"],
+            "index_rule": (
+                "index.yaml 顶层必须含非空 items 列表，每项含 line_id/req_id/speaker/text/when，"
+                "覆盖全部 linked_state_ids 与 trigger_event_ids；严格遵守 discipline_global_constraints 中的"
+                "单句字数上限（如 ≤60 字，建议单句控制在 45 字以内）且严禁出现禁用词。"
+            ),
+        }
+    if task.kind == TaskKind.ART:
+        return {
+            "required_files": [f"game/assets/art/{slug}/index.yaml"],
+            "binary_rule": (
+                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~5 项核心资产（asset_id/req_id/file/kind/size_px/base_frame_id/intent），"
+                "严禁手写 PNG 字节，合规矢量 SVG 由确定性资产合成器按 items 中的精确 size_px 与色板自动落盘。"
+            ),
+            "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/art/{slug}/{slug}_01.svg。",
+        }
+    if task.kind == TaskKind.AUD:
+        return {
+            "required_files": [f"game/assets/audio/{slug}/index.yaml"],
+            "binary_rule": (
+                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~6 条核心音频（asset_id/req_id/file/kind/duration_sec/binds），"
+                "每条 duration_sec 控制在 0.5~8.0 秒（长环境声/BGM 用可循环短切片表达并在 intent 说明循环方式），"
+                "严禁手写 WAV 字节，合规 16-bit PCM WAV 由确定性资产合成器为 items 中每一项自动落盘。"
+            ),
+            "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/audio/{slug}/{slug}_01.wav。",
+        }
+    if task.kind == TaskKind.INTEG and task.gdd_ref:
+        return {
+            "required_files": [f"game/src/modules/{task.gdd_ref.lower()}/module_binding.json"],
+            "binding_rule": "module_binding.json 必须含 bound_events 数组，完整覆盖本模块上游全部事件。",
+        }
+    return {"required_files": [], "notes": "仅在 writable_paths 内落盘产物。"}
+
+
 def build_acceptance_criteria(req_id: str, criteria_texts: List[str]) -> List[Dict[str, str]]:
     return [{"ac_id": f"{req_id}-AC{idx}", "text": txt} for idx, txt in enumerate(criteria_texts, start=1)]
 
@@ -228,11 +296,34 @@ def pack_task_context(
             }
         )
 
+    failed_hist = [h for h in task.history if h.result in ("FAILED", "REJECTED")]
     previous_failures = [
-        {"attempt": h.attempt, "result": h.result, "report": h.report_path, "summary": h.summary}
-        for h in task.history
-        if h.result in ("FAILED", "REJECTED")
+        {"attempt": h.attempt, "result": h.result, "report": h.report_path, "summary": (h.summary or "")[:800]}
+        for h in failed_hist[-2:]
     ]
+
+    out_contract = build_output_contract(task)
+    if task.kind == TaskKind.SYS:
+        if contract:
+            out_contract["allowed_contract_ids"] = {
+                "states": [s.id for s in contract.states],
+                "events": [e.id for e in contract.events],
+                "inputs": [i.id for i in contract.inputs],
+            }
+        req_sc_inputs: List[str] = []
+        for sc in scenario_payloads or []:
+            if not isinstance(sc, dict):
+                continue
+            for st in sc.get("steps") or []:
+                if not isinstance(st, dict):
+                    continue
+                for act in st.get("actions") or []:
+                    if isinstance(act, dict) and act.get("input"):
+                        inp = str(act["input"]).strip()
+                        if inp and inp not in req_sc_inputs:
+                            req_sc_inputs.append(inp)
+        if req_sc_inputs:
+            out_contract["required_scenario_inputs"] = req_sc_inputs
 
     payload = {
         "task_id": task.task_id,
@@ -254,6 +345,7 @@ def pack_task_context(
         "scenarios_readonly": scenario_payloads or [],
         "tech_profile_excerpt": session.tech_profile.model_dump(mode="json"),
         "writable_paths": list(task.writable_paths),
+        "output_contract": out_contract,
         "acceptance_criteria": acceptance_list,
         "previous_failures": previous_failures,
         "guidance_notes": list(task.guidance_notes),

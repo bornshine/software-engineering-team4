@@ -440,6 +440,84 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "第三层执行层已独立部署，请先启动 execution_app.py 并在启动 Studio 时传入 --execution-url。",
         )
 
+    def _sync_execution_ai_over_http(self, execution_url: str, project_id: str, expand_fn: Any) -> bool:
+        parsed = urlsplit(execution_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8081
+        route = f"/execution/api/projects/{project_id}/execution/ai-settings"
+        origin = f"http://{host}:{port}"
+        conn = HTTPConnection(host, port, timeout=15)
+        try:
+            conn.request("GET", route, headers={"Origin": origin})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                return False
+            cur = json.loads(raw.decode("utf-8"))
+            new_roster = expand_fn(cur.get("roster"))
+            payload = json.dumps({"revision": cur["revision"], "roster": new_roster}, ensure_ascii=False).encode("utf-8")
+            conn.request(
+                "POST",
+                route,
+                body=payload,
+                headers={"Content-Type": "application/json", "Origin": origin},
+            )
+            post_resp = conn.getresponse()
+            post_resp.read()
+            return post_resp.status == 200
+        except (HTTPException, OSError, ValueError, KeyError):
+            return False
+        finally:
+            conn.close()
+
+    def _handle_apply_model_library(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+
+        if body.get("preset_id") or body.get("slots") or body.get("active_preset"):
+            d_eng.update_model_library(
+                {k: v for k, v in body.items() if k in ("preset_id", "active_preset", "slots")}
+            )
+
+        raw_layers = body.get("layers")
+        layers = [str(x) for x in raw_layers] if isinstance(raw_layers, list) and raw_layers else [
+            "deliberation",
+            "orchestrator",
+            "execution",
+        ]
+        force_mock = body.get("force_mock")
+        applied = d_eng.apply_model_library(layers=layers, force_mock=force_mock)
+
+        if "execution" in layers:
+            exec_mode = "mock" if force_mock is True else "api"
+            req_pid = str(body.get("project_id") or "").strip()
+            target_pids = [req_pid] if req_pid else [p["project_id"] for p in o_eng.list_projects()]
+            updated_projects: List[str] = []
+            for pid in target_pids:
+                if srv.execution_runtime is not None:
+                    try:
+                        cur = srv.execution_runtime.ai_settings(pid)
+                        new_roster = d_eng.model_library.expand_execution_roster(
+                            cur.get("roster"),
+                            mode=exec_mode,
+                        )
+                        srv.execution_runtime.ai_settings(pid, {"revision": cur["revision"], "roster": new_roster})
+                        updated_projects.append(pid)
+                        continue
+                    except Exception:
+                        pass
+                if srv.execution_url:
+                    if self._sync_execution_ai_over_http(
+                        srv.execution_url,
+                        pid,
+                        lambda r, _m=exec_mode: d_eng.model_library.expand_execution_roster(r, mode=_m),
+                    ):
+                        updated_projects.append(pid)
+            applied["execution_projects"] = updated_projects
+
+        return {"library": d_eng.get_model_library(), "applied": applied}
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -534,6 +612,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/studio/cr-to-deliberation":
                 self._send_json(200, self._handle_cr_to_deliberation(body))
+                return
+
+            if path == "/api/studio/model-library/apply":
+                self._send_json(200, self._handle_apply_model_library(body))
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到接口: {path}")

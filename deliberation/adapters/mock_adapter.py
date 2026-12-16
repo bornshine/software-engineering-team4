@@ -477,22 +477,23 @@ class MockRuntimeAdapter:
         }
 
         item = brainstorm_bank.get(angle_id)
+        upstream_list = data.get("upstream_locked_pillars") or []
+        upstream_tag = ""
+        if upstream_list:
+            first_cards = upstream_list[0].get("locked_cards") or []
+            if first_cards:
+                upstream_tag = str(first_cards[0].get("title", "")).strip()
+            elif upstream_list[0].get("locked_summary"):
+                upstream_tag = str(upstream_list[0]["locked_summary"]).strip()[:14]
+
         if item:
-            # 同一角度只有当本维度 40 张全耗尽回绕时才加变式角标
+            # 同一角度只有当本维度全耗尽回绕时才加变式角标
             suffix = f"·变式{reroll}" if reroll >= 6 else ""
-            upstream_list = data.get("upstream_locked_pillars") or []
-            upstream_tag = ""
-            if upstream_list:
-                first_cards = upstream_list[0].get("locked_cards") or []
-                if first_cards:
-                    upstream_tag = str(first_cards[0].get("title", "")).strip()
-                elif upstream_list[0].get("locked_summary"):
-                    upstream_tag = str(upstream_list[0]["locked_summary"]).strip()[:14]
             pitch_txt = item["pitch"]
             hook_txt = item["hook"]
             if upstream_tag:
-                pitch_txt = f"承接「{upstream_tag}」：{pitch_txt}"
-                hook_txt = f"天然衔接前置「{upstream_tag}」；{hook_txt}"
+                pitch_txt = f"呼应「{upstream_tag}」：{pitch_txt}"
+                hook_txt = f"与前置「{upstream_tag}」基调一致；{hook_txt}"
             return {
                 "title": f"{item['title']}{suffix}",
                 "pitch": pitch_txt,
@@ -502,13 +503,52 @@ class MockRuntimeAdapter:
                 "angle_hook": hook_txt,
             }
 
+        pillar = str(data.get("pillar", "gameplay"))
+        angle_dim = str(angle.get("dimension", "")).strip()
+        prompt_hint = str(angle.get("prompt_hint", "")).strip()
+        short_hint = prompt_hint.split("：")[-1].rstrip("。") if prompt_hint else angle_name
+        suffix = f"·变式{reroll}" if reroll >= 4 else ""
+        up_prefix = f"承接「{upstream_tag[:8]}」：" if upstream_tag else ""
+        topic_s = topic[:6]
+
+        def _fit_pitch(txt: str) -> str:
+            return txt if len(txt) <= 44 else (txt[:43].rstrip("，、：；") + "。")
+
+        if pillar == "narrative":
+            return {
+                "title": f"{angle_name[:12]}{suffix}",
+                "pitch": _fit_pitch(f"{up_prefix}以「{angle_name}」写「{topic_s}」：{short_hint[:24]}。"),
+                "card_role_hint": "rule_mutator" if is_wild else "main",
+                "core_verb": f"叙事结构与视角（{angle_dim or '叙事'}）：以「{angle_name}」组织文本层次与人物视点",
+                "tension_tradeoff": f"核心戏剧冲突：{short_hint[:48]}，逼迫角色在体面伪装与刺穿真相之间撕裂站队",
+                "angle_hook": f"纯粹叙事锋芒：通过「{angle_name}」留下强烈讽刺与重读余味",
+            }
+        if pillar == "art":
+            return {
+                "title": f"{angle_name[:12]}{suffix}",
+                "pitch": _fit_pitch(f"{up_prefix}「{topic_s}」走「{angle_name}」视觉：{short_hint[:22]}。"),
+                "card_role_hint": "rule_mutator" if is_wild else "main",
+                "core_verb": f"视觉语言与媒介（{angle_dim or '美术'}）：{short_hint[:56]}",
+                "tension_tradeoff": "色板与视觉反差：大面积低饱和压抑基底配高饱和警示单色，极低资产量拉满辨识度",
+                "angle_hook": f"第一眼记忆符号：以「{angle_name}」形成独树一帜的 2D 风格化美学标签",
+            }
+        if pillar == "audio":
+            return {
+                "title": f"{angle_name[:12]}{suffix}",
+                "pitch": _fit_pitch(f"{up_prefix}「{topic_s}」用「{angle_name}」声景：{short_hint[:22]}。"),
+                "card_role_hint": "rule_mutator" if is_wild else "main",
+                "core_verb": f"配器与声场设计（{angle_dim or '音频'}）：{short_hint[:56]}",
+                "tension_tradeoff": "听觉反差与留白：模块化轻轨分层叠加，用突兀静音或反讽配器放大心理压迫",
+                "angle_hook": f"过耳难忘听觉符号：用「{angle_name}」建立无需画面也能识别的声音印记",
+            }
+
         return {
-            "title": f"{angle_name[:6]}",
-            "pitch": f"从「{angle_name}」切入「{topic}」，把原本单线的体验改造成每步都带取舍张力的可玩循环，在关键节点以小博大破局。",
+            "title": f"{angle_name[:12]}{suffix}",
+            "pitch": _fit_pitch(f"{up_prefix}「{topic_s}」以「{angle_name}」做核心循环：{short_hint[:20]}。"),
             "card_role_hint": "rule_mutator" if is_wild else "main",
-            "core_verb": f"以「{angle_name}」切入「{topic}」，围绕核心动作制造即时局势变动",
-            "tension_tradeoff": "贪求高回报会不可逆推高风险，保守则错失唯一破局窗口",
-            "angle_hook": f"用「{angle_name}」打破常规品类套路",
+            "core_verb": f"核心交互循环（{angle_dim or '玩法'}）：{short_hint[:56]}",
+            "tension_tradeoff": "博弈代价权衡：贪求高回报会不可逆推高失控风险，保守求稳则错失唯一破局窗口",
+            "angle_hook": f"用「{angle_name}」打破常规玩法套路，上手即懂且具高复玩性",
         }
 
     # ---- Step 1B：集中算账（超体量 + 去伪玩法 + YELLOW 缩水改法 + 1 张 RED 演示销毁） ----
@@ -596,7 +636,39 @@ class MockRuntimeAdapter:
                             "adaptation_constraint": None,
                         }
                     )
-        return {"pair_results": pairs}
+        pillar = str(data.get("pillar", "gameplay"))
+        mode = str(data.get("fusion_mode", "primary_modifier"))
+        primary_id = data.get("primary_card_id")
+        role_map = {
+            "gameplay": ("核心主玩法", "副机制插件"),
+            "art": ("画风基底", "表现强化层"),
+            "audio": ("声景底色", "听觉点缀层"),
+        }
+        roles: List[Dict[str, str]] = []
+        if pillar in role_map:
+            p_lbl, s_lbl = role_map[pillar]
+            for idx, c in enumerate(cards):
+                is_p = (c["card_id"] == primary_id) if primary_id else (idx == 0)
+                roles.append({"card_id": c["card_id"], "title": c["title"], "role": p_lbl if is_p else s_lbl})
+            pri = next((c for c in cards if c["card_id"] == primary_id), cards[0]) if cards else {"title": "", "pitch": ""}
+            subs = [c["title"] for c in cards if c is not pri]
+            synth_title = f"{pri['title']} × {'·'.join(s[:6] for s in subs)}"[:26] if subs else pri["title"]
+            synth_pitch = (
+                f"以「{pri['title']}」为核心{p_lbl}，挂载{'、'.join(f'「{s}」' for s in subs)}作为{s_lbl}，整体节奏紧凑不越界。"
+                if subs
+                else str(pri.get("pitch", ""))
+            )
+        else:
+            for c in cards:
+                roles.append({"card_id": c["card_id"], "title": c["title"], "role": c.get("dimension") or c.get("angle_name") or "叙事切面"})
+            synth_title = " × ".join(c["title"][:7] for c in cards[:3])[:26]
+            synth_pitch = "；".join(f"借「{c['title']}」承载{c.get('dimension') or '叙事层'}" for c in cards) + "，编织为基调统一的故事骨架。"
+        return {
+            "pair_results": pairs,
+            "synthesized_title": synth_title,
+            "synthesized_pitch": synth_pitch,
+            "role_breakdown": roles,
+        }
 
     # ---- Step 2A-0：第一主导支柱开局定调备忘（3~5 句防锚定） ----
     def _handle_step2_pillar_brief(self, data: Dict[str, Any]) -> Dict[str, Any]:

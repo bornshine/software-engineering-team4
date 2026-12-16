@@ -302,6 +302,15 @@ class WorkspaceManager:
             return True, rec, None
 
         steps: List[Tuple[str, str]] = []
+        pkg_file = run_cwd / "package.json"
+        if pkg_file.is_file() and not (run_cwd / "node_modules").exists():
+            try:
+                pkg_meta = json.loads(pkg_file.read_text(encoding="utf-8"))
+                has_deps = isinstance(pkg_meta, dict) and bool(pkg_meta.get("dependencies") or pkg_meta.get("devDependencies"))
+            except Exception:
+                has_deps = False
+            if has_deps:
+                steps.append(("npm_install", "npm install --no-audit --no-fund"))
         if build_cmd:
             steps.append(("build", build_cmd))
         if smoke_cmd:
@@ -333,7 +342,11 @@ class WorkspaceManager:
                 )
                 if proc.returncode != 0:
                     ok_all = False
-                    fail_summary = f"{label} exit={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:300]}"
+                    cleaned_err = "\n".join(
+                        ln for ln in (proc.stderr or "").splitlines() if not ln.lstrip().startswith("npm notice")
+                    ).strip()
+                    diag = "\n".join(x for x in (cleaned_err, (proc.stdout or "").strip()) if x).strip()
+                    fail_summary = f"{label} exit={proc.returncode}: {(diag or (proc.stderr or '').strip())[:360]}"
                     break
             except subprocess.TimeoutExpired:
                 exit_codes[label] = None
@@ -367,7 +380,6 @@ class WorkspaceManager:
             run_mode="REAL",
         )
         return ok_all, rec, log_rel
-
     def archive_deprecated_task(
         self,
         session: SessionState,

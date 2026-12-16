@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import re
-from typing import List
+from typing import List, Optional
 
 from .adapters.base import AdapterRegistry
+from .live_chat import LiveEmitter, safe_emit
 from .schemas import (
     DeliberationError,
     ExplicitAnchor,
@@ -73,7 +74,12 @@ def _infer_lead_pillars_from_text(text: str) -> List[PillarName]:
     return [ranked[0], second]
 
 
-def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0Boundary:
+def run_step0_boundary(
+    form: Step0FormInput,
+    registry: AdapterRegistry,
+    *,
+    emit: Optional[LiveEmitter] = None,
+) -> Step0Boundary:
     """
     Step 0 · 轻量定界入口：
     - 路径 A（form）：极简表单 $0 确定性直通；
@@ -89,8 +95,8 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
         for p in form.lead_pillars:
             if p not in user_picked_pillars:
                 user_picked_pillars.append(p)
-    if len(user_picked_pillars) > 2:
-        raise DeliberationError("ERR_STEP0_INVALID_PILLARS", "主导维度最多选择 2 个（顺序即权重）。")
+    if len(user_picked_pillars) > 4:
+        raise DeliberationError("ERR_STEP0_INVALID_PILLARS", "优先方向最多选择 4 个（顺序即权重）。")
 
     lead_pillars: List[PillarName] = list(user_picked_pillars)
     negatives = [n.strip() for n in form.negatives if n.strip()]
@@ -104,6 +110,7 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
         if not raw_para:
             raise DeliberationError("ERR_STEP0_EMPTY_INPUT", "请先输入你的游戏灵感段落。")
         adapter = registry.get("lead_designer")
+        safe_emit(emit, "lead_designer", adapter, kind="typing", step="step0", text="正在阅读你的灵感段落，提炼核心设定与优先方向…")
         resp = adapter.invoke(
             "step0_parse_nl",
             (
@@ -174,6 +181,16 @@ def run_step0_boundary(form: Step0FormInput, registry: AdapterRegistry) -> Step0
     else:
         project_id = sanitize_project_id(seed or raw_para or "indie-game")
     project_name = raw_name or (seed[:10] if seed else project_id)
+    pillar_zh_map = {"gameplay": "玩法", "narrative": "叙事", "art": "美术", "audio": "音频"}
+    safe_emit(
+        emit,
+        "lead_designer",
+        registry.get("lead_designer"),
+        kind="message",
+        step="step0",
+        text=f"立项明确「{project_name}」：{seed}。我们将按「{' > '.join(pillar_zh_map.get(p, p) for p in lead_pillars)}」逐轮头脑风暴定调。",
+        tag="立项定位",
+    )
 
     return Step0Boundary(
         project_id=project_id,

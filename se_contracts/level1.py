@@ -217,15 +217,26 @@ def run_level1_checks(
         has_pkg = (workdir / "game" / "package.json").exists()
         if not has_pkg:
             failed.append("TECH-001 缺少 game/package.json 工程骨架。")
+        json_errors: List[str] = []
+        for rel_json in ("game/package.json", "game/tsconfig.json"):
+            jp = workdir / rel_json
+            if jp.exists() and jp.is_file():
+                try:
+                    json.loads(jp.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    msg = f"{rel_json} 不是合法 JSON：{exc}"
+                    failed.append(msg)
+                    json_errors.append(msg)
         check_records.append(
             _make_record(
                 "TASK.REQUIRED.OUTPUTS",
                 base_target,
-                "PASS" if has_pkg else "FAIL",
+                "PASS" if (has_pkg and not json_errors) else "FAIL",
                 {
                     "source_task_id": task.task_id,
                     "required_outputs": ["game/package.json"],
                     "missing_paths": [] if has_pkg else ["game/package.json"],
+                    "json_errors": json_errors,
                 },
                 run_mode="REAL",
             )
