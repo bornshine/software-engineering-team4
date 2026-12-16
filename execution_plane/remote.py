@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -81,6 +82,8 @@ def _read_matches(path, expected):
 class ExecutionSpool:
     """Durable bidirectional HMAC-SHA256 spool with content-addressed ArtifactBlobStore."""
 
+    http_bridge = False
+
     def __init__(self, config, base_dir):
         required = {"role", "project_id", "spec_version", "channel_id", "directory", "send_key_env", "receive_key_env"}
         optional = {"protocol", "allow_spec_upgrade"}
@@ -129,6 +132,10 @@ class ExecutionSpool:
 
     def binding(self):
         return [self.protocol, self.channel_id, self.role, self.project_id, self.spec_version]
+
+    def owns_key(self, key):
+        """Return whether this channel stores messages for the project/spec key."""
+        return key == (self.project_id, self.spec_version)
 
     def _sign(self, body):
         return {**body, "mac": hmac.digest(self.send_key, payload_bytes(body), hashlib.sha256).hex()}
@@ -254,3 +261,78 @@ class ExecutionSpool:
         signed = self._sign(body)
         if not _read_matches(target, signed):
             _write(target, signed)
+
+
+class HttpProtocolRemote:
+    """L3-side HTTP protocol binding used by the standalone execution service.
+
+    The execution role only accepts E1/E8 protocol messages from the local L2 caller.
+    It supports multiple project/spec keys in one state root, unlike the fixed
+    spool binding, and exposes the same blob_store/inbox/outbox semantics.
+    """
+
+    http_bridge = True
+    role = "execution"
+
+    def __init__(self, state_root: Path):
+        self.root = state_root.resolve()
+        self.blob_store = ArtifactBlobStore(self.root / "artifact_blobs")
+
+    def binding(self):
+        return ["http-bridge/v1", self.role]
+
+    def owns_key(self, key):
+        return True
+
+    def match(self, key):
+        # The L2 HTTP channel is the only caller; event signatures bind the
+        # project/spec version, so no fixed project binding is required here.
+        return None
+
+    def meta(self, key):
+        return True, True
+
+    def decode_event(self, event, attachment, key):
+        """Validate an HTTP-delivered L2 protocol message before ingestion."""
+        check(
+            isinstance(event, dict)
+            and set(event) == ENVELOPE_KEYS
+            and isinstance(attachment, dict)
+            and isinstance(event.get("payload"), dict)
+            and event.get("source") == "orchestrator"
+            and isinstance(event.get("event_type"), str)
+            and event["event_type"] in ROUTES["orchestrator"]
+            and event.get("interface_version") in SUPPORTED_INTERFACES
+            and (event.get("project_id"), event.get("spec_version")) == key
+            and isinstance(event.get("event_id"), str)
+            and event["event_id"],
+            "HTTP 协议消息信封、身份、项目或规格不匹配。",
+        )
+        raw = payload_bytes({"event": event, "attachment": attachment})
+        if len(raw) > MAX_BYTES:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "HTTP 协议消息超过 16 MiB 上限。")
+        return stable_json_sha256({"event": event, "attachment": attachment})
+
+    def inline_attachments(self, attachment):
+        """Copy an outgoing attachment and inline storage_ref blobs for HTTP."""
+        if not isinstance(attachment, dict):
+            return attachment
+        copied = json.loads(json.dumps(attachment, ensure_ascii=False))
+
+        def walk(value):
+            if isinstance(value, list):
+                for item in value:
+                    walk(item)
+                return
+            if not isinstance(value, dict):
+                return
+            for item in value.values():
+                walk(item)
+            ref = value.get("storage_ref")
+            if isinstance(ref, str) and ref and "content_b64" not in value and "text" not in value:
+                raw = self.blob_store.get_bytes(ref, expected_sha256=value.get("raw_sha256"))
+                value["content_b64"] = base64.b64encode(raw).decode("ascii")
+                value["size_bytes"] = len(raw)
+
+        walk(copied)
+        return copied

@@ -103,7 +103,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _read_json(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Content-Length 非法。") from exc
         if length <= 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
@@ -114,6 +117,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return obj if isinstance(obj, dict) else {}
         except Exception as exc:
             raise ValueError(f"JSON 解析失败: {exc}") from exc
+
+    def _drain_small_body(self) -> None:
+        """在提前拒绝请求时读完小请求体，避免 Windows 关闭连接时 RST 丢弃 405/403 响应。"""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError):
+            return
+        if 0 < length <= 1024 * 1024:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
 
     def _serve_studio_static(self, path: str) -> bool:
         if path == "/favicon.ico":
@@ -485,6 +500,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/screen" or path.startswith("/screen/"):
+                self._drain_small_body()
                 self._send_error_json(405, "ERR_READ_ONLY", "执行大屏为只读入口。")
                 return
             if path.startswith("/execution/"):

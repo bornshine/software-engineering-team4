@@ -52,6 +52,13 @@ def open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def is_retryable_http_error(exc: BaseException) -> bool:
+    """429 / 5xx / transport failures are safe to retry with exponential backoff."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or 500 <= exc.code < 600
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, OSError))
+
+
 MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
     "hy4flash-free": (0.0, 0.0),
     "hy4flash": (0.15, 0.60),
@@ -263,6 +270,8 @@ class HttpLlmClient:
         api_base: Optional[str] = None,
         api_key_env: str = "OPENAI_API_KEY",
         api_key: Optional[str] = None,
+        max_retries: int = 0,
+        backoff_base_sec: float = 2.0,
     ) -> None:
         self.provider = (provider or "openai").strip().lower()
         self.model = model
@@ -274,6 +283,8 @@ class HttpLlmClient:
             self.api_base = (self.raw_api_base or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         self.api_key_env = api_key_env
         self._inline_api_key = (api_key or "").strip()
+        self.max_retries = max(0, int(max_retries))
+        self.backoff_base_sec = max(0.0, float(backoff_base_sec))
 
     def resolve_api_key(self) -> str:
         return resolve_provider_api_key(
@@ -321,7 +332,8 @@ class HttpLlmClient:
         if not api_key:
             raise ValueError(f"未配置 API 密钥（环境变量 {self.api_key_env} 为空）。")
         include_rf = True
-        for _ in range(2):
+        attempt = 0
+        while True:
             req, protocol = self.build_request(
                 api_key,
                 prompt_sys,
@@ -345,6 +357,10 @@ class HttpLlmClient:
                     detail = exc.read().decode("utf-8", errors="replace")[:240]
                 except Exception:
                     pass
+                try:
+                    exc.close()
+                except Exception:
+                    pass
                 if (
                     exc.code == 400
                     and protocol == "openai_compat"
@@ -352,6 +368,16 @@ class HttpLlmClient:
                     and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid"))
                 ):
                     include_rf = False
+                    continue
+                if is_retryable_http_error(exc) and attempt < self.max_retries:
+                    time.sleep(self.backoff_base_sec * (2**attempt))
+                    attempt += 1
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                if is_retryable_http_error(exc) and attempt < self.max_retries:
+                    time.sleep(self.backoff_base_sec * (2**attempt))
+                    attempt += 1
                     continue
                 raise
         raise ValueError("模型网关未返回有效响应。")

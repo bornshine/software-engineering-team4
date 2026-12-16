@@ -59,6 +59,10 @@ def main() -> None:
         o_cfg["execution_demo"] = True
     if args.execution_template:
         o_cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
+    if args.execution_url:
+        o_cfg["execution_url"] = args.execution_url
+        if args.host not in {"127.0.0.1", "localhost"}:
+            parser.error("execution_url HTTP 协议桥仅允许绑定本机回环地址")
     if "execution_remote" in o_cfg and args.host not in {"127.0.0.1", "localhost"}:
         parser.error("execution_remote 试点仅允许绑定本机回环地址")
     with own_state_root(base_dir / o_cfg.get("state_root", ".orchestrator/")):

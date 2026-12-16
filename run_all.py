@@ -35,6 +35,7 @@ def main() -> None:
         "execution_app.py",
         "--port",
         str(args.exec_port),
+        "--http-bridge",
         *(["--mock"] if args.mock else []),
         *(["--execution-demo"] if args.execution_demo else []),
     ]

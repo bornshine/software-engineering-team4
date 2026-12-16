@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
 import json
 import mimetypes
+import os
 from pathlib import Path
 import queue
 import re
@@ -19,6 +21,7 @@ from se_contracts.schemas import OrchestratorError
 from .engine import OrchestratorEngine
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 STATIC_MAP = {
     "/": "index.html",
     "/index.html": "index.html",
@@ -39,6 +42,28 @@ def is_local_operator(handler: BaseHTTPRequestHandler) -> bool:
         if parsed.scheme != "http" or parsed.hostname not in LOCAL_HOSTS:
             return False
     return True
+
+
+def api_token_from_engine(engine: Any) -> str:
+    config = getattr(engine, "config", None) or {}
+    server_cfg = config.get("server") if isinstance(config, dict) else {}
+    env_name = str((server_cfg or {}).get("api_token_env") or "ORCHESTRATOR_API_TOKEN")
+    return os.environ.get(env_name, "").strip()
+
+
+def request_is_authorized(handler: BaseHTTPRequestHandler, engine: Any) -> bool:
+    """Local same-origin requests are trusted; remote requests need a configured API token."""
+    if is_local_operator(handler):
+        return True
+    token = api_token_from_engine(engine)
+    if not token:
+        return False
+    auth = handler.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        presented = auth[7:].strip()
+    else:
+        presented = handler.headers.get("X-API-Token", "").strip()
+    return bool(presented) and hmac.compare_digest(presented, token)
 
 
 def _scan_handoff_root(root: Path, base_dir: Path, *, source: str, prefix: str) -> List[Dict[str, str]]:
@@ -112,7 +137,21 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
 
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_length = self.headers.get("Content-Length", "0") or 0
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            self.close_connection = True
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "Content-Length 非法。") from exc
+        if length < 0:
+            self.close_connection = True
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "Content-Length 不能为负数。")
+        if length > MAX_REQUEST_BODY_BYTES:
+            self.close_connection = True
+            raise OrchestratorError(
+                "ERR_REQUEST_TOO_LARGE",
+                f"请求体过大（{length} 字节，上限 {MAX_REQUEST_BODY_BYTES} 字节）。",
+            )
         if length <= 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
@@ -123,6 +162,20 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             return obj if isinstance(obj, dict) else {}
         except Exception as exc:
             raise OrchestratorError("ERR_SCHEMA_INVALID", f"请求体 JSON 解析失败: {exc}") from exc
+
+    def _drain_small_body(self) -> None:
+        """在拒绝请求前读掉已发送的小请求体，避免 Windows 下关闭连接时触发 RST 丢弃响应。"""
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError):
+            return
+        if length <= 0 or length > 1024 * 1024:
+            return
+        try:
+            self.connection.settimeout(1.0)
+            self.rfile.read(length)
+        except OSError:
+            pass
 
     def _handle_static(self, path: str) -> bool:
         if path == "/favicon.ico":
@@ -191,6 +244,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"ok": True, "layer": "orchestrator_control_plane", "channel_mode": engine.channel.mode})
                 return
             if self._handle_static(path):
+                return
+
+            if not request_is_authorized(self, engine):
+                self.close_connection = True
+                self._send_error_json(403, "ERR_AUTH_REQUIRED", "远程访问需要有效的 API Token。")
                 return
 
             if path == "/api/settings/qa-model":
@@ -296,7 +354,12 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
+            if exc.code == "ERR_REQUEST_TOO_LARGE":
+                status = 413
+            elif exc.code == "ERR_PATH_NOT_ALLOWED":
+                status = 403
+            else:
+                status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
@@ -307,6 +370,17 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
+            if not request_is_authorized(self, engine):
+                self.close_connection = True
+                self._send_error_json(403, "ERR_AUTH_REQUIRED", "远程访问需要有效的 API Token。")
+                self._drain_small_body()
+                return
+            content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                self.close_connection = True
+                self._send_error_json(415, "ERR_UNSUPPORTED_MEDIA_TYPE", "POST 请求必须使用 application/json。")
+                self._drain_small_body()
+                return
             body = self._read_json_body()
 
             if path == "/api/settings/qa-model":
@@ -318,11 +392,24 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/projects/load":
                 hdir = body.get("handoff_dir")
-                if not hdir:
+                if not hdir or not isinstance(hdir, str):
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
-                target = Path(str(hdir))
+                target = Path(hdir).expanduser()
                 if not target.is_absolute():
-                    target = (engine.base_dir / target).resolve()
+                    target = engine.base_dir / target
+                target = target.resolve()
+                allowed_roots = [engine.base_dir.resolve()]
+                configured_root = engine.config.get("handoff_root") if isinstance(engine.config, dict) else None
+                if configured_root:
+                    allowed_roots.append(engine._resolve_root(configured_root).resolve())
+                server_cfg = engine.config.get("server") if isinstance(engine.config, dict) else {}
+                for extra_root in (server_cfg or {}).get("allowed_handoff_roots") or []:
+                    extra = Path(str(extra_root)).expanduser()
+                    if not extra.is_absolute():
+                        extra = engine.base_dir / extra
+                    allowed_roots.append(extra.resolve())
+                if not any(target.is_relative_to(root) for root in allowed_roots):
+                    raise OrchestratorError("ERR_PATH_NOT_ALLOWED", f"handoff_dir 不在允许的根目录内: {target}")
                 sess, load_mode = engine.load_project(
                     target,
                     force_new_project=bool(body.get("force_new_project", False)),
@@ -423,7 +510,12 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
+            if exc.code == "ERR_REQUEST_TOO_LARGE":
+                status = 413
+            elif exc.code == "ERR_PATH_NOT_ALLOWED":
+                status = 403
+            else:
+                status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
