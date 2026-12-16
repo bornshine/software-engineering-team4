@@ -1,20 +1,51 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>执行层进度大屏</title>
-  <link rel="stylesheet" href="styles.css">
-  <script src="screen.js" defer></script>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>执行层大屏</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;background:#0b0c0e;color:#e8e2d4;font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+  main{max-width:1500px;margin:0 auto;padding:28px 32px}
+  header{display:flex;justify-content:space-between;align-items:center;border:1px solid #4a4030;border-radius:16px;padding:18px 24px;background:#14161a}
+  h1{margin:0;font-size:26px} .sub{color:#9a917e;font-size:13px;margin-top:4px}
+  select{background:#1c1f24;color:#e8e2d4;border:1px solid #4a4030;border-radius:8px;padding:6px 10px}
+  .stats{display:grid;grid-template-columns:repeat(5,1fr);gap:14px;margin:16px 0}
+  .stat{background:#14161a;border:1px solid #2c2f36;border-radius:14px;padding:14px 18px}
+  .stat b{font-size:30px;color:#d9b878;display:block} .stat span{color:#9a917e;font-size:13px}
+  .cols{display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px;margin-bottom:16px}
+  section{background:#121317;border:1px solid #2c2f36;border-radius:14px;padding:16px 18px}
+  h2{font-size:16px;margin:0 0 12px;color:#d9b878}
+  .row{display:flex;justify-content:space-between;gap:8px;padding:8px 10px;background:#1a1c20;border-radius:9px;margin-bottom:8px;font-size:14px}
+  .tag{font-size:12px;padding:2px 8px;border-radius:99px;border:1px solid #4a4030;color:#d9b878;white-space:nowrap}
+  .tag.hot{border-color:#a35b4a;color:#e89a7d}.tag.ok{border-color:#4a6b52;color:#93c7a2}.tag.dim{color:#9a917e}
+  .empty{color:#6f6a5c;font-size:14px;padding:6px 2px}
+  .groups{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+  .bar{height:8px;background:#26282e;border-radius:99px;overflow:hidden;margin:10px 0}
+  .bar i{display:block;height:100%;background:#d9b878}
+  .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
+  .chip{font-size:12px;padding:3px 9px;border-radius:99px;background:#1e2025;border:1px solid #33363e}
+  .chip.exec{border-color:#d9b878;color:#d9b878}.chip.pend{border-color:#a35b4a;color:#e89a7d}.chip.done{border-color:#4a6b52;color:#93c7a2}
+  .ev{font-size:13px;color:#b7b0a0;padding:5px 2px;border-bottom:1px solid #22242a}
+  @media(max-width:1000px){.stats,.cols,.groups{grid-template-columns:1fr}}
+</style>
+<script src="screen.js" defer></script>
 </head>
 <body>
-  <main class="execution-screen">
-    <header class="exec-overview">
-      <div><h1>执行层进度</h1><p id="screen-version" class="exec-note"></p></div>
-      <label>项目 <select id="screen-project" class="quiet-select"></select></label>
-    </header>
-    <p id="screen-status" class="exec-note" role="status"></p>
-    <div id="screen-groups" class="exec-group-list"></div>
-  </main>
+<main>
+  <header>
+    <div><h1>执行层大屏</h1><div class="sub" id="screen-version"></div></div>
+    <label>项目 <select id="screen-project"></select></label>
+  </header>
+  <p id="screen-status" class="sub"></p>
+  <div class="stats" id="stats"></div>
+  <div class="cols">
+    <section><h2>正在工作</h2><div id="working"></div></section>
+    <section><h2>需要人批</h2><div id="pending"></div></section>
+    <section><h2>默认通过（自动校验）</h2><div id="auto"></div></section>
+  </div>
+  <div class="groups" id="screen-groups"></div>
+  <section style="margin-top:16px"><h2>最近动态</h2><div id="events"></div></section>
+</main>
 </body>
 </html>

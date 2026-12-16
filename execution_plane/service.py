@@ -2175,22 +2175,44 @@ class ExecutionService:
     def screen_snapshot(self, session, bundle) -> dict:
         snap = self.snapshot(session, bundle)
         groups = snap["groups"]
+        out_groups = []
+        events = []
+        for entry in snap["plan"]["groups"]:
+            group = groups.get(entry["group_id"], {})
+            items = []
+            for item in (group.get("items") or {}).values():
+                items.append({
+                    "task_id": item["task_id"], "title": getattr(session.tasks.get(item["task_id"]), "title", None) or ("叙事落地接入" if item["task_id"].startswith("SYS-LND-") else item["task_id"]),
+                    "discipline": item.get("discipline"),
+                    "state": item.get("state"),
+                    "rigidity": item.get("rigidity"),
+                    "sampled": bool(item.get("sampled")),
+                    "human_review": human_review(item),
+                    "claim": (item.get("claim") or {}).get("holder") if isinstance(item.get("claim"), dict) else None,
+                })
+            if not items:
+                policies = entry.get("item_policies", {})
+                for tid in entry.get("task_ids", []):
+                    pol = policies.get(tid, {})
+                    items.append({"task_id": tid, "title": getattr(session.tasks.get(tid), "title", None) or tid, "discipline": None, "state": "WAITING",
+                                  "rigidity": pol.get("rigidity", "AUTO"), "sampled": False,
+                                  "human_review": pol.get("rigidity") == "RIGID", "claim": None})
+            for ev in group.get("timeline", [])[:10]:
+                events.append({"seq": ev.get("seq"), "type": ev.get("event_type") or ev.get("type"),
+                               "group_id": entry["group_id"],
+                               "task_id": (ev.get("payload") or {}).get("task_id"),
+                               "at": ev.get("emitted_at") or ev.get("at")})
+            out_groups.append({
+                "group_id": entry["group_id"], "status": entry["status"],
+                "depends_on": entry["depends_on"], "total": entry["expected_items"],
+                "progress": group.get("progress", []), "items": items,
+            })
+        events.sort(key=lambda e: e.get("seq") or 0, reverse=True)
         return {
-            "project_id": session.project_id,
-            "spec_version": snap["spec_version"],
-            "worker_mode": snap["worker_mode"],
-            "last_event_seq": snap["last_event_seq"],
-            "plan_revision": snap["plan"]["revision_seq"],
-            "groups": [
-                {
-                    "group_id": entry["group_id"],
-                    "status": entry["status"],
-                    "depends_on": entry["depends_on"],
-                    "total": entry["expected_items"],
-                    "progress": groups.get(entry["group_id"], {}).get("progress", []),
-                }
-                for entry in snap["plan"]["groups"]
-            ],
+            "project_id": session.project_id, "spec_version": snap["spec_version"],
+            "worker_mode": snap["worker_mode"], "last_event_seq": snap["last_event_seq"],
+            "plan_revision": snap["plan"]["revision_seq"], "capacity": snap.get("capacity"),
+            "groups": out_groups, "events": events[:15],
         }
 
     def _record_ai_failure(self, session, bundle, action: str, body: dict, calls: Calls, exc: BaseException) -> None:
