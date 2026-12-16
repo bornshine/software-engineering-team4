@@ -2,25 +2,40 @@
   const $ = (id) => document.getElementById(id);
 
   const STAGE_SHORT = {
-    STEP0_BOUNDARY: "Step 0 定界",
-    STEP1_CARD_PICK: "Step 1 抽卡",
-    STEP2_SKELETON_REVIEW: "Step 2 评审",
-    STEP3_FILLED: "Step 3 展开",
-    STEP4_AUDITED: "Step 4 体检",
-    STEP5_AWAITING_SIGNOFF: "Step 5 待定稿",
+    STEP0_BOUNDARY: "写灵感",
+    STEP1_CARD_PICK: "选点子",
+    STEP1_FUSION_CONFIRM: "选点子",
+    STEP2_SKELETON_REVIEW: "评审方案",
+    STEP2_HUMAN_CHOICE: "待拍板",
+    STEP2_FROZEN: "展开设计",
+    STEP3_FILLED: "质量体检",
+    STEP4_AUDITED: "待定稿",
+    STEP5_AWAITING_SIGNOFF: "待定稿",
     FROZEN: "已定稿",
   };
 
+  const PROD_STATE_ZH = {
+    LOADED: "待启动",
+    AWAITING_TECH_CONFIRM: "待确认方案",
+    RUNNING: "制作中",
+    PAUSED: "已暂停",
+    AWAITING_RELEASE: "待封版",
+    RELEASED: "已完成",
+    APPLYING_DELTA: "更新中",
+  };
+
   const SYNC_LABEL = {
-    ALIGNED: "双层已对齐",
-    READY_TO_PUSH: "待送入第二层",
-    UPGRADE_AVAILABLE: "新版待升版推送",
-    L1_IN_PROGRESS: "讨论层进行中",
-    L2_ONLY: "仅第二层（夹具）",
+    ALIGNED: "制作同步中",
+    READY_TO_PUSH: "可送入制作",
+    UPGRADE_AVAILABLE: "有新版可同步",
+    L1_IN_PROGRESS: "策划中",
+    L2_ONLY: "制作中",
   };
 
   const state = {
     activeLayer: "deliberation",
+    layerBeforeModels: "deliberation",
+    modelsOpen: false,
     l1: null,
     l2: null,
     l3: null,
@@ -72,13 +87,18 @@
     }
   }
 
-  function switchLayer(layer, { projectId = null, silentHash = false } = {}) {
+  function switchLayer(layer, { projectId = null, silentHash = false, keepModels = false } = {}) {
     const target = ["orchestrator", "execution"].includes(layer) ? layer : "deliberation";
+    if (!keepModels && state.modelsOpen) {
+      state.modelsOpen = false;
+      postToFrame("frame-deliberation", { type: "studio:close-models" });
+    }
     state.activeLayer = target;
 
-    $("btn-layer-delib").classList.toggle("active", target === "deliberation");
-    $("btn-layer-orch").classList.toggle("active", target === "orchestrator");
-    $("btn-layer-exec").classList.toggle("active", target === "execution");
+    $("btn-layer-delib").classList.toggle("active", target === "deliberation" && !state.modelsOpen);
+    $("btn-layer-orch").classList.toggle("active", target === "orchestrator" && !state.modelsOpen);
+    $("btn-layer-exec").classList.toggle("active", target === "execution" && !state.modelsOpen);
+    $("btn-studio-models").classList.toggle("gold-outline", state.modelsOpen);
     $("frame-deliberation").classList.toggle("active", target === "deliberation");
     $("frame-orchestrator").classList.toggle("active", target === "orchestrator");
     $("frame-execution").classList.toggle("active", target === "execution");
@@ -122,35 +142,30 @@
   function renderHeader() {
     const status = state.studioStatus;
     if (status) {
-      $("studio-mode-pill").textContent = status.mode === "mock" ? "MOCK 仿真" : "API+CLI";
       $("links-count-pill").textContent = String((status.links || []).length);
     }
 
-    // Layer 1 badge
     const l1 = state.l1;
     if (l1 && l1.project_id) {
-      const stText = STAGE_SHORT[l1.stage] || l1.stage || "";
-      $("l1-status-badge").textContent = `${l1.spec_version || ""} · ${stText}`;
+      $("l1-status-badge").textContent = STAGE_SHORT[l1.stage] || "进行中";
     } else if (status?.deliberation?.count > 0) {
       const first = status.deliberation.projects[0];
-      $("l1-status-badge").textContent = `${first.spec_version} · ${STAGE_SHORT[first.stage] || first.stage}`;
+      $("l1-status-badge").textContent = STAGE_SHORT[first.stage] || "进行中";
     } else {
-      $("l1-status-badge").textContent = "空桌待开局";
+      $("l1-status-badge").textContent = "新建项目";
     }
 
-    // Layer 2 badge
     const l2 = state.l2;
     if (l2 && l2.project_id) {
-      const gateStr = l2.pending_gates > 0 ? ` · ${l2.pending_gates} 门禁` : "";
-      $("l2-status-badge").textContent = `${l2.spec_version || ""} · ${l2.progress_cp ?? 0}%${gateStr}`;
+      const gateStr = l2.pending_gates > 0 ? ` · ${l2.pending_gates} 待确认` : "";
+      $("l2-status-badge").textContent = `${l2.progress_cp ?? 0}%${gateStr}`;
     } else if (status?.orchestrator?.count > 0) {
       const first = status.orchestrator.projects[0];
-      $("l2-status-badge").textContent = `${first.spec_version || ""} · ${first.project_state || ""}`;
+      $("l2-status-badge").textContent = PROD_STATE_ZH[first.project_state] || "待启动";
     } else {
-      $("l2-status-badge").textContent = "待载入交接包";
+      $("l2-status-badge").textContent = "等待定稿";
     }
 
-    // Center Bridge Connector
     const btn = $("btn-bridge-push");
     const txt = $("bridge-arrow-text");
     const candidate = getActivePushCandidate();
@@ -158,9 +173,8 @@
 
     if (candidate) {
       btn.classList.add("ready");
-      const actionText = candidate.sync_status === "UPGRADE_AVAILABLE" ? "升版推送 ➔" : "送入编排 ➔";
-      txt.textContent = actionText;
-      btn.title = `一键将 ${candidate.project_id} (${candidate.l1_version}) 推送至第二层编排器`;
+      txt.textContent = candidate.sync_status === "UPGRADE_AVAILABLE" ? "同步新版 →" : "送入制作 →";
+      btn.title = `将「${candidate.project_name || candidate.project_id}」送入制作排程`;
       btn.dataset.pushProject = candidate.project_id;
       btn.dataset.pushDir = candidate.l1_frozen_dir || "";
     } else {
@@ -170,11 +184,11 @@
       const aligned = (status?.links || []).find((x) => x.project_id === curPid && x.sync_status === "ALIGNED");
       if (aligned) {
         btn.classList.add("aligned");
-        txt.textContent = `⇄ ${aligned.l1_version} 已对齐`;
-        btn.title = `${aligned.project_id} 第一层与第二层版本一致`;
+        txt.textContent = "✓";
+        btn.title = "策划方案与制作版本已同步";
       } else {
-        txt.textContent = "──→";
-        btn.title = "第一层完成 Step 5 定稿后，可在此一键送入第二层编排";
+        txt.textContent = "→";
+        btn.title = "策划定稿后可在此一键送入制作";
       }
     }
   }
@@ -183,41 +197,41 @@
     const listEl = $("links-list");
     const links = state.studioStatus?.links || [];
     if (!links.length) {
-      listEl.innerHTML = `<div style="color:var(--text-muted); padding:12px 0; text-align:center;">暂无项目记录，请在第一层开始策划或在第二层加载夹具。</div>`;
+      listEl.innerHTML = `<div style="color:var(--text-muted); padding:14px 0; text-align:center;">还没有项目，在策划构思页写下灵感即可开始。</div>`;
       return;
     }
 
     listEl.innerHTML = links
       .map((item) => {
         const l1Text = item.l1_stage
-          ? `L1: ${item.l1_version} (${STAGE_SHORT[item.l1_stage] || item.l1_stage})`
-          : "L1: 未创建";
+          ? `策划：${STAGE_SHORT[item.l1_stage] || "进行中"}`
+          : "策划：—";
         const l2Text = item.l2_state
-          ? `L2: ${item.l2_version} (${item.l2_state} · ${item.l2_progress_cp}%)`
-          : "L2: 未载入";
+          ? `制作：${PROD_STATE_ZH[item.l2_state] || "进行中"} (${item.l2_progress_cp}%)`
+          : "制作：未开始";
         const canPush = item.l1_has_frozen_bundle && item.l1_frozen_dir;
         const pushLabel = item.l2_state
           ? item.l1_version !== item.l2_version
-            ? "升版推送至第二层 →"
-            : "重新同步至第二层"
-          : "送入第二层编排 →";
+            ? "同步新版 →"
+            : "重新同步"
+          : "送入制作 →";
         return `
           <div class="link-row">
             <div class="link-row-top">
               <div>
                 <span class="link-title">${esc(item.project_name)}</span>
-                <span class="link-id">${esc(item.project_id)}</span>
               </div>
-              <span class="sync-tag ${esc(item.sync_status)}">${esc(SYNC_LABEL[item.sync_status] || item.sync_status)}</span>
+              <span class="sync-tag ${esc(item.sync_status)}">${esc(SYNC_LABEL[item.sync_status] || "进行中")}</span>
             </div>
             <div class="link-meta">
               <span>${esc(l1Text)}</span>
               <span>${esc(l2Text)}</span>
             </div>
             <div class="link-actions">
-              ${item.l1_stage ? `<button class="studio-btn btn-xs" data-open-l1="${esc(item.project_id)}">打开第一层</button>` : ""}
+              ${item.l1_stage ? `<button class="studio-btn btn-xs" data-open-l1="${esc(item.project_id)}">策划构思</button>` : ""}
               ${canPush ? `<button class="studio-btn btn-xs gold-outline" data-push-l2="${esc(item.project_id)}" data-push-dir="${esc(item.l1_frozen_dir)}">${pushLabel}</button>` : ""}
-              ${item.l2_state ? `<button class="studio-btn btn-xs" data-open-l2="${esc(item.project_id)}">打开第二层</button>` : ""}
+              ${item.l2_state ? `<button class="studio-btn btn-xs" data-open-l2="${esc(item.project_id)}">制作排程</button>` : ""}
+              ${item.l2_state ? `<button class="studio-btn btn-xs" data-open-l3="${esc(item.project_id)}">产出验收</button>` : ""}
             </div>
           </div>
         `;
@@ -234,6 +248,12 @@
       btn.onclick = () => {
         setLinksOpen(false);
         switchLayer("orchestrator", { projectId: btn.dataset.openL2 });
+      };
+    });
+    listEl.querySelectorAll("[data-open-l3]").forEach((btn) => {
+      btn.onclick = () => {
+        setLinksOpen(false);
+        switchLayer("execution", { projectId: btn.dataset.openL3 });
       };
     });
     listEl.querySelectorAll("[data-push-l2]").forEach((btn) => {
@@ -271,7 +291,7 @@
       setLinksOpen(false);
       await refreshStudioStatus();
       switchLayer("orchestrator", { projectId: res.project_id });
-      toast(`已推送至第二层编排：${res.project_id} ${res.spec_version} (${res.load_mode})`, "ok");
+      toast(`已送入制作排程（${res.spec_version}）`, "ok");
     } catch (err) {
       toast(err.message, "err");
     }
@@ -286,7 +306,6 @@
       const btn = $("btn-bridge-push");
       const pid = btn.dataset.pushProject;
       if (!pid) {
-        // 没有待推送包时，若在 L1 则切到 L2，反之切到 L1
         switchLayer(state.activeLayer === "deliberation" ? "orchestrator" : "deliberation");
         return;
       }
@@ -299,11 +318,16 @@
     });
     $("btn-links-refresh").addEventListener("click", () => refreshStudioStatus());
 
+    // 统一模型设置：不再区分三层再分配，点击直达极简 5 档模型设置页；再次点击返回原工作页
     $("btn-studio-models").addEventListener("click", () => {
-      const layer = state.activeLayer;
-      switchLayer("deliberation");
-      postToFrame("frame-deliberation", { type: "studio:open-models", layer,
-        project_id: (layer === "execution" ? state.l3?.project_id : null) || state.l2?.project_id });
+      if (state.modelsOpen) {
+        switchLayer(state.layerBeforeModels || "deliberation");
+        return;
+      }
+      state.layerBeforeModels = state.activeLayer;
+      state.modelsOpen = true;
+      switchLayer("deliberation", { keepModels: true });
+      postToFrame("frame-deliberation", { type: "studio:open-models", layer: "library" });
     });
 
     document.addEventListener("click", (e) => {
@@ -333,10 +357,14 @@
         await refreshStudioStatus();
       } else if (msg.type === "studio:l3-state") {
         state.l3 = msg;
+      } else if (msg.type === "studio:close-models-done") {
+        if (state.modelsOpen) {
+          switchLayer(state.layerBeforeModels || "deliberation");
+        }
       } else if (msg.type === "studio:pushed-to-orchestrator") {
         await refreshStudioStatus();
         switchLayer("orchestrator", { projectId: msg.project_id });
-        toast(`已送入第二层编排：${msg.project_id} ${msg.spec_version} (${msg.load_mode})`, "ok");
+        toast(`已送入制作排程（${msg.spec_version}）`, "ok");
       } else if (msg.type === "studio:cr-to-deliberation") {
         await refreshStudioStatus();
         switchLayer("deliberation");
@@ -348,8 +376,8 @@
         });
         toast(
           msg.submitted
-            ? `变更单 ${msg.change_request?.request_id || ""} 已回流第一层，请确认新版本定稿`
-            : `变更单 ${msg.change_request?.request_id || ""} 已转入第一层讨论台`,
+            ? `修改需求已同步回策划方案，请确认新版定稿`
+            : `修改需求已转入策划构思页`,
           "ok"
         );
       } else if (msg.type === "studio:switch-layer") {

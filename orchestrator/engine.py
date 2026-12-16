@@ -226,6 +226,21 @@ class OrchestratorEngine:
                 "updated_at": sidecar.get("updated_at") if sidecar else None,
             }
 
+    def _resolve_max_attempts(self, kind: Optional[TaskKind] = None) -> int:
+        policy = self.config.get("policy", {})
+        default_max = int(policy.get("max_attempts", 3))
+        if kind is None:
+            return default_max
+        by_kind = policy.get("max_attempts_by_kind")
+        if isinstance(by_kind, dict) and kind.value in by_kind:
+            return max(1, int(by_kind[kind.value]))
+        return default_max
+
+    def _live_qa_config(self) -> Dict[str, Any]:
+        qa_cfg = dict(self.config.get("workers", {}).get("ROLE_QA_INTEG", {}))
+        qa_cfg.update(self.worker_registry.get_role_spec("ROLE_QA_INTEG"))
+        return qa_cfg
+
     def is_mock_mode(self) -> bool:
         return bool(self.worker_registry.force_mock)
 
@@ -1191,7 +1206,7 @@ class OrchestratorEngine:
                             sys_item = next(
                                 d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
                             )
-                            qa_cfg = self.config.get("workers", {}).get("ROLE_QA_INTEG", {})
+                            qa_cfg = self._live_qa_config()
                             _, rels = author_scenarios_for_sys(
                                 bundle,
                                 sys_item,
@@ -1233,7 +1248,7 @@ class OrchestratorEngine:
                             if note:
                                 task.guidance_notes.append(f"[G2 人工抽检否决] {note}")
                             self._clear_staged(project_id, task.task_id)
-                            max_att = int(self.config.get("policy", {}).get("max_attempts", 3))
+                            max_att = self._resolve_max_attempts(task.kind)
                             if task.attempts_failed >= max_att:
                                 task.state = TaskStatus.WAITING_DECISION
                                 task.decision_kind = DecisionKind.RETRY_EXHAUSTED
@@ -1705,7 +1720,7 @@ class OrchestratorEngine:
         # 为尚未编写独立验收场景的 SYS 任务锁死场景并提交主干
         scenario_map: Dict[str, List[Dict[str, Any]]] = {}
         authored_any = False
-        qa_cfg = self.config.get("workers", {}).get("ROLE_QA_INTEG", {})
+        qa_cfg = self._live_qa_config()
         for task, _, _ in selected:
             if task.kind == TaskKind.SYS and task.req_id:
                 existing_scenarios = load_scenarios_from_dir(
@@ -2216,9 +2231,10 @@ class OrchestratorEngine:
         三段式结算：持锁 L1 机械检查 -> 锁外执行可能耗时 90s 的 L2 独立 QA 网络审阅 -> 持锁合并提交。
         主工作区改动仍在锁内串行完成，杜绝与执行层 E8 receive/activate 的主干竞争。
         """
-        max_attempts = int(self.config.get("policy", {}).get("max_attempts", 3))
         with self._lock:
             sess = self.get_session(project_id)
+            task_obj = sess.tasks.get(tid)
+            max_attempts = self._resolve_max_attempts(task_obj.kind if task_obj else None)
             bundle = self._get_bundle(sess)
             budget_exceeded, l2_input = self._pre_verify_l1_locked(
                 sess,
@@ -2242,16 +2258,26 @@ class OrchestratorEngine:
             self.store.save_session(sess)
 
         task_snap, changed_files, l1, qa_cfg, mock_mode, expected_epoch = l2_input
-        l2 = run_level2_qa(
-            task_snap,
-            ctx,
-            l1,
-            bundle,
-            attempt_ws.attempt_dir,
-            changed_files=changed_files,
-            is_mock_mode=mock_mode,
-            qa_config=qa_cfg,
-        )
+        try:
+            l2 = run_level2_qa(
+                task_snap,
+                ctx,
+                l1,
+                bundle,
+                attempt_ws.attempt_dir,
+                changed_files=changed_files,
+                is_mock_mode=mock_mode,
+                qa_config=qa_cfg,
+            )
+        except Exception as exc:
+            with self._lock:
+                sess = self.get_session(project_id)
+                cur = sess.tasks.get(tid)
+                if cur is not None and cur.state == TaskStatus.WAITING_VERIFY and cur.attempt_epoch == expected_epoch:
+                    cur.state = TaskStatus.READY
+                    cur.guidance_notes.append(f"L2 QA 审阅异常（已恢复为 READY 可重试）: {exc}")
+                    self.store.save_session(sess)
+            raise
 
         with self._lock:
             sess = self.get_session(project_id)
@@ -2309,16 +2335,24 @@ class OrchestratorEngine:
         if l2_input is None:
             return budget_exceeded
         task_snap, changed_files, l1, qa_cfg, mock_mode, expected_epoch = l2_input
-        l2 = run_level2_qa(
-            task_snap,
-            ctx,
-            l1,
-            bundle,
-            attempt_ws.attempt_dir,
-            changed_files=changed_files,
-            is_mock_mode=mock_mode,
-            qa_config=qa_cfg,
-        )
+        try:
+            l2 = run_level2_qa(
+                task_snap,
+                ctx,
+                l1,
+                bundle,
+                attempt_ws.attempt_dir,
+                changed_files=changed_files,
+                is_mock_mode=mock_mode,
+                qa_config=qa_cfg,
+            )
+        except Exception as exc:
+            cur = session.tasks.get(tid)
+            if cur is not None and cur.state == TaskStatus.WAITING_VERIFY and cur.attempt_epoch == expected_epoch:
+                cur.state = TaskStatus.READY
+                cur.guidance_notes.append(f"L2 QA 审阅异常（已恢复为 READY 可重试）: {exc}")
+                self.store.save_session(session)
+            raise
         return self._post_verify_l2_and_merge_locked(
             session,
             bundle,

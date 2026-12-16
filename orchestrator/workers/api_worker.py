@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..asset_synth import materialize_assets
 from ..budget_guard import call_with_backoff
 from ..handoff_loader import compute_file_sha256
 from ..schemas import ArtifactFile, ArtifactManifest
@@ -33,13 +34,13 @@ def is_loopback_url(url: str) -> bool:
 
 
 def get_local_gateway_semaphore() -> threading.Semaphore:
-    """本机反代网关（如 Magpie）并发闸门，默认 2 路，防多工种并发瞬时触发 429。"""
+    """本机反代网关（如 Magpie）并发闸门，默认 1 路串行，避免免费上游（如 WorkBuddy）突发并发触发 429 并回落到付费通道。"""
     global _LOCAL_GATEWAY_SEM, _LOCAL_GATEWAY_SEM_LIMIT
-    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "2").strip()
+    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "1").strip()
     try:
         limit = max(1, int(raw))
     except ValueError:
-        limit = 2
+        limit = 1
     with _LOCAL_GATEWAY_LOCK:
         if _LOCAL_GATEWAY_SEM is None or _LOCAL_GATEWAY_SEM_LIMIT != limit:
             _LOCAL_GATEWAY_SEM = threading.Semaphore(limit)
@@ -56,15 +57,28 @@ def open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
 
 
 MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
+    "subq-savant-1.4-free": (0.0, 0.0),
     "hy4flash-free": (0.0, 0.0),
+    "hy4-flash": (0.15, 0.60),
     "hy4flash": (0.15, 0.60),
     "hy4std": (0.60, 2.40),
+    "hy4": (0.60, 2.40),
     "deepseek-v4.1-flash": (0.15, 0.60),
     "deepseek-v4-pro": (0.55, 2.20),
     "glm-5.3-flash": (0.12, 0.42),
     "glm-5.4": (0.60, 2.40),
     "kimi-k3.1-pro": (0.60, 2.50),
     "minimax-m4": (0.30, 1.20),
+    "step-5": (0.35, 1.40),
+    "qwen3.8-flash": (0.12, 0.45),
+    "qwen3.8-max": (0.50, 2.00),
+    "qwen4-max": (0.60, 2.40),
+    "mimo-v2.6-pro": (0.25, 1.00),
+    "mimo-v2.6-flash": (0.10, 0.40),
+    "claude-haiku-5-5": (0.80, 4.00),
+    "gemini-4-argon": (1.00, 5.00),
+    "gpt-6-luna": (2.00, 8.00),
+    "gpt-5.6-luna": (1.50, 6.00),
     "gpt-4o": (2.5, 10.0),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4.1": (2.0, 8.0),
@@ -193,6 +207,8 @@ class ApiWorker:
         prompt_user: str,
         *,
         include_response_format: bool = True,
+        include_temperature: bool = True,
+        max_tokens: Optional[int] = None,
     ) -> Tuple[urllib.request.Request, str]:
         if self.provider == "google" and (not self.raw_api_base or "openai" not in self.raw_api_base.lower()):
             base = self.raw_api_base or "https://generativelanguage.googleapis.com/v1beta"
@@ -247,10 +263,13 @@ class ApiWorker:
                 {"role": "system", "content": prompt_sys},
                 {"role": "user", "content": prompt_user},
             ],
-            "temperature": 0.2,
         }
+        if include_temperature:
+            req_payload["temperature"] = 0.2
         if include_response_format:
             req_payload["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            req_payload["max_tokens"] = max_tokens
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         return (
             urllib.request.Request(
@@ -288,14 +307,16 @@ class ApiWorker:
                 "error_message": f"未配置 API 密钥（环境变量 {self.api_key_env} 为空），请在「模型配置」填入密钥或切换本地 CLI / Mock。",
             }
         include_rf = True
+        include_temp = True
         req, protocol = self._build_http_request(
             api_key,
             '你是连接测试助手。严格只输出 JSON：{"ping":"ok"}。',
             '{"ping":"hello"}',
             include_response_format=include_rf,
+            include_temperature=include_temp,
         )
         use_local_sem = is_loopback_url(req.full_url)
-        for _ in range(2):
+        for _ in range(3):
             try:
                 guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
                 with guard:
@@ -317,20 +338,25 @@ class ApiWorker:
                     detail = exc.read().decode("utf-8", errors="replace")[:240]
                 except Exception:
                     pass
-                if (
-                    exc.code == 400
-                    and protocol == "openai_compat"
-                    and include_rf
-                    and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid"))
-                ):
-                    include_rf = False
-                    req, protocol = self._build_http_request(
-                        api_key,
-                        '你是连接测试助手。严格只输出 JSON：{"ping":"ok"}。',
-                        '{"ping":"hello"}',
-                        include_response_format=False,
-                    )
-                    continue
+                low = detail.lower()
+                if exc.code == 400 and protocol == "openai_compat":
+                    rebuilt = False
+                    if include_temp and "temperature" in low:
+                        include_temp = False
+                        rebuilt = True
+                    if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                        if "temperature" not in low or "response_format" in low or "json_object" in low:
+                            include_rf = False
+                            rebuilt = True
+                    if rebuilt:
+                        req, protocol = self._build_http_request(
+                            api_key,
+                            '你是连接测试助手。严格只输出 JSON：{"ping":"ok"}。',
+                            '{"ping":"hello"}',
+                            include_response_format=include_rf,
+                            include_temperature=include_temp,
+                        )
+                        continue
                 return {
                     "ok": False,
                     "mode": "api",
@@ -372,44 +398,87 @@ class ApiWorker:
 
         prompt_sys = (
             "你是 2D 风格化游戏工程的严格工种执行 Agent。"
-            '严格只返回 JSON 对象：{"files": [{"path": "...", "content": "..."}], "summary": "..."}。'
+            '严格只返回一个完整合法的 JSON 对象：{"files": [{"path": "...", "content": "..."}], "summary": "..."}。'
+            "务必保持产出精炼且完整（避免超长冗余导致截断），并正确转义 content 字符串中的引号与换行（尤其是 .json 文件内不可出现非法字面 \\n）。"
             f"只能写入以下目录前缀之一: {ctx.get('writable_paths', [])}。"
         )
         prompt_user = json.dumps(ctx, ensure_ascii=False)
         include_rf = True
-        req, protocol = self._build_http_request(api_key, prompt_sys, prompt_user, include_response_format=include_rf)
+        include_temp = True
+        cur_max_tokens: Optional[int] = None
+        req, protocol = self._build_http_request(
+            api_key,
+            prompt_sys,
+            prompt_user,
+            include_response_format=include_rf,
+            include_temperature=include_temp,
+            max_tokens=cur_max_tokens,
+        )
         use_local_sem = is_loopback_url(req.full_url)
+        http_timeout = max(60, min(timeout_sec, 180))
 
         calls_made = 0
 
         def _invoke() -> Dict[str, Any]:
-            nonlocal calls_made, req, protocol, include_rf
-            calls_made += 1
+            nonlocal calls_made, req, protocol, include_rf, include_temp, cur_max_tokens
             guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
-            try:
-                with guard:
-                    with open_http_request(req, timeout=min(timeout_sec, 120)) as resp:
-                        return json.loads(resp.read().decode("utf-8"))
-            except urllib.error.HTTPError as exc:
-                if exc.code == 400 and protocol == "openai_compat" and include_rf:
-                    detail = ""
-                    try:
-                        detail = exc.read().decode("utf-8", errors="replace")[:240]
-                    except Exception:
-                        pass
-                    if any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid")):
-                        include_rf = False
+            length_retried = False
+            for _ in range(3):
+                calls_made += 1
+                try:
+                    with guard:
+                        with open_http_request(req, timeout=http_timeout) as resp:
+                            raw = json.loads(resp.read().decode("utf-8"))
+                    choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) else {}
+                    if (
+                        isinstance(choice0, dict)
+                        and choice0.get("finish_reason") == "length"
+                        and protocol == "openai_compat"
+                        and not length_retried
+                    ):
+                        length_retried = True
+                        cur_max_tokens = 32000
                         req, protocol = self._build_http_request(
                             api_key,
                             prompt_sys,
                             prompt_user,
-                            include_response_format=False,
+                            include_response_format=include_rf,
+                            include_temperature=include_temp,
+                            max_tokens=cur_max_tokens,
                         )
-                        calls_made += 1
-                        with guard:
-                            with open_http_request(req, timeout=min(timeout_sec, 120)) as resp:
-                                return json.loads(resp.read().decode("utf-8"))
-                raise
+                        continue
+                    return raw
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 400 and protocol == "openai_compat":
+                        detail = ""
+                        try:
+                            detail = exc.read().decode("utf-8", errors="replace")[:320]
+                        except Exception:
+                            pass
+                        low = detail.lower()
+                        rebuilt = False
+                        if include_temp and "temperature" in low:
+                            include_temp = False
+                            rebuilt = True
+                        if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                            if "temperature" not in low or "response_format" in low or "json_object" in low:
+                                include_rf = False
+                                rebuilt = True
+                        if cur_max_tokens is not None and "max_tokens" in low:
+                            cur_max_tokens = None
+                            rebuilt = True
+                        if rebuilt:
+                            req, protocol = self._build_http_request(
+                                api_key,
+                                prompt_sys,
+                                prompt_user,
+                                include_response_format=include_rf,
+                                include_temperature=include_temp,
+                                max_tokens=cur_max_tokens,
+                            )
+                            continue
+                    raise
+            raise RuntimeError("API 调用重试耗尽")
 
         def _retryable(exc: Exception) -> bool:
             if isinstance(exc, urllib.error.HTTPError):
@@ -434,9 +503,26 @@ class ApiWorker:
                 runtime_sec=round(time.perf_counter() - started, 4),
             )
 
+        raw_files = parsed.get("files")
+        if isinstance(raw_files, dict):
+            file_entries = [{"path": k, "content": v} for k, v in raw_files.items()]
+        elif isinstance(raw_files, list):
+            file_entries = [x for x in raw_files if isinstance(x, dict) and x.get("path")]
+        else:
+            return WorkerResult(
+                ok=False,
+                error_message=(
+                    f"API 返回 JSON 缺少有效的 files 列表 ({self.provider}/{self.model}, "
+                    f"keys={list(parsed.keys())[:8]})"
+                ),
+                api_calls=calls_made,
+                cost=round(calls_made * 0.02, 4),
+                runtime_sec=round(time.perf_counter() - started, 4),
+            )
+
         written: List[ArtifactFile] = []
         root_resolved = workdir.resolve()
-        for fobj in parsed.get("files", []):
+        for fobj in file_entries:
             rel = str(fobj["path"]).replace("\\", "/").lstrip("/")
             dest = (root_resolved / rel).resolve()
             if not dest.is_relative_to(root_resolved):
@@ -448,8 +534,16 @@ class ApiWorker:
                     runtime_sec=round(time.perf_counter() - started, 4),
                 )
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(str(fobj.get("content", "")), encoding="utf-8", newline="\n")
+            content_val = fobj.get("content", "")
+            if isinstance(content_val, (dict, list)):
+                content_str = json.dumps(content_val, ensure_ascii=False, indent=2)
+            else:
+                content_str = str(content_val)
+            dest.write_text(content_str, encoding="utf-8", newline="\n")
             written.append(ArtifactFile(path=rel, sha256=compute_file_sha256(dest)))
+
+        if str(ctx.get("kind") or "").upper() in ("ART", "AUD"):
+            written = materialize_assets(ctx, workdir, written)
 
         _, _, est_cost = extract_usage_and_cost(raw_resp, protocol, self.model)
         return WorkerResult(

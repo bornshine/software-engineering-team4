@@ -368,8 +368,9 @@ class TestDeliberationV2(unittest.TestCase):
     # D8: 40 视角 8 维度分层去重抽卡 + 双维度多轮筛选跨轮次卡槽融合 + Agent 热插拔配置持久化
     def test_d8_multi_round_sieve_tray_fusion_and_agent_hotplug(self) -> None:
         eng = _make_engine(self._tmp)
-        self.assertEqual(len(eng.regular_angles), 32)
-        self.assertEqual(len(eng.wildcard_angles), 8)
+        self.assertEqual(len(eng.pillar_angle_decks), 4)
+        self.assertEqual(len(eng.regular_angles), 72)
+        self.assertEqual(len(eng.wildcard_angles), 24)
 
         # 1. 创建自然语言项目（含美术+玩法词，自动识别双维度）
         sess = eng.create_project(

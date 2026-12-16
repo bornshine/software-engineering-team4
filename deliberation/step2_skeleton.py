@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Set, Tuple
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .adapters.base import AdapterRegistry
+from .live_chat import LiveEmitter, safe_emit
 from .schemas import (
     AdrEntry,
     BacklogIdea,
@@ -31,11 +32,53 @@ def _pick_keys(obj: Dict[str, Any], allowed: Set[str]) -> Dict[str, Any]:
     return {k: v for k, v in obj.items() if k in allowed}
 
 
+def clamp_pacing_budget(
+    skeleton: GameTreeSkeleton,
+    *,
+    max_first_5min_concepts: int = 3,
+    max_anchor_systems: int = 2,
+) -> None:
+    """§2.2 前置节奏预算裁剪：确保 ANCHOR 系统数 <= max_anchor_systems，首 5 分钟新概念总和 <= max_first_5min_concepts。"""
+    anchors_kept = 0
+    for s in skeleton.systems:
+        if s.focus_tier == "ANCHOR":
+            anchors_kept += 1
+            if anchors_kept > max_anchor_systems:
+                s.focus_tier = "FLOW"
+
+    used_concepts = 0
+    for s in skeleton.systems:
+        if s.onboarding_phase != "first_5min":
+            continue
+        c = max(1, int(s.concept_count or 1))
+        if used_concepts == 0 and c > max_first_5min_concepts:
+            s.concept_count = max_first_5min_concepts
+            used_concepts = max_first_5min_concepts
+        elif used_concepts + c <= max_first_5min_concepts:
+            s.concept_count = c
+            used_concepts += c
+        else:
+            s.onboarding_phase = "early"
+
+
 def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Step0Boundary) -> Dict[str, Any]:
     """清理真实 LLM 返回骨架中的多余字段与轻微结构差异，保证匹配 GameTreeSkeleton(extra='forbid')。"""
     src = raw.get("skeleton") if isinstance(raw.get("skeleton"), dict) and "root" not in raw else raw
     if not isinstance(src, dict):
         src = {}
+    src = dict(src)
+    # 兼容别名：trunks / symbol_table
+    trunks = src.get("trunks")
+    if isinstance(trunks, dict):
+        if "systems" not in src and isinstance(trunks.get("systems"), list):
+            src["systems"] = trunks["systems"]
+        if "world_regions" not in src and isinstance(trunks.get("world_regions"), list):
+            src["world_regions"] = trunks["world_regions"]
+    if "symbol_registry" not in src:
+        for alias in ("symbol_table", "symbols"):
+            if isinstance(src.get(alias), dict):
+                src["symbol_registry"] = src[alias]
+                break
     out = _pick_keys(
         src,
         {
@@ -76,22 +119,41 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Step0Boundary) -> Dic
     out["root"] = root
 
     sym_raw = out.get("symbol_registry") if isinstance(out.get("symbol_registry"), dict) else {}
+    clean_states: List[Dict[str, Any]] = []
+    for s in sym_raw.get("states", []):
+        if isinstance(s, dict):
+            item = _pick_keys(s, {"id", "value_type", "owner_sys", "meaning"})
+            if not item.get("id") and s.get("state_id"):
+                item["id"] = str(s["state_id"])
+            if item.get("id"):
+                item.setdefault("value_type", "number")
+                item.setdefault("owner_sys", "SYS-001")
+                item.setdefault("meaning", str(item["id"]))
+                clean_states.append(item)
+    clean_events: List[Dict[str, Any]] = []
+    for e in sym_raw.get("events", []):
+        if isinstance(e, dict):
+            item = _pick_keys(e, {"id", "owner_sys", "meaning"})
+            if not item.get("id") and e.get("event_id"):
+                item["id"] = str(e["event_id"])
+            if item.get("id"):
+                item.setdefault("owner_sys", "SYS-001")
+                item.setdefault("meaning", str(item["id"]))
+                clean_events.append(item)
+    clean_inputs: List[Dict[str, Any]] = []
+    for i in sym_raw.get("inputs", []):
+        if isinstance(i, dict):
+            item = _pick_keys(i, {"id", "owner_sys", "description"})
+            if not item.get("id") and i.get("input_id"):
+                item["id"] = str(i["input_id"])
+            if item.get("id"):
+                item.setdefault("owner_sys", "SYS-001")
+                item.setdefault("description", str(i.get("meaning") or item["id"]))
+                clean_inputs.append(item)
     out["symbol_registry"] = {
-        "states": [
-            _pick_keys(s, {"id", "value_type", "owner_sys", "meaning"})
-            for s in sym_raw.get("states", [])
-            if isinstance(s, dict)
-        ],
-        "events": [
-            _pick_keys(e, {"id", "owner_sys", "meaning"})
-            for e in sym_raw.get("events", [])
-            if isinstance(e, dict)
-        ],
-        "inputs": [
-            _pick_keys(i, {"id", "owner_sys", "description"})
-            for i in sym_raw.get("inputs", [])
-            if isinstance(i, dict)
-        ],
+        "states": clean_states,
+        "events": clean_events,
+        "inputs": clean_inputs,
     }
 
     default_pillar = boundary.lead_pillars[0] if boundary.lead_pillars else "gameplay"
@@ -232,6 +294,8 @@ def draft_skeleton_and_run_roundtable(
     boundary: Step0Boundary,
     pillar_states: List[PillarIdeationState],
     registry: AdapterRegistry,
+    *,
+    emit: Optional[LiveEmitter] = None,
 ) -> Step2State:
     """
     Step 2A-0 → 2A → 2B → 2C：
@@ -241,10 +305,13 @@ def draft_skeleton_and_run_roundtable(
     4. $0 路径血缘初聚 + 1 次轻量语义冲突归类 → 精确分拣堆 A / 堆 B。
     """
     # 2A-0：主导支柱开局定调
+    safe_emit(emit, "lead_designer", "", kind="phase", step="step2", text="各维度方向已锁定，全体召集策划圆桌评审！", tag="进入圆桌")
     lead_pillar = boundary.lead_pillars[0]
     pillar_brief: PillarBrief | None = None
     if lead_pillar != "gameplay":
         brief_adp = registry.get(f"specialist:{lead_pillar}")
+        b_key = f"specialist:{lead_pillar}"
+        safe_emit(emit, b_key, brief_adp, kind="typing", step="step2", text="正在整理优先维度的核心定调宣言…")
         b_resp = brief_adp.invoke(
             "step2_pillar_brief",
             (
@@ -259,9 +326,20 @@ def draft_skeleton_and_run_roundtable(
                 author_role=str(b_resp.payload.get("author_role", f"specialist:{lead_pillar}")),
                 statements=[str(s) for s in b_resp.payload.get("statements", [])[:5]],
             )
+            if pillar_brief.statements:
+                safe_emit(
+                    emit,
+                    b_key,
+                    brief_adp,
+                    kind="message",
+                    step="step2",
+                    text="先把底线声明放在前面：" + "；".join(pillar_brief.statements[:3]),
+                    tag="定调备忘",
+                )
 
     # 2A：主策唯一大脑起草唯一双主干骨架 v0
     lead = registry.get("lead_designer")
+    safe_emit(emit, "lead_designer", lead, kind="typing", step="step2", text="收到大家定调，我正在起草完整方案大纲 v0…")
     locked_concepts = [
         {
             "pillar": ps.pillar,
@@ -322,6 +400,18 @@ def draft_skeleton_and_run_roundtable(
     raw_skel["version"] = "v0"
     raw_skel["pillar_brief"] = pillar_brief.model_dump(mode="json") if pillar_brief else None
     skeleton = GameTreeSkeleton.model_validate(raw_skel)
+    clamp_pacing_budget(skeleton)
+
+    n_scenes = sum(len(r.leaves) for r in skeleton.world_regions)
+    safe_emit(
+        emit,
+        "lead_designer",
+        lead,
+        kind="message",
+        step="step2",
+        text=f"大纲 v0 起草好了：共规划 {len(skeleton.systems)} 个核心系统、{n_scenes} 个关键场景。{skeleton.core_loop_overview} 现在请四位评委分别独立盲审挑刺！",
+        tag="方案草案 v0",
+    )
 
     # $0 焦点配额硬校验（ANCHOR <= 2）
     anchor_cnt = sum(1 for s in skeleton.systems if s.focus_tier == "ANCHOR")
@@ -329,6 +419,9 @@ def draft_skeleton_and_run_roundtable(
         raise DeliberationError("ERR_STEP2_TOO_MANY_ANCHORS", f"ANCHOR 高光系统不得超过 2 个，当前为 {anchor_cnt} 个。")
 
     # 2B：四方常驻圆桌并行盲审（互不可见防从众）
+    for r in REVIEWER_ROLES:
+        safe_emit(emit, f"reviewer:{r}", registry.get(f"reviewer:{r}"), kind="typing", step="step2", text="正在独立盲审草案 v0…")
+
     def _review_one(role: ReviewerRole) -> ReviewerSubmission:
         adp = registry.get(f"reviewer:{role}")
         extra_rule = ""
@@ -369,13 +462,50 @@ def draft_skeleton_and_run_roundtable(
             proposals=props,
         )
 
+    submissions_map: Dict[ReviewerRole, ReviewerSubmission] = {}
     with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = [ex.submit(_review_one, r) for r in REVIEWER_ROLES]
-        submissions = [f.result() for f in futs]
+        futs = {ex.submit(_review_one, r): r for r in REVIEWER_ROLES}
+        for f in as_completed(futs):
+            sub = f.result()
+            submissions_map[sub.reviewer_role] = sub
+            adp = registry.get(f"reviewer:{sub.reviewer_role}")
+            if sub.verdict == "PASS" or not sub.proposals:
+                safe_emit(
+                    emit,
+                    f"reviewer:{sub.reviewer_role}",
+                    adp,
+                    kind="message",
+                    step="step2",
+                    text="我看过整份草案了，我负责的部分边界清晰、体验成立，同意通过 PASS！",
+                    tag="PASS",
+                )
+            else:
+                p0 = sub.proposals[0]
+                safe_emit(
+                    emit,
+                    f"reviewer:{sub.reviewer_role}",
+                    adp,
+                    kind="message",
+                    step="step2",
+                    text=f"我提 {len(sub.proposals)} 条意见：『{p0.failure_reason}』建议改成：{p0.proposed_alternative}",
+                    tag="必须解决" if p0.severity == "HARD_CONSTRAINT" else "优化建议",
+                )
+    submissions = [submissions_map[r] for r in REVIEWER_ROLES]
 
     # 2C：两级冲突分拣（$0 路径血缘初聚 + 1 次轻量语义冲突归类）
     all_proposals = [p for sub in submissions for p in sub.proposals]
+    if len(all_proposals) > 1:
+        safe_emit(emit, "conflict_triage", registry.get("conflict_triage"), kind="typing", step="step2", text="正在梳理大家意见之间有没有相互冲突…")
     pile_a, pile_b = triage_proposals(all_proposals, registry)
+    safe_emit(
+        emit,
+        "conflict_triage",
+        registry.get("conflict_triage"),
+        kind="message",
+        step="step2",
+        text=f"评审意见整理完毕：共 {len(pile_a)} 条单步建议，{len(pile_b)} 处观点分歧，请导演在桌面上拍板。",
+        tag="归类完成",
+    )
 
     return Step2State(
         current_skeleton=skeleton,
@@ -539,6 +669,7 @@ def resolve_pile_b_conflict(
     conflict_id: str,
     preferred_exit: str = "COMPROMISE_THIRD_WAY",
     human_choice: str | None = None,
+    emit: Optional[LiveEmitter] = None,
 ) -> ConflictItem:
     """
     Step 2D-B：堆 B 涉事方迷你专场（严格 3 条死出口）：
@@ -574,6 +705,7 @@ def resolve_pile_b_conflict(
         return conflict
 
     adp = registry.get("lead_designer")
+    safe_emit(emit, "lead_designer", adp, kind="typing", step="step2", text="正在召集涉事成员协调该处观点分歧…")
     resp = adp.invoke(
         "step2_pile_b_resolve",
         (
@@ -599,12 +731,14 @@ def resolve_pile_b_conflict(
         conflict.exit_type = "HUMAN_AB_CHOICE"
         conflict.human_ab_options = [HumanABOption.model_validate(o) for o in d.get("human_ab_options", [])]
         conflict.status = "AWAITING_HUMAN_AB"
+        safe_emit(emit, "lead_designer", adp, kind="message", step="step2", text="双方各执一词且各有道理，已整理成 A/B 两个带代价对比的选项，交给导演拍板！", tag="待二选一")
         return conflict
 
     conflict.exit_type = exit_type  # type: ignore[assignment]
     conflict.final_decision = str(d.get("final_decision", ""))
     conflict.all_parties_bottom_line_safe = bool(d.get("all_parties_bottom_line_safe", True))
     conflict.status = "RESOLVED"
+    safe_emit(emit, "lead_designer", adp, kind="message", step="step2", text=f"分歧已达成一致：{conflict.final_decision}", tag="分歧收敛")
 
     if exit_type == "PILLAR_WEIGHT_RULING":
         adr = _append_adr(
@@ -625,6 +759,7 @@ def merge_and_verify_skeleton(
     registry: AdapterRegistry,
     *,
     max_revisions: int = 2,
+    emit: Optional[LiveEmitter] = None,
 ) -> Tuple[SkeletonDiffReview, bool]:
     """
     Step 2E：主策一次性合稿出 v1（最多 v2）+ $0 自动附带 Root 影响面 → 四方只验 Diff 锁死。
@@ -692,8 +827,20 @@ def merge_and_verify_skeleton(
         new_skel.core_loop_overview = f"{new_skel.core_loop_overview}（已合稿修订：{note_line}）"
 
     blast_radius = compute_blast_radius(new_skel, list(dict.fromkeys(changed_paths)))
+    safe_emit(
+        emit,
+        "lead_designer",
+        registry.get("lead_designer"),
+        kind="message",
+        step="step2",
+        text=f"已将大家敲定的 {len(changes)} 项修改合入大纲 {to_ver}，请四位评委只复核改动面是否引入新隐患。",
+        tag=f"合稿 {to_ver}",
+    )
 
     # 四方并行只验 Diff + 影响面摘要
+    for r in REVIEWER_ROLES:
+        safe_emit(emit, f"reviewer:{r}", registry.get(f"reviewer:{r}"), kind="typing", step="step2", text=f"正在复核 {to_ver} 改动面…")
+
     def _verify_one(role: ReviewerRole) -> Tuple[str, str, str]:
         adp = registry.get(f"reviewer:{role}")
         resp = adp.invoke(
@@ -714,14 +861,23 @@ def merge_and_verify_skeleton(
             v = "OK"
         return role, v, str(resp.payload.get("note", ""))
 
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        res_list = [f.result() for f in [ex.submit(_verify_one, r) for r in REVIEWER_ROLES]]
-
     verdicts: Dict[str, Any] = {}
     notes: Dict[str, str] = {}
-    for role, v, note in res_list:
-        verdicts[role] = v
-        notes[role] = note
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(_verify_one, r) for r in REVIEWER_ROLES]
+        for f in as_completed(futs):
+            role, v, note = f.result()
+            verdicts[role] = v
+            notes[role] = note
+            safe_emit(
+                emit,
+                f"reviewer:{role}",
+                registry.get(f"reviewer:{role}"),
+                kind="message",
+                step="step2",
+                text=(f"改动复核确认无副作用，通过 OK。{note}".strip() if v == "OK" else f"复核发现问题：{note or v}"),
+                tag="OK" if v == "OK" else "异议",
+            )
 
     diff_review = SkeletonDiffReview(
         from_version=from_ver,
@@ -736,6 +892,8 @@ def merge_and_verify_skeleton(
 
     all_ok = all(v == "OK" for v in verdicts.values())
     if all_ok:
+        clamp_pacing_budget(new_skel)
+        step2.current_skeleton = new_skel
         step2.frozen_skeleton = new_skel.model_copy(deep=True)
         return diff_review, True
 

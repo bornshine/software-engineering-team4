@@ -114,35 +114,49 @@ def detect_local_runtimes() -> Dict[str, Any]:
 
 
 def extract_json_object(raw_text: str) -> Dict[str, Any]:
-    """健壮提取 JSON 对象（兼容代码围栏与前后日志输出）。"""
+    """健壮提取 JSON 对象（兼容代码围栏、未转义控制字符与前后日志输出，优先取最大跨度顶层对象）。"""
     text = (raw_text or "").strip()
     if not text:
         raise ValueError("返回内容为空")
-    try:
-        parsed = json.loads(text)
-        return parsed if isinstance(parsed, dict) else {"result": parsed}
-    except Exception:
-        pass
+    for strict_mode in (True, False):
+        try:
+            parsed = json.loads(text, strict=strict_mode)
+            return parsed if isinstance(parsed, dict) else {"result": parsed}
+        except Exception:
+            pass
     if "```" in text:
         parts = text.split("```")
         for part in parts[1::2]:
             cand = part.strip()
             if cand.lower().startswith("json"):
                 cand = cand[4:].strip()
-            try:
-                parsed = json.loads(cand)
-                return parsed if isinstance(parsed, dict) else {"result": parsed}
-            except Exception:
+            for strict_mode in (True, False):
+                try:
+                    parsed = json.loads(cand, strict=strict_mode)
+                    return parsed if isinstance(parsed, dict) else {"result": parsed}
+                except Exception:
+                    continue
+    best_obj: Optional[Dict[str, Any]] = None
+    best_span = -1
+    for strict_mode in (True, False):
+        decoder = json.JSONDecoder(strict=strict_mode)
+        for idx, ch in enumerate(text):
+            if ch != "{":
                 continue
-    decoder = json.JSONDecoder()
-    for idx, ch in enumerate(text):
-        if ch == "{":
             try:
-                obj, _ = decoder.raw_decode(text[idx:])
+                obj, end = decoder.raw_decode(text, idx)
                 if isinstance(obj, dict):
-                    return obj
+                    span = end - idx
+                    if span > best_span:
+                        best_span = span
+                        best_obj = obj
+                        # 若已覆盖文本主体（>=90%），立即返回避免重复扫描内部子对象
+                        if span >= int(len(text) * 0.9):
+                            return best_obj
             except Exception:
                 continue
+        if best_obj is not None:
+            return best_obj
     raise ValueError(f"未在输出中解析到合法 JSON 对象：{text[:180]}")
 
 

@@ -11,6 +11,7 @@ import yaml
 from .check_registry import CHECK_VERSION
 from .git_sandbox import GitSandbox
 from .handoff_loader import compute_file_sha256
+from .harness_bootstrap import inject_authoritative_replay_harness
 from .schemas import CheckEvidenceRecord, GitCommitEntry, SessionState, TaskKind, TaskRecord, TaskStatus
 from .state_store import StateStore, atomic_write_text, force_rmtree
 from .tech_bootstrap import get_scenario_dir
@@ -361,6 +362,15 @@ class WorkspaceManager:
             return True, rec, None
 
         steps: List[Tuple[str, str]] = []
+        pkg_file = run_cwd / "package.json"
+        if pkg_file.is_file() and not (run_cwd / "node_modules").exists():
+            try:
+                pkg_meta = json.loads(pkg_file.read_text(encoding="utf-8"))
+                has_deps = isinstance(pkg_meta, dict) and bool(pkg_meta.get("dependencies") or pkg_meta.get("devDependencies"))
+            except Exception:
+                has_deps = False
+            if has_deps:
+                steps.append(("npm_install", "npm install --no-audit --no-fund"))
         if build_cmd:
             steps.append(("build", build_cmd))
         if smoke_cmd:
@@ -392,7 +402,11 @@ class WorkspaceManager:
                 )
                 if proc.returncode != 0:
                     ok_all = False
-                    fail_summary = f"{label} exit={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:300]}"
+                    cleaned_err = "\n".join(
+                        ln for ln in (proc.stderr or "").splitlines() if not ln.lstrip().startswith("npm notice")
+                    ).strip()
+                    diag = "\n".join(x for x in (cleaned_err, (proc.stdout or "").strip()) if x).strip()
+                    fail_summary = f"{label} exit={proc.returncode}: {(diag or (proc.stderr or '').strip())[:360]}"
                     break
             except subprocess.TimeoutExpired:
                 exit_codes[label] = None
@@ -455,8 +469,10 @@ class WorkspaceManager:
                 elif dst.exists():
                     dst.unlink()
 
-            # 2. TECH-001 成功后确保权威契约写入 contracts/
+            # 2. TECH-001 成功后注入权威回放器并确保权威契约写入 contracts/
             if task.kind == TaskKind.TECH:
+                if not is_mock_mode:
+                    inject_authoritative_replay_harness(main_ws, session)
                 self.write_contracts_to_main(session)
 
             # 3. 主线程统一生成汇总文件（game/src/generated/）

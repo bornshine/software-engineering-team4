@@ -6,7 +6,7 @@ import queue
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 import yaml
 
 from .schemas import DeliberationSession
@@ -53,6 +53,9 @@ class DeliberationStateStore:
         self.memory_root.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._subscribers: Dict[str, List[queue.Queue[Dict[str, Any]]]] = {}
+        self._live_lock = threading.RLock()
+        self._live_subscribers: Dict[str, List[queue.Queue[Dict[str, Any]]]] = {}
+        self._live_buffers: Dict[str, List[Dict[str, Any]]] = {}
 
     def project_dir(self, project_id: str) -> Path:
         return self.state_root / project_id
@@ -143,6 +146,85 @@ class DeliberationStateStore:
             subs = self._subscribers.get(project_id, [])
             if q in subs:
                 subs.remove(q)
+
+    # ---- 实时 AI 讨论室广播与聊天记录持久化（支持按 stream_id 或 project_id 订阅） ----
+    def discussion_path(self, project_id: str) -> Path:
+        return self.project_dir(project_id) / "discussion_chat.jsonl"
+
+    def subscribe_live(self, channel: str) -> queue.Queue[Dict[str, Any]]:
+        q: queue.Queue[Dict[str, Any]] = queue.Queue(maxsize=512)
+        with self._live_lock:
+            self._live_subscribers.setdefault(channel, []).append(q)
+        return q
+
+    def unsubscribe_live(self, channel: str, q: queue.Queue[Dict[str, Any]]) -> None:
+        with self._live_lock:
+            subs = self._live_subscribers.get(channel, [])
+            if q in subs:
+                subs.remove(q)
+
+    def broadcast_live(
+        self,
+        channels: Sequence[str],
+        msg: Dict[str, Any],
+        *,
+        persist_project_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload = {
+            "id": msg.get("id") or f"msg-{int(datetime.now(timezone.utc).timestamp() * 1000)}-{threading.get_ident()}",
+            "kind": msg.get("kind", "message"),
+            "step": msg.get("step", ""),
+            "speaker_key": msg.get("speaker_key", "lead_designer"),
+            "speaker_name": msg.get("speaker_name", "主策划"),
+            "suit": msg.get("suit", "★"),
+            "model": msg.get("model", ""),
+            "text": msg.get("text", ""),
+            "tag": msg.get("tag", ""),
+            "project_id": persist_project_id or msg.get("project_id") or "",
+            "occurred_at": msg.get("occurred_at") or utc_now_iso(),
+        }
+        with self._live_lock:
+            delivered_queues: set[int] = set()
+            for ch in channels:
+                if not ch:
+                    continue
+                if payload["kind"] in ("message", "phase"):
+                    buf = self._live_buffers.setdefault(ch, [])
+                    buf.append(payload)
+                    if len(buf) > 120:
+                        del buf[: len(buf) - 120]
+                for q in list(self._live_subscribers.get(ch, [])):
+                    if id(q) in delivered_queues:
+                        continue
+                    delivered_queues.add(id(q))
+                    try:
+                        q.put_nowait(payload)
+                    except queue.Full:
+                        pass
+        if persist_project_id and payload["kind"] in ("message", "phase"):
+            try:
+                dpath = self.discussion_path(persist_project_id)
+                dpath.parent.mkdir(parents=True, exist_ok=True)
+                with open(dpath, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    fh.flush()
+            except Exception:
+                pass
+        return payload
+
+    def read_discussion_chat(self, project_id: str) -> List[Dict[str, Any]]:
+        dpath = self.discussion_path(project_id)
+        if not dpath.exists():
+            return []
+        items: List[Dict[str, Any]] = []
+        for line in dpath.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                items.append(json.loads(line))
+            except Exception:
+                continue
+        return items
 
     # ---- Step 5C：持久化树源码快照 & 跨项目外部长期记忆 ----
     def save_tree_snapshot(self, session: DeliberationSession) -> Path:

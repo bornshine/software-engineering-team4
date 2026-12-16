@@ -114,6 +114,32 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
         finally:
             engine.store.unsubscribe(project_id, q)
 
+    def _handle_live_sse(self, channel: str) -> None:
+        engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        q = engine.store.subscribe_live(channel)
+        try:
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+            while True:
+                try:
+                    msg = q.get(timeout=15)
+                    chunk = f"event: {msg.get('kind', 'message')}\ndata: {json.dumps(msg, ensure_ascii=False)}\n\n"
+                    self.wfile.write(chunk.encode("utf-8"))
+                    self.wfile.flush()
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+        except Exception:
+            pass
+        finally:
+            engine.store.unsubscribe_live(channel, q)
+
     def _session_response(self, engine: DeliberationEngine, project_id: str) -> Dict[str, Any]:
         sess = engine.get_session(project_id)
         return {
@@ -129,6 +155,13 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
         try:
             if self._serve_static(path):
                 return
+            if path == "/api/live/stream":
+                from urllib.parse import parse_qs
+
+                qs = parse_qs(parsed.query)
+                channel = (qs.get("channel") or ["default"])[0]
+                self._handle_live_sse(channel)
+                return
             if path == "/api/meta":
                 self._send_json(200, engine.get_meta())
                 return
@@ -138,18 +171,31 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/settings/orchestrator-workers":
                 self._send_json(200, engine.get_orchestrator_worker_settings())
                 return
+            if path == "/api/settings/model-pool":
+                self._send_json(200, engine.get_model_pool())
+                return
+            if path == "/api/settings/model-library":
+                self._send_json(200, engine.get_model_library())
+                return
             if path == "/api/projects":
                 self._send_json(200, {"projects": engine.list_projects()})
                 return
 
             m = re.match(r"^/api/projects/([^/]+)$", path)
             if m:
-                self._send_json(200, self._session_response(engine, m.group(1)))
+                resp_payload = self._session_response(engine, m.group(1))
+                engine.warm_step1_prefetch(m.group(1))
+                self._send_json(200, resp_payload)
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/events$", path)
             if m:
                 self._send_json(200, {"events": engine.store.read_events(m.group(1))})
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/discussion$", path)
+            if m:
+                self._send_json(200, {"messages": engine.get_discussion_history(m.group(1))})
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/events/stream$", path)
@@ -175,6 +221,7 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
         try:
             body = self._read_json()
+            stream_id = (self.headers.get("X-Stream-Id") or "").strip() or None
 
             if path == "/api/settings/agents":
                 updated = engine.update_agent_settings(body)
@@ -194,9 +241,31 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.test_orchestrator_worker_connection(body))
                 return
 
+            if path == "/api/settings/model-pool/apply":
+                self._send_json(200, engine.apply_model_pool(body))
+                return
+
+            if path == "/api/settings/model-pool/sync-gateway":
+                self._send_json(200, engine.sync_model_pool_gateway())
+                return
+
+            if path == "/api/settings/model-library":
+                self._send_json(200, engine.update_model_library(body))
+                return
+
+            if path == "/api/settings/model-library/apply":
+                if body.get("preset_id") or body.get("slots"):
+                    engine.update_model_library({k: v for k, v in body.items() if k in ("preset_id", "active_preset", "slots")})
+                applied = engine.apply_model_library(
+                    layers=body.get("layers"),
+                    force_mock=body.get("force_mock"),
+                )
+                self._send_json(200, {"library": engine.get_model_library(), "applied": applied})
+                return
+
             if path == "/api/projects":
                 form = Step0FormInput.model_validate(body)
-                sess = engine.create_project(form)
+                sess = engine.create_project(form, stream_id=stream_id)
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
@@ -227,6 +296,8 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 sess, res = engine.step1_tray_fuse(
                     m.group(1),
                     card_ids=[str(x) for x in body.get("card_ids", [])],
+                    primary_card_id=body.get("primary_card_id") or None,
+                    stream_id=stream_id,
                 )
                 resp = self._session_response(engine, sess.project_id)
                 resp["fusion_result"] = res.model_dump(mode="json")
@@ -239,13 +310,15 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                     m.group(1),
                     card_ids=[str(x) for x in body.get("card_ids", [])],
                     next_pillar=body.get("next_pillar") or None,
+                    primary_card_id=body.get("primary_card_id") or None,
+                    stream_id=stream_id,
                 )
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/step1/reroll$", path)
             if m:
-                sess = engine.step1_reroll(m.group(1))
+                sess = engine.step1_reroll(m.group(1), stream_id=stream_id)
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
@@ -303,25 +376,34 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                     conflict_id=str(body.get("conflict_id", "")),
                     preferred_exit=str(body.get("preferred_exit", "COMPROMISE_THIRD_WAY")),
                     human_choice=body.get("human_choice"),
+                    stream_id=stream_id,
                 )
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/step2/merge$", path)
             if m:
-                sess = engine.step2_merge_and_verify(m.group(1))
+                sess = engine.step2_merge_and_verify(m.group(1), stream_id=stream_id)
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/step3/fill$", path)
             if m:
-                sess = engine.step3_run_tree_fill(m.group(1))
+                sess = engine.step3_run_tree_fill(m.group(1), stream_id=stream_id)
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/step4/audit$", path)
             if m:
-                sess, report = engine.step4_run_audit(m.group(1))
+                sess, report = engine.step4_run_audit(m.group(1), stream_id=stream_id)
+                resp = self._session_response(engine, sess.project_id)
+                resp["audit_report"] = report.model_dump(mode="json")
+                self._send_json(200, resp)
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step4/auto-fix$", path)
+            if m:
+                sess, report = engine.step4_auto_fix(m.group(1), stream_id=stream_id)
                 resp = self._session_response(engine, sess.project_id)
                 resp["audit_report"] = report.model_dump(mode="json")
                 self._send_json(200, resp)

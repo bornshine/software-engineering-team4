@@ -364,6 +364,45 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "prefill_rfc": prefill_rfc,
         }
 
+    def _handle_apply_model_library(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+
+        if body.get("preset_id") or body.get("slots") or body.get("active_preset"):
+            d_eng.update_model_library(
+                {k: v for k, v in body.items() if k in ("preset_id", "active_preset", "slots")}
+            )
+
+        raw_layers = body.get("layers")
+        layers = [str(x) for x in raw_layers] if isinstance(raw_layers, list) and raw_layers else [
+            "deliberation",
+            "orchestrator",
+            "execution",
+        ]
+        force_mock = body.get("force_mock")
+        applied = d_eng.apply_model_library(layers=layers, force_mock=force_mock)
+
+        if "execution" in layers:
+            exec_mode = "mock" if force_mock is True else "api"
+            req_pid = str(body.get("project_id") or "").strip()
+            target_pids = [req_pid] if req_pid else [p["project_id"] for p in o_eng.list_projects()]
+            updated_projects: List[str] = []
+            for pid in target_pids:
+                try:
+                    cur = o_eng.execution_ai_settings(pid)
+                    new_roster = d_eng.model_library.expand_execution_roster(
+                        cur.get("roster"),
+                        mode=exec_mode,
+                    )
+                    o_eng.execution_ai_settings(pid, {"revision": cur["revision"], "roster": new_roster})
+                    updated_projects.append(pid)
+                except Exception:
+                    continue
+            applied["execution_projects"] = updated_projects
+
+        return {"library": d_eng.get_model_library(), "applied": applied}
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -459,6 +498,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/studio/cr-to-deliberation":
                 self._send_json(200, self._handle_cr_to_deliberation(body))
+                return
+
+            if path == "/api/studio/model-library/apply":
+                self._send_json(200, self._handle_apply_model_library(body))
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到接口: {path}")

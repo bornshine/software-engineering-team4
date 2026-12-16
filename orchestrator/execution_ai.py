@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from base64 import b64decode
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -13,29 +14,36 @@ from threading import Lock
 from typing import Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 from pydantic import Field, ValidationError, field_validator, model_validator
 
+from .asset_synth import materialize_assets
 from .budget_guard import BudgetGuard
 from .execution_config import Discipline, Identifier, Policy
 from .handoff_loader import compute_file_sha256
 from .schemas import ArtifactFile, ArtifactManifest, OrchestratorError
-from .workers.api_worker import ApiWorker, extract_usage_and_cost
-from .workers.cli_worker import RUNTIME_DEFAULT_ENV_KEYS, resolve_cli_executable
+from .workers.api_worker import (
+    DEFAULT_MAGPIE_API_BASE,
+    ApiWorker,
+    extract_usage_and_cost,
+    get_local_gateway_semaphore,
+    is_loopback_url,
+)
+from .workers.cli_worker import RUNTIME_DEFAULT_ENV_KEYS, extract_json_object, resolve_cli_executable
 from .workspace_manager import is_path_allowed
 
 
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-CALL_TIMEOUT = 45
-API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible"}
+CALL_TIMEOUT = 150
+API_PROVIDERS = {"magpie", "openai", "deepseek", "google", "anthropic", "compatible"}
 CLI_PROVIDERS = {"codex-cli", "claude-cli", "gemini-cli"}
 
 
 class Model(Policy):
     adapter: Literal["api", "cli", "mock"] = "api"
-    provider: Literal["openai", "deepseek", "google", "anthropic", "compatible", "codex-cli", "claude-cli", "gemini-cli", "mock"] = "openai"
+    provider: Literal["magpie", "openai", "deepseek", "google", "anthropic", "compatible", "codex-cli", "claude-cli", "gemini-cli", "mock"] = "openai"
     model: str = Field(default="", max_length=128, pattern=r"^[a-zA-Z0-9._/:-]*$")
     api_base: str = Field(default="", max_length=2048)
     api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -61,6 +69,9 @@ class Model(Policy):
         _ = url.port
         return value.rstrip("/")
 
+    def is_local_gateway(self):
+        return self.adapter == "api" and (self.provider == "magpie" or is_loopback_url(self.api_base))
+
     def check_ready(self):
         if self.adapter == "mock":
             return
@@ -74,7 +85,14 @@ class Model(Policy):
             raise OrchestratorError("ERR_EXEC_AI_CONFIG", "兼容服务需要填写 API Base URL。")
 
     def access_key(self):
-        return (self.api_key or "").strip() or os.environ.get(self.api_key_env, "").strip()
+        found = (self.api_key or "").strip() or os.environ.get(self.api_key_env, "").strip()
+        if found:
+            return found
+        if self.provider == "magpie":
+            return os.environ.get("MAGPIE_API_KEY", "").strip() or "magpie"
+        if is_loopback_url(self.api_base):
+            return "magpie"
+        return ""
 
     def credential_target(self):
         return self.adapter, self.provider, self.api_base, self.api_key_env
@@ -160,7 +178,14 @@ class Calls:
     guard: BudgetGuard
     count: int = 0
     cost: float = 0.0
-    opener: object = field(default_factory=lambda: build_opener(NoRedirect()))
+    opener: object | None = None
+
+    def _resolve_opener(self, url: str):
+        if self.opener is not None:
+            return self.opener
+        if is_loopback_url(url):
+            return build_opener(ProxyHandler({}), NoRedirect())
+        return build_opener(NoRedirect())
 
     def call(self, spec: Model, instructions: str, context: dict) -> dict:
         spec.check_ready()
@@ -169,31 +194,68 @@ class Calls:
         if spec.adapter != "api":
             raise ValueError("Mock roles use the execution workflow's deterministic results")
         secret = spec.access_key()
-        base = spec.api_base or {"openai": "https://api.openai.com/v1", "deepseek": "https://api.deepseek.com/v1"}.get(spec.provider)
+        base = spec.api_base or {
+            "magpie": os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE,
+            "openai": "https://api.openai.com/v1",
+            "deepseek": "https://api.deepseek.com/v1",
+        }.get(spec.provider)
         worker = ApiWorker("execution", provider=spec.provider, model=spec.model, api_base=base)
-        request, protocol = worker._build_http_request(secret, instructions, json.dumps(context, ensure_ascii=False))
-        target = urlsplit(request.full_url)
-        if (protocol == "openai_compat" and spec.model == "qwen3.8-flash"
-                and (target.hostname or "").endswith(".maas.aliyuncs.com")
-                and target.path == "/compatible-mode/v1/chat/completions"):
-            payload = json.loads(request.data)
-            payload["enable_thinking"] = False
-            request.data = json.dumps(payload).encode("utf-8")
-        self.count += 1
-        try:
-            with self.opener.open(request, timeout=CALL_TIMEOUT) as response:
-                raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
-        except HTTPError as exc:
-            exc.close()
-            raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 的网关返回 HTTP {exc.code}。",
-                                    {"reason": "http_error", "upstream_status": exc.code}) from None
-        except (OSError, HTTPException) as exc:
-            cause = exc.reason if isinstance(exc, URLError) else exc
-            if isinstance(cause, TimeoutError):
-                raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 在 {CALL_TIMEOUT} 秒内未响应。",
-                                        {"reason": "timeout", "timeout_seconds": CALL_TIMEOUT}) from None
-            raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"无法连接模型 {spec.model} 的网关。",
-                                    {"reason": "connection_error"}) from None
+        include_rf = True
+        include_temp = True
+        user_json = json.dumps(context, ensure_ascii=False)
+        raw_bytes = b""
+        protocol = "openai_compat"
+        for _ in range(3):
+            request, protocol = worker._build_http_request(
+                secret,
+                instructions,
+                user_json,
+                include_response_format=include_rf,
+                include_temperature=include_temp,
+            )
+            target = urlsplit(request.full_url)
+            if (protocol == "openai_compat" and spec.model == "qwen3.8-flash"
+                    and (target.hostname or "").endswith(".maas.aliyuncs.com")
+                    and target.path == "/compatible-mode/v1/chat/completions"):
+                payload = json.loads(request.data)
+                payload["enable_thinking"] = False
+                request.data = json.dumps(payload).encode("utf-8")
+            self.count += 1
+            opener = self._resolve_opener(request.full_url)
+            guard = get_local_gateway_semaphore() if (self.opener is None and is_loopback_url(request.full_url)) else nullcontext()
+            try:
+                with guard:
+                    with opener.open(request, timeout=CALL_TIMEOUT) as response:
+                        raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                break
+            except HTTPError as exc:
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace")[:320]
+                except Exception:
+                    pass
+                exc.close()
+                low = detail.lower()
+                rebuilt = False
+                if exc.code == 400 and protocol == "openai_compat":
+                    if include_temp and "temperature" in low:
+                        include_temp = False
+                        rebuilt = True
+                    if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                        if "temperature" not in low or "response_format" in low or "json_object" in low:
+                            include_rf = False
+                            rebuilt = True
+                if rebuilt:
+                    continue
+                raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 的网关返回 HTTP {exc.code}。",
+                                        {"reason": "http_error", "upstream_status": exc.code}) from None
+            except (OSError, HTTPException) as exc:
+                cause = exc.reason if isinstance(exc, URLError) else exc
+                if isinstance(cause, TimeoutError):
+                    raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"模型 {spec.model} 在 {CALL_TIMEOUT} 秒内未响应。",
+                                            {"reason": "timeout", "timeout_seconds": CALL_TIMEOUT}) from None
+                raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"无法连接模型 {spec.model} 的网关。",
+                                        {"reason": "connection_error"}) from None
         if len(raw_bytes) > MAX_RESPONSE_BYTES:
             raise OrchestratorError("ERR_EXEC_AI_RESPONSE", f"模型 {spec.model} 的响应超过读取上限。",
                                     {"reason": "body_too_large", "max_bytes": MAX_RESPONSE_BYTES})
@@ -212,7 +274,11 @@ class Calls:
             raise OrchestratorError("ERR_EXEC_AI_RESPONSE", f"模型 {spec.model} 的输出达到长度上限，结果不完整。",
                                     {"reason": "output_truncated"})
         try:
-            result = json.loads(worker._extract_content(raw, protocol))
+            content = worker._extract_content(raw, protocol)
+            try:
+                result = json.loads(content)
+            except ValueError:
+                result = extract_json_object(content)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
             return result
@@ -297,4 +363,8 @@ def materialize(result: dict, context: dict, root: Path) -> ArtifactManifest:
         except (OSError, ValueError) as exc:
             raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "模型产物的文件格式或路径无效。") from exc
         written.append(ArtifactFile(path=path, sha256=compute_file_sha256(dest)))
+    if str(context.get("kind") or "").upper() in ("ART", "AUD") and any(
+        af.path.endswith(("index.yaml", "index.json")) for af in written
+    ):
+        written = materialize_assets(context, root, written)
     return ArtifactManifest(task_id=context["task_id"], attempt=context["attempt"], files=written)

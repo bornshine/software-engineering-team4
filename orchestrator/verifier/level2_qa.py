@@ -31,6 +31,8 @@ TEXT_ARTIFACT_SUFFIXES = {
     ".tsx",
     ".js",
     ".jsx",
+    ".mjs",
+    ".cjs",
     ".py",
     ".json",
     ".yaml",
@@ -193,12 +195,24 @@ def build_l2_review_messages(
         "adr_entries": ctx.get("adr_entries", []),
         "artifact_excerpts": excerpts,
     }
+    art_aud_guidance = ""
+    if task.kind in (TaskKind.ART, TaskKind.AUD):
+        art_aud_guidance = (
+            "对于 ART/AUD 自动化管线任务，二进制 SVG/WAV 由确定性资产合成器根据 index.yaml 的 items 自动落盘为几何矢量代理/可循环 PCM 切片；"
+            "你应严格核查：1) index.yaml 是否完整覆盖全部 AC、状态/事件绑定与全局约束（无自相矛盾）；"
+            "2) items 中引用的每个资产文件是否均已真实落盘且尺寸/色板/时长/无削波均与 L1 报告一致；"
+            "不要仅因自动化合成资产并非人工精绘位图或数分钟录音室母带而判 FAIL。"
+        )
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
         "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源，检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。"
-        "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
+        + art_aud_guidance
+        + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
-        "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id, result, defect_type, evidence, requirement_quote, fix_hint, suspect_upstream_task_id}], notes: '...'}"
+        "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id: str, result: 'PASS'|'FAIL', "
+        "defect_type: 'IMPLEMENTATION'|'REQUIREMENT_DEFECT'|null, evidence: str, "
+        "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null}], notes: '...'}。"
+        "注意：defect_type 只能为 'IMPLEMENTATION'、'REQUIREMENT_DEFECT' 或 null（PASS 时填 null），严禁自造其他枚举值。"
     )
     text_body = json.dumps(payload_obj, ensure_ascii=False)
     if image_blocks:
@@ -351,12 +365,13 @@ def run_level2_qa(
         vision_enabled=vision_enabled,
     )
 
-    def _build_l2_req(with_rf: bool) -> urllib.request.Request:
+    def _build_l2_req(with_rf: bool, with_temp: bool) -> urllib.request.Request:
         payload: Dict[str, Any] = {
             "model": model_name,
             "messages": messages,
-            "temperature": 0.1,
         }
+        if with_temp:
+            payload["temperature"] = 0.1
         if with_rf:
             payload["response_format"] = {"type": "json_object"}
         return urllib.request.Request(
@@ -368,30 +383,92 @@ def run_level2_qa(
 
     use_local_sem = is_loopback_url(api_base)
     guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
-    try:
-        with guard:
-            with open_http_request(_build_l2_req(True), timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        detail = ""
+    with_rf = True
+    with_temp = True
+    data: Dict[str, Any] = {}
+    for _ in range(3):
         try:
-            detail = exc.read().decode("utf-8", errors="replace")[:240]
-        except Exception:
-            pass
-        if exc.code == 400 and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid")):
             with guard:
-                with open_http_request(_build_l2_req(False), timeout=120) as resp:
+                with open_http_request(_build_l2_req(with_rf, with_temp), timeout=180) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-        else:
+            break
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:320]
+            except Exception:
+                pass
+            low = detail.lower()
+            rebuilt = False
+            if exc.code == 400 and with_temp and "temperature" in low:
+                with_temp = False
+                rebuilt = True
+            if exc.code == 400 and with_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                if "temperature" not in low or "response_format" in low or "json_object" in low:
+                    with_rf = False
+                    rebuilt = True
+            if rebuilt:
+                continue
             raise
     msg_content = (data.get("choices", [{}])[0].get("message", {}) or {}).get("content")
     parsed = extract_json_object("" if msg_content is None else str(msg_content))
-    raw_findings = [VerifyFinding.model_validate(x) for x in parsed.get("findings", [])]
+    raw_items = parsed.get("findings", [])
+    if not isinstance(raw_items, list):
+        raw_items = []
+    raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]
     norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
-    decision = "FAIL" if any(f.result == "FAIL" for f in norm_findings) else parsed.get("decision", "PASS")
+    raw_decision = str(parsed.get("decision", "PASS") or "PASS").strip().upper()
+    if raw_decision not in ("PASS", "FAIL"):
+        raw_decision = "FAIL" if any(f.result == "FAIL" for f in norm_findings) else "PASS"
+    decision = "FAIL" if any(f.result == "FAIL" for f in norm_findings) else raw_decision
     return Level2Report(
-        decision=decision,
+        decision=decision,  # type: ignore[arg-type]
         reviewer_model=model_name,
         findings=norm_findings,
         notes=(str(parsed.get("notes", "")) + " " + extra).strip(),
+    )
+
+
+def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFinding:
+    """容错清洗外部 LLM 返回的 finding 字典，防止自造 defect_type/result 枚举触发 Pydantic 崩溃。"""
+    ac_id = str(raw.get("ac_id") or default_ac).strip() or default_ac
+    raw_res = str(raw.get("result") or "").strip().upper()
+    raw_dt_orig = raw.get("defect_type")
+    raw_dt = str(raw_dt_orig or "").strip().upper()
+
+    if raw_res in ("PASS", "OK", "PASSED"):
+        result = "PASS"
+    elif raw_res in ("FAIL", "FAILED", "ERROR", "BLOCKING"):
+        result = "FAIL"
+    else:
+        result = "FAIL" if (raw_dt and raw_dt not in ("NONE", "NULL", "N/A")) else "PASS"
+
+    evidence = str(raw.get("evidence") or "").strip()
+    defect_type: Optional[str] = None
+    if result == "FAIL":
+        if raw_dt in ("IMPLEMENTATION", "REQUIREMENT_DEFECT"):
+            defect_type = raw_dt
+        elif "REQUIREMENT" in raw_dt:
+            defect_type = "REQUIREMENT_DEFECT"
+        else:
+            defect_type = "IMPLEMENTATION"
+            if raw_dt and raw_dt not in ("NONE", "NULL", "N/A"):
+                tag = f"[{raw_dt}] "
+                if not evidence.startswith(tag):
+                    evidence = tag + evidence
+
+    req_quote = raw.get("requirement_quote")
+    req_quote_str = str(req_quote).strip() if req_quote not in (None, "") else None
+    fix_hint = str(raw.get("fix_hint") or "").strip()
+    suspect = raw.get("suspect_upstream_task_id")
+    suspect_str = str(suspect).strip() if suspect not in (None, "") else None
+
+    return VerifyFinding(
+        ac_id=ac_id,
+        result=result,  # type: ignore[arg-type]
+        defect_type=defect_type,  # type: ignore[arg-type]
+        evidence=evidence or ("QA 审阅通过。" if result == "PASS" else "QA 审阅未通过。"),
+        requirement_quote=req_quote_str,
+        fix_hint=fix_hint,
+        suspect_upstream_task_id=suspect_str,
     )

@@ -7,6 +7,70 @@
 (() => {
   const PILLAR_ZH = { narrative: "叙事", gameplay: "玩法", art: "美术", audio: "音频" };
   const PILLAR_SUIT = { narrative: "✦", gameplay: "◆", art: "◈", audio: "♪" };
+  const PILLAR_CARD_LABELS = {
+    gameplay: {
+      pitch: "核心玩法设想",
+      core_verb: "玩家核心操作与循环",
+      tension_tradeoff: "博弈代价与风险权衡",
+      angle_hook: "机制记忆点",
+    },
+    narrative: {
+      pitch: "核心叙事定调",
+      core_verb: "叙事结构与叙述视角",
+      tension_tradeoff: "核心戏剧冲突与讽刺张力",
+      angle_hook: "叙事钩子与反转余味",
+    },
+    art: {
+      pitch: "核心视觉方向",
+      core_verb: "画风流派、材质肌理与构图",
+      tension_tradeoff: "色板情绪与视觉反差",
+      angle_hook: "第一眼辨识度符号",
+    },
+    audio: {
+      pitch: "核心听觉方向",
+      core_verb: "配器音色与声场空间",
+      tension_tradeoff: "听觉反差与留白张力",
+      angle_hook: "标志性听觉符号",
+    },
+  };
+  const PILLAR_FUSION_UI = {
+    gameplay: {
+      title: "玩法融合 · 主次挂载",
+      requiresPrimary: true,
+      primaryBadge: "★ 主玩法",
+      secondaryBadge: "副机制",
+      setPrimaryLabel: "设为主玩法",
+      maxPick: 3,
+      guide: "选 1 张「核心主玩法」+ 0~2 张「副机制插件」挂载融合，严防双核操作过载",
+    },
+    narrative: {
+      title: "叙事融合 · 切面编织",
+      requiresPrimary: false,
+      primaryBadge: "叙事切面",
+      secondaryBadge: "叙事切面",
+      setPrimaryLabel: "",
+      maxPick: 3,
+      guide: "勾选 1~3 张不同叙事切面（结构 / 视角 / 母题），直接编织成统一的故事骨架",
+    },
+    art: {
+      title: "美术融合 · 基底 + 表现层",
+      requiresPrimary: true,
+      primaryBadge: "★ 画风基底",
+      secondaryBadge: "表现层",
+      setPrimaryLabel: "设为基底",
+      maxPick: 3,
+      guide: "定 1 张「唯一画风基底」+ 0~2 张「色彩/镜头/动效表现层」，严防画风缝合怪",
+    },
+    audio: {
+      title: "音频融合 · 底色 + 点缀层",
+      requiresPrimary: true,
+      primaryBadge: "★ 声景底色",
+      secondaryBadge: "听觉点缀",
+      setPrimaryLabel: "设为底色",
+      maxPick: 3,
+      guide: "定 1 张「声景底色」+ 0~2 张「听觉反差/标志音效」，保持听感层次清晰",
+    },
+  };
   const ALL_PILLARS = ["narrative", "gameplay", "art", "audio"];
 
   const SCOPE_ZH = {
@@ -68,9 +132,17 @@
     modelsRenderId: 0,
     projectMenuOpen: false,
     trayCheckedIds: [],
+    trayPrimaryId: null,
     dealAnimKey: 0,
     soundOn: true,
     sse: null,
+    liveSse: null,
+    chatOpen: false,
+    chatMinimizedByUser: false,
+    chatMessages: [],
+    chatTyping: {},
+    chatReplaying: false,
+    chatReplayTimer: null,
   };
 
   /* ---------------- 轻量 WebAudio 交互音效 ---------------- */
@@ -153,6 +225,7 @@
 
   const API_BASE = window.location.pathname.startsWith("/deliberation") ? "/deliberation" : "";
   const IN_STUDIO = window.parent !== window && window.location.pathname.startsWith("/deliberation");
+  const STREAM_ID = `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 
   function withApiBase(url) {
     if (API_BASE && url.startsWith("/api/")) return `${API_BASE}${url}`;
@@ -183,7 +256,7 @@
   }
 
   async function api(method, url, body = null) {
-    const opts = { method, headers: {} };
+    const opts = { method, headers: { "X-Stream-Id": STREAM_ID } };
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -253,14 +326,19 @@
     const tray = activePillarTray(s);
     const trayIds = new Set(tray.map((c) => c.card_id));
     const fusion = ps?.fusion_check || s?.tray_fusion_check;
-    // 保留仍在当前维度融合区中的勾选状态；若未勾选但融合区有牌，默认勾上前 4 张方便直接融合
+    // 保留仍在当前维度融合区中的勾选状态；若未勾选但融合区有牌，默认勾上前 3 张方便直接融合
     const kept = state.trayCheckedIds.filter((id) => trayIds.has(id));
     if (kept.length > 0) {
       state.trayCheckedIds = kept;
     } else if (fusion?.selected_card_ids?.length) {
       state.trayCheckedIds = fusion.selected_card_ids.filter((id) => trayIds.has(id));
     } else {
-      state.trayCheckedIds = tray.slice(0, 4).map((c) => c.card_id);
+      state.trayCheckedIds = tray.slice(0, 3).map((c) => c.card_id);
+    }
+    if (!state.trayPrimaryId || !state.trayCheckedIds.includes(state.trayPrimaryId)) {
+      const fromFusion = fusion?.primary_card_id && state.trayCheckedIds.includes(fusion.primary_card_id) ? fusion.primary_card_id : null;
+      const fromMain = ps?.selected_main_id && state.trayCheckedIds.includes(ps.selected_main_id) ? ps.selected_main_id : null;
+      state.trayPrimaryId = fromFusion || fromMain || state.trayCheckedIds[0] || null;
     }
   }
 
@@ -283,6 +361,291 @@
     connectSSE(state.currentProjectId);
     renderAll();
     emitL1State();
+    loadProjectDiscussion(state.currentProjectId);
+  }
+
+  /* ---------------- AI 策划圆桌实时聊天室 & 讨论复现 ---------------- */
+  const CHAT_ROSTER = [
+    { key: "lead_designer", name: "主策划", suit: "★" },
+    { key: "reviewer:commercial_player", name: "玩家", suit: "◎" },
+    { key: "reviewer:narrative", name: "叙事", suit: "✦" },
+    { key: "reviewer:tech", name: "程序", suit: "⬡" },
+    { key: "reviewer:art", name: "美术", suit: "◈" },
+    { key: "specialist:audio", name: "音频", suit: "♪" },
+    { key: "post_write_auditor", name: "体检", suit: "⚑" },
+  ];
+
+  function canonicalRosterKey(rawKey) {
+    if (!rawKey) return "lead_designer";
+    if (rawKey.startsWith("card_pool:") || rawKey === "feasibility_and_fusion_judge" || rawKey === "conflict_triage") return "lead_designer";
+    if (rawKey === "specialist:system") return "reviewer:tech";
+    if (rawKey === "specialist:narrative") return "reviewer:narrative";
+    if (rawKey === "specialist:art") return "reviewer:art";
+    return rawKey;
+  }
+
+  function renderChatDock() {
+    const shell = $("chat-shell");
+    const pill = $("chat-pill");
+    const win = $("chat-window");
+    const topBtn = $("btn-chat-toggle");
+    const topLabel = $("btn-chat-label");
+    if (!shell || !pill || !win) return;
+
+    const typingList = Object.values(state.chatTyping);
+    const hasActivity = typingList.length > 0 || state.chatMessages.length > 0 || state.chatReplaying;
+    const hideInModels = state.pageMode === "models";
+
+    shell.classList.toggle("hidden", !hasActivity || hideInModels);
+    if (topBtn) {
+      topBtn.classList.toggle("is-live", typingList.length > 0 || state.chatReplaying);
+      topBtn.classList.toggle("gold-outline", state.chatOpen && !hideInModels);
+      if (topLabel) {
+        topLabel.textContent = typingList.length > 0
+          ? `讨论中 (${typingList.length})`
+          : state.chatMessages.length > 0
+            ? `讨论实况 (${state.chatMessages.length})`
+            : "讨论实况";
+      }
+    }
+    if (!hasActivity || hideInModels) return;
+
+    pill.classList.toggle("hidden", state.chatOpen);
+    pill.classList.toggle("is-live", typingList.length > 0 || state.chatReplaying);
+    win.classList.toggle("hidden", !state.chatOpen);
+
+    const pillText = $("chat-pill-text");
+    const pillCount = $("chat-pill-count");
+    if (pillText) {
+      if (typingList.length > 0) {
+        const names = typingList.slice(0, 2).map((t) => t.speaker_name).join("、");
+        pillText.textContent = `${names}${typingList.length > 2 ? " 等" : ""}正在发言…`;
+      } else {
+        pillText.textContent = "💬 AI 讨论实况";
+      }
+    }
+    if (pillCount) pillCount.textContent = String(state.chatMessages.length);
+
+    if (!state.chatOpen) return;
+
+    const subEl = $("chat-head-sub");
+    if (subEl) {
+      subEl.textContent = state.chatReplaying
+        ? "正在复现圆桌讨论过程…"
+        : typingList.length > 0
+          ? `${typingList.length} 位成员正在思考并输入…`
+          : `共 ${state.chatMessages.length} 条真实协作发言`;
+    }
+
+    const replayBtn = $("btn-chat-replay");
+    if (replayBtn) {
+      replayBtn.disabled = state.chatMessages.length === 0 || typingList.length > 0;
+      replayBtn.textContent = state.chatReplaying ? "■ 停止复现" : "▶ 复现讨论";
+    }
+
+    const activeRosterKeys = new Set(Object.keys(state.chatTyping).map(canonicalRosterKey));
+    const spokenRosterKeys = new Set(state.chatMessages.map((m) => canonicalRosterKey(m.speaker_key)));
+    const rosterEl = $("chat-roster");
+    if (rosterEl) {
+      rosterEl.innerHTML = CHAT_ROSTER.map((r) => {
+        const isTyping = activeRosterKeys.has(r.key);
+        const hasSpoken = spokenRosterKeys.has(r.key);
+        return `<span class="chat-avatar${isTyping ? " typing" : ""}${hasSpoken ? " spoken" : ""}" title="${esc(r.name)}">${r.suit} ${esc(r.name)}</span>`;
+      }).join("");
+    }
+
+    const feedEl = $("chat-feed");
+    if (feedEl) {
+      const msgHtml = state.chatMessages
+        .map((m) => {
+          if (m.kind === "phase") {
+            return `<div class="chat-phase"><span>${esc(m.text)}</span></div>`;
+          }
+          return `
+            <div class="chat-bubble-row">
+              <div class="chat-bubble-avatar">${esc(m.suit || "✦")}</div>
+              <div class="chat-bubble">
+                <div class="chat-bubble-meta">
+                  <strong>${esc(m.speaker_name || "成员")}</strong>
+                  ${m.model ? `<span class="chat-model-chip">${esc(m.model)}</span>` : ""}
+                  ${m.tag ? `<span class="chat-tag-chip">${esc(m.tag)}</span>` : ""}
+                </div>
+                <div class="chat-bubble-text">${esc(m.text)}</div>
+              </div>
+            </div>`;
+        })
+        .join("");
+
+      const typingHtml = typingList
+        .map(
+          (t) => `
+          <div class="chat-bubble-row is-typing">
+            <div class="chat-bubble-avatar typing">${esc(t.suit || "✦")}</div>
+            <div class="chat-bubble typing">
+              <div class="chat-bubble-meta">
+                <strong>${esc(t.speaker_name || "成员")}</strong>
+                ${t.model ? `<span class="chat-model-chip">${esc(t.model)}</span>` : ""}
+                <span class="chat-typing-dots" aria-label="正在输入"><i></i><i></i><i></i></span>
+              </div>
+              <div class="chat-bubble-text">${esc(t.text || "正在思考发言…")}</div>
+            </div>
+          </div>`
+        )
+        .join("");
+
+      feedEl.innerHTML = msgHtml + typingHtml || `<div class="panel-hint" style="text-align:center; padding:18px 0;">点击生成或提交，AI 团队就会在这里展开讨论。</div>`;
+      feedEl.scrollTop = feedEl.scrollHeight;
+    }
+  }
+
+  function setChatOpen(open, { manual = false } = {}) {
+    state.chatOpen = Boolean(open);
+    if (manual && !open) state.chatMinimizedByUser = true;
+    if (manual && open) state.chatMinimizedByUser = false;
+    renderChatDock();
+  }
+
+  function stopDiscussionReplay() {
+    if (state.chatReplayTimer) {
+      clearTimeout(state.chatReplayTimer);
+      state.chatReplayTimer = null;
+    }
+    state.chatReplaying = false;
+    state.chatTyping = {};
+  }
+
+  function startLiveWait(initialSpeaker, initialText, { openDrawer = true } = {}) {
+    stopDiscussionReplay();
+    state.chatTyping = {
+      [initialSpeaker.speaker_key || "lead_designer"]: {
+        speaker_key: initialSpeaker.speaker_key || "lead_designer",
+        speaker_name: initialSpeaker.speaker_name || "主策划",
+        suit: initialSpeaker.suit || "★",
+        model: initialSpeaker.model || "",
+        text: initialText || "正在召集团队响应…",
+      },
+    };
+    if (openDrawer && !state.chatMinimizedByUser) state.chatOpen = true;
+    renderChatDock();
+  }
+
+  function finishLiveWait() {
+    state.chatTyping = {};
+    renderChatDock();
+  }
+
+  function handleLiveEvent(msg) {
+    if (!msg || !msg.kind) return;
+    if (msg.kind === "done") {
+      state.chatTyping = {};
+      renderChatDock();
+      return;
+    }
+    const skey = msg.speaker_key || "lead_designer";
+    if (msg.kind === "typing") {
+      state.chatTyping = { ...state.chatTyping, [skey]: msg };
+      renderChatDock();
+      return;
+    }
+    if (msg.kind === "message" || msg.kind === "phase") {
+      const nextTyping = { ...state.chatTyping };
+      delete nextTyping[skey];
+      state.chatTyping = nextTyping;
+      if (!state.chatMessages.some((x) => x.id === msg.id)) {
+        state.chatMessages.push(msg);
+        if (state.chatMessages.length > 120) state.chatMessages.shift();
+      }
+      renderChatDock();
+    }
+  }
+
+  function connectLiveStream() {
+    if (state.liveSse) {
+      state.liveSse.close();
+      state.liveSse = null;
+    }
+    if (new URLSearchParams(location.search).get("nosse") === "1") return;
+    try {
+      const es = new EventSource(withApiBase(`/api/live/stream?channel=${encodeURIComponent(STREAM_ID)}`));
+      ["phase", "typing", "message", "done"].forEach((evName) => {
+        es.addEventListener(evName, (ev) => {
+          try {
+            handleLiveEvent(JSON.parse(ev.data));
+          } catch (_) {
+            /* ignore */
+          }
+        });
+      });
+      state.liveSse = es;
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  async function loadProjectDiscussion(pid) {
+    if (!pid || state.chatReplaying) return;
+    try {
+      const res = await api("GET", `/api/projects/${encodeURIComponent(pid)}/discussion`);
+      if (Array.isArray(res.messages) && res.messages.length && !Object.keys(state.chatTyping).length) {
+        state.chatMessages = res.messages;
+        renderChatDock();
+      }
+    } catch (_) {
+      /* ignore */
+    }
+  }
+
+  async function replayDiscussion() {
+    if (state.chatReplaying) {
+      stopDiscussionReplay();
+      if (state.currentProjectId) await loadProjectDiscussion(state.currentProjectId);
+      renderChatDock();
+      return;
+    }
+    if (!state.chatMessages.length && state.currentProjectId) {
+      await loadProjectDiscussion(state.currentProjectId);
+    }
+    const script = [...state.chatMessages];
+    if (!script.length) {
+      toast("当前暂无可复现的讨论记录", "");
+      return;
+    }
+    stopDiscussionReplay();
+    state.chatReplaying = true;
+    state.chatOpen = true;
+    state.chatMessages = [];
+    renderChatDock();
+
+    let idx = 0;
+    const stepNext = () => {
+      if (!state.chatReplaying || idx >= script.length) {
+        state.chatReplaying = false;
+        state.chatTyping = {};
+        renderChatDock();
+        return;
+      }
+      const item = script[idx++];
+      if (item.kind === "phase") {
+        state.chatMessages.push(item);
+        renderChatDock();
+        state.chatReplayTimer = setTimeout(stepNext, 260);
+        return;
+      }
+      const skey = item.speaker_key || `replay-${idx}`;
+      state.chatTyping = {
+        [skey]: { ...item, kind: "typing", text: "正在整理观点发言…" },
+      };
+      renderChatDock();
+      state.chatReplayTimer = setTimeout(() => {
+        if (!state.chatReplaying) return;
+        state.chatTyping = {};
+        state.chatMessages.push(item);
+        playTone("pick");
+        renderChatDock();
+        state.chatReplayTimer = setTimeout(stepNext, 320);
+      }, 280);
+    };
+    stepNext();
   }
 
   function connectSSE(projectId) {
@@ -398,12 +761,15 @@
       nav.appendChild(btn);
     }
 
+    $("btn-settings").classList.toggle("hidden", IN_STUDIO);
     $("btn-settings").classList.toggle("gold-outline", state.pageMode === "models");
     $("btn-sound").textContent = state.soundOn ? "音效 开" : "音效 关";
   }
 
   function renderAll() {
+    document.body.classList.toggle("page-models", state.pageMode === "models");
     renderTopbar();
+    renderChatDock();
     window.scrollTo({ top: 0, behavior: "instant" });
     const stage = $("stage");
     stage.classList.toggle("stage-top", state.pageMode === "models");
@@ -460,12 +826,12 @@
                 <label>创意方式</label>
                 <select id="s0-ideation" class="select-box">
                   <option value="auto">自动判断</option>
-                  <option value="diverge">头脑风暴（5 方向）</option>
-                  <option value="refine">紧扣原设（3 方向）</option>
+                  <option value="diverge">头脑风暴（每批 6 张）</option>
+                  <option value="refine">紧扣原设（每批 3 张）</option>
                 </select>
               </div>
               <div class="field full">
-                <label>优先方向<span class="field-note">（最多选 2 项，优先级高靠左）</span></label>
+                <label>优先方向<span class="field-note">（可选 1~4 项，按先后顺序逐维定调）</span></label>
                 <div class="pillar-picker" id="s0-pillars"></div>
               </div>
             </div>
@@ -521,8 +887,7 @@
         btn.textContent = `${PILLAR_SUIT[p]} ${PILLAR_ZH[p]}`;
         btn.onclick = () => {
           playTone("pick");
-          if (pickedPillars.length >= 2) pickedPillars = [pickedPillars[0], p];
-          else pickedPillars.push(p);
+          if (pickedPillars.length < 4) pickedPillars.push(p);
           renderPillarChips();
         };
         box.appendChild(btn);
@@ -556,7 +921,9 @@
       }
       const btn = $("s0-submit");
       btn.disabled = true;
-      btn.textContent = "正在生成创意牌…";
+      btn.textContent = "AI 团队头脑风暴中…";
+      state.chatMessages = [];
+      startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在阅读你的想法并召集发牌小组…", { openDrawer: true });
       try {
         const data = await api("POST", "/api/projects", {
           project_name: $("s0-name").value.trim(),
@@ -567,12 +934,14 @@
           ideation_mode: $("s0-ideation").value,
           lead_pillars: pickedPillars.length ? pickedPillars : null,
         });
+        finishLiveWait();
         await refreshProjectsList();
         applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
         const modeLabel = IDEATION_ZH[data.session.boundary?.ideation_mode] || "多角度发散脑洞";
         const isAuto = $("s0-ideation").value === "auto";
         toast(isAuto ? `已按你的想法自动采用「${modeLabel}」` : `已生成「${modeLabel}」创意牌`, "ok");
       } catch (err) {
+        finishLiveWait();
         toast(err.message, "err");
         btn.disabled = false;
         btn.textContent = "生成创意牌 →";
@@ -613,6 +982,7 @@
     const nextZh = nextLeadPillar ? PILLAR_ZH[nextLeadPillar] || nextLeadPillar : "";
     const gridCls = aliveCards.length <= 3 ? "card-table-grid cols-3" : "card-table-grid";
     const seenCount = (ps.seen_angle_ids?.length || 0) || aliveCards.length;
+    const totalAnglesForPillar = state.meta?.angle_deck?.pillar_counts?.[ps.pillar]?.total || 24;
 
     // 顺序优先级步骤条（先选完主维度，再自动承接进入下一维度）
     const stepperHtml = leadPillars
@@ -724,13 +1094,22 @@
       })
       .join("");
 
-    // 本维度底部融合区（可在本维度内多次随机 Roll 牌，挑牌进融合区融合后锁定，进入下一维度）
+    // 本维度底部专属融合区（玩法主次挂载 / 叙事切面编织 / 美术基底+表现 / 音频底色+点缀）
+    const fusionUI = PILLAR_FUSION_UI[ps.pillar] || PILLAR_FUSION_UI.gameplay;
     const checkedIds = state.trayCheckedIds.filter((id) => trayIdSet.has(id));
+    const resolvedPrimaryId = fusionUI.requiresPrimary
+      ? (state.trayPrimaryId && checkedIds.includes(state.trayPrimaryId) ? state.trayPrimaryId : checkedIds[0] || null)
+      : null;
+    state.trayPrimaryId = resolvedPrimaryId;
+
     const fusion = ps.fusion_check || s.tray_fusion_check;
-    const fusionMatches =
+    const sameCheckedSet =
       fusion &&
       checkedIds.length > 0 &&
-      fusion.selected_card_ids.join(",") === checkedIds.join(",");
+      fusion.selected_card_ids.length === checkedIds.length &&
+      checkedIds.every((id) => fusion.selected_card_ids.includes(id));
+    const samePrimary = !fusionUI.requiresPrimary || !fusion || fusion.primary_card_id === resolvedPrimaryId;
+    const fusionMatches = Boolean(sameCheckedSet && samePrimary);
 
     const lockBtnLabel = nextLeadPillar
       ? `锁定「${curZh}」→ 进入「${nextZh}」`
@@ -738,6 +1117,7 @@
 
     let dockExtraCls = "";
     let captionHtml = "";
+    let previewCardHtml = "";
     let primaryBtnText = lockBtnLabel;
     let primaryAction = "commit";
     let canCommit = false;
@@ -749,11 +1129,13 @@
       primaryAction = "commit";
       canCommit = true;
     } else if (!fusionMatches) {
-      primaryBtnText = `检查融合 (${checkedIds.length} 张)`;
+      primaryBtnText = fusionUI.requiresPrimary
+        ? `按主次融合检验 (${checkedIds.length} 张)`
+        : `编织叙事定调 (${checkedIds.length} 张)`;
       primaryAction = "fuse";
     } else if (fusion.overall === "COMPATIBLE") {
       dockExtraCls = " compatible";
-      const okReason = fusion.pair_results[0]?.reason || "所选多轮卡牌融合顺畅";
+      const okReason = fusion.pair_results[0]?.reason || "所选卡牌组合契合顺畅";
       captionHtml = `<span class="ok">✓ 融合通过</span> · ${esc(okReason)}`;
       primaryBtnText = lockBtnLabel;
       primaryAction = "commit";
@@ -768,8 +1150,27 @@
       dockExtraCls = " rejected";
       const bad = fusion.pair_results.find((p) => p.verdict === "INCOMPATIBLE");
       captionHtml = `<span class="danger">✕ 融合冲突：</span>${esc(bad?.reason || "建议取消其中一张冲突卡")}`;
-      primaryBtnText = "重新检查";
+      primaryBtnText = "重新检验";
       primaryAction = "fuse";
+    }
+
+    if (fusionMatches && fusion.overall !== "INCOMPATIBLE" && fusion.synthesized_pitch) {
+      const rolesHtml = (fusion.role_breakdown || [])
+        .map(
+          (rb) =>
+            `<span class="fp-role-chip"><b>${esc(rb.role)}</b> · ${esc(rb.title)}</span>`
+        )
+        .join("");
+      previewCardHtml = `
+        <div class="game-card gold-card fusion-preview-card">
+          <div class="fp-head">
+            <span class="fp-badge">${suit} 融合定调预览</span>
+            <strong class="fp-title">${esc(fusion.synthesized_title || `${curZh}融合方案`)}</strong>
+          </div>
+          <p class="fp-pitch">${esc(fusion.synthesized_pitch)}</p>
+          ${rolesHtml ? `<div class="fp-roles">${rolesHtml}</div>` : ""}
+        </div>
+      `;
     }
 
     const roundLabelOf = (cid) => {
@@ -777,7 +1178,7 @@
       return m ? `R${Number(m[1]) + 1}` : "R1";
     };
 
-    // 最后一维且仍有未选维度时，提供低调的自定义弹出菜单「+ 顺延下一维度」（绝不用原生灰 select）
+    // 最后一维且仍有未选维度时，提供低调的自定义弹出菜单「+ 顺延下一维度」
     const extraStepHtml =
       !nextLeadPillar && extraPillars.length && canCommit
         ? `
@@ -804,19 +1205,28 @@
 
     const trayHtml = trayCards.length
       ? `
+        ${previewCardHtml}
         <div class="tray-dock pillar-${ps.pillar}${dockExtraCls}" id="tray-dock">
-          <div class="tray-zone-badge pillar-${ps.pillar}">
-            <span>${suit} ${curZh}融合区</span>
+          <div class="tray-zone-badge pillar-${ps.pillar}" title="${esc(fusionUI.guide)}">
+            <span>${suit} ${esc(fusionUI.title)}</span>
             <span class="tz-cnt">${trayCards.length}/6</span>
           </div>
           <div class="tray-cards">
             ${trayCards
               .map((tc) => {
                 const isChecked = checkedIds.includes(tc.card_id);
+                const isPrimary = fusionUI.requiresPrimary && isChecked && tc.card_id === resolvedPrimaryId;
+                const roleTagHtml = !isChecked
+                  ? ""
+                  : fusionUI.requiresPrimary
+                    ? isPrimary
+                      ? `<span class="tc-role primary">${esc(fusionUI.primaryBadge)}</span>`
+                      : `<span class="tc-role sub">${esc(fusionUI.secondaryBadge)}</span><button type="button" class="tc-promote" data-set-primary="${esc(tc.card_id)}" title="${esc(fusionUI.setPrimaryLabel)}">设为主</button>`
+                    : `<span class="tc-role facet">${esc(tc.dimension || fusionUI.primaryBadge)}</span>`;
                 return `
-                  <div class="tray-chip pillar-${tc.pillar}${isChecked ? " checked" : ""}" data-tray-toggle="${esc(tc.card_id)}" title="点击勾选/取消参与融合（双击可查看详情）">
+                  <div class="tray-chip pillar-${tc.pillar}${isChecked ? " checked" : ""}${isPrimary ? " is-primary" : ""}" data-tray-toggle="${esc(tc.card_id)}" title="点击勾选/取消参与融合（双击可查看详情）">
                     <span class="tc-check">${isChecked ? "✓" : ""}</span>
-                    <span class="tc-suit">${PILLAR_SUIT[tc.pillar] || "✦"}</span>
+                    ${roleTagHtml}
                     <span>${esc(tc.title)}</span>
                     <span class="tc-round">${roundLabelOf(tc.card_id)}</span>
                     <button type="button" class="rm" data-tray-rm="${esc(tc.card_id)}" title="从融合区移出">×</button>
@@ -830,21 +1240,15 @@
             <button class="primary-btn" id="btn-tray-main" ${checkedIds.length === 0 ? "disabled" : ""}>${primaryBtnText}</button>
           </div>
         </div>
-        ${captionHtml ? `<div class="fusion-caption">${captionHtml}</div>` : ""}
+        ${captionHtml ? `<div class="fusion-caption">${captionHtml}</div>` : `<div class="quiet-guide">${esc(fusionUI.guide)}</div>`}
       `
-      : `<div class="quiet-guide">${
-          nextLeadPillar
-            ? `在「${curZh}」维度可多次随机 Roll 牌，挑中心仪卡片进融合区融合 · 锁定后自动承接进入「${nextZh}」`
-            : lockedUpstreams.length
-              ? `当前「${curZh}」牌面已自动承接前置定调 · 可多次随机 Roll 牌挑进融合区，锁定后进入团队评审`
-              : `点击卡片收入「${curZh}」融合区 · 可多次随机 Roll 牌跨轮挑选并融合定调`
-        }</div>`;
+      : `<div class="quiet-guide">${esc(fusionUI.guide)} · 可多次随机 Roll 跨轮挑牌收入融合区</div>`;
 
     container.innerHTML = `
       <div class="stage-bar">
         <div class="stage-bar-left">
           <div class="pillar-stepper">${stepperHtml}</div>
-          <span class="stage-tag">第 ${ps.reroll_count + 1} 次 Roll · 本维度已看 ${seenCount}/40 视角</span>
+          <span class="stage-tag">第 ${ps.reroll_count + 1} 次 Roll · 「${curZh}」专属词库已看 ${seenCount}/${totalAnglesForPillar} 视角</span>
         </div>
         <div class="stage-bar-tools">
           <button class="quiet-btn gold-outline" id="btn-reroll" title="在本维度内随机重抽一批全新视角，融合区已挑卡牌不会丢失">↻ 随机 Roll 一批</button>
@@ -953,26 +1357,39 @@
       });
     });
 
-    // 融合区勾选参与融合 / 双击看详情 / 移出融合区
+    // 融合区勾选参与融合 / 切换主卡 / 双击看详情 / 移出融合区
+    container.querySelectorAll("[data-set-primary]").forEach((btn) => {
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        playTone("pick");
+        state.trayPrimaryId = btn.dataset.setPrimary;
+        state.dealAnimKey = 0;
+        renderStep1(container);
+      };
+    });
+
     container.querySelectorAll("[data-tray-toggle]").forEach((chip) => {
       const cid = chip.dataset.trayToggle;
       chip.onclick = (e) => {
-        if (e.target.closest("[data-tray-rm]")) return;
+        if (e.target.closest("[data-tray-rm]") || e.target.closest("[data-set-primary]")) return;
         playTone("pick");
         if (state.trayCheckedIds.includes(cid)) {
           state.trayCheckedIds = state.trayCheckedIds.filter((x) => x !== cid);
+          if (state.trayPrimaryId === cid) state.trayPrimaryId = state.trayCheckedIds[0] || null;
         } else {
-          if (state.trayCheckedIds.length >= 4) {
-            toast("单次融合最多勾选 4 张卡片", "err");
+          const maxPick = fusionUI.maxPick || 3;
+          if (state.trayCheckedIds.length >= maxPick) {
+            toast(`「${curZh}」单次融合最多勾选 ${maxPick} 张卡片`, "err");
             return;
           }
           state.trayCheckedIds.push(cid);
+          if (!state.trayPrimaryId && fusionUI.requiresPrimary) state.trayPrimaryId = cid;
         }
         state.dealAnimKey = 0;
         renderStep1(container);
       };
       chip.ondblclick = (e) => {
-        if (e.target.closest("[data-tray-rm]")) return;
+        if (e.target.closest("[data-tray-rm]") || e.target.closest("[data-set-primary]")) return;
         if (trayMap[cid]) openCardDetailModal(trayMap[cid]);
       };
     });
@@ -986,14 +1403,20 @@
 
     $("btn-reroll").onclick = async () => {
       const btn = $("btn-reroll");
+      const grid = $("card-table-grid");
       btn.disabled = true;
-      btn.textContent = "正在随机 Roll…";
+      btn.textContent = "正在换一批灵感…";
+      if (grid) grid.classList.add("is-rolling");
+      startLiveWait({ speaker_key: "card_pool:0", speaker_name: "发牌小组", suit: "✦" }, `正在从不同视角为你重抽「${curZh}」灵感…`, { openDrawer: false });
       try {
         const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/reroll`, {});
+        finishLiveWait();
         applySessionPayload(data, { autoFollowStage: false, triggerDeal: true });
       } catch (err) {
+        finishLiveWait();
         btn.disabled = false;
         btn.textContent = "↻ 随机 Roll 一批";
+        if (grid) grid.classList.remove("is-rolling");
         toast(err.message, "err");
       }
     };
@@ -1011,13 +1434,23 @@
       if (trayMainBtn) {
         trayMainBtn.textContent = targetNext
           ? `正在承接并生成「${PILLAR_ZH[targetNext]}」牌…`
-          : "锁定并生成评审中…";
+          : "正在召开团队圆桌评审…";
       }
+      startLiveWait(
+        { speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" },
+        targetNext
+          ? `已锁定「${curZh}」，正在通知小组承接进入「${PILLAR_ZH[targetNext]}」…`
+          : "已锁定全部核心方向，正在召集圆桌评委起草与评审方案…",
+        { openDrawer: !targetNext }
+      );
       try {
         const payload = { card_ids: checkedIds };
+        if (fusionUI.requiresPrimary && resolvedPrimaryId) payload.primary_card_id = resolvedPrimaryId;
         if (extraNextPillar) payload.next_pillar = extraNextPillar;
         const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/commit`, payload);
+        finishLiveWait();
         state.trayCheckedIds = [];
+        state.trayPrimaryId = null;
         applySessionPayload(data, {
           autoFollowStage: !targetNext,
           triggerDeal: Boolean(targetNext),
@@ -1028,6 +1461,7 @@
           toast(`已锁定「${curZh}」，进入团队评审`, "ok");
         }
       } catch (err) {
+        finishLiveWait();
         if (trayMainBtn) {
           trayMainBtn.disabled = false;
           trayMainBtn.textContent = primaryBtnText;
@@ -1075,6 +1509,7 @@
             const [data] = await Promise.all([
               api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step1/tray/fuse`, {
                 card_ids: checkedIds,
+                ...(fusionUI.requiresPrimary && resolvedPrimaryId ? { primary_card_id: resolvedPrimaryId } : {}),
               }),
               new Promise((r) => setTimeout(r, 320)),
             ]);
@@ -1095,15 +1530,17 @@
   function openCardDetailModal(card) {
     if (!card) return;
     const feasText = card.feasibility === "GREEN" ? "体量合适，可直接落地" : "创意出彩，建议精简范围落地";
+    const labels = PILLAR_CARD_LABELS[card.pillar] || PILLAR_CARD_LABELS.gameplay;
+    const pZh = PILLAR_ZH[card.pillar] || card.pillar;
     openModal(
       `${card.title}`,
-      `切入角度：${card.angle_name} · ${feasText}`,
+      `${pZh}维度 · 切入角度：${card.angle_name} · ${feasText}`,
       `
-        <div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">整体玩法设想</div><div class="v">${esc(card.pitch || "")}</div></div>
-        <div class="kv-card"><div class="k">玩家核心操作</div><div class="v">${esc(card.core_verb)}</div></div>
-        <div class="kv-card"><div class="k">好玩点与风险代价</div><div class="v">${esc(card.tension_tradeoff)}</div></div>
-        <div class="kv-card"><div class="k">最抓人的记忆点</div><div class="v">${esc(card.angle_hook)}</div></div>
-        <div class="kv-card"><div class="k">可行性评估</div><div class="v">适合玩家：${esc(card.target_audience || "-")}<br/>评估说明：${esc(card.screen_note || "-")}</div></div>
+        <div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">${esc(labels.pitch)}</div><div class="v">${esc(card.pitch || "")}</div></div>
+        <div class="kv-card"><div class="k">${esc(labels.core_verb)}</div><div class="v">${esc(card.core_verb)}</div></div>
+        <div class="kv-card"><div class="k">${esc(labels.tension_tradeoff)}</div><div class="v">${esc(card.tension_tradeoff)}</div></div>
+        <div class="kv-card"><div class="k">${esc(labels.angle_hook)}</div><div class="v">${esc(card.angle_hook)}</div></div>
+        <div class="kv-card"><div class="k">可行性评估</div><div class="v">适合受众：${esc(card.target_audience || "-")}<br/>评估说明：${esc(card.screen_note || "-")}</div></div>
         ${
           card.yellow_shrink_plan
             ? `<div class="kv-card" style="border-color:rgba(207,160,88,0.4)"><div class="k" style="color:var(--warn)">轻量化落地建议</div><div class="v">${esc(card.yellow_shrink_plan)}</div></div>`
@@ -1237,6 +1674,14 @@
       `
       : "";
 
+    const sysSummaryHtml = (skel.systems || [])
+      .map((x) => `<span class="draft-chip">⬡ ${esc(x.title || x.sys_id)}${x.focus_tier === "ANCHOR" ? " ★" : ""}</span>`)
+      .join("");
+    const sceneSummaryHtml = (skel.world_regions || [])
+      .flatMap((r) => r.leaves || [])
+      .map((l) => `<span class="draft-chip">✦ ${esc(l.title || l.scene_id)}</span>`)
+      .join("");
+
     container.innerHTML = `
       <div class="table-section">
         <div class="stage-bar">
@@ -1245,10 +1690,23 @@
             <span class="stage-tag">${isFrozen ? "大纲已锁定" : `待处理：${pendingA} 条建议 · ${pendingB} 处分歧`}</span>
           </div>
           <div class="stage-bar-tools">
-            <button class="quiet-btn" id="btn-view-tree">设计大纲</button>
+            <button class="quiet-btn gold-outline" id="btn-step2-replay">💬 复现圆桌讨论</button>
+            <button class="quiet-btn" id="btn-view-tree">查看完整大纲</button>
             ${latestDiff ? `<button class="quiet-btn" id="btn-view-diff">修改记录</button>` : ""}
           </div>
         </div>
+
+        <section class="game-card draft-summary-card">
+          <div class="ds-head">
+            <span class="ds-badge">当前方案草案 · ${esc(skel.version || "v1")}</span>
+            <span class="panel-hint">${(skel.systems || []).length} 个核心系统 · ${(skel.world_regions || []).reduce((n, r) => n + (r.leaves?.length || 0), 0)} 个关键场景</span>
+          </div>
+          ${skel.core_loop_overview ? `<p class="ds-loop">${esc(skel.core_loop_overview)}</p>` : ""}
+          <div class="ds-groups">
+            ${sysSummaryHtml ? `<div class="ds-row"><span class="ds-label">核心系统</span><div class="ds-chips">${sysSummaryHtml}</div></div>` : ""}
+            ${sceneSummaryHtml ? `<div class="ds-row"><span class="ds-label">关键场景</span><div class="ds-chips">${sceneSummaryHtml}</div></div>` : ""}
+          </div>
+        </section>
 
         <div>
           <div class="section-label-row">
@@ -1277,6 +1735,7 @@
     `;
 
     attachCardGlint(container);
+    $("btn-step2-replay").onclick = () => replayDiscussion();
     $("btn-view-tree").onclick = () => openArchiveDrawer("tree");
 
     const diffBtn = $("btn-view-diff");
@@ -1342,15 +1801,18 @@
     if (mergeBtn) {
       mergeBtn.onclick = async () => {
         mergeBtn.disabled = true;
-        mergeBtn.textContent = "正在合并并复核…";
+        mergeBtn.textContent = "正在合稿并由评委复核…";
         playTone("fuse");
+        startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在合并修改决定并提交评委复核…", { openDrawer: true });
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/merge`, {});
+          finishLiveWait();
           applySessionPayload(data, { autoFollowStage: false });
           toast("各角色均已确认无异议，大纲已锁定", "ok");
         } catch (err) {
+          finishLiveWait();
           mergeBtn.disabled = false;
-          mergeBtn.textContent = "应用以上决定并确认一致 →";
+          mergeBtn.textContent = "确认以上决定 →";
           toast(err.message, "err");
         }
       };
@@ -1408,13 +1870,16 @@
       $("btn-run-step3").onclick = async () => {
         const el = $("btn-run-step3");
         el.disabled = true;
-        el.textContent = "生成中…";
+        el.textContent = "各专家并行撰写中…";
         playTone("deal");
+        startLiveWait({ speaker_key: "specialist:system", speaker_name: "系统专家", suit: "⬡" }, "正在召集各部门同时展开系统规则与场景细节…", { openDrawer: true });
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step3/fill`, {});
+          finishLiveWait();
           applySessionPayload(data, { autoFollowStage: true });
           toast("详细设计已生成", "ok");
         } catch (err) {
+          finishLiveWait();
           el.disabled = false;
           el.textContent = "生成详细设计 →";
           toast(err.message, "err");
@@ -1503,7 +1968,6 @@
           `
             <div class="kv-card"><div class="k">玩法规则拆解</div><div class="v">何时触发：${esc(sf.entry_trigger)}<br/>核心规则：${esc(sf.core_rules)}<br/>成功条件：${esc(sf.win_exit)}<br/>失败后果：${esc(sf.fail_exit)}<br/>验收标准：${esc(sf.acceptance_oracle)}</div></div>
             ${sf.anchor_polish_note ? `<div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">★ 重点体验打磨说明</div><div class="v">${esc(sf.anchor_polish_note)}</div></div>` : ""}
-            <details class="kv-card"><summary style="cursor:pointer; color:var(--text-muted); font-size:12px;">展开原始任务数据结构</summary><pre class="code-block" style="margin-top:10px;">${esc(JSON.stringify(sf.system_deliverable, null, 2))}</pre></details>
           `
         );
       };
@@ -1523,21 +1987,24 @@
       };
     });
     $("btn-preview-gdd").onclick = () =>
-      openModal("完整策划案预览 (MASTER_GDD.md)", "聚焦玩法与体验本身，不绑死底层技术代码", `<pre class="code-block">${esc(s3.reduced_master_gdd_md)}</pre>`);
+      openModal("完整策划案预览", "完整的玩法、剧情与视听方案总览", `<pre class="code-block">${esc(s3.reduced_master_gdd_md)}</pre>`);
     $("btn-run-step4").onclick = async () => {
       const b = $("btn-run-step4");
       b.disabled = true;
       b.textContent = "正在全面体检…";
       playTone("fuse");
+      startLiveWait({ speaker_key: "post_write_auditor", speaker_name: "体检员", suit: "⚑" }, "正在通读策划案做玩家视角盲测体检…", { openDrawer: true });
       try {
         const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step4/audit`, {});
+        finishLiveWait();
         applySessionPayload(data, { autoFollowStage: false });
         state.viewStep = "step4";
         renderAll();
         toast("质量体检已完成", "ok");
       } catch (err) {
+        finishLiveWait();
         b.disabled = false;
-        b.textContent = "开始质量体检 →";
+        b.textContent = "质量体检 →";
         toast(err.message, "err");
       }
     };
@@ -1565,6 +2032,29 @@
       .map(([k, label]) => `<div class="game-card audit-seal-card"><span>${label}</span><span class="status-dot ${report.mechanical_checks[k] ? "ok" : "danger"}"></span></div>`)
       .join("");
 
+    const issuesHtml = (report.issues || []).length
+      ? `
+        <div class="audit-issues-list">
+          ${report.issues
+            .map(
+              (iss) => `
+                <article class="game-card audit-issue-card">
+                  <div class="opinion-head">
+                    <span class="opinion-role">${esc(iss.target_tree_path || "全局检查")}</span>
+                    <span class="sev-pill ${iss.severity === "BLOCKING" ? "hard" : "soft"}">${iss.severity === "BLOCKING" ? "需修复" : "建议优化"}</span>
+                  </div>
+                  <div class="opinion-body" style="margin-top:6px;">${esc(iss.message)}</div>
+                  ${iss.suggested_fix ? `<div class="opinion-alt">建议改法：${esc(iss.suggested_fix)}</div>` : ""}
+                </article>
+              `
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+    const canProceedStep5 = Boolean(report.passed || report.fuse_tripped_for_human);
+
     container.innerHTML = `
       <div class="table-section" style="max-width:880px;">
         <div class="stage-bar">
@@ -1574,7 +2064,8 @@
           </div>
           <div class="stage-bar-tools">
             <button class="ghost-btn" id="btn-re-audit">重检</button>
-            <button class="primary-btn" id="btn-goto-step5" ${report.passed || report.fuse_tripped_for_human ? "" : "disabled"}>确认定稿 →</button>
+            ${!canProceedStep5 ? `<button class="primary-btn" id="btn-step4-autofix">✦ 一键自动修复并重检</button>` : ""}
+            <button class="${canProceedStep5 ? "primary-btn" : "quiet-btn"}" id="btn-goto-step5" ${canProceedStep5 ? "" : "disabled"}>确认定稿 →</button>
           </div>
         </div>
         <div class="audit-seal-grid">${sealCards}</div>
@@ -1582,6 +2073,7 @@
           <span style="font-size:13.5px; color:var(--text-sub);">${esc(report.auditor_notes)}</span>
           <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "通过" : `${report.issues.length} 待修`}</span>
         </div>
+        ${issuesHtml}
       </div>
     `;
 
@@ -1591,6 +2083,25 @@
       state.viewStep = "step4";
       renderAll();
     };
+    const autoFixBtn = $("btn-step4-autofix");
+    if (autoFixBtn) {
+      autoFixBtn.onclick = async () => {
+        autoFixBtn.disabled = true;
+        autoFixBtn.textContent = "正在自动修复并重检…";
+        playTone("fuse");
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step4/auto-fix`, {});
+          applySessionPayload(data, { autoFollowStage: false });
+          state.viewStep = "step4";
+          renderAll();
+          toast(data.audit_report?.passed ? "已自动修复并通过全部体检项" : "已完成本轮修复，请查看最新体检结果", "ok");
+        } catch (err) {
+          autoFixBtn.disabled = false;
+          autoFixBtn.textContent = "✦ 一键自动修复并重检";
+          toast(err.message, "err");
+        }
+      };
+    }
     $("btn-goto-step5").onclick = () => {
       state.viewStep = "step5";
       renderAll();
@@ -1628,13 +2139,12 @@
 
     const actionBarHtml = isFrozen
       ? `
-        <div class="sha-box">校验指纹：${esc(s.frozen_canonical_sha256 || "")}</div>
         <div class="signoff-bar" style="justify-content:space-between; flex-wrap:wrap;">
           <div style="display:flex; gap:10px; flex-wrap:wrap;">
-            <button class="quiet-btn" id="btn-view-bundle">浏览导出文件</button>
+            <button class="quiet-btn" id="btn-view-bundle">查看方案文档</button>
             <button class="quiet-btn gold-outline" id="btn-open-delta">局部修改出新版</button>
           </div>
-          <button class="primary-btn" id="btn-push-to-orch">✦ 送入第二层编排 →</button>
+          <button class="primary-btn" id="btn-push-to-orch">✦ 送入制作排程 →</button>
         </div>
       `
       : `
@@ -1710,17 +2220,14 @@
       pushBtn.onclick = async () => {
         if (!IN_STUDIO) {
           openModal(
-            "交接包已就绪 · 接入第二层编排",
-            "当前为第一层独立启动模式，建议使用 studio_app.py 一键联调双层工作台",
-            `
-              <div class="kv-card"><div class="k">交接包目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>
-              <div class="kv-card"><div class="k">一键双层联合启动命令</div><div class="v"><pre class="code-block">python studio_app.py --mock --port 8080</pre></div></div>
-            `
+            "策划方案已定稿",
+            "方案文件已导出，可在统一工作台中继续进入制作排程",
+            `<div class="kv-card"><div class="k">导出目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>`
           );
           return;
         }
         pushBtn.disabled = true;
-        pushBtn.textContent = "正在送入第二层编排…";
+        pushBtn.textContent = "正在送入制作…";
         playTone("fuse");
         try {
           const res = await studioApi("POST", "/api/studio/handoff-to-orchestrator", {
@@ -1732,12 +2239,12 @@
             spec_version: res.spec_version,
             load_mode: res.load_mode,
           });
-          toast(`已送入第二层编排：${res.project_id} ${res.spec_version} (${res.load_mode})`, "ok");
+          toast(`已送入制作排程（${res.spec_version}）`, "ok");
         } catch (err) {
           toast(err.message, "err");
         } finally {
           pushBtn.disabled = false;
-          pushBtn.textContent = "✦ 送入第二层编排 →";
+          pushBtn.textContent = "✦ 送入制作排程 →";
         }
       };
     }
@@ -1755,8 +2262,6 @@
       { id: "tree", label: "设计大纲" },
       { id: "adr", label: `决策记录 (${s.adr_entries.length})` },
       { id: "canon", label: `核心设定 (${s.canon_entries.length})` },
-      { id: "events", label: "操作日志" },
-      { id: "runtime", label: "运行环境" },
     ];
     const tabsEl = $("drawer-tabs");
     tabsEl.innerHTML = "";
@@ -1794,7 +2299,11 @@
     } else if (tabId === "tree") {
       const skel = s.step2.frozen_skeleton || s.step2.current_skeleton;
       body.innerHTML = skel
-        ? `<div class="kv-card"><div class="k">大纲版本 ${esc(skel.version)}</div><div class="v">系统模块 ${skel.systems.length} 个 · 场景区域 ${skel.world_regions.length} 个 · 共享状态 ${skel.symbol_registry.states.length} 项</div></div><pre class="code-block">${esc(JSON.stringify(skel, null, 2))}</pre>`
+        ? `
+          <div class="kv-card"><div class="k">大纲版本 ${esc(skel.version)}</div><div class="v">系统模块 ${skel.systems.length} 个 · 场景区域 ${skel.world_regions.length} 个</div></div>
+          <div class="kv-card"><div class="k">核心系统</div><div class="v">${skel.systems.map((x) => `• <b>${esc(x.name || x.sys_id)}</b>：${esc(x.summary || x.player_feeling || "")}`).join("<br/>") || "暂无"}</div></div>
+          <div class="kv-card"><div class="k">关键场景</div><div class="v">${skel.world_regions.map((w) => `• <b>${esc(w.name || w.region_id)}</b>：${esc(w.atmosphere || w.summary || "")}`).join("<br/>") || "暂无"}</div></div>
+        `
         : `<div class="panel-hint">选完创意方向后，这里会展示完整的设计大纲。</div>`;
     } else if (tabId === "adr") {
       body.innerHTML = s.adr_entries.length
@@ -1804,16 +2313,6 @@
       body.innerHTML = s.canon_entries
         .map((c) => `<div class="kv-card"><div class="k">${esc(c.name)}</div><div class="v">${c.immutable_facts.map((f) => `• ${esc(f)}`).join("<br/>")}</div></div>`)
         .join("");
-    } else if (tabId === "events") {
-      body.innerHTML = `<div class="panel-hint">正在加载日志…</div>`;
-      const res = await api("GET", `/api/projects/${encodeURIComponent(s.project_id)}/events`);
-      body.innerHTML = (res.events || [])
-        .slice()
-        .reverse()
-        .map((ev) => `<div class="kv-card"><div class="k">#${ev.seq} · ${esc(ev.event_type)}</div><div class="v">${esc(JSON.stringify(ev.payload))}</div></div>`)
-        .join("");
-    } else if (tabId === "runtime") {
-      body.innerHTML = `<pre class="code-block">${esc(JSON.stringify(state.meta || {}, null, 2))}</pre>`;
     }
   }
 
@@ -1848,7 +2347,7 @@
     const rfcSourceVal = prefill?.trigger_source || "playtest_feedback";
 
     openModal(
-      prefill ? `来自第二层的变更回流 · ${rfcIdVal}` : "基于当前版本做局部修改",
+      prefill ? `修改需求 · ${rfcIdVal}` : "基于当前版本做局部修改",
       `在 ${s.spec_version} 基础上定向调整部分内容，自动生成新版并对比改动`,
       `
         <div class="field-grid">
@@ -1896,20 +2395,40 @@
     };
   }
 
-  const MODEL_LAYERS = {
-    deliberation: "讨论层 · 第一层 (15)",
-    orchestrator: "编排层 · 第二层 (6)",
-    execution: "执行层 · 第三层 (10~16)",
+  const SLOT_PRODUCT_COPY = {
+    architect: {
+      label: "统筹规划",
+      desc: "整体创意构架、方案整合与全局把控",
+    },
+    engineer: {
+      label: "代码与系统",
+      desc: "玩法规则、系统逻辑与工程代码实现",
+    },
+    creative: {
+      label: "创意与文案",
+      desc: "剧情叙事、台词风格与美术构思",
+    },
+    vision_qa: {
+      label: "视觉与审校",
+      desc: "视觉把控、质量审查与体验验收",
+    },
+    fast_utility: {
+      label: "轻量快算",
+      desc: "音效配置、快速分类与任务分派",
+    },
+  };
+
+  const PRESET_PRODUCT_COPY = {
+    magpie_free_economy: { name: "默认推荐", desc: "均衡高性价比，适合日常完整流程" },
+    magpie_free_plus_haiku: { name: "均衡进阶", desc: "强化复杂代码与质量验收表现" },
+    magpie_fast_demo: { name: "极速体验", desc: "追求最快响应速度" },
   };
 
   function modelPageHeader(extra = "") {
     return `<div class="stage-bar">
       <div class="stage-bar-left">
         <button type="button" class="quiet-btn" id="mp-back">← 返回工作台</button>
-        <h2>模型配置</h2>
-        <div class="layer-tabs" aria-label="模型配置层级">${Object.entries(MODEL_LAYERS).map(([key, label]) =>
-          `<button type="button" data-model-layer="${key}" class="${state.modelsLayer === key ? "active" : ""}"
-            aria-pressed="${state.modelsLayer === key}">${label}</button>`).join("")}</div>
+        <h2>模型设置</h2>
       </div>
       ${extra}
     </div>`;
@@ -1918,27 +2437,15 @@
   function bindModelPageNavigation(container) {
     const goBack = () => {
       state.pageMode = "workspace";
-      if (["#models", "#settings", "#models-orch", "#models-execution"].includes(location.hash)) {
+      if (["#models", "#settings", "#models-library", "#models-orch", "#models-execution"].includes(location.hash)) {
         history.replaceState(null, "", location.pathname + location.search);
       }
       renderAll();
+      emitL1State();
+      if (IN_STUDIO) notifyStudio("studio:close-models-done", {});
     };
     $("mp-back").onclick = goBack;
     if ($("mp-back-bottom")) $("mp-back-bottom").onclick = goBack;
-    container.querySelectorAll("[data-model-layer]").forEach((button) => {
-      button.onclick = () => {
-        if (state.modelsLayer === button.dataset.modelLayer) return;
-        state.modelsLayer = button.dataset.modelLayer;
-        void renderModelsPage(container);
-      };
-    });
-  }
-
-  function modelModeSwitch(mock) {
-    return `<div class="mode-switch">
-      <button type="button" id="set-mode-mock" class="${mock ? "active" : ""}" aria-pressed="${mock}">离线仿真 (Mock)</button>
-      <button type="button" id="set-mode-live" class="${!mock ? "active" : ""}" aria-pressed="${!mock}">实时模型 (热插拔)</button>
-    </div>`;
   }
 
   function defaultModelEnv(provider) {
@@ -1949,18 +2456,13 @@
     return "OPENAI_API_KEY";
   }
 
-  async function renderModelsPage(container) {
-    const renderId = ++state.modelsRenderId;
-    const active = () => state.pageMode === "models" && state.modelsRenderId === renderId;
-    if (state.modelsLayer === "execution") return renderExecutionModelsPage(container, active);
-    container.innerHTML = `<section class="models-page">${modelPageHeader()}<div class="panel-hint" role="status">正在读取模型配置与本机 CLI 环境…</div></section>`;
+  async function renderModelPoolPage(container, active) {
+    container.innerHTML = `<section class="models-page">${modelPageHeader()}<div class="panel-hint" role="status">正在读取模型池配置…</div></section>`;
     bindModelPageNavigation(container);
 
-    const isOrch = state.modelsLayer === "orchestrator";
-    const endpointBase = isOrch ? "/api/settings/orchestrator-workers" : "/api/settings/agents";
-    let cfg;
+    let data;
     try {
-      cfg = await api("GET", endpointBase);
+      data = await api("GET", "/api/settings/model-pool");
     } catch (err) {
       if (!active()) return;
       container.innerHTML = `<section class="models-page">${modelPageHeader()}<div class="kv-card" role="alert"><div class="k">读取失败</div><div class="v">${esc(err.message)}</div></div></section>`;
@@ -1969,812 +2471,479 @@
     }
     if (!active()) return;
 
-    let forceMock = Boolean(cfg.force_mock);
-    const localEnv = cfg.local_env || { clis: [], env_keys: {}, magpie: null };
+    const localEnv = data.local_env || { clis: [], env_keys: {}, magpie: null };
     const magpieInfo = localEnv.magpie || { installed: false, running: false, api_base: "http://127.0.0.1:3425/v1", models: [] };
-    const installedClis = (localEnv.clis || []).filter((c) => c.installed).map((c) => c.runtime);
-    const defaultCli = installedClis[0] || "gemini-cli";
+    const strategies = data.strategies || [];
+    const tagLabels = data.tag_labels || {};
+    let strategy = data.strategy || "free_diverse";
+    let singleModelId = data.single_model_id || "";
+    let overrides = { ...(data.overrides || {}) };
+    let routing = data.routing || [];
+    let diagnostics = data.diagnostics || {};
+    let routingExpanded = false;
+    let busy = false;
 
-    const quick = {
-      adapter: magpieInfo.running ? "api" : installedClis.length ? "cli" : "api",
-      provider: magpieInfo.running ? "magpie" : installedClis.length ? defaultCli : "google",
-      model: magpieInfo.running ? (magpieInfo.models.find((m) => m === "workbuddy/deepseek-v4.1-flash") || magpieInfo.models.find((m) => m.startsWith("workbuddy/")) || "") : "",
-      api_base: magpieInfo.running ? (magpieInfo.api_base || "http://127.0.0.1:3425/v1") : "",
-      api_key: "",
-      _testing: false,
-      _testRes: null,
+    const hydrateModels = (list) =>
+      (list || []).map((m) => ({
+        ...m,
+        adapter: m.adapter === "mock" ? "api" : m.adapter,
+        _expanded: false,
+        _newKey: "",
+        _testing: false,
+        _testRes: null,
+      }));
+    let models = hydrateModels(data.models);
+
+    const providersFor = (adapter) =>
+      adapter === "cli" ? ["gemini-cli", "claude-cli", "codex-cli"] : ["magpie", "google", "openai", "anthropic", "deepseek", "custom"];
+
+    const VENDOR_ZH = {
+      stepfun: "阶跃",
+      deepseek: "DeepSeek",
+      minimax: "MiniMax",
+      zhipu: "智谱",
+      qwen: "通义",
+      xiaomi: "小米",
+      moonshot: "月之暗面",
+      tencent: "混元",
+      bytedance: "豆包",
+      anthropic: "Anthropic",
+      openai: "OpenAI",
+      google: "Google",
+      xai: "xAI",
+      custom: "自定义",
     };
-
-    const MAGPIE_WORKBUDDY_PRESETS = {
-      // 第一层 · 讨论层（分组内全异构、按角色推荐倾向分配，采用 deepseek-v4.1-flash）
-      "card_pool:0": "workbuddy/minimax-m4",
-      "card_pool:1": "workbuddy/deepseek-v4.1-flash",
-      "card_pool:2": "workbuddy/hy4std",
-      feasibility_and_fusion_judge: "workbuddy/glm-5.4",
-      lead_designer: "workbuddy/glm-5.4",
-      "reviewer:commercial_player": "workbuddy/minimax-m4",
-      "reviewer:narrative": "workbuddy/kimi-k3.1-pro",
-      "reviewer:tech": "workbuddy/deepseek-v4.1-flash",
-      "reviewer:art": "workbuddy/hy4std",
-      conflict_triage: "workbuddy/hy4flash-free",
-      "specialist:system": "workbuddy/deepseek-v4.1-flash",
-      "specialist:narrative": "workbuddy/minimax-m4",
-      "specialist:art": "workbuddy/hy4std",
-      "specialist:audio": "workbuddy/glm-5.3-flash",
-      post_write_auditor: "workbuddy/kimi-k3.1-pro",
-      // 第二层 · 编排层（6 工种全异构，主程/系统开发/QA 跨三家厂商且支持视觉）
-      ROLE_TECH_LEAD: "workbuddy/glm-5.4",
-      ROLE_SYS_DEV: "workbuddy/deepseek-v4.1-flash",
-      ROLE_NARRATIVE: "workbuddy/kimi-k3.1-pro",
-      ROLE_ART_2D: "workbuddy/hy4std",
-      ROLE_AUDIO: "workbuddy/hy4flash-free",
-      ROLE_QA_INTEG: "workbuddy/minimax-m4",
-    };
-
-    const MAGPIE_WORKBUDDY_ROLE_RECS = {
-      "card_pool:0": ["workbuddy/minimax-m4", "workbuddy/kimi-k3.1-pro", "workbuddy/glm-5.4"],
-      "card_pool:1": ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/hy4flash"],
-      "card_pool:2": ["workbuddy/hy4std", "workbuddy/minimax-m4", "workbuddy/glm-5.3-flash"],
-      feasibility_and_fusion_judge: ["workbuddy/glm-5.4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4std"],
-      lead_designer: ["workbuddy/glm-5.4", "workbuddy/kimi-k3.1-pro", "workbuddy/hy4std"],
-      "reviewer:commercial_player": ["workbuddy/minimax-m4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4flash"],
-      "reviewer:narrative": ["workbuddy/kimi-k3.1-pro", "workbuddy/minimax-m4", "workbuddy/hy4std"],
-      "reviewer:tech": ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/glm-5.3-flash"],
-      "reviewer:art": ["workbuddy/hy4std", "workbuddy/glm-5.3-flash", "workbuddy/minimax-m4"],
-      conflict_triage: ["workbuddy/hy4flash-free", "workbuddy/glm-5.3-flash", "workbuddy/deepseek-v4.1-flash"],
-      "specialist:system": ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/hy4flash"],
-      "specialist:narrative": ["workbuddy/minimax-m4", "workbuddy/kimi-k3.1-pro", "workbuddy/hy4std"],
-      "specialist:art": ["workbuddy/hy4std", "workbuddy/glm-5.3-flash", "workbuddy/minimax-m4"],
-      "specialist:audio": ["workbuddy/glm-5.3-flash", "workbuddy/hy4flash-free", "workbuddy/hy4flash"],
-      post_write_auditor: ["workbuddy/kimi-k3.1-pro", "workbuddy/deepseek-v4.1-flash", "workbuddy/minimax-m4"],
-      ROLE_TECH_LEAD: ["workbuddy/glm-5.4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4std"],
-      ROLE_SYS_DEV: ["workbuddy/deepseek-v4.1-flash", "workbuddy/glm-5.4", "workbuddy/glm-5.3-flash"],
-      ROLE_NARRATIVE: ["workbuddy/kimi-k3.1-pro", "workbuddy/minimax-m4", "workbuddy/hy4std"],
-      ROLE_ART_2D: ["workbuddy/hy4std", "workbuddy/glm-5.3-flash", "workbuddy/minimax-m4"],
-      ROLE_AUDIO: ["workbuddy/hy4flash-free", "workbuddy/glm-5.3-flash", "workbuddy/hy4flash"],
-      ROLE_QA_INTEG: ["workbuddy/minimax-m4", "workbuddy/deepseek-v4.1-flash", "workbuddy/hy4std"],
-    };
-
-    const agents = (cfg.agents || []).map((a) => ({
-      ...a,
-      _expanded: false,
-      _newKey: "",
-      _testing: false,
-      _testRes: null,
-    }));
-
-    function providersFor(adapter) {
-      if (adapter === "cli") return ["gemini-cli", "claude-cli", "codex-cli"];
-      if (adapter === "mock") return ["mock"];
-      return ["magpie", "google", "openai", "anthropic", "deepseek", "custom"];
-    }
-
-    function applyRecommendedPreset(agent, token) {
-      if (token.endsWith("-cli")) {
-        agent.adapter = "cli";
-        agent.runtime = token;
-        agent.provider = token;
-        agent.model = "";
-        agent.api_key_env = defaultModelEnv(token);
-      } else if (token.startsWith("workbuddy/") || token.startsWith("auto/") || token.startsWith("doubao-work/")) {
-        agent.adapter = "api";
-        agent.provider = "magpie";
-        agent.model = token;
-        agent.api_base = agent.api_base || magpieInfo.api_base || "http://127.0.0.1:3425/v1";
-        agent.api_key_env = "MAGPIE_API_KEY";
-        agent.has_api_key = true;
-      } else {
-        agent.adapter = "api";
-        if (token.startsWith("gemini")) agent.provider = "google";
-        else if (token.startsWith("claude")) agent.provider = "anthropic";
-        else if (token.startsWith("deepseek")) agent.provider = "deepseek";
-        else agent.provider = "openai";
-        agent.model = token;
-        agent.api_key_env = defaultModelEnv(agent.provider);
-      }
-      agent._testRes = null;
-    }
 
     function paint() {
       if (!active()) return;
-      const magpiePillHtml = `<span class="env-pill${magpieInfo.running ? " ready" : ""}" title="${esc(
-        magpieInfo.running
-          ? `Magpie 反代网关在线：${magpieInfo.api_base}（可用模型 ${magpieInfo.models.length} 个）`
-          : magpieInfo.installed
-            ? `已安装 Magpie (${magpieInfo.path})，但网关未运行`
-            : "未检测到本机 Magpie"
-      )}"><span class="status-dot ${magpieInfo.running ? "ok" : "warn"}"></span>magpie${magpieInfo.running ? ` (${magpieInfo.models.length})` : ""}</span>`;
-      const envPillsHtml =
-        magpiePillHtml +
-        (localEnv.clis || [])
-          .map(
-            (c) =>
-              `<span class="env-pill${c.installed ? " ready" : ""}" title="${esc(c.path || "未安装")}">
-                 <span class="status-dot ${c.installed ? "ok" : "warn"}"></span>${esc(c.runtime)}
-               </span>`
-          )
-          .join("");
-
-      const qProvOpts = providersFor(quick.adapter);
-      if (!qProvOpts.includes(quick.provider)) quick.provider = qProvOpts[0];
-
-      const groupNames = Array.from(new Set(agents.map((a) => a.group)));
-      const groupsHtml = groupNames
-        .map((g) => {
-          const cardsHtml = agents
-            .map((a, idx) => ({ a, idx }))
-            .filter(({ a }) => a.group === g)
-            .map(({ a, idx }) => {
-              const providerOpts = providersFor(a.adapter);
-              const curProv = providerOpts.includes(a.adapter === "cli" ? a.runtime : a.provider)
-                ? a.adapter === "cli"
-                  ? a.runtime
-                  : a.provider
-                : providerOpts[0];
-
-              const cliReady = a.adapter === "cli" && installedClis.includes(curProv);
-              const dotCls = forceMock || a.adapter === "mock" ? "warn" : a.adapter === "cli" ? (cliReady ? "ok" : "danger") : a.has_api_key || a._newKey ? "ok" : "danger";
-              const tr = a._testRes;
-              const testMsgHtml = tr
-                ? `<div class="agent-test-msg ${tr.ok ? "ok" : "err"}">${
-                    tr.ok
-                      ? `✓ 连通成功（${esc(tr.provider)} / ${esc(tr.model)} · ${tr.latency_sec}s）`
-                      : `✕ ${esc(tr.error_message || "连接失败")}`
-                  }</div>`
-                : "";
-
-              const recList =
-                curProv === "magpie" && MAGPIE_WORKBUDDY_ROLE_RECS[a.key]
-                  ? MAGPIE_WORKBUDDY_ROLE_RECS[a.key]
-                  : a.recommended_models || [];
-              const recPills = recList
-                .map(
-                  (m) =>
-                    `<button type="button" class="rec-pill" data-ag-preset="${idx}" data-preset-val="${esc(m)}" ${forceMock ? "disabled" : ""} title="点击仅为当前角色独立切换该推荐模型">${esc(m)}</button>`
-                )
-                .join("");
-
-              return `
-                <article class="game-card model-role-card" data-ag-idx="${idx}">
-                  <div class="model-role-main">
-                    <div class="agent-row-name">
-                      <span class="status-dot ${dotCls}"></span>
-                      <span>${esc(a.label)}</span>
-                    </div>
-                    <select class="select-box" data-ag-field="adapter" data-ag-idx="${idx}">
-                      <option value="cli" ${a.adapter === "cli" ? "selected" : ""}>CLI</option>
-                      <option value="api" ${a.adapter === "api" ? "selected" : ""}>API</option>
-                      <option value="mock" ${a.adapter === "mock" ? "selected" : ""}>Mock</option>
-                    </select>
-                    <select class="select-box" data-ag-field="provider" data-ag-idx="${idx}" ${a.adapter === "mock" ? "disabled" : ""}>
-                      ${providerOpts.map((p) => `<option value="${p}" ${curProv === p ? "selected" : ""}>${p}</option>`).join("")}
-                    </select>
-                    <input class="input" list="model-presets" data-ag-field="model" data-ag-idx="${idx}" value="${esc(a.model)}" placeholder="${a.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "指定模型名"}" ${a.adapter === "mock" ? "disabled" : ""} />
-                    <button type="button" class="agent-test-btn" data-ag-test="${idx}" ${forceMock || a._testing ? "disabled" : ""}>${a._testing ? "…" : "测通"}</button>
-                    <button type="button" class="agent-row-expand" data-ag-expand="${idx}" title="配置接口地址与密钥">${a._expanded ? "▾" : "⋯"}</button>
-                  </div>
-
-                  <div class="model-rec-row">
-                    <span class="model-rec-trait">倾向建议：${esc(a.recommended_trait || "按需选用合适模型")}</span>
-                    <div class="model-rec-pills">${recPills}</div>
-                  </div>
-
-                  ${testMsgHtml}
-                  ${
-                    a._expanded
-                      ? `
-                        <div class="agent-extra">
-                          <input class="input" data-ag-field="api_base" data-ag-idx="${idx}" value="${esc(a.api_base || "")}" placeholder="${a.adapter === "cli" ? "CLI 模式无需接口地址" : curProv === "magpie" ? "默认 http://127.0.0.1:3425/v1（留空即走本机 Magpie）" : "接口地址（google/anthropic 留空走原生）"}" ${a.adapter === "cli" ? "disabled" : ""} />
-                          <input class="input" data-ag-field="api_key_env" data-ag-idx="${idx}" value="${esc(a.api_key_env || defaultModelEnv(curProv))}" placeholder="密钥环境变量名" />
-                          <input class="input" type="password" data-ag-field="_newKey" data-ag-idx="${idx}" value="${esc(a._newKey || "")}" placeholder="${curProv === "magpie" ? "本机 Magpie 可留空（或填 Gateway Key）" : a.has_api_key ? "已配密钥（留空保持不变）" : "临时填入密钥（可选）"}" />
-                        </div>
-                      `
-                      : ""
-                  }
-                </article>
-              `;
-            })
-            .join("");
-          return `<div class="model-group-block"><div class="agent-group-title">${g}</div>${cardsHtml}</div>`;
-        })
-        .join("");
-
-      const qRes = quick._testRes;
-      const qResHtml = qRes
-        ? `<div class="agent-test-msg ${qRes.ok ? "ok" : "err"}">${
-            qRes.ok
-              ? `✓ 连接测试通过（${esc(qRes.provider)} / ${esc(qRes.model)} · ${qRes.latency_sec}s）`
-              : `✕ ${esc(qRes.error_message || "连接失败")}`
-          }</div>`
-        : "";
-
+      const enabledChat = models.filter((m) => m.enabled && (m.modality || "chat") === "chat");
+      const enabledVendors = new Set(enabledChat.map((m) => m.vendor || "custom"));
       const presetModels = Array.from(
         new Set([
-          "workbuddy/glm-5.4",
-          "workbuddy/deepseek-v4.1-flash",
-          "workbuddy/kimi-k3.1-pro",
-          "workbuddy/minimax-m4",
-          "workbuddy/hy4std",
-          "workbuddy/glm-5.3-flash",
-          "workbuddy/hy4flash",
-          "workbuddy/hy4flash-free",
-          ...(magpieInfo.models || []).filter((m) => m.startsWith("workbuddy/")),
-          ...(magpieInfo.models || []).filter((m) => !m.startsWith("workbuddy/")),
-          "gemini-2.5-flash",
-          "gemini-2.5-pro",
-          "gpt-4.1",
-          "gpt-4o",
-          "gpt-4o-mini",
-          "o3-mini",
-          "claude-sonnet-4-20250514",
-          "deepseek-chat",
-          "deepseek-reasoner",
-          "qwen-max",
+          ...(magpieInfo.models || []).filter((m) => m.startsWith("auto/")),
+          ...(magpieInfo.models || []).filter((m) => !m.startsWith("auto/")),
         ])
       );
 
+      const gatewayPillHtml = `<span class="env-pill${magpieInfo.running ? " ready" : ""}"><span class="status-dot ${magpieInfo.running ? "ok" : "warn"}"></span>${magpieInfo.running ? `本地网关已连接（${(magpieInfo.models || []).length} 可用）` : "未检测到本地网关"}</span>`;
+
+      const strategyBtns = strategies
+        .map(
+          (st) =>
+            `<button type="button" class="quiet-btn ${strategy === st.id ? "gold-outline" : ""}" data-pool-strategy="${esc(st.id)}" title="${esc(st.desc)}">${esc(st.name)}</button>`
+        )
+        .join("");
+
+      const singlePickerHtml =
+        strategy === "single_model"
+          ? `<div class="pool-single-row">
+              <span class="panel-hint">主力托管模型</span>
+              <select class="select-box" id="pool-single-select" style="max-width:360px;">
+                ${(enabledChat.length ? enabledChat : models)
+                  .map(
+                    (m) =>
+                      `<option value="${esc(m.id)}" ${singleModelId === m.id ? "selected" : ""}>${esc(m.label || m.model)}（${esc(m.model)}）</option>`
+                  )
+                  .join("")}
+              </select>
+            </div>`
+          : "";
+
+      const diagWarnings = (diagnostics.warnings || [])
+        .map((w) => `<div class="pool-warn-line">⚠ ${esc(w)}</div>`)
+        .join("");
+
+      const poolRowsHtml = models
+        .map((m, idx) => {
+          const pOpts = providersFor(m.adapter);
+          const curProv = pOpts.includes(m.adapter === "cli" ? m.runtime : m.provider)
+            ? m.adapter === "cli"
+              ? m.runtime
+              : m.provider
+            : pOpts[0];
+          const tr = m._testRes;
+          const testMsgHtml = tr
+            ? `<div class="agent-test-msg ${tr.ok ? "ok" : "err"}">${tr.ok ? `✓ 连接正常（${tr.latency_sec}s）` : `✕ ${esc(tr.error_message || "连接失败")}`}</div>`
+            : "";
+          const tagsHtml = (m.tags || [])
+            .slice(0, 4)
+            .map((t) => `<span class="pool-tag${t === "fast" ? " is-fast" : ""}">${esc(tagLabels[t] || t)}</span>`)
+            .join("");
+          return `
+            <article class="game-card model-role-card pool-model-row${m.enabled ? "" : " is-disabled"}" data-pool-idx="${idx}">
+              <div class="pool-row-main">
+                <label class="pool-toggle" title="${m.enabled ? "已启用" : "已停用"}">
+                  <input type="checkbox" data-pool-toggle="${idx}" ${m.enabled ? "checked" : ""} />
+                </label>
+                <div class="pool-model-info">
+                  <div class="pool-model-title">
+                    <span class="status-dot ${m.enabled ? (m.has_api_key || m._newKey || m.provider === "magpie" ? "ok" : "warn") : "muted"}"></span>
+                    <strong>${esc(m.label || m.model)}</strong>
+                    <span class="pool-vendor-chip">${esc(VENDOR_ZH[m.vendor] || m.vendor || "自定义")}</span>
+                    ${m.free_priority ? `<span class="pool-tag is-free">免费优先</span>` : ""}
+                  </div>
+                  <div class="pool-model-sub">
+                    <code>${esc(m.model)}</code>
+                    <span class="pool-tags-inline">${tagsHtml}</span>
+                  </div>
+                </div>
+                <div class="pool-row-actions">
+                  <button type="button" class="agent-test-btn" data-pool-test="${idx}" ${m._testing ? "disabled" : ""}>${m._testing ? "…" : "测通"}</button>
+                  <button type="button" class="agent-row-expand" data-pool-expand="${idx}" title="编辑接口与删除">${m._expanded ? "▾" : "⋯"}</button>
+                </div>
+              </div>
+              ${testMsgHtml}
+              ${
+                m._expanded
+                  ? `<div class="pool-row-edit">
+                      <div class="pool-edit-grid">
+                        <select class="select-box" data-pool-field="adapter" data-pool-idx="${idx}">
+                          <option value="api" ${m.adapter === "api" ? "selected" : ""}>API</option>
+                          <option value="cli" ${m.adapter === "cli" ? "selected" : ""}>本地 CLI</option>
+                        </select>
+                        <select class="select-box" data-pool-field="provider" data-pool-idx="${idx}">
+                          ${pOpts.map((p) => `<option value="${p}" ${curProv === p ? "selected" : ""}>${p === "magpie" ? "本地网关" : p}</option>`).join("")}
+                        </select>
+                        <input class="input" list="pool-model-presets" data-pool-field="model" data-pool-idx="${idx}" value="${esc(m.model)}" placeholder="模型标识，如 auto/step-5" />
+                        <input class="input" data-pool-field="label" data-pool-idx="${idx}" value="${esc(m.label || "")}" placeholder="显示名称" />
+                      </div>
+                      <div class="agent-extra">
+                        <input class="input" data-pool-field="api_base" data-pool-idx="${idx}" value="${esc(m.api_base || "")}" placeholder="接口地址（默认 http://127.0.0.1:3425/v1）" ${m.adapter === "cli" ? "disabled" : ""} />
+                        <input class="input" data-pool-field="api_key_env" data-pool-idx="${idx}" value="${esc(m.api_key_env || defaultModelEnv(curProv))}" placeholder="环境变量名（可选）" />
+                        <input class="input" type="password" data-pool-field="_newKey" data-pool-idx="${idx}" value="${esc(m._newKey || "")}" placeholder="${curProv === "magpie" ? "本地网关无需填写密钥" : "输入 API Key"}" />
+                      </div>
+                      <div style="display:flex; justify-content:flex-end; margin-top:8px;">
+                        <button type="button" class="quiet-btn" data-pool-remove="${idx}" style="color:var(--danger); border-color:rgba(196,90,69,0.35);">移出模型池</button>
+                      </div>
+                    </div>`
+                  : ""
+              }
+            </article>`;
+        })
+        .join("");
+
+      // 按分组展示真实命中的路由表（所见即所得，并支持单项覆盖）
+      const routingByGroup = {};
+      for (const r of routing) {
+        (routingByGroup[r.group] = routingByGroup[r.group] || []).push(r);
+      }
+      const routingGroupsHtml = Object.entries(routingByGroup)
+        .map(
+          ([grp, rows]) => `
+            <div class="routing-group">
+              <div class="agent-group-title">${esc(grp)}</div>
+              <div class="routing-rows">
+                ${rows
+                  .map((r) => {
+                    const ovVal = overrides[r.key] || "";
+                    return `
+                      <div class="routing-row">
+                        <span class="routing-role">${esc(r.label)}</span>
+                        <span class="routing-hit">
+                          <span class="pool-vendor-chip">${esc(VENDOR_ZH[r.vendor] || r.vendor)}</span>
+                          <code>${esc(r.model)}</code>
+                        </span>
+                        <select class="select-box routing-override" data-routing-override="${esc(r.key)}">
+                          <option value="" ${!ovVal ? "selected" : ""}>自动分配（${esc(r.model_label)}）</option>
+                          ${enabledChat
+                            .map(
+                              (m) =>
+                                `<option value="${esc(m.id)}" ${ovVal === m.id ? "selected" : ""}>指定：${esc(m.label || m.model)}</option>`
+                            )
+                            .join("")}
+                        </select>
+                      </div>`;
+                  })
+                  .join("")}
+              </div>
+            </div>`
+        )
+        .join("");
+
       container.innerHTML = `
-        <datalist id="model-presets">
+        <datalist id="pool-model-presets">
           ${presetModels.map((m) => `<option value="${esc(m)}"></option>`).join("")}
         </datalist>
-
         <section class="models-page">
-          ${modelPageHeader(`<div class="local-env-strip"><span class="panel-hint">本机 CLI：</span>${envPillsHtml}</div>`)}
-
+          ${modelPageHeader(`<div class="local-env-strip">${gatewayPillHtml}</div>`)}
           <div class="game-card gold-card models-control-card">
             <div class="models-control-head">
-              ${modelModeSwitch(forceMock)}
-              <div style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
-                <span class="panel-hint">${
-                  isOrch
-                    ? "保存至 .orchestrator/_runtime_settings.json，编排器实时热读"
-                    : "保存至 .deliberation/_runtime_settings.json，讨论层零重启生效"
-                }</span>
-                <button type="button" class="primary-btn" id="set-save-top">保存生效</button>
+              <div>
+                <div class="agent-group-title" style="margin:0;">策划工作台 · 模型池与智能调度</div>
+                <div class="panel-hint">已启用 <b>${enabledChat.length}</b> 个模型（覆盖 <b>${enabledVendors.size}</b> 家厂商）· 系统按专长与跨厂商异构自动分配至发牌、评审与体检环节。</div>
+              </div>
+              <button type="button" class="primary-btn" id="pool-apply-all" ${busy ? "disabled" : ""}>${busy ? "保存中…" : "保存并生效"}</button>
+            </div>
+            <div class="pool-toolbar">
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">${strategyBtns}</div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="button" class="quiet-btn" id="pool-sync-gw" ${busy ? "disabled" : ""}>↻ 从网关发现</button>
+                <button type="button" class="quiet-btn" id="pool-add-model">+ 添加模型</button>
+                <button type="button" class="ghost-btn" id="pool-reset-default" ${busy ? "disabled" : ""}>恢复默认</button>
               </div>
             </div>
-
-            ${
-              !forceMock
-                ? `
-                  <div class="settings-quick">
-                    <div class="settings-quick-row">
-                      <select id="q-adapter" class="select-box">
-                        <option value="cli" ${quick.adapter === "cli" ? "selected" : ""}>CLI</option>
-                        <option value="api" ${quick.adapter === "api" ? "selected" : ""}>API</option>
-                        <option value="mock" ${quick.adapter === "mock" ? "selected" : ""}>Mock</option>
-                      </select>
-                      <select id="q-provider" class="select-box" ${quick.adapter === "mock" ? "disabled" : ""}>
-                        ${qProvOpts.map((p) => `<option value="${p}" ${quick.provider === p ? "selected" : ""}>${p}</option>`).join("")}
-                      </select>
-                      <input id="q-model" class="input" list="model-presets" value="${esc(quick.model)}" placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${quick.adapter === "mock" ? "disabled" : ""} />
-                      <button type="button" id="q-test" class="quiet-btn" ${quick._testing ? "disabled" : ""}>${quick._testing ? "测试中…" : "测试连接"}</button>
-                      <button type="button" id="q-apply" class="quiet-btn gold-outline">套用本层全部</button>
-                      <button type="button" id="q-apply-magpie-wb" class="quiet-btn" title="按系统原跨厂商异构与轻重分级标准，一键将本层角色配置为本机 Magpie WorkBuddy 模型">Magpie WorkBuddy 标准</button>
-                    </div>
-                    ${
-                      quick.adapter !== "mock"
-                        ? `
-                          <div class="settings-quick-sub">
-                            <input id="q-base" class="input" value="${esc(quick.api_base)}" placeholder="${quick.adapter === "cli" ? "本机 CLI 走本地登录态（无需接口地址）" : quick.provider === "magpie" ? "默认 http://127.0.0.1:3425/v1（留空即走本机 Magpie）" : "接口地址（google/anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""} />
-                            <input id="q-key" type="password" class="input" value="${esc(quick.api_key)}" placeholder="${quick.adapter === "cli" ? "已登录 CLI 可留空；或填 API Key 覆盖" : quick.provider === "magpie" ? "本机 Magpie 可留空（或填 Gateway Key）" : "统一 API Key（可选）"}" />
-                          </div>
-                        `
-                        : ""
-                    }
-                    ${qResHtml}
-                  </div>
-                `
-                : ""
-            }
+            ${singlePickerHtml}
+            ${diagWarnings}
           </div>
 
-          ${groupsHtml}
+          <div class="section-label-row" style="margin-bottom:-6px;">
+            <h3>我的模型池（${models.length}）</h3>
+            <span class="panel-hint">勾选启用的模型将参与自动调度</span>
+          </div>
+          <div class="model-group-block">${poolRowsHtml}</div>
+
+          <div class="game-card routing-preview-card">
+            <div class="models-control-head">
+              <div>
+                <div class="agent-group-title" style="margin:0;">当前各环节实际分配（所见即所得）</div>
+                <div class="panel-hint">发牌池 ${diagnostics.card_pool_vendors || 1} 厂商并行 · 圆桌评审 ${diagnostics.reviewer_vendors || 1} 厂商异构 · ${diagnostics.auditor_heterogeneous ? "体检员已与主策划异构" : "体检员与主策划同厂商"}</div>
+              </div>
+              <button type="button" class="quiet-btn" id="pool-toggle-routing">${routingExpanded ? "收起分配明细 ▴" : "展开查看 / 微调 ▾"}</button>
+            </div>
+            ${routingExpanded ? `<div class="routing-preview-body">${routingGroupsHtml}</div>` : ""}
+          </div>
 
           <div class="models-sticky-bar">
-            <span class="panel-hint">点各角色下方金色推荐标签可一键填入倾向模型 · 本机独立持久化不进 Git</span>
+            <span class="panel-hint">模型池配置仅保存在本机，保存后立即热生效到当前策划工作台</span>
             <div style="display:flex; gap:10px;">
               <button type="button" class="ghost-btn" id="mp-back-bottom">返回</button>
-              <button type="button" class="primary-btn" id="set-save">保存${isOrch ? "编排层" : "讨论层"}配置并生效</button>
+              <button type="button" class="primary-btn" id="pool-apply-bottom" ${busy ? "disabled" : ""}>${busy ? "保存中…" : "保存并生效"}</button>
             </div>
           </div>
-        </section>
-      `;
+        </section>`;
 
       bindModelPageNavigation(container);
 
-      $("set-mode-mock").onclick = () => {
-        forceMock = true;
-        paint();
-      };
-      $("set-mode-live").onclick = () => {
-        forceMock = false;
-        paint();
-      };
-
-      const qAdpEl = $("q-adapter");
-      if (qAdpEl) {
-        qAdpEl.onchange = () => {
-          quick.adapter = qAdpEl.value;
-          quick.provider = providersFor(quick.adapter)[0];
-          quick._testRes = null;
-          paint();
-        };
-        $("q-provider").onchange = (e) => {
-          quick.provider = e.target.value;
-          if (quick.provider === "magpie" && !quick.api_base.trim()) {
-            quick.api_base = magpieInfo.api_base || "http://127.0.0.1:3425/v1";
+      container.querySelectorAll("[data-pool-strategy]").forEach((btn) => {
+        btn.onclick = () => {
+          strategy = btn.dataset.poolStrategy;
+          if (strategy === "single_model" && !singleModelId && enabledChat[0]) {
+            singleModelId = enabledChat[0].id;
           }
-          quick._testRes = null;
           paint();
         };
-        $("q-model").oninput = (e) => { quick.model = e.target.value; };
-        const qBase = $("q-base");
-        if (qBase) qBase.oninput = (e) => { quick.api_base = e.target.value; };
-        const qKey = $("q-key");
-        if (qKey) qKey.oninput = (e) => { quick.api_key = e.target.value; };
+      });
 
-        $("q-test").onclick = async () => {
-          quick._testing = true;
-          quick._testRes = null;
-          paint();
-          try {
-            quick._testRes = await api("POST", `${endpointBase}/test`, {
-              adapter: quick.adapter,
-              provider: quick.provider,
-              runtime: quick.provider,
-              model: quick.model.trim() || "default",
-              api_base: quick.api_base.trim(),
-              api_key_env: defaultModelEnv(quick.provider),
-              ...(quick.api_key.trim() ? { api_key: quick.api_key.trim() } : {}),
-            });
-          } catch (err) {
-            quick._testRes = { ok: false, error_message: err.message };
-          } finally {
-            quick._testing = false;
-            paint();
-          }
+      const singleSel = $("pool-single-select");
+      if (singleSel) {
+        singleSel.onchange = () => {
+          singleModelId = singleSel.value;
         };
-
-        $("q-apply").onclick = () => {
-          agents.forEach((a) => {
-            a.adapter = quick.adapter;
-            a.provider = quick.provider;
-            if (quick.adapter === "cli") a.runtime = quick.provider;
-            a.model = quick.model.trim() || (quick.adapter === "cli" ? "" : a.model);
-            a.api_key_env = defaultModelEnv(quick.provider);
-            if (quick.api_base.trim()) a.api_base = quick.api_base.trim();
-            if (quick.api_key.trim()) {
-              a._newKey = quick.api_key.trim();
-              a.has_api_key = true;
-            }
-            a._testRes = null;
-          });
-          toast("已套用到本层全部角色，点右下角保存即生效", "ok");
-          paint();
-        };
-
-        const qMagpieBtn = $("q-apply-magpie-wb");
-        if (qMagpieBtn) {
-          qMagpieBtn.onclick = () => {
-            const baseUrl = (quick.api_base || "").trim() || magpieInfo.api_base || "http://127.0.0.1:3425/v1";
-            agents.forEach((a) => {
-              a.adapter = "api";
-              a.provider = "magpie";
-              a.model = MAGPIE_WORKBUDDY_PRESETS[a.key] || "workbuddy/deepseek-v4.1-flash";
-              a.api_base = baseUrl;
-              a.api_key_env = "MAGPIE_API_KEY";
-              a.has_api_key = true;
-              if (quick.api_key.trim()) a._newKey = quick.api_key.trim();
-              a._testRes = null;
-            });
-            toast("已按原系统异构标准套用 Magpie WorkBuddy 方案，点「保存生效」即可热启用", "ok");
-            paint();
-          };
-        }
       }
 
-      container.querySelectorAll("[data-ag-field]").forEach((el) => {
-        const idx = Number(el.dataset.agIdx);
-        const field = el.dataset.agField;
+      $("pool-toggle-routing").onclick = () => {
+        routingExpanded = !routingExpanded;
+        paint();
+      };
+
+      $("pool-add-model").onclick = () => {
+        const useMagpie = Boolean(magpieInfo.running);
+        models.unshift({
+          id: `custom::${Date.now()}`,
+          label: "新建模型",
+          adapter: "api",
+          provider: useMagpie ? "magpie" : "openai",
+          runtime: "codex-cli",
+          model: "",
+          api_base: useMagpie ? magpieInfo.api_base || "http://127.0.0.1:3425/v1" : "",
+          api_key_env: useMagpie ? "MAGPIE_API_KEY" : "OPENAI_API_KEY",
+          has_api_key: useMagpie,
+          vendor: "custom",
+          modality: "chat",
+          tags: ["fast", "creative"],
+          free_priority: false,
+          enabled: true,
+          _expanded: true,
+          _newKey: "",
+          _testing: false,
+          _testRes: null,
+        });
+        paint();
+      };
+
+      $("pool-sync-gw").onclick = async () => {
+        busy = true;
+        paint();
+        try {
+          const res = await api("POST", "/api/settings/model-pool/sync-gateway", {});
+          models = hydrateModels(res.models);
+          routing = res.routing || routing;
+          diagnostics = res.diagnostics || diagnostics;
+          toast(res.synced_added ? `已从本地网关导入 ${res.synced_added} 个新模型` : "模型池已是最新，没有发现新增免费路由", "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          busy = false;
+          if (active()) paint();
+        }
+      };
+
+      $("pool-reset-default").onclick = async () => {
+        busy = true;
+        paint();
+        try {
+          const res = await api("POST", "/api/settings/model-pool/apply", { reset_default: true, force_mock: false });
+          strategy = res.strategy;
+          singleModelId = res.single_model_id;
+          overrides = { ...(res.overrides || {}) };
+          models = hydrateModels(res.models);
+          routing = res.routing || [];
+          diagnostics = res.diagnostics || {};
+          state.meta = await api("GET", "/api/meta");
+          toast("已恢复默认多厂商模型池并生效", "ok");
+        } catch (err) {
+          toast(err.message, "err");
+        } finally {
+          busy = false;
+          if (active()) paint();
+        }
+      };
+
+      container.querySelectorAll("[data-pool-toggle]").forEach((cb) => {
+        cb.onchange = () => {
+          const idx = Number(cb.dataset.poolToggle);
+          models[idx].enabled = cb.checked;
+          paint();
+        };
+      });
+
+      container.querySelectorAll("[data-pool-expand]").forEach((btn) => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.poolExpand);
+          models[idx]._expanded = !models[idx]._expanded;
+          paint();
+        };
+      });
+
+      container.querySelectorAll("[data-pool-remove]").forEach((btn) => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.poolRemove);
+          if (models.length <= 1) {
+            toast("模型池至少保留 1 个模型", "err");
+            return;
+          }
+          models.splice(idx, 1);
+          paint();
+        };
+      });
+
+      container.querySelectorAll("[data-pool-field]").forEach((el) => {
+        const idx = Number(el.dataset.poolIdx);
+        const field = el.dataset.poolField;
         const onChange = () => {
-          const val = el.value;
           if (field === "adapter") {
-            agents[idx].adapter = val;
-            const nextProv = providersFor(val)[0];
-            agents[idx].provider = nextProv;
-            if (val === "cli") agents[idx].runtime = nextProv;
-            agents[idx].api_key_env = defaultModelEnv(nextProv);
-            agents[idx]._testRes = null;
+            models[idx].adapter = el.value;
+            const nextP = providersFor(el.value)[0];
+            models[idx].provider = nextP;
+            if (el.value === "cli") models[idx].runtime = nextP;
+            models[idx].api_key_env = defaultModelEnv(nextP);
             paint();
           } else if (field === "provider") {
-            if (agents[idx].adapter === "cli") agents[idx].runtime = val;
-            agents[idx].provider = val;
-            agents[idx].api_key_env = defaultModelEnv(val);
-            if (val === "magpie" && !agents[idx].api_base) {
-              agents[idx].api_base = magpieInfo.api_base || "http://127.0.0.1:3425/v1";
-              agents[idx].has_api_key = true;
+            models[idx].provider = el.value;
+            if (models[idx].adapter === "cli") models[idx].runtime = el.value;
+            models[idx].api_key_env = defaultModelEnv(el.value);
+            if (el.value === "magpie" && !models[idx].api_base) {
+              models[idx].api_base = magpieInfo.api_base || "http://127.0.0.1:3425/v1";
+              models[idx].has_api_key = true;
             }
-            agents[idx]._testRes = null;
             paint();
           } else {
-            agents[idx][field] = val;
+            models[idx][field] = el.value;
+            if (field === "model" && (!models[idx].label || models[idx].label === "新建模型")) {
+              models[idx].label = el.value.split("/").pop() || el.value;
+            }
           }
         };
         el.addEventListener(el.tagName === "SELECT" ? "change" : "input", onChange);
       });
 
-      container.querySelectorAll("[data-ag-preset]").forEach((btn) => {
-        btn.onclick = () => {
-          playTone("pick");
-          const idx = Number(btn.dataset.agPreset);
-          applyRecommendedPreset(agents[idx], btn.dataset.presetVal);
-          paint();
-        };
-      });
-
-      container.querySelectorAll("[data-ag-test]").forEach((btn) => {
+      container.querySelectorAll("[data-pool-test]").forEach((btn) => {
         btn.onclick = async () => {
-          const idx = Number(btn.dataset.agTest);
-          const a = agents[idx];
-          a._testing = true;
-          a._testRes = null;
+          const idx = Number(btn.dataset.poolTest);
+          const m = models[idx];
+          m._testing = true;
+          m._testRes = null;
           paint();
           try {
-            a._testRes = await api("POST", `${endpointBase}/test`, {
-              key: a.key,
-              adapter: a.adapter,
-              provider: a.provider,
-              runtime: a.runtime,
-              model: a.model.trim() || "default",
-              api_base: a.api_base || "",
-              api_key_env: a.api_key_env || defaultModelEnv(a.adapter === "cli" ? a.runtime : a.provider),
-              ...(a._newKey ? { api_key: a._newKey } : {}),
+            m._testRes = await api("POST", "/api/settings/agents/test", {
+              adapter: m.adapter,
+              provider: m.provider,
+              runtime: m.runtime,
+              model: m.model.trim() || "default",
+              api_base: m.api_base || "",
+              api_key_env: m.api_key_env || defaultModelEnv(m.provider),
+              ...(m._newKey ? { api_key: m._newKey } : {}),
             });
           } catch (err) {
-            a._testRes = { ok: false, error_message: err.message };
+            m._testRes = { ok: false, error_message: err.message };
           } finally {
-            a._testing = false;
+            m._testing = false;
             paint();
           }
         };
       });
 
-      container.querySelectorAll("[data-ag-expand]").forEach((btn) => {
-        btn.onclick = () => {
-          const idx = Number(btn.dataset.agExpand);
-          agents[idx]._expanded = !agents[idx]._expanded;
-          paint();
+      container.querySelectorAll("[data-routing-override]").forEach((sel) => {
+        sel.onchange = () => {
+          const rk = sel.dataset.routingOverride;
+          if (sel.value) overrides[rk] = sel.value;
+          else delete overrides[rk];
         };
       });
 
-      const doSave = async () => {
-        const btns = [$("set-save"), $("set-save-top")].filter(Boolean);
-        btns.forEach((b) => { b.disabled = true; });
-        if ($("set-save")) $("set-save").textContent = "正在热更新…";
-        if ($("set-save-top")) $("set-save-top").textContent = "保存中…";
+      const doApply = async () => {
+        const cleanModels = models.filter((m) => (m.model || "").trim() || m.adapter === "cli");
+        if (!cleanModels.some((m) => m.enabled)) {
+          toast("请至少启用 1 个模型", "err");
+          return;
+        }
+        busy = true;
+        paint();
         try {
-          const payload = {
-            force_mock: forceMock,
-            agents: agents.map((a) => ({
-              key: a.key,
-              adapter: a.adapter,
-              provider: a.provider,
-              runtime: a.runtime,
-              model: a.model.trim() || "default",
-              api_base: a.api_base,
-              api_key_env: a.api_key_env,
-              ...(a._newKey ? { api_key: a._newKey } : {}),
+          const res = await api("POST", "/api/settings/model-pool/apply", {
+            strategy,
+            single_model_id: singleModelId,
+            overrides,
+            force_mock: false,
+            models: cleanModels.map((m) => ({
+              id: m.id.startsWith("custom::") ? `${m.provider}::${m.model.trim()}` : m.id,
+              label: (m.label || "").trim() || m.model.trim().split("/").pop() || "模型",
+              adapter: m.adapter,
+              provider: m.provider,
+              runtime: m.runtime,
+              model: m.model.trim(),
+              api_base: m.api_base || "",
+              api_key_env: m.api_key_env || defaultModelEnv(m.provider),
+              enabled: Boolean(m.enabled),
+              ...(m._newKey ? { api_key: m._newKey } : {}),
             })),
-          };
-          await api("POST", endpointBase, payload);
-          if (!isOrch) state.meta = await api("GET", "/api/meta");
-          toast(`${isOrch ? "编排层 Worker" : "讨论层 Agent"} 配置已热更新生效`, "ok");
+          });
+          strategy = res.strategy;
+          singleModelId = res.single_model_id;
+          overrides = { ...(res.overrides || {}) };
+          models = hydrateModels(res.models);
+          routing = res.routing || [];
+          diagnostics = res.diagnostics || {};
+          state.meta = await api("GET", "/api/meta");
+          toast("模型池设置已保存并生效", "ok");
         } catch (err) {
           toast(err.message, "err");
         } finally {
-          btns.forEach((b) => { b.disabled = false; });
-          if (active()) {
-            $("set-save").textContent = `保存${isOrch ? "编排层" : "讨论层"}配置并生效`;
-            $("set-save-top").textContent = "保存生效";
-          }
+          busy = false;
+          if (active()) paint();
         }
       };
-      $("set-save").onclick = doSave;
-      $("set-save-top").onclick = doSave;
+      $("pool-apply-all").onclick = doApply;
+      $("pool-apply-bottom").onclick = doApply;
     }
 
     paint();
   }
 
-  async function renderExecutionModelsPage(container, active) {
-    const disciplines = { system: "程序", narrative: "叙事", art: "美术", audio: "音频" };
-    const adapters = { cli: "CLI", api: "API", mock: "Mock" };
-    const providers = {
-      cli: { "codex-cli": "codex-cli", "claude-cli": "claude-cli", "gemini-cli": "gemini-cli" },
-      api: { openai: "OpenAI", deepseek: "DeepSeek", google: "Gemini", anthropic: "Anthropic", compatible: "OpenAI 兼容" },
-      mock: { mock: "mock" },
-    };
-    const options = (choices, current) => Object.entries(choices).map(([value, label]) =>
-      `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${esc(label)}</option>`).join("");
-    const input = (field, label, value) => `<label>${label}<input class="input" data-exec-field="${field}"
-      value="${esc(value)}" spellcheck="false"></label>`;
-    const defaultSpec = () => ({ adapter: "api", provider: "openai", model: "", api_base: "", api_key_env: "OPENAI_API_KEY" });
-    const rosterModels = (roster) => [...roster.producers, ...Object.values(roster.reviewers), roster.dispatch, roster.merge];
-    const modeChange = (value, model) => {
-      const provider = Object.keys(providers[value])[0];
-      Object.assign(model, { adapter: value, provider, api_base: "", api_key_env: defaultModelEnv(provider) });
-      delete model.api_key;
-    };
-    const expanded = new Set();
-    const quick = defaultSpec();
-    let testing = false, quickResult = "";
-    let projects = [], settings = null, saving = false, message = "正在读取项目…";
-    const endpoint = () => `/orchestrator/api/projects/${encodeURIComponent(state.modelsProjectId)}/execution/ai-settings`;
-
-    function card(key, label, model, producer = false) {
-      const open = expanded.has(key);
-      const savedKey = settings.saved_keys?.includes(producer ? `producer:${model.id}` : key);
-      const mock = model.adapter === "mock";
-      return `<article class="game-card model-role-card" data-exec-role="${esc(key)}">
-        <div class="model-role-main execution-model-row">
-          <div class="agent-row-name"><span class="status-dot ${settings.effective_mode === "mock" || mock ? "warn" : "ok"}"></span><span>${esc(label)}</span></div>
-          <select class="select-box" data-exec-field="adapter" aria-label="${esc(label)}接入方式">${options(adapters, model.adapter)}</select>
-          <select class="select-box" data-exec-field="provider" aria-label="${esc(label)}提供商" ${mock ? "disabled" : ""}>${options(providers[model.adapter], model.provider)}</select>
-          <input class="input" data-exec-field="model" value="${esc(model.model)}" placeholder="${model.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "指定模型名"}" aria-label="${esc(label)}模型名" ${mock ? "disabled" : ""}>
-          <button type="button" class="agent-row-expand" data-exec-expand aria-expanded="${open}" title="配置接口地址与密钥环境变量">${open ? "▾" : "⋯"}</button>
-        </div>
-        ${open ? `<div class="agent-extra execution-model-details">
-          ${producer ? `${input("id", "实例 ID", model.id)}<label>工种<select class="select-box" data-exec-field="discipline">${options(disciplines, model.discipline)}</select></label>` : ""}
-          ${model.adapter === "api" ? input("api_base", "API Base URL", model.api_base) : ""}
-          ${!mock ? `${input("api_key_env", "密钥环境变量", model.api_key_env)}
-            <label>API Key（可选）<input type="password" class="input" data-exec-field="api_key" autocomplete="new-password"
-              placeholder="${model.api_key === "" ? "保存时清除已保存密钥" : savedKey ? "已保存密钥，留空保留" : "可使用环境变量"}"></label>
-            ${savedKey && model.api_key !== "" ? '<button type="button" class="quiet-btn" data-exec-clear-key>清除已保存密钥</button>' : ""}` : ""}
-          ${producer && settings.roster.producers.length > 4 ? `<button type="button" class="quiet-btn" data-exec-remove>移除执行 AI</button>` : ""}
-        </div>` : ""}
-      </article>`;
-    }
-
-    function quickPanel() {
-      if (settings.roster.mode !== "api") return "";
-      const mock = quick.adapter === "mock";
-      return `<div class="settings-quick">
-        <div class="settings-quick-row">
-          <select class="select-box" id="mp-exec-quick-adapter" aria-label="统一接入方式">${options(adapters, quick.adapter)}</select>
-          <select class="select-box" id="mp-exec-quick-provider" aria-label="统一提供商" ${mock ? "disabled" : ""}>${options(providers[quick.adapter], quick.provider)}</select>
-          <input class="input" id="mp-exec-quick-model" value="${esc(quick.model)}" aria-label="统一模型名"
-            placeholder="${quick.adapter === "cli" ? "模型名（留空用 CLI 默认）" : "模型名（如 gemini-2.5-flash）"}" ${mock ? "disabled" : ""}>
-          <button type="button" class="quiet-btn" id="mp-exec-quick-test" ${testing || (settings.force_mock && !mock) ? "disabled" : ""}>${testing ? "测试中…" : "测试连接"}</button>
-          <button type="button" class="quiet-btn gold-outline" id="mp-exec-quick-apply">套用本层全部</button>
-        </div>
-        ${!mock ? `<div class="settings-quick-sub">
-          <input class="input" id="mp-exec-quick-base" value="${esc(quick.api_base)}" aria-label="统一接口地址"
-            placeholder="${quick.adapter === "cli" ? "CLI 走本机登录态，无需接口地址" : "接口地址（Google/Anthropic 留空走官方原生）"}" ${quick.adapter === "cli" ? "disabled" : ""}>
-          <input class="input" type="password" id="mp-exec-quick-key" aria-label="统一 API Key" placeholder="统一 API Key（可选）" autocomplete="new-password">
-        </div>` : ""}
-        ${quickResult ? `<div class="agent-test-msg ${quickResult.ok ? "ok" : "err"}" role="status">${esc(quickResult.message)}</div>` : ""}
-      </div>`;
-    }
-
-    function paint() {
-      if (!active()) return;
-      const projectPicker = projects.length ? `<label class="local-env-strip"><span class="panel-hint">执行项目</span>
-        <select class="select-box" id="mp-exec-project" ${saving ? "disabled" : ""}>${options(
-          Object.fromEntries(projects.map(({ project_id }) => [project_id, project_id])), state.modelsProjectId)}</select></label>` : "";
-      const roster = settings?.roster;
-      container.innerHTML = `<section class="models-page">${modelPageHeader(projectPicker)}
-        ${roster ? `<fieldset class="execution-model-editor" ${saving ? "disabled" : ""}>
-          <div class="game-card gold-card models-control-card">
-            <div class="models-control-head">${modelModeSwitch(roster.mode === "mock")}
-              <div class="local-env-strip"><span class="panel-hint">配置 r${settings.revision} · 当前生效 ${settings.effective_mode === "mock" ? "离线仿真" : "实时模型"}</span>
-                <button type="button" class="primary-btn" id="set-save-top">保存生效</button></div>
-            </div>
-            ${settings.force_mock ? '<div class="panel-hint">服务以固定 Mock 模式运行。模型配置可保存，实时调用需以普通模式启动 Studio。</div>' : ""}
-            ${message ? `<div class="panel-hint" role="status">${esc(message)}</div>` : ""}
-            ${quickPanel()}
-          </div>
-          <div class="model-group-block">
-            <div class="models-control-head"><div class="agent-group-title">执行 AI (${roster.producers.length}/10)</div>
-              <button type="button" class="quiet-btn gold-outline" id="mp-exec-add" ${roster.producers.length >= 10 ? "disabled" : ""}>添加执行 AI</button></div>
-            ${roster.producers.map((model, index) => card(`producer:${index}`, `${disciplines[model.discipline]}执行 · ${model.id}`, model, true)).join("")}
-          </div>
-          <div class="model-group-block"><div class="agent-group-title">验收 AI</div>
-            ${Object.keys(disciplines).map((kind) => card(`reviewer:${kind}`, `${disciplines[kind]}验收`, roster.reviewers[kind])).join("")}
-          </div>
-          <div class="model-group-block"><div class="agent-group-title">分派与合流</div>
-            ${card("dispatch", "项目分派", roster.dispatch)}${card("merge", "项目合流", roster.merge)}
-          </div>
-          <div class="models-sticky-bar"><span class="panel-hint">每工种至少 1 个执行 AI，共 4 至 10 个。密钥可在本机保存或通过环境变量提供。</span>
-            <div class="local-env-strip"><button type="button" class="ghost-btn" id="mp-exec-reload">重新读取</button>
-              <button type="button" class="ghost-btn" id="mp-back-bottom">返回</button>
-              <button type="button" class="primary-btn" id="set-save">保存执行层配置并生效</button></div>
-          </div>
-        </fieldset>` : `<div class="game-card models-control-card"><p class="panel-hint" role="status">${esc(message)}</p>
-          ${!API_BASE ? '<a class="quiet-btn" href="http://127.0.0.1:8080/deliberation/#models-execution">打开 Studio 执行层配置</a>' : ""}
-          ${projects.length ? '<button type="button" class="quiet-btn" id="mp-exec-reload">重新读取</button>' : ""}
-        </div>`}
-      </section>`;
-      bindModelPageNavigation(container);
-      const picker = $("mp-exec-project");
-      if (picker) picker.onchange = () => {
-        state.modelsProjectId = picker.value;
-        expanded.clear();
-        quick.api_key = "";
-        quickResult = "";
-        void loadSettings();
-      };
-      if ($("mp-exec-reload")) $("mp-exec-reload").onclick = () => void loadSettings();
-      if (!roster) return;
-
-      $("set-mode-mock").onclick = () => { roster.mode = "mock"; paint(); };
-      $("set-mode-live").onclick = () => { roster.mode = "api"; paint(); };
-      bindQuickPanel(roster);
-      $("mp-exec-add").onclick = () => {
-        let n = 1;
-        while (roster.producers.some(({ id }) => id === `worker-${n}`)) n++;
-        roster.producers.push({ ...defaultSpec(), id: `worker-${n}`, discipline: "system" });
-        expanded.add(`producer:${roster.producers.length - 1}`);
-        paint();
-      };
-      container.querySelectorAll("[data-exec-role]").forEach((row) => {
-        const key = row.dataset.execRole;
-        const [role, id] = key.split(":");
-        const model = role === "producer" ? roster.producers[Number(id)] : role === "reviewer" ? roster.reviewers[id] : roster[role];
-        row.querySelectorAll("[data-exec-field]").forEach((field) => {
-          if (field.dataset.execField === "api_key") field.value = model.api_key || "";
-          field.addEventListener(field.tagName === "SELECT" ? "change" : "input", () => {
-            const name = field.dataset.execField;
-            if (name === "adapter") {
-              modeChange(field.value, model);
-              paint();
-              return;
-            }
-            if (name === "api_key") {
-              if (field.value.trim()) model.api_key = field.value.trim();
-              else delete model.api_key;
-              return;
-            }
-            if (name === "provider" && model.api_key_env === defaultModelEnv(model.provider)) {
-              model.api_key_env = defaultModelEnv(field.value);
-              const keyInput = row.querySelector('[data-exec-field="api_key_env"]');
-              if (keyInput) keyInput.value = model.api_key_env;
-            }
-            model[name] = field.value;
-            if (name === "provider") {
-              delete model.api_key;
-              model.api_base = "";
-            }
-            if (name === "discipline" || name === "provider") paint();
-          });
-        });
-        const clear = row.querySelector("[data-exec-clear-key]");
-        if (clear) clear.onclick = () => {
-          model.api_key = "";
-          paint();
-        };
-        row.querySelector("[data-exec-expand]").onclick = () => {
-          if (expanded.has(key)) expanded.delete(key);
-          else expanded.add(key);
-          paint();
-        };
-        const remove = row.querySelector("[data-exec-remove]");
-        if (remove) remove.onclick = () => {
-          roster.producers.splice(Number(id), 1);
-          for (const openKey of expanded) if (openKey.startsWith("producer:")) expanded.delete(openKey);
-          paint();
-        };
-      });
-      $("set-save").onclick = $("set-save-top").onclick = saveSettings;
-    }
-
-    function bindQuickPanel(roster) {
-      const adapter = $("mp-exec-quick-adapter");
-      if (!adapter) return;
-      adapter.onchange = () => { modeChange(adapter.value, quick); quickResult = ""; paint(); };
-      $("mp-exec-quick-provider").onchange = (event) => {
-        quick.provider = event.target.value;
-        quick.api_key_env = defaultModelEnv(quick.provider);
-        quick.api_base = "";
-        delete quick.api_key;
-        quickResult = "";
-        paint();
-      };
-      for (const [id, field] of [["model", "model"], ["base", "api_base"], ["key", "api_key"]]) {
-        const element = $(`mp-exec-quick-${id}`);
-        if (!element) continue;
-        if (id === "key") element.value = quick.api_key || "";
-        element.oninput = () => { quick[field] = element.value; };
-      }
-      $("mp-exec-quick-apply").onclick = () => {
-        for (const agent of rosterModels(roster)) {
-          if (agent.adapter !== quick.adapter || agent.provider !== quick.provider) {
-            Object.assign(agent, defaultSpec(), { adapter: quick.adapter, provider: quick.provider, api_key_env: quick.api_key_env });
-            delete agent.api_key;
-          }
-          if (quick.adapter === "cli" || quick.model.trim()) agent.model = quick.model.trim();
-          if (quick.adapter === "api" && quick.api_base.trim() && agent.api_base !== quick.api_base.trim()) {
-            agent.api_base = quick.api_base.trim();
-            delete agent.api_key;
-          }
-          if (quick.adapter !== "mock" && quick.api_key?.trim()) agent.api_key = quick.api_key.trim();
-        }
-        toast("已套用到本层全部角色，保存后生效。", "ok");
-        paint();
-      };
-      $("mp-exec-quick-test").onclick = async () => {
-        const url = `${endpoint()}/test`;
-        const payload = { ...quick, model: quick.model.trim(), api_base: quick.api_base.trim() };
-        testing = true;
-        quickResult = "";
-        paint();
-        try {
-          quickResult = await studioApi("POST", url, payload);
-        } catch (error) {
-          quickResult = { ok: false, message: error.message };
-        } finally {
-          testing = false;
-          if (url !== `${endpoint()}/test`) quickResult = "";
-          paint();
-        }
-      };
-    }
-
-    async function loadSettings() {
-      const project = state.modelsProjectId;
-      settings = null;
-      message = "正在读取执行 AI 配置…";
-      paint();
-      try {
-        const result = await studioApi("GET", endpoint());
-        if (!active() || project !== state.modelsProjectId) return;
-        settings = result;
-        message = "";
-      } catch (error) {
-        if (!active() || project !== state.modelsProjectId) return;
-        message = error.message;
-      }
-      paint();
-    }
-
-    async function saveSettings() {
-      saving = true;
-      message = "正在保存…";
-      paint();
-      try {
-        settings = await studioApi("POST", endpoint(), { revision: settings.revision, roster: settings.roster });
-        message = "执行 AI 配置已保存。";
-        if (active()) toast(message, "ok");
-      } catch (error) {
-        message = error.message;
-        if (active()) toast(message, "err");
-      } finally {
-        saving = false;
-        paint();
-      }
-    }
-
-    if (!API_BASE) {
-      message = "执行层模型配置由 Studio 管理。";
-      paint();
-      return;
-    }
-    paint();
-    try {
-      const data = await studioApi("GET", "/orchestrator/api/projects");
-      if (!active()) return;
-      projects = data.projects || [];
-      const ids = projects.map(({ project_id }) => project_id);
-      state.modelsProjectId = [state.modelsProjectId, state.currentProjectId, ids[0]].find((id) => ids.includes(id));
-      if (state.modelsProjectId) {
-        await loadSettings();
-        return;
-      }
-      message = "请先在编排层加载项目。";
-    } catch (error) {
-      message = error.message;
-    }
-    paint();
+  async function renderModelsPage(container) {
+    const renderId = ++state.modelsRenderId;
+    const active = () => state.pageMode === "models" && state.modelsRenderId === renderId;
+    return renderModelPoolPage(container, active);
   }
 
   function openModal(title, subtitle, html, { wide = false } = {}) {
@@ -2805,11 +2974,31 @@
   }
 
   async function boot() {
+    if (IN_STUDIO) document.body.classList.add("in-studio");
     $("btn-close-drawer").onclick = closeDrawer;
     $("drawer-backdrop").onclick = closeDrawer;
     $("btn-close-modal").onclick = closeModal;
     $("modal-backdrop").onclick = closeModal;
     $("btn-archive").onclick = () => openArchiveDrawer("boundary");
+    if ($("btn-chat-toggle")) {
+      $("btn-chat-toggle").onclick = () => {
+        if (!state.chatMessages.length && Object.keys(state.chatTyping).length === 0 && !state.currentProjectId) {
+          toast("发起策划构思后，AI 团队讨论实况会显示在这里", "");
+          return;
+        }
+        setChatOpen(!state.chatOpen, { manual: true });
+      };
+    }
+    if ($("chat-pill")) {
+      $("chat-pill").onclick = () => setChatOpen(true, { manual: true });
+    }
+    if ($("btn-chat-min")) {
+      $("btn-chat-min").onclick = () => setChatOpen(false, { manual: true });
+    }
+    if ($("btn-chat-replay")) {
+      $("btn-chat-replay").onclick = () => replayDiscussion();
+    }
+    connectLiveStream();
     $("btn-settings").onclick = () => {
       state.pageMode = state.pageMode === "models" ? "workspace" : "models";
       renderAll();
@@ -2844,9 +3033,9 @@
     try {
       state.meta = await api("GET", "/api/meta");
       await refreshProjectsList();
-      if (["#models", "#settings", "#models-orch", "#models-execution"].includes(location.hash)) {
+      if (["#models", "#settings", "#models-library", "#models-orch", "#models-execution"].includes(location.hash)) {
         state.pageMode = "models";
-        state.modelsLayer = { "#models-orch": "orchestrator", "#models-execution": "execution" }[location.hash] || "deliberation";
+        state.modelsLayer = { "#models-library": "library", "#models-orch": "orchestrator", "#models-execution": "execution" }[location.hash] || "library";
         renderAll();
       } else if (state.projects.length) {
         await loadProject(state.projects[0].project_id);
@@ -2871,7 +3060,7 @@
               await loadProject(msg.project_id);
             } else {
               renderAll();
-              toast(`第一层暂无项目 ${msg.project_id}，可在此新建或继续当前项目`, "");
+              toast(`策划构思中暂无项目 ${msg.project_id}，可在此新建或切换其他项目`, "");
             }
           } catch (err) {
             toast(err.message, "err");
@@ -2884,23 +3073,29 @@
             if (pid && state.projects.some((p) => p.project_id === pid)) {
               await loadProject(pid);
               if (msg.submitted) {
-                toast(`已接收第二层变更单 ${msg.prefill?.request_id || ""}，新版 ${state.session?.spec_version || ""} 待确认定稿`, "ok");
+                toast(`已收到修改申请 ${msg.prefill?.request_id || ""}，新版 ${state.session?.spec_version || ""} 待确认定稿`, "ok");
               } else if (msg.prefill) {
                 openDeltaRfcModal(msg.prefill);
               }
             } else {
               renderAll();
-              toast(`项目 ${pid || ""} 暂无第一层树快照（可能来自内置夹具），需先在第一层创建并定稿`, "err");
+              toast(`项目 ${pid || ""} 暂无策划方案记录，请先在策划构思中创建并定稿`, "err");
             }
           } catch (err) {
             toast(err.message, "err");
           }
         } else if (msg.type === "studio:open-models") {
           state.pageMode = "models";
-          state.modelsLayer = Object.hasOwn(MODEL_LAYERS, msg.layer) ? msg.layer : "deliberation";
+          state.modelsLayer = "library";
           if (msg.project_id) state.modelsProjectId = msg.project_id;
           renderAll();
           emitL1State();
+        } else if (msg.type === "studio:close-models") {
+          if (state.pageMode === "models") {
+            state.pageMode = "workspace";
+            renderAll();
+            emitL1State();
+          }
         } else if (msg.type === "studio:request-state") {
           emitL1State();
         }
