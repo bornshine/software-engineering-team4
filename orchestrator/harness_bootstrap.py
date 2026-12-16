@@ -16,24 +16,35 @@ from se_contracts.state_owner import atomic_write_text
 
 TEMPLATE_PATH = Path(__file__).resolve().parents[1] / "se_contracts" / "templates" / "scenario_replay.mjs"
 HARNESS_REL_PATH = "game/tools/scenario_replay.mjs"
-CANONICAL_REPLAY_CMD = "npm run replay -- {scenario_file}"
+CANONICAL_REPLAY_CMD = "node tools/scenario_replay.mjs {scenario_file}"
 
 
 def inject_authoritative_replay_harness(session: SessionState, workspace: Path) -> List[str]:
-    """Delegate harness injection to the active GameEnginePlugin (falls back to built-in Node replay harness)."""
+    """Delegate harness injection to the active GameEnginePlugin.
+
+    显式引擎插件无法解析时直接抛错，不再静默降级到内置 web-canvas-ts 空壳夹具。
+    """
     engine_plugin_id = (
         getattr(session.tech_profile, "engine_plugin_id", None)
         if session.tech_profile is not None
         else None
     )
     if engine_plugin_id:
-        try:
-            from engine_plugins.registry import get_engine_plugin_registry
+        from engine_plugins.contracts import PluginValidationError
+        from engine_plugins.registry import get_engine_plugin_registry
+        from se_contracts.schemas import OrchestratorError
 
+        try:
             plugin = get_engine_plugin_registry().resolve(engine_plugin_id)
-            return plugin.inject_harness(session, workspace)
-        except Exception:
-            pass
+        except PluginValidationError as exc:
+            raise OrchestratorError(
+                "ERR_ENGINE_PLUGIN_UNAVAILABLE",
+                f"技术档案指定的引擎插件不可用: {engine_plugin_id} ({exc.message})",
+            ) from exc
+        modified = plugin.inject_harness(session, workspace)
+        if modified or str(engine_plugin_id).strip().lower() != "web-canvas-ts":
+            return modified
+        # web-canvas-ts 的内置 inject_harness 返回空时继续补齐标准回放器与 package 脚本
 
     modified: List[str] = []
     if not TEMPLATE_PATH.is_file():

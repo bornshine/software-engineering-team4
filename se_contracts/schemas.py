@@ -1,8 +1,44 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, ConfigDict, Field
+import re
+from typing import Annotated, Any, Dict, List, Literal, Optional
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+
+# 标识符安全约束：禁止路径分隔符、盘符、控制字符与 '..'，防止拼路径时发生目录穿越。
+SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_safe_identifier(value: str, field_name: str = "identifier") -> str:
+    if not isinstance(value, str) or not SAFE_IDENTIFIER_RE.fullmatch(value) or ".." in value:
+        raise ValueError(
+            f"{field_name} 非法：仅允许以字母数字开头、由字母数字及 . _ - 组成的最多 64 位标识符，"
+            "且不得包含 '..'、路径分隔符、盘符或控制字符。"
+        )
+    return value
+
+
+def _safe_identifier(value: str) -> str:
+    return validate_safe_identifier(value)
+
+
+def _safe_rel_path(value: str) -> str:
+    """交接包内受管文件相对路径：必须为安全的 POSIX 相对路径。"""
+    if not isinstance(value, str) or not value:
+        raise ValueError("交接包内文件路径不能为空。")
+    if "\\" in value or ":" in value or value.startswith("/"):
+        raise ValueError("交接包内文件路径必须为相对 POSIX 路径，禁止反斜杠、盘符或绝对路径。")
+    if any(ord(ch) < 32 for ch in value):
+        raise ValueError("交接包内文件路径禁止包含控制字符。")
+    parts = value.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("交接包内文件路径禁止包含空段、'.' 或 '..'。")
+    return value
+
+
+Identifier = Annotated[str, AfterValidator(_safe_identifier)]
+RelPath = Annotated[str, AfterValidator(_safe_rel_path)]
 
 
 class OrchestratorError(Exception):
@@ -49,7 +85,7 @@ class InterceptorsPassed(BaseModel):
 class ManifestFileEntry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    path: str
+    path: RelPath
     role: str
     sha256: str
     item_count: int = 0
@@ -59,9 +95,9 @@ class Manifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     contract_version: str
-    project_id: str
-    spec_version: str
-    parent_version: Optional[str] = None
+    project_id: Identifier
+    spec_version: Identifier
+    parent_version: Optional[Identifier] = None
     canonical_sha256: str
     scope_tier: str
     lead_pillars: List[str]
@@ -69,7 +105,7 @@ class Manifest(BaseModel):
     approval_signature: ApprovalSignature
     interceptors_passed: InterceptorsPassed
     files: List[ManifestFileEntry]
-    diff_summary_ref: Optional[str] = None
+    diff_summary_ref: Optional[RelPath] = None
 
 
 class UnderstandingEcho(BaseModel):
@@ -90,7 +126,7 @@ class SystemInteractionRule(BaseModel):
 class GddModule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    gdd_id: str
+    gdd_id: Identifier
     title: str
     pillar_origin: str
     priority: str = "P0"
@@ -133,10 +169,10 @@ class EventDef(BaseModel):
 class SystemDeliverable(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    req_id: str
+    req_id: Identifier
     tree_path: Optional[str] = None
     title: str
-    linked_gdd_ref: str
+    linked_gdd_ref: Identifier
     priority: str = "P0"
     inputs: List[str] = Field(default_factory=list)
     business_rules: List[str] = Field(default_factory=list)
@@ -163,10 +199,10 @@ class SystemRequirements(BaseModel):
 class NarrativeDeliverable(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    req_id: str
+    req_id: Identifier
     tree_path: Optional[str] = None
     title: str
-    linked_gdd_ref: str
+    linked_gdd_ref: Identifier
     priority: str = "P0"
     linked_state_ids: List[str] = Field(default_factory=list)
     trigger_event_ids: List[str] = Field(default_factory=list)
@@ -191,10 +227,10 @@ class NarrativeRequirements(BaseModel):
 class ArtDeliverable(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    req_id: str
+    req_id: Identifier
     tree_path: Optional[str] = None
     title: str
-    linked_gdd_ref: str
+    linked_gdd_ref: Identifier
     priority: str = "P0"
     linked_state_ids: List[str] = Field(default_factory=list)
     trigger_event_ids: List[str] = Field(default_factory=list)
@@ -219,10 +255,10 @@ class ArtRequirements(BaseModel):
 class AudioDeliverable(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    req_id: str
+    req_id: Identifier
     tree_path: Optional[str] = None
     title: str
-    linked_gdd_ref: str
+    linked_gdd_ref: Identifier
     priority: str = "P0"
     linked_state_ids: List[str] = Field(default_factory=list)
     trigger_event_ids: List[str] = Field(default_factory=list)
@@ -256,7 +292,7 @@ class CanonRegistry(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: str
-    project_id: str
+    project_id: Identifier
     entries: List[CanonEntry] = Field(default_factory=list)
 
 
@@ -277,7 +313,7 @@ class AdrRecord(BaseModel):
 class DiffModifiedItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    req_id: str
+    req_id: Identifier
     discipline: str
     reason: str = ""
 
@@ -295,10 +331,10 @@ class DiffSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: str
-    project_id: str
-    from_version: str
-    to_version: str
-    change_request_id: Optional[str] = None
+    project_id: Identifier
+    from_version: Identifier
+    to_version: Identifier
+    change_request_id: Optional[Identifier] = None
     delta_tier: Literal["TIER_A_LOCAL_TUNING", "TIER_B_CHAPTER_EXTEND", "TIER_C_CORE_PIVOT"]
     global_constraints_changed: bool = False
     changes: DiffChanges
@@ -308,11 +344,11 @@ class ChangeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     schema_version: str = "change_request/v1"
-    request_id: str
-    project_id: str
-    base_spec_version: str
+    request_id: Identifier
+    project_id: Identifier
+    base_spec_version: Identifier
     trigger_source: Literal["playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter"]
-    impacted_req_ids: List[str]
+    impacted_req_ids: List[Identifier]
     problem_statement: str
     requested_delta: str
 
@@ -393,6 +429,10 @@ class TechProfile(BaseModel):
     schema_version: str = "tech_profile/v1"
     engine_plugin_id: str = "web-canvas-ts"
     engine_config: Dict[str, Any] = Field(default_factory=dict)
+    # 引擎选型来源与理由（可追溯）：handoff_preferred / explicit_request /
+    # registry_explicit_default / auto_builtin_fallback / legacy_session。
+    engine_selection_source: Optional[str] = None
+    engine_selection_reason: Optional[str] = None
     platform: str = "web"
     language: str = "typescript"
     render: str = "canvas2d"
@@ -438,7 +478,7 @@ class EventContractItem(BaseModel):
 
 class InputActionDef(BaseModel):
     id: str
-    req_id: str
+    req_id: Identifier
     source_text: str
 
 
@@ -471,8 +511,8 @@ class ScenarioExpect(BaseModel):
 
 class ScenarioSpec(BaseModel):
     schema_version: str = "scenario/v1"
-    scenario_id: str
-    req_id: str
+    scenario_id: Identifier
+    req_id: Identifier
     covers: List[str] = Field(default_factory=list)
     initial_state: Dict[str, Any] = Field(default_factory=dict)
     steps: List[ScenarioStep] = Field(default_factory=list)
@@ -574,8 +614,8 @@ class TaskRecord(BaseModel):
     kind: TaskKind
     dev_stage: str                      # DEV_STAGE_1..DEV_STAGE_4
     role: str
-    req_id: Optional[str] = None
-    gdd_ref: Optional[str] = None
+    req_id: Optional[Identifier] = None
+    gdd_ref: Optional[Identifier] = None
     priority: str = "P0"
     reuse_group: Optional[str] = None
     depends_on: List[str] = Field(default_factory=list)
@@ -610,7 +650,7 @@ class TaskRecord(BaseModel):
 
 
 class TombstoneRecord(BaseModel):
-    req_id: str
+    req_id: Identifier
     deprecated_in: str
     archived_dir: Optional[str] = None
     recorded_at: str = ""
@@ -650,8 +690,8 @@ class DeltaReport(BaseModel):
 
 
 class TaskGraph(BaseModel):
-    project_id: str
-    spec_version: str
+    project_id: Identifier
+    spec_version: Identifier
     tasks: List[TaskRecord]
     edges: List[List[str]] = Field(default_factory=list)
 
@@ -668,9 +708,9 @@ class GitCommitEntry(BaseModel):
 
 class SessionState(BaseModel):
     schema_version: str = "orchestrator_session/v1"
-    project_id: str
-    spec_version: str
-    parent_version: Optional[str] = None
+    project_id: Identifier
+    spec_version: Identifier
+    parent_version: Optional[Identifier] = None
     canonical_sha256: str
     scope_tier: str
     lead_pillars: List[str] = Field(default_factory=list)

@@ -16,4 +16,11 @@ def is_path_allowed(rel_posix: str, allowed_prefixes: Iterable[str]) -> bool:
 
 
 def get_scenario_dir(req_id: str) -> str:
-    return f"game/tests/scenarios/{req_id.lower()}/"
+    import re as _re
+
+    from .schemas import OrchestratorError
+
+    clean = str(req_id or "")
+    if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", clean) or ".." in clean:
+        raise OrchestratorError("ERR_PATH_TRAVERSAL", f"非法 req_id: {req_id!r}")
+    return f"game/tests/scenarios/{clean.lower()}/"

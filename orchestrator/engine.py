@@ -44,6 +44,7 @@ from se_contracts.schemas import (
     DecisionKind,
     GateDecision,
     HandoffBundle,
+    Level2Report,
     OrchestratorError,
     ProjectState,
     SessionState,
@@ -75,8 +76,11 @@ from .state_store import StateStore
 from .verifier.level2_qa import run_level2_qa, should_require_spot_check
 from .verifier.qa_client import QaModelRegistry
 from .workspace_manager import WorkspaceManager
+from .deliverable_audit import audit_deliverable
 
 logger = logging.getLogger("orchestrator.engine")
+
+RETRYABLE_E8_FAILURE_CODES = {"E8_L2_QA_MODEL_FAILED", "E8_VERIFY_INTERNAL_ERROR"}
 
 
 def _serialized_operation(name: str):
@@ -118,6 +122,80 @@ def _qa_report_has_not_run(report: Dict[str, Any]) -> bool:
     return isinstance(build_smoke, dict) and build_smoke.get("result") == "NOT_RUN"
 
 
+def _delivery_verification_mode(artifacts: Optional[Dict[str, Any]]) -> str:
+    """从 E8 交付工件元数据判定生产口径：mock / real / 未知（空串）。
+
+    只要组内存在 mock 生产的工件，整组一律按 mock 口径标记，绝不冒充真实验收。
+    """
+    modes: set[str] = set()
+    if not isinstance(artifacts, dict):
+        return ""
+    for art in artifacts.values():
+        if not isinstance(art, dict):
+            continue
+        vm = str(art.get("verification_mode") or "").strip().lower()
+        if vm in ("mock", "real"):
+            modes.add(vm)
+        if str(art.get("worker_mode") or "").strip().lower() == "mock":
+            modes.add("mock")
+        producer = str(art.get("producer") or "").strip().lower()
+        if producer in ("deterministic_mock", "l3_mock", "mock") or producer.endswith("_mock"):
+            modes.add("mock")
+    if "mock" in modes:
+        return "mock"
+    if modes == {"real"}:
+        return "real"
+    return ""
+
+
+def _mock_verified_groups(state: Dict[str, Any]) -> List[str]:
+    """列出以 mock 回执被接收/生效的执行组。
+
+    产物由 mock worker 生成时，即使事后把 L2 QA 切成 live，整条交付链也仍然是
+    mock 产物；这类项目不得在 QA-FINAL 里被标成 ``verification_mode=real``。
+    """
+    out: List[str] = []
+    dispatched = state.get("dispatched") if isinstance(state, dict) else None
+    if not isinstance(dispatched, dict):
+        return out
+    for gid, rec in sorted(dispatched.items()):
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status") not in ("TECH_ACCEPTED", "MILESTONE_ACTIVE"):
+            continue
+        receipt = rec.get("receipt") if isinstance(rec.get("receipt"), dict) else {}
+        if str(receipt.get("verification_mode") or "").strip().lower() == "mock":
+            out.append(str(gid))
+    return out
+
+
+def _qa_report_non_real_checks(report: Dict[str, Any]) -> List[str]:
+    """列出非真实/未通过的关键验收证据（scenario replay/build smoke/L2 QA）。"""
+    issues: List[str] = []
+    l1 = report.get("l1_report")
+    records = l1.get("check_records") if isinstance(l1, dict) else None
+    if isinstance(records, list):
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            cid = str(rec.get("check_id") or "")
+            if cid.endswith("SCENARIO.REPLAY"):
+                if rec.get("run_mode") != "REAL" or rec.get("result") != "PASS":
+                    issues.append(f"{cid} 非真实通过（result={rec.get('result')}, run_mode={rec.get('run_mode')}）")
+    bs = report.get("build_smoke")
+    if not isinstance(bs, dict) or bs.get("result") != "PASS" or bs.get("run_mode") != "REAL":
+        issues.append(
+            f"build_smoke 非真实通过（result={(bs or {}).get('result') if isinstance(bs, dict) else None}, "
+            f"run_mode={(bs or {}).get('run_mode') if isinstance(bs, dict) else None}）"
+        )
+    l2 = report.get("l2_report")
+    if not isinstance(l2, dict) or l2.get("decision") != "PASS":
+        issues.append("L2 QA 未通过")
+    elif str(l2.get("reviewer_model") or "").lower().startswith("mock"):
+        issues.append(f"L2 QA 为 Mock 审阅模型（{l2.get('reviewer_model')}）")
+    return issues
+
+
 class OrchestratorEngine:
     """Pure L2 Control & Independent Verification Engine."""
 
@@ -131,8 +209,6 @@ class OrchestratorEngine:
     ) -> None:
         self.base_dir = (base_dir or Path.cwd()).resolve()
         self.config = config if config is not None else self._load_default_config()
-        if force_mock:
-            self.config.setdefault("test_mode", {})["all_workers_mock"] = True
 
         self.guard = BudgetGuard(self.config.get("safety", {}).get("redact_patterns"))
         state_root = self._resolve_root(self.config.get("state_root", ".orchestrator/"))
@@ -183,11 +259,11 @@ class OrchestratorEngine:
             "state_root": ".orchestrator/",
             "workspace_root": "workspace/",
             "ingest": {"auxiliary_files": "compat"},
-            "qa_verifier": {"mode": "mock", "vision": True, "timeout_sec": 600},
+            "qa_verifier": {"mode": "mock", "vision": True, "timeout_sec": 180, "max_attempts": 2, "fallback_model": ""},
             "policy": {"max_attempts": 3, "human_spot_check": ["AUD"], "oversized_task_hours": 16},
             "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
             "estimation": {"mode": "baseline", "rework_ratio": 0.5},
-            "test_mode": {"all_workers_mock": True},
+            "test_mode": {"all_workers_mock": False},
         }
 
     # -----------------------------------------------------------------------
@@ -257,6 +333,11 @@ class OrchestratorEngine:
 
     def is_mock_mode(self) -> bool:
         return bool(self.qa_registry.force_mock or self.qa_registry.get_qa_spec().get("mode") == "mock")
+
+    def _allow_mock_test_verification(self) -> bool:
+        """仅显式测试开关允许测试链路接受 mock 回执；永不表示可验收通过/可发布。"""
+        tm = self.config.get("test_mode") or {}
+        return bool(tm.get("allow_mock_verification_for_tests"))
 
     def get_qa_model_settings(self) -> Dict[str, Any]:
         return self.qa_registry.get_settings_snapshot()
@@ -544,10 +625,16 @@ class OrchestratorEngine:
         *,
         engine_plugin_id: Optional[str] = None,
     ) -> SessionState:
-        graph = build_task_graph(bundle)
+        # 先确定 TechProfile（含引擎选型），再按该引擎生成任务图写域；
+        # 否则显式选型（如 html5-web/godot4-2d）会被注册中心默认写域覆盖。
+        tech_profile = propose_tech_profile(
+            bundle,
+            engine_plugin_id=engine_plugin_id,
+            selection_source=("handoff_preferred" if engine_plugin_id else None),
+        )
+        graph = build_task_graph(bundle, engine_plugin_id=tech_profile.engine_plugin_id)
         apply_estimates(graph.tasks, self.config)
         cpm = compute_cpm(graph.tasks, bundle.manifest.lead_pillars)
-        tech_profile = propose_tech_profile(bundle, engine_plugin_id=engine_plugin_id)
         se_contract, contract_warns = build_state_events_contract(bundle)
         asset_contract = build_asset_schemas_contract()
         budget_cfg = self.config.get("budget", {})
@@ -683,14 +770,25 @@ class OrchestratorEngine:
                         bundle,
                         engine_plugin_id=req_plugin_id,
                         engine_config=(raw_tp.get("engine_config") if isinstance(raw_tp, dict) else None),
+                        selection_source="g1_explicit_request",
                     )
                 if isinstance(raw_tp, dict):
                     merged = {**base_tp.model_dump(mode="json"), **raw_tp}
                     if req_plugin_id:
                         merged["engine_plugin_id"] = req_plugin_id
+                        if not raw_tp.get("engine_selection_source"):
+                            merged["engine_selection_source"] = "g1_explicit_request"
+                            merged["engine_selection_reason"] = f"G1 显式指定引擎插件 {req_plugin_id}"
                     session.tech_profile = TechProfile.model_validate(merged)
                 else:
                     session.tech_profile = base_tp
+                if not session.tech_profile.engine_selection_source:
+                    session.tech_profile.engine_selection_source = (
+                        "g1_explicit_request" if req_plugin_id else "legacy_default"
+                    )
+                    session.tech_profile.engine_selection_reason = (
+                        f"G1 显式指定引擎插件 {req_plugin_id}" if req_plugin_id else "历史项目未记录引擎选型来源"
+                    )
                 session.tech_profile.confirmed_at = utc_now_iso()
                 session.tech_profile.confirmed_by = actor
                 self.workspace_mgr.write_contracts_to_main(session)
@@ -722,6 +820,8 @@ class OrchestratorEngine:
                         "actor": actor,
                         "project_state": "RUNNING",
                         "engine_plugin_id": session.tech_profile.engine_plugin_id,
+                        "engine_selection_source": session.tech_profile.engine_selection_source,
+                        "engine_selection_reason": session.tech_profile.engine_selection_reason,
                     },
                 )
                 if bool(body.get("auto_dispatch") or nested_payload.get("auto_dispatch")):
@@ -783,6 +883,7 @@ class OrchestratorEngine:
                         raise OrchestratorError("ERR_GATE_INVALID_STATE", "仅系统任务支持重写独立验收场景。")
                     sys_item = next(d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id)
                     assert session.state_events is not None
+                    sc_errors: List[str] = []
                     sc_specs, sc_rels = author_scenarios_for_sys(
                         bundle,
                         sys_item,
@@ -791,7 +892,15 @@ class OrchestratorEngine:
                         is_mock_mode=self.is_mock_mode(),
                         qa_config=self.qa_registry.get_qa_spec(),
                         force_revision_note=note or "G2 人工裁定重写验收场景",
+                        error_out=sc_errors,
                     )
+                    if sc_errors:
+                        self._emit(
+                            session,
+                            "SCENARIO_AUTHOR_FALLBACK",
+                            task_id=task_id,
+                            payload={"errors": sc_errors, "fallback": "deterministic_revision"},
+                        )
                     task.scenario_paths = sc_rels
                     task.decision_kind = None
                     task.state = TaskStatus.READY
@@ -887,11 +996,56 @@ class OrchestratorEngine:
                         or qa_task.last_commit != report_head
                     ):
                         raise OrchestratorError("ERR_GATE_NOT_READY", "QA-FINAL 验收报告未绑定当前主工程版本，请重新验收。")
-                    if not self.is_mock_mode() and (
-                        qa_report.get("verification_mode") != "real" or _qa_report_has_not_run(qa_report)
-                    ):
+                    verification_mode = qa_report.get("verification_mode")
+                    release_blockers = qa_report.get("release_blockers") or []
+                    if verification_mode != "real" or release_blockers:
+                        raise OrchestratorError(
+                            "ERR_RELEASE_REQUIRES_REAL_VERIFICATION",
+                            "G4 封版必须基于真实验收报告（verification_mode=real），Mock/仿真验收禁止发布。",
+                            {
+                                "verification_mode": verification_mode,
+                                "release_blockers": release_blockers,
+                            },
+                        )
+                    if _qa_report_has_not_run(qa_report):
                         raise OrchestratorError("ERR_GATE_NOT_READY", "生产验收报告必须来自真实检查且不得包含 NOT_RUN。")
+                    non_real = _qa_report_non_real_checks(qa_report)
+                    if non_real:
+                        raise OrchestratorError(
+                            "ERR_GATE_NOT_READY",
+                            "生产验收报告包含非真实/未通过检查，禁止封版: " + "; ".join(non_real[:4]),
+                            {"issues": non_real},
+                        )
+                    if qa_report.get("release_eligible") is not True:
+                        reasons = qa_report.get("blocking_reasons") or ["验收报告未标记为可发布（release_eligible 非 true）"]
+                        raise OrchestratorError(
+                            "ERR_GATE_NOT_READY",
+                            "QA-FINAL 报告标记为不可发布（release_eligible=false）: " + "; ".join(str(x) for x in reasons[:4]),
+                            {"blocking_reasons": reasons},
+                        )
+                    audit = qa_report.get("deliverable_audit")
+                    if not isinstance(audit, dict) or audit.get("passed") is not True:
+                        errs = (audit or {}).get("errors") if isinstance(audit, dict) else ["缺少交付物审计"]
+                        raise OrchestratorError(
+                            "ERR_GATE_NOT_READY",
+                            "交付物真实性审计未通过，禁止封版: " + "; ".join(str(x) for x in (errs or [])[:4]),
+                            {"deliverable_audit": audit},
+                        )
+                    engine_sel = qa_report.get("engine_selection")
+                    if not isinstance(engine_sel, dict) or engine_sel.get("valid") is not True:
+                        raise OrchestratorError(
+                            "ERR_GATE_NOT_READY",
+                            "引擎插件选型不可追溯或未显式确认，禁止封版。",
+                            {"engine_selection": engine_sel},
+                        )
                     state = self._load_e1_e8_state(session, bundle)
+                    upstream_mock = _mock_verified_groups(state)
+                    if upstream_mock:
+                        raise OrchestratorError(
+                            "ERR_RELEASE_REQUIRES_REAL_VERIFICATION",
+                            "存在以 Mock 回执接收/生效的执行组，禁止封版: " + ", ".join(upstream_mock[:4]),
+                            {"verification_mode": "mock", "mock_groups": upstream_mock},
+                        )
                     unmerged = []
                     for gid, grp in state["plan"]["groups"].items():
                         if (state["dispatched"].get(gid) or {}).get("status") == "MILESTONE_ACTIVE":
@@ -1078,6 +1232,7 @@ class OrchestratorEngine:
                                 d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
                             )
                             assert session.state_events is not None
+                            sc_errors = []
                             sc_specs, sc_rels = author_scenarios_for_sys(
                                 bundle,
                                 sys_item,
@@ -1085,7 +1240,15 @@ class OrchestratorEngine:
                                 self.workspace_mgr.main_workspace(project_id),
                                 is_mock_mode=self.is_mock_mode(),
                                 qa_config=qa_cfg,
+                                error_out=sc_errors,
                             )
+                            if sc_errors:
+                                self._emit(
+                                    session,
+                                    "SCENARIO_AUTHOR_FALLBACK",
+                                    task_id=tid,
+                                    payload={"errors": sc_errors, "fallback": "deterministic"},
+                                )
                             task.scenario_paths = sc_rels
                             authored_any = True
                             self._emit(session, "SCENARIO_AUTHORED", task_id=tid, payload={"paths": sc_rels, "count": len(sc_specs)})
@@ -1179,6 +1342,12 @@ class OrchestratorEngine:
                         }
                 attachment = {
                     "handoff_dir": session.handoff_dir,
+                    "engine_plugin_id": (
+                        session.tech_profile.engine_plugin_id if session.tech_profile is not None else None
+                    ),
+                    "engine_selection_source": (
+                        session.tech_profile.engine_selection_source if session.tech_profile is not None else None
+                    ),
                     "baseline": stable_json_sha256(
                         {
                             "canonical_sha256": session.canonical_sha256,
@@ -1232,6 +1401,52 @@ class OrchestratorEngine:
                 result.update({"budget_limited": True, "reason": budget_limit_reason})
             return result
 
+    def _reject_incoming_message(
+        self,
+        project_id: str,
+        spec_version: str,
+        msg_or_id: Any,
+        reason: str,
+    ) -> bool:
+        """Persistently quarantine a protocol-valid but business-invalid L3 message."""
+        event = msg_or_id.get("event") if isinstance(msg_or_id, dict) else None
+        event_id = (
+            (event.get("event_id") if isinstance(event, dict) else None)
+            or (msg_or_id.get("event_id") if isinstance(msg_or_id, dict) else None)
+            or (msg_or_id if isinstance(msg_or_id, str) else None)
+        )
+        if not event_id:
+            return False
+        reject = getattr(self.channel, "reject_incoming", None)
+        if callable(reject):
+            try:
+                reject(project_id, spec_version, msg_or_id, reason)
+                return True
+            except Exception:
+                pass
+        request_fn = getattr(self.channel, "_request", None)
+        mark_fn = getattr(self.channel, "_mark_acked", None)
+        if callable(request_fn):
+            try:
+                request_fn(
+                    "POST",
+                    f"/projects/{project_id}/execution/protocol/reject",
+                    {"event_id": event_id, "reason": reason[:500]},
+                )
+                if callable(mark_fn):
+                    sequence = msg_or_id.get("sequence") if isinstance(msg_or_id, dict) else None
+                    mark_fn(project_id, spec_version, event_id, sequence if type(sequence) is int else None)
+                return True
+            except Exception:
+                pass
+        try:
+            if isinstance(msg_or_id, dict):
+                self.channel.ack_incoming(project_id, spec_version, msg_or_id)
+                return True
+        except Exception:
+            pass
+        return False
+
     def sync_execution(self, project_id: str) -> Dict[str, Any]:
         """Poll incoming E8 deliveries & E12 status reports from ExecutionChannel."""
         with self._lock:
@@ -1240,9 +1455,28 @@ class OrchestratorEngine:
             state = self._load_e1_e8_state(session, bundle)
             messages, errors = self.channel.poll_incoming(project_id, session.spec_version)
             seen_ids: Dict[str, str] = state.setdefault("seen_event_ids", {})
+            rejected_messages: Dict[str, Dict[str, Any]] = state.setdefault("rejected_messages", {})
             received_deliveries: List[str] = []
             received_reports = 0
             duplicates = 0
+
+            # 协议层已隔离的毒消息：记录审计并通知 L3 持久标记 rejected，避免反复拉取。
+            for perr in list(errors):
+                if isinstance(perr, dict) and perr.get("rejected") and perr.get("event_id"):
+                    peid = str(perr["event_id"])
+                    rejected_messages.setdefault(
+                        peid,
+                        {"reason": str(perr.get("reason") or "协议校验失败"), "at": utc_now_iso()},
+                    )
+                    self._reject_incoming_message(
+                        project_id, session.spec_version, peid, str(perr.get("reason") or "协议校验失败")
+                    )
+
+            def _reject_business(msg: Dict[str, Any], eid: str, digest: str, reason: str) -> None:
+                errors.append({"event_id": eid, "reason": reason, "rejected": True})
+                if eid:
+                    rejected_messages[eid] = {"digest": digest, "reason": reason, "at": utc_now_iso()}
+                self._reject_incoming_message(project_id, session.spec_version, msg, reason)
 
             for msg in messages:
                 ev = msg["event"]
@@ -1250,7 +1484,7 @@ class OrchestratorEngine:
                 digest = str(msg.get("digest") or stable_json_sha256(ev))
                 if eid and eid in seen_ids:
                     if seen_ids[eid] != digest:
-                        errors.append({"event_id": eid, "reason": "远程消息 ID 已绑定其他内容"})
+                        _reject_business(msg, eid, digest, "远程消息 ID 已绑定其他内容")
                         continue
                     duplicates += 1
                     self.channel.ack_incoming(project_id, session.spec_version, msg)
@@ -1263,10 +1497,10 @@ class OrchestratorEngine:
                     gid = str(payload.get("group_id") or "")
                     disp = state["dispatched"].get(gid)
                     if gid not in state["plan"]["groups"] or not disp:
-                        errors.append({"event_id": eid, "reason": f"未知或未派发的执行组: {gid}"})
+                        _reject_business(msg, eid, digest, f"未知或未派发的执行组: {gid}")
                         continue
                     if not payload.get("authorization_id") or payload.get("authorization_id") != disp.get("authorization_id"):
-                        errors.append({"event_id": eid, "reason": "E8 交付 authorization_id 与派单授权不匹配"})
+                        _reject_business(msg, eid, digest, "E8 交付 authorization_id 与派单授权不匹配")
                         continue
                     arts = attachment.get("artifacts") or {}
                     try:
@@ -1291,7 +1525,7 @@ class OrchestratorEngine:
                         if payload.get("package_sha256") != stable_json_sha256(pkg_obj):
                             raise ValueError("E8 交付 package_sha256 校验失败")
                     except Exception as exc:
-                        errors.append({"event_id": eid, "reason": str(exc)})
+                        _reject_business(msg, eid, digest, str(exc))
                         continue
 
                     state["pending_deliveries"][gid] = {
@@ -1355,6 +1589,7 @@ class OrchestratorEngine:
                 "pending": pending,
                 "received_deliveries": received_deliveries,
                 "received_status_reports": received_reports,
+                "rejected_count": len(rejected_messages),
                 "errors": errors,
             }
 
@@ -1407,6 +1642,16 @@ class OrchestratorEngine:
             is_mock = self.is_mock_mode()
             policy = resolve_integration_policy(self.config)
             require_real_e8 = bool(policy.get("checks", {}).get("require_real_e8", False))
+            enforce_e8_audit = bool(policy.get("checks", {}).get("deliverable_audit_at_e8", False))
+            delivery_mode = _delivery_verification_mode(artifacts)
+            # QA 模型配置为 mock 不再连带关闭真实构建/冒烟验收（仅显式测试模式可跳过）。
+            # 但若交付物本身明确标记为 MockWorker 产出（MOCK PRODUCED / verification_mode=mock），
+            # --mock 调试链路使用 mock 口径接收：回执固定 verification_mode=mock、release_eligible=false，
+            # G4 仍拒绝发布；真实模式（非 mock）始终遵循配置，不泄漏该豁免。
+            if is_mock and delivery_mode == "mock":
+                require_real_e8 = False
+            elif is_mock and not self._allow_mock_test_verification():
+                require_real_e8 = True
 
         # Run isolated worktree verification outside lock
         try:
@@ -1421,6 +1666,7 @@ class OrchestratorEngine:
                 qa_config=qa_cfg,
                 is_mock_mode=is_mock,
                 require_real_e8=require_real_e8,
+                enforce_deliverable_audit=enforce_e8_audit,
             )
         except IntegrationError as exc:
             receipt = {
@@ -1429,6 +1675,20 @@ class OrchestratorEngine:
                 "candidate_id": delivery_payload.get("candidate_id"),
                 "package_sha256": delivery_payload.get("package_sha256"),
                 "failure": {"code": exc.code, "detail": str(exc), "evidence": exc.evidence},
+            }
+        except Exception as exc:
+            self._record_runtime_error(project_id, "e8_receive", exc)
+            receipt = {
+                "verdict": "TECH_REJECTED",
+                "group_id": group_id,
+                "candidate_id": delivery_payload.get("candidate_id"),
+                "package_sha256": delivery_payload.get("package_sha256"),
+                "failure": {
+                    "code": "E8_VERIFY_INTERNAL_ERROR",
+                    "detail": self.guard.redact_text(str(exc)),
+                    "evidence": {"error_type": type(exc).__name__},
+                },
+                "retryable": True,
             }
 
         with self._lock:
@@ -1440,6 +1700,11 @@ class OrchestratorEngine:
                 {"group_id": group_id, "group_kind": group_entry.get("group_kind", "production"), "gdd_ref": group_entry.get("gdd_ref"), "task_ids": list(group_entry["task_ids"])},
             )
             verdict = receipt["verdict"]
+            if delivery_mode == "mock" and verdict == "TECH_ACCEPTED":
+                # Mock 产出必须如实标记为 mock 验收，永远不可发布（G4 将据此拒绝）。
+                receipt["verification_mode"] = "mock"
+                receipt["release_eligible"] = False
+                receipt["verification_notes"] = ["mock_produced_artifacts"]
             now_iso = utc_now_iso()
             dmeta = rec_entry.get("delivery_meta") or {}
             receipt["status"] = verdict
@@ -1465,17 +1730,41 @@ class OrchestratorEngine:
             # Keep pending_deliveries until MILESTONE_ACTIVE so operator can re-run receive after dirty/base drift!
 
             if verdict == "TECH_REJECTED":
-                max_attempts = self._max_attempts()
-                for tid in group_entry["task_ids"]:
-                    if tid in session.tasks:
-                        task = session.tasks[tid]
-                        task.attempts_failed += 1
-                        if task.attempts_failed >= max_attempts:
-                            task.state = TaskStatus.WAITING_DECISION
-                            task.decision_kind = DecisionKind.RETRY_EXHAUSTED
-                        else:
-                            task.state = TaskStatus.FAILED
-                            add_rework_delay(task, self.config)
+                failure = receipt.get("failure") if isinstance(receipt.get("failure"), dict) else {}
+                failure_code = str(failure.get("code") or "")
+                retryable_infra = bool(receipt.get("retryable")) or failure_code in RETRYABLE_E8_FAILURE_CODES
+                if retryable_infra:
+                    receipt["retryable"] = True
+                    for tid in group_entry["task_ids"]:
+                        task = session.tasks.get(tid)
+                        if task is not None and task.state in (TaskStatus.WAITING_VERIFY, TaskStatus.RUNNING):
+                            task.state = TaskStatus.WAITING_VERIFY
+                    rec_entry["retryable_failure"] = {"code": failure_code, "at": now_iso}
+                    event_type = "E8_L2_QA_MODEL_FAILED" if failure_code == "E8_L2_QA_MODEL_FAILED" else "E8_TECH_RETRYABLE_ERROR"
+                    evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+                    self._emit(
+                        session,
+                        event_type,
+                        payload={
+                            "group_id": group_id,
+                            "error_code": failure_code,
+                            "detail": str(failure.get("detail") or "")[:1000],
+                            "l2_errors": evidence.get("l2_errors") or {},
+                            "retryable": True,
+                        },
+                    )
+                else:
+                    max_attempts = self._max_attempts()
+                    for tid in group_entry["task_ids"]:
+                        if tid in session.tasks:
+                            task = session.tasks[tid]
+                            task.attempts_failed += 1
+                            if task.attempts_failed >= max_attempts:
+                                task.state = TaskStatus.WAITING_DECISION
+                                task.decision_kind = DecisionKind.RETRY_EXHAUSTED
+                            else:
+                                task.state = TaskStatus.FAILED
+                                add_rework_delay(task, self.config)
             elif verdict == "SUSPENDED_REQ_DEFECT":
                 for item in receipt.get("requirement_defects") or []:
                     tid = item["task_id"]
@@ -1517,9 +1806,29 @@ class OrchestratorEngine:
             rec_entry = state["dispatched"].get(group_id)
             if not rec_entry or rec_entry.get("status") != "TECH_ACCEPTED":
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未通过 E8 技术接收，无法生效。")
+            group_entry = state["plan"]["groups"].get(group_id) or {}
             receipt = rec_entry["receipt"]
-            if receipt.get("verification_mode") == "mock" and not self.is_mock_mode():
-                raise OrchestratorError("ERR_EXEC_CONFLICT", "当前为真实验收模式，Mock 模式的 E8 回执需要重新接收。")
+            if receipt.get("verification_mode") == "mock" and not (
+                self._allow_mock_test_verification() or self.is_mock_mode()
+            ):
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "当前非显式测试模式，Mock 模式的 E8 回执不可生效，请以真实验收重新接收。",
+                )
+            # 人工抽检门禁：组内存在待抽检任务时禁止直接生效，必须先经 G2 显式放行。
+            pending_spot = [
+                tid
+                for tid in group_entry.get("task_ids", [])
+                if tid in session.tasks
+                and session.tasks[tid].state == TaskStatus.WAITING_DECISION
+                and session.tasks[tid].decision_kind == DecisionKind.SPOT_CHECK
+            ]
+            if pending_spot:
+                raise OrchestratorError(
+                    "ERR_GATE_NOT_READY",
+                    f"执行组 {group_id} 有待人工抽检任务 {pending_spot}，需先经 G2 approve_spot_check 放行后才能生效。",
+                    {"group_id": group_id, "pending_spot_check": pending_spot},
+                )
             if integration_commit and receipt.get("candidate_commit") != integration_commit:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "候选提交哈希与技术回执不符。")
             if integration_base and receipt.get("integration_base") != integration_base:
@@ -1589,6 +1898,7 @@ class OrchestratorEngine:
                 "check_version": receipt.get("check_version"),
                 "activated_at": rec_entry["activated_at"],
                 "approved_by": actor,
+                "audit_id": f"milestone-{group_id}-{rec_entry['activated_at']}",
             }
             self.channel.send_event(project_id, session.spec_version, "project_review_result", milestone_payload, actor=actor)
             self._save_e1_e8_state(project_id, state)
@@ -1615,10 +1925,16 @@ class OrchestratorEngine:
             _, head_commit, head_tree, _ = self._git_head_and_tree(project_id)
             qa_cfg = self.qa_registry.get_qa_spec()
             is_mock = self.is_mock_mode()
+            # 上游执行组若是以 mock 回执接收/生效的，整条交付链就是 mock 产物：
+            # 即使此刻 L2 QA 已切到 live，QA-FINAL 也必须如实标记为 mock 且不可发布。
+            mock_groups = _mock_verified_groups(self._load_e1_e8_state(session, bundle))
             qa_task.state = TaskStatus.WAITING_VERIFY
             self.store.save_session(session)
 
         # Execute full-project verification on a clean read-only checkout of main
+        l2_error: Optional[Dict[str, Any]] = None
+        deliverable_audit: Dict[str, Any] = {}
+        reviewed_files: List[str] = []
         with self.workspace_mgr.isolated_checkout(project_id, head_commit or "HEAD", prefix="qafinal-") as checkout_dir:
             manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
             l1_rep = run_level1_checks(
@@ -1641,24 +1957,112 @@ class OrchestratorEngine:
                 candidate_tree=head_tree,
                 integration_base=head_commit,
             )
-            qa_ctx = pack_task_context(session, bundle, qa_task)
-            l2_rep = run_level2_qa(
-                qa_task,
-                qa_ctx,
-                l1_rep,
-                bundle,
-                checkout_dir,
-                changed_files=[],
-                is_mock_mode=is_mock,
-                qa_config=qa_cfg,
+            reviewed_files = sorted(
+                p.relative_to(checkout_dir).as_posix()
+                for p in checkout_dir.rglob("*")
+                if p.is_file()
+                and p.parts
+                and p.relative_to(checkout_dir).parts[0] in ("game", "contracts")
+                and ".git" not in p.parts
             )
+            deliverable_audit = audit_deliverable(session, checkout_dir)
+            qa_ctx = pack_task_context(session, bundle, qa_task)
+            try:
+                l2_rep = run_level2_qa(
+                    qa_task,
+                    qa_ctx,
+                    l1_rep,
+                    bundle,
+                    checkout_dir,
+                    changed_files=reviewed_files,
+                    is_mock_mode=is_mock,
+                    qa_config=qa_cfg,
+                )
+            except Exception as exc:
+                l2_error = {
+                    "error_code": getattr(exc, "code", type(exc).__name__),
+                    "message": self.guard.redact_text(getattr(exc, "message", str(exc))),
+                    "details": self.guard.redact_obj(getattr(exc, "details", {}) or {}),
+                }
+                logger.warning("QA-FINAL L2 model call failed [project=%s]: %s", project_id, l2_error["message"])
+                l2_rep = Level2Report(
+                    decision="FAIL",
+                    reviewer_model=str(qa_cfg.get("model") or "l2-qa"),
+                    findings=[],
+                    notes=f"L2 QA 模型调用失败：{l2_error['message']}",
+                )
 
+        verification_mode = "mock" if (is_mock or mock_groups) else "real"
+        blocking_reasons: List[str] = []
+        release_blockers: List[str] = []
+        verification_notes: List[str] = []
+
+        def _mark_mock_only(reason: str) -> None:
+            # Mock/非真实证据：在 --mock 调试模式下只影响 release_eligible，不阻断调试用 passed；
+            # 真实模式（或 live 编排混入 mock 上游）仍作为 passed 阻断项，避免假绿。
+            if is_mock:
+                release_blockers.append(reason)
+            else:
+                blocking_reasons.append(reason)
+
+        if not l1_rep.passed:
+            blocking_reasons.append("l1_checks_failed")
+        if not bs_ok:
+            blocking_reasons.append("build_smoke_failed")
+        if l2_rep.decision != "PASS":
+            blocking_reasons.append("l2_qa_not_passed")
+        if is_mock:
+            release_blockers.append("mock_mode_not_release_eligible")
+            verification_notes.append("mock_mode_debug_verification: passed 仅用于设计者调试，不可发布")
+        if mock_groups:
+            _mark_mock_only(
+                "upstream_mock_verification:" + ",".join(sorted(mock_groups)[:4])
+            )
+        if any(rec.result == "NOT_RUN" for rec in l1_rep.check_records):
+            blocking_reasons.append("l1_check_not_run")
+        if l1_rep.manual_required:
+            blocking_reasons.append(
+                "l1_manual_required:" + ",".join(str(x) for x in l1_rep.manual_required[:3])
+            )
+        scenario_records = [
+            rec for rec in l1_rep.check_records if str(rec.check_id).endswith("SCENARIO.REPLAY")
+        ]
+        for rec in scenario_records:
+            if rec.run_mode != "REAL" or rec.result != "PASS":
+                _mark_mock_only(
+                    f"scenario_replay_not_real:{rec.check_id}:{rec.result}/{rec.run_mode}"
+                )
+        if bs_rec.result != "PASS" or bs_rec.run_mode != "REAL":
+            _mark_mock_only(f"build_smoke_not_real:{bs_rec.result}/{bs_rec.run_mode}")
+        if str(l2_rep.reviewer_model or "").lower().startswith("mock"):
+            _mark_mock_only("l2_qa_mock_reviewer")
+        if not reviewed_files or len(reviewed_files) == 0:
+            blocking_reasons.append("l2_qa_reviewed_zero_files")
+        for err in deliverable_audit.get("errors") or []:
+            blocking_reasons.append(f"deliverable:{err}")
+        profile = session.tech_profile
+        engine_selection = {
+            "engine_plugin_id": getattr(profile, "engine_plugin_id", None),
+            "source": getattr(profile, "engine_selection_source", None),
+            "reason": getattr(profile, "engine_selection_reason", None),
+            "valid": bool(
+                profile is not None
+                and getattr(profile, "engine_plugin_id", None)
+                and getattr(profile, "engine_selection_source", None)
+                not in (None, "", "auto_builtin_fallback", "legacy_default")
+                and deliverable_audit.get("checks", {}).get("engine_plugin_registered") is True
+            ),
+        }
+        if not engine_selection["valid"]:
+            blocking_reasons.append("engine_selection_not_traceable")
         passed = bool(
             l1_rep.passed
             and bs_ok
             and l2_rep.decision == "PASS"
-            and (is_mock or not any(rec.result == "NOT_RUN" for rec in l1_rep.check_records))
-            and not (bs_rec.result == "NOT_RUN" and not is_mock)
+            and not blocking_reasons
+        )
+        release_eligible = bool(
+            passed and verification_mode == "real" and not release_blockers
         )
         report_payload = {
             "schema_version": "qa_final_report/v2",
@@ -1667,14 +2071,24 @@ class OrchestratorEngine:
             "head_commit": head_commit,
             "head_tree": head_tree,
             "passed": passed,
-            "verification_mode": "mock" if is_mock else "real",
+            "release_eligible": release_eligible,
+            "blocking_reasons": blocking_reasons,
+            "release_blockers": release_blockers,
+            "verification_notes": verification_notes,
+            "verification_mode": verification_mode,
+            "upstream_mock_groups": sorted(mock_groups),
             "e7_e8_cannot_replace_qa_final_or_g4": True,
             "l1_report": l1_rep.model_dump(mode="json"),
             "build_smoke": bs_rec.model_dump(mode="json"),
             "build_smoke_log_path": bs_log,
             "l2_report": l2_rep.model_dump(mode="json"),
+            "l2_reviewed_files_count": len(reviewed_files),
+            "deliverable_audit": deliverable_audit,
+            "engine_selection": engine_selection,
             "verified_at": utc_now_iso(),
         }
+        if l2_error is not None:
+            report_payload["l2_error"] = l2_error
 
         with self._lock:
             session = self._load_session(project_id)
@@ -1687,6 +2101,8 @@ class OrchestratorEngine:
             ):
                 passed = False
                 report_payload["passed"] = False
+                report_payload["release_eligible"] = False
+                report_payload["blocking_reasons"] = [*blocking_reasons, "main_changed_or_dirty_during_qa_final"]
                 report_payload["stale_reason"] = "main_changed_or_dirty_during_qa_final"
             report_ref = self.store.write_evidence_json(
                 project_id, "QA_FINAL_REPORT", f"qa_final_{session.spec_version}.json", report_payload
@@ -1701,13 +2117,36 @@ class OrchestratorEngine:
                 qa_task.attempts_failed += 1
             session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
             self.store.save_session(session)
+            if l2_error is not None:
+                self._emit(
+                    session,
+                    "QA_FINAL_L2_MODEL_FAILED",
+                    task_id="QA-FINAL",
+                    payload={"error": l2_error, "report_ref": report_ref},
+                )
             self._emit(
                 session,
                 "QA_FINAL_COMPLETED",
                 task_id="QA-FINAL",
-                payload={"passed": passed, "report_ref": report_ref, "project_state": session.project_state.value},
+                payload={
+                    "passed": passed,
+                    "report_ref": report_ref,
+                    "project_state": session.project_state.value,
+                    "blocking_reasons": report_payload.get("blocking_reasons", []),
+                    **({"l2_error": l2_error} if l2_error is not None else {}),
+                },
             )
-            return {"passed": passed, "report_ref": report_ref, "project_state": session.project_state.value, "report": report_payload}
+            result: Dict[str, Any] = {
+                "passed": passed,
+                "release_eligible": report_payload["release_eligible"],
+                "verification_mode": verification_mode,
+                "report_ref": report_ref,
+                "project_state": session.project_state.value,
+                "report": report_payload,
+            }
+            if l2_error is not None:
+                result["l2_error"] = l2_error
+            return result
 
     def control(self, project_id: str, action: str) -> Dict[str, Any]:
         with self._lock:

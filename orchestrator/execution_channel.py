@@ -27,6 +27,7 @@ from se_contracts.hashing import stable_json_sha256
 from se_contracts.protocol import (
     ENVELOPE_KEYS,
     FILENAME_RE,
+    INTERFACE_VERSION_V2,
     INTERFACE_VERSION_V3,
     MAX_MESSAGE_BYTES,
     PROTOCOL_V2,
@@ -34,6 +35,11 @@ from se_contracts.protocol import (
     SUPPORTED_PROTOCOLS,
     ArtifactBlobStore,
     payload_bytes,
+    protocol_key_from_env,
+    protocol_key_material,
+    protocol_signature_required,
+    sign_event_envelope,
+    verify_event_envelope,
 )
 from se_contracts.schemas import OrchestratorError
 from se_contracts.state_owner import utc_now_iso
@@ -290,6 +296,8 @@ class HttpExecutionChannel(ExecutionChannel):
     """HTTP bridge client to a standalone execution_app.py instance."""
 
     mode = "http"
+    DEFAULT_POLL_LIMIT = 100
+    DEFAULT_MAX_POLL_PAGES = 1000
 
     def __init__(
         self,
@@ -298,11 +306,28 @@ class HttpExecutionChannel(ExecutionChannel):
         blob_root: Optional[Path] = None,
         shared_blob_mode: bool = False,
         timeout_sec: float = 30.0,
+        protocol_key: Optional[Any] = None,
+        key_envs: Optional[Tuple[str, ...]] = None,
+        require_incoming_signature: Optional[bool] = None,
+        page_limit: int = DEFAULT_POLL_LIMIT,
+        max_pages: int = DEFAULT_MAX_POLL_PAGES,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.blob_store = ArtifactBlobStore(blob_root) if blob_root else None
         self.shared_blob_mode = bool(shared_blob_mode and self.blob_store is not None)
         self.timeout_sec = float(timeout_sec)
+        if protocol_key is None:
+            self.protocol_key = protocol_key_from_env(key_envs)
+        else:
+            self.protocol_key = protocol_key_material(protocol_key)
+        self.require_incoming_signature = protocol_signature_required(explicit=require_incoming_signature)
+        self.page_limit = max(1, min(int(page_limit), 100))
+        self.max_pages = max(1, int(max_pages))
+        self._poll_cursors: Dict[Tuple[str, str], int] = {}
+        self._max_seen_seq: Dict[Tuple[str, str], int] = {}
+        self._pending_valid: Dict[Tuple[str, str], Dict[int, str]] = {}
+        self._rejected_seqs: Dict[Tuple[str, str], set] = {}
+        self.rejected_messages: List[Dict[str, Any]] = []
         self._api_base = (
             f"{self.base_url}/api"
             if self.base_url.endswith("/execution")
@@ -412,6 +437,8 @@ class HttpExecutionChannel(ExecutionChannel):
             "payload": payload,
         }
         wire_attachment = self._inline_attachment(attachment)
+        if self.protocol_key:
+            event = sign_event_envelope(event, wire_attachment, self.protocol_key)
         body = {"event": event, "attachment": wire_attachment}
         if len(payload_bytes(body)) > MAX_MESSAGE_BYTES:
             raise OrchestratorError("ERR_EXEC_CONFLICT", "HTTP 协议消息超过 16 MiB 上限。")
@@ -420,31 +447,208 @@ class HttpExecutionChannel(ExecutionChannel):
         )
         return {"queue_sequence": result.get("sequence"), "event": event, "attachment": wire_attachment}
 
-    def poll_incoming(self, project_id: str, spec_version: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    @staticmethod
+    def _cursor_key(project_id: str, spec_version: str) -> Tuple[str, str]:
+        return (project_id, spec_version)
+
+    def poll_cursor(self, project_id: str, spec_version: str) -> int:
+        """Return the persisted resolved-prefix cursor for tests/observability."""
+        return self._poll_cursors.get(self._cursor_key(project_id, spec_version), 0)
+
+    def _advance_cursor(self, key: Tuple[str, str]) -> None:
+        max_seen = self._max_seen_seq.get(key, 0)
+        pending = self._pending_valid.get(key) or {}
+        if pending:
+            # Stop just before the oldest protocol-valid message that has not
+            # been acknowledged yet, so ack failures are retried on next poll.
+            target = max(0, min(pending) - 1)
+        else:
+            # Every fetched message is either acknowledged or quarantined
+            # (protocol-rejected); skip past all of them.
+            target = max_seen
+        if target > self._poll_cursors.get(key, 0):
+            self._poll_cursors[key] = target
+
+    def _validate_incoming_message(
+        self,
+        raw: Dict[str, Any],
+        project_id: str,
+        spec_version: str,
+        sequence: int,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], Optional[str]]:
+        """Return (message, reason, event_id) for one polled L3 protocol message."""
+        event_raw = raw.get("event")
+        attachment = raw.get("attachment")
+        event_id = event_raw.get("event_id") if isinstance(event_raw, dict) else None
+        event_id = event_id if isinstance(event_id, str) and event_id else None
+        if not isinstance(event_raw, dict):
+            return None, "轮询消息缺少 event 对象。", event_id
+        if not isinstance(attachment, dict):
+            return None, "轮询消息 attachment 不是对象。", event_id
         try:
-            result = self._request(
-                "GET", f"/projects/{self._quote(project_id)}/execution/protocol/poll?after_seq=0&limit=100"
+            event = verify_event_envelope(
+                event_raw,
+                attachment,
+                self.protocol_key,
+                require_signature=self.require_incoming_signature,
+                label="执行层协议消息",
             )
         except OrchestratorError as exc:
-            return [], [{"reason": exc.message}]
-        messages = result.get("messages") if isinstance(result.get("messages"), list) else []
-        matched = [
-            m
-            for m in messages
-            if isinstance(m, dict)
-            and isinstance(m.get("event"), dict)
-            and m["event"].get("project_id") == project_id
-            and m["event"].get("spec_version") == spec_version
-        ]
-        return matched, []
+            return None, exc.message, event_id
+        if set(event) != ENVELOPE_KEYS:
+            return None, "执行层协议消息信封字段非法。", event_id
+        if not isinstance(event.get("payload"), dict):
+            return None, "执行层协议消息 payload 不是对象。", event_id
+        if event.get("source") != "execution":
+            return None, "执行层协议消息来源非法。", event_id
+        if (
+            not isinstance(event.get("event_type"), str)
+            or event["event_type"] not in ROUTES_V2["execution"]
+        ):
+            return None, "执行层协议消息事件类型非法。", event_id
+        if event.get("interface_version") not in (INTERFACE_VERSION_V2, INTERFACE_VERSION_V3):
+            return None, "执行层协议消息接口版本非法。", event_id
+        if event.get("project_id") != project_id or event.get("spec_version") != spec_version:
+            return None, "执行层协议消息项目或规格版本不匹配。", event_id
+        if not isinstance(event.get("event_id"), str) or not event["event_id"]:
+            return None, "执行层协议消息缺少 event_id。", event_id
+        if not isinstance(event.get("emitted_by"), str) or not event["emitted_by"]:
+            return None, "执行层协议消息缺少 emitted_by。", event_id
+        if not isinstance(event.get("emitted_at"), str) or not event["emitted_at"]:
+            return None, "执行层协议消息缺少 emitted_at。", event_id
+        expected_digest = stable_json_sha256({"event": event_raw, "attachment": attachment})
+        raw_digest = raw.get("digest")
+        if raw_digest is not None:
+            if not isinstance(raw_digest, str) or not hmac.compare_digest(raw_digest, expected_digest):
+                return None, "执行层协议消息摘要校验失败。", event_id
+        message = {
+            "sequence": sequence,
+            "event": event,
+            "attachment": attachment,
+            "digest": expected_digest,
+        }
+        return message, None, event_id
+
+    def poll_incoming(self, project_id: str, spec_version: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        key = self._cursor_key(project_id, spec_version)
+        cursor = self._poll_cursors.get(key, 0)
+        page_cursor = cursor
+        matched: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        seen_in_call: set = set()
+        rejected_for_key = self._rejected_seqs.setdefault(key, set())
+        pending_for_key = self._pending_valid.setdefault(key, {})
+        limit = self.page_limit
+        pages = 0
+
+        while True:
+            if pages >= self.max_pages:
+                errors.append({"reason": f"协议轮询分页超过上限 {self.max_pages}，已中止。", "rejected": False})
+                break
+            pages += 1
+            try:
+                result = self._request(
+                    "GET",
+                    f"/projects/{self._quote(project_id)}/execution/protocol/poll"
+                    f"?after_seq={page_cursor}&limit={limit}",
+                )
+            except OrchestratorError as exc:
+                errors.append({"reason": exc.message})
+                break
+            raw_messages = result.get("messages")
+            if not isinstance(raw_messages, list):
+                errors.append({"reason": "执行层轮询响应缺少 messages 列表。", "rejected": True})
+                break
+            if not raw_messages:
+                break
+            has_more = result.get("has_more") if isinstance(result.get("has_more"), bool) else None
+            page_max = page_cursor
+            for raw in raw_messages:
+                if not isinstance(raw, dict):
+                    errors.append({"reason": "轮询消息不是 JSON 对象。", "rejected": True})
+                    continue
+                sequence = raw.get("sequence")
+                if type(sequence) is not int or sequence <= 0:
+                    errors.append({"reason": "轮询消息缺少合法 sequence。", "rejected": True})
+                    continue
+                if sequence > page_max:
+                    page_max = sequence
+                if sequence <= cursor or sequence in seen_in_call:
+                    continue
+                seen_in_call.add(sequence)
+                if sequence in rejected_for_key:
+                    # Already quarantined in an earlier poll; never let it
+                    # consume the page window again.
+                    continue
+                message, reason, event_id = self._validate_incoming_message(
+                    raw, project_id, spec_version, sequence
+                )
+                if message is not None:
+                    matched.append(message)
+                    pending_for_key[sequence] = message["event"]["event_id"]
+                    continue
+                rejected = {
+                    "sequence": sequence,
+                    "reason": reason or "执行层协议消息非法。",
+                    "rejected": True,
+                    "quarantined": True,
+                }
+                if event_id:
+                    rejected["event_id"] = event_id
+                errors.append(rejected)
+                rejected_for_key.add(sequence)
+                self.rejected_messages.append(
+                    {
+                        "project_id": project_id,
+                        "spec_version": spec_version,
+                        **rejected,
+                    }
+                )
+                if len(self.rejected_messages) > 1000:
+                    del self.rejected_messages[:500]
+            if page_max > self._max_seen_seq.get(key, 0):
+                self._max_seen_seq[key] = page_max
+            if page_max <= page_cursor:
+                errors.append({"reason": "协议轮询游标未推进，已中止分页。", "rejected": False})
+                break
+            page_cursor = page_max
+            if has_more is False:
+                break
+            if has_more is True:
+                continue
+            if len(raw_messages) < limit:
+                break
+            # No explicit has_more: a full page may have more rows.
+        self._advance_cursor(key)
+        return matched, errors
+
+    def _mark_acked(
+        self,
+        project_id: str,
+        spec_version: str,
+        event_id: str,
+        sequence: Optional[int] = None,
+    ) -> None:
+        key = self._cursor_key(project_id, spec_version)
+        pending = self._pending_valid.get(key)
+        if pending:
+            if not isinstance(sequence, int) or sequence not in pending:
+                sequence = next((seq for seq, eid in pending.items() if eid == event_id), None)
+            if isinstance(sequence, int):
+                pending.pop(sequence, None)
+        self._advance_cursor(key)
 
     def ack_incoming(self, project_id: str, spec_version: str, message: Dict[str, Any]) -> None:
         event = message.get("event") if isinstance(message, dict) else None
         event_id = event.get("event_id") if isinstance(event, dict) else None
         if not isinstance(event_id, str) or not event_id:
             raise OrchestratorError("ERR_EXEC_CONFLICT", "待确认的协议消息缺少 event_id。")
+        sequence = message.get("sequence") if isinstance(message, dict) else None
+        if type(sequence) is not int:
+            sequence = None
         self._request(
             "POST",
             f"/projects/{self._quote(project_id)}/execution/protocol/ack",
             {"event_id": event_id},
         )
+        self._mark_acked(project_id, spec_version, event_id, sequence)

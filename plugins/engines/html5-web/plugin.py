@@ -258,6 +258,7 @@ const errors = [];
 function walk(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(full, out);
     else out.push(full);
@@ -265,102 +266,676 @@ function walk(dir, out = []) {
   return out;
 }
 
-const scripts = [...walk(path.join(root, "src")), ...walk(path.join(root, "tools"))]
-  .filter((f) => /\.(m?js)$/i.test(f));
+function rel(file) {
+  return path.relative(root, file).replaceAll("\\", "/");
+}
 
-for (const file of scripts) {
+function emit(payload) {
+  process.stdout.write(
+    JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")) + "\n"
+  );
+}
+
+const checkedScripts = new Set();
+function checkSyntax(file) {
+  const key = path.resolve(file);
+  if (checkedScripts.has(key)) return true;
+  checkedScripts.add(key);
   const res = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
   if (res.status !== 0) {
-    errors.push(`${path.relative(root, file).replaceAll("\\", "/")}: ${(res.stderr || res.stdout || "").trim().slice(0, 400)}`);
+    errors.push(`${rel(file)}: JS 语法检查失败: ${(res.stderr || res.stdout || "").trim().slice(0, 400)}`);
+    return false;
+  }
+  return true;
+}
+
+// 1. index.html 必须存在且引用的本地脚本/样式真实存在；脚本语法通过 node --check
+const indexHtml = path.join(root, "index.html");
+if (!fs.existsSync(indexHtml)) {
+  errors.push("缺少 game/index.html 入口页面");
+} else {
+  const html = fs.readFileSync(indexHtml, "utf-8");
+  if (!html.trim()) errors.push("game/index.html 为空");
+  const refRe = /<(?:script|link)\b[^>]*\b(?:src|href)\s*=\s*["']([^"']+)["'][^>]*>/gi;
+  let match;
+  let scriptRefs = 0;
+  while ((match = refRe.exec(html))) {
+    const raw = match[1].trim();
+    if (!raw || /^(?:https?:)?\/\//i.test(raw) || /^(?:data|blob|mailto):/i.test(raw) || raw.startsWith("#")) continue;
+    const clean = raw.split(/[?#]/)[0];
+    const resolved = path.resolve(root, clean.replace(/^\.\//, "").replace(/^\//, ""));
+    if (resolved !== root && !resolved.startsWith(root + path.sep)) {
+      errors.push(`game/index.html 引用越界: ${raw}`);
+      continue;
+    }
+    if (!fs.existsSync(resolved) || fs.statSync(resolved).isDirectory()) {
+      errors.push(`game/index.html 引用的资源不存在: ${raw}`);
+      continue;
+    }
+    if (/\.(m?js)$/i.test(clean)) {
+      scriptRefs += 1;
+      checkSyntax(resolved);
+    }
+  }
+  if (!scriptRefs) errors.push("game/index.html 未引用任何本地 JavaScript 脚本");
+}
+
+// 2. src/ 与 tools/ 下全部 JS/MJS 语法检查
+for (const file of [...walk(path.join(root, "src")), ...walk(path.join(root, "tools"))]) {
+  if (/\.(m?js)$/i.test(file)) checkSyntax(file);
+}
+
+// 3. src/、data/、tests/ 下全部 JSON 可解析
+const parsedJsonFiles = [];
+for (const file of [
+  ...walk(path.join(root, "src")),
+  ...walk(path.join(root, "data")),
+  ...walk(path.join(root, "tests")),
+]) {
+  if (!/\.json$/i.test(file)) continue;
+  try {
+    JSON.parse(fs.readFileSync(file, "utf-8"));
+    parsedJsonFiles.push(rel(file));
+  } catch (err) {
+    errors.push(`${rel(file)}: JSON 无效 (${err.message})`);
   }
 }
 
-if (!fs.existsSync(path.join(root, "index.html"))) errors.push("缺少 game/index.html 入口页面");
+// 4. package.json scripts 中引用的本地 node 脚本必须真实存在（禁止悬空目标）
+const pkgPath = path.join(root, "package.json");
+if (fs.existsSync(pkgPath)) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf-8"));
+    const scripts = pkg && typeof pkg.scripts === "object" ? pkg.scripts : {};
+    for (const [name, cmd] of Object.entries(scripts)) {
+      if (typeof cmd !== "string") continue;
+      const nodeRe = /\bnode\s+(?:\.\/)?([^\s"'|&;]+)/g;
+      let m;
+      while ((m = nodeRe.exec(cmd))) {
+        const target = m[1];
+        if (!target || target.startsWith("-") || /^[a-z]+:/i.test(target)) continue;
+        if (!/\.(?:m?js|cjs)$/i.test(target) && !target.startsWith("tools/") && !target.startsWith("src/")) continue;
+        if (!fs.existsSync(path.resolve(root, target))) {
+          errors.push(`package.json scripts.${name} 指向不存在的脚本: ${target}`);
+        }
+      }
+    }
+  } catch (err) {
+    errors.push(`game/package.json: JSON 无效 (${err.message})`);
+  }
+}
+
+// 5. 资源索引完整性：src/generated 存在时，四类索引齐全、引用文件真实落盘
+const genDir = path.join(root, "src", "generated");
+let checkedIndexes = 0;
+if (fs.existsSync(genDir)) {
+  const indexFiles = ["narrative_index.json", "art_index.json", "audio_index.json", "modules_registry.json"];
+  for (const fname of indexFiles) {
+    const fpath = path.join(genDir, fname);
+    if (!fs.existsSync(fpath)) {
+      errors.push(`资源索引不完整，缺少 src/generated/${fname}`);
+      continue;
+    }
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(fpath, "utf-8"));
+    } catch (err) {
+      errors.push(`src/generated/${fname}: JSON 无效 (${err.message})`);
+      continue;
+    }
+    checkedIndexes += 1;
+    if (fname === "modules_registry.json") {
+      const mods = data && Array.isArray(data.modules) ? data.modules : null;
+      if (!mods) {
+        errors.push("src/generated/modules_registry.json 缺少 modules 数组");
+        continue;
+      }
+      for (const mod of mods) {
+        const moduleDir = String((mod && mod.module_dir) || "").replace(/^game\//, "").replaceAll("\\", "/");
+        if (!moduleDir) {
+          errors.push("src/generated/modules_registry.json 存在缺少 module_dir 的模块条目");
+          continue;
+        }
+        if (!fs.existsSync(path.join(root, moduleDir, "module_binding.json"))) {
+          errors.push(`资源索引 modules_registry.json 引用的模块绑定不存在: ${moduleDir}module_binding.json`);
+        }
+      }
+    } else {
+      const items = data && Array.isArray(data.items) ? data.items : null;
+      if (!items) {
+        errors.push(`src/generated/${fname} 缺少 items 数组`);
+        continue;
+      }
+      for (const item of items) {
+        const rawFile = String((item && item.file) || "").trim();
+        if (!rawFile) continue;
+        const assetRel = rawFile.replace(/^game\//, "").replaceAll("\\", "/");
+        const assetPath = path.resolve(root, assetRel);
+        if (assetPath !== root && !assetPath.startsWith(root + path.sep)) {
+          errors.push(`src/generated/${fname} 引用越界: ${rawFile}`);
+          continue;
+        }
+        if (!fs.existsSync(assetPath)) {
+          errors.push(`资源索引 ${fname} 引用的资源文件不存在: ${rawFile}`);
+        }
+      }
+    }
+  }
+}
 
 if (errors.length) {
-  console.error(JSON.stringify({ passed: false, checked_scripts: scripts.length, errors }, null, 2));
+  emit({ passed: false, engine: "html5-web", checked_scripts: checkedScripts.size, checked_json: parsedJsonFiles.length, checked_indexes: checkedIndexes, errors });
   process.exit(1);
 }
-console.log(JSON.stringify({ passed: true, checked_scripts: scripts.length, engine: "html5-web" }));
+emit({ passed: true, engine: "html5-web", checked_scripts: checkedScripts.size, checked_json: parsedJsonFiles.length, checked_indexes: checkedIndexes });
 '''
 
 RUN_SMOKE_TESTS_MJS = r'''import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const errors = [];
 
-function mustExist(rel) {
-  if (!fs.existsSync(path.join(root, rel))) errors.push(`缺少 ${rel}`);
+function rel(file) {
+  return path.relative(root, file).replaceAll("\\", "/");
+}
+
+function emit(payload) {
+  process.stdout.write(
+    JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")) + "\n"
+  );
+}
+
+function mustExist(relPath) {
+  if (!fs.existsSync(path.join(root, relPath))) errors.push(`缺少 ${relPath}`);
 }
 
 mustExist("index.html");
 mustExist("src/main.js");
 
-const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf-8");
-if (!/<script[^>]+src=["']\.\/src\/main\.js["']/i.test(indexHtml) && !/src=["']\.\/src\/main\.js["']/i.test(indexHtml)) {
-  errors.push("game/index.html 未引用 ./src/main.js");
+if (fs.existsSync(path.join(root, "index.html"))) {
+  const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf-8");
+  if (!/<script[^>]+src=["']\.\/src\/main\.js["']/i.test(indexHtml) && !/src=["']\.\/src\/main\.js["']/i.test(indexHtml)) {
+    errors.push("game/index.html 未引用 ./src/main.js");
+  }
 }
 
-function walkJson(dir, out = []) {
+function walk(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name.startsWith(".")) continue;
     const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) walkJson(full, out);
-    else if (entry.name.endsWith(".json")) out.push(full);
+    if (entry.isDirectory()) walk(full, out);
+    else out.push(full);
   }
   return out;
 }
 
 let parsedJson = 0;
-for (const file of [...walkJson(path.join(root, "src")), ...walkJson(path.join(root, "data"))]) {
+for (const file of [...walk(path.join(root, "src")), ...walk(path.join(root, "data")), ...walk(path.join(root, "tests"))]) {
+  if (!/\.json$/i.test(file)) continue;
   try {
     JSON.parse(fs.readFileSync(file, "utf-8"));
     parsedJson += 1;
   } catch (err) {
-    errors.push(`${path.relative(root, file).replaceAll("\\", "/")}: JSON 无效 (${err.message})`);
+    errors.push(`${rel(file)}: JSON 无效 (${err.message})`);
   }
 }
 
+// ---- 最小 YAML 子集解析器（PyYAML safe_dump 产出的场景索引足够覆盖）----
+function stripYamlComment(line) {
+  let quote = null;
+  let out = "";
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      out += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < line.length) {
+        out += line[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]))) break;
+    out += ch;
+  }
+  return out.replace(/\s+$/, "");
+}
+
+function splitInline(text) {
+  const parts = [];
+  let cur = "";
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      cur += ch;
+      if (ch === "\\" && quote === '"' && i + 1 < text.length) {
+        cur += text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "[" || ch === "{") depth += 1;
+    if (ch === "]" || ch === "}") depth -= 1;
+    if (ch === "," && depth === 0) {
+      parts.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function findTopColon(text) {
+  let quote = null;
+  let depth = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[" || ch === "{") depth += 1;
+    if (ch === "]" || ch === "}") depth -= 1;
+    if (ch === ":" && depth === 0) return i;
+  }
+  return -1;
+}
+
+function decodeQuoted(text) {
+  const quote = text[0];
+  const inner = text.slice(1, -1);
+  if (quote === "'") return inner.replace(/''/g, "'");
+  try {
+    return JSON.parse(text);
+  } catch (_err) {
+    return inner.replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+}
+
+function parseYamlScalar(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+    return decodeQuoted(s);
+  }
+  if (s === "[]") return [];
+  if (s === "{}") return {};
+  if (s.startsWith("[") && s.endsWith("]")) return splitInline(s.slice(1, -1)).map(parseYamlScalar);
+  if (s.startsWith("{") && s.endsWith("}")) {
+    const obj = {};
+    for (const part of splitInline(s.slice(1, -1))) {
+      const idx = findTopColon(part);
+      if (idx < 0) continue;
+      obj[String(parseYamlScalar(part.slice(0, idx)))] = parseYamlScalar(part.slice(idx + 1));
+    }
+    return obj;
+  }
+  if (/^(?:null|~)$/i.test(s)) return null;
+  if (/^(?:true|yes|on)$/i.test(s)) return true;
+  if (/^(?:false|no|off)$/i.test(s)) return false;
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(s)) return Number(s);
+  return s;
+}
+
+function parseYaml(text) {
+  const rawLines = String(text || "").replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = [];
+  for (const raw of rawLines) {
+    const clean = stripYamlComment(raw);
+    if (!clean.trim()) continue;
+    if (/^\s*(?:---|\.\.\.)\s*$/.test(clean)) continue;
+    const indent = clean.match(/^\s*/)[0].replace(/\t/g, "  ").length;
+    lines.push({ indent, text: clean.trim() });
+  }
+  let idx = 0;
+  const isSeqItem = (t) => t === "-" || t.startsWith("- ");
+  function parseBlock(indent) {
+    if (idx >= lines.length || lines[idx].indent < indent) return null;
+    if (isSeqItem(lines[idx].text)) return parseSeq(lines[idx].indent);
+    return parseMap(lines[idx].indent);
+  }
+  function parseMap(indent) {
+    const obj = {};
+    while (idx < lines.length && lines[idx].indent === indent && !isSeqItem(lines[idx].text)) {
+      const line = lines[idx];
+      const colon = findTopColon(line.text);
+      if (colon < 0) throw new Error(`YAML 行缺少冒号: ${line.text}`);
+      const key = String(parseYamlScalar(line.text.slice(0, colon)));
+      const valRaw = line.text.slice(colon + 1).trim();
+      idx += 1;
+      if (valRaw === "") {
+        if (idx < lines.length && (lines[idx].indent > indent || (lines[idx].indent === indent && isSeqItem(lines[idx].text)))) {
+          obj[key] = parseBlock(lines[idx].indent);
+        } else {
+          obj[key] = null;
+        }
+      } else {
+        obj[key] = parseYamlScalar(valRaw);
+      }
+    }
+    return obj;
+  }
+  function parseSeq(indent) {
+    const arr = [];
+    while (idx < lines.length && lines[idx].indent === indent && isSeqItem(lines[idx].text)) {
+      const rest = lines[idx].text === "-" ? "" : lines[idx].text.slice(2).trim();
+      idx += 1;
+      if (!rest) {
+        if (idx < lines.length && lines[idx].indent > indent) arr.push(parseBlock(lines[idx].indent));
+        else arr.push(null);
+        continue;
+      }
+      const colon = findTopColon(rest);
+      if (colon > 0 && !rest.startsWith("[") && !rest.startsWith("{")) {
+        const obj = {};
+        const key = String(parseYamlScalar(rest.slice(0, colon)));
+        const valRaw = rest.slice(colon + 1).trim();
+        if (valRaw === "") {
+          if (idx < lines.length && (lines[idx].indent > indent || (lines[idx].indent === indent && isSeqItem(lines[idx].text)))) {
+            obj[key] = parseBlock(lines[idx].indent);
+          } else {
+            obj[key] = null;
+          }
+        } else {
+          obj[key] = parseYamlScalar(valRaw);
+        }
+        if (idx < lines.length && lines[idx].indent > indent && !isSeqItem(lines[idx].text)) {
+          Object.assign(obj, parseMap(lines[idx].indent));
+        }
+        arr.push(obj);
+      } else {
+        arr.push(parseYamlScalar(rest));
+      }
+    }
+    return arr;
+  }
+  if (!lines.length) return null;
+  const result = parseBlock(lines[0].indent);
+  if (idx < lines.length) throw new Error(`YAML 存在无法解析的行: ${lines[idx].text}`);
+  return result;
+}
+
+// ---- 发现并真实执行 game/tests/scenarios/<req>/index.yaml|json ----
+const scenarioRoot = path.join(root, "tests", "scenarios");
+const scenarioSources = [];
+if (fs.existsSync(scenarioRoot)) {
+  for (const entry of fs.readdirSync(scenarioRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(scenarioRoot, entry.name);
+    if (entry.isDirectory()) {
+      for (const fname of ["index.yaml", "index.json"]) {
+        const fpath = path.join(full, fname);
+        if (fs.existsSync(fpath)) {
+          scenarioSources.push({ file: fpath, kind: fname.endsWith(".json") ? "json" : "yaml" });
+          break;
+        }
+      }
+    } else if (/\.(?:json|ya?ml)$/i.test(entry.name)) {
+      scenarioSources.push({ file: full, kind: /\.json$/i.test(entry.name) ? "json" : "yaml" });
+    }
+  }
+}
+
+const replayPath = path.join(root, "tools", "scenario_replay.mjs");
+const scenarioResults = [];
+let scenariosFound = 0;
+let scenariosRun = 0;
+
+function collectScenarios(source) {
+  let data;
+  if (source.kind === "json") {
+    data = JSON.parse(fs.readFileSync(source.file, "utf-8"));
+  } else {
+    data = parseYaml(fs.readFileSync(source.file, "utf-8"));
+  }
+  if (data && typeof data === "object" && !Array.isArray(data) && Array.isArray(data.scenarios)) {
+    return data.scenarios;
+  }
+  if (data && typeof data === "object" && !Array.isArray(data) && typeof data.scenario_id === "string") {
+    return [data];
+  }
+  throw new Error(`${rel(source.file)} 缺少 scenarios 数组（或单个 scenario/v1 对象）`);
+}
+
+if (scenarioSources.length && !fs.existsSync(replayPath)) {
+  errors.push("缺少 game/tools/scenario_replay.mjs，无法执行真实验收场景");
+}
+
+let tmpDir = null;
+try {
+  for (const source of scenarioSources) {
+    let scenarios = [];
+    try {
+      scenarios = collectScenarios(source);
+    } catch (err) {
+      errors.push(`${rel(source.file)}: 场景索引解析失败: ${err.message}`);
+      continue;
+    }
+    for (const scenario of scenarios) {
+      scenariosFound += 1;
+      const sid = String((scenario && scenario.scenario_id) || "");
+      const rid = String((scenario && scenario.req_id) || "");
+      if (!scenario || typeof scenario !== "object" || !sid || !rid || !Array.isArray(scenario.steps) || typeof scenario.expect !== "object") {
+        errors.push(`${rel(source.file)}: 场景条目缺少 scenario_id/req_id/steps/expect`);
+        continue;
+      }
+      if (!fs.existsSync(replayPath)) continue;
+      if (!tmpDir) tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "html5-smoke-"));
+      const scenFile = path.join(tmpDir, `${sid.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
+      fs.writeFileSync(scenFile, JSON.stringify(scenario), "utf-8");
+      const proc = spawnSync(process.execPath, [replayPath, scenFile], {
+        cwd: root,
+        encoding: "utf-8",
+        timeout: 30000,
+      });
+      scenariosRun += 1;
+      const rawOut = String(proc.stdout || "").trim();
+      const lastLine = rawOut.split(/\r?\n/).filter((x) => x.trim()).pop() || "";
+      let parsed = null;
+      try {
+        parsed = JSON.parse(lastLine);
+      } catch (_err) {
+        parsed = null;
+      }
+      if (proc.status !== 0) {
+        const detail = String(proc.stderr || rawOut || "").trim().slice(0, 300);
+        errors.push(`${sid}: scenario_replay.mjs 退出码=${proc.status} ${detail}`);
+        scenarioResults.push({ scenario_id: sid, passed: false, exit_code: proc.status });
+        continue;
+      }
+      if (!parsed || typeof parsed !== "object") {
+        errors.push(`${sid}: scenario_replay.mjs 未输出合法 JSON 结果`);
+        scenarioResults.push({ scenario_id: sid, passed: false, exit_code: proc.status });
+        continue;
+      }
+      const ok = parsed.passed === true && String(parsed.scenario_id || "") === sid;
+      const scErrors = Array.isArray(parsed.errors) ? parsed.errors.map(String) : [];
+      if (!ok) {
+        errors.push(`${sid}: 场景回放未通过: ${scErrors.join("; ") || "passed!=true"}`);
+      }
+      scenarioResults.push({ scenario_id: sid, passed: ok, errors: scErrors });
+    }
+  }
+} finally {
+  if (tmpDir) {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch (_err) {
+      // 忽略临时目录清理失败
+    }
+  }
+}
+
+const payload = {
+  passed: errors.length === 0,
+  engine: "html5-web",
+  parsed_json: parsedJson,
+  scenarios_found: scenariosFound,
+  scenarios_run: scenariosRun,
+  scenario_results: scenarioResults,
+  errors,
+};
 if (errors.length) {
-  console.error(JSON.stringify({ passed: false, errors }, null, 2));
+  emit(payload);
   process.exit(1);
 }
-console.log(JSON.stringify({ passed: true, engine: "html5-web", parsed_json: parsedJson }));
+emit(payload);
 '''
 
-PERF_PROBE_MJS = r'''const argv = process.argv.slice(2);
+PERF_PROBE_MJS = r'''import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const argv = process.argv.slice(2);
 function argValue(name, fallback) {
   const idx = argv.indexOf(name);
   return idx >= 0 && idx + 1 < argv.length ? argv[idx + 1] : fallback;
 }
 const fps = Math.max(1, Number(argValue("--fps", "60")) || 60);
 const seconds = Math.max(1, Number(argValue("--seconds", "30")) || 30);
-const budgetMs = 1000 / fps;
-const frames = Math.min(Math.round(fps * seconds), 3600);
-let worstMs = 0;
-for (let i = 0; i < frames; i += 1) {
-  const simulated = 0.2 + ((i * 7) % 13) * 0.04;
-  if (simulated > worstMs) worstMs = simulated;
+
+function emit(payload) {
+  process.stdout.write(
+    JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")) + "\n"
+  );
 }
-console.log(JSON.stringify({
-  passed: worstMs <= budgetMs * 2.5,
-  engine: "html5-web",
-  fps_target: fps,
-  frames,
-  worst_frame_ms: Number(worstMs.toFixed(3)),
-  frame_budget_ms: Number(budgetMs.toFixed(3)),
-}));
-process.exit(worstMs <= budgetMs * 2.5 ? 0 : 1);
+
+const hookCandidates = ["src/perf_probe.mjs", "src/perf_probe.js"];
+const hook = hookCandidates.map((rel) => path.join(root, rel)).find((p) => fs.existsSync(p));
+
+if (!hook) {
+  // 未提供真实性能采样实现时绝不伪造帧耗时数值，显式标记 NOT_RUN/unsupported。
+  // NOT_RUN 绝不报告 passed=true，避免调用方误判为真实通过。
+  emit({
+    passed: false,
+    result: "NOT_RUN",
+    run_mode: "NONE",
+    unsupported: true,
+    engine: "html5-web",
+    fps_target: fps,
+    seconds,
+    reason: "未提供真实性能采样实现（需在 src/perf_probe.mjs 导出 runPerfProbe）；不伪造 worst_frame_ms 等数值。",
+  });
+  process.exit(0);
+}
+
+try {
+  const mod = await import(pathToFileURL(hook).href);
+  const fn = typeof mod.runPerfProbe === "function" ? mod.runPerfProbe : typeof mod.default === "function" ? mod.default : null;
+  if (!fn) {
+    throw new Error("性能采样模块必须导出 runPerfProbe() 或 default 函数");
+  }
+  const result = await fn({ fps, seconds });
+  if (!result || typeof result !== "object" || typeof result.passed !== "boolean" || typeof result.worst_frame_ms !== "number" || !Number.isFinite(result.worst_frame_ms)) {
+    throw new Error("runPerfProbe 必须返回 { passed: boolean, worst_frame_ms: number, ... }");
+  }
+  emit({
+    ...result,
+    result: result.passed ? "PASS" : "FAIL",
+    run_mode: "REAL",
+    engine: "html5-web",
+    fps_target: fps,
+    seconds,
+  });
+  process.exit(result.passed ? 0 : 1);
+} catch (err) {
+  emit({
+    passed: false,
+    result: "FAIL",
+    run_mode: "REAL",
+    engine: "html5-web",
+    errors: [String(err && err.message ? err.message : err)],
+  });
+  process.exit(1);
+}
 '''
 
-SAVE_LOAD_CHECK_MJS = r'''const save = { slot: 1, engine: "html5-web", state: { stage: 2, flags: { talked: true, clues: ["a", "b"] } }, savedAt: "deterministic" };
-const text = JSON.stringify(save);
-const loaded = JSON.parse(text);
-const equal = JSON.stringify(loaded) === text && loaded.state.flags.clues.length === 2;
-console.log(JSON.stringify({ passed: equal, engine: "html5-web", bytes: Buffer.byteLength(text) }));
-process.exit(equal ? 0 : 1);
+SAVE_LOAD_CHECK_MJS = r'''import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL, fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+function emit(payload) {
+  process.stdout.write(
+    JSON.stringify(payload).replace(/[\u007f-\uffff]/g, (ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")) + "\n"
+  );
+}
+const hookCandidates = ["src/save_load.mjs", "src/save_load.js"];
+const hook = hookCandidates.map((rel) => path.join(root, rel)).find((p) => fs.existsSync(p));
+
+if (!hook) {
+  // 未提供真实存读档实现时绝不伪造序列化通过结果，显式标记 NOT_RUN/unsupported。
+  // NOT_RUN 绝不报告 passed=true，避免调用方误判为真实通过。
+  emit({
+    passed: false,
+    result: "NOT_RUN",
+    run_mode: "NONE",
+    unsupported: true,
+    engine: "html5-web",
+    reason: "未提供真实存读档实现（需在 src/save_load.mjs 导出 saveState/loadState）；不伪造存档往返校验。",
+  });
+  process.exit(0);
+}
+
+try {
+  const mod = await import(pathToFileURL(hook).href);
+  if (typeof mod.saveState !== "function" || typeof mod.loadState !== "function") {
+    throw new Error("存读档模块必须导出 saveState() 与 loadState()");
+  }
+  const original = { slot: 1, engine: "html5-web", state: { stage: 2, flags: { talked: true, clues: ["a", "b"] } } };
+  const saved = await mod.saveState(original);
+  if (saved === undefined || saved === null) {
+    throw new Error("saveState() 未返回可序列化存档数据");
+  }
+  if (typeof saved === "string") JSON.parse(saved);
+  const loaded = await mod.loadState(typeof saved === "string" ? saved : JSON.parse(JSON.stringify(saved)));
+  const equal = JSON.stringify(loaded) === JSON.stringify(original) || JSON.stringify(loaded && loaded.state) === JSON.stringify(original.state);
+  emit({
+    passed: equal,
+    result: equal ? "PASS" : "FAIL",
+    run_mode: "REAL",
+    engine: "html5-web",
+    ...(equal ? {} : { errors: ["saveState/loadState 往返后的状态与原始状态不一致"] }),
+  });
+  process.exit(equal ? 0 : 1);
+} catch (err) {
+  emit({
+    passed: false,
+    result: "FAIL",
+    run_mode: "REAL",
+    engine: "html5-web",
+    errors: [String(err && err.message ? err.message : err)],
+  });
+  process.exit(1);
+}
 '''
 
 RENDER_PREVIEW_MJS = r'''import fs from "node:fs";
@@ -370,7 +945,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const target = process.argv[2];
 if (!target) {
-  console.log(JSON.stringify({ passed: true, skipped: true, reason: "未提供 asset_file", engine: "html5-web" }));
+  console.log(JSON.stringify({ passed: false, skipped: true, result: "NOT_RUN", reason: "未提供 asset_file", engine: "html5-web" }));
   process.exit(0);
 }
 const candidates = [

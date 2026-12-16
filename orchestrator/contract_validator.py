@@ -4,15 +4,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from se_contracts.contract_validator import (
+    ALLOWED_CONTRACT_VERSIONS,
+    ALLOWED_SCOPE_TIERS,
+    validate_handoff_for_execution,
+    validate_manifest_integrity,
+)
+
 from .handoff_loader import compute_canonical_sha256, compute_file_sha256
 from .schemas import HandoffBundle, OrchestratorError, SessionState
 
-ALLOWED_CONTRACT_VERSIONS = {
-    "layer1-handoff/v1.0",
-    "layer1-handoff/v1.1",
-    "layer1-handoff/v1.2",
-}
-ALLOWED_SCOPE_TIERS = {"micro_2d", "indie_stylized_2d", "indie_light_25d"}
+__all__ = [
+    "ALLOWED_CONTRACT_VERSIONS",
+    "ALLOWED_SCOPE_TIERS",
+    "ValidationResult",
+    "validate_handoff_bundle",
+    "validate_handoff_for_execution",
+    "validate_manifest_integrity",
+]
 
 
 @dataclass
@@ -76,32 +85,8 @@ def validate_handoff_bundle(
             {"interceptors_passed": ic.model_dump()},
         )
 
-    # A-4 文件完整性（逐文件存在且 sha256 一致）
-    for entry in m.files:
-        rel = entry.path.replace("\\", "/")
-        fpath = (root / rel).resolve()
-        if not fpath.is_relative_to(root) or not fpath.exists() or not fpath.is_file():
-            raise OrchestratorError(
-                "ERR_FILE_HASH_MISMATCH",
-                f"受管文件缺失或路径越界: {rel}",
-                {"path": rel},
-            )
-        actual_sha = compute_file_sha256(fpath)
-        if actual_sha != entry.sha256:
-            raise OrchestratorError(
-                "ERR_FILE_HASH_MISMATCH",
-                f"受管文件 {rel} 哈希校验不通过。",
-                {"path": rel, "expected": entry.sha256, "actual": actual_sha},
-            )
-
-    # A-5 包级规范化哈希
-    actual_canonical = compute_canonical_sha256(m.files)
-    if actual_canonical != m.canonical_sha256:
-        raise OrchestratorError(
-            "ERR_CANONICAL_HASH_MISMATCH",
-            "交接包级 canonical_sha256 校验失败（包内容与清单不一致）。",
-            {"expected": m.canonical_sha256, "actual": actual_canonical},
-        )
+    # A-4 / A-5 文件完整性 + 必需文件清单覆盖 + 包级规范化哈希 + 可疑未列文件扫描（共享校验器）
+    validate_manifest_integrity(root, m, auxiliary_mode=auxiliary_mode, warnings=warnings)
 
     # A-7 体量档位（A-6 Schema 已在 loader 解析时执行）
     if m.scope_tier not in ALLOWED_SCOPE_TIERS:
@@ -207,9 +192,16 @@ def validate_handoff_bundle(
                     f"严格模式下拒绝未列入 manifest.files 的辅助文件: {aux.path}",
                     {"path": aux.path, "kind": aux.kind},
                 )
-            warnings.append(
-                f"WARN_UNHASHED_AUXILIARY_FILE: 辅助文件 {aux.path} ({aux.kind}) 未列入 manifest.files，已按兼容模式加载并记录 sha256:{aux.sha256[:12]}。"
-            )
+            if aux.kind == "adr":
+                warnings.append(
+                    f"WARN_UNHASHED_AUXILIARY_FILE: ADR {aux.path} 未列入 manifest.files，"
+                    f"兼容模式仅记录审计 sha256:{aux.sha256[:12]}，不加载进入业务模型（adr_records）。"
+                )
+            else:
+                warnings.append(
+                    f"WARN_UNHASHED_AUXILIARY_FILE: 辅助文件 {aux.path} ({aux.kind}) 未列入 manifest.files，"
+                    f"兼容模式仅记录审计 sha256:{aux.sha256[:12]}，不加载进入业务模型。"
+                )
 
     # A-11 ADR 悬空引用告警
     valid_adr_targets = seen_req_ids | gdd_ids

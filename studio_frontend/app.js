@@ -20,7 +20,7 @@
     RUNNING: "制作中",
     PAUSED: "已暂停",
     AWAITING_RELEASE: "待封版",
-    RELEASED: "已完成",
+    RELEASED: "已发布",
     APPLYING_DELTA: "更新中",
   };
 
@@ -60,6 +60,9 @@
     l3: null,
     studioStatus: null,
     linksOpen: false,
+    // 项目验收真实性摘要（从 L2 /evidence 与 /session 读取，接口缺省时优雅降级为“未知”）
+    projectEvidence: {},
+    evidenceInFlight: {},
     // 动态模型中心状态
     poolData: null,
     poolModels: [],
@@ -81,6 +84,520 @@
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  /* ==========================================================================
+     界面真实性（UI Truth）：三层有效模式、RELEASED 验收警示、QA-FINAL 摘要
+     ========================================================================== */
+  const MODE_ZH = { live: "实时", mock: "仿真", mixed: "混合", unknown: "未知" };
+  const VERIFICATION_TRUTH_ZH = { real: "真实验收", non_real: "非真实验收", unknown: "验收真实性未知" };
+
+  function modeZh(mode) {
+    return MODE_ZH[String(mode || "").toLowerCase()] || "未知";
+  }
+
+  function modeTone(mode) {
+    const key = String(mode || "").toLowerCase();
+    if (key === "live") {
+      return { color: "var(--ok, #6fbf95)", border: "rgba(108,184,140,0.45)", bg: "rgba(108,184,140,0.12)" };
+    }
+    if (key === "mock") {
+      return { color: "var(--gold-bright, #e0b35c)", border: "rgba(212,180,117,0.55)", bg: "rgba(212,180,117,0.14)" };
+    }
+    if (key === "mixed") {
+      return { color: "#f0b3a6", border: "rgba(196,90,69,0.55)", bg: "rgba(196,90,69,0.14)" };
+    }
+    return { color: "var(--text-muted, #8a8f98)", border: "var(--border, rgba(255,255,255,0.14))", bg: "rgba(255,255,255,0.04)" };
+  }
+
+  function resolveLayerMock(status, name) {
+    const s = status && typeof status === "object" ? status : {};
+    const nested =
+      (s.modes && typeof s.modes === "object" && s.modes) ||
+      (s.layers && typeof s.layers === "object" && s.layers) ||
+      {};
+    const node = nested[name];
+    const candidates = [
+      s[`${name}_mock`],
+      node && typeof node === "object" ? node.mock : node,
+      node && typeof node === "object" ? node.force_mock : undefined,
+      s[`${name}_mode`],
+      s[`${name}_effective_mode`],
+      node && typeof node === "object" ? node.mode : undefined,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "boolean") return candidate;
+      if (typeof candidate === "string") {
+        const low = candidate.toLowerCase();
+        if (low === "mock" || low === "simulation") return true;
+        if (low === "live" || low === "real" || low === "api") return false;
+      }
+    }
+    return null;
+  }
+
+  function resolveEffectiveModes(status) {
+    const s = status && typeof status === "object" ? status : {};
+    const rawMode = String(s.mode || s.overall_mode || "").toLowerCase();
+    const flags = {
+      deliberation: resolveLayerMock(s, "deliberation"),
+      orchestrator: resolveLayerMock(s, "orchestrator"),
+      execution: resolveLayerMock(s, "execution"),
+    };
+    const known = Object.values(flags).filter((v) => typeof v === "boolean");
+    const layers = {};
+    for (const name of ["deliberation", "orchestrator", "execution"]) {
+      const flag = flags[name];
+      const mode = flag === true ? "mock" : flag === false ? "live" : "unknown";
+      layers[name] = { mock: flag, mode, label: modeZh(mode) };
+    }
+    let overall = "unknown";
+    if (known.length === 3) {
+      if (known.every(Boolean)) overall = "mock";
+      else if (known.every((v) => !v)) overall = "live";
+      else overall = "mixed";
+    } else if (known.some(Boolean)) {
+      overall = "mixed";
+    } else if (["live", "mock", "mixed"].includes(rawMode)) {
+      overall = rawMode;
+    }
+    return { overall, overallLabel: modeZh(overall), layers, rawMode };
+  }
+
+  function renderModeIndicatorHtml(status) {
+    const modes = resolveEffectiveModes(status);
+    const tone = modeTone(modes.overall);
+    const layerHtml = [
+      ["L1", "deliberation"],
+      ["L2", "orchestrator"],
+      ["L3", "execution"],
+    ]
+      .map(([short, name]) => {
+        const layer = modes.layers[name];
+        const t = modeTone(layer.mode);
+        return `<span class="studio-mode-layer" data-layer="${name}" data-mode="${esc(layer.mode)}" style="color:${t.color}; margin-left:5px;">${short} ${esc(layer.label)}</span>`;
+      })
+      .join("");
+    return `<span class="studio-mode-overall" data-mode="${esc(modes.overall)}" style="font-weight:600; color:${tone.color};">模式：${esc(modes.overallLabel)}</span>${layerHtml}`;
+  }
+
+  function modeIndicatorTitle(status) {
+    const modes = resolveEffectiveModes(status);
+    return `平台有效模式：${modes.overallLabel}（L1 策划 ${modes.layers.deliberation.label} · L2 编排 ${modes.layers.orchestrator.label} · L3 执行 ${modes.layers.execution.label}）`;
+  }
+
+  function ensureModeIndicator() {
+    if (typeof document === "undefined") return null;
+    const host = document.querySelector(".studio-left");
+    if (!host) return null;
+    let el = document.getElementById("studio-mode-pill");
+    if (!el) {
+      el = document.createElement("span");
+      el.id = "studio-mode-pill";
+      el.className = "studio-mode-pill";
+      el.style.cssText =
+        "display:inline-flex; align-items:center; gap:2px; font-size:11px; padding:2px 9px; border-radius:999px; border:1px solid var(--border); background:rgba(255,255,255,0.04); white-space:nowrap;";
+      host.appendChild(el);
+    }
+    return el;
+  }
+
+  function updateModeIndicator(status) {
+    const el = ensureModeIndicator();
+    if (!el) return;
+    const modes = resolveEffectiveModes(status);
+    const tone = modeTone(modes.overall);
+    el.dataset.mode = modes.overall;
+    el.style.borderColor = tone.border;
+    el.style.background = tone.bg;
+    el.innerHTML = renderModeIndicatorHtml(status);
+    el.title = modeIndicatorTitle(status);
+  }
+
+  function firstPresent(...values) {
+    for (const v of values) {
+      if (v !== undefined && v !== null && v !== "") return v;
+    }
+    return undefined;
+  }
+
+  function normalizeVerificationMode(...values) {
+    for (const v of values) {
+      if (typeof v === "string") {
+        const low = v.toLowerCase();
+        if (low === "real" || low === "live" || low === "api") return "real";
+        if (low === "mock" || low === "simulation") return "mock";
+      }
+    }
+    return "unknown";
+  }
+
+  function projectStateLabel(stateKey, truth) {
+    const base = PROD_STATE_ZH[stateKey] || stateKey || "待启动";
+    if (stateKey === "RELEASED") {
+      if (truth === "non_real") return `${base}（未经真实验收）`;
+      if (truth === "unknown") return `${base}（验收真实性未知）`;
+    }
+    return base;
+  }
+
+  function collectVerificationExtra(session, link) {
+    const s = session && typeof session === "object" ? session : {};
+    const l = link && typeof link === "object" ? link : {};
+    const merged = {};
+    const sources = [
+      s.last_qa_summary,
+      s.qa_final_summary,
+      s.verification_summary,
+      s.release_verification,
+      s.last_verification,
+      l.verification_summary,
+      l.last_qa_summary,
+      l.verification,
+      l.qa_final_summary,
+      l.last_verification,
+    ];
+    for (const src of sources) {
+      if (src && typeof src === "object" && !Array.isArray(src)) Object.assign(merged, src);
+    }
+    return merged;
+  }
+
+  function buildProjectTruthView(pid, stateName, evidence, session, link) {
+    const ev = evidence && typeof evidence === "object" ? evidence : {};
+    const sessRaw =
+      session && typeof session === "object"
+        ? session.session && typeof session.session === "object"
+          ? session.session
+          : session
+        : {};
+    const l = link && typeof link === "object" ? link : {};
+    let report = ev.qa_final_report && typeof ev.qa_final_report === "object" ? ev.qa_final_report : null;
+    if (!report && (ev.verification_mode !== undefined || ev.build_smoke !== undefined || ev.l2_report !== undefined)) {
+      report = ev;
+    }
+    const extra = collectVerificationExtra(sessRaw, l);
+    const r = report || {};
+    const bs =
+      r.build_smoke && typeof r.build_smoke === "object"
+        ? r.build_smoke
+        : extra.build_smoke && typeof extra.build_smoke === "object"
+          ? extra.build_smoke
+          : {};
+    const l2 =
+      r.l2_report && typeof r.l2_report === "object"
+        ? r.l2_report
+        : extra.l2_report && typeof extra.l2_report === "object"
+          ? extra.l2_report
+          : {};
+
+    const modeRaw = firstPresent(
+      r.verification_mode,
+      extra.verification_mode,
+      sessRaw.verification_mode,
+      l.verification_mode,
+      l.l2_verification_mode,
+      l.verification_real === true ? "real" : l.verification_real === false ? "mock" : undefined,
+      l.verified_real === true ? "real" : l.verified_real === false ? "mock" : undefined
+    );
+    const verification_mode = normalizeVerificationMode(modeRaw);
+    const build_smoke_result = String(firstPresent(r.build_smoke_result, bs.result, extra.build_smoke_result) || "").toUpperCase();
+    const build_smoke_run_mode = String(
+      firstPresent(bs.run_mode, r.build_smoke_run_mode, extra.build_smoke_run_mode) || ""
+    ).toUpperCase();
+    const build_smoke_reason = String(
+      firstPresent(
+        bs.evidence && typeof bs.evidence === "object" ? bs.evidence.reason : undefined,
+        bs.reason,
+        r.build_smoke_reason,
+        extra.build_smoke_reason
+      ) || ""
+    );
+    const l2_decision = String(firstPresent(r.l2_decision, l2.decision, extra.l2_decision) || "").toUpperCase();
+    const l2_reviewer = String(
+      firstPresent(r.l2_reviewer, l2.reviewer_model, l2.reviewer, extra.l2_reviewer) || ""
+    );
+    const reviewedRaw = firstPresent(
+      r.l2_reviewed_files_count,
+      r.reviewed_files_count,
+      extra.l2_reviewed_files_count,
+      extra.reviewed_files_count
+    );
+    const reviewedNum = reviewedRaw === undefined || reviewedRaw === null ? NaN : Number(reviewedRaw);
+    const l2_reviewed_files = Number.isFinite(reviewedNum) ? reviewedNum : null;
+    const blockingRaw = firstPresent(r.blocking_reasons, extra.blocking_reasons, sessRaw.blocking_reasons, l.blocking_reasons);
+    const blocking_reasons = Array.isArray(blockingRaw) ? blockingRaw.map((x) => String(x)) : [];
+    const passedRaw = firstPresent(r.passed, extra.passed);
+    const qa_passed = typeof passedRaw === "boolean" ? passedRaw : null;
+    const eligibleRaw = firstPresent(r.release_eligible, extra.release_eligible);
+    const release_eligible = typeof eligibleRaw === "boolean" ? eligibleRaw : null;
+    // 证据目录索引：/evidence 会列出已归档报告文件，即使报告正文未随接口返回
+    const evidenceIndex =
+      (ev.evidence && typeof ev.evidence === "object" && ev.evidence) ||
+      (ev.artifacts && typeof ev.artifacts === "object" && ev.artifacts) ||
+      {};
+    const qaReportFilesRaw = evidenceIndex.QA_FINAL_REPORT;
+    const qa_report_files = Array.isArray(qaReportFilesRaw) ? qaReportFilesRaw.map((x) => String(x)) : [];
+    const report_ref = String(
+      firstPresent(
+        ev.qa_final_report_ref,
+        sessRaw.qa_final_report_ref,
+        r.report_ref,
+        extra.report_ref,
+        qa_report_files[0]
+      ) || ""
+    );
+    const verified_at = String(firstPresent(r.verified_at, extra.verified_at) || "");
+
+    const negatives = [];
+    if (verification_mode === "mock") negatives.push("verification_mode=mock");
+    if (build_smoke_result === "NOT_RUN") negatives.push("build_smoke=NOT_RUN");
+    if (build_smoke_result === "FAIL") negatives.push("build_smoke=FAIL");
+    if (build_smoke_run_mode === "MOCK") negatives.push("build_smoke.run_mode=MOCK");
+    if (l2_reviewer && /mock/i.test(l2_reviewer)) negatives.push("l2_reviewer=mock");
+    if (l2_reviewed_files === 0) negatives.push("l2_reviewed_files=0");
+    if (blocking_reasons.length) negatives.push("blocking_reasons");
+    if (qa_passed === false) negatives.push("qa_passed=false");
+    if (release_eligible === false) negatives.push("release_eligible=false");
+    let truth = "unknown";
+    if (negatives.length) truth = "non_real";
+    else if (verification_mode === "real") truth = "real";
+
+    const has_data = Boolean(
+      report ||
+        verification_mode !== "unknown" ||
+        build_smoke_result ||
+        l2_reviewer ||
+        l2_reviewed_files !== null ||
+        blocking_reasons.length ||
+        qa_passed !== null
+    );
+    const stateKey = stateName || sessRaw.project_state || l.l2_state || "";
+    const truthTone = truth === "real" ? modeTone("live") : truth === "non_real" ? modeTone("mixed") : modeTone("unknown");
+    return {
+      project_id: pid || sessRaw.project_id || l.project_id || "",
+      state: stateKey,
+      stateLabel: projectStateLabel(stateKey, truth),
+      truth,
+      truthLabel: VERIFICATION_TRUTH_ZH[truth],
+      truthColor: truthTone.color,
+      verification_mode,
+      verification_mode_label:
+        verification_mode === "mock" ? "mock（仿真）" : verification_mode === "real" ? "real（真实）" : "未知",
+      build_smoke_result: build_smoke_result || "未知",
+      build_smoke_run_mode,
+      build_smoke_reason,
+      l2_decision: l2_decision || "未知",
+      l2_reviewer: l2_reviewer || "",
+      l2_reviewed_files,
+      blocking_reasons,
+      qa_passed,
+      release_eligible,
+      report_ref,
+      qa_report_files,
+      verified_at,
+      has_data,
+      is_released_unverified: stateKey === "RELEASED" && truth !== "real",
+      negatives,
+    };
+  }
+
+  function renderProjectTruthBanner(view) {
+    const v = view || {};
+    if (!v.project_id) return "";
+    const chipStyle =
+      "padding:1px 7px; border-radius:999px; border:1px solid var(--border); background:rgba(255,255,255,0.04); color:var(--text-sub); white-space:nowrap;";
+    const chips = [];
+    chips.push(
+      `<span class="studio-truth-chip" data-field="verification_mode" style="${chipStyle}">verification_mode：${esc(v.verification_mode_label || "未知")}</span>`
+    );
+    chips.push(
+      `<span class="studio-truth-chip" data-field="qa_final" style="${chipStyle}">QA-FINAL：${
+        v.qa_passed === true ? "通过" : v.qa_passed === false ? "未通过" : "未知"
+      }${v.release_eligible === false ? " · 不可发布" : ""}</span>`
+    );
+    const bsRun = v.build_smoke_run_mode ? `/${esc(v.build_smoke_run_mode)}` : "";
+    const bsReason = v.build_smoke_reason ? `（${esc(v.build_smoke_reason)}）` : "";
+    chips.push(
+      `<span class="studio-truth-chip" data-field="build_smoke" style="${chipStyle}">build_smoke：${esc(v.build_smoke_result || "未知")}${bsRun}${bsReason}</span>`
+    );
+    chips.push(
+      `<span class="studio-truth-chip" data-field="l2_qa" style="${chipStyle}">L2 QA：${esc(
+        v.l2_reviewer || "未知"
+      )} · 核查 ${v.l2_reviewed_files === null || v.l2_reviewed_files === undefined ? "未知" : esc(v.l2_reviewed_files)} 份文件${
+        v.l2_decision && v.l2_decision !== "未知" ? ` · 结论 ${esc(v.l2_decision)}` : ""
+      }</span>`
+    );
+    const blockingText = v.blocking_reasons && v.blocking_reasons.length
+      ? v.blocking_reasons.join("；")
+      : v.has_data
+        ? "无"
+        : "未知";
+    chips.push(
+      `<span class="studio-truth-chip" data-field="blocking_reasons" style="${chipStyle}">blocking_reasons：${esc(blockingText)}</span>`
+    );
+    const warningHtml = v.is_released_unverified
+      ? `<span class="studio-truth-warning" style="font-weight:600; color:${v.truth === "non_real" ? "#f0b3a6" : "var(--gold-bright, #e0b35c)"};">⚠ ${
+          v.truth === "non_real" ? "已发布但未经真实验收" : "已发布但验收真实性未知"
+        }</span>`
+      : "";
+    const unknownHtml = !v.has_data
+      ? v.qa_report_files && v.qa_report_files.length
+        ? `<span class="studio-truth-unknown" style="color:var(--text-muted, #8a8f98);">已归档 QA-FINAL 报告 <code>${esc(
+            v.qa_report_files[0]
+          )}</code>，但接口未返回报告正文，验收真实性：未知</span>`
+        : `<span class="studio-truth-unknown" style="color:var(--text-muted, #8a8f98);">未获取到 QA-FINAL 验收摘要（接口未返回或尚无可信报告），验收真实性：未知</span>`
+      : "";
+    return `<div class="studio-truth-inner" data-truth="${esc(v.truth || "unknown")}" style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; max-width:100%;">
+      <span class="studio-truth-title" style="font-weight:600; color:var(--text);">验收真实性 · ${esc(v.project_id)}</span>
+      <span class="studio-truth-state" data-state="${esc(v.state || "")}">${esc(v.stateLabel || "")}</span>
+      <span class="studio-truth-verdict" style="font-weight:600; color:${esc(v.truthColor || "var(--text-muted)")};">${esc(v.truthLabel || "验收真实性未知")}</span>
+      ${warningHtml}
+      ${chips.join("")}
+      ${unknownHtml}
+    </div>`;
+  }
+
+  function ensureVerificationBanner() {
+    if (typeof document === "undefined") return null;
+    let el = document.getElementById("studio-verification-banner");
+    if (el) return el;
+    const shell = document.querySelector(".studio-shell");
+    const bar = document.querySelector(".studio-bar");
+    if (!shell) return null;
+    el = document.createElement("div");
+    el.id = "studio-verification-banner";
+    el.className = "studio-verification-banner hidden";
+    el.style.cssText =
+      "flex:0 0 auto; padding:6px 18px; font-size:11.5px; border-bottom:1px solid var(--border); background:rgba(12,13,15,0.78);";
+    if (bar && bar.parentNode === shell) shell.insertBefore(el, bar.nextSibling);
+    else shell.insertBefore(el, shell.firstChild);
+    return el;
+  }
+
+  function findActiveProjectId() {
+    return (
+      state.l2?.project_id ||
+      state.l1?.project_id ||
+      state.l3?.project_id ||
+      (state.studioStatus?.links || [])[0]?.project_id ||
+      ""
+    );
+  }
+
+  function truthForLink(item) {
+    const pid = item?.project_id || "";
+    if (!pid) return buildProjectTruthView("", "", null, null, null);
+    const cached = state.projectEvidence[pid] || {};
+    const session = cached.session || (state.l2?.project_id === pid ? state.l2 : null);
+    return buildProjectTruthView(pid, item?.l2_state || session?.project_state || "", cached.evidence, session, item);
+  }
+
+  function applyVerificationBanner(view, noteHtml = "") {
+    const el = ensureVerificationBanner();
+    if (!el) return null;
+    el.classList.remove("hidden");
+    el.innerHTML = `${renderProjectTruthBanner(view)}${noteHtml}`;
+    return el;
+  }
+
+  function renderVerificationBanner() {
+    const el = ensureVerificationBanner();
+    if (!el) return;
+    const pid = findActiveProjectId();
+    if (!pid) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    el.classList.remove("hidden");
+    const cached = state.projectEvidence[pid] || {};
+    const link = (state.studioStatus?.links || []).find((x) => x.project_id === pid) || null;
+    const session = cached.session || (state.l2?.project_id === pid ? state.l2 : null);
+    const stateName = cached.session?.project_state || state.l2?.project_state || link?.l2_state || "";
+    if (!cached.loaded && !cached.error) {
+      el.innerHTML = `<div class="studio-truth-inner" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span style="font-weight:600;">验收真实性 · ${esc(pid)}</span>
+        <span style="color:var(--text-muted);">正在读取最近 QA-FINAL 摘要…（接口未返回时显示“未知”）</span>
+      </div>`;
+      return;
+    }
+    const view = buildProjectTruthView(pid, stateName, cached.evidence, session, link);
+    if (cached.error && !view.has_data) {
+      applyVerificationBanner(
+        view,
+        `<div style="color:var(--text-muted); margin-top:2px;">无法读取验收证据：${esc(cached.error)}（已降级显示为未知）</div>`
+      );
+    } else {
+      applyVerificationBanner(view);
+    }
+  }
+
+  async function fetchProjectEvidence(pid, { force = false } = {}) {
+    if (!pid) return null;
+    const now = Date.now();
+    const cached = state.projectEvidence[pid];
+    const link = (state.studioStatus?.links || []).find((x) => x.project_id === pid) || null;
+    const key = [
+      pid,
+      state.l2?.project_id === pid ? state.l2?.project_state || "" : "",
+      state.l2?.project_id === pid ? state.l2?.spec_version || "" : "",
+      link?.l2_state || "",
+      link?.verification_mode || "",
+    ].join("|");
+    if (!force && cached && cached.key === key && cached.loaded && now - (cached.at || 0) < 20000) return cached;
+    if (cached && cached.loading && cached.key === key) return cached;
+    state.projectEvidence[pid] = { ...(cached || {}), loading: true, key };
+    renderVerificationBanner();
+    const base = `/orchestrator/api/projects/${encodeURIComponent(pid)}`;
+    let evidenceRaw = null;
+    let sessionRaw = null;
+    try {
+      const [evResp, seResp] = await Promise.all([
+        fetch(`${base}/evidence`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(`${base}/session`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+      ]);
+      evidenceRaw = evResp && typeof evResp === "object" ? evResp : null;
+      sessionRaw = seResp && seResp.session && typeof seResp.session === "object" ? seResp.session : null;
+    } catch (_) {
+      evidenceRaw = null;
+      sessionRaw = null;
+    }
+    const failed = !evidenceRaw && !sessionRaw;
+    state.projectEvidence[pid] = {
+      key,
+      at: Date.now(),
+      loaded: true,
+      loading: false,
+      evidence: evidenceRaw,
+      session: sessionRaw,
+      error: failed ? "接口未返回验收证据" : "",
+    };
+    renderVerificationBanner();
+    if (state.linksOpen) renderLinksPopover();
+    renderHeader();
+    return state.projectEvidence[pid];
+  }
+
+  function refreshActiveProjectEvidence(force = false) {
+    const pid = findActiveProjectId();
+    if (!pid) {
+      renderVerificationBanner();
+      return;
+    }
+    void fetchProjectEvidence(pid, { force });
+  }
+
+  function loadLinkEvidenceForLinks() {
+    const links = state.studioStatus?.links || [];
+    const activePid = findActiveProjectId();
+    for (const item of links) {
+      // 只为当前项目与“已发布”项目拉取验收证据，避免项目列表很多时刷屏式请求
+      const worthLoading = item?.project_id && (item.project_id === activePid || item.l2_state === "RELEASED");
+      if (worthLoading) {
+        void fetchProjectEvidence(item.project_id, { force: false });
+      }
+    }
   }
 
   function toast(msg, kind = "ok") {
@@ -177,6 +694,7 @@
 
   function renderHeader() {
     const status = state.studioStatus;
+    updateModeIndicator(status);
     if (status) {
       $("links-count-pill").textContent = String((status.links || []).length);
       $("models-count-pill").textContent = String(status.models_summary?.enabled_count ?? 0);
@@ -210,11 +728,18 @@
     if (l2 && l2.project_id) {
       const gateStr = l2.pending_gates > 0 ? ` · ${l2.pending_gates} 待确认` : "";
       $("l2-status-badge").textContent = `${l2.progress_cp ?? 0}%${gateStr}`;
+      const l2Link = activeLink || (status?.links || []).find((x) => x.project_id === l2.project_id) || { project_id: l2.project_id, l2_state: l2.project_state };
+      const l2Truth = truthForLink(l2Link);
+      $("l2-status-badge").title = projectStateLabel(l2.project_state || l2Link.l2_state || "", l2Truth.truth);
     } else if (status?.orchestrator?.count > 0) {
       const first = status.orchestrator.projects[0];
-      $("l2-status-badge").textContent = PROD_STATE_ZH[first.project_state] || "待启动";
+      const firstLink = (status?.links || []).find((x) => x.project_id === first.project_id);
+      const firstTruth = truthForLink(firstLink || { project_id: first.project_id, l2_state: first.project_state });
+      $("l2-status-badge").textContent = projectStateLabel(first.project_state, firstTruth.truth);
+      $("l2-status-badge").title = firstTruth.truth === "real" ? "验收真实性：真实验收" : `验收真实性：${firstTruth.truthLabel}`;
     } else {
       $("l2-status-badge").textContent = "等待定稿";
+      $("l2-status-badge").title = "";
     }
 
     // L3 徽章
@@ -264,11 +789,18 @@
       return;
     }
 
-    listEl.innerHTML = links
+    const modes = resolveEffectiveModes(state.studioStatus);
+    const modeLineHtml = `<div class="popover-mode-line" data-mode="${esc(modes.overall)}" style="font-size:11px; color:var(--text-sub); padding:0 2px 8px; border-bottom:1px solid var(--border); margin-bottom:2px;">
+      平台有效模式：<strong>${esc(modes.overallLabel)}</strong> · L1 策划 ${esc(modes.layers.deliberation.label)} · L2 编排 ${esc(modes.layers.orchestrator.label)} · L3 执行 ${esc(modes.layers.execution.label)}
+    </div>`;
+
+    listEl.innerHTML = modeLineHtml + links
       .map((item) => {
+        const truth = truthForLink(item);
+        const l2StateLabel = item.l2_state ? projectStateLabel(item.l2_state, truth.truth) : "";
         const l1Text = item.l1_stage ? `策划：${STAGE_SHORT[item.l1_stage] || "进行中"}` : "策划：—";
         const l2Text = item.l2_state
-          ? `制作：${PROD_STATE_ZH[item.l2_state] || "进行中"} (${item.l2_progress_cp}%)`
+          ? `制作：${l2StateLabel} (${item.l2_progress_cp}%)`
           : "制作：未开始";
         const canPush = item.l1_has_frozen_bundle && item.l1_frozen_dir;
         const pushLabel = item.l2_state
@@ -276,16 +808,36 @@
             ? "同步新版 →"
             : "重新同步"
           : "送入制作并启动 →";
+        const warningTag = item.l2_state === "RELEASED" && truth.truth !== "real"
+          ? `<span class="truth-tag" style="font-size:11px; padding:1px 7px; border-radius:999px; border:1px solid ${
+              truth.truth === "non_real" ? "rgba(196,90,69,0.55)" : "var(--border)"
+            }; color:${truth.truth === "non_real" ? "#f0b3a6" : "var(--text-muted)"};">${
+              truth.truth === "non_real" ? "⚠ 未经真实验收" : "验收真实性未知"
+            }</span>`
+          : "";
+        const verifyLine = truth.has_data
+          ? `<div class="link-verification" style="font-size:11px; color:${truth.truth === "non_real" ? "#f0b3a6" : "var(--text-muted)"};">
+              验收：${esc(truth.truthLabel)} · verification_mode ${esc(truth.verification_mode_label)} · build_smoke ${esc(truth.build_smoke_result)}${
+                truth.l2_reviewed_files === null ? "" : ` · L2 核查 ${esc(truth.l2_reviewed_files)} 份文件`
+              }${truth.blocking_reasons.length ? ` · 阻塞：${esc(truth.blocking_reasons.slice(0, 3).join("、"))}` : ""}
+            </div>`
+          : item.l2_state === "RELEASED"
+            ? `<div class="link-verification" style="font-size:11px; color:var(--text-muted);">验收摘要：未知（尚未读取到 QA-FINAL 报告）</div>`
+            : "";
         return `
           <div class="link-row">
             <div class="link-row-top">
               <div><span class="link-title">${esc(item.project_name)}</span></div>
-              <span class="sync-tag ${esc(item.sync_status)}">${esc(SYNC_LABEL[item.sync_status] || "进行中")}</span>
+              <div style="display:flex; align-items:center; gap:6px;">
+                ${warningTag}
+                <span class="sync-tag ${esc(item.sync_status)}">${esc(SYNC_LABEL[item.sync_status] || "进行中")}</span>
+              </div>
             </div>
             <div class="link-meta">
               <span>${esc(l1Text)}</span>
               <span>${esc(l2Text)}</span>
             </div>
+            ${verifyLine}
             <div class="link-actions">
               ${item.l1_stage ? `<button class="studio-btn btn-xs" data-open-l1="${esc(item.project_id)}">策划构思</button>` : ""}
               ${canPush ? `<button class="studio-btn btn-xs gold-outline" data-push-l2="${esc(item.project_id)}" data-push-dir="${esc(item.l1_frozen_dir)}">${pushLabel}</button>` : ""}
@@ -325,16 +877,26 @@
     state.linksOpen = Boolean(open);
     $("links-popover").classList.toggle("hidden", !state.linksOpen);
     $("btn-links-toggle").setAttribute("aria-expanded", String(state.linksOpen));
-    if (state.linksOpen) refreshStudioStatus();
+    if (state.linksOpen) {
+      refreshStudioStatus();
+      loadLinkEvidenceForLinks();
+    }
   }
 
   async function refreshStudioStatus() {
     try {
       state.studioStatus = await apiGet("/api/studio/status");
       renderHeader();
-      if (state.linksOpen) renderLinksPopover();
+      refreshActiveProjectEvidence(false);
+      renderVerificationBanner();
+      if (state.linksOpen) {
+        renderLinksPopover();
+        loadLinkEvidenceForLinks();
+      }
     } catch (_) {
-      /* ignore transient */
+      /* ignore transient, but still surface "unknown" mode instead of stale/blank */
+      updateModeIndicator(state.studioStatus);
+      renderVerificationBanner();
     }
   }
 
@@ -1147,12 +1709,16 @@
       if (msg.type === "studio:l1-state") {
         state.l1 = msg;
         await refreshStudioStatus();
+        refreshActiveProjectEvidence(false);
       } else if (msg.type === "studio:l2-state") {
         state.l2 = msg;
         await refreshStudioStatus();
+        refreshActiveProjectEvidence(false);
       } else if (msg.type === "studio:l3-state") {
         state.l3 = msg;
         renderHeader();
+        refreshActiveProjectEvidence(false);
+        renderVerificationBanner();
       } else if (msg.type === "studio:pushed-to-orchestrator") {
         await refreshStudioStatus();
         switchLayer("orchestrator", { projectId: msg.project_id });
@@ -1190,9 +1756,25 @@
     bindEvents();
     const initLayer = new URLSearchParams(window.location.hash.slice(1)).get("layer") || "deliberation";
     switchLayer(initLayer, { silentHash: true });
+    updateModeIndicator(null);
+    renderVerificationBanner();
     refreshStudioStatus();
     setInterval(refreshStudioStatus, 10000);
   }
 
-  boot();
+  const uiTruthApi = {
+    PROD_STATE_ZH,
+    modeZh,
+    resolveEffectiveModes,
+    renderModeIndicatorHtml,
+    modeIndicatorTitle,
+    updateModeIndicator,
+    projectStateLabel,
+    buildProjectTruthView,
+    renderProjectTruthBanner,
+    applyVerificationBanner,
+    collectVerificationExtra,
+  };
+  if (typeof globalThis !== "undefined") globalThis.__studioUiTruth__ = uiTruthApi;
+  if (typeof document !== "undefined" && typeof window !== "undefined") boot();
 })();

@@ -13,7 +13,9 @@ qa_verifier:
   model: "gpt-4o-mini"
   api_key_env: "OPENAI_API_KEY"
   vision: true
-  timeout_sec: 600
+  timeout_sec: 180                    # 单次 L2 QA 请求超时上限（硬上限 180s）
+  max_attempts: 2                     # 单次 QA 调用的总请求上限（含重试/格式降级，硬上限 4）
+  fallback_model: ""                  # 可选：同角色备用模型（同 provider/api_base/api_key）
 
 policy:
   max_attempts: 3                     # 首次 + 2 次重试（默认兜底）
@@ -75,4 +77,5 @@ execution_integration:
     evidence_archive_subdir: "evidence"
     audio_duration_tolerance_sec: 0.5
     audio_clip_peak_16bit: 32767
-    require_real_e8: false
+    require_real_e8: true
+    deliverable_audit_at_e8: true

@@ -202,7 +202,7 @@ class TestDecoupledArchitecture(unittest.TestCase):
             "policy": {"max_attempts": max_attempts, "human_spot_check": [], "oversized_task_hours": 16},
             "budget": {"project_cost_cap": cost_cap, "project_call_cap": call_cap, "per_attempt_call_cap": 40},
             "estimation": {"mode": "baseline", "rework_ratio": 0.5},
-            "test_mode": {"all_workers_mock": True},
+            "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
         }
         if templates is not None:
             cfg["execution_templates"] = templates
@@ -321,14 +321,26 @@ class TestDecoupledArchitecture(unittest.TestCase):
             engine.activate_milestone("xiyou-nverguo", gid)
         self.assertEqual(engine.get_session("xiyou-nverguo").tasks["INTEG-GDD-M02"].state, TaskStatus.SUCCEEDED)
 
-        # Step 4: Built-in QA-FINAL (zero Worker!) -> AWAITING_RELEASE -> G4 release
+        # Step 4: Built-in QA-FINAL（零 Worker）在显式 mock 模式下如实标记 mock；
+        # mock 调试允许 passed=true，但 release_eligible 恒为 false，G4 必须明确拒绝发布。
         qa_res = engine.run_qa_final("xiyou-nverguo")
-        self.assertTrue(qa_res["passed"], qa_res)
-        self.assertEqual(qa_res["project_state"], "AWAITING_RELEASE")
+        report = qa_res["report"]
+        self.assertEqual(report.get("verification_mode"), "mock", report)
+        self.assertEqual((report.get("build_smoke") or {}).get("result"), "NOT_RUN", report)
+        self.assertIn("mock", str((report.get("l2_report") or {}).get("reviewer_model", "")).lower())
+        self.assertIs(qa_res["passed"], True, f"mock 调试链路应可通过 QA-FINAL: {qa_res}")
+        self.assertIs(report.get("release_eligible"), False, f"mock 验收不得 release_eligible=true: {report}")
+        self.assertIn("mock_mode_not_release_eligible", report.get("release_blockers", []), report)
+        self.assertEqual(qa_res.get("project_state"), "AWAITING_RELEASE", qa_res)
         self.assertTrue(engine.get_session("xiyou-nverguo").qa_final_report_ref)
-
-        sess_rel = engine.apply_gate_decision("xiyou-nverguo", "G4", {"action": "approve_release"})
-        self.assertEqual(sess_rel.project_state, ProjectState.RELEASED)
+        with self.assertRaises(OrchestratorError) as ctx:
+            engine.apply_gate_decision("xiyou-nverguo", "G4", {"action": "approve_release"})
+        self.assertEqual(ctx.exception.code, "ERR_RELEASE_REQUIRES_REAL_VERIFICATION")
+        self.assertNotEqual(
+            engine.get_session("xiyou-nverguo").project_state,
+            ProjectState.RELEASED,
+            "mock 验收报告不得被 G4 发布为 RELEASED",
+        )
 
     def test_03_e1_control_e12_budget_pause_and_delta_upgrade(self) -> None:
         engine, channel = self._make_l2_engine(cost_cap=1.0)
@@ -576,20 +588,42 @@ class TestDecoupledArchitecture(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "ERR_GATE_NOT_READY")
             self.assertIn("未绑定", ctx.exception.message)
 
-            # 生产模式下，版本已匹配但检查包含 NOT_RUN，同样禁止封版。
-            report["head_tree"] = "tree-1"
-            report["verification_mode"] = "real"
-            report["l1_report"] = {"check_records": [{"check_id": "L1", "result": "NOT_RUN"}]}
-            engine.store.write_evidence_json(
-                "xiyou-nverguo", "QA_FINAL_REPORT", "qa_final_gate_test.json", report
-            )
-            engine.qa_registry.force_mock = False
-            engine.qa_registry.apply_settings({"qa_verifier": {"mode": "real"}})
-            self.assertFalse(engine.is_mock_mode())
-            with self.assertRaises(OrchestratorError) as ctx:
-                engine.apply_gate_decision("xiyou-nverguo", "G4", {"action": "approve_release"})
-            self.assertEqual(ctx.exception.code, "ERR_GATE_NOT_READY")
-            self.assertIn("NOT_RUN", ctx.exception.message)
+        # 生产模式：使用独立、非 mock 锁定的引擎验证「版本匹配但含 NOT_RUN」仍禁止封版。
+        # （不直接翻转显式 --mock 锁定引擎的 force_mock；模型池硬约束会拒绝静默切 live。）
+        live_engine = OrchestratorEngine(
+            {
+                "state_root": str(self.tmp / "l2_state"),
+                "workspace_root": str(self.tmp / "l2_workspace"),
+                "ingest": {"auxiliary_files": "compat"},
+                "qa_verifier": {"mode": "api", "vision": True, "timeout_sec": 60},
+                "policy": {"max_attempts": 3, "human_spot_check": [], "oversized_task_hours": 16},
+                "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
+                "estimation": {"mode": "baseline", "rework_ratio": 0.5},
+                "test_mode": {"all_workers_mock": False},
+            },
+            base_dir=REPO_ROOT,
+            force_mock=False,
+            channel=InMemoryExecutionChannel(blob_root=self.tmp / "blobs"),
+        )
+        self.assertFalse(live_engine.is_mock_mode())
+        report["head_tree"] = "tree-1"
+        report["verification_mode"] = "real"
+        report["l1_report"] = {"check_records": [{"check_id": "L1", "result": "NOT_RUN"}]}
+        report_ref = live_engine.store.write_evidence_json(
+            "xiyou-nverguo", "QA_FINAL_REPORT", "qa_final_gate_test.json", report
+        )
+        live_sess = live_engine.get_session("xiyou-nverguo")
+        live_sess.qa_final_report_ref = report_ref
+        live_engine.store.save_session(live_sess)
+        with patch.object(
+            live_engine, "_git_head_and_tree", return_value=("", "commit-1", "tree-1", True)
+        ), patch.object(
+            live_engine, "_load_e1_e8_state", return_value={"plan": {"groups": {}}, "dispatched": {}}
+        ):
+            with self.assertRaises(OrchestratorError) as ctx2:
+                live_engine.apply_gate_decision("xiyou-nverguo", "G4", {"action": "approve_release"})
+            self.assertEqual(ctx2.exception.code, "ERR_GATE_NOT_READY")
+            self.assertIn("NOT_RUN", ctx2.exception.message)
 
     def test_05_asset_synth_normalizes_bad_art_and_aud_intent_to_pass_l1(self) -> None:
         engine, _ = self._make_l2_engine()
@@ -610,7 +644,9 @@ class TestDecoupledArchitecture(unittest.TestCase):
             art_ctx,
             art_dir,
         )
-        art_l1 = run_level1_checks(sess, bundle, art_task, art_manifest, art_dir, [f.path for f in art_manifest.files])
+        art_l1 = run_level1_checks(
+            sess, bundle, art_task, art_manifest, art_dir, [f.path for f in art_manifest.files], is_mock_mode=False
+        )
         self.assertTrue(art_l1.passed, f"ART L1 failed after asset_synth: {art_l1.failed_checks}")
 
         # AUD: LLM outputs ONLY index.yaml with bare filename, missing duration & missing trigger_event_ids, ZERO WAV bytes
@@ -627,7 +663,9 @@ class TestDecoupledArchitecture(unittest.TestCase):
             aud_ctx,
             aud_dir,
         )
-        aud_l1 = run_level1_checks(sess, bundle, aud_task, aud_manifest, aud_dir, [f.path for f in aud_manifest.files])
+        aud_l1 = run_level1_checks(
+            sess, bundle, aud_task, aud_manifest, aud_dir, [f.path for f in aud_manifest.files], is_mock_mode=False
+        )
         self.assertTrue(aud_l1.passed, f"AUD L1 failed after asset_synth: {aud_l1.failed_checks}")
 
     def test_06_authoritative_scenario_replay_mjs_protocol(self) -> None:
@@ -662,17 +700,26 @@ class TestDecoupledArchitecture(unittest.TestCase):
                     "covers": ["SYS-001-AC1"],
                     "initial_state": {"ST_WATER_CURSE_STAGE": 0},
                     "steps": [{"frame": 1, "actions": [{"input": "IN_DRINK"}]}],
-                    "expect": {"states": {"ST_WATER_CURSE_STAGE": 1}, "emitted_events": ["EVT_DRINK_RIVER_WATER"]},
+                    "expect": {
+                        "final_state": {"ST_WATER_CURSE_STAGE": 1},
+                        "events_include": ["EVT_DRINK_RIVER_WATER"],
+                        "events_exclude": [],
+                    },
                 }
             ),
             encoding="utf-8",
         )
-        proc = subprocess.run([node, str(harness), str(sc_ok)], cwd=work, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(
+            [node, str(harness), str(sc_ok)],
+            cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout.strip())
-        self.assertTrue(out["passed"], out)
+        self.assertIs(out["passed"], True, out)
         self.assertEqual(out["scenario_id"], "SYS-001-S01")
         self.assertEqual(out["covers"], ["SYS-001-AC1"])
+        self.assertEqual(out["final_state"], {"ST_WATER_CURSE_STAGE": 1}, out)
+        self.assertIn("EVT_DRINK_RIVER_WATER", out["emitted_events"], out)
 
         # Failing scenario still exits 0 with passed=False and structured diagnostics
         sc_fail = work / "fail.json"
@@ -684,16 +731,23 @@ class TestDecoupledArchitecture(unittest.TestCase):
                     "covers": ["SYS-001-AC2"],
                     "initial_state": {"ST_WATER_CURSE_STAGE": 0},
                     "steps": [{"frame": 1, "actions": [{"input": "IN_DRINK"}]}],
-                    "expect": {"states": {"ST_WATER_CURSE_STAGE": 99}},
+                    "expect": {
+                        "final_state": {"ST_WATER_CURSE_STAGE": 99},
+                        "events_include": ["EVT_DRINK_RIVER_WATER"],
+                        "events_exclude": [],
+                    },
                 }
             ),
             encoding="utf-8",
         )
-        proc2 = subprocess.run([node, str(harness), str(sc_fail)], cwd=work, capture_output=True, text=True, timeout=15)
+        proc2 = subprocess.run(
+            [node, str(harness), str(sc_fail)],
+            cwd=work, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
         self.assertEqual(proc2.returncode, 0)
         out2 = json.loads(proc2.stdout.strip())
-        self.assertFalse(out2["passed"])
-        self.assertTrue(out2["errors"])
+        self.assertIs(out2["passed"], False, out2)
+        self.assertTrue(out2["errors"], out2)
 
     def test_07_independent_l3_server_and_studio_reverse_proxy(self) -> None:
         # Start truly independent L3 ExecutionHTTPServer (with remote spool configured, verifying live Roster is NOT locked to force_mock!)

@@ -49,3 +49,16 @@ python -B -m unittest discover -s tests -p test_execution_remote.py -v
 现有 `exec-v2` 事件置于 `exec-e1-e8-spool/v1` 信封中。发送方同事务记录业务状态、事件和待发送数据，使用同目录临时文件及原子替换发布。接收方核对方向 HMAC-SHA256、项目及规格，在同一 SQLite 事务记录业务状态、审计和事件 ID/消息摘要，事务提交后写消费确认。确认同样经过方向认证并绑定事件及消息摘要。确认缺失可用同一事件重发，已落盘的再次接收只补写确认。单文件上限 16 MiB，试点保留已确认的消息文件和 SQLite 记录，便于重放验证。
 
 试点运行在两个受信任的本地进程中。方向 HMAC 为共享秘密，持有验证密钥的进程也能计算 MAC。部署方需限制目录读写权限，产物字节未经传输加密。生产联调还需编排方确认跨机身份与签发权限、密钥分发和轮换、共享存储权限与持久性、消息限额、保留窗口和在线撤销。两端固定同一项目的独立初始规格、技术档案和初始计划，单进程独占各自的状态和工作区目录。换版或撤销时停止旧通道，后续须用新通道重新授权，旧远程在途交付不能续用。本试点不提供带父版本的远程迁移、重排或交付后撤回返工，现有同进程入口继续支持原流程。
+
+
+## HTTP 协议桥共享密钥与严格模式补充（protocol-sec + fixer2）
+
+- 共享密钥：SE_ORCHESTRATOR_KEY（优先）/ ORCHESTRATOR_API_TOKEN / SE_EXECUTION_KEY，
+un_all.py 会把 ORCHESTRATOR_API_TOKEN 与 SE_ORCHESTRATOR_KEY 设为同一值并生成 SE_EXECUTION_KEY。
+- 签名：L2→L3 的 HTTP 协议事件在配置共享密钥时自动带 mac（HMAC-SHA256，覆盖去 mac 的 event + 内联 attachment）；L3→L2 的 /execution/protocol/poll 响应也会对每条 event 重新签名并按带 mac 的 event 重算 digest，L2 HttpExecutionChannel 会验签/校验摘要。
+- 严格模式：设置 SE_PROTOCOL_REQUIRE_SIGNATURE=1（或 SE_HTTP_BRIDGE_REQUIRE_SIGNATURE / SE_REQUIRE_PROTOCOL_SIGNATURE）时，无签名/无密钥将 fail-closed；未配置密钥的本地默认流程保持兼容不签名模式。
+- 分页与毒消息隔离：/execution/protocol/poll?after_seq=&limit= 返回 {messages, has_more, next_after_seq}；L2 分页拉取并持久化游标。协议非法消息在 L2 侧隔离；业务非法或协议非法消息会调用 POST /execution/protocol/reject 在 L3 outbox 标记 cknowledged=1, rejected=1, reject_reason=...，不再重复拉取。
+- 请求体限制：L3 POST JSON 请求体上限 16 MiB（超限返回 413 ERR_REQUEST_TOO_LARGE），负数/非法 Content-Length 返回 400。
+- 非 loopback 启动：编排器/Studio/执行层绑定非 127.0.0.1/localhost 时必须配置上述 Token/共享密钥，否则启动失败。
+- 人工里程碑：L3 ctivate 需要显式 pproved_by/actor 与 udit_id，
+econcile 仅完成带 udit_id 的人工批准，不再自动写 human_director。

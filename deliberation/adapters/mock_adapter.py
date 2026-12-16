@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from .base import AdapterResponse
 
@@ -51,6 +51,7 @@ class MockRuntimeAdapter:
         user_payload: Dict[str, Any],
         *,
         timeout_sec: int = 120,
+        max_attempts: Optional[int] = None,
     ) -> AdapterResponse:
         started = time.perf_counter()
         handler = getattr(self, f"_handle_{task_kind}", None)

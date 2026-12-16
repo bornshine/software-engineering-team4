@@ -17,8 +17,6 @@ DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
 _LOCAL_GATEWAY_LOCK = threading.Lock()
 _LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
 _LOCAL_GATEWAY_SEM_LIMIT: int = 0
-_LOCAL_MODEL_SEMS: Dict[str, threading.Semaphore] = {}
-_LOCAL_MODEL_SEM_LIMIT: int = 0
 
 
 def is_loopback_url(url: str) -> bool:
@@ -31,37 +29,24 @@ def is_loopback_url(url: str) -> bool:
 
 
 def _get_local_gateway_semaphore() -> threading.Semaphore:
-    """本机反代网关总并发闸门：默认允许跨不同模型最多 4 路并行，既提速又不把本地代理打爆。"""
+    """本机反代网关并发闸门：默认允许最多 8 路并行。
+
+    注意：这里只做「总并发」保护，绝不再按模型串行。历史实现曾用
+    MAGPIE_PER_MODEL_CONCURRENCY=1 把同一模型的调用强制排队，导致 15 个
+    L1 角色映射到 5 个槽位时互相堵死、墙钟时间随扇出线性膨胀——这正是
+    「分配速率越跑越低」的根因。
+    """
     global _LOCAL_GATEWAY_SEM, _LOCAL_GATEWAY_SEM_LIMIT
-    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "4").strip()
+    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "8").strip()
     try:
         limit = max(1, int(raw))
     except ValueError:
-        limit = 4
+        limit = 8
     with _LOCAL_GATEWAY_LOCK:
         if _LOCAL_GATEWAY_SEM is None or _LOCAL_GATEWAY_SEM_LIMIT != limit:
             _LOCAL_GATEWAY_SEM = threading.Semaphore(limit)
             _LOCAL_GATEWAY_SEM_LIMIT = limit
         return _LOCAL_GATEWAY_SEM
-
-
-def _get_local_model_semaphore(key: str) -> threading.Semaphore:
-    """单模型并发闸门：同一免费路由组/模型默认严格 1 路串行，防突发并发触发 429 并回落付费通道。"""
-    global _LOCAL_MODEL_SEM_LIMIT
-    raw = os.environ.get("MAGPIE_PER_MODEL_CONCURRENCY", "1").strip()
-    try:
-        limit = max(1, int(raw))
-    except ValueError:
-        limit = 1
-    with _LOCAL_GATEWAY_LOCK:
-        if _LOCAL_MODEL_SEM_LIMIT != limit:
-            _LOCAL_MODEL_SEMS.clear()
-            _LOCAL_MODEL_SEM_LIMIT = limit
-        sem = _LOCAL_MODEL_SEMS.get(key)
-        if sem is None:
-            sem = threading.Semaphore(limit)
-            _LOCAL_MODEL_SEMS[key] = sem
-        return sem
 
 
 def _open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
@@ -70,6 +55,25 @@ def _open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         return opener.open(req, timeout=timeout)
     return urllib.request.urlopen(req, timeout=timeout)
+
+
+def _is_quota_exhausted(code: int, detail: str) -> bool:
+    """判断是否属于「额度/频率耗尽」——这类错误重试没有意义，应立即让位给下一档通道。"""
+    if code == 429:
+        return True
+    low = (detail or "").lower()
+    return any(
+        k in low
+        for k in (
+            "quota",
+            "rate limit",
+            "rate_limit",
+            "exceeded",
+            "额度",
+            "频率",
+            "使用量已超出",
+        )
+    )
 
 
 class ApiRuntimeAdapter:
@@ -150,7 +154,8 @@ class ApiRuntimeAdapter:
         max_tokens: Optional[int] = None,
     ) -> tuple[urllib.request.Request, str]:
         temp = 0.7 if task_kind in ("step1_draw_card", "step1_draw_cards_batch") else 0.25
-        user_text = json.dumps(user_payload, ensure_ascii=False)
+        # 紧凑序列化：不发送多余空白，降低大载荷（如整份骨架 JSON）的 token 与传输开销
+        user_text = json.dumps(user_payload, ensure_ascii=False, separators=(",", ":"))
 
         # 1. Google Gemini 原生 REST（未显式填写 /openai 兼容地址时默认走原生接口）
         if self.provider == "google" and (not self.raw_api_base or "openai" not in self.raw_api_base.lower()):
@@ -245,6 +250,7 @@ class ApiRuntimeAdapter:
         user_payload: Dict[str, Any],
         *,
         timeout_sec: int = 120,
+        max_attempts: Optional[int] = None,
     ) -> AdapterResponse:
         started = time.perf_counter()
         api_key = self._resolve_api_key()
@@ -277,16 +283,19 @@ class ApiRuntimeAdapter:
         length_retry_used = False
         last_err = ""
         calls = 0
-        for attempt in range(self.max_retries + 2):
+        total_attempts = self.max_retries + 2
+        if max_attempts is not None:
+            try:
+                total_attempts = max(1, min(total_attempts, int(max_attempts)))
+            except (TypeError, ValueError):
+                pass
+        for attempt in range(total_attempts):
             calls += 1
             try:
-                model_key = f"{self.api_base}::{self.model}"
-                model_guard = _get_local_model_semaphore(model_key) if use_local_sem else nullcontext()
                 global_guard = _get_local_gateway_semaphore() if use_local_sem else nullcontext()
-                with model_guard:
-                    with global_guard:
-                        with _open_http_request(req, timeout=http_timeout) as resp:
-                            raw = json.loads(resp.read().decode("utf-8"))
+                with global_guard:
+                    with _open_http_request(req, timeout=http_timeout) as resp:
+                        raw = json.loads(resp.read().decode("utf-8"))
                 choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) else {}
                 finish_reason = choice0.get("finish_reason") if isinstance(choice0, dict) else None
                 content = self._extract_content(raw, protocol)
@@ -364,13 +373,17 @@ class ApiRuntimeAdapter:
                             max_tokens=cur_max_tokens,
                         )
                         continue
-                if (exc.code == 429 or exc.code >= 500) and attempt < self.max_retries:
+                if _is_quota_exhausted(exc.code, detail):
+                    # 额度/频率耗尽：原地指数退避只会把整条流水线拖死，
+                    # 直接结束本模型的尝试，让上层立刻切换到下一档通道。
+                    break
+                if (exc.code == 429 or exc.code >= 500) and attempt + 1 < total_attempts:
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     continue
                 break
             except Exception as exc:
                 last_err = str(exc)
-                if attempt < self.max_retries:
+                if attempt + 1 < total_attempts:
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     continue
                 break

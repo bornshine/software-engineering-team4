@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 from contextlib import closing
@@ -20,6 +21,7 @@ from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import (
     IntegrationError,
     externalize_package_artifacts,
+    sign_event_envelope,
 )
 from se_contracts.scenario_runner import author_scenarios_for_sys
 from se_contracts.schemas import ArtifactFile, OrchestratorError, ProjectState, TaskKind, TaskStatus
@@ -39,11 +41,30 @@ from .rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downst
 INTERFACE_VERSION = "exec-v2"
 CLAIM_SECONDS = 120
 MUTABLE_PROJECT_STATES = {ProjectState.RUNNING, ProjectState.PAUSED, ProjectState.AWAITING_RELEASE}
+logger = logging.getLogger("execution_plane.service")
 
 
 def require(condition, message):
     if not condition:
         raise OrchestratorError("ERR_EXEC_CONFLICT", message)
+
+
+def _roster_mode(roster) -> str:
+    """Normalize roster mode to unified L3 vocabulary: 'live' | 'mock' (legacy 'api' => 'live')."""
+    getter = getattr(roster, "effective_mode", None)
+    if callable(getter):
+        try:
+            mode = str(getter()).strip().lower()
+            if mode in ("live", "mock"):
+                return mode
+        except Exception:
+            pass
+    raw = str(getattr(roster, "mode", "") or "").strip().lower()
+    return "mock" if raw == "mock" else "live"
+
+
+def _roster_is_live(roster) -> bool:
+    return _roster_mode(roster) == "live"
 
 
 def integration_baseline(session, *, is_bootstrap: bool = False):
@@ -160,12 +181,22 @@ class ExecutionService:
                 );
                 CREATE TABLE IF NOT EXISTS execution_remote_outbox (
                     seq INTEGER PRIMARY KEY, project_id TEXT, spec_version TEXT, event TEXT NOT NULL,
-                    attachment TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0
+                    attachment TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0,
+                    rejected INTEGER NOT NULL DEFAULT 0, reject_reason TEXT
                 );
                 CREATE TABLE IF NOT EXISTS execution_remote_binding (
                     slot INTEGER PRIMARY KEY CHECK(slot=1), binding TEXT NOT NULL
                 );
             """)
+            # 兼容已存在的 SQLite outbox（旧库没有 rejected/reject_reason 列）。
+            for ddl in (
+                "ALTER TABLE execution_remote_outbox ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE execution_remote_outbox ADD COLUMN reject_reason TEXT",
+            ):
+                try:
+                    db.execute(ddl)
+                except sqlite3.OperationalError:
+                    pass
             bound = db.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
             if not bound and (db.execute("SELECT 1 FROM execution_plans LIMIT 1").fetchone()
                               or db.execute("SELECT 1 FROM execution_groups LIMIT 1").fetchone()):
@@ -208,9 +239,10 @@ class ExecutionService:
                            (session.project_id, revision, encoded))
                 db.execute("INSERT INTO execution_ai_audit VALUES (?,?,?,?)",
                            (session.project_id, revision, utc_now_iso(), json.dumps(roster.public_settings(), ensure_ascii=False)))
+            effective_mode = "mock" if self.force_mock else _roster_mode(roster)
             return {"revision": revision, "roster": roster.public_settings(),
                     "saved_keys": [role for role, agent in roster.models().items() if agent.api_key],
-                    "force_mock": self.force_mock, "effective_mode": "mock" if self.force_mock else roster.mode}
+                    "force_mock": self.force_mock, "effective_mode": effective_mode}
 
     def remote_role(self, session):
         key = (session.project_id, session.spec_version)
@@ -480,7 +512,17 @@ class ExecutionService:
                 task = session.tasks[item["source_task_id"]]
                 audio_events = (next(len(req.trigger_event_ids) for req in bundle.audio_requirements.stage_deliverables
                                      if req.req_id == task.req_id) if task.kind == TaskKind.AUD else 0)
-                needed, _ = mock_output_paths(task.kind.value, task.req_id or task.task_id, audio_events=audio_events)
+                engine_id = (
+                    getattr(session.tech_profile, "engine_plugin_id", None)
+                    if session.tech_profile is not None
+                    else None
+                )
+                needed, _ = mock_output_paths(
+                    task.kind.value,
+                    task.req_id or task.task_id,
+                    audio_events=audio_events,
+                    engine_plugin_id=engine_id,
+                )
                 require(set(needed) <= {file["path"] for file in artifact["files"]}, "远程产物缺少必需输出。")
             claimed_items = payload.get("items")
             claimed = claimed_items.get(tid) if isinstance(claimed_items, dict) else None
@@ -828,7 +870,7 @@ class ExecutionService:
             **({"remote_role": role} if role else {}),
             "project_id": key[0],
             "spec_version": key[1],
-            "worker_mode": "api" if not self.force_mock and self._roster(db, key[0])[1].mode == "api" else "deterministic_mock",
+            "worker_mode": "api" if not self.force_mock and _roster_is_live(self._roster(db, key[0])[1]) else "deterministic_mock",
             "e8_mode": "real" if self.e8_check_config else "pilot",
             "capacity": capacity,
             "historical_deliveries": history,
@@ -886,6 +928,25 @@ class ExecutionService:
                 delivery = group["delivery"]
                 if not delivery or not delivery.get("promotion_pending"):
                     continue
+                pending = delivery.get("promotion_pending")
+                if (
+                    not isinstance(pending, dict)
+                    or not str(pending.get("approved_by") or "").strip()
+                    or not str(pending.get("audit_id") or "").strip()
+                ):
+                    # 不再凭空以 human_director 完成激活：缺少显式人工批准/审计编号时拒绝。
+                    self._tech_rejected(
+                        db,
+                        key,
+                        group,
+                        IntegrationError(
+                            "HUMAN_APPROVAL_REQUIRED",
+                            "里程碑激活缺少显式人工批准（approved_by + audit_id）。",
+                        ),
+                    )
+                    delivery.pop("promotion_pending", None)
+                    self._save(db, key, plan)
+                    continue
                 try:
                     is_boot = group["manifest"]["groups"][0].get("group_kind") == "bootstrap"
                     require(group["baseline"] == integration_baseline(session, is_bootstrap=is_boot), "技术基线已变化，须重新验收。")
@@ -897,9 +958,16 @@ class ExecutionService:
                 except OrchestratorError as exc:
                     self._tech_rejected(db, key, group, IntegrationError("TECH_BASE_CHANGED", exc.message))
                 else:
-                    delivery.update(status="MILESTONE_ACTIVE", milestone_id=group["checkpoint"],
-                                    activated_at=utc_now_iso(), approved_by="human_director")
-                    self._emit(db, key, group, "project_review_result", delivery, "orchestrator", "human_director")
+                    approver = str(pending["approved_by"])
+                    audit_id = str(pending["audit_id"])
+                    delivery.update(
+                        status="MILESTONE_ACTIVE",
+                        milestone_id=group["checkpoint"],
+                        activated_at=utc_now_iso(),
+                        approved_by=approver,
+                        approval_audit_id=audit_id,
+                    )
+                    self._emit(db, key, group, "project_review_result", delivery, "orchestrator", approver)
                     group["state_revision"] += 1
                 delivery.pop("promotion_pending")
                 self._save(db, key, plan)
@@ -938,7 +1006,7 @@ class ExecutionService:
         )
         if (received_event is None and self.remote and self._remote_owns_key(key)
                 and source == self.remote.role and event_type in ROUTES[source]):
-            db.execute("INSERT INTO execution_remote_outbox VALUES (?,?,?,?,?,0)",
+            db.execute("INSERT INTO execution_remote_outbox (seq, project_id, spec_version, event, attachment, acknowledged) VALUES (?,?,?,?,?,0)",
                        (row.lastrowid, *key, encoded, json.dumps(attachment or {}, ensure_ascii=False)))
         return event["event_id"]
 
@@ -949,6 +1017,7 @@ class ExecutionService:
                 "HTTP 协议桥未启用。")
         require(self.remote_role(session) == "execution", "当前执行项目未绑定 HTTP 协议角色。")
         digest = self.remote.decode_event(event, attachment, key)
+        stored_event = {k: v for k, v in event.items() if k != "mac"} if isinstance(event, dict) else event
         with closing(self._connect()) as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -957,7 +1026,7 @@ class ExecutionService:
                     "WHERE project_id=? AND spec_version=?",
                     key,
                 ).fetchone()[0]
-                replay = self._receive_remote(db, key, session, bundle, sequence, event, attachment, digest)
+                replay = self._receive_remote(db, key, session, bundle, sequence, stored_event, attachment, digest)
                 db.commit()
             except Exception:
                 db.rollback()
@@ -966,7 +1035,7 @@ class ExecutionService:
                 "event_id": event["event_id"]}
 
     def poll_protocol_events(self, session, after_seq=0, limit=100):
-        """Return unacknowledged execution-side protocol messages for L2."""
+        """Return unacknowledged execution-side protocol messages for L2 (has_more + optional mac)."""
         key = (session.project_id, session.spec_version)
         require(self.remote and getattr(self.remote, "http_bridge", False),
                 "HTTP 协议桥未启用。")
@@ -977,17 +1046,26 @@ class ExecutionService:
         with closing(self._connect()) as db:
             rows = db.execute(
                 "SELECT seq, event, attachment FROM execution_remote_outbox "
-                "WHERE project_id=? AND spec_version=? AND acknowledged=0 AND seq>? "
+                "WHERE project_id=? AND spec_version=? AND acknowledged=0 AND COALESCE(rejected,0)=0 AND seq>? "
                 "ORDER BY seq LIMIT ?",
-                (*key, after_seq, limit),
+                (*key, after_seq, limit + 1),
             ).fetchall()
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        protocol_key = getattr(self.remote, "protocol_key", None)
         for seq, event_json, attachment_json in rows:
             event = json.loads(event_json)
             attachment = json.loads(attachment_json)
             attachment = self.remote.inline_attachments(attachment)
+            if protocol_key:
+                event = sign_event_envelope(event, attachment, protocol_key)
             digest = stable_json_sha256({"event": event, "attachment": attachment})
             out.append({"sequence": seq, "event": event, "attachment": attachment, "digest": digest})
-        return out
+        return {
+            "messages": out,
+            "has_more": has_more,
+            "next_after_seq": out[-1]["sequence"] if out else after_seq,
+        }
 
     def ack_protocol_event(self, session, event_id):
         """Acknowledge an execution-side protocol message after L2 persistence."""
@@ -1011,6 +1089,33 @@ class ExecutionService:
                     db.execute("UPDATE execution_remote_outbox SET acknowledged=1 WHERE seq=?", (seq,))
                     return {"acknowledged": True, "sequence": seq}
         return {"acknowledged": False}
+
+    def reject_protocol_event(self, session, event_id, reason=""):
+        """Persistently quarantine an execution-side outbox message (poison-message isolation)."""
+        key = (session.project_id, session.spec_version)
+        require(self.remote and getattr(self.remote, "http_bridge", False),
+                "HTTP 协议桥未启用。")
+        require(isinstance(event_id, str) and event_id, "缺少 event_id。")
+        reason_text = str(reason or "")[:500]
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT seq, event FROM execution_remote_outbox "
+                "WHERE project_id=? AND spec_version=? AND acknowledged=0",
+                key,
+            ).fetchall()
+            for seq, event_json in rows:
+                try:
+                    event = json.loads(event_json)
+                except ValueError:
+                    continue
+                if event.get("event_id") == event_id:
+                    db.execute(
+                        "UPDATE execution_remote_outbox SET acknowledged=1, rejected=1, reject_reason=? WHERE seq=?",
+                        (reason_text, seq),
+                    )
+                    return {"rejected": True, "acknowledged": True, "sequence": seq, "reason": reason_text}
+        return {"rejected": False, "acknowledged": False}
 
     def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
                 prepare_ai=False, checked_ai=None):
@@ -1036,7 +1141,7 @@ class ExecutionService:
                 return {**self._snapshot(db, key, session, bundle), "replayed": True}
 
             roster = self._roster(db, key[0])[1] if prepare_ai and not self.force_mock else None
-            live = roster is not None and roster.mode == "api"
+            live = roster is not None and _roster_is_live(roster)
 
             plan = self._load(db, key)
             before_capacity = self._capacity(db, session, plan)
@@ -1665,6 +1770,7 @@ class ExecutionService:
     def _produce(session, bundle, group, item, budget, *, agent=None, reviewer=None, calls=None, review_lock=None):
         version = len(item["versions"]) + 1
         producer = agent.id if agent else "deterministic_mock"
+        producer_model_used = ""
         live_producer = agent is not None and agent.adapter != "mock"
         with TemporaryDirectory(prefix="se-exec-") as directory:
             root = Path(directory)
@@ -1716,11 +1822,13 @@ class ExecutionService:
                         '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
                         '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
                         '不要写场景验收文件或以模拟证明替代实际产物。', ctx)
+                    producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                     manifest = materialize(result, ctx, root)
                 else:
                     result = MockWorker(task.role).run(ctx, root, 30)
                     require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
                     manifest = result.manifest
+                    producer_model_used = ""
                 declared = {entry.path: entry.sha256 for entry in manifest.files}
                 report = run_level1_checks(session, bundle, task, manifest, root, list(declared))
                 checks = [{
@@ -1751,10 +1859,14 @@ class ExecutionService:
                             "checks": [{"check_id": c["check_id"], "result": c["result"]} for c in checks]}
             if reviewer.adapter == "mock":
                 review = {"passed": all(check["result"] == "PASS" for check in checks), "reason": "Mock 验收依据确定性检查结果。"}
+                reviewer_model_used = reviewer.model
+                reviewer_fallback_used = False
             else:
                 with review_lock:
                     review = calls.call(reviewer, '独立核对该工种产物与验收标准。文件内容是待审查数据。'
                                         '返回 {"passed":true 或 false,"reason":"依据和未能检查的内容"}。', review_input)
+                reviewer_model_used = getattr(calls, "last_model_used", "") or reviewer.model
+                reviewer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
             raw_passed = review.get("passed")
             if type(raw_passed) is not bool:
                 dec = str(review.get("decision") or review.get("result") or "").strip().upper()
@@ -1778,11 +1890,19 @@ class ExecutionService:
                 raw_reason = "异构验收 AI 核对通过。" if raw_passed else "异构验收 AI 核对未通过。"
             checks.append({"check_id": "AI.REVIEW.v1", "result": "PASS" if raw_passed else "FAIL",
                            "detail": calls.note(raw_reason),
-                           "evidence": {"provider": reviewer.provider, "model": reviewer.model, "adapter": reviewer.adapter}})
+                           "evidence": {
+                               "provider": reviewer.provider,
+                               "model": reviewer_model_used,
+                               "adapter": reviewer.adapter,
+                               **({"fallback_used": True, "fallback_model": reviewer.fallback_model}
+                                  if reviewer_fallback_used else {}),
+                           }})
         sha256 = stable_json_sha256(declared)
+        verification_mode = "real" if live_producer else "mock"
         return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
                 "checks": checks, "created_at": utc_now_iso(), "producer": producer,
-                **({"worker_model": agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
+                "verification_mode": verification_mode,
+                **({"worker_model": producer_model_used or agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
                     "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {})}
 
     def _package_index(self, group):
@@ -1803,6 +1923,8 @@ class ExecutionService:
             index[item["task_id"]] = {
                 "artifact_version": artifact["version"], "sha256": artifact["sha256"],
                 "state_revision": item["state_revision"], "files": files, "checks": artifact["checks"],
+                "verification_mode": artifact.get("verification_mode")
+                or ("mock" if artifact.get("worker_mode") == "mock" or artifact.get("producer") == "deterministic_mock" else "real"),
             }
         bindings = [binding for item in group["items"].values() for binding in item["versions"][-1]["bindings"]]
         for binding in bindings:
@@ -1931,12 +2053,20 @@ class ExecutionService:
                 require(delivery["candidate_commit"] == body.get("integration_commit")
                         and delivery["integration_base"] == body.get("integration_base"),
                         "技术接收回执版本已变化。")
+                approver = str(body.get("approved_by") or body.get("actor") or "").strip()
+                audit_id = str(body.get("audit_id") or "").strip()
+                require(bool(approver) and bool(audit_id),
+                        "activate 需要显式人工批准 actor/approved_by 与 audit_id，禁止自动写 human_director。")
                 try:
                     self._verify_production_e8(session, bundle, plan, group)
                 except IntegrationError as exc:
                     self._tech_rejected(db, key, group, exc)
                 else:
-                    delivery["promotion_pending"] = {"approved_by": "human_director", "approved_at": utc_now_iso()}
+                    delivery["promotion_pending"] = {
+                        "approved_by": approver,
+                        "approved_at": utc_now_iso(),
+                        "audit_id": audit_id,
+                    }
             else:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "未知执行操作。")
         group["state_revision"] += 1
@@ -2063,6 +2193,84 @@ class ExecutionService:
             ],
         }
 
+    def _record_ai_failure(self, session, bundle, action: str, body: dict, calls: Calls, exc: BaseException) -> None:
+        """Persist an L3 model-call failure as an event + recoverable state without losing other results."""
+        key = (session.project_id, session.spec_version)
+        error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
+        message = self.guard.redact_text(exc.message if isinstance(exc, OrchestratorError) else str(exc))
+        details = self.guard.redact_obj(exc.details) if isinstance(exc, OrchestratorError) else {}
+        calls_error = getattr(calls, "last_error", None)
+        if isinstance(calls_error, dict):
+            calls_error = self.guard.redact_obj(calls_error)
+        now = utc_now_iso()
+        retryable = error_code in {"ERR_EXEC_AI_PROVIDER", "ERR_EXEC_AI_RESPONSE"}
+        error_entry = {
+            "at": now,
+            "action": action,
+            "error_code": error_code,
+            "message": message[:1000],
+            "details": details,
+            "calls_used": int(getattr(calls, "count", 0) or 0),
+            "cost": round(float(getattr(calls, "cost", 0.0) or 0.0), 6),
+            "retryable": retryable,
+            "calls_error": calls_error,
+        }
+        logger.warning(
+            "L3 AI call failed [project=%s action=%s task=%s error=%s]: %s",
+            session.project_id,
+            action,
+            body.get("task_id") if isinstance(body, dict) else None,
+            error_code,
+            message[:300],
+        )
+        try:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = self._load(db, key)
+                group = None
+                item = None
+                if plan:
+                    auth = body.get("authorization_id") if isinstance(body, dict) else None
+                    gid = body.get("group_id") if isinstance(body, dict) else None
+                    if auth is not None:
+                        group = next(
+                            (g for g in plan["dispatched"].values()
+                             if g["manifest"]["authorization_id"] == auth),
+                            None,
+                        )
+                    if group is None and isinstance(gid, str):
+                        group = plan["dispatched"].get(gid)
+                    if group is not None and action == "submit" and isinstance(body, dict):
+                        tid = body.get("task_id")
+                        item = group["items"].get(tid) if isinstance(tid, str) else None
+                if item is not None:
+                    item["last_ai_error"] = error_entry
+                    if item.get("state") == "EXECUTING":
+                        claim = item.get("claim") or {}
+                        same_claim = (
+                            claim.get("generation") == body.get("generation")
+                            and claim.get("token") == body.get("claim_token")
+                        )
+                        if same_claim:
+                            item["claim"] = None
+                            self._transition(
+                                db, key, group, item, "QUEUED", "execution",
+                                reason="ai_call_failed", error_code=error_code,
+                            )
+                            group["state_revision"] += 1
+                if group is not None and action != "submit":
+                    group["last_ai_error"] = error_entry
+                payload = {
+                    **error_entry,
+                    **({"group_id": group["group_id"]} if group is not None else {}),
+                    **({"task_id": body.get("task_id")} if isinstance(body, dict) and body.get("task_id") else {}),
+                }
+                self._emit(db, key, group, "ai_call_failed", payload, source="execution", actor="system")
+                if plan is not None:
+                    self._save(db, key, plan)
+        except Exception as record_exc:  # never mask the original model error
+            logger.error("Failed to persist L3 AI failure event: %s", record_exc)
+
     def execute_command(self, session, bundle, action: str, body: dict, *, allow_live: bool = True, on_usage=None) -> dict:
         """Run an L3 command end-to-end (including lock-free live AI Roster calls)."""
         if action == "sync":
@@ -2085,7 +2293,11 @@ class ExecutionService:
         key = self.ai_runner.reserve_inflight(session.project_id, action, prepared, budget)
         calls = Calls(self.guard)
         try:
-            checked = self.ai_runner.run_prepared(self._produce, session, bundle, action, prepared, calls)
+            try:
+                checked = self.ai_runner.run_prepared(self._produce, session, bundle, action, prepared, calls)
+            except Exception as exc:
+                self._record_ai_failure(session, bundle, action, body, calls, exc)
+                raise
             return self.command(session, bundle, action, body, checked_ai=checked)
         finally:
             self.ai_runner.release_inflight(key)

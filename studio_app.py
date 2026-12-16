@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import argparse
+from http.client import HTTPConnection
+import json
 from pathlib import Path
 import threading
+from urllib.parse import urlsplit
 import yaml
 
 from deliberation.engine import DeliberationEngine
@@ -12,6 +15,84 @@ from execution_plane.server import ExecutionHTTPServer, StandaloneExecutionRunti
 from orchestrator.engine import OrchestratorEngine
 from se_contracts.state_owner import own_state_root
 from studio.server import StudioHTTPServer
+
+
+def _probe_execution_mode(execution_url: str) -> str | None:
+    """Probe L3 /api/health for effective mode; returns 'live' | 'mock' | 'mixed' | None."""
+    parsed = urlsplit(execution_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8081
+    conn = HTTPConnection(host, port, timeout=1.5)
+    try:
+        conn.request("GET", "/api/health")
+        resp = conn.getresponse()
+        raw = resp.read()
+        if resp.status != 200:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        mode = str(data.get("effective_mode") or data.get("mode") or "").strip().lower()
+        if mode in ("live", "mock", "mixed"):
+            return mode
+        if mode in ("api", "real"):
+            return "live"
+        fm = data.get("force_mock")
+        if isinstance(fm, bool):
+            return "mock" if fm else "live"
+        return None
+    except Exception:
+        return None
+    finally:
+        conn.close()
+
+
+def _aggregate_mode(layer_modes: list[str | None]) -> str:
+    known = [m for m in layer_modes if m in ("live", "mock", "mixed")]
+    if not known:
+        return "live"
+    has_mock = any(m in ("mock", "mixed") for m in known)
+    has_live = any(m in ("live", "mixed") for m in known)
+    if has_mock and not has_live:
+        return "mock"
+    if has_live and not has_mock:
+        return "live"
+    return "mixed"
+
+
+def _l3_mode_tag(l3_mode: str | None, *, force_mock: bool = False) -> str:
+    """L3 启动标签：只有真正 live 才打 [LIVE]，mock/mixed 绝不冒充真实模式。"""
+    tag = {"live": "[LIVE]", "mock": "[MOCK]", "mixed": "[MIXED]"}.get(str(l3_mode or "").strip().lower(), "[UNKNOWN]")
+    if tag == "[LIVE]" and force_mock:
+        # 状态与锁矛盾时按锁降级，宁可显示 mock 也不误导为真实模式。
+        return "[MOCK]"
+    return tag
+
+
+def _startup_mode_lines(
+    l1_mode: str | None,
+    l2_mode: str | None,
+    l3_mode: str | None,
+    *,
+    l3_force_mock: bool = False,
+) -> dict[str, str]:
+    """三层启动日志摘要（按各层实际生效模式），供启动 banner 与回归测试共用。"""
+    effective_l3 = l3_mode
+    if l3_force_mock and str(l3_mode or "").strip().lower() != "mock":
+        # L3 被 --mock 锁定时以锁为准，避免日志自相矛盾。
+        effective_l3 = "mock"
+    overall = _aggregate_mode([l1_mode, l2_mode, effective_l3])
+    tag = _l3_mode_tag(l3_mode, force_mock=l3_force_mock)
+    note = "（roster 可切换 mock，当前未强制）" if tag == "[LIVE]" else ""
+    return {
+        "overall": overall,
+        "l3_tag": tag,
+        "l3_note": note,
+        "effective": (
+            f"  - Effective modes: L1={l1_mode or 'unknown'} · L2={l2_mode or 'unknown'}"
+            f" · L3={effective_l3 or 'unknown'}"
+        ),
+    }
 
 
 def _seed_demo_project_if_empty(engine: DeliberationEngine) -> None:
@@ -49,6 +130,10 @@ def main() -> None:
     args = parser.parse_args()
 
     base_dir = Path(__file__).resolve().parent
+    if args.host not in {"127.0.0.1", "localhost", "::1"}:
+        import os as _os
+        if not any(_os.environ.get(k, "").strip() for k in ("ORCHESTRATOR_API_TOKEN", "SE_ORCHESTRATOR_KEY", "SE_EXECUTION_KEY")):
+            parser.error("非本机回环地址启动 Studio 时必须配置 API/协议 Token（ORCHESTRATOR_API_TOKEN / SE_ORCHESTRATOR_KEY / SE_EXECUTION_KEY）。")
 
     # 1. 初始化第一层讨论引擎
     d_cfg = load_runtime_config(Path(args.deliberation_config), base_dir)
@@ -84,6 +169,7 @@ def serve(args, base_dir, d_cfg, o_cfg):
 
     # 若未显式传入 --execution-url，自动在本地回环拉起独立 HTTP 协议桥 L3 服务，确保三层开箱互通
     embedded_exec_srv = None
+    exec_rt = None
     effective_exec_url = (args.execution_url or "").strip()
     if not effective_exec_url and args.host in {"127.0.0.1", "localhost"}:
         exec_cfg = {
@@ -139,11 +225,28 @@ def serve(args, base_dir, d_cfg, o_cfg):
             embedded_exec_srv.server_close()
         raise RuntimeError(f"无法绑定端口 {args.port}~{args.port + 19}，请通过 --port 指定其他可用端口。")
 
-    mode_tag = "MOCK 仿真模式" if (d_engine.is_mock_mode() and o_engine.is_mock_mode()) else "API+CLI 生产模式"
-    print(f"Unified Studio running at http://{args.host}:{bound_port} [{mode_tag}]", flush=True)
+    l1_mode = "mock" if d_engine.is_mock_mode() else "live"
+    l2_mode = "mock" if o_engine.is_mock_mode() else "live"
+    if exec_rt is not None:
+        l3_mode = exec_rt.effective_mode()
+    elif effective_exec_url:
+        l3_mode = _probe_execution_mode(effective_exec_url)
+    else:
+        l3_mode = None
+    l3_force_mock = bool(exec_rt is not None and exec_rt.service.force_mock)
+    startup = _startup_mode_lines(l1_mode, l2_mode, l3_mode, l3_force_mock=l3_force_mock)
+    overall_mode = startup["overall"]
+    l3_tag = startup["l3_tag"]
+    l3_note = startup["l3_note"]
+    print(f"Unified Studio running at http://{args.host}:{bound_port} [{overall_mode}]", flush=True)
+    print(startup["effective"], flush=True)
     print(f"  - Layer 1 (Deliberation): http://{args.host}:{bound_port}/deliberation/", flush=True)
     print(f"  - Layer 2 (Orchestrator): http://{args.host}:{bound_port}/orchestrator/", flush=True)
-    print(f"  - Layer 3 (Execution): http://{args.host}:{bound_port}/execution/ (upstream={effective_exec_url or 'none'})", flush=True)
+    print(
+        f"  - Layer 3 (Execution): http://{args.host}:{bound_port}/execution/ "
+        f"(upstream={effective_exec_url or 'none'}) {l3_tag}{l3_note}",
+        flush=True,
+    )
     print(f"  - Execution screen: http://{args.host}:{bound_port}/screen/", flush=True)
     try:
         srv.serve_forever()

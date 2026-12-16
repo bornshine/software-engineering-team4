@@ -114,6 +114,11 @@
             <button class="seg-btn tab-btn hidden" data-tab="execution" type="button">产出验收</button>
           </div>
           <div class="edge-controls" id="dag-toolbar">
+            <span class="edge-label">视图</span>
+            <div class="seg-switch seg-compact" id="dag-view-switch" role="group" aria-label="制作流程视图">
+              <button class="seg-btn dag-view-btn active" data-dag-view="topology" type="button">模块脉络</button>
+              <button class="seg-btn dag-view-btn" data-dag-view="swimlane" type="button">四阶段泳道</button>
+            </div>
             <span class="edge-label">连线</span>
             <div class="seg-switch seg-compact">
               <button class="seg-btn edge-btn active" data-edge-mode="all" type="button">全部</button>

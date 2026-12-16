@@ -315,14 +315,22 @@ class EnginePluginRegistry:
         """
         解析目标插件：
         - 显式传入 ``plugin_id`` 且插件已加载时直接返回（即便之后被停用，已锁定该技术栈的项目仍可继续）；
+        - 显式传入 ``plugin_id`` 但插件不存在时抛出 ERR_PLUGIN_NOT_FOUND，绝不静默回退到内置空壳；
         - 未指定时使用当前自动选用的技术栈插件（启用插件即自动选用）；
         - 不存在/未指定且无可用默认时回退到内置兜底 ``web-canvas-ts``。
         """
         with self._lock:
             if plugin_id:
-                explicit = self._plugins.get(str(plugin_id).strip().lower())
+                clean = str(plugin_id).strip().lower()
+                explicit = self._plugins.get(clean)
                 if explicit is not None:
                     return explicit.plugin
+                available = sorted(self._plugins.keys())
+                raise PluginValidationError(
+                    "ERR_PLUGIN_NOT_FOUND",
+                    f"未找到显式指定的游戏引擎插件: {clean}（已发现: {', '.join(available)}）",
+                    {"requested": clean, "available": available},
+                )
             else:
                 hit = self.get(self.default_plugin_id)
                 if hit is not None:
@@ -425,8 +433,14 @@ class EnginePluginRegistry:
         default_language: str = "gdscript",
         default_render: str = "2d",
         target_root: Optional[Path] = None,
+        make_default: bool = False,
     ) -> Dict[str, Any]:
-        """在 plugins/engines/<plugin_id>/ 下生成可直接开发与热加载的外部引擎插件脚手架。"""
+        """在 plugins/engines/<plugin_id>/ 下生成可直接开发与热加载的外部引擎插件脚手架。
+
+        所有写入生成 Python 源码的元数据都经 ``repr`` 转义，避免引号/换行/代码片段注入；
+        新插件默认仅启用（可被显式选择）而不会自动覆盖注册中心默认引擎，
+        除非调用方显式传入 ``make_default=True``。
+        """
         clean_id = (plugin_id or "").strip().lower()
         if not PLUGIN_ID_RE.match(clean_id):
             raise PluginValidationError(
@@ -444,19 +458,38 @@ class EnginePluginRegistry:
         class_name = "".join(part.capitalize() for part in re.split(r"[-_]+", clean_id) if part) + "Plugin"
         dest.mkdir(parents=True, exist_ok=True)
 
+        family = engine_family.strip() or "custom"
+        author_name = author.strip() or "team-developer"
+        platform = default_platform.strip() or "desktop"
+        language = default_language.strip() or "gdscript"
+        render = default_render.strip() or "2d"
+        description = f"{display_name}（外部可插拔游戏引擎适配插件）"
+        # 生成 Python 源码时一律使用 repr() 转义，防止特殊字符破坏语法或注入代码。
+        py = {
+            "display_name": repr(display_name),
+            "plugin_id": repr(clean_id),
+            "family": repr(family),
+            "description": repr(description),
+            "author": repr(author_name),
+            "class_name": class_name,
+            "platform": repr(platform),
+            "language": repr(language),
+            "render": repr(render),
+        }
+
         manifest_data = {
             "schema_version": "engine_plugin/v1",
             "plugin_id": clean_id,
             "name": display_name,
             "version": "0.1.0",
-            "engine_family": engine_family.strip() or "custom",
-            "description": f"{display_name}（外部可插拔游戏引擎适配插件）",
-            "author": author.strip() or "team-developer",
+            "engine_family": family,
+            "description": description,
+            "author": author_name,
             "entry_point": f"plugin.py:{class_name}",
             "supported_scope_tiers": ["micro_2d", "indie_stylized_2d", "indie_light_25d"],
-            "default_platform": default_platform.strip() or "desktop",
-            "default_language": default_language.strip() or "gdscript",
-            "default_render": default_render.strip() or "2d",
+            "default_platform": platform,
+            "default_language": language,
+            "default_render": render,
             "data_format": "yaml",
             "capabilities": {
                 "dimensions": ["2d"],
@@ -473,7 +506,7 @@ class EnginePluginRegistry:
             encoding="utf-8",
         )
 
-        plugin_py = f'''"""External Game Engine Plugin: {display_name}."""
+        plugin_py = f'''"""External Game Engine Plugin (generated scaffold)."""
 
 from __future__ import annotations
 
@@ -489,22 +522,22 @@ from engine_plugins.contracts import (
 from se_contracts.schemas import HandoffBundle, SessionState, TechProfile
 
 
-class {class_name}(GameEnginePlugin):
-    """在此实现 {display_name} 与三层工作台的对接逻辑。"""
+class {py["class_name"]}(GameEnginePlugin):
+    """在此实现本引擎插件与三层工作台的对接逻辑。"""
 
     def manifest(self) -> EnginePluginManifest:
         return EnginePluginManifest(
-            plugin_id="{clean_id}",
-            name="{display_name}",
+            plugin_id={py["plugin_id"]},
+            name={py["display_name"]},
             version="0.1.0",
-            engine_family="{engine_family.strip() or 'custom'}",
-            description="{display_name}（外部可插拔游戏引擎适配插件）",
-            author="{author.strip() or 'team-developer'}",
-            entry_point="plugin.py:{class_name}",
+            engine_family={py["family"]},
+            description={py["description"]},
+            author={py["author"]},
+            entry_point={repr(f"plugin.py:{class_name}")},
             supported_scope_tiers=["micro_2d", "indie_stylized_2d", "indie_light_25d"],
-            default_platform="{default_platform.strip() or 'desktop'}",
-            default_language="{default_language.strip() or 'gdscript'}",
-            default_render="{default_render.strip() or '2d'}",
+            default_platform={py["platform"]},
+            default_language={py["language"]},
+            default_render={py["render"]},
             data_format="yaml",
             capabilities=EngineCapabilities(
                 dimensions=["2d"],
@@ -520,7 +553,7 @@ class {class_name}(GameEnginePlugin):
         # TODO: 用 shutil.which(...) 探测本机是否安装了该引擎 CLI / 编辑器
         return EngineEnvironmentStatus(
             detected=False,
-            tool_name="{display_name}",
+            tool_name={py["display_name"]},
             notes="请在本插件的 detect_environment() 中补充本机引擎 CLI 探测逻辑。",
         )
 
@@ -532,11 +565,11 @@ class {class_name}(GameEnginePlugin):
     ) -> TechProfile:
         cfg = dict(engine_config or {{}})
         return TechProfile(
-            engine_plugin_id="{clean_id}",
+            engine_plugin_id={py["plugin_id"]},
             engine_config=cfg,
-            platform="{default_platform.strip() or 'desktop'}",
-            language="{default_language.strip() or 'gdscript'}",
-            render="{default_render.strip() or '2d'}",
+            platform={py["platform"]},
+            language={py["language"]},
+            render={py["render"]},
             data_format="yaml",
             directories={{
                 "systems": "game/src/systems/",
@@ -561,33 +594,43 @@ class {class_name}(GameEnginePlugin):
         return []
 '''
         (dest / "plugin.py").write_text(plugin_py, encoding="utf-8")
+        safe_readme_name = display_name.replace("\r", " ").replace("\n", " ").strip()
         (dest / "README.md").write_text(
-            f"# {display_name} (`{clean_id}`)\n\n"
+            f"# {safe_readme_name} (`{clean_id}`)\n\n"
             f"本目录由游策工作台引擎插件脚手架自动生成。\n"
             f"请参考项目根目录 `docs/ENGINE_PLUGIN_SDK.md` 完善 `plugin.yaml` 与 `plugin.py`，\n"
             f"随后在工作台「引擎插件」面板点击「刷新扫描插件」即可热加载生效。\n",
             encoding="utf-8",
         )
-        # 新生成的脚手架插件立即启用并自动选用，便于马上进入该技术栈的工程生成流程。
+        # 新脚手架默认仅启用（可被显式选择），不自动覆盖当前默认引擎；只有显式要求才设为默认。
         self._disabled_ids.discard(clean_id)
         if clean_id in self._enabled_ids:
             self._enabled_ids.remove(clean_id)
         self._enabled_ids.append(clean_id)
-        self.default_plugin_id = clean_id
-        self._user_selected_default = True
+        if make_default:
+            self.default_plugin_id = clean_id
+            self._user_selected_default = True
         self._save_settings()
         snap = self.reload()
         return {"plugin_id": clean_id, "plugin_dir": str(dest), "snapshot": snap}
 
 
-_GLOBAL_LOCK = threading.Lock()
-_GLOBAL_REGISTRY: Optional[EnginePluginRegistry] = None
+_GLOBAL_LOCK = threading.RLock()
+_GLOBAL_REGISTRY: Optional[EnginePluginRegistry] = None  # 兼容旧代码/测试注入的全局覆盖
+_GLOBAL_REGISTRIES: Dict[str, EnginePluginRegistry] = {}
 
 
 def get_engine_plugin_registry(base_dir: Optional[Path] = None) -> EnginePluginRegistry:
-    """获取进程级共享游戏引擎插件注册表。"""
-    global _GLOBAL_REGISTRY
+    """获取进程级共享游戏引擎插件注册表（按 base_dir 隔离，避免跨项目/测试串用单例）。"""
     with _GLOBAL_LOCK:
-        if _GLOBAL_REGISTRY is None:
-            _GLOBAL_REGISTRY = EnginePluginRegistry(base_dir=base_dir)
-        return _GLOBAL_REGISTRY
+        root = (base_dir or Path(__file__).resolve().parent.parent).resolve()
+        # 兼容测试/旧调用方直接注入 _GLOBAL_REGISTRY 的单例覆盖。
+        if _GLOBAL_REGISTRY is not None and (
+            base_dir is None or Path(_GLOBAL_REGISTRY.base_dir).resolve() == root
+        ):
+            return _GLOBAL_REGISTRY
+        reg = _GLOBAL_REGISTRIES.get(str(root))
+        if reg is None:
+            reg = EnginePluginRegistry(base_dir=root)
+            _GLOBAL_REGISTRIES[str(root)] = reg
+        return reg

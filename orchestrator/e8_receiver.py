@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from base64 import b64decode
 import hashlib
+import logging
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -24,7 +25,7 @@ from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
 from se_contracts.scenario_runner import load_scenarios_from_dir
-from se_contracts.schemas import ArtifactFile, ArtifactManifest, HandoffBundle, SessionState, TaskKind
+from se_contracts.schemas import ArtifactFile, ArtifactManifest, HandoffBundle, OrchestratorError, SessionState, TaskKind
 from se_contracts.write_scope import is_path_allowed
 
 from .harness_bootstrap import inject_authoritative_replay_harness
@@ -36,6 +37,7 @@ GENERATED_PATHS = tuple(
     f"game/src/generated/{name}.json" for name in ("narrative_index", "art_index", "audio_index", "modules_registry")
 )
 TREE_CHECK_VERSION = "orchestrator-e8/v4"
+logger = logging.getLogger("orchestrator.e8_receiver")
 
 
 def _git(git, args, *, cwd=None) -> str:
@@ -95,9 +97,96 @@ def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
     for node in (target, *target.parents):
         if node == root:
             break
-        if node.is_symlink() or node.is_junction():
+        is_junction = getattr(node, "is_junction", None)
+        if node.is_symlink() or (callable(is_junction) and is_junction()):
             raise IntegrationError("PATH_LINK", f"集成路径包含链接：{path}")
     return target
+
+
+def run_l2_group_reviews(
+    session: SessionState,
+    bundle: HandoffBundle,
+    group_entry: Dict[str, Any],
+    artifacts: Dict[str, Dict[str, Any]],
+    workdir: Path,
+    l1_reports: Dict[str, Any],
+    *,
+    is_mock_mode: bool,
+    qa_config: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Run independent L2 QA for each delivered task, isolating per-task model failures.
+
+    A single QA model timeout/failure records a structured error for that task and
+    leaves the remaining tasks' review reports intact so callers can retry later.
+    """
+    from se_contracts.schemas import Level1Report
+
+    l2_reports: Dict[str, Any] = {}
+    l2_errors: Dict[str, Any] = {}
+    req_defect_findings: List[Dict[str, Any]] = []
+    l2_failures: List[str] = []
+    for tid in sorted(group_entry.get("task_ids") or []):
+        task = session.tasks.get(tid)
+        if task is None or tid not in artifacts:
+            continue
+        t_files = [str(f["path"]) for f in (artifacts[tid].get("files") or [])]
+        t_l1_data = l1_reports.get(tid)
+        if not t_l1_data:
+            continue
+        try:
+            t_ctx = pack_task_context(session, bundle, task)
+            l2_rep = run_level2_qa(
+                task,
+                t_ctx,
+                Level1Report.model_validate(t_l1_data),
+                bundle,
+                workdir,
+                changed_files=t_files,
+                is_mock_mode=is_mock_mode,
+                qa_config=qa_config or {},
+            )
+        except Exception as exc:
+            if isinstance(exc, OrchestratorError):
+                error_code = exc.code
+                message = exc.message
+                details = exc.details
+            else:
+                error_code = "ERR_L2_QA_MODEL_FAILED"
+                message = str(exc)
+                details = {}
+            error_entry = {
+                "task_id": tid,
+                "error_code": error_code,
+                "error_type": type(exc).__name__,
+                "message": message[:1000],
+                "details": details if isinstance(details, dict) else {},
+                "model": (qa_config or {}).get("model"),
+            }
+            l2_errors[tid] = error_entry
+            l2_reports[tid] = {
+                "decision": "ERROR",
+                "reviewer_model": str((qa_config or {}).get("model") or "l2-qa"),
+                "findings": [],
+                "notes": f"L2 QA 模型调用失败：{message}",
+                "error": error_entry,
+            }
+            logger.warning("E8 L2 QA model call failed [task=%s]: %s", tid, message[:300])
+            continue
+        l2_reports[tid] = l2_rep.model_dump(mode="json")
+        if l2_rep.decision != "PASS":
+            for finding in l2_rep.findings:
+                if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
+                    req_defect_findings.append(
+                        {"task_id": tid, "finding": finding.model_dump(mode="json")}
+                    )
+                else:
+                    l2_failures.append(f"[{tid}] {getattr(finding, 'note', '') or finding.evidence or finding.ac_id}")
+    return {
+        "reports": l2_reports,
+        "errors": l2_errors,
+        "requirement_defects": req_defect_findings,
+        "failures": l2_failures,
+    }
 
 
 def _decode_file_bytes(entry: Dict[str, Any], blob_store: Optional[ArtifactBlobStore]) -> bytes:
@@ -137,6 +226,7 @@ def receive_e8_package(
     qa_config: Optional[Dict[str, Any]] = None,
     is_mock_mode: bool = True,
     require_real_e8: bool = False,
+    enforce_deliverable_audit: bool = False,
 ) -> Dict[str, Any]:
     """Import an E8 delivery into an isolated candidate worktree and run L1 + build/smoke + L2 QA.
 
@@ -253,7 +343,7 @@ def receive_e8_package(
                         manifest,
                         workdir,
                         [f.path for f in manifest_files],
-                        is_mock_mode=is_mock_mode,
+                        is_mock_mode=(is_mock_mode and not require_real_e8),
                     )
                     l1_reports[tid] = l1.model_dump(mode="json")
                     if not l1.passed:
@@ -290,9 +380,13 @@ def receive_e8_package(
 
             # 5. For production groups, run INTEG L1 check over the deterministic module_binding.json
             if group_kind != "bootstrap" and gdd_ref:
+                import re as _re
+
+                if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", str(gdd_ref)) or ".." in str(gdd_ref):
+                    raise IntegrationError("PATH_TRAVERSAL", f"非法 gdd_ref: {gdd_ref!r}")
                 integ_task = session.tasks.get(f"INTEG-{gdd_ref}")
                 if integ_task is not None:
-                    binding_rel = f"game/src/modules/{gdd_ref.lower()}/module_binding.json"
+                    binding_rel = f"game/src/modules/{str(gdd_ref).lower()}/module_binding.json"
                     binding_manifest = ArtifactManifest(
                         task_id=integ_task.task_id,
                         attempt=1,
@@ -305,7 +399,7 @@ def receive_e8_package(
                         binding_manifest,
                         workdir,
                         [binding_rel],
-                        is_mock_mode=is_mock_mode,
+                        is_mock_mode=(is_mock_mode and not require_real_e8),
                         run_integ_replay=True,
                     )
                     l1_reports[integ_task.task_id] = integ_l1.model_dump(mode="json")
@@ -347,40 +441,38 @@ def receive_e8_package(
                     {"build_smoke": bs_rec.model_dump(mode="json"), "log_path": bs_log},
                 )
 
-            # 7. Independent L2 QA review (with O-6 REQUIREMENT_DEFECT -> G3 routing!)
-            for tid in sorted(group_entry.get("task_ids") or []):
-                task = session.tasks.get(tid)
-                if task is None or tid not in artifacts:
-                    continue
-                t_files = [str(f["path"]) for f in (artifacts[tid].get("files") or [])]
-                t_l1_data = l1_reports.get(tid)
-                if t_l1_data:
-                    from se_contracts.schemas import Level1Report
+            # 6b. 交付物真实性审计（可选开关；生产 yaml 默认开启，拒绝空壳/占位脚本）
+            deliverable_audit: Dict[str, Any] = {}
+            if enforce_deliverable_audit:
+                from .deliverable_audit import audit_deliverable
 
-                    t_ctx = pack_task_context(session, bundle, task)
-                    l2_rep = run_level2_qa(
-                        task,
-                        t_ctx,
-                        Level1Report.model_validate(t_l1_data),
-                        bundle,
-                        workdir,
-                        changed_files=t_files,
-                        is_mock_mode=is_mock_mode,
-                        qa_config=qa_config or {},
+                deliverable_audit = audit_deliverable(session, workdir)
+                if not deliverable_audit.get("passed"):
+                    raise IntegrationError(
+                        "E8_DELIVERABLE_AUDIT_FAILED",
+                        "交付物真实性审计未通过: " + "; ".join(str(e) for e in (deliverable_audit.get("errors") or [])[:4]),
+                        {"deliverable_audit": deliverable_audit},
                     )
-                    l2_reports[tid] = l2_rep.model_dump(mode="json")
-                    if l2_rep.decision != "PASS":
-                        for finding in l2_rep.findings:
-                            if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
-                                req_defect_findings.append(
-                                    {"task_id": tid, "finding": finding.model_dump(mode="json")}
-                                )
-                            else:
-                                l2_failures.append(f"[{tid}] {finding.note or finding.ac_id}")
+
+            # 7. Independent L2 QA review (with O-6 REQUIREMENT_DEFECT -> G3 routing!)
+            l2_review = run_l2_group_reviews(
+                session,
+                bundle,
+                group_entry,
+                artifacts,
+                workdir,
+                l1_reports,
+                is_mock_mode=is_mock_mode,
+                qa_config=qa_config or {},
+            )
+            l2_reports = l2_review["reports"]
+            l2_errors = l2_review["errors"]
+            req_defect_findings = l2_review["requirement_defects"]
+            l2_failures = l2_review["failures"]
 
             if req_defect_findings:
                 # O-6 Iron Rule: do NOT reject back to L3 rework loop; suspend and escalate to G3!
-                return {
+                suspended = {
                     "verdict": "SUSPENDED_REQ_DEFECT",
                     "group_id": group_id,
                     "candidate_id": candidate_id,
@@ -392,12 +484,41 @@ def receive_e8_package(
                     "build_smoke": bs_rec.model_dump(mode="json"),
                     "check_version": TREE_CHECK_VERSION,
                 }
+                if l2_errors:
+                    suspended["l2_errors"] = l2_errors
+                return suspended
 
-            if l2_failures:
+            if l2_errors and not l2_failures:
+                first_errors = "; ".join(
+                    f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+                    for tid, entry in sorted(l2_errors.items())[:3]
+                )
+                raise IntegrationError(
+                    "E8_L2_QA_MODEL_FAILED",
+                    first_errors,
+                    {
+                        "l2_errors": l2_errors,
+                        "l2_reports": l2_reports,
+                        "l2_failures": l2_failures,
+                        "retryable": True,
+                    },
+                )
+
+            if l2_failures or l2_errors:
+                failures = list(l2_failures)
+                if l2_errors:
+                    failures.extend(
+                        f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+                        for tid, entry in sorted(l2_errors.items())
+                    )
                 raise IntegrationError(
                     "E8_L2_QA_FAILED",
-                    "; ".join(l2_failures[:5]),
-                    {"l2_failures": l2_failures, "l2_reports": l2_reports},
+                    "; ".join(failures[:5]),
+                    {
+                        "l2_failures": failures,
+                        "l2_reports": l2_reports,
+                        "l2_errors": l2_errors,
+                    },
                 )
 
             # 8. Commit isolated candidate tree & pin git ref (main remains untouched!)
@@ -419,6 +540,14 @@ def receive_e8_package(
 
             bs_dump = bs_rec.model_dump(mode="json")
             bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
+            # 验证模式口径：只要进程处于 mock 模式或 L2 组审阅为 mock reviewer，回执必须如实标 mock；
+            # 绝不因 require_real_e8 强制了真实 L1/构建冒烟而把 mock 进程的回执改标 real。
+            l2_reviewer_mock = any(
+                "mock" in str((rep or {}).get("reviewer_model") or "").lower()
+                for rep in l2_reports.values()
+                if isinstance(rep, dict)
+            )
+            verification_mode = "mock" if (is_mock_mode or l2_reviewer_mock) else "real"
             checks = [
                 {"check_id": "PACKAGE.DIGEST.v1", "result": "PASS", "detail": f"核验导入 {len(imported_paths)} 个文件"},
                 {"check_id": "PACKAGE.GIT_TREE.v2", "result": "PASS", "detail": f"锁定候选树 {len(expected_files)} 文件"},
@@ -439,8 +568,9 @@ def receive_e8_package(
                 "l2_reports": l2_reports,
                 "build_smoke": bs_rec.model_dump(mode="json"),
                 "build_smoke_log_path": bs_log,
+                "deliverable_audit": deliverable_audit,
                 "check_version": TREE_CHECK_VERSION,
-                "verification_mode": "mock" if is_mock_mode else "real",
+                "verification_mode": verification_mode,
             }
         finally:
             git.remove_worktree(workdir)

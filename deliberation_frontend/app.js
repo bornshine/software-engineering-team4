@@ -1573,16 +1573,65 @@
   }
 
   /* ---------------- Step 2 · 评审方案（清晰直白的建议与分歧拍板） ---------------- */
+  function renderStep2DraftRecovery(container) {
+    const s = state.session;
+    const s2 = s.step2 || {};
+    const err = s2.last_error || "主策划起草骨架尚未完成（可能正在起草，或上次调用失败/超时）。";
+    container.innerHTML = `
+      <div class="table-section" style="max-width:860px;">
+        <div class="stage-bar">
+          <div class="stage-bar-left">
+            <h2>评审方案</h2>
+            <span class="stage-tag">大纲起草未完成</span>
+          </div>
+        </div>
+        <div class="game-card gold-card" style="padding:22px 24px;">
+          <div class="ds-head"><span class="ds-badge">流程已保留进度</span></div>
+          <p class="panel-hint" style="margin-top:10px; line-height:1.7;">各维度方向已锁定并保存，但主策划起草骨架 v0 未成功：</p>
+          <div class="err-banner" style="margin:12px 0; word-break:break-word;">${esc(err)}</div>
+          <button class="primary-btn" id="btn-retry-draft">重新起草大纲 v0</button>
+        </div>
+      </div>
+    `;
+    const btn = $("btn-retry-draft");
+    if (btn) {
+      btn.onclick = async () => {
+        btn.disabled = true;
+        btn.textContent = "主策划正在重新起草…";
+        playTone("deal");
+        startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在重新起草完整方案大纲 v0…", { openDrawer: true });
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/retry-draft`, {});
+          finishLiveWait();
+          applySessionPayload(data, { autoFollowStage: false });
+          if (data.session?.step2?.current_skeleton) {
+            toast("大纲 v0 已起草完成", "ok");
+          } else {
+            toast("起草仍未成功，请查看最新错误信息", "err");
+          }
+        } catch (e) {
+          finishLiveWait();
+          btn.disabled = false;
+          btn.textContent = "重新起草大纲 v0";
+          toast(e.message, "err");
+        }
+      };
+    }
+  }
+
   function renderStep2(container) {
     const s = state.session;
     const s2 = s.step2;
     const skel = s2.current_skeleton;
-    if (!skel) return renderStep1(container);
+    if (!skel) return renderStep2DraftRecovery(container);
 
     const allPropMap = Object.fromEntries(s2.submissions.flatMap((sub) => sub.proposals).map((p) => [p.proposal_id, p]));
     const decMap = Object.fromEntries((s2.pile_a_decisions || []).map((d) => [d.proposal_id, d]));
     const pendingA = s2.pile_a_proposals.filter((p) => !decMap[p.proposal_id]).length;
     const pendingB = s2.pile_b_conflicts.filter((c) => c.status !== "RESOLVED").length;
+    const failedReviewers = s2.failed_reviewers || [];
+    const reviewErrors = s2.review_errors || {};
+    const isReviewIncomplete = failedReviewers.length > 0;
     const isFrozen = Boolean(s2.frozen_skeleton);
     const latestDiff = s2.diff_reviews.length ? s2.diff_reviews[s2.diff_reviews.length - 1] : null;
 
@@ -1709,7 +1758,13 @@
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>评审方案</h2>
-            <span class="stage-tag">${isFrozen ? "大纲已锁定" : `待处理：${pendingA} 条建议 · ${pendingB} 处分歧`}</span>
+            <span class="stage-tag">${
+              isFrozen
+                ? "大纲已锁定"
+                : isReviewIncomplete
+                  ? `评审待补全：${failedReviewers.map((r) => ROLE_ZH[r] || r).join("、")} 未完成`
+                  : `待处理：${pendingA} 条建议 · ${pendingB} 处分歧`
+            }</span>
           </div>
           <div class="stage-bar-tools">
             <button class="quiet-btn gold-outline" id="btn-step2-replay">💬 复现圆桌讨论</button>
@@ -1729,6 +1784,35 @@
             ${sceneSummaryHtml ? `<div class="ds-row"><span class="ds-label">关键场景</span><div class="ds-chips">${sceneSummaryHtml}</div></div>` : ""}
           </div>
         </section>
+
+        ${
+          isReviewIncomplete
+            ? `
+              <section class="game-card gold-card" style="padding:18px 20px;">
+                <div class="ds-head">
+                  <span class="ds-badge">评审未完成 · ${failedReviewers.length} 位</span>
+                  <span class="panel-hint">骨架 v0 与其余评审意见已保存，可单独重试未完成的评审员</span>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:12px; margin-top:14px;">
+                  ${failedReviewers
+                    .map(
+                      (r) => `
+                        <div style="display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap;">
+                          <div style="flex:1; min-width:240px;">
+                            <strong>${ROLE_SUIT[r] || "✦"} ${esc(ROLE_ZH[r] || r)}</strong>
+                            <div class="panel-hint" style="margin-top:4px; word-break:break-word;">${esc(reviewErrors[r] || "模型评审调用失败或超时")}</div>
+                          </div>
+                          <button class="quiet-btn gold-outline" data-retry-review="${esc(r)}">重试该评审员</button>
+                        </div>
+                      `
+                    )
+                    .join("")}
+                </div>
+              </section>
+            `
+            : ""
+        }
+        ${s2.last_error ? `<div class="err-banner" style="margin-top:12px;">最近一次流程错误：${esc(s2.last_error)}</div>` : ""}
 
         <div>
           <div class="section-label-row">
@@ -1750,7 +1834,9 @@
           ${
             isFrozen
               ? `<button class="primary-btn" id="btn-goto-step3">展开详细设计 →</button>`
-              : `<button class="primary-btn" id="btn-merge-diff" ${pendingA || pendingB ? "disabled" : ""}>确认以上决定 →</button>`
+              : `<button class="primary-btn" id="btn-merge-diff" ${pendingA || pendingB || isReviewIncomplete ? "disabled" : ""}>${
+                  isReviewIncomplete ? "请先补齐未完成的评审" : "确认以上决定 →"
+                }</button>`
           }
         </footer>
       </div>
@@ -1772,6 +1858,36 @@
           `
         );
     }
+
+    container.querySelectorAll("[data-retry-review]").forEach((btn) => {
+      btn.onclick = async () => {
+        const role = btn.dataset.retryReview;
+        btn.disabled = true;
+        btn.textContent = "正在重试评审…";
+        playTone("fuse");
+        startLiveWait(
+          { speaker_key: `reviewer:${role}`, speaker_name: ROLE_ZH[role] || role, suit: ROLE_SUIT[role] || "✦" },
+          "正在重新发起该评审员的独立盲审…",
+          { openDrawer: true }
+        );
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/retry-review`, { reviewer_role: role });
+          finishLiveWait();
+          applySessionPayload(data, { autoFollowStage: false });
+          const stillFailed = (data.session?.step2?.failed_reviewers || []).includes(role);
+          if (stillFailed) {
+            toast(`「${ROLE_ZH[role] || role}」仍未完成，请查看错误信息后再次重试`, "err");
+          } else {
+            toast(`「${ROLE_ZH[role] || role}」评审已补齐`, "ok");
+          }
+        } catch (err) {
+          finishLiveWait();
+          btn.disabled = false;
+          btn.textContent = "重试该评审员";
+          toast(err.message, "err");
+        }
+      };
+    });
 
     container.querySelectorAll("[data-pa]").forEach((btn) => {
       btn.onclick = async () => {

@@ -293,6 +293,7 @@ class CliRuntimeAdapter:
         *,
         timeout_sec: int = 180,
         cwd: Optional[str] = None,
+        max_attempts: Optional[int] = None,
     ) -> AdapterResponse:
         started = time.perf_counter()
         exe = resolve_cli_executable(self.runtime)
@@ -316,7 +317,7 @@ class CliRuntimeAdapter:
         prompt = (
             f"{system_prompt}\n\n"
             "请严格只输出一个合法 JSON 对象，不要输出额外解释文字或 Markdown 围栏。\n"
-            f"输入载荷:\n{json.dumps(user_payload, ensure_ascii=False, indent=2)}\n"
+            f"输入载荷:\n{json.dumps(user_payload, ensure_ascii=False, separators=(',', ':'))}\n"
         )
         agy_prompt_arg: Optional[str] = None
         stdin_payload: Optional[str] = prompt

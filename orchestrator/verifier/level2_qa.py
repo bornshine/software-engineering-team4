@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import mimetypes
 import os
+import time
 import urllib.error
 import urllib.request
 from contextlib import nullcontext
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,19 +17,192 @@ from ..schemas import (
     HandoffBundle,
     Level1Report,
     Level2Report,
+    OrchestratorError,
     TaskKind,
     TaskRecord,
     VerifyFinding,
 )
 from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
+    clamp_http_timeout,
     extract_json_object,
     get_local_gateway_semaphore,
     is_retryable_http_error,
     is_loopback_url,
     open_http_request,
 )
-from se_contracts import call_with_backoff
+
+logger = logging.getLogger("orchestrator.level2_qa")
+
+L2_QA_TIMEOUT_DEFAULT_SEC = 180.0
+L2_QA_TIMEOUT_MIN_SEC = 5.0
+L2_QA_TIMEOUT_MAX_SEC = 180.0
+L2_QA_MAX_ATTEMPTS_DEFAULT = 2
+L2_QA_MAX_ATTEMPTS_HARD_CAP = 4
+L2_QA_MAX_BACKOFF_SEC = 10.0
+
+
+def resolve_l2_qa_call_settings(qa_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Resolve explicit bounded timeout / attempt / backoff settings for L2 QA model calls.
+
+    Retry attempts are bounded once (no multiplicative layering): total attempts is
+    min(api_backoff.max_retries + 1, max_attempts) and hard-capped at 4.
+    """
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    timeout_sec = clamp_http_timeout(
+        cfg.get("timeout_sec", L2_QA_TIMEOUT_DEFAULT_SEC),
+        default=L2_QA_TIMEOUT_DEFAULT_SEC,
+        minimum=L2_QA_TIMEOUT_MIN_SEC,
+        maximum=L2_QA_TIMEOUT_MAX_SEC,
+    )
+    backoff = cfg.get("api_backoff") if isinstance(cfg.get("api_backoff"), dict) else {}
+    try:
+        max_retries = max(0, int(backoff.get("max_retries", L2_QA_MAX_ATTEMPTS_DEFAULT - 1)))
+    except (TypeError, ValueError):
+        max_retries = L2_QA_MAX_ATTEMPTS_DEFAULT - 1
+    max_retries = min(max_retries, L2_QA_MAX_ATTEMPTS_HARD_CAP - 1)
+    raw_cap = cfg.get("max_attempts", backoff.get("max_attempts", L2_QA_MAX_ATTEMPTS_DEFAULT))
+    try:
+        attempts_cap = int(raw_cap)
+    except (TypeError, ValueError):
+        attempts_cap = L2_QA_MAX_ATTEMPTS_DEFAULT
+    attempts_cap = max(1, min(attempts_cap, L2_QA_MAX_ATTEMPTS_HARD_CAP))
+    attempts = max(1, min(max_retries + 1, attempts_cap))
+    try:
+        base_sec = max(0.0, float(backoff.get("base_sec", 2.0)))
+    except (TypeError, ValueError):
+        base_sec = 2.0
+    base_sec = min(base_sec, L2_QA_MAX_BACKOFF_SEC)
+    return {
+        "timeout_sec": timeout_sec,
+        "attempts": attempts,
+        "max_retries": max_retries,
+        "base_sec": base_sec,
+    }
+
+
+def _call_l2_qa_model(
+    model_name: str,
+    *,
+    api_base: str,
+    api_key: str,
+    messages: List[Dict[str, Any]],
+    timeout_sec: float,
+    attempts: int,
+    base_sec: float,
+) -> Tuple[Dict[str, Any], int]:
+    """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request."""
+    use_local_sem = is_loopback_url(api_base)
+    guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
+    with_rf = True
+    with_temp = True
+    total_attempts = max(1, int(attempts))
+    last_failure: Dict[str, Any] = {}
+    requests_made = 0
+    for attempt_index in range(total_attempts):
+        requests_made += 1
+        payload: Dict[str, Any] = {"model": model_name, "messages": messages}
+        if with_temp:
+            payload["temperature"] = 0.1
+        if with_rf:
+            payload["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            f"{api_base}/chat/completions",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with guard:
+                with open_http_request(req, timeout=timeout_sec) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("L2 QA 模型响应不是 JSON 对象")
+            return raw, requests_made
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:320]
+            except Exception:
+                pass
+            try:
+                exc.close()
+            except Exception:
+                pass
+            low = detail.lower()
+            rebuilt = False
+            if exc.code == 400:
+                if with_temp and "temperature" in low:
+                    with_temp = False
+                    rebuilt = True
+                if with_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                    if "temperature" not in low or "response_format" in low or "json_object" in low:
+                        with_rf = False
+                        rebuilt = True
+            last_failure = {
+                "reason": "http_error",
+                "upstream_status": exc.code,
+                "error_type": "HTTPError",
+                "message": f"HTTP {exc.code}: {(detail or str(exc.reason))[:240]}",
+            }
+            retryable = is_retryable_http_error(exc)
+            if attempt_index + 1 < total_attempts and (rebuilt or retryable):
+                logger.warning(
+                    "L2 QA 模型请求第 %s/%s 次失败（model=%s, %s），将重试。",
+                    attempt_index + 1,
+                    total_attempts,
+                    model_name,
+                    last_failure["message"][:200],
+                )
+                if retryable:
+                    time.sleep(min(base_sec * (2**attempt_index), L2_QA_MAX_BACKOFF_SEC))
+                continue
+            break
+        except (urllib.error.URLError, TimeoutError, HTTPException, OSError, ValueError) as exc:
+            if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), TimeoutError):
+                reason = "timeout"
+            elif isinstance(exc, TimeoutError):
+                reason = "timeout"
+            elif isinstance(exc, ValueError):
+                reason = "response_error"
+            elif isinstance(exc, urllib.error.URLError):
+                reason = "connection_error"
+            else:
+                reason = "transport_error"
+            last_failure = {
+                "reason": reason,
+                "error_type": type(exc).__name__,
+                "message": ("请求超时" if reason == "timeout" else str(exc))[:240],
+            }
+            retryable = is_retryable_http_error(exc)
+            if retryable and attempt_index + 1 < total_attempts:
+                logger.warning(
+                    "L2 QA 模型请求第 %s/%s 次失败（model=%s, %s），将重试。",
+                    attempt_index + 1,
+                    total_attempts,
+                    model_name,
+                    last_failure["message"][:200],
+                )
+                time.sleep(min(base_sec * (2**attempt_index), L2_QA_MAX_BACKOFF_SEC))
+                continue
+            break
+    failure = last_failure or {"reason": "unknown", "error_type": "Error", "message": "模型调用失败"}
+    details: Dict[str, Any] = {
+        "provider": "l2_qa",
+        "model": model_name,
+        "attempts": requests_made,
+        "timeout_sec": timeout_sec,
+        "reason": failure.get("reason"),
+        "error_type": failure.get("error_type"),
+        "upstream_message": failure.get("message"),
+    }
+    if failure.get("upstream_status") is not None:
+        details["upstream_status"] = failure["upstream_status"]
+    message = (
+        f"L2 QA 模型 {model_name} 调用失败（{failure.get('reason')}，已尝试 {requests_made} 次，"
+        f"单次超时 {timeout_sec:g}s）：{failure.get('message')}"
+    )
+    raise OrchestratorError("ERR_L2_QA_MODEL_FAILED", message, details)
 
 TEXT_ARTIFACT_SUFFIXES = {
     ".ts",
@@ -59,8 +235,12 @@ def should_require_spot_check(
     if kind.value in spot_list:
         return True
     if kind == TaskKind.ART:
-        qa_cfg = config.get("workers", {}).get("ROLE_QA_INTEG", {})
-        has_vision = bool(qa_cfg.get("vision", True))
+        # 真实配置位于 qa_verifier；兼容旧键 workers.ROLE_QA_INTEG。
+        qa_cfg = config.get("qa_verifier")
+        if not isinstance(qa_cfg, dict):
+            qa_cfg = (config.get("workers") or {}).get("ROLE_QA_INTEG", {}) or {}
+        # 未显式配置视觉模型（vision=true）时 ART 自动加入人工抽检。
+        has_vision = bool(qa_cfg.get("vision", False))
         if not has_vision:
             return True
     return False
@@ -245,10 +425,40 @@ def run_level2_qa(
     """
     faults: List[str] = list(ctx.get("injected_faults", []))
     attempt = int(ctx.get("attempt", 1))
-    acs = ctx.get("acceptance_criteria", [])
-    first_ac = acs[0]["ac_id"] if acs else f"{task.task_id}-AC1"
+    raw_acs = ctx.get("acceptance_criteria", [])
+    acs = (
+        [
+            ac
+            for ac in raw_acs
+            if isinstance(ac, dict) and str(ac.get("ac_id") or "").strip()
+        ]
+        if isinstance(raw_acs, list)
+        else []
+    )
+    first_ac = str(acs[0]["ac_id"]) if acs else f"{task.task_id}-AC1"
     allowed_up = set(task.depends_on)
     effective_files = list(changed_files) if changed_files is not None else list(l1_report.details.get("changed_files", []))
+
+    # 空 AC 确定性硬失败（mock 与 API 分支皆然）：没有验收条款就无从审阅，禁止空 findings 默认 PASS。
+    if not acs:
+        reviewer = "mock-heterogeneous-qa" if is_mock_mode else str((qa_config or {}).get("model") or "l2-qa")
+        return Level2Report(
+            decision="FAIL",
+            reviewer_model=reviewer,
+            findings=[
+                VerifyFinding(
+                    ac_id=first_ac,
+                    result="FAIL",
+                    defect_type="IMPLEMENTATION",
+                    evidence=(
+                        "L2 QA 缺少有效的 acceptance_criteria（为空或缺少 ac_id），"
+                        "无法逐条验收，判定 FAIL（insufficient_criteria，禁止空 AC 默认 PASS）。"
+                    ),
+                    fix_hint="请先在任务上下文提供非空且带 ac_id 的 acceptance_criteria 后再提交 L2 审阅。",
+                )
+            ],
+            notes="insufficient_criteria: acceptance_criteria 为空或缺少 ac_id，禁止默认 PASS。",
+        )
 
     # 故障注入分支（供测试 O8/O9/O10/O12、联调反打上游及前端演练）
     if "integ_suspect_upstream" in faults:
@@ -314,11 +524,30 @@ def run_level2_qa(
 
     if is_mock_mode:
         excerpts, _ = collect_artifact_excerpts(workdir, effective_files, include_images=False)
+        real_count = sum(1 for item in excerpts if item.get("kind") != "missing")
+        missing_paths = [item.get("path") for item in excerpts if item.get("kind") == "missing"]
+        if real_count == 0 or missing_paths or not effective_files:
+            finding = VerifyFinding(
+                ac_id=first_ac,
+                result="FAIL",
+                defect_type="IMPLEMENTATION",
+                evidence=(
+                    f"L2 Mock 审阅未读取到完整真实产出文件（changed_files={len(effective_files)}，"
+                    f"可读={real_count}，缺失={missing_paths[:3]}），禁止判为通过。"
+                ),
+                fix_hint="请先交付真实产出文件并传入 changed_files 后再提交 L2 审阅。",
+            )
+            return Level2Report(
+                decision="FAIL",
+                reviewer_model="mock-heterogeneous-qa",
+                findings=[finding],
+                notes="L2 审阅缺少真实产出文件或存在缺失路径，拒绝通过（禁止 0 文件/缺文件盲审假绿）。",
+            )
         findings = [
             VerifyFinding(
                 ac_id=ac["ac_id"],
                 result="PASS",
-                evidence=f"L1 脚本已验证，L2 审阅 {len(excerpts)} 份真实产出文件并核对 {ac['ac_id']} 与 Canon/ADR 一致。",
+                evidence=f"L1 脚本已验证，L2 审阅 {real_count} 份真实产出文件并核对 {ac['ac_id']} 与 Canon/ADR 一致。",
             )
             for ac in acs
         ]
@@ -326,7 +555,7 @@ def run_level2_qa(
             decision="PASS",
             reviewer_model="mock-heterogeneous-qa",
             findings=findings,
-            notes=f"通过独立 L2 审阅（核查产出文件 {len(excerpts)} 份）。",
+            notes=f"通过独立 L2 审阅（核查产出文件 {real_count} 份）。",
         )
 
     # 真实 API 独立审阅（附真实产出文件内容与可选视觉预览图；支持 Magpie 本地反代网关）
@@ -355,7 +584,36 @@ def run_level2_qa(
         api_key = "magpie"
     model_name = str(cfg.get("model") or "gpt-4o-mini")
     if not api_key:
-        raise RuntimeError("未配置 QA_API_KEY / OPENAI_API_KEY，无法执行真实 L2 QA 审阅")
+        logger.error("L2 QA 模型调用失败：未配置 API 密钥（model=%s）。", model_name)
+        raise OrchestratorError(
+            "ERR_L2_QA_MODEL_FAILED",
+            "未配置 QA_API_KEY / OPENAI_API_KEY，无法执行真实 L2 QA 审阅",
+            {"provider": "l2_qa", "model": model_name, "attempts": 0, "reason": "missing_api_key"},
+        )
+
+    # 真实 API 路径同样先做确定性文件存在性校验：不得把缺失/空交付交给模型"自由裁量"。
+    api_excerpts, _ = collect_artifact_excerpts(workdir, effective_files, include_images=False)
+    api_missing = [item.get("path") for item in api_excerpts if item.get("kind") == "missing"]
+    api_real_count = sum(1 for item in api_excerpts if item.get("kind") != "missing")
+    if api_real_count == 0 or api_missing or not effective_files:
+        first_ac = acs[0]["ac_id"] if acs else f"{task.task_id}-AC1"
+        return Level2Report(
+            decision="FAIL",
+            reviewer_model=str((qa_config or {}).get("model") or "l2-qa"),
+            findings=[
+                VerifyFinding(
+                    ac_id=first_ac,
+                    result="FAIL",
+                    defect_type="IMPLEMENTATION",
+                    evidence=(
+                        f"L2 API 审阅未读取到完整真实产出文件（changed_files={len(effective_files)}，"
+                        f"可读={api_real_count}，缺失={api_missing[:3]}），禁止判为通过。"
+                    ),
+                    fix_hint="请先交付真实产出文件并传入有效 changed_files 后再提交 L2 审阅。",
+                )
+            ],
+            notes="L2 审阅缺少真实产出文件或存在缺失路径，确定性拒绝通过。",
+        )
 
     vision_enabled = bool(cfg.get("vision", True))
     messages = build_l2_review_messages(
@@ -367,89 +625,140 @@ def run_level2_qa(
         vision_enabled=vision_enabled,
     )
 
-    def _build_l2_req(with_rf: bool, with_temp: bool) -> urllib.request.Request:
-        payload: Dict[str, Any] = {
-            "model": model_name,
-            "messages": messages,
-        }
-        if with_temp:
-            payload["temperature"] = 0.1
-        if with_rf:
-            payload["response_format"] = {"type": "json_object"}
-        return urllib.request.Request(
-            f"{api_base}/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            method="POST",
+    settings = resolve_l2_qa_call_settings(cfg)
+    timeout_sec = float(settings["timeout_sec"])
+    attempts = int(settings["attempts"])
+    base_sec = float(settings["base_sec"])
+    raw_fallback = cfg.get("fallback_model")
+    fallback_model = raw_fallback.strip() if isinstance(raw_fallback, str) else ""
+    if fallback_model == model_name:
+        fallback_model = ""
+    used_fallback = False
+    logger.info(
+        "L2 QA 调用配置 [task=%s model=%s timeout=%ss attempts=%s max_retries=%s fallback=%s]",
+        task.task_id,
+        model_name,
+        timeout_sec,
+        attempts,
+        settings["max_retries"],
+        fallback_model or "-",
+    )
+    actual_attempts = 0
+    try:
+        data, actual_attempts = _call_l2_qa_model(
+            model_name,
+            api_base=api_base,
+            api_key=api_key,
+            messages=messages,
+            timeout_sec=timeout_sec,
+            attempts=attempts,
+            base_sec=base_sec,
         )
-
-    use_local_sem = is_loopback_url(api_base)
-    guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
-    backoff = cfg.get("api_backoff") or {}
-    try:
-        max_retries = max(0, int(backoff.get("max_retries", 3)))
-    except (TypeError, ValueError):
-        max_retries = 3
-    try:
-        base_sec = max(0.0, float(backoff.get("base_sec", 2.0)))
-    except (TypeError, ValueError):
-        base_sec = 2.0
-
-    with_rf = True
-    with_temp = True
-    data: Dict[str, Any] = {}
-    for _ in range(3):
-        def _post() -> Dict[str, Any]:
-            with guard:
-                with open_http_request(_build_l2_req(with_rf, with_temp), timeout=180) as resp:
-                    return json.loads(resp.read().decode("utf-8"))
-
-        try:
-            data = call_with_backoff(
-                _post,
-                max_retries=max_retries,
-                base_sec=base_sec,
-                should_retry=is_retryable_http_error,
-            )
-            break
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            try:
-                detail = exc.read().decode("utf-8", errors="replace")[:320]
-            except Exception:
-                pass
-            try:
-                exc.close()
-            except Exception:
-                pass
-            low = detail.lower()
-            rebuilt = False
-            if exc.code == 400 and with_temp and "temperature" in low:
-                with_temp = False
-                rebuilt = True
-            if exc.code == 400 and with_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
-                if "temperature" not in low or "response_format" in low or "json_object" in low:
-                    with_rf = False
-                    rebuilt = True
-            if rebuilt:
-                continue
+    except OrchestratorError as primary_exc:
+        logger.warning("L2 QA 主模型调用失败 [task=%s model=%s]: %s", task.task_id, model_name, primary_exc.message)
+        if not fallback_model:
             raise
-    msg_content = (data.get("choices", [{}])[0].get("message", {}) or {}).get("content")
-    parsed = extract_json_object("" if msg_content is None else str(msg_content))
-    raw_items = parsed.get("findings", [])
-    if not isinstance(raw_items, list):
+        logger.warning(
+            "L2 QA 主模型失败，降级同角色备用模型 [task=%s primary=%s fallback=%s]",
+            task.task_id,
+            model_name,
+            fallback_model,
+        )
+        try:
+            data, fallback_attempts = _call_l2_qa_model(
+                fallback_model,
+                api_base=api_base,
+                api_key=api_key,
+                messages=messages,
+                timeout_sec=timeout_sec,
+                attempts=1,
+                base_sec=base_sec,
+            )
+            used_fallback = True
+            actual_attempts = int(primary_exc.details.get("attempts", attempts)) + fallback_attempts
+        except OrchestratorError as fallback_exc:
+            logger.error(
+                "L2 QA 备用模型调用也失败 [task=%s fallback=%s]: %s",
+                task.task_id,
+                fallback_model,
+                fallback_exc.message,
+            )
+            merged_details = {
+                **primary_exc.details,
+                "fallback_model": fallback_model,
+                "fallback_attempted": True,
+                "fallback_error": fallback_exc.details,
+                "total_attempts": int(primary_exc.details.get("attempts", attempts))
+                + int(fallback_exc.details.get("attempts", 1)),
+            }
+            raise OrchestratorError(
+                "ERR_L2_QA_MODEL_FAILED",
+                f"{primary_exc.message}；备用模型 {fallback_model} 也失败：{fallback_exc.message}",
+                merged_details,
+            ) from None
+    effective_model = fallback_model if used_fallback else model_name
+    try:
+        msg_content = (data.get("choices", [{}])[0].get("message", {}) or {}).get("content")
+        parsed = extract_json_object("" if msg_content is None else str(msg_content))
+    except Exception as exc:
+        logger.error("L2 QA 模型 %s 响应无法解析为 JSON：%s", effective_model, exc)
+        raise OrchestratorError(
+            "ERR_L2_QA_MODEL_FAILED",
+            f"L2 QA 模型 {effective_model} 返回无法解析为 JSON：{exc}",
+            {
+                "provider": "l2_qa",
+                "model": effective_model,
+                "attempts": actual_attempts,
+                "timeout_sec": timeout_sec,
+                "reason": "invalid_model_json",
+                "error_type": type(exc).__name__,
+            },
+        ) from None
+    raw_items = parsed.get("findings") if isinstance(parsed, dict) else None
+    decision_values = str(parsed.get("decision") or "").strip().upper() if isinstance(parsed, dict) else ""
+    schema_problems: List[str] = []
+    if decision_values not in ("PASS", "FAIL"):
+        schema_problems.append(f"模型响应缺少合法 decision 字段（得到 {decision_values or '空'}）")
+    if not isinstance(raw_items, list) or len(raw_items) == 0:
+        schema_problems.append("模型响应 findings 为空或格式非法（禁止空 findings 默认 PASS）")
         raw_items = []
     raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]
     norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
-    raw_decision = str(parsed.get("decision", "PASS") or "PASS").strip().upper()
-    if raw_decision not in ("PASS", "FAIL"):
-        raw_decision = "FAIL" if any(f.result == "FAIL" for f in norm_findings) else "PASS"
-    decision = "FAIL" if any(f.result == "FAIL" for f in norm_findings) else raw_decision
+    expected_ac_ids = {str(ac.get("ac_id")) for ac in acs if isinstance(ac, dict) and ac.get("ac_id")}
+    covered_ac_ids = {f.ac_id for f in norm_findings}
+    missing_acs = sorted(expected_ac_ids - covered_ac_ids)
+    if expected_ac_ids and missing_acs:
+        schema_problems.append(f"findings 未覆盖全部验收条款: {missing_acs}")
+        norm_findings.append(
+            VerifyFinding(
+                ac_id=missing_acs[0],
+                result="FAIL",
+                defect_type="IMPLEMENTATION",
+                evidence=f"L2 QA 未对验收条款 {missing_acs} 给出审阅结论，视为未通过。",
+                fix_hint="请逐条审阅全部 acceptance_criteria 并输出对应 finding。",
+            )
+        )
+    if schema_problems:
+        norm_findings.append(
+            VerifyFinding(
+                ac_id=first_ac,
+                result="FAIL",
+                defect_type="IMPLEMENTATION",
+                evidence="L2 QA 模型响应结构不完整：" + "；".join(schema_problems),
+                fix_hint="请按 JSON 契约返回显式 decision 与覆盖所有 AC 的非空 findings。",
+            )
+        )
+    decision = "FAIL" if (schema_problems or any(f.result == "FAIL" for f in norm_findings)) else decision_values
+    notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
+    if schema_problems:
+        notes = (notes + " [结构校验失败] " + "；".join(schema_problems)).strip()
+    if used_fallback:
+        notes = (notes + f"（主模型 {model_name} 调用失败，已降级到备用模型 {fallback_model}）").strip()
     return Level2Report(
         decision=decision,  # type: ignore[arg-type]
-        reviewer_model=model_name,
+        reviewer_model=effective_model,
         findings=norm_findings,
-        notes=(str(parsed.get("notes", "")) + " " + extra).strip(),
+        notes=notes,
     )
 
 
@@ -460,14 +769,20 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
     raw_dt_orig = raw.get("defect_type")
     raw_dt = str(raw_dt_orig or "").strip().upper()
 
+    result_missing = False
     if raw_res in ("PASS", "OK", "PASSED"):
         result = "PASS"
     elif raw_res in ("FAIL", "FAILED", "ERROR", "BLOCKING"):
         result = "FAIL"
     else:
-        result = "FAIL" if (raw_dt and raw_dt not in ("NONE", "NULL", "N/A")) else "PASS"
+        # 缺失/非法 result 一律不得默认 PASS：按 FAIL 处理并记录原因（空对象 {} 同样 FAIL）。
+        result = "FAIL"
+        result_missing = True
 
     evidence = str(raw.get("evidence") or "").strip()
+    if result_missing:
+        note = f"QA finding 缺少合法 result 字段（得到 {raw_res or '空'}），禁止默认 PASS，按未通过处理。"
+        evidence = f"{note} {evidence}".strip()
     defect_type: Optional[str] = None
     if result == "FAIL":
         if raw_dt in ("IMPLEMENTATION", "REQUIREMENT_DEFECT"):

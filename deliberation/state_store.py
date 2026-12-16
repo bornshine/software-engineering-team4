@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 import yaml
 
-from .schemas import DeliberationSession
+from .schemas import DeliberationError, DeliberationSession
 
 
 def utc_now_iso() -> str:
@@ -54,11 +54,26 @@ class DeliberationStateStore:
         self._lock = threading.RLock()
         self._subscribers: Dict[str, List[queue.Queue[Dict[str, Any]]]] = {}
         self._live_lock = threading.RLock()
+        self._chat_io_lock = threading.RLock()
         self._live_subscribers: Dict[str, List[queue.Queue[Dict[str, Any]]]] = {}
         self._live_buffers: Dict[str, List[Dict[str, Any]]] = {}
 
+    @staticmethod
+    def _safe_id(value: str, label: str) -> str:
+        import re as _re
+
+        clean = str(value or "")
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", clean) or ".." in clean:
+            raise DeliberationError("ERR_PATH_TRAVERSAL", f"非法 {label}: {clean!r}")
+        return clean
+
     def project_dir(self, project_id: str) -> Path:
-        return self.state_root / project_id
+        clean = self._safe_id(project_id, "project_id")
+        root = self.state_root.resolve()
+        target = (root / clean).resolve()
+        if not target.is_relative_to(root):
+            raise DeliberationError("ERR_PATH_TRAVERSAL", f"project_id 越出状态目录: {project_id!r}")
+        return target
 
     def session_path(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "session.json"
@@ -67,7 +82,13 @@ class DeliberationStateStore:
         return self.project_dir(project_id) / "events.jsonl"
 
     def snapshot_dir(self, project_id: str, spec_version: str) -> Path:
-        return self.project_dir(project_id) / "snapshots" / spec_version
+        clean_proj = self._safe_id(project_id, "project_id")
+        clean_spec = self._safe_id(spec_version, "spec_version")
+        root = self.project_dir(clean_proj).resolve()
+        target = (root / "snapshots" / clean_spec).resolve()
+        if not target.is_relative_to(root):
+            raise DeliberationError("ERR_PATH_TRAVERSAL", f"snapshot 路径越界: {project_id!r}/{spec_version!r}")
+        return target
 
     def list_project_ids(self) -> List[str]:
         out: List[str] = []
@@ -100,9 +121,24 @@ class DeliberationStateStore:
         payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            session.last_event_seq += 1
+            epath = self.events_path(session.project_id)
+            epath.parent.mkdir(parents=True, exist_ok=True)
+            disk_max = 0
+            if epath.exists():
+                try:
+                    for line in epath.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        try:
+                            disk_max = max(disk_max, int(json.loads(line).get("seq", 0)))
+                        except Exception:
+                            continue
+                except OSError:
+                    disk_max = 0
+            next_seq = max(int(session.last_event_seq or 0), disk_max) + 1
+            session.last_event_seq = next_seq
             ev = {
-                "seq": session.last_event_seq,
+                "seq": next_seq,
                 "event_type": event_type,
                 "project_id": session.project_id,
                 "spec_version": session.spec_version,
@@ -110,11 +146,12 @@ class DeliberationStateStore:
                 "payload": payload or {},
                 "occurred_at": utc_now_iso(),
             }
-            epath = self.events_path(session.project_id)
-            epath.parent.mkdir(parents=True, exist_ok=True)
             with open(epath, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
                 fh.flush()
+                os.fsync(fh.fileno())
+            # 事件与 last_event_seq 同临界区落盘，避免 append 后崩溃/重载复用 seq。
+            self.save_session(session)
             for q in list(self._subscribers.get(session.project_id, [])):
                 try:
                     q.put_nowait(ev)
@@ -202,14 +239,16 @@ class DeliberationStateStore:
                     except queue.Full:
                         pass
         if persist_project_id and payload["kind"] in ("message", "phase"):
-            try:
-                dpath = self.discussion_path(persist_project_id)
-                dpath.parent.mkdir(parents=True, exist_ok=True)
-                with open(dpath, "a", encoding="utf-8", newline="\n") as fh:
-                    fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                    fh.flush()
-            except Exception:
-                pass
+            # 四位评审并行发言时串行化文件追加，避免并发 open("a") 写丢行
+            with self._chat_io_lock:
+                try:
+                    dpath = self.discussion_path(persist_project_id)
+                    dpath.parent.mkdir(parents=True, exist_ok=True)
+                    with open(dpath, "a", encoding="utf-8", newline="\n") as fh:
+                        fh.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                        fh.flush()
+                except Exception:
+                    pass
         return payload
 
     def read_discussion_chat(self, project_id: str) -> List[Dict[str, Any]]:

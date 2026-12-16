@@ -5,24 +5,88 @@ from typing import Any, Dict, List, Optional
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
 
 
-def build_output_contract(task: TaskRecord) -> Dict[str, Any]:
-    """§3.3 / §4.1 / §4.2 向 Worker 显式注入精确产物路径、二进制规则与回放词表契约。"""
+ENGINE_TECH_REQUIRED_FILES: Dict[str, List[str]] = {
+    # 内置 Web/TS 引擎（历史默认行为，保持不变）
+    "web-canvas-ts": [
+        "game/package.json",
+        "game/tsconfig.json",
+        "game/src/main.ts",
+        "game/tests/replay.test.mjs",
+    ],
+    # 零构建原生 HTML5（index.html + ES Module 入口 + Node 工具脚本）
+    "html5-web": [
+        "game/index.html",
+        "game/src/main.js",
+        "game/styles.css",
+        "game/package.json",
+        "game/tools/build_check.mjs",
+        "game/tools/run_smoke_tests.mjs",
+        "game/tools/scenario_replay.mjs",
+    ],
+    # Godot 4 / GDScript（project.godot + 主场景 + GDScript 入口 + 无头工具脚本）
+    "godot4-2d": [
+        "game/project.godot",
+        "game/scenes/main.tscn",
+        "game/src/main.gd",
+        "game/tools/scenario_replay.gd",
+        "game/tools/run_unit_tests.gd",
+        "game/tools/perf_probe.gd",
+        "game/tools/save_load_check.gd",
+    ],
+}
+
+TECH_CONTRACT_NOTES: Dict[str, str] = {
+    "web-canvas-ts": (
+        "建立精炼可运行的最小工程骨架：1) game/package.json（scripts 中声明的每个脚本目标必须真实存在，严禁悬空路径）；"
+        "2) game/tsconfig.json（合法 JSON）与 game/src/main.ts（最小可编译入口，使 npm run build 可通过）；"
+        "3) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
+        "严禁依赖自写 game/tools/scenario_replay.mjs 的私有导出，因该文件在合入主线后会由编排器统一覆盖为权威回放器，仅导出 evaluateScenario/runScenario/replayScenario）。"
+    ),
+    "html5-web": (
+        "建立零构建原生 HTML5 工程骨架：1) game/index.html（必须通过 <script type=\"module\" src=\"./src/main.js\"> 引用入口脚本）；"
+        "2) game/src/main.js（ES Module 入口，可直接由 Node 语法检查通过，使用 Canvas 2D 渲染）；"
+        "3) game/styles.css（页面样式）；4) game/package.json（type=module，scripts 中 build/test/replay 等目标必须真实存在）；"
+        "5) game/tools/ 下的 Node 工具脚本（构建校验、冒烟、权威场景回放），不得删除或伪造其输出。"
+        "严禁产出 TypeScript/打包器依赖；游戏必须能由静态服务器直接打开试玩。"
+    ),
+    "godot4-2d": (
+        "建立 Godot 4 工程骨架：1) game/project.godot（config_version=5，run/main_scene 指向 res://scenes/main.tscn）；"
+        "2) game/scenes/main.tscn（含 [gd_scene] 头与脚本 ext_resource）；3) game/src/main.gd（extends Node2D 的实质入口脚本）；"
+        "4) game/tools/ 下的 GDScript 无头工具（场景回放/单测/性能/存读档），不得删除或伪造其输出；"
+        "5) game/package.json 仅作元数据，不得引入 npm 构建链。"
+    ),
+}
+
+
+def _resolve_tech_engine_id(engine_plugin_id: Optional[str]) -> str:
+    return str(engine_plugin_id or "").strip().lower()
+
+
+def build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = None) -> Dict[str, Any]:
+    """§3.3 / §4.1 / §4.2 向 Worker 显式注入精确产物路径、二进制规则与回放词表契约。
+
+    TECH-001 的产物清单按所选引擎插件生成（html5-web / godot4-2d / web-canvas-ts）；
+    未知或未指定引擎时回退到历史默认的 Web/TS 清单，保证向后兼容。
+    """
     slug = (task.req_id or task.gdd_ref or task.task_id).lower()
     if task.kind == TaskKind.TECH:
-        return {
-            "required_files": [
-                "game/package.json",
-                "game/tsconfig.json",
-                "game/src/main.ts",
-                "game/tests/replay.test.mjs",
-            ],
-            "notes": (
-                "建立精炼可运行的最小工程骨架：1) game/package.json（scripts 中声明的每个脚本目标必须真实存在，严禁悬空路径）；"
-                "2) game/tsconfig.json（合法 JSON）与 game/src/main.ts（最小可编译入口，使 npm run build 可通过）；"
-                "3) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
-                "严禁依赖自写 game/tools/scenario_replay.mjs 的私有导出，因该文件在合入主线后会由编排器统一覆盖为权威回放器，仅导出 evaluateScenario/runScenario/replayScenario）。"
-            ),
+        engine_id = _resolve_tech_engine_id(engine_plugin_id)
+        known = engine_id in ENGINE_TECH_REQUIRED_FILES
+        effective_id = engine_id if known else "web-canvas-ts"
+        required_files = ENGINE_TECH_REQUIRED_FILES.get(effective_id) or list(
+            ENGINE_TECH_REQUIRED_FILES["web-canvas-ts"]
+        )
+        notes = TECH_CONTRACT_NOTES.get(effective_id) or TECH_CONTRACT_NOTES["web-canvas-ts"]
+        payload: Dict[str, Any] = {
+            "required_files": list(required_files),
+            "notes": notes,
+            "engine_plugin_id": effective_id,
         }
+        if not known:
+            if engine_id:
+                payload["requested_engine_plugin_id"] = engine_id
+            payload["engine_contract_fallback"] = True
+        return payload
     if task.kind == TaskKind.SYS:
         return {
             "required_files": [f"game/src/systems/{slug}/{slug}_system.json"],
@@ -66,8 +130,12 @@ def build_output_contract(task: TaskRecord) -> Dict[str, Any]:
             "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/audio/{slug}/{slug}_01.wav。",
         }
     if task.kind == TaskKind.INTEG and task.gdd_ref:
+        import re as _re
+
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", str(task.gdd_ref)) or ".." in str(task.gdd_ref):
+            raise ValueError(f"非法 gdd_ref: {task.gdd_ref!r}")
         return {
-            "required_files": [f"game/src/modules/{task.gdd_ref.lower()}/module_binding.json"],
+            "required_files": [f"game/src/modules/{str(task.gdd_ref).lower()}/module_binding.json"],
             "binding_rule": "module_binding.json 必须含 bound_events 数组，完整覆盖本模块上游全部事件。",
         }
     return {"required_files": [], "notes": "仅在 writable_paths 内落盘产物。"}
@@ -302,7 +370,10 @@ def pack_task_context(
         for h in failed_hist[-2:]
     ]
 
-    out_contract = build_output_contract(task)
+    engine_plugin_id = None
+    if session.tech_profile is not None:
+        engine_plugin_id = getattr(session.tech_profile, "engine_plugin_id", None)
+    out_contract = build_output_contract(task, engine_plugin_id)
     if task.kind == TaskKind.SYS:
         if contract:
             out_contract["allowed_contract_ids"] = {

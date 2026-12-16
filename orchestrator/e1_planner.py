@@ -146,6 +146,7 @@ def build_e1_plan(
             groups[gid] = _make_production_group(gid, mod, mod_tasks, bundle, boot_deps)
 
     validate_dag_acyclic(list(tasks.values()))
+    _propagate_group_dependencies(groups, tasks)
     task_edges = {tid: sorted(t.depends_on) for tid, t in sorted(tasks.items())}
     graph_sha = stable_json_sha256({"groups": groups, "task_edges": task_edges})
     return {
@@ -234,3 +235,23 @@ def group_is_ready(session: SessionState, entry: Dict[str, Any], active_groups: 
         if task.state not in (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.FAILED):
             return False
     return True
+
+
+def _propagate_group_dependencies(groups: Dict[str, Dict[str, Any]], tasks: Dict[str, Any]) -> None:
+    """Mirror execution_plane.plan: lift cross-group task edges onto group depends_on.
+
+    Production groups only depended on BOOTSTRAP in the auto projection; if a task
+    in one group depends on a task in another group (custom handoff / delta), the
+    group-level wait graph must include that upstream group so L2 dispatch does
+    not start a follower before its upstream group's milestone is active.
+    """
+    owner = {tid: gid for gid, grp in groups.items() for tid in grp.get("task_ids", [])}
+    for gid, grp in groups.items():
+        upstream_groups = {
+            owner[dep]
+            for tid in grp.get("task_ids", [])
+            for dep in (tasks[tid].depends_on if tid in tasks else [])
+            if dep in owner and owner[dep] != gid
+        }
+        if upstream_groups:
+            grp["depends_on"] = sorted(set(grp.get("depends_on") or []) | upstream_groups)

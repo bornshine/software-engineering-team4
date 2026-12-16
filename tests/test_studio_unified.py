@@ -169,6 +169,9 @@ class TestUnifiedStudio(unittest.TestCase):
         # 校验 Studio 状态应标记为 READY_TO_PUSH，且 Layer 2 fixtures 自动发现该讨论层产出
         code, st = _http_json(f"{self.base}/api/studio/status")
         self.assertEqual(code, 200)
+        self.assertEqual(st.get("mode"), "mock", st)
+        self.assertTrue(st.get("deliberation_mock"), st)
+        self.assertTrue(st.get("orchestrator_mock"), st)
         link = next(x for x in st["links"] if x["project_id"] == pid)
         self.assertEqual(link["sync_status"], "READY_TO_PUSH")
         discovered = discover_fixtures(REPO_ROOT, handoff_root=self.tmp_root / "handoff")

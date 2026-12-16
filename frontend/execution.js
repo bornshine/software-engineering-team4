@@ -736,11 +736,116 @@ const executionBoard = (() => {
     }
   }
 
+  function normalizeVerificationResult(result) {
+    const raw = String(result ?? "").trim().toUpperCase();
+    if (raw === "PASS" || raw === "PASSED" || raw === "OK") return "PASS";
+    if (raw === "FAIL" || raw === "FAILED" || raw === "ERROR") return "FAIL";
+    if (raw === "NOT_RUN" || raw === "UNRUN" || raw === "SKIPPED" || raw === "NONE") return "NOT_RUN";
+    return raw || "UNKNOWN";
+  }
+
+  function verificationCheckReason(check) {
+    if (!check || typeof check !== "object") return "";
+    const ev = check.evidence && typeof check.evidence === "object" ? check.evidence : {};
+    const raw = check.reason ?? check.reason_code ?? check.message ?? ev.reason ?? ev.reason_code;
+    return typeof raw === "string" ? raw.trim() : raw ? String(raw).trim() : "";
+  }
+
+  function verificationCheckDetail(check) {
+    if (!check || typeof check !== "object") return "";
+    const ev = check.evidence && typeof check.evidence === "object" ? check.evidence : {};
+    const raw = check.detail ?? check.summary ?? ev.note ?? "";
+    return typeof raw === "string" ? raw.trim() : raw ? String(raw).trim() : "";
+  }
+
+  const VERIFICATION_REASON_ZH = {
+    mock_mode_skipped_real_build_smoke: "Mock 仿真模式跳过真实构建冒烟",
+    build_command_failed: "构建命令执行失败",
+    smoke_command_failed: "冒烟测试命令失败",
+    not_run: "未执行",
+  };
+
+  function verificationReasonLabel(reason) {
+    const key = String(reason || "").trim();
+    if (!key) return "";
+    const mapped = VERIFICATION_REASON_ZH[key] || VERIFICATION_REASON_ZH[key.toLowerCase()];
+    return mapped ? `${mapped}（${key}）` : key;
+  }
+
+  function renderVerificationCheckRow(check) {
+    const row = check && typeof check === "object" ? check : { detail: String(check ?? "") };
+    const result = normalizeVerificationResult(row.result ?? row.status);
+    const detailText = verificationCheckDetail(row);
+    const reasonRaw = verificationCheckReason(row);
+    const reasonText = verificationReasonLabel(reasonRaw);
+    const detailShown = detailText && detailText.toUpperCase() !== result ? detailText : "";
+    const reasonShown = reasonText && reasonText !== detailShown ? `原因：${reasonText}` : "";
+    const body = [detailShown, reasonShown].filter(Boolean).join(" · ");
+    const checkId = row.check_id || row.checkId || "";
+    const runMode = String(row.run_mode || row.runMode || "").toUpperCase();
+    const meta = [];
+    if (checkId) meta.push(`<code>${esc(checkId)}</code>`);
+    if (runMode) meta.push(`<span class="exec-verify-run" style="font-size:11px; opacity:0.8;">[${esc(runMode)}]</span>`);
+    let label;
+    let cls = "";
+    let style = "";
+    if (result === "PASS") {
+      label = "✓ 通过";
+    } else if (result === "FAIL") {
+      label = "✕ 未通过";
+      cls = "exec-fail";
+      style = "color:#f0b3a6;";
+    } else if (result === "NOT_RUN") {
+      label = "○ 未运行";
+      cls = "exec-unrun";
+    } else {
+      label = `? 未知状态（${esc(result)}）`;
+      cls = "exec-unrun";
+    }
+    const failedChecks = Array.isArray(row.evidence?.failed_checks)
+      ? row.evidence.failed_checks.map((failure) => `<div>${esc(failure)}</div>`).join("")
+      : "";
+    const detailHtml = body
+      ? esc(body)
+      : result === "NOT_RUN"
+        ? "未运行（未提供原因）"
+        : "—";
+    return `<li class="${cls}" data-result="${esc(result)}"${style ? ` style="${style}"` : ""}>${label}${
+      meta.length ? ` ${meta.join(" ")}` : ""
+    } · ${detailHtml}${failedChecks}</li>`;
+  }
+
+  function verificationModeHint(delivery, verification) {
+    const declared = String(delivery?.verification_mode || delivery?.verificationMode || "").toLowerCase();
+    const rows = Array.isArray(verification) ? verification : [];
+    const runModes = rows.map((c) => String(c?.run_mode || c?.runMode || "").toUpperCase());
+    const hasMock =
+      declared === "mock" ||
+      runModes.includes("MOCK") ||
+      rows.some((c) => /mock_mode_skipped|mock/i.test(verificationCheckReason(c)));
+    const hasReal = declared === "real" || runModes.includes("REAL");
+    if (hasMock) {
+      return { mode: "mock", text: "⚠ 验收模式含 Mock 仿真（非全量真实验收）" };
+    }
+    if (declared === "real" || hasReal) {
+      return { mode: "real", text: "验收模式：真实验收" };
+    }
+    return { mode: "unknown", text: "验收模式：未知" };
+  }
+
+  function renderVerificationChecks(verification, delivery) {
+    if (!Array.isArray(verification) || !verification.length) return "";
+    const hint = verificationModeHint(delivery, verification);
+    const hintColor = hint.mode === "mock" ? "#f0b3a6" : hint.mode === "real" ? "var(--ok,#6fbf95)" : "var(--text-muted)";
+    return `<ul class="exec-evidence exec-verification-checks">
+      <li class="exec-verification-mode" data-verification-mode="${esc(hint.mode)}" style="list-style:none; margin-left:-18px; font-weight:600; color:${hintColor};">${esc(hint.text)}</li>
+      ${verification.map(renderVerificationCheckRow).join("")}
+    </ul>`;
+  }
+
   function renderEvidence(artifact) {
-    return `<ul class="exec-evidence">${artifact.checks.map((check) =>
-      `<li><strong>${check.result === "PASS" ? "✓ 通过" : "✕ 未通过"}</strong> · ${esc(check.detail)}
-        ${check.evidence.failed_checks?.map((failure) => `<div>${esc(failure)}</div>`).join("") || ""}
-      </li>`).join("")}</ul>`;
+    const checks = artifact && Array.isArray(artifact.checks) ? artifact.checks : [];
+    return `<ul class="exec-evidence">${checks.map(renderVerificationCheckRow).join("")}</ul>`;
   }
 
   function renderDelivery(group) {
@@ -778,8 +883,7 @@ const executionBoard = (() => {
         ${candidate.merge_ai?.summary ? `<p class="exec-note">整合摘要：${esc(candidate.merge_ai.summary)}</p>` : ""}
       </div>` : ""}
       ${rejected ? `<p class="exec-error" role="alert"><strong>接收未通过</strong><br>${esc(delivery.failure.detail)}</p>` : ""}
-      ${delivery?.verification ? `<ul class="exec-evidence">${delivery.verification.map((check) =>
-        `<li class="${check.result === "NOT_RUN" ? "exec-unrun" : ""}">${check.result === "PASS" ? "✓ 通过" : "未运行"} · ${esc(check.detail)}</li>`).join("")}</ul>` : ""}
+      ${delivery?.verification ? renderVerificationChecks(delivery.verification, delivery) : ""}
       <div class="exec-actions">${action}</div>
     </article>`;
   }
@@ -973,5 +1077,14 @@ const executionBoard = (() => {
       void apply(action, button.dataset.task);
     }
   });
+  if (typeof globalThis !== "undefined") {
+    globalThis.__executionUiTruth__ = {
+      normalizeVerificationResult,
+      renderVerificationCheckRow,
+      renderVerificationChecks,
+      verificationModeHint,
+      renderEvidence,
+    };
+  }
   return { open, close, sync, refresh: () => refresh(true) };
 })();

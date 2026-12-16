@@ -208,7 +208,9 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 workdir=art_dir,
                 manifest=ArtifactManifest(task_id=art_task.task_id, attempt=1, files=[]),
             )
-            rep = run_level1_checks(session, bundle, art_task, manifest, art_dir, [f.path for f in manifest.files])
+            rep = run_level1_checks(
+                session, bundle, art_task, manifest, art_dir, [f.path for f in manifest.files], is_mock_mode=False
+            )
             self.assertTrue(rep.passed, rep.failed_checks)
 
             # AUD 坏输入（裸文件名 + 非法时长 + 缺 binds）
@@ -234,7 +236,9 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 workdir=aud_dir,
                 manifest=ArtifactManifest(task_id=aud_task.task_id, attempt=1, files=[]),
             )
-            aud_rep = run_level1_checks(session, bundle, aud_task, aud_manifest, aud_dir, [f.path for f in aud_manifest.files])
+            aud_rep = run_level1_checks(
+                session, bundle, aud_task, aud_manifest, aud_dir, [f.path for f in aud_manifest.files], is_mock_mode=False
+            )
             self.assertTrue(aud_rep.passed, aud_rep.failed_checks)
 
             # 别名键 assets（而非 items）+ 精确大尺寸透明底 SVG + 多条长音频同步 duration_sec
@@ -368,8 +372,8 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                         "req_id": "SYS-001",
                         "inputs": ["IN_CHOOSE_CONCEAL"],
                         "transitions": [
-                            {"on_event": "EVT_DRINK_RIVER_WATER", "set_state": {"ST_WATER_CURSE_STAGE": 1}},
-                            {"on_input": "IN_CHOOSE_CONCEAL", "set_state": {"ST_WATER_CURSE_STAGE": "+1"}, "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]}},
+                            {"on_event": "EVT_DRINK_RIVER_WATER", "set_state": {"ST_WATER_CURSE_STAGE": 1}, "emit_events": ["EVT_DRINK_RIVER_WATER"]},
+                            {"on_input": "IN_CHOOSE_CONCEAL", "set_state": {"ST_WATER_CURSE_STAGE": "+1"}, "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]}, "emit_events": ["EVT_DRINK_RIVER_WATER"]},
                         ],
                     }
                 ),
@@ -381,7 +385,7 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 covers=["SYS-001-AC1"],
                 initial_state={"ST_WATER_CURSE_STAGE": 0},
                 steps=[
-                    ScenarioStep(frame=1, actions=[{"inject_event": "EVT_DRINK_RIVER_WATER"}]),
+                    ScenarioStep(frame=1, actions=[{"input": "IN_CHOOSE_CONCEAL"}]),
                     ScenarioStep(frame=2, actions=[{"input": "IN_CHOOSE_CONCEAL"}]),
                 ],
                 expect=ScenarioExpect(final_state={"ST_WATER_CURSE_STAGE": 2}, events_include=["EVT_DRINK_RIVER_WATER"]),
@@ -476,10 +480,17 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 self.assertEqual(body["applied"]["execution_projects"], ["xiyou-nverguo"])
                 self.assertEqual(d_eng.registry.get("lead_designer").model, "auto/step-5")
                 self.assertEqual(o_eng.qa_registry.get_qa_spec()["model"], "auto/glm-5.4")
-                l3_roster = exec_rt.ai_settings("xiyou-nverguo")["roster"]
-                self.assertEqual(l3_roster["mode"], "api")
-                self.assertEqual(l3_roster["dispatch"]["provider"], "magpie")
-                self.assertEqual(l3_roster["dispatch"]["model"], "workbuddy/hy4flash-free")
+                # 三个引擎均以显式 --mock(force_mock=True) 启动：模型库接口传 force_mock=false
+                # 不得把显式 mock 锁反转成 live；mock 运行必须始终带 mock 标记且不可被误认为真实模式。
+                self.assertTrue(d_eng.is_mock_mode(), "显式 --mock 启动的 L1 不得被 API 翻转为 live")
+                self.assertEqual(d_eng.get_meta()["mode"], "mock")
+                self.assertTrue(o_eng.is_mock_mode(), "显式 --mock 启动的 L2 不得被 API 翻转为 live")
+                self.assertTrue(exec_rt.service.force_mock)
+                self.assertEqual(body["applied"].get("execution_mode"), "mock", body["applied"])
+                l3_ai = exec_rt.ai_settings("xiyou-nverguo")
+                self.assertIs(l3_ai.get("force_mock"), True, l3_ai)
+                self.assertEqual(l3_ai.get("effective_mode"), "mock", l3_ai)
+                self.assertEqual(l3_ai["roster"].get("mode"), "mock", l3_ai)
             finally:
                 srv.shutdown()
                 srv.server_close()

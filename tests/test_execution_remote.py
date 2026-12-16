@@ -60,6 +60,8 @@ class RemoteExecutionTest(unittest.TestCase):
                     "send_key_env": f"TEST_REMOTE_{role.upper()}",
                     "receive_key_env": f"TEST_REMOTE_{peer.upper()}",
                 },
+                # 显式测试模式：允许 mock E8 回执在协议测试中生效（回执仍必须标记 verification_mode=mock）。
+                "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
             }
             (self.root / f"{role}.json").write_text(json.dumps(config), encoding="utf-8")
         self.addCleanup(self.stop_all)
@@ -201,6 +203,13 @@ class RemoteExecutionTest(unittest.TestCase):
         return target
 
     def test_independent_l2_app_and_l3_execution_app_e1_e8_roundtrip(self) -> None:
+        # 0. 显式 --mock 启动的两个进程必须在 API 上如实标记 mock，而不是伪装 live。
+        l3_health = self.api(WORKER, "/api/health")
+        self.assertIs(l3_health.get("force_mock"), True, l3_health)
+        self.assertEqual(l3_health.get("mode"), "mock", l3_health)
+        l2_projects = self.api(AUTHORITY, "/api/projects")
+        self.assertIs(l2_projects.get("mock_mode"), True, l2_projects)
+
         # 1. L2 confirms G1 & dispatches BOOTSTRAP (TECH-001)
         self.api(AUTHORITY, "/gates/G1/decision", {"option": "confirm"})
         # L3 cannot dispatch on its own in remote execution role
@@ -294,6 +303,15 @@ class RemoteExecutionTest(unittest.TestCase):
         dirty.unlink()
         acc = self.api(AUTHORITY, "/execution/receive", {"group_id": BOOT})
         self.assertEqual(acc["verdict"], "TECH_ACCEPTED", acc)
+        # mock 模式的技术接收必须带明确 mock 标记，且构建冒烟未真实执行（NOT_RUN）。
+        self.assertEqual(acc.get("verification_mode"), "mock", acc)
+        self.assertEqual((acc.get("build_smoke") or {}).get("result"), "NOT_RUN", acc)
+        self.assertEqual((acc.get("build_smoke") or {}).get("run_mode"), "NONE", acc)
+        self.assertEqual(
+            ((acc.get("build_smoke") or {}).get("evidence") or {}).get("reason"),
+            "mock_mode_skipped_real_build_smoke",
+            acc,
+        )
         self.assertIn("game/tools/scenario_replay.mjs", acc["tree_files"])
         self.assertEqual(self.l2_git_head(), base)
 

@@ -240,3 +240,143 @@ def verify_envelope(obj: Dict[str, Any], key: bytes) -> Dict[str, Any]:
     if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-f]{64}", mac) or not hmac.compare_digest(mac, expected):
         raise OrchestratorError("ERR_EXEC_CONFLICT", "远程消息身份验证失败。")
     return copy
+
+
+# ---------------------------------------------------------------------------
+# HTTP protocol bridge signing helpers (P2-2 / P2-4)
+# ---------------------------------------------------------------------------
+# Shared-key resolution for the local L2 <-> L3 HTTP bridge.  The names are
+# intentionally compatible with the legacy spool pilot keys and with the
+# orchestrator API token so a single generated secret can be shared by
+# run_all.py, the orchestrator API and the protocol bridge.
+ENVELOPE_SIGNATURE_FIELD = "mac"
+PROTOCOL_KEY_ENV_CANDIDATES = (
+    "SE_ORCHESTRATOR_KEY",
+    "ORCHESTRATOR_API_TOKEN",
+    "SE_EXECUTION_KEY",
+)
+PROTOCOL_REQUIRE_SIGNATURE_ENVS = (
+    "SE_PROTOCOL_REQUIRE_SIGNATURE",
+    "SE_HTTP_BRIDGE_REQUIRE_SIGNATURE",
+    "SE_REQUIRE_PROTOCOL_SIGNATURE",
+)
+
+
+def protocol_key_material(value: Any) -> Optional[bytes]:
+    """Normalize a configured secret into 32 HMAC key bytes.
+
+    A 64-character hex string is decoded as-is (matching the spool pilot
+    convention); any other non-empty secret string is derived with SHA-256 so
+    arbitrary API tokens can also be used as shared keys.
+    """
+    if value is None:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value) or None
+    text = str(value).strip()
+    if not text:
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{64}", text):
+        return bytes.fromhex(text)
+    return hashlib.sha256(text.encode("utf-8")).digest()
+
+
+def protocol_key_from_env(
+    env_names: Optional[Iterable[str]] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> Optional[bytes]:
+    """Resolve the shared HTTP protocol key from the process environment.
+
+    Precedence: explicit ``env_names`` order, otherwise
+    ``SE_ORCHESTRATOR_KEY`` -> ``ORCHESTRATOR_API_TOKEN`` -> ``SE_EXECUTION_KEY``.
+    Returns ``None`` when no non-empty secret is configured (backward-compatible
+    unsigned local mode unless the strict signature switch is enabled).
+    """
+    env = os.environ if environ is None else environ
+    if isinstance(env_names, str):
+        names: Iterable[str] = (env_names,)
+    elif env_names is not None:
+        names = env_names
+    else:
+        names = PROTOCOL_KEY_ENV_CANDIDATES
+    for name in names:
+        raw = env.get(name, "")
+        key = protocol_key_material(raw)
+        if key is not None:
+            return key
+    return None
+
+
+def protocol_signature_required(
+    *,
+    explicit: Optional[bool] = None,
+    environ: Optional[Dict[str, str]] = None,
+) -> bool:
+    """Return whether protocol signatures are mandatory.
+
+    Explicit configuration wins; otherwise truthy values of
+    ``SE_PROTOCOL_REQUIRE_SIGNATURE`` / ``SE_HTTP_BRIDGE_REQUIRE_SIGNATURE`` /
+    ``SE_REQUIRE_PROTOCOL_SIGNATURE`` enable strict mode.
+    """
+    if explicit is not None:
+        return bool(explicit)
+    env = os.environ if environ is None else environ
+    for name in PROTOCOL_REQUIRE_SIGNATURE_ENVS:
+        raw = str(env.get(name, "")).strip().lower()
+        if raw in {"1", "true", "yes", "on"}:
+            return True
+        if raw in {"0", "false", "no", "off"}:
+            return False
+    return False
+
+
+def event_signature_payload(event: Dict[str, Any], attachment: Optional[Dict[str, Any]]) -> bytes:
+    """Canonical bytes covered by an event-envelope signature (event + attachment)."""
+    stripped = {k: v for k, v in event.items() if k != ENVELOPE_SIGNATURE_FIELD}
+    return payload_bytes({"event": stripped, "attachment": attachment if attachment is not None else {}})
+
+
+def sign_event_envelope(
+    event: Dict[str, Any],
+    attachment: Optional[Dict[str, Any]],
+    key: Optional[bytes],
+) -> Dict[str, Any]:
+    """Return a copy of ``event`` carrying an HMAC-SHA256 ``mac`` over event+attachment."""
+    if not key:
+        raise OrchestratorError("ERR_EXEC_CONFLICT", "缺少协议共享密钥，无法签名事件信封。")
+    stripped = {k: v for k, v in event.items() if k != ENVELOPE_SIGNATURE_FIELD}
+    mac = hmac.digest(key, event_signature_payload(stripped, attachment), hashlib.sha256).hex()
+    return {**stripped, ENVELOPE_SIGNATURE_FIELD: mac}
+
+
+def verify_event_envelope(
+    event: Dict[str, Any],
+    attachment: Optional[Dict[str, Any]],
+    key: Optional[bytes],
+    *,
+    require_signature: bool = False,
+    label: str = "远程事件",
+) -> Dict[str, Any]:
+    """Verify an event-envelope signature and return the event without ``mac``.
+
+    Behaviour:
+    - ``mac`` present: always verified; fails when no shared key is configured.
+    - ``mac`` absent: rejected when ``require_signature`` is true, otherwise
+      accepted (backward-compatible unsigned local mode).
+    """
+    if not isinstance(event, dict):
+        raise OrchestratorError("ERR_EXEC_CONFLICT", f"{label}信封格式无效。")
+    copy = dict(event)
+    mac = copy.pop(ENVELOPE_SIGNATURE_FIELD, None)
+    if mac is None:
+        if require_signature:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", f"{label}缺少签名（mac）。")
+        return copy
+    if not key:
+        raise OrchestratorError("ERR_EXEC_CONFLICT", f"{label}带有签名但接收方未配置共享密钥。")
+    if not isinstance(mac, str) or not re.fullmatch(r"[0-9a-f]{64}", mac):
+        raise OrchestratorError("ERR_EXEC_CONFLICT", f"{label}签名格式非法。")
+    expected = hmac.digest(key, event_signature_payload(copy, attachment), hashlib.sha256).hex()
+    if not hmac.compare_digest(mac, expected):
+        raise OrchestratorError("ERR_EXEC_CONFLICT", f"{label}身份验证失败。")
+    return copy

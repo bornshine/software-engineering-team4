@@ -8,6 +8,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Protocol
 
+from se_contracts.model_pool import (
+    ERR_MODE_CONFLICT,
+    ERR_MOCK_NOT_EXPLICIT,
+    ERR_SLOT_INVALID,
+    PoolMode,
+    PoolModeError,
+    PoolModeResolution,
+    from_l1_specs,
+    inspect_pool_mode,
+    normalize_mode,
+)
+
 
 @dataclass
 class AdapterResponse:
@@ -38,6 +50,7 @@ class RuntimeAdapter(Protocol):
         user_payload: Dict[str, Any],
         *,
         timeout_sec: int = 120,
+        max_attempts: Optional[int] = None,
     ) -> AdapterResponse:
         ...
 
@@ -168,13 +181,69 @@ class AdapterRegistry:
         self._lock = threading.RLock()
         self.config = copy.deepcopy(config)
         self.settings_path = settings_path
-        self.force_mock = force_mock or bool(config.get("test_mode", {}).get("all_adapters_mock", False))
+        self._cli_force_mock = bool(force_mock)
+        self._config_test_mode = bool(config.get("test_mode", {}).get("all_adapters_mock", False))
+        self._persisted: Dict[str, Any] = {}
+        self._stored_force_mock: Optional[bool] = None
+        self._mode_notice: Optional[Dict[str, Any]] = None
+        self.force_mock = False
         self._specs: Dict[str, Dict[str, Any]] = {}
         self._adapters: Dict[str, RuntimeAdapter] = {}
+        self._fallbacks: Dict[str, RuntimeAdapter] = {}
         self._card_pool: List[RuntimeAdapter] = []
         self._init_default_specs()
         self._load_persisted_settings()
+        self._stored_force_mock = self._read_stored_mock()
+        # 统一模式解析：显式 CLI/配置硬约束 > 持久化设置 > 默认 live。
+        # 持久化设置既不能把 mock 反转为 live，也不能把 live 静默降级为 mock；
+        # 自相矛盾时抛 PoolModeError（明确错误码），而不是静默选边。
+        self.force_mock = self._resolve_force_mock()
+        # 启动即校验：live 进程绝不允许携带 mock 槽位（含备用模型）。
+        self._validate_specs(self._specs, self.force_mock)
         self._rebuild_all()
+
+    # -- 统一模式解析 -------------------------------------------------------
+    def _persisted_mode_payload(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if "force_mock" in self._persisted:
+            payload["force_mock"] = bool(self._persisted["force_mock"])
+        if "pool_mode" in self._persisted:
+            payload["pool_mode"] = self._persisted["pool_mode"]
+        if "mode" in self._persisted:
+            payload["mode"] = self._persisted["mode"]
+        return payload
+
+    def mode_resolution(self) -> PoolModeResolution:
+        """统一模式解析结果（含来源与冲突错误码），供设置面板与审计使用。"""
+        with self._lock:
+            return inspect_pool_mode(
+                self._cli_force_mock,
+                self._config_test_mode,
+                self._persisted_mode_payload(),
+            )
+
+    def pool_mode(self) -> PoolMode:
+        return self.mode_resolution().mode
+
+    def _read_stored_mock(self) -> Optional[bool]:
+        """Persisted operator preference, ignoring any CLI/test-mode hard lock."""
+        payload = self._persisted_mode_payload()
+        if not payload:
+            return None
+        resolution = inspect_pool_mode(False, False, payload)
+        if not resolution.ok:
+            return None
+        return resolution.mode == "mock"
+
+    def _resolve_force_mock(self) -> bool:
+        resolution = inspect_pool_mode(
+            self._cli_force_mock,
+            self._config_test_mode,
+            self._persisted_mode_payload(),
+        )
+        if resolution.error_code:
+            raise PoolModeError(resolution.error_code, resolution.message, resolution.details)
+        return resolution.mode == "mock"
 
     def _default_env_for(self, provider: str) -> str:
         p = provider.lower()
@@ -189,24 +258,49 @@ class AdapterRegistry:
         return "OPENAI_API_KEY"
 
     def _normalize_spec(self, spec: Dict[str, Any]) -> Dict[str, Any]:
-        adapter = str(spec.get("adapter", "mock")).lower()
-        if adapter not in ("mock", "api", "cli"):
-            adapter = "mock"
-        provider = str(spec.get("provider", spec.get("runtime", "openai" if adapter == "api" else "mock"))).strip()
-        runtime = str(spec.get("runtime", provider if adapter == "cli" else "codex-cli")).strip()
-        model = str(spec.get("model", "mock-v2.1")).strip() or "mock-v2.1"
+        raw_adapter = spec.get("adapter")
+        if raw_adapter is None or not str(raw_adapter).strip():
+            # 缺省是真实 API，而不是 mock：mock 必须显式声明。
+            adapter = "api"
+        else:
+            # 非法值保留原样，交由统一契约校验显式拒绝（不再静默降级）。
+            adapter = str(raw_adapter).strip().lower()
+        if adapter == "mock":
+            provider_default = "mock"
+            runtime_default = "mock"
+            model_default = "mock-v2.1"
+        elif adapter == "cli":
+            provider_default = "codex-cli"
+            runtime_default = "codex-cli"
+            model_default = ""
+        else:
+            provider_default = "openai"
+            runtime_default = "codex-cli"
+            model_default = ""
+        provider = str(spec.get("provider", spec.get("runtime", provider_default)) or provider_default).strip()
+        runtime = str(spec.get("runtime", provider if adapter == "cli" else runtime_default) or runtime_default).strip()
+        model = str(spec.get("model") or model_default).strip()
         api_base = str(spec.get("api_base") or "").strip()
         api_key_env = str(spec.get("api_key_env") or self._default_env_for(runtime if adapter == "cli" else provider)).strip() or "OPENAI_API_KEY"
         api_key = str(spec.get("api_key") or "").strip()
-        return {
+        normalized = {
             "adapter": adapter,
-            "provider": provider or ("codex-cli" if adapter == "cli" else "openai"),
-            "runtime": runtime or "codex-cli",
+            "provider": provider or provider_default,
+            "runtime": runtime or runtime_default,
             "model": model,
             "api_base": api_base,
             "api_key_env": api_key_env,
             "api_key": api_key,
         }
+        # 可选备用模型（同角色降级）：仅写 {"model": "..."} 时自动继承主配置的 adapter/provider/api_base/key。
+        raw_fb = spec.get("fallback")
+        if isinstance(raw_fb, dict):
+            fb_payload = {k: v for k, v in raw_fb.items() if k != "fallback"}
+            if any(str(fb_payload.get(k, "") or "").strip() for k in ("adapter", "provider", "runtime", "model", "api_base")):
+                fb_merged = dict(normalized)
+                fb_merged.update(fb_payload)
+                normalized["fallback"] = self._normalize_spec(fb_merged)
+        return normalized
 
     def _init_default_specs(self) -> None:
         ra = self.config.get("runtime_adapters", {})
@@ -236,8 +330,8 @@ class AdapterRegistry:
             saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
             if not isinstance(saved, dict):
                 return
-            if "force_mock" in saved:
-                self.force_mock = bool(saved["force_mock"])
+            # 只记录持久化内容；模式判定统一交给 inspect_pool_mode（_resolve_force_mock）。
+            self._persisted = dict(saved)
             agents = saved.get("agents", {})
             if isinstance(agents, dict):
                 for key, override in agents.items():
@@ -248,23 +342,74 @@ class AdapterRegistry:
         except Exception:
             pass
 
-    def _persist_settings(self) -> None:
+    def _persist_settings(self, stored_mock: Optional[bool] = None) -> None:
+        persisted_mock = self._stored_force_mock if stored_mock is None else bool(stored_mock)
+        if persisted_mock is None:
+            persisted_mock = False
+        payload = {
+            "force_mock": persisted_mock,
+            "pool_mode": "mock" if persisted_mock else "live",
+            "agents": self._specs,
+        }
+        # 内存中的持久化视图与磁盘保持一致，供 mode_resolution() 立即反映新设置。
+        self._persisted = dict(payload)
         if self.settings_path is None:
             return
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"force_mock": self.force_mock, "agents": self._specs}
-        tmp = self.settings_path.with_suffix(".tmp")
+        tmp = self.settings_path.with_name(
+            f"{self.settings_path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+        )
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.settings_path)
+
+    def _validate_specs(self, specs: Dict[str, Dict[str, Any]], mock_mode: bool) -> None:
+        """Validate a complete spec map through the unified pool contract."""
+        pool = from_l1_specs(specs, mode="mock" if mock_mode else "live", force_mock=mock_mode)
+        pool.validate()
+        if not mock_mode:
+            for role, spec in specs.items():
+                fallback = spec.get("fallback")
+                if isinstance(fallback, dict) and str(fallback.get("adapter", "")).strip().lower() == "mock":
+                    raise PoolModeError(
+                        ERR_MOCK_NOT_EXPLICIT,
+                        f"live 模式下角色 {role} 的备用模型不得使用 mock adapter。",
+                        {"role": f"{role}:fallback", "adapter": "mock", "pool_mode": "live"},
+                    )
+
+    @staticmethod
+    def _extract_explicit_mode(payload: Dict[str, Any]) -> Optional[bool]:
+        explicit: Optional[bool] = None
+        if payload.get("force_mock") is not None:
+            explicit = bool(payload["force_mock"])
+        if payload.get("pool_mode") is not None:
+            normalized = normalize_mode(payload["pool_mode"])
+            if normalized is None:
+                raise PoolModeError(
+                    ERR_SLOT_INVALID,
+                    f"未知的 pool_mode：{payload['pool_mode']!r}（仅允许 live/mock）。",
+                    {"pool_mode": payload["pool_mode"]},
+                )
+            pool_mock = normalized == "mock"
+            if explicit is not None and explicit != pool_mock:
+                raise PoolModeError(
+                    ERR_MODE_CONFLICT,
+                    "请求同时给出互相矛盾的 force_mock 与 pool_mode。",
+                    {
+                        "force_mock": explicit,
+                        "pool_mode": payload["pool_mode"],
+                    },
+                )
+            explicit = pool_mock
+        return explicit
 
     def _make_adapter(self, role: str, spec: Dict[str, Any]) -> RuntimeAdapter:
         from .api_adapter import ApiRuntimeAdapter
         from .cli_adapter import CliRuntimeAdapter
         from .mock_adapter import MockRuntimeAdapter
 
-        mode = "mock" if self.force_mock else str(spec.get("adapter", "mock")).lower()
-        provider = str(spec.get("provider", spec.get("runtime", "mock")))
-        model = str(spec.get("model", "mock-v2.1"))
+        mode = "mock" if self.force_mock else str(spec.get("adapter", "api")).lower()
+        provider = str(spec.get("provider", spec.get("runtime", "openai")))
+        model = str(spec.get("model", ""))
         if mode == "mock":
             return MockRuntimeAdapter(role=role, provider=provider, model=model)
         if mode == "cli":
@@ -292,14 +437,19 @@ class AdapterRegistry:
 
     def _rebuild_all(self) -> None:
         new_adapters: Dict[str, RuntimeAdapter] = {}
+        new_fallbacks: Dict[str, RuntimeAdapter] = {}
         for key, spec in self._specs.items():
             if not key.startswith("card_pool:"):
                 new_adapters[key] = self._make_adapter(key, spec)
+                fb_spec = spec.get("fallback")
+                if isinstance(fb_spec, dict) and fb_spec.get("model"):
+                    new_fallbacks[key] = self._make_adapter(f"{key}:fallback", fb_spec)
         new_pool: List[RuntimeAdapter] = []
         for idx in range(3):
             spec = self._specs[f"card_pool:{idx}"]
             new_pool.append(self._make_adapter(f"card_gen:{idx + 1}", spec))
         self._adapters = new_adapters
+        self._fallbacks = new_fallbacks
         self._card_pool = new_pool
 
     def get(self, key: str) -> RuntimeAdapter:
@@ -309,6 +459,11 @@ class AdapterRegistry:
 
                 return MockRuntimeAdapter(role=key, provider="mock", model="mock-fallback")
             return self._adapters[key]
+
+    def get_fallback(self, key: str) -> Optional[RuntimeAdapter]:
+        """返回同角色备用模型适配器（未配置备用模型时返回 None）。"""
+        with self._lock:
+            return self._fallbacks.get(key)
 
     def card_pool(self) -> List[RuntimeAdapter]:
         with self._lock:
@@ -320,6 +475,20 @@ class AdapterRegistry:
         from .cli_adapter import detect_local_runtimes
 
         with self._lock:
+            resolution = self.mode_resolution()
+            pool = from_l1_specs(self._specs, mode="mock" if self.force_mock else "live", force_mock=self.force_mock)
+            pool_effective_mode = pool.effective_mode()
+            mock_slots = sorted(role for role, slot in pool.slots.items() if slot.is_mock)
+            contract_error: Optional[Dict[str, Any]] = None
+            try:
+                pool.validate()
+            except PoolModeError as exc:
+                # live 池里仍残留 mock 槽位：绝不静默当作 live，显式报契约违规。
+                contract_error = {
+                    "error_code": exc.code,
+                    "message": exc.message,
+                    "details": dict(exc.details),
+                }
             items: List[Dict[str, Any]] = []
             for entry in AGENT_CATALOG:
                 key = entry["key"]
@@ -329,7 +498,8 @@ class AdapterRegistry:
                     spec["provider"].lower() == "magpie" or is_loopback_url(spec.get("api_base", ""))
                 )
                 has_key = bool(spec.get("api_key") or os.environ.get(env_name, "").strip() or is_local_gw)
-                effective_mode = "mock" if self.force_mock else spec["adapter"]
+                # 统一口径：只暴露 live/mock；真实底座细节由 adapter 字段承载。
+                effective_mode = "mock" if (self.force_mock or spec["adapter"] == "mock") else "live"
                 items.append(
                     {
                         "key": key,
@@ -342,17 +512,37 @@ class AdapterRegistry:
                         "provider": spec["provider"],
                         "runtime": spec["runtime"],
                         "model": spec["model"],
+                        "fallback_model": (spec.get("fallback") or {}).get("model", ""),
                         "api_base": spec["api_base"],
                         "api_key_env": env_name,
                         "has_api_key": has_key,
                     }
                 )
-            return {
+            snapshot = {
                 "force_mock": self.force_mock,
+                # mode 为池声明态（live|mock）；effective_mode 为实际生效态，
+                # 二者不一致即说明仍有 mock 槽位，属于显式可见状态而非静默。
                 "mode": "mock" if self.force_mock else "live",
+                "pool_mode": resolution.mode,
+                "effective_mode": pool_effective_mode,
+                "mock_slots": mock_slots,
+                "mode_source": resolution.source,
                 "local_env": detect_local_runtimes(),
                 "agents": items,
             }
+            if resolution.error_code:
+                snapshot["mode_error"] = {
+                    "error_code": resolution.error_code,
+                    "message": resolution.message,
+                    "details": dict(resolution.details),
+                }
+            elif self._mode_notice is not None:
+                # 显式忽略硬约束下的 live 切换请求，但绝不静默：把冲突明确回传。
+                snapshot["mode_error"] = dict(self._mode_notice)
+                snapshot["mode_notice"] = dict(self._mode_notice)
+            elif contract_error is not None:
+                snapshot["mode_error"] = contract_error
+            return snapshot
 
     def test_connection(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -408,20 +598,54 @@ class AdapterRegistry:
     def apply_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         """零重启热更新全部或单个 Agent 的底座与指定模型，并持久化到本地。"""
         with self._lock:
-            if "force_mock" in payload:
-                self.force_mock = bool(payload["force_mock"])
+            self._mode_notice = None
+            explicit_mode = self._extract_explicit_mode(payload)
+            hard_locked = self._cli_force_mock or self._config_test_mode
+            requested_mock = self.force_mock if explicit_mode is None else explicit_mode
+            notice: Optional[Dict[str, Any]] = None
+
+            # 显式 CLI --mock / test_mode 是硬约束：界面不能把 mock 改成 live。
+            # 这里显式忽略并回传 mode_notice（而不是静默成功），确保对外状态永远反映真实模式。
+            if hard_locked and not requested_mock:
+                notice = {
+                    "error_code": ERR_MODE_CONFLICT,
+                    "message": "当前进程以 --mock / test_mode 启动，忽略切换为 live 的请求；请去掉 --mock 重启。",
+                    "details": {
+                        "cli_force_mock": self._cli_force_mock,
+                        "config_test_mode": self._config_test_mode,
+                        "requested": "live",
+                        "applied": "mock",
+                    },
+                }
+                requested_mock = True
+            effective_mock = requested_mock
+
+            # 磁盘上的持久化偏好不应被 --mock 进程顺手污染成 mock；
+            # 只有调用方显式请求 mock 时才写入 mock。
+            if explicit_mode is not None:
+                if hard_locked and not explicit_mode:
+                    stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
+                else:
+                    stored_mock = explicit_mode
+            elif hard_locked:
+                stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
+            else:
+                stored_mock = effective_mock
+
+            # 事务式更新：先在工作副本上应用全部变更并校验，失败时不留下半成品。
+            new_specs = copy.deepcopy(self._specs)
 
             # 可选：一键将同一套模型配置套用到全部 Agent
             quick = payload.get("apply_all")
             if isinstance(quick, dict):
-                for key in list(self._specs.keys()):
-                    merged = dict(self._specs[key])
+                for key in list(new_specs.keys()):
+                    merged = dict(new_specs[key])
                     for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
                         if field_name in quick and quick[field_name] is not None:
                             merged[field_name] = quick[field_name]
                     if quick.get("api_key"):
                         merged["api_key"] = str(quick["api_key"]).strip()
-                    self._specs[key] = self._normalize_spec(merged)
+                    new_specs[key] = self._normalize_spec(merged)
 
             # 逐个 Agent 精细覆盖
             agents_payload = payload.get("agents")
@@ -430,34 +654,47 @@ class AdapterRegistry:
                     if not isinstance(item, dict):
                         continue
                     key = str(item.get("key", ""))
-                    if key not in self._specs:
+                    if key not in new_specs:
                         continue
-                    merged = dict(self._specs[key])
+                    merged = dict(new_specs[key])
                     for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
                         if field_name in item and item[field_name] is not None:
                             merged[field_name] = item[field_name]
+                    if isinstance(item.get("fallback"), dict):
+                        merged["fallback"] = item["fallback"]
+                    elif item.get("clear_fallback"):
+                        merged.pop("fallback", None)
                     # 只有用户显式输入新 api_key 或传 clear_api_key 时才改动密钥
                     if item.get("clear_api_key"):
                         merged["api_key"] = ""
                     elif item.get("api_key"):
                         merged["api_key"] = str(item["api_key"]).strip()
-                    self._specs[key] = self._normalize_spec(merged)
+                    new_specs[key] = self._normalize_spec(merged)
             elif isinstance(agents_payload, dict):
                 for key, item in agents_payload.items():
-                    if key not in self._specs or not isinstance(item, dict):
+                    if key not in new_specs or not isinstance(item, dict):
                         continue
-                    merged = dict(self._specs[key])
+                    merged = dict(new_specs[key])
                     for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
                         if field_name in item and item[field_name] is not None:
                             merged[field_name] = item[field_name]
+                    if isinstance(item.get("fallback"), dict):
+                        merged["fallback"] = item["fallback"]
+                    elif item.get("clear_fallback"):
+                        merged.pop("fallback", None)
                     if item.get("clear_api_key"):
                         merged["api_key"] = ""
                     elif item.get("api_key"):
                         merged["api_key"] = str(item["api_key"]).strip()
-                    self._specs[key] = self._normalize_spec(merged)
+                    new_specs[key] = self._normalize_spec(merged)
 
+            self._validate_specs(new_specs, effective_mock)
+            self._specs = new_specs
+            self.force_mock = effective_mock
+            self._stored_force_mock = stored_mock
+            self._mode_notice = notice
             self._rebuild_all()
-            self._persist_settings()
+            self._persist_settings(stored_mock)
             return self.get_settings_snapshot()
 
     def describe(self) -> Dict[str, Dict[str, str]]:

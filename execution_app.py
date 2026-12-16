@@ -13,6 +13,21 @@ from execution_plane.server import ExecutionHTTPServer, StandaloneExecutionRunti
 from se_contracts.state_owner import own_state_root
 
 
+def l3_startup_tag(mode: str | None, *, force_mock: bool = False) -> str:
+    """L3 启动标签：按实际生效模式输出，mock/mixed 绝不冒充 [LIVE]。"""
+    normalized = str(mode or "").strip().lower()
+    if normalized == "mock":
+        return "[MOCK] 仿真调试模式（结果不可发布）"
+    if normalized == "mixed":
+        return "[MIXED] 部分项目 mock（mock 结果不可发布）"
+    if normalized == "live" and not force_mock:
+        return "[LIVE] 真实模式（roster 可切换 mock，当前未强制）"
+    if normalized == "live":
+        # 状态与 --mock 锁矛盾时按锁降级，宁可显示 mock 也不误导为真实模式。
+        return "[MOCK] 仿真调试模式（结果不可发布）"
+    return "[UNKNOWN] 模式未知"
+
+
 class ExecutionProxy(BaseHTTPRequestHandler):
     """Legacy reverse-proxy handler for forwarding /execution/* and /screen/* to another HTTP backend."""
 
@@ -122,6 +137,10 @@ def main():
         return
 
     base_dir = Path(__file__).resolve().parent
+    if args.host not in {"127.0.0.1", "localhost", "::1"}:
+        import os as _os
+        if not any(_os.environ.get(k, "").strip() for k in ("SE_EXECUTION_KEY", "SE_ORCHESTRATOR_KEY", "ORCHESTRATOR_API_TOKEN")):
+            parser.error("非本机回环地址启动执行层时必须配置共享密钥/Token（SE_EXECUTION_KEY / SE_ORCHESTRATOR_KEY / ORCHESTRATOR_API_TOKEN）。")
     cfg = {}
     if args.config:
         cpath = Path(args.config)
@@ -154,10 +173,10 @@ def main():
             runtime.load_handoff(default_v1)
 
         with ExecutionHTTPServer((args.host, args.port), runtime, base_dir / "frontend") as server:
-            mode_tag = "MOCK" if runtime.service.force_mock else "LIVE/MOCK 可切换"
+            mode_tag = l3_startup_tag(runtime.effective_mode(), force_mock=runtime.service.force_mock)
             print(
                 f"Execution Plane (L3) standalone server running at http://{args.host}:{server.server_port}/execution/ "
-                f"[{mode_tag}] (Screen: /screen/)",
+                f"{mode_tag} (Screen: /screen/)",
                 flush=True,
             )
             try:

@@ -13,6 +13,34 @@ import sys
 import time
 
 
+def prepare_runtime_env(
+    base_env: dict[str, str],
+    shared_blob_dir: Path,
+) -> dict[str, str]:
+    """Build child-process env with a consistent orchestrator token / protocol key.
+
+    ``orchestrator/server.py`` reads ``ORCHESTRATOR_API_TOKEN`` while the
+    protocol bridge / legacy docs use ``SE_ORCHESTRATOR_KEY``.  Keep both names
+    bound to the same secret so a single run_all launch has coherent auth, and
+    preserve an existing value from either name (or fall back to
+    ``SE_EXECUTION_KEY`` / a fresh random secret) for backward compatibility.
+    ``SE_EXECUTION_KEY`` remains a separate directional key when not supplied.
+    """
+    env = dict(base_env)
+    shared_token = (
+        str(env.get("ORCHESTRATOR_API_TOKEN") or "").strip()
+        or str(env.get("SE_ORCHESTRATOR_KEY") or "").strip()
+        or str(env.get("SE_EXECUTION_KEY") or "").strip()
+        or secrets.token_hex(32)
+    )
+    env["ORCHESTRATOR_API_TOKEN"] = shared_token
+    env["SE_ORCHESTRATOR_KEY"] = shared_token
+    if not str(env.get("SE_EXECUTION_KEY") or "").strip():
+        env["SE_EXECUTION_KEY"] = secrets.token_hex(32)
+    env["SE_SHARED_BLOB_DIR"] = str(shared_blob_dir)
+    return env
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="一键拉起独立解耦的三层服务（L1+L2+L3 + Studio 轻聚合门户）")
     parser.add_argument("--studio-port", type=int, default=8080, help="Studio 统一门户端口 (默认 8080)")
@@ -30,10 +58,7 @@ def main() -> None:
     if not shared_blob_dir.is_absolute():
         shared_blob_dir = (base_dir / shared_blob_dir).resolve()
     shared_blob_dir.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ)
-    env.setdefault("SE_ORCHESTRATOR_KEY", secrets.token_hex(32))
-    env.setdefault("SE_EXECUTION_KEY", secrets.token_hex(32))
-    env["SE_SHARED_BLOB_DIR"] = str(shared_blob_dir)
+    env = prepare_runtime_env(os.environ, shared_blob_dir)
 
     l3_cmd = [
         sys.executable,

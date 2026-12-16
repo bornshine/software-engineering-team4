@@ -3,7 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .adapters.base import AdapterRegistry
+from .adapters.base import AdapterRegistry, AdapterResponse
 from .live_chat import LiveEmitter, safe_emit
 from .schemas import (
     AdrEntry,
@@ -26,6 +26,10 @@ from .schemas import (
 from .state_store import utc_now_iso
 
 REVIEWER_ROLES: List[ReviewerRole] = ["commercial_player", "narrative", "tech", "art"]
+# 大载荷评审调用：最长单次 180s，只尝试 1 次（失败即记录并可单独重试，避免 4~5 次重试把整轮圆桌拖成十几分钟无响应）
+REVIEWER_TIMEOUT_SEC = 180
+REVIEWER_MAX_ATTEMPTS = 1
+TRIAGE_TIMEOUT_SEC = 60
 
 
 def _pick_keys(obj: Dict[str, Any], allowed: Set[str]) -> Dict[str, Any]:
@@ -290,6 +294,264 @@ def compute_blast_radius(skeleton: GameTreeSkeleton, changed_paths: List[str]) -
     return affected
 
 
+def _review_instruction(role: ReviewerRole, boundary: Step0Boundary, skeleton_version: str = "v0") -> str:
+    extra_rule = ""
+    if role == "narrative":
+        extra_rule = (
+            "（当前 narrative_weight_tier=NARRATIVE_HEAVY，深审核心冲突、人物立场与机制隐喻）"
+            if boundary.narrative_weight_tier == "NARRATIVE_HEAVY"
+            else "（当前 narrative_weight_tier=LORE_LIGHT_ATMOSPHERE，严禁硬塞长过场和复杂对话树！）"
+        )
+    return (
+        f"你是常驻圆桌评委（{role}）{extra_rule}。独立盲审骨架 {skeleton_version}，无真问题直接签 PASS；"
+        "有意见必须交带级别和替代方案的结构化修改单。"
+        '严格只输出一个合法 JSON 对象：{"verdict": "PASS"|"PROPOSE_CHANGES", '
+        '"proposals": [{"proposal_id": str, "reviewer_role": "' + role + '", '
+        '"severity": "HARD_CONSTRAINT"|"DESIGN_SUGGESTION", "target_tree_paths": [str], '
+        '"failure_reason": str, "proposed_alternative": str}]}。无问题时 proposals 为 []。'
+    )
+
+
+def _compact_skeleton_payload(skeleton: GameTreeSkeleton) -> Dict[str, Any]:
+    """评审用骨架载荷：剔除 null 并交由 HTTP 层紧凑序列化，避免整份骨架大 prompt 无谓膨胀。"""
+    return skeleton.model_dump(mode="json", exclude_none=True)
+
+
+def _parse_review_submission(
+    role: ReviewerRole,
+    resp: Any,
+    skeleton: GameTreeSkeleton,
+) -> Tuple[Optional[ReviewerSubmission], str]:
+    try:
+        raw_props = resp.payload.get("proposals", []) if isinstance(resp.payload, dict) else []
+        props = [
+            ChangeProposalItem.model_validate(_sanitize_proposal_dict(p, role))
+            for p in raw_props
+            if isinstance(p, dict)
+        ]
+        verdict = "PROPOSE_CHANGES" if props else "PASS"
+        return (
+            ReviewerSubmission(
+                skeleton_version=skeleton.version,
+                reviewer_role=role,
+                verdict=verdict,  # type: ignore[arg-type]
+                proposals=props,
+            ),
+            "",
+        )
+    except Exception as exc:
+        return None, f"评审结果格式无法解析：{exc}"
+
+
+def _invoke_reviewer(
+    adapter: Any,
+    role: ReviewerRole,
+    boundary: Step0Boundary,
+    skeleton: GameTreeSkeleton,
+    user_payload: Dict[str, Any],
+) -> Any:
+    return adapter.invoke(
+        "step2_review_v0",
+        _review_instruction(role, boundary, skeleton.version),
+        user_payload,
+        timeout_sec=REVIEWER_TIMEOUT_SEC,
+        max_attempts=REVIEWER_MAX_ATTEMPTS,
+    )
+
+
+def review_single_role(
+    skeleton: GameTreeSkeleton,
+    boundary: Step0Boundary,
+    registry: AdapterRegistry,
+    role: ReviewerRole,
+    *,
+    emit: Optional[LiveEmitter] = None,
+) -> Tuple[Optional[ReviewerSubmission], str]:
+    """
+    单个评审员独立盲审（可被初始圆桌与单角色重试复用）：
+    - 主模型调用失败时，如配置了同角色备用模型则自动降级重试一次；
+    - 仍失败只返回错误，不抛异常，由调用方记录 failed_reviewers 供后续单独重试。
+    """
+    adp = registry.get(f"reviewer:{role}")
+    user_payload = {
+        "reviewer_role": role,
+        "narrative_weight_tier": boundary.narrative_weight_tier,
+        "skeleton": _compact_skeleton_payload(skeleton),
+    }
+    try:
+        resp = _invoke_reviewer(adp, role, boundary, skeleton, user_payload)
+    except Exception as exc:
+        resp = AdapterResponse(ok=False, error_message=f"评审调用异常：{exc}", provider=adp.provider, model=adp.model)
+    if resp.ok:
+        sub, parse_err = _parse_review_submission(role, resp, skeleton)
+        if sub is not None:
+            return sub, ""
+        return None, parse_err
+
+    primary_err = str(resp.error_message or "模型调用失败")
+    get_fallback = getattr(registry, "get_fallback", None)
+    fb_adp = get_fallback(f"reviewer:{role}") if callable(get_fallback) else None
+    if fb_adp is None:
+        return None, primary_err
+    safe_emit(
+        emit,
+        f"reviewer:{role}",
+        adp,
+        kind="typing",
+        step="step2",
+        text="主模型调用失败，正在切换同角色备用模型重试盲审…",
+    )
+    try:
+        fb_resp = _invoke_reviewer(fb_adp, role, boundary, skeleton, user_payload)
+    except Exception as exc:
+        fb_resp = AdapterResponse(ok=False, error_message=f"备用模型调用异常：{exc}", provider=fb_adp.provider, model=fb_adp.model)
+    if fb_resp.ok:
+        sub, parse_err = _parse_review_submission(role, fb_resp, skeleton)
+        if sub is not None:
+            safe_emit(
+                emit,
+                f"reviewer:{role}",
+                fb_adp,
+                kind="message",
+                step="step2",
+                text=f"主模型调用未成功，已自动降级到同角色备用模型 {fb_adp.model} 完成本次盲审。",
+                tag="切换备用模型",
+            )
+            return sub, ""
+        return None, f"主模型失败（{primary_err}）；备用模型返回无法解析：{parse_err}"
+    fb_err = str(fb_resp.error_message or "调用失败")
+    return None, f"{primary_err}；备用模型（{fb_adp.model}）也失败：{fb_err}"
+
+
+def emit_reviewer_submission(
+    emit: Optional[LiveEmitter],
+    role: str,
+    adapter_or_model: Any,
+    sub: ReviewerSubmission,
+) -> None:
+    if sub.verdict == "PASS" or not sub.proposals:
+        safe_emit(
+            emit,
+            f"reviewer:{role}",
+            adapter_or_model,
+            kind="message",
+            step="step2",
+            text="我看过整份草案了，我负责的部分边界清晰、体验成立，同意通过 PASS！",
+            tag="PASS",
+        )
+    else:
+        p0 = sub.proposals[0]
+        safe_emit(
+            emit,
+            f"reviewer:{role}",
+            adapter_or_model,
+            kind="message",
+            step="step2",
+            text=f"我提 {len(sub.proposals)} 条意见：『{p0.failure_reason}』建议改成：{p0.proposed_alternative}",
+            tag="必须解决" if p0.severity == "HARD_CONSTRAINT" else "优化建议",
+        )
+
+
+def emit_reviewer_failure(
+    emit: Optional[LiveEmitter],
+    role: str,
+    adapter_or_model: Any,
+    error_message: str,
+) -> None:
+    brief = (error_message or "模型调用失败").strip()
+    if len(brief) > 200:
+        brief = brief[:200] + "…"
+    safe_emit(
+        emit,
+        f"reviewer:{role}",
+        adapter_or_model,
+        kind="message",
+        step="step2",
+        text=f"我这边本轮评审没有完成：{brief}。骨架草案与其他评审意见已保留，请稍后单独重试我。",
+        tag="评审未完成",
+    )
+
+
+def run_roundtable_triage(
+    step2: Step2State,
+    registry: AdapterRegistry,
+    *,
+    emit: Optional[LiveEmitter] = None,
+) -> None:
+    """四方评审全部到齐后，执行 Step 2C 两级冲突分拣并写入堆 A / 堆 B。"""
+    all_proposals = [p for sub in step2.submissions for p in sub.proposals]
+    if len(all_proposals) > 1:
+        safe_emit(
+            emit,
+            "conflict_triage",
+            registry.get("conflict_triage"),
+            kind="typing",
+            step="step2",
+            text="正在梳理大家意见之间有没有相互冲突…",
+        )
+    pile_a, pile_b = triage_proposals(all_proposals, registry)
+    step2.pile_a_proposals = pile_a
+    step2.pile_b_conflicts = pile_b
+    safe_emit(
+        emit,
+        "conflict_triage",
+        registry.get("conflict_triage"),
+        kind="message",
+        step="step2",
+        text=f"评审意见整理完毕：共 {len(pile_a)} 条单步建议，{len(pile_b)} 处观点分歧，请导演在桌面上拍板。",
+        tag="归类完成",
+    )
+
+
+def retry_reviewer_review(
+    step2: Step2State,
+    boundary: Step0Boundary,
+    registry: AdapterRegistry,
+    role: ReviewerRole,
+    *,
+    emit: Optional[LiveEmitter] = None,
+) -> Tuple[bool, str]:
+    """单独重跑某一位未完成评审员；成功后补齐四方评议并自动执行冲突分拣。"""
+    if step2.current_skeleton is None:
+        return False, "尚未起草骨架 v0，无法重试评审。"
+    adp = registry.get(f"reviewer:{role}")
+    safe_emit(
+        emit,
+        f"reviewer:{role}",
+        adp,
+        kind="typing",
+        step="step2",
+        text="正在重新独立盲审当前草案…",
+    )
+    try:
+        sub, err = review_single_role(step2.current_skeleton, boundary, registry, role, emit=emit)
+    except Exception as exc:
+        sub, err = None, str(exc)
+    if sub is None:
+        err = err or "模型调用失败"
+        if role not in step2.failed_reviewers:
+            step2.failed_reviewers.append(role)
+        step2.review_errors[role] = err
+        step2.last_error = f"评审员 {role} 重试失败：{err}"
+        emit_reviewer_failure(emit, role, adp, err)
+        return False, err
+
+    step2.submissions = [s for s in step2.submissions if s.reviewer_role != role]
+    step2.submissions.append(sub)
+    order = {r: idx for idx, r in enumerate(REVIEWER_ROLES)}
+    step2.submissions.sort(key=lambda s: order.get(s.reviewer_role, 99))
+    if role in step2.failed_reviewers:
+        step2.failed_reviewers.remove(role)
+    step2.review_errors.pop(role, None)
+    step2.last_error = ""
+    emit_reviewer_submission(emit, role, adp, sub)
+    done_roles = {s.reviewer_role for s in step2.submissions}
+    if all(r in done_roles for r in REVIEWER_ROLES):
+        if not step2.pile_a_proposals and not step2.pile_b_conflicts and not step2.pile_a_decisions:
+            run_roundtable_triage(step2, registry, emit=emit)
+    return True, ""
+
+
 def draft_skeleton_and_run_roundtable(
     boundary: Step0Boundary,
     pillar_states: List[PillarIdeationState],
@@ -319,6 +581,8 @@ def draft_skeleton_and_run_roundtable(
                 '严格只输出一个合法 JSON 对象：{"pillar": str, "author_role": str, "statements": [str, ...]}。'
             ),
             {"project_id": boundary.project_id, "pillar": lead_pillar, "seed_idea": boundary.seed_idea},
+            timeout_sec=120,
+            max_attempts=2,
         )
         if b_resp.ok:
             pillar_brief = PillarBrief(
@@ -392,6 +656,7 @@ def draft_skeleton_and_run_roundtable(
             "locked_concepts": locked_concepts,
         },
         timeout_sec=180,
+        max_attempts=2,
     )
     if not draft_resp.ok:
         raise DeliberationError("ERR_STEP2_DRAFT_FAILED", draft_resp.error_message)
@@ -422,100 +687,59 @@ def draft_skeleton_and_run_roundtable(
     for r in REVIEWER_ROLES:
         safe_emit(emit, f"reviewer:{r}", registry.get(f"reviewer:{r}"), kind="typing", step="step2", text="正在独立盲审草案 v0…")
 
-    def _review_one(role: ReviewerRole) -> ReviewerSubmission:
-        adp = registry.get(f"reviewer:{role}")
-        extra_rule = ""
-        if role == "narrative":
-            extra_rule = (
-                "（当前 narrative_weight_tier=NARRATIVE_HEAVY，深审核心冲突、人物立场与机制隐喻）"
-                if boundary.narrative_weight_tier == "NARRATIVE_HEAVY"
-                else "（当前 narrative_weight_tier=LORE_LIGHT_ATMOSPHERE，严禁硬塞长过场和复杂对话树！）"
-            )
-        r_resp = adp.invoke(
-            "step2_review_v0",
-            (
-                f"你是常驻圆桌评委（{role}）{extra_rule}。独立盲审骨架 v0，无真问题直接签 PASS；"
-                "有意见必须交带级别和替代方案的结构化修改单。"
-                '严格只输出一个合法 JSON 对象：{"verdict": "PASS"|"PROPOSE_CHANGES", '
-                '"proposals": [{"proposal_id": str, "reviewer_role": "' + role + '", '
-                '"severity": "HARD_CONSTRAINT"|"DESIGN_SUGGESTION", "target_tree_paths": [str], '
-                '"failure_reason": str, "proposed_alternative": str}]}。无问题时 proposals 为 []。'
-            ),
-            {
-                "reviewer_role": role,
-                "narrative_weight_tier": boundary.narrative_weight_tier,
-                "skeleton": skeleton.model_dump(mode="json"),
-            },
-        )
-        if not r_resp.ok:
-            raise DeliberationError("ERR_STEP2_REVIEW_FAILED", r_resp.error_message)
-        props = [
-            ChangeProposalItem.model_validate(_sanitize_proposal_dict(p, role))
-            for p in r_resp.payload.get("proposals", [])
-            if isinstance(p, dict)
-        ]
-        verdict = "PROPOSE_CHANGES" if props else "PASS"
-        return ReviewerSubmission(
-            skeleton_version=skeleton.version,
-            reviewer_role=role,
-            verdict=verdict,  # type: ignore[arg-type]
-            proposals=props,
-        )
+    def _review_one(role: ReviewerRole) -> Tuple[ReviewerRole, Optional[ReviewerSubmission], str]:
+        # 单个评审员失败绝不向外抛异常，避免整条 Step 1/2 事务被回滚
+        try:
+            sub, err = review_single_role(skeleton, boundary, registry, role, emit=emit)
+            return role, sub, err
+        except Exception as exc:
+            return role, None, str(exc)
 
     submissions_map: Dict[ReviewerRole, ReviewerSubmission] = {}
+    errors_map: Dict[str, str] = {}
     with ThreadPoolExecutor(max_workers=4) as ex:
         futs = {ex.submit(_review_one, r): r for r in REVIEWER_ROLES}
         for f in as_completed(futs):
-            sub = f.result()
-            submissions_map[sub.reviewer_role] = sub
-            adp = registry.get(f"reviewer:{sub.reviewer_role}")
-            if sub.verdict == "PASS" or not sub.proposals:
-                safe_emit(
-                    emit,
-                    f"reviewer:{sub.reviewer_role}",
-                    adp,
-                    kind="message",
-                    step="step2",
-                    text="我看过整份草案了，我负责的部分边界清晰、体验成立，同意通过 PASS！",
-                    tag="PASS",
-                )
+            role, sub, err = f.result()
+            adp = registry.get(f"reviewer:{role}")
+            if sub is None:
+                errors_map[role] = err or "模型调用失败"
+                emit_reviewer_failure(emit, role, adp, errors_map[role])
             else:
-                p0 = sub.proposals[0]
-                safe_emit(
-                    emit,
-                    f"reviewer:{sub.reviewer_role}",
-                    adp,
-                    kind="message",
-                    step="step2",
-                    text=f"我提 {len(sub.proposals)} 条意见：『{p0.failure_reason}』建议改成：{p0.proposed_alternative}",
-                    tag="必须解决" if p0.severity == "HARD_CONSTRAINT" else "优化建议",
-                )
-    submissions = [submissions_map[r] for r in REVIEWER_ROLES]
+                submissions_map[role] = sub
+                emit_reviewer_submission(emit, role, adp, sub)
+    submissions = [submissions_map[r] for r in REVIEWER_ROLES if r in submissions_map]
+    failed_reviewers = [r for r in REVIEWER_ROLES if r not in submissions_map]
 
-    # 2C：两级冲突分拣（$0 路径血缘初聚 + 1 次轻量语义冲突归类）
-    all_proposals = [p for sub in submissions for p in sub.proposals]
-    if len(all_proposals) > 1:
-        safe_emit(emit, "conflict_triage", registry.get("conflict_triage"), kind="typing", step="step2", text="正在梳理大家意见之间有没有相互冲突…")
-    pile_a, pile_b = triage_proposals(all_proposals, registry)
-    safe_emit(
-        emit,
-        "conflict_triage",
-        registry.get("conflict_triage"),
-        kind="message",
-        step="step2",
-        text=f"评审意见整理完毕：共 {len(pile_a)} 条单步建议，{len(pile_b)} 处观点分歧，请导演在桌面上拍板。",
-        tag="归类完成",
-    )
-
-    return Step2State(
+    step2 = Step2State(
         current_skeleton=skeleton,
         revision_count=0,
         submissions=submissions,
-        pile_a_proposals=pile_a,
+        pile_a_proposals=[],
         pile_a_decisions=[],
-        pile_b_conflicts=pile_b,
+        pile_b_conflicts=[],
         diff_reviews=[],
+        failed_reviewers=failed_reviewers,
+        review_errors={r: errors_map[r] for r in failed_reviewers},
     )
+    if failed_reviewers:
+        safe_emit(
+            emit,
+            "lead_designer",
+            lead,
+            kind="message",
+            step="step2",
+            text=(
+                f"本轮有 {len(failed_reviewers)} 位评审员未完成（{'、'.join(failed_reviewers)}）。"
+                "骨架 v0 与其余评审意见已保存，稍后可在评审页单独重试对应评审员。"
+            ),
+            tag="评审待补全",
+        )
+        return step2
+
+    # 2C：两级冲突分拣（$0 路径血缘初聚 + 1 次轻量语义冲突归类）
+    run_roundtable_triage(step2, registry, emit=emit)
+    return step2
 
 
 def triage_proposals(
@@ -552,6 +776,8 @@ def triage_proposals(
                 for p in proposals
             ]
         },
+        timeout_sec=TRIAGE_TIMEOUT_SEC,
+        max_attempts=1,
     )
     if t_resp.ok:
         for cl in t_resp.payload.get("semantic_conflicts", []):
@@ -768,6 +994,16 @@ def merge_and_verify_skeleton(
     if step2.current_skeleton is None:
         raise DeliberationError("ERR_STEP2_NO_SKELETON", "尚未起草骨架 v0。")
 
+    # 评审容错闸门：任一方评审未完成（网络/模型失败）时，必须先单独重试补齐，绝不带缺口合稿
+    done_roles = {sub.reviewer_role for sub in step2.submissions}
+    missing_roles = [r for r in REVIEWER_ROLES if r not in done_roles]
+    if missing_roles:
+        raise DeliberationError(
+            "ERR_STEP2_REVIEW_PENDING",
+            f"圆桌评审尚未完成，缺少评审：{'、'.join(missing_roles)}。请先重试对应评审员。",
+            {"missing_reviewers": missing_roles},
+        )
+
     # 校验堆 A 全部已批复、堆 B 全部已收敛
     decided_a = {d.proposal_id for d in step2.pile_a_decisions}
     pending_a = [p.proposal_id for p in step2.pile_a_proposals if p.proposal_id not in decided_a]
@@ -853,6 +1089,8 @@ def merge_and_verify_skeleton(
                 "changes": [c.model_dump(mode="json") for c in changes],
                 "blast_radius_summary": blast_radius,
             },
+            timeout_sec=120,
+            max_attempts=1,
         )
         if not resp.ok:
             raise DeliberationError("ERR_STEP2_DIFF_VERIFY_FAILED", resp.error_message)

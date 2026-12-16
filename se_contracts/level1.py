@@ -20,7 +20,11 @@ from .schemas import (
     TaskRecord,
 )
 from .write_scope import is_path_allowed
-from .scenario_runner import load_scenarios_from_dir, run_scenarios_replay_with_evidence
+from .scenario_runner import (
+    find_tautological_scenarios,
+    load_scenarios_from_dir,
+    run_scenarios_replay_with_evidence,
+)
 
 CONTRACT_IDENT_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
 HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
@@ -241,6 +245,61 @@ def run_level1_checks(
                 run_mode="REAL",
             )
         )
+        if not is_mock_mode:
+            # 真实验收：TECH-001 必须交付非占位构建/测试脚本与与所选引擎匹配的实质入口文件。
+            import re as _re
+
+            placeholder_re = _re.compile(r"^\s*(?:echo|rem|true|exit\s+0)\b", _re.IGNORECASE)
+            tech_errors: List[str] = []
+            if has_pkg:
+                try:
+                    pkg_obj = json.loads((workdir / "game" / "package.json").read_text(encoding="utf-8"))
+                    scripts = pkg_obj.get("scripts") if isinstance(pkg_obj, dict) else {}
+                    scripts = scripts if isinstance(scripts, dict) else {}
+                    for key in ("build", "test"):
+                        raw_cmd = scripts.get(key)
+                        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+                            tech_errors.append(f"game/package.json 缺少 scripts.{key} 构建/冒烟脚本。")
+                        elif placeholder_re.match(raw_cmd):
+                            tech_errors.append(f"game/package.json scripts.{key} 是占位空壳命令: {raw_cmd!r}")
+                except Exception as exc:
+                    tech_errors.append(f"无法解析 game/package.json: {exc}")
+            profile = session.tech_profile
+            engine_id = str(getattr(profile, "engine_plugin_id", "") or "").strip().lower()
+            required_entry: List[str] = []
+            if engine_id == "html5-web":
+                required_entry = ["game/index.html", "game/src/main.js"]
+            elif engine_id == "godot4-2d":
+                required_entry = ["game/project.godot", "game/src/main.gd"]
+            else:
+                required_entry = ["game/index.html"]
+            for rel in required_entry:
+                fp = workdir / rel
+                if not fp.is_file() or fp.stat().st_size <= 0:
+                    tech_errors.append(f"TECH-001 缺少 {engine_id or 'web'} 实质入口文件: {rel}")
+            if engine_id == "html5-web" and (workdir / "game/src/main.js").is_file():
+                main_txt = (workdir / "game/src/main.js").read_text(encoding="utf-8", errors="replace")
+                if len(main_txt) < 500 or "该文件仅在缺失时生成" in main_txt:
+                    tech_errors.append("game/src/main.js 过小或仍为引擎插件空壳模板。")
+            if engine_id not in ("html5-web", "godot4-2d"):
+                entry_candidates = [workdir / "game/src/main.ts", workdir / "game/src/main.js"]
+                if not any(p.is_file() and p.stat().st_size >= 500 for p in entry_candidates):
+                    tech_errors.append("TECH-001 缺少实质 game/src/main.ts 或 main.js 入口逻辑。")
+            if tech_errors:
+                failed.extend(tech_errors)
+            check_records.append(
+                _make_record(
+                    "TECH.SUBSTANTIVE.OUTPUTS",
+                    base_target,
+                    "FAIL" if tech_errors else "PASS",
+                    {
+                        "engine_plugin_id": engine_id,
+                        "required_entry_files": required_entry,
+                        "errors": tech_errors,
+                    },
+                    run_mode="REAL",
+                )
+            )
 
     elif task.kind == TaskKind.SYS and task.req_id:
         # 6. CONTRACT.ID.CLOSED: 只检查 ST_/EVT_/IN_ 前缀标识符，不误杀内部变量名
@@ -277,6 +336,12 @@ def run_level1_checks(
             replay_cmd=replay_cmd,
             is_mock_mode=is_mock_mode,
         )
+        tautology_errs = find_tautological_scenarios(scenarios)
+        if tautology_errs:
+            ok_replay = False
+            replay_errs = [*tautology_errs, *replay_errs]
+            replay_ev["tautology_errors"] = tautology_errs
+            replay_ev["errors"] = [*tautology_errs, *(replay_ev.get("errors") or [])]
         if not ok_replay:
             failed.extend(replay_errs)
         details["scenarios_checked"] = len(scenarios)
@@ -702,6 +767,12 @@ def run_level1_checks(
                     replay_cmd=replay_cmd,
                     is_mock_mode=is_mock_mode,
                 )
+                tauto = find_tautological_scenarios(scenarios)
+                if tauto:
+                    ok_replay = False
+                    errs = [*tauto, *errs]
+                    rev["tautology_errors"] = tauto
+                    rev["errors"] = [*tauto, *(rev.get("errors") or [])]
                 integ_modes.add(rev.get("run_mode", "MOCK"))
                 integ_replay_entries.append(rev)
                 if not ok_replay:
@@ -751,6 +822,12 @@ def run_level1_checks(
                     replay_cmd=replay_cmd,
                     is_mock_mode=is_mock_mode,
                 )
+                tauto = find_tautological_scenarios(scenarios)
+                if tauto:
+                    ok_replay = False
+                    errs = [*tauto, *errs]
+                    rev["tautology_errors"] = tauto
+                    rev["errors"] = [*tauto, *(rev.get("errors") or [])]
                 qa_modes.add(rev.get("run_mode", "MOCK"))
                 qa_replay_entries.append(rev)
                 if not ok_replay:

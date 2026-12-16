@@ -448,7 +448,10 @@ class TestDeliberationV2(unittest.TestCase):
         snap0 = eng.get_agent_settings()
         self.assertTrue(snap0["force_mock"])
         self.assertGreaterEqual(len(snap0["agents"]), 15)
+        self.assertEqual(snap0["mode"], "mock")
 
+        # 本引擎以 force_mock=True 构造（等价 CLI --mock 硬约束）：请求切 live 必须被拒绝，
+        # 但不得抛异常——保持 mock、返回快照并显式回传冲突提示，且不污染磁盘偏好。
         snap1 = eng.update_agent_settings(
             {
                 "force_mock": False,
@@ -470,19 +473,36 @@ class TestDeliberationV2(unittest.TestCase):
                 ],
             }
         )
-        self.assertFalse(snap1["force_mock"])
+        # 硬约束下模式不得被翻成 live；冲突必须显式可见，而不是静默成功。
+        self.assertTrue(snap1["force_mock"])
+        self.assertEqual(snap1["mode"], "mock")
+        notice = snap1.get("mode_notice") or snap1.get("mode_error") or {}
+        self.assertEqual(notice.get("error_code"), "ERR_MODEL_POOL_MODE_CONFLICT")
+        self.assertEqual(notice["details"]["requested"], "live")
+        self.assertEqual(notice["details"]["applied"], "mock")
+        # 磁盘偏好不被 --mock 进程顺手污染成 mock（保持原 live 偏好）。
+        persisted = json.loads((self._tmp / ".deliberation" / "_runtime_settings.json").read_text(encoding="utf-8"))
+        self.assertFalse(persisted["force_mock"])
+        self.assertEqual(persisted["pool_mode"], "live")
+        # 单个 Agent 的底座/模型热插拔仍然生效，只是运行模式保持 mock。
         lead_item = next(a for a in snap1["agents"] if a["key"] == "lead_designer")
         self.assertEqual(lead_item["model"], "claude-sonnet-4-20250514")
         self.assertEqual(lead_item["adapter"], "api")
         self.assertTrue(lead_item["has_api_key"])
         self.assertNotIn("api_key", lead_item)
+        self.assertEqual(lead_item["effective_mode"], "mock")
         self.assertEqual(eng.registry.get("lead_designer").model, "claude-sonnet-4-20250514")
         self.assertEqual(eng.registry.card_pool()[0].model, "gpt-4.1")
+        self.assertEqual(eng.registry.get("lead_designer").mode, "mock")
 
         # 切回 Mock 并确认持久化文件落盘成功
         snap2 = eng.update_agent_settings({"force_mock": True})
         self.assertTrue(snap2["force_mock"])
+        self.assertIsNone(snap2.get("mode_notice"))
         self.assertTrue((self._tmp / ".deliberation" / "_runtime_settings.json").exists())
+        persisted2 = json.loads((self._tmp / ".deliberation" / "_runtime_settings.json").read_text(encoding="utf-8"))
+        self.assertTrue(persisted2["force_mock"])
+        self.assertEqual(persisted2["pool_mode"], "mock")
         self.assertIn("local_env", snap2)
         self.assertIn("clis", snap2["local_env"])
 
@@ -536,6 +556,65 @@ class TestDeliberationV2(unittest.TestCase):
             self.assertTrue(item["recommended_trait"])
             self.assertGreaterEqual(len(item["recommended_models"]), 2)
         self.assertIsNone(eng._orch_registry)
+
+    # D9: 显式 --mock 硬约束在 HTTP 面上的表现（200 + 保持 mock + 显式冲突提示）
+    def test_d9_explicit_mock_is_hard_constraint_over_http(self) -> None:
+        eng = _make_engine(self._tmp)  # force_mock=True 等价 CLI --mock
+        srv = DeliberationHTTPServer(("127.0.0.1", 0), eng, REPO_ROOT / "deliberation_frontend")
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/settings/agents",
+                data=json.dumps(
+                    {
+                        "force_mock": False,
+                        "pool_mode": "live",
+                        "agents": [{"key": "lead_designer", "adapter": "api", "provider": "openai", "model": "gpt-4.1"}],
+                    }
+                ).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            # 硬约束下切 live 不是错误请求：必须返回 200 而不是 4xx/5xx。
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+                body = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(body["force_mock"], body)
+            self.assertEqual(body["mode"], "mock", body)
+            self.assertEqual(body["effective_mode"], "mock", body)
+            notice = body.get("mode_notice") or body.get("mode_error") or {}
+            self.assertEqual(notice.get("error_code"), "ERR_MODEL_POOL_MODE_CONFLICT", body)
+            # 引擎实际运行态同样是 mock，而不是只改快照文案。
+            self.assertTrue(eng.is_mock_mode())
+            self.assertEqual(eng.registry.get("lead_designer").mode, "mock")
+            self.assertEqual(eng.registry.get("lead_designer").model, "gpt-4.1")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    # D10: 非 --mock 进程（force_mock=False 构造）仍可正常切换模式并落盘
+    def test_d10_non_locked_engine_can_switch_mode(self) -> None:
+        cfg = load_runtime_config(REPO_ROOT / "deliberation_runtime.yaml", REPO_ROOT)
+        cfg["state_root"] = str(self._tmp / ".deliberation_live")
+        cfg["memory_root"] = str(self._tmp / ".deliberation_live" / "memory")
+        cfg["handoff_root"] = str(self._tmp / "handoff_live")
+        eng = DeliberationEngine(cfg, base_dir=REPO_ROOT, force_mock=False)
+        self.assertFalse(eng.is_mock_mode())
+        self.assertEqual(eng.get_agent_settings()["mode"], "live")
+
+        snap = eng.update_agent_settings({"force_mock": True})
+        self.assertTrue(snap["force_mock"])
+        self.assertEqual(snap["mode"], "mock")
+        self.assertIsNone(snap.get("mode_notice"))
+        self.assertTrue(eng.is_mock_mode())
+
+        back = eng.update_agent_settings({"force_mock": False})
+        self.assertFalse(back["force_mock"])
+        self.assertEqual(back["mode"], "live")
+        self.assertEqual(back["effective_mode"], "live")
+        self.assertFalse(eng.is_mock_mode())
 
 
 if __name__ == "__main__":

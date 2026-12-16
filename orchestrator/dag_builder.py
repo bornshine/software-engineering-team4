@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Dict, List
+from typing import Any, Dict, List, Optional
 
 from .schemas import HandoffBundle, OrchestratorError, TaskGraph, TaskKind, TaskRecord
 from .tech_bootstrap import get_scenario_dir, get_task_writable_paths
@@ -10,14 +10,61 @@ TECH_TASK_ID = "TECH-001"
 FINAL_TASK_ID = "QA-FINAL"
 
 
-def build_task_graph(bundle: HandoffBundle) -> TaskGraph:
+def resolve_engine_plugin_id(engine_plugin_id: Optional[str] = None) -> Optional[str]:
+    """规范化引擎插件 ID；未显式传入时回退到注册中心当前默认插件（保持旧调用方兼容）。"""
+    clean = str(engine_plugin_id or "").strip().lower()
+    if clean:
+        return clean
+    try:
+        from engine_plugins.registry import get_engine_plugin_registry
+
+        snap = get_engine_plugin_registry().get_snapshot(probe_env=False)
+        default_id = str(snap.get("default_plugin_id") or "").strip().lower()
+        return default_id or None
+    except Exception:
+        return None
+
+
+def refresh_task_writable_paths(
+    session_or_tasks: Any,
+    engine_plugin_id: Optional[str] = None,
+) -> List[str]:
+    """按引擎插件刷新会话内全部任务的独占写域（供 G1 显式切换引擎后调用）。
+
+    接受 ``SessionState``（含 ``tasks`` 字典）或 ``List[TaskRecord]``。
+    返回被刷新任务 ID 列表。
+    """
+    resolved = resolve_engine_plugin_id(engine_plugin_id)
+    tasks_obj = getattr(session_or_tasks, "tasks", session_or_tasks)
+    tasks = list(tasks_obj.values()) if isinstance(tasks_obj, dict) else list(tasks_obj)
+    refreshed: List[str] = []
+    for task in tasks:
+        task.writable_paths = get_task_writable_paths(
+            task.kind,
+            req_id=task.req_id,
+            gdd_ref=task.gdd_ref,
+            engine_plugin_id=resolved,
+        )
+        refreshed.append(task.task_id)
+    return refreshed
+
+
+def build_task_graph(
+    bundle: HandoffBundle,
+    *,
+    engine_plugin_id: Optional[str] = None,
+) -> TaskGraph:
     """
     §6.1~§6.2 确定性建图：
     - 1 个 TECH-001 (DEV_STAGE_1)
     - N 个生产任务，任务 ID 严格沿用 req_id (DEV_STAGE_2)
     - M 个模块联调任务 INTEG-<gdd_id> (DEV_STAGE_3)
     - 1 个 QA-FINAL (DEV_STAGE_4)
+
+    ``engine_plugin_id`` 透传到 ``get_task_writable_paths``，使引擎插件自定义写域生效；
+    未传入时回退到注册中心当前默认插件。
     """
+    resolved_engine = resolve_engine_plugin_id(engine_plugin_id)
     tasks: List[TaskRecord] = []
 
     tech_task = TaskRecord(
@@ -28,7 +75,7 @@ def build_task_graph(bundle: HandoffBundle) -> TaskGraph:
         role="ROLE_TECH_LEAD",
         priority="P0",
         depends_on=[],
-        writable_paths=get_task_writable_paths(TaskKind.TECH),
+        writable_paths=get_task_writable_paths(TaskKind.TECH, engine_plugin_id=resolved_engine),
     )
     tasks.append(tech_task)
 
@@ -57,7 +104,11 @@ def build_task_graph(bundle: HandoffBundle) -> TaskGraph:
                 priority=priority,
                 reuse_group=reuse_group,
                 depends_on=[TECH_TASK_ID],
-                writable_paths=get_task_writable_paths(kind, req_id=req_id),
+                writable_paths=get_task_writable_paths(
+                    kind,
+                    req_id=req_id,
+                    engine_plugin_id=resolved_engine,
+                ),
                 scenario_paths=scenario_paths,
             )
         )
@@ -119,7 +170,11 @@ def build_task_graph(bundle: HandoffBundle) -> TaskGraph:
                 gdd_ref=mod.gdd_id,
                 priority=mod.priority,
                 depends_on=list(deps),
-                writable_paths=get_task_writable_paths(TaskKind.INTEG, gdd_ref=mod.gdd_id),
+                writable_paths=get_task_writable_paths(
+                    TaskKind.INTEG,
+                    gdd_ref=mod.gdd_id,
+                    engine_plugin_id=resolved_engine,
+                ),
             )
         )
         integ_ids.append(integ_id)
@@ -133,7 +188,10 @@ def build_task_graph(bundle: HandoffBundle) -> TaskGraph:
             role="ROLE_QA_INTEG",
             priority="P0",
             depends_on=integ_ids or [TECH_TASK_ID],
-            writable_paths=get_task_writable_paths(TaskKind.QA_FINAL),
+            writable_paths=get_task_writable_paths(
+                TaskKind.QA_FINAL,
+                engine_plugin_id=resolved_engine,
+            ),
         )
     )
 

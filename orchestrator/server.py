@@ -16,9 +16,10 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
-from se_contracts.schemas import OrchestratorError
+from se_contracts.schemas import SAFE_IDENTIFIER_RE, OrchestratorError
 
 from .engine import OrchestratorEngine
+from .topology import build_project_topology
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
@@ -48,7 +49,15 @@ def api_token_from_engine(engine: Any) -> str:
     config = getattr(engine, "config", None) or {}
     server_cfg = config.get("server") if isinstance(config, dict) else {}
     env_name = str((server_cfg or {}).get("api_token_env") or "ORCHESTRATOR_API_TOKEN")
-    return os.environ.get(env_name, "").strip()
+    # 与协议层 protocol_key_from_env 对齐：显式配置名 -> ORCHESTRATOR_API_TOKEN -> SE_ORCHESTRATOR_KEY -> SE_EXECUTION_KEY
+    candidates = [env_name, "ORCHESTRATOR_API_TOKEN", "SE_ORCHESTRATOR_KEY", "SE_EXECUTION_KEY"]
+    for name in dict.fromkeys(candidates):
+        if not name:
+            continue
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
 
 
 def request_is_authorized(handler: BaseHTTPRequestHandler, engine: Any) -> bool:
@@ -64,6 +73,20 @@ def request_is_authorized(handler: BaseHTTPRequestHandler, engine: Any) -> bool:
     else:
         presented = handler.headers.get("X-API-Token", "").strip()
     return bool(presented) and hmac.compare_digest(presented, token)
+
+
+def _decode_validated_path(raw_path: str) -> str:
+    """URL-decode and reject traversal/illegal characters in HTTP paths."""
+    path = unquote(raw_path or "")
+    if "\\" in path or ":" in path or any(ord(ch) < 32 for ch in path):
+        raise OrchestratorError("ERR_INVALID_PATH", "请求路径包含非法字符。")
+    parts = path.split("/")
+    if any(part in (".", "..") for part in parts):
+        raise OrchestratorError("ERR_INVALID_PATH", "请求路径禁止包含 . 或 .. 段。")
+    m_pid = re.match(r"^/api/projects/([^/]+)", path)
+    if m_pid and not SAFE_IDENTIFIER_RE.fullmatch(m_pid.group(1)):
+        raise OrchestratorError("ERR_INVALID_PROJECT_ID", "非法 project_id。")
+    return path
 
 
 def _scan_handoff_root(root: Path, base_dir: Path, *, source: str, prefix: str) -> List[Dict[str, str]]:
@@ -113,6 +136,11 @@ class OrchestratorHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, server_address: Tuple[str, int], engine: OrchestratorEngine, frontend_dir: Path) -> None:
+        host = str(server_address[0] or "")
+        if host not in LOCAL_HOSTS and not api_token_from_engine(engine):
+            raise ValueError(
+                "非本机回环地址启动编排器时必须配置 API Token（ORCHESTRATOR_API_TOKEN / SE_ORCHESTRATOR_KEY / SE_EXECUTION_KEY）。"
+            )
         self.engine = engine
         self.frontend_dir = frontend_dir.resolve()
         super().__init__(server_address, OrchestratorRequestHandler)
@@ -235,11 +263,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        path = unquote(parsed.path)
         qs = parse_qs(parsed.query)
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
+            path = _decode_validated_path(parsed.path)
             if path == "/api/health":
                 self._send_json(200, {"ok": True, "layer": "orchestrator_control_plane", "channel_mode": engine.channel.mode})
                 return
@@ -311,6 +339,18 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.get_execution_overview(m.group(1)))
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/topology", path)
+            if m:
+                pid = m.group(1)
+                session = engine.get_session(pid)
+                overview = engine.get_execution_overview(pid)
+                try:
+                    bundle = engine._get_bundle(session)
+                except Exception:
+                    bundle = None
+                self._send_json(200, build_project_topology(session, bundle, overview))
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)
             if m:
                 self._send_json(200, engine.get_execution_handoff_contract(m.group(1)))
@@ -372,10 +412,10 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        path = unquote(parsed.path)
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
+            path = _decode_validated_path(parsed.path)
             if not request_is_authorized(self, engine):
                 self.close_connection = True
                 self._send_error_json(403, "ERR_AUTH_REQUIRED", "远程访问需要有效的 API Token。")
@@ -421,6 +461,7 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                     force_new_project=bool(body.get("force_new_project", False)),
                     auxiliary_mode=body.get("auxiliary_mode"),
                     strict_auxiliary=body.get("strict_auxiliary"),
+                    engine_plugin_id=(str(body.get("engine_plugin_id") or "").strip() or None),
                 )
                 self._send_json(200, {"load_mode": load_mode, "session": sess.model_dump(mode="json")})
                 return

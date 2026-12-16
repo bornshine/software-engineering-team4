@@ -24,6 +24,10 @@ from se_contracts.protocol import (
     SUPPORTED_PROTOCOLS,
     ArtifactBlobStore,
     payload_bytes,
+    protocol_key_from_env,
+    protocol_key_material,
+    protocol_signature_required,
+    verify_event_envelope,
 )
 from se_contracts.schemas import OrchestratorError
 
@@ -274,11 +278,30 @@ class HttpProtocolRemote:
     http_bridge = True
     role = "execution"
 
-    def __init__(self, state_root: Path, *, blob_root: Path | None = None, shared_blob_mode: bool = False):
+    def __init__(
+        self,
+        state_root: Path,
+        *,
+        blob_root: Path | None = None,
+        shared_blob_mode: bool = False,
+        protocol_key: bytes | str | None = None,
+        key_envs: tuple[str, ...] | None = None,
+        require_signature: bool | None = None,
+    ):
         self.root = state_root.resolve()
         effective_blob_root = blob_root.resolve() if blob_root is not None else (self.root / "artifact_blobs")
         self.blob_store = ArtifactBlobStore(effective_blob_root)
         self.shared_blob_mode = bool(shared_blob_mode and blob_root is not None)
+        if protocol_key is None:
+            self.protocol_key = protocol_key_from_env(key_envs)
+        else:
+            self.protocol_key = protocol_key_material(protocol_key)
+        self.require_signature = protocol_signature_required(explicit=require_signature)
+        if self.require_signature and not self.protocol_key:
+            raise ValueError(
+                "HTTP 协议桥已启用强制签名，但未配置共享密钥；请设置 SE_ORCHESTRATOR_KEY / "
+                "ORCHESTRATOR_API_TOKEN / SE_EXECUTION_KEY 之一。"
+            )
 
     def binding(self):
         return ["http-bridge/v1", self.role]
@@ -296,24 +319,34 @@ class HttpProtocolRemote:
 
     def decode_event(self, event, attachment, key):
         """Validate an HTTP-delivered L2 protocol message before ingestion."""
+        stripped_event = verify_event_envelope(
+            event,
+            attachment if isinstance(attachment, dict) else {},
+            self.protocol_key,
+            require_signature=bool(self.protocol_key) or self.require_signature,
+            label="HTTP 协议消息",
+        )
         check(
-            isinstance(event, dict)
-            and set(event) == ENVELOPE_KEYS
+            set(stripped_event) == ENVELOPE_KEYS
             and isinstance(attachment, dict)
-            and isinstance(event.get("payload"), dict)
-            and event.get("source") == "orchestrator"
-            and isinstance(event.get("event_type"), str)
-            and event["event_type"] in ROUTES["orchestrator"]
-            and event.get("interface_version") in SUPPORTED_INTERFACES
-            and (event.get("project_id"), event.get("spec_version")) == key
-            and isinstance(event.get("event_id"), str)
-            and event["event_id"],
+            and isinstance(stripped_event.get("payload"), dict)
+            and stripped_event.get("source") == "orchestrator"
+            and isinstance(stripped_event.get("event_type"), str)
+            and stripped_event["event_type"] in ROUTES["orchestrator"]
+            and stripped_event.get("interface_version") in SUPPORTED_INTERFACES
+            and (stripped_event.get("project_id"), stripped_event.get("spec_version")) == key
+            and isinstance(stripped_event.get("event_id"), str)
+            and stripped_event["event_id"]
+            and isinstance(stripped_event.get("emitted_by"), str)
+            and stripped_event["emitted_by"]
+            and isinstance(stripped_event.get("emitted_at"), str)
+            and stripped_event["emitted_at"],
             "HTTP 协议消息信封、身份、项目或规格不匹配。",
         )
-        raw = payload_bytes({"event": event, "attachment": attachment})
+        raw = payload_bytes({"event": stripped_event, "attachment": attachment})
         if len(raw) > MAX_BYTES:
             raise OrchestratorError("ERR_EXEC_CONFLICT", "HTTP 协议消息超过 16 MiB 上限。")
-        return stable_json_sha256({"event": event, "attachment": attachment})
+        return stable_json_sha256({"event": stripped_event, "attachment": attachment})
 
     def inline_attachments(self, attachment):
         """Copy an outgoing attachment and inline storage_ref blobs for HTTP unless shared blob store is active."""

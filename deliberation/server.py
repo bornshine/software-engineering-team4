@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import unquote, urlparse
 
+from se_contracts.schemas import SAFE_IDENTIFIER_RE
+
 from .engine import DeliberationEngine
 from .schemas import DeliberationError, DeltaRfcInput, Step0FormInput
 
@@ -61,6 +63,36 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             return obj if isinstance(obj, dict) else {}
         except Exception as exc:
             raise DeliberationError("ERR_BAD_JSON", f"JSON 解析失败: {exc}") from exc
+
+    def _decode_validated_path(self, raw_path: str) -> str:
+        """URL 解码后显式拒绝反斜杠、'..'、绝对路径/盘符、控制字符与非法项目 ID。"""
+        path = unquote(raw_path)
+        if not path.startswith("/"):
+            raise DeliberationError("ERR_INVALID_PATH", "非法请求路径。", {"path": path})
+        if "\\" in path or any(ord(ch) < 32 for ch in path):
+            raise DeliberationError(
+                "ERR_INVALID_PATH",
+                "请求路径包含反斜杠或控制字符，已拒绝。",
+                {"path": path},
+            )
+        for segment in path.split("/"):
+            if segment in (".", "..") or ":" in segment:
+                raise DeliberationError(
+                    "ERR_INVALID_PATH",
+                    "请求路径包含路径穿越片段或盘符，已拒绝。",
+                    {"path": path},
+                )
+        if path.startswith("/api/projects/"):
+            rest = path[len("/api/projects/"):]
+            if rest:
+                project_id = rest.split("/", 1)[0]
+                if not SAFE_IDENTIFIER_RE.fullmatch(project_id) or ".." in project_id:
+                    raise DeliberationError(
+                        "ERR_INVALID_PROJECT_ID",
+                        "项目 ID 非法，已拒绝。",
+                        {"project_id": project_id},
+                    )
+        return path
 
     def _serve_static(self, path: str) -> bool:
         if path == "/favicon.ico":
@@ -149,10 +181,14 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
-        path = unquote(parsed.path)
         engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
+            path = self._decode_validated_path(parsed.path)
+            m_pid = re.match(r"^/api/projects/([^/]+)", path)
+            if m_pid and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", m_pid.group(1)):
+                self._send_error_json(400, "ERR_PROJECT_ID_INVALID", "非法 project_id（仅允许字母数字、下划线和连字符）。")
+                return
             if self._serve_static(path):
                 return
             if path == "/api/live/stream":
@@ -219,10 +255,14 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
-        path = unquote(parsed.path)
         engine: DeliberationEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
+            path = self._decode_validated_path(parsed.path)
+            m_pid = re.match(r"^/api/projects/([^/]+)", path)
+            if m_pid and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", m_pid.group(1)):
+                self._send_error_json(400, "ERR_PROJECT_ID_INVALID", "非法 project_id（仅允许字母数字、下划线和连字符）。")
+                return
             body = self._read_json()
             stream_id = (self.headers.get("X-Stream-Id") or "").strip() or None
 
@@ -369,6 +409,19 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                     action=str(body.get("action", "ACCEPT")),
                     lead_note=str(body.get("lead_note", "")),
                 )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step2/retry-draft$", path)
+            if m:
+                sess = engine.step2_retry_draft(m.group(1), stream_id=stream_id)
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/step2/retry-review$", path)
+            if m:
+                role = str(body.get("reviewer_role") or body.get("role") or "")
+                sess = engine.step2_retry_reviewer(m.group(1), reviewer_role=role, stream_id=stream_id)
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 

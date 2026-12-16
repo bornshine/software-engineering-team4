@@ -6,6 +6,15 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from se_contracts.model_pool import (
+    ERR_MODE_CONFLICT,
+    ERR_MOCK_NOT_EXPLICIT,
+    ERR_SLOT_INVALID,
+    PoolModeError,
+    from_l2_qa_spec,
+    inspect_pool_mode,
+    normalize_mode,
+)
 from se_contracts.state_owner import atomic_write_text
 from se_llm import (
     CliLlmClient,
@@ -14,6 +23,18 @@ from se_llm import (
 )
 
 QA_ROLE = "ROLE_QA_INTEG"
+QA_DEFAULT_TIMEOUT_SEC = 180
+QA_MAX_TIMEOUT_SEC = 180
+QA_DEFAULT_MAX_ATTEMPTS = 2
+QA_HARD_MAX_ATTEMPTS = 4
+
+
+def _bounded_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(minimum, min(parsed, maximum))
 
 
 class QaModelRegistry:
@@ -24,9 +45,62 @@ class QaModelRegistry:
         self.state_root = state_root.resolve()
         self.state_root.mkdir(parents=True, exist_ok=True)
         self.settings_file = self.state_root / "_qa_settings.json"
-        self.force_mock = bool(force_mock or config.get("test_mode", {}).get("all_workers_mock", False))
+        qa_cfg = dict(config.get("qa_verifier") or config.get("workers", {}).get(QA_ROLE) or {})
+        # CLI --mock / test_mode 是运维硬约束，优先级高于持久化设置。
+        self._cli_force_mock = bool(force_mock)
+        # 配置里显式写 qa_verifier.mode=mock 也视为显式 mock（不得被静默改成 live）。
+        self._config_spec_mock = normalize_mode(qa_cfg.get("mode")) == "mock"
+        self._config_test_mode = bool(config.get("test_mode", {}).get("all_workers_mock", False)) or self._config_spec_mock
+        self._force_mock_locked = bool(self._cli_force_mock or self._config_test_mode)
+        self._persisted: Dict[str, Any] = {}
+        self._stored_force_mock: Optional[bool] = None
+        self._mode_notice: Optional[Dict[str, Any]] = None
+        self.force_mock = self._force_mock_locked
         self._spec: Dict[str, Any] = self._default_spec()
         self._load_disk()
+        # 统一模式解析：显式硬约束 > 持久化 > 默认 live；持久化自相矛盾直接抛明确错误码。
+        self.force_mock = self._resolve_force_mock()
+        self._spec["mode"] = "mock" if self.force_mock else "api"
+
+    def _persisted_mode_payload(self) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        if "force_mock" in self._persisted:
+            payload["force_mock"] = bool(self._persisted["force_mock"])
+        if "pool_mode" in self._persisted:
+            payload["pool_mode"] = self._persisted["pool_mode"]
+        if "mode" in self._persisted:
+            payload["mode"] = self._persisted["mode"]
+        return payload
+
+    def mode_resolution(self):
+        return inspect_pool_mode(
+            self._cli_force_mock,
+            self._config_test_mode,
+            self._persisted_mode_payload(),
+        )
+
+    def _resolve_force_mock(self) -> bool:
+        resolution = self.mode_resolution()
+        if resolution.error_code:
+            raise PoolModeError(resolution.error_code, resolution.message, resolution.details)
+        return resolution.mode == "mock"
+
+    def pool_mode(self) -> str:
+        return "mock" if self.force_mock else "live"
+
+    def model_pool(self):
+        """当前 QA 配置对应的统一模型池（脱敏由调用方决定是否 public_view）。"""
+        return from_l2_qa_spec(self._spec, force_mock=self.force_mock)
+
+    def validate_pool(self) -> None:
+        """live 进程禁止 mock QA adapter；mock 必须是显式声明。"""
+        if not self.force_mock and normalize_mode(self._spec.get("mode")) == "mock":
+            raise PoolModeError(
+                ERR_MOCK_NOT_EXPLICIT,
+                "live 模式下 L2 QA 不能使用 mock adapter；如需离线演示请显式切换到 mock 模式。",
+                {"role": QA_ROLE, "adapter": "mock", "pool_mode": "live"},
+            )
+        self.model_pool().validate()
 
     def _default_spec(self) -> Dict[str, Any]:
         qa_cfg = dict(self.config.get("qa_verifier") or self.config.get("workers", {}).get(QA_ROLE) or {})
@@ -40,7 +114,13 @@ class QaModelRegistry:
             "api_key_env": str(qa_cfg.get("api_key_env", "OPENAI_API_KEY")),
             "api_key": str(qa_cfg.get("api_key", "")),
             "vision": bool(qa_cfg.get("vision", True)),
-            "timeout_sec": int(qa_cfg.get("timeout_sec", 600)),
+            "timeout_sec": _bounded_int(
+                qa_cfg.get("timeout_sec"), QA_DEFAULT_TIMEOUT_SEC, minimum=1, maximum=QA_MAX_TIMEOUT_SEC
+            ),
+            "max_attempts": _bounded_int(
+                qa_cfg.get("max_attempts"), QA_DEFAULT_MAX_ATTEMPTS, minimum=1, maximum=QA_HARD_MAX_ATTEMPTS
+            ),
+            "fallback_model": str(qa_cfg.get("fallback_model", "") or ""),
             "api_backoff": self._api_backoff(),
         }
 
@@ -62,18 +142,36 @@ class QaModelRegistry:
         try:
             raw = json.loads(self.settings_file.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
+                # 只记录持久化内容；模式判定统一交给 inspect_pool_mode。
+                self._persisted = dict(raw)
                 self._spec.update({k: v for k, v in raw.items() if k in self._spec})
+                mode_payload = self._persisted_mode_payload()
+                if mode_payload:
+                    resolution = inspect_pool_mode(False, False, mode_payload)
+                    self._stored_force_mock = (resolution.mode == "mock") if resolution.ok else None
         except Exception:
             pass
 
-    def _save_disk(self) -> None:
-        atomic_write_text(self.settings_file, json.dumps(self._spec, ensure_ascii=False, indent=2) + "\n")
+    def _save_disk(self, stored_mock: Optional[bool] = None) -> None:
+        stored = self._stored_force_mock if stored_mock is None else bool(stored_mock)
+        if stored is None:
+            stored = False
+        payload = dict(self._spec)
+        # mode 是旧口径（api|mock），与持久化偏好保持一致；运行期 --mock 硬约束不污染磁盘偏好。
+        payload["mode"] = "mock" if stored else "api"
+        payload["force_mock"] = stored
+        payload["pool_mode"] = "mock" if stored else "live"
+        atomic_write_text(self.settings_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        self._persisted = dict(payload)
+        self._stored_force_mock = stored
 
     def get_qa_spec(self) -> Dict[str, Any]:
         self._load_disk()
+        self.force_mock = self._resolve_force_mock()
+        self._spec["mode"] = "mock" if self.force_mock else "api"
         spec = dict(self._spec)
-        if self.force_mock:
-            spec["mode"] = "mock"
+        spec["pool_mode"] = self.pool_mode()
+        spec["effective_mode"] = self.pool_mode()
         spec["api_backoff"] = self._api_backoff()
         return spec
 
@@ -81,18 +179,80 @@ class QaModelRegistry:
         spec = self.get_qa_spec()
         public = {k: v for k, v in spec.items() if k != "api_key"}
         public["has_api_key"] = bool(spec.get("api_key"))
-        return {
+        snapshot = {
             "layer": "orchestrator_qa_only",
             "force_mock": self.force_mock,
+            "pool_mode": spec.get("pool_mode", "live"),
+            "effective_mode": spec.get("effective_mode", "live"),
+            "mode_source": self.mode_resolution().source,
             "qa_verifier": public,
             "roles": {QA_ROLE: public},
             "local_runtimes": detect_local_runtimes(),
         }
+        resolution = self.mode_resolution()
+        if resolution.error_code:
+            snapshot["mode_error"] = {
+                "error_code": resolution.error_code,
+                "message": resolution.message,
+                "details": dict(resolution.details),
+            }
+        elif self._mode_notice is not None:
+            snapshot["mode_error"] = dict(self._mode_notice)
+            snapshot["mode_notice"] = dict(self._mode_notice)
+        return snapshot
 
     def apply_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._load_disk()
-        if "force_mock" in payload and payload["force_mock"] is not None:
-            self.force_mock = bool(payload["force_mock"])
+        self._mode_notice = None
+        explicit_mode: Optional[bool] = None
+        if payload.get("force_mock") is not None:
+            explicit_mode = bool(payload["force_mock"])
+        if payload.get("pool_mode") is not None:
+            normalized = normalize_mode(payload["pool_mode"])
+            if normalized is None:
+                raise PoolModeError(
+                    ERR_SLOT_INVALID,
+                    f"未知的 pool_mode：{payload['pool_mode']!r}（仅允许 live/mock）。",
+                    {"pool_mode": payload["pool_mode"]},
+                )
+            pool_mock = normalized == "mock"
+            if explicit_mode is not None and explicit_mode != pool_mock:
+                raise PoolModeError(
+                    ERR_MODE_CONFLICT,
+                    "请求同时给出互相矛盾的 force_mock 与 pool_mode。",
+                    {"force_mock": explicit_mode, "pool_mode": payload["pool_mode"]},
+                )
+            explicit_mode = pool_mock
+        requested_mock = self.force_mock if explicit_mode is None else explicit_mode
+        notice: Optional[Dict[str, Any]] = None
+        if self._force_mock_locked:
+            # CLI --mock / test_mode 硬约束：界面不能把 mock 反转为 live；
+            # 显式忽略并回传 mode_notice，而不是静默成功。
+            if not requested_mock:
+                notice = {
+                    "error_code": ERR_MODE_CONFLICT,
+                    "message": "当前进程以 --mock / test_mode 启动，忽略切换为 live 的请求；请去掉 --mock 重启。",
+                    "details": {
+                        "cli_force_mock": self._cli_force_mock,
+                        "config_test_mode": self._config_test_mode,
+                        "requested": "live",
+                        "applied": "mock",
+                    },
+                }
+            requested_mock = True
+        effective_mock = requested_mock
+        if explicit_mode is not None:
+            if self._force_mock_locked and not explicit_mode:
+                stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
+            else:
+                stored_mock = explicit_mode
+        elif self._force_mock_locked:
+            stored_mock = self._stored_force_mock if self._stored_force_mock is not None else False
+        else:
+            stored_mock = effective_mock
+
+        # 事务式更新：在副本上应用全部变更并校验，失败时不留半成品。
+        new_spec = dict(self._spec)
         updates = payload.get("qa_verifier") or (payload.get("roles") or {}).get(QA_ROLE)
         if updates is None and isinstance(payload.get("agents"), list):
             for entry in payload["agents"]:
@@ -106,14 +266,56 @@ class QaModelRegistry:
         if isinstance(updates, dict):
             if "adapter" in updates and "mode" not in updates:
                 updates = {**updates, "mode": updates["adapter"]}
-            for key in ("mode", "provider", "runtime", "model", "api_base", "api_key_env", "vision", "timeout_sec"):
+            incoming_mode = updates.get("mode")
+            if incoming_mode is not None:
+                normalized_incoming = normalize_mode(incoming_mode)
+                if normalized_incoming is None:
+                    raise PoolModeError(
+                        ERR_SLOT_INVALID,
+                        f"未知的 QA 模式：{incoming_mode!r}（仅允许 live/mock，旧值 api/cli 自动归一化）。",
+                        {"mode": incoming_mode},
+                    )
+                if normalized_incoming == "mock" and not effective_mock:
+                    raise PoolModeError(
+                        ERR_MOCK_NOT_EXPLICIT,
+                        "live 模式下不能把 L2 QA 模型设为 mock；如需离线演示请显式切换到 mock 模式。",
+                        {"role": QA_ROLE, "adapter": "mock", "pool_mode": "live"},
+                    )
+                # 持久化仍写旧口径 api|mock，保持现有配置文件格式兼容。
+                updates = {**updates, "mode": "mock" if normalized_incoming == "mock" else "api"}
+            for key in (
+                "mode",
+                "provider",
+                "runtime",
+                "model",
+                "api_base",
+                "api_key_env",
+                "vision",
+                "timeout_sec",
+                "max_attempts",
+                "fallback_model",
+            ):
                 if key in updates and updates[key] is not None:
-                    self._spec[key] = updates[key]
+                    if key in ("timeout_sec", "max_attempts"):
+                        new_spec[key] = _bounded_int(
+                            updates[key],
+                            QA_DEFAULT_MAX_ATTEMPTS if key == "max_attempts" else QA_DEFAULT_TIMEOUT_SEC,
+                            minimum=1,
+                            maximum=QA_HARD_MAX_ATTEMPTS if key == "max_attempts" else QA_MAX_TIMEOUT_SEC,
+                        )
+                    else:
+                        new_spec[key] = updates[key]
             if "api_key" in updates and isinstance(updates["api_key"], str) and updates["api_key"].strip():
-                self._spec["api_key"] = updates["api_key"].strip()
+                new_spec["api_key"] = updates["api_key"].strip()
             if updates.get("clear_api_key"):
-                self._spec["api_key"] = ""
-        self._save_disk()
+                new_spec["api_key"] = ""
+        new_spec["mode"] = "mock" if effective_mock else "api"
+        # 统一契约校验（live 进程拒绝 mock 槽位；mock 必须显式）。
+        from_l2_qa_spec(new_spec, force_mock=effective_mock).validate()
+        self._spec = new_spec
+        self.force_mock = effective_mock
+        self._mode_notice = notice
+        self._save_disk(stored_mock)
         return self.get_settings_snapshot()
 
     def test_connection(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -123,7 +325,7 @@ class QaModelRegistry:
         else:
             merged = spec
         mode = str(merged.get("mode", "mock")).lower()
-        if mode == "mock" or self.force_mock:
+        if normalize_mode(mode) == "mock" or self.force_mock:
             return {"ok": True, "mode": "mock", "message": "L2 独立 QA Mock 模式就绪。"}
         if mode == "cli":
             client = CliLlmClient(

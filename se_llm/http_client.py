@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import threading
 import time
@@ -14,7 +16,12 @@ from typing import Any, Dict, Optional, Tuple
 
 from .cli_client import extract_json_object
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+# Hard ceiling on retry amplification so a mis-configured caller cannot multiply
+# attempts across layers (shared transport must stay bounded).
+MAX_HTTP_RETRIES = 4
 _LOCAL_GATEWAY_LOCK = threading.Lock()
 _LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
 _LOCAL_GATEWAY_SEM_LIMIT: int = 0
@@ -57,6 +64,48 @@ def is_retryable_http_error(exc: BaseException) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code == 429 or 500 <= exc.code < 600
     return isinstance(exc, (urllib.error.URLError, TimeoutError, OSError))
+
+
+def clamp_http_timeout(
+    value: Any,
+    default: float = 90.0,
+    minimum: float = 5.0,
+    maximum: float = 180.0,
+) -> float:
+    """Coerce a caller-supplied HTTP timeout into a sane, bounded float.
+
+    Unparseable / missing / non-positive / non-finite values fall back to ``default``;
+    everything else is clamped into ``[minimum, maximum]``. ``minimum``/``maximum`` are
+    normalised so an inverted pair can never widen the caller's intent.
+    """
+    try:
+        low = float(minimum)
+        high = float(maximum)
+    except (TypeError, ValueError):
+        low, high = 5.0, 180.0
+    if not math.isfinite(low):
+        low = 5.0
+    if not math.isfinite(high):
+        high = 180.0
+    if low > high:
+        low, high = high, low
+    try:
+        fallback = float(default)
+    except (TypeError, ValueError):
+        fallback = 90.0
+    if not math.isfinite(fallback) or fallback <= 0:
+        fallback = 90.0
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(parsed) or parsed <= 0:
+        return fallback
+    if parsed < low:
+        return low
+    if parsed > high:
+        return high
+    return parsed
 
 
 MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
@@ -285,8 +334,40 @@ class HttpLlmClient:
             self.api_base = (self.raw_api_base or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
         self.api_key_env = api_key_env
         self._inline_api_key = (api_key or "").strip()
-        self.max_retries = max(0, int(max_retries))
+        self.max_retries = min(max(0, int(max_retries)), MAX_HTTP_RETRIES)
         self.backoff_base_sec = max(0.0, float(backoff_base_sec))
+        self.last_error: Optional[Dict[str, Any]] = None
+
+    def _record_error(
+        self,
+        exc: BaseException,
+        *,
+        attempts: int,
+        timeout_sec: float,
+        status: Optional[int] = None,
+    ) -> None:
+        """Remember the last transport failure (never includes credentials)."""
+        if isinstance(exc, TimeoutError):
+            reason = "timeout"
+        elif isinstance(exc, urllib.error.HTTPError):
+            reason = "http_error"
+        elif isinstance(exc, urllib.error.URLError):
+            reason = "timeout" if isinstance(exc.reason, TimeoutError) else "transport"
+        elif isinstance(exc, OSError):
+            reason = "transport"
+        else:
+            reason = type(exc).__name__
+        entry: Dict[str, Any] = {
+            "reason": reason,
+            "attempts": int(attempts),
+            "timeout_sec": float(timeout_sec),
+            "provider": self.provider,
+            "model": self.model,
+            "error": str(exc)[:240],
+        }
+        if status is not None:
+            entry["status"] = int(status)
+        self.last_error = entry
 
     def resolve_api_key(self) -> str:
         return resolve_provider_api_key(
@@ -328,10 +409,24 @@ class HttpLlmClient:
         prompt_sys: str,
         prompt_user: str,
         *,
-        timeout_sec: int = 90,
+        timeout_sec: float = 90.0,
         temperature: float = 0.2,
         max_tokens: Optional[int] = None,
+        max_attempts: int = 1,
     ) -> Tuple[Dict[str, Any], int, int, float]:
+        """Call the model and return ``(parsed_json, prompt_tokens, completion_tokens, cost)``.
+
+        ``timeout_sec`` is clamped by :func:`clamp_http_timeout` and ``max_attempts`` is
+        capped at ``MAX_HTTP_RETRIES + 1`` so retry amplification can never stack with the
+        caller's own retry loop.
+        """
+        self.last_error = None
+        bounded_timeout = clamp_http_timeout(timeout_sec)
+        try:
+            bounded_attempts = int(max_attempts)
+        except (TypeError, ValueError):
+            bounded_attempts = 1
+        bounded_attempts = max(1, min(bounded_attempts, MAX_HTTP_RETRIES + 1))
         api_key = self.resolve_api_key()
         if not api_key:
             raise ValueError(f"未配置 API 密钥（环境变量 {self.api_key_env} 为空）。")
@@ -352,7 +447,7 @@ class HttpLlmClient:
             try:
                 guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
                 with guard:
-                    with open_http_request(req, timeout=timeout_sec) as resp:
+                    with open_http_request(req, timeout=bounded_timeout) as resp:
                         raw = json.loads(resp.read().decode("utf-8"))
                 parsed = extract_json_object(self.extract_content(raw, protocol))
                 pt, ct, cost = extract_usage_and_cost(raw, protocol, self.model)
@@ -379,20 +474,41 @@ class HttpLlmClient:
                             rebuilt = True
                     if rebuilt:
                         continue
-                if is_retryable_http_error(exc) and attempt < self.max_retries:
+                if is_retryable_http_error(exc) and attempt + 1 < bounded_attempts:
+                    logger.warning(
+                        "LLM HTTP %s (attempt %s/%s, timeout=%ss, model=%s)，准备重试",
+                        exc.code,
+                        attempt + 1,
+                        bounded_attempts,
+                        bounded_timeout,
+                        self.model,
+                    )
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     attempt += 1
                     continue
+                self._record_error(
+                    exc, attempts=attempt + 1, timeout_sec=bounded_timeout, status=exc.code
+                )
                 raise
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                if is_retryable_http_error(exc) and attempt < self.max_retries:
+                if is_retryable_http_error(exc) and attempt + 1 < bounded_attempts:
+                    logger.warning(
+                        "LLM 传输失败 %s (attempt %s/%s, timeout=%ss, model=%s)，准备重试",
+                        type(exc).__name__,
+                        attempt + 1,
+                        bounded_attempts,
+                        bounded_timeout,
+                        self.model,
+                    )
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     attempt += 1
                     continue
+                self._record_error(exc, attempts=attempt + 1, timeout_sec=bounded_timeout)
                 raise
         raise ValueError("模型网关未返回有效响应。")
 
-    def ping(self, *, timeout_sec: int = 35) -> Dict[str, Any]:
+    def ping(self, *, timeout_sec: float = 35.0) -> Dict[str, Any]:
+        """Single-shot, bounded connection test (never retried, never > 60s)."""
         started = time.perf_counter()
         api_key = self.resolve_api_key()
         if not api_key:
@@ -409,7 +525,8 @@ class HttpLlmClient:
             parsed, _, _, _ = self.call_json(
                 '你是连接测试助手。严格只输出 JSON：{"ping":"ok"}。',
                 '{"ping":"hello"}',
-                timeout_sec=min(timeout_sec, 60),
+                timeout_sec=clamp_http_timeout(timeout_sec, default=35.0, maximum=60.0),
+                max_attempts=1,
             )
             return {
                 "ok": True,

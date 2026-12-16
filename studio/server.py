@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
+import sys
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,10 @@ from execution_plane.server import ExecutionRequestHandler, StandaloneExecutionR
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.schemas import OrchestratorError
 from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
+
+logger = logging.getLogger("studio.server")
+
+_DISCONNECT_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 
 STUDIO_STATIC = {
     "/": "index.html",
@@ -74,6 +80,14 @@ class StudioHTTPServer(ThreadingHTTPServer):
         self.orchestrator_frontend_dir = orchestrator_frontend_dir.resolve()
         super().__init__(server_address, StudioRequestHandler)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """客户端中途断开（keep-alive RST / 浏览器关闭）属正常现象，不污染错误日志。"""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _DISCONNECT_ERRORS):
+            logger.debug("studio client disconnected %s: %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
 
 class StudioRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -83,12 +97,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, data: Any) -> None:
         body = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except _DISCONNECT_ERRORS as exc:
+            # 只捕获客户端断连异常，不改变正常响应行为。
+            logger.debug("studio client disconnected while sending json: %s", exc)
 
     def _send_error_json(
         self,
@@ -97,7 +115,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         message: str,
         details: Optional[Dict[str, Any]] = None,
     ) -> None:
-        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        try:
+            self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        except _DISCONNECT_ERRORS as exc:
+            logger.debug("studio client disconnected while sending error json: %s", exc)
 
     def _send_redirect(self, location: str) -> None:
         self.send_response(HTTPStatus.FOUND)
@@ -285,11 +306,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         handoff_root = o_eng._resolve_root(o_eng.config.get("handoff_root", "handoff/"))
         l3_projects: List[str] = []
         l3_connected = False
+        execution_mock: Optional[bool] = None
+        execution_mode: Optional[str] = None
         if srv.execution_runtime is not None:
             l3_connected = True
             l3_projects = srv.execution_runtime.list_projects()
+            execution_mode = srv.execution_runtime.effective_mode()
         elif srv.execution_url:
-            l3_connected, l3_projects = self._probe_execution_projects(srv.execution_url)
+            l3_connected, l3_projects, _force_mock, execution_mode = self._probe_execution_health(srv.execution_url)
+        if execution_mode == "mock":
+            execution_mock = True
+        elif execution_mode == "live":
+            execution_mock = False
+        elif execution_mode == "mixed":
+            execution_mock = None
 
         plugin_reg = get_engine_plugin_registry(o_eng.base_dir)
         plugin_list = plugin_reg.list_plugins(enabled_only=True)
@@ -298,10 +328,29 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if m.get("enabled") and m.get("available", True) and m.get("modality", "chat") == "chat"
         ]
 
+        deliberation_mode = "mock" if d_eng.is_mock_mode() else "live"
+        orchestrator_mode = "mock" if o_eng.is_mock_mode() else "live"
+        layer_modes = [deliberation_mode, orchestrator_mode]
+        if execution_mode in ("live", "mock", "mixed"):
+            layer_modes.append(execution_mode)
+        has_mock = any(mode in ("mock", "mixed") for mode in layer_modes)
+        has_live = any(mode in ("live", "mixed") for mode in layer_modes)
+        if layer_modes and has_mock and not has_live:
+            overall_mode = "mock"
+        elif layer_modes and has_live and not has_mock:
+            overall_mode = "live"
+        elif layer_modes:
+            overall_mode = "mixed"
+        else:
+            overall_mode = "live"
         return {
-            "mode": "mock" if (d_eng.is_mock_mode() and o_eng.is_mock_mode()) else "live",
+            "mode": overall_mode,
             "deliberation_mock": d_eng.is_mock_mode(),
             "orchestrator_mock": o_eng.is_mock_mode(),
+            "execution_mock": execution_mock,
+            "deliberation_mode": deliberation_mode,
+            "orchestrator_mode": orchestrator_mode,
+            "execution_mode": execution_mode,
             "deliberation": {"projects": l1_items, "count": len(l1_items)},
             "orchestrator": {
                 "projects": l2_items,
@@ -327,6 +376,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         }
 
     def _probe_execution_projects(self, execution_url: str) -> Tuple[bool, List[str]]:
+        ok, projects, _force_mock, _mode = self._probe_execution_health(execution_url)
+        return ok, projects
+
+    def _probe_execution_health(
+        self, execution_url: str
+    ) -> Tuple[bool, List[str], Optional[bool], Optional[str]]:
         parsed = urlsplit(execution_url)
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 8081
@@ -336,20 +391,53 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             raw = resp.read()
             if resp.status != 200:
-                return False, []
+                return False, [], None, None
             data = json.loads(raw.decode("utf-8"))
             projs = data.get("projects") if isinstance(data, dict) else []
-            return True, [str(x) for x in projs] if isinstance(projs, list) else []
+            fm = data.get("force_mock") if isinstance(data, dict) else None
+            force_mock = bool(fm) if isinstance(fm, bool) else None
+            raw_mode = (
+                str(data.get("effective_mode") or data.get("mode") or "").strip().lower()
+                if isinstance(data, dict)
+                else ""
+            )
+            if raw_mode in ("live", "mock", "mixed"):
+                execution_mode: Optional[str] = raw_mode
+            elif raw_mode in ("api", "real"):
+                execution_mode = "live"
+            else:
+                execution_mode = None
+            if execution_mode is None and force_mock is not None:
+                execution_mode = "mock" if force_mock else "live"
+            return (
+                True,
+                [str(x) for x in projs] if isinstance(projs, list) else [],
+                force_mock,
+                execution_mode,
+            )
         except Exception:
-            return False, []
+            return False, [], None, None
         finally:
             conn.close()
 
-    def _load_handoff_in_execution(self, target_dir: Path) -> bool:
+    def _execution_runtime_force_mock(self) -> Optional[bool]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        if srv.execution_runtime is not None:
+            return bool(srv.execution_runtime.service.force_mock)
+        if srv.execution_url:
+            _, _, fm, _mode = self._probe_execution_health(srv.execution_url)
+            return fm
+        return None
+
+    def _load_handoff_in_execution(self, target_dir: Path, *, engine_plugin_id: Optional[str] = None) -> bool:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         if srv.execution_runtime is not None:
             try:
-                srv.execution_runtime.load_handoff(target_dir)
+                srv.execution_runtime.load_handoff(
+                    target_dir,
+                    engine_plugin_id=engine_plugin_id,
+                    selection_source="studio_handoff",
+                )
                 return True
             except Exception:
                 return False
@@ -358,7 +446,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             host = parsed.hostname or "127.0.0.1"
             port = parsed.port or 8081
             origin = f"http://{host}:{port}"
-            payload = json.dumps({"handoff_dir": str(target_dir.resolve())}, ensure_ascii=False).encode("utf-8")
+            payload = json.dumps(
+                {
+                    "handoff_dir": str(target_dir.resolve()),
+                    "engine_plugin_id": engine_plugin_id,
+                    "engine_selection_source": "studio_handoff",
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
             conn = HTTPConnection(host, port, timeout=15)
             try:
                 conn.request(
@@ -398,16 +493,82 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    @staticmethod
+    def _is_hard_locked_mock(registry: Any) -> bool:
+        """判断某层是否为「显式 --mock / test_mode」硬锁（持久化偏好不算硬锁）。"""
+        resolver = getattr(registry, "mode_resolution", None)
+        if not callable(resolver):
+            return False
+        try:
+            resolution = resolver()
+        except Exception:
+            return False
+        source = str(getattr(resolution, "source", "") or "")
+        return source.endswith("hard_constraint") and str(getattr(resolution, "mode", "")) == "mock"
+
+    def _layer_mode_snapshot(self) -> Dict[str, Any]:
+        """收集三层当前的真实模式锁，供模型库/模型池同步时统一判定。"""
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        o_eng = srv.orchestrator_engine
+        l3_force_mock = self._execution_runtime_force_mock()
+        return {
+            "has_live": bool(d_eng.model_pool.has_enabled_live_models()),
+            "l1_mock": bool(d_eng.is_mock_mode()),
+            "l1_locked": self._is_hard_locked_mock(d_eng.registry),
+            "l2_mock": bool(o_eng.is_mock_mode()),
+            "l2_locked": self._is_hard_locked_mock(o_eng.qa_registry),
+            "l3_force_mock": l3_force_mock,
+            # L3 只有进程级 --mock / test_mode 才写 force_mock，因此为 True 即硬锁。
+            "l3_locked": l3_force_mock is True,
+        }
+
+    @staticmethod
+    def _resolve_roster_mode(force_mock: Optional[bool], snapshot: Dict[str, Any]) -> Dict[str, Any]:
+        """统一模式判定：显式 --mock / test_mode 硬锁永远不能被 force_mock=false 翻转。
+
+        两层语义必须分开，否则会把不该 mock 的层一起拖成 mock：
+
+        - ``effective_mock``：L1/L2 的真实生效模式。由请求值、是否有 live 模型、L1 模型源
+          以及 **L1/L2 自身的硬锁** 决定；L3 的锁不影响 L1/L2 判定。
+        - ``roster_mode``：下发给 L3 的 roster 模式。L3 被 --mock 锁住时必须是 mock，
+          避免用 api roster 反向污染 mock 执行层。
+        """
+        has_live = bool(snapshot.get("has_live"))
+        l1_mock = bool(snapshot.get("l1_mock"))
+        l1_locked = bool(snapshot.get("l1_locked"))
+        l2_locked = bool(snapshot.get("l2_locked"))
+        l3_locked = bool(snapshot.get("l3_locked", snapshot.get("l3_force_mock") is True))
+        requested = None if force_mock is None else bool(force_mock)
+        upper_locked = bool(l1_locked or l2_locked)
+        if requested is None:
+            effective_mock = bool((not has_live) or l1_mock)
+        else:
+            effective_mock = bool(requested or (not has_live) or l1_mock)
+        if requested is False and upper_locked:
+            # 请求 live 但 L1/L2 是硬锁：保持 mock，绝不静默翻转。
+            effective_mock = True
+        roster_mock = bool(effective_mock or l3_locked)
+        return {
+            "requested": requested,
+            "effective_mock": effective_mock,
+            "roster_mode": "mock" if roster_mock else "api",
+            "l1_mock": l1_mock,
+            "l1_locked": l1_locked,
+            "l2_locked": l2_locked,
+            "l3_locked_mock": l3_locked,
+            "layer_override": bool(requested is False and upper_locked),
+            "l3_only_lock": bool(l3_locked and not upper_locked and not effective_mock),
+        }
+
     def _sync_pool_to_l2_and_l3(self, *, project_id: str = "", force_mock: Optional[bool] = None) -> Dict[str, Any]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         d_eng = srv.deliberation_engine
         o_eng = srv.orchestrator_engine
 
-        has_live = d_eng.model_pool.has_enabled_live_models()
-        effective_mock = bool(force_mock) if force_mock is not None else (not has_live or d_eng.is_mock_mode())
-        if not has_live:
-            effective_mock = True
-        exec_mode = "mock" if effective_mock else "api"
+        resolved = self._resolve_roster_mode(force_mock, self._layer_mode_snapshot())
+        effective_mock = bool(resolved["effective_mock"])
+        exec_mode = str(resolved["roster_mode"])
 
         orch_agents = d_eng.model_pool.expand_orchestrator_workers()
         o_eng.qa_registry.apply_settings({"agents": orch_agents, "force_mock": effective_mock})
@@ -430,11 +591,18 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     lambda r, _m=exec_mode: d_eng.model_pool.expand_execution_roster(r, mode=_m),
                 ):
                     updated_l3.append(pid)
-        return {
+        result = {
             "orchestrator": len(orch_agents),
             "execution_mode": exec_mode,
+            "execution_effective_mode": "mock" if exec_mode == "mock" else "live",
             "execution_projects": updated_l3,
         }
+        if resolved["l3_locked_mock"] and not effective_mock:
+            result["mode_mismatch"] = (
+                "L1/L2 已切换为真实 API 模式，但 L3 执行层仍以 --mock (force_mock=true) 运行；"
+                "请去掉 --mock 重启 L3 后再同步，避免 mock 空壳混入生产链路。"
+            )
+        return result
 
     def _handle_handoff_to_orchestrator(self, body: Dict[str, Any]) -> Dict[str, Any]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
@@ -474,6 +642,39 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if not target_dir.exists():
             raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", f"交接包目录不存在: {target_dir.as_posix()}")
+        target_dir = target_dir.resolve()
+        allowed_roots = [
+            (o_eng.base_dir / "handoff").resolve(),
+            (o_eng.base_dir / "fixtures" / "handoff").resolve(),
+        ]
+        o_cfg = o_eng.config if isinstance(o_eng.config, dict) else {}
+        for raw_root in [o_cfg.get("handoff_root"), *((o_cfg.get("server") or {}).get("allowed_handoff_roots") or [])]:
+            if not raw_root:
+                continue
+            root_path = Path(str(raw_root)).expanduser()
+            if not root_path.is_absolute():
+                root_path = o_eng.base_dir / root_path
+            allowed_roots.append(root_path.resolve())
+        if project_id:
+            try:
+                d_sess_allow = d_eng.store.load_session(project_id)
+                if d_sess_allow and d_sess_allow.frozen_handoff_dir:
+                    allowed_roots.append(Path(d_sess_allow.frozen_handoff_dir).resolve())
+            except Exception:
+                pass
+        if not any(target_dir.is_relative_to(root) for root in allowed_roots):
+            raise OrchestratorError("ERR_PATH_NOT_ALLOWED", f"handoff_dir 超出允许根目录范围: {target_dir.as_posix()}")
+
+        # 模式一致性守卫：L1 真实模型已启用时，禁止把 L2/L3 热切成 live 却让 L3 继续以 --mock 产出空壳。
+        if d_eng.model_pool.has_enabled_live_models() and not d_eng.is_mock_mode():
+            l3_force_mock = self._execution_runtime_force_mock()
+            if l3_force_mock is True:
+                raise OrchestratorError(
+                    "ERR_MODE_MISMATCH",
+                    "L1 处于真实模型模式，但 L3 执行层仍以 --mock (force_mock=true) 启动，"
+                    "直接交接会产出 mock 空壳并与 L2 真实 QA 错配；请去掉 --mock 重启 L3 服务后重试。",
+                    {"deliberation_live": True, "execution_force_mock": True},
+                )
 
         o_sess, load_mode = o_eng.load_project(
             target_dir,
@@ -482,8 +683,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             engine_plugin_id=req_engine_plugin,
         )
 
-        # 同步加载交接包到第三层执行层，并把当前模型池热同步到 L2 & L3
-        l3_loaded = self._load_handoff_in_execution(target_dir)
+        # 同步加载交接包到第三层执行层（透传 L2 已确定的引擎插件），并把当前模型池热同步到 L2 & L3
+        chosen_engine = (
+            o_sess.tech_profile.engine_plugin_id
+            if o_sess.tech_profile is not None
+            else req_engine_plugin
+        )
+        l3_loaded = self._load_handoff_in_execution(target_dir, engine_plugin_id=chosen_engine)
         model_sync: Dict[str, Any] = {}
         if d_eng.model_pool.has_enabled_live_models() and not d_eng.is_mock_mode():
             model_sync = self._sync_pool_to_l2_and_l3(project_id=o_sess.project_id, force_mock=False)
@@ -502,6 +708,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 o_sess = o_eng.get_session(o_sess.project_id)
                 auto_started = True
 
+        engine_sel = None
+        if o_sess.tech_profile is not None:
+            engine_sel = {
+                "engine_plugin_id": o_sess.tech_profile.engine_plugin_id,
+                "selection_source": o_sess.tech_profile.engine_selection_source,
+                "selection_reason": o_sess.tech_profile.engine_selection_reason,
+            }
         return {
             "load_mode": load_mode,
             "project_id": o_sess.project_id,
@@ -511,6 +724,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "auto_started": auto_started,
             "dispatched_groups": dispatched_groups,
             "model_sync": model_sync,
+            "engine_selection": engine_sel,
             "session": o_sess.model_dump(mode="json"),
         }
 
@@ -594,8 +808,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 while chunk := resp.read1(65536):
                     self.wfile.write(chunk)
                     self.wfile.flush()
+            except _DISCONNECT_ERRORS as exc:
+                logger.debug("studio proxy client disconnected: %s", exc)
             except (HTTPException, OSError):
-                self._send_error_json(502, "ERR_EXEC_UNAVAILABLE", f"独立第三层执行服务不可达: {srv.execution_url}")
+                try:
+                    self._send_error_json(502, "ERR_EXEC_UNAVAILABLE", f"独立第三层执行服务不可达: {srv.execution_url}")
+                except _DISCONNECT_ERRORS as exc:
+                    logger.debug("studio proxy client disconnected: %s", exc)
             finally:
                 conn.close()
             return
@@ -671,7 +890,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         applied = d_eng.apply_model_library(layers=layers, force_mock=force_mock)
 
         if "execution" in layers:
-            exec_mode = "mock" if force_mock is True else "api"
+            # 与 _sync_pool_to_l2_and_l3 共用同一套判定：显式 --mock / test_mode 是硬锁，
+            # 请求里的 force_mock=false 不得把 mock 层翻转成 live，也不得下发 api roster。
+            resolved = self._resolve_roster_mode(force_mock, self._layer_mode_snapshot())
+            effective_mock = bool(resolved["effective_mock"])
+            exec_mode = str(resolved["roster_mode"])
             req_pid = str(body.get("project_id") or "").strip()
             target_pids = [req_pid] if req_pid else [p["project_id"] for p in o_eng.list_projects()]
             updated_projects: List[str] = []
@@ -696,6 +919,34 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     ):
                         updated_projects.append(pid)
             applied["execution_projects"] = updated_projects
+            applied["execution_mode"] = exec_mode
+            applied["execution_effective_mode"] = "mock" if exec_mode == "mock" else "live"
+            applied["mode_locked"] = bool(resolved["layer_override"] or resolved["l3_locked_mock"])
+            applied["mode_locks"] = {
+                "l1_mock": bool(resolved["l1_mock"]),
+                "l1_hard_locked": bool(resolved["l1_locked"]),
+                "l2_hard_locked": bool(resolved["l2_locked"]),
+                "l3_force_mock": bool(resolved["l3_locked_mock"]),
+                "requested_force_mock": resolved["requested"],
+            }
+            if resolved["layer_override"]:
+                applied["mode_notice"] = {
+                    "error_code": "ERR_MODEL_POOL_MODE_CONFLICT",
+                    "message": (
+                        "请求要求 live，但 L1/L2 以 --mock / test_mode 硬锁启动，已保持 mock；"
+                        "请去掉 --mock 重启后再切换真实模式。"
+                    ),
+                    "details": {
+                        "requested": "live",
+                        "applied": "mock",
+                        "l1_hard_locked": resolved["l1_locked"],
+                        "l2_hard_locked": resolved["l2_locked"],
+                    },
+                }
+            if resolved["l3_only_lock"]:
+                applied["mode_mismatch"] = (
+                    "L1/L2 已应用真实模型，但 L3 执行层仍以 --mock 运行，模型库不会真正生效。"
+                )
 
         return {"library": d_eng.get_model_library(), "applied": applied}
 

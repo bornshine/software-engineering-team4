@@ -3,13 +3,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from .budget_guard import BudgetGuard
-from .schemas import SessionState
+from .schemas import OrchestratorError, SAFE_IDENTIFIER_RE, SessionState
 
 
 def utc_now_iso() -> str:
@@ -35,7 +37,11 @@ def atomic_write_text(path: Path, content: str) -> None:
 
 
 def force_rmtree(path: Path) -> None:
-    """兼容 Windows 只读文件（如 .git 对象）的目录清理。"""
+    """兼容 Windows 只读文件（如 .git 对象）的目录清理。
+
+    Python 3.12+ 使用 ``onexc``，3.11 及更早只接受 ``onerror``；这里做版本兼容，
+    否则 ``force_new_project`` 重载会因 TypeError 直接 500。
+    """
     if not path.exists():
         return
 
@@ -46,7 +52,10 @@ def force_rmtree(path: Path) -> None:
         except Exception:
             pass
 
-    shutil.rmtree(path, onexc=_on_exc)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_on_exc)
+    else:
+        shutil.rmtree(path, onerror=lambda func, target, exc_info: _on_exc(func, target, exc_info[1]))
 
 
 class StateStore:
@@ -56,9 +65,39 @@ class StateStore:
         self.state_root = state_root.resolve()
         self.state_root.mkdir(parents=True, exist_ok=True)
         self.guard = guard or BudgetGuard()
+        self._lock = threading.RLock()
+        self._seq_cache: Dict[str, int] = {}
+
+    def _last_event_seq_on_disk(self, project_id: str) -> int:
+        cached = self._seq_cache.get(project_id, 0)
+        epath = self.events_file(project_id)
+        if not epath.exists():
+            return cached
+        max_seq = cached
+        try:
+            for line in epath.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    seq = int(json.loads(line).get("seq", 0))
+                except Exception:
+                    continue
+                if seq > max_seq:
+                    max_seq = seq
+        except OSError:
+            pass
+        self._seq_cache[project_id] = max_seq
+        return max_seq
 
     def project_dir(self, project_id: str) -> Path:
-        return self.state_root / project_id
+        clean = str(project_id or "")
+        if not SAFE_IDENTIFIER_RE.fullmatch(clean) or ".." in clean:
+            raise OrchestratorError("ERR_PATH_TRAVERSAL", f"非法 project_id: {clean!r}")
+        root = self.state_root.resolve()
+        target = (root / clean).resolve()
+        if not target.is_relative_to(root):
+            raise OrchestratorError("ERR_PATH_TRAVERSAL", f"project_id 越出状态目录: {clean!r}")
+        return target
 
     def state_file(self, project_id: str) -> Path:
         return self.project_dir(project_id) / "session_state.json"
@@ -83,11 +122,12 @@ class StateStore:
         return SessionState.model_validate(data)
 
     def save_session(self, session: SessionState) -> None:
-        payload = self.guard.redact_obj(session.model_dump(mode="json"))
-        atomic_write_text(
-            self.state_file(session.project_id),
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-        )
+        with self._lock:
+            payload = self.guard.redact_obj(session.model_dump(mode="json"))
+            atomic_write_text(
+                self.state_file(session.project_id),
+                json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            )
 
     def append_event(
         self,
@@ -97,23 +137,29 @@ class StateStore:
         task_id: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        session.last_event_seq += 1
-        evt = {
-            "seq": session.last_event_seq,
-            "event_type": event_type,
-            "project_id": session.project_id,
-            "task_id": task_id,
-            "spec_version": session.spec_version,
-            "payload": self.guard.redact_obj(payload or {}),
-            "occurred_at": utc_now_iso(),
-        }
-        epath = self.events_file(session.project_id)
-        epath.parent.mkdir(parents=True, exist_ok=True)
-        with open(epath, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(json.dumps(evt, ensure_ascii=False) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        return evt
+        with self._lock:
+            # 以事件日志实际最大 seq 为下界，杜绝进程重启/未落盘 session 复用 seq。
+            next_seq = max(int(session.last_event_seq or 0), self._last_event_seq_on_disk(session.project_id)) + 1
+            session.last_event_seq = next_seq
+            evt = {
+                "seq": next_seq,
+                "event_type": event_type,
+                "project_id": session.project_id,
+                "task_id": task_id,
+                "spec_version": session.spec_version,
+                "payload": self.guard.redact_obj(payload or {}),
+                "occurred_at": utc_now_iso(),
+            }
+            epath = self.events_file(session.project_id)
+            epath.parent.mkdir(parents=True, exist_ok=True)
+            with open(epath, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(evt, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._seq_cache[session.project_id] = next_seq
+            # 与事件日志同一临界区持久化 last_event_seq，修复 save→emit 导致的 seq 重复。
+            self.save_session(session)
+            return evt
 
     def read_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:
         epath = self.events_file(project_id)
@@ -127,6 +173,31 @@ class StateStore:
             if int(item.get("seq", 0)) > since_seq:
                 events.append(item)
         return events
+
+    def reset_project(self, project_id: str) -> None:
+        """清理项目持久化状态（force_new_project 重载时使用）。
+
+        删除 session_state.json / events.jsonl 以及证据、上下文、报告等派生目录，
+        保留 handoffs/ 归档以维持历史可追溯。清理后同时重置事件序号缓存，
+        避免新项目复用旧 seq。
+        """
+        with self._lock:
+            target = self.project_dir(project_id)
+            if not target.exists():
+                self._seq_cache.pop(project_id, None)
+                return
+            for name in ("session_state.json", "events.jsonl", "e1_e8_state.json", "qa_final_report.json"):
+                fpath = target / name
+                if fpath.exists():
+                    try:
+                        fpath.unlink()
+                    except OSError:
+                        pass
+            for sub in ("evidence", "contexts", "reports", "patches", "change_requests"):
+                subdir = target / sub
+                if subdir.exists():
+                    force_rmtree(subdir)
+            self._seq_cache.pop(project_id, None)
 
     def archive_handoff_copy(self, project_id: str, spec_version: str, source_dir: Path) -> Path:
         dest = self.project_dir(project_id) / "handoffs" / spec_version

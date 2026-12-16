@@ -238,6 +238,8 @@ def run_step3_tree_fill(
             event_meta=event_meta,
             force_discipline="system",
         )
+        # 系统交付物的 req_id 必须与骨架 sys_id 对齐：符号表 owner_sys 与第二层任务 ID 都以它为唯一锚点
+        sys_deliv_raw["req_id"] = sys_node.sys_id
         common_raws = [
             _sanitize_deliverable_dict(
                 x,
@@ -544,6 +546,9 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
         sf = step3.system_fills.get(sys_node.sys_id)
         if sf is None:
             continue
+        # 兼容历史填肉数据：LLM 可能把 req_id 写成 REQ-SYS-001 等别名；归并前强制归一为骨架 sys_id，
+        # 否则按 owner_sys == req_id 的符号归属判断会把全部 state/event 过滤为空，触发跨表闭合误报。
+        sf.system_deliverable.req_id = sys_node.sys_id
         bucket_map["system"].append(_serialize_deliverable(sf.system_deliverable))
         for cd in sf.common_deliverables:
             bucket_map[cd.discipline].append(_serialize_deliverable(cd))

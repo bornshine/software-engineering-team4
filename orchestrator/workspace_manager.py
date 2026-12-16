@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
@@ -23,12 +23,64 @@ import yaml
 
 from se_contracts.check_registry import CHECK_VERSION
 from se_contracts.hashing import compute_file_sha256
-from se_contracts.schemas import CheckEvidenceRecord, GitCommitEntry, SessionState, TaskKind, TaskStatus
+from se_contracts.schemas import (
+    SAFE_IDENTIFIER_RE,
+    CheckEvidenceRecord,
+    GitCommitEntry,
+    OrchestratorError,
+    SessionState,
+    TaskKind,
+    TaskStatus,
+)
 from se_contracts.state_owner import atomic_write_text, force_rmtree
 from se_contracts.write_scope import get_scenario_dir, is_path_allowed
 
 from .git_sandbox import GitSandbox
 from .state_store import StateStore
+
+
+def _safe_identifier(value: str, field: str = "identifier") -> str:
+    """校验 project_id/spec_version/req_id/gdd_ref 等标识符，禁止目录穿越字符。"""
+    if not isinstance(value, str) or not SAFE_IDENTIFIER_RE.fullmatch(value) or ".." in value:
+        raise OrchestratorError(
+            "ERR_PATH_TRAVERSAL",
+            f"{field} 非法或包含路径穿越字符: {value!r}",
+            {"field": field, "value": value},
+        )
+    return value
+
+
+def _contained_child(root: Path, *parts: str, field: str = "path") -> Path:
+    """拼接路径并做 resolve() containment 检查，结果必须严格位于 root 之下。"""
+    root_resolved = root.resolve()
+    target = root_resolved.joinpath(*parts).resolve()
+    if target == root_resolved or not target.is_relative_to(root_resolved):
+        raise OrchestratorError(
+            "ERR_PATH_TRAVERSAL",
+            f"{field} 解析后越出允许根目录: {target}",
+            {"field": field, "root": root_resolved.as_posix(), "target": target.as_posix()},
+        )
+    return target
+
+
+def _safe_relative_parts(rel: str, field: str = "relative_path") -> Tuple[str, ...]:
+    """校验安全相对路径并返回路径分段（禁止绝对路径、盘符、反斜杠、'..'、控制字符）。"""
+    if not isinstance(rel, str) or not rel:
+        raise OrchestratorError("ERR_PATH_TRAVERSAL", f"{field} 不能为空。", {"field": field})
+    if "\\" in rel or ":" in rel or rel.startswith("/") or any(ord(ch) < 32 for ch in rel):
+        raise OrchestratorError(
+            "ERR_PATH_TRAVERSAL",
+            f"{field} 必须为安全相对 POSIX 路径: {rel!r}",
+            {"field": field, "value": rel},
+        )
+    parts = PurePosixPath(rel.rstrip("/")).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise OrchestratorError(
+            "ERR_PATH_TRAVERSAL",
+            f"{field} 包含非法路径片段: {rel!r}",
+            {"field": field, "value": rel},
+        )
+    return parts
 
 
 def _snapshot_tree(root: Path) -> Dict[str, str]:
@@ -55,10 +107,13 @@ class WorkspaceManager:
         self.store = store
 
     def main_workspace(self, project_id: str) -> Path:
-        return self.workspace_root / project_id
+        pid = _safe_identifier(project_id, "project_id")
+        return _contained_child(self.workspace_root, pid, field="project_id")
 
     def verification_root(self, project_id: str) -> Path:
-        root = self.store.project_dir(project_id) / "verify_worktrees"
+        pid = _safe_identifier(project_id, "project_id")
+        state_project = _contained_child(self.store.state_root, pid, field="project_id")
+        root = _contained_child(state_project, "verify_worktrees", field="verify_worktrees")
         root.mkdir(parents=True, exist_ok=True)
         return root
 
@@ -73,7 +128,9 @@ class WorkspaceManager:
         return init_commit
 
     def cleanup_all_verify_worktrees(self, project_id: str) -> int:
-        root = self.store.project_dir(project_id) / "verify_worktrees"
+        pid = _safe_identifier(project_id, "project_id")
+        state_project = _contained_child(self.store.state_root, pid, field="project_id")
+        root = _contained_child(state_project, "verify_worktrees", field="verify_worktrees")
         if not root.exists():
             return 0
         git = self.git_for(project_id)
@@ -106,9 +163,11 @@ class WorkspaceManager:
 
     def sync_scenarios_to_main(self, project_id: str, req_id: str, source_root: Path) -> List[str]:
         """Copy QA-authored independent acceptance scenarios into main game/tests/scenarios/<req_id>/."""
+        rid = _safe_identifier(req_id, "req_id")
         rel_dir = get_scenario_dir(req_id)
-        src = source_root / rel_dir
-        dst = self.main_workspace(project_id) / rel_dir
+        parts = _safe_relative_parts(rel_dir, "scenario_dir")
+        src = _contained_child(source_root, *parts, field="scenario_source")
+        dst = _contained_child(self.main_workspace(project_id), *parts, field="scenario_dst")
         if not src.exists():
             return []
         if dst.exists():
@@ -125,29 +184,33 @@ class WorkspaceManager:
         workspace: Optional[Path] = None,
     ) -> str:
         """Option 2B: deterministically register module_binding.json without invoking any LLM worker."""
+        gref = _safe_identifier(gdd_ref, "gdd_ref")
         target_ws = workspace or self.main_workspace(session.project_id)
-        slug = gdd_ref.lower()
+        self._assert_workspace_contained(target_ws)
+        slug = gref.lower()
         rel = f"game/src/modules/{slug}/module_binding.json"
+        target = _contained_child(target_ws, *_safe_relative_parts(rel), field="module_binding")
         events = [e.id for e in (session.state_events.events if session.state_events else [])]
         children = sorted(
             t.task_id
             for t in session.tasks.values()
-            if t.gdd_ref == gdd_ref and t.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
+            if t.gdd_ref == gref and t.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
         )
         payload = {
-            "gdd_id": gdd_ref,
+            "gdd_id": gref,
             "spec_version": session.spec_version,
             "bound_events": events,
             "children": children,
             "generated_by": "orchestrator_deterministic_registry",
         }
-        atomic_write_text(target_ws / rel, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        atomic_write_text(target, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         return rel
 
     def regenerate_shared_generated_files(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
         """Deterministically aggregate per-task indices into game/src/generated/*.json."""
         main_ws = workspace or self.main_workspace(session.project_id)
-        gen_dir = main_ws / "game" / "src" / "generated"
+        self._assert_workspace_contained(main_ws)
+        gen_dir = _contained_child(main_ws, "game", "src", "generated", field="generated_dir")
         gen_dir.mkdir(parents=True, exist_ok=True)
 
         def _collect_yaml_indices(base_rel: str, key: str) -> List[Any]:
@@ -175,8 +238,14 @@ class WorkspaceManager:
         modules: List[Dict[str, Any]] = []
         for task in sorted(session.tasks.values(), key=lambda t: t.task_id):
             if task.kind == TaskKind.INTEG and task.gdd_ref:
-                mod_slug = task.gdd_ref.lower()
-                if task.state == TaskStatus.SUCCEEDED or (main_ws / "game" / "src" / "modules" / mod_slug / "module_binding.json").is_file():
+                try:
+                    mod_slug = _safe_identifier(task.gdd_ref, "gdd_ref").lower()
+                except OrchestratorError:
+                    continue
+                binding_path = _contained_child(
+                    main_ws, "game", "src", "modules", mod_slug, "module_binding.json", field="module_binding"
+                )
+                if task.state == TaskStatus.SUCCEEDED or binding_path.is_file():
                     modules.append(
                         {
                             "gdd_id": task.gdd_ref,
@@ -205,7 +274,8 @@ class WorkspaceManager:
     def write_contracts_to_main(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
         """Persist authoritative tech_profile / state_events / asset_schemas under contracts/."""
         main_ws = workspace or self.main_workspace(session.project_id)
-        cdir = main_ws / "contracts"
+        self._assert_workspace_contained(main_ws)
+        cdir = _contained_child(main_ws, "contracts", field="contracts_dir")
         cdir.mkdir(parents=True, exist_ok=True)
         atomic_write_text(
             cdir / "tech_profile.yaml",
@@ -277,7 +347,7 @@ class WorkspaceManager:
                 check_version=CHECK_VERSION,
                 run_mode="NONE",
             )
-            return True, rec, None
+            return False, rec, None
 
         run_cwd = target_dir
         if (target_dir / "game" / "package.json").is_file() and not (target_dir / "package.json").is_file():
@@ -299,7 +369,7 @@ class WorkspaceManager:
                 check_version=CHECK_VERSION,
                 run_mode="NONE",
             )
-            return True, rec, None
+            return False, rec, None
 
         steps: List[Tuple[str, str]] = []
         pkg_file = run_cwd / "package.json"
@@ -388,13 +458,16 @@ class WorkspaceManager:
         to_version: str,
     ) -> Tuple[Optional[str], Optional[GitCommitEntry]]:
         """Move deprecated requirement directories to archive/<spec_version>/ and commit."""
+        rid = _safe_identifier(req_id, "req_id")
+        version = _safe_identifier(to_version, "to_version")
         main_ws = self.main_workspace(session.project_id)
-        arch_root = main_ws / "archive" / to_version
+        arch_root = _contained_child(main_ws, "archive", version, field="archive_root")
         moved_any = False
         for rel_dir in writable_paths:
-            src = main_ws / rel_dir.rstrip("/")
+            parts = _safe_relative_parts(rel_dir, "writable_path")
+            src = _contained_child(main_ws, *parts, field="deprecated_src")
             if src.exists():
-                dst = arch_root / rel_dir.rstrip("/")
+                dst = _contained_child(arch_root, *parts, field="archive_dst")
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if dst.exists():
                     force_rmtree(dst)
@@ -404,10 +477,22 @@ class WorkspaceManager:
         self.regenerate_shared_generated_files(session)
         git = self.git_for(session.project_id)
         commit, sync_ok = git.commit_all(
-            f"[{to_version}] deprecate {req_id}",
-            task_id=req_id,
-            spec_version=to_version,
+            f"[{version}] deprecate {rid}",
+            task_id=rid,
+            spec_version=version,
         )
         if not sync_ok:
             session.git_sync_pending = True
-        return (f"archive/{to_version}" if moved_any else None), commit
+        return (f"archive/{version}" if moved_any else None), commit
+
+    def _assert_workspace_contained(self, workspace: Path) -> Path:
+        """验证工作区（主工作区或 state_root 下的隔离 worktree）位于允许根目录之下。"""
+        resolved = workspace.resolve()
+        roots = [self.workspace_root.resolve(), self.store.state_root.resolve()]
+        if not any(resolved.is_relative_to(root) and resolved != root for root in roots):
+            raise OrchestratorError(
+                "ERR_PATH_TRAVERSAL",
+                f"工作区路径越出允许根目录: {resolved}",
+                {"workspace": resolved.as_posix(), "roots": [r.as_posix() for r in roots]},
+            )
+        return resolved

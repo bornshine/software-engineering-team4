@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from graphlib import TopologicalSorter
 from http.client import HTTPException
 import json
+import logging
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
@@ -20,10 +21,16 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from se_contracts.budget import BudgetGuard
 from se_contracts.hashing import compute_file_sha256
+from se_contracts.model_pool import (
+    ERR_MOCK_NOT_EXPLICIT,
+    PoolModeError,
+    from_l3_roster,
+    normalize_mode,
+)
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError
 from se_contracts.write_scope import is_path_allowed
 from se_llm.cli_client import RUNTIME_DEFAULT_ENV_KEYS, CliLlmClient, resolve_cli_executable
@@ -31,8 +38,21 @@ from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
     HttpLlmClient,
     extract_usage_and_cost,
+    is_retryable_http_error,
     is_loopback_url,
 )
+
+try:
+    from se_llm.http_client import clamp_http_timeout
+except ImportError:  # pragma: no cover - 共享模块暂缺时的兼容兜底
+    def clamp_http_timeout(value, default: float = 90.0, minimum: float = 5.0, maximum: float = 180.0) -> float:
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return float(default)
+        if parsed <= 0:
+            return float(default)
+        return max(float(minimum), min(parsed, float(maximum)))
 
 from .asset_synth import materialize_assets
 from .config import Discipline, Identifier, Policy
@@ -40,8 +60,11 @@ from .config import Discipline, Identifier, Policy
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 CALL_TIMEOUT = 150
+MAX_CALL_TIMEOUT = 180
+MAX_CALL_ATTEMPTS = 3
 API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible", "magpie"}
 CLI_PROVIDERS = {"agy-cli", "codex-cli", "claude-cli", "gemini-cli"}
+logger = logging.getLogger("execution_plane.ai")
 
 
 def _is_reserved_windows_name(part: str) -> bool:
@@ -69,6 +92,9 @@ class Model(Policy):
     api_base: str = Field(default="", max_length=2048)
     api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     api_key: str | None = Field(default=None, max_length=4096, repr=False)
+    fallback_model: str = Field(default="", max_length=128, pattern=r"^[a-zA-Z0-9._/:-]*$")
+    timeout_sec: int = Field(default=CALL_TIMEOUT, ge=1, le=MAX_CALL_TIMEOUT)
+    max_attempts: int = Field(default=1, ge=1, le=MAX_CALL_ATTEMPTS)
 
     @model_validator(mode="after")
     def match_provider(self):
@@ -134,11 +160,50 @@ class Producer(Model):
 
 
 class Roster(Policy):
-    mode: Literal["mock", "api"] = "mock"
+    #: 前端会把 GET /ai-settings 的 roster 原样回传 POST：允许模型池的只读派生字段
+    #: 回传并被丢弃，避免 live/mock 口径字段把合法回传打成 extra_forbidden。
+    model_config = ConfigDict(extra="ignore", strict=True, allow_inf_nan=False)
+
+    #: Unified pool mode.  ``live`` is the default: mock must be explicitly requested
+    #: (``--mock`` / ``test_mode``), never inferred.  Legacy ``"api"`` inputs are
+    #: normalised to ``"live"`` for backwards compatibility.
+    mode: Literal["live", "mock"] = "live"
     producers: list[Producer] = Field(min_length=4, max_length=12)
     reviewers: dict[Discipline, Model]
     dispatch: Model
     merge: Model
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def normalize_pool_mode(cls, value):
+        resolved = normalize_mode(value)
+        if resolved is None:
+            raise ValueError("执行模式必须是 live 或 mock")
+        return resolved
+
+    @model_validator(mode="before")
+    @classmethod
+    def alias_pool_mode(cls, data):
+        """Accept the unified ``pool_mode`` alias while keeping legacy ``mode`` working."""
+        if not isinstance(data, dict):
+            return data
+        payload = dict(data)
+        pool_mode = payload.pop("pool_mode", None)
+        payload.pop("effective_mode", None)
+        if pool_mode is not None:
+            unified = normalize_mode(pool_mode)
+            if unified is None:
+                raise ValueError("执行模式必须是 live 或 mock")
+            legacy = payload.get("mode")
+            if legacy is not None:
+                legacy_unified = normalize_mode(legacy)
+                if legacy_unified is None:
+                    raise ValueError("执行模式必须是 live 或 mock")
+                if legacy_unified != unified:
+                    raise ValueError("mode 与 pool_mode 冲突，拒绝静默选择")
+            else:
+                payload["mode"] = unified
+        return payload
 
     @model_validator(mode="after")
     def roles(self):
@@ -149,6 +214,26 @@ class Roster(Policy):
             raise ValueError("执行 AI 的 ID 必须唯一")
         if not set(DISCIPLINES).issubset(set(self.reviewers)):
             raise ValueError("每个工种恰需一个验收 AI")
+        self.validate_pool()
+        return self
+
+    def effective_mode(self) -> str:
+        """Unified ``live``/``mock`` mode actually in force for this roster."""
+        if self.mode == "mock":
+            return "mock"
+        return "mock" if any(agent.adapter == "mock" for agent in self.models().values()) else "live"
+
+    def validate_pool(self):
+        """Route whole-roster validation through the unified model-pool contract."""
+        try:
+            from_l3_roster(self.model_dump(mode="json")).validate()
+        except PoolModeError as exc:
+            if exc.code == ERR_MOCK_NOT_EXPLICIT and exc.details.get("role"):
+                raise ValueError(
+                    f"live 模式下 {exc.details['role']} 不得使用 mock adapter；"
+                    "如需离线演示请显式切换到 mock 模式。"
+                ) from exc
+            raise ValueError(exc.message) from exc
         return self
 
     @classmethod
@@ -175,7 +260,11 @@ class Roster(Policy):
 
     def public_settings(self):
         return {
-            "mode": self.mode,
+            # Legacy key keeps emitting api|mock for existing UI/consumers; the
+            # authoritative unified spelling is pool_mode (live|mock).
+            "mode": "mock" if self.mode == "mock" else "api",
+            "pool_mode": self.mode,
+            "effective_mode": self.effective_mode(),
             "producers": [agent.public_settings() for agent in self.producers],
             "reviewers": {kind: agent.public_settings() for kind, agent in self.reviewers.items()},
             "dispatch": self.dispatch.public_settings(),
@@ -217,6 +306,9 @@ class Calls:
     count: int = 0
     cost: float = 0.0
     opener: object | None = None
+    last_error: dict | None = None
+    last_used_fallback: bool = False
+    last_model_used: str = ""
 
     def _resolve_opener(self, url: str):
         if self.opener is not None:
@@ -228,7 +320,8 @@ class Calls:
     def call(self, spec: Model, instructions: str, context: dict) -> dict:
         spec.check_ready()
         if isinstance(context, dict):
-            tp_raw = context.get("tech_profile")
+            # pack_task_context 写入 tech_profile_excerpt；兼容旧键 tech_profile。
+            tp_raw = context.get("tech_profile") or context.get("tech_profile_excerpt")
             if isinstance(tp_raw, dict) and tp_raw.get("engine_plugin_id"):
                 try:
                     from engine_plugins.registry import get_engine_plugin_registry
@@ -241,12 +334,90 @@ class Calls:
                     )
                     if addon and addon not in instructions:
                         instructions = f"{instructions}\n\n[引擎插件规范] {addon}"
-                except Exception:
-                    pass
+                except Exception as exc:
+                    # 不再静默吞错：记录到错误字段与日志，便于审计提示词规范注入失败。
+                    self.last_engine_addon_error = f"{type(exc).__name__}: {exc}"
+                    logger.warning("引擎插件提示词规范注入失败 [plugin=%s]: %s", tp_raw.get("engine_plugin_id"), exc)
+        self.last_error = None
+        self.last_used_fallback = False
+        self.last_model_used = spec.model or spec.provider
+        fallback = None
+        fallback_name = (spec.fallback_model or "").strip()
+        if fallback_name and fallback_name != spec.model:
+            try:
+                fallback = spec.model_copy(update={"model": fallback_name})
+            except Exception:
+                fallback = None
+        try:
+            return self._call_primary(spec, instructions, context, attempts=spec.max_attempts)
+        except OrchestratorError as primary_exc:
+            if fallback is None:
+                self.last_error = self._error_entry(
+                    primary_exc, spec, attempts=spec.max_attempts, fallback_attempted=False
+                )
+                logger.warning(
+                    "模型调用失败 [model=%s attempts=%s timeout=%ss]: %s",
+                    spec.model,
+                    spec.max_attempts,
+                    spec.timeout_sec,
+                    primary_exc.message,
+                )
+                raise
+            logger.warning(
+                "模型 %s 调用失败（%s），降级同角色备用模型 %s 重试。",
+                spec.model,
+                primary_exc.message,
+                fallback_name,
+            )
+            self.last_used_fallback = True
+            self.last_model_used = fallback_name
+            try:
+                return self._call_primary(fallback, instructions, context, attempts=1)
+            except OrchestratorError as fallback_exc:
+                self.last_used_fallback = False
+                details = dict(fallback_exc.details or {})
+                details.update(
+                    primary_error=primary_exc.to_dict(),
+                    fallback_model=fallback_name,
+                    fallback_attempted=True,
+                    model=fallback_name,
+                )
+                merged = OrchestratorError(
+                    fallback_exc.code,
+                    f"{primary_exc.message}；备用模型 {fallback_name} 也失败：{fallback_exc.message}",
+                    details,
+                )
+                self.last_error = self._error_entry(
+                    merged, fallback, attempts=1, fallback_attempted=True
+                )
+                logger.error(
+                    "模型 %s 与备用模型 %s 均调用失败: %s",
+                    spec.model,
+                    fallback_name,
+                    merged.message,
+                )
+                raise merged from None
+
+    def _call_primary(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
         if spec.adapter == "cli":
-            return self._call_cli(spec, instructions, context)
+            return self._call_cli(spec, instructions, context, attempts=attempts)
         if spec.adapter != "api":
             raise ValueError("Mock roles use the execution workflow's deterministic results")
+        return self._call_api(spec, instructions, context, attempts=attempts)
+
+    def _error_entry(self, exc: BaseException, spec: Model, *, attempts: int, fallback_attempted: bool) -> dict:
+        message = exc.message if isinstance(exc, OrchestratorError) else str(exc)
+        return {
+            "error_code": exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__,
+            "message": self.guard.redact_text(message)[:500],
+            "details": self.guard.redact_obj(exc.details) if isinstance(exc, OrchestratorError) else {},
+            "model": spec.model,
+            "attempts": attempts,
+            "timeout_seconds": getattr(spec, "timeout_sec", CALL_TIMEOUT),
+            "fallback_attempted": fallback_attempted,
+        }
+
+    def _call_api(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
         secret = spec.access_key()
         base = spec.api_base or {
             "magpie": os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE,
@@ -259,7 +430,14 @@ class Calls:
         prompt_user = json.dumps(context, ensure_ascii=False)
         raw_bytes = b""
         protocol = "openai_compat"
-        for _ in range(3):
+        timeout = clamp_http_timeout(
+            spec.timeout_sec, default=CALL_TIMEOUT, minimum=1.0, maximum=MAX_CALL_TIMEOUT
+        )
+        total_attempts = max(1, min(int(attempts), MAX_CALL_ATTEMPTS))
+        attempt = 0
+        rebuilds = 0
+        while attempt < total_attempts:
+            attempt += 1
             request, protocol = client.build_request(
                 secret,
                 instructions,
@@ -279,7 +457,7 @@ class Calls:
                 request.data = json.dumps(payload).encode("utf-8")
             self.count += 1
             try:
-                with self._resolve_opener(request.full_url).open(request, timeout=CALL_TIMEOUT) as response:
+                with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
                     raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
                 break
             except HTTPError as exc:
@@ -293,8 +471,8 @@ class Calls:
                 except Exception:
                     pass
                 low = detail.lower()
+                rebuilt = False
                 if exc.code == 400 and protocol == "openai_compat":
-                    rebuilt = False
                     if include_temp and "temperature" in low:
                         include_temp = False
                         rebuilt = True
@@ -302,31 +480,74 @@ class Calls:
                         if "temperature" not in low or "response_format" in low or "json_object" in low:
                             include_rf = False
                             rebuilt = True
-                    if rebuilt:
-                        continue
+                if rebuilt and rebuilds < 2:
+                    rebuilds += 1
+                    attempt -= 1
+                    continue
+                if is_retryable_http_error(exc) and attempt < total_attempts:
+                    logger.warning(
+                        "执行 AI 请求第 %s/%s 次失败 [model=%s]: HTTP %s，将重试。",
+                        attempt,
+                        total_attempts,
+                        spec.model,
+                        exc.code,
+                    )
+                    continue
                 raise OrchestratorError(
                     "ERR_EXEC_AI_PROVIDER",
                     f"模型 {spec.model} 的网关返回 HTTP {exc.code}。",
-                    {"reason": "http_error", "upstream_status": exc.code},
+                    {
+                        "reason": "http_error",
+                        "upstream_status": exc.code,
+                        "attempts": attempt,
+                        "timeout_seconds": timeout,
+                        "model": spec.model,
+                    },
                 ) from None
             except (OSError, HTTPException) as exc:
                 cause = exc.reason if isinstance(exc, URLError) else exc
-                if isinstance(cause, TimeoutError):
+                is_timeout = isinstance(cause, TimeoutError)
+                if is_retryable_http_error(exc) and attempt < total_attempts:
+                    logger.warning(
+                        "执行 AI 请求第 %s/%s 次失败 [model=%s]: %s，将重试。",
+                        attempt,
+                        total_attempts,
+                        spec.model,
+                        "timeout" if is_timeout else "connection_error",
+                    )
+                    continue
+                if is_timeout:
                     raise OrchestratorError(
                         "ERR_EXEC_AI_PROVIDER",
-                        f"模型 {spec.model} 在 {CALL_TIMEOUT} 秒内未响应。",
-                        {"reason": "timeout", "timeout_seconds": CALL_TIMEOUT},
+                        f"模型 {spec.model} 在 {timeout:g} 秒内未响应。",
+                        {
+                            "reason": "timeout",
+                            "timeout_seconds": timeout,
+                            "attempts": attempt,
+                            "model": spec.model,
+                        },
                     ) from None
                 raise OrchestratorError(
                     "ERR_EXEC_AI_PROVIDER",
                     f"无法连接模型 {spec.model} 的网关。",
-                    {"reason": "connection_error"},
+                    {
+                        "reason": "connection_error",
+                        "timeout_seconds": timeout,
+                        "attempts": attempt,
+                        "model": spec.model,
+                    },
                 ) from None
         if len(raw_bytes) > MAX_RESPONSE_BYTES:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型 {spec.model} 的响应超过读取上限。",
-                {"reason": "body_too_large", "max_bytes": MAX_RESPONSE_BYTES},
+                {
+                    "reason": "body_too_large",
+                    "max_bytes": MAX_RESPONSE_BYTES,
+                    "attempts": attempt,
+                    "timeout_seconds": timeout,
+                    "model": spec.model,
+                },
             )
         try:
             raw = json.loads(raw_bytes)
@@ -337,7 +558,12 @@ class Calls:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型 {spec.model} 的网关响应 JSON 结构无效。",
-                {"reason": "invalid_gateway_json"},
+                {
+                    "reason": "invalid_gateway_json",
+                    "attempts": attempt,
+                    "timeout_seconds": timeout,
+                    "model": spec.model,
+                },
             ) from None
         self.cost += cost
         choices = raw.get("choices")
@@ -351,7 +577,12 @@ class Calls:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型 {spec.model} 的输出达到长度上限，结果不完整。",
-                {"reason": "output_truncated"},
+                {
+                    "reason": "output_truncated",
+                    "attempts": attempt,
+                    "timeout_seconds": timeout,
+                    "model": spec.model,
+                },
             )
         try:
             result = json.loads(client.extract_content(raw, protocol))
@@ -362,29 +593,61 @@ class Calls:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型 {spec.model} 没有返回可解析的 JSON 对象。",
-                {"reason": "invalid_model_json"},
+                {
+                    "reason": "invalid_model_json",
+                    "attempts": attempt,
+                    "timeout_seconds": timeout,
+                    "model": spec.model,
+                },
             ) from None
 
-    def _call_cli(self, spec: Model, instructions: str, context: dict) -> dict:
+    def _call_cli(self, spec: Model, instructions: str, context: dict, *, attempts: int = 1) -> dict:
         worker = CliLlmClient(
             runtime=spec.provider,
             model=spec.model,
             api_key_env=RUNTIME_DEFAULT_ENV_KEYS[spec.provider][0],
             api_key=spec.access_key(),
         )
-        with TemporaryDirectory(prefix="se-exec-cli-") as folder:
-            result = worker.invoke(
-                "execution",
-                f"{instructions}\n仅返回结果数据，不执行命令或访问文件。",
-                context,
-                timeout_sec=CALL_TIMEOUT,
-                cwd=folder,
+        timeout = clamp_http_timeout(
+            spec.timeout_sec, default=CALL_TIMEOUT, minimum=1.0, maximum=MAX_CALL_TIMEOUT
+        )
+        total_attempts = max(1, min(int(attempts), MAX_CALL_ATTEMPTS))
+        last_message = ""
+        for attempt in range(1, total_attempts + 1):
+            with TemporaryDirectory(prefix="se-exec-cli-") as folder:
+                result = worker.invoke(
+                    "execution",
+                    f"{instructions}\n仅返回结果数据，不执行命令或访问文件。",
+                    context,
+                    timeout_sec=int(timeout),
+                    cwd=folder,
+                )
+            self.count += result.calls_used
+            self.cost += 0.1 * result.calls_used
+            if result.ok and isinstance(result.payload, dict):
+                return result.payload
+            last_message = result.error_message or f"{spec.provider} 调用失败或未返回 JSON 对象。"
+            if attempt < total_attempts:
+                logger.warning(
+                    "CLI 模型请求第 %s/%s 次失败 [%s]: %s，将重试。",
+                    attempt,
+                    total_attempts,
+                    spec.provider,
+                    last_message[:200],
+                )
+                continue
+            reason = "timeout" if "超时" in last_message else "cli_error"
+            raise OrchestratorError(
+                "ERR_EXEC_AI_PROVIDER",
+                f"{spec.provider} 调用失败或未返回 JSON 对象：{self.guard.redact_text(last_message)[:200]}",
+                {
+                    "reason": reason,
+                    "attempts": attempt,
+                    "timeout_seconds": timeout,
+                    "model": spec.model,
+                },
             )
-        self.count += result.calls_used
-        self.cost += 0.1 * result.calls_used
-        if not result.ok or not isinstance(result.payload, dict):
-            raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"{spec.provider} 调用失败或未返回 JSON 对象。")
-        return result.payload
+        raise OrchestratorError("ERR_EXEC_AI_PROVIDER", f"{spec.provider} 调用失败或未返回 JSON 对象。")
 
     def note(self, value):
         if not isinstance(value, str) or not value.strip():

@@ -1,12 +1,18 @@
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 import yaml
 from pydantic import ValidationError
 
+from .contract_validator import (
+    compute_canonical_sha256,
+    normalize_manifest_path,
+    resolve_inside,
+    validate_handoff_for_execution,
+    validate_manifest_integrity,
+)
 from .hashing import (
     TEXT_SUFFIXES,
     canonical_content_bytes,
@@ -29,12 +35,6 @@ from .schemas import (
     OrchestratorError,
     SystemRequirements,
 )
-
-
-def compute_canonical_sha256(entries: List[ManifestFileEntry]) -> str:
-    """按 §4.2 规则对规范化排序的受管文件哈希再次计算包级摘要。"""
-    lines = sorted(f"{e.path.replace(chr(92), '/')}:{e.sha256}" for e in entries)
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 def _load_yaml_file(path: Path) -> Any:
@@ -88,9 +88,20 @@ def load_handoff_bundle(handoff_dir: Path, auxiliary_mode: str = "compat") -> Ha
             "缺少交接包总入口 manifest.json",
             {"path": manifest_path.as_posix()},
         )
-    manifest = _parse_model(Manifest, _load_json_file(manifest_path), "manifest.json")
+    manifest_resolved = manifest_path.resolve()
+    if not manifest_resolved.is_relative_to(root):
+        raise OrchestratorError(
+            "ERR_PATH_TRAVERSAL",
+            "manifest.json 解析后越出交接包根目录。",
+            {"path": manifest_path.as_posix(), "resolved": manifest_resolved.as_posix()},
+        )
+    manifest = _parse_model(Manifest, _load_json_file(manifest_resolved), "manifest.json")
 
-    listed_paths = {entry.path.replace("\\", "/") for entry in manifest.files}
+    # 强制完整性校验：manifest.files 必须覆盖全部必需受管文件、哈希/canonical 一致，
+    # 且磁盘上不存在未列入清单的可疑文件（SUP-05；L2/L3 共用同一加载器）。
+    validate_manifest_integrity(root, manifest, auxiliary_mode=auxiliary_mode)
+
+    listed_paths = {normalize_manifest_path(entry.path) for entry in manifest.files}
     req_paths = {
         "master_gdd": "MASTER_GDD.md",
         "gdd_index": "gdd_index.yaml",
@@ -101,25 +112,25 @@ def load_handoff_bundle(handoff_dir: Path, auxiliary_mode: str = "compat") -> Ha
         "canon": "memory/canon_registry.yaml",
     }
     for rel in req_paths.values():
-        if not (root / rel).exists():
+        if rel not in listed_paths or not resolve_inside(root, rel).exists():
             raise OrchestratorError(
-                "ERR_SCHEMA_INVALID",
-                f"交接包缺少必需文件: {rel}",
-                {"path": rel},
+                "ERR_REQUIRED_FILE_UNLISTED",
+                f"交接包缺少必需文件或未列入 manifest.files: {rel}",
+                {"path": rel, "role": next((r for r, p in req_paths.items() if p == rel), "required")},
             )
 
-    master_gdd_md = (root / req_paths["master_gdd"]).read_text(encoding="utf-8")
-    gdd_index = _parse_model(GddIndex, _load_yaml_file(root / req_paths["gdd_index"]), req_paths["gdd_index"])
-    sys_req = _parse_model(SystemRequirements, _load_yaml_file(root / req_paths["system"]), req_paths["system"])
-    nar_req = _parse_model(NarrativeRequirements, _load_yaml_file(root / req_paths["narrative"]), req_paths["narrative"])
-    art_req = _parse_model(ArtRequirements, _load_yaml_file(root / req_paths["art"]), req_paths["art"])
-    aud_req = _parse_model(AudioRequirements, _load_yaml_file(root / req_paths["audio"]), req_paths["audio"])
-    canon = _parse_model(CanonRegistry, _load_yaml_file(root / req_paths["canon"]), req_paths["canon"])
+    master_gdd_md = resolve_inside(root, req_paths["master_gdd"]).read_text(encoding="utf-8")
+    gdd_index = _parse_model(GddIndex, _load_yaml_file(resolve_inside(root, req_paths["gdd_index"])), req_paths["gdd_index"])
+    sys_req = _parse_model(SystemRequirements, _load_yaml_file(resolve_inside(root, req_paths["system"])), req_paths["system"])
+    nar_req = _parse_model(NarrativeRequirements, _load_yaml_file(resolve_inside(root, req_paths["narrative"])), req_paths["narrative"])
+    art_req = _parse_model(ArtRequirements, _load_yaml_file(resolve_inside(root, req_paths["art"])), req_paths["art"])
+    aud_req = _parse_model(AudioRequirements, _load_yaml_file(resolve_inside(root, req_paths["audio"])), req_paths["audio"])
+    canon = _parse_model(CanonRegistry, _load_yaml_file(resolve_inside(root, req_paths["canon"])), req_paths["canon"])
 
     diff_summary: Optional[DiffSummary] = None
     if manifest.diff_summary_ref:
-        diff_rel = manifest.diff_summary_ref.replace("\\", "/")
-        diff_file = root / diff_rel
+        diff_rel = normalize_manifest_path(manifest.diff_summary_ref)
+        diff_file = resolve_inside(root, diff_rel)
         if not diff_file.exists():
             raise OrchestratorError(
                 "ERR_SCHEMA_INVALID",
@@ -129,8 +140,11 @@ def load_handoff_bundle(handoff_dir: Path, auxiliary_mode: str = "compat") -> Ha
         diff_summary = _parse_model(DiffSummary, _load_yaml_file(diff_file), diff_rel)
 
     # 扫描辅助文件：ADR 与参考图（兼容 A-10）
+    # 安全约束：未列入 manifest.files 的 ADR/参考图仅记录审计信息并告警，
+    # 绝不加载进入业务模型（adr_records / reference_images / raw_searchable_texts）。
     auxiliary_records: List[AuxiliaryFileRecord] = []
     adr_records: List[AdrRecord] = []
+    listed_adr_texts: List[str] = []
     adr_dir = root / "memory" / "adr"
     if adr_dir.exists():
         for adr_file in sorted(adr_dir.glob("*.yaml")):
@@ -140,8 +154,9 @@ def load_handoff_bundle(handoff_dir: Path, auxiliary_mode: str = "compat") -> Ha
             auxiliary_records.append(
                 AuxiliaryFileRecord(path=rel, sha256=file_hash, listed_in_manifest=in_manifest, kind="adr")
             )
-            if in_manifest or auxiliary_mode == "compat":
+            if in_manifest:
                 adr_records.append(_parse_model(AdrRecord, _load_yaml_file(adr_file), rel))
+                listed_adr_texts.append(adr_file.read_text(encoding="utf-8").replace("\r\n", "\n"))
 
     reference_images: List[str] = []
     ref_dir = root / "references"
@@ -154,7 +169,7 @@ def load_handoff_bundle(handoff_dir: Path, auxiliary_mode: str = "compat") -> Ha
                 auxiliary_records.append(
                     AuxiliaryFileRecord(path=rel, sha256=file_hash, listed_in_manifest=in_manifest, kind="reference")
                 )
-                if in_manifest or auxiliary_mode == "compat":
+                if in_manifest:
                     reference_images.append(rel)
 
     # 物理隔离 memory/ideas_backlog.md：只记审计哈希，不读取正文进入业务模型
@@ -179,9 +194,7 @@ def load_handoff_bundle(handoff_dir: Path, auxiliary_mode: str = "compat") -> Ha
         req_paths["canon"],
     ]:
         searchable.append((root / fpath).read_text(encoding="utf-8").replace("\r\n", "\n"))
-    if adr_dir.exists():
-        for adr_file in sorted(adr_dir.glob("*.yaml")):
-            searchable.append(adr_file.read_text(encoding="utf-8").replace("\r\n", "\n"))
+    searchable.extend(listed_adr_texts)
 
     return HandoffBundle(
         source_dir=root.as_posix(),

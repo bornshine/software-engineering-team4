@@ -49,9 +49,28 @@ def _make_config(root: Path, *, extra: dict | None = None) -> dict:
 
 
 def _build_tech_delivery(auth_id: str, blob_store: ArtifactBlobStore | None = None) -> tuple[dict, dict]:
+    html_index = "<!doctype html><html><body><script type=\"module\" src=\"./src/main.js\"></script></body></html>\n"
+    main_js = (
+        "// html5-web playable entry for formal E8 fixture\n"
+        "export const ready = true;\n"
+        + ("// filler line for substantive entry size check\n" * 20)
+    )
     files_raw = {
-        "game/package.json": json.dumps({"name": "xiyou-nverguo", "version": "1.0.0", "scripts": {"build": "echo ok"}}, indent=2) + "\n",
-        "game/src/main.ts": "export const GAME_BOOT = true;\n",
+        "game/package.json": json.dumps(
+            {
+                "name": "xiyou-nverguo",
+                "version": "1.0.0",
+                "type": "module",
+                "scripts": {
+                    "build": "node -e \"console.log('build ok')\"",
+                    "test": "node -e \"console.log('test ok')\"",
+                },
+            },
+            indent=2,
+        )
+        + "\n",
+        "game/index.html": html_index,
+        "game/src/main.js": main_js,
     }
     entries = []
     file_hashes = {}
@@ -106,7 +125,12 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
         return eng, ch
 
     def test_1_handoff_contract_baseline_and_27_check_config(self) -> None:
-        eng, ch = self._new_engine()
+        eng, ch = self._new_engine(
+            extra={
+                "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
+                "execution_integration": {"checks": {"require_real_e8": True}},
+            }
+        )
         eng.load_project(FIXTURE_V1)
         eng.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
 
@@ -118,6 +142,11 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
         eng.sync_execution(PROJECT)
         rec = eng.receive_e8_package(PROJECT, BOOT)
         self.assertEqual(rec["verdict"], "TECH_ACCEPTED", rec)
+        # 非显式 allow_mock_verification_for_tests 时，mock 测试引擎仍必须走真实构建冒烟与真实 L1 检查。
+        # 但进程本身是 mock：回执必须如实标 verification_mode="mock"（不得因 require_real_e8 改标 real）。
+        self.assertEqual(rec.get("verification_mode"), "mock", rec)
+        self.assertEqual((rec.get("build_smoke") or {}).get("result"), "PASS", rec)
+        self.assertEqual((rec.get("build_smoke") or {}).get("run_mode"), "REAL", rec)
         eng.activate_milestone(PROJECT, BOOT)
 
         baseline = eng.get_project_baseline(PROJECT)
@@ -148,7 +177,12 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
         self.assertTrue(contract["write_scope_ceilings"]["SYS-001"])
 
     def test_2_formal_e8_real_build_smoke_and_base_drift_guard(self) -> None:
-        eng, ch = self._new_engine(extra={"execution_integration": {"checks": {"require_real_e8": True}}})
+        eng, ch = self._new_engine(
+            extra={
+                "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
+                "execution_integration": {"checks": {"require_real_e8": True}},
+            }
+        )
         eng.load_project(FIXTURE_V1)
         py = f'"{sys.executable}"'
         eng.apply_gate_decision(
@@ -195,6 +229,7 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
         base = eng.get_project_baseline(PROJECT)["git_head"]
         acc = eng.receive_e8_package(PROJECT, BOOT)
         self.assertEqual(acc["verdict"], "TECH_ACCEPTED", acc)
+        self.assertEqual(acc.get("verification_mode"), "mock", acc)
         self.assertEqual(acc["build_smoke"]["result"], "PASS")
         self.assertEqual(acc["build_smoke"]["run_mode"], "REAL")
         self.assertEqual(eng.get_project_baseline(PROJECT)["git_head"], base)
@@ -261,7 +296,7 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
                 ArtifactFile(path="game/assets/art/art-001/bad.svg", sha256=compute_file_sha256(svg_path)),
             ],
         )
-        rep = run_level1_checks(sess, bundle, art_task, manifest, workdir, [f.path for f in manifest.files], is_mock_mode=True)
+        rep = run_level1_checks(sess, bundle, art_task, manifest, workdir, [f.path for f in manifest.files], is_mock_mode=False)
         self.assertFalse(rep.passed)
         by_id = {r.check_id: r for r in rep.check_records}
         self.assertEqual(by_id["ART.SIZE"].result, "FAIL")

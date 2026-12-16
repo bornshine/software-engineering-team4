@@ -38,42 +38,44 @@ def propose_tech_profile(
     *,
     engine_plugin_id: Optional[str] = None,
     engine_config: Optional[Dict[str, object]] = None,
+    selection_source: Optional[str] = None,
 ) -> TechProfile:
-    """§5.1 B-1：通过游戏引擎插件注册表生成技术档案提案（待 G1 确认）。"""
-    try:
-        from engine_plugins.registry import get_engine_plugin_registry
+    """§5.1 B-1：通过游戏引擎插件注册表生成技术档案提案（待 G1 确认）。
 
-        plugin = get_engine_plugin_registry().resolve(engine_plugin_id)
-        return plugin.build_tech_profile(bundle, engine_config=engine_config)  # type: ignore[arg-type]
-    except Exception:
-        nfr = bundle.system_requirements.global_constraints.get("non_functional_targets", {})
-        note_render = "canvas2d" if bundle.manifest.scope_tier != "indie_light_25d" else "pixi_25d"
-        return TechProfile(
-            engine_plugin_id=engine_plugin_id or "web-canvas-ts",
-            engine_config=dict(engine_config or {}),
-            platform="web",
-            language="typescript",
-            render=note_render,
-            data_format="yaml",
-            directories={
-                "systems": "game/src/systems/",
-                "narrative": "game/data/narrative/",
-                "art": "game/assets/art/",
-                "audio": "game/assets/audio/",
-                "modules": "game/src/modules/",
-                "generated": "game/src/generated/",
-            },
-            runtime_harness={
-                "build": "npm run build",
-                "unit_test": "npm test",
-                "scenario_replay": "npm run replay -- {scenario_file}",
-                "perf_probe": f"npm run perf -- --fps {nfr.get('target_frame_rate_hz', 60)} --seconds 30",
-                "save_load_roundtrip": "npm run saveload-check",
-                "render_preview": (
-                    f"npm run preview -- {{asset_file}} --size {nfr.get('min_supported_resolution', '1280x720')}"
-                ),
-            },
-        )
+    显式指定的插件不存在时直接报错，不再静默回退到内置 web-canvas-ts 空壳；
+    选型来源写入 TechProfile，保证设置与交付可追溯。
+    """
+    from engine_plugins.contracts import PluginValidationError
+    from engine_plugins.registry import get_engine_plugin_registry
+    from .schemas import OrchestratorError
+
+    registry = get_engine_plugin_registry()
+    requested = (engine_plugin_id or "").strip().lower() or None
+    try:
+        plugin = registry.resolve(requested)
+    except PluginValidationError as exc:
+        raise OrchestratorError(
+            "ERR_ENGINE_PLUGIN_UNAVAILABLE",
+            f"无法解析游戏引擎插件 '{requested}': {exc.message}",
+            {"requested": requested, "available": exc.details.get("available", [])},
+        ) from exc
+    profile = plugin.build_tech_profile(bundle, engine_config=engine_config)  # type: ignore[arg-type]
+    resolved_id = (profile.engine_plugin_id or requested or "").strip().lower()
+    snapshot = registry.get_snapshot(probe_env=False)
+    selection_mode = snapshot.get("selection_mode", "auto")
+    if requested:
+        source = selection_source or "explicit_request"
+        reason = f"调用方显式请求引擎插件 {requested}"
+    elif selection_mode == "explicit":
+        source = selection_source or "registry_explicit_default"
+        reason = f"使用注册中心当前显式选用/启用的引擎插件 {resolved_id}"
+    else:
+        source = selection_source or "auto_builtin_fallback"
+        reason = f"未显式选择引擎插件，自动使用注册中心默认插件 {resolved_id}"
+    profile.engine_plugin_id = resolved_id
+    profile.engine_selection_source = source
+    profile.engine_selection_reason = reason
+    return profile
 
 
 def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int) -> str:
@@ -254,6 +256,18 @@ def get_task_writable_paths(
     engine_plugin_id: Optional[str] = None,
 ) -> List[str]:
     """§5.6 独占目录表（优先允许引擎插件自定义写域，未覆盖则沿用标准 game/ 目录规范）。"""
+    import re as _re
+
+    def _safe_id(value: Optional[str], label: str) -> Optional[str]:
+        if value is None:
+            return None
+        clean = str(value)
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", clean) or ".." in clean:
+            raise OrchestratorError("ERR_PATH_TRAVERSAL", f"非法 {label}: {value!r}")
+        return clean
+
+    req_id = _safe_id(req_id, "req_id")
+    gdd_ref = _safe_id(gdd_ref, "gdd_ref")
     if engine_plugin_id:
         try:
             from engine_plugins.registry import get_engine_plugin_registry
@@ -283,4 +297,9 @@ def get_task_writable_paths(
 
 
 def get_scenario_dir(req_id: str) -> str:
-    return f"game/tests/scenarios/{req_id.lower()}/"
+    import re as _re
+
+    clean = str(req_id or "")
+    if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", clean) or ".." in clean:
+        raise OrchestratorError("ERR_PATH_TRAVERSAL", f"非法 req_id: {req_id!r}")
+    return f"game/tests/scenarios/{clean.lower()}/"

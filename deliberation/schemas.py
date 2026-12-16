@@ -434,6 +434,10 @@ class Step2State(BaseModel):
     pile_b_conflicts: List[ConflictItem] = Field(default_factory=list)
     diff_reviews: List[SkeletonDiffReview] = Field(default_factory=list)
     frozen_skeleton: Optional[GameTreeSkeleton] = None
+    # 圆桌评审容错：记录本轮未能返回的评审员与错误原因（可单独重试），以及最近一次流程错误
+    failed_reviewers: List[str] = Field(default_factory=list)
+    review_errors: Dict[str, str] = Field(default_factory=dict)
+    last_error: str = ""
 
 
 # ---------------------------------------------------------------------------

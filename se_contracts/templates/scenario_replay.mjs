@@ -52,9 +52,8 @@ export function applyTransitions(scenario, transitions) {
     for (const act of step.actions || []) {
       const actInput = act.input;
       const actEvent = act.inject_event;
-      if (actEvent) {
-        emitted.push(actEvent);
-      }
+      // 证据语义：inject_event 只是输入刺激（用于匹配规则的 on_event），绝不进入 emitted；
+      // emitted 只包含实现规则 emit_events/emit_event 真正产生的事件。
       for (const rule of transitions) {
         if (!rule || typeof rule !== "object") continue;
         if (rule.on_input && rule.on_input !== actInput) continue;
@@ -96,6 +95,48 @@ export function applyTransitions(scenario, transitions) {
     }
   }
   return { state, emitted };
+}
+
+function collectInjectedEvents(scenario) {
+  const injected = new Set();
+  for (const step of (scenario && scenario.steps) || []) {
+    for (const act of step.actions || []) {
+      if (act && act.inject_event) injected.add(String(act.inject_event));
+    }
+  }
+  return injected;
+}
+
+function hasInputAction(scenario) {
+  for (const step of (scenario && scenario.steps) || []) {
+    for (const act of step.actions || []) {
+      if (act && act.input) return true;
+    }
+  }
+  return false;
+}
+
+export function scenarioTautologyReason(scenario) {
+  const initial = (scenario && scenario.initial_state) || {};
+  const expect = (scenario && scenario.expect) || {};
+  const injected = collectInjectedEvents(scenario);
+  const expectedEvents = Array.isArray(expect.events_include) ? expect.events_include.map(String) : [];
+  const stateChanges = Object.keys(expect.final_state || {}).filter(
+    (k) => initial[k] !== expect.final_state[k]
+  );
+  const legacyAssertion =
+    (expect.states && typeof expect.states === "object" && Object.keys(expect.states).length > 0) ||
+    (Array.isArray(expect.emitted_events) && expect.emitted_events.length > 0);
+  if (expectedEvents.length > 0 && expectedEvents.every((ev) => injected.has(ev))) {
+    return `期望事件 ${JSON.stringify(expectedEvents)} 全部由 inject_event 注入提供（回显），不能证明实现产生了该事件（恒真场景，禁止作为通过依据）`;
+  }
+  if (expectedEvents.length === 0 && stateChanges.length === 0 && !legacyAssertion) {
+    return "场景未断言任何状态变化或事件（空跑/同义反复场景，禁止作为通过依据）";
+  }
+  if (stateChanges.length > 0 && injected.size > 0 && !hasInputAction(scenario)) {
+    return `期望状态变化 ${JSON.stringify(stateChanges)} 完全由 inject_event 注入造成，缺少 input 动作驱动实现逻辑（恒真场景，禁止作为通过依据）`;
+  }
+  return "";
 }
 
 export function evaluateScenario(scenario, implOverride = null) {
@@ -144,10 +185,42 @@ export function evaluateScenario(scenario, implOverride = null) {
     }
   }
 
+  const expect = (scenario && scenario.expect) || {};
   const transitions = Array.isArray(impl.transitions) ? impl.transitions : [];
+  if (transitions.length === 0) {
+    const hasPositiveExpectation =
+      Object.keys(expect.final_state || {}).length > 0 ||
+      (Array.isArray(expect.events_include) && expect.events_include.length > 0) ||
+      Object.keys(expect.states || {}).length > 0;
+    if (hasPositiveExpectation) {
+      return {
+        passed: false,
+        scenario_id: scenarioId,
+        req_id: reqId,
+        covers,
+        final_state: { ...((scenario && scenario.initial_state) || {}) },
+        emitted_events: [],
+        errors: [
+          `系统实现 ${reqId} 缺少可执行 transitions，无法证明场景断言（禁止空实现回放假绿）`,
+        ],
+      };
+    }
+  }
+  const tautologyReason = scenarioTautologyReason(scenario || {});
+  if (tautologyReason) {
+    return {
+      passed: false,
+      scenario_id: scenarioId,
+      req_id: reqId,
+      covers,
+      final_state: { ...((scenario && scenario.initial_state) || {}) },
+      emitted_events: [],
+      injected_events: [...collectInjectedEvents(scenario)],
+      errors: [tautologyReason],
+    };
+  }
   const { state, emitted } = applyTransitions(scenario || {}, transitions);
 
-  const expect = (scenario && scenario.expect) || {};
   for (const [k, expectedVal] of Object.entries(expect.final_state || {})) {
     if (state[k] !== expectedVal) {
       errors.push(`期望 ${k}=${JSON.stringify(expectedVal)}，实际=${JSON.stringify(state[k])}`);
@@ -187,6 +260,7 @@ export function evaluateScenario(scenario, implOverride = null) {
     covers,
     final_state: state,
     emitted_events: emitted,
+    injected_events: [...collectInjectedEvents(scenario)],
     errors,
   };
 }

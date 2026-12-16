@@ -5,10 +5,12 @@ from __future__ import annotations
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -26,6 +28,7 @@ from se_contracts.contracts_builder import (
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.schemas import (
+    SAFE_IDENTIFIER_RE,
     AssetSchemasContract,
     BudgetState,
     HandoffBundle,
@@ -43,6 +46,9 @@ from se_contracts.write_scope import get_scenario_dir
 from .config import load_templates
 from .remote import ExecutionSpool, HttpProtocolRemote
 from .service import ExecutionService
+
+logger = logging.getLogger("execution_plane.server")
+_DISCONNECT_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_MAP = {
@@ -69,7 +75,14 @@ def is_local_operator(handler: BaseHTTPRequestHandler) -> bool:
     return True
 
 
-def _build_local_session_from_bundle(bundle: HandoffBundle, handoff_dir: Path, config: Dict[str, Any]) -> SessionState:
+def _build_local_session_from_bundle(
+    bundle: HandoffBundle,
+    handoff_dir: Path,
+    config: Dict[str, Any],
+    *,
+    engine_plugin_id: Optional[str] = None,
+    selection_source: Optional[str] = None,
+) -> SessionState:
     """Build a standalone L3 mirror SessionState directly from an immutable L1 handoff bundle."""
     tasks: Dict[str, TaskRecord] = {}
     tasks["TECH-001"] = TaskRecord(
@@ -80,12 +93,12 @@ def _build_local_session_from_bundle(bundle: HandoffBundle, handoff_dir: Path, c
         role="ROLE_TECH_LEAD",
         priority="P0",
         depends_on=[],
-        writable_paths=get_task_writable_paths(TaskKind.TECH),
+        writable_paths=get_task_writable_paths(TaskKind.TECH, engine_plugin_id=engine_plugin_id),
     )
     mod_children: Dict[str, List[str]] = {m.gdd_id: [] for m in bundle.gdd_index.modules}
 
     def _add(req_id: str, title: str, kind: TaskKind, role: str, gdd_ref: str, priority: str, reuse: Optional[str] = None) -> None:
-        scopes = get_task_writable_paths(kind, req_id=req_id)
+        scopes = get_task_writable_paths(kind, req_id=req_id, engine_plugin_id=engine_plugin_id)
         tasks[req_id] = TaskRecord(
             task_id=req_id,
             title=title,
@@ -138,7 +151,11 @@ def _build_local_session_from_bundle(bundle: HandoffBundle, handoff_dir: Path, c
         writable_paths=[],
     )
 
-    tech_profile = propose_tech_profile(bundle)
+    tech_profile = propose_tech_profile(
+        bundle,
+        engine_plugin_id=engine_plugin_id,
+        selection_source=selection_source or ("l3_handoff_explicit" if engine_plugin_id else "l3_registry_default"),
+    )
     se_contract, _ = build_state_events_contract(bundle)
     asset_contract = build_asset_schemas_contract()
     budget_cfg = config.get("budget", {})
@@ -240,12 +257,58 @@ class StandaloneExecutionRuntime:
                     updated.append(pid)
                 except Exception:
                     pass
-            return {"updated_projects": updated, "mode": self._default_roster.get("mode", "mock")}
+            raw_mode = str(
+                self._default_roster.get("pool_mode") or self._default_roster.get("mode") or "live"
+            ).strip().lower()
+            return {"updated_projects": updated, "mode": "mock" if raw_mode == "mock" else "live"}
 
-    def load_handoff(self, handoff_dir: Path) -> SessionState:
-        bundle = load_handoff_bundle(handoff_dir.resolve())
+    def effective_mode(self) -> str:
+        """Effective L3 mode for status output: 'mock' | 'live' | 'mixed'."""
+        if self.service.force_mock:
+            return "mock"
         with self._lock:
-            session = _build_local_session_from_bundle(bundle, handoff_dir, self.config)
+            pids = sorted(self._sessions.keys())
+            default_roster = dict(self._default_roster) if isinstance(self._default_roster, dict) else None
+        modes: set[str] = set()
+        for pid in pids:
+            try:
+                mode = str(self.ai_settings(pid).get("effective_mode") or "").strip().lower()
+                if mode in ("live", "mock"):
+                    modes.add(mode)
+            except Exception:
+                continue
+        if not modes:
+            raw = str(
+                (default_roster or {}).get("pool_mode")
+                or (default_roster or {}).get("mode")
+                or "live"
+            ).strip().lower()
+            modes.add("mock" if raw == "mock" else "live")
+        if modes == {"mock"}:
+            return "mock"
+        if modes == {"live"}:
+            return "live"
+        return "mixed"
+
+    def load_handoff(
+        self,
+        handoff_dir: Path,
+        *,
+        engine_plugin_id: Optional[str] = None,
+        selection_source: Optional[str] = None,
+    ) -> SessionState:
+        from se_contracts.contract_validator import validate_handoff_for_execution
+
+        auxiliary_mode = str((self.config or {}).get("ingest", {}).get("auxiliary_files", "compat"))
+        bundle = validate_handoff_for_execution(handoff_dir.resolve(), auxiliary_mode=auxiliary_mode)
+        with self._lock:
+            session = _build_local_session_from_bundle(
+                bundle,
+                handoff_dir,
+                self.config,
+                engine_plugin_id=engine_plugin_id,
+                selection_source=selection_source,
+            )
             self._bundles[session.project_id] = bundle
             self._sessions[session.project_id] = session
             if self._default_roster is not None and not self.service.force_mock:
@@ -318,6 +381,28 @@ class StandaloneExecutionRuntime:
         """自动驱动执行层已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver。"""
         from uuid import uuid4
 
+        errors: List[Dict[str, Any]] = []
+        failed_tasks: set[str] = set()
+
+        def _capture_error(action_name: str, exc: BaseException, task_id: Optional[str] = None) -> None:
+            error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
+            message = exc.message if isinstance(exc, OrchestratorError) else str(exc)
+            entry: Dict[str, Any] = {"action": action_name, "error_code": error_code, "message": message}
+            if task_id:
+                entry["task_id"] = task_id
+            if isinstance(exc, OrchestratorError) and exc.details:
+                entry["details"] = exc.details
+            errors.append(entry)
+            logger.warning(
+                "L3 autorun step failed [project=%s group=%s action=%s task=%s error=%s]: %s",
+                project_id,
+                group_id,
+                action_name,
+                task_id,
+                error_code,
+                message[:300],
+            )
+
         snap = self.get_snapshot(project_id)
         spec_version = snap["spec_version"]
         target_gid = group_id
@@ -331,20 +416,30 @@ class StandaloneExecutionRuntime:
             # 若暂无已授权组但有可本地派发的组，尝试先 dispatch
             ready_entry = next((g for g in (snap.get("plan", {}).get("groups") or []) if g.get("can_dispatch")), None)
             if ready_entry:
-                snap = self.apply_command(
-                    project_id,
-                    "dispatch",
-                    {
-                        "spec_version": spec_version,
+                try:
+                    snap = self.apply_command(
+                        project_id,
+                        "dispatch",
+                        {
+                            "spec_version": spec_version,
+                            "group_id": ready_entry["group_id"],
+                            "plan_revision": snap["plan"]["revision_seq"],
+                            "command_id": str(uuid4()),
+                        },
+                        allow_live=allow_live,
+                    )
+                except Exception as exc:
+                    _capture_error("dispatch", exc)
+                    return {
+                        "snapshot": snap,
+                        "steps": [],
                         "group_id": ready_entry["group_id"],
-                        "plan_revision": snap["plan"]["revision_seq"],
-                        "command_id": str(uuid4()),
-                    },
-                    allow_live=allow_live,
-                )
+                        "delivered": False,
+                        "errors": errors,
+                    }
                 target_gid = ready_entry["group_id"]
         if not target_gid or target_gid not in (snap.get("groups") or {}):
-            return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False}
+            return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False, "errors": errors}
 
         steps: List[Dict[str, Any]] = []
         for _round in range(60):
@@ -355,60 +450,77 @@ class StandaloneExecutionRuntime:
             progressed = False
 
             for tid, item in grp["items"].items():
+                if tid in failed_tasks:
+                    continue
                 if item.get("can_claim"):
-                    snap = self.apply_command(
-                        project_id,
-                        "claim",
-                        {
-                            "spec_version": spec_version,
-                            "group_id": target_gid,
-                            "authorization_id": auth_id,
-                            "task_id": tid,
-                            "expected_revision": item["state_revision"],
-                            "command_id": str(uuid4()),
-                        },
-                        allow_live=allow_live,
-                    )
-                    steps.append({"action": "claim", "task_id": tid})
+                    try:
+                        snap = self.apply_command(
+                            project_id,
+                            "claim",
+                            {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id,
+                                "task_id": tid,
+                                "expected_revision": item["state_revision"],
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                        steps.append({"action": "claim", "task_id": tid})
+                    except Exception as exc:
+                        _capture_error("claim", exc, tid)
+                        failed_tasks.add(tid)
+                        snap = self.get_snapshot(project_id)
                     progressed = True
                     break
                 if item.get("state") == "EXECUTING" and item.get("claim"):
-                    snap = self.apply_command(
-                        project_id,
-                        "submit",
-                        {
-                            "spec_version": spec_version,
-                            "group_id": target_gid,
-                            "authorization_id": auth_id,
-                            "task_id": tid,
-                            "expected_revision": item["state_revision"],
-                            "generation": item["claim"]["generation"],
-                            "claim_token": item["claim"]["token"],
-                            "command_id": str(uuid4()),
-                        },
-                        allow_live=allow_live,
-                    )
-                    steps.append({"action": "submit", "task_id": tid})
+                    try:
+                        snap = self.apply_command(
+                            project_id,
+                            "submit",
+                            {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id,
+                                "task_id": tid,
+                                "expected_revision": item["state_revision"],
+                                "generation": item["claim"]["generation"],
+                                "claim_token": item["claim"]["token"],
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                        steps.append({"action": "submit", "task_id": tid})
+                    except Exception as exc:
+                        _capture_error("submit", exc, tid)
+                        failed_tasks.add(tid)
+                        snap = self.get_snapshot(project_id)
                     progressed = True
                     break
                 if approve_pending and item.get("state") == "PENDING_GOD" and item.get("artifact"):
-                    snap = self.apply_command(
-                        project_id,
-                        "approve",
-                        {
-                            "spec_version": spec_version,
-                            "group_id": target_gid,
-                            "authorization_id": auth_id,
-                            "task_id": tid,
-                            "expected_revision": item["state_revision"],
-                            "artifact_version": item["artifact"]["version"],
-                            "sha256": item["artifact"]["sha256"],
-                            "reason": "一键自动推进审核通过",
-                            "command_id": str(uuid4()),
-                        },
-                        allow_live=allow_live,
-                    )
-                    steps.append({"action": "approve", "task_id": tid})
+                    try:
+                        snap = self.apply_command(
+                            project_id,
+                            "approve",
+                            {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id,
+                                "task_id": tid,
+                                "expected_revision": item["state_revision"],
+                                "artifact_version": item["artifact"]["version"],
+                                "sha256": item["artifact"]["sha256"],
+                                "reason": "一键自动推进审核通过",
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                        steps.append({"action": "approve", "task_id": tid})
+                    except Exception as exc:
+                        _capture_error("approve", exc, tid)
+                        failed_tasks.add(tid)
+                        snap = self.get_snapshot(project_id)
                     progressed = True
                     break
 
@@ -416,43 +528,56 @@ class StandaloneExecutionRuntime:
                 continue
 
             if not grp.get("candidate") and not grp.get("blockers"):
-                snap = self.apply_command(
-                    project_id,
-                    "candidate",
-                    {
-                        "spec_version": spec_version,
-                        "group_id": target_gid,
-                        "authorization_id": auth_id,
-                        "expected_revision": grp["state_revision"],
-                        "command_id": str(uuid4()),
-                    },
-                    allow_live=allow_live,
-                )
-                steps.append({"action": "candidate", "group_id": target_gid})
+                try:
+                    snap = self.apply_command(
+                        project_id,
+                        "candidate",
+                        {
+                            "spec_version": spec_version,
+                            "group_id": target_gid,
+                            "authorization_id": auth_id,
+                            "expected_revision": grp["state_revision"],
+                            "command_id": str(uuid4()),
+                        },
+                        allow_live=allow_live,
+                    )
+                    steps.append({"action": "candidate", "group_id": target_gid})
+                except Exception as exc:
+                    _capture_error("candidate", exc)
+                    break
                 continue
 
             if grp.get("candidate") and not grp.get("delivery"):
-                snap = self.apply_command(
-                    project_id,
-                    "deliver",
-                    {
-                        "spec_version": spec_version,
-                        "group_id": target_gid,
-                        "authorization_id": auth_id,
-                        "expected_revision": grp["state_revision"],
-                        "candidate_id": grp["candidate"]["candidate_id"],
-                        "package_sha256": grp["candidate"]["package_sha256"],
-                        "command_id": str(uuid4()),
-                    },
-                    allow_live=allow_live,
-                )
-                steps.append({"action": "deliver", "group_id": target_gid})
+                try:
+                    snap = self.apply_command(
+                        project_id,
+                        "deliver",
+                        {
+                            "spec_version": spec_version,
+                            "group_id": target_gid,
+                            "authorization_id": auth_id,
+                            "expected_revision": grp["state_revision"],
+                            "candidate_id": grp["candidate"]["candidate_id"],
+                            "package_sha256": grp["candidate"]["package_sha256"],
+                            "command_id": str(uuid4()),
+                        },
+                        allow_live=allow_live,
+                    )
+                    steps.append({"action": "deliver", "group_id": target_gid})
+                except Exception as exc:
+                    _capture_error("deliver", exc)
                 break
 
             break
 
         delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
-        return {"snapshot": snap, "steps": steps, "group_id": target_gid, "delivered": delivered}
+        return {
+            "snapshot": snap,
+            "steps": steps,
+            "group_id": target_gid,
+            "delivered": delivered,
+            "errors": errors,
+        }
 
     def list_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:
         with self._lock:
@@ -486,8 +611,12 @@ class StandaloneExecutionRuntime:
     def poll_protocol(self, project_id: str, after_seq: int = 0, limit: int = 100) -> Dict[str, Any]:
         with self._lock:
             session, bundle = self._require_project(project_id)
-            messages = self.service.poll_protocol_events(session, after_seq=after_seq, limit=limit)
-            return {"messages": messages}
+            return self.service.poll_protocol_events(session, after_seq=after_seq, limit=limit)
+
+    def reject_protocol(self, project_id: str, event_id: Any, reason: Any = "") -> Dict[str, Any]:
+        with self._lock:
+            session, _bundle = self._require_project(project_id)
+            return self.service.reject_protocol_event(session, event_id, str(reason or ""))
 
     def receive_protocol(self, project_id: str, event: Any, attachment: Any) -> Dict[str, Any]:
         with self._lock:
@@ -496,9 +625,36 @@ class StandaloneExecutionRuntime:
             if (existing is None or (ev_spec and existing.spec_version != ev_spec)) and isinstance(attachment, dict):
                 raw_hdir = attachment.get("handoff_dir")
                 if isinstance(raw_hdir, str) and raw_hdir.strip():
-                    hpath = Path(raw_hdir).resolve()
+                    hpath = Path(raw_hdir).expanduser()
+                    if not hpath.is_absolute():
+                        hpath = self.base_dir / hpath
+                    hpath = hpath.resolve()
+                    allowed_roots = [
+                        (self.base_dir / "handoff").resolve(),
+                        (self.base_dir / "fixtures" / "handoff").resolve(),
+                    ]
+                    cfg = self.config if isinstance(self.config, dict) else {}
+                    for raw_root in [cfg.get("handoff_root"), *((cfg.get("server") or {}).get("allowed_handoff_roots") or [])]:
+                        if not raw_root:
+                            continue
+                        root_path = Path(str(raw_root)).expanduser()
+                        if not root_path.is_absolute():
+                            root_path = self.base_dir / root_path
+                        allowed_roots.append(root_path.resolve())
+                    if not any(hpath.is_relative_to(root) for root in allowed_roots):
+                        raise OrchestratorError("ERR_PATH_NOT_ALLOWED", "E1 派单附件 handoff_dir 超出允许的根目录范围。")
                     if hpath.is_dir() and (hpath / "manifest.json").is_file():
-                        loaded = self.load_handoff(hpath)
+                        loaded = self.load_handoff(
+                            hpath,
+                            engine_plugin_id=(
+                                attachment.get("engine_plugin_id")
+                                or (event.get("payload", {}) if isinstance(event, dict) else {}).get("engine_plugin_id")
+                            ),
+                            selection_source=(
+                                attachment.get("engine_selection_source")
+                                or ("l3_e1_attachment" if attachment.get("engine_plugin_id") else None)
+                            ),
+                        )
                         if loaded.project_id != project_id:
                             raise OrchestratorError(
                                 "ERR_EXEC_CONFLICT",
@@ -527,6 +683,14 @@ class ExecutionHTTPServer(ThreadingHTTPServer):
         self.frontend_dir = frontend_dir.resolve()
         super().__init__(server_address, ExecutionRequestHandler)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """客户端中途断开（keep-alive RST / 浏览器关闭）属正常现象，不污染错误日志。"""
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _DISCONNECT_ERRORS):
+            logger.debug("execution client disconnected %s: %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
+
 
 class ExecutionRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -536,19 +700,33 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, data: Any) -> None:
         body = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except _DISCONNECT_ERRORS as exc:
+            # 只捕获客户端断连异常，不改变正常响应行为。
+            logger.debug("execution client disconnected while sending json: %s", exc)
 
     def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
-        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        try:
+            self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+        except _DISCONNECT_ERRORS as exc:
+            logger.debug("execution client disconnected while sending error json: %s", exc)
 
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or 0)
-        if length <= 0:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError) as exc:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", f"Content-Length 非法: {exc}") from exc
+        if length < 0:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "Content-Length 不可为负数")
+        if length > 16 * 1024 * 1024:
+            raise OrchestratorError("ERR_REQUEST_TOO_LARGE", "请求体超过 16MiB 上限")
+        if length == 0:
             return {}
         raw = self.rfile.read(length).decode("utf-8")
         if not raw.strip():
@@ -558,6 +736,17 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             return obj if isinstance(obj, dict) else {}
         except Exception as exc:
             raise OrchestratorError("ERR_SCHEMA_INVALID", f"JSON 解析失败: {exc}") from exc
+
+    def _validated_path(self, raw_path: str) -> str:
+        if "\\" in raw_path or ":" in raw_path or any(ord(ch) < 32 for ch in raw_path):
+            raise OrchestratorError("ERR_INVALID_PATH", "请求路径包含非法字符。")
+        parts = raw_path.split("/")
+        if any(part in (".", "..") for part in parts):
+            raise OrchestratorError("ERR_INVALID_PATH", "请求路径禁止包含 . 或 .. 段。")
+        m_pid = re.match(r"^/api/projects/([^/]+)", raw_path)
+        if m_pid and not SAFE_IDENTIFIER_RE.fullmatch(m_pid.group(1)):
+            raise OrchestratorError("ERR_INVALID_PROJECT_ID", "非法 project_id。")
+        return raw_path
 
     def _strip_prefix(self, path: str) -> Tuple[str, bool]:
         if path == "/execution":
@@ -583,12 +772,15 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             return True
         data = fpath.read_bytes()
         ctype, _ = mimetypes.guess_type(fpath.name)
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", f"{ctype or 'text/plain'}; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", f"{ctype or 'text/plain'}; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+        except _DISCONNECT_ERRORS as exc:
+            logger.debug("execution client disconnected while serving static: %s", exc)
         return True
 
     def do_GET(self) -> None:
@@ -598,14 +790,20 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
 
         try:
+            raw_path = self._validated_path(raw_path)
             if raw_path == "/api/health":
                 remote = rt.service.remote
+                force_mock = bool(rt.service.force_mock)
+                effective_mode = rt.effective_mode()
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "layer": "execution_plane",
                         "projects": rt.list_projects(),
+                        "force_mock": force_mock,
+                        "mode": effective_mode,
+                        "effective_mode": effective_mode,
                         "shared_blob_mode": bool(getattr(remote, "shared_blob_mode", False)),
                         "blob_root": str(remote.blob_store.root) if getattr(remote, "blob_store", None) else None,
                     },
@@ -660,17 +858,20 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     rel_path=rel_file,
                     version=ver,
                 )
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", mime)
-                self.send_header("Content-Length", str(len(raw)))
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Accept-Ranges", "bytes")
-                if mime.startswith("image/svg+xml"):
-                    self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
-                elif mime.startswith("text/html"):
-                    self.send_header("Content-Security-Policy", "sandbox allow-scripts")
-                self.end_headers()
-                self.wfile.write(raw)
+                try:
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Accept-Ranges", "bytes")
+                    if mime.startswith("image/svg+xml"):
+                        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                    elif mime.startswith("text/html"):
+                        self.send_header("Content-Security-Policy", "sandbox allow-scripts")
+                    self.end_headers()
+                    self.wfile.write(raw)
+                except _DISCONNECT_ERRORS as exc:
+                    logger.debug("execution client disconnected while sending artifact: %s", exc)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/checks", path)
@@ -728,7 +929,13 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code == "ERR_PROJECT_NOT_FOUND" else 409 if exc.code == "ERR_EXEC_CONFLICT" else 400
+            status = (
+                404 if exc.code == "ERR_PROJECT_NOT_FOUND"
+                else 409 if exc.code == "ERR_EXEC_CONFLICT"
+                else 413 if exc.code in ("ERR_REQUEST_TOO_LARGE", "ERR_PAYLOAD_TOO_LARGE")
+                else 403 if exc.code in ("ERR_PATH_NOT_ALLOWED", "ERR_FORBIDDEN")
+                else 400
+            )
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
@@ -751,6 +958,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
         path, _ = self._strip_prefix(raw_path)
         try:
+            raw_path = self._validated_path(raw_path)
+            path, _ = self._strip_prefix(raw_path)
             body = self._read_json_body()
             if path == "/api/ai-settings/default":
                 if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
@@ -763,11 +972,49 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/projects/load":
+                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求加载交接包。")
+                    return
                 hdir = body.get("handoff_dir")
-                if not hdir:
+                if not hdir or not isinstance(hdir, str):
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
-                sess = rt.load_handoff(Path(str(hdir)))
-                self._send_json(200, {"project_id": sess.project_id, "spec_version": sess.spec_version})
+                target = Path(hdir).expanduser()
+                if not target.is_absolute():
+                    target = rt.base_dir / target
+                target = target.resolve()
+                allowed_roots = [
+                    (rt.base_dir / "handoff").resolve(),
+                    (rt.base_dir / "fixtures" / "handoff").resolve(),
+                ]
+                cfg = rt.config if isinstance(rt.config, dict) else {}
+                for raw_root in [cfg.get("handoff_root"), *((cfg.get("server") or {}).get("allowed_handoff_roots") or [])]:
+                    if not raw_root:
+                        continue
+                    root_path = Path(str(raw_root)).expanduser()
+                    if not root_path.is_absolute():
+                        root_path = rt.base_dir / root_path
+                    allowed_roots.append(root_path.resolve())
+                if not any(target.is_relative_to(root) for root in allowed_roots):
+                    self._send_error_json(403, "ERR_PATH_NOT_ALLOWED", "handoff_dir 超出允许的根目录范围。")
+                    return
+                if not target.is_dir() or not (target / "manifest.json").is_file():
+                    raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", "handoff_dir 不存在或缺少 manifest.json。")
+                req_engine = str(body.get("engine_plugin_id") or "").strip() or None
+                sel_source = str(body.get("engine_selection_source") or "").strip() or None
+                sess = rt.load_handoff(
+                    target,
+                    engine_plugin_id=req_engine,
+                    selection_source=sel_source,
+                )
+                self._send_json(
+                    200,
+                    {
+                        "project_id": sess.project_id,
+                        "spec_version": sess.spec_version,
+                        "engine_plugin_id": sess.tech_profile.engine_plugin_id if sess.tech_profile else None,
+                        "engine_selection_source": sess.tech_profile.engine_selection_source if sess.tech_profile else None,
+                    },
+                )
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun", path)
@@ -782,7 +1029,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 return
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution/protocol/(send|ack)", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/protocol/(send|ack|reject)", path)
             if m:
                 if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 协议桥请求。")
@@ -791,6 +1038,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     if not isinstance(body.get("event"), dict) or not isinstance(body.get("attachment"), dict):
                         raise OrchestratorError("ERR_SCHEMA_INVALID", "协议消息缺少 event/attachment。")
                     res = rt.receive_protocol(m.group(1), body["event"], body["attachment"])
+                elif m.group(2) == "reject":
+                    res = rt.reject_protocol(m.group(1), body.get("event_id"), body.get("reason", ""))
                 else:
                     res = rt.ack_protocol(m.group(1), body.get("event_id"))
                 self._send_json(200, res)
@@ -807,6 +1056,9 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/status-report", path)
             if m:
+                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求触发状态报告。")
+                    return
                 self._send_json(200, rt.emit_status_report(m.group(1)))
                 return
 
@@ -819,7 +1071,13 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code == "ERR_PROJECT_NOT_FOUND" else 409 if exc.code == "ERR_EXEC_CONFLICT" else 400
+            status = (
+                404 if exc.code == "ERR_PROJECT_NOT_FOUND"
+                else 409 if exc.code == "ERR_EXEC_CONFLICT"
+                else 413 if exc.code in ("ERR_REQUEST_TOO_LARGE", "ERR_PAYLOAD_TOO_LARGE")
+                else 403 if exc.code in ("ERR_PATH_NOT_ALLOWED", "ERR_FORBIDDEN")
+                else 400
+            )
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))

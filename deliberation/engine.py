@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -7,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from model_library import ModelLibraryStore, ModelPoolStore
+from pydantic import ValidationError
 
 from .adapters.base import AdapterRegistry, build_adapter_registry
 from .delta_rfc import apply_tier_a_local_delta, bump_spec_version, compute_deterministic_diff_summary
@@ -18,20 +21,27 @@ from .schemas import (
     DeliberationSession,
     DeliberationStage,
     DeltaRfcInput,
+    DeliverableDraft,
     FusionCheckResult,
     PillarIdeationState,
     PillarName,
     Step0FormInput,
+    Step0Boundary,
     Step4AuditReport,
+    Step2State,
+    SystemNodeFill,
+    WorldSceneFill,
 )
 from .state_store import DeliberationStateStore, utc_now_iso
 from .step0_boundary import ALL_PILLARS, run_step0_boundary
 from .step1_ideation import draw_and_screen_pillar_cards, run_step1_fusion_check, run_step1_tray_fusion_check
 from .step2_skeleton import (
+    REVIEWER_ROLES,
     decide_pile_a_item,
     draft_skeleton_and_run_roundtable,
     merge_and_verify_skeleton,
     resolve_pile_b_conflict,
+    retry_reviewer_review,
 )
 from .step3_tree_fill import generate_whole_table_echoes, run_step3_tree_fill, tree_reduce
 from .step4_auditor import run_step4_audit
@@ -123,6 +133,72 @@ class DeliberationEngine:
     def _resolve_path(self, raw: str) -> Path:
         p = Path(raw)
         return p if p.is_absolute() else (self.base_dir / p)
+
+    # ------------------------------------------------------------------
+    # 会话校验 / 乐观并发控制（CAS）基础能力
+    # ------------------------------------------------------------------
+    def _validate_session(
+        self,
+        session: DeliberationSession,
+        *,
+        error_code: str = "ERR_SESSION_SCHEMA_INVALID",
+        message: str = "会话数据未通过 schema 校验，已拒绝落盘。",
+    ) -> DeliberationSession:
+        """落盘前统一重校验，防止坏字段写入后导致 session 永久无法加载（SUP-10）。"""
+        try:
+            validated = DeliberationSession.model_validate(session.model_dump(mode="json", warnings=False))
+        except ValidationError as exc:
+            details = {
+                "errors": [
+                    {
+                        "loc": [str(x) for x in e.get("loc", ())],
+                        "msg": str(e.get("msg", "")),
+                        "type": str(e.get("type", "")),
+                    }
+                    for e in exc.errors(include_url=False)
+                ]
+            }
+            raise DeliberationError(error_code, message, details) from exc
+        return validated
+
+    def _save_session(self, session: DeliberationSession) -> None:
+        self._validate_session(session)
+        self.store.save_session(session)
+
+    def _append_event(
+        self,
+        session: DeliberationSession,
+        event_type: str,
+        *,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        self._validate_session(session)
+        return self.store.append_event(session, event_type, payload=payload)
+
+    @staticmethod
+    def _session_token(session: DeliberationSession) -> str:
+        """对会话完整内容做确定性指纹，用于提交时的乐观并发校验。"""
+        blob = json.dumps(session.model_dump(mode="json", warnings=False), ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def _require_unchanged(
+        self,
+        fresh: DeliberationSession,
+        expected_token: str,
+        project_id: str,
+    ) -> None:
+        actual_token = self._session_token(fresh)
+        if actual_token != expected_token:
+            raise DeliberationError(
+                "ERR_CONCURRENT_MODIFICATION",
+                f"项目 {project_id} 在长任务执行期间已被其他操作修改，本次提交已中止以避免覆盖。",
+                {
+                    "project_id": project_id,
+                    "actual_seq": int(fresh.last_event_seq or 0),
+                    "expected_session_sha256": expected_token,
+                    "actual_session_sha256": actual_token,
+                },
+            )
 
     def is_mock_mode(self) -> bool:
         return self.registry.force_mock
@@ -334,8 +410,9 @@ class DeliberationEngine:
     def create_project(self, form: Step0FormInput, *, stream_id: Optional[str] = None) -> DeliberationSession:
         emit, pending_msgs = self._make_live_emitter(stream_id=stream_id)
         try:
+            # SUP-12：Step0 模型调用与首柱抽牌在锁外执行，锁内仅做状态落盘与 CAS 合并。
+            boundary = run_step0_boundary(form, self.registry, emit=emit)
             with self._lock:
-                boundary = run_step0_boundary(form, self.registry, emit=emit)
                 now = utc_now_iso()
                 session = DeliberationSession(
                     project_id=boundary.project_id,
@@ -351,7 +428,7 @@ class DeliberationEngine:
                     self.store.broadcast_live([], pre_msg, persist_project_id=boundary.project_id)
                 emit, _ = self._make_live_emitter(project_id=boundary.project_id, stream_id=stream_id)
 
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP0_BOUNDARY_LOCKED",
                     payload={
@@ -361,26 +438,33 @@ class DeliberationEngine:
                         "ideation_mode": boundary.ideation_mode,
                     },
                 )
-                # 立即抽第一主导支柱的手牌（1A + 1B），记录已见视角避免后续轮次重复
                 first_pillar = boundary.lead_pillars[0]
                 reg_ang, wild_ang = self._angles_for_pillar(first_pillar)
-                p_state = draw_and_screen_pillar_cards(
-                    boundary,
-                    first_pillar,
-                    regular_angles=reg_ang,
-                    wildcard_angles=wild_ang,
-                    registry=self.registry,
-                    reroll_count=0,
-                    seen_angle_ids=[],
-                    emit=emit,
-                )
+                checkpoint_token = self._session_token(session)
+                boundary_copy = boundary.model_copy(deep=True)
+
+            # 立即抽第一主导支柱的手牌（1A + 1B），记录已见视角避免后续轮次重复
+            p_state = draw_and_screen_pillar_cards(
+                boundary_copy,
+                first_pillar,
+                regular_angles=reg_ang,
+                wildcard_angles=wild_ang,
+                registry=self.registry,
+                reroll_count=0,
+                seen_angle_ids=[],
+                emit=emit,
+            )
+            with self._lock:
+                fresh = self.get_session(boundary.project_id)
+                self._require_unchanged(fresh, checkpoint_token, boundary.project_id)
+                session = fresh
                 session.pillar_states = [p_state]
                 session.active_pillar_index = 0
                 session.active_draw_pillar = first_pillar
                 session.draft_round = 1
                 session.seen_angle_ids = [c.angle_id for c in p_state.cards if c.angle_id != "REF-00"]
                 session.stage = DeliberationStage.STEP1_CARD_PICK
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP1_CARDS_DRAWN",
                     payload={
@@ -389,7 +473,7 @@ class DeliberationEngine:
                         "destroyed_red": p_state.destroyed_red_ids,
                     },
                 )
-                self.store.save_session(session)
+                self._save_session(session)
                 self._schedule_step1_prefetch(session)
                 return session
         finally:
@@ -461,6 +545,114 @@ class DeliberationEngine:
         session.drafted_cards = [c.model_copy(deep=True) for c in cur.tray_cards]
         session.seen_angle_ids = list(cur.seen_angle_ids)
         session.tray_fusion_check = cur.fusion_check
+
+    def _enter_step2_pipeline(self, session: DeliberationSession, *, emit: Optional[LiveEmitter] = None) -> DeliberationSession:
+        """
+        Step 2 起草 + 圆桌入口的容错事务：
+        1. 先把「全部维度已锁定」检查点落盘，后续任何模型失败都不会回滚已锁维度；
+        2. 单评审员失败由 step2 层记录为 failed_reviewers（可单独重试），不再抛异常回滚整轮；
+        3. 起草/流程级异常写入 STEP2_PIPELINE_FAILED 事件 + 聊天消息 + step2.last_error 并落盘。
+
+        SUP-12：模型调用（起草 + 圆桌）在全局锁外基于快照执行，提交时再取锁做 CAS，
+        避免长任务期间阻塞设置/其它项目写操作；并发冲突时返回明确错误而不是覆盖。
+        """
+        project_id = session.project_id
+        with self._lock:
+            fresh = self.get_session(project_id)
+            self._require_unchanged(fresh, self._session_token(session), project_id)
+            session = fresh
+            session.step2 = Step2State()
+            session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
+            self._save_session(session)
+            checkpoint_token = self._session_token(session)
+            if session.boundary is None:
+                msg = "缺少 Step 0 边界，无法起草骨架。"
+                session.step2.last_error = f"[ERR_STEP0_MISSING] {msg}"
+                self._append_event(
+                    session,
+                    "STEP2_PIPELINE_FAILED",
+                    payload={"error_code": "ERR_STEP0_MISSING", "message": msg},
+                )
+                safe_emit(emit, "lead_designer", "", kind="message", step="step2", text=f"骨架起草失败：{msg}", tag="流程中断")
+                self._save_session(session)
+                return session
+            boundary_copy = session.boundary.model_copy(deep=True)
+            pillar_states_copy = [ps.model_copy(deep=True) for ps in session.pillar_states]
+
+        # 锁外执行 LLM 起草 + 圆桌盲审（可能耗时数十秒至数百秒）
+        draft_error: Optional[Tuple[str, str]] = None
+        new_step2: Optional[Step2State] = None
+        try:
+            new_step2 = draft_skeleton_and_run_roundtable(
+                boundary_copy,
+                pillar_states_copy,
+                self.registry,
+                emit=emit,
+            )
+        except Exception as exc:
+            draft_error = (
+                str(getattr(exc, "code", "ERR_STEP2_PIPELINE_FAILED") or "ERR_STEP2_PIPELINE_FAILED"),
+                str(getattr(exc, "message", "") or exc),
+            )
+
+        with self._lock:
+            fresh = self.get_session(project_id)
+            self._require_unchanged(fresh, checkpoint_token, project_id)
+            session = fresh
+            if draft_error is not None:
+                code, msg = draft_error
+                session.step2 = Step2State(last_error=f"[{code}] {msg}")
+                session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
+                self._append_event(
+                    session,
+                    "STEP2_PIPELINE_FAILED",
+                    payload={"error_code": code, "message": msg},
+                )
+                safe_emit(
+                    emit,
+                    "lead_designer",
+                    "",
+                    kind="message",
+                    step="step2",
+                    text=f"骨架起草/圆桌流程中断：{msg}",
+                    tag="流程中断",
+                )
+                self._save_session(session)
+                return session
+            assert new_step2 is not None
+            session.step2 = new_step2
+            session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
+            failed = list(session.step2.failed_reviewers)
+            for role in failed:
+                self._append_event(
+                    session,
+                    "STEP2_REVIEWER_FAILED",
+                    payload={
+                        "reviewer_role": role,
+                        "error": session.step2.review_errors.get(role, ""),
+                        "retryable": True,
+                    },
+                )
+            if failed:
+                self._append_event(
+                    session,
+                    "STEP2_REVIEW_INCOMPLETE",
+                    payload={
+                        "failed_reviewers": failed,
+                        "succeeded_reviewers": [s.reviewer_role for s in session.step2.submissions],
+                    },
+                )
+            else:
+                self._append_event(
+                    session,
+                    "STEP2_SKELETON_AND_TRIAGE_READY",
+                    payload={
+                        "pile_a_count": len(session.step2.pile_a_proposals),
+                        "pile_b_count": len(session.step2.pile_b_conflicts),
+                    },
+                )
+            self._save_session(session)
+            return session
 
     def _clear_step1_prefetch(self, project_id: Optional[str] = None) -> None:
         with self._prefetch_lock:
@@ -538,13 +730,17 @@ class DeliberationEngine:
         """供 HTTP 读取详情接口触发轻量预热：仅在真实模式且当前处于 Step 1 选牌时静默预抽下一批。"""
         if self.is_mock_mode() or os.environ.get("STEP1_DISABLE_PREFETCH", "").strip() == "1":
             return
+        # 长耗时模型调用期间引擎锁会被持有，只读详情接口不应跟着阻塞：拿不到锁就跳过预热
+        if not self._lock.acquire(blocking=False):
+            return
         try:
-            with self._lock:
-                sess = self.store.load_session(project_id)
-                if sess is not None:
-                    self._schedule_step1_prefetch(sess)
+            sess = self.store.load_session(project_id)
+            if sess is not None:
+                self._schedule_step1_prefetch(sess)
         except Exception:
             pass
+        finally:
+            self._lock.release()
 
     def step1_reroll(self, project_id: str, *, stream_id: Optional[str] = None) -> DeliberationSession:
         """在当前维度内随机 Roll 下一批未见视角卡片：优先命中后台预取瞬出，保留融合区并持续承接前置定调。"""
@@ -556,6 +752,7 @@ class DeliberationEngine:
                     raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
                 cur = self._active_pillar_state(session)
                 self._ensure_active_tray(session, cur)
+                base_token = self._session_token(session)
                 upstream_list, upstream_sum = self._build_upstream_locked_pillars(session)
                 boundary_copy = session.boundary.model_copy(deep=True)
                 pillar_copy = cur.pillar
@@ -606,6 +803,7 @@ class DeliberationEngine:
 
             with self._lock:
                 session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
                 cur = self._active_pillar_state(session)
                 self._ensure_active_tray(session, cur)
                 new_state.tray_cards = [c.model_copy(deep=True) for c in cur.tray_cards]
@@ -617,12 +815,12 @@ class DeliberationEngine:
                 session.draft_round += 1
                 self._sync_session_mirror(session, new_state)
                 session.stage = DeliberationStage.STEP1_CARD_PICK
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP1_REROLLED",
                     payload={"pillar": cur.pillar, "reroll_count": new_state.reroll_count, "destroyed_red": new_state.destroyed_red_ids},
                 )
-                self.store.save_session(session)
+                self._save_session(session)
                 self._schedule_step1_prefetch(session)
                 return session
         finally:
@@ -672,35 +870,50 @@ class DeliberationEngine:
 
             cur.tray_cards.append(target.model_copy(deep=True))
             cur.fusion_check = None
-            self.store.append_event(
+            self._append_event(
                 session,
                 "STEP1_TRAY_ADDED",
                 payload={"card_id": target.card_id, "pillar": target.pillar, "title": target.title},
             )
 
-            if deal_next:
-                upstream_list, upstream_sum = self._build_upstream_locked_pillars(session)
-                reg_ang, wild_ang = self._angles_for_pillar(cur.pillar)
-                new_state = draw_and_screen_pillar_cards(
-                    session.boundary,
-                    cur.pillar,
-                    regular_angles=reg_ang,
-                    wildcard_angles=wild_ang,
-                    registry=self.registry,
-                    reroll_count=cur.reroll_count + 1,
-                    pillar_offset=session.active_pillar_index,
-                    upstream_pillar_summary=upstream_sum,
-                    upstream_locked_pillars=upstream_list,
-                    seen_angle_ids=cur.seen_angle_ids,
-                    tray_cards=cur.tray_cards,
-                )
-                session.pillar_states[session.active_pillar_index] = new_state
-                cur = new_state
-                session.draft_round += 1
+            if not deal_next:
+                self._sync_session_mirror(session, cur)
+                session.stage = DeliberationStage.STEP1_CARD_PICK
+                self._save_session(session)
+                return session
 
-            self._sync_session_mirror(session, cur)
+            base_token = self._session_token(session)
+            upstream_list, upstream_sum = self._build_upstream_locked_pillars(session)
+            boundary_copy = session.boundary.model_copy(deep=True)
+            pillar = cur.pillar
+            next_reroll = cur.reroll_count + 1
+            pillar_offset = session.active_pillar_index
+            seen_copy = list(cur.seen_angle_ids)
+            tray_copy = [c.model_copy(deep=True) for c in cur.tray_cards]
+            reg_ang, wild_ang = self._angles_for_pillar(pillar)
+
+        # 锁外发下一批牌
+        new_state = draw_and_screen_pillar_cards(
+            boundary_copy,
+            pillar,
+            regular_angles=reg_ang,
+            wildcard_angles=wild_ang,
+            registry=self.registry,
+            reroll_count=next_reroll,
+            pillar_offset=pillar_offset,
+            upstream_pillar_summary=upstream_sum,
+            upstream_locked_pillars=upstream_list,
+            seen_angle_ids=seen_copy,
+            tray_cards=tray_copy,
+        )
+        with self._lock:
+            session = self.get_session(project_id)
+            self._require_unchanged(session, base_token, project_id)
+            session.pillar_states[session.active_pillar_index] = new_state
+            session.draft_round += 1
+            self._sync_session_mirror(session, new_state)
             session.stage = DeliberationStage.STEP1_CARD_PICK
-            self.store.save_session(session)
+            self._save_session(session)
             return session
 
     def step1_tray_remove(self, project_id: str, *, card_id: str) -> DeliberationSession:
@@ -714,8 +927,8 @@ class DeliberationEngine:
             if len(cur.tray_cards) != before:
                 cur.fusion_check = None
                 self._sync_session_mirror(session, cur)
-                self.store.append_event(session, "STEP1_TRAY_REMOVED", payload={"pillar": cur.pillar, "card_id": card_id})
-                self.store.save_session(session)
+                self._append_event(session, "STEP1_TRAY_REMOVED", payload={"pillar": cur.pillar, "card_id": card_id})
+                self._save_session(session)
             return session
 
     def step1_tray_fuse(
@@ -734,21 +947,29 @@ class DeliberationEngine:
                 cur = self._active_pillar_state(session)
                 self._ensure_active_tray(session, cur)
                 upstream_list, _ = self._build_upstream_locked_pillars(session)
-
-                res = run_step1_tray_fusion_check(
-                    cur.tray_cards,
-                    selected_card_ids=card_ids,
-                    registry=self.registry,
-                    pillar_label=cur.pillar,
-                    upstream_locked_pillars=upstream_list,
-                    primary_card_id=primary_card_id,
-                    emit=emit,
-                )
+                base_token = self._session_token(session)
+                tray_copy = [c.model_copy(deep=True) for c in cur.tray_cards]
+                pillar_label = cur.pillar
+            # 锁外执行融合检验模型调用
+            res = run_step1_tray_fusion_check(
+                tray_copy,
+                selected_card_ids=card_ids,
+                registry=self.registry,
+                pillar_label=pillar_label,
+                upstream_locked_pillars=upstream_list,
+                primary_card_id=primary_card_id,
+                emit=emit,
+            )
+            with self._lock:
+                session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
+                cur = self._active_pillar_state(session)
+                self._ensure_active_tray(session, cur)
                 cur.fusion_check = res
                 cur.selected_main_id = res.primary_card_id or (res.selected_card_ids[0] if res.selected_card_ids else None)
                 cur.selected_sub_ids = [cid for cid in res.selected_card_ids if cid != cur.selected_main_id]
                 self._sync_session_mirror(session, cur)
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP1_TRAY_FUSION_CHECKED",
                     payload={
@@ -759,7 +980,7 @@ class DeliberationEngine:
                         "overall": res.overall,
                     },
                 )
-                self.store.save_session(session)
+                self._save_session(session)
                 return session, res
         finally:
             safe_emit(emit, "feasibility_and_fusion_judge", "", kind="done", step="step1", text="")
@@ -780,6 +1001,11 @@ class DeliberationEngine:
         """
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
         try:
+            fusion_result: Optional[FusionCheckResult] = None
+            chosen_copy: List[Any] = []
+            fusion_pillar_label = ""
+            fusion_primary = primary_card_id
+            next_state: Optional[PillarIdeationState] = None
             with self._lock:
                 session = self.get_session(project_id)
                 if session.boundary is None:
@@ -802,16 +1028,53 @@ class DeliberationEngine:
 
                 f_res = cur.fusion_check
                 primary_changed = primary_card_id and f_res is not None and f_res.primary_card_id != primary_card_id
-                if f_res is None or set(f_res.selected_card_ids) != set(clean_ids) or primary_changed:
-                    f_res = run_step1_tray_fusion_check(
-                        chosen_cards,
-                        selected_card_ids=clean_ids,
-                        registry=self.registry,
-                        pillar_label=cur.pillar,
-                        upstream_locked_pillars=upstream_list,
-                        primary_card_id=primary_card_id,
-                        emit=emit,
-                    )
+                needs_fusion = f_res is None or set(f_res.selected_card_ids) != set(clean_ids) or bool(primary_changed)
+                base_token = self._session_token(session)
+                if needs_fusion:
+                    chosen_copy = [c.model_copy(deep=True) for c in chosen_cards]
+                    fusion_pillar_label = cur.pillar
+
+            if needs_fusion:
+                # 锁外执行融合检验模型调用
+                fusion_result = run_step1_tray_fusion_check(
+                    chosen_copy,
+                    selected_card_ids=list(dict.fromkeys(card_ids)),
+                    registry=self.registry,
+                    pillar_label=fusion_pillar_label,
+                    upstream_locked_pillars=upstream_list,
+                    primary_card_id=fusion_primary,
+                    emit=emit,
+                )
+
+            checkpoint_token: Optional[str] = None
+            checkpoint_session: Optional[DeliberationSession] = None
+            resolved_next: Optional[PillarName] = None
+            next_idx = 0
+            all_upstream: List[Dict[str, Any]] = []
+            all_upstream_sum = ""
+            boundary_copy: Optional[Step0Boundary] = None
+            prev_recent_angles: List[str] = []
+            reg_ang: List[Any] = []
+            wild_ang: List[Any] = []
+
+            with self._lock:
+                session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
+                if session.boundary is None:
+                    raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
+                cur = self._active_pillar_state(session)
+                self._ensure_active_tray(session, cur)
+                clean_ids = list(dict.fromkeys(card_ids))
+                pool_map = {c.card_id: c for c in cur.cards}
+                for c in cur.tray_cards:
+                    pool_map[c.card_id] = c
+                chosen_cards = [pool_map[cid] for cid in clean_ids if cid in pool_map]
+                if len(chosen_cards) != len(clean_ids):
+                    raise DeliberationError("ERR_STEP1_CARD_NOT_FOUND", "融合区中存在未找到的卡片 ID。")
+                f_res = fusion_result if needs_fusion else cur.fusion_check
+                if f_res is None:
+                    raise DeliberationError("ERR_STEP1_NOT_FUSED", "请先完成融合检验后再锁定。")
+                if needs_fusion:
                     cur.fusion_check = f_res
                 if f_res.overall == "INCOMPATIBLE":
                     raise DeliberationError("ERR_STEP1_INCOMPATIBLE_BLOCKED", "当前组合存在冲突（INCOMPATIBLE），请调整融合区勾选后再锁定。")
@@ -838,7 +1101,7 @@ class DeliberationEngine:
                     else " + ".join(f"「{c.title}({c.angle_name})」" for c in chosen_cards)
                 )
 
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP1_PILLAR_LOCKED",
                     payload={
@@ -863,13 +1126,38 @@ class DeliberationEngine:
                     resolved_next = next_pillar
 
                 if resolved_next is not None:
+                    # 检查点：先持久化当前维度已锁定状态（事件 seq 也一并落盘），后续抽下一维度失败也不丢本次锁定
+                    self._save_session(session)
+                    checkpoint_token = self._session_token(session)
                     all_upstream, all_upstream_sum = self._build_upstream_locked_pillars(
                         session, up_to_index=next_idx
                     )
                     prev_recent_angles = [c.angle_id for c in cur.cards if c.angle_id != "REF-00"]
                     reg_ang, wild_ang = self._angles_for_pillar(resolved_next)
+                    boundary_copy = session.boundary.model_copy(deep=True)
+                else:
+                    session.pillar_states = [ps for ps in session.pillar_states if ps.locked]
+                    session.active_pillar_index = max(0, len(session.pillar_states) - 1)
+                    self._sync_session_mirror(session, cur)
+                    self._append_event(
+                        session,
+                        "STEP1_TRAY_COMMITTED",
+                        payload={
+                            "locked_pillars": [
+                                {"pillar": ps.pillar, "summary": ps.locked_summary} for ps in session.pillar_states
+                            ],
+                            "constraints": session.draft_constraints,
+                        },
+                    )
+                    self._clear_step1_prefetch(project_id)
+                    checkpoint_session = session
+
+            if resolved_next is not None:
+                # 锁外抽取下一维度首轮牌
+                assert boundary_copy is not None
+                try:
                     next_state = draw_and_screen_pillar_cards(
-                        session.boundary,
+                        boundary_copy,
                         resolved_next,
                         regular_angles=reg_ang,
                         wildcard_angles=wild_ang,
@@ -883,6 +1171,33 @@ class DeliberationEngine:
                         tray_cards=[],
                         emit=emit,
                     )
+                except Exception as exc:
+                    code = str(getattr(exc, "code", "ERR_STEP1_NEXT_PILLAR_FAILED") or "ERR_STEP1_NEXT_PILLAR_FAILED")
+                    msg = str(getattr(exc, "message", "") or exc)
+                    with self._lock:
+                        session = self.get_session(project_id)
+                        assert checkpoint_token is not None
+                        self._require_unchanged(session, checkpoint_token, project_id)
+                        self._append_event(
+                            session,
+                            "STEP1_NEXT_PILLAR_FAILED",
+                            payload={"next_pillar": resolved_next, "error_code": code, "message": msg},
+                        )
+                        safe_emit(
+                            emit,
+                            "lead_designer",
+                            "",
+                            kind="message",
+                            step="step1",
+                            text=f"承接下一维度「{resolved_next}」抽牌失败：{msg}",
+                            tag="流程中断",
+                        )
+                        self._save_session(session)
+                    raise
+                with self._lock:
+                    session = self.get_session(project_id)
+                    assert checkpoint_token is not None
+                    self._require_unchanged(session, checkpoint_token, project_id)
                     if next_idx < len(session.pillar_states):
                         session.pillar_states[next_idx] = next_state
                         session.pillar_states = session.pillar_states[: next_idx + 1]
@@ -891,7 +1206,7 @@ class DeliberationEngine:
                     session.active_pillar_index = next_idx
                     self._sync_session_mirror(session, next_state)
                     session.stage = DeliberationStage.STEP1_CARD_PICK
-                    self.store.append_event(
+                    self._append_event(
                         session,
                         "STEP1_CARDS_DRAWN",
                         payload={
@@ -900,33 +1215,13 @@ class DeliberationEngine:
                             "inherited_pillars": [u["pillar"] for u in all_upstream],
                         },
                     )
-                else:
-                    session.pillar_states = [ps for ps in session.pillar_states if ps.locked]
-                    session.active_pillar_index = max(0, len(session.pillar_states) - 1)
-                    self._sync_session_mirror(session, cur)
-                    session.step2 = draft_skeleton_and_run_roundtable(
-                        session.boundary,
-                        session.pillar_states,
-                        self.registry,
-                        emit=emit,
-                    )
-                    session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
-                    self.store.append_event(
-                        session,
-                        "STEP1_TRAY_COMMITTED",
-                        payload={
-                            "locked_pillars": [
-                                {"pillar": ps.pillar, "summary": ps.locked_summary} for ps in session.pillar_states
-                            ],
-                            "constraints": session.draft_constraints,
-                        },
-                    )
-
-                self._clear_step1_prefetch(project_id)
-                self.store.save_session(session)
-                if resolved_next is not None:
+                    self._clear_step1_prefetch(project_id)
+                    self._save_session(session)
                     self._schedule_step1_prefetch(session)
-                return session
+                    return session
+
+            assert checkpoint_session is not None
+            return self._enter_step2_pipeline(checkpoint_session, emit=emit)
         finally:
             safe_emit(emit, "lead_designer", "", kind="done", step="step1", text="")
 
@@ -950,13 +1245,13 @@ class DeliberationEngine:
             session.active_pillar_index = target_index
             self._sync_session_mirror(session, target)
             session.stage = DeliberationStage.STEP1_CARD_PICK
-            self.store.append_event(
+            self._append_event(
                 session,
                 "STEP1_PILLAR1_UNLOCKED" if target_index == 0 else "STEP1_PILLAR_UNLOCKED",
                 payload={"pillar": target.pillar, "target_index": target_index},
             )
             self._clear_step1_prefetch(project_id)
-            self.store.save_session(session)
+            self._save_session(session)
             self._schedule_step1_prefetch(session)
             return session
 
@@ -974,12 +1269,19 @@ class DeliberationEngine:
         with self._lock:
             session = self.get_session(project_id)
             cur = self._active_pillar_state(session)
-            result = run_step1_fusion_check(
-                cur,
-                main_card_id=main_card_id,
-                sub_card_ids=sub_card_ids,
-                registry=self.registry,
-            )
+            base_token = self._session_token(session)
+            cur_copy = cur.model_copy(deep=True)
+        # 锁外执行融合检验模型调用
+        result = run_step1_fusion_check(
+            cur_copy,
+            main_card_id=main_card_id,
+            sub_card_ids=sub_card_ids,
+            registry=self.registry,
+        )
+        with self._lock:
+            session = self.get_session(project_id)
+            self._require_unchanged(session, base_token, project_id)
+            cur = self._active_pillar_state(session)
             cur.selected_main_id = main_card_id
             cur.selected_sub_ids = [cid for cid in sub_card_ids if cid != main_card_id]
             cur.fusion_check = result
@@ -987,12 +1289,12 @@ class DeliberationEngine:
                 session.stage = DeliberationStage.STEP1_CARD_PICK
             else:
                 session.stage = DeliberationStage.STEP1_FUSION_CONFIRM
-            self.store.append_event(
+            self._append_event(
                 session,
                 "STEP1_FUSION_CHECKED",
                 payload={"pillar": cur.pillar, "selected": result.selected_card_ids, "overall": result.overall},
             )
-            self.store.save_session(session)
+            self._save_session(session)
             return session, result
 
     def step1_confirm_pillar(
@@ -1001,82 +1303,232 @@ class DeliberationEngine:
         *,
         confirmed_constraints: Optional[List[str]] = None,
     ) -> DeliberationSession:
-        with self._lock:
-            session = self.get_session(project_id)
-            if session.boundary is None:
-                raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
-            cur = self._active_pillar_state(session)
-            if cur.fusion_check is None or cur.selected_main_id is None:
-                raise DeliberationError("ERR_STEP1_NOT_FUSED", "请先选择主卡并通过融合检验。")
-            if cur.fusion_check.overall == "INCOMPATIBLE":
-                raise DeliberationError("ERR_STEP1_INCOMPATIBLE_BLOCKED", "当前组合判定为 INCOMPATIBLE，物理拒绝锁定，请重选。")
+        emit, _ = self._make_live_emitter(project_id=project_id)
+        try:
+            next_pillar: Optional[PillarName] = None
+            next_idx = 0
+            checkpoint_token: Optional[str] = None
+            checkpoint_session: Optional[DeliberationSession] = None
+            all_upstream: List[Dict[str, Any]] = []
+            all_upstream_sum = ""
+            prev_recent_angles: List[str] = []
+            reg_ang: List[Any] = []
+            wild_ang: List[Any] = []
+            boundary_copy: Optional[Step0Boundary] = None
+            next_state: Optional[PillarIdeationState] = None
+            with self._lock:
+                session = self.get_session(project_id)
+                if session.boundary is None:
+                    raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
+                cur = self._active_pillar_state(session)
+                if cur.fusion_check is None or cur.selected_main_id is None:
+                    raise DeliberationError("ERR_STEP1_NOT_FUSED", "请先选择主卡并通过融合检验。")
+                if cur.fusion_check.overall == "INCOMPATIBLE":
+                    raise DeliberationError("ERR_STEP1_INCOMPATIBLE_BLOCKED", "当前组合判定为 INCOMPATIBLE，物理拒绝锁定，请重选。")
 
-            if cur.fusion_check.overall == "ADAPTABLE":
-                auto_cons = [p.adaptation_constraint for p in cur.fusion_check.pair_results if p.adaptation_constraint]
-                cur.fusion_check.confirmed_constraints = list(confirmed_constraints or auto_cons)
+                if cur.fusion_check.overall == "ADAPTABLE":
+                    auto_cons = [p.adaptation_constraint for p in cur.fusion_check.pair_results if p.adaptation_constraint]
+                    cur.fusion_check.confirmed_constraints = list(confirmed_constraints or auto_cons)
 
-            card_map = {c.card_id: c for c in cur.cards}
-            for c in cur.tray_cards:
-                card_map[c.card_id] = c
-            picked = [card_map[cid] for cid in cur.fusion_check.selected_card_ids if cid in card_map]
-            cur.locked = True
-            cur.locked_cards = [c.model_copy(deep=True) for c in picked]
-            cur.locked_summary = " + ".join(f"「{c.title}({c.angle_name})」" for c in picked)
-            self.store.append_event(
-                session,
-                "STEP1_PILLAR_LOCKED",
-                payload={"pillar": cur.pillar, "locked_summary": cur.locked_summary},
+                card_map = {c.card_id: c for c in cur.cards}
+                for c in cur.tray_cards:
+                    card_map[c.card_id] = c
+                picked = [card_map[cid] for cid in cur.fusion_check.selected_card_ids if cid in card_map]
+                cur.locked = True
+                cur.locked_cards = [c.model_copy(deep=True) for c in picked]
+                cur.locked_summary = " + ".join(f"「{c.title}({c.angle_name})」" for c in picked)
+                self._append_event(
+                    session,
+                    "STEP1_PILLAR_LOCKED",
+                    payload={"pillar": cur.pillar, "locked_summary": cur.locked_summary},
+                )
+
+                next_idx = session.active_pillar_index + 1
+                if next_idx < len(session.boundary.lead_pillars):
+                    next_pillar = session.boundary.lead_pillars[next_idx]
+                    # 检查点：先落盘当前维度锁定结果与事件 seq，避免下一维度抽牌失败时丢失本次锁定
+                    self._save_session(session)
+                    checkpoint_token = self._session_token(session)
+                    all_upstream, all_upstream_sum = self._build_upstream_locked_pillars(
+                        session, up_to_index=next_idx
+                    )
+                    prev_recent_angles = [c.angle_id for c in cur.cards if c.angle_id != "REF-00"]
+                    reg_ang, wild_ang = self._angles_for_pillar(next_pillar)
+                    boundary_copy = session.boundary.model_copy(deep=True)
+                else:
+                    # 全部主导支柱锁定 → 先落盘检查点，再自动进入 Step 2A-0/2A/2B/2C 起草骨架与圆桌盲审分拣
+                    checkpoint_session = session
+
+            if next_pillar is not None:
+                assert boundary_copy is not None
+                try:
+                    next_state = draw_and_screen_pillar_cards(
+                        boundary_copy,
+                        next_pillar,
+                        regular_angles=reg_ang,
+                        wildcard_angles=wild_ang,
+                        registry=self.registry,
+                        reroll_count=0,
+                        pillar_offset=next_idx,
+                        upstream_pillar_summary=all_upstream_sum,
+                        upstream_locked_pillars=all_upstream,
+                        seen_angle_ids=[],
+                        avoid_angle_ids=prev_recent_angles,
+                        tray_cards=[],
+                        emit=emit,
+                    )
+                except Exception as exc:
+                    code = str(getattr(exc, "code", "ERR_STEP1_NEXT_PILLAR_FAILED") or "ERR_STEP1_NEXT_PILLAR_FAILED")
+                    msg = str(getattr(exc, "message", "") or exc)
+                    with self._lock:
+                        session = self.get_session(project_id)
+                        assert checkpoint_token is not None
+                        self._require_unchanged(session, checkpoint_token, project_id)
+                        self._append_event(
+                            session,
+                            "STEP1_NEXT_PILLAR_FAILED",
+                            payload={"next_pillar": next_pillar, "error_code": code, "message": msg},
+                        )
+                        safe_emit(
+                            emit,
+                            "lead_designer",
+                            "",
+                            kind="message",
+                            step="step1",
+                            text=f"承接下一维度「{next_pillar}」抽牌失败：{msg}",
+                            tag="流程中断",
+                        )
+                        self._save_session(session)
+                    raise
+                with self._lock:
+                    session = self.get_session(project_id)
+                    assert checkpoint_token is not None
+                    self._require_unchanged(session, checkpoint_token, project_id)
+                    session.pillar_states.append(next_state)
+                    session.active_pillar_index = next_idx
+                    self._sync_session_mirror(session, next_state)
+                    session.stage = DeliberationStage.STEP1_CARD_PICK
+                    self._append_event(
+                        session,
+                        "STEP1_CARDS_DRAWN",
+                        payload={"pillar": next_pillar, "total_drawn": len(next_state.cards)},
+                    )
+                    self._save_session(session)
+                    return session
+
+            assert checkpoint_session is not None
+            return self._enter_step2_pipeline(checkpoint_session, emit=emit)
+        finally:
+            safe_emit(emit, "lead_designer", "", kind="done", step="step1", text="")
+
+    # ------------------------------------------------------------------
+    # Step 2 · 失败恢复：重试骨架起草 / 单独重试未完成的评审员
+    # ------------------------------------------------------------------
+    def step2_retry_draft(self, project_id: str, *, stream_id: Optional[str] = None) -> DeliberationSession:
+        """骨架起草失败后重试：不清空已锁定的 Step 1 维度，也不要求用户重新锁定。"""
+        emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
+        try:
+            with self._lock:
+                session = self.get_session(project_id)
+                if session.boundary is None:
+                    raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
+                if not session.pillar_states or not all(ps.locked for ps in session.pillar_states):
+                    raise DeliberationError("ERR_STEP1_NOT_LOCKED", "尚未锁定全部维度，无法重新起草骨架。")
+                if session.step2.current_skeleton is not None:
+                    raise DeliberationError(
+                        "ERR_STEP2_ALREADY_DRAFTED",
+                        "当前已有骨架草案；如需重跑单个评审员请使用评审重试，不会覆盖已有草案与评议。",
+                    )
+                safe_emit(
+                    emit,
+                    "lead_designer",
+                    "",
+                    kind="typing",
+                    step="step2",
+                    text="正在重新起草完整方案大纲 v0…",
+                )
+            # 锁外执行起草 + 圆桌（_enter_step2_pipeline 内部自行做 CAS 与落盘）
+            return self._enter_step2_pipeline(session, emit=emit)
+        finally:
+            safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
+
+    def step2_retry_reviewer(
+        self,
+        project_id: str,
+        *,
+        reviewer_role: str,
+        stream_id: Optional[str] = None,
+    ) -> DeliberationSession:
+        """单独重试某一位未完成评审员；不重跑已成功的评审与主策起草。"""
+        emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
+        try:
+            with self._lock:
+                session = self.get_session(project_id)
+                if session.boundary is None:
+                    raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
+                if session.step2.current_skeleton is None:
+                    msg = session.step2.last_error or "尚未起草骨架 v0，请先重试起草。"
+                    raise DeliberationError("ERR_STEP2_NO_SKELETON", msg)
+                if session.step2.frozen_skeleton is not None:
+                    raise DeliberationError("ERR_STEP2_ALREADY_FROZEN", "骨架已冻结，不能再重跑评审。")
+                role = str(reviewer_role or "").strip()
+                if role not in REVIEWER_ROLES:
+                    raise DeliberationError(
+                        "ERR_STEP2_INVALID_REVIEWER",
+                        f"未知评审员角色 '{role}'；可选值：{', '.join(REVIEWER_ROLES)}。",
+                    )
+                done_roles = {s.reviewer_role for s in session.step2.submissions}
+                if role in done_roles:
+                    raise DeliberationError("ERR_STEP2_REVIEWER_ALREADY_DONE", f"评审员 {role} 本轮已完成，无需重试。")
+                base_token = self._session_token(session)
+                step2_copy = session.step2.model_copy(deep=True)
+                step2_copy.last_error = ""
+                boundary_copy = session.boundary.model_copy(deep=True)
+            # 锁外执行单个评审员模型调用（必要时含冲突分拣）
+            ok, err = retry_reviewer_review(
+                step2_copy,
+                boundary_copy,
+                self.registry,
+                role,  # type: ignore[arg-type]
+                emit=emit,
             )
-
-            next_idx = session.active_pillar_index + 1
-            if next_idx < len(session.boundary.lead_pillars):
-                next_pillar = session.boundary.lead_pillars[next_idx]
-                all_upstream, all_upstream_sum = self._build_upstream_locked_pillars(
-                    session, up_to_index=next_idx
-                )
-                prev_recent_angles = [c.angle_id for c in cur.cards if c.angle_id != "REF-00"]
-                reg_ang, wild_ang = self._angles_for_pillar(next_pillar)
-                next_state = draw_and_screen_pillar_cards(
-                    session.boundary,
-                    next_pillar,
-                    regular_angles=reg_ang,
-                    wildcard_angles=wild_ang,
-                    registry=self.registry,
-                    reroll_count=0,
-                    pillar_offset=next_idx,
-                    upstream_pillar_summary=all_upstream_sum,
-                    upstream_locked_pillars=all_upstream,
-                    seen_angle_ids=[],
-                    avoid_angle_ids=prev_recent_angles,
-                    tray_cards=[],
-                )
-                session.pillar_states.append(next_state)
-                session.active_pillar_index = next_idx
-                self._sync_session_mirror(session, next_state)
-                session.stage = DeliberationStage.STEP1_CARD_PICK
-                self.store.append_event(
-                    session,
-                    "STEP1_CARDS_DRAWN",
-                    payload={"pillar": next_pillar, "total_drawn": len(next_state.cards)},
-                )
-            else:
-                # 全部主导支柱锁定 → 自动进入 Step 2A-0/2A/2B/2C 起草骨架与五方圆桌盲审分拣
-                session.step2 = draft_skeleton_and_run_roundtable(
-                    session.boundary,
-                    session.pillar_states,
-                    self.registry,
-                )
+            with self._lock:
+                session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
+                session.step2 = step2_copy
                 session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
-                self.store.append_event(
-                    session,
-                    "STEP2_SKELETON_AND_TRIAGE_READY",
-                    payload={
-                        "pile_a_count": len(session.step2.pile_a_proposals),
-                        "pile_b_count": len(session.step2.pile_b_conflicts),
-                    },
-                )
-            self.store.save_session(session)
-            return session
+                if ok:
+                    self._append_event(
+                        session,
+                        "STEP2_REVIEWER_RETRIED",
+                        payload={
+                            "reviewer_role": role,
+                            "succeeded_reviewers": [s.reviewer_role for s in session.step2.submissions],
+                            "proposal_count": sum(
+                                len(s.proposals) for s in session.step2.submissions if s.reviewer_role == role
+                            ),
+                        },
+                    )
+                    if not session.step2.failed_reviewers and len(session.step2.submissions) == len(REVIEWER_ROLES):
+                        self._append_event(
+                            session,
+                            "STEP2_TRIAGE_READY",
+                            payload={
+                                "pile_a_count": len(session.step2.pile_a_proposals),
+                                "pile_b_count": len(session.step2.pile_b_conflicts),
+                            },
+                        )
+                else:
+                    session.step2.last_error = err or "评审重试失败"
+                    self._append_event(
+                        session,
+                        "STEP2_REVIEW_RETRY_FAILED",
+                        payload={"reviewer_role": role, "error": session.step2.last_error},
+                    )
+                self._save_session(session)
+                return session
+        finally:
+            safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
 
     # ------------------------------------------------------------------
     # Step 2 · 堆 A 单步批复 / 堆 B 专场与人类 A/B 裁决 / 2E 合稿验 Diff
@@ -1098,12 +1550,12 @@ class DeliberationEngine:
                 action=action,
                 lead_note=lead_note,
             )
-            self.store.append_event(
+            self._append_event(
                 session,
                 "STEP2_PILE_A_DECIDED",
                 payload=dec.model_dump(mode="json"),
             )
-            self.store.save_session(session)
+            self._save_session(session)
             return session
 
     def step2_resolve_pile_b(
@@ -1121,16 +1573,26 @@ class DeliberationEngine:
                 session = self.get_session(project_id)
                 if session.boundary is None:
                     raise DeliberationError("ERR_STEP0_MISSING", "缺少 Step 0 边界。")
-                conf = resolve_pile_b_conflict(
-                    session.step2,
-                    session.adr_entries,
-                    session.boundary,
-                    self.registry,
-                    conflict_id=conflict_id,
-                    preferred_exit=preferred_exit,
-                    human_choice=human_choice,
-                    emit=emit,
-                )
+                base_token = self._session_token(session)
+                step2_copy = session.step2.model_copy(deep=True)
+                adr_copy = [a.model_copy(deep=True) for a in session.adr_entries]
+                boundary_copy = session.boundary.model_copy(deep=True)
+            # 锁外执行堆 B 协调模型调用
+            conf = resolve_pile_b_conflict(
+                step2_copy,
+                adr_copy,
+                boundary_copy,
+                self.registry,
+                conflict_id=conflict_id,
+                preferred_exit=preferred_exit,
+                human_choice=human_choice,
+                emit=emit,
+            )
+            with self._lock:
+                session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
+                session.step2 = step2_copy
+                session.adr_entries = adr_copy
                 if conf.status == "AWAITING_HUMAN_AB":
                     session.stage = DeliberationStage.STEP2_HUMAN_CHOICE
                 else:
@@ -1138,12 +1600,12 @@ class DeliberationEngine:
                     session.stage = (
                         DeliberationStage.STEP2_HUMAN_CHOICE if any_wait else DeliberationStage.STEP2_SKELETON_REVIEW
                     )
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP2_PILE_B_UPDATED",
                     payload={"conflict_id": conf.conflict_id, "status": conf.status, "exit_type": conf.exit_type, "adr_ref": conf.adr_ref},
                 )
-                self.store.save_session(session)
+                self._save_session(session)
                 return session
         finally:
             safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
@@ -1154,13 +1616,46 @@ class DeliberationEngine:
             with self._lock:
                 session = self.get_session(project_id)
                 max_rev = int(self.config.get("policy", {}).get("max_skeleton_revisions", 2))
+                base_token = self._session_token(session)
+                step2_snapshot = session.step2.model_copy(deep=True)
+                adr_snapshot = [a.model_copy(deep=True) for a in session.adr_entries]
+            # 锁外执行合稿 + 四方复核模型调用（传入副本，失败时不污染磁盘状态）
+            try:
                 diff_rev, frozen = merge_and_verify_skeleton(
-                    session.step2,
-                    session.adr_entries,
+                    step2_snapshot,
+                    adr_snapshot,
                     self.registry,
                     max_revisions=max_rev,
                     emit=emit,
                 )
+            except Exception as exc:
+                code = str(getattr(exc, "code", "ERR_STEP2_MERGE_FAILED") or "ERR_STEP2_MERGE_FAILED")
+                msg = str(getattr(exc, "message", "") or exc)
+                with self._lock:
+                    session = self.get_session(project_id)
+                    self._require_unchanged(session, base_token, project_id)
+                    session.step2.last_error = f"[{code}] {msg}"
+                    self._append_event(
+                        session,
+                        "STEP2_MERGE_FAILED",
+                        payload={"error_code": code, "message": msg},
+                    )
+                    safe_emit(
+                        emit,
+                        "lead_designer",
+                        "",
+                        kind="message",
+                        step="step2",
+                        text=f"合稿复核失败：{msg}",
+                        tag="流程中断",
+                    )
+                    self._save_session(session)
+                raise
+            with self._lock:
+                session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
+                session.step2 = step2_snapshot
+                session.adr_entries = adr_snapshot
                 if frozen:
                     session.stage = DeliberationStage.STEP2_FROZEN
                 else:
@@ -1168,12 +1663,12 @@ class DeliberationEngine:
                     session.stage = (
                         DeliberationStage.STEP2_HUMAN_CHOICE if any_ab else DeliberationStage.STEP2_SKELETON_REVIEW
                     )
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP2_DIFF_VERIFIED",
                     payload={"to_version": diff_rev.to_version, "frozen": frozen, "verdicts": diff_rev.reviewer_verdicts},
                 )
-                self.store.save_session(session)
+                self._save_session(session)
                 return session
         finally:
             safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
@@ -1188,15 +1683,24 @@ class DeliberationEngine:
                 session = self.get_session(project_id)
                 if session.boundary is None or session.step2.frozen_skeleton is None:
                     raise DeliberationError("ERR_STEP3_SKELETON_NOT_FROZEN", "骨架尚未在 Step 2E 冻结，无法执行 Step 3 填肉。")
-                session.step3 = run_step3_tree_fill(
-                    session.boundary,
-                    session.step2.frozen_skeleton,
-                    session.canon_entries,
-                    self.registry,
-                    emit=emit,
-                )
+                base_token = self._session_token(session)
+                boundary_copy = session.boundary.model_copy(deep=True)
+                skeleton_copy = session.step2.frozen_skeleton.model_copy(deep=True)
+                canon_copy = [c.model_copy(deep=True) for c in session.canon_entries]
+            # 锁外执行 Step 3 全部 LLM 填充（历史最长 500s+）
+            new_step3 = run_step3_tree_fill(
+                boundary_copy,
+                skeleton_copy,
+                canon_copy,
+                self.registry,
+                emit=emit,
+            )
+            with self._lock:
+                session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
+                session.step3 = new_step3
                 session.stage = DeliberationStage.STEP3_FILLED
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP3_TREE_FILLED",
                     payload={
@@ -1205,7 +1709,7 @@ class DeliberationEngine:
                         "echoes": sorted(session.step3.understanding_echoes.keys()),
                     },
                 )
-                self.store.save_session(session)
+                self._save_session(session)
                 return session
         finally:
             safe_emit(emit, "lead_designer", "", kind="done", step="step3", text="")
@@ -1227,30 +1731,42 @@ class DeliberationEngine:
                     raise DeliberationError("ERR_STEP4_NOT_READY", "尚未完成 Step 3 填肉归并。")
                 policy = self.config.get("policy", {})
                 round_idx = len(session.step4_reports) + 1
-                report = run_step4_audit(
-                    session.boundary,
-                    session.step2.frozen_skeleton,
-                    session.step3,
-                    session.canon_entries,
-                    session.backlog_ideas,
-                    self.registry,
-                    round_index=round_idx,
-                    max_first_5min_concepts=int(policy.get("max_first_5min_concepts", 3)),
-                    max_anchor_systems=int(policy.get("max_anchor_systems", 2)),
-                    max_patch_rounds=int(policy.get("max_step4_patch_rounds", 2)),
-                    emit=emit,
-                )
+                base_token = self._session_token(session)
+                boundary_copy = session.boundary.model_copy(deep=True)
+                skeleton_copy = session.step2.frozen_skeleton.model_copy(deep=True)
+                step3_copy = session.step3.model_copy(deep=True)
+                canon_copy = [c.model_copy(deep=True) for c in session.canon_entries]
+                backlog_copy = [b.model_copy(deep=True) for b in session.backlog_ideas]
+            # 锁外执行 4A 机械检查 + 4B 体检模型调用
+            report = run_step4_audit(
+                boundary_copy,
+                skeleton_copy,
+                step3_copy,
+                canon_copy,
+                backlog_copy,
+                self.registry,
+                round_index=round_idx,
+                max_first_5min_concepts=int(policy.get("max_first_5min_concepts", 3)),
+                max_anchor_systems=int(policy.get("max_anchor_systems", 2)),
+                max_patch_rounds=int(policy.get("max_step4_patch_rounds", 2)),
+                emit=emit,
+            )
+            with self._lock:
+                session = self.get_session(project_id)
+                self._require_unchanged(session, base_token, project_id)
+                # run_step4_audit 可能把 GOLDEN_SPARK 旁路写入 backlog_ideas，需合并回会话
+                session.backlog_ideas = backlog_copy
                 session.step4_reports.append(report)
                 if report.passed or report.fuse_tripped_for_human:
                     session.stage = DeliberationStage.STEP5_AWAITING_SIGNOFF
                 else:
                     session.stage = DeliberationStage.STEP4_AUDITED
-                self.store.append_event(
+                self._append_event(
                     session,
                     "STEP4_AUDITED",
                     payload={"round": round_idx, "passed": report.passed, "fuse_tripped": report.fuse_tripped_for_human, "issues": len(report.issues)},
                 )
-                self.store.save_session(session)
+                self._save_session(session)
                 return session, report
         finally:
             safe_emit(emit, "post_write_auditor", "", kind="done", step="step4", text="")
@@ -1263,6 +1779,27 @@ class DeliberationEngine:
         field_updates: Dict[str, Any],
     ) -> Tuple[DeliberationSession, Step4AuditReport]:
         """仅对真缺口单个树节点打定向补丁 → 重跑 $0 Tree Reduce + 复述 + Step 4 审计（受 2 轮熔断保护）。"""
+        if not isinstance(field_updates, dict):
+            raise DeliberationError("ERR_STEP4_INVALID_PATCH", "field_updates 必须是对象。")
+
+        def _node_error(field_name: str, exc: ValidationError) -> DeliberationError:
+            return DeliberationError(
+                "ERR_STEP4_INVALID_PATCH",
+                f"补丁字段 '{field_name}' 类型或枚举值不合法，已拒绝写入。",
+                {
+                    "tree_path": tree_path,
+                    "field": field_name,
+                    "errors": [
+                        {
+                            "loc": [str(x) for x in e.get("loc", ())],
+                            "msg": str(e.get("msg", "")),
+                            "type": str(e.get("type", "")),
+                        }
+                        for e in exc.errors(include_url=False)
+                    ],
+                },
+            )
+
         with self._lock:
             session = self.get_session(project_id)
             if session.boundary is None or session.step2.frozen_skeleton is None:
@@ -1274,38 +1811,85 @@ class DeliberationEngine:
                     f"已达 Step 4 自动定向补丁上限（{max_rounds} 轮），请移步 Step 5A 由人类导演直接裁决。",
                 )
 
-            patched = False
-            for sf in session.step3.system_fills.values():
-                if sf.tree_path == tree_path or sf.sys_id == tree_path:
-                    for k, v in field_updates.items():
-                        if hasattr(sf, k):
-                            setattr(sf, k, v)
-                        elif hasattr(sf.system_deliverable, k):
-                            setattr(sf.system_deliverable, k, v)
-                    patched = True
-            for wf in session.step3.world_fills.values():
-                if wf.tree_path == tree_path or wf.scene_id == tree_path:
-                    for k, v in field_updates.items():
-                        if hasattr(wf, k):
-                            setattr(wf, k, v)
-                    patched = True
-            if not patched:
+            # SUP-10：在深拷贝候选上应用补丁并逐节点做 pydantic 校验，非法值绝不落盘
+            candidate = session.model_copy(deep=True)
+            sys_keys = [
+                key
+                for key, sf in candidate.step3.system_fills.items()
+                if sf.tree_path == tree_path or sf.sys_id == tree_path
+            ]
+            world_keys = [
+                key
+                for key, wf in candidate.step3.world_fills.items()
+                if wf.tree_path == tree_path or wf.scene_id == tree_path
+            ]
+            if not sys_keys and not world_keys:
                 raise DeliberationError("ERR_STEP4_NODE_NOT_FOUND", f"未定位到树节点 '{tree_path}'。")
 
-            session.step4_patch_rounds += 1
-            tree_reduce(session.boundary, session.step2.frozen_skeleton, session.step3)
-            generate_whole_table_echoes(session.boundary, session.step3, self.registry)
-            for d, echo in session.step3.understanding_echoes.items():
-                if d in session.step3.reduced_requirements:
-                    session.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
+            for key in sys_keys:
+                sf = candidate.step3.system_fills[key]
+                data = sf.model_dump(mode="json")
+                for field_name, value in field_updates.items():
+                    if field_name in SystemNodeFill.model_fields:
+                        data[field_name] = value
+                    elif field_name in DeliverableDraft.model_fields:
+                        data["system_deliverable"][field_name] = value
+                    else:
+                        raise DeliberationError(
+                            "ERR_STEP4_INVALID_PATCH",
+                            f"不支持的补丁字段 '{field_name}'。",
+                            {"tree_path": tree_path, "field": field_name},
+                        )
+                try:
+                    candidate.step3.system_fills[key] = SystemNodeFill.model_validate(data)
+                except ValidationError as exc:
+                    raise _node_error(",".join(str(k) for k in field_updates.keys()), exc) from exc
 
-            self.store.append_event(
-                session,
-                "STEP4_NODE_PATCHED",
-                payload={"tree_path": tree_path, "patch_round": session.step4_patch_rounds},
+            for key in world_keys:
+                wf = candidate.step3.world_fills[key]
+                data = wf.model_dump(mode="json")
+                for field_name, value in field_updates.items():
+                    if field_name in WorldSceneFill.model_fields:
+                        data[field_name] = value
+                    else:
+                        raise DeliberationError(
+                            "ERR_STEP4_INVALID_PATCH",
+                            f"不支持的补丁字段 '{field_name}'。",
+                            {"tree_path": tree_path, "field": field_name},
+                        )
+                try:
+                    candidate.step3.world_fills[key] = WorldSceneFill.model_validate(data)
+                except ValidationError as exc:
+                    raise _node_error(",".join(str(k) for k in field_updates.keys()), exc) from exc
+
+            candidate.step4_patch_rounds += 1
+            # 保存前统一整会话校验，避免落盘后重载触发 ValidationError
+            self._validate_session(
+                candidate,
+                error_code="ERR_STEP4_INVALID_PATCH",
+                message="补丁后的会话未通过 schema 校验，已拒绝写入。",
             )
-            self.store.save_session(session)
-            return self.step4_run_audit(project_id)
+            base_token = self._session_token(session)
+
+        # 锁外执行确定性 Tree Reduce 与整表复述模型调用
+        tree_reduce(candidate.boundary, candidate.step2.frozen_skeleton, candidate.step3)
+        generate_whole_table_echoes(candidate.boundary, candidate.step3, self.registry)
+        for d, echo in candidate.step3.understanding_echoes.items():
+            if d in candidate.step3.reduced_requirements:
+                candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
+        self._validate_session(candidate)
+
+        with self._lock:
+            fresh = self.get_session(project_id)
+            self._require_unchanged(fresh, base_token, project_id)
+            self._append_event(
+                candidate,
+                "STEP4_NODE_PATCHED",
+                payload={"tree_path": tree_path, "patch_round": candidate.step4_patch_rounds},
+            )
+            self._save_session(candidate)
+
+        return self.step4_run_audit(project_id)
 
     def step4_auto_fix(self, project_id: str, *, stream_id: Optional[str] = None) -> Tuple[DeliberationSession, Step4AuditReport]:
         """针对 Step 4 体检红灯问题执行一键自动修复并重检（受 2 轮熔断保护，绝不让用户卡死在体检页）。"""
@@ -1320,7 +1904,7 @@ class DeliberationEngine:
                 raise DeliberationError("ERR_STEP4_NOT_READY", "缺少冻结骨架，无法自动修复。")
             if session.step4_reports and (session.step4_reports[-1].passed or session.step4_reports[-1].fuse_tripped_for_human):
                 session.stage = DeliberationStage.STEP5_AWAITING_SIGNOFF
-                self.store.save_session(session)
+                self._save_session(session)
                 return session, session.step4_reports[-1]
 
             policy = self.config.get("policy", {})
@@ -1329,74 +1913,99 @@ class DeliberationEngine:
                 if session.step4_reports:
                     session.step4_reports[-1].fuse_tripped_for_human = True
                 session.stage = DeliberationStage.STEP5_AWAITING_SIGNOFF
-                self.store.save_session(session)
+                self._save_session(session)
                 return session, session.step4_reports[-1]
+            base_token = self._session_token(session)
+            candidate = session.model_copy(deep=True)
 
-            def _clean_text(val: str) -> str:
-                s = PLACEHOLDER_RE.sub("按当前体验方案执行", val or "")
-                s = HOW_BLACKLIST_RE.sub("交互表现层", s)
-                return s.strip()
+        def _clean_text(val: str) -> str:
+            s = PLACEHOLDER_RE.sub("按当前体验方案执行", val or "")
+            s = HOW_BLACKLIST_RE.sub("交互表现层", s)
+            return s.strip()
 
-            fixes_applied = 0
-            # 1. 清理系统 5 槽位缺失、占位词与底层技术实现黑名单
-            for sf in session.step3.system_fills.values():
-                title = sf.system_deliverable.title or sf.sys_id
-                defaults = {
-                    "entry_trigger": f"玩家进入「{title}」对应情境并触发核心交互时开启。",
-                    "core_rules": f"围绕「{title}」执行核心操作与代价权衡循环。",
-                    "win_exit": f"完成「{title}」当轮目标并推进局势或收获关键反馈。",
-                    "fail_exit": f"在「{title}」中失误或资源失控时承受明确惩罚并进入补救状态。",
-                    "acceptance_oracle": f"玩家可在 10 秒内看懂「{title}」的触发条件、操作反馈与胜负结果。",
-                }
-                for slot_name, fallback in defaults.items():
-                    raw_val = str(getattr(sf, slot_name, "") or "").strip()
-                    cleaned = _clean_text(raw_val) if raw_val else fallback
-                    if cleaned != raw_val:
-                        setattr(sf, slot_name, cleaned)
-                        fixes_applied += 1
-                for d_field in ("title", "deliverable_spec", "acceptance_criteria"):
-                    raw_d = str(getattr(sf.system_deliverable, d_field, "") or "")
-                    cleaned_d = _clean_text(raw_d)
-                    if cleaned_d and cleaned_d != raw_d:
-                        setattr(sf.system_deliverable, d_field, cleaned_d)
-                        fixes_applied += 1
+        def _clean_acceptance(val: Any) -> Tuple[List[str], bool]:
+            """验收标准是 List[str]，必须逐元素清洗并保持列表类型，绝不能 str() 整体替换。"""
+            if isinstance(val, list):
+                cleaned_list = [_clean_text(str(x or "")) for x in val]
+                return cleaned_list, cleaned_list != val
+            # 兼容历史脏数据：若已是字符串则转为单元素列表，保证落盘后仍满足 schema
+            raw = str(val or "")
+            cleaned = _clean_text(raw)
+            return ([cleaned] if cleaned else []), True
 
-            # 2. 清理场景填写与跨部门交付项中的占位词/黑名单
-            for wf in session.step3.world_fills.values():
-                new_beats = [_clean_text(b) for b in wf.emotion_beats]
-                if new_beats != wf.emotion_beats:
-                    wf.emotion_beats = new_beats
+        # 锁外执行清洗、节奏校准、Tree Reduce 与整表复述 LLM 调用
+        fixes_applied = 0
+        # 1. 清理系统 5 槽位缺失、占位词与底层技术实现黑名单
+        for sf in candidate.step3.system_fills.values():
+            title = sf.system_deliverable.title or sf.sys_id
+            defaults = {
+                "entry_trigger": f"玩家进入「{title}」对应情境并触发核心交互时开启。",
+                "core_rules": f"围绕「{title}」执行核心操作与代价权衡循环。",
+                "win_exit": f"完成「{title}」当轮目标并推进局势或收获关键反馈。",
+                "fail_exit": f"在「{title}」中失误或资源失控时承受明确惩罚并进入补救状态。",
+                "acceptance_oracle": f"玩家可在 10 秒内看懂「{title}」的触发条件、操作反馈与胜负结果。",
+            }
+            for slot_name, fallback in defaults.items():
+                raw_val = str(getattr(sf, slot_name, "") or "").strip()
+                cleaned = _clean_text(raw_val) if raw_val else fallback
+                if cleaned != raw_val:
+                    setattr(sf, slot_name, cleaned)
                     fixes_applied += 1
-                for item in wf.deliverables:
-                    for field in ("title", "deliverable_spec", "acceptance_criteria"):
-                        raw_v = str(getattr(item, field, "") or "")
-                        cleaned_v = _clean_text(raw_v)
-                        if cleaned_v and cleaned_v != raw_v:
-                            setattr(item, field, cleaned_v)
-                            fixes_applied += 1
+            for d_field in ("title", "deliverable_spec"):
+                raw_d = str(getattr(sf.system_deliverable, d_field, "") or "")
+                cleaned_d = _clean_text(raw_d)
+                if cleaned_d and cleaned_d != raw_d:
+                    setattr(sf.system_deliverable, d_field, cleaned_d)
+                    fixes_applied += 1
+            cleaned_ac, ac_changed = _clean_acceptance(sf.system_deliverable.acceptance_criteria)
+            if ac_changed:
+                sf.system_deliverable.acceptance_criteria = cleaned_ac
+                fixes_applied += 1
 
-            # 3. 节奏与前 5 分钟概念预算校准
-            clamp_pacing_budget(
-                session.step2.frozen_skeleton,
-                max_first_5min_concepts=int(policy.get("max_first_5min_concepts", 3)),
-                max_anchor_systems=int(policy.get("max_anchor_systems", 2)),
-            )
+        # 2. 清理场景填写与跨部门交付项中的占位词/黑名单
+        for wf in candidate.step3.world_fills.values():
+            new_beats = [_clean_text(b) for b in wf.emotion_beats]
+            if new_beats != wf.emotion_beats:
+                wf.emotion_beats = new_beats
+                fixes_applied += 1
+            for item in wf.deliverables:
+                for field in ("title", "deliverable_spec"):
+                    raw_v = str(getattr(item, field, "") or "")
+                    cleaned_v = _clean_text(raw_v)
+                    if cleaned_v and cleaned_v != raw_v:
+                        setattr(item, field, cleaned_v)
+                        fixes_applied += 1
+                cleaned_ac, ac_changed = _clean_acceptance(item.acceptance_criteria)
+                if ac_changed:
+                    item.acceptance_criteria = cleaned_ac
+                    fixes_applied += 1
 
-            session.step4_patch_rounds += 1
-            tree_reduce(session.boundary, session.step2.frozen_skeleton, session.step3)
-            generate_whole_table_echoes(session.boundary, session.step3, self.registry, emit=emit)
-            for d, echo in session.step3.understanding_echoes.items():
-                if d in session.step3.reduced_requirements:
-                    session.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
+        # 3. 节奏与前 5 分钟概念预算校准
+        clamp_pacing_budget(
+            candidate.step2.frozen_skeleton,
+            max_first_5min_concepts=int(policy.get("max_first_5min_concepts", 3)),
+            max_anchor_systems=int(policy.get("max_anchor_systems", 2)),
+        )
 
-            self.store.append_event(
-                session,
+        candidate.step4_patch_rounds += 1
+        tree_reduce(candidate.boundary, candidate.step2.frozen_skeleton, candidate.step3)
+        generate_whole_table_echoes(candidate.boundary, candidate.step3, self.registry, emit=emit)
+        for d, echo in candidate.step3.understanding_echoes.items():
+            if d in candidate.step3.reduced_requirements:
+                candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
+        self._validate_session(candidate)
+
+        with self._lock:
+            fresh = self.get_session(project_id)
+            self._require_unchanged(fresh, base_token, project_id)
+            self._append_event(
+                candidate,
                 "STEP4_AUTO_FIXED",
-                payload={"patch_round": session.step4_patch_rounds, "fixes_applied": fixes_applied},
+                payload={"patch_round": candidate.step4_patch_rounds, "fixes_applied": fixes_applied},
             )
-            self.store.save_session(session)
-            safe_emit(emit, "lead_designer", "", kind="message", step="step4", text=f"已完成 {fixes_applied} 处自动化完善，交由体检员复检！", tag="修补完成")
-            return self.step4_run_audit(project_id, stream_id=stream_id)
+            self._save_session(candidate)
+        safe_emit(emit, "lead_designer", "", kind="message", step="step4", text=f"已完成 {fixes_applied} 处自动化完善，交由体检员复检！", tag="修补完成")
+        return self.step4_run_audit(project_id, stream_id=stream_id)
 
     # ------------------------------------------------------------------
     # Step 5 · 导演终审首屏 / 采纳 GOLDEN_SPARK / 冻结签发交接包
@@ -1412,7 +2021,7 @@ class DeliberationEngine:
             if item is None:
                 raise DeliberationError("ERR_SPARK_NOT_FOUND", f"未找到灵感提案 {idea_id}。")
             item.adopted_by_human = bool(adopted)
-            self.store.save_session(session)
+            self._save_session(session)
             return session
 
     def step5_freeze_handoff(
@@ -1450,18 +2059,23 @@ class DeliberationEngine:
             )
             session.stage = DeliberationStage.FROZEN
             self._pending_delta_reasons.pop(project_id, None)
-            self.store.append_event(
+            self._append_event(
                 session,
                 "STEP5_HANDOFF_FROZEN",
                 payload={"spec_version": session.spec_version, "handoff_dir": out_dir.as_posix(), "canonical_sha256": canonical_sha},
             )
-            self.store.save_session(session)
+            self._save_session(session)
             return session, out_dir, canonical_sha
 
     # ------------------------------------------------------------------
     # Delta RFC · 基于 .deliberation/ 树源码快照轻量重入升版
     # ------------------------------------------------------------------
     def submit_delta_rfc(self, rfc: DeltaRfcInput) -> DeliberationSession:
+        reasons: Optional[Dict[str, str]] = None
+        boundary_copy: Optional[Step0Boundary] = None
+        p0: Optional[PillarName] = None
+        reg_ang: List[Any] = []
+        wild_ang: List[Any] = []
         with self._lock:
             base_snap = self.store.load_tree_snapshot_session(rfc.project_id, rfc.base_spec_version)
             if base_snap is None:
@@ -1469,6 +2083,9 @@ class DeliberationEngine:
                     "ERR_DELTA_BASE_NOT_FOUND",
                     f"未找到项目 {rfc.project_id} 版本 {rfc.base_spec_version} 的树源码快照，请先完成该版本冻结。",
                 )
+            base_token: Optional[str] = None
+            if self.store.session_path(rfc.project_id).exists():
+                base_token = self._session_token(self.get_session(rfc.project_id))
             new_ver = bump_spec_version(rfc.base_spec_version, rfc.delta_tier)
             session = base_snap.model_copy(deep=True)
             session.parent_version = rfc.base_spec_version
@@ -1482,52 +2099,78 @@ class DeliberationEngine:
 
             if rfc.delta_tier == "TIER_A_LOCAL_TUNING":
                 reasons = apply_tier_a_local_delta(session, rfc)
-                self._pending_delta_reasons[rfc.project_id] = reasons
                 if session.boundary and session.step2.frozen_skeleton:
                     tree_reduce(session.boundary, session.step2.frozen_skeleton, session.step3)
-                    generate_whole_table_echoes(session.boundary, session.step3, self.registry)
-                    for d, echo in session.step3.understanding_echoes.items():
-                        if d in session.step3.reduced_requirements:
-                            session.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
                 session.stage = DeliberationStage.STEP3_FILLED
-                self.store.append_event(
-                    session,
-                    "DELTA_RFC_TIER_A_APPLIED",
-                    payload={"request_id": rfc.request_id, "from": rfc.base_spec_version, "to": new_ver, "impacted": sorted(reasons.keys())},
-                )
-                self.store.save_session(session)
-                # 自动跑一次 Step 4 硬规则审计，通过即直达 Step 5A 等待导演终审签发新版
-                session, _ = self.step4_run_audit(rfc.project_id)
-                return session
-
-            if rfc.delta_tier == "TIER_B_CHAPTER_EXTEND":
+            elif rfc.delta_tier == "TIER_B_CHAPTER_EXTEND":
                 if session.boundary is None:
                     raise DeliberationError("ERR_STEP0_MISSING", "缺少边界定义。")
                 p0 = session.boundary.lead_pillars[0]
                 reg_ang, wild_ang = self._angles_for_pillar(p0)
-                p_state = draw_and_screen_pillar_cards(
-                    session.boundary,
-                    p0,
-                    regular_angles=reg_ang,
-                    wildcard_angles=wild_ang,
-                    registry=self.registry,
-                    reroll_count=1,
-                    upstream_pillar_summary=f"基于 {rfc.base_spec_version} 增量扩展：{rfc.requested_delta}",
-                )
-                session.pillar_states = [p_state]
-                session.active_pillar_index = 0
-                session.stage = DeliberationStage.STEP1_CARD_PICK
+                boundary_copy = session.boundary.model_copy(deep=True)
             else:
                 # TIER_C_CORE_PIVOT：回到 Step 0/1 重新定调，保留历史 ADR 供冲突核查
                 session.stage = DeliberationStage.STEP0_BOUNDARY
 
-            self.store.append_event(
-                session,
-                "DELTA_RFC_STARTED",
-                payload={"request_id": rfc.request_id, "tier": rfc.delta_tier, "from": rfc.base_spec_version, "to": new_ver},
+        # 锁外执行 Delta 相关的整表复述 / 增量抽牌模型调用
+        if rfc.delta_tier == "TIER_A_LOCAL_TUNING":
+            if session.boundary and session.step2.frozen_skeleton:
+                generate_whole_table_echoes(session.boundary, session.step3, self.registry)
+                for d, echo in session.step3.understanding_echoes.items():
+                    if d in session.step3.reduced_requirements:
+                        session.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
+            assert reasons is not None
+            event_type = "DELTA_RFC_TIER_A_APPLIED"
+            event_payload = {
+                "request_id": rfc.request_id,
+                "from": rfc.base_spec_version,
+                "to": new_ver,
+                "impacted": sorted(reasons.keys()),
+            }
+        elif rfc.delta_tier == "TIER_B_CHAPTER_EXTEND":
+            assert boundary_copy is not None and p0 is not None
+            p_state = draw_and_screen_pillar_cards(
+                boundary_copy,
+                p0,
+                regular_angles=reg_ang,
+                wildcard_angles=wild_ang,
+                registry=self.registry,
+                reroll_count=1,
+                upstream_pillar_summary=f"基于 {rfc.base_spec_version} 增量扩展：{rfc.requested_delta}",
             )
-            self.store.save_session(session)
-            return session
+            session.pillar_states = [p_state]
+            session.active_pillar_index = 0
+            session.stage = DeliberationStage.STEP1_CARD_PICK
+            event_type = "DELTA_RFC_STARTED"
+            event_payload = {"request_id": rfc.request_id, "tier": rfc.delta_tier, "from": rfc.base_spec_version, "to": new_ver}
+        else:
+            event_type = "DELTA_RFC_STARTED"
+            event_payload = {"request_id": rfc.request_id, "tier": rfc.delta_tier, "from": rfc.base_spec_version, "to": new_ver}
+
+        self._validate_session(session)
+        with self._lock:
+            if base_token is None:
+                if self.store.session_path(rfc.project_id).exists():
+                    raise DeliberationError(
+                        "ERR_CONCURRENT_MODIFICATION",
+                        f"项目 {rfc.project_id} 在 Delta RFC 执行期间已被创建/修改，本次提交已中止以避免覆盖。",
+                        {"project_id": rfc.project_id},
+                    )
+            else:
+                fresh = self.get_session(rfc.project_id)
+                self._require_unchanged(fresh, base_token, rfc.project_id)
+            if rfc.delta_tier == "TIER_A_LOCAL_TUNING" and reasons is not None:
+                self._pending_delta_reasons[rfc.project_id] = reasons
+            self._append_event(
+                session,
+                event_type,
+                payload=event_payload,
+            )
+            self._save_session(session)
+        if rfc.delta_tier == "TIER_A_LOCAL_TUNING":
+            # 自动跑一次 Step 4 硬规则审计，通过即直达 Step 5A 等待导演终审签发新版
+            session, _ = self.step4_run_audit(rfc.project_id)
+        return session
 
     def list_handoff_files(self, project_id: str) -> List[Dict[str, Any]]:
         session = self.get_session(project_id)

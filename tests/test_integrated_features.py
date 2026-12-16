@@ -218,7 +218,7 @@ class TestIntegratedFeatures(unittest.TestCase):
             root = Path(tmp)
             # 1. 启动独立 HTTP 协议桥 L3 执行服务器
             exec_rt = StandaloneExecutionRuntime(
-                {"state_root": str(root / "exec"), "execution_http_bridge": True},
+                {"state_root": str(root / "exec"), "execution_http_bridge": True, "handoff_root": str(root / "handoff")},
                 base_dir=REPO_ROOT,
                 force_mock=True,
             )
@@ -239,7 +239,7 @@ class TestIntegratedFeatures(unittest.TestCase):
                 "state_root": str(root / "orch"),
                 "workspace_root": str(root / "ws"),
                 "execution_url": exec_url,
-                "test_mode": {"all_workers_mock": True},
+                "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
             }
             d_eng = DeliberationEngine(d_cfg, base_dir=REPO_ROOT, force_mock=True)
             o_eng = OrchestratorEngine(o_cfg, base_dir=REPO_ROOT, force_mock=True)
@@ -263,6 +263,10 @@ class TestIntegratedFeatures(unittest.TestCase):
                     self.assertEqual(c, 200, f"GET {p} failed")
                 c, st = _http_json(f"{studio_base}/api/studio/status")
                 self.assertEqual(c, 200)
+                self.assertEqual(st.get("mode"), "mock", st)
+                self.assertTrue(st.get("deliberation_mock"), st)
+                self.assertTrue(st.get("orchestrator_mock"), st)
+                self.assertTrue(st.get("execution_mock"), st)
                 self.assertTrue(st["execution"]["connected"])
                 self.assertIn("engine_plugins_summary", st)
                 self.assertIn("models_summary", st)
@@ -357,6 +361,8 @@ class TestIntegratedFeatures(unittest.TestCase):
                 )
                 self.assertEqual(c, 200, rec)
                 self.assertEqual(rec["verdict"], "TECH_ACCEPTED", rec)
+                self.assertEqual(rec.get("verification_mode"), "mock", rec)
+                self.assertEqual((rec.get("build_smoke") or {}).get("result"), "NOT_RUN", rec)
 
                 c, act = _http_json(
                     f"{studio_base}/orchestrator/api/projects/{pid}/execution/activate",
@@ -409,7 +415,7 @@ class TestIntegratedFeatures(unittest.TestCase):
                         "workspace_root": str(root / "ws"),
                         "execution_url": exec_url,
                         "shared_blob_dir": str(shared_dir),
-                        "test_mode": {"all_workers_mock": True},
+                        "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
                     },
                     base_dir=REPO_ROOT,
                     force_mock=True,
@@ -444,6 +450,8 @@ class TestIntegratedFeatures(unittest.TestCase):
                 self.assertIn("TG-BOOTSTRAP-TECH", synced["received_deliveries"])
                 rec = o_eng.receive_e8_package(pid, "TG-BOOTSTRAP-TECH")
                 self.assertEqual(rec["verdict"], "TECH_ACCEPTED", rec)
+                self.assertEqual(rec.get("verification_mode"), "mock", rec)
+                self.assertEqual((rec.get("build_smoke") or {}).get("result"), "NOT_RUN", rec)
                 act = o_eng.activate_milestone(pid, "TG-BOOTSTRAP-TECH")
                 self.assertEqual(act["status"], "MILESTONE_ACTIVE")
 
