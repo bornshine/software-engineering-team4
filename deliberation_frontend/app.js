@@ -912,7 +912,9 @@
           const sel = $("s0-engine-plugin");
           if (!sel || !data || !Array.isArray(data.plugins)) return;
           const enabled = data.plugins.filter((p) => p.enabled !== false);
-          sel.innerHTML = `<option value="">自动（默认：${esc(data.default_plugin_id || "web-canvas-ts")}）</option>` +
+          const active = (data.plugins || []).find((p) => p.plugin_id === data.default_plugin_id);
+          const activeLabel = active?.manifest?.name || data.default_plugin_id || "web-canvas-ts";
+          sel.innerHTML = `<option value="">自动（当前技术栈：${esc(activeLabel)}）</option>` +
             enabled.map((p) => `<option value="${esc(p.plugin_id)}">${esc(p.manifest?.name || p.plugin_id)}</option>`).join("");
         })
         .catch(() => {});
@@ -3136,6 +3138,19 @@
             renderAll();
             emitL1State();
           }
+        } else if (msg.type === "studio:plugins-updated") {
+          fetch("/api/studio/engine-plugins?probe=0")
+            .then((r) => (r.ok ? r.json() : null))
+            .then((data) => {
+              const sel = $("s0-engine-plugin");
+              if (!sel || !data || !Array.isArray(data.plugins)) return;
+              const enabled = data.plugins.filter((p) => p.enabled !== false);
+              const active = data.plugins.find((p) => p.plugin_id === data.default_plugin_id);
+              const activeLabel = active?.manifest?.name || data.default_plugin_id || "web-canvas-ts";
+              sel.innerHTML = `<option value="">自动（当前技术栈：${esc(activeLabel)}）</option>` +
+                enabled.map((p) => `<option value="${esc(p.plugin_id)}">${esc(p.manifest?.name || p.plugin_id)}</option>`).join("");
+            })
+            .catch(() => {});
         } else if (msg.type === "studio:request-state") {
           emitL1State();
         }

@@ -862,6 +862,31 @@
         const m = p.manifest || {};
         const env = p.environment || {};
         const caps = m.capabilities || {};
+        const mcpRequired = m.mcp_required === true || env.mcp_required === true;
+        const engineDetected = env.detected === true || Boolean(env.executable_path);
+        const mcpConnected = Boolean(env.mcp_installed && env.mcp_server_running && env.mcp_editor_connected);
+        const mcpSummary = !env.mcp_installed
+          ? "未安装 / 未检测到（无法控制 Godot；本插件不会代替用户安装或配置 MCP）"
+          : !env.mcp_server_running
+            ? "已安装但 MCP 服务未运行（请在 Godot 编辑器中启用 Godot AI 插件）"
+            : !env.mcp_editor_connected
+              ? "MCP 服务运行中，但当前未连接 Godot 编辑器（请用已安装并启用 Godot AI 插件的项目打开 Godot）"
+              : `已连接 ${Number(env.mcp_sessions || 0)} 个 Godot 编辑器会话，可通过 MCP 控制 Godot`;
+        const engineHtml = mcpRequired
+          ? `<div class="plugin-env-box">
+              <span class="status-dot ${engineDetected ? "ok" : "warn"}"></span>
+              <strong>Godot 4 引擎</strong>：${engineDetected ? `已检测到 ${esc(env.version || "")} (<code>${esc(env.executable_path)}</code>)` : "未检测到（请安装 Godot 4 或设置 GODOT_BIN）"}
+            </div>
+            <div class="plugin-env-box">
+              <span class="status-dot ${mcpConnected ? "ok" : "warn"}"></span>
+              <strong>Godot AI MCP 插件（必需）</strong>：${esc(mcpSummary)}${env.mcp_endpoint ? ` · <code>${esc(env.mcp_endpoint)}</code>` : ""}
+              <div style="margin-top:4px; color:var(--text-sub); font-size:12px; line-height:1.5;">${esc(env.mcp_note || m.mcp_note || "Godot 插件必须经用户自行安装的 Godot AI MCP 插件才能控制 Godot 编辑器。")}</div>
+            </div>`
+          : `<div class="plugin-env-box">
+              <span class="status-dot ${env.detected ? "ok" : "warn"}"></span>
+              <strong>${esc(env.tool_name || m.engine_family || "引擎环境")}</strong>：
+              ${env.detected ? `已检测到本机工具链 ${esc(env.version || "")} (<code>${esc(env.executable_path)}</code>)` : `未检测到本机 CLI（${esc(env.install_hint || env.notes || "仅使用代码/资产模板生成")}）`}
+            </div>`;
         return `
           <article class="plugin-card ${p.is_default ? "is-default" : ""}">
             <div class="sp-card-head">
@@ -870,7 +895,7 @@
                 <div class="panel-sub" style="font-family:var(--font-mono);">${esc(p.plugin_id)} · v${esc(m.version || "0.1.0")} · ${esc(m.author || "community")}</div>
               </div>
               <div style="display:flex; gap:6px; align-items:center;">
-                ${p.is_default ? `<span class="chip gold">默认引擎</span>` : ""}
+                ${p.is_default ? `<span class="chip gold">当前技术栈</span>` : ""}
                 <span class="chip ${p.source === "builtin" ? "ok" : "cli"}">${p.source === "builtin" ? "内置参考" : "外部插件"}</span>
               </div>
             </div>
@@ -882,21 +907,21 @@
               ${(caps.dimensions || []).map((d) => `<span class="chip">${esc(d.toUpperCase())}</span>`).join("")}
               ${caps.headless_replay ? `<span class="chip ok">支持无头回放</span>` : ""}
               ${caps.auto_build ? `<span class="chip ok">支持自动构建</span>` : ""}
+              ${mcpRequired ? `<span class="chip ok">经 Godot AI MCP 控制</span><span class="chip">不代装 MCP</span>` : ""}
             </div>
-            <div class="plugin-env-box">
-              <span class="status-dot ${env.detected ? "ok" : "warn"}"></span>
-              <strong>${esc(env.tool_name || m.engine_family || "引擎环境")}</strong>：
-              ${env.detected ? `已检测到本机工具链 ${esc(env.version || "")} (<code>${esc(env.executable_path)}</code>)` : `未检测到本机 CLI（${esc(env.install_hint || env.notes || "仅使用代码/资产模板生成")}）`}
+            ${engineHtml}
+            <div class="panel-sub" style="margin:2px 0 0;">
+              状态：${p.enabled ? (p.is_default ? "已启用 · 当前自动选用的技术栈（新项目未指定引擎时直接使用它开始制作）" : "已启用 · 可在需要时点击「设为当前技术栈」切换") : "未启用 · 启用后系统会自动选用该技术栈"}
             </div>
             <div class="panel-actions" style="justify-content:flex-end;">
               ${
                 !p.is_default && p.enabled
-                  ? `<button type="button" class="studio-btn btn-xs gold-outline" data-ep-default="${esc(p.plugin_id)}">设为默认引擎</button>`
+                  ? `<button type="button" class="studio-btn btn-xs gold-outline" data-ep-default="${esc(p.plugin_id)}">设为当前技术栈</button>`
                   : ""
               }
               ${
                 p.plugin_id !== "web-canvas-ts"
-                  ? `<button type="button" class="studio-btn btn-xs" data-ep-toggle="${esc(p.plugin_id)}" data-ep-next="${p.enabled ? "0" : "1"}">${p.enabled ? "停用插件" : "启用插件"}</button>`
+                  ? `<button type="button" class="studio-btn btn-xs" data-ep-toggle="${esc(p.plugin_id)}" data-ep-next="${p.enabled ? "0" : "1"}">${p.enabled ? "停用插件" : "启用并选用"}</button>`
                   : ""
               }
             </div>
@@ -935,7 +960,7 @@
         <div class="panel-header">
           <div>
             <h2>游戏引擎插件模块（可扩展热插拔架构）</h2>
-            <p class="panel-sub">其他开发者只需将具体引擎插件放入 <code>plugins/engines/&lt;plugin-id&gt;/</code>（包含 <code>plugin.yaml</code> 与 <code>plugin.py</code>），点击刷新即可无缝接入三层工作台。开发文档：<code>${esc(data.sdk_doc || "docs/ENGINE_PLUGIN_SDK.md")}</code></p>
+            <p class="panel-sub">引擎插件是<strong>执行层的引擎适配器</strong>。其中 Godot 插件用于让本系统控制 Godot 软件，<strong>必须经用户自行安装并启用的 Godot AI MCP 插件（addons/godot_ai）才能操作 Godot 编辑器</strong>：本平台不会代为安装、启用或配置 MCP；未安装或未连接编辑器时面板会如实显示为不可操作。其他开发者只需将具体引擎插件放入 <code>plugins/engines/&lt;plugin-id&gt;/</code>（包含 <code>plugin.yaml</code> 与 <code>plugin.py</code>），点击刷新即可接入。<strong>启用任一引擎插件后，系统会自动把它设为当前技术栈</strong>。开发文档：<code>${esc(data.sdk_doc || "docs/ENGINE_PLUGIN_SDK.md")}</code></p>
           </div>
           <div class="panel-actions">
             <button type="button" class="studio-btn" id="ep-reload" ${state.pluginBusy ? "disabled" : ""}>↻ 刷新扫描插件</button>
@@ -1032,7 +1057,7 @@
           });
           await refreshStudioStatus();
           notifyFramesPluginsChanged();
-          toast(`已将 ${btn.dataset.epDefault} 设为默认游戏引擎`, "ok");
+          toast(`已将 ${btn.dataset.epDefault} 设为当前游戏技术栈`, "ok");
           renderPluginsPanel();
         } catch (err) {
           toast(err.message, "err");
@@ -1043,13 +1068,15 @@
     root.querySelectorAll("[data-ep-toggle]").forEach((btn) => {
       btn.onclick = async () => {
         try {
+          const enabling = btn.dataset.epNext === "1";
           state.pluginData = await apiPost("/api/studio/engine-plugins/configure", {
             action: "set_enabled",
             plugin_id: btn.dataset.epToggle,
-            enabled: btn.dataset.epNext === "1",
+            enabled: enabling,
           });
           await refreshStudioStatus();
           notifyFramesPluginsChanged();
+          toast(enabling ? `已启用并自动选用 ${btn.dataset.epToggle} 技术栈，新项目将直接用它开始制作` : `已停用 ${btn.dataset.epToggle}`, "ok");
           renderPluginsPanel();
         } catch (err) {
           toast(err.message, "err");

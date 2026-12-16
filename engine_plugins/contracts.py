@@ -53,6 +53,16 @@ class EngineEnvironmentStatus(BaseModel):
     missing_tools: List[str] = Field(default_factory=list)
     install_hint: str = ""
     notes: str = ""
+    # 外部桥接状态：例如 Godot 插件必须通过用户自行安装的 Godot AI MCP 插件控制 Godot 编辑器，
+    # 本平台不会代为安装/配置 MCP；未安装时如实标记，不能假装可操作。
+    integration_mode: str = ""
+    mcp_required: bool = False
+    mcp_installed: bool = False
+    mcp_server_running: bool = False
+    mcp_editor_connected: bool = False
+    mcp_sessions: int = 0
+    mcp_endpoint: str = ""
+    mcp_note: str = ""
 
 
 class EnginePluginManifest(BaseModel):

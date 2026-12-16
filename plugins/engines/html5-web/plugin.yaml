@@ -1,0 +1,29 @@
+schema_version: engine_plugin/v1
+plugin_id: html5-web
+name: HTML5 Web (Canvas 2D / Vanilla JS)
+version: 1.0.0
+engine_family: web
+description: 使用原生 HTML5 + ES Modules + Canvas 2D 制作零构建、浏览器直接试玩的 2D 游戏，内置本地静态服务器与 Node 无头验收脚本。
+author: software-engineering-team4
+homepage: https://developer.mozilla.org/docs/Web/API/Canvas_API
+entry_point: plugin.py:HTML5WebPlugin
+supported_scope_tiers:
+  - micro_2d
+  - indie_stylized_2d
+default_platform: web
+default_language: javascript
+default_render: html5_canvas
+data_format: json
+capabilities:
+  dimensions: ["2d"]
+  headless_replay: true
+  auto_build: true
+  auto_test: true
+  asset_formats: ["svg", "png", "webp"]
+  audio_formats: ["wav", "ogg", "mp3"]
+  script_extensions: [".html", ".js", ".mjs", ".css", ".json"]
+config_schema:
+  render_override:
+    type: string
+    enum: ["html5_canvas", "html5_webgl"]
+    description: 可选覆盖 HTML5 渲染后端（默认 Canvas 2D）

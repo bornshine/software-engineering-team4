@@ -171,6 +171,17 @@ execution_capacity:
 
 完整工种接管、真实模型判责、Worker 池弹性和验收心跳、按件真实模型计费、降标和单件豁免留待后续接入。
 
+### 游戏引擎插件：Godot 4 / HTML5（启用即自动选型）
+
+执行层技术栈由 `engine_plugins/` 插件接口解耦，仓库内置两个面向执行层的插件（默认停用）：
+
+* `plugins/engines/godot4-2d/`：Godot 4（2D / GDScript），**通过用户自行安装并启用的 Godot AI MCP 插件（`addons/godot_ai`）控制 Godot 编辑器**（`mcp_client.py` 实现 streamable HTTP MCP 客户端，`mcp_bridge.py` 提供命令行控制桥）；自动探测本机 Godot 4 CLI（支持 PATH、`GODOT_BIN`、注册表、常见安装目录与磁盘根目录便携版，多版本取最高稳定版，Windows 优先 `*_console.exe`），并生成 `game/project.godot`、`scenes/main.tscn`、`src/main.gd` 与 `tools/*.gd` 无头验收脚本（`--headless --no-header` 输出纯净 JSON 供离线确定性校验）；
+* `plugins/engines/html5-web/`：HTML5 Web（Canvas 2D / Vanilla JS，零构建），自动注入 `game/index.html`、`src/main.js`、本地静态服务器与 Node 无头构建/回放脚本。
+
+在工作台「引擎插件」面板点击「**启用并选用**」（或 `POST /api/studio/engine-plugins/configure` 开启插件）后，系统会自动将该技术栈设为当前选型；之后从第一层送入第二层且未显式指定引擎的项目，会自动生成对应的 `TechProfile`、工程骨架、AI 规范与验收脚本并开始制作。多个插件同时启用时最近启用的生效，停用当前插件会自动回退到其余已启用插件或内置 `web-canvas-ts`。插件开发与扩展说明见 **[docs/ENGINE_PLUGIN_SDK.md](docs/ENGINE_PLUGIN_SDK.md)**。
+
+> **Godot 插件必须走 Godot AI MCP**：本平台的 Godot 插件是本系统控制 Godot 软件的工具，**必须经用户自行安装并启用的 Godot AI MCP 插件（`addons/godot_ai`）才能操作 Godot 编辑器**，没有 MCP 就无法操作；本平台**不会替用户安装、启用或配置 MCP**，也不会修改用户项目的 `addons/` 或 `project.godot`。面板会分别如实展示 Godot 引擎与 MCP 状态（未安装 / 服务未运行 / 未连接编辑器 / 已连接会话）；控制工具 `python plugins/engines/godot4-2d/mcp_bridge.py <status|sessions|launch|call>` 可查询状态并通过 MCP 控制 Godot（建脚本、改场景、运行游戏、截图、读日志等）。执行层 L2/L3 核心代码未做改动。
+
 ## 仓库核心文档与课程基线清单
 
 | 文档路径 | 角色 / 状态 | 说明 |
@@ -209,6 +220,8 @@ software-engineering-team4/
 │   ├── server.py / service.py / remote.py                 # 独立 L3 HTTP 服务、SQLite 状态机与 HMAC v2 传输
 │   ├── ai.py / asset_synth.py / mock_producer.py          # 执行 AI Roster、确定性 SVG/WAV 合成器与离线 Mock 生产者
 │   └── config.py / plan.py / capacity.py / revision.py / rework.py / artifacts.py
+├── engine_plugins/                                        # 游戏引擎插件接口、注册中心与内置 web-canvas-ts 参考插件
+├── plugins/engines/                                       # 外部引擎插件（godot4-2d / html5-web / _template 脚手架）
 ├── studio/ & studio_frontend/                             # 统一门户与反向代理桥接
 ├── frontend/ & deliberation_frontend/                     # 可视化控制台前端
 ├── examples/execution/                                    # 执行模板（template.yaml / xiyou.yaml / xiyou_v2_full.yaml）

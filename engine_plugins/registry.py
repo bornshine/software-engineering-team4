@@ -62,6 +62,10 @@ class EnginePluginRegistry:
         self._programmatic: Dict[str, GameEnginePlugin] = {}
         self._load_errors: List[Dict[str, Any]] = []
         self._disabled_ids: set[str] = set()
+        # 显式启用过的插件顺序（后启用者优先），用于“启用即自动选用该技术栈”与停用回退。
+        self._enabled_ids: List[str] = []
+        self._legacy_external_enabled = False
+        self._user_selected_default = False
         self.default_plugin_id: str = DEFAULT_ENGINE_PLUGIN_ID
         self._load_settings()
         if auto_discover:
@@ -99,6 +103,22 @@ class EnginePluginRegistry:
                     self.default_plugin_id = data["default_plugin_id"].strip().lower()
                 if isinstance(data.get("disabled_ids"), list):
                     self._disabled_ids = {str(x).strip().lower() for x in data["disabled_ids"] if str(x).strip()}
+                if isinstance(data.get("enabled_ids"), list):
+                    seen: List[str] = []
+                    for x in data["enabled_ids"]:
+                        clean = str(x).strip().lower()
+                        if clean and clean not in seen:
+                            seen.append(clean)
+                    self._enabled_ids = seen
+                    self._legacy_external_enabled = False
+                else:
+                    # 兼容旧版设置文件（仅记录 disabled_ids，外部插件默认启用）
+                    self._legacy_external_enabled = True
+                explicit = data.get("user_selected_default")
+                if isinstance(explicit, bool):
+                    self._user_selected_default = explicit
+                elif self.default_plugin_id != DEFAULT_ENGINE_PLUGIN_ID:
+                    self._user_selected_default = True
         except Exception:
             pass
 
@@ -108,13 +128,22 @@ class EnginePluginRegistry:
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "default_plugin_id": self.default_plugin_id,
+            "enabled_ids": list(self._enabled_ids),
             "disabled_ids": sorted(self._disabled_ids),
+            "user_selected_default": bool(self._user_selected_default),
         }
         tmp = self.settings_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         tmp.replace(self.settings_path)
 
-    def register(self, plugin: GameEnginePlugin, *, source: str = "programmatic", plugin_dir: Optional[Path] = None) -> EnginePluginManifest:
+    def register(
+        self,
+        plugin: GameEnginePlugin,
+        *,
+        source: str = "programmatic",
+        plugin_dir: Optional[Path] = None,
+        enabled: Optional[bool] = None,
+    ) -> EnginePluginManifest:
         if not isinstance(plugin, GameEnginePlugin):
             raise PluginValidationError("ERR_PLUGIN_INVALID_TYPE", "插件实例必须继承自 GameEnginePlugin。")
         meta = plugin.manifest()
@@ -123,15 +152,37 @@ class EnginePluginRegistry:
         with self._lock:
             if source == "programmatic":
                 self._programmatic[meta.plugin_id] = plugin
-            enabled = True if meta.plugin_id == DEFAULT_ENGINE_PLUGIN_ID else (meta.plugin_id not in self._disabled_ids)
+            if enabled is None:
+                if meta.plugin_id == DEFAULT_ENGINE_PLUGIN_ID:
+                    enabled = True
+                elif meta.plugin_id in self._disabled_ids:
+                    enabled = False
+                elif source in ("programmatic", "entrypoint"):
+                    enabled = True
+                elif self._legacy_external_enabled:
+                    enabled = True
+                else:
+                    # 外部引擎插件默认停用，用户在插件面板显式“启用”后才会自动选用其技术栈。
+                    enabled = meta.plugin_id in self._enabled_ids
             self._plugins[meta.plugin_id] = RegisteredEnginePlugin(
                 plugin=plugin,
                 manifest=meta,
                 source=source,
                 plugin_dir=plugin_dir,
-                enabled=enabled,
+                enabled=bool(enabled),
             )
         return meta
+
+    def _pick_fallback_default_locked(self) -> str:
+        """在没有有效默认选择时，优先回退到最近启用且仍启用的外部插件，否则内置兜底。"""
+        for pid in reversed(self._enabled_ids):
+            entry = self._plugins.get(pid)
+            if entry is not None and entry.enabled:
+                return pid
+        builtin = self._plugins.get(DEFAULT_ENGINE_PLUGIN_ID)
+        if builtin is not None and builtin.enabled:
+            return DEFAULT_ENGINE_PLUGIN_ID
+        return DEFAULT_ENGINE_PLUGIN_ID
 
     def _load_manifest_file(self, folder: Path) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
         for fname in ("plugin.yaml", "plugin.yml", "plugin.json"):
@@ -240,7 +291,8 @@ class EnginePluginRegistry:
                 pass
 
             if self.default_plugin_id not in self._plugins or not self._plugins[self.default_plugin_id].enabled:
-                self.default_plugin_id = DEFAULT_ENGINE_PLUGIN_ID
+                self._user_selected_default = False
+                self.default_plugin_id = self._pick_fallback_default_locked()
 
             return self.get_snapshot(probe_env=False)
 
@@ -260,12 +312,26 @@ class EnginePluginRegistry:
             return None
 
     def resolve(self, plugin_id: Optional[str] = None) -> GameEnginePlugin:
-        """解析目标插件；若未指定或不存在/已停用，自动回退到默认插件（web-canvas-ts）。"""
+        """
+        解析目标插件：
+        - 显式传入 ``plugin_id`` 且插件已加载时直接返回（即便之后被停用，已锁定该技术栈的项目仍可继续）；
+        - 未指定时使用当前自动选用的技术栈插件（启用插件即自动选用）；
+        - 不存在/未指定且无可用默认时回退到内置兜底 ``web-canvas-ts``。
+        """
         with self._lock:
-            hit = self.get(plugin_id)
-            if hit is not None:
-                return hit
-            fallback = self.get(self.default_plugin_id) or self.get(DEFAULT_ENGINE_PLUGIN_ID)
+            if plugin_id:
+                explicit = self._plugins.get(str(plugin_id).strip().lower())
+                if explicit is not None:
+                    return explicit.plugin
+            else:
+                hit = self.get(self.default_plugin_id)
+                if hit is not None:
+                    return hit
+            fallback = self.get(self.default_plugin_id)
+            if fallback is None:
+                fallback = self.get(self._pick_fallback_default_locked())
+            if fallback is None:
+                fallback = self.get(DEFAULT_ENGINE_PLUGIN_ID)
             if fallback is not None:
                 return fallback
             # 极端保底
@@ -276,17 +342,27 @@ class EnginePluginRegistry:
     def set_enabled(self, plugin_id: str, enabled: bool) -> Dict[str, Any]:
         clean = (plugin_id or "").strip().lower()
         with self._lock:
-            if clean not in self._plugins:
+            entry = self._plugins.get(clean)
+            if entry is None:
                 raise PluginValidationError("ERR_PLUGIN_NOT_FOUND", f"未找到游戏引擎插件: {clean}")
             if clean == DEFAULT_ENGINE_PLUGIN_ID and not enabled:
                 raise PluginValidationError("ERR_PLUGIN_BUILTIN_REQUIRED", "内置兜底引擎插件 web-canvas-ts 不允许停用。")
-            self._plugins[clean].enabled = bool(enabled)
             if enabled:
+                entry.enabled = True
                 self._disabled_ids.discard(clean)
+                if clean in self._enabled_ids:
+                    self._enabled_ids.remove(clean)
+                self._enabled_ids.append(clean)
+                # 启用插件即视为用户选择该插件作为当前项目的技术栈，后续项目将自动选用它。
+                self.default_plugin_id = clean
+                self._user_selected_default = True
             else:
+                entry.enabled = False
+                self._enabled_ids = [pid for pid in self._enabled_ids if pid != clean]
                 self._disabled_ids.add(clean)
                 if self.default_plugin_id == clean:
-                    self.default_plugin_id = DEFAULT_ENGINE_PLUGIN_ID
+                    self._user_selected_default = False
+                    self.default_plugin_id = self._pick_fallback_default_locked()
             self._save_settings()
             return self.get_snapshot(probe_env=False)
 
@@ -299,6 +375,7 @@ class EnginePluginRegistry:
             if not entry.enabled:
                 raise PluginValidationError("ERR_PLUGIN_DISABLED", f"插件 '{clean}' 已停用，请先启用后再设为默认。")
             self.default_plugin_id = clean
+            self._user_selected_default = True
             self._save_settings()
             return self.get_snapshot(probe_env=False)
 
@@ -317,6 +394,7 @@ class EnginePluginRegistry:
                     {
                         "plugin_id": pid,
                         "is_default": pid == self.default_plugin_id,
+                        "selected": pid == self.default_plugin_id,
                         "enabled": reg.enabled,
                         "source": reg.source,
                         "plugin_dir": str(reg.plugin_dir) if reg.plugin_dir else None,
@@ -327,6 +405,8 @@ class EnginePluginRegistry:
                 )
             return {
                 "default_plugin_id": self.default_plugin_id,
+                "active_plugin_id": self.default_plugin_id,
+                "selection_mode": "explicit" if self._user_selected_default else "auto",
                 "plugin_dirs": [str(d) for d in self.plugin_dirs],
                 "template_dir": str((self.base_dir / "plugins" / "engines" / "_template").resolve()),
                 "sdk_doc": "docs/ENGINE_PLUGIN_SDK.md",
@@ -488,6 +568,14 @@ class {class_name}(GameEnginePlugin):
             f"随后在工作台「引擎插件」面板点击「刷新扫描插件」即可热加载生效。\n",
             encoding="utf-8",
         )
+        # 新生成的脚手架插件立即启用并自动选用，便于马上进入该技术栈的工程生成流程。
+        self._disabled_ids.discard(clean_id)
+        if clean_id in self._enabled_ids:
+            self._enabled_ids.remove(clean_id)
+        self._enabled_ids.append(clean_id)
+        self.default_plugin_id = clean_id
+        self._user_selected_default = True
+        self._save_settings()
         snap = self.reload()
         return {"plugin_id": clean_id, "plugin_dir": str(dest), "snapshot": snap}
 

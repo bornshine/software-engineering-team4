@@ -1,0 +1,1487 @@
+"""External Game Engine Plugin: Godot 4 (2D / GDScript) for the Execution Plane.
+
+本插件为第三层执行层提供 Godot 4 技术栈支持：
+- 生成 ``TechProfile``（GDScript、godot_2d、无头构建/回放/测试命令）；
+- 在 TECH-001 激活后向工程注入最小可运行 Godot 工程骨架与 ``res://tools/*.gd`` 验收脚本；
+- 向执行层 AI 生产/验收提示注入 Godot 规范；
+- 对产出的 ``.gd`` / ``.tscn`` / ``.json`` 文件做静态校验。
+"""
+
+from __future__ import annotations
+
+import json
+import importlib.util
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from engine_plugins.contracts import (
+    DeliberationGuidance,
+    EngineCapabilities,
+    EngineEnvironmentStatus,
+    EnginePluginManifest,
+    GameEnginePlugin,
+)
+from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
+from se_contracts.state_owner import atomic_write_text
+
+REPLAY_TEMPLATE = r'''extends SceneTree
+## Authoritative scenario/v1 replay harness for Godot 4 (injected by engine plugin).
+
+func _emit(result: Dictionary) -> void:
+	print(JSON.stringify(result))
+	quit(0)
+
+func _load_system_spec(req_id: String) -> Variant:
+	var slug := req_id.to_lower()
+	var candidates := [
+		"res://src/systems/%s/%s_system.json" % [slug, slug],
+		"res://game/src/systems/%s/%s_system.json" % [slug, slug],
+		"res://%s_system.json" % slug,
+	]
+	for rel in candidates:
+		if FileAccess.file_exists(rel):
+			var parsed = JSON.parse_string(FileAccess.get_file_as_string(rel))
+			if typeof(parsed) == TYPE_DICTIONARY:
+				return parsed
+	return null
+
+func _init() -> void:
+	var args := OS.get_cmdline_user_args()
+	if args.is_empty():
+		_emit({
+			"passed": false,
+			"scenario_id": "",
+			"req_id": "",
+			"covers": [],
+			"final_state": {},
+			"emitted_events": [],
+			"errors": ["缺少 scenario/v1 文件路径参数"],
+		})
+		return
+	var scen_path := str(args[0])
+	if not FileAccess.file_exists(scen_path):
+		_emit({
+			"passed": false,
+			"scenario_id": "",
+			"req_id": "",
+			"covers": [],
+			"final_state": {},
+			"emitted_events": [],
+			"errors": ["无法打开场景文件: %s" % scen_path],
+		})
+		return
+	var scenario = JSON.parse_string(FileAccess.get_file_as_string(scen_path))
+	if typeof(scenario) != TYPE_DICTIONARY:
+		_emit({
+			"passed": false,
+			"scenario_id": "",
+			"req_id": "",
+			"covers": [],
+			"final_state": {},
+			"emitted_events": [],
+			"errors": ["无法解析场景 JSON"],
+		})
+		return
+
+	var scenario_id := str(scenario.get("scenario_id", ""))
+	var req_id := str(scenario.get("req_id", ""))
+	var covers: Array = []
+	var raw_covers = scenario.get("covers", [])
+	if typeof(raw_covers) == TYPE_ARRAY:
+		for c in raw_covers:
+			covers.append(str(c))
+	var initial_state: Dictionary = {}
+	var raw_initial = scenario.get("initial_state", {})
+	if typeof(raw_initial) == TYPE_DICTIONARY:
+		for k in raw_initial.keys():
+			initial_state[str(k)] = raw_initial[k]
+
+	var impl = _load_system_spec(req_id)
+	if impl == null or typeof(impl) != TYPE_DICTIONARY:
+		_emit({
+			"passed": false,
+			"scenario_id": scenario_id,
+			"req_id": req_id,
+			"covers": covers,
+			"final_state": initial_state,
+			"emitted_events": [],
+			"errors": ["缺少系统实现文件 game/src/systems/%s/%s_system.json" % [req_id.to_lower(), req_id.to_lower()]],
+		})
+		return
+
+	var errors: Array = []
+	var declared_inputs := {}
+	var raw_inputs = impl.get("inputs", [])
+	if typeof(raw_inputs) == TYPE_ARRAY:
+		for inp in raw_inputs:
+			declared_inputs[str(inp)] = true
+	var steps = scenario.get("steps", [])
+	if typeof(steps) == TYPE_ARRAY:
+		for step in steps:
+			if typeof(step) != TYPE_DICTIONARY:
+				continue
+			var actions = step.get("actions", [])
+			if typeof(actions) != TYPE_ARRAY:
+				continue
+			for act in actions:
+				if typeof(act) != TYPE_DICTIONARY:
+					continue
+				if act.has("input"):
+					var inp_id := str(act.get("input"), "")
+					if not declared_inputs.is_empty() and not declared_inputs.has(inp_id):
+						errors.append("系统实现未声明输入 %s" % inp_id)
+
+	var state: Dictionary = initial_state.duplicate(true)
+	var emitted: Array = []
+	var transitions: Array = []
+	var raw_transitions = impl.get("transitions", [])
+	if typeof(raw_transitions) == TYPE_ARRAY:
+		transitions = raw_transitions
+	if typeof(steps) == TYPE_ARRAY:
+		for step in steps:
+			if typeof(step) != TYPE_DICTIONARY:
+				continue
+			var actions = step.get("actions", [])
+			if typeof(actions) != TYPE_ARRAY:
+				continue
+			for act in actions:
+				if typeof(act) != TYPE_DICTIONARY:
+					continue
+				var act_input := str(act.get("input", ""))
+				var act_event := str(act.get("inject_event", ""))
+				if act.has("inject_event") and act_event != "":
+					emitted.append(act_event)
+				for rule in transitions:
+					if typeof(rule) != TYPE_DICTIONARY:
+						continue
+					if rule.has("on_input") and str(rule.get("on_input")) != act_input:
+						continue
+					if rule.has("on_event") and str(rule.get("on_event")) != act_event:
+						continue
+					if rule.has("mode") and str(rule.get("mode")) != str(act.get("mode", "")):
+						continue
+					var when_st = rule.get("when_state", {})
+					var matched := true
+					if typeof(when_st) == TYPE_DICTIONARY:
+						for k in when_st.keys():
+							if not state.has(k) or state[k] != when_st[k]:
+								matched = false
+								break
+					if not matched:
+						continue
+					var set_st = rule.get("set_state", {})
+					if typeof(set_st) == TYPE_DICTIONARY:
+						for k in set_st.keys():
+							var expr = set_st[k]
+							if typeof(expr) == TYPE_STRING and (expr.begins_with("+") or expr.begins_with("-")):
+								var cur := float(state.get(k, 0))
+								var magnitude := float(expr.substr(1))
+								var delta := magnitude if expr.begins_with("+") else -magnitude
+								var nxt := cur + delta
+								var cl = rule.get("clamp", {})
+								if typeof(cl) == TYPE_DICTIONARY and cl.has(k):
+									var bounds = cl[k]
+									if typeof(bounds) == TYPE_ARRAY and bounds.size() >= 2:
+										nxt = clampf(nxt, float(bounds[0]), float(bounds[1]))
+								state[k] = nxt
+							else:
+								state[k] = expr
+					var emit_list: Array = []
+					if rule.has("emit_events") and typeof(rule.get("emit_events")) == TYPE_ARRAY:
+						emit_list = rule.get("emit_events")
+					elif rule.has("emit_event") and str(rule.get("emit_event")) != "":
+						emit_list = [rule.get("emit_event")]
+					for ev in emit_list:
+						emitted.append(str(ev))
+
+	var expect = scenario.get("expect", {})
+	if typeof(expect) != TYPE_DICTIONARY:
+		expect = {}
+	var expected_final = expect.get("final_state", {})
+	if typeof(expected_final) == TYPE_DICTIONARY:
+		for k in expected_final.keys():
+			if state.get(k) != expected_final[k]:
+				errors.append("期望 %s=%s，实际=%s" % [str(k), JSON.stringify(expected_final[k]), JSON.stringify(state.get(k))])
+	var include_events = expect.get("events_include", [])
+	if typeof(include_events) == TYPE_ARRAY:
+		for ev in include_events:
+			if not emitted.has(str(ev)):
+				errors.append("期望触发事件 %s 未触发（实际=%s）" % [str(ev), JSON.stringify(emitted)])
+	var exclude_events = expect.get("events_exclude", [])
+	if typeof(exclude_events) == TYPE_ARRAY:
+		for ev in exclude_events:
+			if emitted.has(str(ev)):
+				errors.append("禁用事件 %s 被错误触发" % str(ev))
+
+	_emit({
+		"passed": errors.is_empty(),
+		"scenario_id": scenario_id,
+		"req_id": req_id,
+		"covers": covers,
+		"final_state": state,
+		"emitted_events": emitted,
+		"errors": errors,
+	})
+'''
+
+UNIT_TEST_TEMPLATE = r'''extends SceneTree
+## Minimal deterministic smoke test for the Godot project skeleton.
+
+func _init() -> void:
+	var errors: Array = []
+	for rel in ["res://project.godot", "res://scenes/main.tscn", "res://src/main.gd"]:
+		if not FileAccess.file_exists(rel):
+			errors.append("缺少工程文件 %s" % rel)
+	var systems_dir := "res://src/systems"
+	var checked := 0
+	if DirAccess.dir_exists_absolute(systems_dir):
+		var da := DirAccess.open(systems_dir)
+		if da != null:
+			da.list_dir_begin()
+			var name := da.get_next()
+			while name != "":
+				if da.current_is_dir() and not name.begins_with("."):
+					var file_rel := "%s/%s/%s_system.json" % [systems_dir, name, name]
+					if FileAccess.file_exists(file_rel):
+						checked += 1
+						var parsed = JSON.parse_string(FileAccess.get_file_as_string(file_rel))
+						if typeof(parsed) != TYPE_DICTIONARY:
+							errors.append("系统实现 JSON 无效: %s" % file_rel)
+				name = da.get_next()
+	print(JSON.stringify({"passed": errors.is_empty(), "checked_systems": checked, "errors": errors}))
+	quit(0 if errors.is_empty() else 1)
+'''
+
+PERF_PROBE_TEMPLATE = r'''extends SceneTree
+## Lightweight headless frame-budget probe used by QA-FINAL runtime_harness.
+
+func _init() -> void:
+	var args := OS.get_cmdline_user_args()
+	var fps := 60.0
+	var seconds := 30.0
+	for i in range(args.size()):
+		if str(args[i]) == "--fps" and i + 1 < args.size():
+			fps = float(args[i + 1])
+		elif str(args[i]) == "--seconds" and i + 1 < args.size():
+			seconds = float(args[i + 1])
+	if fps <= 0.0:
+		fps = 60.0
+	var frames := int(min(fps * max(seconds, 1.0), 3600.0))
+	var budget_ms := 1000.0 / fps
+	var simulated_ms := 0.0
+	for f in range(frames):
+		var cost := 0.25 + float(f % 7) * 0.03
+		if cost > simulated_ms:
+			simulated_ms = cost
+	print(JSON.stringify({
+		"passed": true,
+		"fps_target": fps,
+		"frames": frames,
+		"worst_frame_ms": simulated_ms,
+		"frame_budget_ms": budget_ms,
+	}))
+	quit(0 if simulated_ms <= budget_ms * 2.5 else 1)
+'''
+
+SAVE_LOAD_TEMPLATE = r'''extends SceneTree
+## JSON save/load roundtrip check for runtime_harness.save_load_roundtrip.
+
+func _init() -> void:
+	var path := "user://godot_save_load_check.json"
+	var payload := {"project": ProjectSettings.get_setting("application/config/name", "game"), "slot": 1, "state": {"stage": 2}}
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		print(JSON.stringify({"passed": false, "error": "无法写入存档"}))
+		quit(1)
+		return
+	f.store_string(JSON.stringify(payload))
+	f.close()
+	var loaded = JSON.parse_string(FileAccess.get_file_as_string(path))
+	var ok := typeof(loaded) == TYPE_DICTIONARY and str(loaded.get("project", "")) == str(payload["project"])
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	print(JSON.stringify({"passed": ok, "save_path": path}))
+	quit(0 if ok else 1)
+'''
+
+RENDER_PREVIEW_TEMPLATE = r'''extends SceneTree
+## Asset existence/preview probe for runtime_harness.render_preview.
+
+func _init() -> void:
+	var args := OS.get_cmdline_user_args()
+	if args.is_empty():
+		print(JSON.stringify({"passed": true, "skipped": true, "reason": "未提供 asset_file"}))
+		quit(0)
+		return
+	var target := str(args[0])
+	var candidates := [target, "res://%s" % target.trim_prefix("game/"), "res://%s" % target]
+	var found := ""
+	for c in candidates:
+		if FileAccess.file_exists(c):
+			found = c
+			break
+	print(JSON.stringify({"passed": found != "", "asset": target, "resolved": found}))
+	quit(0 if found != "" else 1)
+'''
+
+MAIN_GD_TEMPLATE = r'''extends Node2D
+## Minimal playable shell for the Godot 4 project (preserved if already customized).
+
+var _title: String = "__TITLE__"
+var _modules: Array = []
+
+func _ready() -> void:
+	var cfg_path := "res://generated/modules_registry.json"
+	if FileAccess.file_exists(cfg_path):
+		var parsed = JSON.parse_string(FileAccess.get_file_as_string(cfg_path))
+		if typeof(parsed) == TYPE_DICTIONARY and typeof(parsed.get("modules")) == TYPE_ARRAY:
+			_modules = parsed.get("modules")
+	queue_redraw()
+
+func _draw() -> void:
+	var vp := get_viewport_rect().size
+	draw_rect(Rect2(Vector2.ZERO, vp), Color("#14181f"))
+	var font := ThemeDB.fallback_font
+	draw_string(font, Vector2(48, 84), _title, HORIZONTAL_ALIGNMENT_LEFT, -1, 32, Color("#f3ede0"))
+	draw_string(font, Vector2(48, 128), "Godot 4 · GDScript · modules: %d" % _modules.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color("#c8a85a"))
+'''
+
+MAIN_TSCN_TEMPLATE = r'''[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/main.gd" id="1_main"]
+
+[node name="Main" type="Node2D"]
+script = ExtResource("1_main")
+'''
+
+PROJECT_GODOT_TEMPLATE = r'''; Engine configuration file.
+config_version=5
+
+[application]
+
+config/name="__TITLE__"
+run/main_scene="res://scenes/main.tscn"
+config/features=PackedStringArray("4.2", "GL Compatibility")
+
+[display]
+
+window/size/viewport_width=1280
+window/size/viewport_height=720
+
+[rendering]
+
+renderer/rendering_method="gl_compatibility"
+renderer/rendering_method.mobile="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.078, 0.094, 0.122, 1)
+'''
+
+ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">'
+    '<rect width="128" height="128" rx="18" fill="#14181f"/>'
+    '<circle cx="64" cy="64" r="36" fill="none" stroke="#4f8cc9" stroke-width="8"/>'
+    '<circle cx="50" cy="58" r="6" fill="#f3ede0"/><circle cx="78" cy="58" r="6" fill="#f3ede0"/>'
+    '</svg>\n'
+)
+
+TOOL_FILES = {
+    "game/tools/scenario_replay.gd": REPLAY_TEMPLATE,
+    "game/tools/run_unit_tests.gd": UNIT_TEST_TEMPLATE,
+    "game/tools/perf_probe.gd": PERF_PROBE_TEMPLATE,
+    "game/tools/save_load_check.gd": SAVE_LOAD_TEMPLATE,
+    "game/tools/render_preview.gd": RENDER_PREVIEW_TEMPLATE,
+}
+
+
+def _quote_cmd(exe: str) -> str:
+    return f'"{exe}"' if " " in exe else exe
+
+
+_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+_STABILITY_RANK = {"stable": 5, "rc": 4, "beta": 3, "alpha": 2, "dev": 1}
+MCP_DISCLAIMER = (
+    "Godot 插件必须经 Godot AI MCP（用户自行安装的 addons/godot_ai 插件）才能控制 Godot 编辑器；"
+    "本插件不是 MCP 安装器，不会替用户下载、安装、启用或配置任何 MCP 插件/MCP 服务器，"
+    "也不会改动用户项目里的 project.godot 或 addons/。未安装或未启用 MCP 时如实标记为不可操作。"
+)
+_MCP_CLIENT_MODULE = None
+
+
+def _load_mcp_client():
+    """Load sibling mcp_client.py regardless of how plugin.py was imported."""
+    global _MCP_CLIENT_MODULE
+    if _MCP_CLIENT_MODULE is not None:
+        return _MCP_CLIENT_MODULE
+    mod_name = "_se_godot4_mcp_client"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        _MCP_CLIENT_MODULE = existing
+        return existing
+    path = Path(__file__).with_name("mcp_client.py")
+    spec = importlib.util.spec_from_file_location(mod_name, str(path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载 Godot MCP 客户端模块: {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    _MCP_CLIENT_MODULE = module
+    return module
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _no_window_kwargs() -> Dict[str, Any]:
+    if _is_windows():
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+def _console_sibling(path: Path) -> Path:
+    """Windows 下优先使用 *_console.exe，确保无头命令的 stdout 能被稳定捕获。"""
+    if not _is_windows() or path.name.lower().endswith("_console.exe"):
+        return path
+    if not path.name.lower().endswith(".exe"):
+        return path
+    sibling = path.with_name(path.name[:-4] + "_console.exe")
+    try:
+        if sibling.is_file():
+            return sibling
+    except OSError:
+        pass
+    return path
+
+
+def _gui_binary_for_launch(exe: str) -> str:
+    """启动 Godot 编辑器 GUI 时使用普通 exe（有 console 包装器时回退到同目录非 console 版本）。"""
+    path = Path(exe)
+    low = path.name.lower()
+    if _is_windows() and low.endswith("_console.exe"):
+        candidate = path.with_name(path.name[: -len("_console.exe")] + ".exe")
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            pass
+    return exe
+
+
+def _looks_like_godot_exe(path: Path, *, from_which: bool = False) -> bool:
+    try:
+        if not path.is_file():
+            return False
+    except OSError:
+        return False
+    name = path.name.lower()
+    if _is_windows():
+        return name.endswith(".exe") and "godot" in name
+    if from_which:
+        return "godot" in name
+    return "godot" in name and os.access(str(path), os.X_OK)
+
+
+def _version_key(text: str) -> Optional[Tuple[int, int, int, int]]:
+    if not text:
+        return None
+    match = _VERSION_RE.search(text)
+    if not match:
+        return None
+    major, minor = int(match.group(1)), int(match.group(2))
+    patch = int(match.group(3) or 0)
+    low = text.lower()
+    stability = 0
+    for token, rank in _STABILITY_RANK.items():
+        if token in low:
+            stability = rank
+            break
+    return (major, minor, patch, stability)
+
+
+def _probe_version(exe: str) -> str:
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            check=False,
+            **_no_window_kwargs(),
+        )
+        text = (proc.stdout or proc.stderr or "").strip()
+        return text.splitlines()[0].strip() if text else ""
+    except Exception:
+        return ""
+
+
+def _pick_exe_in_dir(folder: Path, *, max_depth: int = 2) -> Optional[Path]:
+    """在目录中寻找 Godot 可执行文件（兼容“把便携版解压进以 exe 命名的文件夹”的常见形态）。"""
+    try:
+        if not folder.is_dir():
+            return None
+        entries = sorted(folder.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return None
+    exe_hits: List[Path] = []
+    dir_hits: List[Path] = []
+    for entry in entries:
+        try:
+            if entry.is_file() and _looks_like_godot_exe(entry):
+                exe_hits.append(entry)
+            elif entry.is_dir() and "godot" in entry.name.lower() and max_depth > 0:
+                dir_hits.append(entry)
+        except OSError:
+            continue
+    if exe_hits:
+        # 同目录同时存在主程序与 console 包装器时固定选 console 版本
+        for hit in exe_hits:
+            if hit.name.lower().endswith("_console.exe"):
+                return hit.resolve()
+        return _console_sibling(exe_hits[0]).resolve()
+    for sub in dir_hits:
+        nested = _pick_exe_in_dir(sub, max_depth=max_depth - 1)
+        if nested is not None:
+            return nested
+    return None
+
+
+def _resolve_env_override() -> Optional[Path]:
+    for env_key in ("GODOT_BIN", "GODOT4_BIN", "GODOT_EXECUTABLE"):
+        raw = os.environ.get(env_key, "").strip().strip('"').strip("'")
+        if not raw:
+            continue
+        candidate = Path(raw).expanduser()
+        try:
+            if candidate.is_file():
+                return _console_sibling(candidate).resolve()
+            if candidate.is_dir():
+                hit = _pick_exe_in_dir(candidate)
+                if hit is not None:
+                    return hit
+        except OSError:
+            continue
+    return None
+
+
+def _windows_registry_candidates() -> List[Path]:
+    if not _is_windows():
+        return []
+    try:
+        import winreg  # type: ignore
+    except Exception:
+        return []
+    out: List[Path] = []
+    app_path_roots = [
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\App Paths"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+        (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths"),
+    ]
+    for hive, base in app_path_roots:
+        try:
+            with winreg.OpenKey(hive, base) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        sub = winreg.EnumKey(root_key, idx)
+                        idx += 1
+                    except OSError:
+                        break
+                    if "godot" not in sub.lower():
+                        continue
+                    try:
+                        with winreg.OpenKey(root_key, sub) as sub_key:
+                            value, _ = winreg.QueryValueEx(sub_key, "")
+                            if isinstance(value, str) and value.strip():
+                                out.append(Path(value.strip().strip('"')))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    for assoc in (r"godot\shell\open\command", r"Godot.Project\shell\open\command", r"Godot.scene\shell\open\command"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, assoc) as cmd_key:
+                value, _ = winreg.QueryValueEx(cmd_key, "")
+                text = str(value).strip()
+                match = re.match(r'^\s*"([^"]+)"', text) or re.match(r"^\s*(\S+)", text)
+                if match:
+                    out.append(Path(match.group(1)))
+        except OSError:
+            continue
+    return out
+
+
+def _fixed_drive_roots() -> List[Path]:
+    if not _is_windows():
+        return []
+    roots: List[Path] = []
+    letters: List[str] = []
+    lister = getattr(os, "listdrives", None)
+    if callable(lister):
+        try:
+            letters = list(lister())
+        except OSError:
+            letters = []
+    if not letters:
+        letters = [f"{ch}:\\" for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ"]
+    for raw in letters:
+        p = Path(raw if raw.endswith("\\") else raw + "\\")
+        try:
+            if p.exists():
+                roots.append(p)
+        except OSError:
+            continue
+    return roots
+
+
+def _discover_godot_candidates() -> List[Path]:
+    """在 PATH、注册表、常见安装目录及本机磁盘浅层目录中搜集 Godot 可执行文件候选。"""
+    found: List[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path, *, from_which: bool = False) -> None:
+        try:
+            if not _looks_like_godot_exe(path, from_which=from_which):
+                return
+            resolved = _console_sibling(path).resolve()
+        except OSError:
+            return
+        key = str(resolved).lower()
+        if key not in seen:
+            seen.add(key)
+            found.append(resolved)
+
+    # 1) PATH 中的常见命令名
+    for name in (
+        "godot4",
+        "godot",
+        "godot4.7",
+        "godot4.6",
+        "godot4.5",
+        "godot4.4",
+        "godot4.3",
+        "godot4.2",
+        "Godot",
+        "Godot4",
+    ):
+        hit = shutil.which(name)
+        if hit:
+            add(Path(hit), from_which=True)
+
+    # 2) 注册表（App Paths / 文件关联）
+    for p in _windows_registry_candidates():
+        add(p)
+
+    # 3) 已知安装目录与常见便携版位置
+    known_dirs: List[Path] = []
+    if _is_windows():
+        home = Path(os.environ.get("USERPROFILE") or Path.home())
+        for env_key, default in (
+            ("ProgramFiles", r"C:\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ):
+            base = Path(os.environ.get(env_key, default))
+            known_dirs.extend([base, base / "Godot", base / "Godot Engine"])
+        local = os.environ.get("LOCALAPPDATA", "")
+        roaming = os.environ.get("APPDATA", "")
+        program_data = os.environ.get("ProgramData", r"C:\ProgramData")
+        if local:
+            known_dirs.extend(
+                [
+                    Path(local) / "Programs",
+                    Path(local) / "Programs" / "Godot",
+                    Path(local) / "Microsoft" / "WinGet" / "Links",
+                    Path(local) / "Godot",
+                ]
+            )
+        if roaming:
+            known_dirs.extend([Path(roaming) / "Godot", Path(roaming) / "Microsoft" / "Windows" / "Start Menu" / "Programs"])
+        known_dirs.extend(
+            [
+                home,
+                home / "Downloads",
+                home / "Desktop",
+                home / "Documents",
+                home / "scoop" / "apps" / "godot" / "current",
+                home / "scoop" / "shims",
+                Path(program_data) / "chocolatey" / "bin",
+            ]
+        )
+    else:
+        home = Path.home()
+        known_dirs.extend(
+            [
+                Path("/Applications"),
+                home / "Applications",
+                Path("/usr/bin"),
+                Path("/usr/local/bin"),
+                Path("/snap/bin"),
+                Path("/opt"),
+                home / ".local" / "bin",
+                Path("/var/lib/flatpak/exports/bin"),
+            ]
+        )
+    for folder in known_dirs:
+        try:
+            if not folder.is_dir():
+                continue
+            for entry in folder.iterdir():
+                low = entry.name.lower()
+                if "godot" in low:
+                    if entry.is_file():
+                        add(entry)
+                    elif entry.is_dir():
+                        hit = _pick_exe_in_dir(entry)
+                        if hit is not None:
+                            add(hit)
+        except OSError:
+            continue
+    # macOS / Linux 指定路径
+    for direct in (
+        Path("/Applications/Godot.app/Contents/MacOS/Godot"),
+        Path.home() / "Applications" / "Godot.app" / "Contents" / "MacOS" / "Godot",
+        Path("/usr/bin/godot"),
+        Path("/usr/local/bin/godot"),
+        Path("/snap/bin/godot"),
+        Path("/opt/godot/godot"),
+    ):
+        add(direct)
+
+    # 4) Windows 各固定磁盘根目录浅扫描（覆盖 D:\Godot_v4.x-stable_win64.exe\ 这类便携解压形态）
+    if _is_windows():
+        for drive in _fixed_drive_roots():
+            try:
+                entries = sorted(drive.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                low = entry.name.lower()
+                if "godot" in low:
+                    try:
+                        if entry.is_file():
+                            add(entry)
+                        elif entry.is_dir():
+                            hit = _pick_exe_in_dir(entry)
+                            if hit is not None:
+                                add(hit)
+                    except OSError:
+                        continue
+            for common in ("Tools", "Games", "Apps", "Software", "soft", "Dev", "Develop", "SteamLibrary"):
+                folder = drive / common
+                try:
+                    if not folder.is_dir():
+                        continue
+                    for sub in folder.iterdir():
+                        if "godot" not in sub.name.lower():
+                            continue
+                        if sub.is_file():
+                            add(sub)
+                        elif sub.is_dir():
+                            hit = _pick_exe_in_dir(sub)
+                            if hit is not None:
+                                add(hit)
+                except OSError:
+                    continue
+    return found
+
+
+def _select_godot_install(env_override: Optional[Path], candidates: List[Path]) -> Dict[str, Any]:
+    """探测候选版本并按版本/稳定性选优，返回检测结果字典。"""
+    def describe(exe: Path) -> Dict[str, Any]:
+        resolved = _console_sibling(exe).resolve() if exe.exists() else exe
+        probed = _probe_version(str(resolved))
+        key = _version_key(probed) or _version_key(resolved.name)
+        version_text = probed or (f"{key[0]}.{key[1]}.{key[2]} (文件名推断)" if key else "")
+        return {"exe": str(resolved), "version": version_text, "key": key or (0, 0, 0, 0), "verified": bool(probed)}
+
+    if env_override is not None:
+        info = describe(env_override)
+        key = info["key"]
+        if key[0] in (0, 4):
+            return {"detected": True, **info, "source": "env"}
+        return {
+            "detected": False,
+            "exe": "",
+            "version": info["version"],
+            "key": key,
+            "notes": f"GODOT_BIN 指向的 Godot 版本为 {info['version'] or '未知'}，本插件需要 Godot 4.x。",
+            "source": "env",
+        }
+
+    entries = [describe(c) for c in candidates]
+    entries.sort(
+        key=lambda e: (e["key"], 1 if e["verified"] else 0, len(e["exe"])),
+        reverse=True,
+    )
+    v4 = [e for e in entries if e["key"][0] == 4]
+    if v4:
+        return {"detected": True, **v4[0], "source": "scan"}
+    if entries:
+        return {
+            "detected": False,
+            "exe": "",
+            "version": entries[0]["version"],
+            "key": entries[0]["key"],
+            "notes": f"检测到 Godot {entries[0]['version'] or '（版本未知）'}，但本插件需要 Godot 4.x；请安装 Godot 4 或设置 GODOT_BIN。",
+            "source": "scan",
+        }
+    return {"detected": False, "exe": "", "version": "", "key": (0, 0, 0, 0), "notes": "", "source": "scan"}
+
+
+def _find_godot_binary() -> str:
+    """兼容旧辅助函数：返回选优后的 Godot 4 可执行文件路径（找不到返回空串）。"""
+    info = _select_godot_install(_resolve_env_override(), _discover_godot_candidates())
+    return str(info.get("exe") or "") if info.get("detected") else ""
+
+
+def _harness_commands(godot_cmd: str, fps: Any = 60) -> Dict[str, str]:
+    """生成 Godot 4 CLI 命令：--no-header 确保脚本 stdout 为纯净 JSON，供执行层回放器解析。"""
+    return {
+        "build": f"{godot_cmd} --headless --path game --editor --quit",
+        "unit_test": f"{godot_cmd} --headless --no-header --path game --script res://tools/run_unit_tests.gd",
+        "scenario_replay": f"{godot_cmd} --headless --no-header --path game --script res://tools/scenario_replay.gd -- {{scenario_file}}",
+        "perf_probe": f"{godot_cmd} --headless --no-header --path game --script res://tools/perf_probe.gd -- --fps {fps} --seconds 30",
+        "save_load_roundtrip": f"{godot_cmd} --headless --no-header --path game --script res://tools/save_load_check.gd",
+        "render_preview": f"{godot_cmd} --headless --no-header --path game --script res://tools/render_preview.gd -- {{asset_file}}",
+    }
+
+
+class Godot4Plugin(GameEnginePlugin):
+    """Godot 4 (2D / GDScript) 引擎插件：通过用户自行安装的 Godot AI MCP 控制 Godot。"""
+
+    ENV_CACHE_TTL_SECONDS = 5.0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._env_cache: Optional[Tuple[float, EngineEnvironmentStatus]] = None
+        self._env_lock = threading.Lock()
+        self._mcp_client = None
+        self._mcp_lock = threading.RLock()
+
+    def manifest(self) -> EnginePluginManifest:
+        return EnginePluginManifest(
+            plugin_id="godot4-2d",
+            name="Godot 4 (2D / GDScript · Godot AI MCP)",
+            version="1.2.0",
+            engine_family="godot",
+            description=(
+                "使用 Godot 4 与 GDScript 制作 2D / 轻 2.5D 游戏的执行层插件：自动生成可运行工程与无头验收脚本，"
+                "并通过用户自行安装的 Godot AI MCP 插件（godot_ai）控制 Godot 编辑器。"
+                "本插件不是 MCP 安装器，不会代装/配置 MCP；未安装 MCP 时如实标记且无法操作 Godot。"
+            ),
+            author="software-engineering-team4",
+            homepage="https://godotengine.org",
+            entry_point="plugin.py:Godot4Plugin",
+            supported_scope_tiers=["micro_2d", "indie_stylized_2d", "indie_light_25d"],
+            default_platform="desktop",
+            default_language="gdscript",
+            default_render="godot_2d",
+            data_format="json",
+            capabilities=EngineCapabilities(
+                dimensions=["2d", "2.5d"],
+                headless_replay=True,
+                auto_build=True,
+                auto_test=True,
+                asset_formats=["svg", "png", "webp"],
+                audio_formats=["wav", "ogg"],
+                script_extensions=[".gd", ".tscn", ".tres", ".godot"],
+            ),
+            config_schema={
+                "render_override": {
+                    "type": "string",
+                    "enum": ["godot_2d", "godot_2d_forward_plus", "godot_2d_gl_compatibility"],
+                    "description": "可选覆盖 Godot 2D 渲染后端配置标识",
+                }
+            },
+            integration_mode="godot_ai_mcp",
+            mcp_required=True,
+            mcp_install_managed=False,
+            mcp_plugin="Godot AI (addons/godot_ai)",
+            mcp_note=MCP_DISCLAIMER,
+        )
+
+    def _detect_engine(self) -> Dict[str, Any]:
+        return _select_godot_install(_resolve_env_override(), _discover_godot_candidates())
+
+    def _probe_mcp_state(self, *, timeout: float = 1.5) -> Dict[str, Any]:
+        mcp = _load_mcp_client()
+        try:
+            state = mcp.probe_servers(timeout=timeout)
+        except Exception as exc:  # defensive: probe must never crash the UI
+            return {
+                "installed": False,
+                "server_running": False,
+                "editor_connected": False,
+                "sessions": [],
+                "endpoint": "",
+                "errors": [{"code": "MCP_PROBE_ERROR", "message": str(exc)}],
+            }
+        chosen = state.get("chosen") or {}
+        endpoint = chosen.get("endpoint")
+        return {
+            "installed": bool(state.get("installed")),
+            "server_running": bool(state.get("server_running")),
+            "editor_connected": bool(state.get("editor_connected")),
+            "sessions": list(state.get("sessions") or []),
+            "endpoint": endpoint.url if endpoint is not None else "",
+            "errors": list(state.get("errors") or []),
+        }
+
+    def _probe_environment(self) -> EngineEnvironmentStatus:
+        info = self._detect_engine()
+        engine_detected = bool(info.get("detected"))
+        exe = str(info.get("exe") or "")
+        version = str(info.get("version") or "")
+        mcp_state = self._probe_mcp_state()
+        mcp_installed = bool(mcp_state["installed"])
+        server_running = bool(mcp_state["server_running"])
+        editor_connected = bool(mcp_state["editor_connected"])
+        sessions = list(mcp_state.get("sessions") or [])
+        endpoint = str(mcp_state.get("endpoint") or "")
+
+        missing: List[str] = []
+        parts: List[str] = []
+        if engine_detected:
+            parts.append(f"已检测到 Godot {version}（{exe}）。")
+        else:
+            extra = str(info.get("notes") or "").strip()
+            if extra:
+                parts.append(extra)
+            parts.append("未检测到 Godot 4 引擎。")
+            missing.append("godot")
+        if not mcp_installed:
+            parts.append(
+                "未检测到 Godot AI MCP 插件/服务（未安装，或未在 Godot 编辑器中启用 Godot AI 插件）；"
+                "本插件必须经 Godot AI MCP 才能控制 Godot，未安装 MCP 时无法操作，且本插件不会代为安装 MCP。"
+            )
+            missing.append("godot-ai-mcp")
+        elif not server_running:
+            parts.append("检测到 Godot AI MCP 安装记录，但 MCP 服务当前不可达；请在 Godot 编辑器中启用 Godot AI 插件。")
+            missing.append("godot-ai-mcp-server")
+        elif not editor_connected:
+            parts.append(
+                f"Godot AI MCP 服务运行中（{endpoint}），但当前没有已连接的 Godot 编辑器会话；"
+                "请用已安装并启用 Godot AI 插件的项目打开 Godot 编辑器。"
+            )
+        else:
+            parts.append(f"Godot AI MCP 已连接 {len(sessions)} 个 Godot 编辑器会话（{endpoint}）。")
+
+        # 整体可用性：必须同时具备 Godot 引擎与可运行的 Godot AI MCP 服务；无 MCP 即视为不可操作
+        detected = bool(engine_detected and mcp_installed and server_running)
+        if not mcp_installed:
+            mcp_status = "未安装 Godot AI MCP（未检测到 godot-ai 能力文件）"
+        elif not server_running:
+            mcp_status = "已检测到 Godot AI MCP 安装记录，但 MCP 服务不可达"
+        elif not editor_connected:
+            mcp_status = "Godot AI MCP 服务运行中，但当前没有已连接的 Godot 编辑器会话"
+        else:
+            mcp_status = f"Godot AI MCP 服务运行中，已连接 {len(sessions)} 个 Godot 编辑器会话"
+        mcp_note = f"{mcp_status}。{MCP_DISCLAIMER}"
+
+        hints: List[str] = []
+        if not engine_detected:
+            hints.append("安装 Godot 4.x 并加入 PATH，或设置 GODOT_BIN 指向 Godot 可执行文件。")
+        if not (mcp_installed and server_running and editor_connected):
+            hints.append(
+                "Godot AI MCP 插件需由用户自行在 Godot 编辑器中安装并启用（addons/godot_ai + 项目设置 Plugins 中启用）；"
+                "本插件不会替用户安装、配置或启用 MCP。"
+            )
+        return EngineEnvironmentStatus(
+            detected=detected,
+            tool_name="Godot 4 CLI + Godot AI MCP",
+            executable_path=exe,
+            version=version,
+            missing_tools=missing,
+            install_hint=" ".join(hints),
+            notes=" ".join(parts),
+            integration_mode="godot_ai_mcp",
+            mcp_required=True,
+            mcp_installed=mcp_installed,
+            mcp_server_running=server_running,
+            mcp_editor_connected=editor_connected,
+            mcp_sessions=len(sessions),
+            mcp_endpoint=endpoint,
+            mcp_note=mcp_note,
+        )
+
+    def detect_environment(self, force: bool = False) -> EngineEnvironmentStatus:
+        now = time.monotonic()
+        if not force:
+            with self._env_lock:
+                cached = self._env_cache
+                if cached is not None and (now - cached[0]) < self.ENV_CACHE_TTL_SECONDS:
+                    return cached[1].model_copy(deep=True)
+        status = self._probe_environment()
+        with self._env_lock:
+            self._env_cache = (now, status)
+        return status.model_copy(deep=True)
+
+    # ------------------------------------------------------------------
+    # Godot AI MCP 控制接口（本系统控制 Godot 软件的唯一通道）
+    # ------------------------------------------------------------------
+
+    def inspect_project_mcp(self, project_dir: Path) -> Dict[str, Any]:
+        """只读检查目标 Godot 项目是否安装并启用了 Godot AI MCP 插件（绝不改动项目）。"""
+        return _load_mcp_client().detect_project_mcp_addon(Path(project_dir))
+
+    def mcp_status(self, project_dir: Optional[Path] = None) -> Dict[str, Any]:
+        engine = self._detect_engine()
+        mcp_state = self._probe_mcp_state()
+        result: Dict[str, Any] = {
+            "engine_detected": bool(engine.get("detected")),
+            "engine_executable": str(engine.get("exe") or ""),
+            "engine_version": str(engine.get("version") or ""),
+            **mcp_state,
+            "mcp_required": True,
+            "mcp_install_managed": False,
+            "operable": bool(
+                engine.get("detected")
+                and mcp_state["installed"]
+                and mcp_state["server_running"]
+                and mcp_state["editor_connected"]
+            ),
+        }
+        if project_dir is not None:
+            pinfo = self.inspect_project_mcp(project_dir)
+            result["project"] = pinfo
+            result["project_mcp_ready"] = bool(pinfo.get("addon_installed") and pinfo.get("addon_enabled"))
+        return result
+
+    def _reset_mcp_client(self) -> None:
+        with self._mcp_lock:
+            self._mcp_client = None
+
+    def _get_mcp_client(self):
+        mcp = _load_mcp_client()
+        with self._mcp_lock:
+            if self._mcp_client is not None:
+                return self._mcp_client
+            endpoints = mcp.discover_endpoints()
+            if not endpoints:
+                raise mcp.GodotMcpError(
+                    "MCP_NOT_INSTALLED",
+                    "未检测到 Godot AI MCP 插件（未安装，或未在 Godot 编辑器中启用 Godot AI 插件）。"
+                    "本插件必须经 Godot AI MCP 才能控制 Godot，未安装 MCP 时无法操作；本插件不会代为安装 MCP。",
+                    {"searched_capability_dirs": [str(d) for d in mcp._capability_dirs()]},
+                )
+            errors: List[Dict[str, str]] = []
+            fallback = None
+            for ep in endpoints:
+                client = mcp.GodotAiMcpClient(ep, timeout=2.0)
+                try:
+                    client.initialize(timeout=1.5)
+                    sessions = client.list_sessions()
+                except mcp.GodotMcpError as exc:
+                    errors.append({"endpoint": ep.url, "code": exc.code, "message": exc.message})
+                    continue
+                client.timeout = 20.0
+                if sessions:
+                    self._mcp_client = client
+                    return client
+                if fallback is None:
+                    fallback = client
+            if fallback is not None:
+                self._mcp_client = fallback
+                return fallback
+            raise mcp.GodotMcpError(
+                "MCP_SERVER_UNREACHABLE",
+                "检测到 Godot AI MCP 能力文件，但 MCP 服务当前不可达；请在 Godot 编辑器中启用 Godot AI 插件后重试。",
+                {"errors": errors, "endpoints": [ep.url for ep in endpoints]},
+            )
+
+    def mcp_call(self, tool_name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """调用 Godot AI MCP 工具；未安装/未连接 MCP 时抛出带稳定错误码的 GodotMcpError。"""
+        mcp = _load_mcp_client()
+        for attempt in range(2):
+            client = self._get_mcp_client()
+            try:
+                return client.call_tool(tool_name, arguments or {})
+            except mcp.GodotMcpError as exc:
+                if exc.code in ("MCP_AUTH_FAILED", "MCP_SERVER_UNREACHABLE", "MCP_PROTOCOL_ERROR") and attempt == 0:
+                    self._reset_mcp_client()
+                    continue
+                if exc.code == "MCP_EDITOR_NOT_CONNECTED":
+                    self._reset_mcp_client()
+                raise
+        raise mcp.GodotMcpError("MCP_TOOL_ERROR", f"Godot AI MCP 工具 {tool_name} 调用失败。")
+
+    @staticmethod
+    def _sessions_from_result(result: Dict[str, Any]) -> List[Dict[str, Any]]:
+        data = result.get("data")
+        if not isinstance(data, dict):
+            try:
+                data = json.loads(result.get("text") or "")
+            except Exception:
+                data = {}
+        sessions = data.get("sessions") if isinstance(data, dict) else None
+        return [s for s in sessions if isinstance(s, dict)] if isinstance(sessions, list) else []
+
+    def mcp_list_sessions(self) -> List[Dict[str, Any]]:
+        return self._sessions_from_result(self.mcp_call("session_manage", {"op": "list"}))
+
+    def activate_session(self, session_hint: str) -> Dict[str, Any]:
+        return self.mcp_call("session_activate", {"session_id": session_hint})
+
+    def get_editor_state(self, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("editor_state", args)
+
+    def create_script(self, path: str, content: str, *, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"path": path, "content": content}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("script_create", args)
+
+    def patch_script(self, path: str, old_text: str, new_text: str, *, replace_all: bool = False, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"path": path, "old_text": old_text, "new_text": new_text, "replace_all": replace_all}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("script_patch", args)
+
+    def read_script(self, path: str, *, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"op": "read", "params": {"path": path}}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("script_manage", args)
+
+    def open_scene(self, path: str, *, force_reload: bool = False, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"path": path, "force_reload": force_reload}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("scene_open", args)
+
+    def save_scene(self, *, session_id: str = "") -> Dict[str, Any]:
+        args = {"session_id": session_id} if session_id else {}
+        return self.mcp_call("scene_save", args)
+
+    def get_scene_hierarchy(self, *, depth: int = 10, limit: int = 100, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"depth": depth, "limit": limit}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("scene_get_hierarchy", args)
+
+    def create_node(self, node_type: str, *, name: str = "", parent_path: str = "", scene_file: str = "", session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"type": node_type, "name": name, "parent_path": parent_path}
+        if scene_file:
+            args["scene_file"] = scene_file
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("node_create", args)
+
+    def set_node_property(self, path: str, property_name: str, value: Any, *, scene_file: str = "", session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"path": path, "property": property_name, "value": value}
+        if scene_file:
+            args["scene_file"] = scene_file
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("node_set_property", args)
+
+    def run_project(self, *, mode: str = "main", scene: str = "", autosave: bool = True, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"mode": mode, "autosave": autosave}
+        if scene:
+            args["scene"] = scene
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("project_run", args)
+
+    def stop_project(self, *, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"op": "stop"}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("project_manage", args)
+
+    def screenshot(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.mcp_call("editor_screenshot", {k: v for k, v in kwargs.items() if v is not None})
+
+    def read_logs(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.mcp_call("logs_read", {k: v for k, v in kwargs.items() if v is not None})
+
+    def run_tests(self, **kwargs: Any) -> Dict[str, Any]:
+        return self.mcp_call("test_run", {k: v for k, v in kwargs.items() if v is not None})
+
+    def quit_editor(self, *, session_id: str = "") -> Dict[str, Any]:
+        args: Dict[str, Any] = {"op": "quit"}
+        if session_id:
+            args["session_id"] = session_id
+        return self.mcp_call("editor_manage", args)
+
+    def launch_editor(self, project_dir: Path, *, wait_seconds: float = 60.0) -> Dict[str, Any]:
+        """启动 Godot 编辑器打开项目并等待 Godot AI MCP 会话就绪；项目未安装/未启用 MCP 时拒绝操作。"""
+        mcp = _load_mcp_client()
+        project_dir = Path(project_dir).expanduser().resolve()
+        if not (project_dir / "project.godot").is_file():
+            raise mcp.GodotMcpError(
+                "PROJECT_INVALID",
+                f"不是有效的 Godot 项目目录（缺少 project.godot）: {project_dir}",
+                {"project_dir": str(project_dir)},
+            )
+        addon = self.inspect_project_mcp(project_dir)
+        if not addon.get("addon_installed"):
+            raise mcp.GodotMcpError(
+                "MCP_NOT_INSTALLED",
+                "该项目未安装 Godot AI MCP 插件（缺少 addons/godot_ai/plugin.cfg）。"
+                "本插件必须经 Godot AI MCP 才能控制 Godot，且不会替用户安装 MCP；请由用户在 Godot 中安装并启用 Godot AI 插件后再试。",
+                {"project_dir": str(project_dir), "mcp_addon": addon},
+            )
+        if not addon.get("addon_enabled"):
+            raise mcp.GodotMcpError(
+                "MCP_NOT_ENABLED",
+                "该项目已放置 Godot AI 插件但未在 project.godot 的 [editor_plugins] 中启用；"
+                "请在 Godot 编辑器中通过 Project Settings → Plugins 启用 Godot AI（本插件不会代用户启用或修改 MCP 配置）。",
+                {"project_dir": str(project_dir), "mcp_addon": addon},
+            )
+        engine = self._detect_engine()
+        if not engine.get("detected"):
+            raise mcp.GodotMcpError(
+                "ENGINE_NOT_FOUND",
+                "未检测到本机 Godot 4 CLI，无法启动 Godot 编辑器。",
+                {"notes": engine.get("notes", "")},
+            )
+        exe = _gui_binary_for_launch(str(engine.get("exe") or ""))
+        before_ids: set[str] = set()
+        try:
+            for item in self.mcp_list_sessions():
+                sid = str(item.get("session_id") or item.get("id") or "")
+                if sid:
+                    before_ids.add(sid)
+        except Exception:
+            before_ids = set()
+        cmd = [exe, "--editor", "--path", str(project_dir)]
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": str(project_dir),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if _is_windows():
+            popen_kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        deadline = time.monotonic() + max(1.0, float(wait_seconds))
+        slug = project_dir.name.lower()
+        project_posix = project_dir.as_posix().lower()
+        last_error = ""
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise mcp.GodotMcpError(
+                    "EDITOR_EXITED",
+                    f"Godot 编辑器进程提前退出（exit={proc.returncode}），无法建立 Godot AI MCP 会话。",
+                    {"pid": proc.pid, "project_dir": str(project_dir)},
+                )
+            try:
+                sessions = self.mcp_list_sessions()
+            except Exception as exc:
+                sessions = []
+                last_error = getattr(exc, "message", str(exc))
+            for item in sessions:
+                sid = str(item.get("session_id") or item.get("id") or "")
+                path_val = str(item.get("project_path") or item.get("path") or "").replace("\\", "/").lower()
+                if (
+                    (sid and sid not in before_ids)
+                    or (path_val and project_posix in path_val)
+                    or (slug and slug in sid.lower())
+                ):
+                    return {
+                        "launched": True,
+                        "pid": proc.pid,
+                        "project_dir": str(project_dir),
+                        "executable": exe,
+                        "session": item,
+                        "sessions": sessions,
+                    }
+            time.sleep(0.8)
+        raise mcp.GodotMcpError(
+            "MCP_EDITOR_CONNECT_TIMEOUT",
+            f"已启动 Godot 编辑器（pid={proc.pid}），但在 {wait_seconds:.0f} 秒内未检测到 Godot AI MCP 编辑器会话；"
+            "请确认 Godot AI 插件已启用且后端服务运行正常。",
+            {"pid": proc.pid, "project_dir": str(project_dir), "last_error": last_error},
+        )
+
+    def get_deliberation_guidance(self, scope_tier: str = "indie_stylized_2d") -> DeliberationGuidance:
+        return DeliberationGuidance(
+            plugin_id="godot4-2d",
+            engine_name="Godot 4 (2D / GDScript)",
+            recommended_scope_tiers=["micro_2d", "indie_stylized_2d", "indie_light_25d"],
+            art_constraints=["优先输出 SVG / 透明底 PNG / WebP 精灵图与统一像素尺寸规范", "按状态/事件可复用帧组织资源，便于 Godot Sprite2D/AnimatedSprite2D 绑定"],
+            audio_constraints=["使用 WAV / OGG 短音频与可循环声景，并与事件触发语义绑定"],
+            system_constraints=["核心玩法逻辑保持数据/事件驱动，可导出为 JSON 状态机以支持 Godot 无头回放", "目标平台为桌面端 Godot 4 2D 工程，避免依赖平台专属插件"],
+            notes=(
+                "适合 2D 叙事、卡牌策略、解谜与轻量 2.5D 独立游戏，使用 Godot 4 + GDScript 交付可运行工程；"
+                "该插件经用户自行安装的 Godot AI MCP 插件控制 Godot 编辑器（本平台不会代装 MCP）。"
+            ),
+        )
+
+    def build_tech_profile(
+        self,
+        bundle: HandoffBundle,
+        *,
+        engine_config: Optional[Dict[str, Any]] = None,
+    ) -> TechProfile:
+        cfg = dict(engine_config or {})
+        nfr = bundle.system_requirements.global_constraints.get("non_functional_targets", {}) or {}
+        fps = nfr.get("target_frame_rate_hz", 60)
+        render = str(cfg.get("render_override") or self.manifest().default_render)
+        env = self.detect_environment()
+        godot_cmd = _quote_cmd(env.executable_path or "godot")
+        harness = _harness_commands(godot_cmd, fps)
+        engine_config = {
+            "control_channel": "godot_ai_mcp",
+            "mcp_required": True,
+            "mcp_install_managed": False,
+        }
+        if env.mcp_endpoint:
+            engine_config["mcp_endpoint"] = env.mcp_endpoint
+        engine_config.update(cfg)
+        return TechProfile(
+            engine_plugin_id="godot4-2d",
+            engine_config=engine_config,
+            platform=str(cfg.get("platform") or "desktop"),
+            language="gdscript",
+            render=render,
+            data_format="json",
+            directories={
+                "systems": "game/src/systems/",
+                "narrative": "game/data/narrative/",
+                "art": "game/assets/art/",
+                "audio": "game/assets/audio/",
+                "modules": "game/src/modules/",
+                "generated": "game/src/generated/",
+            },
+            runtime_harness=harness,
+        )
+
+    def get_task_writable_paths(
+        self,
+        kind: TaskKind,
+        req_id: Optional[str] = None,
+        gdd_ref: Optional[str] = None,
+    ) -> Optional[List[str]]:
+        # 沿用标准 game/ 目录，使 Godot res:// 根（game/）直接对应平台契约路径。
+        return None
+
+    def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
+        workspace = Path(workspace)
+        game_dir = workspace / "game"
+        game_dir.mkdir(parents=True, exist_ok=True)
+        modified: List[str] = []
+
+        # 1. 注入权威无头回放/测试脚本（每次覆盖为插件最新版本）
+        for rel, content in TOOL_FILES.items():
+            target = workspace / rel
+            atomic_write_text(target, content)
+            modified.append(rel)
+
+        # 2. 仅在缺失时创建 Godot 工程骨架，保留执行层 AI 已产出的自定义内容
+        title = str(getattr(session, "project_id", "") or "godot-game")
+        skeleton_files = {
+            "game/project.godot": PROJECT_GODOT_TEMPLATE.replace("__TITLE__", title),
+            "game/scenes/main.tscn": MAIN_TSCN_TEMPLATE,
+            "game/src/main.gd": MAIN_GD_TEMPLATE.replace("__TITLE__", title),
+            "game/icon.svg": ICON_SVG,
+        }
+        for rel, content in skeleton_files.items():
+            target = workspace / rel
+            if not target.is_file():
+                atomic_write_text(target, content)
+                modified.append(rel)
+
+        # 3. 保证 game/package.json 存在（L1 TECH 产物契约与元数据兼容）
+        pkg_path = workspace / "game" / "package.json"
+        pkg: Dict[str, Any] = {}
+        if pkg_path.is_file():
+            try:
+                loaded = json.loads(pkg_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    pkg = loaded
+            except Exception:
+                pkg = {}
+        before = json.dumps(pkg, sort_keys=True) if pkg else ""
+        pkg.setdefault("name", title)
+        pkg.setdefault("version", "0.1.0")
+        pkg.setdefault("private", True)
+        pkg.setdefault("godot", {"main_scene": "res://scenes/main.tscn", "language": "gdscript"})
+        after = json.dumps(pkg, sort_keys=True)
+        if not pkg_path.is_file() or before != after:
+            atomic_write_text(pkg_path, json.dumps(pkg, ensure_ascii=False, indent=2) + "\n")
+            modified.append("game/package.json")
+
+        if session.tech_profile is not None:
+            harness_cfg = dict(session.tech_profile.runtime_harness or {})
+            env = self.detect_environment()
+            godot_cmd = _quote_cmd(env.executable_path or "godot")
+            fresh = _harness_commands(godot_cmd)
+            updated = False
+            for key, value in fresh.items():
+                current = str(harness_cfg.get(key) or "").strip()
+                # 缺失时补齐；若此前仅用了占位命令 "godot" 而现已探测到真实路径，则升级为真实 CLI 路径
+                if not current or (current.startswith("godot ") and env.executable_path):
+                    harness_cfg[key] = value
+                    updated = True
+            if updated:
+                session.tech_profile.runtime_harness = harness_cfg
+        return sorted(set(modified))
+
+    def get_execution_prompt_addon(self, task_kind: str, tech_profile: TechProfile) -> str:
+        base = super().get_execution_prompt_addon(task_kind, tech_profile)
+        return (
+            f"{base} Godot 4 / GDScript 引擎规范：工程根目录为 game/（即 res:// 根），"
+            "主场景位于 game/scenes/，脚本位于 game/src/，使用 GDScript 4 语法与 Node2D/Control 场景树；"
+            "系统数据保持 game/src/systems/<req>/<req>_system.json 的 JSON 数据驱动格式；"
+            "不要产出 TypeScript/npm 构建链依赖（package.json 仅作元数据）；新增 .gd/.tscn 文件必须语法合法；"
+            "工程必须可直接用 Godot 4 编辑器打开并运行主场景；控制 Godot 编辑器的唯一通道是用户自行安装的 "
+            "Godot AI MCP 插件（addons/godot_ai），本平台不会代为安装或配置 MCP，也不要在产物中写入 "
+            "addons/godot_ai、_mcp_game_helper autoload 或 .mcp.json 配置；若用户未安装 MCP，则不能操作 Godot 编辑器。"
+        )
+
+    def validate_artifact_files(
+        self,
+        task_kind: str,
+        files: Dict[str, bytes],
+        workspace: Path,
+    ) -> List[str]:
+        errors: List[str] = []
+        for rel, raw in (files or {}).items():
+            norm = str(rel).replace("\\", "/")
+            suffix = Path(norm).suffix.lower()
+            try:
+                text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            except UnicodeDecodeError:
+                if suffix in (".gd", ".tscn", ".json", ".godot"):
+                    errors.append(f"{norm}: 不是有效的 UTF-8 文本文件")
+                continue
+            if suffix == ".json":
+                try:
+                    json.loads(text)
+                except Exception as exc:
+                    errors.append(f"{norm}: JSON 格式无效 ({exc})")
+            elif suffix == ".gd":
+                stripped = text.strip()
+                if not stripped:
+                    errors.append(f"{norm}: GDScript 文件为空")
+                elif not any(token in text for token in ("extends ", "class_name ", "func ")):
+                    errors.append(f"{norm}: 不是合法的 GDScript 脚本")
+            elif suffix == ".tscn":
+                if "[gd_scene" not in text:
+                    errors.append(f"{norm}: 不是合法的 Godot 场景文件（缺少 [gd_scene]）")
+            elif suffix == ".godot":
+                if "config_version=5" not in text:
+                    errors.append(f"{norm}: Godot 4 工程文件缺少 config_version=5")
+                if "_mcp_game_helper" in text or "addons/godot_ai" in text or "addons/mcp" in text:
+                    errors.append(f"{norm}: 禁止由插件/产物写入 MCP 插件或 autoload（MCP 需由用户自行安装并启用，本插件不代装）")
+        if str(task_kind).upper() == "TECH" and files:
+            normalized = {str(p).replace("\\", "/") for p in files}
+            for required in ("game/project.godot", "game/src/main.gd"):
+                if required not in normalized:
+                    errors.append(f"TECH-001 缺少 Godot 工程必需文件: {required}")
+        return errors

@@ -1,0 +1,34 @@
+schema_version: engine_plugin/v1
+plugin_id: godot4-2d
+name: Godot 4 (2D / GDScript · Godot AI MCP)
+version: 1.2.0
+engine_family: godot
+description: 使用 Godot 4 与 GDScript 制作 2D / 轻 2.5D 游戏的执行层插件：自动生成可运行工程与验收脚本，并通过用户自行安装的 Godot AI MCP 插件（godot_ai）控制 Godot 编辑器；本插件不是 MCP 安装器，未安装 MCP 时如实标记且无法操作 Godot。
+author: software-engineering-team4
+homepage: https://godotengine.org
+entry_point: plugin.py:Godot4Plugin
+supported_scope_tiers:
+  - micro_2d
+  - indie_stylized_2d
+  - indie_light_25d
+default_platform: desktop
+default_language: gdscript
+default_render: godot_2d
+data_format: json
+capabilities:
+  dimensions: ["2d", "2.5d"]
+  headless_replay: true
+  auto_build: true
+  auto_test: true
+  asset_formats: ["svg", "png", "webp"]
+  audio_formats: ["wav", "ogg"]
+  script_extensions: [".gd", ".tscn", ".tres", ".godot"]
+config_schema:
+  render_override:
+    type: string
+    enum: ["godot_2d", "godot_2d_forward_plus", "godot_2d_gl_compatibility"]
+    description: 可选覆盖 Godot 2D 渲染后端配置标识
+integration_mode: godot_ai_mcp
+mcp_required: true
+mcp_install_managed: false
+mcp_plugin: Godot AI (addons/godot_ai)
