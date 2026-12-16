@@ -2173,6 +2173,14 @@ class ExecutionService:
             return raw, mime
 
     def screen_snapshot(self, session, bundle) -> dict:
+        """Read-only projection for the /screen big-screen view.
+
+        The screen is a display-only surface: it must never expose write
+        credentials or mutable execution state (claim tokens, claim
+        generations, artifact bodies, item revisions). Only fields that the
+        screen renders are projected here; anything new must be added to this
+        whitelist explicitly instead of forwarding the full item.
+        """
         snap = self.snapshot(session, bundle)
         groups = snap["groups"]
         out_groups = []
@@ -2188,7 +2196,6 @@ class ExecutionService:
                     "rigidity": item.get("rigidity"),
                     "sampled": bool(item.get("sampled")),
                     "human_review": human_review(item),
-                    "claim": (item.get("claim") or {}).get("holder") if isinstance(item.get("claim"), dict) else None,
                 })
             if not items:
                 policies = entry.get("item_policies", {})
@@ -2196,7 +2203,7 @@ class ExecutionService:
                     pol = policies.get(tid, {})
                     items.append({"task_id": tid, "title": getattr(session.tasks.get(tid), "title", None) or tid, "discipline": None, "state": "WAITING",
                                   "rigidity": pol.get("rigidity", "AUTO"), "sampled": False,
-                                  "human_review": pol.get("rigidity") == "RIGID", "claim": None})
+                                  "human_review": pol.get("rigidity") == "RIGID"})
             for ev in group.get("timeline", [])[:10]:
                 events.append({"seq": ev.get("seq"), "type": ev.get("event_type") or ev.get("type"),
                                "group_id": entry["group_id"],

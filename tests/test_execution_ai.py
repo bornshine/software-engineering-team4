@@ -309,8 +309,35 @@ class ExecutionAITest(unittest.TestCase):
                                                          "review-narrative", "producer-system-hot", "review-system", "merge"])
                         self.assertEqual(request(base, path)[1], request(secondary, path)[1])
                         screen = f"/screen/api/projects/{PROJECT}"
-                        self.assertEqual(request(base, screen)[1], request(secondary, screen)[1])
-                        self.assertNotIn("claim", json.dumps(request(base, screen)[1]))
+                        screen_payload = request(base, screen)[1]
+                        self.assertEqual(screen_payload, request(secondary, screen)[1])
+                        # /screen 是只读大屏：只暴露展示字段，不得泄露 claim 等可写/敏感字段。
+                        def keys(node):
+                            if isinstance(node, dict):
+                                found = set(node)
+                                for value in node.values():
+                                    found |= keys(value)
+                                return found
+                            if isinstance(node, list):
+                                found = set()
+                                for value in node:
+                                    found |= keys(value)
+                                return found
+                            return set()
+                        self.assertNotIn("claim", json.dumps(screen_payload))
+                        leaked = keys(screen_payload) & {"claim", "claim_token", "generation", "state_revision",
+                                                         "can_claim", "capacity_wait", "versions", "mutable",
+                                                         "artifact"}
+                        self.assertEqual(leaked, set())
+                        screen_items = [item for group in screen_payload["groups"] for item in group["items"]]
+                        self.assertTrue(screen_items)
+                        for item in screen_items:
+                            self.assertEqual(set(item), {"task_id", "title", "discipline", "state",
+                                                         "rigidity", "sampled", "human_review"})
+                        # 远端大屏升级的展示字段仍然保留。
+                        self.assertIn("events", screen_payload)
+                        self.assertIn("capacity", screen_payload)
+                        self.assertIn("progress", screen_payload["groups"][0])
                         self.assertEqual(request(base, screen, {})[0], 405)
                         self.assertEqual(request(secondary, screen, {})[0], 405)
                         restarted = StandaloneExecutionRuntime(l3_cfg, base_dir=ROOT, force_mock=False)
