@@ -152,12 +152,17 @@ class FusionPairResult(BaseModel):
 class FusionCheckResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = "fusion_check/v2.1"
+    schema_version: str = "fusion_check/v2.2"
     pillar: PillarName
+    fusion_mode: str = "layered"
+    primary_card_id: Optional[str] = None
     selected_card_ids: List[str]
     overall: Literal["COMPATIBLE", "ADAPTABLE", "INCOMPATIBLE"]
     pair_results: List[FusionPairResult] = Field(default_factory=list)
     confirmed_constraints: List[str] = Field(default_factory=list)
+    synthesized_title: str = ""
+    synthesized_pitch: str = ""
+    role_breakdown: List[Dict[str, str]] = Field(default_factory=list)
 
 
 class PillarIdeationState(BaseModel):

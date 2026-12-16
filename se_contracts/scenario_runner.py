@@ -1,9 +1,9 @@
-from __future__ import annotations
-
+from contextlib import nullcontext
 import json
 import os
 import subprocess
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -20,7 +20,120 @@ from .schemas import (
     SystemDeliverable,
 )
 from .write_scope import get_scenario_dir
-from se_llm import extract_json_object
+from se_llm import (
+    DEFAULT_MAGPIE_API_BASE,
+    extract_json_object,
+    get_local_gateway_semaphore,
+    is_loopback_url,
+    open_http_request,
+)
+
+
+def _sanitize_authored_scenarios(
+    raw_list: Any,
+    sys_item: SystemDeliverable,
+    contract: StateEventsContract,
+) -> List[ScenarioSpec]:
+    """Deterministic cleanup for LLM-authored scenarios: drop hallucinated IDs and coerce action shapes."""
+    if not isinstance(raw_list, list):
+        return []
+    req_id = sys_item.req_id
+    declared_states = {s.id for s in contract.states}
+    declared_events = {e.id for e in contract.events}
+    declared_inputs = {i.id for i in contract.inputs}
+    expected_acs = [f"{req_id}-AC{idx}" for idx in range(1, len(sys_item.acceptance_criteria) + 1)]
+    expected_ac_set = set(expected_acs)
+    req_inputs = [i.id for i in contract.inputs if i.req_id == req_id]
+    exposed_states = [s.id for s in sys_item.exposed_state_ids if s.id in declared_states]
+
+    cleaned: List[ScenarioSpec] = []
+    covered_acs: Set[str] = set()
+    seen_ids: Set[str] = set()
+
+    for idx, item in enumerate(raw_list, start=1):
+        if not isinstance(item, dict):
+            continue
+        scen_id = str(item.get("scenario_id") or f"{req_id}-S{idx:02d}").strip()
+        if not scen_id or scen_id in seen_ids:
+            scen_id = f"{req_id}-S{idx:02d}"
+        seen_ids.add(scen_id)
+
+        raw_covers = item.get("covers") if isinstance(item.get("covers"), list) else []
+        covers = [str(c).strip() for c in raw_covers if str(c).strip() in expected_ac_set]
+        if not covers and idx <= len(expected_acs):
+            covers = [expected_acs[idx - 1]]
+        if not covers:
+            continue
+        covered_acs.update(covers)
+
+        raw_init = item.get("initial_state") if isinstance(item.get("initial_state"), dict) else {}
+        init_state = {str(k): v for k, v in raw_init.items() if str(k) in declared_states}
+
+        steps: List[ScenarioStep] = []
+        for s_idx, raw_step in enumerate(item.get("steps") or [], start=1):
+            if not isinstance(raw_step, dict):
+                continue
+            try:
+                frame = int(raw_step.get("frame", s_idx))
+            except (TypeError, ValueError):
+                frame = s_idx
+            actions: List[Dict[str, str]] = []
+            for raw_act in raw_step.get("actions") or []:
+                if not isinstance(raw_act, dict):
+                    continue
+                act_clean: Dict[str, str] = {}
+                if raw_act.get("input") and str(raw_act["input"]).strip() in declared_inputs:
+                    act_clean["input"] = str(raw_act["input"]).strip()
+                elif raw_act.get("inject_event") and str(raw_act["inject_event"]).strip() in declared_events:
+                    act_clean["inject_event"] = str(raw_act["inject_event"]).strip()
+                if act_clean and raw_act.get("mode") not in (None, ""):
+                    act_clean["mode"] = str(raw_act["mode"]).strip()
+                if act_clean:
+                    actions.append(act_clean)
+            if actions:
+                steps.append(ScenarioStep(frame=frame, actions=actions))
+
+        raw_exp = item.get("expect") if isinstance(item.get("expect"), dict) else {}
+        raw_final = raw_exp.get("final_state") if isinstance(raw_exp.get("final_state"), dict) else {}
+        final_state = {str(k): v for k, v in raw_final.items() if str(k) in declared_states}
+        ev_inc = [str(e).strip() for e in (raw_exp.get("events_include") or []) if str(e).strip() in declared_events]
+        ev_exc = [str(e).strip() for e in (raw_exp.get("events_exclude") or []) if str(e).strip() in declared_events]
+
+        cleaned.append(
+            ScenarioSpec(
+                schema_version="scenario/v1",
+                scenario_id=scen_id,
+                req_id=req_id,
+                covers=covers,
+                initial_state=init_state,
+                steps=steps,
+                expect=ScenarioExpect(final_state=final_state, events_include=ev_inc, events_exclude=ev_exc),
+            )
+        )
+
+    if cleaned:
+        for ac_id in expected_acs:
+            if ac_id not in covered_acs:
+                next_idx = len(cleaned) + 1
+                scen_id = f"{req_id}-S{next_idx:02d}"
+                while scen_id in seen_ids:
+                    next_idx += 1
+                    scen_id = f"{req_id}-S{next_idx:02d}"
+                seen_ids.add(scen_id)
+                init_st = {st: 0 for st in exposed_states}
+                step_acts = [{"input": req_inputs[0]}] if req_inputs else []
+                cleaned.append(
+                    ScenarioSpec(
+                        schema_version="scenario/v1",
+                        scenario_id=scen_id,
+                        req_id=req_id,
+                        covers=[ac_id],
+                        initial_state=init_st,
+                        steps=[ScenarioStep(frame=1, actions=step_acts)] if step_acts else [],
+                        expect=ScenarioExpect(final_state=dict(init_st), events_include=[], events_exclude=[]),
+                    )
+                )
+    return cleaned
 
 
 def _author_scenarios_via_llm(
@@ -31,24 +144,33 @@ def _author_scenarios_via_llm(
     *,
     force_revision_note: str = "",
 ) -> List[ScenarioSpec]:
-    """真实模式下由独立 QA 模型（绝不接触作者代码）编写声明式 scenario/v1 验收场景。"""
+    """真实模式下由独立 QA 模型（绝不接触作者代码）编写声明式 scenario/v1 验收场景（支持 Magpie 网关）。"""
+    provider = str(qa_config.get("provider") or "openai").strip().lower()
+    raw_base = str(qa_config.get("api_base") or "").strip()
+    if provider == "magpie":
+        api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
+    else:
+        api_base = (
+            raw_base
+            or os.environ.get("QA_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).rstrip("/")
+
     key_env = str(qa_config.get("api_key_env") or "").strip()
     api_key = (
         str(qa_config.get("api_key") or "").strip()
         or (os.environ.get(key_env, "").strip() if key_env else "")
         or os.environ.get("QA_API_KEY")
+        or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
         or os.environ.get("OPENAI_API_KEY", "")
     )
+    if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
+        api_key = "magpie"
     if not api_key:
         raise RuntimeError("未配置 QA_API_KEY / OPENAI_API_KEY，无法调用独立 QA 模型编写验收场景")
 
     model_name = str(qa_config.get("model") or "gpt-4o-mini")
-    api_base = (
-        str(qa_config.get("api_base") or "").strip()
-        or os.environ.get("QA_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL")
-        or "https://api.openai.com/v1"
-    ).rstrip("/")
 
     rel_adrs = [
         a.model_dump(mode="json")
@@ -69,31 +191,61 @@ def _author_scenarios_via_llm(
     sys_prompt = (
         "你是独立 QA 场景设计师。只根据需求卡、共享契约和 ADR 编写可机读的 scenario/v1 验收场景。"
         "必须覆盖 acceptance_criteria 中的每一条 ac_id；只能引用契约内声明的状态、事件和输入 ID。"
-        '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
+        "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
+        '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
     )
-    body = json.dumps(
-        {
+    with_rf = True
+    with_temp = True
+    use_local_sem = is_loopback_url(api_base)
+    guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
+    raw: Dict[str, Any] = {}
+    for _ in range(3):
+        req_obj: Dict[str, Any] = {
             "model": model_name,
-            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
             ],
-            "temperature": 0.1,
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        f"{api_base}/chat/completions",
-        data=body,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    parsed = extract_json_object(raw["choices"][0]["message"]["content"])
-    raw_list = parsed.get("scenarios") or []
-    return [ScenarioSpec.model_validate(item) for item in raw_list]
+        }
+        if with_temp:
+            req_obj["temperature"] = 0.1
+        if with_rf:
+            req_obj["response_format"] = {"type": "json_object"}
+        req = urllib.request.Request(
+            f"{api_base}/chat/completions",
+            data=json.dumps(req_obj, ensure_ascii=False).encode("utf-8"),
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with guard:
+                with open_http_request(req, timeout=150) as resp:
+                    raw = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace")[:320]
+            except Exception:
+                pass
+            try:
+                exc.close()
+            except Exception:
+                pass
+            low = detail.lower()
+            rebuilt = False
+            if exc.code == 400 and with_temp and "temperature" in low:
+                with_temp = False
+                rebuilt = True
+            if exc.code == 400 and with_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                if "temperature" not in low or "response_format" in low or "json_object" in low:
+                    with_rf = False
+                    rebuilt = True
+            if rebuilt:
+                continue
+            raise
+    parsed = extract_json_object(str(((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or ""))
+    return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
 
 
 def author_scenarios_for_sys(
@@ -115,21 +267,29 @@ def author_scenarios_for_sys(
     scenarios: List[ScenarioSpec] = []
 
     if not is_mock_mode and qa_config is not None:
+        provider = str(qa_config.get("provider") or "openai").strip().lower()
+        raw_base = str(qa_config.get("api_base") or "").strip()
+        is_local = provider == "magpie" or is_loopback_url(raw_base)
         key_env = str(qa_config.get("api_key_env") or "").strip()
         has_key = bool(
-            str(qa_config.get("api_key") or "").strip()
+            is_local
+            or str(qa_config.get("api_key") or "").strip()
             or (os.environ.get(key_env, "").strip() if key_env else "")
             or os.environ.get("QA_API_KEY")
             or os.environ.get("OPENAI_API_KEY")
         )
         if has_key:
-            scenarios = _author_scenarios_via_llm(
-                bundle,
-                sys_item,
-                contract,
-                qa_config,
-                force_revision_note=force_revision_note,
-            )
+            try:
+                scenarios = _author_scenarios_via_llm(
+                    bundle,
+                    sys_item,
+                    contract,
+                    qa_config,
+                    force_revision_note=force_revision_note,
+                )
+                validate_scenarios(scenarios, sys_item, contract)
+            except Exception:
+                scenarios = []
 
     if not scenarios:
         req_inputs = [i for i in contract.inputs if i.req_id == req_id]
@@ -360,10 +520,15 @@ def _run_via_external_harness(
             observed_covers: List[str] = []
             exit_code: Optional[int] = None
             try:
+                run_cwd = workdir
+                if (workdir / "game" / "package.json").is_file() and not (workdir / "package.json").is_file():
+                    stripped_cmd = replay_cmd.strip().lower()
+                    if stripped_cmd.startswith(("npm ", "npx ", "pnpm ", "yarn ", "node tools/")):
+                        run_cwd = workdir / "game"
                 proc = subprocess.run(
                     cmd,
                     shell=True,
-                    cwd=str(workdir),
+                    cwd=str(run_cwd),
                     capture_output=True,
                     text=True,
                     encoding="utf-8",

@@ -17,6 +17,8 @@ DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
 _LOCAL_GATEWAY_LOCK = threading.Lock()
 _LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
 _LOCAL_GATEWAY_SEM_LIMIT: int = 0
+_LOCAL_MODEL_SEMS: Dict[str, threading.Semaphore] = {}
+_LOCAL_MODEL_SEM_LIMIT: int = 0
 
 
 def is_loopback_url(url: str) -> bool:
@@ -29,18 +31,37 @@ def is_loopback_url(url: str) -> bool:
 
 
 def _get_local_gateway_semaphore() -> threading.Semaphore:
-    """本机反代网关（如 Magpie）并发闸门，默认 2 路，防多 Agent 嵌套并发瞬时打爆上游 429。"""
+    """本机反代网关总并发闸门：默认允许跨不同模型最多 4 路并行，既提速又不把本地代理打爆。"""
     global _LOCAL_GATEWAY_SEM, _LOCAL_GATEWAY_SEM_LIMIT
-    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "2").strip()
+    raw = os.environ.get("MAGPIE_MAX_CONCURRENCY", "4").strip()
     try:
         limit = max(1, int(raw))
     except ValueError:
-        limit = 2
+        limit = 4
     with _LOCAL_GATEWAY_LOCK:
         if _LOCAL_GATEWAY_SEM is None or _LOCAL_GATEWAY_SEM_LIMIT != limit:
             _LOCAL_GATEWAY_SEM = threading.Semaphore(limit)
             _LOCAL_GATEWAY_SEM_LIMIT = limit
         return _LOCAL_GATEWAY_SEM
+
+
+def _get_local_model_semaphore(key: str) -> threading.Semaphore:
+    """单模型并发闸门：同一免费路由组/模型默认严格 1 路串行，防突发并发触发 429 并回落付费通道。"""
+    global _LOCAL_MODEL_SEM_LIMIT
+    raw = os.environ.get("MAGPIE_PER_MODEL_CONCURRENCY", "1").strip()
+    try:
+        limit = max(1, int(raw))
+    except ValueError:
+        limit = 1
+    with _LOCAL_GATEWAY_LOCK:
+        if _LOCAL_MODEL_SEM_LIMIT != limit:
+            _LOCAL_MODEL_SEMS.clear()
+            _LOCAL_MODEL_SEM_LIMIT = limit
+        sem = _LOCAL_MODEL_SEMS.get(key)
+        if sem is None:
+            sem = threading.Semaphore(limit)
+            _LOCAL_MODEL_SEMS[key] = sem
+        return sem
 
 
 def _open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
@@ -125,8 +146,10 @@ class ApiRuntimeAdapter:
         user_payload: Dict[str, Any],
         *,
         include_response_format: bool = True,
+        include_temperature: bool = True,
+        max_tokens: Optional[int] = None,
     ) -> tuple[urllib.request.Request, str]:
-        temp = 0.7 if task_kind == "step1_draw_card" else 0.25
+        temp = 0.7 if task_kind in ("step1_draw_card", "step1_draw_cards_batch") else 0.25
         user_text = json.dumps(user_payload, ensure_ascii=False)
 
         # 1. Google Gemini 原生 REST（未显式填写 /openai 兼容地址时默认走原生接口）
@@ -188,10 +211,13 @@ class ApiRuntimeAdapter:
                 {"role": "system", "content": enforced_sys},
                 {"role": "user", "content": user_text},
             ],
-            "temperature": temp,
         }
+        if include_temperature:
+            req_payload["temperature"] = temp
         if include_response_format:
             req_payload["response_format"] = {"type": "json_object"}
+        if max_tokens is not None:
+            req_payload["max_tokens"] = max_tokens
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"{base}/chat/completions",
@@ -233,6 +259,8 @@ class ApiRuntimeAdapter:
             )
 
         include_rf = True
+        include_temp = True
+        cur_max_tokens: Optional[int] = None
         cur_sys_prompt = system_prompt
         req, protocol = self._build_http_request(
             api_key,
@@ -240,20 +268,41 @@ class ApiRuntimeAdapter:
             cur_sys_prompt,
             user_payload,
             include_response_format=include_rf,
+            include_temperature=include_temp,
+            max_tokens=cur_max_tokens,
         )
         use_local_sem = is_loopback_url(req.full_url)
         http_timeout = max(30, min(timeout_sec, 180))
         json_repair_used = False
+        length_retry_used = False
         last_err = ""
         calls = 0
-        for attempt in range(self.max_retries + 1):
+        for attempt in range(self.max_retries + 2):
             calls += 1
             try:
-                guard = _get_local_gateway_semaphore() if use_local_sem else nullcontext()
-                with guard:
-                    with _open_http_request(req, timeout=http_timeout) as resp:
-                        raw = json.loads(resp.read().decode("utf-8"))
+                model_key = f"{self.api_base}::{self.model}"
+                model_guard = _get_local_model_semaphore(model_key) if use_local_sem else nullcontext()
+                global_guard = _get_local_gateway_semaphore() if use_local_sem else nullcontext()
+                with model_guard:
+                    with global_guard:
+                        with _open_http_request(req, timeout=http_timeout) as resp:
+                            raw = json.loads(resp.read().decode("utf-8"))
+                choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) else {}
+                finish_reason = choice0.get("finish_reason") if isinstance(choice0, dict) else None
                 content = self._extract_content(raw, protocol)
+                if finish_reason == "length" and protocol == "openai_compat" and not length_retry_used:
+                    length_retry_used = True
+                    cur_max_tokens = 32000
+                    req, protocol = self._build_http_request(
+                        api_key,
+                        task_kind,
+                        cur_sys_prompt,
+                        user_payload,
+                        include_response_format=include_rf,
+                        include_temperature=include_temp,
+                        max_tokens=cur_max_tokens,
+                    )
+                    continue
                 parsed = extract_json_object(content)
                 return AdapterResponse(
                     ok=True,
@@ -279,31 +328,42 @@ class ApiRuntimeAdapter:
                         cur_sys_prompt,
                         user_payload,
                         include_response_format=include_rf,
+                        include_temperature=include_temp,
+                        max_tokens=cur_max_tokens,
                     )
                     continue
                 break
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", errors="replace")[:240]
+                    detail = exc.read().decode("utf-8", errors="replace")[:320]
                 except Exception:
                     pass
                 last_err = f"HTTP {exc.code}: {detail or exc.reason}"
-                if (
-                    exc.code == 400
-                    and protocol == "openai_compat"
-                    and include_rf
-                    and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid"))
-                ):
-                    include_rf = False
-                    req, protocol = self._build_http_request(
-                        api_key,
-                        task_kind,
-                        cur_sys_prompt,
-                        user_payload,
-                        include_response_format=False,
-                    )
-                    continue
+                low = detail.lower()
+                if exc.code == 400 and protocol == "openai_compat":
+                    rebuilt = False
+                    if include_temp and "temperature" in low:
+                        include_temp = False
+                        rebuilt = True
+                    if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                        if "temperature" not in low or "response_format" in low or "json_object" in low:
+                            include_rf = False
+                            rebuilt = True
+                    if cur_max_tokens is not None and "max_tokens" in low:
+                        cur_max_tokens = None
+                        rebuilt = True
+                    if rebuilt:
+                        req, protocol = self._build_http_request(
+                            api_key,
+                            task_kind,
+                            cur_sys_prompt,
+                            user_payload,
+                            include_response_format=include_rf,
+                            include_temperature=include_temp,
+                            max_tokens=cur_max_tokens,
+                        )
+                        continue
                 if (exc.code == 429 or exc.code >= 500) and attempt < self.max_retries:
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     continue

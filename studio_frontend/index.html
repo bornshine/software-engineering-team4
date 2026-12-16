@@ -11,50 +11,50 @@
     <header class="studio-bar">
       <div class="studio-left">
         <span class="studio-suit" aria-hidden="true">✦</span>
-        <span class="studio-brand">全链路工作台</span>
-        <span id="studio-mode-pill" class="studio-pill">MOCK</span>
+        <span class="studio-brand">游策工作台</span>
       </div>
 
-      <nav class="pipeline-nav" aria-label="工作流切换">
+      <nav class="pipeline-nav" aria-label="工作阶段切换">
         <button id="btn-layer-delib" class="layer-tab active" type="button" data-layer="deliberation">
           <span class="layer-idx">01</span>
-          <span class="layer-name">第一层 · 讨论策划</span>
+          <span class="layer-name">策划构思</span>
           <span id="l1-status-badge" class="layer-badge">加载中…</span>
         </button>
 
-        <button id="btn-bridge-push" class="bridge-connector" type="button" title="当前无待推送交接包">
-          <span class="bridge-arrow" id="bridge-arrow-text">──→</span>
+        <button id="btn-bridge-push" class="bridge-connector" type="button" title="完成策划定稿后，可一键送入制作">
+          <span class="bridge-arrow" id="bridge-arrow-text">→</span>
         </button>
 
         <button id="btn-layer-orch" class="layer-tab" type="button" data-layer="orchestrator">
           <span class="layer-idx">02</span>
-          <span class="layer-name">第二层 · 编排</span>
+          <span class="layer-name">制作排程</span>
           <span id="l2-status-badge" class="layer-badge">加载中…</span>
         </button>
+
         <button id="btn-layer-exec" class="layer-tab" type="button" data-layer="execution">
           <span class="layer-idx">03</span>
-          <span class="layer-name">第三层 · 执行</span>
+          <span class="layer-name">产出验收</span>
         </button>
       </nav>
 
       <div class="studio-right">
         <div class="links-wrap">
           <button id="btn-links-toggle" class="studio-btn" type="button" aria-expanded="false">
-            <span>项目链路</span>
+            <span>全部项目</span>
             <span id="links-count-pill" class="count-dot">0</span>
           </button>
-          <div id="links-popover" class="links-popover hidden" role="dialog" aria-label="跨层项目链路总览">
+          <div id="links-popover" class="links-popover hidden" role="dialog" aria-label="项目进度总览">
             <div class="popover-head">
               <div>
-                <strong>跨层项目链路</strong>
-                <span class="popover-sub">第一层交接包与第二层编排状态实时对照</span>
+                <strong>我的项目</strong>
+                <span class="popover-sub">在策划、制作与验收阶段间快速切换</span>
               </div>
               <button id="btn-links-refresh" class="studio-btn btn-xs" type="button">刷新</button>
             </div>
             <div id="links-list" class="links-list"></div>
           </div>
         </div>
-        <button id="btn-studio-models" class="studio-btn" type="button">模型配置</button>
+        <button id="btn-studio-models" class="studio-btn" type="button">模型设置</button>
       </div>
     </header>
 
@@ -63,15 +63,15 @@
         id="frame-deliberation"
         class="layer-frame active"
         src="/deliberation/"
-        title="第一层 · 讨论层策划牌桌"
+        title="策划构思"
       ></iframe>
       <iframe
         id="frame-orchestrator"
         class="layer-frame"
         src="/orchestrator/"
-        title="第二层 · 编排控制台"
+        title="制作排程"
       ></iframe>
-      <iframe id="frame-execution" class="layer-frame" title="第三层 · 执行层工作台"></iframe>
+      <iframe id="frame-execution" class="layer-frame" title="产出验收"></iframe>
     </main>
 
     <div id="studio-toast-root" class="studio-toast-root"></div>

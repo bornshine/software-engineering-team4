@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 from .adapters.base import AdapterRegistry
+from .live_chat import LiveEmitter, safe_emit
 from .schemas import (
     AuditIssue,
     BacklogIdea,
@@ -36,6 +37,7 @@ def run_step4_audit(
     max_first_5min_concepts: int = 3,
     max_anchor_systems: int = 2,
     max_patch_rounds: int = 2,
+    emit: Optional[LiveEmitter] = None,
 ) -> Step4AuditReport:
     """
     Step 4 · 写后硬规则审计与体验体检（先自由创作，写后再查）：
@@ -223,6 +225,7 @@ def run_step4_audit(
 
     # ---- 4B：异构单轮轻量体验与保真体检 ----
     auditor = registry.get("post_write_auditor")
+    safe_emit(emit, "post_write_auditor", auditor, kind="typing", step="step4", text="正在以全新玩家视角冷读盲测整份策划案…")
     aud_resp = auditor.invoke(
         "step4_experience_audit",
         (
@@ -276,6 +279,15 @@ def run_step4_audit(
     blocking_issues = [i for i in issues if i.severity == "BLOCKING"]
     passed = len(blocking_issues) == 0
     fuse_tripped = (not passed) and (round_index >= max_patch_rounds)
+    safe_emit(
+        emit,
+        "post_write_auditor",
+        auditor,
+        kind="message",
+        step="step4",
+        text=f"{'体检全部通过！' if passed else f'查出 {len(blocking_issues)} 项阻塞问题待修复。'}{auditor_notes}",
+        tag="体检通过" if passed else "待修复",
+    )
 
     mechanical_checks = {
         "linked_gdd_ref_integrity": linked_ref_ok,

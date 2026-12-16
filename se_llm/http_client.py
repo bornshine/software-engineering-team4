@@ -163,6 +163,7 @@ def build_llm_http_request(
     prompt_user: str,
     api_base: str = "",
     include_response_format: bool = True,
+    include_temperature: bool = True,
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
 ) -> Tuple[urllib.request.Request, str]:
@@ -229,8 +230,9 @@ def build_llm_http_request(
             {"role": "system", "content": prompt_sys},
             {"role": "user", "content": prompt_user},
         ],
-        "temperature": temperature,
     }
+    if include_temperature:
+        req_payload["temperature"] = temperature
     if max_tokens:
         req_payload["max_tokens"] = max_tokens
     if include_response_format:
@@ -301,6 +303,7 @@ class HttpLlmClient:
         prompt_user: str,
         *,
         include_response_format: bool = True,
+        include_temperature: bool = True,
         temperature: float = 0.2,
         max_tokens: Optional[int] = None,
     ) -> Tuple[urllib.request.Request, str]:
@@ -312,6 +315,7 @@ class HttpLlmClient:
             prompt_user=prompt_user,
             api_base=self.raw_api_base or (self.api_base if self.provider == "magpie" else ""),
             include_response_format=include_response_format,
+            include_temperature=include_temperature,
             temperature=temperature,
             max_tokens=max_tokens,
         )
@@ -332,6 +336,7 @@ class HttpLlmClient:
         if not api_key:
             raise ValueError(f"未配置 API 密钥（环境变量 {self.api_key_env} 为空）。")
         include_rf = True
+        include_temp = True
         attempt = 0
         while True:
             req, protocol = self.build_request(
@@ -339,6 +344,7 @@ class HttpLlmClient:
                 prompt_sys,
                 prompt_user,
                 include_response_format=include_rf,
+                include_temperature=include_temp,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
@@ -361,14 +367,18 @@ class HttpLlmClient:
                     exc.close()
                 except Exception:
                     pass
-                if (
-                    exc.code == 400
-                    and protocol == "openai_compat"
-                    and include_rf
-                    and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid"))
-                ):
-                    include_rf = False
-                    continue
+                low = detail.lower()
+                if exc.code == 400 and protocol == "openai_compat":
+                    rebuilt = False
+                    if include_temp and "temperature" in low:
+                        include_temp = False
+                        rebuilt = True
+                    if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                        if "temperature" not in low or "response_format" in low or "json_object" in low:
+                            include_rf = False
+                            rebuilt = True
+                    if rebuilt:
+                        continue
                 if is_retryable_http_error(exc) and attempt < self.max_retries:
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     attempt += 1

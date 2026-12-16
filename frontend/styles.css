@@ -6,23 +6,23 @@
    ============================================================================ */
 
 :root {
-  --bg-center: #1a1b1f;
-  --bg-mid: #111214;
+  --bg-center: #191b1f;
+  --bg-mid: #111215;
   --bg-edge: #0c0d0f;
   --surface: #17191d;
-  --surface-top: #1f2127;
-  --surface-elevated: #23252c;
+  --surface-top: #1e2026;
+  --surface-elevated: #23262d;
   --surface-well: #111216;
 
-  --border: rgba(255, 255, 255, 0.075);
-  --border-strong: rgba(255, 255, 255, 0.145);
-  --inner-frame: rgba(255, 255, 255, 0.038);
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --inner-frame: rgba(255, 255, 255, 0.042);
 
-  --text: #eae7df;
-  --text-sub: #b4b2aa;
-  --text-dim: #929089;
-  --text-muted: #7c7b75;
-  --text-faint: #55544f;
+  --text: #f2efe8;
+  --text-sub: #d6d3cb;
+  --text-dim: #b4b2aa;
+  --text-muted: #a19f97;
+  --text-faint: #78766f;
 
   /* 唯一主强调色：哑光香槟金（与第一层逐色一致） */
   --gold: #d4b475;
@@ -88,8 +88,8 @@ html, body {
   background-attachment: fixed;
   color: var(--text);
   font-family: var(--font-sans);
-  font-size: 13px;
-  line-height: 1.6;
+  font-size: 13.5px;
+  line-height: 1.64;
   -webkit-font-smoothing: antialiased;
   overflow-x: hidden;
 }
@@ -1373,3 +1373,38 @@ pre.code-box {
 .exec-tools a { text-decoration: none; }
 .exec-tools input:not([type="checkbox"]), .exec-tools select { min-width: 0; padding: 5px 7px; background: var(--surface-well); color: var(--text); border: 1px solid var(--border-strong); border-radius: 5px; }
 .exec-ai-dispatch { margin-inline-start: 10px; }
+
+/* ----------------------------------------------------------------------------
+   产出验收专页模式：隐藏制作排程的 KPI/页签/侧栏/控制按钮，彻底消除套娃顶栏
+   ---------------------------------------------------------------------------- */
+body.execution-only .kpi-strip,
+body.execution-only .tab-bar,
+body.execution-only .side-panel,
+body.execution-only #orch-run-controls,
+body.execution-only .handoff-ribbon {
+  display: none !important;
+}
+
+body.execution-only .main-layout {
+  grid-template-columns: 1fr !important;
+}
+
+body.execution-only .center-panel {
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
+}
+
+body.in-studio .table-corners {
+  display: none;
+}
+
+body.in-studio .app-shell {
+  max-width: 1380px;
+  padding: 16px 34px 26px;
+}
+
+body.execution-only #tab-execution {
+  padding-top: 4px;
+}

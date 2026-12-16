@@ -91,8 +91,21 @@ class QaModelRegistry:
 
     def apply_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         self._load_disk()
-        updates = payload.get("qa_verifier") or (payload.get("roles") or {}).get(QA_ROLE) or payload
+        if "force_mock" in payload and payload["force_mock"] is not None:
+            self.force_mock = bool(payload["force_mock"])
+        updates = payload.get("qa_verifier") or (payload.get("roles") or {}).get(QA_ROLE)
+        if updates is None and isinstance(payload.get("agents"), list):
+            for entry in payload["agents"]:
+                if isinstance(entry, dict) and entry.get("key") == QA_ROLE:
+                    updates = dict(entry)
+                    if "adapter" in updates and "mode" not in updates:
+                        updates["mode"] = updates["adapter"]
+                    break
+        if updates is None:
+            updates = payload
         if isinstance(updates, dict):
+            if "adapter" in updates and "mode" not in updates:
+                updates = {**updates, "mode": updates["adapter"]}
             for key in ("mode", "provider", "runtime", "model", "api_base", "api_key_env", "vision", "timeout_sec"):
                 if key in updates and updates[key] is not None:
                     self._spec[key] = updates[key]

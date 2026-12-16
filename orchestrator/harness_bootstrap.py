@@ -31,17 +31,23 @@ def inject_authoritative_replay_harness(session: SessionState, workspace: Path) 
     modified.append(HARNESS_REL_PATH)
 
     pkg_path = workspace / "game" / "package.json"
+    pkg: dict = {}
     if pkg_path.is_file():
         try:
-            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-            if isinstance(pkg, dict):
-                scripts = dict(pkg.get("scripts") or {})
-                scripts["replay"] = "node tools/scenario_replay.mjs"
-                pkg["scripts"] = scripts
-                atomic_write_text(pkg_path, json.dumps(pkg, ensure_ascii=False, indent=2) + "\n")
-                modified.append("game/package.json")
+            loaded = json.loads(pkg_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                pkg = loaded
         except Exception:
-            pass
+            pkg = {}
+    pkg.setdefault("name", session.project_id)
+    pkg.setdefault("version", "0.1.0")
+    pkg.setdefault("private", True)
+    scripts = dict(pkg.get("scripts") or {})
+    scripts["replay"] = "node tools/scenario_replay.mjs"
+    pkg["scripts"] = scripts
+    pkg_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(pkg_path, json.dumps(pkg, ensure_ascii=False, indent=2) + "\n")
+    modified.append("game/package.json")
 
     if session.tech_profile is not None:
         harness_cfg = dict(session.tech_profile.runtime_harness or {})

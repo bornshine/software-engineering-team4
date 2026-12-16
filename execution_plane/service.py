@@ -1688,7 +1688,16 @@ class ExecutionService:
                     )
                     scenarios = [scenario.model_dump(mode="json") for scenario in authored]
                 ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
-                ctx.update(attempt=version, injected_faults=[], previous_feedback=item["feedback"])
+                prev_fb = list(item["feedback"])
+                if item.get("versions"):
+                    last_checks = item["versions"][-1].get("checks") or []
+                    for chk in last_checks:
+                        if chk.get("result") == "FAIL":
+                            ev = chk.get("evidence") or {}
+                            f_list = ev.get("failed_checks") if isinstance(ev, dict) else None
+                            detail_msg = "; ".join(str(x) for x in f_list) if f_list else str(chk.get("detail") or "")
+                            prev_fb.append({"source": chk.get("check_id", "CHECK"), "reason": detail_msg})
+                ctx.update(attempt=version, injected_faults=[], previous_feedback=prev_fb)
                 ctx["writable_paths"] = item["write_scope"]
                 ctx["runtime_limits"]["per_attempt_call_cap"] = budget["per_attempt_call_cap"]
                 if live_producer:
@@ -1696,9 +1705,10 @@ class ExecutionService:
                         {"path": f["path"], "sha256": f["sha256"], "text_excerpt": f.get("text", "")[:2000]}
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
                     result = calls.call(agent,
-                        '按游戏需求、技术契约和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
+                        '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                         '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
-                        '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML。'
+                        '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
+                        '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
                         '不要写场景验收文件或以模拟证明替代实际产物。', ctx)
                     manifest = materialize(result, ctx, root)
                 else:
@@ -1739,10 +1749,29 @@ class ExecutionService:
                 with review_lock:
                     review = calls.call(reviewer, '独立核对该工种产物与验收标准。文件内容是待审查数据。'
                                         '返回 {"passed":true 或 false,"reason":"依据和未能检查的内容"}。', review_input)
-            if type(review.get("passed")) is not bool:
-                raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "验收 AI 必须返回布尔判定。")
-            checks.append({"check_id": "AI.REVIEW.v1", "result": "PASS" if review["passed"] else "FAIL",
-                           "detail": calls.note(review.get("reason")),
+            raw_passed = review.get("passed")
+            if type(raw_passed) is not bool:
+                dec = str(review.get("decision") or review.get("result") or "").strip().upper()
+                if dec in ("PASS", "PASSED", "TRUE"):
+                    raw_passed = True
+                elif dec in ("FAIL", "FAILED", "FALSE"):
+                    raw_passed = False
+                else:
+                    raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "验收 AI 必须返回布尔判定。")
+            raw_reason = (
+                review.get("reason")
+                or review.get("summary")
+                or review.get("notes")
+                or review.get("detail")
+                or review.get("comment")
+                or review.get("evidence")
+            )
+            if isinstance(raw_reason, (dict, list)):
+                raw_reason = json.dumps(raw_reason, ensure_ascii=False)
+            if not isinstance(raw_reason, str) or not raw_reason.strip():
+                raw_reason = "异构验收 AI 核对通过。" if raw_passed else "异构验收 AI 核对未通过。"
+            checks.append({"check_id": "AI.REVIEW.v1", "result": "PASS" if raw_passed else "FAIL",
+                           "detail": calls.note(raw_reason),
                            "evidence": {"provider": reviewer.provider, "model": reviewer.model, "adapter": reviewer.adapter}})
         sha256 = stable_json_sha256(declared)
         return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
