@@ -58,11 +58,81 @@ TECH_CONTRACT_NOTES: Dict[str, str] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# L3 上下文裁剪（context slimming）
+# ---------------------------------------------------------------------------
+# 实测：未裁剪的 TECH-001 上下文约 29.7k 字符，便宜模型因此推理失控/超时（real-e2e
+# 证据见 .runtime_spool/monitor/real_e2e/context_minimal_plan.json）。裁剪只去掉
+#   * 反向索引 referenced_by（可由正向声明重建，Worker 不需要）；
+#   * 与本工种无关的 SYS×SYS 仲裁对（TECH 脚手架、INTEG 只保留全依赖覆盖的对）；
+#   * 对纯脚手架/绑定工种无用的散文字段 meaning；
+#   * 同一份信息在 requirement 中的重复副本；
+# 正向声明（id / value_type / owner_req / exposed_state_ids / emitted_event_ids）、
+# required_files、writable_paths、guidance_notes 与本任务 requirements 一律保留。
+
+#: 这些工种不需要 state/event 的散文释义（它们不撰写叙事文案，只做骨架与绑定）。
+MEANINGLESS_TASK_KINDS = frozenset({TaskKind.TECH, TaskKind.INTEG})
+
+#: 显式约束模型不要超产：实测裁剪后模型曾输出 89k 字符撞 max_tokens 截断成非法 JSON。
+OUTPUT_FILE_POLICY = (
+    "只输出 output_contract.required_files 中列出的文件，files 数组长度不得超过 max_files；"
+    "不要输出额外文件，不要输出解释或总结文字。"
+)
+
+
+def _attach_output_policy(contract: Dict[str, Any]) -> Dict[str, Any]:
+    """给产物契约补上「只输出必需文件」的硬约束与文件数上限。
+
+    仅在 required_files 非空时声明 max_files：空清单（未知工种回退分支）由
+    writable_paths 决定落盘范围，不能把上限写成 0。
+    """
+    required = contract.get("required_files") or []
+    if required:
+        contract["max_files"] = len(required)
+        contract["output_policy"] = OUTPUT_FILE_POLICY
+    return contract
+
+
+def _slim_state_items(states: List[Dict[str, Any]], *, keep_meaning: bool) -> List[Dict[str, Any]]:
+    """保留状态的正向声明（id / 类型 / 属主），去掉反向索引 referenced_by。"""
+    slimmed: List[Dict[str, Any]] = []
+    for state in states:
+        if not isinstance(state, dict):
+            continue
+        item: Dict[str, Any] = {
+            "id": state.get("id"),
+            "value_type": state.get("value_type"),
+            "owner_req": state.get("owner_req"),
+        }
+        if keep_meaning and state.get("meaning"):
+            item["meaning"] = state["meaning"]
+        slimmed.append(item)
+    return slimmed
+
+
+def _slim_event_items(events: List[Dict[str, Any]], *, keep_meaning: bool) -> List[Dict[str, Any]]:
+    """保留事件的正向声明（id / 属主），去掉反向索引 referenced_by。"""
+    slimmed: List[Dict[str, Any]] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        item: Dict[str, Any] = {"id": event.get("id"), "owner_req": event.get("owner_req")}
+        if keep_meaning and event.get("meaning"):
+            item["meaning"] = event["meaning"]
+        slimmed.append(item)
+    return slimmed
+
+
 def _resolve_tech_engine_id(engine_plugin_id: Optional[str]) -> str:
     return str(engine_plugin_id or "").strip().lower()
 
 
 def build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = None) -> Dict[str, Any]:
+    """§3.3 / §4.1 / §4.2 产物契约（含「只输出必需文件」的硬约束）。"""
+    return _attach_output_policy(_build_output_contract(task, engine_plugin_id))
+
+
+def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = None) -> Dict[str, Any]:
     """§3.3 / §4.1 / §4.2 向 Worker 显式注入精确产物路径、二进制规则与回放词表契约。
 
     TECH-001 的产物清单按所选引擎插件生成（html5-web / godot4-2d / web-canvas-ts）；
@@ -145,6 +215,61 @@ def build_acceptance_criteria(req_id: str, criteria_texts: List[str]) -> List[Di
     return [{"ac_id": f"{req_id}-AC{idx}", "text": txt} for idx, txt in enumerate(criteria_texts, start=1)]
 
 
+def _slim_state_event_contract(
+    se_payload: Dict[str, Any],
+    *,
+    keep_meaning: bool,
+    keep_input_source: bool,
+) -> Dict[str, Any]:
+    """裁剪 state_event_contract：只保留正向声明，剔除反向索引与冗余散文。"""
+    se_payload["states"] = _slim_state_items(se_payload.get("states") or [], keep_meaning=keep_meaning)
+    se_payload["events"] = _slim_event_items(se_payload.get("events") or [], keep_meaning=keep_meaning)
+    slim_inputs: List[Dict[str, Any]] = []
+    for action in se_payload.get("inputs") or []:
+        if not isinstance(action, dict):
+            continue
+        item: Dict[str, Any] = {"id": action.get("id"), "req_id": action.get("req_id")}
+        if keep_input_source and action.get("source_text"):
+            item["source_text"] = action["source_text"]
+        slim_inputs.append(item)
+    se_payload["inputs"] = slim_inputs
+    return se_payload
+
+
+def _slim_tech_profile(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """只保留 Worker 实际要用的技术档案字段（引擎、目录、运行命令）。"""
+    keys = (
+        "schema_version",
+        "engine_plugin_id",
+        "engine_config",
+        "engine_selection_source",
+        "engine_selection_reason",
+        "platform",
+        "language",
+        "render",
+        "data_format",
+        "directories",
+        "runtime_harness",
+    )
+    return {key: profile[key] for key in keys if key in profile}
+
+
+def _dedupe_requirement(requirement_obj: Dict[str, Any], task: TaskRecord, acceptance_list: List[Dict[str, str]]) -> None:
+    """删掉 requirement 里与顶层字段逐字重复的副本（信息不丢，只去重）。
+
+    * acceptance_criteria：仅当顶层 acceptance_criteria 的文本序列与 requirement 内的
+      原文逐条相同（build_acceptance_criteria 就是从它生成的）时才删，保证零信息损失；
+    * gdd_module：INTEG 的 requirement.gdd_module 与顶层 gdd_module 完全同源重复。
+    """
+    raw_acs = requirement_obj.get("acceptance_criteria")
+    if isinstance(raw_acs, list) and raw_acs and acceptance_list:
+        top_texts = [entry.get("text") for entry in acceptance_list]
+        if [str(x) for x in raw_acs] == [str(t) for t in top_texts]:
+            requirement_obj.pop("acceptance_criteria", None)
+    if task.kind == TaskKind.INTEG:
+        requirement_obj.pop("gdd_module", None)
+
+
 def pack_task_context(
     session: SessionState,
     bundle: HandoffBundle,
@@ -156,6 +281,10 @@ def pack_task_context(
     §7.6 最小闭环上下文打包：
     只携带本任务所需的需求原文、工种上栏、关联契约、命中 Canon/ADR、前置摘要与独占路径；
     绝对不包含 memory/ideas_backlog.md 与全量无关会话历史。
+
+    L3 生产任务再做一层按工种的裁剪（见 MEANINGLESS_TASK_KINDS）：去掉反向索引、
+    无关 SYS×SYS 仲裁对与重复散文，只保留 required_files / writable_paths /
+    guidance_notes / 本任务 requirements 与 state/event 正向声明。
     """
     gdd_mod = next((m for m in bundle.gdd_index.modules if m.gdd_id == task.gdd_ref), None)
     contract = session.state_events
@@ -176,9 +305,8 @@ def pack_task_context(
         discipline_gc = bundle.system_requirements.global_constraints
         if bundle.system_requirements.understanding_echo is not None:
             understanding_echo = bundle.system_requirements.understanding_echo.model_dump(mode="json")
-        system_interaction_rules = [
-            r.model_dump(mode="json") for r in bundle.system_requirements.system_interaction_matrix
-        ]
+        # TECH 只搭骨架：SYS×SYS 同帧仲裁对与它无关（实测 28 对占 9.9k 字符），整段省略。
+        system_interaction_rules = []
         requirement_obj = {
             "task_id": task.task_id,
             "scope_tier": bundle.manifest.scope_tier,
@@ -249,10 +377,13 @@ def pack_task_context(
         asset_schema = schemas.get("audio_asset", {})
     elif task.kind == TaskKind.INTEG and task.gdd_ref:
         discipline_gc = bundle.system_requirements.global_constraints
+        # INTEG 只关心「本模块依赖里含有的 SYS 之间」的仲裁规则：一对都不涉及的 SYS×SYS
+        # 仲裁对（实测 2652 字符里的绝大部分）与本模块无关。
+        dep_set = set(task.depends_on)
         system_interaction_rules = [
             r.model_dump(mode="json")
             for r in bundle.system_requirements.system_interaction_matrix
-            if not r.pair or any(dep in r.pair for dep in task.depends_on)
+            if not r.pair or all(member in dep_set for member in r.pair)
         ]
         child_items = []
         for dep_id in task.depends_on:
@@ -317,6 +448,15 @@ def pack_task_context(
             se_payload["inputs"] = [
                 i.model_dump(mode="json") for i in contract.inputs if i.req_id in target_reqs
             ]
+
+    # 裁剪：去反向索引 referenced_by；脚手架/绑定工种再去散文 meaning 与 source_text。
+    keep_meaning = task.kind not in MEANINGLESS_TASK_KINDS
+    se_payload = _slim_state_event_contract(
+        se_payload,
+        keep_meaning=keep_meaning,
+        keep_input_source=keep_meaning,
+    )
+    _dedupe_requirement(requirement_obj, task, acceptance_list)
 
     # Canon 仅取 canon_refs 命中的条目（QA_FINAL 除外，用于全量防吃书）
     if task.kind == TaskKind.QA_FINAL:
@@ -414,7 +554,7 @@ def pack_task_context(
         "reuse_references": reuse_refs,
         "upstream_artifacts": upstream_artifacts,
         "scenarios_readonly": scenario_payloads or [],
-        "tech_profile_excerpt": session.tech_profile.model_dump(mode="json"),
+        "tech_profile_excerpt": _slim_tech_profile(session.tech_profile.model_dump(mode="json")),
         "writable_paths": list(task.writable_paths),
         "output_contract": out_contract,
         "acceptance_criteria": acceptance_list,

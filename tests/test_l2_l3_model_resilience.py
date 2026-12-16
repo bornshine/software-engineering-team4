@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import closing
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -485,10 +486,12 @@ class TestL3ModelResilience(unittest.TestCase):
         self.assertNotIn("local-test-key", json.dumps(calls.last_error))
 
     def test_timeout_and_attempt_caps_are_enforced_by_schema(self) -> None:
+        from execution_plane.ai import MAX_CALL_TIMEOUT
+
         with self.assertRaises(ValidationError):
             self._spec(max_attempts=4)
         with self.assertRaises(ValidationError):
-            self._spec(timeout_sec=181)
+            self._spec(timeout_sec=MAX_CALL_TIMEOUT + 1)
         with self.assertRaises(ValidationError):
             self._spec(max_attempts=0)
 
@@ -636,6 +639,120 @@ class TestL3ModelResilience(unittest.TestCase):
         recovered = runtime.get_snapshot(PROJECT)["groups"][FIRST_PILOT]["items"]["SYS-001"]
         self.assertIsNotNone(recovered.get("artifact"))
         self.assertNotEqual(recovered["state"], "QUEUED")
+
+
+class TestL3ClaimLeaseResilience(unittest.TestCase):
+    """SUP-09：长模型调用超过 claim 有效期导致 submit 误报「被抢占」。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.runtime = StandaloneExecutionRuntime(
+            {"state_root": str(self.root / "l3_state"), "execution_templates": [str(XIYOU_TPL)]},
+            base_dir=ROOT,
+            force_mock=False,
+        )
+        self.session = self.runtime.load_handoff(FIXTURE)
+        self.session.tasks["TECH-001"].state = TaskStatus.SUCCEEDED
+        self.session.tasks["TECH-001"].last_commit = "a" * 40
+        self.bundle = self.runtime._bundles[PROJECT]
+        self.runtime.service.command(
+            self.session,
+            self.bundle,
+            "dispatch",
+            {"command_id": str(uuid4()), "spec_version": SPEC, "group_id": FIRST_PILOT},
+            prepare_ai=False,
+        )
+
+    def tearDown(self) -> None:
+        force_rmtree(Path(self._tmp.name))
+        self._tmp.cleanup()
+
+    def _group(self) -> dict:
+        return self.runtime.get_snapshot(PROJECT)["groups"][FIRST_PILOT]
+
+    def _claim(self, task_id: str = "SYS-001") -> dict:
+        group = self._group()
+        item = group["items"][task_id]
+        self.runtime.service.command(
+            self.session,
+            self.bundle,
+            "claim",
+            {
+                "command_id": str(uuid4()),
+                "spec_version": SPEC,
+                "group_id": FIRST_PILOT,
+                "authorization_id": group["manifest"]["authorization_id"],
+                "task_id": task_id,
+                "expected_revision": item["state_revision"],
+            },
+            prepare_ai=False,
+        )
+        return self._group()["items"][task_id]
+
+    def _submit_body(self, item: dict, *, token: str | None = None) -> dict:
+        return {
+            "command_id": str(uuid4()),
+            "spec_version": SPEC,
+            "group_id": FIRST_PILOT,
+            "authorization_id": self._group()["manifest"]["authorization_id"],
+            "task_id": item["task_id"],
+            "expected_revision": item["state_revision"],
+            "generation": item["claim"]["generation"],
+            "claim_token": token if token is not None else item["claim"]["token"],
+        }
+
+    def test_claim_lease_covers_worst_case_model_calls(self) -> None:
+        from execution_plane.ai import MAX_CALL_TIMEOUT
+        from execution_plane.service import CLAIM_SECONDS
+
+        self.assertGreaterEqual(CLAIM_SECONDS, MAX_CALL_TIMEOUT * 2)
+
+    def test_renew_claim_extends_expiry_and_rejects_wrong_token(self) -> None:
+        item = self._claim()
+        key = (PROJECT, SPEC)
+        with closing(self.runtime.service._connect()) as db:
+            plan = self.runtime.service._load(db, key)
+        claim = plan["dispatched"][FIRST_PILOT]["items"]["SYS-001"]["claim"]
+        old_expiry = claim["expires_at"]
+        claim["expires_at"] = old_expiry - 100
+        with closing(self.runtime.service._connect()) as db, db:
+            self.runtime.service._save(db, key, plan)
+
+        body = self._submit_body(item)
+        self.assertTrue(self.runtime.service._renew_claim(self.session, body))
+        with closing(self.runtime.service._connect()) as db:
+            renewed = self.runtime.service._load(db, key)["dispatched"][FIRST_PILOT]["items"]["SYS-001"]["claim"]
+        self.assertGreater(renewed["expires_at"], old_expiry - 100)
+        self.assertEqual(renewed["token"], claim["token"])
+
+        # 旧 token 不得续租（已被替换）。
+        self.assertFalse(self.runtime.service._renew_claim(self.session, {**body, "claim_token": "stale"}))
+
+    def test_submit_distinguishes_replaced_from_expired_claim(self) -> None:
+        item = self._claim()
+        key = (PROJECT, SPEC)
+
+        # 1) 被他人抢占：token 不匹配 → claim_replaced
+        with self.assertRaises(OrchestratorError) as replaced:
+            self.runtime.service.command(
+                self.session, self.bundle, "submit", self._submit_body(item, token="someone-else"), prepare_ai=False
+            )
+        self.assertEqual(replaced.exception.code, "ERR_EXEC_CONFLICT")
+        self.assertEqual(replaced.exception.details["reason"], "claim_replaced")
+
+        # 2) 自身超时：token 匹配但已过期 → claim_expired
+        with closing(self.runtime.service._connect()) as db:
+            plan = self.runtime.service._load(db, key)
+        plan["dispatched"][FIRST_PILOT]["items"]["SYS-001"]["claim"]["expires_at"] = 1.0
+        with closing(self.runtime.service._connect()) as db, db:
+            self.runtime.service._save(db, key, plan)
+        with self.assertRaises(OrchestratorError) as expired:
+            self.runtime.service.command(
+                self.session, self.bundle, "submit", self._submit_body(item), prepare_ai=False
+            )
+        self.assertEqual(expired.exception.code, "ERR_EXEC_CONFLICT")
+        self.assertEqual(expired.exception.details["reason"], "claim_expired")
 
 
 class TestHttpLlmClientResilience(unittest.TestCase):

@@ -461,6 +461,30 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
                     (preset["id"], sid, spec["model"]),
                 )
 
+    def test_unavailable_magpie_models_removed_from_allowlist_presets_and_roster(self) -> None:
+        from model_library import CHEAP_MAGPIE_ALLOWLIST, MODEL_LIBRARY_PRESETS, is_cheap_magpie_candidate
+
+        unavailable = ("auto/muse-ember-1.1-free", "auto/subq-savant-1.4-free")
+        for model in unavailable:
+            self.assertNotIn(model, CHEAP_MAGPIE_ALLOWLIST)
+            self.assertFalse(
+                is_cheap_magpie_candidate(
+                    {"adapter": "api", "provider": "magpie", "model": model}
+                )
+            )
+            for preset in MODEL_LIBRARY_PRESETS.values():
+                self.assertNotIn(model, [spec["model"] for spec in preset["slots"].values()])
+
+        roster = json.loads(L3_ROSTER.read_text(encoding="utf-8"))
+        models = [agent["model"] for agent in roster["producers"]]
+        models += [agent["model"] for agent in roster["reviewers"].values()]
+        models += [roster["dispatch"]["model"], roster["merge"]["model"]]
+        for model in unavailable:
+            self.assertNotIn(model, models)
+        for agent in roster["producers"] + list(roster["reviewers"].values()) + [roster["dispatch"], roster["merge"]]:
+            self.assertEqual(agent.get("reasoning_effort"), "none")
+            self.assertGreaterEqual(int(agent.get("max_tokens") or 0), 8192)
+
 
 class TestIntegrationWithRegistries(unittest.TestCase):
     """三处接入点真实行为（不 mock 被测逻辑）。"""

@@ -42,8 +42,20 @@ class TestModelLibraryAndFixes(unittest.TestCase):
             self.assertEqual(snap["active_preset"], "magpie_free_economy")
             self.assertEqual(len(snap["slots"]), 5)
             slot_models = {s["slot"]: s["model"] for s in snap["slots"]}
-            # 5 档全部走 Magpie 免费路由组/0 消耗免费位且 5 家完全异构
-            self.assertEqual(len(set(slot_models.values())), 5)
+            # 5 档全部走 Magpie 便宜/免费路由组；剔除实测不可用的
+            # auto/muse-ember-1.1-free（403）与 auto/subq-savant-1.4-free（无响应）后，
+            # 可用便宜档剩 4 家（deepseek/qwen/mimo/glm），5 个槽位共用这 4 家，
+            # 不再为凑「5 家异构」把不可用模型放回预设。
+            self.assertEqual(len(set(slot_models.values())), 4)
+            self.assertEqual(
+                set(slot_models.values()),
+                {
+                    "auto/deepseek-v4.1-flash",
+                    "auto/qwen3.8-flash",
+                    "auto/mimo-v2.6-flash",
+                    "auto/glm-5-turbo",
+                },
+            )
             for m in slot_models.values():
                 self.assertTrue(m.startswith("auto/") or m.endswith("-free"), f"Expected free/auto route, got {m}")
 

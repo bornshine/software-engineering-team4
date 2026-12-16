@@ -122,6 +122,27 @@ class ModelEndpoint(BaseHTTPRequestHandler):
         self.wfile.write(response)
 
 
+class SseResponse:
+    """最小 SSE/整包响应替身：按行吐出字节，可在中途抛 TimeoutError。"""
+
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def readline(self, *args):
+        if not self._lines:
+            return b""
+        item = self._lines.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
 class ExecutionAITest(unittest.TestCase):
     def test_aliyun_flash_disables_thinking_only_for_its_gateway(self):
         response = {"choices": [{"finish_reason": "stop", "message": {"content": '{"ping":"ok"}'}}]}
@@ -169,6 +190,120 @@ class ExecutionAITest(unittest.TestCase):
                     self.assertEqual(raised.exception.details["reason"], reason)
                     self.assertNotIn("local-test-key", json.dumps(raised.exception.to_dict()))
                     self.assertEqual(client.count, 1)
+
+    def test_magpie_defaults_send_reasoning_effort_max_tokens_and_parse_stream(self):
+        from execution_plane.ai import DEFAULT_MAGPIE_MAX_TOKENS
+
+        sse = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"thinking..."}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"{\\"ping\\":"}}]}\n',
+            b'data: {"choices":[{"delta":{"content":"\\"ok\\"}"},"finish_reason":"stop"}]}\n',
+            b'data: [DONE]\n',
+        ]
+        opener = Mock()
+        opener.open.return_value = SseResponse(sse)
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4.1-flash",
+                     api_base="http://127.0.0.1:3425/v1")
+        # reasoning_content 只累计、不并入 content；content 正常拼成 JSON。
+        self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
+        payload = json.loads(opener.open.call_args.args[0].data)
+        self.assertEqual(payload["reasoning_effort"], "none")
+        self.assertEqual(payload["max_tokens"], DEFAULT_MAGPIE_MAX_TOKENS)
+        self.assertGreaterEqual(DEFAULT_MAGPIE_MAX_TOKENS, 32768)
+        self.assertTrue(payload["stream"])
+        self.assertEqual(client.count, 1)
+
+    def test_stream_idle_timeout_reports_received_chars(self):
+        sse = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"abc"}}]}\n',
+            TimeoutError("timed out"),
+        ]
+        opener = Mock()
+        opener.open.return_value = SseResponse(sse)
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4.1-flash",
+                     api_base="http://127.0.0.1:3425/v1", max_attempts=1)
+        with self.assertRaises(OrchestratorError) as raised:
+            client.call(spec, "Return JSON.", {})
+        details = raised.exception.details
+        self.assertEqual(details["reason"], "timeout")
+        self.assertEqual(details["reasoning_chars"], 3)
+        self.assertEqual(details["content_chars"], 0)
+        self.assertEqual(details["received_chars"], 3)
+
+    def test_reasoning_runaway_aborts_early_and_retries_other_attempt(self):
+        """只有 reasoning 没有 content 时按 guard 秒数快速中止，并重试下一轮。"""
+        runaway = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"x" * 400 + b'"}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"y" * 400 + b'"}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"z" * 400 + b'"}}]}\n',
+        ]
+        good = [
+            b'data: {"choices":[{"delta":{"content":"{\\"ping\\":\\"ok\\"}"},"finish_reason":"stop"}]}\n',
+            b"data: [DONE]\n",
+        ]
+        opener = Mock()
+        opener.open.side_effect = [SseResponse(runaway), SseResponse(good)]
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4.1-flash",
+                     api_base="http://127.0.0.1:3425/v1", max_attempts=2,
+                     reasoning_guard_sec=1, stream_idle_timeout=5)
+        self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
+        self.assertEqual(opener.open.call_count, 2)
+
+    def test_reasoning_runaway_exhausts_attempts_with_reason(self):
+        runaway = [
+            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"x" * 400 + b'"}}]}\n',
+            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"y" * 400 + b'"}}]}\n',
+        ]
+        opener = Mock()
+        opener.open.side_effect = [SseResponse(list(runaway)), SseResponse(list(runaway))]
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4.1-flash",
+                     api_base="http://127.0.0.1:3425/v1", max_attempts=2,
+                     reasoning_guard_sec=1, stream_idle_timeout=5)
+        with self.assertRaises(OrchestratorError) as raised:
+            client.call(spec, "Return JSON.", {})
+        details = raised.exception.details
+        self.assertEqual(details["reason"], "reasoning_runaway")
+        self.assertEqual(details["content_chars"], 0)
+        self.assertGreater(details["reasoning_chars"], 0)
+        self.assertEqual(details["attempts"], 2)
+
+    def test_reasoning_only_and_empty_content_are_distinguished(self):
+        cases = [
+            ({"choices": [{"finish_reason": "stop", "message": {"content": "", "reasoning_content": "lots of thinking"}}]},
+             "reasoning_only", 16),
+            ({"choices": [{"finish_reason": "stop", "message": {"content": ""}}]}, "empty_content", 0),
+        ]
+        for response, reason, reasoning_chars in cases:
+            with self.subTest(reason=reason):
+                opener = Mock()
+                opener.open.return_value = BytesIO(json.dumps(response).encode())
+                client = Calls(BudgetGuard({}), opener=opener)
+                spec = Model(provider="magpie", model="auto/deepseek-v4.1-flash",
+                             api_base="http://127.0.0.1:3425/v1")
+                with self.assertRaises(OrchestratorError) as raised:
+                    client.call(spec, "Return JSON.", {})
+                self.assertEqual(raised.exception.code, "ERR_EXEC_AI_RESPONSE")
+                self.assertEqual(raised.exception.details["reason"], reason)
+                self.assertEqual(raised.exception.details["reasoning_chars"], reasoning_chars)
+                self.assertEqual(raised.exception.details["content_chars"], 0)
+
+    def test_non_magpie_providers_keep_request_shape_by_default(self):
+        response = {"choices": [{"finish_reason": "stop", "message": {"content": '{"ping":"ok"}'}}]}
+        with model_key():
+            opener = Mock()
+            opener.open.return_value = BytesIO(json.dumps(response).encode())
+            client = Calls(BudgetGuard({}), opener=opener)
+            spec = Model(provider="compatible", model="test-model", api_base="https://gateway.example/v1",
+                         api_key_env="SE_EXEC_TEST_API_KEY")
+            self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
+            payload = json.loads(opener.open.call_args.args[0].data)
+            self.assertNotIn("reasoning_effort", payload)
+            self.assertNotIn("max_tokens", payload)
+            self.assertNotIn("stream", payload)
 
     def test_malformed_narrative_yaml_is_preserved_and_skips_paid_review(self):
         with tempfile.TemporaryDirectory() as folder:

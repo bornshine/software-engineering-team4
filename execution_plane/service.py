@@ -28,7 +28,7 @@ from se_contracts.schemas import ArtifactFile, OrchestratorError, ProjectState, 
 from se_contracts.state_owner import utc_now_iso
 from se_contracts.write_scope import is_path_allowed
 
-from .ai import Calls, ExecutionAiRunner, Roster, materialize, validated_roster
+from .ai import MAX_CALL_TIMEOUT, Calls, ExecutionAiRunner, Roster, materialize, validated_roster
 from .artifacts import artifact_bytes, artifact_file
 from .capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
 from .config import DISCIPLINES
@@ -39,7 +39,9 @@ from .revision import artifact_input, edit_overlay, fingerprint_items, source_in
 from .rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downstream, evidence_catalog, impacted, release_rework
 
 INTERFACE_VERSION = "exec-v2"
-CLAIM_SECONDS = 120
+#: 领取租约必须覆盖「生产模型调用 + 验收模型调用」的最坏耗时，
+#: 否则 submit 在模型返回后复核 claim 时会误报「领取凭证已过期」。
+CLAIM_SECONDS = max(120, MAX_CALL_TIMEOUT * 2 + 60)
 MUTABLE_PROJECT_STATES = {ProjectState.RUNNING, ProjectState.PAUSED, ProjectState.AWAITING_RELEASE}
 logger = logging.getLogger("execution_plane.service")
 
@@ -1590,9 +1592,40 @@ class ExecutionService:
             self._transition(db, key, group, item, "EXECUTING", "deterministic_mock", generation=item["generation"])
         elif action == "submit":
             claim = item["claim"]
-            require(item["state"] == "EXECUTING" and claim and claim["expires_at"] > time.time()
-                    and claim["generation"] == body.get("generation") and claim["token"] == body.get("claim_token"),
-                    "领取凭证已过期或已被替换。")
+            if item["state"] != "EXECUTING" or not claim:
+                # 已被他人提交/打回，或本次执行被回收后重新领取。
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "子项已不在执行中：本次领取凭证已被他人提交、回收或替换。",
+                    {
+                        "reason": "claim_replaced",
+                        "task_id": task_id,
+                        "item_state": item["state"],
+                        "has_claim": bool(claim),
+                    },
+                )
+            if claim["generation"] != body.get("generation") or claim["token"] != body.get("claim_token"):
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "领取凭证已被替换：其他执行者重新领取了该子项。",
+                    {
+                        "reason": "claim_replaced",
+                        "task_id": task_id,
+                        "claim_generation": claim["generation"],
+                        "expected_generation": body.get("generation"),
+                    },
+                )
+            if claim["expires_at"] <= time.time():
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "领取凭证已过期：本次执行耗时超过领取有效期，请重新领取后再提交。",
+                    {
+                        "reason": "claim_expired",
+                        "task_id": task_id,
+                        "claim_seconds": CLAIM_SECONDS,
+                        "expired_by_seconds": round(time.time() - claim["expires_at"], 2),
+                    },
+                )
             budget = self._capacity(db, session, plan)["budget"]
             input_sha = artifact_input(group, item)
             if roster is not None:
@@ -2300,6 +2333,47 @@ class ExecutionService:
         except Exception as record_exc:  # never mask the original model error
             logger.error("Failed to persist L3 AI failure event: %s", record_exc)
 
+    def _renew_claim(self, session, body: dict) -> bool:
+        """模型调用期间续租当前 claim；token 不变，只把 expires_at 推后。
+
+        返回 True 表示续租成功。任何异常都不向外抛（心跳不得中断模型调用）：
+        续租失败时 submit 复核仍会给出 ``claim_expired``/``claim_replaced`` 的明确原因。
+        """
+        if not isinstance(body, dict):
+            return False
+        task_id = body.get("task_id")
+        group_id = body.get("group_id")
+        token = body.get("claim_token")
+        if not isinstance(task_id, str) or not isinstance(token, str):
+            return False
+        key = (session.project_id, session.spec_version)
+        try:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = self._load(db, key)
+                if not plan:
+                    return False
+                group = None
+                if isinstance(group_id, str):
+                    group = plan.get("dispatched", {}).get(group_id)
+                if group is None:
+                    group = next(
+                        (g for g in plan.get("dispatched", {}).values() if task_id in (g.get("items") or {})),
+                        None,
+                    )
+                item = (group or {}).get("items", {}).get(task_id)
+                claim = (item or {}).get("claim")
+                if not claim or claim.get("token") != token:
+                    return False
+                if claim.get("expires_at", 0) <= time.time():
+                    return False
+                claim["expires_at"] = time.time() + CLAIM_SECONDS
+                self._save(db, key, plan)
+                return True
+        except Exception as exc:  # pragma: no cover - 心跳失败仅记录
+            logger.warning("L3 claim 续租失败 [project=%s task=%s]: %s", session.project_id, task_id, exc)
+            return False
+
     def execute_command(self, session, bundle, action: str, body: dict, *, allow_live: bool = True, on_usage=None) -> dict:
         """Run an L3 command end-to-end (including lock-free live AI Roster calls)."""
         if action == "sync":
@@ -2321,6 +2395,10 @@ class ExecutionService:
         )
         key = self.ai_runner.reserve_inflight(session.project_id, action, prepared, budget)
         calls = Calls(self.guard)
+        if action == "submit":
+            # 长模型调用期间续租 claim：否则 45-90s 的调用 + 验收调用一旦超过
+            # CLAIM_SECONDS，submit 复核时会把「自身超时」误判成「被他人抢占」。
+            calls.heartbeat = lambda: self._renew_claim(session, body)
         try:
             try:
                 checked = self.ai_runner.run_prepared(self._produce, session, bundle, action, prepared, calls)

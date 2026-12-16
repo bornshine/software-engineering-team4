@@ -120,8 +120,14 @@ CHEAP_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
     "auto/mimo-v2.6-flash",
     "auto/glm-5-turbo",
     "auto/qwen3.8-flash",
-    "auto/subq-savant-1.4-free",
+)
+
+# 实测不可用/不可靠的便宜档：不得进入默认白名单、预设或 roster 默认值。
+# - auto/muse-ember-1.1-free：HTTP 403（OpenCode Go 地域不可用）；
+# - auto/subq-savant-1.4-free：TECH-001 级大 context 150s 无首包。
+UNAVAILABLE_MAGPIE_MODELS: Tuple[str, ...] = (
     "auto/muse-ember-1.1-free",
+    "auto/subq-savant-1.4-free",
 )
 
 # 已知贵模型 / 高价档位特征（命中即不自动纳入运行时模型池）
@@ -193,6 +199,8 @@ def is_cheap_magpie_candidate(entry: Dict[str, Any], *, allow_free_suffix: bool 
     model = str(entry.get("model") or "").strip().lower()
     if adapter != "api" or provider != "magpie" or not model:
         return False
+    if model in UNAVAILABLE_MAGPIE_MODELS:
+        return False
     if model in CHEAP_MAGPIE_ALLOWLIST:
         return True
     if allow_free_suffix and model.endswith("-free") and not is_expensive_model(model):
@@ -218,7 +226,7 @@ def filter_auto_discovered_entries(
     kept: List[Dict[str, Any]] = []
     allowlisted: List[Dict[str, Any]] = []
     free_suffix: List[Dict[str, Any]] = []
-    dropped = {"cli": 0, "non_magpie": 0, "expensive": 0, "non_whitelist": 0, "free_suffix_skipped": 0}
+    dropped = {"cli": 0, "non_magpie": 0, "expensive": 0, "non_whitelist": 0, "free_suffix_skipped": 0, "unavailable": 0}
     for raw in entries or []:
         if not isinstance(raw, dict):
             continue
@@ -248,6 +256,9 @@ def filter_auto_discovered_entries(
         if exclude_expensive and is_expensive_model(model):
             dropped["expensive"] += 1
             continue
+        if model in UNAVAILABLE_MAGPIE_MODELS:
+            dropped["unavailable"] += 1
+            continue
         if model in CHEAP_MAGPIE_ALLOWLIST:
             allowlisted.append(raw)
         elif model.endswith("-free"):
@@ -272,7 +283,7 @@ MODEL_LIBRARY_PRESETS: Dict[str, Dict[str, Any]] = {
             "engineer": _magpie_spec("auto/qwen3.8-flash"),
             "creative": _magpie_spec("auto/mimo-v2.6-flash"),
             "vision_qa": _magpie_spec("auto/glm-5-turbo"),
-            "fast_utility": _magpie_spec("auto/subq-savant-1.4-free"),
+            "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },
     "magpie_free_plus_haiku": {
@@ -283,8 +294,8 @@ MODEL_LIBRARY_PRESETS: Dict[str, Dict[str, Any]] = {
             "architect": _magpie_spec("auto/deepseek-v4.1-flash"),
             "engineer": _magpie_spec("auto/qwen3.8-flash"),
             "creative": _magpie_spec("auto/mimo-v2.6-flash"),
-            "vision_qa": _magpie_spec("auto/subq-savant-1.4-free"),
-            "fast_utility": _magpie_spec("auto/muse-ember-1.1-free"),
+            "vision_qa": _magpie_spec("auto/glm-5-turbo"),
+            "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },
     "magpie_fast_demo": {
@@ -296,7 +307,7 @@ MODEL_LIBRARY_PRESETS: Dict[str, Dict[str, Any]] = {
             "engineer": _magpie_spec("auto/qwen3.8-flash"),
             "creative": _magpie_spec("auto/mimo-v2.6-flash"),
             "vision_qa": _magpie_spec("auto/deepseek-v4.1-flash"),
-            "fast_utility": _magpie_spec("auto/muse-ember-1.1-free"),
+            "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },
 }

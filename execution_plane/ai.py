@@ -13,6 +13,7 @@ from http.client import HTTPException
 import json
 import logging
 import os
+import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
 from threading import Lock
@@ -59,12 +60,66 @@ from .config import Discipline, Identifier, Policy
 
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-CALL_TIMEOUT = 150
-MAX_CALL_TIMEOUT = 180
+CALL_TIMEOUT = 240
+MAX_CALL_TIMEOUT = 300
 MAX_CALL_ATTEMPTS = 3
+#: 便宜推理模型在「不限制推理长度」时会陷入超长 reasoning（实测 300s+ 无 content）。
+#: magpie 网关接受 ``reasoning_effort: "none"`` 并关闭推理（reasoning_tokens=0），
+#: 这是让 TECH-001 级大 context 在 150s 内返回的关键；可用环境变量覆盖。
+DEFAULT_MAGPIE_REASONING_EFFORT = "none"
+#: 裁剪后的 context 仍可能触发模型超产（实测 89k 字符），给足上限避免撞 length 截断。
+DEFAULT_MAGPIE_MAX_TOKENS = 49152
+DEFAULT_STREAM_IDLE_TIMEOUT = 60
+#: 推理失控中止：首包后若这么久仍只有 reasoning、没有 content，立即中止并换成员重试。
+#: 取 120s 而不是 30-45s：慢模型（mimo-v2.6-flash 等）在 40s 时 reasoning 仍在正常增长，
+#: 过早中止会误杀可用模型；而路由组命中不支持 none 的成员时 reasoning 会持续几百秒，
+#: 120s 足够区分「慢」与「失控」，且仍在 240s 总超时之内。真正的卡死由停滞窗口快速触发。
+DEFAULT_REASONING_GUARD_SECONDS = 120
+#: 停滞窗口：reasoning 已产出但这么多秒内字符数不再增长、且 content 仍为空 → 判定失控。
+DEFAULT_REASONING_STALL_SECONDS = 20
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible", "magpie"}
 CLI_PROVIDERS = {"agy-cli", "codex-cli", "claude-cli", "gemini-cli"}
 logger = logging.getLogger("execution_plane.ai")
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+    return value if value > 0 else int(default)
+
+
+def default_reasoning_effort() -> str:
+    raw = (os.environ.get("SE_EXEC_AI_REASONING_EFFORT") or DEFAULT_MAGPIE_REASONING_EFFORT).strip().lower()
+    return raw if raw in REASONING_EFFORTS else DEFAULT_MAGPIE_REASONING_EFFORT
+
+
+def default_max_tokens() -> int:
+    return _env_positive_int("SE_EXEC_AI_MAX_TOKENS", DEFAULT_MAGPIE_MAX_TOKENS)
+
+
+def default_stream_idle_timeout() -> int:
+    return _env_positive_int("SE_EXEC_AI_STREAM_IDLE_TIMEOUT", DEFAULT_STREAM_IDLE_TIMEOUT)
+
+
+def default_stream_enabled() -> bool:
+    raw = os.environ.get("SE_EXEC_AI_STREAM", "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def default_reasoning_guard_seconds() -> int:
+    return _env_positive_int("SE_EXEC_AI_REASONING_GUARD_SEC", DEFAULT_REASONING_GUARD_SECONDS)
+
+
+def default_reasoning_stall_seconds() -> int:
+    return _env_positive_int("SE_EXEC_AI_REASONING_STALL_SEC", DEFAULT_REASONING_STALL_SECONDS)
+
+
+def default_call_timeout() -> int:
+    return min(_env_positive_int("SE_EXEC_AI_TIMEOUT_SEC", CALL_TIMEOUT), MAX_CALL_TIMEOUT)
 
 
 def _is_reserved_windows_name(part: str) -> bool:
@@ -93,8 +148,29 @@ class Model(Policy):
     api_key_env: str = Field(default="OPENAI_API_KEY", pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
     api_key: str | None = Field(default=None, max_length=4096, repr=False)
     fallback_model: str = Field(default="", max_length=128, pattern=r"^[a-zA-Z0-9._/:-]*$")
-    timeout_sec: int = Field(default=CALL_TIMEOUT, ge=1, le=MAX_CALL_TIMEOUT)
+    timeout_sec: int = Field(default_factory=default_call_timeout, ge=1, le=MAX_CALL_TIMEOUT)
     max_attempts: int = Field(default=1, ge=1, le=MAX_CALL_ATTEMPTS)
+    #: 推理强度（none/minimal/low/...）。留空表示「按 provider 默认」：
+    #: magpie 默认发送 ``none``（关闭推理，避免大任务陷入超长 reasoning）；其他 provider 不发送。
+    reasoning_effort: str = Field(default="", max_length=16)
+    #: 单次响应 token 上限（含 reasoning）。0 表示按 provider 默认：magpie 默认 32768。
+    max_tokens: int = Field(default=0, ge=0, le=1_000_000)
+    #: 是否使用 SSE 流式请求（首包后按 idle timeout 判定）。默认 false，magpie 默认启用。
+    stream: bool = False
+    #: 流式请求空闲超时（秒）；0 表示使用默认 60s。
+    stream_idle_timeout: int = Field(default=0, ge=0, le=600)
+    #: 推理失控中止阈值（秒）：只有 reasoning 没有 content 超过该时长即中止重试；0 表示用默认 40s。
+    reasoning_guard_sec: int = Field(default=0, ge=0, le=600)
+    #: 推理停滞窗口（秒）：reasoning 不再增长且 content 仍为空时中止；0 表示用默认 20s。
+    reasoning_stall_sec: int = Field(default=0, ge=0, le=600)
+
+    @field_validator("reasoning_effort")
+    @classmethod
+    def normalize_reasoning_effort(cls, value):
+        effort = (value or "").strip().lower()
+        if effort and effort not in REASONING_EFFORTS:
+            raise ValueError("reasoning_effort 仅支持 none/minimal/low/medium/high/xhigh/max 或留空")
+        return effort
 
     @model_validator(mode="after")
     def match_provider(self):
@@ -301,6 +377,198 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 @dataclass
+class _StreamOutcome:
+    raw: dict | None = None
+    content_chars: int = 0
+    reasoning_chars: int = 0
+    first_chunk_seconds: float | None = None
+    chunks: int = 0
+    timed_out: bool = False
+    too_large: bool = False
+    #: 推理失控：已持续产出 reasoning 却迟迟没有 content（``auto`` 路由组命中
+    #: 不支持 ``reasoning_effort=none`` 的成员时就会这样，idle timeout 不会触发）。
+    reasoning_runaway: bool = False
+    reasoning_only_seconds: float | None = None
+    reasoning_stalled: bool = False
+
+
+def _read_stream_response(
+    response,
+    *,
+    deadline: float,
+    idle_timeout: float,
+    reasoning_guard_seconds: float = 0.0,
+    reasoning_guard_chars: int = 0,
+    reasoning_stall_seconds: float = 0.0,
+    on_heartbeat=None,
+) -> _StreamOutcome:
+    """读取 SSE 流式响应；``reasoning_content`` 只累计、绝不并入 content。
+
+    - 首包前受 ``deadline``（总超时）约束；首包后每次 readline 受 ``idle_timeout`` 约束，
+      避免 reasoning 长流把整个请求拖过总超时。
+    - 「推理失控中止」有两种触发（都要求 ``content_chars == 0``）：
+      1. ``reasoning_guard_seconds`` 秒内始终没有 content；
+      2. ``reasoning_stall_seconds`` 秒内 reasoning 字符数不再增长（模型卡死/空转）。
+      命中即标记 ``reasoning_runaway``，让调用方快速换成员/重试，而不是白等总超时。
+      仍在正常增长的长推理不会被误杀（真实慢模型需要这个宽容度）。
+    - 若网关忽略 ``stream`` 直接返回普通 JSON，自动退化为整包解析。
+    """
+    started = time.monotonic()
+    outcome = _StreamOutcome()
+    reasoning_started: float | None = None
+    reasoning_last_growth: float | None = None
+    reasoning_chars_seen = 0
+    last_heartbeat = 0.0
+    sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+    if sock is not None and idle_timeout > 0:
+        try:
+            sock.settimeout(float(idle_timeout))
+        except OSError:
+            pass
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    plain_parts: list[bytes] = []
+    finish_reason = None
+    usage = None
+    model_name = ""
+    is_plain: bool | None = None
+    total_bytes = 0
+    while True:
+        if time.monotonic() >= deadline:
+            outcome.timed_out = True
+            break
+        try:
+            line = response.readline(MAX_RESPONSE_BYTES + 1)
+        except TimeoutError:
+            outcome.timed_out = True
+            break
+        except (OSError, HTTPException):
+            break
+        if not line:
+            break
+        total_bytes += len(line)
+        if total_bytes > MAX_RESPONSE_BYTES:
+            outcome.too_large = True
+            break
+        text = line.decode("utf-8", "replace").strip()
+        if not text:
+            continue
+        if is_plain is None:
+            is_plain = not text.startswith(("data:", "event:", "id:", ":"))
+        if is_plain:
+            plain_parts.append(line)
+            continue
+        if not text.startswith("data:"):
+            continue
+        data = text[5:].strip()
+        if not data:
+            continue
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        outcome.chunks += 1
+        if outcome.first_chunk_seconds is None:
+            outcome.first_chunk_seconds = round(time.monotonic() - started, 3)
+        if reasoning_started is None:
+            reasoning_started = time.monotonic()
+        if chunk.get("model"):
+            model_name = str(chunk["model"])
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else choice.get("message")
+            if isinstance(delta, dict):
+                content = delta.get("content")
+                reasoning = delta.get("reasoning_content")
+                if isinstance(content, str) and content:
+                    content_parts.append(content)
+                if isinstance(reasoning, str) and reasoning:
+                    reasoning_parts.append(reasoning)
+                    reasoning_chars_seen += len(reasoning)
+                    reasoning_last_growth = time.monotonic()
+            if choice.get("finish_reason"):
+                finish_reason = choice["finish_reason"]
+        if content_parts:
+            # 已开始产出正式内容：退出失控判定窗口。
+            reasoning_started = None
+            reasoning_last_growth = None
+        elif reasoning_parts and (reasoning_guard_seconds > 0 or reasoning_stall_seconds > 0):
+            elapsed = time.monotonic() - (reasoning_started or started)
+            reasoning_chars = reasoning_chars_seen
+            outcome.reasoning_only_seconds = round(elapsed, 3)
+            stalled = (
+                reasoning_stall_seconds > 0
+                and reasoning_last_growth is not None
+                and time.monotonic() - reasoning_last_growth >= reasoning_stall_seconds
+            )
+            too_long = reasoning_guard_seconds > 0 and elapsed >= reasoning_guard_seconds
+            too_many = reasoning_guard_chars > 0 and reasoning_chars >= reasoning_guard_chars
+            if too_long or too_many or stalled:
+                outcome.reasoning_runaway = True
+                outcome.content_chars = 0
+                outcome.reasoning_chars = reasoning_chars
+                outcome.reasoning_stalled = bool(stalled)
+                break
+        if on_heartbeat is not None:
+            now = time.monotonic()
+            if now - last_heartbeat >= 15.0:
+                last_heartbeat = now
+                try:
+                    on_heartbeat()
+                except Exception:  # pragma: no cover - 心跳失败不得中断模型调用
+                    pass
+    if is_plain:
+        if outcome.timed_out or outcome.too_large:
+            return outcome
+        try:
+            parsed = json.loads(b"".join(plain_parts).decode("utf-8", "replace"))
+        except ValueError:
+            parsed = None
+        outcome.raw = parsed if isinstance(parsed, dict) else None
+        return outcome
+    content = "".join(content_parts)
+    reasoning = "".join(reasoning_parts)
+    outcome.content_chars = len(content)
+    outcome.reasoning_chars = len(reasoning)
+    outcome.raw = {
+        "model": model_name,
+        "choices": [
+            {
+                "finish_reason": finish_reason or "stop",
+                "message": {"content": content, "reasoning_content": reasoning},
+            }
+        ],
+        "usage": usage or {},
+    }
+    return outcome
+
+
+def _message_diagnostics(raw: dict, protocol: str) -> dict:
+    """提取 content/reasoning 字符数与 finish_reason，供失败诊断（不泄露内容）。"""
+    try:
+        if protocol == "openai_compat":
+            choice = (raw.get("choices") or [{}])[0] or {}
+            message = choice.get("message") or {}
+            content = message.get("content")
+            reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            return {
+                "content_chars": len(str(content)) if content else 0,
+                "reasoning_chars": len(str(reasoning)) if reasoning else 0,
+                "finish_reason": choice.get("finish_reason"),
+            }
+    except Exception:  # pragma: no cover - 诊断字段永不掩盖主错误
+        pass
+    return {}
+
+
+@dataclass
 class Calls:
     guard: BudgetGuard
     count: int = 0
@@ -309,6 +577,8 @@ class Calls:
     last_error: dict | None = None
     last_used_fallback: bool = False
     last_model_used: str = ""
+    #: 长调用期间的心跳回调（L3 用它续租 claim，避免模型还没返回 claim 就过期）。
+    heartbeat: object | None = None
 
     def _resolve_opener(self, url: str):
         if self.opener is not None:
@@ -417,6 +687,50 @@ class Calls:
             "fallback_attempted": fallback_attempted,
         }
 
+    def _api_once(
+        self,
+        client,
+        spec: Model,
+        secret: str,
+        instructions: str,
+        prompt_user: str,
+        *,
+        timeout: float,
+        effort: str,
+        max_tokens: int,
+        include_temp: bool,
+        include_rf: bool,
+        stream: bool,
+    ) -> dict | None:
+        """单次整包（非流式）请求，仅用于流式响应 JSON 损坏时的回退。失败返回 None。"""
+        native_provider = spec.provider in ("google", "anthropic")
+        try:
+            request, protocol = client.build_request(
+                secret,
+                instructions,
+                prompt_user,
+                include_response_format=include_rf,
+                include_temperature=include_temp,
+                max_tokens=(max_tokens if max_tokens > 0 and native_provider else None),
+            )
+            if protocol == "openai_compat" and (effort or max_tokens > 0 or stream):
+                payload = json.loads(request.data)
+                if effort:
+                    payload["reasoning_effort"] = effort
+                if max_tokens > 0:
+                    payload["max_tokens"] = max_tokens
+                if stream:
+                    payload["stream"] = True
+                request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(body) > MAX_RESPONSE_BYTES:
+                return None
+            raw = json.loads(body)
+            return raw if isinstance(raw, dict) else None
+        except Exception:  # pragma: no cover - 回退路径失败时保留原始诊断
+            return None
+
     def _call_api(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
         secret = spec.access_key()
         base = spec.api_base or {
@@ -427,8 +741,25 @@ class Calls:
         client = HttpLlmClient(provider=spec.provider, model=spec.model, api_base=base)
         include_temp = True
         include_rf = True
+        # 请求侧收敛推理长度：magpie 便宜推理模型默认关闭推理并给足输出上限，
+        # 避免 10k tokens 大 context 触发超长 reasoning 把请求拖到超时。
+        effort = (spec.reasoning_effort or "").strip().lower()
+        if not effort and spec.provider == "magpie":
+            effort = default_reasoning_effort()
+        max_tokens = int(spec.max_tokens or 0)
+        if max_tokens <= 0 and spec.provider == "magpie":
+            max_tokens = default_max_tokens()
+        include_effort = bool(effort)
+        include_max_tokens = max_tokens > 0
+        use_stream = bool(spec.stream) or (spec.provider == "magpie" and default_stream_enabled())
+        idle_timeout = float(spec.stream_idle_timeout or 0) or float(default_stream_idle_timeout())
+        guard_seconds = float(spec.reasoning_guard_sec or 0) or float(default_reasoning_guard_seconds())
+        guard_chars = _env_positive_int("SE_EXEC_AI_REASONING_GUARD_CHARS", 0)
+        stall_seconds = float(spec.reasoning_stall_sec or 0) or float(default_reasoning_stall_seconds())
+        native_provider = spec.provider in ("google", "anthropic")
         prompt_user = json.dumps(context, ensure_ascii=False)
         raw_bytes = b""
+        raw = None
         protocol = "openai_compat"
         timeout = clamp_http_timeout(
             spec.timeout_sec, default=CALL_TIMEOUT, minimum=1.0, maximum=MAX_CALL_TIMEOUT
@@ -436,6 +767,8 @@ class Calls:
         total_attempts = max(1, min(int(attempts), MAX_CALL_ATTEMPTS))
         attempt = 0
         rebuilds = 0
+        stream_fallback_done = False
+        used_stream = False
         while attempt < total_attempts:
             attempt += 1
             request, protocol = client.build_request(
@@ -444,21 +777,158 @@ class Calls:
                 prompt_user,
                 include_response_format=include_rf,
                 include_temperature=include_temp,
+                max_tokens=(max_tokens if include_max_tokens and native_provider else None),
             )
             target = urlsplit(request.full_url)
-            if (
-                protocol == "openai_compat"
-                and spec.model == "qwen3.8-flash"
-                and (target.hostname or "").endswith(".maas.aliyuncs.com")
-                and target.path == "/compatible-mode/v1/chat/completions"
-            ):
-                payload = json.loads(request.data)
-                payload["enable_thinking"] = False
-                request.data = json.dumps(payload).encode("utf-8")
+            if protocol == "openai_compat":
+                aliyun_qwen = (
+                    spec.model == "qwen3.8-flash"
+                    and (target.hostname or "").endswith(".maas.aliyuncs.com")
+                    and target.path == "/compatible-mode/v1/chat/completions"
+                )
+                if include_effort or include_max_tokens or use_stream or aliyun_qwen:
+                    payload = json.loads(request.data)
+                    if include_effort:
+                        payload["reasoning_effort"] = effort
+                    if include_max_tokens:
+                        payload["max_tokens"] = max_tokens
+                    if use_stream:
+                        payload["stream"] = True
+                    if aliyun_qwen:
+                        payload["enable_thinking"] = False
+                    request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.count += 1
+            deadline = time.monotonic() + timeout
+            used_stream = bool(use_stream and protocol == "openai_compat")
             try:
                 with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
-                    raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                    if used_stream:
+                        outcome = _read_stream_response(
+                            response,
+                            deadline=deadline,
+                            idle_timeout=idle_timeout,
+                            reasoning_guard_seconds=guard_seconds,
+                            reasoning_guard_chars=guard_chars,
+                            reasoning_stall_seconds=stall_seconds,
+                            on_heartbeat=self.heartbeat,
+                        )
+                        if outcome.reasoning_runaway:
+                            detail = {
+                                "reason": "reasoning_runaway",
+                                "timeout_seconds": timeout,
+                                "attempts": attempt,
+                                "model": spec.model,
+                                "received_chars": outcome.reasoning_chars,
+                                "content_chars": 0,
+                                "reasoning_chars": outcome.reasoning_chars,
+                                "reasoning_only_seconds": outcome.reasoning_only_seconds,
+                                "reasoning_guard_seconds": guard_seconds,
+                                "reasoning_stalled": outcome.reasoning_stalled,
+                                "reasoning_effort": effort or None,
+                                "max_tokens": max_tokens or None,
+                            }
+                            if attempt < total_attempts:
+                                logger.warning(
+                                    "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: %.1fs 内只有 reasoning（%s 字符）无 content，立即重试。",
+                                    spec.model,
+                                    attempt,
+                                    total_attempts,
+                                    outcome.reasoning_only_seconds or 0.0,
+                                    outcome.reasoning_chars,
+                                )
+                                continue
+                            raise OrchestratorError(
+                                "ERR_EXEC_AI_PROVIDER",
+                                f"模型 {spec.model} 只输出推理、未在 "
+                                f"{outcome.reasoning_only_seconds or guard_seconds:g} 秒内产出内容。",
+                                detail,
+                            ) from None
+                        if outcome.timed_out:
+                            if attempt < total_attempts:
+                                logger.warning(
+                                    "执行 AI 流式请求第 %s/%s 次超时 [model=%s]: 已收 content=%s reasoning=%s 字符，将重试。",
+                                    attempt,
+                                    total_attempts,
+                                    spec.model,
+                                    outcome.content_chars,
+                                    outcome.reasoning_chars,
+                                )
+                                continue
+                            raise OrchestratorError(
+                                "ERR_EXEC_AI_PROVIDER",
+                                f"模型 {spec.model} 在 {timeout:g} 秒内未响应。",
+                                {
+                                    "reason": "timeout",
+                                    "timeout_seconds": timeout,
+                                    "attempts": attempt,
+                                    "model": spec.model,
+                                    "received_chars": outcome.content_chars + outcome.reasoning_chars,
+                                    "content_chars": outcome.content_chars,
+                                    "reasoning_chars": outcome.reasoning_chars,
+                                    "first_chunk_seconds": outcome.first_chunk_seconds,
+                                    "stream_idle_timeout": idle_timeout,
+                                },
+                            ) from None
+                        if outcome.too_large:
+                            raise OrchestratorError(
+                                "ERR_EXEC_AI_RESPONSE",
+                                f"模型 {spec.model} 的响应超过读取上限。",
+                                {
+                                    "reason": "body_too_large",
+                                    "max_bytes": MAX_RESPONSE_BYTES,
+                                    "attempts": attempt,
+                                    "timeout_seconds": timeout,
+                                    "model": spec.model,
+                                    "content_chars": outcome.content_chars,
+                                    "reasoning_chars": outcome.reasoning_chars,
+                                },
+                            ) from None
+                        if outcome.content_chars == 0 and outcome.reasoning_chars > 0:
+                            # 路由组命中「不支持 reasoning_effort=none」的成员时，
+                            # 流会正常结束但只有 reasoning：同样按失控处理并换一轮重试。
+                            detail = {
+                                "reason": "reasoning_runaway",
+                                "timeout_seconds": timeout,
+                                "attempts": attempt,
+                                "model": spec.model,
+                                "received_chars": outcome.reasoning_chars,
+                                "content_chars": 0,
+                                "reasoning_chars": outcome.reasoning_chars,
+                                "reasoning_guard_seconds": guard_seconds,
+                                "reasoning_effort": effort or None,
+                                "max_tokens": max_tokens or None,
+                            }
+                            if attempt < total_attempts:
+                                logger.warning(
+                                    "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: 流结束仍只有 reasoning（%s 字符）无 content，立即重试。",
+                                    spec.model,
+                                    attempt,
+                                    total_attempts,
+                                    outcome.reasoning_chars,
+                                )
+                                continue
+                            raise OrchestratorError(
+                                "ERR_EXEC_AI_PROVIDER",
+                                f"模型 {spec.model} 只输出推理、未返回任何内容。",
+                                detail,
+                            ) from None
+                        raw = outcome.raw
+                        if raw is None:
+                            raise OrchestratorError(
+                                "ERR_EXEC_AI_RESPONSE",
+                                f"模型 {spec.model} 的网关响应 JSON 结构无效。",
+                                {
+                                    "reason": "invalid_gateway_json",
+                                    "attempts": attempt,
+                                    "timeout_seconds": timeout,
+                                    "model": spec.model,
+                                    "content_chars": outcome.content_chars,
+                                    "reasoning_chars": outcome.reasoning_chars,
+                                    "chunks": outcome.chunks,
+                                },
+                            ) from None
+                    else:
+                        raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
                 break
             except HTTPError as exc:
                 detail = ""
@@ -473,14 +943,37 @@ class Calls:
                 low = detail.lower()
                 rebuilt = False
                 if exc.code == 400 and protocol == "openai_compat":
-                    if include_temp and "temperature" in low:
+                    mentions_temp = "temperature" in low
+                    mentions_effort = "reasoning" in low or "effort" in low
+                    mentions_max = any(
+                        k in low for k in ("max_tokens", "max_completion_tokens", "max_output_tokens")
+                    )
+                    mentions_rf = any(k in low for k in ("response_format", "json_object"))
+                    generic = any(k in low for k in ("unsupported", "invalid", "unknown", "unrecognized"))
+                    if include_temp and mentions_temp:
                         include_temp = False
                         rebuilt = True
-                    if include_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
-                        if "temperature" not in low or "response_format" in low or "json_object" in low:
-                            include_rf = False
-                            rebuilt = True
-                if rebuilt and rebuilds < 2:
+                    if include_effort and (mentions_effort or generic) and not mentions_temp:
+                        include_effort = False
+                        rebuilt = True
+                    if (
+                        include_max_tokens
+                        and (mentions_max or generic)
+                        and not mentions_temp
+                        and not mentions_effort
+                    ):
+                        include_max_tokens = False
+                        rebuilt = True
+                    if include_rf and (
+                        mentions_rf
+                        or (generic and not (mentions_temp or mentions_effort or mentions_max))
+                    ):
+                        include_rf = False
+                        rebuilt = True
+                    if use_stream and "stream" in low and not (mentions_temp or mentions_effort or mentions_max):
+                        use_stream = False
+                        rebuilt = True
+                if rebuilt and rebuilds < 4:
                     rebuilds += 1
                     attempt -= 1
                     continue
@@ -525,6 +1018,8 @@ class Calls:
                             "timeout_seconds": timeout,
                             "attempts": attempt,
                             "model": spec.model,
+                            "received_chars": 0,
+                            "stream_idle_timeout": idle_timeout if use_stream else None,
                         },
                     ) from None
                 raise OrchestratorError(
@@ -537,7 +1032,7 @@ class Calls:
                         "model": spec.model,
                     },
                 ) from None
-        if len(raw_bytes) > MAX_RESPONSE_BYTES:
+        if raw is None and len(raw_bytes) > MAX_RESPONSE_BYTES:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型 {spec.model} 的响应超过读取上限。",
@@ -549,10 +1044,23 @@ class Calls:
                     "model": spec.model,
                 },
             )
+        if raw is None:
+            try:
+                raw = json.loads(raw_bytes)
+                if not isinstance(raw, dict):
+                    raise ValueError("expected object")
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                raise OrchestratorError(
+                    "ERR_EXEC_AI_RESPONSE",
+                    f"模型 {spec.model} 的网关响应 JSON 结构无效。",
+                    {
+                        "reason": "invalid_gateway_json",
+                        "attempts": attempt,
+                        "timeout_seconds": timeout,
+                        "model": spec.model,
+                    },
+                ) from None
         try:
-            raw = json.loads(raw_bytes)
-            if not isinstance(raw, dict):
-                raise ValueError("expected object")
             _, _, cost = extract_usage_and_cost(raw, protocol, spec.model)
         except (ValueError, TypeError, AttributeError, OverflowError):
             raise OrchestratorError(
@@ -567,6 +1075,7 @@ class Calls:
             ) from None
         self.cost += cost
         choices = raw.get("choices")
+        diagnostics = _message_diagnostics(raw, protocol)
         if (
             protocol == "openai_compat"
             and isinstance(choices, list)
@@ -582,22 +1091,84 @@ class Calls:
                     "attempts": attempt,
                     "timeout_seconds": timeout,
                     "model": spec.model,
+                    **diagnostics,
                 },
             )
+        content_text = ""
         try:
-            result = json.loads(client.extract_content(raw, protocol))
+            content_text = client.extract_content(raw, protocol) or ""
+        except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+            content_text = ""
+        try:
+            result = json.loads(content_text)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
             return result
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+            if used_stream and content_text.strip() and not stream_fallback_done:
+                # 流式拼装对个别成员可能丢字符/被截断：回退一次整包请求再解析，
+                # 避免把「流式传输问题」误报成模型输出无效。
+                stream_fallback_done = True
+                logger.warning(
+                    "执行 AI 流式响应不是合法 JSON [model=%s content=%s 字符]，回退整包请求重试。",
+                    spec.model,
+                    len(content_text),
+                )
+                fallback = self._api_once(
+                    client,
+                    spec,
+                    secret,
+                    instructions,
+                    prompt_user,
+                    timeout=timeout,
+                    effort=effort if include_effort else "",
+                    max_tokens=max_tokens if include_max_tokens else 0,
+                    include_temp=include_temp,
+                    include_rf=include_rf,
+                    stream=False,
+                )
+                if fallback is not None:
+                    self.count += 1
+                    try:
+                        _, _, retry_cost = extract_usage_and_cost(fallback, protocol, spec.model)
+                        self.cost += retry_cost
+                    except (ValueError, TypeError, AttributeError, OverflowError):
+                        pass
+                    retry_text = ""
+                    try:
+                        retry_text = client.extract_content(fallback, protocol) or ""
+                        retry_result = json.loads(retry_text)
+                        if isinstance(retry_result, dict):
+                            return retry_result
+                    except (ValueError, KeyError, IndexError, AttributeError, TypeError):
+                        pass
+                    # 回退也解析失败：保留回退内容用于诊断（区别于「模型完全没给 content」）。
+                    if retry_text.strip():
+                        content_text = retry_text
+                    diagnostics = _message_diagnostics(fallback, protocol)
+            if not content_text.strip():
+                if diagnostics.get("content_chars"):
+                    # 网关给了 content，但流式拼装/回退后仍解析不出（已被上面的回退处理）。
+                    reason = "invalid_model_json"
+                    message = f"模型 {spec.model} 没有返回可解析的 JSON 对象。"
+                elif diagnostics.get("reasoning_chars"):
+                    reason = "reasoning_only"
+                    message = f"模型 {spec.model} 只返回了推理内容，没有返回可解析的 JSON 对象。"
+                else:
+                    reason = "empty_content"
+                    message = f"模型 {spec.model} 返回了空内容。"
+            else:
+                reason = "invalid_model_json"
+                message = f"模型 {spec.model} 没有返回可解析的 JSON 对象。"
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
-                f"模型 {spec.model} 没有返回可解析的 JSON 对象。",
+                message,
                 {
-                    "reason": "invalid_model_json",
+                    "reason": reason,
                     "attempts": attempt,
                     "timeout_seconds": timeout,
                     "model": spec.model,
+                    **diagnostics,
                 },
             ) from None
 
