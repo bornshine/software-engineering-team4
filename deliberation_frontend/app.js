@@ -830,6 +830,12 @@
                   <option value="refine">紧扣原设（每批 3 张）</option>
                 </select>
               </div>
+              <div class="field">
+                <label>目标游戏引擎<span class="field-note">（可留空，制作期再选）</span></label>
+                <select id="s0-engine-plugin" class="select-box">
+                  <option value="">自动（默认内置引擎）</option>
+                </select>
+              </div>
               <div class="field full">
                 <label>优先方向<span class="field-note">（可选 1~4 项，按先后顺序逐维定调）</span></label>
                 <div class="pillar-picker" id="s0-pillars"></div>
@@ -899,6 +905,19 @@
     }
     renderPillarChips();
 
+    if (IN_STUDIO) {
+      fetch("/api/studio/engine-plugins?probe=0")
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          const sel = $("s0-engine-plugin");
+          if (!sel || !data || !Array.isArray(data.plugins)) return;
+          const enabled = data.plugins.filter((p) => p.enabled !== false);
+          sel.innerHTML = `<option value="">自动（默认：${esc(data.default_plugin_id || "web-canvas-ts")}）</option>` +
+            enabled.map((p) => `<option value="${esc(p.plugin_id)}">${esc(p.manifest?.name || p.plugin_id)}</option>`).join("");
+        })
+        .catch(() => {});
+    }
+
     $("s0-opt-toggle").onclick = () => {
       optOpen = !optOpen;
       $("s0-opt-panel").classList.toggle("hidden", !optOpen);
@@ -933,6 +952,7 @@
           scope_tier: $("s0-scope").value,
           ideation_mode: $("s0-ideation").value,
           lead_pillars: pickedPillars.length ? pickedPillars : null,
+          preferred_engine_plugin: ($("s0-engine-plugin")?.value || "").trim() || null,
         });
         finishLiveWait();
         await refreshProjectsList();
@@ -2144,7 +2164,10 @@
             <button class="quiet-btn" id="btn-view-bundle">查看方案文档</button>
             <button class="quiet-btn gold-outline" id="btn-open-delta">局部修改出新版</button>
           </div>
-          <button class="primary-btn" id="btn-push-to-orch">✦ 送入制作排程 →</button>
+          <div style="display:flex; gap:10px; flex-wrap:wrap;">
+            <button class="quiet-btn" id="btn-push-to-orch-review">送入待确认引擎</button>
+            <button class="primary-btn" id="btn-push-to-orch">✦ 送入制作并启动编排 →</button>
+          </div>
         </div>
       `
       : `
@@ -2215,38 +2238,54 @@
     if (bundleBtn) bundleBtn.onclick = () => openHandoffFilesDrawer();
     const deltaBtn = $("btn-open-delta");
     if (deltaBtn) deltaBtn.onclick = () => openDeltaRfcModal();
+    const pushToOrch = async ({ autoStart, triggerBtn, idleLabel }) => {
+      if (!IN_STUDIO) {
+        openModal(
+          "策划方案已定稿",
+          "方案文件已导出，可在统一工作台中继续进入制作排程",
+          `<div class="kv-card"><div class="k">导出目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>`
+        );
+        return;
+      }
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = autoStart ? "正在送入并启动编排…" : "正在送入制作…";
+      playTone("fuse");
+      try {
+        const res = await studioApi("POST", "/api/studio/handoff-to-orchestrator", {
+          project_id: s.project_id,
+          handoff_dir: s.frozen_handoff_dir || "",
+          auto_start: Boolean(autoStart),
+        });
+        notifyStudio("studio:pushed-to-orchestrator", {
+          project_id: res.project_id,
+          spec_version: res.spec_version,
+          load_mode: res.load_mode,
+          auto_started: Boolean(res.auto_started),
+          dispatched_groups: res.dispatched_groups || [],
+        });
+        const dispMsg = (res.dispatched_groups || []).length
+          ? `，已派发 ${res.dispatched_groups.join("、")}`
+          : "";
+        toast(
+          res.auto_started
+            ? `已启动第二层编排（${res.spec_version}${dispMsg}）`
+            : `已送入制作排程（${res.spec_version}），请确认引擎方案`,
+          "ok"
+        );
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = idleLabel;
+      }
+    };
     const pushBtn = $("btn-push-to-orch");
     if (pushBtn) {
-      pushBtn.onclick = async () => {
-        if (!IN_STUDIO) {
-          openModal(
-            "策划方案已定稿",
-            "方案文件已导出，可在统一工作台中继续进入制作排程",
-            `<div class="kv-card"><div class="k">导出目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>`
-          );
-          return;
-        }
-        pushBtn.disabled = true;
-        pushBtn.textContent = "正在送入制作…";
-        playTone("fuse");
-        try {
-          const res = await studioApi("POST", "/api/studio/handoff-to-orchestrator", {
-            project_id: s.project_id,
-            handoff_dir: s.frozen_handoff_dir || "",
-          });
-          notifyStudio("studio:pushed-to-orchestrator", {
-            project_id: res.project_id,
-            spec_version: res.spec_version,
-            load_mode: res.load_mode,
-          });
-          toast(`已送入制作排程（${res.spec_version}）`, "ok");
-        } catch (err) {
-          toast(err.message, "err");
-        } finally {
-          pushBtn.disabled = false;
-          pushBtn.textContent = "✦ 送入制作排程 →";
-        }
-      };
+      pushBtn.onclick = () => pushToOrch({ autoStart: true, triggerBtn: pushBtn, idleLabel: "✦ 送入制作并启动编排 →" });
+    }
+    const pushReviewBtn = $("btn-push-to-orch-review");
+    if (pushReviewBtn) {
+      pushReviewBtn.onclick = () => pushToOrch({ autoStart: false, triggerBtn: pushReviewBtn, idleLabel: "送入待确认引擎" });
     }
   }
 
@@ -2450,7 +2489,7 @@
 
   function defaultModelEnv(provider) {
     if (provider === "magpie") return "MAGPIE_API_KEY";
-    if (provider === "google" || provider === "gemini-cli") return "GEMINI_API_KEY";
+    if (provider === "google" || provider === "gemini-cli" || provider === "agy-cli") return "GEMINI_API_KEY";
     if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
     if (provider === "deepseek") return "DEEPSEEK_API_KEY";
     return "OPENAI_API_KEY";
@@ -2495,7 +2534,7 @@
     let models = hydrateModels(data.models);
 
     const providersFor = (adapter) =>
-      adapter === "cli" ? ["gemini-cli", "claude-cli", "codex-cli"] : ["magpie", "google", "openai", "anthropic", "deepseek", "custom"];
+      adapter === "cli" ? ["agy-cli", "gemini-cli", "claude-cli", "codex-cli"] : ["magpie", "google", "openai", "anthropic", "deepseek", "custom"];
 
     const VENDOR_ZH = {
       stepfun: "阶跃",
@@ -2765,11 +2804,12 @@
         busy = true;
         paint();
         try {
-          const res = await api("POST", "/api/settings/model-pool/sync-gateway", {});
+          const res = await api("POST", "/api/settings/model-pool/refresh", {});
+          Object.assign(magpieInfo, (res.local_env && res.local_env.magpie) || {});
           models = hydrateModels(res.models);
           routing = res.routing || routing;
           diagnostics = res.diagnostics || diagnostics;
-          toast(res.synced_added ? `已从本地网关导入 ${res.synced_added} 个新模型` : "模型池已是最新，没有发现新增免费路由", "ok");
+          toast(`扫描完成：共发现 ${res.discovered_count ?? models.length} 个本机可用模型与 CLI`, "ok");
         } catch (err) {
           toast(err.message, "err");
         } finally {

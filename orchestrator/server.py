@@ -255,6 +255,12 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.get_qa_model_settings())
                 return
 
+            if path == "/api/engine-plugins":
+                from engine_plugins.registry import get_engine_plugin_registry
+
+                self._send_json(200, get_engine_plugin_registry(engine.base_dir).get_snapshot(probe_env=False))
+                return
+
             if path == "/api/projects":
                 handoff_root = engine._resolve_root(engine.config.get("handoff_root", "handoff/"))
                 self._send_json(

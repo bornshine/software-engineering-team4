@@ -154,7 +154,7 @@ def default_env_for_provider(provider: str) -> str:
     p = (provider or "").strip().lower()
     if p == "magpie":
         return "MAGPIE_API_KEY"
-    if p in ("google", "gemini-cli"):
+    if p in ("google", "gemini-cli", "agy-cli"):
         return "GEMINI_API_KEY"
     if p in ("anthropic", "claude-cli"):
         return "ANTHROPIC_API_KEY"
@@ -168,7 +168,7 @@ def normalize_slot_spec(spec: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
     if adapter not in ("mock", "api", "cli"):
         adapter = "api"
     provider = str(spec.get("provider", "magpie" if adapter == "api" else "mock")).strip().lower()
-    if adapter == "cli" and provider not in ("codex-cli", "claude-cli", "gemini-cli"):
+    if adapter == "cli" and provider not in ("agy-cli", "codex-cli", "claude-cli", "gemini-cli"):
         provider = str(spec.get("runtime", "codex-cli")).strip().lower() or "codex-cli"
     runtime = str(spec.get("runtime", provider if adapter == "cli" else "codex-cli")).strip() or "codex-cli"
     model = str(spec.get("model", "")).strip()
@@ -201,7 +201,7 @@ def _to_execution_model_spec(slot_spec: Dict[str, Any]) -> Dict[str, Any]:
             "api_key_env": "OPENAI_API_KEY",
         }
     if adapter == "cli":
-        rt = slot_spec["runtime"] if slot_spec["runtime"] in ("codex-cli", "claude-cli", "gemini-cli") else "codex-cli"
+        rt = slot_spec["runtime"] if slot_spec["runtime"] in ("agy-cli", "codex-cli", "claude-cli", "gemini-cli") else "codex-cli"
         out: Dict[str, Any] = {
             "adapter": "cli",
             "provider": rt,
@@ -405,7 +405,7 @@ class ModelLibraryStore:
 
 
 # ---------------------------------------------------------------------------
-# 第一层（讨论层）模型池 + 智能能力路由（接入池与调度层解耦，支持任意数量模型）
+# 第一层（讨论层）+ 第二层（独立 QA）+ 第三层（执行层）动态模型池与智能能力路由
 # ---------------------------------------------------------------------------
 
 POOL_TAG_LABELS: Dict[str, str] = {
@@ -420,6 +420,8 @@ POOL_TAG_LABELS: Dict[str, str] = {
     "audio": "音频声景",
     "review": "审校挑刺",
     "triage": "轻量归类",
+    "cli": "本地CLI",
+    "local": "本机运行",
     "image": "图像生成",
     "audio_gen": "音频生成",
 }
@@ -427,22 +429,27 @@ POOL_TAG_LABELS: Dict[str, str] = {
 POOL_STRATEGIES: List[Dict[str, str]] = [
     {
         "id": "free_diverse",
-        "name": "多模型智能分配",
-        "desc": "优先免费额度模型，自动按专长与跨厂商异构分配至发牌、圆桌评审与体检环节",
+        "name": "多模型智能推荐",
+        "desc": "基于本机实测可用模型与 CLI，优先免费/本地通道并按工种专长与跨厂商异构自动推荐",
     },
     {
         "id": "speed_first",
         "name": "极速响应优先",
-        "desc": "全流程优先调度低延迟模型，发牌与评审节奏最快",
+        "desc": "优先调度低延迟/轻量本地模型，加快策划发牌、评审与执行节奏",
+    },
+    {
+        "id": "cli_first",
+        "name": "本地 CLI 优先",
+        "desc": "优先把工程、架构与审校任务推荐给本机已安装的 Claude / Codex / Gemini CLI",
     },
     {
         "id": "single_model",
         "name": "单模型全托管",
-        "desc": "仅使用 1 个选定主力模型托管全部环节，适合只配了一个接口的用户",
+        "desc": "仅使用 1 个选定主力模型托管全部环节，适合只开了一个本地模型或接口的环境",
     },
 ]
 
-# 仅列出经实测在 Magpie auto/* 免费路由组稳定返回、跨 7 大厂商的默认模型池
+# 仅保留作兼容/离线参考（默认模型池不再硬编码塞入，完全以本机实时扫描结果为准）
 DEFAULT_MODEL_POOL: List[Dict[str, Any]] = [
     {
         "id": "magpie::auto/step-5",
@@ -459,151 +466,27 @@ DEFAULT_MODEL_POOL: List[Dict[str, Any]] = [
         "tags": ["fast", "architect", "narrative", "gameplay"],
         "free_priority": True,
         "enabled": True,
-    },
-    {
-        "id": "magpie::auto/deepseek-v4.1-flash",
-        "label": "DeepSeek V4.1 Flash",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/deepseek-v4.1-flash",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "deepseek",
-        "modality": "chat",
-        "tags": ["fast", "code", "gameplay", "review"],
-        "free_priority": True,
-        "enabled": True,
-    },
-    {
-        "id": "magpie::auto/minimax-m4",
-        "label": "MiniMax M4",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/minimax-m4",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "minimax",
-        "modality": "chat",
-        "tags": ["narrative", "creative"],
-        "free_priority": True,
-        "enabled": True,
-    },
-    {
-        "id": "magpie::auto/glm-5.4",
-        "label": "GLM-5.4",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/glm-5.4",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "zhipu",
-        "modality": "chat",
-        "tags": ["fast", "review", "art", "vision"],
-        "free_priority": True,
-        "enabled": True,
-    },
-    {
-        "id": "magpie::auto/qwen3.8-max",
-        "label": "Qwen 3.8 Max",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/qwen3.8-max",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "qwen",
-        "modality": "chat",
-        "tags": ["architect", "art", "narrative", "review"],
-        "free_priority": True,
-        "enabled": True,
-    },
-    {
-        "id": "magpie::auto/qwen3.8-flash",
-        "label": "Qwen 3.8 Flash",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/qwen3.8-flash",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "qwen",
-        "modality": "chat",
-        "tags": ["fast", "audio", "triage"],
-        "free_priority": True,
-        "enabled": True,
-    },
-    {
-        "id": "magpie::auto/mimo-v2.6-pro",
-        "label": "MiMo V2.6 Pro",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/mimo-v2.6-pro",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "xiaomi",
-        "modality": "chat",
-        "tags": ["fast", "review", "gameplay", "creative"],
-        "free_priority": True,
-        "enabled": True,
-    },
-    {
-        "id": "magpie::auto/glm-5-turbo",
-        "label": "GLM-5 Turbo",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/glm-5-turbo",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "zhipu",
-        "modality": "chat",
-        "tags": ["fast", "art", "creative"],
-        "free_priority": True,
-        "enabled": True,
-    },
-    {
-        "id": "magpie::auto/kimi-k3",
-        "label": "Kimi K3",
-        "adapter": "api",
-        "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/kimi-k3",
-        "api_base": DEFAULT_MAGPIE_API_BASE,
-        "api_key_env": "MAGPIE_API_KEY",
-        "api_key": "",
-        "vendor": "moonshot",
-        "modality": "chat",
-        "tags": ["narrative", "architect"],
-        "free_priority": True,
-        "enabled": True,
+        "origin": "manual",
     },
 ]
 
-# 已知失效/区域受限的网关模型黑名单，避免一键同步把报错模型自动启用进池子
+# 已知失效/区域受限的网关模型黑名单，避免同步把报错模型自动启用进池子
 GATEWAY_SKIP_PATTERNS = ("muse-ember", "deepseek-flash", "subq-savant", "iceman-contributor", "beam-contributor")
 
 DELIBERATION_ROUTING_ROLES: List[Dict[str, Any]] = [
     {
         "key": "lead_designer",
-        "group": "统筹与大纲",
+        "layer": "deliberation",
+        "group": "L1 · 统筹与大纲",
         "label": "主策划（定界 / 大纲起草与合稿）",
-        "prefer_tags": ["architect", "fast"],
+        "prefer_tags": ["architect", "narrative", "fast"],
+        "prefer_cli": True,
         "avoid_same_vendor_as": [],
     },
     {
         "key": "card_pool:0",
-        "group": "创意发牌池",
+        "layer": "deliberation",
+        "group": "L1 · 创意发牌池",
         "label": "发牌通道 A（极速发散）",
         "prefer_tags": ["fast", "architect", "narrative"],
         "avoid_same_vendor_as": [],
@@ -611,103 +494,288 @@ DELIBERATION_ROUTING_ROLES: List[Dict[str, Any]] = [
     },
     {
         "key": "card_pool:1",
-        "group": "创意发牌池",
-        "label": "发牌通道 B（极速发散）",
+        "layer": "deliberation",
+        "group": "L1 · 创意发牌池",
+        "label": "发牌通道 B（玩法机制）",
         "prefer_tags": ["fast", "code", "gameplay"],
         "avoid_same_vendor_as": ["card_pool:0"],
         "require_fast": True,
     },
     {
         "key": "card_pool:2",
-        "group": "创意发牌池",
-        "label": "发牌通道 C（极速发散）",
+        "layer": "deliberation",
+        "group": "L1 · 创意发牌池",
+        "label": "发牌通道 C（风格与反差）",
         "prefer_tags": ["fast", "narrative", "creative", "art"],
         "avoid_same_vendor_as": ["card_pool:0", "card_pool:1"],
         "require_fast": True,
     },
     {
         "key": "feasibility_and_fusion_judge",
-        "group": "创意发牌池",
-        "label": "融合检验与定调合成",
-        "prefer_tags": ["fast", "review"],
+        "layer": "deliberation",
+        "group": "L1 · 创意发牌池",
+        "label": "融合检验与定调判官",
+        "prefer_tags": ["code", "review", "fast"],
+        "prefer_cli": True,
         "avoid_same_vendor_as": ["lead_designer"],
     },
     {
         "key": "reviewer:commercial_player",
-        "group": "圆桌评审团",
+        "layer": "deliberation",
+        "group": "L1 · 圆桌评审团",
         "label": "评审 · 玩家体验与留存",
         "prefer_tags": ["review", "creative", "fast"],
         "avoid_same_vendor_as": ["lead_designer"],
     },
     {
         "key": "reviewer:narrative",
-        "group": "圆桌评审团",
+        "layer": "deliberation",
+        "group": "L1 · 圆桌评审团",
         "label": "评审 · 叙事与人物动机",
         "prefer_tags": ["narrative", "creative"],
         "avoid_same_vendor_as": ["lead_designer", "reviewer:commercial_player"],
     },
     {
         "key": "reviewer:tech",
-        "group": "圆桌评审团",
+        "layer": "deliberation",
+        "group": "L1 · 圆桌评审团",
         "label": "评审 · 系统与工程可行性",
         "prefer_tags": ["code", "gameplay", "review"],
+        "prefer_cli": True,
         "avoid_same_vendor_as": ["lead_designer", "reviewer:commercial_player", "reviewer:narrative"],
     },
     {
         "key": "reviewer:art",
-        "group": "圆桌评审团",
+        "layer": "deliberation",
+        "group": "L1 · 圆桌评审团",
         "label": "评审 · 美术风格与资产控量",
         "prefer_tags": ["art", "vision", "review"],
         "avoid_same_vendor_as": ["lead_designer", "reviewer:commercial_player", "reviewer:narrative", "reviewer:tech"],
     },
     {
         "key": "conflict_triage",
-        "group": "圆桌评审团",
-        "label": "分歧归类",
+        "layer": "deliberation",
+        "group": "L1 · 圆桌评审团",
+        "label": "分歧归类助手",
         "prefer_tags": ["fast", "triage"],
         "avoid_same_vendor_as": [],
         "require_fast": True,
     },
     {
         "key": "specialist:system",
-        "group": "详细设计展开",
+        "layer": "deliberation",
+        "group": "L1 · 详细设计展开",
         "label": "详设 · 玩法与系统规则",
         "prefer_tags": ["code", "gameplay"],
+        "prefer_cli": True,
         "avoid_same_vendor_as": [],
     },
     {
         "key": "specialist:narrative",
-        "group": "详细设计展开",
+        "layer": "deliberation",
+        "group": "L1 · 详细设计展开",
         "label": "详设 · 叙事与场景文案",
         "prefer_tags": ["narrative", "creative"],
         "avoid_same_vendor_as": ["specialist:system"],
     },
     {
         "key": "specialist:art",
-        "group": "详细设计展开",
+        "layer": "deliberation",
+        "group": "L1 · 详细设计展开",
         "label": "详设 · 美术规格与视觉",
         "prefer_tags": ["art", "vision"],
         "avoid_same_vendor_as": ["specialist:system"],
     },
     {
         "key": "specialist:audio",
-        "group": "详细设计展开",
+        "layer": "deliberation",
+        "group": "L1 · 详细设计展开",
         "label": "详设 · 音频与声景",
         "prefer_tags": ["audio", "fast"],
         "avoid_same_vendor_as": [],
     },
     {
         "key": "post_write_auditor",
-        "group": "质量体检",
+        "layer": "deliberation",
+        "group": "L1 · 质量体检",
         "label": "独立质量体检员（异构盲测）",
-        "prefer_tags": ["review", "vision"],
+        "prefer_tags": ["review", "vision", "code"],
+        "prefer_cli": True,
         "avoid_same_vendor_as": ["lead_designer", "specialist:system", "specialist:narrative"],
     },
 ]
 
+ORCHESTRATOR_ROUTING_ROLES: List[Dict[str, Any]] = [
+    {
+        "key": "orch::ROLE_QA_INTEG",
+        "role_id": "ROLE_QA_INTEG",
+        "layer": "orchestrator",
+        "group": "L2 · 编排与独立验收",
+        "label": "独立 QA 验收官（场景编写与防放水终验）",
+        "prefer_tags": ["review", "vision", "code"],
+        "prefer_cli": True,
+        "avoid_same_vendor_as": ["exec::producer:system", "exec::producer:narrative", "lead_designer"],
+    },
+]
 
-def infer_model_metadata(model_id: str, *, provider: str = "magpie") -> Dict[str, Any]:
-    """根据模型名自动推断厂商、模态、能力标签与免费优先标志。"""
+EXECUTION_ROUTING_ROLES: List[Dict[str, Any]] = [
+    {
+        "key": "exec::producer:system",
+        "role_id": "producer:system",
+        "discipline": "system",
+        "layer": "execution",
+        "group": "L3 · 生产执行 Agent",
+        "label": "程序执行 Agent（脚手架 / 系统逻辑实现）",
+        "prefer_tags": ["code", "gameplay", "architect"],
+        "prefer_cli": True,
+        "avoid_same_vendor_as": [],
+    },
+    {
+        "key": "exec::producer:narrative",
+        "role_id": "producer:narrative",
+        "discipline": "narrative",
+        "layer": "execution",
+        "group": "L3 · 生产执行 Agent",
+        "label": "叙事执行 Agent（对白 / 剧情数据生成）",
+        "prefer_tags": ["narrative", "creative"],
+        "avoid_same_vendor_as": ["exec::producer:system"],
+    },
+    {
+        "key": "exec::producer:art",
+        "role_id": "producer:art",
+        "discipline": "art",
+        "layer": "execution",
+        "group": "L3 · 生产执行 Agent",
+        "label": "美术执行 Agent（视觉清单 / 资产规格生成）",
+        "prefer_tags": ["art", "vision", "creative"],
+        "avoid_same_vendor_as": ["exec::producer:system"],
+    },
+    {
+        "key": "exec::producer:audio",
+        "role_id": "producer:audio",
+        "discipline": "audio",
+        "layer": "execution",
+        "group": "L3 · 生产执行 Agent",
+        "label": "音频执行 Agent（音效 / 声景清单生成）",
+        "prefer_tags": ["audio", "fast", "triage"],
+        "avoid_same_vendor_as": [],
+    },
+    {
+        "key": "exec::reviewer:system",
+        "role_id": "reviewer:system",
+        "discipline": "system",
+        "layer": "execution",
+        "group": "L3 · 工种异构审校 Agent",
+        "label": "程序交付审校（与程序执行异构）",
+        "prefer_tags": ["review", "code"],
+        "prefer_cli": True,
+        "avoid_same_vendor_as": ["exec::producer:system"],
+    },
+    {
+        "key": "exec::reviewer:narrative",
+        "role_id": "reviewer:narrative",
+        "discipline": "narrative",
+        "layer": "execution",
+        "group": "L3 · 工种异构审校 Agent",
+        "label": "叙事交付审校（与叙事执行异构）",
+        "prefer_tags": ["review", "narrative"],
+        "avoid_same_vendor_as": ["exec::producer:narrative"],
+    },
+    {
+        "key": "exec::reviewer:art",
+        "role_id": "reviewer:art",
+        "discipline": "art",
+        "layer": "execution",
+        "group": "L3 · 工种异构审校 Agent",
+        "label": "美术交付审校（看图与资产一致性）",
+        "prefer_tags": ["vision", "review", "art"],
+        "avoid_same_vendor_as": ["exec::producer:art"],
+    },
+    {
+        "key": "exec::reviewer:audio",
+        "role_id": "reviewer:audio",
+        "discipline": "audio",
+        "layer": "execution",
+        "group": "L3 · 工种异构审校 Agent",
+        "label": "音频交付审校（声景规范抽查）",
+        "prefer_tags": ["review", "fast", "audio"],
+        "avoid_same_vendor_as": ["exec::producer:audio"],
+    },
+    {
+        "key": "exec::dispatch",
+        "role_id": "dispatch",
+        "layer": "execution",
+        "group": "L3 · 调度与合流 Agent",
+        "label": "任务派发调度 Agent",
+        "prefer_tags": ["fast", "triage"],
+        "avoid_same_vendor_as": [],
+        "require_fast": True,
+    },
+    {
+        "key": "exec::merge",
+        "role_id": "merge",
+        "layer": "execution",
+        "group": "L3 · 调度与合流 Agent",
+        "label": "产物合流整合 Agent",
+        "prefer_tags": ["code", "fast", "review"],
+        "prefer_cli": True,
+        "avoid_same_vendor_as": [],
+    },
+]
+
+ALL_LAYER_ROUTING_ROLES: List[Dict[str, Any]] = [
+    *DELIBERATION_ROUTING_ROLES,
+    *EXECUTION_ROUTING_ROLES,
+    *ORCHESTRATOR_ROUTING_ROLES,
+]
+
+
+def infer_model_metadata(model_id: str, *, provider: str = "magpie", adapter: str = "api") -> Dict[str, Any]:
+    """根据模型名与接入方式（含本地 CLI 与 Ollama/LM Studio）自动推断厂商、模态、能力标签与免费优先标志。"""
+    p_low = (provider or "").strip().lower()
+    a_low = (adapter or "api").strip().lower()
+    if a_low == "cli" or p_low in ("agy-cli", "claude-cli", "codex-cli", "gemini-cli"):
+        if p_low == "agy-cli":
+            low_m = (model_id or "").strip().lower()
+            vend = "anthropic" if "claude" in low_m else "google"
+            tags = ["cli", "local"]
+            if any(k in low_m for k in ("low", "hydrogen", "medium", "argon")):
+                tags.append("fast")
+            if any(k in low_m for k in ("neon", "high", "xhigh", "orchestrator", "opus", "sonnet")):
+                tags.append("architect")
+            if any(k in low_m for k in ("carbon", "neon", "claude", "orchestrator")):
+                tags.extend(["code", "gameplay"])
+            if any(k in low_m for k in ("neon", "hydrogen", "claude")):
+                tags.extend(["narrative", "creative"])
+            if vend == "google":
+                tags.extend(["art", "vision"])
+            tags.append("review")
+            if "low" in low_m or "hydrogen" in low_m:
+                tags.extend(["audio", "triage"])
+            return {
+                "label": f"AGY · {model_id}" if model_id else "Antigravity (agy) CLI",
+                "vendor": vend,
+                "modality": "chat",
+                "tags": list(dict.fromkeys(tags)),
+                "free_priority": True,
+            }
+        cli_map = {
+            "claude-cli": ("Claude CLI (本地)", "anthropic", ["cli", "local", "architect", "code", "gameplay", "narrative", "creative", "review"]),
+            "codex-cli": ("Codex CLI (本地)", "openai", ["cli", "local", "architect", "code", "gameplay", "review"]),
+            "gemini-cli": ("Gemini CLI (本地)", "google", ["cli", "local", "fast", "architect", "creative", "art", "vision", "review"]),
+        }
+        rt = p_low if p_low in cli_map else "codex-cli"
+        lbl, vend, tags = cli_map[rt]
+        if model_id and model_id not in ("default", rt):
+            lbl = f"{lbl} · {model_id}"
+        return {
+            "label": lbl,
+            "vendor": vend,
+            "modality": "chat",
+            "tags": list(tags),
+            "free_priority": True,
+        }
+
     low = (model_id or "").strip().lower()
     tail = low.split("/")[-1]
     vendor = "custom"
@@ -715,15 +783,18 @@ def infer_model_metadata(model_id: str, *, provider: str = "magpie") -> Dict[str
         ("stepfun", ("step-", "stepfun")),
         ("deepseek", ("deepseek",)),
         ("minimax", ("minimax",)),
-        ("zhipu", ("glm",)),
-        ("qwen", ("qwen",)),
+        ("zhipu", ("glm", "chatglm")),
+        ("qwen", ("qwen", "qwq")),
         ("xiaomi", ("mimo",)),
-        ("moonshot", ("kimi",)),
+        ("moonshot", ("kimi", "moonshot")),
         ("tencent", ("hy4", "hunyuan")),
         ("bytedance", ("doubao", "seedream")),
         ("anthropic", ("claude", "haiku", "sonnet", "opus")),
-        ("openai", ("gpt-", "o1", "o3", "codex")),
-        ("google", ("gemini",)),
+        ("openai", ("gpt-", "o1", "o3", "o4", "codex")),
+        ("google", ("gemini", "gemma")),
+        ("meta", ("llama",)),
+        ("mistral", ("mistral", "mixtral", "codestral", "devstral")),
+        ("microsoft", ("phi-", "phi3", "phi4")),
         ("xai", ("grok",)),
     ):
         if any(k in low for k in kws):
@@ -731,41 +802,49 @@ def infer_model_metadata(model_id: str, *, provider: str = "magpie") -> Dict[str
             break
 
     modality = "chat"
-    if any(k in low for k in ("seedream", "flux", "dall-e", "gpt-image", "imagen", "midjourney")):
+    if any(k in low for k in ("embed", "bge-", "rerank", "mxbai-embed", "nomic-embed", "text-embedding")):
+        modality = "embedding"
+    elif any(k in low for k in ("seedream", "flux", "dall-e", "gpt-image", "imagen", "midjourney")):
         modality = "image"
     elif any(k in low for k in ("suno", "udio", "tts", "whisper", "eleven", "stable-audio")):
         modality = "audio_gen"
 
     tags: List[str] = []
-    if modality == "image":
+    if modality == "embedding":
+        tags = ["triage"]
+    elif modality == "image":
         tags = ["image", "art"]
     elif modality == "audio_gen":
         tags = ["audio_gen", "audio"]
     else:
-        if any(k in tail for k in ("flash", "turbo", "lite", "mini", "haiku", "fast", "step-5", "mimo-v2.6-pro", "glm-5.4")):
+        if any(k in tail for k in ("flash", "turbo", "lite", "mini", "haiku", "fast", "step-5", "mimo-v2.6-pro", "glm-5.4", ":7b", ":8b", ":4b", ":3b", "nano")):
             tags.append("fast")
-        if any(k in tail for k in ("step-5", "max", "pro", "opus", "sonnet", "gpt-6", "gpt-5", "gemini-4")):
+        if any(k in tail for k in ("step-5", "max", "pro", "opus", "sonnet", "gpt-6", "gpt-5", "gpt-4.1", "gemini-4", "gemini-2.5-pro", "r1", ":70b", ":72b", ":32b")):
             tags.append("architect")
-        if any(k in tail for k in ("deepseek", "codex", "gpt-", "claude", "qwen")):
+        if any(k in tail for k in ("deepseek", "codex", "coder", "codestral", "devstral", "gpt-", "claude", "qwen", "qwq", "r1")):
             tags.append("code")
             tags.append("gameplay")
-        if any(k in tail for k in ("minimax", "kimi", "step-5", "claude", "doubao", "qwen3.8-max")):
+        if any(k in tail for k in ("minimax", "kimi", "step-5", "claude", "doubao", "qwen3", "qwen2.5", "llama")):
             tags.append("narrative")
             tags.append("creative")
-        if any(k in tail for k in ("glm", "qwen3.8-max", "gemini", "gpt-", "step-5")):
+        if any(k in tail for k in ("glm", "qwen", "gemini", "gpt-", "step-5", "llava", "vl")):
             tags.append("art")
-        if any(k in tail for k in ("glm-5.4", "gemini", "gpt-6", "gpt-5", "gpt-4o", "claude", "qwen3.8-max", "doubao")):
+        if any(k in tail for k in ("glm-5.4", "gemini", "gpt-6", "gpt-5", "gpt-4o", "claude", "qwen3.8-max", "doubao", "llava", "-vl", "vision")):
             tags.append("vision")
-        if any(k in tail for k in ("glm", "mimo", "deepseek", "qwen3.8-max", "claude", "gpt-")):
+        if any(k in tail for k in ("glm", "mimo", "deepseek", "qwen", "claude", "gpt-", "gemini", "r1")):
             tags.append("review")
-        if any(k in tail for k in ("flash", "turbo", "lite", "mini", "hy4")):
+        if any(k in tail for k in ("flash", "turbo", "lite", "mini", "hy4", ":3b", ":4b", ":7b", ":8b")):
             tags.append("audio")
             tags.append("triage")
         if not tags:
             tags = ["fast", "creative", "review"]
         tags = list(dict.fromkeys(tags))
 
-    free_priority = low.startswith("auto/") or low.endswith("-free") or provider == "cli"
+    free_priority = (
+        low.startswith("auto/")
+        or low.endswith("-free")
+        or p_low in ("compatible", "ollama", "lmstudio")
+    )
     short_label = model_id.split("/")[-1] if "/" in model_id else model_id
     return {
         "label": short_label or "自定义模型",
@@ -778,16 +857,26 @@ def infer_model_metadata(model_id: str, *, provider: str = "magpie") -> Dict[str
 
 def normalize_pool_entry(raw: Dict[str, Any], *, fallback_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict[str, Any]:
     spec = normalize_slot_spec(raw, fallback_base=fallback_base)
-    model = spec["model"] or "default"
-    inferred = infer_model_metadata(model, provider=spec["provider"])
-    entry_id = str(raw.get("id") or f"{spec['provider']}::{model}").strip()
+    model = spec["model"] if spec["adapter"] != "cli" else (spec["model"] or "")
+    inferred = infer_model_metadata(model or spec["runtime"], provider=spec["provider"], adapter=spec["adapter"])
+    default_id = f"cli::{spec['runtime']}" if spec["adapter"] == "cli" and not model else f"{raw.get('source_id') or spec['provider']}::{model or spec['runtime']}"
+    entry_id = str(raw.get("id") or default_id).strip()
     tags_raw = raw.get("tags")
     if isinstance(tags_raw, list) and tags_raw:
         tags = [str(t).strip() for t in tags_raw if str(t).strip()]
     else:
         tags = list(inferred["tags"])
+    if spec["adapter"] == "cli" and "cli" not in tags:
+        tags.insert(0, "cli")
+    origin = str(raw.get("origin") or ("discovered" if raw.get("source_kind") else "manual")).strip().lower()
+    if origin not in ("discovered", "manual"):
+        origin = "manual"
+    source_kind = str(raw.get("source_kind") or ("cli" if spec["adapter"] == "cli" else "manual")).strip().lower()
+    source_id = str(raw.get("source_id") or (f"cli:{spec['runtime']}" if spec["adapter"] == "cli" else spec["provider"])).strip()
+    source_name = str(raw.get("source_name") or ("本地 CLI" if spec["adapter"] == "cli" else ("Magpie 反代网关" if spec["provider"] == "magpie" else "手动添加"))).strip()
     return {
         **spec,
+        "model": model,
         "id": entry_id,
         "label": str(raw.get("label") or inferred["label"]).strip(),
         "vendor": str(raw.get("vendor") or inferred["vendor"]).strip().lower(),
@@ -795,33 +884,123 @@ def normalize_pool_entry(raw: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
         "tags": list(dict.fromkeys(tags)),
         "free_priority": bool(raw.get("free_priority", inferred["free_priority"])),
         "enabled": bool(raw.get("enabled", True)),
+        "origin": origin,
+        "source_id": source_id,
+        "source_kind": source_kind,
+        "source_name": source_name,
+        "available": bool(raw.get("available", True)),
+        "cli_path": str(raw.get("cli_path") or ""),
     }
 
 
-def resolve_deliberation_routing(
+def _explain_recommendation(
+    m: Dict[str, Any],
+    role_meta: Dict[str, Any],
+    *,
+    avoid_vendors: set[str],
+    strategy: str,
+) -> str:
+    reasons: List[str] = []
+    if m.get("adapter") == "cli":
+        reasons.append("本机 CLI 直连")
+    elif m.get("source_name"):
+        sn = str(m["source_name"])
+        if "Magpie" in sn:
+            sn = "Magpie"
+        elif "Ollama" in sn:
+            sn = "Ollama"
+        elif "LM Studio" in sn:
+            sn = "LM Studio"
+        reasons.append(sn)
+    m_tags = set(m.get("tags") or [])
+    matched = [POOL_TAG_LABELS.get(t, t) for t in (role_meta.get("prefer_tags") or []) if t in m_tags][:2]
+    if matched:
+        reasons.append("擅长" + "/".join(matched))
+    if avoid_vendors and m.get("vendor") not in avoid_vendors:
+        reasons.append("跨厂商异构")
+    elif m.get("free_priority") and strategy == "free_diverse":
+        reasons.append("免费/本地优先")
+    return " · ".join(reasons) or "本地可用通用模型"
+
+
+def resolve_all_layer_routing(
     pool: List[Dict[str, Any]],
     *,
     strategy: str = "free_diverse",
     single_model_id: str = "",
     overrides: Optional[Dict[str, str]] = None,
+    roles: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
-    从当前启用的模型池自动为第一层 15 个角色解析最优分配方案：
-    - 支持任意数量模型（1 个也能优雅降级，7+ 家厂商可实现真正全员异构与极速并发）；
-    - 强制尽量避免主策划 vs 评审团、作者 vs 体检员落在同一厂商；
-    - 返回 (routing_rows, diagnostics)，前端看到的每一行分配与后台实际生效 100% 一致。
+    基于本机实时模型池（含本地反代/Ollama/LM Studio 与本地 CLI）为三层所有工作 Agent 推荐并分配最优模型：
+    - 零假模型：当池中无任何可用模型时，诚实返回空分配与明确提示，绝不伪造硬编码模型；
+    - 为每个 Agent 输出 Top-3 本机可用推荐列表（含推荐理由）+ 实际生效模型；
+    - 支持跨厂商异构约束（L1 主策 vs 评审/体检员、L2 独立 QA vs L3 生产工种、L3 执行 vs 验收）。
     """
     ov = overrides or {}
+    target_roles = roles if roles is not None else ALL_LAYER_ROUTING_ROLES
     chat_enabled = [
-        m for m in pool if m.get("enabled") and m.get("modality", "chat") == "chat" and m.get("adapter") != "mock"
+        m
+        for m in pool
+        if m.get("enabled")
+        and m.get("available", True)
+        and m.get("modality", "chat") == "chat"
+        and m.get("adapter") != "mock"
     ]
     if not chat_enabled:
-        chat_enabled = [m for m in pool if m.get("modality", "chat") == "chat"] or copy.deepcopy(DEFAULT_MODEL_POOL[:1])
+        chat_enabled = [
+            m
+            for m in pool
+            if m.get("available", True)
+            and m.get("modality", "chat") == "chat"
+            and m.get("adapter") != "mock"
+        ]
+
+    if not chat_enabled:
+        empty_rows: List[Dict[str, Any]] = []
+        for r_meta in target_roles:
+            empty_rows.append(
+                {
+                    "key": r_meta["key"],
+                    "role_id": r_meta.get("role_id", r_meta["key"]),
+                    "layer": r_meta.get("layer", "deliberation"),
+                    "group": r_meta["group"],
+                    "label": r_meta["label"],
+                    "model_id": "",
+                    "model": "",
+                    "model_label": "未检测到可用模型",
+                    "adapter": "mock",
+                    "provider": "mock",
+                    "vendor": "none",
+                    "source_name": "",
+                    "tags": [],
+                    "source": "unassigned",
+                    "reason": "未扫描到可用本地模型或 CLI，当前将回退至 Mock 仿真",
+                    "recommendations": [],
+                }
+            )
+        diagnostics = {
+            "strategy": strategy,
+            "enabled_chat_models": 0,
+            "enabled_cli_models": 0,
+            "enabled_vendors": 0,
+            "vendors": [],
+            "card_pool_vendors": 0,
+            "reviewer_vendors": 0,
+            "auditor_heterogeneous": False,
+            "qa_heterogeneous": False,
+            "image_models": len([m for m in pool if m.get("enabled") and m.get("modality") == "image"]),
+            "audio_models": len([m for m in pool if m.get("enabled") and m.get("modality") == "audio_gen"]),
+            "has_live_models": False,
+            "warnings": [
+                "当前未扫描到任何运行中的本地模型网关（Magpie / Ollama / LM Studio）或已安装的本地 CLI。请打开网关后点击「刷新扫描」，或手动添加 API 模型。"
+            ],
+        }
+        return empty_rows, diagnostics
 
     by_id = {m["id"]: m for m in chat_enabled}
-    by_model = {m["model"]: m for m in chat_enabled}
+    by_model = {m["model"]: m for m in chat_enabled if m.get("model")}
 
-    # 单模型托管策略：挑定 1 个主力模型统一负责全部角色
     single_target: Optional[Dict[str, Any]] = None
     if strategy == "single_model":
         single_target = by_id.get(single_model_id) or by_model.get(single_model_id) or chat_enabled[0]
@@ -830,17 +1009,7 @@ def resolve_deliberation_routing(
     usage_count: Dict[str, int] = {}
     routing_rows: List[Dict[str, Any]] = []
 
-    def _pick_for_role(role_meta: Dict[str, Any]) -> Tuple[Dict[str, Any], str]:
-        role_key = role_meta["key"]
-        override_ref = str(ov.get(role_key) or "").strip()
-        if override_ref:
-            hit = by_id.get(override_ref) or by_model.get(override_ref)
-            if hit is not None:
-                return hit, "manual"
-
-        if single_target is not None:
-            return single_target, "single"
-
+    def _rank_for_role(role_meta: Dict[str, Any]) -> Tuple[List[Tuple[float, Dict[str, Any]]], set[str]]:
         avoid_vendors = {
             chosen_by_role[k]["vendor"]
             for k in role_meta.get("avoid_same_vendor_as", [])
@@ -848,14 +1017,21 @@ def resolve_deliberation_routing(
         }
         prefer_tags = list(role_meta.get("prefer_tags") or [])
         require_fast = bool(role_meta.get("require_fast")) or strategy == "speed_first"
+        prefer_cli = bool(role_meta.get("prefer_cli"))
 
-        def _score(m: Dict[str, Any]) -> Tuple[float, int, str]:
+        scored: List[Tuple[float, int, str, Dict[str, Any]]] = []
+        for m in chat_enabled:
             score = 0.0
             m_tags = set(m.get("tags") or [])
+            is_cli = m.get("adapter") == "cli"
             if strategy == "free_diverse" and m.get("free_priority"):
                 score += 6.0
+            if strategy == "cli_first":
+                score += 14.0 if is_cli else 0.0
+            elif prefer_cli and is_cli:
+                score += 4.5
             if require_fast:
-                score += 12.0 if "fast" in m_tags else -10.0
+                score += 12.0 if "fast" in m_tags else (-6.0 if not is_cli else -3.0)
             elif "fast" in m_tags:
                 score += 2.0
             for idx, t in enumerate(prefer_tags):
@@ -863,34 +1039,72 @@ def resolve_deliberation_routing(
                     score += max(2.0, 8.0 - idx * 2.0)
             if m.get("vendor") in avoid_vendors:
                 score -= 18.0
-            # 轻度负载均衡，避免多个同类角色全压在同一个模型上
-            score -= usage_count.get(m["id"], 0) * 1.5
-            return (score, 1 if m.get("free_priority") else 0, m["id"])
+            score -= usage_count.get(m["id"], 0) * 1.2
+            scored.append((score, 1 if m.get("free_priority") else 0, m["id"], m))
 
-        ranked = sorted(chat_enabled, key=_score, reverse=True)
-        return ranked[0], "auto"
+        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+        return [(s[0], s[3]) for s in scored], avoid_vendors
 
-    for r_meta in DELIBERATION_ROUTING_ROLES:
-        picked, source = _pick_for_role(r_meta)
+    for r_meta in target_roles:
         role_key = r_meta["key"]
+        ranked, avoid_vendors = _rank_for_role(r_meta)
+        override_ref = str(ov.get(role_key) or "").strip()
+        picked: Optional[Dict[str, Any]] = None
+        source = "auto"
+        if override_ref:
+            hit = by_id.get(override_ref) or by_model.get(override_ref)
+            if hit is not None:
+                picked = hit
+                source = "manual"
+        if picked is None:
+            if single_target is not None:
+                picked = single_target
+                source = "single"
+            else:
+                picked = ranked[0][1]
+                source = "auto"
+
         chosen_by_role[role_key] = picked
         usage_count[picked["id"]] = usage_count.get(picked["id"], 0) + 1
+
+        recs = [
+            {
+                "model_id": cand["id"],
+                "label": cand["label"],
+                "model": cand["model"] or cand["runtime"],
+                "adapter": cand["adapter"],
+                "provider": cand["provider"],
+                "vendor": cand["vendor"],
+                "source_name": cand.get("source_name", ""),
+                "score": round(sc, 1),
+                "reason": _explain_recommendation(cand, r_meta, avoid_vendors=avoid_vendors, strategy=strategy),
+            }
+            for sc, cand in ranked[:3]
+        ]
+
         routing_rows.append(
             {
                 "key": role_key,
+                "role_id": r_meta.get("role_id", role_key),
+                "layer": r_meta.get("layer", "deliberation"),
                 "group": r_meta["group"],
                 "label": r_meta["label"],
                 "model_id": picked["id"],
-                "model": picked["model"],
+                "model": picked["model"] or picked["runtime"],
                 "model_label": picked["label"],
+                "adapter": picked["adapter"],
                 "provider": picked["provider"],
                 "vendor": picked["vendor"],
+                "source_name": picked.get("source_name", ""),
                 "tags": list(picked.get("tags") or []),
                 "source": source,
+                "reason": _explain_recommendation(picked, r_meta, avoid_vendors=avoid_vendors, strategy=strategy),
+                "recommendations": recs,
             }
         )
 
     enabled_vendors = sorted({m["vendor"] for m in chat_enabled})
+    enabled_cli_models = len([m for m in chat_enabled if m.get("adapter") == "cli"])
     reviewer_vendors = {
         chosen_by_role[k]["vendor"]
         for k in ("reviewer:commercial_player", "reviewer:narrative", "reviewer:tech", "reviewer:art")
@@ -901,44 +1115,82 @@ def resolve_deliberation_routing(
         for k in ("card_pool:0", "card_pool:1", "card_pool:2")
         if k in chosen_by_role
     }
-    auditor_hetero = (
-        chosen_by_role["post_write_auditor"]["vendor"] != chosen_by_role["lead_designer"]["vendor"]
+    auditor_hetero = bool(
+        "post_write_auditor" in chosen_by_role
+        and "lead_designer" in chosen_by_role
+        and chosen_by_role["post_write_auditor"]["vendor"] != chosen_by_role["lead_designer"]["vendor"]
+    )
+    qa_hetero = bool(
+        "orch::ROLE_QA_INTEG" in chosen_by_role
+        and "exec::producer:system" in chosen_by_role
+        and chosen_by_role["orch::ROLE_QA_INTEG"]["vendor"] != chosen_by_role["exec::producer:system"]["vendor"]
     )
 
     warnings: List[str] = []
     if len(chat_enabled) == 1 or strategy == "single_model":
-        warnings.append("当前为单模型模式，创作与审校共用同一模型；如需独立异构评审，可切换「多模型智能分配」。")
+        warnings.append("当前为单模型模式，创作与审校共用同一模型；启用 2 家以上不同厂商模型/CLI 可自动实现异构审校。")
     elif len(enabled_vendors) < 3:
-        warnings.append(f"当前模型池仅覆盖 {len(enabled_vendors)} 家厂商，建议启用 3 家以上不同厂商模型以提升圆桌评审与发牌多样性。")
-    if not auditor_hetero and len(enabled_vendors) >= 2:
-        warnings.append("当前质量体检员与主策划落在同一厂商，建议恢复自动分配或改选异构模型。")
+        warnings.append(f"当前可用模型仅覆盖 {len(enabled_vendors)} 家厂商，建议启用更多本地模型或 CLI 以增强异构评审。")
+    if not auditor_hetero and len(enabled_vendors) >= 2 and "post_write_auditor" in chosen_by_role:
+        warnings.append("当前质量体检员与主策划落在同一厂商，建议恢复自动推荐或改选异构模型。")
 
     diagnostics = {
         "strategy": strategy,
         "enabled_chat_models": len(chat_enabled),
+        "enabled_cli_models": enabled_cli_models,
         "enabled_vendors": len(enabled_vendors),
         "vendors": enabled_vendors,
         "card_pool_vendors": len(card_pool_vendors),
         "reviewer_vendors": len(reviewer_vendors),
         "auditor_heterogeneous": auditor_hetero,
+        "qa_heterogeneous": qa_hetero,
         "image_models": len([m for m in pool if m.get("enabled") and m.get("modality") == "image"]),
         "audio_models": len([m for m in pool if m.get("enabled") and m.get("modality") == "audio_gen"]),
+        "has_live_models": True,
         "warnings": warnings,
     }
     return routing_rows, diagnostics
 
 
-class ModelPoolStore:
-    """第一层（讨论层）模型池持久化与自动能力路由管理器（不污染 Git）。"""
+def resolve_deliberation_routing(
+    pool: List[Dict[str, Any]],
+    *,
+    strategy: str = "free_diverse",
+    single_model_id: str = "",
+    overrides: Optional[Dict[str, str]] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """兼容接口：返回第一层 15 个角色的动态推荐与路由分配。"""
+    return resolve_all_layer_routing(
+        pool,
+        strategy=strategy,
+        single_model_id=single_model_id,
+        overrides=overrides,
+        roles=DELIBERATION_ROUTING_ROLES,
+    )
 
-    def __init__(self, settings_path: Optional[Path] = None) -> None:
+
+class ModelPoolStore:
+    """
+    跨三层动态本地模型池与 Agent 智能推荐器（无固定死池，实时抓取本机网关与 CLI）：
+    - 自动探测本机运行中的 Magpie 反代网关、Ollama、LM Studio、自定义 OpenAI 兼容地址及 Claude/Codex/Gemini CLI；
+    - 如果未打开 Magpie 等反代服务，绝不会展示或捏造反代模型；
+    - 保留用户手动添加的模型（origin='manual'），刷新扫描时仅更新实时探测项（origin='discovered'）；
+    - 为 L1（15 Agent）/ L2（独立 QA）/ L3（10 执行与审校 Agent）输出推荐列表并一键热应用到三层。
+    """
+
+    def __init__(self, settings_path: Optional[Path] = None, *, auto_discover: bool = True) -> None:
         self._lock = threading.RLock()
         self.settings_path = settings_path
         self.strategy: str = "free_diverse"
-        self.single_model_id: str = DEFAULT_MODEL_POOL[0]["id"]
+        self.single_model_id: str = ""
         self.overrides: Dict[str, str] = {}
-        self.models: List[Dict[str, Any]] = [normalize_pool_entry(m) for m in copy.deepcopy(DEFAULT_MODEL_POOL)]
+        self.custom_endpoints: List[str] = []
+        self.models: List[Dict[str, Any]] = []
+        self.last_discovery: Optional[Dict[str, Any]] = None
+        self._loaded_from_disk = False
         self._load()
+        if auto_discover:
+            self.refresh_local_models(save=False)
 
     def _load(self) -> None:
         if self.settings_path is None or not self.settings_path.exists():
@@ -947,14 +1199,26 @@ class ModelPoolStore:
             saved = json.loads(self.settings_path.read_text(encoding="utf-8"))
             if not isinstance(saved, dict):
                 return
-            if saved.get("strategy") in ("free_diverse", "speed_first", "single_model"):
+            self._loaded_from_disk = True
+            if saved.get("strategy") in ("free_diverse", "speed_first", "cli_first", "single_model"):
                 self.strategy = saved["strategy"]
             if isinstance(saved.get("single_model_id"), str):
                 self.single_model_id = saved["single_model_id"]
             if isinstance(saved.get("overrides"), dict):
                 self.overrides = {str(k): str(v) for k, v in saved["overrides"].items() if v}
-            if isinstance(saved.get("models"), list) and saved["models"]:
-                self.models = [normalize_pool_entry(m) for m in saved["models"] if isinstance(m, dict)]
+            if isinstance(saved.get("custom_endpoints"), list):
+                self.custom_endpoints = [str(u).strip() for u in saved["custom_endpoints"] if str(u).strip()]
+            if isinstance(saved.get("models"), list):
+                # 兼容旧版本落盘的静态 Magpie 列表：未标注 origin 的 magpie 条目视为 discovered，刷新时按实时探测为准
+                loaded: List[Dict[str, Any]] = []
+                for m in saved["models"]:
+                    if not isinstance(m, dict):
+                        continue
+                    item = dict(m)
+                    if "origin" not in item:
+                        item["origin"] = "discovered" if item.get("provider") == "magpie" else "manual"
+                    loaded.append(normalize_pool_entry(item))
+                self.models = loaded
         except Exception:
             pass
 
@@ -966,53 +1230,167 @@ class ModelPoolStore:
             "strategy": self.strategy,
             "single_model_id": self.single_model_id,
             "overrides": self.overrides,
+            "custom_endpoints": self.custom_endpoints,
             "models": self.models,
         }
         tmp = self.settings_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.settings_path)
 
-    def get_snapshot(self) -> Dict[str, Any]:
+    def refresh_local_models(
+        self,
+        *,
+        custom_endpoints: Optional[List[str]] = None,
+        discovery_override: Optional[Dict[str, Any]] = None,
+        save: bool = True,
+    ) -> Dict[str, Any]:
+        """实时重新扫描本机模型网关与 CLI，精确反映当前实际可用的本地模型（未启动的网关不会出现）。"""
+        from se_llm.discovery import discover_local_ecosystem
+
         with self._lock:
-            self._load()
-            routing, diagnostics = resolve_deliberation_routing(
+            if custom_endpoints is not None:
+                self.custom_endpoints = [str(u).strip() for u in custom_endpoints if str(u).strip()]
+
+            discovery = (
+                discovery_override
+                if discovery_override is not None
+                else discover_local_ecosystem(custom_endpoints=self.custom_endpoints)
+            )
+            self.last_discovery = discovery
+
+            prev_by_id = {m["id"]: m for m in self.models}
+            manual_models = [m for m in self.models if m.get("origin") == "manual"]
+
+            # 统计各网关是否有免费优先路由（如 Magpie auto/*），用于决定默认勾选
+            raw_discovered = discovery.get("discovered_models") or []
+            magpie_has_free = any(
+                e.get("source_id") == "magpie"
+                and (str(e.get("model", "")).lower().startswith("auto/") or str(e.get("model", "")).lower().endswith("-free"))
+                for e in raw_discovered
+            )
+
+            next_discovered: List[Dict[str, Any]] = []
+            seen_ids: set[str] = {m["id"] for m in manual_models}
+            magpie_nonfree_enabled = 0
+            for raw in raw_discovered:
+                if not isinstance(raw, dict):
+                    continue
+                mid = str(raw.get("model") or "").strip()
+                if mid and any(bad in mid.lower() for bad in GATEWAY_SKIP_PATTERNS):
+                    continue
+                norm = normalize_pool_entry(raw, fallback_base=raw.get("api_base") or DEFAULT_MAGPIE_API_BASE)
+                if norm["id"] in seen_ids:
+                    continue
+                if norm["modality"] == "embedding":
+                    norm["enabled"] = False
+                elif norm["id"] in prev_by_id:
+                    norm["enabled"] = bool(prev_by_id[norm["id"]].get("enabled", True))
+                    if prev_by_id[norm["id"]].get("api_key"):
+                        norm["api_key"] = prev_by_id[norm["id"]]["api_key"]
+                elif norm.get("source_id") == "magpie":
+                    if magpie_has_free:
+                        norm["enabled"] = bool(norm.get("free_priority"))
+                    else:
+                        norm["enabled"] = magpie_nonfree_enabled < 12
+                        if norm["enabled"]:
+                            magpie_nonfree_enabled += 1
+                elif "enabled" in raw:
+                    norm["enabled"] = bool(raw["enabled"])
+                else:
+                    norm["enabled"] = True
+                norm["origin"] = "discovered"
+                norm["available"] = True
+                seen_ids.add(norm["id"])
+                next_discovered.append(norm)
+
+            self.models = [*next_discovered, *manual_models]
+            valid_ids = {m["id"] for m in self.models}
+            if self.single_model_id and self.single_model_id not in valid_ids:
+                first_chat = next((m["id"] for m in self.models if m.get("enabled") and m.get("modality") == "chat"), "")
+                self.single_model_id = first_chat
+            self.overrides = {k: v for k, v in self.overrides.items() if v in valid_ids}
+
+            if save:
+                self._save()
+            snap = self.get_snapshot(refresh=False)
+            snap["discovered_count"] = len(next_discovered)
+            return snap
+
+    def get_snapshot(self, *, refresh: bool = False) -> Dict[str, Any]:
+        with self._lock:
+            if not self._loaded_from_disk and self.settings_path and self.settings_path.exists():
+                self._load()
+            if refresh or self.last_discovery is None:
+                return self.refresh_local_models(save=False)
+
+            all_routing, all_diag = resolve_all_layer_routing(
                 self.models,
                 strategy=self.strategy,
                 single_model_id=self.single_model_id,
                 overrides=self.overrides,
             )
+            delib_routing = [r for r in all_routing if r["layer"] == "deliberation"]
+            orch_routing = [r for r in all_routing if r["layer"] == "orchestrator"]
+            exec_routing = [r for r in all_routing if r["layer"] == "execution"]
+
             models_out: List[Dict[str, Any]] = []
             for m in self.models:
-                is_local = m["adapter"] == "api" and (
-                    m["provider"] == "magpie" or m["api_base"].startswith(("http://127.0.0.1", "http://localhost"))
+                is_local = m["adapter"] == "cli" or (
+                    m["adapter"] == "api"
+                    and (
+                        m["provider"] == "magpie"
+                        or m["api_base"].startswith(("http://127.0.0.1", "http://localhost"))
+                    )
                 )
                 has_key = bool(m.get("api_key") or os.environ.get(m["api_key_env"], "").strip() or is_local)
                 models_out.append({k: v for k, v in m.items() if k != "api_key"} | {"has_api_key": has_key})
+
             return {
                 "strategy": self.strategy,
                 "single_model_id": self.single_model_id,
                 "overrides": dict(self.overrides),
+                "custom_endpoints": list(self.custom_endpoints),
                 "strategies": list(POOL_STRATEGIES),
                 "tag_labels": dict(POOL_TAG_LABELS),
                 "models": models_out,
-                "routing": routing,
-                "diagnostics": diagnostics,
+                "routing": delib_routing,
+                "routing_by_layer": {
+                    "deliberation": delib_routing,
+                    "orchestrator": orch_routing,
+                    "execution": exec_routing,
+                },
+                "all_routing": all_routing,
+                "diagnostics": all_diag,
+                "discovery": self.last_discovery,
+                "local_env": {
+                    "clis": (self.last_discovery or {}).get("clis", []),
+                    "magpie": (self.last_discovery or {}).get("magpie", {}),
+                    "ollama": (self.last_discovery or {}).get("ollama", {}),
+                    "lmstudio": (self.last_discovery or {}).get("lmstudio", {}),
+                    "env_keys": (self.last_discovery or {}).get("env_keys", {}),
+                    "sources": (self.last_discovery or {}).get("sources", []),
+                    "scanned_at": (self.last_discovery or {}).get("scanned_at", ""),
+                },
             }
 
     def update(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             if payload.get("reset_default"):
                 self.strategy = "free_diverse"
-                self.single_model_id = DEFAULT_MODEL_POOL[0]["id"]
+                self.single_model_id = ""
                 self.overrides = {}
-                self.models = [normalize_pool_entry(m) for m in copy.deepcopy(DEFAULT_MODEL_POOL)]
-            if payload.get("strategy") in ("free_diverse", "speed_first", "single_model"):
+                self.models = [m for m in self.models if m.get("origin") == "manual"]
+                self.refresh_local_models(save=True)
+                return self.get_snapshot(refresh=False)
+            if payload.get("strategy") in ("free_diverse", "speed_first", "cli_first", "single_model"):
                 self.strategy = str(payload["strategy"])
             if isinstance(payload.get("single_model_id"), str):
                 self.single_model_id = payload["single_model_id"].strip()
             if isinstance(payload.get("overrides"), dict):
                 self.overrides = {str(k): str(v).strip() for k, v in payload["overrides"].items() if str(v).strip()}
-            if isinstance(payload.get("models"), list) and payload["models"]:
+            if isinstance(payload.get("custom_endpoints"), list):
+                self.custom_endpoints = [str(u).strip() for u in payload["custom_endpoints"] if str(u).strip()]
+            if isinstance(payload.get("models"), list):
                 old_keys = {m["id"]: m.get("api_key", "") for m in self.models}
                 next_models: List[Dict[str, Any]] = []
                 seen_ids: set[str] = set()
@@ -1026,51 +1404,47 @@ class ModelPoolStore:
                         continue
                     seen_ids.add(norm["id"])
                     next_models.append(norm)
-                if next_models:
-                    self.models = next_models
+                self.models = next_models
             self._save()
-            return self.get_snapshot()
+            return self.get_snapshot(refresh=False)
 
     def sync_from_gateway(self, gateway_models: List[str], *, api_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict[str, Any]:
-        """从本机网关同步发现新的可用模型：优先导入免费 auto/* 路由组，跳过已知区域受限或失效项。"""
+        """兼容接口：触发实时全量本地模型扫描并返回最新模型池。"""
+        return self.refresh_local_models(save=True)
+
+    def _entry_to_agent_spec(self, src: Optional[Dict[str, Any]], key: str) -> Dict[str, Any]:
+        if src is None:
+            return {
+                "key": key,
+                "adapter": "mock",
+                "provider": "mock",
+                "runtime": "codex-cli",
+                "model": "",
+                "api_base": "",
+                "api_key_env": "OPENAI_API_KEY",
+                "api_key": "",
+            }
+        return {
+            "key": key,
+            "adapter": src["adapter"],
+            "provider": src["provider"],
+            "runtime": src["runtime"],
+            "model": src["model"],
+            "api_base": src["api_base"],
+            "api_key_env": src["api_key_env"],
+            "api_key": src.get("api_key", ""),
+        }
+
+    def has_enabled_live_models(self) -> bool:
         with self._lock:
-            self._load()
-            existing_models = {m["model"] for m in self.models}
-            added = 0
-            for mid in gateway_models:
-                clean = str(mid or "").strip()
-                if not clean or clean in existing_models:
-                    continue
-                low = clean.lower()
-                if any(bad in low for bad in GATEWAY_SKIP_PATTERNS):
-                    continue
-                # 默认仅自动导入免费优先的 auto/* 模型（其余付费/中转模型仍可通过手动添加接入，避免误花钱）
-                if not (low.startswith("auto/") or low.endswith("-free")):
-                    continue
-                entry = normalize_pool_entry(
-                    {
-                        "adapter": "api",
-                        "provider": "magpie",
-                        "model": clean,
-                        "api_base": api_base,
-                        "api_key_env": "MAGPIE_API_KEY",
-                        "enabled": True,
-                    },
-                    fallback_base=api_base,
-                )
-                self.models.append(entry)
-                existing_models.add(clean)
-                added += 1
-            if added:
-                self._save()
-            snap = self.get_snapshot()
-            snap["synced_added"] = added
-            return snap
+            return any(
+                m.get("enabled") and m.get("available", True) and m.get("modality", "chat") == "chat" and m.get("adapter") != "mock"
+                for m in self.models
+            )
 
     def expand_deliberation_agents(self) -> List[Dict[str, Any]]:
         with self._lock:
-            self._load()
-            routing, _ = resolve_deliberation_routing(
+            routing, _ = resolve_all_layer_routing(
                 self.models,
                 strategy=self.strategy,
                 single_model_id=self.single_model_id,
@@ -1079,17 +1453,69 @@ class ModelPoolStore:
             by_id = {m["id"]: m for m in self.models}
             out: List[Dict[str, Any]] = []
             for row in routing:
-                src = by_id.get(row["model_id"]) or self.models[0]
-                out.append(
-                    {
-                        "key": row["key"],
-                        "adapter": src["adapter"],
-                        "provider": src["provider"],
-                        "runtime": src["runtime"],
-                        "model": src["model"],
-                        "api_base": src["api_base"],
-                        "api_key_env": src["api_key_env"],
-                        "api_key": src.get("api_key", ""),
-                    }
-                )
+                if row["layer"] != "deliberation":
+                    continue
+                src = by_id.get(row["model_id"]) if row.get("model_id") else None
+                out.append(self._entry_to_agent_spec(src, row["key"]))
             return out
+
+    def expand_orchestrator_workers(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            routing, _ = resolve_all_layer_routing(
+                self.models,
+                strategy=self.strategy,
+                single_model_id=self.single_model_id,
+                overrides=self.overrides,
+            )
+            by_id = {m["id"]: m for m in self.models}
+            row_map = {r["role_id"]: r for r in routing if r["layer"] in ("orchestrator", "execution")}
+            qa_row = row_map.get("ROLE_QA_INTEG")
+            qa_src = by_id.get(qa_row["model_id"]) if qa_row and qa_row.get("model_id") else None
+            return [self._entry_to_agent_spec(qa_src, "ROLE_QA_INTEG")]
+
+    def expand_execution_roster(
+        self,
+        existing_roster: Optional[Dict[str, Any]] = None,
+        *,
+        mode: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            routing, diag = resolve_all_layer_routing(
+                self.models,
+                strategy=self.strategy,
+                single_model_id=self.single_model_id,
+                overrides=self.overrides,
+            )
+            by_id = {m["id"]: m for m in self.models}
+            exec_rows = {r["role_id"]: r for r in routing if r["layer"] == "execution"}
+            resolved_mode = mode if mode in ("mock", "api") else ("api" if diag.get("has_live_models") else "mock")
+
+            def _spec_for(role_id: str) -> Dict[str, Any]:
+                row = exec_rows.get(role_id)
+                src = by_id.get(row["model_id"]) if row and row.get("model_id") else None
+                if src is None or resolved_mode == "mock":
+                    return {
+                        "adapter": "mock",
+                        "provider": "mock",
+                        "model": "",
+                        "api_base": "",
+                        "api_key_env": "OPENAI_API_KEY",
+                    }
+                return _to_execution_model_spec(src)
+
+            producers_in = (existing_roster or {}).get("producers")
+            if not isinstance(producers_in, list) or len(producers_in) < 4:
+                producers_in = [{"id": d, "discipline": d} for d in ("system", "narrative", "art", "audio")]
+            producers: List[Dict[str, Any]] = []
+            for p in producers_in:
+                disc = str(p.get("discipline", "system"))
+                spec = _spec_for(f"producer:{disc}")
+                producers.append({"id": str(p.get("id", disc)), "discipline": disc, **spec})
+            reviewers = {disc: _spec_for(f"reviewer:{disc}") for disc in ("system", "narrative", "art", "audio")}
+            return {
+                "mode": resolved_mode,
+                "producers": producers,
+                "reviewers": reviewers,
+                "dispatch": _spec_for("dispatch"),
+                "merge": _spec_for("merge"),
+            }

@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import threading
 import yaml
 
 from deliberation.engine import DeliberationEngine
 from deliberation.runtime_config import load_runtime_config
 from deliberation.schemas import Step0FormInput
+from execution_plane.server import ExecutionHTTPServer, StandaloneExecutionRuntime
 from orchestrator.engine import OrchestratorEngine
 from se_contracts.state_owner import own_state_root
 from studio.server import StudioHTTPServer
@@ -73,6 +75,30 @@ def serve(args, base_dir, d_cfg, o_cfg):
     d_engine = DeliberationEngine(d_cfg, base_dir=base_dir, force_mock=args.mock)
     if args.demo_seed:
         _seed_demo_project_if_empty(d_engine)
+
+    # 若未显式传入 --execution-url，自动在本地回环拉起独立 HTTP 协议桥 L3 服务，确保三层开箱互通
+    embedded_exec_srv = None
+    effective_exec_url = (args.execution_url or "").strip()
+    if not effective_exec_url and args.host in {"127.0.0.1", "localhost"}:
+        exec_cfg = {
+            "state_root": str((base_dir / ".execution_plane").resolve()),
+            "execution_http_bridge": True,
+            "execution_demo": bool(args.execution_demo),
+        }
+        if args.execution_template:
+            exec_cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
+        exec_rt = StandaloneExecutionRuntime(exec_cfg, base_dir=base_dir, force_mock=args.mock)
+        default_v1_exec = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
+        if args.handoff:
+            exec_rt.load_handoff(args.handoff.resolve())
+        elif default_v1_exec.is_dir():
+            exec_rt.load_handoff(default_v1_exec)
+        embedded_exec_srv = ExecutionHTTPServer(("127.0.0.1", 0), exec_rt, base_dir / "frontend")
+        exec_thread = threading.Thread(target=embedded_exec_srv.serve_forever, daemon=True)
+        exec_thread.start()
+        effective_exec_url = f"http://127.0.0.1:{embedded_exec_srv.server_port}"
+        o_cfg["execution_url"] = effective_exec_url
+
     o_engine = OrchestratorEngine(o_cfg, base_dir=base_dir, force_mock=args.mock)
 
     default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -81,7 +107,7 @@ def serve(args, base_dir, d_cfg, o_cfg):
     elif not o_engine.list_projects() and default_v1.exists():
         o_engine.load_project(default_v1)
 
-    # 3. 启动统一轻聚合门户 HTTP 服务（L3 由独立 execution_app.py 承载，通过 --execution-url 代理）
+    # 3. 启动统一轻聚合门户 HTTP 服务（L3 通过 --execution-url 或自动本地 HTTP 协议桥代理）
     bound_port = args.port
     srv = None
     for offset in range(20):
@@ -94,20 +120,23 @@ def serve(args, base_dir, d_cfg, o_cfg):
                 studio_frontend_dir=base_dir / "studio_frontend",
                 deliberation_frontend_dir=base_dir / "deliberation_frontend",
                 orchestrator_frontend_dir=base_dir / "frontend",
-                execution_url=args.execution_url or None,
+                execution_url=effective_exec_url or None,
             )
             bound_port = candidate
             break
         except OSError:
             continue
     if srv is None:
+        if embedded_exec_srv is not None:
+            embedded_exec_srv.shutdown()
+            embedded_exec_srv.server_close()
         raise RuntimeError(f"无法绑定端口 {args.port}~{args.port + 19}，请通过 --port 指定其他可用端口。")
 
     mode_tag = "MOCK 仿真模式" if (d_engine.is_mock_mode() and o_engine.is_mock_mode()) else "API+CLI 生产模式"
     print(f"Unified Studio running at http://{args.host}:{bound_port} [{mode_tag}]", flush=True)
     print(f"  - Layer 1 (Deliberation): http://{args.host}:{bound_port}/deliberation/", flush=True)
     print(f"  - Layer 2 (Orchestrator): http://{args.host}:{bound_port}/orchestrator/", flush=True)
-    print(f"  - Layer 3 (Execution): http://{args.host}:{bound_port}/execution/", flush=True)
+    print(f"  - Layer 3 (Execution): http://{args.host}:{bound_port}/execution/ (upstream={effective_exec_url or 'none'})", flush=True)
     print(f"  - Execution screen: http://{args.host}:{bound_port}/screen/", flush=True)
     try:
         srv.serve_forever()
@@ -116,6 +145,9 @@ def serve(args, base_dir, d_cfg, o_cfg):
     finally:
         srv.shutdown()
         srv.server_close()
+        if embedded_exec_srv is not None:
+            embedded_exec_srv.shutdown()
+            embedded_exec_srv.server_close()
 
 
 if __name__ == "__main__":

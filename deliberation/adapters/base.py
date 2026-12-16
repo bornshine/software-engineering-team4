@@ -180,7 +180,7 @@ class AdapterRegistry:
         p = provider.lower()
         if p == "magpie":
             return "MAGPIE_API_KEY"
-        if p in ("google", "gemini-cli"):
+        if p in ("google", "gemini-cli", "agy-cli"):
             return "GEMINI_API_KEY"
         if p in ("anthropic", "claude-cli"):
             return "ANTHROPIC_API_KEY"

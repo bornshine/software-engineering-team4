@@ -204,6 +204,7 @@ def run_step0_boundary(
         narrative_weight_tier=narrative_tier,
         ideation_mode=ideation_mode,  # type: ignore[arg-type]
         reference_or_parent_project=form.reference_or_parent_project,
+        preferred_engine_plugin=form.preferred_engine_plugin,
         explicit_anchors=explicit_anchors,
         open_slots_for_step1=open_slots,
         hard_flaw_passed=True,

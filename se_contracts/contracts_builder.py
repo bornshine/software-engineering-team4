@@ -33,34 +33,47 @@ KNOWN_INPUT_TOKENS = {
 }
 
 
-def propose_tech_profile(bundle: HandoffBundle) -> TechProfile:
-    """§5.1 B-1：结合 scope_tier 与系统表上栏约束生成技术档案提案（待 G1 确认）。"""
-    nfr = bundle.system_requirements.global_constraints.get("non_functional_targets", {})
-    note_render = "canvas2d" if bundle.manifest.scope_tier != "indie_light_25d" else "pixi_25d"
-    return TechProfile(
-        platform="web",
-        language="typescript",
-        render=note_render,
-        data_format="yaml",
-        directories={
-            "systems": "game/src/systems/",
-            "narrative": "game/data/narrative/",
-            "art": "game/assets/art/",
-            "audio": "game/assets/audio/",
-            "modules": "game/src/modules/",
-            "generated": "game/src/generated/",
-        },
-        runtime_harness={
-            "build": "npm run build",
-            "unit_test": "npm test",
-            "scenario_replay": "npm run replay -- {scenario_file}",
-            "perf_probe": f"npm run perf -- --fps {nfr.get('target_frame_rate_hz', 60)} --seconds 30",
-            "save_load_roundtrip": "npm run saveload-check",
-            "render_preview": (
-                f"npm run preview -- {{asset_file}} --size {nfr.get('min_supported_resolution', '1280x720')}"
-            ),
-        },
-    )
+def propose_tech_profile(
+    bundle: HandoffBundle,
+    *,
+    engine_plugin_id: Optional[str] = None,
+    engine_config: Optional[Dict[str, object]] = None,
+) -> TechProfile:
+    """§5.1 B-1：通过游戏引擎插件注册表生成技术档案提案（待 G1 确认）。"""
+    try:
+        from engine_plugins.registry import get_engine_plugin_registry
+
+        plugin = get_engine_plugin_registry().resolve(engine_plugin_id)
+        return plugin.build_tech_profile(bundle, engine_config=engine_config)  # type: ignore[arg-type]
+    except Exception:
+        nfr = bundle.system_requirements.global_constraints.get("non_functional_targets", {})
+        note_render = "canvas2d" if bundle.manifest.scope_tier != "indie_light_25d" else "pixi_25d"
+        return TechProfile(
+            engine_plugin_id=engine_plugin_id or "web-canvas-ts",
+            engine_config=dict(engine_config or {}),
+            platform="web",
+            language="typescript",
+            render=note_render,
+            data_format="yaml",
+            directories={
+                "systems": "game/src/systems/",
+                "narrative": "game/data/narrative/",
+                "art": "game/assets/art/",
+                "audio": "game/assets/audio/",
+                "modules": "game/src/modules/",
+                "generated": "game/src/generated/",
+            },
+            runtime_harness={
+                "build": "npm run build",
+                "unit_test": "npm test",
+                "scenario_replay": "npm run replay -- {scenario_file}",
+                "perf_probe": f"npm run perf -- --fps {nfr.get('target_frame_rate_hz', 60)} --seconds 30",
+                "save_load_roundtrip": "npm run saveload-check",
+                "render_preview": (
+                    f"npm run preview -- {{asset_file}} --size {nfr.get('min_supported_resolution', '1280x720')}"
+                ),
+            },
+        )
 
 
 def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int) -> str:
@@ -233,8 +246,25 @@ def build_asset_schemas_contract() -> AssetSchemasContract:
     return AssetSchemasContract(schemas=schemas, contract_sha256=stable_json_sha256(schemas))
 
 
-def get_task_writable_paths(kind: TaskKind, req_id: Optional[str] = None, gdd_ref: Optional[str] = None) -> List[str]:
-    """§5.6 独占目录表（按 req_id / gdd_id 小写划分）。"""
+def get_task_writable_paths(
+    kind: TaskKind,
+    req_id: Optional[str] = None,
+    gdd_ref: Optional[str] = None,
+    *,
+    engine_plugin_id: Optional[str] = None,
+) -> List[str]:
+    """§5.6 独占目录表（优先允许引擎插件自定义写域，未覆盖则沿用标准 game/ 目录规范）。"""
+    if engine_plugin_id:
+        try:
+            from engine_plugins.registry import get_engine_plugin_registry
+
+            custom_paths = get_engine_plugin_registry().resolve(engine_plugin_id).get_task_writable_paths(
+                kind, req_id=req_id, gdd_ref=gdd_ref
+            )
+            if custom_paths is not None:
+                return list(custom_paths)
+        except Exception:
+            pass
     if kind == TaskKind.TECH:
         return ["game/"]
     if kind == TaskKind.SYS and req_id:

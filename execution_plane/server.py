@@ -206,6 +206,33 @@ class StandaloneExecutionRuntime:
         self._lock = threading.RLock()
         self._sessions: Dict[str, SessionState] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
+        self._default_roster_path = self.state_root / "_default_ai_roster.json"
+        self._default_roster: Optional[Dict[str, Any]] = self._load_default_roster()
+
+    def _load_default_roster(self) -> Optional[Dict[str, Any]]:
+        if not self._default_roster_path.is_file():
+            return None
+        try:
+            raw = json.loads(self._default_roster_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else None
+        except Exception:
+            return None
+
+    def set_default_roster(self, roster: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._default_roster = dict(roster)
+            tmp = self._default_roster_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._default_roster, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self._default_roster_path)
+            updated: List[str] = []
+            for pid in list(self._sessions.keys()):
+                try:
+                    cur = self.ai_settings(pid)
+                    self.ai_settings(pid, {"revision": cur["revision"], "roster": self._default_roster})
+                    updated.append(pid)
+                except Exception:
+                    pass
+            return {"updated_projects": updated, "mode": self._default_roster.get("mode", "mock")}
 
     def load_handoff(self, handoff_dir: Path) -> SessionState:
         bundle = load_handoff_bundle(handoff_dir.resolve())
@@ -213,6 +240,16 @@ class StandaloneExecutionRuntime:
             session = _build_local_session_from_bundle(bundle, handoff_dir, self.config)
             self._bundles[session.project_id] = bundle
             self._sessions[session.project_id] = session
+            if self._default_roster is not None and not self.service.force_mock:
+                try:
+                    cur = self.service.ai_settings(session)
+                    if cur.get("revision", 0) == 0:
+                        self.service.ai_settings(
+                            session,
+                            {"revision": cur["revision"], "roster": self._default_roster},
+                        )
+                except Exception:
+                    pass
             return session
 
     def list_projects(self) -> List[str]:
@@ -261,6 +298,153 @@ class StandaloneExecutionRuntime:
                 self.guard.record_usage(session.budget, calls=calls, cost=cost)
 
         return self.service.execute_command(session, bundle, action, body, allow_live=allow_live, on_usage=_on_usage)
+
+    def autorun_group(
+        self,
+        project_id: str,
+        *,
+        group_id: Optional[str] = None,
+        approve_pending: bool = True,
+        allow_live: bool = True,
+    ) -> Dict[str, Any]:
+        """自动驱动执行层已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver。"""
+        from uuid import uuid4
+
+        snap = self.get_snapshot(project_id)
+        spec_version = snap["spec_version"]
+        target_gid = group_id
+        if not target_gid:
+            # 优先选取尚未交付且可变的已授权组
+            for gid, grp in (snap.get("groups") or {}).items():
+                if grp.get("mutable") and not grp.get("delivery"):
+                    target_gid = gid
+                    break
+        if not target_gid:
+            # 若暂无已授权组但有可本地派发的组，尝试先 dispatch
+            ready_entry = next((g for g in (snap.get("plan", {}).get("groups") or []) if g.get("can_dispatch")), None)
+            if ready_entry:
+                snap = self.apply_command(
+                    project_id,
+                    "dispatch",
+                    {
+                        "spec_version": spec_version,
+                        "group_id": ready_entry["group_id"],
+                        "plan_revision": snap["plan"]["revision_seq"],
+                        "command_id": str(uuid4()),
+                    },
+                    allow_live=allow_live,
+                )
+                target_gid = ready_entry["group_id"]
+        if not target_gid or target_gid not in (snap.get("groups") or {}):
+            return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False}
+
+        steps: List[Dict[str, Any]] = []
+        for _round in range(60):
+            grp = snap["groups"].get(target_gid)
+            if not grp or not grp.get("mutable") or grp.get("delivery"):
+                break
+            auth_id = grp["manifest"]["authorization_id"]
+            progressed = False
+
+            for tid, item in grp["items"].items():
+                if item.get("can_claim"):
+                    snap = self.apply_command(
+                        project_id,
+                        "claim",
+                        {
+                            "spec_version": spec_version,
+                            "group_id": target_gid,
+                            "authorization_id": auth_id,
+                            "task_id": tid,
+                            "expected_revision": item["state_revision"],
+                            "command_id": str(uuid4()),
+                        },
+                        allow_live=allow_live,
+                    )
+                    steps.append({"action": "claim", "task_id": tid})
+                    progressed = True
+                    break
+                if item.get("state") == "EXECUTING" and item.get("claim"):
+                    snap = self.apply_command(
+                        project_id,
+                        "submit",
+                        {
+                            "spec_version": spec_version,
+                            "group_id": target_gid,
+                            "authorization_id": auth_id,
+                            "task_id": tid,
+                            "expected_revision": item["state_revision"],
+                            "generation": item["claim"]["generation"],
+                            "claim_token": item["claim"]["token"],
+                            "command_id": str(uuid4()),
+                        },
+                        allow_live=allow_live,
+                    )
+                    steps.append({"action": "submit", "task_id": tid})
+                    progressed = True
+                    break
+                if approve_pending and item.get("state") == "PENDING_GOD" and item.get("artifact"):
+                    snap = self.apply_command(
+                        project_id,
+                        "approve",
+                        {
+                            "spec_version": spec_version,
+                            "group_id": target_gid,
+                            "authorization_id": auth_id,
+                            "task_id": tid,
+                            "expected_revision": item["state_revision"],
+                            "artifact_version": item["artifact"]["version"],
+                            "sha256": item["artifact"]["sha256"],
+                            "reason": "一键自动推进审核通过",
+                            "command_id": str(uuid4()),
+                        },
+                        allow_live=allow_live,
+                    )
+                    steps.append({"action": "approve", "task_id": tid})
+                    progressed = True
+                    break
+
+            if progressed:
+                continue
+
+            if not grp.get("candidate") and not grp.get("blockers"):
+                snap = self.apply_command(
+                    project_id,
+                    "candidate",
+                    {
+                        "spec_version": spec_version,
+                        "group_id": target_gid,
+                        "authorization_id": auth_id,
+                        "expected_revision": grp["state_revision"],
+                        "command_id": str(uuid4()),
+                    },
+                    allow_live=allow_live,
+                )
+                steps.append({"action": "candidate", "group_id": target_gid})
+                continue
+
+            if grp.get("candidate") and not grp.get("delivery"):
+                snap = self.apply_command(
+                    project_id,
+                    "deliver",
+                    {
+                        "spec_version": spec_version,
+                        "group_id": target_gid,
+                        "authorization_id": auth_id,
+                        "expected_revision": grp["state_revision"],
+                        "candidate_id": grp["candidate"]["candidate_id"],
+                        "package_sha256": grp["candidate"]["package_sha256"],
+                        "command_id": str(uuid4()),
+                    },
+                    allow_live=allow_live,
+                )
+                steps.append({"action": "deliver", "group_id": target_gid})
+                break
+
+            break
+
+        delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
+        return {"snapshot": snap, "steps": steps, "group_id": target_gid, "delivered": delivered}
 
     def list_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:
         with self._lock:
@@ -414,6 +598,35 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, rt.get_check_index(m.group(1)))
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/events/stream", path)
+            if m:
+                pid = m.group(1)
+                since = int(self.headers.get("Last-Event-ID") or (qs.get("since_seq") or ["0"])[0] or 0)
+                rt._require_project(pid)
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                cursor = since
+                try:
+                    for _ in range(120):
+                        evs = rt.list_events(pid, since_seq=cursor)
+                        if evs:
+                            for ev in evs:
+                                seq = int(ev.get("seq", cursor))
+                                cursor = max(cursor, seq)
+                                chunk = f"id: {seq}\nevent: execution\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                                self.wfile.write(chunk.encode("utf-8"))
+                            self.wfile.flush()
+                        else:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                        time.sleep(1.5)
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/events", path)
             if m:
                 since = int((qs.get("since_seq") or ["0"])[0])
@@ -459,12 +672,34 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         path, _ = self._strip_prefix(raw_path)
         try:
             body = self._read_json_body()
+            if path == "/api/ai-settings/default":
+                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求修改默认执行层 AI 配置。")
+                    return
+                roster = body.get("roster")
+                if not isinstance(roster, dict):
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 roster 参数。")
+                self._send_json(200, rt.set_default_roster(roster))
+                return
+
             if path == "/api/projects/load":
                 hdir = body.get("handoff_dir")
                 if not hdir:
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
                 sess = rt.load_handoff(Path(str(hdir)))
                 self._send_json(200, {"project_id": sess.project_id, "spec_version": sess.spec_version})
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun", path)
+            if m:
+                allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
+                res = rt.autorun_group(
+                    m.group(1),
+                    group_id=body.get("group_id"),
+                    approve_pending=bool(body.get("approve_pending", True)),
+                    allow_live=allow_live,
+                )
+                self._send_json(200, res)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/protocol/(send|ack)", path)

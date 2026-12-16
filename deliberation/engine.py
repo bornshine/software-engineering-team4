@@ -108,7 +108,7 @@ class DeliberationEngine:
             settings_path=state_root / "_runtime_settings.json",
         )
         self.model_library = ModelLibraryStore(state_root / "_model_library.json")
-        self.model_pool = ModelPoolStore(state_root / "_model_pool.json")
+        self.model_pool = ModelPoolStore(state_root / "_model_pool.json", auto_discover=not force_mock)
         self.store = DeliberationStateStore(state_root, memory_root)
         self.pillar_angle_decks = load_pillar_angle_decks(deck_path)
         self.regular_angles, self.wildcard_angles = load_angle_deck(deck_path)
@@ -154,35 +154,58 @@ class DeliberationEngine:
             raise DeliberationError("ERR_ORCHESTRATOR_UNAVAILABLE", "未检测到第二层编排器模块。")
         return self._orch_registry.test_connection(payload)
 
-    def get_model_pool(self) -> Dict[str, Any]:
-        from .adapters.cli_adapter import detect_local_runtimes
+    def get_model_pool(self, *, refresh: bool = False) -> Dict[str, Any]:
+        return self.model_pool.get_snapshot(refresh=refresh)
 
-        snap = self.model_pool.get_snapshot()
-        snap["local_env"] = detect_local_runtimes()
-        return snap
+    def refresh_model_pool(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        body = payload or {}
+        custom_eps = body.get("custom_endpoints") if isinstance(body.get("custom_endpoints"), list) else None
+        with self._lock:
+            return self.model_pool.refresh_local_models(custom_endpoints=custom_eps, save=True)
 
     def apply_model_pool(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             snap = self.model_pool.update(payload)
             self._clear_step1_prefetch()
-            delib_payload: Dict[str, Any] = {"agents": self.model_pool.expand_deliberation_agents()}
-            if "force_mock" in payload and payload["force_mock"] is not None:
-                delib_payload["force_mock"] = bool(payload["force_mock"])
-            self.registry.apply_settings(delib_payload)
-            snap["applied"] = {"deliberation": len(delib_payload["agents"])}
-            return snap
-
-    def sync_model_pool_gateway(self) -> Dict[str, Any]:
-        from .adapters.cli_adapter import detect_local_magpie
-
-        info = detect_local_magpie()
-        with self._lock:
-            snap = self.model_pool.sync_from_gateway(
-                info.get("models") or [],
-                api_base=info.get("api_base") or "http://127.0.0.1:3425/v1",
+            has_live = self.model_pool.has_enabled_live_models()
+            req_force_mock = payload.get("force_mock")
+            effective_force_mock = (
+                bool(req_force_mock) if req_force_mock is not None else (not has_live)
             )
-            snap["local_env"] = {"magpie": info}
+            if not has_live and effective_force_mock is False:
+                effective_force_mock = True
+
+            raw_layers = payload.get("layers")
+            target_layers = (
+                {str(x) for x in raw_layers}
+                if isinstance(raw_layers, list) and raw_layers
+                else {"deliberation", "orchestrator"}
+            )
+            applied: Dict[str, Any] = {"effective_mock": effective_force_mock}
+
+            if "deliberation" in target_layers:
+                delib_agents = self.model_pool.expand_deliberation_agents()
+                delib_payload: Dict[str, Any] = {
+                    "agents": delib_agents,
+                    "force_mock": effective_force_mock,
+                }
+                self.registry.apply_settings(delib_payload)
+                applied["deliberation"] = len(delib_agents)
+
+            if "orchestrator" in target_layers and self._orch_registry is not None:
+                orch_agents = self.model_pool.expand_orchestrator_workers()
+                orch_payload: Dict[str, Any] = {
+                    "agents": orch_agents,
+                    "force_mock": effective_force_mock,
+                }
+                self._orch_registry.apply_settings(orch_payload)
+                applied["orchestrator"] = len(orch_agents)
+
+            snap["applied"] = applied
             return snap
+
+    def sync_model_pool_gateway(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.refresh_model_pool(payload)
 
     def get_model_library(self) -> Dict[str, Any]:
         from .adapters.cli_adapter import detect_local_runtimes

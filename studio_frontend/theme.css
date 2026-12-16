@@ -1,0 +1,62 @@
+/* ============================================================================
+   游策工作台 · 三层统一视觉底座（Quiet Card Table Design Tokens）
+   - 供 Studio 外壳 + 第一层（策划构思）+ 第二层（制作排程）+ 第三层（产出验收）共用
+   ============================================================================ */
+
+:root {
+  color-scheme: dark;
+  --bg-center: #191b1f;
+  --bg-mid: #111215;
+  --bg-edge: #0c0d0f;
+  --bg-bar: #101114;
+
+  --surface: #17191d;
+  --surface-top: #1e2026;
+  --surface-elevated: #23262d;
+  --surface-well: #111216;
+
+  --border: rgba(255, 255, 255, 0.085);
+  --border-strong: rgba(255, 255, 255, 0.165);
+  --inner-frame: rgba(255, 255, 255, 0.042);
+
+  --text: #f2efe8;
+  --text-sub: #d6d3cb;
+  --text-dim: #b4b2aa;
+  --text-muted: #98968e;
+  --text-faint: #75736c;
+
+  --gold: #d4b475;
+  --gold-bright: #e5ca93;
+  --gold-soft: rgba(212, 180, 117, 0.13);
+  --gold-border: rgba(212, 180, 117, 0.62);
+  --gold-border-soft: rgba(212, 180, 117, 0.34);
+
+  --ok: #6cb88c;
+  --ok-soft: rgba(108, 184, 140, 0.13);
+  --warn: #cfa058;
+  --warn-soft: rgba(207, 160, 88, 0.13);
+  --danger: #c45a45;
+  --danger-soft: rgba(196, 90, 69, 0.15);
+  --steel: #7ba1b7;
+  --steel-soft: rgba(123, 161, 183, 0.14);
+
+  --radius-card: 15px;
+  --radius-panel: 13px;
+  --radius-btn: 9px;
+  --font-sans: "Noto Sans SC", "PingFang SC", "DengXian", "Microsoft YaHei UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgba(212, 180, 117, 0.36); }
+
+::selection {
+  background: rgba(212, 180, 117, 0.28);
+  color: #f6f3ec;
+}

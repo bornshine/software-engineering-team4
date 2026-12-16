@@ -75,6 +75,7 @@ class Step0FormInput(BaseModel):
     lead_pillars: Optional[List[PillarName]] = None
     ideation_mode: Literal["auto", "diverge", "refine"] = "auto"
     reference_or_parent_project: Optional[str] = None
+    preferred_engine_plugin: Optional[str] = None
     raw_paragraph: str = ""
 
 
@@ -93,6 +94,7 @@ class Step0Boundary(BaseModel):
     narrative_weight_tier: NarrativeWeightTier
     ideation_mode: IdeationMode = "diverge"
     reference_or_parent_project: Optional[str] = None
+    preferred_engine_plugin: Optional[str] = None
     explicit_anchors: List[ExplicitAnchor] = Field(default_factory=list)
     open_slots_for_step1: List[str] = Field(default_factory=list)
     hard_flaw_passed: bool = True

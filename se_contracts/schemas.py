@@ -391,6 +391,8 @@ class DecisionKind(str, Enum):
 
 class TechProfile(BaseModel):
     schema_version: str = "tech_profile/v1"
+    engine_plugin_id: str = "web-canvas-ts"
+    engine_config: Dict[str, Any] = Field(default_factory=dict)
     platform: str = "web"
     language: str = "typescript"
     render: str = "canvas2d"

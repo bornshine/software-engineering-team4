@@ -172,7 +172,10 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.get_orchestrator_worker_settings())
                 return
             if path == "/api/settings/model-pool":
-                self._send_json(200, engine.get_model_pool())
+                from urllib.parse import parse_qs
+                qs = parse_qs(parsed.query)
+                do_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                self._send_json(200, engine.get_model_pool(refresh=do_refresh))
                 return
             if path == "/api/settings/model-library":
                 self._send_json(200, engine.get_model_library())
@@ -245,8 +248,8 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.apply_model_pool(body))
                 return
 
-            if path == "/api/settings/model-pool/sync-gateway":
-                self._send_json(200, engine.sync_model_pool_gateway())
+            if path in ("/api/settings/model-pool/sync-gateway", "/api/settings/model-pool/refresh"):
+                self._send_json(200, engine.refresh_model_pool(body))
                 return
 
             if path == "/api/settings/model-library":

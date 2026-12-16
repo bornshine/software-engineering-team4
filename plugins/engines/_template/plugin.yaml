@@ -1,0 +1,26 @@
+# 示例插件清单模板（复制本目录到 plugins/engines/<your-engine>/ 并去掉下划线前缀即可被自动扫描加载）
+schema_version: engine_plugin/v1
+plugin_id: example-engine
+name: Example Engine Plugin
+version: 0.1.0
+engine_family: custom            # 如 godot / unity / unreal / cocos / phaser / pygame
+description: 复制此模板目录，修改 plugin_id 与 plugin.py 即可为工作台接入任意游戏引擎。
+author: your-name
+homepage: ""
+entry_point: plugin.py:ExampleEnginePlugin
+supported_scope_tiers:
+  - micro_2d
+  - indie_stylized_2d
+  - indie_light_25d
+default_platform: desktop        # web | desktop | mobile | multi
+default_language: gdscript       # typescript | gdscript | csharp | cpp | python | lua
+default_render: 2d               # canvas2d | godot_2d | urp_2d | pixi_25d | ...
+data_format: yaml                # yaml | json
+capabilities:
+  dimensions: ["2d"]
+  headless_replay: false
+  auto_build: false
+  auto_test: false
+  asset_formats: ["png", "svg"]
+  audio_formats: ["wav", "ogg"]
+  script_extensions: [".gd"]

@@ -72,6 +72,8 @@ const PROJECT_STATES = [
 
 let projectsMeta = [];
 let fixturesMeta = [];
+let enginePluginsMeta = [];
+let executionOverview = null;
 let currentProjectId = null;
 let sessionData = null;
 let concurrencyMap = {};
@@ -176,19 +178,42 @@ async function studioPost(url, payload = {}) {
   return data;
 }
 
+async function loadEnginePlugins() {
+  try {
+    const res = await fetch(IN_STUDIO ? "/api/studio/engine-plugins?probe=0" : withApiBase("/api/engine-plugins"));
+    if (!res.ok) return;
+    const data = await res.json();
+    enginePluginsMeta = (data.plugins || []).filter((p) => p.enabled !== false);
+  } catch {
+    enginePluginsMeta = [];
+  }
+}
+
 async function bootstrap() {
   if (IN_STUDIO) document.body.classList.add("in-studio");
   bindStaticEvents();
-  await refreshProjectsList();
+  await Promise.all([refreshProjectsList(), loadEnginePlugins()]);
   if (EXECUTION_ENTRY) {
     document.body.classList.add("execution-only");
     document.title = "产出验收 · 游策工作台";
-    document.querySelector(".brand-title").textContent = "产出验收";
+    const bt = document.querySelector(".brand-title");
+    if (bt) bt.textContent = "产出验收";
     const target = new URLSearchParams(window.location.search).get("project");
-    if (projectsMeta.some(({ project_id }) => project_id === target)) {
+    if (target && projectsMeta.some(({ project_id }) => project_id === target)) {
       currentProjectId = target;
       document.getElementById("project-select").value = target;
+    } else if (projectsMeta.length > 0 && !currentProjectId) {
+      currentProjectId = projectsMeta[0].project_id;
     }
+    const execToolsEl = document.getElementById("execution-tools");
+    if (execToolsEl) execToolsEl.hidden = true;
+    document.querySelector('[data-tab="execution"]')?.click();
+    if (currentProjectId) {
+      executionBoard.open(currentProjectId, null);
+      executionChecks.sync(currentProjectId);
+    }
+    emitL2State();
+    return;
   }
   const execToolsEl = document.getElementById("execution-tools");
   if (execToolsEl) execToolsEl.hidden = true;
@@ -199,7 +224,6 @@ async function bootstrap() {
     await refreshSession();
     connectSSE(currentProjectId);
   }
-  if (EXECUTION_ENTRY) document.querySelector('[data-tab="execution"]').click();
 }
 
 async function refreshProjectsList() {
@@ -226,11 +250,22 @@ async function refreshProjectsList() {
 
 async function refreshSession() {
   if (!currentProjectId) return;
+  if (EXECUTION_ENTRY) {
+    executionBoard.open(currentProjectId, null);
+    executionChecks.sync(currentProjectId);
+    emitL2State();
+    return;
+  }
   const res = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/session`);
   sessionData = res.session;
   concurrencyMap = res.concurrency || concurrencyMap;
   isMockMode = Boolean(res.mock_mode);
   sseEvents = res.events_tail || [];
+  try {
+    executionOverview = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/execution`);
+  } catch {
+    executionOverview = null;
+  }
 
   const taskIds = Object.keys(sessionData.tasks || {});
   if (!selectedTaskId || !sessionData.tasks[selectedTaskId]) {
@@ -252,6 +287,7 @@ async function refreshSession() {
 }
 
 function connectSSE(projectId) {
+  if (EXECUTION_ENTRY) return;
   if (eventSource) {
     eventSource.close();
     eventSource = null;
@@ -271,21 +307,25 @@ function connectSSE(projectId) {
     }
   };
   [
-    "HANDOFF_ACCEPTED",
+    "PROJECT_LOADED",
+    "SESSION_RECOVERED",
+    "DELTA_UPGRADE_APPLIED",
+    "GATE_G1_CONFIRMED",
+    "GATE_G2_DECIDED",
+    "GATE_G3_CR_EXPORTED",
+    "GATE_G4_RELEASED",
+    "GATE_G4_REJECTED",
+    "SCENARIO_AUTHORED",
+    "E1_GROUP_DISPATCHED",
+    "E8_DELIVERY_RECEIVED",
+    "E8_PACKAGE_ACCEPTED",
+    "E8_PACKAGE_REJECTED",
+    "E8_MILESTONE_ACTIVE",
+    "QA_FINAL_COMPLETED",
     "PROJECT_STATE_CHANGED",
-    "TASK_STATE_CHANGED",
-    "WORKER_STARTED",
-    "WORKER_FINISHED",
-    "WRITE_VIOLATION",
-    "VERIFY_L1_DONE",
-    "VERIFY_L2_DONE",
-    "MERGE_APPLIED",
-    "HUMAN_DECISION",
-    "UPSTREAM_REJECTED",
-    "CHANGE_REQUEST_EXPORTED",
-    "DELTA_APPLIED",
+    "RUNNING_TASKS_CANCELLED",
     "BUDGET_EXHAUSTED",
-    "RELEASE_SIGNED",
+    "ORCHESTRATOR_ERROR",
   ].forEach((name) => eventSource.addEventListener(name, onAnyEvent));
 }
 
@@ -600,18 +640,58 @@ function renderSideGates() {
 
   if (sessionData.project_state === "AWAITING_TECH_CONFIRM") {
     const tp = sessionData.tech_profile || {};
+    const curPlugin = tp.engine_plugin_id || "web-canvas-ts";
+    const pluginOpts = (enginePluginsMeta.length
+      ? enginePluginsMeta
+      : [{ plugin_id: "web-canvas-ts", manifest: { name: "Web HTML5 / TypeScript (默认内置)", default_platform: "web", default_language: "typescript", default_render: "canvas2d" } }]
+    )
+      .map(
+        (p) =>
+          `<option value="${esc(p.plugin_id)}" ${p.plugin_id === curPlugin ? "selected" : ""}>${esc(p.manifest?.name || p.plugin_id)}</option>`
+      )
+      .join("");
     html += `
       <div class="gate-card">
-        <h4>技术方案确认</h4>
+        <h4>G1 · 游戏引擎与技术方案确认</h4>
+        <div class="form-row">
+          <label>游戏引擎插件</label>
+          <select id="g1-engine-plugin" onchange="onG1PluginChange(this.value)">${pluginOpts}</select>
+        </div>
         <div class="form-row"><label>目标平台 / 语言 / 渲染方式</label>
           <input id="g1-platform" value="${esc(tp.platform || "web")}" />
           <input id="g1-lang" value="${esc(tp.language || "typescript")}" />
           <input id="g1-render" value="${esc(tp.render || "canvas2d")}" />
         </div>
         <div class="btn-row">
-          <button class="primary-btn" onclick="submitG1()">确认方案并开始制作</button>
+          <button class="primary-btn" onclick="submitG1()">✦ 确认方案并启动编排</button>
         </div>
       </div>`;
+  }
+
+  // 待接收 / 待激活的第三层 E8 交付包
+  const dispatchedMap = executionOverview?.dispatched || {};
+  const pendingDeliveries = executionOverview?.pending_deliveries || [];
+  for (const gid of pendingDeliveries) {
+    html += `
+      <div class="gate-card">
+        <h4>E8 交付待独立验收 · ${esc(gid)}</h4>
+        <div style="color:var(--text-sub)">第三层已完成该组产物打包交付，点击下方运行 L1 + 场景回放 + L2 独立 QA 验收。</div>
+        <div class="btn-row">
+          <button class="primary-btn btn-xs" onclick="receiveE8Group('${esc(gid)}')">运行独立验收</button>
+        </div>
+      </div>`;
+  }
+  for (const [gid, rec] of Object.entries(dispatchedMap)) {
+    if (rec.status === "TECH_ACCEPTED") {
+      html += `
+        <div class="gate-card">
+          <h4>里程碑待批准合入主分支 · ${esc(gid)}</h4>
+          <div style="color:var(--ok)">独立验收已通过，批准后将激活该里程碑并解锁下游制作组。</div>
+          <div class="btn-row">
+            <button class="primary-btn btn-xs" onclick="activateMilestoneGroup('${esc(gid)}')">批准合入并解锁下游</button>
+          </div>
+        </div>`;
+    }
   }
 
   if (sessionData.project_state === "AWAITING_RELEASE") {
@@ -745,21 +825,56 @@ async function selectTask(taskId) {
   }
 }
 
+window.onG1PluginChange = (pluginId) => {
+  const hit = enginePluginsMeta.find((p) => p.plugin_id === pluginId);
+  if (!hit || !hit.manifest) return;
+  const plat = document.getElementById("g1-platform");
+  const lang = document.getElementById("g1-lang");
+  const rend = document.getElementById("g1-render");
+  if (plat && hit.manifest.default_platform) plat.value = hit.manifest.default_platform;
+  if (lang && hit.manifest.default_language) lang.value = hit.manifest.default_language;
+  if (rend && hit.manifest.default_render) rend.value = hit.manifest.default_render;
+};
+
 window.submitG1 = async () => {
   try {
-    const payload = {
-      tech_profile: {
-        ...sessionData.tech_profile,
-        platform: document.getElementById("g1-platform")?.value || "web",
-        language: document.getElementById("g1-lang")?.value || "typescript",
-        render: document.getElementById("g1-render")?.value || "canvas2d",
-      },
+    const enginePluginId = document.getElementById("g1-engine-plugin")?.value || sessionData.tech_profile?.engine_plugin_id || "web-canvas-ts";
+    const techProfile = {
+      ...sessionData.tech_profile,
+      engine_plugin_id: enginePluginId,
+      platform: document.getElementById("g1-platform")?.value || "web",
+      language: document.getElementById("g1-lang")?.value || "typescript",
+      render: document.getElementById("g1-render")?.value || "canvas2d",
     };
     await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G1/decision`, {
-      option: "confirm",
-      payload,
+      option: "APPROVE_TECH_PROFILE",
+      engine_plugin_id: enginePluginId,
+      tech_profile: techProfile,
+      auto_dispatch: true,
     });
-    showToast("技术方案已确认，开始自动制作");
+    showToast("技术方案已确认，已自动启动首批编排派发！");
+    await refreshSession();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.receiveE8Group = async (groupId) => {
+  try {
+    const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/receive`, { group_id: groupId });
+    showToast(res.verdict === "TECH_ACCEPTED" ? `${groupId} 独立验收通过，请批准合入主分支` : `${groupId} 验收未通过，已退回执行层`, res.verdict === "TECH_ACCEPTED" ? "ok" : "error");
+    await refreshSession();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.activateMilestoneGroup = async (groupId) => {
+  try {
+    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/activate`, { group_id: groupId });
+    const disp = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/dispatch`, {}).catch(() => ({ dispatched_groups: [] }));
+    const nextG = disp.dispatched_groups || [];
+    showToast(nextG.length ? `${groupId} 已合入，自动派发下一批：${nextG.join("、")}` : `${groupId} 已合入主分支`);
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");
@@ -769,9 +884,19 @@ window.submitG1 = async () => {
 window.submitG2 = async (taskId, option) => {
   try {
     const note = document.getElementById(`gate-note-${taskId}`)?.value || "";
+    const actionMap = {
+      retry_with_guidance: "rework",
+      reject: "rework",
+      reject_dispute: "rework",
+      undo_skip: "rework",
+      approve: "approve_spot_check",
+      skip_with_waiver: "skip_waive",
+      skip_and_block: "skip_block",
+    };
     await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G2/decision`, {
-      option,
-      target: taskId,
+      task_id: taskId,
+      action: actionMap[option] || option,
+      guidance: note,
       note,
     });
     showToast(`已提交 ${taskId} 的处理决定`);
@@ -793,12 +918,14 @@ window.submitG2Upstream = async (taskId) => {
       showToast("请先填写至少一个上游任务编号（如 SYS-001）", "error");
       return;
     }
-    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G2/decision`, {
-      option: "reject_upstream",
-      target: taskId,
-      note,
-      payload: { upstream_task_ids },
-    });
+    for (const upId of upstream_task_ids) {
+      await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G2/decision`, {
+        task_id: upId,
+        action: "rework",
+        guidance: note || `由下游 ${taskId} 退回返工`,
+        note,
+      });
+    }
     showToast(`已退回上游任务（${upstream_task_ids.join("、")}）重新制作`);
     await refreshSession();
   } catch (err) {
@@ -810,10 +937,12 @@ window.submitG3 = async (taskId, option) => {
   try {
     const note = document.getElementById(`gate-note-${taskId}`)?.value || "";
     await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G3/decision`, {
+      task_id: taskId,
       option,
-      target: taskId,
+      trigger_source: "playtest_feedback",
+      summary: note || "验收发现需求问题",
+      requested_delta: note || "请调整需求描述",
       note,
-      payload: { trigger_source: "playtest_feedback", problem_statement: note || "验收发现需求问题", requested_delta: note || "请调整需求描述" },
     });
     showToast("已提交需求调整处理");
     await refreshSession();
@@ -826,11 +955,12 @@ window.submitG4 = async (option) => {
   try {
     const raw = document.getElementById("g4-reject-ids")?.value || "";
     const ids = raw.split(",").map((s) => s.trim()).filter(Boolean);
+    const action = option === "sign_release" ? "approve_release" : option;
     await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G4/decision`, {
-      option,
-      payload: option === "reject_tasks" ? { task_ids: ids } : {},
+      action,
+      task_ids: action === "reject_tasks" ? ids : [],
     });
-    showToast(option === "sign_release" ? "版本已确认发布封版！" : "已退回指定任务重新制作");
+    showToast(action === "approve_release" ? "版本已确认发布封版！" : "已退回指定任务重新制作");
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");
@@ -927,9 +1057,26 @@ function bindStaticEvents() {
 
   document.getElementById("btn-auto-run").addEventListener("click", async () => {
     try {
-      const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/step`);
+      if (!currentProjectId) return;
+      if (sessionData?.project_state === "AWAITING_TECH_CONFIRM") {
+        document.querySelector('[data-side="gates"]')?.click();
+        showToast("请先在右侧确认游戏引擎与技术方案（G1），确认后即自动派发制作任务");
+        return;
+      }
+      if (sessionData?.project_state === "PAUSED") {
+        await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/resume`, {});
+      }
+      const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/step`, {});
       const groups = (res.dispatched && res.dispatched.dispatched_groups) || [];
-      showToast(groups.length ? `单步推进已派发：${groups.join("、")}` : "已同步制作状态");
+      const recv = (res.synced && res.synced.received_deliveries) || [];
+      if (groups.length) {
+        showToast(`已派发制作组至产出验收层：${groups.join("、")}`);
+      } else if (recv.length) {
+        showToast(`已接收第三层交付包：${recv.join("、")}，请在右侧运行独立验收`);
+        document.querySelector('[data-side="gates"]')?.click();
+      } else {
+        showToast("已同步编排与执行状态");
+      }
       await refreshSession();
     } catch (err) {
       showToast(err.message, "error");
@@ -1108,12 +1255,20 @@ function bindStaticEvents() {
           showToast(err.message, "error");
         }
       } else if (msg.type === "studio:shown") {
-        await refreshProjectsList().catch(() => {});
-        if (sessionData && document.getElementById("tab-dag")?.classList.contains("active")) {
-          const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
-          requestAnimationFrame(() => drawDagEdges(sessionData.edges || [], mainSet));
+        await Promise.all([refreshProjectsList().catch(() => {}), loadEnginePlugins().catch(() => {})]);
+        if (EXECUTION_ENTRY) {
+          if (currentProjectId) executionBoard.open(currentProjectId, null);
+        } else {
+          if (currentProjectId) await refreshSession().catch(() => {});
+          if (sessionData && document.getElementById("tab-dag")?.classList.contains("active")) {
+            const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
+            requestAnimationFrame(() => drawDagEdges(sessionData.edges || [], mainSet));
+          }
         }
         emitL2State();
+      } else if (msg.type === "studio:plugins-updated") {
+        await loadEnginePlugins().catch(() => {});
+        if (!EXECUTION_ENTRY && sessionData) renderSideGates();
       } else if (msg.type === "studio:request-state") {
         emitL2State();
       }

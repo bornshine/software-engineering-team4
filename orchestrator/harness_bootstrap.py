@@ -20,7 +20,21 @@ CANONICAL_REPLAY_CMD = "npm run replay -- {scenario_file}"
 
 
 def inject_authoritative_replay_harness(session: SessionState, workspace: Path) -> List[str]:
-    """Inject authoritative scenario_replay.mjs and pin game/package.json replay script."""
+    """Delegate harness injection to the active GameEnginePlugin (falls back to built-in Node replay harness)."""
+    engine_plugin_id = (
+        getattr(session.tech_profile, "engine_plugin_id", None)
+        if session.tech_profile is not None
+        else None
+    )
+    if engine_plugin_id:
+        try:
+            from engine_plugins.registry import get_engine_plugin_registry
+
+            plugin = get_engine_plugin_registry().resolve(engine_plugin_id)
+            return plugin.inject_harness(session, workspace)
+        except Exception:
+            pass
+
     modified: List[str] = []
     if not TEMPLATE_PATH.is_file():
         return modified
