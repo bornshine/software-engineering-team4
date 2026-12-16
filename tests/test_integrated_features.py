@@ -318,7 +318,25 @@ class TestIntegratedFeatures(unittest.TestCase):
                 self.assertEqual(pushed["session"]["project_state"], "RUNNING")
                 self.assertIn("TG-BOOTSTRAP-TECH", pushed["dispatched_groups"])
 
-                # 验证 L3 已收到项目与 E1 派单，且支持一键 autorun 产出并交付 E8 回 L2！
+                # 验证 L3 已收到项目与 E1 派单，先以 approve_pending=False 生产并验证产出文件实物预览 API
+                c, ar_rev = _http_json(
+                    f"{studio_base}/execution/api/projects/{pid}/execution/autorun",
+                    method="POST",
+                    payload={"group_id": "TG-BOOTSTRAP-TECH", "approve_pending": False},
+                )
+                self.assertEqual(c, 200, ar_rev)
+                tech_item = ar_rev["snapshot"]["groups"]["TG-BOOTSTRAP-TECH"]["items"]["TECH-001"]
+                self.assertIsNotNone(tech_item.get("artifact"))
+                first_file = tech_item["artifact"]["files"][0]
+                self.assertIn("kind", first_file)
+                self.assertGreater(first_file["bytes"], 0)
+                from urllib.parse import urlencode
+                q = urlencode({"group_id": "TG-BOOTSTRAP-TECH", "task_id": "TECH-001", "path": first_file["path"]})
+                fc, fbody = _http_req(f"{studio_base}/execution/api/projects/{pid}/execution/artifact-file?{q}")
+                self.assertEqual(fc, 200)
+                self.assertGreater(len(fbody), 0)
+
+                # 再自动批准并交付 E8 回 L2！
                 c, ar = _http_json(
                     f"{studio_base}/execution/api/projects/{pid}/execution/autorun",
                     method="POST",
@@ -351,6 +369,105 @@ class TestIntegratedFeatures(unittest.TestCase):
                 studio_srv.shutdown()
                 studio_srv.server_close()
                 studio_th.join(timeout=5)
+                exec_srv.shutdown()
+                exec_srv.server_close()
+                exec_th.join(timeout=5)
+
+    def test_04_plan_a_shared_blob_and_e1_auto_load_handoff(self) -> None:
+        """方案 A 实测：E1 派单自动加载未预载项目 + HTTP 仅传引用、大文件(>16MiB)走共享目录 BlobStore。"""
+        import hashlib
+        from se_contracts.protocol import ArtifactBlobStore, decode_artifact_entry, externalize_package_artifacts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared_dir = root / "shared_blobs"
+            shared_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. 启动空白 L3（故意不预先加载任何项目！），开启方案 A 共享目录
+            exec_rt = StandaloneExecutionRuntime(
+                {
+                    "state_root": str(root / "exec"),
+                    "execution_http_bridge": True,
+                    "shared_blob_dir": str(shared_dir),
+                },
+                base_dir=REPO_ROOT,
+                force_mock=True,
+            )
+            self.assertEqual(exec_rt.list_projects(), [])
+            self.assertTrue(getattr(exec_rt.service.remote, "shared_blob_mode", False))
+
+            exec_srv = ExecutionHTTPServer(("127.0.0.1", 0), exec_rt, REPO_ROOT / "frontend")
+            exec_url = f"http://127.0.0.1:{exec_srv.server_port}"
+            exec_th = threading.Thread(target=exec_srv.serve_forever, daemon=True)
+            exec_th.start()
+
+            try:
+                # 2. L2 单独加载 xiyou-nverguo（不手工调用 L3 /api/projects/load）
+                o_eng = OrchestratorEngine(
+                    {
+                        "state_root": str(root / "orch"),
+                        "workspace_root": str(root / "ws"),
+                        "execution_url": exec_url,
+                        "shared_blob_dir": str(shared_dir),
+                        "test_mode": {"all_workers_mock": True},
+                    },
+                    base_dir=REPO_ROOT,
+                    force_mock=True,
+                )
+                self.assertTrue(getattr(o_eng.channel, "shared_blob_mode", False))
+                handoff_dir = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
+                sess, _mode = o_eng.load_project(handoff_dir)
+                pid = sess.project_id
+                self.assertEqual(exec_rt.list_projects(), [])  # L3 此时依然未预载该项目
+
+                # 3. L2 确认 G1 并派单：E1 应自动携带 handoff_dir 触发 L3 按需加载并接收任务
+                o_eng.apply_gate_decision(pid, "G1", {"action": "confirm", "tech_profile": sess.tech_profile.model_dump(mode="json")})
+                disp = o_eng.dispatch_ready_groups(pid)
+                self.assertIn("TG-BOOTSTRAP-TECH", disp["dispatched_groups"])
+                self.assertIn(pid, exec_rt.list_projects())
+
+                # 4. L3 生产并交付 E8：HTTP 协议拉取的附件必须是轻引用 storage_ref（零内联 content_b64/text）
+                ar = exec_rt.autorun_group(pid, group_id="TG-BOOTSTRAP-TECH", approve_pending=True)
+                self.assertTrue(ar["delivered"])
+                polled = exec_rt.poll_protocol(pid)
+                self.assertTrue(polled["messages"])
+                e8_msg = next(m for m in polled["messages"] if m["event"]["event_type"] == "task_package_delivered")
+                tech_files = e8_msg["attachment"]["artifacts"]["TECH-001"]["files"]
+                self.assertTrue(tech_files)
+                for fentry in tech_files:
+                    self.assertIn("storage_ref", fentry)
+                    self.assertNotIn("content_b64", fentry)
+                    self.assertNotIn("text", fentry)
+
+                # 5. L2 同步接收、独立验收并合入生效（直接从共享目录读文件本体）
+                synced = o_eng.sync_execution(pid)
+                self.assertIn("TG-BOOTSTRAP-TECH", synced["received_deliveries"])
+                rec = o_eng.receive_e8_package(pid, "TG-BOOTSTRAP-TECH")
+                self.assertEqual(rec["verdict"], "TECH_ACCEPTED", rec)
+                act = o_eng.activate_milestone(pid, "TG-BOOTSTRAP-TECH")
+                self.assertEqual(act["status"], "MILESTONE_ACTIVE")
+
+                # 6. 验证超大产物（20 MiB > 16 MiB HTTP 上限）通过方案 A 共享目录外置后，HTTP JSON 仅几百字节
+                big_bytes = b"\x55" * (20 * 1024 * 1024)
+                big_sha = hashlib.sha256(big_bytes).hexdigest()
+                store = ArtifactBlobStore(shared_dir)
+                import base64
+                pkg = {
+                    "items": {
+                        "ART-BIG": {
+                            "files": [
+                                {"path": "game/assets/hero_4k.bin", "sha256": big_sha, "content_b64": base64.b64encode(big_bytes).decode("ascii")}
+                            ]
+                        }
+                    }
+                }
+                ext = externalize_package_artifacts(pkg, store, force_external=True)
+                wire_json = json.dumps(ext).encode("utf-8")
+                self.assertLess(len(wire_json), 2048)
+                recovered = decode_artifact_entry(ext["items"]["ART-BIG"]["files"][0], blob_store=store)
+                self.assertEqual(len(recovered), 20 * 1024 * 1024)
+                self.assertEqual(hashlib.sha256(recovered).hexdigest(), big_sha)
+            finally:
                 exec_srv.shutdown()
                 exec_srv.server_close()
                 exec_th.join(timeout=5)

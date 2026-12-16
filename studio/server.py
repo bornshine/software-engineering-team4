@@ -586,7 +586,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 conn.request(method, self.path, body=body, headers=headers)
                 resp = conn.getresponse()
                 self.send_response(resp.status)
-                for name in ("Content-Type", "Content-Length", "Cache-Control", "Location"):
+                for name in ("Content-Type", "Content-Length", "Cache-Control", "Location", "Content-Security-Policy", "Accept-Ranges", "Content-Disposition"):
                     val = resp.getheader(name)
                     if val:
                         self.send_header(name, val)

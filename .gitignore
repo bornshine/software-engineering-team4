@@ -37,6 +37,8 @@ desktop.ini
 .orchestrator/
 .deliberation/
 .execution_plane/
+.shared_artifacts/
+.runtime_spool/
 .studio_engine_plugins.json
 handoff/
 workspace/

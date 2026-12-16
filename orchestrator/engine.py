@@ -16,6 +16,7 @@ from collections import deque
 from functools import wraps
 import json
 import logging
+import os
 from pathlib import Path
 import threading
 import traceback
@@ -161,7 +162,13 @@ class OrchestratorEngine:
             return SpoolExecutionChannel(remote_cfg, self.base_dir)
         exec_url = str(self.config.get("execution_url") or "").strip()
         if exec_url:
-            return HttpExecutionChannel(exec_url, blob_root=state_root / "artifact_blobs")
+            raw_shared = str(self.config.get("shared_blob_dir") or os.environ.get("SE_SHARED_BLOB_DIR") or "").strip()
+            if raw_shared:
+                shared_path = Path(raw_shared)
+                if not shared_path.is_absolute():
+                    shared_path = (self.base_dir / shared_path).resolve()
+                return HttpExecutionChannel(exec_url, blob_root=shared_path, shared_blob_mode=True)
+            return HttpExecutionChannel(exec_url, blob_root=state_root / "artifact_blobs", shared_blob_mode=False)
         return InMemoryExecutionChannel(blob_root=state_root / "artifact_blobs")
 
     def _resolve_root(self, raw: str) -> Path:
@@ -1171,6 +1178,7 @@ class OrchestratorEngine:
                             "artifacts": [a.model_dump(mode="json") for a in et.artifacts],
                         }
                 attachment = {
+                    "handoff_dir": session.handoff_dir,
                     "baseline": stable_json_sha256(
                         {
                             "canonical_sha256": session.canonical_sha256,

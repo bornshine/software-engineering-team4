@@ -170,16 +170,24 @@ def externalize_package_artifacts(
     *,
     force_external: bool = False,
 ) -> Dict[str, Any]:
-    """Return a copy of a delivery package with large files offloaded to ArtifactBlobStore."""
+    """Return a copy of a delivery package with files offloaded to ArtifactBlobStore."""
     out = json.loads(json.dumps(package))
     for item in (out.get("items") or {}).values():
         files = item.get("files")
         if isinstance(files, list):
             new_files = []
             for entry in files:
-                if isinstance(entry, dict) and "content_b64" in entry:
-                    raw = b64decode(entry["content_b64"])
-                    if force_external or len(raw) > INLINE_ARTIFACT_THRESHOLD_BYTES:
+                if isinstance(entry, dict):
+                    raw: Optional[bytes] = None
+                    if "content_b64" in entry and entry["content_b64"] is not None:
+                        raw = b64decode(entry["content_b64"])
+                    elif "base64" in entry and entry["base64"] is not None:
+                        raw = b64decode(entry["base64"])
+                    elif "bytes_b64" in entry and entry["bytes_b64"] is not None:
+                        raw = b64decode(entry["bytes_b64"])
+                    elif "text" in entry and entry["text"] is not None:
+                        raw = str(entry["text"]).encode("utf-8")
+                    if raw is not None and (force_external or len(raw) > INLINE_ARTIFACT_THRESHOLD_BYTES):
                         new_files.append(
                             encode_artifact_entry(
                                 entry["path"],

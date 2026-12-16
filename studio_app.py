@@ -40,6 +40,7 @@ def main() -> None:
     parser.add_argument("--deliberation-config", default="deliberation_runtime.yaml", help="第一层配置文件路径")
     parser.add_argument("--orchestrator-config", default="orchestrator_runtime.yaml", help="第二层配置文件路径")
     parser.add_argument("--execution-url", default="", help="独立第三层执行服务地址 (如 http://127.0.0.1:8081)")
+    parser.add_argument("--shared-blob-dir", default=".shared_artifacts", help="L2/L3 共享产物大文件目录（方案 A）")
     parser.add_argument("--mock", action="store_true", help="强制双层均使用确定性高保真 Mock 底座（零 API Key）")
     parser.add_argument("--demo-seed", action="store_true", help="第一层空工作区时预置西游·女儿国演示项目")
     parser.add_argument("--execution-demo", action="store_true", help="为第二层内置西游项目启用执行层演示")
@@ -65,6 +66,11 @@ def main() -> None:
         o_cfg["execution_url"] = args.execution_url
         if args.host not in {"127.0.0.1", "localhost"}:
             parser.error("execution_url HTTP 协议桥仅允许绑定本机回环地址")
+    if args.shared_blob_dir:
+        sb = Path(args.shared_blob_dir)
+        if not sb.is_absolute():
+            sb = (base_dir / sb).resolve()
+        o_cfg["shared_blob_dir"] = str(sb)
     if "execution_remote" in o_cfg and args.host not in {"127.0.0.1", "localhost"}:
         parser.error("execution_remote 试点仅允许绑定本机回环地址")
     with own_state_root(base_dir / o_cfg.get("state_root", ".orchestrator/")):
@@ -83,6 +89,7 @@ def serve(args, base_dir, d_cfg, o_cfg):
         exec_cfg = {
             "state_root": str((base_dir / ".execution_plane").resolve()),
             "execution_http_bridge": True,
+            "shared_blob_dir": o_cfg.get("shared_blob_dir") or str((base_dir / ".shared_artifacts").resolve()),
             "execution_demo": bool(args.execution_demo),
         }
         if args.execution_template:
