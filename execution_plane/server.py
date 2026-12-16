@@ -243,6 +243,26 @@ class StandaloneExecutionRuntime:
         except Exception:
             return None
 
+    def _autorun_max_item_retries(self) -> int:
+        """读取 autorun 对同一子项连续失败的自动重试上限（默认 1，可用配置覆盖）。"""
+        cfg = self.config if isinstance(self.config, dict) else {}
+        candidates: List[Any] = []
+        for key in ("execution_autorun", "autorun"):
+            section = cfg.get(key)
+            if isinstance(section, dict):
+                candidates.extend([section.get("max_item_retries"), section.get("max_retries")])
+        candidates.extend([cfg.get("execution_autorun_max_item_retries"), cfg.get("autorun_max_item_retries")])
+        for raw in candidates:
+            if raw is None:
+                continue
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value >= 0:
+                return value
+        return 1
+
     def set_default_roster(self, roster: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             self._default_roster = dict(roster)
@@ -383,6 +403,15 @@ class StandaloneExecutionRuntime:
 
         errors: List[Dict[str, Any]] = []
         failed_tasks: set[str] = set()
+        retry_blocked_tasks: set[str] = set()
+        stopped_reason: Optional[str] = None
+        max_item_retries = self._autorun_max_item_retries()
+
+        def _is_retryable_failure(item: Dict[str, Any]) -> bool:
+            state = item.get("state")
+            if state == "SCREEN_REJECTED":
+                return True
+            return state in {"QUEUED", "REJECTED_BY_GOD"} and bool(item.get("last_ai_error"))
 
         def _capture_error(action_name: str, exc: BaseException, task_id: Optional[str] = None) -> None:
             error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
@@ -436,10 +465,12 @@ class StandaloneExecutionRuntime:
                         "group_id": ready_entry["group_id"],
                         "delivered": False,
                         "errors": errors,
+                        "stopped_reason": stopped_reason,
                     }
                 target_gid = ready_entry["group_id"]
         if not target_gid or target_gid not in (snap.get("groups") or {}):
-            return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False, "errors": errors}
+            return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False, "errors": errors,
+                    "stopped_reason": stopped_reason}
 
         steps: List[Dict[str, Any]] = []
         for _round in range(60):
@@ -450,21 +481,37 @@ class StandaloneExecutionRuntime:
             progressed = False
 
             for tid, item in grp["items"].items():
-                if tid in failed_tasks:
+                if tid in failed_tasks or tid in retry_blocked_tasks:
                     continue
                 if item.get("can_claim"):
+                    retry_failure = _is_retryable_failure(item)
+                    retries_used = int(item.get("autorun_retry_count") or 0)
+                    if retry_failure and retries_used >= max_item_retries:
+                        retry_blocked_tasks.add(tid)
+                        stopped_reason = (
+                            f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
+                            "已停止自动 claim，等待人工/G2 介入。"
+                        )
+                        logger.warning(
+                            "L3 autorun stopped retrying item [project=%s group=%s task=%s retries=%s]",
+                            project_id, target_gid, tid, retries_used,
+                        )
+                        continue
+                    claim_body: Dict[str, Any] = {
+                        "spec_version": spec_version,
+                        "group_id": target_gid,
+                        "authorization_id": auth_id,
+                        "task_id": tid,
+                        "expected_revision": item["state_revision"],
+                        "command_id": str(uuid4()),
+                    }
+                    if retry_failure:
+                        claim_body["autorun_retry"] = True
                     try:
                         snap = self.apply_command(
                             project_id,
                             "claim",
-                            {
-                                "spec_version": spec_version,
-                                "group_id": target_gid,
-                                "authorization_id": auth_id,
-                                "task_id": tid,
-                                "expected_revision": item["state_revision"],
-                                "command_id": str(uuid4()),
-                            },
+                            claim_body,
                             allow_live=allow_live,
                         )
                         steps.append({"action": "claim", "task_id": tid})
@@ -577,6 +624,7 @@ class StandaloneExecutionRuntime:
             "group_id": target_gid,
             "delivered": delivered,
             "errors": errors,
+            "stopped_reason": stopped_reason,
         }
 
     def list_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:

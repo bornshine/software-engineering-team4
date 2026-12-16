@@ -6,8 +6,22 @@ from base64 import b64decode, b64encode
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from se_contracts.hashing import TEXT_SUFFIXES
+from se_contracts.hashing import TEXT_SUFFIXES as CONTRACT_TEXT_SUFFIXES
 from se_contracts.protocol import ArtifactBlobStore, decode_artifact_entry, encode_artifact_entry
+
+#: 可读源码/文本产物后缀。se_contracts.hashing.TEXT_SUFFIXES 只覆盖受管契约文本，
+#: 这里额外覆盖前端/引擎源码，使 AI 验收与前端预览都能直接读取正文。
+TEXT_SUFFIXES = set(CONTRACT_TEXT_SUFFIXES) | {
+    ".html", ".htm", ".css", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+    ".svg", ".gd", ".tscn", ".tres", ".godot", ".sh", ".toml", ".ini",
+    ".cfg", ".xml", ".csv", ".py", ".jsonc", ".vue", ".svelte",
+}
+#: 单个文本文件内联 `text` 的最大字符数；超过时截断并保留完整 content_b64。
+TEXT_EMBED_MAX_CHARS = 64 * 1024
+
+
+def is_text_path(path: str) -> bool:
+    return Path(str(path or "")).suffix.lower() in TEXT_SUFFIXES
 
 
 def artifact_file(
@@ -18,13 +32,29 @@ def artifact_file(
     blob_store: Optional[ArtifactBlobStore] = None,
     force_external: bool = False,
 ) -> Dict[str, Any]:
-    if Path(path).suffix.lower() in TEXT_SUFFIXES:
-        entry: Dict[str, Any] = {"path": path, "sha256": sha256, "text": raw.decode("utf-8"), "bytes": len(raw)}
-        if blob_store is not None and force_external:
-            ref = blob_store.put_bytes(raw)
-            entry["storage_ref"] = ref["storage_ref"]
-            entry["raw_sha256"] = ref["sha256"]
-        return entry
+    if is_text_path(path):
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            decoded = None
+        if decoded is not None:
+            truncated = len(decoded) > TEXT_EMBED_MAX_CHARS
+            entry: Dict[str, Any] = {
+                "path": path,
+                "sha256": sha256,
+                "text": decoded[:TEXT_EMBED_MAX_CHARS],
+                "bytes": len(raw),
+            }
+            if truncated:
+                entry["text_truncated"] = True
+                entry["text_chars"] = len(decoded)
+                # 保留完整内容以便哈希校验/下载/远端外置不丢失数据。
+                entry["content_b64"] = b64encode(raw).decode("ascii")
+            if blob_store is not None and force_external:
+                ref = blob_store.put_bytes(raw)
+                entry["storage_ref"] = ref["storage_ref"]
+                entry["raw_sha256"] = ref["sha256"]
+            return entry
     if blob_store is not None and (force_external or len(raw) > 256 * 1024):
         encoded = encode_artifact_entry(path, sha256, raw, blob_store=blob_store, force_external=True)
         encoded["bytes"] = len(raw)
@@ -33,10 +63,38 @@ def artifact_file(
 
 
 def artifact_bytes(entry: Dict[str, Any], *, blob_store: Optional[ArtifactBlobStore] = None) -> bytes:
-    if "text" in entry and entry["text"] is not None:
-        return entry["text"].encode("utf-8")
-    if "content_b64" in entry or "storage_ref" in entry:
+    if entry.get("content_b64") is not None:
+        return b64decode(entry["content_b64"])
+    if entry.get("base64") is not None:
+        return b64decode(entry["base64"])
+    if entry.get("text") is not None and not entry.get("text_truncated"):
+        return str(entry["text"]).encode("utf-8")
+    if entry.get("storage_ref"):
         return decode_artifact_entry(entry, blob_store=blob_store)
+    if entry.get("text") is not None:
+        # 截断文本且无完整内容可恢复时的最佳努力（旧数据兼容）。
+        return str(entry["text"]).encode("utf-8")
     if "bytes_b64" in entry:
         return b64decode(entry["bytes_b64"])
     raise ValueError(f"Unsupported artifact entry format: {entry.get('path')}")
+
+
+def artifact_text_excerpt(
+    entry: Dict[str, Any],
+    *,
+    limit: int = 4000,
+    blob_store: Optional[ArtifactBlobStore] = None,
+) -> str:
+    """Return readable text excerpt for review, falling back to decoding base64 payloads."""
+    text = entry.get("text")
+    if isinstance(text, str) and text:
+        return text[:limit]
+    if not (is_text_path(str(entry.get("path") or "")) or "text" in entry):
+        return ""
+    if entry.get("content_b64") is None and entry.get("base64") is None and not entry.get("storage_ref"):
+        return ""
+    try:
+        raw = artifact_bytes(entry, blob_store=blob_store)
+    except Exception:
+        return ""
+    return raw.decode("utf-8", errors="replace")[:limit]

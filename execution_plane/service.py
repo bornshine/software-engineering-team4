@@ -29,7 +29,7 @@ from se_contracts.state_owner import utc_now_iso
 from se_contracts.write_scope import is_path_allowed
 
 from .ai import MAX_CALL_TIMEOUT, Calls, ExecutionAiRunner, Roster, materialize, validated_roster
-from .artifacts import artifact_bytes, artifact_file
+from .artifacts import artifact_bytes, artifact_file, artifact_text_excerpt
 from .capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
 from .config import DISCIPLINES
 from .mock_producer import MockWorker, mock_output_paths
@@ -49,6 +49,35 @@ logger = logging.getLogger("execution_plane.service")
 def require(condition, message):
     if not condition:
         raise OrchestratorError("ERR_EXEC_CONFLICT", message)
+
+
+def _feedback_list(value) -> list:
+    """Normalize persisted item feedback into list[str] (legacy data may be a plain str)."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        return [text] if text else []
+    if isinstance(value, (list, tuple)):
+        out = []
+        for entry in value:
+            if isinstance(entry, str):
+                text = entry.strip()
+                if text:
+                    out.append(text)
+            elif isinstance(entry, dict):
+                text = entry.get("reason") or entry.get("detail")
+                if not text:
+                    text = json.dumps(entry, ensure_ascii=False)
+                out.append(str(text))
+            elif entry is not None:
+                out.append(str(entry))
+        return out
+    return [str(value)]
+
+
+def _feedback_text(value) -> str:
+    return "；".join(_feedback_list(value))
 
 
 def _roster_mode(roster) -> str:
@@ -367,15 +396,17 @@ class ExecutionService:
                     for item in g["items"].values():
                         if item["task_id"] in target_tasks or item.get("source_task_id") in target_tasks:
                             item["state"] = "REJECTED_BY_GOD"
-                            item["feedback"] = reason
+                            item["feedback"] = _feedback_list(reason)
                             item["claim"] = None
+                            item["autorun_retry_count"] = 0
+                            item.pop("last_ai_error", None)
                             item["state_revision"] += 1
                             hit = True
                     if hit:
-                        self._invalidate_candidate(db, key, g)
                         if g.get("delivery"):
                             g.setdefault("revoked_deliveries", []).append({**g["delivery"], "revoked_at": utc_now_iso(), "reason": reason})
                             g["delivery"] = None
+                        self._invalidate_candidate(db, key, g)
                         g["state_revision"] += 1
             else:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"未知控制指令: {ctrl_action}")
@@ -397,7 +428,11 @@ class ExecutionService:
         group = plan["dispatched"].get(gid)
         active = self._confirmed_active(session, plan)
         if kind == "group_dispatched":
-            require(group is None and not session.parent_version, "已有授权或规格升级，请使用新的试点通道。")
+            replaced_group = group
+            require(
+                not session.parent_version and (group is None or self._redispatchable_group(group)),
+                "已有授权或规格升级，请使用新的试点通道。",
+            )
             require(event["emitted_by"] == "orchestrator" and not self._group_waiting(session, draft["groups"][gid], active),
                     "授权方或上游生效回执不符。")
             self._require_unowned_tasks(session, [draft["groups"][gid]])
@@ -456,6 +491,8 @@ class ExecutionService:
                         and attachment == self._grant_fields(authorized_context, group, entry),
                         "E1 规格、计划修订、契约或写域不一致。")
                 group["remote_context_sha256"] = attachment["context_sha256"]
+            if replaced_group is not None:
+                self._apply_rework_carryover(group, replaced_group)
             plan["dispatched"][gid] = group
         else:
             require(group is not None and sequence > group.get("remote_event_seq", 0)
@@ -747,7 +784,9 @@ class ExecutionService:
             item = group["items"][tid]
             if item["state"] in {"WAITING_DISPOSITION", "ABANDONED"}:
                 continue
-            item.update(claim=None, feedback=rework["note"] or "G4 封版退回")
+            item.update(claim=None, feedback=_feedback_list(rework["note"] or "G4 封版退回"))
+            item["autorun_retry_count"] = 0
+            item.pop("last_ai_error", None)
             self._transition(db, key, group, item, "QUEUED", rework["decided_by"], rework_id=rework["rework_id"])
         self._emit(db, key, group, "release_delivery_revoked", {
             "rework_id": rework["rework_id"], "affected_items": sorted(affected),
@@ -815,7 +854,8 @@ class ExecutionService:
                  (dispatched[gid]["delivery"] or {}).get("status", "DISPATCHED")) if gid in dispatched
                 else "OWNERSHIP_BLOCKED" if entry_ownership else "BLOCKED" if missing
                 else "WAITING_AUTHORIZATION" if role == "execution" else "READY",
-                "can_dispatch": (role != "execution" and not missing and not waiting_capacity and not frozen_by and gid not in dispatched
+                "can_dispatch": (role != "execution" and not missing and not waiting_capacity and not frozen_by
+                                 and (gid not in dispatched or self._redispatchable_group(dispatched.get(gid)))
                                  and not entry_ownership and not plan_error
                                  and dispatch_blocker(session, allow_bootstrap=(entry.get("group_kind") == "bootstrap")) is None),
             })
@@ -1164,9 +1204,12 @@ class ExecutionService:
                 return {**self._snapshot(db, key, session, bundle), "replayed": False}
             if action == "dispatch":
                 entry_hint = draft["groups"].get(body.get("group_id")) if body.get("group_id") else None
+                dispatched_now = (plan or {}).get("dispatched", {})
                 allow_boot = (
                     (entry_hint is not None and entry_hint.get("group_kind") == "bootstrap")
-                    or any(g.get("group_kind") == "bootstrap" and g["group_id"] not in (plan or {}).get("dispatched", {})
+                    or any(g.get("group_kind") == "bootstrap"
+                           and (g["group_id"] not in dispatched_now
+                                or self._redispatchable_group(dispatched_now.get(g["group_id"])))
                            for g in draft["groups"].values())
                 )
                 require(dispatch_blocker(session, allow_bootstrap=allow_boot) is None, "请先通过 G1、完成 TECH-001 并恢复编排。")
@@ -1181,7 +1224,9 @@ class ExecutionService:
                 gid = checked_ai["group_id"] if checked_ai is not None else body.get("group_id")
                 freezes = {gid for block in active_freezes(plan) for gid in block["affected_groups"]}
                 if gid is None:
-                    eligible = [entry for entry in plan["groups"].values() if entry["group_id"] not in plan["dispatched"]
+                    eligible = [entry for entry in plan["groups"].values()
+                                if (entry["group_id"] not in plan["dispatched"]
+                                    or self._redispatchable_group(plan["dispatched"].get(entry["group_id"])))
                                 and entry["group_id"] not in freezes and not group_blockers(session, entry, active)]
                     if eligible:
                         unowned = [entry for entry in eligible if not self._ownership_blocker(session, [entry])]
@@ -1190,7 +1235,9 @@ class ExecutionService:
                         gid = next((entry["group_id"] for entry in unowned
                                     if not capacity_reasons(before_capacity, group_disciplines(entry))), unowned[0]["group_id"])
                 entry = plan["groups"].get(gid) if isinstance(gid, str) else None
-                require(entry is not None and gid not in plan["dispatched"], "执行组不存在、尚未就绪或已派发。")
+                existing_group = plan["dispatched"].get(gid) if entry is not None else None
+                require(entry is not None and (existing_group is None or self._redispatchable_group(existing_group)),
+                        "执行组不存在、尚未就绪或已派发。")
                 self._require_unowned_tasks(session, [entry])
                 waiting = capacity_reasons(before_capacity, group_disciplines(entry))
                 require(not waiting, "容量背压：" + "、".join(waiting))
@@ -1201,7 +1248,9 @@ class ExecutionService:
                     roster.ensure_ready()
                     eligible = [candidate for candidate in plan["groups"].values()
                                 if (body.get("group_id") is None or candidate["group_id"] == gid)
-                                and candidate["group_id"] not in (plan["dispatched"].keys() | freezes)
+                                and candidate["group_id"] not in freezes
+                                and (candidate["group_id"] not in plan["dispatched"]
+                                     or self._redispatchable_group(plan["dispatched"].get(candidate["group_id"])))
                                 and not self._ownership_blocker(session, [candidate])
                                 and not group_blockers(session, candidate, active)
                                 and not capacity_reasons(before_capacity, group_disciplines(candidate))]
@@ -1213,6 +1262,8 @@ class ExecutionService:
                         "plan_pin": (plan["revision_seq"], plan["graph_sha256"])}}
                 group = self._dispatch(session, bundle, plan, entry, active)
                 self._carry_delta(db, key, session, bundle, plan, group)
+                if existing_group is not None:
+                    self._apply_rework_carryover(group, existing_group)
                 plan["dispatched"][gid] = group
                 before = []
                 attachment = self._grant_fields(session, group, entry) if role else None
@@ -1469,6 +1520,55 @@ class ExecutionService:
             raise OrchestratorError("ERR_EXEC_CONFLICT", blocker["message"], {"task_ids": blocker["task_ids"]})
 
     @staticmethod
+    def _redispatchable_group(group) -> bool:
+        """Whether an existing authorization may be replaced by a fresh E1 dispatch.
+
+        Only reworkable/rejected groups qualify; active, delivered, accepted,
+        milestone-active, abandoned or pending-review groups still conflict.
+        """
+        if not isinstance(group, dict) or group.get("abandoned") or group.get("pending_review"):
+            return False
+        delivery = group.get("delivery") or {}
+        status = delivery.get("status") if isinstance(delivery, dict) else None
+        if status in {"MILESTONE_ACTIVE", "TECH_ACCEPTED", "DELIVERED", "DELIVERED_TO_E8"}:
+            return False
+        if status in {"TECH_REJECTED", "REWORK_REQUESTED"}:
+            return True
+        if group.get("candidate"):
+            return False
+        items = group.get("items") or {}
+        active_states = {"EXECUTING", "SUBMITTED", "SCREENING", "PENDING_GOD", "WAITING_DISPOSITION"}
+        if any(item.get("state") in active_states for item in items.values()):
+            return False
+        if group.get("revoked_deliveries"):
+            return True
+        return any(item.get("state") in {"REJECTED_BY_GOD", "SCREEN_REJECTED"} for item in items.values())
+
+    @staticmethod
+    def _apply_rework_carryover(new_group, old_group):
+        """Preserve rework guidance/version history while resetting claims and state."""
+        old_manifest = old_group.get("manifest") or {}
+        old_auth = old_manifest.get("authorization_id")
+        superseded = list(old_group.get("superseded_authorizations") or [])
+        if old_auth and old_auth not in superseded:
+            superseded.append(old_auth)
+        new_group["superseded_authorizations"] = superseded
+        new_group["authorization_epoch"] = int(old_group.get("authorization_epoch") or 1) + 1
+        old_items = old_group.get("items") or {}
+        for tid, item in (new_group.get("items") or {}).items():
+            old_item = old_items.get(tid)
+            if not isinstance(old_item, dict):
+                continue
+            feedback = _feedback_list(old_item.get("feedback"))
+            if feedback:
+                item["feedback"] = feedback
+            versions = old_item.get("versions")
+            if isinstance(versions, list) and versions:
+                item["versions"] = list(versions)
+            item["autorun_retry_count"] = 0
+        return new_group
+
+    @staticmethod
     def _dispatch(session, bundle, plan, entry, active):
         group_id = entry["group_id"]
         source_ids = set(entry["task_ids"])
@@ -1538,8 +1638,8 @@ class ExecutionService:
             "checkpoint": entry["checkpoint"], "upstream": upstream,
             "snapshot_seq": 0, "state_revision": 1, "candidate": None, "delivery": None,
             "items": {tid: {**item, "state": "QUEUED", "state_revision": 0, "generation": 0,
-                            "versions": [], "claim": None, "feedback": "",
-                            "god_reject_count": 0, "machine_gap_count": 0}
+                            "versions": [], "claim": None, "feedback": [],
+                            "god_reject_count": 0, "machine_gap_count": 0, "autorun_retry_count": 0}
                       for tid, item in items.items()},
         }
         for tid, fingerprint in fingerprint_items(group).items():
@@ -1580,6 +1680,8 @@ class ExecutionService:
         if action == "claim":
             require(self._can_claim(group, item), "前置审批未完成，或子项已有有效领取。")
             item["generation"] += 1
+            if body.get("autorun_retry"):
+                item["autorun_retry_count"] = int(item.get("autorun_retry_count") or 0) + 1
             item["claim"] = {
                 "generation": item["generation"], "token": str(uuid4()),
                 "expires_at": time.time() + CLAIM_SECONDS,
@@ -1587,7 +1689,7 @@ class ExecutionService:
             self._emit(db, key, group, "item_authorized", {
                 "task_id": task_id, "write_scope": item["write_scope"],
                 "source_task_id": item["source_task_id"], "generation": item["generation"],
-                "previous_feedback": item["feedback"],
+                "previous_feedback": _feedback_list(item.get("feedback")),
             }, "orchestrator", "orchestrator")
             self._transition(db, key, group, item, "EXECUTING", "deterministic_mock", generation=item["generation"])
         elif action == "submit":
@@ -1647,7 +1749,12 @@ class ExecutionService:
             if not passed:
                 item["machine_gap_count"] += 1
                 if checked_ai is not None:
-                    item["feedback"] = " · ".join(check["detail"] for check in artifact["checks"] if check["result"] != "PASS")
+                    item["feedback"] = _feedback_list(
+                        " · ".join(check["detail"] for check in artifact["checks"] if check["result"] != "PASS")
+                    )
+            else:
+                item["autorun_retry_count"] = 0
+                item.pop("last_ai_error", None)
             target = ("PENDING_GOD" if human_review(item) else "APPROVED") if passed else "SCREEN_REJECTED"
             self._transition(db, key, group, item, target, "execution", checks=artifact["checks"])
         else:
@@ -1661,7 +1768,10 @@ class ExecutionService:
             feedback = str(body.get("reason", "")).strip()
             require(action != "reject" or feedback, "请填写打回原因。")
             require(len(feedback) <= 2000, "审批说明最多 2000 字。")
-            item["feedback"] = feedback
+            item["feedback"] = _feedback_list(feedback)
+            item["autorun_retry_count"] = 0
+            if action == "reject":
+                item.pop("last_ai_error", None)
             target = {"approve": "APPROVED", "reject": "REJECTED_BY_GOD", "revoke": "PENDING_GOD"}[action]
             self._transition(db, key, group, item, target, "human_director", reason=feedback)
             if action == "reject":
@@ -1696,7 +1806,7 @@ class ExecutionService:
         warning = {
             "task_id": item["task_id"], "level": level, "round": item.get("reject_round", 1),
             "round_rejects": count, "ledger_seq": item["god_reject_count"],
-            "god_reject_count": item["god_reject_count"], "reason": item["feedback"],
+            "god_reject_count": item["god_reject_count"], "reason": _feedback_text(item.get("feedback")),
             "task_blocked": level == 3, "affected_items": affected_items,
             "affected_tasks": affected_tasks, "affected_groups": affected_groups,
         }
@@ -1725,7 +1835,9 @@ class ExecutionService:
             if block.get("frozen_at"):
                 self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": False})
             if action == "retryround":
-                item.update(reject_round=block["round"] + 1, round_rejects=0, feedback=reason, claim=None)
+                item.update(reject_round=block["round"] + 1, round_rejects=0,
+                            feedback=_feedback_list(reason), claim=None, autorun_retry_count=0)
+                item.pop("last_ai_error", None)
                 self._transition(db, key, group, item, "REJECTED_BY_GOD", "human_director", new_round=item["reject_round"])
             else:
                 group["abandoned"] = {"task_id": task_id, "block_id": block["block_id"], "reason": reason}
@@ -1791,7 +1903,9 @@ class ExecutionService:
             self._invalidate_candidate(db, key, group)
         else:
             item = group["items"][task_id]
-            item["feedback"] = order["reason"]
+            item["feedback"] = _feedback_list(order["reason"])
+            item["autorun_retry_count"] = 0
+            item.pop("last_ai_error", None)
             item["claim"] = None
             self._transition(db, key, group, item, "REJECTED_BY_GOD", "human_director", review_id=order["review_id"])
             self._invalidate_dependents(db, key, group, item)
@@ -1813,7 +1927,7 @@ class ExecutionService:
                 payload = {"source_task_id": item["source_task_id"], "source_version": source["version"],
                            "source_sha256": source["sha256"], "references": references}
                 ctx = {"task_id": item["task_id"], "acceptance_criteria": item["acceptance_criteria"],
-                       "source": payload, "previous_feedback": item["feedback"]}
+                       "source": payload, "previous_feedback": _feedback_list(item.get("feedback"))}
                 landing = ({"implementation_notes": calls.note(calls.call(
                     agent, '编写运行时索引接入说明。返回 {"summary":"..."}，仅使用给定文件与摘要。', ctx
                 ).get("summary"))} if live_producer else {})
@@ -1833,7 +1947,7 @@ class ExecutionService:
                     )
                     scenarios = [scenario.model_dump(mode="json") for scenario in authored]
                 ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
-                prev_fb = list(item["feedback"])
+                prev_fb = _feedback_list(item.get("feedback"))
                 if item.get("versions"):
                     last_checks = item["versions"][-1].get("checks") or []
                     for chk in last_checks:
@@ -1847,7 +1961,8 @@ class ExecutionService:
                 ctx["runtime_limits"]["per_attempt_call_cap"] = budget["per_attempt_call_cap"]
                 if live_producer:
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
-                        {"path": f["path"], "sha256": f["sha256"], "text_excerpt": f.get("text", "")[:2000]}
+                        {"path": f["path"], "sha256": f["sha256"],
+                         "text_excerpt": artifact_text_excerpt(f, limit=2000)}
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
                     result = calls.call(agent,
                         '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
@@ -1886,9 +2001,13 @@ class ExecutionService:
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
         if reviewer and all(check["result"] == "PASS" for check in checks):
             review_input = {"task": ctx, "artifact_sha256": stable_json_sha256(declared),
-                            "files": [{"path": f["path"], "sha256": f["sha256"],
-                                       "text_excerpt": f.get("text", "")[:4000], "binary_bytes": f.get("bytes")}
-                                      for f in files],
+                            "files": [{
+                                "path": f["path"],
+                                "sha256": f["sha256"],
+                                "text_excerpt": artifact_text_excerpt(f, limit=4000),
+                                "binary_bytes": f.get("bytes"),
+                                **({"text_truncated": True} if f.get("text_truncated") else {}),
+                            } for f in files],
                             "checks": [{"check_id": c["check_id"], "result": c["result"]} for c in checks]}
             if reviewer.adapter == "mock":
                 review = {"passed": all(check["result"] == "PASS" for check in checks), "reason": "Mock 验收依据确定性检查结果。"}

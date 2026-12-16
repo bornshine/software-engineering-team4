@@ -45,6 +45,25 @@ from se_contracts.schemas import OrchestratorError
 from se_contracts.state_owner import utc_now_iso
 
 
+def _resolve_event_identity(
+    event_type: str,
+    payload: Dict[str, Any],
+    actor: str,
+) -> Tuple[str, Dict[str, Any]]:
+    """Keep the protocol issuer fixed for control events while preserving audit actor.
+
+    L3 requires ``emitted_by == "orchestrator"`` for every ``execution_control``
+    event. Any human actor passed by callers is recorded in ``payload.decided_by``
+    instead of the envelope issuer.
+    """
+    if event_type != "execution_control":
+        return actor, payload
+    decided_by = str(actor or "orchestrator")
+    if decided_by != "orchestrator" and isinstance(payload, dict) and "decided_by" not in payload:
+        payload = {**payload, "decided_by": decided_by}
+    return "orchestrator", payload
+
+
 class ExecutionChannel:
     """Abstract L2 -> L3 / L3 -> L2 protocol channel."""
 
@@ -93,6 +112,7 @@ class InMemoryExecutionChannel(ExecutionChannel):
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
     ) -> Dict[str, Any]:
+        emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
         self._seq += 1
         event = {
             "event_id": str(uuid4()),
@@ -102,7 +122,7 @@ class InMemoryExecutionChannel(ExecutionChannel):
             "project_id": project_id,
             "spec_version": spec_version,
             "emitted_at": utc_now_iso(),
-            "emitted_by": actor,
+            "emitted_by": emitted_by,
             "payload": payload,
         }
         record = {"sequence": self._seq, "event": event, "attachment": attachment or {}}
@@ -203,6 +223,7 @@ class SpoolExecutionChannel(ExecutionChannel):
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
     ) -> Dict[str, Any]:
+        emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
         self._seq += 1
         self._seq_file.write_text(str(self._seq), encoding="utf-8")
         event = {
@@ -213,7 +234,7 @@ class SpoolExecutionChannel(ExecutionChannel):
             "project_id": project_id,
             "spec_version": spec_version,
             "emitted_at": utc_now_iso(),
-            "emitted_by": actor,
+            "emitted_by": emitted_by,
             "payload": payload,
         }
         msg = {
@@ -425,6 +446,7 @@ class HttpExecutionChannel(ExecutionChannel):
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
     ) -> Dict[str, Any]:
+        emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
         event = {
             "event_id": str(uuid4()),
             "event_type": event_type,
@@ -433,7 +455,7 @@ class HttpExecutionChannel(ExecutionChannel):
             "project_id": project_id,
             "spec_version": spec_version,
             "emitted_at": utc_now_iso(),
-            "emitted_by": actor,
+            "emitted_by": emitted_by,
             "payload": payload,
         }
         wire_attachment = self._inline_attachment(attachment)

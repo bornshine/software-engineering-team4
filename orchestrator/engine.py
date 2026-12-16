@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import threading
 import traceback
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from uuid import uuid4
 import yaml
 
@@ -703,15 +703,13 @@ class OrchestratorEngine:
         old_state = self._load_e1_e8_state(session, old_bundle)
 
         # Notify L3 to drain in-flight tasks for the old spec via E1_CONTROL(REVOKE_SPEC)
-        self.channel.send_event(
+        self._send_execution_control(
             session.project_id,
             session.spec_version,
-            "execution_control",
-            build_control_event_payload(
-                action="REVOKE_SPEC",
-                reason=f"Delta upgrade {session.spec_version} -> {new_bundle.manifest.spec_version}",
-                target_spec_version=session.spec_version,
-            ),
+            action="REVOKE_SPEC",
+            reason=f"Delta upgrade {session.spec_version} -> {new_bundle.manifest.spec_version}",
+            decided_by="orchestrator",
+            target_spec_version=session.spec_version,
         )
 
         report, _ = reconcile_delta_upgrade(
@@ -745,6 +743,42 @@ class OrchestratorEngine:
     # -----------------------------------------------------------------------
     # Gates G1 ~ G4
     # -----------------------------------------------------------------------
+
+    def _send_execution_control(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        action: str,
+        reason: str = "",
+        decided_by: str = "orchestrator",
+        target_spec_version: Optional[str] = None,
+        target_group_ids: Optional[Iterable[str]] = None,
+        target_task_ids: Optional[Iterable[str]] = None,
+        budget_remaining: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Send an L3 control instruction with a fixed protocol issuer.
+
+        The envelope ``emitted_by`` is always ``"orchestrator"`` because L3
+        enforces that only the orchestrator may issue control instructions.
+        The human decision-maker stays auditable in ``payload.decided_by``.
+        """
+        payload = build_control_event_payload(
+            action=action,
+            reason=reason,
+            target_spec_version=target_spec_version,
+            target_group_ids=target_group_ids,
+            target_task_ids=target_task_ids,
+            budget_remaining=budget_remaining,
+        )
+        payload["decided_by"] = str(decided_by or "orchestrator")
+        return self.channel.send_event(
+            project_id,
+            spec_version,
+            "execution_control",
+            payload,
+            actor="orchestrator",
+        )
 
     def apply_gate_decision(self, project_id: str, gate: str, body: Dict[str, Any]) -> SessionState:
         gate = gate.upper()
@@ -862,16 +896,13 @@ class OrchestratorEngine:
                     task.attempts_failed = 0
                     task.attempt_epoch += 1
                     add_rework_delay(task, self.config)
-                    self.channel.send_event(
+                    self._send_execution_control(
                         project_id,
                         session.spec_version,
-                        "execution_control",
-                        build_control_event_payload(
-                            action="REWORK_TASK",
-                            reason=guidance,
-                            target_task_ids=[task_id],
-                        ),
-                        actor=actor,
+                        action="REWORK_TASK",
+                        reason=guidance,
+                        decided_by=actor,
+                        target_task_ids=[task_id],
                     )
                 elif action == "approve_spot_check":
                     if task.decision_kind != DecisionKind.SPOT_CHECK:
@@ -1097,17 +1128,14 @@ class OrchestratorEngine:
                     self._save_e1_e8_state(project_id, state)
                     session.qa_final_report_ref = None
                     session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
-                    self.channel.send_event(
+                    self._send_execution_control(
                         project_id,
                         session.spec_version,
-                        "execution_control",
-                        build_control_event_payload(
-                            action="REWORK_TASK",
-                            reason=note or "G4 封版审阅退回返工",
-                            target_group_ids=affected_groups,
-                            target_task_ids=sorted(closure),
-                        ),
-                        actor=actor,
+                        action="REWORK_TASK",
+                        reason=note or "G4 封版审阅退回返工",
+                        decided_by=actor,
+                        target_group_ids=affected_groups,
+                        target_task_ids=sorted(closure),
                     )
                     self._refresh_dependencies_locked(session)
                     session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
@@ -1175,11 +1203,12 @@ class OrchestratorEngine:
                 exhausted, exhaustion_reason = self._budget_usage_exhausted(session.budget)
                 if exhausted:
                     session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
-                    self.channel.send_event(
+                    self._send_execution_control(
                         project_id,
                         session.spec_version,
-                        "execution_control",
-                        build_control_event_payload(action="PAUSE", reason=exhaustion_reason),
+                        action="PAUSE",
+                        reason=exhaustion_reason,
+                        decided_by="orchestrator",
                     )
                     self.store.save_session(session)
                     self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": exhaustion_reason})
@@ -1559,11 +1588,12 @@ class OrchestratorEngine:
                     exhausted, reason = self._budget_usage_exhausted(session.budget)
                     if exhausted and session.project_state == ProjectState.RUNNING:
                         session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
-                        self.channel.send_event(
+                        self._send_execution_control(
                             project_id,
                             session.spec_version,
-                            "execution_control",
-                            build_control_event_payload(action="PAUSE", reason=reason),
+                            action="PAUSE",
+                            reason=reason,
+                            decided_by="orchestrator",
                         )
                         self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": reason})
                 if eid:
@@ -2148,7 +2178,7 @@ class OrchestratorEngine:
                 result["l2_error"] = l2_error
             return result
 
-    def control(self, project_id: str, action: str) -> Dict[str, Any]:
+    def control(self, project_id: str, action: str, *, actor: str = "human_director") -> Dict[str, Any]:
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
@@ -2159,11 +2189,12 @@ class OrchestratorEngine:
                     session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
                 state["paused_by_control"] = True
                 self._save_e1_e8_state(project_id, state)
-                self.channel.send_event(
+                self._send_execution_control(
                     project_id,
                     session.spec_version,
-                    "execution_control",
-                    build_control_event_payload(action="PAUSE", reason="人类导演手动暂停"),
+                    action="PAUSE",
+                    reason="人类导演手动暂停",
+                    decided_by=actor,
                 )
                 self.store.save_session(session)
                 self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": session.project_state.value})
@@ -2174,22 +2205,24 @@ class OrchestratorEngine:
                     session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
                 state["paused_by_control"] = False
                 self._save_e1_e8_state(project_id, state)
-                self.channel.send_event(
+                self._send_execution_control(
                     project_id,
                     session.spec_version,
-                    "execution_control",
-                    build_control_event_payload(action="RESUME", reason="恢复编排派单"),
+                    action="RESUME",
+                    reason="恢复编排派单",
+                    decided_by=actor,
                 )
                 self.store.save_session(session)
                 self._emit(session, "PROJECT_STATE_CHANGED", payload={"project_state": session.project_state.value})
                 return {"project_state": session.project_state.value}
 
             if action == "cancel_running":
-                self.channel.send_event(
+                self._send_execution_control(
                     project_id,
                     session.spec_version,
-                    "execution_control",
-                    build_control_event_payload(action="REVOKE_SPEC", reason="取消所有在途执行任务"),
+                    action="REVOKE_SPEC",
+                    reason="取消所有在途执行任务",
+                    decided_by=actor,
                 )
                 for gid, rec in state["dispatched"].items():
                     group_entry = state["plan"]["groups"].get(gid) or {}
