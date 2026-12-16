@@ -13,6 +13,7 @@ Strictly decoupled from L3 Execution Plane:
 from __future__ import annotations
 
 from collections import deque
+from functools import wraps
 import json
 import logging
 from pathlib import Path
@@ -77,6 +78,45 @@ from .workspace_manager import WorkspaceManager
 logger = logging.getLogger("orchestrator.engine")
 
 
+def _serialized_operation(name: str):
+    """Reject concurrent long-running mutations for the same project."""
+
+    def decorator(func):
+        @wraps(func)
+        def wrapper(self, project_id: str, *args: Any, **kwargs: Any):
+            with self._lock:
+                active = self._active_operations.get(project_id)
+                if active:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT",
+                        f"项目 {project_id} 正在执行 {active}，请等待其完成后再试。",
+                        {"active_operation": active},
+                    )
+                self._active_operations[project_id] = name
+            try:
+                return func(self, project_id, *args, **kwargs)
+            finally:
+                with self._lock:
+                    if self._active_operations.get(project_id) == name:
+                        self._active_operations.pop(project_id, None)
+
+        return wrapper
+
+    return decorator
+
+
+def _qa_report_has_not_run(report: Dict[str, Any]) -> bool:
+    l1 = report.get("l1_report")
+    if isinstance(l1, dict):
+        records = l1.get("check_records")
+        if isinstance(records, list) and any(
+            isinstance(rec, dict) and rec.get("result") == "NOT_RUN" for rec in records
+        ):
+            return True
+    build_smoke = report.get("build_smoke")
+    return isinstance(build_smoke, dict) and build_smoke.get("result") == "NOT_RUN"
+
+
 class OrchestratorEngine:
     """Pure L2 Control & Independent Verification Engine."""
 
@@ -109,6 +149,7 @@ class OrchestratorEngine:
 
         self.channel: ExecutionChannel = channel or self._init_channel(state_root)
         self._lock = threading.RLock()
+        self._active_operations: Dict[str, str] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
         self._sse_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._runtime_status: Dict[str, Dict[str, Any]] = {}
@@ -557,6 +598,9 @@ class OrchestratorEngine:
         except IntegrationError as exc:
             raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
 
+        old_bundle = self._get_bundle(session)
+        old_state = self._load_e1_e8_state(session, old_bundle)
+
         # Notify L3 to drain in-flight tasks for the old spec via E1_CONTROL(REVOKE_SPEC)
         self.channel.send_event(
             session.project_id,
@@ -569,7 +613,6 @@ class OrchestratorEngine:
             ),
         )
 
-        old_bundle = self._get_bundle(session)
         report, _ = reconcile_delta_upgrade(
             session,
             old_bundle,
@@ -579,6 +622,8 @@ class OrchestratorEngine:
             workspace_mgr=self.workspace_mgr,
             aux_warnings=warnings,
         )
+        for gid in list((old_state.get("dispatched") or {}).keys()):
+            self._release_group_budget_reservation(session, old_state, gid)
         self.store.save_session(session)
 
         # Rebuild E1 plan for the new spec version
@@ -648,10 +693,17 @@ class OrchestratorEngine:
                 if task is None:
                     raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
                 if action in ("rework", "retry"):
+                    if task.state not in (TaskStatus.FAILED, TaskStatus.WAITING_DECISION, TaskStatus.BLOCKED):
+                        raise OrchestratorError(
+                            "ERR_GATE_INVALID_STATE",
+                            f"任务 {task_id} 当前状态 {task.state.value} 不能发起返工/重试。",
+                        )
                     guidance = str(body.get("guidance") or note or "G2 人工裁定返工")
                     task.guidance_notes.append(guidance)
                     task.state = TaskStatus.READY
                     task.decision_kind = None
+                    task.attempts_failed = 0
+                    task.attempt_epoch += 1
                     add_rework_delay(task, self.config)
                     self.channel.send_event(
                         project_id,
@@ -697,6 +749,22 @@ class OrchestratorEngine:
                 else:
                     raise OrchestratorError("ERR_GATE_INVALID_ACTION", f"不支持的 G2 动作: {action}")
 
+                if action in ("rework", "retry", "rewrite_scenario"):
+                    state = self._load_e1_e8_state(session, bundle)
+                    changed_group = False
+                    for gid, group_entry in state["plan"]["groups"].items():
+                        if task_id not in (group_entry.get("task_ids") or []):
+                            continue
+                        rec = state["dispatched"].get(gid)
+                        if rec and rec.get("status") != "MILESTONE_ACTIVE":
+                            rec["status"] = "REWORK_REQUESTED"
+                            rec["revoked_at"] = utc_now_iso()
+                            state["pending_deliveries"].pop(gid, None)
+                            self._release_group_budget_reservation(session, state, gid)
+                            changed_group = True
+                    if changed_group:
+                        self._save_e1_e8_state(project_id, state)
+
                 self._refresh_dependencies_locked(session)
                 session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
                 session.gate_decisions.append(
@@ -708,6 +776,8 @@ class OrchestratorEngine:
 
             if gate == "G3":
                 task_id = str(body.get("task_id") or "")
+                if task_id and task_id not in session.tasks:
+                    raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
                 summary = str(body.get("summary") or note or "E8 独立验收发现需求缺陷")
                 requested_delta = str(body.get("requested_delta") or summary)
                 affected = list(body.get("affected_req_ids") or ([task_id] if task_id else []))
@@ -737,11 +807,41 @@ class OrchestratorEngine:
                     qa_task = session.tasks.get("QA-FINAL")
                     if not qa_task or qa_task.state != TaskStatus.SUCCEEDED:
                         raise OrchestratorError("ERR_GATE_NOT_READY", "QA-FINAL 尚未通过，禁止 G4 封版签字。")
+                    report_ref = session.qa_final_report_ref
+                    if not report_ref:
+                        raise OrchestratorError("ERR_GATE_NOT_READY", "缺少 QA-FINAL 验收报告，禁止 G4 封版签字。")
+                    project_root = self.store.project_dir(project_id).resolve()
+                    report_path = (project_root / report_ref).resolve()
+                    if not report_path.is_relative_to(project_root) or not report_path.is_file():
+                        raise OrchestratorError("ERR_GATE_NOT_READY", "QA-FINAL 验收报告不存在或路径非法。")
+                    qa_report = json.loads(report_path.read_text(encoding="utf-8"))
+                    _, report_head, report_tree, clean = self._git_head_and_tree(project_id)
+                    if not clean or not report_head:
+                        raise OrchestratorError("ERR_GATE_NOT_READY", "主工程工作区不干净或无法读取 HEAD，禁止 G4 封版。")
+                    if (
+                        qa_report.get("passed") is not True
+                        or qa_report.get("project_id") != project_id
+                        or qa_report.get("spec_version") != session.spec_version
+                        or qa_report.get("head_commit") != report_head
+                        or qa_report.get("head_tree") != report_tree
+                        or qa_task.last_commit != report_head
+                    ):
+                        raise OrchestratorError("ERR_GATE_NOT_READY", "QA-FINAL 验收报告未绑定当前主工程版本，请重新验收。")
+                    if not self.is_mock_mode() and (
+                        qa_report.get("verification_mode") != "real" or _qa_report_has_not_run(qa_report)
+                    ):
+                        raise OrchestratorError("ERR_GATE_NOT_READY", "生产验收报告必须来自真实检查且不得包含 NOT_RUN。")
                     state = self._load_e1_e8_state(session, bundle)
-                    unmerged = [
-                        gid for gid in state["plan"]["groups"]
-                        if (state["dispatched"].get(gid) or {}).get("status") != "MILESTONE_ACTIVE"
-                    ]
+                    unmerged = []
+                    for gid, grp in state["plan"]["groups"].items():
+                        if (state["dispatched"].get(gid) or {}).get("status") == "MILESTONE_ACTIVE":
+                            continue
+                        grp_tasks = [session.tasks[tid] for tid in grp.get("task_ids", []) if tid in session.tasks]
+                        if grp_tasks and all(
+                            t.state == TaskStatus.SKIPPED and t.skip.waiver is True for t in grp_tasks
+                        ):
+                            continue
+                        unmerged.append(gid)
                     if unmerged:
                         raise OrchestratorError("ERR_GATE_NOT_READY", f"存在尚未生效的执行组，禁止 G4 封版: {unmerged}")
                     git = self.workspace_mgr.git_for(project_id)
@@ -771,12 +871,15 @@ class OrchestratorEngine:
                         if t is not None:
                             t.state = TaskStatus.READY if tid in rejected_ids else TaskStatus.PENDING
                             t.decision_kind = None
+                            t.attempts_failed = 0
                             t.attempt_epoch += 1
                     for gid in affected_groups:
                         rec = state["dispatched"].get(gid)
                         if rec:
                             rec["status"] = "REWORK_REQUESTED"
                             rec["revoked_at"] = utc_now_iso()
+                            state["pending_deliveries"].pop(gid, None)
+                            self._release_group_budget_reservation(session, state, gid)
                     self._save_e1_e8_state(project_id, state)
                     session.qa_final_report_ref = None
                     session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
@@ -812,6 +915,41 @@ class OrchestratorEngine:
     # Pure Control Plane: E1 Dispatch -> Sync -> E8 Receive -> Milestone Activate -> QA-FINAL
     # -----------------------------------------------------------------------
 
+    def _max_attempts(self) -> int:
+        policy = self.config.get("policy") if isinstance(self.config, dict) else {}
+        try:
+            return max(1, int((policy or {}).get("max_attempts", 3)))
+        except (TypeError, ValueError):
+            return 3
+
+    def _task_satisfied(self, task: Optional[TaskRecord]) -> bool:
+        if task is None:
+            return False
+        return task.state == TaskStatus.SUCCEEDED or (
+            task.state == TaskStatus.SKIPPED and task.skip.waiver is True
+        )
+
+    def _budget_usage_exhausted(self, budget: BudgetState) -> Tuple[bool, str]:
+        if budget.cost_cap > 0 and budget.cost_used >= budget.cost_cap:
+            return True, f"项目费用已达上限 ({budget.cost_used:.4f} / {budget.cost_cap:.4f})"
+        if budget.calls_cap > 0 and budget.calls_used >= budget.calls_cap:
+            return True, f"模型调用次数已达上限 ({budget.calls_used} / {budget.calls_cap})"
+        return False, ""
+
+    def _release_group_budget_reservation(
+        self, session: SessionState, state: Dict[str, Any], group_id: str
+    ) -> None:
+        rec = (state.get("dispatched") or {}).get(group_id) or {}
+        reserved = rec.get("budget_reserved") or {}
+        if not reserved or reserved.get("settled"):
+            return
+        self.guard.settle_dispatch(
+            session.budget,
+            reserved_calls=int(reserved.get("calls", 0) or 0),
+            reserved_cost=float(reserved.get("cost", 0.0) or 0.0),
+        )
+        reserved["settled"] = True
+
     def dispatch_ready_groups(self, project_id: str, *, group_id: Optional[str] = None) -> Dict[str, Any]:
         """Lock QA acceptance scenarios for SYS tasks, then issue E1_DISPATCH authorizations to L3."""
         with self._lock:
@@ -820,16 +958,20 @@ class OrchestratorEngine:
                 raise OrchestratorError("ERR_PROJECT_NOT_RUNNING", f"项目处于 {session.project_state.value}，无法派发 E1。")
             ok_budget, budget_reason = self.guard.can_dispatch(session.budget)
             if not ok_budget:
-                session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
-                self.channel.send_event(
-                    project_id,
-                    session.spec_version,
-                    "execution_control",
-                    build_control_event_payload(action="PAUSE", reason=budget_reason),
-                )
-                self.store.save_session(session)
-                self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": budget_reason})
-                return {"dispatched_groups": [], "paused": True, "reason": budget_reason}
+                exhausted, exhaustion_reason = self._budget_usage_exhausted(session.budget)
+                if exhausted:
+                    session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
+                    self.channel.send_event(
+                        project_id,
+                        session.spec_version,
+                        "execution_control",
+                        build_control_event_payload(action="PAUSE", reason=exhaustion_reason),
+                    )
+                    self.store.save_session(session)
+                    self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": exhaustion_reason})
+                    return {"dispatched_groups": [], "paused": True, "reason": exhaustion_reason}
+                # 剩余预算已被在途组预留，暂停新派单但不要把项目误判为预算耗尽。
+                return {"dispatched_groups": [], "paused": False, "reason": budget_reason}
 
             bundle = self._get_bundle(session)
             state = self._load_e1_e8_state(session, bundle)
@@ -850,6 +992,13 @@ class OrchestratorEngine:
                 if cur and cur.get("status") not in ("TECH_REJECTED", "REWORK_REQUESTED"):
                     continue
                 if group_is_ready(session, entry, active_groups):
+                    max_attempts = self._max_attempts()
+                    if any(
+                        (session.tasks.get(tid) is not None)
+                        and session.tasks[tid].attempts_failed >= max_attempts
+                        for tid in entry["task_ids"]
+                    ):
+                        continue
                     candidates.append(entry)
 
             if not candidates:
@@ -896,12 +1045,34 @@ class OrchestratorEngine:
 
             _, head_commit, _, _ = self._git_head_and_tree(project_id)
             dispatched_ids: List[str] = []
-            remaining_calls = max(1, session.budget.calls_cap - session.budget.calls_used)
-            remaining_cost = max(0.1, round(session.budget.cost_cap - session.budget.cost_used, 6))
-            slice_calls = max(1, remaining_calls // max(1, len(candidates)))
-            slice_cost = round(remaining_cost / max(1, len(candidates)), 6)
+            budget_limited = False
+            budget_limit_reason = ""
 
-            for entry in candidates:
+            for idx, entry in enumerate(candidates):
+                candidates_left = max(1, len(candidates) - idx)
+                if session.budget.calls_cap > 0:
+                    calls_left = session.budget.calls_cap - session.budget.calls_used - session.budget.calls_reserved
+                else:
+                    calls_left = 2000
+                if session.budget.cost_cap > 0:
+                    cost_left = round(
+                        session.budget.cost_cap - session.budget.cost_used - session.budget.cost_reserved, 6
+                    )
+                else:
+                    cost_left = 50.0
+                if calls_left <= 0 or cost_left <= 0:
+                    budget_limited = True
+                    budget_limit_reason = "项目剩余预算已被在途任务预留"
+                    break
+                slice_calls = max(1, int(calls_left) // candidates_left)
+                slice_cost = round(float(cost_left) / candidates_left, 6)
+                ok_reserve, reserve_reason = self.guard.reserve_dispatch(
+                    session.budget, est_calls=slice_calls, est_cost=slice_cost
+                )
+                if not ok_reserve:
+                    budget_limited = True
+                    budget_limit_reason = reserve_reason
+                    break
                 gid = entry["group_id"]
                 auth_id = str(uuid4())
                 task_contexts: Dict[str, Any] = {}
@@ -960,7 +1131,15 @@ class OrchestratorEngine:
                     "write_scopes": write_scopes,
                     "task_contexts": task_contexts,
                 }
-                self.channel.send_event(project_id, session.spec_version, "group_dispatched", e1_payload, attachment=attachment)
+                try:
+                    self.channel.send_event(
+                        project_id, session.spec_version, "group_dispatched", e1_payload, attachment=attachment
+                    )
+                except Exception:
+                    self.guard.settle_dispatch(
+                        session.budget, reserved_calls=slice_calls, reserved_cost=slice_cost
+                    )
+                    raise
                 state["dispatched"][gid] = {
                     "group_id": gid,
                     "group_kind": entry.get("group_kind", "production"),
@@ -970,6 +1149,11 @@ class OrchestratorEngine:
                     "status": "DISPATCHED",
                     "dispatched_at": utc_now_iso(),
                     "budget_slice": budget_slice,
+                    "budget_reserved": {
+                        "calls": slice_calls,
+                        "cost": slice_cost,
+                        "settled": False,
+                    },
                     "baseline": attachment["baseline"],
                     "task_ids": list(entry["task_ids"]),
                 }
@@ -982,7 +1166,10 @@ class OrchestratorEngine:
 
             self._save_e1_e8_state(project_id, state)
             self.store.save_session(session)
-            return {"dispatched_groups": dispatched_ids}
+            result: Dict[str, Any] = {"dispatched_groups": dispatched_ids}
+            if budget_limited:
+                result.update({"budget_limited": True, "reason": budget_limit_reason})
+            return result
 
     def sync_execution(self, project_id: str) -> Dict[str, Any]:
         """Poll incoming E8 deliveries & E12 status reports from ExecutionChannel."""
@@ -1017,7 +1204,7 @@ class OrchestratorEngine:
                     if gid not in state["plan"]["groups"] or not disp:
                         errors.append({"event_id": eid, "reason": f"未知或未派发的执行组: {gid}"})
                         continue
-                    if payload.get("authorization_id") and payload.get("authorization_id") != disp.get("authorization_id"):
+                    if not payload.get("authorization_id") or payload.get("authorization_id") != disp.get("authorization_id"):
                         errors.append({"event_id": eid, "reason": "E8 交付 authorization_id 与派单授权不匹配"})
                         continue
                     arts = attachment.get("artifacts") or {}
@@ -1032,13 +1219,16 @@ class OrchestratorEngine:
                                 raw = decode_artifact_entry(fentry, blob_store=self.channel.blob_store)
                                 if hashlib.sha256(raw).hexdigest() != str(fentry.get("sha256") or ""):
                                     raise ValueError(f"交付文件摘要损坏: {fentry.get('path')}")
-                        # Verify package_sha256 when full package index fields are present
-                        if all(k in payload for k in ("items", "bindings", "baseline", "manifest_sha256")):
-                            pkg_obj = {k: payload[k] for k in ("items", "bindings", "baseline", "manifest_sha256")}
-                            if "merge_revision" in payload:
-                                pkg_obj["merge_revision"] = payload["merge_revision"]
-                            if payload.get("package_sha256") != stable_json_sha256(pkg_obj):
-                                raise ValueError("E8 交付 package_sha256 校验失败")
+                        # Require and verify the complete candidate package index.
+                        required_pkg = ("items", "bindings", "baseline", "manifest_sha256", "package_sha256")
+                        missing_pkg = [k for k in required_pkg if k not in payload]
+                        if missing_pkg:
+                            raise ValueError(f"E8 交付缺少候选包字段: {missing_pkg}")
+                        pkg_obj = {k: payload[k] for k in ("items", "bindings", "baseline", "manifest_sha256")}
+                        if "merge_revision" in payload:
+                            pkg_obj["merge_revision"] = payload["merge_revision"]
+                        if payload.get("package_sha256") != stable_json_sha256(pkg_obj):
+                            raise ValueError("E8 交付 package_sha256 校验失败")
                     except Exception as exc:
                         errors.append({"event_id": eid, "reason": str(exc)})
                         continue
@@ -1071,8 +1261,8 @@ class OrchestratorEngine:
                         session.budget.calls_used = reported_calls
                     if reported_cost > session.budget.cost_used:
                         session.budget.cost_used = round(reported_cost, 6)
-                    ok_b, reason = self.guard.can_dispatch(session.budget)
-                    if not ok_b and session.project_state == ProjectState.RUNNING:
+                    exhausted, reason = self._budget_usage_exhausted(session.budget)
+                    if exhausted and session.project_state == ProjectState.RUNNING:
                         session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
                         self.channel.send_event(
                             project_id,
@@ -1107,6 +1297,7 @@ class OrchestratorEngine:
                 "errors": errors,
             }
 
+    @_serialized_operation("e8_receive")
     def receive_e8_package(
         self,
         project_id: str,
@@ -1123,12 +1314,34 @@ class OrchestratorEngine:
             group_entry = state["plan"]["groups"].get(group_id)
             if group_entry is None:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"未知执行组: {group_id}")
+            dispatch_rec = state["dispatched"].get(group_id)
+            if not dispatch_rec:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未派发，不能接收 E8 交付。")
+            if dispatch_rec.get("status") == "MILESTONE_ACTIVE":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 已生效，不能重新接收旧交付。")
             if delivery_payload is None or artifacts is None:
                 pending = state["pending_deliveries"].get(group_id)
                 if not pending:
                     raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未收到 E8 交付包。")
                 delivery_payload = pending["delivery_payload"]
                 artifacts = pending["artifacts"]
+            if not isinstance(delivery_payload, dict) or not isinstance(artifacts, dict):
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "E8 交付负载格式无效。")
+            if delivery_payload.get("group_id") != group_id:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 交付 group_id 与接收执行组不匹配。")
+            auth_id = str(delivery_payload.get("authorization_id") or "")
+            expected_auth = str(dispatch_rec.get("authorization_id") or "")
+            if not auth_id or auth_id != expected_auth:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 交付 authorization_id 与派单授权不匹配。")
+            required_pkg = ("items", "bindings", "baseline", "manifest_sha256", "package_sha256")
+            missing_pkg = [k for k in required_pkg if k not in delivery_payload]
+            if missing_pkg:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"E8 交付缺少候选包字段: {missing_pkg}")
+            pkg_obj = {k: delivery_payload[k] for k in ("items", "bindings", "baseline", "manifest_sha256")}
+            if "merge_revision" in delivery_payload:
+                pkg_obj["merge_revision"] = delivery_payload["merge_revision"]
+            if delivery_payload.get("package_sha256") != stable_json_sha256(pkg_obj):
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 交付 package_sha256 校验失败。")
             qa_cfg = self.qa_registry.get_qa_spec()
             is_mock = self.is_mock_mode()
             policy = resolve_integration_policy(self.config)
@@ -1191,11 +1404,17 @@ class OrchestratorEngine:
             # Keep pending_deliveries until MILESTONE_ACTIVE so operator can re-run receive after dirty/base drift!
 
             if verdict == "TECH_REJECTED":
+                max_attempts = self._max_attempts()
                 for tid in group_entry["task_ids"]:
                     if tid in session.tasks:
-                        session.tasks[tid].state = TaskStatus.FAILED
-                        session.tasks[tid].attempts_failed += 1
-                        add_rework_delay(session.tasks[tid], self.config)
+                        task = session.tasks[tid]
+                        task.attempts_failed += 1
+                        if task.attempts_failed >= max_attempts:
+                            task.state = TaskStatus.WAITING_DECISION
+                            task.decision_kind = DecisionKind.RETRY_EXHAUSTED
+                        else:
+                            task.state = TaskStatus.FAILED
+                            add_rework_delay(task, self.config)
             elif verdict == "SUSPENDED_REQ_DEFECT":
                 for item in receipt.get("requirement_defects") or []:
                     tid = item["task_id"]
@@ -1212,6 +1431,7 @@ class OrchestratorEngine:
                     elif t:
                         t.state = TaskStatus.WAITING_VERIFY
 
+            self._release_group_budget_reservation(session, state, group_id)
             self.channel.send_event(project_id, session.spec_version, "task_package_tech_result", receipt, actor="orchestrator")
             self._save_e1_e8_state(project_id, state)
             session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
@@ -1237,6 +1457,8 @@ class OrchestratorEngine:
             if not rec_entry or rec_entry.get("status") != "TECH_ACCEPTED":
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未通过 E8 技术接收，无法生效。")
             receipt = rec_entry["receipt"]
+            if receipt.get("verification_mode") == "mock" and not self.is_mock_mode():
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "当前为真实验收模式，Mock 模式的 E8 回执需要重新接收。")
             if integration_commit and receipt.get("candidate_commit") != integration_commit:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "候选提交哈希与技术回执不符。")
             if integration_base and receipt.get("integration_base") != integration_base:
@@ -1247,6 +1469,7 @@ class OrchestratorEngine:
             except IntegrationError as exc:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
 
+            self._release_group_budget_reservation(session, state, group_id)
             rec_entry["status"] = "MILESTONE_ACTIVE"
             rec_entry["activated_at"] = utc_now_iso()
             rec_entry["approved_by"] = actor
@@ -1312,6 +1535,7 @@ class OrchestratorEngine:
             self._emit(session, "E8_MILESTONE_ACTIVE", payload=milestone_payload)
             return milestone_payload
 
+    @_serialized_operation("qa_final")
     def run_qa_final(self, project_id: str) -> Dict[str, Any]:
         """Independent L2 QA-FINAL verifier (zero Worker!): full-project L1 + build/smoke + L2 QA -> AWAITING_RELEASE."""
         with self._lock:
@@ -1321,7 +1545,9 @@ class OrchestratorEngine:
             qa_task = session.tasks.get("QA-FINAL")
             if qa_task is None:
                 raise OrchestratorError("ERR_TASK_NOT_FOUND", "项目缺少 QA-FINAL 节点。")
-            unmet = [dep for dep in qa_task.depends_on if session.tasks[dep].state != TaskStatus.SUCCEEDED]
+            unmet = [
+                dep for dep in qa_task.depends_on if not self._task_satisfied(session.tasks.get(dep))
+            ]
             if unmet:
                 raise OrchestratorError("ERR_QA_FINAL_NOT_READY", f"前置模块联调尚未全部完成: {unmet}")
             bundle = self._get_bundle(session)
@@ -1366,7 +1592,13 @@ class OrchestratorEngine:
                 qa_config=qa_cfg,
             )
 
-        passed = bool(l1_rep.passed and bs_ok and l2_rep.decision == "PASS")
+        passed = bool(
+            l1_rep.passed
+            and bs_ok
+            and l2_rep.decision == "PASS"
+            and (is_mock or not any(rec.result == "NOT_RUN" for rec in l1_rep.check_records))
+            and not (bs_rec.result == "NOT_RUN" and not is_mock)
+        )
         report_payload = {
             "schema_version": "qa_final_report/v2",
             "project_id": project_id,
@@ -1374,6 +1606,7 @@ class OrchestratorEngine:
             "head_commit": head_commit,
             "head_tree": head_tree,
             "passed": passed,
+            "verification_mode": "mock" if is_mock else "real",
             "e7_e8_cannot_replace_qa_final_or_g4": True,
             "l1_report": l1_rep.model_dump(mode="json"),
             "build_smoke": bs_rec.model_dump(mode="json"),
@@ -1385,6 +1618,15 @@ class OrchestratorEngine:
         with self._lock:
             session = self._load_session(project_id)
             qa_task = session.tasks["QA-FINAL"]
+            _, current_head, current_tree, clean = self._git_head_and_tree(project_id)
+            if passed and (
+                not clean
+                or current_head != head_commit
+                or current_tree != head_tree
+            ):
+                passed = False
+                report_payload["passed"] = False
+                report_payload["stale_reason"] = "main_changed_or_dirty_during_qa_final"
             report_ref = self.store.write_evidence_json(
                 project_id, "QA_FINAL_REPORT", f"qa_final_{session.spec_version}.json", report_payload
             )
@@ -1449,9 +1691,22 @@ class OrchestratorEngine:
                     "execution_control",
                     build_control_event_payload(action="REVOKE_SPEC", reason="取消所有在途执行任务"),
                 )
+                for gid, rec in state["dispatched"].items():
+                    group_entry = state["plan"]["groups"].get(gid) or {}
+                    in_flight = any(
+                        tid in session.tasks
+                        and session.tasks[tid].state in (TaskStatus.RUNNING, TaskStatus.WAITING_VERIFY)
+                        for tid in (group_entry.get("task_ids") or [])
+                    )
+                    if rec.get("status") != "MILESTONE_ACTIVE" and in_flight:
+                        rec["status"] = "REWORK_REQUESTED"
+                        rec["revoked_at"] = utc_now_iso()
+                        state["pending_deliveries"].pop(gid, None)
+                        self._release_group_budget_reservation(session, state, gid)
                 for t in session.tasks.values():
                     if t.state in (TaskStatus.RUNNING, TaskStatus.WAITING_VERIFY):
                         t.state = TaskStatus.READY
+                self._save_e1_e8_state(project_id, state)
                 self.store.save_session(session)
                 self._emit(session, "RUNNING_TASKS_CANCELLED", payload={})
                 return {"project_state": session.project_state.value}
@@ -1465,7 +1720,7 @@ class OrchestratorEngine:
                     session.project_state == ProjectState.RUNNING
                     and qa_task is not None
                     and qa_task.state in (TaskStatus.PENDING, TaskStatus.READY)
-                    and all(session.tasks[d].state == TaskStatus.SUCCEEDED for d in qa_task.depends_on)
+                    and all(self._task_satisfied(session.tasks.get(d)) for d in qa_task.depends_on)
                 ):
                     qa_res = self.run_qa_final(project_id)
                 return {

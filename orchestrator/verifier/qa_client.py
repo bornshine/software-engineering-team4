@@ -41,7 +41,20 @@ class QaModelRegistry:
             "api_key": str(qa_cfg.get("api_key", "")),
             "vision": bool(qa_cfg.get("vision", True)),
             "timeout_sec": int(qa_cfg.get("timeout_sec", 600)),
+            "api_backoff": self._api_backoff(),
         }
+
+    def _api_backoff(self) -> Dict[str, Any]:
+        raw = ((self.config.get("budget") or {}).get("api_backoff") or {})
+        try:
+            max_retries = max(0, int(raw.get("max_retries", 3)))
+        except (TypeError, ValueError):
+            max_retries = 3
+        try:
+            base_sec = max(0.0, float(raw.get("base_sec", 2.0)))
+        except (TypeError, ValueError):
+            base_sec = 2.0
+        return {"max_retries": max_retries, "base_sec": base_sec}
 
     def _load_disk(self) -> None:
         if not self.settings_file.is_file():
@@ -61,6 +74,7 @@ class QaModelRegistry:
         spec = dict(self._spec)
         if self.force_mock:
             spec["mode"] = "mock"
+        spec["api_backoff"] = self._api_backoff()
         return spec
 
     def get_settings_snapshot(self) -> Dict[str, Any]:
@@ -120,5 +134,7 @@ class QaModelRegistry:
             api_base=str(merged.get("api_base") or "") or None,
             api_key_env=str(merged.get("api_key_env") or "OPENAI_API_KEY"),
             api_key=str(merged.get("api_key") or "") or None,
+            max_retries=int((merged.get("api_backoff") or {}).get("max_retries", 3)),
+            backoff_base_sec=float((merged.get("api_backoff") or {}).get("base_sec", 2.0)),
         )
         return client.ping(timeout_sec=35)

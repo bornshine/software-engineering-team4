@@ -168,8 +168,12 @@ class ExecutionService:
             bound = db.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
             if not bound and (db.execute("SELECT 1 FROM execution_plans LIMIT 1").fetchone()
                               or db.execute("SELECT 1 FROM execution_groups LIMIT 1").fetchone()):
-                db.close()
-                raise ValueError("Use a fresh execution state directory for the remote pilot")
+                # The HTTP bridge is an additive transport for an existing local
+                # execution project; the fixed spool pilot still requires a
+                # dedicated state directory because its binding is immutable.
+                if not getattr(self.remote, "http_bridge", False):
+                    db.close()
+                    raise ValueError("Use a fresh execution state directory for the remote pilot")
             with db:
                 db.execute("INSERT OR IGNORE INTO execution_remote_binding VALUES (1,?)", (json.dumps(self.remote.binding()),))
                 stored = db.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
@@ -208,10 +212,19 @@ class ExecutionService:
                     "force_mock": self.force_mock, "effective_mode": "mock" if self.force_mock else roster.mode}
 
     def remote_role(self, session):
-        if self.remote and self.remote.project_id == session.project_id:
-            self.remote.match((session.project_id, session.spec_version))
+        key = (session.project_id, session.spec_version)
+        if self.remote and self._remote_owns_key(key):
+            self.remote.match(key)
             return self.remote.role
         return None
+
+    def _remote_owns_key(self, key):
+        if not self.remote:
+            return False
+        owns = getattr(self.remote, "owns_key", None)
+        if owns is not None:
+            return bool(owns(key))
+        return key == (self.remote.project_id, self.remote.spec_version)
 
     @staticmethod
     def _remote_context(session):
@@ -248,6 +261,15 @@ class ExecutionService:
     def sync_remote(self, session, bundle):
         key = (session.project_id, session.spec_version)
         require(self.remote and self.remote_role(session), "此项目未配置 E1/E8 远程试点。")
+        if getattr(self.remote, "http_bridge", False):
+            with closing(self._connect()) as db:
+                pending = db.execute(
+                    "SELECT COUNT(*) FROM execution_remote_outbox WHERE project_id=? AND spec_version=? "
+                    "AND acknowledged=0",
+                    key,
+                ).fetchone()[0]
+            return {"role": self.remote.role, "received": 0, "duplicates": 0,
+                    "confirmed": 0, "pending": pending, "errors": [], "http_bridge": True}
         errors, received, duplicates = [], 0, 0
         with closing(self._connect()) as db:
             for path in self.remote.incoming():
@@ -908,11 +930,81 @@ class ExecutionService:
             "INSERT INTO execution_events(project_id,spec_version,event) VALUES (?,?,?)",
             (*key, encoded),
         )
-        if (received_event is None and self.remote and key == (self.remote.project_id, self.remote.spec_version)
+        if (received_event is None and self.remote and self._remote_owns_key(key)
                 and source == self.remote.role and event_type in ROUTES[source]):
             db.execute("INSERT INTO execution_remote_outbox VALUES (?,?,?,?,?,0)",
                        (row.lastrowid, *key, encoded, json.dumps(attachment or {}, ensure_ascii=False)))
         return event["event_id"]
+
+    def receive_protocol_event(self, session, bundle, event, attachment):
+        """Ingest one L2 protocol event pushed over the HTTP bridge."""
+        key = (session.project_id, session.spec_version)
+        require(self.remote and getattr(self.remote, "http_bridge", False),
+                "HTTP 协议桥未启用。")
+        require(self.remote_role(session) == "execution", "当前执行项目未绑定 HTTP 协议角色。")
+        digest = self.remote.decode_event(event, attachment, key)
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                sequence = db.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM execution_events "
+                    "WHERE project_id=? AND spec_version=?",
+                    key,
+                ).fetchone()[0]
+                replay = self._receive_remote(db, key, session, bundle, sequence, event, attachment, digest)
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        return {"received": not replay, "duplicate": bool(replay), "sequence": sequence,
+                "event_id": event["event_id"]}
+
+    def poll_protocol_events(self, session, after_seq=0, limit=100):
+        """Return unacknowledged execution-side protocol messages for L2."""
+        key = (session.project_id, session.spec_version)
+        require(self.remote and getattr(self.remote, "http_bridge", False),
+                "HTTP 协议桥未启用。")
+        require(self.remote_role(session) == "execution", "当前执行项目未绑定 HTTP 协议角色。")
+        limit = max(1, min(int(limit), 100))
+        after_seq = max(0, int(after_seq))
+        out = []
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT seq, event, attachment FROM execution_remote_outbox "
+                "WHERE project_id=? AND spec_version=? AND acknowledged=0 AND seq>? "
+                "ORDER BY seq LIMIT ?",
+                (*key, after_seq, limit),
+            ).fetchall()
+        for seq, event_json, attachment_json in rows:
+            event = json.loads(event_json)
+            attachment = json.loads(attachment_json)
+            attachment = self.remote.inline_attachments(attachment)
+            digest = stable_json_sha256({"event": event, "attachment": attachment})
+            out.append({"sequence": seq, "event": event, "attachment": attachment, "digest": digest})
+        return out
+
+    def ack_protocol_event(self, session, event_id):
+        """Acknowledge an execution-side protocol message after L2 persistence."""
+        key = (session.project_id, session.spec_version)
+        require(self.remote and getattr(self.remote, "http_bridge", False),
+                "HTTP 协议桥未启用。")
+        require(isinstance(event_id, str) and event_id, "缺少 event_id。")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT seq, event FROM execution_remote_outbox "
+                "WHERE project_id=? AND spec_version=? AND acknowledged=0",
+                key,
+            ).fetchall()
+            for seq, event_json in rows:
+                try:
+                    event = json.loads(event_json)
+                except ValueError:
+                    continue
+                if event.get("event_id") == event_id:
+                    db.execute("UPDATE execution_remote_outbox SET acknowledged=1 WHERE seq=?", (seq,))
+                    return {"acknowledged": True, "sequence": seq}
+        return {"acknowledged": False}
 
     def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
                 prepare_ai=False, checked_ai=None):

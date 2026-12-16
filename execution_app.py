@@ -22,6 +22,17 @@ class ExecutionProxy(BaseHTTPRequestHandler):
     def do_POST(self):
         self.forward()
 
+    def _drain_small_body(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except (TypeError, ValueError):
+            return
+        if 0 < length <= 1024 * 1024:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
+
     def forward(self):
         path = urlsplit(self.path).path
         if self.command == "GET" and path in {"/", "/execution", "/screen"}:
@@ -37,9 +48,11 @@ class ExecutionProxy(BaseHTTPRequestHandler):
         body = None
         if self.command == "POST":
             if screen:
+                self._drain_small_body()
                 self.send_error(405, "Read-only execution screen")
                 return
             if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                self._drain_small_body()
                 self.send_error(403)
                 return
             try:
@@ -85,6 +98,11 @@ def main():
     parser.add_argument("--execution-demo", action="store_true", help="加载内置西游执行模板")
     parser.add_argument("--execution-template", action="append", metavar="YAML", help="显式加载执行模板")
     parser.add_argument("--mock", action="store_true", help="固定 Mock 离线模式")
+    parser.add_argument(
+        "--http-bridge",
+        action="store_true",
+        help="启用 HTTP 协议桥，允许远程 L2（--execution-url）通过 E1/E8 协议驱动本执行层",
+    )
     parser.add_argument("--proxy-studio-port", type=int, default=0, help="（兼容模式）仅作为代理转发到指定 Studio 端口")
     args = parser.parse_args()
 
@@ -109,10 +127,12 @@ def main():
     cfg.setdefault("state_root", args.state_root)
     if args.execution_demo:
         cfg["execution_demo"] = True
+    if args.http_bridge:
+        cfg["execution_http_bridge"] = True
     if args.execution_template:
         cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
-    if "execution_remote" in cfg and args.host not in {"127.0.0.1", "localhost"}:
-        parser.error("execution_remote 通道仅允许绑定本机回环地址")
+    if ("execution_remote" in cfg or cfg.get("execution_http_bridge")) and args.host not in {"127.0.0.1", "localhost"}:
+        parser.error("执行层协议通道仅允许绑定本机回环地址")
 
     state_root = Path(cfg["state_root"])
     if not state_root.is_absolute():

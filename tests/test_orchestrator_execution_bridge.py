@@ -63,13 +63,31 @@ def _build_tech_delivery(auth_id: str, blob_store: ArtifactBlobStore | None = No
             entries.append(encode_artifact_entry(rel, sha, raw, blob_store=blob_store, force_external=True))
         else:
             entries.append({"path": rel, "sha256": sha, "text": text})
-    artifacts = {"TECH-001": {"artifact_id": "TECH-001", "version": 1, "files": entries}}
-    pkg_sha = stable_json_sha256({"group_id": BOOT, "files": file_hashes})
+    item_sha = stable_json_sha256(file_hashes)
+    artifacts = {
+        "TECH-001": {
+            "artifact_id": "TECH-001",
+            "version": 1,
+            "sha256": item_sha,
+            "files": entries,
+        }
+    }
+    package = {
+        "items": {"TECH-001": {"artifact_version": 1, "sha256": item_sha, "files": file_hashes}},
+        "bindings": [],
+        "baseline": "bridge-baseline",
+        "manifest_sha256": stable_json_sha256({"group_id": BOOT, "files": file_hashes}),
+    }
+    pkg_sha = stable_json_sha256(package)
     payload = {
         "group_id": BOOT,
         "authorization_id": auth_id,
         "candidate_id": "cand-boot-01",
         "package_sha256": pkg_sha,
+        "items": package["items"],
+        "bindings": package["bindings"],
+        "baseline": package["baseline"],
+        "manifest_sha256": package["manifest_sha256"],
         "status": "DELIVERED",
     }
     return payload, artifacts
@@ -262,20 +280,33 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
         # Attempt to overwrite contracts/state_events.json inside TECH-001 E8 delivery -> MUST reject!
         rogue_text = '{"tampered": true}\n'
         rogue_sha = __import__("hashlib").sha256(rogue_text.encode("utf-8")).hexdigest()
+        rogue_files = {"contracts/state_events.json": rogue_sha}
+        rogue_item_sha = stable_json_sha256(rogue_files)
         artifacts = {
             "TECH-001": {
                 "artifact_id": "TECH-001",
                 "version": 1,
+                "sha256": rogue_item_sha,
                 "files": [
                     {"path": "contracts/state_events.json", "sha256": rogue_sha, "text": rogue_text},
                 ],
             }
         }
+        rogue_package = {
+            "items": {"TECH-001": {"artifact_version": 1, "sha256": rogue_item_sha, "files": rogue_files}},
+            "bindings": [],
+            "baseline": "rogue-baseline",
+            "manifest_sha256": stable_json_sha256({"group_id": BOOT, "files": rogue_files}),
+        }
         payload = {
             "group_id": BOOT,
             "authorization_id": auth_id,
             "candidate_id": "cand-rogue",
-            "package_sha256": stable_json_sha256(artifacts),
+            "package_sha256": stable_json_sha256(rogue_package),
+            "items": rogue_package["items"],
+            "bindings": rogue_package["bindings"],
+            "baseline": rogue_package["baseline"],
+            "manifest_sha256": rogue_package["manifest_sha256"],
             "status": "DELIVERED",
         }
         rec = eng.receive_e8_package(PROJECT, BOOT, delivery_payload=payload, artifacts=artifacts)

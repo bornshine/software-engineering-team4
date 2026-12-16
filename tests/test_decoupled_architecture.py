@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -30,13 +31,14 @@ from execution_plane import (
     materialize,
 )
 from execution_plane.server import ExecutionHTTPServer
-from orchestrator.engine import OrchestratorEngine
+from orchestrator.engine import OrchestratorEngine, OrchestratorError
 from orchestrator.execution_channel import InMemoryExecutionChannel
+from orchestrator.server import MAX_REQUEST_BODY_BYTES, OrchestratorHTTPServer
 from se_contracts.context import pack_task_context
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.level1 import run_level1_checks
-from se_contracts.protocol import ArtifactBlobStore, externalize_package_artifacts
+from se_contracts.protocol import ArtifactBlobStore, IntegrationError, externalize_package_artifacts
 from se_contracts.schemas import (
     ArtifactFile,
     ArtifactManifest,
@@ -55,11 +57,20 @@ FIXTURE_V2 = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.1.0"
 XIYOU_V2_TPL = REPO_ROOT / "examples" / "execution" / "xiyou_v2_full.yaml"
 
 
-def _http_json(url: str, *, method: str = "GET", payload=None, origin: str | None = None):
+def _http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload=None,
+    origin: str | None = None,
+    extra_headers: dict[str, str] | None = None,
+):
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     headers = {"Content-Type": "application/json"} if data is not None else {}
     if origin:
         headers["Origin"] = origin
+    if extra_headers:
+        headers.update(extra_headers)
     req = Request(url, data=data, headers=headers, method=method)
     try:
         with urlopen(req, timeout=20) as resp:
@@ -87,6 +98,11 @@ def _produce_group_artifacts_with_l3_mock(
 
     artifacts = {}
     items_index = {}
+    landing_sources = [
+        tid
+        for tid in entry["task_ids"]
+        if ((entry.get("item_policies") or {}).get(tid) or {}).get("landing") == "required"
+    ]
     with tempfile.TemporaryDirectory(prefix="l3-sim-") as tmp:
         root = Path(tmp)
         for tid in entry["task_ids"]:
@@ -113,16 +129,48 @@ def _produce_group_artifacts_with_l3_mock(
                 "producer": "l3_mock",
             }
             items_index[tid] = {"artifact_version": 1, "sha256": artifacts[tid]["sha256"], "files": fmap}
+        for source_tid in landing_sources:
+            landing_tid = f"SYS-LND-{source_tid}"
+            rel = f"game/data/landings/{source_tid.lower()}/landing.json"
+            raw = json.dumps({source_tid: 1}, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            sha = hashlib.sha256(raw).hexdigest()
+            files = [artifact_file(rel, sha, raw, blob_store=blob_store, force_external=bool(blob_store))]
+            fmap = {rel: sha}
+            artifacts[landing_tid] = {
+                "artifact_id": landing_tid,
+                "version": 1,
+                "sha256": stable_json_sha256(fmap),
+                "files": files,
+                "bindings": [{"source_task_id": source_tid, "artifact_id": landing_tid}],
+                "checks": [{"check_id": "L3.LANDING", "result": "PASS"}],
+                "producer": "l3_mock",
+            }
+            items_index[landing_tid] = {
+                "artifact_version": 1,
+                "sha256": artifacts[landing_tid]["sha256"],
+                "files": fmap,
+            }
 
     if blob_store is not None:
         artifacts = externalize_package_artifacts({"items": artifacts}, blob_store, force_external=True)["items"]
 
-    package_sha = stable_json_sha256(items_index)
+    package = {
+        "items": items_index,
+        "bindings": [],
+        "baseline": "sim-baseline",
+        "manifest_sha256": stable_json_sha256({"items": items_index}),
+    }
+    package_sha = stable_json_sha256(package)
+    auth_id = str((overview.get("dispatched", {}).get(group_id) or {}).get("authorization_id") or "")
     delivery_payload = {
         "group_id": group_id,
+        "authorization_id": auth_id,
         "candidate_id": f"cand-{group_id}",
         "package_sha256": package_sha,
         "items": items_index,
+        "bindings": package["bindings"],
+        "baseline": package["baseline"],
+        "manifest_sha256": package["manifest_sha256"],
         "status": "DELIVERED",
     }
     return delivery_payload, artifacts
@@ -136,7 +184,14 @@ class TestDecoupledArchitecture(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _make_l2_engine(self, *, cost_cap: float = 50.0, templates: list[str] | None = None) -> tuple[OrchestratorEngine, InMemoryExecutionChannel]:
+    def _make_l2_engine(
+        self,
+        *,
+        cost_cap: float = 50.0,
+        call_cap: int = 2000,
+        max_attempts: int = 3,
+        templates: list[str] | None = None,
+    ) -> tuple[OrchestratorEngine, InMemoryExecutionChannel]:
         blob_root = self.tmp / "blobs"
         channel = InMemoryExecutionChannel(blob_root=blob_root)
         cfg = {
@@ -144,8 +199,8 @@ class TestDecoupledArchitecture(unittest.TestCase):
             "workspace_root": str(self.tmp / "l2_workspace"),
             "ingest": {"auxiliary_files": "compat"},
             "qa_verifier": {"mode": "mock", "vision": True, "timeout_sec": 60},
-            "policy": {"max_attempts": 3, "human_spot_check": [], "oversized_task_hours": 16},
-            "budget": {"project_cost_cap": cost_cap, "project_call_cap": 2000, "per_attempt_call_cap": 40},
+            "policy": {"max_attempts": max_attempts, "human_spot_check": [], "oversized_task_hours": 16},
+            "budget": {"project_cost_cap": cost_cap, "project_call_cap": call_cap, "per_attempt_call_cap": 40},
             "estimation": {"mode": "baseline", "rework_ratio": 0.5},
             "test_mode": {"all_workers_mock": True},
         }
@@ -340,6 +395,201 @@ class TestDecoupledArchitecture(unittest.TestCase):
         # G3 exports CR cleanly
         sess = engine.apply_gate_decision("xiyou-nverguo", "G3", {"task_id": "TECH-001", "summary": "需求矛盾需修正"})
         self.assertEqual(len(sess.change_requests), 1)
+
+    def test_04b_budget_reservation_prevents_oversubscription_and_releases(self) -> None:
+        engine, channel = self._make_l2_engine(cost_cap=1.0, call_cap=7)
+        engine.load_project(FIXTURE_V1)
+        engine.apply_gate_decision("xiyou-nverguo", "G1", {})
+
+        first = engine.dispatch_ready_groups("xiyou-nverguo")
+        self.assertEqual(first["dispatched_groups"], ["TG-BOOTSTRAP-TECH"])
+        sess = engine.get_session("xiyou-nverguo")
+        self.assertEqual(sess.budget.calls_reserved, 7)
+        self.assertAlmostEqual(sess.budget.cost_reserved, 1.0, places=6)
+
+        # 预算已被在途组预留：再次派发不得把“已预留”误判为“已耗尽”并暂停项目。
+        again = engine.dispatch_ready_groups("xiyou-nverguo")
+        self.assertEqual(again["dispatched_groups"], [])
+        self.assertFalse(again.get("paused"))
+        self.assertEqual(engine.get_session("xiyou-nverguo").project_state, ProjectState.RUNNING)
+
+        payload, artifacts = _produce_group_artifacts_with_l3_mock(
+            engine, "xiyou-nverguo", "TG-BOOTSTRAP-TECH", blob_store=channel.blob_store
+        )
+        channel.push_from_execution(
+            "xiyou-nverguo", "v1.0.0", "task_package_delivered", payload, attachment={"artifacts": artifacts}
+        )
+        engine.sync_execution("xiyou-nverguo")
+        receipt = engine.receive_e8_package("xiyou-nverguo", "TG-BOOTSTRAP-TECH")
+        self.assertEqual(receipt["verdict"], "TECH_ACCEPTED", receipt)
+        sess = engine.get_session("xiyou-nverguo")
+        self.assertEqual(sess.budget.calls_reserved, 0)
+        self.assertEqual(sess.budget.cost_reserved, 0.0)
+
+        engine.activate_milestone("xiyou-nverguo", "TG-BOOTSTRAP-TECH")
+        next_dispatch = engine.dispatch_ready_groups("xiyou-nverguo")
+        self.assertEqual(sorted(next_dispatch["dispatched_groups"]), ["TG-GDD-M01", "TG-GDD-M02"])
+
+    def test_04c_max_attempts_requires_human_decision_and_rework_resets(self) -> None:
+        engine, _ = self._make_l2_engine(max_attempts=1)
+        engine.load_project(FIXTURE_V1)
+        engine.apply_gate_decision("xiyou-nverguo", "G1", {})
+        engine.dispatch_ready_groups("xiyou-nverguo")
+        payload, artifacts = _produce_group_artifacts_with_l3_mock(
+            engine, "xiyou-nverguo", "TG-BOOTSTRAP-TECH"
+        )
+
+        with patch(
+            "orchestrator.engine.receive_e8_package",
+            side_effect=IntegrationError("TEST_FORCE_FAIL", "forced rejection"),
+        ):
+            receipt = engine.receive_e8_package(
+                "xiyou-nverguo",
+                "TG-BOOTSTRAP-TECH",
+                delivery_payload=payload,
+                artifacts=artifacts,
+            )
+        self.assertEqual(receipt["verdict"], "TECH_REJECTED")
+        task = engine.get_session("xiyou-nverguo").tasks["TECH-001"]
+        self.assertEqual(task.state, TaskStatus.WAITING_DECISION)
+        self.assertEqual(task.decision_kind, DecisionKind.RETRY_EXHAUSTED)
+        # 达到尝试上限后，不能再被自动派发。
+        self.assertEqual(engine.dispatch_ready_groups("xiyou-nverguo")["dispatched_groups"], [])
+
+        # 人工 G2 retry 清空失败计数并重新授权派发。
+        engine.apply_gate_decision(
+            "xiyou-nverguo",
+            "G2",
+            {"task_id": "TECH-001", "action": "retry", "guidance": "修正后重试"},
+        )
+        task = engine.get_session("xiyou-nverguo").tasks["TECH-001"]
+        self.assertEqual(task.state, TaskStatus.READY)
+        self.assertEqual(task.attempts_failed, 0)
+        self.assertEqual(
+            engine.dispatch_ready_groups("xiyou-nverguo")["dispatched_groups"], ["TG-BOOTSTRAP-TECH"]
+        )
+
+    def test_04d_e8_rejects_package_tampering(self) -> None:
+        engine, _ = self._make_l2_engine()
+        engine.load_project(FIXTURE_V1)
+        engine.apply_gate_decision("xiyou-nverguo", "G1", {})
+        engine.dispatch_ready_groups("xiyou-nverguo")
+        payload, artifacts = _produce_group_artifacts_with_l3_mock(
+            engine, "xiyou-nverguo", "TG-BOOTSTRAP-TECH"
+        )
+        payload = dict(payload)
+        payload["package_sha256"] = "0" * 64
+        with self.assertRaises(OrchestratorError) as ctx:
+            engine.receive_e8_package(
+                "xiyou-nverguo",
+                "TG-BOOTSTRAP-TECH",
+                delivery_payload=payload,
+                artifacts=artifacts,
+            )
+        self.assertEqual(ctx.exception.code, "ERR_EXEC_CONFLICT")
+
+    def test_04e_http_rejects_unsafe_origin_path_and_oversized_body(self) -> None:
+        engine, _ = self._make_l2_engine()
+        engine.config["server"] = {"api_token_env": "RJGC_TEST_ORCH_TOKEN"}
+        with OrchestratorHTTPServer(("127.0.0.1", 0), engine, REPO_ROOT / "frontend") as srv:
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{srv.server_port}"
+            try:
+                status, body = _http_json(
+                    f"{base}/api/projects/load",
+                    method="POST",
+                    payload={"handoff_dir": str(FIXTURE_V1)},
+                    origin="http://evil.example",
+                )
+                self.assertEqual(status, 403, body)
+
+                external = self.tmp / "outside-handoff"
+                external.mkdir()
+                status, body = _http_json(
+                    f"{base}/api/projects/load",
+                    method="POST",
+                    payload={"handoff_dir": str(external)},
+                )
+                self.assertEqual(status, 403, body)
+
+                with patch.dict(os.environ, {"RJGC_TEST_ORCH_TOKEN": "secret-token"}):
+                    status, body = _http_json(
+                        f"{base}/api/projects/load",
+                        method="POST",
+                        payload={"handoff_dir": str(FIXTURE_V1)},
+                        origin="http://evil.example",
+                        extra_headers={"Authorization": "Bearer secret-token"},
+                    )
+                self.assertEqual(status, 200, body)
+
+                with socket.create_connection(("127.0.0.1", srv.server_port), timeout=5) as sock:
+                    request = (
+                        "POST /api/projects/load HTTP/1.1\r\n"
+                        "Host: 127.0.0.1\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {MAX_REQUEST_BODY_BYTES + 1}\r\n"
+                        "Connection: close\r\n\r\n"
+                    )
+                    sock.sendall(request.encode("ascii"))
+                    chunks = []
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                self.assertIn(b" 413 ", b"".join(chunks))
+            finally:
+                srv.shutdown()
+                thread.join(timeout=5)
+
+    def test_04f_g4_binds_report_to_current_tree_and_rejects_not_run_in_production(self) -> None:
+        engine, _ = self._make_l2_engine()
+        sess, _ = engine.load_project(FIXTURE_V1)
+        sess.project_state = ProjectState.AWAITING_RELEASE
+        qa_task = sess.tasks["QA-FINAL"]
+        qa_task.state = TaskStatus.SUCCEEDED
+        qa_task.last_commit = "commit-1"
+        report = {
+            "passed": True,
+            "project_id": "xiyou-nverguo",
+            "spec_version": sess.spec_version,
+            "head_commit": "commit-1",
+            "head_tree": "stale-tree",
+            "verification_mode": "mock",
+            "l1_report": {"check_records": []},
+            "build_smoke": {"result": "PASS"},
+        }
+        sess.qa_final_report_ref = engine.store.write_evidence_json(
+            "xiyou-nverguo", "QA_FINAL_REPORT", "qa_final_gate_test.json", report
+        )
+        engine.store.save_session(sess)
+
+        with patch.object(
+            engine, "_git_head_and_tree", return_value=("", "commit-1", "tree-1", True)
+        ), patch.object(
+            engine, "_load_e1_e8_state", return_value={"plan": {"groups": {}}, "dispatched": {}}
+        ):
+            # 验收报告仍绑定旧 tree：即使 passed=true，也不能封版。
+            with self.assertRaises(OrchestratorError) as ctx:
+                engine.apply_gate_decision("xiyou-nverguo", "G4", {"action": "approve_release"})
+            self.assertEqual(ctx.exception.code, "ERR_GATE_NOT_READY")
+            self.assertIn("未绑定", ctx.exception.message)
+
+            # 生产模式下，版本已匹配但检查包含 NOT_RUN，同样禁止封版。
+            report["head_tree"] = "tree-1"
+            report["verification_mode"] = "real"
+            report["l1_report"] = {"check_records": [{"check_id": "L1", "result": "NOT_RUN"}]}
+            engine.store.write_evidence_json(
+                "xiyou-nverguo", "QA_FINAL_REPORT", "qa_final_gate_test.json", report
+            )
+            engine.qa_registry.force_mock = False
+            engine.qa_registry.apply_settings({"qa_verifier": {"mode": "real"}})
+            self.assertFalse(engine.is_mock_mode())
+            with self.assertRaises(OrchestratorError) as ctx:
+                engine.apply_gate_decision("xiyou-nverguo", "G4", {"action": "approve_release"})
+            self.assertEqual(ctx.exception.code, "ERR_GATE_NOT_READY")
+            self.assertIn("NOT_RUN", ctx.exception.message)
 
     def test_05_asset_synth_normalizes_bad_art_and_aud_intent_to_pass_l1(self) -> None:
         engine, _ = self._make_l2_engine()

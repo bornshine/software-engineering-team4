@@ -12,10 +12,14 @@ import hashlib
 import hmac
 import json
 import os
+import base64
 from pathlib import Path
 import re
+import time
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -287,10 +291,84 @@ class HttpExecutionChannel(ExecutionChannel):
 
     mode = "http"
 
-    def __init__(self, base_url: str, *, blob_root: Optional[Path] = None) -> None:
+    def __init__(self, base_url: str, *, blob_root: Optional[Path] = None, timeout_sec: float = 30.0) -> None:
         self.base_url = base_url.rstrip("/")
         self.blob_store = ArtifactBlobStore(blob_root) if blob_root else None
-        self._mem = InMemoryExecutionChannel(blob_root=blob_root)
+        self.timeout_sec = float(timeout_sec)
+        self._api_base = (
+            f"{self.base_url}/api"
+            if self.base_url.endswith("/execution")
+            else f"{self.base_url}/execution/api"
+        )
+
+    def _request(self, method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        raw_body = None
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        last_exc: Optional[BaseException] = None
+        for attempt in range(3):
+            req = Request(f"{self._api_base}{path}", data=raw_body, headers=headers, method=method)
+            try:
+                with urlopen(req, timeout=self.timeout_sec) as resp:
+                    raw = resp.read()
+                obj = json.loads(raw.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", "执行层 HTTP 响应不是 JSON 对象。")
+                return obj
+            except HTTPError as exc:
+                try:
+                    detail = json.loads(exc.read().decode("utf-8"))
+                    message = detail.get("message") if isinstance(detail, dict) else None
+                except Exception:
+                    message = None
+                if exc.code in (429, 500, 502, 503) and attempt < 2:
+                    last_exc = exc
+                    time.sleep(0.2 * (2 ** attempt))
+                    continue
+                if isinstance(message, str) and message:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", message) from exc
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}") from exc
+            except (URLError, TimeoutError, ConnectionError) as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(0.2 * (2 ** attempt))
+                    continue
+                raise OrchestratorError("ERR_EXEC_UNAVAILABLE", f"执行层 HTTP 服务不可达: {exc}") from exc
+            except OrchestratorError:
+                raise
+            except Exception as exc:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 响应解析失败: {exc}") from exc
+        raise OrchestratorError("ERR_EXEC_UNAVAILABLE", f"执行层 HTTP 请求失败: {last_exc}")
+
+    def _quote(self, value: str) -> str:
+        return quote(str(value), safe="")
+
+    def _inline_attachment(self, attachment: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        if not isinstance(attachment, dict):
+            return {}
+        copied = json.loads(json.dumps(attachment, ensure_ascii=False))
+
+        def walk(value: Any) -> None:
+            if isinstance(value, list):
+                for item in value:
+                    walk(item)
+                return
+            if not isinstance(value, dict):
+                return
+            for item in value.values():
+                walk(item)
+            ref = value.get("storage_ref")
+            if isinstance(ref, str) and ref and "content_b64" not in value and "text" not in value:
+                if self.blob_store is None:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", f"缺少本地制品存储，无法发送引用: {ref}")
+                raw = self.blob_store.get_bytes(ref, expected_sha256=value.get("raw_sha256"))
+                value["content_b64"] = base64.b64encode(raw).decode("ascii")
+                value["size_bytes"] = len(raw)
+
+        walk(copied)
+        return copied
 
     def _post(self, path: str, body: Dict[str, Any]) -> Dict[str, Any]:
         req = Request(
@@ -312,10 +390,51 @@ class HttpExecutionChannel(ExecutionChannel):
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
     ) -> Dict[str, Any]:
-        return self._mem.send_event(project_id, spec_version, event_type, payload, attachment=attachment, actor=actor)
+        event = {
+            "event_id": str(uuid4()),
+            "event_type": event_type,
+            "interface_version": INTERFACE_VERSION_V3,
+            "source": "orchestrator",
+            "project_id": project_id,
+            "spec_version": spec_version,
+            "emitted_at": utc_now_iso(),
+            "emitted_by": actor,
+            "payload": payload,
+        }
+        wire_attachment = self._inline_attachment(attachment)
+        body = {"event": event, "attachment": wire_attachment}
+        if len(payload_bytes(body)) > MAX_MESSAGE_BYTES:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "HTTP 协议消息超过 16 MiB 上限。")
+        result = self._request(
+            "POST", f"/projects/{self._quote(project_id)}/execution/protocol/send", body
+        )
+        return {"queue_sequence": result.get("sequence"), "event": event, "attachment": wire_attachment}
 
     def poll_incoming(self, project_id: str, spec_version: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-        return self._mem.poll_incoming(project_id, spec_version)
+        try:
+            result = self._request(
+                "GET", f"/projects/{self._quote(project_id)}/execution/protocol/poll?after_seq=0&limit=100"
+            )
+        except OrchestratorError as exc:
+            return [], [{"reason": exc.message}]
+        messages = result.get("messages") if isinstance(result.get("messages"), list) else []
+        matched = [
+            m
+            for m in messages
+            if isinstance(m, dict)
+            and isinstance(m.get("event"), dict)
+            and m["event"].get("project_id") == project_id
+            and m["event"].get("spec_version") == spec_version
+        ]
+        return matched, []
 
     def ack_incoming(self, project_id: str, spec_version: str, message: Dict[str, Any]) -> None:
-        self._mem.ack_incoming(project_id, spec_version, message)
+        event = message.get("event") if isinstance(message, dict) else None
+        event_id = event.get("event_id") if isinstance(event, dict) else None
+        if not isinstance(event_id, str) or not event_id:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "待确认的协议消息缺少 event_id。")
+        self._request(
+            "POST",
+            f"/projects/{self._quote(project_id)}/execution/protocol/ack",
+            {"event_id": event_id},
+        )

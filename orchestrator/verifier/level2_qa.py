@@ -22,9 +22,11 @@ from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
     extract_json_object,
     get_local_gateway_semaphore,
+    is_retryable_http_error,
     is_loopback_url,
     open_http_request,
 )
+from se_contracts import call_with_backoff
 
 TEXT_ARTIFACT_SUFFIXES = {
     ".ts",
@@ -368,20 +370,45 @@ def run_level2_qa(
 
     use_local_sem = is_loopback_url(api_base)
     guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
+    backoff = cfg.get("api_backoff") or {}
     try:
+        max_retries = max(0, int(backoff.get("max_retries", 3)))
+    except (TypeError, ValueError):
+        max_retries = 3
+    try:
+        base_sec = max(0.0, float(backoff.get("base_sec", 2.0)))
+    except (TypeError, ValueError):
+        base_sec = 2.0
+
+    def _post(with_rf: bool) -> Dict[str, Any]:
         with guard:
-            with open_http_request(_build_l2_req(True), timeout=120) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            with open_http_request(_build_l2_req(with_rf), timeout=120) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+    try:
+        data = call_with_backoff(
+            lambda: _post(True),
+            max_retries=max_retries,
+            base_sec=base_sec,
+            should_retry=is_retryable_http_error,
+        )
     except urllib.error.HTTPError as exc:
         detail = ""
         try:
             detail = exc.read().decode("utf-8", errors="replace")[:240]
         except Exception:
             pass
+        try:
+            exc.close()
+        except Exception:
+            pass
         if exc.code == 400 and any(k in detail.lower() for k in ("response_format", "json_object", "unsupported", "invalid")):
-            with guard:
-                with open_http_request(_build_l2_req(False), timeout=120) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
+            data = call_with_backoff(
+                lambda: _post(False),
+                max_retries=max_retries,
+                base_sec=base_sec,
+                should_retry=is_retryable_http_error,
+            )
         else:
             raise
     msg_content = (data.get("choices", [{}])[0].get("message", {}) or {}).get("content")

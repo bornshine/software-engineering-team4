@@ -37,6 +37,32 @@ class OrchestrationJobRunner:
         self._jobs: Dict[str, Dict[str, Any]] = {}
         self._events: Dict[str, threading.Event] = {}
         self._pool = ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix="orch-job")
+        self._recover_interrupted_jobs()
+
+    def _recover_interrupted_jobs(self) -> None:
+        """On process start, fail jobs that were left PENDING/RUNNING by a crash."""
+        if not self._jobs_root.exists():
+            return
+        with self._lock:
+            for fpath in sorted(self._jobs_root.glob("*/*.json")):
+                try:
+                    job = json.loads(fpath.read_text(encoding="utf-8"))
+                except Exception as exc:
+                    logger.warning("Ignoring unreadable orchestration job %s: %s", fpath, exc)
+                    continue
+                if not isinstance(job, dict) or not job.get("job_id") or not job.get("project_id"):
+                    continue
+                if job.get("status") not in ("PENDING", "RUNNING"):
+                    continue
+                job["status"] = "FAILED"
+                job["error"] = {
+                    "error_code": "ERR_JOB_INTERRUPTED",
+                    "message": "服务重启，未完成作业已终止，请重新提交。",
+                    "details": {},
+                }
+                job["finished_at"] = utc_now_iso()
+                self._jobs[job["job_id"]] = job
+                self._persist_locked(job)
 
     def _job_file(self, project_id: str, job_id: str) -> Path:
         return self._jobs_root / project_id / f"{job_id}.json"

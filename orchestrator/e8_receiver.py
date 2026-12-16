@@ -20,7 +20,7 @@ from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
 
 from se_contracts.context import pack_task_context
-from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256
+from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
 from se_contracts.scenario_runner import load_scenarios_from_dir
@@ -35,7 +35,7 @@ CONTRACT_PATHS = ("contracts/tech_profile.yaml", "contracts/state_events.json", 
 GENERATED_PATHS = tuple(
     f"game/src/generated/{name}.json" for name in ("narrative_index", "art_index", "audio_index", "modules_registry")
 )
-TREE_CHECK_VERSION = "orchestrator-e8/v3"
+TREE_CHECK_VERSION = "orchestrator-e8/v4"
 
 
 def _git(git, args, *, cwd=None) -> str:
@@ -165,20 +165,65 @@ def receive_e8_package(
             l1_failures: List[str] = []
             l2_failures: List[str] = []
             policies = group_entry.get("item_policies") or {}
+            expected_ids = set(group_entry.get("task_ids") or [])
+            landing_sources: Dict[str, str] = {}
+            for source_tid, policy in policies.items():
+                if str((policy or {}).get("landing") or "none").lower() == "required":
+                    landing_id = f"SYS-LND-{source_tid}"
+                    expected_ids.add(landing_id)
+                    landing_sources[landing_id] = str(source_tid)
+            actual_ids = set(artifacts)
+            if actual_ids != expected_ids:
+                missing = sorted(expected_ids - actual_ids)
+                extra = sorted(actual_ids - expected_ids)
+                raise IntegrationError(
+                    "E8_TASK_SET_MISMATCH",
+                    "E8 交付项集合与派单授权不一致。",
+                    {"missing": missing, "extra": extra},
+                )
 
             # 1. Import and hash-verify every delivered file within its authorized write scope
+            seen_paths: set[str] = set()
             for tid, artifact in sorted(artifacts.items()):
                 task = session.tasks.get(tid)
                 policy = policies.get(tid)
-                if task is not None:
+                if not isinstance(artifact, dict):
+                    raise IntegrationError("E8_ARTIFACT_INVALID", f"交付项 {tid} 不是有效工件对象。")
+                artifact_id = artifact.get("artifact_id")
+                if artifact_id is not None and artifact_id != tid:
+                    raise IntegrationError(
+                        "E8_ARTIFACT_ID",
+                        f"交付项 {tid} 的 artifact_id 不匹配。",
+                        {"expected": tid, "actual": artifact_id},
+                    )
+                files = artifact.get("files")
+                if not isinstance(files, list) or not files:
+                    raise IntegrationError("E8_ARTIFACT_INVALID", f"交付项 {tid} 缺少文件清单。")
+                file_hashes: Dict[str, str] = {}
+                for entry in files:
+                    if not isinstance(entry, dict) or not entry.get("path") or not entry.get("sha256"):
+                        raise IntegrationError("E8_ARTIFACT_INVALID", f"交付项 {tid} 的文件条目缺少 path/sha256。")
+                    file_hashes[str(entry["path"])] = str(entry["sha256"])
+                declared_sha = artifact.get("sha256")
+                if declared_sha is not None and declared_sha != stable_json_sha256(file_hashes):
+                    raise IntegrationError(
+                        "E8_ARTIFACT_DIGEST",
+                        f"交付项 {tid} 的工件摘要不符。",
+                        {"expected": stable_json_sha256(file_hashes), "actual": declared_sha},
+                    )
+                if tid in landing_sources:
+                    scope = [f"game/data/landings/{landing_sources[tid].lower()}/"]
+                elif task is not None:
                     scope = list((policy or {}).get("write_scope") or task.writable_paths)
                 else:
-                    # Derived landing item (SYS-LND-<source>) lives under game/src/systems/
-                    scope = ["game/src/systems/", "game/data/"]
+                    raise IntegrationError("E8_TASK_SET_MISMATCH", f"交付项不属于派单任务: {tid}")
                 manifest_files: List[ArtifactFile] = []
-                for entry in artifact.get("files") or []:
+                for entry in files:
                     path = str(entry["path"])
                     expected_sha = str(entry["sha256"])
+                    if path in seen_paths:
+                        raise IntegrationError("E8_DUPLICATE_PATH", f"多个交付项声明了同一路径：{path}")
+                    seen_paths.add(path)
                     raw = _decode_file_bytes(entry, blob_store)
                     target = _checked_target(workdir, path, scope)
                     target.parent.mkdir(parents=True, exist_ok=True)
@@ -283,6 +328,12 @@ def receive_e8_package(
                 integration_base=base,
                 require_both=require_real_e8,
             )
+            if bs_rec.result == "NOT_RUN" and not is_mock_mode:
+                raise IntegrationError(
+                    "E8_BUILD_SMOKE_NOT_RUN",
+                    "生产模式要求实际执行构建与冒烟，不能以 NOT_RUN 通过 E8 技术接收。",
+                    {"build_smoke": bs_rec.model_dump(mode="json"), "log_path": bs_log},
+                )
             if require_real_e8 and (not bs_ok or bs_rec.result != "PASS" or bs_rec.run_mode != "REAL"):
                 raise IntegrationError(
                     "E8_BUILD_SMOKE_FAILED",
@@ -389,6 +440,7 @@ def receive_e8_package(
                 "build_smoke": bs_rec.model_dump(mode="json"),
                 "build_smoke_log_path": bs_log,
                 "check_version": TREE_CHECK_VERSION,
+                "verification_mode": "mock" if is_mock_mode else "real",
             }
         finally:
             git.remove_worktree(workdir)

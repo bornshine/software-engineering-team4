@@ -40,7 +40,7 @@ from se_contracts.schemas import (
 from se_contracts.write_scope import get_scenario_dir
 
 from .config import load_templates
-from .remote import ExecutionSpool
+from .remote import ExecutionSpool, HttpProtocolRemote
 from .service import ExecutionService
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -185,7 +185,12 @@ class StandaloneExecutionRuntime:
                 template_paths.append(default_tpl)
         templates = load_templates(template_paths, self.base_dir) if template_paths else {}
         remote_cfg = self.config.get("execution_remote")
-        remote = ExecutionSpool(remote_cfg, self.base_dir) if remote_cfg else None
+        if remote_cfg:
+            remote = ExecutionSpool(remote_cfg, self.base_dir)
+        elif self.config.get("execution_http_bridge"):
+            remote = HttpProtocolRemote(self.state_root)
+        else:
+            remote = None
 
         self.service = ExecutionService(
             self.state_root,
@@ -266,6 +271,22 @@ class StandaloneExecutionRuntime:
         with self._lock:
             session, bundle = self._require_project(project_id)
             return self.service.emit_status_report(session, bundle)
+
+    def poll_protocol(self, project_id: str, after_seq: int = 0, limit: int = 100) -> Dict[str, Any]:
+        with self._lock:
+            session, bundle = self._require_project(project_id)
+            messages = self.service.poll_protocol_events(session, after_seq=after_seq, limit=limit)
+            return {"messages": messages}
+
+    def receive_protocol(self, project_id: str, event: Any, attachment: Any) -> Dict[str, Any]:
+        with self._lock:
+            session, bundle = self._require_project(project_id)
+            return self.service.receive_protocol_event(session, bundle, event, attachment)
+
+    def ack_protocol(self, project_id: str, event_id: Any) -> Dict[str, Any]:
+        with self._lock:
+            session, _bundle = self._require_project(project_id)
+            return self.service.ack_protocol_event(session, event_id)
 
 
 class ExecutionHTTPServer(ThreadingHTTPServer):
@@ -399,6 +420,16 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"events": rt.list_events(m.group(1), since_seq=since)})
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/protocol/poll", path)
+            if m:
+                if not is_local_operator(self):
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机编排器轮询执行层协议消息。")
+                    return
+                after_seq = int((qs.get("after_seq") or ["0"])[0])
+                limit = int((qs.get("limit") or ["100"])[0])
+                self._send_json(200, rt.poll_protocol(m.group(1), after_seq=after_seq, limit=limit))
+                return
+
             if self._serve_static(path, is_screen):
                 return
 
@@ -434,6 +465,20 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
                 sess = rt.load_handoff(Path(str(hdir)))
                 self._send_json(200, {"project_id": sess.project_id, "spec_version": sess.spec_version})
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/protocol/(send|ack)", path)
+            if m:
+                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 协议桥请求。")
+                    return
+                if m.group(2) == "send":
+                    if not isinstance(body.get("event"), dict) or not isinstance(body.get("attachment"), dict):
+                        raise OrchestratorError("ERR_SCHEMA_INVALID", "协议消息缺少 event/attachment。")
+                    res = rt.receive_protocol(m.group(1), body["event"], body["attachment"])
+                else:
+                    res = rt.ack_protocol(m.group(1), body.get("event_id"))
+                self._send_json(200, res)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings(/test)?", path)
