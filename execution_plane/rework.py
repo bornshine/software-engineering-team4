@@ -68,8 +68,11 @@ def release_rework(plan, session, rejected):
     while True:
         source_ids = {tid for gid in affected for tid in groups[gid]["task_ids"]}
         reset = closure(direct | source_ids)
-        consumers = {gid for gid, entry in groups.items()
-                     if affected.intersection(entry["depends_on"]) or reset.intersection(entry["external_tasks"])}
+        consumers = {
+            gid
+            for gid, entry in groups.items()
+            if affected.intersection(entry["depends_on"]) or reset.intersection(entry["external_tasks"])
+        }
         if consumers <= rebuild_all:
             return direct, affected, rebuild_all, source_ids, reset
         rebuild_all.update(consumers)

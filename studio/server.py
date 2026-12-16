@@ -3,14 +3,16 @@ from __future__ import annotations
 import json
 import mimetypes
 from http import HTTPStatus
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 from deliberation.engine import DeliberationEngine
 from deliberation.schemas import DeliberationError, DeltaRfcInput
 from deliberation.server import DeliberationRequestHandler
+from execution_plane.server import ExecutionRequestHandler, StandaloneExecutionRuntime
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.schemas import OrchestratorError
 from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
@@ -55,11 +57,15 @@ class StudioHTTPServer(ThreadingHTTPServer):
         studio_frontend_dir: Path,
         deliberation_frontend_dir: Path,
         orchestrator_frontend_dir: Path,
+        execution_url: Optional[str] = None,
+        execution_runtime: Optional[StandaloneExecutionRuntime] = None,
     ) -> None:
         self.deliberation_engine = deliberation_engine
         self.orchestrator_engine = orchestrator_engine
-        # 让第一层模型配置页直接绑定第二层活体 WorkerRegistry，实现真正零重启热切换
-        self.deliberation_engine._orch_registry = self.orchestrator_engine.worker_registry
+        # L2 only exposes its QA-only registry; production AI roster lives exclusively in L3 execution_plane.
+        self.deliberation_engine._orch_registry = self.orchestrator_engine.qa_registry
+        self.execution_url = (execution_url or "").strip().rstrip("/") or None
+        self.execution_runtime = execution_runtime
         self.studio_frontend_dir = studio_frontend_dir.resolve()
         self.deliberation_frontend_dir = deliberation_frontend_dir.resolve()
         self.orchestrator_frontend_dir = orchestrator_frontend_dir.resolve()
@@ -364,6 +370,61 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "prefill_rfc": prefill_rfc,
         }
 
+    def _proxy_to_execution(self, method: str) -> None:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        if srv.execution_url:
+            parsed = urlsplit(srv.execution_url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or 8081
+            headers = {
+                name: self.headers[name]
+                for name in ("Accept", "Content-Type", "Origin", "Last-Event-ID")
+                if name in self.headers
+            }
+            body = None
+            if method == "POST":
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = self.rfile.read(length) if length > 0 else b""
+            conn = HTTPConnection(host, port, timeout=120)
+            try:
+                conn.request(method, self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+                self.send_response(resp.status)
+                for name in ("Content-Type", "Content-Length", "Cache-Control", "Location"):
+                    val = resp.getheader(name)
+                    if val:
+                        self.send_header(name, val)
+                self.end_headers()
+                while chunk := resp.read1(65536):
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (HTTPException, OSError):
+                self._send_error_json(502, "ERR_EXEC_UNAVAILABLE", f"独立第三层执行服务不可达: {srv.execution_url}")
+            finally:
+                conn.close()
+            return
+        if srv.execution_runtime is not None:
+            sub = ExecutionRequestHandler.__new__(ExecutionRequestHandler)
+            sub.request = self.request
+            sub.client_address = self.client_address
+            sub.server = _MountedServerView(srv, srv.execution_runtime, srv.orchestrator_frontend_dir)  # type: ignore[arg-type]
+            sub.server.runtime = srv.execution_runtime  # type: ignore[attr-defined]
+            sub.rfile = self.rfile
+            sub.wfile = self.wfile
+            sub.headers = self.headers
+            sub.command = self.command
+            sub.request_version = self.request_version
+            sub.requestline = self.requestline
+            sub.close_connection = self.close_connection
+            sub.path = self.path
+            getattr(sub, f"do_{method}")()
+            return
+        self._send_error_json(
+            503,
+            "ERR_EXEC_UNAVAILABLE",
+            "第三层执行层已独立部署，请先启动 execution_app.py 并在启动 Studio 时传入 --execution-url。",
+        )
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
@@ -381,8 +442,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path.startswith(("/execution/", "/screen/")):
-                self._delegate(OrchestratorRequestHandler, "do_GET", "/execution" if path.startswith("/execution/") else "",
-                               srv.orchestrator_engine, srv.orchestrator_frontend_dir)
+                self._proxy_to_execution("GET")
                 return
 
             if path.startswith("/deliberation/"):
@@ -428,8 +488,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_error_json(405, "ERR_READ_ONLY", "执行大屏为只读入口。")
                 return
             if path.startswith("/execution/"):
-                self._delegate(OrchestratorRequestHandler, "do_POST", "/execution", srv.orchestrator_engine,
-                               srv.orchestrator_frontend_dir)
+                self._proxy_to_execution("POST")
                 return
             if path.startswith("/deliberation/"):
                 self._delegate(

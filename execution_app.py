@@ -1,16 +1,21 @@
-"""Serve a separate execution entry point backed by the running Studio."""
+"""Independent L3 Execution Plane server entry point (with optional legacy Studio proxy mode)."""
 
 from __future__ import annotations
 
 import argparse
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import urlsplit
+import yaml
 
-from orchestrator.server import is_local_operator
+from execution_plane.server import ExecutionHTTPServer, StandaloneExecutionRuntime, is_local_operator
+from se_contracts.state_owner import own_state_root
 
 
 class ExecutionProxy(BaseHTTPRequestHandler):
+    """Legacy reverse-proxy handler for forwarding /execution/* and /screen/* to another HTTP backend."""
+
     def do_GET(self):
         self.forward()
 
@@ -53,7 +58,7 @@ class ExecutionProxy(BaseHTTPRequestHandler):
             response = connection.getresponse()
         except (HTTPException, OSError):
             connection.close()
-            self.send_error(502, "Studio backend is unavailable")
+            self.send_error(502, "Upstream execution backend is unavailable")
             return
         try:
             self.send_response(response.status)
@@ -71,17 +76,67 @@ class ExecutionProxy(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="执行层独立入口，代理同一 Studio 执行后端")
-    parser.add_argument("--port", type=int, default=8081)
-    parser.add_argument("--studio-port", type=int, default=8080)
+    parser = argparse.ArgumentParser(description="第三层执行层（Execution Plane）独立服务入口")
+    parser.add_argument("--host", default="127.0.0.1", help="监听主机 (默认 127.0.0.1)")
+    parser.add_argument("--port", type=int, default=8081, help="监听端口 (默认 8081)")
+    parser.add_argument("--config", default="", help="独立执行层配置文件路径 (YAML/JSON)")
+    parser.add_argument("--state-root", default=".execution_plane/", help="独立执行层状态目录 (SQLite 落盘位置)")
+    parser.add_argument("--handoff", type=Path, help="启动时预载的不可变交接包目录")
+    parser.add_argument("--execution-demo", action="store_true", help="加载内置西游执行模板")
+    parser.add_argument("--execution-template", action="append", metavar="YAML", help="显式加载执行模板")
+    parser.add_argument("--mock", action="store_true", help="固定 Mock 离线模式")
+    parser.add_argument("--proxy-studio-port", type=int, default=0, help="（兼容模式）仅作为代理转发到指定 Studio 端口")
     args = parser.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", args.port), ExecutionProxy) as server:
-        server.upstream_port = args.studio_port
-        print(f"执行层 http://127.0.0.1:{server.server_port}/execution/ · Studio {args.studio_port}", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+
+    if args.proxy_studio_port:
+        with ThreadingHTTPServer((args.host, args.port), ExecutionProxy) as server:
+            server.upstream_port = args.proxy_studio_port
+            print(f"执行层代理 http://{args.host}:{server.server_port}/execution/ -> {args.proxy_studio_port}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+        return
+
+    base_dir = Path(__file__).resolve().parent
+    cfg = {}
+    if args.config:
+        cpath = Path(args.config)
+        if not cpath.is_absolute():
+            cpath = base_dir / cpath
+        if cpath.is_file():
+            cfg = yaml.safe_load(cpath.read_text(encoding="utf-8")) or {}
+    cfg.setdefault("state_root", args.state_root)
+    if args.execution_demo:
+        cfg["execution_demo"] = True
+    if args.execution_template:
+        cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
+    if "execution_remote" in cfg and args.host not in {"127.0.0.1", "localhost"}:
+        parser.error("execution_remote 通道仅允许绑定本机回环地址")
+
+    state_root = Path(cfg["state_root"])
+    if not state_root.is_absolute():
+        state_root = (base_dir / state_root).resolve()
+
+    with own_state_root(state_root):
+        runtime = StandaloneExecutionRuntime(cfg, base_dir=base_dir, force_mock=args.mock)
+        default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
+        if args.handoff:
+            runtime.load_handoff(args.handoff.resolve())
+        elif default_v1.is_dir():
+            runtime.load_handoff(default_v1)
+
+        with ExecutionHTTPServer((args.host, args.port), runtime, base_dir / "frontend") as server:
+            mode_tag = "MOCK" if runtime.service.force_mock else "LIVE/MOCK 可切换"
+            print(
+                f"Execution Plane (L3) standalone server running at http://{args.host}:{server.server_port}/execution/ "
+                f"[{mode_tag}] (Screen: /screen/)",
+                flush=True,
+            )
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
 
 
 if __name__ == "__main__":

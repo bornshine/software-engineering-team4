@@ -18,12 +18,21 @@ from uuid import uuid4
 from deliberation.engine import DeliberationEngine
 from deliberation.runtime_config import load_runtime_config
 from execution_app import ExecutionProxy
-from orchestrator.budget_guard import BudgetGuard
+from execution_plane import (
+    Calls,
+    ExecutionHTTPServer,
+    MockWorker,
+    Model,
+    Roster,
+    StandaloneExecutionRuntime,
+    materialize,
+    validated_roster,
+)
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.execution_ai import Calls, Model, Roster, materialize, validated_roster
-from orchestrator.schemas import OrchestratorError
-from orchestrator.state_owner import own_state_root
-from orchestrator.workers import MockWorker
+from se_contracts.budget import BudgetGuard
+from se_contracts.handoff import load_handoff_bundle
+from se_contracts.schemas import OrchestratorError
+from se_contracts.state_owner import own_state_root
 from studio.server import StudioHTTPServer
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,10 +173,9 @@ class ExecutionAITest(unittest.TestCase):
     def test_malformed_narrative_yaml_is_preserved_and_skips_paid_review(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            engine = OrchestratorEngine({"state_root": str(root / "state"),
-                                         "workspace_root": str(root / "workspace")}, base_dir=ROOT)
-            engine.load_project(FIXTURE)
-            session = engine.get_session(PROJECT)
+            rt = StandaloneExecutionRuntime({"state_root": str(root / "l3_state")}, base_dir=ROOT, force_mock=False)
+            session = rt.load_handoff(FIXTURE)
+            bundle = load_handoff_bundle(FIXTURE)
             task = session.tasks["NAR-001"]
             item = {"task_id": task.task_id, "source_task_id": task.task_id, "versions": [],
                     "feedback": "", "write_scope": task.writable_paths, "depends_on": []}
@@ -176,8 +184,8 @@ class ExecutionAITest(unittest.TestCase):
             calls.call.return_value = {"files": [{"path": input_path, "content": "items: [\n"}]}
             roster = Roster.defaults()
             producer = next(agent for agent in roster.producers if agent.discipline == "narrative")
-            artifact = engine.execution._produce(
-                session, engine._get_bundle(session), {"items": {}}, item, {"per_attempt_call_cap": 2},
+            artifact = rt.service._produce(
+                session, bundle, {"items": {}}, item, {"per_attempt_call_cap": 2},
                 agent=producer, reviewer=roster.reviewers["narrative"], calls=calls,
             )
             self.assertEqual(calls.call.call_count, 1)
@@ -190,8 +198,8 @@ class ExecutionAITest(unittest.TestCase):
 
     def test_roster_limits_and_artifact_write_scope(self):
         roster = Roster.defaults().model_dump()
-        roster["producers"].extend({**roster["producers"][0], "id": f"extra-{i}"} for i in range(6))
-        self.assertEqual(len(validated_roster(roster).producers), 10)
+        roster["producers"].extend({**roster["producers"][0], "id": f"extra-{i}"} for i in range(8))
+        self.assertEqual(len(validated_roster(roster).producers), 12)
         roster["producers"].append({**roster["producers"][0], "id": "extra"})
         with self.assertRaises(OrchestratorError):
             validated_roster(roster)
@@ -217,12 +225,17 @@ class ExecutionAITest(unittest.TestCase):
     def test_http_roles_hot_swap_and_read_only_shared_execution(self):
         with tempfile.TemporaryDirectory() as directory, model_key():
             root = Path(directory)
-            config = {"state_root": str(root / "state"), "workspace_root": str(root / "workspace"), "execution_demo": True}
-            mock = OrchestratorEngine(dict(config), base_dir=ROOT, force_mock=True)
-            mock.load_project(FIXTURE)
-            mock.apply_gate_decision(PROJECT, "G1", "confirm")
-            mock.run_wave(PROJECT)
-            engine = OrchestratorEngine(config, base_dir=ROOT)
+            l3_cfg = {"state_root": str(root / "l3_state"), "execution_demo": True}
+            l3_rt = StandaloneExecutionRuntime(l3_cfg, base_dir=ROOT, force_mock=False)
+            l3_sess = l3_rt.load_handoff(FIXTURE)
+            # Mark TECH-001 baseline satisfied for the v1 pilot template (SYS/NAR groups)
+            l3_sess.tasks["TECH-001"].state = l3_sess.tasks["TECH-001"].state.SUCCEEDED
+            l3_sess.tasks["TECH-001"].last_commit = "0123456789abcdef"
+
+            l2_cfg = {"state_root": str(root / "l2_state"), "workspace_root": str(root / "l2_ws")}
+            engine = OrchestratorEngine(l2_cfg, base_dir=ROOT, force_mock=True)
+            engine.load_project(FIXTURE)
+
             models = ThreadingHTTPServer(("127.0.0.1", 0), ModelEndpoint)
             models.models = []
             with serve(models) as provider:
@@ -236,68 +249,70 @@ class ExecutionAITest(unittest.TestCase):
                 for role in ("dispatch", "merge"):
                     roster[role].update(settings, model=role)
 
+                l3_srv = ExecutionHTTPServer(("127.0.0.1", 0), l3_rt, ROOT / "frontend")
                 deliberation_cfg = load_runtime_config(Path("deliberation_runtime.yaml"), ROOT)
                 deliberation_cfg.update(state_root=str(root / "deliberation"), memory_root=str(root / "memory"), handoff_root=str(root / "handoff"))
-                studio = StudioHTTPServer(("127.0.0.1", 0), DeliberationEngine(deliberation_cfg, base_dir=ROOT, force_mock=True), engine,
-                                          studio_frontend_dir=ROOT / "studio_frontend", deliberation_frontend_dir=ROOT / "deliberation_frontend",
-                                          orchestrator_frontend_dir=ROOT / "frontend")
-                proxy = ThreadingHTTPServer(("127.0.0.1", 0), ExecutionProxy)
-                proxy.upstream_port = studio.server_port
-                with serve(studio) as base, serve(proxy) as secondary:
-                    path = f"/execution/api/projects/{PROJECT}/execution"
-                    self.assertEqual(request(base, path + "/ai-settings", {"revision": 0, "roster": roster}, origin="https://elsewhere.example")[0], 403)
-                    code, saved = request(secondary, path + "/ai-settings", {"revision": 0, "roster": roster}, origin=secondary)
-                    self.assertEqual(code, 200, saved)
-                    self.assertNotIn("local-test-key", json.dumps(saved))
-                    self.assertEqual(request(base, path + "/ai-settings", {"revision": 0, "roster": roster})[0], 409)
-                    self.assertEqual(len(request(base, path + "/checks")[1]["config"]["checks"]), 27)
-                    self.assertEqual(request(base, f"/execution/api/projects/{PROJECT}/demo/inject", {"task_id": "SYS-001", "faults": ["fail_once"]})[0], 400)
+                with serve(l3_srv) as l3_base:
+                    studio = StudioHTTPServer(
+                        ("127.0.0.1", 0),
+                        DeliberationEngine(deliberation_cfg, base_dir=ROOT, force_mock=True),
+                        engine,
+                        studio_frontend_dir=ROOT / "studio_frontend",
+                        deliberation_frontend_dir=ROOT / "deliberation_frontend",
+                        orchestrator_frontend_dir=ROOT / "frontend",
+                        execution_url=l3_base,
+                    )
+                    proxy = ThreadingHTTPServer(("127.0.0.1", 0), ExecutionProxy)
+                    proxy.upstream_port = studio.server_port
+                    with serve(studio) as base, serve(proxy) as secondary:
+                        path = f"/execution/api/projects/{PROJECT}/execution"
+                        self.assertEqual(request(base, path + "/ai-settings", {"revision": 0, "roster": roster}, origin="https://elsewhere.example")[0], 403)
+                        code, saved = request(secondary, path + "/ai-settings", {"revision": 0, "roster": roster}, origin=secondary)
+                        self.assertEqual(code, 200, saved)
+                        self.assertNotIn("local-test-key", json.dumps(saved))
+                        self.assertEqual(request(base, path + "/ai-settings", {"revision": 0, "roster": roster})[0], 409)
+                        self.assertEqual(len(request(base, path + "/checks")[1]["config"]["checks"]), 27)
 
-                    def command(action, body=None, **fields):
-                        body = body or {"command_id": uuid4().hex, "spec_version": SPEC, **fields}
-                        status, result = request(secondary, path + "/" + action, body)
-                        self.assertEqual(status, 200, result)
-                        return result["group"]
+                        def command(action, body=None, **fields):
+                            body = body or {"command_id": uuid4().hex, "spec_version": SPEC, **fields}
+                            status, result = request(secondary, path + "/" + action, body)
+                            self.assertEqual(status, 200, result)
+                            return result["group"]
 
-                    group = command("dispatch")
-                    auth = {"authorization_id": group["manifest"]["authorization_id"]}
-                    for task in ("SYS-001", "NAR-001", "SYS-LND-NAR-001"):
-                        current = group["items"][task]
-                        group = command("claim", task_id=task, expected_revision=current["state_revision"], **auth)
-                        item = group["items"][task]
-                        cmd = {"command_id": uuid4().hex, "spec_version": SPEC, "task_id": task, **auth,
-                               "expected_revision": item["state_revision"], "generation": item["generation"], "claim_token": item["claim"]["token"]}
-                        group = command("submit", cmd)
-                        count = len(models.models)
-                        command("submit", cmd)
-                        self.assertEqual(len(models.models), count)
-                        item = group["items"][task]
-                        self.assertIn("AI.REVIEW.v1", [check["check_id"] for check in item["artifact"]["checks"]])
-                        if task == "SYS-001":
-                            roster["producers"][0]["model"] = "producer-system-hot"
-                            self.assertEqual(request(base, path + "/ai-settings", {"revision": 1, "roster": roster})[0], 200)
-                        if item["state"] == "PENDING_GOD":
-                            artifact = item["artifact"]
-                            group = command("approve", task_id=task, expected_revision=item["state_revision"],
-                                            artifact_version=artifact["version"], sha256=artifact["sha256"], **auth)
-                    group = command("candidate", expected_revision=group["state_revision"], **auth)
-                    self.assertEqual(group["candidate"]["merge_ai"]["model"], "merge")
-                    package = {name: group["candidate"][name] for name in ("candidate_id", "package_sha256")}
-                    group = command("deliver", expected_revision=group["state_revision"], **package, **auth)
-                    group = command("receive", expected_revision=group["state_revision"], **package, **auth)
-                    self.assertEqual(group["delivery"]["status"], "TECH_ACCEPTED", group["delivery"].get("failure"))
-                    group = command("activate", expected_revision=group["state_revision"],
-                                    integration_commit=group["delivery"]["candidate_commit"], integration_base=group["delivery"]["integration_base"],
-                                    **package, **auth)
-                    self.assertEqual(group["delivery"]["status"], "MILESTONE_ACTIVE")
-                    self.assertEqual(models.models, ["dispatch", "producer-system", "review-system", "producer-narrative",
-                                                     "review-narrative", "producer-system-hot", "review-system", "merge"])
-                    self.assertEqual(request(base, path)[1], request(secondary, path)[1])
-                    self.assertTrue(request(base, path)[1]["can_dispatch"])
-                    screen = f"/screen/api/projects/{PROJECT}"
-                    self.assertEqual(request(base, screen)[1], request(secondary, screen)[1])
-                    self.assertNotIn("claim", json.dumps(request(base, screen)[1]))
-                    self.assertEqual(request(base, screen, {})[0], 405)
-                    self.assertEqual(request(secondary, screen, {})[0], 405)
-                    restarted = OrchestratorEngine(config, base_dir=ROOT)
-                    self.assertEqual(restarted.execution_ai_settings(PROJECT)["revision"], 2)
+                        group = command("dispatch")
+                        auth = {"authorization_id": group["manifest"]["authorization_id"]}
+                        for task in ("SYS-001", "NAR-001", "SYS-LND-NAR-001"):
+                            current = group["items"][task]
+                            group = command("claim", task_id=task, expected_revision=current["state_revision"], **auth)
+                            item = group["items"][task]
+                            cmd = {"command_id": uuid4().hex, "spec_version": SPEC, "task_id": task, **auth,
+                                   "expected_revision": item["state_revision"], "generation": item["generation"], "claim_token": item["claim"]["token"]}
+                            group = command("submit", cmd)
+                            count = len(models.models)
+                            command("submit", cmd)
+                            self.assertEqual(len(models.models), count)
+                            item = group["items"][task]
+                            self.assertIn("AI.REVIEW.v1", [check["check_id"] for check in item["artifact"]["checks"]])
+                            if task == "SYS-001":
+                                roster["producers"][0]["model"] = "producer-system-hot"
+                                self.assertEqual(request(base, path + "/ai-settings", {"revision": 1, "roster": roster})[0], 200)
+                            if item["state"] == "PENDING_GOD":
+                                artifact = item["artifact"]
+                                group = command("approve", task_id=task, expected_revision=item["state_revision"],
+                                                artifact_version=artifact["version"], sha256=artifact["sha256"], **auth)
+                        group = command("candidate", expected_revision=group["state_revision"], **auth)
+                        self.assertEqual(group["candidate"]["merge_ai"]["model"], "merge")
+                        package = {name: group["candidate"][name] for name in ("candidate_id", "package_sha256")}
+                        group = command("deliver", expected_revision=group["state_revision"], **package, **auth)
+                        self.assertEqual(group["delivery"]["status"], "DELIVERED")
+                        self.assertEqual(models.models, ["dispatch", "producer-system", "review-system", "producer-narrative",
+                                                         "review-narrative", "producer-system-hot", "review-system", "merge"])
+                        self.assertEqual(request(base, path)[1], request(secondary, path)[1])
+                        screen = f"/screen/api/projects/{PROJECT}"
+                        self.assertEqual(request(base, screen)[1], request(secondary, screen)[1])
+                        self.assertNotIn("claim", json.dumps(request(base, screen)[1]))
+                        self.assertEqual(request(base, screen, {})[0], 405)
+                        self.assertEqual(request(secondary, screen, {})[0], 405)
+                        restarted = StandaloneExecutionRuntime(l3_cfg, base_dir=ROOT, force_mock=False)
+                        restarted.load_handoff(FIXTURE)
+                        self.assertEqual(restarted.ai_settings(PROJECT)["revision"], 2)

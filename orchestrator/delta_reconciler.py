@@ -106,7 +106,7 @@ def reconcile_delta_upgrade(
             )
     session.budget.cost_reserved = 0.0
     session.budget.calls_reserved = 0
-    workspace_mgr.cleanup_all_attempts(session.project_id)
+    workspace_mgr.cleanup_all_verify_worktrees(session.project_id)
 
     # 步骤 2：重算共享状态/事件/输入契约并检测变更 ID
     old_se = session.state_events
@@ -333,10 +333,8 @@ def reconcile_delta_upgrade(
     session.qa_final_report_ref = None
     session.warnings.extend(warnings)
 
-    # An execution-managed upgrade stages these projection files with its next E8 candidate.
-    if execution_reaccept is None:
-        workspace_mgr.write_contracts_to_main(session)
-        workspace_mgr.regenerate_shared_generated_files(session)
+    workspace_mgr.write_contracts_to_main(session)
+    workspace_mgr.regenerate_shared_generated_files(session)
 
     # 重算 CPM
     concurrency = config.get("concurrency", {})

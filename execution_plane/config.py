@@ -1,4 +1,4 @@
-"""Deployment-owned execution policy. DAG nodes and write ceilings come from orchestration."""
+"""Deployment-owned execution policy (v1 + v2 BOOTSTRAP/multi-group support)."""
 
 from __future__ import annotations
 
@@ -8,11 +8,19 @@ from typing import Annotated, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .handoff_loader import stable_json_sha256
-from .schemas import OrchestratorError, TaskKind
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.schemas import OrchestratorError, TaskKind
 
-Discipline = Literal["system", "narrative", "art", "audio"]
-DISCIPLINES = {TaskKind.SYS: "system", TaskKind.NAR: "narrative", TaskKind.ART: "art", TaskKind.AUD: "audio"}
+Discipline = Literal["tech", "system", "narrative", "art", "audio"]
+PROD_DISCIPLINES = ("system", "narrative", "art", "audio")
+DISCIPLINES = {
+    TaskKind.TECH: "tech",
+    TaskKind.SYS: "system",
+    TaskKind.NAR: "narrative",
+    TaskKind.ART: "art",
+    TaskKind.AUD: "audio",
+}
+GroupKind = Literal["production", "bootstrap"]
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
 PositiveInt = Annotated[int, Field(gt=0)]
 
@@ -24,6 +32,7 @@ class Policy(BaseModel):
 class CapacityPolicy(Policy):
     total: PositiveInt | None = None
     discipline: PositiveInt | None = None
+    tech: PositiveInt | None = None
     system: PositiveInt | None = None
     narrative: PositiveInt | None = None
     art: PositiveInt | None = None
@@ -39,7 +48,7 @@ class BudgetPolicy(Policy):
 
 class ItemPolicy(Policy):
     task_id: Identifier
-    rigidity: Literal["AUTO", "SAMPLE", "RIGID"]
+    rigidity: Literal["AUTO", "SAMPLE", "RIGID"] = "AUTO"
     landing: Literal["none", "required"] = "none"
     write_scope: list[str] | None = Field(default=None, min_length=1)
     depends_on: list[Identifier] = Field(default_factory=list)
@@ -48,6 +57,7 @@ class ItemPolicy(Policy):
 class GroupPolicy(Policy):
     group_id: Identifier
     checkpoint: Identifier
+    group_kind: GroupKind = "production"
     items: list[ItemPolicy] = Field(min_length=1)
     depends_on: list[Identifier] = Field(default_factory=list)
     business_milestones: list[str] | None = None
@@ -56,7 +66,7 @@ class GroupPolicy(Policy):
 
 
 class ExecutionTemplate(Policy):
-    schema_version: Literal["execution-template/v1"]
+    schema_version: Literal["execution-template/v1", "execution-template/v2"]
     project_id: Identifier
     spec_versions: list[Identifier] = Field(min_length=1)
     groups: list[GroupPolicy] = Field(min_length=1)
@@ -80,7 +90,9 @@ class ExecutionTemplate(Policy):
         return self
 
     def digest(self):
-        return stable_json_sha256(self.model_dump(mode="json", exclude={"spec_versions", "example", "budget", "capacity"}))
+        return stable_json_sha256(
+            self.model_dump(mode="json", exclude={"spec_versions", "example", "budget", "capacity"})
+        )
 
 
 def unique(values, field):
@@ -104,7 +116,9 @@ def load_templates(paths, base_dir):
         if not path.is_absolute():
             path = base_dir / path
         try:
-            template = ExecutionTemplate.model_validate(yaml.load(path.read_text(encoding="utf-8-sig"), Loader=_UniqueYaml))
+            template = ExecutionTemplate.model_validate(
+                yaml.load(path.read_text(encoding="utf-8-sig"), Loader=_UniqueYaml)
+            )
         except (OSError, yaml.YAMLError, ValueError, TypeError, ValidationError) as exc:
             raise OrchestratorError("ERR_EXEC_CONFIG", f"执行模板 {path.name} 无效：{exc}") from exc
         for spec in template.spec_versions:

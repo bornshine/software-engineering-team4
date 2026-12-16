@@ -1,45 +1,43 @@
-"""Orchestrator-side handoff contract, authority matrix, and production integration policy."""
+"""Orchestrator-side handoff contract v2 descriptor (pure decoupled L2 <-> L3)."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-from .check_registry import CHECK_VERSION, build_project_check_config
-from .handoff_loader import stable_json_sha256
-from .schemas import HandoffBundle, SessionState
+from se_contracts.check_registry import CHECK_VERSION, build_project_check_config
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.protocol import INTERFACE_VERSION_V3, MAX_MESSAGE_BYTES, PROTOCOL_V2
+from se_contracts.schemas import HandoffBundle, SessionState
 
 DEFAULT_INTEGRATION_POLICY: Dict[str, Any] = {
+    "architecture": {
+        "mode": "strict_decoupled_control_and_execution_planes",
+        "orchestrator_produces_game_artifacts": False,
+        "tech_bootstrap_owner": "execution_bootstrap_group",
+        "integ_registration_owner": "orchestrator_deterministic_registry",
+        "qa_final_executor": "orchestrator_builtin_verifier",
+    },
     "authority": {
         "e1_dispatch_issuer": "orchestrator",
+        "e1_control_issuer": "orchestrator",
         "e8_tech_receive_issuer": "orchestrator",
         "e8_milestone_activation_issuer": "orchestrator",
         "e8_milestone_approver": "human_director",
-        "integ_executor": "orchestrator",
+        "integ_verifier": "orchestrator",
         "qa_final_executor": "orchestrator",
         "g4_approver": "human_director",
         "g4_retains_release_and_reject": True,
     },
     "transport": {
-        "mode": "controlled_shared_directory",
-        "protocol": "exec-e1-e8-spool/v1",
-        "interface_version": "exec-v2",
-        "sync_trigger": "request_triggered",
-        "max_message_bytes": 16 * 1024 * 1024,
-        "max_file_bytes": 16 * 1024 * 1024,
-        "retention_hours": 168,
-        "replay_window_hours": 72,
-        "retry_policy": {"max_attempts": 5, "backoff_base_sec": 2},
-        "alert_owner": {
-            "dispatch_and_receive": "orchestrator",
-            "ack_timeout": "orchestrator",
-            "worker_claim_and_submit": "execution",
-        },
+        "mode": "decoupled_spool_or_http_with_artifact_blob_store",
+        "protocol": PROTOCOL_V2,
+        "interface_version": INTERFACE_VERSION_V3,
+        "artifact_delivery": "content_addressed_blob_ref_with_inline_fallback",
+        "max_message_bytes": MAX_MESSAGE_BYTES,
         "auth_and_keys": {
-            "pilot_mechanism": "directional_hmac_sha256_env_vars",
+            "mechanism": "directional_hmac_sha256_env_vars",
             "key_rotation_days": 30,
-            "production_cross_host_requirement": "per_role_identity_tls_and_kms_rotation",
-            "artifact_confidentiality": "restricted_dir_acl_in_pilot_tls_encryption_required_in_cross_host_prod",
         },
         "ack_semantics": {
             "persist_before_ack": True,
@@ -48,15 +46,16 @@ DEFAULT_INTEGRATION_POLICY: Dict[str, Any] = {
         },
     },
     "lifecycle": {
-        "authorization_rotation": "stop_old_channel_and_reissue_on_new_channel_for_remote_pilot",
-        "same_spec_replan": "cas_by_plan_revision_and_graph_sha256_same_process_only",
-        "spec_upgrade_delta": "formal_delta_rfc_clean_git_required_old_receipts_audit_only",
-        "post_delivery_rework": "g4_reject_tasks_or_milestone_reject_preserves_git_history_and_revokes_old_receipt",
+        "remote_live_ai_enabled": True,
+        "remote_real_e8_enabled": True,
+        "remote_delta_upgrade": "e1_control_revoke_spec_and_reissue",
+        "post_delivery_rework": "e1_control_rework_task_preserves_git_history",
+        "requirement_defect_routing": "e8_suspended_req_defect_escalates_to_g3_cr",
         "module_split_policy": {
-            "single_group_per_gdd_module_v1": True,
+            "multi_group_per_gdd_module_v2": True,
+            "pure_non_system_groups_allowed": True,
             "shared_generated_owner": "orchestrator",
-            "integ_trigger_when_split": "after_all_module_subpackages_accepted",
-            "dependency_release_condition": "all_upstream_subpackages_milestone_active",
+            "integ_trigger_when_split": "after_all_module_subgroups_milestone_active",
         },
     },
     "non_blocking_params": {
@@ -70,6 +69,7 @@ DEFAULT_INTEGRATION_POLICY: Dict[str, Any] = {
         "evidence_archive_subdir": "evidence",
         "audio_duration_tolerance_sec": 0.5,
         "audio_clip_peak_16bit": 32767,
+        "require_real_e8": False,
     },
 }
 
@@ -94,103 +94,58 @@ def resolve_integration_policy(config: Dict[str, Any]) -> Dict[str, Any]:
 def build_handoff_contract_descriptor(
     session: SessionState,
     bundle: HandoffBundle,
-    execution_snapshot: Dict[str, Any],
+    execution_overview: Dict[str, Any],
     baseline_info: Dict[str, Any],
     config: Dict[str, Any],
     base_dir: Path,
 ) -> Dict[str, Any]:
-    """
-    Build the complete orchestrator-to-execution production handoff descriptor
-    aligned with the 2026-12-08 handoff checklist (Sections I, II, III).
-    """
+    """Build deterministic orchestrator-to-execution v2 contract descriptor."""
     policy = resolve_integration_policy(config)
     check_config = build_project_check_config(session, bundle, config, base_dir)
 
-    plan = execution_snapshot.get("plan", {})
-    dispatched = execution_snapshot.get("groups", {})
+    plan = execution_overview.get("plan", {})
+    groups_map = plan.get("groups", {})
+    dispatched = execution_overview.get("dispatched", {})
 
     group_mappings: List[Dict[str, Any]] = []
-    for entry in plan.get("groups", []):
-        gid = entry["group_id"]
-        live_group = dispatched.get(gid)
-        delivery = (live_group or {}).get("delivery")
-        group_mappings.append({
-            "group_id": gid,
-            "gdd_ref": entry.get("gdd_ref"),
-            "checkpoint": entry.get("checkpoint"),
-            "business_milestones": list(entry.get("business_milestones", [])),
-            "task_ids": list(entry.get("task_ids", [])),
-            "depends_on": list(entry.get("depends_on", [])),
-            "external_tasks": list(entry.get("external_tasks", [])),
-            "status": entry.get("status"),
-            "authorization_id": (live_group or {}).get("manifest", {}).get("authorization_id"),
-            "manifest_revision_seq": (live_group or {}).get("manifest", {}).get("revision_seq"),
-            "verified_upstream_receipts": (live_group or {}).get("upstream", {}),
-            "delivery_status": (delivery or {}).get("status"),
-            "candidate_commit": (delivery or {}).get("candidate_commit"),
-            "package_sha256": (delivery or {}).get("package_sha256"),
-        })
+    for gid, entry in sorted(groups_map.items()):
+        live = dispatched.get(gid) or {}
+        group_mappings.append(
+            {
+                "group_id": gid,
+                "group_kind": entry.get("group_kind", "production"),
+                "gdd_ref": entry.get("gdd_ref"),
+                "checkpoint": entry.get("checkpoint"),
+                "task_ids": list(entry.get("task_ids", [])),
+                "depends_on": list(entry.get("depends_on", [])),
+                "disciplines_present": list(entry.get("disciplines_present", [])),
+                "reuse_groups": list(entry.get("reuse_groups", [])),
+                "status": live.get("status", "PENDING"),
+                "candidate_commit": live.get("candidate_commit"),
+                "milestone_active": live.get("status") == "MILESTONE_ACTIVE",
+            }
+        )
 
-    tech_task = session.tasks.get("TECH-001")
-    project_input = {
+    write_ceilings = {
+        tid: list(t.writable_paths)
+        for tid, t in sorted(session.tasks.items())
+        if t.writable_paths
+    }
+
+    descriptor: Dict[str, Any] = {
+        "schema_version": "orchestrator_execution_handoff/v2",
         "project_id": session.project_id,
         "spec_version": session.spec_version,
         "parent_version": session.parent_version,
-        "canonical_sha256": session.canonical_sha256,
         "project_state": session.project_state.value,
-        "task_graph": {
-            "graph_sha256": plan.get("graph_sha256"),
-            "plan_revision_seq": plan.get("revision_seq", 0),
-            "node_count": len(session.tasks),
-            "edge_count": len(session.edges),
-            "edges": session.edges,
-            "source_tasks": [
-                {
-                    "task_id": t.task_id,
-                    "kind": t.kind.value,
-                    "req_id": t.req_id,
-                    "gdd_ref": t.gdd_ref,
-                    "depends_on": list(t.depends_on),
-                    "state": t.state.value,
-                    "write_scope_ceiling": list(t.writable_paths),
-                }
-                for t in sorted(session.tasks.values(), key=lambda x: x.task_id)
-            ],
-        },
-        "technical_contracts": {
-            "tech_profile_ref": session.tech_profile_ref,
-            "tech_profile_sha256": stable_json_sha256(
-                session.tech_profile.model_dump(mode="json", exclude={"confirmed_at", "confirmed_by"})
-            ),
-            "tech_profile": session.tech_profile.model_dump(mode="json"),
-            "contract_sha256": dict(session.contract_sha256),
-            "tech_base_commit": tech_task.last_commit if tech_task else None,
-            "integration_baseline_sha256": baseline_info.get("integration_baseline_sha256"),
-        },
-        "source_write_scope_ceilings": {
-            tid: list(task.writable_paths)
-            for tid, task in sorted(session.tasks.items())
-        },
-        "group_checkpoint_mapping": group_mappings,
-    }
-
-    descriptor = {
-        "schema_version": "orchestrator_execution_handoff/v1",
-        "project_id": session.project_id,
-        "spec_version": session.spec_version,
-        "remote_role": execution_snapshot.get("remote_role"),
-        "authority_matrix": policy["authority"],
-        "project_input": project_input,
-        "workspace_baseline": baseline_info,
-        "project_check_config": check_config,
-        "transport_and_ack_policy": policy["transport"],
-        "lifecycle_and_revocation": policy["lifecycle"],
-        "non_blocking_params": policy["non_blocking_params"],
-        "acceptance_sequence": {
-            "round_1": "mock_e1_auth_e8_delivery_durable_ack_once_only_and_main_merge_gate",
-            "round_2": "xiyou_project_verification_single_task_integ_qa_final_replay_and_build_smoke_logs",
-            "out_of_scope_for_this_round": ["real_execution_ai", "independent_acceptance_ai", "external_billing"],
-        },
+        "canonical_sha256": session.canonical_sha256,
+        "plan_graph_sha256": plan.get("graph_sha256"),
+        "baseline": baseline_info,
+        "policy": policy,
+        "write_scope_ceilings": write_ceilings,
+        "group_mappings": group_mappings,
+        "check_config_sha256": check_config["config_sha256"],
+        "check_count": len(check_config["checks"]),
     }
     descriptor["descriptor_sha256"] = stable_json_sha256(descriptor)
     return descriptor

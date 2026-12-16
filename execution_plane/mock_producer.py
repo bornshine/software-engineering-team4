@@ -11,10 +11,25 @@ from pathlib import Path
 from typing import Any, Dict, List
 import yaml
 
-from ..handoff_loader import compute_file_sha256
-from ..schemas import ArtifactFile, ArtifactManifest
-from ..workspace_manager import is_path_allowed
-from .base import WorkerResult
+from dataclasses import dataclass
+from typing import Optional
+
+from se_contracts.hashing import compute_file_sha256
+from se_contracts.schemas import ArtifactFile, ArtifactManifest
+from se_contracts.write_scope import is_path_allowed
+
+
+@dataclass
+class ProducerResult:
+    ok: bool
+    manifest: Optional[ArtifactManifest] = None
+    error_message: str = ""
+    api_calls: int = 0
+    cost: float = 0.0
+    runtime_sec: float = 0.0
+
+
+WorkerResult = ProducerResult
 
 
 def _build_silent_wav_bytes(duration_sec: float = 1.2, sample_rate: int = 16000) -> bytes:
@@ -40,6 +55,8 @@ def _extract_max_chars(deliverable_spec: str) -> int:
 
 def mock_output_paths(kind: str, req_id: str, *, audio_events: int = 0) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Required outputs and optional outputs of the production Mock adapter."""
+    if kind == "TECH":
+        return ("game/package.json", "game/src/main.ts", "game/tools/replay_harness.js"), ()
     slug = req_id.lower()
     if kind == "SYS":
         # The scenario runner needs the implementation. The unit stub is supplemental.

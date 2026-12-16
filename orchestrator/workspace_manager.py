@@ -1,23 +1,38 @@
+"""Pure L2 Verification & Main Git Workspace Manager (zero production attempt workspaces).
+
+Responsibilities:
+1. Main project sandbox Git repository (`workspace/<project_id>/`).
+2. Read-only / candidate isolated `git worktree` checkouts for E8 technical reception,
+   build+smoke, and QA-FINAL (never used for L3 production!).
+3. Authoritative contract persistence (`contracts/`), deterministic shared index generation
+   (`game/src/generated/*.json`), and deterministic module binding registration
+   (`game/src/modules/<gdd_slug>/module_binding.json`, Option 2B).
+4. Deprecated task tombstoning (`archive/<spec_version>/`) and build+smoke execution with logs.
+"""
+
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
+from pathlib import Path
 import shutil
 import subprocess
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Optional, Tuple
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 import yaml
 
-from .check_registry import CHECK_VERSION
+from se_contracts.check_registry import CHECK_VERSION
+from se_contracts.hashing import compute_file_sha256
+from se_contracts.schemas import CheckEvidenceRecord, GitCommitEntry, SessionState, TaskKind, TaskStatus
+from se_contracts.state_owner import atomic_write_text, force_rmtree
+from se_contracts.write_scope import get_scenario_dir, is_path_allowed
+
 from .git_sandbox import GitSandbox
-from .handoff_loader import compute_file_sha256
-from .schemas import CheckEvidenceRecord, GitCommitEntry, SessionState, TaskKind, TaskRecord, TaskStatus
-from .state_store import StateStore, atomic_write_text, force_rmtree
-from .tech_bootstrap import get_scenario_dir
+from .state_store import StateStore
 
 
 def _snapshot_tree(root: Path) -> Dict[str, str]:
-    """统计工作区内除 .git 外的全部文件 SHA-256 快照。"""
+    """Compute canonical SHA-256 snapshot for all files under root excluding .git."""
     snap: Dict[str, str] = {}
     if not root.exists():
         return snap
@@ -31,38 +46,8 @@ def _snapshot_tree(root: Path) -> Dict[str, str]:
     return snap
 
 
-def is_path_allowed(rel_posix: str, allowed_prefixes: List[str]) -> bool:
-    path = PurePosixPath(rel_posix.replace("\\", "/"))
-    if not path.parts or path.is_absolute() or ".." in path.parts or ":" in rel_posix:
-        return False
-    scopes = (PurePosixPath(prefix.replace("\\", "/")) for prefix in allowed_prefixes)
-    return any(scope.parts and path.is_relative_to(scope) for scope in scopes)
-
-
-@dataclass
-class AttemptWorkspace:
-    attempt_dir: Path
-    baseline_snapshot: Dict[str, str]
-    used_worktree: bool
-
-
-@dataclass
-class MergeResult:
-    ok: bool
-    commit: Optional[GitCommitEntry] = None
-    git_sync_ok: bool = True
-    error_reason: str = ""
-    build_smoke_record: Optional[CheckEvidenceRecord] = None
-    build_smoke_log_path: Optional[str] = None
-
-
 class WorkspaceManager:
-    """
-    §7.3 隔离尝试工作区与主工作区串行合并控制器：
-    1. 每次尝试基于主工作区创建 git worktree（fallback 为完整目录快照复制）。
-    2. Worker 结束后比对快照，发现越界改动立即拦截并导出 audit patch 后销毁 worktree。
-    3. 验收通过后由主线程单写者合并独占目录 -> 编排器重生成 game/src/generated/ -> 构建冒烟 -> 提交。
-    """
+    """L2 Main Git workspace & isolated verification checkout controller."""
 
     def __init__(self, workspace_root: Path, store: StateStore) -> None:
         self.workspace_root = workspace_root.resolve()
@@ -72,11 +57,10 @@ class WorkspaceManager:
     def main_workspace(self, project_id: str) -> Path:
         return self.workspace_root / project_id
 
-    def attempts_root(self, project_id: str) -> Path:
-        return self.store.project_dir(project_id) / "attempts"
-
-    def attempt_dir(self, project_id: str, task_id: str, attempt: int) -> Path:
-        return self.attempts_root(project_id) / task_id / str(attempt)
+    def verification_root(self, project_id: str) -> Path:
+        root = self.store.project_dir(project_id) / "verify_worktrees"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
 
     def git_for(self, project_id: str) -> GitSandbox:
         return GitSandbox(self.main_workspace(project_id))
@@ -88,97 +72,40 @@ class WorkspaceManager:
             session.git_commits.append(init_commit)
         return init_commit
 
-    def cleanup_all_attempts(self, project_id: str) -> int:
-        """崩溃重启恢复或 Delta 排空时，销毁全部残留尝试工作区（主工作区零污染）。"""
-        root = self.attempts_root(project_id)
+    def cleanup_all_verify_worktrees(self, project_id: str) -> int:
+        root = self.store.project_dir(project_id) / "verify_worktrees"
         if not root.exists():
             return 0
         git = self.git_for(project_id)
         cleaned = 0
-        for task_dir in list(root.iterdir()):
-            if task_dir.is_dir():
-                for att_dir in list(task_dir.iterdir()):
-                    if att_dir.is_dir():
-                        git.remove_worktree(att_dir)
-                        cleaned += 1
+        for entry in list(root.iterdir()):
+            if entry.is_dir():
+                git.remove_worktree(entry)
+                cleaned += 1
         force_rmtree(root)
         return cleaned
 
-    def create_attempt_workspace(self, project_id: str, task_id: str, attempt: int) -> AttemptWorkspace:
-        main_ws = self.main_workspace(project_id)
-        main_ws.mkdir(parents=True, exist_ok=True)
-        att_dir = self.attempt_dir(project_id, task_id, attempt)
+    @contextmanager
+    def isolated_checkout(self, project_id: str, commit_ref: str = "HEAD", *, prefix: str = "verify-") -> Iterator[Path]:
+        """Context manager creating a temporary isolated git worktree for verification/E8/QA-FINAL."""
         git = self.git_for(project_id)
-
-        used_wt = git.create_worktree(att_dir)
-        if not used_wt:
-            if att_dir.exists():
-                force_rmtree(att_dir)
-            shutil.copytree(
-                main_ws,
-                att_dir,
-                ignore=shutil.ignore_patterns(".git"),
-            )
-
-        baseline = _snapshot_tree(att_dir)
-        return AttemptWorkspace(attempt_dir=att_dir, baseline_snapshot=baseline, used_worktree=used_wt)
-
-    def cleanup_attempt_workspace(self, project_id: str, attempt_ws: AttemptWorkspace) -> None:
-        git = self.git_for(project_id)
-        if attempt_ws.used_worktree:
-            git.remove_worktree(attempt_ws.attempt_dir)
-        else:
-            force_rmtree(attempt_ws.attempt_dir)
-
-    def detect_and_check_changes(
-        self,
-        project_id: str,
-        task: TaskRecord,
-        attempt: int,
-        attempt_ws: AttemptWorkspace,
-        *,
-        allow_scenario_write: bool = False,
-    ) -> Tuple[bool, List[str], List[str], Optional[str]]:
-        """
-        核对尝试工作区内真实发生的文件变更（新增/修改/删除），确认全部落在独占目录内。
-        返回: (是否全部合规, 全部变更文件列表, 越界文件列表, 若越界则保存的 patch 路径)
-        """
-        after = _snapshot_tree(attempt_ws.attempt_dir)
-        before = attempt_ws.baseline_snapshot
-        changed: List[str] = []
-        for path, sha in after.items():
-            if before.get(path) != sha:
-                changed.append(path)
-        for path in before:
-            if path not in after:
-                changed.append(path)
-        changed = sorted(set(changed))
-
-        allowed = list(task.writable_paths)
-        if allow_scenario_write and task.kind == TaskKind.SYS and task.req_id:
-            allowed.append(get_scenario_dir(task.req_id))
-
-        violations = [p for p in changed if not is_path_allowed(p, allowed)]
-        patch_rel: Optional[str] = None
-        if violations:
-            lines = [
-                f"# WRITE_VIOLATION patch summary for {task.task_id} attempt={attempt}",
-                f"# allowed={allowed}",
-            ]
-            for vp in violations:
-                lines.append(f"VIOLATION: {vp}")
-            patch_rel = self.store.write_patch(project_id, task.task_id, attempt, "\n".join(lines) + "\n")
-            return False, changed, violations, patch_rel
-        return True, changed, [], None
-
-    def save_failed_patch(
-        self, project_id: str, task_id: str, attempt: int, changed_files: List[str], note: str
-    ) -> str:
-        content = "\n".join([f"# FAILED_ATTEMPT {task_id} attempt={attempt}", f"# note={note}", *changed_files]) + "\n"
-        return self.store.write_patch(project_id, task_id, attempt, content)
+        vroot = self.verification_root(project_id)
+        with TemporaryDirectory(prefix=prefix, dir=vroot) as temp:
+            workdir = Path(temp) / "wt"
+            if not git.create_worktree(workdir, commit_ref):
+                shutil.copytree(self.main_workspace(project_id), workdir, ignore=shutil.ignore_patterns(".git"))
+                try:
+                    yield workdir
+                finally:
+                    force_rmtree(workdir)
+                return
+            try:
+                yield workdir
+            finally:
+                git.remove_worktree(workdir)
 
     def sync_scenarios_to_main(self, project_id: str, req_id: str, source_root: Path) -> List[str]:
-        """把 QA 编写且校验通过的独立验收场景写入主工作区 game/tests/scenarios/<req_id>/（作者只读）。"""
+        """Copy QA-authored independent acceptance scenarios into main game/tests/scenarios/<req_id>/."""
         rel_dir = get_scenario_dir(req_id)
         src = source_root / rel_dir
         dst = self.main_workspace(project_id) / rel_dir
@@ -188,22 +115,40 @@ class WorkspaceManager:
             force_rmtree(dst)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(src, dst)
-        synced = [f"{rel_dir}{p.name}" for p in sorted(dst.glob("*")) if p.is_file()]
-        return synced
+        return [f"{rel_dir}{p.name}" for p in sorted(dst.glob("*")) if p.is_file()]
+
+    def write_deterministic_module_binding(
+        self,
+        session: SessionState,
+        gdd_ref: str,
+        *,
+        workspace: Optional[Path] = None,
+    ) -> str:
+        """Option 2B: deterministically register module_binding.json without invoking any LLM worker."""
+        target_ws = workspace or self.main_workspace(session.project_id)
+        slug = gdd_ref.lower()
+        rel = f"game/src/modules/{slug}/module_binding.json"
+        events = [e.id for e in (session.state_events.events if session.state_events else [])]
+        children = sorted(
+            t.task_id
+            for t in session.tasks.values()
+            if t.gdd_ref == gdd_ref and t.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
+        )
+        payload = {
+            "gdd_id": gdd_ref,
+            "spec_version": session.spec_version,
+            "bound_events": events,
+            "children": children,
+            "generated_by": "orchestrator_deterministic_registry",
+        }
+        atomic_write_text(target_ws / rel, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        return rel
 
     def regenerate_shared_generated_files(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
-        """
-        §5.4 与 §5.6：主线程合并完成后，统一由编排器汇总各独占目录下的 index 文件并生成到 game/src/generated/，
-        避免并发工种或并发联调节点争改公共注册文件。
-        """
+        """Deterministically aggregate per-task indices into game/src/generated/*.json."""
         main_ws = workspace or self.main_workspace(session.project_id)
         gen_dir = main_ws / "game" / "src" / "generated"
         gen_dir.mkdir(parents=True, exist_ok=True)
-
-        narrative_lines: List[Any] = []
-        art_assets: List[Any] = []
-        audio_assets: List[Any] = []
-        modules: List[Dict[str, Any]] = []
 
         def _collect_yaml_indices(base_rel: str, key: str) -> List[Any]:
             base = main_ws / base_rel
@@ -227,16 +172,18 @@ class WorkspaceManager:
         art_assets = _collect_yaml_indices("game/assets/art", "items")
         audio_assets = _collect_yaml_indices("game/assets/audio", "items")
 
+        modules: List[Dict[str, Any]] = []
         for task in sorted(session.tasks.values(), key=lambda t: t.task_id):
-            if task.kind == TaskKind.INTEG and task.state == TaskStatus.SUCCEEDED and task.gdd_ref:
+            if task.kind == TaskKind.INTEG and task.gdd_ref:
                 mod_slug = task.gdd_ref.lower()
-                modules.append(
-                    {
-                        "gdd_id": task.gdd_ref,
-                        "task_id": task.task_id,
-                        "module_dir": f"game/src/modules/{mod_slug}/",
-                    }
-                )
+                if task.state == TaskStatus.SUCCEEDED or (main_ws / "game" / "src" / "modules" / mod_slug / "module_binding.json").is_file():
+                    modules.append(
+                        {
+                            "gdd_id": task.gdd_ref,
+                            "task_id": task.task_id,
+                            "module_dir": f"game/src/modules/{mod_slug}/",
+                        }
+                    )
 
         atomic_write_text(
             gen_dir / "narrative_index.json",
@@ -256,7 +203,7 @@ class WorkspaceManager:
         )
 
     def write_contracts_to_main(self, session: SessionState, *, workspace: Optional[Path] = None) -> None:
-        """把编排器确定的 tech_profile / state_events / asset_schemas 落盘至主工作区 contracts/。"""
+        """Persist authoritative tech_profile / state_events / asset_schemas under contracts/."""
         main_ws = workspace or self.main_workspace(session.project_id)
         cdir = main_ws / "contracts"
         cdir.mkdir(parents=True, exist_ok=True)
@@ -291,15 +238,10 @@ class WorkspaceManager:
         timeout_sec: int = 120,
         require_both: bool = False,
     ) -> Tuple[bool, CheckEvidenceRecord, Optional[str]]:
-        """
-        执行 24 项 INTEG.BUILD.SMOKE（按技术契约运行构建与冒烟并保存完整日志）：
-        - Mock 模式（且未 force_run）如实记录 NOT_RUN + NONE，不伪造真实构建通过；
-        - 真实模式或显式触发时，优先定位 game/package.json 或根 package.json 执行 build 与 smoke/unit_test，
-          保存完整输出日志到 .orchestrator/<project_id>/evidence/logs/。
-        """
+        """Execute check #24 INTEG.BUILD.SMOKE and archive full logs."""
         harness = session.tech_profile.runtime_harness or {}
-        build_cmd = (harness.get("build") or "").strip()
-        smoke_cmd = (harness.get("smoke") or harness.get("unit_test") or "").strip()
+        build_cmd = str(harness.get("build") or "").strip()
+        smoke_cmd = str(harness.get("smoke") or harness.get("unit_test") or "").strip()
         target_info: Dict[str, Any] = {
             "project_id": session.project_id,
             "spec_version": session.spec_version,
@@ -341,7 +283,6 @@ class WorkspaceManager:
         if (target_dir / "game" / "package.json").is_file() and not (target_dir / "package.json").is_file():
             run_cwd = target_dir / "game"
 
-        # 若为默认 npm 命令但目录内缺少 package.json 且未显式强制运行，记为 NOT_RUN
         if not force_run and not (run_cwd / "package.json").is_file() and (
             build_cmd.startswith("npm ") or smoke_cmd.startswith("npm ")
         ):
@@ -427,84 +368,6 @@ class WorkspaceManager:
         )
         return ok_all, rec, log_rel
 
-    def merge_and_commit_task(
-        self,
-        session: SessionState,
-        task: TaskRecord,
-        attempt: int,
-        attempt_ws: AttemptWorkspace,
-        changed_files: List[str],
-        *,
-        is_mock_mode: bool = True,
-        simulate_merge_break: bool = False,
-    ) -> MergeResult:
-        """§7.3 步骤 5：主线程串行合并独占目录 -> 生成汇总文件 -> 构建冒烟（保存日志）-> 提交 Git。"""
-        main_ws = self.main_workspace(session.project_id)
-        git = self.git_for(session.project_id)
-
-        try:
-            # 1. 把独占目录变更文件复制到主工作区
-            for rel in changed_files:
-                if not is_path_allowed(rel, task.writable_paths):
-                    continue
-                src = attempt_ws.attempt_dir / rel
-                dst = main_ws / rel
-                if src.exists() and src.is_file():
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst)
-                elif dst.exists():
-                    dst.unlink()
-
-            # 2. TECH-001 成功后确保权威契约写入 contracts/
-            if task.kind == TaskKind.TECH:
-                self.write_contracts_to_main(session)
-
-            # 3. 主线程统一生成汇总文件（game/src/generated/）
-            # 先临时设想当前任务进入 SUCCEEDED 以刷新模块注册表
-            prev_state = task.state
-            task.state = TaskStatus.SUCCEEDED
-            self.regenerate_shared_generated_files(session)
-
-            # 4. 构建冒烟（若配置了真实构建/冒烟命令且非 mock 模式则执行并归档日志）
-            if simulate_merge_break:
-                task.state = prev_state
-                git.rollback_uncommitted()
-                return MergeResult(ok=False, error_reason="MERGE_BUILD_BROKEN")
-
-            bs_ok, bs_rec, bs_log = self.run_build_and_smoke(
-                session,
-                target_dir=main_ws,
-                stage="MERGE",
-                target_id=task.task_id,
-                attempt=attempt,
-                is_mock_mode=is_mock_mode,
-            )
-            if not bs_ok:
-                task.state = prev_state
-                git.rollback_uncommitted()
-                return MergeResult(
-                    ok=False,
-                    error_reason=f"MERGE_BUILD_BROKEN: {bs_rec.evidence.get('error', '')[:400]}",
-                    build_smoke_record=bs_rec,
-                    build_smoke_log_path=bs_log,
-                )
-
-            # 5. 提交主工作区 Git
-            msg = f"[{session.spec_version}] {task.task_id}: {task.title} (attempt {attempt})"
-            commit, sync_ok = git.commit_all(msg, task_id=task.task_id, spec_version=session.spec_version)
-            if not sync_ok:
-                session.git_sync_pending = True
-            return MergeResult(
-                ok=True,
-                commit=commit,
-                git_sync_ok=sync_ok,
-                build_smoke_record=bs_rec,
-                build_smoke_log_path=bs_log,
-            )
-        except Exception as exc:
-            git.rollback_uncommitted()
-            return MergeResult(ok=False, error_reason=f"MERGE_BUILD_BROKEN: {exc}")
-
     def archive_deprecated_task(
         self,
         session: SessionState,
@@ -512,7 +375,7 @@ class WorkspaceManager:
         writable_paths: List[str],
         to_version: str,
     ) -> Tuple[Optional[str], Optional[GitCommitEntry]]:
-        """§9.2 步骤 7：主线程将废弃需求的独占目录移入 workspace/archive/<spec_version>/ 并提交一次。"""
+        """Move deprecated requirement directories to archive/<spec_version>/ and commit."""
         main_ws = self.main_workspace(session.project_id)
         arch_root = main_ws / "archive" / to_version
         moved_any = False

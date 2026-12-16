@@ -1,0 +1,77 @@
+"""Process-level state-root exclusivity and crash-safe filesystem helpers."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+import time
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    """Write text atomically (same-dir temp file -> flush -> fsync -> os.replace)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _handle_remove_readonly(func, path_str, _exc):
+    try:
+        os.chmod(path_str, stat.S_IWRITE | stat.S_IREAD)
+        func(path_str)
+    except Exception:
+        pass
+
+
+def force_rmtree(path: Path) -> None:
+    if not path.exists():
+        return
+    for _ in range(3):
+        try:
+            shutil.rmtree(path, onerror=_handle_remove_readonly)
+            return
+        except OSError:
+            time.sleep(0.05)
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@contextmanager
+def own_state_root(path: Path):
+    """Keep one writable server process per state root directory."""
+    path.mkdir(parents=True, exist_ok=True)
+    with (path / "server.lock").open("a+b") as handle:
+        if handle.tell() == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SystemExit(f"状态目录已被另一个服务占用：{path}") from exc
+        yield

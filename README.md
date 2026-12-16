@@ -1,6 +1,6 @@
 # 2D / 轻 2.5D 风格化游戏多 Agent 工作流（v5.0 架构重构）
 
-> **当前阶段**：v5.0 全链路分层解耦架构 —— **第一层（讨论层 / Deliberation Plane v2.1）** 与 **第二层（编排层 / Orchestration Plane v5.0 工程控制面与可视化工作台）** 均已落地并完成契约对齐，层间固定输出契约 **100% 兼容 `layer1-handoff/v1.0 ~ v1.2`**（已闭环全部接口对齐项 Q1~Q10）；**第三层（执行层 / Execution Plane）** 已按版本化模板打通 E1~E12 的离线 Mock 试点与评审看板，真实工种远程接入待续。
+> **当前阶段**：v5.1 彻底分层解耦架构 —— 物理拆分为共享底座（`se_contracts/` + `se_llm/`）与三层零跨层导入的独立包：**第一层（讨论层 `deliberation/`）**、**第二层（纯编排与独立验收控制面 `orchestrator/`，零生产 Worker、零内嵌执行引擎）** 与 **第三层（独立执行层服务 `execution_plane/` + `execution_app.py`）**。L2 ↔ L3 严格通过 `exec-protocol/v2`（HMAC-SHA256 + 内容寻址 `ArtifactBlobStore`）通信；`TECH-001` 以 `BOOTSTRAP` 组交 L3 生产并在生效后由 L2 注入权威 `scenario_replay.mjs` 回放器；`INTEG` 取消手写接线并由 L2 确定性生成 `module_binding.json` 与 `game/src/generated/*.json`；L3 内置确定性 ART(SVG)/AUD(16-bit PCM WAV) 资产合成器。
 
 > [!TIP]
 > **⭐ 历史代码与文档回溯指南（重要）**
@@ -17,38 +17,28 @@
 
 ---
 
-## ✦ 一键联调：全链路可视化工作台
-
-```bash
-# 单端口同时启动第一层（讨论策划）与第二层（编排执行），支持一键送入编排与变更单 CR 回流 Delta RFC
-python studio_app.py --mock --demo-seed --port 8080
-```
-
-* 访问 `http://127.0.0.1:8080/`，在顶栏切换 **01 讨论策划**、**02 编排**、**03 执行**。各层可直接访问 `/deliberation/`、`/orchestrator/` 和 `/execution/`。
-  * **正向交接（L1 → L2）**：第一层 Step 5 点击「确认定稿并导出」后，直接点击 **「✦ 送入第二层编排 →」**（或顶栏居中金标推送按钮 /「项目链路」面板）自动载入或 Delta 升版至第二层，并跳转展开 DAG 与 CPM；第二层交接包下拉框也会自动发现 `handoff/` 下的讨论层产出；
-  * **反向回流（L2 → L1）**：在第二层「发起变更单 CR」弹窗中点击 **「✦ 导出并回流第一层 Delta RFC →」**，自动导出 `change_request.yaml` 并直接拉起第一层 Delta RFC 升版流程（Tier A 自动出新版待定稿）；
-  * 顶栏「模型配置」提供讨论层、编排层和执行层的配置入口，保存后热更新。
-
-### 执行层独立入口与模型配置
-
-从仓库根目录启动 Studio。下面的命令为随仓库提供的「西游·女儿国」加载执行模板，并允许通过工作台把执行层从默认 Mock 模式切换到真实 API。
+## ✦ 一键联调：彻底解耦三层独立进程启动
 
 ```powershell
-python -m pip install -r requirements.txt
-python studio_app.py --execution-demo --port 8080
+# 推荐：一键拉起独立第三层执行服务 (8081) + 第一/二层 Studio 门户 (8080，反向代理 /execution/* 与 /screen/*)
+python run_all.py --mock --demo-seed --studio-port 8080 --execution-port 8081
+
+# 或分终端独立启动各层服务（物理进程完全解耦）：
+# 1) 独立第三层执行层服务（真实 SQLite + 执行 AI Roster，不再依赖 Studio 内存）：
+python execution_app.py --execution-template examples/execution/xiyou_v2_full.yaml --port 8081
+# 2) 独立第二层纯编排控制面（仅管理 DAG/CPM/门禁/E1-E8/L1-L2 验收/Git main）：
+python app.py --mock --port 8000
+# 3) 或启动 L1+L2 Studio 门户并指向独立执行层：
+python studio_app.py --mock --demo-seed --execution-url http://127.0.0.1:8081 --port 8080
 ```
 
-在 **模型配置 → 执行层 · 第三层 (10~16)** 中选择执行项目。项目可配置 4 至 10 个执行 AI，程序、叙事、美术、音频各至少 1 个。四个工种各有 1 个验收 AI，项目另配 1 个分派 AI 和 1 个合流 AI。每个角色可选 CLI、API 或 Mock。点卡片右侧「⋯」可填写接口地址、密钥环境变量名或本机保存的 API Key。兼容网关地址需包含 API 前缀，例如 `https://gateway.example/v1`。切换到「实时模型」可设置批量配置，点击「套用本层全部」后再保存。离线仿真下也可以编辑和保存配置。
-
-在项目开始前选定「真实 API」并保存。项目配置按修订保存，新增调用立即使用最新配置。分派 AI 从满足依赖、容量和权限的候选组中选择，并为各子项推荐同工种执行 AI，派发授权由编排器签发。「生成并提交」调用工种执行 AI，再由对应的验收 AI 审查需求、文件文本和确定性检查证据。二进制文件用 Base64 传回，格式、尺寸和音频等由 L1 校验。合流 AI 给出已批子项的集成顺序与对接说明，候选包仍由系统核对摘要、写域和依赖。RIGID／抽样审批、E8 技术接收和里程碑生效继续使用已有流程。正式 E8 通过 `execution_integration.checks.require_real_e8` 启用。
-
-可在另一个终端启动独立入口，该进程代理已经运行的 Studio，两个入口共用项目、快照和事件流。`/screen/` 提供只读大屏。`--mock` 启动的实例只运行离线流程。
-
-```powershell
-python execution_app.py --port 8081 --studio-port 8080
-```
-
-执行配置接口位于 `GET/POST /execution/api/projects/{project_id}/execution/ai-settings`。保存请求包含上次读取的 `revision` 和完整的 `roster`，修订过期返回 HTTP 409。读取与保存均返回当前生效模式。界面和接口的配置写入仅对本机同源请求开放。
+* 访问 `http://127.0.0.1:8080/`，在顶栏切换 **01 讨论策划**、**02 编排**、**03 执行**（独立执行层直连地址为 `http://127.0.0.1:8081/execution/`，只读大屏 `/screen/`）。
+  * **正向交接（L1 → L2）**：第一层 Step 5 冻结交付包后，直接送入第二层展开 DAG/CPM 与 `contracts/*` 基线；
+  * **控制面派单与验收（L2 ↔ L3，`exec-protocol/v2`）**：
+    * **BOOTSTRAP 组（`TG-BOOTSTRAP-TECH`）**：`TECH-001` 工程骨架由 L3 生产，L2 独占写 `contracts/*`，E8 技术接收通过后自动注入权威 `game/tools/scenario_replay.mjs` 回放器并快进 `main`；
+    * **四工种拆分与合流**：支持 v2 单模块拆组与纯非程序组（如 `CORE` + `MEDIA`），L3 内置 `asset_synth.py` 将 ART/AUD 意图清单确定性合成为合标 SVG/WAV；E8 接收时 L2 确定性生成 `module_binding.json` 与 `game/src/generated/*.json`，执行 L1 + 构建冒烟 + 独立 L2 QA（发现 `REQUIREMENT_DEFECT` 自动挂起并升级 G3 变更单，不打回 L3 死循环）；
+    * **反向回流（L2 → L1）**：G3 导出 `change_request.yaml` 回流第一层 Delta RFC，升版时 L2 通过 `E1_CONTROL (REVOKE_SPEC)` 通知 L3 撤回旧版授权并精准复用未受影响产物。
+  * **模型配置彻底分层**：讨论层配置位于 `/api/settings/agents`，编排层**仅保留独立 QA 审阅模型**（`/api/settings/qa-model`），执行层 10~16 个生产/验收/分派/合流 AI 配置独立托管于 `execution_app.py`（`/execution/api/projects/{project_id}/execution/ai-settings`），远程模式下同样支持实时 AI Roster。
 
 ---
 
@@ -195,60 +185,39 @@ execution_capacity:
 
 ---
 
-## 当前仓库目录结构
+## 当前仓库目录结构（v5.1 彻底解耦 4 包架构）
 
 ```text
 software-engineering-team4/
-├── README.md
-├── requirements.txt
-├── .gitignore
-├── deliberation_app.py                                    # 第一层讨论层工作台启动入口（默认端口 8765）
-├── studio_app.py                                          # 第一层 + 第二层统一全链路可视化工作台入口（默认端口 8080）
-├── studio/                                                # 双层统一服务器与跨层桥接接口（/api/studio/*）
-├── studio_frontend/                                       # 双层统一工作台顶栏外壳与跨层链路看板前端
-├── deliberation_runtime.yaml                              # 第一层运行与模型配置
-├── deliberation/                                          # 第一层讨论层核心引擎
-│   ├── step0_boundary.py ~ step5_handoff.py               # Step 0~5 全链路（定界 / 抽卡 / 骨架 / 填充 / 审计 / 交付）
-│   ├── delta_rfc.py                                       # Delta RFC 升版与 diff_summary 自动生成
-│   ├── adapters/                                          # mock / api / cli 热插拔模型适配器
-│   ├── engine.py / server.py / state_store.py             # 编排、HTTP/SSE 服务与树快照持久化
-│   └── schemas.py / runtime_config.py                     # 数据模型与运行配置
-├── deliberation_frontend/                                 # 第一层「沉静牌桌」可视化工作台前端（含三层模型配置中心）
-├── data/
-│   └── angle_cards.yaml                                   # 第一层 Step 1 纯角度抽卡词卡库
-├── app.py                                                 # 第二层编排器 + 执行层控制台启动入口（默认端口 8000）
-├── orchestrator_runtime.yaml                              # 编排器并发、估算、策略与 Worker 配置
-├── orchestrator/                                          # 第二层编排器核心框架 + 第三层执行层
-│   ├── contract_validator.py / handoff_loader.py          # 契约入库校验与交接包加载（v1.0 ~ v1.2）
-│   ├── dag_builder.py / cpm.py / estimator.py             # 确定性 DAG 建图、CPM 排期与预算估算
-│   ├── engine.py / project_fsm.py / state_store.py        # 7 态项目状态机、调度主循环与状态持久化
-│   ├── git_sandbox.py / workspace_manager.py              # 沙箱 Git 与 git worktree 并发隔离
-│   ├── delta_reconciler.py / change_request.py            # Delta 增量热重排与变更单（CR）导出
-│   ├── context_packer.py / tech_bootstrap.py              # 上下文打包与工程基线初始化
-│   ├── budget_guard.py                                    # 预算守卫（超预算暂停派单）
-│   ├── verifier/                                          # L1 确定性脚本校验与 L2 独立 QA 审阅
-│   ├── workers/                                           # mock / api / cli 6 工种热插拔 Worker 注册表
-│   ├── execution.py                                       # 执行层 E1~E8 计划、领取、提交、审批、交付与技术接收
-│   ├── execution_plan.py / execution_config.py            # 执行模板解析、E1 结构投影与写域授权
-│   ├── execution_capacity.py / execution_revision.py      # 容量槽位控制与运行期依赖重排（修订号 + 摘要 CAS）
-│   ├── execution_rework.py / execution_integration.py     # 判责返工、跨组合流与 E8 隔离导入校验
-│   └── execution_artifacts.py / server.py / schemas.py    # 产物清单、REST/SSE 服务与数据模型
-├── frontend/                                              # 第二层编排器 7 视图实时可视化控制面前端（含执行层看板）
-├── examples/
-│   └── execution/                                         # 执行层模板样板（通用 template.yaml / 西游 xiyou.yaml）
-├── fixtures/
-│   └── handoff/xiyou-nverguo/                             # 标准双版本交接包测试夹具（v1.0.0 与 v1.1.0 Delta 升版包）
-├── tests/
-│   ├── test_deliberation_v2.py                            # 第一层全链路与严格契约联调单测（7 项）
-│   ├── test_orchestrator_v1.py                            # 第二层编排器 O1~O18 与 v1.2 兼容单测（19 项）
-│   └── test_execution_pilot.py                            # 执行层 E1~E12 模板、容量、重排与 Git 交付校验单测（31 项）
-└── docs/
-    ├── deliberation_layer_spec.md                         # 第一层讨论层 v2.1 工程设计规范
-    ├── layer1_to_orchestrator_contract.md                 # 第一层 → 第二层固定输出契约（v1.2 · Q1~Q10 闭环）
-    ├── orchestrator_layer_spec.md                         # 第二层编排器 v1.1 工程设计规范
-    ├── execution_layer_template.md                        # 执行层模板字段、E1~E12 归属与生产接入边界
-    ├── assets/
-    │   └── deliberation_layer_flowchart.png               # 第一层单树与版本改稿收敛流程图（HiDPI）
-    ├── group4-process-design.pdf                          # 保留：课程基线设计 PDF
-    └── multi-agent-discussion-workflow-design-v1.2.pdf    # 保留：早期基线 PDF（档案留存）
+├── README.md / requirements.txt
+├── run_all.py                                             # 一键并发启动独立 L3 (execution_app.py) + Studio 门户
+├── deliberation_app.py                                    # 第一层讨论层独立入口（默认 8765）
+├── app.py                                                 # 第二层纯编排控制面独立入口（默认 8000）
+├── execution_app.py                                       # 第三层独立执行层服务入口（默认 8081，含 /screen/ 只读大屏）
+├── studio_app.py                                          # L1+L2 统一工作台门户（支持 --execution-url 反向代理独立 L3）
+├── se_contracts/                                          # 【共享契约底座】零业务状态：schemas / protocol(v2+ArtifactBlobStore) / level1 / scenario_runner / contracts_builder / templates/scenario_replay.mjs
+├── se_llm/                                                # 【共享模型传输底座】http_client(多厂商+计价) / cli_client(本地 CLI 运行时)
+├── deliberation/                                          # 【第一层：讨论层】零 orchestrator/execution_plane 导入
+├── orchestrator/                                          # 【第二层：纯编排控制面 + 独立验收面】零生产 Worker、零 execution_plane 导入
+│   ├── engine.py / server.py / job_runner.py              # 控制面主引擎、纯控制面 REST/SSE 与异步控制作业
+│   ├── e1_planner.py / execution_channel.py               # E1 组规划器与 HMAC Spool/HTTP/InMemory 协议通道
+│   ├── e8_receiver.py / harness_bootstrap.py              # E8 隔离 worktree 接收、权威回放器注入、确定性模块注册与主分支快进
+│   ├── workspace_manager.py / git_sandbox.py              # 主沙箱 Git 与只读/候选隔离 worktree（无生产尝试工作区）
+│   ├── contract_validator.py / dag_builder.py / cpm.py    # 契约入库校验、0-Token DAG/CPM 与 Delta 增量重排
+│   └── verifier/ (level2_qa.py / qa_client.py)            # 独立 L2 QA 审阅与仅 QA 模型配置
+├── execution_plane/                                       # 【第三层：独立执行层】零 orchestrator/deliberation 导入
+│   ├── server.py / service.py / remote.py                 # 独立 L3 HTTP 服务、SQLite 状态机与 HMAC v2 传输
+│   ├── ai.py / asset_synth.py / mock_producer.py          # 执行 AI Roster、确定性 SVG/WAV 合成器与离线 Mock 生产者
+│   └── config.py / plan.py / capacity.py / revision.py / rework.py / artifacts.py
+├── studio/ & studio_frontend/                             # 统一门户与反向代理桥接
+├── frontend/ & deliberation_frontend/                     # 可视化控制台前端
+├── examples/execution/                                    # 执行模板（template.yaml / xiyou.yaml / xiyou_v2_full.yaml）
+├── fixtures/handoff/xiyou-nverguo/                        # 标准双版本交接包测试夹具（v1.0.0 与 v1.1.0）
+├── tests/                                                 # 全量解耦验证测试集（8 个测试模块，45 项全绿）
+│   ├── test_decoupled_architecture.py                     # 静态零跨层导入 + BOOTSTRAP/4工种/G4/E1_CONTROL/G3/合成器/回放器/反向代理
+│   ├── test_execution_remote.py                           # 真实双进程 app.py (L2) ↔ execution_app.py (L3) HMAC v2 联调与防篡改
+│   ├── test_orchestrator_v1.py / test_orchestrator_execution_bridge.py
+│   ├── test_execution_pilot.py / test_execution_ai.py
+│   └── test_deliberation_v2.py / test_studio_unified.py
+└── docs/                                                  # 架构规范、契约文档与检查注册表
 ```

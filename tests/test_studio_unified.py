@@ -193,15 +193,16 @@ class TestUnifiedStudio(unittest.TestCase):
         link = next(x for x in st["links"] if x["project_id"] == pid)
         self.assertEqual(link["sync_status"], "ALIGNED")
 
-        # 确认 G1 并跑一波任务，为后续 Delta 增量复用验证打底
+        # 确认 G1 并派发首组 E1（BOOTSTRAP TECH-001）
         code, _ = _http_json(
             f"{self.base}/orchestrator/api/projects/{pid}/gates/G1/decision",
             method="POST",
             payload={"option": "APPROVE_TECH_PROFILE", "note": "ok"},
         )
         self.assertEqual(code, 200)
-        code, _ = _http_json(f"{self.base}/orchestrator/api/projects/{pid}/wave", method="POST", payload={})
-        self.assertEqual(code, 200)
+        code, disp = _http_json(f"{self.base}/orchestrator/api/projects/{pid}/execution/dispatch", method="POST", payload={})
+        self.assertEqual(code, 200, disp)
+        self.assertIn("TG-BOOTSTRAP-TECH", disp["dispatched_groups"])
 
         # 6. 反向回流：从第二层发起 CR 并自动触发第一层 Tier A Delta RFC（L2 -> L1）
         req_ids = [tid for tid in o_sess["session"]["tasks"].keys() if tid.startswith("SYS-")]
@@ -251,12 +252,13 @@ class TestUnifiedStudio(unittest.TestCase):
         link = next(x for x in st["links"] if x["project_id"] == pid)
         self.assertEqual(link["sync_status"], "ALIGNED")
 
-    def test_s3_shared_live_worker_registry(self) -> None:
-        # 确认第一层模型配置页与第二层编排引擎共享同一活体 WorkerRegistry
-        self.assertIs(self.d_engine._orch_registry, self.o_engine.worker_registry)
+    def test_s3_decoupled_qa_registry_only(self) -> None:
+        # 确认 Studio 仅向 L1 模型配置页注入 L2 独立的 QaModelRegistry（不含任何生产工种 Worker）
+        self.assertIs(self.d_engine._orch_registry, self.o_engine.qa_registry)
         code, snap = _http_json(f"{self.base}/deliberation/api/settings/orchestrator-workers")
         self.assertEqual(code, 200, snap)
-        self.assertIn("agents", snap)
+        self.assertEqual(snap["layer"], "orchestrator_qa_only")
+        self.assertEqual(list(snap["roles"].keys()), ["ROLE_QA_INTEG"])
         self.assertTrue(snap["force_mock"])
 
 

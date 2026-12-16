@@ -1,20 +1,24 @@
+"""Pure L2 Orchestrator HTTP REST & SSE Control Plane Server (zero L3 item-level routes)."""
+
 from __future__ import annotations
 
-import json
-import mimetypes
-import queue
-import re
-import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import count
+import json
+import mimetypes
 from pathlib import Path
+import queue
+import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+
+from se_contracts.schemas import OrchestratorError
 
 from .engine import OrchestratorEngine
-from .schemas import OrchestratorError
 
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_MAP = {
     "/": "index.html",
     "/index.html": "index.html",
@@ -22,31 +26,22 @@ STATIC_MAP = {
     "/app.js": "app.js",
     "/execution.js": "execution.js",
     "/execution-checks.js": "execution-checks.js",
-    "/screen/index.html": "screen.html",
-    "/screen/screen.js": "screen.js",
-    "/screen/styles.css": "styles.css",
 }
 
 
-def is_local_operator(handler) -> bool:
-    host = handler.headers.get("Host", "")
-    origin = handler.headers.get("Origin")
-    try:
-        local_host = urlparse(f"//{host}").hostname in {"localhost", "127.0.0.1", "::1"}
-    except ValueError:
+def is_local_operator(handler: BaseHTTPRequestHandler) -> bool:
+    client = handler.client_address[0] if handler.client_address else ""
+    if client not in LOCAL_HOSTS:
         return False
-    return (handler.client_address[0] in {"127.0.0.1", "::1"} and local_host
-            and (not origin or origin in {f"http://{host}", f"https://{host}"})
-            and handler.headers.get("Sec-Fetch-Site") not in {"cross-site", "same-site"})
+    origin = handler.headers.get("Origin")
+    if origin:
+        parsed = urlsplit(origin)
+        if parsed.scheme != "http" or parsed.hostname not in LOCAL_HOSTS:
+            return False
+    return True
 
 
-def _scan_handoff_root(
-    root: Path,
-    base_dir: Path,
-    *,
-    source: str,
-    prefix: str,
-) -> List[Dict[str, str]]:
+def _scan_handoff_root(root: Path, base_dir: Path, *, source: str, prefix: str) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
     if not root.exists():
         return out
@@ -74,16 +69,16 @@ def _scan_handoff_root(
 
 def discover_fixtures(base_dir: Path, handoff_root: Optional[Path] = None) -> List[Dict[str, str]]:
     out: List[Dict[str, str]] = []
-    seen_paths: set[str] = set()
+    seen: set[str] = set()
     live_root = handoff_root if handoff_root is not None else (base_dir / "handoff")
     for item in _scan_handoff_root(live_root, base_dir, source="deliberation", prefix="[讨论层产出] "):
-        if item["path"] not in seen_paths:
-            seen_paths.add(item["path"])
+        if item["path"] not in seen:
+            seen.add(item["path"])
             out.append(item)
     fix_root = base_dir / "fixtures" / "handoff"
     for item in _scan_handoff_root(fix_root, base_dir, source="fixture", prefix="[内置夹具] "):
-        if item["path"] not in seen_paths:
-            seen_paths.add(item["path"])
+        if item["path"] not in seen:
+            seen.add(item["path"])
             out.append(item)
     return out
 
@@ -120,8 +115,6 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0:
             return {}
-        if length > 1024 * 1024:
-            raise OrchestratorError("ERR_SCHEMA_INVALID", "JSON 请求超过大小上限。")
         raw = self.rfile.read(length).decode("utf-8")
         if not raw.strip():
             return {}
@@ -141,7 +134,7 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         if not fname:
             return False
         fpath = self.server.frontend_dir / fname  # type: ignore[attr-defined]
-        if not fpath.exists():
+        if not fpath.is_file():
             self._send_error_json(404, "ERR_NOT_FOUND", f"静态资源不存在: {fname}")
             return True
         data = fpath.read_bytes()
@@ -149,9 +142,43 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", f"{ctype or 'text/plain'}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
         return True
+
+    def _stream_events(self, project_id: str, engine: OrchestratorEngine, since_seq: int) -> None:
+        engine.get_session(project_id)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        q: queue.Queue[Dict[str, Any]] = queue.Queue()
+
+        def _on_ev(ev: Dict[str, Any]) -> None:
+            if ev.get("project_id") == project_id:
+                q.put(ev)
+
+        engine.subscribe_sse(_on_ev)
+        try:
+            for old in engine.store.read_events(project_id, since_seq=since_seq):
+                chunk = f"id: {old.get('seq', 0)}\nevent: {old.get('event_type', 'message')}\ndata: {json.dumps(old, ensure_ascii=False)}\n\n"
+                self.wfile.write(chunk.encode("utf-8"))
+            self.wfile.flush()
+            while True:
+                try:
+                    ev = q.get(timeout=15.0)
+                    chunk = f"id: {ev.get('seq', 0)}\nevent: {ev.get('event_type', 'message')}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    self.wfile.write(chunk.encode("utf-8"))
+                except queue.Empty:
+                    self.wfile.write(b": heartbeat\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            engine.unsubscribe_sse(_on_ev)
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -160,29 +187,14 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
-            if path == "/screen/":
-                self._handle_static("/screen/index.html")
-                return
-            if path == "/screen/api/projects":
-                self._send_json(200, engine.list_execution_screen_projects())
-                return
-            m = re.fullmatch(r"/screen/api/projects/([^/]+)", path)
-            if m:
-                self._send_json(200, engine.get_execution_screen(m[1]))
-                return
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings", path)
-            if m:
-                self._send_json(200, engine.execution_ai_settings(m[1]))
-                return
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution/checks", path)
-            if m:
-                self._send_json(200, engine.get_execution_check_index(m[1]))
+            if path == "/api/health":
+                self._send_json(200, {"ok": True, "layer": "orchestrator_control_plane", "channel_mode": engine.channel.mode})
                 return
             if self._handle_static(path):
                 return
 
-            if path == "/api/settings/workers":
-                self._send_json(200, engine.get_worker_settings())
+            if path == "/api/settings/qa-model":
+                self._send_json(200, engine.get_qa_model_settings())
                 return
 
             if path == "/api/projects":
@@ -193,126 +205,98 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                         "projects": engine.list_projects(),
                         "fixtures": discover_fixtures(engine.base_dir, handoff_root=handoff_root),
                         "mock_mode": engine.is_mock_mode(),
-                        "concurrency": engine.config.get("concurrency", {}),
+                        "architecture": "pure_control_plane",
+                        "channel_mode": engine.channel.mode,
                     },
                 )
                 return
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution(?:/(events)(/stream)?)?", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/session", path)
             if m:
-                pid, events, stream = m.groups()
-                if stream:
-                    self._serve_execution_sse(pid, qs)
-                elif events:
-                    since = self._event_cursor(qs)
-                    self._send_json(200, {"events": engine.execution.read_events(engine.get_session(pid), since)})
-                else:
-                    self._send_json(200, engine.get_execution(pid))
+                self._send_json(200, {"session": engine.get_session(m.group(1)).model_dump(mode="json")})
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/session$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/graph", path)
             if m:
-                pid = m.group(1)
-                sess = engine.get_session(pid)
+                sess = engine.get_session(m.group(1))
                 self._send_json(
                     200,
                     {
-                        "session": sess.model_dump(mode="json"),
-                        "mock_mode": engine.is_mock_mode(),
-                        "concurrency": engine.config.get("concurrency", {}),
-                        "events_tail": engine.store.read_events(pid, max(0, sess.last_event_seq - 60)),
-                    },
-                )
-                return
-
-            m = re.match(r"^/api/projects/([^/]+)/handoff-contract$", path)
-            if m:
-                pid = m.group(1)
-                self._send_json(200, engine.get_execution_handoff_contract(pid))
-                return
-
-            m = re.match(r"^/api/projects/([^/]+)/baseline$", path)
-            if m:
-                pid = m.group(1)
-                self._send_json(200, engine.get_project_baseline(pid))
-                return
-
-            m = re.match(r"^/api/projects/([^/]+)/checks/config$", path)
-            if m:
-                pid = m.group(1)
-                persist = (qs.get("persist") or ["false"])[0].lower() in ("1", "true", "yes")
-                self._send_json(200, engine.get_project_check_config(pid, persist=persist))
-                return
-
-            m = re.match(r"^/api/projects/([^/]+)/evidence$", path)
-            if m:
-                pid = m.group(1)
-                self._send_json(200, engine.get_project_evidence(pid))
-                return
-
-            m = re.match(r"^/api/projects/([^/]+)/runtime-status$", path)
-            if m:
-                pid = m.group(1)
-                self._send_json(200, engine.get_runtime_status(pid))
-                return
-
-            m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs", path)
-            if m:
-                pid = m.group(1)
-                self._send_json(200, {"jobs": engine.job_runner.list_jobs(pid)})
-                return
-
-            m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs/([^/]+)", path)
-            if m:
-                pid, job_id = m.groups()
-                self._send_json(200, {"job": engine.job_runner.get_job(pid, job_id)})
-                return
-
-            m = re.match(r"^/api/projects/([^/]+)/graph$", path)
-            if m:
-                pid = m.group(1)
-                sess = engine.get_session(pid)
-                self._send_json(
-                    200,
-                    {
-                        "project_id": pid,
+                        "project_id": sess.project_id,
                         "spec_version": sess.spec_version,
                         "project_state": sess.project_state.value,
-                        "tasks": [t.model_dump(mode="json") for t in sess.tasks.values()],
+                        "tasks": {k: v.model_dump(mode="json") for k, v in sess.tasks.items()},
                         "edges": sess.edges,
                         "cpm": sess.cpm.model_dump(mode="json"),
                     },
                 )
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/tasks/([^/]+)$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/tasks/([^/]+)", path)
             if m:
-                pid, tid = m.group(1), m.group(2)
-                self._send_json(200, engine.get_task_detail(pid, tid))
+                self._send_json(200, engine.get_task_detail(m.group(1), m.group(2)))
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/trace/([^/]+)$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/trace/([^/]+)", path)
             if m:
-                pid, tid = m.group(1), m.group(2)
-                self._send_json(200, engine.build_task_trace(pid, tid))
+                self._send_json(200, engine.build_task_trace(m.group(1), m.group(2)))
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/events$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution", path)
             if m:
-                pid = m.group(1)
+                self._send_json(200, engine.get_execution_overview(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)
+            if m:
+                self._send_json(200, engine.get_execution_handoff_contract(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/baseline", path)
+            if m:
+                self._send_json(200, engine.get_project_baseline(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/checks/config", path)
+            if m:
+                self._send_json(200, engine.get_project_check_config(m.group(1), persist=False))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/evidence", path)
+            if m:
+                self._send_json(200, engine.get_project_evidence(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/runtime-status", path)
+            if m:
+                self._send_json(200, engine.get_runtime_status(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs", path)
+            if m:
+                self._send_json(200, {"jobs": engine.job_runner.list_jobs(m.group(1))})
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs/([^/]+)", path)
+            if m:
+                self._send_json(200, engine.job_runner.get_job(m.group(1), m.group(2)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/events", path)
+            if m:
                 since = int((qs.get("since_seq") or ["0"])[0])
-                self._send_json(200, {"events": engine.store.read_events(pid, since)})
+                self._send_json(200, {"events": engine.store.read_events(m.group(1), since_seq=since)})
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/events/stream$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/events/stream", path)
             if m:
-                pid = m.group(1)
-                self._serve_sse(pid, qs)
+                last_id = self.headers.get("Last-Event-ID") or (qs.get("since_seq") or ["0"])[0]
+                self._stream_events(m.group(1), engine, int(last_id or 0))
                 return
 
-            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 400
+            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
@@ -323,121 +307,112 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
         engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
 
         try:
-            if path == "/screen" or path.startswith("/screen/"):
-                self._send_error_json(405, "ERR_READ_ONLY", "执行大屏为只读入口。")
-                return
             body = self._read_json_body()
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings(/test)?", path)
-            if m:
-                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
-                    self._send_error_json(403, "ERR_EXEC_AI_LOCAL", "请在本机同源工作台操作执行 AI 配置。")
-                    return
-                try:
-                    result = engine.test_execution_ai_connection(m[1], body) if m[2] else engine.execution_ai_settings(m[1], body)
-                    self._send_json(200, result)
-                except OrchestratorError as exc:
-                    if exc.code != "ERR_EXEC_CONFLICT":
-                        raise
-                    self._send_error_json(409, exc.code, exc.message, exc.details)
+            if path == "/api/settings/qa-model":
+                self._send_json(200, engine.update_qa_model_settings(body))
                 return
-
-            if path == "/api/settings/workers":
-                self._send_json(200, engine.update_worker_settings(body))
-                return
-
-            if path == "/api/settings/workers/test":
-                self._send_json(200, engine.test_worker_connection(body))
+            if path == "/api/settings/qa-model/test":
+                self._send_json(200, engine.test_qa_model_connection(body))
                 return
 
             if path == "/api/projects/load":
-                raw_dir = str(body.get("handoff_dir", "")).strip()
-                if not raw_dir:
+                hdir = body.get("handoff_dir")
+                if not hdir:
                     raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
-                cand = Path(raw_dir)
-                target = cand if cand.is_absolute() else (engine.base_dir / cand)
-                sess, mode = engine.load_project(
+                target = Path(str(hdir))
+                if not target.is_absolute():
+                    target = (engine.base_dir / target).resolve()
+                sess, load_mode = engine.load_project(
                     target,
                     force_new_project=bool(body.get("force_new_project", False)),
                     auxiliary_mode=body.get("auxiliary_mode"),
+                    strict_auxiliary=body.get("strict_auxiliary"),
                 )
-                self._send_json(200, {"load_mode": mode, "session": sess.model_dump(mode="json")})
+                self._send_json(200, {"load_mode": load_mode, "session": sess.model_dump(mode="json")})
                 return
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z]+)", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/gates/(G[1-4])/decision", path)
             if m:
-                try:
-                    result = engine.apply_execution_command(*m.groups(), body, allow_live=is_local_operator(self)
-                                                            and self.headers.get_content_type() == "application/json")
-                except OrchestratorError as exc:
-                    if exc.code != "ERR_EXEC_CONFLICT":
-                        raise
-                    self._send_error_json(409, exc.code, exc.message, exc.details)
-                else:
-                    self._send_json(200, result)
+                sess = engine.apply_gate_decision(m.group(1), m.group(2), body)
+                self._send_json(200, sess.model_dump(mode="json"))
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/gates/([^/]+)/decision$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/change-requests", path)
             if m:
-                pid, gid = m.group(1), m.group(2)
-                sess = engine.apply_gate_decision(
-                    pid,
-                    gid,
-                    str(body.get("option", "")),
-                    target=body.get("target"),
-                    note=str(body.get("note", "")),
-                    decided_by=str(body.get("decided_by", "human_director")),
-                    payload=body.get("payload") or {},
-                )
-                self._send_json(200, {"session": sess.model_dump(mode="json")})
-                return
-
-            m = re.match(r"^/api/projects/([^/]+)/change-requests$", path)
-            if m:
-                pid = m.group(1)
                 cr = engine.create_change_request(
-                    pid,
-                    trigger_source=str(body.get("trigger_source", "playtest_feedback")),
-                    impacted_req_ids=list(body.get("impacted_req_ids", [])),
-                    problem_statement=str(body.get("problem_statement", "")),
-                    requested_delta=str(body.get("requested_delta", "")),
+                    m.group(1),
+                    trigger_source=str(body.get("trigger_source") or "playtest_feedback"),
+                    impacted_req_ids=list(body.get("impacted_req_ids") or body.get("affected_req_ids") or []),
+                    problem_statement=str(body.get("problem_statement") or body.get("summary") or "变更请求"),
+                    requested_delta=str(body.get("requested_delta") or body.get("summary") or "按反馈微调"),
                 )
                 self._send_json(200, {"change_request": cr.model_dump(mode="json")})
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/control/([a-z_]+)", path)
+            if m:
+                self._send_json(200, engine.control(m.group(1), m.group(2)))
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/control-jobs/([a-z_]+)", path)
             if m:
-                pid, action = m.groups()
-                try:
-                    job = engine.job_runner.submit(pid, action, body)
-                except OrchestratorError as exc:
-                    if exc.code in ("ERR_JOB_CONFLICT", "ERR_EXEC_CONFLICT"):
-                        self._send_error_json(409, exc.code, exc.message, exc.details)
-                        return
-                    raise
-                self._send_json(202, {"job": job})
+                job = engine.job_runner.submit(m.group(1), m.group(2), body)
+                self._send_json(202, job)
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/control/([^/]+)$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/dispatch", path)
             if m:
-                pid, action = m.group(1), m.group(2)
-                res = engine.control(pid, action)
-                self._send_json(200, res)
+                self._send_json(200, engine.dispatch_ready_groups(m.group(1), group_id=body.get("group_id")))
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/wave$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/sync", path)
             if m:
-                pid = m.group(1)
-                dispatched = engine.run_wave(pid)
-                sess = engine.get_session(pid)
-                self._send_json(200, {"dispatched": dispatched, "session": sess.model_dump(mode="json")})
+                self._send_json(200, engine.sync_execution(m.group(1)))
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/checks/build-smoke$", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/receive", path)
             if m:
-                pid = m.group(1)
+                gid = str(body.get("group_id") or "")
+                if not gid:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "receive 缺少 group_id。")
+                self._send_json(
+                    200,
+                    engine.receive_e8_package(
+                        m.group(1),
+                        gid,
+                        delivery_payload=body.get("delivery_payload"),
+                        artifacts=body.get("artifacts"),
+                    ),
+                )
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/activate", path)
+            if m:
+                gid = str(body.get("group_id") or "")
+                if not gid:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "activate 缺少 group_id。")
+                self._send_json(
+                    200,
+                    engine.activate_milestone(
+                        m.group(1),
+                        gid,
+                        integration_commit=body.get("integration_commit"),
+                        integration_base=body.get("integration_base"),
+                        actor=str(body.get("actor") or "human_director"),
+                    ),
+                )
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/qa-final", path)
+            if m:
+                self._send_json(200, engine.run_qa_final(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/checks/build-smoke", path)
+            if m:
                 res = engine.run_project_build_smoke(
-                    pid,
+                    m.group(1),
                     target_commit=body.get("target_commit"),
                     stage=str(body.get("stage") or "E8_RECEIPT"),
                     group_id=body.get("group_id"),
@@ -446,93 +421,9 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, res)
                 return
 
-            m = re.match(r"^/api/projects/([^/]+)/demo/inject$", path)
-            if m:
-                pid = m.group(1)
-                tid = str(body.get("task_id", ""))
-                faults = list(body.get("faults", []))
-                sess = engine.inject_demo_fault(pid, tid, faults)
-                self._send_json(200, {"demo_faults": sess.demo_faults})
-                return
-
-            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到路由: {path}")
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
         except OrchestratorError as exc:
-            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 400
+            status = 404 if exc.code in ("ERR_PROJECT_NOT_FOUND", "ERR_TASK_NOT_FOUND", "ERR_JOB_NOT_FOUND") else 409 if exc.code in ("ERR_EXEC_CONFLICT", "ERR_JOB_CONFLICT") else 400
             self._send_error_json(status, exc.code, exc.message, exc.details)
         except Exception as exc:
             self._send_error_json(500, "ERR_INTERNAL", str(exc))
-
-    def _event_cursor(self, qs: Dict[str, List[str]]) -> int:
-        value = self.headers.get("Last-Event-ID") or (qs.get("since_seq") or ["0"])[0]
-        if not value.isascii() or not value.isdigit() or len(value) > 18:
-            raise OrchestratorError("ERR_SCHEMA_INVALID", "事件游标无效。")
-        return int(value)
-
-    def _serve_execution_sse(self, project_id: str, qs: Dict[str, List[str]]) -> None:
-        engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
-        session = engine.get_session(project_id)
-        cursor = self._event_cursor(qs)
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.close_connection = True
-
-        try:
-            for tick in count():
-                events = engine.execution.read_events(session, cursor)
-                for event in events:
-                    cursor = event["seq"]
-                    data = json.dumps(event, ensure_ascii=False)
-                    self.wfile.write(f"id: {cursor}\nevent: execution\ndata: {data}\n\n".encode("utf-8"))
-                if not events and tick % 10 == 0:
-                    self.wfile.write(b": keepalive\n\n")
-                self.wfile.flush()
-                time.sleep(1)
-        except (ConnectionError, OSError):
-            pass
-
-    def _serve_sse(self, project_id: str, qs: Dict[str, List[str]]) -> None:
-        engine: OrchestratorEngine = self.server.engine  # type: ignore[attr-defined]
-        engine.get_session(project_id)
-
-        last_hdr = self.headers.get("Last-Event-ID")
-        since_seq = int(last_hdr) if last_hdr and last_hdr.isdigit() else int((qs.get("since_seq") or ["0"])[0])
-
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-
-        q: queue.Queue[Dict[str, Any]] = queue.Queue()
-
-        def _on_evt(evt: Dict[str, Any]) -> None:
-            if evt.get("project_id") == project_id:
-                q.put(evt)
-
-        engine.subscribe_sse(_on_evt)
-        try:
-            for hist in engine.store.read_events(project_id, since_seq):
-                chunk = f"id: {hist['seq']}\nevent: {hist['event_type']}\ndata: {json.dumps(hist, ensure_ascii=False)}\n\n"
-                self.wfile.write(chunk.encode("utf-8"))
-                since_seq = max(since_seq, int(hist["seq"]))
-            self.wfile.flush()
-
-            while True:
-                try:
-                    evt = q.get(timeout=15.0)
-                    if int(evt.get("seq", 0)) <= since_seq:
-                        continue
-                    since_seq = int(evt["seq"])
-                    chunk = f"id: {evt['seq']}\nevent: {evt['event_type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n"
-                    self.wfile.write(chunk.encode("utf-8"))
-                    self.wfile.flush()
-                except queue.Empty:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
-        except Exception:
-            pass
-        finally:
-            engine.unsubscribe_sse(_on_evt)

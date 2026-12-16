@@ -1,33 +1,33 @@
-"""Independent async job facade for long-running orchestrator actions (step / wave / build_smoke).
+"""Pure L2 async job facade for control-plane & verification operations.
 
-Job metadata is stored in memory and mirrored to state_root/orchestration_jobs/
-without touching SessionState, execution.sqlite3, or the project Git workspace.
+Supports: step, dispatch, sync, e8_receive, qa_final, build_smoke.
+Zero coupling to execution_plane internals.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
-import threading
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from uuid import uuid4
 
-from .schemas import OrchestratorError
-from .state_store import atomic_write_text, utc_now_iso
+from se_contracts.schemas import OrchestratorError
+from se_contracts.state_owner import atomic_write_text, utc_now_iso
 
 if TYPE_CHECKING:
     from .engine import OrchestratorEngine
 
 logger = logging.getLogger("orchestrator.job_runner")
 
-SUPPORTED_JOB_ACTIONS = {"step", "wave", "build_smoke"}
-SCHEDULING_ACTIONS = {"step", "wave"}
+SUPPORTED_JOB_ACTIONS = {"step", "dispatch", "sync", "e8_receive", "qa_final", "build_smoke"}
+EXCLUSIVE_ACTIONS = {"step", "dispatch", "sync", "e8_receive", "qa_final"}
 
 
 class OrchestrationJobRunner:
-    """Per-project mutually exclusive async job facade around synchronous engine methods."""
+    """Per-project mutually exclusive async job facade around synchronous L2 control methods."""
 
     def __init__(self, engine: "OrchestratorEngine", jobs_root: Path, *, max_workers: int = 4) -> None:
         self._engine = engine
@@ -57,24 +57,18 @@ class OrchestrationJobRunner:
                 "ERR_CONTROL_INVALID",
                 f"不支持的异步控制动作: {action}（仅支持 {sorted(SUPPORTED_JOB_ACTIONS)}）",
             )
-
-        # 前置同步校验：项目存在、非远端执行角色、同项目调度任务互斥
-        session = self._engine.get_session(project_id)
-        if self._engine.execution.remote_role(session) == "execution":
-            raise OrchestratorError("ERR_EXEC_CONFLICT", "执行端不能触发编排异步控制任务。")
+        # Validate project exists
+        self._engine.get_session(project_id)
 
         body = dict(payload or {})
         with self._lock:
-            if action in SCHEDULING_ACTIONS:
-                rt = self._engine.get_runtime_status(project_id)
-                if rt.get("auto_running"):
-                    raise OrchestratorError("ERR_JOB_CONFLICT", f"项目 {project_id} 正在自动调度中，无法并发提交 {action} 任务。")
+            if action in EXCLUSIVE_ACTIONS:
                 active = next(
                     (
                         j
                         for j in self._jobs.values()
                         if j["project_id"] == project_id
-                        and j["action"] in SCHEDULING_ACTIONS
+                        and j["action"] in EXCLUSIVE_ACTIONS
                         and j["status"] in ("PENDING", "RUNNING")
                     ),
                     None,
@@ -82,7 +76,7 @@ class OrchestrationJobRunner:
                 if active is not None:
                     raise OrchestratorError(
                         "ERR_JOB_CONFLICT",
-                        f"项目 {project_id} 已有进行中的调度任务 {active['job_id']} ({active['action']})。",
+                        f"项目 {project_id} 已有进行中的控制任务 {active['job_id']} ({active['action']})。",
                         {"active_job_id": active["job_id"], "active_action": active["action"]},
                     )
 
@@ -122,18 +116,17 @@ class OrchestrationJobRunner:
         try:
             if action == "step":
                 result = self._engine.control(project_id, "step")
-            elif action == "wave":
-                max_tasks = body.get("max_tasks")
-                dispatched = self._engine.run_wave(
-                    project_id,
-                    max_tasks=int(max_tasks) if max_tasks is not None else None,
-                )
-                sess = self._engine.get_session(project_id)
-                result = {
-                    "dispatched": dispatched,
-                    "project_state": sess.project_state.value,
-                    "last_event_seq": sess.last_event_seq,
-                }
+            elif action == "dispatch":
+                result = self._engine.dispatch_ready_groups(project_id, group_id=body.get("group_id"))
+            elif action == "sync":
+                result = self._engine.sync_execution(project_id)
+            elif action == "e8_receive":
+                gid = str(body.get("group_id") or "")
+                if not gid:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "e8_receive 缺少 group_id。")
+                result = self._engine.receive_e8_package(project_id, gid)
+            elif action == "qa_final":
+                result = self._engine.run_qa_final(project_id)
             elif action == "build_smoke":
                 result = self._engine.run_project_build_smoke(
                     project_id,
@@ -176,27 +169,27 @@ class OrchestrationJobRunner:
             job = self._jobs.get(job_id)
             if job is not None and job["project_id"] == project_id:
                 return dict(job)
-        disk_path = self._job_file(project_id, job_id)
-        if disk_path.is_file():
-            return json.loads(disk_path.read_text(encoding="utf-8"))
-        raise OrchestratorError("ERR_JOB_NOT_FOUND", f"未找到异步任务 {job_id}。")
+        fpath = self._job_file(project_id, job_id)
+        if fpath.is_file():
+            return json.loads(fpath.read_text(encoding="utf-8"))
+        raise OrchestratorError("ERR_JOB_NOT_FOUND", f"未找到异步控制任务: {job_id}")
 
-    def list_jobs(self, project_id: str) -> List[Dict[str, Any]]:
+    def list_jobs(self, project_id: str, *, limit: int = 30) -> List[Dict[str, Any]]:
         with self._lock:
-            in_mem = {j["job_id"]: dict(j) for j in self._jobs.values() if j["project_id"] == project_id}
+            mem = {j["job_id"]: dict(j) for j in self._jobs.values() if j["project_id"] == project_id}
         pdir = self._jobs_root / project_id
         if pdir.is_dir():
-            for fp in sorted(pdir.glob("*.json")):
-                if fp.stem not in in_mem:
+            for fp in pdir.glob("*.json"):
+                if fp.stem not in mem:
                     try:
-                        in_mem[fp.stem] = json.loads(fp.read_text(encoding="utf-8"))
+                        mem[fp.stem] = json.loads(fp.read_text(encoding="utf-8"))
                     except Exception:
                         pass
-        return sorted(in_mem.values(), key=lambda x: x.get("created_at", ""), reverse=True)
+        items = sorted(mem.values(), key=lambda x: str(x.get("created_at", "")), reverse=True)
+        return items[:limit]
 
-    def wait_job(self, project_id: str, job_id: str, timeout: float = 30.0) -> Dict[str, Any]:
-        with self._lock:
-            ev = self._events.get(job_id)
+    def wait_job(self, project_id: str, job_id: str, *, timeout: float = 30.0) -> Dict[str, Any]:
+        ev = self._events.get(job_id)
         if ev is not None:
             ev.wait(timeout=timeout)
         return self.get_job(project_id, job_id)

@@ -1,3 +1,4 @@
+# 第二层编排器运行配置（纯控制面与独立验收面，不含生产型 Worker 配置）
 handoff_root: "handoff/"
 state_root: ".orchestrator/"
 workspace_root: "workspace/"
@@ -5,46 +6,18 @@ workspace_root: "workspace/"
 ingest:
   auxiliary_files: compat             # compat | strict (see §4.1 A-10)
 
-concurrency:                          # 每个工种同时运行的尝试数
-  ROLE_TECH_LEAD: 1
-  ROLE_SYS_DEV: 2
-  ROLE_NARRATIVE: 1
-  ROLE_ART_2D: 2
-  ROLE_AUDIO: 1
-  ROLE_QA_INTEG: 2                    # 场景编写与 L2 审阅共用
-
-workers:
-  ROLE_TECH_LEAD:
-    mode: cli
-    runtime: codex-cli
-    timeout_sec: 1800
-  ROLE_SYS_DEV:
-    mode: cli
-    runtime: codex-cli
-    timeout_sec: 1800
-  ROLE_NARRATIVE:
-    mode: api
-    model: "strong-writing"
-    timeout_sec: 300
-  ROLE_ART_2D:
-    mode: api
-    model: "strong-visual-spec"
-    asset_route: procedural
-    timeout_sec: 600
-  ROLE_AUDIO:
-    mode: api
-    model: "strong-audio-spec"
-    asset_route: procedural
-    timeout_sec: 600
-  ROLE_QA_INTEG:
-    mode: api
-    model: "heterogeneous-reasoning"
-    vision: true
-    timeout_sec: 600
+# L2 仅保留独立 QA 与验收场景编写模型配置（所有生产工种模型配置归第三层 execution_plane）
+qa_verifier:
+  mode: api
+  provider: openai
+  model: "gpt-4o-mini"
+  api_key_env: "OPENAI_API_KEY"
+  vision: true
+  timeout_sec: 600
 
 policy:
-  max_attempts: 3                     # 首次 + 2 次重试
-  human_spot_check: [AUD]             # 未配置视觉模型时自动加入 ART
+  max_attempts: 3
+  human_spot_check: [AUD]
   oversized_task_hours: 16
 
 budget:
@@ -56,19 +29,13 @@ budget:
     base_sec: 2
 
 safety:
-  isolation: process                  # process | container
-  env_allowlist:
-    codex-cli: ["OPENAI_API_KEY"]
-    claude-cli: ["ANTHROPIC_API_KEY"]
-    gemini-cli: ["GEMINI_API_KEY"]
-  network_allowlist: []               # 仅在 container 或代理环境下强制
   redact_patterns:
     - "sk-[A-Za-z0-9_-]{16,}"
     - "ghp_[A-Za-z0-9]{20,}"
     - "AKIA[0-9A-Z]{16}"
 
 estimation:
-  mode: baseline                      # baseline | baseline_plus_agent
+  mode: baseline
   baseline_hours:
     TECH: 6
     SYS:  { P0: 6, P1: 4, P2: 2 }
@@ -81,61 +48,23 @@ estimation:
   rework_ratio: 0.5
 
 test_mode:
-  all_workers_mock: false             # 单测 / CI / --mock 演示设为 true
+  all_workers_mock: false
 
-execution_integration:                # SE 编排层 <-> 执行层生产联调契约配置（2026-12-08）
-  authority:
-    e1_dispatch_issuer: "orchestrator"
-    e8_tech_receive_issuer: "orchestrator"
-    e8_milestone_activation_issuer: "orchestrator"
-    e8_milestone_approver: "human_director"
-    integ_executor: "orchestrator"
-    qa_final_executor: "orchestrator"
-    g4_approver: "human_director"
-    g4_retains_release_and_reject: true
+execution_integration:
+  architecture:
+    mode: "strict_decoupled_control_and_execution_planes"
+    orchestrator_produces_game_artifacts: false
+    tech_bootstrap_owner: "execution_bootstrap_group"
+    integ_registration_owner: "orchestrator_deterministic_registry"
+    qa_final_executor: "orchestrator_builtin_verifier"
   transport:
-    mode: "controlled_shared_directory"
-    protocol: "exec-e1-e8-spool/v1"
-    interface_version: "exec-v2"
-    sync_trigger: "request_triggered"
+    mode: "decoupled_spool_or_http_with_artifact_blob_store"
+    protocol: "exec-protocol/v2"
+    interface_version: "exec-v3"
     max_message_bytes: 16777216
-    max_file_bytes: 16777216
-    retention_hours: 168
-    replay_window_hours: 72
-    retry_policy:
-      max_attempts: 5
-      backoff_base_sec: 2
-    alert_owner:
-      dispatch_and_receive: "orchestrator"
-      ack_timeout: "orchestrator"
-      worker_claim_and_submit: "execution"
-    auth_and_keys:
-      pilot_mechanism: "directional_hmac_sha256_env_vars"
-      key_rotation_days: 30
-      production_cross_host_requirement: "per_role_identity_tls_and_kms_rotation"
-      artifact_confidentiality: "restricted_dir_acl_in_pilot_tls_encryption_required_in_cross_host_prod"
-    ack_semantics:
-      persist_before_ack: true
-      idempotent_once_only: true
-      reject_and_audit_conflicting_event_id: true
-  lifecycle:
-    authorization_rotation: "stop_old_channel_and_reissue_on_new_channel_for_remote_pilot"
-    same_spec_replan: "cas_by_plan_revision_and_graph_sha256_same_process_only"
-    spec_upgrade_delta: "formal_delta_rfc_clean_git_required_old_receipts_audit_only"
-    post_delivery_rework: "g4_reject_tasks_or_milestone_reject_preserves_git_history_and_revokes_old_receipt"
-    module_split_policy:
-      single_group_per_gdd_module_v1: true
-      shared_generated_owner: "orchestrator"
-      integ_trigger_when_split: "after_all_module_subpackages_accepted"
-      dependency_release_condition: "all_upstream_subpackages_milestone_active"
-  non_blocking_params:
-    pending_review_reminder_hours: 48
-    rework_dispute_window_minutes: 30
-    freeze_timeout_hours: 72
   checks:
-    require_real_e8: false
     registry_path: "docs/execution_checks.v1.yaml"
-    check_version: "orch-check/1.0.0"
     evidence_archive_subdir: "evidence"
     audio_duration_tolerance_sec: 0.5
     audio_clip_peak_16bit: 32767
+    require_real_e8: false

@@ -1,3 +1,14 @@
+"""Dual-process E1/E8 integration test: independent L2 (`app.py`) <-> independent L3 (`execution_app.py`).
+
+Verifies over HMAC-SHA256 spool (`exec-protocol/v2` + `ArtifactBlobStore`):
+1. L2 (`app.py`) dispatches `TG-BOOTSTRAP-TECH` (Option 1A) via E1.
+2. Tampered E1 envelopes (bad MAC, expanded write_scope, wrong project/spec/channel/revision) are rejected by L3.
+3. L3 (`execution_app.py`) claims, submits, builds candidate, and delivers E8 package via `ArtifactBlobStore`.
+4. Tampered E8 deliveries (bad package_sha256, corrupted blob, wrong authorization_id) are rejected by L2.
+5. Dirty L2 main workspace triggers `TECH_REJECTED` (`PROJECT_DIRTY`) and leaves `main` untouched; cleaning allows `TECH_ACCEPTED`.
+6. Human milestone activation fast-forwards L2 `main`, emits `project_review_result`, and unlocks downstream `TG-GDD-M01` on L3 after restart.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -16,32 +27,38 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
-from orchestrator.execution_remote import payload_bytes
+from se_contracts.protocol import payload_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT, SPEC = "xiyou-nverguo", "v1.0.0"
-FIRST, SECOND = "TG-GDD-M01-PILOT", "TG-GDD-M02-PILOT"
+BOOT = "TG-BOOTSTRAP-TECH"
+FIRST = "TG-GDD-M01"
 AUTHORITY, WORKER = "orchestrator", "execution"
 
 
 class RemoteExecutionTest(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="se-e1-e8-")
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory(prefix="se-e1-e8-v2-")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.spool = self.root / "spool"
         self.keys = {role: secrets.token_hex(32) for role in (AUTHORITY, WORKER)}
         channel_id = uuid4().hex
-        self.ports = {}
-        self.processes = {}
+        self.ports: dict[str, int] = {}
+        self.processes: dict[str, subprocess.Popen] = {}
         for role, peer in [(AUTHORITY, WORKER), (WORKER, AUTHORITY)]:
             config = {
                 "state_root": str(self.root / role / "state"),
                 "workspace_root": str(self.root / role / "workspace"),
                 "execution_remote": {
-                    "role": role, "project_id": PROJECT, "spec_version": SPEC, "directory": str(self.spool),
+                    "role": role,
+                    "project_id": PROJECT,
+                    "spec_version": SPEC,
+                    "directory": str(self.spool),
                     "channel_id": channel_id,
-                    "send_key_env": f"TEST_REMOTE_{role.upper()}", "receive_key_env": f"TEST_REMOTE_{peer.upper()}",
+                    "protocol": "exec-protocol/v2",
+                    "send_key_env": f"TEST_REMOTE_{role.upper()}",
+                    "receive_key_env": f"TEST_REMOTE_{peer.upper()}",
                 },
             }
             (self.root / f"{role}.json").write_text(json.dumps(config), encoding="utf-8")
@@ -49,29 +66,42 @@ class RemoteExecutionTest(unittest.TestCase):
         self.start(AUTHORITY)
         self.start(WORKER)
 
-    def start(self, role):
+    def start(self, role: str) -> None:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             self.ports[role] = sock.getsockname()[1]
         log = self.root / f"{role}.log"
         env = {**os.environ, **{f"TEST_REMOTE_{name.upper()}": key for name, key in self.keys.items()}}
+        entry = "app.py" if role == AUTHORITY else "execution_app.py"
         with log.open("wb") as stream:
             process = subprocess.Popen(
-                [sys.executable, "-B", "app.py", "--mock", "--execution-demo", "--config",
-                 str(self.root / f"{role}.json"), "--port", str(self.ports[role])],
-                cwd=ROOT, env=env, stdout=stream, stderr=stream,
+                [
+                    sys.executable,
+                    "-B",
+                    entry,
+                    "--mock",
+                    "--config",
+                    str(self.root / f"{role}.json"),
+                    "--port",
+                    str(self.ports[role]),
+                ],
+                cwd=ROOT,
+                env=env,
+                stdout=stream,
+                stderr=stream,
             )
         self.processes[role] = process
         deadline = time.monotonic() + 20
+        health = "/api/projects" if role == AUTHORITY else "/api/health"
         while time.monotonic() < deadline and process.poll() is None:
             try:
-                self.snapshot(role)
+                self.api(role, health)
                 return
             except (URLError, OSError):
                 time.sleep(0.05)
-        self.fail(log.read_text(encoding="utf-8", errors="replace"))
+        self.fail(f"{role} ({entry}) failed to boot:\n" + log.read_text(encoding="utf-8", errors="replace"))
 
-    def stop(self, role):
+    def stop(self, role: str) -> None:
         process = self.processes.pop(role)
         if process.poll() is None:
             process.terminate()
@@ -81,16 +111,22 @@ class RemoteExecutionTest(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=5)
 
-    def stop_all(self):
+    def stop_all(self) -> None:
         for role in list(self.processes):
             self.stop(role)
 
-    def api(self, role, suffix, body=None, expected=200):
-        path = suffix if suffix.startswith("/api/") else f"/api/projects/{PROJECT}{suffix}"
+    def api(self, role: str, suffix: str, body: dict | None = None, expected: int = 200) -> dict:
+        if suffix.startswith("/api/"):
+            path = suffix
+        elif role == WORKER:
+            path = f"/execution/api/projects/{PROJECT}{suffix}"
+        else:
+            path = f"/api/projects/{PROJECT}{suffix}"
         url = f"http://127.0.0.1:{self.ports[role]}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
         try:
-            response = urlopen(Request(url, data, {"Content-Type": "application/json"}), timeout=30)
+            response = urlopen(Request(url, data=data, headers=headers), timeout=30)
         except HTTPError as exc:
             response = exc
         with response:
@@ -98,50 +134,60 @@ class RemoteExecutionTest(unittest.TestCase):
             self.assertEqual(response.code, expected, payload)
         return payload
 
-    def snapshot(self, role):
-        return self.api(role, "/execution")
+    def l3_snapshot(self) -> dict:
+        return self.api(WORKER, "/execution")
 
-    def group(self, role, gid=FIRST):
-        return self.snapshot(role)["groups"][gid]
+    def l3_group(self, gid: str) -> dict:
+        return self.l3_snapshot()["groups"][gid]
 
-    def act(self, role, action, expected=200, **values):
-        group = self.snapshot(role)["groups"].get(values.get("group_id", FIRST))
-        body = {"command_id": str(uuid4()), "spec_version": SPEC}
+    def l3_act(self, action: str, gid: str, expected: int = 200, **values) -> dict:
+        group = self.l3_snapshot()["groups"].get(gid)
+        body: dict = {"command_id": str(uuid4()), "spec_version": SPEC, "group_id": gid}
         if group:
             body.update(authorization_id=group["manifest"]["authorization_id"], expected_revision=group["state_revision"])
             if group["candidate"]:
-                body.update(candidate_id=group["candidate"]["candidate_id"], package_sha256=group["candidate"]["package_sha256"])
-            if group["delivery"]:
-                body.update(integration_commit=group["delivery"].get("candidate_commit"),
-                            integration_base=group["delivery"].get("integration_base"))
-        return self.api(role, f"/execution/{action}", {**body, **values}, expected=expected)
+                body.update(
+                    candidate_id=group["candidate"]["candidate_id"],
+                    package_sha256=group["candidate"]["package_sha256"],
+                )
+        body.update(values)
+        return self.api(WORKER, f"/execution/{action}", body, expected=expected)
 
-    def sync(self, role):
-        return self.api(role, "/execution/sync", {})
-
-    def produce(self, tid):
-        item = self.group(WORKER)["items"][tid]
-        self.act(WORKER, "claim", task_id=tid, expected_revision=item["state_revision"])
-        item = self.group(WORKER)["items"][tid]
-        self.act(WORKER, "submit", task_id=tid, expected_revision=item["state_revision"],
-                 generation=item["claim"]["generation"], claim_token=item["claim"]["token"])
-        item = self.group(WORKER)["items"][tid]
+    def l3_produce(self, gid: str, tid: str) -> None:
+        item = self.l3_group(gid)["items"][tid]
+        self.l3_act("claim", gid, task_id=tid, expected_revision=item["state_revision"])
+        item = self.l3_group(gid)["items"][tid]
+        self.l3_act(
+            "submit",
+            gid,
+            task_id=tid,
+            expected_revision=item["state_revision"],
+            generation=item["claim"]["generation"],
+            claim_token=item["claim"]["token"],
+        )
+        item = self.l3_group(gid)["items"][tid]
         if item["state"] == "PENDING_GOD":
-            artifact = item["artifact"]
-            self.act(WORKER, "approve", task_id=tid, expected_revision=item["state_revision"],
-                     artifact_version=artifact["version"], sha256=artifact["sha256"])
+            art = item["artifact"]
+            self.l3_act(
+                "approve",
+                gid,
+                task_id=tid,
+                expected_revision=item["state_revision"],
+                artifact_version=art["version"],
+                sha256=art["sha256"],
+            )
 
-    def git_head(self, role):
-        workspace = self.root / role / "workspace" / PROJECT
+    def l2_git_head(self) -> str:
+        workspace = self.root / AUTHORITY / "workspace" / PROJECT
         return subprocess.check_output(["git", "-C", str(workspace), "rev-parse", "refs/heads/main"], text=True).strip()
 
-    def message(self, role, event_type):
+    def message(self, role: str, event_type: str) -> Path:
         for path in sorted((self.spool / role / "messages").glob("*.json"), reverse=True):
             if json.loads(path.read_bytes())["event"]["event_type"] == event_type:
                 return path
         self.fail(f"No {event_type} from {role}")
 
-    def changed_message(self, path, role, mutate, *, signed=True):
+    def changed_message(self, path: Path, role: str, mutate, *, signed: bool = True) -> Path:
         wire = json.loads(path.read_bytes())
         wire.pop("mac")
         wire["sequence"] += 100000
@@ -154,128 +200,123 @@ class RemoteExecutionTest(unittest.TestCase):
         self.addCleanup(target.unlink, missing_ok=True)
         return target
 
-    def test_two_app_processes_verify_authorization_receive_and_recover(self):
-        for role in (AUTHORITY, WORKER):
-            self.api(role, "/api/settings/workers", {"force_mock": False}, expected=400)
-            self.api(role, "/api/settings/workers/test", {"adapter": "api"}, expected=400)
+    def test_independent_l2_app_and_l3_execution_app_e1_e8_roundtrip(self) -> None:
+        # 1. L2 confirms G1 & dispatches BOOTSTRAP (TECH-001)
         self.api(AUTHORITY, "/gates/G1/decision", {"option": "confirm"})
-        self.api(AUTHORITY, "/wave", {})
-        self.api(WORKER, "/gates/G1/decision", {"option": "confirm"}, expected=400)
-        self.act(WORKER, "dispatch", expected=409, group_id=FIRST)
-        self.act(AUTHORITY, "dispatch", expected=409, group_id=SECOND)
-        self.act(AUTHORITY, "dispatch", group_id=FIRST)
-        self.act(AUTHORITY, "claim", expected=409, task_id="SYS-001")
-        self.assertFalse(self.snapshot(WORKER)["groups"])
-        self.assertEqual(self.sync(AUTHORITY)["pending"], 1)
+        # L3 cannot dispatch on its own in remote execution role
+        self.l3_act("dispatch", BOOT, expected=409)
+        disp = self.api(AUTHORITY, "/execution/dispatch", {"group_id": BOOT})
+        self.assertEqual(disp["dispatched_groups"], [BOOT])
+        self.assertFalse(self.l3_snapshot()["groups"])
+
+        # 2. Tampered E1 envelopes MUST be rejected by L3
         grant = self.message(AUTHORITY, "group_dispatched")
-        original = grant.read_bytes()
-        grant.unlink()
-        self.assertEqual(self.sync(AUTHORITY)["pending"], 1)
-        self.assertEqual(grant.read_bytes(), original)
         spoof = self.changed_message(grant, AUTHORITY, lambda w: None, signed=False)
-        bad_scope = self.changed_message(grant, AUTHORITY,
-                                         lambda w: w["attachment"]["write_scopes"].update({"SYS-001": ["game/"]}))
-        bad_project = self.changed_message(grant, AUTHORITY, lambda w: w["event"].update(project_id="different"))
+        bad_scope = self.changed_message(
+            grant, AUTHORITY, lambda w: w["attachment"]["write_scopes"].update({"TECH-001": ["contracts/"]})
+        )
+        bad_project = self.changed_message(grant, AUTHORITY, lambda w: w["event"].update(project_id="other"))
         bad_spec = self.changed_message(grant, AUTHORITY, lambda w: w["event"].update(spec_version="v0"))
-        bad_channel = self.changed_message(grant, AUTHORITY, lambda w: w.update(channel_id="old-channel"))
-        bad_revision = self.changed_message(grant, AUTHORITY, lambda w: w["event"]["payload"].update(revision_seq=0))
-        # Keep the genuine E1 out of sight while checking invalid grants.
+        bad_channel = self.changed_message(grant, AUTHORITY, lambda w: w.update(channel_id="wrong-ch"))
+        bad_rev = self.changed_message(grant, AUTHORITY, lambda w: w["event"]["payload"].update(revision_seq=99))
         offline = grant.with_suffix(".offline")
         grant.rename(offline)
-        result = self.sync(WORKER)
-        self.assertEqual(len(result["errors"]), 6, result)
-        self.assertFalse(self.snapshot(WORKER)["groups"])
-        self.assertFalse(list((self.spool / WORKER / "acks").glob("*.json")))
-        for path in (spoof, bad_scope, bad_project, bad_spec, bad_channel, bad_revision):
-            path.unlink()
+
+        res = self.api(WORKER, "/execution/sync", {})
+        self.assertEqual(len(res["errors"]), 6, res)
+        self.assertFalse(self.l3_snapshot()["groups"])
+        for p in (spoof, bad_scope, bad_project, bad_spec, bad_channel, bad_rev):
+            p.unlink()
         offline.rename(grant)
-        result = self.sync(WORKER)
-        self.assertEqual(result["received"], 1, result)
-        self.assertEqual(self.sync(AUTHORITY)["confirmed"], 1)
-        self.assertEqual(self.group(AUTHORITY)["manifest"], self.group(WORKER)["manifest"])
 
-        for tid in ("SYS-001", "NAR-001", "SYS-LND-NAR-001"):
-            self.produce(tid)
-        self.act(WORKER, "candidate")
-        self.act(WORKER, "deliver")
-        self.act(WORKER, "revoke", expected=409, task_id="NAR-001")
-        self.act(WORKER, "receive", expected=409)
-        self.act(AUTHORITY, "receive", expected=409)
-        self.assertEqual(self.sync(WORKER)["pending"], 1)
+        # 3. Valid E1 accepted by L3 & acked
+        res = self.api(WORKER, "/execution/sync", {})
+        self.assertEqual((res["received"], res["errors"]), (1, []), res)
+        self.assertIn(BOOT, self.l3_snapshot()["groups"])
+
+        # 4. L3 produces TECH-001, builds candidate, and delivers E8 package (with ArtifactBlobStore external refs)
+        self.l3_produce(BOOT, "TECH-001")
+        self.l3_act("candidate", BOOT)
+        self.l3_act("deliver", BOOT)
+        self.assertEqual(self.api(WORKER, "/execution/sync", {})["pending"], 1)
+
+        # 5. Tampered E8 deliveries MUST be rejected by L2
         delivery = self.message(WORKER, "task_package_delivered")
-        bad_hash = self.changed_message(delivery, WORKER,
-                                        lambda w: w["event"]["payload"].update(package_sha256="0" * 64))
-        corrupt = self.changed_message(delivery, WORKER,
-                                       lambda w: w["attachment"]["artifacts"]["SYS-001"]["files"][0].update(text="corrupt"))
-        bad_auth = self.changed_message(delivery, WORKER,
-                                        lambda w: w["event"]["payload"].update(authorization_id=str(uuid4())))
-        offline = delivery.with_suffix(".offline")
-        delivery.rename(offline)
-        rejected = self.sync(AUTHORITY)
-        self.assertEqual(len(rejected["errors"]), 3, rejected)
-        self.assertIsNone(self.group(AUTHORITY)["delivery"])
-        bad_hash.unlink()
-        corrupt.unlink()
-        bad_auth.unlink()
-        offline.rename(delivery)
+        bad_hash = self.changed_message(delivery, WORKER, lambda w: w["event"]["payload"].update(package_sha256="0" * 64))
+        bad_auth = self.changed_message(
+            delivery, WORKER, lambda w: w["event"]["payload"].update(authorization_id=str(uuid4()))
+        )
+        corrupt = self.changed_message(
+            delivery,
+            WORKER,
+            lambda w: w["attachment"]["artifacts"]["TECH-001"]["files"][0].update(
+                {"text": "tampered", "storage_ref": ""}
+            ),
+        )
+        offline_del = delivery.with_suffix(".offline")
+        delivery.rename(offline_del)
 
-        # A blocked ack path forces failure after the receiver transaction commits.
-        ack = self.spool / AUTHORITY / "acks" / delivery.name
-        ack.mkdir()
-        base = self.git_head(AUTHORITY)
-        self.assertTrue(self.sync(AUTHORITY)["errors"])
-        self.assertEqual(self.group(AUTHORITY)["delivery"]["status"], "DELIVERED")
-        self.assertEqual(self.sync(WORKER)["confirmed"], 0)
-        ack.rmdir()
+        l2_sync = self.api(AUTHORITY, "/execution/sync", {})
+        self.assertEqual(len(l2_sync["errors"]), 3, l2_sync)
+        self.assertEqual(l2_sync["received_deliveries"], [])
+        for p in (bad_hash, bad_auth, corrupt):
+            p.unlink()
+        offline_del.rename(delivery)
+
+        # 6. Genuine E8 delivery received & acked by L2 (also test duplicate idempotency after L2 restart)
+        ack_blocker = self.spool / AUTHORITY / "acks" / delivery.name
+        ack_blocker.mkdir()
+        base = self.l2_git_head()
+        l2_sync_fail_ack = self.api(AUTHORITY, "/execution/sync", {})
+        self.assertEqual(l2_sync_fail_ack["received_deliveries"], [BOOT])
+        self.assertTrue(l2_sync_fail_ack["errors"])
+        ack_blocker.rmdir()
+
         self.stop(AUTHORITY)
         self.start(AUTHORITY)
-        sync = self.sync(AUTHORITY)
-        self.assertEqual((sync["received"], sync["duplicates"], sync["errors"]), (0, 1, []))
-        self.assertEqual(self.sync(WORKER)["confirmed"], 1)
-        events = self.api(AUTHORITY, "/execution/events")["events"]
-        self.assertEqual(sum(e["event_type"] == "task_package_delivered" for e in events), 1)
+        l2_sync_dup = self.api(AUTHORITY, "/execution/sync", {})
+        self.assertEqual((l2_sync_dup["received"], l2_sync_dup["duplicates"], l2_sync_dup["errors"]), (0, 1, []), l2_sync_dup)
+        self.assertEqual(self.api(WORKER, "/execution/sync", {})["confirmed"], 1)
 
+        # 7. Dirty L2 main workspace -> TECH_REJECTED (PROJECT_DIRTY), main untouched
         dirty = self.root / AUTHORITY / "workspace" / PROJECT / "untracked.txt"
-        dirty.write_text("temporary dirty workspace test", encoding="utf-8")
-        self.act(AUTHORITY, "receive")
-        self.assertEqual(self.group(AUTHORITY)["delivery"]["status"], "TECH_REJECTED")
-        self.sync(AUTHORITY)
-        rejected = self.sync(WORKER)
-        self.assertEqual((rejected["received"], rejected["errors"]), (1, []), rejected)
-        self.assertEqual(self.group(WORKER)["delivery"]["failure"]["code"], "PROJECT_DIRTY")
-        self.act(AUTHORITY, "activate", expected=409)
-        self.assertEqual(self.git_head(AUTHORITY), base)
+        dirty.write_text("dirty test\n", encoding="utf-8")
+        rej = self.api(AUTHORITY, "/execution/receive", {"group_id": BOOT})
+        self.assertEqual(rej["verdict"], "TECH_REJECTED")
+        self.assertEqual(rej["failure"]["code"], "PROJECT_DIRTY")
+        self.assertEqual(self.l2_git_head(), base)
+
+        l3_rej = self.api(WORKER, "/execution/sync", {})
+        self.assertEqual((l3_rej["received"], l3_rej["errors"]), (1, []), l3_rej)
+        self.assertEqual(self.l3_group(BOOT)["delivery"]["status"], "TECH_REJECTED")
+
+        # 8. Clean workspace -> TECH_ACCEPTED (injects authoritative scenario_replay.mjs), main still at base
         dirty.unlink()
-        self.act(AUTHORITY, "receive")
-        receipt = self.group(AUTHORITY)["delivery"]
-        self.assertEqual(receipt["status"], "TECH_ACCEPTED", receipt)
-        self.assertEqual(next(c["result"] for c in receipt["verification"] if c["check_id"] == "PROJECT.BUILD"), "NOT_RUN")
-        self.assertEqual(self.git_head(AUTHORITY), base)
-        self.sync(AUTHORITY)
-        self.assertEqual(self.sync(WORKER)["received"], 1)
-        self.assertEqual(self.group(WORKER)["delivery"]["status"], "TECH_ACCEPTED")
-        self.act(AUTHORITY, "dispatch", expected=409, group_id=SECOND)
-        self.act(WORKER, "activate", expected=409)
-        remote_base = self.git_head(WORKER)
-        self.act(AUTHORITY, "activate")
-        self.assertEqual(self.git_head(AUTHORITY), receipt["candidate_commit"])
-        self.sync(AUTHORITY)
-        active = self.message(AUTHORITY, "project_review_result")
-        stale = self.changed_message(active, AUTHORITY,
-                                      lambda w: w["event"]["payload"].update(integration_base="0" * 40))
-        offline = active.with_suffix(".offline")
-        active.rename(offline)
-        self.assertTrue(self.sync(WORKER)["errors"])
-        self.assertEqual(self.group(WORKER)["delivery"]["status"], "TECH_ACCEPTED")
-        stale.unlink()
-        offline.rename(active)
-        self.act(AUTHORITY, "dispatch", group_id=SECOND)
-        self.sync(AUTHORITY)
+        acc = self.api(AUTHORITY, "/execution/receive", {"group_id": BOOT})
+        self.assertEqual(acc["verdict"], "TECH_ACCEPTED", acc)
+        self.assertIn("game/tools/scenario_replay.mjs", acc["tree_files"])
+        self.assertEqual(self.l2_git_head(), base)
+
+        l3_acc = self.api(WORKER, "/execution/sync", {})
+        self.assertEqual((l3_acc["received"], l3_acc["errors"]), (1, []), l3_acc)
+        self.assertEqual(self.l3_group(BOOT)["delivery"]["status"], "TECH_ACCEPTED")
+
+        # 9. Human milestone activation -> fast-forwards L2 main, L2 dispatches M01, L3 syncs after restart
+        act = self.api(AUTHORITY, "/execution/activate", {"group_id": BOOT})
+        self.assertEqual(act["status"], "MILESTONE_ACTIVE")
+        self.assertEqual(self.l2_git_head(), acc["candidate_commit"])
+
+        disp2 = self.api(AUTHORITY, "/execution/dispatch", {"group_id": FIRST})
+        self.assertEqual(disp2["dispatched_groups"], [FIRST])
+
         self.stop(WORKER)
         self.start(WORKER)
-        result = self.sync(WORKER)
-        self.assertEqual((result["received"], result["errors"]), (2, []), result)
-        self.assertEqual(self.group(WORKER)["delivery"]["status"], "MILESTONE_ACTIVE")
-        self.assertEqual(self.git_head(WORKER), remote_base)
-        self.assertTrue(self.group(WORKER, SECOND)["items"]["SYS-002"]["can_claim"])
-        self.assertEqual(self.sync(WORKER)["received"], 0)
+        l3_final = self.api(WORKER, "/execution/sync", {})
+        self.assertEqual((l3_final["received"], l3_final["errors"]), (2, []), l3_final)
+        self.assertEqual(self.l3_group(BOOT)["delivery"]["status"], "MILESTONE_ACTIVE")
+        self.assertIn(FIRST, self.l3_snapshot()["groups"])
+        self.assertTrue(self.l3_group(FIRST)["items"]["SYS-001"]["can_claim"])
+
+
+if __name__ == "__main__":
+    unittest.main()
