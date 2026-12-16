@@ -18,7 +18,7 @@ from ..schemas import (
     TaskRecord,
     VerifyFinding,
 )
-from ..workers.api_worker import (
+from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
     extract_json_object,
     get_local_gateway_semaphore,

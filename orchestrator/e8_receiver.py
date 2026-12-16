@@ -1,0 +1,415 @@
+"""Pure L2 E8 Technical Receiver, Verifier, and Fast-Forward Publisher.
+
+Replaces orchestrator/execution_integration.py & execution_evidence.py with zero production workers:
+- Decodes both inline base64 and ArtifactBlobStore external refs (breaking 16 MiB limit).
+- Supports BOOTSTRAP (TECH-001) groups (Option 1A) + authoritative scenario_replay.mjs injection (Option 4A).
+- Deterministically generates game/src/generated/*.json and module_binding.json (Option 2B, zero MockWorker!).
+- Runs item-level + module-level L1 checks, scenario replay, optional real build+smoke (works in remote mode too!),
+  and independent L2 QA review with 3-way verdict:
+    TECH_ACCEPTED / TECH_REJECTED / SUSPENDED_REQ_DEFECT (-> G3 CR back to L1).
+- Fast-forwards main branch strictly after human milestone approval.
+"""
+
+from __future__ import annotations
+
+from base64 import b64decode
+import hashlib
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, List, Optional, Tuple
+
+from se_contracts.context import pack_task_context
+from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256
+from se_contracts.level1 import run_level1_checks
+from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
+from se_contracts.scenario_runner import load_scenarios_from_dir
+from se_contracts.schemas import ArtifactFile, ArtifactManifest, HandoffBundle, SessionState, TaskKind
+from se_contracts.write_scope import is_path_allowed
+
+from .harness_bootstrap import inject_authoritative_replay_harness
+from .verifier.level2_qa import run_level2_qa
+from .workspace_manager import WorkspaceManager, _snapshot_tree
+
+CONTRACT_PATHS = ("contracts/tech_profile.yaml", "contracts/state_events.json", "contracts/asset_schemas.json")
+GENERATED_PATHS = tuple(
+    f"game/src/generated/{name}.json" for name in ("narrative_index", "art_index", "audio_index", "modules_registry")
+)
+TREE_CHECK_VERSION = "orchestrator-e8/v3"
+
+
+def _git(git, args, *, cwd=None) -> str:
+    ok, output = git._run_git(args, cwd=cwd)
+    if not ok:
+        raise IntegrationError("GIT_ERROR", output or "项目沙箱 Git 操作失败。")
+    return output
+
+
+def _git_bytes(git, args) -> bytes:
+    try:
+        result = subprocess.run(["git", *args], cwd=git.repo_dir, capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise IntegrationError("GIT_ERROR", str(exc)) from exc
+    if result.returncode:
+        raise IntegrationError("GIT_ERROR", result.stderr.decode("utf-8", errors="replace").strip())
+    return result.stdout
+
+
+def _blob_digest(git, commit: str, path: str) -> Optional[str]:
+    entry = _git_bytes(git, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", path])
+    if not entry:
+        return None
+    metadata, _, name = entry.rstrip(b"\x00").partition(b"\t")
+    mode, kind, oid = metadata.split()
+    if name != path.encode("utf-8") or kind != b"blob" or mode not in (b"100644", b"100755"):
+        return None
+    raw = _git_bytes(git, ["cat-file", "blob", oid.decode("ascii")])
+    try:
+        return hashlib.sha256(canonical_content_bytes(Path(path), raw)).hexdigest()
+    except UnicodeDecodeError:
+        return None
+
+
+def _main_head(git) -> str:
+    if not (git.repo_dir / ".git").is_dir():
+        raise IntegrationError("PROJECT_REPO", "独立的本地项目 Git 沙箱不存在。")
+    if Path(_git(git, ["rev-parse", "--show-toplevel"])).resolve() != git.repo_dir:
+        raise IntegrationError("PROJECT_REPO", "当前 Git 根目录与项目沙箱不一致。")
+    if _git(git, ["symbolic-ref", "--short", "HEAD"]) != "main":
+        raise IntegrationError("PROJECT_BRANCH", "项目沙箱须检出本地 main。")
+    return _git(git, ["rev-parse", "HEAD"])
+
+
+def _clean_main(git) -> str:
+    head = _main_head(git)
+    dirty = _git(git, ["status", "--porcelain", "--untracked-files=all"])
+    if dirty:
+        raise IntegrationError("PROJECT_DIRTY", "主工程存在本地改动，请先处理再重试。", {"git_status": dirty})
+    return head
+
+
+def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
+    target = root / path
+    if not is_path_allowed(path, scope) or not target.resolve().is_relative_to(root.resolve()):
+        raise IntegrationError("WRITE_SCOPE", f"文件超出写域：{path}")
+    for node in (target, *target.parents):
+        if node == root:
+            break
+        if node.is_symlink() or node.is_junction():
+            raise IntegrationError("PATH_LINK", f"集成路径包含链接：{path}")
+    return target
+
+
+def _decode_file_bytes(entry: Dict[str, Any], blob_store: Optional[ArtifactBlobStore]) -> bytes:
+    if "text" in entry and entry["text"] is not None:
+        return entry["text"].encode("utf-8")
+    if "content_b64" in entry or "storage_ref" in entry:
+        return decode_artifact_entry(entry, blob_store=blob_store)
+    if "base64" in entry and entry["base64"] is not None:
+        return b64decode(entry["base64"])
+    raise IntegrationError("FILE_DIGEST", f"制品缺少内容或外部引用：{entry.get('path')}")
+
+
+def _verify_candidate_files(git, commit: str, expected: Dict[str, str]) -> None:
+    for path, sha in sorted(expected.items()):
+        actual = _blob_digest(git, commit, path)
+        if actual != sha:
+            raise IntegrationError(
+                "CANDIDATE_FILE_DIGEST",
+                f"候选提交缺少文件或摘要不符：{path}",
+                {"path": path, "expected": sha, "actual": actual},
+            )
+
+
+def check_delta_workspace(manager: WorkspaceManager, session: SessionState) -> None:
+    _clean_main(manager.git_for(session.project_id))
+
+
+def receive_e8_package(
+    manager: WorkspaceManager,
+    session: SessionState,
+    bundle: HandoffBundle,
+    *,
+    group_entry: Dict[str, Any],
+    delivery_payload: Dict[str, Any],
+    artifacts: Dict[str, Dict[str, Any]],
+    blob_store: Optional[ArtifactBlobStore] = None,
+    qa_config: Optional[Dict[str, Any]] = None,
+    is_mock_mode: bool = True,
+    require_real_e8: bool = False,
+) -> Dict[str, Any]:
+    """Import an E8 delivery into an isolated candidate worktree and run L1 + build/smoke + L2 QA.
+
+    Returns a structured receipt with `verdict` in {"TECH_ACCEPTED", "TECH_REJECTED", "SUSPENDED_REQ_DEFECT"}.
+    """
+    git = manager.git_for(session.project_id)
+    base = _clean_main(git)
+    group_id = group_entry["group_id"]
+    group_kind = group_entry.get("group_kind", "production")
+    gdd_ref = group_entry.get("gdd_ref", "")
+    candidate_id = str(delivery_payload.get("candidate_id") or f"cand-{group_id}")
+    package_sha = str(delivery_payload.get("package_sha256") or "")
+
+    vroot = manager.verification_root(session.project_id)
+    with TemporaryDirectory(prefix="e8-cand-", dir=vroot) as temp:
+        workdir = Path(temp) / "candidate"
+        if not git.create_worktree(workdir, base):
+            raise IntegrationError("WORKTREE_CREATE", "无法创建基于工程 HEAD 的隔离候选工作树。")
+        try:
+            imported_paths: List[str] = []
+            expected_files: Dict[str, str] = {}
+            managed_outputs: Dict[str, str] = {}
+            l1_reports: Dict[str, Any] = {}
+            l2_reports: Dict[str, Any] = {}
+            req_defect_findings: List[Dict[str, Any]] = []
+            l1_failures: List[str] = []
+            l2_failures: List[str] = []
+            policies = group_entry.get("item_policies") or {}
+
+            # 1. Import and hash-verify every delivered file within its authorized write scope
+            for tid, artifact in sorted(artifacts.items()):
+                task = session.tasks.get(tid)
+                policy = policies.get(tid)
+                if task is not None:
+                    scope = list((policy or {}).get("write_scope") or task.writable_paths)
+                else:
+                    # Derived landing item (SYS-LND-<source>) lives under game/src/systems/
+                    scope = ["game/src/systems/", "game/data/"]
+                manifest_files: List[ArtifactFile] = []
+                for entry in artifact.get("files") or []:
+                    path = str(entry["path"])
+                    expected_sha = str(entry["sha256"])
+                    raw = _decode_file_bytes(entry, blob_store)
+                    target = _checked_target(workdir, path, scope)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(raw)
+                    actual_sha = compute_file_sha256(target)
+                    if actual_sha != expected_sha:
+                        raise IntegrationError(
+                            "FILE_DIGEST",
+                            f"导入文件摘要不符：{path}",
+                            {"path": path, "expected": expected_sha, "actual": actual_sha},
+                        )
+                    imported_paths.append(path)
+                    expected_files[path] = actual_sha
+                    manifest_files.append(ArtifactFile(path=path, sha256=actual_sha))
+
+                # 2. Run authoritative L1 deterministic check for each source task
+                if task is not None:
+                    manifest = ArtifactManifest(
+                        task_id=task.task_id,
+                        attempt=int(artifact.get("version") or 1),
+                        files=manifest_files,
+                    )
+                    l1 = run_level1_checks(
+                        session,
+                        bundle,
+                        task,
+                        manifest,
+                        workdir,
+                        [f.path for f in manifest_files],
+                        is_mock_mode=is_mock_mode,
+                    )
+                    l1_reports[tid] = l1.model_dump(mode="json")
+                    if not l1.passed:
+                        l1_failures.extend(f"[{tid}] {msg}" for msg in l1.failed_checks)
+
+            if l1_failures:
+                raise IntegrationError("E8_L1_FAILED", "; ".join(l1_failures[:5]), {"failures": l1_failures, "l1": l1_reports})
+
+            # 3. For BOOTSTRAP (TECH-001): ensure contracts/ and inject authoritative scenario_replay.mjs (Option 4A)
+            if group_kind == "bootstrap":
+                manager.write_contracts_to_main(session, workspace=workdir)
+                harness_files = inject_authoritative_replay_harness(session, workdir)
+                for rel in (*CONTRACT_PATHS, *harness_files):
+                    fp = workdir / rel
+                    if fp.is_file():
+                        sha = compute_file_sha256(fp)
+                        expected_files[rel] = sha
+                        managed_outputs[rel] = sha
+            else:
+                # 4. Option 2B: deterministically write module_binding.json & regenerate shared game/src/generated/*.json
+                binding_rel = manager.write_deterministic_module_binding(session, gdd_ref, workspace=workdir)
+                bsha = compute_file_sha256(workdir / binding_rel)
+                expected_files[binding_rel] = bsha
+                managed_outputs[binding_rel] = bsha
+
+            manager.regenerate_shared_generated_files(session, workspace=workdir)
+            for rel in GENERATED_PATHS:
+                fp = workdir / rel
+                if not fp.is_file():
+                    raise IntegrationError("REQUIRED_OUTPUT", f"缺少编排生成的共享汇总文件：{rel}")
+                gsha = compute_file_sha256(fp)
+                expected_files[rel] = gsha
+                managed_outputs[rel] = gsha
+
+            # 5. For production groups, run INTEG L1 check over the deterministic module_binding.json
+            if group_kind != "bootstrap" and gdd_ref:
+                integ_task = session.tasks.get(f"INTEG-{gdd_ref}")
+                if integ_task is not None:
+                    binding_rel = f"game/src/modules/{gdd_ref.lower()}/module_binding.json"
+                    binding_manifest = ArtifactManifest(
+                        task_id=integ_task.task_id,
+                        attempt=1,
+                        files=[ArtifactFile(path=binding_rel, sha256=expected_files[binding_rel])],
+                    )
+                    integ_l1 = run_level1_checks(
+                        session,
+                        bundle,
+                        integ_task,
+                        binding_manifest,
+                        workdir,
+                        [binding_rel],
+                        is_mock_mode=is_mock_mode,
+                        run_integ_replay=True,
+                    )
+                    l1_reports[integ_task.task_id] = integ_l1.model_dump(mode="json")
+                    if not integ_l1.passed:
+                        raise IntegrationError(
+                            "INTEG_L1_FAILED",
+                            "; ".join(integ_l1.failed_checks[:5]),
+                            {"integ_l1": integ_l1.model_dump(mode="json")},
+                        )
+
+            # 6. Run build + smoke (honors require_real_e8 in BOTH local and remote modes!)
+            bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
+                session,
+                target_dir=workdir,
+                stage="E8_RECEIPT",
+                target_id=group_id,
+                attempt=1,
+                is_mock_mode=(is_mock_mode and not require_real_e8),
+                force_run=require_real_e8,
+                integration_base=base,
+                require_both=require_real_e8,
+            )
+            if require_real_e8 and (not bs_ok or bs_rec.result != "PASS" or bs_rec.run_mode != "REAL"):
+                raise IntegrationError(
+                    "E8_BUILD_SMOKE_FAILED",
+                    f"正式 E8 构建冒烟未通过 ({bs_rec.result}/{bs_rec.run_mode})",
+                    {"build_smoke": bs_rec.model_dump(mode="json"), "log_path": bs_log},
+                )
+            if not bs_ok:
+                raise IntegrationError(
+                    "E8_BUILD_SMOKE_FAILED",
+                    f"E8 构建冒烟失败: {bs_rec.evidence.get('error', '')}",
+                    {"build_smoke": bs_rec.model_dump(mode="json"), "log_path": bs_log},
+                )
+
+            # 7. Independent L2 QA review (with O-6 REQUIREMENT_DEFECT -> G3 routing!)
+            for tid in sorted(group_entry.get("task_ids") or []):
+                task = session.tasks.get(tid)
+                if task is None or tid not in artifacts:
+                    continue
+                t_files = [str(f["path"]) for f in (artifacts[tid].get("files") or [])]
+                t_l1_data = l1_reports.get(tid)
+                if t_l1_data:
+                    from se_contracts.schemas import Level1Report
+
+                    t_ctx = pack_task_context(session, bundle, task)
+                    l2_rep = run_level2_qa(
+                        task,
+                        t_ctx,
+                        Level1Report.model_validate(t_l1_data),
+                        bundle,
+                        workdir,
+                        changed_files=t_files,
+                        is_mock_mode=is_mock_mode,
+                        qa_config=qa_config or {},
+                    )
+                    l2_reports[tid] = l2_rep.model_dump(mode="json")
+                    if l2_rep.decision != "PASS":
+                        for finding in l2_rep.findings:
+                            if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
+                                req_defect_findings.append(
+                                    {"task_id": tid, "finding": finding.model_dump(mode="json")}
+                                )
+                            else:
+                                l2_failures.append(f"[{tid}] {finding.note or finding.ac_id}")
+
+            if req_defect_findings:
+                # O-6 Iron Rule: do NOT reject back to L3 rework loop; suspend and escalate to G3!
+                return {
+                    "verdict": "SUSPENDED_REQ_DEFECT",
+                    "group_id": group_id,
+                    "candidate_id": candidate_id,
+                    "package_sha256": package_sha,
+                    "integration_base": base,
+                    "requirement_defects": req_defect_findings,
+                    "l1_reports": l1_reports,
+                    "l2_reports": l2_reports,
+                    "build_smoke": bs_rec.model_dump(mode="json"),
+                    "check_version": TREE_CHECK_VERSION,
+                }
+
+            if l2_failures:
+                raise IntegrationError(
+                    "E8_L2_QA_FAILED",
+                    "; ".join(l2_failures[:5]),
+                    {"l2_failures": l2_failures, "l2_reports": l2_reports},
+                )
+
+            # 8. Commit isolated candidate tree & pin git ref (main remains untouched!)
+            if _clean_main(git) != base:
+                raise IntegrationError("BASE_CHANGED", "技术接收期间工程 HEAD 已变化，请重新接收。")
+            git._run_git(["config", "core.autocrlf", "false"])
+            stage_paths = ["game", *CONTRACT_PATHS] if group_kind == "bootstrap" else ["game"]
+            _git(git, ["add", "-A", "--", *stage_paths], cwd=workdir)
+            _git(
+                git,
+                ["commit", "--allow-empty", "-m", f"[{session.spec_version}] E8 candidate {group_id} {package_sha[:12]}"],
+                cwd=workdir,
+            )
+            commit = _git(git, ["rev-parse", "HEAD"], cwd=workdir)
+            tree = _git(git, ["rev-parse", "HEAD^{tree}"], cwd=workdir)
+            _verify_candidate_files(git, commit, expected_files)
+            candidate_ref = f"refs/exec-candidates/{candidate_id}-{base}"
+            _git(git, ["update-ref", candidate_ref, commit])
+
+            bs_dump = bs_rec.model_dump(mode="json")
+            bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
+            checks = [
+                {"check_id": "PACKAGE.DIGEST.v1", "result": "PASS", "detail": f"核验导入 {len(imported_paths)} 个文件"},
+                {"check_id": "PACKAGE.GIT_TREE.v2", "result": "PASS", "detail": f"锁定候选树 {len(expected_files)} 文件"},
+                bs_dump,
+            ]
+            return {
+                "verdict": "TECH_ACCEPTED",
+                "group_id": group_id,
+                "candidate_id": candidate_id,
+                "package_sha256": package_sha,
+                "integration_base": base,
+                "candidate_commit": commit,
+                "candidate_tree": tree,
+                "tree_files": expected_files,
+                "managed_outputs": managed_outputs,
+                "verification": checks,
+                "l1_reports": l1_reports,
+                "l2_reports": l2_reports,
+                "build_smoke": bs_rec.model_dump(mode="json"),
+                "build_smoke_log_path": bs_log,
+                "check_version": TREE_CHECK_VERSION,
+            }
+        finally:
+            git.remove_worktree(workdir)
+
+
+def publish_e8_package(manager: WorkspaceManager, session: SessionState, receipt: Dict[str, Any]) -> str:
+    """Fast-forward local main branch to the verified E8 candidate commit after human approval."""
+    git = manager.git_for(session.project_id)
+    head = _main_head(git)
+    commit = receipt["candidate_commit"]
+    base = receipt["integration_base"]
+    if _git(git, ["rev-parse", f"{commit}^"]) != base or _git(git, ["rev-parse", f"{commit}^{{tree}}"]) != receipt["candidate_tree"]:
+        raise IntegrationError("CANDIDATE_CHANGED", "冻结候选提交与技术回执不符。")
+    _verify_candidate_files(git, commit, receipt.get("tree_files") or {})
+    already_merged, _ = git._run_git(["merge-base", "--is-ancestor", commit, head])
+    if already_merged:
+        return commit
+    head = _clean_main(git)
+    if head != base:
+        raise IntegrationError("BASE_CHANGED", "工程 HEAD 已变化，请重新技术接收后再批准。", {"expected": base, "actual": head})
+    _git(git, ["merge", "--ff-only", "--no-overwrite-ignore", commit])
+    if _git(git, ["rev-parse", "HEAD"]) != commit:
+        raise IntegrationError("MERGE_VERIFY", "工程 HEAD 与候选提交不一致。")
+    return commit

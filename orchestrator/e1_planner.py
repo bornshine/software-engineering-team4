@@ -1,0 +1,236 @@
+"""Pure L2 E1 group planner (zero imports from execution_plane).
+
+Projects the orchestrator DAG onto E1 authorization groups:
+- BOOTSTRAP group for TECH-001 (Option 1A)
+- Production groups for all SYS / NAR / ART / AUD tasks (supports pure non-SYS groups,
+  multi-group per GDD module, and C-1 reuse_group serialization).
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+import yaml
+
+from se_contracts.dag import validate_dag_acyclic
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.schemas import HandoffBundle, OrchestratorError, SessionState, TaskKind, TaskStatus
+from se_contracts.write_scope import is_path_allowed
+
+KIND_TO_DISCIPLINE = {
+    TaskKind.TECH: "tech",
+    TaskKind.SYS: "system",
+    TaskKind.NAR: "narrative",
+    TaskKind.ART: "art",
+    TaskKind.AUD: "audio",
+}
+
+
+def load_e1_templates(paths: List[str], base_dir: Path) -> Dict[tuple[str, str], Dict[str, Any]]:
+    """Load optional deployment YAML templates for custom E1 group projections."""
+    out: Dict[tuple[str, str], Dict[str, Any]] = {}
+    for raw in paths or []:
+        path = Path(raw)
+        if not path.is_absolute():
+            path = (base_dir / path).resolve()
+        try:
+            data = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+        except Exception as exc:
+            raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 模板读取失败 ({path.name}): {exc}") from exc
+        if not isinstance(data, dict) or data.get("schema_version") not in {"execution-template/v1", "execution-template/v2"}:
+            raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 模板 schema_version 无效: {path.name}")
+        pid = str(data.get("project_id") or "")
+        specs = data.get("spec_versions") or []
+        if not pid or not isinstance(specs, list) or not specs:
+            raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 模板缺少 project_id 或 spec_versions: {path.name}")
+        for spec in specs:
+            key = (pid, str(spec))
+            if key in out:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"{pid} {spec} 存在多份 E1 模板。")
+            out[key] = data
+    return out
+
+
+def build_e1_plan(
+    session: SessionState,
+    bundle: HandoffBundle,
+    *,
+    template: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build deterministic E1 group plan covering TECH-001 (BOOTSTRAP) + all production tasks."""
+    tasks = {tid: t.model_copy(deep=True) for tid, t in session.tasks.items()}
+    groups: Dict[str, Dict[str, Any]] = {}
+
+    if template is not None:
+        is_v2 = template.get("schema_version") == "execution-template/v2"
+        for g in template.get("groups", []):
+            gid = str(g["group_id"])
+            items = list(g.get("items") or [])
+            tids = [str(it["task_id"]) for it in items]
+            sources = [tasks.get(tid) for tid in tids]
+            if any(t is None or t.kind not in KIND_TO_DISCIPLINE for t in sources):
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 组 {gid} 包含未知或非生产任务。")
+            kinds = {t.kind for t in sources}
+            is_boot = g.get("group_kind") == "bootstrap" or kinds == {TaskKind.TECH}
+            if is_boot:
+                gdd_ref = "BOOTSTRAP"
+                disciplines = ["tech"]
+                milestones = [bundle.system_requirements.milestone_scope]
+            else:
+                modules = {t.gdd_ref for t in sources}
+                if len(modules) != 1 or None in modules:
+                    raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 组 {gid} 必须属于同一 GDD 模块。")
+                if not is_v2 and TaskKind.SYS not in kinds:
+                    raise OrchestratorError("ERR_EXEC_CONFIG", f"v1 模板组 {gid} 必须包含 SYS 任务。")
+                gdd_ref = next(iter(modules))
+                disciplines = [KIND_TO_DISCIPLINE[k] for k in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD) if k in kinds]
+                milestones = sorted({
+                    getattr(bundle, f"{d}_requirements").milestone_scope
+                    for d in disciplines
+                    if hasattr(bundle, f"{d}_requirements")
+                })
+            policies: Dict[str, Dict[str, Any]] = {}
+            for it, src in zip(items, sources):
+                ws = it.get("write_scope")
+                if ws is not None and not all(is_path_allowed(p, src.writable_paths) for p in ws):
+                    raise OrchestratorError("ERR_EXEC_CONFIG", f"{src.task_id} 模板写域超出编排上限。")
+                policies[src.task_id] = {
+                    "task_id": src.task_id,
+                    "rigidity": it.get("rigidity", "AUTO"),
+                    "landing": it.get("landing", "none"),
+                    "write_scope": ws or list(src.writable_paths),
+                    "depends_on": list(it.get("depends_on") or []),
+                }
+            groups[gid] = {
+                "group_id": gid,
+                "group_kind": "bootstrap" if is_boot else "production",
+                "gdd_ref": gdd_ref,
+                "checkpoint": str(g.get("checkpoint") or f"{gid}-M1"),
+                "task_ids": sorted(tids),
+                "depends_on": sorted(set(g.get("depends_on") or [])),
+                "disciplines_present": disciplines,
+                "business_milestones": list(g.get("business_milestones") or milestones),
+                "item_policies": policies,
+                "reuse_groups": sorted({t.reuse_group for t in sources if t.reuse_group}),
+            }
+        # Ensure TECH-001 always has a BOOTSTRAP group when TECH-001 is present and not already assigned
+        if "TECH-001" in tasks and not any("TECH-001" in grp["task_ids"] for grp in groups.values()):
+            boot_gid = "TG-BOOTSTRAP-TECH"
+            groups[boot_gid] = _make_bootstrap_group(tasks["TECH-001"], bundle)
+            for gid, grp in groups.items():
+                if gid != boot_gid and boot_gid not in grp["depends_on"]:
+                    grp["depends_on"] = sorted(set(grp["depends_on"]) | {boot_gid})
+        # Also auto-cover any remaining production tasks not explicitly listed in a partial template
+        covered = {tid for grp in groups.values() for tid in grp["task_ids"]}
+        rem_by_mod: Dict[str, List[Any]] = defaultdict(list)
+        for t in sorted(tasks.values(), key=lambda x: x.task_id):
+            if t.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD) and t.task_id not in covered and t.gdd_ref:
+                rem_by_mod[t.gdd_ref].append(t)
+        boot_deps = [gid for gid, grp in groups.items() if grp["group_kind"] == "bootstrap"]
+        for mod, mod_tasks in sorted(rem_by_mod.items()):
+            gid = f"TG-{mod}-EXTRA"
+            groups[gid] = _make_production_group(gid, mod, mod_tasks, bundle, boot_deps)
+    else:
+        boot_deps = []
+        if "TECH-001" in tasks:
+            boot_gid = "TG-BOOTSTRAP-TECH"
+            groups[boot_gid] = _make_bootstrap_group(tasks["TECH-001"], bundle)
+            boot_deps = [boot_gid]
+        by_mod: Dict[str, List[Any]] = defaultdict(list)
+        for t in sorted(tasks.values(), key=lambda x: x.task_id):
+            if t.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD) and t.gdd_ref:
+                by_mod[t.gdd_ref].append(t)
+        for mod, mod_tasks in sorted(by_mod.items()):
+            gid = f"TG-{mod}"
+            groups[gid] = _make_production_group(gid, mod, mod_tasks, bundle, boot_deps)
+
+    validate_dag_acyclic(list(tasks.values()))
+    task_edges = {tid: sorted(t.depends_on) for tid, t in sorted(tasks.items())}
+    graph_sha = stable_json_sha256({"groups": groups, "task_edges": task_edges})
+    return {
+        "schema_version": "e1-plan/v2",
+        "revision_seq": 1,
+        "graph_sha256": graph_sha,
+        "groups": groups,
+        "task_edges": task_edges,
+    }
+
+
+def _make_bootstrap_group(tech_task, bundle: HandoffBundle) -> Dict[str, Any]:
+    return {
+        "group_id": "TG-BOOTSTRAP-TECH",
+        "group_kind": "bootstrap",
+        "gdd_ref": "BOOTSTRAP",
+        "checkpoint": "TG-BOOTSTRAP-TECH-M0",
+        "task_ids": [tech_task.task_id],
+        "depends_on": [],
+        "disciplines_present": ["tech"],
+        "business_milestones": [bundle.system_requirements.milestone_scope],
+        "item_policies": {
+            tech_task.task_id: {
+                "task_id": tech_task.task_id,
+                "rigidity": "AUTO",
+                "landing": "none",
+                "write_scope": list(tech_task.writable_paths),
+                "depends_on": [],
+            }
+        },
+        "reuse_groups": [],
+    }
+
+
+def _make_production_group(
+    gid: str,
+    gdd_ref: str,
+    mod_tasks: List[Any],
+    bundle: HandoffBundle,
+    depends_on: List[str],
+) -> Dict[str, Any]:
+    kinds = {t.kind for t in mod_tasks}
+    has_sys = TaskKind.SYS in kinds
+    disciplines = [KIND_TO_DISCIPLINE[k] for k in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD) if k in kinds]
+    milestones = sorted({
+        getattr(bundle, f"{d}_requirements").milestone_scope
+        for d in disciplines
+        if hasattr(bundle, f"{d}_requirements")
+    })
+    policies: Dict[str, Dict[str, Any]] = {}
+    last_in_reuse: Dict[str, str] = {}
+    for t in mod_tasks:
+        intra_deps: List[str] = []
+        if t.reuse_group:
+            if t.reuse_group in last_in_reuse:
+                intra_deps.append(last_in_reuse[t.reuse_group])
+            last_in_reuse[t.reuse_group] = t.task_id
+        policies[t.task_id] = {
+            "task_id": t.task_id,
+            "rigidity": "AUTO",
+            "landing": "required" if (has_sys and t.kind == TaskKind.NAR) else "none",
+            "write_scope": list(t.writable_paths),
+            "depends_on": intra_deps,
+        }
+    return {
+        "group_id": gid,
+        "group_kind": "production",
+        "gdd_ref": gdd_ref,
+        "checkpoint": f"{gid}-M1",
+        "task_ids": [t.task_id for t in mod_tasks],
+        "depends_on": sorted(set(depends_on)),
+        "disciplines_present": disciplines,
+        "business_milestones": milestones,
+        "item_policies": policies,
+        "reuse_groups": sorted(last_in_reuse.keys()),
+    }
+
+
+def group_is_ready(session: SessionState, entry: Dict[str, Any], active_groups: set[str]) -> bool:
+    if any(dep not in active_groups for dep in entry.get("depends_on", [])):
+        return False
+    for tid in entry.get("task_ids", []):
+        task = session.tasks.get(tid)
+        if task is None:
+            return False
+        if task.state not in (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.FAILED):
+            return False
+    return True

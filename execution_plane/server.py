@@ -1,0 +1,465 @@
+"""Standalone L3 Execution Plane runtime and HTTP/SSE server (zero orchestrator imports)."""
+
+from __future__ import annotations
+
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+import yaml
+
+from se_contracts.budget import BudgetGuard
+from se_contracts.check_registry import build_project_check_config
+from se_contracts.contracts_builder import (
+    build_asset_schemas_contract,
+    build_state_events_contract,
+    get_task_writable_paths,
+    propose_tech_profile,
+)
+from se_contracts.handoff import load_handoff_bundle
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.schemas import (
+    AssetSchemasContract,
+    BudgetState,
+    HandoffBundle,
+    OrchestratorError,
+    ProjectState,
+    SessionState,
+    StateEventsContract,
+    TaskKind,
+    TaskRecord,
+    TaskStatus,
+    TechProfile,
+)
+from se_contracts.write_scope import get_scenario_dir
+
+from .config import load_templates
+from .remote import ExecutionSpool
+from .service import ExecutionService
+
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+STATIC_MAP = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/styles.css": "styles.css",
+    "/app.js": "app.js",
+    "/execution.js": "execution.js",
+    "/execution-checks.js": "execution-checks.js",
+    "/screen.html": "screen.html",
+    "/screen.js": "screen.js",
+}
+
+
+def is_local_operator(handler: BaseHTTPRequestHandler) -> bool:
+    client = handler.client_address[0] if handler.client_address else ""
+    if client not in LOCAL_HOSTS:
+        return False
+    origin = handler.headers.get("Origin")
+    if origin:
+        parsed = urlsplit(origin)
+        if parsed.scheme != "http" or parsed.hostname not in LOCAL_HOSTS:
+            return False
+    return True
+
+
+def _build_local_session_from_bundle(bundle: HandoffBundle, handoff_dir: Path, config: Dict[str, Any]) -> SessionState:
+    """Build a standalone L3 mirror SessionState directly from an immutable L1 handoff bundle."""
+    tasks: Dict[str, TaskRecord] = {}
+    tasks["TECH-001"] = TaskRecord(
+        task_id="TECH-001",
+        title="技术定型与共享契约骨架",
+        kind=TaskKind.TECH,
+        dev_stage="DEV_STAGE_1",
+        role="ROLE_TECH_LEAD",
+        priority="P0",
+        depends_on=[],
+        writable_paths=get_task_writable_paths(TaskKind.TECH),
+    )
+    mod_children: Dict[str, List[str]] = {m.gdd_id: [] for m in bundle.gdd_index.modules}
+
+    def _add(req_id: str, title: str, kind: TaskKind, role: str, gdd_ref: str, priority: str, reuse: Optional[str] = None) -> None:
+        scopes = get_task_writable_paths(kind, req_id=req_id)
+        tasks[req_id] = TaskRecord(
+            task_id=req_id,
+            title=title,
+            kind=kind,
+            dev_stage="DEV_STAGE_2",
+            role=role,
+            req_id=req_id,
+            gdd_ref=gdd_ref,
+            priority=priority,
+            reuse_group=reuse,
+            depends_on=["TECH-001"],
+            writable_paths=scopes,
+            scenario_paths=[f"{get_scenario_dir(req_id)}index.yaml"] if kind == TaskKind.SYS else [],
+        )
+        if gdd_ref in mod_children:
+            mod_children[gdd_ref].append(req_id)
+
+    for s in bundle.system_requirements.stage_deliverables:
+        _add(s.req_id, s.title, TaskKind.SYS, "ROLE_SYS_DEV", s.linked_gdd_ref, s.priority)
+    for n in bundle.narrative_requirements.stage_deliverables:
+        _add(n.req_id, n.title, TaskKind.NAR, "ROLE_NARRATIVE", n.linked_gdd_ref, n.priority)
+    for a in bundle.art_requirements.stage_deliverables:
+        _add(a.req_id, a.title, TaskKind.ART, "ROLE_ART_2D", a.linked_gdd_ref, a.priority, a.reuse_group)
+    for au in bundle.audio_requirements.stage_deliverables:
+        _add(au.req_id, au.title, TaskKind.AUD, "ROLE_AUDIO", au.linked_gdd_ref, au.priority)
+
+    integ_ids: List[str] = []
+    for mod in bundle.gdd_index.modules:
+        iid = f"INTEG-{mod.gdd_id}"
+        tasks[iid] = TaskRecord(
+            task_id=iid,
+            title=f"{mod.title} · 模块联调",
+            kind=TaskKind.INTEG,
+            dev_stage="DEV_STAGE_3",
+            role="ROLE_TECH_LEAD",
+            gdd_ref=mod.gdd_id,
+            priority=mod.priority,
+            depends_on=mod_children.get(mod.gdd_id) or ["TECH-001"],
+            writable_paths=[f"game/src/modules/{mod.gdd_id.lower()}/", f"game/tests/integration/{mod.gdd_id.lower()}/"],
+        )
+        integ_ids.append(iid)
+    tasks["QA-FINAL"] = TaskRecord(
+        task_id="QA-FINAL",
+        title="全链路封版终验",
+        kind=TaskKind.QA_FINAL,
+        dev_stage="DEV_STAGE_4",
+        role="ROLE_QA_INTEG",
+        priority="P0",
+        depends_on=integ_ids or ["TECH-001"],
+        writable_paths=[],
+    )
+
+    tech_profile = propose_tech_profile(bundle)
+    se_contract, _ = build_state_events_contract(bundle)
+    asset_contract = build_asset_schemas_contract()
+    budget_cfg = config.get("budget", {})
+    return SessionState(
+        project_id=bundle.manifest.project_id,
+        spec_version=bundle.manifest.spec_version,
+        parent_version=bundle.manifest.parent_version,
+        scope_tier=bundle.manifest.scope_tier,
+        lead_pillars=list(bundle.manifest.lead_pillars),
+        handoff_dir=str(handoff_dir.resolve()),
+        canonical_sha256=bundle.manifest.canonical_sha256,
+        project_state=ProjectState.RUNNING,
+        tech_profile=tech_profile,
+        state_events=se_contract,
+        asset_schemas=asset_contract,
+        contract_sha256={
+            "tech_profile.yaml": stable_json_sha256(tech_profile.model_dump(mode="json", exclude={"confirmed_at", "confirmed_by"})),
+            "state_events.json": stable_json_sha256(se_contract.model_dump(mode="json")),
+            "asset_schemas.json": stable_json_sha256(asset_contract.model_dump(mode="json")),
+        },
+        tasks=tasks,
+        budget=BudgetState(
+            cost_cap=float(budget_cfg.get("project_cost_cap", 50.0)),
+            calls_cap=int(budget_cfg.get("project_call_cap", 2000)),
+            per_attempt_call_cap=int(budget_cfg.get("per_attempt_call_cap", 40)),
+        ),
+    )
+
+
+class StandaloneExecutionRuntime:
+    """Self-contained L3 runtime process managing its own SQLite, AI Roster, and protocol spool."""
+
+    def __init__(self, config: Dict[str, Any], *, base_dir: Path, force_mock: bool = False) -> None:
+        self.base_dir = base_dir.resolve()
+        self.config = dict(config or {})
+        raw_state = Path(self.config.get("state_root", ".execution_plane/"))
+        self.state_root = raw_state if raw_state.is_absolute() else (self.base_dir / raw_state).resolve()
+        self.state_root.mkdir(parents=True, exist_ok=True)
+        self.guard = BudgetGuard(self.config.get("safety", {}).get("redact_patterns"))
+
+        template_paths = list(self.config.get("execution_templates") or [])
+        if self.config.get("execution_demo"):
+            default_tpl = str(self.base_dir / "examples" / "execution" / "xiyou.yaml")
+            if default_tpl not in template_paths and Path(default_tpl).is_file():
+                template_paths.append(default_tpl)
+        templates = load_templates(template_paths, self.base_dir) if template_paths else {}
+        remote_cfg = self.config.get("execution_remote")
+        remote = ExecutionSpool(remote_cfg, self.base_dir) if remote_cfg else None
+
+        self.service = ExecutionService(
+            self.state_root,
+            workspace_mgr=None,
+            templates=templates,
+            freeze_hours=int(self.config.get("execution_freeze_hours", 72)),
+            capacity=self.config.get("execution_capacity"),
+            remote=remote,
+            force_mock=bool(force_mock or self.config.get("test_mode", {}).get("all_workers_mock", False)),
+            e8_adapter=None,
+            guard=self.guard,
+        )
+        self._lock = threading.RLock()
+        self._sessions: Dict[str, SessionState] = {}
+        self._bundles: Dict[str, HandoffBundle] = {}
+
+    def load_handoff(self, handoff_dir: Path) -> SessionState:
+        bundle = load_handoff_bundle(handoff_dir.resolve())
+        with self._lock:
+            session = _build_local_session_from_bundle(bundle, handoff_dir, self.config)
+            self._bundles[session.project_id] = bundle
+            self._sessions[session.project_id] = session
+            return session
+
+    def list_projects(self) -> List[str]:
+        with self._lock:
+            return sorted(self._sessions.keys())
+
+    def _require_project(self, project_id: str) -> Tuple[SessionState, HandoffBundle]:
+        session = self._sessions.get(project_id)
+        bundle = self._bundles.get(project_id)
+        if session is None or bundle is None:
+            raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"执行层未加载项目: {project_id}")
+        return session, bundle
+
+    def get_snapshot(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            session, bundle = self._require_project(project_id)
+            return self.service.snapshot(session, bundle)
+
+    def get_screen(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            session, bundle = self._require_project(project_id)
+            return self.service.screen_snapshot(session, bundle)
+
+    def get_check_index(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            session, bundle = self._require_project(project_id)
+            cfg = build_project_check_config(session, bundle, self.config, self.base_dir)
+            return {"production": False, "config": cfg}
+
+    def ai_settings(self, project_id: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        with self._lock:
+            session, _ = self._require_project(project_id)
+            return self.service.ai_settings(session, body)
+
+    def test_ai_connection(self, project_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._require_project(project_id)
+        return self.service.ai_runner.test_connection(body, force_mock=self.service.force_mock)
+
+    def apply_command(self, project_id: str, action: str, body: Dict[str, Any], *, allow_live: bool = True) -> Dict[str, Any]:
+        with self._lock:
+            session, bundle = self._require_project(project_id)
+
+        def _on_usage(calls: int, cost: float) -> None:
+            with self._lock:
+                self.guard.record_usage(session.budget, calls=calls, cost=cost)
+
+        return self.service.execute_command(session, bundle, action, body, allow_live=allow_live, on_usage=_on_usage)
+
+    def list_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:
+        with self._lock:
+            session, _ = self._require_project(project_id)
+            return self.service.read_events(session, since_seq)
+
+    def emit_status_report(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            session, bundle = self._require_project(project_id)
+            return self.service.emit_status_report(session, bundle)
+
+
+class ExecutionHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        runtime: StandaloneExecutionRuntime,
+        frontend_dir: Path,
+    ) -> None:
+        self.runtime = runtime
+        self.frontend_dir = frontend_dir.resolve()
+        super().__init__(server_address, ExecutionRequestHandler)
+
+
+class ExecutionRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        return
+
+    def _send_json(self, code: int, data: Any) -> None:
+        body = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
+        self._send_json(code, {"error_code": err_code, "message": message, "details": details or {}})
+
+    def _read_json_body(self) -> Dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length).decode("utf-8")
+        if not raw.strip():
+            return {}
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else {}
+        except Exception as exc:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", f"JSON 解析失败: {exc}") from exc
+
+    def _strip_prefix(self, path: str) -> Tuple[str, bool]:
+        if path == "/execution":
+            return "/", False
+        if path.startswith("/execution/"):
+            return path[len("/execution") :], False
+        if path == "/screen" or path.startswith("/screen/"):
+            return path, True
+        return path, False
+
+    def _serve_static(self, rel: str, is_screen: bool) -> bool:
+        if is_screen and rel in ("/screen", "/screen/"):
+            fname = "screen.html"
+        elif is_screen and rel.startswith("/screen/"):
+            fname = STATIC_MAP.get("/" + rel[len("/screen/") :])
+        else:
+            fname = STATIC_MAP.get(rel)
+        if not fname:
+            return False
+        fpath = self.server.frontend_dir / fname  # type: ignore[attr-defined]
+        if not fpath.is_file():
+            self._send_error_json(404, "ERR_NOT_FOUND", f"静态资源不存在: {fname}")
+            return True
+        data = fpath.read_bytes()
+        ctype, _ = mimetypes.guess_type(fpath.name)
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", f"{ctype or 'text/plain'}; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+        return True
+
+    def do_GET(self) -> None:
+        parsed = urlparse(self.path)
+        raw_path = unquote(parsed.path)
+        qs = parse_qs(parsed.query)
+        rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
+
+        try:
+            if raw_path == "/api/health":
+                self._send_json(200, {"ok": True, "layer": "execution_plane", "projects": rt.list_projects()})
+                return
+            if raw_path in ("/", "/execution", "/screen"):
+                self.send_response(302)
+                self.send_header("Location", "/screen/" if raw_path == "/screen" else "/execution/")
+                self.end_headers()
+                return
+
+            path, is_screen = self._strip_prefix(raw_path)
+
+            if path == "/screen/api/projects" or path == "/api/screen/projects":
+                self._send_json(200, {"projects": rt.list_projects()})
+                return
+            m = re.fullmatch(r"(?:/screen)?/api/screen/projects/([^/]+)", path) or re.fullmatch(
+                r"/screen/api/projects/([^/]+)", path
+            )
+            if m:
+                self._send_json(200, rt.get_screen(m.group(1)))
+                return
+
+            if path == "/api/projects":
+                self._send_json(200, {"projects": [{"project_id": pid} for pid in rt.list_projects()]})
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution", path)
+            if m:
+                self._send_json(200, rt.get_snapshot(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings", path)
+            if m:
+                self._send_json(200, rt.ai_settings(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/checks", path)
+            if m:
+                self._send_json(200, rt.get_check_index(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/events", path)
+            if m:
+                since = int((qs.get("since_seq") or ["0"])[0])
+                self._send_json(200, {"events": rt.list_events(m.group(1), since_seq=since)})
+                return
+
+            if self._serve_static(path, is_screen):
+                return
+
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")
+        except OrchestratorError as exc:
+            status = 404 if exc.code == "ERR_PROJECT_NOT_FOUND" else 409 if exc.code == "ERR_EXEC_CONFLICT" else 400
+            self._send_error_json(status, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        raw_path = unquote(parsed.path)
+        rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
+
+        if raw_path == "/screen" or raw_path.startswith("/screen/"):
+            # Drain request body before replying 405 to prevent TCP RST (WinError 10053) on Windows
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                if length > 0:
+                    self.rfile.read(min(length, 1024 * 1024))
+            except Exception:
+                pass
+            self._send_error_json(405, "ERR_READ_ONLY", "执行大屏为只读入口。")
+            return
+
+        path, _ = self._strip_prefix(raw_path)
+        try:
+            body = self._read_json_body()
+            if path == "/api/projects/load":
+                hdir = body.get("handoff_dir")
+                if not hdir:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
+                sess = rt.load_handoff(Path(str(hdir)))
+                self._send_json(200, {"project_id": sess.project_id, "spec_version": sess.spec_version})
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings(/test)?", path)
+            if m:
+                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求修改执行层 AI 配置。")
+                    return
+                res = rt.test_ai_connection(m.group(1), body) if m.group(2) else rt.ai_settings(m.group(1), body)
+                self._send_json(200, res)
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/status-report", path)
+            if m:
+                self._send_json(200, rt.emit_status_report(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z]+)", path)
+            if m:
+                allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
+                res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
+                self._send_json(200, res)
+                return
+
+            self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")
+        except OrchestratorError as exc:
+            status = 404 if exc.code == "ERR_PROJECT_NOT_FOUND" else 409 if exc.code == "ERR_EXEC_CONFLICT" else 400
+            self._send_error_json(status, exc.code, exc.message, exc.details)
+        except Exception as exc:
+            self._send_error_json(500, "ERR_INTERNAL", str(exc))

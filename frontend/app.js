@@ -900,8 +900,10 @@ function bindStaticEvents() {
 
   document.getElementById("btn-auto-run").addEventListener("click", async () => {
     try {
-      await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/auto_start`);
-      showToast("已开启后台自动波次调度");
+      const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/step`);
+      const groups = (res.dispatched && res.dispatched.dispatched_groups) || [];
+      showToast(groups.length ? `单步编排已派发：${groups.join(", ")}` : "已同步执行层回执与状态");
+      await refreshSession();
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -909,8 +911,9 @@ function bindStaticEvents() {
 
   document.getElementById("btn-run-wave").addEventListener("click", async () => {
     try {
-      const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/wave`);
-      showToast(res.dispatched.length ? `推进波次：${res.dispatched.join(", ")}` : "当前波次无可派发任务");
+      const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/dispatch`, {});
+      const groups = res.dispatched_groups || [];
+      showToast(groups.length ? `已下发 E1 执行组：${groups.join(", ")}` : "当前无可派发执行组");
       await refreshSession();
     } catch (err) {
       showToast(err.message, "error");

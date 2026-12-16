@@ -1,0 +1,38 @@
+schema_version: execution-template/v2
+project_id: xiyou-nverguo
+spec_versions: [v1.0.0, v1.1.0]
+example: true
+groups:
+  - group_id: TG-BOOTSTRAP-TECH
+    group_kind: bootstrap
+    checkpoint: TG-BOOTSTRAP-TECH-M0
+    items:
+      - {task_id: TECH-001, rigidity: AUTO}
+  - group_id: TG-GDD-M01-CORE
+    group_kind: production
+    checkpoint: TG-GDD-M01-CORE-M1
+    depends_on: [TG-BOOTSTRAP-TECH]
+    items:
+      - {task_id: SYS-001, rigidity: AUTO}
+      - {task_id: NAR-001, rigidity: RIGID, landing: required}
+  - group_id: TG-GDD-M01-MEDIA
+    group_kind: production
+    checkpoint: TG-GDD-M01-MEDIA-M1
+    depends_on: [TG-BOOTSTRAP-TECH]
+    items:
+      - {task_id: ART-001, rigidity: AUTO}
+      - {task_id: AUD-001, rigidity: AUTO}
+  - group_id: TG-GDD-M02-CORE
+    group_kind: production
+    checkpoint: TG-GDD-M02-CORE-M1
+    depends_on: [TG-GDD-M01-CORE]
+    items:
+      - {task_id: SYS-002, rigidity: AUTO}
+      - {task_id: NAR-002, rigidity: RIGID, landing: required}
+  - group_id: TG-GDD-M02-MEDIA
+    group_kind: production
+    checkpoint: TG-GDD-M02-MEDIA-M1
+    depends_on: [TG-GDD-M01-MEDIA]
+    items:
+      - {task_id: ART-002, rigidity: AUTO}
+      - {task_id: AUD-002, rigidity: AUTO}

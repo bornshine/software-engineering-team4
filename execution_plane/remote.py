@@ -1,4 +1,4 @@
-"""Local shared-directory transport for the opt-in E1/E8 pilot."""
+"""HMAC-authenticated shared-directory transport supporting protocol v1 and v2 (with ArtifactBlobStore)."""
 
 from __future__ import annotations
 
@@ -6,31 +6,36 @@ import hashlib
 import hmac
 import json
 import os
-import re
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 
-from .handoff_loader import stable_json_sha256
-from .schemas import OrchestratorError
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.protocol import (
+    ENVELOPE_KEYS,
+    FILENAME_RE,
+    INTERFACE_VERSION_V2,
+    INTERFACE_VERSION_V3,
+    MAX_MESSAGE_BYTES,
+    PROTOCOL_V1,
+    PROTOCOL_V2,
+    ROUTES_V2,
+    SUPPORTED_PROTOCOLS,
+    ArtifactBlobStore,
+    payload_bytes,
+)
+from se_contracts.schemas import OrchestratorError
 
-PROTOCOL = "exec-e1-e8-spool/v1"
-ROUTES = {
-    "orchestrator": {"group_dispatched", "task_package_tech_result", "project_review_result"},
-    "execution": {"task_package_delivered"},
-}
-ENVELOPE_KEYS = {"event_id", "event_type", "interface_version", "source", "project_id",
-                 "spec_version", "emitted_at", "emitted_by", "payload"}
-FILENAME = re.compile(r"[0-9]{20}-[0-9a-f-]{36}\.json")
-MAX_BYTES = 16 * 1024 * 1024
+PROTOCOL = PROTOCOL_V1
+ROUTES = ROUTES_V2
+FILENAME = FILENAME_RE
+MAX_BYTES = MAX_MESSAGE_BYTES
+SUPPORTED_INTERFACES = {INTERFACE_VERSION_V2, INTERFACE_VERSION_V3}
 
 
 def check(condition, message):
     if not condition:
         raise OrchestratorError("ERR_EXEC_CONFLICT", message)
-
-
-def payload_bytes(obj):
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
 
 
 def _unique_map(pairs):
@@ -66,18 +71,37 @@ def _write(path, obj):
         pending.unlink(missing_ok=True)
 
 
+def _read_matches(path, expected):
+    try:
+        return _read(path) == expected
+    except (OSError, ValueError):
+        return False
+
+
 class ExecutionSpool:
+    """Durable bidirectional HMAC-SHA256 spool with content-addressed ArtifactBlobStore."""
+
     def __init__(self, config, base_dir):
-        fields = {"role", "project_id", "spec_version", "channel_id", "directory", "send_key_env", "receive_key_env"}
-        if (not isinstance(config, dict) or config.keys() != fields
-                or not all(isinstance(value, str) and value for value in config.values())
-                or config["role"] not in ROUTES):
-            raise ValueError("execution_remote needs role, project_id, spec_version, channel_id, directory and two key environment names")
+        required = {"role", "project_id", "spec_version", "channel_id", "directory", "send_key_env", "receive_key_env"}
+        optional = {"protocol", "allow_spec_upgrade"}
+        if (
+            not isinstance(config, dict)
+            or not required <= set(config.keys()) <= (required | optional)
+            or not all(isinstance(config[k], str) and config[k] for k in required)
+            or config["role"] not in ROUTES
+        ):
+            raise ValueError(
+                "execution_remote needs role, project_id, spec_version, channel_id, directory and two key environment names"
+            )
         self.role = config["role"]
         self.peer = next(role for role in ROUTES if role != self.role)
         self.project_id = config["project_id"]
         self.spec_version = config["spec_version"]
         self.channel_id = config["channel_id"]
+        self.protocol = config.get("protocol", PROTOCOL_V2)
+        self.allow_spec_upgrade = bool(config.get("allow_spec_upgrade", True))
+        if self.protocol not in SUPPORTED_PROTOCOLS:
+            raise ValueError(f"Unsupported execution_remote protocol: {self.protocol}")
         if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", self.channel_id):
             raise ValueError("execution_remote.channel_id must be a 1 to 64 character identifier")
         self.send_key = self._key(config["send_key_env"])
@@ -85,6 +109,7 @@ class ExecutionSpool:
         if hmac.compare_digest(self.send_key, self.receive_key):
             raise ValueError("execution_remote direction keys must differ")
         self.root = (base_dir / config["directory"]).resolve()
+        self.blob_store = ArtifactBlobStore(self.root / "artifacts")
         for role in ROUTES:
             for kind in ("messages", "acks"):
                 (self.root / role / kind).mkdir(parents=True, exist_ok=True)
@@ -97,12 +122,13 @@ class ExecutionSpool:
         return bytes.fromhex(raw)
 
     def match(self, key):
+        if self.allow_spec_upgrade:
+            check(key[0] == self.project_id, "远程 E1/E8 通道只接受配置绑定的项目。")
+            return
         check(key == (self.project_id, self.spec_version), "远程 E1/E8 试点只接受配置绑定的项目和规格。")
 
     def binding(self):
-        # Register the role and project in SQLite to prevent accidental reuse by
-        # the opposite side or by the same-process adapter.
-        return [PROTOCOL, self.channel_id, self.role, self.project_id, self.spec_version]
+        return [self.protocol, self.channel_id, self.role, self.project_id, self.spec_version]
 
     def _sign(self, body):
         return {**body, "mac": hmac.digest(self.send_key, payload_bytes(body), hashlib.sha256).hex()}
@@ -112,16 +138,28 @@ class ExecutionSpool:
         check(isinstance(obj, dict), "远程信封格式无效。")
         mac = obj.pop("mac", None)
         expected = hmac.digest(self.receive_key, payload_bytes(obj), hashlib.sha256).hex()
-        check(isinstance(mac, str) and bool(re.fullmatch(r"[0-9a-f]{64}", mac)) and hmac.compare_digest(mac, expected),
-              "远程消息身份验证失败。")
-        check(obj.get("protocol") == PROTOCOL and obj.get("channel_id") == self.channel_id
-              and obj.get("kind") == kind and obj.get("sender") == self.peer
-              and obj.get("recipient") == self.role, "远程消息方向或协议无效。")
+        check(
+            isinstance(mac, str) and bool(re.fullmatch(r"[0-9a-f]{64}", mac)) and hmac.compare_digest(mac, expected),
+            "远程消息身份验证失败。",
+        )
+        check(
+            obj.get("protocol") in SUPPORTED_PROTOCOLS
+            and obj.get("channel_id") == self.channel_id
+            and obj.get("kind") == kind
+            and obj.get("sender") == self.peer
+            and obj.get("recipient") == self.role,
+            "远程消息方向或协议无效。",
+        )
         return obj
 
     def _header(self, kind):
-        return {"protocol": PROTOCOL, "channel_id": self.channel_id, "kind": kind,
-                "sender": self.role, "recipient": self.peer}
+        return {
+            "protocol": self.protocol,
+            "channel_id": self.channel_id,
+            "kind": kind,
+            "sender": self.role,
+            "recipient": self.peer,
+        }
 
     def _message(self, seq, event, attachment):
         return {**self._header("message"), "sequence": seq, "event": event, "attachment": attachment}
@@ -131,7 +169,8 @@ class ExecutionSpool:
         acks = self.root / self.peer / "acks"
         pending = db.execute(
             "SELECT seq, event, attachment FROM execution_remote_outbox "
-            "WHERE project_id=? AND spec_version=? AND acknowledged=0 ORDER BY seq", key,
+            "WHERE project_id=? AND spec_version=? AND acknowledged=0 ORDER BY seq",
+            key,
         ).fetchall()
         confirmed = 0
         for seq, event, attachment in pending:
@@ -149,7 +188,6 @@ class ExecutionSpool:
                         db.execute("UPDATE execution_remote_outbox SET acknowledged=1 WHERE seq=?", (seq,))
                     confirmed += 1
                     continue
-            # Recreate a missing or damaged message from the durable outbox.
             try:
                 signed = self._sign(message)
                 if not _read_matches(target, signed):
@@ -160,43 +198,59 @@ class ExecutionSpool:
 
     def _verify_ack(self, path, message, key):
         receipt = self._open(path, "ack")
-        check(receipt == {"protocol": PROTOCOL, "channel_id": self.channel_id, "kind": "ack",
-                          "sender": self.peer, "recipient": self.role,
-                          "project_id": key[0], "spec_version": key[1], "event_id": message["event"]["event_id"],
-                          "message_sha256": stable_json_sha256(message)},
-              "消费确认未绑定原远程消息。")
+        check(
+            receipt.get("protocol") in SUPPORTED_PROTOCOLS
+            and receipt.get("channel_id") == self.channel_id
+            and receipt.get("kind") == "ack"
+            and receipt.get("sender") == self.peer
+            and receipt.get("recipient") == self.role
+            and receipt.get("project_id") == key[0]
+            and receipt.get("spec_version") == key[1]
+            and receipt.get("event_id") == message["event"]["event_id"]
+            and receipt.get("message_sha256") == stable_json_sha256(message),
+            "消费确认未绑定原远程消息。",
+        )
 
     def incoming(self):
-        return sorted(path for path in (self.root / self.peer / "messages").glob("*.json")
-                      if FILENAME.fullmatch(path.name))
+        return sorted(
+            path for path in (self.root / self.peer / "messages").glob("*.json") if FILENAME.fullmatch(path.name)
+        )
 
     def decode(self, path, key):
         message = self._open(path, "message")
         event = message.get("event")
-        check(set(message) == {"protocol", "channel_id", "kind", "sender", "recipient", "sequence", "event", "attachment"}
-              and isinstance(event, dict) and set(event) == ENVELOPE_KEYS
-              and isinstance(event["payload"], dict) and isinstance(message["attachment"], dict),
-              "远程 exec-v2 信封格式无效。")
+        check(
+            set(message) == {"protocol", "channel_id", "kind", "sender", "recipient", "sequence", "event", "attachment"}
+            and isinstance(event, dict)
+            and set(event) == ENVELOPE_KEYS
+            and isinstance(event["payload"], dict)
+            and isinstance(message["attachment"], dict),
+            "远程 exec 信封格式无效。",
+        )
         sequence = message["sequence"]
-        check(type(sequence) is int and sequence > 0 and int(path.name[:20]) == sequence
-              and event["source"] == self.peer and isinstance(event["event_type"], str)
-              and event["event_type"] in ROUTES[self.peer]
-              and event["interface_version"] == "exec-v2"
-              and (event["project_id"], event["spec_version"]) == key
-              and path.name[21:-5] == event["event_id"], "远程事件类型、身份、项目或规格不匹配。")
+        check(
+            type(sequence) is int
+            and sequence > 0
+            and int(path.name[:20]) == sequence
+            and event["source"] == self.peer
+            and isinstance(event["event_type"], str)
+            and event["event_type"] in ROUTES[self.peer]
+            and event["interface_version"] in SUPPORTED_INTERFACES
+            and (event["project_id"], event["spec_version"]) == key
+            and path.name[21:-5] == event["event_id"],
+            "远程事件类型、身份、项目或规格不匹配。",
+        )
         return sequence, event, message["attachment"], stable_json_sha256(message)
 
     def ack(self, path, key, event_id, digest):
         target = self.root / self.role / "acks" / path.name
-        body = {**self._header("ack"), "project_id": key[0], "spec_version": key[1],
-                "event_id": event_id, "message_sha256": digest}
+        body = {
+            **self._header("ack"),
+            "project_id": key[0],
+            "spec_version": key[1],
+            "event_id": event_id,
+            "message_sha256": digest,
+        }
         signed = self._sign(body)
         if not _read_matches(target, signed):
             _write(target, signed)
-
-
-def _read_matches(path, expected):
-    try:
-        return _read(path) == expected
-    except (OSError, ValueError):
-        return False

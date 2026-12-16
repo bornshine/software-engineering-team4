@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from collections import Counter
 
-from .execution_config import DISCIPLINES
+from .config import DISCIPLINES
 
-DEFAULT_LIMITS = {"total": 10, "discipline": 3, "system": 4}
+DEFAULT_LIMITS = {"total": 10, "discipline": 3, "system": 4, "tech": 2}
 
 
 def _usage(plans, now):
@@ -41,22 +41,31 @@ def capacity_snapshot(plans, session, guard, limits, now, *, current=None, templ
     project_limits = template.capacity.model_dump(exclude_none=True) if template else {}
     project_disciplines, _, project_pending = _usage([current] if current else [], now)
     if template:
-        budget = budget.model_copy(update={key: min(value, getattr(budget, key)) if getattr(budget, key) > 0 else value
-                                           for key, value in template.budget.model_dump(exclude_none=True).items()})
+        budget = budget.model_copy(
+            update={
+                key: min(value, getattr(budget, key)) if getattr(budget, key) > 0 else value
+                for key, value in template.budget.model_dump(exclude_none=True).items()
+            }
+        )
     budget_ok, budget_reason = guard.can_dispatch(budget)
     return {
         "slots": _slots(disciplines, limits),
-        "project_slots": {kind: slot for kind, slot in _slots(project_disciplines, project_limits).items()
-                          if slot["limit"] is not None},
+        "project_slots": {
+            kind: slot
+            for kind, slot in _slots(project_disciplines, project_limits).items()
+            if slot["limit"] is not None
+        },
         "project_pending_review": {"count": len(project_pending), "limit": project_limits.get("pending_review")},
         "pending_review": {
-            "count": len(pending), "limit": limits.get("pending_review"),
+            "count": len(pending),
+            "limit": limits.get("pending_review"),
             "oldest_seconds": round(max(0, now - min(recorded)), 1) if recorded else None,
             "unknown_age_count": len(pending) - len(recorded),
         },
         "budget": {
             **budget.model_dump(mode="json"),
-            "blocked": not budget_ok, "reason": budget_reason,
+            "blocked": not budget_ok,
+            "reason": budget_reason,
             "source": "orchestrator_ledger",
             "external_calls_from_execution_mock": 0,
             "external_cost_from_execution_mock": 0,
@@ -85,11 +94,16 @@ def capacity_reasons(status, disciplines):
     project = status["project_slots"]
     if "total" in project and _at_limit(project["total"]):
         reasons.append("项目领取容量已满")
-    if all(_at_limit(slots[kind]) or kind in project and _at_limit(project[kind]) for kind in disciplines):
+    if all(_at_limit(slots[kind]) or (kind in project and _at_limit(project[kind])) for kind in disciplines):
         reasons.append("所需工种领取容量已满")
     return reasons
 
 
 def capacity_signature(status):
-    return (status["slots"], status["pending_review"]["count"], status["project_slots"],
-            status["project_pending_review"], status["budget"])
+    return (
+        status["slots"],
+        status["pending_review"]["count"],
+        status["project_slots"],
+        status["project_pending_review"],
+        status["budget"],
+    )

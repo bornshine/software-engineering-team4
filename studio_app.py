@@ -8,7 +8,7 @@ from deliberation.engine import DeliberationEngine
 from deliberation.runtime_config import load_runtime_config
 from deliberation.schemas import Step0FormInput
 from orchestrator.engine import OrchestratorEngine
-from orchestrator.state_owner import own_state_root
+from se_contracts.state_owner import own_state_root
 from studio.server import StudioHTTPServer
 
 
@@ -37,6 +37,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8080, help="监听端口 (默认 8080)")
     parser.add_argument("--deliberation-config", default="deliberation_runtime.yaml", help="第一层配置文件路径")
     parser.add_argument("--orchestrator-config", default="orchestrator_runtime.yaml", help="第二层配置文件路径")
+    parser.add_argument("--execution-url", default="", help="独立第三层执行服务地址 (如 http://127.0.0.1:8081)")
     parser.add_argument("--mock", action="store_true", help="强制双层均使用确定性高保真 Mock 底座（零 API Key）")
     parser.add_argument("--demo-seed", action="store_true", help="第一层空工作区时预置西游·女儿国演示项目")
     parser.add_argument("--execution-demo", action="store_true", help="为第二层内置西游项目启用执行层演示")
@@ -72,11 +73,11 @@ def serve(args, base_dir, d_cfg, o_cfg):
 
     default_v1 = base_dir / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
     if args.handoff:
-        o_engine.load_project(args.handoff.resolve(), require_execution_template=bool(o_engine.execution.templates))
+        o_engine.load_project(args.handoff.resolve())
     elif not o_engine.list_projects() and default_v1.exists():
         o_engine.load_project(default_v1)
 
-    # 3. 启动统一双层工作台 HTTP 服务
+    # 3. 启动统一轻聚合门户 HTTP 服务（L3 由独立 execution_app.py 承载，通过 --execution-url 代理）
     bound_port = args.port
     srv = None
     for offset in range(20):
@@ -89,6 +90,7 @@ def serve(args, base_dir, d_cfg, o_cfg):
                 studio_frontend_dir=base_dir / "studio_frontend",
                 deliberation_frontend_dir=base_dir / "deliberation_frontend",
                 orchestrator_frontend_dir=base_dir / "frontend",
+                execution_url=args.execution_url or None,
             )
             bound_port = candidate
             break
