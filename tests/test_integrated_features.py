@@ -106,7 +106,15 @@ class TestIntegratedFeatures(unittest.TestCase):
             self.assertEqual(mp_off["models"], [])
 
             # 2. 动态模型池：无运行网关/CLI 时绝不硬编码塞入假 Magpie 模型
-            pool = ModelPoolStore(root / "_model_pool.json", auto_discover=False)
+            # 本用例显式放开 CLI/贵模型/非 magpie 过滤，用于验证多来源发现与推荐机制；
+            # 默认过滤契约（不带 CLI、不用贵模型）见 test_model_pool.py。
+            pool = ModelPoolStore(
+                root / "_model_pool.json",
+                auto_discover=False,
+                allow_cli=True,
+                exclude_expensive=False,
+                allow_non_magpie=True,
+            )
             empty_snap = pool.refresh_local_models(
                 discovery_override={
                     "scanned_at": "2026-12-16T00:00:00Z",

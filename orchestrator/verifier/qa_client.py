@@ -22,6 +22,11 @@ from se_llm import (
     detect_local_runtimes,
 )
 
+try:  # 与 L1/L3 共用同一 magpie 网关地址常量
+    from se_llm.http_client import DEFAULT_MAGPIE_API_BASE
+except Exception:  # pragma: no cover - 极端环境下退回内置默认
+    DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+
 QA_ROLE = "ROLE_QA_INTEG"
 QA_DEFAULT_TIMEOUT_SEC = 180
 QA_MAX_TIMEOUT_SEC = 180
@@ -104,14 +109,23 @@ class QaModelRegistry:
 
     def _default_spec(self) -> Dict[str, Any]:
         qa_cfg = dict(self.config.get("qa_verifier") or self.config.get("workers", {}).get(QA_ROLE) or {})
+        # 真实测评默认：L2 独立 QA 走本机 magpie HTTP 网关便宜档；CLI 仅作为显式可选（mode=cli）。
+        default_provider = "magpie"
+        default_runtime = "api" if str(qa_cfg.get("mode", "api")).lower() != "cli" else "codex-cli"
+        default_model = "auto/glm-5-turbo" if default_provider == "magpie" else "gpt-4o-mini"
+        default_base = (
+            DEFAULT_MAGPIE_API_BASE
+            if str(qa_cfg.get("provider", default_provider)).lower() == "magpie"
+            else ""
+        )
         return {
             "role": QA_ROLE,
             "mode": "mock" if self.force_mock else str(qa_cfg.get("mode", "api")),
-            "provider": str(qa_cfg.get("provider", "openai")),
-            "runtime": str(qa_cfg.get("runtime", "gemini-cli")),
-            "model": str(qa_cfg.get("model", "gpt-4o-mini")),
-            "api_base": str(qa_cfg.get("api_base", "")),
-            "api_key_env": str(qa_cfg.get("api_key_env", "OPENAI_API_KEY")),
+            "provider": str(qa_cfg.get("provider", default_provider)),
+            "runtime": str(qa_cfg.get("runtime", default_runtime)),
+            "model": str(qa_cfg.get("model", default_model)),
+            "api_base": str(qa_cfg.get("api_base", default_base)),
+            "api_key_env": str(qa_cfg.get("api_key_env", "MAGPIE_API_KEY")),
             "api_key": str(qa_cfg.get("api_key", "")),
             "vision": bool(qa_cfg.get("vision", True)),
             "timeout_sec": _bounded_int(
@@ -329,7 +343,8 @@ class QaModelRegistry:
             return {"ok": True, "mode": "mock", "message": "L2 独立 QA Mock 模式就绪。"}
         if mode == "cli":
             client = CliLlmClient(
-                runtime=str(merged.get("runtime") or merged.get("provider") or "gemini-cli"),
+                # CLI 仅显式可选：未指定 runtime 时不再默认 gemini-cli，退回 provider。
+                runtime=str(merged.get("runtime") or merged.get("provider") or "codex-cli"),
                 model=str(merged.get("model") or ""),
                 api_key_env=str(merged.get("api_key_env") or ""),
                 api_key=str(merged.get("api_key") or ""),
@@ -344,10 +359,10 @@ class QaModelRegistry:
                 "error_message": res.error_message,
             }
         client = HttpLlmClient(
-            provider=str(merged.get("provider") or "openai"),
-            model=str(merged.get("model") or "gpt-4o-mini"),
+            provider=str(merged.get("provider") or "magpie"),
+            model=str(merged.get("model") or "auto/glm-5-turbo"),
             api_base=str(merged.get("api_base") or "") or None,
-            api_key_env=str(merged.get("api_key_env") or "OPENAI_API_KEY"),
+            api_key_env=str(merged.get("api_key_env") or "MAGPIE_API_KEY"),
             api_key=str(merged.get("api_key") or "") or None,
             max_retries=int((merged.get("api_backoff") or {}).get("max_retries", 3)),
             backoff_base_sec=float((merged.get("api_backoff") or {}).get("base_sec", 2.0)),

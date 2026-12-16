@@ -100,7 +100,7 @@ def _magpie_spec(model: str, *, api_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict
     return {
         "adapter": "api",
         "provider": "magpie",
-        "runtime": "codex-cli",
+        "runtime": "api",
         "model": model,
         "api_base": api_base,
         "api_key_env": "MAGPIE_API_KEY",
@@ -108,41 +108,195 @@ def _magpie_spec(model: str, *, api_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict
     }
 
 
+# ---------------------------------------------------------------------------
+# 真实测评硬约束：模型池默认只自动纳入「本机 magpie HTTP 网关的便宜/免费档」
+# - 绝不自动纳入任何本地 CLI（codex-cli / gemini-cli / claude-cli / agy-cli）；
+# - 绝不自动纳入贵模型（kimi-k3*、qwen3.8-max、step-5、mimo-v2.6-pro、glm-5.4、minimax-m4 等）。
+# 显式手工添加（origin=manual）与显式开关（allow_cli=True / exclude_expensive=False）不受限制。
+# ---------------------------------------------------------------------------
+
+CHEAP_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
+    "auto/deepseek-v4.1-flash",
+    "auto/mimo-v2.6-flash",
+    "auto/glm-5-turbo",
+    "auto/qwen3.8-flash",
+    "auto/subq-savant-1.4-free",
+    "auto/muse-ember-1.1-free",
+)
+
+# 已知贵模型 / 高价档位特征（命中即不自动纳入运行时模型池）
+EXPENSIVE_MODEL_PATTERNS: Tuple[str, ...] = (
+    "kimi-k3",
+    "kimi-k2",
+    "qwen3.8-max",
+    "qwen3.7-plus",
+    "qwen4-max",
+    "step-5",
+    "mimo-v2.6-pro",
+    "mimo-v2.5-pro",
+    "glm-5.4",
+    "glm-5.3",
+    "glm-5.2",
+    "minimax-m4",
+    "minimax-m3",
+    "minimax-m2",
+    "gpt-6",
+    "gpt-5",
+    "gpt-4",
+    "gemini-4",
+    "gemini-2.5-pro",
+    "opus",
+    "sonnet",
+    "deepseek-v4-pro",
+    "grok-4",
+    "space-bunny",
+    "longcat-2.5",
+    "hy4std",
+    "jev-1.14",
+)
+
+# provider/runtime 中出现这些标记一律视为本地 CLI（不是本机 magpie HTTP 网关）
+CLI_PROVIDER_MARKERS: Tuple[str, ...] = ("cli", "gemini", "codex", "agy", "claude-code")
+
+
+def is_cli_pool_entry(entry: Dict[str, Any]) -> bool:
+    """判断一个模型池候选是否为本地 CLI（adapter=cli 或 provider/runtime 含 CLI 标记）。"""
+    if not isinstance(entry, dict):
+        return False
+    adapter = str(entry.get("adapter") or "").strip().lower()
+    source_kind = str(entry.get("source_kind") or "").strip().lower()
+    if adapter == "cli" or source_kind == "cli":
+        return True
+    for field in ("provider", "runtime"):
+        value = str(entry.get(field) or "").strip().lower()
+        if value and any(marker in value for marker in CLI_PROVIDER_MARKERS):
+            return True
+    return False
+
+
+def is_expensive_model(model_id: str) -> bool:
+    """判断模型名是否属于已知贵模型/高价档位（白名单档位优先判定为便宜）。"""
+    low = (model_id or "").strip().lower()
+    if not low:
+        return False
+    if low in CHEAP_MAGPIE_ALLOWLIST:
+        return False
+    return any(pattern in low for pattern in EXPENSIVE_MODEL_PATTERNS)
+
+
+def is_cheap_magpie_candidate(entry: Dict[str, Any], *, allow_free_suffix: bool = True) -> bool:
+    """是否属于「magpie api + 便宜/免费白名单档」的自动发现候选。"""
+    if not isinstance(entry, dict) or is_cli_pool_entry(entry):
+        return False
+    adapter = str(entry.get("adapter") or "api").strip().lower()
+    provider = str(entry.get("provider") or "").strip().lower()
+    model = str(entry.get("model") or "").strip().lower()
+    if adapter != "api" or provider != "magpie" or not model:
+        return False
+    if model in CHEAP_MAGPIE_ALLOWLIST:
+        return True
+    if allow_free_suffix and model.endswith("-free") and not is_expensive_model(model):
+        return True
+    return False
+
+
+def filter_auto_discovered_entries(
+    entries: List[Dict[str, Any]],
+    *,
+    allow_cli: bool = False,
+    exclude_expensive: bool = True,
+    allow_non_magpie: bool = False,
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """
+    过滤自动发现结果：默认只保留本机 magpie 便宜/免费白名单档。
+
+    - allow_cli=False：丢弃全部本地 CLI 候选；
+    - exclude_expensive=True：丢弃已知贵模型与所有非白名单档位；
+    - allow_non_magpie=False：丢弃 Ollama / LM Studio / 自定义端点等非 magpie 来源；
+    - 若当前网关没有任何白名单档位，退化为「*-free」档位（仍然排除贵模型与 CLI）。
+    """
+    kept: List[Dict[str, Any]] = []
+    allowlisted: List[Dict[str, Any]] = []
+    free_suffix: List[Dict[str, Any]] = []
+    dropped = {"cli": 0, "non_magpie": 0, "expensive": 0, "non_whitelist": 0, "free_suffix_skipped": 0}
+    for raw in entries or []:
+        if not isinstance(raw, dict):
+            continue
+        if is_cli_pool_entry(raw):
+            if allow_cli:
+                kept.append(raw)
+            else:
+                dropped["cli"] += 1
+            continue
+        adapter = str(raw.get("adapter") or "api").strip().lower()
+        provider = str(raw.get("provider") or "").strip().lower()
+        model = str(raw.get("model") or "").strip().lower()
+        if adapter != "api" or (provider != "magpie" and not allow_non_magpie):
+            dropped["non_magpie"] += 1
+            continue
+        if provider != "magpie":
+            # 显式放开非 magpie 来源时（老测试/自定义端点），不套用便宜白名单，只排除贵模型
+            if exclude_expensive and is_expensive_model(model):
+                dropped["expensive"] += 1
+            else:
+                kept.append(raw)
+            continue
+        if not exclude_expensive:
+            # 显式关闭贵模型过滤（兼容/调试）：magpie 全部候选放行
+            kept.append(raw)
+            continue
+        if exclude_expensive and is_expensive_model(model):
+            dropped["expensive"] += 1
+            continue
+        if model in CHEAP_MAGPIE_ALLOWLIST:
+            allowlisted.append(raw)
+        elif model.endswith("-free"):
+            free_suffix.append(raw)
+        else:
+            dropped["non_whitelist"] += 1
+    kept.extend(allowlisted)
+    if allowlisted:
+        dropped["free_suffix_skipped"] = len(free_suffix)
+    else:
+        kept.extend(free_suffix)
+    return kept, dropped
+
+
 MODEL_LIBRARY_PRESETS: Dict[str, Dict[str, Any]] = {
     "magpie_free_economy": {
         "id": "magpie_free_economy",
-        "name": "方案 A · Magpie 免费路由组优先（推荐省钱）",
-        "description": "4 档主力走 Magpie auto/* 临期免费路由组 + 轻量位用 0 消耗免费混元（5 家厂商完全异构，全实测通过）",
+        "name": "方案 A · Magpie 便宜/免费档优先（推荐省钱）",
+        "description": "5 档全部走本机 Magpie HTTP 网关便宜/免费白名单档（deepseek/mimo/glm/qwen 异构 + 免费位），无 CLI、无贵模型",
         "slots": {
-            "architect": _magpie_spec("auto/step-5"),
-            "engineer": _magpie_spec("auto/deepseek-v4.1-flash"),
-            "creative": _magpie_spec("auto/kimi-k3.1-pro"),
-            "vision_qa": _magpie_spec("auto/glm-5.4"),
-            "fast_utility": _magpie_spec("workbuddy/hy4flash-free"),
+            "architect": _magpie_spec("auto/deepseek-v4.1-flash"),
+            "engineer": _magpie_spec("auto/qwen3.8-flash"),
+            "creative": _magpie_spec("auto/mimo-v2.6-flash"),
+            "vision_qa": _magpie_spec("auto/glm-5-turbo"),
+            "fast_utility": _magpie_spec("auto/subq-savant-1.4-free"),
         },
     },
     "magpie_free_plus_haiku": {
         "id": "magpie_free_plus_haiku",
-        "name": "方案 A+ · 免费路由主力 + Haiku 极速视觉审校",
-        "description": "生产端全走 Magpie 免费路由组，独立 QA/视觉审校位用 opencode-go/claude-haiku-5-5（秒回+真异构）",
+        "name": "方案 A+ · 便宜档主力 + 免费位视觉审校",
+        "description": "生产端走 Magpie 便宜档，独立 QA/视觉审校位改用 0 消耗免费档（仍跨厂商异构，无 CLI、无贵模型）",
         "slots": {
-            "architect": _magpie_spec("auto/step-5"),
-            "engineer": _magpie_spec("auto/deepseek-v4.1-flash"),
-            "creative": _magpie_spec("auto/kimi-k3.1-pro"),
-            "vision_qa": _magpie_spec("opencode-go/claude-haiku-5-5"),
-            "fast_utility": _magpie_spec("workbuddy/hy4flash-free"),
+            "architect": _magpie_spec("auto/deepseek-v4.1-flash"),
+            "engineer": _magpie_spec("auto/qwen3.8-flash"),
+            "creative": _magpie_spec("auto/mimo-v2.6-flash"),
+            "vision_qa": _magpie_spec("auto/subq-savant-1.4-free"),
+            "fast_utility": _magpie_spec("auto/muse-ember-1.1-free"),
         },
     },
     "magpie_fast_demo": {
         "id": "magpie_fast_demo",
-        "name": "方案 B · 答辩演示极速版",
-        "description": "核心节点选用实测最快的海外旗舰（单次 <15s），轻量/创意继续走免费路由组控成本",
+        "name": "方案 B · 便宜档极速演示版",
+        "description": "核心节点选用便宜档中最快的 flash/turbo 档，轻量/创意继续走免费位控成本（无 CLI、无贵模型）",
         "slots": {
-            "architect": _magpie_spec("opencode-go/gpt-6-luna"),
-            "engineer": _magpie_spec("opencode-go/claude-haiku-5-5"),
-            "creative": _magpie_spec("auto/step-5"),
-            "vision_qa": _magpie_spec("opencode-go/gemini-4-argon"),
-            "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
+            "architect": _magpie_spec("auto/glm-5-turbo"),
+            "engineer": _magpie_spec("auto/qwen3.8-flash"),
+            "creative": _magpie_spec("auto/mimo-v2.6-flash"),
+            "vision_qa": _magpie_spec("auto/deepseek-v4.1-flash"),
+            "fast_utility": _magpie_spec("auto/muse-ember-1.1-free"),
         },
     },
 }
@@ -170,7 +324,9 @@ def normalize_slot_spec(spec: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
     provider = str(spec.get("provider", "magpie" if adapter == "api" else "mock")).strip().lower()
     if adapter == "cli" and provider not in ("agy-cli", "codex-cli", "claude-cli", "gemini-cli"):
         provider = str(spec.get("runtime", "codex-cli")).strip().lower() or "codex-cli"
-    runtime = str(spec.get("runtime", provider if adapter == "cli" else "codex-cli")).strip() or "codex-cli"
+    # api 模式的 runtime 仅作元数据展示：默认写成 "api"，不再默认成某个本地 CLI 名字。
+    runtime_default = provider if adapter == "cli" else ("api" if adapter == "api" else "mock")
+    runtime = str(spec.get("runtime", runtime_default)).strip() or runtime_default
     model = str(spec.get("model", "")).strip()
     api_base = str(spec.get("api_base") or "").strip()
     if adapter == "api" and provider == "magpie" and not api_base:
@@ -450,20 +606,21 @@ POOL_STRATEGIES: List[Dict[str, str]] = [
 ]
 
 # 仅保留作兼容/离线参考（默认模型池不再硬编码塞入，完全以本机实时扫描结果为准）
+# 参考条目也遵守真实测评约束：magpie api + 便宜档，不含本地 CLI、不含贵模型。
 DEFAULT_MODEL_POOL: List[Dict[str, Any]] = [
     {
-        "id": "magpie::auto/step-5",
-        "label": "Step-5",
+        "id": "magpie::auto/deepseek-v4.1-flash",
+        "label": "DeepSeek V4.1 Flash",
         "adapter": "api",
         "provider": "magpie",
-        "runtime": "codex-cli",
-        "model": "auto/step-5",
+        "runtime": "api",
+        "model": "auto/deepseek-v4.1-flash",
         "api_base": DEFAULT_MAGPIE_API_BASE,
         "api_key_env": "MAGPIE_API_KEY",
         "api_key": "",
-        "vendor": "stepfun",
+        "vendor": "deepseek",
         "modality": "chat",
-        "tags": ["fast", "architect", "narrative", "gameplay"],
+        "tags": ["fast", "architect", "code", "review"],
         "free_priority": True,
         "enabled": True,
         "origin": "manual",
@@ -1178,7 +1335,15 @@ class ModelPoolStore:
     - 为 L1（15 Agent）/ L2（独立 QA）/ L3（10 执行与审校 Agent）输出推荐列表并一键热应用到三层。
     """
 
-    def __init__(self, settings_path: Optional[Path] = None, *, auto_discover: bool = True) -> None:
+    def __init__(
+        self,
+        settings_path: Optional[Path] = None,
+        *,
+        auto_discover: bool = True,
+        allow_cli: bool = False,
+        exclude_expensive: bool = True,
+        allow_non_magpie: bool = False,
+    ) -> None:
         self._lock = threading.RLock()
         self.settings_path = settings_path
         self.strategy: str = "free_diverse"
@@ -1187,6 +1352,11 @@ class ModelPoolStore:
         self.custom_endpoints: List[str] = []
         self.models: List[Dict[str, Any]] = []
         self.last_discovery: Optional[Dict[str, Any]] = None
+        self.last_filter: Dict[str, int] = {}
+        # 真实测评默认策略：不带本地 CLI、不用贵模型（可用显式参数/配置覆盖）
+        self.auto_discover_allow_cli: bool = bool(allow_cli)
+        self.auto_discover_exclude_expensive: bool = bool(exclude_expensive)
+        self.auto_discover_allow_non_magpie: bool = bool(allow_non_magpie)
         self._loaded_from_disk = False
         self._load()
         if auto_discover:
@@ -1243,6 +1413,9 @@ class ModelPoolStore:
         custom_endpoints: Optional[List[str]] = None,
         discovery_override: Optional[Dict[str, Any]] = None,
         save: bool = True,
+        allow_cli: Optional[bool] = None,
+        exclude_expensive: Optional[bool] = None,
+        allow_non_magpie: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """实时重新扫描本机模型网关与 CLI，精确反映当前实际可用的本地模型（未启动的网关不会出现）。"""
         from se_llm.discovery import discover_local_ecosystem
@@ -1251,18 +1424,36 @@ class ModelPoolStore:
             if custom_endpoints is not None:
                 self.custom_endpoints = [str(u).strip() for u in custom_endpoints if str(u).strip()]
 
+            eff_allow_cli = self.auto_discover_allow_cli if allow_cli is None else bool(allow_cli)
+            eff_exclude_expensive = (
+                self.auto_discover_exclude_expensive if exclude_expensive is None else bool(exclude_expensive)
+            )
+            eff_allow_non_magpie = (
+                self.auto_discover_allow_non_magpie if allow_non_magpie is None else bool(allow_non_magpie)
+            )
+
             discovery = (
                 discovery_override
                 if discovery_override is not None
-                else discover_local_ecosystem(custom_endpoints=self.custom_endpoints)
+                # 默认不探测本地 CLI（省启动耗时且避免 CLI 候选进入模型池）；显式 allow_cli=True 才探测
+                else discover_local_ecosystem(custom_endpoints=self.custom_endpoints, probe_clis=eff_allow_cli)
             )
             self.last_discovery = discovery
 
             prev_by_id = {m["id"]: m for m in self.models}
             manual_models = [m for m in self.models if m.get("origin") == "manual"]
 
+            # 默认策略：只自动纳入本机 magpie 便宜/免费白名单档，绝不自动带入本地 CLI 与贵模型
+            raw_discovered_all = discovery.get("discovered_models") or []
+            raw_discovered, filter_stats = filter_auto_discovered_entries(
+                raw_discovered_all,
+                allow_cli=eff_allow_cli,
+                exclude_expensive=eff_exclude_expensive,
+                allow_non_magpie=eff_allow_non_magpie,
+            )
+            self.last_filter = dict(filter_stats)
+
             # 统计各网关是否有免费优先路由（如 Magpie auto/*），用于决定默认勾选
-            raw_discovered = discovery.get("discovered_models") or []
             magpie_has_free = any(
                 e.get("source_id") == "magpie"
                 and (str(e.get("model", "")).lower().startswith("auto/") or str(e.get("model", "")).lower().endswith("-free"))
@@ -1314,6 +1505,14 @@ class ModelPoolStore:
                 self._save()
             snap = self.get_snapshot(refresh=False)
             snap["discovered_count"] = len(next_discovered)
+            snap["discovery_filter"] = {
+                **dict(filter_stats),
+                "allow_cli": eff_allow_cli,
+                "exclude_expensive": eff_exclude_expensive,
+                "allow_non_magpie": eff_allow_non_magpie,
+                "raw_count": len(raw_discovered_all),
+                "kept_count": len(raw_discovered),
+            }
             return snap
 
     def get_snapshot(self, *, refresh: bool = False) -> Dict[str, Any]:
@@ -1353,6 +1552,12 @@ class ModelPoolStore:
                 "strategies": list(POOL_STRATEGIES),
                 "tag_labels": dict(POOL_TAG_LABELS),
                 "models": models_out,
+                "discovery_filter": {
+                    **dict(self.last_filter),
+                    "allow_cli": self.auto_discover_allow_cli,
+                    "exclude_expensive": self.auto_discover_exclude_expensive,
+                    "allow_non_magpie": self.auto_discover_allow_non_magpie,
+                },
                 "routing": delib_routing,
                 "routing_by_layer": {
                     "deliberation": delib_routing,
@@ -1418,7 +1623,7 @@ class ModelPoolStore:
                 "key": key,
                 "adapter": "mock",
                 "provider": "mock",
-                "runtime": "codex-cli",
+                "runtime": "mock",
                 "model": "",
                 "api_base": "",
                 "api_key_env": "OPENAI_API_KEY",

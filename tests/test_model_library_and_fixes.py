@@ -478,8 +478,9 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 self.assertEqual(body["applied"]["deliberation"], 15)
                 self.assertEqual(body["applied"]["orchestrator"], 6)
                 self.assertEqual(body["applied"]["execution_projects"], ["xiyou-nverguo"])
-                self.assertEqual(d_eng.registry.get("lead_designer").model, "auto/step-5")
-                self.assertEqual(o_eng.qa_registry.get_qa_spec()["model"], "auto/glm-5.4")
+                # 新契约：默认预设已改为 magpie 便宜/免费白名单档（architect / vision_qa 槽位）
+                self.assertEqual(d_eng.registry.get("lead_designer").model, "auto/deepseek-v4.1-flash")
+                self.assertEqual(o_eng.qa_registry.get_qa_spec()["model"], "auto/glm-5-turbo")
                 # 三个引擎均以显式 --mock(force_mock=True) 启动：模型库接口传 force_mock=false
                 # 不得把显式 mock 锁反转成 live；mock 运行必须始终带 mock 标记且不可被误认为真实模式。
                 self.assertTrue(d_eng.is_mock_mode(), "显式 --mock 启动的 L1 不得被 API 翻转为 live")
@@ -663,7 +664,15 @@ class TestModelLibraryAndFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # 1. 动态模型池多厂商智能路由 + 单模型优雅降级（使用显式模拟本机扫描结果）
-            pool = ModelPoolStore(root / "_model_pool.json", auto_discover=False)
+            # 该用例验证多厂商路由/异构推荐能力，显式放开 CLI 与贵模型过滤以构造多样化模型池；
+            # 默认过滤契约见 test_model_pool_default_filter_blocks_cli_and_expensive。
+            pool = ModelPoolStore(
+                root / "_model_pool.json",
+                auto_discover=False,
+                allow_cli=True,
+                exclude_expensive=False,
+                allow_non_magpie=True,
+            )
             mock_discovery = {
                 "scanned_at": "2026-12-16T00:00:00Z",
                 "sources": [],

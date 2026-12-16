@@ -118,7 +118,16 @@ class DeliberationEngine:
             settings_path=state_root / "_runtime_settings.json",
         )
         self.model_library = ModelLibraryStore(state_root / "_model_library.json")
-        self.model_pool = ModelPoolStore(state_root / "_model_pool.json", auto_discover=not force_mock)
+        # 真实测评硬约束默认：自动发现不带本地 CLI、不带贵模型（只自动纳入本机 magpie 便宜/免费档）。
+        # 可在 deliberation_runtime.yaml 的 model_pool 段显式覆盖；手工添加的模型始终保留。
+        mp_cfg = config.get("model_pool") if isinstance(config.get("model_pool"), dict) else {}
+        self.model_pool = ModelPoolStore(
+            state_root / "_model_pool.json",
+            auto_discover=bool(mp_cfg.get("auto_discover", not force_mock)),
+            allow_cli=bool(mp_cfg.get("auto_discover_allow_cli", False)),
+            exclude_expensive=bool(mp_cfg.get("exclude_expensive", True)),
+            allow_non_magpie=bool(mp_cfg.get("auto_discover_allow_non_magpie", False)),
+        )
         self.store = DeliberationStateStore(state_root, memory_root)
         self.pillar_angle_decks = load_pillar_angle_decks(deck_path)
         self.regular_angles, self.wildcard_angles = load_angle_deck(deck_path)

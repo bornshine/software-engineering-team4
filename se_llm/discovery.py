@@ -311,8 +311,13 @@ def discover_local_ecosystem(
     *,
     custom_endpoints: Optional[List[str]] = None,
     timeout: float = 0.8,
+    probe_clis: bool = True,
 ) -> Dict[str, Any]:
-    """Scan all local model gateways and CLIs concurrently; zero phantom defaults."""
+    """Scan all local model gateways and CLIs concurrently; zero phantom defaults.
+
+    probe_clis=False 时完全跳过本地 CLI 探测（真实测评默认由 ModelPoolStore 过滤，
+    此开关用于连探测开销都不想付的场景）。
+    """
     extra_urls: List[str] = []
     seen_urls: set[str] = set()
     known_bases = {
@@ -334,13 +339,13 @@ def discover_local_ecosystem(
         fut_magpie = pool.submit(probe_magpie_gateway, None, timeout=timeout)
         fut_ollama = pool.submit(probe_ollama, None, timeout=timeout)
         fut_lmstudio = pool.submit(probe_lmstudio, None, timeout=timeout)
-        fut_clis = pool.submit(probe_local_clis)
+        fut_clis = pool.submit(probe_local_clis) if probe_clis else None
         fut_extras = [pool.submit(probe_openai_compat_endpoint, ep, timeout=max(timeout, 1.0)) for ep in extra_urls]
 
         magpie = fut_magpie.result()
         ollama = fut_ollama.result()
         lmstudio = fut_lmstudio.result()
-        clis = fut_clis.result()
+        clis = fut_clis.result() if fut_clis is not None else []
         extras = [f.result() for f in fut_extras]
 
     sources: List[Dict[str, Any]] = [magpie, ollama, lmstudio, *extras, *clis]
@@ -374,7 +379,7 @@ def discover_local_ecosystem(
                     "id": f"{src_id}::{mid}",
                     "adapter": "api",
                     "provider": provider,
-                    "runtime": "codex-cli",
+                    "runtime": "api",
                     "model": mid,
                     "api_base": api_base,
                     "api_key_env": api_key_env,

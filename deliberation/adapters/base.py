@@ -20,6 +20,11 @@ from se_contracts.model_pool import (
     normalize_mode,
 )
 
+try:  # 与 API adapter 共用同一 magpie 网关地址常量
+    from se_llm.http_client import DEFAULT_MAGPIE_API_BASE
+except Exception:  # pragma: no cover - 极端环境下退回内置默认
+    DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+
 
 @dataclass
 class AdapterResponse:
@@ -61,105 +66,105 @@ AGENT_CATALOG: List[Dict[str, Any]] = [
         "group": "创意发牌",
         "label": "创意发牌手 A",
         "recommended_trait": "高发散创意发牌，建议与 B/C 错开厂商避免同质化",
-        "recommended_models": ["claude-sonnet-4-20250514", "gemini-2.5-pro", "claude-cli"],
+        "recommended_models": ["auto/mimo-v2.6-flash", "auto/deepseek-v4.1-flash", "auto/muse-ember-1.1-free"],
     },
     {
         "key": "card_pool:1",
         "group": "创意发牌",
         "label": "创意发牌手 B",
         "recommended_trait": "玩法机制与规则张力敏感，建议与 A/C 跨厂商混搭",
-        "recommended_models": ["gpt-4.1", "deepseek-chat", "codex-cli"],
+        "recommended_models": ["auto/qwen3.8-flash", "auto/deepseek-v4.1-flash", "auto/glm-5-turbo"],
     },
     {
         "key": "card_pool:2",
         "group": "创意发牌",
         "label": "创意发牌手 C",
         "recommended_trait": "脑洞反差与多模态想象力，适合 Gemini 系列快速出牌",
-        "recommended_models": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-cli"],
+        "recommended_models": ["auto/glm-5-turbo", "auto/mimo-v2.6-flash", "auto/subq-savant-1.4-free"],
     },
     {
         "key": "feasibility_and_fusion_judge",
         "group": "创意发牌",
         "label": "可行性与融合判官",
         "recommended_trait": "客观算体量、剔除伪玩法与检两两冲突，首选强逻辑工程模型",
-        "recommended_models": ["codex-cli", "o3-mini", "gpt-4.1"],
+        "recommended_models": ["auto/deepseek-v4.1-flash", "auto/qwen3.8-flash", "auto/glm-5-turbo"],
     },
     {
         "key": "lead_designer",
         "group": "策划与评审",
         "label": "主策划（解析/起草/合稿）",
         "recommended_trait": "全局统筹、树骨架起草与冲突合稿，推荐使用本机最强旗舰主力模型",
-        "recommended_models": ["claude-sonnet-4-20250514", "gemini-2.5-pro", "gpt-4.1"],
+        "recommended_models": ["auto/deepseek-v4.1-flash", "auto/mimo-v2.6-flash", "auto/glm-5-turbo"],
     },
     {
         "key": "reviewer:commercial_player",
         "group": "策划与评审",
         "label": "评审 · 玩家视角",
         "recommended_trait": "挑刺前 5 分钟留存与商业钩子，建议与主策划跨厂商异构",
-        "recommended_models": ["gpt-4.1", "deepseek-reasoner", "o3-mini"],
+        "recommended_models": ["auto/glm-5-turbo", "auto/qwen3.8-flash", "auto/deepseek-v4.1-flash"],
     },
     {
         "key": "reviewer:narrative",
         "group": "策划与评审",
         "label": "评审 · 叙事策划",
         "recommended_trait": "把关人物动机、文风克制与剧情张力，偏强中文叙事模型",
-        "recommended_models": ["claude-sonnet-4-20250514", "deepseek-chat", "gemini-2.5-pro"],
+        "recommended_models": ["auto/mimo-v2.6-flash", "auto/qwen3.8-flash", "auto/glm-5-turbo"],
     },
     {
         "key": "reviewer:tech",
         "group": "策划与评审",
         "label": "评审 · 程序评估",
         "recommended_trait": "查状态死锁、并发边界与架构可行性，首选编程推理模型或 CLI",
-        "recommended_models": ["codex-cli", "o3-mini", "gpt-4.1"],
+        "recommended_models": ["auto/deepseek-v4.1-flash", "auto/qwen3.8-flash", "auto/glm-5-turbo"],
     },
     {
         "key": "reviewer:art",
         "group": "策划与评审",
         "label": "评审 · 美术评估",
         "recommended_trait": "查风格统一、图底分离与 2D 资产控量，偏强视觉审美模型",
-        "recommended_models": ["gemini-2.5-pro", "gpt-4o", "claude-sonnet-4-20250514"],
+        "recommended_models": ["auto/glm-5-turbo", "auto/qwen3.8-flash", "auto/mimo-v2.6-flash"],
     },
     {
         "key": "conflict_triage",
         "group": "策划与评审",
         "label": "分歧归类助手",
         "recommended_trait": "仅读修改单摘要做轻量归类，选响应快、低成本模型即可",
-        "recommended_models": ["gemini-2.5-flash", "gpt-4o-mini", "deepseek-chat"],
+        "recommended_models": ["auto/qwen3.8-flash", "auto/deepseek-v4.1-flash", "auto/subq-savant-1.4-free"],
     },
     {
         "key": "specialist:system",
         "group": "设计展开与体检",
         "label": "详细设计 · 程序系统",
         "recommended_trait": "编写严谨 5 槽位规则与交互矩阵，偏强结构化工程规格模型",
-        "recommended_models": ["codex-cli", "gpt-4.1", "o3-mini"],
+        "recommended_models": ["auto/deepseek-v4.1-flash", "auto/qwen3.8-flash", "auto/glm-5-turbo"],
     },
     {
         "key": "specialist:narrative",
         "group": "设计展开与体检",
         "label": "详细设计 · 叙事文案",
         "recommended_trait": "撰写场景情绪节拍与对话样例，偏文笔自然细腻的模型",
-        "recommended_models": ["claude-sonnet-4-20250514", "gemini-2.5-pro", "deepseek-chat"],
+        "recommended_models": ["auto/mimo-v2.6-flash", "auto/qwen3.8-flash", "auto/deepseek-v4.1-flash"],
     },
     {
         "key": "specialist:art",
         "group": "设计展开与体检",
         "label": "详细设计 · 美术视觉",
         "recommended_trait": "细化色板、镜头与差分资产规格，偏多模态与视觉理解模型",
-        "recommended_models": ["gemini-2.5-pro", "gpt-4o", "gemini-cli"],
+        "recommended_models": ["auto/glm-5-turbo", "auto/mimo-v2.6-flash", "auto/muse-ember-1.1-free"],
     },
     {
         "key": "specialist:audio",
         "group": "设计展开与体检",
         "label": "详细设计 · 音频声景",
         "recommended_trait": "设计乐器编制、自适应切轨与交互音效，快速通用模型即可",
-        "recommended_models": ["gemini-2.5-flash", "gpt-4o-mini", "gpt-4.1"],
+        "recommended_models": ["auto/qwen3.8-flash", "auto/glm-5-turbo", "auto/subq-savant-1.4-free"],
     },
     {
         "key": "post_write_auditor",
         "group": "设计展开与体检",
         "label": "质量体检评估员",
         "recommended_trait": "独立冷读盲测体验与跨表一致性，强烈建议与主策划异构",
-        "recommended_models": ["gpt-4.1", "o3-mini", "deepseek-reasoner"],
+        "recommended_models": ["auto/glm-5-turbo", "auto/deepseek-v4.1-flash", "auto/qwen3.8-flash"],
     },
 ]
 
@@ -249,9 +254,9 @@ class AdapterRegistry:
         p = provider.lower()
         if p == "magpie":
             return "MAGPIE_API_KEY"
-        if p in ("google", "gemini-cli", "agy-cli"):
+        if p in ("google",):
             return "GEMINI_API_KEY"
-        if p in ("anthropic", "claude-cli"):
+        if p in ("anthropic",):
             return "ANTHROPIC_API_KEY"
         if p == "deepseek":
             return "DEEPSEEK_API_KEY"
@@ -274,8 +279,9 @@ class AdapterRegistry:
             runtime_default = "codex-cli"
             model_default = ""
         else:
-            provider_default = "openai"
-            runtime_default = "codex-cli"
+            # 真实测评默认：api adapter 走本机 magpie HTTP 网关，runtime 元数据写 "api"（不再默认本地 CLI）。
+            provider_default = "magpie"
+            runtime_default = "api"
             model_default = ""
         provider = str(spec.get("provider", spec.get("runtime", provider_default)) or provider_default).strip()
         runtime = str(spec.get("runtime", provider if adapter == "cli" else runtime_default) or runtime_default).strip()
@@ -283,6 +289,8 @@ class AdapterRegistry:
         api_base = str(spec.get("api_base") or "").strip()
         api_key_env = str(spec.get("api_key_env") or self._default_env_for(runtime if adapter == "cli" else provider)).strip() or "OPENAI_API_KEY"
         api_key = str(spec.get("api_key") or "").strip()
+        if adapter == "api" and provider == "magpie" and not api_base:
+            api_base = DEFAULT_MAGPIE_API_BASE
         normalized = {
             "adapter": adapter,
             "provider": provider or provider_default,
@@ -315,9 +323,9 @@ class AdapterRegistry:
             self._specs[f"specialist:{disc}"] = self._normalize_spec(ra.get("tree_fill_specialists", {}).get(disc, {}))
 
         pool_specs = ra.get("card_draw_pool") or [
-            {"adapter": "api", "provider": "anthropic", "model": "claude-sonnet-4-20250514", "api_key_env": "ANTHROPIC_API_KEY"},
-            {"adapter": "api", "provider": "openai", "model": "gpt-4.1", "api_key_env": "OPENAI_API_KEY"},
-            {"adapter": "api", "provider": "google", "model": "gemini-2.5-pro", "api_key_env": "GEMINI_API_KEY"},
+            {"adapter": "api", "provider": "magpie", "runtime": "api", "model": "auto/subq-savant-1.4-free", "api_key_env": "MAGPIE_API_KEY"},
+            {"adapter": "api", "provider": "magpie", "runtime": "api", "model": "auto/muse-ember-1.1-free", "api_key_env": "MAGPIE_API_KEY"},
+            {"adapter": "api", "provider": "magpie", "runtime": "api", "model": "auto/glm-5-turbo", "api_key_env": "MAGPIE_API_KEY"},
         ]
         for idx in range(3):
             raw_item = pool_specs[idx] if idx < len(pool_specs) else pool_specs[-1]
