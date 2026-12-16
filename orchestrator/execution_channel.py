@@ -291,9 +291,17 @@ class HttpExecutionChannel(ExecutionChannel):
 
     mode = "http"
 
-    def __init__(self, base_url: str, *, blob_root: Optional[Path] = None, timeout_sec: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        blob_root: Optional[Path] = None,
+        shared_blob_mode: bool = False,
+        timeout_sec: float = 30.0,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.blob_store = ArtifactBlobStore(blob_root) if blob_root else None
+        self.shared_blob_mode = bool(shared_blob_mode and self.blob_store is not None)
         self.timeout_sec = float(timeout_sec)
         self._api_base = (
             f"{self.base_url}/api"
@@ -349,6 +357,8 @@ class HttpExecutionChannel(ExecutionChannel):
         if not isinstance(attachment, dict):
             return {}
         copied = json.loads(json.dumps(attachment, ensure_ascii=False))
+        if self.shared_blob_mode:
+            return copied
 
         def walk(value: Any) -> None:
             if isinstance(value, list):

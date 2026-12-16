@@ -801,6 +801,13 @@ function renderTaskDetail() {
     <div class="detail-section">
       <h4>产出文件 (${(t.artifacts || []).length})</h4>
       ${(t.artifacts || []).map((a) => `<div>• <code>${esc(a.path)}</code></div>`).join("") || `<div style="color:var(--text-muted)">暂未生成产出文件</div>`}
+      ${
+        IN_STUDIO
+          ? `<div style="margin-top:8px;">
+               <button type="button" class="quiet-btn btn-xs" onclick="notifyStudio('studio:switch-layer', { layer: 'execution', project_id: currentProjectId })">🔍 前往执行层预览产出与人工检验 →</button>
+             </div>`
+          : ""
+      }
     </div>`;
 
   if (det.latest_report) {

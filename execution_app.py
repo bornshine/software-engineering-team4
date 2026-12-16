@@ -103,6 +103,11 @@ def main():
         action="store_true",
         help="启用 HTTP 协议桥，允许远程 L2（--execution-url）通过 E1/E8 协议驱动本执行层",
     )
+    parser.add_argument(
+        "--shared-blob-dir",
+        default="",
+        help="L2/L3 共享产物大文件目录（方案 A：HTTP 仅传轻量元数据与引用，大文件落盘共享）",
+    )
     parser.add_argument("--proxy-studio-port", type=int, default=0, help="（兼容模式）仅作为代理转发到指定 Studio 端口")
     args = parser.parse_args()
 
@@ -129,6 +134,8 @@ def main():
         cfg["execution_demo"] = True
     if args.http_bridge:
         cfg["execution_http_bridge"] = True
+    if args.shared_blob_dir:
+        cfg["shared_blob_dir"] = str(Path(args.shared_blob_dir).resolve())
     if args.execution_template:
         cfg["execution_templates"] = [str(Path(p).resolve()) for p in args.execution_template]
     if ("execution_remote" in cfg or cfg.get("execution_http_bridge")) and args.host not in {"127.0.0.1", "localhost"}:

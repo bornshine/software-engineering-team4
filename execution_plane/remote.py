@@ -274,9 +274,11 @@ class HttpProtocolRemote:
     http_bridge = True
     role = "execution"
 
-    def __init__(self, state_root: Path):
+    def __init__(self, state_root: Path, *, blob_root: Path | None = None, shared_blob_mode: bool = False):
         self.root = state_root.resolve()
-        self.blob_store = ArtifactBlobStore(self.root / "artifact_blobs")
+        effective_blob_root = blob_root.resolve() if blob_root is not None else (self.root / "artifact_blobs")
+        self.blob_store = ArtifactBlobStore(effective_blob_root)
+        self.shared_blob_mode = bool(shared_blob_mode and blob_root is not None)
 
     def binding(self):
         return ["http-bridge/v1", self.role]
@@ -314,10 +316,12 @@ class HttpProtocolRemote:
         return stable_json_sha256({"event": event, "attachment": attachment})
 
     def inline_attachments(self, attachment):
-        """Copy an outgoing attachment and inline storage_ref blobs for HTTP."""
+        """Copy an outgoing attachment and inline storage_ref blobs for HTTP unless shared blob store is active."""
         if not isinstance(attachment, dict):
             return attachment
         copied = json.loads(json.dumps(attachment, ensure_ascii=False))
+        if self.shared_blob_mode:
+            return copied
 
         def walk(value):
             if isinstance(value, list):

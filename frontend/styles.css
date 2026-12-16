@@ -1494,3 +1494,532 @@ body.execution-only #tab-execution {
   color: #151411 !important;
   font-weight: 600;
 }
+
+/* ---------------- 第三层执行层全量可视化样式（与 L1/L2 沉静牌桌完全统一） ---------------- */
+.exec-kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.exec-section {
+  padding: 16px 18px;
+  margin-bottom: 14px;
+}
+
+.exec-section-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.exec-section-head h2 {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text);
+  margin: 0;
+}
+
+.exec-badge-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.exec-pipe-board {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.exec-pipe-col {
+  flex: 1 1 280px;
+  min-width: 260px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.exec-pipe-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--gold);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.exec-pipe-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.exec-pipe-nodes {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.exec-pipe-node {
+  background: linear-gradient(175deg, var(--surface-top) 0%, var(--surface) 100%);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 12px 13px;
+  transition: border-color 140ms ease;
+}
+
+.exec-pipe-node:hover,
+.exec-pipe-node.is-selected {
+  border-color: var(--gold-border);
+}
+
+.exec-pipe-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-top: 6px;
+}
+
+.exec-pipe-dep {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-top: 6px;
+}
+
+.exec-pipe-arrow {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--gold);
+  font-size: 18px;
+  opacity: 0.7;
+  flex: 0 0 18px;
+  user-select: none;
+}
+
+.exec-task-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.exec-task-chip {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+
+.exec-state-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+
+.exec-state-pill.st-DISPATCHED,
+.exec-state-pill.st-READY {
+  color: var(--gold-bright);
+  background: var(--gold-soft);
+  border-color: var(--gold-border-soft);
+}
+
+.exec-state-pill.st-MILESTONE_ACTIVE,
+.exec-state-pill.st-TECH_ACCEPTED {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: rgba(108, 184, 140, 0.38);
+}
+
+.exec-state-pill.st-TECH_REJECTED,
+.exec-state-pill.st-ABANDONED {
+  color: #e69c8b;
+  background: var(--danger-soft);
+  border-color: rgba(196, 90, 69, 0.45);
+}
+
+.exec-roster-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.exec-roster-card {
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.exec-roster-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+  min-width: 0;
+}
+
+.exec-roster-line code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.exec-roster-k {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(212, 180, 117, 0.14);
+  color: var(--gold);
+  flex: 0 0 auto;
+}
+
+.exec-event-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.exec-event-list li {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
+.exec-event-list time {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* ── 人工检验与多模态实物预览工作台 ── */
+.exec-inspect-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 11px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+}
+
+.exec-inspect-stats,
+.exec-inspect-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.exec-inspect-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--text-sub);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.exec-inspect-chip.is-alert {
+  color: var(--gold-deep);
+  background: var(--gold-soft);
+  border-color: var(--gold-line);
+}
+
+.exec-inspect-chip.is-ok {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: rgba(45, 134, 90, 0.25);
+}
+
+.is-active-filter {
+  border-color: var(--gold) !important;
+  color: var(--gold-deep) !important;
+  background: var(--gold-soft) !important;
+  font-weight: 600;
+}
+
+.exec-item.is-pending-human {
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px var(--gold-soft), var(--shadow-sm);
+}
+
+.exec-state-pill.st-PENDING_GOD {
+  background: var(--gold-soft);
+  color: var(--gold-deep);
+  border-color: var(--gold-line);
+}
+
+.exec-state-pill.st-APPROVED {
+  background: var(--ok-soft);
+  color: var(--ok);
+  border-color: rgba(45, 134, 90, 0.25);
+}
+
+.exec-state-pill.st-EXECUTING,
+.exec-state-pill.st-SCREENING {
+  background: var(--steel-soft);
+  color: var(--steel);
+  border-color: rgba(47, 108, 163, 0.25);
+}
+
+.exec-state-pill.st-REJECTED_BY_GOD,
+.exec-state-pill.st-SCREEN_REJECTED {
+  background: rgba(196, 61, 61, 0.09);
+  color: var(--danger);
+  border-color: rgba(196, 61, 61, 0.25);
+}
+
+.exec-run-trace {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.exec-trace-pill {
+  color: var(--text-sub);
+}
+
+.exec-trace-pill code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+}
+
+.exec-trace-pill.is-ok {
+  color: var(--ok);
+  font-weight: 600;
+}
+
+.exec-trace-pill.is-warn {
+  color: var(--gold-deep);
+  font-weight: 600;
+}
+
+.exec-trace-time {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.exec-trace-summary {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+
+.exec-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.exec-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.exec-preview-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 132px;
+  max-height: 190px;
+  border-radius: 8px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  padding: 8px;
+}
+
+.exec-preview-stage img {
+  max-width: 100%;
+  max-height: 170px;
+  object-fit: contain;
+  display: block;
+}
+
+.is-checker {
+  background-color: #f3f0ea;
+  background-image:
+    linear-gradient(45deg, rgba(28, 25, 23, 0.05) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(28, 25, 23, 0.05) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(28, 25, 23, 0.05) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(28, 25, 23, 0.05) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.exec-preview-audio-box audio {
+  width: 100%;
+  height: 34px;
+  margin-top: 6px;
+}
+
+.exec-preview-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.exec-preview-name small {
+  font-weight: 400;
+  color: var(--text-muted);
+  margin-left: 4px;
+}
+
+.exec-preview-snippet {
+  margin: 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-sub);
+  max-height: 118px;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.exec-preview-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: auto;
+}
+
+.exec-human-verdict {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--gold-soft);
+  border: 1px solid var(--gold-line);
+}
+
+.exec-modal-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 260px;
+  max-height: 65vh;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  overflow: auto;
+}
+
+.exec-modal-stage img {
+  max-width: 100%;
+  max-height: 60vh;
+  object-fit: contain;
+}
+
+.exec-modal-code {
+  margin: 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  max-height: 62vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.exec-modal-iframe-wrap {
+  width: 100%;
+  height: 62vh;
+  border-radius: 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: #fff;
+}
+
+.exec-modal-iframe-wrap iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+@media (max-width: 1180px) {
+  .exec-kpi-strip,
+  .exec-roster-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .exec-kpi-strip,
+  .exec-roster-grid {
+    grid-template-columns: 1fr;
+  }
+}

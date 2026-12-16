@@ -6,6 +6,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
+import os
 from pathlib import Path
 import re
 import threading
@@ -188,7 +189,14 @@ class StandaloneExecutionRuntime:
         if remote_cfg:
             remote = ExecutionSpool(remote_cfg, self.base_dir)
         elif self.config.get("execution_http_bridge"):
-            remote = HttpProtocolRemote(self.state_root)
+            raw_shared = str(self.config.get("shared_blob_dir") or os.environ.get("SE_SHARED_BLOB_DIR") or "").strip()
+            if raw_shared:
+                shared_path = Path(raw_shared)
+                if not shared_path.is_absolute():
+                    shared_path = (self.base_dir / shared_path).resolve()
+                remote = HttpProtocolRemote(self.state_root, blob_root=shared_path, shared_blob_mode=True)
+            else:
+                remote = HttpProtocolRemote(self.state_root)
         else:
             remote = None
 
@@ -451,6 +459,25 @@ class StandaloneExecutionRuntime:
             session, _ = self._require_project(project_id)
             return self.service.read_events(session, since_seq)
 
+    def get_artifact_file(
+        self,
+        project_id: str,
+        *,
+        group_id: str,
+        task_id: str,
+        rel_path: str,
+        version: Optional[int] = None,
+    ) -> Tuple[bytes, str]:
+        with self._lock:
+            session, _ = self._require_project(project_id)
+            return self.service.read_artifact_file(
+                session,
+                group_id=group_id,
+                task_id=task_id,
+                rel_path=rel_path,
+                version=version,
+            )
+
     def emit_status_report(self, project_id: str) -> Dict[str, Any]:
         with self._lock:
             session, bundle = self._require_project(project_id)
@@ -464,6 +491,19 @@ class StandaloneExecutionRuntime:
 
     def receive_protocol(self, project_id: str, event: Any, attachment: Any) -> Dict[str, Any]:
         with self._lock:
+            existing = self._sessions.get(project_id)
+            ev_spec = event.get("spec_version") if isinstance(event, dict) else None
+            if (existing is None or (ev_spec and existing.spec_version != ev_spec)) and isinstance(attachment, dict):
+                raw_hdir = attachment.get("handoff_dir")
+                if isinstance(raw_hdir, str) and raw_hdir.strip():
+                    hpath = Path(raw_hdir).resolve()
+                    if hpath.is_dir() and (hpath / "manifest.json").is_file():
+                        loaded = self.load_handoff(hpath)
+                        if loaded.project_id != project_id:
+                            raise OrchestratorError(
+                                "ERR_EXEC_CONFLICT",
+                                f"E1 派单附带的 handoff 项目 ID ({loaded.project_id}) 与目标项目 ({project_id}) 不一致。",
+                            )
             session, bundle = self._require_project(project_id)
             return self.service.receive_protocol_event(session, bundle, event, attachment)
 
@@ -559,7 +599,17 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if raw_path == "/api/health":
-                self._send_json(200, {"ok": True, "layer": "execution_plane", "projects": rt.list_projects()})
+                remote = rt.service.remote
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "layer": "execution_plane",
+                        "projects": rt.list_projects(),
+                        "shared_blob_mode": bool(getattr(remote, "shared_blob_mode", False)),
+                        "blob_root": str(remote.blob_store.root) if getattr(remote, "blob_store", None) else None,
+                    },
+                )
                 return
             if raw_path in ("/", "/execution", "/screen"):
                 self.send_response(302)
@@ -591,6 +641,36 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings", path)
             if m:
                 self._send_json(200, rt.ai_settings(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/artifact-file", path)
+            if m:
+                gid = (qs.get("group_id") or [""])[0]
+                tid = (qs.get("task_id") or [""])[0]
+                rel_file = (qs.get("path") or [""])[0]
+                ver_raw = (qs.get("version") or [""])[0]
+                ver = int(ver_raw) if ver_raw.isdigit() else None
+                if not gid or not tid or not rel_file:
+                    self._send_error_json(400, "ERR_SCHEMA_INVALID", "缺少 group_id / task_id / path 参数。")
+                    return
+                raw, mime = rt.get_artifact_file(
+                    m.group(1),
+                    group_id=gid,
+                    task_id=tid,
+                    rel_path=rel_file,
+                    version=ver,
+                )
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Accept-Ranges", "bytes")
+                if mime.startswith("image/svg+xml"):
+                    self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                elif mime.startswith("text/html"):
+                    self.send_header("Content-Security-Policy", "sandbox allow-scripts")
+                self.end_headers()
+                self.wfile.write(raw)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/checks", path)

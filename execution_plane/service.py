@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from typing import Optional, Tuple
 from uuid import UUID, uuid4
 
 from se_contracts.budget import BudgetGuard
@@ -789,8 +790,13 @@ class ExecutionService:
                     item["artifact"] = {
                         **current,
                         "files": [
-                            {"path": f["path"], "sha256": f["sha256"],
-                             "preview": f["text"][:6000] if "text" in f else f'二进制产物 · {f["bytes"]} 字节'}
+                            {
+                                "path": f["path"],
+                                "sha256": f["sha256"],
+                                "bytes": int(f.get("bytes") or len((f.get("text") or "").encode("utf-8"))),
+                                "kind": self._classify_artifact_file(f["path"], has_text=("text" in f)),
+                                "preview": f["text"][:6000] if "text" in f else f'二进制产物 · {f.get("bytes", 0)} 字节',
+                            }
                             for f in current["files"]
                         ],
                     }
@@ -1863,7 +1869,9 @@ class ExecutionService:
                     raw_artifacts = {tid: item["versions"][-1] for tid, item in group["items"].items()}
                     if getattr(self.remote, "blob_store", None) is not None:
                         raw_artifacts = externalize_package_artifacts(
-                            {"items": raw_artifacts}, self.remote.blob_store
+                            {"items": raw_artifacts},
+                            self.remote.blob_store,
+                            force_external=bool(getattr(self.remote, "shared_blob_mode", False)),
                         )["items"]
                     attachment = {"artifacts": raw_artifacts}
                 self._emit(db, key, group, "task_package_delivered", group["delivery"], actor="human_director",
@@ -1962,6 +1970,77 @@ class ExecutionService:
             }
             self._emit(db, key, None, "execution_status_report", report, source="execution", actor="execution")
             return report
+
+    @staticmethod
+    def _classify_artifact_file(path: str, *, has_text: bool) -> str:
+        low = str(path or "").lower()
+        if low.endswith((".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif")):
+            return "image"
+        if low.endswith((".wav", ".mp3", ".ogg", ".flac", ".m4a")):
+            return "audio"
+        if low.endswith((".html", ".htm")):
+            return "html"
+        if low.endswith((".ts", ".tsx", ".js", ".jsx", ".py", ".cs", ".cpp", ".gd", ".glsl", ".css", ".json", ".yaml", ".yml")):
+            return "code"
+        if has_text or low.endswith((".md", ".txt", ".csv", ".xml")):
+            return "text"
+        return "binary"
+
+    def read_artifact_file(
+        self,
+        session,
+        *,
+        group_id: str,
+        task_id: str,
+        rel_path: str,
+        version: Optional[int] = None,
+    ) -> Tuple[bytes, str]:
+        """Read raw bytes + MIME type for a produced artifact file so the UI can visually inspect/play it."""
+        import mimetypes
+
+        key = (session.project_id, session.spec_version)
+        with closing(self._connect()) as db:
+            plan = self._load(db, key)
+            if not plan:
+                raise OrchestratorError("ERR_NOT_FOUND", "当前项目尚未生成执行计划。")
+            group = (plan.get("dispatched") or {}).get(group_id)
+            if not group:
+                raise OrchestratorError("ERR_NOT_FOUND", f"未找到已派发任务组: {group_id}")
+            item = (group.get("items") or {}).get(task_id)
+            if not item:
+                raise OrchestratorError("ERR_NOT_FOUND", f"未找到任务项: {task_id}")
+            versions = item.get("versions") or []
+            if not versions:
+                raise OrchestratorError("ERR_NOT_FOUND", f"任务 {task_id} 尚未产出文件。")
+            target_art = None
+            if version is not None:
+                target_art = next((v for v in versions if int(v.get("version") or 0) == int(version)), None)
+            if target_art is None:
+                target_art = versions[-1]
+            entry = next((f for f in (target_art.get("files") or []) if f.get("path") == rel_path), None)
+            if not entry:
+                raise OrchestratorError("ERR_NOT_FOUND", f"未找到产出文件: {rel_path}")
+            blob_store = getattr(self.remote, "blob_store", None)
+            raw = artifact_bytes(entry, blob_store=blob_store)
+            low = rel_path.lower()
+            if low.endswith(".svg"):
+                mime = "image/svg+xml; charset=utf-8"
+            elif low.endswith(".wav"):
+                mime = "audio/wav"
+            elif low.endswith(".png"):
+                mime = "image/png"
+            elif low.endswith((".jpg", ".jpeg")):
+                mime = "image/jpeg"
+            elif low.endswith(".webp"):
+                mime = "image/webp"
+            elif low.endswith((".html", ".htm")):
+                mime = "text/html; charset=utf-8"
+            elif low.endswith((".json", ".yaml", ".yml", ".ts", ".js", ".py", ".md", ".txt", ".css")):
+                mime = "text/plain; charset=utf-8"
+            else:
+                guessed, _ = mimetypes.guess_type(rel_path)
+                mime = guessed or "application/octet-stream"
+            return raw, mime
 
     def screen_snapshot(self, session, bundle) -> dict:
         snap = self.snapshot(session, bundle)

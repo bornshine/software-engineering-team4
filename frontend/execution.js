@@ -5,12 +5,13 @@ const executionBoard = (() => {
     QUEUED: "待开始", EXECUTING: "制作中", SUBMITTED: "已提交", SCREENING: "审核中",
     SCREEN_REJECTED: "待修正", PENDING_GOD: "待你审核", APPROVED: "已通过", REJECTED_BY_GOD: "已退回",
     BLOCKED: "等待前置", FROZEN: "已暂停", WAITING_DISPOSITION: "待处理", ABANDONED: "已放弃",
-    READY: "可开始", DISPATCHED: "进行中", OWNERSHIP_BLOCKED: "已由排程接管", WAITING_AUTHORIZATION: "等待前置完成",
-    DELIVERED: "已提交交付", TECH_ACCEPTED: "检验通过", TECH_REJECTED: "检验未通过", MILESTONE_ACTIVE: "已交付完成",
-    system: "程序", narrative: "叙事", art: "美术", audio: "音频",
+    READY: "可开始", DISPATCHED: "执行中", OWNERSHIP_BLOCKED: "已由排程接管", WAITING_AUTHORIZATION: "等待编排授权",
+    DELIVERED: "已交付待验", TECH_ACCEPTED: "验收通过", TECH_REJECTED: "验收未通过", MILESTONE_ACTIVE: "已合入生效",
+    tech: "基础工程", system: "程序系统", narrative: "剧情叙事", art: "2D 美术", audio: "音频声景",
   };
+  const DISC_SUIT = { tech: "★", system: "⬡", narrative: "✦", art: "◈", audio: "♪" };
   const actionLabels = {
-    dispatch: "开始本组制作", autorun: "✦ 一键执行并交付本组", claim: "开始制作", submit: "生成并提交", approve: "批准通过", reject: "退回修改",
+    dispatch: "开始本组制作", autorunreview: "▶ 运行生产（停在人工检验）", autorun: "⚡ 自动通过并交付", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
     revoke: "撤销批准", candidate: "打包待交付", deliver: "确认交付",
     receive: "运行集成检查", activate: "确认完成生效",
     rejectpackage: "退回任务包", rejectmilestone: "退回重验", resolve: "确认处理",
@@ -20,6 +21,8 @@ const executionBoard = (() => {
   let visible = false;
   let selection;
   let snapshot;
+  let aiRoster = null;
+  let recentEvents = [];
   let stream;
   let selectedGroupId;
   let live = false;
@@ -33,12 +36,41 @@ const executionBoard = (() => {
   let discipline = "";
   let query = "";
   let pendingOnly = false;
+  let producedOnly = false;
 
   const selected = (project, version) => project
     ? { project, version: version || null, url: `/api/projects/${encodeURIComponent(project)}/execution` }
     : null;
 
   const activeGroup = () => snapshot?.groups[selectedGroupId];
+
+  function artifactFileUrl(groupId, taskId, relPath, version) {
+    if (!selection) return "";
+    const qs = new URLSearchParams({
+      group_id: groupId,
+      task_id: taskId,
+      path: relPath,
+    });
+    if (version != null) qs.set("version", String(version));
+    return `${withApiBase(selection.url)}/artifact-file?${qs.toString()}`;
+  }
+
+  function formatBytes(n) {
+    const num = Number(n || 0);
+    if (num < 1024) return `${num} B`;
+    if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+    return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function classifyFile(file) {
+    if (file.kind) return file.kind;
+    const low = String(file.path || "").toLowerCase();
+    if (/\.(svg|png|jpg|jpeg|webp|gif)$/.test(low)) return "image";
+    if (/\.(wav|mp3|ogg|flac|m4a)$/.test(low)) return "audio";
+    if (/\.(html|htm)$/.test(low)) return "html";
+    if (/\.(ts|tsx|js|jsx|py|cs|cpp|gd|css|json|yaml|yml)$/.test(low)) return "code";
+    return "text";
+  }
 
   function close() {
     visible = false;
@@ -58,7 +90,7 @@ const executionBoard = (() => {
   function sync(project, version) {
     if (!visible) return;
     const next = selected(project, version);
-    if (next && selection?.project === project && selection.version === version) {
+    if (next && selection?.project === project && (!version || selection.version === version)) {
       if (!stream) connect();
       void refresh();
       return;
@@ -67,6 +99,8 @@ const executionBoard = (() => {
     stream = null;
     selection = next;
     snapshot = null;
+    aiRoster = null;
+    recentEvents = [];
     selectedGroupId = null;
     live = busy = false;
     error = notice = "";
@@ -74,8 +108,9 @@ const executionBoard = (() => {
     drafts.clear();
     discipline = query = "";
     pendingOnly = false;
+    producedOnly = false;
     render();
-    if (selection) void refresh();
+    if (selection) void refresh(true);
   }
 
   function connect() {
@@ -91,12 +126,25 @@ const executionBoard = (() => {
     connection.onerror = () => {
       if (stream !== connection) return;
       live = false;
-      status.textContent = "状态同步重连中…";
       void refresh();
     };
     connection.addEventListener("execution", (event) => {
-      if (selection === current && Number(event.lastEventId) > (snapshot?.last_event_seq ?? 0)) void refresh();
+      if (selection === current && Number(event.lastEventId) > (snapshot?.last_event_seq ?? 0)) void refresh(true);
     });
+  }
+
+  async function refreshAux(current) {
+    try {
+      const [aiData, evData] = await Promise.all([
+        apiGet(`${current.url}/ai-settings`).catch(() => null),
+        apiGet(`${current.url}/events?since_seq=0`).catch(() => null),
+      ]);
+      if (current !== selection) return;
+      if (aiData?.roster) aiRoster = aiData.roster;
+      if (Array.isArray(evData?.events)) recentEvents = evData.events.slice(-24).reverse();
+    } catch {
+      /* ignore aux errors */
+    }
   }
 
   async function refresh(force = false) {
@@ -107,7 +155,7 @@ const executionBoard = (() => {
       if (current !== selection || !visible || (current.version && data.spec_version !== current.version)) return;
       if (!current.version && data.spec_version) current.version = data.spec_version;
       if (snapshot && data.last_event_seq < snapshot.last_event_seq) return;
-      if (force || !snapshot || data.last_event_seq > snapshot.last_event_seq
+      const changed = force || !snapshot || data.last_event_seq > snapshot.last_event_seq
           || data.mutable !== snapshot.mutable || data.can_dispatch !== snapshot.can_dispatch
           || data.dispatch_blocker !== snapshot.dispatch_blocker
           || data.worker_mode !== snapshot.worker_mode
@@ -116,13 +164,12 @@ const executionBoard = (() => {
           || JSON.stringify(data.capacity.slots) !== JSON.stringify(snapshot.capacity.slots)
           || data.capacity.pending_review.count !== snapshot.capacity.pending_review.count
           || JSON.stringify(data.capacity.budget) !== JSON.stringify(snapshot.capacity.budget)
-          || JSON.stringify(data.plan.groups) !== JSON.stringify(snapshot.plan.groups)) {
+          || JSON.stringify(data.plan.groups) !== JSON.stringify(snapshot.plan.groups);
+      if (changed) {
         snapshot = data;
+        await refreshAux(current);
         render();
         emitL3Summary();
-      } else {
-        const age = board.querySelector("[data-review-age]");
-        if (age) age.textContent = reviewAge(data.capacity.pending_review);
       }
       connect();
     } catch (err) {
@@ -158,137 +205,354 @@ const executionBoard = (() => {
 
   const btn = (action, task = "", muted = false) =>
     `<button type="button" class="${muted ? "quiet-btn btn-xs" : "primary-btn btn-xs"}" data-exec-action="${action}" data-task="${esc(task)}"
-       ${busy || (!["dispatch", "sync", "autorun"].includes(action) && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
+       ${busy || (!["dispatch", "sync", "autorun", "autorunreview"].includes(action) && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
 
-  function reviewAge(queue) {
-    const age = queue.oldest_seconds;
-    if (age === null) return queue.count ? "历史待批年龄未记录" : "当前无待批件";
-    const duration = age < 60 ? `${Math.floor(age)} 秒` : age < 3600 ? `${Math.floor(age / 60)} 分钟` : `${Math.floor(age / 3600)} 小时`;
-    return `已记录最早等待 ${duration}${queue.unknown_age_count ? ` · ${queue.unknown_age_count} 件年龄未记录` : ""}`;
-  }
-
-  function renderCapacity() {
-    const { budget } = snapshot.capacity;
-    return budget.blocked ? `<div class="exec-error" role="alert">${esc(budget.reason)}</div>` : "";
-  }
-
-  function renderPlan() {
-    const { plan } = snapshot;
-    const intro = snapshot.remote_role !== "execution" && {
-      tech_task: ["请先在「制作排程」完成基础工程搭建。", "wave", "启动工程搭建"],
-      resume: ["当前制作已暂停。", "resume", "继续制作"],
-      project_gate: ["请先在「制作排程」确认技术方案。", "g1", "前往确认"],
-    }[snapshot.dispatch_blocker];
-    return `<section class="exec-plan" aria-label="产出分组">
-      <div class="exec-between">
-        <h2>产出分组</h2>
-        <div style="display:flex; gap:8px; align-items:center;">
-          ${intro && !plan.error ? `<button class="btn btn-sm" type="button" data-exec-action="${intro[1]}">${intro[2]}</button>` : ""}
-          ${snapshot.worker_mode === "api" && snapshot.can_dispatch ? btn("dispatch") : ""}
-        </div>
-      </div>
-      ${plan.error ? `<p class="exec-error" role="alert">${esc(plan.error)}</p>` : ""}
-      ${!plan.groups.length ? `<p class="exec-note">${esc(intro?.[0] || "当前项目暂无待验收的产出分组，请先在制作排程确认并启动。")}</p>` : ""}
-      <div class="exec-group-list">${plan.groups.map((entry) => `<article class="exec-group" data-group-id="${esc(entry.group_id)}"
-        data-group-state="${esc(entry.status)}">
-        <div class="exec-between"><strong class="exec-id">${esc(entry.group_id)}</strong><span>${esc(labels[entry.status] || entry.status)}</span></div>
-        <p>包含 ${entry.task_ids.length} 项产出任务</p>
-        ${entry.blockers.length ? `<p class="exec-unrun">等待前置分组完成：${esc(entry.blockers.join("、"))}</p>` : ""}
-        ${entry.can_dispatch ? btn("dispatch", entry.group_id) : ""}
-        ${snapshot.groups[entry.group_id] && snapshot.groups[entry.group_id].mutable && !snapshot.groups[entry.group_id].delivery ? btn("autorun", entry.group_id) : ""}
-        ${snapshot.groups[entry.group_id] ? `<button class="quiet-btn btn-xs" type="button" data-exec-action="select"
-          data-task="${esc(entry.group_id)}" aria-pressed="${entry.group_id === selectedGroupId}">查看产出</button>` : ""}
-      </article>`).join("")}</div>
-    </section>`;
-  }
-
-  function overview() {
-    const totals = { total: 0, approved: 0, missing: 0, pending: 0, frozen: 0 };
-    for (const entry of snapshot.plan.groups) {
-      const group = snapshot.groups[entry.group_id];
-      totals.total += entry.expected_items;
-      if (entry.status === "FROZEN") totals.frozen++;
-      if (!group) totals.missing += entry.expected_items;
+  function computeTotals() {
+    const totals = { total: 0, approved: 0, missing: 0, pending: 0, executing: 0, authorized: 0, active: 0 };
+    for (const entry of snapshot.plan.groups || []) {
+      const group = snapshot.groups?.[entry.group_id];
+      totals.total += entry.expected_items || 0;
+      if (group) totals.authorized++;
+      if (entry.status === "MILESTONE_ACTIVE") totals.active++;
+      if (!group) totals.missing += entry.expected_items || 0;
       for (const row of group?.progress || []) {
-        for (const field of ["approved", "missing", "pending"]) totals[field] += row[field];
+        totals.approved += row.approved || 0;
+        totals.missing += row.missing || 0;
+        totals.pending += row.pending || 0;
+        totals.executing += row.executing || 0;
       }
     }
-    return `<section class="exec-overview"><h2>产出验收总览</h2><dl class="exec-rollup">
-      <div><dt>已通过 / 总计</dt><dd>${totals.approved} / ${totals.total}</dd></div>
-      <div><dt>待你审核</dt><dd>${totals.pending}</dd></div><div><dt>待产出</dt><dd>${totals.missing}</dd></div>
-      </dl></section>`;
+    totals.pct = totals.total ? Math.round((totals.approved / totals.total) * 100) : 0;
+    return totals;
+  }
+
+  /* 1. 顶部 4 格可视化 KPI（与第二层制作排程 1:1 对齐） */
+  function renderKpiStrip(totals) {
+    const cap = snapshot.capacity || {};
+    const slots = cap.slots || {};
+    const totalSlot = slots.total || { used: 0, limit: 10 };
+    const slotPct = totalSlot.limit ? Math.round((totalSlot.used / totalSlot.limit) * 100) : 0;
+    const budget = cap.budget || { cost_used: 0, cost_cap: 50, calls_used: 0, calls_cap: 2000 };
+    const costPct = budget.cost_cap ? Math.min(100, Math.round((budget.cost_used / budget.cost_cap) * 100)) : 0;
+    const hasRunnable = Object.values(snapshot.groups || {}).some((g) => g.mutable && !g.delivery);
+    const waitingAuth = (snapshot.plan.groups || []).every((e) => !snapshot.groups?.[e.group_id]);
+
+    return `
+      <section class="exec-kpi-strip" aria-label="执行层实时指标">
+        <div class="kpi-card game-card gold-card">
+          <div class="kpi-head">
+            <span>执行产出进度</span>
+            <strong class="num">${totals.pct}%</strong>
+          </div>
+          <div class="track"><div class="fill fill-gold" style="width:${totals.pct}%"></div></div>
+          <div class="kpi-sub num">已通过 ${totals.approved} / ${totals.total} 项 · 制作中 ${totals.executing} · 待审核 ${totals.pending}</div>
+        </div>
+
+        <div class="kpi-card game-card">
+          <div class="kpi-head">
+            <span>并发工位负载</span>
+            <strong class="num">${totalSlot.used} / ${totalSlot.limit}</strong>
+          </div>
+          <div class="track"><div class="fill fill-steel" style="width:${slotPct}%"></div></div>
+          <div class="kpi-sub num">技术 ${slots.tech?.used ?? 0}/${slots.tech?.limit ?? 2} · 程序 ${slots.system?.used ?? 0}/${slots.system?.limit ?? 4} · 叙事 ${slots.narrative?.used ?? 0}/${slots.narrative?.limit ?? 3} · 美术 ${slots.art?.used ?? 0}/${slots.art?.limit ?? 3}</div>
+        </div>
+
+        <div class="kpi-card game-card">
+          <div class="kpi-head">
+            <span>执行预算与调用</span>
+            <strong class="num">$${Number(budget.cost_used || 0).toFixed(2)}</strong>
+          </div>
+          <div class="track"><div class="fill fill-ok" style="width:${costPct}%"></div></div>
+          <div class="kpi-sub num">已调用 ${budget.calls_used || 0} / ${budget.calls_cap || 2000} 次 · 上限 $${Number(budget.cost_cap || 50).toFixed(0)}</div>
+        </div>
+
+        <div class="kpi-card game-card">
+          <div class="kpi-head">
+            <span>执行控制台 · ${snapshot.worker_mode === "api" ? "实机 AI" : "Mock 仿真"}</span>
+            <strong class="num">${totals.authorized} / ${(snapshot.plan.groups || []).length} 组</strong>
+          </div>
+          <div class="kpi-gate-actions">
+            ${hasRunnable ? `${btn("autorunreview", "")}${btn("autorun", "", true)}` : ""}
+            ${waitingAuth ? `<button type="button" class="primary-btn btn-xs" data-exec-action="g1">← 去第二层确认并派单</button>` : ""}
+            <button type="button" class="quiet-btn btn-xs" data-exec-action="refresh">↻ 刷新</button>
+            <a class="quiet-btn btn-xs" href="/screen/" target="_blank" rel="noopener">进度大屏 ↗</a>
+          </div>
+        </div>
+      </section>
+      ${budget.blocked ? `<div class="exec-error" role="alert">${esc(budget.reason)}</div>` : ""}`;
+  }
+
+  /* 2. 执行层拓扑管线可视化（即使未派单也完整呈现所有执行组、依赖流向与任务节点） */
+  function renderPipelineGraph() {
+    const groups = snapshot.plan.groups || [];
+    if (!groups.length) {
+      return `<section class="game-card exec-section"><p class="exec-note">当前项目暂无执行计划分组，请先在第二层确认技术方案并派单。</p></section>`;
+    }
+
+    // 按拓扑层级分列（第 0 列无前置依赖，后续列按最大前置层级 + 1）
+    const levelMap = new Map();
+    const byId = new Map(groups.map((g) => [g.group_id, g]));
+    const getLevel = (gid, seen = new Set()) => {
+      if (levelMap.has(gid)) return levelMap.get(gid);
+      if (seen.has(gid)) return 0;
+      seen.add(gid);
+      const entry = byId.get(gid);
+      const deps = (entry?.depends_on || []).filter((d) => byId.has(d));
+      const lv = deps.length ? 1 + Math.max(...deps.map((d) => getLevel(d, seen))) : 0;
+      levelMap.set(gid, lv);
+      return lv;
+    };
+    groups.forEach((g) => getLevel(g.group_id));
+    const maxLv = Math.max(0, ...levelMap.values());
+    const cols = Array.from({ length: maxLv + 1 }, () => []);
+    groups.forEach((g) => cols[levelMap.get(g.group_id) || 0].push(g));
+
+    const stageNames = ["阶段 1 · 基础工程搭建", "阶段 2 · 分模块并行生产", "阶段 3 · 下游整合交付"];
+
+    const colsHtml = cols
+      .map(
+        (colEntries, idx) => `
+          <div class="exec-pipe-col">
+            <div class="exec-pipe-col-head">
+              <span>${esc(stageNames[idx] || `阶段 ${idx + 1}`)}</span>
+              <span class="exec-pipe-count">${colEntries.length} 组</span>
+            </div>
+            <div class="exec-pipe-nodes">
+              ${colEntries
+                .map((entry) => {
+                  const liveGroup = snapshot.groups?.[entry.group_id];
+                  const isSelected = entry.group_id === selectedGroupId;
+                  const approved = (liveGroup?.progress || []).reduce((s, r) => s + r.approved, 0);
+                  const total = entry.expected_items || entry.task_ids.length || 1;
+                  const pct = Math.round((approved / total) * 100);
+                  const canAuto = Boolean(liveGroup && liveGroup.mutable && !liveGroup.delivery);
+                  return `
+                    <article class="exec-pipe-node ${isSelected ? "is-selected" : ""}" data-group-id="${esc(entry.group_id)}" data-group-state="${esc(entry.status)}">
+                      <div class="exec-between">
+                        <strong class="exec-id">${esc(entry.group_id)}</strong>
+                        <span class="exec-state-pill st-${esc(entry.status)}">${esc(labels[entry.status] || entry.status)}</span>
+                      </div>
+                      <div class="exec-pipe-meta">
+                        <span>里程碑 <code>${esc(entry.checkpoint || "—")}</code></span>
+                        <span class="num">${approved} / ${total} 通过</span>
+                      </div>
+                      <div class="track" style="margin:6px 0;"><div class="fill fill-gold" style="width:${pct}%"></div></div>
+                      <div class="exec-task-chips">
+                        ${(entry.task_ids || []).map((tid) => `<span class="exec-task-chip">${esc(tid)}</span>`).join("")}
+                      </div>
+                      ${entry.depends_on?.length ? `<div class="exec-pipe-dep">前置：${esc(entry.depends_on.join("、"))}</div>` : ""}
+                      <div class="exec-actions">
+                        ${canAuto ? btn("autorunreview", entry.group_id) : ""}
+                        ${entry.can_dispatch ? btn("dispatch", entry.group_id) : ""}
+                        ${liveGroup ? `<button class="quiet-btn btn-xs" type="button" data-exec-action="select" data-task="${esc(entry.group_id)}">${isSelected ? "当前选中" : "查看与检验"}</button>` : `<button class="quiet-btn btn-xs" type="button" data-exec-action="g1">等待第二层派发 →</button>`}
+                      </div>
+                    </article>`;
+                })
+                .join("")}
+            </div>
+          </div>`
+      )
+      .join(`<div class="exec-pipe-arrow" aria-hidden="true">→</div>`);
+
+    return `
+      <section class="game-card exec-section" aria-label="执行层任务组流向图">
+        <div class="exec-section-head">
+          <div>
+            <h2>执行层产线拓扑 · E1 授权与 E8 交付流向</h2>
+            <p class="exec-note">展示从第二层编排授权（E1）到第三层各执行组生产、审校、打包交付（E8）的完整流水线。</p>
+          </div>
+          <span class="exec-badge-mono">协议 ${esc(snapshot.interface_version || "exec-v2")} · 事件 #${snapshot.last_event_seq || 0}</span>
+        </div>
+        ${snapshot.plan.error ? `<p class="exec-error" role="alert">${esc(snapshot.plan.error)}</p>` : ""}
+        <div class="exec-pipe-board">${colsHtml}</div>
+      </section>`;
+  }
+
+  /* 3. 四工种 AI 执行军团与槽位可视化看板 */
+  function renderAiRosterPanel() {
+    if (!aiRoster) return "";
+    const prodByDisc = {};
+    for (const p of aiRoster.producers || []) {
+      (prodByDisc[p.discipline] = prodByDisc[p.discipline] || []).push(p);
+    }
+    const slots = snapshot.capacity?.slots || {};
+    const discCards = ["system", "narrative", "art", "audio"]
+      .map((disc) => {
+        const prods = prodByDisc[disc] || [];
+        const rev = (aiRoster.reviewers || {})[disc] || {};
+        const sl = slots[disc] || { used: 0, limit: 3 };
+        const prodText = prods
+          .map((p) => `${p.provider === "mock" ? "Mock" : `${p.provider}${p.model ? ` · ${p.model}` : ""}`}`)
+          .join(" / ");
+        const revText = rev.provider === "mock" ? "Mock" : `${rev.provider || "—"}${rev.model ? ` · ${rev.model}` : ""}`;
+        return `
+          <article class="exec-roster-card">
+            <div class="exec-between">
+              <strong>${DISC_SUIT[disc] || "✦"} ${labels[disc]}</strong>
+              <span class="exec-badge-mono">工位 ${sl.used}/${sl.limit}</span>
+            </div>
+            <div class="exec-roster-line"><span class="exec-roster-k">执行</span><code>${esc(prodText || "未配置")}</code></div>
+            <div class="exec-roster-line"><span class="exec-roster-k">审校</span><code>${esc(revText)}</code></div>
+          </article>`;
+      })
+      .join("");
+
+    const disp = aiRoster.dispatch || {};
+    const mrg = aiRoster.merge || {};
+    return `
+      <section class="game-card exec-section" aria-label="执行层 AI 阵容">
+        <div class="exec-section-head">
+          <div>
+            <h2>执行层 AI 生产与异构审校阵容</h2>
+            <p class="exec-note">调度：<code>${esc(disp.provider || "mock")}${disp.model ? ` · ${esc(disp.model)}` : ""}</code> · 合流：<code>${esc(mrg.provider || "mock")}${mrg.model ? ` · ${esc(mrg.model)}` : ""}</code></p>
+          </div>
+          <button type="button" class="quiet-btn btn-xs" data-exec-action="openmodels">调整执行模型 →</button>
+        </div>
+        <div class="exec-roster-grid">${discCards}</div>
+      </section>`;
+  }
+
+  /* 4. 实时执行事件流可视化 */
+  function renderLiveEventsCard() {
+    const eventNames = {
+      group_dispatched: "收到编排授权 · 开启分组",
+      candidate_ready: "已生成待交付候选包",
+      item_authorized: "子项开始制作",
+      candidate_invalidated: "旧交付包已作废",
+      task_package_delivered: "已提交 E8 交付包",
+      task_package_tech_result: "收到第二层验收结果",
+      project_review_result: "里程碑已批准生效",
+      release_delivery_revoked: "已退回修改",
+      artifact_state_changed: "产出状态更新",
+      orchestrator_notice: "编排同步通知",
+    };
+    const rows = recentEvents.slice(0, 10);
+    return `
+      <section class="game-card exec-section" aria-label="实时执行事件流">
+        <div class="exec-section-head">
+          <h2>执行层实时动态（最近 ${rows.length} 条）</h2>
+          <span class="exec-badge-mono">${live ? "● SSE 实时在线" : "○ 轮询同步中"}</span>
+        </div>
+        ${
+          rows.length
+            ? `<ol class="exec-event-list">${rows
+                .map(
+                  (ev) => `
+                    <li>
+                      <span class="exec-badge-mono">#${ev.seq}</span>
+                      <span>${esc(
+                        ev.event_type === "artifact_state_changed"
+                          ? `${ev.payload?.task_id || ""} → ${labels[ev.payload?.to_state] || ev.payload?.to_state || ""}`
+                          : eventNames[ev.event_type] || ev.event_type
+                      )}</span>
+                      <time>${esc(ev.emitted_at ? new Date(ev.emitted_at).toLocaleTimeString() : "")}</time>
+                    </li>`
+                )
+                .join("")}</ol>`
+            : `<p class="exec-note">尚无执行事件。在「制作排程」确认 G1 技术方案并点击「开始制作」后，首批任务将实时流转至此。</p>`
+        }
+      </section>`;
   }
 
   function render() {
     clearTimeout(leaseTimer);
-    status.textContent = busy ? "正在处理…" : notice || "";
+    status.textContent = busy ? "正在执行操作…" : notice || "";
     const openDetails = new Set([...board.querySelectorAll("details[open]")].map((d) => d.dataset.details));
-    const errorBox = error ? `<div class="exec-error" role="alert">${esc(error)}
-      <button type="button" class="btn btn-sm" data-exec-action="refresh">重试</button></div>` : "";
+    const errorBox = error
+      ? `<div class="exec-error" role="alert">${esc(error)} <button type="button" class="quiet-btn btn-xs" data-exec-action="refresh">重试</button></div>`
+      : "";
     if (!snapshot) {
-      board.innerHTML = errorBox || `<div class="exec-empty">${selection ? "正在加载产出内容…" : "请选择项目。"}</div>`;
+      board.innerHTML = errorBox || `<div class="exec-empty">${selection ? "正在加载执行层实时状态…" : "请选择项目。"}</div>`;
       return;
     }
-    if (!activeGroup()) selectedGroupId = Object.keys(snapshot.groups)[0] || null;
+    if (!activeGroup()) selectedGroupId = Object.keys(snapshot.groups || {})[0] || null;
     const group = activeGroup();
+    const totals = computeTotals();
+
     if (EXECUTION_SUMMARY) {
-      board.innerHTML = `${errorBox}${overview()}<div class="exec-plan"><button class="btn btn-emerald" data-exec-action="openexecution">进入产出验收</button>
-        ${snapshot.plan.groups.map((entry) => `<p><strong>${esc(entry.group_id)}</strong> · ${labels[entry.status] || esc(entry.status)}</p>`).join("")}</div>`;
+      board.innerHTML = `${errorBox}${renderKpiStrip(totals)}${renderPipelineGraph()}`;
       return;
     }
-    const plan = overview() + renderCapacity() + renderPlan();
+
+    const topVisuals = renderKpiStrip(totals) + renderPipelineGraph() + renderAiRosterPanel();
+
     if (!group) {
-      board.innerHTML = `${errorBox}${plan}`;
+      board.innerHTML = `${errorBox}${topVisuals}${renderLiveEventsCard()}`;
       for (const detail of board.querySelectorAll("details")) detail.open = openDetails.has(detail.dataset.details);
       return;
     }
-    const matches = (item) => (!discipline || item.discipline === discipline) && (!pendingOnly || item.state === "PENDING_GOD")
+
+    const allItems = Object.values(group.items);
+    const pendingCount = allItems.filter((it) => it.state === "PENDING_GOD").length;
+    const producedCount = allItems.filter((it) => Boolean(it.artifact)).length;
+    const approvedCount = allItems.filter((it) => it.state === "APPROVED").length;
+
+    const matches = (item) =>
+      (!discipline || item.discipline === discipline)
+      && (!pendingOnly || item.state === "PENDING_GOD")
+      && (!producedOnly || Boolean(item.artifact))
       && (!query || `${item.task_id} ${item.title} ${item.req_id}`.toLowerCase().includes(query.toLowerCase()));
-    const filtered = Boolean(query || pendingOnly || discipline);
-    const items = Object.values(group.items).filter(matches);
-    const deadlines = Object.values(snapshot.groups).flatMap((record) => Object.values(record.items)).flatMap((item) => [
-      item.claim ? item.claim.expires_at * 1000 : 0,
-      item.blocking && !item.blocking.resolved_at && !item.blocking.frozen_at ? item.blocking.freeze_due_at * 1000 : 0,
-    ]).filter((deadline) => deadline > Date.now());
-    if (deadlines.length) leaseTimer = setTimeout(() => void refresh(true),
-      Math.min(2147483647, Math.max(0, Math.min(...deadlines) - Date.now() + 250)));
-    const totals = group.progress.reduce((sum, row) => ({
-      approved: sum.approved + row.approved, total: sum.total + row.total,
-      pending: sum.pending + row.pending, missing: sum.missing + row.missing,
-    }), { approved: 0, total: 0, pending: 0, missing: 0 });
-    board.innerHTML = `${errorBox}${plan}
-      <section class="exec-overview">
-        <div>
-          <p class="exec-id">${esc(group.group_id)} · ${esc(snapshot.spec_version)}</p>
-          <h1>当前分组产出</h1>
+    const items = allItems.filter(matches);
+    const deadlines = Object.values(snapshot.groups)
+      .flatMap((record) => Object.values(record.items))
+      .flatMap((item) => [
+        item.claim ? item.claim.expires_at * 1000 : 0,
+        item.blocking && !item.blocking.resolved_at && !item.blocking.frozen_at ? item.blocking.freeze_due_at * 1000 : 0,
+      ])
+      .filter((deadline) => deadline > Date.now());
+    if (deadlines.length) {
+      leaseTimer = setTimeout(
+        () => void refresh(true),
+        Math.min(2147483647, Math.max(0, Math.min(...deadlines) - Date.now() + 250))
+      );
+    }
+
+    board.innerHTML = `${errorBox}${topVisuals}
+      <section class="game-card exec-section" aria-label="人工检验与产出工作台">
+        <div class="exec-section-head">
+          <div>
+            <h2>人工检验与产出工作台 · ${esc(group.group_id)}（${esc(snapshot.spec_version)}）</h2>
+            <p class="exec-note">${group.mutable ? "点击「运行生产（停在人工检验）」让 AI 跑出代码/图片/音频并停在待审核状态，逐项查看实物效果后再点「批准通过」或「退回修改」。" : (group.abandoned ? "本组已放弃。" : "本组已交付，下方可继续查看全部历史产出与检验记录。")}</p>
+          </div>
+          <div class="exec-actions" style="margin:0;">
+            ${group.mutable && !group.delivery ? `${btn("autorunreview", group.group_id)}${btn("autorun", group.group_id, true)}` : ""}
+          </div>
         </div>
-        <dl class="exec-rollup">
-          <div><dt>已通过 / 总计</dt><dd>${totals.approved} <small>/ ${totals.total}</small></dd></div>
-          <div><dt>待你审核</dt><dd>${totals.pending}</dd></div>
-          <div><dt>待产出</dt><dd>${totals.missing}</dd></div>
-        </dl>
+
+        <div class="exec-inspect-bar">
+          <div class="exec-inspect-stats">
+            <span class="exec-inspect-chip ${pendingCount ? "is-alert" : ""}">待你检验 <strong>${pendingCount}</strong></span>
+            <span class="exec-inspect-chip">已产出可预览 <strong>${producedCount}</strong> / ${allItems.length}</span>
+            <span class="exec-inspect-chip is-ok">已批准通过 <strong>${approvedCount}</strong></span>
+          </div>
+          <div class="exec-inspect-filters">
+            <button type="button" class="quiet-btn btn-xs ${!pendingOnly && !producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="all">全部 (${allItems.length})</button>
+            <button type="button" class="quiet-btn btn-xs ${pendingOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="pending">🔍 仅看待你检验 (${pendingCount})</button>
+            <button type="button" class="quiet-btn btn-xs ${producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="produced">📦 已有产出 (${producedCount})</button>
+          </div>
+        </div>
+
+        <div class="exec-disciplines">${group.progress.map(renderProgress).join("")}</div>
+        <form class="exec-tools" data-exec-filter style="margin-top:12px;">
+          <label>分工 <select name="discipline"><option value="">全部</option>${[...new Set(snapshot.plan.groups.flatMap((entry) => entry.disciplines_present || []))]
+            .map((id) => `<option value="${esc(id)}" ${id === discipline ? "selected" : ""}>${labels[id] || id}</option>`).join("")}</select></label>
+          <label>搜索 <input name="query" value="${esc(query)}" placeholder="任务编号或名称"></label>
+          <label><input name="pending" type="checkbox" ${pendingOnly ? "checked" : ""}> 仅看待检验</label>
+          <button class="quiet-btn btn-xs" type="submit">筛选</button>
+        </form>
+        <div class="exec-layout">
+          <section aria-labelledby="execution-items-title">
+            <h2 id="execution-items-title">产出实物预览与人工检验</h2>
+            ${items.map(renderItem).join("") || '<p class="exec-note">当前筛选条件下没有任务项。</p>'}
+          </section>
+          <section aria-labelledby="execution-delivery-title">
+            <h2 id="execution-delivery-title">E8 打包与里程碑交付</h2>
+            ${renderDelivery(group)}
+          </section>
+        </div>
       </section>
-      ${group.mutable ? "" : `<p class="exec-note">${group.abandoned ? "本组已放弃。" : "本组已完成，当前仅供查看。"}</p>`}
-      <div class="exec-disciplines">${group.progress.map(renderProgress).join("")}</div>
-      <form class="exec-tools" data-exec-filter>
-        <label>分工 <select name="discipline"><option value="">全部</option>${[...new Set(snapshot.plan.groups.flatMap((entry) => entry.disciplines_present || []))]
-          .map((id) => `<option value="${esc(id)}" ${id === discipline ? "selected" : ""}>${labels[id]}</option>`).join("")}</select></label>
-        <label>搜索 <input name="query" value="${esc(query)}" placeholder="任务编号或名称"></label>
-        <label><input name="pending" type="checkbox" ${pendingOnly ? "checked" : ""}> 仅看待审核</label>
-        <button class="btn btn-sm" type="submit">筛选</button>
-      </form>
-      ${filtered ? `<div class="exec-tools" aria-label="筛选结果">${Object.values(snapshot.groups).filter((row) => Object.values(row.items).some(matches))
-        .map((row) => `<button class="btn btn-sm" data-exec-action="select" data-task="${esc(row.group_id)}">${esc(row.group_id)} · ${Object.values(row.items).filter(matches).length} 项</button>`).join("") || "没有匹配的产出项。"}</div>` : ""}
-      <div class="exec-layout">
-        <section aria-labelledby="execution-items-title">
-          <h2 id="execution-items-title">产出内容与审核</h2>
-          ${items.map(renderItem).join("") || '<p class="exec-note">当前分组没有匹配的产出项。</p>'}
-        </section>
-        <section aria-labelledby="execution-delivery-title">
-          <h2 id="execution-delivery-title">打包交付</h2>
-          ${renderDelivery(group)}
-        </section>
-      </div>`;
+      ${renderLiveEventsCard()}`;
+
     for (const detail of board.querySelectorAll("details")) {
       detail.open = detail.dataset.details === "resolve" || openDetails.has(detail.dataset.details);
     }
@@ -296,8 +560,8 @@ const executionBoard = (() => {
 
   function renderProgress(row) {
     return `<article class="exec-discipline">
-      <div class="exec-between"><strong>${labels[row.discipline]}</strong><span>${row.approved} / ${row.total} 已通过</span></div>
-      <progress aria-label="${labels[row.discipline]}进度" max="${row.total}" value="${row.approved}"></progress>
+      <div class="exec-between"><strong>${DISC_SUIT[row.discipline] || "✦"} ${labels[row.discipline] || row.discipline}</strong><span>${row.approved} / ${row.total} 已通过</span></div>
+      <progress aria-label="${labels[row.discipline] || row.discipline}进度" max="${Math.max(1, row.total)}" value="${row.approved}"></progress>
       <p>待审核 ${row.pending} · 制作中 ${row.executing} · 待产出 ${row.missing}</p>
       </article>`;
   }
@@ -320,39 +584,163 @@ const executionBoard = (() => {
     } else if (enabled && item.state === "APPROVED" && (item.rigidity === "RIGID" || item.sampled)) {
       actions = btn("revoke", tid, true);
     }
-    const waiting = item.depends_on.filter((dep) => group.items[dep].state !== "APPROVED");
-    return `<article class="exec-item" data-state="${item.state}">
+    const waiting = item.depends_on.filter((dep) => group.items[dep]?.state !== "APPROVED");
+    const isPendingHuman = item.state === "PENDING_GOD";
+    return `<article class="exec-item ${isPendingHuman ? "is-pending-human" : ""}" data-state="${item.state}">
       <div class="exec-between">
-        <div><p class="exec-id">${labels[item.discipline]} · ${esc(tid)}</p><h3>${esc(item.title)}</h3></div>
-        <span class="exec-state">${labels[item.state] || item.state}</span>
+        <div><p class="exec-id">${DISC_SUIT[item.discipline] || "✦"} ${labels[item.discipline] || item.discipline} · ${esc(tid)}</p><h3>${esc(item.title)}</h3></div>
+        <span class="exec-state-pill st-${esc(item.state)}">${labels[item.state] || item.state}</span>
       </div>
       <div class="exec-meta">
-        <span>${artifact ? `第 ${artifact.version} 版` : "尚未生成"}</span>
-        <span>${item.rigidity === "RIGID" ? "需人工审核" : "自动校验"}</span>
+        <span>${artifact ? `第 ${artifact.version} 版 · ${(artifact.files || []).length} 个文件` : "尚未生成"}</span>
+        <span>${item.rigidity === "RIGID" ? "需人工检验" : "自动校验"}</span>
         ${waiting.length ? `<span>等待前置：${esc(waiting.join("、"))}</span>` : ""}
       </div>
+      ${artifact ? renderRunTrace(artifact) : ""}
+      ${artifact ? renderVisualPreview(group.group_id, tid, artifact) : ""}
       ${item.feedback ? `<p class="exec-note">修改意见：${esc(item.feedback)}</p>` : ""}
       ${block ? `<div class="exec-block">
         <p><strong>多次返工待处理</strong></p>
         ${group.mutable ? `<label class="exec-feedback">处理说明<textarea data-review-field="disposition:${esc(tid)}" rows="2" maxlength="2000">${esc(drafts.get(`disposition:${tid}`) || "")}</textarea></label>
           <div class="exec-actions">${btn("retryround", tid)}${btn("abandongroup", tid, true)}</div>` : ""}
       </div>` : ""}
-      <details data-details="${esc(tid)}"><summary>查看验收要求与产出内容</summary>
+      <details data-details="${esc(tid)}"><summary>查看验收标准与自动体检明细（${(item.acceptance_criteria || []).length} 条要求${artifact ? ` · ${(artifact.checks || []).length} 项体检` : ""}）</summary>
         <ul class="exec-evidence">${item.acceptance_criteria.map((ac) =>
           `<li>${esc(ac.text)}</li>`).join("")}</ul>
         ${artifact ? renderEvidence(artifact) : ""}
       </details>
-      ${actions ? `<div class="exec-actions">${actions}</div>` : ""}
+      ${actions ? `<div class="exec-actions ${isPendingHuman ? "exec-human-verdict" : ""}">${actions}</div>` : ""}
     </article>`;
+  }
+
+  function renderRunTrace(artifact) {
+    const checks = artifact.checks || [];
+    const passed = checks.filter((c) => c.result === "PASS").length;
+    const allOk = checks.length > 0 && passed === checks.length;
+    const provider = artifact.worker_provider || (artifact.worker_mode === "mock" ? "mock" : "");
+    const model = artifact.worker_model || artifact.producer || "未记录";
+    const runnerLabel = provider && provider !== "mock" ? `${provider} · ${model}` : `${model}`;
+    const timeStr = artifact.created_at ? new Date(artifact.created_at).toLocaleTimeString() : "";
+    return `
+      <div class="exec-run-trace">
+        <span class="exec-trace-pill">🤖 执行者：<code>${esc(runnerLabel)}</code></span>
+        <span class="exec-trace-pill ${allOk ? "is-ok" : "is-warn"}">${allOk ? "✓" : "!"} 自动体检 ${passed}/${checks.length} 通过</span>
+        ${timeStr ? `<span class="exec-trace-time">产出时间 ${esc(timeStr)}</span>` : ""}
+      </div>
+      ${artifact.summary ? `<p class="exec-trace-summary">${esc(artifact.summary)}</p>` : ""}`;
+  }
+
+  function renderVisualPreview(groupId, taskId, artifact) {
+    const files = artifact.files || [];
+    if (!files.length) return "";
+    const cards = files
+      .map((file) => {
+        const kind = classifyFile(file);
+        const url = artifactFileUrl(groupId, taskId, file.path, artifact.version);
+        const shortName = file.path.split("/").pop() || file.path;
+        const sizeLabel = formatBytes(file.bytes);
+        const inspectBtn = `<button type="button" class="quiet-btn btn-xs" data-exec-action="preview" data-group="${esc(groupId)}" data-task="${esc(taskId)}" data-path="${esc(file.path)}" data-kind="${esc(kind)}" data-version="${esc(artifact.version)}">放大细看</button>`;
+
+        if (kind === "image") {
+          return `
+            <div class="exec-preview-card kind-image">
+              <div class="exec-preview-stage is-checker">
+                <img src="${esc(url)}" alt="${esc(shortName)}" loading="lazy" />
+              </div>
+              <div class="exec-preview-foot">
+                <div class="exec-preview-name" title="${esc(file.path)}">🎨 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+                ${inspectBtn}
+              </div>
+            </div>`;
+        }
+        if (kind === "audio") {
+          return `
+            <div class="exec-preview-card kind-audio">
+              <div class="exec-preview-audio-box">
+                <div class="exec-preview-name" title="${esc(file.path)}">🎵 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+                <audio controls preload="metadata" src="${esc(url)}"></audio>
+              </div>
+              <div class="exec-preview-foot">
+                <a class="quiet-btn btn-xs" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开 ↗</a>
+              </div>
+            </div>`;
+        }
+        if (kind === "html") {
+          return `
+            <div class="exec-preview-card kind-html">
+              <div class="exec-preview-code-box">
+                <div class="exec-preview-name" title="${esc(file.path)}">🌐 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+                <p class="exec-note" style="margin:4px 0 0;">可交互网页 / 画面原型，支持直接沙箱试看。</p>
+              </div>
+              <div class="exec-preview-foot">
+                <button type="button" class="primary-btn btn-xs" data-exec-action="preview" data-group="${esc(groupId)}" data-task="${esc(taskId)}" data-path="${esc(file.path)}" data-kind="html" data-version="${esc(artifact.version)}">▶ 沙箱预览画面</button>
+              </div>
+            </div>`;
+        }
+        const snippet = String(file.preview || "").split(/\r?\n/).slice(0, 7).join("\n");
+        return `
+          <div class="exec-preview-card kind-code">
+            <div class="exec-preview-name" title="${esc(file.path)}">📄 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+            <pre class="exec-preview-snippet">${esc(snippet || "（空文件）")}</pre>
+            <div class="exec-preview-foot">
+              ${inspectBtn}
+              <a class="quiet-btn btn-xs" href="${esc(url)}" target="_blank" rel="noopener">原文件 ↗</a>
+            </div>
+          </div>`;
+      })
+      .join("");
+    return `<div class="exec-preview-grid">${cards}</div>`;
+  }
+
+  async function openPreviewModal(groupId, taskId, relPath, kind, version) {
+    const backdrop = document.getElementById("modal-backdrop");
+    const titleEl = document.getElementById("modal-title");
+    const bodyEl = document.getElementById("modal-body");
+    if (!backdrop || !titleEl || !bodyEl) return;
+    const url = artifactFileUrl(groupId, taskId, relPath, version);
+    titleEl.textContent = `产出预览 · ${taskId} · ${relPath}`;
+    backdrop.classList.remove("hidden");
+
+    if (kind === "image") {
+      bodyEl.innerHTML = `
+        <div class="exec-modal-stage is-checker">
+          <img src="${esc(url)}" alt="${esc(relPath)}" />
+        </div>
+        <div class="btn-row" style="margin-top:12px;">
+          <a class="quiet-btn btn-xs" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开原图 ↗</a>
+        </div>`;
+      return;
+    }
+    if (kind === "html") {
+      bodyEl.innerHTML = `
+        <div class="exec-modal-iframe-wrap">
+          <iframe sandbox="allow-scripts" src="${esc(url)}" title="${esc(relPath)}"></iframe>
+        </div>
+        <div class="btn-row" style="margin-top:12px;">
+          <a class="quiet-btn btn-xs" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开 ↗</a>
+        </div>`;
+      return;
+    }
+    bodyEl.innerHTML = `<p class="exec-note">正在读取完整文件内容…</p>`;
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const text = await resp.text();
+      bodyEl.innerHTML = `
+        <pre class="exec-modal-code">${esc(text)}</pre>
+        <div class="btn-row" style="margin-top:12px;">
+          <a class="quiet-btn btn-xs" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开原文件 ↗</a>
+        </div>`;
+    } catch (err) {
+      bodyEl.innerHTML = `<p class="exec-error">加载文件内容失败：${esc(err.message)}</p>`;
+    }
   }
 
   function renderEvidence(artifact) {
     return `<ul class="exec-evidence">${artifact.checks.map((check) =>
       `<li><strong>${check.result === "PASS" ? "✓ 通过" : "✕ 未通过"}</strong> · ${esc(check.detail)}
         ${check.evidence.failed_checks?.map((failure) => `<div>${esc(failure)}</div>`).join("") || ""}
-      </li>`).join("")}</ul>
-      ${artifact.files.map((file) => `<details data-details="${esc(file.path)}"><summary>${esc(file.path)}</summary>
-        <pre>${esc(file.preview)}</pre></details>`).join("")}`;
+      </li>`).join("")}</ul>`;
   }
 
   function renderDelivery(group) {
@@ -373,9 +761,9 @@ const executionBoard = (() => {
     } else if (!delivery) {
       action = btn("deliver") + renderReview(group, "rejectpackage");
     } else if (position === 0) {
-      action = snapshot.remote_role === "execution" ? '<p class="exec-note">等待确认接收产出包。</p>' : btn("receive");
+      action = snapshot.remote_role === "execution" ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="g1">前往第二层运行独立验收 →</button>` : btn("receive");
     } else if (position === 1) {
-      action = snapshot.remote_role === "execution" ? '<p class="exec-note">等待最终批准生效。</p>'
+      action = snapshot.remote_role === "execution" ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="g1">前往第二层批准合入 →</button>`
         : btn("activate") + renderReview(group, "rejectmilestone");
     } else {
       action = `<p class="exec-note">已批准生效 · ${esc(delivery.milestone_id)}</p>`;
@@ -389,21 +777,11 @@ const executionBoard = (() => {
           `<li><code>${esc(key)}</code> <span>第 ${value.artifact_version} 版 · ${Object.keys(value.files).length} 个文件</span></li>`).join("")}</ul>
         ${candidate.merge_ai?.summary ? `<p class="exec-note">整合摘要：${esc(candidate.merge_ai.summary)}</p>` : ""}
       </div>` : ""}
-      ${rejected ? `<p class="exec-error" role="alert"><strong>接收未通过</strong>
-        <br>${esc(delivery.failure.detail)}</p>` : ""}
-      ${rejected && Object.keys(delivery.failure.evidence).length ? `<details class="exec-timeline" data-details="integration-failure">
-        <summary>查看未通过详情</summary>
-        <pre>${esc(JSON.stringify(delivery.failure.evidence, null, 2))}</pre>
-      </details>` : ""}
-      ${delivery?.verification ? `${rejected ? '<p class="exec-note">以下记录属于此前未通过的交付包。</p>' : ""}<ul class="exec-evidence">${delivery.verification.map((check) =>
-        `<li class="${check.result === "NOT_RUN" ? "exec-unrun" : ""}">${check.result === "PASS" ? "✓ 通过" : "未运行"} · ${esc(check.detail)}
-          ${check.evidence ? `<details data-details="${esc(check.check_id)}"><summary>查看详情</summary>
-            <pre>${esc(JSON.stringify(check.evidence, null, 2))}</pre></details>` : ""}</li>`).join("")}</ul>` : ""}
+      ${rejected ? `<p class="exec-error" role="alert"><strong>接收未通过</strong><br>${esc(delivery.failure.detail)}</p>` : ""}
+      ${delivery?.verification ? `<ul class="exec-evidence">${delivery.verification.map((check) =>
+        `<li class="${check.result === "NOT_RUN" ? "exec-unrun" : ""}">${check.result === "PASS" ? "✓ 通过" : "未运行"} · ${esc(check.detail)}</li>`).join("")}</ul>` : ""}
       <div class="exec-actions">${action}</div>
-      ${group.dispatch_orders?.length ? `<details class="exec-timeline" data-details="dispatch-orders"><summary>退回与处理记录</summary>
-        <ol>${group.dispatch_orders.slice(-8).reverse().map((entry) =>
-          `<li>${esc(entry.task_id || entry.scope || "待定位")} · ${esc(entry.resolution_reason || entry.reason)}</li>`).join("")}</ol></details>` : ""}
-      </article>`;
+    </article>`;
   }
 
   function renderReview(group, action) {
@@ -429,38 +807,21 @@ const executionBoard = (() => {
     </details>`;
   }
 
-  function renderTimeline(events) {
-    const eventNames = { group_dispatched: "已开启分组制作", candidate_ready: "已生成待交付包",
-      item_authorized: "开始制作子项", candidate_invalidated: "旧交付包已作废", task_package_delivered: "已提交交付包",
-      task_package_tech_result: "已完成接收检查", project_review_result: "已批准里程碑", release_delivery_revoked: "已退回修改",
-      delay_warning: "进度延期提醒", downstream_frozen: "下游状态更新",
-      god_disposition: "人工处理", dispatch_order: "返工记录", orchestrator_notice: "进度同步通知" };
-    const shown = events.filter((event) => event.event_type !== "part_completed").slice(0, 8);
-    return `<details class="exec-timeline" data-details="timeline"><summary>最近动态</summary><ol>
-      ${shown.map((event) => `<li><span>${esc(event.event_type === "artifact_state_changed"
-        ? `${event.payload.task_id} · ${labels[event.payload.to_state]}`
-        : eventNames[event.event_type] || event.event_type)}</span>
-        <time datetime="${esc(event.emitted_at)}">${esc(new Date(event.emitted_at).toLocaleTimeString())}</time></li>`).join("")}
-      </ol></details>`;
-  }
-
   async function apply(action, taskId) {
     if (busy || !selection || !snapshot) return;
     const current = selection;
     const group = ["dispatch", "replan", "sync"].includes(action) ? null : activeGroup();
     const body = { spec_version: snapshot.spec_version };
     if (action === "dispatch") Object.assign(body, { ...(taskId ? { group_id: taskId } : {}), plan_revision: snapshot.plan.revision_seq });
-    if (action === "replan") {
-      const form = board.querySelector('[data-details="replan"]');
-      if (!form) return;
-      Object.assign(body, { plan_revision: snapshot.plan.revision_seq, graph_sha256: snapshot.plan.graph_sha256 });
-      for (const name of ["kind", "operation", "upstream", "downstream"]) body[name] = form.querySelector(`[name="${name}"]`).value.trim();
-    }
     if (group) Object.assign(body, { group_id: group.group_id, authorization_id: group.manifest.authorization_id });
     const item = group?.items[taskId];
     if (item && ["retryround", "abandongroup"].includes(action)) {
-      Object.assign(body, { task_id: taskId, expected_revision: group.state_revision,
-        block_id: item.blocking.block_id, reason: drafts.get(`disposition:${taskId}`) || "" });
+      Object.assign(body, {
+        task_id: taskId,
+        expected_revision: group.state_revision,
+        block_id: item.blocking.block_id,
+        reason: drafts.get(`disposition:${taskId}`) || "",
+      });
       if (!body.reason.trim()) {
         error = "请填写处置说明。";
         render();
@@ -470,9 +831,13 @@ const executionBoard = (() => {
     } else if (item) {
       Object.assign(body, { task_id: taskId, expected_revision: item.state_revision });
       if (action === "submit") Object.assign(body, { generation: item.claim.generation, claim_token: item.claim.token });
-      if (["approve", "reject", "revoke"].includes(action)) Object.assign(body, {
-        artifact_version: item.artifact.version, sha256: item.artifact.sha256, reason: drafts.get(taskId) || "",
-      });
+      if (["approve", "reject", "revoke"].includes(action)) {
+        Object.assign(body, {
+          artifact_version: item.artifact.version,
+          sha256: item.artifact.sha256,
+          reason: drafts.get(taskId) || "",
+        });
+      }
       if (action === "reject" && !body.reason.trim()) {
         error = "请先填写修改意见。";
         render();
@@ -482,23 +847,21 @@ const executionBoard = (() => {
     } else if (group) {
       body.expected_revision = group.state_revision;
       if (group.candidate) Object.assign(body, {
-        candidate_id: group.candidate.candidate_id, package_sha256: group.candidate.package_sha256,
+        candidate_id: group.candidate.candidate_id,
+        package_sha256: group.candidate.package_sha256,
       });
       if (action === "activate" || action === "rejectmilestone") Object.assign(body, {
-        integration_commit: group.delivery.candidate_commit, integration_base: group.delivery.integration_base,
+        integration_commit: group.delivery.candidate_commit,
+        integration_base: group.delivery.integration_base,
       });
-      if (["rejectpackage", "rejectmilestone", "resolve"].includes(action)) {
-        const form = board.querySelector(`[data-details="${action}"]`);
-        const field = (name) => form?.querySelector(`[name="${name}"]`)?.value || "";
-        const [scope, target] = field("target").split(":");
-        Object.assign(body, { scope, target_task_id: target, evidence: field("evidence"), reason: field("reason") });
-        if (action === "resolve") body.review_id = group.pending_review.review_id;
-      }
     }
     const fingerprint = JSON.stringify([action, body]);
-    if (lastCommand?.fingerprint !== fingerprint) lastCommand = {
-      fingerprint, id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    };
+    if (lastCommand?.fingerprint !== fingerprint) {
+      lastCommand = {
+        fingerprint,
+        id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      };
+    }
     body.command_id = lastCommand.id;
     busy = true;
     error = "";
@@ -506,19 +869,13 @@ const executionBoard = (() => {
     try {
       const data = await apiPost(`${current.url}/${action}`, body);
       if (current !== selection) return;
-      if (action === "sync") {
-        notice = `同步完成 · 接收 ${data.received} · 确认 ${data.confirmed} · 待确认 ${data.pending}`;
-        error = data.errors.map(({ file, reason }) => file ? `${file} · ${reason}` : reason).join(" · ");
-        await refresh(true);
-        return;
-      }
       if (data.last_event_seq >= snapshot.last_event_seq) snapshot = data;
       if (action === "dispatch" && snapshot.groups[taskId]) selectedGroupId = taskId;
       drafts.delete(taskId);
       drafts.delete(`disposition:${taskId}`);
-      if (group) for (const field of ["target", "evidence", "reason"]) drafts.delete(`${group.group_id}:${action}:${field}`);
       notice = data.replayed ? "操作已记录" : `${actionLabels[action]} · 已保存`;
-      if (action === "activate" || action === "receive") void refreshSession();
+      await refreshAux(current);
+      emitL3Summary();
       connect();
     } catch (err) {
       if (current !== selection) return;
@@ -553,44 +910,53 @@ const executionBoard = (() => {
     const action = button.dataset.execAction;
     if (action === "openexecution") {
       notifyStudio("studio:switch-layer", { layer: "execution", project_id: selection.project });
-    } else if (action === "jumpgroup") {
-      board.querySelector(`[data-group-id="${CSS.escape(button.dataset.task)}"]`)?.scrollIntoView({ block: "center" });
+    } else if (action === "openmodels") {
+      notifyStudio("studio:open-models", {});
     } else if (action === "g1") {
       if (EXECUTION_ENTRY && IN_STUDIO) {
         notifyStudio("studio:switch-layer", { layer: "orchestrator", project_id: selection.project });
       } else {
-        document.querySelector('[data-tab="dag"]').click();
-        document.querySelector('[data-side="gates"]').click();
+        document.querySelector('[data-tab="dag"]')?.click();
+        document.querySelector('[data-side="gates"]')?.click();
       }
-    } else if (action === "wave") {
-      document.getElementById("btn-run-wave").click();
-    } else if (action === "resume") {
-      const target = selection;
-      void apiPost(`/api/projects/${encodeURIComponent(target.project)}/control/resume`)
-        .then(refreshSession).catch((err) => {
-          if (selection === target) {
-            error = err.message;
-            render();
-          }
-        });
     } else if (action === "refresh") {
       error = "";
       void refresh(true);
-    } else if (action === "autorun") {
+    } else if (action === "preview") {
+      void openPreviewModal(
+        button.dataset.group,
+        button.dataset.task,
+        button.dataset.path,
+        button.dataset.kind,
+        button.dataset.version
+      );
+    } else if (action === "filtermode") {
+      const mode = button.dataset.task;
+      pendingOnly = mode === "pending";
+      producedOnly = mode === "produced";
+      render();
+    } else if (action === "autorun" || action === "autorunreview") {
       if (busy || !selection) return;
+      const approvePending = action === "autorun";
       busy = true;
       error = "";
-      notice = "正在自动执行当前产出组并打包交付…";
+      notice = approvePending
+        ? "正在自动执行当前产出组并打包交付…"
+        : "正在驱动 AI 执行产出并停在人工检验阶段…";
       render();
       void apiPost(`${selection.url}/autorun`, {
         group_id: button.dataset.task || selectedGroupId || undefined,
-        approve_pending: true,
+        approve_pending: approvePending,
       })
-        .then((res) => {
+        .then(async (res) => {
           if (res.snapshot) snapshot = res.snapshot;
+          if (res.group_id && snapshot?.groups?.[res.group_id]) selectedGroupId = res.group_id;
+          await refreshAux(selection);
           notice = res.delivered
             ? `已完成 ${res.group_id} 自动产出并交付给第二层编排验收！`
-            : `已推进 ${res.steps?.length || 0} 步执行操作`;
+            : approvePending
+            ? `已推进 ${res.steps?.length || 0} 步执行操作`
+            : `已完成 ${res.group_id || "当前组"} 生产（共 ${res.steps?.length || 0} 步），现已停在「人工检验」——请在下方直接预览图片/音频/代码并点击批准或退回！`;
           emitL3Summary();
         })
         .catch((err) => {
