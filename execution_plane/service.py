@@ -2812,6 +2812,11 @@ class ExecutionService:
                         item = group["items"].get(tid) if isinstance(tid, str) else None
                 if item is not None:
                     item["last_ai_error"] = error_entry
+                    # 把本次 AI 调用失败的原因写进 feedback，让下一次重试（同一 claim 生命周期内）
+                    # 能看到「上次为什么失败」，而不是从零开始重复同样的错误。
+                    failure_note = f"上次生成失败（{error_code}）：{message[:600]}"
+                    if retryable and failure_note not in _feedback_list(item.get("feedback")):
+                        item["feedback"] = _feedback_list(item.get("feedback")) + [failure_note]
                     if item.get("state") == "EXECUTING":
                         claim = item.get("claim") or {}
                         same_claim = (

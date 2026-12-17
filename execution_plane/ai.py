@@ -1531,7 +1531,33 @@ def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: 
             or path.casefold() in paths
             or not is_path_allowed(path, context["writable_paths"])
         ):
-            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "模型产物包含重复、无效或越界路径。")
+            if not parts:
+                reason = "invalid_path"
+            elif len(path) > 384 or "\\" in path or path != "/".join(parts):
+                reason = "invalid_path"
+            elif any(
+                part.endswith((".", " "))
+                or _is_reserved_windows_name(part)
+                or any(ord(char) < 32 or char in '<>"|?*' for char in part)
+                for part in parts
+            ):
+                reason = "invalid_path_component"
+            elif path.casefold() in paths:
+                reason = "duplicate_path"
+            else:
+                reason = "path_out_of_scope"
+            raise OrchestratorError(
+                "ERR_EXEC_AI_RESPONSE",
+                f"模型产物路径无效或越界：{path if isinstance(path, str) else entry!r}（{reason}）。",
+                {
+                    "reason": reason,
+                    "path": path if isinstance(path, str) else None,
+                    "writable_paths": list(context.get("writable_paths") or [])[:20],
+                    "reported_paths": [
+                        e.get("path") for e in files[:60] if isinstance(e, dict) and isinstance(e.get("path"), str)
+                    ],
+                },
+            )
         paths.add(path.casefold())
         text = entry.get("content")
         encoded = entry.get("base64")
