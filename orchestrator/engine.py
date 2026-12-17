@@ -18,6 +18,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import threading
 import traceback
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -81,6 +82,59 @@ from .deliverable_audit import audit_deliverable
 logger = logging.getLogger("orchestrator.engine")
 
 RETRYABLE_E8_FAILURE_CODES = {"E8_L2_QA_MODEL_FAILED", "E8_VERIFY_INTERNAL_ERROR"}
+_E8_TASK_PREFIX_RE = re.compile(r"(?:^|[;\n])\s*\[([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]")
+
+
+def _e8_attributable_failed_task_ids(
+    group_entry: Dict[str, Any], failure: Dict[str, Any]
+) -> Set[str]:
+    """解析本轮 E8 失败可归因的组内失败任务；纯组级失败返回空集。
+
+    归因来源：failure.evidence.l2_reports（decision=FAIL 且含 FAIL findings）、
+    failure.evidence.l2_failures / failures 列表与 failure.detail 中的 [TASK-ID] 前缀、
+    以及 evidence.l1 中 passed=false 的逐任务报告。仅返回组内 task_ids，避免误伤无关任务。
+    """
+    group_tids = {str(tid) for tid in (group_entry.get("task_ids") or []) if tid}
+    if not group_tids or not isinstance(failure, dict):
+        return set()
+    evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+    failed: Set[str] = set()
+    reports = evidence.get("l2_reports")
+    if isinstance(reports, dict):
+        for tid, report in reports.items():
+            tid_s = str(tid)
+            if tid_s not in group_tids or not isinstance(report, dict):
+                continue
+            if str(report.get("decision") or "").strip().upper() != "FAIL":
+                continue
+            findings = report.get("findings")
+            if isinstance(findings, list) and any(
+                isinstance(f, dict) and str(f.get("result") or "").strip().upper() == "FAIL"
+                for f in findings
+            ):
+                failed.add(tid_s)
+    l1_map = evidence.get("l1")
+    if isinstance(l1_map, dict):
+        for tid, rep in l1_map.items():
+            tid_s = str(tid)
+            if tid_s in group_tids and isinstance(rep, dict) and rep.get("passed") is False:
+                failed.add(tid_s)
+    texts: List[str] = []
+    for key in ("l2_failures", "failures"):
+        raw = evidence.get(key)
+        if isinstance(raw, list):
+            texts.extend(str(item or "") for item in raw)
+        elif isinstance(raw, str) and raw:
+            texts.append(raw)
+    detail = str(failure.get("detail") or "")
+    if detail:
+        texts.append(detail)
+    for text in texts:
+        for match in _E8_TASK_PREFIX_RE.finditer(text):
+            tid = match.group(1)
+            if tid in group_tids:
+                failed.add(tid)
+    return failed
 
 
 def _serialized_operation(name: str):
@@ -1039,6 +1093,9 @@ class OrchestratorEngine:
                         if rec and rec.get("status") != "MILESTONE_ACTIVE":
                             rec["status"] = "REWORK_REQUESTED"
                             rec["revoked_at"] = utc_now_iso()
+                            rec.pop("retry_exhausted", None)
+                            if rec.get("attempts_failed"):
+                                rec["attempts_failed"] = 0
                             state["pending_deliveries"].pop(gid, None)
                             self._release_group_budget_reservation(session, state, gid)
                             changed_group = True
@@ -1211,6 +1268,9 @@ class OrchestratorEngine:
                         if rec:
                             rec["status"] = "REWORK_REQUESTED"
                             rec["revoked_at"] = utc_now_iso()
+                            rec.pop("retry_exhausted", None)
+                            if rec.get("attempts_failed"):
+                                rec["attempts_failed"] = 0
                             state["pending_deliveries"].pop(gid, None)
                             self._release_group_budget_reservation(session, state, gid)
                     self._save_e1_e8_state(project_id, state)
@@ -1322,7 +1382,29 @@ class OrchestratorEngine:
                 cur = state["dispatched"].get(gid)
                 if cur and cur.get("status") not in ("TECH_REJECTED", "REWORK_REQUESTED"):
                     continue
-                if group_is_ready(session, entry, active_groups):
+                if cur and cur.get("retry_exhausted"):
+                    continue
+                ready = group_is_ready(session, entry, active_groups)
+                if (
+                    not ready
+                    and cur
+                    and cur.get("status") in ("TECH_REJECTED", "REWORK_REQUESTED")
+                    and all(dep in active_groups for dep in entry.get("depends_on", []))
+                ):
+                    # 按任务归因拒收后，未失败的组内任务保持 WAITING_VERIFY（状态不动），
+                    # 仍需允许该拒收组重派：执行平面会保留 APPROVED 产物，只重产失败任务及下游。
+                    ready = all(
+                        session.tasks.get(tid) is not None
+                        and session.tasks[tid].state
+                        in (
+                            TaskStatus.PENDING,
+                            TaskStatus.READY,
+                            TaskStatus.FAILED,
+                            TaskStatus.WAITING_VERIFY,
+                        )
+                        for tid in entry["task_ids"]
+                    )
+                if ready:
                     max_attempts = self._max_attempts()
                     if any(
                         (session.tasks.get(tid) is not None)
@@ -1887,8 +1969,13 @@ class OrchestratorEngine:
                     )
                 else:
                     max_attempts = self._max_attempts()
-                    for tid in group_entry["task_ids"]:
-                        if tid in session.tasks:
+                    failed_tids = _e8_attributable_failed_task_ids(group_entry, failure)
+                    if failed_tids:
+                        # 仅对本轮 failure 可归因的失败任务累加失败次数：
+                        # 未失败/已通过任务保持原状态与尝试计数，避免整组被一起判死。
+                        for tid in group_entry["task_ids"]:
+                            if tid not in failed_tids or tid not in session.tasks:
+                                continue
                             task = session.tasks[tid]
                             task.attempts_failed += 1
                             if task.attempts_failed >= max_attempts:
@@ -1897,6 +1984,22 @@ class OrchestratorEngine:
                             else:
                                 task.state = TaskStatus.FAILED
                                 add_rework_delay(task, self.config)
+                    else:
+                        # 纯组级失败（如 build/smoke 失败且无可归因任务前缀）：
+                        # 不给所有任务 attempts+1，改记组级失败计数，达到上限后挂起待 G2/人工介入。
+                        group_attempts = int(rec_entry.get("attempts_failed", 0) or 0) + 1
+                        rec_entry["attempts_failed"] = group_attempts
+                        for tid in group_entry["task_ids"]:
+                            task = session.tasks.get(tid)
+                            if task is not None and task.state in (
+                                TaskStatus.WAITING_VERIFY,
+                                TaskStatus.RUNNING,
+                            ):
+                                task.state = TaskStatus.FAILED
+                                add_rework_delay(task, self.config)
+                        if group_attempts >= max_attempts:
+                            rec_entry["retry_exhausted"] = True
+                            rec_entry["status"] = "REWORK_REQUESTED"
             elif verdict == "SUSPENDED_REQ_DEFECT":
                 for item in receipt.get("requirement_defects") or []:
                     tid = item["task_id"]
@@ -2342,6 +2445,7 @@ class OrchestratorEngine:
                     if rec.get("status") != "MILESTONE_ACTIVE" and in_flight:
                         rec["status"] = "REWORK_REQUESTED"
                         rec["revoked_at"] = utc_now_iso()
+                        rec.pop("retry_exhausted", None)
                         state["pending_deliveries"].pop(gid, None)
                         self._release_group_budget_reservation(session, state, gid)
                 for t in session.tasks.values():

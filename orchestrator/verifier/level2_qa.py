@@ -1151,6 +1151,14 @@ def build_l2_review_messages(
         "能按可表达方式实现/核对的，不得因缺新 ID 判 FAIL。"
         "REQUIREMENT_DEFECT 仅用于契约不可表达（冻结契约内确实无法实现）的 AC，而不是 IMPLEMENTATION FAIL；"
         "此类诉求只能写入 notes 或作为 REQUIREMENT_DEFECT 的 finding，不得据此判 IMPLEMENTATION FAIL。"
+        "只在冻结契约（allowed_contract_ids 的 IN_*/ST_*/EVT_* 与现有 schema 字段、场景 action 可选 mode/context）"
+        "可表达的范围内做 IMPLEMENTATION 判定；"
+        "若某 AC 要求的行为在冻结契约内无法表达（例如需要新增输入载荷字段/按碎片或锚点类型区分但契约无此字段、"
+        "需要新增 ID），不得据此判 IMPLEMENTATION FAIL；应写入 notes，或按设计标 REQUIREMENT_DEFECT finding"
+        "（仅当该 AC 在契约内确实无法满足时）。"
+        "仍对契约内可表达但未实现/实现错误的行为判 FAIL（如缺前置校验、重复触发、绕过 de-dup、状态写入错、越界写域等）。"
+        "决策一致性（硬约束）：若所有 findings 都是 PASS，decision 必须为 PASS；"
+        "只要有一条 FAIL，decision 必须为 FAIL；decision 必须与 findings 一致。"
         "强制证据接地规则：任何关于文件缺失、脚本悬空、字段内容不符的 FAIL 指控，"
         "必须逐字引用 artifact_excerpts 或文件清单中的对应片段作为证据；"
         "无法在提供的摘录中直接看到的，只能写入 notes，不得作为 FAIL 依据。"
@@ -1523,12 +1531,20 @@ def run_level2_qa(
             )
         )
     remaining_fail = any(f.result == "FAIL" for f in norm_findings)
-    decision = "FAIL" if (schema_problems or remaining_fail) else decision_values
-    grounding_override = False
-    if decision_values == "FAIL" and grounding_discarded and not schema_problems and not remaining_fail:
-        decision = "PASS"
-        grounding_override = True
+    # 决策必须与 findings 一致：结构校验/缺失 AC 或任一 finding FAIL => FAIL；
+    # 否则（findings 全 PASS 且无结构问题）一律判 PASS，即使模型误写 FAIL。
+    decision = "FAIL" if (schema_problems or remaining_fail) else "PASS"
+    grounding_override = bool(
+        decision_values == "FAIL" and decision == "PASS" and grounding_discarded
+    )
+    notes_decision = ""
+    if decision_values == "FAIL" and decision == "PASS" and not grounding_override:
+        notes_decision = "[decision] 模型 decision=FAIL 与 findings 全 PASS 不一致，已规范化为 PASS。"
+    elif decision_values == "PASS" and decision == "FAIL" and remaining_fail and not schema_problems:
+        notes_decision = "[decision] 模型 decision=PASS 与 findings 含 FAIL 不一致，已规范化为 FAIL。"
     notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
+    if notes_decision:
+        notes = (notes + " " + notes_decision).strip()
     if grounding_notes:
         notes = (notes + " " + " ".join(grounding_notes)).strip()
     if grounding_override:

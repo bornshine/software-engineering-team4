@@ -462,10 +462,19 @@ class TestDecoupledArchitecture(unittest.TestCase):
                 artifacts=artifacts,
             )
         self.assertEqual(receipt["verdict"], "TECH_REJECTED")
-        task = engine.get_session("xiyou-nverguo").tasks["TECH-001"]
-        self.assertEqual(task.state, TaskStatus.WAITING_DECISION)
-        self.assertEqual(task.decision_kind, DecisionKind.RETRY_EXHAUSTED)
-        # 达到尝试上限后，不能再被自动派发。
+        sess = engine.get_session("xiyou-nverguo")
+        task = sess.tasks["TECH-001"]
+        # 纯组级失败（无 [TASK-ID] 可归因）不把任务 attempts_failed +1，
+        # 改为记录在 dispatch 记录上；达到上限后组挂起待 G2/人工介入。
+        self.assertEqual(task.attempts_failed, 0)
+        self.assertEqual(task.state, TaskStatus.FAILED)
+        self.assertIsNone(task.decision_kind)
+        state = engine._load_e1_e8_state(sess, engine._get_bundle(sess))
+        rec = state["dispatched"]["TG-BOOTSTRAP-TECH"]
+        self.assertEqual(rec.get("attempts_failed"), 1)
+        self.assertIs(rec.get("retry_exhausted"), True)
+        self.assertEqual(rec.get("status"), "REWORK_REQUESTED")
+        # 达到组级尝试上限且未人工放行前，不能再被自动派发。
         self.assertEqual(engine.dispatch_ready_groups("xiyou-nverguo")["dispatched_groups"], [])
 
         # 人工 G2 retry 清空失败计数并重新授权派发。
@@ -477,6 +486,13 @@ class TestDecoupledArchitecture(unittest.TestCase):
         task = engine.get_session("xiyou-nverguo").tasks["TECH-001"]
         self.assertEqual(task.state, TaskStatus.READY)
         self.assertEqual(task.attempts_failed, 0)
+        state = engine._load_e1_e8_state(
+            engine.get_session("xiyou-nverguo"),
+            engine._get_bundle(engine.get_session("xiyou-nverguo")),
+        )
+        rec = state["dispatched"]["TG-BOOTSTRAP-TECH"]
+        self.assertFalse(rec.get("retry_exhausted"))
+        self.assertEqual(rec.get("attempts_failed", 0), 0)
         self.assertEqual(
             engine.dispatch_ready_groups("xiyou-nverguo")["dispatched_groups"], ["TG-BOOTSTRAP-TECH"]
         )
