@@ -491,7 +491,9 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             if m:
                 sess, out_dir, sha = engine.step5_freeze_handoff(
                     m.group(1),
-                    approved_by=str(body.get("approved_by", "human_director")),
+                    approved_by=body.get("approved_by", "human_director"),
+                    override_ids=body.get("override_ids"),
+                    report_sha256=body.get("report_sha256", ""),
                     note=str(body.get("note", "")),
                 )
                 resp = self._session_response(engine, sess.project_id)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from se_contracts.audit import interceptors_accepted
+
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set
@@ -62,23 +64,7 @@ def validate_handoff_bundle(
 
     # A-3 上游拦截器（同时兼容校验 v1.0 核心 4 项与 v1.1/v1.2 新增可选项）
     ic = m.interceptors_passed
-    required_checks = [
-        ic.linked_gdd_ref_integrity,
-        ic.system_no_how_blacklist_clean,
-        ic.cross_table_state_event_closed,
-        ic.feasibility_cold_reader_audit,
-    ]
-    optional_checks = [
-        v
-        for v in (
-            ic.gdd_bidirectional_na_closed,
-            ic.no_placeholder_words_clean,
-            ic.pacing_and_cognitive_load_audit,
-            ic.understanding_echo_aligned,
-        )
-        if v is not None
-    ]
-    if not all(required_checks) or not all(optional_checks):
+    if not interceptors_accepted(m):
         raise OrchestratorError(
             "ERR_UPSTREAM_INTERCEPTOR_FAILED",
             "上游 Stage 3 确定性拦截器或终审未全通过。",

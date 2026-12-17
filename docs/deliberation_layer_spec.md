@@ -342,6 +342,16 @@ frozen_game_tree_skeleton.yaml（唯一一棵树 · 全树只读 Root 锁 + 符�
 
 > **定向补丁闭环与熔断上限**：仅当 4A 或 4B 发现**真实缺失或客观冲突**时，精准回跳 Step 3 对**涉事单个树节点**打补丁并重跑 `Tree Reduce` + 受影响工种的 `understanding_echo`，**绝不整篇推倒重写**！若某次补丁触及 `ST_* / EVT_* / IN_*` 签名，强制联动重审所有引用该符号的消费节点；**自动定向补丁硬上限为 2 轮**，超限立即熔断并在 Step 5A 标红交由人类导演直接拍板。
 
+#### 修补与人工签字
+
+初检不占修补次数。复检阻塞数持平或增加时立即熔断。仅统计 BLOCKING。真实模式以主策划适配器定向改写，无法唯一定位时保留原文。Mock 模式跳过语义改写。若重复编号的引用无法唯一归属，保留冲突供人工核对。
+
+熔断后，在终审页逐项勾选主观阻塞并输入签署人。调用 `step5/freeze` 时提交 `approved_by`、当前 `director_review.report_sha256` 对应的 `report_sha256` 和按报告顺序排列的 `override_ids`。机械项不可勾选，存在此类阻塞的包仍会被拒收。旧会话的熔断报告若没有内容指纹，需要先重新体检。
+
+`manifest.human_audit_override` 保留原始报告、签字人、时间、范围、报告和包的摘要。签署人由操作者填写。为避免导入方仅凭包内可重算的摘要信任改写过的范围，签发进程在当前用户的 `~/.se-contracts/audit-approvals/` 下按完整清单摘要写入空回执。编排和执行校验都须能读到该回执。未共享回执的跨账号或跨机导入会拒收豁免包。此机制信任本机账号，不能防止同一账号恶意操作。未签豁免的旧包不依赖回执。
+
+使用 `python -m tools.verify_step4_live` 运行隔离验收会调用付费 API。仅在授权后配置环境变量 `STEP4_API_BASE`、`STEP4_LEAD_DESIGNER`、`STEP4_POST_WRITE_AUDITOR`、`STEP4_OPERATOR` 以及 `TRITON_STUDIO_BAILIAN_API_KEY`。签字场景将修补预算设为 0 以触发熔断。
+
 ---
 
 ### Step 5 · 人类导演终审交付 & 树快照/外部记忆写回

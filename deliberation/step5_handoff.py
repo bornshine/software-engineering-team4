@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
+from se_contracts.audit import record_approval
+from se_contracts.schemas import Manifest
+from .step4_auditor import audit_digest
 from .schemas import DeliberationError, DeliberationSession
 from .state_store import DeliberationStateStore, atomic_write_json, atomic_write_text, atomic_write_yaml, utc_now_iso
 
@@ -74,6 +77,7 @@ def build_director_review_summary(session: DeliberationSession) -> Dict[str, Any
         "adr_summaries": [a.model_dump(mode="json") for a in session.adr_entries],
         "golden_sparks": [b.model_dump(mode="json") for b in session.backlog_ideas if b.kind == "GOLDEN_SPARK"],
         "normal_backlog": [b.model_dump(mode="json") for b in session.backlog_ideas if b.kind == "NORMAL"],
+        "report_sha256": latest_audit.digest() if latest_audit else "",
         "audit_passed": latest_audit.passed if latest_audit else False,
         "audit_fuse_tripped": latest_audit.fuse_tripped_for_human if latest_audit else False,
         "audit_issues": [i.model_dump(mode="json") for i in (latest_audit.issues if latest_audit else [])],
@@ -115,6 +119,8 @@ def freeze_handoff_bundle(
     handoff_root: Path,
     store: DeliberationStateStore,
     approved_by: str = "human_director",
+    override_ids: Optional[List[str]] = None,
+    report_sha256: str = "",
     note: str = "",
     diff_summary: Optional[Dict[str, Any]] = None,
     force: bool = False,
@@ -137,6 +143,21 @@ def freeze_handoff_bundle(
 
     project_id = _require_identifier(session.project_id, "project_id")
     spec_version = _require_identifier(session.spec_version, "spec_version")
+    if latest_audit.content_sha256 and latest_audit.content_sha256 != audit_digest(session):
+        raise DeliberationError("ERR_STEP5_STALE_AUDIT", "内容已变动，请重新体检。")
+    override = not latest_audit.passed
+    ids = [i.issue_id for i in latest_audit.issues
+           if i.layer == "4B_EXPERIENCE" and i.severity == "BLOCKING"]
+    if not isinstance(approved_by, str) or not approved_by.strip():
+        raise DeliberationError("ERR_STEP5_INVALID_SIGNER", "请输入签署人姓名或账号。")
+    approved_by = approved_by.strip()
+    if override:
+        if (approved_by == "human_director" or not latest_audit.content_sha256
+                or report_sha256 != latest_audit.digest() or override_ids != ids):
+            raise DeliberationError("ERR_STEP5_INVALID_OVERRIDE", "请核对最新报告，实名逐项签署主观阻塞项。")
+    elif override_ids or report_sha256:
+        raise DeliberationError("ERR_STEP5_INVALID_OVERRIDE", "当前体检无需豁免。")
+
     handoff_root_resolved = handoff_root.resolve()
     out_dir = _contained_child(handoff_root_resolved, project_id, spec_version, field="handoff_out_dir")
 
@@ -246,7 +267,7 @@ def freeze_handoff_bundle(
         canonical_sha = compute_canonical_sha256(file_entries)
         approved_at = utc_now_iso()
         mc = latest_audit.mechanical_checks
-        approval_note = note or "人类导演终审通过，四工种反向复述一致，准予交付编排层。"
+        approval_note = note or ("人工裁决，仅签署所列主观项。机械阻塞仍有效。" if override else "人类导演终审通过，四工种反向复述一致，准予交付编排层。")
         if force and out_dir.exists():
             backup = _contained_child(
                 out_dir.parent,
@@ -285,6 +306,13 @@ def freeze_handoff_bundle(
             "files": file_entries,
             "diff_summary_ref": diff_ref,
         }
+        if override:
+            manifest["human_audit_override"] = {
+                "approved_by": approved_by, "approved_at": approved_at, "issue_ids": ids,
+                "report_sha256": report_sha256, "report": latest_audit.model_dump(mode="json"),
+                "canonical_sha256": canonical_sha,
+            }
+            record_approval(Manifest.model_validate(manifest))
         atomic_write_json(staging / "manifest.json", manifest)
 
         # 原子发布：force 重签时先把旧包整体移走保留，再发布新目录

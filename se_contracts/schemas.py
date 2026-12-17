@@ -91,6 +91,17 @@ class ManifestFileEntry(BaseModel):
     item_count: int = 0
 
 
+class HumanAuditOverride(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    approved_by: str
+    approved_at: str
+    canonical_sha256: str
+    report_sha256: str
+    report: Dict[str, Any]
+    issue_ids: List[str]
+
+
 class Manifest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -104,6 +115,7 @@ class Manifest(BaseModel):
     derived_pillars: List[str]
     approval_signature: ApprovalSignature
     interceptors_passed: InterceptorsPassed
+    human_audit_override: Optional[HumanAuditOverride] = None
     files: List[ManifestFileEntry]
     diff_summary_ref: Optional[RelPath] = None
 

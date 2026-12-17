@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional, Set
+
+from se_contracts.audit import fingerprint
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
@@ -25,6 +28,44 @@ HOW_BLACKLIST_RE = re.compile(
 )
 
 
+def experience_severity(severity, message, related_notes):
+    """Only contradictory, item-local prose can lower structured severity."""
+    if severity not in ("BLOCKING", "WARNING"):
+        raise DeliberationError("ERR_STEP4_AUDITOR_FAILED", "体检项严重度无效。")
+    prose = message + "\n" + related_notes
+    warning = re.search(
+        r"(?i)\bWARNING\b|非阻塞|不(?:构成|是|应|需)?阻塞|仅(?:为|作|是)?(?:警告|建议|提醒)|无需阻塞|建议降[为至级]+警告",
+        prose,
+    )
+    blocking = re.search(r"(?i)\bBLOCKING\b|必须阻塞|严重阻塞|阻塞级", prose)
+    if (severity == "BLOCKING" and warning) or (severity == "WARNING" and blocking):
+        logging.getLogger(__name__).warning("Step4 4B severity conflict, using WARNING")
+        return "WARNING"
+    return severity
+
+
+def related_prose(issue, issues, notes):
+    if len(issues) == 1:
+        return notes
+    # Codes and paths may repeat. Only a uniquely attributed sentence counts.
+    lines = []
+    for line in re.split(r"[。；;\n]", notes):
+        matched = [i for i in issues if any(
+            isinstance(i.get(k), str) and i[k] and re.search(
+                r"(?<![\w-])" + re.escape(i[k]) + r"(?![\w-])", line, re.ASCII
+            ) for k in ("code", "target_tree_path")
+        )] if all(isinstance(i, dict) for i in issues) else []
+        if len(matched) == 1 and matched[0] is issue:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def check_progress(before, after):
+    if before and after >= before:
+        return f"阻塞数未减少（{before} → {after}），交人工裁决"
+    return ""
+
+
 def run_step4_audit(
     boundary: Step0Boundary,
     skeleton: GameTreeSkeleton,
@@ -37,6 +78,7 @@ def run_step4_audit(
     max_first_5min_concepts: int = 3,
     max_anchor_systems: int = 2,
     max_patch_rounds: int = 2,
+    patch_rounds: int = 0,
     emit: Optional[LiveEmitter] = None,
 ) -> Step4AuditReport:
     """
@@ -231,7 +273,7 @@ def run_step4_audit(
         (
             "你是异构写后体验与保真审计员（零挑刺下限，没真问题直接放行）。检查：紧松心流曲线、"
             "ANCHOR 防平庸 / FLOW 防炫技、纯 What 抽象层（无代码架构渗透）、四表 understanding_echo 语义对齐与 Canon 防吃书。"
-            "超体量惊艳好点子严禁回灌正文，放入 golden_sparks。"
+            "若复述违背核心规则或种子明确约束，按工种分别报告 BLOCKING，路径用 understanding_echoes/audio 等，其他问题用给出的节点原路径或 req_id。超体量惊艳好点子严禁回灌正文，放入 golden_sparks。"
             '严格只输出一个合法 JSON 对象：{"issues": [{"code": str, "severity": "BLOCKING"|"WARNING", '
             '"target_tree_path": str, "message": str, "suggested_fix": str}], "auditor_notes": str, '
             '"golden_sparks": [{"source_tag": str, "text": str, "scope_cost": str}]}。无问题时 issues 为 []。'
@@ -239,6 +281,14 @@ def run_step4_audit(
         {
             "project_id": boundary.project_id,
             "seed_idea": boundary.seed_idea,
+            "modules": modules,
+            "node_paths": {f.gdd_id: f.tree_path for f in step3.system_fills.values()},
+            "deliverables": {
+                disc: [{key: item[key] for key in ("req_id", "title", "deliverable_spec", "business_rules")
+                        if key in item} for item in table.get("stage_deliverables", [])]
+                for disc, table in step3.reduced_requirements.items()
+            },
+            "scene_beats": {w.tree_path: w.emotion_beats for w in step3.world_fills.values()},
             "pacing_summary": gdd_index.get("pacing_summary", {}),
             "understanding_echoes": {
                 k: v.model_dump(mode="json") for k, v in step3.understanding_echoes.items()
@@ -249,13 +299,27 @@ def run_step4_audit(
     auditor_notes = ""
     if aud_resp.ok:
         auditor_notes = str(aud_resp.payload.get("auditor_notes", ""))
-        for raw_iss in aud_resp.payload.get("issues", []):
+        raw_issues = aud_resp.payload.get("issues")
+        if not isinstance(raw_issues, list):
+            raise DeliberationError("ERR_STEP4_AUDITOR_FAILED", "体检结果缺少问题列表。")
+        raw_text = aud_resp.raw_text
+        prose = auditor_notes
+        if "{" in raw_text and "}" in raw_text:
+            prose += "\n" + raw_text.split("{", 1)[0] + "\n" + raw_text.rsplit("}", 1)[1]
+        for raw_iss in raw_issues:
+            if not isinstance(raw_iss, dict) or not all(
+                isinstance(raw_iss.get(k), str) and raw_iss[k].strip()
+                for k in ("message", "code", "target_tree_path")
+            ) or not isinstance(raw_iss.get("suggested_fix", ""), str):
+                raise DeliberationError("ERR_STEP4_AUDITOR_FAILED", "体检项结构无效。")
             _add(
                 "4B_EXPERIENCE",
                 str(raw_iss.get("code", "EXPERIENCE_ISSUE")),
                 str(raw_iss.get("target_tree_path", "Root")),
                 str(raw_iss.get("message", "")),
-                severity=str(raw_iss.get("severity", "BLOCKING")),
+                severity=experience_severity(
+                    raw_iss.get("severity"), raw_iss["message"], related_prose(raw_iss, raw_issues, prose)
+                ),
                 fix=str(raw_iss.get("suggested_fix", "")),
             )
         # GOLDEN_SPARK 物理旁路写入 backlog（避免重复写入）
@@ -274,11 +338,11 @@ def run_step4_audit(
                 )
                 existing_texts.add(stxt)
     else:
-        raise DeliberationError("ERR_STEP4_AUDITOR_FAILED", aud_resp.error_message)
+        raise DeliberationError("ERR_STEP4_AUDITOR_FAILED", "体检调用失败，请检查模型连接。")
 
     blocking_issues = [i for i in issues if i.severity == "BLOCKING"]
     passed = len(blocking_issues) == 0
-    fuse_tripped = (not passed) and (round_index >= max_patch_rounds)
+    fuse_tripped = (not passed) and (patch_rounds >= max_patch_rounds)
     safe_emit(
         emit,
         "post_write_auditor",
@@ -296,8 +360,8 @@ def run_step4_audit(
         "cross_table_state_event_closed": cross_table_ok,
         "no_placeholder_words_clean": no_placeholder_ok,
         "five_slots_complete": slots_ok,
-        "pacing_and_cognitive_load_audit": pacing_mech_ok and passed,
-        "understanding_echo_aligned": echo_present_ok and passed,
+        "pacing_and_cognitive_load_audit": pacing_mech_ok,
+        "understanding_echo_aligned": echo_present_ok,
         "feasibility_cold_reader_audit": passed,
     }
 
@@ -309,5 +373,13 @@ def run_step4_audit(
         issues=issues,
         passed=passed,
         fuse_tripped_for_human=fuse_tripped,
+        fuse_reason="已达到修补轮次上限" if fuse_tripped else "",
         auditor_notes=auditor_notes,
     )
+
+
+def audit_digest(session):
+    data = [session.project_id, session.spec_version, session.boundary.model_dump(mode="json"),
+            session.step2.frozen_skeleton.model_dump(mode="json"), session.step3.model_dump(mode="json"),
+            [entry.model_dump(mode="json") for entry in session.canon_entries]]
+    return fingerprint(data)
