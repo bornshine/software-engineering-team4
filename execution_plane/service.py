@@ -16,6 +16,8 @@ from types import SimpleNamespace
 from typing import Optional, Tuple
 from uuid import UUID, uuid4
 
+import yaml
+
 from se_contracts.budget import BudgetGuard
 from se_contracts.context import pack_task_context
 from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
@@ -28,7 +30,7 @@ from se_contracts.protocol import (
 from se_contracts.scenario_runner import author_scenarios_for_sys, stage_authoritative_replay_harness
 from se_contracts.schemas import ArtifactFile, OrchestratorError, ProjectState, TaskKind, TaskStatus
 from se_contracts.state_owner import utc_now_iso
-from se_contracts.write_scope import is_path_allowed
+from se_contracts.write_scope import get_scenario_dir, is_path_allowed
 
 from .ai import (
     MAX_CALL_TIMEOUT,
@@ -320,6 +322,42 @@ def _check_failure_reason(check, limit: int = L1_FAILURE_FEEDBACK_MAX_CHARS) -> 
             return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
     # detail 已由各自检查器限长（如 AI.REVIEW.v1 经 calls.note）；原样保留，避免截掉失败要点。
     return str(check.get("detail") or "").strip()
+
+
+def _prepare_sys_scenarios(item, task, bundle, session, root: Path) -> list:
+    """Stage the SYS scenario set for one sandbox attempt and return its payloads.
+
+    When L2 delivered locked QA scenarios through the E1 attachment (saved on the item
+    as ``scenarios_locked``), reuse that exact set and write the identical
+    ``scenario_bundle/v1`` index under the sandbox so L3 L1 replay matches E8 L1.
+    Without locked scenarios (legacy/mock dispatches) fall back to on-the-fly authoring.
+    """
+    locked = item.get("scenarios_locked")
+    if isinstance(locked, list) and locked:
+        scenarios = [
+            dict(scenario) if isinstance(scenario, dict) else scenario.model_dump(mode="json")
+            for scenario in locked
+        ]
+        out_dir = root / get_scenario_dir(task.req_id)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": "scenario_bundle/v1",
+            "req_id": task.req_id,
+            "revision_note": "",
+            "scenarios": scenarios,
+        }
+        (out_dir / "index.yaml").write_text(
+            yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+        )
+        return scenarios
+    authored, _ = author_scenarios_for_sys(
+        bundle,
+        next(s for s in bundle.system_requirements.stage_deliverables if s.req_id == task.req_id),
+        session.state_events,
+        root,
+    )
+    return [scenario.model_dump(mode="json") for scenario in authored]
 
 
 _E8_TASK_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]\s*(.*)$")
@@ -960,6 +998,7 @@ class ExecutionService:
             if replaced_group is not None:
                 self._apply_rework_carryover(group, replaced_group)
             self._merge_guidance_notes(group, attachment)
+            self._merge_locked_scenarios(session, group, attachment)
             plan["dispatched"][gid] = group
         else:
             require(group is not None and sequence > group.get("remote_event_seq", 0)
@@ -2078,6 +2117,8 @@ class ExecutionService:
         non-APPROVED items enter the new authorization as QUEUED.
         L2 ``guidance_notes`` are NOT carried over from the old grant: the current
         round's guidance arrives via the new E1 attachment (``_merge_guidance_notes``).
+        ``scenarios_locked`` is likewise NOT carried over: the current E1 attachment
+        supplies the latest L2-locked QA scenarios (``_merge_locked_scenarios``).
         """
         old_manifest = old_group.get("manifest") or {}
         old_auth = old_manifest.get("authorization_id")
@@ -2189,6 +2230,41 @@ class ExecutionService:
                 if note not in feedback:
                     feedback.append(note)
             item["feedback"] = feedback
+
+    @staticmethod
+    def _merge_locked_scenarios(session, group, attachment):
+        """Persist L2-locked QA scenarios from the current E1 attachment on SYS items.
+
+        L2 authors/locks scenarios in the workspace and dispatches them via
+        ``attachment["task_contexts"][tid]["scenarios_readonly"]``. L3 must replay and
+        produce against that exact set (matching E8 L1) instead of re-authoring its own.
+        Empty or missing lists leave the item without ``scenarios_locked`` so legacy/mock
+        dispatches keep the fallback authoring path.
+        """
+        if not isinstance(attachment, dict):
+            return
+        contexts = attachment.get("task_contexts")
+        contexts = contexts if isinstance(contexts, dict) else {}
+        for tid, item in (group.get("items") or {}).items():
+            if not isinstance(item, dict) or item.get("derived"):
+                continue
+            source_tid = item.get("source_task_id") or tid
+            task = session.tasks.get(source_tid)
+            if task is None or task.kind != TaskKind.SYS:
+                continue
+            ctx = contexts.get(tid)
+            if not isinstance(ctx, dict):
+                ctx = contexts.get(source_tid)
+            if not isinstance(ctx, dict):
+                ctx = {}
+            locked = ctx.get("scenarios_readonly")
+            if isinstance(locked, list) and locked:
+                item["scenarios_locked"] = [
+                    dict(scenario) if isinstance(scenario, dict) else scenario.model_dump(mode="json")
+                    for scenario in locked
+                ]
+            else:
+                item.pop("scenarios_locked", None)
 
     @staticmethod
     def _dispatch(session, bundle, plan, entry, active):
@@ -2572,11 +2648,7 @@ class ExecutionService:
                 task = session.tasks[item["source_task_id"]]
                 scenarios = []
                 if task.kind == TaskKind.SYS:
-                    authored, _ = author_scenarios_for_sys(
-                        bundle, next(s for s in bundle.system_requirements.stage_deliverables if s.req_id == task.req_id),
-                        session.state_events, root,
-                    )
-                    scenarios = [scenario.model_dump(mode="json") for scenario in authored]
+                    scenarios = _prepare_sys_scenarios(item, task, bundle, session, root)
                 ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
                 prev_fb = _feedback_list(item.get("feedback"))
                 if item.get("versions"):

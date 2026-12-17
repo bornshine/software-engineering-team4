@@ -158,6 +158,18 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
                 "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'} 或 {inject_event: 'EVT_*'}，"
                 "可带可选字符串键 mode（如 mode: 'unbind'/'bind'）。"
             ),
+            "scenario_conformance_rule": (
+                "必须逐条满足 scenarios_readonly 中的锁定场景（它们就是验收时的断言，L3 自检与 E8 都按它们回放）："
+                "when_state/set_state 的字面量必须与场景 initial_state、expect.final_state 中同名状态的取值**及类型**一致"
+                "（例如场景里 ST_PROCESS_STAGE 是字符串 'POST'/'OFFER'，就必须用这些 enum 字符串，绝不可自造 0/1/2 数值阶段；"
+                "state_event_contract.states[].value_type 已给出取值域）；"
+                "每个场景每一步 action 的 input（若 action 带 mode，则规则需带相同 mode 或省略 mode 以匹配任意 mode）"
+                "都必须至少命中一条 transitions 规则；"
+                "命中后按 set_state/emit_events 推出的最终状态与事件必须满足该场景 expect；"
+                "场景涉及的共享状态（如 ST_FRAGMENTS_INSPECTED/ST_VERIFIED_ANCHORS/ST_EXPLOIT_TAGS 等 allowed_contract_ids.states）"
+                "必须列入 states 并在规则里正确更新。"
+                "建议输出前对每个场景逐步手算一遍命中与 final_state。"
+            ),
             "symbol_rule": (
                 "严禁在任何 .json/.ts/.js 文件（含注释与类型名）中自造契约外 ST_*/EVT_*/IN_* 标识符，"
                 "只能使用 output_contract.allowed_contract_ids 中已声明的精确 ID；"
