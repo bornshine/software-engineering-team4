@@ -477,7 +477,7 @@ class TestE8HarnessInjectionConsistency(unittest.TestCase):
             "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
             "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
         }
-        engine = OrchestratorEngine(config, base_dir=ROOT, force_mock=True, channel=channel)
+        engine = OrchestratorEngine(config, base_dir=ROOT, force_mock=True, channel=channel, integration_owner="orchestrator")
         engine.load_project(FIXTURE, engine_plugin_id="html5-web")
         engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm", "engine_plugin_id": "html5-web"})
         engine.dispatch_ready_groups(PROJECT)

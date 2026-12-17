@@ -1,14 +1,62 @@
-"""Orchestrator-side handoff contract v2 descriptor (pure decoupled L2 <-> L3)."""
+"""Orchestrator-side handoff contract v2 descriptor (pure decoupled L2 <-> L3).
+
+Integration owner (bornshinenew scheme §3.3/§11.3): exactly one writer owns
+the total-project baseline. Default ``integration_owner="execution"`` -- the
+execution-plane total merger receives packages, fast-forwards the total
+project and runs QA-FINAL; the orchestrator E8 receive/activate/QA-FINAL
+path is legacy-only. ``integration_owner="orchestrator"`` restores the legacy
+wording below verbatim (rollback / legacy tests). Resolution order:
+explicit argument (engine constructor) > ``config["integration_owner"]`` >
+``config["execution_integration"]["integration_owner"]`` > env
+``SE_INTEGRATION_OWNER`` > default ``"execution"``.
+"""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from se_contracts.check_registry import CHECK_VERSION, build_project_check_config
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.integration import (
+    DEFAULT_INTEGRATION_OWNER,
+    INTEGRATION_OWNER_EXECUTION,
+    INTEGRATION_OWNER_ORCHESTRATOR,
+    INTEGRATION_OWNERS,
+)
 from se_contracts.protocol import INTERFACE_VERSION_V3, MAX_MESSAGE_BYTES, PROTOCOL_V2
 from se_contracts.schemas import HandoffBundle, SessionState
+
+#: Env override for the integration owner (whole-process legacy switch,
+#: e.g. running the stock test suite in legacy mode).
+INTEGRATION_OWNER_ENV = "SE_INTEGRATION_OWNER"
+
+#: Owner-derived policy wording when the execution-plane total merger owns
+#: integration. Applied after the config deep-merge so the owner switch is
+#: authoritative for these keys (a stale config override cannot resurrect
+#: dual-write wording). Requirement defects suspend and escalate to god
+#: (lower-the-bar / abandon), never a G3 CR (scheme §5.2.6).
+_EXECUTION_OWNER_POLICY: Dict[str, Any] = {
+    "integration_owner": INTEGRATION_OWNER_EXECUTION,
+    "architecture": {
+        "integration_owner": INTEGRATION_OWNER_EXECUTION,
+        "integ_registration_owner": "execution_total_merger",
+        "qa_final_executor": "execution_total_merger",
+    },
+    "authority": {
+        "e8_tech_receive_issuer": "execution_total_merger",
+        "e8_milestone_activation_issuer": "execution_total_merger",
+        "integ_verifier": "execution_total_merger",
+        "qa_final_executor": "execution_total_merger",
+    },
+    "lifecycle": {
+        "requirement_defect_routing": "total_merge_suspended_req_defect_escalates_to_god",
+        "module_split_policy": {
+            "shared_generated_owner": "execution_total_merger",
+        },
+    },
+}
 
 DEFAULT_INTEGRATION_POLICY: Dict[str, Any] = {
     "architecture": {
@@ -84,11 +132,55 @@ def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any
     return out
 
 
+def resolve_integration_owner(
+    config: Optional[Dict[str, Any]] = None,
+    *,
+    explicit: Optional[str] = None,
+) -> str:
+    """Resolve the single-writer integration owner (see module docstring).
+
+    Raises ValueError on an explicitly configured value outside
+    ``INTEGRATION_OWNERS`` -- fail fast instead of silently dual-writing.
+    Absent everywhere -> ``DEFAULT_INTEGRATION_OWNER`` ("execution"), so old
+    construction points and old configs keep working unchanged.
+    """
+    cfg = config if isinstance(config, dict) else {}
+    nested = cfg.get("execution_integration")
+    candidates = (
+        ("integration_owner argument", explicit),
+        ("config.integration_owner", cfg.get("integration_owner")),
+        (
+            "config.execution_integration.integration_owner",
+            nested.get("integration_owner") if isinstance(nested, dict) else None,
+        ),
+        (f"env {INTEGRATION_OWNER_ENV}", os.environ.get(INTEGRATION_OWNER_ENV)),
+    )
+    for source, raw in candidates:
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            continue
+        owner = str(raw).strip().lower()
+        if owner not in INTEGRATION_OWNERS:
+            raise ValueError(
+                f"integration_owner 配置无效（来源 {source}）: {raw!r}，"
+                f"只许 {sorted(INTEGRATION_OWNERS)}。"
+            )
+        return owner
+    return DEFAULT_INTEGRATION_OWNER
+
+
 def resolve_integration_policy(config: Dict[str, Any]) -> Dict[str, Any]:
     override = config.get("execution_integration")
     if isinstance(override, dict):
-        return _deep_merge(DEFAULT_INTEGRATION_POLICY, override)
-    return _deep_merge(DEFAULT_INTEGRATION_POLICY, {})
+        policy = _deep_merge(DEFAULT_INTEGRATION_POLICY, override)
+    else:
+        policy = _deep_merge(DEFAULT_INTEGRATION_POLICY, {})
+    # The owner switch itself is not part of the policy wording: never leak a
+    # raw config echo of it into the descriptor.
+    policy.pop("integration_owner", None)
+    if resolve_integration_owner(config) == INTEGRATION_OWNER_ORCHESTRATOR:
+        # Legacy rollback: wording byte-identical to the pre-switch policy.
+        return policy
+    return _deep_merge(policy, _EXECUTION_OWNER_POLICY)
 
 
 def build_handoff_contract_descriptor(

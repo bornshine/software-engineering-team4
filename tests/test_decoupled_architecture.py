@@ -206,7 +206,7 @@ class TestDecoupledArchitecture(unittest.TestCase):
         }
         if templates is not None:
             cfg["execution_templates"] = templates
-        engine = OrchestratorEngine(cfg, base_dir=REPO_ROOT, force_mock=True, channel=channel)
+        engine = OrchestratorEngine(cfg, base_dir=REPO_ROOT, force_mock=True, channel=channel, integration_owner="orchestrator")
         return engine, channel
 
     def test_01_strict_static_layer_isolation(self) -> None:
@@ -604,7 +604,7 @@ class TestDecoupledArchitecture(unittest.TestCase):
             base_dir=REPO_ROOT,
             force_mock=False,
             channel=InMemoryExecutionChannel(blob_root=self.tmp / "blobs"),
-        )
+integration_owner="orchestrator")
         self.assertFalse(live_engine.is_mock_mode())
         report["head_tree"] = "tree-1"
         report["verification_mode"] = "real"

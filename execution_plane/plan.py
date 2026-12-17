@@ -10,6 +10,9 @@ from se_contracts.schemas import OrchestratorError, TaskKind, TaskStatus
 from se_contracts.write_scope import is_path_allowed
 
 from .config import DISCIPLINES
+from .integ_runtime import GROUP_ID as INTEG_GROUP_ID
+from .integ_runtime import TASK_ID as INTEG_TASK_ID
+from .integ_runtime import group_entry as _integ_group_entry
 from .mock_producer import mock_output_paths
 
 
@@ -112,6 +115,13 @@ def _auto_full_groups(tasks, bundle):
             "sample_seed": 0,
             "item_policies": policies,
         }
+
+    # 正式联调组：全部生产组之后接入运行时（depends_on 由 build_execution_plan
+    # 按 INTEG-RUNTIME 的任务依赖推导到各生产组）。
+    if INTEG_TASK_ID in tasks and modules:
+        groups[INTEG_GROUP_ID] = _integ_group_entry(
+            business_milestones=[bundle.system_requirements.milestone_scope]
+        )
     return groups
 
 
@@ -128,7 +138,16 @@ def _configured_groups(tasks, bundle, template):
 
         kinds = {task.kind for task in sources}
         is_bootstrap = group.group_kind == "bootstrap" or kinds == {TaskKind.TECH}
-        if is_bootstrap:
+        is_integration = group.group_kind == "integration"
+        if is_integration:
+            # 正式联调组：system 工种、跨模块、无 GDD 归属；不要求 INTEG-<module>
+            # 接收边界（控制面节点保持原样），组依赖由任务依赖推导。
+            if kinds != {TaskKind.SYS}:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"{group.group_id} 联调组只能包含 SYS（system 工种）任务。")
+            module = None
+            disciplines = ["system"]
+            milestones = {bundle.system_requirements.milestone_scope}
+        elif is_bootstrap:
             if kinds != {TaskKind.TECH}:
                 raise OrchestratorError("ERR_EXEC_CONFIG", f"{group.group_id} 初始化组只能包含 TECH 任务。")
             module = "BOOTSTRAP"
@@ -166,7 +185,12 @@ def _configured_groups(tasks, bundle, template):
             if item.rigidity == "SAMPLE" and DISCIPLINES[source.kind] not in group.sample_rates:
                 raise OrchestratorError("ERR_EXEC_CONFIG", f"{item.task_id} 缺少工种抽样比例。")
             if item.write_scope is not None and not all(
-                path.endswith("/") and "\\" not in path and is_path_allowed(path, source.writable_paths)
+                # 目录项（/ 结尾）与精确到文件的文件项都允许；文件项只授权该
+                # 文件本身（须与写域文件项全等，或位于写域目录项之下），
+                # 防止 game/src/main.js/evil 借文件名前缀绕过。
+                "\\" not in path and ".." not in path.split("/")
+                and any(path == scope or (scope.endswith("/") and is_path_allowed(path, [scope]))
+                        for scope in source.writable_paths)
                 for path in item.write_scope
             ):
                 raise OrchestratorError("ERR_EXEC_CONFIG", f"{item.task_id} 的写域超出编排授权。")
@@ -188,7 +212,7 @@ def _configured_groups(tasks, bundle, template):
             )
         groups[group.group_id] = {
             "group_id": group.group_id,
-            "group_kind": "bootstrap" if is_bootstrap else "production",
+            "group_kind": "integration" if is_integration else "bootstrap" if is_bootstrap else "production",
             "gdd_ref": module,
             "checkpoint": group.checkpoint,
             "task_ids": sorted(entries),

@@ -36,3 +36,22 @@ groups:
     items:
       - {task_id: ART-002, rigidity: AUTO}
       - {task_id: AUD-002, rigidity: AUTO}
+  # 正式运行时联调包：全部生产组合入后，把 SYS 声明与 generated 索引接入
+  # 运行时入口。写域精确到文件；*_system.json/generated/module_binding/
+  # contracts 禁写（只消费）。depends_on 亦由任务依赖推导，此处显式声明。
+  - group_id: TG-INTEG-RUNTIME
+    group_kind: integration
+    checkpoint: TG-INTEG-RUNTIME-M1
+    depends_on: [TG-GDD-M01-CORE, TG-GDD-M01-MEDIA, TG-GDD-M02-CORE, TG-GDD-M02-MEDIA]
+    items:
+      - task_id: INTEG-RUNTIME
+        rigidity: AUTO
+        write_scope:
+          - game/src/main.js
+          - game/index.html
+          - game/src/modules/input_handler.js
+          - game/src/modules/contract_registry.js
+          - game/src/modules/game_state.js
+          - game/src/modules/renderer.js
+          - game/src/modules/gdd-m01/
+          - game/tests/integration/

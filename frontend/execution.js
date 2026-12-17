@@ -6,18 +6,37 @@ const executionBoard = (() => {
     SCREEN_REJECTED: "待修正", PENDING_GOD: "待你审核", APPROVED: "已通过", REJECTED_BY_GOD: "已退回",
     BLOCKED: "等待前置", FROZEN: "已暂停", WAITING_DISPOSITION: "待处理", ABANDONED: "已放弃",
     READY: "可开始", DISPATCHED: "执行中", OWNERSHIP_BLOCKED: "已由排程接管", WAITING_AUTHORIZATION: "等待编排授权",
-    DELIVERED: "已交付待验", TECH_ACCEPTED: "验收通过", TECH_REJECTED: "验收未通过", MILESTONE_ACTIVE: "已合入生效",
+    DELIVERED: "已提交总合流器", TECH_ACCEPTED: "总合流验证通过", TECH_REJECTED: "总合流退回", MILESTONE_ACTIVE: "已合入总工程",
     tech: "基础工程", system: "程序系统", narrative: "剧情叙事", art: "2D 美术", audio: "音频声景",
   };
   const DISC_SUIT = { tech: "★", system: "⬡", narrative: "✦", art: "◈", audio: "♪" };
   const actionLabels = {
-    dispatch: "开始本组制作", autorunreview: "▶ 运行生产（画面/音频停在人工检验）", autorun: "⚡ 自动通过并交付", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
-    revoke: "撤销批准", candidate: "打包待交付", deliver: "确认交付",
-    receive: "运行集成检查", activate: "确认完成生效",
+    dispatch: "开始本组制作", autorunreview: "▶ 运行生产（画面/音频停在人工检验）", autorun: "⚡ 自动通过并提交总合流器", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
+    revoke: "撤销批准", candidate: "打包待交付", deliver: "提交总合流器",
+    receive: "提交总合流器", activate: "确认合入总工程",
+    declare_complete: "宣布全部交完", run_qa_final: "运行终检",
+    accept_total: "总验收通过", reject_total: "总验收打回",
+    set_expected_groups: "保存总任务清单",
     rejectpackage: "退回任务包", rejectmilestone: "退回重验", resolve: "确认处理",
     retryround: "开启新一轮", abandongroup: "放弃本组",
     replan: "保存依赖调整", sync: "同步状态",
   };
+  /* 总合流器（snapshot.integration，契约 se_contracts/integration.py） */
+  const TOTAL_STATE_LABELS = {
+    COLLECTING: "收集小任务包", QA_FINAL_RUNNING: "终检中",
+    AWAITING_TOTAL_ACCEPTANCE: "待总验收", RELEASED: "已发布", REWORK: "返工中",
+  };
+  const TOTAL_PACKAGE_LABELS = {
+    QUEUED: "排队", VERIFYING: "合流验证中", MERGED: "已合入", REJECTED: "已退回",
+    SUSPENDED_REQ_DEFECT: "需求缺陷挂起", SUPERSEDED: "已被改版替代", DIRTY: "待复验",
+  };
+  const TOTAL_COUNT_KEYS = [
+    ["queued", "QUEUED"], ["verifying", "VERIFYING"], ["merged", "MERGED"],
+    ["rejected", "REJECTED"], ["suspended_req_defect", "SUSPENDED_REQ_DEFECT"],
+    ["superseded", "SUPERSEDED"], ["dirty", "DIRTY"],
+  ];
+  /* 总工程级 command：不带 group/revision，body 只带冻结字段（+spec_version/command_id 通道字段） */
+  const TOTAL_ACTIONS = ["declare_complete", "run_qa_final", "accept_total", "reject_total", "set_expected_groups"];
   let visible = false;
   let selection;
   let snapshot;
@@ -168,7 +187,8 @@ const executionBoard = (() => {
           || JSON.stringify(data.capacity.slots) !== JSON.stringify(snapshot.capacity.slots)
           || data.capacity.pending_review.count !== snapshot.capacity.pending_review.count
           || JSON.stringify(data.capacity.budget) !== JSON.stringify(snapshot.capacity.budget)
-          || JSON.stringify(data.plan.groups) !== JSON.stringify(snapshot.plan.groups);
+          || JSON.stringify(data.plan.groups) !== JSON.stringify(snapshot.plan.groups)
+          || JSON.stringify(data.integration || null) !== JSON.stringify(snapshot.integration || null);
       if (changed) {
         snapshot = data;
         await refreshAux(current);
@@ -209,7 +229,7 @@ const executionBoard = (() => {
 
   const btn = (action, task = "", muted = false) =>
     `<button type="button" class="${muted ? "quiet-btn btn-xs" : "primary-btn btn-xs"}" data-exec-action="${action}" data-task="${esc(task)}"
-       ${busy || (!["dispatch", "sync", "autorun", "autorunreview"].includes(action) && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
+       ${busy || (!["dispatch", "sync", "autorun", "autorunreview", ...TOTAL_ACTIONS].includes(action) && !activeGroup()?.mutable) ? "disabled" : ""}>${actionLabels[action]}</button>`;
 
   function computeTotals() {
     const totals = { total: 0, approved: 0, missing: 0, pending: 0, executing: 0, authorized: 0, active: 0 };
@@ -362,8 +382,8 @@ const executionBoard = (() => {
       <section class="game-card exec-section" aria-label="执行层任务组流向图">
         <div class="exec-section-head">
           <div>
-            <h2>执行层产线拓扑 · E1 授权与 E8 交付流向</h2>
-            <p class="exec-note">展示从第二层编排授权（E1）到第三层各执行组生产、审校、打包交付（E8）的完整流水线。</p>
+            <h2>执行层产线拓扑 · E1 授权与总合流流向</h2>
+            <p class="exec-note">展示从第二层编排授权（E1）到第三层各执行组生产、审校、打包提交总合流器增量合入总工程的完整流水线。</p>
           </div>
           <span class="exec-badge-mono">协议 ${esc(snapshot.interface_version || "exec-v2")} · 事件 #${snapshot.last_event_seq || 0}</span>
         </div>
@@ -403,12 +423,13 @@ const executionBoard = (() => {
 
     const disp = aiRoster.dispatch || {};
     const mrg = aiRoster.merge || {};
+    const tqa = aiRoster.total_qa || {};
     return `
       <section class="game-card exec-section" aria-label="执行层 AI 阵容">
         <div class="exec-section-head">
           <div>
             <h2>执行层 AI 生产与异构审校阵容</h2>
-            <p class="exec-note">调度：<code>${esc(disp.provider || "mock")}${disp.model ? ` · ${esc(disp.model)}` : ""}</code> · 合流：<code>${esc(mrg.provider || "mock")}${mrg.model ? ` · ${esc(mrg.model)}` : ""}</code></p>
+            <p class="exec-note">调度：<code>${esc(disp.provider || "mock")}${disp.model ? ` · ${esc(disp.model)}` : ""}</code> · 合流：<code>${esc(mrg.provider || "mock")}${mrg.model ? ` · ${esc(mrg.model)}` : ""}</code> · 总合流QA：<code>${esc(tqa.provider || "mock")}${tqa.model ? ` · ${esc(tqa.model)}` : ""}</code></p>
           </div>
           <button type="button" class="quiet-btn btn-xs" data-exec-action="openmodels">调整执行模型 →</button>
         </div>
@@ -423,9 +444,18 @@ const executionBoard = (() => {
       candidate_ready: "已生成待交付候选包",
       item_authorized: "子项开始制作",
       candidate_invalidated: "旧交付包已作废",
-      task_package_delivered: "已提交 E8 交付包",
-      task_package_tech_result: "收到第二层验收结果",
-      project_review_result: "里程碑已批准生效",
+      task_package_delivered: "已提交交付包",
+      task_package_tech_result: "技术验收结果",
+      project_review_result: "合入生效结果",
+      total_package_submitted: "已提交总合流器",
+      total_merge_verified: "总合流验证通过",
+      total_merge_rejected: "总合流退回",
+      total_package_merged: "已合入总工程",
+      total_package_superseded: "改版替代",
+      total_completion_declared: "已宣布全部交完",
+      qa_final_completed: "终检完成",
+      total_accepted: "总验收通过",
+      total_rejected: "总验收打回",
       release_delivery_revoked: "已退回修改",
       artifact_state_changed: "产出状态更新",
       orchestrator_notice: "编排同步通知",
@@ -482,7 +512,7 @@ const executionBoard = (() => {
       ${snapshot.remote_role ? `<p class="exec-note">E1/E8 ${snapshot.remote?.mode === "http" ? "HTTP 桥" : "共享目录通道"} · ${snapshot.remote_role === "execution" ? "执行端" : "编排端"}${
         snapshot.remote ? ` · ${esc(snapshot.remote.project_id)}@${esc(snapshot.remote.spec_version)} · ${esc(snapshot.remote.channel_id)} · 已确认 ${snapshot.remote.outbox?.confirmed ?? 0} · 待确认 ${snapshot.remote.outbox?.pending ?? 0}` : ""
       }${snapshot.remote?.last_sync?.errors?.length ? ` · 最近错误：${esc(snapshot.remote.last_sync.errors.map((e) => e.reason || e.file || JSON.stringify(e)).join(" · "))}` : ""}</p>` : ""}
-    ` + renderKpiStrip(totals) + renderPipelineGraph() + renderAiRosterPanel();
+    ` + renderKpiStrip(totals) + renderPipelineGraph() + renderTotalIntegration() + renderAiRosterPanel();
 
     if (!group) {
       board.innerHTML = `${errorBox}${topVisuals}${renderLiveEventsCard()}`;
@@ -554,7 +584,7 @@ const executionBoard = (() => {
             ${items.map(renderItem).join("") || '<p class="exec-note">当前筛选条件下没有任务项。</p>'}
           </section>
           <section aria-labelledby="execution-delivery-title">
-            <h2 id="execution-delivery-title">E8 打包与里程碑交付</h2>
+            <h2 id="execution-delivery-title">总合流器 · 增量合入总工程</h2>
             ${renderDelivery(group)}
           </section>
         </div>
@@ -856,6 +886,90 @@ const executionBoard = (() => {
     return `<ul class="exec-evidence">${checks.map(renderVerificationCheckRow).join("")}</ul>`;
   }
 
+  /* 总工程进度区：读 snapshot.integration（IntegrationSnapshot 投影），
+     操作走同一 command 通道，body 字段按冻结表（见 apply 的 TOTAL_ACTIONS 分支）。 */
+  function renderTotalIntegration() {
+    const integ = snapshot?.integration;
+    if (!integ) {
+      return `<section class="game-card exec-section" aria-label="总工程进度">
+        <div class="exec-section-head"><h2>总工程进度</h2></div>
+        <p class="exec-note">总合流器状态尚未接入（执行层未提供 snapshot.integration 投影）。</p>
+      </section>`;
+    }
+    const counts = integ.counts || {};
+    const merged = Number(counts.merged || 0);
+    const expectedTotal = Number(integ.expected_total || 0);
+    const expectedMerged = Number(integ.expected_merged || 0);
+    const inFlight = TOTAL_COUNT_KEYS.reduce(
+      (sum, [key]) => sum + (key === "superseded" ? 0 : Number(counts[key] || 0)), 0);
+    const pct = expectedTotal
+      ? Math.min(100, Math.round((expectedMerged / expectedTotal) * 100))
+      : inFlight ? Math.round((merged / inFlight) * 100) : 0;
+    const stateLabel = TOTAL_STATE_LABELS[integ.state] || integ.state || "—";
+    const chips = TOTAL_COUNT_KEYS
+      .map(([key, status]) => `<span class="exec-inspect-chip ${key === "merged" ? "is-ok" : ["rejected", "suspended_req_defect", "dirty"].includes(key) && counts[key] ? "is-alert" : ""}">${TOTAL_PACKAGE_LABELS[status]} <strong>${Number(counts[key] || 0)}</strong></span>`)
+      .join("");
+    const completion = integ.completion
+      ? `<p class="exec-note">完成信号：${integ.completion.mode === "declared" ? "已宣布全部交完" : "总任务清单已齐"} · ${esc(integ.completion.by || "")} · ${esc(integ.completion.at || "")}</p>`
+      : "";
+    const qa = integ.qa_final;
+    const qaHtml = qa
+      ? `<p class="exec-note">终检（QA-FINAL）：${qa.passed ? "✓ 通过" : "✕ 未通过"} · ${qa.verification_mode === "mock" ? "Mock 证据（不可发布）" : "真实证据"}${qa.release_eligible ? " · 可发布" : ""}${qa.head_commit_short ? ` · 绑定总工程 <code>${esc(qa.head_commit_short)}</code>` : ""}${qa.blocking_reasons?.length ? `<br>阻断原因：${esc(qa.blocking_reasons.join("、"))}` : ""}</p>`
+      : "";
+    const fin = integ.final_delivery;
+    const finHtml = fin
+      ? `<p class="exec-note">最终交付：总工程 <code>${esc(fin.head_commit_short || (fin.head_commit || "").slice(0, 12) || "—")}</code> · 已合流包回执 ${(fin.package_receipts || []).length} 份${fin.release_tag ? ` · 发布标记 <code>${esc(fin.release_tag)}</code>` : ""}</p>`
+      : "";
+    const field = (name) => `total:${name}`;
+    const input = (name, label, placeholder) =>
+      `<label class="exec-feedback">${label}<input type="text" data-review-field="${field(name)}" value="${esc(drafts.get(field(name)) || "")}" placeholder="${esc(placeholder)}" maxlength="500"></label>`;
+    let ops = "";
+    if (snapshot.remote_role === "orchestrator") {
+      ops = `<p class="exec-note">总合流操作在执行层本地进行，编排端只读。</p>`;
+    } else if (integ.state === "COLLECTING" || integ.state === "REWORK") {
+      ops = `<div class="exec-actions">
+          ${input("declared_by", "宣布人", "human_director")}
+          ${btn("declare_complete")}${btn("run_qa_final", "", true)}
+        </div>
+        <div class="exec-actions">
+          ${input("expected_groups", "总任务清单（组 ID，空格/逗号分隔）", (integ.expected_groups || []).join(" "))}
+          ${btn("set_expected_groups", "", true)}
+        </div>`;
+    } else if (integ.state === "QA_FINAL_RUNNING") {
+      ops = `<p class="exec-note">终检运行中，完成后进入总验收。</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div>`;
+    } else if (integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
+      // Mock 证据不可发布：只有真 API QA-FINAL（real + release_eligible）
+      // 才给总验收通过入口；mock 停在此处，须配真实 total_qa 重跑终检。
+      const releasable = Boolean(qa && qa.passed && qa.verification_mode === "real" && qa.release_eligible);
+      ops = (releasable ? `<div class="exec-actions">
+          ${input("approved_by", "总验收批准人", "human_director")}
+          ${input("accept_audit_id", "审计编号（可空，自动生成）", "")}
+          ${btn("accept_total")}
+        </div>` : `<p class="exec-note">当前终检为 Mock 证据（不可发布）：请配置真实 total_qa 并以真 API 重跑终检（QA-FINAL），真实证据通过后才能总验收发布。</p>
+        <div class="exec-actions">${btn("run_qa_final", "", true)}</div>`) + `
+        <div class="exec-actions">
+          ${input("rejected_by", "打回人", "human_director")}
+          ${input("reject_reason", "打回原因（必填）", "")}
+          ${input("reject_audit_id", "审计编号（可空，自动生成）", "")}
+          ${btn("reject_total", "", true)}
+        </div>`;
+    } else if (integ.state === "RELEASED") {
+      ops = `<p class="exec-note">总验收已通过，完整游戏已发布。</p>`;
+    }
+    return `<section class="game-card exec-section" aria-label="总工程进度">
+      <div class="exec-section-head">
+        <div>
+          <h2>总工程进度 · ${esc(stateLabel)}</h2>
+          <p class="exec-note">小任务包经总合流器增量合入总工程${integ.head_commit_short ? ` · 当前总工程 <code>${esc(integ.head_commit_short)}</code>` : ""}${expectedTotal ? ` · 清单进度 ${expectedMerged} / ${expectedTotal} 组已合流` : ` · 已合流 ${merged} 包`}</p>
+        </div>
+        <span class="exec-badge-mono">${esc(integ.check_version || "total-merger/v1")}</span>
+      </div>
+      <div class="track"><div class="fill fill-ok" style="width:${pct}%"></div></div>
+      <div class="exec-inspect-stats" style="margin-top:10px;">${chips}</div>
+      ${completion}${qaHtml}${finHtml}${ops}
+    </section>`;
+  }
+
   function renderDelivery(group) {
     const { candidate, delivery } = group;
     const stages = ["DELIVERED", "TECH_ACCEPTED", "MILESTONE_ACTIVE"];
@@ -867,30 +981,34 @@ const executionBoard = (() => {
     } else if (group.pending_review) {
       action = renderReview(group, "resolve");
     } else if (!candidate) {
-      action = snapshot.remote_role === "orchestrator" ? '<p class="exec-note">等待当前分组完成打包交付。</p>'
+      action = snapshot.remote_role === "orchestrator" ? '<p class="exec-note">等待当前分组打包并提交总合流器。</p>'
         : group.blockers.length
         ? `<p class="exec-note">等待完成前置项：${esc(group.blockers.join("、"))}</p>`
         : btn("candidate");
     } else if (!delivery) {
+      /* 提交总合流器：deliver 后自动连跑 receive（总合流验证+合入） */
       action = btn("deliver") + renderReview(group, "rejectpackage");
     } else if (position === 0) {
-      action = snapshot.remote_role === "execution" ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="g1">前往第二层运行独立验收 →</button>` : btn("receive");
+      /* 已提交总合流器但尚未合入（含机器类失败重试）：本地总合流按钮，不再跳第二层 */
+      action = btn("receive");
     } else if (position === 1) {
-      action = snapshot.remote_role === "execution" ? `<button type="button" class="quiet-btn btn-xs" data-exec-action="g1">前往第二层批准合入 →</button>`
-        : btn("activate") + renderReview(group, "rejectmilestone");
+      /* 总合流验证通过：默认自动快进合入；仅人工批准扣留（promotion_pending）时出现 activate */
+      action = delivery.promotion_pending
+        ? `<p class="exec-note">总合流验证通过，等待人工批准合入总工程。</p>` + btn("activate") + renderReview(group, "rejectmilestone")
+        : `<p class="exec-note">总合流验证通过，正在合入总工程…</p>`;
     } else {
-      action = `<p class="exec-note">已批准生效 · ${esc(delivery.milestone_id)}</p>`;
+      action = `<p class="exec-note">已合入总工程${delivery.milestone_id ? ` · ${esc(delivery.milestone_id)}` : ""}</p>`;
     }
     return `<article class="exec-package">
       <ol class="exec-stages">${stages.map((stage, i) =>
         `<li class="${i <= position ? "done" : ""}"><span>${labels[stage]}</span><small>${i <= position ? "完成" : "待完成"}</small></li>`).join("")}</ol>
       ${candidate ? `<div class="exec-candidate">
-        <strong>待交付产出包</strong>
+        <strong>待提交总合流器的产出包</strong>
         <ul class="exec-evidence">${Object.entries(candidate.items).map(([key, value]) =>
           `<li><code>${esc(key)}</code> <span>第 ${value.artifact_version} 版 · ${Object.keys(value.files).length} 个文件</span></li>`).join("")}</ul>
         ${candidate.merge_ai?.summary ? `<p class="exec-note">整合摘要：${esc(candidate.merge_ai.summary)}</p>` : ""}
       </div>` : ""}
-      ${rejected ? `<p class="exec-error" role="alert"><strong>接收未通过</strong><br>${esc(delivery.failure.detail)}</p>` : ""}
+      ${rejected ? `<p class="exec-error" role="alert"><strong>总合流退回</strong><br>${esc(delivery.failure?.detail || "总合流验证未通过，详见下方检查明细。")}</p>` : ""}
       ${delivery?.verification ? renderVerificationChecks(delivery.verification, delivery) : ""}
       <div class="exec-actions">${action}</div>
     </article>`;
@@ -919,11 +1037,40 @@ const executionBoard = (() => {
     </details>`;
   }
 
-  async function apply(action, taskId) {
-    if (busy || !selection || !snapshot) return;
+  async function apply(action, taskId, chained = false) {
+    if ((busy && !chained) || !selection || !snapshot) return;
     const current = selection;
-    const group = ["dispatch", "replan", "sync"].includes(action) ? null : activeGroup();
+    const group = ["dispatch", "replan", "sync", ...TOTAL_ACTIONS].includes(action) ? null : activeGroup();
     const body = { spec_version: snapshot.spec_version };
+    if (TOTAL_ACTIONS.includes(action)) {
+      /* 总工程级 command 冻结字段（协调员冻结表，C 同步实现）：
+         declare_complete {declared_by} / run_qa_final {} /
+         accept_total {approved_by, audit_id} /
+         reject_total {rejected_by, reason, audit_id} /
+         set_expected_groups {expected_groups:[group_id...]}。
+         不带 group_id/expected_revision；spec_version/command_id 为通道字段。 */
+      const draft = (name) => (drafts.get(`total:${name}`) || "").trim();
+      const auditId = (name, prefix) => draft(name) || `${prefix}-${new Date().toISOString()}`;
+      if (action === "declare_complete") {
+        body.declared_by = draft("declared_by") || "human_director";
+      } else if (action === "accept_total") {
+        body.approved_by = draft("approved_by") || "human_director";
+        body.audit_id = auditId("accept_audit_id", "total-accept");
+      } else if (action === "reject_total") {
+        body.rejected_by = draft("rejected_by") || "human_director";
+        body.reason = draft("reject_reason");
+        body.audit_id = auditId("reject_audit_id", "total-reject");
+        if (!body.reason) {
+          error = "请填写总验收打回原因。";
+          render();
+          board.querySelector('[data-review-field="total:reject_reason"]')?.focus();
+          return;
+        }
+        if (!window.confirm("确认总验收打回？将进入判责返工，改版包需重新总合流。")) return;
+      } else if (action === "set_expected_groups") {
+        body.expected_groups = draft("expected_groups").split(/[\s,，、]+/).filter(Boolean);
+      }
+    }
     if (action === "dispatch") Object.assign(body, { ...(taskId ? { group_id: taskId } : {}), plan_revision: snapshot.plan.revision_seq });
     if (group) Object.assign(body, { group_id: group.group_id, authorization_id: group.manifest.authorization_id });
     const item = group?.items[taskId];
@@ -989,6 +1136,13 @@ const executionBoard = (() => {
       await refreshAux(current);
       emitL3Summary();
       connect();
+      if (action === "deliver" && !data.replayed) {
+        /* 提交总合流器后自动连跑 receive：总合流验证通过即合入总工程，
+           退回则进判责返工（结果在交付区与总工程进度区可见）。 */
+        notice = "已提交总合流器，正在运行总合流验证…";
+        render();
+        await apply("receive", taskId, true);
+      }
     } catch (err) {
       if (current !== selection) return;
       error = err.message;
@@ -1053,7 +1207,7 @@ const executionBoard = (() => {
       busy = true;
       error = "";
       notice = approvePending
-        ? "正在自动执行当前产出组（通过全部校验并打包交付至第二层）…"
+        ? "正在自动执行当前产出组（通过全部校验并提交总合流器）…"
         : "正在驱动 AI 执行产出（工程/代码自动校验通过，画面与音频停在主观人工检验）…";
       render();
       void apiPost(`${selection.url}/autorun`, {
@@ -1074,7 +1228,7 @@ const executionBoard = (() => {
 
           if (res.delivered) {
             error = "";
-            notice = `已完成 ${res.group_id} 自动产出并交付给第二层编排器！正在同步至第二层…`;
+            notice = `已完成 ${res.group_id} 自动产出并提交总合流器！正在同步至第二层…`;
             // 同步通知第二层立即拉取刚交付的 E8 包
             try {
               await fetch(`/orchestrator/api/projects/${encodeURIComponent(selection.project)}/execution/sync`, {
@@ -1082,9 +1236,9 @@ const executionBoard = (() => {
                 headers: { "Content-Type": "application/json" },
                 body: "{}",
               });
-              notice = `已完成 ${res.group_id} 自动产出、交付 E8 并已同步至第二层编排器，可前往第二层验收合入！`;
+              notice = `已完成 ${res.group_id} 自动产出、提交总合流器并已同步至第二层编排器，可前往第二层验收合入！`;
             } catch (_) {
-              notice = `已完成 ${res.group_id} 自动产出并交付 E8，请前往第二层点击同步与验收！`;
+              notice = `已完成 ${res.group_id} 自动产出并提交总合流器，请前往第二层点击同步与验收！`;
             }
           } else if (stopMsg || errSummary) {
             notice = stepCount ? `已推进 ${stepCount} 步后中断，请查看下方具体原因。` : "";
@@ -1098,7 +1252,7 @@ const executionBoard = (() => {
               error = `本组当前无可推进步骤（可能存在未通过初审的子项，请展开下方子项查看详细体检/审校意见）。`;
               notice = "";
             } else {
-              notice = `已完成本组生产与自动校验（共 ${stepCount} 步），无需人工审批项，可点击右侧「打包待交付 / 确认交付」或「⚡ 自动通过并交付」。`;
+              notice = `已完成本组生产与自动校验（共 ${stepCount} 步），无需人工审批项，可点击右侧「打包待交付 / 提交总合流器」或「⚡ 自动通过并提交总合流器」。`;
             }
           } else if (stepCount === 0) {
             error = `未能自动推进（共 0 步），请查看下方任务项的初审驳回原因或前置依赖。`;
@@ -1130,6 +1284,9 @@ const executionBoard = (() => {
       renderVerificationChecks,
       verificationModeHint,
       renderEvidence,
+      renderTotalIntegration,
+      TOTAL_STATE_LABELS,
+      TOTAL_PACKAGE_LABELS,
     };
   }
   return { open, close, sync, refresh: () => refresh(true) };

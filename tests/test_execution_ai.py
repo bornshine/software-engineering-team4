@@ -592,51 +592,92 @@ class ExecutionAITest(unittest.TestCase):
                 agent=producer, reviewer=reviewer, calls=FakeCalls(), review_lock=nullcontext(),
             )
             self.assertEqual(len(contexts), 2)
-            self.assertIn("Date.now()", instructions_log[0])
-            self.assertIn("Math.random()", instructions_log[0])
-            self.assertIn("完全确定性", instructions_log[0])
-            self.assertIn("replay_harness 必须共享并合并两个系统的同一个状态对象", instructions_log[0])
-            self.assertIn("场景断言必须基于该共享状态的真实变化", instructions_log[0])
-            self.assertIn("禁止使用 localeCompare", instructions_log[0])
-            self.assertIn("数值型 timestamp", instructions_log[0])
-            self.assertIn("生成真实可解析的 .yaml 契约文件", instructions_log[0])
-            self.assertIn("不得把契约写到授权写域之外", instructions_log[0])
-            self.assertIn("IN_SPRING_SAMPLE_SAMPLE", instructions_log[0])
-            self.assertIn("必须先校验当前处于宵禁阶段", instructions_log[0])
-            self.assertIn("离线直接执行成功", instructions_log[0])
-            self.assertIn("显式建模宵禁阶段", instructions_log[0])
-            self.assertIn("禁止只打印成功并退出 0 的占位脚本", instructions_log[0])
-            self.assertIn("system_deliverables", instructions_log[0])
-            self.assertIn("ST_COURT_SUSPICION 初始值 20", instructions_log[0])
-            self.assertIn("scenario/v1", instructions_log[0])
-            self.assertIn("EVT_DRINK_RIVER_WATER", instructions_log[0])
-            self.assertIn("禁止按 actions 出现顺序逐个立即发出不可撤回事件", instructions_log[0])
-            self.assertIn("禁止 require/import 任何第三方 npm 包", instructions_log[0])
-            self.assertIn("禁止修改初始前提", instructions_log[0])
-            self.assertIn("禁止在 replay_harness 中硬编码改写 ST_WATER_CURSE_STAGE=0", instructions_log[0])
-            self.assertIn("禁止出现 TODO、未实现、暂假设、可能失败", instructions_log[0])
-            self.assertIn("受限 YAML 子集", instructions_log[0])
-            self.assertIn("replay_harness.ts 中禁止出现 .filter(/.map(", instructions_log[0])
-            self.assertIn("placeholder/占位", instructions_log[0])
-            self.assertIn("同时必须覆盖 SYS-002", instructions_log[0])
-            self.assertIn("ST_COURT_SUSPICION 初始值 20", instructions_log[0])
-            self.assertIn("第 7 日昼间质询结束", instructions_log[0])
-            self.assertIn("perf.js 使用固定迭代次数与结果摘要", instructions_log[0])
-            self.assertIn("finalBranchReached", instructions_log[0])
-            self.assertIn("最终红线（任一不满足即不合格）", instructions_log[0])
-            self.assertIn("禁止使用模块级可变变量/全局计数器", instructions_log[0])
-            self.assertIn("Math.max(ST_WATER_CURSE_STAGE, 1)", instructions_log[0])
-            self.assertIn("所有仅导入类型的语句必须使用", instructions_log[0])
-            self.assertIn("import type", instructions_log[0])
-            self.assertIn("build.js 只做离线静态校验", instructions_log[0])
-            self.assertIn("is_genuine === true", instructions_log[0])
-            self.assertIn("禁止出现 .filter(/.map(", instructions_log[0])
-            self.assertIn("所有 import 语句位于文件顶部", instructions_log[0])
-            self.assertIn("cwd 固定为 game/", instructions_log[0])
-            self.assertIn("files[].path 必须全部是相对 POSIX 路径", instructions_log[0])
-            self.assertIn("解析失败必须抛出错误", instructions_log[0])
-            self.assertIn("不得永久抑制 court_system", instructions_log[0])
-            self.assertIn("破咒后的后续帧继续提交伪证", instructions_log[0])
+            # 本用例生产者是 TECH-001：生产提示按骨架口径收窄（老大拍板），
+            # 不再下发 SYS 全量业务硬要求；SYS 生产提示全量不变由
+            # tests.test_bootstrap_skeleton_review 的 SYS 用例锁死。
+            from execution_plane.service import BOOTSTRAP_TECH_PRODUCE_RULES
+
+            tech_instructions = instructions_log[0]
+            self.assertTrue(tech_instructions.endswith(BOOTSTRAP_TECH_PRODUCE_RULES))
+            # 骨架口径声明：SYS 业务不在 TECH-001 范围、由后续 SYS 任务完成。
+            for phrase in (
+                "bootstrap/TECH-001 骨架口径",
+                "只搭工程骨架，不实现 SYS 业务",
+                "不是本任务的实现清单",
+                "同帧并发优先级",
+                "业务日志",
+                "数值结算/钳位",
+                "SYS 业务实现明确不在 TECH-001 范围内，由后续 SYS 任务完成",
+                "不要为凑 SYS 规则堆代码",
+                "不要在构建/冒烟/回放测试里断言 SYS 业务结果",
+            ):
+                self.assertIn(phrase, tech_instructions)
+            # 骨架五项：契约完整一致/入口实质逻辑/构建冒烟可跑/harness 就位/写域格式。
+            for phrase in (
+                "契约完整一致",
+                "exposed_state_ids/emitted_event_ids",
+                "契约面声明与占位接线就位",
+                "严禁自造 ID",
+                "数据格式契约文件（如 YAML schema）必须真实可解析",
+                "位于授权写域内",
+                "工程入口有实质逻辑",
+                "output_contract.required_files 全部交付",
+                "非空壳/非占位",
+                "构建/冒烟可跑",
+                "离线可直接执行成功",
+                "不依赖未安装的第三方包",
+                "非 echo/占位命令",
+                "校验失败以非零退出码结束",
+                "回放 harness 就位",
+                "scenario/v1",
+                "不要求 SYS 场景断言通过",
+                "不得伪造回放结果",
+                "Date.now",
+                "Math.random",
+                "保持确定性",
+                "禁止 localeCompare",
+                "数值型 seq/timestamp",
+                "写域/格式合规",
+                "files[].path 必须全部是相对 POSIX 路径",
+                "仅导入类型用 import type",
+                "import 位于文件顶部",
+                "禁止出现 placeholder、占位、TODO、未实现",
+                "system_deliverables",
+            ):
+                self.assertIn(phrase, tech_instructions)
+            # SYS 业务硬要求不得再下发给 TECH（旧断言逐项转为反向锁死）：
+            # 双系统共享状态/宵禁前置/疑心结算/同帧优先实现/终局/存读档往返等。
+            for sys_marker in (
+                "replay_harness 必须共享并合并两个系统的同一个状态对象",
+                "场景断言必须基于该共享状态的真实变化",
+                "IN_SPRING_SAMPLE_SAMPLE",
+                "必须先校验当前处于宵禁阶段",
+                "显式建模宵禁阶段",
+                "ST_COURT_SUSPICION 初始值 20",
+                "EVT_DRINK_RIVER_WATER",
+                "禁止按 actions 出现顺序逐个立即发出不可撤回事件",
+                "禁止在 replay_harness 中硬编码改写 ST_WATER_CURSE_STAGE=0",
+                "受限 YAML 子集",
+                "replay_harness.ts 中禁止出现 .filter(/.map(",
+                "同时必须覆盖 SYS-002",
+                "第 7 日昼间质询结束",
+                "perf.js 使用固定迭代次数与结果摘要",
+                "finalBranchReached",
+                "最终红线（任一不满足即不合格）",
+                "禁止使用模块级可变变量/全局计数器",
+                "Math.max(ST_WATER_CURSE_STAGE, 1)",
+                "build.js 只做离线静态校验",
+                "is_genuine === true",
+                "cwd 固定为 game/",
+                "禁止修改初始前提",
+                "不得永久抑制 court_system",
+                "破咒后的后续帧继续提交伪证",
+                "curse_system",
+                "court_system",
+                "hasBreakInFrame",
+                "save_schema",
+            ):
+                self.assertNotIn(sys_marker, tech_instructions)
             reviewed = {entry["path"]: entry for entry in contexts[1]["files"]}
             reviewed_pkg = json.loads(reviewed["game/package.json"]["text_excerpt"])
             self.assertEqual(reviewed_pkg["name"], "demo")

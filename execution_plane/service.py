@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import inspect
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -17,8 +20,36 @@ from typing import Optional, Tuple
 from uuid import UUID, uuid4
 
 from se_contracts.budget import BudgetGuard
-from se_contracts.context import pack_task_context
-from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.context import (
+    BOOTSTRAP_SKELETON_REVIEW_NOTE,
+    BOOTSTRAP_SKELETON_REVIEW_SCOPE,
+    pack_task_context,
+    scenario_prompt_section,
+    skeleton_review_context,
+)
+from se_contracts.integration import (
+    EVENT_QA_FINAL_COMPLETED,
+    EVENT_TOTAL_ACCEPTED,
+    EVENT_TOTAL_COMPLETION_DECLARED,
+    EVENT_TOTAL_MERGE_REJECTED,
+    EVENT_TOTAL_MERGE_VERIFIED,
+    EVENT_TOTAL_PACKAGE_MERGED,
+    EVENT_TOTAL_PACKAGE_SUBMITTED,
+    EVENT_TOTAL_REJECTED,
+    INTEGRATION_OWNER_EXECUTION,
+    INTEGRATION_OWNER_ORCHESTRATOR,
+    INTEGRATION_OWNERS,
+    MACHINE_FAILURE_CODES,
+    TOTAL_EVENT_SOURCE,
+    TOTAL_INTEGRATION_EVENTS,
+    IntegrationSnapshot,
+)
+from se_contracts.hashing import (
+    canonical_content_bytes,
+    canonical_file_bytes,
+    compute_file_sha256,
+    stable_json_sha256,
+)
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import (
     IntegrationError,
@@ -26,7 +57,14 @@ from se_contracts.protocol import (
     sign_event_envelope,
 )
 from se_contracts.scenario_runner import author_scenarios_for_sys, stage_authoritative_replay_harness
-from se_contracts.schemas import ArtifactFile, OrchestratorError, ProjectState, TaskKind, TaskStatus
+from se_contracts.schemas import (
+    ArtifactFile,
+    ArtifactManifest,
+    OrchestratorError,
+    ProjectState,
+    TaskKind,
+    TaskStatus,
+)
 from se_contracts.state_owner import utc_now_iso
 from se_contracts.write_scope import is_path_allowed
 
@@ -50,11 +88,32 @@ from .artifacts import (
 )
 from .capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
 from .config import DISCIPLINES
+from .integ_runtime import (
+    PRODUCE_RULES as INTEG_PRODUCE_RULES,
+    REVIEW_NOTE as INTEG_REVIEW_NOTE,
+    SCOPE_OVERRIDE as INTEG_SCOPE_OVERRIDE,
+    collect_reference as _collect_integ_reference,
+    enrich_context as _enrich_integ_context,
+    is_integ_task,
+    plan_extension_added_groups,
+    static_violations as _integ_static_violations,
+)
 from .mock_producer import MockWorker, mock_output_paths
 from .plan import build_execution_plan, group_blockers
 from .remote import ROUTES
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
-from .rework import CONFIDENCE_THRESHOLD, WARNING_LEVELS, active_freezes, downstream, evidence_catalog, impacted, release_rework
+from .rework import (
+    CONFIDENCE_THRESHOLD,
+    REWORK_SCOPES,
+    TOTAL_MERGE_SCOPE,
+    WARNING_LEVELS,
+    active_freezes,
+    downstream,
+    evidence_catalog,
+    impacted,
+    normalize_scope,
+    release_rework,
+)
 
 INTERFACE_VERSION = "exec-v2"
 #: AI.REVIEW.v1 只做静态审阅：以可见全文 + 确定性 L1/FILE.MANIFEST 检查为准，
@@ -69,11 +128,78 @@ REVIEW_INSTRUCTIONS = (
     "断言逻辑错误、违反禁用项）时才判 FAIL，并在 reason 中先给出失败原因与可执行的修改建议（指明文件与位置）。"
     '返回 JSON：{"passed": true 或 false, "reason": "FAIL 时为失败原因/缺陷与修改建议；PASS 时为可核对依据"}。'
 )
+#: bootstrap/TECH-001 专用审校提示：通用静态审阅 + 骨架口径。仅 tech 工种使用，
+#: SYS/INTEG/QA-FINAL 仍用上面的 REVIEW_INSTRUCTIONS 全量业务审，一字不改。
+#: 配套 review_input.task 经 skeleton_review_context 剥掉 SYS 业务规则注入
+#: （requirement.system_deliverables 的 business_rules 等），双保险防骨架被
+#: SYS 规则打回；骨架本身不合格仍 FAIL（见 NOTE 末句）。
+BOOTSTRAP_REVIEW_INSTRUCTIONS = REVIEW_INSTRUCTIONS + BOOTSTRAP_SKELETON_REVIEW_NOTE
+#: bootstrap/TECH-001 专用生产提示（骨架口径，老大拍板）：与上面的骨架审校
+#: 同口径。生产上下文仍带 system_deliverables 全文供核对契约面，但提示明令
+#: SYS 业务实现不在 TECH-001 范围，避免生产者为凑 SYS 规则堆代码、拉长
+#: 真 API 耗时乃至超时。SYS 生产提示（_produce 内 replay_rules 全量硬要求）
+#: 一字不变，只改下发条件：TECH 走本常量，SYS 走原全量文本。
+BOOTSTRAP_TECH_PRODUCE_RULES = (
+    "硬性要求（bootstrap/TECH-001 骨架口径，必须全部满足）：本任务只搭工程骨架，不实现 SYS 业务。"
+    "上下文 requirement.system_deliverables 中的 business_rules/edge_cases/acceptance_criteria、"
+    "frame_priority_semantics 与 contract_action_event_mapping 仅供核对契约面（契约 ID 与归属），"
+    "不是本任务的实现清单；本骨架口径优先于上下文中与 SYS 业务实现相关的表述。"
+    "具体玩法事件处理、同帧并发优先级、业务日志、数值结算/钳位、阶段前置校验、胜负/终局判定等 "
+    "SYS 业务实现明确不在 TECH-001 范围内，由后续 SYS 任务完成；不要为凑 SYS 规则堆代码、"
+    "不要预写各 SYS 的系统逻辑，也不要在构建/冒烟/回放测试里断言 SYS 业务结果。"
+    "previous_feedback 中要求补 SYS 业务实现的部分按本口径不适用，其中指出骨架缺陷的必须逐条修复。"
+    "1. 契约完整一致：共享状态/事件/数据格式契约必须完整且自洽——state_event_contract 与 "
+    "requirement.system_deliverables 各条的 exposed_state_ids/emitted_event_ids 逐项对齐"
+    "（ID、value_type、owner_req/req_id 归属一致），只使用契约内 ST_/EVT_/IN_ 标识符、严禁自造 ID；"
+    "tech_profile_excerpt/output_contract 要求的数据格式契约文件（如 YAML schema）必须真实可解析、"
+    "位于授权写域内，字段/类型/取值范围/默认值与契约一致。"
+    "契约面声明与占位接线就位：在入口或契约模块中以数据结构声明全部 exposed_state_ids/"
+    "emitted_event_ids 及其归属，留出后续 SYS 接入点（契约注册表、初始状态形状、事件通道）；"
+    "占位接线只做声明与通道形状，不写业务分支、不做数值结算。"
+    "2. 工程入口有实质逻辑：output_contract.required_files 全部交付；入口（按所选引擎的 "
+    "index.html/main.tscn 与 main.js/main.ts/main.gd）非空壳/非占位，含真实初始化、渲染或场景装配、"
+    "输入监听与主循环/帧推进骨架，能独立启动到初始画面/初始状态；不要求可玩玩法。"
+    "html5-web 选型时 game/index.html 必须以 script 标签引用 ./src/main.js（入口接线，冒烟硬查）。"
+    "3. 构建/冒烟可跑：game/package.json 的 scripts.build/scripts.test（及 runtime_harness 声明的"
+    "骨架脚本）目标文件必须真实存在、非 echo/占位命令、离线可直接执行成功"
+    "（仅用 Node 内置能力或引擎无头能力，不依赖未安装的第三方包或网络下载）；"
+    "脚本必须真实读取/校验产物（解析 package.json 与契约文件、检查必需文件存在且非空、"
+    "入口可加载/语法合法），校验失败以非零退出码结束；冒烟只断言骨架事实"
+    "（文件齐全、契约 ID 齐全一致、入口可初始化、回放 harness 可被调用）。"
+    "4. 回放 harness 就位：按 output_contract.required_files 与 runtime_harness 交付回放 harness/"
+    "回放测试桩，能读取 scenario/v1 形状（initial_state/steps/actions/expect）、按 frame 收集 "
+    "input/inject_event 并驱动占位接线、输出状态与事件形状；只要求通道与形状正确、"
+    "在占位接线下可运行，不要求 SYS 场景断言通过、不实现事件业务语义；"
+    "不得伪造回放结果或硬编码命中 expect。骨架代码与脚本保持确定性：禁止出现 Date.now、new Date、"
+    "Math.random、performance.now、crypto.randomUUID 字面量，序号/ID 由输入或固定种子推导；"
+    "排序用数值型 seq/timestamp 并带稳定并列规则，禁止 localeCompare。"
+    "5. 写域/格式合规：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径（正斜杠）、"
+    "位于授权写域内、路径不得重复（含大小写重复），禁止绝对路径、盘符、反斜杠；"
+    "JSON/YAML 必须可解析，被引用的文件与脚本目标必须真实存在、不悬空；"
+    "若使用 TypeScript，遵循上下文运行时约束（仅导入类型用 import type、import 位于文件顶部、"
+    "不用 enum/namespace 等需转译语法）；产物文件禁止出现 placeholder、占位、TODO、未实现等字样，"
+    "占位接线用明确的契约声明与接入点命名表达。"
+    "输出前逐条自检以上骨架要求与 previous_feedback 中的骨架缺陷，全部满足后再返回；"
+    "不得返回占位、摘录、省略号或不完整文件。宁可骨架精炼完整，不要为 SYS 业务扩产文件。"
+)
 #: 领取租约必须覆盖「生产模型调用 + 验收模型调用」的最坏耗时，
 #: 否则 submit 在模型返回后复核 claim 时会误报「领取凭证已过期」。
 CLAIM_SECONDS = max(720, MAX_CALL_TIMEOUT * 2 + 60)
 MUTABLE_PROJECT_STATES = {ProjectState.RUNNING, ProjectState.PAUSED, ProjectState.AWAITING_RELEASE}
 logger = logging.getLogger("execution_plane.service")
+#: Project-level total-merger command actions (scheme §7).  These are human /
+#: execution-side operations; they are never granted to the orchestrator
+#: remote role (entry point undecided, permission table unchanged there).
+TOTAL_ACTIONS = frozenset(
+    {"declare_complete", "run_qa_final", "accept_total", "reject_total", "set_expected_groups"}
+)
+#: Raised (not in-band) merger errors that must surface as command conflicts
+#: rather than tech-rejections with rework adjudication.
+TOTAL_RAISED_CONFLICT_CODES = frozenset(
+    {"TOTAL_STATE_CONFLICT", "TOTAL_PACKAGE_NOT_FOUND", "INTEGRATION_OWNER_DISABLED",
+     "TOTAL_NOT_COMPLETE", "TOTAL_DIRTY_PACKAGES", "TOTAL_QA_FINAL_NOT_PASSED",
+     "TOTAL_MOCK_NOT_RELEASABLE", "TOTAL_QA_CONFIG_UNAVAILABLE"}
+)
 
 
 def require(condition, message):
@@ -402,11 +528,37 @@ def group_disciplines(entry):
 class ExecutionService:
     def __init__(self, state_root: Path, workspace_mgr=None, *, templates=None, freeze_hours=72, capacity=None, remote=None,
                  e8_check_config=None, force_mock=False, e8_adapter=None, guard=None,
-                 review_excerpt_limit=None, review_total_budget=None):
+                 review_excerpt_limit=None, review_total_budget=None,
+                 total_merger=None, integration_owner=INTEGRATION_OWNER_EXECUTION,
+                 total_merge_require_human_approval=False,
+                 delegation_target_branch=None):
         state_root.mkdir(parents=True, exist_ok=True)
+        self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
+        # Deprecated (bornshinenew): the same-process E8 adapter was never
+        # injected in production; receive/activate now run the total merger
+        # when integration_owner="execution".  The parameter is retained so
+        # external construction points do not break, and the legacy path is
+        # still used verbatim when integration_owner="orchestrator".
         self.e8_adapter = e8_adapter
+        if integration_owner not in INTEGRATION_OWNERS:
+            raise ValueError(f"integration_owner must be one of {sorted(INTEGRATION_OWNERS)}")
+        self.integration_owner = integration_owner
+        self.total_merge_require_human_approval = bool(total_merge_require_human_approval)
+        # v6 delegated delivery hard boundary: self-merge is allowed
+        # only with an explicit target_branch="bornshinenew" here (or
+        # SE_DELEGATION_TARGET_BRANCH).  Unset/other values refuse
+        # delegated mode and fall back to legacy E8 -- never main.
+        self.delegation_target_branch = (
+            str(delegation_target_branch).strip()
+            if delegation_target_branch
+            else (os.environ.get("SE_DELEGATION_TARGET_BRANCH") or "").strip() or None
+        )
+        self._total_merger = total_merger
+        self._total_merger_unavailable = False
+        self._total_merger_lock = threading.RLock()
+        self._total_event_local = threading.local()
         self.guard = guard or (workspace_mgr.store.guard if workspace_mgr is not None else BudgetGuard())
         self.ai_runner = ExecutionAiRunner(self.guard)
         # 并发 autorun worker 共享同一 service/session：连接初始化（PRAGMA/DDL）与预算读写需串行化。
@@ -558,6 +710,292 @@ class ExecutionService:
                     "saved_keys": [role for role, agent in roster.models().items() if agent.api_key],
                     "force_mock": self.force_mock, "effective_mode": effective_mode}
 
+    # -----------------------------------------------------------------------
+    # Total merger wiring (bornshinenew scheme §3.3/§6/§7/§8)
+    # -----------------------------------------------------------------------
+
+    def _get_total_merger(self, *, required=False):
+        """Return the total merger, constructing it lazily on first use.
+
+        Lazy construction keeps ``execution_plane`` importable and the legacy
+        flows runnable before ``total_merger.py`` lands; in that window
+        ``snapshot.integration.available`` is False and deliver records a
+        pending submission instead of pretending the package was queued.
+        """
+        if self.integration_owner != INTEGRATION_OWNER_EXECUTION:
+            return None
+        with self._total_merger_lock:
+            if self._total_merger is not None:
+                return self._total_merger
+            if self._total_merger_unavailable:
+                if required:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFIG",
+                        "总合流器模块（execution_plane/total_merger.py）尚未交付，无法运行总合流。",
+                    )
+                return None
+            try:
+                from .total_merger import TotalMerger
+            except ImportError:
+                self._total_merger_unavailable = True
+                if required:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFIG",
+                        "总合流器模块（execution_plane/total_merger.py）尚未交付，无法运行总合流。",
+                    )
+                return None
+            self._total_merger = self._construct_total_merger(TotalMerger)
+            return self._total_merger
+
+    def _construct_total_merger(self, merger_cls):
+        kwargs = {
+            "require_human_approval": self.total_merge_require_human_approval,
+            "qa_config_provider": self.total_qa_config,
+            "evidence_log_writer": self.write_total_evidence_log,
+            "blob_store": getattr(self.remote, "blob_store", None) if self.remote else None,
+            "event_sink": self.record_total_event,
+            "deliverable_auditor": self._deliverable_auditor(),
+        }
+        return merger_cls(self.state_root, **self._filter_kwargs(merger_cls, kwargs))
+
+    @staticmethod
+    def _deliverable_auditor():
+        try:
+            from se_contracts.deliverable_audit import audit_deliverable
+        except ImportError:
+            return None
+        return audit_deliverable
+
+    @staticmethod
+    def _filter_kwargs(callable_obj, kwargs):
+        """Keep only kwargs the callee accepts (frozen-interface tolerance)."""
+        try:
+            params = inspect.signature(callable_obj).parameters
+        except (TypeError, ValueError):
+            return kwargs
+        if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+            return kwargs
+        return {name: value for name, value in kwargs.items() if name in params}
+
+    def _call_merger(self, merger, method, *args, **kwargs):
+        fn = getattr(merger, method)
+        return fn(*args, **self._filter_kwargs(fn, kwargs))
+
+    def total_merger_available(self) -> bool:
+        return self._get_total_merger() is not None
+
+    def total_qa_config(self, *args, **kwargs) -> dict:
+        """qa_config_provider for the total merger (flexible call shape).
+
+        Accepts ``()``, ``(project_id)``, ``(project_id, spec_version)`` or
+        keyword forms; falls back to the project of the merger call currently
+        running on this thread, then to roster defaults.  Key material is
+        referenced by environment-variable name only (see Roster).
+        """
+        project_id = kwargs.get("project_id")
+        if not project_id and args and isinstance(args[0], str):
+            project_id = args[0]
+        if not project_id:
+            key = getattr(self._total_event_local, "key", None)
+            project_id = key[0] if key else None
+        roster = Roster.defaults()
+        if project_id:
+            try:
+                with closing(self._connect()) as db:
+                    roster = self._roster(db, project_id)[1]
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("total_qa roster load failed [project=%s]: %s", project_id, exc)
+        return roster.total_qa_config(force_mock=self.force_mock)
+
+    def write_total_evidence_log(self, project_id, filename, log_text) -> str:
+        """Evidence log writer with guard redaction (WorkspaceManager shape)."""
+        safe_project = re.sub(r"[^A-Za-z0-9._-]", "_", str(project_id or "project")) or "project"
+        safe_name = Path(str(filename or "evidence.log")).name or "evidence.log"
+        dest = self.state_root / safe_project / "evidence" / "logs" / safe_name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_suffix(dest.suffix + ".tmp")
+        tmp.write_text(self.guard.redact_text(str(log_text)), encoding="utf-8")
+        tmp.replace(dest)
+        return f"evidence/logs/{safe_name}"
+
+    def record_total_event(self, *args, **kwargs):
+        """event_sink for the total merger: persist to execution_events.
+
+        Accepts a single event dict, ``(event_type, payload)`` or keyword
+        forms.  Events are buffered while a merger call is in flight on this
+        thread (the merger may hold its own DB transaction) and flushed by
+        the service in its command transaction; outside a merger call they
+        are written directly.  Total-integration events never enter the
+        remote outbox (enforced in ``_emit``).
+        """
+        event_type, payload, key = self._normalize_total_event(args, kwargs)
+        if not event_type:
+            return None
+        payload = dict(payload or {})
+        actor = str(payload.pop("actor", None) or payload.pop("emitted_by", None) or TOTAL_EVENT_SOURCE)
+        buffer = getattr(self._total_event_local, "buffer", None)
+        if buffer is not None:
+            buffer.append((key, event_type, payload, actor))
+            return None
+        if key is None:
+            return None
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return self._emit(db, key, None, event_type, payload,
+                              source=TOTAL_EVENT_SOURCE, actor=actor)
+
+    def _normalize_total_event(self, args, kwargs):
+        event_type = kwargs.get("event_type") or kwargs.get("type")
+        payload = kwargs.get("payload") if isinstance(kwargs.get("payload"), dict) else None
+        project_id = kwargs.get("project_id")
+        spec_version = kwargs.get("spec_version")
+        if args and isinstance(args[0], dict):
+            event = args[0]
+            event_type = event_type or event.get("event_type") or event.get("type")
+            if payload is None:
+                payload = event.get("payload") if isinstance(event.get("payload"), dict) else {
+                    name: value for name, value in event.items()
+                    if name not in {"event_type", "type", "project_id", "spec_version", "source"}
+                }
+            project_id = project_id or event.get("project_id")
+            spec_version = spec_version or event.get("spec_version")
+        elif args and isinstance(args[0], str):
+            event_type = event_type or args[0]
+            if payload is None and len(args) > 1 and isinstance(args[1], dict):
+                payload = args[1]
+        key = None
+        if project_id and spec_version:
+            key = (str(project_id), str(spec_version))
+        else:
+            key = getattr(self._total_event_local, "key", None)
+        return (str(event_type) if event_type else None), (payload or {}), key
+
+    def _run_merger_call(self, key, fn):
+        """Run one merger call, buffering its sink events for phase-C flush."""
+        local = self._total_event_local
+        previous_key = getattr(local, "key", None)
+        previous_buffer = getattr(local, "buffer", None)
+        buffer: list = []
+        local.key = key
+        local.buffer = buffer
+        try:
+            result = fn()
+        finally:
+            local.key = previous_key
+            local.buffer = previous_buffer
+        return result, buffer
+
+    def _flush_total_events(self, db, key, buffer, *, skip_types=()):
+        """Write buffered sink events; return the set of event types written."""
+        written = set()
+        for event_key, event_type, payload, actor in buffer or []:
+            if event_type in skip_types:
+                continue
+            self._emit(db, event_key or key, None, event_type, payload,
+                       source=TOTAL_EVENT_SOURCE, actor=actor)
+            written.add(event_type)
+        return written
+
+    @staticmethod
+    def _dto_dict(value) -> dict:
+        if value is None:
+            return {}
+        if isinstance(value, dict):
+            return copy.deepcopy(value)
+        dump = getattr(value, "model_dump", None)
+        if callable(dump):
+            return dump(mode="json")
+        return dict(getattr(value, "__dict__", {}) or {})
+
+    # Normalized merger inputs come from the adaptation layer
+    # (execution_plane/total_adapter.py): the merger core must not depend
+    # on the orchestration -> execution handoff shape.
+    def _total_group_entry(self, plan, group) -> dict:
+        from .total_adapter import build_group_entry
+        return build_group_entry(
+            plan, group,
+            configured_target_branch=self.delegation_target_branch,
+        )
+
+    @staticmethod
+    def _total_artifacts(group) -> dict:
+        from .total_adapter import build_artifacts
+        return build_artifacts(group)
+
+    @staticmethod
+    def _total_plan_groups(plan) -> dict:
+        from .total_adapter import build_plan_groups
+        return build_plan_groups(plan)
+
+    def _submit_total_package(self, merger, key, plan, group, session, bundle, *, submitted_by=TOTAL_EVENT_SOURCE):
+        candidate = group["candidate"]
+        return self._call_merger(
+            merger, "submit_package", key[0], key[1], group["group_id"],
+            candidate["package_sha256"], candidate.get("candidate_id"),
+            submitted_by=submitted_by,
+            group_entry=self._total_group_entry(plan, group),
+            artifacts=self._total_artifacts(group),
+            session=session, bundle=bundle,
+            plan_groups=self._total_plan_groups(plan),
+        )
+
+    def _run_total_merge(self, merger, key, plan, group, session, bundle):
+        candidate = group["candidate"]
+        return self._call_merger(
+            merger, "run_merge", key[0], key[1], group["group_id"],
+            candidate["package_sha256"],
+            group_entry=self._total_group_entry(plan, group),
+            artifacts=self._total_artifacts(group),
+            session=session, bundle=bundle,
+            plan_groups=self._total_plan_groups(plan),
+        )
+
+    def _integration_projection(self, db, key) -> dict:
+        merger = self._get_total_merger()
+        projection = None
+        error = None
+        if merger is not None:
+            try:
+                projection = dict(merger.snapshot_projection(key[0], key[1]) or {})
+            except Exception as exc:  # snapshot must never break on projection
+                logger.warning("total merger snapshot_projection failed: %s", exc)
+                error = str(exc)
+        if projection is None:
+            projection = IntegrationSnapshot(owner=self.integration_owner).to_projection()
+        projection.setdefault("owner", self.integration_owner)
+        projection["available"] = merger is not None
+        projection["require_human_approval"] = self.total_merge_require_human_approval
+        if error:
+            projection["projection_error"] = error
+        projection["recent_events"] = self._recent_total_events(db, key)
+        return projection
+
+    def _recent_total_events(self, db, key, limit=10) -> list:
+        rows = db.execute(
+            "SELECT seq, event FROM execution_events WHERE project_id=? AND spec_version=? "
+            "ORDER BY seq DESC LIMIT 80", key,
+        ).fetchall()
+        events = []
+        for seq, encoded in rows:
+            try:
+                event = json.loads(encoded)
+            except (TypeError, ValueError):
+                continue
+            if event.get("event_type") not in TOTAL_INTEGRATION_EVENTS:
+                continue
+            payload = event.get("payload") or {}
+            events.append({
+                "seq": seq,
+                "type": event.get("event_type"),
+                "group_id": payload.get("group_id"),
+                "status": payload.get("status"),
+                "code": payload.get("code"),
+                "at": event.get("emitted_at"),
+            })
+            if len(events) >= limit:
+                break
+        return events
+
     def remote_role(self, session):
         key = (session.project_id, session.spec_version)
         if self.remote and self._remote_owns_key(key):
@@ -603,21 +1041,35 @@ class ExecutionService:
 
     def _baseline_matches(self, session, group):
         if self.remote_role(session) == "execution":
-            if group.get("remote_context_sha256") == self._remote_context(session):
-                return True
-            if group.get("v2_remote_grant") and group.get("remote_context_sha256"):
-                for alt_src in (
-                    "studio_handoff",
-                    "l3_handoff_explicit",
-                    "l3_registry_default",
-                    "l2_g1_confirmed",
-                    "l1_handoff",
-                    "auto_builtin_fallback",
-                ):
-                    if self._remote_context_with_source(session, alt_src) == group.get("remote_context_sha256"):
-                        return True
-            return False
-        return group["baseline"] == integration_baseline(session)
+            if group.get("remote_context_sha256"):
+                if group["remote_context_sha256"] == self._remote_context(session):
+                    return True
+                # v6.2: a v2 grant may have been issued against a tech
+                # profile whose engine_selection_source differs from the
+                # one this session now reports; accept any known source
+                # spelling of the same context.
+                if group.get("v2_remote_grant"):
+                    for alt_src in (
+                        "studio_handoff",
+                        "l3_handoff_explicit",
+                        "l3_registry_default",
+                        "l2_g1_confirmed",
+                        "l1_handoff",
+                        "auto_builtin_fallback",
+                    ):
+                        if self._remote_context_with_source(session, alt_src) == group["remote_context_sha256"]:
+                            return True
+                return False
+            # Group dispatched locally before the HTTP bridge was attached
+            # (additive transport): fall through to local baseline check.
+        if group["baseline"] == integration_baseline(session):
+            return True
+        # Total-merger mode: TECH-001 commit is derived after BOOTSTRAP
+        # merges, so groups dispatched before that carry the bootstrap
+        # (tech_base=None) fingerprint.  tech_base is only a fingerprint
+        # here (scheme §11.1), not a merge precondition.
+        return (self.integration_owner == INTEGRATION_OWNER_EXECUTION
+                and group["baseline"] == integration_baseline(session, is_bootstrap=True))
 
     @staticmethod
     def _upstream_matches(group, active):
@@ -805,13 +1257,22 @@ class ExecutionService:
                 group["remote_context_sha256"] = self._remote_context(session)
                 group["v2_remote_grant"] = True
             else:
-                require(stable_json_sha256(payload.get("manifest")) == stable_json_sha256(group["manifest"])
+                from .total_adapter import strip_manifest_v3_keys
+                require(stable_json_sha256(strip_manifest_v3_keys(payload.get("manifest")))
+                        == stable_json_sha256(group["manifest"])
                         and attachment == self._grant_fields(authorized_context, group, entry),
                         "E1 规格、计划修订、契约或写域不一致。")
                 group["remote_context_sha256"] = attachment["context_sha256"]
             if replaced_group is not None:
                 self._apply_rework_carryover(group, replaced_group)
             self._merge_guidance_notes(group, attachment)
+            # new-SE v6: parse + persist the four E1 top-level directives
+            # (plan v3 manifest extras included).  Absent directives ->
+            # group carries no "v6" key and legacy behaviour is unchanged.
+            from .total_adapter import parse_e1_directives
+            self._apply_v6_directives(
+                group, parse_e1_directives(payload, attachment), session
+            )
             plan["dispatched"][gid] = group
         else:
             require(group is not None and sequence > group.get("remote_event_seq", 0)
@@ -984,6 +1445,23 @@ class ExecutionService:
         if (plan and draft.get("legacy_sha256") == plan["graph_sha256"]
                 and plan.get("template") in (None, draft["template"])):
             draft["graph_sha256"] = plan["graph_sha256"]
+        if plan and plan["graph_sha256"] != draft["graph_sha256"]:
+            # 纯增组扩展（如新增 TG-INTEG-RUNTIME 联调组）：既有组条目与任务边
+            # 逐项不变时采用新计划，已派发/已合入组原样保留，不冻结整条链；
+            # 任何对既有面的改动仍走「任务图已变化」拒绝路径。采用只改内存
+            # 中的 plan，下一次命令落盘时持久化（snapshot 只读不落盘）。
+            added = plan_extension_added_groups(plan, draft)
+            if added:
+                plan.setdefault("extensions", []).append({
+                    "added_groups": added,
+                    "from_graph_sha256": plan["graph_sha256"],
+                    "to_graph_sha256": draft["graph_sha256"],
+                })
+                plan.update(
+                    groups=draft["groups"], task_edges=draft["task_edges"],
+                    template=draft["template"], graph_sha256=draft["graph_sha256"],
+                    revision_seq=int(plan.get("revision_seq") or 1) + 1,
+                )
         return draft
 
     def _template(self, session):
@@ -1032,8 +1510,26 @@ class ExecutionService:
         active = self._active(plan)
         if not active:
             return active
+        if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
+            # Downstream unlock follows the total-project baseline: a group
+            # counts as active only while the total merger reports it MERGED
+            # (DIRTY / superseded packages drop out until re-verified).
+            merger = self._get_total_merger()
+            if merger is None:
+                # Merger module not delivered yet: fall back to the delivery
+                # projection so pre-integration flows keep working.  This is
+                # explicit in snapshot.integration.available=False.
+                return active
+            try:
+                merged = merger.merged_groups(session.project_id, session.spec_version)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("total merger merged_groups failed: %s", exc)
+                return {}
+            return {gid: receipt for gid, receipt in active.items() if gid in set(merged or ())}
         if self.remote_role(session) == "execution":
             return {gid: receipt for gid, receipt in active.items() if receipt.get("remote_activation_event")}
+        if self.workspace_mgr is None:
+            return {}
         git = self.workspace_mgr.git_for(session.project_id)
         if not (git.repo_dir / ".git").is_dir():
             return {}
@@ -1042,6 +1538,55 @@ class ExecutionService:
             if (not self.e8_check_config or (receipt.get("production_evidence_required") and receipt.get("e8_evidence")))
             and git._run_git(["merge-base", "--is-ancestor", receipt["candidate_commit"], "refs/heads/main"])[0]
         }
+
+    def _sync_bootstrap_tech(self, session, plan, bundle=None):
+        """Owner=execution: BOOTSTRAP merged into total project satisfies TECH-001.
+
+        Legacy flow relied on orchestrator activate writing TECH-001
+        SUCCEEDED+last_commit into session; total-merger mode has no such
+        write-back, so derive it from the total baseline (scheme §11.1:
+        downstream unlock/completion look at total merger, not session).
+        """
+        if self.integration_owner != INTEGRATION_OWNER_EXECUTION or not plan:
+            return
+        tech = session.tasks.get("TECH-001")
+        if tech is None or (tech.state == TaskStatus.SUCCEEDED and tech.last_commit
+                            and session.state_events):
+            return
+        groups = plan.get("groups", {})
+        dispatched = plan.get("dispatched", {})
+        boot_ids = [gid for gid, e in groups.items() if e.get("group_kind") == "bootstrap"]
+        merged = set()
+        merger = self._get_total_merger()
+        if merger is not None:
+            try:
+                merged = set(merger.merged_groups(session.project_id, session.spec_version) or ())
+            except Exception:
+                merged = set()
+        active_boot = [gid for gid in boot_ids if gid in merged or
+                       ((dispatched.get(gid) or {}).get("delivery") or {}).get("status") == "MILESTONE_ACTIVE"]
+        if not active_boot:
+            return
+        # Stable bootstrap commit (not current head): group baselines embed
+        # tech.last_commit, so it must not drift as later groups merge.
+        commit = ((dispatched.get(active_boot[0]) or {}).get("delivery") or {}).get("candidate_commit")
+        if not commit and merger is not None:
+            try:
+                proj = merger.snapshot_projection(session.project_id, session.spec_version)
+                for entry in ((proj.get("final_delivery") or {}).get("package_receipts") or []):
+                    if entry.get("group_id") == active_boot[0]:
+                        commit = entry.get("candidate_commit")
+            except Exception:
+                commit = None
+        tech.state = TaskStatus.SUCCEEDED
+        if commit:
+            tech.last_commit = commit
+        if not session.state_events and bundle is not None:
+            try:
+                from se_contracts.contracts_builder import build_state_events_contract
+                session.state_events, _ = build_state_events_contract(bundle)
+            except Exception:
+                pass
 
     @staticmethod
     def _events(db, key, since, limit=100):
@@ -1150,6 +1695,7 @@ class ExecutionService:
         graph = plan or draft or {"groups": {}, "revision_seq": 0}
         dispatched = graph.get("dispatched", {})
         active = self._confirmed_active(session, plan) if plan else {}
+        self._sync_bootstrap_tech(session, plan, bundle)
         frozen = list(active_freezes(graph))
         mutable = (session.project_state in MUTABLE_PROJECT_STATES or role == "execution") and not plan_error
         ownership = self._ownership_blocker(session, graph["groups"].values()) if plan is None and not plan_error else None
@@ -1259,6 +1805,8 @@ class ExecutionService:
             }
         return {
             "interface_version": INTERFACE_VERSION,
+            "integration_owner": self.integration_owner,
+            "integration": self._integration_projection(db, key),
             **({"remote_role": role, "remote": remote_status} if role else {}),
             "project_id": key[0],
             "spec_version": key[1],
@@ -1287,6 +1835,20 @@ class ExecutionService:
         if not self.database.exists() and (recovery_only or session.project_id not in self.template_projects):
             return set(), []
         key = (session.project_id, session.spec_version)
+        if self.integration_owner == INTEGRATION_OWNER_EXECUTION and self.database.exists():
+            # Total-merger crash recovery (scheme §8) runs outside the service
+            # write transaction: the merger owns its tables in the same DB
+            # file and must not contend with BEGIN IMMEDIATE below.
+            merger = self._get_total_merger()
+            if merger is not None:
+                try:
+                    _result, buffer = self._run_merger_call(key, lambda: self._call_merger(
+                        merger, "reconcile", key[0], key[1], session=session, bundle=bundle))
+                    for event_key, event_type, payload, actor in buffer:
+                        self.record_total_event(event_type, payload, project_id=(event_key or key)[0],
+                                                spec_version=(event_key or key)[1], actor=actor)
+                except IntegrationError as exc:
+                    logger.warning("total merger reconcile failed [project=%s]: %s", key[0], exc)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             plan = self._load(db, key)
@@ -1318,6 +1880,44 @@ class ExecutionService:
                         self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": True})
                         self._save(db, key, plan)
                 delivery = group["delivery"]
+                if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
+                    if delivery and delivery.get("status") in {"DELIVERED", "TECH_ACCEPTED"}:
+                        merger = self._get_total_merger()
+                        merged = set()
+                        if merger is not None:
+                            try:
+                                merged = set(merger.merged_groups(key[0], key[1]) or ())
+                            except Exception as exc:  # pragma: no cover - defensive
+                                logger.warning("total merger merged_groups failed: %s", exc)
+                        if group["group_id"] in merged:
+                            # Crash window: merger fast-forwarded but the plan
+                            # save never landed.  Promote the projection;
+                            # receipt fields already on delivery are kept,
+                            # and a v6 audit receipt is backfilled from the
+                            # merger store so delivered can still be emitted.
+                            if merger is not None and hasattr(merger, "package_receipt"):
+                                stored = merger.package_receipt(
+                                    key[0], key[1], group["group_id"],
+                                    delivery.get("package_sha256"),
+                                )
+                                if stored:
+                                    for field in ("candidate_commit", "candidate_tree",
+                                                  "integration_base", "verification_mode",
+                                                  "merge_audit_receipt",
+                                                  "verification_evidence", "delegation"):
+                                        if stored.get(field) is not None and not delivery.get(field):
+                                            delivery[field] = stored[field]
+                            delivery.update(
+                                status="MILESTONE_ACTIVE",
+                                milestone_id=group["checkpoint"],
+                                activated_at=delivery.get("activated_at") or utc_now_iso(),
+                                total_package_status="MERGED",
+                            )
+                            delivery.pop("promotion_pending", None)
+                            self._emit_v6_delivered(db, key, group, session)
+                            group["state_revision"] += 1
+                            self._save(db, key, plan)
+                    continue
                 if not delivery or not delivery.get("promotion_pending"):
                     continue
                 pending = delivery.get("promotion_pending")
@@ -1396,7 +1996,8 @@ class ExecutionService:
             "INSERT INTO execution_events(project_id,spec_version,event) VALUES (?,?,?)",
             (*key, encoded),
         )
-        if (received_event is None and self.remote and self._remote_owns_key(key)
+        if (received_event is None and event_type not in TOTAL_INTEGRATION_EVENTS
+                and self.remote and self._remote_owns_key(key)
                 and source == self.remote.role and event_type in ROUTES[source]):
             db.execute("INSERT INTO execution_remote_outbox (seq, project_id, spec_version, event, attachment, acknowledged) VALUES (?,?,?,?,?,0)",
                        (row.lastrowid, *key, encoded, json.dumps(attachment or {}, ensure_ascii=False)))
@@ -1509,19 +2110,651 @@ class ExecutionService:
                     return {"rejected": True, "acknowledged": True, "sequence": seq, "reason": reason_text}
         return {"rejected": False, "acknowledged": False}
 
+    # -----------------------------------------------------------------------
+    # Total-merger commands (two-phase: validate -> merger -> apply)
+    #
+    # The merger writes its own tables in the same SQLite file, so it must
+    # never run while the service holds BEGIN IMMEDIATE.  Phase A validates
+    # under a short transaction, phase B calls the merger lock-free (its
+    # operations are idempotent on (group_id, package_sha256)), phase C
+    # revalidates and applies the projection + command record atomically.
+    # -----------------------------------------------------------------------
+
+    def _total_command(self, session, bundle, action, body, key, role, command_id, signature):
+        require(self.integration_owner == INTEGRATION_OWNER_EXECUTION,
+                "当前 integration_owner=orchestrator，总合流操作已禁用（legacy 路径）。")
+        require(role == "execution" or session.project_state in MUTABLE_PROJECT_STATES,
+                "当前编排状态不允许修改执行组。")
+        is_group_action = action in {"deliver", "receive", "activate"}
+
+        # ---- Phase A: validate + capture ----
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            previous = db.execute(
+                "SELECT fingerprint FROM execution_commands WHERE project_id=? AND spec_version=? AND command_id=?",
+                (*key, command_id),
+            ).fetchone()
+            if previous:
+                require(previous[0] == signature, "此命令编号已用于另一操作。")
+                return {**self._snapshot(db, key, session, bundle), "replayed": True}
+            plan = self._load(db, key)
+            draft = self._draft(session, bundle, plan)
+            require(not plan or plan["graph_sha256"] == draft["graph_sha256"],
+                    "任务图已变化，拒绝修改已发布计划。")
+            if plan:
+                plan.setdefault("task_edges", draft["task_edges"])
+                plan.setdefault("overlays", draft["overlays"])
+            captured = self._validate_total_action(session, plan, action, body, role)
+            plan_snapshot = copy.deepcopy(plan) if plan else None
+            group_snapshot = copy.deepcopy(captured.get("group")) if captured.get("group") else None
+
+        # ---- Phase B: merger call (no service transaction held) ----
+        merger = self._get_total_merger(required=action != "deliver")
+        result: dict = {"action": action}
+        buffer: list = []
+        if action == "deliver" and merger is None:
+            result.update(status="PENDING_MERGER_UNAVAILABLE", total_package_status="QUEUED")
+        elif is_group_action:
+            result, buffer = self._run_merger_call(
+                key, lambda: self._total_group_phase_b(merger, key, plan_snapshot, group_snapshot,
+                                                       session, bundle, action, body, captured))
+        else:
+            result, buffer = self._run_merger_call(
+                key, lambda: self._total_project_phase_b(merger, key, plan_snapshot, session, bundle, action, captured))
+
+        # ---- Phase C: apply projection + record command ----
+        try:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                previous = db.execute(
+                    "SELECT fingerprint FROM execution_commands WHERE project_id=? AND spec_version=? AND command_id=?",
+                    (*key, command_id),
+                ).fetchone()
+                if previous:
+                    require(previous[0] == signature, "此命令编号已用于另一操作。")
+                    return {**self._snapshot(db, key, session, bundle), "replayed": True}
+                plan = self._load(db, key)
+                if plan:
+                    plan.setdefault("task_edges", draft["task_edges"])
+                    plan.setdefault("overlays", draft["overlays"])
+                written = self._flush_total_events(db, key, buffer)
+                if is_group_action:
+                    self._apply_total_group_result(db, key, plan, session, action, body, captured, result, written)
+                else:
+                    self._apply_total_project_result(db, key, plan, action, captured, result, written)
+                if plan:
+                    self._save(db, key, plan)
+                db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
+                return {**self._snapshot(db, key, session, bundle),
+                        "replayed": False, "integration_action": result}
+        except sqlite3.IntegrityError:
+            # Concurrent duplicate command_id won the insert; merger work was
+            # idempotent and reconcile promotes any missed projection.
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN")
+                return {**self._snapshot(db, key, session, bundle), "replayed": True}
+
+    def _validate_total_action(self, session, plan, action, body, role) -> dict:
+        captured: dict = {}
+        if action in {"deliver", "receive", "activate"}:
+            authorization = body.get("authorization_id")
+            group = next((item for item in (plan or {}).get("dispatched", {}).values()
+                          if item["manifest"]["authorization_id"] == authorization), None) if plan else None
+            require(group is not None, "请先派发执行组。")
+            require(body.get("group_id", group["group_id"]) == group["group_id"], "执行组授权与目标不一致。")
+            require(not group.get("abandoned"), "执行组已放弃。")
+            require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
+            require(self._baseline_matches(session, group), "技术契约或基线已变化，当前执行组已锁定。")
+            active = self._confirmed_active(session, plan)
+            missing = self._group_waiting(session, plan["groups"][group["group_id"]], active)
+            require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
+            if role:
+                require(self._upstream_matches(group, active), "上游生效回执已改变，远程授权已过期。")
+            require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
+                    "执行组处于冻结状态。")
+            revision = body.get("expected_revision")
+            require(type(revision) is int and group["state_revision"] == revision,
+                    "执行组已变化，请刷新后重试。")
+            candidate, delivery = group["candidate"], group["delivery"]
+            require(candidate and candidate["candidate_id"] == body.get("candidate_id")
+                    and candidate["package_sha256"] == body.get("package_sha256"),
+                    "候选包版本或摘要已变化。")
+            try:
+                package_ok = stable_json_sha256(self._package_index(group)) == candidate["package_sha256"]
+            except OrchestratorError:
+                # Tampered artifact (hash mismatch etc.): do not hard-stop at
+                # deliver; let total merger verify/reject with evidence so
+                # adjudication can map the failure to the item (scheme §6).
+                package_ok = False
+                captured["package_tampered"] = True
+            require(package_ok or action in {"deliver", "receive"},
+                    "候选包资格已变化。")
+            if action == "deliver":
+                require(not delivery or delivery.get("package_sha256") == candidate["package_sha256"],
+                        "任务包已交付（不同版本）。")
+                captured["already_delivered"] = bool(delivery)
+            elif action == "receive":
+                require(delivery and delivery["status"] in {"DELIVERED", "TECH_REJECTED", "MILESTONE_ACTIVE"},
+                        "需要先交付总合流器，或既有退回待重跑合流。")
+                captured["already_merged"] = bool(delivery and delivery["status"] == "MILESTONE_ACTIVE")
+            else:  # activate
+                require(delivery and delivery["status"] in {"TECH_ACCEPTED", "MILESTONE_ACTIVE"},
+                        "总合流验证通过后才可确认生效。")
+                if body.get("integration_commit") is not None:
+                    require(delivery.get("candidate_commit") == body.get("integration_commit"),
+                            "总合流回执版本已变化。")
+                if body.get("integration_base") is not None:
+                    require(delivery.get("integration_base") == body.get("integration_base"),
+                            "总合流回执版本已变化。")
+                if delivery["status"] == "TECH_ACCEPTED":
+                    require(body.get("integration_commit") and body.get("integration_base"),
+                            "activate 需要回执 integration_commit 与 integration_base。")
+                    approver = str(body.get("approved_by") or body.get("actor") or "").strip()
+                    audit_id = str(body.get("audit_id") or "").strip()
+                    require(bool(approver) and bool(audit_id),
+                            "activate 需要显式人工批准 actor/approved_by 与 audit_id，禁止自动写 human_director。")
+                    captured.update(approved_by=approver, audit_id=audit_id)
+            captured.update(group=group, group_id=group["group_id"],
+                            candidate_id=candidate["candidate_id"],
+                            package_sha256=candidate["package_sha256"],
+                            expected_revision=revision)
+            return captured
+
+        actor = str(body.get("declared_by") or body.get("approved_by") or body.get("rejected_by")
+                    or body.get("triggered_by") or body.get("actor") or "").strip()
+        if action == "declare_complete":
+            require(bool(actor), "declare_complete 需要 declared_by。")
+            captured.update(declared_by=actor, audit_id=str(body.get("audit_id") or "").strip() or None,
+                            note=str(body.get("note") or ""))
+        elif action == "run_qa_final":
+            captured.update(triggered_by=actor or "human_director",
+                            audit_id=str(body.get("audit_id") or "").strip() or None)
+        elif action == "accept_total":
+            audit_id = str(body.get("audit_id") or "").strip()
+            require(bool(actor) and bool(audit_id), "accept_total 需要 approved_by 与 audit_id。")
+            captured.update(approved_by=actor, audit_id=audit_id, note=str(body.get("note") or ""))
+        elif action == "reject_total":
+            audit_id = str(body.get("audit_id") or "").strip()
+            reason = str(body.get("reason") or "").strip()
+            require(bool(actor) and bool(audit_id), "reject_total 需要 rejected_by 与 audit_id。")
+            require(0 < len(reason) <= 2000, "reject_total 需要填写打回原因（最多 2000 字）。")
+            captured.update(rejected_by=actor, audit_id=audit_id, reason=reason,
+                            evidence=body.get("evidence"),
+                            rejected_task_ids=body.get("rejected_task_ids"),
+                            rejected_group_ids=body.get("rejected_group_ids"))
+            captured["rejected_tasks"] = self._resolve_reject_total_tasks(plan, captured)
+        elif action == "set_expected_groups":
+            require("expected_groups" in body, "set_expected_groups 需要 expected_groups（数组或 null）。")
+            expected = body.get("expected_groups")
+            require(expected is None or (isinstance(expected, list)
+                                         and all(isinstance(gid, str) and gid for gid in expected)),
+                    "expected_groups 必须是组 ID 数组或 null。")
+            captured.update(expected_groups=list(expected) if expected is not None else None,
+                            actor=actor or "human_director")
+        return captured
+
+    @staticmethod
+    def _resolve_reject_total_tasks(plan, captured) -> set:
+        """Which source tasks the total-acceptance bounce reopens (判责 input)."""
+        groups = (plan or {}).get("groups", {})
+        dispatched = (plan or {}).get("dispatched", {})
+        task_ids = captured.get("rejected_task_ids")
+        group_ids = captured.get("rejected_group_ids")
+        if isinstance(task_ids, list) and task_ids:
+            require(all(isinstance(tid, str) for tid in task_ids), "rejected_task_ids 必须是任务 ID 数组。")
+            return set(task_ids)
+        if isinstance(group_ids, list) and group_ids:
+            require(all(isinstance(gid, str) and gid in groups for gid in group_ids),
+                    "rejected_group_ids 含未知执行组。")
+            return {tid for gid in group_ids for tid in groups[gid]["task_ids"]}
+        merged = [gid for gid, group in dispatched.items()
+                  if group.get("delivery") and group["delivery"].get("status") == "MILESTONE_ACTIVE"]
+        targets = merged or list(dispatched)
+        return {tid for gid in targets if gid in groups for tid in groups[gid]["task_ids"]}
+
+    def _total_group_phase_b(self, merger, key, plan, group, session, bundle, action, body, captured) -> dict:
+        try:
+            if action == "deliver":
+                ref = self._submit_total_package(merger, key, plan, group, session, bundle,
+                                                 submitted_by=str(body.get("actor") or "human_director"))
+                ref_dict = self._dto_dict(ref)
+                return {"action": action, "status": str(ref_dict.get("status") or "QUEUED"),
+                        "total_package_status": str(ref_dict.get("status") or "QUEUED"),
+                        "package": ref_dict}
+            # DIRTY 下游包：组 delivery 仍 MILESTONE_ACTIVE，但总包已被上游
+            # 改版标脏，receive/activate 必须走 run_merge 复验清脏，不能被
+            # already_merged 幂等短路（否则 DIRTY 永无服务层复验入口，
+            # QA-FINAL 永远 TOTAL_DIRTY_PACKAGES）。
+            dirty_reverify = False
+            if action in ("receive", "activate") and hasattr(merger, "package_status"):
+                dirty_reverify = merger.package_status(
+                    key[0], key[1], group["group_id"],
+                    captured["package_sha256"]) == "DIRTY"
+            if not dirty_reverify and action == "activate" and (
+                    group.get("delivery") or {}).get("status") == "MILESTONE_ACTIVE":
+                return {"action": action, "status": "MERGED", "already_merged": True}
+            if not dirty_reverify and (captured.get("already_merged") or (
+                    action == "deliver" and captured.get("already_delivered")
+                    and (group.get("delivery") or {}).get("status") == "MILESTONE_ACTIVE")):
+                return {"action": action, "status": "MERGED", "already_merged": True}
+            # Ensure registration (crash recovery / pending submission), then merge.
+            self._submit_total_package(merger, key, plan, group, session, bundle)
+            if action == "receive" or dirty_reverify:
+                receipt = self._run_total_merge(merger, key, plan, group, session, bundle)
+            else:
+                receipt = self._call_merger(
+                    merger, "approve_merge", key[0], key[1], group["group_id"],
+                    captured["package_sha256"], approved_by=captured["approved_by"],
+                    audit_id=captured["audit_id"])
+            receipt_dict = self._dto_dict(receipt)
+            return {"action": action, "status": str(receipt_dict.get("status") or ""),
+                    "verdict": receipt_dict.get("verdict"), "receipt": receipt_dict}
+        except IntegrationError as exc:
+            if exc.code in MACHINE_FAILURE_CODES:
+                # Machine-class: no adjudication, no warning, delivery stays
+                # retryable (scheme §6).
+                return {"action": action, "status": "MACHINE_FAILURE", "machine_failure": True,
+                        "failure": {"code": exc.code, "detail": str(exc), "evidence": exc.evidence}}
+            if exc.code in TOTAL_RAISED_CONFLICT_CODES:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc),
+                                        {"code": exc.code, "evidence": exc.evidence}) from exc
+            return {"action": action, "status": "REJECTED", "verdict": "TECH_REJECTED",
+                    "receipt": {"status": "REJECTED", "verdict": "TECH_REJECTED",
+                                "failure": {"code": exc.code, "detail": str(exc),
+                                            "evidence": exc.evidence}}}
+
+    def _total_project_phase_b(self, merger, key, plan, session, bundle, action, captured) -> dict:
+        try:
+            if action == "declare_complete":
+                snapshot = self._call_merger(merger, "declare_complete", key[0], key[1],
+                                             declared_by=captured["declared_by"])
+                return {"action": action, "status": "DECLARED",
+                        "integration": self._dto_dict(snapshot)}
+            if action == "set_expected_groups":
+                snapshot = self._call_merger(merger, "set_expected_groups", key[0], key[1],
+                                             captured["expected_groups"])
+                return {"action": action, "status": "EXPECTED_GROUPS_SET",
+                        "expected_groups": captured["expected_groups"],
+                        "integration": self._dto_dict(snapshot)}
+            if action == "run_qa_final":
+                report = self._call_merger(merger, "run_qa_final", key[0], key[1],
+                                           triggered_by=captured["triggered_by"],
+                                           session=session, bundle=bundle)
+                report_dict = self._dto_dict(report)
+                return {"action": action, "status": "PASSED" if report_dict.get("passed") else "FAILED",
+                        "qa_final": {name: report_dict.get(name) for name in (
+                            "passed", "release_eligible", "verification_mode", "head_commit",
+                            "head_tree", "blocking_reasons", "release_blockers", "verified_at")}}
+            if action == "accept_total":
+                delivery = self._call_merger(merger, "accept_total", key[0], key[1],
+                                             approved_by=captured["approved_by"],
+                                             audit_id=captured["audit_id"])
+                return {"action": action, "status": "RELEASED",
+                        "final_delivery": self._dto_dict(delivery)}
+            # reject_total: record total-level rejection, then reopen groups
+            # through the existing reject_release adjudication path.
+            snapshot = self._call_merger(merger, "reject_total", key[0], key[1],
+                                         rejected_by=captured["rejected_by"],
+                                         reason=captured["reason"], audit_id=captured["audit_id"])
+            payload = {"source": "total_acceptance", "reason": captured["reason"],
+                       "evidence": captured.get("evidence"), "audit_id": captured["audit_id"]}
+            rework = self.reject_release(session, set(captured["rejected_tasks"]),
+                                         captured["rejected_by"], captured["reason"], payload)
+            return {"action": action, "status": "REWORK",
+                    "integration": self._dto_dict(snapshot),
+                    "rework": ({"rework_id": rework["rework_id"],
+                                "affected_groups": rework["affected_groups"],
+                                "task_ids": rework["task_ids"]} if rework else None)}
+        except IntegrationError as exc:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc),
+                                    {"code": exc.code, "evidence": exc.evidence}) from exc
+
+    def _apply_total_group_result(self, db, key, plan, session, action, body, captured, result, written):
+        require(plan is not None, "执行计划已变化，请刷新后重试。")
+        group = plan["dispatched"].get(captured["group_id"])
+        require(group is not None and group["candidate"]
+                and group["candidate"]["package_sha256"] == captured["package_sha256"]
+                and group["state_revision"] == captured["expected_revision"],
+                "执行组已变化，请刷新后重试。")
+        if not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)):
+            self._pin_upstream(group, self._confirmed_active(session, plan))
+        before = progress(group)
+        candidate = group["candidate"]
+        summary = {"group_id": group["group_id"], "candidate_id": candidate["candidate_id"],
+                   "package_sha256": candidate["package_sha256"], "status": result.get("status")}
+        revision_bumped = False
+        if action == "deliver":
+            previous_marker = (group.get("delivery") or {}).get("v6_delivered_emitted_for")
+            group["delivery"] = {**candidate, "status": "DELIVERED", "delivered_at": utc_now_iso(),
+                                 "total_package_status": result.get("total_package_status") or "QUEUED",
+                                 "total_submission": ("pending_merger_unavailable"
+                                                      if result.get("status") == "PENDING_MERGER_UNAVAILABLE"
+                                                      else "pending_machine_failure"
+                                                      if result.get("machine_failure")
+                                                      else "submitted")}
+            if previous_marker:
+                group["delivery"]["v6_delivered_emitted_for"] = previous_marker
+            package = result.get("package") or {}
+            if package.get("status") == "MERGED":
+                # submit_package returns only the ref; pull the stored
+                # receipt so a delegated audit receipt is not lost when
+                # the package merged before this deliver call.
+                merger = self._get_total_merger()
+                stored = None
+                if merger is not None and hasattr(merger, "package_receipt"):
+                    stored = merger.package_receipt(
+                        key[0], key[1], group["group_id"], candidate["package_sha256"]
+                    )
+                self._apply_merged_delivery(group, stored or package)
+            if EVENT_TOTAL_PACKAGE_SUBMITTED not in written:
+                self._emit(db, key, group, EVENT_TOTAL_PACKAGE_SUBMITTED,
+                           {**summary, "pending_merger_unavailable":
+                            result.get("status") == "PENDING_MERGER_UNAVAILABLE"},
+                           source=TOTAL_EVENT_SOURCE,
+                           actor=str(body.get("actor") or "human_director"))
+        elif result.get("machine_failure"):
+            delivery = group["delivery"]
+            delivery["total_last_machine_failure"] = {**(result.get("failure") or {}),
+                                                      "at": utc_now_iso()}
+            if EVENT_TOTAL_MERGE_REJECTED not in written:
+                self._emit(db, key, group, EVENT_TOTAL_MERGE_REJECTED,
+                           {**summary, "machine_failure": True,
+                            "code": (result.get("failure") or {}).get("code")},
+                           source=TOTAL_EVENT_SOURCE, actor=TOTAL_EVENT_SOURCE)
+        elif result.get("already_merged"):
+            pass  # idempotent activate in auto mode
+        else:
+            revision_bumped = self._apply_total_receipt(
+                db, key, plan, group, session, result.get("receipt") or {}, summary, written)
+        # v6 delivered timing: legacy/refused at deliver, delegated only
+        # after merge+receipt (see _emit_v6_delivered).  No-op otherwise.
+        self._emit_v6_delivered(db, key, group, session)
+        if not revision_bumped:
+            group["state_revision"] += 1
+        for row in progress(group):
+            if row not in before:
+                group["snapshot_seq"] += 1
+                self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
+        self._report_capacity(db, key, plan, self._capacity(db, session, plan), group)
+
+    def _apply_merged_delivery(self, group, receipt):
+        delivery = group["delivery"]
+        for field in ("candidate_commit", "candidate_tree", "integration_base", "verification",
+                      "tree_files", "managed_outputs", "check_version", "verification_mode",
+                      "merge_revision", "merge_audit_receipt", "verification_evidence",
+                      "delegation"):
+            if receipt.get(field) is not None:
+                delivery[field] = receipt[field]
+        merged_at = receipt.get("merged_at") or utc_now_iso()
+        delivery.update(status="MILESTONE_ACTIVE", milestone_id=group["checkpoint"],
+                        merged_at=merged_at, accepted_at=merged_at, activated_at=merged_at,
+                        total_package_status="MERGED", total_submission="submitted")
+        delivery.pop("promotion_pending", None)
+        delivery.pop("failure", None)
+
+    def _emit_v6_delivered(self, db, key, group, session):
+        """Emit task_package_delivered for a v6 group, once per package.
+
+        Timing (receipt needs the post-merge commit): legacy/refused
+        groups emit at deliver time without a receipt so L2 runs the
+        old E8 gate; delegated groups emit only after the total merger
+        has merged and minted merge_audit_receipt +
+        verification_evidence, which ride on the delivered payload.
+        The event lands in execution_events and, when a remote channel
+        owns the key, in the remote outbox (ROUTES execution ->
+        task_package_delivered); the receipt is also on
+        group.delivery in the snapshot.  Non-v6 groups never emit here
+        (legacy total-merger flow unchanged).
+        """
+        v6 = group.get("v6")
+        delivery = group.get("delivery") or {}
+        if not v6 or not delivery:
+            return False
+        from .total_adapter import is_delegated, validate_merge_audit_receipt
+        policy = v6.get("delegation") or {}
+        # Re-resolve against current configuration: config may have been
+        # fixed between dispatch and merge.
+        from .total_adapter import resolve_delegation
+        policy = resolve_delegation(v6, self.delegation_target_branch)
+        delegated = is_delegated({**v6, "delegation": policy})
+        marker = delivery.get("v6_delivered_emitted_for")
+        if marker == delivery.get("package_sha256"):
+            return False
+        payload = {**delivery, "delegation": {
+            "effective_mode": policy.get("effective_mode"),
+            "target_branch": policy.get("target_branch"),
+            "directive_target_branch": policy.get("directive_target_branch"),
+            "refused": bool(policy.get("refused")),
+            "refusal_code": policy.get("refusal_code"),
+            "refusal_reason": policy.get("refusal_reason"),
+        }}
+        if delegated:
+            receipt = delivery.get("merge_audit_receipt")
+            evidence = delivery.get("verification_evidence")
+            if not receipt or delivery.get("status") != "MILESTONE_ACTIVE":
+                return False  # wait for merge; red self-check -> REWORK, no delivery
+            audit = validate_merge_audit_receipt(
+                receipt, evidence, group_id=group["group_id"],
+                authorization_id=group["manifest"]["authorization_id"],
+                revision_seq=group["manifest"]["revision_seq"],
+                task_ids=receipt.get("task_ids"),
+                candidate_id=delivery.get("candidate_id"),
+                manifest_sha256=delivery.get("manifest_sha256"),
+            )
+            if not audit["valid"]:
+                # Never emit an invalid receipt (L2 would answer
+                # DELEGATED_RECEIPT_INVALID); record and fall back to a
+                # receipt-less delivery so the legacy E8 gate can run.
+                payload.pop("merge_audit_receipt", None)
+                payload.pop("verification_evidence", None)
+                payload["delegation"]["receipt_status"] = "invalid_not_emitted"
+                payload["delegation"]["receipt_errors"] = audit["errors"]
+            else:
+                payload["merge_audit_receipt"] = receipt
+                payload["verification_evidence"] = evidence
+                payload["delegation"]["receipt_status"] = "generated"
+        else:
+            payload.pop("merge_audit_receipt", None)
+            payload.pop("verification_evidence", None)
+            payload["delegation"]["receipt_status"] = "none_legacy_e8"
+        payload.pop("v6_delivered_emitted_for", None)
+        attachment = None
+        if self.remote_role(session):
+            raw_artifacts = {tid: item["versions"][-1]
+                             for tid, item in group["items"].items() if item.get("versions")}
+            if getattr(self.remote, "blob_store", None) is not None:
+                raw_artifacts = externalize_package_artifacts(
+                    {"items": raw_artifacts},
+                    self.remote.blob_store,
+                    force_external=bool(getattr(self.remote, "shared_blob_mode", False)),
+                )["items"]
+            attachment = {"artifacts": raw_artifacts}
+        self._emit(db, key, group, "task_package_delivered", payload,
+                   actor="human_director", attachment=attachment)
+        delivery["v6_delivered_emitted_for"] = delivery.get("package_sha256")
+        delivery["delegation"] = payload["delegation"]
+        return True
+
+    def _apply_total_receipt(self, db, key, plan, group, session, receipt, summary, written) -> bool:
+        """Project a MergeReceipt onto delivery; True if revision already bumped."""
+        delivery = group["delivery"]
+        status = str(receipt.get("status") or "")
+        for field in ("candidate_commit", "candidate_tree", "integration_base", "verification",
+                      "tree_files", "managed_outputs", "check_version", "verification_mode",
+                      "merge_revision", "merge_audit_receipt", "verification_evidence",
+                      "delegation"):
+            if receipt.get(field) is not None:
+                delivery[field] = receipt[field]
+        delivery["total_package_status"] = status
+        delivery["total_submission"] = "submitted"
+        if status == "MERGED":
+            self._apply_merged_delivery(group, receipt)
+            if EVENT_TOTAL_MERGE_VERIFIED not in written:
+                self._emit(db, key, group, EVENT_TOTAL_MERGE_VERIFIED, summary,
+                           source=TOTAL_EVENT_SOURCE, actor=TOTAL_EVENT_SOURCE)
+            if EVENT_TOTAL_PACKAGE_MERGED not in written:
+                self._emit(db, key, group, EVENT_TOTAL_PACKAGE_MERGED,
+                           {**summary, "candidate_commit": delivery.get("candidate_commit")},
+                           source=TOTAL_EVENT_SOURCE, actor=TOTAL_EVENT_SOURCE)
+            return False
+        if receipt.get("promotion_pending") or (status == "VERIFYING"
+                                               and receipt.get("verdict") == "TECH_ACCEPTED"):
+            delivery.update(status="TECH_ACCEPTED",
+                            promotion_pending={"kind": "total_merge",
+                                               "candidate_commit": delivery.get("candidate_commit"),
+                                               "integration_base": delivery.get("integration_base"),
+                                               "requested_at": utc_now_iso()})
+            delivery.pop("failure", None)
+            if EVENT_TOTAL_MERGE_VERIFIED not in written:
+                self._emit(db, key, group, EVENT_TOTAL_MERGE_VERIFIED,
+                           {**summary, "promotion_pending": True},
+                           source=TOTAL_EVENT_SOURCE, actor=TOTAL_EVENT_SOURCE)
+            return False
+        failure = receipt.get("failure") or {"code": "TOTAL_MERGE_REJECTED", "detail": "", "evidence": {}}
+        if isinstance(failure, dict):
+            failure = {"code": str(failure.get("code") or "TOTAL_MERGE_REJECTED"),
+                       "detail": str(failure.get("detail") or ""),
+                       "evidence": failure.get("evidence") or {}}
+        delivery.update(status="TECH_REJECTED", failure=failure, rejected_at=utc_now_iso())
+        delivery.pop("promotion_pending", None)
+        group["last_total_rejection"] = {"status": status, "failure": failure,
+                                         "package_sha256": delivery["package_sha256"],
+                                         "rejected_at": delivery["rejected_at"]}
+        if EVENT_TOTAL_MERGE_REJECTED not in written:
+            self._emit(db, key, group, EVENT_TOTAL_MERGE_REJECTED,
+                       {**summary, "code": failure["code"]},
+                       source=TOTAL_EVENT_SOURCE, actor=TOTAL_EVENT_SOURCE)
+        if status == "SUSPENDED_REQ_DEFECT":
+            # Requirement defect: suspend and escalate to god (lower the bar /
+            # abandon).  No CR, no automatic adjudication of producers.
+            evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+            delivery["requirement_defects"] = evidence.get("requirement_defects") or evidence
+            return False
+        # Artifact-class rejection: automatic adjudication proposal reusing
+        # the _rework_action mechanism (confidence >= 0.6 auto, else god).
+        proposal = self._total_rework_proposal(group, receipt, failure)
+        self._rework_action(db, key, plan, group, session, "total_reject", proposal)
+        return True
+
+    def _total_rework_proposal(self, group, receipt, failure) -> dict:
+        catalog = evidence_catalog(group)
+        candidate_items = group["candidate"]["items"]
+        refs: list = []
+
+        def collect(value, depth=0):
+            if depth > 6 or len(refs) >= 60:
+                return
+            if isinstance(value, dict):
+                for name, item in value.items():
+                    if name in {"l1_reports", "l2_reports", "l1_report", "l2_report",
+                                "integ_l1", "check_records"}:
+                        continue  # nested reports mention every task; top-level evidence is authoritative
+                    if name in {"path", "file", "check_id", "evidence_ref", "ref",
+                                "task_id", "item_id", "suspect_upstream_task_id"} \
+                            and isinstance(item, str) and item:
+                        refs.append(item)
+                    elif name in {"paths", "files", "check_ids", "evidence_refs", "failed_checks"} \
+                            and isinstance(item, list):
+                        refs.extend(ref for ref in item if isinstance(ref, str) and ref)
+                    else:
+                        collect(item, depth + 1)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item, depth + 1)
+
+        collect(failure.get("evidence") or {})
+        for check in receipt.get("verification") or []:
+            if isinstance(check, dict) and str(check.get("result") or "").upper() in {"FAIL", "FAILED", "REJECTED"}:
+                collect(check)
+        mapped = []
+        for ref in dict.fromkeys(refs):
+            if ref in catalog:
+                mapped.append((ref, catalog[ref]))
+            elif ref in candidate_items:
+                mapped.append((ref, ("item", ref)))
+            elif "/generated/" in ref or ref.endswith("module_binding.json") or ref == ".se-total.json":
+                mapped.append((ref, (TOTAL_MERGE_SCOPE, None)))
+        scopes = {(scope, task_id) for _ref, (scope, task_id) in mapped}
+        item_scopes = {s for s in scopes if s[0] == "item"}
+        if len(item_scopes) == 1 and scopes - item_scopes <= {(TOTAL_MERGE_SCOPE, None)}:
+            scopes = item_scopes
+        code = str(failure.get("code") or "")
+        if len(scopes) == 1:
+            scope, task_id = next(iter(scopes))
+            evidence = next(ref for ref, target in mapped if target == (scope, task_id))
+            confidence = 0.95
+        elif not scopes and ("BINDING" in code or "GENERATED" in code):
+            scope, task_id, evidence, confidence = TOTAL_MERGE_SCOPE, None, "PACKAGE.BINDINGS.v1", 0.8
+        else:
+            scope, task_id = None, None
+            evidence = mapped[0][0] if mapped else (refs[0] if refs else code or None)
+            confidence = 0.4
+        reason = (failure.get("detail") or code or "总合流验证未通过").strip()[:2000]
+        return {
+            "expected_revision": group["state_revision"],
+            "reason": reason or "总合流验证未通过",
+            "candidate_id": group["candidate"]["candidate_id"],
+            "package_sha256": group["candidate"]["package_sha256"],
+            "scope": scope,
+            "target_task_id": task_id,
+            "evidence": evidence[:512] if isinstance(evidence, str) else None,
+            "confidence": confidence,
+            "failure_code": code,
+            "actor": "deterministic_mock",
+        }
+
+    def _apply_total_project_result(self, db, key, plan, action, captured, result, written):
+        event_by_action = {
+            "declare_complete": EVENT_TOTAL_COMPLETION_DECLARED,
+            "run_qa_final": EVENT_QA_FINAL_COMPLETED,
+            "accept_total": EVENT_TOTAL_ACCEPTED,
+            "reject_total": EVENT_TOTAL_REJECTED,
+        }
+        event_type = event_by_action.get(action)
+        actor = (captured.get("declared_by") or captured.get("approved_by")
+                 or captured.get("rejected_by") or captured.get("triggered_by")
+                 or captured.get("actor") or "human_director")
+        if action == "set_expected_groups":
+            self._emit(db, key, None, "total_expected_groups_set",
+                       {"expected_groups": captured.get("expected_groups")},
+                       source=TOTAL_EVENT_SOURCE, actor=actor)
+        elif event_type and event_type not in written:
+            payload = {"status": result.get("status")}
+            if action == "reject_total":
+                payload.update(reason=captured.get("reason"), audit_id=captured.get("audit_id"))
+            if action == "accept_total":
+                payload.update(audit_id=captured.get("audit_id"))
+            self._emit(db, key, None, event_type, payload,
+                       source=TOTAL_EVENT_SOURCE, actor=actor)
+
     def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
                 prepare_ai=False, checked_ai=None):
         key = (session.project_id, session.spec_version)
         role = self.remote_role(session)
         if role:
-            allowed = {"dispatch", "receive", "activate"} if role == "orchestrator" else {
-                "claim", "submit", "approve", "reject", "revoke", "candidate", "deliver",
-            }
+            # Orchestrator permission table is unchanged (entry undecided).
+            # Execution role gains local total-merge operations only while
+            # integration_owner="execution"; total actions are human /
+            # execution-side operations, never orchestrator-role operations.
+            if role == "orchestrator":
+                allowed = {"dispatch", "receive", "activate"}
+            else:
+                allowed = {"claim", "submit", "approve", "reject", "revoke", "candidate", "deliver"}
+                if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
+                    allowed |= {"receive", "activate", *TOTAL_ACTIONS,
+                                "rejectpackage", "rejectmilestone", "resolve",
+                                "retryround", "abandongroup",
+                                "reset_autorun_retries", "restore_version"}
             require(action in allowed, "此操作不属于当前 E1/E8 试点角色。")
         command_id = body.get("command_id")
         require(isinstance(command_id, str) and 0 < len(command_id) <= 128, "需要有效的 command_id。")
         require(body.get("spec_version") == key[1], "规格版本已变化，请刷新后再操作。")
         signature = stable_json_sha256({"action": action, "body": body})
+        if action in TOTAL_ACTIONS or (
+                self.integration_owner == INTEGRATION_OWNER_EXECUTION
+                and action in {"deliver", "receive", "activate"}):
+            return self._total_command(session, bundle, action, body, key, role,
+                                       command_id, signature)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             previous = db.execute(
@@ -1562,6 +2795,7 @@ class ExecutionService:
                                 or self._redispatchable_group(dispatched_now.get(g["group_id"])))
                            for g in draft["groups"].values())
                 )
+                self._sync_bootstrap_tech(session, plan, bundle)
                 require(dispatch_blocker(session, allow_bootstrap=allow_boot) is None, "请先通过 G1、完成 TECH-001 并恢复编排。")
                 if plan is None:
                     require(bool(draft["groups"]), "没有授权的可执行组。")
@@ -1614,12 +2848,25 @@ class ExecutionService:
                 self._carry_delta(db, key, session, bundle, plan, group)
                 if existing_group is not None:
                     self._apply_rework_carryover(group, existing_group)
+                # Local dispatch may carry the same v6 directives an E1
+                # would (coordinator-constructed delegated runs); absent
+                # directives leave the legacy path untouched.
+                from .total_adapter import parse_e1_directives
+                v6 = self._apply_v6_directives(
+                    group, parse_e1_directives(body), session
+                )
                 plan["dispatched"][gid] = group
                 before = []
                 attachment = self._grant_fields(session, group, entry) if role else None
                 metadata = {"dispatch_ai": checked_ai["decision"]} if checked_ai else {}
                 group.update(metadata)
-                self._emit(db, key, group, "group_dispatched", {"manifest": group["manifest"], **metadata}, "orchestrator", "orchestrator",
+                dispatch_payload = {"manifest": group["manifest"], **metadata}
+                if v6:
+                    for field in ("architecture_directive", "quality_directives",
+                                  "delivery_directive", "capabilities", "plan_version"):
+                        if v6.get(field) is not None:
+                            dispatch_payload[field] = v6[field]
+                self._emit(db, key, group, "group_dispatched", dispatch_payload, "orchestrator", "orchestrator",
                            attachment=attachment)
             else:
                 authorization = body.get("authorization_id")
@@ -1628,7 +2875,7 @@ class ExecutionService:
                 require(group is not None or plan is None, "执行组授权已变化，请刷新后重试。")
                 require(group is not None, "请先派发执行组。")
                 require(body.get("group_id", group["group_id"]) == group["group_id"], "执行组授权与目标不一致。")
-                if role == "execution":
+                if role == "execution" and self.integration_owner != INTEGRATION_OWNER_EXECUTION:
                     require(not group["delivery"], "远程交付已锁定，试点不支持交付后的撤回或返工。")
                 require(role == "execution" or session.project_state in MUTABLE_PROJECT_STATES, "当前编排状态不允许修改执行组。")
                 require(not group.get("abandoned"), "执行组已放弃。")
@@ -1654,6 +2901,10 @@ class ExecutionService:
                                                 roster=roster if live else None, checked_ai=checked_ai)
                     if pending:
                         return {"prepared_ai": pending}
+                elif action == "reset_autorun_retries":
+                    self._reset_autorun_retries(db, key, group, body)
+                elif action == "restore_version":
+                    self._restore_version(db, key, plan, group, session, bundle, body)
                 elif action in {"rejectpackage", "rejectmilestone", "resolve", "retryround", "abandongroup"}:
                     self._rework_action(db, key, plan, group, session, action, body)
                 else:
@@ -1691,7 +2942,8 @@ class ExecutionService:
                     task = session.tasks.get(tid)
                     if task and tid not in owned and (task.history or task.state not in (TaskStatus.PENDING, TaskStatus.READY)):
                         raise OrchestratorError("ERR_EXEC_CONFIG", f"目标规格不能接管原编排器已处理的任务 {tid}。")
-        if plan and draft["groups"] and self.e8_adapter is not None and self.workspace_mgr is not None:
+        if (plan and draft["groups"] and self.integration_owner == INTEGRATION_OWNER_ORCHESTRATOR
+                and self.e8_adapter is not None and self.workspace_mgr is not None):
             try:
                 self.e8_adapter.check_delta_workspace(self.workspace_mgr, session)
             except IntegrationError as exc:
@@ -1940,6 +3192,46 @@ class ExecutionService:
         return new_group
 
     @staticmethod
+    def _v6_prompt_text(group, item, *, is_tech=False, review=False) -> str:
+        """v6 substeps/acceptance_focus/quality text for produce/review prompts."""
+        v6 = group.get("v6") if isinstance(group, dict) else None
+        if not v6:
+            return ""
+        from .total_adapter import group_prompt_text
+        text = group_prompt_text(
+            v6, item.get("source_task_id") or item.get("task_id"), is_tech=is_tech
+        )
+        if text and review:
+            text += " 审校时逐项核对 acceptance_focus 与质量档位裁剪口径；契约符号被删除/改名判 FAIL。"
+        return text
+
+    def _apply_v6_directives(self, group, v6, session):
+        """Persist parsed v6 directives on the group + prompt notes per item."""
+        if not v6:
+            return None
+        from .total_adapter import resolve_delegation, task_prompt_notes
+        v6["delegation"] = resolve_delegation(v6, self.delegation_target_branch)
+        group["v6"] = v6
+        for tid, item in (group.get("items") or {}).items():
+            source_task = session.tasks.get(item.get("source_task_id") or tid)
+            notes = task_prompt_notes(
+                v6, item.get("source_task_id") or tid,
+                is_tech=bool(source_task and source_task.kind == TaskKind.TECH),
+            )
+            if not notes:
+                continue
+            guidance = _feedback_list(item.get("guidance_notes"))
+            feedback = _feedback_list(item.get("feedback"))
+            for note in notes:
+                if note not in guidance:
+                    guidance.append(note)
+                if note not in feedback:
+                    feedback.append(note)
+            item["guidance_notes"] = guidance
+            item["feedback"] = feedback
+        return v6
+
+    @staticmethod
     def _merge_guidance_notes(group, attachment):
         """Merge L2 guidance_notes delivered in an E1 grant into L3 item feedback/guidance."""
         if not isinstance(attachment, dict):
@@ -1982,6 +3274,8 @@ class ExecutionService:
             rigidity = policy.get("rigidity", "RIGID" if task.kind in (TaskKind.ART, TaskKind.AUD) else "AUTO")
             landing = policy.get("landing", "required" if task.kind == TaskKind.NAR else "none")
             ctx = pack_task_context(session, bundle, task)
+            if is_integ_task(task.task_id):
+                _enrich_integ_context(ctx, session, bundle)
             guidance = _feedback_list(ctx.get("guidance_notes"))
             items[task.task_id] = {
                 "task_id": task.task_id, "req_id": task.req_id, "title": task.title,
@@ -2143,6 +3437,18 @@ class ExecutionService:
             artifact["generation"] = claim["generation"]
             item["versions"].append(artifact)
             item["claim"] = None
+            escalation_event = artifact.get("model_escalation")
+            if isinstance(escalation_event, dict) and escalation_event:
+                # 升级档证据入事件流 + 子项记录（artifact 版本内亦留一份）：
+                # 含原模型/升级模型/返工次数/任务 id，拒绝升级同样留痕。
+                item.setdefault("model_escalation_events", []).append(escalation_event)
+                self._emit(
+                    db, key, group,
+                    "model_escalated" if escalation_event.get("escalated")
+                    else "model_escalation_blocked",
+                    {**escalation_event, "artifact_version": artifact.get("version")},
+                    actor="execution",
+                )
             self._transition(db, key, group, item, "SUBMITTED", artifact["producer"], generation=item["generation"])
             self._transition(db, key, group, item, "SCREENING", "execution")
             passed = all(check["result"] == "PASS" for check in artifact["checks"])
@@ -2224,6 +3530,441 @@ class ExecutionService:
             self._transition(db, key, group, item, "WAITING_DISPOSITION", "execution")
         self._emit(db, key, group, "delay_warning", warning)
 
+    def _reset_autorun_retries(self, db, key, group, body):
+        """正式重置子项 autorun 连续失败重试计数（解重试上限死锁）。
+
+        背景：模型超时等可重试失败把子项打回 QUEUED 并保留 last_ai_error，
+        autorun 每 claim 一次 autorun_retry_count +1，达上限后停止 claim；
+        此时无 pending_review/candidate，resolve/reject/retryround 都不
+        适用，计数又只在成功/打回时清零——新一轮运行或换模型后也永远
+        claim 不了。本命令是该状态的正式出口：新一轮脚本运行 / 模型配置
+        变更时由操作方显式下发（带 reason 留痕），计数清零、last_ai_error
+        摘除（失败原文仍在 feedback 与 ai_call_failed 事件里，生产者仍
+        可见），子项回到可 claim。只允许未交付、无待裁决、未被领取且
+        确有重试计数的可 claim 态子项；不改状态、不动产物与返工计数
+        （machine_gap/god_reject 与升级档判定不受影响）。
+        """
+        revision = body.get("expected_revision")
+        require(type(revision) is int and group["state_revision"] == revision,
+                "执行组已变化，请刷新后重试。")
+        reason = body.get("reason")
+        require(isinstance(reason, str) and 0 < len(reason.strip()) <= 2000,
+                "请填写重置原因（最多 2000 字）。")
+        reason = reason.strip()
+        task_id = body.get("task_id")
+        item = group["items"].get(task_id) if isinstance(task_id, str) else None
+        require(item is not None, "执行子项不存在。")
+        require(not group.get("delivery") and not group.get("pending_review"),
+                "任务包已交付或有待裁决打回，请先走 resolve/返工通道。")
+        require(item.get("state") in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}
+                and not item.get("claim"),
+                "只有未被领取的可重试子项可重置 autorun 计数。")
+        previous = int(item.get("autorun_retry_count") or 0)
+        require(previous > 0, "该子项 autorun 重试计数为 0，无需重置。")
+        record = {
+            "at": utc_now_iso(), "previous_count": previous,
+            "reason": reason, "actor": "human_director",
+        }
+        item["autorun_retry_count"] = 0
+        item.pop("last_ai_error", None)
+        item.setdefault("autorun_retry_resets", []).append(record)
+        item["state_revision"] += 1
+        group["state_revision"] += 1
+        self._emit(db, key, group, "autorun_retries_reset",
+                   {"task_id": task_id, **record}, actor="human_director")
+
+    def _restore_version(self, db, key, plan, group, session, bundle, body):
+        """正式回退子项到历史版本：拷贝源版本生成新版本，不调模型。
+
+        背景：revise 多轮整包重产回归时，老大拍板回退到历史真过版（如
+        QA-FINAL 真过的 v4），但正式通道只有 submit 模型生产、无 restore
+        命令。本命令是该状态的正式出口：组已重开（delivery/candidate
+        均未生效、无 pending_review、子项 QUEUED 或 REJECTED_BY_GOD
+        且未被领取）时，把源
+        版本 files/bindings 深拷贝为新版本（version=len(versions)+1），
+        保留源 verification_mode/worker_model/provider 等来源字段；
+        源版本必须是 real 且带 PASS 的 AI.REVIEW（绝不把 mock 产物或
+        未审产物洗成 real），AI.REVIEW 不真调模型、携带源结果并在
+        restored_from 标注 review_carried_from_version；确定性检查
+        （L1/联调静态门/FILE.MANIFEST/落地引用）对拷贝文件按真实口径
+        重跑，任一 FAIL 整单拒绝且不落新版本、不改状态。状态迁移与
+        submit 成功后一致（SUBMITTED→SCREENING→APPROVED/PENDING_GOD，
+        刚性/抽查规则不变），之后 candidate→deliver→receive 全走既有
+        通道。expected_revision 为组 state_revision（同
+        reset_autorun_retries/rework 组命令口径）；command_id 幂等由
+        command() 框架统一处理。
+
+        可选 file_overrides（path->content）：回退时只修正源版本已有
+        文件（如集成测试一处期望算术），路径必须在源版本文件集内且在
+        write_scope 内，否则拒绝；override 后逐文件 sha 重算，
+        restored_from 记录 override_paths 及各文件前后 sha，确定性
+        检查对 override 后内容重跑。
+        """
+        def fail(reason, message, **details):
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT", message,
+                {"reason": reason, **details})
+
+        revision = body.get("expected_revision")
+        if type(revision) is not int or group["state_revision"] != revision:
+            fail("restore_revision_conflict", "执行组已变化，请刷新后重试。",
+                 expected_revision=revision,
+                 group_state_revision=group["state_revision"])
+        actor = body.get("actor")
+        audit_id = body.get("audit_id")
+        reason = body.get("reason")
+        if not (isinstance(actor, str) and 0 < len(actor.strip()) <= 128):
+            fail("restore_actor_invalid",
+                 "restore_version 需要显式 actor（最多 128 字）。")
+        if not (isinstance(audit_id, str) and 0 < len(audit_id.strip()) <= 128):
+            fail("restore_audit_id_invalid",
+                 "restore_version 需要显式 audit_id（最多 128 字）。")
+        if not (isinstance(reason, str) and 0 < len(reason.strip()) <= 2000):
+            fail("restore_reason_invalid",
+                 "请填写回退原因（最多 2000 字）。")
+        actor, audit_id, reason = actor.strip(), audit_id.strip(), reason.strip()
+        task_id = body.get("task_id")
+        item = group["items"].get(task_id) if isinstance(task_id, str) else None
+        if item is None:
+            fail("restore_task_not_found", "执行子项不存在。", task_id=task_id)
+        # 前置：组已重开。delivery/candidate 仍生效或有待裁决时必须先走
+        # resolve/返工通道重开，不许在生效包上直接换版本。
+        if group.get("delivery") or group.get("candidate") \
+                or group.get("pending_review"):
+            fail("restore_group_not_reopened",
+                 "任务包仍有生效 delivery/candidate 或待裁决打回，"
+                 "请先重开执行组再回退版本。",
+                 task_id=task_id,
+                 delivery_status=(group.get("delivery") or {}).get("status"),
+                 has_candidate=bool(group.get("candidate")),
+                 has_pending_review=bool(group.get("pending_review")))
+        # REJECTED_BY_GOD 同样可恢复：总合流 QA 打回恢复包后子项经
+        # 三级警告进 WAITING_DISPOSITION，老大裁决 retryround 后变
+        # REJECTED_BY_GOD（未领取），此时应能再次 restore。
+        if item.get("state") not in {"QUEUED", "REJECTED_BY_GOD"} \
+                or item.get("claim"):
+            fail("restore_item_not_queued",
+                 "只有 QUEUED 或 REJECTED_BY_GOD 且未被领取的子项"
+                 "可回退版本。",
+                 task_id=task_id, item_state=item.get("state"),
+                 has_claim=bool(item.get("claim")))
+        unapproved_deps = [dep for dep in item.get("depends_on") or []
+                           if group["items"][dep]["state"] != "APPROVED"]
+        if unapproved_deps:
+            fail("restore_dependencies_not_approved",
+                 "前置子项未批准，不能回退该子项版本。",
+                 task_id=task_id, unapproved_dependencies=unapproved_deps)
+
+        source_version = body.get("source_version")
+        source_sha = body.get("source_package_sha256")
+        if source_version is not None and type(source_version) is not int:
+            fail("restore_source_version_invalid",
+                 "source_version 必须是整数版本号。", task_id=task_id)
+        if source_sha is not None and not (
+                isinstance(source_sha, str) and source_sha.strip()):
+            fail("restore_source_sha_invalid",
+                 "source_package_sha256 必须是非空字符串。", task_id=task_id)
+        if source_version is None and source_sha is None:
+            fail("restore_source_missing",
+                 "restore_version 需要 source_version 或 "
+                 "source_package_sha256（二选一）。", task_id=task_id)
+        source_sha = source_sha.strip() if isinstance(source_sha, str) else None
+        versions = item.get("versions") or []
+        by_version = next((v for v in versions
+                           if v.get("version") == source_version), None) \
+            if source_version is not None else None
+        by_sha = next((v for v in versions
+                       if v.get("sha256") == source_sha), None) \
+            if source_sha is not None else None
+        if source_version is not None and by_version is None:
+            fail("restore_source_not_found", "源版本不存在于该子项 versions。",
+                 task_id=task_id, source_version=source_version,
+                 available_versions=[v.get("version") for v in versions])
+        if source_sha is not None and by_sha is None:
+            fail("restore_source_not_found",
+                 "source_package_sha256 不对应该子项任一历史版本。",
+                 task_id=task_id, source_package_sha256=source_sha,
+                 available_versions=[v.get("version") for v in versions])
+        if by_version is not None and by_sha is not None \
+                and by_version is not by_sha:
+            fail("restore_source_mismatch",
+                 "source_version 与 source_package_sha256 指向不同版本。",
+                 task_id=task_id, source_version=source_version,
+                 source_package_sha256=source_sha,
+                 version_artifact_sha256=by_version.get("sha256"),
+                 sha_version=by_sha.get("version"))
+        source = by_version if by_version is not None else by_sha
+        # 真实性护栏：只许回退 real 版且源 AI.REVIEW 已 PASS；mock/未审
+        # 产物绝不经 restore 洗成 real（verification_mode 原样保留）。
+        if source.get("verification_mode") != "real":
+            fail("restore_source_not_real",
+                 "源版本 verification_mode 不是 real，拒绝回退"
+                 "（mock 产物不得经 restore 冒充真实证据）。",
+                 task_id=task_id, source_version=source.get("version"),
+                 verification_mode=source.get("verification_mode"))
+        source_checks = source.get("checks") or []
+        reviews = [c for c in source_checks
+                   if isinstance(c, dict) and c.get("check_id") == "AI.REVIEW.v1"]
+        if not reviews or reviews[-1].get("result") != "PASS":
+            fail("restore_review_not_passed",
+                 "源版本没有 PASS 的 AI.REVIEW 结果，拒绝携带回退。",
+                 task_id=task_id, source_version=source.get("version"),
+                 review_result=reviews[-1].get("result") if reviews else None)
+
+        # 源文件校验：写域内、路径不重复、逐文件 sha 与版本记录一致、
+        # 版本 artifact sha 与文件清单摘要一致。
+        source_files = source.get("files")
+        if not isinstance(source_files, list) or not source_files:
+            fail("restore_source_files_invalid", "源版本文件清单为空或无效。",
+                 task_id=task_id, source_version=source.get("version"))
+        blob_store = getattr(self.remote, "blob_store", None)
+        declared, seen_paths = {}, set()
+        for entry in source_files:
+            path = entry.get("path") if isinstance(entry, dict) else None
+            recorded_sha = entry.get("sha256") if isinstance(entry, dict) else None
+            if not isinstance(path, str) or not isinstance(recorded_sha, str) \
+                    or path.casefold() in seen_paths:
+                fail("restore_source_files_invalid",
+                     "源版本文件清单含无效或重复路径。",
+                     task_id=task_id, path=path if isinstance(path, str) else None)
+            seen_paths.add(path.casefold())
+            if not is_path_allowed(path, item["write_scope"]):
+                fail("restore_file_out_of_scope",
+                     "源版本文件超出子项写域，拒绝回退。",
+                     task_id=task_id, path=path,
+                     write_scope=list(item["write_scope"]))
+            try:
+                raw = artifact_bytes(entry, blob_store=blob_store)
+                canonical = canonical_content_bytes(Path(path), raw)
+            except Exception as exc:
+                fail("restore_file_unreadable",
+                     f"源版本文件内容不可读：{path}（{type(exc).__name__}）。",
+                     task_id=task_id, path=path)
+            actual_sha = hashlib.sha256(canonical).hexdigest()
+            if actual_sha != recorded_sha:
+                fail("restore_file_sha_mismatch",
+                     "源版本文件 sha 与版本记录不一致，拒绝回退。",
+                     task_id=task_id, path=path,
+                     recorded_sha256=recorded_sha, actual_sha256=actual_sha)
+            declared[path] = recorded_sha
+        if stable_json_sha256(declared) != source.get("sha256"):
+            fail("restore_artifact_sha_mismatch",
+                 "源版本 artifact sha 与文件清单摘要不一致，拒绝回退。",
+                 task_id=task_id, source_version=source.get("version"),
+                 artifact_sha256=source.get("sha256"))
+
+        # file_overrides 护栏：只能改源版本已有且写域内的文件。
+        overrides = body.get("file_overrides")
+        if overrides is None:
+            overrides = {}
+        if not isinstance(overrides, dict) or not all(
+                isinstance(p, str) and isinstance(c, str)
+                for p, c in overrides.items()):
+            fail("restore_overrides_invalid",
+                 "file_overrides 必须是 path->content 字符串映射。",
+                 task_id=task_id)
+        for path in overrides:
+            if path not in declared or not is_path_allowed(path, item["write_scope"]):
+                fail("restore_override_path_invalid",
+                     "file_overrides 路径必须是源版本已有文件且在写域内。",
+                     task_id=task_id, path=path,
+                     source_paths=sorted(declared))
+        new_files = copy.deepcopy(source_files)
+        declared_new = dict(declared)
+        override_records = []
+        for path in sorted(overrides):
+            try:
+                raw = canonical_content_bytes(
+                    Path(path), overrides[path].encode("utf-8"))
+            except Exception as exc:
+                fail("restore_override_content_invalid",
+                     f"file_overrides 内容无法编码：{path}"
+                     f"（{type(exc).__name__}）。",
+                     task_id=task_id, path=path)
+            new_sha = hashlib.sha256(raw).hexdigest()
+            index = next(i for i, f in enumerate(new_files)
+                         if f["path"] == path)
+            new_files[index] = artifact_file(path, new_sha, raw)
+            declared_new[path] = new_sha
+            override_records.append({
+                "path": path, "before_sha256": declared[path],
+                "after_sha256": new_sha})
+        bindings = copy.deepcopy(source.get("bindings") or [])
+        new_version = len(versions) + 1
+
+        checks = self._restore_deterministic_checks(
+            session, bundle, group, item, new_files, bindings, new_version)
+        failed = [c for c in checks if c["result"] != "PASS"]
+        if failed:
+            fail("restore_checks_failed",
+                 "回退版本确定性检查未通过，拒绝恢复（未落新版本）。",
+                 task_id=task_id, source_version=source.get("version"),
+                 failed_checks=[{
+                     "check_id": c["check_id"], "result": c["result"],
+                     "detail": c.get("detail"),
+                     **({"failed_checks": c["evidence"]["failed_checks"]}
+                        if isinstance(c.get("evidence"), dict)
+                        and c["evidence"].get("failed_checks") else {}),
+                     **({"violations": c["evidence"]["violations"]}
+                        if isinstance(c.get("evidence"), dict)
+                        and c["evidence"].get("violations") else {}),
+                 } for c in failed])
+        carried_review = copy.deepcopy(reviews[-1])
+        evidence = carried_review.get("evidence")
+        if not isinstance(evidence, dict):
+            evidence = {}
+            carried_review["evidence"] = evidence
+        evidence["carried_from_version"] = source.get("version")
+        evidence["restore_audit_id"] = audit_id
+        if override_records:
+            evidence["override_paths"] = [r["path"] for r in override_records]
+        checks.append(carried_review)
+
+        restored_from = {
+            "version": source.get("version"),
+            "artifact_sha256": source.get("sha256"),
+            "audit_id": audit_id, "reason": reason, "actor": actor,
+            "review_carried_from_version": source.get("version"),
+            "override_paths": [r["path"] for r in override_records],
+            "overrides": override_records,
+            "restored_at": utc_now_iso(),
+        }
+        if isinstance(source.get("restored_from"), dict):
+            restored_from["previous_restored_from"] = copy.deepcopy(
+                source["restored_from"])
+        artifact = copy.deepcopy(source)
+        artifact.update(
+            version=new_version,
+            sha256=stable_json_sha256(declared_new),
+            files=new_files, bindings=bindings, checks=checks,
+            created_at=utc_now_iso(),
+            input_sha256=artifact_input(group, item),
+            generation=item.get("generation"),
+            verification_mode="real",
+            restored_from=restored_from,
+        )
+        item["versions"].append(artifact)
+        item["claim"] = None
+        item["autorun_retry_count"] = 0
+        item.pop("last_ai_error", None)
+        self._emit(db, key, group, "artifact_restored", {
+            "task_id": task_id, "source_version": source.get("version"),
+            "artifact_version": new_version,
+            "artifact_sha256": artifact["sha256"],
+            "source_artifact_sha256": source.get("sha256"),
+            "audit_id": audit_id, "reason": reason, "actor": actor,
+            "verification_mode": "real",
+            "review_carried_from_version": source.get("version"),
+            "override_paths": restored_from["override_paths"],
+            "overrides": override_records,
+        }, actor=actor)
+        self._transition(db, key, group, item, "SUBMITTED", actor,
+                         restored_from_version=source.get("version"),
+                         audit_id=audit_id)
+        self._transition(db, key, group, item, "SCREENING", "execution")
+        target = "PENDING_GOD" if human_review(item) else "APPROVED"
+        self._transition(db, key, group, item, target, "execution",
+                         checks=checks)
+        group["state_revision"] += 1
+
+    def _restore_deterministic_checks(self, session, bundle, group, item,
+                                      files, bindings, new_version):
+        """restore 时对拷贝（及 override 后）文件重跑 submit 路径的非 AI 检查。
+
+        与 _produce 同口径：非 derived 跑 L1（真实口径 is_mock_mode=False，
+        SYS 补权威回放器）；derived/带 bindings 核落地引用仍指向当前
+        已批版本；FILE.MANIFEST 核文件/sha/写域；INTEG-RUNTIME 加联调
+        静态门。AI.REVIEW 不在此真调，由调用方携带源版本结果。
+        """
+        checks = []
+        blob_store = getattr(self.remote, "blob_store", None)
+        if not item.get("derived"):
+            task = session.tasks.get(item["source_task_id"])
+            if task is None:
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "子项源任务不存在，无法重跑 L1 确定性检查。",
+                    {"reason": "restore_task_missing",
+                     "task_id": item["task_id"],
+                     "source_task_id": item.get("source_task_id")})
+            declared = {f["path"]: f["sha256"] for f in files}
+            manifest = ArtifactManifest(
+                task_id=task.task_id, attempt=new_version,
+                files=[ArtifactFile(path=path, sha256=sha)
+                       for path, sha in declared.items()])
+            with TemporaryDirectory(prefix="se-exec-restore-") as directory:
+                root = Path(directory)
+                for entry in files:
+                    target = root / entry["path"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(
+                        artifact_bytes(entry, blob_store=blob_store))
+                stage_l1_replay_harness(session, task, root)
+                report = run_level1_checks_guarded(
+                    session, bundle, task, manifest, root, list(declared),
+                    is_mock_mode=False)
+            checks.append({
+                "check_id": f"{task.kind.value}.L1.v1",
+                "result": "PASS" if report.passed
+                and not report.manual_required else "FAIL",
+                "detail": "共享编排 L1 确定性检查（restore 重跑）",
+                "evidence": report.model_dump(mode="json"),
+            })
+        if item.get("derived") or bindings:
+            errors = []
+            if item.get("derived") and not bindings:
+                errors.append("derived 子项源版本缺少落地引用 bindings")
+            for binding in bindings:
+                source_item = group["items"].get(
+                    binding.get("source_task_id")) \
+                    if isinstance(binding, dict) else None
+                current = source_item["versions"][-1] \
+                    if source_item and source_item.get("versions") else None
+                current_files = {f["path"]: f["sha256"]
+                                 for f in current["files"]} if current else {}
+                if not current \
+                        or current.get("version") != binding.get("source_version") \
+                        or current.get("sha256") != binding.get("source_sha256") \
+                        or not all(current_files.get(ref.get("path"))
+                                   == ref.get("sha256")
+                                   for ref in binding.get("references") or []):
+                    errors.append(
+                        "落地索引引用了过期产物："
+                        f"{binding.get('source_task_id') if isinstance(binding, dict) else binding!r}")
+            checks.append({
+                "check_id": "SYS.LANDING.REF.v1",
+                "result": "FAIL" if errors else "PASS",
+                "detail": "；".join(errors) if errors
+                else "已生成指向当前已批内容的运行时索引（restore 重核）",
+                "evidence": bindings[0] if len(bindings) == 1 and not errors
+                else {"bindings": bindings, "errors": errors},
+            })
+        checks.append({
+            "check_id": "FILE.MANIFEST.v1", "result": "PASS",
+            "detail": "已核对文件、SHA-256 与写域（restore 重跑）",
+            "evidence": [{"path": f["path"], "sha256": f["sha256"]}
+                         for f in files],
+        })
+        if is_integ_task(item.get("source_task_id")):
+            static_files = []
+            for entry in files:
+                try:
+                    text = artifact_bytes(
+                        entry, blob_store=blob_store).decode("utf-8")
+                except Exception:
+                    text = entry.get("text")
+                static_files.append({"path": entry["path"], "text": text})
+            violations = _integ_static_violations(static_files)
+            checks.append({
+                "check_id": "INTEG.RUNTIME.STATIC.v1",
+                "result": "FAIL" if violations else "PASS",
+                "detail": "；".join(violations) if violations else
+                "联调静态门通过（必备文件/无残留/入口引用/写域/"
+                "集成测试真实声明，restore 重跑）",
+                "evidence": {"violations": violations},
+            })
+        return checks
+
     def _rework_action(self, db, key, plan, group, session, action, body):
         revision = body.get("expected_revision")
         require(type(revision) is int and group["state_revision"] == revision, "执行组已变化，请刷新后重试。")
@@ -2260,9 +4001,12 @@ class ExecutionService:
         delivery = group["delivery"]
         require(candidate and candidate["candidate_id"] == body.get("candidate_id")
                 and candidate["package_sha256"] == body.get("package_sha256"), "评审对象已变化。")
-        scope, task_id, evidence = body.get("scope"), body.get("target_task_id"), body.get("evidence")
+        # Legacy "orchestrator_merge" is accepted as an alias and recorded
+        # under its new name "total_merge" (scheme §3.3).
+        scope = normalize_scope(body.get("scope"))
+        task_id, evidence = body.get("target_task_id"), body.get("evidence")
         require(evidence is None or isinstance(evidence, str) and len(evidence) <= 512, "证据引用格式无效。")
-        require(scope in (None, "", "item", "merge_itself", "orchestrator_merge"), "判责范围无效。")
+        require(scope in (None, "", *REWORK_SCOPES), "判责范围无效。")
         if scope == "item":
             require(isinstance(task_id, str) and task_id in candidate["items"], "候选包没有该子项。")
         else:
@@ -2270,7 +4014,7 @@ class ExecutionService:
         if action == "resolve":
             pending = group.get("pending_review")
             require(pending and pending["review_id"] == body.get("review_id"), "待裁决的打回记录已变化。")
-            require(scope in {"item", "merge_itself", "orchestrator_merge"}, "请明确裁定责任范围。")
+            require(scope in REWORK_SCOPES, "请明确裁定责任范围。")
             order = {**pending, "resolution_reason": reason, "confirmed_by": "human_director"}
             group["pending_review"] = None
             decided = True
@@ -2278,6 +4022,11 @@ class ExecutionService:
             require(not group.get("pending_review"), "已有待人工裁决的打回记录。")
             if action == "rejectpackage":
                 require(not delivery, "任务包已完成终验。")
+            elif action == "total_reject":
+                # Internal action (not routed from command): the total merger
+                # bounced this package; delivery is TECH_REJECTED and the
+                # adjudication proposal was built from its failure evidence.
+                require(delivery and delivery["status"] == "TECH_REJECTED", "总合流退回记录已变化。")
             else:
                 require(delivery and delivery["status"] == "TECH_ACCEPTED" and not delivery.get("promotion_pending")
                         and delivery["candidate_commit"] == body.get("integration_commit")
@@ -2286,25 +4035,34 @@ class ExecutionService:
                        "package_sha256": candidate["package_sha256"], "proposed_scope": scope,
                        "proposed_task_id": task_id, "proposed_evidence": evidence,
                        "integration_commit": (delivery or {}).get("candidate_commit")}
-            review_id = self._emit(db, key, group, "review_rejected", payload, actor="human_director")
+            if body.get("failure_code"):
+                payload["failure_code"] = body["failure_code"]
+            actor = str(body.get("actor") or "human_director") if action == "total_reject" else "human_director"
+            review_id = self._emit(db, key, group, "review_rejected", payload, actor=actor)
             matched = evidence_catalog(group).get(evidence)
             confidence = 0.95 if scope and matched == (scope, task_id) else 0.4
+            if isinstance(body.get("confidence"), (int, float)) and not isinstance(body.get("confidence"), bool):
+                confidence = max(0.0, min(1.0, float(body["confidence"])))
             order = {**payload, "review_id": review_id, "confidence": confidence, "mode": "deterministic_mock"}
             decided = confidence >= CONFIDENCE_THRESHOLD
 
         verdict = {**order, "verdict_id": str(uuid4()), "scope": scope, "task_id": task_id,
                    "evidence_refs": [evidence] if evidence else [],
-                   "action": ("NOTICE_ONLY" if scope == "orchestrator_merge" else "REWORK") if decided else "ASK_GOD"}
+                   "action": "REWORK" if decided else "ASK_GOD"}
         if task_id:
             verdict["reviewed_artifact"] = candidate["items"][task_id]
         group.setdefault("dispatch_orders", []).append(verdict)
         self._emit(db, key, group, "dispatch_order", verdict, actor="human_director" if action == "resolve" else "deterministic_mock")
         if not decided:
             group["pending_review"] = order
-        elif scope == "orchestrator_merge":
-            self._emit(db, key, group, "orchestrator_notice", verdict)
-            if delivery:
-                self._tech_rejected(db, key, group, IntegrationError("REVIEW_NOTICE", reason), count=False)
+        elif scope == TOTAL_MERGE_SCOPE:
+            # Total-merger connector problem (bindings/generated/checks):
+            # bump merge_revision and re-run the merge; production is not
+            # bounced (scheme §6).  Distinct from merge_itself, which is the
+            # in-package merge step; both re-package with a fresh digest.
+            group["merge_revision"] = group.get("merge_revision", 0) + 1
+            self._emit(db, key, group, "total_merge_notice", verdict)
+            self._invalidate_candidate(db, key, group)
         elif scope == "merge_itself":
             group["merge_revision"] = group.get("merge_revision", 0) + 1
             self._invalidate_candidate(db, key, group)
@@ -2325,6 +4083,9 @@ class ExecutionService:
         producer = agent.id if agent else "deterministic_mock"
         producer_model_used = ""
         live_producer = agent is not None and agent.adapter != "mock"
+        # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
+        is_bootstrap_tech = False
+        is_integ_runtime = False
         with TemporaryDirectory(prefix="se-exec-") as directory:
             root = Path(directory)
             if item.get("derived"):
@@ -2345,14 +4106,32 @@ class ExecutionService:
                 checks = []
             else:
                 task = session.tasks[item["source_task_id"]]
+                is_bootstrap_tech = task.kind == TaskKind.TECH
+                is_integ_runtime = is_integ_task(task.task_id)
                 scenarios = []
-                if task.kind == TaskKind.SYS:
-                    authored, _ = author_scenarios_for_sys(
-                        bundle, next(s for s in bundle.system_requirements.stage_deliverables if s.req_id == task.req_id),
-                        session.state_events, root,
-                    )
-                    scenarios = [scenario.model_dump(mode="json") for scenario in authored]
+                if task.kind == TaskKind.SYS and task.req_id:
+                    # INTEG-RUNTIME 无 req_id：不冒充 SYS 需求、不著场景。
+                    sys_req = next(
+                        (s for s in bundle.system_requirements.stage_deliverables
+                         if s.req_id == task.req_id), None)
+                    if sys_req is not None:
+                        authored, _ = author_scenarios_for_sys(
+                            bundle, sys_req, session.state_events, root,
+                        )
+                        scenarios = [scenario.model_dump(mode="json") for scenario in authored]
                 ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
+                if is_integ_runtime:
+                    _enrich_integ_context(ctx, session, bundle)
+                    # 联调生产者必须对齐总工程 head 现有接口：注入只读摘录。
+                    merger = self._get_total_merger()
+                    repo = head = None
+                    if merger is not None:
+                        try:
+                            repo = merger.repo_path(session.project_id, session.spec_version)
+                            head = merger.head_commit(session.project_id, session.spec_version)
+                        except Exception:  # 参考摘录缺失不阻断生产（提示有通用口径）
+                            repo = head = None
+                    ctx["integ_reference"] = _collect_integ_reference(repo, head)
                 prev_fb = _feedback_list(item.get("feedback"))
                 if item.get("versions"):
                     last_checks = item["versions"][-1].get("checks") or []
@@ -2370,12 +4149,25 @@ class ExecutionService:
                         if note not in merged_guidance:
                             merged_guidance.append(note)
                     ctx["guidance_notes"] = merged_guidance
+                if group.get("v6"):
+                    ctx["v6_directives"] = {
+                        key: copy.deepcopy(group["v6"].get(key))
+                        for key in ("architecture_directive", "quality_directives",
+                                    "delivery_directive", "capabilities")
+                        if group["v6"].get(key) is not None
+                    }
                 if live_producer:
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
                         artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
                     replay_rules = ""
-                    if task.kind in (TaskKind.TECH, TaskKind.SYS):
+                    if task.kind == TaskKind.TECH:
+                        # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。
+                        replay_rules = BOOTSTRAP_TECH_PRODUCE_RULES
+                    elif is_integ_runtime:
+                        # 联调口径：接运行时而非再写 SYS，SYS 全量业务硬要求不下发。
+                        replay_rules = INTEG_PRODUCE_RULES
+                    elif task.kind == TaskKind.SYS:
                         replay_rules = (
                             "硬性要求（必须全部满足）："
                             "1. 回放必须完全确定性：禁止使用 Date.now()、new Date()、Math.random()、"
@@ -2512,12 +4304,35 @@ class ExecutionService:
                             "默认值，并被打包脚本 saveload-check.js 真实读取/校验（验证任意状态的 YAML 存读档"
                             "往返一致且不依赖系统时间/随机数），不得只用硬编码字符串检查初始空对象。"
                         )
+                    # 写域优先于通用硬性要求：写域为窄目录时，通用要求里
+                    # package.json/replay_harness/其它系统等域外文件一律不产出，
+                    # 否则模型照通用要求写必被写域护栏整批拒绝（SYS-001 实证）。
+                    scope_override = INTEG_SCOPE_OVERRIDE if is_integ_runtime else ""
+                    _scope = [str(p) for p in (item.get("write_scope") or [])]
+                    if not is_integ_runtime and _scope and all(p.rstrip("/") != "game" for p in _scope):
+                        scope_override = (
+                            "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
+                            f"本任务授权写域仅为：{'、'.join(_scope)}。"
+                            "返回的每个 files[].path 必须位于上述写域内；"
+                            "上文提到的 game/package.json、game/src/replay_harness.*、"
+                            "game/data/save_schema.yaml、其它系统的 *_system.json、"
+                            "scripts/ 脚本等写域外文件一律不要产出（那些由骨架/其它任务负责，"
+                            "写了会被写域护栏整批拒绝）。本任务只需在写域内产出本系统声明文件"
+                            "（如 *_system.json：states/events/inputs 声明齐全，transitions 逐条"
+                            "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
+                            "及写域内测试文件。"
+                        )
                     result = calls.call(agent,
                         '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                         '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
                         '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
                         '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
-                        '不要写场景验收文件或以模拟证明替代实际产物。' + replay_rules, ctx)
+                        '不要写场景验收文件或以模拟证明替代实际产物。' + replay_rules
+                        # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
+                        # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
+                        + scenario_prompt_section(ctx.get("scenarios_readonly"))
+                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
+                        + scope_override, ctx)
                     producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                     manifest = materialize(result, ctx, root)
                 else:
@@ -2560,6 +4375,15 @@ class ExecutionService:
                            "detail": "已生成指向当前已批内容的运行时索引", "evidence": payload})
         checks.append({"check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
+        if is_integ_runtime:
+            # 联调确定性静态门：必备入口文件、无骨架残留、index 引用、写域。
+            violations = _integ_static_violations(files)
+            checks.append({
+                "check_id": "INTEG.RUNTIME.STATIC.v1",
+                "result": "FAIL" if violations else "PASS",
+                "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
+                "evidence": {"violations": violations},
+            })
         if reviewer and all(check["result"] == "PASS" for check in checks):
             excerpts = review_text_excerpts(
                 files,
@@ -2567,6 +4391,21 @@ class ExecutionService:
                 total_budget=self.review_total_budget,
             )
             review_task = {k: v for k, v in ctx.items() if k != "previous_feedback"}
+            if is_integ_runtime and isinstance(review_task.get("integ_reference"), dict):
+                # 联调审校只核产物与 AC：总工程参考摘录是给生产者对齐接口
+                # 用的，整份再注入审校纯属重复上下文（曾与生产侧同为数万
+                # 字符），审校侧只留文件清单。
+                ref = review_task["integ_reference"]
+                review_task["integ_reference"] = {
+                    "source": ref.get("source"),
+                    "head_commit": ref.get("head_commit"),
+                    "note": "审校侧省略参考摘录正文，只核产物/AC/写域。",
+                    "files": [{"path": f.get("path")} for f in ref.get("files") or []
+                              if isinstance(f, dict)],
+                }
+            if is_bootstrap_tech:
+                # 骨架口径：剥掉 requirement 里的 SYS 业务规则注入，审校只看骨架面。
+                review_task = skeleton_review_context(review_task)
             review_input = {"task": review_task, "artifact_sha256": stable_json_sha256(declared),
                             "files": [{
                                 "path": f["path"],
@@ -2585,7 +4424,18 @@ class ExecutionService:
                 reviewer_fallback_used = False
             else:
                 with review_lock:
-                    review = calls.call(reviewer, REVIEW_INSTRUCTIONS, review_input)
+                    review = calls.call(
+                        reviewer,
+                        (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech
+                         else REVIEW_INSTRUCTIONS + INTEG_REVIEW_NOTE if is_integ_runtime
+                         else REVIEW_INSTRUCTIONS)
+                        # 审校同步可见同一批验收回放场景原文（无场景为空串，提示不变）。
+                        + scenario_prompt_section(
+                            review_task.get("scenarios_readonly"), audience="review"
+                        )
+                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech, review=True),
+                        review_input,
+                    )
                 reviewer_model_used = getattr(calls, "last_model_used", "") or reviewer.model
                 reviewer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
             raw_passed = review.get("passed")
@@ -2616,11 +4466,15 @@ class ExecutionService:
                                "provider": reviewer.provider,
                                "model": reviewer_model_used,
                                "adapter": reviewer.adapter,
+                               **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE}
+                                  if is_bootstrap_tech else {}),
                                **({"fallback_used": True, "fallback_model": reviewer.fallback_model}
                                   if reviewer_fallback_used else {}),
                            }})
         sha256 = stable_json_sha256(declared)
-        verification_mode = "real" if live_producer else "mock"
+        # mock 收紧：生产或审校任一为 mock，证据只能标 mock，不得冒充 real。
+        live_reviewer = reviewer is None or reviewer.adapter != "mock"
+        verification_mode = "real" if (live_producer and live_reviewer) else "mock"
         return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
                 "checks": checks, "created_at": utc_now_iso(), "producer": producer,
                 "verification_mode": verification_mode,
@@ -2667,7 +4521,8 @@ class ExecutionService:
         failure_payload = {"code": error.code, "detail": str(error), "evidence": error.evidence}
         delivery.update(status="TECH_REJECTED", failure=failure_payload, rejected_at=utc_now_iso())
         _inject_e8_failure_feedback(group, failure_payload)
-        self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
+        source = TOTAL_EVENT_SOURCE if self.integration_owner == INTEGRATION_OWNER_EXECUTION else "orchestrator"
+        self._emit(db, key, group, "task_package_tech_result", delivery, source, source)
 
     def _verify_production_e8(self, session, bundle, plan, group):
         receipt = group["delivery"]
@@ -2958,10 +4813,36 @@ class ExecutionService:
                 "progress": group.get("progress", []), "items": items,
             })
         events.sort(key=lambda e: e.get("seq") or 0, reverse=True)
+        integration = snap.get("integration") or {}
+        qa_final = integration.get("qa_final") or {}
+        # Whitelist subset only: state/counts/expected progress/QA summary/
+        # recent total-merge events.  No repo path, no receipt bodies.
+        screen_integration = {
+            "owner": integration.get("owner"),
+            "available": bool(integration.get("available")),
+            "state": integration.get("state"),
+            "counts": integration.get("counts"),
+            "head_commit_short": integration.get("head_commit_short"),
+            "expected_merged": integration.get("expected_merged"),
+            "expected_total": integration.get("expected_total"),
+            "qa_final": ({
+                "passed": qa_final.get("passed"),
+                "release_eligible": qa_final.get("release_eligible"),
+                "verification_mode": qa_final.get("verification_mode"),
+                "head_commit_short": qa_final.get("head_commit_short"),
+                "verified_at": qa_final.get("verified_at"),
+            } if qa_final else None),
+            "recent_events": [
+                {"seq": ev.get("seq"), "type": ev.get("type"), "group_id": ev.get("group_id"),
+                 "status": ev.get("status"), "at": ev.get("at")}
+                for ev in integration.get("recent_events") or []
+            ],
+        }
         return {
             "project_id": session.project_id, "spec_version": snap["spec_version"],
             "worker_mode": snap["worker_mode"], "last_event_seq": snap["last_event_seq"],
             "plan_revision": snap["plan"]["revision_seq"], "capacity": snap.get("capacity"),
+            "integration": screen_integration,
             "groups": out_groups, "events": events[:15],
         }
 
@@ -3099,6 +4980,13 @@ class ExecutionService:
         """Run an L3 command end-to-end (including lock-free live AI Roster calls)."""
         if action == "sync":
             return self.sync_remote(session, bundle)
+        if action in {"receive", "run_qa_final"} and not allow_live and not self.force_mock:
+            # A live total_qa slot spends real API budget during merge/QA;
+            # same local-operator gate as other live AI operations.
+            with closing(self._connect()) as db:
+                roster = self._roster(db, session.project_id)[1]
+            if roster.total_qa.adapter != "mock" and roster.mode != "mock":
+                raise OrchestratorError("ERR_EXEC_AI_LOCAL", "真实总合流 QA 操作仅供本机同源工作台使用。")
         result = self.command(
             session,
             bundle,

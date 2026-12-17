@@ -254,6 +254,12 @@ def run_level1_checks(
             engine_id = str(getattr(profile, "engine_plugin_id", "") or "").strip().lower()
             tech_errors, tech_info = validate_tech_substantive_outputs(engine_id, workdir, strict_audit=False)
             required_entry = list(tech_info.get("required_entry_files") or [])
+            # ours（总合流器线）：SSOT 在 strict_audit=False 时不查 index.html
+            # 是否引用 ./src/main.js，保留骨架入口接线检查，避免入口未接线也过 L1。
+            if engine_id == "html5-web" and (workdir / "game/index.html").is_file():
+                index_txt = (workdir / "game/index.html").read_text(encoding="utf-8", errors="replace")
+                if "./src/main.js" not in index_txt:
+                    tech_errors.append("game/index.html 未引用 ./src/main.js（骨架入口接线缺失）。")
             if tech_errors:
                 failed.extend(tech_errors)
             check_records.append(

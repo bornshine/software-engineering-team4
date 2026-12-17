@@ -121,7 +121,7 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
 
     def _new_engine(self, extra: dict | None = None) -> tuple[OrchestratorEngine, InMemoryExecutionChannel]:
         ch = InMemoryExecutionChannel(blob_root=self._tmp / "blobs")
-        eng = OrchestratorEngine(_make_config(self._tmp, extra=extra), base_dir=REPO_ROOT, force_mock=True, channel=ch)
+        eng = OrchestratorEngine(_make_config(self._tmp, extra=extra), base_dir=REPO_ROOT, force_mock=True, channel=ch, integration_owner="orchestrator")
         return eng, ch
 
     def test_1_handoff_contract_baseline_and_27_check_config(self) -> None:

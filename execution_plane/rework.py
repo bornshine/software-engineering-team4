@@ -7,16 +7,51 @@ from collections import defaultdict
 CONFIDENCE_THRESHOLD = 0.6
 WARNING_LEVELS = {3: 1, 5: 2, 7: 3}
 
+#: Total-merger adjudication scope (bornshinenew scheme §3.3/§6).  The legacy
+#: ``orchestrator_merge`` spelling is kept as an input alias so stored events,
+#: pending reviews and the current frontend keep working; everything new is
+#: recorded as ``total_merge``.
+TOTAL_MERGE_SCOPE = "total_merge"
+LEGACY_TOTAL_MERGE_SCOPE = "orchestrator_merge"
+REWORK_SCOPES = ("item", "merge_itself", TOTAL_MERGE_SCOPE)
+
+
+def normalize_scope(scope):
+    """Map the legacy orchestrator-merge scope onto ``total_merge``."""
+    if scope == LEGACY_TOTAL_MERGE_SCOPE:
+        return TOTAL_MERGE_SCOPE
+    return scope
+
 
 def evidence_catalog(group):
     candidate = group["candidate"]
     if not candidate:
         return {}
     catalog = {path: ("item", tid) for tid, item in candidate["items"].items() for path in item["files"]}
-    catalog["PACKAGE.BINDINGS.v1"] = ("merge_itself", None)
-    for check in (group["delivery"] or {}).get("verification", []):
-        if check["check_id"] != "PACKAGE.BINDINGS.v1" and check["result"] != "NOT_RUN":
-            catalog[check["check_id"]] = ("orchestrator_merge", None)
+    # Bindings / generated connector files are produced by the total merger
+    # itself (scheme §6): a failure there is a total_merge problem, fixed by
+    # bumping merge_revision and re-running the merge, never by bouncing
+    # production.  ``merge_itself`` stays reserved for the in-package merge
+    # step (ordering/packaging) and is only chosen explicitly.
+    catalog["PACKAGE.BINDINGS.v1"] = (TOTAL_MERGE_SCOPE, None)
+    catalog["PACKAGE.GENERATED.v1"] = (TOTAL_MERGE_SCOPE, None)
+    catalog[".se-total.json"] = (TOTAL_MERGE_SCOPE, None)
+    delivery = group["delivery"] or {}
+    for path in delivery.get("managed_outputs") or []:
+        if isinstance(path, str) and path:
+            catalog[path] = (TOTAL_MERGE_SCOPE, None)
+    for check in delivery.get("verification", []):
+        if not isinstance(check, dict) or check.get("result") == "NOT_RUN":
+            continue
+        check_id = check.get("check_id")
+        if not check_id or check_id in ("PACKAGE.BINDINGS.v1", "PACKAGE.GENERATED.v1"):
+            continue
+        task_id = check.get("task_id") or check.get("item_id")
+        if isinstance(task_id, str) and task_id in candidate["items"]:
+            catalog[check_id] = ("item", task_id)
+        # Generic check_ids without a task are not evidence of a
+        # total-merge connector fault; only bindings/generated/managed
+        # paths above map to total_merge.
     return catalog
 
 

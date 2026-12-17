@@ -20,7 +20,7 @@ DISCIPLINES = {
     TaskKind.ART: "art",
     TaskKind.AUD: "audio",
 }
-GroupKind = Literal["production", "bootstrap"]
+GroupKind = Literal["production", "bootstrap", "integration"]
 Identifier = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")]
 PositiveInt = Annotated[int, Field(gt=0)]
 

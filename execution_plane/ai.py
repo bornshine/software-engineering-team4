@@ -29,13 +29,23 @@ from se_contracts.budget import BudgetGuard
 from se_contracts.hashing import compute_file_sha256
 from se_contracts.model_pool import (
     ERR_MOCK_NOT_EXPLICIT,
+    L3_DEFAULT_DISPATCH_MODEL,
+    L3_DEFAULT_MERGE_MODEL,
+    L3_DEFAULT_PRODUCER_MODELS,
+    L3_DEFAULT_REVIEWER_MODELS,
+    L3_DEFAULT_TOTAL_QA_MODEL,
     PoolModeError,
     from_l3_roster,
     normalize_mode,
 )
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError
 from se_contracts.write_scope import is_path_allowed
-from se_llm.cli_client import RUNTIME_DEFAULT_ENV_KEYS, CliLlmClient, resolve_cli_executable
+from se_llm.cli_client import (
+    RUNTIME_DEFAULT_ENV_KEYS,
+    CliLlmClient,
+    extract_json_object,
+    resolve_cli_executable,
+)
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
     HttpLlmClient,
@@ -58,6 +68,13 @@ except ImportError:  # pragma: no cover - 共享模块暂缺时的兼容兜底
 
 from .asset_synth import materialize_assets
 from .config import Discipline, Identifier, Policy
+from .escalation import (
+    EscalationDiscipline,
+    EscalationPolicy,
+    default_escalation_policies,
+    merge_escalation_policies,
+    resolve_escalation,
+)
 
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -292,6 +309,30 @@ class Producer(Model):
     discipline: Discipline
 
 
+def default_total_qa() -> Model:
+    """Default total-merger independent QA slot (scheme §3.3/§11.2).
+
+    Mock placeholder = "not configured yet", not a usable live fallback:
+    in a live roster ``total_qa_config`` flags it ``mock_blocked_in_live``
+    and the total merger refuses merge/QA-FINAL until a real adapter is
+    configured (mock evidence can never release). The model name is
+    prefilled with the recommended live pick so switching live is an
+    adapter/provider/base-url change only. ``qwen4-max`` is a different
+    family from the recommended merge model (``kimi-k2.7-code``) and is
+    the speed-optimised pick for total QA, satisfying the independence
+    rule below. The key is referenced by environment-variable name only,
+    never stored here.
+    """
+    return Model(
+        adapter="mock",
+        provider="mock",
+        model=L3_DEFAULT_TOTAL_QA_MODEL,
+        api_key_env="QA_API_KEY",
+        timeout_sec=180,
+        max_attempts=2,
+    )
+
+
 class Roster(Policy):
     #: 前端会把 GET /ai-settings 的 roster 原样回传 POST：允许模型池的只读派生字段
     #: 回传并被丢弃，避免 live/mock 口径字段把合法回传打成 extra_forbidden。
@@ -305,6 +346,22 @@ class Roster(Policy):
     reviewers: dict[Discipline, Model]
     dispatch: Model
     merge: Model
+    #: Independent QA for the total merger (per-package L2 + QA-FINAL).
+    #: Defaulted so rosters persisted before this role existed still load.
+    total_qa: Model = Field(default_factory=default_total_qa)
+    #: Per-discipline producer-model escalation after repeated rework
+    #: (see execution_plane/escalation.py).  Independent of the model
+    #: table above: defaulted so persisted rosters still load, partial
+    #: configs are completed with defaults.  Only ``system`` (program /
+    #: SYS-class) is enabled by default (2 reworks -> qwen4-max).
+    escalation: dict[EscalationDiscipline, EscalationPolicy] = Field(
+        default_factory=default_escalation_policies
+    )
+
+    @field_validator("escalation", mode="after")
+    @classmethod
+    def complete_escalation_policies(cls, value):
+        return merge_escalation_policies(value)
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -347,14 +404,35 @@ class Roster(Policy):
             raise ValueError("执行 AI 的 ID 必须唯一")
         if not set(DISCIPLINES).issubset(set(self.reviewers)):
             raise ValueError("每个工种恰需一个验收 AI")
+        # 独立性硬拦截（保存时）：总合流独立 QA 不得与合流 AI 同 provider+model，
+        # 否则独立验收名存实亡（方案 §11.2，仿验收 AI 独立性口径）。
+        if (
+            self.total_qa.model
+            and self.total_qa.provider == self.merge.provider
+            and self.total_qa.model == self.merge.model
+        ):
+            raise ValueError(
+                "total_qa 不得与 merge 使用相同 provider+model"
+                f"（{self.merge.provider}/{self.merge.model}）；独立 QA 须异构。"
+            )
         self.validate_pool()
         return self
 
     def effective_mode(self) -> str:
-        """Unified ``live``/``mock`` mode actually in force for this roster."""
+        """Unified ``live``/``mock`` mode actually in force for this roster.
+
+        ``total_qa`` is excluded from the *production* pool mode: an
+        unconfigured (mock placeholder) QA slot must not flip live
+        production to mock. It is not a silent fallback either -- in live
+        mode a mock total_qa is flagged ``mock_blocked_in_live`` by
+        ``total_qa_config`` and merge/QA-FINAL refuse to run on it, and
+        mock QA evidence is labelled via ``verification_mode`` /
+        ``release_eligible`` and can never be accepted/released.
+        """
         if self.mode == "mock":
             return "mock"
-        return "mock" if any(agent.adapter == "mock" for agent in self.models().values()) else "live"
+        agents = [agent for role, agent in self.models().items() if role != "total_qa"]
+        return "mock" if any(agent.adapter == "mock" for agent in agents) else "live"
 
     def validate_pool(self):
         """Route whole-roster validation through the unified model-pool contract."""
@@ -371,11 +449,22 @@ class Roster(Policy):
 
     @classmethod
     def defaults(cls):
+        # 11 角色默认模型名预填（速度优化配置，表在 se_contracts.model_pool
+        # 的 L3_DEFAULT_*，与 to_l3_roster 缺槽回退共用）。只换 model 名：
+        # adapter/provider 占位语义不变（生产/验收/分派/合流仍为未配置的
+        # api 占位、total_qa 仍为 mock 占位），不擅自启用付费调用，
+        # 切 live 仍须配置 adapter/provider/base-url 与密钥环境变量。
         return cls(
-            producers=[Producer(id=kind, discipline=kind) for kind in DISCIPLINES],
-            reviewers={kind: Model() for kind in DISCIPLINES},
-            dispatch=Model(),
-            merge=Model(),
+            producers=[
+                Producer(id=kind, discipline=kind, model=L3_DEFAULT_PRODUCER_MODELS[kind])
+                for kind in DISCIPLINES
+            ],
+            reviewers={
+                kind: Model(model=L3_DEFAULT_REVIEWER_MODELS[kind]) for kind in DISCIPLINES
+            },
+            dispatch=Model(model=L3_DEFAULT_DISPATCH_MODEL),
+            merge=Model(model=L3_DEFAULT_MERGE_MODEL),
+            total_qa=default_total_qa(),
         )
 
     def models(self):
@@ -384,6 +473,7 @@ class Roster(Policy):
             **{f"reviewer:{kind}": agent for kind, agent in self.reviewers.items()},
             "dispatch": self.dispatch,
             "merge": self.merge,
+            "total_qa": self.total_qa,
         }
 
     def reviewer_for(self, discipline: str) -> Model:
@@ -402,6 +492,54 @@ class Roster(Policy):
             "reviewers": {kind: agent.public_settings() for kind, agent in self.reviewers.items()},
             "dispatch": self.dispatch.public_settings(),
             "merge": self.merge.public_settings(),
+            "total_qa": self.total_qa.public_settings(),
+            "escalation": {
+                kind: policy.model_dump(mode="json")
+                for kind, policy in self.escalation.items()
+            },
+        }
+
+    def total_qa_config(self, *, force_mock: bool = False) -> dict:
+        """Build the ``qa_config`` dict ``se_contracts.level2_qa`` consumes.
+
+        Shape mirrors the legacy orchestrator ``QaModelRegistry.get_qa_spec``
+        (role/mode/provider/runtime/model/api_base/api_key_env/vision/
+        timeout_sec/max_attempts/fallback_model/api_backoff/pool_mode/
+        effective_mode) so ``run_level2_qa`` and
+        ``resolve_l2_qa_call_settings`` read it unchanged.  The API key is
+        referenced by environment-variable name only; no key value is ever
+        placed in this dict.
+        """
+        agent = self.total_qa
+        mock = bool(force_mock or self.mode == "mock" or agent.adapter == "mock")
+        # Live pool + mock QA slot = unconfigured placeholder, not an
+        # implicit downgrade: flag it so the total merger refuses
+        # merge/QA-FINAL instead of silently producing mock evidence.
+        # Explicit mock (force_mock / roster mode=mock, e.g. unit tests)
+        # stays allowed and is labelled mock downstream.
+        blocked = bool(not force_mock and self.mode == "live" and agent.adapter == "mock")
+        return {
+            "role": "total_qa",
+            "mode": "mock" if mock else "api",
+            "pool_mode": "mock" if (force_mock or self.mode == "mock") else "live",
+            "effective_mode": "mock" if mock else "live",
+            "mock_blocked_in_live": blocked,
+            "blocked_reason": (
+                "live 模式下 total_qa 仍为 mock（未配置真实 QA）；"
+                "请为 total_qa 配置真实 API adapter/provider/model 后再合流/终检，"
+                "mock 证据不可发布。"
+            ) if blocked else "",
+            "adapter": agent.adapter,
+            "provider": agent.provider,
+            "runtime": agent.adapter,
+            "model": agent.model,
+            "api_base": agent.api_base,
+            "api_key_env": agent.api_key_env,
+            "vision": True,
+            "timeout_sec": min(int(agent.timeout_sec), 180),
+            "max_attempts": max(1, min(int(agent.max_attempts), 4)),
+            "fallback_model": agent.fallback_model,
+            "api_backoff": {"max_retries": 1, "base_sec": 2.0},
         }
 
     def keep_existing_keys(self, previous):
@@ -412,8 +550,11 @@ class Roster(Policy):
                 agent.api_key = old.api_key
 
     def ensure_ready(self):
-        for agent in self.models().values():
-            agent.check_ready()
+        # total_qa readiness is checked at merge/QA time (machine-failure
+        # path); a misconfigured QA slot must not block production dispatch.
+        for role, agent in self.models().items():
+            if role != "total_qa":
+                agent.check_ready()
 
 
 def validate_model_settings(schema, payload):
@@ -421,7 +562,10 @@ def validate_model_settings(schema, payload):
         return schema.model_validate(payload)
     except ValidationError as exc:
         errors = exc.errors(include_url=False, include_context=False, include_input=False)
-        raise OrchestratorError("ERR_EXEC_AI_CONFIG", "执行 AI 配置无效。", {"fields": errors}) from exc
+        detail = "; ".join(
+            f"{'.'.join(str(p) for p in e.get('loc', ()))}: {e.get('msg', '')}" for e in errors)
+        raise OrchestratorError(
+            "ERR_EXEC_AI_CONFIG", f"执行 AI 配置无效：{detail}", {"fields": errors}) from exc
 
 
 def validated_roster(payload):
@@ -1282,7 +1426,9 @@ class Calls:
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             content_text = ""
         try:
-            result = json.loads(content_text)
+            # Compatible gateways/models often wrap JSON in ```json fences
+            # despite instructions; robust extraction handles fences/prose.
+            result = extract_json_object(content_text)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
             return result
@@ -1319,7 +1465,7 @@ class Calls:
                     retry_text = ""
                     try:
                         retry_text = client.extract_content(fallback, protocol) or ""
-                        retry_result = json.loads(retry_text)
+                        retry_result = extract_json_object(retry_text)
                         if isinstance(retry_result, dict):
                             return retry_result
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError):
@@ -1509,43 +1655,109 @@ def _materialize_error_details(
     return details
 
 
+def _artifact_path_violation(path, seen_casefold: set, writable_paths) -> str | None:
+    """Return the rejection reason for one artifact path, or None if it may be written.
+
+    ``seen_casefold`` holds the case-folded paths already seen in this batch
+    (duplicate detection).  Reason precedence matches the historical
+    per-file check in :func:`materialize`: malformed path first, then
+    duplicate, then out of the authorized write scope.
+    """
+    parts = PurePosixPath(path).parts if isinstance(path, str) else ()
+    if not parts or len(path) > 384 or "\\" in path or path != "/".join(parts):
+        return "invalid_path"
+    if any(
+        part.endswith((".", " "))
+        or _is_reserved_windows_name(part)
+        or any(ord(char) < 32 or char in '<>"|?*' for char in part)
+        for part in parts
+    ):
+        return "invalid_path_component"
+    if path.casefold() in seen_casefold:
+        return "duplicate_path"
+    if not is_path_allowed(path, writable_paths):
+        return "path_out_of_scope"
+    return None
+
+
+def _guard_artifact_write_scope(files: list, context: dict) -> None:
+    """Write-scope hard guard: validate every ``files[].path`` before any write.
+
+    The whole batch is rejected (nothing is materialized, in-scope files
+    included) if any path is malformed, duplicated, or outside the
+    authorized write scope.  Out-of-scope files are never silently dropped
+    so production can continue without them: the rejection lists every
+    offending path up front in the error message, so the existing
+    ``_record_ai_failure`` feedback note (``message[:600]`` appended to the
+    item feedback, replayed as ``previous_feedback`` next attempt) tells
+    the model exactly which paths to move inside the scope.  The full
+    violation list also rides in ``details`` for the event log / UI.
+    ``ERR_EXEC_AI_RESPONSE`` is retryable, so autorun re-queues the item
+    instead of aborting.
+    """
+    writable_paths = list(context.get("writable_paths") or [])
+    violations: list[dict] = []
+    seen: set = set()
+    for entry in files:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        reason = _artifact_path_violation(path, seen, writable_paths)
+        if isinstance(path, str):
+            seen.add(path.casefold())
+        if reason is not None:
+            violations.append(
+                {"path": path if isinstance(path, str) else None, "reason": reason}
+            )
+    if not violations:
+        return
+    out_of_scope = [v["path"] for v in violations if v["reason"] == "path_out_of_scope"]
+    other = [v for v in violations if v["reason"] != "path_out_of_scope"]
+    segments = []
+    if out_of_scope:
+        segments.append(f"越域路径 {len(out_of_scope)} 个：{', '.join(out_of_scope)}")
+    if other:
+        segments.append(
+            "无效/重复路径："
+            + ", ".join(f"{v['path']!r}（{v['reason']}）" for v in other)
+        )
+    scope_text = ", ".join(str(scope) for scope in writable_paths) or "（无授权写域）"
+    raise OrchestratorError(
+        "ERR_EXEC_AI_RESPONSE",
+        "写域护栏整批拒绝，未落盘任何文件；"
+        + "；".join(segments)
+        + f"。授权写域：{scope_text}。"
+        "请仅在授权写域内重新产出全部文件，越域内容须改放到写域内，不得写到域外、不得静默省略。",
+        {
+            "reason": "path_out_of_scope" if out_of_scope else violations[0]["reason"],
+            "path": violations[0]["path"],
+            "write_scope_guard": True,
+            "rejected_batch": True,
+            "files_written": 0,
+            "retryable": True,
+            "out_of_scope_paths": out_of_scope,
+            "violations": violations,
+            "writable_paths": writable_paths[:20],
+            "reported_paths": [
+                e.get("path") for e in files if isinstance(e, dict) and isinstance(e.get("path"), str)
+            ],
+        },
+    )
+
+
 def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: bool = True) -> ArtifactManifest:
     files = result.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= 100:
         raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "模型必须返回 1 至 100 个产物文件。")
+    # Hard guard first: no file of this batch touches disk until every path
+    # is proven inside the authorized write scope (see helper docstring).
+    _guard_artifact_write_scope(files, context)
     written, paths = [], set()
     for entry in files:
         path = entry.get("path") if isinstance(entry, dict) else None
-        parts = PurePosixPath(path).parts if isinstance(path, str) else ()
-        if (
-            not parts
-            or len(path) > 384
-            or "\\" in path
-            or path != "/".join(parts)
-            or any(
-                part.endswith((".", " "))
-                or _is_reserved_windows_name(part)
-                or any(ord(char) < 32 or char in '<>"|?*' for char in part)
-                for part in parts
-            )
-            or path.casefold() in paths
-            or not is_path_allowed(path, context["writable_paths"])
-        ):
-            if not parts:
-                reason = "invalid_path"
-            elif len(path) > 384 or "\\" in path or path != "/".join(parts):
-                reason = "invalid_path"
-            elif any(
-                part.endswith((".", " "))
-                or _is_reserved_windows_name(part)
-                or any(ord(char) < 32 or char in '<>"|?*' for char in part)
-                for part in parts
-            ):
-                reason = "invalid_path_component"
-            elif path.casefold() in paths:
-                reason = "duplicate_path"
-            else:
-                reason = "path_out_of_scope"
+        # Defense in depth: the batch guard above already proved every path,
+        # re-check at the write site so a future caller bypassing the guard
+        # still cannot land a file outside the write scope.
+        reason = _artifact_path_violation(path, paths, context.get("writable_paths") or [])
+        if reason is not None:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型产物路径无效或越界：{path if isinstance(path, str) else entry!r}（{reason}）。",
@@ -1772,6 +1984,15 @@ class ExecutionAiRunner:
             kind = item["discipline"]
             preferred = prepared["group"].get("dispatch_ai", {}).get("assignments", {}).get(item["task_id"])
             agent, slot = self.workers.reserve(project, roster, kind, preferred)
+            reviewer = roster.reviewer_for(kind)
+            # 升级档：同一子项返工达阈值后，本次生产自动换强模型（通用
+            # 机制，默认仅 system 工种开启；与同工种验收同 provider+model
+            # 时拒绝升级并记录原因，见 escalation.resolve_escalation）。
+            # 锁仍按原 producer 持有，roster 配置本身不被改写。
+            effective_agent, escalation_event = resolve_escalation(
+                agent, reviewer, discipline=kind, item=item,
+                policies=getattr(roster, "escalation", None),
+            )
             try:
                 artifact = produce_fn(
                     session,
@@ -1779,14 +2000,19 @@ class ExecutionAiRunner:
                     prepared["group"],
                     item,
                     prepared["budget"],
-                    agent=agent,
-                    reviewer=roster.reviewer_for(kind),
+                    agent=effective_agent,
+                    reviewer=reviewer,
                     calls=calls,
                     review_lock=self.workers.role(project, f"review:{kind}"),
                 )
             finally:
                 slot.release()
-            return {"artifact": artifact, "input_sha256": prepared["input_sha256"]}
+            if escalation_event is not None and isinstance(artifact, dict):
+                # Attempt evidence: persisted with the artifact version and
+                # re-emitted into the event stream by the service on submit.
+                artifact["model_escalation"] = escalation_event
+            return {"artifact": artifact, "input_sha256": prepared["input_sha256"],
+                    "model_escalation": escalation_event}
 
         if action == "dispatch":
             if roster.dispatch.adapter == "mock":

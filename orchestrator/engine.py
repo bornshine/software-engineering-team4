@@ -34,6 +34,11 @@ from se_contracts.contracts_builder import (
 )
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
+from se_contracts.integration import (
+    ERR_INTEGRATION_OWNER_DISABLED,
+    INTEGRATION_OWNER_EXECUTION,
+    INTEGRATION_OWNER_ORCHESTRATOR,
+)
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import IntegrationError, build_control_event_payload
 from se_contracts.scenario_runner import author_scenarios_for_sys, load_scenarios_from_dir
@@ -93,7 +98,11 @@ from .execution_channel import (
     InMemoryExecutionChannel,
     SpoolExecutionChannel,
 )
-from .integration_contract import build_handoff_contract_descriptor, resolve_integration_policy
+from .integration_contract import (
+    build_handoff_contract_descriptor,
+    resolve_integration_owner,
+    resolve_integration_policy,
+)
 from .job_runner import OrchestrationJobRunner
 from .project_fsm import transition_project_state
 from .state_store import StateStore
@@ -230,9 +239,22 @@ class OrchestratorEngine:
         base_dir: Optional[Path] = None,
         force_mock: bool = False,
         channel: Optional[ExecutionChannel] = None,
+        integration_owner: Optional[str] = None,
     ) -> None:
         self.base_dir = (base_dir or Path.cwd()).resolve()
         self.config = config if config is not None else self._load_default_config()
+        # 单写者开关（方案 §3.3/§11.3）：默认 execution（总合流器在执行层），
+        # orchestrator 为 legacy 回滚。解析优先级：构造参数 > config 顶层
+        # integration_owner > config.execution_integration.integration_owner
+        # > 环境变量 SE_INTEGRATION_OWNER > 默认 execution。旧构造点不传参、
+        # 旧 config 无此键时不报错，直接落默认 execution。
+        try:
+            self.integration_owner = resolve_integration_owner(self.config, explicit=integration_owner)
+            # Keep config in sync so policy/descriptor builders that only
+            # see config resolve the same owner as the constructor arg.
+            self.config["integration_owner"] = self.integration_owner
+        except ValueError as exc:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", str(exc)) from exc
 
         self.guard = BudgetGuard(self.config.get("safety", {}).get("redact_patterns"))
         state_root = self._resolve_root(self.config.get("state_root", ".orchestrator/"))
@@ -383,6 +405,7 @@ class OrchestratorEngine:
                 "project_id": project_id,
                 "project_state": sess.project_state.value,
                 "architecture": "pure_control_plane",
+                "integration_owner": self.integration_owner,
                 "channel_mode": self.channel.mode,
                 "channel": channel,
                 "last_sync": self._last_sync_summary(project_id, sess.spec_version),
@@ -396,6 +419,30 @@ class OrchestratorEngine:
 
     def is_mock_mode(self) -> bool:
         return bool(self.qa_registry.force_mock or self.qa_registry.get_qa_spec().get("mode") == "mock")
+
+    def _require_legacy_integration_owner(self, operation: str, group_id: Optional[str] = None) -> None:
+        """owner=execution 时旧 E8 接收/生效/QA-FINAL 路径结构化禁用（不删代码）。
+
+        与本类其他前置条件失败一致抛 OrchestratorError（code/message/details），
+        code 用契约常量 ERR_INTEGRATION_OWNER_DISABLED；HTTP 层按 code 映射
+        （orchestrator/server.py 未知 code 落 400，details 原样透传）。
+        必须在任何状态读写之前调用，保证禁用时零写入。
+        """
+        if self.integration_owner == INTEGRATION_OWNER_ORCHESTRATOR:
+            return
+        details: Dict[str, Any] = {
+            "integration_owner": self.integration_owner,
+            "operation": operation,
+            "legacy_hint": "如需回滚旧路径，显式设置 integration_owner=orchestrator（构造参数/config/SE_INTEGRATION_OWNER）。",
+        }
+        if group_id:
+            details["group_id"] = group_id
+        raise OrchestratorError(
+            ERR_INTEGRATION_OWNER_DISABLED,
+            f"总工程合流已归执行层总合流器（integration_owner={INTEGRATION_OWNER_EXECUTION}），"
+            f"编排层旧路径 {operation} 已禁用；请在执行层提交总合流器。",
+            details,
+        )
 
     def _allow_mock_test_verification(self) -> bool:
         """仅显式测试开关允许测试链路接受 mock 回执；永不表示可验收通过/可发布。"""
@@ -2301,6 +2348,7 @@ class OrchestratorEngine:
             seen_ids: Dict[str, str] = state.setdefault("seen_event_ids", {})
             rejected_messages: Dict[str, Dict[str, Any]] = state.setdefault("rejected_messages", {})
             received_deliveries: List[str] = []
+            ignored_deliveries: List[str] = []
             received_reports = 0
             duplicates = 0
 
@@ -2337,7 +2385,29 @@ class OrchestratorEngine:
                 etype = ev["event_type"]
                 payload = ev["payload"]
                 attachment = msg.get("attachment") or {}
-                if etype == "task_package_delivered":
+                if (
+                    etype == "task_package_delivered"
+                    and self.integration_owner != INTEGRATION_OWNER_ORCHESTRATOR
+                    and not payload.get("merge_audit_receipt")
+                    and not (
+                        self._delegation_config()["mode"] == "delegated"
+                        and not self._delegation_config()["l2_keeps_e8_gate"]
+                    )
+                ):
+                    # owner=execution：合流归执行层总合流器，编排层不再接收旧式交付包。
+                    # 最小处置：只记录忽略（下方照常 seen+ack，防反复拉取），不写
+                    # pending_deliveries、不改组状态、不触发旧 receive，协议不变。
+                    # 例外（v6 委托）：携带 merge_audit_receipt 的交付是执行层已自合流
+                    # 后的回执审计请求，编排层仍须接收并审计，不在此忽略；委托模式
+                    # 且 l2_keeps_e8_gate=false 时无回执交付也须接收，由 receive 正式
+                    # 以 DELEGATED_RECEIPT_REQUIRED 拒绝，而不是被静默忽略。
+                    ignored_deliveries.append(str(payload.get("group_id") or ""))
+                    logger.info(
+                        "sync_execution: integration_owner=%s, ignoring task_package_delivered group=%s",
+                        self.integration_owner,
+                        payload.get("group_id"),
+                    )
+                elif etype == "task_package_delivered":
                     gid = str(payload.get("group_id") or "")
                     disp = state["dispatched"].get(gid)
                     if gid not in state["plan"]["groups"] or not disp:
@@ -2451,6 +2521,8 @@ class OrchestratorEngine:
                 "confirmed": confirmed,
                 "pending": pending,
                 "received_deliveries": received_deliveries,
+                "ignored_deliveries": ignored_deliveries,
+                "integration_owner": self.integration_owner,
                 "received_status_reports": received_reports,
                 "rejected_count": len(rejected_messages),
                 "errors": errors,
@@ -2461,6 +2533,8 @@ class OrchestratorEngine:
                 "duplicates": duplicates,
                 "confirmed": confirmed,
                 "pending": pending,
+                "ignored_deliveries": ignored_deliveries,
+                "integration_owner": self.integration_owner,
                 "errors": errors,
             }
             self._save_e1_e8_state(project_id, state)
@@ -2475,7 +2549,44 @@ class OrchestratorEngine:
         delivery_payload: Optional[Dict[str, Any]] = None,
         artifacts: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
-        """Run L2 independent E8 technical reception (isolated worktree -> L1 -> build/smoke -> L2 QA)."""
+        """Run L2 independent E8 technical reception (isolated worktree -> L1 -> build/smoke -> L2 QA).
+
+        Under the default owner=execution the execution-plane total merger owns
+        merging: the legacy rebuild/merge reception raises
+        ERR_INTEGRATION_OWNER_DISABLED, but the v6 delegated-receipt audit
+        (merge_audit_receipt present, or receipt required) still runs here --
+        L2 audits the receipt and never rebuilds or merges.
+        """
+        if self.integration_owner != INTEGRATION_OWNER_ORCHESTRATOR:
+            # Early legacy guard: only a delegated-receipt audit may proceed
+            # under owner=execution; anything else is disabled before state
+            # checks, exactly as the pre-v6 guard behaved.
+            _cfg = self._delegation_config()
+            _receipt_required = (
+                _cfg["mode"] == "delegated" and not _cfg["l2_keeps_e8_gate"]
+            )
+            _has_receipt = bool(
+                isinstance(delivery_payload, dict)
+                and delivery_payload.get("merge_audit_receipt")
+            )
+            if not _has_receipt and not _receipt_required:
+                try:
+                    _session = self._load_session(project_id)
+                    _state = self._load_e1_e8_state(
+                        _session, self._get_bundle(_session)
+                    )
+                    _pending = (_state.get("pending_deliveries") or {}).get(group_id) or {}
+                    _has_receipt = bool(
+                        (_pending.get("delivery_payload") or {}).get(
+                            "merge_audit_receipt"
+                        )
+                    )
+                except Exception:
+                    _has_receipt = False
+            if not _has_receipt and not _receipt_required:
+                self._require_legacy_integration_owner(
+                    "receive_e8_package", group_id
+                )
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
@@ -2549,6 +2660,11 @@ class OrchestratorEngine:
             elif not delegation_cfg["l2_keeps_e8_gate"] and delegation_cfg.get("require_receipt", True):
                 delegated_error = "delegation.mode=delegated 且 l2_keeps_e8_gate=false：交付必须携带合法 merge_audit_receipt 与 verification_evidence"
                 delegated_error_code = "DELEGATED_RECEIPT_REQUIRED"
+
+        if delegated_receipt is None and delegated_error is None:
+            # No delegated audit applies: this is the legacy rebuild/merge
+            # reception, which only the orchestrator-owner path may run.
+            self._require_legacy_integration_owner("receive_e8_package", group_id)
 
         # Run isolated worktree verification outside lock
         if delegated_receipt is not None:
@@ -2710,16 +2826,34 @@ class OrchestratorEngine:
         integration_base: Optional[str] = None,
         actor: str = "human_director",
     ) -> Dict[str, Any]:
-        """Human milestone approval: fast-forward main, mark tasks SUCCEEDED, unlock downstream & INTEG."""
+        """Human milestone approval: fast-forward main, mark tasks SUCCEEDED, unlock downstream & INTEG.
+
+        Legacy publish/merge activation only runs when
+        integration_owner=orchestrator; under owner=execution a
+        delegated_receipt milestone may still activate (git ground-truth
+        re-audit only, no publish/merge), anything else raises
+        ERR_INTEGRATION_OWNER_DISABLED.
+        """
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
             state = self._load_e1_e8_state(session, bundle)
             rec_entry = state["dispatched"].get(group_id)
+            if self.integration_owner != INTEGRATION_OWNER_ORCHESTRATOR and not (
+                rec_entry
+                and rec_entry.get("status") == "TECH_ACCEPTED"
+                and str((rec_entry.get("receipt") or {}).get("verification_mode") or "")
+                == "delegated_receipt"
+            ):
+                self._require_legacy_integration_owner(
+                    "activate_milestone", group_id
+                )
             if not rec_entry or rec_entry.get("status") != "TECH_ACCEPTED":
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未通过 E8 技术接收，无法生效。")
             group_entry = state["plan"]["groups"].get(group_id) or {}
             receipt = rec_entry["receipt"]
+            if str(receipt.get("verification_mode") or "") != "delegated_receipt":
+                self._require_legacy_integration_owner("activate_milestone", group_id)
             if receipt.get("verification_mode") == "mock" and not (
                 self._allow_mock_test_verification() or self.is_mock_mode()
             ):
@@ -2832,7 +2966,12 @@ class OrchestratorEngine:
 
     @_serialized_operation("qa_final")
     def run_qa_final(self, project_id: str) -> Dict[str, Any]:
-        """Independent L2 QA-FINAL verifier (zero Worker!): full-project L1 + build/smoke + L2 QA -> AWAITING_RELEASE."""
+        """Independent L2 QA-FINAL verifier (zero Worker!): full-project L1 + build/smoke + L2 QA -> AWAITING_RELEASE.
+
+        Legacy path: only runs when integration_owner=orchestrator (see
+        receive_e8_package); otherwise raises ERR_INTEGRATION_OWNER_DISABLED.
+        """
+        self._require_legacy_integration_owner("run_qa_final")
         with self._lock:
             session = self._load_session(project_id)
             if session.project_state != ProjectState.RUNNING:
