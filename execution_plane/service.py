@@ -711,6 +711,7 @@ class ExecutionService:
                 reason = str(payload.get("reason") or "编排器要求返工")
                 for g in plan["dispatched"].values():
                     hit = False
+                    reworked = []
                     for item in g["items"].values():
                         if item["task_id"] in target_tasks or item.get("source_task_id") in target_tasks:
                             item["state"] = "REJECTED_BY_GOD"
@@ -719,8 +720,27 @@ class ExecutionService:
                             item["autorun_retry_count"] = 0
                             item.pop("last_ai_error", None)
                             item["state_revision"] += 1
+                            reworked.append(item)
                             hit = True
                     if hit:
+                        # Reworking an item invalidates every downstream intra-group dependent
+                        # so the replacement dispatch only preserves unrelated APPROVED items.
+                        edges = {tid: set(entry.get("downstream_intra") or []) | {
+                            other_tid for other_tid, other in g["items"].items()
+                            if tid in (other.get("depends_on") or [])
+                        } for tid, entry in g["items"].items()}
+                        target_ids = {item["task_id"] for item in reworked}
+                        dependents: set[str] = set()
+                        for item in reworked:
+                            dependents.update(downstream(item["task_id"], edges))
+                        for tid in sorted(dependents - target_ids):
+                            dependent = g["items"].get(tid)
+                            if (not isinstance(dependent, dict)
+                                    or dependent.get("state") in {"QUEUED", "WAITING_DISPOSITION", "ABANDONED"}):
+                                continue
+                            dependent["claim"] = None
+                            dependent["state"] = "QUEUED"
+                            dependent["state_revision"] += 1
                         if g.get("delivery"):
                             g.setdefault("revoked_deliveries", []).append({**g["delivery"], "revoked_at": utc_now_iso(), "reason": reason})
                             g["delivery"] = None
@@ -1896,7 +1916,13 @@ class ExecutionService:
 
     @staticmethod
     def _apply_rework_carryover(new_group, old_group):
-        """Preserve rework guidance/version history while resetting claims and state."""
+        """Preserve rework guidance/version history while reusing unaffected APPROVED work.
+
+        Items that are still APPROVED and were not invalidated by the current rework/E8
+        rejection keep their approved state, artifact versions (including checks), feedback
+        and retry counter. Rework targets, their downstream dependents, and all other
+        non-APPROVED items enter the new authorization as QUEUED.
+        """
         old_manifest = old_group.get("manifest") or {}
         old_auth = old_manifest.get("authorization_id")
         superseded = list(old_group.get("superseded_authorizations") or [])
@@ -1905,18 +1931,69 @@ class ExecutionService:
         new_group["superseded_authorizations"] = superseded
         new_group["authorization_epoch"] = int(old_group.get("authorization_epoch") or 1) + 1
         old_items = old_group.get("items") or {}
+        new_items = new_group.get("items") or {}
+        edges = {
+            tid: set(entry.get("downstream_intra") or [])
+            for tid, entry in old_items.items() if isinstance(entry, dict)
+        }
+        for tid, entry in old_items.items():
+            if not isinstance(entry, dict):
+                continue
+            for dep in entry.get("depends_on") or []:
+                edges.setdefault(dep, set()).add(tid)
         old_delivery = old_group.get("delivery")
         e8_updated: set[str] = set()
+        affected: set[str] = set()
         if (
             isinstance(old_delivery, dict)
             and old_delivery.get("status") == "TECH_REJECTED"
             and isinstance(old_delivery.get("failure"), dict)
         ):
-            e8_updated = _inject_e8_failure_feedback(new_group, old_delivery["failure"])
+            failure = old_delivery["failure"]
+            _, group_level = _extract_e8_failure_feedback(old_group, failure)
+            e8_updated = _inject_e8_failure_feedback(new_group, failure)
+            if group_level or not e8_updated:
+                # Group-level/build failures (or an unmappable failure) conservatively rework all.
+                affected.update(new_items.keys())
+            else:
+                affected.update(e8_updated)
+                for tid in list(e8_updated):
+                    affected.update(downstream(tid, edges))
 
-        for tid, item in (new_group.get("items") or {}).items():
+        for tid, item in new_items.items():
             old_item = old_items.get(tid)
             if not isinstance(old_item, dict):
+                continue
+            versions = old_item.get("versions")
+            old_guidance = _feedback_list(old_item.get("guidance_notes"))
+            if old_guidance:
+                guidance = _feedback_list(item.get("guidance_notes"))
+                for entry in old_guidance:
+                    if entry not in guidance:
+                        guidance.append(entry)
+                item["guidance_notes"] = guidance
+            preserve_approved = (
+                old_item.get("state") == "APPROVED"
+                and tid not in affected
+                and isinstance(versions, list) and bool(versions)
+                and (not old_item.get("input_fingerprint")
+                     or not item.get("input_fingerprint")
+                     or old_item.get("input_fingerprint") == item.get("input_fingerprint"))
+            )
+            if preserve_approved:
+                item["state"] = "APPROVED"
+                item["state_revision"] = int(old_item.get("state_revision") or 0) + 1
+                item["generation"] = int(old_item.get("generation") or 0)
+                item["versions"] = list(versions)
+                item["claim"] = None
+                item["autorun_retry_count"] = int(old_item.get("autorun_retry_count") or 0)
+                old_feedback = _feedback_list(old_item.get("feedback"))
+                if old_feedback:
+                    merged = _feedback_list(item.get("feedback"))
+                    for entry in old_feedback:
+                        if entry not in merged:
+                            merged.append(entry)
+                    item["feedback"] = merged
                 continue
             if tid not in e8_updated and old_item.get("state") != "APPROVED":
                 feedback = _feedback_list(old_item.get("feedback"))
@@ -1926,14 +2003,6 @@ class ExecutionService:
                         if entry not in merged:
                             merged.append(entry)
                     item["feedback"] = merged
-            old_guidance = _feedback_list(old_item.get("guidance_notes"))
-            if old_guidance:
-                guidance = _feedback_list(item.get("guidance_notes"))
-                for entry in old_guidance:
-                    if entry not in guidance:
-                        guidance.append(entry)
-                item["guidance_notes"] = guidance
-            versions = old_item.get("versions")
             if isinstance(versions, list) and versions:
                 item["versions"] = list(versions)
             item["autorun_retry_count"] = 0
