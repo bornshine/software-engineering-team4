@@ -112,7 +112,7 @@ class QaModelRegistry:
         # 真实测评默认：L2 独立 QA 走本机 magpie HTTP 网关便宜档；CLI 仅作为显式可选（mode=cli）。
         default_provider = "magpie"
         default_runtime = "api" if str(qa_cfg.get("mode", "api")).lower() != "cli" else "codex-cli"
-        default_model = "auto/deepseek-v4-pro" if default_provider == "magpie" else "gpt-4o-mini"
+        default_model = "opencode-go/qwen3.8-max" if default_provider == "magpie" else "gpt-4o-mini"
         default_base = (
             DEFAULT_MAGPIE_API_BASE
             if str(qa_cfg.get("provider", default_provider)).lower() == "magpie"
@@ -360,7 +360,7 @@ class QaModelRegistry:
             }
         client = HttpLlmClient(
             provider=str(merged.get("provider") or "magpie"),
-            model=str(merged.get("model") or "auto/deepseek-v4-pro"),
+            model=str(merged.get("model") or "opencode-go/qwen3.8-max"),
             api_base=str(merged.get("api_base") or "") or None,
             api_key_env=str(merged.get("api_key_env") or "MAGPIE_API_KEY"),
             api_key=str(merged.get("api_key") or "") or None,

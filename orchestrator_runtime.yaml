@@ -11,7 +11,7 @@ qa_verifier:
   mode: api
   provider: magpie
   runtime: ""
-  model: "auto/deepseek-v4-pro"
+  model: "opencode-go/qwen3.8-max"
   api_base: "http://127.0.0.1:3425/v1"
   api_key_env: "MAGPIE_API_KEY"
   api_key: ""
