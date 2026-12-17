@@ -1,7 +1,7 @@
 # 编排层 v6 模块化架构调整设计报告
 
-> 版本：2026-12-17（v6 + **v6.1 追补** §14 + **v6.2 可视化二轮重构** §15） · 分支：`new-SE`（未合并 `main` 或其他分支）
-> 范围：`orchestrator/` + `frontend/` + `orchestrator_runtime.yaml` + `tests/`（**未修改** `execution_plane/`、`se_contracts/`）
+> 版本：2026-12-18（v6 + **v6.1 追补** §14 + **v6.2 可视化二轮重构** §15 + **v6.3 五雷点纯编排层追补** §16） · 分支：`new-SE`（未合并 `main` 或其他分支）
+> 范围：v6/v6.1/v6.2 为 `orchestrator/` + `frontend/` + `orchestrator_runtime.yaml` + `tests/`（未修改 `execution_plane/`、`se_contracts/`）；**v6.3 相对合入基线 `b53b9dd` 只叠加 4 个 `orchestrator/*.py`、1 个测试与本文档（详见 §16）**；`b53b9dd` 自带的执行层/契约层改动原样保留
 > 依据：用户需求、《orchestrator_v6_redesign_report.md》原方案、独立评审（失实/冲突/技术缺陷/遗漏）、现有代码与测试
 > 配套阅读：`docs/orchestrator_guide.md`、`docs/execution_remote_pilot.md`、`docs/test_gate.md`
 
@@ -16,7 +16,7 @@
    - **动态减重（分级授权）**：`descoping/v1`；执行层/导演提交时间压力报告 → 只对**未开工**生产任务逐档降质（Q3→Q2→Q1→Q0），迭代重算 CPM、按真实关键路径收益挑选；P2 自动、P1 与任何 Q0 必须人工审批、P0/TECH/INTEG/QA-FINAL/XINTEG 永不减、核心模块保底 Q2；配额与步数上限；不能填平时返回 `awaiting_approval` / `cannot_meet`，不谎报达标。
    - **职责委托契约（为"检验/合流/入库交给执行层"立接口）**：E1 携带 `delivery-directive/v1`（执行层自检、合流到目标分支、提交、回执要求）；L2 能审计 `merge-audit-receipt/v1`（证据摘要 + Git 真值）；合法回执到达时 L2 跳过 E8 重建/合并，只复核 Git；本期 `l2_keeps_e8_gate: true` 保留旧 E8 兜底。
    - **可视化架构视图**：默认"架构视图"，展示模块卡片（模块进度、完成/进行中/待开始、减重徽标）、模块内子任务与微步骤、跨模块契约/仲裁/依赖边（带满足/待满足/阻塞状态）、XINTEG 联调节点、待审批提案；v6.2 起移除旧三层树"模块脉络"，改为"架构视图（带波次带/W-# 顺序/跨模块边）+ 四阶段泳道（模块 × 阶段 × 小任务 + D/A/C 关联矩阵 + 前置/下游 chips）"两种视图，旧后端/关闭规划的数据仍自动回退旧拓扑。
-3. **测试结果（最新 v6.2）**：全量 `python -m unittest discover -s tests -p "test_*.py" -v` 跑 **482 项 → `OK (skipped=6)`**（476 passed / 0 failed；日志 `.team/full_test_v62.log`，831.823s），详见 §15.6。此前 v6.1 全量 471 项 → `OK (skipped=6)`（553.435s）；v6 首轮 427 项仅 `test_l1_robustness` 时序敏感用例因高负载偶发失败（单跑通过，未改该路径）；v6.1 首轮 471 项仅 `test_v6_architecture` 一条旧 legacy 断言（`assertFalse(arch["enabled"])`）与只读回填语义冲突，已改为显式断言"展示回填但执行不变"，复跑全绿。前端 `tests/test_arch_viz_frontend.mjs` **641 checks 通过**（v6.1 为 592）；真实 HTTP + Headless Chrome 现场检查 **25/25 通过**（v6.1 为 21/21）。
+3. **测试结果（v6.2 基线；v6.3 见 §16.4）**：v6.2 全量 `python -m unittest discover -s tests -p "test_*.py" -v` 跑 **482 项 → `OK (skipped=6)`**（476 passed / 0 failed；日志 `.team/full_test_v62.log`，831.823s），详见 §15.6。此前 v6.1 全量 471 项 → `OK (skipped=6)`（553.435s）；v6 首轮 427 项仅 `test_l1_robustness` 时序敏感用例因高负载偶发失败（单跑通过，未改该路径）；v6.1 首轮 471 项仅 `test_v6_architecture` 一条旧 legacy 断言（`assertFalse(arch["enabled"])`）与只读回填语义冲突，已改为显式断言"展示回填但执行不变"，复跑全绿。前端 `tests/test_arch_viz_frontend.mjs` **641 checks 通过**（v6.1 为 592）；真实 HTTP + Headless Chrome 现场检查 **25/25 通过**（v6.1 为 21/21）。**v6.3（纯编排层五雷点追补，合入 `b53b9dd` 后）**：新增 `tests/test_v63_selective_rework.py` 11 项全过、上游委托/E8 契约回归 4+12 项全过；相关子集 118 项中仅 6 个 Windows teardown `WinError 32`、无断言失败；最终合并树全量套件已运行一部分、按用户 2026-12-18 00:57 指示（"测试明天弄、先上传"）提前停止，最终汇总待明日补跑（见 §16.4 的如实记录）。
 4. **真实 LLM 调用结果（如实告知）**：v6 首轮实测时本地 magpie 网关 502/超时，已改"传输类失败立即回退"（§4.7）。v6.1 复测网关已恢复可达：`auto/glm-5.4` 极小请求 5.7s OK、模型中心显示"运行中"，但用真实 handoff（`handoff/proj-546523/v1.0.0`、39 条基线任务）完整建图仍 **180s 超时**（`auto/glm-5.4` 与 `auto/deepseek-v4.1-flash` 均失败，`attempts=1`、`usage.calls=0`），按设计**自动回退确定性基线**（`source=deterministic_fallback`：15 模块 / 31 任务 / 80 条跨模块链接 / 15 条仲裁 / 48 个 XINTEG / 每任务 4 条微步骤）。探针定位：prompt 约 24.4k tokens，输出 ≤1024 tokens 时 6.2s 正常，≥2048 tokens 即 80–180s 超时——完整架构 JSON 远超网关当前可承受输出长度。**结论：真实 LLM 产出 DAG 尚未在本环境端到端成功，当前新项目实际使用确定性回退图、旧项目使用只读回填图；LLM 路径（采纳、修复、软质量拒绝、回退）由注入式 fake client 单测覆盖。** 后续需分阶段生成（骨架→分模块细节→关联）或修复网关；详见 §11.3、§14.6 V4、§14.7。
 5. **必须如实说明的边界**：
    - 本期**没有**修改执行层。把"检验/合流/入库"真正交给 L3，需要 L3 实现新的 E1 顶层字段与 `merge_audit_receipt`；当前已经把"给执行层下什么"定义成可交付契约，并保留了 L2 独立验收兜底。
@@ -745,7 +745,7 @@ E1 顶层新增 `delivery_directive`（`orchestrator/delegation_contract.py`）�
 | R6 | "只验回执"防不了橡皮图章：执行层可伪造自洽证据；签名只是传输 HMAC | 回执多重绑定 + 证据摘要 + 全部 PASS + Git 真值（commit/tree/祖先/可达）；非法直接 `TECH_REJECTED`；**默认 `l2_keeps_e8_gate: true` 保留 L2 E8 独立验收**；本期不声称零信任 | 真回执一旦被接受，L2 不再复跑测试；无独立密钥/外部验证器/抽样复验；执行层自检仍可能漏检；建议在信任建立前保持 E8 兜底 |
 | R7 | 减重依赖静态 CPM 与执行层自报；实际不一定省时；可能降低质量、伤及核心体验 | 按重算后关键路径收益选；只降未开工；P0/TECH/INTEG/QA-FINAL/XINTEG 硬保护；core 保底 Q2；配额 ≤35%/Q0 ≤10%；P1 与 Q0 人工；逐档 + 步数上限；缺口无法填平→`awaiting_approval/cannot_meet` | 估算误差；执行层可能报慢换减重（无独立交叉校验）；旧 L3 不读 `quality_directives` 时质量可能不随档位变化；Q0 是降质占位≠真正延后；Q0 依赖人工审批 |
 | R8 | 不改 L3 时，减重/新指令对旧执行层只是"附加数据"；"检验/合流/入库全交执行层"未真正完成 | 契约 + 回执校验 + 跳过 E8 路径已实现；`delivery_directive` 明确职责；下一阶段清单明确（工作区/Git 模型、回执实现、强制模式）；旧 L3 忽略未知字段仍可跑 | 要真正"全交"必须改 `execution_plane/`（仓库/工作区/锁/提交/回滚/标签/权限）并另立评审与测试；本期未做，不能宣称已完成 |
-| R9 | 旧数据/旧模板/旧测试被破坏；前端旧视图不可用 | 拓扑追加字段不改旧字段；E1 新字段仅架构启用时加；e1_planner 保留旧模板；旧测试全量回归；无 architecture 回退旧视图；未改 `se_contracts`/`execution_plane` | 旧项目看不到新架构视图（预期）；旧 session 无 XINTEG TaskRecord 时显示"未生成" |
+| R9 | 旧数据/旧模板/旧测试被破坏；前端旧视图不可用 | 拓扑追加字段不改旧字段；E1 新字段仅架构启用时加；e1_planner 保留旧模板；旧测试全量回归；无 architecture 回退旧视图；v6.0 未改 `se_contracts`/`execution_plane`；v6.3 对 `execution_plane` 的改动限于返工选择性重置与 AI 退避（见 §16） | 旧项目看不到新架构视图（预期）；旧 session 无 XINTEG TaskRecord 时显示"未生成" |
 | R10 | 回执路径/减重状态文件异常、并发写 | 回执校验失败→`TECH_REJECTED`，缺回执→E8 回退/拒绝；减重状态原子写；纯函数规划 + 审批幂等/复用提案；`invalid_report` 不改状态；测试覆盖 | 多审批人并发无 CAS；状态文件损坏→按空状态处理（`empty_state`），会丢历史档位（已有审计事件但不重建状态） |
 | R11 | 可视化误导（把 XINTEG 绿当"联调通过"、把 MISSING 当失败、口径不一致） | 状态文案用 `status_zh`（如"未生成"）；`MISSING` 单独态；报告明确口径；无数据不虚构；前端零 JS 错误验证 | 用户可能仍把 XINTEG SUCCEEDED 理解为"联调测试通过"；需在 UI 文案/流程中持续说明其为检查点 |
 
@@ -1051,3 +1051,101 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 4. **减重审批按钮与"检查/合流/入库"人工确认 UI 未做**：`AUTO/HUMAN/FORBIDDEN` 规则、`/api/projects/<pid>/descoping/...` 接口、CLI/报告已有，但前端无按钮/弹窗；自动档与不下发 `HUMAN` 的流程是安全的默认行为。
 5. **旧项目 `legacy_backfill` 的 XINTEG 为空**：不伪造联调检查点；页面显示 0/0 并标注未生成。只有真实 `architecture_plan`（新项目或迁移后）才有 XINTEG 与模块级联调记录。
 6. **更完整的设计评审/审计记录**：本轮审计发现的主要缺口已汇入 §14.6 与本节 W5–W7；若需要"逐条需求 → 文件/接口/测试"的验收矩阵，可另出一份独立核对表（当前报告 §5–§9、§15 已覆盖主要契约与验证命令）。
+
+## 16. v6.3 追补（2026-12-18 凌晨）：五雷点复核后的**纯编排层**修复与边界
+
+### 16.0 范围声明（先读这一条）
+
+本轮任务约束是"**只修复编排层问题，不要修改其他层**"。因此在追补开始时，v6.3 早期曾提交/改动的执行层文件（`execution_plane/ai.py`、`execution_plane/service.py`、`execution_plane/total_store.py`、`se_contracts/model_pool.py` 及对应测试适配）**已全部回退到 `new-SE` 的基线**，并在 `d9a2e35` 上形成纯编排层 v6.3 提交（备份 tag `backup/v63-scoped-65baf7a`、`backup/v63-local-0f1d9c7`）。推送前发现远端 `new-SE` 已前进到 **`b53b9dd`**（执行层 E12 与委托/E8 契约改动），因此最终交付不是简单 rebase，而是把 v6.3 的六文件净改动重放到 `b53b9dd`，并对双方都改过的 `orchestrator/engine.py` 做三方合并（上游委托/E8 改动全部保留，见 16.2）。**最终提交相对 `b53b9dd` 只改：**
+
+- `orchestrator/e1_planner.py`、`orchestrator/e8_receiver.py`、`orchestrator/engine.py`（含上游 `b53b9dd` 的全部改动 + v6.3 子集返工合并）、`orchestrator/execution_channel.py`；
+- `tests/test_v63_selective_rework.py`（新增）；
+- 本文档 §16。
+
+**执行层（L3）与契约层（`se_contracts`）、前端、请示层、合流器、模型池一律未改。** 因此下面凡涉及"L3 仍整组重置""L3 模型调用 429 未退避""成本未下降"的结论都是真实残余，不因编排层加了字段而消失。上一版文档的 §16 中关于 `execution_plane/*`、`_apply_rework_carryover`、`Model.max_attempts`、`SE_EXEC_AI_RETRY_*` 的描述已作废，以本节为准。
+
+### 16.1 五雷点复核结论：哪些做了、哪些没做
+
+审计基线是 `32ed06e`；纯编排层 v6.3 初版相对 `d9a2e35`，最终合入的远端基线是 `b53b9dd`（上游自身又改动了执行层与 `orchestrator/engine.py`、`orchestrator/delegation_contract.py`；备份 tag `backup/v63-scoped-65baf7a`、`backup/v63-local-0f1d9c7` 与补丁 `.team/v63_local.patch` 保留）。审计结论（雷点 2 部分成立/其余四条成立）仍然成立；本轮能动的只有编排层，所以**没有任何一条被宣称"彻底解决"**：
+
+| 雷点 | 审计判断 | 本轮编排层实际做了什么 | 仍未闭环 / 残余 |
+|---|---|---|---|
+| 1. 一个任务返工，整组连坐重跑 | **成立，最严重**。旧 `orchestrator/engine.py` 对整组 `task_ids` 都 `attempts_failed += 1` 并置 `FAILED` | E8 回执新增 `l2_feedback`、`failed_task_ids`、`failures`；`engine.receive_e8_package` 只对失败子集计次/置 `FAILED`，其余保持 `WAITING_VERIFY`；`group_is_ready(..., rework_ids=...)` 允许兄弟仍处于 `WAITING_VERIFY`；重派只把失败子集置 `RUNNING` 并携带 `rework_directive`；`TECH_ACCEPTED` 清掉旧返工范围 | **L3 未改**：`execution_plane/service.py::_apply_rework_carryover` 仍读取失败映射后把整组旧 `APPROVED` 项重置为 `QUEUED` 并重新生产（它不读 `rework_directive`，只在收到 `TECH_REJECTED` 时按整组回滚）。所以**编排层账本与指令已按失败子集收敛，但 L3 实际重新生成/返工的范围仍可能是整组**，节省的生产时间与 token 要等 L3 适配 `rework_directive` 或按 `failed_task_ids` 保留已批准项才能兑现。另：无失败任务可定位（构建/冒烟/INTEG/旧回执）时，编排层仍保守退回整组。 |
+| 2. 组串行、没有自动推进 | **部分成立**。L2 一次可派多组，但一个 `autorun` 只拉一组，下一组需再次派发，且 L2 milestone 是人工门 | **未改调度模型**；人工 L2 门保留（质量门，不应靠删门换自动） | 仍不是无人值守流水线；`autorun` 链式循环 + 可配置的自动批准/失败熔断 + 幂等测试属于下一阶段控制面工作。HTTP 通道的 429 重试不改变串行性。 |
+| 3. 固定费用高、返工成本高 | **成立**。每轮失败仍会对整组做 L1/L2，以及构建/冒烟 | 没有改 L1/L2 记账或抽样；本轮只让"编排层认为需要再生成的任务集合"变小，并给编排层控制面 HTTP 调用加了 429 退避 | **成本没有下降**：L3 仍可能重生产整组（见雷点 1）；即便 L3 未来只生产失败子集，E8 仍会对整组做 L1/L2 复验。节省重新生产不等于省复验，更不等于省总费用。需要按产物内容哈希复用已通过的 L2 结论、变更感知复验或垂直切片；且 HTTP 退避在持续限流时会**增加 wall time**。 |
+| 4. 没有垂直切片，先铺全项目再集成 | **成立**。任务/INTEG/XINTEG/QA-FINAL 的生成规则决定集成在后 | **未改生成策略** | 只改编排层无法让"先做小切片"落地：需要执行层交付最小可运行产物并定义切片验收契约，否则会变成跳过验收。建议下一阶段单独立项 `pilot_profile`（范围、退出标准、与全量重规划的切点），不在本轮硬塞。 |
+| 5. 失败反馈质量差；429 不重试/无退避 | **成立**（但 429 要分两层看） | ① 反馈：`run_l2_group_reviews` 输出逐任务 `feedback`（`ac_id`/缺陷类型/`evidence`/`fix_hint`）；QA 模型失败也给逐任务反馈；老字段 `failures` 的 `[TID] ...` 文案追加"修复建议：..."，**并新增 `evidence["failures"]` 让未改动的 L3 也能按既有解析器把建议送到对应 item**。② 编排层控制面：`HttpExecutionChannel` 对 429/5xx/连接错误按指数退避 + `Retry-After` 重试（默认 3 次尝试、0.2s 基、5s 封顶，可配）。 | **L3 模型调用 429/超时仍无退避**（`execution_plane/ai.py` 未改）；L2 QA 模型自身 429 未加退避；反馈质量仍取决于 QA findings 是否准确（L2 QA 输出 schema/提示词未改，模型失败时只能给通用"重新验证"提示）；构建/冒烟/INTEG 级失败仍是组级粗粒度反馈。因此本条是"编排层反馈链路 + 编排层 HTTP 控制面"已改善，不是全链路闭环。 |
+
+### 16.2 实际改了什么（代码级，全部在编排层）
+
+**1) `orchestrator/e8_receiver.py`：逐任务反馈与旧 L3 兼容**
+
+- `run_l2_group_reviews` 新增局部 `l2_feedback: Dict[tid, List[str]]`，返回 `feedback`（仅保留非空）；每个非 `REQUIREMENT_DEFECT` 的失败 finding 组装 `验收项 <ac_id>；修复建议：<fix_hint>；证据：<evidence>`（按存在字段拼接）；FAIL 无 findings 时用 `notes` 兜底；QA 模型异常时写入"L2 QA 模型调用失败：…；请重新验证本任务产物。"。
+- 既有 `failures` 仍是 `[TID] ...` 行，但正文改为 `evidence or fix_hint or ac_id`，并在 `fix_hint` 存在且不同时追加 `；修复建议：<fix_hint>`。这样无需改 L3，旧 `_extract_e8_failure_feedback` 按 `[TID]` 解析也能拿到 hint。
+- `receive_e8_package`：`E8_L2_QA_MODEL_FAILED`（retryable）的 evidence 加 `l2_feedback`、`failed_task_ids`、`failures: list(l2_failures)`；`E8_L2_QA_FAILED` 的 evidence 加 `l2_feedback`、`failed_task_ids`、`failures: list(failures)`。`l2_feedback` 是事实真源；`failed_task_ids = sorted(l2_feedback)`。
+
+**2) `orchestrator/engine.py`：失败子集记账/重派/返工指令**
+
+- 新增纯函数 `_failure_rework_task_ids(evidence, task_ids)`：优先 `failed_task_ids`/`rework_task_ids`；再按 `l2_feedback`/`l2_failures`/`failures` 的字典键或 `[TID]` 前缀推断；再按 `l1[tid].passed is not True` 推断；**推断不出就返回整组**（不猜、不误放行）。只返回仍属于当前组 `task_ids` 的 ID，并保持原组任务顺序。
+- `TECH_REJECTED`：只对 `failed_ids` 累加 `attempts_failed` 并置 `FAILED`（达到 `policy.max_attempts` 时 `WAITING_DECISION/RETRY_EXHAUSTED`）；同组其余任务置 `WAITING_VERIFY`、不计次；派发记录写 `rework_task_ids` 与 `rework_feedback`。
+- `TECH_ACCEPTED`（及非拒绝分支）：清掉 `rework_task_ids`/`rework_feedback`，避免旧范围污染下一次新授权。
+- `dispatch_ready_groups`：候选组用 `rework_ids` 做 `group_is_ready` 与尝试上限检查（只看返工子集）；重派只把返工子集置 `RUNNING`；E1 payload 仅在返工时加顶层 `rework_directive = {task_ids, failed_task_ids, l2_feedback}`；派发记录含 `rework_task_ids`。
+
+**3) `orchestrator/e1_planner.py`：`group_is_ready` 支持返工范围**
+
+- 签名新增关键字参数 `rework_ids: Optional[Iterable[str]] = None`（向后兼容）。有 `rework_ids` 时，非返工成员额外允许 `WAITING_VERIFY`（其余仍须 `PENDING/READY/FAILED`）；无 `rework_ids` 时与旧行为一致。
+
+**4) `orchestrator/execution_channel.py`：编排层 HTTP 控制面 429/5xx 退避**
+
+- 新增 `_parse_retry_after(value, *, now=None)`（delta-seconds 或 HTTP-date；负数/NaN/inf/非法回退 None）、`_http_retry_delay(attempt, retry_after=None, *, base_sec=0.2, max_sec=5.0, now=None)`（指数 `base*2**attempt`、尊重 `Retry-After`、封顶、`base=0` 不等待）、`_env_float`。
+- `HttpExecutionChannel.__init__` 新增 `request_attempts=3`、`retry_base_sec=None`、`retry_max_sec=None`；env `SE_ORCH_HTTP_MAX_ATTEMPTS`（1–6，默认 3）、`SE_ORCH_HTTP_RETRY_BASE_SEC`（0–60，默认 0.2）、`SE_ORCH_HTTP_RETRY_MAX_SEC`（0–300，默认 5.0）。`_request` 对 429/500/502/503 与 `URLError`/超时/连接错误重试；读 `Retry-After`；`delay>0` 才 sleep；HTTPError 读后 `close()`，消除 ResourceWarning。仅编排层发往执行层的控制面 HTTP，不是 L3 的模型请求。
+
+**与上游 `b53b9dd` 的合并说明**：`b53b9dd` 已给 `orchestrator/engine.py` 带来委托回执 Git 真值、`grouping_projection`、E8 `delivery_index_matches` 校验、owner 守卫重构等改动，并改动了 `orchestrator/delegation_contract.py`、`execution_plane/*`、`orchestrator_runtime.yaml`、`run_all.py`、`se_contracts/hashing.py`。合并方式：以 `b53b9dd` 为基线，5 个上游未改文件直接取 v6.3 版本；`engine.py` 用 `git merge-file`（base=`d9a2e35`，ours=`65baf7a`，theirs=`b53b9dd`）三方合并，**唯一冲突**在 `dispatch_ready_groups` 的 `e1_payload["capabilities"]` 赋值：保留上游动态逻辑（默认仅 `delivery-directive/v1`，有 architecture 时前置 `arch-directive/v1`、`quality-directives/v1`），随后保留 v6.3 的 `if rework_ids: e1_payload["rework_directive"] = ...`。合并后 `engine.py` 相对上游净增 84 行/改 9 行，均为 v6.3 的 `_failure_rework_task_ids`、返工子集派发/记账、`rework_directive`、`rework_task_ids` 透传；上游 159 行改动全部保留。
+
+**范围核对**：最终树 `git diff --stat b53b9dd` 应为 6 个文件（4 个 `orchestrator/*.py` + 本测试 + 本文档）；无 `execution_plane/`、`se_contracts/`、`frontend/`、`deliberation/`、`orchestrator_runtime.yaml`、`run_all.py`、`orchestrator/delegation_contract.py` 的相对基线变更（这些文件里的上游改动属于 `b53b9dd` 本身）。
+
+### 16.3 后果、反例与不会宣称的事
+
+1. **"记账收敛"≠"生产收敛"**：E2 只重派失败子集，但旧 L3 的 `_apply_rework_carryover` 仍会把整组 `APPROVED` 重置。可能出现"编排层只把 `SYS-001` 当失败（`attempts_failed=1`，兄弟 `WAITING_VERIFY`），L3 实际把兄弟也重新生成"的情况。这是范围约束下的已知不一致，必须在 L3 适配后才会消除；本轮不宣称省时/省钱。
+2. **旧 L3 收到 `rework_directive` 会忽略未知字段**：E1 顶层新增键对旧解析器是增量的；真正让旧 L3 反馈改善的是 `evidence["failures"]`（旧格式 `[TID]` 行，现带 fix_hint），不是 `l2_feedback`。
+3. **失败子集推断的边界**：如果 L2 QA 只给 group 级 `detail` 或 `l1` 全过但构建/冒烟失败，`_failure_rework_task_ids` 返回整组；这是安全优先。若 QA 漏报某受影响兄弟，它会被当作"保留"（`WAITING_VERIFY`）——上游变更使旧批准失效时仍须通过需求变更流程重开，不能依赖保留逻辑。
+4. **E8 仍复验整组**：即使 L3 未来只重生产失败项，`receive_e8_package` 仍会对组内全部任务做 L1/L2（没有做变更感知复验或哈希缓存），所以雷点 3 的"固定复验成本"仍在。
+5. **HTTP 退避的代价**：持续 429/5xx 时默认最多 3 次尝试、2 次等待（0.2+0.4 秒，遇 `Retry-After` 可能到 5 秒封顶），会拉长单次控制面调用；重试仍受原 `max_attempts`/错误映射约束；`SE_ORCH_HTTP_*` 只影响本通道。它不能防止 L3 模型侧限流。
+6. **尚未做**：L2 milestone 自动批准/多组链式 autorun、垂直切片、L2 QA 提示词/schema 增强、成本账本/风险分级抽样、前端审批按钮。这些要么在别的层，要么需要独立设计与授权。
+7. **兼容性**：新增字段全为可选；`group_is_ready` 新参数默认 None 保持旧行为；旧 E8 回执无 `failed_task_ids` 时退回整组；`rework_directive` 只在返工时出现，正常 E1 字段不变。
+
+### 16.4 验证记录（全部为本地虚拟测试；不调用真实外部服务）
+
+- **最终合并树（`b53b9dd` + v6.3 净改动）编译**：`python -m py_compile orchestrator/engine.py orchestrator/e1_planner.py orchestrator/e8_receiver.py orchestrator/execution_channel.py orchestrator/delegation_contract.py` → 通过（`COMPILE=0`）。
+- **最终合并树新增测试** `tests/test_v63_selective_rework.py`：**11 项，全部通过**（`.team/merged_v63.log`：`Ran 11 tests in 10.489s` → `OK`，`EXIT=0`；`d9a2e35` 上初版为 10.448s 同样通过）：
+  - `TestFailureReworkScope`（3）：显式子集、从 `l1`/`[TID]` 派生、组级失败回退整组；
+  - `TestGroupReadyWithReworkScope`（3）：返工子集可含失败任务且允许兄弟 `WAITING_VERIFY`、返工任务自身不可重试、上游依赖未满足仍阻塞；
+  - `TestL2GroupFeedback`（1）：fake QA 返回 FAIL+fix_hint，断言 `review["feedback"]["SYS-001"]` 与 legacy `review["failures"][0]` 都含 "save slot"（逐任务反馈 + 旧 L3 兼容）；
+  - `TestOrchestratorHttpRetry`（3）：退避封顶与 `Retry-After` 数值/HTTP-date/非法值、本地 `ThreadingHTTPServer` 两次 429 后 200（patch `time.sleep` 断言 `[0.25, 0.25]`、共 3 次调用）、持续 429 在 `request_attempts=2` 时 2 次调用无 sleep 并抛 `OrchestratorError(ERR_EXEC_CONFLICT)`；
+  - `TestSelectiveReworkEndToEnd`（1）：真实编排层状态机 `load_project → G1 → dispatch → L3 mock 产物 → E8 部分任务 FAIL → receive_e8_package → 再次 dispatch`；断言失败任务 `attempts_failed=1/FAILED`、兄弟 `WAITING_VERIFY`/不计次、重派 E1 payload `rework_directive.task_ids=[failed_tid]` 且 `l2_feedback` 带 "补齐 update/render 循环"、`evidence["failures"]` 带 `[failed_tid]` 与 fix_hint、重派后兄弟仍 `WAITING_VERIFY`。**范围说明**：该 E2E 使用 `integration_owner="orchestrator"` + mock 验证开关，走旧 E8 语义；它不验证 `execution_plane` 的 `_apply_rework_carryover`（该代码未改，仍整组重置），也不调用真实 L3/网络。
+- **最终合并树上游/委托回归**：`tests/test_new_se_execution_contract.py` → `.team/merged_newse.log`：`Ran 4 tests in 25.909s OK`；`tests/test_delegation_contract.py` → `.team/merged_deleg.log`：`Ran 12 tests in 8.084s OK`。说明合并后的 `engine.py` 仍满足上游新契约。
+- **最终合并树相关子集**（`.team/merged_subset.log`，含 `test_decoupled_architecture`、`test_delegation_contract`、`test_descoping`、`test_e8_harness_refresh`、`test_e8_smoke_scope`、`test_engine_descoping_flow`、`test_orchestrator_execution_bridge`、`test_v6_architecture`、`test_v6_delegation_adapter`，共 **118 项**）→ `Ran 118 tests in 133.740s`，`FAILED (errors=6, skipped=1)`。**6 个 ERROR 全部是测试 teardown 的 `PermissionError: [WinError 32] ... execution.sqlite3`**（`test_decoupled_architecture.test_07_independent_l3_server_and_studio_reverse_proxy` 1 个 + `test_v6_delegation_adapter` 5 个），无 FAIL、测试体断言均通过；来自上游 `execution_plane/total_store.py` 在 Windows 未关闭 SQLite 连接，该文件不在本轮范围，未改。
+- **最终合并树返工/恢复补充回归**（`.team/merged_rework_extra.log`，含 `test_l3_review_rework`、`test_contract_parity_and_rework`、`test_review_excerpt_feedback`、`test_restore_version`，共 34 项）→ `Ran 34 tests in 14.075s`，`FAILED (errors=23)`；**23 个 ERROR 全部是 teardown 的 `WinError 32`**（L3 与 restore 临时 SQLite 文件未关闭），无 FAIL、断言全过。
+- **全量回归（最终合并树）**：`.team/full_test_v63_b53b9dd.log` 已运行到 `test_restore_version` 附近（中途已看到 `test_integ_runtime` 3 个 ERROR、`test_model_pool` 2 个 FAIL、`test_restore_version` ERROR 等）；尚未跑完，用户于 2026-12-18 00:57 明确要求"测试明天弄、先上传"，故本轮按指示先提交推送，**全量最终汇总与失败归类留待明日补跑**，不宣称最终全绿。**此前在 `d9a2e35` 上的纯编排层树全量结果（供对照，不代表最终合并树）**：`.team/full_test_v63_scoped_final.log` → `Ran 592 tests in 1010.297s`，`FAILED (failures=7, errors=90, skipped=7)`，`EXIT=1`。**不是全绿，也不把责任推给"环境"了事**；逐条归类如下：
+  - **90 个 ERROR：全部是测试 teardown 的 `PermissionError: [WinError 32]`**（未关闭的 SQLite 句柄，临时目录清理失败），集中在 `execution_plane/total_store.py` 的基线实现与旧测试的 `sqlite3.connect` 用法；`AssertionError` 计数为 0。这些文件不在本轮范围，未改。在 Linux/CI 或关闭连接后这些清理错误不应出现。
+  - **7 个 FAIL：均不是本 diff 的 4 个 `orchestrator/*.py` 引入**。① `test_autorun_parallel` 的 `test_real_service_parallel_dependency_and_discipline_gating`、`test_real_service_workers_one_is_serial`，以及 `test_l2_l3_model_resilience` 的 `test_l3_autorun_isolates_item_failure_and_retries_recoverably`：断言收到 `TOTAL_QA_CONFIG_UNAVAILABLE`（"live 模式下 total_qa 仍为 mock"）——来自 `d9a2e35` 默认 `integration_owner="execution"` + 合流器要求真实 total_qa，而这 3 个旧用例沿用 mock；② `test_model_pool` 的 3 个 roundtrip 用例：基线 `se_contracts/model_pool.py` 与 L3 roster 字段不一致；③ `test_write_scope_guard` 的 `test_all_in_scope_batch_still_materializes`：Windows 下 `landed_files()` 返回反斜杠路径而断言写的是正斜杠。
+  - **基线对照**：① 在干净 `d9a2e35` 归档（`.team/baseline_d9a2e35/`，未入库）上单跑这 7 个失败用例所在类（9 项，`.team/baseline_fail_check.log`）→ `FAILED (failures=5, errors=7)`：上述 3 个 total_qa 相关用例、`test_real_l3_roster_roundtrip`、`test_all_in_scope_batch_still_materializes` 以同样的断言失败；其余 error 是归档缺少未入库的运行期配置（`.execution_plane/_default`）与同样的 WinError 32。② 上一轮 rebase 后（`a1d5f49`，当时还保留着对执行层的兼容补丁与测试适配）的全量 `.team/full_test_rebased.log` 为 `Ran 597 tests`、`FAILED (failures=6, errors=2, skipped=7)`，其中 6 个失败名与当前一致（少掉的那 1 个正是被我们回退了测试适配的 `test_l3_autorun_isolates...`）；本轮回退执行层修复后，WinError 32 的 90 个清理错误随之回来。**结论：编排层改动没有新增失败；但最终树的全量套件仍非绿色，7 failed / 90 errors 的真实状态必须如实报告，不能宣称"全量通过"。** 若要全量变绿，需要执行层/契约层 Owner 处理其 429/退避、total_qa 及 SQLite 句柄问题（不在本轮授权内）或同步测试适配。
+- **未跑/不可在本轮验证**：真实模型 QA、真实 L3 重派、真实 429 限流端到端。E2E 用 fake QA 与 mock L3 产物；HTTP 重试用本地 `127.0.0.1` 测试服务器。真实 `execution_plane` 收到 `TECH_REJECTED` 后仍会整组重置（见 16.1/16.3）。
+
+### 16.5 仍未闭环 / 下一步（按优先级）
+
+1. **（最高）L3 消费 `rework_task_ids`/`rework_directive` 并保留已批准兄弟**：修改 `execution_plane/service.py::_apply_rework_carryover`（或等价层），在 `e8_failed` 非空时只重置失败项、保留其余 `APPROVED` 与版本/审批时间；并消费 E1 `rework_directive`（或至少 `rework_task_ids`）。需要执行层 Owner 评审；本轮按范围约束未动。
+2. **L3 模型调用 429/超时退避**：`execution_plane/ai.py` 目前无退避；属于执行层范围，需单独 PR/评审（并注意默认 `max_attempts` 与预算账本）。
+3. **成本与复验（雷点 3）**：按产物内容哈希缓存已通过 L2 结论、仅复验变更项/受影响依赖；L2 QA findings 要求覆盖跨任务影响面；需要 `se_contracts`/执行层配合，不能只改编排层。
+4. **串行/自动推进（雷点 2）**：`autorun_group` 外层链式循环 + 可配置的 L2 milestone 自动批准策略（默认关闭）+ 失败熔断 + 并发/幂等测试。
+5. **垂直切片（雷点 4）**：以 `pilot_profile` 立项，与执行层共同定义最小可运行产物及退出标准。
+6. **编排层可继续做的小项**：L2 QA 输出 schema/提示词增强、成本账本/风险分级抽样、减重审批 UI（前端）、pilot 切片编排开关——待授权，不在本轮。
+
+### 16.6 本轮交付物与分支（提交前核对）
+
+- 代码（仅编排层）：`orchestrator/e8_receiver.py`、`orchestrator/engine.py`、`orchestrator/e1_planner.py`、`orchestrator/execution_channel.py`。
+- 测试：`tests/test_v63_selective_rework.py`（11 项）。
+- 文档：本节。
+- 合入基线：`b53b9dd`（`origin/new-SE` 推送前最新）；v6.3 初版备份：`backup/v63-scoped-65baf7a`、`backup/v63-local-0f1d9c7`。
+- 明确**不在**本轮净 diff（相对 `b53b9dd` 无变更）：`execution_plane/*`、`se_contracts/*`、`frontend/*`、`deliberation/*`、`orchestrator_runtime.yaml`、`run_all.py`、`orchestrator/delegation_contract.py`、`tests/test_execution_ai.py`、`tests/test_restore_version.py`、`tests/test_l2_l3_model_resilience.py` 等；上游对这些文件的改动属于 `b53b9dd`，原样保留。
+- 只推送 `origin new-SE`；不合并 `main` 或其他分支；不 force push；`.team/` 与 `汇报材料/` 不入库。

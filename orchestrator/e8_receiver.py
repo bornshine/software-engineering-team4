@@ -192,6 +192,13 @@ def run_l2_group_reviews(
     l2_errors: Dict[str, Any] = {}
     req_defect_findings: List[Dict[str, Any]] = []
     l2_failures: List[str] = []
+    # v6.3: structured per-task rework feedback so L3 only re-produces the failed
+    # subset instead of discarding already-approved items in the same authorization.
+    l2_feedback: Dict[str, List[str]] = {}
+
+    def _feedback_bucket(tid: str) -> List[str]:
+        return l2_feedback.setdefault(tid, [])
+
     for tid in sorted(group_entry.get("task_ids") or []):
         task = session.tasks.get(tid)
         if task is None or tid not in artifacts:
@@ -234,6 +241,7 @@ def run_l2_group_reviews(
                 "model": (qa_config or {}).get("model"),
             }
             l2_errors[tid] = error_entry
+            _feedback_bucket(tid).append(f"L2 QA 模型调用失败：{message[:300]}；请重新验证本任务产物。")
             l2_reports[tid] = {
                 "decision": "ERROR",
                 "reviewer_model": str((qa_config or {}).get("model") or "l2-qa"),
@@ -247,18 +255,38 @@ def run_l2_group_reviews(
         if l2_rep.decision != "PASS":
             if not l2_rep.findings:
                 l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
+                _feedback_bucket(tid).append(f"L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
             for finding in l2_rep.findings:
                 if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
                     )
                 else:
-                    l2_failures.append(f"[{tid}] {finding.evidence or finding.fix_hint or finding.ac_id}")
+                    # v6.3: keep the legacy "[TID] ..." wire form (L3's existing
+                    # parser routes it to the right item) but append fix_hint so
+                    # the producer actually receives the actionable advice, not
+                    # just the symptom evidence.
+                    legacy_text = finding.evidence or finding.fix_hint or finding.ac_id
+                    if finding.fix_hint and finding.fix_hint != legacy_text:
+                        legacy_text = f"{legacy_text}；修复建议：{finding.fix_hint}"
+                    l2_failures.append(f"[{tid}] {legacy_text}")
+                    parts: List[str] = []
+                    if getattr(finding, "ac_id", None):
+                        parts.append(f"验收项 {finding.ac_id}")
+                    if getattr(finding, "fix_hint", None):
+                        parts.append(f"修复建议：{finding.fix_hint}")
+                    if getattr(finding, "evidence", None):
+                        parts.append(f"证据：{finding.evidence}")
+                    message = "；".join(parts) or "L2 QA 未通过，请按验收标准修复。"
+                    bucket = _feedback_bucket(tid)
+                    if message not in bucket:
+                        bucket.append(message)
     return {
         "reports": l2_reports,
         "errors": l2_errors,
         "requirement_defects": req_defect_findings,
         "failures": l2_failures,
+        "feedback": {tid: msgs for tid, msgs in sorted(l2_feedback.items()) if msgs},
     }
 
 
@@ -580,6 +608,8 @@ def receive_e8_package(
             l2_errors = l2_review["errors"]
             req_defect_findings = l2_review["requirement_defects"]
             l2_failures = l2_review["failures"]
+            l2_feedback = l2_review.get("feedback") or {}
+            failed_task_ids = sorted(l2_feedback)
 
             if req_defect_findings:
                 # O-6 Iron Rule: do NOT reject back to L3 rework loop; suspend and escalate to G3!
@@ -611,6 +641,9 @@ def receive_e8_package(
                         "l2_errors": l2_errors,
                         "l2_reports": l2_reports,
                         "l2_failures": l2_failures,
+                        "l2_feedback": l2_feedback,
+                        "failed_task_ids": failed_task_ids,
+                        "failures": list(l2_failures),
                         "retryable": True,
                     },
                 )
@@ -629,6 +662,12 @@ def receive_e8_package(
                         "l2_failures": failures,
                         "l2_reports": l2_reports,
                         "l2_errors": l2_errors,
+                        "l2_feedback": l2_feedback,
+                        "failed_task_ids": failed_task_ids,
+                        # v6.3: base L3's _extract_e8_failure_feedback reads
+                        # evidence["failures"]; emitting the legacy-compatible key
+                        # lets per-task feedback flow without touching L3.
+                        "failures": failures,
                     },
                 )
 

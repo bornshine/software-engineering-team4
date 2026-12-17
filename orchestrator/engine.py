@@ -182,6 +182,45 @@ def _delivery_verification_mode(artifacts: Optional[Dict[str, Any]]) -> str:
     return ""
 
 
+def _failure_rework_task_ids(evidence: Any, task_ids: Iterable[str]) -> List[str]:
+    """Return the subset of *task_ids* that a TECH_REJECTED receipt asks to rework.
+
+    v6.3: L2 E8 receipts carry ``failed_task_ids`` / ``l2_feedback`` so an
+    authorization retry only resets the failed subset; already-approved items in
+    the same group keep their state in L3 and are not re-produced.  Legacy or
+    group-level failures (build/smoke/INTEG/contract) fall back to the whole group.
+    """
+    valid = [str(tid) for tid in task_ids]
+    valid_set = set(valid)
+    ids: Set[str] = set()
+    if not isinstance(evidence, dict):
+        return valid
+    for key in ("failed_task_ids", "rework_task_ids"):
+        raw = evidence.get(key)
+        if isinstance(raw, (list, tuple, set)):
+            for tid in raw:
+                if str(tid) in valid_set:
+                    ids.add(str(tid))
+    for key in ("l2_feedback", "l2_failures", "failures", "l1"):
+        raw = evidence.get(key)
+        if isinstance(raw, dict):
+            for tid, value in raw.items():
+                if str(tid) not in valid_set:
+                    continue
+                if key == "l1" and isinstance(value, dict) and value.get("passed") is True:
+                    continue
+                if value:
+                    ids.add(str(tid))
+        elif isinstance(raw, (list, tuple)):
+            for item in raw:
+                text = str(item or "").strip()
+                if text.startswith("[") and "]" in text:
+                    tid = text[1:text.index("]")]
+                    if tid in valid_set:
+                        ids.add(tid)
+    return [tid for tid in valid if tid in ids] or valid
+
+
 def _mock_verified_groups(state: Dict[str, Any]) -> List[str]:
     """列出以 mock 回执被接收/生效的执行组。
 
@@ -2073,12 +2112,13 @@ class OrchestratorEngine:
                 cur = state["dispatched"].get(gid)
                 if cur and cur.get("status") not in ("TECH_REJECTED", "REWORK_REQUESTED"):
                     continue
-                if group_is_ready(session, entry, active_groups):
+                rework_ids = set(cur.get("rework_task_ids") or []) if cur else set()
+                if group_is_ready(session, entry, active_groups, rework_ids=rework_ids or None):
                     max_attempts = self._max_attempts()
                     if any(
                         (session.tasks.get(tid) is not None)
                         and session.tasks[tid].attempts_failed >= max_attempts
-                        for tid in entry["task_ids"]
+                        for tid in (rework_ids or entry["task_ids"])
                     ):
                         continue
                     candidates.append(entry)
@@ -2180,6 +2220,8 @@ class OrchestratorEngine:
                 auth_id = str(uuid4())
                 task_contexts: Dict[str, Any] = {}
                 write_scopes: Dict[str, List[str]] = {}
+                prev_rec = state["dispatched"].get(entry["group_id"]) or {}
+                rework_ids = set(prev_rec.get("rework_task_ids") or [])
                 for tid in entry["task_ids"]:
                     task = session.tasks[tid]
                     policy = (entry.get("item_policies") or {}).get(tid) or {}
@@ -2188,7 +2230,10 @@ class OrchestratorEngine:
                     ctx = pack_task_context(session, bundle, task, scenario_payloads=scenario_map.get(tid, []))
                     ctx["writable_paths"] = scope
                     task_contexts[tid] = ctx
-                    task.state = TaskStatus.RUNNING
+                    # v6.3: only the failed subset is re-produced; already-approved
+                    # items remain WAITING_VERIFY and keep their artifacts in L3.
+                    if not rework_ids or tid in rework_ids:
+                        task.state = TaskStatus.RUNNING
 
                 budget_slice = {
                     "calls_cap": slice_calls,
@@ -2231,6 +2276,21 @@ class OrchestratorEngine:
                     e1_payload["capabilities"] = ["delivery-directive/v1"]
                     if arch_directive is not None:
                         e1_payload["capabilities"][:0] = ["arch-directive/v1", "quality-directives/v1"]
+                if rework_ids:
+                    prev_evidence = (
+                        ((prev_rec.get("receipt") or {}).get("failure") or {}).get("evidence") or {}
+                        if isinstance(prev_rec.get("receipt"), dict)
+                        else {}
+                    )
+                    e1_payload["rework_directive"] = {
+                        "task_ids": sorted(rework_ids),
+                        "failed_task_ids": sorted(rework_ids),
+                        "l2_feedback": (
+                            prev_rec.get("rework_feedback")
+                            or prev_evidence.get("l2_feedback")
+                            or {}
+                        ),
+                    }
                 tech_commit = None if entry.get("group_kind") == "bootstrap" else (
                     session.tasks["TECH-001"].last_commit if "TECH-001" in session.tasks and session.tasks["TECH-001"].last_commit else head_commit
                 )
@@ -2302,6 +2362,7 @@ class OrchestratorEngine:
                     },
                     "baseline": attachment["baseline"],
                     "task_ids": list(entry["task_ids"]),
+                    **({"rework_task_ids": sorted(rework_ids)} if rework_ids else {}),
                 }
                 dispatched_ids.append(gid)
                 self._emit(
@@ -2758,16 +2819,27 @@ class OrchestratorEngine:
                     )
                 else:
                     max_attempts = self._max_attempts()
+                    evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+                    failed_ids = set(_failure_rework_task_ids(evidence, group_entry["task_ids"]))
+                    rec_entry["rework_task_ids"] = [tid for tid in group_entry["task_ids"] if tid in failed_ids]
+                    rec_entry["rework_feedback"] = (
+                        evidence.get("l2_feedback") if isinstance(evidence.get("l2_feedback"), dict) else {}
+                    )
                     for tid in group_entry["task_ids"]:
                         if tid in session.tasks:
                             task = session.tasks[tid]
-                            task.attempts_failed += 1
-                            if task.attempts_failed >= max_attempts:
-                                task.state = TaskStatus.WAITING_DECISION
-                                task.decision_kind = DecisionKind.RETRY_EXHAUSTED
+                            if tid in failed_ids:
+                                task.attempts_failed += 1
+                                if task.attempts_failed >= max_attempts:
+                                    task.state = TaskStatus.WAITING_DECISION
+                                    task.decision_kind = DecisionKind.RETRY_EXHAUSTED
+                                else:
+                                    task.state = TaskStatus.FAILED
+                                    add_rework_delay(task, self.config)
                             else:
-                                task.state = TaskStatus.FAILED
-                                add_rework_delay(task, self.config)
+                                # v6.3: preserve approved siblings inside this authorization;
+                                # L3 keeps their artifacts and only re-produces failed_ids.
+                                task.state = TaskStatus.WAITING_VERIFY
             elif verdict == "SUSPENDED_REQ_DEFECT":
                 for item in receipt.get("requirement_defects") or []:
                     tid = item["task_id"]
@@ -2775,6 +2847,9 @@ class OrchestratorEngine:
                         session.tasks[tid].state = TaskStatus.WAITING_DECISION
                         session.tasks[tid].decision_kind = DecisionKind.REQUIREMENT_DEFECT
             else:
+                # A new accepted receipt supersedes any previous partial-rework scope.
+                rec_entry.pop("rework_task_ids", None)
+                rec_entry.pop("rework_feedback", None)
                 # Check if any task in this group requires human SPOT_CHECK
                 for tid in group_entry["task_ids"]:
                     t = session.tasks.get(tid)

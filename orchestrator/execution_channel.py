@@ -13,6 +13,8 @@ import hmac
 import json
 import os
 import base64
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 import re
 import time
@@ -43,6 +45,67 @@ from se_contracts.protocol import (
 )
 from se_contracts.schemas import OrchestratorError
 from se_contracts.state_owner import utc_now_iso
+
+
+def _parse_retry_after(value: Any, *, now: Optional[datetime] = None) -> Optional[float]:
+    """Parse an HTTP ``Retry-After`` value (delta-seconds or HTTP-date)."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(text)
+            if when is None:
+                return None
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            base = now or datetime.now(timezone.utc)
+            seconds = (when - base).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    if seconds != seconds or seconds in (float("inf"), float("-inf")):
+        return None
+    return max(0.0, float(seconds))
+
+
+def _http_retry_delay(
+    attempt: int,
+    retry_after: Any = None,
+    *,
+    base_sec: float = 0.2,
+    max_sec: float = 5.0,
+    now: Optional[datetime] = None,
+) -> float:
+    """Bounded exponential backoff for orchestrator->execution HTTP calls.
+
+    v6.3: ``Retry-After`` is honoured when it asks for a longer wait, and both
+    the hint and the exponential step are capped by ``max_sec`` so a hostile or
+    misconfigured header cannot stall the orchestrator loop indefinitely.
+    """
+    cap = max(0.0, float(max_sec))
+    base = max(0.0, float(base_sec))
+    exp = base * (2 ** max(0, int(attempt))) if base > 0 else 0.0
+    hinted = _parse_retry_after(retry_after, now=now)
+    if hinted is not None:
+        exp = max(exp, hinted)
+    return min(exp, cap) if cap > 0 else 0.0
+
+
+def _env_float(name: str, default: float, lo: float, hi: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if value != value:
+        return default
+    return max(lo, min(hi, value))
 
 
 def _resolve_event_identity(
@@ -366,6 +429,9 @@ class HttpExecutionChannel(ExecutionChannel):
         require_incoming_signature: Optional[bool] = None,
         page_limit: int = DEFAULT_POLL_LIMIT,
         max_pages: int = DEFAULT_MAX_POLL_PAGES,
+        request_attempts: int = 3,
+        retry_base_sec: Optional[float] = None,
+        retry_max_sec: Optional[float] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.blob_store = ArtifactBlobStore(blob_root) if blob_root else None
@@ -378,6 +444,23 @@ class HttpExecutionChannel(ExecutionChannel):
         self.require_incoming_signature = protocol_signature_required(explicit=require_incoming_signature)
         self.page_limit = max(1, min(int(page_limit), 100))
         self.max_pages = max(1, int(max_pages))
+        env_attempts = os.environ.get("SE_ORCH_HTTP_MAX_ATTEMPTS")
+        if env_attempts and int(request_attempts) == 3:
+            try:
+                request_attempts = int(env_attempts)
+            except ValueError:
+                pass
+        self.request_attempts = max(1, min(6, int(request_attempts)))
+        self.retry_base_sec = (
+            float(retry_base_sec)
+            if retry_base_sec is not None
+            else _env_float("SE_ORCH_HTTP_RETRY_BASE_SEC", 0.2, 0.0, 60.0)
+        )
+        self.retry_max_sec = (
+            float(retry_max_sec)
+            if retry_max_sec is not None
+            else _env_float("SE_ORCH_HTTP_RETRY_MAX_SEC", 5.0, 0.0, 300.0)
+        )
         self._poll_cursors: Dict[Tuple[str, str], int] = {}
         self._max_seen_seq: Dict[Tuple[str, str], int] = {}
         self._pending_valid: Dict[Tuple[str, str], Dict[int, str]] = {}
@@ -396,7 +479,7 @@ class HttpExecutionChannel(ExecutionChannel):
             raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
         last_exc: Optional[BaseException] = None
-        for attempt in range(3):
+        for attempt in range(self.request_attempts):
             req = Request(f"{self._api_base}{path}", data=raw_body, headers=headers, method=method)
             try:
                 with urlopen(req, timeout=self.timeout_sec) as resp:
@@ -406,22 +489,42 @@ class HttpExecutionChannel(ExecutionChannel):
                     raise OrchestratorError("ERR_EXEC_CONFLICT", "执行层 HTTP 响应不是 JSON 对象。")
                 return obj
             except HTTPError as exc:
+                retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) is not None else None
                 try:
                     detail = json.loads(exc.read().decode("utf-8"))
                     message = detail.get("message") if isinstance(detail, dict) else None
                 except Exception:
                     message = None
-                if exc.code in (429, 500, 502, 503) and attempt < 2:
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                if exc.code in (429, 500, 502, 503) and attempt < self.request_attempts - 1:
                     last_exc = exc
-                    time.sleep(0.2 * (2 ** attempt))
+                    delay = _http_retry_delay(
+                        attempt,
+                        retry_after,
+                        base_sec=self.retry_base_sec,
+                        max_sec=self.retry_max_sec,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 if isinstance(message, str) and message:
                     raise OrchestratorError("ERR_EXEC_CONFLICT", message) from exc
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}") from exc
             except (URLError, TimeoutError, ConnectionError) as exc:
                 last_exc = exc
-                if attempt < 2:
-                    time.sleep(0.2 * (2 ** attempt))
+                if attempt < self.request_attempts - 1:
+                    delay = _http_retry_delay(
+                        attempt,
+                        None,
+                        base_sec=self.retry_base_sec,
+                        max_sec=self.retry_max_sec,
+                    )
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 raise OrchestratorError("ERR_EXEC_UNAVAILABLE", f"执行层 HTTP 服务不可达: {exc}") from exc
             except OrchestratorError:

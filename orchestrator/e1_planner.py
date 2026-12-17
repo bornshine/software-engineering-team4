@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 import yaml
 
 from se_contracts.dag import validate_dag_acyclic
@@ -294,14 +294,30 @@ def _make_production_group(
     }
 
 
-def group_is_ready(session: SessionState, entry: Dict[str, Any], active_groups: set[str]) -> bool:
+def group_is_ready(
+    session: SessionState,
+    entry: Dict[str, Any],
+    active_groups: set[str],
+    *,
+    rework_ids: Optional[Iterable[str]] = None,
+) -> bool:
+    """Whether an execution group is ready for (re)dispatch.
+
+    ``rework_ids`` (v6.3) narrows the readiness check after a partial L2
+    rejection: only the failed subset must be retryable; the remaining items
+    stay ``WAITING_VERIFY`` because L3 preserved their approved artifacts.
+    """
     if any(dep not in active_groups for dep in entry.get("depends_on", [])):
         return False
+    rework = {str(tid) for tid in (rework_ids or [])}
     for tid in entry.get("task_ids", []):
         task = session.tasks.get(tid)
         if task is None:
             return False
-        if task.state not in (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.FAILED):
+        allowed = (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.FAILED)
+        if rework and tid not in rework:
+            allowed = (*allowed, TaskStatus.WAITING_VERIFY)
+        if task.state not in allowed:
             return False
     return True
 
