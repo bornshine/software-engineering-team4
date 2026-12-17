@@ -246,6 +246,10 @@ class StandaloneExecutionRuntime:
             integration_owner=self.integration_owner,
             total_merge_require_human_approval=self.total_merge_require_human_approval,
             delegation_target_branch=self._delegation_target_branch(),
+            # E12 调度压力可用工时（顶层配置键 schedule_available_hours；
+            # 缺省 None 时 service 再看 SE_SCHEDULE_AVAILABLE_HOURS，
+            # 都没有则状态报告保持旧式无压力字段）。
+            schedule_available_hours=self.config.get("schedule_available_hours"),
         )
         for event_args, event_kwargs in self._pending_total_events:
             self.service.record_total_event(*event_args, **event_kwargs)
@@ -1350,10 +1354,51 @@ class StandaloneExecutionRuntime:
                 version=version,
             )
 
-    def emit_status_report(self, project_id: str) -> Dict[str, Any]:
+    def emit_status_report(
+        self,
+        project_id: str,
+        available_hours: Any = None,
+        note: Any = None,
+        force: Any = False,
+    ) -> Dict[str, Any]:
+        """Trigger an E12 status report; return a summary of what was sent.
+
+        ``available_hours`` / ``note`` / ``force`` come from the request
+        body.  Type errors raise ``ERR_SCHEMA_INVALID`` (HTTP 400);
+        a missing ``available_hours`` falls back to the service config.
+        """
+        if note is not None and not isinstance(note, str):
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "note 必须是字符串。")
+        if not isinstance(force, bool):
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "force 必须是布尔值。")
         with self._lock:
             session, bundle = self._require_project(project_id)
-            return self.service.emit_status_report(session, bundle)
+            try:
+                report = self.service.emit_status_report(
+                    session, bundle,
+                    available_hours=available_hours, note=note, force=force,
+                )
+            except ValueError as exc:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", str(exc)) from exc
+        summary: Dict[str, Any] = {
+            "project_id": report["project_id"],
+            "spec_version": report["spec_version"],
+            "reported_at": report["reported_at"],
+            "capacity": report["capacity"],
+            "paused": report["paused"],
+            "active_freezes": report["active_freezes"],
+            "pressure_included": report["pressure_included"],
+            "pressure_suppressed": report["pressure_suppressed"],
+        }
+        if report["pressure_included"]:
+            summary.update(
+                available_hours=report["available_hours"],
+                estimated_remaining_hours=report["estimated_remaining_hours"],
+                item_states=report["item_states"],
+                velocity=report["velocity"],
+                note=report["note"],
+            )
+        return summary
 
     def poll_protocol(self, project_id: str, after_seq: int = 0, limit: int = 100) -> Dict[str, Any]:
         with self._lock:
@@ -1808,7 +1853,16 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求触发状态报告。")
                     return
-                self._send_json(200, rt.emit_status_report(m.group(1)))
+                # body 可选字段：available_hours（>0 数值，缺省用 service
+                # 配置）、note（字符串）、force（布尔，绕 1h 节流不绕
+                # 60s 同签名去重）。空 body = 旧行为。
+                res = rt.emit_status_report(
+                    m.group(1),
+                    available_hours=body.get("available_hours"),
+                    note=body.get("note"),
+                    force=body.get("force", False),
+                )
+                self._send_json(200, res)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z_]+)", path)

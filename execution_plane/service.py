@@ -102,6 +102,11 @@ from .mock_producer import MockWorker, mock_output_paths
 from .plan import build_execution_plan, group_blockers
 from .remote import ROUTES
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
+from .schedule_pressure import (
+    build_schedule_pressure,
+    schedule_pressure_signature,
+    validate_available_hours,
+)
 from .rework import (
     CONFIDENCE_THRESHOLD,
     REWORK_SCOPES,
@@ -116,6 +121,10 @@ from .rework import (
 )
 
 INTERFACE_VERSION = "exec-v2"
+#: E12 调度压力报告防刷：同签名（available/estimated/item_states/velocity
+#: 不变）1 小时内不重发；手动 force 可绕过该节流，但同签名 60 秒内仍去重。
+SCHEDULE_PRESSURE_THROTTLE_SECONDS = 3600.0
+SCHEDULE_PRESSURE_FORCE_DEDUP_SECONDS = 60.0
 #: AI.REVIEW.v1 只做静态审阅：以可见全文 + 确定性 L1/FILE.MANIFEST 检查为准，
 #: 不要求 reviewer 执行 node/build/test；实际运行验证由 L2 receive / QA-FINAL 执行。
 REVIEW_INSTRUCTIONS = (
@@ -531,7 +540,7 @@ class ExecutionService:
                  review_excerpt_limit=None, review_total_budget=None,
                  total_merger=None, integration_owner=INTEGRATION_OWNER_EXECUTION,
                  total_merge_require_human_approval=False,
-                 delegation_target_branch=None):
+                 delegation_target_branch=None, schedule_available_hours=None):
         state_root.mkdir(parents=True, exist_ok=True)
         self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
@@ -577,6 +586,28 @@ class ExecutionService:
         self.review_total_budget = self._positive_int(
             review_total_budget, REVIEW_TOTAL_TEXT_BUDGET, "review_total_budget"
         )
+        # E12 调度压力：可用工时配置。优先级 显式参数 > 环境变量
+        # SE_SCHEDULE_AVAILABLE_HOURS > 未配置（None）。未配置时状态报告
+        # 只发旧字段（capacity/paused/active_freezes），不带压力字段，
+        # 自动触发也不发；配置了非法值则构造期直接报错（fail fast，
+        # 与 capacity 校验同口径），避免带着错误工时去驱动 L2 减重。
+        if schedule_available_hours is None:
+            raw_available = (os.environ.get("SE_SCHEDULE_AVAILABLE_HOURS") or "").strip()
+            if raw_available:
+                try:
+                    schedule_available_hours = float(raw_available)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"SE_SCHEDULE_AVAILABLE_HOURS 必须是 > 0 的数值，收到 {raw_available!r}"
+                    ) from exc
+        self.schedule_available_hours = (
+            None if schedule_available_hours is None
+            else validate_available_hours(schedule_available_hours)
+        )
+        # 压力报告节流状态：内存为进程内权威副本，plan["schedule_pressure_report"]
+        # 为落盘副本（重启后恢复）；两者取 sent_at 较新者。键 (project_id, spec_version)。
+        self._schedule_pressure_sent = {}
+        self._schedule_pressure_lock = threading.Lock()
         self.capacity_limits = {**DEFAULT_LIMITS, **(capacity or {})}
         for name, limit in self.capacity_limits.items():
             if name not in {*DEFAULT_LIMITS, *DISCIPLINES.values(), "pending_review"}:
@@ -1491,13 +1522,119 @@ class ExecutionService:
             result["mock_submissions"] = (current or {}).get("mock_submissions", 0)
             return result
 
-    def _report_capacity(self, db, key, plan, capacity, group=None):
+    def _report_capacity(self, db, key, plan, capacity, group=None, session=None):
         signature = stable_json_sha256([capacity_signature(capacity), capacity["mock_submissions"]])
-        if plan.get("reported_capacity_sha256") == signature:
+        sent = False
+        if plan.get("reported_capacity_sha256") != signature:
+            plan["reported_capacity_sha256"] = signature
+            self._emit(db, key, group, "exec_status", capacity)
+            sent = True
+        # 每条 command 后（本函数是 command/replan/total/sync 的共同尾巴）
+        # 检查调度压力：estimated > available 才自动发 E12 压力报告。
+        # 容量签名未变也要检查（工时口径与容量口径独立）；压力报告发出
+        # 时返回 True，让调用方落盘 plan 里的节流状态。
+        if session is not None and self._maybe_emit_schedule_pressure(
+            db, key, session, plan, trigger="command", capacity=capacity
+        ):
+            sent = True
+        return sent
+
+    # -------------------------------------------------------------------
+    # E12 schedule pressure (execution_status_report pressure fields)
+    # -------------------------------------------------------------------
+
+    def _resolve_available_hours(self, explicit):
+        """Available-hours resolution: explicit argument > service config.
+
+        An invalid *explicit* value raises ``ValueError`` (operator input
+        must be surfaced, e.g. HTTP 400).  An invalid *configured* value
+        (only possible if the attribute was mutated after construction,
+        which validates) is treated as unconfigured: legacy report only.
+        Returns ``None`` when no availability is configured at all.
+        """
+        if explicit is not None:
+            return validate_available_hours(explicit)
+        configured = getattr(self, "schedule_available_hours", None)
+        if configured is None:
+            return None
+        try:
+            return validate_available_hours(configured)
+        except ValueError:
+            logger.warning("schedule_available_hours 配置非法，按未配置处理: %r", configured)
+            return None
+
+    def _pressure_last_sent(self, key, plan):
+        """Latest throttle record from memory and/or the persisted plan."""
+        with self._schedule_pressure_lock:
+            memory = self._schedule_pressure_sent.get(key)
+        persisted = (plan or {}).get("schedule_pressure_report")
+        candidates = [
+            record for record in (memory, persisted)
+            if isinstance(record, dict) and isinstance(record.get("signature"), str)
+            and isinstance(record.get("sent_at"), (int, float))
+        ]
+        return max(candidates, key=lambda record: record["sent_at"]) if candidates else None
+
+    def _pressure_suppressed(self, key, plan, signature, *, force=False, now=None):
+        """Same-signature throttle: 1h normally, 60s even under ``force``."""
+        last = self._pressure_last_sent(key, plan)
+        if not last or last["signature"] != signature:
             return False
-        plan["reported_capacity_sha256"] = signature
-        self._emit(db, key, group, "exec_status", capacity)
-        return True
+        window = (
+            SCHEDULE_PRESSURE_FORCE_DEDUP_SECONDS if force
+            else SCHEDULE_PRESSURE_THROTTLE_SECONDS
+        )
+        return (time.time() if now is None else now) - float(last["sent_at"]) < window
+
+    def _record_pressure_sent(self, key, plan, signature, trigger):
+        record = {"signature": signature, "sent_at": time.time(), "trigger": trigger}
+        with self._schedule_pressure_lock:
+            self._schedule_pressure_sent[key] = record
+        if isinstance(plan, dict):
+            # 落盘副本：随调用方既有的 plan 保存一起持久化（command 尾巴 /
+            # emit_status_report 内显式 _save）；内存副本保证本进程内即使
+            # 某条路径没落盘也不会重复发送。
+            plan["schedule_pressure_report"] = dict(record)
+
+    def _status_report_base(self, db, session, plan, capacity=None):
+        return {
+            "project_id": session.project_id,
+            "spec_version": session.spec_version,
+            "reported_at": utc_now_iso(),
+            "capacity": capacity if capacity is not None else self._capacity(db, session, plan),
+            "paused": bool((plan or {}).get("paused_by_orchestrator")),
+            "active_freezes": len(list(active_freezes(plan))) if plan else 0,
+        }
+
+    def _maybe_emit_schedule_pressure(self, db, key, session, plan, *, trigger,
+                                      capacity=None, note=None):
+        """Auto-trigger: emit an E12 pressure report iff estimated > available.
+
+        Never raises: a pressure-report failure must not break the command
+        / warning flow that triggered the check.  Returns True iff a
+        report was emitted.
+        """
+        try:
+            available = self._resolve_available_hours(None)
+            if available is None:
+                return False
+            pressure = build_schedule_pressure(
+                session, plan, available,
+                note=note if note is not None else f"auto:{trigger}",
+            )
+            if pressure["estimated_remaining_hours"] <= pressure["available_hours"]:
+                return False
+            signature = schedule_pressure_signature(pressure)
+            if self._pressure_suppressed(key, plan, signature):
+                return False
+            report = {**self._status_report_base(db, session, plan, capacity), **pressure}
+            self._emit(db, key, None, "execution_status_report", report,
+                       source="execution", actor="execution")
+            self._record_pressure_sent(key, plan, signature, trigger)
+            return True
+        except Exception:
+            logger.exception("E12 调度压力自动报告失败（trigger=%s），已忽略", trigger)
+            return False
 
     @staticmethod
     def _active(plan):
@@ -1963,7 +2100,7 @@ class ExecutionService:
                     group["state_revision"] += 1
                 delivery.pop("promotion_pending")
                 self._save(db, key, plan)
-            if not recovery_only and self._report_capacity(db, key, plan, self._capacity(db, session, plan)):
+            if not recovery_only and self._report_capacity(db, key, plan, self._capacity(db, session, plan), session=session):
                 self._save(db, key, plan)
             active = self._confirmed_active(session, plan)
             return (
@@ -2182,6 +2319,12 @@ class ExecutionService:
                     self._apply_total_group_result(db, key, plan, session, action, body, captured, result, written)
                 else:
                     self._apply_total_project_result(db, key, plan, action, captured, result, written)
+                # 项目级 total 命令不走 _report_capacity，在此补每条 command
+                # 后的调度压力检查（组级已在 _apply_total_group_result 内
+                # 检查过，同签名节流保证不重复发）。
+                self._maybe_emit_schedule_pressure(
+                    db, key, session, plan, trigger="command"
+                )
                 if plan:
                     self._save(db, key, plan)
                 db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
@@ -2475,7 +2618,7 @@ class ExecutionService:
             if row not in before:
                 group["snapshot_seq"] += 1
                 self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
-        self._report_capacity(db, key, plan, self._capacity(db, session, plan), group)
+        self._report_capacity(db, key, plan, self._capacity(db, session, plan), group, session=session)
 
     def _apply_merged_delivery(self, group, receipt):
         delivery = group["delivery"]
@@ -2921,7 +3064,7 @@ class ExecutionService:
                     group["snapshot_seq"] += 1
                     self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
             updated_capacity = self._capacity(db, session, plan)
-            self._report_capacity(db, key, plan, updated_capacity, group)
+            self._report_capacity(db, key, plan, updated_capacity, group, session=session)
             self._save(db, key, plan)
             db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
             return {**self._snapshot(db, key, session, bundle), "replayed": False}
@@ -3113,7 +3256,7 @@ class ExecutionService:
                     affected_items, affected_tasks, affected_groups = impacted(plan, session, group, item)
                     block.update(affected_items=affected_items, affected_tasks=affected_tasks, affected_groups=affected_groups)
         self._emit(db, key, None, "execution_plan_revised", summary, "orchestrator", "human_director")
-        self._report_capacity(db, key, plan, self._capacity(db, session, plan))
+        self._report_capacity(db, key, plan, self._capacity(db, session, plan), session=session)
         return plan
 
     def _require_unowned_tasks(self, session, entries):
@@ -3529,6 +3672,12 @@ class ExecutionService:
             item["blocking"] = dict(warning)
             self._transition(db, key, group, item, "WAITING_DISPOSITION", "execution")
         self._emit(db, key, group, "delay_warning", warning)
+        # 警告升级命中：顺带检查调度压力，超限则自动发 E12 压力报告
+        # （失败不中断打回流程，见 _maybe_emit_schedule_pressure）。
+        self._maybe_emit_schedule_pressure(
+            db, key, session, plan, trigger="delay_warning",
+            note=f"auto:delay_warning level={level} task={item['task_id']}",
+        )
 
     def _reset_autorun_retries(self, db, key, group, body):
         """正式重置子项 autorun 连续失败重试计数（解重试上限死锁）。
@@ -4660,24 +4809,57 @@ class ExecutionService:
             db.execute("BEGIN IMMEDIATE")
             return self._emit(db, key, None, "execution_control", payload, source="orchestrator", actor="orchestrator")
 
-    def emit_status_report(self, session, bundle) -> dict:
-        """Emit an E12 execution_status_report from L3 to L2."""
+    def emit_status_report(self, session, bundle, available_hours=None, note=None,
+                           force=False) -> dict:
+        """Emit an E12 execution_status_report from L3 to L2.
+
+        The legacy fields (capacity / paused / active_freezes) are always
+        present.  When an availability figure resolves (explicit
+        ``available_hours`` argument > ``schedule_available_hours``
+        service config), the schedule-pressure fields are flattened into
+        the same payload for the L2 descoping engine.  With no
+        availability configured the report stays legacy-only, exactly as
+        before.  An invalid explicit ``available_hours`` raises
+        ``ValueError`` and nothing is emitted.
+
+        Same-signature throttling applies to the pressure fields: within
+        1 hour of an identical pressure report they are suppressed (the
+        legacy report is still emitted); ``force=True`` bypasses the 1h
+        window but not the 60s same-signature dedup.  The returned dict
+        is the emitted payload plus ``pressure_included`` /
+        ``pressure_suppressed`` flags (return-only, not on the wire).
+        """
+        if note is not None and not isinstance(note, str):
+            raise ValueError(f"note 必须是字符串或 None，收到 {note!r}")
+        available = self._resolve_available_hours(available_hours)
         key = (session.project_id, session.spec_version)
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             plan = self._load(db, key)
-            cap = self._capacity(db, session, plan)
-            freezes = list(active_freezes(plan)) if plan else []
-            report = {
-                "project_id": session.project_id,
-                "spec_version": session.spec_version,
-                "reported_at": utc_now_iso(),
-                "capacity": cap,
-                "paused": bool((plan or {}).get("paused_by_orchestrator")),
-                "active_freezes": len(freezes),
-            }
+            report = self._status_report_base(db, session, plan)
+            pressure_included = pressure_suppressed = False
+            if available is not None:
+                pressure = build_schedule_pressure(
+                    session, plan, available,
+                    note=note[:2000] if note is not None else None,
+                )
+                signature = schedule_pressure_signature(pressure)
+                if self._pressure_suppressed(key, plan, signature, force=bool(force)):
+                    pressure_suppressed = True
+                else:
+                    report = {**report, **pressure}
+                    pressure_included = True
             self._emit(db, key, None, "execution_status_report", report, source="execution", actor="execution")
-            return report
+            if pressure_included:
+                self._record_pressure_sent(key, plan, signature, "manual")
+                if plan is not None:
+                    # Persist the throttle record; plan was loaded inside
+                    # this IMMEDIATE transaction, so no concurrent writer
+                    # can be clobbered.
+                    self._save(db, key, plan)
+            return {**report,
+                    "pressure_included": pressure_included,
+                    "pressure_suppressed": pressure_suppressed}
 
     @staticmethod
     def _classify_artifact_file(path: str, *, has_text: bool) -> str:
