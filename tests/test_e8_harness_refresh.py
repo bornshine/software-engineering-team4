@@ -48,7 +48,7 @@ STALE_HARNESS = (
 )
 
 
-def _make_engine(root: Path) -> OrchestratorEngine:
+def _make_engine(root: Path, *, engine_plugin_id: str | None = None) -> OrchestratorEngine:
     cfg = {
         "state_root": str(root / "state"),
         "workspace_root": str(root / "ws"),
@@ -59,8 +59,11 @@ def _make_engine(root: Path) -> OrchestratorEngine:
     }
     channel = InMemoryExecutionChannel(blob_root=root / "blobs")
     engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=channel)
-    engine.load_project(FIXTURE)
-    engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
+    engine.load_project(FIXTURE, engine_plugin_id=engine_plugin_id)
+    g1_body = {"option": "confirm"}
+    if engine_plugin_id:
+        g1_body["engine_plugin_id"] = engine_plugin_id
+    engine.apply_gate_decision(PROJECT, "G1", g1_body)
     return engine
 
 
@@ -285,7 +288,7 @@ class TestBootstrapInjectionNotRegressed(unittest.TestCase):
     def test_bootstrap_e8_still_injects_tools_and_merges_package_scripts(self) -> None:
         with tempfile.TemporaryDirectory(prefix="e8_refresh_boot_") as tmp:
             root = Path(tmp)
-            engine = _make_engine(root)
+            engine = _make_engine(root, engine_plugin_id="html5-web")
             session = engine.get_session(PROJECT)
             bundle = engine._get_bundle(session)
 

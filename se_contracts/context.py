@@ -2,59 +2,20 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
+from .deliverable_specs import (
+    DEFAULT_ENGINE_ID,
+    ENGINE_DELIVERABLE_SPECS,
+    get_engine_deliverable_spec,
+)
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
 
 
 ENGINE_TECH_REQUIRED_FILES: Dict[str, List[str]] = {
-    # 内置 Web/TS 引擎（历史默认行为，保持不变）
-    "web-canvas-ts": [
-        "game/package.json",
-        "game/tsconfig.json",
-        "game/src/main.ts",
-        "game/tests/replay.test.mjs",
-    ],
-    # 零构建原生 HTML5（index.html + ES Module 入口 + Node 工具脚本）
-    "html5-web": [
-        "game/index.html",
-        "game/src/main.js",
-        "game/styles.css",
-        "game/package.json",
-        "game/tools/build_check.mjs",
-        "game/tools/run_smoke_tests.mjs",
-        "game/tools/scenario_replay.mjs",
-    ],
-    # Godot 4 / GDScript（project.godot + 主场景 + GDScript 入口 + 无头工具脚本）
-    "godot4-2d": [
-        "game/project.godot",
-        "game/scenes/main.tscn",
-        "game/src/main.gd",
-        "game/tools/scenario_replay.gd",
-        "game/tools/run_unit_tests.gd",
-        "game/tools/perf_probe.gd",
-        "game/tools/save_load_check.gd",
-    ],
+    eid: list(spec.required_files) for eid, spec in ENGINE_DELIVERABLE_SPECS.items()
 }
 
 TECH_CONTRACT_NOTES: Dict[str, str] = {
-    "web-canvas-ts": (
-        "建立精炼可运行的最小工程骨架：1) game/package.json（scripts 中声明的每个脚本目标必须真实存在，严禁悬空路径）；"
-        "2) game/tsconfig.json（合法 JSON）与 game/src/main.ts（最小可编译入口，使 npm run build 可通过）；"
-        "3) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
-        "严禁依赖自写 game/tools/scenario_replay.mjs 的私有导出，因该文件在合入主线后会由编排器统一覆盖为权威回放器，仅导出 evaluateScenario/runScenario/replayScenario）。"
-    ),
-    "html5-web": (
-        "建立零构建原生 HTML5 工程骨架：1) game/index.html（必须通过 <script type=\"module\" src=\"./src/main.js\"> 引用入口脚本）；"
-        "2) game/src/main.js（ES Module 入口，可直接由 Node 语法检查通过，使用 Canvas 2D 渲染）；"
-        "3) game/styles.css（页面样式）；4) game/package.json（type=module，scripts 中 build/test/replay 等目标必须真实存在）；"
-        "5) game/tools/ 下的 Node 工具脚本（构建校验、冒烟、权威场景回放），不得删除或伪造其输出。"
-        "严禁产出 TypeScript/打包器依赖；游戏必须能由静态服务器直接打开试玩。"
-    ),
-    "godot4-2d": (
-        "建立 Godot 4 工程骨架：1) game/project.godot（config_version=5，run/main_scene 指向 res://scenes/main.tscn）；"
-        "2) game/scenes/main.tscn（含 [gd_scene] 头与脚本 ext_resource）；3) game/src/main.gd（extends Node2D 的实质入口脚本）；"
-        "4) game/tools/ 下的 GDScript 无头工具（场景回放/单测/性能/存读档），不得删除或伪造其输出；"
-        "5) game/package.json 仅作元数据，不得引入 npm 构建链。"
-    ),
+    eid: spec.contract_notes for eid, spec in ENGINE_DELIVERABLE_SPECS.items()
 }
 
 
@@ -160,15 +121,11 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
     slug = (task.req_id or task.gdd_ref or task.task_id).lower()
     if task.kind == TaskKind.TECH:
         engine_id = _resolve_tech_engine_id(engine_plugin_id)
-        known = engine_id in ENGINE_TECH_REQUIRED_FILES
-        effective_id = engine_id if known else "web-canvas-ts"
-        required_files = ENGINE_TECH_REQUIRED_FILES.get(effective_id) or list(
-            ENGINE_TECH_REQUIRED_FILES["web-canvas-ts"]
-        )
-        notes = TECH_CONTRACT_NOTES.get(effective_id) or TECH_CONTRACT_NOTES["web-canvas-ts"]
+        spec, known = get_engine_deliverable_spec(engine_id)
+        effective_id = spec.engine_id if known else DEFAULT_ENGINE_ID
         payload: Dict[str, Any] = {
-            "required_files": list(required_files),
-            "notes": notes,
+            "required_files": list(spec.required_files),
+            "notes": spec.contract_notes,
             "engine_plugin_id": effective_id,
         }
         if not known:

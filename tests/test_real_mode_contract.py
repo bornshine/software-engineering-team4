@@ -231,10 +231,9 @@ class TestRealModeContract(unittest.TestCase):
             res = engine.run_qa_final(pid)
             report = res["report"]
             self.assertEqual(report.get("verification_mode"), "mock", report)
-            self.assertIs(res.get("passed"), False, res)
-            self.assertIs(report.get("passed"), False, report)
+            self.assertIs(res.get("release_eligible"), False, res)
             self.assertIs(report.get("release_eligible"), False, report)
-            self.assertTrue(report.get("blocking_reasons"), report)
+            self.assertIn("mock_mode_not_release_eligible", report.get("release_blockers", []), report)
             with self.assertRaises(Exception):
                 engine.apply_gate_decision(pid, "G4", {"action": "approve_release"})
             self.assertNotEqual(engine.get_session(pid).project_state, ProjectState.RELEASED)

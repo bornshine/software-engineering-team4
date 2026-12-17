@@ -11,7 +11,7 @@ const executionBoard = (() => {
   };
   const DISC_SUIT = { tech: "★", system: "⬡", narrative: "✦", art: "◈", audio: "♪" };
   const actionLabels = {
-    dispatch: "开始本组制作", autorunreview: "▶ 运行生产（停在人工检验）", autorun: "⚡ 自动通过并交付", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
+    dispatch: "开始本组制作", autorunreview: "▶ 运行生产（画面/音频停在人工检验）", autorun: "⚡ 自动通过并交付", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
     revoke: "撤销批准", candidate: "打包待交付", deliver: "确认交付",
     receive: "运行集成检查", activate: "确认完成生效",
     rejectpackage: "退回任务包", rejectmilestone: "退回重验", resolve: "确认处理",
@@ -155,7 +155,11 @@ const executionBoard = (() => {
       if (current !== selection || !visible || (current.version && data.spec_version !== current.version)) return;
       if (!current.version && data.spec_version) current.version = data.spec_version;
       if (snapshot && data.last_event_seq < snapshot.last_event_seq) return;
-      const changed = force || !snapshot || data.last_event_seq > snapshot.last_event_seq
+      const clearedTransientError = Boolean(
+        error && /ERR_EXEC_UNAVAILABLE|ERR_EXEC_TIMEOUT|Failed to fetch|NetworkError|不可达|响应超时/.test(error)
+      );
+      if (clearedTransientError) error = "";
+      const changed = force || clearedTransientError || !snapshot || data.last_event_seq > snapshot.last_event_seq
           || data.mutable !== snapshot.mutable || data.can_dispatch !== snapshot.can_dispatch
           || data.dispatch_blocker !== snapshot.dispatch_blocker
           || data.worker_mode !== snapshot.worker_mode
@@ -342,7 +346,7 @@ const executionBoard = (() => {
                       </div>
                       ${entry.depends_on?.length ? `<div class="exec-pipe-dep">前置：${esc(entry.depends_on.join("、"))}</div>` : ""}
                       <div class="exec-actions">
-                        ${canAuto ? btn("autorunreview", entry.group_id) : ""}
+                        ${canAuto ? `${btn("autorunreview", entry.group_id)}${btn("autorun", entry.group_id, true)}` : ""}
                         ${entry.can_dispatch ? btn("dispatch", entry.group_id) : ""}
                         ${liveGroup ? `<button class="quiet-btn btn-xs" type="button" data-exec-action="select" data-task="${esc(entry.group_id)}">${isSelected ? "当前选中" : "查看与检验"}</button>` : `<button class="quiet-btn btn-xs" type="button" data-exec-action="g1">等待第二层派发 →</button>`}
                       </div>
@@ -597,7 +601,7 @@ const executionBoard = (() => {
       </div>
       <div class="exec-meta">
         <span>${artifact ? `第 ${artifact.version} 版 · ${(artifact.files || []).length} 个文件` : "尚未生成"}</span>
-        <span>${item.rigidity === "RIGID" ? "需人工检验" : "自动校验"}</span>
+        <span>${item.rigidity === "RIGID" ? "主观人工检验（画面/音频）" : "自动校验通过"}</span>
         ${waiting.length ? `<span>等待前置：${esc(waiting.join("、"))}</span>` : ""}
       </div>
       ${artifact ? renderRunTrace(artifact) : ""}
@@ -1049,25 +1053,63 @@ const executionBoard = (() => {
       busy = true;
       error = "";
       notice = approvePending
-        ? "正在自动执行当前产出组并打包交付…"
-        : "正在驱动 AI 执行产出并停在人工检验阶段…";
+        ? "正在自动执行当前产出组（通过全部校验并打包交付至第二层）…"
+        : "正在驱动 AI 执行产出（工程/代码自动校验通过，画面与音频停在主观人工检验）…";
       render();
       void apiPost(`${selection.url}/autorun`, {
         group_id: button.dataset.task || selectedGroupId || undefined,
         approve_pending: approvePending,
+        reset_retries: true,
       })
         .then(async (res) => {
           if (res.snapshot) snapshot = res.snapshot;
           if (res.group_id && snapshot?.groups?.[res.group_id]) selectedGroupId = res.group_id;
           await refreshAux(selection);
-          notice = res.delivered
-            ? `已完成 ${res.group_id} 自动产出并交付给第二层编排验收！`
-            : approvePending
-            ? `已推进 ${res.steps?.length || 0} 步执行操作`
-            : `已完成 ${res.group_id || "当前组"} 生产（共 ${res.steps?.length || 0} 步），现已停在「人工检验」——请在下方直接预览图片/音频/代码并点击批准或退回！`;
+          const errs = Array.isArray(res.errors) ? res.errors : [];
+          const errSummary = errs
+            .map((e) => `${e.task_id ? `[${e.task_id}] ` : ""}${e.action || ""}: ${e.message || e.error_code || "失败"}`)
+            .join("；");
+          const stopMsg = res.stopped_reason || "";
+          const stepCount = (res.steps || []).length;
+
+          if (res.delivered) {
+            error = "";
+            notice = `已完成 ${res.group_id} 自动产出并交付给第二层编排器！正在同步至第二层…`;
+            // 同步通知第二层立即拉取刚交付的 E8 包
+            try {
+              await fetch(`/orchestrator/api/projects/${encodeURIComponent(selection.project)}/execution/sync`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}",
+              });
+              notice = `已完成 ${res.group_id} 自动产出、交付 E8 并已同步至第二层编排器，可前往第二层验收合入！`;
+            } catch (_) {
+              notice = `已完成 ${res.group_id} 自动产出并交付 E8，请前往第二层点击同步与验收！`;
+            }
+          } else if (stopMsg || errSummary) {
+            notice = stepCount ? `已推进 ${stepCount} 步后中断，请查看下方具体原因。` : "";
+            error = [stopMsg, errSummary].filter(Boolean).join(" | ");
+          } else if (!approvePending) {
+            const curGrp = snapshot?.groups?.[res.group_id || selectedGroupId];
+            const pendingList = Object.values(curGrp?.items || {}).filter((it) => it.state === "PENDING_GOD");
+            if (pendingList.length) {
+              notice = `已完成生产（共 ${stepCount} 步），当前有 ${pendingList.length} 项主观产出（美术/音频）停在「待你检验」，请在下方看图听音后批准或退回。`;
+            } else if (stepCount === 0) {
+              error = `本组当前无可推进步骤（可能存在未通过初审的子项，请展开下方子项查看详细体检/审校意见）。`;
+              notice = "";
+            } else {
+              notice = `已完成本组生产与自动校验（共 ${stepCount} 步），无需人工审批项，可点击右侧「打包待交付 / 确认交付」或「⚡ 自动通过并交付」。`;
+            }
+          } else if (stepCount === 0) {
+            error = `未能自动推进（共 0 步），请查看下方任务项的初审驳回原因或前置依赖。`;
+            notice = "";
+          } else {
+            notice = `已推进 ${stepCount} 步执行操作`;
+          }
           emitL3Summary();
         })
         .catch((err) => {
+          notice = "";
           error = err.message;
         })
         .finally(() => {

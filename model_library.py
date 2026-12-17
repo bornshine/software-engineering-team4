@@ -1182,10 +1182,22 @@ def resolve_all_layer_routing(
 
     by_id = {m["id"]: m for m in chat_enabled}
     by_model = {m["model"]: m for m in chat_enabled if m.get("model")}
+    # 显式单模型或按 Agent 手工指定时，允许选中池内任意可用对话模型（即使尚未勾选全局启用）
+    all_chat_pool = [
+        m for m in pool if m.get("available", True) and m.get("modality", "chat") == "chat" and m.get("adapter") != "mock"
+    ]
+    all_by_id = {m["id"]: m for m in all_chat_pool}
+    all_by_model = {m["model"]: m for m in all_chat_pool if m.get("model")}
 
     single_target: Optional[Dict[str, Any]] = None
     if strategy == "single_model":
-        single_target = by_id.get(single_model_id) or by_model.get(single_model_id) or chat_enabled[0]
+        single_target = (
+            by_id.get(single_model_id)
+            or by_model.get(single_model_id)
+            or all_by_id.get(single_model_id)
+            or all_by_model.get(single_model_id)
+            or chat_enabled[0]
+        )
 
     chosen_by_role: Dict[str, Dict[str, Any]] = {}
     usage_count: Dict[str, int] = {}
@@ -1234,7 +1246,12 @@ def resolve_all_layer_routing(
         picked: Optional[Dict[str, Any]] = None
         source = "auto"
         if override_ref:
-            hit = by_id.get(override_ref) or by_model.get(override_ref)
+            hit = (
+                by_id.get(override_ref)
+                or by_model.get(override_ref)
+                or all_by_id.get(override_ref)
+                or all_by_model.get(override_ref)
+            )
             if hit is not None:
                 picked = hit
                 source = "manual"
@@ -1403,6 +1420,14 @@ class ModelPoolStore:
                 self.overrides = {str(k): str(v) for k, v in saved["overrides"].items() if v}
             if isinstance(saved.get("custom_endpoints"), list):
                 self.custom_endpoints = [str(u).strip() for u in saved["custom_endpoints"] if str(u).strip()]
+            saved_filter = saved.get("discovery_filter_prefs")
+            if isinstance(saved_filter, dict):
+                if isinstance(saved_filter.get("allow_cli"), bool):
+                    self.auto_discover_allow_cli = saved_filter["allow_cli"]
+                if isinstance(saved_filter.get("exclude_expensive"), bool):
+                    self.auto_discover_exclude_expensive = saved_filter["exclude_expensive"]
+                if isinstance(saved_filter.get("allow_non_magpie"), bool):
+                    self.auto_discover_allow_non_magpie = saved_filter["allow_non_magpie"]
             if isinstance(saved.get("models"), list):
                 # 兼容旧版本落盘的静态 Magpie 列表：未标注 origin 的 magpie 条目视为 discovered，刷新时按实时探测为准
                 loaded: List[Dict[str, Any]] = []
@@ -1426,6 +1451,11 @@ class ModelPoolStore:
             "single_model_id": self.single_model_id,
             "overrides": self.overrides,
             "custom_endpoints": self.custom_endpoints,
+            "discovery_filter_prefs": {
+                "allow_cli": self.auto_discover_allow_cli,
+                "exclude_expensive": self.auto_discover_exclude_expensive,
+                "allow_non_magpie": self.auto_discover_allow_non_magpie,
+            },
             "models": self.models,
         }
         tmp = self.settings_path.with_suffix(".tmp")

@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .check_registry import CHECK_VERSION, validate_evidence_record
+from .deliverable_specs import validate_tech_substantive_outputs
 from .hashing import compute_file_sha256, stable_json_sha256
 from .schemas import (
     ArtifactManifest,
@@ -115,9 +116,10 @@ def run_level1_checks(
     workdir: Path,
     changed_files: List[str],
     *,
-    is_mock_mode: bool = True,
+    is_mock_mode: bool = False,
     target_meta: Optional[Dict[str, Any]] = None,
     run_integ_replay: bool = True,
+    run_external_replay: Optional[bool] = None,
 ) -> Level1Report:
     """
     §8.2 L1 确定性脚本检查（零模型调用，必过）+ 27 项注册表证据输出：
@@ -246,45 +248,12 @@ def run_level1_checks(
             )
         )
         if not is_mock_mode:
-            # 真实验收：TECH-001 必须交付非占位构建/测试脚本与与所选引擎匹配的实质入口文件。
-            import re as _re
-
-            placeholder_re = _re.compile(r"^\s*(?:echo|rem|true|exit\s+0)\b", _re.IGNORECASE)
-            tech_errors: List[str] = []
-            if has_pkg:
-                try:
-                    pkg_obj = json.loads((workdir / "game" / "package.json").read_text(encoding="utf-8"))
-                    scripts = pkg_obj.get("scripts") if isinstance(pkg_obj, dict) else {}
-                    scripts = scripts if isinstance(scripts, dict) else {}
-                    for key in ("build", "test"):
-                        raw_cmd = scripts.get(key)
-                        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
-                            tech_errors.append(f"game/package.json 缺少 scripts.{key} 构建/冒烟脚本。")
-                        elif placeholder_re.match(raw_cmd):
-                            tech_errors.append(f"game/package.json scripts.{key} 是占位空壳命令: {raw_cmd!r}")
-                except Exception as exc:
-                    tech_errors.append(f"无法解析 game/package.json: {exc}")
+            # 真实验收：复用 se_contracts.deliverable_specs 单一事实源，
+            # 确保 L3 初检、L2 L1 验收与 E8 deliverable_audit 对非占位脚本和引擎入口文件口径完全一致。
             profile = session.tech_profile
             engine_id = str(getattr(profile, "engine_plugin_id", "") or "").strip().lower()
-            required_entry: List[str] = []
-            if engine_id == "html5-web":
-                required_entry = ["game/index.html", "game/src/main.js"]
-            elif engine_id == "godot4-2d":
-                required_entry = ["game/project.godot", "game/src/main.gd"]
-            else:
-                required_entry = ["game/index.html"]
-            for rel in required_entry:
-                fp = workdir / rel
-                if not fp.is_file() or fp.stat().st_size <= 0:
-                    tech_errors.append(f"TECH-001 缺少 {engine_id or 'web'} 实质入口文件: {rel}")
-            if engine_id == "html5-web" and (workdir / "game/src/main.js").is_file():
-                main_txt = (workdir / "game/src/main.js").read_text(encoding="utf-8", errors="replace")
-                if len(main_txt) < 500 or "该文件仅在缺失时生成" in main_txt:
-                    tech_errors.append("game/src/main.js 过小或仍为引擎插件空壳模板。")
-            if engine_id not in ("html5-web", "godot4-2d"):
-                entry_candidates = [workdir / "game/src/main.ts", workdir / "game/src/main.js"]
-                if not any(p.is_file() and p.stat().st_size >= 500 for p in entry_candidates):
-                    tech_errors.append("TECH-001 缺少实质 game/src/main.ts 或 main.js 入口逻辑。")
+            tech_errors, tech_info = validate_tech_substantive_outputs(engine_id, workdir, strict_audit=False)
+            required_entry = list(tech_info.get("required_entry_files") or [])
             if tech_errors:
                 failed.extend(tech_errors)
             check_records.append(
@@ -329,12 +298,13 @@ def run_level1_checks(
         # 19. SYS.SCENARIO.REPLAY（真实模式下自动透传 tech_profile.runtime_harness['scenario_replay']）
         scenarios = load_scenarios_from_dir(workdir, task.req_id)
         replay_cmd = session.tech_profile.runtime_harness.get("scenario_replay")
+        use_external_replay = (not is_mock_mode) if run_external_replay is None else bool(run_external_replay)
         ok_replay, replay_errs, replay_ev = run_scenarios_replay_with_evidence(
             scenarios,
             workdir,
             task.req_id,
             replay_cmd=replay_cmd,
-            is_mock_mode=is_mock_mode,
+            is_mock_mode=(not use_external_replay),
         )
         tautology_errs = find_tautological_scenarios(scenarios)
         if tautology_errs:

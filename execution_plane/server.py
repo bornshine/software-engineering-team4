@@ -238,6 +238,55 @@ class StandaloneExecutionRuntime:
         self._bundles: Dict[str, HandoffBundle] = {}
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
         self._default_roster: Optional[Dict[str, Any]] = self._load_default_roster()
+        self._loaded_projects_path = self.state_root / "_loaded_projects.json"
+        self._restore_persisted_projects()
+
+    def _restore_persisted_projects(self) -> None:
+        if not self._loaded_projects_path.is_file():
+            return
+        try:
+            raw = json.loads(self._loaded_projects_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(raw, dict):
+            return
+        for _pid, meta in raw.items():
+            if not isinstance(meta, dict):
+                continue
+            hdir_raw = meta.get("handoff_dir")
+            if not isinstance(hdir_raw, str) or not hdir_raw.strip():
+                continue
+            hdir = Path(hdir_raw)
+            if not hdir.is_dir() or not (hdir / "manifest.json").is_file():
+                continue
+            try:
+                self.load_handoff(
+                    hdir,
+                    engine_plugin_id=meta.get("engine_plugin_id") or None,
+                    selection_source=meta.get("selection_source") or None,
+                    _persist=False,
+                )
+            except Exception:
+                continue
+
+    def _save_persisted_projects(self) -> None:
+        try:
+            data: Dict[str, Any] = {}
+            if self._loaded_projects_path.is_file():
+                existing = json.loads(self._loaded_projects_path.read_text(encoding="utf-8"))
+                if isinstance(existing, dict):
+                    data.update(existing)
+            for pid, sess in self._sessions.items():
+                data[pid] = {
+                    "handoff_dir": sess.handoff_dir,
+                    "engine_plugin_id": sess.tech_profile.engine_plugin_id,
+                    "selection_source": sess.tech_profile.engine_selection_source,
+                }
+            tmp = self._loaded_projects_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self._loaded_projects_path)
+        except Exception:
+            pass
 
     def _load_default_roster(self) -> Optional[Dict[str, Any]]:
         if not self._default_roster_path.is_file():
@@ -449,6 +498,7 @@ class StandaloneExecutionRuntime:
         *,
         engine_plugin_id: Optional[str] = None,
         selection_source: Optional[str] = None,
+        _persist: bool = True,
     ) -> SessionState:
         from se_contracts.contract_validator import validate_handoff_for_execution
 
@@ -464,6 +514,8 @@ class StandaloneExecutionRuntime:
             )
             self._bundles[session.project_id] = bundle
             self._sessions[session.project_id] = session
+            if _persist:
+                self._save_persisted_projects()
             if self._default_roster is not None and not self.service.force_mock:
                 try:
                     cur = self.service.ai_settings(session)
@@ -545,6 +597,7 @@ class StandaloneExecutionRuntime:
         approve_pending: bool = True,
         allow_live: bool = True,
         max_workers: Optional[int] = None,
+        reset_retries: bool = False,
     ) -> Dict[str, Any]:
         with self._autorun_project_lock(project_id):
             return self._autorun_group_impl(
@@ -553,6 +606,7 @@ class StandaloneExecutionRuntime:
                 approve_pending=approve_pending,
                 allow_live=allow_live,
                 max_workers=max_workers,
+                reset_retries=reset_retries,
             )
 
     def _autorun_group_impl(
@@ -563,6 +617,7 @@ class StandaloneExecutionRuntime:
         approve_pending: bool = True,
         allow_live: bool = True,
         max_workers: Optional[int] = None,
+        reset_retries: bool = False,
     ) -> Dict[str, Any]:
         """自动驱动执行层已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver。"""
         from uuid import uuid4
@@ -641,10 +696,16 @@ class StandaloneExecutionRuntime:
             return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False, "errors": errors,
                     "stopped_reason": stopped_reason}
 
+        if reset_retries:
+            with self._lock:
+                sess_for_reset, _ = self._require_project(project_id)
+                self.service.reset_autorun_retries(sess_for_reset, target_gid)
+            snap = self.get_snapshot(project_id)
+
         steps: List[Dict[str, Any]] = []
         if workers <= 1:
             # 兼容旧行为：SE_EXEC_AUTORUN_WORKERS=1 或 max_workers=1 时保持逐项串行。
-            for _round in range(60):
+            for _round in range(120):
                 grp = snap["groups"].get(target_gid)
                 if not grp or not grp.get("mutable") or grp.get("delivery"):
                     break
@@ -654,6 +715,30 @@ class StandaloneExecutionRuntime:
                 for tid, item in grp["items"].items():
                     if tid in failed_tasks or tid in retry_blocked_tasks:
                         continue
+                    if approve_pending and item.get("state") == "WAITING_DISPOSITION" and item.get("blocking"):
+                        try:
+                            snap = self.apply_command(
+                                project_id,
+                                "retryround",
+                                {
+                                    "spec_version": spec_version,
+                                    "group_id": target_gid,
+                                    "authorization_id": auth_id,
+                                    "task_id": tid,
+                                    "expected_revision": grp["state_revision"],
+                                    "block_id": item["blocking"]["block_id"],
+                                    "reason": "用户触发自动通过并交付，开启新一轮重做",
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
+                            steps.append({"action": "retryround", "task_id": tid})
+                        except Exception as exc:
+                            _capture_error("retryround", exc, tid)
+                            failed_tasks.add(tid)
+                            snap = self.get_snapshot(project_id)
+                        progressed = True
+                        break
                     if item.get("can_claim"):
                         retry_failure = _is_retryable_failure(item)
                         retries_used = int(item.get("autorun_retry_count") or 0)
@@ -896,12 +981,35 @@ class StandaloneExecutionRuntime:
                         failed_now = set(failed_tasks)
                         blocked_now = set(retry_blocked_tasks)
 
-                    # 1) 待批件快速 approve（不触发模型调用，主线程串行即可并尽快解锁下游）
+                    # 1) 待批件快速 approve / WAITING_DISPOSITION 自动开启新轮（不触发模型调用，主线程串行即可）
                     approved_any = False
                     if approve_pending:
                         for tid, item in list(grp["items"].items()):
                             if tid in in_flight or tid in failed_now:
                                 continue
+                            if item.get("state") == "WAITING_DISPOSITION" and item.get("blocking"):
+                                try:
+                                    self.apply_command(
+                                        project_id,
+                                        "retryround",
+                                        {
+                                            "spec_version": spec_version,
+                                            "group_id": target_gid,
+                                            "authorization_id": auth_id,
+                                            "task_id": tid,
+                                            "expected_revision": grp["state_revision"],
+                                            "block_id": item["blocking"]["block_id"],
+                                            "reason": "用户触发自动通过并交付，开启新一轮重做",
+                                            "command_id": str(uuid4()),
+                                        },
+                                        allow_live=allow_live,
+                                    )
+                                    _record_step({"action": "retryround", "task_id": tid})
+                                except Exception as exc:
+                                    _capture_error("retryround", exc, tid)
+                                    _mark_failed(tid)
+                                approved_any = True
+                                break
                             if item.get("state") == "PENDING_GOD" and item.get("artifact"):
                                 try:
                                     self.apply_command(
@@ -1493,6 +1601,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     approve_pending=bool(body.get("approve_pending", True)),
                     allow_live=allow_live,
                     max_workers=body.get("max_workers"),
+                    reset_retries=bool(body.get("reset_retries", False)),
                 )
                 self._send_json(200, res)
                 return

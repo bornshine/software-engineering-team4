@@ -161,18 +161,18 @@ class TestNoFalseGreenQaFinal(unittest.TestCase):
                 str((report.get("l2_report") or {}).get("reviewer_model", "")).lower(),
                 report,
             )
-            # mock 验收绝不能对外表现为 PASS / RELEASED。
-            self.assertIs(res.get("passed"), False, f"mock QA-FINAL 不得 passed=true: {res}")
-            self.assertIs(report.get("passed"), False, f"mock QA-FINAL 报告不得 passed=true: {report}")
+            # mock 调试允许 passed=true，但绝不可标记 release_eligible=true，也绝不能在 G4 发布。
+            self.assertIs(res.get("release_eligible"), False, res)
             self.assertIs(
                 report.get("release_eligible"),
                 False,
                 f"mock QA-FINAL 报告不得 release_eligible=true: {report}",
             )
-            self.assertTrue(report.get("blocking_reasons"), report)
-            self.assertNotEqual(res.get("project_state"), "AWAITING_RELEASE")
-            with self.assertRaises(OrchestratorError):
+            self.assertIn("mock_mode_not_release_eligible", report.get("release_blockers", []), report)
+            with self.assertRaises(OrchestratorError) as g4_ctx:
                 engine.apply_gate_decision(pid, "G4", {"action": "approve_release"})
+            self.assertEqual(g4_ctx.exception.code, "ERR_RELEASE_REQUIRES_REAL_VERIFICATION")
+            self.assertNotEqual(engine.get_session(pid).project_state, ProjectState.RELEASED)
             self.assertNotEqual(
                 engine.get_session(pid).project_state,
                 ProjectState.RELEASED,

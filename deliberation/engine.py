@@ -118,15 +118,14 @@ class DeliberationEngine:
             settings_path=state_root / "_runtime_settings.json",
         )
         self.model_library = ModelLibraryStore(state_root / "_model_library.json")
-        # 真实测评硬约束默认：自动发现不带本地 CLI、不带贵模型（只自动纳入本机 magpie 便宜/免费档）。
-        # 可在 deliberation_runtime.yaml 的 model_pool 段显式覆盖；手工添加的模型始终保留。
+        # 默认无白名单截断：实时扫描本机全部可用网关（Magpie / Ollama / LM Studio）与本地 CLI。
         mp_cfg = config.get("model_pool") if isinstance(config.get("model_pool"), dict) else {}
         self.model_pool = ModelPoolStore(
             state_root / "_model_pool.json",
             auto_discover=bool(mp_cfg.get("auto_discover", not force_mock)),
-            allow_cli=bool(mp_cfg.get("auto_discover_allow_cli", False)),
-            exclude_expensive=bool(mp_cfg.get("exclude_expensive", True)),
-            allow_non_magpie=bool(mp_cfg.get("auto_discover_allow_non_magpie", False)),
+            allow_cli=bool(mp_cfg.get("auto_discover_allow_cli", True)),
+            exclude_expensive=bool(mp_cfg.get("exclude_expensive", False)),
+            allow_non_magpie=bool(mp_cfg.get("auto_discover_allow_non_magpie", True)),
         )
         self.store = DeliberationStateStore(state_root, memory_root)
         self.pillar_angle_decks = load_pillar_angle_decks(deck_path)
@@ -245,8 +244,65 @@ class DeliberationEngine:
     def refresh_model_pool(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         body = payload or {}
         custom_eps = body.get("custom_endpoints") if isinstance(body.get("custom_endpoints"), list) else None
+        allow_cli = body.get("allow_cli") if isinstance(body.get("allow_cli"), bool) else None
+        exclude_expensive = body.get("exclude_expensive") if isinstance(body.get("exclude_expensive"), bool) else None
+        allow_non_magpie = body.get("allow_non_magpie") if isinstance(body.get("allow_non_magpie"), bool) else None
         with self._lock:
-            return self.model_pool.refresh_local_models(custom_endpoints=custom_eps, save=True)
+            if allow_cli is not None:
+                self.model_pool.auto_discover_allow_cli = allow_cli
+            if exclude_expensive is not None:
+                self.model_pool.auto_discover_exclude_expensive = exclude_expensive
+            if allow_non_magpie is not None:
+                self.model_pool.auto_discover_allow_non_magpie = allow_non_magpie
+            return self.model_pool.refresh_local_models(
+                custom_endpoints=custom_eps,
+                save=True,
+                allow_cli=allow_cli,
+                exclude_expensive=exclude_expensive,
+                allow_non_magpie=allow_non_magpie,
+            )
+
+    def preview_model_pool(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """无副作用实时预演策略/单模型/勾选变化后的三层 Agent 分配方案。"""
+        from model_library import normalize_pool_entry, resolve_all_layer_routing
+
+        body = payload or {}
+        with self._lock:
+            strategy = str(body.get("strategy") or self.model_pool.strategy)
+            if strategy not in ("free_diverse", "speed_first", "cli_first", "single_model"):
+                strategy = self.model_pool.strategy
+            single_model_id = (
+                str(body.get("single_model_id")).strip()
+                if isinstance(body.get("single_model_id"), str)
+                else self.model_pool.single_model_id
+            )
+            overrides = (
+                {str(k): str(v).strip() for k, v in body["overrides"].items() if str(v).strip()}
+                if isinstance(body.get("overrides"), dict)
+                else dict(self.model_pool.overrides)
+            )
+            if isinstance(body.get("models"), list):
+                preview_models = [normalize_pool_entry(m) for m in body["models"] if isinstance(m, dict)]
+            else:
+                preview_models = list(self.model_pool.models)
+            all_routing, diag = resolve_all_layer_routing(
+                preview_models,
+                strategy=strategy,
+                single_model_id=single_model_id,
+                overrides=overrides,
+            )
+            return {
+                "strategy": strategy,
+                "single_model_id": single_model_id,
+                "overrides": overrides,
+                "all_routing": all_routing,
+                "routing_by_layer": {
+                    "deliberation": [r for r in all_routing if r["layer"] == "deliberation"],
+                    "orchestrator": [r for r in all_routing if r["layer"] == "orchestrator"],
+                    "execution": [r for r in all_routing if r["layer"] == "execution"],
+                },
+                "diagnostics": diag,
+            }
 
     def apply_model_pool(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:

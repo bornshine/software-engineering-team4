@@ -82,7 +82,7 @@ test_mode:
   all_adapters_mock: false              # 离线演示 / CI / --mock 启动时置为 true
 
 model_pool:
-  auto_discover: true                   # 实时扫描本机网关；--mock 模式下自动关闭
-  auto_discover_allow_cli: false        # 真实测评硬约束：自动发现绝不纳入本地 CLI（codex/gemini/claude/agy）
-  exclude_expensive: true               # 只自动纳入本机 magpie 便宜/免费白名单档（排除 kimi-k3/step-5/glm-5.4 等贵模型）
-  auto_discover_allow_non_magpie: false # 只自动纳入 magpie HTTP 网关，不纳入 Ollama/LM Studio/自定义端点
+  auto_discover: true                   # 实时扫描本机网关与 CLI；--mock 模式下自动关闭
+  auto_discover_allow_cli: true         # 扫描本机 CLI（如 agy-cli / codex-cli / gemini-cli；可在前端随时开关）
+  exclude_expensive: false              # 展示本机 Magpie 全部模型（前端可一键勾选「仅看便宜档」）
+  auto_discover_allow_non_magpie: true  # 同时探测本机 Ollama / LM Studio / 自定义反代端点
