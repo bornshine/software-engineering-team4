@@ -82,3 +82,41 @@ execution_integration:
     audio_clip_peak_16bit: 32767
     require_real_e8: true
     deliverable_audit_at_e8: true
+
+# ============================================================================
+# v6 模块化架构编排配置
+# ============================================================================
+# 1) DAG 架构师：由大模型把策划文件拆成"多个模块 × 模块内小任务 × 跨模块联动 × XINTEG 联调检查点"。
+#    mode: api 走真实大模型；off 关闭（回退旧的 gdd_ref 分组）；mock/deterministic 仅用于测试。
+#    模型输出失败/不合规时会自动修复重试，仍失败则回退确定性分层分组，并记录在 architecture_plan.json.meta。
+dag_architect:
+  mode: api
+  enabled: true
+  provider: magpie
+  model: "auto/glm-5.4"
+  api_base: "http://127.0.0.1:3425/v1"
+  api_key_env: "MAGPIE_API_KEY"
+  timeout_sec: 120
+  max_tokens: 6144
+  temperature: 0.2
+  max_attempts: 1
+  max_repair_rounds: 2
+  fallback: deterministic
+  record_plan: true
+
+# 2) 减重（工作量裁减）：执行层报告时间不够时，按优先级/档位提出自动+待人工审批的减重方案。
+descoping:
+  enabled: true
+  max_descoped_ratio: 0.35
+  max_q0_ratio: 0.1
+  max_steps_per_task: 3          # Q3→Q2→Q1→Q0 逐档降，默认 2 步到不了 Q0；此处放开到 3
+  auto_priorities: ["P2"]
+  q0_requires_human: true
+  protect_core_below: "Q2"       # 核心模块任务不得降到 Q1/Q0
+  protected_kinds: ["TECH", "INTEG", "QA_FINAL"]
+
+# 3) 执行层职责委托：E1 顶层下发 delivery_directive（自检/合流/入库/回执契约）。
+delegation:
+  mode: delegated               # delegated: 下发交付指令；legacy: 仅旧行为
+  l2_keeps_e8_gate: true        # 过渡期 L2 仍保留 E8 独立验收；待执行层支持回执后再收紧
+  target_branch: main

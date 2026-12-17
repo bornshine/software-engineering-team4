@@ -1,4 +1,4 @@
-﻿const STAGES = [
+const STAGES = [
   { id: "DEV_STAGE_1", title: "阶段 1 · 工程搭建", sub: "基础架构" },
   { id: "DEV_STAGE_2", title: "阶段 2 · 并行制作", sub: "分项生产" },
   { id: "DEV_STAGE_3", title: "阶段 3 · 模块整合", sub: "联合测试" },
@@ -102,7 +102,7 @@ let isMockMode = true;
 let selectedTaskId = null;
 let selectedTaskDetail = null;
 let edgeMode = "all"; // all | focus | critical
-let dagViewMode = "topology"; // topology | swimlane
+let dagViewMode = "architecture"; // architecture | topology | swimlane
 let selectedGroupId = null;
 let topologyMeta = null;
 let topologyModel = null;
@@ -308,6 +308,7 @@ async function refreshSession() {
   if (loadedTopologyProjectId !== currentProjectId) {
     loadedTopologyProjectId = currentProjectId;
     selectedGroupId = null;
+    resetArchViewState();
   }
   await refreshModeAndEvidence();
   topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
@@ -1885,6 +1886,7 @@ function hoverTopologyNode(nodeId) {
 function renderTopology() {
   const wrap = document.getElementById("dag-canvas-wrap");
   if (!wrap) return;
+  wrap.classList.remove("arch-wrap");
   const model = deriveTopology(sessionData, executionOverview, topologyMeta);
   topologyModel = model;
   wrap.innerHTML = buildTopologyHtml(model, {
@@ -1937,15 +1939,28 @@ function renderTopology() {
 
 function renderDagView() {
   if (!sessionData) return;
+  if (dagViewMode === "architecture") {
+    // v6 架构视图（模块化 DAG）。旧项目没有 architecture 字段时自动回退旧拓扑渲染。
+    if (renderArchitecture()) {
+      setDagViewButtons("architecture");
+      return;
+    }
+    setDagViewButtons("topology");
+    renderTopology();
+    return;
+  }
   if (dagViewMode === "swimlane") {
+    setDagViewButtons("swimlane");
     renderDag();
     return;
   }
+  setDagViewButtons("topology");
   renderTopology();
 }
 
 function redrawActiveDagEdges() {
   if (!sessionData) return;
+  if (dagViewMode === "architecture") return; // 架构视图用 SVG 自身 viewBox 自适应，无需重绘
   if (dagViewMode === "topology") {
     if (topologyModel) {
       drawTopologyEdges(topologyModel, { edgeMode, selectedTaskId, selectedGroupId });
@@ -1958,6 +1973,7 @@ function redrawActiveDagEdges() {
 
 function renderDag() {
   const wrap = document.getElementById("dag-canvas-wrap");
+  if (wrap) wrap.classList.remove("arch-wrap");
   const tasks = Object.values(sessionData.tasks || {});
   const edges = sessionData.edges || [];
   const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
@@ -2703,7 +2719,8 @@ function bindStaticEvents() {
 
   document.querySelectorAll(".dag-view-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      dagViewMode = btn.getAttribute("data-dag-view") === "swimlane" ? "swimlane" : "topology";
+      const view = btn.getAttribute("data-dag-view");
+      dagViewMode = view === "swimlane" ? "swimlane" : view === "architecture" ? "architecture" : "topology";
       document.querySelectorAll(".dag-view-btn").forEach((b) => b.classList.toggle("active", b === btn));
       renderDagView();
     });
@@ -2984,6 +3001,1547 @@ function bindStaticEvents() {
   }
 }
 
+// ======================================================================
+// v6 架构视图（模块化 DAG 地图）：模块卡片 + 卡片内任务 + 跨模块关联边 + 联调节点
+// 纯原生 JS / SVG，无外部依赖；数据来自 topology.architecture（arch-view/v1）。
+// 旧项目没有 architecture 字段时由 renderDagView 自动回退到旧拓扑渲染。
+// ======================================================================
+const ARCH_TIER_ORDER = ["Q3", "Q2", "Q1", "Q0"];
+const ARCH_TIER_LABEL = { Q3: "完整交付", Q2: "轻度减重", Q1: "大幅减重", Q0: "延后/裁剪" };
+const ARCH_MODULE_STATE_LABEL = { DONE: "已完成", ACTIVE: "进行中", PARTIAL: "部分完成", PENDING: "未开始", EMPTY: "无任务" };
+const ARCH_LINK_STATUS_LABEL = { satisfied: "已满足", pending: "待联调", blocked: "受阻", unknown: "未知" };
+const ARCH_PROPOSAL_STATUS_LABEL = { pending: "待审批", approved: "已批准", rejected: "已驳回" };
+const ARCH_LINK_KINDS = ["contract", "arbitration", "dependency"];
+const ARCH_KIND_ZH = { contract: "契约", arbitration: "仲裁", dependency: "依赖" };
+const ARCH_IN_FLIGHT = new Set(["RUNNING", "WAITING_VERIFY", "WAITING_DECISION"]);
+const ARCH_ACTIVE_GROUP_STATUS = new Set(["DISPATCHED", "TECH_ACCEPTED", "MILESTONE_ACTIVE"]);
+const ARCH_SOURCE_LABEL = {
+  llm: "LLM 规划",
+  llm_repaired: "LLM 规划（已修复）",
+  deterministic: "确定性规划",
+  mock: "Mock 规划",
+  shadow_fallback: "影子回退规划",
+  unknown: "未知来源",
+};
+const ARCH_LAYOUT = {
+  cardW: 300, gapX: 28, gapY: 30, padX: 24, padY: 18,
+  headH: 84, headGap: 6, rowH: 30, collapsedH: 22, cardPadV: 20, footGap: 4, footH: 24,
+  xW: 248, xH: 118, xGapX: 20, xGapY: 18, bandTitleH: 28, bandGap: 30,
+  uW: 152, uH: 56, uGapX: 12, uGapY: 10,
+  zoomMin: 0.5, zoomMax: 1.6, zoomStep: 0.1,
+};
+const ARCH_CARD_BASE_H = ARCH_LAYOUT.cardPadV + ARCH_LAYOUT.headH + ARCH_LAYOUT.headGap + ARCH_LAYOUT.footGap + ARCH_LAYOUT.footH; // 138
+
+let archViewState = { focus: null, collapsed: {}, edgeKind: "all", zoom: 1, autoFit: true };
+
+function resetArchViewState() {
+  archViewState = { focus: null, collapsed: {}, edgeKind: "all", zoom: 1, autoFit: true };
+}
+
+function archArr(v) { return Array.isArray(v) ? v : []; }
+function archStr(v, fallback) {
+  if (v === null || v === undefined || v === "") return fallback === undefined ? "" : fallback;
+  return String(v);
+}
+function archNum(v, fallback) { const n = Number(v); return Number.isFinite(n) ? n : (fallback || 0); }
+function archTier(v) {
+  const t = String(v === null || v === undefined ? "" : v).trim().toUpperCase();
+  return ARCH_TIER_ORDER.includes(t) ? t : "Q3";
+}
+function archStateKey(v) {
+  const s = String(v === null || v === undefined ? "" : v).toUpperCase().replace(/[^A-Z0-9_]/g, "");
+  return s || "PENDING";
+}
+function archKindKey(kind) {
+  const k = String(kind === null || kind === undefined ? "" : kind).toLowerCase();
+  return ARCH_LINK_KINDS.includes(k) ? k : "other";
+}
+function archKindClass(kind) { return archKindKey(kind); }
+function archToneClass(state) { return "tone-" + archStateKey(state); }
+function archRound(v) { return Math.round(v * 10) / 10; }
+function archClamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function archShortId(id, maxLen) {
+  const s = String(id === null || id === undefined ? "" : id);
+  const m = maxLen || 14;
+  return s.length > m ? s.slice(0, m - 1) + "…" : s;
+}
+function archTextWidth(text, size) {
+  // 估算像素宽度（中文按 1em、ASCII 按 0.6em），仅用于标签底框。
+  const s = String(text === null || text === undefined ? "" : text);
+  let w = 0;
+  for (const ch of s) w += ch.charCodeAt(0) > 255 ? 1 : 0.6;
+  return w * size;
+}
+
+// ---------- 归一化：后端 arch-view/v1 → 前端容错模型 ----------
+
+function normalizeArchTask(raw, moduleId) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const tid = archStr(r.task_id, "");
+  const state = archStateKey(r.state);
+  const tier = archTier(r.quality_tier);
+  const skip = r.skip && typeof r.skip === "object" ? r.skip : {};
+  const done = r.done === true || state === "SUCCEEDED" || skip.waiver === true;
+  return {
+    task_id: tid,
+    title: archStr(r.title, tid),
+    kind: archStr(r.kind, ""),
+    role: archStr(r.role, ""),
+    priority: archStr(r.priority, ""),
+    state,
+    state_zh: archStr(r.state_zh, state),
+    quality_tier: tier,
+    quality_tier_label: ARCH_TIER_LABEL[tier],
+    descoped: r.descoped === true || tier !== "Q3",
+    group_id: r.group_id === null || r.group_id === undefined || r.group_id === "" ? null : String(r.group_id),
+    group_status: archStr(r.group_status, ""),
+    in_flight: r.in_flight === true || ARCH_IN_FLIGHT.has(state),
+    done,
+    failed: r.failed === true || state === "FAILED",
+    blocked: r.blocked === true || state === "BLOCKED",
+    blocked_by: archArr(r.blocked_by).map(String),
+    depends_on: archArr(r.depends_on).map(String),
+    estimate_hours: Number.isFinite(Number(r.estimate_hours)) ? Number(r.estimate_hours) : null,
+    gdd_ref: archStr(r.gdd_ref, ""),
+    dev_stage: archStr(r.dev_stage, ""),
+    is_xintegr: r.is_xintegr === true,
+    skip_waiver: skip.waiver === true,
+    skip_reason: archStr(skip.reason, ""),
+    micro_steps: archArr(r.micro_steps).map(String),
+    substeps: archArr(r.substeps).map(String),
+    acceptance_focus: archArr(r.acceptance_focus).map(String),
+    rationale: archStr(r.rationale, ""),
+    module_id: moduleId || null,
+    raw: r,
+  };
+}
+
+function archDeriveModuleState(total, done, running, failed, activeGroup) {
+  if (!total) return "EMPTY";
+  if (done >= total) return "DONE";
+  if (running > 0 || activeGroup > 0 || (done > 0 && failed === 0)) return "ACTIVE";
+  if (done > 0 || failed > 0) return "PARTIAL";
+  return "PENDING";
+}
+
+function normalizeArchModule(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const rawTasks = archArr(r.tasks).filter((t) => t && typeof t === "object");
+  const byId = new Map(rawTasks.map((t) => [String(t.task_id), t]));
+  const ids = archArr(r.task_ids).map(String).filter(Boolean);
+  if (!ids.length) for (const t of rawTasks) if (t.task_id) ids.push(String(t.task_id));
+  const seen = new Set();
+  const tasks = [];
+  for (const tid of ids) {
+    if (seen.has(tid)) continue;
+    seen.add(tid);
+    const t = byId.get(tid);
+    if (t) tasks.push(normalizeArchTask(t, archStr(r.module_id, "")));
+    else {
+      tasks.push(normalizeArchTask({ task_id: tid, title: tid, state: "MISSING", state_zh: "未找到" }, archStr(r.module_id, "")));
+    }
+  }
+  const total = tasks.length;
+  const done = tasks.filter((t) => t.done).length;
+  const running = tasks.filter((t) => t.in_flight).length;
+  const failed = tasks.filter((t) => t.failed).length;
+  const blocked = tasks.filter((t) => t.blocked).length;
+  const descoped = tasks.filter((t) => t.descoped).length;
+  let state = archStateKey(r.state);
+  if (!["DONE", "ACTIVE", "PARTIAL", "PENDING", "EMPTY"].includes(state)) {
+    state = archDeriveModuleState(total, done, running, failed, 0);
+  }
+  let progress = Number(r.progress_pct);
+  if (!Number.isFinite(progress)) progress = total ? Math.round((done / total) * 100) : 0;
+  const module_id = archStr(r.module_id, `M${String(index + 1).padStart(2, "0")}`);
+  // 后端 architecture 视图给 group_ids:[...] + group_status:{gid: status}；旧/手写数据可能给 groups:[{group_id}]。
+  // 两者都兼容，并在缺失时从任务自身的 group_id 兜底，保证模块卡片能显示真实执行组而不是误报「未入执行组」。
+  const rawGroups = archArr(r.groups).map((g) => (typeof g === "string" ? g : archStr(g && g.group_id, ""))).filter(Boolean);
+  const rawGroupIds = archArr(r.group_ids).map(String).filter(Boolean);
+  const taskGroups = tasks.map((t) => t.group_id).filter(Boolean);
+  const groupIds = Array.from(new Set([...rawGroups, ...rawGroupIds, ...taskGroups]));
+  const gsMap = r.group_status && typeof r.group_status === "object" && !Array.isArray(r.group_status) ? r.group_status : {};
+  const liveGroups = groupIds.filter((gid) => ARCH_ACTIVE_GROUP_STATUS.has(String(gsMap[gid] || "").toUpperCase()));
+  const groupStatusText = typeof r.group_status === "string" ? r.group_status : "";
+  const xintegrIds = archArr(r.xintegr_ids).map(String).filter(Boolean);
+  return {
+    module_id,
+    title: archStr(r.title, module_id),
+    gdd_ref: archStr(r.gdd_ref, ""),
+    pillar: archStr(r.pillar, ""),
+    priority: archStr(r.priority, ""),
+    core: r.core === true,
+    summary: archStr(r.summary, ""),
+    state,
+    total,
+    done,
+    running,
+    failed,
+    blocked,
+    descoped,
+    progress_pct: archClamp(Math.round(progress), 0, 100),
+    task_ids: tasks.map((t) => t.task_id),
+    tasks,
+    groups: groupIds,
+    group_ids: groupIds,
+    live_groups: liveGroups,
+    group_status: groupStatusText,
+    group_status_map: gsMap,
+    xintegr_ids: xintegrIds,
+    raw: r,
+  };
+}
+
+function normalizeArchXintegr(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const node_id = archStr(r.node_id, `XINTEG-${index + 1}`);
+  const triggers = archArr(r.triggers).filter((t) => t && typeof t === "object").map((t) => ({
+    task_id: archStr(t.task_id, ""),
+    title: archStr(t.title, ""),
+    state: archStateKey(t.state),
+    done: t.done === true || archStateKey(t.state) === "SUCCEEDED",
+  }));
+  const state = archStateKey(r.state);
+  return {
+    node_id,
+    title: archStr(r.title, node_id),
+    module_ids: archArr(r.module_ids).map(String).filter(Boolean),
+    canonical_module_ids: [],
+    trigger_task_ids: archArr(r.trigger_task_ids).map(String).filter(Boolean),
+    triggers,
+    state,
+    state_zh: archStr(r.state_zh, state),
+    status_zh: archStr(r.status_zh, state),
+    symbols: archArr(r.symbols).map(String),
+    checks: archArr(r.checks).map(String),
+    rationale: archStr(r.rationale, ""),
+    depends_on: archArr(r.depends_on).map(String),
+    group_id: r.group_id === null || r.group_id === undefined || r.group_id === "" ? null : String(r.group_id),
+    gdd_refs: archArr(r.gdd_refs).map(String),
+    total: archNum(r.total, 0),
+    done: archNum(r.done, 0),
+    running: archNum(r.running, 0),
+    failed: archNum(r.failed, 0),
+    raw: r,
+  };
+}
+
+function normalizeArchLink(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const kind = archStr(r.kind, "dependency").toLowerCase() || "dependency";
+  const status = ["satisfied", "pending", "blocked", "unknown"].includes(String(r.status || "")) ? String(r.status) : "unknown";
+  return {
+    link_id: archStr(r.link_id, `XL-${String(index + 1).padStart(3, "0")}`),
+    from_task: archStr(r.from_task, ""),
+    to_task: archStr(r.to_task, ""),
+    from_module: archStr(r.from_module, ""),
+    to_module: archStr(r.to_module, ""),
+    kind,
+    symbols: archArr(r.symbols).map(String),
+    rationale: archStr(r.rationale, ""),
+    hard: r.hard === true || (r.hard !== false && kind === "dependency"),
+    status,
+    status_zh: archStr(r.status_zh, ARCH_LINK_STATUS_LABEL[status] || status),
+    from_state: archStr(r.from_state, "MISSING"),
+    to_state: archStr(r.to_state, "MISSING"),
+  };
+}
+
+function normalizeArchProposal(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const status = ["pending", "approved", "rejected"].includes(String(r.status || "")) ? String(r.status) : "pending";
+  const changes = archArr(r.changes).filter((c) => c && typeof c === "object").map((c) => ({
+    task_id: archStr(c.task_id, ""),
+    from_tier: archTier(c.from_tier),
+    to_tier: archTier(c.to_tier),
+    reason: archStr(c.reason || c.note || c.rationale || c.detail, ""),
+    hours_factor: c.hours_factor === null || c.hours_factor === undefined ? null : c.hours_factor,
+  }));
+  const taskIds = Array.from(new Set([...archArr(r.task_ids).map(String), ...changes.map((c) => c.task_id)].filter(Boolean)));
+  return {
+    proposal_id: archStr(r.proposal_id, `PROP-${String(index + 1).padStart(3, "0")}`),
+    status,
+    status_zh: archStr(r.status_zh, ARCH_PROPOSAL_STATUS_LABEL[status] || status),
+    changes,
+    task_ids: taskIds,
+    change_count: changes.length,
+    authorization: archStr(r.authorization, ""),
+    rationale: archStr(r.rationale || r.reason || r.summary || "", ""),
+  };
+}
+
+function resolveArchModuleId(arch, ref) {
+  const s = archStr(ref, "");
+  if (!s || !arch || !Array.isArray(arch.modules)) return "";
+  const hit = arch.modules.find((m) => m.module_id === s || (m.gdd_ref && m.gdd_ref === s));
+  return hit ? hit.module_id : "";
+}
+
+function archXintegrModuleIds(arch, x) {
+  const out = [];
+  const push = (id) => { if (id && !out.includes(id)) out.push(id); };
+  for (const ref of archArr(x.module_ids)) push(resolveArchModuleId(arch, ref));
+  for (const ref of archArr(x.canonical_module_ids)) push(resolveArchModuleId(arch, ref));
+  if (arch && Array.isArray(arch.modules)) {
+    for (const tid of archArr(x.trigger_task_ids)) {
+      const mod = arch.modules.find((m) => m.task_ids.includes(tid));
+      if (mod) push(mod.module_id);
+    }
+  }
+  return out;
+}
+
+function archLegacyNodes(arch) {
+  const xIds = new Set(archArr(arch.xintegr).map((x) => x.node_id));
+  return archArr(arch.unassigned).filter((t) => !xIds.has(t.task_id));
+}
+
+// 数据来源：GET /api/projects/{pid}/topology 响应体——本项目读取 topologyMeta.architecture
+// （即接口返回的 data.architecture，arch-view/v1）；旧项目没有该字段时返回 null 回退旧视图。
+function normalizeArchitecture(topologyMeta, sessionData) {
+  const raw = topologyMeta && typeof topologyMeta === "object" ? topologyMeta.architecture : null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawModules = archArr(raw.modules).filter((m) => m && typeof m === "object");
+  if (!rawModules.length) return null;
+
+  const modules = [];
+  const usedIds = new Set();
+  rawModules.forEach((rm, i) => {
+    const mod = normalizeArchModule(rm, i);
+    let mid = mod.module_id;
+    let n = 2;
+    while (usedIds.has(mid)) { mid = `${mod.module_id}-${n}`; n += 1; }
+    usedIds.add(mid);
+    mod.module_id = mid;
+    mod.tasks.forEach((t) => { t.module_id = mid; });
+    modules.push(mod);
+  });
+
+  const xintegr = archArr(raw.xintegr).filter((x) => x && typeof x === "object").map(normalizeArchXintegr).filter((x) => x.node_id);
+  const crossLinks = archArr(raw.cross_links).filter((l) => l && typeof l === "object").map(normalizeArchLink).filter((l) => l.from_task || l.to_task);
+  const unassigned = archArr(raw.unassigned).filter((t) => t && typeof t === "object").map((t) => normalizeArchTask(t, null));
+
+  // 防御：实时 session 里存在、但视图任何位置都没放的任务，补进兼容节点，绝不丢任务。
+  if (sessionData && sessionData.tasks && typeof sessionData.tasks === "object") {
+    const seen = new Set();
+    for (const m of modules) for (const t of m.tasks) seen.add(t.task_id);
+    for (const t of unassigned) seen.add(t.task_id);
+    for (const x of xintegr) seen.add(x.node_id);
+    for (const tid of Object.keys(sessionData.tasks)) {
+      if (seen.has(tid)) continue;
+      const live = sessionData.tasks[tid] || {};
+      const isX = String(tid).toUpperCase().startsWith("XINTEG") || String(live.kind || "").toUpperCase() === "XINTEG";
+      unassigned.push(normalizeArchTask({
+        task_id: tid, title: live.title || tid, kind: live.kind || "", role: live.role || "",
+        priority: live.priority || "", state: live.state || "PENDING", depends_on: live.depends_on || [],
+        estimate_hours: live.estimate_hours, gdd_ref: live.gdd_ref, dev_stage: live.dev_stage,
+        is_xintegr: isX,
+        group_id: live.group_id || null, quality_tier: live.quality_tier || "Q3",
+      }, null));
+    }
+  }
+
+  // 联调节点 → 规范模块（module_id 或 gdd_ref 引用都能解析；再按触发器任务归属补充）
+  for (const x of xintegr) {
+    x.canonical_module_ids = archXintegrModuleIds({ modules }, x);
+    if (!x.triggers.length) {
+      x.triggers = x.trigger_task_ids.map((tid) => {
+        const live = sessionData && sessionData.tasks ? sessionData.tasks[tid] : null;
+        return {
+          task_id: tid, title: live ? String(live.title || "") : "",
+          state: live ? archStateKey(live.state) : "MISSING",
+          done: Boolean(live && (archStateKey(live.state) === "SUCCEEDED" || (live.skip && live.skip.waiver === true))),
+        };
+      });
+    }
+    x.total = x.trigger_task_ids.length;
+    x.done = x.triggers.filter((t) => t.done).length;
+    x.running = x.triggers.filter((t) => ARCH_IN_FLIGHT.has(t.state)).length;
+    x.failed = x.triggers.filter((t) => t.state === "FAILED").length;
+  }
+  for (const m of modules) {
+    const hit = xintegr
+      .filter((x) => x.canonical_module_ids.includes(m.module_id) || x.trigger_task_ids.some((tid) => m.task_ids.includes(tid)))
+      .map((x) => x.node_id);
+    m.xintegr_ids = Array.from(new Set([...m.xintegr_ids, ...hit]));
+  }
+
+  const allTasks = [...modules.flatMap((m) => m.tasks), ...unassigned];
+
+  // 质量档：后端给出 tiers；缺失时按任务 quality_tier 反推。
+  const rawTiers = raw.tiers && typeof raw.tiers === "object" ? raw.tiers : {};
+  const tiers = {};
+  for (const tier of ARCH_TIER_ORDER) {
+    const pool = allTasks.filter((t) => t.quality_tier === tier).map((t) => t.task_id);
+    const rt = rawTiers[tier] && typeof rawTiers[tier] === "object" ? rawTiers[tier] : null;
+    const rawIds = rt ? archArr(rt.task_ids).map(String) : [];
+    const rawCount = rt && Number.isFinite(Number(rt.count)) ? Number(rt.count) : null;
+    const count = rawCount === null ? pool.length : rawCount;
+    const ids = Array.from(new Set([...pool, ...rawIds]));
+    // 借 tiers.task_ids 修正任务上的档位标记（弱数据兜底）
+    for (const tid of ids) {
+      const t = allTasks.find((x) => x.task_id === tid);
+      if (t && t.quality_tier === "Q3" && tier !== "Q3") {
+        t.quality_tier = tier;
+        t.quality_tier_label = ARCH_TIER_LABEL[tier];
+        t.descoped = true;
+      }
+    }
+    tiers[tier] = {
+      tier,
+      label: (rt && archStr(rt.label, ARCH_TIER_LABEL[tier])) || ARCH_TIER_LABEL[tier],
+      count,
+      task_ids: ids,
+    };
+  }
+
+  const rawDesc = raw.descoping && typeof raw.descoping === "object" ? raw.descoping : {};
+  const proposals = archArr(rawDesc.proposals).map(normalizeArchProposal);
+  const pendingProposals = proposals.filter((p) => p.status === "pending");
+  const descopedTasks = allTasks.filter((t) => t.descoped);
+  const descopedCountRaw = Number(rawDesc.descoped_count);
+  const descopedCount = Number.isFinite(descopedCountRaw) ? descopedCountRaw : descopedTasks.length;
+  const pendingRaw = Number(rawDesc.pending_count);
+  const pendingCount = Number.isFinite(pendingRaw) ? pendingRaw : pendingProposals.length;
+  const descoping = {
+    active: rawDesc.active === true || descopedCount > 0 || proposals.length > 0 || Object.keys(rawDesc).length > 0,
+    descoped_count: descopedCount,
+    pending_count: pendingCount,
+    proposals,
+    summary: rawDesc.summary && typeof rawDesc.summary === "object" ? rawDesc.summary : {},
+    tiers: rawDesc.tiers && typeof rawDesc.tiers === "object" ? rawDesc.tiers : {},
+  };
+
+  const arbitration = archArr(raw.arbitration).filter((a) => a && typeof a === "object").map((a) => ({
+    participants: archArr(a.participants).map(String),
+    module_ids: archArr(a.module_ids).map(String),
+    constraint: archStr(a.constraint, ""),
+    source: archStr(a.source, ""),
+  }));
+
+  const xintegrDone = xintegr.filter((x) => x.state === "SUCCEEDED").length;
+  const stats = {
+    modules_total: modules.length,
+    modules_done: modules.filter((m) => m.state === "DONE").length,
+    modules_active: modules.filter((m) => m.state === "ACTIVE").length,
+    modules_partial: modules.filter((m) => m.state === "PARTIAL").length,
+    modules_pending: modules.filter((m) => m.state === "PENDING").length,
+    modules_empty: modules.filter((m) => m.state === "EMPTY").length,
+    tasks_total: allTasks.length,
+    tasks_done: allTasks.filter((t) => t.done).length,
+    tasks_running: allTasks.filter((t) => t.in_flight).length,
+    tasks_failed: allTasks.filter((t) => t.failed).length,
+    xintegr_total: xintegr.length,
+    xintegr_done: xintegrDone,
+    descoped_tasks: descopedCount,
+    unassigned_total: unassigned.length,
+    missing_tasks: [...modules.flatMap((m) => m.tasks), ...unassigned].filter((t) => t.state === "MISSING").length,
+    cross_link_count: crossLinks.length,
+    arbitration_count: arbitration.length,
+  };
+
+  return {
+    schema_version: archStr(raw.schema_version, "arch-view/v1"),
+    source: archStr(raw.source, "unknown"),
+    arch_schema_version: archStr(raw.arch_schema_version, ""),
+    strategy_summary: archStr(raw.strategy_summary, ""),
+    project_id: archStr(raw.project_id, ""),
+    spec_version: archStr(raw.spec_version, ""),
+    fallback_reason: raw.fallback_reason ? String(raw.fallback_reason) : null,
+    risks: archArr(raw.risks).map(String),
+    modules,
+    unassigned,
+    xintegr,
+    cross_links: crossLinks,
+    arbitration,
+    tiers,
+    descoping,
+    stats,
+  };
+}
+
+// ---------- 跨模块关联聚合 + 分层布局 + 边几何 ----------
+
+function aggregateArchLinks(arch) {
+  const groups = [];
+  const index = new Map();
+  for (const link of archArr(arch.cross_links)) {
+    const fm = resolveArchModuleId(arch, link.from_module) || resolveArchModuleId(arch, (arch.modules.find((m) => m.task_ids.includes(link.from_task)) || {}).module_id);
+    const tm = resolveArchModuleId(arch, link.to_module) || resolveArchModuleId(arch, (arch.modules.find((m) => m.task_ids.includes(link.to_task)) || {}).module_id);
+    if (!fm || !tm || fm === tm) continue;
+    const key = `${fm}→${tm}`;
+    let agg = index.get(key);
+    if (!agg) {
+      agg = {
+        id: `arch-link-${index.size + 1}`, from_module: fm, to_module: tm, links: [],
+        kinds: [], symbols: [], hard: false, count: 0, label: "", status: "unknown", status_zh: ARCH_LINK_STATUS_LABEL.unknown,
+      };
+      index.set(key, agg);
+      groups.push(agg);
+    }
+    agg.links.push(link);
+    const k = archKindKey(link.kind);
+    if (!agg.kinds.includes(k)) agg.kinds.push(k);
+    for (const s of link.symbols) if (!agg.symbols.includes(s)) agg.symbols.push(s);
+    if (link.hard) agg.hard = true;
+  }
+  for (const agg of groups) {
+    agg.count = agg.links.length;
+    agg.label = agg.kinds.join("/");
+    if (agg.links.some((l) => l.status === "blocked")) agg.status = "blocked";
+    else if (agg.links.some((l) => l.status === "pending")) agg.status = "pending";
+    else if (agg.links.every((l) => l.status === "satisfied")) agg.status = "satisfied";
+    else agg.status = "unknown";
+    agg.status_zh = ARCH_LINK_STATUS_LABEL[agg.status] || agg.status;
+  }
+  return groups;
+}
+
+function computeArchLayers(modules, aggEdges) {
+  const layers = new Map();
+  modules.forEach((m) => layers.set(m.module_id, 0));
+  const ids = new Set(modules.map((m) => m.module_id));
+  // 仅按真实依赖（dependency）分层；contract / arbitration 是横向关联，不参与层级。
+  const depEdges = archArr(aggEdges).filter((e) => e.kinds.includes("dependency") && ids.has(e.from_module) && ids.has(e.to_module) && e.from_module !== e.to_module);
+  for (let pass = 0; pass < modules.length; pass++) {
+    let changed = false;
+    for (const e of depEdges) {
+      const cand = Math.min(modules.length, (layers.get(e.from_module) || 0) + 1);
+      if (cand > (layers.get(e.to_module) || 0)) { layers.set(e.to_module, cand); changed = true; }
+    }
+    if (!changed) break;
+  }
+  return layers;
+}
+
+function archColumnCount(n) {
+  if (n <= 1) return 1;
+  if (n <= 2) return n;
+  if (n <= 4) return 2;
+  if (n <= 9) return 3;
+  return 4;
+}
+
+function archModuleHeight(mod, collapsed) {
+  const rows = collapsed || !mod.tasks.length ? ARCH_LAYOUT.collapsedH : mod.tasks.length * ARCH_LAYOUT.rowH;
+  return ARCH_CARD_BASE_H + rows;
+}
+
+function computeArchLayout(arch, opts) {
+  const o = opts || {};
+  const collapsed = o.collapsed || {};
+  const L = ARCH_LAYOUT;
+  const aggEdges = o.aggEdges || aggregateArchLinks(arch);
+  const layers = computeArchLayers(arch.modules, aggEdges);
+  const planIndex = new Map(arch.modules.map((m, i) => [m.module_id, i]));
+  const pinned = o.order && o.order.length ? o.order : null;
+  const sorted = [...arch.modules].sort((a, b) => {
+    if (pinned) {
+      const ia = pinned.indexOf(a.module_id); const ib = pinned.indexOf(b.module_id);
+      if (ia !== ib) return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib);
+    }
+    return ((layers.get(a.module_id) || 0) - (layers.get(b.module_id) || 0))
+      || ((planIndex.get(a.module_id) || 0) - (planIndex.get(b.module_id) || 0));
+  });
+  const cols = archColumnCount(sorted.length);
+  const rowHeights = [];
+  const rowOf = new Map();
+  sorted.forEach((m, i) => {
+    const r = Math.floor(i / cols);
+    rowOf.set(m.module_id, r);
+    rowHeights[r] = Math.max(rowHeights[r] || 0, archModuleHeight(m, Boolean(collapsed[m.module_id])));
+  });
+  const rowY = [];
+  let cursorY = L.padY;
+  for (let r = 0; r < rowHeights.length; r++) { rowY.push(cursorY); cursorY += rowHeights[r] + L.gapY; }
+  const modulesBottom = rowHeights.length ? rowY[rowHeights.length - 1] + rowHeights[rowHeights.length - 1] : L.padY;
+  const worldW = L.padX * 2 + cols * L.cardW + (cols - 1) * L.gapX;
+  const pos = new Map();
+  sorted.forEach((m, i) => {
+    const col = i % cols; const row = rowOf.get(m.module_id);
+    pos.set(m.module_id, {
+      module_id: m.module_id, x: L.padX + col * (L.cardW + L.gapX), y: rowY[row], w: L.cardW,
+      h: archModuleHeight(m, Boolean(collapsed[m.module_id])), layer: layers.get(m.module_id) || 0, col, row,
+    });
+  });
+
+  let nextY = modulesBottom;
+  let xBand = null;
+  const xintegrRects = [];
+  const xList = archArr(arch.xintegr);
+  if (xList.length) {
+    const xCols = Math.max(1, Math.floor((worldW - L.padX * 2 + L.xGapX) / (L.xW + L.xGapX)));
+    const bandY = modulesBottom + L.bandGap;
+    const cardsY = bandY + L.bandTitleH;
+    const rows = Math.ceil(xList.length / xCols);
+    xList.forEach((x, i) => {
+      xintegrRects.push({
+        node_id: x.node_id, x: L.padX + (i % xCols) * (L.xW + L.xGapX),
+        y: cardsY + Math.floor(i / xCols) * (L.xH + L.xGapY), w: L.xW, h: L.xH,
+      });
+    });
+    xBand = { y: bandY, titleY: bandY, cardsY, cols: xCols, rows };
+    nextY = cardsY + rows * L.xH + (rows - 1) * L.xGapY;
+  }
+
+  let uBand = null;
+  const uRects = [];
+  const legacyNodes = archLegacyNodes(arch);
+  if (legacyNodes.length) {
+    const uCols = Math.max(1, Math.floor((worldW - L.padX * 2 + L.uGapX) / (L.uW + L.uGapX)));
+    const bandY = nextY + L.bandGap;
+    const cardsY = bandY + L.bandTitleH;
+    const rows = Math.ceil(legacyNodes.length / uCols);
+    legacyNodes.forEach((t, i) => {
+      uRects.push({
+        task_id: t.task_id, x: L.padX + (i % uCols) * (L.uW + L.uGapX),
+        y: cardsY + Math.floor(i / uCols) * (L.uH + L.uGapY), w: L.uW, h: L.uH,
+      });
+    });
+    uBand = { y: bandY, titleY: bandY, cardsY, cols: uCols, rows };
+    nextY = cardsY + rows * L.uH + (rows - 1) * L.uGapY;
+  }
+
+  const worldH = Math.max(200, nextY + L.padY);
+  return {
+    cols, width: worldW, height: worldH, padX: L.padX, padY: L.padY,
+    modules: arch.modules.map((m) => pos.get(m.module_id)),
+    ordering: sorted.map((m) => m.module_id),
+    xintegr: xintegrRects,
+    unassigned: uRects,
+    legacy_nodes: legacyNodes,
+    bands: { xintegr: xBand, unassigned: uBand },
+    modulesBottom, layers,
+  };
+}
+
+function archChooseSides(a, b) {
+  const dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  const dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  if (b.y >= a.y + a.h * 0.7 && Math.abs(dx) < Math.max(a.w, b.w) * 0.6) return ["bottom", "top"];
+  if (a.y >= b.y + b.h * 0.7 && Math.abs(dx) < Math.max(a.w, b.w) * 0.6) return ["top", "bottom"];
+  if (Math.abs(dx) >= Math.abs(dy) * 0.35) return dx >= 0 ? ["right", "left"] : ["left", "right"];
+  return dy >= 0 ? ["bottom", "top"] : ["top", "bottom"];
+}
+
+function archAnchor(rect, side, idx, count) {
+  const c = Math.max(1, count || 1);
+  const f = (idx + 1) / (c + 1);
+  if (side === "left") return { x: rect.x, y: rect.y + rect.h * f };
+  if (side === "right") return { x: rect.x + rect.w, y: rect.y + rect.h * f };
+  if (side === "top") return { x: rect.x + rect.w * f, y: rect.y };
+  return { x: rect.x + rect.w * f, y: rect.y + rect.h };
+}
+
+function archEdgeGeometry(p0, s0, p1, s1) {
+  const dx = p1.x - p0.x;
+  const dy = p1.y - p0.y;
+  const kx = archClamp(Math.abs(dx) * 0.45, 36, 130);
+  const ky = archClamp(Math.abs(dy) * 0.5, 26, 96);
+  const offX = (side, k) => (side === "right" ? k : side === "left" ? -k : 0);
+  const offY = (side, k) => (side === "bottom" ? k : side === "top" ? -k : 0);
+  const c1 = { x: p0.x + offX(s0, kx), y: p0.y + offY(s0, ky) };
+  const c2 = { x: p1.x + offX(s1, kx), y: p1.y + offY(s1, ky) };
+  const r = (v) => Math.round(v * 10) / 10;
+  return {
+    path: `M ${r(p0.x)} ${r(p0.y)} C ${r(c1.x)} ${r(c1.y)}, ${r(c2.x)} ${r(c2.y)}, ${r(p1.x)} ${r(p1.y)}`,
+    mid: { x: r((p0.x + 3 * c1.x + 3 * c2.x + p1.x) / 8), y: r((p0.y + 3 * c1.y + 3 * c2.y + p1.y) / 8) },
+  };
+}
+
+function buildArchEdges(arch, layout, aggEdges, opts) {
+  const o = opts || {};
+  const agg = aggEdges || aggregateArchLinks(arch);
+  const moduleRects = new Map(layout.modules.map((r) => [r.module_id, r]));
+  const plans = [];
+  for (const a of agg) {
+    const ra = moduleRects.get(a.from_module);
+    const rb = moduleRects.get(a.to_module);
+    if (!ra || !rb || ra === rb) continue;
+    const sides = archChooseSides(ra, rb);
+    plans.push({ agg: a, a: ra, b: rb, sides });
+  }
+  const usage = new Map();
+  for (const p of plans) {
+    for (const [rect, side] of [[p.a, p.sides[0]], [p.b, p.sides[1]]]) {
+      const k = rect.module_id + "|" + side;
+      usage.set(k, (usage.get(k) || 0) + 1);
+    }
+  }
+  const seen = new Map();
+  return plans.map((p) => {
+    const k0 = p.a.module_id + "|" + p.sides[0];
+    const i0 = seen.get(k0) || 0; seen.set(k0, i0 + 1);
+    const k1 = p.b.module_id + "|" + p.sides[1];
+    const i1 = seen.get(k1) || 0; seen.set(k1, i1 + 1);
+    const p0 = archAnchor(p.a, p.sides[0], i0, usage.get(k0) || 1);
+    const p1 = archAnchor(p.b, p.sides[1], i1, usage.get(k1) || 1);
+    const geo = archEdgeGeometry(p0, p.sides[0], p1, p.sides[1]);
+    return {
+      id: p.agg.id, agg: p.agg, from: p.a.module_id, to: p.b.module_id,
+      fromSide: p.sides[0], toSide: p.sides[1], p0, p1, path: geo.path, mid: geo.mid,
+    };
+  });
+}
+
+function buildArchXEdges(arch, layout) {
+  const moduleRects = new Map(layout.modules.map((r) => [r.module_id, r]));
+  const xRects = new Map(layout.xintegr.map((r) => [r.node_id, r]));
+  const out = [];
+  const modBottomUse = new Map();
+  const xTopUse = new Map();
+  const rows = [];
+  for (const x of archArr(arch.xintegr)) {
+    const xr = xRects.get(x.node_id);
+    if (!xr) continue;
+    const mids = archXintegrModuleIds(arch, x).filter((id) => moduleRects.has(id));
+    for (const mid of mids) rows.push({ x, xr, mid, mr: moduleRects.get(mid) });
+  }
+  const xCounts = new Map();
+  for (const row of rows) xCounts.set(row.x.node_id, (xCounts.get(row.x.node_id) || 0) + 1);
+  const xSeen = new Map();
+  for (const row of rows) {
+    const mi = modBottomUse.get(row.mid) || 0; modBottomUse.set(row.mid, mi + 1);
+    const xi = xSeen.get(row.x.node_id) || 0; xSeen.set(row.x.node_id, xi + 1);
+    // 模块底边锚点：该模块所有联调边均分（先统计总数）
+    const totalMod = rows.filter((r) => r.mid === row.mid).length;
+    const totalX = xCounts.get(row.x.node_id) || 1;
+    const a0 = archAnchor(row.mr, "bottom", mi, totalMod);
+    const a1 = archAnchor(row.xr, "top", xi, totalX);
+    const geo = archEdgeGeometry(a0, "bottom", a1, "top");
+    out.push({ module_id: row.mid, node_id: row.x.node_id, path: geo.path, mid: geo.mid, p0: a0, p1: a1 });
+  }
+  return out;
+}
+
+// ---------- 查找与聚焦 ----------
+
+function archFindModule(arch, mid) { return archArr(arch.modules).find((m) => m.module_id === mid) || null; }
+function archFindXintegr(arch, nid) { return archArr(arch.xintegr).find((x) => x.node_id === nid) || null; }
+function archFindTask(arch, tid) {
+  if (!tid) return null;
+  for (const m of archArr(arch.modules)) {
+    const t = m.tasks.find((x) => x.task_id === tid);
+    if (t) return t;
+  }
+  return archArr(arch.unassigned).find((t) => t.task_id === tid) || null;
+}
+function archTaskModuleId(arch, tid) {
+  const m = archArr(arch.modules).find((mod) => mod.task_ids.includes(tid));
+  return m ? m.module_id : "";
+}
+function archFocusModules(arch, aggEdges, xEdges, focus) {
+  if (!focus || !focus.type || !focus.id) return null;
+  const set = new Set();
+  const addMod = (id) => { if (id) set.add(id); };
+  const addForModule = (mid) => {
+    if (!mid) return;
+    addMod(mid);
+    for (const e of archArr(aggEdges)) {
+      if (e.from_module === mid) addMod(e.to_module);
+      if (e.to_module === mid) addMod(e.from_module);
+    }
+    for (const x of archArr(arch.xintegr)) {
+      const mids = archXintegrModuleIds(arch, x);
+      if (mids.includes(mid)) mids.forEach(addMod);
+    }
+  };
+  if (focus.type === "module") addForModule(focus.id);
+  else if (focus.type === "task") {
+    const modId = archTaskModuleId(arch, focus.id);
+    if (modId) addForModule(modId);
+    for (const x of archArr(arch.xintegr)) {
+      if (x.node_id === focus.id || x.trigger_task_ids.includes(focus.id)) archXintegrModuleIds(arch, x).forEach(addMod);
+    }
+  } else if (focus.type === "xinteg") {
+    const x = archFindXintegr(arch, focus.id);
+    if (x) archXintegrModuleIds(arch, x).forEach(addForModule);
+  } else if (focus.type === "link") {
+    const e = archArr(aggEdges).find((a) => a.id === focus.id);
+    if (e) { addForModule(e.from_module); addForModule(e.to_module); }
+  }
+  return set.size ? set : null;
+}
+
+// ---------- 详情面板 ----------
+
+function archModuleChipHtml(arch, mid) {
+  const m = archFindModule(arch, mid);
+  if (!m) return `<span class="arch-chip arch-chip-ghost">${esc(mid || "?")}</span>`;
+  return `<button type="button" class="arch-chip arch-mod-chip state-${m.state}" data-arch-focus-module="${esc(m.module_id)}" title="聚焦模块 ${esc(m.module_id)} ${esc(m.title)}">${esc(m.module_id)} · ${esc(m.title)}</button>`;
+}
+
+function archLinkRowHtml(link) {
+  const k = archKindClass(link.kind);
+  const syms = link.symbols.length
+    ? link.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("")
+    : `<span class="arch-muted">无 symbol</span>`;
+  const st = ["satisfied", "pending", "blocked", "unknown"].includes(link.status) ? link.status : "unknown";
+  const end = (tid, state) => `<span class="arch-link-end">${esc(tid || "?")}${state ? ` <em class="${archToneClass(state)}">${esc(state)}</em>` : ""}</span>`;
+  return `<div class="arch-link-row kind-${k} status-${st}" data-arch-link-row="${esc(link.link_id)}">
+    <div class="arch-link-row-head"><span class="arch-link-id">${esc(link.link_id)}</span><span class="arch-kind-tag kind-${k}">${esc(link.kind || "dependency")}</span><span class="arch-link-status status-${st}">${esc(link.status_zh || ARCH_LINK_STATUS_LABEL[st] || st)}</span><span class="arch-chip">${link.hard ? "hard 硬约束" : "soft 软关联"}</span></div>
+    <div class="arch-link-route">${end(link.from_task, link.from_state)}<span class="arch-link-arrow">→</span>${end(link.to_task, link.to_state)}<span class="arch-link-mods">${esc(link.from_module || "?")} → ${esc(link.to_module || "?")}</span></div>
+    <div class="arch-link-syms">${syms}</div>
+    ${link.rationale ? `<div class="arch-link-rationale">${esc(link.rationale)}</div>` : ""}
+  </div>`;
+}
+
+function archProposalRowHtml(p) {
+  const st = ["pending", "approved", "rejected"].includes(p.status) ? p.status : "pending";
+  const changes = p.changes.length
+    ? p.changes.map((c) => {
+        const live = null;
+        return `<div class="arch-change-row"><span class="arch-change-id">${esc(c.task_id || "?")}</span><span class="arch-change-tiers">${esc(c.from_tier)} → ${esc(c.to_tier)}</span>${c.hours_factor !== null && c.hours_factor !== undefined ? `<span class="arch-chip">工时 ×${esc(c.hours_factor)}</span>` : ""}${c.reason ? `<span class="arch-change-reason">${esc(c.reason)}</span>` : ""}</div>`;
+      }).join("")
+    : `<div class="arch-muted">（无变更明细）</div>`;
+  return `<div class="arch-proposal status-${st}" data-arch-proposal="${esc(p.proposal_id)}">
+    <div class="arch-proposal-head"><span class="arch-proposal-id">${esc(p.proposal_id)}</span><span class="arch-proposal-status status-${st}">${esc(p.status_zh)}</span>${p.authorization ? `<span class="arch-chip">授权 ${esc(p.authorization)}</span>` : ""}<span class="arch-chip">${p.change_count} 项变更</span></div>
+    ${changes}
+    ${p.rationale ? `<div class="arch-proposal-why">${esc(p.rationale)}</div>` : ""}
+  </div>`;
+}
+
+function archDetailTaskRowHtml(arch, t, selected) {
+  const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+  return `<button type="button" class="arch-detail-task st-${t.state}${selected ? " is-selected" : ""}" data-arch-task="${esc(t.task_id)}" title="查看任务 ${esc(t.task_id)} 详情">
+    <span class="dot st-${t.state}"></span>
+    <span class="arch-task-id">${esc(t.task_id)}</span>
+    <span class="arch-detail-task-title">${esc(t.title)}</span>
+    ${t.priority ? `<span class="arch-prio arch-prio-sm prio-${esc(t.priority)}">${esc(t.priority)}</span>` : ""}
+    ${triggerNodes.length ? `<span class="arch-trig-mark" title="触发联调节点 ${esc(triggerNodes.join("、"))}">联调</span>` : ""}
+    <span class="arch-tier tier-${t.quality_tier}${t.descoped ? " is-descoped" : ""}" title="${esc(t.quality_tier_label)}${t.descoped ? "（已减重）" : ""}">${t.quality_tier}${t.descoped ? "·减" : ""}</span>
+  </button>`;
+}
+
+function archListHtml(items, cls, ordered) {
+  const list = archArr(items);
+  if (!list.length) return "";
+  const tag = ordered ? "ol" : "ul";
+  return `<${tag} class="arch-step-list ${cls || ""}">${list.map((s) => `<li>${esc(s)}</li>`).join("")}</${tag}>`;
+}
+
+function archXintegrChecksHtml(x) {
+  if (!x || !x.checks || !x.checks.length) return `<div class="arch-muted">（未定义联调检查项）</div>`;
+  return `<ol class="arch-step-list arch-check-list">${x.checks.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>`;
+}
+
+function archXintegrTriggerRowsHtml(arch, x, selectedId) {
+  if (!x || !x.triggers.length) return `<div class="arch-muted">（无触发任务）</div>`;
+  return x.triggers.map((tr) => {
+    const live = archFindTask(arch, tr.task_id);
+    if (live) return archDetailTaskRowHtml(arch, live, selectedId === live.task_id);
+    return `<div class="arch-detail-task is-missing"><span class="dot st-MISSING"></span><span class="arch-task-id">${esc(tr.task_id)}</span><span class="arch-detail-task-title">${esc(tr.title || "（任务记录缺失）")}</span><span class="arch-chip">${esc(tr.state)}</span></div>`;
+  }).join("");
+}
+
+function archDetailCloseHtml() {
+  return `<button type="button" class="arch-detail-close" data-arch-focus-close="1" title="取消聚焦 / 关闭详情">× 关闭</button>`;
+}
+
+function buildArchModuleDetailHtml(arch, mod) {
+  const links = archArr(arch.cross_links).filter((l) => {
+    const fm = resolveArchModuleId(arch, l.from_module) || archTaskModuleId(arch, l.from_task);
+    const tm = resolveArchModuleId(arch, l.to_module) || archTaskModuleId(arch, l.to_task);
+    return fm === mod.module_id || tm === mod.module_id;
+  });
+  const xs = archArr(arch.xintegr).filter((x) => archXintegrModuleIds(arch, x).includes(mod.module_id) || x.trigger_task_ids.some((tid) => mod.task_ids.includes(tid)));
+  const proposals = archArr(arch.descoping.proposals).filter((p) => p.changes.some((c) => mod.task_ids.includes(c.task_id)) || p.task_ids.some((tid) => mod.task_ids.includes(tid)));
+  const arbs = archArr(arch.arbitration).filter((a) => a.module_ids.some((r) => resolveArchModuleId(arch, r) === mod.module_id) || a.participants.some((p) => mod.task_ids.includes(p)));
+  return `<div class="arch-detail-inner" data-arch-detail="module" data-arch-detail-id="${esc(mod.module_id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">模块</span><span class="arch-mod-id">${esc(mod.module_id)}</span><span class="arch-state-badge m-${mod.state}">${esc(ARCH_MODULE_STATE_LABEL[mod.state] || mod.state)}</span>${mod.core ? `<span class="arch-chip arch-core-chip">核心</span>` : ""}${mod.priority ? `<span class="arch-prio prio-${esc(mod.priority)}">${esc(mod.priority)}</span>` : ""}${mod.gdd_ref ? `<span class="arch-chip">${esc(mod.gdd_ref)}</span>` : ""}</div>
+      <h3 class="arch-detail-title">${esc(mod.title)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    ${mod.summary ? `<p class="arch-detail-summary">${esc(mod.summary)}</p>` : ""}
+    <div class="arch-detail-meta">
+      <span class="arch-chip">完成 ${mod.done}/${mod.total}</span>
+      ${mod.running ? `<span class="arch-chip tone-RUNNING">进行中 ${mod.running}</span>` : ""}
+      ${mod.failed ? `<span class="arch-chip tone-FAILED">失败 ${mod.failed}</span>` : ""}
+      ${mod.blocked ? `<span class="arch-chip tone-BLOCKED">受阻 ${mod.blocked}</span>` : ""}
+      ${mod.descoped ? `<span class="arch-chip arch-chip-warn">已减重 ${mod.descoped}</span>` : ""}
+      ${mod.pillar ? `<span class="arch-chip">支柱 ${esc(mod.pillar)}</span>` : ""}
+      ${mod.groups.length ? mod.groups.map((g) => `<span class="arch-chip arch-group-chip${archArr(mod.live_groups).includes(g) ? " is-live" : ""}">执行组 ${esc(g)}${archArr(mod.live_groups).includes(g) ? " · 执行中" : ""}</span>`).join("") : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
+    </div>
+    <div class="arch-detail-section">
+      <div class="arch-detail-section-title">模块任务 <span class="arch-count">${mod.total}</span></div>
+      <div class="arch-detail-task-list">${mod.tasks.length ? mod.tasks.map((t) => archDetailTaskRowHtml(arch, t, false)).join("") : `<div class="arch-muted">该模块尚未拆解任务。</div>`}</div>
+      ${mod.raw && archArr(mod.raw.missing_task_ids).length ? `<div class="arch-missing">计划中列出但任务记录缺失：${archArr(mod.raw.missing_task_ids).map((id) => `<code class="arch-sym">${esc(id)}</code>`).join("")}</div>` : ""}
+    </div>
+    ${xs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">联调节点 <span class="arch-count">${xs.length}</span></div>${xs.map((x) => `<div class="arch-x-detail" data-arch-x-detail="${esc(x.node_id)}"><button type="button" class="arch-x-link" data-arch-focus-xinteg="${esc(x.node_id)}">${esc(x.node_id)} · ${esc(x.title)} <span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></button><div class="arch-x-meta">${x.symbols.length ? x.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("") : ""}</div><div class="arch-x-checks"><span class="arch-sub-label">联调检查项</span>${archXintegrChecksHtml(x)}</div>${x.rationale ? `<div class="arch-link-rationale">${esc(x.rationale)}</div>` : ""}</div>`).join("")}</div>` : ""}
+    ${links.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">跨模块关联 <span class="arch-count">${links.length}</span></div>${links.map(archLinkRowHtml).join("")}</div>` : ""}
+    ${arbs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">仲裁约束 <span class="arch-count">${arbs.length}</span></div>${arbs.map((a) => `<div class="arch-arb-row"><div class="arch-arb-parts">${a.participants.map((p) => `<code class="arch-sym">${esc(p)}</code>`).join("")}</div><div class="arch-arb-constraint">${esc(a.constraint)}</div>${a.source ? `<div class="arch-muted">来源：${esc(a.source)}</div>` : ""}</div>`).join("")}</div>` : ""}
+    ${proposals.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">减重提案 <span class="arch-count">${proposals.length}</span></div>${proposals.map(archProposalRowHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function buildArchTaskDetailHtml(arch, t) {
+  const mod = t.module_id ? archFindModule(arch, t.module_id) : null;
+  const links = archArr(arch.cross_links).filter((l) => l.from_task === t.task_id || l.to_task === t.task_id);
+  const xs = archArr(arch.xintegr).filter((x) => x.node_id === t.task_id || x.trigger_task_ids.includes(t.task_id));
+  const proposals = archArr(arch.descoping.proposals).filter((p) => p.task_ids.includes(t.task_id) || p.changes.some((c) => c.task_id === t.task_id));
+  const steps = t.micro_steps;
+  const subs = t.substeps;
+  const sameSteps = steps.length && subs.length && steps.join("\u0001") === subs.join("\u0001");
+  return `<div class="arch-detail-inner" data-arch-detail="task" data-arch-detail-id="${esc(t.task_id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">任务</span><span class="arch-task-id">${esc(t.task_id)}</span><span class="dot st-${t.state}"></span><span class="arch-detail-state ${archToneClass(t.state)}">${esc(t.state_zh || t.state)}</span>${t.kind ? `<span class="arch-chip">${esc(t.kind)}</span>` : ""}${t.priority ? `<span class="arch-prio prio-${esc(t.priority)}">${esc(t.priority)}</span>` : ""}<span class="arch-tier tier-${t.quality_tier}${t.descoped ? " is-descoped" : ""}">${t.quality_tier}${t.descoped ? "·减" : ""}</span>${t.is_xintegr ? `<span class="arch-chip arch-x-chip">联调节点</span>` : ""}</div>
+      <h3 class="arch-detail-title">${esc(t.title)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    <div class="arch-detail-meta">
+      ${mod ? archModuleChipHtml(arch, mod.module_id) : `<span class="arch-chip arch-chip-ghost">未归属策划模块</span>`}
+      <span class="arch-chip">质量档 ${esc(t.quality_tier_label)}${t.descoped ? " · 已减重" : ""}</span>
+      ${t.group_id ? `<span class="arch-chip arch-group-chip">执行组 ${esc(t.group_id)}${t.group_status ? ` · ${esc(t.group_status)}` : ""}</span>` : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
+      ${t.estimate_hours !== null ? `<span class="arch-chip">预估 ${esc(t.estimate_hours)}h</span>` : ""}
+      ${t.gdd_ref ? `<span class="arch-chip">${esc(t.gdd_ref)}</span>` : ""}
+      ${t.dev_stage ? `<span class="arch-chip">${esc(t.dev_stage)}</span>` : ""}
+    </div>
+    ${t.rationale ? `<p class="arch-detail-summary">${esc(t.rationale)}</p>` : ""}
+    ${t.skip_waiver ? `<div class="arch-note">该任务已通过豁免跳过${t.skip_reason ? `：${esc(t.skip_reason)}` : ""}</div>` : ""}
+    ${t.blocked_by.length ? `<div class="arch-note">受阻于：${t.blocked_by.map((id) => `<code class="arch-sym">${esc(id)}</code>`).join("")}</div>` : ""}
+    ${t.depends_on.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">依赖任务 <span class="arch-count">${t.depends_on.length}</span></div><div class="arch-dep-chips">${t.depends_on.map((id) => `<button type="button" class="arch-chip arch-dep-chip" data-arch-task="${esc(id)}">${esc(id)}</button>`).join("")}</div></div>` : ""}
+    ${steps.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">执行微步骤 <span class="arch-count">${steps.length}</span></div>${archListHtml(steps, "arch-micro-list", true)}</div>` : ""}
+    ${subs.length && !sameSteps ? `<div class="arch-detail-section"><div class="arch-detail-section-title">规划子步骤 <span class="arch-count">${subs.length}</span></div>${archListHtml(subs, "arch-substep-list", true)}</div>` : ""}
+    ${!steps.length && !subs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">执行微步骤</div><div class="arch-muted">（规划未提供微步骤）</div></div>` : ""}
+    ${t.acceptance_focus.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">验收关注点 <span class="arch-count">${t.acceptance_focus.length}</span></div><div class="arch-accept-list">${t.acceptance_focus.map((s) => `<span class="arch-chip arch-accept-chip">${esc(s)}</span>`).join("")}</div></div>` : ""}
+    ${xs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">关联联调节点 <span class="arch-count">${xs.length}</span></div>${xs.map((x) => `<div class="arch-x-detail" data-arch-x-detail="${esc(x.node_id)}"><button type="button" class="arch-x-link" data-arch-focus-xinteg="${esc(x.node_id)}">${esc(x.node_id)} · ${esc(x.title)} <span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></button>${x.symbols.length ? `<div class="arch-x-meta">${x.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("")}</div>` : ""}<div class="arch-x-checks"><span class="arch-sub-label">联调检查项</span>${archXintegrChecksHtml(x)}</div>${x.trigger_task_ids.includes(t.task_id) ? `<div class="arch-muted">该任务是此联调节点的触发器。</div>` : ""}</div>`).join("")}</div>` : ""}
+    ${links.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">关联边 <span class="arch-count">${links.length}</span></div>${links.map(archLinkRowHtml).join("")}</div>` : ""}
+    ${proposals.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">减重提案 <span class="arch-count">${proposals.length}</span></div>${proposals.map(archProposalRowHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function buildArchXintegDetailHtml(arch, x) {
+  const mids = archXintegrModuleIds(arch, x);
+  const links = archArr(arch.cross_links).filter((l) => x.trigger_task_ids.includes(l.from_task) || x.trigger_task_ids.includes(l.to_task));
+  const proposals = archArr(arch.descoping.proposals).filter((p) => p.task_ids.some((tid) => x.trigger_task_ids.includes(tid)) || p.changes.some((c) => x.trigger_task_ids.includes(c.task_id)));
+  return `<div class="arch-detail-inner" data-arch-detail="xinteg" data-arch-detail-id="${esc(x.node_id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">联调节点</span><span class="arch-x-id">${esc(x.node_id)}</span><span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span>${x.group_id ? `<span class="arch-chip arch-group-chip">执行组 ${esc(x.group_id)}</span>` : ""}<span class="arch-chip">触发 ${x.done}/${x.total}</span></div>
+      <h3 class="arch-detail-title">${esc(x.title)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    <div class="arch-detail-meta">${mids.length ? mids.map((m) => archModuleChipHtml(arch, m)).join("") : `<span class="arch-chip arch-chip-ghost">未关联到策划模块</span>`}${x.gdd_refs.length ? `<span class="arch-chip">${esc(x.gdd_refs.join(" / "))}</span>` : ""}</div>
+    ${x.rationale ? `<p class="arch-detail-summary">${esc(x.rationale)}</p>` : ""}
+    <div class="arch-detail-section"><div class="arch-detail-section-title">触发任务 <span class="arch-count">${x.trigger_task_ids.length}</span></div><div class="arch-detail-task-list">${archXintegrTriggerRowsHtml(arch, x, null)}</div></div>
+    ${x.symbols.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">联调符号 <span class="arch-count">${x.symbols.length}</span></div><div class="arch-accept-list">${x.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("")}</div></div>` : ""}
+    <div class="arch-detail-section"><div class="arch-detail-section-title">联调检查项 <span class="arch-count">${x.checks.length}</span></div>${archXintegrChecksHtml(x)}</div>
+    ${x.depends_on.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">依赖 <span class="arch-count">${x.depends_on.length}</span></div><div class="arch-dep-chips">${x.depends_on.map((id) => `<code class="arch-sym">${esc(id)}</code>`).join("")}</div></div>` : ""}
+    ${links.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">触发任务相关边 <span class="arch-count">${links.length}</span></div>${links.map(archLinkRowHtml).join("")}</div>` : ""}
+    ${proposals.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">减重提案 <span class="arch-count">${proposals.length}</span></div>${proposals.map(archProposalRowHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function buildArchLinkDetailHtml(arch, agg) {
+  const syms = agg.symbols.length ? agg.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("") : `<span class="arch-muted">无 symbol</span>`;
+  const kindTags = agg.kinds.map((k) => `<span class="arch-kind-tag kind-${archKindClass(k)}">${esc(k)}</span>`).join("");
+  return `<div class="arch-detail-inner" data-arch-detail="link" data-arch-detail-id="${esc(agg.id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">跨模块关联</span><span class="arch-link-status status-${esc(agg.status)}">${esc(agg.status_zh)}</span>${kindTags}<span class="arch-chip">${agg.hard ? "hard 硬约束" : "soft 软关联"}</span><span class="arch-chip">${agg.count} 条链路</span></div>
+      <h3 class="arch-detail-title">${archModuleChipHtml(arch, agg.from_module)}<span class="arch-link-arrow">→</span>${archModuleChipHtml(arch, agg.to_module)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    <div class="arch-detail-section"><div class="arch-detail-section-title">联调符号 <span class="arch-count">${agg.symbols.length}</span></div><div class="arch-accept-list">${syms}</div></div>
+    <div class="arch-detail-section"><div class="arch-detail-section-title">包含的链路 <span class="arch-count">${agg.links.length}</span></div>${agg.links.map(archLinkRowHtml).join("")}</div>
+  </div>`;
+}
+
+function buildArchDetailHtml(arch, opts) {
+  const o = opts || {};
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  if (focus && focus.type === "module") {
+    const m = archFindModule(arch, focus.id);
+    if (m) return buildArchModuleDetailHtml(arch, m);
+  } else if (focus && focus.type === "task") {
+    const t = archFindTask(arch, focus.id);
+    if (t) return buildArchTaskDetailHtml(arch, t);
+    const x = archFindXintegr(arch, focus.id);
+    if (x) return buildArchXintegDetailHtml(arch, x);
+  } else if (focus && focus.type === "xinteg") {
+    const x = archFindXintegr(arch, focus.id);
+    if (x) return buildArchXintegDetailHtml(arch, x);
+  } else if (focus && focus.type === "link") {
+    const agg = aggregateArchLinks(arch).find((a) => a.id === focus.id || a.links.some((l) => l.link_id === focus.id));
+    if (agg) return buildArchLinkDetailHtml(arch, agg);
+  }
+  const strategy = arch.strategy_summary ? `<p class="arch-detail-summary">${esc(arch.strategy_summary)}</p>` : "";
+  const risks = arch.risks && arch.risks.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">规划风险 <span class="arch-count">${arch.risks.length}</span></div><ul class="arch-step-list arch-risk-list">${arch.risks.map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>` : "";
+  const fb = arch.fallback_reason ? `<div class="arch-note">规划回退原因：${esc(arch.fallback_reason)}</div>` : "";
+  return `<div class="arch-detail-inner arch-detail-empty" data-arch-detail="overview">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">架构概览</span><span class="arch-chip">${esc(ARCH_SOURCE_LABEL[arch.source] || arch.source || "未知来源")}</span><span class="arch-chip">${esc(arch.schema_version)}</span></div>
+      <h3 class="arch-detail-title">点击模块卡片 / 任务 / 联调节点 / 关联边查看详情</h3>
+    </div>
+    ${strategy}${fb}${risks}
+    <div class="arch-detail-section arch-detail-help">
+      <div class="arch-detail-section-title">操作说明</div>
+      <ul class="arch-step-list">
+        <li>点击<b>模块卡片</b>：查看模块任务、跨模块关联、联调节点检查项、仲裁约束与减重提案；再次点击取消聚焦。</li>
+        <li>点击<b>任务行</b>：查看执行微步骤 / 规划子步骤、验收关注点、质量档与相关边；右侧任务详情同步打开。</li>
+        <li>点击<b>联调节点卡片</b>：查看触发任务、联调符号与检查项；触发任务在模块卡片内带「联调」标记。</li>
+        <li>点击<b>关联边</b>：查看该跨模块关联包含的所有链路与 symbol；悬停边或任务可高亮相关对象。</li>
+        <li><b>Ctrl + 滚轮</b>缩放，拖拽空白处平移；顶部可筛选关联边类型、展开/收起模块内任务。</li>
+      </ul>
+    </div>
+  </div>`;
+}
+
+// ---------- 关联边 SVG ----------
+
+function buildArchitectureEdgesSvg(arch, layout, opts) {
+  const o = opts || {};
+  const aggEdges = o.aggEdges || aggregateArchLinks(arch);
+  const edges = o.edges || buildArchEdges(arch, layout, aggEdges);
+  const xEdges = o.xEdges || buildArchXEdges(arch, layout);
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  const edgeKind = o.edgeKind || "all";
+  const focusMods = o.focusMods === undefined ? archFocusModules(arch, aggEdges, xEdges, focus) : o.focusMods;
+  const focusTaskIds = new Set();
+  let focusX = null;
+  if (focus && focus.type === "task") focusTaskIds.add(focus.id);
+  if (focus && focus.type === "xinteg") {
+    focusX = focus.id;
+    const x = archFindXintegr(arch, focus.id);
+    if (x) x.trigger_task_ids.forEach((tid) => focusTaskIds.add(tid));
+  }
+  const arrowColors = { contract: "#d4b475", arbitration: "#b18eb8", dependency: "#7ba1b7", other: "#8a8d94", blocked: "#c45a45", unknown: "#8a8d94" };
+  const defs = `<defs>${Object.keys(arrowColors).map((k) => `<marker id="arch-arrow-${k}" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="${arrowColors[k]}"></path></marker>`).join("")}<marker id="arch-arrow-x" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="#5fa79c"></path></marker></defs>`;
+  const parts = [];
+
+  for (const e of edges) {
+    const agg = e.agg;
+    if (edgeKind !== "all" && !agg.kinds.includes(edgeKind)) continue;
+    const sel = Boolean(focus) && focus.type === "link" && focus.id === e.id;
+    const related = Boolean(focus) && (
+      sel
+      || (focus.type === "module" && (e.from === focus.id || e.to === focus.id))
+      || (focusMods && focusMods.has(e.from) && focusMods.has(e.to))
+    );
+    const dimmed = Boolean(focusMods) && !(focusMods.has(e.from) && focusMods.has(e.to));
+    const taskHit = agg.links.some((l) => focusTaskIds.has(l.from_task) || focusTaskIds.has(l.to_task));
+    const firstKind = archKindClass(agg.kinds[0] || "");
+    const cls = ["arch-edge-group", "kind-" + firstKind, "kinds-" + agg.kinds.map(archKindClass).join("-"), "status-" + agg.status, agg.hard ? "is-hard" : "is-soft", sel ? "is-selected" : "", related ? "is-related" : "", taskHit ? "is-task-hit" : "", dimmed && !sel ? "is-dimmed" : ""].filter(Boolean).join(" ");
+    const taskIds = Array.from(new Set(agg.links.flatMap((l) => [l.from_task, l.to_task]).filter(Boolean)));
+    const marker = agg.status === "blocked" ? "blocked" : agg.status === "unknown" ? "unknown" : (ARCH_LINK_KINDS.includes(firstKind) ? firstKind : "other");
+    const label = agg.label + (agg.count > 1 ? ` ×${agg.count}` : "");
+    const lw = archClamp(Math.round(archTextWidth(label, 9) + 16), 40, 190);
+    const lx = archClamp(e.mid.x, lw / 2 + 6, Math.max(lw / 2 + 6, layout.width - lw / 2 - 6));
+    const ly = archClamp(e.mid.y - 4, 14, Math.max(14, layout.height - 46));
+    let symHtml = "";
+    if (agg.symbols.length) {
+      const symText = agg.symbols.slice(0, 4).join(" · ") + (agg.symbols.length > 4 ? " …" : "");
+      const sw = archClamp(Math.round(archTextWidth(symText, 9) + 16), 40, 220);
+      symHtml = `<g class="arch-edge-sym-wrap" transform="translate(0, 20)"><rect class="arch-edge-sym-bg" x="${-sw / 2}" y="-8.5" width="${sw}" height="17" rx="8.5"></rect><text class="arch-edge-sym" text-anchor="middle" y="3.2">${esc(symText)}</text></g>`;
+    }
+    const titleText = `跨模块关联 ${agg.from_module} → ${agg.to_module} · ${agg.label} · ${agg.status_zh}${agg.symbols.length ? " · " + agg.symbols.join(", ") : ""}`;
+    parts.push(`<g class="${cls}" data-arch-edge="${esc(e.id)}" data-from-module="${esc(e.from)}" data-to-module="${esc(e.to)}" data-arch-kind="${esc(agg.label)}" data-arch-status="${esc(agg.status)}" data-arch-tasks="${esc(taskIds.join(" "))}" data-arch-symbols="${esc(agg.symbols.join("|"))}" tabindex="0" role="button" aria-label="${esc(titleText)}">
+      <title>${esc(titleText)}</title>
+      <path class="arch-edge-hit" d="${e.path}"></path>
+      <path class="arch-edge-line" d="${e.path}" marker-end="url(#arch-arrow-${marker})"></path>
+      <g class="arch-edge-label" transform="translate(${archRound(lx)}, ${archRound(ly)})">
+        <rect class="arch-edge-label-bg" x="${-lw / 2}" y="-9" width="${lw}" height="18" rx="9"></rect>
+        <text class="arch-edge-label-text" text-anchor="middle" y="3.2">${esc(label)}</text>
+        ${symHtml}
+      </g>
+    </g>`);
+  }
+
+  for (const xe of xEdges) {
+    const x = archFindXintegr(arch, xe.node_id);
+    const xm = archXintegrModuleIds(arch, x || { module_ids: [], trigger_task_ids: [] });
+    const sel = Boolean(focus) && ((focus.type === "xinteg" && focus.id === xe.node_id) || (focus.type === "task" && x && x.trigger_task_ids.includes(focus.id)));
+    const related = Boolean(focus) && (sel || (focus.type === "module" && xm.includes(focus.id)) || (focusMods && focusMods.has(xe.module_id) && xm.some((m) => focusMods.has(m))));
+    const dimmed = Boolean(focusMods) && !(focusMods.has(xe.module_id) && xm.some((m) => focusMods.has(m)));
+    const cls = ["arch-xedge-group", sel ? "is-selected" : "", related ? "is-related" : "", dimmed && !sel ? "is-dimmed" : ""].filter(Boolean).join(" ");
+    parts.push(`<g class="${cls}" data-arch-xedge-from="${esc(xe.module_id)}" data-arch-xedge-to="${esc(xe.node_id)}"><title>联调关联：${esc(xe.module_id)} → ${esc(xe.node_id)}</title><path class="arch-xedge-line" d="${xe.path}" marker-end="url(#arch-arrow-x)"></path></g>`);
+  }
+
+  return `<svg class="arch-svg" xmlns="http://www.w3.org/2000/svg" width="${layout.width}" height="${layout.height}" viewBox="0 0 ${layout.width} ${layout.height}" aria-hidden="true">${defs}${parts.join("")}</svg>`;
+}
+
+// ---------- 架构视图 HTML（统计条 / 工具栏 / 模块卡片 / 联调节点 / 兼容节点 / 详情） ----------
+
+function archModuleBadgeHtml(state) {
+  const s = archStateKey(state);
+  return `<span class="arch-state-badge m-${s}" title="模块状态：${esc(ARCH_MODULE_STATE_LABEL[s] || s)}">${esc(ARCH_MODULE_STATE_LABEL[s] || s)}</span>`;
+}
+
+function archPriorityHtml(priority, small) {
+  if (!priority) return "";
+  return `<span class="arch-prio${small ? " arch-prio-sm" : ""} prio-${esc(priority)}">${esc(priority)}</span>`;
+}
+
+function archTierChipHtml(tier, descoped) {
+  const t = archTier(tier);
+  return `<span class="arch-tier tier-${t}${descoped ? " is-descoped" : ""}" title="质量档 ${esc(t)} · ${esc(ARCH_TIER_LABEL[t])}${descoped ? " · 已减重" : ""}">${t}${descoped ? "·减" : ""}</span>`;
+}
+
+function archTaskRowHtml(arch, t, ctx) {
+  const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+  const sel = ctx.selTaskIds.has(t.task_id);
+  const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state} · ${t.quality_tier_label}${t.descoped ? "（已减重）" : ""}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
+  return `<div class="arch-task-row st-${t.state}${sel ? " is-selected" : ""}" data-arch-task="${esc(t.task_id)}" data-arch-task-state="${esc(t.state)}" data-arch-tier="${esc(t.quality_tier)}"${t.descoped ? ` data-arch-descoped="1"` : ""}${triggerNodes.length ? ` data-arch-xintegr="${esc(triggerNodes.join(" "))}"` : ""} role="button" tabindex="0" title="${esc(tip)}">
+      <span class="dot st-${t.state}"></span>
+      <span class="arch-task-id">${esc(t.task_id)}</span>
+      <span class="arch-task-title">${esc(t.title)}</span>
+      ${archPriorityHtml(t.priority, true)}
+      ${triggerNodes.length ? `<span class="arch-trig-mark" title="联调节点触发器：${esc(triggerNodes.join("、"))}">联调</span>` : ""}
+      ${archTierChipHtml(t.quality_tier, t.descoped)}
+    </div>`;
+}
+
+function archModuleCardHtml(arch, mod, rect, ctx) {
+  const collapsed = Boolean(ctx.collapsed[mod.module_id]);
+  const isSel = ctx.selModule === mod.module_id;
+  const inFocus = ctx.focusMods ? ctx.focusMods.has(mod.module_id) : false;
+  const cls = ["arch-mod-card", "state-" + mod.state, isSel ? "is-selected" : "", inFocus && !isSel ? "is-related" : "", ctx.focusMods && !inFocus ? "is-dimmed" : "", collapsed ? "is-collapsed" : ""].filter(Boolean).join(" ");
+  const fillCls = mod.state === "DONE" ? "fill-ok" : mod.state === "ACTIVE" ? "fill-gold" : mod.state === "PARTIAL" ? "fill-warn" : mod.state === "EMPTY" ? "fill-empty" : "fill-steel";
+  const liveGroups = archArr(mod.live_groups);
+  const rowsHtml = collapsed
+    ? `<div class="arch-row-collapsed">任务已收起 · 完成 ${mod.done}/${mod.total}</div>`
+    : (mod.tasks.length ? mod.tasks.map((t) => archTaskRowHtml(arch, t, ctx)).join("") : `<div class="arch-empty-hint">尚未拆解任务</div>`);
+  const meta = [
+    `<span class="arch-mod-done">完成 ${mod.done}/${mod.total}</span>`,
+    mod.running ? `<span class="arch-meta-run tone-RUNNING">进行中 ${mod.running}</span>` : "",
+    mod.failed ? `<span class="arch-meta-fail tone-FAILED">失败 ${mod.failed}</span>` : "",
+    mod.blocked ? `<span class="arch-meta-blocked tone-BLOCKED">受阻 ${mod.blocked}</span>` : "",
+    mod.descoped ? `<span class="arch-meta-descoped">减重 ${mod.descoped}</span>` : "",
+  ].join("");
+  const foot = `<footer class="arch-mod-foot">
+    ${mod.groups.length ? mod.groups.slice(0, 2).map((g) => `<span class="arch-chip arch-group-chip${liveGroups.includes(g) ? " is-live" : ""}" title="执行组 ${esc(g)}${liveGroups.includes(g) ? " · 执行中" : ""}">组 ${esc(archShortId(g, 12))}${liveGroups.includes(g) ? " · 执行中" : ""}</span>`).join("") + (mod.groups.length > 2 ? `<span class="arch-chip arch-chip-ghost" title="该模块共 ${mod.groups.length} 个执行组：${esc(mod.groups.join("、"))}">+${mod.groups.length - 2}</span>` : "") : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
+    ${mod.xintegr_ids.length ? `<span class="arch-chip arch-x-chip" title="关联联调节点：${esc(mod.xintegr_ids.join("、"))}">联调 ${mod.xintegr_ids.length}</span>` : ""}
+    <span class="arch-card-cta">详情 ›</span>
+  </footer>`;
+  return `<article class="${cls}" data-arch-module="${esc(mod.module_id)}" data-module-state="${esc(mod.state)}" data-arch-progress="${mod.progress_pct}" tabindex="0" role="button" aria-label="模块 ${esc(mod.module_id)} ${esc(mod.title)}，${esc(ARCH_MODULE_STATE_LABEL[mod.state] || mod.state)}，完成 ${mod.done}/${mod.total}" style="left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px">
+    <header class="arch-mod-head">
+      <div class="arch-mod-top">
+        <span class="arch-mod-id">${esc(mod.module_id)}</span>
+        ${mod.gdd_ref ? `<span class="arch-mod-ref" title="GDD 引用">${esc(mod.gdd_ref)}</span>` : ""}
+        ${archModuleBadgeHtml(mod.state)}
+        ${mod.core ? `<span class="arch-chip arch-core-chip" title="核心模块">核心</span>` : ""}
+        ${archPriorityHtml(mod.priority, false)}
+        <button type="button" class="arch-collapse-btn" data-arch-toggle="${esc(mod.module_id)}" title="${collapsed ? "展开任务" : "收起任务"}" aria-label="${collapsed ? "展开" : "收起"}模块 ${esc(mod.module_id)} 的任务">${collapsed ? "▸" : "▾"}</button>
+      </div>
+      <div class="arch-mod-title" title="${esc(mod.title)}">${esc(mod.title)}</div>
+      <div class="arch-mod-meta">${meta}</div>
+      <div class="track arch-mod-track" role="progressbar" aria-label="${esc(mod.module_id)} 进度" aria-valuenow="${mod.progress_pct}" aria-valuemin="0" aria-valuemax="100"><div class="fill ${fillCls}" style="width:${mod.progress_pct}%"></div></div>
+    </header>
+    <div class="arch-mod-body">${rowsHtml}</div>
+    ${foot}
+  </article>`;
+}
+
+function archXCardHtml(arch, x, rect, ctx) {
+  const mids = archXintegrModuleIds(arch, x);
+  const isSel = ctx.selX === x.node_id;
+  const taskHit = Boolean(ctx.focus) && ctx.focus.type === "task" && x.trigger_task_ids.includes(ctx.focus.id);
+  const inFocus = ctx.focusMods ? mids.some((m) => ctx.focusMods.has(m)) : true;
+  const cls = ["arch-x-card", "st-" + x.state, isSel || taskHit ? "is-selected" : "", inFocus && !(isSel || taskHit) ? "is-related" : "", ctx.focusMods && !inFocus ? "is-dimmed" : ""].filter(Boolean).join(" ");
+  const symText = x.symbols.length ? x.symbols.slice(0, 4).join(" · ") + (x.symbols.length > 4 ? " …" : "") : "无 symbol";
+  return `<article class="${cls}" data-arch-xinteg-card="${esc(x.node_id)}" data-arch-x-state="${esc(x.state)}" data-arch-x-modules="${esc(mids.join(" "))}" data-arch-triggers="${esc(x.trigger_task_ids.join(" "))}" style="left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px" tabindex="0" role="button" aria-label="联调节点 ${esc(x.node_id)} ${esc(x.title)}，${esc(x.status_zh)}，触发任务 ${x.done}/${x.total}">
+    <div class="arch-x-top"><span class="arch-x-id">${esc(x.node_id)}</span><span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></div>
+    <div class="arch-x-title" title="${esc(x.title)}">${esc(x.title)}</div>
+    <div class="arch-x-mods">${mids.length ? mids.map((m) => `<span class="arch-x-mod">${esc(m)}</span>`).join("") : `<span class="arch-muted">未关联模块</span>`}<span class="arch-x-trig">触发 ${x.done}/${x.total}</span>${x.checks.length ? `<span class="arch-x-check-count">检查 ${x.checks.length}</span>` : ""}</div>
+    <div class="arch-x-syms" title="${esc(x.symbols.join(", ") || "无 symbol")}">${esc(symText)}</div>
+  </article>`;
+}
+
+function archUnassignedCardHtml(arch, t, rect, ctx) {
+  const isSel = ctx.selTaskIds.has(t.task_id) && Boolean(ctx.focus) && ctx.focus.type === "task";
+  const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+  const cls = ["arch-u-card", "st-" + t.state, isSel ? "is-selected" : ""].filter(Boolean).join(" ");
+  const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
+  return `<article class="${cls}" data-arch-unassigned="${esc(t.task_id)}" data-arch-u-state="${esc(t.state)}" style="left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px" tabindex="0" role="button" title="${esc(tip)}">
+    <div class="arch-u-top"><span class="dot st-${t.state}"></span><span class="arch-u-id">${esc(t.task_id)}</span>${archPriorityHtml(t.priority, true)}</div>
+    <div class="arch-u-title">${esc(t.title)}</div>
+  </article>`;
+}
+
+function archLegendHtml(edgeKind) {
+  const kinds = [{ k: "all", label: "全部关联" }, { k: "contract", label: "contract 契约" }, { k: "arbitration", label: "arbitration 仲裁" }, { k: "dependency", label: "dependency 依赖" }];
+  const kindBtns = kinds.map(({ k, label }) => `<button type="button" class="arch-kind-filter kind-${k}${edgeKind === k ? " is-active" : ""}" data-arch-edge-kind="${k}" aria-pressed="${edgeKind === k ? "true" : "false"}" title="筛选 ${k === "all" ? "全部" : k} 类型的跨模块关联边"><span class="arch-kind-swatch kind-${k}"></span>${esc(label)}</button>`).join("");
+  return `<div class="arch-legend">
+    <div class="arch-legend-group"><span class="arch-legend-title">模块状态</span><span class="arch-legend-item"><span class="arch-swatch m-DONE"></span>已完成</span><span class="arch-legend-item"><span class="arch-swatch m-ACTIVE"></span>进行中</span><span class="arch-legend-item"><span class="arch-swatch m-PARTIAL"></span>部分完成</span><span class="arch-legend-item"><span class="arch-swatch m-PENDING"></span>未开始</span><span class="arch-legend-item"><span class="arch-swatch m-EMPTY"></span>无任务</span></div>
+    <div class="arch-legend-group"><span class="arch-legend-title">关联边</span>${kindBtns}<span class="arch-legend-item"><span class="arch-xedge-swatch"></span>联调关联</span></div>
+    <div class="arch-legend-group arch-legend-tiers"><span class="arch-legend-title">质量档</span><span class="arch-legend-item">${archTierChipHtml("Q3", false)} 完整交付</span><span class="arch-legend-item">${archTierChipHtml("Q2", true)} 轻度减重</span><span class="arch-legend-item">${archTierChipHtml("Q1", true)} 大幅减重</span><span class="arch-legend-item">${archTierChipHtml("Q0", true)} 延后/裁剪</span></div>
+  </div>`;
+}
+
+function archStatsHtml(arch) {
+  const s = arch.stats;
+  const pending = arch.descoping.pending_count || 0;
+  const src = ARCH_SOURCE_LABEL[arch.source] || arch.source || "未知来源";
+  return `<section class="arch-stats" aria-label="架构视图统计">
+    <div class="arch-stat"><span class="arch-stat-label">已完成模块</span><strong class="arch-stat-value" data-arch-stat="modules">${s.modules_done}/${s.modules_total}</strong></div>
+    <div class="arch-stat"><span class="arch-stat-label">任务</span><strong class="arch-stat-value" data-arch-stat="tasks">${s.tasks_done}/${s.tasks_total}</strong><span class="arch-stat-sub">进行中 ${s.tasks_running} · 失败 ${s.tasks_failed}</span></div>
+    <div class="arch-stat"><span class="arch-stat-label">联调节点</span><strong class="arch-stat-value" data-arch-stat="xintegr">${s.xintegr_done}/${s.xintegr_total}</strong></div>
+    <div class="arch-stat${s.descoped_tasks || pending ? " has-descoping" : ""}"><span class="arch-stat-label">已减重</span><strong class="arch-stat-value" data-arch-stat="descoped">${s.descoped_tasks}</strong><span class="arch-stat-unit">个</span>${pending ? `<span class="arch-pending-chip" data-arch-pending="${pending}" title="存在待人工审批的减重提案">待审批提案 ${pending}</span>` : ""}</div>
+    <div class="arch-stat arch-stat-source"><span class="arch-stat-label">规划来源</span><span class="arch-chip arch-source-chip">${esc(src)}</span><span class="arch-stat-sub">${esc(arch.schema_version)}</span></div>
+  </section>`;
+}
+
+function buildArchitectureHtml(archOrTopology, opts) {
+  const o = opts || {};
+  let arch = archOrTopology;
+  if (arch && arch.architecture) arch = normalizeArchitecture(arch, o.session || null);
+  // 只接受架构视图（normalizeArchitecture 的产物，或带 .architecture 的 /topology 响应）。
+  // 旧拓扑（project-topology/v1、deriveTopology 的回退结果）没有 descoping/stats/数组型 xintegr → 一律返回空串走旧渲染。
+  if (!arch || typeof arch !== "object" || arch.schema_version === "project-topology/v1") return "";
+  if (!Array.isArray(arch.modules) || !arch.modules.length || !arch.stats || !arch.descoping || !Array.isArray(arch.xintegr)) return "";
+  const L = ARCH_LAYOUT;
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  const collapsed = o.collapsed === undefined ? archViewState.collapsed : o.collapsed;
+  const edgeKind = ["all", "contract", "arbitration", "dependency"].includes(o.edgeKind) ? o.edgeKind : (o.edgeKind === undefined ? (archViewState.edgeKind || "all") : "all");
+  const zoom = archClamp(Number(o.zoom === undefined ? archViewState.zoom : o.zoom) || 1, L.zoomMin, L.zoomMax);
+
+  const aggEdges = aggregateArchLinks(arch);
+  const layout = computeArchLayout(arch, { collapsed, aggEdges });
+  const edges = buildArchEdges(arch, layout, aggEdges);
+  const xEdges = buildArchXEdges(arch, layout);
+  const focusMods = archFocusModules(arch, aggEdges, xEdges, focus);
+
+  const selModule = focus && focus.type === "module" ? focus.id : (focus && focus.type === "task" ? archTaskModuleId(arch, focus.id) : "");
+  const selX = focus && focus.type === "xinteg" ? focus.id : "";
+  const selTaskIds = new Set();
+  if (focus && focus.type === "task") selTaskIds.add(focus.id);
+  if (focus && focus.type === "xinteg") {
+    const fx = archFindXintegr(arch, focus.id);
+    if (fx) fx.trigger_task_ids.forEach((tid) => selTaskIds.add(tid));
+  }
+  const ctx = { arch, aggEdges, edges, xEdges, focus, focusMods, selModule, selX, selTaskIds, collapsed, layout };
+
+  const svg = buildArchitectureEdgesSvg(arch, layout, { aggEdges, edges, xEdges, focus, edgeKind, focusMods });
+
+  let body = svg;
+  const xBand = layout.bands.xintegr;
+  if (xBand) {
+    const xDone = arch.xintegr.filter((x) => x.state === "SUCCEEDED").length;
+    body += `<div class="arch-band-title arch-band-x" style="left:${L.padX}px;top:${xBand.titleY}px;width:${layout.width - L.padX * 2}px"><span class="arch-band-name">联调节点</span><span class="arch-band-sub">跨模块集成里程碑 · 触发任务在模块卡片内带「联调」标记</span><span class="arch-band-count">完成 ${xDone}/${arch.xintegr.length}</span></div>`;
+  }
+  const uBand = layout.bands.unassigned;
+  if (uBand) {
+    body += `<div class="arch-band-title arch-band-u" style="left:${L.padX}px;top:${uBand.titleY}px;width:${layout.width - L.padX * 2}px"><span class="arch-band-name">兼容节点</span><span class="arch-band-sub">基础工程 / 模块联调 / 终验（不属于策划模块）</span><span class="arch-band-count">${layout.legacy_nodes.length} 项</span></div>`;
+  }
+  for (const rect of layout.modules) {
+    const mod = archFindModule(arch, rect.module_id);
+    if (mod) body += archModuleCardHtml(arch, mod, rect, ctx);
+  }
+  for (const rect of layout.xintegr) {
+    const x = archFindXintegr(arch, rect.node_id);
+    if (x) body += archXCardHtml(arch, x, rect, ctx);
+  }
+  layout.unassigned.forEach((rect, i) => {
+    const t = layout.legacy_nodes[i];
+    if (t) body += archUnassignedCardHtml(arch, t, rect, ctx);
+  });
+
+  const focusKey = focus && focus.type && focus.id ? `${focus.type}:${focus.id}` : "";
+  const detail = buildArchDetailHtml(arch, { focus });
+
+  return `<div class="arch-root" data-arch-focus="${esc(focusKey)}" data-arch-edge-filter="${esc(edgeKind)}" data-arch-source="${esc(arch.source)}">
+    ${archStatsHtml(arch)}
+    <div class="arch-toolbar">
+      ${archLegendHtml(edgeKind)}
+      <div class="arch-zoom" role="group" aria-label="缩放">
+        <button type="button" class="arch-zoom-btn" data-arch-zoom="out" title="缩小" aria-label="缩小">−</button>
+        <span id="arch-zoom-label" class="arch-zoom-label" title="当前缩放比例">${Math.round(zoom * 100)}%</span>
+        <button type="button" class="arch-zoom-btn" data-arch-zoom="in" title="放大" aria-label="放大">＋</button>
+        <button type="button" class="arch-zoom-btn arch-zoom-fit" data-arch-zoom="reset" title="适应宽度并重置缩放">适应</button>
+      </div>
+    </div>
+    <div class="arch-hint">点击模块 / 任务 / 联调节点 / 关联边查看详情，再次点击取消聚焦；悬停任务可高亮相关关联边与联调节点；Ctrl + 滚轮缩放，拖拽空白处平移。</div>
+    <div class="arch-main">
+      <div class="arch-canvas-col">
+        <div class="arch-canvas-scroll" id="arch-canvas-scroll" tabindex="-1">
+          <div class="arch-canvas-sizer" id="arch-canvas-sizer" style="width:${Math.round(layout.width * zoom)}px;height:${Math.round(layout.height * zoom)}px">
+            <div class="arch-world" id="arch-world" data-world-w="${layout.width}" data-world-h="${layout.height}" style="width:${layout.width}px;height:${layout.height}px;transform:scale(${zoom});transform-origin:0 0">
+              ${body}
+            </div>
+          </div>
+        </div>
+      </div>
+      <aside class="arch-detail-slot" id="arch-detail-slot" aria-live="polite">${detail}</aside>
+    </div>
+  </div>`;
+}
+
+// ---------- DOM 渲染与交互 ----------
+
+function archFindRoot() {
+  const wrap = document.getElementById("dag-canvas-wrap");
+  if (!wrap) return null;
+  return wrap.querySelector(".arch-root");
+}
+
+function setDagViewButtons(mode) {
+  document.querySelectorAll(".dag-view-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-dag-view") === mode);
+  });
+}
+
+function archApplyZoom() {
+  if (typeof document === "undefined") return;
+  const world = document.getElementById("arch-world");
+  if (!world) return;
+  const w = Number(world.getAttribute("data-world-w")) || 0;
+  const h = Number(world.getAttribute("data-world-h")) || 0;
+  const zoom = archClamp(Number(archViewState.zoom) || 1, ARCH_LAYOUT.zoomMin, ARCH_LAYOUT.zoomMax);
+  world.style.transform = `scale(${zoom})`;
+  const sizer = document.getElementById("arch-canvas-sizer");
+  if (sizer) { sizer.style.width = Math.round(w * zoom) + "px"; sizer.style.height = Math.round(h * zoom) + "px"; }
+  const label = document.getElementById("arch-zoom-label");
+  if (label) label.textContent = Math.round(zoom * 100) + "%";
+  const fitBtn = document.querySelector('#dag-canvas-wrap [data-arch-zoom="reset"]');
+  if (fitBtn) fitBtn.classList.toggle("is-active", Boolean(archViewState.autoFit));
+}
+
+function archFitZoom() {
+  if (typeof document === "undefined") return 1;
+  const scroller = document.getElementById("arch-canvas-scroll");
+  const world = document.getElementById("arch-world");
+  if (!scroller || !world) return 1;
+  const w = Number(world.getAttribute("data-world-w")) || 0;
+  const avail = scroller.clientWidth - 2;
+  if (!w || avail <= 0) return 1;
+  return archClamp(avail / w, ARCH_LAYOUT.zoomMin, 1);
+}
+
+function renderArchitecture() {
+  if (typeof document === "undefined" || !sessionData) return false;
+  const wrap = document.getElementById("dag-canvas-wrap");
+  if (!wrap) return false;
+  const arch = normalizeArchitecture(topologyMeta, sessionData);
+  if (!arch) { wrap.classList.remove("arch-wrap"); return false; }
+  const prevScroll = document.getElementById("arch-canvas-scroll");
+  const keepScroll = prevScroll ? { left: prevScroll.scrollLeft, top: prevScroll.scrollTop } : null;
+  if (archViewState.autoFit) {
+    const fit = archFitZoom();
+    archViewState.zoom = fit;
+  }
+  const html = buildArchitectureHtml(arch, { focus: archViewState.focus, collapsed: archViewState.collapsed, edgeKind: archViewState.edgeKind, zoom: archViewState.zoom });
+  if (!html) { wrap.classList.remove("arch-wrap"); return false; }
+  wrap.classList.add("arch-wrap");
+  wrap.innerHTML = html;
+  bindArchitectureEvents();
+  archApplyZoom();
+  if (keepScroll) {
+    const scroller = document.getElementById("arch-canvas-scroll");
+    if (scroller) { scroller.scrollLeft = keepScroll.left; scroller.scrollTop = keepScroll.top; }
+  }
+  return true;
+}
+
+function archSetFocus(focus) {
+  archViewState.focus = focus || null;
+  renderArchitecture();
+}
+
+function archActivateTask(tid) {
+  if (!tid) return;
+  const arch = normalizeArchitecture(topologyMeta, sessionData);
+  if (!arch) return;
+  if (archFindXintegr(arch, tid)) { archViewState.focus = { type: "xinteg", id: tid }; renderArchitecture(); return; }
+  archViewState.focus = { type: "task", id: tid };
+  if (sessionData && sessionData.tasks && sessionData.tasks[tid] && typeof selectTask === "function") {
+    selectTask(tid);
+  } else {
+    renderArchitecture();
+  }
+}
+
+function archClearHover(root) {
+  const marks = ["is-hover", "is-link-hover", "is-task-hover"];
+  root.querySelectorAll(".is-hover, .is-link-hover, .is-task-hover").forEach((el) => marks.forEach((c) => el.classList.remove(c)));
+}
+
+function archApplyHover(ev) {
+  const root = ev.currentTarget;
+  const target = ev.target;
+  if (!root || !target || typeof target.closest !== "function") return;
+  archClearHover(root);
+  const taskEl = target.closest("[data-arch-task]");
+  const edgeEl = target.closest("[data-arch-edge]");
+  const xEdge = target.closest("[data-arch-xedge-from]");
+  const xCard = target.closest("[data-arch-xinteg-card]");
+  const modCard = target.closest("[data-arch-module]");
+  if (taskEl) {
+    const tid = taskEl.getAttribute("data-arch-task");
+    root.querySelectorAll("[data-arch-edge]").forEach((g) => {
+      const tids = (g.getAttribute("data-arch-tasks") || "").split(/\s+/);
+      if (tids.includes(tid)) g.classList.add("is-hover");
+    });
+    root.querySelectorAll("[data-arch-xinteg-card]").forEach((c) => {
+      const tr = (c.getAttribute("data-arch-triggers") || "").split(/\s+/);
+      if (tr.includes(tid)) c.classList.add("is-hover");
+    });
+  } else if (edgeEl) {
+    const from = edgeEl.getAttribute("data-from-module");
+    const to = edgeEl.getAttribute("data-to-module");
+    root.querySelectorAll("[data-arch-module]").forEach((c) => {
+      const mid = c.getAttribute("data-arch-module");
+      if (mid === from || mid === to) c.classList.add("is-link-hover");
+    });
+    const tids = (edgeEl.getAttribute("data-arch-tasks") || "").split(/\s+/);
+    root.querySelectorAll("[data-arch-task]").forEach((r) => {
+      if (tids.includes(r.getAttribute("data-arch-task"))) r.classList.add("is-task-hover");
+    });
+  } else if (xEdge) {
+    const from = xEdge.getAttribute("data-arch-xedge-from");
+    const to = xEdge.getAttribute("data-arch-xedge-to");
+    root.querySelectorAll("[data-arch-module]").forEach((c) => {
+      if (c.getAttribute("data-arch-module") === from) c.classList.add("is-link-hover");
+    });
+    root.querySelectorAll("[data-arch-xinteg-card]").forEach((c) => {
+      if (c.getAttribute("data-arch-xinteg-card") === to) c.classList.add("is-link-hover");
+    });
+  } else if (xCard) {
+    const nid = xCard.getAttribute("data-arch-xinteg-card");
+    root.querySelectorAll("[data-arch-task]").forEach((r) => {
+      const xids = (r.getAttribute("data-arch-xintegr") || "").split(/\s+/);
+      if (xids.includes(nid)) r.classList.add("is-task-hover");
+    });
+    root.querySelectorAll("[data-arch-xedge-from]").forEach((g) => {
+      if (g.getAttribute("data-arch-xedge-to") === nid) g.classList.add("is-hover");
+    });
+  } else if (modCard) {
+    const mid = modCard.getAttribute("data-arch-module");
+    root.querySelectorAll("[data-arch-edge]").forEach((g) => {
+      if (g.getAttribute("data-from-module") === mid || g.getAttribute("data-to-module") === mid) g.classList.add("is-hover");
+    });
+    root.querySelectorAll("[data-arch-xedge-from]").forEach((g) => {
+      if (g.getAttribute("data-arch-xedge-from") === mid) g.classList.add("is-hover");
+    });
+  }
+}
+
+function archHandleClick(ev) {
+  const root = ev.currentTarget;
+  const target = ev.target;
+  if (!root || !target || typeof target.closest !== "function") return;
+  const zoomBtn = target.closest("[data-arch-zoom]");
+  if (zoomBtn) {
+    const action = zoomBtn.getAttribute("data-arch-zoom");
+    if (action === "reset") {
+      archViewState.autoFit = true;
+      archViewState.zoom = archFitZoom();
+    } else {
+      archViewState.autoFit = false;
+      archViewState.zoom = archClamp((Number(archViewState.zoom) || 1) + (action === "in" ? ARCH_LAYOUT.zoomStep : -ARCH_LAYOUT.zoomStep), ARCH_LAYOUT.zoomMin, ARCH_LAYOUT.zoomMax);
+    }
+    renderArchitecture();
+    return;
+  }
+  const kindBtn = target.closest("[data-arch-edge-kind]");
+  if (kindBtn) {
+    const k = kindBtn.getAttribute("data-arch-edge-kind");
+    archViewState.edgeKind = ["all", "contract", "arbitration", "dependency"].includes(k) ? k : "all";
+    renderArchitecture();
+    return;
+  }
+  const closeBtn = target.closest("[data-arch-focus-close]");
+  if (closeBtn) { archSetFocus(null); return; }
+  const toggleBtn = target.closest("[data-arch-toggle]");
+  if (toggleBtn) {
+    const mid = toggleBtn.getAttribute("data-arch-toggle");
+    archViewState.collapsed[mid] = !archViewState.collapsed[mid];
+    renderArchitecture();
+    return;
+  }
+  const taskEl = target.closest("[data-arch-task]");
+  if (taskEl) { archActivateTask(taskEl.getAttribute("data-arch-task")); return; }
+  const modChip = target.closest("[data-arch-focus-module]");
+  if (modChip) {
+    const mid = modChip.getAttribute("data-arch-focus-module");
+    archViewState.focus = archViewState.focus && archViewState.focus.type === "module" && archViewState.focus.id === mid ? null : { type: "module", id: mid };
+    renderArchitecture();
+    return;
+  }
+  const xLink = target.closest("[data-arch-focus-xinteg]");
+  if (xLink) { archActivateTask(xLink.getAttribute("data-arch-focus-xinteg")); return; }
+  const edgeEl = target.closest("[data-arch-edge]");
+  if (edgeEl) {
+    const id = edgeEl.getAttribute("data-arch-edge");
+    archViewState.focus = archViewState.focus && archViewState.focus.type === "link" && archViewState.focus.id === id ? null : { type: "link", id };
+    renderArchitecture();
+    return;
+  }
+  const xCard = target.closest("[data-arch-xinteg-card]");
+  if (xCard) { archActivateTask(xCard.getAttribute("data-arch-xinteg-card")); return; }
+  const uCard = target.closest("[data-arch-unassigned]");
+  if (uCard) { archActivateTask(uCard.getAttribute("data-arch-unassigned")); return; }
+  const modCard = target.closest("[data-arch-module]");
+  if (modCard) {
+    const mid = modCard.getAttribute("data-arch-module");
+    archViewState.focus = archViewState.focus && archViewState.focus.type === "module" && archViewState.focus.id === mid ? null : { type: "module", id: mid };
+    renderArchitecture();
+    return;
+  }
+}
+
+function archHandleKeydown(ev) {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const target = ev.target;
+  if (!target || typeof target.closest !== "function") return;
+  const el = target.closest('[role="button"], [data-arch-edge]');
+  if (!el) return;
+  const tag = (el.tagName || "").toLowerCase();
+  if (tag === "button") return; // 原生按钮自行触发 click
+  ev.preventDefault();
+  el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+}
+
+function archHandleWheel(ev) {
+  if (!ev.ctrlKey && !ev.metaKey) return;
+  const scroller = document.getElementById("arch-canvas-scroll");
+  if (!scroller) return;
+  if (typeof scroller.contains === "function" && ev.target && !scroller.contains(ev.target)) return;
+  ev.preventDefault();
+  const rect = scroller.getBoundingClientRect();
+  const oldZoom = Number(archViewState.zoom) || 1;
+  const wx = (scroller.scrollLeft + (ev.clientX - rect.left)) / oldZoom;
+  const wy = (scroller.scrollTop + (ev.clientY - rect.top)) / oldZoom;
+  archViewState.autoFit = false;
+  archViewState.zoom = archClamp(oldZoom + (ev.deltaY < 0 ? ARCH_LAYOUT.zoomStep : -ARCH_LAYOUT.zoomStep), ARCH_LAYOUT.zoomMin, ARCH_LAYOUT.zoomMax);
+  renderArchitecture();
+  const sc2 = document.getElementById("arch-canvas-scroll");
+  if (sc2) {
+    sc2.scrollLeft = wx * archViewState.zoom - (ev.clientX - rect.left);
+    sc2.scrollTop = wy * archViewState.zoom - (ev.clientY - rect.top);
+  }
+}
+
+function bindArchitectureEvents() {
+  const root = archFindRoot();
+  if (!root) return;
+  root.addEventListener("click", archHandleClick);
+  root.addEventListener("keydown", archHandleKeydown);
+  root.addEventListener("mouseover", archApplyHover);
+  root.addEventListener("mouseleave", () => archClearHover(root));
+  root.addEventListener("wheel", archHandleWheel, { passive: false });
+  root.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    const target = ev.target;
+    if (!target || typeof target.closest !== "function") return;
+    const scroller = document.getElementById("arch-canvas-scroll");
+    if (!scroller || !scroller.contains(target)) return;
+    if (target.closest("[data-arch-task], [data-arch-edge], [data-arch-module], [data-arch-xinteg-card], [data-arch-unassigned], [data-arch-toggle], button")) return;
+    ev.preventDefault();
+    const start = { x: ev.clientX, y: ev.clientY, left: scroller.scrollLeft, top: scroller.scrollTop };
+    scroller.classList.add("is-panning");
+    const onMove = (e2) => {
+      scroller.scrollLeft = start.left - (e2.clientX - start.x);
+      scroller.scrollTop = start.top - (e2.clientY - start.y);
+    };
+    const onUp = () => {
+      scroller.classList.remove("is-panning");
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     deriveTopology,
@@ -3000,6 +4558,32 @@ if (typeof module !== "undefined" && module.exports) {
     STAGES,
     ROLES,
     ROLE_ORDER,
+    // v6 架构视图
+    normalizeArchitecture,
+    normalizeArchTask,
+    aggregateArchLinks,
+    computeArchLayers,
+    computeArchLayout,
+    archModuleHeight,
+    archLegacyNodes,
+    resolveArchModuleId,
+    archXintegrModuleIds,
+    buildArchEdges,
+    buildArchXEdges,
+    buildArchitectureEdgesSvg,
+    buildArchitectureHtml,
+    buildArchDetailHtml,
+    buildArchModuleDetailHtml,
+    buildArchTaskDetailHtml,
+    buildArchXintegDetailHtml,
+    buildArchLinkDetailHtml,
+    archChooseSides,
+    archEdgeGeometry,
+    archFocusModules,
+    archFindTask,
+    ARCH_LAYOUT,
+    ARCH_TIER_ORDER,
+    ARCH_LINK_KINDS,
   };
 } else if (typeof document !== "undefined") {
   bootstrap();

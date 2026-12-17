@@ -348,7 +348,30 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                     bundle = engine._get_bundle(session)
                 except Exception:
                     bundle = None
-                self._send_json(200, build_project_topology(session, bundle, overview))
+                arch_plan = engine._get_architecture(pid, getattr(session, "spec_version", None))
+                desc_state = (
+                    engine._descoping_state(pid, getattr(session, "spec_version", None)) if arch_plan else None
+                )
+                self._send_json(
+                    200,
+                    build_project_topology(
+                        session,
+                        bundle,
+                        overview,
+                        architecture=arch_plan,
+                        descoping=desc_state,
+                    ),
+                )
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/architecture", path)
+            if m:
+                self._send_json(200, engine.get_architecture(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/descoping", path)
+            if m:
+                self._send_json(200, engine.get_descoping(m.group(1)))
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)
@@ -541,6 +564,32 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/qa-final", path)
             if m:
                 self._send_json(200, engine.run_qa_final(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/descoping", path)
+            if m:
+                report = body.get("report") if isinstance(body.get("report"), dict) else body
+                self._send_json(200, engine.request_descoping(m.group(1), report))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/descoping/decide", path)
+            if m:
+                proposal_id = str(body.get("proposal_id") or "")
+                if not proposal_id:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "decide 缺少 proposal_id。")
+                task_ids = body.get("task_ids")
+                if task_ids is not None and not isinstance(task_ids, list):
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "task_ids 必须是数组。")
+                self._send_json(
+                    200,
+                    engine.decide_descoping(
+                        m.group(1),
+                        proposal_id,
+                        approve=bool(body.get("approve", True)),
+                        task_ids=[str(t) for t in task_ids] if task_ids is not None else None,
+                        reviewer=str(body.get("reviewer") or "human_director"),
+                    ),
+                )
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/checks/build-smoke", path)

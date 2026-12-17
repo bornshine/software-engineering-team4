@@ -160,12 +160,632 @@ def _build_requirement_meta(bundle: Optional[HandoffBundle]) -> Tuple[Dict[str, 
     return req_meta, gdd_meta, interactions
 
 
+ARCH_VIEW_SCHEMA = "arch-view/v1"
+QUALITY_TIERS = ("Q3", "Q2", "Q1", "Q0")
+QUALITY_TIER_ZH = {
+    "Q3": "完整交付",
+    "Q2": "轻度减重",
+    "Q1": "大幅减重",
+    "Q0": "延后/裁剪",
+}
+TASK_STATE_ZH = {
+    "PENDING": "未开始",
+    "READY": "待执行",
+    "RUNNING": "制作中",
+    "WAITING_VERIFY": "审核中",
+    "WAITING_DECISION": "待你确认",
+    "SUCCEEDED": "已完成",
+    "FAILED": "需重做",
+    "BLOCKED": "受阻",
+    "SKIPPED": "已跳过",
+    "MISSING": "未生成",
+    "CANCELLED": "已取消",
+    "PAUSED": "已暂停",
+    "DONE": "已完成",
+    "ACTIVE": "进行中",
+    "PARTIAL": "部分完成",
+    "EMPTY": "无任务",
+}
+MODULE_STATE_ZH = {
+    "DONE": "已完成",
+    "ACTIVE": "进行中",
+    "PARTIAL": "部分完成",
+    "PENDING": "未开始",
+    "EMPTY": "无任务",
+}
+LINK_STATUS_ZH = {
+    "satisfied": "已满足",
+    "pending": "待联调",
+    "blocked": "受阻",
+    "unknown": "未知",
+}
+PROPOSAL_STATUS_ZH = {
+    "pending": "待审批",
+    "approved": "已批准",
+    "rejected": "已驳回",
+}
+IN_FLIGHT_TASK_STATES = {"RUNNING", "WAITING_VERIFY", "WAITING_DECISION"}
+ACTIVE_GROUP_STATUSES = {"DISPATCHED", "TECH_ACCEPTED", "MILESTONE_ACTIVE"}
+FAILED_TASK_STATES = {"FAILED", "BLOCKED"}
+
+
+def _as_list(value: Any) -> List[Any]:
+    """Tolerate missing / scalar values coming from legacy or partially written plans."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def _as_str_list(value: Any) -> List[str]:
+    out: List[str] = []
+    for item in _as_list(value):
+        text = str(item) if item is not None else ""
+        if text:
+            out.append(text)
+    return out
+
+
+def _normalize_quality_tier(value: Any) -> str:
+    tier = str(value or "Q3").strip().upper()
+    return tier if tier in QUALITY_TIERS else "Q3"
+
+
+def _arch_task_is_done(task: Optional[Dict[str, Any]]) -> bool:
+    if not task:
+        return False
+    if str(task.get("state") or "") == "SUCCEEDED":
+        return True
+    skip = task.get("skip")
+    return isinstance(skip, dict) and skip.get("waiver") is True
+
+
+def _arch_task_is_failed(task: Optional[Dict[str, Any]]) -> bool:
+    return bool(task) and str(task.get("state") or "") in FAILED_TASK_STATES
+
+
+def _build_descoping_projection(
+    descoping: Any,
+) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]], Dict[str, Any]]:
+    """Project descoping state (tiers + proposals) defensively; never mutates input."""
+    desc = descoping if isinstance(descoping, dict) else {}
+    tiers_map: Dict[str, Dict[str, Any]] = {}
+    raw_tiers = desc.get("tiers")
+    if isinstance(raw_tiers, dict):
+        for raw_tid, meta in raw_tiers.items():
+            tid = str(raw_tid or "")
+            if not tid:
+                continue
+            if isinstance(meta, dict):
+                tier = _normalize_quality_tier(meta.get("tier"))
+                tiers_map[tid] = {
+                    "tier": tier,
+                    "from": meta.get("from"),
+                    "authorization": meta.get("authorization"),
+                    "hours_factor": meta.get("hours_factor"),
+                }
+            else:
+                tiers_map[tid] = {
+                    "tier": _normalize_quality_tier(meta),
+                    "from": None,
+                    "authorization": None,
+                    "hours_factor": None,
+                }
+
+    proposals_out: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(_as_list(desc.get("proposals"))):
+        if not isinstance(raw, dict):
+            continue
+        row = dict(raw)
+        status = str(row.get("status") or "pending").strip().lower()
+        if status not in PROPOSAL_STATUS_ZH:
+            status = "pending"
+        changes_out: List[Dict[str, Any]] = []
+        for raw_change in _as_list(row.get("changes")):
+            if not isinstance(raw_change, dict):
+                continue
+            change = dict(raw_change)
+            change["task_id"] = str(change.get("task_id") or "")
+            change["from_tier"] = _normalize_quality_tier(change.get("from_tier"))
+            change["to_tier"] = _normalize_quality_tier(change.get("to_tier"))
+            changes_out.append(change)
+        row["proposal_id"] = str(row.get("proposal_id") or f"PROP-{idx + 1:03d}")
+        row["status"] = status
+        row["status_zh"] = PROPOSAL_STATUS_ZH[status]
+        row["changes"] = changes_out
+        row["task_ids"] = sorted({c["task_id"] for c in changes_out if c.get("task_id")})
+        row["change_count"] = len(changes_out)
+        proposals_out.append(row)
+
+    # Fallback: when the tier table is missing/incomplete, approved proposals still
+    # mark their target tasks as descoped so badges never contradict the audit trail.
+    for proposal in proposals_out:
+        if proposal["status"] != "approved":
+            continue
+        for change in proposal["changes"]:
+            tid = change["task_id"]
+            if not tid or tid in tiers_map or change["to_tier"] == "Q3":
+                continue
+            tiers_map[tid] = {
+                "tier": change["to_tier"],
+                "from": change["from_tier"],
+                "authorization": proposal.get("authorization"),
+                "hours_factor": change.get("hours_factor"),
+            }
+
+    tiers_out: Dict[str, Dict[str, Any]] = {
+        tier: {"tier": tier, "label": QUALITY_TIER_ZH[tier], "count": 0, "task_ids": []}
+        for tier in QUALITY_TIERS
+    }
+    for tid in sorted(tiers_map):
+        tier = tiers_map[tid]["tier"]
+        tiers_out[tier]["count"] += 1
+        tiers_out[tier]["task_ids"].append(tid)
+    descoped_count = sum(1 for info in tiers_map.values() if info["tier"] != "Q3")
+    pending_count = sum(1 for p in proposals_out if p["status"] == "pending")
+    raw_summary = desc.get("summary")
+    descoping_out = {
+        "schema_version": str(desc.get("schema_version") or ""),
+        "active": bool(descoped_count or pending_count),
+        "descoped_count": descoped_count,
+        "pending_count": pending_count,
+        "proposals": proposals_out,
+        "summary": dict(raw_summary) if isinstance(raw_summary, dict) else {},
+        "tiers": {tid: dict(tiers_map[tid]) for tid in sorted(tiers_map)},
+    }
+    return tiers_map, tiers_out, descoping_out
+
+
+def _build_architecture_view(
+    architecture: Any,
+    descoping: Any,
+    *,
+    tasks: Dict[str, Dict[str, Any]],
+    group_rows: List[Dict[str, Any]],
+    integrations: List[Dict[str, Any]],
+    project_id: str,
+    spec_version: str,
+) -> Dict[str, Any]:
+    """Project the normalized arch plan onto live session state for the module-map view.
+
+    Read-only: every field is derived from ``architecture`` (plan), ``descoping`` (state),
+    ``tasks``/``group_rows``/``integrations`` (the already-derived topology snapshots).
+    Unknown task ids, missing fields and legacy plans degrade into ``missing_task_ids`` /
+    ``unassigned`` / ``MISSING`` nodes instead of raising.
+    """
+    arch = architecture if isinstance(architecture, dict) else {}
+    tiers_map, tiers_out, descoping_out = _build_descoping_projection(descoping)
+
+    task_group: Dict[str, str] = {}
+    group_status: Dict[str, str] = {}
+    for group in group_rows:
+        gid = str(group.get("group_id") or "")
+        if not gid:
+            continue
+        group_status[gid] = str(group.get("status") or "PENDING")
+        for tid in _as_str_list(group.get("task_ids")):
+            task_group[tid] = gid
+
+    plan_tasks: Dict[str, Dict[str, Any]] = {}
+    for raw in _as_list(arch.get("tasks")):
+        if isinstance(raw, dict) and raw.get("task_id"):
+            plan_tasks[str(raw["task_id"])] = raw
+
+    def task_node(
+        tid: str,
+        *,
+        module_id: Optional[str],
+        module_micro: Optional[Dict[str, Any]],
+        is_xintegr: bool,
+    ) -> Dict[str, Any]:
+        src = tasks.get(tid) or {}
+        plan_task = plan_tasks.get(tid) or {}
+        present = tid in tasks
+        state = str(src.get("state") or "PENDING") if present else "MISSING"
+        tier_info = tiers_map.get(tid) or {
+            "tier": "Q3",
+            "from": None,
+            "authorization": None,
+            "hours_factor": None,
+        }
+        tier = tier_info["tier"]
+        micro = _as_str_list((module_micro or {}).get(tid)) if isinstance(module_micro, dict) else []
+        substeps = _as_str_list(plan_task.get("substeps"))
+        if not substeps:
+            substeps = _as_str_list(plan_task.get("micro_steps"))
+        if not micro:
+            micro = list(substeps)
+        if not substeps:
+            substeps = list(micro)
+        deps = _as_str_list(src.get("depends_on")) or _as_str_list(plan_task.get("depends_on"))
+        try:
+            estimate = float(src.get("estimate_hours", plan_task.get("estimate_hours", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            estimate = 0.0
+        raw_skip = src.get("skip") if isinstance(src.get("skip"), dict) else {}
+        skip = {"waiver": raw_skip.get("waiver"), "reason": str(raw_skip.get("reason") or "")}
+        done = present and (state == "SUCCEEDED" or skip["waiver"] is True)
+        descoped = tier != "Q3"
+        return {
+            "task_id": tid,
+            "title": str(src.get("title") or plan_task.get("title") or tid),
+            "kind": str(src.get("kind") or plan_task.get("kind") or ""),
+            "role": str(src.get("role") or ""),
+            "priority": str(src.get("priority") or plan_task.get("priority") or ""),
+            "state": state,
+            "state_label": TASK_STATE_ZH.get(state, state),
+            "done": bool(done),
+            "quality_tier": tier,
+            "quality_tier_label": QUALITY_TIER_ZH[tier],
+            "descoped": bool(descoped),
+            "descoping": (
+                {
+                    "from": tier_info.get("from"),
+                    "authorization": tier_info.get("authorization"),
+                    "hours_factor": tier_info.get("hours_factor"),
+                }
+                if descoped
+                else None
+            ),
+            "group_id": task_group.get(tid),
+            "module_id": module_id,
+            "depends_on": deps,
+            "micro_steps": micro,
+            "substeps": substeps,
+            "acceptance_focus": _as_str_list(plan_task.get("acceptance_focus")),
+            "rationale": str(plan_task.get("rationale") or ""),
+            "estimate_hours": estimate,
+            "gdd_ref": src.get("gdd_ref") or plan_task.get("gdd_ref"),
+            "dev_stage": str(src.get("dev_stage") or ""),
+            "is_xintegr": bool(is_xintegr),
+            "skip": skip,
+        }
+
+    # ------------------------------------------------------------------
+    # Modules: plan order; task order strictly follows plan.task_ids
+    # ------------------------------------------------------------------
+    plan_modules = [m for m in _as_list(arch.get("modules")) if isinstance(m, dict)]
+    plan_xintegr = [x for x in _as_list(arch.get("xintegr")) if isinstance(x, dict)]
+    integrations_by_module: Dict[str, Dict[str, Any]] = {}
+    for integ in integrations:
+        ikey = str(integ.get("module_id") or "")
+        if ikey and ikey not in integrations_by_module:
+            integrations_by_module[ikey] = integ
+
+    modules_out: List[Dict[str, Any]] = []
+    seen_module_ids: set = set()
+    assigned: set = set()
+    task_to_module: Dict[str, str] = {}
+    for idx, raw_module in enumerate(plan_modules):
+        orig_mid = str(raw_module.get("module_id") or "").strip()
+        mid = orig_mid or f"M{idx + 1:02d}"
+        suffix = 2
+        while mid in seen_module_ids:
+            mid = f"{orig_mid or f'M{idx + 1:02d}'}-{suffix}"
+            suffix += 1
+        seen_module_ids.add(mid)
+        gdd_ref = str(raw_module.get("gdd_ref") or orig_mid or mid)
+
+        ordered: List[str] = []
+        seen_tids: set = set()
+        for tid in _as_str_list(raw_module.get("task_ids")):
+            if tid not in seen_tids:
+                seen_tids.add(tid)
+                ordered.append(tid)
+        # Plan tasks pointing at this module but omitted from task_ids are appended.
+        for tid, plan_task in plan_tasks.items():
+            plan_mid = str(plan_task.get("module_id") or "")
+            if plan_mid and plan_mid in (orig_mid, mid) and tid not in seen_tids:
+                seen_tids.add(tid)
+                ordered.append(tid)
+
+        micro_map = raw_module.get("micro_steps") if isinstance(raw_module.get("micro_steps"), dict) else {}
+        nodes: List[Dict[str, Any]] = []
+        missing_ids: List[str] = []
+        for tid in ordered:
+            assigned.add(tid)
+            task_to_module[tid] = mid
+            if tid in tasks:
+                nodes.append(task_node(tid, module_id=mid, module_micro=micro_map, is_xintegr=False))
+            else:
+                missing_ids.append(tid)
+
+        gids = {str(node["group_id"]) for node in nodes if node.get("group_id")}
+        for group in group_rows:
+            gid = str(group.get("group_id") or "")
+            if gid and str(group.get("module_id") or "") in (orig_mid, gdd_ref):
+                gids.add(gid)
+        gids_sorted = sorted(gids)
+
+        state_counts: Dict[str, int] = {}
+        for node in nodes:
+            state_counts[node["state"]] = state_counts.get(node["state"], 0) + 1
+        total = len(nodes)
+        done = sum(1 for node in nodes if node["done"])
+        running = sum(1 for node in nodes if node["state"] in IN_FLIGHT_TASK_STATES)
+        failed = sum(1 for node in nodes if node["state"] == "FAILED")
+        blocked = sum(1 for node in nodes if node["state"] == "BLOCKED")
+        dispatched_active = any(group_status.get(gid) in ACTIVE_GROUP_STATUSES for gid in gids_sorted)
+        if total == 0:
+            module_state = "EMPTY"
+        elif done == total:
+            module_state = "DONE"
+        elif running > 0 or dispatched_active:
+            module_state = "ACTIVE"
+        elif done > 0 or failed > 0 or blocked > 0:
+            module_state = "PARTIAL"
+        else:
+            module_state = "PENDING"
+        progress_pct = round(done * 100.0 / total, 1) if total else 0.0
+        integ = integrations_by_module.get(gdd_ref) or integrations_by_module.get(orig_mid) or {}
+        modules_out.append(
+            {
+                "module_id": mid,
+                "title": str(raw_module.get("title") or ""),
+                "gdd_ref": gdd_ref,
+                "pillar": str(raw_module.get("pillar") or ""),
+                "priority": str(raw_module.get("priority") or ""),
+                "core": bool(raw_module.get("core", False)),
+                "summary": str(raw_module.get("summary") or ""),
+                "state": module_state,
+                "state_label": MODULE_STATE_ZH[module_state],
+                "total": total,
+                "done": done,
+                "running": running,
+                "failed": failed,
+                "blocked": blocked,
+                "progress_pct": progress_pct,
+                "task_ids": [node["task_id"] for node in nodes],
+                "tasks": nodes,
+                "missing_task_ids": missing_ids,
+                "group_ids": gids_sorted,
+                "group_status": {gid: group_status.get(gid, "PENDING") for gid in gids_sorted},
+                "integration_id": integ.get("task_id"),
+                "integration_state": integ.get("state"),
+                "xintegr_ids": [],
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # XINTEG joint-integration nodes (plan order, then session-only nodes)
+    # ------------------------------------------------------------------
+    xintegr_out: List[Dict[str, Any]] = []
+    x_seen: set = set()
+    session_x_ids = sorted(
+        tid
+        for tid, task in tasks.items()
+        if tid.upper().startswith("XINTEG") or str(task.get("kind") or "").upper() == "XINTEG"
+    )
+
+    def x_node(
+        node_id: str,
+        raw: Dict[str, Any],
+        sess: Optional[Dict[str, Any]],
+        inferred_module_ids: List[str],
+        inferred_triggers: List[str],
+    ) -> Dict[str, Any]:
+        present = sess is not None
+        state = str(sess.get("state") or "PENDING") if present else "MISSING"
+        triggers = _as_str_list(raw.get("trigger_task_ids")) or inferred_triggers
+        module_ids = _as_str_list(raw.get("module_ids")) or inferred_module_ids
+        deps = _as_str_list((sess or {}).get("depends_on")) or triggers
+        trigger_rows = []
+        for tid in triggers:
+            t = tasks.get(tid) or {}
+            trigger_rows.append(
+                {
+                    "task_id": tid,
+                    "title": str(t.get("title") or ""),
+                    "state": str(t.get("state") or "MISSING"),
+                    "done": _arch_task_is_done(t) if t else False,
+                }
+            )
+        return {
+            "node_id": node_id,
+            "task_id": node_id,
+            "title": str(raw.get("title") or (sess or {}).get("title") or node_id),
+            "module_ids": module_ids,
+            "trigger_task_ids": triggers,
+            "triggers": trigger_rows,
+            "gdd_refs": _as_str_list(raw.get("gdd_refs")),
+            "symbols": _as_str_list(raw.get("symbols")),
+            "checks": _as_str_list(raw.get("checks")),
+            "rationale": str(raw.get("rationale") or ""),
+            "state": state,
+            "state_label": TASK_STATE_ZH.get(state, state),
+            "status_zh": TASK_STATE_ZH.get(state, state),
+            "depends_on": deps,
+            "group_id": task_group.get(node_id),
+            "is_xintegr": True,
+        }
+
+    for raw in plan_xintegr:
+        node_id = str(raw.get("node_id") or raw.get("task_id") or "")
+        if not node_id or node_id in x_seen:
+            continue
+        x_seen.add(node_id)
+        xintegr_out.append(x_node(node_id, raw, tasks.get(node_id), [], []))
+    for tid in session_x_ids:
+        if tid in x_seen:
+            continue
+        x_seen.add(tid)
+        sess = tasks[tid]
+        triggers = _as_str_list(sess.get("depends_on"))
+        inferred_modules = sorted({task_to_module[d] for d in triggers if d in task_to_module})
+        xintegr_out.append(x_node(tid, {}, sess, inferred_modules, triggers))
+
+    for mod in modules_out:
+        mid = mod["module_id"]
+        mod_tasks = set(mod["task_ids"])
+        mod["xintegr_ids"] = [
+            x["node_id"]
+            for x in xintegr_out
+            if mid in x["module_ids"] or mod_tasks.intersection(x["trigger_task_ids"])
+        ]
+
+    # ------------------------------------------------------------------
+    # Unassigned / compatibility nodes (TECH, INTEG-<gdd>, QA-FINAL, XINTEG, legacy)
+    # ------------------------------------------------------------------
+    unassigned: List[Dict[str, Any]] = []
+    for tid in sorted(tasks):
+        if tid in assigned:
+            continue
+        is_x = tid in x_seen
+        unassigned.append(task_node(tid, module_id=None, module_micro=None, is_xintegr=is_x))
+
+    def _unassigned_rank(node: Dict[str, Any]) -> Tuple[int, str]:
+        tid = node["task_id"]
+        if node["kind"] == "TECH":
+            rank = 0
+        elif tid.startswith("INTEG-") and not node["is_xintegr"]:
+            rank = 1
+        elif node["is_xintegr"]:
+            rank = 2
+        elif node["kind"] == "QA_FINAL" or tid == "QA-FINAL":
+            rank = 3
+        else:
+            rank = 4
+        return (rank, tid)
+
+    unassigned.sort(key=_unassigned_rank)
+
+    # ------------------------------------------------------------------
+    # Quality-tier distribution across every projected task (module + unassigned)
+    # ------------------------------------------------------------------
+    # ``descoping["tiers"]`` keeps the raw tier table (tasks carrying an explicit
+    # descoping tier record); ``architecture.tiers`` is the legend distribution
+    # over all projected tasks, so it always agrees with each task's final
+    # ``quality_tier`` and never shows stale zeros when nothing was descoped.
+    all_task_nodes = [node for mod in modules_out for node in mod["tasks"]] + list(unassigned)
+    tiers_out = {
+        tier: {"tier": tier, "label": QUALITY_TIER_ZH[tier], "count": 0, "task_ids": []}
+        for tier in QUALITY_TIERS
+    }
+    for node in all_task_nodes:
+        node_tier = node.get("quality_tier")
+        tier = node_tier if node_tier in QUALITY_TIERS else "Q3"
+        tiers_out[tier]["count"] += 1
+        tiers_out[tier]["task_ids"].append(node["task_id"])
+    for tier in QUALITY_TIERS:
+        tiers_out[tier]["task_ids"].sort()
+
+    # ------------------------------------------------------------------
+    # Cross-module links with live status
+    # ------------------------------------------------------------------
+    cross_out: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(_as_list(arch.get("cross_links"))):
+        if not isinstance(raw, dict):
+            continue
+        from_task = str(raw.get("from_task") or "")
+        to_task = str(raw.get("to_task") or "")
+        from_module = str(raw.get("from_module") or task_to_module.get(from_task) or "")
+        to_module = str(raw.get("to_module") or task_to_module.get(to_task) or "")
+        kind = str(raw.get("kind") or "dependency")
+        from_src = tasks.get(from_task)
+        to_src = tasks.get(to_task)
+        if from_src is None or to_src is None:
+            status = "unknown"
+        elif _arch_task_is_failed(from_src) or _arch_task_is_failed(to_src):
+            status = "blocked"
+        elif _arch_task_is_done(from_src) and _arch_task_is_done(to_src):
+            status = "satisfied"
+        else:
+            status = "pending"
+        raw_hard = raw.get("hard")
+        hard = bool(raw_hard) if raw_hard is not None else kind == "dependency"
+        cross_out.append(
+            {
+                "link_id": str(raw.get("link_id") or f"XL-{idx + 1:03d}"),
+                "from_task": from_task,
+                "to_task": to_task,
+                "from_module": from_module,
+                "to_module": to_module,
+                "kind": kind,
+                "symbols": _as_str_list(raw.get("symbols")),
+                "rationale": str(raw.get("rationale") or ""),
+                "hard": hard,
+                "status": status,
+                "status_zh": LINK_STATUS_ZH[status],
+                "from_state": str(from_src.get("state") or "PENDING") if from_src else "MISSING",
+                "to_state": str(to_src.get("state") or "PENDING") if to_src else "MISSING",
+            }
+        )
+
+    arbitration_out: List[Dict[str, Any]] = []
+    for raw in _as_list(arch.get("arbitration")):
+        if not isinstance(raw, dict):
+            continue
+        participants = _as_str_list(raw.get("participants"))
+        module_ids = _as_str_list(raw.get("module_ids"))
+        if not module_ids:
+            module_ids = sorted({task_to_module[p] for p in participants if p in task_to_module})
+        arbitration_out.append(
+            {
+                "participants": participants,
+                "module_ids": module_ids,
+                "constraint": str(raw.get("constraint") or ""),
+                "source": str(raw.get("source") or ""),
+            }
+        )
+
+    # ------------------------------------------------------------------
+    # Stats (module tasks only; unassigned reported separately)
+    # ------------------------------------------------------------------
+    module_task_nodes = [node for mod in modules_out for node in mod["tasks"]]
+    stats = {
+        "modules_total": len(modules_out),
+        "modules_done": sum(1 for m in modules_out if m["state"] == "DONE"),
+        "modules_active": sum(1 for m in modules_out if m["state"] == "ACTIVE"),
+        "modules_partial": sum(1 for m in modules_out if m["state"] == "PARTIAL"),
+        "modules_pending": sum(1 for m in modules_out if m["state"] == "PENDING"),
+        "modules_empty": sum(1 for m in modules_out if m["state"] == "EMPTY"),
+        "tasks_total": len(module_task_nodes),
+        "tasks_done": sum(1 for node in module_task_nodes if node["done"]),
+        "tasks_running": sum(1 for node in module_task_nodes if node["state"] in IN_FLIGHT_TASK_STATES),
+        "tasks_failed": sum(1 for node in module_task_nodes if node["state"] == "FAILED"),
+        "xintegr_total": len(xintegr_out),
+        "xintegr_done": sum(1 for x in xintegr_out if x["state"] == "SUCCEEDED"),
+        "descoped_tasks": descoping_out["descoped_count"],
+        "unassigned_total": len(unassigned),
+        "missing_tasks": sum(len(m["missing_task_ids"]) for m in modules_out),
+        "cross_link_count": len(cross_out),
+        "arbitration_count": len(arbitration_out),
+    }
+
+    return {
+        "schema_version": ARCH_VIEW_SCHEMA,
+        "source": str(arch.get("source") or "unknown"),
+        "arch_schema_version": str(arch.get("schema_version") or ""),
+        "strategy_summary": str(arch.get("strategy_summary") or ""),
+        "project_id": str(project_id or ""),
+        "spec_version": str(spec_version or ""),
+        "fallback_reason": arch.get("fallback_reason"),
+        "risks": _as_str_list(arch.get("risks")),
+        "modules": modules_out,
+        "unassigned": unassigned,
+        "xintegr": xintegr_out,
+        "cross_links": cross_out,
+        "arbitration": arbitration_out,
+        "tiers": tiers_out,
+        "descoping": descoping_out,
+        "stats": stats,
+    }
+
+
 def build_project_topology(
     session: SessionState,
     bundle: Optional[HandoffBundle],
     overview: Dict[str, Any],
+    *,
+    architecture: Optional[Dict[str, Any]] = None,
+    descoping: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build a read-only group/checkpoint/merge/QA topology for visualization."""
+    """Build a read-only group/checkpoint/merge/QA topology for visualization.
+
+    ``architecture`` / ``descoping`` are optional v6 inputs. When ``architecture`` is
+    None the returned mapping is byte-for-byte compatible with the pre-v6 contract
+    (no ``architecture`` key); when provided a derived ``architecture`` view is
+    appended for the module-map frontend without altering any legacy field.
+    """
     tasks = {tid: _task_snapshot(t) for tid, t in (getattr(session, "tasks", {}) or {}).items()}
     req_meta, gdd_meta, interactions = _build_requirement_meta(bundle)
     plan = (overview or {}).get("plan") or {}
@@ -646,7 +1266,7 @@ def build_project_topology(
         "insight": insight,
     }
 
-    return {
+    topology: Dict[str, Any] = {
         "schema_version": "project-topology/v1",
         "project_id": str(getattr(session, "project_id", "") or ""),
         "spec_version": str(getattr(session, "spec_version", "") or ""),
@@ -673,3 +1293,15 @@ def build_project_topology(
             "dispatched_count": len(dispatched),
         },
     }
+    if architecture is not None:
+        # v6 modular DAG view, derived read-only from the persisted arch plan + live state.
+        topology["architecture"] = _build_architecture_view(
+            architecture,
+            descoping,
+            tasks=tasks,
+            group_rows=groups_out,
+            integrations=integrations_out,
+            project_id=topology["project_id"],
+            spec_version=topology["spec_version"],
+        )
+    return topology

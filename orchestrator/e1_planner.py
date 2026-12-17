@@ -57,10 +57,17 @@ def build_e1_plan(
     bundle: HandoffBundle,
     *,
     template: Optional[Dict[str, Any]] = None,
+    architecture: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Build deterministic E1 group plan covering TECH-001 (BOOTSTRAP) + all production tasks."""
+    """Build deterministic E1 group plan covering TECH-001 (BOOTSTRAP) + all production tasks.
+
+    v6: when ``architecture`` (an arch-plan/v1 dict) is supplied and no explicit E1
+    template is configured, production groups follow the architecture's finer
+    module split (one E1 group per architecture module, multiple groups per GDD).
+    """
     tasks = {tid: t.model_copy(deep=True) for tid, t in session.tasks.items()}
     groups: Dict[str, Dict[str, Any]] = {}
+    architecture_used = False
 
     if template is not None:
         is_v2 = template.get("schema_version") == "execution-template/v2"
@@ -131,6 +138,52 @@ def build_e1_plan(
         for mod, mod_tasks in sorted(rem_by_mod.items()):
             gid = f"TG-{mod}-EXTRA"
             groups[gid] = _make_production_group(gid, mod, mod_tasks, bundle, boot_deps)
+    elif isinstance(architecture, dict) and architecture.get("modules"):
+        architecture_used = True
+        boot_gid = "TG-BOOTSTRAP-TECH"
+        boot_deps: List[str] = []
+        if "TECH-001" in tasks:
+            groups[boot_gid] = _make_bootstrap_group(tasks["TECH-001"], bundle)
+            boot_deps = [boot_gid]
+        covered: set[str] = set()
+        for mod in sorted(architecture.get("modules", []), key=lambda m: str(m.get("module_id"))):
+            gdd_ref = str(mod.get("gdd_ref") or "")
+            mid = str(mod.get("module_id") or "")
+            tids = [str(t) for t in mod.get("task_ids") or []]
+            if not mid or not gdd_ref:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"架构模块缺少 module_id/gdd_ref: {mod!r}")
+            gdd_modules = getattr(getattr(bundle, "gdd_index", None), "modules", None)
+            if gdd_modules is None:
+                gdd_modules = getattr(bundle, "gdd_index", None) or []
+            if gdd_ref not in {g.gdd_id for g in gdd_modules}:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"架构模块 {mid} 的 gdd_ref 不存在: {gdd_ref}")
+            mod_tasks: List[Any] = []
+            for tid in sorted(tids):
+                task = tasks.get(tid)
+                if task is None or task.kind not in KIND_TO_DISCIPLINE:
+                    raise OrchestratorError("ERR_EXEC_CONFIG", f"架构模块 {mid} 包含未知或非生产任务: {tid}")
+                if task.gdd_ref != gdd_ref:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFIG", f"架构模块 {mid}（{gdd_ref}）不能包含属于 {task.gdd_ref} 的任务 {tid}"
+                    )
+                mod_tasks.append(task)
+                covered.add(tid)
+            if not mod_tasks:
+                continue
+            gid = f"TG-{mid}"
+            if gid in groups:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 组 ID 冲突: {gid}")
+            groups[gid] = _make_production_group(gid, gdd_ref, mod_tasks, bundle, boot_deps)
+            groups[gid]["architecture_module_id"] = mid
+            groups[gid]["module_title"] = str(mod.get("title") or mid)
+        # Defensive: auto-cover production tasks the architecture did not assign.
+        rem_by_mod: Dict[str, List[Any]] = defaultdict(list)
+        for t in sorted(tasks.values(), key=lambda x: x.task_id):
+            if t.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD) and t.task_id not in covered and t.gdd_ref:
+                rem_by_mod[t.gdd_ref].append(t)
+        for mod, mod_tasks in sorted(rem_by_mod.items()):
+            gid = f"TG-{mod}-EXTRA"
+            groups[gid] = _make_production_group(gid, mod, mod_tasks, bundle, boot_deps)
     else:
         boot_deps = []
         if "TECH-001" in tasks:
@@ -149,13 +202,17 @@ def build_e1_plan(
     _propagate_group_dependencies(groups, tasks)
     task_edges = {tid: sorted(t.depends_on) for tid, t in sorted(tasks.items())}
     graph_sha = stable_json_sha256({"groups": groups, "task_edges": task_edges})
-    return {
+    plan: Dict[str, Any] = {
         "schema_version": "e1-plan/v2",
         "revision_seq": 1,
         "graph_sha256": graph_sha,
         "groups": groups,
         "task_edges": task_edges,
     }
+    if architecture_used:
+        plan["schema_version"] = "e1-plan/v3"
+        plan["architecture_hash"] = stable_json_sha256(architecture)
+    return plan
 
 
 def _make_bootstrap_group(tech_task, bundle: HandoffBundle) -> Dict[str, Any]:
