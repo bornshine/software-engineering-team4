@@ -33,3 +33,29 @@ def stable_json_sha256(obj: Any) -> str:
     """Deterministic canonical SHA-256 of any JSON-serializable object."""
     payload = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+DELIVERY_INDEX_FIELDS = ("items", "bindings", "baseline", "manifest_sha256")
+
+
+def delivery_index_sha256(index: dict[str, Any]) -> str:
+    fields = {key: index[key] for key in DELIVERY_INDEX_FIELDS}
+    if "package_revision" in index:
+        fields["package_revision"] = index["package_revision"]
+    return stable_json_sha256(fields)
+
+
+def delivery_index_matches(delivery: dict[str, Any], index: dict[str, Any] | None = None) -> bool:
+    """Validate a candidate digest independently of the merger's receipt revision."""
+    index = delivery if index is None else index
+    expected = delivery.get("package_sha256")
+    if delivery.get("package_revision") != index.get("package_revision"):
+        return False
+    if expected == delivery_index_sha256(index):
+        return True
+    if "package_revision" in index:
+        return False
+    # Old repackages hashed the producer revision as merge_revision.
+    revision = delivery.get("package_index_merge_revision", delivery.get("merge_revision"))
+    fields = {key: index[key] for key in DELIVERY_INDEX_FIELDS}
+    return type(revision) is int and expected == stable_json_sha256({**fields, "merge_revision": revision})

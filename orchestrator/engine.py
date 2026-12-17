@@ -32,8 +32,9 @@ from se_contracts.contracts_builder import (
     build_state_events_contract,
     propose_tech_profile,
 )
+from se_contracts.git_sandbox import GitSandbox
 from se_contracts.handoff import load_handoff_bundle
-from se_contracts.hashing import compute_file_sha256, stable_json_sha256
+from se_contracts.hashing import DELIVERY_INDEX_FIELDS, compute_file_sha256, delivery_index_matches, stable_json_sha256
 from se_contracts.integration import (
     ERR_INTEGRATION_OWNER_DISABLED,
     INTEGRATION_OWNER_EXECUTION,
@@ -197,7 +198,8 @@ def _mock_verified_groups(state: Dict[str, Any]) -> List[str]:
         if rec.get("status") not in ("TECH_ACCEPTED", "MILESTONE_ACTIVE"):
             continue
         receipt = rec.get("receipt") if isinstance(rec.get("receipt"), dict) else {}
-        if str(receipt.get("verification_mode") or "").strip().lower() == "mock":
+        if (str(receipt.get("verification_mode") or "").strip().lower() == "mock"
+                or receipt.get("self_check_mode") == "mock"):
             out.append(str(gid))
     return out
 
@@ -1111,7 +1113,8 @@ class OrchestratorEngine:
         return normalize_delegation_config(self.config)
 
     def _verify_delegated_git_ground_truth(
-        self, project_id: str, receipt: Dict[str, Any], *, target_branch: Optional[str] = None
+        self, project_id: str, receipt: Dict[str, Any], *, spec_version: Optional[str] = None,
+        target_branch: Optional[str] = None
     ) -> Tuple[bool, str]:
         """Deterministic git audit of an execution-layer receipt (commit/tree/base/branch reachability)."""
         commit = str(receipt.get("git_commit_sha") or "")
@@ -1121,8 +1124,16 @@ class OrchestratorEngine:
         if not (commit and tree and base):
             return False, "回执缺少 git_commit_sha / git_tree_sha / integration_base"
         try:
-            git = self.workspace_mgr.git_for(project_id)
-            repo_dir = Path(git.repo_dir)
+            root = self.config.get("delegated_git_root")
+            if root and spec_version:
+                total_root = (self.base_dir / root).resolve()
+                repo = (total_root / project_id / spec_version / "repo").resolve()
+                if not repo.is_relative_to(total_root):
+                    return False, "执行层合流仓库路径越界"
+                git = GitSandbox(repo)
+            else:
+                git = self.workspace_mgr.git_for(project_id)
+            repo_dir = git.repo_dir
         except Exception as exc:  # pragma: no cover - defensive
             return False, f"无法定位项目 Git 沙箱: {exc}"
         if not (repo_dir / ".git").is_dir():
@@ -1175,7 +1186,7 @@ class OrchestratorEngine:
             revision_seq=dispatch_rec.get("revision_seq", 0),
             task_ids=list(group_entry.get("task_ids") or []),
             group_kind=str(group_entry.get("group_kind") or "production"),
-            baseline=delivery_payload.get("baseline"),
+            baseline=delivery_payload.get("integration_base") or delivery_payload.get("baseline"),
             manifest_sha256=delivery_payload.get("manifest_sha256"),
             candidate_id=delivery_payload.get("candidate_id"),
             verification_evidence=evidence,
@@ -1188,7 +1199,7 @@ class OrchestratorEngine:
                 {"receipt_errors": result["errors"]},
             )
         rc = result["receipt"]
-        git_ok, git_err = self._verify_delegated_git_ground_truth(session.project_id, rc)
+        git_ok, git_err = self._verify_delegated_git_ground_truth(session.project_id, rc, spec_version=session.spec_version)
         if not git_ok:
             raise OrchestratorError("ERR_EXEC_CONFLICT", f"委托回执 Git 核验失败: {git_err}", {"git_error": git_err})
         tree_files: Dict[str, str] = {}
@@ -1217,6 +1228,7 @@ class OrchestratorEngine:
             "git_commit_sha": rc["git_commit_sha"],
             "git_tree_sha": rc["git_tree_sha"],
             "tree_files": tree_files,
+            "merge_revision": delivery_payload.get("merge_revision"),
             "verification": [
                 {
                     "name": c.get("name"),
@@ -2197,6 +2209,7 @@ class OrchestratorEngine:
                     "budget_slice": budget_slice,
                     "reuse_groups": entry.get("reuse_groups", []),
                 }
+                arch_directive = quality_directives = None
                 if architecture is not None and desc_state is not None:
                     arch_directive = build_architecture_directive(architecture, entry["task_ids"])
                     quality_directives = descoping_mod.quality_directives(
@@ -2204,6 +2217,7 @@ class OrchestratorEngine:
                     )
                     e1_payload["architecture_directive"] = arch_directive
                     e1_payload["quality_directives"] = quality_directives
+                if architecture is not None or self._delegation_config()["mode"] == "delegated":
                     e1_payload["delivery_directive"] = build_delivery_directive(
                         group_id=gid,
                         group_kind=str(entry.get("group_kind", "production")),
@@ -2214,11 +2228,9 @@ class OrchestratorEngine:
                         quality_directives=quality_directives,
                         config=self.config,
                     )
-                    e1_payload["capabilities"] = [
-                        "arch-directive/v1",
-                        "quality-directives/v1",
-                        "delivery-directive/v1",
-                    ]
+                    e1_payload["capabilities"] = ["delivery-directive/v1"]
+                    if arch_directive is not None:
+                        e1_payload["capabilities"][:0] = ["arch-directive/v1", "quality-directives/v1"]
                 tech_commit = None if entry.get("group_kind") == "bootstrap" else (
                     session.tasks["TECH-001"].last_commit if "TECH-001" in session.tasks and session.tasks["TECH-001"].last_commit else head_commit
                 )
@@ -2251,6 +2263,19 @@ class OrchestratorEngine:
                     "write_scopes": write_scopes,
                     "task_contexts": task_contexts,
                 }
+                if state["plan"].get("architecture_hash"):
+                    production = {
+                        group_id: {"gdd_ref": group["gdd_ref"], "task_ids": group["task_ids"]}
+                        for group_id, group in state["plan"]["groups"].items()
+                        if group["group_kind"] == "production"
+                    }
+                    attachment["grouping_projection"] = {
+                        "groups": production,
+                        "task_edges": {
+                            tid: state["plan"]["task_edges"][tid]
+                            for group in production.values() for tid in group["task_ids"]
+                        },
+                    }
                 try:
                     self.channel.send_event(
                         project_id, session.spec_version, "group_dispatched", e1_payload, attachment=attachment
@@ -2385,29 +2410,7 @@ class OrchestratorEngine:
                 etype = ev["event_type"]
                 payload = ev["payload"]
                 attachment = msg.get("attachment") or {}
-                if (
-                    etype == "task_package_delivered"
-                    and self.integration_owner != INTEGRATION_OWNER_ORCHESTRATOR
-                    and not payload.get("merge_audit_receipt")
-                    and not (
-                        self._delegation_config()["mode"] == "delegated"
-                        and not self._delegation_config()["l2_keeps_e8_gate"]
-                    )
-                ):
-                    # owner=execution：合流归执行层总合流器，编排层不再接收旧式交付包。
-                    # 最小处置：只记录忽略（下方照常 seen+ack，防反复拉取），不写
-                    # pending_deliveries、不改组状态、不触发旧 receive，协议不变。
-                    # 例外（v6 委托）：携带 merge_audit_receipt 的交付是执行层已自合流
-                    # 后的回执审计请求，编排层仍须接收并审计，不在此忽略；委托模式
-                    # 且 l2_keeps_e8_gate=false 时无回执交付也须接收，由 receive 正式
-                    # 以 DELEGATED_RECEIPT_REQUIRED 拒绝，而不是被静默忽略。
-                    ignored_deliveries.append(str(payload.get("group_id") or ""))
-                    logger.info(
-                        "sync_execution: integration_owner=%s, ignoring task_package_delivered group=%s",
-                        self.integration_owner,
-                        payload.get("group_id"),
-                    )
-                elif etype == "task_package_delivered":
+                if etype == "task_package_delivered":
                     gid = str(payload.get("group_id") or "")
                     disp = state["dispatched"].get(gid)
                     if gid not in state["plan"]["groups"] or not disp:
@@ -2429,14 +2432,11 @@ class OrchestratorEngine:
                                 if hashlib.sha256(raw).hexdigest() != str(fentry.get("sha256") or ""):
                                     raise ValueError(f"交付文件摘要损坏: {fentry.get('path')}")
                         # Require and verify the complete candidate package index.
-                        required_pkg = ("items", "bindings", "baseline", "manifest_sha256", "package_sha256")
+                        required_pkg = (*DELIVERY_INDEX_FIELDS, "package_sha256")
                         missing_pkg = [k for k in required_pkg if k not in payload]
                         if missing_pkg:
                             raise ValueError(f"E8 交付缺少候选包字段: {missing_pkg}")
-                        pkg_obj = {k: payload[k] for k in ("items", "bindings", "baseline", "manifest_sha256")}
-                        if "merge_revision" in payload:
-                            pkg_obj["merge_revision"] = payload["merge_revision"]
-                        if payload.get("package_sha256") != stable_json_sha256(pkg_obj):
+                        if not delivery_index_matches(payload):
                             raise ValueError("E8 交付 package_sha256 校验失败")
                     except Exception as exc:
                         _reject_business(msg, eid, digest, str(exc))
@@ -2551,42 +2551,10 @@ class OrchestratorEngine:
     ) -> Dict[str, Any]:
         """Run L2 independent E8 technical reception (isolated worktree -> L1 -> build/smoke -> L2 QA).
 
-        Under the default owner=execution the execution-plane total merger owns
-        merging: the legacy rebuild/merge reception raises
-        ERR_INTEGRATION_OWNER_DISABLED, but the v6 delegated-receipt audit
-        (merge_audit_receipt present, or receipt required) still runs here --
-        L2 audits the receipt and never rebuilds or merges.
+        When L3 owns the merge, E8 audits the delegated receipt and returns
+        a technical rejection for deliveries that lack a valid receipt.
+        The orchestrator owner can still run the legacy rebuild and merge.
         """
-        if self.integration_owner != INTEGRATION_OWNER_ORCHESTRATOR:
-            # Early legacy guard: only a delegated-receipt audit may proceed
-            # under owner=execution; anything else is disabled before state
-            # checks, exactly as the pre-v6 guard behaved.
-            _cfg = self._delegation_config()
-            _receipt_required = (
-                _cfg["mode"] == "delegated" and not _cfg["l2_keeps_e8_gate"]
-            )
-            _has_receipt = bool(
-                isinstance(delivery_payload, dict)
-                and delivery_payload.get("merge_audit_receipt")
-            )
-            if not _has_receipt and not _receipt_required:
-                try:
-                    _session = self._load_session(project_id)
-                    _state = self._load_e1_e8_state(
-                        _session, self._get_bundle(_session)
-                    )
-                    _pending = (_state.get("pending_deliveries") or {}).get(group_id) or {}
-                    _has_receipt = bool(
-                        (_pending.get("delivery_payload") or {}).get(
-                            "merge_audit_receipt"
-                        )
-                    )
-                except Exception:
-                    _has_receipt = False
-            if not _has_receipt and not _receipt_required:
-                self._require_legacy_integration_owner(
-                    "receive_e8_package", group_id
-                )
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
@@ -2602,6 +2570,9 @@ class OrchestratorEngine:
             if delivery_payload is None or artifacts is None:
                 pending = state["pending_deliveries"].get(group_id)
                 if not pending:
+                    delegation = self._delegation_config()
+                    if delegation["mode"] != "delegated" or delegation["l2_keeps_e8_gate"]:
+                        self._require_legacy_integration_owner("receive_e8_package", group_id)
                     raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未收到 E8 交付包。")
                 delivery_payload = pending["delivery_payload"]
                 artifacts = pending["artifacts"]
@@ -2613,14 +2584,11 @@ class OrchestratorEngine:
             expected_auth = str(dispatch_rec.get("authorization_id") or "")
             if not auth_id or auth_id != expected_auth:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 交付 authorization_id 与派单授权不匹配。")
-            required_pkg = ("items", "bindings", "baseline", "manifest_sha256", "package_sha256")
+            required_pkg = (*DELIVERY_INDEX_FIELDS, "package_sha256")
             missing_pkg = [k for k in required_pkg if k not in delivery_payload]
             if missing_pkg:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"E8 交付缺少候选包字段: {missing_pkg}")
-            pkg_obj = {k: delivery_payload[k] for k in ("items", "bindings", "baseline", "manifest_sha256")}
-            if "merge_revision" in delivery_payload:
-                pkg_obj["merge_revision"] = delivery_payload["merge_revision"]
-            if delivery_payload.get("package_sha256") != stable_json_sha256(pkg_obj):
+            if not delivery_index_matches(delivery_payload):
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 交付 package_sha256 校验失败。")
             qa_cfg = self.qa_registry.get_qa_spec()
             is_mock = self.is_mock_mode()
@@ -2646,7 +2614,11 @@ class OrchestratorEngine:
         if delegation_cfg["mode"] == "delegated":
             raw_receipt = delivery_payload.get("merge_audit_receipt")
             if raw_receipt is not None:
-                if delivery_mode == "mock":
+                evidence = delivery_payload.get("verification_evidence")
+                mock_audit = delivery_mode == "mock" or (
+                    isinstance(evidence, dict) and evidence.get("verification_mode") == "mock"
+                )
+                if mock_audit and not (is_mock and self._allow_mock_test_verification()):
                     delegated_error = "委托回执不能用于 mock 产出交付"
                     delegated_error_code = "DELEGATED_RECEIPT_INVALID"
                 else:
@@ -2654,17 +2626,20 @@ class OrchestratorEngine:
                         delegated_receipt = self._delegated_receipt_from_delivery(
                             session, group_id, group_entry, dispatch_rec, delivery_payload, artifacts
                         )
+                        if mock_audit:
+                            delegated_receipt.update(release_eligible=False, self_check_mode="mock")
                     except OrchestratorError as exc:
                         delegated_error = str(getattr(exc, "message", exc))
                         delegated_error_code = "DELEGATED_RECEIPT_INVALID"
-            elif not delegation_cfg["l2_keeps_e8_gate"] and delegation_cfg.get("require_receipt", True):
-                delegated_error = "delegation.mode=delegated 且 l2_keeps_e8_gate=false：交付必须携带合法 merge_audit_receipt 与 verification_evidence"
+            elif self.integration_owner == INTEGRATION_OWNER_EXECUTION or (
+                not delegation_cfg["l2_keeps_e8_gate"] and delegation_cfg.get("require_receipt", True)
+            ):
+                delegated_error = "当前配置要求执行层提供 merge_audit_receipt 与 verification_evidence"
                 delegated_error_code = "DELEGATED_RECEIPT_REQUIRED"
 
-        if delegated_receipt is None and delegated_error is None:
-            # No delegated audit applies: this is the legacy rebuild/merge
-            # reception, which only the orchestrator-owner path may run.
-            self._require_legacy_integration_owner("receive_e8_package", group_id)
+        if self.integration_owner == INTEGRATION_OWNER_EXECUTION and delegation_cfg["mode"] != "delegated":
+            delegated_error = "当前合流归执行层，旧式 E8 接收需要配置 integration_owner=orchestrator"
+            delegated_error_code = ERR_INTEGRATION_OWNER_DISABLED
 
         # Run isolated worktree verification outside lock
         if delegated_receipt is not None:
@@ -2728,7 +2703,7 @@ class OrchestratorEngine:
                 {"group_id": group_id, "group_kind": group_entry.get("group_kind", "production"), "gdd_ref": group_entry.get("gdd_ref"), "task_ids": list(group_entry["task_ids"])},
             )
             verdict = receipt["verdict"]
-            if delivery_mode == "mock" and verdict == "TECH_ACCEPTED":
+            if delivery_mode == "mock" and verdict == "TECH_ACCEPTED" and delegated_receipt is None:
                 # Mock 产出必须如实标记为 mock 验收，永远不可发布（G4 将据此拒绝）。
                 receipt["verification_mode"] = "mock"
                 receipt["release_eligible"] = False
@@ -2854,9 +2829,9 @@ class OrchestratorEngine:
             receipt = rec_entry["receipt"]
             if str(receipt.get("verification_mode") or "") != "delegated_receipt":
                 self._require_legacy_integration_owner("activate_milestone", group_id)
-            if receipt.get("verification_mode") == "mock" and not (
-                self._allow_mock_test_verification() or self.is_mock_mode()
-            ):
+            if (
+                receipt.get("verification_mode") == "mock" or receipt.get("self_check_mode") == "mock"
+            ) and not (self._allow_mock_test_verification() or self.is_mock_mode()):
                 raise OrchestratorError(
                     "ERR_EXEC_CONFLICT",
                     "当前非显式测试模式，Mock 模式的 E8 回执不可生效，请以真实验收重新接收。",
@@ -2883,7 +2858,7 @@ class OrchestratorEngine:
             if str(receipt.get("verification_mode") or "") == "delegated_receipt":
                 # v6: execution layer already merged & committed; L2 only re-audits git ground truth
                 # and never re-runs publish/merge for delegated deliveries.
-                git_ok, git_err = self._verify_delegated_git_ground_truth(project_id, receipt)
+                git_ok, git_err = self._verify_delegated_git_ground_truth(project_id, receipt, spec_version=session.spec_version)
                 if not git_ok:
                     raise OrchestratorError("ERR_EXEC_CONFLICT", f"委托交付 Git 复核失败: {git_err}", {"git_error": git_err})
                 merged_commit = str(receipt.get("git_commit_sha") or receipt.get("candidate_commit") or "")

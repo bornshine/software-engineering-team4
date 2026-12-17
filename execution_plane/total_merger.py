@@ -111,7 +111,6 @@ from se_contracts.schemas import (
 )
 
 from .total_adapter import (
-    ALLOWED_DELEGATED_TARGET_BRANCH,
     build_merge_audit_receipt,
     is_delegated,
     validate_merge_audit_receipt,
@@ -1146,7 +1145,7 @@ class TotalMerger:
         # v6 delegated delivery: the merge has landed, so mint the
         # merge-audit-receipt now (it needs the merged commit/tree).
         # The total baseline repo keeps its internal ``main`` checkout;
-        # refs/heads/bornshinenew is pointed at the merged commit so
+        # The configured delivery branch points at the merged commit so
         # the receipt's target_branch names a real reachable branch in
         # this repo.  Nothing is pushed and GitHub main is never touched.
         group_entry = (row.get("payload") or {}).get("group_entry") or {}
@@ -1183,12 +1182,12 @@ class TotalMerger:
                     task_ids=audit_receipt["task_ids"],
                     candidate_id=row.get("candidate_id"),
                     manifest_sha256=v6.get("artifact_manifest_sha256"),
+                    target_branch=policy["target_branch"],
                 )
                 if not audit["valid"]:
                     raise ValueError("回执自审未通过：" + "；".join(audit["errors"]))
             except ValueError as exc:
-                # Merged but not receiptable: say so explicitly; L2 falls
-                # back to the legacy E8 gate on a receipt-less delivery.
+                # Preserve the reason so L2 can handle the receipt-less delivery.
                 extra["delegation"] = {
                     **extra.get("delegation", {}),
                     "receipt_status": "not_generated",
@@ -1196,17 +1195,16 @@ class TotalMerger:
                 }
                 extra.pop("merge_audit_receipt", None)
             else:
-                git._run_git([
-                    "update-ref",
-                    f"refs/heads/{ALLOWED_DELEGATED_TARGET_BRANCH}",
-                    row["candidate_commit"],
+                ok, detail = git._run_git([
+                    "update-ref", f"refs/heads/{policy['target_branch']}", row["candidate_commit"],
                 ])
-                extra["merge_audit_receipt"] = audit_receipt
-                extra["verification_evidence"] = evidence
-                extra["delegation"] = {
-                    **extra.get("delegation", {}),
-                    "receipt_status": "generated",
-                }
+                if ok:
+                    extra["merge_audit_receipt"] = audit_receipt
+                    extra["verification_evidence"] = evidence
+                    extra["delegation"]["receipt_status"] = "generated"
+                else:
+                    extra.pop("merge_audit_receipt", None)
+                    extra["delegation"].update(receipt_status="not_generated", receipt_error=detail)
         row = self.store.update_package(
             project_id, spec_version, row["group_id"], row["package_sha256"],
             status=TotalPackageStatus.MERGED.value, promotion_pending=False,

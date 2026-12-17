@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
-from se_contracts.schemas import OrchestratorError, TaskKind, TaskStatus
+from se_contracts.schemas import SAFE_IDENTIFIER_RE, OrchestratorError, TaskKind, TaskStatus
 from se_contracts.write_scope import is_path_allowed
 
 from .config import DISCIPLINES
@@ -36,7 +36,7 @@ def _validate_wait_graph(waits):
         visit(node)
 
 
-def _auto_full_groups(tasks, bundle):
+def _auto_full_groups(tasks, bundle, projection=None):
     """Default pure-decoupled projection: BOOTSTRAP (TECH-001) + all 4 disciplines grouped by module."""
     groups = {}
     bootstrap_gid = None
@@ -71,8 +71,10 @@ def _auto_full_groups(tasks, bundle):
         if task.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD) and task.gdd_ref:
             modules[task.gdd_ref].append(task)
 
-    for module, children in sorted(modules.items()):
-        gid = f"TG-{module}"
+    production = {f"TG-{module}": (module, children) for module, children in modules.items()}
+    if projection is not None:
+        production = _project_production_groups(tasks, modules, projection)
+    for gid, (module, children) in sorted(production.items()):
         kinds = {child.kind for child in children}
         disciplines = [name for kind, name in DISCIPLINES.items() if kind in kinds]
         milestones = set()
@@ -122,6 +124,39 @@ def _auto_full_groups(tasks, bundle):
         groups[INTEG_GROUP_ID] = _integ_group_entry(
             business_milestones=[bundle.system_requirements.milestone_scope]
         )
+    return groups
+
+
+def _project_production_groups(tasks, modules, projection):
+    """Validate L2's module membership against the local handoff tasks."""
+    if not isinstance(projection, dict) or not isinstance(projection.get("groups"), dict):
+        raise OrchestratorError("ERR_EXEC_CONFIG", "E1 模块分组格式无效。")
+    remaining = {task.task_id: task for children in modules.values() for task in children}
+    edges = projection.get("task_edges")
+    if not isinstance(edges, dict) or edges.keys() != remaining.keys():
+        raise OrchestratorError("ERR_EXEC_CONFIG", "E1 模块任务依赖集合不符。")
+    groups = {}
+    for gid, entry in projection["groups"].items():
+        if (not isinstance(gid, str) or not gid.startswith("TG-")
+                or not SAFE_IDENTIFIER_RE.fullmatch(gid) or ".." in gid
+                or gid in {"TG-BOOTSTRAP-TECH", INTEG_GROUP_ID}
+                or not isinstance(entry, dict) or not isinstance(entry.get("task_ids"), list)
+                or not entry["task_ids"]):
+            raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 模块分组无效: {gid}")
+        module = entry.get("gdd_ref")
+        children = []
+        for tid in entry["task_ids"]:
+            task = remaining.pop(tid, None) if isinstance(tid, str) else None
+            if task is None or task.gdd_ref != module:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 模块分组包含重复或不匹配的任务: {tid}")
+            deps = edges[tid]
+            if not isinstance(deps, list) or any(not isinstance(dep, str) or dep not in tasks for dep in deps):
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 模块任务依赖无效: {tid}")
+            tasks[tid] = task.model_copy(update={"depends_on": sorted(set(deps))})
+            children.append(tasks[tid])
+        groups[gid] = (module, sorted(children, key=lambda task: task.task_id))
+    if remaining:
+        raise OrchestratorError("ERR_EXEC_CONFIG", "E1 模块分组未覆盖全部生产任务。")
     return groups
 
 
@@ -233,7 +268,8 @@ def _configured_groups(tasks, bundle, template):
     return groups
 
 
-def build_execution_plan(session, bundle, *, template=None, overlays=None, require_template=False):
+def build_execution_plan(session, bundle, *, template=None, overlays=None, require_template=False,
+                         grouping_projection=None):
     overlays = overlays or {"task": [], "group": []}
     tasks = dict(session.tasks)
     if template is not None:
@@ -241,7 +277,7 @@ def build_execution_plan(session, bundle, *, template=None, overlays=None, requi
     elif require_template:
         raise OrchestratorError("ERR_EXEC_CONFIG", f"{session.project_id} {session.spec_version} 缺少匹配的执行模板。")
     else:
-        groups = _auto_full_groups(tasks, bundle)
+        groups = _auto_full_groups(tasks, bundle, grouping_projection)
 
     owner = {tid: gid for gid, group in groups.items() for tid in group["task_ids"]}
     for upstream, follower in overlays["task"]:
@@ -303,6 +339,7 @@ def build_execution_plan(session, bundle, *, template=None, overlays=None, requi
         "overlays": overlays,
         "template": config,
         "max_items": limit,
+        **({"grouping_projection": grouping_projection} if grouping_projection is not None else {}),
     }
 
 

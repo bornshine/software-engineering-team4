@@ -14,19 +14,9 @@ delivery-directive/v1) is adapted here as well:
   (architecture_directive / quality_directives / delivery_directive /
   capabilities) plus plan-v3 manifest extras; an E1 without them parses
   to ``None`` and every legacy path is byte-for-byte unchanged.
-- ``resolve_delegation`` applies the hard target-branch boundary: the
-  delivery directive defaults to ``main``, which the execution layer
-  must never merge into by default.  Delegated self-merge/self-commit
-  is allowed only when the execution layer is *explicitly* configured
-  with ``target_branch="bornshinenew"``; otherwise the group falls back
-  to the legacy E8 path with a structured refusal recorded on the
-  group (never a silent direct merge to ``main``).  The total-project
-  baseline repository keeps its internal ``main`` checkout; on a
-  delegated merge the merger additionally points
-  ``refs/heads/bornshinenew`` at the merged commit, so the receipt's
-  ``target_branch="bornshinenew"`` names a real, reachable branch in
-  the execution layer's own baseline repo -- it is not the GitHub
-  ``main`` branch and nothing is pushed anywhere by this layer.
+- Delegated delivery requires an explicit execution target of new-SE or
+  bornshinenew. The merger publishes that branch in its local baseline
+  repository for L2 to audit.
 - ``task_prompt_notes`` renders substeps / acceptance_focus / quality
   tier / contract-symbol guardrails into produce+review prompt notes
   (TECH/bootstrap skeleton scope still wins over SYS business rules).
@@ -56,6 +46,7 @@ from se_contracts.hashing import stable_json_sha256
 #: The only branch the execution layer may self-merge into under a
 #: delegated delivery directive (explicit configuration required).
 ALLOWED_DELEGATED_TARGET_BRANCH = "bornshinenew"
+DELEGATED_TARGET_BRANCHES = frozenset({"new-SE", ALLOWED_DELEGATED_TARGET_BRANCH})
 DELIVERY_DIRECTIVE_SCHEMA = "delivery-directive/v1"
 MERGE_AUDIT_RECEIPT_SCHEMA = "merge-audit-receipt/v1"
 VERIFICATION_EVIDENCE_SCHEMA = "verification-evidence/v1"
@@ -224,13 +215,8 @@ def resolve_delegation(
 ) -> Dict[str, Any]:
     """Decide delegated vs legacy delivery for one group.
 
-    Hard boundary: delegated self-merge is permitted only with an
-    explicit execution-layer configuration of
-    ``target_branch="bornshinenew"``.  A directive asking for ``main``
-    (the new-SE default) without that explicit configuration is
-    refused and falls back to legacy E8 with a structured reason; an
-    explicit configuration of any other branch (including ``main``)
-    is likewise refused -- this layer never self-merges to ``main``.
+    The configured branch must be supported and match the directive.
+    Preserve the historical bornshinenew override of the default main grant.
     """
     v6 = v6 if isinstance(v6, dict) else {}
     directive = v6.get("delivery_directive")
@@ -266,7 +252,7 @@ def resolve_delegation(
         return policy
     if policy["directive_mode"] != "delegated":
         return policy
-    if configured != ALLOWED_DELEGATED_TARGET_BRANCH:
+    if configured not in DELEGATED_TARGET_BRANCHES:
         policy.update(
             refused=True,
             refusal_code=(
@@ -277,21 +263,30 @@ def resolve_delegation(
             refusal_reason=(
                 "delivery_directive 要求 delegated 自合流到 "
                 f"{directive_target or 'main'}，但执行层未显式配置 "
-                f"target_branch={ALLOWED_DELEGATED_TARGET_BRANCH}；"
+                f"target_branch ({', '.join(sorted(DELEGATED_TARGET_BRANCHES))})；"
                 "拒绝 delegated 模式，回退 legacy E8，绝不默认直合 main。"
                 if configured is None
                 else f"执行层配置 target_branch={configured} 不是 "
-                f"{ALLOWED_DELEGATED_TARGET_BRANCH}；拒绝 delegated 模式，"
+                "受支持的交付分支；拒绝 delegated 模式，"
                 "回退 legacy E8，绝不直合 main。"
             ),
         )
         return policy
+    mismatch = directive_target != configured
+    # Historical bornshinenew grants used the default main directive.
+    if mismatch and not (configured == ALLOWED_DELEGATED_TARGET_BRANCH
+                         and directive_target in (None, "main")):
+        policy.update(
+            refused=True,
+            refusal_code="DELEGATED_TARGET_BRANCH_MISMATCH",
+            refusal_reason=f"E1 target_branch={directive_target} 与执行层 target_branch={configured} 不一致。",
+            directive_target_mismatch=True,
+        )
+        return policy
     policy.update(
         effective_mode="delegated",
-        target_branch=ALLOWED_DELEGATED_TARGET_BRANCH,
-        directive_target_mismatch=bool(
-            directive_target and directive_target != ALLOWED_DELEGATED_TARGET_BRANCH
-        ),
+        target_branch=configured,
+        directive_target_mismatch=bool(directive_target and mismatch),
     )
     return policy
 
@@ -338,7 +333,7 @@ def is_delegated(v6: Dict[str, Any] | None) -> bool:
     policy = (v6 or {}).get("delegation") or {}
     return (
         policy.get("effective_mode") == "delegated"
-        and policy.get("target_branch") == ALLOWED_DELEGATED_TARGET_BRANCH
+        and policy.get("target_branch") in DELEGATED_TARGET_BRANCHES
     )
 
 
@@ -780,7 +775,7 @@ def build_merge_audit_receipt(
 ) -> Dict[str, Any]:
     """Mint merge-audit-receipt/v1; raises ValueError if not mintable.
 
-    Mintable means: delegated policy with target bornshinenew, every
+    Mintable means: delegated policy with a supported target, every
     self-check PASS (skipped=0 by construction), and well-formed
     git/evidence hashes.  A red self-check must go REWORK instead --
     callers must not catch-and-deliver around this.
@@ -789,7 +784,7 @@ def build_merge_audit_receipt(
     if not is_delegated(v6):
         raise ValueError(
             "非 delegated 有效模式（或 target_branch 非 "
-            f"{ALLOWED_DELEGATED_TARGET_BRANCH}），不生成 merge_audit_receipt："
+            "受支持分支），不生成 merge_audit_receipt："
             f"{policy.get('refusal_reason') or policy.get('effective_mode')}"
         )
     checks = verification_evidence.get("checks") or []
@@ -815,7 +810,7 @@ def build_merge_audit_receipt(
         "integration_base": integration_base,
         "git_commit_sha": git_commit_sha,
         "git_tree_sha": git_tree_sha,
-        "target_branch": ALLOWED_DELEGATED_TARGET_BRANCH,
+        "target_branch": policy["target_branch"],
         "merged_by": policy.get("commit_author") or "execution@local",
         "merged_at": merged_at,
         "task_ids": [str(t) for t in task_ids],

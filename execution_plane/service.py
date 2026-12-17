@@ -46,6 +46,8 @@ from se_contracts.integration import (
 )
 from se_contracts.hashing import (
     canonical_content_bytes,
+    delivery_index_matches,
+    delivery_index_sha256,
     canonical_file_bytes,
     compute_file_sha256,
     stable_json_sha256,
@@ -545,7 +547,7 @@ class ExecutionService:
         self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
         self.workspace_mgr = workspace_mgr
-        # Deprecated (bornshinenew): the same-process E8 adapter was never
+        # Deprecated: the same-process E8 adapter was never
         # injected in production; receive/activate now run the total merger
         # when integration_owner="execution".  The parameter is retained so
         # external construction points do not break, and the legacy path is
@@ -555,10 +557,8 @@ class ExecutionService:
             raise ValueError(f"integration_owner must be one of {sorted(INTEGRATION_OWNERS)}")
         self.integration_owner = integration_owner
         self.total_merge_require_human_approval = bool(total_merge_require_human_approval)
-        # v6 delegated delivery hard boundary: self-merge is allowed
-        # only with an explicit target_branch="bornshinenew" here (or
-        # SE_DELEGATION_TARGET_BRANCH).  Unset/other values refuse
-        # delegated mode and fall back to legacy E8 -- never main.
+        # Delegated delivery requires an explicit supported target branch.
+        # Standalone deployments can also set SE_DELEGATION_TARGET_BRANCH.
         self.delegation_target_branch = (
             str(delegation_target_branch).strip()
             if delegation_target_branch
@@ -1167,9 +1167,27 @@ class ExecutionService:
             require(previous[0] == digest, "远程消息 ID 已绑定其他内容。")
             return True
         plan = self._load(db, key)
-        draft = self._draft(session, bundle, plan)
         payload = event["payload"]
         kind = event["event_type"]
+        projection = attachment.get("grouping_projection") if kind == "group_dispatched" else None
+        draft = None
+        if projection is not None:
+            require(event["emitted_by"] == "orchestrator" and self._template(session) is None,
+                    "E1 模块分组与授权方或本地模板不匹配。")
+            existing = (plan or {}).get("grouping_projection")
+            require(existing is None or existing == projection, "E1 模块分组已变化。")
+            if existing is None:
+                draft = build_execution_plan(session, bundle, grouping_projection=projection,
+                                             overlays=(plan or {}).get("overlays"))
+                if plan is not None:
+                    for gid in plan["dispatched"]:
+                        old = plan["groups"][gid]
+                        require(draft["groups"].get(gid) == old and all(
+                            draft["task_edges"][tid] == plan["task_edges"][tid] for tid in old["task_ids"]
+                        ), "E1 模块分组改变了既有派单。")
+                    plan.update({k: v for k, v in draft.items() if k != "revision_seq"})
+        if draft is None or plan is not None:
+            draft = self._draft(session, bundle, plan)
         if kind == "execution_control":
             require(event["emitted_by"] == "orchestrator", "控制指令必须由编排器签发。")
             ctrl_action = payload.get("action")
@@ -1236,7 +1254,9 @@ class ExecutionService:
             )
             require(event["emitted_by"] == "orchestrator" and not self._group_waiting(session, draft["groups"][gid], active),
                     "授权方或上游生效回执不符。")
-            self._require_unowned_tasks(session, [draft["groups"][gid]])
+            prior_delivery = (replaced_group or {}).get("delivery") or {}
+            if (prior_delivery.get("e8_audit") or {}).get("status") != "TECH_REJECTED":
+                self._require_unowned_tasks(session, [draft["groups"][gid]])
             entry = draft["groups"][gid]
             is_v2_grant = isinstance(attachment.get("task_contexts"), dict)
             is_bootstrap = entry.get("group_kind") == "bootstrap"
@@ -1278,6 +1298,12 @@ class ExecutionService:
             require(type(payload.get("revision_seq")) is int and payload["revision_seq"] == plan["revision_seq"],
                     "E1 计划修订不一致。")
             if is_v2_grant:
+                if draft.get("grouping_projection") is not None:
+                    manifest = payload.get("manifest") or {}
+                    groups = manifest.get("groups") or []
+                    require(len(groups) == 1 and set(groups[0].get("task_ids") or []) == set(entry["task_ids"])
+                            and groups[0].get("depends_on") == entry["depends_on"],
+                            "E1 模块任务或跨组依赖与本地任务图不一致。")
                 ws_map = attachment.get("write_scopes") or {}
                 require(isinstance(ws_map, dict) and set(entry["task_ids"]) <= set(ws_map.keys()), "E1 写域声明不完整。")
                 for tid in entry["task_ids"]:
@@ -1386,9 +1412,11 @@ class ExecutionService:
         package = self._package_index(group)
         candidate_id = payload.get("candidate_id")
         require(isinstance(candidate_id, str) and str(UUID(candidate_id)) == candidate_id
-                and payload.get("package_sha256") == stable_json_sha256(package)
+                and delivery_index_matches(payload, package)
                 and all(payload.get(k) == v for k, v in package.items()), "远程包摘要或候选索引不符。")
-        group["candidate"] = {**package, "candidate_id": candidate_id, "package_sha256": payload["package_sha256"]}
+        revision_fields = {key: payload[key] for key in ("package_revision", "merge_revision") if key in payload}
+        group["candidate"] = {**package, **revision_fields, "candidate_id": candidate_id,
+                              "package_sha256": payload["package_sha256"]}
         group["delivery"] = {**group["candidate"], "status": "DELIVERED", "delivered_at": payload.get("delivered_at")}
 
     @staticmethod
@@ -1410,8 +1438,27 @@ class ExecutionService:
         delivery = group["delivery"]
         payload = event["payload"]
         bound = {"candidate_id", "package_sha256", "manifest_sha256", "baseline"}
-        require(not attachment and delivery and all(payload.get(k) == delivery[k] for k in bound)
-                and delivery["status"] != "MILESTONE_ACTIVE", "E8 回执未绑定当前交付。")
+        require(not attachment and delivery and all(payload.get(k) == delivery[k] for k in bound),
+                "E8 回执未绑定当前交付。")
+        if delivery["status"] == "MILESTONE_ACTIVE":
+            require(group.get("v6") and delivery.get("v6_delivered_emitted_for") == delivery["package_sha256"],
+                    "E8 回执未绑定执行层合流交付。")
+            if event["event_type"] == "task_package_tech_result":
+                require(event["emitted_by"] == "orchestrator" and payload.get("status") in {
+                    "TECH_ACCEPTED", "TECH_REJECTED",
+                }, "委托 E8 技术回执无效。")
+                if payload["status"] == "TECH_ACCEPTED":
+                    require(delivery.get("merge_audit_receipt") and all(payload.get(field) == delivery.get(field)
+                            for field in ("candidate_commit", "candidate_tree", "integration_base")),
+                            "委托 E8 回执的 Git 基线不匹配。")
+                delivery["e8_audit"] = dict(payload)
+            else:
+                require(event["emitted_by"] == "human_director" and payload.get("status") == "MILESTONE_ACTIVE"
+                        and (delivery.get("e8_audit") or {}).get("status") == "TECH_ACCEPTED"
+                        and payload.get("candidate_commit") == delivery.get("candidate_commit"),
+                        "委托 E8 生效回执无效。")
+                delivery["remote_activation_event"] = event["event_id"]
+            return
         technical = {"candidate_commit", "candidate_tree", "integration_base", "verification", "accepted_at",
                      "tree_files", "managed_outputs", "check_version"}
         status = payload.get("status")
@@ -1472,7 +1519,8 @@ class ExecutionService:
 
     def _draft(self, session, bundle, plan=None):
         template = self._template(session)
-        draft = build_execution_plan(session, bundle, template=template, overlays=(plan or {}).get("overlays"))
+        draft = build_execution_plan(session, bundle, template=template, overlays=(plan or {}).get("overlays"),
+                                     grouping_projection=(plan or {}).get("grouping_projection"))
         if (plan and draft.get("legacy_sha256") == plan["graph_sha256"]
                 and plan.get("template") in (None, draft["template"])):
             draft["graph_sha256"] = plan["graph_sha256"]
@@ -2363,7 +2411,7 @@ class ExecutionService:
                     and candidate["package_sha256"] == body.get("package_sha256"),
                     "候选包版本或摘要已变化。")
             try:
-                package_ok = stable_json_sha256(self._package_index(group)) == candidate["package_sha256"]
+                package_ok = self._candidate_matches(group, candidate)
             except OrchestratorError:
                 # Tampered artifact (hash mismatch etc.): do not hard-stop at
                 # deliver; let total merger verify/reject with evidence so
@@ -2620,7 +2668,15 @@ class ExecutionService:
                 self._emit(db, key, group, "part_completed", {**row, "snapshot_seq": group["snapshot_seq"]})
         self._report_capacity(db, key, plan, self._capacity(db, session, plan), group, session=session)
 
+    @staticmethod
+    def _preserve_legacy_package_revision(group):
+        # The merger overwrites merge_revision with its own revision counter.
+        candidate = group.get("candidate") or {}
+        if "merge_revision" in candidate:
+            group["delivery"]["package_index_merge_revision"] = candidate["merge_revision"]
+
     def _apply_merged_delivery(self, group, receipt):
+        self._preserve_legacy_package_revision(group)
         delivery = group["delivery"]
         for field in ("candidate_commit", "candidate_tree", "integration_base", "verification",
                       "tree_files", "managed_outputs", "check_version", "verification_mode",
@@ -2638,11 +2694,9 @@ class ExecutionService:
     def _emit_v6_delivered(self, db, key, group, session):
         """Emit task_package_delivered for a v6 group, once per package.
 
-        Timing (receipt needs the post-merge commit): legacy/refused
-        groups emit at deliver time without a receipt so L2 runs the
-        old E8 gate; delegated groups emit only after the total merger
-        has merged and minted merge_audit_receipt +
-        verification_evidence, which ride on the delivered payload.
+        Legacy/refused groups emit at deliver time. Delegated groups emit
+        after merge with the audit receipt and evidence, or with details
+        of the receipt error for L2 to handle.
         The event lands in execution_events and, when a remote channel
         owns the key, in the remote outbox (ROUTES execution ->
         task_package_delivered); the receipt is also on
@@ -2654,9 +2708,7 @@ class ExecutionService:
         if not v6 or not delivery:
             return False
         from .total_adapter import is_delegated, validate_merge_audit_receipt
-        policy = v6.get("delegation") or {}
-        # Re-resolve against current configuration: config may have been
-        # fixed between dispatch and merge.
+        # Config may have been fixed between dispatch and merge.
         from .total_adapter import resolve_delegation
         policy = resolve_delegation(v6, self.delegation_target_branch)
         delegated = is_delegated({**v6, "delegation": policy})
@@ -2674,24 +2726,25 @@ class ExecutionService:
         if delegated:
             receipt = delivery.get("merge_audit_receipt")
             evidence = delivery.get("verification_evidence")
-            if not receipt or delivery.get("status") != "MILESTONE_ACTIVE":
+            if delivery.get("status") != "MILESTONE_ACTIVE":
                 return False  # wait for merge; red self-check -> REWORK, no delivery
             audit = validate_merge_audit_receipt(
                 receipt, evidence, group_id=group["group_id"],
                 authorization_id=group["manifest"]["authorization_id"],
                 revision_seq=group["manifest"]["revision_seq"],
-                task_ids=receipt.get("task_ids"),
+                task_ids=sorted({item["source_task_id"] for item in group["items"].values()}),
                 candidate_id=delivery.get("candidate_id"),
                 manifest_sha256=delivery.get("manifest_sha256"),
+                target_branch=policy["target_branch"],
             )
             if not audit["valid"]:
-                # Never emit an invalid receipt (L2 would answer
-                # DELEGATED_RECEIPT_INVALID); record and fall back to a
-                # receipt-less delivery so the legacy E8 gate can run.
+                # Let L2 issue a technical rejection or use its configured legacy E8 gate.
                 payload.pop("merge_audit_receipt", None)
                 payload.pop("verification_evidence", None)
                 payload["delegation"]["receipt_status"] = "invalid_not_emitted"
-                payload["delegation"]["receipt_errors"] = audit["errors"]
+                merge_policy = delivery.get("delegation") or {}
+                receipt_error = merge_policy.get("receipt_error")
+                payload["delegation"]["receipt_errors"] = [receipt_error] if receipt_error else audit["errors"]
             else:
                 payload["merge_audit_receipt"] = receipt
                 payload["verification_evidence"] = evidence
@@ -2722,6 +2775,7 @@ class ExecutionService:
         """Project a MergeReceipt onto delivery; True if revision already bumped."""
         delivery = group["delivery"]
         status = str(receipt.get("status") or "")
+        self._preserve_legacy_package_revision(group)
         for field in ("candidate_commit", "candidate_tree", "integration_base", "verification",
                       "tree_files", "managed_outputs", "check_version", "verification_mode",
                       "merge_revision", "merge_audit_receipt", "verification_evidence",
@@ -3185,7 +3239,8 @@ class ExecutionService:
     def _replan(self, db, key, session, bundle, plan, draft, body):
         require(type(body.get("plan_revision")) is int and body["plan_revision"] == plan["revision_seq"]
                 and body.get("graph_sha256") == plan["graph_sha256"], "执行计划版本已变化，请刷新后重试。")
-        revised = build_execution_plan(session, bundle, template=self._template(session), overlays=edit_overlay(draft, body))
+        revised = build_execution_plan(session, bundle, template=self._template(session), overlays=edit_overlay(draft, body),
+                                       grouping_projection=draft.get("grouping_projection"))
         revised["revision_seq"] = plan["revision_seq"] + 1
         old_edges, new_edges = draft["task_edges"], revised["task_edges"]
         affected = {gid for gid, entry in revised["groups"].items()
@@ -3275,6 +3330,8 @@ class ExecutionService:
             return False
         delivery = group.get("delivery") or {}
         status = delivery.get("status") if isinstance(delivery, dict) else None
+        if status == "MILESTONE_ACTIVE" and (delivery.get("e8_audit") or {}).get("status") == "TECH_REJECTED":
+            return True
         if status in {"MILESTONE_ACTIVE", "TECH_ACCEPTED", "DELIVERED", "DELIVERED_TO_E8"}:
             return False
         if status in {"TECH_REJECTED", "REWORK_REQUESTED"}:
@@ -3300,7 +3357,8 @@ class ExecutionService:
         new_group["superseded_authorizations"] = superseded
         new_group["authorization_epoch"] = int(old_group.get("authorization_epoch") or 1) + 1
         old_items = old_group.get("items") or {}
-        old_delivery = old_group.get("delivery")
+        old_delivery = old_group.get("delivery") or {}
+        old_delivery = old_delivery.get("e8_audit") or old_delivery
         e8_updated: set[str] = set()
         if (
             isinstance(old_delivery, dict)
@@ -4206,14 +4264,14 @@ class ExecutionService:
             group["pending_review"] = order
         elif scope == TOTAL_MERGE_SCOPE:
             # Total-merger connector problem (bindings/generated/checks):
-            # bump merge_revision and re-run the merge; production is not
+            # Bump the package revision and re-run the merge. Production is not
             # bounced (scheme §6).  Distinct from merge_itself, which is the
             # in-package merge step; both re-package with a fresh digest.
-            group["merge_revision"] = group.get("merge_revision", 0) + 1
+            group["package_revision"] = group.get("package_revision", group.get("merge_revision", 0)) + 1
             self._emit(db, key, group, "total_merge_notice", verdict)
             self._invalidate_candidate(db, key, group)
         elif scope == "merge_itself":
-            group["merge_revision"] = group.get("merge_revision", 0) + 1
+            group["package_revision"] = group.get("package_revision", group.get("merge_revision", 0)) + 1
             self._invalidate_candidate(db, key, group)
         else:
             item = group["items"][task_id]
@@ -4630,6 +4688,14 @@ class ExecutionService:
                 **({"worker_model": producer_model_used or agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
                     "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {})}
 
+    def _candidate_matches(self, group, candidate):
+        index = self._package_index(group)
+        if "merge_revision" in candidate and "package_revision" not in candidate:
+            if index.get("package_revision") != candidate["merge_revision"]:
+                return False
+            index.pop("package_revision", None)
+        return delivery_index_matches(candidate, index)
+
     def _package_index(self, group):
         require(not blockers(group), "合流门未满足，仍有缺件、待批或阻塞。")
         blob_store = getattr(self.remote, "blob_store", None)
@@ -4659,8 +4725,9 @@ class ExecutionService:
                     "落地索引引用了过期产物。")
         package = {"items": index, "bindings": bindings, "baseline": group["baseline"],
                    "manifest_sha256": stable_json_sha256(group["manifest"])}
-        if "merge_revision" in group:
-            package["merge_revision"] = group["merge_revision"]
+        revision = group.get("package_revision", group.get("merge_revision"))
+        if revision is not None:
+            package["package_revision"] = revision
         return package
 
     def _tech_rejected(self, db, key, group, error, *, count=True):
@@ -4696,7 +4763,7 @@ class ExecutionService:
         if action == "candidate":
             require(not candidate and not delivery, "当前组已生成候选包。")
             package = self._package_index(group)
-            digest = stable_json_sha256(package)
+            digest = delivery_index_sha256(package)
             if roster is not None:
                 return {"prepared_ai": {"roster": roster, "group": group, "package": package,
                                         "package_sha256": digest, "budget": self._capacity(db, session, plan)["budget"]}}
@@ -4709,7 +4776,7 @@ class ExecutionService:
         else:
             require(candidate and candidate["candidate_id"] == body.get("candidate_id")
                     and candidate["package_sha256"] == body.get("package_sha256"), "候选包版本或摘要已变化。")
-            require(stable_json_sha256(self._package_index(group)) == candidate["package_sha256"], "候选包资格已变化。")
+            require(self._candidate_matches(group, candidate), "候选包资格已变化。")
             if action == "deliver":
                 require(not delivery, "任务包已交付。")
                 group["delivery"] = {**candidate, "status": "DELIVERED", "delivered_at": utc_now_iso()}

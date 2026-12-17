@@ -118,6 +118,6 @@ descoping:
 # 3) 执行层职责委托：E1 顶层下发 delivery_directive（自检/合流/入库/回执契约）。
 delegation:
   mode: delegated               # delegated: 下发交付指令；legacy: 仅旧行为
-  l2_keeps_e8_gate: true        # 过渡期 L2 仍保留 E8 独立验收；待执行层支持回执后再收紧
+  l2_keeps_e8_gate: true        # 允许编排层负责合流时回退旧 E8；执行层负责合流时必须提供回执
   # 本仓库的交付分支是 new-SE（不得合入 main）；换仓库部署时必须在 YAML 改为此仓库的交付分支。
   target_branch: new-SE

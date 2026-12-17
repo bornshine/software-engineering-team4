@@ -327,7 +327,7 @@ class StandaloneExecutionRuntime:
         return owner, bool(require_human)
 
     def _delegation_target_branch(self):
-        """Explicit v6 delegated target branch (bornshinenew) or None.
+        """Return the configured delegated target branch, if present.
 
         Config: top-level ``delegation_target_branch``, nested
         ``total_integration.delegation_target_branch`` or

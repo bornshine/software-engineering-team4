@@ -46,6 +46,18 @@ def _load_base_yaml(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def configure_execution_integration(l2_cfg: dict, l3_cfg: dict, base_dir: Path) -> None:
+    from orchestrator.integration_contract import resolve_integration_owner
+
+    owner = resolve_integration_owner(l2_cfg)
+    l2_cfg["integration_owner"] = l3_cfg["integration_owner"] = owner
+    if owner == "execution":
+        l3_cfg["delegation"] = dict(l2_cfg.get("delegation") or {})
+        l2_cfg["delegated_git_root"] = str(
+            (base_dir / l3_cfg["state_root"] / "total_integration").resolve()
+        )
+
+
 def prepare_runtime_env(
     base_env: dict[str, str],
     shared_blob_dir: Path,
@@ -176,6 +188,8 @@ def main() -> None:
         "state_root": str(l3_state) if l3_state is not None else ".execution_plane/",
         **template_cfg,
     }
+
+    configure_execution_integration(l2_cfg, l3_cfg, base_dir)
 
     if args.transport == "spool":
         l2_cfg["execution_remote"] = l2_remote

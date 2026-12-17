@@ -18,6 +18,8 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from se_contracts.hashing import stable_json_sha256
 
+from .integration_contract import INTEGRATION_OWNER_ORCHESTRATOR, resolve_integration_owner
+
 DELIVERY_DIRECTIVE_SCHEMA = "delivery-directive/v1"
 MERGE_AUDIT_RECEIPT_SCHEMA = "merge-audit-receipt/v1"
 DELEGATION_CAPABILITIES = ("self_verify", "self_merge", "self_commit")
@@ -226,6 +228,7 @@ def build_delivery_directive(
 ) -> Dict[str, Any]:
     """Return the delivery directive attached to E1 top level (schema delivery-directive/v1)."""
     cfg = normalize_delegation_config(config)
+    l2_fallback = cfg["l2_keeps_e8_gate"] and resolve_integration_owner(config) == INTEGRATION_OWNER_ORCHESTRATOR
     modules = [str(m) for m in (architecture_directive or {}).get("module_ids") or []]
     xintegr = [str(x.get("node_id")) for x in (architecture_directive or {}).get("xintegr_targets") or []]
     return {
@@ -244,13 +247,13 @@ def build_delivery_directive(
             "posture": (
                 "execution layer self-verifies, merges into the target branch and commits; "
                 "L2 audits the merge_audit_receipt (binding + evidence digest + git ground truth) "
-                "and skips rebuild/merge when it is valid; without a receipt L2 falls back to the "
-                "legacy E8 gate when l2_keeps_e8_gate=true, otherwise rejects"
+                "and skips rebuild/merge when it is valid. L2 can use the legacy E8 gate "
+                "without a receipt when it owns integration and l2_keeps_e8_gate is enabled."
                 if cfg["mode"] == "delegated"
                 else "legacy E1/E8: execution layer returns candidate artifacts, L2 verifies and merges"
             ),
             "l2_keeps_e8_gate": cfg["l2_keeps_e8_gate"],
-            "fallback_without_receipt": "run L2 legacy E8 gate" if cfg["l2_keeps_e8_gate"] else "reject delivery (DELEGATED_RECEIPT_REQUIRED)",
+            "fallback_without_receipt": "run L2 legacy E8 gate" if l2_fallback else "reject delivery (DELEGATED_RECEIPT_REQUIRED)",
         },
         "responsibilities": {
             "self_check": {
@@ -298,7 +301,7 @@ def build_delivery_directive(
                 ),
                 "on_missing_receipt": (
                     "L2 treats the delivery as legacy candidate and keeps the E8 gate"
-                    if cfg["l2_keeps_e8_gate"]
+                    if l2_fallback
                     else "L2 rejects the delivery (DELEGATED_RECEIPT_REQUIRED)"
                 ),
             },
