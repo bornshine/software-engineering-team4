@@ -299,8 +299,8 @@ def _make_engine(root: Path) -> OrchestratorEngine:
     }
     channel = InMemoryExecutionChannel(blob_root=root / "blobs")
     engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=channel)
-    engine.load_project(FIXTURE)
-    engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
+    engine.load_project(FIXTURE, engine_plugin_id="html5-web")
+    engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm", "engine_plugin_id": "html5-web"})
     return engine
 
 
