@@ -291,7 +291,7 @@ class TestL2QAModelResilience(unittest.TestCase):
         reloaded = QaModelRegistry(cfg, state_root=state_root)
         self.assertEqual(reloaded.get_qa_spec()["fallback_model"], "qa-backup-2")
         clamped = reg.apply_settings({"qa_verifier": {"timeout_sec": 9999}})
-        self.assertEqual(clamped["qa_verifier"]["timeout_sec"], 180)
+        self.assertEqual(clamped["qa_verifier"]["timeout_sec"], 300)
 
     def test_qa_final_model_failure_persists_error_and_can_retry(self) -> None:
         channel = InMemoryExecutionChannel(blob_root=self.root / "qafinal_blobs")

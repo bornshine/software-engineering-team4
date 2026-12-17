@@ -306,10 +306,10 @@ class TestL2Migration(unittest.TestCase):
         self.assertEqual(pool.mode, "live")
         slot = pool.slots["ROLE_QA_INTEG"]
         # 2026-12-17 用户授权升级：L2 QA primary 切到上位替代 auto/qwen3.8-max，fallback auto/glm-5.4
-        self.assertEqual(slot.model, "auto/qwen3.8-max")
-        self.assertEqual(slot.fallback_model, "auto/glm-5.4")
+        self.assertEqual(slot.model, "auto/deepseek-v4-pro")
+        self.assertEqual(slot.fallback_model, "auto/deepseek-v4.1-flash")
         self.assertEqual(slot.provider, "magpie")
-        self.assertEqual(slot.timeout_sec, 180)
+        self.assertEqual(slot.timeout_sec, 300)
 
         exported = to_l2_qa_spec(pool)
         # 保持现有配置文件格式：mode 仍是旧口径 api|mock

@@ -97,6 +97,10 @@ def _call_l2_qa_model(
     guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
     with_rf = True
     with_temp = True
+    # 与 L3 一致：真实测评走 magpie 路由组时，必须抑制无边界推理并给足输出预算，
+    # 否则 deepseek-v4-pro 等推理模型会在 QA 大上下文下长时间只产 reasoning 直至超时。
+    with_effort = True
+    with_max_tokens = True
     total_attempts = max(1, int(attempts))
     last_failure: Dict[str, Any] = {}
     requests_made = 0
@@ -107,6 +111,10 @@ def _call_l2_qa_model(
             payload["temperature"] = 0.1
         if with_rf:
             payload["response_format"] = {"type": "json_object"}
+        if with_effort:
+            payload["reasoning_effort"] = os.environ.get("SE_L2_QA_REASONING_EFFORT", "none")
+        if with_max_tokens:
+            payload["max_tokens"] = int(os.environ.get("SE_L2_QA_MAX_TOKENS", "32768") or 32768)
         req = urllib.request.Request(
             f"{api_base}/chat/completions",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -140,6 +148,12 @@ def _call_l2_qa_model(
                     if "temperature" not in low or "response_format" in low or "json_object" in low:
                         with_rf = False
                         rebuilt = True
+                if with_effort and "reasoning_effort" in low:
+                    with_effort = False
+                    rebuilt = True
+                if with_max_tokens and "max_tokens" in low:
+                    with_max_tokens = False
+                    rebuilt = True
             last_failure = {
                 "reason": "http_error",
                 "upstream_status": exc.code,
