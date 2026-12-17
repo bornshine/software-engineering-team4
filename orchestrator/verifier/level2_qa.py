@@ -391,13 +391,77 @@ _SCRIPT_NAME_STOPWORDS = {
     "null",
     "none",
 }
-_MISSING_KEYWORD_RE = re.compile(
-    r"(?:不存在|缺失|缺少|未提供|未包含|未在|不在|没有|无此|悬空|缺失文件|"
+_MISMATCH_KEYWORD_RE = re.compile(
+    r"(?:不符|不一致|不匹配|矛盾|脱节|mismatch|inconsistent|contradict|wrong|incorrect|differs)",
+    re.I,
+)
+# 文件缺失类指控必须匹配显式缺失措辞，且路径必须被该措辞明确指向。
+# 区分“文件不存在 / 未包含在 changed_files 清单”与“字段值不在契约枚举内”等内容类表述。
+_MISSING_PREDICATE_STRONG_RE = re.compile(
+    r"(?:不存在|缺失|缺少|悬空|"
     r"missing|not\s+found|not\s+present|does\s+not\s+exist|no\s+such|absent|dangling)",
     re.I,
 )
-_MISMATCH_KEYWORD_RE = re.compile(
-    r"(?:不符|不一致|不匹配|矛盾|脱节|mismatch|inconsistent|contradict|wrong|incorrect|differs)",
+_MISSING_PREDICATE_CONTEXT_RE = re.compile(
+    r"(?:未提供|未包含|未在|不在|没有|无此|未出现|未列入|未纳入|"
+    r"not\s+in|not\s+listed|not\s+included|is\s+not\s+in|isn't\s+in)",
+    re.I,
+)
+_FILE_LIST_CONTEXT_RE = re.compile(
+    r"(?:changed_files|artifact_excerpts|文件清单|清单|文件列表|产出文件|产出|"
+    r"excerpts|l1_report|工作区|workspace|仓库|repo|交付物)",
+    re.I,
+)
+_CLAIM_CONNECTORS = r"(?:在|于|也|均|都|并|则|仍|既|且|还|不|出现|包含|列入|纳入|提供|被)"
+_AFTER_MISSING_MID = (
+    r"[\s`'\"“”‘’()\[\]{}<>，、,:：]*(?:(?:" + _CLAIM_CONNECTORS + r")\s*)*"
+)
+_SAFE_CLAIM_GAP_TOKEN = (
+    r"(?:[\s`'\"“”‘’()\[\]{}<>，、,:：]|"
+    r"文件|脚本|目标|路径|清单|文件清单|文件列表|产出文件|产出|交付物|"
+    r"changed_files|artifact_excerpts|excerpts|l1_report|工作区|workspace|仓库|repo|"
+    r"与|和|及|或|并|也|均|都|既|且|但|而|的|中|里|内|该|这些|上述|以下|等|本身|分别|以及|"
+    r"包含|提供|出现|列入|纳入|在|于)"
+)
+_BEFORE_MISSING_CLAIM_RE = re.compile(
+    r"(?:" + _MISSING_PREDICATE_STRONG_RE.pattern + r"|" + _MISSING_PREDICATE_CONTEXT_RE.pattern + r")"
+    + _SAFE_CLAIM_GAP_TOKEN
+    + r"*$",
+    re.I,
+)
+_AFTER_MISSING_MODIFIER = (
+    r"(?:[\s，、,:：;；。`'\"“”‘’()\[\]{}<>]|"
+    r"该|这|此|上述|这些|文件|脚本|目标|路径|本身|也|均|都|并|则|仍|既|且|但|而|与|和|及|或|还|却|不)*"
+)
+_AFTER_MISSING_CLAIM_RE = re.compile(
+    r"^"
+    + _AFTER_MISSING_MODIFIER
+    + r"(?:"
+    + _MISSING_PREDICATE_STRONG_RE.pattern
+    + r"|"
+    + _MISSING_PREDICATE_CONTEXT_RE.pattern
+    + _AFTER_MISSING_MID
+    + _FILE_LIST_CONTEXT_RE.pattern
+    + r")",
+    re.I,
+)
+_FILE_LIST_ABSENCE_PHRASE_RE = re.compile(
+    r"(?:"
+    + _MISSING_PREDICATE_CONTEXT_RE.pattern
+    + _AFTER_MISSING_MID
+    + _FILE_LIST_CONTEXT_RE.pattern
+    + r")",
+    re.I,
+)
+_AFTER_PREDICATE_CONTENT_START_RE = re.compile(
+    r"^(?:字段|属性|逻辑|校验|验证|枚举|值|函数|方法|实现|分支|处理|检查|测试|代码|注释|类型|接口|配置|约束|边界|异常|"
+    r"validation|check|logic|field|value|enum|handling|branch|implementation)",
+    re.I,
+)
+_ENUM_OR_LOGIC_CLAIM_RE = re.compile(
+    r"(?:枚举|enum|值域|取值范围|合法值|非法值|允许值|白名单|whitelist|"
+    r"未校验|未验证|未比对|未检查|只读取|仅读取|未读取|逻辑|边界|分支|"
+    r"should\s+validate|not\s+validated|logic|allowed\s+values)",
     re.I,
 )
 
@@ -537,13 +601,29 @@ def _extract_claimed_script_names(clause: str) -> List[str]:
         ):
             names.append(tok)
 
-    for match in re.finditer(r"`([^`\n]{1,60})`", clause):
-        token = match.group(1).strip()
-        if "/" not in token and "\\" not in token and "." not in token:
-            _add(token)
+    def _add_backticked(segment: str) -> None:
+        for match in re.finditer(r"`([^`\n]{1,60})`", segment):
+            token = match.group(1).strip()
+            if "/" not in token and "\\" not in token and "." not in token:
+                _add(token)
+
+    # 只在 package.json/scripts 声明语境中提取反引号脚本名，避免把同一子句里
+    # 无关的真实缺陷标识符误当成虚构脚本名。
+    for match in re.finditer(r"(?:package\.json|scripts?|脚本)([^。；;\n]{0,200})", clause, re.I):
+        segment = re.split(
+            r"但|然而|不过|；|;|。|\bhowever\b|\bbut\b|\bwhile\b",
+            match.group(1),
+            maxsplit=1,
+            flags=re.I,
+        )[0]
+        _add_backticked(segment)
     for match in re.finditer(r"(?:scripts?|脚本)\s*[:：]?\s*([^。；;\n]{0,160})", clause, re.I):
-        segment = match.group(1)
-        segment = re.split(r"(?:分别)?指向|指向|referenc|point|对应|分别|，但|但", segment, maxsplit=1, flags=re.I)[0]
+        segment = re.split(
+            r"(?:分别)?指向|指向|referenc|point|对应|分别|，但|但|然而|不过|和|与|以及",
+            match.group(1),
+            maxsplit=1,
+            flags=re.I,
+        )[0]
         for token in re.split(r"[、,，/\s]+", segment):
             _add(token)
     for match in re.finditer(r"npm\s+run\s+([A-Za-z][A-Za-z0-9_-]*)", clause):
@@ -567,9 +647,17 @@ def _extract_claimed_script_targets(clause: str) -> List[str]:
 def _has_positive_script_assertion(clause: str) -> bool:
     if not re.search(r"package\.json|\bscripts?\b|脚本", clause, re.I):
         return False
+    if not re.search(
+        r"(?<!未)(?<!不)(?<!没)(?:声明|包含|含有|定义|配置|写死|硬编码)|"
+        r"(?<![a-z])(?:declare[sd]?|contain[s]?|include[s]?|define[sd]?)",
+        clause,
+        re.I,
+    ):
+        return False
     if re.search(
         r"(?:package\.json|scripts?|脚本)[^。\n]{0,40}?"
-        r"(?:未声明|没有|缺少|缺失|不含|不包含|未定义|未配置|does\s+not|doesn't|missing|no\s+scripts)",
+        r"(?:未声明|未包含|未定义|未配置|没有|缺少|缺失|不含|不包含|未出现|不存在|无此|"
+        r"does\s+not|doesn't|missing|no\s+scripts)",
         clause,
         re.I,
     ) and not re.search(
@@ -582,12 +670,52 @@ def _has_positive_script_assertion(clause: str) -> bool:
         return True
     return bool(
         re.search(
-            r"(?:声明|包含|含有|定义了|配置了|declare[sd]?|contain[s]?|include[s]?|define[sd]?)"
+            r"(?<!未)(?<!不)(?<!没)(?:声明|包含|含有|定义了|配置了|declare[sd]?|contain[s]?|include[s]?|define[sd]?)"
             r"[^。\n]{0,100}?(?:`|'|\"|[A-Za-z])",
             clause,
             re.I,
         )
     )
+
+
+def _package_claim_candidates(
+    clause: str, package_entries: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    explicit_paths = [
+        p for p in _extract_paths(clause) if p.rsplit("/", 1)[-1].lower() == "package.json"
+    ]
+    candidates = list(package_entries)
+    if explicit_paths:
+        candidates = [
+            pkg
+            for pkg in candidates
+            if any(
+                pkg.get("path") == p
+                or str(pkg.get("path") or "").endswith("/" + p)
+                or p.endswith("/" + str(pkg.get("path") or ""))
+                for p in explicit_paths
+            )
+        ]
+    # 截断的摘录无法可靠证伪“脚本不存在”，宁可保留 FAIL。
+    return [pkg for pkg in candidates if not pkg.get("truncated")]
+
+
+def _package_entry_has_script_name(pkg: Dict[str, Any], name: str) -> bool:
+    scripts = pkg.get("scripts")
+    if isinstance(scripts, dict):
+        return name in scripts
+    content = str(pkg.get("content") or "")
+    return bool(
+        re.search(r"(?<![A-Za-z0-9_-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", content)
+    )
+
+
+def _package_entry_references_target(pkg: Dict[str, Any], target: str) -> bool:
+    scripts = pkg.get("scripts")
+    if isinstance(scripts, dict):
+        return _script_references_target(scripts, str(pkg.get("path") or ""), target)
+    content = str(pkg.get("content") or "")
+    return target in content or target.rsplit("/", 1)[-1] in content
 
 
 def _refute_package_script_claim(
@@ -599,51 +727,77 @@ def _refute_package_script_claim(
         return None
     if not _has_positive_script_assertion(clause):
         return None
+    candidates = _package_claim_candidates(clause, package_entries)
+    if not candidates:
+        return None
     claimed_names = _extract_claimed_script_names(clause)
     claimed_targets = _extract_claimed_script_targets(clause)
+    # 仅当所有匹配到的 package.json 摘录都确实缺少该脚本/目标时才证伪，
+    # 避免多 package.json 或截断摘录场景误删真实指控。
+    fabricated_names = [
+        name
+        for name in claimed_names
+        if all(not _package_entry_has_script_name(pkg, name) for pkg in candidates)
+    ]
+    fabricated_targets = [
+        target
+        for target in claimed_targets
+        if all(not _package_entry_references_target(pkg, target) for pkg in candidates)
+    ]
     reasons: List[str] = []
-    for pkg in package_entries:
-        scripts = pkg.get("scripts")
-        if isinstance(scripts, dict):
-            fabricated_names = [name for name in claimed_names if name not in scripts]
-            fabricated_targets = [
-                target
-                for target in claimed_targets
-                if not _script_references_target(scripts, pkg["path"], target)
-            ]
-            if fabricated_names:
-                reasons.append(
-                    f"声称 package.json 声明脚本 {fabricated_names}，但实际摘录 scripts 仅为 {sorted(scripts)}"
-                )
-            if fabricated_targets:
-                reasons.append(
-                    f"声称 scripts 指向 {fabricated_targets}，但实际摘录 scripts 未引用这些目标"
-                )
+    if fabricated_names:
+        scripts_union: List[str] = []
+        has_scripts_dict = False
+        for pkg in candidates:
+            scripts = pkg.get("scripts")
+            if isinstance(scripts, dict):
+                has_scripts_dict = True
+                for name in sorted(scripts):
+                    if name not in scripts_union:
+                        scripts_union.append(name)
+        if has_scripts_dict:
+            reasons.append(
+                f"声称 package.json 声明脚本 {fabricated_names}，但实际摘录 scripts 仅为 {sorted(scripts_union)}"
+            )
         else:
-            content = str(pkg.get("content") or "")
-            fabricated_names = [
-                name
-                for name in claimed_names
-                if not re.search(
-                    r"(?<![A-Za-z0-9_-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", content
-                )
-            ]
-            fabricated_targets = [
-                target
-                for target in claimed_targets
-                if target not in content and target.rsplit("/", 1)[-1] not in content
-            ]
-            if fabricated_names:
-                reasons.append(
-                    f"声称 package.json 声明脚本 {fabricated_names}，但摘录内容中未出现这些脚本名"
-                )
-            if fabricated_targets:
-                reasons.append(
-                    f"声称 scripts 指向 {fabricated_targets}，但摘录内容中未出现这些目标路径"
-                )
-        if reasons:
-            break
+            reasons.append(
+                f"声称 package.json 声明脚本 {fabricated_names}，但摘录内容中未出现这些脚本名"
+            )
+    if fabricated_targets:
+        reasons.append(
+            f"声称 scripts 指向 {fabricated_targets}，但实际摘录 scripts 未引用这些目标"
+        )
     return "；".join(reasons) if reasons else None
+
+
+def _match_after_missing_claim(after: str) -> Optional[re.Match]:
+    match = _AFTER_MISSING_CLAIM_RE.match(str(after or ""))
+    if not match:
+        return None
+    rest = str(after or "")[match.end() :].lstrip()
+    if _AFTER_PREDICATE_CONTENT_START_RE.match(rest):
+        # 例如 “state_reducer.js 缺失字段校验 / 不存在枚举校验” 是在描述文件内容，
+        # 不是指控文件本身缺失。
+        return None
+    return match
+
+
+def _after_path_supports_file_absence(after: str) -> bool:
+    s = str(after or "").strip().lstrip("`'\"“”‘’()[]{}<>")
+    if not s:
+        return True
+    if s.startswith(("中", "里", "内", "的", "所", "上", "下")):
+        return False
+    rest = re.sub(
+        r"^[\s，、,:：;；。`'\"“”‘’()\[\]{}<>]*(?:也|均|都|并|则|仍|既|且|但|而|与|和|及|或|以及)*[\s，、,:：]*",
+        "",
+        s,
+    )
+    if not rest:
+        return True
+    if re.match(r"^(?:文件|脚本|目标|路径|等|清单|产出|交付物)", rest):
+        return True
+    return bool(_match_after_missing_claim(rest))
 
 
 def _refute_missing_file_claim(
@@ -651,7 +805,10 @@ def _refute_missing_file_claim(
     package_entries: List[Dict[str, Any]],
     known_paths: set[str],
 ) -> Optional[str]:
-    if not _MISSING_KEYWORD_RE.search(clause):
+    if not (
+        _MISSING_PREDICATE_STRONG_RE.search(clause)
+        or _MISSING_PREDICATE_CONTEXT_RE.search(clause)
+    ):
         return None
     accused: List[str] = []
 
@@ -662,25 +819,44 @@ def _refute_missing_file_claim(
 
     for match in _PATH_TOKEN_RE.finditer(clause):
         path = _norm_rel_path(match.group(1))
-        before = clause[max(0, match.start() - 60) : match.start()]
-        after = clause[match.end() : min(len(clause), match.end() + 60)]
-        if _MISSING_KEYWORD_RE.search(before) or _MISSING_KEYWORD_RE.search(after):
-            # 只把紧邻缺失断言的路径视为“被指控缺失”；列表型指控取缺失关键词后的路径。
-            if re.search(
-                r"(?:不存在|缺失|缺少|未提供|未包含|未在|不在|没有|无此|悬空|"
-                r"missing|not\s+found|not\s+present|does\s+not\s+exist|no\s+such|absent|dangling)"
-                r"[^。；;\n]{0,60}$",
-                before,
-                re.I,
-            ) or re.search(
-                r"^(?:[^。；;\n]{0,45}?)(?:不存在|缺失|缺少|未提供|未包含|未在|不在|没有|无此|悬空|"
-                r"missing|not\s+found|not\s+present|does\s+not\s+exist|no\s+such|absent|dangling)",
-                after,
-                re.I,
-            ):
-                _add_accused(path)
+        sent_start = (
+            max(
+                clause.rfind("。", 0, match.start()),
+                clause.rfind("；", 0, match.start()),
+                clause.rfind(";", 0, match.start()),
+                clause.rfind("\n", 0, match.start()),
+            )
+            + 1
+        )
+        before = clause[sent_start : match.start()]
+        sent_end_positions = [
+            pos
+            for pos in (
+                clause.find("。", match.end()),
+                clause.find("；", match.end()),
+                clause.find(";", match.end()),
+                clause.find("\n", match.end()),
+            )
+            if pos != -1
+        ]
+        sent_end = min(sent_end_positions) if sent_end_positions else len(clause)
+        after = clause[match.end() : sent_end]
+        after_trim = after.strip().lstrip("`'\"“”‘’()[]{}<>")
+        if after_trim.startswith(("中", "里", "内", "的", "所", "上", "下")):
+            # 路径后紧跟“中/里/内/的…”是在描述该文件内容，不是指控文件缺失。
+            continue
+        if _match_after_missing_claim(after):
+            _add_accused(path)
+            continue
+        if _BEFORE_MISSING_CLAIM_RE.search(before) and _after_path_supports_file_absence(after):
+            _add_accused(path)
     # “既不在 changed_files 也不在 artifact_excerpts 中”常回指 package.json scripts 目标。
-    if package_entries and re.search(r"package\.json|scripts?|脚本", clause, re.I):
+    if (
+        package_entries
+        and re.search(r"package\.json|scripts?|脚本", clause, re.I)
+        and _FILE_LIST_ABSENCE_PHRASE_RE.search(clause)
+        and re.search(r"(?:这些|这(?:几|四)?个|该|上述|所列|指向的?)(?:文件|脚本|目标)", clause)
+    ):
         for target in _extract_claimed_script_targets(clause):
             _add_accused(target)
 
@@ -707,8 +883,13 @@ def _refute_content_mismatch_claim(
 ) -> Optional[str]:
     if not _MISMATCH_KEYWORD_RE.search(clause):
         return None
+    if _ENUM_OR_LOGIC_CLAIM_RE.search(clause):
+        # 枚举/值域/逻辑类指控无法从摘录直接证伪，保留为 FAIL。
+        return None
+    path_matches = list(_PATH_TOKEN_RE.finditer(clause))
     matched_excerpts: List[Tuple[str, Dict[str, Any]]] = []
-    for path in _extract_paths(clause):
+    for path_match in path_matches:
+        path = _norm_rel_path(path_match.group(1))
         for excerpt_path, excerpt in text_excerpts.items():
             if (
                 excerpt_path == path
@@ -718,28 +899,47 @@ def _refute_content_mismatch_claim(
                 matched_excerpts.append((excerpt_path, excerpt))
     if not matched_excerpts:
         return None
-    literals: List[str] = []
-    for match in re.finditer(
-        r"(?:(?<!未)(?<!不)(?<!没)(?:包含|含有|声明了|写死|硬编码|定义了|配置了)|"
-        r"字段[^，。；\n]{0,12}为|内容为|值为|contains?|declares?|hardcodes?|defines?)"
-        r"[^，。；\n]{0,30}?[`'\"“「]([^`'\"”」\n]{2,80})[`'\"”」]",
-        clause,
-        re.I,
-    ):
-        literal = match.group(1).strip()
-        if literal and literal not in literals:
-            literals.append(literal)
+    literal_patterns = (
+        r"(?:包含|含有|写死|硬编码|定义了|配置了)\s*(?:了)?\s*(?:字面量|字符串|片段|值)?\s*"
+        r"[`'\"“「]([^`'\"”」\n]{2,80})[`'\"”」]",
+        r"(?:字段|属性|变量|常量|配置项|初始值|值|内容)[^，。；\n]{0,24}?(?:为|是|=|:)\s*"
+        r"[`'\"“「]([^`'\"”」\n]{2,80})[`'\"”」]",
+        r"(?:contains?|declares?|hardcodes?|defines?)\s+[`'\"“「]([^`'\"”」\n]{2,80})[`'\"”」]",
+    )
+    literals: List[Tuple[str, int]] = []
+    for pattern in literal_patterns:
+        for match in re.finditer(pattern, clause, re.I):
+            literal = match.group(1).strip()
+            if literal and all(literal != existing for existing, _ in literals):
+                literals.append((literal, match.start(1)))
     if not literals:
         return None
-    untruncated = [(path, excerpt) for path, excerpt in matched_excerpts if not excerpt.get("truncated")]
-    if not untruncated:
-        return None
-    for literal in literals:
+    refuted_literals: List[str] = []
+    for literal, pos in literals:
         if not re.fullmatch(r"[A-Za-z0-9_./:=\-\[\]{}()'\" ,]+", literal):
-            continue
-        if not any(literal in str(excerpt.get("content") or "") for _, excerpt in untruncated):
-            return f"声称文件内容包含 {literal!r}，但提供的摘录中未出现该片段"
-    return None
+            # 非字面量/无法确定归属的内容，宁可保留 FAIL。
+            return None
+        preceding_paths = [pm for pm in path_matches if pm.end() <= pos]
+        if preceding_paths:
+            target_path = _norm_rel_path(preceding_paths[-1].group(1))
+            targets = [
+                excerpt
+                for excerpt_path, excerpt in matched_excerpts
+                if excerpt_path == target_path
+                or excerpt_path.endswith("/" + target_path)
+                or target_path.endswith("/" + excerpt_path)
+            ]
+        else:
+            targets = [excerpt for _, excerpt in matched_excerpts]
+        if not targets or any(excerpt.get("truncated") for excerpt in targets):
+            return None
+        if any(literal in str(excerpt.get("content") or "") for excerpt in targets):
+            # 摘录确实包含该字面片段，不能证伪此指控（宁可保留 FAIL）。
+            return None
+        refuted_literals.append(literal)
+    if not refuted_literals:
+        return None
+    return f"声称文件内容包含 {refuted_literals!r}，但提供的摘录中未出现该片段"
 
 
 def _split_claim_clauses(evidence: str) -> List[str]:

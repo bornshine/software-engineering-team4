@@ -246,6 +246,127 @@ class TestL2QAGrounding(unittest.TestCase):
         self.assertNotIn("perf_probe.mjs", kept_evidence)
         self.assertIn("discarded_findings", rep.notes)
 
+    def test_state_reducer_enum_value_defect_not_discarded_as_missing_file(self) -> None:
+        code_rel = self._write(
+            "game/src/systems/state_reducer.js",
+            "export const INITIAL_STATE = {\n"
+            "  ST_PROCESS_STAGE: 'NONE',\n"
+            "  ST_VERIFIED_ANCHORS: [false, false, false, false, false],\n"
+            "};\n",
+        )
+        evidence = (
+            "但 state_reducer.js 中初始值为 \"ST_PROCESS_STAGE: 'NONE',\"，'NONE' 不在契约枚举内。"
+        )
+        rep = self._run_api([code_rel], self._fake_qa_response(evidence))
+        self.assertEqual(rep.decision, "FAIL", rep.model_dump())
+        fail_findings = [f for f in rep.findings if f.result == "FAIL"]
+        self.assertTrue(fail_findings, rep.model_dump())
+        kept_evidence = " ".join(f.evidence for f in fail_findings)
+        self.assertIn("state_reducer.js", kept_evidence)
+        self.assertIn("ST_PROCESS_STAGE", kept_evidence)
+        self.assertIn("不在契约枚举内", kept_evidence)
+        self.assertNotIn("discarded_findings", rep.notes)
+
+    def test_mixed_field_value_defect_and_hallucinated_package_scripts(self) -> None:
+        pkg_rel = self._write(
+            "game/package.json",
+            json.dumps(
+                {
+                    "name": "job-archive-game",
+                    "version": "1.0.0",
+                    "scripts": {
+                        "build": "node tools/build_check.mjs",
+                        "test": "node tools/run_smoke_tests.mjs",
+                        "replay": "node tools/scenario_replay.mjs",
+                    },
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+        )
+        code_rel = self._write(
+            "game/src/systems/state_reducer.js",
+            "export const INITIAL_STATE = {\n  ST_PROCESS_STAGE: 'NONE',\n};\n",
+        )
+        evidence = (
+            "1) game/package.json 声明了 `perf`、`saveload-check` 两个脚本，分别指向 "
+            "`tools/perf_probe.mjs`、`tools/save_load_check.mjs`，但 changed_files 与 "
+            "artifact_excerpts 中均无这些文件，工程骨架悬空。"
+            "2) 但 state_reducer.js 中初始值为 \"ST_PROCESS_STAGE: 'NONE',\"，'NONE' 不在契约枚举内。"
+        )
+        rep = self._run_api([pkg_rel, code_rel], self._fake_qa_response(evidence))
+        self.assertEqual(rep.decision, "FAIL", rep.model_dump())
+        fail_findings = [f for f in rep.findings if f.result == "FAIL"]
+        self.assertTrue(fail_findings, rep.model_dump())
+        kept_evidence = " ".join(f.evidence for f in fail_findings)
+        self.assertIn("state_reducer.js", kept_evidence)
+        self.assertIn("ST_PROCESS_STAGE", kept_evidence)
+        self.assertIn("不在契约枚举内", kept_evidence)
+        self.assertNotIn("perf_probe.mjs", kept_evidence)
+        self.assertIn("discarded_findings", rep.notes)
+
+    def test_filename_mention_without_missing_wording_is_not_discarded(self) -> None:
+        code_rel = self._write(
+            "game/src/systems/state_reducer.js",
+            "export function validateSideEvidence(event) { return event.inspectedFragments.length > 0; }\n",
+        )
+        evidence = (
+            "game/src/systems/state_reducer.js 中 validateSideEvidence 仅检查 event.inspectedFragments 长度，"
+            "未与已观察碎片集合比对，与 SYS-001-AC1 要求不符。"
+        )
+        rep = self._run_api([code_rel], self._fake_qa_response(evidence))
+        self.assertEqual(rep.decision, "FAIL", rep.model_dump())
+        fail_findings = [f for f in rep.findings if f.result == "FAIL"]
+        self.assertTrue(fail_findings, rep.model_dump())
+        self.assertIn("validateSideEvidence", " ".join(f.evidence for f in fail_findings))
+        self.assertNotIn("discarded_findings", rep.notes)
+
+    def test_explicit_missing_file_claim_about_existing_file_is_discarded(self) -> None:
+        code_rel = self._write(
+            "game/src/systems/state_reducer.js",
+            "export const INITIAL_STATE = { ST_PROCESS_STAGE: 'NONE' };\n",
+        )
+        evidence = "`game/src/systems/state_reducer.js` 不存在，未出现在 changed_files 中。"
+        rep = self._run_api([code_rel], self._fake_qa_response(evidence))
+        self.assertEqual(rep.decision, "PASS", rep.model_dump())
+        self.assertTrue(all(f.result == "PASS" for f in rep.findings), rep.model_dump())
+        self.assertIn("discarded_findings", rep.notes)
+        self.assertIn("state_reducer.js", rep.notes)
+
+    def test_literal_content_hallucination_is_discarded_against_excerpt(self) -> None:
+        code_rel = self._write(
+            "game/src/systems/state_reducer.js",
+            "export const INITIAL_STATE = { ST_PROCESS_STAGE: 'NONE' };\n",
+        )
+        evidence = "`game/src/systems/state_reducer.js` 包含 \"NOT_A_REAL_TOKEN\"，与实现描述不符。"
+        rep = self._run_api([code_rel], self._fake_qa_response(evidence))
+        self.assertEqual(rep.decision, "PASS", rep.model_dump())
+        self.assertTrue(all(f.result == "PASS" for f in rep.findings), rep.model_dump())
+        self.assertIn("discarded_findings", rep.notes)
+
+    def test_negative_script_claim_is_not_refuted_as_hallucination(self) -> None:
+        pkg_rel = self._write(
+            "game/package.json",
+            json.dumps(
+                {
+                    "name": "job-archive-game",
+                    "scripts": {
+                        "build": "node tools/build_check.mjs",
+                        "test": "node tools/run_smoke_tests.mjs",
+                    },
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+        )
+        evidence = "game/package.json 的 scripts 未包含 `perf` 脚本，无法执行性能验收。"
+        rep = self._run_api([pkg_rel], self._fake_qa_response(evidence))
+        self.assertEqual(rep.decision, "FAIL", rep.model_dump())
+        self.assertTrue(any(f.result == "FAIL" for f in rep.findings), rep.model_dump())
+        self.assertNotIn("discarded_findings", rep.notes)
+
     def test_prompt_requires_verbatim_excerpt_evidence(self) -> None:
         pkg_rel = self._write(
             "game/package.json",
