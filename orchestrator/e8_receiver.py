@@ -113,11 +113,15 @@ def run_l2_group_reviews(
     *,
     is_mock_mode: bool,
     qa_config: Dict[str, Any],
+    extra_review_files: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Run independent L2 QA for each delivered task, isolating per-task model failures.
 
     A single QA model timeout/failure records a structured error for that task and
     leaves the remaining tasks' review reports intact so callers can retry later.
+    extra_review_files 是注入/编排生成的受管文件（如 bootstrap harness 注入的
+    game/tools/*.mjs 与改写后的 game/package.json），必须一并纳入 L2 审阅文件清单，
+    否则 QA 看到的 workdir（package.json scripts）与 changed_files 不一致。
     """
     from se_contracts.schemas import Level1Report
 
@@ -130,6 +134,10 @@ def run_l2_group_reviews(
         if task is None or tid not in artifacts:
             continue
         t_files = [str(f["path"]) for f in (artifacts[tid].get("files") or [])]
+        for rel in extra_review_files or []:
+            norm_rel = str(rel).replace("\\", "/")
+            if norm_rel and norm_rel not in t_files and (workdir / norm_rel).is_file():
+                t_files.append(norm_rel)
         t_l1_data = l1_reports.get(tid)
         if not t_l1_data:
             continue
@@ -378,6 +386,24 @@ def receive_e8_package(
                 expected_files[rel] = gsha
                 managed_outputs[rel] = gsha
 
+            # 注入/编排生成的受管文件也是 L2 QA 实际审阅的 workdir 快照的一部分。
+            # 将它们纳入 L1 报告的 changed_files 与 L2 QA 文件清单，避免 QA 看到
+            # 改写后的 package.json scripts 却拿不到对应 tools/*.mjs 而误判“悬空脚本”。
+            review_extra_files = sorted(managed_outputs.keys())
+            for tid in group_entry.get("task_ids") or []:
+                rep = l1_reports.get(tid)
+                if not isinstance(rep, dict):
+                    continue
+                details = dict(rep.get("details") or {})
+                merged_files = list(details.get("changed_files") or [])
+                added_managed = [rel for rel in review_extra_files if rel not in merged_files]
+                for rel in added_managed:
+                    merged_files.append(rel)
+                details["changed_files"] = merged_files
+                if added_managed:
+                    details["managed_injection_files"] = added_managed
+                rep["details"] = details
+
             # 5. For production groups, run INTEG L1 check over the deterministic module_binding.json
             if group_kind != "bootstrap" and gdd_ref:
                 import re as _re
@@ -464,6 +490,7 @@ def receive_e8_package(
                 l1_reports,
                 is_mock_mode=is_mock_mode,
                 qa_config=qa_config or {},
+                extra_review_files=review_extra_files,
             )
             l2_reports = l2_review["reports"]
             l2_errors = l2_review["errors"]

@@ -5,6 +5,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -350,6 +351,518 @@ def collect_artifact_excerpts(
     return excerpts, image_blocks
 
 
+_PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])"
+    r"((?:[A-Za-z0-9_.-]+[/\\])*[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|json|yaml|yml|md|txt|css|html|svg|py|gd|cs|sh|bat|ps1))"
+    r"(?![A-Za-z0-9_./\\-])"
+)
+_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,40}$")
+_SCRIPT_NAME_STOPWORDS = {
+    "package",
+    "json",
+    "scripts",
+    "script",
+    "node",
+    "npm",
+    "run",
+    "mjs",
+    "cjs",
+    "js",
+    "ts",
+    "and",
+    "or",
+    "the",
+    "of",
+    "in",
+    "on",
+    "to",
+    "not",
+    "missing",
+    "exists",
+    "changed_files",
+    "artifact_excerpts",
+    "l1_report",
+    "tools",
+    "src",
+    "build_check",
+    "game",
+    "true",
+    "false",
+    "null",
+    "none",
+}
+_MISSING_KEYWORD_RE = re.compile(
+    r"(?:不存在|缺失|缺少|未提供|未包含|未在|不在|没有|无此|悬空|缺失文件|"
+    r"missing|not\s+found|not\s+present|does\s+not\s+exist|no\s+such|absent|dangling)",
+    re.I,
+)
+_MISMATCH_KEYWORD_RE = re.compile(
+    r"(?:不符|不一致|不匹配|矛盾|脱节|mismatch|inconsistent|contradict|wrong|incorrect|differs)",
+    re.I,
+)
+
+
+def _norm_rel_path(value: Any) -> str:
+    s = str(value or "").strip().strip("`'\"“”‘’()[]{}<>，。；：、,;:")
+    s = s.replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s.lstrip("/")
+
+
+def _extract_paths(text: str) -> List[str]:
+    paths: List[str] = []
+    for match in _PATH_TOKEN_RE.finditer(str(text or "")):
+        path = _norm_rel_path(match.group(1))
+        if path and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _path_in_known_files(candidate: str, known_paths: set[str]) -> bool:
+    cand = _norm_rel_path(candidate)
+    if not cand:
+        return False
+    if cand in known_paths:
+        return True
+    return any(known.endswith("/" + cand) for known in known_paths)
+
+
+def _package_relative_candidates(pkg_path: str, token: str) -> List[str]:
+    tok = _norm_rel_path(token)
+    if not tok:
+        return []
+    candidates = [tok]
+    pkg_dir = pkg_path.rsplit("/", 1)[0] if "/" in pkg_path else ""
+    if pkg_dir:
+        combined = _norm_rel_path(pkg_dir + "/" + tok)
+        if combined not in candidates:
+            candidates.insert(0, combined)
+    return candidates
+
+
+def _package_json_entries(excerpts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for item in excerpts or []:
+        if not isinstance(item, dict) or item.get("kind") != "text":
+            continue
+        path = _norm_rel_path(item.get("path"))
+        if path.rsplit("/", 1)[-1].lower() != "package.json":
+            continue
+        content = str(item.get("content") or "")
+        scripts: Optional[Dict[str, str]] = None
+        try:
+            obj = json.loads(content)
+            if isinstance(obj, dict):
+                raw_scripts = obj.get("scripts")
+                if raw_scripts is None:
+                    scripts = {}
+                elif isinstance(raw_scripts, dict):
+                    scripts = {str(k): str(v) for k, v in raw_scripts.items() if str(k).strip()}
+        except Exception:
+            scripts = None
+        entries.append(
+            {
+                "path": path,
+                "content": content,
+                "scripts": scripts,
+                "truncated": bool(item.get("truncated")),
+            }
+        )
+    return entries
+
+
+def _script_command_targets(command: str) -> List[str]:
+    return _extract_paths(command)
+
+
+def _script_references_target(scripts: Dict[str, str], pkg_path: str, target: str) -> bool:
+    target_norm = _norm_rel_path(target)
+    if not target_norm:
+        return False
+    target_base = target_norm.rsplit("/", 1)[-1]
+    candidates = _package_relative_candidates(pkg_path, target_norm)
+    for command in scripts.values():
+        cmd_norm = str(command).replace("\\", "/")
+        if any(cand and cand in cmd_norm for cand in candidates):
+            return True
+        if target_base and re.search(
+            r"(?<![A-Za-z0-9_.-])" + re.escape(target_base) + r"(?![A-Za-z0-9_.-])", cmd_norm
+        ):
+            return True
+    return False
+
+
+def _build_deterministic_checks(
+    excerpts: List[Dict[str, Any]], changed_files: List[str]
+) -> List[Dict[str, Any]]:
+    """确定性核验 package.json scripts 目标文件是否真实存在于文件清单/摘录中。"""
+    known_paths = {_norm_rel_path(p) for p in changed_files if _norm_rel_path(p)}
+    for item in excerpts or []:
+        if isinstance(item, dict):
+            path = _norm_rel_path(item.get("path"))
+            if path:
+                known_paths.add(path)
+    checks: List[Dict[str, Any]] = []
+    for pkg in _package_json_entries(excerpts):
+        scripts = pkg.get("scripts")
+        if not isinstance(scripts, dict):
+            continue
+        for name, command in sorted(scripts.items()):
+            for target in _script_command_targets(command):
+                candidates = _package_relative_candidates(pkg["path"], target)
+                resolved = next((c for c in candidates if _path_in_known_files(c, known_paths)), candidates[0])
+                checks.append(
+                    {
+                        "package_json": pkg["path"],
+                        "script": name,
+                        "target": target,
+                        "resolved_path": resolved,
+                        "target_exists": _path_in_known_files(target, known_paths)
+                        or any(_path_in_known_files(c, known_paths) for c in candidates),
+                    }
+                )
+    return checks
+
+
+def _extract_claimed_script_names(clause: str) -> List[str]:
+    names: List[str] = []
+
+    def _add(token: str) -> None:
+        tok = str(token or "").strip().strip("`'\"“”‘’()[]{}<>，。；：、,;:")
+        if (
+            _SCRIPT_NAME_RE.fullmatch(tok)
+            and tok.lower() not in _SCRIPT_NAME_STOPWORDS
+            and tok not in names
+        ):
+            names.append(tok)
+
+    for match in re.finditer(r"`([^`\n]{1,60})`", clause):
+        token = match.group(1).strip()
+        if "/" not in token and "\\" not in token and "." not in token:
+            _add(token)
+    for match in re.finditer(r"(?:scripts?|脚本)\s*[:：]?\s*([^。；;\n]{0,160})", clause, re.I):
+        segment = match.group(1)
+        segment = re.split(r"(?:分别)?指向|指向|referenc|point|对应|分别|，但|但", segment, maxsplit=1, flags=re.I)[0]
+        for token in re.split(r"[、,，/\s]+", segment):
+            _add(token)
+    for match in re.finditer(r"npm\s+run\s+([A-Za-z][A-Za-z0-9_-]*)", clause):
+        _add(match.group(1))
+    return names
+
+
+def _extract_claimed_script_targets(clause: str) -> List[str]:
+    targets: List[str] = []
+    for match in re.finditer(
+        r"(?:指向|referenc\w*|point\w*\s+to|targets?\s+to|对应)\s*([^。；;\n]{0,200})",
+        clause,
+        re.I,
+    ):
+        for path in _extract_paths(match.group(1)):
+            if path not in targets:
+                targets.append(path)
+    return targets
+
+
+def _has_positive_script_assertion(clause: str) -> bool:
+    if not re.search(r"package\.json|\bscripts?\b|脚本", clause, re.I):
+        return False
+    if re.search(
+        r"(?:package\.json|scripts?|脚本)[^。\n]{0,40}?"
+        r"(?:未声明|没有|缺少|缺失|不含|不包含|未定义|未配置|does\s+not|doesn't|missing|no\s+scripts)",
+        clause,
+        re.I,
+    ) and not re.search(
+        r"(?:声明了|包含了|含有|定义了|配置了|declares?|contains?|includes?|defines?)",
+        clause,
+        re.I,
+    ):
+        return False
+    if re.search(r"(?:scripts?|脚本)\s*[:：]", clause, re.I):
+        return True
+    return bool(
+        re.search(
+            r"(?:声明|包含|含有|定义了|配置了|declare[sd]?|contain[s]?|include[s]?|define[sd]?)"
+            r"[^。\n]{0,100}?(?:`|'|\"|[A-Za-z])",
+            clause,
+            re.I,
+        )
+    )
+
+
+def _refute_package_script_claim(
+    clause: str,
+    package_entries: List[Dict[str, Any]],
+    known_paths: set[str],
+) -> Optional[str]:
+    if not package_entries or not re.search(r"package\.json", clause, re.I):
+        return None
+    if not _has_positive_script_assertion(clause):
+        return None
+    claimed_names = _extract_claimed_script_names(clause)
+    claimed_targets = _extract_claimed_script_targets(clause)
+    reasons: List[str] = []
+    for pkg in package_entries:
+        scripts = pkg.get("scripts")
+        if isinstance(scripts, dict):
+            fabricated_names = [name for name in claimed_names if name not in scripts]
+            fabricated_targets = [
+                target
+                for target in claimed_targets
+                if not _script_references_target(scripts, pkg["path"], target)
+            ]
+            if fabricated_names:
+                reasons.append(
+                    f"声称 package.json 声明脚本 {fabricated_names}，但实际摘录 scripts 仅为 {sorted(scripts)}"
+                )
+            if fabricated_targets:
+                reasons.append(
+                    f"声称 scripts 指向 {fabricated_targets}，但实际摘录 scripts 未引用这些目标"
+                )
+        else:
+            content = str(pkg.get("content") or "")
+            fabricated_names = [
+                name
+                for name in claimed_names
+                if not re.search(
+                    r"(?<![A-Za-z0-9_-])" + re.escape(name) + r"(?![A-Za-z0-9_-])", content
+                )
+            ]
+            fabricated_targets = [
+                target
+                for target in claimed_targets
+                if target not in content and target.rsplit("/", 1)[-1] not in content
+            ]
+            if fabricated_names:
+                reasons.append(
+                    f"声称 package.json 声明脚本 {fabricated_names}，但摘录内容中未出现这些脚本名"
+                )
+            if fabricated_targets:
+                reasons.append(
+                    f"声称 scripts 指向 {fabricated_targets}，但摘录内容中未出现这些目标路径"
+                )
+        if reasons:
+            break
+    return "；".join(reasons) if reasons else None
+
+
+def _refute_missing_file_claim(
+    clause: str,
+    package_entries: List[Dict[str, Any]],
+    known_paths: set[str],
+) -> Optional[str]:
+    if not _MISSING_KEYWORD_RE.search(clause):
+        return None
+    accused: List[str] = []
+
+    def _add_accused(path: str) -> None:
+        path = _norm_rel_path(path)
+        if path and path not in accused:
+            accused.append(path)
+
+    for match in _PATH_TOKEN_RE.finditer(clause):
+        path = _norm_rel_path(match.group(1))
+        before = clause[max(0, match.start() - 60) : match.start()]
+        after = clause[match.end() : min(len(clause), match.end() + 60)]
+        if _MISSING_KEYWORD_RE.search(before) or _MISSING_KEYWORD_RE.search(after):
+            # 只把紧邻缺失断言的路径视为“被指控缺失”；列表型指控取缺失关键词后的路径。
+            if re.search(
+                r"(?:不存在|缺失|缺少|未提供|未包含|未在|不在|没有|无此|悬空|"
+                r"missing|not\s+found|not\s+present|does\s+not\s+exist|no\s+such|absent|dangling)"
+                r"[^。；;\n]{0,60}$",
+                before,
+                re.I,
+            ) or re.search(
+                r"^(?:[^。；;\n]{0,45}?)(?:不存在|缺失|缺少|未提供|未包含|未在|不在|没有|无此|悬空|"
+                r"missing|not\s+found|not\s+present|does\s+not\s+exist|no\s+such|absent|dangling)",
+                after,
+                re.I,
+            ):
+                _add_accused(path)
+    # “既不在 changed_files 也不在 artifact_excerpts 中”常回指 package.json scripts 目标。
+    if package_entries and re.search(r"package\.json|scripts?|脚本", clause, re.I):
+        for target in _extract_claimed_script_targets(clause):
+            _add_accused(target)
+
+    if not accused:
+        return None
+    present: List[str] = []
+    absent: List[str] = []
+    for path in accused:
+        candidates = [path]
+        for pkg in package_entries:
+            candidates.extend(_package_relative_candidates(pkg["path"], path))
+        if any(_path_in_known_files(cand, known_paths) for cand in candidates):
+            present.append(path)
+        else:
+            absent.append(path)
+    if present and not absent:
+        return f"指控文件缺失 {present}，但该路径实际存在于 changed_files/artifact_excerpts 文件清单中"
+    return None
+
+
+def _refute_content_mismatch_claim(
+    clause: str,
+    text_excerpts: Dict[str, Dict[str, Any]],
+) -> Optional[str]:
+    if not _MISMATCH_KEYWORD_RE.search(clause):
+        return None
+    matched_excerpts: List[Tuple[str, Dict[str, Any]]] = []
+    for path in _extract_paths(clause):
+        for excerpt_path, excerpt in text_excerpts.items():
+            if (
+                excerpt_path == path
+                or excerpt_path.endswith("/" + path)
+                or path.endswith("/" + excerpt_path)
+            ) and (excerpt_path, excerpt) not in matched_excerpts:
+                matched_excerpts.append((excerpt_path, excerpt))
+    if not matched_excerpts:
+        return None
+    literals: List[str] = []
+    for match in re.finditer(
+        r"(?:(?<!未)(?<!不)(?<!没)(?:包含|含有|声明了|写死|硬编码|定义了|配置了)|"
+        r"字段[^，。；\n]{0,12}为|内容为|值为|contains?|declares?|hardcodes?|defines?)"
+        r"[^，。；\n]{0,30}?[`'\"“「]([^`'\"”」\n]{2,80})[`'\"”」]",
+        clause,
+        re.I,
+    ):
+        literal = match.group(1).strip()
+        if literal and literal not in literals:
+            literals.append(literal)
+    if not literals:
+        return None
+    untruncated = [(path, excerpt) for path, excerpt in matched_excerpts if not excerpt.get("truncated")]
+    if not untruncated:
+        return None
+    for literal in literals:
+        if not re.fullmatch(r"[A-Za-z0-9_./:=\-\[\]{}()'\" ,]+", literal):
+            continue
+        if not any(literal in str(excerpt.get("content") or "") for _, excerpt in untruncated):
+            return f"声称文件内容包含 {literal!r}，但提供的摘录中未出现该片段"
+    return None
+
+
+def _split_claim_clauses(evidence: str) -> List[str]:
+    text = str(evidence or "").strip()
+    if not text:
+        return []
+    markers = list(re.finditer(r"(?:^|(?<=[\s。；;]))(\d+[).、]\s*)", text, re.M))
+    if len(markers) >= 2:
+        clauses: List[str] = []
+        for idx, marker in enumerate(markers):
+            start = marker.start()
+            end = markers[idx + 1].start() if idx + 1 < len(markers) else len(text)
+            segment = text[start:end].strip()
+            if segment:
+                clauses.append(segment)
+        return clauses
+    parts = [part.strip() for part in re.split(r"(?<=[。；;!?！？])\s*|\n+", text) if part.strip()]
+    return parts or [text]
+
+
+def _apply_grounding_review(
+    findings: List[VerifyFinding],
+    *,
+    excerpts: List[Dict[str, Any]],
+    changed_files: List[str],
+) -> Tuple[List[VerifyFinding], List[Dict[str, Any]], List[str]]:
+    """程序化复核 L2 QA 确定性指控，剔除无根据的 FAIL 依据，保留有根据的 FAIL。"""
+    known_paths = {_norm_rel_path(p) for p in changed_files if _norm_rel_path(p)}
+    text_excerpts: Dict[str, Dict[str, Any]] = {}
+    for item in excerpts or []:
+        if not isinstance(item, dict):
+            continue
+        path = _norm_rel_path(item.get("path"))
+        if path:
+            known_paths.add(path)
+        if path and item.get("kind") == "text":
+            text_excerpts[path] = {
+                "content": str(item.get("content") or ""),
+                "truncated": bool(item.get("truncated")),
+            }
+    package_entries = _package_json_entries(excerpts)
+    reviewed: List[VerifyFinding] = []
+    discarded: List[Dict[str, Any]] = []
+    notes: List[str] = []
+
+    for finding in findings:
+        if finding.result != "FAIL":
+            reviewed.append(finding)
+            continue
+        clauses = _split_claim_clauses(finding.evidence)
+        if not clauses:
+            reviewed.append(finding)
+            continue
+        evaluated: List[List[Any]] = []
+        refuted_package_any = False
+        package_tokens: List[str] = []
+        for clause in clauses:
+            pkg_reason = _refute_package_script_claim(clause, package_entries, known_paths)
+            reason = (
+                pkg_reason
+                or _refute_missing_file_claim(clause, package_entries, known_paths)
+                or _refute_content_mismatch_claim(clause, text_excerpts)
+            )
+            if pkg_reason:
+                refuted_package_any = True
+                for token in _extract_claimed_script_names(clause) + _extract_claimed_script_targets(clause):
+                    if token not in package_tokens:
+                        package_tokens.append(token)
+            evaluated.append([clause, reason])
+        if refuted_package_any:
+            for item in evaluated:
+                if item[1]:
+                    continue
+                clause = item[0]
+                if re.search(r"package\.json|\bscripts?\b|脚本|悬空|dangling", clause, re.I) or any(
+                    token and token in clause for token in package_tokens
+                ):
+                    item[1] = "与已被证伪的 package.json scripts 指控存在依赖关系"
+        kept: List[str] = []
+        dropped: List[Tuple[str, str]] = []
+        for clause, reason in evaluated:
+            if reason:
+                dropped.append((clause, str(reason)))
+            else:
+                kept.append(clause)
+        if not dropped:
+            reviewed.append(finding)
+            continue
+        reason_summary = "；".join(reason for _, reason in dropped)
+        record = {
+            "ac_id": finding.ac_id,
+            "reason": reason_summary[:400],
+            "clauses": [clause[:200] for clause, _ in dropped][:4],
+        }
+        discarded.append(record)
+        if not kept:
+            reviewed.append(
+                VerifyFinding(
+                    ac_id=finding.ac_id,
+                    result="PASS",
+                    defect_type=None,
+                    evidence=(
+                        "原 FAIL finding 经程序化复核判定为 ungrounded，已从 FAIL 依据中剔除："
+                        + reason_summary[:600]
+                    ),
+                    requirement_quote=None,
+                    fix_hint="",
+                    suspect_upstream_task_id=None,
+                )
+            )
+            notes.append(
+                f"[grounding] 剔除整条 ungrounded finding（ac_id={finding.ac_id}）：{reason_summary[:300]}"
+            )
+        else:
+            reviewed.append(finding.model_copy(update={"evidence": " ".join(kept).strip()}))
+            notes.append(
+                f"[grounding] 从 finding（ac_id={finding.ac_id}）中剔除 ungrounded 子句：{reason_summary[:300]}"
+            )
+    if discarded:
+        notes.append("[grounding] discarded_findings=" + json.dumps(discarded, ensure_ascii=False))
+    return reviewed, discarded, notes
+
+
 def build_l2_review_messages(
     task: TaskRecord,
     ctx: Dict[str, Any],
@@ -376,6 +889,7 @@ def build_l2_review_messages(
         "canon_entries": ctx.get("canon_entries", []),
         "adr_entries": ctx.get("adr_entries", []),
         "artifact_excerpts": excerpts,
+        "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
     }
     art_aud_guidance = ""
     if task.kind in (TaskKind.ART, TaskKind.AUD):
@@ -391,6 +905,11 @@ def build_l2_review_messages(
         + art_aud_guidance
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
+        "强制证据接地规则：任何关于文件缺失、脚本悬空、字段内容不符的 FAIL 指控，"
+        "必须逐字引用 artifact_excerpts 或文件清单中的对应片段作为证据；"
+        "无法在提供的摘录中直接看到的，只能写入 notes，不得作为 FAIL 依据。"
+        "只依据提供的摘录与确定性检查结果审阅，不得臆测未提供的文件内容；"
+        "deterministic_checks 给出 package.json scripts 目标文件存在性的确定性核验结果，可直接采信。"
         "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id: str, result: 'PASS'|'FAIL', "
         "defect_type: 'IMPLEMENTATION'|'REQUIREMENT_DEFECT'|null, evidence: str, "
         "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null}], notes: '...'}。"
@@ -724,6 +1243,13 @@ def run_level2_qa(
         raw_items = []
     raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]
     norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
+    # 以 QA 实际收到的摘录/文件清单（workdir 快照）程序化复核确定性指控，
+    # 仅剔除与摘录事实相矛盾的 ungrounded FAIL 依据，真实缺陷继续 FAIL。
+    norm_findings, grounding_discarded, grounding_notes = _apply_grounding_review(
+        norm_findings,
+        excerpts=api_excerpts,
+        changed_files=effective_files,
+    )
     expected_ac_ids = {str(ac.get("ac_id")) for ac in acs if isinstance(ac, dict) and ac.get("ac_id")}
     covered_ac_ids = {f.ac_id for f in norm_findings}
     missing_acs = sorted(expected_ac_ids - covered_ac_ids)
@@ -748,8 +1274,17 @@ def run_level2_qa(
                 fix_hint="请按 JSON 契约返回显式 decision 与覆盖所有 AC 的非空 findings。",
             )
         )
-    decision = "FAIL" if (schema_problems or any(f.result == "FAIL" for f in norm_findings)) else decision_values
+    remaining_fail = any(f.result == "FAIL" for f in norm_findings)
+    decision = "FAIL" if (schema_problems or remaining_fail) else decision_values
+    grounding_override = False
+    if decision_values == "FAIL" and grounding_discarded and not schema_problems and not remaining_fail:
+        decision = "PASS"
+        grounding_override = True
     notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
+    if grounding_notes:
+        notes = (notes + " " + " ".join(grounding_notes)).strip()
+    if grounding_override:
+        notes = (notes + " [grounding] 原 decision=FAIL 仅基于 ungrounded findings，程序化复核后改判 PASS。").strip()
     if schema_problems:
         notes = (notes + " [结构校验失败] " + "；".join(schema_problems)).strip()
     if used_fallback:
