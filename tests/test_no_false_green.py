@@ -99,26 +99,23 @@ def _make_mock_qa_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:
             encoding="utf-8",
         )
     (game / "index.html").write_text(
-        "<!doctype html><html><body><script type='module' src='./src/main.js'></script></body></html>\n",
+        _html5_index_html(),
         encoding="utf-8",
     )
     (game / "src" / "main.js").write_text(
-        "// real entry for meta test\n" + ("export const tick = () => 1;\n" * 40),
+        _html5_main_js(),
         encoding="utf-8",
     )
+    (game / "styles.css").write_text(_html5_styles_css(), encoding="utf-8")
     (game / "package.json").write_text(
-        json.dumps(
-            {
-                "name": pid,
-                "type": "module",
-                "scripts": {
-                    "build": "node -e \"console.log('ok')\"",
-                    "test": "node -e \"console.log('ok')\"",
-                },
-            }
-        ),
+        json.dumps(_html5_package_json(pid), ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+    tools = game / "tools"
+    tools.mkdir(parents=True, exist_ok=True)
+    (tools / "build_check.mjs").write_text(_html5_build_check_mjs(), encoding="utf-8")
+    (tools / "run_smoke_tests.mjs").write_text(_html5_smoke_tests_mjs(), encoding="utf-8")
+    (tools / "scenario_replay.mjs").write_text(_html5_scenario_replay_mjs(), encoding="utf-8")
     git = engine.workspace_mgr.git_for(pid)
     ok_add, err_add = git._run_git(["add", "-A"])
     assert ok_add, err_add
@@ -130,6 +127,195 @@ def _make_mock_qa_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:
     sess.project_state = ProjectState.RUNNING
     engine.store.save_session(sess)
     return engine, pid
+
+
+# ---------------------------------------------------------------------------
+# html5-web 交付契约最小产物（默认引擎插件为 html5-web，QA-FINAL 交付物审计
+# 要求 index.html ≥200 字节且引用入口脚本、styles.css、实质 main.js 与 tools/）。
+# ---------------------------------------------------------------------------
+
+
+def _html5_index_html() -> str:
+    return (
+        "<!doctype html>\n"
+        '<html lang="zh-CN">\n'
+        "  <head>\n"
+        '    <meta charset="utf-8" />\n'
+        '    <meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+        "    <title>西游·女儿国 — 零构建原生 HTML5 原型</title>\n"
+        '    <link rel="stylesheet" href="./styles.css" />\n'
+        "  </head>\n"
+        "  <body>\n"
+        '    <main id="app">\n'
+        '      <h1 class="title">西游·女儿国</h1>\n'
+        '      <canvas id="game-canvas" width="640" height="360"></canvas>\n'
+        '      <p class="hint">方向键移动，空格交互。</p>\n'
+        "    </main>\n"
+        '    <script type="module" src="./src/main.js"></script>\n'
+        "  </body>\n"
+        "</html>\n"
+    )
+
+
+def _html5_styles_css() -> str:
+    return (
+        ":root { color-scheme: dark; }\n"
+        "body { margin: 0; background: #1f2428; color: #f3ede0; font-family: sans-serif; }\n"
+        "#app { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 24px; }\n"
+        "#game-canvas { border: 1px solid #b83227; image-rendering: pixelated; }\n"
+        ".hint { font-size: 13px; opacity: 0.75; }\n"
+    )
+
+
+def _html5_main_js() -> str:
+    """实质入口逻辑（≥800 字节，无引擎空壳模板标记），供 mock QA-FINAL 通过交付物审计。"""
+    return (
+        "// no-false-green meta fixture: substantive html5-web entry\n"
+        "const WORLD = { width: 640, height: 360 };\n"
+        "const player = { x: WORLD.width / 2, y: WORLD.height / 2, vx: 0, vy: 0 };\n"
+        "const gameState = { frame: 0, running: true, interactions: 0 };\n"
+        "\n"
+        "export function step(dt, input = {}) {\n"
+        "  const speed = 160;\n"
+        "  player.vx = (input.right ? 1 : 0) - (input.left ? 1 : 0);\n"
+        "  player.vy = (input.down ? 1 : 0) - (input.up ? 1 : 0);\n"
+        "  player.x = Math.max(0, Math.min(WORLD.width, player.x + player.vx * speed * dt));\n"
+        "  player.y = Math.max(0, Math.min(WORLD.height, player.y + player.vy * speed * dt));\n"
+        "  if (input.interact) gameState.interactions += 1;\n"
+        "  gameState.frame += 1;\n"
+        "  return gameState;\n"
+        "}\n"
+        "\n"
+        "export function draw(ctx, canvas) {\n"
+        "  ctx.clearRect(0, 0, canvas.width, canvas.height);\n"
+        "  ctx.fillStyle = '#1f2428';\n"
+        "  ctx.fillRect(0, 0, canvas.width, canvas.height);\n"
+        "  ctx.fillStyle = '#f3ede0';\n"
+        "  ctx.fillRect(player.x - 10, player.y - 10, 20, 20);\n"
+        "  ctx.fillStyle = '#b83227';\n"
+        "  ctx.font = '14px sans-serif';\n"
+        "  ctx.fillText(`frame ${gameState.frame}`, 16, 24);\n"
+        "}\n"
+        "\n"
+        "export function startGame(canvas) {\n"
+        "  const ctx = canvas.getContext('2d');\n"
+        "  let last = 0;\n"
+        "  const loop = (now) => {\n"
+        "    const dt = Math.min(0.05, (now - last) / 1000 || 0);\n"
+        "    last = now;\n"
+        "    step(dt);\n"
+        "    draw(ctx, canvas);\n"
+        "    requestAnimationFrame(loop);\n"
+        "  };\n"
+        "  requestAnimationFrame(loop);\n"
+        "  return gameState;\n"
+        "}\n"
+        "\n"
+        "if (typeof window !== 'undefined') {\n"
+        "  window.__GAME__ = { getState: () => gameState, startGame };\n"
+        "  window.addEventListener('DOMContentLoaded', () => {\n"
+        "    const canvas = document.getElementById('game-canvas');\n"
+        "    if (canvas) startGame(canvas);\n"
+        "  });\n"
+        "}\n"
+        "\n"
+        "export { gameState, player, WORLD };\n"
+    )
+
+
+def _html5_package_json(pid: str) -> dict:
+    return {
+        "name": pid,
+        "version": "0.1.0",
+        "private": True,
+        "type": "module",
+        "scripts": {
+            "build": "node tools/build_check.mjs",
+            "test": "node tools/run_smoke_tests.mjs",
+            "replay": "node tools/scenario_replay.mjs",
+        },
+    }
+
+
+def _html5_build_check_mjs() -> str:
+    return (
+        "// no-false-green meta fixture: minimal html5-web build check\n"
+        'import fs from "node:fs";\n'
+        'import path from "node:path";\n'
+        'import { spawnSync } from "node:child_process";\n'
+        'import { fileURLToPath } from "node:url";\n'
+        "\n"
+        'const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");\n'
+        "const errors = [];\n"
+        'for (const rel of ["index.html", "src/main.js", "styles.css", "package.json"]) {\n'
+        "  if (!fs.existsSync(path.join(root, rel))) errors.push(`missing ${rel}`);\n"
+        "}\n"
+        'const mainJs = path.join(root, "src", "main.js");\n'
+        "if (fs.existsSync(mainJs)) {\n"
+        '  const res = spawnSync(process.execPath, ["--check", mainJs], { encoding: "utf8" });\n'
+        '  if (res.status !== 0) errors.push(`src/main.js syntax error: ${(res.stderr || "").trim()}`);\n'
+        "}\n"
+        'console.log(JSON.stringify({ passed: errors.length === 0, engine: "html5-web", errors }));\n'
+        "process.exit(errors.length ? 1 : 0);\n"
+    )
+
+
+def _html5_smoke_tests_mjs() -> str:
+    return (
+        "// no-false-green meta fixture: minimal html5-web smoke tests\n"
+        'import fs from "node:fs";\n'
+        'import path from "node:path";\n'
+        'import { fileURLToPath } from "node:url";\n'
+        "\n"
+        'const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");\n'
+        "const errors = [];\n"
+        'for (const rel of ["index.html", "src/main.js", "styles.css"]) {\n'
+        "  if (!fs.existsSync(path.join(root, rel))) errors.push(`missing ${rel}`);\n"
+        "}\n"
+        'if (fs.existsSync(path.join(root, "index.html"))) {\n'
+        '  const html = fs.readFileSync(path.join(root, "index.html"), "utf-8");\n'
+        "  if (!/src=[\"']\\.\\/src\\/main\\.js[\"']/i.test(html)) errors.push(\"index.html missing ./src/main.js\");\n"
+        "}\n"
+        'console.log(JSON.stringify({ passed: errors.length === 0, engine: "html5-web", errors }));\n'
+        "process.exit(errors.length ? 1 : 0);\n"
+    )
+
+
+def _html5_scenario_replay_mjs() -> str:
+    return (
+        "// no-false-green meta fixture: minimal replay entry (authoritative harness is injected by E8)\n"
+        'import fs from "node:fs";\n'
+        'import path from "node:path";\n'
+        'import { fileURLToPath } from "node:url";\n'
+        "\n"
+        'const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");\n'
+        "\n"
+        "export function loadSystem(reqId) {\n"
+        '  const slug = String(reqId || "").toLowerCase();\n'
+        '  const file = path.join(root, "src", "systems", slug, `${slug}_system.json`);\n'
+        '  if (!fs.existsSync(file)) return null;\n'
+        '  return JSON.parse(fs.readFileSync(file, "utf-8"));\n'
+        "}\n"
+        "\n"
+        "export function evaluateScenario(scenario) {\n"
+        "  const impl = loadSystem(scenario && scenario.req_id);\n"
+        "  const errors = [];\n"
+        "  if (!impl) errors.push(`missing system implementation: ${scenario && scenario.req_id}`);\n"
+        "  else if (!Array.isArray(impl.transitions) || impl.transitions.length === 0) {\n"
+        '    errors.push("system implementation has no executable transitions");\n'
+        "  }\n"
+        "  return { passed: errors.length === 0, errors };\n"
+        "}\n"
+        "\n"
+        "export const runScenario = evaluateScenario;\n"
+        "export const replayScenario = evaluateScenario;\n"
+        "\n"
+        'if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {\n'
+        "  const scenarioFile = process.argv[2];\n"
+        '  const scenario = scenarioFile ? JSON.parse(fs.readFileSync(scenarioFile, "utf-8")) : {};\n'
+        "  process.stdout.write(JSON.stringify(evaluateScenario(scenario)) + \"\\n\");\n"
+        "}\n"
+    )
 
 
 def _make_live_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:

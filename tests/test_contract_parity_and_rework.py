@@ -13,6 +13,7 @@ import time
 import unittest
 
 from deliberation.engine import DeliberationEngine
+from engine_plugins.registry import get_engine_plugin_registry
 from execution_plane.service import (
     ExecutionService,
     _inject_e8_failure_feedback,
@@ -243,7 +244,7 @@ class ContractParityAndReworkTests(unittest.TestCase):
         self.assertEqual(len(new_group["items"]["TECH-001"]["versions"]), 1)
 
     # ------------------------------------------------------------------
-    # 4. G1 default confirmation upgrades auto_builtin_fallback -> E8 audit passes
+    # 4. G1 explicit confirmation upgrades auto_builtin_fallback -> E8 audit passes
     # ------------------------------------------------------------------
     def test_05_g1_default_confirm_passes_deliverable_audit(self) -> None:
         eng = self._new_orchestrator(force_mock=True)
@@ -252,7 +253,13 @@ class ContractParityAndReworkTests(unittest.TestCase):
         sess_before.tech_profile.engine_selection_source = "auto_builtin_fallback"
         eng.store.save_session(sess_before)
 
-        confirmed = eng.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
+        # 本用例的原始意图是「web-canvas-ts 交付物可通过审计」，与当前默认插件无关：
+        # 默认插件已是 html5-web，故这里显式请求 web-canvas-ts，避免默认值漂移把断言带偏。
+        confirmed = eng.apply_gate_decision(
+            PROJECT,
+            "G1",
+            {"option": "confirm", "engine_plugin_id": "web-canvas-ts"},
+        )
         self.assertEqual(confirmed.tech_profile.engine_plugin_id, "web-canvas-ts")
         self.assertIn(confirmed.tech_profile.engine_selection_source, ENGINE_SELECTION_ALLOWED)
         self.assertEqual(confirmed.tech_profile.engine_selection_source, "g1_explicit_request")
@@ -274,6 +281,24 @@ class ContractParityAndReworkTests(unittest.TestCase):
         )
         audit = audit_deliverable(confirmed, work)
         self.assertTrue(audit["passed"], audit["errors"])
+
+        # 默认插件配置本身不得被本用例改动：不带 engine_plugin_id 的 G1 仍落到注册中心默认插件。
+        default_eng = OrchestratorEngine(
+            {
+                "state_root": str(self.root / "st_default"),
+                "workspace_root": str(self.root / "ws_default"),
+            },
+            base_dir=ROOT,
+            force_mock=True,
+        )
+        default_eng.load_project(FIXTURE)
+        default_sess = default_eng.get_session(PROJECT)
+        default_sess.tech_profile.engine_selection_source = "auto_builtin_fallback"
+        default_eng.store.save_session(default_sess)
+        default_confirmed = default_eng.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
+        registry_default = get_engine_plugin_registry().get_snapshot(probe_env=False).get("default_plugin_id")
+        self.assertEqual(default_confirmed.tech_profile.engine_plugin_id, registry_default)
+        self.assertEqual(default_confirmed.tech_profile.engine_selection_source, "g1_explicit_request")
 
     # ------------------------------------------------------------------
     # 5. Studio proxy timeout (240s default for autorun; 504 vs 502)
