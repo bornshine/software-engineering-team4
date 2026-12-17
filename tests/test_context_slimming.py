@@ -553,6 +553,21 @@ class ContextSlimmingTest(unittest.TestCase):
         self.assertTrue(requirement["trigger_event_ids"])
         self.assertTrue(requirement["linked_state_ids"])
 
+    def test_13_sys_output_contract_documents_mode_and_unbind(self) -> None:
+        """SYS 契约必须说明 mode/unbind 表达方式，并提示禁止契约外 ID。"""
+        contract = build_output_contract(self.sys, "html5-web")
+        transitions = contract["transitions_rule"]
+        self.assertIn("mode", transitions)
+        self.assertIn("unbind", transitions)
+        self.assertIn('set_state: {"<state>": "-1"}', transitions)
+        self.assertIn("action 不带 mode 时规则照常适用", transitions)
+        self.assertIn("unbind", contract["scenario_vocabulary"])
+        self.assertIn("mode", contract["scenario_vocabulary"])
+        self.assertIn("禁止引用契约外 IN_/ST_/EVT_", contract["symbol_rule"])
+        self.assertIn("CONTRACT.ID.CLOSED", contract["symbol_rule"])
+        packed = pack_task_context(self.session, self.bundle, self.sys)
+        self.assertIn("unbind", packed["output_contract"]["transitions_rule"])
+
 
 @unittest.skipUnless(PROJ_HANDOFF.is_dir(), "proj-cc59fe handoff not present")
 class RealHandoffContextRulesTest(unittest.TestCase):

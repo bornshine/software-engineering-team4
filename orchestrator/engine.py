@@ -809,6 +809,17 @@ class OrchestratorEngine:
             actor="orchestrator",
         )
 
+    @staticmethod
+    def _consume_group_guidance(session: SessionState, task_ids: Iterable[str]) -> Dict[str, List[str]]:
+        """Clear consumed guidance_notes for completed tasks and return an audit snapshot."""
+        cleared: Dict[str, List[str]] = {}
+        for tid in task_ids:
+            task = session.tasks.get(tid)
+            if task is not None and task.guidance_notes:
+                cleared[tid] = list(task.guidance_notes)
+                task.guidance_notes = []
+        return cleared
+
     def apply_gate_decision(self, project_id: str, gate: str, body: Dict[str, Any]) -> SessionState:
         gate = gate.upper()
         with self._lock:
@@ -902,6 +913,16 @@ class OrchestratorEngine:
 
             if gate == "G2":
                 task_id = str(body.get("task_id") or body.get("target") or "")
+                raw_task_ids = body.get("task_ids") if isinstance(body.get("task_ids"), list) else []
+                task_ids: List[str] = []
+                for raw_tid in raw_task_ids:
+                    tid_s = str(raw_tid or "").strip()
+                    if tid_s and tid_s not in task_ids:
+                        task_ids.append(tid_s)
+                if task_id and task_id not in task_ids:
+                    task_ids.insert(0, task_id)
+                if not task_id and task_ids:
+                    task_id = task_ids[0]
                 raw_action = str(body.get("action") or body.get("option") or "rework")
                 action_alias = {
                     "retry_with_guidance": "rework",
@@ -917,26 +938,54 @@ class OrchestratorEngine:
                 task = session.tasks.get(task_id)
                 if task is None:
                     raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
+                gate_payload: Dict[str, Any] = {}
                 if action in ("rework", "retry"):
-                    if task.state not in (TaskStatus.FAILED, TaskStatus.WAITING_DECISION, TaskStatus.BLOCKED, TaskStatus.SKIPPED):
-                        raise OrchestratorError(
-                            "ERR_GATE_INVALID_STATE",
-                            f"任务 {task_id} 当前状态 {task.state.value} 不能发起返工/重试。",
-                        )
+                    target_tasks = [task]
+                    for extra_tid in task_ids:
+                        if extra_tid == task_id:
+                            continue
+                        extra_task = session.tasks.get(extra_tid)
+                        if extra_task is None:
+                            raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {extra_tid}")
+                        target_tasks.append(extra_task)
+                    for target in target_tasks:
+                        if target.state not in (
+                            TaskStatus.FAILED,
+                            TaskStatus.WAITING_DECISION,
+                            TaskStatus.BLOCKED,
+                            TaskStatus.SKIPPED,
+                        ):
+                            raise OrchestratorError(
+                                "ERR_GATE_INVALID_STATE",
+                                f"任务 {target.task_id} 当前状态 {target.state.value} 不能发起返工/重试。",
+                            )
                     guidance = str(body.get("guidance") or note or "G2 人工裁定返工")
-                    task.guidance_notes.append(guidance)
-                    task.state = TaskStatus.READY
-                    task.decision_kind = None
-                    task.attempts_failed = 0
-                    task.attempt_epoch += 1
-                    add_rework_delay(task, self.config)
+                    replaced_guidance: Dict[str, List[str]] = {}
+                    for target in target_tasks:
+                        # guidance_notes is round-scoped: each G2 rework replaces the
+                        # previous round's guidance instead of accumulating stale notes.
+                        if target.guidance_notes:
+                            replaced_guidance[target.task_id] = list(target.guidance_notes)
+                        target.guidance_notes = [guidance]
+                        target.state = TaskStatus.READY
+                        target.decision_kind = None
+                        target.attempts_failed = 0
+                        target.attempt_epoch += 1
+                        add_rework_delay(target, self.config)
+                    gate_payload.update(
+                        {
+                            "guidance_notes": [guidance],
+                            "replaced_guidance_notes": replaced_guidance,
+                            "decided_by": actor,
+                        }
+                    )
                     self._send_execution_control(
                         project_id,
                         session.spec_version,
                         action="REWORK_TASK",
                         reason=guidance,
                         decided_by=actor,
-                        target_task_ids=[task_id],
+                        target_task_ids=[target.task_id for target in target_tasks],
                     )
                 elif action == "approve_spot_check":
                     if task.decision_kind != DecisionKind.SPOT_CHECK:
@@ -984,7 +1033,7 @@ class OrchestratorEngine:
                     state = self._load_e1_e8_state(session, bundle)
                     changed_group = False
                     for gid, group_entry in state["plan"]["groups"].items():
-                        if task_id not in (group_entry.get("task_ids") or []):
+                        if not set(group_entry.get("task_ids") or []).intersection(task_ids):
                             continue
                         rec = state["dispatched"].get(gid)
                         if rec and rec.get("status") != "MILESTONE_ACTIVE":
@@ -1002,7 +1051,12 @@ class OrchestratorEngine:
                     GateDecision(gate_id="G2", target=task_id, option=action, note=note, decided_by=actor, decided_at=utc_now_iso())
                 )
                 self.store.save_session(session)
-                self._emit(session, "GATE_G2_DECIDED", task_id=task_id, payload={"action": action, "actor": actor})
+                self._emit(
+                    session,
+                    "GATE_G2_DECIDED",
+                    task_id=task_id,
+                    payload={"action": action, "actor": actor, **gate_payload},
+                )
                 return session
 
             if gate == "G3":
@@ -1789,8 +1843,12 @@ class OrchestratorEngine:
             if dmeta.get("baseline") is not None:
                 receipt.setdefault("baseline", dmeta["baseline"])
             receipt.setdefault("managed_outputs", {})
+            consumed_guidance: Dict[str, List[str]] = {}
             if verdict == "TECH_ACCEPTED":
                 receipt.setdefault("accepted_at", now_iso)
+                consumed_guidance = self._consume_group_guidance(session, group_entry["task_ids"])
+                if consumed_guidance:
+                    receipt["consumed_guidance_notes"] = consumed_guidance
             else:
                 receipt.setdefault("rejected_at", now_iso)
             evidence_rel = self.store.write_evidence_json(
@@ -1860,7 +1918,10 @@ class OrchestratorEngine:
             self._save_e1_e8_state(project_id, state)
             session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
             self.store.save_session(session)
-            self._emit(session, f"E8_{verdict}", payload={"group_id": group_id, "evidence_path": evidence_rel})
+            verdict_payload: Dict[str, Any] = {"group_id": group_id, "evidence_path": evidence_rel}
+            if consumed_guidance:
+                verdict_payload["consumed_guidance_notes"] = consumed_guidance
+            self._emit(session, f"E8_{verdict}", payload=verdict_payload)
             return receipt
 
     def activate_milestone(
@@ -1921,6 +1982,7 @@ class OrchestratorEngine:
 
             group_entry = state["plan"]["groups"][group_id]
             tree_files = receipt.get("tree_files") or {}
+            consumed_guidance = self._consume_group_guidance(session, group_entry["task_ids"])
             for tid in group_entry["task_ids"]:
                 t = session.tasks.get(tid)
                 if t is not None:
@@ -1974,6 +2036,8 @@ class OrchestratorEngine:
                 "approved_by": actor,
                 "audit_id": f"milestone-{group_id}-{rec_entry['activated_at']}",
             }
+            if consumed_guidance:
+                milestone_payload["consumed_guidance_notes"] = consumed_guidance
             self.channel.send_event(project_id, session.spec_version, "project_review_result", milestone_payload, actor=actor)
             self._save_e1_e8_state(project_id, state)
             self.store.save_session(session)
@@ -2388,4 +2452,41 @@ class OrchestratorEngine:
             return {
                 "task": task.model_dump(mode="json"),
                 "trace": self.build_task_trace(project_id, task_id),
+            }
+
+    def update_task_guidance_notes(
+        self, project_id: str, task_id: str, guidance_notes: Any, *, actor: str = "human_director"
+    ) -> Dict[str, Any]:
+        """Replace (or clear) a task's guidance_notes; previous notes are kept in the event payload."""
+        with self._lock:
+            session = self._load_session(project_id)
+            task = session.tasks.get(task_id)
+            if task is None:
+                raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
+            if not isinstance(guidance_notes, list):
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "guidance_notes 必须是字符串数组。")
+            notes: List[str] = []
+            for raw in guidance_notes:
+                if not isinstance(raw, str):
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "guidance_notes 必须是字符串数组。")
+                text = raw.strip()
+                if text and text not in notes:
+                    notes.append(text)
+            previous = list(task.guidance_notes)
+            task.guidance_notes = notes
+            self.store.save_session(session)
+            self._emit(
+                session,
+                "TASK_GUIDANCE_UPDATED",
+                task_id=task_id,
+                payload={
+                    "actor": actor,
+                    "guidance_notes": list(notes),
+                    "replaced_guidance_notes": previous,
+                },
+            )
+            return {
+                "task_id": task_id,
+                "guidance_notes": list(task.guidance_notes),
+                "replaced_guidance_notes": previous,
             }

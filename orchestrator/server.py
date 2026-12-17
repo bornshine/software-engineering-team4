@@ -484,6 +484,20 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"change_request": cr.model_dump(mode="json")})
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/tasks/([^/]+)/guidance", path)
+            if m:
+                if "guidance_notes" not in body:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 guidance_notes 字段。")
+                self._send_json(
+                    200,
+                    engine.update_task_guidance_notes(
+                        m.group(1),
+                        m.group(2),
+                        body.get("guidance_notes"),
+                    ),
+                )
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/control/([a-z_]+)", path)
             if m:
                 self._send_json(200, engine.control(m.group(1), m.group(2)))

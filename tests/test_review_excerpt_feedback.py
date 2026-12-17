@@ -269,6 +269,20 @@ class TestReviewerPromptAndFailureFeedback(unittest.TestCase):
         self.assertNotIn("必须运行", instructions)
         self.assertEqual(instructions, REVIEW_INSTRUCTIONS)
 
+    def test_reviewer_prompt_forbids_out_of_contract_ids_and_allows_mode(self) -> None:
+        instructions = REVIEW_INSTRUCTIONS
+        self.assertIn("不得要求契约外 ID", instructions)
+        self.assertIn("REQUIREMENT_DEFECT 仅用于契约不可表达", instructions)
+        self.assertIn("CONTRACT.ID.CLOSED", instructions)
+        self.assertIn("不得据此判 FAIL", instructions)
+        self.assertIn('mode: "unbind"', instructions)
+        self.assertIn("when_state", instructions)
+        self.assertIn("set_state", instructions)
+        self.assertIn('{"<state>": "-1"}', instructions)
+        # 真实实现缺陷仍必须能够判 FAIL
+        for keyword in ("逻辑错误", "前置校验缺失", "重复触发", "越界写域", "绕过校验"):
+            self.assertIn(keyword, instructions)
+
     def test_calls_note_limit_is_relaxed_above_2000(self) -> None:
         calls = Calls(BudgetGuard({}))
         note = calls.note("x" * 30000)

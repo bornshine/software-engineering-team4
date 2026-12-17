@@ -121,6 +121,19 @@ class TestL2QaAcCoverageContract(unittest.TestCase):
         )
         self.assertIn("findings 必须为 required_ac_ids 中每一个 ac_id 输出恰好一条 finding", payload.get("ac_coverage_requirement", ""))
 
+    def test_prompt_forbids_out_of_contract_ids_and_scopes_requirement_defect(self) -> None:
+        sys_prompt = self._messages()[0]["content"]
+        self.assertIn("不得要求契约外 ID", sys_prompt)
+        self.assertIn("REQUIREMENT_DEFECT 仅用于契约不可表达", sys_prompt)
+        self.assertIn("CONTRACT.ID.CLOSED", sys_prompt)
+        self.assertIn("mode", sys_prompt)
+        self.assertIn("when_state", sys_prompt)
+        self.assertIn("set_state", sys_prompt)
+        self.assertIn("不得据此判 IMPLEMENTATION FAIL", sys_prompt)
+        # 结构严格逻辑不得放宽
+        self.assertIn("缺任何 ac_id 视为审阅结构不完整", sys_prompt)
+        self.assertIn("notes 只放额外说明，不能替代 findings", sys_prompt)
+
     def test_missing_ac_still_fails_and_reports_missing_ids(self) -> None:
         content = {
             "decision": "PASS",

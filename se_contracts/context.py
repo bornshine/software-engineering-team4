@@ -139,9 +139,12 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
             "transitions_rule": (
                 "必须在 *_system.json 中声明 inputs 数组与 transitions 规则表，"
                 "每条规则支持 {on_input?, on_event?, mode?, when_state?, set_state?, clamp?, emit_events?}。"
-                "mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用（建议不写 mode）。"
+                "mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用；"
+                "场景 step 的 action 也可带可选 mode（如 {input: IN_*, mode: \"unbind\"}）。"
                 "when_state 值为字面量（严格相等）或操作符对象 {eq,ne,lt,lte,gt,gte,in}（多个操作符需全部满足，in 用数组）。"
                 "set_state 值为字面量或 '+N'/'-N' 增量字符串（可配 clamp）。"
+                "解绑等反向语义无需新增 ID：可用 mode: \"unbind\" + when_state + set_state: {\"<state>\": \"-1\"} 表达"
+                "（如 {on_input: <既有 IN_*>, mode: \"unbind\", when_state: {<state>: {gte: 1}}, set_state: {<state>: \"-1\"}}）。"
             ),
             "contract_id_array_rule": (
                 "*_system.json 的 inputs / states / events 必须是契约原始 ID 的字符串数组，"
@@ -150,10 +153,14 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
                 "或 {ID: 说明} 映射：真实回放器只认字符串元素，对象元素会被视为「未声明」"
                 "并让 SYS.SCENARIO.REPLAY 判失败。"
             ),
-            "scenario_vocabulary": "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'} 或 {inject_event: 'EVT_*'}。",
+            "scenario_vocabulary": (
+                "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'} 或 {inject_event: 'EVT_*'}，"
+                "可带可选字符串键 mode（如 mode: 'unbind'/'bind'）。"
+            ),
             "symbol_rule": (
                 "严禁在任何 .json/.ts/.js 文件（含注释与类型名）中自造契约外 ST_*/EVT_*/IN_* 标识符，"
                 "只能使用 output_contract.allowed_contract_ids 中已声明的精确 ID；"
+                "禁止引用契约外 IN_/ST_/EVT_，否则 L1 CONTRACT.ID.CLOSED 失败；"
                 "且 *_system.json 的 inputs 必须包含 required_scenario_inputs 中的全部输入 ID。"
             ),
         }

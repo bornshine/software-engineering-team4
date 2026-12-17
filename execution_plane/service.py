@@ -65,8 +65,18 @@ REVIEW_INSTRUCTIONS = (
     "...[truncated at N chars; total M chars] 标记）与 checks 中的 L1/FILE.MANIFEST 确定性检查结果为准。"
     "你不需要也无法执行 node/npm 构建、测试、回放或启动服务；这些实际运行验证由后续 L2 receive / QA-FINAL 阶段执行。"
     "不得仅因无法执行命令、无法实跑 build/test/replay、或摘录被截断而判 FAIL。"
+    "契约边界（硬约束）：不得要求契约外 ID，即不得要求 producer 新增 contracts/state_events.json、"
+    "contracts/asset_schemas.json 等冻结契约中不存在的 IN_*/ST_*/EVT_* 标识符（以 review_input 中 "
+    "task.output_contract.allowed_contract_ids 为准）；producer 新增契约外 ID 会触发 L1 CONTRACT.ID.CLOSED 失败，"
+    "在冻结契约下永远无法通过。此类诉求（如要求补解绑输入/事件、拆分五类锚点独立状态等）只能写入 reason/notes "
+    "并标注 REQUIREMENT_DEFECT，不得据此判 FAIL；REQUIREMENT_DEFECT 仅用于契约不可表达的情形。"
+    "契约内已有输入/事件可通过可选 mode（如 mode: \"unbind\"/\"bind\"）区分不同语义：场景 action 可写 "
+    "{input: IN_*, mode: \"unbind\"}，规则可写 {on_input: IN_*, mode: \"unbind\", when_state: {...}, set_state: {...}}；"
+    "规则支持 when_state 字面量或操作符对象 {eq,ne,lt,lte,gt,gte,in}，set_state 字面量或 \"+N\"/\"-N\"（可配 clamp），"
+    "解绑可用 mode: \"unbind\" + when_state + set_state: {\"<state>\": \"-1\"} 表达；不要因缺少新 ID 判 FAIL。"
     "只有发现具体的契约/实现缺陷（如缺少必备文件、路径越界、状态/事件契约未实现、前置校验缺失、"
-    "断言逻辑错误、违反禁用项）时才判 FAIL，并在 reason 中先给出失败原因与可执行的修改建议（指明文件与位置）。"
+    "逻辑错误、重复触发、越界写域、绕过校验、断言逻辑错误、违反禁用项）时才判 FAIL，"
+    "并在 reason 中先给出失败原因与可执行的修改建议（指明文件与位置）。"
     '返回 JSON：{"passed": true 或 false, "reason": "FAIL 时为失败原因/缺陷与修改建议；PASS 时为可核对依据"}。'
 )
 #: 领取租约必须覆盖「生产模型调用 + 验收模型调用」的最坏耗时，
@@ -716,6 +726,9 @@ class ExecutionService:
                         if item["task_id"] in target_tasks or item.get("source_task_id") in target_tasks:
                             item["state"] = "REJECTED_BY_GOD"
                             item["feedback"] = _feedback_list(reason)
+                            # Guidance is round-scoped: drop the previous round's notes so
+                            # they cannot leak into the producer of the replacement dispatch.
+                            item["guidance_notes"] = []
                             item["claim"] = None
                             item["autorun_retry_count"] = 0
                             item.pop("last_ai_error", None)
@@ -1916,12 +1929,14 @@ class ExecutionService:
 
     @staticmethod
     def _apply_rework_carryover(new_group, old_group):
-        """Preserve rework guidance/version history while reusing unaffected APPROVED work.
+        """Preserve feedback/version history while reusing unaffected APPROVED work.
 
         Items that are still APPROVED and were not invalidated by the current rework/E8
         rejection keep their approved state, artifact versions (including checks), feedback
         and retry counter. Rework targets, their downstream dependents, and all other
         non-APPROVED items enter the new authorization as QUEUED.
+        L2 ``guidance_notes`` are NOT carried over from the old grant: the current
+        round's guidance arrives via the new E1 attachment (``_merge_guidance_notes``).
         """
         old_manifest = old_group.get("manifest") or {}
         old_auth = old_manifest.get("authorization_id")
@@ -1965,13 +1980,6 @@ class ExecutionService:
             if not isinstance(old_item, dict):
                 continue
             versions = old_item.get("versions")
-            old_guidance = _feedback_list(old_item.get("guidance_notes"))
-            if old_guidance:
-                guidance = _feedback_list(item.get("guidance_notes"))
-                for entry in old_guidance:
-                    if entry not in guidance:
-                        guidance.append(entry)
-                item["guidance_notes"] = guidance
             preserve_approved = (
                 old_item.get("state") == "APPROVED"
                 and tid not in affected
@@ -2010,28 +2018,35 @@ class ExecutionService:
 
     @staticmethod
     def _merge_guidance_notes(group, attachment):
-        """Merge L2 guidance_notes delivered in an E1 grant into L3 item feedback/guidance."""
+        """Apply current-round L2 guidance_notes delivered in an E1 grant to L3 items.
+
+        Guidance is round-scoped: the attachment replaces an item's ``guidance_notes``
+        instead of appending to stale notes from earlier rounds. ``feedback`` remains
+        cumulative so failure context is never lost.
+        """
         if not isinstance(attachment, dict):
             return
         contexts = attachment.get("task_contexts")
         contexts = contexts if isinstance(contexts, dict) else {}
-        fallback_notes = attachment.get("guidance_notes")
         for tid, item in (group.get("items") or {}).items():
             ctx = contexts.get(tid)
-            notes = ctx.get("guidance_notes") if isinstance(ctx, dict) else None
-            if notes is None:
-                notes = fallback_notes
-            notes = _feedback_list(notes)
+            if isinstance(ctx, dict) and "guidance_notes" in ctx:
+                raw_notes = ctx.get("guidance_notes")
+            elif "guidance_notes" in attachment:
+                raw_notes = attachment.get("guidance_notes")
+            else:
+                continue
+            notes = []
+            for note in _feedback_list(raw_notes):
+                if note not in notes:
+                    notes.append(note)
+            item["guidance_notes"] = list(notes)
             if not notes:
                 continue
-            guidance = _feedback_list(item.get("guidance_notes"))
             feedback = _feedback_list(item.get("feedback"))
             for note in notes:
-                if note not in guidance:
-                    guidance.append(note)
                 if note not in feedback:
                     feedback.append(note)
-            item["guidance_notes"] = guidance
             item["feedback"] = feedback
 
     @staticmethod
@@ -2433,12 +2448,10 @@ class ExecutionService:
                 ctx["writable_paths"] = item["write_scope"]
                 ctx["runtime_limits"]["per_attempt_call_cap"] = budget["per_attempt_call_cap"]
                 item_guidance = _feedback_list(item.get("guidance_notes"))
-                if item_guidance:
-                    merged_guidance = _feedback_list(ctx.get("guidance_notes"))
-                    for note in item_guidance:
-                        if note not in merged_guidance:
-                            merged_guidance.append(note)
-                    ctx["guidance_notes"] = merged_guidance
+                if "guidance_notes" in item:
+                    # Current-round item guidance is authoritative: stale session-level
+                    # notes from earlier rounds must not sneak back into the producer ctx.
+                    ctx["guidance_notes"] = item_guidance
                 if live_producer:
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
                         artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
