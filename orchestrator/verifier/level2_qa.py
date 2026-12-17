@@ -1088,6 +1088,18 @@ def build_l2_review_messages(
 ) -> List[Dict[str, Any]]:
     """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。"""
     acs = ctx.get("acceptance_criteria", [])
+    if not isinstance(acs, list):
+        acs = []
+    required_ac_ids: List[str] = []
+    for ac in acs:
+        if isinstance(ac, dict):
+            ac_id = str(ac.get("ac_id") or "").strip()
+        elif isinstance(ac, str):
+            ac_id = ac.strip()
+        else:
+            ac_id = ""
+        if ac_id and ac_id not in required_ac_ids:
+            required_ac_ids.append(ac_id)
     excerpts, image_blocks = collect_artifact_excerpts(
         workdir,
         changed_files,
@@ -1099,6 +1111,11 @@ def build_l2_review_messages(
         "depends_on": list(task.depends_on),
         "requirement": ctx.get("requirement", {}),
         "acceptance_criteria": acs,
+        "required_ac_ids": required_ac_ids,
+        "ac_coverage_requirement": (
+            "findings 必须为 required_ac_ids 中每一个 ac_id 输出恰好一条 finding（result 为 PASS 或 FAIL）；"
+            "不得省略 PASS 条款，也不得只写进 notes。"
+        ),
         "l1_report": l1_report.model_dump(mode="json"),
         "canon_entries": ctx.get("canon_entries", []),
         "adr_entries": ctx.get("adr_entries", []),
@@ -1118,6 +1135,13 @@ def build_l2_review_messages(
         "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源，检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。"
         + "artifact_excerpts 中 truncated=true 仅表示展示片段截断，不代表产物文件不完整，不得据此判缺件。"
         + art_aud_guidance
+        + "覆盖强制要求：对 acceptance_criteria（user payload 的 required_ac_ids）中的每一个 ac_id，"
+        "必须在 findings 数组里输出恰好一条 finding（result 为 PASS 或 FAIL）；"
+        "不允许省略通过的条款，也不允许只写进 notes。缺任何 ac_id 视为审阅结构不完整。"
+        "PASS finding 最小示例："
+        '{"ac_id":"<ac_id>","result":"PASS","defect_type":"NONE","evidence":"<简述依据>",'
+        '"requirement_quote":"<AC 原文>","fix_hint":null,"suspect_upstream_task_id":null}。'
+        "notes 只放额外说明，不能替代 findings。"
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
         "强制证据接地规则：任何关于文件缺失、脚本悬空、字段内容不符的 FAIL 指控，"
@@ -1128,7 +1152,7 @@ def build_l2_review_messages(
         "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id: str, result: 'PASS'|'FAIL', "
         "defect_type: 'IMPLEMENTATION'|'REQUIREMENT_DEFECT'|null, evidence: str, "
         "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null}], notes: '...'}。"
-        "注意：defect_type 只能为 'IMPLEMENTATION'、'REQUIREMENT_DEFECT' 或 null（PASS 时填 null），严禁自造其他枚举值。"
+        "注意：defect_type 只能为 'IMPLEMENTATION'、'REQUIREMENT_DEFECT' 或 null（PASS 时填 null 或 'NONE'，均按 null 处理），严禁自造其他枚举值。"
     )
     text_body = json.dumps(payload_obj, ensure_ascii=False)
     if image_blocks:
@@ -1478,7 +1502,7 @@ def run_level2_qa(
                 result="FAIL",
                 defect_type="IMPLEMENTATION",
                 evidence=f"L2 QA 未对验收条款 {missing_acs} 给出审阅结论，视为未通过。",
-                fix_hint="请逐条审阅全部 acceptance_criteria 并输出对应 finding。",
+                fix_hint=f"请逐条审阅全部 acceptance_criteria 并输出对应 finding（缺失：{missing_acs}）。",
             )
         )
     if schema_problems:
