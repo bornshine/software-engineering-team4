@@ -206,7 +206,7 @@ def _make_production_group(
             last_in_reuse[t.reuse_group] = t.task_id
         policies[t.task_id] = {
             "task_id": t.task_id,
-            "rigidity": "AUTO",
+            "rigidity": "RIGID" if t.kind in (TaskKind.ART, TaskKind.AUD) else "AUTO",
             "landing": "required" if (has_sys and t.kind == TaskKind.NAR) else "none",
             "write_scope": list(t.writable_paths),
             "depends_on": intra_deps,

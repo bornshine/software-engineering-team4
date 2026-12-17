@@ -839,18 +839,23 @@ class OrchestratorEngine:
                     merged = {**base_tp.model_dump(mode="json"), **raw_tp}
                     if req_plugin_id:
                         merged["engine_plugin_id"] = req_plugin_id
-                        if not raw_tp.get("engine_selection_source"):
+                        if not raw_tp.get("engine_selection_source") or raw_tp.get("engine_selection_source") in (
+                            "auto_builtin_fallback",
+                            "legacy_default",
+                        ):
                             merged["engine_selection_source"] = "g1_explicit_request"
                             merged["engine_selection_reason"] = f"G1 显式指定引擎插件 {req_plugin_id}"
                     session.tech_profile = TechProfile.model_validate(merged)
                 else:
                     session.tech_profile = base_tp
-                if not session.tech_profile.engine_selection_source:
-                    session.tech_profile.engine_selection_source = (
-                        "g1_explicit_request" if req_plugin_id else "legacy_default"
-                    )
+                cur_source = str(getattr(session.tech_profile, "engine_selection_source", "") or "").strip()
+                if cur_source in ("", "auto_builtin_fallback", "legacy_default"):
+                    confirmed_eid = getattr(session.tech_profile, "engine_plugin_id", "web-canvas-ts")
+                    session.tech_profile.engine_selection_source = "g1_explicit_request"
                     session.tech_profile.engine_selection_reason = (
-                        f"G1 显式指定引擎插件 {req_plugin_id}" if req_plugin_id else "历史项目未记录引擎选型来源"
+                        f"G1 显式指定引擎插件 {req_plugin_id}"
+                        if req_plugin_id
+                        else f"G1 人工确认引擎插件 {confirmed_eid}"
                     )
                 session.tech_profile.confirmed_at = utc_now_iso()
                 session.tech_profile.confirmed_by = actor

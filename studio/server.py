@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import mimetypes
+import socket
 import sys
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
@@ -24,6 +25,28 @@ from orchestrator.server import OrchestratorRequestHandler, discover_fixtures
 logger = logging.getLogger("studio.server")
 
 _DISCONNECT_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+_EXECUTION_PROXY_TIMEOUT_SEC = 120.0
+_EXECUTION_LONG_PROXY_TIMEOUT_SEC = 240.0
+_EXECUTION_LONG_ACTION_SUFFIXES = (
+    "/execution/autorun",
+    "/execution/submit",
+    "/execution/candidate",
+    "/execution/deliver",
+    "/execution/ai-settings/test",
+)
+
+
+def _resolve_execution_proxy_timeout(srv: Any, method: str, raw_path: str) -> float:
+    path_only = urlsplit(raw_path).path.rstrip("/")
+    is_long = method == "POST" and any(path_only.endswith(sfx) for sfx in _EXECUTION_LONG_ACTION_SUFFIXES)
+    attr = "execution_long_proxy_timeout" if is_long else "execution_proxy_timeout"
+    default = _EXECUTION_LONG_PROXY_TIMEOUT_SEC if is_long else _EXECUTION_PROXY_TIMEOUT_SEC
+    raw_val = getattr(srv, attr, None)
+    try:
+        val = float(raw_val) if raw_val is not None else default
+        return val if val > 0 else default
+    except (TypeError, ValueError):
+        return default
 
 STUDIO_STATIC = {
     "/": "index.html",
@@ -709,7 +732,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 pass
         elif srv.execution_url:
             self._sync_default_execution_roster_over_http(srv.execution_url, default_roster)
-            target_pids = [project_id] if project_id else [p["project_id"] for p in o_eng.list_projects()]
+            l3_pids = self._list_execution_projects_over_http(srv.execution_url)
+            o_pids = [p["project_id"] for p in o_eng.list_projects()]
+            target_pids = [project_id] if project_id else sorted(set(l3_pids) | set(o_pids))
             for pid in target_pids:
                 if self._sync_execution_ai_over_http(
                     srv.execution_url,
@@ -921,7 +946,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if method == "POST":
                 length = int(self.headers.get("Content-Length", "0") or 0)
                 body = self.rfile.read(length) if length > 0 else b""
-            conn = HTTPConnection(host, port, timeout=120)
+            timeout_sec = _resolve_execution_proxy_timeout(srv, method, self.path)
+            conn = HTTPConnection(host, port, timeout=timeout_sec)
             try:
                 conn.request(method, self.path, body=body, headers=headers)
                 resp = conn.getresponse()
@@ -936,6 +962,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
             except _DISCONNECT_ERRORS as exc:
                 logger.debug("studio proxy client disconnected: %s", exc)
+            except (TimeoutError, socket.timeout):
+                try:
+                    self._send_error_json(
+                        504,
+                        "ERR_EXEC_TIMEOUT",
+                        f"独立第三层执行服务响应超时（>{int(timeout_sec)}s），任务可能仍在后台继续执行，请稍后刷新查看进度: {srv.execution_url}",
+                    )
+                except _DISCONNECT_ERRORS as exc:
+                    logger.debug("studio proxy client disconnected: %s", exc)
             except (HTTPException, OSError):
                 try:
                     self._send_error_json(502, "ERR_EXEC_UNAVAILABLE", f"独立第三层执行服务不可达: {srv.execution_url}")
@@ -1076,6 +1111,111 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         return {"library": d_eng.get_model_library(), "applied": applied}
 
+    def _list_execution_projects_over_http(self, execution_url: str) -> List[str]:
+        parsed = urlsplit(execution_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 8081
+        conn = HTTPConnection(host, port, timeout=5)
+        try:
+            conn.request("GET", "/execution/api/projects", headers={"Origin": f"http://{host}:{port}"})
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status != 200:
+                return []
+            data = json.loads(raw.decode("utf-8"))
+            out: List[str] = []
+            for p in data.get("projects") or []:
+                if isinstance(p, str) and p.strip():
+                    out.append(p.strip())
+                elif isinstance(p, dict) and p.get("project_id"):
+                    out.append(str(p["project_id"]).strip())
+            return out
+        except (HTTPException, OSError, ValueError):
+            return []
+        finally:
+            conn.close()
+
+    def _collect_live_applied_models(self) -> Dict[str, Any]:
+        """读取三层当前真正热生效中的运行模型（用于前端如实核对，杜绝模型中心与实际执行脱节）。"""
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        l1_map: Dict[str, str] = {}
+        try:
+            l1_snap = srv.deliberation_engine.registry.get_settings_snapshot()
+            for a in l1_snap.get("agents") or []:
+                k = str(a.get("key") or "")
+                if not k:
+                    continue
+                if a.get("adapter") == "mock":
+                    l1_map[k] = "mock"
+                else:
+                    prov = str(a.get("provider") or a.get("runtime") or "")
+                    mod = str(a.get("model") or "")
+                    l1_map[k] = f"{prov} · {mod}" if mod else prov
+        except Exception:
+            pass
+        l2_qa = ""
+        try:
+            qa = srv.orchestrator_engine.qa_registry.get_qa_spec()
+            if isinstance(qa, dict):
+                if qa.get("mode") == "mock" or qa.get("adapter") == "mock":
+                    l2_qa = "mock"
+                else:
+                    prov = str(qa.get("provider") or qa.get("runtime") or "")
+                    mod = str(qa.get("model") or "")
+                    l2_qa = f"{prov} · {mod}" if mod else prov
+        except Exception:
+            pass
+        l3_map: Dict[str, str] = {}
+        try:
+            roster = None
+            if srv.execution_runtime is not None:
+                pids = srv.execution_runtime.list_projects()
+                if pids:
+                    roster = srv.execution_runtime.ai_settings(pids[0]).get("roster")
+            elif srv.execution_url:
+                pids = self._list_execution_projects_over_http(srv.execution_url)
+                if pids:
+                    parsed = urlsplit(srv.execution_url)
+                    host = parsed.hostname or "127.0.0.1"
+                    port = parsed.port or 8081
+                    conn = HTTPConnection(host, port, timeout=5)
+                    try:
+                        conn.request(
+                            "GET",
+                            f"/execution/api/projects/{pids[0]}/execution/ai-settings",
+                            headers={"Origin": f"http://{host}:{port}"},
+                        )
+                        resp = conn.getresponse()
+                        raw = resp.read()
+                        if resp.status == 200:
+                            roster = json.loads(raw.decode("utf-8")).get("roster")
+                    finally:
+                        conn.close()
+            if isinstance(roster, dict):
+                def _fmt(spec: Any) -> str:
+                    if not isinstance(spec, dict):
+                        return ""
+                    if spec.get("adapter") == "mock":
+                        return "mock"
+                    p = str(spec.get("provider") or "")
+                    m = str(spec.get("model") or "")
+                    return f"{p} · {m}" if m else p
+
+                for p in roster.get("producers") or []:
+                    if isinstance(p, dict) and p.get("discipline"):
+                        l3_map[f"exec::producer:{p['discipline']}"] = _fmt(p)
+                for disc, rev in (roster.get("reviewers") or {}).items():
+                    l3_map[f"exec::reviewer:{disc}"] = _fmt(rev)
+                l3_map["exec::dispatch"] = _fmt(roster.get("dispatch"))
+                l3_map["exec::merge"] = _fmt(roster.get("merge"))
+        except Exception:
+            pass
+        return {
+            "deliberation": l1_map,
+            "orchestrator_qa": l2_qa,
+            "execution": l3_map,
+        }
+
     def _handle_apply_model_pool(self, body: Dict[str, Any]) -> Dict[str, Any]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         d_eng = srv.deliberation_engine
@@ -1086,6 +1226,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             force_mock=effective_mock,
         )
         snap["applied"] = {**(snap.get("applied") or {}), **l23}
+        snap["live_applied"] = self._collect_live_applied_models()
         return snap
 
     def _handle_engine_plugins_get(self, *, probe_env: bool = True) -> Dict[str, Any]:
@@ -1169,7 +1310,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
                 qs = parse_qs(parsed.query)
                 do_refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
-                self._send_json(200, srv.deliberation_engine.get_model_pool(refresh=do_refresh))
+                snap = srv.deliberation_engine.get_model_pool(refresh=do_refresh)
+                snap["live_applied"] = self._collect_live_applied_models()
+                self._send_json(200, snap)
                 return
 
             if path == "/api/studio/engine-plugins":
@@ -1235,6 +1378,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/studio/model-pool/refresh":
                 self._send_json(200, srv.deliberation_engine.refresh_model_pool(body))
+                return
+
+            if path == "/api/studio/model-pool/preview":
+                self._send_json(200, srv.deliberation_engine.preview_model_pool(body))
                 return
 
             if path == "/api/studio/model-pool/apply":

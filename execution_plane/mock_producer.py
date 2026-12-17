@@ -135,41 +135,9 @@ def mock_output_paths(
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Required outputs and optional outputs of the production Mock adapter."""
     if kind == "TECH":
-        eid = str(engine_plugin_id or "").strip().lower()
-        if eid == "html5-web":
-            return (
-                "game/package.json",
-                "game/index.html",
-                "game/src/main.js",
-                "game/styles.css",
-                "game/tools/build_check.mjs",
-                "game/tools/run_smoke_tests.mjs",
-                "game/tools/scenario_replay.mjs",
-            ), ()
-        if eid == "godot4-2d":
-            return (
-                "game/package.json",
-                "game/project.godot",
-                "game/scenes/main.tscn",
-                "game/src/main.gd",
-                "game/tools/scenario_replay.gd",
-                "game/tools/run_unit_tests.gd",
-                "game/tools/perf_probe.gd",
-                "game/tools/save_load_check.gd",
-            ), ()
-        if eid == "web-canvas-ts":
-            return (
-                "game/package.json",
-                "game/tsconfig.json",
-                "game/index.html",
-                "game/src/main.ts",
-                "game/tests/replay.test.mjs",
-                "game/tools/build_check.mjs",
-                "game/tools/run_smoke_tests.mjs",
-                "game/tools/scenario_replay.mjs",
-            ), ()
-        # 未知/未指定引擎时只声明各引擎共同必需的最小集合，避免写域校验误杀。
-        return ("game/package.json",), ()
+        from se_contracts.deliverable_specs import get_mock_tech_paths
+
+        return get_mock_tech_paths(engine_plugin_id), ()
     slug = req_id.lower()
     if kind == "SYS":
         # The scenario runner needs the implementation. The unit stub is supplemental.

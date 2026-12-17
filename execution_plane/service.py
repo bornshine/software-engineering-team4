@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -198,6 +199,135 @@ def _check_failure_reason(check, limit: int = L1_FAILURE_FEEDBACK_MAX_CHARS) -> 
             return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
     # detail 已由各自检查器限长（如 AI.REVIEW.v1 经 calls.note）；原样保留，避免截掉失败要点。
     return str(check.get("detail") or "").strip()
+
+
+_E8_TASK_PREFIX_RE = re.compile(r"^\[([A-Za-z0-9][A-Za-z0-9._-]{0,63})\]\s*(.*)$")
+
+
+def _extract_e8_failure_feedback(group: dict, failure: dict) -> tuple[dict[str, list[str]], list[str]]:
+    """Extract structured per-task and group-level rework feedback from an L2 E8 TECH_REJECTED failure."""
+    if not isinstance(failure, dict):
+        return {}, []
+    code = str(failure.get("code") or "TECH_REJECTED").strip()
+    detail = str(failure.get("detail") or "").strip()
+    evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+
+    items = group.get("items") or {}
+    source_to_tids: dict[str, list[str]] = {}
+    for tid, item in items.items():
+        if not isinstance(item, dict):
+            continue
+        source_to_tids.setdefault(str(tid), []).append(str(tid))
+        src = item.get("source_task_id")
+        if src and str(src) != str(tid) and not item.get("derived"):
+            source_to_tids.setdefault(str(src), []).append(str(tid))
+
+    by_task: dict[str, list[str]] = {}
+    group_level: list[str] = []
+
+    def _fmt(msg: str) -> str:
+        clean = str(msg or "").strip()
+        if not clean:
+            return ""
+        prefix = f"[L2 E8 验收拒收 {code}]"
+        return clean if clean.startswith(prefix) else f"{prefix} {clean}"
+
+    def _add_task(tid_key: str, msg: str) -> bool:
+        formatted = _fmt(msg)
+        if not formatted:
+            return False
+        targets = source_to_tids.get(tid_key)
+        if not targets:
+            return False
+        for target_tid in targets:
+            bucket = by_task.setdefault(target_tid, [])
+            if formatted not in bucket:
+                bucket.append(formatted)
+        return True
+
+    def _add_group(msg: str) -> None:
+        formatted = _fmt(msg)
+        if formatted and formatted not in group_level:
+            group_level.append(formatted)
+
+    # 1. Per-task L1 reports (evidence.l1)
+    l1_map = evidence.get("l1")
+    if isinstance(l1_map, dict):
+        for tid_key, rep in l1_map.items():
+            if not isinstance(rep, dict) or rep.get("passed") is True:
+                continue
+            for chk_msg in rep.get("failed_checks") or []:
+                if not _add_task(str(tid_key), str(chk_msg)):
+                    _add_group(f"[{tid_key}] {chk_msg}")
+
+    # 2. Flat failures list (e.g. "[TECH-001] ...")
+    raw_failures = evidence.get("failures")
+    if isinstance(raw_failures, list):
+        for entry in raw_failures:
+            raw_text = str(entry or "").strip()
+            if not raw_text:
+                continue
+            m = _E8_TASK_PREFIX_RE.match(raw_text)
+            if m and _add_task(m.group(1), m.group(2) or raw_text):
+                continue
+            _add_group(raw_text)
+
+    # 3. Deliverable audit errors
+    audit = evidence.get("deliverable_audit")
+    if isinstance(audit, dict):
+        for err in audit.get("errors") or []:
+            _add_group(str(err))
+
+    # 4. Build / smoke errors
+    bs = evidence.get("build_smoke")
+    if isinstance(bs, dict):
+        bs_ev = bs.get("evidence") if isinstance(bs.get("evidence"), dict) else {}
+        bs_err = str(bs_ev.get("error") or bs.get("detail") or "").strip()
+        if bs_err:
+            _add_group(f"构建/冒烟失败: {bs_err}")
+
+    # 5. INTEG L1 failures
+    integ_l1 = evidence.get("integ_l1")
+    if isinstance(integ_l1, dict):
+        for err in integ_l1.get("failed_checks") or []:
+            _add_group(str(err))
+
+    # 6. Fallback to top-level detail
+    if not by_task and not group_level and detail:
+        m = _E8_TASK_PREFIX_RE.match(detail)
+        if not (m and _add_task(m.group(1), m.group(2) or detail)):
+            _add_group(detail)
+
+    return by_task, group_level
+
+
+def _inject_e8_failure_feedback(group: dict, failure: dict) -> set[str]:
+    """Write structured L2 E8 rejection details into the affected L3 items' feedback lists."""
+    by_task, group_level = _extract_e8_failure_feedback(group, failure)
+    items = group.get("items") or {}
+    updated: set[str] = set()
+
+    for tid, msgs in by_task.items():
+        item = items.get(tid)
+        if isinstance(item, dict) and msgs:
+            item["feedback"] = list(msgs)
+            updated.add(tid)
+
+    if group_level:
+        for tid, item in items.items():
+            if not isinstance(item, dict) or item.get("derived"):
+                continue
+            if tid in updated:
+                existing = list(item.get("feedback") or [])
+                for msg in group_level:
+                    if msg not in existing:
+                        existing.append(msg)
+                item["feedback"] = existing
+            else:
+                item["feedback"] = list(group_level)
+                updated.add(tid)
+
+    return updated
 
 
 def _roster_mode(roster) -> str:
@@ -459,9 +589,34 @@ class ExecutionService:
                                          "artifacts": [f.model_dump(mode="json") for f in session.tasks[tid].artifacts]}
                                    for tid in entry["external_tasks"]}}
 
+    @staticmethod
+    def _remote_context_with_source(session, selection_source: str):
+        tp = session.tech_profile.model_dump(mode="json", exclude={"confirmed_at", "confirmed_by"})
+        tp["engine_selection_source"] = selection_source
+        contracts = dict(session.contract_sha256 or {})
+        contracts["tech_profile.yaml"] = stable_json_sha256(tp)
+        return stable_json_sha256({
+            "handoff": session.canonical_sha256,
+            "contracts": contracts,
+            "tech_profile": tp,
+        })
+
     def _baseline_matches(self, session, group):
         if self.remote_role(session) == "execution":
-            return group.get("remote_context_sha256") == self._remote_context(session)
+            if group.get("remote_context_sha256") == self._remote_context(session):
+                return True
+            if group.get("v2_remote_grant") and group.get("remote_context_sha256"):
+                for alt_src in (
+                    "studio_handoff",
+                    "l3_handoff_explicit",
+                    "l3_registry_default",
+                    "l2_g1_confirmed",
+                    "l1_handoff",
+                    "auto_builtin_fallback",
+                ):
+                    if self._remote_context_with_source(session, alt_src) == group.get("remote_context_sha256"):
+                        return True
+            return False
         return group["baseline"] == integration_baseline(session)
 
     @staticmethod
@@ -789,6 +944,8 @@ class ExecutionService:
             for field in technical | {"failure", "rejected_at", "requirement_defects"}:
                 delivery.pop(field, None)
             delivery.update({k: payload[k] for k in (technical | {"failure", "rejected_at", "requirement_defects"}) & payload.keys()})
+            if status == "TECH_REJECTED" and isinstance(payload.get("failure"), dict):
+                _inject_e8_failure_feedback(group, payload["failure"])
         else:
             require(event["emitted_by"] == "human_director" and status == "MILESTONE_ACTIVE"
                     and delivery["status"] == "TECH_ACCEPTED" and all(payload.get(k) == delivery[k] for k in technical)
@@ -1748,17 +1905,27 @@ class ExecutionService:
         new_group["superseded_authorizations"] = superseded
         new_group["authorization_epoch"] = int(old_group.get("authorization_epoch") or 1) + 1
         old_items = old_group.get("items") or {}
+        old_delivery = old_group.get("delivery")
+        e8_updated: set[str] = set()
+        if (
+            isinstance(old_delivery, dict)
+            and old_delivery.get("status") == "TECH_REJECTED"
+            and isinstance(old_delivery.get("failure"), dict)
+        ):
+            e8_updated = _inject_e8_failure_feedback(new_group, old_delivery["failure"])
+
         for tid, item in (new_group.get("items") or {}).items():
             old_item = old_items.get(tid)
             if not isinstance(old_item, dict):
                 continue
-            feedback = _feedback_list(old_item.get("feedback"))
-            if feedback:
-                merged = _feedback_list(item.get("feedback"))
-                for entry in feedback:
-                    if entry not in merged:
-                        merged.append(entry)
-                item["feedback"] = merged
+            if tid not in e8_updated and old_item.get("state") != "APPROVED":
+                feedback = _feedback_list(old_item.get("feedback"))
+                if feedback:
+                    merged = _feedback_list(item.get("feedback"))
+                    for entry in feedback:
+                        if entry not in merged:
+                            merged.append(entry)
+                    item["feedback"] = merged
             old_guidance = _feedback_list(old_item.get("guidance_notes"))
             if old_guidance:
                 guidance = _feedback_list(item.get("guidance_notes"))
@@ -1812,7 +1979,7 @@ class ExecutionService:
         for task in sources:
             discipline = DISCIPLINES[task.kind]
             policy = entry.get("item_policies", {}).get(task.task_id, {})
-            rigidity = policy.get("rigidity", "AUTO" if task.kind == TaskKind.SYS else "RIGID")
+            rigidity = policy.get("rigidity", "RIGID" if task.kind in (TaskKind.ART, TaskKind.AUD) else "AUTO")
             landing = policy.get("landing", "required" if task.kind == TaskKind.NAR else "none")
             ctx = pack_task_context(session, bundle, task)
             guidance = _feedback_list(ctx.get("guidance_notes"))
@@ -2497,8 +2664,9 @@ class ExecutionService:
         if count:
             group["machine_gap_count"] = group.get("machine_gap_count", 0) + 1
         delivery = group["delivery"]
-        delivery.update(status="TECH_REJECTED", failure={"code": error.code, "detail": str(error),
-                                                        "evidence": error.evidence}, rejected_at=utc_now_iso())
+        failure_payload = {"code": error.code, "detail": str(error), "evidence": error.evidence}
+        delivery.update(status="TECH_REJECTED", failure=failure_payload, rejected_at=utc_now_iso())
+        _inject_e8_failure_feedback(group, failure_payload)
         self._emit(db, key, group, "task_package_tech_result", delivery, "orchestrator", "orchestrator")
 
     def _verify_production_e8(self, session, bundle, plan, group):
@@ -2726,6 +2894,26 @@ class ExecutionService:
                 guessed, _ = mimetypes.guess_type(rel_path)
                 mime = guessed or "application/octet-stream"
             return raw, mime
+
+    def reset_autorun_retries(self, session, group_id: Optional[str] = None) -> int:
+        """Reset autorun_retry_count on retryable failed items when a user explicitly re-triggers autorun."""
+        key = (session.project_id, session.spec_version)
+        reset_count = 0
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            plan = self._load(db, key)
+            if not plan:
+                return 0
+            dispatched = plan.get("dispatched") or {}
+            targets = [dispatched[group_id]] if (group_id and group_id in dispatched) else list(dispatched.values())
+            for grp in targets:
+                for item in (grp.get("items") or {}).values():
+                    if item.get("state") in {"SCREEN_REJECTED", "REJECTED_BY_GOD"} and int(item.get("autorun_retry_count") or 0) > 0:
+                        item["autorun_retry_count"] = 0
+                        reset_count += 1
+            if reset_count:
+                self._save(db, key, plan)
+        return reset_count
 
     def screen_snapshot(self, session, bundle) -> dict:
         """Read-only projection for the /screen big-screen view.
