@@ -158,7 +158,10 @@ def main() -> None:
         o_cfg["shared_blob_dir"] = str(sb)
     if "execution_remote" in o_cfg and args.host not in {"127.0.0.1", "localhost"}:
         parser.error("execution_remote 试点仅允许绑定本机回环地址")
-    with own_state_root(base_dir / o_cfg.get("state_root", ".orchestrator/")):
+    state_root = Path(o_cfg.get("state_root", ".orchestrator/"))
+    if not state_root.is_absolute():
+        state_root = (base_dir / state_root).resolve()
+    with own_state_root(state_root):
         serve(args, base_dir, d_cfg, o_cfg)
 
 

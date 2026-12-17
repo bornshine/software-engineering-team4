@@ -19,11 +19,17 @@ execution_remote:
   receive_key_env: SE_EXECUTION_KEY
 ```
 
-另存一份执行端配置，将状态和工作区目录中的 `orchestrator` 改为 `execution`，保留同一共享 `directory` 和 `channel_id`，设 `role: execution`，并交换收发密钥变量名。在仓库根目录分别启动两端。
+另存一份执行端配置，将状态和工作区目录中的 `orchestrator` 改为 `execution`，保留同一共享 `directory` 和 `channel_id`，设 `role: execution`，并交换收发密钥变量名。在仓库根目录分别启动两端（L3 使用 `execution_app.py`，不是 `app.py`；两端模板配置须一致，可使用 `execution_templates: [examples/execution/xiyou_v2_full.yaml]`）。
 
 ```powershell
-python app.py --mock --execution-demo --config <编排端配置.yaml> --port 8000
-python app.py --mock --execution-demo --config <执行端配置.yaml> --port 8001
+python studio_app.py --mock --demo-seed --orchestrator-config <编排端配置.yaml> --execution-url http://127.0.0.1:8081 --port 8080
+python execution_app.py --mock --config <执行端配置.yaml> --port 8081
+```
+
+也可用一键入口，启动器会生成上述互补角色配置并复用共享目录 Spool；`--runtime-root` 可指定隔离状态根，`--execution-template` 会同时传给两端：
+
+```powershell
+python run_all.py --mock --demo-seed --runtime-root <绝对路径> --studio-port 8080 --execution-port 8081
 ```
 
 1. 在编排端批准 G1，推进一次波次完成 TECH-001，派发第一组，再点执行看板的「同步 E1/E8」发布 E1。执行端同步后才可领取这一组。
@@ -31,7 +37,11 @@ python app.py --mock --execution-demo --config <执行端配置.yaml> --port 800
 3. 编排端运行技术接收，隔离导入并验证实际 Git 候选树。成功后状态变为 `TECH_ACCEPTED`。同步编排端再同步执行端，下游仍在等待。项目构建及冒烟显示 `NOT_RUN`。
 4. 编排端人工确认里程碑，候选经现有快进流程进入编排主工程后发出生效回执。同步两端，执行端显示生效。第二组还须由编排端派发 E1，随后执行端才能领取。
 
-同一入口可用 `POST /api/projects/{project_id}/execution/sync` 和空 JSON 对象触发同步。返回接收数、重放数、消费确认数、待确认数和校验错误。同步由请求触发。以下回归命令会启动两份临时应用并在结束后关闭。
+同一入口可用 `POST /api/projects/{project_id}/execution/sync` 和空 JSON 对象触发同步。返回接收数、重放数、消费确认数、待确认数和校验错误。同步由请求触发。Studio 顶栏「项目链路」和 `/api/studio/status` 的 `execution_link` 显示两端项目与版本、事件通道模式、已确认/待确认数和最近错误；默认 spool 模式下 `--execution-url` 仅代理页面和接口。显式传入 `--transport http` 会改用双向 HTTP 桥，不再创建共享目录通道。
+
+两种通道的协议消息都有 16 MiB 限制。spool 将交付包 items 中大于 256 KiB 的单个文件写入通道目录下的 artifacts，较小文件仍内联。启动器的 HTTP 模式将交付包中的文件全部转为共享引用（可用 `--shared-blob-dir` 指定目录）。其他内联数据和元数据仍计入消息大小。
+
+以下回归命令会启动两份临时应用并在结束后关闭。
 
 ```powershell
 python -B -m unittest discover -s tests -p test_execution_remote.py -v

@@ -293,8 +293,8 @@ def collect_artifact_excerpts(
     changed_files: List[str],
     *,
     include_images: bool = False,
-    max_chars_per_file: int = 4000,
-    max_total_chars: int = 24000,
+    max_chars_per_file: int = 12000,
+    max_total_chars: int = 60000,
     max_image_bytes: int = 2 * 1024 * 1024,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
@@ -388,6 +388,7 @@ def build_l2_review_messages(
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
         "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源，检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。"
+        + "artifact_excerpts 中 truncated=true 仅表示展示片段截断，不代表产物文件不完整，不得据此判缺件。"
         + art_aud_guidance
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
@@ -722,6 +723,8 @@ def run_level2_qa(
     if not isinstance(raw_items, list) or len(raw_items) == 0:
         schema_problems.append("模型响应 findings 为空或格式非法（禁止空 findings 默认 PASS）")
         raw_items = []
+    if any(not isinstance(x, dict) for x in raw_items):
+        schema_problems.append("findings 存在非对象条目")
     raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]
     norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
     expected_ac_ids = {str(ac.get("ac_id")) for ac in acs if isinstance(ac, dict) and ac.get("ac_id")}
