@@ -1306,6 +1306,74 @@ class ProjectWorkers:
             return self._role_locks.setdefault((project, role), Lock())
 
 
+_BINARY_ARTIFACT_SUFFIXES = frozenset(
+    {
+        ".bin",
+        ".bmp",
+        ".class",
+        ".dat",
+        ".dll",
+        ".dylib",
+        ".eot",
+        ".exe",
+        ".flac",
+        ".gif",
+        ".gz",
+        ".ico",
+        ".jar",
+        ".jpeg",
+        ".jpg",
+        ".m4a",
+        ".mov",
+        ".mp3",
+        ".mp4",
+        ".ogg",
+        ".otf",
+        ".pdf",
+        ".png",
+        ".pyc",
+        ".so",
+        ".tar",
+        ".ttf",
+        ".wav",
+        ".wasm",
+        ".webm",
+        ".webp",
+        ".woff",
+        ".woff2",
+        ".zip",
+        ".7z",
+    }
+)
+
+
+def _artifact_is_binary_path(path: str) -> bool:
+    return PurePosixPath(path).suffix.lower() in _BINARY_ARTIFACT_SUFFIXES
+
+
+def _materialize_error_details(
+    path: str,
+    reason: str,
+    *,
+    content,
+    encoded,
+    selected: str | None,
+    extra: dict | None = None,
+) -> dict:
+    details = {
+        "reason": reason,
+        "path": path,
+        "content_type": type(content).__name__ if content is not None else "missing",
+        "has_base64": encoded is not None,
+        "selected": selected,
+    }
+    if encoded is not None:
+        details["base64_type"] = type(encoded).__name__
+    if extra:
+        details.update(extra)
+    return details
+
+
 def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: bool = True) -> ArtifactManifest:
     files = result.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= 100:
@@ -1332,19 +1400,146 @@ def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: 
         paths.add(path.casefold())
         text = entry.get("content")
         encoded = entry.get("base64")
-        try:
-            if isinstance(text, str) and encoded is None:
-                data = text.replace("\r\n", "\n").encode("utf-8")
-            elif isinstance(encoded, str) and text is None:
+        has_content = text is not None
+        has_base64 = encoded is not None
+        content_type = type(text).__name__ if has_content else "missing"
+        if not has_content and not has_base64:
+            raise OrchestratorError(
+                "ERR_EXEC_AI_RESPONSE",
+                f"无法写入模型产物 {path}：缺少 content 或 base64。",
+                _materialize_error_details(
+                    path, "missing_content", content=text, encoded=encoded, selected=None
+                ),
+            )
+        is_binary = _artifact_is_binary_path(path)
+        # 文本路径优先 content（支持 dict/list 序列化为等价 JSON 文本）；
+        # 二进制路径优先 base64。首选表示不可用时再尝试另一种。
+        if has_content and has_base64:
+            preferred = "base64" if is_binary else "content"
+            order = [preferred, "content" if preferred == "base64" else "base64"]
+        else:
+            order = ["content"] if has_content else ["base64"]
+        data = None
+        selected = None
+        failures: list[dict] = []
+        for source in order:
+            if source == "content":
+                if not has_content:
+                    continue
+                if isinstance(text, str):
+                    data = text.replace("\r\n", "\n").encode("utf-8")
+                    selected = "content"
+                    break
+                if isinstance(text, (dict, list)):
+                    if is_binary:
+                        failures.append(
+                            {
+                                "source": "content",
+                                "reason": "unsupported_content_type",
+                                "detail": f"二进制产物不接受 {content_type} 类型 content。",
+                            }
+                        )
+                        continue
+                    try:
+                        serialized = json.dumps(text, ensure_ascii=False, indent=2)
+                    except (TypeError, ValueError) as exc:
+                        failures.append(
+                            {
+                                "source": "content",
+                                "reason": "unsupported_content_type",
+                                "detail": f"content 无法序列化为 JSON 文本: {exc}",
+                            }
+                        )
+                        continue
+                    data = serialized.replace("\r\n", "\n").encode("utf-8")
+                    selected = "content"
+                    break
+                failures.append(
+                    {
+                        "source": "content",
+                        "reason": "unsupported_content_type",
+                        "detail": f"content 类型 {content_type} 不受支持。",
+                    }
+                )
+                continue
+            if not has_base64:
+                continue
+            if not isinstance(encoded, str):
+                failures.append(
+                    {
+                        "source": "base64",
+                        "reason": "unsupported_content_type",
+                        "detail": f"base64 类型 {type(encoded).__name__} 不受支持。",
+                    }
+                )
+                continue
+            try:
                 data = b64decode(encoded, validate=True)
-            else:
-                raise ValueError("expected one representation")
+            except ValueError as exc:
+                failures.append(
+                    {
+                        "source": "base64",
+                        "reason": "invalid_base64",
+                        "detail": f"base64 解码失败: {exc}",
+                    }
+                )
+                continue
+            selected = "base64"
+            break
+        if data is None:
+            first = failures[0] if failures else {
+                "reason": "missing_content",
+                "detail": "缺少可用的 content 或 base64。",
+            }
+            reason = first["reason"]
+            extra = {"failures": failures} if failures else None
+            raise OrchestratorError(
+                "ERR_EXEC_AI_RESPONSE",
+                f"无法写入模型产物 {path}：{first.get('detail', reason)}",
+                _materialize_error_details(
+                    path,
+                    reason,
+                    content=text,
+                    encoded=encoded,
+                    selected=None,
+                    extra=extra,
+                ),
+            )
+        if has_content and has_base64:
+            logger.warning(
+                "模型产物同时提供 content 与 base64 [path=%s content_type=%s base64_type=%s binary=%s selected=%s]",
+                path,
+                content_type,
+                type(encoded).__name__,
+                is_binary,
+                selected,
+            )
+        try:
             dest = root / path
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(data)
             written.append(ArtifactFile(path=path, sha256=compute_file_sha256(dest)))
-        except (OSError, ValueError) as exc:
-            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", f"无法写入模型产物 {path}。") from exc
+        except OSError as exc:
+            extra = {
+                "os_error": str(exc),
+                "errno": exc.errno,
+                "strerror": exc.strerror,
+                "filename": str(exc.filename) if exc.filename is not None else path,
+            }
+            if has_content and has_base64:
+                extra["selected_representation"] = selected
+            raise OrchestratorError(
+                "ERR_EXEC_AI_RESPONSE",
+                f"无法写入模型产物 {path}：{exc.strerror or exc}。",
+                _materialize_error_details(
+                    path,
+                    "os_error",
+                    content=text,
+                    encoded=encoded,
+                    selected=selected,
+                    extra=extra,
+                ),
+            ) from exc
     manifest = ArtifactManifest(
         task_id=context["task_id"],
         attempt=int(context.get("attempt", 1)),
