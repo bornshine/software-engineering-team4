@@ -14,6 +14,11 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .context import (
+    BOOTSTRAP_SKELETON_REVIEW_NOTE,
+    BOOTSTRAP_SKELETON_REVIEW_SCOPE,
+    skeleton_review_context,
+)
 from .schemas import (
     HandoffBundle,
     Level1Report,
@@ -1092,6 +1097,10 @@ def build_l2_review_messages(
     vision_enabled: bool = False,
 ) -> List[Dict[str, Any]]:
     """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。"""
+    # bootstrap/TECH 骨架口径：剥掉 SYS 业务规则注入（SYS/INTEG/QA-FINAL 不变）。
+    is_bootstrap_tech = task.kind == TaskKind.TECH
+    if is_bootstrap_tech:
+        ctx = skeleton_review_context(ctx)
     acs = ctx.get("acceptance_criteria", [])
     excerpts, image_blocks = collect_artifact_excerpts(
         workdir,
@@ -1109,7 +1118,9 @@ def build_l2_review_messages(
         "adr_entries": ctx.get("adr_entries", []),
         "artifact_excerpts": excerpts,
         "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
+        **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
     }
+    tech_guidance = BOOTSTRAP_SKELETON_REVIEW_NOTE if is_bootstrap_tech else ""
     art_aud_guidance = ""
     if task.kind in (TaskKind.ART, TaskKind.AUD):
         art_aud_guidance = (
@@ -1122,6 +1133,7 @@ def build_l2_review_messages(
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
         "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源，检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。"
         + "artifact_excerpts 中 truncated=true 仅表示展示片段截断，不代表产物文件不完整，不得据此判缺件。"
+        + tech_guidance
         + art_aud_guidance
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
@@ -1162,6 +1174,10 @@ def run_level2_qa(
     - mock 模式：默认严谨核对产出摘要并支持故障注入（fail_once / fail_always / req_defect_bad_quote / req_defect_valid / integ_suspect_upstream）；
     - api 模式：将 workdir 真实产出文件内容与可选视觉图发给独立异构 LLM 审阅，杜绝盲审。
     """
+    if task.kind == TaskKind.TECH:
+        # bootstrap 骨架口径（仅 TECH）：验收标准与 requirement 同步收窄，
+        # build_l2_review_messages 内还会再收窄一次（幂等）。
+        ctx = skeleton_review_context(ctx)
     faults: List[str] = list(ctx.get("injected_faults", []))
     attempt = int(ctx.get("attempt", 1))
     raw_acs = ctx.get("acceptance_criteria", [])

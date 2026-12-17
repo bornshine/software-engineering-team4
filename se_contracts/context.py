@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from typing import Any, Dict, List, Optional
 
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
@@ -92,6 +93,83 @@ OUTPUT_MAX_FILES_MIN_BY_KIND = {
     TaskKind.TECH: 32,
     TaskKind.INTEG: 32,
 }
+
+
+#: bootstrap/TECH-001 骨架审校口径（老大拍板）：TECH 只搭骨架，审校只看骨架本身；
+#: SYS 业务规则（具体玩法事件处理、同帧优先级、业务日志、数值结算等）由 SYS
+#: 任务自身、INTEG 与 QA-FINAL 全量审，缺失不构成骨架失败。生产上下文仍保留
+#: system_deliverables 全文（生产者需要契约全貌），收窄只发生在审校输入侧。
+BOOTSTRAP_SKELETON_REVIEW_SCOPE = "bootstrap_skeleton"
+BOOTSTRAP_SKELETON_REVIEW_NOTE = (
+    "本任务是 bootstrap/TECH-001 工程骨架，按骨架口径审校：只审 "
+    "1) 共享状态/事件/数据格式契约完整且自洽（契约 ID 与 state_event_contract 一致、无自造 ID）；"
+    "2) 工程入口存在且有实质逻辑（非空壳/占位），output_contract.required_files 齐全；"
+    "3) 构建/冒烟脚本非占位且目标文件真实存在（实际运行由后续阶段执行）；"
+    "4) 回放 harness/回放测试桩就位；"
+    "5) 写域、哈希与文件格式合规。"
+    "禁止以 SYS 业务规则打回骨架：具体玩法事件处理、同帧并发优先级、业务日志、"
+    "数值结算/钳位、阶段前置校验等 SYS 业务细节缺失或未实现，不构成骨架失败，"
+    "那些由 SYS 任务自身审校、INTEG 与 QA-FINAL 全量把关。"
+    "骨架本身不合格（缺入口/必需文件、契约不一致、构建或冒烟脚本占位或悬空、"
+    "回放 harness 缺失、写域/哈希/格式违规）仍必须判 FAIL。"
+)
+BOOTSTRAP_SKELETON_ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
+    {
+        "ac_id": "TECH-001-AC1",
+        "text": (
+            "生成共享状态/事件契约、数据格式契约、工程骨架与回放测试桩（骨架口径）："
+            "契约完整一致、工程入口有实质逻辑、构建/冒烟脚本非占位且目标存在、"
+            "回放 harness 就位、写域/哈希/格式合规；SYS 业务细节不在本任务审校范围。"
+        ),
+    }
+]
+
+
+def skeleton_review_requirement(requirement_obj: Any) -> Dict[str, Any]:
+    """把 TECH requirement 收窄为骨架审校视图：剥掉 SYS 业务规则注入。
+
+    pack_task_context 的 TECH 分支把每个 SYS 的 business_rules / edge_cases /
+    acceptance_criteria、frame_priority_semantics 与 contract_action_event_mapping
+    全量塞进 requirement，审校 AI 据此按 SYS 全业务规则打回骨架。这里只保留
+    骨架审校需要的契约面：每个 deliverable 的 req_id/title 与 exposed/emitted
+    契约 ID（核对契约完整一致），业务散文一律去掉。非 dict 输入原样返回 {}。
+    """
+    if not isinstance(requirement_obj, dict):
+        return {}
+    narrowed: Dict[str, Any] = {}
+    for key in ("task_id", "scope_tier", "lead_pillars", "runtime_environment_note"):
+        if key in requirement_obj:
+            narrowed[key] = copy.deepcopy(requirement_obj[key])
+    deliverables = requirement_obj.get("system_deliverables")
+    if isinstance(deliverables, list):
+        narrowed["system_deliverables"] = [
+            {
+                "req_id": entry.get("req_id"),
+                "title": entry.get("title"),
+                "exposed_state_ids": copy.deepcopy(entry.get("exposed_state_ids") or []),
+                "emitted_event_ids": copy.deepcopy(entry.get("emitted_event_ids") or []),
+            }
+            for entry in deliverables
+            if isinstance(entry, dict)
+        ]
+    narrowed["review_scope"] = BOOTSTRAP_SKELETON_REVIEW_SCOPE
+    narrowed["review_scope_note"] = BOOTSTRAP_SKELETON_REVIEW_NOTE
+    return narrowed
+
+
+def skeleton_review_context(ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """TECH/bootstrap 审校专用上下文：深拷贝后收窄 requirement 与验收标准。
+
+    只供审校（AI.REVIEW / L2 QA）使用，生产上下文不受影响；调用方必须先以
+    tech/bootstrap 身份为条件，不得对 SYS/INTEG/QA-FINAL 使用。
+    """
+    narrowed = copy.deepcopy(ctx) if isinstance(ctx, dict) else {}
+    narrowed["requirement"] = skeleton_review_requirement(narrowed.get("requirement"))
+    narrowed["acceptance_criteria"] = copy.deepcopy(BOOTSTRAP_SKELETON_ACCEPTANCE_CRITERIA)
+    narrowed.pop("understanding_echo", None)
+    narrowed["review_scope"] = BOOTSTRAP_SKELETON_REVIEW_SCOPE
+    narrowed["review_scope_note"] = BOOTSTRAP_SKELETON_REVIEW_NOTE
+    return narrowed
 
 
 def _max_files_for(task: Optional[TaskRecord], required_files: List[Any]) -> int:

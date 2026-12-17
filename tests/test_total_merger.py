@@ -657,19 +657,24 @@ class TestServiceIdempotencyAndCompletion(ServiceChainFixture):
         self.assertEqual(qa.get("verification_mode"), "mock")
         self.assertEqual(integration.get("state"), "AWAITING_TOTAL_ACCEPTANCE")
 
-        self.cmd("accept_total", approved_by="human_director", actor="human_director",
-                 audit_id=f"audit-{uuid4().hex[:8]}")
+        # mock 证据不可发布：accept 必须被结构化拒绝，状态停在
+        # AWAITING_TOTAL_ACCEPTANCE 且不打 release tag（真 API QA-FINAL
+        # 才可发布；RELEASED 路径在直调类用真实报告对象覆盖）。
+        with self.assertRaises(Exception) as ctx:
+            self.cmd("accept_total", approved_by="human_director", actor="human_director",
+                     audit_id=f"audit-{uuid4().hex[:8]}")
+        details = getattr(ctx.exception, "details", {}) or {}
+        self.assertEqual(details.get("code"), "TOTAL_MOCK_NOT_RELEASABLE",
+                         f"mock accept 拒绝码应为 TOTAL_MOCK_NOT_RELEASABLE: {ctx.exception} {details}")
+        self.assertIn("mock", str(ctx.exception))
         integration = self.integration()
-        self.assertEqual(integration.get("state"), "RELEASED", integration)
+        self.assertEqual(integration.get("state"), "AWAITING_TOTAL_ACCEPTANCE", integration)
         repo = self.total_repo()
         tags = _git(repo, "tag", "--list").splitlines()
-        self.assertIn(f"release/{SPEC}", tags, f"总验收通过应打 tag release/{SPEC}: {tags}")
+        self.assertNotIn(f"release/{SPEC}", tags,
+                         f"mock accept 被拒不得打 tag release/{SPEC}: {tags}")
         final = integration.get("final_delivery") or {}
-        self.assertEqual(final.get("release_tag"), f"release/{SPEC}", final)
-        self.assertIs(
-            (final.get("qa_final_report") or {}).get("release_eligible"), False,
-            "mock accept 允许 RELEASED+tag，但 release_eligible 必须如实为 False",
-        )
+        self.assertFalse(final.get("release_tag"), final)
 
 
 # ---------------------------------------------------------------------------
@@ -955,7 +960,8 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
         self.assertEqual(self.driver.snapshot().get("state"),
                          "AWAITING_TOTAL_ACCEPTANCE")
 
-        # 上帝打回 -> REWORK，改版包重新合流 -> 再次终检 -> RELEASED
+        # 上帝打回 -> REWORK，改版包重新合流 -> 再次终检（mock 仍不可发布，
+        # 注入真实报告对象后才 RELEASED）
         snap = _as_dict(merger.reject_total(
             PROJECT, SPEC, rejected_by="human_director", reason="总验收打回"))
         self.assertEqual(snap.get("state"), "REWORK", snap)
@@ -971,12 +977,47 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
         merger.declare_complete(PROJECT, SPEC, declared_by="human_director")
         report = merger.run_qa_final(PROJECT, SPEC, triggered_by="human_director")
         self.assertTrue(_get(report, "passed"), _as_dict(report))
+        self.assertEqual(_get(report, "verification_mode"), "mock")
+        # mock 终检通过也不可发布：accept 结构化拒绝、状态停在待总验收、无 tag
+        with self.assertRaises(IntegrationError) as ctx:
+            merger.accept_total(PROJECT, SPEC, approved_by="human_director",
+                                audit_id=f"audit-{uuid4().hex[:8]}")
+        self.assertEqual(_error_code(ctx.exception), "TOTAL_MOCK_NOT_RELEASABLE")
+        self.assertIn("mock", str(ctx.exception))
+        self.assertEqual(self.driver.snapshot().get("state"),
+                         "AWAITING_TOTAL_ACCEPTANCE")
+        self.assertNotIn(f"release/{SPEC}",
+                         _git(self.driver.repo(), "tag", "--list").splitlines())
+        # RELEASED 路径覆盖：构造真实模式报告对象（不调真 API）绑定当前 head
+        from se_contracts.integration import QaFinalReport
+
+        real_report = QaFinalReport(
+            project_id=PROJECT, spec_version=SPEC,
+            head_commit=self.driver.head(), passed=True,
+            release_eligible=True, verification_mode="real",
+            blocking_reasons=[], release_blockers=[], upstream_mock_groups=[],
+            triggered_by="human_director",
+        )
+        merger.store.update_integration(
+            PROJECT, SPEC,
+            qa_final_report=real_report.model_dump(mode="json"),
+            state="AWAITING_TOTAL_ACCEPTANCE",
+        )
         final = merger.accept_total(PROJECT, SPEC, approved_by="human_director",
                                     audit_id=f"audit-{uuid4().hex[:8]}")
         self.assertEqual(_get(final, "release_tag"), f"release/{SPEC}")
         self.assertEqual(self.driver.snapshot().get("state"), "RELEASED")
         self.assertIn(f"release/{SPEC}",
                       _git(self.driver.repo(), "tag", "--list").splitlines())
+        tag_commit = _git(self.driver.repo(), "rev-parse", f"release/{SPEC}^{{commit}}")
+        self.assertEqual(tag_commit, self.driver.head())
+        # 已 RELEASED 重复 accept 幂等归档：返回既有交付、tag 不移动
+        again = merger.accept_total(PROJECT, SPEC, approved_by="human_director",
+                                    audit_id=f"audit-{uuid4().hex[:8]}")
+        self.assertEqual(_get(again, "release_tag"), f"release/{SPEC}")
+        self.assertEqual(
+            _git(self.driver.repo(), "rev-parse", f"release/{SPEC}^{{commit}}"),
+            tag_commit, "重复 accept 不得移动 release tag")
         # RELEASED 后再合流新包应被状态冲突拒绝（不许发布后偷改总工程）
         with self.assertRaises(IntegrationError):
             self.driver.merge(self.factory.build(M01_MEDIA))
@@ -991,6 +1032,36 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
         self.assertIn(_error_code(ctx.exception),
                       {"TOTAL_STATE_CONFLICT", "TOTAL_QA_FINAL_NOT_PASSED",
                        "TOTAL_NOT_COMPLETE"})
+
+    def test_live_pool_mock_total_qa_refused_not_silent_fallback(self):
+        """live 池 + mock total_qa：合流/QA 配置被拒绝，不产生 mock 证据。"""
+        from execution_plane.ai import Roster
+        from execution_plane.total_verify import is_mock_qa_config
+        from se_contracts.integration import IntegrationError
+
+        # 真实模型名不得洗白 mock adapter/provider/pool 标记
+        self.assertTrue(is_mock_qa_config(
+            {"adapter": "api", "provider": "mock", "model": "deepseek-v4-pro"}))
+        self.assertTrue(is_mock_qa_config(
+            {"adapter": "api", "provider": "compatible",
+             "model": "deepseek-v4-pro", "pool_mode": "mock"}))
+        self.assertFalse(is_mock_qa_config(
+            {"adapter": "api", "provider": "compatible",
+             "model": "deepseek-v4-pro", "pool_mode": "live",
+             "effective_mode": "live", "mode": "api"}))
+
+        live_cfg = Roster.defaults().total_qa_config()
+        self.assertTrue(live_cfg.get("mock_blocked_in_live"), live_cfg)
+        driver = MergerDriver(self, self.root / "live_blocked_state", self.factory,
+                              qa_config=live_cfg)
+        pkg = self.factory.build(BOOT)
+        driver.submit(pkg)
+        with self.assertRaises(IntegrationError) as ctx:
+            driver.run_merge(pkg)
+        self.assertEqual(_error_code(ctx.exception), "TOTAL_QA_CONFIG_UNAVAILABLE")
+        self.assertIn("mock", str(ctx.exception))
+        # 包未被 mock 验证合入：无 MERGED、head 不前进到候选
+        self.assertFalse(driver.counts().get("merged"), driver.counts())
 
 
 class TestHumanApprovalHold(DirectMergerFixture):
@@ -1231,7 +1302,15 @@ class TestArchitectureGuards(unittest.TestCase):
             self.skipTest("C 未集成：Roster 尚无 total_qa 角色")
         defaults = Roster.defaults()
         self.assertEqual(defaults.total_qa.adapter, "mock",
-                         "total_qa 默认应为 mock（不擅自启用付费调用）")
+                         "total_qa 默认是 mock 占位（未配置，不擅自启用付费调用）")
+        # live 模式下 mock 占位不得静默回落为 QA 证据：配置被标记拒绝，
+        # 总合流器据此拒绝合流/终检；显式 mock（force_mock）才放行替身。
+        live_cfg = defaults.total_qa_config()
+        self.assertTrue(live_cfg.get("mock_blocked_in_live"), live_cfg)
+        self.assertEqual(live_cfg.get("pool_mode"), "live", live_cfg)
+        mock_cfg = defaults.total_qa_config(force_mock=True)
+        self.assertFalse(mock_cfg.get("mock_blocked_in_live"), mock_cfg)
+        self.assertEqual(mock_cfg.get("pool_mode"), "mock", mock_cfg)
         models = defaults.models()
         self.assertIn("total_qa", models, "Roster.models() 应含 total_qa（共 11 角色）")
         self.assertEqual(len(models), 11,

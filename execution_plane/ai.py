@@ -300,12 +300,15 @@ class Producer(Model):
 def default_total_qa() -> Model:
     """Default total-merger independent QA slot (scheme §3.3/§11.2).
 
-    Mock by default (verification_mode is labelled mock and never
-    release-eligible); the model name is prefilled with the recommended
-    live pick so switching live is an adapter/provider/base-url change only.
-    ``deepseek-v4-pro`` differs from the recommended merge model
-    (``kimi-k2.7-code``), satisfying the independence rule below.  The key
-    is referenced by environment-variable name only, never stored here.
+    Mock placeholder = "not configured yet", not a usable live fallback:
+    in a live roster ``total_qa_config`` flags it ``mock_blocked_in_live``
+    and the total merger refuses merge/QA-FINAL until a real adapter is
+    configured (mock evidence can never release). The model name is
+    prefilled with the recommended live pick so switching live is an
+    adapter/provider/base-url change only. ``deepseek-v4-pro`` differs from
+    the recommended merge model (``kimi-k2.7-code``), satisfying the
+    independence rule below. The key is referenced by environment-variable
+    name only, never stored here.
     """
     return Model(
         adapter="mock",
@@ -392,10 +395,13 @@ class Roster(Policy):
     def effective_mode(self) -> str:
         """Unified ``live``/``mock`` mode actually in force for this roster.
 
-        ``total_qa`` is excluded: it defaults to mock while production runs
-        live, and its evidence is labelled separately via
-        ``verification_mode`` / ``release_eligible`` (anti false-green).
-        Counting it here would flip every live roster to mock.
+        ``total_qa`` is excluded from the *production* pool mode: an
+        unconfigured (mock placeholder) QA slot must not flip live
+        production to mock. It is not a silent fallback either -- in live
+        mode a mock total_qa is flagged ``mock_blocked_in_live`` by
+        ``total_qa_config`` and merge/QA-FINAL refuse to run on it, and
+        mock QA evidence is labelled via ``verification_mode`` /
+        ``release_eligible`` and can never be accepted/released.
         """
         if self.mode == "mock":
             return "mock"
@@ -466,11 +472,23 @@ class Roster(Policy):
         """
         agent = self.total_qa
         mock = bool(force_mock or self.mode == "mock" or agent.adapter == "mock")
+        # Live pool + mock QA slot = unconfigured placeholder, not an
+        # implicit downgrade: flag it so the total merger refuses
+        # merge/QA-FINAL instead of silently producing mock evidence.
+        # Explicit mock (force_mock / roster mode=mock, e.g. unit tests)
+        # stays allowed and is labelled mock downstream.
+        blocked = bool(not force_mock and self.mode == "live" and agent.adapter == "mock")
         return {
             "role": "total_qa",
             "mode": "mock" if mock else "api",
-            "pool_mode": "mock" if mock else "live",
+            "pool_mode": "mock" if (force_mock or self.mode == "mock") else "live",
             "effective_mode": "mock" if mock else "live",
+            "mock_blocked_in_live": blocked,
+            "blocked_reason": (
+                "live 模式下 total_qa 仍为 mock（未配置真实 QA）；"
+                "请为 total_qa 配置真实 API adapter/provider/model 后再合流/终检，"
+                "mock 证据不可发布。"
+            ) if blocked else "",
             "adapter": agent.adapter,
             "provider": agent.provider,
             "runtime": agent.adapter,

@@ -330,9 +330,12 @@ class ModelPool:
         """
         if self.mode == "mock":
             return "mock"
-        # total_qa is exempt: it defaults to mock while production runs
-        # live, and QA evidence is labelled via verification_mode /
-        # release_eligible instead of flipping the whole pool to mock.
+        # total_qa is exempt from the production pool mode only: its mock
+        # placeholder (unconfigured) must not flip live production to mock.
+        # It is never a silent live fallback -- execution refuses merge/
+        # QA-FINAL on a live pool with a mock total_qa, QA evidence is
+        # labelled via verification_mode / release_eligible, and mock
+        # evidence can never be accepted/released.
         return "mock" if any(
             slot.is_mock for role, slot in self.slots.items() if role != "total_qa"
         ) else "live"
@@ -370,8 +373,11 @@ class ModelPool:
                     {"key": role, "role": slot.role},
                 )
             if role == "total_qa":
-                # Exempt from live-pool mock ban (see effective_mode);
-                # adapter legality still checked.
+                # Exempt from the live-pool mock ban at save/load time so a
+                # persisted roster with the unconfigured mock placeholder
+                # stays loadable/configurable (see effective_mode); adapter
+                # legality still checked. Execution-time refusal lives in
+                # Roster.total_qa_config + the total merger.
                 slot.validate("mock")
             else:
                 slot.validate(self.mode)
@@ -637,8 +643,10 @@ def to_l3_roster(pool: ModelPool) -> Dict[str, Any]:
         "reviewers": reviewers,
         "dispatch": tail.get("dispatch", _slot_to_model(ModelSlot(role="dispatch"))),
         "merge": tail.get("merge", _slot_to_model(ModelSlot(role="merge"))),
-        # total_qa defaults to mock (deepseek-v4-pro pick) until configured
-        # live; roundtrip must preserve a configured live slot verbatim.
+        # total_qa defaults to the mock placeholder (deepseek-v4-pro pick)
+        # until configured live -- unusable for live merge/QA-FINAL, never
+        # release evidence; roundtrip must preserve a configured live slot
+        # verbatim.
         "total_qa": tail.get(
             "total_qa",
             {

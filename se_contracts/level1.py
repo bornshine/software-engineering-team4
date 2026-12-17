@@ -281,6 +281,10 @@ def run_level1_checks(
                 main_txt = (workdir / "game/src/main.js").read_text(encoding="utf-8", errors="replace")
                 if len(main_txt) < 500 or "该文件仅在缺失时生成" in main_txt:
                     tech_errors.append("game/src/main.js 过小或仍为引擎插件空壳模板。")
+            if engine_id == "html5-web" and (workdir / "game/index.html").is_file():
+                index_txt = (workdir / "game/index.html").read_text(encoding="utf-8", errors="replace")
+                if "./src/main.js" not in index_txt:
+                    tech_errors.append("game/index.html 未引用 ./src/main.js（骨架入口接线缺失）。")
             if engine_id not in ("html5-web", "godot4-2d"):
                 entry_candidates = [workdir / "game/src/main.ts", workdir / "game/src/main.js"]
                 if not any(p.is_file() and p.stat().st_size >= 500 for p in entry_candidates):

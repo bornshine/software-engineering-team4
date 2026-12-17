@@ -934,11 +934,15 @@ const executionBoard = (() => {
     } else if (integ.state === "QA_FINAL_RUNNING") {
       ops = `<p class="exec-note">终检运行中，完成后进入总验收。</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div>`;
     } else if (integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
-      ops = `<div class="exec-actions">
+      // Mock 证据不可发布：只有真 API QA-FINAL（real + release_eligible）
+      // 才给总验收通过入口；mock 停在此处，须配真实 total_qa 重跑终检。
+      const releasable = Boolean(qa && qa.passed && qa.verification_mode === "real" && qa.release_eligible);
+      ops = (releasable ? `<div class="exec-actions">
           ${input("approved_by", "总验收批准人", "human_director")}
           ${input("accept_audit_id", "审计编号（可空，自动生成）", "")}
           ${btn("accept_total")}
-        </div>
+        </div>` : `<p class="exec-note">当前终检为 Mock 证据（不可发布）：请配置真实 total_qa 并以真 API 重跑终检（QA-FINAL），真实证据通过后才能总验收发布。</p>
+        <div class="exec-actions">${btn("run_qa_final", "", true)}</div>`) + `
         <div class="exec-actions">
           ${input("rejected_by", "打回人", "human_director")}
           ${input("reject_reason", "打回原因（必填）", "")}

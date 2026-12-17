@@ -26,10 +26,13 @@ protocol's docstrings plus the frozen conventions:
   for god (lower-the-bar / abandon), never emit a CR.
 - ``require_human_approval=True`` holds a verified candidate at
   promotion_pending until ``approve_merge``; default auto fast-forwards.
-- ``accept_total`` on a mock QA-FINAL report (release_eligible=False) is
-  allowed and tags RELEASED -- a deliberate test/debug policy, recorded
-  honestly in the final delivery's report fields; a real report must be
-  passed *and* release_eligible. (Coordinator: flag for god's awareness.)
+- Mock is a unit-test/debug double only. ``accept_total`` requires a
+  real-API QA-FINAL report (passed, verification_mode="real",
+  release_eligible=True) to reach RELEASED + tag; mock evidence parks at
+  AWAITING_TOTAL_ACCEPTANCE and accept is refused with
+  ERR_TOTAL_MOCK_NOT_RELEASABLE. A live pool whose total_qa slot is still
+  mock is refused at merge/QA-FINAL time (ERR_TOTAL_QA_CONFIG_UNAVAILABLE)
+  instead of silently falling back to mock evidence.
 - Revision packages replace in a new commit (old exclusive files deleted,
   connectors regenerated, full verification); the old package becomes
   SUPERSEDED and merged downstream groups (depends_on closure) go DIRTY
@@ -60,8 +63,10 @@ from se_contracts.integration import (
     CHECK_VERSION,
     ERR_BASE_CHANGED,
     ERR_TOTAL_DIRTY_PACKAGES,
+    ERR_TOTAL_MOCK_NOT_RELEASABLE,
     ERR_TOTAL_NOT_COMPLETE,
     ERR_TOTAL_PACKAGE_NOT_FOUND,
+    ERR_TOTAL_QA_CONFIG_UNAVAILABLE,
     ERR_TOTAL_QA_FINAL_NOT_PASSED,
     ERR_TOTAL_STATE_CONFLICT,
     ERR_WORKTREE_CREATE,
@@ -105,6 +110,12 @@ from se_contracts.schemas import (
     StateEventsContract,
 )
 
+from .total_adapter import (
+    ALLOWED_DELEGATED_TARGET_BRANCH,
+    build_merge_audit_receipt,
+    is_delegated,
+    validate_merge_audit_receipt,
+)
 from .total_store import TotalStore, utc_now_iso
 from .total_verify import (
     GENERATED_PATHS,
@@ -221,14 +232,42 @@ class TotalMerger:
         return GitSandbox(self.repo_path(project_id, spec_version))
 
     def _qa_config(self) -> Optional[Dict[str, Any]]:
+        """Resolve QA config, refusing any live->mock silent fallback.
+
+        Provider failure raises (never falls back to a static/absent config
+        that would quietly become mock evidence), and a config that declares
+        a live pool while marking QA as mock (unconfigured mock total_qa
+        slot) is refused outright. Explicit mock -- no config at all (unit
+        tests constructing the merger directly) or a config declaring
+        pool_mode=mock -- stays allowed and is labelled mock downstream.
+        """
         if self.qa_config_provider is not None:
             try:
-                provided = self.qa_config_provider()
-            except Exception as exc:  # provider failure must not fake real QA
-                logger.warning("qa_config_provider failed, falling back to static config: %s", exc)
-                return self.qa_config
-            return provided
-        return self.qa_config
+                config = self.qa_config_provider()
+            except IntegrationError:
+                raise
+            except Exception as exc:
+                raise IntegrationError(
+                    ERR_TOTAL_QA_CONFIG_UNAVAILABLE,
+                    f"total_qa 配置读取失败，拒绝回落 mock 证据：{exc}",
+                    {"reason": "qa_config_provider_failed"},
+                ) from exc
+        else:
+            config = self.qa_config
+        if isinstance(config, dict) and config:
+            pool_mode = str(config.get("pool_mode") or "").strip().lower()
+            if config.get("mock_blocked_in_live") or (
+                pool_mode == "live" and is_mock_qa_config(config)
+            ):
+                raise IntegrationError(
+                    ERR_TOTAL_QA_CONFIG_UNAVAILABLE,
+                    str(config.get("blocked_reason") or "")
+                    or "live 模式下 total_qa 仍为 mock（未配置真实 QA）；"
+                    "请为 total_qa 配置真实 API 后再合流/终检，mock 证据不可发布。",
+                    {"reason": "mock_total_qa_in_live", "pool_mode": pool_mode or "live",
+                     "adapter": config.get("adapter"), "model": config.get("model")},
+                )
+        return config
 
     def _emit(self, project_id: str, spec_version: str, event_type: str, payload: Dict[str, Any]) -> None:
         body = {"source": TOTAL_EVENT_SOURCE, **payload}
@@ -513,6 +552,12 @@ class TotalMerger:
         }
         if outcome.requirement_defects:
             data["requirement_defects"] = outcome.requirement_defects
+        if getattr(outcome, "delegation_evidence", None):
+            # v6 delegated self-check evidence, persisted with the receipt
+            # so the audit receipt can be minted at publish time (and
+            # after a restart / human-approval hold).
+            data["verification_evidence"] = outcome.delegation_evidence
+            data["delegation_evidence_sha256"] = outcome.delegation_evidence_sha256
         return MergeReceipt(**data)
 
     @staticmethod
@@ -1042,8 +1087,17 @@ class TotalMerger:
                     attempt=int(row.get("attempt") or 0) + 1,
                 )
                 raise
+            failure_evidence = dict(exc.evidence or {})
+            v6 = ((row.get("payload") or {}).get("group_entry") or {}).get("v6") or {}
+            if is_delegated(v6):
+                # Delegated merge conflict: stop and report, never force.
+                failure_evidence.setdefault("delegation_error", "MERGE_CONFLICT")
+                failure_evidence.setdefault(
+                    "conflicting_paths",
+                    failure_evidence.get("paths") or failure_evidence.get("files") or [],
+                )
             failure = PackageFailure(
-                code=exc.code, detail=str(exc), evidence=dict(exc.evidence or {})
+                code=exc.code, detail=str(exc), evidence=failure_evidence
             )
             receipt = receipt.model_copy(
                 update={
@@ -1081,6 +1135,70 @@ class TotalMerger:
         if approved_by:
             extra["approved_by"] = approved_by
             extra["audit_id"] = audit_id
+        # v6 delegated delivery: the merge has landed, so mint the
+        # merge-audit-receipt now (it needs the merged commit/tree).
+        # The total baseline repo keeps its internal ``main`` checkout;
+        # refs/heads/bornshinenew is pointed at the merged commit so
+        # the receipt's target_branch names a real reachable branch in
+        # this repo.  Nothing is pushed and GitHub main is never touched.
+        group_entry = (row.get("payload") or {}).get("group_entry") or {}
+        v6 = group_entry.get("v6") or {}
+        if v6:
+            policy = v6.get("delegation") or {}
+            extra["delegation"] = {
+                "effective_mode": policy.get("effective_mode"),
+                "target_branch": policy.get("target_branch"),
+                "directive_target_branch": policy.get("directive_target_branch"),
+                "refused": bool(policy.get("refused")),
+                "refusal_code": policy.get("refusal_code"),
+                "refusal_reason": policy.get("refusal_reason"),
+            }
+        if is_delegated(v6):
+            evidence = extra.get("verification_evidence")
+            try:
+                if not isinstance(evidence, dict):
+                    raise ValueError("verification_evidence 缺失（旧包/未走委托自检）")
+                audit_receipt = build_merge_audit_receipt(
+                    v6=v6, group_id=row["group_id"],
+                    candidate_id=row.get("candidate_id"),
+                    task_ids=v6.get("task_ids") or group_entry.get("task_ids") or [],
+                    integration_base=row.get("integration_base") or "",
+                    git_commit_sha=row.get("candidate_commit") or "",
+                    git_tree_sha=row.get("candidate_tree") or "",
+                    merged_at=merged_at,
+                    verification_evidence=evidence,
+                )
+                audit = validate_merge_audit_receipt(
+                    audit_receipt, evidence, group_id=row["group_id"],
+                    authorization_id=v6.get("authorization_id"),
+                    revision_seq=v6.get("revision_seq"),
+                    task_ids=audit_receipt["task_ids"],
+                    candidate_id=row.get("candidate_id"),
+                    manifest_sha256=v6.get("artifact_manifest_sha256"),
+                )
+                if not audit["valid"]:
+                    raise ValueError("回执自审未通过：" + "；".join(audit["errors"]))
+            except ValueError as exc:
+                # Merged but not receiptable: say so explicitly; L2 falls
+                # back to the legacy E8 gate on a receipt-less delivery.
+                extra["delegation"] = {
+                    **extra.get("delegation", {}),
+                    "receipt_status": "not_generated",
+                    "receipt_error": str(exc),
+                }
+                extra.pop("merge_audit_receipt", None)
+            else:
+                git._run_git([
+                    "update-ref",
+                    f"refs/heads/{ALLOWED_DELEGATED_TARGET_BRANCH}",
+                    row["candidate_commit"],
+                ])
+                extra["merge_audit_receipt"] = audit_receipt
+                extra["verification_evidence"] = evidence
+                extra["delegation"] = {
+                    **extra.get("delegation", {}),
+                    "receipt_status": "generated",
+                }
         row = self.store.update_package(
             project_id, spec_version, row["group_id"], row["package_sha256"],
             status=TotalPackageStatus.MERGED.value, promotion_pending=False,
@@ -1098,12 +1216,13 @@ class TotalMerger:
                 project_id, spec_version, row["group_id"], row["package_sha256"],
                 receipt={**receipt.model_dump(mode="json"), **extra},
             )
-            receipt = MergeReceipt.model_validate({**receipt.model_dump(mode="json"), **extra})
+        receipt = MergeReceipt.model_validate({**receipt.model_dump(mode="json"), **extra})
         self._emit(
             project_id, spec_version, EVENT_TOTAL_PACKAGE_MERGED,
             {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
              "candidate_commit": row.get("candidate_commit"), "merged_at": merged_at,
-             "approved_by": approved_by, "dirty_groups": bookkeeping["dirty_groups"]},
+             "approved_by": approved_by, "dirty_groups": bookkeeping["dirty_groups"],
+             "delegation_receipt": bool(extra.get("merge_audit_receipt"))},
         )
         return receipt
 
@@ -1196,6 +1315,12 @@ class TotalMerger:
                 }
             )
             extra = dict(receipt.model_extra or {})
+            # The original delegated audit receipt stays authoritative
+            # for the original merge commit; reverify does not re-mint.
+            for key in ("merge_audit_receipt", "verification_evidence", "delegation"):
+                original_extra = dict(original_receipt.model_extra or {}) if original_receipt else {}
+                if key in original_extra and key not in extra:
+                    extra[key] = original_extra[key]
             extra["reverified_at"] = reverified_at
             extra["reverify_base"] = outcome.integration_base
             self.store.update_package(
@@ -1372,6 +1497,10 @@ class TotalMerger:
                      "merged_count": merged_count},
                 )
             self._raise_if_blocked(project_id, spec_version, "run_qa_final")
+            # Refuse live->mock QA fallback before any state change, so a
+            # blocked config leaves the integration untouched (not stuck in
+            # QA_FINAL_RUNNING).
+            self._qa_config()
             self.store.update_integration(
                 project_id, spec_version,
                 state=TotalIntegrationState.QA_FINAL_RUNNING.value,
@@ -1521,10 +1650,11 @@ class TotalMerger:
             blocking.append("l2_qa_not_passed")
         if is_mock:
             release_blockers.append("mock_mode_not_release_eligible")
-            notes.append("mock_mode_debug_verification: passed 仅用于调试，不可发布（release_eligible=False）")
+            notes.append("mock_mode_debug_verification: passed 仅为单元测试/调试替身证据，不可发布（release_eligible=False）")
             notes.append(
-                "accept_policy: mock 报告允许 accept_total 到 RELEASED+tag（测试/调试口径，"
-                "final_delivery 如实带 verification_mode/release_eligible）；real 报告须 passed 且 release_eligible。"
+                "accept_policy: mock 报告最多停在 AWAITING_TOTAL_ACCEPTANCE，accept_total 必须拒绝"
+                "（TOTAL_MOCK_NOT_RELEASABLE）；发布须真 API QA-FINAL 报告 passed 且 "
+                "verification_mode=real 且 release_eligible=True。"
             )
         if upstream_mock_groups:
             mark_mock_only("upstream_mock_verification:" + ",".join(upstream_mock_groups[:4]))
@@ -1741,17 +1871,42 @@ class TotalMerger:
                      "head_commit": head_commit,
                      "passed": report.passed if report else None},
                 )
-            if report.verification_mode == "real" and not report.release_eligible:
+            if report.verification_mode != "real" or report.upstream_mock_groups:
+                # Mock evidence is a unit-test/debug double only: it parks at
+                # AWAITING_TOTAL_ACCEPTANCE and can never RELEASE or tag.
+                raise IntegrationError(
+                    ERR_TOTAL_MOCK_NOT_RELEASABLE,
+                    "mock QA-FINAL 证据不可发布，不能总验收；"
+                    "须配置真实 total_qa 并以真 API 重跑 QA-FINAL"
+                    "（verification_mode=real 且 release_eligible=True）后再 accept。",
+                    {"verification_mode": report.verification_mode,
+                     "release_eligible": report.release_eligible,
+                     "release_blockers": report.release_blockers,
+                     "upstream_mock_groups": report.upstream_mock_groups,
+                     "state": row.get("state"), "head_commit": head_commit},
+                )
+            if not report.release_eligible or report.release_blockers:
                 raise IntegrationError(
                     ERR_TOTAL_QA_FINAL_NOT_PASSED,
                     "真实模式 QA-FINAL 报告不可发布（release_eligible=False），不能总验收。",
-                    {"release_blockers": report.release_blockers},
+                    {"release_blockers": report.release_blockers,
+                     "verification_mode": report.verification_mode,
+                     "release_eligible": report.release_eligible},
                 )
-            # Mock report: accept allowed by frozen debug policy; the delivery
-            # carries verification_mode/release_eligible honestly.
             tag = release_tag_for(spec_version)
             git = self._git(project_id, spec_version)
-            run_git(git, ["tag", "-f", tag, head_commit or "HEAD"])
+            # Never move an existing release tag: same target is a no-op,
+            # a different target is a conflict for a human to resolve.
+            ok, existing = git._run_git(["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
+            existing = existing.strip() if ok else ""
+            if existing and head_commit and existing != head_commit:
+                raise IntegrationError(
+                    ERR_TOTAL_STATE_CONFLICT,
+                    f"release tag {tag} 已存在且指向 {existing[:12]}，拒绝移动到 {head_commit[:12]}。",
+                    {"release_tag": tag, "tag_commit": existing, "head_commit": head_commit},
+                )
+            if not existing:
+                run_git(git, ["tag", tag, head_commit or "HEAD"])
             delivery = self._build_final_delivery(
                 project_id, spec_version, release_tag=tag
             )
@@ -1996,6 +2151,22 @@ class TotalMerger:
 
     def is_merged(self, project_id: str, spec_version: str, group_id: str) -> bool:
         return group_id in self.merged_groups(project_id, spec_version)
+
+    def package_receipt(
+        self, project_id: str, spec_version: str, group_id: str,
+        package_sha256: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Stored MergeReceipt dict (incl. v6 audit receipt extras), if any."""
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        _validate_id(group_id, "group_id")
+        if package_sha256:
+            row = self.store.get_package(project_id, spec_version, group_id, package_sha256)
+        else:
+            row = self.store.find_package(project_id, spec_version, group_id)
+        if not row or not isinstance(row.get("receipt"), dict):
+            return None
+        return dict(row["receipt"])
 
     def head_commit(self, project_id: str, spec_version: str) -> Optional[str]:
         _validate_id(project_id, "project_id")

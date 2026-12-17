@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -19,7 +20,12 @@ from typing import Optional, Tuple
 from uuid import UUID, uuid4
 
 from se_contracts.budget import BudgetGuard
-from se_contracts.context import pack_task_context
+from se_contracts.context import (
+    BOOTSTRAP_SKELETON_REVIEW_NOTE,
+    BOOTSTRAP_SKELETON_REVIEW_SCOPE,
+    pack_task_context,
+    skeleton_review_context,
+)
 from se_contracts.integration import (
     EVENT_QA_FINAL_COMPLETED,
     EVENT_TOTAL_ACCEPTED,
@@ -99,6 +105,60 @@ REVIEW_INSTRUCTIONS = (
     "断言逻辑错误、违反禁用项）时才判 FAIL，并在 reason 中先给出失败原因与可执行的修改建议（指明文件与位置）。"
     '返回 JSON：{"passed": true 或 false, "reason": "FAIL 时为失败原因/缺陷与修改建议；PASS 时为可核对依据"}。'
 )
+#: bootstrap/TECH-001 专用审校提示：通用静态审阅 + 骨架口径。仅 tech 工种使用，
+#: SYS/INTEG/QA-FINAL 仍用上面的 REVIEW_INSTRUCTIONS 全量业务审，一字不改。
+#: 配套 review_input.task 经 skeleton_review_context 剥掉 SYS 业务规则注入
+#: （requirement.system_deliverables 的 business_rules 等），双保险防骨架被
+#: SYS 规则打回；骨架本身不合格仍 FAIL（见 NOTE 末句）。
+BOOTSTRAP_REVIEW_INSTRUCTIONS = REVIEW_INSTRUCTIONS + BOOTSTRAP_SKELETON_REVIEW_NOTE
+#: bootstrap/TECH-001 专用生产提示（骨架口径，老大拍板）：与上面的骨架审校
+#: 同口径。生产上下文仍带 system_deliverables 全文供核对契约面，但提示明令
+#: SYS 业务实现不在 TECH-001 范围，避免生产者为凑 SYS 规则堆代码、拉长
+#: 真 API 耗时乃至超时。SYS 生产提示（_produce 内 replay_rules 全量硬要求）
+#: 一字不变，只改下发条件：TECH 走本常量，SYS 走原全量文本。
+BOOTSTRAP_TECH_PRODUCE_RULES = (
+    "硬性要求（bootstrap/TECH-001 骨架口径，必须全部满足）：本任务只搭工程骨架，不实现 SYS 业务。"
+    "上下文 requirement.system_deliverables 中的 business_rules/edge_cases/acceptance_criteria、"
+    "frame_priority_semantics 与 contract_action_event_mapping 仅供核对契约面（契约 ID 与归属），"
+    "不是本任务的实现清单；本骨架口径优先于上下文中与 SYS 业务实现相关的表述。"
+    "具体玩法事件处理、同帧并发优先级、业务日志、数值结算/钳位、阶段前置校验、胜负/终局判定等 "
+    "SYS 业务实现明确不在 TECH-001 范围内，由后续 SYS 任务完成；不要为凑 SYS 规则堆代码、"
+    "不要预写各 SYS 的系统逻辑，也不要在构建/冒烟/回放测试里断言 SYS 业务结果。"
+    "previous_feedback 中要求补 SYS 业务实现的部分按本口径不适用，其中指出骨架缺陷的必须逐条修复。"
+    "1. 契约完整一致：共享状态/事件/数据格式契约必须完整且自洽——state_event_contract 与 "
+    "requirement.system_deliverables 各条的 exposed_state_ids/emitted_event_ids 逐项对齐"
+    "（ID、value_type、owner_req/req_id 归属一致），只使用契约内 ST_/EVT_/IN_ 标识符、严禁自造 ID；"
+    "tech_profile_excerpt/output_contract 要求的数据格式契约文件（如 YAML schema）必须真实可解析、"
+    "位于授权写域内，字段/类型/取值范围/默认值与契约一致。"
+    "契约面声明与占位接线就位：在入口或契约模块中以数据结构声明全部 exposed_state_ids/"
+    "emitted_event_ids 及其归属，留出后续 SYS 接入点（契约注册表、初始状态形状、事件通道）；"
+    "占位接线只做声明与通道形状，不写业务分支、不做数值结算。"
+    "2. 工程入口有实质逻辑：output_contract.required_files 全部交付；入口（按所选引擎的 "
+    "index.html/main.tscn 与 main.js/main.ts/main.gd）非空壳/非占位，含真实初始化、渲染或场景装配、"
+    "输入监听与主循环/帧推进骨架，能独立启动到初始画面/初始状态；不要求可玩玩法。"
+    "html5-web 选型时 game/index.html 必须以 script 标签引用 ./src/main.js（入口接线，冒烟硬查）。"
+    "3. 构建/冒烟可跑：game/package.json 的 scripts.build/scripts.test（及 runtime_harness 声明的"
+    "骨架脚本）目标文件必须真实存在、非 echo/占位命令、离线可直接执行成功"
+    "（仅用 Node 内置能力或引擎无头能力，不依赖未安装的第三方包或网络下载）；"
+    "脚本必须真实读取/校验产物（解析 package.json 与契约文件、检查必需文件存在且非空、"
+    "入口可加载/语法合法），校验失败以非零退出码结束；冒烟只断言骨架事实"
+    "（文件齐全、契约 ID 齐全一致、入口可初始化、回放 harness 可被调用）。"
+    "4. 回放 harness 就位：按 output_contract.required_files 与 runtime_harness 交付回放 harness/"
+    "回放测试桩，能读取 scenario/v1 形状（initial_state/steps/actions/expect）、按 frame 收集 "
+    "input/inject_event 并驱动占位接线、输出状态与事件形状；只要求通道与形状正确、"
+    "在占位接线下可运行，不要求 SYS 场景断言通过、不实现事件业务语义；"
+    "不得伪造回放结果或硬编码命中 expect。骨架代码与脚本保持确定性：禁止出现 Date.now、new Date、"
+    "Math.random、performance.now、crypto.randomUUID 字面量，序号/ID 由输入或固定种子推导；"
+    "排序用数值型 seq/timestamp 并带稳定并列规则，禁止 localeCompare。"
+    "5. 写域/格式合规：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径（正斜杠）、"
+    "位于授权写域内、路径不得重复（含大小写重复），禁止绝对路径、盘符、反斜杠；"
+    "JSON/YAML 必须可解析，被引用的文件与脚本目标必须真实存在、不悬空；"
+    "若使用 TypeScript，遵循上下文运行时约束（仅导入类型用 import type、import 位于文件顶部、"
+    "不用 enum/namespace 等需转译语法）；产物文件禁止出现 placeholder、占位、TODO、未实现等字样，"
+    "占位接线用明确的契约声明与接入点命名表达。"
+    "输出前逐条自检以上骨架要求与 previous_feedback 中的骨架缺陷，全部满足后再返回；"
+    "不得返回占位、摘录、省略号或不完整文件。宁可骨架精炼完整，不要为 SYS 业务扩产文件。"
+)
 #: 领取租约必须覆盖「生产模型调用 + 验收模型调用」的最坏耗时，
 #: 否则 submit 在模型返回后复核 claim 时会误报「领取凭证已过期」。
 CLAIM_SECONDS = max(720, MAX_CALL_TIMEOUT * 2 + 60)
@@ -114,7 +174,8 @@ TOTAL_ACTIONS = frozenset(
 #: rather than tech-rejections with rework adjudication.
 TOTAL_RAISED_CONFLICT_CODES = frozenset(
     {"TOTAL_STATE_CONFLICT", "TOTAL_PACKAGE_NOT_FOUND", "INTEGRATION_OWNER_DISABLED",
-     "TOTAL_NOT_COMPLETE", "TOTAL_DIRTY_PACKAGES", "TOTAL_QA_FINAL_NOT_PASSED"}
+     "TOTAL_NOT_COMPLETE", "TOTAL_DIRTY_PACKAGES", "TOTAL_QA_FINAL_NOT_PASSED",
+     "TOTAL_MOCK_NOT_RELEASABLE", "TOTAL_QA_CONFIG_UNAVAILABLE"}
 )
 
 
@@ -317,7 +378,8 @@ class ExecutionService:
                  e8_check_config=None, force_mock=False, e8_adapter=None, guard=None,
                  review_excerpt_limit=None, review_total_budget=None,
                  total_merger=None, integration_owner=INTEGRATION_OWNER_EXECUTION,
-                 total_merge_require_human_approval=False):
+                 total_merge_require_human_approval=False,
+                 delegation_target_branch=None):
         state_root.mkdir(parents=True, exist_ok=True)
         self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
@@ -332,6 +394,15 @@ class ExecutionService:
             raise ValueError(f"integration_owner must be one of {sorted(INTEGRATION_OWNERS)}")
         self.integration_owner = integration_owner
         self.total_merge_require_human_approval = bool(total_merge_require_human_approval)
+        # v6 delegated delivery hard boundary: self-merge is allowed
+        # only with an explicit target_branch="bornshinenew" here (or
+        # SE_DELEGATION_TARGET_BRANCH).  Unset/other values refuse
+        # delegated mode and fall back to legacy E8 -- never main.
+        self.delegation_target_branch = (
+            str(delegation_target_branch).strip()
+            if delegation_target_branch
+            else (os.environ.get("SE_DELEGATION_TARGET_BRANCH") or "").strip() or None
+        )
         self._total_merger = total_merger
         self._total_merger_unavailable = False
         self._total_merger_lock = threading.RLock()
@@ -687,10 +758,12 @@ class ExecutionService:
     # Normalized merger inputs come from the adaptation layer
     # (execution_plane/total_adapter.py): the merger core must not depend
     # on the orchestration -> execution handoff shape.
-    @staticmethod
-    def _total_group_entry(plan, group) -> dict:
+    def _total_group_entry(self, plan, group) -> dict:
         from .total_adapter import build_group_entry
-        return build_group_entry(plan, group)
+        return build_group_entry(
+            plan, group,
+            configured_target_branch=self.delegation_target_branch,
+        )
 
     @staticmethod
     def _total_artifacts(group) -> dict:
@@ -1003,13 +1076,22 @@ class ExecutionService:
                 group["remote_context_sha256"] = self._remote_context(session)
                 group["v2_remote_grant"] = True
             else:
-                require(stable_json_sha256(payload.get("manifest")) == stable_json_sha256(group["manifest"])
+                from .total_adapter import strip_manifest_v3_keys
+                require(stable_json_sha256(strip_manifest_v3_keys(payload.get("manifest")))
+                        == stable_json_sha256(group["manifest"])
                         and attachment == self._grant_fields(authorized_context, group, entry),
                         "E1 规格、计划修订、契约或写域不一致。")
                 group["remote_context_sha256"] = attachment["context_sha256"]
             if replaced_group is not None:
                 self._apply_rework_carryover(group, replaced_group)
             self._merge_guidance_notes(group, attachment)
+            # new-SE v6: parse + persist the four E1 top-level directives
+            # (plan v3 manifest extras included).  Absent directives ->
+            # group carries no "v6" key and legacy behaviour is unchanged.
+            from .total_adapter import parse_e1_directives
+            self._apply_v6_directives(
+                group, parse_e1_directives(payload, attachment), session
+            )
             plan["dispatched"][gid] = group
         else:
             require(group is not None and sequence > group.get("remote_event_seq", 0)
@@ -1610,7 +1692,21 @@ class ExecutionService:
                         if group["group_id"] in merged:
                             # Crash window: merger fast-forwarded but the plan
                             # save never landed.  Promote the projection;
-                            # receipt fields already on delivery are kept.
+                            # receipt fields already on delivery are kept,
+                            # and a v6 audit receipt is backfilled from the
+                            # merger store so delivered can still be emitted.
+                            if merger is not None and hasattr(merger, "package_receipt"):
+                                stored = merger.package_receipt(
+                                    key[0], key[1], group["group_id"],
+                                    delivery.get("package_sha256"),
+                                )
+                                if stored:
+                                    for field in ("candidate_commit", "candidate_tree",
+                                                  "integration_base", "verification_mode",
+                                                  "merge_audit_receipt",
+                                                  "verification_evidence", "delegation"):
+                                        if stored.get(field) is not None and not delivery.get(field):
+                                            delivery[field] = stored[field]
                             delivery.update(
                                 status="MILESTONE_ACTIVE",
                                 milestone_id=group["checkpoint"],
@@ -1618,6 +1714,7 @@ class ExecutionService:
                                 total_package_status="MERGED",
                             )
                             delivery.pop("promotion_pending", None)
+                            self._emit_v6_delivered(db, key, group, session)
                             group["state_revision"] += 1
                             self._save(db, key, plan)
                     continue
@@ -2117,6 +2214,7 @@ class ExecutionService:
                    "package_sha256": candidate["package_sha256"], "status": result.get("status")}
         revision_bumped = False
         if action == "deliver":
+            previous_marker = (group.get("delivery") or {}).get("v6_delivered_emitted_for")
             group["delivery"] = {**candidate, "status": "DELIVERED", "delivered_at": utc_now_iso(),
                                  "total_package_status": result.get("total_package_status") or "QUEUED",
                                  "total_submission": ("pending_merger_unavailable"
@@ -2124,9 +2222,20 @@ class ExecutionService:
                                                       else "pending_machine_failure"
                                                       if result.get("machine_failure")
                                                       else "submitted")}
+            if previous_marker:
+                group["delivery"]["v6_delivered_emitted_for"] = previous_marker
             package = result.get("package") or {}
             if package.get("status") == "MERGED":
-                self._apply_merged_delivery(group, package)
+                # submit_package returns only the ref; pull the stored
+                # receipt so a delegated audit receipt is not lost when
+                # the package merged before this deliver call.
+                merger = self._get_total_merger()
+                stored = None
+                if merger is not None and hasattr(merger, "package_receipt"):
+                    stored = merger.package_receipt(
+                        key[0], key[1], group["group_id"], candidate["package_sha256"]
+                    )
+                self._apply_merged_delivery(group, stored or package)
             if EVENT_TOTAL_PACKAGE_SUBMITTED not in written:
                 self._emit(db, key, group, EVENT_TOTAL_PACKAGE_SUBMITTED,
                            {**summary, "pending_merger_unavailable":
@@ -2147,6 +2256,9 @@ class ExecutionService:
         else:
             revision_bumped = self._apply_total_receipt(
                 db, key, plan, group, session, result.get("receipt") or {}, summary, written)
+        # v6 delivered timing: legacy/refused at deliver, delegated only
+        # after merge+receipt (see _emit_v6_delivered).  No-op otherwise.
+        self._emit_v6_delivered(db, key, group, session)
         if not revision_bumped:
             group["state_revision"] += 1
         for row in progress(group):
@@ -2159,7 +2271,8 @@ class ExecutionService:
         delivery = group["delivery"]
         for field in ("candidate_commit", "candidate_tree", "integration_base", "verification",
                       "tree_files", "managed_outputs", "check_version", "verification_mode",
-                      "merge_revision"):
+                      "merge_revision", "merge_audit_receipt", "verification_evidence",
+                      "delegation"):
             if receipt.get(field) is not None:
                 delivery[field] = receipt[field]
         merged_at = receipt.get("merged_at") or utc_now_iso()
@@ -2169,13 +2282,97 @@ class ExecutionService:
         delivery.pop("promotion_pending", None)
         delivery.pop("failure", None)
 
+    def _emit_v6_delivered(self, db, key, group, session):
+        """Emit task_package_delivered for a v6 group, once per package.
+
+        Timing (receipt needs the post-merge commit): legacy/refused
+        groups emit at deliver time without a receipt so L2 runs the
+        old E8 gate; delegated groups emit only after the total merger
+        has merged and minted merge_audit_receipt +
+        verification_evidence, which ride on the delivered payload.
+        The event lands in execution_events and, when a remote channel
+        owns the key, in the remote outbox (ROUTES execution ->
+        task_package_delivered); the receipt is also on
+        group.delivery in the snapshot.  Non-v6 groups never emit here
+        (legacy total-merger flow unchanged).
+        """
+        v6 = group.get("v6")
+        delivery = group.get("delivery") or {}
+        if not v6 or not delivery:
+            return False
+        from .total_adapter import is_delegated, validate_merge_audit_receipt
+        policy = v6.get("delegation") or {}
+        # Re-resolve against current configuration: config may have been
+        # fixed between dispatch and merge.
+        from .total_adapter import resolve_delegation
+        policy = resolve_delegation(v6, self.delegation_target_branch)
+        delegated = is_delegated({**v6, "delegation": policy})
+        marker = delivery.get("v6_delivered_emitted_for")
+        if marker == delivery.get("package_sha256"):
+            return False
+        payload = {**delivery, "delegation": {
+            "effective_mode": policy.get("effective_mode"),
+            "target_branch": policy.get("target_branch"),
+            "directive_target_branch": policy.get("directive_target_branch"),
+            "refused": bool(policy.get("refused")),
+            "refusal_code": policy.get("refusal_code"),
+            "refusal_reason": policy.get("refusal_reason"),
+        }}
+        if delegated:
+            receipt = delivery.get("merge_audit_receipt")
+            evidence = delivery.get("verification_evidence")
+            if not receipt or delivery.get("status") != "MILESTONE_ACTIVE":
+                return False  # wait for merge; red self-check -> REWORK, no delivery
+            audit = validate_merge_audit_receipt(
+                receipt, evidence, group_id=group["group_id"],
+                authorization_id=group["manifest"]["authorization_id"],
+                revision_seq=group["manifest"]["revision_seq"],
+                task_ids=receipt.get("task_ids"),
+                candidate_id=delivery.get("candidate_id"),
+                manifest_sha256=delivery.get("manifest_sha256"),
+            )
+            if not audit["valid"]:
+                # Never emit an invalid receipt (L2 would answer
+                # DELEGATED_RECEIPT_INVALID); record and fall back to a
+                # receipt-less delivery so the legacy E8 gate can run.
+                payload.pop("merge_audit_receipt", None)
+                payload.pop("verification_evidence", None)
+                payload["delegation"]["receipt_status"] = "invalid_not_emitted"
+                payload["delegation"]["receipt_errors"] = audit["errors"]
+            else:
+                payload["merge_audit_receipt"] = receipt
+                payload["verification_evidence"] = evidence
+                payload["delegation"]["receipt_status"] = "generated"
+        else:
+            payload.pop("merge_audit_receipt", None)
+            payload.pop("verification_evidence", None)
+            payload["delegation"]["receipt_status"] = "none_legacy_e8"
+        payload.pop("v6_delivered_emitted_for", None)
+        attachment = None
+        if self.remote_role(session):
+            raw_artifacts = {tid: item["versions"][-1]
+                             for tid, item in group["items"].items() if item.get("versions")}
+            if getattr(self.remote, "blob_store", None) is not None:
+                raw_artifacts = externalize_package_artifacts(
+                    {"items": raw_artifacts},
+                    self.remote.blob_store,
+                    force_external=bool(getattr(self.remote, "shared_blob_mode", False)),
+                )["items"]
+            attachment = {"artifacts": raw_artifacts}
+        self._emit(db, key, group, "task_package_delivered", payload,
+                   actor="human_director", attachment=attachment)
+        delivery["v6_delivered_emitted_for"] = delivery.get("package_sha256")
+        delivery["delegation"] = payload["delegation"]
+        return True
+
     def _apply_total_receipt(self, db, key, plan, group, session, receipt, summary, written) -> bool:
         """Project a MergeReceipt onto delivery; True if revision already bumped."""
         delivery = group["delivery"]
         status = str(receipt.get("status") or "")
         for field in ("candidate_commit", "candidate_tree", "integration_base", "verification",
                       "tree_files", "managed_outputs", "check_version", "verification_mode",
-                      "merge_revision"):
+                      "merge_revision", "merge_audit_receipt", "verification_evidence",
+                      "delegation"):
             if receipt.get(field) is not None:
                 delivery[field] = receipt[field]
         delivery["total_package_status"] = status
@@ -2440,12 +2637,25 @@ class ExecutionService:
                 self._carry_delta(db, key, session, bundle, plan, group)
                 if existing_group is not None:
                     self._apply_rework_carryover(group, existing_group)
+                # Local dispatch may carry the same v6 directives an E1
+                # would (coordinator-constructed delegated runs); absent
+                # directives leave the legacy path untouched.
+                from .total_adapter import parse_e1_directives
+                v6 = self._apply_v6_directives(
+                    group, parse_e1_directives(body), session
+                )
                 plan["dispatched"][gid] = group
                 before = []
                 attachment = self._grant_fields(session, group, entry) if role else None
                 metadata = {"dispatch_ai": checked_ai["decision"]} if checked_ai else {}
                 group.update(metadata)
-                self._emit(db, key, group, "group_dispatched", {"manifest": group["manifest"], **metadata}, "orchestrator", "orchestrator",
+                dispatch_payload = {"manifest": group["manifest"], **metadata}
+                if v6:
+                    for field in ("architecture_directive", "quality_directives",
+                                  "delivery_directive", "capabilities", "plan_version"):
+                        if v6.get(field) is not None:
+                            dispatch_payload[field] = v6[field]
+                self._emit(db, key, group, "group_dispatched", dispatch_payload, "orchestrator", "orchestrator",
                            attachment=attachment)
             else:
                 authorization = body.get("authorization_id")
@@ -2755,6 +2965,46 @@ class ExecutionService:
                 item["versions"] = list(versions)
             item["autorun_retry_count"] = 0
         return new_group
+
+    @staticmethod
+    def _v6_prompt_text(group, item, *, is_tech=False, review=False) -> str:
+        """v6 substeps/acceptance_focus/quality text for produce/review prompts."""
+        v6 = group.get("v6") if isinstance(group, dict) else None
+        if not v6:
+            return ""
+        from .total_adapter import group_prompt_text
+        text = group_prompt_text(
+            v6, item.get("source_task_id") or item.get("task_id"), is_tech=is_tech
+        )
+        if text and review:
+            text += " 审校时逐项核对 acceptance_focus 与质量档位裁剪口径；契约符号被删除/改名判 FAIL。"
+        return text
+
+    def _apply_v6_directives(self, group, v6, session):
+        """Persist parsed v6 directives on the group + prompt notes per item."""
+        if not v6:
+            return None
+        from .total_adapter import resolve_delegation, task_prompt_notes
+        v6["delegation"] = resolve_delegation(v6, self.delegation_target_branch)
+        group["v6"] = v6
+        for tid, item in (group.get("items") or {}).items():
+            source_task = session.tasks.get(item.get("source_task_id") or tid)
+            notes = task_prompt_notes(
+                v6, item.get("source_task_id") or tid,
+                is_tech=bool(source_task and source_task.kind == TaskKind.TECH),
+            )
+            if not notes:
+                continue
+            guidance = _feedback_list(item.get("guidance_notes"))
+            feedback = _feedback_list(item.get("feedback"))
+            for note in notes:
+                if note not in guidance:
+                    guidance.append(note)
+                if note not in feedback:
+                    feedback.append(note)
+            item["guidance_notes"] = guidance
+            item["feedback"] = feedback
+        return v6
 
     @staticmethod
     def _merge_guidance_notes(group, attachment):
@@ -3159,6 +3409,8 @@ class ExecutionService:
         producer = agent.id if agent else "deterministic_mock"
         producer_model_used = ""
         live_producer = agent is not None and agent.adapter != "mock"
+        # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
+        is_bootstrap_tech = False
         with TemporaryDirectory(prefix="se-exec-") as directory:
             root = Path(directory)
             if item.get("derived"):
@@ -3179,6 +3431,7 @@ class ExecutionService:
                 checks = []
             else:
                 task = session.tasks[item["source_task_id"]]
+                is_bootstrap_tech = task.kind == TaskKind.TECH
                 scenarios = []
                 if task.kind == TaskKind.SYS:
                     authored, _ = author_scenarios_for_sys(
@@ -3204,12 +3457,22 @@ class ExecutionService:
                         if note not in merged_guidance:
                             merged_guidance.append(note)
                     ctx["guidance_notes"] = merged_guidance
+                if group.get("v6"):
+                    ctx["v6_directives"] = {
+                        key: copy.deepcopy(group["v6"].get(key))
+                        for key in ("architecture_directive", "quality_directives",
+                                    "delivery_directive", "capabilities")
+                        if group["v6"].get(key) is not None
+                    }
                 if live_producer:
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
                         artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
                     replay_rules = ""
-                    if task.kind in (TaskKind.TECH, TaskKind.SYS):
+                    if task.kind == TaskKind.TECH:
+                        # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。
+                        replay_rules = BOOTSTRAP_TECH_PRODUCE_RULES
+                    elif task.kind == TaskKind.SYS:
                         replay_rules = (
                             "硬性要求（必须全部满足）："
                             "1. 回放必须完全确定性：禁止使用 Date.now()、new Date()、Math.random()、"
@@ -3351,7 +3614,8 @@ class ExecutionService:
                         '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
                         '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
                         '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
-                        '不要写场景验收文件或以模拟证明替代实际产物。' + replay_rules, ctx)
+                        '不要写场景验收文件或以模拟证明替代实际产物。' + replay_rules
+                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech), ctx)
                     producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                     manifest = materialize(result, ctx, root)
                 else:
@@ -3401,6 +3665,9 @@ class ExecutionService:
                 total_budget=self.review_total_budget,
             )
             review_task = {k: v for k, v in ctx.items() if k != "previous_feedback"}
+            if is_bootstrap_tech:
+                # 骨架口径：剥掉 requirement 里的 SYS 业务规则注入，审校只看骨架面。
+                review_task = skeleton_review_context(review_task)
             review_input = {"task": review_task, "artifact_sha256": stable_json_sha256(declared),
                             "files": [{
                                 "path": f["path"],
@@ -3419,7 +3686,12 @@ class ExecutionService:
                 reviewer_fallback_used = False
             else:
                 with review_lock:
-                    review = calls.call(reviewer, REVIEW_INSTRUCTIONS, review_input)
+                    review = calls.call(
+                        reviewer,
+                        (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech else REVIEW_INSTRUCTIONS)
+                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech, review=True),
+                        review_input,
+                    )
                 reviewer_model_used = getattr(calls, "last_model_used", "") or reviewer.model
                 reviewer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
             raw_passed = review.get("passed")
@@ -3450,11 +3722,15 @@ class ExecutionService:
                                "provider": reviewer.provider,
                                "model": reviewer_model_used,
                                "adapter": reviewer.adapter,
+                               **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE}
+                                  if is_bootstrap_tech else {}),
                                **({"fallback_used": True, "fallback_model": reviewer.fallback_model}
                                   if reviewer_fallback_used else {}),
                            }})
         sha256 = stable_json_sha256(declared)
-        verification_mode = "real" if live_producer else "mock"
+        # mock 收紧：生产或审校任一为 mock，证据只能标 mock，不得冒充 real。
+        live_reviewer = reviewer is None or reviewer.adapter != "mock"
+        verification_mode = "real" if (live_producer and live_reviewer) else "mock"
         return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
                 "checks": checks, "created_at": utc_now_iso(), "producer": producer,
                 "verification_mode": verification_mode,

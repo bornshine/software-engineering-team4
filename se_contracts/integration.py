@@ -76,6 +76,8 @@ __all__ = [
     "ERR_TOTAL_DIRTY_PACKAGES",
     "ERR_TOTAL_QA_FINAL_STALE",
     "ERR_TOTAL_QA_FINAL_NOT_PASSED",
+    "ERR_TOTAL_MOCK_NOT_RELEASABLE",
+    "ERR_TOTAL_QA_CONFIG_UNAVAILABLE",
     "ERR_MERGE_VERIFY",
     "ERR_GIT_ERROR",
     "ERR_WORKTREE_CREATE",
@@ -248,6 +250,15 @@ ERR_TOTAL_DIRTY_PACKAGES = "TOTAL_DIRTY_PACKAGES"
 ERR_TOTAL_QA_FINAL_STALE = "TOTAL_QA_FINAL_STALE"
 #: accept_total attempted without a passed, head-bound QA-FINAL report.
 ERR_TOTAL_QA_FINAL_NOT_PASSED = "TOTAL_QA_FINAL_NOT_PASSED"
+#: accept_total attempted on mock QA-FINAL evidence. Mock is a unit-test /
+#: debug double only: it may park at AWAITING_TOTAL_ACCEPTANCE but can never
+#: RELEASE or tag; a real-API QA-FINAL (verification_mode=real,
+#: release_eligible=True, passed) is required.
+ERR_TOTAL_MOCK_NOT_RELEASABLE = "TOTAL_MOCK_NOT_RELEASABLE"
+#: Live pool would have to fall back to mock total QA (unconfigured mock
+#: total_qa slot in live mode, or qa_config provider failure). Refused
+#: outright instead of silently producing mock evidence in a live run.
+ERR_TOTAL_QA_CONFIG_UNAVAILABLE = "TOTAL_QA_CONFIG_UNAVAILABLE"
 #: Fast-forward / post-merge verification mismatch (existing E8 code).
 ERR_MERGE_VERIFY = "MERGE_VERIFY"
 ERR_GIT_ERROR = "GIT_ERROR"
@@ -366,8 +377,10 @@ class QaFinalReport(BaseModel):
     """QA-FINAL report bound to the total-project head (scheme §5.4).
 
     Same field vocabulary as the legacy ``qa_final_report/v2`` payload.
-    ``passed`` may be true on mock evidence for debugging, but then
-    ``release_eligible`` must be false (anti false-green). Extra evidence
+    ``passed`` may be true on mock evidence for unit-test/debug purposes,
+    but then ``release_eligible`` must be false and ``accept_total`` must
+    refuse it (ERR_TOTAL_MOCK_NOT_RELEASABLE): mock evidence never
+    releases. Extra evidence
     (``l1_report`` / ``build_smoke`` / ``l2_report`` / ``deliverable_audit`` /
     ``engine_selection`` / ``build_smoke_log_path`` ...) rides as extra fields.
     """
@@ -642,8 +655,11 @@ class TotalMergerProtocol(Protocol):
         head movement during the run yields passed=False with
         stale_reason set (ERR_TOTAL_QA_FINAL_STALE semantics, in-band).
         Passed -> state AWAITING_TOTAL_ACCEPTANCE; failed -> back to
-        COLLECTING for rework. Mock evidence: passed may be True for
-        debugging but release_eligible=False. Emits EVENT_QA_FINAL_COMPLETED.
+        COLLECTING for rework. Mock evidence (explicit mock mode / unit-test
+        double only): passed may be True but release_eligible=False and it
+        can never be accepted. A live pool whose total_qa slot is still
+        mock is refused (ERR_TOTAL_QA_CONFIG_UNAVAILABLE), never silently
+        downgraded. Emits EVENT_QA_FINAL_COMPLETED.
         """
         ...
 
@@ -657,11 +673,14 @@ class TotalMergerProtocol(Protocol):
     ) -> FinalDelivery:
         """God total acceptance (second-level gate): RELEASED + release tag.
 
-        Requires state AWAITING_TOTAL_ACCEPTANCE and a passed QA-FINAL report
-        bound to the current head; otherwise raises ERR_TOTAL_STATE_CONFLICT
-        or ERR_TOTAL_QA_FINAL_NOT_PASSED. Tags ``release/<spec_version>`` and
-        returns the FinalDelivery with ``release_tag`` set.
-        Emits EVENT_TOTAL_ACCEPTED.
+        Requires state AWAITING_TOTAL_ACCEPTANCE and a QA-FINAL report bound
+        to the current head with passed=True, verification_mode="real" and
+        release_eligible=True (real-API evidence only); mock evidence raises
+        ERR_TOTAL_MOCK_NOT_RELEASABLE and the state stays
+        AWAITING_TOTAL_ACCEPTANCE. Tags ``release/<spec_version>`` and
+        returns the FinalDelivery with ``release_tag`` set. Re-accepting an
+        already-RELEASED total is idempotent (stored delivery returned, tag
+        never moved). Emits EVENT_TOTAL_ACCEPTED.
         """
         ...
 

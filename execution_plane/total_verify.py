@@ -93,6 +93,16 @@ from se_contracts.schemas import (
 )
 from se_contracts.write_scope import is_path_allowed
 
+from .total_adapter import (
+    build_verification_evidence,
+    check_symbol_guard,
+    collect_contract_symbols,
+    collect_xintegr_checks,
+    evaluate_xintegr_check,
+    is_delegated,
+    scan_tree_for_symbols,
+)
+
 __all__ = [
     "CONTRACT_PATHS",
     "GENERATED_PATHS",
@@ -133,22 +143,27 @@ _SAFE_GDD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
 def is_mock_qa_config(qa_config: Optional[Dict[str, Any]]) -> bool:
-    """True when qa_config is absent or its adapter/model marks it as mock.
+    """True when qa_config is absent or any field marks it as mock.
 
     A config naming a real adapter/model is real; anything else (None, empty,
-    adapter/model containing "mock", mode="mock") is mock evidence and must be
+    adapter/provider/runtime/model containing "mock", or any of
+    mode/pool_mode/effective_mode="mock") is mock evidence and must be
     labelled verification_mode="mock" (anti false-green, scheme §11.2).
+    Every mock marker is checked independently: a real-looking model name
+    must not launder a mock adapter/provider/pool into "real" evidence.
     """
     if not qa_config or not isinstance(qa_config, dict):
         return True
-    mode = str(qa_config.get("mode") or "").strip().lower()
-    if mode == "mock":
+    for key in ("mode", "pool_mode", "effective_mode"):
+        if str(qa_config.get(key) or "").strip().lower() == "mock":
+            return True
+    markers = [
+        str(qa_config.get(key) or "").strip().lower()
+        for key in ("adapter", "provider", "runtime", "model")
+    ]
+    if any("mock" in marker for marker in markers):
         return True
-    adapter = str(qa_config.get("adapter") or qa_config.get("provider") or "").strip().lower()
-    model = str(qa_config.get("model") or "").strip().lower()
-    if "mock" in adapter or "mock" in model:
-        return True
-    if adapter or model:
+    if any(markers):
         return False
     return True
 
@@ -499,6 +514,10 @@ class VerifyOutcome:
     failure: Optional[PackageFailure] = None
     synthetic_context: bool = False
     landed_files: List[str] = field(default_factory=list)
+    #: v6 delegated self-check evidence (built pre-commit so the commit
+    #: message can carry its sha); None outside delegated mode.
+    delegation_evidence: Optional[Dict[str, Any]] = None
+    delegation_evidence_sha256: Optional[str] = None
 
 
 def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
@@ -1176,10 +1195,16 @@ def _verify_in_worktree(
             )
 
     # 6. Build + smoke (mock config: NOT_RUN is recorded, never faked PASS).
+    # Delegated delivery (v6) is the exception: the receipt requires every
+    # self-check to have actually run (skipped=0), so build/smoke are
+    # forced to execute for real even when QA is mock -- a NOT_RUN entry
+    # can never be laundered into a PASS check.
+    v6 = group_entry.get("v6") if isinstance(group_entry.get("v6"), dict) else {}
+    delegated = is_delegated(v6)
     bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
         session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
-        attempt=1, is_mock_mode=is_mock, force_run=not is_mock,
-        integration_base=base, require_both=not is_mock,
+        attempt=1, is_mock_mode=is_mock, force_run=delegated or not is_mock,
+        integration_base=base, require_both=delegated or not is_mock,
     )
     outcome.build_smoke = bs_rec.model_dump(mode="json")
     outcome.build_smoke_log_path = bs_log
@@ -1187,7 +1212,7 @@ def _verify_in_worktree(
     bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
     bs_dump.setdefault("evidence", dict(bs_rec.evidence))
     outcome.verification.append(bs_dump)
-    if not is_mock and bs_rec.result == "NOT_RUN":
+    if (delegated or not is_mock) and bs_rec.result == "NOT_RUN":
         raise IntegrationError(
             "E8_BUILD_SMOKE_NOT_RUN",
             "真实模式要求实际执行构建与冒烟，不能以 NOT_RUN 通过总合流。",
@@ -1262,6 +1287,84 @@ def _verify_in_worktree(
          "evidence": {"task_ids": sorted(outcome.l2_reports)}}
     )
 
+    # 7b. v6 deterministic self-checks on the candidate tree: contract
+    # symbol guardrail (cross_module_links.symbols must not be deleted or
+    # renamed before XINTEG) + xintegr_targets.checks.  Any failure --
+    # including an xintegr check with no deterministic execution form --
+    # rejects the package for REWORK; no receipt is minted over it and
+    # nothing is marked PASS/skipped dishonestly.  Runs whenever the
+    # group carries v6 directives, delegated or legacy-fallback alike.
+    symbol_guard: Dict[str, Any] = {"symbols": [], "failures": [], "passed": True}
+    xintegr_results: List[Dict[str, Any]] = []
+    if v6:
+        guarded = [entry["symbol"] for entry in collect_contract_symbols(v6)]
+        xintegr_raw = collect_xintegr_checks(v6)
+        wanted = set(guarded)
+        for item in xintegr_raw:
+            if isinstance(item["raw"], str):
+                wanted.update(re.findall(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b", item["raw"]))
+            elif isinstance(item["raw"], dict) and item["raw"].get("symbol"):
+                wanted.add(str(item["raw"]["symbol"]))
+        candidate_paths = scan_tree_for_symbols(workdir, sorted(wanted))
+        base_symbols = set()
+        for symbol in guarded:
+            ok, _out = git._run_git(
+                ["grep", "-I", "-l", "-w", "-F", symbol, base, "--"]
+            )
+            if ok:
+                base_symbols.add(symbol)
+        symbol_guard = check_symbol_guard(
+            v6, candidate_paths=candidate_paths, base_symbols=base_symbols,
+            group_task_ids=group_entry.get("task_ids") or [],
+        )
+        outcome.verification.append({
+            "check_id": "V6.SYMBOL_GUARD",
+            "result": "PASS" if symbol_guard["passed"] else "FAIL",
+            "detail": (
+                f"契约符号护栏通过（{len(symbol_guard['symbols'])} 个符号）"
+                if symbol_guard["passed"]
+                else "契约符号被删除/改名："
+                + "、".join(f["symbol"] for f in symbol_guard["failures"])
+            ),
+            "evidence": {"symbols": symbol_guard["symbols"]},
+        })
+        for item in xintegr_raw:
+            result = evaluate_xintegr_check(
+                item["raw"], root=workdir, candidate_paths=candidate_paths,
+            )
+            result = {"node_id": item["node_id"], **result}
+            xintegr_results.append(result)
+            outcome.verification.append({
+                "check_id": f"V6.XINTEG.{item['node_id']}.{item['index'] + 1}",
+                "result": result["status"],
+                "detail": f"{result['name']}：{result['detail']}",
+                "evidence": {"node_id": item["node_id"],
+                             "executable": result["executable"],
+                             "evidence_ref": result["evidence_ref"]},
+            })
+        v6_failures = [
+            entry for entry in outcome.verification
+            if str(entry.get("check_id", "")).startswith("V6.")
+            and entry.get("result") != "PASS"
+        ]
+        if v6_failures:
+            raise IntegrationError(
+                "V6_SELF_CHECK_FAILED",
+                "v6 自检未通过（REWORK_NEEDED，不交付、不生成回执）："
+                + "；".join(str(f.get("detail")) for f in v6_failures[:5]),
+                {
+                    "check_id": v6_failures[0].get("check_id"),
+                    "delegation_error": "REWORK_NEEDED",
+                    "failed_checks": [
+                        {"name": f.get("check_id"), "status": "FAIL",
+                         "detail": f.get("detail")}
+                        for f in v6_failures
+                    ],
+                    "symbol_guard": symbol_guard,
+                    "xintegr": xintegr_results,
+                },
+            )
+
     # 8. Merge manifest + candidate commit pinned at the deterministic ref.
     if manifest_payload is not None:
         manifest_path = workdir / TOTAL_MANIFEST_FILENAME
@@ -1280,34 +1383,88 @@ def _verify_in_worktree(
         )
     git._run_git(["config", "core.autocrlf", "false"])
     run_git(git, ["add", "-A"], cwd=workdir)
-    run_git(
-        git,
-        ["commit", "--allow-empty", "-m",
-         f"[{session.spec_version}] total-merge {group_id} {str(package_sha256)[:12]}"],
-        cwd=workdir,
-    )
-    commit = run_git(git, ["rev-parse", "HEAD"], cwd=workdir)
-    tree = run_git(git, ["rev-parse", "HEAD^{tree}"], cwd=workdir)
-    verify_candidate_files(git, commit, expected_files)
-    run_git(git, ["update-ref", candidate_ref_for(group_id, package_sha256), commit])
-
     l2_reviewer_mock = any(
         "mock" in str((rep or {}).get("reviewer_model") or "").lower()
         for rep in outcome.l2_reports.values()
         if isinstance(rep, dict)
     )
     outcome.verification_mode = "mock" if (is_mock or l2_reviewer_mock) else "real"
+    if delegated:
+        # Delegated commit alignment (delivery-directive/v1): author
+        # execution@local, message from the directive template carrying
+        # group/module/task/candidate_tree_sha/evidence sha.  The tree
+        # sha is fixed by write-tree before the commit exists, so the
+        # verification evidence (and its sha) can be built first and
+        # bound into the commit message without circularity.
+        tree = run_git(git, ["write-tree"], cwd=workdir)
+        outcome.verification.append(
+            {"check_id": "PACKAGE.GIT_TREE", "result": "PASS",
+             "detail": f"锁定候选树 {len(expected_files)} 文件",
+             "evidence": {"candidate_tree": tree,
+                          "candidate_ref": candidate_ref_for(group_id, package_sha256)}}
+        )
+        evidence = build_verification_evidence(
+            v6=v6, group_id=group_id, candidate_id=candidate_id,
+            task_ids=group_entry.get("task_ids") or [],
+            verification=outcome.verification,
+            verification_mode=outcome.verification_mode,
+            integration_base=base, candidate_tree_sha=tree,
+            symbol_guard=symbol_guard, xintegr_results=xintegr_results,
+        )
+        outcome.delegation_evidence = evidence
+        outcome.delegation_evidence_sha256 = stable_json_sha256(evidence)
+        policy = v6.get("delegation") or {}
+        author = str(policy.get("commit_author") or "execution@local")
+        template = str(policy.get("commit_message_template")
+                       or "[{spec_version}] {group_id}: {summary}")
+        summary = f"total-merge {group_id} {str(package_sha256)[:12]}"
+        try:
+            subject = template.format(
+                spec_version=session.spec_version, group_id=group_id,
+                summary=summary,
+            )
+        except (KeyError, IndexError, ValueError):
+            subject = f"[{session.spec_version}] {group_id}: {summary}"
+        message = (
+            f"{subject}\n\n"
+            f"group_id={group_id}\n"
+            f"module_ids={','.join(v6.get('module_ids') or [])}\n"
+            f"task_ids={','.join(str(t) for t in group_entry.get('task_ids') or [])}\n"
+            f"candidate_tree_sha={tree}\n"
+            f"verification_evidence_sha256={outcome.delegation_evidence_sha256}\n"
+            f"target_branch={policy.get('target_branch')}\n"
+        )
+        run_git(
+            git,
+            ["-c", "user.name=SE Execution", "-c", f"user.email={author}",
+             "commit", "--allow-empty", f"--author=SE Execution <{author}>",
+             "-m", message],
+            cwd=workdir,
+        )
+    else:
+        run_git(
+            git,
+            ["commit", "--allow-empty", "-m",
+             f"[{session.spec_version}] total-merge {group_id} {str(package_sha256)[:12]}"],
+            cwd=workdir,
+        )
+    commit = run_git(git, ["rev-parse", "HEAD"], cwd=workdir)
+    tree = run_git(git, ["rev-parse", "HEAD^{tree}"], cwd=workdir)
+    verify_candidate_files(git, commit, expected_files)
+    run_git(git, ["update-ref", candidate_ref_for(group_id, package_sha256), commit])
+
     outcome.verdict = "TECH_ACCEPTED"
     outcome.candidate_commit = commit
     outcome.candidate_tree = tree
     outcome.tree_files = dict(expected_files)
     outcome.managed_outputs = sorted(managed_outputs)
-    outcome.verification.append(
-        {"check_id": "PACKAGE.GIT_TREE", "result": "PASS",
-         "detail": f"锁定候选树 {len(expected_files)} 文件",
-         "evidence": {"candidate_commit": commit, "candidate_tree": tree,
-                      "candidate_ref": candidate_ref_for(group_id, package_sha256)}}
-    )
+    if not delegated:
+        outcome.verification.append(
+            {"check_id": "PACKAGE.GIT_TREE", "result": "PASS",
+             "detail": f"锁定候选树 {len(expected_files)} 文件",
+             "evidence": {"candidate_commit": commit, "candidate_tree": tree,
+                          "candidate_ref": candidate_ref_for(group_id, package_sha256)}}
+        )
 
 
 def publish_candidate(

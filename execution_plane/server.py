@@ -238,6 +238,7 @@ class StandaloneExecutionRuntime:
             total_merger=total_merger,
             integration_owner=self.integration_owner,
             total_merge_require_human_approval=self.total_merge_require_human_approval,
+            delegation_target_branch=self._delegation_target_branch(),
         )
         for event_args, event_kwargs in self._pending_total_events:
             self.service.record_total_event(*event_args, **event_kwargs)
@@ -264,6 +265,24 @@ class StandaloneExecutionRuntime:
         require_human = cfg.get("total_merge_require_human_approval",
                                 nested.get("require_human_approval", False))
         return owner, bool(require_human)
+
+    def _delegation_target_branch(self):
+        """Explicit v6 delegated target branch (bornshinenew) or None.
+
+        Config: top-level ``delegation_target_branch``, nested
+        ``total_integration.delegation_target_branch`` or
+        ``delegation.target_branch``; env SE_DELEGATION_TARGET_BRANCH
+        is honoured by ExecutionService when this returns None.
+        """
+        cfg = self.config if isinstance(self.config, dict) else {}
+        nested = cfg.get("total_integration") if isinstance(cfg.get("total_integration"), dict) else {}
+        delegation = cfg.get("delegation") if isinstance(cfg.get("delegation"), dict) else {}
+        value = (
+            cfg.get("delegation_target_branch")
+            or nested.get("delegation_target_branch")
+            or delegation.get("target_branch")
+        )
+        return str(value).strip() if value else None
 
     def _build_total_merger(self, remote):
         """Construct the total merger for injection into the service.
@@ -295,9 +314,15 @@ class StandaloneExecutionRuntime:
         service = getattr(self, "service", None)
         if service is not None:
             return service.total_qa_config(*args, **kwargs)
-        from .ai import Roster
-
-        return Roster.defaults().total_qa_config(force_mock=True)
+        # Pre-service construction window only: never hand out a usable
+        # mock config -- the merger refuses this blocked marker instead of
+        # silently producing mock QA evidence.
+        return {
+            "role": "total_qa", "mode": "mock", "pool_mode": "live",
+            "effective_mode": "mock", "adapter": "mock", "provider": "mock",
+            "mock_blocked_in_live": True,
+            "blocked_reason": "执行层服务尚未就绪，total_qa 配置不可用；拒绝回落 mock 证据。",
+        }
 
     def _write_total_evidence_log(self, project_id, filename, log_text) -> str:
         service = getattr(self, "service", None)

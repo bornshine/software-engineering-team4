@@ -34,7 +34,7 @@ from execution_plane.artifacts import (
     review_text_excerpts,
 )
 from execution_plane.ai import NOTE_MAX_CHARS, prioritize_failure_text
-from execution_plane.service import REVIEW_INSTRUCTIONS, _feedback_list
+from execution_plane.service import BOOTSTRAP_REVIEW_INSTRUCTIONS, REVIEW_INSTRUCTIONS, _feedback_list
 from se_contracts.budget import BudgetGuard
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.schemas import TaskStatus
@@ -267,7 +267,9 @@ class TestReviewerPromptAndFailureFeedback(unittest.TestCase):
         self.assertIn("可执行的修改建议", instructions)
         self.assertNotIn("请执行 node", instructions)
         self.assertNotIn("必须运行", instructions)
-        self.assertEqual(instructions, REVIEW_INSTRUCTIONS)
+        # TECH-001/bootstrap 走骨架口径提示（通用静态审阅 + 骨架范围），SYS 仍用 REVIEW_INSTRUCTIONS。
+        self.assertTrue(BOOTSTRAP_REVIEW_INSTRUCTIONS.startswith(REVIEW_INSTRUCTIONS))
+        self.assertEqual(instructions, BOOTSTRAP_REVIEW_INSTRUCTIONS)
 
     def test_calls_note_limit_is_relaxed_above_2000(self) -> None:
         calls = Calls(BudgetGuard({}))
