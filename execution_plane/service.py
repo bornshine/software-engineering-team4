@@ -43,7 +43,7 @@ from .artifacts import (
     REVIEW_TOTAL_TEXT_BUDGET,
     artifact_bytes,
     artifact_file,
-    artifact_text_excerpt,
+    artifact_preview,
     review_text_excerpts,
 )
 from .capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
@@ -69,7 +69,7 @@ REVIEW_INSTRUCTIONS = (
 )
 #: 领取租约必须覆盖「生产模型调用 + 验收模型调用」的最坏耗时，
 #: 否则 submit 在模型返回后复核 claim 时会误报「领取凭证已过期」。
-CLAIM_SECONDS = max(120, MAX_CALL_TIMEOUT * 2 + 60)
+CLAIM_SECONDS = max(720, MAX_CALL_TIMEOUT * 2 + 60)
 MUTABLE_PROJECT_STATES = {ProjectState.RUNNING, ProjectState.PAUSED, ProjectState.AWAITING_RELEASE}
 logger = logging.getLogger("execution_plane.service")
 
@@ -265,6 +265,13 @@ class ExecutionService:
                 CREATE TABLE IF NOT EXISTS execution_remote_binding (
                     slot INTEGER PRIMARY KEY CHECK(slot=1), binding TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS execution_remote_sync (
+                    project_id TEXT, spec_version TEXT, synced_at TEXT NOT NULL,
+                    received INTEGER NOT NULL, duplicates INTEGER NOT NULL,
+                    confirmed INTEGER NOT NULL, pending INTEGER NOT NULL,
+                    errors TEXT NOT NULL,
+                    PRIMARY KEY (project_id, spec_version)
+                );
             """)
             # 兼容已存在的 SQLite outbox（旧库没有 rejected/reject_reason 列）。
             for ddl in (
@@ -402,8 +409,18 @@ class ExecutionService:
                 confirmed = 0
             pending = db.execute("SELECT COUNT(*) FROM execution_remote_outbox WHERE project_id=? AND spec_version=? "
                                  "AND acknowledged=0", key).fetchone()[0]
-        return {"role": self.remote.role, "received": received, "duplicates": duplicates,
-                "confirmed": confirmed, "pending": pending, "errors": errors}
+            result = {"role": self.remote.role, "received": received, "duplicates": duplicates,
+                      "confirmed": confirmed, "pending": pending, "errors": errors}
+            with db:
+                db.execute(
+                    "INSERT INTO execution_remote_sync VALUES (?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(project_id, spec_version) DO UPDATE SET "
+                    "synced_at=excluded.synced_at, received=excluded.received, duplicates=excluded.duplicates, "
+                    "confirmed=excluded.confirmed, pending=excluded.pending, errors=excluded.errors",
+                    (*key, utc_now_iso(), received, duplicates, confirmed, pending,
+                     json.dumps(self.guard.redact_obj(errors), ensure_ascii=False)),
+                )
+        return result
 
     def _receive_remote(self, db, key, session, bundle, sequence, event, attachment, digest):
         event_id = event["event_id"]
@@ -955,9 +972,37 @@ class ExecutionService:
                 history.extend({"spec_version": spec, "group_id": gid, **{field: receipt.get(field) for field in
                                 ("package_sha256", "candidate_commit", "milestone_id", "activated_at", "revoked_at")}}
                                for receipt in receipts)
+        remote_status = None
+        if role and self.remote:
+            confirmed, total = db.execute(
+                "SELECT SUM(acknowledged=1), COUNT(*) FROM execution_remote_outbox WHERE project_id=? AND spec_version=?",
+                key,
+            ).fetchone()
+            confirmed, total = int(confirmed or 0), int(total or 0)
+            inbox_count = db.execute(
+                "SELECT COUNT(*) FROM execution_remote_inbox WHERE project_id=? AND spec_version=?", key
+            ).fetchone()[0]
+            sync_row = db.execute(
+                "SELECT synced_at, received, duplicates, confirmed, pending, errors FROM execution_remote_sync "
+                "WHERE project_id=? AND spec_version=?", key
+            ).fetchone()
+            remote_status = {
+                "role": role,
+                "project_id": key[0],
+                "spec_version": key[1],
+                "mode": "http" if getattr(self.remote, "http_bridge", False) else "spool",
+                "channel_id": getattr(self.remote, "channel_id", "http-bridge/v1"),
+                "connected": True,
+                "outbox": {"confirmed": confirmed, "pending": total - confirmed},
+                "inbox_count": int(inbox_count),
+                "last_sync": ({
+                    "at": sync_row[0], "received": sync_row[1], "duplicates": sync_row[2],
+                    "confirmed": sync_row[3], "pending": sync_row[4], "errors": json.loads(sync_row[5]),
+                } if sync_row else None),
+            }
         return {
             "interface_version": INTERFACE_VERSION,
-            **({"remote_role": role} if role else {}),
+            **({"remote_role": role, "remote": remote_status} if role else {}),
             "project_id": key[0],
             "spec_version": key[1],
             "worker_mode": "api" if not self.force_mock and _roster_is_live(self._roster(db, key[0])[1]) else "deterministic_mock",
@@ -2055,15 +2100,152 @@ class ExecutionService:
                     ctx["guidance_notes"] = merged_guidance
                 if live_producer:
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
-                        {"path": f["path"], "sha256": f["sha256"],
-                         "text_excerpt": artifact_text_excerpt(f, limit=2000)}
+                        artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
+                    replay_rules = ""
+                    if task.kind in (TaskKind.TECH, TaskKind.SYS):
+                        replay_rules = (
+                            "硬性要求（必须全部满足）："
+                            "1. 回放必须完全确定性：禁止使用 Date.now()、new Date()、Math.random()、"
+                            "performance.now()、crypto.randomUUID() 或任何系统时间、随机数、环境相关来源；"
+                            "事件 ID、时间戳、序号等必须由输入状态、事件顺序或固定种子确定性推导，"
+                            "同一输入重复回放必须产生完全一致的结果；所有产物文件（包括注释、字符串和 scripts 脚本）"
+                            "均禁止出现 Date.now、new Date、Math.random、performance.now、crypto.randomUUID 字面量；"
+                            "perf.js 使用固定迭代次数与结果摘要，不得使用计时 API。"
+                            "2. 事件与状态列表排序必须显式确定性：禁止使用 localeCompare 或依赖区域设置的字符串比较；"
+                            "必须按数值型 timestamp、递增 seq 或全局单调计数器排序，并给出明确的稳定并列打破规则"
+                            "（如相同时间戳再按数值型序号比较）；不得仅按事件 ID 字符串字典序排序，"
+                            "否则 e10 会排在 e2 之前导致重放顺序错误。"
+                            "3. replay_harness 必须共享并合并两个系统的同一个状态对象：每步推进时将同一共享状态对象"
+                            "传入并合并两个系统（例如 curse_system 与 court_system）的返回状态，确保每一步推进后"
+                            "两系统的状态变更在同一对象上一致可见；场景断言必须基于该共享状态的真实变化，"
+                            "不得各自复制初始状态或只做形式检查。"
+                            "4. 必须产出 tech_profile_excerpt 要求的数据格式契约：当 data_format 为 yaml（或契约要求 YAML）时，"
+                            "必须在授权写域内（例如 game/contracts/ 或 game/data/schema/ 下）生成真实可解析的 .yaml 契约文件，"
+                            "完整定义共享状态、存档数据字段、类型与取值范围，并在 game/package.json 中提供 "
+                            "runtime_harness 声明的脚本（如 build、test、replay、saveload-check 等），"
+                            "使存档 YAML 契约可离线校验；上述脚本必须能离线直接执行成功（仅使用 Node 内置能力与已生成文件，"
+                            "不依赖未安装的第三方包或网络下载，不得用直接退出 0 的占位脚本充数）。"
+                            "不得只给 TypeScript 接口而不交付 YAML 契约文件，"
+                            "不得把契约写到授权写域之外（例如仓库根 contracts/ 不属于本任务写域）。"
+                            "5. 系统逻辑必须完整实现 state_event_contract：对每个 inputs 条目按 source_text 实现"
+                            "触发前置条件与上下文检查，例如 IN_SPRING_SAMPLE_SAMPLE 是玩家在宵禁阶段使用"
+                            "「落胎泉试样」道具，curse_system 必须先校验当前处于宵禁阶段再按规则推进 "
+                            "ST_WATER_CURSE_STAGE，并处理阶段边界与对应事件；若契约未单列昼夜阶段字段，"
+                            "应在共享状态与 YAML 存档契约中显式建模宵禁阶段并在系统逻辑中校验；"
+                            "不得省略阶段前提、只做数值递减或忽略上下文；只使用契约内 ST_/EVT_/IN_ 标识符。"
+                            "系统和回放必须同时支持 inputs 动作与 inject_event/事件（EVT_*）驱动："
+                            "EVT_DRINK_RIVER_WATER 必须使 ST_WATER_CURSE_STAGE 从 0 变为 1，"
+                            "EVT_BREAK_CURSE 必须使 ST_WATER_CURSE_STAGE 归 0 并锁定不可再升，"
+                            "EVT_DEBATE_EXPOSED 必须按规则触发；不得只处理 inputs 而遗漏 events。"
+                            "EVT_DRINK_RIVER_WATER 规则明确：未破咒锁定（!ST_CURSE_LOCKED）时令 "
+                            "ST_WATER_CURSE_STAGE = Math.max(ST_WATER_CURSE_STAGE, 1)（即 0->1，已有阶段保持），"
+                            "破咒锁定后不可再升；不得只写 stage === 0 分支导致其他阶段行为未定义。"
+                            "6. 工程骨架与脚本必须可离线真实执行：game/package.json 必须设置 "
+                            "\"type\":\"module\" 并提供 runtime_harness 声明的全部脚本"
+                            "（build、test、replay、saveload-check、perf、preview）；这些脚本必须真实 "
+                            "import 或调用 game/src/ 下的实际模型与系统实现并做真实断言/校验，"
+                            "本机 Node v24 可直接运行可擦除语法的 TypeScript（import 路径写 .ts，"
+                            "package.json 设 \"type\":\"module\"）；所有仅导入类型的语句必须使用 "
+                            "`import type { ... } from '...ts'`，禁止把 interface/type 作为运行时值导入"
+                            "（例如 import { GameState } 会触发 SyntaxError），不得使用 enum、namespace、"
+                            "参数属性、装饰器等需转译语法；build.js 必须实际动态 import 全部源模块验证可加载，"
+                            "所有脚本执行时 cwd 固定为 game/；build.js 只做离线静态校验：读取并解析 "
+                            "package.json 与 save_schema.yaml、检查全部必需源文件存在且非空，禁止使用任何 "
+                            "动态 import、pathToFileURL、盘符路径或 process.cwd()/.. 解析；需要脚本目录时用 "
+                            "`path.dirname(fileURLToPath(import.meta.url))`；实际模块加载由 test.js/直接 import "
+                            "相对路径（如 ../src/types.ts）验证；禁止只打印成功并退出 0 的占位脚本"
+                            "（单行 console.log + process.exit(0) 或少于 10 行且无实际 import/断言的脚本视为占位），"
+                            "禁止在脚本里复制一份内联逻辑替代导入实际模块，校验失败必须以非零退出码结束；"
+                            "禁止 require/import 任何第三方 npm 包（不得出现 js-yaml 等外部包名，"
+                            "不写 dependencies，不假设 npm install 可用）；save_schema.yaml 明确定义一个"
+                            "简单的受限 YAML 子集（键值标量、布尔、整数、内联数组/固定字段对象），"
+                            "saveload-check.js 用纯 JavaScript 针对该受限子集实现完整确定性的序列化/反序列化"
+                            "（不要写声称通用但实际不完整的 YAML 解析器），并对至少两种不同非空状态"
+                            "（含事件日志与边界值）做真实存读档往返断言；解析失败必须抛出错误并使脚本非零退出，"
+                            "禁止 catch 后静默回退为空数组或默认值。"
+                            "build.js、replay.js、saveload-check.js、perf.js、preview.js 都必须真实 import "
+                            "game/src/ 下的模块或读取契约文件并执行实际检查，禁止出现 placeholder/占位/仅 "
+                            "console.log 加 process.exit(0) 的空壳实现；若脚本只需简单包装，也必须真正执行"
+                            "对应模块并校验结果。"
+                            "7. 系统逻辑必须按 requirement.system_deliverables 中每条 business_rules 与 "
+                            "edge_cases 完整实现：包含契约规定的初始值（例如 ST_COURT_SUSPICION 初始值 20）、"
+                            "数值范围钳位、事件触发条件、同帧并发事件优先级以及破咒后的锁定不可再升等边界；"
+                            "不得只实现部分输入、把未定义行为留空或只做简化假设。"
+                            "court_system 必须显式实现：ST_COURT_SUSPICION 初始值 20；action.context.is_false === true 视为伪证 +25，"
+                            "其余视为实证 -15 "
+                            "并钳位 [0,100]；>=60 将共享状态 highSuspicionWarning 设为 true；>=100 触发 EVT_DEBATE_EXPOSED "
+                            "并中止当日质询；IN_ADVANCE_PHASE_SWITCH_PHASE 按第 1 日至第 7 日确定性切换昼夜/宵禁；"
+                            "第 7 日昼间质询结束（第 7 日 DAY 切换为 NIGHT 时）且疑心 <100 时将共享状态 finalBranchReached 设为 true，"
+                            "此后不再发生常规疑心递增/扣减；禁止用返回常量的空桩函数（如 hasWarning(){ return false; }）代替真实状态计算。"
+                            "curse_system 的 IN_SPRING_SAMPLE_SAMPLE 必须校验宵禁阶段且 "
+                            "action.context.is_genuine === true 才触发 EVT_BREAK_CURSE；非真品不得破咒。"
+                            "跨系统同帧优先级不得在 replay_harness 过滤或改写状态：在系统函数入口用局部 "
+                            "`const hasBreakInFrame = actions.some(...)` 一次性判断当前 frame 是否含 "
+                            "EVT_BREAK_CURSE；仅当同一 frame 同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，"
+                            "强制置 ST_WATER_CURSE_STAGE=0、ST_CURSE_LOCKED=true 且该帧不产生 EVT_DEBATE_EXPOSED；"
+                            "ST_CURSE_LOCKED 只锁定诅咒阶段不可再升，不得永久抑制 court_system 在后续帧"
+                            "独立结算疑心值或触发 EVT_DEBATE_EXPOSED；court_system 的疑心结算与锁定状态无关。"
+                            "禁止使用模块级可变变量/全局计数器（如 let globalSeq = 0）；所有事件 seq/序号必须"
+                            "由共享状态推导（例如 state.eventsLog.length 或共享状态中的 nextSeq 字段），"
+                            "确保多实例与重复回放完全确定。"
+                            "回放与系统必须按 frame 批处理同一结算帧：先收集该帧全部 actions 再统一结算状态与事件，"
+                            "禁止按 actions 出现顺序逐个立即发出不可撤回事件；同帧同时满足 EVT_BREAK_CURSE 与 "
+                            "EVT_DEBATE_EXPOSED 时必须强制优先且仅结算 EVT_BREAK_CURSE，最终 ST_WATER_CURSE_STAGE=0，"
+                            "事件日志不得包含 EVT_DEBATE_EXPOSED，不得进入暴露结局。"
+                            "业务优先级与状态回退必须在系统层/共享规则函数内根据契约计算，"
+                            "禁止在 replay_harness 中硬编码改写 ST_WATER_CURSE_STAGE=0 或过滤事件来打补丁；"
+                            "replay_harness 只负责读取场景、按 frame 收集动作、驱动系统并合并同一共享状态、比对 expect，"
+                            "replay_harness.ts 中禁止出现 .filter(/.map( 过滤或改写 eventsLog、禁止赋值任何 ST_ 字段、"
+                            "禁止出现 ST_WATER_CURSE_STAGE 或 EVT_DEBATE_EXPOSED 字面量；"
+                            "同帧优先级必须由 curse_system 与 court_system 在产生事件前用局部 hasBreakInFrame 判断；"
+                            "业务优先级与状态回退必须通过系统层函数/共享规则函数完成。"
+                            "代码必须完整确定且简洁，代码文件只保留必要实现与契约 ID，不写解释性/推测性注释；"
+                            "禁止出现 TODO、未实现、暂假设、可能失败、"
+                            "“for now”、“we assume” 等自我怀疑或未完成注释。"
+                            "8. game/src/replay_harness.ts 必须真正实现场景回放协议并导出可导入函数，"
+                            "而非只写注释：读取 scenario/v1 的 initial_state、steps、actions、expect，"
+                            "按 frame 分组收集同帧全部 input 与 inject_event 后，再在同一共享状态对象上"
+                            "按确定性顺序调用 curse_system 与 court_system 并合并/沿用返回状态，"
+                            "最后输出状态与事件；排序必须使用数值型 seq/timestamp 并带稳定并列规则；"
+                            "不得遗漏 inject_event 或只处理 input。"
+                            "9. 测试脚本必须直接 import game/src/systems/*.ts 与 game/src/replay_harness.ts "
+                            "中的真实实现，覆盖 system_deliverables 的 acceptance_criteria（含数值钳位、"
+                            "宵禁阶段前置检查、同帧 EVT_BREAK_CURSE 优先于 EVT_DEBATE_EXPOSED 等），"
+                            "不得在测试脚本中重写一份逻辑来通过自测；测试必须从契约规定初始值"
+                            "（例如 ST_WATER_CURSE_STAGE=0、ST_COURT_SUSPICION=20）开始构造，"
+                            "禁止修改初始前提、跳过步骤、弱化断言或在注释中承认未实现来让测试通过；"
+                            "实现不满足需求时应修改实现而不是放宽测试；至少覆盖 AC1（初始 0 后 inject_event "
+                            "EVT_DRINK_RIVER_WATER 再连续两次 IN_CONCEAL_DISGUISE 得 3）与同帧并发优先规则"
+                            "（同帧注入 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 后终态 0 且不包含暴露事件）；"
+                            "同时必须覆盖 SYS-002 的疑心值初始值 20/伪证 +25/实证 -15 与 [0,100] 钳位、"
+                            ">=60 高疑心警示、>=100 触发 EVT_DEBATE_EXPOSED、昼夜阶段切换、"
+                            "压制伪证与第 7 日终局边界、破咒后的后续帧继续提交伪证仍正常增加疑心并触发暴露、"
+                            "以及复杂状态（含事件日志/边界值）的受限 YAML 存读档往返断言，"
+                            "未覆盖任一需求条款视为交付不合格。"
+                            "输出前必须逐条自检本提示全部硬性约束与 previous_feedback，全部满足后再返回；"
+                            "不得返回占位、摘录、省略号或不完整文件。"
+                            "最终红线（任一不满足即不合格）：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径"
+                            "（正斜杠）、全部以 game/ 开头并位于授权写域内、路径不得重复（含大小写重复），"
+                            "禁止绝对路径、盘符、反斜杠或写到 contracts/ 根目录；"
+                            "所有类型导入使用 import type、所有 import 语句位于文件顶部且 npm test 可由 Node v24 "
+                            "直接执行无语法/导入错误；所有文件禁止出现 Date.now/new Date/Math.random/"
+                            "performance.now/crypto.randomUUID 字面量；禁止出现 placeholder、占位、TODO、"
+                            "未实现、暂假设、可能失败、for now、we assume 或返回常量的空桩函数；"
+                            "每个脚本必须真实 import 或读取实际产物，且所有导出名、字段名（如 frame/frameIndex）"
+                            "在 types.ts、replay_harness.ts、scripts/test.js、scripts/replay.js 之间必须一致；"
+                            "每个测试必须从契约初始值开始覆盖全部 SYS-001/SYS-002 验收标准与边界；"
+                            "replay_harness 不得过滤事件或直接改写 ST_ 字段；注释不得出现 placeholder/Fallback/简化/假设等字样。"
+                            "10. save_schema.yaml 必须明确共享状态/存档字段、类型、取值范围、事件日志排序键与 "
+                            "默认值，并被打包脚本 saveload-check.js 真实读取/校验（验证任意状态的 YAML 存读档"
+                            "往返一致且不依赖系统时间/随机数），不得只用硬编码字符串检查初始空对象。"
+                        )
                     result = calls.call(agent,
                         '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                         '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
                         '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
                         '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
-                        '不要写场景验收文件或以模拟证明替代实际产物。', ctx)
+                        '不要写场景验收文件或以模拟证明替代实际产物。' + replay_rules, ctx)
                     producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                     manifest = materialize(result, ctx, root)
                 else:
@@ -2099,14 +2281,16 @@ class ExecutionService:
                 per_file_limit=self.review_excerpt_limit,
                 total_budget=self.review_total_budget,
             )
-            review_input = {"task": ctx, "artifact_sha256": stable_json_sha256(declared),
+            review_task = {k: v for k, v in ctx.items() if k != "previous_feedback"}
+            review_input = {"task": review_task, "artifact_sha256": stable_json_sha256(declared),
                             "files": [{
                                 "path": f["path"],
                                 "sha256": f["sha256"],
                                 "text_excerpt": ex["text_excerpt"],
                                 "text_chars": ex["text_chars"],
+                                "binary": ex["binary"],
                                 "binary_bytes": f.get("bytes"),
-                                **({"text_truncated": True, "excerpt_limit": ex["excerpt_limit"]}
+                                **({"text_truncated": True, "truncated": True, "excerpt_limit": ex["excerpt_limit"]}
                                    if ex["text_truncated"] or f.get("text_truncated") else {}),
                             } for f, ex in zip(files, excerpts)],
                             "checks": [{"check_id": c["check_id"], "result": c["result"]} for c in checks]}

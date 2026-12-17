@@ -3,14 +3,47 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 from pathlib import Path
+import re
 import secrets
-import signal
 import subprocess
 import sys
+import tempfile
 import time
+from uuid import uuid4
+
+import yaml
+
+KEY_ENV_SEND = "SE_ORCHESTRATOR_KEY"
+KEY_ENV_RECEIVE = "SE_EXECUTION_KEY"
+
+
+def _valid_key(value: str | None) -> bool:
+    return bool(re.fullmatch(r"[0-9a-fA-F]{64}", value or ""))
+
+
+def _resolve_channel_id(spool_dir: Path, requested: str) -> str:
+    if requested:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", requested):
+            raise SystemExit("通道 ID 须为 1 至 64 位字母、数字、下划线或连字符。")
+        return requested
+    marker = spool_dir / ".channel_id"
+    if marker.is_file():
+        saved = marker.read_text(encoding="utf-8").strip()
+        if re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", saved):
+            return saved
+    channel_id = uuid4().hex
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text(channel_id + "\n", encoding="utf-8")
+    return channel_id
+
+
+def _load_base_yaml(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return data if isinstance(data, dict) else {}
 
 
 def prepare_runtime_env(
@@ -44,69 +77,181 @@ def prepare_runtime_env(
 def main() -> None:
     parser = argparse.ArgumentParser(description="一键拉起独立解耦的三层服务（L1+L2+L3 + Studio 轻聚合门户）")
     parser.add_argument("--studio-port", type=int, default=8080, help="Studio 统一门户端口 (默认 8080)")
-    parser.add_argument("--exec-port", type=int, default=8081, help="独立第三层执行服务端口 (默认 8081)")
-    parser.add_argument("--shared-blob-dir", default=".shared_artifacts", help="L2/L3 共享产物大文件目录（方案 A，默认 .shared_artifacts）")
+    parser.add_argument(
+        "--exec-port",
+        "--execution-port",
+        dest="exec_port",
+        type=int,
+        default=8081,
+        help="独立第三层执行服务端口 (默认 8081；兼容 --execution-port)",
+    )
+    parser.add_argument("--shared-blob-dir", default=".shared_artifacts", help="HTTP 模式共享产物目录（默认 .shared_artifacts）")
+    parser.add_argument("--transport", choices=("spool", "http"), default="spool")
     parser.add_argument("--mock", action="store_true", help="Mock 离线仿真模式")
-    parser.add_argument("--execution-demo", action="store_true", help="加载内置西游执行模板")
+    parser.add_argument("--execution-demo", action="store_true", help="两端加载内置西游执行模板（同一模板）")
+    parser.add_argument("--execution-template", action="append", metavar="YAML", help="两端显式加载同一执行模板 YAML")
     parser.add_argument("--demo-seed", action="store_true", help="预置第一层演示项目")
+    parser.add_argument("--project-id", default="xiyou-nverguo", help="E1/E8 通道绑定的项目 ID (默认 xiyou-nverguo)")
+    parser.add_argument("--spec-version", default="v1.0.0", help="E1/E8 通道绑定的规格版本 (默认 v1.0.0)")
+    parser.add_argument("--channel-id", default="", help="可选固定通道 ID；默认在通道目录内持久生成")
+    parser.add_argument("--runtime-root", default="", help="隔离状态根目录；留空沿用仓库默认状态目录")
     args = parser.parse_args()
 
     base_dir = Path(__file__).resolve().parent
-    spool_dir = base_dir / ".runtime_spool"
-    spool_dir.mkdir(parents=True, exist_ok=True)
-    shared_blob_dir = Path(args.shared_blob_dir)
+    runtime_root = Path(args.runtime_root).resolve() if args.runtime_root else None
+    if runtime_root is not None:
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        spool_dir = runtime_root / "spool"
+        l2_state = runtime_root / "orchestrator" / "state"
+        l2_workspace = runtime_root / "orchestrator" / "workspace"
+        l3_state = runtime_root / "execution" / "state"
+        l1_state = runtime_root / "deliberation" / "state"
+        l1_memory = runtime_root / "deliberation" / "memory"
+        handoff_root = runtime_root / "handoff"
+    else:
+        spool_dir = base_dir / ".runtime_spool"
+        l2_state = None
+        l2_workspace = None
+        l3_state = None
+        l1_state = None
+        l1_memory = None
+        handoff_root = None
+    shared_blob_dir = spool_dir / "artifacts" if args.transport == "spool" else Path(args.shared_blob_dir)
     if not shared_blob_dir.is_absolute():
-        shared_blob_dir = (base_dir / shared_blob_dir).resolve()
+        shared_blob_dir = ((runtime_root or base_dir) / shared_blob_dir).resolve()
     shared_blob_dir.mkdir(parents=True, exist_ok=True)
     env = prepare_runtime_env(os.environ, shared_blob_dir)
 
-    l3_cmd = [
-        sys.executable,
-        "-B",
-        "execution_app.py",
-        "--port",
-        str(args.exec_port),
-        "--http-bridge",
-        "--shared-blob-dir",
-        str(shared_blob_dir),
-        *(["--mock"] if args.mock else []),
-        *(["--execution-demo"] if args.execution_demo else []),
-    ]
-    studio_cmd = [
-        sys.executable,
-        "-B",
-        "studio_app.py",
-        "--port",
-        str(args.studio_port),
-        "--execution-url",
-        f"http://127.0.0.1:{args.exec_port}",
-        "--shared-blob-dir",
-        str(shared_blob_dir),
-        *(["--mock"] if args.mock else []),
-        *(["--execution-demo"] if args.execution_demo else []),
-        *(["--demo-seed"] if args.demo_seed else []),
-    ]
+    if args.transport == "spool":
+        channel_id = _resolve_channel_id(spool_dir, args.channel_id)
+        orch_key = env.get(KEY_ENV_SEND, "")
+        exec_key = env.get(KEY_ENV_RECEIVE, "")
+        if not _valid_key(orch_key):
+            orch_key = secrets.token_hex(32)
+        if not _valid_key(exec_key) or exec_key == orch_key:
+            exec_key = secrets.token_hex(32)
+        env[KEY_ENV_SEND] = orch_key
+        env[KEY_ENV_RECEIVE] = exec_key
+        env["ORCHESTRATOR_API_TOKEN"] = orch_key
 
-    print(f"[run_all] Shared artifact blob store: {shared_blob_dir}", flush=True)
-    print(f"[run_all] Starting independent L3 Execution Plane on :{args.exec_port} ...", flush=True)
-    p_l3 = subprocess.Popen(l3_cmd, cwd=base_dir, env=env)
-    time.sleep(1.0)
-    print(f"[run_all] Starting Studio Portal (L1 + L2 + proxy -> L3 :{args.exec_port}) on :{args.studio_port} ...", flush=True)
-    p_studio = subprocess.Popen(studio_cmd, cwd=base_dir, env=env)
+    templates = [str(Path(path).resolve()) for path in (args.execution_template or [])]
+    if args.execution_demo:
+        demo_tpl = str((base_dir / "examples" / "execution" / "xiyou_v2_full.yaml").resolve())
+        if demo_tpl not in templates:
+            templates.append(demo_tpl)
+    template_cfg: dict = {}
+    if templates:
+        template_cfg["execution_templates"] = templates
 
+    if args.transport == "spool":
+        common_remote = {
+            "project_id": args.project_id,
+            "spec_version": args.spec_version,
+            "channel_id": channel_id,
+            "directory": str(spool_dir),
+            "protocol": "exec-protocol/v2",
+        }
+        l2_remote = {
+            **common_remote,
+            "role": "orchestrator",
+            "send_key_env": KEY_ENV_SEND,
+            "receive_key_env": KEY_ENV_RECEIVE,
+        }
+        l3_remote = {
+            **common_remote,
+            "role": "execution",
+            "send_key_env": KEY_ENV_RECEIVE,
+            "receive_key_env": KEY_ENV_SEND,
+        }
+
+    l2_cfg = _load_base_yaml(base_dir / "orchestrator_runtime.yaml")
+    if l2_state is not None:
+        l2_cfg["state_root"] = str(l2_state)
+        l2_cfg["workspace_root"] = str(l2_workspace)
+        l2_cfg["handoff_root"] = str(handoff_root)
+    l2_cfg.update(template_cfg)
+    l2_cfg.pop("execution_remote", None)
+
+    l3_cfg: dict = {
+        "state_root": str(l3_state) if l3_state is not None else ".execution_plane/",
+        **template_cfg,
+    }
+
+    if args.transport == "spool":
+        l2_cfg["execution_remote"] = l2_remote
+        l3_cfg["execution_remote"] = l3_remote
+
+    config_dir = Path(tempfile.mkdtemp(prefix="se-run-all-"))
     try:
-        while p_l3.poll() is None and p_studio.poll() is None:
-            time.sleep(0.5)
-    except KeyboardInterrupt:
-        pass
+        l2_cfg_path = config_dir / "orchestrator_runtime.generated.yaml"
+        l3_cfg_path = config_dir / "execution_plane.generated.yaml"
+        l2_cfg_path.write_text(yaml.safe_dump(l2_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        l3_cfg_path.write_text(yaml.safe_dump(l3_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+        studio_cmd = [
+            sys.executable,
+            "-B",
+            "studio_app.py",
+            "--port",
+            str(args.studio_port),
+            "--execution-url",
+            f"http://127.0.0.1:{args.exec_port}",
+            *(["--shared-blob-dir", str(shared_blob_dir)] if args.transport == "http" else []),
+            "--orchestrator-config",
+            str(l2_cfg_path),
+            *(["--mock"] if args.mock else []),
+            *(["--demo-seed"] if args.demo_seed else []),
+        ]
+        if runtime_root is not None:
+            d_cfg = _load_base_yaml(base_dir / "deliberation_runtime.yaml")
+            d_cfg["state_root"] = str(l1_state)
+            d_cfg["memory_root"] = str(l1_memory)
+            d_cfg["handoff_root"] = str(handoff_root)
+            d_cfg_path = config_dir / "deliberation_runtime.generated.yaml"
+            d_cfg_path.write_text(yaml.safe_dump(d_cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+            studio_cmd.extend(["--deliberation-config", str(d_cfg_path)])
+
+        l3_cmd = [
+            sys.executable,
+            "-B",
+            "execution_app.py",
+            "--port",
+            str(args.exec_port),
+            *(["--http-bridge", "--shared-blob-dir", str(shared_blob_dir)] if args.transport == "http" else []),
+            "--config",
+            str(l3_cfg_path),
+            *(["--mock"] if args.mock else []),
+        ]
+
+        print(f"[run_all] Starting independent L3 Execution Plane on :{args.exec_port} ...", flush=True)
+        p_l3 = subprocess.Popen(l3_cmd, cwd=base_dir, env=env)
+        time.sleep(1.0)
+        print(
+            f"[run_all] Starting Studio Portal (L1 + L2 + proxy -> L3 :{args.exec_port}) on :{args.studio_port} ...",
+            flush=True,
+        )
+        p_studio = subprocess.Popen(studio_cmd, cwd=base_dir, env=env)
+
+        try:
+            while p_l3.poll() is None and p_studio.poll() is None:
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            for proc in (p_studio, p_l3):
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
     finally:
-        for proc in (p_studio, p_l3):
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
+        for leftover in sorted(config_dir.rglob("*"), reverse=True):
+            if leftover.is_file():
+                leftover.unlink(missing_ok=True)
+            elif leftover.is_dir():
+                leftover.rmdir()
+        config_dir.rmdir()
 
 
 if __name__ == "__main__":

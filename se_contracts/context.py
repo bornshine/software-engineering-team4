@@ -330,9 +330,56 @@ def pack_task_context(
             "task_id": task.task_id,
             "scope_tier": bundle.manifest.scope_tier,
             "lead_pillars": bundle.manifest.lead_pillars,
+            "runtime_environment_note": "本机 Node.js v24 原生支持可擦除语法 TypeScript，可直接执行 import 路径含 .ts 的模块，无需 ts-node/esbuild 或任何第三方包。",
+            "frame_priority_semantics": "ST_CURSE_LOCKED 只表示破咒后 ST_WATER_CURSE_STAGE 锁定不可再升；SYS-002 的 ST_COURT_SUSPICION 结算与 EVT_DEBATE_EXPOSED 触发在后续帧独立生效。仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，按契约强制优先结算 EVT_BREAK_CURSE、丢弃该帧的 EVT_DEBATE_EXPOSED；不得永久抑制之后帧的疑心结算与暴露事件。",
             "system_inputs": [
                 {"req_id": d.req_id, "inputs": d.inputs}
                 for d in bundle.system_requirements.stage_deliverables
+            ],
+            "system_deliverables": [
+                {
+                    "req_id": d.req_id,
+                    "title": d.title,
+                    "inputs": d.inputs,
+                    "business_rules": d.business_rules,
+                    "edge_cases": d.edge_cases,
+                    "exposed_state_ids": [x.model_dump(mode="json") for x in d.exposed_state_ids],
+                    "emitted_event_ids": [x.model_dump(mode="json") for x in d.emitted_event_ids],
+                    "acceptance_criteria": d.acceptance_criteria,
+                }
+                for d in bundle.system_requirements.stage_deliverables
+            ],
+            "contract_action_event_mapping": [
+                {
+                    "term_in_requirements": "误饮子母河水",
+                    "contract_ref": "EVT_DRINK_RIVER_WATER",
+                    "kind": "event",
+                    "guidance": "通过 scenario steps[].actions[].inject_event 注入；状态 ST_WATER_CURSE_STAGE 由 0 变为 1；不是 input，不得新造 IN_ 标识符。",
+                },
+                {
+                    "term_in_requirements": "隐瞒/伪装",
+                    "contract_ref": "IN_CONCEAL_DISGUISE",
+                    "kind": "input",
+                    "guidance": "通过 scenario steps[].actions[].input 触发；未被拆穿时 ST_WATER_CURSE_STAGE +1（上限 3）；阶段 3 再隐瞒立即触发 EVT_DEBATE_EXPOSED。",
+                },
+                {
+                    "term_in_requirements": "宵禁阶段使用落胎泉试样",
+                    "contract_ref": "IN_SPRING_SAMPLE_SAMPLE",
+                    "kind": "input",
+                    "guidance": "仅当处于宵禁阶段且 action.context.is_genuine === true（核验为真品落胎泉）时成功触发 EVT_BREAK_CURSE，ST_WATER_CURSE_STAGE 归 0 并锁定不可再升；伪造或未核验不得破咒。",
+                },
+                {
+                    "term_in_requirements": "向案台呈递证物卡（伪证/实证）",
+                    "contract_ref": "IN_SUBMIT_EVIDENCE_SUBMIT",
+                    "kind": "input",
+                    "guidance": "真伪通过共享状态或动作上下文的显式确定性字段区分；伪证 +25、实证 -15，结果钳位到 [0,100]；不得新造 IN_ 标识符。",
+                },
+                {
+                    "term_in_requirements": "昼夜阶段切换",
+                    "contract_ref": "IN_ADVANCE_PHASE_SWITCH_PHASE",
+                    "kind": "input",
+                    "guidance": "驱动第 1 日至第 7 日及昼夜/宵禁阶段确定性切换，并处理第 7 日终局边界。",
+                },
             ],
         }
         acceptance_list = [

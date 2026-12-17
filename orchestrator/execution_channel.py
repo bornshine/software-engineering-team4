@@ -89,6 +89,9 @@ class ExecutionChannel:
     def ack_incoming(self, project_id: str, spec_version: str, message: Dict[str, Any]) -> None:
         raise NotImplementedError
 
+    def status(self) -> Dict[str, Any]:
+        return {"mode": self.mode, "connected": False, "confirmed": 0, "pending": 0}
+
 
 class InMemoryExecutionChannel(ExecutionChannel):
     """In-memory protocol channel (used by L2 tests and protocol test-doubles without L3 imports)."""
@@ -101,6 +104,15 @@ class InMemoryExecutionChannel(ExecutionChannel):
         self._inbox: List[Dict[str, Any]] = []
         self.acked_ids: List[str] = []
         self._seq = 0
+
+    def status(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "connected": False,
+            "reason": "进程内测试通道，未连接独立执行层；请配置 execution_remote 共享目录通道。",
+            "confirmed": 0,
+            "pending": len(self.sent_events),
+        }
 
     def send_event(
         self,
@@ -213,6 +225,19 @@ class SpoolExecutionChannel(ExecutionChannel):
         finally:
             pending.unlink(missing_ok=True)
 
+    def status(self) -> Dict[str, Any]:
+        confirmed, pending = self.outbox_status()
+        return {
+            "mode": self.mode,
+            "connected": True,
+            "role": self.role,
+            "project_id": self.project_id,
+            "spec_version": self.spec_version,
+            "channel_id": self.channel_id,
+            "confirmed": confirmed,
+            "pending": pending,
+        }
+
     def send_event(
         self,
         project_id: str,
@@ -223,6 +248,11 @@ class SpoolExecutionChannel(ExecutionChannel):
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
     ) -> Dict[str, Any]:
+        if (project_id, spec_version) != (self.project_id, self.spec_version):
+            raise OrchestratorError(
+                "ERR_EXEC_CHANNEL",
+                f"执行通道绑定 {self.project_id}@{self.spec_version}，当前项目 {project_id}@{spec_version} 不匹配。",
+            )
         emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
         self._seq += 1
         self._seq_file.write_text(str(self._seq), encoding="utf-8")
@@ -317,6 +347,10 @@ class HttpExecutionChannel(ExecutionChannel):
     """HTTP bridge client to a standalone execution_app.py instance."""
 
     mode = "http"
+    def status(self) -> Dict[str, Any]:
+        return {"mode": self.mode, "connected": True,
+                "pending": sum(len(rows) for rows in self._pending_valid.values())}
+
     DEFAULT_POLL_LIMIT = 100
     DEFAULT_MAX_POLL_PAGES = 1000
 

@@ -5,7 +5,7 @@ import os
 import tempfile
 import unittest
 from base64 import b64encode
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -23,6 +23,7 @@ from execution_plane import (
     ExecutionHTTPServer,
     MockWorker,
     Model,
+    Producer,
     Roster,
     StandaloneExecutionRuntime,
     materialize,
@@ -330,6 +331,128 @@ class ExecutionAITest(unittest.TestCase):
             l1 = checks["NAR.L1.v1"]
             self.assertEqual(l1["result"], "FAIL")
             self.assertTrue(any("YAML 语法无效" in note for note in l1["evidence"]["failed_checks"]))
+
+    def test_review_reads_source_text_and_marks_binary(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            rt = StandaloneExecutionRuntime({"state_root": str(root / "l3_state")}, base_dir=ROOT, force_mock=False)
+            session = rt.load_handoff(FIXTURE)
+            bundle = load_handoff_bundle(FIXTURE)
+            task = session.tasks["TECH-001"]
+            item = {"task_id": task.task_id, "source_task_id": task.task_id, "versions": [],
+                    "feedback": "", "write_scope": task.writable_paths, "depends_on": []}
+            contexts = []
+            instructions_log = []
+
+            class FakeCalls:
+                def call(self, spec, instructions, context):
+                    contexts.append(context)
+                    instructions_log.append(instructions)
+                    if "独立核对" in instructions:
+                        return {"passed": True, "reason": "已核对全部产物正文。"}
+                    return {"files": [
+                        {"path": "game/package.json", "content": '{"name":"demo"}\n'},
+                        {"path": "game/src/app.ts", "content": "export const answer: number = 42;\n"},
+                        {"path": "game/assets/blob.bin", "base64": b64encode(b"\x00\xffbinary").decode("ascii")},
+                    ]}
+
+                def note(self, value):
+                    return value[:2000]
+
+            producer = Producer(adapter="api", provider="compatible", model="producer-test",
+                                api_base="https://gateway.example/v1", api_key_env="SE_EXEC_TEST_API_KEY",
+                                id="tech-1", discipline="tech")
+            reviewer = Model(adapter="api", provider="compatible", model="review-test",
+                             api_base="https://gateway.example/v1", api_key_env="SE_EXEC_TEST_API_KEY")
+            artifact = rt.service._produce(
+                session, bundle, {"items": {}}, item, {"per_attempt_call_cap": 2},
+                agent=producer, reviewer=reviewer, calls=FakeCalls(), review_lock=nullcontext(),
+            )
+            self.assertEqual(len(contexts), 2)
+            self.assertIn("Date.now()", instructions_log[0])
+            self.assertIn("Math.random()", instructions_log[0])
+            self.assertIn("完全确定性", instructions_log[0])
+            self.assertIn("replay_harness 必须共享并合并两个系统的同一个状态对象", instructions_log[0])
+            self.assertIn("场景断言必须基于该共享状态的真实变化", instructions_log[0])
+            self.assertIn("禁止使用 localeCompare", instructions_log[0])
+            self.assertIn("数值型 timestamp", instructions_log[0])
+            self.assertIn("生成真实可解析的 .yaml 契约文件", instructions_log[0])
+            self.assertIn("不得把契约写到授权写域之外", instructions_log[0])
+            self.assertIn("IN_SPRING_SAMPLE_SAMPLE", instructions_log[0])
+            self.assertIn("必须先校验当前处于宵禁阶段", instructions_log[0])
+            self.assertIn("离线直接执行成功", instructions_log[0])
+            self.assertIn("显式建模宵禁阶段", instructions_log[0])
+            self.assertIn("禁止只打印成功并退出 0 的占位脚本", instructions_log[0])
+            self.assertIn("system_deliverables", instructions_log[0])
+            self.assertIn("ST_COURT_SUSPICION 初始值 20", instructions_log[0])
+            self.assertIn("scenario/v1", instructions_log[0])
+            self.assertIn("EVT_DRINK_RIVER_WATER", instructions_log[0])
+            self.assertIn("禁止按 actions 出现顺序逐个立即发出不可撤回事件", instructions_log[0])
+            self.assertIn("禁止 require/import 任何第三方 npm 包", instructions_log[0])
+            self.assertIn("禁止修改初始前提", instructions_log[0])
+            self.assertIn("禁止在 replay_harness 中硬编码改写 ST_WATER_CURSE_STAGE=0", instructions_log[0])
+            self.assertIn("禁止出现 TODO、未实现、暂假设、可能失败", instructions_log[0])
+            self.assertIn("受限 YAML 子集", instructions_log[0])
+            self.assertIn("replay_harness.ts 中禁止出现 .filter(/.map(", instructions_log[0])
+            self.assertIn("placeholder/占位", instructions_log[0])
+            self.assertIn("同时必须覆盖 SYS-002", instructions_log[0])
+            self.assertIn("ST_COURT_SUSPICION 初始值 20", instructions_log[0])
+            self.assertIn("第 7 日昼间质询结束", instructions_log[0])
+            self.assertIn("perf.js 使用固定迭代次数与结果摘要", instructions_log[0])
+            self.assertIn("finalBranchReached", instructions_log[0])
+            self.assertIn("最终红线（任一不满足即不合格）", instructions_log[0])
+            self.assertIn("禁止使用模块级可变变量/全局计数器", instructions_log[0])
+            self.assertIn("Math.max(ST_WATER_CURSE_STAGE, 1)", instructions_log[0])
+            self.assertIn("所有仅导入类型的语句必须使用", instructions_log[0])
+            self.assertIn("import type", instructions_log[0])
+            self.assertIn("build.js 只做离线静态校验", instructions_log[0])
+            self.assertIn("is_genuine === true", instructions_log[0])
+            self.assertIn("禁止出现 .filter(/.map(", instructions_log[0])
+            self.assertIn("所有 import 语句位于文件顶部", instructions_log[0])
+            self.assertIn("cwd 固定为 game/", instructions_log[0])
+            self.assertIn("files[].path 必须全部是相对 POSIX 路径", instructions_log[0])
+            self.assertIn("解析失败必须抛出错误", instructions_log[0])
+            self.assertIn("不得永久抑制 court_system", instructions_log[0])
+            self.assertIn("破咒后的后续帧继续提交伪证", instructions_log[0])
+            reviewed = {entry["path"]: entry for entry in contexts[1]["files"]}
+            self.assertEqual(reviewed["game/package.json"]["text_excerpt"], '{"name":"demo"}\n')
+            self.assertEqual(reviewed["game/src/app.ts"]["text_excerpt"], "export const answer: number = 42;\n")
+            self.assertFalse(reviewed["game/src/app.ts"]["binary"])
+            self.assertTrue(reviewed["game/assets/blob.bin"]["binary"])
+            self.assertEqual(reviewed["game/assets/blob.bin"]["text_excerpt"], "")
+            self.assertEqual(reviewed["game/assets/blob.bin"]["binary_bytes"], len(b"\x00\xffbinary"))
+            stored = {entry["path"]: entry for entry in artifact["files"]}
+            self.assertEqual(stored["game/src/app.ts"]["text"], reviewed["game/src/app.ts"]["text_excerpt"])
+            self.assertIn("content_b64", stored["game/assets/blob.bin"])
+            checks = {check["check_id"]: check for check in artifact["checks"]}
+            self.assertEqual(checks["AI.REVIEW.v1"]["result"], "PASS")
+
+    def test_artifact_preview_decodes_text_from_all_storage_forms(self):
+        from execution_plane.artifacts import artifact_preview
+        from se_contracts.protocol import ArtifactBlobStore
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = ArtifactBlobStore(Path(folder))
+            raw = "export const x = '中文';\n".encode("utf-8")
+            cases = [
+                {"path": "a.ts", "sha256": "x", "content_b64": b64encode(raw).decode("ascii"), "bytes": len(raw)},
+                {"path": "a.js", "sha256": "x", "bytes_b64": b64encode(b"const y = 1;\n").decode("ascii")},
+                {"path": "a.json", "sha256": "x", "text": '{"ok":true}'},
+            ]
+            ref = store.put_bytes(raw)
+            cases.append({"path": "a.mts", "sha256": "x", "storage_ref": ref["storage_ref"], "raw_sha256": ref["sha256"]})
+            for entry in cases:
+                with self.subTest(path=entry["path"]):
+                    preview = artifact_preview(entry, blob_store=store, limit=8)
+                    self.assertFalse(preview["binary"])
+                    self.assertTrue(preview["text_excerpt"])
+                    self.assertTrue(preview.get("truncated"))
+            binary = artifact_preview(
+                {"path": "a.png", "sha256": "x", "content_b64": b64encode(b"\x89PNG\r\n\x1a\n\x00\x00").decode("ascii")}
+            )
+            self.assertTrue(binary["binary"])
+            self.assertEqual(binary["text_excerpt"], "")
+            self.assertEqual(binary["binary_bytes"], len(b"\x89PNG\r\n\x1a\n\x00\x00"))
 
     def test_roster_limits_and_artifact_write_scope(self):
         roster = Roster.defaults().model_dump()

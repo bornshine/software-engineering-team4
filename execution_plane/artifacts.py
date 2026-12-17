@@ -29,6 +29,18 @@ def is_text_path(path: str) -> bool:
     return Path(str(path or "")).suffix.lower() in TEXT_SUFFIXES
 
 
+def _decode_utf8_text(raw: bytes) -> Optional[str]:
+    if b"\x00" in raw:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if any(ord(ch) < 32 and ch not in "\n\r\t" for ch in text):
+        return None
+    return text
+
+
 def artifact_file(
     path: str,
     sha256: str,
@@ -175,23 +187,54 @@ def review_text_excerpts(
     ``text_truncated`` (whether the excerpt is shorter than the full text) and
     ``excerpt_limit`` (the cap applied to this file).
     """
-    texts = [_artifact_full_text(entry, blob_store=blob_store) for entry in entries]
+    decoded = []
+    for entry in entries:
+        try:
+            decoded.append(artifact_text(entry, blob_store=blob_store))
+        except (ValueError, OSError):
+            decoded.append(_artifact_full_text(entry, blob_store=blob_store))
+    texts = [value or "" for value in decoded]
     caps = _allocate_review_budgets(
         [len(text) for text in texts],
         per_file_limit=per_file_limit,
         total_budget=total_budget,
     )
     results: list[Dict[str, Any]] = []
-    for text, cap in zip(texts, caps):
+    for value, text, cap in zip(decoded, texts, caps):
         total = len(text)
         truncated = total > cap
         excerpt = text[:cap]
         if truncated:
             excerpt += TRUNCATION_MARKER.format(limit=cap, total=total)
         results.append({
+            "binary": value is None,
             "text_excerpt": excerpt,
             "text_chars": total,
             "text_truncated": truncated,
             "excerpt_limit": cap,
         })
     return results
+
+
+def artifact_text(entry: Dict[str, Any], *, blob_store: Optional[ArtifactBlobStore] = None) -> Optional[str]:
+    """Decode an artifact entry as UTF-8 text regardless of its storage form; return None for binary."""
+    return _decode_utf8_text(artifact_bytes(entry, blob_store=blob_store))
+
+
+def artifact_preview(
+    entry: Dict[str, Any],
+    *,
+    blob_store: Optional[ArtifactBlobStore] = None,
+    limit: int = 4000,
+) -> Dict[str, Any]:
+    """Build a review-friendly entry with text excerpt for any decodeable UTF-8 artifact."""
+    raw = artifact_bytes(entry, blob_store=blob_store)
+    text = _decode_utf8_text(raw)
+    preview: Dict[str, Any] = {"path": entry["path"], "sha256": entry["sha256"]}
+    if text is None:
+        preview.update({"binary": True, "text_excerpt": "", "binary_bytes": len(raw)})
+        return preview
+    preview.update({"binary": False, "text_excerpt": text[:limit]})
+    if len(text) > limit:
+        preview["truncated"] = True
+    return preview
