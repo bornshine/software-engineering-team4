@@ -182,6 +182,24 @@ def _feedback_text(value) -> str:
     return "；".join(_feedback_list(value))
 
 
+L1_FAILURE_FEEDBACK_MAX_CHARS = 1500
+
+
+def _check_failure_reason(check, limit: int = L1_FAILURE_FEEDBACK_MAX_CHARS) -> str:
+    """提取 L1 FAIL 检查的具体失败原因：优先 evidence.failed_checks，缺失时退回 detail。"""
+    if not isinstance(check, dict):
+        return ""
+    evidence = check.get("evidence")
+    failed = evidence.get("failed_checks") if isinstance(evidence, dict) else None
+    if isinstance(failed, (list, tuple)):
+        parts = [str(item).strip() for item in failed if str(item).strip()]
+        if parts:
+            text = " · ".join(parts)
+            return text if len(text) <= limit else text[: max(0, limit - 1)] + "…"
+    # detail 已由各自检查器限长（如 AI.REVIEW.v1 经 calls.note）；原样保留，避免截掉失败要点。
+    return str(check.get("detail") or "").strip()
+
+
 def _roster_mode(roster) -> str:
     """Normalize roster mode to unified L3 vocabulary: 'live' | 'mock' (legacy 'api' => 'live')."""
     getter = getattr(roster, "effective_mode", None)
@@ -1964,9 +1982,16 @@ class ExecutionService:
             if not passed:
                 item["machine_gap_count"] += 1
                 if checked_ai is not None:
-                    item["feedback"] = _feedback_list(
-                        " · ".join(check["detail"] for check in artifact["checks"] if check["result"] != "PASS")
+                    failure_text = " · ".join(
+                        reason
+                        for reason in (
+                            _check_failure_reason(check)
+                            for check in artifact["checks"]
+                            if check["result"] != "PASS"
+                        )
+                        if reason
                     )
+                    item["feedback"] = _feedback_list(failure_text or "共享编排 L1 确定性检查")
             else:
                 item["autorun_retry_count"] = 0
                 item.pop("last_ai_error", None)
@@ -2166,9 +2191,7 @@ class ExecutionService:
                     last_checks = item["versions"][-1].get("checks") or []
                     for chk in last_checks:
                         if chk.get("result") == "FAIL":
-                            ev = chk.get("evidence") or {}
-                            f_list = ev.get("failed_checks") if isinstance(ev, dict) else None
-                            detail_msg = "; ".join(str(x) for x in f_list) if f_list else str(chk.get("detail") or "")
+                            detail_msg = _check_failure_reason(chk)
                             prev_fb.append({"source": chk.get("check_id", "CHECK"), "reason": detail_msg})
                 ctx.update(attempt=version, injected_faults=[], previous_feedback=prev_fb)
                 ctx["writable_paths"] = item["write_scope"]

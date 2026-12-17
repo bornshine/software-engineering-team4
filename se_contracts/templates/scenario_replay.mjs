@@ -45,9 +45,58 @@ export function loadSystemSpec(reqId) {
   return null;
 }
 
+function toComparableNumber(value) {
+  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
+  if (typeof value === "string" && value.trim() !== "") {
+    const num = Number(value);
+    return Number.isFinite(num) ? num : NaN;
+  }
+  return NaN;
+}
+
+function whenStateConditionMatches(actual, condition, key, ruleIndex, diagnostics) {
+  if (condition === null || typeof condition !== "object" || Array.isArray(condition)) {
+    return actual === condition;
+  }
+  let matched = true;
+  for (const [op, expected] of Object.entries(condition)) {
+    let ok = false;
+    if (op === "eq") {
+      ok = actual === expected;
+    } else if (op === "ne") {
+      ok = actual !== expected;
+    } else if (op === "lt" || op === "lte" || op === "gt" || op === "gte") {
+      const a = toComparableNumber(actual);
+      const b = toComparableNumber(expected);
+      if (Number.isFinite(a) && Number.isFinite(b)) {
+        if (op === "lt") ok = a < b;
+        else if (op === "lte") ok = a <= b;
+        else if (op === "gt") ok = a > b;
+        else ok = a >= b;
+      }
+    } else if (op === "in") {
+      if (Array.isArray(expected)) {
+        ok = expected.includes(actual);
+      } else {
+        diagnostics.push(
+          `rule[${ruleIndex}] when_state.${key}.in 需要数组条件，已按不匹配处理`
+        );
+      }
+    } else {
+      diagnostics.push(
+        `rule[${ruleIndex}] when_state.${key} 含未知操作符 ${op}，已按不匹配处理`
+      );
+    }
+    if (!ok) matched = false;
+  }
+  return matched;
+}
+
 export function applyTransitions(scenario, transitions) {
   const state = { ...(scenario.initial_state || {}) };
   const emitted = [];
+  const diagnostics = [];
+  let ruleIndex = 0;
   for (const step of scenario.steps || []) {
     for (const act of step.actions || []) {
       const actInput = act.input;
@@ -55,14 +104,16 @@ export function applyTransitions(scenario, transitions) {
       // 证据语义：inject_event 只是输入刺激（用于匹配规则的 on_event），绝不进入 emitted；
       // emitted 只包含实现规则 emit_events/emit_event 真正产生的事件。
       for (const rule of transitions) {
+        ruleIndex += 1;
         if (!rule || typeof rule !== "object") continue;
         if (rule.on_input && rule.on_input !== actInput) continue;
         if (rule.on_event && rule.on_event !== actEvent) continue;
-        if (rule.mode && rule.mode !== act.mode) continue;
+        // action 未声明 mode 时不约束规则；双方都声明时才要求一致。
+        if (rule.mode && act.mode && rule.mode !== act.mode) continue;
         const whenSt = rule.when_state || {};
         let matched = true;
         for (const [k, v] of Object.entries(whenSt)) {
-          if (state[k] !== v) {
+          if (!whenStateConditionMatches(state[k], v, k, ruleIndex, diagnostics)) {
             matched = false;
             break;
           }
@@ -94,7 +145,7 @@ export function applyTransitions(scenario, transitions) {
       }
     }
   }
-  return { state, emitted };
+  return { state, emitted, diagnostics };
 }
 
 function collectInjectedEvents(scenario) {
@@ -219,7 +270,7 @@ export function evaluateScenario(scenario, implOverride = null) {
       errors: [tautologyReason],
     };
   }
-  const { state, emitted } = applyTransitions(scenario || {}, transitions);
+  const { state, emitted, diagnostics } = applyTransitions(scenario || {}, transitions);
 
   for (const [k, expectedVal] of Object.entries(expect.final_state || {})) {
     if (state[k] !== expectedVal) {
@@ -261,6 +312,7 @@ export function evaluateScenario(scenario, implOverride = null) {
     final_state: state,
     emitted_events: emitted,
     injected_events: [...collectInjectedEvents(scenario)],
+    ...(diagnostics.length ? { rule_diagnostics: diagnostics } : {}),
     errors,
   };
 }

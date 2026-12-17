@@ -182,6 +182,9 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
             "transitions_rule": (
                 "必须在 *_system.json 中声明 inputs 数组与 transitions 规则表，"
                 "每条规则支持 {on_input?, on_event?, mode?, when_state?, set_state?, clamp?, emit_events?}。"
+                "mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用（建议不写 mode）。"
+                "when_state 值为字面量（严格相等）或操作符对象 {eq,ne,lt,lte,gt,gte,in}（多个操作符需全部满足，in 用数组）。"
+                "set_state 值为字面量或 '+N'/'-N' 增量字符串（可配 clamp）。"
             ),
             "contract_id_array_rule": (
                 "*_system.json 的 inputs / states / events 必须是契约原始 ID 的字符串数组，"

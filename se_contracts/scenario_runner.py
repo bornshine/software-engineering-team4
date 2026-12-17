@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -123,6 +124,94 @@ def _normalize_contract_id_list(
 def _as_rule_mapping(value: Any) -> Dict[str, Any]:
     """规则字段容错：只接受对象映射，其余（None/列表/标量）视为空。"""
     return value if isinstance(value, dict) else {}
+
+
+def _comparable_number(value: Any) -> Optional[float]:
+    """把状态/条件值转成可比较的有限数值；非数值（None/bool/非数字字符串）返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str) and value.strip():
+        try:
+            num = float(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _when_state_condition_matches(
+    actual: Any,
+    condition: Any,
+    *,
+    key: str,
+    rule_index: int,
+    diagnostics: List[Dict[str, Any]],
+    req_id: str,
+) -> bool:
+    """when_state 条件：字面量严格相等，或操作符对象 {eq,ne,lt,lte,gt,gte,in}。
+
+    与权威模板 ``scenario_replay.mjs`` 保持同一语义：多个操作符全部满足才算匹配；
+    ``in`` 需要数组条件；未知操作符按不匹配处理并记诊断。
+    """
+    if not isinstance(condition, dict):
+        return actual == condition
+    matched = True
+    for op, expected in condition.items():
+        ok = False
+        if op == "eq":
+            ok = actual == expected
+        elif op == "ne":
+            ok = actual != expected
+        elif op in ("lt", "lte", "gt", "gte"):
+            a = _comparable_number(actual)
+            b = _comparable_number(expected)
+            if a is not None and b is not None:
+                ok = {
+                    "lt": a < b,
+                    "lte": a <= b,
+                    "gt": a > b,
+                    "gte": a >= b,
+                }[op]
+        elif op == "in":
+            if isinstance(expected, (list, tuple, set)):
+                ok = actual in expected
+            else:
+                diagnostics.append(
+                    {
+                        "reason": "when_state_in_requires_array",
+                        "req_id": req_id,
+                        "rule_index": rule_index,
+                        "state": key,
+                    }
+                )
+        else:
+            diagnostics.append(
+                {
+                    "reason": "unknown_when_state_operator",
+                    "req_id": req_id,
+                    "rule_index": rule_index,
+                    "state": key,
+                    "operator": str(op),
+                }
+            )
+        if not ok:
+            matched = False
+    return matched
+
+
+def _numeric_delta(value: Any, expr: str) -> Optional[Any]:
+    """解析 '+N'/'-N' 增量；支持整数与浮点，非法表达式返回 None（按原样写入）。"""
+    base = _comparable_number(value)
+    delta = _comparable_number(expr)
+    if base is None or delta is None:
+        return None
+    nxt = base + delta
+    if nxt.is_integer():
+        return int(nxt)
+    return nxt
 
 
 def _as_string_list(value: Any) -> List[str]:
@@ -937,6 +1026,9 @@ def _run_via_external_harness(
 def _apply_generic_transition_rules(
     sc: ScenarioSpec,
     transitions: List[Dict[str, Any]],
+    *,
+    req_id: str = "",
+    diagnostics: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """
     通用数据驱动状态迁移解释器：支持任意 2D 游戏在 sys-*_system.json 中声明 transitions 规则表，
@@ -945,13 +1037,16 @@ def _apply_generic_transition_rules(
     证据语义：`inject_event` 只是输入刺激（用于匹配规则的 on_event），绝不进入 emitted；
     emitted 只包含实现规则 `emit_events`/`emit_event` 真正产生的事件。
     """
+    diagnostics = diagnostics if diagnostics is not None else []
     state = dict(sc.initial_state)
     emitted: List[str] = []
+    rule_index = 0
     for step in sc.steps:
         for act in step.actions:
             act_input = act.get("input")
             act_event = act.get("inject_event")
             for rule in transitions:
+                rule_index += 1
                 # 模型可能把规则写成字符串/列表：非对象规则直接忽略，不让确定性检查崩。
                 if not isinstance(rule, dict):
                     continue
@@ -959,27 +1054,41 @@ def _apply_generic_transition_rules(
                     continue
                 if rule.get("on_event") and rule.get("on_event") != act_event:
                     continue
-                if rule.get("mode") and rule.get("mode") != act.get("mode"):
+                # action 未声明 mode 时不约束规则；双方都声明时才要求一致。
+                if rule.get("mode") and act.get("mode") and rule.get("mode") != act.get("mode"):
                     continue
                 # 检查前置条件 when_state
                 when_st = _as_rule_mapping(rule.get("when_state"))
-                if any(state.get(k) != v for k, v in when_st.items()):
+                if any(
+                    not _when_state_condition_matches(
+                        state.get(k),
+                        v,
+                        key=str(k),
+                        rule_index=rule_index,
+                        diagnostics=diagnostics,
+                        req_id=req_id,
+                    )
+                    for k, v in when_st.items()
+                ):
                     continue
                 for k, expr in _as_rule_mapping(rule.get("set_state")).items():
                     if isinstance(expr, str) and (expr.startswith("+") or expr.startswith("-")):
-                        try:
-                            cur = int(state.get(k, 0))
-                            nxt = cur + int(expr)
-                        except (TypeError, ValueError):
+                        cur = state.get(k)
+                        if cur is None:
+                            cur = 0
+                        nxt = _numeric_delta(cur, expr)
+                        if nxt is None:
                             # 非数值表达式（如 "+?" 或对象）按原样写入，交由场景断言暴露问题。
                             state[k] = expr
                             continue
                         bounds = _as_rule_mapping(rule.get("clamp")).get(k)
                         if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
-                            try:
-                                nxt = max(int(bounds[0]), min(int(bounds[1]), nxt))
-                            except (TypeError, ValueError):
-                                pass
+                            lo = _comparable_number(bounds[0])
+                            hi = _comparable_number(bounds[1])
+                            if lo is not None and hi is not None:
+                                nxt = max(lo, min(hi, float(nxt)))
+                                if nxt.is_integer():
+                                    nxt = int(nxt)
                         state[k] = nxt
                     else:
                         state[k] = expr
@@ -1198,7 +1307,9 @@ def run_scenarios_replay_with_evidence(
 
         injected_events = sorted(_scenario_injected_events(sc))
         if has_declared_transitions:
-            state, emitted = _apply_generic_transition_rules(sc, declared_transitions)
+            state, emitted = _apply_generic_transition_rules(
+                sc, declared_transitions, req_id=req_id, diagnostics=diagnostics
+            )
         else:
             state, emitted = _apply_builtin_demo_rules(sc)
 
