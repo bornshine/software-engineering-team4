@@ -1577,6 +1577,89 @@ ok(fakeWrap.innerHTML.includes('data-arch-plan-state="failed"') && fakeWrap.inne
 ok(fakeWrap.innerHTML.includes('data-arch-plan-retry="force"'), "timeout: retry button available after timeout");
 ok(guard === app.ARCH_PLAN_POLL_MAX_TICKS + 1 && planCtl.refreshes === guard - 1 && app.ARCH_PLAN_POLL_MAX_TICKS === 240, "timeout: one refresh per effective poll tick; final guard tick trips the safety limit before refreshing");
 
+// ===========================================================================
+// 11. v6.2 四阶段泳道（模块 × 四阶段）与架构视图顺序投影
+// ===========================================================================
+ok(app.phaseStageOf({ kind: "TECH" }) === "DEV_STAGE_1", "phaseStageOf: TECH → 工程搭建");
+ok(app.phaseStageOf({ kind: "SYS" }) === "DEV_STAGE_2", "phaseStageOf: SYS → 并行制作");
+ok(app.phaseStageOf({ kind: "INTEG" }) === "DEV_STAGE_3", "phaseStageOf: INTEG → 模块整合");
+ok(app.phaseStageOf({ kind: "QA_FINAL" }) === "DEV_STAGE_4", "phaseStageOf: QA_FINAL → 终验发布");
+ok(app.phaseStageOf({ kind: "XINTEG", task_id: "XINTEG-1" }) === "DEV_STAGE_3", "phaseStageOf: XINTEG → 模块整合");
+ok(app.phaseStageOf({ kind: "SYS", dev_stage: "DEV_STAGE_1" }) === "DEV_STAGE_1", "phaseStageOf: explicit dev_stage wins");
+
+const phaseHtml = app.buildPhaseSwimlaneHtml(arch, {});
+ok(typeof phaseHtml === "string" && phaseHtml.includes('data-phase-root="1"'), "phase: renders phase root");
+const phaseLaneCount = (phaseHtml.match(/data-phase-lane="/g) || []).length;
+ok(phaseLaneCount === arch.modules.length, `phase: one lane per module (${phaseLaneCount})`);
+const phaseTaskIds = [...phaseHtml.matchAll(/data-phase-task="([^"]+)"/g)].map((m) => m[1]);
+const phaseExpectedIds = arch.modules.flatMap((m) => m.tasks.map((t) => t.task_id)).sort();
+ok(JSON.stringify([...phaseTaskIds].sort()) === JSON.stringify(phaseExpectedIds), "phase: every module task appears exactly once in lanes");
+ok(phaseTaskIds.length === new Set(phaseTaskIds).size, "phase: no duplicated task card");
+ok(!phaseHtml.includes("负责模块") && !phaseHtml.includes("role-col"), "phase: no old 6-role column layout");
+const stageHeadOrder = ["DEV_STAGE_1", "DEV_STAGE_2", "DEV_STAGE_3", "DEV_STAGE_4"].map((s) => phaseHtml.indexOf(`data-phase-stage-head="${s}"`));
+ok(stageHeadOrder.every((n, i) => n > 0 && (i === 0 || n > stageHeadOrder[i - 1])), "phase: four stage headers in order");
+for (const m of arch.modules) {
+  for (const t of m.tasks) {
+    const st = app.phaseStageOf(t);
+    const needle = `data-phase-task="${t.task_id}" data-phase-task-state="${t.state}" data-phase-task-stage="${st}"`;
+    ok(phaseHtml.includes(needle), `phase: ${t.task_id} placed in its dev stage (${st})`);
+  }
+}
+ok(phaseHtml.includes("data-phase-task-stage=\"DEV_STAGE_2\""), "phase: fixture tasks rendered in their DEV_STAGE_2 column");
+const spreadArch = JSON.parse(JSON.stringify(arch));
+const spreadTasks = spreadArch.modules[0].tasks;
+spreadTasks[0].dev_stage = "DEV_STAGE_1";
+spreadTasks[1].dev_stage = "DEV_STAGE_3";
+spreadTasks[2].dev_stage = "DEV_STAGE_4";
+const spreadHtml = app.buildPhaseSwimlaneHtml(spreadArch, {});
+ok(["DEV_STAGE_1", "DEV_STAGE_2", "DEV_STAGE_3", "DEV_STAGE_4"].every((st) => spreadHtml.includes(`data-phase-task-stage="${st}"`)), "phase: tasks can occupy all four stage columns");
+ok(phaseHtml.includes("phase-matrix-table") && phaseHtml.includes("模块关联矩阵"), "phase: module relation matrix present");
+const phasePairs = app.phaseLinkIndex(arch);
+const matrixButtons = (phaseHtml.match(/data-phase-matrix-from="/g) || []).length;
+ok(matrixButtons === phasePairs.size, `phase: matrix shows every linked module pair (${matrixButtons}/${phasePairs.size})`);
+ok(/data-phase-matrix-from="M01" data-phase-matrix-to="M02"[^>]*>.*?C1/.test(phaseHtml), "phase: matrix M01→M02 shows contract C1");
+ok(/data-phase-matrix-from="M02" data-phase-matrix-to="M01"[^>]*>.*?A1/.test(phaseHtml), "phase: matrix M02→M01 shows arbitration A1");
+ok(/data-phase-matrix-from="M01" data-phase-matrix-to="M03"[^>]*>.*?D1/.test(phaseHtml), "phase: matrix M01→M03 shows hard dependency D1");
+ok(/data-phase-matrix-from="M01" data-phase-matrix-to="M03"[^>]*>.*?C1/.test(phaseHtml), "phase: matrix M01→M03 also shows contract C1 (multi-kind pair)");
+const depFiltered = app.buildPhaseSwimlaneHtml(arch, { edgeKind: "dependency" });
+ok(!depFiltered.includes('data-phase-matrix-from="M01" data-phase-matrix-to="M02"'), "phase: dependency filter hides contract-only pair");
+ok(depFiltered.includes('data-phase-matrix-from="M01" data-phase-matrix-to="M03"'), "phase: dependency filter keeps hard dependency pair");
+ok(phaseHtml.includes("phase-rel-chip") && phaseHtml.includes("phase-rel-label") && phaseHtml.includes("前置"), "phase: lane header shows predecessor/downstream relations");
+ok(phaseHtml.includes("phase-lane-x") && phaseHtml.includes("XINTEG-GDD-M01-01"), "phase: lane header shows related integration checkpoints");
+ok(phaseHtml.includes("phase-side-band") && phaseHtml.includes("data-phase-xinteg="), "phase: integration checkpoint band present");
+ok(phaseHtml.includes("data-phase-unassigned=") && phaseHtml.includes("基础工程 / 终验 / 兼容任务"), "phase: legacy unassigned tasks shown in side band");
+const someSeqTask = arch.modules.flatMap((m) => m.tasks).find((t) => Number.isFinite(t.seq) && t.seq > 0);
+ok(Boolean(someSeqTask) && phaseHtml.includes(`>#${someSeqTask.seq}<`), "phase: task cards show module-local order batch #seq");
+ok(phaseHtml.includes("arch-order-chip") && /W\d+/.test(phaseHtml), "phase: lane header shows wave/order chip");
+ok(phaseHtml.includes("前置") && phaseHtml.includes("下游") && phaseHtml.includes("关联 "), "phase: lane header has explicit predecessor/downstream/link-count labels");
+const m03Start = phaseHtml.indexOf('data-phase-lane="M03"');
+const m03Lane = phaseHtml.slice(m03Start, m03Start + 9000);
+ok(m03Lane.includes('data-phase-module="M01"') && m03Lane.includes("前置"), "phase: M03 lane lists M01 as predecessor");
+
+const phaseModuleFocus = app.buildPhaseSwimlaneHtml(arch, { focus: { type: "module", id: "M01" } });
+ok(/class="phase-lane is-selected" data-phase-lane="M01"/.test(phaseModuleFocus), "phase: module focus highlights lane");
+ok(phaseModuleFocus.includes("phase-detail-slot") && phaseModuleFocus.includes('data-arch-detail="module"') && phaseModuleFocus.includes("执行顺序与模块关联"), "phase: module focus renders detail panel");
+const focusTask = arch.modules[0].tasks[0];
+const phaseTaskFocus = app.buildPhaseSwimlaneHtml(arch, { focus: { type: "task", id: focusTask.task_id } });
+ok(new RegExp(`class="phase-task [^"]*is-selected[^"]*" data-phase-task="${focusTask.task_id}"`).test(phaseTaskFocus), "phase: task focus highlights task card");
+const focusX = arch.xintegr[0];
+const phaseXFocus = app.buildPhaseSwimlaneHtml(arch, { focus: { type: "xinteg", id: focusX.node_id } });
+ok(new RegExp(`class="phase-x-card [^"]*is-selected[^"]*" data-phase-xinteg="${focusX.node_id}"`).test(phaseXFocus), "phase: integration focus highlights checkpoint card");
+ok(phaseXFocus.includes("phase-x-title") && phaseXFocus.includes("触发任务"), "phase: integration card/detail shows triggers");
+
+const phaseReadonly = app.buildPhaseSwimlaneHtml({ ...arch, backfill: true, executable: false, backfill_mode: "visual_only" }, {});
+ok(phaseReadonly.includes("arch-readonly-banner") && phaseReadonly.includes("只读诊断视图"), "phase: readonly backfill topology shows read-only banner");
+ok(!phaseHtml.includes("arch-readonly-banner"), "phase: live (non-backfill) topology has no read-only banner");
+ok(app.buildPhaseSwimlaneHtml({}, {}) === "" && app.buildPhaseSwimlaneHtml(null) === "" && app.buildPhaseSwimlaneHtml({ schema_version: "project-topology/v1", modules: [] }) === "", "phase: empty/legacy input returns empty string");
+
+const indexHtmlText = fs.readFileSync(new URL("../frontend/index.html", import.meta.url), "utf8");
+ok(indexHtmlText.includes('data-dag-view="architecture"') && indexHtmlText.includes('data-dag-view="swimlane"'), "index: architecture + swimlane buttons present");
+ok(!indexHtmlText.includes('data-dag-view="topology"') && !indexHtmlText.includes("模块脉络"), "index: old 模块脉络 button removed");
+ok(indexHtmlText.includes("四阶段泳道") && indexHtmlText.includes("模块 × 四阶段"), "index: swimlane button describes module × four stages");
+const cssText = fs.readFileSync(new URL("../frontend/styles.css", import.meta.url), "utf8");
+ok(cssText.includes(".phase-lane-grid") && cssText.includes(".phase-board-scroll") && cssText.includes(".phase-matrix-table"), "css: phase swimlane/matrix styles present");
+ok(cssText.includes("body.in-studio .phase-main") && cssText.includes("grid-template-columns: 184px repeat(4, minmax(150px, 1fr))") && cssText.includes(".phase-main { align-items: flex-start; flex-direction: column; }"), "css: studio stacking + 4-stage grid");
+
 if (process.env.ARCH_DEBUG) {
   const txt = (h) => String(h).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   const dbg = {

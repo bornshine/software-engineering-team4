@@ -119,4 +119,5 @@ descoping:
 delegation:
   mode: delegated               # delegated: 下发交付指令；legacy: 仅旧行为
   l2_keeps_e8_gate: true        # 过渡期 L2 仍保留 E8 独立验收；待执行层支持回执后再收紧
-  target_branch: main
+  # 本仓库的交付分支是 new-SE（不得合入 main）；换仓库部署时必须在 YAML 改为此仓库的交付分支。
+  target_branch: new-SE

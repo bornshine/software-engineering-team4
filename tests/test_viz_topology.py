@@ -220,9 +220,12 @@ class TestVizTopologyXiyou(_EngineCase):
     def test_static_frontend_assets_include_topology_view(self) -> None:
         with urlopen(f"{self.base}/", timeout=15) as resp:
             html = resp.read().decode("utf-8")
-        self.assertIn('data-dag-view="topology"', html)
+        # v6.2：旧「模块脉络」按钮已移除；保留架构视图 + 模块×四阶段泳道两个入口，
+        # 旧拓扑渲染函数仍作为旧后端回退保留在 app.js 中（见下方断言）。
+        self.assertIn('data-dag-view="architecture"', html)
         self.assertIn('data-dag-view="swimlane"', html)
-        self.assertIn("模块脉络", html)
+        self.assertNotIn('data-dag-view="topology"', html)
+        self.assertNotIn("模块脉络", html)
         self.assertIn("四阶段泳道", html)
         with urlopen(f"{self.base}/app.js", timeout=15) as resp:
             js = resp.read().decode("utf-8")
@@ -707,6 +710,7 @@ class TestArchitectureTopology(_EngineCase):
                 "tiers",
                 "descoping",
                 "stats",
+                "ordering",
             },
         )
         self.assertEqual(a["schema_version"], "arch-view/v1")
@@ -1160,6 +1164,8 @@ class TestArchitectureTopology(_EngineCase):
                 "missing_tasks": 1,
                 "cross_link_count": 7,
                 "arbitration_count": 1,
+                "wave_count": 2,
+                "cyclic_modules": 0,
             },
         )
         # tiers: distribution of final quality tiers across every projected task.
@@ -1384,7 +1390,10 @@ class TestArchitectureTopology(_EngineCase):
         # view switch + default architecture view markup
         self.assertIn('data-dag-view="architecture"', index_html)
         self.assertIn("架构视图", index_html)
-        self.assertIn("模块脉络", index_html)
+        # v6.2：不再提供「模块脉络」按钮，改为「架构视图 + 模块×四阶段泳道」。
+        self.assertNotIn("模块脉络", index_html)
+        self.assertIn('data-dag-view="swimlane"', index_html)
+        self.assertIn("四阶段泳道", index_html)
         # architecture renderer functions and data hooks
         for needle in (
             "function renderArchitecture(",
@@ -1569,7 +1578,7 @@ class TestArchitectureTopology(_EngineCase):
         detail = f"node={node}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         self.assertEqual(proc.returncode, 0, detail)
         self.assertIn("arch_viz_frontend_ok", proc.stdout, detail)
-        self.assertIn("(592 checks)", proc.stdout, detail)
+        self.assertIn("(641 checks)", proc.stdout, detail)
 
 
 if __name__ == "__main__":

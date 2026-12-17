@@ -1,6 +1,6 @@
 # 编排层 v6 模块化架构调整设计报告
 
-> 版本：2026-12-17（v6 + **v6.1 追补**，见 §14） · 分支：`new-SE`（未合并 `main` 或其他分支）
+> 版本：2026-12-17（v6 + **v6.1 追补** §14 + **v6.2 可视化二轮重构** §15） · 分支：`new-SE`（未合并 `main` 或其他分支）
 > 范围：`orchestrator/` + `frontend/` + `orchestrator_runtime.yaml` + `tests/`（**未修改** `execution_plane/`、`se_contracts/`）
 > 依据：用户需求、《orchestrator_v6_redesign_report.md》原方案、独立评审（失实/冲突/技术缺陷/遗漏）、现有代码与测试
 > 配套阅读：`docs/orchestrator_guide.md`、`docs/execution_remote_pilot.md`、`docs/test_gate.md`
@@ -15,8 +15,8 @@
    - **模块化排期与联调**：`compile_architecture` 生成 `E1 plan v3`（模块组、组级依赖、联调节点 `XINTEG`、每任务微步骤 `substeps` 与验收重点）；E1 顶层新增 `architecture_directive`、`quality_directives`、`delivery_directive`、`capabilities`；**不改** `execution_plane/` 与 `se_contracts/`，旧 L3 仍按原协议工作。
    - **动态减重（分级授权）**：`descoping/v1`；执行层/导演提交时间压力报告 → 只对**未开工**生产任务逐档降质（Q3→Q2→Q1→Q0），迭代重算 CPM、按真实关键路径收益挑选；P2 自动、P1 与任何 Q0 必须人工审批、P0/TECH/INTEG/QA-FINAL/XINTEG 永不减、核心模块保底 Q2；配额与步数上限；不能填平时返回 `awaiting_approval` / `cannot_meet`，不谎报达标。
    - **职责委托契约（为"检验/合流/入库交给执行层"立接口）**：E1 携带 `delivery-directive/v1`（执行层自检、合流到目标分支、提交、回执要求）；L2 能审计 `merge-audit-receipt/v1`（证据摘要 + Git 真值）；合法回执到达时 L2 跳过 E8 重建/合并，只复核 Git；本期 `l2_keeps_e8_gate: true` 保留旧 E8 兜底。
-   - **可视化架构视图**：默认"架构视图"，展示模块卡片（模块进度、完成/进行中/待开始、减重徽标）、模块内子任务与微步骤、跨模块契约/仲裁/依赖边（带满足/待满足/阻塞状态）、XINTEG 联调节点、待审批提案；旧"模块脉络/四阶段泳道"保留并可在旧数据上自动回退。
-3. **测试结果（v6.1 最终）**：全量 `python -m unittest discover -s tests -p "test_*.py" -v` 跑 **471 项 → `OK (skipped=6)`**（465 passed / 6 skipped / 0 failed；日志 `.team/full_test_v61b.log`，553.435s），详见 §11。v6 首轮 427 项仅 `test_l1_robustness` 时序敏感用例因高负载偶发失败（单跑通过，未改该路径）；v6.1 首轮 471 项仅 `test_v6_architecture` 一条旧 legacy 断言（`assertFalse(arch["enabled"])`）与只读回填语义冲突，已改为显式断言"展示回填但执行不变"，复跑全绿。前端 `tests/test_arch_viz_frontend.mjs` 592 checks 通过；真实 HTTP + Headless Chrome 现场检查 21/21 通过。
+   - **可视化架构视图**：默认"架构视图"，展示模块卡片（模块进度、完成/进行中/待开始、减重徽标）、模块内子任务与微步骤、跨模块契约/仲裁/依赖边（带满足/待满足/阻塞状态）、XINTEG 联调节点、待审批提案；v6.2 起移除旧三层树"模块脉络"，改为"架构视图（带波次带/W-# 顺序/跨模块边）+ 四阶段泳道（模块 × 阶段 × 小任务 + D/A/C 关联矩阵 + 前置/下游 chips）"两种视图，旧后端/关闭规划的数据仍自动回退旧拓扑。
+3. **测试结果（最新 v6.2）**：全量 `python -m unittest discover -s tests -p "test_*.py" -v` 跑 **482 项 → `OK (skipped=6)`**（476 passed / 0 failed；日志 `.team/full_test_v62.log`，831.823s），详见 §15.6。此前 v6.1 全量 471 项 → `OK (skipped=6)`（553.435s）；v6 首轮 427 项仅 `test_l1_robustness` 时序敏感用例因高负载偶发失败（单跑通过，未改该路径）；v6.1 首轮 471 项仅 `test_v6_architecture` 一条旧 legacy 断言（`assertFalse(arch["enabled"])`）与只读回填语义冲突，已改为显式断言"展示回填但执行不变"，复跑全绿。前端 `tests/test_arch_viz_frontend.mjs` **641 checks 通过**（v6.1 为 592）；真实 HTTP + Headless Chrome 现场检查 **25/25 通过**（v6.1 为 21/21）。
 4. **真实 LLM 调用结果（如实告知）**：v6 首轮实测时本地 magpie 网关 502/超时，已改"传输类失败立即回退"（§4.7）。v6.1 复测网关已恢复可达：`auto/glm-5.4` 极小请求 5.7s OK、模型中心显示"运行中"，但用真实 handoff（`handoff/proj-546523/v1.0.0`、39 条基线任务）完整建图仍 **180s 超时**（`auto/glm-5.4` 与 `auto/deepseek-v4.1-flash` 均失败，`attempts=1`、`usage.calls=0`），按设计**自动回退确定性基线**（`source=deterministic_fallback`：15 模块 / 31 任务 / 80 条跨模块链接 / 15 条仲裁 / 48 个 XINTEG / 每任务 4 条微步骤）。探针定位：prompt 约 24.4k tokens，输出 ≤1024 tokens 时 6.2s 正常，≥2048 tokens 即 80–180s 超时——完整架构 JSON 远超网关当前可承受输出长度。**结论：真实 LLM 产出 DAG 尚未在本环境端到端成功，当前新项目实际使用确定性回退图、旧项目使用只读回填图；LLM 路径（采纳、修复、软质量拒绝、回退）由注入式 fake client 单测覆盖。** 后续需分阶段生成（骨架→分模块细节→关联）或修复网关；详见 §11.3、§14.6 V4、§14.7。
 5. **必须如实说明的边界**：
    - 本期**没有**修改执行层。把"检验/合流/入库"真正交给 L3，需要 L3 实现新的 E1 顶层字段与 `merge_audit_receipt`；当前已经把"给执行层下什么"定义成可交付契约，并保留了 L2 独立验收兜底。
@@ -24,6 +24,7 @@
    - 减重效果以 CPM 估算与执行层上报为依据，存在估算偏差与自报风险；授权、配额、保护是"控制风险"而不是"证明真实省时"。
    - 可视化已渲染减重提案列表与徽标、待审批计数，但**审批按钮未接入前端**（后端 `/descoping/decide` 已可用）。
 6. **v6.1 追补（回应"第二层可视化/DAG/模型分配"三问，见 §14）**：第一版 v6 只在新项目初始化时生成真实架构，且只有 `architecture_plan.json` 存在时前端才渲染架构视图；因此**已有旧项目**（如 `proj-546523`，39 个任务在跑）打开后仍回退旧拓扑，看起来"第二层没改、没有 DAG 图"，且模型中心只有一个 L2 槽（独立 QA），看不到"画 DAG 的 agent"。v6.1 修复：① 旧项目按既有任务 `gdd_ref` 归属 + GDD 交互矩阵生成**只读展示用**模块化 DAG（`source=legacy_backfill`，8 模块 / 39 任务 / 27 条跨模块边，界面明确标注"只读诊断视图"，不参与 E1/派单/减重）；② `/topology` 增加 `planning` 状态、`POST /architecture/plan` 幂等补齐，前端自动触发/轮询/重试/横幅；③ 新增 `orch::ROLE_DAG_ARCHITECT` 并接入模型中心与 `ArchitectModelRegistry`（可单独选模型/热切换）；④ Studio 内嵌布局改为"画布在上、详情在下"并修复自动适配时机（Studio 85%、独立页 67%，不再被裁切）。真实 HTTP + Headless Chrome 现场验证 21/21 通过（§14.7）。
+7. **v6.2 追补（回应"看不到每个模块的小任务与模块间联系、不想再要三层树"，见 §15）**：后端 `topology.py` 增加只读 `ordering`（硬依赖波次 + 稳定全序 + 模块内任务 `#n` 批次，含环保护，不写 plan、不影响调度）；前端默认 `架构视图` 增加波次带与 `W#·#全序` 标记、模块卡片内直接列任务，并新增 `四阶段泳道`（每行一个模块 × 四个阶段，交叉格为任务小卡；顶部可折叠 D/A/C 关联矩阵；行头显示前置/下游；右侧/下方详情可点任务/矩阵格/联调节点）；移除旧三层"模块脉络"按钮与文案。Studio 内嵌改为上下布局、四阶段完整可见、关联矩阵默认折叠；修正波次标题重叠与字号/裁切。真实 Chrome：25/25 检查通过；后端 `test_arch_ordering` 等 115 项定向测试通过；截图见 `docs/assets/v6.2/`。
 
 ---
 
@@ -954,3 +955,99 @@ python -m unittest discover -s tests -p "test_*.py" -v
 - **全量回归（最终）**：`.team/full_test_v61b.log`：`Ran 471 tests in 553.435s` → **`OK (skipped=6)`**（465 passed / 0 failed）。首轮 v6.1 全量 `Ran 471 tests in 652.845s` 仅 1 失败：`test_v6_architecture.LegacyWithoutArchitectureTests.test_legacy_mode_is_unchanged` 的旧断言 `assertFalse(arch["enabled"])` 与只读回填语义冲突；已改为 `test_legacy_execution_unchanged_and_display_backfill_is_readonly` 并显式断言 `_get_architecture is None`、`executable=False`、`ERR_ARCH_DISABLED` 等，复跑全绿。`tests.test_l1_robustness` 单独复跑 12 项通过；`tests.test_integrated_features` 的旧断言已更新为 2 个 L2 槽（QA + DAG 架构师）。
 - **真实 LLM 复测（未成功，如实记录）**：网关已可达（`test_connection` ok，5.7s；`auto/glm-5.4`、`auto/deepseek-v4.1-flash` 均试过），但完整建图调用 180s 超时（`source=deterministic_fallback`、`attempts=1`、`usage.calls=0`）；探针显示 prompt 约 24.4k tokens，输出 ≥2048 tokens 时网关挂起（1024 tokens 6.2s OK）。详见 §11.3。**结论：真实 LLM 画图端到端尚未成功，当前实际使用确定性回退图（15 模块/31 任务/80 关联/15 仲裁/48 XINTEG）**；旧项目为只读回填图（8 模块/39 任务/27 边）。
 - **未验证/未做**：真实 LLM 网关的 v6.1 DAG 重生成端到端（网关长输出超时，需分阶段生成或修复网关）；UI 上"为旧项目触发真实 LLM 重规划"按钮（有意未做）；审批按钮仍为后续（§8.4/§12.4）；XINTEG 真实验证仍需执行层/CI（§5.4）。
+
+---
+
+## 15. v6.2 追补（2026-12-17 晚）：可视化二轮重构——按模块 × 四阶段泳道细看任务与模块关联
+
+### 15.1 这次改动的直接原因
+
+v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有四个可读性问题，用户明确指出"还是原来的样子 / 看不到 DAG / 不够细"：
+
+1. **默认视图不是 v6 图**：前端默认 `dagViewMode` 仍是旧的 `topology`；旧项目没有 `architecture_plan.json` 时更直接空窗，需要用户自己切到"架构视图"。
+2. **图里看不到"每个模块的小任务"**：v6.1 的架构视图只在模块卡片上显示"完成 x/y"，任务清单要点开右侧详情才有；用户无法在同一屏确认"这个模块包含哪些任务、分别处在什么阶段"。
+3. **旧视图是三层树（策划方案 → 模块 → 小任务）**：它把任务收在树节点里，模块之间的依赖、仲裁、契约关系在树上看不见，不适合按"模块联调"来读。
+4. **分层不清、横向拥挤**：模块图原先无波次带、无顺序标签；四阶段泳道与右侧详情并排时列宽不足，Studio 内嵌时只显示前两列，每个阶段的任务列被裁掉，看起来像"没有 DAG"。
+
+因此 v6.2 的重点不是再造一套调度规则（调度仍以 v6 的 `architecture_plan` + E1/E8 为准），而是**把已有的模块/任务/跨模块关联重新投影成可读的两张视图**：`架构视图`（看模块之间怎么连、波次怎么走）与 `四阶段泳道`（看每个模块在四个阶段里有哪些任务、还差什么）。
+
+### 15.2 信息架构：为什么是"模块 × 四阶段"而不是"策划 → 模块 → 任务"三层
+
+新增的第二层视图 `四阶段泳道`（`data-dag-view="swimlane"`）的读法是：
+
+- **每一行 = 一个模块**，行头包含：模块 ID 与标题、状态（已完成/进行中/未开始/部分完成）、P0 等质量档、所属执行组、`W波次` 与 `#全序`、完成数、跨模块关联数、前置/下游模块 chips。
+- **每一列 = 一个执行阶段**：阶段 1 工程搭建 → 阶段 2 并行制作 → 阶段 3 模块整合 → 阶段 4 终验发布。阶段来自任务既有字段（goal / task_kind / 阶段规划），不是前端凭空拆的；没有任务的格子保持空白，不伪造任务。
+- **行与列的交叉格 = 该模块在该阶段的小任务卡片**：卡片显示任务 ID、标题、P0/质量档/Q3 档位、状态、`#n` 模块内依赖批次。点击任务卡片，右侧详情显示任务验收重点、所属模块、执行组、依赖、质量档等。
+- **行顺序 = 硬依赖波次 + 全序**；同一波次内可并行。模块的 `W1/W2/W3` 与 `#1..#N` 同时标在行头和架构视图的波次带上。
+- **关联不藏在树里，而是三处显式呈现**：
+  1. **行头 chips**：前置模块（依赖）与下游模块；
+  2. **顶部模块关联矩阵（可折叠）**：行 = 上游/来源，列 = 下游/接收；格子里的 `D` = 硬依赖（决定波次）、`A` = 仲裁、`C` = 契约；点格子打开右侧"跨模块关联"详情，逐条列出链路与联调符号；`D/A/C` 来自 v6 架构的 `module_depends_on`、仲裁与契约关系，不是任务 `depends_on` 的简单拼接；
+  3. **联调检查点侧带**（架构视图 + 泳道底部）：若有 XINTEG 节点则按模块列出；旧项目只读回填没有 XINTEG 时明确为空，不补造。
+- **架构视图同步增强**：模块按硬依赖分波次，画成带标题的横向波次带（`第 1 波 / 第 2 波 / ...`）；模块卡片显示 `W波次·#全序`，卡片内直接列出全部小任务（含 `#n` 批次）；跨模块连线保留 `dependency`（实线）、`arbitration`（紫）、`contract`（黄）图例，可切换过滤；点击模块、任务、联调节点或关联边都能在右侧/下方详情查看。
+
+这正好回应了用户反对的"四个平行模块 + 每个模块后面一大堆积木式小任务、模块之间没有联系"：本设计中**任务永远挂在所属模块内**，模块之间通过 D/A/C 关联、波次带、矩阵和行头 chips 明确相连；并行只发生在同一波次内，跨波次依赖必须等待。
+
+### 15.3 后端投影契约（只读、不改变执行事实）
+
+新增 `orchestrator/topology.py` 的纯函数 `build_arch_ordering(architecture)`，对每次拓扑请求即时计算并附加到 `architecture.ordering`：
+
+```json
+{
+  "waves": [{"index": 0, "module_ids": ["BOOTSTRAP"]}, ...],
+  "module_order": [{"module_id": "...", "wave": 0, "order": 1}],
+  "task_batches": {"BOOTSTRAP": [{"seq": 1, "task_ids": ["TECH-001"]}], "...": [...]},
+  "wave_count": 3,
+  "cyclic_modules": []
+}
+```
+
+- 波次只考虑 **硬依赖**：`task.depends_on` 且对应源任务属于另一模块，或显式 `module_depends_on`；同波次按计划/模块原序稳定排序；`contract`/`arbitration` 软关联不参与波次，也不制造环。
+- 模块内任务 `seq` 由 **同一模块内**的 `depends_on` 最长路径层号计算（1 起），同层并行，不依赖外部模块任务的编号；因此 `#1/#2` 是"模块内依赖批次"，不是全局执行顺序。
+- 去重、忽略自边与未知任务引用；若模块依赖成环（异常计划），先把强连通分量缩成一个波次（环上模块统一标 `cyclic: true` 并列入 `ordering.cyclic_modules`），下游模块仍排在其后，输出稳定顺序、绝不递归到死循环；`ordering.method` 仍为 `dependency_waves`，不另造 fallback 方法名。
+- `ordering` 只是展示排序信息，**不写 `architecture_plan.json`、不参与 E1 派单、不改变 CPM/减重/验收**；任务状态、标题、阶段仍取自 `TaskRecord` 与 plan 投影。
+- 旧项目 `legacy_backfill` 同样计算 ordering：8 模块、3 波次（BOOTSTRAP → GDD-M01..M06 → ACCEPTANCE）、39 个任务、`task_batches` 中 GDD-M01 有 12 个任务、GDD-M02 有 `#1/#2` 两批。
+
+### 15.4 前端实现要点
+
+- `frontend/app.js`：`archViewState.view` 默认 `"architecture"`；新增 `buildPhaseSwimlaneHtml`、`buildPhaseLaneHtml`、`buildPhaseMatrixHtml`、`buildPhaseSideBandsHtml`、`bindPhaseEvents`、`renderPhaseSwimlane`，并接入 `renderArchitecture`、`refreshTopologyView`、`redrawActiveDagEdges`、`setDagViewMode`（切到"四阶段泳道"即渲染）。
+- 移除旧的"模块脉络"树面板（`模块脉络` 文案与 `renderArchTree` 的展示入口不再出现）；模块卡片/任务细节统一进 `buildArchDetailHtml`，并在 `architecture` 与 `swimlane` 两个视图之间复用。
+- 交互：点击模块行头聚焦模块（右侧详情显示模块任务、四阶段分布、全序/波次/前置下游、跨模块关联）；点击任务卡片查看任务详情；点击矩阵格显示该模块对的全部关联链路；点击联调节点显示触发任务/联调符号/检查项；再次点击取消聚焦；`Ctrl + 滚轮` 缩放、拖拽平移（架构视图）；"适应"按钮重置缩放。
+- `frontend/index.html`：视图切换默认仍显示 `架构视图`，新增 `四阶段泳道` 按钮；`data-dag-view` 标记视图；静态资源版本号随本次更新。
+- `frontend/styles.css`：
+  - 架构图修正波次标题定位（`.arch-wave-band-title` 绝对定位，不再叠在左上角）；
+  - Studio 内嵌与直接打开都把"泳道 + 详情"改为上下布局（`.phase-main { flex-direction: column }`，详情槽 100% 宽、最大 300–320px 高），泳道横向铺满，四阶段全部可见；直接页 `992px` 画布置于 `1012px` 滚动容器内，无横向裁切；
+  - 泳道/表头对齐为 `184px + repeat(4, minmax(150px, 1fr))`，`phase-board-inner` 最小 820px；Studio 内嵌 852px 容器下 4 列完整显示（150px 阶段列宽下标题用省略号，悬停/详情可读全文）。
+  - Studio 内嵌时关联矩阵默认折叠（避免矩阵占满首屏把泳道挤到折叠线以下）；直接打开时默认展开。用户可随时点开，矩阵内容与交互完全一致。
+
+### 15.5 后果、风险与对策（v6.2）
+
+| # | 后果 / 风险 | 对策 | 残余 / 诚实边界 |
+|---|---|---|---|
+| W1 | 新增泳道后页面信息更密，150–160px 的阶段列宽使长标题/长阶段名截断 | 卡片标题用两行省略 + `title` 全量；阶段名可读主标题，详细说明在表头 `title` 与详情；架构视图仍可用 67%→放大和平移读全图；矩阵可折叠 | 1600×1000 下首屏只能看到 1–2 个模块的完整行，需要纵向滚动；未做虚拟滚动 |
+| W2 | 波次/批次是展示推导，可能与用户直觉或未来调度不同 | 只从硬依赖推导；软关联不入波次；`ordering` 只读、不写 plan；单测覆盖并行/环/重复边/未知依赖；界面文案说明"行 = 模块（按硬依赖波次与全序），任务 #n = 模块内依赖批次" | 若执行层自行调整并行策略，界面显示的波次仍是计划图语义，不代表运行时的真实并发 |
+| W3 | 矩阵聚合了模块对，可能把多条任务级依赖压成一条，看起来"少"了 | 格内显示 D/A/C 代码与数量，点开详情的"包含的链路"列出逐条任务级链路（如 BOOTSTRAP→GDD-M01 1 条硬依赖；GDD-M02→M03 等按真实 plan 聚合）；行头保留前置/下游 | 旧项目 `legacy_backfill` 没有真实 XINTEG 记录，检查点显示 0/0；矩阵是回填关系而非 LLM 新图 |
+| W4 | 旧项目仍只有只读回填图（8 模块），不是 LLM 15 模块新图；在新项目上实际跑的也可能是确定性回退图 | 横幅/来源/`backfill_mode` 明确标出；`test_legacy_execution_unchanged_and_display_backfill_is_readonly` 保证不参与 E1/减重/派单 | 真实 LLM 建图当前未成功（网关长输出超时），因此"由聪明严谨的大模型画 DAG"只完成了接口、校验、修复、回退与模型中心接入，端到端真图仍待网关修复或分阶段生成（见 §14.6 V4） |
+| W5 | 用户会以为"执行层已接管检验/合流/入库" | **仍然不是全自动**：本期给 E1 顶层加了 `delivery_directive`（自检/合流/入库/回执责任、目标分支、回执 schema、`merge_audit_receipt` 校验）+ 能力声明；L2 的 `engine.py` 仍保留 E8 独立验收门（`l2_keeps_e8_gate: true` 默认），只有收到合法回执并通过 git ground truth 校验才跳过 L2 重建/合流；执行层代码（`execution_plane/`）未改，不能假定它会自动遵循指令 | 若执行层不实现回执/合流，L2 会走旧 E8 回退，不会丢保护；真正"全部交给执行层"还需下一轮改执行层并在部署中把 `l2_keeps_e8_gate` 置 false；本仓库 `orchestrator_runtime.yaml` 的 `delegation.target_branch` 已改为 `new-SE`，代码默认仍为 `main`，换仓库必须显式配置 |
+| W6 | 配置/默认分支误用可能把产物合到错误分支 | `orchestrator_runtime.yaml` 的委托目标分支设为 `new-SE` 并加注释；`build_delivery_directive` 从 config 读取；回执校验强制 `target_branch` 与配置一致 | 默认值（未配置时）仍是 `main`，仅当部署方忘了配置才触发；本任务仓配置已为 `new-SE`，本次提交只 push `new-SE` |
+| W7 | 审批/减重交互仍缺 UI 按钮；旧项目没有"触发 LLM 重画"按钮 | 减重规则/API/CLI 与文档已就绪，审批接口为后续；旧项目刻意只读回填以避免破坏在途执行 | v6.1 以来一直如实列为未做；v6.2 未改变 |
+
+### 15.6 验证记录（v6.2）
+
+- **全量回归（最终）**：`.team/full_test_v62.log` → `Ran 482 tests in 831.823s` → **`OK (skipped=6)`**（476 passed / 6 skipped / 0 failed）；其中包含本次新增的 `tests/test_arch_ordering.py` 11 项与更新的 `test_viz_topology`/`test_arch_viz_frontend`。
+- **后端**：`python -m unittest tests.test_viz_topology tests.test_arch_ordering -v` → **27 tests OK (skipped=2)**；`test_arch_ordering.py` 11 项覆盖波次、并行稳定序、硬依赖跨模块、软关联不造环、模块内批次、确定性、环标记不挂起、重复/自边、空模块、未知依赖、缺失任务仍按 module_depends_on 排序。
+- **前端单测**：`node tests/test_arch_viz_frontend.mjs` → **641 checks OK**（含泳道 HTML：8 行/39 任务/4 阶段表头/32 单元格/8×8 矩阵/27 关联、seq chips、矩阵与模块点击、矩阵折叠选项、Studio 布局 CSS、旧"模块脉络"不再出现、旧三层树不被默认渲染）。
+- **真实 HTTP + Headless Chrome 现场**（`run_all.py`：Studio 8080 + L2 8081 + L3 8082，真实旧项目 `proj-546523`；*.team/live_ui_check_v62.mjs*）：**25/25 PASS，unexpected errors=0**（已知既有 `proj-25e762` 404 噪声过滤并记录）。检查项：直接编排页默认架构视图、波次带 6 个/顺序 chips 8 个、8 模块 39 任务、点击模块/矩阵、切到四阶段泳道后 8 行/39 个不重复任务/4 个阶段表头/32 个单元格/8 行矩阵/27 个关联格/任务 `#1` 与 `#2` 批次/前置 chips、无横向裁切；Studio iframe 架构视图缩放 85%、泳道 852×620 内 8 行/39 任务/8 矩阵行、`mainDir=column`、board 832 ≤ scroller 852。
+- **截图（随提交放在 `docs/assets/v6.2/`）**：
+  - ![Studio 内嵌架构视图：波次带 + 既有模块 DAG（85%，旧项目只读回填）](assets/v6.2/01_studio_arch_swimlane.png)
+  - ![独立编排页架构视图：6 个波次带、8 模块、39 任务、W/# 顺序与跨模块边（67%）](assets/v6.2/02_orchestrator_arch_wave.png)
+  - ![四阶段泳道（直接页）：顶部模块关联矩阵（D/A/C）+ 8 行模块 × 4 阶段 + 任务小卡与 #批次](assets/v6.2/03_orchestrator_phase_swimlane.png)
+  - ![Studio 内嵌四阶段泳道：矩阵默认折叠，首屏直接看到模块 × 阶段与任务卡](assets/v6.2/04_studio_phase_swimlane.png)
+
+### 15.7 已知缺口与下一步（不粉饰）
+
+1. **执行层是否真的"接单"尚未端到端验证**：本期给执行层的实际输入仍以现有 E1 合同为主体，新增顶层 `architecture_directive`、`quality_directives`、`delivery_directive` 和 `capabilities`；E1 系统提示中加入了 v6 模块/任务/交付指令的阅读约束。但 `execution_plane/` 的 agent 未改成真正执行"自检 → 合流 → 入库 → 回执"的代码，当前只是**合同与审计侧**就绪；在实测中若执行层仍按旧方式回交，L2 的 E8 门会继续工作。要把"检验/合流/入库全部交执行层"真正落地，需要下一阶段改执行层工具与沙箱，并在确认回执覆盖率后把 `l2_keeps_e8_gate` 置 `false`（默认保持 `true` 是安全回退，不是遗漏）。
+2. **真实 LLM 画 DAG 未端到端成功**：模型中心已有 DAG 架构师角色、可切换模型/测试连接；`architecture_planner.py` 有 schema 校验、修复、重试和确定性回退。最近一次真实网关调用完整建图 180s 超时（输出 ≥2048 tokens 即挂起），所以现场看到的旧项目图是只读回填、新项目默认是确定性回退图，并非 LLM 现场重画；这需要修复网关长输出或改为分阶段生成。
+3. **旧项目只读回填**：`proj-546523` 的 8 模块/39 任务来自既有 handoff/tasks 的只读回填，不会触发真实重规划；若希望旧项目也变成 15 模块新图，需要走"冻结在途 → 重规划 → 切换执行计划"的迁移流程（§12.6），本期未做。
+4. **减重审批按钮与"检查/合流/入库"人工确认 UI 未做**：`AUTO/HUMAN/FORBIDDEN` 规则、`/api/projects/<pid>/descoping/...` 接口、CLI/报告已有，但前端无按钮/弹窗；自动档与不下发 `HUMAN` 的流程是安全的默认行为。
+5. **旧项目 `legacy_backfill` 的 XINTEG 为空**：不伪造联调检查点；页面显示 0/0 并标注未生成。只有真实 `architecture_plan`（新项目或迁移后）才有 XINTEG 与模块级联调记录。
+6. **更完整的设计评审/审计记录**：本轮审计发现的主要缺口已汇入 §14.6 与本节 W5–W7；若需要"逐条需求 → 文件/接口/测试"的验收矩阵，可另出一份独立核对表（当前报告 §5–§9、§15 已覆盖主要契约与验证命令）。

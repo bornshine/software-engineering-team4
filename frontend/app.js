@@ -1938,7 +1938,7 @@ function hoverTopologyNode(nodeId) {
 function renderTopology() {
   const wrap = document.getElementById("dag-canvas-wrap");
   if (!wrap) return;
-  wrap.classList.remove("arch-wrap");
+  wrap.classList.remove("arch-wrap", "phase-wrap");
   const model = deriveTopology(sessionData, executionOverview, topologyMeta);
   topologyModel = model;
   wrap.innerHTML = buildTopologyHtml(model, {
@@ -2008,7 +2008,7 @@ function renderDagView() {
     }
     if (ui.kind === "legacy") {
       // 旧后端（/topology 响应没有 planning 键）：与历史行为一致，静默回退旧拓扑。
-      setDagViewButtons("topology");
+      setDagViewButtons("architecture");
       renderTopology();
       return;
     }
@@ -2025,12 +2025,19 @@ function renderDagView() {
       setDagViewButtons("architecture");
       return;
     }
-    setDagViewButtons("topology");
+    setDagViewButtons("architecture");
     renderTopology();
     return;
   }
   if (dagViewMode === "swimlane") {
     setDagViewButtons("swimlane");
+    const { arch, ui } = archPlanCurrentUi();
+    if (arch && renderPhaseSwimlane(arch, ui)) return;
+    // 无模块化架构时：规划中/失败/待触发仍显示规划占位，而不是退回旧 6 角色泳道；
+    // 仅旧后端（legacy）或明确关闭时回退旧版泳道。
+    if (ui && ["triggering", "planning", "auto", "loading", "failed"].includes(ui.kind)) {
+      if (renderArchitecture()) { setDagViewButtons("swimlane"); return; }
+    }
     renderDag();
     return;
   }
@@ -2055,13 +2062,16 @@ function redrawActiveDagEdges() {
     }
     return;
   }
+  if (dagViewMode === "swimlane" && (typeof document !== "undefined" && document.getElementById("phase-board-scroll"))) {
+    return; // 四阶段泳道为 DOM 网格，无需重绘旧 SVG 边
+  }
   const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
   drawDagEdges(sessionData.edges || [], mainSet);
 }
 
 function renderDag() {
   const wrap = document.getElementById("dag-canvas-wrap");
-  if (wrap) wrap.classList.remove("arch-wrap");
+  if (wrap) wrap.classList.remove("arch-wrap", "phase-wrap");
   const tasks = Object.values(sessionData.tasks || {});
   const edges = sessionData.edges || [];
   const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
@@ -2808,7 +2818,7 @@ function bindStaticEvents() {
   document.querySelectorAll(".dag-view-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const view = btn.getAttribute("data-dag-view");
-      dagViewMode = view === "swimlane" ? "swimlane" : view === "architecture" ? "architecture" : "topology";
+      dagViewMode = view === "swimlane" ? "swimlane" : "architecture";
       document.querySelectorAll(".dag-view-btn").forEach((b) => b.classList.toggle("active", b === btn));
       renderDagView();
     });
@@ -3119,6 +3129,7 @@ const ARCH_LAYOUT = {
   cardW: 300, gapX: 28, gapY: 30, padX: 24, padY: 18,
   headH: 84, headGap: 6, rowH: 30, collapsedH: 22, cardPadV: 20, footGap: 4, footH: 24,
   xW: 248, xH: 118, xGapX: 20, xGapY: 18, bandTitleH: 28, bandGap: 30,
+  waveTitleH: 30, waveGapY: 24,
   uW: 152, uH: 56, uGapX: 12, uGapY: 10,
   zoomMin: 0.5, zoomMax: 1.6, zoomStep: 0.1,
 };
@@ -3197,6 +3208,11 @@ function normalizeArchTask(raw, moduleId) {
     gdd_ref: archStr(r.gdd_ref, ""),
     dev_stage: archStr(r.dev_stage, ""),
     is_xintegr: r.is_xintegr === true,
+    // v6.2 只读顺序投影：seq=模块内依赖批次（同批可并行），order=模块内展示全序。
+    seq: Number.isFinite(Number(r.seq)) && Number(r.seq) > 0 ? Math.floor(Number(r.seq)) : null,
+    order: Number.isFinite(Number(r.order)) && Number(r.order) > 0 ? Math.floor(Number(r.order)) : null,
+    intra_depends_on: archArr(r.intra_depends_on).map(String),
+    cross_depends_on: archArr(r.cross_depends_on).filter((x) => x && typeof x === "object").map((x) => ({ task_id: archStr(x.task_id, ""), module_id: archStr(x.module_id, "") })),
     skip_waiver: skip.waiver === true,
     skip_reason: archStr(skip.reason, ""),
     micro_steps: archArr(r.micro_steps).map(String),
@@ -3280,6 +3296,16 @@ function normalizeArchModule(raw, index) {
     group_status: groupStatusText,
     group_status_map: gsMap,
     xintegr_ids: xintegrIds,
+    // v6.2 模块顺序/波次（只读投影；旧后端缺失时由前端按依赖兜底推导）。
+    plan_index: Number.isFinite(Number(r.plan_index)) ? Number(r.plan_index) : index,
+    wave: Number.isFinite(Number(r.wave)) ? Math.max(0, Math.floor(Number(r.wave))) : null,
+    wave_label: archStr(r.wave_label, ""),
+    order: Number.isFinite(Number(r.order)) && Number(r.order) > 0 ? Math.floor(Number(r.order)) : null,
+    module_depends_on: archArr(r.module_depends_on).map(String).filter(Boolean),
+    module_blocks: archArr(r.module_blocks).map(String).filter(Boolean),
+    cyclic: r.cyclic === true,
+    task_order: archArr(r.task_order).map(String).filter(Boolean),
+    task_batches: archArr(r.task_batches).filter((b) => b && typeof b === "object").map((b) => ({ seq: Number(b.seq) || 1, label: archStr(b.label, ""), task_ids: archArr(b.task_ids).map(String), parallel: b.parallel === true })),
     raw: r,
   };
 }
@@ -3451,7 +3477,7 @@ function resolveArchPlanUi(arch, planning, opts) {
     return {
       kind: "failed",
       title: ARCH_PLAN_TEXT.failedTitle,
-      detail: "规划请求未成功，旧版拓扑仍可用；可点击「重试规划」再次尝试。",
+      detail: "规划请求未成功；可点击「重试规划」再次尝试，或等待页面自动重试。",
       error,
       readonly: false,
       planning,
@@ -3476,7 +3502,7 @@ function resolveArchPlanUi(arch, planning, opts) {
     return {
       kind: "failed",
       title: ARCH_PLAN_TEXT.failedTitle,
-      detail: "LLM 架构规划未产出可用结果，旧版拓扑仍可用；可查看错误后重试。",
+      detail: "LLM 架构规划未产出可用结果；可查看错误后点击「重试规划」。",
       error: errText,
       readonly: false,
       planning,
@@ -3548,7 +3574,7 @@ function buildArchPlanStateHtml(ui) {
     html += `<div class="arch-plan-actions"><button type="button" class="arch-plan-retry" data-arch-plan-retry="auto" title="再次触发架构规划（force:false）">重新触发规划</button><span class="arch-plan-action-tip">将再次请求 POST /architecture/plan</span></div>`;
   }
   if (kind === "auto" || kind === "triggering" || kind === "planning") {
-    html += `<div class="arch-plan-wait">正在等待架构规划返回：页面每 ${Math.round(ARCH_PLAN_POLL_MS / 1000)} 秒自动刷新一次 topology，就绪后自动切换到模块化 DAG。期间仍可切到「模块脉络 / 四阶段泳道」查看旧版拓扑。</div>`;
+    html += `<div class="arch-plan-wait">正在等待架构规划返回：页面每 ${Math.round(ARCH_PLAN_POLL_MS / 1000)} 秒自动刷新一次 topology，就绪后自动切换到模块化 DAG。</div>`;
   }
   html += `</div></div></div>`;
   return html;
@@ -3861,6 +3887,10 @@ function normalizeArchitecture(topologyMeta, sessionData) {
     m.xintegr_ids = Array.from(new Set([...m.xintegr_ids, ...hit]));
   }
 
+  // v6.2：只读顺序投影（波次/模块内批次）。后端 /topology 已给 ordering 时直接沿用；
+  // 旧后端或手工 fixture 缺失时按「任务跨模块 depends_on + 硬 dependency 关联」兜底推导。
+  const ordering = applyArchOrdering(modules, crossLinks, raw.ordering || null);
+
   const allTasks = [...modules.flatMap((m) => m.tasks), ...unassigned];
 
   // 质量档：后端给出 tiers；缺失时按任务 quality_tier 反推。
@@ -3962,10 +3992,149 @@ function normalizeArchitecture(topologyMeta, sessionData) {
     tiers,
     descoping,
     stats,
+    ordering,
   };
 }
 
 // ---------- 跨模块关联聚合 + 分层布局 + 边几何 ----------
+
+function applyArchOrdering(modules, crossLinks, rawOrdering) {
+  const mods = archArr(modules);
+  const raw = rawOrdering && typeof rawOrdering === "object" ? rawOrdering : {};
+  const planPos = new Map(mods.map((m, i) => [m.module_id, i]));
+  const taskToMod = new Map();
+  mods.forEach((m) => m.tasks.forEach((t) => taskToMod.set(t.task_id, m.module_id)));
+  const depMap = new Map();
+  const addDep = (fm, tm) => {
+    if (!fm || !tm || fm === tm || !planPos.has(fm) || !planPos.has(tm)) return;
+    depMap.set(fm + "\u0001" + tm, [fm, tm]);
+  };
+  mods.forEach((m) => m.tasks.forEach((t) => archArr(t.depends_on).forEach((d) => {
+    const dm = taskToMod.get(String(d));
+    if (dm) addDep(dm, m.module_id);
+  })));
+  for (const l of archArr(crossLinks)) {
+    // 只有硬依赖决定波次；contract / arbitration 等软关联永不参与分层。
+    if (archKindKey(l.kind) !== "dependency" || l.hard === false) continue;
+    const fm = resolveArchModuleId({ modules: mods }, l.from_module) || taskToMod.get(l.from_task);
+    const tm = resolveArchModuleId({ modules: mods }, l.to_module) || taskToMod.get(l.to_task);
+    addDep(fm, tm);
+  }
+  const deps = [...depMap.values()];
+  const cyclic = new Set(archArr(raw.cyclic_modules).map(String));
+  const rawWaves = archArr(raw.waves);
+  let waveOf = new Map();
+  for (const w of rawWaves) {
+    if (!w || typeof w !== "object") continue;
+    const wn = Number.isFinite(Number(w.wave)) ? Math.max(0, Number(w.wave)) : 0;
+    for (const mid of archArr(w.module_ids)) {
+      const rm = resolveArchModuleId({ modules: mods }, mid);
+      if (rm) waveOf.set(rm, wn);
+    }
+  }
+  if (!waveOf.size || mods.some((m) => !waveOf.has(m.module_id))) {
+    mods.forEach((m) => { if (Number.isFinite(m.wave)) waveOf.set(m.module_id, m.wave); });
+  }
+  if (!waveOf.size || mods.some((m) => !waveOf.has(m.module_id))) {
+    // 前端兜底：Kahn 最长路分层；剩余节点视为循环成员，回落第 0 波（有限、不挂起）。
+    waveOf = new Map();
+    const adj = new Map(mods.map((m) => [m.module_id, []]));
+    const indeg = new Map(mods.map((m) => [m.module_id, 0]));
+    for (const [fm, tm] of deps) {
+      adj.get(fm).push(tm);
+      indeg.set(tm, (indeg.get(tm) || 0) + 1);
+    }
+    const queue = mods.filter((m) => (indeg.get(m.module_id) || 0) === 0).map((m) => m.module_id);
+    queue.sort((a, b) => planPos.get(a) - planPos.get(b));
+    const seen = new Set();
+    while (queue.length) {
+      const u = queue.shift();
+      if (seen.has(u)) continue;
+      seen.add(u);
+      for (const v of adj.get(u) || []) {
+        waveOf.set(v, Math.max(waveOf.get(v) || 0, (waveOf.get(u) || 0) + 1));
+        indeg.set(v, (indeg.get(v) || 1) - 1);
+        if (indeg.get(v) === 0) queue.push(v);
+      }
+      queue.sort((a, b) => planPos.get(a) - planPos.get(b));
+    }
+    for (const m of mods) {
+      if (!seen.has(m.module_id)) { cyclic.add(m.module_id); waveOf.set(m.module_id, 0); }
+    }
+  }
+  for (const m of mods) {
+    if (Number.isFinite(m.wave)) waveOf.set(m.module_id, m.wave);
+    if (!waveOf.has(m.module_id)) waveOf.set(m.module_id, 0);
+  }
+  const ordered = [...mods].sort((a, b) => (waveOf.get(a.module_id) || 0) - (waveOf.get(b.module_id) || 0)
+    || (planPos.get(a.module_id) - planPos.get(b.module_id)));
+  const depsIn = new Map(mods.map((m) => [m.module_id, []]));
+  const depsOut = new Map(mods.map((m) => [m.module_id, []]));
+  for (const [fm, tm] of deps) {
+    depsOut.get(fm).push(tm);
+    depsIn.get(tm).push(fm);
+  }
+  const orderRank = new Map(ordered.map((m, i) => [m.module_id, i]));
+  const sortByOrder = (a, b) => (orderRank.get(a) || 0) - (orderRank.get(b) || 0);
+  ordered.forEach((m, i) => {
+    const wave = waveOf.get(m.module_id) || 0;
+    m.plan_index = Number.isFinite(m.plan_index) ? m.plan_index : planPos.get(m.module_id);
+    m.wave = wave;
+    m.wave_label = `第 ${wave + 1} 波`;
+    m.order = Number.isFinite(m.order) && m.order > 0 ? m.order : i + 1;
+    m.cyclic = Boolean(m.cyclic || cyclic.has(m.module_id));
+    m.module_depends_on = Array.from(new Set([...archArr(m.module_depends_on), ...depsIn.get(m.module_id)].map(String).filter(Boolean))).sort(sortByOrder);
+    m.module_blocks = Array.from(new Set([...archArr(m.module_blocks), ...depsOut.get(m.module_id)].map(String).filter(Boolean))).sort(sortByOrder);
+  });
+  for (const m of mods) {
+    const local = m.tasks;
+    const localIdx = new Map(local.map((t, i) => [t.task_id, i]));
+    const levels = new Map(local.map((t) => [t.task_id, 1]));
+    for (let pass = 0; pass < local.length; pass++) {
+      let changed = false;
+      for (const t of local) {
+        for (const d of archArr(t.depends_on)) {
+          if (!localIdx.has(String(d))) continue;
+          const cand = Math.min(local.length + 1, (levels.get(String(d)) || 1) + 1);
+          if (cand > (levels.get(t.task_id) || 1)) { levels.set(t.task_id, cand); changed = true; }
+        }
+      }
+      if (!changed) break;
+    }
+    local.forEach((t, i) => {
+      const deps2 = archArr(t.depends_on).map(String);
+      t.intra_depends_on = deps2.filter((d) => localIdx.has(d));
+      t.cross_depends_on = deps2.filter((d) => taskToMod.has(d) && taskToMod.get(d) !== m.module_id).map((d) => ({ task_id: d, module_id: taskToMod.get(d) }));
+      if (!Number.isFinite(t.seq) || t.seq <= 0) t.seq = levels.get(t.task_id) || 1;
+      if (!Number.isFinite(t.order) || t.order <= 0) t.order = i + 1;
+    });
+    const sortedTasks = [...local].sort((a, b) => (a.seq || 1) - (b.seq || 1) || (a.order || 0) - (b.order || 0) || (localIdx.get(a.task_id) - localIdx.get(b.task_id)));
+    m.task_order = sortedTasks.map((t) => t.task_id);
+    const batches = [];
+    for (const t of sortedTasks) {
+      let b = batches.find((x) => x.seq === (t.seq || 1));
+      if (!b) { b = { seq: t.seq || 1, label: `第 ${t.seq || 1} 批`, task_ids: [], parallel: false }; batches.push(b); }
+      b.task_ids.push(t.task_id);
+      if (b.task_ids.length > 1) b.parallel = true;
+    }
+    m.task_batches = batches;
+  }
+  const waveNums = [...new Set(mods.map((m) => m.wave))].sort((a, b) => a - b);
+  const waves = waveNums.map((w) => {
+    const list = ordered.filter((m) => m.wave === w);
+    return { wave: w, label: `第 ${w + 1} 波`, module_ids: list.map((m) => m.module_id), count: list.length };
+  });
+  return {
+    schema_version: archStr(raw.schema_version, "arch-order/v1"),
+    method: archStr(raw.method, rawWaves.length ? "dependency_waves" : "frontend_dependency_waves"),
+    source: archStr(raw.source, rawWaves.length ? "session_task_depends_on" : "task_depends_on+hard_dependency_links"),
+    waves,
+    wave_count: waves.length,
+    cyclic_modules: Array.from(cyclic).filter((id) => planPos.has(id)).sort(sortByOrder),
+    soft_links_ignored: raw.soft_links_ignored !== false,
+    note: archStr(raw.note, "波次仅由硬依赖推导；contract/arbitration 为横向关联，不改变顺序；同波模块可并行，任务批次 #n 为模块内依赖层级。"),
+  };
+}
 
 function aggregateArchLinks(arch) {
   const groups = [];
@@ -4045,29 +4214,54 @@ function computeArchLayout(arch, opts) {
       const ia = pinned.indexOf(a.module_id); const ib = pinned.indexOf(b.module_id);
       if (ia !== ib) return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib);
     }
-    return ((layers.get(a.module_id) || 0) - (layers.get(b.module_id) || 0))
+    const wa = Number.isFinite(a.wave) ? a.wave : (layers.get(a.module_id) || 0);
+    const wb = Number.isFinite(b.wave) ? b.wave : (layers.get(b.module_id) || 0);
+    return (wa - wb)
+      || ((Number.isFinite(a.order) ? a.order : (planIndex.get(a.module_id) || 0) + 1) - (Number.isFinite(b.order) ? b.order : (planIndex.get(b.module_id) || 0) + 1))
       || ((planIndex.get(a.module_id) || 0) - (planIndex.get(b.module_id) || 0));
   });
-  const cols = archColumnCount(sorted.length);
-  const rowHeights = [];
-  const rowOf = new Map();
-  sorted.forEach((m, i) => {
-    const r = Math.floor(i / cols);
-    rowOf.set(m.module_id, r);
-    rowHeights[r] = Math.max(rowHeights[r] || 0, archModuleHeight(m, Boolean(collapsed[m.module_id])));
+  // v6.2：按硬依赖波次分带（每个 band 内最多 3/4 列），不再把全部模块平铺成网格；
+  // 这样 BOOTSTRAP → 并行模块 → 终验/联调 的层次不会被列折行打乱。
+  const waveGroups = new Map();
+  sorted.forEach((m) => {
+    const w = Number.isFinite(m.wave) ? m.wave : (layers.get(m.module_id) || 0);
+    if (!waveGroups.has(w)) waveGroups.set(w, []);
+    waveGroups.get(w).push(m);
   });
-  const rowY = [];
-  let cursorY = L.padY;
-  for (let r = 0; r < rowHeights.length; r++) { rowY.push(cursorY); cursorY += rowHeights[r] + L.gapY; }
-  const modulesBottom = rowHeights.length ? rowY[rowHeights.length - 1] + rowHeights[rowHeights.length - 1] : L.padY;
+  const waveKeys = [...waveGroups.keys()].sort((a, b) => a - b);
+  const maxWaveLen = waveKeys.reduce((mx, w) => Math.max(mx, waveGroups.get(w).length), 0);
+  const cols = maxWaveLen ? archColumnCount(maxWaveLen) : 1;
   const worldW = L.padX * 2 + cols * L.cardW + (cols - 1) * L.gapX;
   const pos = new Map();
-  sorted.forEach((m, i) => {
-    const col = i % cols; const row = rowOf.get(m.module_id);
-    pos.set(m.module_id, {
-      module_id: m.module_id, x: L.padX + col * (L.cardW + L.gapX), y: rowY[row], w: L.cardW,
-      h: archModuleHeight(m, Boolean(collapsed[m.module_id])), layer: layers.get(m.module_id) || 0, col, row,
+  const bands = [];
+  let cursorY = L.padY;
+  let modulesBottom = L.padY;
+  waveKeys.forEach((w, wi) => {
+    const group = waveGroups.get(w) || [];
+    const bandTitleY = cursorY;
+    const cardsY = bandTitleY + L.waveTitleH;
+    const rowHeights = [];
+    group.forEach((m, i) => {
+      const r = Math.floor(i / cols);
+      rowHeights[r] = Math.max(rowHeights[r] || 0, archModuleHeight(m, Boolean(collapsed[m.module_id])));
     });
+    const rowY = [];
+    let y = cardsY;
+    for (let r = 0; r < rowHeights.length; r++) { rowY.push(y); y += rowHeights[r] + L.gapY; }
+    const bottom = rowHeights.length ? rowY[rowHeights.length - 1] + rowHeights[rowHeights.length - 1] : cardsY;
+    group.forEach((m, i) => {
+      const col = i % cols; const row = Math.floor(i / cols);
+      pos.set(m.module_id, {
+        module_id: m.module_id, x: L.padX + col * (L.cardW + L.gapX), y: rowY[row], w: L.cardW,
+        h: archModuleHeight(m, Boolean(collapsed[m.module_id])), layer: w, wave: w, col, row,
+      });
+    });
+    bands.push({
+      wave: w, label: archStr(group[0] && group[0].wave_label, `第 ${w + 1} 波`), y: bandTitleY, titleY: bandTitleY, cardsY, bottom,
+      module_ids: group.map((m) => m.module_id), count: group.length, cyclic: group.some((m) => m.cyclic === true),
+    });
+    modulesBottom = bottom;
+    if (wi < waveKeys.length - 1) cursorY = bottom + L.waveGapY;
   });
 
   let nextY = modulesBottom;
@@ -4115,7 +4309,8 @@ function computeArchLayout(arch, opts) {
     xintegr: xintegrRects,
     unassigned: uRects,
     legacy_nodes: legacyNodes,
-    bands: { xintegr: xBand, unassigned: uBand },
+    bands: { xintegr: xBand, unassigned: uBand, waves: bands },
+    waves: bands,
     modulesBottom, layers,
   };
 }
@@ -4368,9 +4563,21 @@ function buildArchModuleDetailHtml(arch, mod) {
       ${mod.pillar ? `<span class="arch-chip">支柱 ${esc(mod.pillar)}</span>` : ""}
       ${mod.groups.length ? mod.groups.map((g) => `<span class="arch-chip arch-group-chip${archArr(mod.live_groups).includes(g) ? " is-live" : ""}">执行组 ${esc(g)}${archArr(mod.live_groups).includes(g) ? " · 执行中" : ""}</span>`).join("") : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
     </div>
+    <div class="arch-detail-section arch-order-section">
+      <div class="arch-detail-section-title">执行顺序与模块关联</div>
+      <div class="arch-detail-meta">
+        ${Number.isFinite(mod.wave) ? `<span class="arch-chip">${esc(mod.wave_label || `第 ${mod.wave + 1} 波`)}</span>` : ""}
+        ${Number.isFinite(mod.order) ? `<span class="arch-chip">全序 #${esc(String(mod.order))}</span>` : ""}
+        ${archArr(mod.module_depends_on).length ? archArr(mod.module_depends_on).map((id) => `<button type="button" class="arch-chip arch-dep-chip" data-arch-focus-module="${esc(id)}" title="前置模块 ${esc(id)}（硬依赖）">前置 ${esc(id)}</button>`).join("") : `<span class="arch-chip arch-chip-ghost">前置：无（起点）</span>`}
+        ${archArr(mod.module_blocks).length ? `<span class="arch-chip arch-chip-ghost" title="下游模块：${esc(archArr(mod.module_blocks).join("、"))}">下游 ${esc(archArr(mod.module_blocks).join("/"))}</span>` : ""}
+        ${mod.cyclic ? `<span class="arch-chip arch-chip-warn">循环依赖成员</span>` : ""}
+      </div>
+      ${archArr(mod.task_batches).length ? `<div class="arch-batch-list">${archArr(mod.task_batches).map((b) => `<div class="arch-batch-row"><span class="arch-seq-chip">#${esc(String(b.seq))}</span><span class="arch-sub-label">${esc(b.label || `第 ${b.seq} 批`)}${b.parallel ? ` · 同批 ${archArr(b.task_ids).length} 项可并行` : " · 串行单任务"}</span><span class="arch-batch-ids">${archArr(b.task_ids).map((id) => `<code class="arch-sym">${esc(id)}</code>`).join(" ")}</span></div>`).join("")}</div>` : ""}
+      <div class="arch-muted">顺序由任务跨模块 depends_on 与 hard dependency 边推导；contract / arbitration 为不决定排期的软关联，见下方“跨模块关联”。</div>
+    </div>
     <div class="arch-detail-section">
       <div class="arch-detail-section-title">模块任务 <span class="arch-count">${mod.total}</span></div>
-      <div class="arch-detail-task-list">${mod.tasks.length ? mod.tasks.map((t) => archDetailTaskRowHtml(arch, t, false)).join("") : `<div class="arch-muted">该模块尚未拆解任务。</div>`}</div>
+      <div class="arch-detail-task-list">${mod.tasks.length ? archOrderedTasks(mod).map((t) => archDetailTaskRowHtml(arch, t, false)).join("") : `<div class="arch-muted">该模块尚未拆解任务。</div>`}</div>
       ${mod.raw && archArr(mod.raw.missing_task_ids).length ? `<div class="arch-missing">计划中列出但任务记录缺失：${archArr(mod.raw.missing_task_ids).map((id) => `<code class="arch-sym">${esc(id)}</code>`).join("")}</div>` : ""}
     </div>
     ${xs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">联调节点 <span class="arch-count">${xs.length}</span></div>${xs.map((x) => `<div class="arch-x-detail" data-arch-x-detail="${esc(x.node_id)}"><button type="button" class="arch-x-link" data-arch-focus-xinteg="${esc(x.node_id)}">${esc(x.node_id)} · ${esc(x.title)} <span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></button><div class="arch-x-meta">${x.symbols.length ? x.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("") : ""}</div><div class="arch-x-checks"><span class="arch-sub-label">联调检查项</span>${archXintegrChecksHtml(x)}</div>${x.rationale ? `<div class="arch-link-rationale">${esc(x.rationale)}</div>` : ""}</div>`).join("")}</div>` : ""}
@@ -4397,6 +4604,7 @@ function buildArchTaskDetailHtml(arch, t) {
     <div class="arch-detail-meta">
       ${mod ? archModuleChipHtml(arch, mod.module_id) : `<span class="arch-chip arch-chip-ghost">未归属策划模块</span>`}
       <span class="arch-chip">质量档 ${esc(t.quality_tier_label)}${t.descoped ? " · 已减重" : ""}</span>
+      ${Number.isFinite(t.seq) ? `<span class="arch-chip" title="模块内第 ${t.seq} 批依赖层级，同批任务可并行">模块内第 ${t.seq} 批</span>` : ""}
       ${t.group_id ? `<span class="arch-chip arch-group-chip">执行组 ${esc(t.group_id)}${t.group_status ? ` · ${esc(t.group_status)}` : ""}</span>` : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
       ${t.estimate_hours !== null ? `<span class="arch-chip">预估 ${esc(t.estimate_hours)}h</span>` : ""}
       ${t.gdd_ref ? `<span class="arch-chip">${esc(t.gdd_ref)}</span>` : ""}
@@ -4584,15 +4792,30 @@ function archTierChipHtml(tier, descoped) {
 function archTaskRowHtml(arch, t, ctx) {
   const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
   const sel = ctx.selTaskIds.has(t.task_id);
-  const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state} · ${t.quality_tier_label}${t.descoped ? "（已减重）" : ""}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
+  const seq = Number.isFinite(t.seq) && t.seq > 0 ? t.seq : null;
+  const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state} · ${t.quality_tier_label}${t.descoped ? "（已减重）" : ""}${seq ? ` · 模块内第 ${seq} 批（同批可并行）` : ""}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
   return `<div class="arch-task-row st-${t.state}${sel ? " is-selected" : ""}" data-arch-task="${esc(t.task_id)}" data-arch-task-state="${esc(t.state)}" data-arch-tier="${esc(t.quality_tier)}"${t.descoped ? ` data-arch-descoped="1"` : ""}${triggerNodes.length ? ` data-arch-xintegr="${esc(triggerNodes.join(" "))}"` : ""} role="button" tabindex="0" title="${esc(tip)}">
       <span class="dot st-${t.state}"></span>
+      ${seq ? `<span class="arch-seq-chip" title="模块内第 ${seq} 批依赖层级 · 同批任务可并行">#${seq}</span>` : ""}
       <span class="arch-task-id">${esc(t.task_id)}</span>
       <span class="arch-task-title">${esc(t.title)}</span>
       ${archPriorityHtml(t.priority, true)}
       ${triggerNodes.length ? `<span class="arch-trig-mark" title="联调节点触发器：${esc(triggerNodes.join("、"))}">联调</span>` : ""}
       ${archTierChipHtml(t.quality_tier, t.descoped)}
     </div>`;
+}
+
+function archOrderedTasks(mod) {
+  const tasks = archArr(mod && mod.tasks);
+  const taskOrder = archArr(mod && mod.task_order);
+  const rank = new Map(taskOrder.map((id, i) => [id, i]));
+  return [...tasks].sort((a, b) => {
+    const sa = Number.isFinite(a.seq) ? a.seq : 1; const sb = Number.isFinite(b.seq) ? b.seq : 1;
+    if (sa !== sb) return sa - sb;
+    const ra = rank.has(a.task_id) ? rank.get(a.task_id) : 1e6; const rb = rank.has(b.task_id) ? rank.get(b.task_id) : 1e6;
+    if (ra !== rb) return ra - rb;
+    return (a.order || 0) - (b.order || 0);
+  });
 }
 
 function archModuleCardHtml(arch, mod, rect, ctx) {
@@ -4604,8 +4827,15 @@ function archModuleCardHtml(arch, mod, rect, ctx) {
   const liveGroups = archArr(mod.live_groups);
   const rowsHtml = collapsed
     ? `<div class="arch-row-collapsed">任务已收起 · 完成 ${mod.done}/${mod.total}</div>`
-    : (mod.tasks.length ? mod.tasks.map((t) => archTaskRowHtml(arch, t, ctx)).join("") : `<div class="arch-empty-hint">尚未拆解任务</div>`);
+    : (mod.tasks.length ? archOrderedTasks(mod).map((t) => archTaskRowHtml(arch, t, ctx)).join("") : `<div class="arch-empty-hint">尚未拆解任务</div>`);
+  const waveNo = Number.isFinite(mod.wave) ? mod.wave + 1 : null;
+  const orderNo = Number.isFinite(mod.order) && mod.order > 0 ? mod.order : null;
+  const deps = archArr(mod.module_depends_on);
+  const orderTip = `模块执行顺序：${orderNo ? "第 " + orderNo + " 位" : "未定"}${waveNo ? " · 第 " + waveNo + " 波" : ""}${deps.length ? " · 前置模块：" + deps.join("、") : " · 无前置模块（起点）"}${mod.cyclic ? " · 位于循环依赖中，按强连通分量展示" : ""}`;
+  const orderChip = (waveNo || orderNo) ? `<span class="arch-order-chip" title="${esc(orderTip)}">${waveNo ? `W${waveNo}` : ""}${waveNo && orderNo ? "·" : ""}${orderNo ? `#${orderNo}` : ""}</span>` : "";
+  const depsMeta = `<span class="arch-mod-deps" title="${esc(orderTip)}">${deps.length ? `前置 ${esc(deps.join("/"))}` : "无前置模块"}${mod.cyclic ? " · 循环" : ""}</span>`;
   const meta = [
+    depsMeta,
     `<span class="arch-mod-done">完成 ${mod.done}/${mod.total}</span>`,
     mod.running ? `<span class="arch-meta-run tone-RUNNING">进行中 ${mod.running}</span>` : "",
     mod.failed ? `<span class="arch-meta-fail tone-FAILED">失败 ${mod.failed}</span>` : "",
@@ -4621,6 +4851,7 @@ function archModuleCardHtml(arch, mod, rect, ctx) {
     <header class="arch-mod-head">
       <div class="arch-mod-top">
         <span class="arch-mod-id">${esc(mod.module_id)}</span>
+        ${orderChip}
         ${mod.gdd_ref ? `<span class="arch-mod-ref" title="GDD 引用">${esc(mod.gdd_ref)}</span>` : ""}
         ${archModuleBadgeHtml(mod.state)}
         ${mod.core ? `<span class="arch-chip arch-core-chip" title="核心模块">核心</span>` : ""}
@@ -4720,6 +4951,19 @@ function buildArchitectureHtml(archOrTopology, opts) {
   const svg = buildArchitectureEdgesSvg(arch, layout, { aggEdges, edges, xEdges, focus, edgeKind, focusMods });
 
   let body = svg;
+  // v6.2：波次横带——按硬依赖推导的执行波次分区展示；同波模块可并行，软关联不参与分层。
+  for (const band of archArr(layout.waves)) {
+    const wmods = band.module_ids.map((id) => archFindModule(arch, id)).filter(Boolean);
+    const wTasks = wmods.reduce((n, m) => n + archArr(m.tasks).length, 0);
+    const wDone = wmods.reduce((n, m) => n + archArr(m.tasks).filter((t) => t.done).length, 0);
+    const wModDone = wmods.filter((m) => m.state === "DONE").length;
+    body += `<div class="arch-wave-band-title" data-arch-wave="${esc(String(band.wave))}" style="left:${L.padX}px;top:${band.titleY}px;width:${layout.width - L.padX * 2}px">
+      <span class="arch-band-name">${esc(band.label)}</span>
+      <span class="arch-band-sub">${band.count} 个模块${band.count > 1 ? " · 同波可并行" : " · 串行等待上游"} · 模块完成 ${wModDone}/${band.count} · 任务 ${wDone}/${wTasks}${band.cyclic ? " · 含循环依赖（按强连通分量展示）" : ""}</span>
+      <span class="arch-band-count">${band.count} 模块</span>
+    </div>`;
+    body += `<div class="arch-wave-band-rule" style="left:${L.padX}px;top:${band.titleY + 25}px;width:${layout.width - L.padX * 2}px"></div>`;
+  }
   const xBand = layout.bands.xintegr;
   if (xBand) {
     const xDone = arch.xintegr.filter((x) => x.state === "SUCCEEDED").length;
@@ -4757,7 +5001,7 @@ function buildArchitectureHtml(archOrTopology, opts) {
         <button type="button" class="arch-zoom-btn arch-zoom-fit" data-arch-zoom="reset" title="适应宽度并重置缩放">适应</button>
       </div>
     </div>
-    <div class="arch-hint">点击模块 / 任务 / 联调节点 / 关联边查看详情，再次点击取消聚焦；悬停任务可高亮相关关联边与联调节点；Ctrl + 滚轮缩放，拖拽空白处平移。</div>
+    <div class="arch-hint">按硬依赖分波（W1、W2…）：同波模块可并行，软关联只提示不决定顺序；任务前 <span class="arch-seq-chip">#n</span> 表示模块内第 n 批依赖层级（同批可并行）。点击模块 / 任务 / 联调节点 / 关联边查看详情，再次点击取消聚焦；Ctrl + 滚轮缩放，拖拽空白处平移。</div>
     <div class="arch-main">
       <div class="arch-canvas-col">
         <div class="arch-canvas-scroll" id="arch-canvas-scroll" tabindex="-1">
@@ -4773,6 +5017,320 @@ function buildArchitectureHtml(archOrTopology, opts) {
   </div>`;
 }
 
+// ---------- v6.2 四阶段泳道（模块 × 四阶段；无旧 6 角色行） ----------
+
+function phaseModulesOrdered(arch) {
+  const mods = archArr(arch && arch.modules);
+  const idx = new Map(mods.map((m, i) => [m.module_id, i]));
+  return [...mods].sort((a, b) => {
+    const wa = Number.isFinite(a.wave) ? a.wave : 0; const wb = Number.isFinite(b.wave) ? b.wave : 0;
+    if (wa !== wb) return wa - wb;
+    const oa = Number.isFinite(a.order) ? a.order : idx.get(a.module_id) + 1; const ob = Number.isFinite(b.order) ? b.order : idx.get(b.module_id) + 1;
+    if (oa !== ob) return oa - ob;
+    return idx.get(a.module_id) - idx.get(b.module_id);
+  });
+}
+
+function phaseStageOf(t) {
+  const d = archStr(t && t.dev_stage, "");
+  if (STAGES.some((s) => s.id === d)) return d;
+  const kind = archStr(t && t.kind, "").toUpperCase();
+  const id = archStr(t && t.task_id, "").toUpperCase();
+  if (kind === "QA_FINAL" || id === "QA-FINAL" || id.startsWith("QA-")) return "DEV_STAGE_4";
+  if (kind === "INTEG" || kind === "XINTEG" || id.startsWith("INTEG") || id.startsWith("XINTEG")) return "DEV_STAGE_3";
+  if (kind === "TECH" || id.startsWith("TECH")) return "DEV_STAGE_1";
+  return "DEV_STAGE_2";
+}
+
+// 模块对之间的关联计数：dependency 来自任务跨模块 depends_on（或 hard dependency 链路），
+// arbitration / contract 来自 cross_links。矩阵与行头共用同一口径。
+function phaseLinkIndex(arch) {
+  const pairs = new Map();
+  const key = (a, b) => `${a}→${b}`;
+  const ensure = (fm, tm) => {
+    const k = key(fm, tm);
+    if (!pairs.has(k)) pairs.set(k, { dependency: 0, arbitration: 0, contract: 0 });
+    return pairs.get(k);
+  };
+  const taskToMod = new Map();
+  archArr(arch && arch.modules).forEach((m) => archArr(m.tasks).forEach((t) => taskToMod.set(t.task_id, m.module_id)));
+  const taskDeps = new Map();
+  archArr(arch && arch.modules).forEach((m) => archArr(m.tasks).forEach((t) => {
+    archArr(t.depends_on).forEach((d) => {
+      const dm = taskToMod.get(d);
+      if (dm && dm !== m.module_id) taskDeps.set(key(dm, m.module_id), (taskDeps.get(key(dm, m.module_id)) || 0) + 1);
+    });
+  }));
+  for (const l of archArr(arch && arch.cross_links)) {
+    const fm = resolveArchModuleId(arch, l.from_module) || taskToMod.get(l.from_task);
+    const tm = resolveArchModuleId(arch, l.to_module) || taskToMod.get(l.to_task);
+    if (!fm || !tm || fm === tm) continue;
+    const k = archKindKey(l.kind);
+    if (k === "dependency" || k === "arbitration" || k === "contract") ensure(fm, tm)[k] += 1;
+  }
+  for (const [k, n] of taskDeps) {
+    const [fm, tm] = k.split("→");
+    const p = ensure(fm, tm);
+    if (p.dependency === 0) p.dependency = n;
+  }
+  // 后端/推导出的 module_depends_on 作为兜底（极端情况下只有聚合依赖、没有明细链）。
+  archArr(arch && arch.modules).forEach((m) => archArr(m.module_depends_on).forEach((fm) => {
+    if (fm && fm !== m.module_id) { const p = ensure(fm, m.module_id); if (p.dependency === 0) p.dependency = 1; }
+  }));
+  return pairs;
+}
+
+function phasePairCodes(p, edgeKind) {
+  if (!p) return [];
+  const kinds = edgeKind && edgeKind !== "all" ? [edgeKind] : ["dependency", "arbitration", "contract"];
+  const code = { dependency: "D", arbitration: "A", contract: "C" };
+  return kinds.filter((k) => p[k] > 0).map((k) => ({ kind: k, code: code[k], count: p[k], text: `${code[k]}${p[k]}` }));
+}
+
+function phasePairTitle(fm, tm, p) {
+  const bits = [];
+  if (p.dependency) bits.push(`硬依赖 ${p.dependency}`);
+  if (p.arbitration) bits.push(`仲裁 ${p.arbitration}`);
+  if (p.contract) bits.push(`契约 ${p.contract}`);
+  return `${fm} → ${tm}：${bits.length ? bits.join("，") : "无直接关联"}`;
+}
+
+function buildPhaseMatrixHtml(arch, edgeKind, open) {
+  const mods = phaseModulesOrdered(arch);
+  if (mods.length < 2) return "";
+  const pairs = phaseLinkIndex(arch);
+  const colHeads = mods.map((m) => `<th scope="col"><button type="button" class="phase-mx-mod" data-phase-module="${esc(m.module_id)}" title="${esc(m.module_id + " · " + m.title)}">${esc(m.module_id)}</button></th>`).join("");
+  const rows = mods.map((fm) => {
+    const cells = mods.map((tm) => {
+      if (fm.module_id === tm.module_id) return `<td class="phase-mx-cell is-self" title="同一模块">·</td>`;
+      const p = pairs.get(`${fm.module_id}→${tm.module_id}`);
+      const codes = phasePairCodes(p, edgeKind);
+      const title = phasePairTitle(fm.module_id, tm.module_id, p || { dependency: 0, arbitration: 0, contract: 0 });
+      if (!codes.length) return `<td class="phase-mx-cell is-empty" title="${esc(title)}">·</td>`;
+      return `<td class="phase-mx-cell has-link"><button type="button" class="phase-mx-btn" data-phase-matrix-from="${esc(fm.module_id)}" data-phase-matrix-to="${esc(tm.module_id)}" aria-label="${esc(title + "；点击查看关联详情")}" title="${esc(title + "；点击查看关联详情")}">${codes.map((c) => `<span class="phase-mx-code kind-${c.kind}">${esc(c.text)}</span>`).join("")}</button></td>`;
+    }).join("");
+    return `<tr><th scope="row"><button type="button" class="phase-mx-mod" data-phase-module="${esc(fm.module_id)}" title="${esc(fm.module_id + " · " + fm.title)}"><span class="phase-mx-wave">W${Number.isFinite(fm.wave) ? fm.wave + 1 : 1}</span>${esc(fm.module_id)}</button></th>${cells}</tr>`;
+  }).join("");
+  const totalLinks = [...pairs.values()].reduce((n, p) => n + p.dependency + p.arbitration + p.contract, 0);
+  return `<details class="phase-matrix"${open === false ? "" : " open"} data-phase-matrix="1">
+    <summary>模块关联矩阵 <span class="phase-matrix-sub">行 → 列（上游/来源 → 下游/接收） · D 硬依赖 · A 仲裁 · C 契约 · 共 ${totalLinks} 条关系 · 点击单元格查看该关联详情</span></summary>
+    <div class="phase-matrix-scroll">
+      <table class="phase-matrix-table" aria-label="模块关联矩阵">
+        <thead><tr><th scope="col" class="phase-mx-corner">上游 ↓ / 下游 →</th>${colHeads}</tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="phase-matrix-note">D 决定执行波次（硬依赖，必须等待）；A 仲裁与 C 契约是跨模块联调时必须对齐的软关联，不决定排期。空白格表示两模块无直接关联。</div>
+  </details>`;
+}
+
+function buildPhaseLaneHtml(arch, mod, ctx) {
+  const focus = ctx.focus;
+  const tasks = archOrderedTasks(mod);
+  const deps = archArr(mod.module_depends_on);
+  const blocks = archArr(mod.module_blocks);
+  const xs = archArr(mod.xintegr_ids);
+  const pairs = ctx.pairs;
+  let relCount = 0;
+  for (const [k, p] of pairs) {
+    const [a, b] = k.split("→");
+    if (a === mod.module_id || b === mod.module_id) relCount += p.dependency + p.arbitration + p.contract;
+  }
+  const sel = Boolean(focus) && ((focus.type === "module" && focus.id === mod.module_id) || (focus.type === "task" && tasks.some((t) => t.task_id === focus.id)));
+  const fillCls = mod.state === "DONE" ? "fill-ok" : mod.state === "ACTIVE" ? "fill-gold" : mod.state === "PARTIAL" ? "fill-warn" : mod.state === "EMPTY" ? "fill-empty" : "fill-steel";
+  const waveNo = Number.isFinite(mod.wave) ? mod.wave + 1 : null;
+  const orderNo = Number.isFinite(mod.order) ? mod.order : null;
+  const depChips = deps.length ? deps.map((id) => `<span class="phase-rel-chip" data-phase-module="${esc(id)}" title="前置模块 ${esc(id)}（硬依赖）；点击查看">${esc(id)}</span>`).join("") : `<span class="phase-rel-empty">无（起点）</span>`;
+  const blockChips = blocks.length ? blocks.map((id) => `<span class="phase-rel-chip phase-rel-chip-out" data-phase-module="${esc(id)}" title="下游模块 ${esc(id)}；点击查看">${esc(id)}</span>`).join("") : `<span class="phase-rel-empty">—</span>`;
+  const head = `<div class="phase-lane-head${sel ? " is-selected" : ""}" data-phase-module="${esc(mod.module_id)}" role="button" tabindex="0" aria-label="模块 ${esc(mod.module_id)} ${esc(mod.title)}，${esc(ARCH_MODULE_STATE_LABEL[mod.state] || mod.state)}，第 ${waveNo || "?"} 波，全序第 ${orderNo || "?"} 位，完成 ${mod.done}/${mod.total}">
+    <div class="phase-lane-top"><span class="arch-order-chip" title="执行顺序：第 ${waveNo || "?"} 波 · 全序 #${orderNo || "?"}">${waveNo ? `W${waveNo}` : ""}${waveNo && orderNo ? "·" : ""}${orderNo ? `#${orderNo}` : ""}</span><span class="arch-mod-id">${esc(mod.module_id)}</span>${archModuleBadgeHtml(mod.state)}${mod.core ? `<span class="arch-chip arch-core-chip">核心</span>` : ""}${mod.priority ? archPriorityHtml(mod.priority, false) : ""}</div>
+    <div class="phase-lane-title" title="${esc(mod.title)}">${esc(mod.title)}</div>
+    <div class="phase-lane-meta"><span class="phase-lane-done">完成 ${mod.done}/${mod.total}</span>${mod.running ? `<span class="phase-lane-run">进行中 ${mod.running}</span>` : ""}${mod.failed ? `<span class="phase-lane-fail">失败 ${mod.failed}</span>` : ""}${mod.descoped ? `<span class="phase-lane-descoped">减重 ${mod.descoped}</span>` : ""}<span class="phase-rel-count" title="该模块参与的全部跨模块关系（硬依赖 + 仲裁 + 契约）">关联 ${relCount}</span></div>
+    <div class="track phase-lane-track" role="progressbar" aria-label="${esc(mod.module_id)} 进度" aria-valuenow="${mod.progress_pct}" aria-valuemin="0" aria-valuemax="100"><div class="fill ${fillCls}" style="width:${mod.progress_pct}%"></div></div>
+    <div class="phase-lane-rel"><span class="phase-rel-label">前置</span>${depChips}<span class="phase-rel-label">下游</span>${blockChips}</div>
+    ${xs.length ? `<div class="phase-lane-x" title="关联联调节点：${esc(xs.join("、"))}">联调检查点 ${xs.map((id) => `<code class="arch-sym">${esc(id)}</code>`).join(" ")}</div>` : ""}
+  </div>`;
+  const cells = STAGES.map((stage) => {
+    const list = tasks.filter((t) => phaseStageOf(t) === stage.id);
+    const cards = list.length ? list.map((t) => {
+      const seq = Number.isFinite(t.seq) && t.seq > 0 ? t.seq : null;
+      const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+      const isSel = Boolean(focus) && focus.type === "task" && focus.id === t.task_id;
+      const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state} · ${t.quality_tier_label}${t.descoped ? "（已减重）" : ""}${seq ? ` · 模块内第 ${seq} 批` : ""}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
+      return `<button type="button" class="phase-task st-${t.state}${isSel ? " is-selected" : ""}${t.descoped ? " is-descoped" : ""}" data-phase-task="${esc(t.task_id)}" data-phase-task-state="${esc(t.state)}" data-phase-task-stage="${esc(stage.id)}" title="${esc(tip)}" aria-label="${esc(tip)}">
+        <span class="phase-task-top"><span class="dot st-${t.state}"></span>${seq ? `<span class="arch-seq-chip" title="模块内第 ${seq} 批依赖层级 · 同批可并行">#${seq}</span>` : ""}<span class="phase-task-id">${esc(t.task_id)}</span>${archPriorityHtml(t.priority, true)}${archTierChipHtml(t.quality_tier, t.descoped)}</span>
+        <span class="phase-task-title" title="${esc(t.title)}">${esc(t.title)}</span>
+        <span class="phase-task-foot"><span class="phase-task-state">${esc(t.state_zh || t.state)}</span>${triggerNodes.length ? `<span class="phase-task-trig">联调</span>` : ""}${t.kind ? `<span class="phase-task-kind">${esc(t.kind)}</span>` : ""}</span>
+      </button>`;
+    }).join("") : `<div class="phase-cell-empty">—</div>`;
+    return `<div class="phase-cell" data-phase-stage="${esc(stage.id)}" data-phase-module="${esc(mod.module_id)}" data-phase-count="${list.length}">${cards}</div>`;
+  }).join("");
+  return `<section class="phase-lane${sel ? " is-selected" : ""}" data-phase-lane="${esc(mod.module_id)}" data-phase-wave="${esc(String(mod.wave))}" aria-label="模块泳道 ${esc(mod.module_id)}"><div class="phase-lane-grid">${head}${cells}</div></section>`;
+}
+
+function buildPhaseSideBandsHtml(arch, focus) {
+  const xs = archArr(arch.xintegr);
+  let html = "";
+  if (xs.length) {
+    html += `<section class="phase-side-band" data-phase-xband="1"><div class="phase-side-band-title"><span>跨模块联调检查点</span><span class="phase-side-band-sub">触发任务完成才会激活 · 点击查看检查项与触发任务（联调检查点不代表真实集成测试已通过）</span></div><div class="phase-side-grid">${xs.map((x) => {
+      const mids = archXintegrModuleIds(arch, x);
+      const sel = Boolean(focus) && focus.type === "xinteg" && focus.id === x.node_id;
+      return `<button type="button" class="phase-x-card st-${x.state}${sel ? " is-selected" : ""}" data-phase-xinteg="${esc(x.node_id)}" title="${esc(x.node_id + " · " + x.title + " · " + x.status_zh)}">
+        <span class="phase-x-top"><span class="phase-x-id">${esc(x.node_id)}</span><span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></span>
+        <span class="phase-x-title">${esc(x.title)}</span>
+        <span class="phase-x-meta">${mids.length ? mids.map((m) => `<span class="arch-x-mod">${esc(m)}</span>`).join("") : "未关联模块"}<span class="phase-x-trig">触发 ${x.done}/${x.total}</span>${x.checks.length ? `<span class="phase-x-check">检查 ${x.checks.length}</span>` : ""}</span>
+      </button>`;
+    }).join("")}</div></section>`;
+  }
+  const un = archLegacyNodes(arch);
+  if (un.length) {
+    html += `<section class="phase-side-band" data-phase-uband="1"><div class="phase-side-band-title"><span>基础工程 / 终验 / 兼容任务</span><span class="phase-side-band-sub">不属于策划模块但属于项目 DAG 的任务；点击查看详情</span></div><div class="phase-side-grid phase-side-grid-tasks">${un.map((t) => {
+      const sel = Boolean(focus) && focus.type === "task" && focus.id === t.task_id;
+      const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state}`;
+      return `<button type="button" class="phase-u-card st-${t.state}${sel ? " is-selected" : ""}" data-phase-unassigned="${esc(t.task_id)}" title="${esc(tip)}"><span class="dot st-${t.state}"></span><span class="phase-u-id">${esc(t.task_id)}</span><span class="phase-u-title">${esc(t.title)}</span><span class="phase-u-state">${esc(t.state_zh || t.state)}</span></button>`;
+    }).join("")}</div></section>`;
+  }
+  return html;
+}
+
+function buildPhaseSwimlaneHtml(archOrTopology, opts) {
+  const o = opts || {};
+  let arch = archOrTopology;
+  if (arch && arch.architecture) arch = normalizeArchitecture(arch, o.session || null);
+  if (!arch || typeof arch !== "object" || arch.schema_version === "project-topology/v1") return "";
+  if (!Array.isArray(arch.modules) || !arch.modules.length || !arch.stats || !arch.descoping || !Array.isArray(arch.xintegr)) return "";
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  const edgeKind = ["all", "contract", "arbitration", "dependency"].includes(o.edgeKind) ? o.edgeKind : (o.edgeKind === undefined ? (archViewState.edgeKind || "all") : "all");
+  const readonly = o.readonly === true || o.backfillMode === "visual_only" || arch.backfill_mode === "visual_only" || arch.backfill === "visual_only" || arch.backfill === true || arch.executable === false;
+  const mods = phaseModulesOrdered(arch);
+  const pairs = phaseLinkIndex(arch);
+  const lanes = mods.map((m) => buildPhaseLaneHtml(arch, m, { focus, pairs })).join("");
+  const matrix = buildPhaseMatrixHtml(arch, edgeKind, o.matrixOpen);
+  const sideBands = buildPhaseSideBandsHtml(arch, focus);
+  const stageHead = `<div class="phase-grid-head"><div class="phase-grid-corner">模块 ↓ / 四阶段 →</div>${STAGES.map((s) => `<div class="phase-grid-stage" data-phase-stage-head="${esc(s.id)}"><span class="phase-grid-stage-title">${esc(s.title)}</span><span class="phase-grid-stage-sub">${esc(s.sub)}</span></div>`).join("")}</div>`;
+  const focusKey = focus && focus.type && focus.id ? `${focus.type}:${focus.id}` : "";
+  const detail = buildArchDetailHtml(arch, { focus });
+  return `<div class="arch-root phase-root" data-phase-root="1" data-arch-focus="${esc(focusKey)}" data-arch-edge-filter="${esc(edgeKind)}" data-phase-edge-filter="${esc(edgeKind)}" data-arch-source="${esc(arch.source)}">
+    ${readonly ? buildArchReadonlyBannerHtml() : ""}
+    ${archStatsHtml(arch)}
+    <div class="phase-toolbar">${archLegendHtml(edgeKind)}<span class="phase-toolbar-note">行 = 模块（按硬依赖波次与全序） · 列 = 四阶段 · 任务 #n = 模块内依赖批次（同批可并行）</span></div>
+    <div class="arch-hint">按模块查看每个模块在四阶段里做了什么、还剩什么；行头显示波次/全序/前置与下游模块，顶部矩阵显示模块间硬依赖（D）、仲裁（A）与契约（C）。点击模块、任务、矩阵单元格或联调检查点查看详情；再次点击取消聚焦。</div>
+    ${matrix}
+    <div class="arch-main phase-main">
+      <div class="phase-board-col">
+        <div class="phase-board-scroll" id="phase-board-scroll" tabindex="-1">
+          <div class="phase-board-inner">
+            ${stageHead}
+            <div class="phase-lanes">${lanes || `<div class="phase-empty-all">暂无可展示的模块。</div>`}</div>
+            ${sideBands}
+          </div>
+        </div>
+      </div>
+      <aside class="arch-detail-slot phase-detail-slot" id="phase-detail-slot" aria-live="polite">${detail}</aside>
+    </div>
+  </div>`;
+}
+
+function renderPhaseSwimlane(arch, ui) {
+  if (typeof document === "undefined" || !arch) return false;
+  const wrap = document.getElementById("dag-canvas-wrap");
+  if (!wrap) return false;
+  let embedded = false;
+  try { embedded = typeof window !== "undefined" && !!window.self && window.self !== window.top; } catch (_) { embedded = true; }
+  const html = buildPhaseSwimlaneHtml(arch, { focus: archViewState.focus, edgeKind: archViewState.edgeKind, matrixOpen: !embedded });
+  if (!html) return false;
+  const prev = document.getElementById("phase-board-scroll");
+  const keep = prev && prev.parentElement && typeof prev.scrollTop === "number" ? { top: prev.scrollTop, left: prev.scrollLeft } : null;
+  wrap.classList.remove("arch-wrap", "arch-plan-wrap");
+  wrap.classList.add("phase-wrap");
+  wrap.innerHTML = html;
+  bindPhaseEvents(wrap);
+  const scroller = document.getElementById("phase-board-scroll");
+  if (scroller) {
+    if (keep) { scroller.scrollTop = keep.top; scroller.scrollLeft = keep.left; }
+    else {
+      const active = scroller.querySelector(".phase-task.is-selected, .phase-lane.is-selected, .phase-matrix .is-selected");
+      if (active && typeof active.scrollIntoView === "function") {
+        try { active.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { /* ignore */ }
+      }
+    }
+  }
+  return true;
+}
+
+function phaseFocusTask(tid) {
+  if (!tid) return;
+  archViewState.focus = { type: "task", id: tid };
+  if (sessionData && sessionData.tasks && sessionData.tasks[tid] && typeof selectTask === "function") selectTask(tid);
+  else renderDagView();
+}
+
+function phaseHandleClick(ev) {
+  const root = ev.currentTarget;
+  const target = ev.target;
+  if (!root || !target || typeof target.closest !== "function") return;
+  const kindBtn = target.closest("[data-arch-edge-kind]");
+  if (kindBtn) {
+    const k = kindBtn.getAttribute("data-arch-edge-kind");
+    archViewState.edgeKind = ["all", "contract", "arbitration", "dependency"].includes(k) ? k : "all";
+    renderDagView();
+    return;
+  }
+  const closeBtn = target.closest("[data-arch-focus-close]");
+  if (closeBtn) { archViewState.focus = null; renderDagView(); return; }
+  const matrixBtn = target.closest("[data-phase-matrix-from]");
+  if (matrixBtn) {
+    const fm = matrixBtn.getAttribute("data-phase-matrix-from");
+    const tm = matrixBtn.getAttribute("data-phase-matrix-to");
+    const agg = aggregateArchLinks(normalizeArchitecture(topologyMeta, sessionData) || { modules: [], cross_links: [] }).find((a) => a.from_module === fm && a.to_module === tm);
+    const cur = archViewState.focus;
+    if (agg) archViewState.focus = cur && cur.type === "link" && cur.id === agg.id ? null : { type: "link", id: agg.id };
+    else archViewState.focus = cur && cur.type === "module" && cur.id === fm ? null : { type: "module", id: fm };
+    renderDagView();
+    return;
+  }
+  const taskEl = target.closest("[data-phase-task]");
+  if (taskEl) { phaseFocusTask(taskEl.getAttribute("data-phase-task")); return; }
+  const uEl = target.closest("[data-phase-unassigned]");
+  if (uEl) { phaseFocusTask(uEl.getAttribute("data-phase-unassigned")); return; }
+  const detailTask = target.closest("[data-arch-task]");
+  if (detailTask) { phaseFocusTask(detailTask.getAttribute("data-arch-task")); return; }
+  const xCard = target.closest("[data-phase-xinteg], [data-arch-focus-xinteg]");
+  if (xCard) {
+    const id = xCard.getAttribute("data-phase-xinteg") || xCard.getAttribute("data-arch-focus-xinteg");
+    const cur = archViewState.focus;
+    archViewState.focus = cur && cur.type === "xinteg" && cur.id === id ? null : { type: "xinteg", id };
+    renderDagView();
+    return;
+  }
+  const modEl = target.closest("[data-phase-module], [data-arch-focus-module]");
+  if (modEl) {
+    const mid = modEl.getAttribute("data-phase-module") || modEl.getAttribute("data-arch-focus-module");
+    const cur = archViewState.focus;
+    archViewState.focus = cur && cur.type === "module" && cur.id === mid ? null : { type: "module", id: mid };
+    renderDagView();
+    return;
+  }
+}
+
+function phaseHandleKeydown(ev) {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const target = ev.target;
+  if (!target || typeof target.closest !== "function") return;
+  const el = target.closest('[role="button"]');
+  if (!el) return;
+  const tag = (el.tagName || "").toLowerCase();
+  if (tag === "button") return;
+  ev.preventDefault();
+  el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+}
+
+function bindPhaseEvents(root) {
+  if (!root || typeof root.addEventListener !== "function") return;
+  root.addEventListener("click", phaseHandleClick);
+  root.addEventListener("keydown", phaseHandleKeydown);
+}
+
 // ---------- DOM 渲染与交互 ----------
 
 function archFindRoot() {
@@ -4783,7 +5341,7 @@ function archFindRoot() {
 
 function setDagViewButtons(mode) {
   document.querySelectorAll(".dag-view-btn").forEach((b) => {
-    b.classList.toggle("active", b.getAttribute("data-dag-view") === mode);
+    b.classList.toggle("active", b.getAttribute("data-dag-view") === (mode === "topology" ? "architecture" : mode));
   });
 }
 
@@ -4818,6 +5376,7 @@ function renderArchitecture() {
   if (typeof document === "undefined" || !sessionData) return false;
   const wrap = document.getElementById("dag-canvas-wrap");
   if (!wrap) return false;
+  wrap.classList.remove("phase-wrap");
   const { arch, ui } = archPlanCurrentUi();
   if (!arch) {
     wrap.classList.remove("arch-wrap");
@@ -5131,6 +5690,15 @@ if (typeof module !== "undefined" && module.exports) {
     archPlanEnsurePoll,
     archPlanStopPoll,
     bindArchPlanActions,
+    // v6.2 四阶段泳道（模块 × 四阶段）纯函数与构建器
+    phaseModulesOrdered,
+    phaseStageOf,
+    phaseLinkIndex,
+    phasePairCodes,
+    buildPhaseMatrixHtml,
+    buildPhaseLaneHtml,
+    buildPhaseSideBandsHtml,
+    buildPhaseSwimlaneHtml,
     // DOM 渲染入口（node 单测用假 DOM 驱动状态机；浏览器侧由 bootstrap/事件调用）
     renderDagView,
     renderTopology,

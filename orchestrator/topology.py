@@ -335,6 +335,247 @@ def _build_descoping_projection(
     return tiers_map, tiers_out, descoping_out
 
 
+def _arch_order_waves(
+    node_ids: List[str], edges: Iterable[Tuple[str, str]]
+) -> Tuple[Dict[str, int], set, List[str]]:
+    """Kahn longest-path wave numbers for a module dependency graph.
+
+    Read-only ordering aid: wave 0 means "no hard upstream module". The graph
+    ignores soft contract/arbitration links, self loops and unknown nodes. If a
+    cycle is present, its members are condensed into one SCC wave and flagged
+    as ``cyclic``; downstream modules follow their SCC predecessors so the
+    projection never hangs or drops a module.
+    """
+    preds: Dict[str, set] = {n: set() for n in node_ids}
+    succs: Dict[str, set] = {n: set() for n in node_ids}
+    for a, b in edges:
+        if a == b or a not in preds or b not in preds:
+            continue
+        if a not in preds[b]:
+            preds[b].add(a)
+            succs[a].add(b)
+    # Tarjan SCC: only genuine cycle members are flagged ``cyclic``; modules
+    # merely downstream of a cycle remain ordinary acyclic nodes.
+    pos = {n: i for i, n in enumerate(node_ids)}
+    index: Dict[str, int] = {}
+    low: Dict[str, int] = {}
+    stack: List[str] = []
+    on_stack: set = set()
+    comps: List[List[str]] = []
+    counter = [0]
+
+    def _strongconnect(v: str) -> None:
+        index[v] = low[v] = counter[0]
+        counter[0] += 1
+        stack.append(v)
+        on_stack.add(v)
+        for w in sorted(succs[v], key=lambda x: pos.get(x, 0)):
+            if w not in index:
+                _strongconnect(w)
+                low[v] = min(low[v], low[w])
+            elif w in on_stack:
+                low[v] = min(low[v], index[w])
+        if low[v] == index[v]:
+            comp: List[str] = []
+            while True:
+                w = stack.pop()
+                on_stack.discard(w)
+                comp.append(w)
+                if w == v:
+                    break
+            comps.append(comp)
+
+    for n in node_ids:
+        if n not in index:
+            _strongconnect(n)
+    comp_of: Dict[str, int] = {}
+    for ci, comp in enumerate(comps):
+        for n in comp:
+            comp_of[n] = ci
+    cyclic = {
+        n
+        for comp in comps
+        if len(comp) > 1
+        for n in comp
+    }
+    cpreds: Dict[int, set] = {i: set() for i in range(len(comps))}
+    csuccs: Dict[int, set] = {i: set() for i in range(len(comps))}
+    for a, b in edges:
+        if a == b or a not in comp_of or b not in comp_of:
+            continue
+        ca, cb = comp_of[a], comp_of[b]
+        if ca != cb:
+            cpreds[cb].add(ca)
+            csuccs[ca].add(cb)
+    cindeg = {i: len(cpreds[i]) for i in range(len(comps))}
+    cwave = {i: 0 for i in range(len(comps))}
+    cready = sorted((i for i in cindeg if cindeg[i] == 0), key=lambda i: min(pos[n] for n in comps[i]))
+    processed: List[int] = []
+    while cready:
+        ci = cready.pop(0)
+        processed.append(ci)
+        for sj in sorted(csuccs[ci], key=lambda i: min(pos[n] for n in comps[i])):
+            cwave[sj] = max(cwave[sj], cwave[ci] + 1)
+            cindeg[sj] -= 1
+            if cindeg[sj] == 0:
+                cready.append(sj)
+        cready.sort(key=lambda i: min(pos[n] for n in comps[i]))
+    waves: Dict[str, int] = {n: cwave[comp_of[n]] for n in node_ids}
+    order = sorted(node_ids, key=lambda n: (waves[n], pos[n]))
+    return waves, cyclic, order
+
+
+def _apply_order_projection(
+    modules_out: List[Dict[str, Any]],
+    cross_out: List[Dict[str, Any]],
+    task_to_module: Dict[str, str],
+) -> Dict[str, Any]:
+    """Attach read-only, dependency-derived ordering metadata to the arch view.
+
+    Nothing here is persisted or executed:
+    - module ``wave``: longest path over cross-module hard edges (task
+      ``depends_on`` crossing modules, plus hard ``dependency`` cross links).
+      Soft contract/arbitration links never create ordering.
+    - task ``seq``: round number from intra-module ``depends_on``; tasks with
+      the same ``seq`` may run in parallel. ``order`` is only a stable display
+      index ``(seq, plan position)``.
+    - ``module_depends_on``: upstream modules. ``cyclic`` marks modules in a
+      dependency cycle (kept visible, appended after acyclic waves).
+    """
+    if not modules_out:
+        return {
+            "schema_version": "arch-order/v1",
+            "method": "dependency_waves",
+            "source": "session_task_depends_on",
+            "waves": [],
+            "wave_count": 0,
+            "cyclic_modules": [],
+            "soft_links_ignored": 0,
+            "note": "没有模块可排序。",
+        }
+    mids = [m["module_id"] for m in modules_out]
+    plan_index = {m["module_id"]: i for i, m in enumerate(modules_out)}
+    mod_preds: Dict[str, set] = {mid: set() for mid in mids}
+    mod_succs: Dict[str, set] = {mid: set() for mid in mids}
+    for m in modules_out:
+        mid = m["module_id"]
+        for node in m["tasks"]:
+            for dep in _as_str_list(node.get("depends_on")):
+                other = task_to_module.get(dep)
+                if other and other != mid and other in mod_preds:
+                    mod_preds[mid].add(other)
+                    mod_succs[other].add(mid)
+    soft_ignored = 0
+    for link in cross_out:
+        kind = str(link.get("kind") or "")
+        hard = bool(link.get("hard"))
+        if kind != "dependency" or not hard:
+            soft_ignored += 1
+            continue
+        a = str(link.get("from_module") or "")
+        b = str(link.get("to_module") or "")
+        if a in mod_preds and b in mod_preds and a != b:
+            mod_preds[b].add(a)
+            mod_succs[a].add(b)
+    edges = [(a, b) for b, ps in mod_preds.items() for a in ps]
+    waves, cyclic, _topo = _arch_order_waves(mids, edges)
+    ranked = sorted(mids, key=lambda mid: (waves[mid], plan_index[mid]))
+    order_by_mid = {mid: i for i, mid in enumerate(ranked)}
+    wave_groups: Dict[int, List[str]] = {}
+    for mid in ranked:
+        wave_groups.setdefault(waves[mid], []).append(mid)
+    # With a cycle, appended members may share/grow wave numbers; normalise
+    # display labels to contiguous 1..N wave indices while keeping raw wave.
+    normalized: Dict[int, int] = {}
+    for w in sorted(wave_groups):
+        normalized.setdefault(w, len(normalized))
+    for m in modules_out:
+        mid = m["module_id"]
+        m["plan_index"] = plan_index[mid]
+        m["wave"] = waves[mid]
+        m["wave_label"] = ""
+        m["order"] = order_by_mid[mid] + 1
+        m["module_depends_on"] = sorted(mod_preds[mid], key=lambda x: order_by_mid[x])
+        m["module_blocks"] = sorted(mod_succs[mid], key=lambda x: order_by_mid[x])
+        m["cyclic"] = mid in cyclic
+    ordered_waves = []
+    for w in sorted(wave_groups):
+        ordered_waves.append(
+            {
+                "wave": normalized[w],
+                "label": f"第 {normalized[w] + 1} 波",
+                "module_ids": list(wave_groups[w]),
+                "count": len(wave_groups[w]),
+            }
+        )
+        for mid in wave_groups[w]:
+            for m in modules_out:
+                if m["module_id"] == mid:
+                    m["wave"] = normalized[w]
+                    m["wave_label"] = f"第 {normalized[w] + 1} 波"
+    # Intra-module rounds (seq) and display order (order) per module.
+    for m in modules_out:
+        mid = m["module_id"]
+        nodes = m["tasks"]
+        local_ids = {n["task_id"] for n in nodes}
+        seq: Dict[str, int] = {n["task_id"]: 1 for n in nodes}
+        intra: Dict[str, List[str]] = {}
+        for n in nodes:
+            deps = _as_str_list(n.get("depends_on"))
+            n["intra_depends_on"] = [d for d in deps if d in local_ids and d != n["task_id"]]
+            n["cross_depends_on"] = [
+                {"task_id": d, "module_id": task_to_module[d]}
+                for d in deps
+                if d in task_to_module and task_to_module[d] != mid
+            ]
+            intra[n["task_id"]] = list(n["intra_depends_on"])
+        # Relaxation bounded by node count; valid DAG converges in <= n rounds.
+        for _ in range(len(nodes)):
+            changed = False
+            for n in nodes:
+                tid = n["task_id"]
+                for dep in intra[tid]:
+                    cand = seq[dep] + 1
+                    if cand > seq[tid] and cand <= len(nodes) + 1:
+                        seq[tid] = cand
+                        changed = True
+            if not changed:
+                break
+        sorted_nodes = sorted(
+            nodes, key=lambda n: (seq[n["task_id"]], nodes.index(n))
+        )
+        for i, n in enumerate(sorted_nodes, 1):
+            n["seq"] = seq[n["task_id"]]
+            n["order"] = i
+        batches: List[Dict[str, Any]] = []
+        for s in sorted({seq[n["task_id"]] for n in sorted_nodes}):
+            ids = [n["task_id"] for n in sorted_nodes if n["seq"] == s]
+            batches.append(
+                {
+                    "seq": s,
+                    "label": f"第 {s} 批",
+                    "task_ids": ids,
+                    "parallel": len(ids) > 1,
+                }
+            )
+        m["task_batches"] = batches
+        m["task_order"] = [n["task_id"] for n in sorted_nodes]
+    return {
+        "schema_version": "arch-order/v1",
+        "method": "dependency_waves",
+        "source": "session_task_depends_on",
+        "waves": ordered_waves,
+        "wave_count": len(ordered_waves),
+        "cyclic_modules": sorted(cyclic, key=lambda x: order_by_mid[x]),
+        "soft_links_ignored": soft_ignored,
+        "note": (
+            "波次由跨模块硬依赖的最长路径计算（任务 depends_on 或 hard dependency 边）；"
+            "同波模块可并行，contract/arbitration 软关联不决定先后。"
+            "任务 seq 为模块内依赖轮次，同 seq 表示可并行；order 仅为稳定展示顺序。"
+        ),
+    }
+
+
 def _build_architecture_view(
     architecture: Any,
     descoping: Any,
@@ -728,6 +969,11 @@ def _build_architecture_view(
         )
 
     # ------------------------------------------------------------------
+    # Read-only ordering projection: module waves + intra-module rounds
+    # ------------------------------------------------------------------
+    ordering = _apply_order_projection(modules_out, cross_out, task_to_module)
+
+    # ------------------------------------------------------------------
     # Stats (module tasks only; unassigned reported separately)
     # ------------------------------------------------------------------
     module_task_nodes = [node for mod in modules_out for node in mod["tasks"]]
@@ -749,6 +995,8 @@ def _build_architecture_view(
         "missing_tasks": sum(len(m["missing_task_ids"]) for m in modules_out),
         "cross_link_count": len(cross_out),
         "arbitration_count": len(arbitration_out),
+        "wave_count": len(ordering["waves"]),
+        "cyclic_modules": len(ordering["cyclic_modules"]),
     }
 
     is_backfill = bool(arch.get("backfill")) or str(arch.get("source") or "") == "legacy_backfill"
@@ -774,6 +1022,7 @@ def _build_architecture_view(
         "tiers": tiers_out,
         "descoping": descoping_out,
         "stats": stats,
+        "ordering": ordering,
     }
 
 
