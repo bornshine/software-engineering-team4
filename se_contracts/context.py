@@ -193,7 +193,12 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
             "required_files": [f"game/assets/audio/{slug}/index.yaml"],
             "binary_rule": (
                 "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~6 条核心音频（asset_id/req_id/file/kind/duration_sec/binds），"
-                "每条 duration_sec 控制在 0.5~8.0 秒（长环境声/BGM 用可循环短切片表达并在 intent 说明循环方式），"
+                "每条 duration_sec 取值 0.5~30.0 秒（合成器单文件上限 30s）；非循环素材推荐 0.5~8.0 秒；"
+                "循环类/长环境声/BGM 可将 duration_sec 取 0.5~30.0，并用 loop=true（可附 loop_config 循环元数据）"
+                "与 intent 说明循环方式——loop 可表达 30 秒即可满足『可无缝循环 30 秒』类 AC，"
+                "不要求单文件 >30s，不得因 duration_sec=30.0 判 FAIL；"
+                "也可将 duration_sec 直接写到 30.0 由合成器落盘 30.0s 单文件直接满足；"
+                "不同资产请使用不同 asset_id/file（合成器按资产标识派生相位/频率/振幅/谐波变体，确保同长度不同源）；"
                 "严禁手写 WAV 字节，合规 16-bit PCM WAV 由确定性资产合成器为 items 中每一项自动落盘。"
             ),
             "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/audio/{slug}/{slug}_01.wav。",

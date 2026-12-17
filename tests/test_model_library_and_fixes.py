@@ -305,7 +305,8 @@ class TestModelLibraryAndFixes(unittest.TestCase):
             norm_aud = yaml.safe_load((aud_alias_dir / aud_idx).read_text(encoding="utf-8"))
             self.assertNotIn("assets", norm_aud)
             self.assertGreaterEqual(len(norm_aud["items"]), 2)
-            self.assertEqual(norm_aud["items"][0]["duration_sec"], 8.0)
+            # 2026-12-17 契约统一：AUD 合成器上限从 8.0s 提升至 30.0s（循环/长环境声可到 30s）
+            self.assertEqual(norm_aud["items"][0]["duration_sec"], 30.0)
             self.assertEqual(norm_aud["items"][0]["target_loop_sec"], 300.0)
             self.assertGreaterEqual(len(aud_alias_manifest.files), 3)
 

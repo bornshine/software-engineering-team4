@@ -33,10 +33,27 @@ def synthesize_wav_bytes(
     freq_hz: float = 440.0,
     sample_rate: int = 16000,
     peak_ratio: float = 0.42,
+    variant_key: str = "",
 ) -> bytes:
-    """Generate a valid, non-clipping 16-bit mono PCM WAV matching exact duration_sec."""
+    """Generate a valid, non-clipping 16-bit mono PCM WAV matching exact duration_sec.
+
+    ``variant_key`` 为空时保持历史纯正弦波形；非空时以稳定哈希派生相位/频率/
+    振幅/谐波变体，使同一 (duration, kind) 的不同资产生成不同 SHA 但同长度 WAV，
+    同一 asset 同一参数重复生成 SHA 稳定。
+    """
     dur = max(0.1, min(30.0, float(duration_sec)))
-    amp = int(32767 * max(0.05, min(0.85, peak_ratio)))
+    eff_freq = float(freq_hz)
+    phase = 0.0
+    amp_scale = 1.0
+    harmonic_mix = 0.0
+    if variant_key:
+        digest = hashlib.sha256(variant_key.encode("utf-8")).digest()
+        u = [int.from_bytes(digest[i : i + 4], "big") / 4294967296.0 for i in range(0, 16, 4)]
+        eff_freq = max(40.0, min(sample_rate * 0.4, float(freq_hz) * (0.72 + 0.70 * u[0])))
+        phase = 2.0 * math.pi * u[1]
+        amp_scale = 0.78 + 0.22 * u[2]
+        harmonic_mix = 0.12 + 0.16 * u[3]
+    amp = int(32767 * max(0.05, min(0.85, peak_ratio)) * amp_scale)
     n_frames = max(1, int(round(dur * sample_rate)))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -51,7 +68,12 @@ def synthesize_wav_bytes(
                 env = i / fade
             elif i > n_frames - fade:
                 env = max(0.0, (n_frames - i) / fade)
-            sample = int(amp * env * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+            if variant_key:
+                t = 2.0 * math.pi * eff_freq * i / sample_rate
+                wave_val = (1.0 - harmonic_mix) * math.sin(t + phase) + harmonic_mix * math.sin(2.0 * t + phase * 0.5)
+            else:
+                wave_val = math.sin(2.0 * math.pi * eff_freq * i / sample_rate)
+            sample = int(amp * env * wave_val)
             sample = max(-32766, min(32766, sample))
             frames.extend(struct.pack("<h", sample))
         wf.writeframes(bytes(frames))
@@ -290,10 +312,10 @@ def materialize_assets(
                 dur = float(item.get("duration_sec") or 1.2)
             except (TypeError, ValueError):
                 dur = 1.2
-            if dur > 8.0:
+            if dur > 30.0:
                 item.setdefault("target_loop_sec", round(dur, 2))
-                dur = 8.0
-            dur = max(0.2, min(8.0, round(dur, 2)))
+                dur = 30.0
+            dur = max(0.2, min(30.0, round(dur, 2)))
             item["duration_sec"] = dur
             binds = dict(item.get("binds") or {}) if isinstance(item.get("binds"), dict) else {}
             et = binds.get("event_trigger")
@@ -314,7 +336,18 @@ def materialize_assets(
             out_path = workdir / rel_file
             out_path.parent.mkdir(parents=True, exist_ok=True)
             freq = 330.0 + ((idx * 110) % 440)
-            out_path.write_bytes(synthesize_wav_bytes(duration_sec=dur, freq_hz=freq))
+            variant_key = "|".join(
+                [
+                    req_id,
+                    asset_id,
+                    rel_file,
+                    str(item.get("kind") or "sfx"),
+                    str(item.get("intent") or ""),
+                ]
+            )
+            out_path.write_bytes(
+                synthesize_wav_bytes(duration_sec=dur, freq_hz=freq, variant_key=variant_key)
+            )
             produced[rel_file] = out_path
             normalized_items.append(item)
 
@@ -329,7 +362,14 @@ def materialize_assets(
                 rel_file = f"{base_scope}{slug}_{idx:02d}.wav"
                 out_path = workdir / rel_file
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_bytes(synthesize_wav_bytes(duration_sec=1.0, freq_hz=440.0 + offset * 60.0))
+                variant_key = "|".join([req_id, asset_id, rel_file, "sfx", ev])
+                out_path.write_bytes(
+                    synthesize_wav_bytes(
+                        duration_sec=1.0,
+                        freq_hz=440.0 + offset * 60.0,
+                        variant_key=variant_key,
+                    )
+                )
                 produced[rel_file] = out_path
                 normalized_items.append(
                     {
