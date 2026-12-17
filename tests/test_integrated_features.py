@@ -152,7 +152,11 @@ class TestIntegratedFeatures(unittest.TestCase):
             self.assertEqual(live_snap["diagnostics"]["enabled_cli_models"], 2)
             by_layer = live_snap["routing_by_layer"]
             self.assertEqual(len(by_layer["deliberation"]), 15)
-            self.assertEqual(len(by_layer["orchestrator"]), 1)
+            # v6：L2 编排层有两个独立工种 —— 独立 QA 验收官 + DAG 架构师（模块化拆分/跨模块联调编排，可单独配模型）
+            self.assertEqual(len(by_layer["orchestrator"]), 2)
+            orch_keys = {row["key"] for row in by_layer["orchestrator"]}
+            self.assertIn("orch::ROLE_QA_INTEG", orch_keys)
+            self.assertIn("orch::ROLE_DAG_ARCHITECT", orch_keys)
             self.assertEqual(len(by_layer["execution"]), 10)
             # 每个工作 Agent 都有基于本地模型的 Top-3 推荐及推荐理由
             for row in live_snap["all_routing"]:

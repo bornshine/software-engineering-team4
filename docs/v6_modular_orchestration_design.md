@@ -1,6 +1,6 @@
 # 编排层 v6 模块化架构调整设计报告
 
-> 版本：2026-12-17 · 分支：`new-SE`（未合并 `main` 或其他分支）
+> 版本：2026-12-17（v6 + **v6.1 追补**，见 §14） · 分支：`new-SE`（未合并 `main` 或其他分支）
 > 范围：`orchestrator/` + `frontend/` + `orchestrator_runtime.yaml` + `tests/`（**未修改** `execution_plane/`、`se_contracts/`）
 > 依据：用户需求、《orchestrator_v6_redesign_report.md》原方案、独立评审（失实/冲突/技术缺陷/遗漏）、现有代码与测试
 > 配套阅读：`docs/orchestrator_guide.md`、`docs/execution_remote_pilot.md`、`docs/test_gate.md`
@@ -16,13 +16,14 @@
    - **动态减重（分级授权）**：`descoping/v1`；执行层/导演提交时间压力报告 → 只对**未开工**生产任务逐档降质（Q3→Q2→Q1→Q0），迭代重算 CPM、按真实关键路径收益挑选；P2 自动、P1 与任何 Q0 必须人工审批、P0/TECH/INTEG/QA-FINAL/XINTEG 永不减、核心模块保底 Q2；配额与步数上限；不能填平时返回 `awaiting_approval` / `cannot_meet`，不谎报达标。
    - **职责委托契约（为"检验/合流/入库交给执行层"立接口）**：E1 携带 `delivery-directive/v1`（执行层自检、合流到目标分支、提交、回执要求）；L2 能审计 `merge-audit-receipt/v1`（证据摘要 + Git 真值）；合法回执到达时 L2 跳过 E8 重建/合并，只复核 Git；本期 `l2_keeps_e8_gate: true` 保留旧 E8 兜底。
    - **可视化架构视图**：默认"架构视图"，展示模块卡片（模块进度、完成/进行中/待开始、减重徽标）、模块内子任务与微步骤、跨模块契约/仲裁/依赖边（带满足/待满足/阻塞状态）、XINTEG 联调节点、待审批提案；旧"模块脉络/四阶段泳道"保留并可在旧数据上自动回退。
-3. **测试结果**：全量 `python -m unittest discover -s tests -p "test_*.py" -v` 跑 427 项：426 通过、6 跳过、1 项失败为**时序敏感用例**（`test_sup12_step3_does_not_block_settings_during_llm`，全量并发/LLM 实调同时运行时偶发 2.99s > 1.5s），单独重跑通过，与本次改动无关（未改该路径）；新增测试与可视化测试全部通过，详见 §11。全量跑完后追加了 1 项 LLM 传输失败快速回退的回归测试（`test_v6_architecture` 现 19 项），重跑 `test_v6_architecture + test_engine_descoping_flow` 共 23 项 OK。
-4. **真实 LLM 调用结果（如实告知）**：用真实 handoff（`handoff/proj-546523/v1.0.0`、39 条基线任务）走 `mode=api / model=auto/glm-5.4 / api_base=http://127.0.0.1:3425/v1` 实调时，本地 magpie 网关不可用：第 1 轮 `HTTP 502 Bad Gateway`，第 2、3 轮各 `TimeoutError`（共 487.6s），编排层按设计**自动回退确定性基线**（`source=deterministic_fallback`，15 模块 / 31 任务 / 80 条跨模块链接 / 15 条仲裁 / 48 个 XINTEG / 每任务 4 条微步骤）。随后探活 `/v1/models` 可列出 20 个模型，但对 4 个模型的极小请求均 45s 超时、curl 25s 无任何 HTTP 响应——网关当前挂起，**真实模型产出 DAG 未能在本环境验证**；LLM 路径（采纳、修复、软质量拒绝、回退）由注入式 fake client 单测覆盖。据此把"传输类失败"改为立即回退（不再空耗修复轮次），见 §4.7、§11.3。
+3. **测试结果（v6.1 最终）**：全量 `python -m unittest discover -s tests -p "test_*.py" -v` 跑 **471 项 → `OK (skipped=6)`**（465 passed / 6 skipped / 0 failed；日志 `.team/full_test_v61b.log`，553.435s），详见 §11。v6 首轮 427 项仅 `test_l1_robustness` 时序敏感用例因高负载偶发失败（单跑通过，未改该路径）；v6.1 首轮 471 项仅 `test_v6_architecture` 一条旧 legacy 断言（`assertFalse(arch["enabled"])`）与只读回填语义冲突，已改为显式断言"展示回填但执行不变"，复跑全绿。前端 `tests/test_arch_viz_frontend.mjs` 592 checks 通过；真实 HTTP + Headless Chrome 现场检查 21/21 通过。
+4. **真实 LLM 调用结果（如实告知）**：v6 首轮实测时本地 magpie 网关 502/超时，已改"传输类失败立即回退"（§4.7）。v6.1 复测网关已恢复可达：`auto/glm-5.4` 极小请求 5.7s OK、模型中心显示"运行中"，但用真实 handoff（`handoff/proj-546523/v1.0.0`、39 条基线任务）完整建图仍 **180s 超时**（`auto/glm-5.4` 与 `auto/deepseek-v4.1-flash` 均失败，`attempts=1`、`usage.calls=0`），按设计**自动回退确定性基线**（`source=deterministic_fallback`：15 模块 / 31 任务 / 80 条跨模块链接 / 15 条仲裁 / 48 个 XINTEG / 每任务 4 条微步骤）。探针定位：prompt 约 24.4k tokens，输出 ≤1024 tokens 时 6.2s 正常，≥2048 tokens 即 80–180s 超时——完整架构 JSON 远超网关当前可承受输出长度。**结论：真实 LLM 产出 DAG 尚未在本环境端到端成功，当前新项目实际使用确定性回退图、旧项目使用只读回填图；LLM 路径（采纳、修复、软质量拒绝、回退）由注入式 fake client 单测覆盖。** 后续需分阶段生成（骨架→分模块细节→关联）或修复网关；详见 §11.3、§14.6 V4、§14.7。
 5. **必须如实说明的边界**：
    - 本期**没有**修改执行层。把"检验/合流/入库"真正交给 L3，需要 L3 实现新的 E1 顶层字段与 `merge_audit_receipt`；当前已经把"给执行层下什么"定义成可交付契约，并保留了 L2 独立验收兜底。
    - `XINTEG` 是**L2 侧的联调检查点**，不是自动执行集成测试的 runner；它按触发任务状态自动置位，真实联调验证仍需执行层/CI 做（见 §5.4 与 §10）。
    - 减重效果以 CPM 估算与执行层上报为依据，存在估算偏差与自报风险；授权、配额、保护是"控制风险"而不是"证明真实省时"。
    - 可视化已渲染减重提案列表与徽标、待审批计数，但**审批按钮未接入前端**（后端 `/descoping/decide` 已可用）。
+6. **v6.1 追补（回应"第二层可视化/DAG/模型分配"三问，见 §14）**：第一版 v6 只在新项目初始化时生成真实架构，且只有 `architecture_plan.json` 存在时前端才渲染架构视图；因此**已有旧项目**（如 `proj-546523`，39 个任务在跑）打开后仍回退旧拓扑，看起来"第二层没改、没有 DAG 图"，且模型中心只有一个 L2 槽（独立 QA），看不到"画 DAG 的 agent"。v6.1 修复：① 旧项目按既有任务 `gdd_ref` 归属 + GDD 交互矩阵生成**只读展示用**模块化 DAG（`source=legacy_backfill`，8 模块 / 39 任务 / 27 条跨模块边，界面明确标注"只读诊断视图"，不参与 E1/派单/减重）；② `/topology` 增加 `planning` 状态、`POST /architecture/plan` 幂等补齐，前端自动触发/轮询/重试/横幅；③ 新增 `orch::ROLE_DAG_ARCHITECT` 并接入模型中心与 `ArchitectModelRegistry`（可单独选模型/热切换）；④ Studio 内嵌布局改为"画布在上、详情在下"并修复自动适配时机（Studio 85%、独立页 67%，不再被裁切）。真实 HTTP + Headless Chrome 现场验证 21/21 通过（§14.7）。
 
 ---
 
@@ -209,6 +210,16 @@ flowchart TD
 | `tests/test_viz_topology.py` | 追加 `TestArchitectureTopology`（旧断言未动） |
 
 **新增测试**：`tests/test_v6_architecture.py`、`tests/test_delegation_contract.py`、`tests/test_engine_descoping_flow.py`、`tests/test_descoping.py`、`tests/test_arch_viz_frontend.mjs`。
+
+**v6.1 追补新增（2026-12-17 下午，见 §14）**
+
+| 文件 | 内容 |
+|---|---|
+| `orchestrator/architecture_backfill.py` | 旧项目只读展示用架构回填：`build_backfill_architecture`、`is_backfill_plan`、`BACKFILL_SOURCE="legacy_backfill"`、`BOOTSTRAP`/`ACCEPTANCE` 固定模块、按 `gdd_ref` 归属既有任务、由 GDD 交互矩阵/INTEG 推导跨模块边；不写 TaskRecord、不建 XINTEG 任务 |
+| `orchestrator/architect_registry.py` | DAG 架构师模型槽：`ROLE_DAG_ARCHITECT`、`ArchitectModelRegistry`（默认/模型库槽/覆盖/热更新/连通性测试/`force_mock`）、`CompositeOrchestratorRegistry`、`CliArchitectClient`、`build_architect_client`；规划实际使用模型中心选中的模型 |
+| `tests/test_architecture_ui_and_model_roles.py` | v6.1 回归：backfill 只读性/不写盘、planning 状态机、HTTP 路由、ROLE_DAG_ARCHITECT 路由与设置热更新、前端 planning 状态机/只读横幅等 |
+
+**v6.1 修改**：`orchestrator/engine.py`（`_get_architecture_display`、`get_architecture_status`、`start_architecture_planning`、`get/update/test_architect_model_settings`、`_arch_runs`）、`orchestrator/server.py`（`/architecture`、`/architecture/plan`、`/settings/architect-model`、`/settings/architect-model/test`、`/topology` 的 `planning` 兄弟键）、`orchestrator/topology.py`（`backfill/executable/backfill_mode` 字段）、`model_library.py`（`ROLE_DAG_ARCHITECT` 路由行）、`studio/server.py` 与 `studio_frontend/app.js`（模型中心展示 L2 DAG 架构师行与 27 个 agent 分组）、`frontend/app.js`/`styles.css`（planning 状态机、只读横幅、Studio 内嵌布局与 auto-fit 修复）、`tests/test_integrated_features.py`（orchestrator 路由数 1→2）、`tests/test_model_library_and_fixes.py`、`tests/test_studio_unified.py`、`tests/test_viz_topology.py`、`tests/test_arch_viz_frontend.mjs`。`orchestrator_runtime.yaml` 无需新增必填键（沿用 `dag_architect`，模型可由模型中心热切换）。
 
 ---
 
@@ -699,9 +710,10 @@ E1 顶层新增 `delivery_directive`（`orchestrator/delegation_contract.py`）�
 ### 8.4 验证与已知缺口
 
 - 后端：`tests/test_viz_topology.py::TestArchitectureTopology` 8 项全过（旧调用无 `architecture` 键、基本形状、状态投影、XINTEG 缺失容错、descoping 投影与档位徽标、malformed 容错、边状态、tiers/stats、不修改输入/session、无禁止 import、前端测试调用）；整个 `tests.test_viz_topology` 14 项通过（2 项 skip 为既有 fixture 缺失）。
-- 前端：`node tests/test_arch_viz_frontend.mjs` → `arch_viz_frontend_ok (447 checks)`；旧 `tests/viz_topology_frontend.test.mjs` 用旧 payload 回归通过。
+- 前端：`node tests/test_arch_viz_frontend.mjs` → `arch_viz_frontend_ok (447 checks)`（v6 阶段结果；v6.1 已增至 **592 checks**，见 §11.2/§14.7）；旧 `tests/viz_topology_frontend.test.mjs` 用旧 payload 回归通过。
 - 真实 HTTP + headless Chrome 验证：用临时 state 副本与临时 yaml 起真实服务，`GET /api/projects/xiyou-nverguo/topology` 返回 16 键 `architecture`（M01/M02 DONE、M03 ACTIVE 0/2、M04 EMPTY；unassigned 4；XINTEG 2 个 MISSING（旧 session 无 TaskRecord）；links 7 satisfied / 3 pending；tiers Q3 9/Q2 2/Q1 1/Q0 0；descoping active、descoped_count 3、pending_count 1），Chrome 渲染成功、**0 JS 错误**、状态栏与模块卡片/徽标正确。测试进程/Chrome/临时服务已停止；截图在 `%TEMP%\archviz\`（非交付物）。
 - **缺口**：① 审批按钮未接前端（后端 API 可用）；② 真实样例中无 XINTEG TaskRecord（旧 session），XINTEG succeeded/running 渲染仅由 mock payload 覆盖；③ 实时刷新沿用旧页面机制；④ 旧 `tests/viz_topology_frontend.test.mjs` 依赖外部 payload，不能独立运行（既有情况）。
+- **v6.1 更新（见 §14）**：旧项目不再回退旧视图，而是渲染只读回填 DAG（8 模块/39 任务/27 边）并给出只读横幅；真实 Chrome 实测独立页 67%、Studio 内嵌 85%（画布在上、详情在下）；模型中心含 DAG 架构师；同时修掉了"旧项目无架构数据→旧界面"和"iframe 隐藏首帧 auto-fit 失效"两个真实问题。上述缺口①仍存在，②仍存在（回填图 xintegr 为空，不虚构），④仍存在。
 
 ---
 
@@ -711,7 +723,7 @@ E1 顶层新增 `delivery_directive`（`orchestrator/delegation_contract.py`）�
    - `dag_architect.mode: off`（代码默认）→ 不生成架构，旧行为（不编译架构、不建 XINTEG、不减重、E1 无新字段）。`orchestrator_runtime.yaml` 当前设为 `api`，用于本仓库真实运行；若网关/密钥不可用会自动回退确定性图，不会崩溃。
    - `descoping.enabled: false` → 不自动触发减重；手动 API 仍要求架构存在。
    - `delegation.mode: legacy` → 不下发委托指令、不审计回执（旧行为）；`delegated`（默认）且 `l2_keeps_e8_gate: true` → 安全过渡。
-2. **旧项目/旧会话**：`architecture_plan.json` 不存在 → `get_architecture` 返回 `enabled:false`；`/topology` 无 `architecture` 键 → 旧视图；`request_descoping`/`decide_descoping` 在无架构时返回 `ERR_ARCH_DISABLED`；E1 无新字段；E8 旧路径不变。
+2. **旧项目/旧会话**（v6.1 更新）：`architecture_plan.json` 不存在且任务存在 → 执行路径 `get_architecture` 仍返回 `enabled:false`（不参与 E1/减重/派单）；可视化 `/topology` 返回**只读回填** `architecture`（`source="legacy_backfill"`, `backfill=true`, `executable=false`, `backfill_mode="visual_only"`）与 `planning` 兄弟键，前端显示只读横幅而非旧视图；仅当 `dag_architect.mode=off` 且项目无任何任务时，前端才回退旧拓扑。`request_descoping`/`decide_descoping` 在无真实架构时仍返回 `ERR_ARCH_DISABLED`（回填图不能触发减重）；E1 无新字段；E8 旧路径不变。旧项目不会被自动重跑 LLM 重画，也不会被回填改写任务（§14.2/§14.6）。
 3. **旧模板**：`e1_planner` 保留 v1/v2 模板逻辑（`_auto_full_groups`/`_configured_groups`），旧 `test_orchestrator_v1`、`test_e8_*`、`test_execution_remote` 等通过。
 4. **TaskRecord 字段**：未改 `se_contracts/schemas.py`；新信息放在既有字段 `depends_on`、`guidance_notes` 或 L2 私有 sidecar/状态文件里；`XINTEG` 用既有 `TaskKind.INTEG` 表示，不新增枚举。
 5. **事件**：只新增事件类型（`ARCHITECTURE_PLANNED`、`XINTEG_VERIFIED`、`DESCOPING_PLANNED/APPROVED/REJECTED`）；旧事件不变。
@@ -756,16 +768,23 @@ python -m unittest discover -s tests -p "test_*.py" -v
 - 6 项 skip 均为既有 fixture 缺失（`proj-cc59fe` handoff、QA-FINAL sample report 等）。
 - 其余 426 项（含全部 v6 新测试、旧 `test_orchestrator_v1`、`test_e8_*`、`test_execution_*`、`test_mock_e2e_flow`、`test_viz_topology` 等）全部通过。
 
+**v6.1 全量回归（最终结果）**：
+
+- 命令同上；日志 `.team/full_test_v61b.log`：`Ran 471 tests in 553.435s` → **`OK (skipped=6)`**，即 465 passed / 6 skipped / 0 failed。
+- 首轮 v6.1 全量（`.team/full_test_v61.log`，`Ran 471 tests in 652.845s`）出现 1 个失败：`tests/test_v6_architecture.py:532 LegacyWithoutArchitectureTests.test_legacy_mode_is_unchanged` 的 `assertFalse(arch["enabled"])`。原因是 v6.1 对旧项目返回只读回填（`enabled=True` 以便前端展示，但 `executable=False`、`backfill=True`），旧断言已过时；执行路径 `_get_architecture` 仍为 `None`。已把该测试改为 `test_legacy_execution_unchanged_and_display_backfill_is_readonly`，显式断言 `enabled=True` / `executable=False` / `backfill_mode="visual_only"` / `_get_architecture(pid) is None` / 减重仍 `ERR_ARCH_DISABLED`，随后重跑全量全绿。旧失败记录保留在报告与 `.team/` 日志中，便于复核。
+- 前端逻辑测试 `node tests/test_arch_viz_frontend.mjs`：**592 checks OK**（v6 最初为 447 checks；v6.1 增加 planning 状态机、只读回填横幅、Studio 缩放/DAG 架构师行等断言）。
+
 ### 11.2 新增测试覆盖
 
 | 测试 | 覆盖 |
 |---|---|
-| `tests/test_v6_architecture.py`（18 项） | 确定性架构/模块/微步骤；LLM 路径 mock（合法输出采纳、坏输出修复、修复失败回退、超时/缺 key 回退）；校验拒绝（未知任务/漏任务/非法符号/成环/坏结构）；编译（depends_on 重写、`guidance_notes`、XINTEG 任务、QA-FINAL 依赖、模块级/任务级无环、写域保留）；E1 v3 分组/组级依赖/旧模板兼容；`build_execution_plan` 接受含 XINTEG 的 session；真实 bundle（`handoff/proj-546523/v1.0.0`）确定性建图 + 编译 + E1 计划 + CPM |
+| `tests/test_v6_architecture.py`（20 项） | 确定性架构/模块/微步骤；LLM 路径 mock（合法输出采纳、坏输出修复、修复失败回退、超时/缺 key 回退）；校验拒绝（未知任务/漏任务/非法符号/成环/坏结构）；编译（depends_on 重写、`guidance_notes`、XINTEG 任务、QA-FINAL 依赖、模块级/任务级无环、写域保留）；E1 v3 分组/组级依赖/旧模板兼容；`build_execution_plan` 接受含 XINTEG 的 session；真实 bundle（`handoff/proj-546523/v1.0.0`）确定性建图 + 编译 + E1 计划 + CPM；`get_architecture` 对旧项目返回只读回填但执行路径不变 |
 | `tests/test_engine_descoping_flow.py`（4 项） | engine 真实接线：初始化带架构 → sidecar；`request_descoping`（within_budget/awaiting_approval/cannot_meet）；审批（approve/reject）后 CPM/档位/事件；`_maybe_auto_descope_locked` 由 E12 报告触发；状态文件落盘/重载 |
 | `tests/test_descoping.py`（单独运行 42 项 OK） | 授权矩阵/保护/配额/步数/Q0 可达性/档位系数/CPM 覆盖/关键路径转移/approve部分批准/reject/幂等/superseded/invalid_report/缺字段/`quality_directives` schema/纯函数不改 session 等 |
 | `tests/test_delegation_contract.py`（12 项） | 指令 schema/字段/模式/`l2_keeps_e8_gate`；回执校验（缺字段、错绑定、证据摘要不符、非全 PASS、skipped>0、schema 版本）；`normalize_delegation_config` 默认值 |
 | `tests/test_viz_topology.py` 追加 8 项 | 见 §8.4 |
-| `tests/test_arch_viz_frontend.mjs`（Node，447 checks） | 架构视图 DOM/边/徽标/状态/tiers/descoping/XINTEG 容错/旧数据回退/事件绑定等 |
+| `tests/test_architecture_ui_and_model_roles.py`（9 项，v6.1 新增） | 旧项目只读回填（不改执行数据、POST 幂等）、`/architecture`/`/architecture/plan`/`planning`/`architect-model` HTTP 路由、`CompositeOrchestratorRegistry` 两槽（QA + DAG 架构师）独立热更新、模型库角色含 DAG 架构师 |
+| `tests/test_arch_viz_frontend.mjs`（Node，592 checks） | 架构视图 DOM/边/徽标/状态/tiers/descoping/XINTEG 容错/旧数据回退/事件绑定；v6.1 增加 planning 状态机（自动触发/轮询/重试）、只读回填横幅、DAG 架构师行与 Studio 缩放/Studio 布局断言等 |
 
 ### 11.3 真实调用与端到端冒烟
 
@@ -774,6 +793,11 @@ python -m unittest discover -s tests -p "test_*.py" -v
   - 回退产物（确定性基线）：15 个模块（6 个 GDD 按职责切成 15 个模块，如 `M01 系统机制｜单屏三键输入与五回合守夜主循环`、`M02 叙事与场景逻辑｜…`、`M03 美术表现｜…`、`M04 音频表现｜…`）、31 个生产任务、80 条 `cross_links`、15 条 `arbitration`、48 个 `XINTEG`、每任务 4 条微步骤；`plan_hash=461eb458…`。这证明回退链路在真实 bundle 上工作，也说明默认 `max_repair_rounds=2` 在网关挂起时会等待 `(1+2)×超时`。
   - 之后探活：`GET http://127.0.0.1:3425/v1/models` 返回 20 个模型 id；对 `auto/deepseek-v4.1-flash`、`auto/glm-5.4`、`workbuddy/glm-5.4`、`auto/deepseek-v4-pro` 的极小 chat（`max_tokens=16`，45s 超时）全部超时；`curl -m 25` 得到 `http_code=000`、无响应。结论：**本地 magpie 网关当时不可用，真实模型建图的端到端结果本环境无法验证**；LLM 路径的正确性由 `tests/test_v6_architecture.py` 的 fake client 覆盖（合法输出采纳、粗略输出修复、软质量拒绝、超时/异常回退、传输错误快速回退）。
   - **据此的改进**：`plan_architecture` 现在遇到传输类错误（`E_LLM_CALL`：HTTP/超时/空响应）立即 `break` 回退确定性基线，不再把修复轮次浪费在重试不可达网关上；`fallback_reason` 前缀为 `llm_call_failed:`；单轮内重试仍由 `max_attempts` 控制。新增回归测试 `test_llm_transport_error_does_not_burn_repair_rounds`（`max_repair_rounds=3` 下仅调用 1 次、`attempts=1`、`llm_call_failed`），`tests.test_v6_architecture` + `tests.test_engine_descoping_flow` 共 23 项 OK。修复后真实网关挂起的最坏等待 ≈ `max_attempts × timeout_sec`（yaml 为 120s），而不是 3 倍。**修复后的真实网关联通性复测未再做**（网关始终无响应）。
+- **v6.1 真实网关复测（2026-12-17 约 18:00，结果如实记录）**：
+  - 网关已恢复可达：`POST http://127.0.0.1:3425/v1/chat/completions`（`auto/glm-5.4`、`max_tokens=8`）HTTP 200；`POST /orchestrator/api/settings/architect-model/test` 返回 `{"ok":true,"mode":"api","provider":"magpie","model":"auto/glm-5.4","latency_sec":5.7005,"reply":"{\"ping\": \"ok\"}"}`。模型中心显示 DAG 架构师"运行中：magpie · auto/glm-5.4"。
+  - 但**真实 LLM 一次性建图未成功**：用真实 handoff（39 基线任务）重跑 `.team/live_arch_check.py`，`auto/glm-5.4`（`timeout_sec=240` 被 `clamp_http_timeout` 钳到 180s、`max_tokens=6144`）→ `elapsed_sec=180.2`、`attempts=1`、`usage.calls=0`、`source=deterministic_fallback`、`fallback_reason="llm_call_failed: E_LLM_CALL: 第 1 轮模型调用失败: TimeoutError: timed out"`；换 `auto/deepseek-v4.1-flash`、`max_tokens=16384` 同样 180.1s 超时。两次均回退确定性基线（15 模块 / 31 任务 / 80 cross_links / 15 arbitration / 48 XINTEG / 每任务 4 微步骤，`plan_hash=bdb7cf74…`）。
+  - 用探针脚本定位原因：prompt 共 45,856 字符（约 24.4k tokens，flash 实测 `prompt_tokens=24435`）。小输出（`max_tokens=64/1024`）flash 4.4s/6.2s 正常返回；`max_tokens=2048`、`4096`、`6144`（均无 response_format）在 80–110s 内超时；带 `response_format` + 6144 在 170s 超时；glm-5.4 同样 180s 超时。**结论：当前本地网关对较长输出（≥2048 tokens）会挂起/超时，而完整架构 JSON（31 任务×微步骤 + 80 关联 + 48 XINTEG）远超该规模；因此真实 LLM 建图在本机仍不可用，当前新项目实际都会落到确定性回退图。** 这是环境/网关层面的限制（`se_llm/http_client.py` 超时上限 180s），不是校验回退逻辑故障；LLM 路径正确性仍由 fake client 单测覆盖，真实 LLM 生成质量尚无实测。
+  - **后续改进（未本期实现）**：把建图拆成"先生成模块/任务骨架（≤1k tokens）→ 再分模块生成微步骤与关联 → 最后生成 XINTEG/仲裁"的分阶段调用，每阶段独立校验/合并/缓存，降低单次输出长度；或修复/更换支持长输出的网关。当前默认仍保留 `dag_architect.mode=api`（网关恢复长输出后自动生效）、失败立即回退确定性基线。
 - **引擎级冒烟**：不依赖外网地跑通"建项目（deterministic 架构）→ E1 派单 → 交付回传 → E8/委托回执路径 → XINTEG 激活 → QA-FINAL"由测试覆盖（`test_v6_architecture`、`test_engine_descoping_flow`、既有 mock e2e 回归）；真实 LLM 仅用于建图验证。
 - **前端真机**：见 §8.4（HTTP + Headless Chrome，零 JS 错误）。
 
@@ -782,6 +806,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 - 真实 L3（含模型调用）端到端跑一整局不在本次自动化测试内（环境无 `MAGPIE_API_KEY` 的完整游戏执行条件）；未修改 `execution_plane`，旧 E1 兼容性由契约/测试与 mock 验证。
 - 前端的审批按钮未做；真实含 XINTEG 记录的样例只在 mock 中验证。
 - 时序用例在 CI 高负载下可能再次抖动，建议单列或放宽阈值（本次未改旧测试阈值）。
+- **真实 LLM 建图尚未端到端成功**（见 §11.3 v6.1 复测）：网关可达但长输出超时，新项目当前实际使用确定性回退 15 模块 DAG；旧项目为只读回填 8 模块 DAG。界面与执行链路均已验证，但"由大模型真正画出并采用"这一步需分阶段生成或更换网关后再验收。
 
 ---
 
@@ -805,6 +830,7 @@ python -m unittest discover -s tests -p "test_*.py" -v
 
 - 分支：`new-SE`（基于 `main` @ `3fc28ae` 的工作树；**不合并 main，不合并其他分支**）。
 - 主要代码：见 §3.3；本报告：`docs/v6_modular_orchestration_design.md`。
+- v6.1 追补（§14）新增：`orchestrator/architecture_backfill.py`、`orchestrator/architect_registry.py`、`tests/test_architecture_ui_and_model_roles.py`、`docs/assets/v6.1/` 现场截图；其余修改见 §3.3 "v6.1 修改"。
 - 不随提交：`.team/`（评审、侦察、测试日志等内部工作产物）、`汇报材料/`（既有未跟踪目录，不属于本次改动）。
 - 提交方式：仅提交本次相关文件到 `new-SE` 并推送到 `origin/new-SE`；推送后确认远程分支与本地一致、`main` 未变。
 
@@ -835,3 +861,96 @@ python -m unittest discover -s tests -p "test_*.py" -v
 | 配置 | `orchestrator_runtime.yaml`（`dag_architect`、`descoping`、`delegation`） |
 | 测试 | `tests/test_v6_architecture.py`、`test_engine_descoping_flow.py`、`test_descoping.py`、`test_delegation_contract.py`、`test_viz_topology.py`、`test_arch_viz_frontend.mjs` |
 | 评审原始记录（未提交） | `.team/report_review.md`、`.team/flow_map.md`、`.team/llm_scout.md`、`.team/viz_scout.md` |
+
+---
+
+## 14. v6.1 追补（2026-12-17 下午）：旧项目也能看到模块化 DAG，DAG 架构师进入模型中心
+
+### 14.1 追问与根因
+
+用户在 v6 首次提交（`2284b5d`，仅 `new-SE`）后追问：**"第二层可视化不是没改吗？DAG 图我为什么没看到？界面为何还是原样？模型分配里为何没有画 DAG 的 agent？"**
+
+现场核查结论：**不是界面没改，而是用户当前打开的是旧项目，新视图根本没有被数据点亮**；同时模型中心确实漏了 DAG 架构师这个工种。三个具体原因：
+
+| # | 现象 | 根因（代码级） | v6.1 修复 |
+|---|---|---|---|
+| 1 | 第二层制作排程还是原来的"模块脉络/四阶段泳道"，没有模块卡片 DAG | v6 的真实架构（`architecture_plan.json`）只在**新项目初始化** `_init_new_project` 时生成；旧项目 `proj-546523`（39 任务，31 运行中）等没有该文件；`/topology` 因此不带 `architecture` 键；`frontend/app.js` 在无 `architecture` 时回退旧视图 | `orchestrator/architecture_backfill.py`：对无真实架构的旧项目，从既有 handoff（`gdd_ref` 归属、任务标题/状态、`INTEG` 联调任务、`system_interaction_matrix`、既有依赖）**即时派生只读展示用架构**；`/topology` 永远带 `architecture`（真实 plan 或 `legacy_backfill`）；前端不再回退旧视图 |
+| 2 | 旧项目没有"正在画图"的过渡/触发链路；真正要 LLM 重画也没有入口 | `get_architecture` 只读 sidecar，不负责补齐；`server.py` 没有 plan 触发/状态接口；前端只认 `topology.architecture` | 新增 `planning` 兄弟键（`missing/planning/ready/failed` + `backfill_mode/can_generate/architecture_enabled/...`）、幂等 `POST /api/projects/<pid>/architecture/plan`；前端 `archPlanState` 状态机：占位 → 自动触发一次 → 每 2.5s 轮询 → 超时/失败可重试；旧项目得到只读回填即 `ready`，不空转 |
+| 3 | 模型分配（模型中心）里没有画 DAG 的 agent | 模型库只注册了 `orch::ROLE_QA_INTEG` 一个 L2 槽（`routing_by_layer["orchestrator"]` 长度 1）；画图模型只能由 `orchestrator_runtime.yaml` 的 `dag_architect` 写死，不在 UI 分配/热切换 | 模型库新增 `orch::ROLE_DAG_ARCHITECT`（显示名"DAG 架构师（模块化拆分与跨模块联调编排）"）；新增 `ArchitectModelRegistry` 读取 yaml 默认/模型库槽/覆盖并持久化；`/api/settings/architect-model` 可查看/修改/测试连通性；规划实际改用注册表选出的模型（支持 api / cli / mock）；模型中心 L2 组现显示 2 行（独立 QA 验收官 + DAG 架构师），总计 27 个 agent |
+
+补充：Studio 内嵌的"制作排程"页把架构视图放在很窄的区域，旧 CSS 在窄屏用 51% 缩放、右侧详情面板把画布挤到约 520px，字号过小不易辨认；并且 iframe 首次渲染时还处于 `display:none`（宽度 0），auto-fit 计算只能回落到 100%，切回来后画布被裁切。v6.1 一并修复（§14.5）。
+
+### 14.2 旧项目为什么用"只读回填"而不是直接让 LLM 重写
+
+**决策：旧项目只读展示；真实 LLM 画图只面向新项目初始化，不自动重写正在运行的项目。** 理由：
+
+1. **执行安全**：旧项目 `proj-546523` 已有 39 个任务、31 个运行中，E1 已派单、L3 正在按旧 `depends_on`/分组执行。若此刻用 LLM 产出的新架构覆盖并编译，会改写 TaskRecord 依赖、插入 XINTEG 任务、改变分组，可能使在途任务失配/重派/重复交付，超出"只改编排层和可视化"的安全边界。真实架构要接入执行链必须走"冻结在途 → 重规划 → 版本切换"的迁移流程（§12.6，后续工作）。
+2. **LLM 网关现实**：本环境 magpie 网关在 v6 实测时 502/超时（§11.3），自动对旧项目触发真实 LLM 重画很可能只得到回退图并让用户长时间等待占位；同步等待也不适合 HTTP 读接口。
+3. **可验证、快、确定性**：回填是纯函数式投影：任务仍按 `gdd_ref` 归到 8 个模块（`BOOTSTRAP`、`M01`~`M06`、`ACCEPTANCE`）；模块内就是真实任务（39/39 全部出现，不增不减）；跨模块边由既有依赖 + GDD 交互矩阵/INTEG 推导（27 条：15 条 `arbitration`、12 条 `dependency`）；状态/进度/完成数全部来自真实 `TaskRecord`；不写盘（`_get_architecture_display(persist=False)` 纯读；仅 `start_architecture_planning` 显式触发时缓存回填图）。
+
+**只读回填的硬边界（代码保证）**：
+
+- `architecture_backfill.build_backfill_architecture` 只读 `SessionState`/`HandoffBundle` 并返回 `ArchitecturePlanResult`（`source="legacy_backfill"`、`backfill=True`）；**不写 TaskRecord、不新增任务、不生成 XINTEG TaskRecord、不改 E1**。
+- `topology` 投影显式带 `backfill: true`、`executable: false`、`backfill_mode: "visual_only"`、`source: "legacy_backfill"`；回填图复用 `arch-plan/v1` 信封并在 `plan` 内带 `backfill: true`、`source: "legacy_backfill"`（`meta.schema_version="arch-meta/v1"`），`topology.architecture.arch_schema_version` 仍为 `"arch-plan/v1"`；前端据 `backfill/backfill_mode/source` 显示"只读诊断视图"横幅（"旧项目在途：模块化 DAG 为只读诊断视图；模块/任务进度取自真实状态，联调检查点尚未接入执行链"）。
+- 执行路径 `engine._get_architecture`、`build_architecture_directive`、`_maybe_auto_descope_locked`、`request_descoping` **只使用真实 `arch-plan/v1`**，回填图不会进入 E1、不参与减重（回填项目请求减重会得到"架构未启用"）；`xintegr` 在回填视图中为空（0/0，无 TaskRecord，不虚构联调通过）。
+- 真实架构的优先级：一旦项目存在真实 `arch-plan/v1`（LLM 或确定性）且 `spec_version` 匹配，`_get_architecture_display` 直接返回真实 plan（`backfill=false`），回填不覆盖它；回填图在任务集合变化时会重建（`_backfill_plan_is_fresh`），不会展示过期任务。
+
+### 14.3 给新项目的真实 LLM 画图与 `planning` 状态契约
+
+- **真实 LLM 建图时机不变**：仅新项目初始化/导入（`_init_new_project`）按 `orchestrator_runtime.yaml` 的 `dag_architect`（默认 `api`，模型中心可热切换）调用 `plan_architecture`；失败按既有"校验修复 → 确定性回退"逻辑处理并记 `source/fallback_reason`。不会在旧会话上自动重跑，避免上述安全问题。
+- **`GET /api/projects/<pid>/topology`** 新增兄弟键 `planning`（不放进 `architecture`，不破坏既有 `architecture` 形状）：
+  - `status`: `missing | planning | ready | failed`；`planning`: bool；`architecture_enabled`: bool；`can_generate`: bool；`error`: string|null；`backfill_mode`: `"visual_only"`|null；`source`: `legacy_backfill | llm | deterministic_fallback | ...`；`fallback_reason`；`model`；`provider`；`mode`: `off | llm | fallback | backfill | ...`；`started_at`；`finished_at`。
+  - 旧项目（任务存在、无真实 plan）→ `status="ready"`, `mode="backfill"`, `source="legacy_backfill"`, `backfill_mode="visual_only"`；有真实 plan → `ready`，带 `model/provider/mode`；无任务且规划器开启 → `failed` + 明确 error；规划器关闭且无 plan → `missing/can_generate=false`（前端回退旧拓扑，保持 `dag_architect.mode=off` 的旧行为）。
+- **`POST /api/projects/<pid>/architecture/plan`**（body `{}` 或 `{"force": true}`）：幂等。有真实 plan 直接返回当前状态；旧项目有任务 → 同步回填并 `persist=True` 缓存；无任务 → `failed` 带原因；不重复触发并发规划。注意：该入口**不会**对旧项目调用真实 LLM；`force` 目前同样幂等返回现状（真实重规划属 §12.6 后续工作）。
+- **`GET /api/projects/<pid>/architecture`** 仍返回原始 `{plan, meta}`（真实 plan 或只读回填），便于审计。
+- **前端状态机**（`frontend/app.js`：`normalizePlanning`、`archPlanAfterRefresh`、`archPlanSyncTopology`、`archPlanCurrentUi`、`buildArchPlanNoticeHtml`、`archPlanPollTimer` 等）：`missing + can_generate` 自动 POST 一次并轮询（2.5s 间隔、上限约 90s，超时给重试按钮）；`planning` 显示"LLM 架构师正在分析策划案并绘制模块化 DAG…"占位；`failed` 显示错误与重试；`ready + backfill` 显示只读横幅；切换项目时旧轮询按 pid 代数失效；旧后端无 `planning` 键时静默回退旧视图（向后兼容）。
+
+### 14.4 DAG 架构师进入模型中心（问题三的直接修复）
+
+- **路由角色**：`model_library.py` 新增 `ROLE_DAG_ARCHITECT`（`key="orch::ROLE_DAG_ARCHITECT"`, `layer="orchestrator"`, 能力标签 `architect`/架构统筹），与 `ROLE_QA_INTEG` 并列，可各自独立选模型/被推荐；`routing_by_layer["orchestrator"]` 由 1 行变为 2 行（QA + DAG 架构师）；两者分槽独立、不强制互相异构（既有跨厂商异构检查针对 QA/生产工种，未改其判定口径）。模型中心（`studio_frontend/app.js` L2 组）显示"DAG 架构师（模块化拆分与跨模块联调编排）"，当前生效：`magpie · auto/glm-5.4`（yaml `dag_architect` 默认），并可从模型库任一可用模型（含 CLI）指定/恢复自动推荐；全中心 agent 数 15+2+10=27（原 26）。
+- **`orchestrator/architect_registry.py`**：
+  - `ArchitectModelRegistry`：读 yaml `dag_architect` 默认（mode api/cli/mock/off、provider、model、api_base、api_key_env、timeout_sec、max_attempts、max_tokens 等，带边界钳制）→ 读模型库 `orch::ROLE_DAG_ARCHITECT` 槽位 → 读持久化覆盖 `_architect_settings.json`（位于 L2 state root）；支持 `get_settings_snapshot`、`apply_settings`（改模型/恢复默认/启停/热更新）、`test_connection`、`force_mock`（测试/联调）、`get_arch_spec`/`get_arch_client`；规划时由 `plan_architecture` 使用其选出的 `effective` 模型与客户端。
+  - `CompositeOrchestratorRegistry`：组合"独立 QA 槽 + DAG 架构师槽"，让既有 `OrchestratorModelRegistry` 的 QA 设置/测试接口保持原契约，同时把 `orch::ROLE_DAG_ARCHITECT` 纳入同一 L2 编排层注册表。
+  - `CliArchitectClient`/`build_architect_client`：当选中的是本地 CLI（Claude/Codex/Gemini/AGY 等）时，经 `CliLlmClient.invoke("arch_plan", ...)` 适配为 planner 的 `call_json` 契约；API 模型走既有 `HttpLlmClient`。
+- **REST**：`GET/POST /api/settings/architect-model`、`POST /api/settings/architect-model/test`（与既有 `qa-model` 设置接口分开，旧 QA 调用不受影响）；`/api/settings` 概览中 `routing_by_layer`/`all_routing` 已含 DAG 架构师行。
+- **对执行层的影响**：**没有变化**。v6.1 不改 E1 字段、不改委托回执契约、不改减重策略；模型中心只是把"谁来画 DAG"从写死配置变成可视可配。新项目仍按 §7 的内容派给执行层；旧项目仍按原 E1（回填不参与）。
+
+### 14.5 可视化可读性与自动适配修复
+
+| 问题 | 修复 |
+|---|---|
+| Studio 内嵌（制作排程）中 DAG 画布仅约 520px 宽、默认缩到 51%，字号过小；右侧详情/概览占宽 | `frontend/styles.css` 末尾追加 `body.in-studio .arch-main{flex-direction:column}`、`body.in-studio .arch-detail-slot{width:100%;max-height:300px}`、`body.in-studio .arch-canvas-scroll{height:64vh}`：Studio 内改为**画布在上全宽、详情/概览在下**；独立页仍保持左右布局 |
+| Studio iframe 首帧隐藏（宽度 0）导致 auto-fit 回落 100%，切回后被裁切；旧代码 `redrawActiveDagEdges` 对 architecture 直接 return，不修正缩放 | `renderArchitecture` 写入 innerHTML 后立即按 `archFitZoom()` 重新结算 auto-fit；`redrawActiveDagEdges` 的 architecture 分支在 `archViewState.autoFit` 时按当前容器宽度重算并 `archApplyZoom()`（`studio:shown` / resize 触发）；首次可见即正确适配 |
+| 旧项目无数据时界面与旧版一模一样 | 不再静默回退：旧项目展示回填的 8 模块 DAG + 只读横幅；只有规划器关闭且无 plan/无任务时才回退旧拓扑 |
+
+**实测（1600×1000，真实服务 + Headless Chrome，详见 §14.7）**：
+
+- Studio（`http://127.0.0.1:8080/` → 制作排程 → 架构视图）：默认缩放 **85%**、三列可读、画布宽 856px；8 个模块卡片（`BOOTSTRAP` 已完成 1/1；`GDD-M01`~`M06` 进行中；`ACCEPTANCE` 未开始）、39 条任务行全部在模块卡片内、27 条跨模块边（15 仲裁 + 12 依赖）可见、只读横幅 1 条；顶部统计"已完成模块 1/8、任务 1/39、进行中 31、联调节点 0/0、已减重 0 个、规划来源 legacy_backfill"。
+- 独立编排页（`/orchestrator/`）：默认缩放 **67%**（`world 1004×1260`），点击 `BOOTSTRAP` 模块卡片 → 详情显示"模块任务 1"与"跨模块关联 6"（XL-016~XL-021，dependency 待联调，硬约束，symbol 空，说明"基础工程前置：TECH-001 是 GDD-M01 模块内 12 个任务的共同前置依赖（聚合展示）"等）；`GDD-M01` 等模块点击同样可见模块任务与关联。
+- 模型中心：27 个 agent（15 L1 + 2 L2 + 10 L3）；"DAG 架构师（模块化拆分与跨模块联调编排）"行显示"运行中：magpie · auto/glm-5.4"；模型切换/测试接口单测通过。
+- 截图（随本次提交放在 `docs/assets/v6.1/`）：
+  - ![Studio 内嵌架构视图（85%，旧项目只读回填，8 模块 / 39 任务 / 27 边）](assets/v6.1/01_studio_arch_view.png)
+  - ![独立编排页架构视图（67%，模块卡片 + 跨模块边 + 只读横幅）](assets/v6.1/02_orchestrator_arch_view.png)
+  - ![点击模块卡片后的详情（模块任务 1、跨模块关联 6）](assets/v6.1/03_module_detail.png)
+  - ![模型中心 L2 编排与独立验收：独立 QA 验收官 + DAG 架构师（运行中 magpie · auto/glm-5.4）](assets/v6.1/04_model_center_dag_architect.png)
+  - ![Studio 内嵌点击模块后的详情面板](assets/v6.1/05_studio_module_detail.png)
+
+### 14.6 后果、残余风险与边界（v6.1 新增）
+
+| # | 后果/风险 | 对策 | 残余 / 诚实边界 |
+|---|---|---|---|
+| V1 | 旧项目看到的 DAG 是"回填诊断图"而非 LLM 重画图；模块划分沿用任务 `gdd_ref`（粗于真实 LLM 语义细分），`GDD-M01`~`M06` 是"一个 GDD 模块"，不是 v6 新项目那种 15 个细粒度模块 | 横幅、`source`、`backfill_mode` 明确标只读；真实 LLM 细粒度建图用于新项目或后续冻结重规划；回填模块内任务仍是 13/4/4/6/4/6 个真实子任务，跨模块边 27 条可见 | 用户若期望旧项目也由 LLM 重新细分成 15 模块，本期**没做**（安全原因 + 网关不可用）；需按 §12.6 做"冻结在途 → 重规划 → 切版"后才能安全开启 |
+| V2 | 回填图可能误导为"可执行架构/已联调" | `executable=false`、`backfill_mode=visual_only`、banner、xintegr 0/0 显示"未生成"、报告多处说明；执行路径只认真实 plan 有测试保证（`test_architecture_ui_and_model_roles`、`test_viz_topology`） | 屏幕空间有限，banner 文案较长；后续可加 tooltip 解释"如何为旧项目生成真实架构" |
+| V3 | 回填图随任务变化重建；模块状态/边状态是投影，不等同于调度真值 | 状态直接读 `TaskRecord`；边状态由两端任务状态推导；任务集合变化触发重建 | 旧项目没有 XINTEG 记录，联调检查点无法显示；不补造 |
+| V4 | DAG 架构师模型可被错误切换/网关挂起导致建图失败 | `ArchitectModelRegistry` 带边界钳制与连通性测试；`force_mock` 仅在测试/联调；规划失败仍回退确定性基线并保留 `fallback_reason`；`mode=off` 全关 | **v6.1 实测：网关已可达（模型中心显示运行中、`test_connection` 5.7s OK），但完整建图调用 180s 超时**（glm-5.4 与 deepseek-v4.1-flash 均失败；探针显示 ≥2048 tokens 输出即挂起，见 §11.3）。因此当前真实 LLM 画图尚未端到端成功，新项目实际使用确定性回退图（15 模块/31 任务/80 关联）；`test_connection` 只验证可达性，不代表输出满足 schema；需分阶段生成或修复网关后再验收 |
+| V5 | 改 `model_library` 角色数影响旧测试/旧 UI 计数 | 已更新 `test_integrated_features`（orchestrator 1→2 并断言两个 key）、`test_model_library_and_fixes`、`test_studio_unified`、`test_viz_topology`；全量回归见 §14.7 | 外部若有脚本硬编码 26 个 agent/1 个 L2 槽需同步（仓内已查无遗漏） |
+| V6 | Studio 内嵌与独立页布局不同，缩放/滚动行为不同 | CSS 作用域限定 `body.in-studio`；auto-fit 按容器实时计算；窄屏下 85% 仍可缩放/平移，三列可见、剩余列横向滚动 | 画布高度 64vh 在窗口很小（<700px 高）时显示任务行仍偏少，可手动缩放/滚动；未做虚拟滚动/大数据性能优化 |
+| V7 | `start_architecture_planning` 对旧项目只做回填、`force` 不会触发 LLM 重画 | 文档/响应 `mode=backfill` 如实说明；真实重规划留到 §12.6 | 用户若在 UI 点"重新规划"不会重画旧项目：当前没有该按钮/入口（避免误触发），需后续提供"冻结重规划"专用流程 |
+
+### 14.7 验证记录（v6.1）
+
+- **自动化单测/接口测试**：见 §11.1 全量回归结果（v6.1 后重跑）。新增 `tests/test_architecture_ui_and_model_roles.py`（9 项）覆盖：回填只读（旧项目得到 visual_only 回填且不改执行数据、GET/POST 后任务不变）、`/architecture/plan` 幂等、拓扑/架构/planning/模型设置 HTTP 路由、`CompositeOrchestratorRegistry` 同时暴露两个 L2 槽、DAG 架构师设置热更新不影响 QA 槽（反之亦然）、模型库角色含 DAG 架构师；前端 planning 状态机（自动触发/轮询/超时重试/只读横幅/`backfill_mode` 渲染）与 Studio 模型中心 DAG 架构师行/计数由 `node tests/test_arch_viz_frontend.mjs`（592 checks，§9 planning 区段）与真实 Chrome 检查覆盖。
+- **真实 HTTP + Headless Chrome 现场验证**（`.team/live_ui_check.mjs`，真实 `run_all.py`：studio 8080 + L2 8081 + L3 8082；Chrome CDP 9334 访问 Studio → 点"制作排程" → 检查 iframe DOM；再访问独立 `/orchestrator/` 点击模块；再开模型中心）：**21/21 checks PASS**（`unexpected errors=0`；4 条 `proj-25e762` 的既有 404 为 Studio 切层噪声，已列为 `knownPreexisting`，与本次无关）。快照 `.team/live_ui_report.json`：orchestrator source=`legacy_backfill`、8 模块、39 任务行、27 边、只读横幅、独立页 67%；Studio iframe 同样 8 模块/39 任务/27 边/横幅，85% + `mainDir=column` + `scrollerW=856`；模型中心 27 agents、L2 含"DAG 架构师"且显示 `运行中：magpie · auto/glm-5.4`。
+- **全量回归（最终）**：`.team/full_test_v61b.log`：`Ran 471 tests in 553.435s` → **`OK (skipped=6)`**（465 passed / 0 failed）。首轮 v6.1 全量 `Ran 471 tests in 652.845s` 仅 1 失败：`test_v6_architecture.LegacyWithoutArchitectureTests.test_legacy_mode_is_unchanged` 的旧断言 `assertFalse(arch["enabled"])` 与只读回填语义冲突；已改为 `test_legacy_execution_unchanged_and_display_backfill_is_readonly` 并显式断言 `_get_architecture is None`、`executable=False`、`ERR_ARCH_DISABLED` 等，复跑全绿。`tests.test_l1_robustness` 单独复跑 12 项通过；`tests.test_integrated_features` 的旧断言已更新为 2 个 L2 槽（QA + DAG 架构师）。
+- **真实 LLM 复测（未成功，如实记录）**：网关已可达（`test_connection` ok，5.7s；`auto/glm-5.4`、`auto/deepseek-v4.1-flash` 均试过），但完整建图调用 180s 超时（`source=deterministic_fallback`、`attempts=1`、`usage.calls=0`）；探针显示 prompt 约 24.4k tokens，输出 ≥2048 tokens 时网关挂起（1024 tokens 6.2s OK）。详见 §11.3。**结论：真实 LLM 画图端到端尚未成功，当前实际使用确定性回退图（15 模块/31 任务/80 关联/15 仲裁/48 XINTEG）**；旧项目为只读回填图（8 模块/39 任务/27 边）。
+- **未验证/未做**：真实 LLM 网关的 v6.1 DAG 重生成端到端（网关长输出超时，需分阶段生成或修复网关）；UI 上"为旧项目触发真实 LLM 重规划"按钮（有意未做）；审批按钮仍为后续（§8.4/§12.4）；XINTEG 真实验证仍需执行层/CI（§5.4）。

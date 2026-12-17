@@ -111,6 +111,46 @@ let loadedTopologyProjectId = null;
 let eventSource = null;
 let sseEvents = [];
 
+/* ---------------- v6 架构规划（planning）状态：旧项目按需补齐模块化 DAG ----------------
+ * 数据来源：GET /api/projects/{pid}/topology 的兄弟键 planning（不在 architecture 里）。
+ * 旧项目（无 architecture）时按 planning.status 显示占位 UI；missing + can_generate 时
+ * 自动触发一次 POST /api/projects/{pid}/architecture/plan，并轮询 topology 直到 ready/failed。
+ * 仅前端状态，不写 session、不直接调用除 planning 契约以外的接口。 */
+const ARCH_PLAN_POLL_MS = 2500;
+const ARCH_PLAN_POLL_MAX_TICKS = 240; // ~10 分钟安全上限：后台异常时不无限轮询
+const ARCH_PLAN_TEXT = {
+  auto: "正在为旧项目生成模块化 DAG…",
+  retrigger: "正在重新规划模块化 DAG…",
+  planning: "LLM 架构师正在分析策划案并绘制模块化 DAG…",
+  planningSub: "可继续浏览旧拓扑或稍后切回「架构视图」，规划完成后会自动展示模块卡片、跨模块关联与联调节点。",
+  loading: "架构规划已完成，正在加载模块化 DAG…",
+  failedTitle: "模块化架构规划失败",
+  failedFallback: "架构规划失败（未返回具体原因）",
+  timeout: "架构规划等待超时，请点击重试",
+  disabled: "模块化架构规划未启用（dag_architect.mode=off）",
+  readonly:
+    "旧项目在途：模块化 DAG 为只读诊断视图；模块/任务进度取自真实状态，联调检查点尚未接入执行链",
+};
+const archPlanState = {
+  pid: null, // planning/error 归属的项目；切项目时清空旧值，定时器按代数失效
+  planning: null, // 最近一次 topology.planning 或 POST 响应的规范化结果
+  inflight: new Set(), // 正在 POST /architecture/plan 的 pid（防重）
+  autoAttempted: new Set(), // 已自动触发过规划 POST 的 pid（防 render 循环反复 POST）
+  pollPid: null,
+  pollTimer: null,
+  pollGen: 0,
+  pollRunning: false,
+  pollTicks: 0,
+  error: null, // 仅记录前端 POST / 等待超时错误；后端规划失败原因在 planning.error
+};
+// 依赖可注入：浏览器默认走 refreshSession / apiPost / setTimeout；node 单测替换以验证状态机。
+const archPlanDeps = {
+  refresh: () => refreshSession(),
+  post: (url, body) => apiPost(url, body),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (id) => clearTimeout(id),
+};
+
 function esc(val) {
   return String(val ?? "")
     .replace(/&/g, "&amp;")
@@ -283,19 +323,23 @@ async function refreshSession() {
     emitL2State();
     return;
   }
-  const res = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/session`);
+  const reqPid = currentProjectId;
+  archPlanActivateProject(reqPid);
+  const res = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/session`);
+  if (reqPid !== currentProjectId) return; // 请求期间已切换项目：丢弃旧响应，避免串项目
   sessionData = res.session;
   concurrencyMap = res.concurrency || concurrencyMap;
   isMockMode = Boolean(res.mock_mode);
   sseEvents = res.events_tail || [];
   try {
-    executionOverview = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/execution`);
+    executionOverview = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/execution`);
   } catch {
     executionOverview = null;
   }
+  if (reqPid !== currentProjectId) return;
   if (topologyEndpointSupported) {
     try {
-      topologyMeta = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/topology`);
+      topologyMeta = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/topology`);
     } catch (err) {
       topologyMeta = null;
       if (String((err && err.message) || "").includes("ERR_NOT_FOUND")) {
@@ -305,12 +349,17 @@ async function refreshSession() {
   } else {
     topologyMeta = null;
   }
-  if (loadedTopologyProjectId !== currentProjectId) {
-    loadedTopologyProjectId = currentProjectId;
+  if (reqPid !== currentProjectId) return;
+  // /topology 响应新增的兄弟键 planning（status/planning/can_generate/backfill_mode/error…）同步到前端状态；
+  // 旧后端没有该键时 normalizePlanning 返回 null（保持旧行为：静默回退旧拓扑）。
+  archPlanSyncTopology(topologyMeta);
+  if (loadedTopologyProjectId !== reqPid) {
+    loadedTopologyProjectId = reqPid;
     selectedGroupId = null;
     resetArchViewState();
   }
   await refreshModeAndEvidence();
+  if (reqPid !== currentProjectId) return;
   topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
 
   const taskIds = Object.keys(sessionData.tasks || {});
@@ -321,15 +370,18 @@ async function refreshSession() {
   if (selectedTaskId) {
     try {
       selectedTaskDetail = await apiGet(
-        `/api/projects/${encodeURIComponent(currentProjectId)}/tasks/${encodeURIComponent(selectedTaskId)}`
+        `/api/projects/${encodeURIComponent(reqPid)}/tasks/${encodeURIComponent(selectedTaskId)}`
       );
     } catch {
       selectedTaskDetail = null;
     }
   }
+  if (reqPid !== currentProjectId) return;
   renderAll();
-  executionBoard.sync(currentProjectId, sessionData.spec_version);
-  executionChecks.sync(currentProjectId);
+  executionBoard.sync(reqPid, sessionData.spec_version);
+  executionChecks.sync(reqPid);
+  // 旧项目（无 architecture）：按 planning 自动触发一次规划 POST 并轮询；ready 后自动展示架构视图。
+  archPlanAfterRefresh(reqPid);
 }
 
 async function refreshModeAndEvidence() {
@@ -1940,7 +1992,35 @@ function renderTopology() {
 function renderDagView() {
   if (!sessionData) return;
   if (dagViewMode === "architecture") {
-    // v6 架构视图（模块化 DAG）。旧项目没有 architecture 字段时自动回退旧拓扑渲染。
+    // v6 架构视图（模块化 DAG）。有 architecture 时渲染模块化 DAG；
+    // 旧项目没有 architecture 时按 /topology 的 planning 兄弟键显示占位/错误/横幅，
+    // 仅在提交前旧后端（无 planning）或规划被关闭时回退旧拓扑渲染。
+    const { ui } = archPlanCurrentUi();
+    if (ui.kind === "architecture") {
+      if (renderArchitecture()) {
+        setDagViewButtons("architecture");
+        return;
+      }
+      // 理论上不会走到（normalizeArchitecture 已成功）；兜底回退旧拓扑。
+      setDagViewButtons("topology");
+      renderTopology();
+      return;
+    }
+    if (ui.kind === "legacy") {
+      // 旧后端（/topology 响应没有 planning 键）：与历史行为一致，静默回退旧拓扑。
+      setDagViewButtons("topology");
+      renderTopology();
+      return;
+    }
+    if (ui.kind === "disabled") {
+      // 架构规划被关闭（dag_architect.mode=off）：回退旧拓扑，并在 DAG 区域顶部说明原因。
+      setDagViewButtons("architecture");
+      renderTopology();
+      const wrap = typeof document !== "undefined" ? document.getElementById("dag-canvas-wrap") : null;
+      if (wrap) wrap.innerHTML = buildArchPlanNoticeHtml(ui) + wrap.innerHTML;
+      return;
+    }
+    // triggering / planning / auto / loading / failed：渲染规划状态占位（不渲染空图，也不再静默回退旧界面）。
     if (renderArchitecture()) {
       setDagViewButtons("architecture");
       return;
@@ -1960,7 +2040,15 @@ function renderDagView() {
 
 function redrawActiveDagEdges() {
   if (!sessionData) return;
-  if (dagViewMode === "architecture") return; // 架构视图用 SVG 自身 viewBox 自适应，无需重绘
+  if (dagViewMode === "architecture") {
+    // v6.1: 架构视图在 Studio iframe 首次渲染时仍处于 display:none（宽度 0），auto-fit 只能回落到 100%；
+    // 当 iframe 可见（studio:shown / resize）时重新按当前容器宽度适配一次，避免默认画布被裁切。
+    if (archViewState.autoFit && document.getElementById("arch-world")) {
+      const fit = archFitZoom();
+      if (Math.abs(fit - archViewState.zoom) > 0.001) { archViewState.zoom = fit; archApplyZoom(); }
+    }
+    return; // 架构视图用 SVG 自身 viewBox 自适应，无需重绘
+  }
   if (dagViewMode === "topology") {
     if (topologyModel) {
       drawTopologyEdges(topologyModel, { edgeMode, selectedTaskId, selectedGroupId });
@@ -2732,6 +2820,7 @@ function bindStaticEvents() {
 
   document.getElementById("project-select").addEventListener("change", async (e) => {
     currentProjectId = e.target.value;
+    archPlanActivateProject(currentProjectId); // 立即停掉旧项目的规划轮询并清空 planning/error
     selectedGroupId = null;
     topologyMeta = null;
     topologyModel = null;
@@ -2748,6 +2837,7 @@ function bindStaticEvents() {
       const handoffDir = document.getElementById("fixture-select").value;
       const res = await apiPost("/api/projects/load", { handoff_dir: handoffDir });
       currentProjectId = res.session.project_id;
+      archPlanActivateProject(currentProjectId);
       showToast(`加载成功 (${res.load_mode})：${res.session.spec_version}`);
       await refreshProjectsList();
       await refreshSession();
@@ -2766,6 +2856,7 @@ function bindStaticEvents() {
         fixturesMeta[0];
       const res = await apiPost("/api/projects/load", { handoff_dir: v1.path, force_new_project: true });
       currentProjectId = res.session.project_id;
+      archPlanActivateProject(currentProjectId);
       showToast("已全新初始化 v1.0.0");
       await refreshProjectsList();
       await refreshSession();
@@ -2963,6 +3054,7 @@ function bindStaticEvents() {
           await refreshProjectsList();
           if (msg.project_id && projectsMeta.some((p) => p.project_id === msg.project_id)) {
             currentProjectId = msg.project_id;
+            archPlanActivateProject(currentProjectId);
             const pSel = document.getElementById("project-select");
             if (pSel) pSel.value = currentProjectId;
             selectedGroupId = null;
@@ -3296,6 +3388,409 @@ function archLegacyNodes(arch) {
   return archArr(arch.unassigned).filter((t) => !xIds.has(t.task_id));
 }
 
+/* ======================================================================
+ * v6 架构规划（planning）占位 / 自动触发 / 轮询状态机
+ * ----------------------------------------------------------------------
+ * 后端契约：GET /api/projects/{pid}/topology 响应新增兄弟键 planning（不在 architecture 内）：
+ *   { status: "ready"|"planning"|"missing"|"failed", planning: bool, architecture_enabled: bool,
+ *     can_generate: bool, error: string|null, backfill_mode: "full"|"visual_only"|null,
+ *     source, fallback_reason, model, provider, mode, started_at, finished_at }
+ * 触发：POST /api/projects/{pid}/architecture/plan，body {} 或 {force:true}，返回同形状 planning。
+ * 行为：
+ *   ready + architecture       → 正常渲染模块化 DAG；backfill_mode=visual_only 时顶部只读横幅。
+ *   missing + can_generate     → 自动 POST 一次（按 pid 去重）→ 轮询 topology（2.5s）→ ready/failed。
+ *   planning                   → 加载占位 + 轮询。
+ *   failed                     → 错误信息 + 「重试规划」（POST {force:true}）。
+ *   missing + !can_generate    → 回退旧拓扑 + 提示“模块化架构规划未启用（dag_architect.mode=off）”。
+ *   旧后端没有 planning 键      → 保持原行为，静默回退旧拓扑（legacy）。
+ * 只读前端状态，不写 session；不调用除 planning 契约以外的接口。
+ * ====================================================================== */
+
+function normalizePlanning(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const statusRaw = archStr(raw.status, "missing");
+  const status = ["ready", "planning", "missing", "failed"].includes(statusRaw) ? statusRaw : "missing";
+  const backfill = archStr(raw.backfill_mode, "");
+  const optStr = (v) => (v == null || v === "" ? null : String(v));
+  return {
+    status,
+    planning: raw.planning === true || status === "planning",
+    architecture_enabled: raw.architecture_enabled !== false,
+    can_generate: raw.can_generate === true,
+    error: optStr(raw.error),
+    backfill_mode: backfill === "full" || backfill === "visual_only" ? backfill : null,
+    source: optStr(raw.source),
+    fallback_reason: optStr(raw.fallback_reason),
+    model: optStr(raw.model),
+    provider: optStr(raw.provider),
+    mode: optStr(raw.mode),
+    started_at: optStr(raw.started_at),
+    finished_at: optStr(raw.finished_at),
+  };
+}
+
+function archIsVisualOnly(arch, planning) {
+  return Boolean(
+    (planning && planning.backfill_mode === "visual_only") ||
+      (arch && (arch.backfill_mode === "visual_only" || arch.backfill === "visual_only" || arch.backfill === true || arch.executable === false))
+  );
+}
+
+// 纯函数：决定架构视图此刻应显示什么。返回 { kind, title, detail, error?, readonly, planning }。
+// kind: architecture | legacy | disabled | auto | triggering | planning | loading | failed
+function resolveArchPlanUi(arch, planning, opts) {
+  const o = opts || {};
+  const inflight = Boolean(o.inflight);
+  const error = o.error ? String(o.error) : "";
+  const autoAttempted = Boolean(o.autoAttempted);
+  const readonly = archIsVisualOnly(arch, planning);
+  if (arch) return { kind: "architecture", readonly, planning: planning || null };
+  if (!planning) return { kind: "legacy", planning: null };
+  const status = planning.status;
+  if (error) {
+    return {
+      kind: "failed",
+      title: ARCH_PLAN_TEXT.failedTitle,
+      detail: "规划请求未成功，旧版拓扑仍可用；可点击「重试规划」再次尝试。",
+      error,
+      readonly: false,
+      planning,
+      canRetry: true,
+      autoAttempted,
+    };
+  }
+  if (inflight) {
+    return {
+      kind: "triggering",
+      title: status === "failed" ? ARCH_PLAN_TEXT.retrigger : ARCH_PLAN_TEXT.auto,
+      detail: ARCH_PLAN_TEXT.planningSub,
+      readonly: false,
+      planning,
+    };
+  }
+  if (planning.planning || status === "planning") {
+    return { kind: "planning", title: ARCH_PLAN_TEXT.planning, detail: ARCH_PLAN_TEXT.planningSub, readonly: false, planning };
+  }
+  if (status === "failed") {
+    const errText = planning.error || ARCH_PLAN_TEXT.failedFallback;
+    return {
+      kind: "failed",
+      title: ARCH_PLAN_TEXT.failedTitle,
+      detail: "LLM 架构规划未产出可用结果，旧版拓扑仍可用；可查看错误后重试。",
+      error: errText,
+      readonly: false,
+      planning,
+      canRetry: true,
+      autoAttempted,
+    };
+  }
+  if (status === "ready") {
+    return {
+      kind: "loading",
+      title: ARCH_PLAN_TEXT.loading,
+      detail: "规划已完成，architecture 字段可能稍后随 /topology 返回；正在等待下一次刷新。",
+      readonly: false,
+      planning,
+    };
+  }
+  if (status === "missing" && planning.can_generate) {
+    return {
+      kind: "auto",
+      title: autoAttempted ? ARCH_PLAN_TEXT.retrigger : ARCH_PLAN_TEXT.auto,
+      detail: autoAttempted
+        ? "已触发过自动规划；若长时间无结果，可点击「重新触发规划」再次请求。"
+        : ARCH_PLAN_TEXT.planningSub,
+      readonly: false,
+      planning,
+      autoAttempted,
+    };
+  }
+  // missing && !can_generate：架构规划被关闭（dag_architect.mode=off）。
+  return {
+    kind: "disabled",
+    title: ARCH_PLAN_TEXT.disabled,
+    detail: "当前项目没有 architecture_plan，且架构规划被关闭；已回退旧版拓扑视图。",
+    readonly: false,
+    planning,
+  };
+}
+
+function archPlanMetaHtml(planning) {
+  const p = planning || {};
+  const bits = [];
+  if (p.model) bits.push(`模型 <b>${esc(p.model)}</b>`);
+  if (p.provider) bits.push(`提供方 <b>${esc(p.provider)}</b>`);
+  if (p.mode) bits.push(`模式 <b>${esc(p.mode)}</b>`);
+  if (p.source) bits.push(`来源 <b>${esc(p.source)}</b>`);
+  if (p.started_at) bits.push(`开始 <b>${esc(p.started_at)}</b>`);
+  if (!bits.length) return "";
+  return `<div class="arch-plan-meta" data-arch-plan-meta>${bits.join('<span class="arch-plan-meta-sep">·</span>')}</div>`;
+}
+
+// 旧项目规划中 / 失败 / 待触发的 DAG 区域占位卡片。
+function buildArchPlanStateHtml(ui) {
+  if (!ui || typeof ui !== "object") return "";
+  const kind = ui.kind || "legacy";
+  const planning = ui.planning || {};
+  const busy = kind === "triggering" || kind === "planning" || kind === "loading" || kind === "auto";
+  const cls = kind === "failed" ? "is-failed" : busy ? "is-busy" : "";
+  let html = `<div class="arch-plan-state arch-plan-${esc(kind)} ${cls}" data-arch-plan-state="${esc(kind)}" role="status" aria-live="polite">`;
+  html += `<div class="arch-plan-card">`;
+  html += `<div class="arch-plan-icon" aria-hidden="true">${kind === "failed" ? "!" : '<span class="arch-plan-spinner"></span>'}</div>`;
+  html += `<div class="arch-plan-body">`;
+  html += `<div class="arch-plan-title">${esc(ui.title || "")}</div>`;
+  if (ui.detail) html += `<div class="arch-plan-detail">${esc(ui.detail)}</div>`;
+  html += archPlanMetaHtml(planning);
+  if (kind === "failed") {
+    html += `<div class="arch-plan-error" data-arch-plan-error>${esc(ui.error || ui.detail || ARCH_PLAN_TEXT.failedFallback)}</div>`;
+    html += `<div class="arch-plan-actions"><button type="button" class="arch-plan-retry" data-arch-plan-retry="force" title="重新请求 LLM 架构规划">重试规划</button><span class="arch-plan-action-tip">将携带 {"force": true} 重新请求 POST /architecture/plan</span></div>`;
+  } else if (kind === "auto" && ui.autoAttempted) {
+    html += `<div class="arch-plan-actions"><button type="button" class="arch-plan-retry" data-arch-plan-retry="auto" title="再次触发架构规划（force:false）">重新触发规划</button><span class="arch-plan-action-tip">将再次请求 POST /architecture/plan</span></div>`;
+  }
+  if (kind === "auto" || kind === "triggering" || kind === "planning") {
+    html += `<div class="arch-plan-wait">正在等待架构规划返回：页面每 ${Math.round(ARCH_PLAN_POLL_MS / 1000)} 秒自动刷新一次 topology，就绪后自动切换到模块化 DAG。期间仍可切到「模块脉络 / 四阶段泳道」查看旧版拓扑。</div>`;
+  }
+  html += `</div></div></div>`;
+  return html;
+}
+
+// 架构规划被关闭（mode=off）时的回退提示，拼接在旧拓扑 HTML 之前。
+function buildArchPlanNoticeHtml(ui) {
+  const planning = (ui && ui.planning) || {};
+  const mode = planning.mode ? `（当前 mode=${esc(planning.mode)}）` : "";
+  return `<div class="arch-plan-notice" data-arch-plan-state="disabled" role="status">
+    <span class="arch-plan-notice-badge">提示</span>
+    <span class="arch-plan-notice-text"><b>${esc(ARCH_PLAN_TEXT.disabled)}</b><span class="arch-plan-notice-sub">当前项目没有 architecture_plan${mode}，架构视图已回退旧版拓扑；如需模块化 DAG，请在配置中启用 LLM 架构规划后重新加载。</span></span>
+  </div>`;
+}
+
+// 旧项目在途补齐（backfill_mode=visual_only）时的只读诊断横幅，插入架构视图顶部。
+function buildArchReadonlyBannerHtml() {
+  return `<div class="arch-readonly-banner" role="status" data-arch-readonly="visual_only"><span class="arch-readonly-badge">只读诊断视图</span><span class="arch-readonly-text">${esc(ARCH_PLAN_TEXT.readonly)}</span></div>`;
+}
+
+// 切换项目时调用：停掉旧项目的轮询并清空归属旧项目的 planning/error（autoAttempted / inflight 按 pid 保留）。
+function archPlanActivateProject(pid) {
+  const next = pid || null;
+  if (archPlanState.pid === next) return;
+  archPlanStopPoll();
+  archPlanState.pid = next;
+  archPlanState.planning = null;
+  archPlanState.error = null;
+}
+
+// refreshSession 拉到 topology 后调用：把兄弟键 planning 同步进前端状态（没有该键 → null → legacy 回退）。
+function archPlanSyncTopology(topo) {
+  const raw = topo && typeof topo === "object" ? topo.planning : null;
+  const planning = normalizePlanning(raw);
+  archPlanState.planning = planning;
+  if (planning && (planning.planning || planning.status === "ready" || planning.status === "failed")) {
+    archPlanState.error = null;
+  }
+}
+
+function archPlanCurrentUi() {
+  const planning = archPlanState.planning;
+  const arch = normalizeArchitecture(topologyMeta, sessionData);
+  const pid = currentProjectId;
+  const ui = resolveArchPlanUi(arch, planning, {
+    inflight: pid ? archPlanState.inflight.has(pid) : false,
+    error: archPlanState.error,
+    autoAttempted: pid ? archPlanState.autoAttempted.has(pid) : false,
+  });
+  return { arch, ui, planning };
+}
+
+function archPlanRenderCurrent() {
+  if (typeof document === "undefined" || !sessionData) return;
+  if (dagViewMode !== "architecture") return;
+  renderDagView();
+}
+
+function archPlanStopPoll() {
+  if (archPlanState.pollTimer != null) {
+    try {
+      archPlanDeps.clearTimer(archPlanState.pollTimer);
+    } catch {
+      /* ignore */
+    }
+  }
+  archPlanState.pollTimer = null;
+  archPlanState.pollRunning = false;
+  archPlanState.pollPid = null;
+  archPlanState.pollTicks = 0;
+  archPlanState.pollGen += 1;
+}
+
+// 每 ARCH_PLAN_POLL_MS 调一次 refresh()（浏览器里是 refreshSession），直到 architecture 出现 / failed / 超时。
+// 轮询用代数（pollGen）失效：切项目、手动停止后旧定时器回调直接返回，不会串项目。
+function archPlanEnsurePoll(pid) {
+  if (!pid || pid !== currentProjectId || archPlanState.pid !== pid) return;
+  if (archPlanState.pollPid === pid && (archPlanState.pollTimer != null || archPlanState.pollRunning)) return;
+  archPlanStopPoll();
+  archPlanState.pollPid = pid;
+  archPlanState.pollTicks = 0;
+  const gen = archPlanState.pollGen;
+  const tick = async () => {
+    archPlanState.pollTimer = null;
+    if (gen !== archPlanState.pollGen || currentProjectId !== pid) return;
+    archPlanState.pollTicks += 1;
+    if (archPlanState.pollTicks > ARCH_PLAN_POLL_MAX_TICKS) {
+      archPlanState.pollRunning = false;
+      archPlanState.pollPid = null;
+      archPlanState.error = ARCH_PLAN_TEXT.timeout;
+      archPlanRenderCurrent();
+      return;
+    }
+    archPlanState.pollRunning = true;
+    try {
+      await archPlanDeps.refresh();
+    } catch {
+      // 轮询失败不立刻报错：后台规划可能仍在进行，下一拍继续；占位由 render 驱动。
+    }
+    if (gen !== archPlanState.pollGen || currentProjectId !== pid) return;
+    archPlanState.pollRunning = false;
+    const planning = archPlanState.planning;
+    const arch = normalizeArchitecture(topologyMeta, sessionData);
+    const keep =
+      !arch &&
+      !archPlanState.error &&
+      Boolean(planning) &&
+      (planning.planning ||
+        planning.status === "planning" ||
+        planning.status === "ready" ||
+        (planning.status === "missing" && planning.can_generate && archPlanState.autoAttempted.has(pid)));
+    if (keep) {
+      archPlanState.pollTimer = archPlanDeps.setTimer(tick, ARCH_PLAN_POLL_MS);
+    } else {
+      archPlanState.pollPid = null;
+      archPlanState.pollTicks = 0;
+    }
+    archPlanRenderCurrent();
+  };
+  archPlanState.pollTimer = archPlanDeps.setTimer(tick, ARCH_PLAN_POLL_MS);
+}
+
+// refreshSession 末尾调用：按最新 planning 决定是否自动触发、继续轮询或停止。
+function archPlanAfterRefresh(pid) {
+  if (!pid || pid !== currentProjectId) return;
+  if (archPlanState.pid !== pid) return;
+  const planning = archPlanState.planning;
+  const arch = normalizeArchitecture(topologyMeta, sessionData);
+  if (arch || !planning || archPlanState.error) {
+    archPlanStopPoll();
+    return;
+  }
+  if (planning.planning || planning.status === "planning") {
+    archPlanEnsurePoll(pid);
+    return;
+  }
+  if (planning.status === "failed") {
+    archPlanStopPoll();
+    return;
+  }
+  if (planning.status === "ready") {
+    // 规划已完成但 architecture 尚未随本次 topology 返回：下一拍 topology 应带上。
+    archPlanEnsurePoll(pid);
+    return;
+  }
+  if (planning.status === "missing" && planning.can_generate) {
+    if (!archPlanState.autoAttempted.has(pid) && !archPlanState.inflight.has(pid)) {
+      archPlanState.autoAttempted.add(pid);
+      archPlanTrigger(pid, { force: false });
+    } else {
+      archPlanEnsurePoll(pid);
+    }
+    return;
+  }
+  archPlanStopPoll();
+}
+
+// POST /api/projects/{pid}/architecture/plan。同一 pid 只允许一个在途请求。
+async function archPlanTrigger(pid, opts) {
+  const o = opts || {};
+  if (!pid || pid !== currentProjectId || archPlanState.pid !== pid) return null;
+  if (archPlanState.inflight.has(pid)) return null;
+  archPlanState.inflight.add(pid);
+  archPlanState.error = null;
+  archPlanRenderCurrent();
+  let resp = null;
+  try {
+    resp = await archPlanDeps.post(`/api/projects/${encodeURIComponent(pid)}/architecture/plan`, { force: Boolean(o.force) });
+    if (pid !== currentProjectId) return resp;
+    const next = normalizePlanning(resp);
+    if (next) {
+      archPlanState.planning = next;
+      if (topologyMeta && typeof topologyMeta === "object") topologyMeta.planning = resp;
+    }
+    if (!next || next.planning || next.status === "planning") {
+      archPlanEnsurePoll(pid);
+    } else if (next.status === "ready") {
+      // 规划非常快：POST 直接返回 ready，立刻刷新 topology 取 architecture。
+      archPlanState.inflight.delete(pid);
+      try {
+        await archPlanDeps.refresh();
+      } catch {
+        /* 下一次轮询/刷新再取 */
+      }
+      if (pid !== currentProjectId) return resp;
+      if (!normalizeArchitecture(topologyMeta, sessionData)) archPlanEnsurePoll(pid);
+      return resp;
+    } else if (next.status === "missing" && next.can_generate) {
+      archPlanEnsurePoll(pid);
+    } else {
+      archPlanStopPoll();
+    }
+  } catch (err) {
+    if (pid === currentProjectId && archPlanState.pid === pid) {
+      archPlanState.error = String((err && err.message) || "架构规划请求失败");
+      archPlanStopPoll();
+    }
+  } finally {
+    archPlanState.inflight.delete(pid);
+    if (pid === currentProjectId) archPlanRenderCurrent();
+  }
+  return resp;
+}
+
+// 「重试规划」按钮：force=true → POST {force:true}；auto=true → POST {force:false}。
+function archPlanRetry(pid, force) {
+  if (!pid || pid !== currentProjectId || archPlanState.pid !== pid) return null;
+  if (archPlanState.inflight.has(pid)) return null;
+  if (force) archPlanState.autoAttempted.add(pid);
+  archPlanState.error = null;
+  return archPlanTrigger(pid, { force: Boolean(force) });
+}
+
+function bindArchPlanActions(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  root.querySelectorAll("[data-arch-plan-retry]").forEach((btn) => {
+    if (btn.__archPlanBound) return;
+    btn.__archPlanBound = true;
+    btn.addEventListener("click", () => {
+      const mode = btn.getAttribute("data-arch-plan-retry") === "force" ? "force" : "auto";
+      const pid = currentProjectId;
+      if (!pid) return;
+      archPlanRetry(pid, mode === "force");
+    });
+  });
+}
+
+// node 单测用：注入当前项目/拓扑/session/视图模式与状态（浏览器不使用）。
+function archPlanTestSetContext(patch) {
+  const p = patch || {};
+  if (p.resetTimers) archPlanStopPoll();
+  if ("projectId" in p) currentProjectId = p.projectId;
+  if ("topologyMeta" in p) topologyMeta = p.topologyMeta;
+  if ("sessionData" in p) sessionData = p.sessionData;
+  if ("dagViewMode" in p) dagViewMode = p.dagViewMode;
+  if ("planning" in p) archPlanState.planning = normalizePlanning(p.planning);
+  if ("pid" in p) archPlanState.pid = p.pid;
+  if ("error" in p) archPlanState.error = p.error;
+  if ("autoAttempted" in p) archPlanState.autoAttempted = new Set(p.autoAttempted || []);
+  if ("inflight" in p) archPlanState.inflight = new Set(p.inflight || []);
+}
+
 // 数据来源：GET /api/projects/{pid}/topology 响应体——本项目读取 topologyMeta.architecture
 // （即接口返回的 data.architecture，arch-view/v1）；旧项目没有该字段时返回 null 回退旧视图。
 function normalizeArchitecture(topologyMeta, sessionData) {
@@ -3444,6 +3939,16 @@ function normalizeArchitecture(topologyMeta, sessionData) {
     schema_version: archStr(raw.schema_version, "arch-view/v1"),
     source: archStr(raw.source, "unknown"),
     arch_schema_version: archStr(raw.arch_schema_version, ""),
+    // 后端拓扑投影：legacy 回填视图 executable=False（只读诊断）；真实/LLM 规划 True。
+    executable: typeof raw.executable === "boolean" ? raw.executable : null,
+    backfill: raw.backfill === true || raw.backfill === "visual_only" || archStr(raw.backfill_mode, "") === "visual_only",
+    // 旧项目在途补齐标记来自 /topology 的兄弟键 planning.backfill_mode（architecture 自身同名字段兼容优先）。
+    backfill_mode:
+      archStr(raw.backfill_mode, "") ||
+      (typeof raw.backfill === "string" ? raw.backfill : "") ||
+      (topologyMeta && typeof topologyMeta.planning === "object" && topologyMeta.planning
+        ? archStr(topologyMeta.planning.backfill_mode, "")
+        : ""),
     strategy_summary: archStr(raw.strategy_summary, ""),
     project_id: archStr(raw.project_id, ""),
     spec_version: archStr(raw.spec_version, ""),
@@ -4193,6 +4698,8 @@ function buildArchitectureHtml(archOrTopology, opts) {
   const collapsed = o.collapsed === undefined ? archViewState.collapsed : o.collapsed;
   const edgeKind = ["all", "contract", "arbitration", "dependency"].includes(o.edgeKind) ? o.edgeKind : (o.edgeKind === undefined ? (archViewState.edgeKind || "all") : "all");
   const zoom = archClamp(Number(o.zoom === undefined ? archViewState.zoom : o.zoom) || 1, L.zoomMin, L.zoomMax);
+  // 旧项目在途补齐（backfill_mode=visual_only）：顶部显示只读诊断横幅；可经 opts.readonly / arch.backfill_mode 触发。
+  const readonly = o.readonly === true || o.backfillMode === "visual_only" || arch.backfill_mode === "visual_only" || arch.backfill === "visual_only" || arch.backfill === true || arch.executable === false;
 
   const aggEdges = aggregateArchLinks(arch);
   const layout = computeArchLayout(arch, { collapsed, aggEdges });
@@ -4239,6 +4746,7 @@ function buildArchitectureHtml(archOrTopology, opts) {
   const detail = buildArchDetailHtml(arch, { focus });
 
   return `<div class="arch-root" data-arch-focus="${esc(focusKey)}" data-arch-edge-filter="${esc(edgeKind)}" data-arch-source="${esc(arch.source)}">
+    ${readonly ? buildArchReadonlyBannerHtml() : ""}
     ${archStatsHtml(arch)}
     <div class="arch-toolbar">
       ${archLegendHtml(edgeKind)}
@@ -4310,19 +4818,37 @@ function renderArchitecture() {
   if (typeof document === "undefined" || !sessionData) return false;
   const wrap = document.getElementById("dag-canvas-wrap");
   if (!wrap) return false;
-  const arch = normalizeArchitecture(topologyMeta, sessionData);
-  if (!arch) { wrap.classList.remove("arch-wrap"); return false; }
+  const { arch, ui } = archPlanCurrentUi();
+  if (!arch) {
+    wrap.classList.remove("arch-wrap");
+    wrap.classList.remove("arch-plan-wrap");
+    if (ui.kind === "legacy" || ui.kind === "disabled") return false;
+    // 旧项目规划中 / 失败 / 待触发：在 DAG 区域显示占位状态（不再静默回退旧界面）。
+    wrap.classList.add("arch-plan-wrap");
+    wrap.innerHTML = buildArchPlanStateHtml(ui);
+    bindArchPlanActions(wrap);
+    return true;
+  }
+  wrap.classList.remove("arch-plan-wrap");
   const prevScroll = document.getElementById("arch-canvas-scroll");
   const keepScroll = prevScroll ? { left: prevScroll.scrollLeft, top: prevScroll.scrollTop } : null;
   if (archViewState.autoFit) {
     const fit = archFitZoom();
     archViewState.zoom = fit;
   }
-  const html = buildArchitectureHtml(arch, { focus: archViewState.focus, collapsed: archViewState.collapsed, edgeKind: archViewState.edgeKind, zoom: archViewState.zoom });
+  const html = buildArchitectureHtml(arch, { focus: archViewState.focus, collapsed: archViewState.collapsed, edgeKind: archViewState.edgeKind, zoom: archViewState.zoom, readonly: ui.readonly });
   if (!html) { wrap.classList.remove("arch-wrap"); return false; }
   wrap.classList.add("arch-wrap");
   wrap.innerHTML = html;
   bindArchitectureEvents();
+  // v6.1 fix: on the FIRST render there is no #arch-world in the DOM yet when the auto-fit
+  // above runs, so archFitZoom() returned 1 and the canvas opened at 100% (clipped in the
+  // embedded studio column) until some later refresh re-rendered it. Recompute the fit now
+  // that the new world is mounted, and apply it in place.
+  if (archViewState.autoFit) {
+    const fitNow = archFitZoom();
+    if (Math.abs(fitNow - archViewState.zoom) > 0.001) archViewState.zoom = fitNow;
+  }
   archApplyZoom();
   if (keepScroll) {
     const scroller = document.getElementById("arch-canvas-scroll");
@@ -4584,6 +5110,31 @@ if (typeof module !== "undefined" && module.exports) {
     ARCH_LAYOUT,
     ARCH_TIER_ORDER,
     ARCH_LINK_KINDS,
+    // v6 架构规划（旧项目按需补齐模块化 DAG）：纯函数 + 状态机（单测用）
+    normalizePlanning,
+    archIsVisualOnly,
+    resolveArchPlanUi,
+    buildArchPlanStateHtml,
+    buildArchPlanNoticeHtml,
+    buildArchReadonlyBannerHtml,
+    archPlanCurrentUi,
+    archPlanRetry,
+    archPlanTestSetContext,
+    archPlanDeps,
+    archPlanState,
+    ARCH_PLAN_POLL_MS,
+    ARCH_PLAN_POLL_MAX_TICKS,
+    ARCH_PLAN_TEXT,
+    archPlanActivateProject,
+    archPlanAfterRefresh,
+    archPlanTrigger,
+    archPlanEnsurePoll,
+    archPlanStopPoll,
+    bindArchPlanActions,
+    // DOM 渲染入口（node 单测用假 DOM 驱动状态机；浏览器侧由 bootstrap/事件调用）
+    renderDagView,
+    renderTopology,
+    refreshSession,
   };
 } else if (typeof document !== "undefined") {
   bootstrap();

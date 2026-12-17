@@ -1007,6 +1007,576 @@ if (payloadArg && fs.existsSync(payloadArg)) {
   }
 }
 
+// ===========================================================================
+// 9. planning / 旧项目按需补齐模块化 DAG：状态解析、占位 UI、自动触发与轮询状态机
+//    GET /topology 兄弟键 planning（不在 architecture 内）：
+//      {status, planning, architecture_enabled, can_generate, error, backfill_mode,
+//       source, fallback_reason, model, provider, mode, started_at, finished_at}
+//    触发：POST /api/projects/{pid}/architecture/plan  body {} 或 {force:true}
+// ===========================================================================
+function planningObj(extra) {
+  return {
+    status: "missing",
+    planning: false,
+    architecture_enabled: true,
+    can_generate: true,
+    error: null,
+    backfill_mode: null,
+    source: null,
+    fallback_reason: null,
+    model: null,
+    provider: null,
+    mode: null,
+    started_at: null,
+    finished_at: null,
+    ...(extra || {}),
+  };
+}
+const planView = baseView();
+const planSession = JSON.parse(JSON.stringify(session));
+// v6.1 后端标记：legacy 回填视图 executable=false/backfill=true/backfill_mode=visual_only；真实规划 executable=true。
+const exeReadonlyView = { ...planView, backfill: true, executable: false, backfill_mode: "visual_only" };
+const exeNormalView = { ...planView, backfill: false, executable: true, backfill_mode: null };
+const exeReadonlyArch = app.normalizeArchitecture(readyTopo({ backfill_mode: "visual_only" }, exeReadonlyView), planSession);
+ok(exeReadonlyArch.executable === false && exeReadonlyArch.backfill === true && exeReadonlyArch.backfill_mode === "visual_only", "markers: executable=false/backfill carried for legacy backfill view");
+ok(app.archIsVisualOnly({ executable: false }, null) === true, "markers: executable=false alone marks read-only diagnostics view");
+ok(app.archIsVisualOnly({ executable: true }, planningObj({ status: "ready", backfill_mode: null })) === false, "markers: executable=true normal plan is not read-only");
+const exeReadonlyHtml = app.buildArchitectureHtml(exeReadonlyArch, {});
+ok(exeReadonlyHtml.includes("arch-readonly-banner") && exeReadonlyHtml.includes('data-arch-readonly="visual_only"'), "markers: executable=false view renders readonly banner");
+const exeNormalArch = app.normalizeArchitecture(readyTopo({ backfill_mode: "full" }, exeNormalView), planSession);
+ok(exeNormalArch.executable === true && exeNormalArch.backfill !== true && exeNormalArch.backfill_mode === "full", "markers: executable=true view normalizes as normal architecture");
+ok(app.resolveArchPlanUi(exeNormalArch, app.normalizePlanning({ status: "ready", planning: false, backfill_mode: "full" }), {}).readonly === false, "markers: executable=true architecture resolves non-readonly");
+ok(!app.buildArchitectureHtml(exeNormalArch, { readonly: false }).includes("arch-readonly-banner"), "markers: normal executable architecture has no readonly banner");
+const READONLY_TEXT =
+  "旧项目在途：模块化 DAG 为只读诊断视图；模块/任务进度取自真实状态，联调检查点尚未接入执行链";
+function readyTopo(extraPlanning, viewOverride) {
+  return {
+    project_id: "proj-demo",
+    architecture: viewOverride || planView,
+    planning: planningObj({
+      status: "ready",
+      planning: false,
+      can_generate: false,
+      architecture_enabled: true,
+      backfill_mode: "full",
+      source: "llm",
+      model: "deepseek-chat",
+      provider: "deepseek",
+      mode: "on",
+      ...(extraPlanning || {}),
+    }),
+  };
+}
+
+// ---- 9.1 normalizePlanning：容错（缺字段 / 未知状态 / 非布尔值） ----
+ok(app.normalizePlanning(null) === null, "planning: null → null");
+ok(app.normalizePlanning(undefined) === null && app.normalizePlanning("ready") === null && app.normalizePlanning([]) === null, "planning: non-object → null");
+const plMissing = app.normalizePlanning({ status: "missing", planning: false, can_generate: true, architecture_enabled: true });
+ok(plMissing.status === "missing" && plMissing.planning === false && plMissing.can_generate === true && plMissing.architecture_enabled === true, "planning: missing parsed");
+ok(plMissing.error === null && plMissing.backfill_mode === null && plMissing.model === null && plMissing.started_at === null, "planning: absent optional fields → null");
+const plPlanning = app.normalizePlanning({
+  status: "planning",
+  planning: true,
+  can_generate: true,
+  architecture_enabled: true,
+  model: "deepseek-chat",
+  provider: "deepseek",
+  mode: "on",
+  started_at: "2026-12-17T17:00:00",
+});
+ok(plPlanning.planning === true && plPlanning.status === "planning" && plPlanning.model === "deepseek-chat" && plPlanning.provider === "deepseek" && plPlanning.started_at === "2026-12-17T17:00:00", "planning: planning state with model/provider/started_at");
+const plFailed = app.normalizePlanning({ status: "failed", planning: false, can_generate: true, error: "LLM 超时" });
+ok(plFailed.status === "failed" && plFailed.planning === false && plFailed.error === "LLM 超时", "planning: failed carries error");
+const plReady = app.normalizePlanning({ status: "ready", planning: false, can_generate: false, backfill_mode: "visual_only", source: "llm", model: "m" });
+ok(plReady.status === "ready" && plReady.backfill_mode === "visual_only" && plReady.can_generate === false, "planning: ready + backfill_mode=visual_only kept");
+const plWeird = app.normalizePlanning({ status: "weird", planning: "yes", can_generate: 1, error: 500, backfill_mode: "nope" });
+ok(plWeird.status === "missing" && plWeird.planning === false && plWeird.can_generate === false && plWeird.error === "500" && plWeird.backfill_mode === null, "planning: unknown status→missing; truthy strings/numbers not coerced to booleans");
+const plEmpty = app.normalizePlanning({});
+ok(plEmpty.status === "missing" && plEmpty.can_generate === false && plEmpty.architecture_enabled === true && plEmpty.planning === false, "planning: {} → missing, cannot generate (never auto-POST on malformed payload)");
+ok(app.normalizePlanning({ status: "ready", planning: true }).planning === true, "planning: explicit planning:true honored even if status=ready");
+
+// ---- 9.2 normalizeArchitecture 携带 backfill_mode ----
+const planArchReady = app.normalizeArchitecture(readyTopo(), planSession);
+ok(planArchReady && planArchReady.backfill_mode === "full", "normalizeArchitecture: backfill_mode=full carried");
+ok(app.normalizeArchitecture(readyTopo({ backfill_mode: "visual_only" }), planSession).backfill_mode === "visual_only", "normalizeArchitecture: backfill_mode=visual_only carried");
+ok(app.normalizeArchitecture(readyTopo({ backfill_mode: null }), planSession).backfill_mode === "", "normalizeArchitecture: missing backfill_mode → empty string");
+ok(app.normalizeArchitecture({ planning: planningObj() }, planSession) === null, "normalizeArchitecture: payload without architecture → null (planning handled separately)");
+
+// ---- 9.3 resolveArchPlanUi：状态 → 视图种类 ----
+const plReadyFull = app.normalizePlanning({ status: "ready", planning: false, backfill_mode: "full" });
+const uiReady = app.resolveArchPlanUi(planArchReady, plReadyFull, {});
+ok(uiReady.kind === "architecture" && uiReady.readonly === false, "ui: architecture + backfill_mode=full → architecture (not readonly)");
+const uiReadonly = app.resolveArchPlanUi(app.normalizeArchitecture(readyTopo({ backfill_mode: "visual_only" }), planSession), plReady, {});
+ok(uiReadonly.kind === "architecture" && uiReadonly.readonly === true, "ui: architecture + backfill_mode=visual_only → architecture readonly");
+const uiLegacy = app.resolveArchPlanUi(null, null, {});
+ok(uiLegacy.kind === "legacy", "ui: no architecture + no planning → legacy silent fallback");
+const uiAuto = app.resolveArchPlanUi(null, plMissing, {});
+ok(uiAuto.kind === "auto" && uiAuto.autoAttempted === false && uiAuto.title === "正在为旧项目生成模块化 DAG…", "ui: missing+can_generate → auto");
+const uiAutoAgain = app.resolveArchPlanUi(null, plMissing, { autoAttempted: true });
+ok(uiAutoAgain.kind === "auto" && uiAutoAgain.autoAttempted === true && uiAutoAgain.title !== uiAuto.title, "ui: auto already attempted → retrigger wording");
+const uiTriggering = app.resolveArchPlanUi(null, plMissing, { inflight: true });
+ok(uiTriggering.kind === "triggering" && /正在为旧项目生成模块化 DAG/.test(uiTriggering.title), "ui: POST in flight → triggering");
+const uiRetriggering = app.resolveArchPlanUi(null, plFailed, { inflight: true });
+ok(uiRetriggering.kind === "triggering" && /正在重新规划模块化 DAG/.test(uiRetriggering.title), "ui: retry POST in flight → retriggering wording");
+const uiPlanning = app.resolveArchPlanUi(null, plPlanning, {});
+ok(uiPlanning.kind === "planning" && uiPlanning.title === "LLM 架构师正在分析策划案并绘制模块化 DAG…", "ui: planning:true → planning placeholder");
+const uiFailed = app.resolveArchPlanUi(null, plFailed, {});
+ok(uiFailed.kind === "failed" && uiFailed.error === "LLM 超时" && uiFailed.canRetry === true, "ui: backend failed → failed with error + canRetry");
+const uiFailedNoReason = app.resolveArchPlanUi(null, planningObj({ status: "failed", error: "" }), {});
+ok(uiFailedNoReason.kind === "failed" && uiFailedNoReason.error === "架构规划失败（未返回具体原因）", "ui: failed without error → fallback reason");
+const uiPostError = app.resolveArchPlanUi(null, plPlanning, { error: "Failed to fetch" });
+ok(uiPostError.kind === "failed" && uiPostError.error === "Failed to fetch", "ui: frontend POST error takes precedence → failed with message");
+const uiLoading = app.resolveArchPlanUi(null, plReady, {});
+ok(uiLoading.kind === "loading" && uiLoading.title === "架构规划已完成，正在加载模块化 DAG…", "ui: ready without architecture yet → loading (keep polling)");
+const uiDisabled = app.resolveArchPlanUi(null, planningObj({ status: "missing", can_generate: false, architecture_enabled: false, mode: "off" }), {});
+ok(uiDisabled.kind === "disabled" && uiDisabled.title === "模块化架构规划未启用（dag_architect.mode=off）", "ui: missing + !can_generate → disabled (old topology + notice)");
+const uiEnabledFalse = app.resolveArchPlanUi(null, planningObj({ status: "missing", can_generate: false, architecture_enabled: false }), {});
+ok(uiEnabledFalse.kind === "disabled", "ui: missing without can_generate never auto-triggers even if architecture_enabled=false");
+
+// ---- 9.4 占位 / 提示 / 横幅 HTML ----
+const hAuto = app.buildArchPlanStateHtml(uiAuto);
+ok(hAuto.includes('data-arch-plan-state="auto"') && hAuto.includes("正在为旧项目生成模块化 DAG…"), "html: auto placeholder has state attr + copy");
+ok(hAuto.includes("arch-plan-state") && !hAuto.includes("data-arch-plan-retry"), "html: first auto placeholder has no retry button");
+ok(hAuto.includes("2.5") || hAuto.includes("每 3 秒") || /每 \d+(\.\d+)? 秒/.test(hAuto), "html: auto placeholder explains polling cadence");
+const hAutoAgain = app.buildArchPlanStateHtml(uiAutoAgain);
+ok(hAutoAgain.includes('data-arch-plan-retry="auto"') && hAutoAgain.includes("重新触发规划"), "html: already-attempted auto state offers 重新触发规划 button (force:false)");
+const hTriggering = app.buildArchPlanStateHtml(uiTriggering);
+ok(hTriggering.includes('data-arch-plan-state="triggering"') && hTriggering.includes("arch-plan-spinner"), "html: triggering placeholder has spinner + state attr");
+const hPlanning = app.buildArchPlanStateHtml(uiPlanning);
+ok(hPlanning.includes('data-arch-plan-state="planning"') && hPlanning.includes("LLM 架构师正在分析策划案并绘制模块化 DAG…"), "html: planning placeholder has copy");
+ok(hPlanning.includes("模型 <b>deepseek-chat</b>") && hPlanning.includes("提供方 <b>deepseek</b>") && hPlanning.includes("2026-12-17T17:00:00"), "html: planning placeholder shows model/provider/started_at meta");
+ok(!hPlanning.includes("data-arch-plan-retry"), "html: planning placeholder has no retry button (avoid duplicate POST while planning)");
+const hFailed = app.buildArchPlanStateHtml(uiFailed);
+ok(hFailed.includes('data-arch-plan-state="failed"') && hFailed.includes("重试规划") && hFailed.includes('data-arch-plan-retry="force"'), "html: failed placeholder has error + 重试规划 button (force:true)");
+ok(hFailed.includes("LLM 超时") && hFailed.includes("arch-plan-error"), "html: failed placeholder shows planning.error");
+ok(!hFailed.includes("arch-plan-spinner"), "html: failed placeholder is not busy");
+const hFailedNoReason = app.buildArchPlanStateHtml(uiFailedNoReason);
+ok(hFailedNoReason.includes("架构规划失败（未返回具体原因）"), "html: failed without error shows fallback text");
+const hLoading = app.buildArchPlanStateHtml(uiLoading);
+ok(hLoading.includes('data-arch-plan-state="loading"') && hLoading.includes("架构规划已完成，正在加载模块化 DAG…"), "html: loading placeholder");
+const hDisabled = app.buildArchPlanNoticeHtml(uiDisabled);
+ok(hDisabled.includes('data-arch-plan-state="disabled"') && hDisabled.includes("模块化架构规划未启用（dag_architect.mode=off）"), "html: disabled notice carries required copy");
+ok(hDisabled.includes("arch-plan-notice") && hDisabled.includes("mode=off"), "html: disabled notice includes mode hint");
+const hReadonlyBanner = app.buildArchReadonlyBannerHtml();
+ok(hReadonlyBanner.includes('data-arch-readonly="visual_only"') && hReadonlyBanner.includes("arch-readonly-banner") && hReadonlyBanner.includes(READONLY_TEXT), "html: readonly banner has required copy + data attr");
+const hArchReadonly = app.buildArchitectureHtml(app.normalizeArchitecture(readyTopo({ backfill_mode: "visual_only" }), planSession), {});
+ok(hArchReadonly.includes('class="arch-root"') && hArchReadonly.includes('class="arch-readonly-banner"') && hArchReadonly.includes('data-arch-readonly="visual_only"'), "html: visual_only architecture includes readonly banner inside arch root");
+ok(hArchReadonly.includes(READONLY_TEXT) && hArchReadonly.includes("arch-stats"), "html: banner has exact required copy and stats remain below it");
+ok(hArchReadonly.indexOf("arch-readonly-banner") < hArchReadonly.indexOf("arch-stats"), "html: readonly banner is placed above the stats bar");
+const hArchFull = app.buildArchitectureHtml(planArchReady, {});
+ok(!hArchFull.includes("arch-readonly-banner") && !hArchFull.includes("data-arch-readonly"), "html: backfill_mode=full architecture has no readonly banner");
+ok(app.buildArchitectureHtml(planArchReady, { readonly: true }).includes("arch-readonly-banner"), "html: opts.readonly=true also shows banner");
+ok(app.buildArchitectureHtml(planArchReady, { backfillMode: "visual_only" }).includes("arch-readonly-banner"), "html: opts.backfillMode=visual_only also shows banner");
+const evilErr = '<img src=x onerror="alert(1)"> & <script>';
+const hEvil = app.buildArchPlanStateHtml(app.resolveArchPlanUi(null, planningObj({ status: "failed", error: evilErr }), {}));
+ok(!hEvil.includes("<img") && !hEvil.includes("<script>") && hEvil.includes("&lt;img") && hEvil.includes("&lt;script&gt;"), "html: planning.error / model fields escaped (XSS-safe)");
+const hEvilMeta = app.buildArchPlanStateHtml(app.resolveArchPlanUi(null, app.normalizePlanning({ status: "planning", planning: true, model: '"><img src=x>', started_at: "<b>x</b>" }), {}));
+ok(!hEvilMeta.includes("<img") && !hEvilMeta.includes("<b>x</b>") && hEvilMeta.includes("&lt;img"), "html: planning meta fields escaped (XSS-safe)");
+
+// ===========================================================================
+// 10. 浏览器侧 DOM 状态机：假 DOM + 可注入依赖（node 下驱动真实 renderDagView/renderArchitecture）
+// ===========================================================================
+function makeFakeWrap() {
+  const wrap = {
+    innerHTML: "",
+    classes: new Set(),
+    buttons: [],
+    classList: {
+      add: (c) => wrap.classes.add(c),
+      remove: (c) => wrap.classes.delete(c),
+      contains: (c) => wrap.classes.has(c),
+      has: (c) => wrap.classes.has(c),
+      toggle: (c, force) => {
+        if (force === undefined) {
+          if (wrap.classes.has(c)) wrap.classes.delete(c);
+          else wrap.classes.add(c);
+        } else if (force) wrap.classes.add(c);
+        else wrap.classes.delete(c);
+      },
+    },
+    querySelector: () => null,
+    querySelectorAll(sel) {
+      if (sel === "[data-arch-plan-retry]") {
+        const btns = [];
+        const re = /data-arch-plan-retry="(force|auto)"/g;
+        let m;
+        while ((m = re.exec(wrap.innerHTML))) {
+          const mode = m[1];
+          const btn = {
+            __archPlanBound: false,
+            handlers: [],
+            getAttribute: (name) => (name === "data-arch-plan-retry" ? mode : null),
+            addEventListener: (ev, fn) => {
+              if (ev === "click") btn.handlers.push(fn);
+            },
+            click: () => btn.handlers.forEach((fn) => fn()),
+          };
+          btns.push(btn);
+        }
+        wrap.buttons = btns;
+        return btns;
+      }
+      return [];
+    },
+    addEventListener() {},
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }),
+    scrollLeft: 0,
+    scrollTop: 0,
+    scrollWidth: 0,
+    clientWidth: 0,
+  };
+  return wrap;
+}
+const fakeWrap = makeFakeWrap();
+global.document = {
+  getElementById: (id) => (id === "dag-canvas-wrap" ? fakeWrap : null),
+  querySelectorAll: () => [],
+  querySelector: () => null,
+  addEventListener() {},
+  removeEventListener() {},
+  body: { appendChild() {}, addEventListener() {} },
+};
+global.requestAnimationFrame = () => 0;
+
+const planCtl = {
+  timers: new Map(),
+  nextTimer: 1,
+  posts: [],
+  refreshes: 0,
+  nextPost: null,
+  nextRefresh: null,
+  reset() {
+    this.timers.clear();
+    this.nextTimer = 1;
+    this.posts = [];
+    this.refreshes = 0;
+    this.nextPost = null;
+    this.nextRefresh = null;
+  },
+};
+app.archPlanDeps.post = async (url, body) => {
+  planCtl.posts.push({ url, body });
+  if (typeof planCtl.nextPost === "function") return planCtl.nextPost(url, body);
+  return { status: "planning", planning: true, can_generate: true, architecture_enabled: true, model: "deepseek-chat", started_at: "2026-12-17T17:00:00" };
+};
+app.archPlanDeps.refresh = async () => {
+  planCtl.refreshes += 1;
+  if (typeof planCtl.nextRefresh === "function") await planCtl.nextRefresh();
+};
+app.archPlanDeps.setTimer = (fn, ms) => {
+  const id = planCtl.nextTimer++;
+  planCtl.timers.set(id, { fn, ms });
+  return id;
+};
+app.archPlanDeps.clearTimer = (id) => {
+  planCtl.timers.delete(id);
+};
+const planFlush = async (n = 8) => {
+  for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+};
+async function runNextPlanTimer() {
+  const ids = [...planCtl.timers.keys()].sort((a, b) => a - b);
+  if (!ids.length) return false;
+  const t = planCtl.timers.get(ids[0]);
+  planCtl.timers.delete(ids[0]);
+  await t.fn();
+  await planFlush();
+  return true;
+}
+function resetPlanDom(patch) {
+  fakeWrap.innerHTML = "";
+  fakeWrap.classes.clear();
+  fakeWrap.buttons = [];
+  app.archPlanTestSetContext({
+    resetTimers: true,
+    projectId: "p-old",
+    pid: "p-old",
+    topologyMeta: null,
+    sessionData: planSession,
+    dagViewMode: "architecture",
+    planning: null,
+    error: null,
+    autoAttempted: [],
+    inflight: [],
+  });
+  if (patch) app.archPlanTestSetContext(patch);
+}
+const CURRENT_ARCH_TAB = 'data-arch-module="M01"';
+
+// ---- 10.1 missing + can_generate：自动 POST 一次（并发去重）→ triggering 占位 → planning 占位 → 轮询就绪 → 架构视图 ----
+planCtl.reset();
+resetPlanDom({
+  topologyMeta: { planning: planningObj({ status: "missing", can_generate: true, architecture_enabled: true }) },
+  planning: { status: "missing", can_generate: true, architecture_enabled: true },
+});
+let resolveAutoPost = null;
+planCtl.nextPost = () =>
+  new Promise((res) => {
+    resolveAutoPost = res;
+  });
+app.archPlanAfterRefresh("p-old");
+app.archPlanAfterRefresh("p-old"); // 模拟并发 refreshSession/事件再次触发
+await planFlush();
+ok(planCtl.posts.length === 1, "auto: missing+can_generate issues exactly one POST even if refresh fires repeatedly");
+ok(planCtl.posts[0].url === "/api/projects/p-old/architecture/plan", "auto: POST url = /api/projects/{pid}/architecture/plan");
+ok(planCtl.posts[0].body && planCtl.posts[0].body.force === false, "auto: POST body {force:false}");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="triggering"') && fakeWrap.innerHTML.includes("正在为旧项目生成模块化 DAG…"), "auto: triggering placeholder rendered while POST is in flight (not old topology)");
+ok(!fakeWrap.innerHTML.includes("class=\"arch-root\"") && !fakeWrap.innerHTML.includes("topo-"), "auto: triggering placeholder replaces old topology/arch markup");
+ok(fakeWrap.buttons.length === 0 || !fakeWrap.innerHTML.includes("data-arch-plan-retry"), "auto: no retry button while auto POST in flight");
+ok(fakeWrap.classes.has("arch-plan-wrap"), "auto: wrap has arch-plan-wrap class for placeholder");
+resolveAutoPost({ status: "planning", planning: true, can_generate: true, architecture_enabled: true, model: "deepseek-chat", started_at: "2026-12-17T17:00:00" });
+await planFlush(12);
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="planning"') && fakeWrap.innerHTML.includes("LLM 架构师正在分析策划案并绘制模块化 DAG…"), "auto: after POST returns planning:true → planning placeholder");
+ok(fakeWrap.innerHTML.includes("deepseek-chat") && fakeWrap.innerHTML.includes("2026-12-17T17:00:00"), "auto: planning placeholder shows model / started_at from POST response");
+ok(planCtl.timers.size === 1, "auto: exactly one poll timer scheduled after POST returns planning:true");
+ok([...planCtl.timers.values()][0].ms === app.ARCH_PLAN_POLL_MS && app.ARCH_PLAN_POLL_MS === 2500, "auto: poll interval is 2500ms");
+// 重复 refresh 不应再次 POST，也不应叠加定时器
+app.archPlanAfterRefresh("p-old");
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+ok(planCtl.posts.length === 1, "auto: repeated refreshSession while planning does not POST again");
+ok(planCtl.timers.size === 1, "auto: repeated refreshSession does not stack poll timers");
+// 切到其他视图后规划完成：不强行改视图，回到架构视图时显示模块化 DAG（状态仍同步）
+app.archPlanTestSetContext({ dagViewMode: "topology" });
+ok(planCtl.timers.size === 1, "auto: poll continues even if user is viewing legacy topology tab");
+app.archPlanTestSetContext({ dagViewMode: "architecture" });
+// 一次轮询：refresh 后仍 planning → 继续轮询
+planCtl.nextRefresh = async () => {
+  app.archPlanTestSetContext({ planning: { status: "planning", planning: true, can_generate: true, architecture_enabled: true } });
+};
+ok(await runNextPlanTimer(), "auto: poll tick ran");
+ok(planCtl.refreshes === 1, "auto: poll tick called refreshSession once");
+ok(planCtl.timers.size === 1 && fakeWrap.innerHTML.includes('data-arch-plan-state="planning"'), "auto: still planning → placeholder kept + next poll scheduled");
+// 下一次轮询：refresh 返回 ready + architecture → 自动渲染模块化 DAG，停止轮询
+planCtl.nextRefresh = async () => {
+  const topo = readyTopo({ backfill_mode: "full" });
+  app.archPlanTestSetContext({ topologyMeta: topo });
+  app.archPlanTestSetContext({ planning: topo.planning });
+};
+ok(await runNextPlanTimer(), "auto: second poll tick ran");
+ok(planCtl.refreshes === 2, "auto: poll refresh count = 2");
+ok(fakeWrap.innerHTML.includes('class="arch-root"') && fakeWrap.innerHTML.includes(CURRENT_ARCH_TAB), "auto: ready topology → module-map architecture view rendered automatically");
+ok(!fakeWrap.innerHTML.includes("data-arch-plan-state") && !fakeWrap.classList.has("arch-plan-wrap"), "auto: placeholder removed once architecture view is rendered");
+ok(fakeWrap.classList.has("arch-wrap"), "auto: arch-wrap class applied");
+ok(planCtl.timers.size === 0, "auto: poll stops once architecture is rendered");
+app.archPlanAfterRefresh("p-old"); // 真实 refreshSession 尾部也会调用
+await planFlush();
+ok(planCtl.timers.size === 0 && planCtl.posts.length === 1, "auto: after ready no further timer / POST");
+ok(fakeWrap.innerHTML.includes('class="arch-root"') && fakeWrap.innerHTML.includes(CURRENT_ARCH_TAB), "auto: architecture view remains rendered after refresh tail");
+ok(!fakeWrap.innerHTML.includes("arch-readonly-banner"), "auto: backfill_mode=full → no readonly banner");
+
+// ---- 10.2 planning:true（进入页面时后台已在规划）→ 占位 + 轮询；无需 POST ----
+planCtl.reset();
+resetPlanDom({
+  topologyMeta: { planning: planningObj({ status: "planning", planning: true, can_generate: true, architecture_enabled: true, model: "deepseek-reasoner", started_at: "2026-12-17T17:05:00" }) },
+  planning: { status: "planning", planning: true, can_generate: true, architecture_enabled: true, model: "deepseek-reasoner", started_at: "2026-12-17T17:05:00" },
+});
+app.renderDagView();
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="planning"') && fakeWrap.innerHTML.includes("deepseek-reasoner"), "planning: existing planning state shows placeholder (no old topology flash)");
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+ok(planCtl.posts.length === 0, "planning: no POST when backend already planning");
+ok(planCtl.timers.size === 1, "planning: poll timer scheduled");
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+ok(planCtl.timers.size === 1, "planning: repeated refresh does not stack timers");
+
+// ---- 10.3 failed：错误 + 重试按钮 → 点击 POST {force:true} → planning 占位 → 轮询；轮询得到 failed 时再次显示错误并停止 ----
+planCtl.reset();
+resetPlanDom({
+  topologyMeta: { planning: planningObj({ status: "failed", can_generate: true, architecture_enabled: true, error: "LLM 超时 (timeout 60s)" }) },
+  planning: { status: "failed", can_generate: true, architecture_enabled: true, error: "LLM 超时 (timeout 60s)" },
+});
+app.renderDagView();
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="failed"'), "failed: placeholder kind=failed");
+ok(fakeWrap.innerHTML.includes("LLM 超时 (timeout 60s)") && fakeWrap.innerHTML.includes("重试规划"), "failed: error text + 重试规划 button visible");
+ok(fakeWrap.buttons.length === 1 && fakeWrap.buttons[0].getAttribute("data-arch-plan-retry") === "force", "failed: retry button bound with data-arch-plan-retry=force");
+ok(planCtl.timers.size === 0 && planCtl.posts.length === 0, "failed: no polling / no POST before user retries");
+planCtl.nextPost = async () => ({ status: "planning", planning: true, can_generate: true, architecture_enabled: true, model: "deepseek-chat", started_at: "2026-12-17T17:10:00" });
+fakeWrap.buttons[0].click();
+await planFlush(12);
+ok(planCtl.posts.length === 1 && planCtl.posts[0].url === "/api/projects/p-old/architecture/plan", "retry: click → POST /architecture/plan");
+ok(planCtl.posts[0].body && planCtl.posts[0].body.force === true, "retry: click posts {force:true}");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="planning"') && fakeWrap.innerHTML.includes("LLM 架构师正在分析策划案并绘制模块化 DAG…"), "retry: planning placeholder shown after retry accepted");
+ok(fakeWrap.innerHTML.includes("deepseek-chat") && fakeWrap.innerHTML.includes("2026-12-17T17:10:00"), "retry: planning meta reflects retry response");
+ok(planCtl.timers.size === 1, "retry: polling resumes after retry accepted");
+// 轮询遇到 failed：显示错误并停止轮询（不自动再次 POST）
+planCtl.nextRefresh = async () => {
+  const topo = { planning: planningObj({ status: "failed", can_generate: true, architecture_enabled: true, error: "LLM 返回非法 JSON" }) };
+  app.archPlanTestSetContext({ topologyMeta: topo });
+  app.archPlanTestSetContext({ planning: topo.planning });
+};
+ok(await runNextPlanTimer(), "retry: poll tick ran and hit failed");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="failed"') && fakeWrap.innerHTML.includes("LLM 返回非法 JSON"), "retry: failed poll result renders error placeholder");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-retry="force"'), "retry: retry button available again after failed");
+ok(planCtl.timers.size === 0, "retry: polling stops after failed status");
+ok(planCtl.posts.length === 1, "retry: failed poll does not auto-POST again");
+await planFlush();
+ok(planCtl.posts.length === 1, "retry: no auto-POST after failed");
+
+// ---- 10.4 POST 网络错误：显示错误 + 可重试；旧项目不会卡在 loading ----
+planCtl.reset();
+resetPlanDom({
+  topologyMeta: { planning: planningObj({ status: "missing", can_generate: true, architecture_enabled: true }) },
+  planning: { status: "missing", can_generate: true, architecture_enabled: true },
+});
+planCtl.nextPost = async () => {
+  throw new Error("Failed to fetch /architecture/plan");
+};
+app.archPlanAfterRefresh("p-old");
+await planFlush(12);
+ok(planCtl.posts.length === 1, "post-error: auto POST attempted once");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="failed"') && fakeWrap.innerHTML.includes("Failed to fetch /architecture/plan"), "post-error: failed placeholder shows thrown error message");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-retry="force"'), "post-error: retry button available");
+ok(planCtl.timers.size === 0, "post-error: no polling left behind");
+// 用户点重试（这次成功）
+planCtl.nextPost = async () => ({ status: "planning", planning: true, can_generate: true, architecture_enabled: true });
+fakeWrap.buttons[0].click();
+await planFlush(12);
+ok(planCtl.posts.length === 2 && planCtl.posts[1].body.force === true, "post-error: retry click posts {force:true}");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="planning"') && planCtl.timers.size === 1, "post-error: retry recovers into planning placeholder + polling");
+
+// ---- 10.5 POST 立即返回 ready：不轮询空等，立刻 refresh 取 architecture 并渲染 ----
+planCtl.reset();
+resetPlanDom({
+  topologyMeta: { planning: planningObj({ status: "missing", can_generate: true, architecture_enabled: true }) },
+  planning: { status: "missing", can_generate: true, architecture_enabled: true },
+});
+const readyNowTopo = readyTopo({ backfill_mode: "full" });
+planCtl.nextPost = async () => ({
+  status: "ready",
+  planning: false,
+  can_generate: false,
+  architecture_enabled: true,
+  backfill_mode: "full",
+  source: "llm",
+  model: "deepseek-chat",
+  provider: "deepseek",
+  mode: "on",
+  started_at: "2026-12-17T17:12:00",
+  finished_at: "2026-12-17T17:12:03",
+});
+planCtl.nextRefresh = async () => {
+  app.archPlanTestSetContext({ topologyMeta: readyNowTopo });
+  app.archPlanTestSetContext({ planning: readyNowTopo.planning });
+};
+app.archPlanAfterRefresh("p-old");
+await planFlush(16);
+ok(planCtl.posts.length === 1 && planCtl.refreshes === 1, "fast-ready: POST then immediate refresh (no empty poll wait)");
+ok(fakeWrap.innerHTML.includes('class="arch-root"') && fakeWrap.innerHTML.includes(CURRENT_ARCH_TAB), "fast-ready: architecture view rendered right after POST returns ready");
+ok(planCtl.timers.size === 0, "fast-ready: no leftover poll timer");
+
+// ---- 10.6 ready + backfill_mode=visual_only：不自动 POST；架构视图顶部只读横幅；无占位 ----
+planCtl.reset();
+resetPlanDom();
+const visualTopo = readyTopo({ backfill_mode: "visual_only", source: "llm", model: "deepseek-chat" });
+app.archPlanTestSetContext({ topologyMeta: visualTopo });
+app.archPlanTestSetContext({ planning: visualTopo.planning });
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+app.renderDagView();
+ok(planCtl.posts.length === 0 && planCtl.timers.size === 0, "visual_only: no POST / no polling");
+ok(fakeWrap.innerHTML.includes('class="arch-root"') && fakeWrap.innerHTML.includes(CURRENT_ARCH_TAB), "visual_only: architecture DAG rendered");
+ok(fakeWrap.innerHTML.includes('class="arch-readonly-banner"') && fakeWrap.innerHTML.includes('data-arch-readonly="visual_only"'), "visual_only: readonly banner present");
+ok(fakeWrap.innerHTML.includes(READONLY_TEXT), "visual_only: banner shows exact copy");
+ok(!fakeWrap.innerHTML.includes('data-arch-plan-state="') && fakeWrap.classList.has("arch-wrap") && !fakeWrap.classList.has("arch-plan-wrap"), "visual_only: no planning placeholder; arch-wrap applied");
+ok(fakeWrap.innerHTML.includes("arch-stats") && fakeWrap.innerHTML.includes(CURRENT_ARCH_TAB), "visual_only: stats + module cards still rendered beneath banner");
+
+// ---- 10.7 missing + can_generate=false：回退旧拓扑 + 提示条，不 POST ----
+planCtl.reset();
+resetPlanDom();
+const offTopo = { project_id: "p-old", planning: planningObj({ status: "missing", can_generate: false, architecture_enabled: false, mode: "off" }) };
+app.archPlanTestSetContext({ topologyMeta: offTopo });
+app.archPlanTestSetContext({ planning: offTopo.planning });
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+app.renderDagView();
+ok(planCtl.posts.length === 0 && planCtl.timers.size === 0, "disabled: no POST / no polling");
+ok(fakeWrap.innerHTML.includes('class="arch-plan-notice"') && fakeWrap.innerHTML.includes('data-arch-plan-state="disabled"'), "disabled: notice shown");
+ok(fakeWrap.innerHTML.includes("模块化架构规划未启用（dag_architect.mode=off）"), "disabled: notice has required copy");
+ok(fakeWrap.innerHTML.includes("topo-"), "disabled: legacy topology markup rendered as fallback");
+ok(fakeWrap.innerHTML.indexOf("arch-plan-notice") < fakeWrap.innerHTML.indexOf("topo-"), "disabled: notice placed before legacy topology");
+ok(!fakeWrap.innerHTML.includes('class="arch-root"'), "disabled: no architecture root");
+ok(!fakeWrap.classList.has("arch-plan-wrap"), "disabled: notice path does not use placeholder wrap class");
+
+// ---- 10.8 旧后端（/topology 无 planning 键）：保持旧行为，静默回退旧拓扑 ----
+planCtl.reset();
+resetPlanDom();
+app.archPlanTestSetContext({ topologyMeta: null, planning: null });
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+app.renderDagView();
+ok(planCtl.posts.length === 0 && planCtl.timers.size === 0, "legacy: no POST / no polling without planning");
+ok(fakeWrap.innerHTML.includes("topo-"), "legacy: old topology rendered");
+ok(!fakeWrap.innerHTML.includes("arch-plan-notice") && !fakeWrap.innerHTML.includes('data-arch-plan-state="') && !fakeWrap.innerHTML.includes('class="arch-root"'), "legacy: no placeholder / notice (silent fallback preserved)");
+ok(!fakeWrap.classList.has("arch-plan-wrap") && !fakeWrap.classList.has("arch-wrap"), "legacy: no arch classes on wrap");
+
+// ---- 10.9 切项目隔离：旧项目的轮询被清理，旧 pid 的 auto POST/重试被拒绝 ----
+planCtl.reset();
+resetPlanDom({
+  topologyMeta: { planning: planningObj({ status: "planning", planning: true, can_generate: true, architecture_enabled: true }) },
+  planning: { status: "planning", planning: true, can_generate: true, architecture_enabled: true },
+});
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+ok(planCtl.timers.size === 1, "switch: p-old polling scheduled");
+app.archPlanActivateProject("p-new");
+ok(planCtl.timers.size === 0, "switch: activating another project clears old poll timer");
+app.archPlanTestSetContext({ projectId: "p-new", pid: "p-new" });
+app.archPlanAfterRefresh("p-old");
+const staleRetry = app.archPlanRetry("p-old", true);
+await planFlush();
+ok(staleRetry === null && planCtl.posts.length === 0, "switch: stale pid auto-trigger/retry rejected (no POST for old project)");
+ok(planCtl.timers.size === 0, "switch: stale pid does not schedule timers");
+// 新项目独立自动触发
+app.archPlanTestSetContext({
+  topologyMeta: { planning: planningObj({ status: "missing", can_generate: true, architecture_enabled: true }) },
+  planning: { status: "missing", can_generate: true, architecture_enabled: true },
+  autoAttempted: [],
+  inflight: [],
+});
+app.archPlanAfterRefresh("p-new");
+await planFlush(12);
+ok(planCtl.posts.length === 1 && planCtl.posts[0].url === "/api/projects/p-new/architecture/plan", "switch: new project triggers its own POST");
+ok(planCtl.timers.size === 1, "switch: new project polling scheduled independently");
+// 新项目回到旧项目：旧项目的 autoAttempted 仍保留 → 不再自动 POST（除非用户点重新触发）
+planCtl.reset();
+resetPlanDom();
+app.archPlanTestSetContext({ topologyMeta: null, planning: null });
+app.archPlanTestSetContext({ projectId: "p-old2", pid: "p-old2", autoAttempted: ["p-old2"], inflight: [] });
+app.archPlanTestSetContext({
+  topologyMeta: { planning: planningObj({ status: "missing", can_generate: true, architecture_enabled: true }) },
+  planning: { status: "missing", can_generate: true, architecture_enabled: true },
+});
+app.archPlanAfterRefresh("p-old2");
+await planFlush(12);
+app.renderDagView(); // 真实浏览器里 refreshSession 末尾的 renderAll() 会做同样的渲染
+ok(planCtl.posts.length === 0, "switch: previously auto-attempted project is not auto-POSTed again on revisit");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-retry="auto"') && fakeWrap.innerHTML.includes("重新触发规划"), "switch: revisit shows 重新触发规划 button for manual retrigger");
+ok(planCtl.timers.size === 1, "switch: revisit with prior auto attempt falls back to polling (no duplicate POST)");
+fakeWrap.buttons[0].click();
+await planFlush(12);
+ok(planCtl.posts.length === 1 && planCtl.posts[0].body.force === false, "switch: manual 重新触发规划 posts {force:false}");
+
+// ---- 10.10 轮询安全上限：持续 planning 不会无限轮询（超时 → 失败占位 + 重试按钮） ----
+planCtl.reset();
+resetPlanDom({
+  topologyMeta: { planning: planningObj({ status: "planning", planning: true, can_generate: true, architecture_enabled: true }) },
+  planning: { status: "planning", planning: true, can_generate: true, architecture_enabled: true },
+});
+app.archPlanAfterRefresh("p-old");
+await planFlush();
+let guard = 0;
+while (planCtl.timers.size && guard < 300) {
+  await runNextPlanTimer();
+  guard += 1;
+}
+ok(guard >= 2 && guard <= 260, "timeout: polling bounded by ARCH_PLAN_POLL_MAX_TICKS");
+ok(planCtl.timers.size === 0, "timeout: poll timer cleared at safety limit");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-state="failed"') && fakeWrap.innerHTML.includes("架构规划等待超时，请点击重试"), "timeout: failed placeholder explains timeout");
+ok(fakeWrap.innerHTML.includes('data-arch-plan-retry="force"'), "timeout: retry button available after timeout");
+ok(guard === app.ARCH_PLAN_POLL_MAX_TICKS + 1 && planCtl.refreshes === guard - 1 && app.ARCH_PLAN_POLL_MAX_TICKS === 240, "timeout: one refresh per effective poll tick; final guard tick trips the safety limit before refreshing");
+
 if (process.env.ARCH_DEBUG) {
   const txt = (h) => String(h).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
   const dbg = {

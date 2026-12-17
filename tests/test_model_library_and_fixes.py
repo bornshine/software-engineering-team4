@@ -66,7 +66,10 @@ class TestModelLibraryAndFixes(unittest.TestCase):
             self.assertNotEqual(l1["lead_designer"], l1["post_write_auditor"])
 
             l2 = {w["key"]: w["model"] for w in store.expand_orchestrator_workers()}
-            self.assertEqual(len(l2), 6)
+            # v6.1: ROLE_DAG_ARCHITECT joins the L2 worker roster (6 -> 7).
+            self.assertEqual(len(l2), 7)
+            self.assertIn("ROLE_DAG_ARCHITECT", l2)
+            self.assertNotEqual(l2["ROLE_DAG_ARCHITECT"], l2["ROLE_QA_INTEG"], "DAG architect must be heterogeneous with independent QA")
             # 第二层全部 5 个生产工种均与独立 QA (ROLE_QA_INTEG) 跨厂商异构
             for prod_role in ("ROLE_TECH_LEAD", "ROLE_SYS_DEV", "ROLE_NARRATIVE", "ROLE_ART_2D", "ROLE_AUDIO"):
                 self.assertNotEqual(l2[prod_role], l2["ROLE_QA_INTEG"], f"L2 {prod_role} must differ from ROLE_QA_INTEG")
@@ -487,7 +490,8 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 with urlopen(req, timeout=15) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(body["applied"]["deliberation"], 15)
-                self.assertEqual(body["applied"]["orchestrator"], 6)
+                # v6.1: 6 + DAG architect (ROLE_DAG_ARCHITECT)
+                self.assertEqual(body["applied"]["orchestrator"], 7)
                 self.assertEqual(body["applied"]["execution_projects"], ["xiyou-nverguo"])
                 # 2026-12-17 用户授权升级：默认预设为上位替代模型（architect=glm-5.4 / vision_qa=qwen3.8-max）
                 self.assertEqual(d_eng.registry.get("lead_designer").model, "auto/glm-5.4")

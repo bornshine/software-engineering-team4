@@ -751,10 +751,16 @@ def _build_architecture_view(
         "arbitration_count": len(arbitration_out),
     }
 
+    is_backfill = bool(arch.get("backfill")) or str(arch.get("source") or "") == "legacy_backfill"
     return {
         "schema_version": ARCH_VIEW_SCHEMA,
         "source": str(arch.get("source") or "unknown"),
         "arch_schema_version": str(arch.get("schema_version") or ""),
+        # v6.1: legacy display-only backfill must be clearly distinguishable from an
+        # executable (LLM / deterministic v6) architecture plan in the UI.
+        "backfill": is_backfill,
+        "executable": not is_backfill,
+        "backfill_mode": "visual_only" if is_backfill else None,
         "strategy_summary": str(arch.get("strategy_summary") or ""),
         "project_id": str(project_id or ""),
         "spec_version": str(spec_version or ""),

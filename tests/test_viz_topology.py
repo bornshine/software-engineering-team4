@@ -691,6 +691,9 @@ class TestArchitectureTopology(_EngineCase):
                 "schema_version",
                 "source",
                 "arch_schema_version",
+                "backfill",
+                "executable",
+                "backfill_mode",
                 "strategy_summary",
                 "project_id",
                 "spec_version",
@@ -714,6 +717,10 @@ class TestArchitectureTopology(_EngineCase):
         self.assertEqual(a["strategy_summary"], _arch_plan()["strategy_summary"])
         self.assertIsNone(a["fallback_reason"])
         self.assertEqual(a["risks"], ["风险1", "风险2"])
+        # v6.1 旧项目只读回填标记：正常 LLM 规划为 False/None（前端不显示只读横幅）。
+        self.assertIs(a["backfill"], False)
+        self.assertIs(a["executable"], True)
+        self.assertIsNone(a["backfill_mode"])
 
         modules = a["modules"]
         self.assertEqual([m["module_id"] for m in modules], ["M01", "M02", "M03"])
@@ -1420,6 +1427,149 @@ class TestArchitectureTopology(_EngineCase):
         detail = f"node={node}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         self.assertEqual(proc.returncode, 0, detail)
         self.assertIn("arch_viz_frontend_ok", proc.stdout, detail)
+
+    # -- v6.1 legacy backfill markers + planning UI (旧项目按需补齐模块化 DAG) ------
+    def test_architecture_backfill_markers_for_legacy_plans(self) -> None:
+        session = self._projected_session()
+        # 正常 LLM 规划：不是回填视图。
+        normal = self._arch(session)
+        self.assertIs(normal["backfill"], False)
+        self.assertIs(normal["executable"], True)
+        self.assertIsNone(normal["backfill_mode"])
+        # source=legacy_backfill + backfill=True → 只读诊断视图标记。
+        legacy_plan = _arch_plan()
+        legacy_plan["source"] = "legacy_backfill"
+        legacy_plan["backfill"] = True
+        view = self._arch(session, plan=legacy_plan)
+        self.assertIs(view["backfill"], True)
+        self.assertIs(view["executable"], False)
+        self.assertEqual(view["backfill_mode"], "visual_only")
+        self.assertEqual(view["source"], "legacy_backfill")
+        # 仅 source=legacy_backfill（缺 backfill 字段）也应识别。
+        only_source = _arch_plan()
+        only_source["source"] = "legacy_backfill"
+        view2 = self._arch(session, plan=only_source)
+        self.assertIs(view2["backfill"], True)
+        self.assertIs(view2["executable"], False)
+        self.assertEqual(view2["backfill_mode"], "visual_only")
+        # 仅 backfill=True（source=llm）也应识别。
+        only_flag = _arch_plan()
+        only_flag["backfill"] = True
+        view3 = self._arch(session, plan=only_flag)
+        self.assertIs(view3["backfill"], True)
+        self.assertIs(view3["executable"], False)
+        self.assertEqual(view3["backfill_mode"], "visual_only")
+        # 回填标记不改变旧拓扑字段与模块/任务投影。
+        self.assertEqual([m["module_id"] for m in view["modules"]], ["M01", "M02", "M03"])
+        self.assertEqual(view["stats"]["tasks_total"], normal["stats"]["tasks_total"])
+        self.assertEqual(view["stats"]["xintegr_total"], normal["stats"]["xintegr_total"])
+
+    def test_architecture_frontend_planning_assets_and_state_machine(self) -> None:
+        app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+        styles_css = (REPO_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+        index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        node_test = (REPO_ROOT / "tests" / "test_arch_viz_frontend.mjs").read_text(encoding="utf-8")
+
+        # 旧架构视图（round-1）与旧拓扑渲染仍在。
+        for needle in (
+            "function renderArchitecture(",
+            "function buildArchitectureHtml(",
+            "function renderTopology(",
+            "function renderDag(",
+            "data-dag-view=\"architecture\"",
+        ):
+            self.assertIn(needle, app_js + index_html)
+
+        # 旧项目 planning 占位 / 自动触发 / 轮询 / 只读横幅 / 禁用提示。
+        for needle in (
+            "function normalizePlanning(",
+            "function resolveArchPlanUi(",
+            "function buildArchPlanStateHtml(",
+            "function buildArchPlanNoticeHtml(",
+            "function buildArchReadonlyBannerHtml(",
+            "function archPlanActivateProject(",
+            "function archPlanAfterRefresh(",
+            "function archPlanEnsurePoll(",
+            "function archPlanTrigger(",
+            "function archPlanRetry(",
+            "function bindArchPlanActions(",
+            "function archPlanTestSetContext(",
+            "archPlanDeps.post",
+            "/architecture/plan",
+            "ARCH_PLAN_POLL_MS = 2500",
+            "ARCH_PLAN_POLL_MAX_TICKS = 240",
+            "data-arch-plan-state",
+            "data-arch-plan-retry",
+            "data-arch-readonly",
+            'class="arch-plan-notice"',
+            "backfill_mode",
+            "arch.executable === false",
+            "executable: typeof raw.executable === \"boolean\"",
+            "archPlanSyncTopology(topologyMeta)",
+            "archPlanAfterRefresh(reqPid)",
+        ):
+            self.assertIn(needle, app_js, f"frontend/app.js missing {needle!r}")
+        for needle in (
+            "archPlanActivateProject(reqPid)",
+            "if (reqPid !== currentProjectId) return;",
+        ):
+            self.assertIn(needle, app_js, f"frontend/app.js missing {needle!r}")
+
+        # 占位/横幅/禁用提示样式（追加在旧样式之后，不影响旧规则）。
+        for needle in (
+            ".arch-plan-wrap",
+            ".arch-plan-state",
+            ".arch-plan-spinner",
+            ".arch-plan-retry",
+            ".arch-plan-notice",
+            ".arch-plan-notice-badge",
+            ".arch-readonly-banner",
+            ".arch-plan-wrap .arch-plan-state",
+        ):
+            self.assertIn(needle, styles_css, f"frontend/styles.css missing {needle!r}")
+        # 视图占位只使用原生 JS，无外部依赖。
+        for forbidden in ("https://cdn", "http://cdn", "unpkg.com", "cdn.jsdelivr.net", "import React"):
+            self.assertNotIn(forbidden, app_js)
+
+        # Node 状态机断言（假 DOM 驱动 renderDagView/renderArchitecture）必须存在。
+        for needle in (
+            "planning / 旧项目按需补齐模块化 DAG",
+            "auto: missing+can_generate issues exactly one POST",
+            "auto: ready topology → module-map architecture view rendered automatically",
+            "planning: existing planning state shows placeholder (no old topology flash)",
+            "failed: error text + 重试规划 button visible",
+            "retry: click posts {force:true}",
+            "retry: polling stops after failed status",
+            "post-error: failed placeholder shows thrown error message",
+            "fast-ready: architecture view rendered right after POST returns ready",
+            "visual_only: readonly banner present",
+            "visual_only: banner shows exact copy",
+            "markers: executable=false view renders readonly banner",
+            "markers: normal executable architecture has no readonly banner",
+            "disabled: legacy topology markup rendered as fallback",
+            "legacy: old topology rendered",
+            "switch: activating another project clears old poll timer",
+            "switch: stale pid auto-trigger/retry rejected (no POST for old project)",
+            "switch: previously auto-attempted project is not auto-POSTed again on revisit",
+            "timeout: polling bounded by ARCH_PLAN_POLL_MAX_TICKS",
+        ):
+            self.assertIn(needle, node_test, f"test_arch_viz_frontend.mjs missing {needle!r}")
+
+        # Node harness 全量执行（含 round-1 架构视图 + round-2 planning 状态机）。
+        node = _arch_node()
+        proc = subprocess.run(
+            [node, str(ARCH_FRONTEND_TEST)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+        )
+        detail = f"node={node}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        self.assertEqual(proc.returncode, 0, detail)
+        self.assertIn("arch_viz_frontend_ok", proc.stdout, detail)
+        self.assertIn("(592 checks)", proc.stdout, detail)
 
 
 if __name__ == "__main__":

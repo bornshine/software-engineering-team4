@@ -60,9 +60,16 @@ from .contract_validator import validate_handoff_bundle
 from .cpm import compute_cpm, dispatch_priority_key
 from . import descoping as descoping_mod
 from .architecture_compiler import compile_architecture, xintegr_node_ids
+from .architecture_backfill import build_backfill_architecture, is_backfill_plan
+from .architect_registry import (
+    ArchitectModelRegistry,
+    CompositeOrchestratorRegistry,
+    build_architect_client,
+)
 from .architecture_planner import (
     ARCH_SCHEMA_VERSION,
     ArchitecturePlanResult,
+    architecture_hash,
     build_architecture_directive,
     load_architecture,
     normalize_arch_config,
@@ -233,6 +240,15 @@ class OrchestratorEngine:
         self.store = StateStore(state_root, self.guard)
         self.workspace_mgr = WorkspaceManager(workspace_root, self.store)
         self.qa_registry = QaModelRegistry(self.config, state_root=state_root, force_mock=force_mock)
+        # v6.1: the DAG architect is a first-class orchestrator model role
+        # (ROLE_DAG_ARCHITECT), selected from the unified model pool independently
+        # of the QA verifier and of L3 execution workers.
+        self.arch_registry = ArchitectModelRegistry(self.config, state_root=state_root, force_mock=force_mock)
+        # v6.1: one hot-switchable orchestrator surface exposing BOTH model roles
+        # (independent QA verifier + DAG architect) to the Studio model centre and
+        # the L1 -> L2 model-library/pool sync.  QA and architect stay separate
+        # registries/slots underneath so either can be switched independently.
+        self.orchestrator_registry = CompositeOrchestratorRegistry(self.qa_registry, self.arch_registry)
 
         template_paths = list(self.config.get("execution_templates") or [])
         if self.config.get("execution_demo"):
@@ -248,6 +264,9 @@ class OrchestratorEngine:
         self._sse_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._runtime_status: Dict[str, Dict[str, Any]] = {}
         self.job_runner = OrchestrationJobRunner(self, state_root / "orchestration_jobs")
+        # v6.1: per-project architecture backfill/planning status (display-only legacy
+        # backfill never touches execution state).  Guarded by self._lock.
+        self._arch_runs: Dict[str, Dict[str, Any]] = {}
 
     def _init_channel(self, state_root: Path) -> ExecutionChannel:
         remote_cfg = self.config.get("execution_remote")
@@ -392,6 +411,17 @@ class OrchestratorEngine:
     def test_qa_model_connection(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self.qa_registry.test_connection(payload)
 
+    # v6.1: DAG architect (ROLE_DAG_ARCHITECT) model-settings accessors.  Kept
+    # separate from QA accessors so existing QA-only callers keep their contract.
+    def get_architect_model_settings(self) -> Dict[str, Any]:
+        return self.arch_registry.get_settings_snapshot()
+
+    def update_architect_model_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.arch_registry.apply_settings(payload)
+
+    def test_architect_model_connection(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.arch_registry.test_connection(payload)
+
     # -----------------------------------------------------------------------
     # E1/E8 Control Sidecar Persistence
     # -----------------------------------------------------------------------
@@ -438,18 +468,217 @@ class OrchestratorEngine:
         return load_architecture(self._architecture_path(project_id))
 
     def _get_architecture(self, project_id: str, spec_version: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Return the arch-plan/v1 dict for this project/spec, or None for legacy projects."""
+        """Return the executable arch-plan/v1 dict for this project/spec, or None.
+
+        Legacy *display-only* backfill plans (``source=legacy_backfill``) are never
+        returned here: every execution path (E1 grouping, XINTEG checkpoints,
+        descoping, CPM overrides) must keep using the legacy task graph untouched.
+        """
         rec = self._architecture_record(project_id)
         if not rec:
             return None
         plan = rec.get("plan")
         if not isinstance(plan, dict):
             return None
+        if is_backfill_plan(plan):
+            return None
         if spec_version is not None:
             rec_spec = str((rec.get("meta") or {}).get("spec_version") or "")
             if rec_spec and rec_spec != str(spec_version):
                 return None
         return plan
+
+    def _session_has_plannable_tasks(self, session: SessionState) -> bool:
+        for task in session.tasks.values():
+            kind = str(getattr(getattr(task, "kind", ""), "value", getattr(task, "kind", "")) or "").upper()
+            tid = str(getattr(task, "task_id", "") or "").upper()
+            if kind == "XINTEG" or tid.startswith("XINTEG-"):
+                continue
+            return True
+        return False
+
+    def _backfill_plan_is_fresh(self, plan: Dict[str, Any], session: SessionState) -> bool:
+        plan_ids = {
+            str(t.get("task_id"))
+            for t in (plan.get("tasks") or [])
+            if isinstance(t, dict) and t.get("task_id")
+        }
+        live_ids = {
+            str(tid)
+            for tid, task in session.tasks.items()
+            if str(getattr(getattr(task, "kind", ""), "value", getattr(task, "kind", "")) or "").upper()
+            not in ("XINTEG",)
+            and not str(tid).upper().startswith("XINTEG-")
+        }
+        return plan_ids == live_ids
+
+    def _get_architecture_display(
+        self, project_id: str, spec_version: Optional[str] = None, *, persist: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Return ``{plan, meta, backfill}`` for *visualisation* only.
+
+        - Real arch-plan/v1 (LLM or deterministic) → returned as-is.
+        - Legacy project without any arch plan → derived display-only backfill plan
+          (``backfill=True``). Pure reads (GET topology / architecture / overview)
+          must never write to the project state dir; only an explicit planning
+          trigger (``persist=True`` from ``start_architecture_planning``) caches it.
+        - Legacy backfill is rebuilt when the live task set changes.
+        Must be called with ``self._lock`` held.
+        """
+        session = self.store.load_session(project_id)
+        if session is None:
+            return None
+        rec = self._architecture_record(project_id) or {}
+        plan = rec.get("plan") if isinstance(rec.get("plan"), dict) else None
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+        if plan is not None and spec_version is not None:
+            rec_spec = str((meta or {}).get("spec_version") or "")
+            if rec_spec and rec_spec != str(spec_version):
+                plan = None
+        if plan is not None and not is_backfill_plan(plan):
+            return {"plan": plan, "meta": meta or {}, "backfill": False}
+        if plan is not None and is_backfill_plan(plan) and self._backfill_plan_is_fresh(plan, session):
+            return {"plan": plan, "meta": meta or {}, "backfill": True}
+        if not self._session_has_plannable_tasks(session):
+            return None
+        try:
+            bundle = self._get_bundle(session)
+        except Exception:
+            bundle = None
+        result = build_backfill_architecture(session, bundle)
+        result.meta["spec_version"] = session.spec_version
+        result.meta["project_id"] = project_id
+        if persist:
+            save_architecture(self._architecture_path(project_id), result)
+        return {"plan": result.plan, "meta": result.meta, "backfill": True}
+
+    def _arch_registry_mode(self) -> str:
+        try:
+            return str(self.arch_registry.get_arch_spec().get("effective_mode") or "off")
+        except Exception:
+            return "off"
+
+    def get_architecture_status(self, project_id: str) -> Dict[str, Any]:
+        """Planning/display state contract consumed by the studio UI (``planning`` key).
+
+        Shape: ``{status, planning, architecture_enabled, can_generate, error,
+        backfill_mode, source, fallback_reason, model, provider, mode,
+        started_at, finished_at}``.
+        """
+        with self._lock:
+            session = self._load_session(project_id)
+            spec = session.spec_version
+            real = self._get_architecture(project_id, spec)
+            run = dict(self._arch_runs.get(project_id) or {})
+            tasks_exist = self._session_has_plannable_tasks(session)
+            reg_enabled = bool(self.arch_registry.can_generate())
+            reg_mode = self._arch_registry_mode()
+            base: Dict[str, Any] = {
+                "status": "missing",
+                "planning": False,
+                "architecture_enabled": bool(reg_enabled or tasks_exist),
+                "can_generate": bool(tasks_exist or reg_enabled),
+                "error": None,
+                "backfill_mode": None,
+                "source": None,
+                "fallback_reason": None,
+                "model": None,
+                "provider": None,
+                "mode": reg_mode if reg_enabled else "off",
+                "started_at": run.get("started_at"),
+                "finished_at": run.get("finished_at"),
+            }
+            if real is not None:
+                rec_meta = (self._architecture_record(project_id) or {}).get("meta") or {}
+                fallback = real.get("fallback_reason") or rec_meta.get("fallback_reason")
+                base.update(
+                    {
+                        "status": "ready",
+                        "planning": False,
+                        "source": str(real.get("source") or rec_meta.get("source") or ""),
+                        "fallback_reason": fallback,
+                        "model": rec_meta.get("model"),
+                        "provider": rec_meta.get("provider"),
+                        "mode": "fallback" if fallback else ("mock" if str(rec_meta.get("model") or "").lower().startswith("mock") else "llm"),
+                    }
+                )
+                return base
+            display = self._get_architecture_display(project_id, spec)
+            if display is not None and display.get("backfill"):
+                dmeta = display.get("meta") or {}
+                base.update(
+                    {
+                        "status": "ready",
+                        "planning": False,
+                        "backfill_mode": "visual_only",
+                        "source": "legacy_backfill",
+                        "fallback_reason": None,
+                        "model": None,
+                        "provider": None,
+                        "mode": "backfill",
+                        "started_at": run.get("started_at"),
+                        "finished_at": run.get("finished_at") or dmeta.get("created_at"),
+                    }
+                )
+                return base
+            if run.get("status") == "planning":
+                base.update({"status": "planning", "planning": True})
+                return base
+            if run.get("status") == "failed":
+                base.update({"status": "failed", "error": run.get("error") or "架构规划失败"})
+                return base
+            if not tasks_exist and reg_enabled:
+                # Planner is enabled but this project has no task baseline yet; the UI
+                # shows a retry-able failure instead of silently falling back.
+                base.update(
+                    {
+                        "status": "failed",
+                        "planning": False,
+                        "error": "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。",
+                    }
+                )
+                return base
+            return base
+
+    def start_architecture_planning(self, project_id: str, *, force: bool = False) -> Dict[str, Any]:
+        """Ensure a displayable modular architecture exists for ``project_id``.
+
+        Legacy projects (tasks exist, no arch plan) get a synchronous, read-only
+        backfill (fast: derived from existing tasks + GDD interaction matrix). Real
+        LLM planning only happens when a project is initialised/imported in v6 mode
+        (``_init_new_project``); it is never re-run against a live legacy session.
+        Idempotent: repeated calls and ``force`` return the current status.
+        """
+        with self._lock:
+            session = self._load_session(project_id)
+            spec = session.spec_version
+            run = self._arch_runs.setdefault(project_id, {})
+            real = self._get_architecture(project_id, spec)
+            if real is not None:
+                return self.get_architecture_status(project_id)
+            if run.get("status") == "planning":
+                return self.get_architecture_status(project_id)
+            if self._session_has_plannable_tasks(session):
+                run["status"] = "ready"
+                run["started_at"] = run.get("started_at") or utc_now_iso()
+                run["finished_at"] = utc_now_iso()
+                run["error"] = None
+                try:
+                    display = self._get_architecture_display(project_id, spec, persist=True)
+                except Exception as exc:  # pragma: no cover - defensive
+                    run["status"] = "failed"
+                    run["error"] = self.guard.redact_text(str(exc))
+                    return self.get_architecture_status(project_id)
+                if display is None:
+                    run["status"] = "failed"
+                    run["error"] = "无法从当前任务与策划案回填模块化架构。"
+                return self.get_architecture_status(project_id)
+            if self.arch_registry.can_generate():
+                run["status"] = "failed"
+                run["started_at"] = run.get("started_at") or utc_now_iso()
+                run["finished_at"] = utc_now_iso()
+                run["error"] = "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。"
+            return self.get_architecture_status(project_id)
 
     def _descoping_state(self, project_id: str, spec_version: Optional[str] = None) -> Dict[str, Any]:
         # descoping.load_state/save_state resolve paths as
@@ -493,10 +722,16 @@ class OrchestratorEngine:
         cfg = normalize_arch_config(self.config)
         if str(cfg.get("mode") or "off").lower() == "off":
             return None
+        planner_cfg = self.arch_registry.get_planner_config()
+        if str(planner_cfg.get("mode") or "off").lower() == "off":
+            planner_cfg = dict(cfg)
+        spec = self.arch_registry.get_arch_spec()
+        arch_client = build_architect_client(spec)
         result = plan_architecture(
             bundle,
             {t.task_id: t for t in graph.tasks},
-            config=self.config,
+            config=planner_cfg,
+            client=arch_client,
             is_mock=self.is_mock_mode(),
         )
         compiled = compile_architecture(
@@ -655,25 +890,32 @@ class OrchestratorEngine:
             }
 
     def get_architecture(self, project_id: str) -> Dict[str, Any]:
-        """Return the persisted v6 module architecture plan (or enabled=False in legacy mode)."""
+        """Return the module architecture plan (real arch plan, or legacy backfill for display)."""
         with self._lock:
             session = self._load_session(project_id)
-            plan = self._get_architecture(project_id, session.spec_version)
-            record = self._architecture_record(project_id) or {}
-            if plan is None:
+            real = self._get_architecture(project_id, session.spec_version)
+            display = self._get_architecture_display(project_id, session.spec_version)
+            if display is None:
                 return {
                     "project_id": project_id,
                     "spec_version": session.spec_version,
                     "enabled": False,
+                    "executable": False,
+                    "backfill": False,
                     "plan": None,
                     "meta": None,
                 }
+            plan = display["plan"]
+            backfill = bool(display.get("backfill"))
             return {
                 "project_id": project_id,
                 "spec_version": session.spec_version,
                 "enabled": True,
+                "executable": real is not None,
+                "backfill": backfill,
+                "backfill_mode": "visual_only" if backfill else None,
                 "plan": plan,
-                "meta": record.get("meta") or {},
+                "meta": display.get("meta") or {},
             }
 
     def decide_descoping(
@@ -757,14 +999,19 @@ class OrchestratorEngine:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
             state = self._load_e1_e8_state(session, bundle)
-            arch_rec = self._get_architecture(project_id, session.spec_version)
+            arch_display = self._get_architecture_display(project_id, session.spec_version)
+            arch_rec = arch_display["plan"] if arch_display is not None else None
+            arch_is_backfill = bool(arch_display.get("backfill")) if arch_display is not None else False
             desc_state = self._descoping_state(project_id, session.spec_version)
             architecture_view = None
             if arch_rec is not None:
                 plan = arch_rec
-                arch_meta = (self._architecture_record(project_id) or {}).get("meta") or {}
+                arch_meta = arch_display.get("meta") or {}
                 architecture_view = {
                     "enabled": True,
+                    "executable": not arch_is_backfill,
+                    "backfill": arch_is_backfill,
+                    "backfill_mode": "visual_only" if arch_is_backfill else None,
                     "schema_version": plan.get("schema_version"),
                     "architecture_hash": plan.get("architecture_hash"),
                     "meta": arch_meta,
@@ -775,8 +1022,8 @@ class OrchestratorEngine:
                     "modules": [
                         {
                             "module_id": m.get("module_id"),
-                            "name": m.get("name"),
-                            "kind": m.get("kind"),
+                            "name": m.get("name") or m.get("title"),
+                            "kind": m.get("kind") or ("backfill" if arch_is_backfill else None),
                             "task_ids": list(m.get("task_ids") or []),
                         }
                         for m in (plan.get("modules") or [])

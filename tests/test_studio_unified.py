@@ -256,12 +256,18 @@ class TestUnifiedStudio(unittest.TestCase):
         self.assertEqual(link["sync_status"], "ALIGNED")
 
     def test_s3_decoupled_qa_registry_only(self) -> None:
-        # 确认 Studio 仅向 L1 模型配置页注入 L2 独立的 QaModelRegistry（不含任何生产工种 Worker）
-        self.assertIs(self.d_engine._orch_registry, self.o_engine.qa_registry)
+        # v6.1: Studio 向 L1 模型配置页注入的是 L2 复合注册表——只包含两个编排侧
+        # 角色（独立 QA 验收官 + DAG 架构师），仍不包含任何 L3 生产工种 Worker；
+        # QA 仍保留独立的 qa_registry（供 /api/settings/qa-model 使用）。
+        self.assertIs(self.d_engine._orch_registry, self.o_engine.orchestrator_registry)
+        self.assertIs(self.o_engine.orchestrator_registry.qa_registry, self.o_engine.qa_registry)
+        self.assertIs(self.o_engine.orchestrator_registry.arch_registry, self.o_engine.arch_registry)
         code, snap = _http_json(f"{self.base}/deliberation/api/settings/orchestrator-workers")
         self.assertEqual(code, 200, snap)
-        self.assertEqual(snap["layer"], "orchestrator_qa_only")
-        self.assertEqual(list(snap["roles"].keys()), ["ROLE_QA_INTEG"])
+        self.assertEqual(snap["layer"], "orchestrator")
+        self.assertEqual(
+            sorted(snap["roles"].keys()), ["ROLE_DAG_ARCHITECT", "ROLE_QA_INTEG"]
+        )
         self.assertTrue(snap["force_mock"])
 
 

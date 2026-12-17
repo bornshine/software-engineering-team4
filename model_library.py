@@ -74,6 +74,10 @@ ORCHESTRATOR_ROLE_SLOT_MAP: Dict[str, str] = {
     "ROLE_ART_2D": "creative",
     "ROLE_AUDIO": "fast_utility",
     "ROLE_QA_INTEG": "vision_qa",
+    # v6.1: the modular-DAG architect is a first-class L2 orchestrator worker;
+    # without this entry the model-library mode never exposed the role in the
+    # model center / "expand workers" path.
+    "ROLE_DAG_ARCHITECT": "architect",
 }
 
 # 第三层（执行层 · 执行/验收/分派/合流） -> 5 档槽位映射
@@ -798,6 +802,19 @@ ORCHESTRATOR_ROUTING_ROLES: List[Dict[str, Any]] = [
         "prefer_cli": True,
         "avoid_same_vendor_as": ["exec::producer:system", "exec::producer:narrative", "lead_designer"],
     },
+    {
+        # v6 模块化 DAG 架构师：编排层角色，负责读策划案后自主拆分模块/小任务/跨模块关联；
+        # 与独立 QA 验收官（ROLE_QA_INTEG）分槽位、分模型、可单独热切换。
+        "key": "orch::ROLE_DAG_ARCHITECT",
+        "role_id": "ROLE_DAG_ARCHITECT",
+        "layer": "orchestrator",
+        "group": "L2 · 编排与独立验收",
+        "label": "DAG 架构师（模块化拆分与跨模块联调编排）",
+        "prefer_tags": ["architect", "code", "review"],
+        "prefer_cli": False,
+        "prefer_api": True,
+        "avoid_same_vendor_as": ["lead_designer"],
+    },
 ]
 
 EXECUTION_ROUTING_ROLES: List[Dict[str, Any]] = [
@@ -1212,6 +1229,9 @@ def resolve_all_layer_routing(
         prefer_tags = list(role_meta.get("prefer_tags") or [])
         require_fast = bool(role_meta.get("require_fast")) or strategy == "speed_first"
         prefer_cli = bool(role_meta.get("prefer_cli"))
+        # v6：DAG 架构师需要长上下文 + 严格 JSON 结构化输出，优先走 API 模型；
+        # 其余角色不设 prefer_api，评分与旧版完全一致。
+        prefer_api = bool(role_meta.get("prefer_api"))
 
         scored: List[Tuple[float, int, str, Dict[str, Any]]] = []
         for m in chat_enabled:
@@ -1223,6 +1243,8 @@ def resolve_all_layer_routing(
             if strategy == "cli_first":
                 score += 14.0 if is_cli else 0.0
             elif prefer_cli and is_cli:
+                score += 4.5
+            elif prefer_api and not is_cli:
                 score += 4.5
             if require_fast:
                 score += 12.0 if "fast" in m_tags else (-6.0 if not is_cli else -3.0)
@@ -1731,7 +1753,12 @@ class ModelPoolStore:
             row_map = {r["role_id"]: r for r in routing if r["layer"] in ("orchestrator", "execution")}
             qa_row = row_map.get("ROLE_QA_INTEG")
             qa_src = by_id.get(qa_row["model_id"]) if qa_row and qa_row.get("model_id") else None
-            return [self._entry_to_agent_spec(qa_src, "ROLE_QA_INTEG")]
+            arch_row = row_map.get("ROLE_DAG_ARCHITECT")
+            arch_src = by_id.get(arch_row["model_id"]) if arch_row and arch_row.get("model_id") else None
+            return [
+                self._entry_to_agent_spec(qa_src, "ROLE_QA_INTEG"),
+                self._entry_to_agent_spec(arch_src, "ROLE_DAG_ARCHITECT"),
+            ]
 
     def expand_execution_roster(
         self,

@@ -283,6 +283,10 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.get_qa_model_settings())
                 return
 
+            if path == "/api/settings/architect-model":
+                self._send_json(200, engine.get_architect_model_settings())
+                return
+
             if path == "/api/engine-plugins":
                 from engine_plugins.registry import get_engine_plugin_registry
 
@@ -348,20 +352,29 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                     bundle = engine._get_bundle(session)
                 except Exception:
                     bundle = None
-                arch_plan = engine._get_architecture(pid, getattr(session, "spec_version", None))
+                spec_version = getattr(session, "spec_version", None)
+                # v6.1: topology is a visualisation surface, so it reads the *display*
+                # plan (real architecture OR read-only legacy backfill).  Execution
+                # paths keep using _get_architecture (real plans only).
+                arch_display = engine._get_architecture_display(pid, spec_version)
+                arch_plan = arch_display.get("plan") if arch_display is not None else None
+                is_backfill = bool(arch_display.get("backfill")) if arch_display is not None else False
                 desc_state = (
-                    engine._descoping_state(pid, getattr(session, "spec_version", None)) if arch_plan else None
+                    engine._descoping_state(pid, spec_version)
+                    if arch_plan is not None and not is_backfill
+                    else None
                 )
-                self._send_json(
-                    200,
-                    build_project_topology(
-                        session,
-                        bundle,
-                        overview,
-                        architecture=arch_plan,
-                        descoping=desc_state,
-                    ),
+                topo = build_project_topology(
+                    session,
+                    bundle,
+                    overview,
+                    architecture=arch_plan,
+                    descoping=desc_state,
                 )
+                # Sibling key: polling/auto-plan contract consumed by the architecture
+                # view (pending → planning → ready/failed, visual_only backfill, retry).
+                topo["planning"] = engine.get_architecture_status(pid)
+                self._send_json(200, topo)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/architecture", path)
@@ -457,6 +470,24 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/settings/qa-model/test":
                 self._send_json(200, engine.test_qa_model_connection(body))
+                return
+
+            if path == "/api/settings/architect-model":
+                self._send_json(200, engine.update_architect_model_settings(body))
+                return
+            if path == "/api/settings/architect-model/test":
+                self._send_json(200, engine.test_architect_model_connection(body))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/architecture/plan", path)
+            if m:
+                # Ensure/refresh the modular architecture for the project.  Legacy
+                # projects get a synchronous display-only backfill; v6 projects are
+                # planned at initialisation and this call is an idempotent status probe.
+                self._send_json(
+                    200,
+                    engine.start_architecture_planning(m.group(1), force=bool(body.get("force", False))),
+                )
                 return
 
             if path == "/api/projects/load":

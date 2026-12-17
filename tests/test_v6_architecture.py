@@ -508,9 +508,14 @@ class EngineArchitectureV6Tests(unittest.TestCase):
 
 
 class LegacyWithoutArchitectureTests(unittest.TestCase):
-    """Architecture disabled: old graph/E1/topology path stays intact (no XINTEG, no arch view)."""
+    """Architecture disabled: old graph/E1/descoping path stays intact.
 
-    def test_legacy_mode_is_unchanged(self):
+    v6.1: the *display* surface now derives a read-only legacy backfill so old
+    projects still get the modular DAG view; execution paths must keep using
+    ``_get_architecture`` (real plans only), so no XINTEG/E1/descoping change.
+    """
+
+    def test_legacy_execution_unchanged_and_display_backfill_is_readonly(self):
         tmp = Path(tempfile.mkdtemp(prefix="rjgc_v6_legacy_"))
         try:
             ch = InMemoryExecutionChannel(blob_root=tmp / "blobs")
@@ -528,21 +533,45 @@ class LegacyWithoutArchitectureTests(unittest.TestCase):
             eng = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=ch)
             sess, _mode = eng.load_project(FIXTURE_V2, auxiliary_mode="compat", force_new_project=True)
             pid = sess.project_id
+            # v6.1 display surface: legacy project gets a read-only backfill plan ...
             arch = eng.get_architecture(pid)
-            self.assertFalse(arch["enabled"])
-            self.assertIsNone(arch["plan"])
+            self.assertTrue(arch["enabled"])
+            self.assertFalse(arch["executable"])  # not an executable architecture
+            self.assertTrue(arch["backfill"])
+            self.assertEqual(arch["backfill_mode"], "visual_only")
+            # The backfill reuses the arch-plan/v1 envelope and is tagged read-only.
+            self.assertEqual(arch["plan"]["schema_version"], "arch-plan/v1")
+            self.assertTrue(arch["plan"]["backfill"])
+            self.assertEqual(arch["plan"]["source"], "legacy_backfill")
+            self.assertEqual(arch["meta"]["schema_version"], "arch-meta/v1")
+            self.assertEqual(arch["meta"]["source"], "legacy_backfill")
+            # ... while the execution path still has NO architecture plan at all.
+            self.assertIsNone(eng._get_architecture(pid))
             session = eng.get_session(pid)
             self.assertEqual(len(session.tasks), 12)  # 8 production + TECH + 2 INTEG + QA-FINAL
             self.assertFalse(any(t.startswith("XINTEG-") for t in session.tasks))
             self.assertEqual(session.tasks["QA-FINAL"].depends_on, ["INTEG-GDD-M01", "INTEG-GDD-M02"])
             bundle = eng._get_bundle(session)
             overview = eng.get_execution_overview(pid)
+            # Direct legacy topology build (no architecture passed) is unchanged ...
             topo = build_project_topology(
                 session, bundle, overview,
                 architecture=None, descoping=eng.get_descoping(pid)["state"],
             )
             self.assertNotIn("architecture", topo)
             self.assertEqual(len(topo["groups"]), 3)  # TG-BOOTSTRAP-TECH + TG-GDD-M01 + TG-GDD-M02
+            # ... and the display projection built from the backfill is flagged read-only.
+            display = eng._get_architecture_display(pid)
+            self.assertTrue(display["backfill"])
+            topo_view = build_project_topology(
+                session, bundle, overview,
+                architecture=display["plan"],
+                descoping=eng.get_descoping(pid)["state"],
+            )
+            self.assertTrue(topo_view["architecture"]["backfill"])
+            self.assertFalse(topo_view["architecture"]["executable"])
+            self.assertEqual(topo_view["architecture"]["backfill_mode"], "visual_only")
+            self.assertEqual(len(topo_view["groups"]), 3)  # groups stay execution-derived
             with self.assertRaises(OrchestratorError) as ctx:
                 eng.request_descoping(pid, {"available_hours": 1, "estimated_remaining_hours": 9})
             self.assertEqual(ctx.exception.code, "ERR_ARCH_DISABLED")
