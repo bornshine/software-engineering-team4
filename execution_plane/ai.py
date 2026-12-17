@@ -70,14 +70,18 @@ MAX_CALL_ATTEMPTS = 3
 DEFAULT_MAGPIE_REASONING_EFFORT = "none"
 #: 裁剪后的 context 仍可能触发模型超产（实测 89k 字符），给足上限避免撞 length 截断。
 DEFAULT_MAGPIE_MAX_TOKENS = 49152
-DEFAULT_STREAM_IDLE_TIMEOUT = 60
-#: 推理失控中止：首包后若这么久仍只有 reasoning、没有 content，立即中止并换成员重试。
-#: 取 120s 而不是 30-45s：慢模型（mimo-v2.6-flash 等）在 40s 时 reasoning 仍在正常增长，
-#: 过早中止会误杀可用模型；而路由组命中不支持 none 的成员时 reasoning 会持续几百秒，
-#: 120s 足够区分「慢」与「失控」，且仍在 240s 总超时之内。真正的卡死由停滞窗口快速触发。
-DEFAULT_REASONING_GUARD_SECONDS = 120
-#: 停滞窗口：reasoning 已产出但这么多秒内字符数不再增长、且 content 仍为空 → 判定失控。
-DEFAULT_REASONING_STALL_SECONDS = 20
+#: 流式空闲超时：这么久收不到任何 chunk 才按 timeout 处理。
+DEFAULT_STREAM_IDLE_TIMEOUT = 120
+#: 推理失控中止：首包后若这么久仍只有 reasoning、没有 content，才中止并换成员重试。
+#: 强模型（deepseek-v4-pro / qwen3.8-max）在 90s 内只产出 15k~26k 字符 reasoning 属正常，
+#: 90s 会大面积误杀并降级到便宜模型；取 240s（< 默认 timeout_sec=300）给足推理预算，
+#: 真正卡死仍由 stall 窗口快速触发。可用环境变量覆盖。
+DEFAULT_REASONING_GUARD_SECONDS = 240
+#: 停滞窗口：这么久内「没有任何 chunk」才判定卡死/空转。
+#: 取 45s：慢但正常的推理会持续吐 chunk，20s 会把「稍慢」误判成停滞。
+DEFAULT_REASONING_STALL_SECONDS = 45
+#: 非法模型 JSON 诊断时保留的 content 头部字符数。
+CONTENT_HEAD_CHARS = 500
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible", "magpie"}
 CLI_PROVIDERS = {"agy-cli", "codex-cli", "claude-cli", "gemini-cli"}
@@ -151,7 +155,8 @@ def default_max_tokens() -> int:
 
 
 def default_stream_idle_timeout() -> int:
-    return _env_positive_int("SE_EXEC_AI_STREAM_IDLE_TIMEOUT", DEFAULT_STREAM_IDLE_TIMEOUT)
+    value = _env_positive_int("SE_EXEC_AI_STREAM_IDLE_TIMEOUT", DEFAULT_STREAM_IDLE_TIMEOUT)
+    return min(value, MAX_CALL_TIMEOUT)
 
 
 def default_stream_enabled() -> bool:
@@ -160,11 +165,13 @@ def default_stream_enabled() -> bool:
 
 
 def default_reasoning_guard_seconds() -> int:
-    return _env_positive_int("SE_EXEC_AI_REASONING_GUARD_SEC", DEFAULT_REASONING_GUARD_SECONDS)
+    value = _env_positive_int("SE_EXEC_AI_REASONING_GUARD_SEC", DEFAULT_REASONING_GUARD_SECONDS)
+    return min(value, MAX_CALL_TIMEOUT)
 
 
 def default_reasoning_stall_seconds() -> int:
-    return _env_positive_int("SE_EXEC_AI_REASONING_STALL_SEC", DEFAULT_REASONING_STALL_SECONDS)
+    value = _env_positive_int("SE_EXEC_AI_REASONING_STALL_SEC", DEFAULT_REASONING_STALL_SECONDS)
+    return min(value, default_reasoning_guard_seconds())
 
 
 def default_call_timeout() -> int:
@@ -206,11 +213,12 @@ class Model(Policy):
     max_tokens: int = Field(default=0, ge=0, le=1_000_000)
     #: 是否使用 SSE 流式请求（首包后按 idle timeout 判定）。默认 false，magpie 默认启用。
     stream: bool = False
-    #: 流式请求空闲超时（秒）；0 表示使用默认 60s。
+    #: 流式请求空闲超时（秒）；0 表示使用默认 120s。
     stream_idle_timeout: int = Field(default=0, ge=0, le=600)
-    #: 推理失控中止阈值（秒）：只有 reasoning 没有 content 超过该时长即中止重试；0 表示用默认 40s。
+    #: 推理失控中止阈值（秒）：只有 reasoning 没有 content 超过该时长才中止重试；0 表示用默认 240s。
+    #: 强模型长推理属正常，只有超过该阈值（且仍无 content）才算失控。
     reasoning_guard_sec: int = Field(default=0, ge=0, le=600)
-    #: 推理停滞窗口（秒）：reasoning 不再增长且 content 仍为空时中止；0 表示用默认 20s。
+    #: 推理停滞窗口（秒）：这么久内收不到任何 chunk（模型卡死/空转）才中止；0 表示用默认 45s。
     reasoning_stall_sec: int = Field(default=0, ge=0, le=600)
 
     @field_validator("reasoning_effort")
@@ -434,11 +442,18 @@ class _StreamOutcome:
     chunks: int = 0
     timed_out: bool = False
     too_large: bool = False
+    #: 流里最后一个 ``finish_reason``（``stop`` / ``length`` / ...），用于区分截断与正常结束。
+    finish_reason: str | None = None
     #: 推理失控：已持续产出 reasoning 却迟迟没有 content（``auto`` 路由组命中
     #: 不支持 ``reasoning_effort=none`` 的成员时就会这样，idle timeout 不会触发）。
     reasoning_runaway: bool = False
     reasoning_only_seconds: float | None = None
     reasoning_stalled: bool = False
+
+
+def _monotonic() -> float:
+    """可替换的时钟（测试用假时钟推进，避免真的等 150s）。"""
+    return time.monotonic()
 
 
 def _read_stream_response(
@@ -455,25 +470,45 @@ def _read_stream_response(
 
     - 首包前受 ``deadline``（总超时）约束；首包后每次 readline 受 ``idle_timeout`` 约束，
       避免 reasoning 长流把整个请求拖过总超时。
-    - 「推理失控中止」有两种触发（都要求 ``content_chars == 0``）：
-      1. ``reasoning_guard_seconds`` 秒内始终没有 content；
-      2. ``reasoning_stall_seconds`` 秒内 reasoning 字符数不再增长（模型卡死/空转）。
+    - 「推理失控中止」只在两种情况下触发（都要求 ``content_chars == 0``）：
+      1. ``reasoning_stall_seconds`` 秒内**没有任何 chunk**（模型真卡死/空转）；
+      2. ``reasoning_guard_seconds`` 秒内始终没有 content（强模型长推理的硬上限）。
       命中即标记 ``reasoning_runaway``，让调用方快速换成员/重试，而不是白等总超时。
-      仍在正常增长的长推理不会被误杀（真实慢模型需要这个宽容度）。
+      **仍在正常增长的 reasoning 不会被中止**：强模型 150s+ 的长推理属正常，
+      只要 chunk 还在来就继续等（上限由 guard 秒数兜住）。
     - 若网关忽略 ``stream`` 直接返回普通 JSON，自动退化为整包解析。
     """
-    started = time.monotonic()
+    started = _monotonic()
     outcome = _StreamOutcome()
     reasoning_started: float | None = None
-    reasoning_last_growth: float | None = None
+    #: 最后一个 chunk（含 reasoning/content）到达时间：真正的卡死检测基准。
+    last_chunk_at: float | None = None
     reasoning_chars_seen = 0
     last_heartbeat = 0.0
     sock = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
-    if sock is not None and idle_timeout > 0:
+    applied_socket_timeout: float | None = None
+
+    def _arm_socket(timeout_value: float) -> None:
+        """按当前窗口设置 socket 读超时（避免每次 readline 都重复 settimeout）。"""
+        nonlocal applied_socket_timeout
+        if sock is None or timeout_value <= 0 or applied_socket_timeout == timeout_value:
+            return
         try:
-            sock.settimeout(float(idle_timeout))
+            sock.settimeout(float(timeout_value))
         except OSError:
-            pass
+            return
+        applied_socket_timeout = timeout_value
+
+    # 推理窗口内让 socket 超时同时受 stall 窗口约束：真卡死时能在 stall 秒内醒来判定，
+    # 而不是白等满 idle_timeout；已开始产出 content 后恢复 idle_timeout。
+    def _window_timeout(has_reasoning: bool, has_content: bool) -> float:
+        idle = float(idle_timeout or 0)
+        stall = float(reasoning_stall_seconds or 0)
+        if stall > 0 and has_reasoning and not has_content:
+            return min(idle, stall) if idle > 0 else stall
+        return idle
+
+    _arm_socket(_window_timeout(False, False))
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     plain_parts: list[bytes] = []
@@ -483,13 +518,44 @@ def _read_stream_response(
     is_plain: bool | None = None
     total_bytes = 0
     while True:
-        if time.monotonic() >= deadline:
+        now = _monotonic()
+        if now >= deadline:
             outcome.timed_out = True
+            break
+        _arm_socket(_window_timeout(bool(reasoning_parts), bool(content_parts)))
+        # 推理窗口内的「真卡死」判定：这么久一个 chunk 都没有才中止。
+        # 正常增长的长推理不会命中（每来一个 chunk 都会刷新 last_chunk_at）。
+        if (
+            reasoning_parts
+            and not content_parts
+            and reasoning_stall_seconds > 0
+            and last_chunk_at is not None
+            and now - last_chunk_at >= reasoning_stall_seconds
+        ):
+            outcome.reasoning_runaway = True
+            outcome.reasoning_stalled = True
+            outcome.reasoning_chars = reasoning_chars_seen
+            outcome.reasoning_only_seconds = round(now - (reasoning_started or started), 3)
             break
         try:
             line = response.readline(MAX_RESPONSE_BYTES + 1)
         except TimeoutError:
-            outcome.timed_out = True
+            # 有 reasoning 无 content 时，超时基本等于「卡死」；仍按 stall 归因，
+            # 便于调用方区分「模型卡住」与「网关没响应」。
+            timed_out_at = _monotonic()
+            if (
+                reasoning_parts
+                and not content_parts
+                and reasoning_stall_seconds > 0
+                and last_chunk_at is not None
+                and timed_out_at - last_chunk_at >= reasoning_stall_seconds
+            ):
+                outcome.reasoning_runaway = True
+                outcome.reasoning_stalled = True
+                outcome.reasoning_chars = reasoning_chars_seen
+                outcome.reasoning_only_seconds = round(timed_out_at - (reasoning_started or started), 3)
+            else:
+                outcome.timed_out = True
             break
         except (OSError, HTTPException):
             break
@@ -522,9 +588,11 @@ def _read_stream_response(
             continue
         outcome.chunks += 1
         if outcome.first_chunk_seconds is None:
-            outcome.first_chunk_seconds = round(time.monotonic() - started, 3)
+            outcome.first_chunk_seconds = round(_monotonic() - started, 3)
+        # 只有真正解析出 chunk 才刷新卡死基准：keepalive/空行不算模型在产出。
+        last_chunk_at = _monotonic()
         if reasoning_started is None:
-            reasoning_started = time.monotonic()
+            reasoning_started = _monotonic()
         if chunk.get("model"):
             model_name = str(chunk["model"])
         if isinstance(chunk.get("usage"), dict):
@@ -541,34 +609,27 @@ def _read_stream_response(
                 if isinstance(reasoning, str) and reasoning:
                     reasoning_parts.append(reasoning)
                     reasoning_chars_seen += len(reasoning)
-                    reasoning_last_growth = time.monotonic()
             if choice.get("finish_reason"):
                 finish_reason = choice["finish_reason"]
         if content_parts:
             # 已开始产出正式内容：退出失控判定窗口。
             reasoning_started = None
-            reasoning_last_growth = None
         elif reasoning_parts and (reasoning_guard_seconds > 0 or reasoning_stall_seconds > 0):
-            elapsed = time.monotonic() - (reasoning_started or started)
+            elapsed = _monotonic() - (reasoning_started or started)
             reasoning_chars = reasoning_chars_seen
             outcome.reasoning_only_seconds = round(elapsed, 3)
-            stalled = (
-                reasoning_stall_seconds > 0
-                and reasoning_last_growth is not None
-                and time.monotonic() - reasoning_last_growth >= reasoning_stall_seconds
-            )
             too_long = reasoning_guard_seconds > 0 and elapsed >= reasoning_guard_seconds
             too_many = reasoning_guard_chars > 0 and reasoning_chars >= reasoning_guard_chars
-            if too_long or too_many or stalled:
+            if too_long or too_many:
                 outcome.reasoning_runaway = True
                 outcome.content_chars = 0
                 outcome.reasoning_chars = reasoning_chars
-                outcome.reasoning_stalled = bool(stalled)
+                outcome.reasoning_stalled = False
                 break
         if on_heartbeat is not None:
-            now = time.monotonic()
-            if now - last_heartbeat >= 15.0:
-                last_heartbeat = now
+            beat = _monotonic()
+            if beat - last_heartbeat >= 15.0:
+                last_heartbeat = beat
                 try:
                     on_heartbeat()
                 except Exception:  # pragma: no cover - 心跳失败不得中断模型调用
@@ -586,6 +647,7 @@ def _read_stream_response(
     reasoning = "".join(reasoning_parts)
     outcome.content_chars = len(content)
     outcome.reasoning_chars = len(reasoning)
+    outcome.finish_reason = finish_reason
     outcome.raw = {
         "model": model_name,
         "choices": [
@@ -817,6 +879,8 @@ class Calls:
         attempt = 0
         rebuilds = 0
         stream_fallback_done = False
+        #: ``reasoning_only``（流正常结束但只有 reasoning）只额外重试一次。
+        reasoning_only_retried = False
         used_stream = False
         while attempt < total_attempts:
             attempt += 1
@@ -847,7 +911,7 @@ class Calls:
                         payload["enable_thinking"] = False
                     request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.count += 1
-            deadline = time.monotonic() + timeout
+            deadline = _monotonic() + timeout
             used_stream = bool(use_stream and protocol == "openai_compat")
             try:
                 with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
@@ -872,19 +936,34 @@ class Calls:
                                 "reasoning_chars": outcome.reasoning_chars,
                                 "reasoning_only_seconds": outcome.reasoning_only_seconds,
                                 "reasoning_guard_seconds": guard_seconds,
+                                "reasoning_stall_seconds": stall_seconds,
                                 "reasoning_stalled": outcome.reasoning_stalled,
+                                "finish_reason": outcome.finish_reason,
                                 "reasoning_effort": effort or None,
                                 "max_tokens": max_tokens or None,
                             }
                             if attempt < total_attempts:
-                                logger.warning(
-                                    "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: %.1fs 内只有 reasoning（%s 字符）无 content，立即重试。",
-                                    spec.model,
-                                    attempt,
-                                    total_attempts,
-                                    outcome.reasoning_only_seconds or 0.0,
-                                    outcome.reasoning_chars,
-                                )
+                                if outcome.reasoning_stalled:
+                                    logger.warning(
+                                        "执行 AI 推理停滞中止 [model=%s attempt=%s/%s]: %ss 内没有任何 chunk"
+                                        "（已收 reasoning %s 字符、content=0），判定卡死并重试。",
+                                        spec.model,
+                                        attempt,
+                                        total_attempts,
+                                        f"{stall_seconds:g}",
+                                        outcome.reasoning_chars,
+                                    )
+                                else:
+                                    logger.warning(
+                                        "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: %.1fs 内只有 reasoning"
+                                        "（%s 字符）无 content，超过 guard %.0fs，重试。",
+                                        spec.model,
+                                        attempt,
+                                        total_attempts,
+                                        outcome.reasoning_only_seconds or 0.0,
+                                        outcome.reasoning_chars,
+                                        guard_seconds,
+                                    )
                                 continue
                             raise OrchestratorError(
                                 "ERR_EXEC_AI_PROVIDER",
@@ -933,10 +1012,11 @@ class Calls:
                                 },
                             ) from None
                         if outcome.content_chars == 0 and outcome.reasoning_chars > 0:
-                            # 路由组命中「不支持 reasoning_effort=none」的成员时，
-                            # 流会正常结束但只有 reasoning：同样按失控处理并换一轮重试。
-                            detail = {
-                                "reason": "reasoning_runaway",
+                            # 流正常结束却只有 reasoning：先看 finish_reason 再决定，
+                            # 不把「被 max_tokens 截断」误报成推理失控。
+                            # 流未显式给 finish_reason 时按 ``stop``（正常结束）处理。
+                            finish = (outcome.finish_reason or "stop").strip().lower()
+                            base_detail = {
                                 "timeout_seconds": timeout,
                                 "attempts": attempt,
                                 "model": spec.model,
@@ -944,16 +1024,43 @@ class Calls:
                                 "content_chars": 0,
                                 "reasoning_chars": outcome.reasoning_chars,
                                 "reasoning_guard_seconds": guard_seconds,
+                                "reasoning_stall_seconds": stall_seconds,
+                                "reasoning_only_seconds": outcome.reasoning_only_seconds,
+                                "finish_reason": finish or None,
                                 "reasoning_effort": effort or None,
                                 "max_tokens": max_tokens or None,
                             }
-                            if attempt < total_attempts:
+                            if finish == "length":
+                                # 输出被 max_tokens 截断：继续加预算意义有限，
+                                # 统一按 output_truncated 处理并重试。
+                                detail = {**base_detail, "reason": "output_truncated"}
+                                if attempt < total_attempts:
+                                    logger.warning(
+                                        "执行 AI 输出被长度截断 [model=%s attempt=%s/%s]: finish_reason=length、"
+                                        "content=0、reasoning=%s 字符，重试。",
+                                        spec.model,
+                                        attempt,
+                                        total_attempts,
+                                        outcome.reasoning_chars,
+                                    )
+                                    continue
+                                raise OrchestratorError(
+                                    "ERR_EXEC_AI_RESPONSE",
+                                    f"模型 {spec.model} 的输出达到长度上限，结果不完整。",
+                                    detail,
+                                ) from None
+                            detail = {**base_detail, "reason": "reasoning_only"}
+                            if attempt < total_attempts and not reasoning_only_retried:
+                                # reasoning_only 只额外重试一次，避免无意义地烧满 attempts。
+                                reasoning_only_retried = True
                                 logger.warning(
-                                    "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: 流结束仍只有 reasoning（%s 字符）无 content，立即重试。",
+                                    "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 流已结束仍只有 "
+                                    "reasoning（%s 字符）、finish_reason=%s，重试一次。",
                                     spec.model,
                                     attempt,
                                     total_attempts,
                                     outcome.reasoning_chars,
+                                    finish or "stop",
                                 )
                                 continue
                             raise OrchestratorError(
@@ -978,6 +1085,32 @@ class Calls:
                             ) from None
                     else:
                         raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                        # 非流式响应同样不把「只有 reasoning」直接判死：先看 finish_reason，
+                        # 只有 reasoning 时允许补一次重试（截断交给后面的 output_truncated）。
+                        if not reasoning_only_retried and attempt < total_attempts:
+                            try:
+                                probe = json.loads(raw_bytes)
+                            except (ValueError, TypeError, AttributeError, OverflowError):
+                                probe = None
+                            if isinstance(probe, dict):
+                                probe_diag = _message_diagnostics(probe, protocol)
+                                if (
+                                    probe_diag.get("content_chars") == 0
+                                    and probe_diag.get("reasoning_chars")
+                                    # 被 max_tokens 截断交给 output_truncated，不当作 reasoning_only。
+                                    and str(probe_diag.get("finish_reason") or "").lower() != "length"
+                                ):
+                                    reasoning_only_retried = True
+                                    logger.warning(
+                                        "执行 AI 只有推理无内容 [model=%s attempt=%s/%s]: 整包响应 content 为空、"
+                                        "reasoning=%s 字符、finish_reason=%s，重试一次。",
+                                        spec.model,
+                                        attempt,
+                                        total_attempts,
+                                        probe_diag.get("reasoning_chars"),
+                                        probe_diag.get("finish_reason") or "stop",
+                                    )
+                                    continue
                 break
             except HTTPError as exc:
                 detail = ""
@@ -1209,17 +1342,19 @@ class Calls:
             else:
                 reason = "invalid_model_json"
                 message = f"模型 {spec.model} 没有返回可解析的 JSON 对象。"
-            raise OrchestratorError(
-                "ERR_EXEC_AI_RESPONSE",
-                message,
-                {
-                    "reason": reason,
-                    "attempts": attempt,
-                    "timeout_seconds": timeout,
-                    "model": spec.model,
-                    **diagnostics,
-                },
-            ) from None
+            details = {
+                "reason": reason,
+                "attempts": attempt,
+                "timeout_seconds": timeout,
+                "model": spec.model,
+                **diagnostics,
+            }
+            # 非法 JSON（含流式回退整包仍失败）：带上 content 头部便于离线诊断，
+            # 避免只剩「16011 字符但不是 JSON」这种无法定位的信息。
+            head = self.guard.redact_text(content_text.strip()[:CONTENT_HEAD_CHARS])
+            if head:
+                details["content_head"] = head
+            raise OrchestratorError("ERR_EXEC_AI_RESPONSE", message, details) from None
 
     def _call_cli(self, spec: Model, instructions: str, context: dict, *, attempts: int = 1) -> dict:
         worker = CliLlmClient(

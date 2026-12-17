@@ -183,6 +183,13 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
                 "必须在 *_system.json 中声明 inputs 数组与 transitions 规则表，"
                 "每条规则支持 {on_input?, on_event?, mode?, when_state?, set_state?, clamp?, emit_events?}。"
             ),
+            "contract_id_array_rule": (
+                "*_system.json 的 inputs / states / events 必须是契约原始 ID 的字符串数组，"
+                '例如 "inputs": ["IN_SWITCH_NARRATOR"]、"states": ["ST_CASE_OPEN"]、'
+                '"events": ["EVT_CASE_OPENED"]；严禁写成对象数组（如 [{"id": "IN_SWITCH_NARRATOR"}]）'
+                "或 {ID: 说明} 映射：真实回放器只认字符串元素，对象元素会被视为「未声明」"
+                "并让 SYS.SCENARIO.REPLAY 判失败。"
+            ),
             "scenario_vocabulary": "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'} 或 {inject_event: 'EVT_*'}。",
             "symbol_rule": (
                 "严禁在任何 .json/.ts/.js 文件（含注释与类型名）中自造契约外 ST_*/EVT_*/IN_* 标识符，"

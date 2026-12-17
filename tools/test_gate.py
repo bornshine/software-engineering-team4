@@ -85,6 +85,7 @@ AFFECTED_RULES: list[tuple[str, tuple[str, ...]]] = [
             "test_mock_e2e_flow",
             "test_l2_l3_model_resilience",
             "test_fixer_core_fixes",
+            "test_sys_l1_robustness",
         ),
     ),
     (
@@ -304,7 +305,13 @@ AFFECTED_RULES: list[tuple[str, tuple[str, ...]]] = [
     (r"^se_contracts/model_pool\.py$", ("test_model_pool", "test_model_library_and_fixes")),
     (
         r"^se_contracts/context\.py$",
-        ("test_context_slimming", "test_decoupled_architecture", "test_engine_plugin_integration", "test_mock_e2e_flow"),
+        (
+            "test_context_slimming",
+            "test_decoupled_architecture",
+            "test_engine_plugin_integration",
+            "test_mock_e2e_flow",
+            "test_sys_l1_robustness",
+        ),
     ),
     (
         r"^se_contracts/contracts_builder\.py$",
@@ -339,6 +346,7 @@ AFFECTED_RULES: list[tuple[str, tuple[str, ...]]] = [
             "test_real_mode_contract",
             "test_scenario_author_resilience",
             "test_fixer_core_fixes",
+            "test_sys_l1_robustness",
         ),
     ),
     (

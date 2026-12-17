@@ -12,7 +12,7 @@ from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from deliberation.engine import DeliberationEngine
@@ -144,6 +144,45 @@ class SseResponse:
         return item
 
 
+class FakeClock:
+    """可手动推进的单调时钟（测试里模拟 150s 长推理，不真的等）。"""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = float(start)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += float(seconds)
+
+
+class TimedSseResponse(SseResponse):
+    """按 ``(推进秒数, 行)`` 步骤吐字节：先推进假时钟再返回该行。"""
+
+    def __init__(self, steps, clock: FakeClock):
+        super().__init__([])
+        self._steps = list(steps)
+        self._clock = clock
+
+    def readline(self, *args):
+        if not self._steps:
+            return b""
+        advance, item = self._steps.pop(0)
+        self._clock.advance(advance)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+
+def reasoning_line(text: str = "x" * 40) -> bytes:
+    return b'data: {"choices":[{"delta":{"reasoning_content":"' + text.encode() + b'"}}]}\n'
+
+
+def content_line(payload: str = '{\\"ping\\":\\"ok\\"}') -> bytes:
+    return b'data: {"choices":[{"delta":{"content":"' + payload.encode() + b'"}}]}\n'
+
+
 class ExecutionAITest(unittest.TestCase):
     def test_aliyun_flash_disables_thinking_only_for_its_gateway(self):
         response = {"choices": [{"finish_reason": "stop", "message": {"content": '{"ping":"ok"}'}}]}
@@ -234,40 +273,50 @@ class ExecutionAITest(unittest.TestCase):
         self.assertEqual(details["received_chars"], 3)
 
     def test_reasoning_runaway_aborts_early_and_retries_other_attempt(self):
-        """只有 reasoning 没有 content 时按 guard 秒数快速中止，并重试下一轮。"""
+        """只有 reasoning 超过 guard 秒数才中止，并重试下一轮。"""
+        clock = FakeClock()
         runaway = [
-            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"x" * 400 + b'"}}]}\n',
-            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"y" * 400 + b'"}}]}\n',
-            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"z" * 400 + b'"}}]}\n',
+            (1.0, reasoning_line("x" * 400)),
+            (11.0, reasoning_line("y" * 400)),  # reasoning 累计 11s > guard=10s
         ]
         good = [
-            b'data: {"choices":[{"delta":{"content":"{\\"ping\\":\\"ok\\"}"},"finish_reason":"stop"}]}\n',
-            b"data: [DONE]\n",
+            (0.1, content_line()),
+            (0.1, b"data: [DONE]\n"),
         ]
         opener = Mock()
-        opener.open.side_effect = [SseResponse(runaway), SseResponse(good)]
+        opener.open.side_effect = [TimedSseResponse(runaway, clock), TimedSseResponse(good, clock)]
         client = Calls(BudgetGuard({}), opener=opener)
         spec = Model(provider="magpie", model="auto/deepseek-v4.1-flash",
                      api_base="http://127.0.0.1:3425/v1", max_attempts=2,
-                     reasoning_guard_sec=1, stream_idle_timeout=5)
-        self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
+                     reasoning_guard_sec=10, reasoning_stall_sec=45, stream_idle_timeout=120)
+        with patch("execution_plane.ai._monotonic", clock):
+            self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
         self.assertEqual(opener.open.call_count, 2)
 
     def test_reasoning_runaway_exhausts_attempts_with_reason(self):
-        runaway = [
-            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"x" * 400 + b'"}}]}\n',
-            b'data: {"choices":[{"delta":{"reasoning_content":"' + b"y" * 400 + b'"}}]}\n',
-        ]
+        clock = FakeClock()
+
+        def runaway_steps():
+            return [
+                (1.0, reasoning_line("x" * 400)),
+                (11.0, reasoning_line("y" * 400)),  # reasoning 累计 11s > guard=10s
+            ]
+
         opener = Mock()
-        opener.open.side_effect = [SseResponse(list(runaway)), SseResponse(list(runaway))]
+        opener.open.side_effect = [
+            TimedSseResponse(runaway_steps(), clock),
+            TimedSseResponse(runaway_steps(), clock),
+        ]
         client = Calls(BudgetGuard({}), opener=opener)
         spec = Model(provider="magpie", model="auto/deepseek-v4.1-flash",
                      api_base="http://127.0.0.1:3425/v1", max_attempts=2,
-                     reasoning_guard_sec=1, stream_idle_timeout=5)
-        with self.assertRaises(OrchestratorError) as raised:
-            client.call(spec, "Return JSON.", {})
+                     reasoning_guard_sec=10, reasoning_stall_sec=45, stream_idle_timeout=120)
+        with patch("execution_plane.ai._monotonic", clock):
+            with self.assertRaises(OrchestratorError) as raised:
+                client.call(spec, "Return JSON.", {})
         details = raised.exception.details
         self.assertEqual(details["reason"], "reasoning_runaway")
+        self.assertFalse(details["reasoning_stalled"])
         self.assertEqual(details["content_chars"], 0)
         self.assertGreater(details["reasoning_chars"], 0)
         self.assertEqual(details["attempts"], 2)
@@ -291,6 +340,163 @@ class ExecutionAITest(unittest.TestCase):
                 self.assertEqual(raised.exception.details["reason"], reason)
                 self.assertEqual(raised.exception.details["reasoning_chars"], reasoning_chars)
                 self.assertEqual(raised.exception.details["content_chars"], 0)
+
+    def test_reasoning_guard_defaults_are_raised_for_strong_models(self):
+        """默认阈值：guard 240s（< timeout 300s）、stall 45s、idle 120s。"""
+        from execution_plane.ai import (
+            DEFAULT_REASONING_GUARD_SECONDS,
+            DEFAULT_REASONING_STALL_SECONDS,
+            DEFAULT_STREAM_IDLE_TIMEOUT,
+            MAX_CALL_TIMEOUT,
+            default_reasoning_guard_seconds,
+            default_reasoning_stall_seconds,
+            default_stream_idle_timeout,
+        )
+
+        # 旧值 90/20/90 会把强模型 90s 内只产 reasoning 的正常长推理误判为失控。
+        self.assertEqual(DEFAULT_REASONING_GUARD_SECONDS, 240)
+        self.assertEqual(DEFAULT_REASONING_STALL_SECONDS, 45)
+        self.assertEqual(DEFAULT_STREAM_IDLE_TIMEOUT, 120)
+        # 环境变量置空时回落到新默认值（不被部署遗留值带偏）。
+        with patch.dict(
+            os.environ,
+            {
+                "SE_EXEC_AI_REASONING_GUARD_SEC": "",
+                "SE_EXEC_AI_REASONING_STALL_SEC": "",
+                "SE_EXEC_AI_STREAM_IDLE_TIMEOUT": "",
+            },
+        ):
+            self.assertEqual(default_reasoning_guard_seconds(), 240)
+            self.assertEqual(default_reasoning_stall_seconds(), 45)
+            self.assertEqual(default_stream_idle_timeout(), 120)
+        # guard 不得超过总超时上限，且留出余量给 timeout_sec=300 的强模型档位。
+        self.assertLess(DEFAULT_REASONING_GUARD_SECONDS, 300)
+        self.assertLessEqual(default_reasoning_guard_seconds(), MAX_CALL_TIMEOUT)
+        self.assertLessEqual(default_stream_idle_timeout(), MAX_CALL_TIMEOUT)
+
+    def test_long_growing_reasoning_is_not_aborted(self):
+        """reasoning 持续增长 150s 后才产出 content：不得判失控（模拟强模型长推理）。"""
+        clock = FakeClock()
+        steps = [(10.0, reasoning_line(f"chunk-{index}" * 4)) for index in range(15)]  # 150s
+        steps += [
+            (1.0, content_line()),
+            (0.1, b"data: [DONE]\n"),
+        ]
+        opener = Mock()
+        opener.open.return_value = TimedSseResponse(steps, clock)
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4-pro",
+                     api_base="http://127.0.0.1:3425/v1", timeout_sec=300)
+        with patch("execution_plane.ai._monotonic", clock):
+            self.assertEqual(client.call(spec, "Return JSON.", {}), {"ping": "ok"})
+        self.assertEqual(client.count, 1)
+        self.assertGreaterEqual(clock.now - 1000.0, 150.0)
+
+    def test_reasoning_stall_after_45s_without_chunk_aborts(self):
+        """45s 内没有任何 chunk 才算卡死；只在 reasoning 慢但仍在来时不得中止。"""
+        clock = FakeClock()
+        steps = [
+            (1.0, reasoning_line()),
+            (46.0, b"\n"),  # 46s 无有效 chunk → 命中 stall 窗口
+        ]
+        opener = Mock()
+        opener.open.side_effect = [TimedSseResponse(steps, clock), TimedSseResponse([], clock)]
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4-pro",
+                     api_base="http://127.0.0.1:3425/v1", timeout_sec=300, max_attempts=1)
+        with patch("execution_plane.ai._monotonic", clock):
+            with self.assertRaises(OrchestratorError) as raised:
+                client.call(spec, "Return JSON.", {})
+        details = raised.exception.details
+        self.assertEqual(details["reason"], "reasoning_runaway")
+        self.assertTrue(details["reasoning_stalled"])
+        self.assertEqual(details["reasoning_stall_seconds"], 45.0)
+        self.assertEqual(details["content_chars"], 0)
+
+    def test_stream_timeout_after_long_reasoning_gap_reports_stall(self):
+        """socket 超时（> stall 窗口）发生在只有 reasoning 时，按停滞而非纯超时归因。"""
+        clock = FakeClock()
+        steps = [
+            (1.0, reasoning_line()),
+            (46.0, TimeoutError("read timed out")),
+        ]
+        opener = Mock()
+        opener.open.return_value = TimedSseResponse(steps, clock)
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4-pro",
+                     api_base="http://127.0.0.1:3425/v1", timeout_sec=300, max_attempts=1)
+        with patch("execution_plane.ai._monotonic", clock):
+            with self.assertRaises(OrchestratorError) as raised:
+                client.call(spec, "Return JSON.", {})
+        details = raised.exception.details
+        self.assertEqual(details["reason"], "reasoning_runaway")
+        self.assertTrue(details["reasoning_stalled"])
+        self.assertEqual(details["content_chars"], 0)
+
+    def test_finish_reason_length_with_empty_content_is_output_truncated(self):
+        """finish_reason=length + 空 content → output_truncated（而不是 reasoning_only）。"""
+        sse = [
+            reasoning_line(),
+            b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n',
+            b"data: [DONE]\n",
+        ]
+        opener = Mock()
+        opener.open.return_value = SseResponse(sse)
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4-pro",
+                     api_base="http://127.0.0.1:3425/v1", max_attempts=1)
+        with self.assertRaises(OrchestratorError) as raised:
+            client.call(spec, "Return JSON.", {})
+        details = raised.exception.details
+        self.assertEqual(raised.exception.code, "ERR_EXEC_AI_RESPONSE")
+        self.assertEqual(details["reason"], "output_truncated")
+        self.assertEqual(details["finish_reason"], "length")
+        self.assertEqual(details["content_chars"], 0)
+        self.assertGreater(details["reasoning_chars"], 0)
+
+    def test_reasoning_only_stream_is_retried_once_then_reported(self):
+        """流结束只有 reasoning → reasoning_only，只额外重试一次。"""
+        sse = [reasoning_line(), b"data: [DONE]\n"]
+        opener = Mock()
+        opener.open.side_effect = [SseResponse(list(sse)) for _ in range(3)]
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4-pro",
+                     api_base="http://127.0.0.1:3425/v1", max_attempts=3)
+        with self.assertRaises(OrchestratorError) as raised:
+            client.call(spec, "Return JSON.", {})
+        details = raised.exception.details
+        self.assertEqual(details["reason"], "reasoning_only")
+        self.assertEqual(details["finish_reason"], "stop")
+        # 第 1 次失败后只补一次，不会烧满 3 次。
+        self.assertEqual(opener.open.call_count, 2)
+
+    def test_invalid_stream_json_after_full_fallback_reports_content_head(self):
+        """流式 JSON 非法 → 回退整包；回退仍非法时 details 带 content_head（前 500 字符）。"""
+        broken = "not-a-json-object " + "z" * 120
+        sse = [
+            b'data: {"choices":[{"delta":{"content":"' + broken.encode() + b'"}}]}\n',
+            b"data: [DONE]\n",
+        ]
+        fallback_broken = "still-not-json " + "y" * 900
+        fallback_body = {
+            "choices": [{"finish_reason": "stop", "message": {"content": fallback_broken}}]
+        }
+        opener = Mock()
+        opener.open.side_effect = [
+            SseResponse(sse),
+            BytesIO(json.dumps(fallback_body).encode()),
+        ]
+        client = Calls(BudgetGuard({}), opener=opener)
+        spec = Model(provider="magpie", model="auto/deepseek-v4-pro",
+                     api_base="http://127.0.0.1:3425/v1", max_attempts=1)
+        with self.assertRaises(OrchestratorError) as raised:
+            client.call(spec, "Return JSON.", {})
+        details = raised.exception.details
+        self.assertEqual(details["reason"], "invalid_model_json")
+        self.assertEqual(opener.open.call_count, 2)  # 流式 + 整包回退各一次
+        self.assertIn("content_head", details)
+        self.assertTrue(details["content_head"].startswith("still-not-json"))
+        self.assertLessEqual(len(details["content_head"]), 500)
 
     def test_non_magpie_providers_keep_request_shape_by_default(self):
         response = {"choices": [{"finish_reason": "stop", "message": {"content": '{"ping":"ok"}'}}]}
@@ -351,7 +557,24 @@ class ExecutionAITest(unittest.TestCase):
                     if "独立核对" in instructions:
                         return {"passed": True, "reason": "已核对全部产物正文。"}
                     return {"files": [
-                        {"path": "game/package.json", "content": '{"name":"demo"}\n'},
+                        # live 生产者现在按真实口径做 L1（is_mock_mode=False），因此需要
+                        # 满足 TECH-001 实质产物要求：非占位 build/test 脚本 + 引擎入口文件。
+                        {"path": "game/package.json", "content": json.dumps(
+                            {
+                                "name": "demo",
+                                "version": "1.0.0",
+                                "type": "module",
+                                "scripts": {"build": "node tools/build_check.mjs",
+                                            "test": "node tools/run_smoke_tests.mjs"},
+                            },
+                            indent=2,
+                        ) + "\n"},
+                        {"path": "game/index.html",
+                         "content": '<!doctype html>\n<html><body><canvas id="stage"></canvas>\n'
+                                    '<script type="module" src="./src/main.js"></script></body></html>\n'},
+                        {"path": "game/src/main.js",
+                         "content": "export function boot() { return 'READY'; }\n"
+                                    + ("// filler line for substantive entry size check\n" * 20)},
                         {"path": "game/src/app.ts", "content": "export const answer: number = 42;\n"},
                         {"path": "game/assets/blob.bin", "base64": b64encode(b"\x00\xffbinary").decode("ascii")},
                     ]}
@@ -415,7 +638,10 @@ class ExecutionAITest(unittest.TestCase):
             self.assertIn("不得永久抑制 court_system", instructions_log[0])
             self.assertIn("破咒后的后续帧继续提交伪证", instructions_log[0])
             reviewed = {entry["path"]: entry for entry in contexts[1]["files"]}
-            self.assertEqual(reviewed["game/package.json"]["text_excerpt"], '{"name":"demo"}\n')
+            reviewed_pkg = json.loads(reviewed["game/package.json"]["text_excerpt"])
+            self.assertEqual(reviewed_pkg["name"], "demo")
+            self.assertEqual(reviewed_pkg["scripts"]["build"], "node tools/build_check.mjs")
+            self.assertEqual(reviewed_pkg["scripts"]["test"], "node tools/run_smoke_tests.mjs")
             self.assertEqual(reviewed["game/src/app.ts"]["text_excerpt"], "export const answer: number = 42;\n")
             self.assertFalse(reviewed["game/src/app.ts"]["binary"])
             self.assertTrue(reviewed["game/assets/blob.bin"]["binary"])

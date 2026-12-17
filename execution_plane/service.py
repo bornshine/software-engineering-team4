@@ -24,7 +24,7 @@ from se_contracts.protocol import (
     externalize_package_artifacts,
     sign_event_envelope,
 )
-from se_contracts.scenario_runner import author_scenarios_for_sys
+from se_contracts.scenario_runner import author_scenarios_for_sys, stage_authoritative_replay_harness
 from se_contracts.schemas import ArtifactFile, OrchestratorError, ProjectState, TaskKind, TaskStatus
 from se_contracts.state_owner import utc_now_iso
 from se_contracts.write_scope import is_path_allowed
@@ -78,6 +78,79 @@ logger = logging.getLogger("execution_plane.service")
 def require(condition, message):
     if not condition:
         raise OrchestratorError("ERR_EXEC_CONFLICT", message)
+
+
+def run_level1_checks_guarded(
+    session,
+    bundle,
+    task,
+    manifest,
+    workdir,
+    changed_files,
+    *,
+    is_mock_mode: bool,
+):
+    """Run L1 checks and turn deterministic-checker crashes into structured retryable errors.
+
+    ``TypeError: unhashable type: 'dict'`` 这类异常来自检查器自身（模型把 ``inputs`` 写成
+    对象数组触发，real-e2e 证据 346），不是可读的验收结论：必须包成 ``OrchestratorError``
+    并带 ``details.reason=l1_check_internal_error``，让上层记录清楚且允许重试，
+    而不是冒泡成 ``error_code=TypeError`` 的裸异常。
+    """
+    try:
+        return run_level1_checks(
+            session,
+            bundle,
+            task,
+            manifest,
+            workdir,
+            changed_files,
+            is_mock_mode=is_mock_mode,
+        )
+    except OrchestratorError:
+        raise
+    except Exception as exc:  # 确定性检查内部错误：不掩盖，但必须结构化
+        logger.warning(
+            "L1 check internal error [project=%s task=%s mock=%s]: %s: %s",
+            getattr(session, "project_id", ""),
+            getattr(task, "task_id", ""),
+            is_mock_mode,
+            type(exc).__name__,
+            exc,
+        )
+        raise OrchestratorError(
+            "ERR_EXEC_L1_INTERNAL",
+            f"L1 确定性检查内部错误（{type(exc).__name__}）：{exc}",
+            {
+                "reason": "l1_check_internal_error",
+                "retryable": True,
+                "task_id": getattr(task, "task_id", ""),
+                "check_phase": "level1",
+                "is_mock_mode": is_mock_mode,
+                "error_type": type(exc).__name__,
+                "error_message": str(exc)[:500],
+                "changed_files": list(changed_files)[:50],
+            },
+        ) from exc
+
+
+def stage_l1_replay_harness(session, task, workdir) -> Optional[str]:
+    """L3 生产沙箱的 SYS 任务：把权威回放器补进本次一次性工作目录。
+
+    SYS 写域只有 ``game/src/systems/<req>/``，生产沙箱里不存在 ``game/tools/scenario_replay.mjs``；
+    真实口径的 L1 回放会因此永远「找不到脚本」。这里补齐的是 E8 也会注入的同一份权威模板，
+    语义不变、只写进一次性 sandbox（不进入产物清单，也不触碰候选树）。
+    """
+    if task.kind != TaskKind.SYS or session.tech_profile is None:
+        return None
+    replay_cmd = (session.tech_profile.runtime_harness or {}).get("scenario_replay")
+    if not replay_cmd:
+        return None
+    try:
+        return stage_authoritative_replay_harness(workdir, str(replay_cmd))
+    except Exception as exc:  # 补齐失败不影响判定口径，交给回放命令自身报错
+        logger.warning("L1 回放器补齐失败 [task=%s]: %s", task.task_id, exc)
+        return None
 
 
 def _feedback_list(value) -> list:
@@ -2263,7 +2336,20 @@ class ExecutionService:
                     manifest = result.manifest
                     producer_model_used = ""
                 declared = {entry.path: entry.sha256 for entry in manifest.files}
-                report = run_level1_checks(session, bundle, task, manifest, root, list(declared))
+                # 真实链路必须按真实口径做 L1（含外部 scenario harness）；只有 Mock 生产者
+                # 才允许走 mock 解释分支。此前这里漏传导致 live 生产误入 mock 分支，
+                # 模型把 inputs 写成对象数组时在 `set(...)` 处抛 TypeError（real-e2e 证据 346）。
+                if live_producer:
+                    stage_l1_replay_harness(session, task, root)
+                report = run_level1_checks_guarded(
+                    session,
+                    bundle,
+                    task,
+                    manifest,
+                    root,
+                    list(declared),
+                    is_mock_mode=not live_producer,
+                )
                 checks = [{
                     "check_id": f"{task.kind.value}.L1.v1",
                     "result": "PASS" if report.passed and not report.manual_required else "FAIL",
@@ -2678,7 +2764,13 @@ class ExecutionService:
         if isinstance(calls_error, dict):
             calls_error = self.guard.redact_obj(calls_error)
         now = utc_now_iso()
-        retryable = error_code in {"ERR_EXEC_AI_PROVIDER", "ERR_EXEC_AI_RESPONSE"}
+        # 内部确定性检查错误（如 L1 检查器自身抛 TypeError）不属于模型输出错误：
+        # 记录清楚并允许重试，避免把「检查器崩了」误报成不可重试的产物缺陷。
+        retryable = error_code in {
+            "ERR_EXEC_AI_PROVIDER",
+            "ERR_EXEC_AI_RESPONSE",
+            "ERR_EXEC_L1_INTERNAL",
+        } or bool(details.get("retryable"))
         error_entry = {
             "at": now,
             "action": action,

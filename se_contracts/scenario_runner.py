@@ -2,6 +2,7 @@ from contextlib import nullcontext
 import json
 import logging
 import os
+import re
 import subprocess
 import tempfile
 import time
@@ -34,6 +35,156 @@ from se_llm import (
 logger = logging.getLogger("se_contracts.scenario_runner")
 SCENARIO_AUTHOR_MAX_ATTEMPTS = 4
 SCENARIO_AUTHOR_MAX_FORMAT_REBUILDS = 2
+#: 权威回放器模板（E8 也会注入同一份）；真实通道在工作区缺少该脚本时据此补齐。
+AUTHORITATIVE_REPLAY_TEMPLATE = Path(__file__).resolve().parent / "templates" / "scenario_replay.mjs"
+_REPLAY_HARNESS_RE = re.compile(r"(?P<path>[^\s\"']*tools[/\\]scenario_replay\.mjs)")
+
+
+def _coerce_contract_id(
+    value: Any,
+    *,
+    field: str,
+    req_id: str,
+    diagnostics: List[Dict[str, Any]],
+) -> Optional[str]:
+    """把模型产出的单个契约 ID 规范化为字符串；无法识别时记诊断并返回 None（绝不抛异常）。
+
+    强模型倾向把 `inputs` 写成 `[{"id": "IN_X"}]` 这类对象数组，直接 `set(...)` 会抛
+    ``TypeError: unhashable type: 'dict'``（real-e2e 证据 346）。这里按 id/name/key 等字段
+    取字符串，其他类型（dict 无 ID 字段、数字、列表等）忽略并留痕。
+    """
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, dict):
+        for key in ("id", "name", "key", "input_id", "event_id", "state_id"):
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        diagnostics.append(
+            {
+                "reason": "contract_id_object_without_id",
+                "field": field,
+                "req_id": req_id,
+                "value": json.dumps(value, ensure_ascii=False)[:200],
+            }
+        )
+        return None
+    diagnostics.append(
+        {
+            "reason": "contract_id_unsupported_type",
+            "field": field,
+            "req_id": req_id,
+            "value_type": type(value).__name__,
+            "value": str(value)[:200],
+        }
+    )
+    return None
+
+
+def _normalize_contract_id_list(
+    raw: Any,
+    *,
+    field: str,
+    req_id: str,
+    diagnostics: List[Dict[str, Any]],
+) -> List[str]:
+    """把 `sys_*_system.json` 里的契约 ID 列表规范化为 `list[str]`（顺序保留、去重）。"""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        candidates: List[Any] = [raw]
+    elif isinstance(raw, dict):
+        # 单个对象（{"id": "IN_X"}）与 {ID: 说明} 映射都按「ID 列表」处理。
+        if any(isinstance(raw.get(k), str) and raw.get(k).strip() for k in ("id", "name", "key")):
+            candidates = [raw]
+        else:
+            candidates = list(raw.keys())
+    elif isinstance(raw, (list, tuple, set)):
+        candidates = list(raw)
+    else:
+        diagnostics.append(
+            {
+                "reason": "contract_id_list_unsupported_type",
+                "field": field,
+                "req_id": req_id,
+                "value_type": type(raw).__name__,
+            }
+        )
+        return []
+    normalized: List[str] = []
+    for item in candidates:
+        text = _coerce_contract_id(item, field=field, req_id=req_id, diagnostics=diagnostics)
+        if text and text not in normalized:
+            normalized.append(text)
+    return normalized
+
+
+def _as_rule_mapping(value: Any) -> Dict[str, Any]:
+    """规则字段容错：只接受对象映射，其余（None/列表/标量）视为空。"""
+    return value if isinstance(value, dict) else {}
+
+
+def _as_string_list(value: Any) -> List[str]:
+    """事件列表容错：接受字符串或任意列表，逐项字符串化。"""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set)):
+        out: List[str] = []
+        for item in value:
+            if item is None:
+                continue
+            if isinstance(item, dict):
+                # 模型把事件写成 {"id": "EVT_X"} 时取 ID，而不是把 dict repr 当成事件名。
+                for key in ("id", "name", "key", "event_id"):
+                    candidate = item.get(key)
+                    if isinstance(candidate, str) and candidate.strip():
+                        out.append(candidate.strip())
+                        break
+                continue
+            out.append(str(item))
+        return out
+    return []
+
+
+def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Optional[str]:
+    """真实通道前置：工作区缺少命令引用的权威回放器时，把模板落到命令指向的相对路径。
+
+    L3 生产沙箱只包含本任务产出的文件（SYS 写域不含 game/tools/），若直接按
+    ``node tools/scenario_replay.mjs`` 执行会因找不到脚本而把真实回放判成失败。
+    这里补齐的是编排器在 E8 同样会注入的权威模板，语义不变、只是让真实回放真正跑起来；
+    补齐位置记入证据，便于审计。绝对路径/盘符/越界路径一律不补齐。
+
+    只允许在一次性生产沙箱里调用（见 ``run_scenarios_replay_with_evidence`` 的
+    ``stage_harness`` 说明）；E8/L2 的候选树不得改写。
+    """
+    match = _REPLAY_HARNESS_RE.search(str(replay_cmd or ""))
+    if not match or not AUTHORITATIVE_REPLAY_TEMPLATE.is_file():
+        return None
+    rel = match.group("path").replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    parts = [part for part in rel.split("/") if part]
+    if not parts or rel.startswith("/") or ":" in rel or ".." in parts:
+        return None
+    candidates: List[Path] = []
+    if (workdir / "game" / "package.json").is_file() and not (workdir / "package.json").is_file():
+        candidates.append(workdir / "game" / Path(*parts))
+    candidates.append(workdir / Path(*parts))
+    template_text = AUTHORITATIVE_REPLAY_TEMPLATE.read_text(encoding="utf-8")
+    for target in candidates:
+        if target.is_file():
+            return None
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(template_text, encoding="utf-8", newline="\n")
+        except OSError as exc:  # 补齐失败不改变判定口径，交给命令自身报错
+            logger.warning("权威回放器补齐失败 [%s]: %s", target, exc)
+            return None
+        return target.relative_to(workdir).as_posix()
+    return None
 
 
 def _scenario_injected_events(sc: ScenarioSpec) -> Set[str]:
@@ -801,6 +952,9 @@ def _apply_generic_transition_rules(
             act_input = act.get("input")
             act_event = act.get("inject_event")
             for rule in transitions:
+                # 模型可能把规则写成字符串/列表：非对象规则直接忽略，不让确定性检查崩。
+                if not isinstance(rule, dict):
+                    continue
                 if rule.get("on_input") and rule.get("on_input") != act_input:
                     continue
                 if rule.get("on_event") and rule.get("on_event") != act_event:
@@ -808,20 +962,32 @@ def _apply_generic_transition_rules(
                 if rule.get("mode") and rule.get("mode") != act.get("mode"):
                     continue
                 # 检查前置条件 when_state
-                when_st = rule.get("when_state") or {}
+                when_st = _as_rule_mapping(rule.get("when_state"))
                 if any(state.get(k) != v for k, v in when_st.items()):
                     continue
-                for k, expr in (rule.get("set_state") or {}).items():
+                for k, expr in _as_rule_mapping(rule.get("set_state")).items():
                     if isinstance(expr, str) and (expr.startswith("+") or expr.startswith("-")):
-                        cur = int(state.get(k, 0))
-                        nxt = cur + int(expr)
-                        bounds = rule.get("clamp", {}).get(k)
-                        if isinstance(bounds, list) and len(bounds) == 2:
-                            nxt = max(int(bounds[0]), min(int(bounds[1]), nxt))
+                        try:
+                            cur = int(state.get(k, 0))
+                            nxt = cur + int(expr)
+                        except (TypeError, ValueError):
+                            # 非数值表达式（如 "+?" 或对象）按原样写入，交由场景断言暴露问题。
+                            state[k] = expr
+                            continue
+                        bounds = _as_rule_mapping(rule.get("clamp")).get(k)
+                        if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+                            try:
+                                nxt = max(int(bounds[0]), min(int(bounds[1]), nxt))
+                            except (TypeError, ValueError):
+                                pass
                         state[k] = nxt
                     else:
                         state[k] = expr
-                for ev in rule.get("emit_events") or ([] if not rule.get("emit_event") else [rule["emit_event"]]):
+                raw_emit = rule.get("emit_events")
+                emit_list = _as_string_list(raw_emit)
+                if not emit_list and rule.get("emit_event"):
+                    emit_list = _as_string_list(rule["emit_event"])
+                for ev in emit_list:
                     emitted.append(str(ev))
     return state, emitted
 
@@ -889,10 +1055,15 @@ def run_scenarios_replay_with_evidence(
     replay_cmd: Optional[str] = None,
     is_mock_mode: bool = True,
     full_log: bool = False,
+    stage_harness: bool = False,
 ) -> Tuple[bool, List[str], Dict[str, Any]]:
     """
     §5.5 确定性场景回放测试桩（双通道 + P0 证据输出）：
     返回 (passed, errors, evidence_dict)，明确区分 run_mode 为 REAL / MOCK / NONE。
+
+    ``stage_harness`` 仅用于 L3 生产沙箱这类一次性工作目录：那里只有本任务产物，
+    缺少命令引用的权威回放器时先补齐模板再执行；E8/L2 的候选树一律保持只读，
+    由编排器自身的 harness 注入流程负责，绝不在验证过程中改写候选文件。
     """
     scenario_ids = [sc.scenario_id for sc in scenarios]
     ac_coverage = sorted({ac for sc in scenarios for ac in sc.covers})
@@ -923,11 +1094,15 @@ def run_scenarios_replay_with_evidence(
         }
 
     if not is_mock_mode:
+        # L3 生产沙箱通常只有本任务产物（SYS 写域不含 game/tools/），先补齐命令引用的
+        # 权威回放器模板，避免真实通道因「找不到脚本」被误判成实现失败。
+        staged_harness = stage_authoritative_replay_harness(workdir, replay_cmd) if stage_harness else None
         ok, errs, per_results, run_log = _run_via_external_harness(scenarios, workdir, replay_cmd)
         return ok, errs, {
             "req_id": req_id,
             "run_mode": "REAL" if any(result["outcome"] != "START_ERROR" for result in per_results) else "NONE",
             "replay_cmd": replay_cmd,
+            **({"staged_harness": staged_harness} if staged_harness else {}),
             "scenario_ids": scenario_ids,
             "scenario_bundle_sha256": bundle_sha,
             "declared_ac_coverage": ac_coverage,
@@ -951,13 +1126,63 @@ def run_scenarios_replay_with_evidence(
             "run_log": "",
         }
 
-    impl_data = json.loads(impl_path.read_text(encoding="utf-8"))
-    declared_inputs = set(impl_data.get("inputs", []))
+    try:
+        impl_data = json.loads(impl_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        # 非法 JSON 是产物缺陷，用可读的检查失败表达，而不是把解析异常抛给调用方。
+        err = f"系统实现文件不是合法 JSON: {impl_path.relative_to(workdir).as_posix()} ({exc})"
+        return False, [err], {
+            "req_id": req_id,
+            "run_mode": "MOCK",
+            "scenario_ids": scenario_ids,
+            "scenario_bundle_sha256": bundle_sha,
+            "ac_coverage": ac_coverage,
+            "per_scenario_results": [],
+            "errors": [err],
+            "run_log": "",
+        }
+    if not isinstance(impl_data, dict):
+        err = f"系统实现文件必须是 JSON 对象: {impl_path.relative_to(workdir).as_posix()}"
+        return False, [err], {
+            "req_id": req_id,
+            "run_mode": "MOCK",
+            "scenario_ids": scenario_ids,
+            "scenario_bundle_sha256": bundle_sha,
+            "ac_coverage": ac_coverage,
+            "per_scenario_results": [],
+            "errors": [err],
+            "run_log": "",
+        }
+    # 模型常把 inputs/states/events 写成对象数组（[{"id": "IN_X"}]）：统一字符串化，
+    # 无法识别的元素只记 diagnostics，绝不让确定性检查因 unhashable 抛 TypeError。
+    diagnostics: List[Dict[str, Any]] = []
+    declared_inputs = set(
+        _normalize_contract_id_list(
+            impl_data.get("inputs"), field="inputs", req_id=req_id, diagnostics=diagnostics
+        )
+    )
+    # states/events 在本通道不参与判定，但仍做同样的字符串化，避免下游（证据/diagnostics）
+    # 再次拿到不可哈希或非字符串元素。
+    declared_states = _normalize_contract_id_list(
+        impl_data.get("states"), field="states", req_id=req_id, diagnostics=diagnostics
+    )
+    declared_events = _normalize_contract_id_list(
+        impl_data.get("events"), field="events", req_id=req_id, diagnostics=diagnostics
+    )
     # 显式声明 transitions（即使为空列表）时严格按实现规则解释；仅当实现 JSON 完全未声明
     # transitions 时才启用内置演示规则（mock 演示项目参考实现）。
     has_declared_transitions = "transitions" in impl_data
     raw_transitions = impl_data.get("transitions")
     declared_transitions = raw_transitions if isinstance(raw_transitions, list) else []
+    if raw_transitions is not None and not isinstance(raw_transitions, list):
+        diagnostics.append(
+            {
+                "reason": "transitions_not_list",
+                "field": "transitions",
+                "req_id": req_id,
+                "value_type": type(raw_transitions).__name__,
+            }
+        )
     errors: List[str] = []
     per_results: List[Dict[str, Any]] = []
 
@@ -1002,6 +1227,10 @@ def run_scenarios_replay_with_evidence(
         "req_id": req_id,
         "run_mode": "MOCK",
         "impl_path": impl_path.relative_to(workdir).as_posix(),
+        "declared_inputs": sorted(declared_inputs),
+        "declared_states": list(declared_states),
+        "declared_events": list(declared_events),
+        "impl_diagnostics": diagnostics,
         "scenario_ids": scenario_ids,
         "scenario_bundle_sha256": bundle_sha,
         "ac_coverage": ac_coverage,
