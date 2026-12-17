@@ -9,7 +9,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
-from urllib.parse import unquote, urlparse, urlsplit
+from urllib.parse import quote, unquote, urlparse, urlsplit
 
 from deliberation.engine import DeliberationEngine
 from deliberation.schemas import DeliberationError, DeltaRfcInput
@@ -44,6 +44,33 @@ class _MountedServerView:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._parent, name)
+
+
+def _fetch_l3_json(execution_url: str, path: str, timeout: float = 1.5) -> Dict[str, Any]:
+    parsed = urlsplit(execution_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8081
+    conn = HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"Accept": "application/json"})
+        resp = conn.getresponse()
+        raw = resp.read()
+    finally:
+        conn.close()
+    if resp.status != 200:
+        raise RuntimeError(f"HTTP {resp.status}")
+    data = json.loads(raw.decode("utf-8"))
+    return data if isinstance(data, dict) else {}
+
+
+def _first_sync_error(last_sync: Optional[Dict[str, Any]]) -> Optional[str]:
+    errors = (last_sync or {}).get("errors") or []
+    if not errors:
+        return None
+    first = errors[0]
+    if isinstance(first, dict):
+        return str(first.get("reason") or first.get("file") or first)
+    return str(first)
 
 
 class StudioHTTPServer(ThreadingHTTPServer):
@@ -207,6 +234,104 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         getattr(sub, method)()
         self.close_connection = sub.close_connection
+
+    def _build_execution_link(self, o_eng: OrchestratorEngine) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        l2_channel = o_eng._channel_status()
+        l2_projects: List[Dict[str, Any]] = []
+        for item in o_eng.list_projects():
+            pid = item["project_id"]
+            try:
+                status = o_eng.get_runtime_status(pid)
+                l2_projects.append({
+                    "project_id": pid,
+                    "spec_version": item.get("spec_version"),
+                    "channel": status.get("channel"),
+                    "confirmed": (status.get("channel") or {}).get("confirmed", 0),
+                    "pending": (status.get("channel") or {}).get("pending", 0),
+                    "last_sync": status.get("last_sync"),
+                    "last_error": status.get("last_error"),
+                })
+            except Exception as exc:
+                l2_projects.append({"project_id": pid, "error": str(exc)})
+        proxy = srv.execution_url
+        l3: Dict[str, Any] = {
+            "available": False,
+            "proxy_configured": bool(proxy),
+            "proxy_url": proxy,
+            "projects": [],
+            "error": None,
+        }
+        if proxy:
+            try:
+                listing = _fetch_l3_json(proxy, "/api/projects")
+                pids = [str(p.get("project_id")) for p in listing.get("projects") or [] if p.get("project_id")]
+                for pid in pids:
+                    try:
+                        snap = _fetch_l3_json(proxy, f"/api/projects/{quote(pid, safe='')}/execution")
+                        remote = snap.get("remote") or {}
+                        outbox = remote.get("outbox") or {}
+                        last_sync = remote.get("last_sync")
+                        l3["projects"].append({
+                            "project_id": snap.get("project_id"),
+                            "spec_version": snap.get("spec_version"),
+                            "remote_role": snap.get("remote_role"),
+                            "worker_mode": snap.get("worker_mode"),
+                            "channel_mode": remote.get("mode"),
+                            "channel": remote or None,
+                            "confirmed": outbox.get("confirmed", 0),
+                            "pending": outbox.get("pending", 0),
+                            "last_sync": last_sync,
+                            "last_error": _first_sync_error(last_sync),
+                        })
+                    except Exception as exc:
+                        l3["projects"].append({"project_id": pid, "error": str(exc)})
+                l3["available"] = True
+            except Exception as exc:
+                l3["error"] = str(exc)
+        l2_errors: List[str] = []
+        for row in l2_projects:
+            if row.get("last_error"):
+                err = row["last_error"]
+                l2_errors.append(str(err.get("message") if isinstance(err, dict) else err))
+            sync_err = _first_sync_error(row.get("last_sync"))
+            if sync_err:
+                l2_errors.append(sync_err)
+        if not l2_channel.get("connected") and l2_channel.get("reason"):
+            l2_errors.append(str(l2_channel["reason"]))
+        l3_errors: List[str] = []
+        if l3.get("error"):
+            l3_errors.append(str(l3["error"]))
+        for row in l3.get("projects") or []:
+            if row.get("last_error"):
+                l3_errors.append(str(row["last_error"]))
+            if row.get("error"):
+                l3_errors.append(str(row["error"]))
+        return {
+            "proxy": {
+                "configured": bool(proxy),
+                "url": proxy,
+                "note": "共享目录模式下 HTTP 仅代理页面与接口，HTTP 桥模式下由协议端点传输 E1/E8。",
+            },
+            "event_transport": {
+                "l2": {
+                    "channel_mode": l2_channel.get("mode"),
+                    "connected": bool(l2_channel.get("connected") and (l2_channel.get("mode") != "http" or l3["available"])),
+                    "channel": l2_channel,
+                    "projects": l2_projects,
+                    "last_errors": l2_errors[:5],
+                },
+                "l3": {
+                    **l3,
+                    "last_errors": l3_errors[:5],
+                },
+                "mode": l2_channel.get("mode"),
+                "connected": bool(l2_channel.get("connected") and (l2_channel.get("mode") != "http" or l3["available"])),
+                "confirmed": l2_channel.get("confirmed", 0),
+                "pending": l2_channel.get("pending", 0),
+                "last_errors": (l2_errors + l3_errors)[:5],
+            },
+        }
 
     def _build_studio_status(self) -> Dict[str, Any]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
@@ -373,6 +498,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 "enabled_count": len(plugin_list),
             },
             "links": links,
+            "execution_link": self._build_execution_link(o_eng),
         }
 
     def _probe_execution_projects(self, execution_url: str) -> Tuple[bool, List[str]]:

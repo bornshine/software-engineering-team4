@@ -182,13 +182,15 @@ def run_l2_group_reviews(
             continue
         l2_reports[tid] = l2_rep.model_dump(mode="json")
         if l2_rep.decision != "PASS":
+            if not l2_rep.findings:
+                l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
             for finding in l2_rep.findings:
                 if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
                     )
                 else:
-                    l2_failures.append(f"[{tid}] {getattr(finding, 'note', '') or finding.evidence or finding.ac_id}")
+                    l2_failures.append(f"[{tid}] {finding.evidence or finding.fix_hint or finding.ac_id}")
     return {
         "reports": l2_reports,
         "errors": l2_errors,

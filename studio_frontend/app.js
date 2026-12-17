@@ -782,6 +782,7 @@
   }
 
   function renderLinksPopover() {
+    renderExecutionLink();
     const listEl = $("links-list");
     const links = state.studioStatus?.links || [];
     if (!links.length) {
@@ -871,6 +872,40 @@
         await pushProjectToOrchestrator(btn.dataset.pushL2, btn.dataset.pushDir, { autoStart: true });
       };
     });
+  }
+
+  function renderExecutionLink() {
+    const el = $("execution-link");
+    if (!el) return;
+    const link = state.studioStatus?.execution_link;
+    if (!link) {
+      el.innerHTML = `<div style="color:var(--text-muted); padding:8px 0;">暂无链路状态。</div>`;
+      return;
+    }
+    const transport = link.event_transport || {};
+    const l2 = transport.l2 || {};
+    const l3 = transport.l3 || {};
+    const errors = [...(l2.last_errors || []), ...(l3.last_errors || [])].filter(Boolean);
+    const l2Projects = (l2.projects || []).map((p) => `<span>${esc(p.project_id)} @ ${esc(p.spec_version)} · 确认 ${esc(p.confirmed ?? 0)} · 待确认 ${esc(p.pending ?? 0)}</span>`).join("");
+    const l3Projects = (l3.projects || []).map((p) => p.error
+      ? `<span>${esc(p.project_id)} · 不可读：${esc(p.error)}</span>`
+      : `<span>${esc(p.project_id)} @ ${esc(p.spec_version)} · 角色 ${esc(p.remote_role || "未配置")} · 模式 ${esc(p.channel_mode || "未配置")} · 确认 ${esc(p.confirmed ?? 0)} · 待确认 ${esc(p.pending ?? 0)}</span>`).join("");
+    const modeText = transport.connected ? `已接通 · ${transport.mode}` : `未接通 · ${transport.mode || "unknown"}`;
+    el.innerHTML = `
+      <div class="link-row">
+        <div class="link-row-top">
+          <div><span class="link-title">事件通道</span><span class="link-id">${esc(modeText)}</span></div>
+          <span class="sync-tag ${transport.connected ? "ALIGNED" : "L1_IN_PROGRESS"}">${esc(transport.connected ? (transport.mode === "http" ? "HTTP 桥" : "共享目录 Spool") : "仅代理/未接通")}</span>
+        </div>
+        <div class="link-meta">
+          <span>HTTP 代理：${esc(link.proxy?.configured ? link.proxy.url : "未配置")}</span>
+          <span>待确认 ${esc(transport.pending ?? 0)} · 已确认 ${esc(transport.confirmed ?? 0)}</span>
+        </div>
+        <div class="link-meta">${l2Projects || "<span>L2 未载入项目</span>"}</div>
+        <div class="link-meta">${l3Projects || `<span>L3 ${l3.available ? "无项目" : "不可达" + (l3.error ? "：" + esc(l3.error) : "")}</span>`}</div>
+        ${errors.length ? `<div class="link-meta"><span style="color:var(--danger,#d9534f)">最近错误：${esc(errors.join(" · "))}</span></div>` : ""}
+        <div class="link-meta"><span>${esc(link.proxy?.note || "")}</span></div>
+      </div>`;
   }
 
   function setLinksOpen(open) {

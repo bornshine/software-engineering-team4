@@ -21,6 +21,7 @@
 
 ```powershell
 # 推荐：一键拉起独立第三层执行服务 (8081) + 第一/二层 Studio 门户 (8080，反向代理 /execution/* 与 /screen/*)
+# 启动器会为两端生成互补角色的共享目录通道配置（E1/E8 事件，非 HTTP 代理），并支持用 --runtime-root 指定隔离状态根。
 python run_all.py --mock --demo-seed --studio-port 8080 --execution-port 8081
 
 # 或分终端独立启动各层服务（物理进程完全解耦）：
@@ -33,6 +34,7 @@ python studio_app.py --mock --demo-seed --execution-url http://127.0.0.1:8081 --
 ```
 
 * 访问 `http://127.0.0.1:8080/`，在顶栏切换 **01 讨论策划**、**02 编排**、**03 执行**（独立执行层直连地址为 `http://127.0.0.1:8081/execution/`，只读大屏 `/screen/`）。
+  * **默认入口的通道配置**：`run_all.py` 为 Studio 内的 L2 与独立 L3 生成同一项目、规格、模板、通道 ID 和共享目录的互补角色配置，通道模式为 `spool`（HMAC-SHA256 共享目录）；`--exec-port` 与文档参数 `--execution-port` 等价。传给 Studio 的 `--execution-url` 在默认模式下仅代理页面与接口。显式指定 `--transport http` 可改用上游双向 HTTP 桥和 `--shared-blob-dir`，不会同时投递到共享目录。顶栏「项目链路」显示两端项目与版本、通道模式、待确认数和最近错误。
   * **正向交接（L1 → L2）**：第一层 Step 5 冻结交付包后，直接送入第二层展开 DAG/CPM 与 `contracts/*` 基线；
   * **控制面派单与验收（L2 ↔ L3，`exec-protocol/v2`）**：
     * **BOOTSTRAP 组（`TG-BOOTSTRAP-TECH`）**：`TECH-001` 工程骨架由 L3 生产，L2 独占写 `contracts/*`，E8 技术接收通过后自动注入权威 `game/tools/scenario_replay.mjs` 回放器并快进 `main`；

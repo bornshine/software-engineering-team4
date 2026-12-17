@@ -314,15 +314,42 @@ class OrchestratorEngine:
             if sess is not None:
                 self._emit(sess, "ORCHESTRATOR_ERROR", payload={"source": source, "message": err_entry["message"]})
 
+    def _channel_status(self) -> Dict[str, Any]:
+        try:
+            return self.channel.status()
+        except Exception as exc:
+            return {
+                "mode": self.channel.mode,
+                "connected": False,
+                "reason": self.guard.redact_text(str(exc)),
+                "confirmed": 0,
+                "pending": 0,
+            }
+
+    def _last_sync_summary(self, project_id: str, spec_version: str) -> Optional[Dict[str, Any]]:
+        path = self._e1_e8_state_path(project_id)
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if data.get("spec_version") != spec_version:
+            return None
+        return data.get("last_sync")
+
     def get_runtime_status(self, project_id: str) -> Dict[str, Any]:
         with self._lock:
             sess = self._load_session(project_id)
             st = self._runtime_status.get(project_id, {})
+            channel = self._channel_status()
             return {
                 "project_id": project_id,
                 "project_state": sess.project_state.value,
                 "architecture": "pure_control_plane",
                 "channel_mode": self.channel.mode,
+                "channel": channel,
+                "last_sync": self._last_sync_summary(project_id, sess.spec_version),
                 "last_error": st.get("last_error"),
                 "error_count": int(st.get("error_count", 0)),
                 "recent_errors": list(st.get("recent_errors") or []),
@@ -429,6 +456,8 @@ class OrchestratorEngine:
                 "spec_version": session.spec_version,
                 "project_state": session.project_state.value,
                 "channel_mode": self.channel.mode,
+                "channel": self._channel_status(),
+                "last_sync": state.get("last_sync"),
                 "plan": state["plan"],
                 "dispatched": state["dispatched"],
                 "pending_deliveries": sorted(state["pending_deliveries"].keys()),
@@ -1612,7 +1641,7 @@ class OrchestratorEngine:
                 if hasattr(self.channel, "outbox_status")
                 else (0, 0)
             )
-            return {
+            result = {
                 "received": len(received_deliveries) + received_reports,
                 "duplicates": duplicates,
                 "confirmed": confirmed,
@@ -1622,6 +1651,16 @@ class OrchestratorEngine:
                 "rejected_count": len(rejected_messages),
                 "errors": errors,
             }
+            state["last_sync"] = {
+                "at": utc_now_iso(),
+                "received": result["received"],
+                "duplicates": duplicates,
+                "confirmed": confirmed,
+                "pending": pending,
+                "errors": errors,
+            }
+            self._save_e1_e8_state(project_id, state)
+            return result
 
     @_serialized_operation("e8_receive")
     def receive_e8_package(

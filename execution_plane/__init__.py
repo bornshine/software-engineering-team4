@@ -1,7 +1,7 @@
 """Independent L3 Execution Plane package (zero imports from orchestrator or deliberation)."""
 
 from .ai import Calls, ExecutionAiRunner, Model, Producer, ProjectWorkers, Roster, materialize, validated_roster
-from .artifacts import artifact_bytes, artifact_file
+from .artifacts import artifact_bytes, artifact_file, artifact_preview, artifact_text
 from .asset_synth import materialize_assets, synthesize_svg_bytes, synthesize_wav_bytes
 from .config import DISCIPLINES, ExecutionTemplate, GroupPolicy, ItemPolicy, load_templates
 from .mock_producer import MockWorker, ProducerResult, mock_output_paths
@@ -30,6 +30,8 @@ __all__ = [
     "StandaloneExecutionRuntime",
     "artifact_bytes",
     "artifact_file",
+    "artifact_preview",
+    "artifact_text",
     "build_execution_plan",
     "dispatch_blocker",
     "group_blockers",
