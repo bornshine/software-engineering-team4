@@ -44,7 +44,12 @@ from se_contracts.integration import (
     TOTAL_INTEGRATION_EVENTS,
     IntegrationSnapshot,
 )
-from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.hashing import (
+    canonical_content_bytes,
+    canonical_file_bytes,
+    compute_file_sha256,
+    stable_json_sha256,
+)
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import (
     IntegrationError,
@@ -52,7 +57,14 @@ from se_contracts.protocol import (
     sign_event_envelope,
 )
 from se_contracts.scenario_runner import author_scenarios_for_sys, stage_authoritative_replay_harness
-from se_contracts.schemas import ArtifactFile, OrchestratorError, ProjectState, TaskKind, TaskStatus
+from se_contracts.schemas import (
+    ArtifactFile,
+    ArtifactManifest,
+    OrchestratorError,
+    ProjectState,
+    TaskKind,
+    TaskStatus,
+)
 from se_contracts.state_owner import utc_now_iso
 from se_contracts.write_scope import is_path_allowed
 
@@ -2572,7 +2584,7 @@ class ExecutionService:
                     allowed |= {"receive", "activate", *TOTAL_ACTIONS,
                                 "rejectpackage", "rejectmilestone", "resolve",
                                 "retryround", "abandongroup",
-                                "reset_autorun_retries"}
+                                "reset_autorun_retries", "restore_version"}
             require(action in allowed, "此操作不属于当前 E1/E8 试点角色。")
         command_id = body.get("command_id")
         require(isinstance(command_id, str) and 0 < len(command_id) <= 128, "需要有效的 command_id。")
@@ -2731,6 +2743,8 @@ class ExecutionService:
                         return {"prepared_ai": pending}
                 elif action == "reset_autorun_retries":
                     self._reset_autorun_retries(db, key, group, body)
+                elif action == "restore_version":
+                    self._restore_version(db, key, plan, group, session, bundle, body)
                 elif action in {"rejectpackage", "rejectmilestone", "resolve", "retryround", "abandongroup"}:
                     self._rework_action(db, key, plan, group, session, action, body)
                 else:
@@ -3388,6 +3402,398 @@ class ExecutionService:
         group["state_revision"] += 1
         self._emit(db, key, group, "autorun_retries_reset",
                    {"task_id": task_id, **record}, actor="human_director")
+
+    def _restore_version(self, db, key, plan, group, session, bundle, body):
+        """正式回退子项到历史版本：拷贝源版本生成新版本，不调模型。
+
+        背景：revise 多轮整包重产回归时，老大拍板回退到历史真过版（如
+        QA-FINAL 真过的 v4），但正式通道只有 submit 模型生产、无 restore
+        命令。本命令是该状态的正式出口：组已重开（delivery/candidate
+        均未生效、无 pending_review、子项 QUEUED 或 REJECTED_BY_GOD
+        且未被领取）时，把源
+        版本 files/bindings 深拷贝为新版本（version=len(versions)+1），
+        保留源 verification_mode/worker_model/provider 等来源字段；
+        源版本必须是 real 且带 PASS 的 AI.REVIEW（绝不把 mock 产物或
+        未审产物洗成 real），AI.REVIEW 不真调模型、携带源结果并在
+        restored_from 标注 review_carried_from_version；确定性检查
+        （L1/联调静态门/FILE.MANIFEST/落地引用）对拷贝文件按真实口径
+        重跑，任一 FAIL 整单拒绝且不落新版本、不改状态。状态迁移与
+        submit 成功后一致（SUBMITTED→SCREENING→APPROVED/PENDING_GOD，
+        刚性/抽查规则不变），之后 candidate→deliver→receive 全走既有
+        通道。expected_revision 为组 state_revision（同
+        reset_autorun_retries/rework 组命令口径）；command_id 幂等由
+        command() 框架统一处理。
+
+        可选 file_overrides（path->content）：回退时只修正源版本已有
+        文件（如集成测试一处期望算术），路径必须在源版本文件集内且在
+        write_scope 内，否则拒绝；override 后逐文件 sha 重算，
+        restored_from 记录 override_paths 及各文件前后 sha，确定性
+        检查对 override 后内容重跑。
+        """
+        def fail(reason, message, **details):
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT", message,
+                {"reason": reason, **details})
+
+        revision = body.get("expected_revision")
+        if type(revision) is not int or group["state_revision"] != revision:
+            fail("restore_revision_conflict", "执行组已变化，请刷新后重试。",
+                 expected_revision=revision,
+                 group_state_revision=group["state_revision"])
+        actor = body.get("actor")
+        audit_id = body.get("audit_id")
+        reason = body.get("reason")
+        if not (isinstance(actor, str) and 0 < len(actor.strip()) <= 128):
+            fail("restore_actor_invalid",
+                 "restore_version 需要显式 actor（最多 128 字）。")
+        if not (isinstance(audit_id, str) and 0 < len(audit_id.strip()) <= 128):
+            fail("restore_audit_id_invalid",
+                 "restore_version 需要显式 audit_id（最多 128 字）。")
+        if not (isinstance(reason, str) and 0 < len(reason.strip()) <= 2000):
+            fail("restore_reason_invalid",
+                 "请填写回退原因（最多 2000 字）。")
+        actor, audit_id, reason = actor.strip(), audit_id.strip(), reason.strip()
+        task_id = body.get("task_id")
+        item = group["items"].get(task_id) if isinstance(task_id, str) else None
+        if item is None:
+            fail("restore_task_not_found", "执行子项不存在。", task_id=task_id)
+        # 前置：组已重开。delivery/candidate 仍生效或有待裁决时必须先走
+        # resolve/返工通道重开，不许在生效包上直接换版本。
+        if group.get("delivery") or group.get("candidate") \
+                or group.get("pending_review"):
+            fail("restore_group_not_reopened",
+                 "任务包仍有生效 delivery/candidate 或待裁决打回，"
+                 "请先重开执行组再回退版本。",
+                 task_id=task_id,
+                 delivery_status=(group.get("delivery") or {}).get("status"),
+                 has_candidate=bool(group.get("candidate")),
+                 has_pending_review=bool(group.get("pending_review")))
+        # REJECTED_BY_GOD 同样可恢复：总合流 QA 打回恢复包后子项经
+        # 三级警告进 WAITING_DISPOSITION，老大裁决 retryround 后变
+        # REJECTED_BY_GOD（未领取），此时应能再次 restore。
+        if item.get("state") not in {"QUEUED", "REJECTED_BY_GOD"} \
+                or item.get("claim"):
+            fail("restore_item_not_queued",
+                 "只有 QUEUED 或 REJECTED_BY_GOD 且未被领取的子项"
+                 "可回退版本。",
+                 task_id=task_id, item_state=item.get("state"),
+                 has_claim=bool(item.get("claim")))
+        unapproved_deps = [dep for dep in item.get("depends_on") or []
+                           if group["items"][dep]["state"] != "APPROVED"]
+        if unapproved_deps:
+            fail("restore_dependencies_not_approved",
+                 "前置子项未批准，不能回退该子项版本。",
+                 task_id=task_id, unapproved_dependencies=unapproved_deps)
+
+        source_version = body.get("source_version")
+        source_sha = body.get("source_package_sha256")
+        if source_version is not None and type(source_version) is not int:
+            fail("restore_source_version_invalid",
+                 "source_version 必须是整数版本号。", task_id=task_id)
+        if source_sha is not None and not (
+                isinstance(source_sha, str) and source_sha.strip()):
+            fail("restore_source_sha_invalid",
+                 "source_package_sha256 必须是非空字符串。", task_id=task_id)
+        if source_version is None and source_sha is None:
+            fail("restore_source_missing",
+                 "restore_version 需要 source_version 或 "
+                 "source_package_sha256（二选一）。", task_id=task_id)
+        source_sha = source_sha.strip() if isinstance(source_sha, str) else None
+        versions = item.get("versions") or []
+        by_version = next((v for v in versions
+                           if v.get("version") == source_version), None) \
+            if source_version is not None else None
+        by_sha = next((v for v in versions
+                       if v.get("sha256") == source_sha), None) \
+            if source_sha is not None else None
+        if source_version is not None and by_version is None:
+            fail("restore_source_not_found", "源版本不存在于该子项 versions。",
+                 task_id=task_id, source_version=source_version,
+                 available_versions=[v.get("version") for v in versions])
+        if source_sha is not None and by_sha is None:
+            fail("restore_source_not_found",
+                 "source_package_sha256 不对应该子项任一历史版本。",
+                 task_id=task_id, source_package_sha256=source_sha,
+                 available_versions=[v.get("version") for v in versions])
+        if by_version is not None and by_sha is not None \
+                and by_version is not by_sha:
+            fail("restore_source_mismatch",
+                 "source_version 与 source_package_sha256 指向不同版本。",
+                 task_id=task_id, source_version=source_version,
+                 source_package_sha256=source_sha,
+                 version_artifact_sha256=by_version.get("sha256"),
+                 sha_version=by_sha.get("version"))
+        source = by_version if by_version is not None else by_sha
+        # 真实性护栏：只许回退 real 版且源 AI.REVIEW 已 PASS；mock/未审
+        # 产物绝不经 restore 洗成 real（verification_mode 原样保留）。
+        if source.get("verification_mode") != "real":
+            fail("restore_source_not_real",
+                 "源版本 verification_mode 不是 real，拒绝回退"
+                 "（mock 产物不得经 restore 冒充真实证据）。",
+                 task_id=task_id, source_version=source.get("version"),
+                 verification_mode=source.get("verification_mode"))
+        source_checks = source.get("checks") or []
+        reviews = [c for c in source_checks
+                   if isinstance(c, dict) and c.get("check_id") == "AI.REVIEW.v1"]
+        if not reviews or reviews[-1].get("result") != "PASS":
+            fail("restore_review_not_passed",
+                 "源版本没有 PASS 的 AI.REVIEW 结果，拒绝携带回退。",
+                 task_id=task_id, source_version=source.get("version"),
+                 review_result=reviews[-1].get("result") if reviews else None)
+
+        # 源文件校验：写域内、路径不重复、逐文件 sha 与版本记录一致、
+        # 版本 artifact sha 与文件清单摘要一致。
+        source_files = source.get("files")
+        if not isinstance(source_files, list) or not source_files:
+            fail("restore_source_files_invalid", "源版本文件清单为空或无效。",
+                 task_id=task_id, source_version=source.get("version"))
+        blob_store = getattr(self.remote, "blob_store", None)
+        declared, seen_paths = {}, set()
+        for entry in source_files:
+            path = entry.get("path") if isinstance(entry, dict) else None
+            recorded_sha = entry.get("sha256") if isinstance(entry, dict) else None
+            if not isinstance(path, str) or not isinstance(recorded_sha, str) \
+                    or path.casefold() in seen_paths:
+                fail("restore_source_files_invalid",
+                     "源版本文件清单含无效或重复路径。",
+                     task_id=task_id, path=path if isinstance(path, str) else None)
+            seen_paths.add(path.casefold())
+            if not is_path_allowed(path, item["write_scope"]):
+                fail("restore_file_out_of_scope",
+                     "源版本文件超出子项写域，拒绝回退。",
+                     task_id=task_id, path=path,
+                     write_scope=list(item["write_scope"]))
+            try:
+                raw = artifact_bytes(entry, blob_store=blob_store)
+                canonical = canonical_content_bytes(Path(path), raw)
+            except Exception as exc:
+                fail("restore_file_unreadable",
+                     f"源版本文件内容不可读：{path}（{type(exc).__name__}）。",
+                     task_id=task_id, path=path)
+            actual_sha = hashlib.sha256(canonical).hexdigest()
+            if actual_sha != recorded_sha:
+                fail("restore_file_sha_mismatch",
+                     "源版本文件 sha 与版本记录不一致，拒绝回退。",
+                     task_id=task_id, path=path,
+                     recorded_sha256=recorded_sha, actual_sha256=actual_sha)
+            declared[path] = recorded_sha
+        if stable_json_sha256(declared) != source.get("sha256"):
+            fail("restore_artifact_sha_mismatch",
+                 "源版本 artifact sha 与文件清单摘要不一致，拒绝回退。",
+                 task_id=task_id, source_version=source.get("version"),
+                 artifact_sha256=source.get("sha256"))
+
+        # file_overrides 护栏：只能改源版本已有且写域内的文件。
+        overrides = body.get("file_overrides")
+        if overrides is None:
+            overrides = {}
+        if not isinstance(overrides, dict) or not all(
+                isinstance(p, str) and isinstance(c, str)
+                for p, c in overrides.items()):
+            fail("restore_overrides_invalid",
+                 "file_overrides 必须是 path->content 字符串映射。",
+                 task_id=task_id)
+        for path in overrides:
+            if path not in declared or not is_path_allowed(path, item["write_scope"]):
+                fail("restore_override_path_invalid",
+                     "file_overrides 路径必须是源版本已有文件且在写域内。",
+                     task_id=task_id, path=path,
+                     source_paths=sorted(declared))
+        new_files = copy.deepcopy(source_files)
+        declared_new = dict(declared)
+        override_records = []
+        for path in sorted(overrides):
+            try:
+                raw = canonical_content_bytes(
+                    Path(path), overrides[path].encode("utf-8"))
+            except Exception as exc:
+                fail("restore_override_content_invalid",
+                     f"file_overrides 内容无法编码：{path}"
+                     f"（{type(exc).__name__}）。",
+                     task_id=task_id, path=path)
+            new_sha = hashlib.sha256(raw).hexdigest()
+            index = next(i for i, f in enumerate(new_files)
+                         if f["path"] == path)
+            new_files[index] = artifact_file(path, new_sha, raw)
+            declared_new[path] = new_sha
+            override_records.append({
+                "path": path, "before_sha256": declared[path],
+                "after_sha256": new_sha})
+        bindings = copy.deepcopy(source.get("bindings") or [])
+        new_version = len(versions) + 1
+
+        checks = self._restore_deterministic_checks(
+            session, bundle, group, item, new_files, bindings, new_version)
+        failed = [c for c in checks if c["result"] != "PASS"]
+        if failed:
+            fail("restore_checks_failed",
+                 "回退版本确定性检查未通过，拒绝恢复（未落新版本）。",
+                 task_id=task_id, source_version=source.get("version"),
+                 failed_checks=[{
+                     "check_id": c["check_id"], "result": c["result"],
+                     "detail": c.get("detail"),
+                     **({"failed_checks": c["evidence"]["failed_checks"]}
+                        if isinstance(c.get("evidence"), dict)
+                        and c["evidence"].get("failed_checks") else {}),
+                     **({"violations": c["evidence"]["violations"]}
+                        if isinstance(c.get("evidence"), dict)
+                        and c["evidence"].get("violations") else {}),
+                 } for c in failed])
+        carried_review = copy.deepcopy(reviews[-1])
+        evidence = carried_review.get("evidence")
+        if not isinstance(evidence, dict):
+            evidence = {}
+            carried_review["evidence"] = evidence
+        evidence["carried_from_version"] = source.get("version")
+        evidence["restore_audit_id"] = audit_id
+        if override_records:
+            evidence["override_paths"] = [r["path"] for r in override_records]
+        checks.append(carried_review)
+
+        restored_from = {
+            "version": source.get("version"),
+            "artifact_sha256": source.get("sha256"),
+            "audit_id": audit_id, "reason": reason, "actor": actor,
+            "review_carried_from_version": source.get("version"),
+            "override_paths": [r["path"] for r in override_records],
+            "overrides": override_records,
+            "restored_at": utc_now_iso(),
+        }
+        if isinstance(source.get("restored_from"), dict):
+            restored_from["previous_restored_from"] = copy.deepcopy(
+                source["restored_from"])
+        artifact = copy.deepcopy(source)
+        artifact.update(
+            version=new_version,
+            sha256=stable_json_sha256(declared_new),
+            files=new_files, bindings=bindings, checks=checks,
+            created_at=utc_now_iso(),
+            input_sha256=artifact_input(group, item),
+            generation=item.get("generation"),
+            verification_mode="real",
+            restored_from=restored_from,
+        )
+        item["versions"].append(artifact)
+        item["claim"] = None
+        item["autorun_retry_count"] = 0
+        item.pop("last_ai_error", None)
+        self._emit(db, key, group, "artifact_restored", {
+            "task_id": task_id, "source_version": source.get("version"),
+            "artifact_version": new_version,
+            "artifact_sha256": artifact["sha256"],
+            "source_artifact_sha256": source.get("sha256"),
+            "audit_id": audit_id, "reason": reason, "actor": actor,
+            "verification_mode": "real",
+            "review_carried_from_version": source.get("version"),
+            "override_paths": restored_from["override_paths"],
+            "overrides": override_records,
+        }, actor=actor)
+        self._transition(db, key, group, item, "SUBMITTED", actor,
+                         restored_from_version=source.get("version"),
+                         audit_id=audit_id)
+        self._transition(db, key, group, item, "SCREENING", "execution")
+        target = "PENDING_GOD" if human_review(item) else "APPROVED"
+        self._transition(db, key, group, item, target, "execution",
+                         checks=checks)
+        group["state_revision"] += 1
+
+    def _restore_deterministic_checks(self, session, bundle, group, item,
+                                      files, bindings, new_version):
+        """restore 时对拷贝（及 override 后）文件重跑 submit 路径的非 AI 检查。
+
+        与 _produce 同口径：非 derived 跑 L1（真实口径 is_mock_mode=False，
+        SYS 补权威回放器）；derived/带 bindings 核落地引用仍指向当前
+        已批版本；FILE.MANIFEST 核文件/sha/写域；INTEG-RUNTIME 加联调
+        静态门。AI.REVIEW 不在此真调，由调用方携带源版本结果。
+        """
+        checks = []
+        blob_store = getattr(self.remote, "blob_store", None)
+        if not item.get("derived"):
+            task = session.tasks.get(item["source_task_id"])
+            if task is None:
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "子项源任务不存在，无法重跑 L1 确定性检查。",
+                    {"reason": "restore_task_missing",
+                     "task_id": item["task_id"],
+                     "source_task_id": item.get("source_task_id")})
+            declared = {f["path"]: f["sha256"] for f in files}
+            manifest = ArtifactManifest(
+                task_id=task.task_id, attempt=new_version,
+                files=[ArtifactFile(path=path, sha256=sha)
+                       for path, sha in declared.items()])
+            with TemporaryDirectory(prefix="se-exec-restore-") as directory:
+                root = Path(directory)
+                for entry in files:
+                    target = root / entry["path"]
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(
+                        artifact_bytes(entry, blob_store=blob_store))
+                stage_l1_replay_harness(session, task, root)
+                report = run_level1_checks_guarded(
+                    session, bundle, task, manifest, root, list(declared),
+                    is_mock_mode=False)
+            checks.append({
+                "check_id": f"{task.kind.value}.L1.v1",
+                "result": "PASS" if report.passed
+                and not report.manual_required else "FAIL",
+                "detail": "共享编排 L1 确定性检查（restore 重跑）",
+                "evidence": report.model_dump(mode="json"),
+            })
+        if item.get("derived") or bindings:
+            errors = []
+            if item.get("derived") and not bindings:
+                errors.append("derived 子项源版本缺少落地引用 bindings")
+            for binding in bindings:
+                source_item = group["items"].get(
+                    binding.get("source_task_id")) \
+                    if isinstance(binding, dict) else None
+                current = source_item["versions"][-1] \
+                    if source_item and source_item.get("versions") else None
+                current_files = {f["path"]: f["sha256"]
+                                 for f in current["files"]} if current else {}
+                if not current \
+                        or current.get("version") != binding.get("source_version") \
+                        or current.get("sha256") != binding.get("source_sha256") \
+                        or not all(current_files.get(ref.get("path"))
+                                   == ref.get("sha256")
+                                   for ref in binding.get("references") or []):
+                    errors.append(
+                        "落地索引引用了过期产物："
+                        f"{binding.get('source_task_id') if isinstance(binding, dict) else binding!r}")
+            checks.append({
+                "check_id": "SYS.LANDING.REF.v1",
+                "result": "FAIL" if errors else "PASS",
+                "detail": "；".join(errors) if errors
+                else "已生成指向当前已批内容的运行时索引（restore 重核）",
+                "evidence": bindings[0] if len(bindings) == 1 and not errors
+                else {"bindings": bindings, "errors": errors},
+            })
+        checks.append({
+            "check_id": "FILE.MANIFEST.v1", "result": "PASS",
+            "detail": "已核对文件、SHA-256 与写域（restore 重跑）",
+            "evidence": [{"path": f["path"], "sha256": f["sha256"]}
+                         for f in files],
+        })
+        if is_integ_task(item.get("source_task_id")):
+            static_files = []
+            for entry in files:
+                try:
+                    text = artifact_bytes(
+                        entry, blob_store=blob_store).decode("utf-8")
+                except Exception:
+                    text = entry.get("text")
+                static_files.append({"path": entry["path"], "text": text})
+            violations = _integ_static_violations(static_files)
+            checks.append({
+                "check_id": "INTEG.RUNTIME.STATIC.v1",
+                "result": "FAIL" if violations else "PASS",
+                "detail": "；".join(violations) if violations else
+                "联调静态门通过（必备文件/无残留/入口引用/写域/"
+                "集成测试真实声明，restore 重跑）",
+                "evidence": {"violations": violations},
+            })
+        return checks
 
     def _rework_action(self, db, key, plan, group, session, action, body):
         revision = body.get("expected_revision")
