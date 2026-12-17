@@ -677,6 +677,87 @@ class TestServiceIdempotencyAndCompletion(ServiceChainFixture):
         self.assertFalse(final.get("release_tag"), final)
 
 
+    def test_reject_total_scoped_rework_then_revision_and_qa_rerun(self):
+        """AWAITING 总验收打回叶子任务：只重开所属组，改版合入后 QA 重跑。
+
+        正式返工通道（service command 面）：reject_total 带
+        rejected_task_ids 精确判责 -> reject_release 只重开 M01_CORE
+        （BOOT 不动）；改版合入前 run_qa_final 必须拒绝（旧包仍 MERGED
+        也不得自动完成于旧 head）；重产->候选->deliver->receive 改版
+        合入后 QA-FINAL 重跑回 AWAITING，不自动 accept。
+        """
+        self.cmd("set_expected_groups", expected_groups=[BOOT, M01_CORE])
+        self.merge_group(BOOT)
+        self.merge_group(M01_CORE)
+        self.cmd("run_qa_final", triggered_by="human_director", actor="human_director")
+        self.assertEqual(self.integration().get("state"), "AWAITING_TOTAL_ACCEPTANCE")
+
+        result = self.cmd(
+            "reject_total", rejected_by="human_director", actor="human_director",
+            audit_id="audit-revise-sys001", rejected_task_ids=["SYS-001"],
+            reason="集成测试期望写错：70+25=95 不暴露，再提交才 100 暴露")
+        self.assertEqual((result.get("integration_action") or {}).get("status"),
+                         "REWORK", result.get("integration_action"))
+        self.assertEqual(self.integration().get("state"), "REWORK")
+        # 精确判责：上游 BOOT 不动，所属组 delivery 撤销、任务带反馈重开
+        self.assertEqual(self.group(BOOT)["delivery"]["status"], "MILESTONE_ACTIVE")
+        self.assertIsNone(self.group(M01_CORE)["delivery"])
+        item = self.group(M01_CORE)["items"]["SYS-001"]
+        self.assertEqual(item["state"], "QUEUED", item)
+        self.assertIn("70+25=95", json.dumps(item.get("feedback"), ensure_ascii=False))
+        # 改版合入前 QA 必须拒绝，不得在旧 head 自动完成
+        with self.assertRaises(Exception) as ctx:
+            self.cmd("run_qa_final", triggered_by="human_director",
+                     actor="human_director")
+        details = getattr(ctx.exception, "details", {}) or {}
+        self.assertEqual(details.get("code"), "TOTAL_NOT_COMPLETE",
+                         f"{ctx.exception} {details}")
+        self.assertEqual(self.integration().get("state"), "REWORK")
+
+        # 改版重产合入（mock 确定性产物可能与旧包同 sha，不断言 head 前进）
+        self.produce_all(M01_CORE)
+        self.cmd("candidate", M01_CORE)
+        self.cmd("deliver", M01_CORE)
+        self.cmd("receive", M01_CORE)
+        self.assertEqual(self.group(M01_CORE)["delivery"]["status"],
+                         "MILESTONE_ACTIVE")
+        counts = self.integration().get("counts") or {}
+        self.assertEqual(counts.get("merged"), 2, counts)
+        self.assertEqual(counts.get("dirty", 0), 0, counts)
+        # QA-FINAL 重跑回待总验收（不自动 accept）
+        self.cmd("run_qa_final", triggered_by="human_director", actor="human_director")
+        integration = self.integration()
+        self.assertEqual(integration.get("state"), "AWAITING_TOTAL_ACCEPTANCE")
+        self.assertTrue((integration.get("qa_final") or {}).get("passed"))
+
+    def test_dirty_downstream_reverified_via_receive_command(self):
+        """DIRTY 下游包经 service receive 复验清脏（不重产）。
+
+        上游改版合入把下游已合流包标 DIRTY 后，组 delivery 仍
+        MILESTONE_ACTIVE；receive 不得被 already_merged 短路，必须走
+        run_merge 复验。此处直接置 DIRTY 模拟上游改版 bookkeeping
+        （标脏本身在直调类 TestRevisionReplacement 覆盖）。
+        """
+        self.merge_group(BOOT)
+        self.merge_group(M01_CORE)
+        db = sqlite3.connect(self.state_root / "execution.sqlite3")
+        try:
+            db.execute(
+                "UPDATE total_packages SET status='DIRTY' WHERE group_id=?",
+                (M01_CORE,))
+            db.commit()
+        finally:
+            db.close()
+        counts = self.integration().get("counts") or {}
+        self.assertEqual(counts.get("dirty"), 1, counts)
+        self.cmd("receive", M01_CORE)
+        counts = self.integration().get("counts") or {}
+        self.assertEqual(counts.get("dirty", 0), 0, counts)
+        self.assertEqual(counts.get("merged"), 2, counts)
+        self.assertEqual(self.group(M01_CORE)["delivery"]["status"],
+                         "MILESTONE_ACTIVE")
+
+
 # ---------------------------------------------------------------------------
 # §9.2/§9.3/§9.4/§9.5/§9.6 直调 TotalMerger
 # ---------------------------------------------------------------------------
@@ -1021,6 +1102,54 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
         # RELEASED 后再合流新包应被状态冲突拒绝（不许发布后偷改总工程）
         with self.assertRaises(IntegrationError):
             self.driver.merge(self.factory.build(M01_MEDIA))
+
+    def test_reject_total_blocks_auto_complete_until_revision_merges(self):
+        """AWAITING 打回后旧包仍 MERGED：QA 不得在旧 head 自动完成重跑。
+
+        回归：reject_total 只清 completion 置 REWORK，旧包改版合入时才
+        SUPERSEDED；若 _maybe_auto_complete 不拦 REWORK，run_qa_final /
+        reconcile 会在改版合入前于旧 head 重组 completion 并重跑 QA，
+        静默跳过返工。改版合入后（REWORK->COLLECTING）自动完成恢复。
+        """
+        from se_contracts.integration import IntegrationError
+
+        merger = self.driver.merger
+        self.assert_merged(self.driver.merge(self.factory.build(BOOT)), BOOT)
+        self.assert_merged(self.driver.merge(self.factory.build(M01_CORE)), M01_CORE)
+        merger.set_expected_groups(PROJECT, SPEC, [BOOT, M01_CORE])
+        report = merger.run_qa_final(PROJECT, SPEC, triggered_by="human_director")
+        self.assertTrue(_get(report, "passed"), _as_dict(report))
+        self.assertEqual(self.driver.snapshot().get("state"),
+                         "AWAITING_TOTAL_ACCEPTANCE")
+        head_before = self.driver.head()
+
+        snap = _as_dict(merger.reject_total(
+            PROJECT, SPEC, rejected_by="human_director",
+            reason="集成测试期望写错，改版后重验", audit_id="audit-revise-1"))
+        self.assertEqual(snap.get("state"), "REWORK", snap)
+        # 改版合入前：run_qa_final 必须拒绝（不得自动完成于旧 head），
+        # 状态保持 REWORK、head 不动。
+        with self.assertRaises(IntegrationError) as ctx:
+            merger.run_qa_final(PROJECT, SPEC, triggered_by="human_director")
+        self.assertEqual(_error_code(ctx.exception), "TOTAL_NOT_COMPLETE")
+        self.assertEqual(self.driver.snapshot().get("state"), "REWORK")
+        self.assertEqual(self.driver.head(), head_before)
+
+        def revise(artifacts):
+            _rewrite_file(
+                artifacts["NAR-001"], "index.yaml",
+                (artifacts["NAR-001"]["files"][0].get("text") or "")
+                + "\n# revised after total reject\n")
+
+        revised = self.factory.build(M01_CORE, mutate=revise, version=2)
+        self.assert_merged(self.driver.merge(revised), M01_CORE)
+        self.assertNotEqual(self.driver.head(), head_before)
+        # 改版合入后自动完成恢复：无需再 declare 即可重跑 QA-FINAL。
+        report = merger.run_qa_final(PROJECT, SPEC, triggered_by="human_director")
+        self.assertTrue(_get(report, "passed"), _as_dict(report))
+        self.assertEqual(_get(report, "head_commit"), self.driver.head())
+        self.assertEqual(self.driver.snapshot().get("state"),
+                         "AWAITING_TOTAL_ACCEPTANCE")
 
     def test_accept_without_qa_final_refused(self):
         from se_contracts.integration import IntegrationError

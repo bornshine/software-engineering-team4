@@ -664,6 +664,14 @@ class TotalMerger:
         row = self.store.get_integration(project_id, spec_version)
         if not row or row.get("completion"):
             return False
+        if row.get("state") == TotalIntegrationState.REWORK.value:
+            # reject_total 后旧包仍是 MERGED（改版包合入时才 SUPERSEDED）：
+            # 清单表面齐全也不能自动完成，否则 reconcile / run_qa_final 会
+            # 在改版合入前于旧 head 上重组 completion、重跑 QA，静默跳过
+            # 返工。改版合入的 _after_merge_bookkeeping 先把 REWORK 翻回
+            # COLLECTING 再调本函数，故正常改版收尾不受影响；显式
+            # declare_complete 仍是人工出口，不在此拦截。
+            return False
         expected = row.get("expected_groups")
         if not expected:
             return False
@@ -2151,6 +2159,25 @@ class TotalMerger:
 
     def is_merged(self, project_id: str, spec_version: str, group_id: str) -> bool:
         return group_id in self.merged_groups(project_id, spec_version)
+
+    def package_status(
+        self, project_id: str, spec_version: str, group_id: str,
+        package_sha256: Optional[str] = None,
+    ) -> Optional[str]:
+        """Stored total-package status (MERGED/DIRTY/...), if the row exists.
+
+        The receipt dict is not updated when a merged package is dirtied by
+        an upstream revision, so callers that must distinguish MERGED from
+        DIRTY (service-layer reverify routing) read the row status here.
+        """
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        _validate_id(group_id, "group_id")
+        if package_sha256:
+            row = self.store.get_package(project_id, spec_version, group_id, package_sha256)
+        else:
+            row = self.store.find_package(project_id, spec_version, group_id)
+        return str(row["status"]) if row else None
 
     def package_receipt(
         self, project_id: str, spec_version: str, group_id: str,

@@ -76,6 +76,16 @@ from .artifacts import (
 )
 from .capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
 from .config import DISCIPLINES
+from .integ_runtime import (
+    PRODUCE_RULES as INTEG_PRODUCE_RULES,
+    REVIEW_NOTE as INTEG_REVIEW_NOTE,
+    SCOPE_OVERRIDE as INTEG_SCOPE_OVERRIDE,
+    collect_reference as _collect_integ_reference,
+    enrich_context as _enrich_integ_context,
+    is_integ_task,
+    plan_extension_added_groups,
+    static_violations as _integ_static_violations,
+)
 from .mock_producer import MockWorker, mock_output_paths
 from .plan import build_execution_plan, group_blockers
 from .remote import ROUTES
@@ -1263,6 +1273,23 @@ class ExecutionService:
         if (plan and draft.get("legacy_sha256") == plan["graph_sha256"]
                 and plan.get("template") in (None, draft["template"])):
             draft["graph_sha256"] = plan["graph_sha256"]
+        if plan and plan["graph_sha256"] != draft["graph_sha256"]:
+            # 纯增组扩展（如新增 TG-INTEG-RUNTIME 联调组）：既有组条目与任务边
+            # 逐项不变时采用新计划，已派发/已合入组原样保留，不冻结整条链；
+            # 任何对既有面的改动仍走「任务图已变化」拒绝路径。采用只改内存
+            # 中的 plan，下一次命令落盘时持久化（snapshot 只读不落盘）。
+            added = plan_extension_added_groups(plan, draft)
+            if added:
+                plan.setdefault("extensions", []).append({
+                    "added_groups": added,
+                    "from_graph_sha256": plan["graph_sha256"],
+                    "to_graph_sha256": draft["graph_sha256"],
+                })
+                plan.update(
+                    groups=draft["groups"], task_edges=draft["task_edges"],
+                    template=draft["template"], graph_sha256=draft["graph_sha256"],
+                    revision_seq=int(plan.get("revision_seq") or 1) + 1,
+                )
         return draft
 
     def _template(self, session):
@@ -2122,15 +2149,25 @@ class ExecutionService:
                 return {"action": action, "status": str(ref_dict.get("status") or "QUEUED"),
                         "total_package_status": str(ref_dict.get("status") or "QUEUED"),
                         "package": ref_dict}
-            if action == "activate" and (group.get("delivery") or {}).get("status") == "MILESTONE_ACTIVE":
+            # DIRTY 下游包：组 delivery 仍 MILESTONE_ACTIVE，但总包已被上游
+            # 改版标脏，receive/activate 必须走 run_merge 复验清脏，不能被
+            # already_merged 幂等短路（否则 DIRTY 永无服务层复验入口，
+            # QA-FINAL 永远 TOTAL_DIRTY_PACKAGES）。
+            dirty_reverify = False
+            if action in ("receive", "activate") and hasattr(merger, "package_status"):
+                dirty_reverify = merger.package_status(
+                    key[0], key[1], group["group_id"],
+                    captured["package_sha256"]) == "DIRTY"
+            if not dirty_reverify and action == "activate" and (
+                    group.get("delivery") or {}).get("status") == "MILESTONE_ACTIVE":
                 return {"action": action, "status": "MERGED", "already_merged": True}
-            if captured.get("already_merged") or (
+            if not dirty_reverify and (captured.get("already_merged") or (
                     action == "deliver" and captured.get("already_delivered")
-                    and (group.get("delivery") or {}).get("status") == "MILESTONE_ACTIVE"):
+                    and (group.get("delivery") or {}).get("status") == "MILESTONE_ACTIVE")):
                 return {"action": action, "status": "MERGED", "already_merged": True}
             # Ensure registration (crash recovery / pending submission), then merge.
             self._submit_total_package(merger, key, plan, group, session, bundle)
-            if action == "receive":
+            if action == "receive" or dirty_reverify:
                 receipt = self._run_total_merge(merger, key, plan, group, session, bundle)
             else:
                 receipt = self._call_merger(
@@ -2534,7 +2571,8 @@ class ExecutionService:
                 if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
                     allowed |= {"receive", "activate", *TOTAL_ACTIONS,
                                 "rejectpackage", "rejectmilestone", "resolve",
-                                "retryround", "abandongroup"}
+                                "retryround", "abandongroup",
+                                "reset_autorun_retries"}
             require(action in allowed, "此操作不属于当前 E1/E8 试点角色。")
         command_id = body.get("command_id")
         require(isinstance(command_id, str) and 0 < len(command_id) <= 128, "需要有效的 command_id。")
@@ -2691,6 +2729,8 @@ class ExecutionService:
                                                 roster=roster if live else None, checked_ai=checked_ai)
                     if pending:
                         return {"prepared_ai": pending}
+                elif action == "reset_autorun_retries":
+                    self._reset_autorun_retries(db, key, group, body)
                 elif action in {"rejectpackage", "rejectmilestone", "resolve", "retryround", "abandongroup"}:
                     self._rework_action(db, key, plan, group, session, action, body)
                 else:
@@ -3050,6 +3090,8 @@ class ExecutionService:
             rigidity = policy.get("rigidity", "AUTO" if task.kind == TaskKind.SYS else "RIGID")
             landing = policy.get("landing", "required" if task.kind == TaskKind.NAR else "none")
             ctx = pack_task_context(session, bundle, task)
+            if is_integ_task(task.task_id):
+                _enrich_integ_context(ctx, session, bundle)
             guidance = _feedback_list(ctx.get("guidance_notes"))
             items[task.task_id] = {
                 "task_id": task.task_id, "req_id": task.req_id, "title": task.title,
@@ -3304,6 +3346,49 @@ class ExecutionService:
             self._transition(db, key, group, item, "WAITING_DISPOSITION", "execution")
         self._emit(db, key, group, "delay_warning", warning)
 
+    def _reset_autorun_retries(self, db, key, group, body):
+        """正式重置子项 autorun 连续失败重试计数（解重试上限死锁）。
+
+        背景：模型超时等可重试失败把子项打回 QUEUED 并保留 last_ai_error，
+        autorun 每 claim 一次 autorun_retry_count +1，达上限后停止 claim；
+        此时无 pending_review/candidate，resolve/reject/retryround 都不
+        适用，计数又只在成功/打回时清零——新一轮运行或换模型后也永远
+        claim 不了。本命令是该状态的正式出口：新一轮脚本运行 / 模型配置
+        变更时由操作方显式下发（带 reason 留痕），计数清零、last_ai_error
+        摘除（失败原文仍在 feedback 与 ai_call_failed 事件里，生产者仍
+        可见），子项回到可 claim。只允许未交付、无待裁决、未被领取且
+        确有重试计数的可 claim 态子项；不改状态、不动产物与返工计数
+        （machine_gap/god_reject 与升级档判定不受影响）。
+        """
+        revision = body.get("expected_revision")
+        require(type(revision) is int and group["state_revision"] == revision,
+                "执行组已变化，请刷新后重试。")
+        reason = body.get("reason")
+        require(isinstance(reason, str) and 0 < len(reason.strip()) <= 2000,
+                "请填写重置原因（最多 2000 字）。")
+        reason = reason.strip()
+        task_id = body.get("task_id")
+        item = group["items"].get(task_id) if isinstance(task_id, str) else None
+        require(item is not None, "执行子项不存在。")
+        require(not group.get("delivery") and not group.get("pending_review"),
+                "任务包已交付或有待裁决打回，请先走 resolve/返工通道。")
+        require(item.get("state") in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}
+                and not item.get("claim"),
+                "只有未被领取的可重试子项可重置 autorun 计数。")
+        previous = int(item.get("autorun_retry_count") or 0)
+        require(previous > 0, "该子项 autorun 重试计数为 0，无需重置。")
+        record = {
+            "at": utc_now_iso(), "previous_count": previous,
+            "reason": reason, "actor": "human_director",
+        }
+        item["autorun_retry_count"] = 0
+        item.pop("last_ai_error", None)
+        item.setdefault("autorun_retry_resets", []).append(record)
+        item["state_revision"] += 1
+        group["state_revision"] += 1
+        self._emit(db, key, group, "autorun_retries_reset",
+                   {"task_id": task_id, **record}, actor="human_director")
+
     def _rework_action(self, db, key, plan, group, session, action, body):
         revision = body.get("expected_revision")
         require(type(revision) is int and group["state_revision"] == revision, "执行组已变化，请刷新后重试。")
@@ -3424,6 +3509,7 @@ class ExecutionService:
         live_producer = agent is not None and agent.adapter != "mock"
         # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
         is_bootstrap_tech = False
+        is_integ_runtime = False
         with TemporaryDirectory(prefix="se-exec-") as directory:
             root = Path(directory)
             if item.get("derived"):
@@ -3445,14 +3531,31 @@ class ExecutionService:
             else:
                 task = session.tasks[item["source_task_id"]]
                 is_bootstrap_tech = task.kind == TaskKind.TECH
+                is_integ_runtime = is_integ_task(task.task_id)
                 scenarios = []
-                if task.kind == TaskKind.SYS:
-                    authored, _ = author_scenarios_for_sys(
-                        bundle, next(s for s in bundle.system_requirements.stage_deliverables if s.req_id == task.req_id),
-                        session.state_events, root,
-                    )
-                    scenarios = [scenario.model_dump(mode="json") for scenario in authored]
+                if task.kind == TaskKind.SYS and task.req_id:
+                    # INTEG-RUNTIME 无 req_id：不冒充 SYS 需求、不著场景。
+                    sys_req = next(
+                        (s for s in bundle.system_requirements.stage_deliverables
+                         if s.req_id == task.req_id), None)
+                    if sys_req is not None:
+                        authored, _ = author_scenarios_for_sys(
+                            bundle, sys_req, session.state_events, root,
+                        )
+                        scenarios = [scenario.model_dump(mode="json") for scenario in authored]
                 ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
+                if is_integ_runtime:
+                    _enrich_integ_context(ctx, session, bundle)
+                    # 联调生产者必须对齐总工程 head 现有接口：注入只读摘录。
+                    merger = self._get_total_merger()
+                    repo = head = None
+                    if merger is not None:
+                        try:
+                            repo = merger.repo_path(session.project_id, session.spec_version)
+                            head = merger.head_commit(session.project_id, session.spec_version)
+                        except Exception:  # 参考摘录缺失不阻断生产（提示有通用口径）
+                            repo = head = None
+                    ctx["integ_reference"] = _collect_integ_reference(repo, head)
                 prev_fb = _feedback_list(item.get("feedback"))
                 if item.get("versions"):
                     last_checks = item["versions"][-1].get("checks") or []
@@ -3485,6 +3588,9 @@ class ExecutionService:
                     if task.kind == TaskKind.TECH:
                         # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。
                         replay_rules = BOOTSTRAP_TECH_PRODUCE_RULES
+                    elif is_integ_runtime:
+                        # 联调口径：接运行时而非再写 SYS，SYS 全量业务硬要求不下发。
+                        replay_rules = INTEG_PRODUCE_RULES
                     elif task.kind == TaskKind.SYS:
                         replay_rules = (
                             "硬性要求（必须全部满足）："
@@ -3625,9 +3731,9 @@ class ExecutionService:
                     # 写域优先于通用硬性要求：写域为窄目录时，通用要求里
                     # package.json/replay_harness/其它系统等域外文件一律不产出，
                     # 否则模型照通用要求写必被写域护栏整批拒绝（SYS-001 实证）。
-                    scope_override = ""
+                    scope_override = INTEG_SCOPE_OVERRIDE if is_integ_runtime else ""
                     _scope = [str(p) for p in (item.get("write_scope") or [])]
-                    if _scope and all(p.rstrip("/") != "game" for p in _scope):
+                    if not is_integ_runtime and _scope and all(p.rstrip("/") != "game" for p in _scope):
                         scope_override = (
                             "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
                             f"本任务授权写域仅为：{'、'.join(_scope)}。"
@@ -3693,6 +3799,15 @@ class ExecutionService:
                            "detail": "已生成指向当前已批内容的运行时索引", "evidence": payload})
         checks.append({"check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
+        if is_integ_runtime:
+            # 联调确定性静态门：必备入口文件、无骨架残留、index 引用、写域。
+            violations = _integ_static_violations(files)
+            checks.append({
+                "check_id": "INTEG.RUNTIME.STATIC.v1",
+                "result": "FAIL" if violations else "PASS",
+                "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
+                "evidence": {"violations": violations},
+            })
         if reviewer and all(check["result"] == "PASS" for check in checks):
             excerpts = review_text_excerpts(
                 files,
@@ -3700,6 +3815,18 @@ class ExecutionService:
                 total_budget=self.review_total_budget,
             )
             review_task = {k: v for k, v in ctx.items() if k != "previous_feedback"}
+            if is_integ_runtime and isinstance(review_task.get("integ_reference"), dict):
+                # 联调审校只核产物与 AC：总工程参考摘录是给生产者对齐接口
+                # 用的，整份再注入审校纯属重复上下文（曾与生产侧同为数万
+                # 字符），审校侧只留文件清单。
+                ref = review_task["integ_reference"]
+                review_task["integ_reference"] = {
+                    "source": ref.get("source"),
+                    "head_commit": ref.get("head_commit"),
+                    "note": "审校侧省略参考摘录正文，只核产物/AC/写域。",
+                    "files": [{"path": f.get("path")} for f in ref.get("files") or []
+                              if isinstance(f, dict)],
+                }
             if is_bootstrap_tech:
                 # 骨架口径：剥掉 requirement 里的 SYS 业务规则注入，审校只看骨架面。
                 review_task = skeleton_review_context(review_task)
@@ -3723,7 +3850,9 @@ class ExecutionService:
                 with review_lock:
                     review = calls.call(
                         reviewer,
-                        (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech else REVIEW_INSTRUCTIONS)
+                        (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech
+                         else REVIEW_INSTRUCTIONS + INTEG_REVIEW_NOTE if is_integ_runtime
+                         else REVIEW_INSTRUCTIONS)
                         # 审校同步可见同一批验收回放场景原文（无场景为空串，提示不变）。
                         + scenario_prompt_section(
                             review_task.get("scenarios_readonly"), audience="review"

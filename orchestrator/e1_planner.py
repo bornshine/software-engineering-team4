@@ -69,11 +69,23 @@ def build_e1_plan(
             items = list(g.get("items") or [])
             tids = [str(it["task_id"]) for it in items]
             sources = [tasks.get(tid) for tid in tids]
+            is_integration = g.get("group_kind") == "integration"
+            if is_integration and any(t is None for t in sources):
+                # 正式联调组（TG-INTEG-RUNTIME）由执行层自有派发：编排层
+                # 任务图不含 INTEG-RUNTIME 时跳过该组，不阻断 L2 建图；
+                # 执行层 plan 仍含该组并走总合流通道。
+                continue
             if any(t is None or t.kind not in KIND_TO_DISCIPLINE for t in sources):
                 raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 组 {gid} 包含未知或非生产任务。")
             kinds = {t.kind for t in sources}
             is_boot = g.get("group_kind") == "bootstrap" or kinds == {TaskKind.TECH}
-            if is_boot:
+            if is_integration:
+                if kinds != {TaskKind.SYS}:
+                    raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 联调组 {gid} 只能包含 SYS 任务。")
+                gdd_ref = None
+                disciplines = ["system"]
+                milestones = [bundle.system_requirements.milestone_scope]
+            elif is_boot:
                 gdd_ref = "BOOTSTRAP"
                 disciplines = ["tech"]
                 milestones = [bundle.system_requirements.milestone_scope]
@@ -104,7 +116,7 @@ def build_e1_plan(
                 }
             groups[gid] = {
                 "group_id": gid,
-                "group_kind": "bootstrap" if is_boot else "production",
+                "group_kind": "integration" if is_integration else "bootstrap" if is_boot else "production",
                 "gdd_ref": gdd_ref,
                 "checkpoint": str(g.get("checkpoint") or f"{gid}-M1"),
                 "task_ids": sorted(tids),

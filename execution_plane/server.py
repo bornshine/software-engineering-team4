@@ -45,6 +45,7 @@ from se_contracts.schemas import (
 from se_contracts.write_scope import get_scenario_dir
 
 from .config import load_templates
+from .integ_runtime import build_task as _build_integ_runtime_task
 from .remote import ExecutionSpool, HttpProtocolRemote
 from .service import ExecutionService
 
@@ -142,6 +143,12 @@ def _build_local_session_from_bundle(
             writable_paths=[f"game/src/modules/{mod.gdd_id.lower()}/", f"game/tests/integration/{mod.gdd_id.lower()}/"],
         )
         integ_ids.append(iid)
+    # 正式运行时联调任务：依赖全部生产任务，TG-INTEG-RUNTIME 组承载；
+    # INTEG-<module> 控制面节点保持原样（见 integ_runtime 模块说明）。
+    production_ids = [tid for children in mod_children.values() for tid in children]
+    if production_ids:
+        integ_task = _build_integ_runtime_task(production_ids)
+        tasks[integ_task.task_id] = integ_task
     tasks["QA-FINAL"] = TaskRecord(
         task_id="QA-FINAL",
         title="全链路封版终验",

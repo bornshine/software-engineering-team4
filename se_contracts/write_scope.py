@@ -7,12 +7,27 @@ from typing import Iterable
 
 
 def is_path_allowed(rel_posix: str, allowed_prefixes: Iterable[str]) -> bool:
-    """Return True iff rel_posix is a safe relative path inside at least one allowed prefix."""
-    path = PurePosixPath(rel_posix.replace("\\", "/"))
+    """Return True iff rel_posix is a safe relative path inside the write scope.
+
+    Scope entries ending in "/" are directories (prefix containment); entries
+    without a trailing slash are exact files (INTEG-RUNTIME precise scope) and
+    only allow that file itself, never ``<file>/anything`` beneath it.
+    """
+    normalized = rel_posix.replace("\\", "/")
+    path = PurePosixPath(normalized)
     if not path.parts or path.is_absolute() or ".." in path.parts or ":" in rel_posix:
         return False
-    scopes = (PurePosixPath(prefix.replace("\\", "/")) for prefix in allowed_prefixes)
-    return any(scope.parts and path.is_relative_to(scope) for scope in scopes)
+    for prefix in allowed_prefixes:
+        scope_text = str(prefix).replace("\\", "/")
+        scope = PurePosixPath(scope_text)
+        if not scope.parts:
+            continue
+        if scope_text.endswith("/"):
+            if path.is_relative_to(scope):
+                return True
+        elif normalized == scope_text:
+            return True
+    return False
 
 
 def get_scenario_dir(req_id: str) -> str:

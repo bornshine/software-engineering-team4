@@ -93,6 +93,12 @@ from se_contracts.schemas import (
 )
 from se_contracts.write_scope import is_path_allowed
 
+from .integ_runtime import (
+    GROUP_ID as INTEG_GROUP_ID,
+    enrich_context as _enrich_integ_context,
+    is_integ_task,
+    static_violations as _integ_static_violations,
+)
 from .total_adapter import (
     build_verification_evidence,
     check_symbol_guard,
@@ -696,6 +702,10 @@ def _pack_context_safe(
             "injected_faults": list(session.demo_faults.get(task.task_id, [])),
             "synthetic_context": True,
         }
+    if is_integ_task(task.task_id):
+        # L2 QA 与生产/审校同口径：联调 AC/需求面注入（pack 对无 req_id 的
+        # SYS 不产这些面）。
+        _enrich_integ_context(ctx, session, bundle)
     ctx.setdefault("attempt", 1)
     ctx.setdefault("injected_faults", list(session.demo_faults.get(task.task_id, [])))
     return ctx
@@ -1096,6 +1106,29 @@ def _verify_in_worktree(
          "detail": f"逐任务 L1 通过（{len(outcome.l1_reports)} 项）",
          "evidence": {"task_ids": sorted(outcome.l1_reports)}}
     )
+
+    # 3b. 正式联调包确定性静态门（全文扫描落盘文件，不依赖模型审阅）：
+    # 必备入口、无 SKELETON/placeholder 残留、index 引用、精确写域。
+    if group_id == INTEG_GROUP_ID:
+        landed = []
+        for rel in imported_paths:
+            fp = workdir / rel
+            landed.append({
+                "path": rel,
+                "text": fp.read_text(encoding="utf-8", errors="replace")
+                if fp.is_file() else "",
+            })
+        violations = _integ_static_violations(landed)
+        if violations:
+            raise IntegrationError(
+                "E8_INTEG_RUNTIME_STATIC", "; ".join(violations[:5]),
+                {"violations": violations, "check_id": "INTEG.RUNTIME.STATIC"},
+            )
+        outcome.verification.append(
+            {"check_id": "INTEG.RUNTIME.STATIC", "result": "PASS",
+             "detail": "联调静态门通过（必备文件/无骨架残留/入口引用/写域/集成测试真实声明）",
+             "evidence": {"files": sorted(imported_paths)}}
+        )
 
     # 4. BOOTSTRAP harness injection / production module binding + generated.
     if group_kind == "bootstrap":
