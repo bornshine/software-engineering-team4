@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any, Dict, List, Optional
 
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
@@ -172,6 +173,57 @@ def skeleton_review_context(ctx: Dict[str, Any]) -> Dict[str, Any]:
     return narrowed
 
 
+#: 提示文本中验收回放场景原文段的标题（生产/审校共用，测试据此定位）。
+SCENARIO_PROMPT_HEADING = "【验收回放场景原文（必须逐条对标准）】"
+
+
+def scenario_prompt_section(scenarios: Any, *, audience: str = "produce") -> str:
+    """把验收回放场景原文显式渲染进提示文本；无场景时返回空串（不注入空段）。
+
+    背景：场景此前只埋在 ctx["scenarios_readonly"] 里随上下文整体下发，提示
+    文本（replay_rules / REVIEW_INSTRUCTIONS）从未引用它，模型容易只按硬编码
+    规则散文实现、把回放语义写反。这里把同一批场景（与 ctx 中
+    scenarios_readonly 同源、逐字段原文，含 initial_state / steps[].frame /
+    steps[].actions / expect / covers）以 JSON 形式写进指令本身，并要求逐条
+    对标准。通用机制：凡任务 ctx 带验收回放场景即注入，不分工种、不写死
+    任何具体任务/系统；无场景（如 TECH 骨架、叙事/美术）返回 ""，原提示
+    一字不变。
+    """
+    if not isinstance(scenarios, (list, tuple)):
+        return ""
+    payloads = [copy.deepcopy(sc) for sc in scenarios if isinstance(sc, dict) and sc]
+    if not payloads:
+        return ""
+    body = json.dumps(payloads, ensure_ascii=False, indent=2)
+    if audience == "review":
+        directive = (
+            "审校时必须逐条对照以上场景原文做静态推演核对（不要求实跑回放）："
+            "以每条场景的 initial_state 为起点，按 steps 的 frame 顺序与 actions"
+            "（input / inject_event 及其 context）推演产物逻辑，核对终态是否满足 "
+            "expect.final_state、事件日志是否满足 expect.events_include / "
+            "expect.events_exclude，且 covers 所列验收标准确被实现覆盖；"
+            "任一场景的语义方向写反、漏处理某个 action、或 expect 不满足，"
+            "即判 FAIL 并在 reason 中指明 scenario_id 与不满足的 expect 条目。"
+        )
+    else:
+        directive = (
+            "输出前必须逐条自检以上每一条场景：以 initial_state 为起点，按 steps 的 "
+            "frame 顺序与 actions（input / inject_event 及其 context）逐帧推演你的实现，"
+            "确认终态满足 expect.final_state、事件日志满足 expect.events_include / "
+            "expect.events_exclude，且 covers 所列验收标准全部被覆盖；"
+            "语义方向不得写反（增减、触发/抑制、先后顺序以场景原文为准，"
+            "与你的直觉或散文规则冲突时以场景原文的 expect 为准并据此修正实现）。"
+            "场景是只读验收标准：不得改写、弱化或硬编码命中 expect，"
+            "不得写场景验收文件或以模拟证明替代实际产物。"
+        )
+    return (
+        f"\n{SCENARIO_PROMPT_HEADING}\n"
+        "以下 JSON 是本任务验收实际回放的场景原文（与上下文 scenarios_readonly "
+        "同源、逐字段原文），是判定通过与否的硬标准，不是示例：\n"
+        f"{body}\n{directive}"
+    )
+
+
 def _max_files_for(task: Optional[TaskRecord], required_files: List[Any]) -> int:
     """计算 files 数组上限：足够容纳必需文件 + 合理辅助文件，避免锁死多文件架构。"""
     base = len(required_files) + OUTPUT_AUX_FILE_SLACK
@@ -266,6 +318,11 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
                 "mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用（建议不写 mode）。"
                 "when_state 值为字面量（严格相等）或操作符对象 {eq,ne,lt,lte,gt,gte,in}（多个操作符需全部满足，in 用数组）。"
                 "set_state 值为字面量或 '+N'/'-N' 增量字符串（可配 clamp）。"
+                "when_state/set_state/clamp 都是以状态 ID 为键的映射对象，严禁写成裸字符串/裸数组，"
+                '完整示例：{"on_input":"IN_EXAMPLE","when_state":{"ST_EXAMPLE":{"lt":3}},'
+                '"set_state":{"ST_EXAMPLE":"+1"},"clamp":{"ST_EXAMPLE":[0,3]},"emit_events":[]}；'
+                '归零示例：{"on_input":"IN_EXAMPLE_RESET","set_state":{"ST_EXAMPLE":0},'
+                '"emit_events":["EVT_EXAMPLE_DONE"]}。'
             ),
             "contract_id_array_rule": (
                 "*_system.json 的 inputs / states / events 必须是契约原始 ID 的字符串数组，"

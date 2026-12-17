@@ -759,7 +759,8 @@ def author_scenarios_for_sys(
             scen_id = f"{req_id}-S{idx:02d}"
 
             if "ST_WATER_CURSE_STAGE" in exposed_states and idx == 1:
-                # 纯 input 驱动：连续隐瞒使印记 0→3（钳制上限），不依赖任何注入事件回显。
+                # AC1 因果：先误饮（注入 EVT_DRINK_RIVER_WATER，0→1）再两次隐瞒（→3）。
+                # 不断言注入事件本身（避免恒真回显），只断言终态。
                 conceal = first_input or "IN_CHOOSE_CONCEAL"
                 spec = ScenarioSpec(
                     scenario_id=scen_id,
@@ -767,7 +768,7 @@ def author_scenarios_for_sys(
                     covers=[ac_id],
                     initial_state={"ST_WATER_CURSE_STAGE": 0},
                     steps=[
-                        ScenarioStep(frame=1, actions=[{"input": conceal}]),
+                        ScenarioStep(frame=1, actions=[{"inject_event": "EVT_DRINK_RIVER_WATER"}]),
                         ScenarioStep(frame=2, actions=[{"input": conceal}]),
                         ScenarioStep(frame=3, actions=[{"input": conceal}]),
                     ],
@@ -778,15 +779,18 @@ def author_scenarios_for_sys(
                     ),
                 )
             elif "ST_WATER_CURSE_STAGE" in exposed_states and "EVT_BREAK_CURSE" in emitted_events:
-                # 落胎泉试样输入触发破咒：断言实现发出的 EVT_BREAK_CURSE 与状态归 0。
+                # AC2 同帧并发：落胎泉试样破咒与暴露事件同帧，破咒优先、暴露被抑制。
                 excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
                 break_input = second_input or first_input or "IN_SPRING_SAMPLE_SAMPLE"
+                _actions = [{"input": break_input}]
+                if excl:
+                    _actions.append({"inject_event": "EVT_DEBATE_EXPOSED"})
                 spec = ScenarioSpec(
                     scenario_id=scen_id,
                     req_id=req_id,
                     covers=[ac_id],
                     initial_state={"ST_WATER_CURSE_STAGE": 3},
-                    steps=[ScenarioStep(frame=1, actions=[{"input": break_input}])],
+                    steps=[ScenarioStep(frame=1, actions=_actions)],
                     expect=ScenarioExpect(
                         final_state={"ST_WATER_CURSE_STAGE": 0},
                         events_include=["EVT_BREAK_CURSE"],

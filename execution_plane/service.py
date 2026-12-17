@@ -24,6 +24,7 @@ from se_contracts.context import (
     BOOTSTRAP_SKELETON_REVIEW_NOTE,
     BOOTSTRAP_SKELETON_REVIEW_SCOPE,
     pack_task_context,
+    scenario_prompt_section,
     skeleton_review_context,
 )
 from se_contracts.integration import (
@@ -3609,13 +3610,35 @@ class ExecutionService:
                             "默认值，并被打包脚本 saveload-check.js 真实读取/校验（验证任意状态的 YAML 存读档"
                             "往返一致且不依赖系统时间/随机数），不得只用硬编码字符串检查初始空对象。"
                         )
+                    # 写域优先于通用硬性要求：写域为窄目录时，通用要求里
+                    # package.json/replay_harness/其它系统等域外文件一律不产出，
+                    # 否则模型照通用要求写必被写域护栏整批拒绝（SYS-001 实证）。
+                    scope_override = ""
+                    _scope = [str(p) for p in (item.get("write_scope") or [])]
+                    if _scope and all(p.rstrip("/") != "game" for p in _scope):
+                        scope_override = (
+                            "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
+                            f"本任务授权写域仅为：{'、'.join(_scope)}。"
+                            "返回的每个 files[].path 必须位于上述写域内；"
+                            "上文提到的 game/package.json、game/src/replay_harness.*、"
+                            "game/data/save_schema.yaml、其它系统的 *_system.json、"
+                            "scripts/ 脚本等写域外文件一律不要产出（那些由骨架/其它任务负责，"
+                            "写了会被写域护栏整批拒绝）。本任务只需在写域内产出本系统声明文件"
+                            "（如 *_system.json：states/events/inputs 声明齐全，transitions 逐条"
+                            "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
+                            "及写域内测试文件。"
+                        )
                     result = calls.call(agent,
                         '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                         '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
                         '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
                         '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
                         '不要写场景验收文件或以模拟证明替代实际产物。' + replay_rules
-                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech), ctx)
+                        # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
+                        # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
+                        + scenario_prompt_section(ctx.get("scenarios_readonly"))
+                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
+                        + scope_override, ctx)
                     producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                     manifest = materialize(result, ctx, root)
                 else:
@@ -3689,6 +3712,10 @@ class ExecutionService:
                     review = calls.call(
                         reviewer,
                         (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech else REVIEW_INSTRUCTIONS)
+                        # 审校同步可见同一批验收回放场景原文（无场景为空串，提示不变）。
+                        + scenario_prompt_section(
+                            review_task.get("scenarios_readonly"), audience="review"
+                        )
                         + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech, review=True),
                         review_input,
                     )

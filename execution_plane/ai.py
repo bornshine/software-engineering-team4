@@ -1615,43 +1615,109 @@ def _materialize_error_details(
     return details
 
 
+def _artifact_path_violation(path, seen_casefold: set, writable_paths) -> str | None:
+    """Return the rejection reason for one artifact path, or None if it may be written.
+
+    ``seen_casefold`` holds the case-folded paths already seen in this batch
+    (duplicate detection).  Reason precedence matches the historical
+    per-file check in :func:`materialize`: malformed path first, then
+    duplicate, then out of the authorized write scope.
+    """
+    parts = PurePosixPath(path).parts if isinstance(path, str) else ()
+    if not parts or len(path) > 384 or "\\" in path or path != "/".join(parts):
+        return "invalid_path"
+    if any(
+        part.endswith((".", " "))
+        or _is_reserved_windows_name(part)
+        or any(ord(char) < 32 or char in '<>"|?*' for char in part)
+        for part in parts
+    ):
+        return "invalid_path_component"
+    if path.casefold() in seen_casefold:
+        return "duplicate_path"
+    if not is_path_allowed(path, writable_paths):
+        return "path_out_of_scope"
+    return None
+
+
+def _guard_artifact_write_scope(files: list, context: dict) -> None:
+    """Write-scope hard guard: validate every ``files[].path`` before any write.
+
+    The whole batch is rejected (nothing is materialized, in-scope files
+    included) if any path is malformed, duplicated, or outside the
+    authorized write scope.  Out-of-scope files are never silently dropped
+    so production can continue without them: the rejection lists every
+    offending path up front in the error message, so the existing
+    ``_record_ai_failure`` feedback note (``message[:600]`` appended to the
+    item feedback, replayed as ``previous_feedback`` next attempt) tells
+    the model exactly which paths to move inside the scope.  The full
+    violation list also rides in ``details`` for the event log / UI.
+    ``ERR_EXEC_AI_RESPONSE`` is retryable, so autorun re-queues the item
+    instead of aborting.
+    """
+    writable_paths = list(context.get("writable_paths") or [])
+    violations: list[dict] = []
+    seen: set = set()
+    for entry in files:
+        path = entry.get("path") if isinstance(entry, dict) else None
+        reason = _artifact_path_violation(path, seen, writable_paths)
+        if isinstance(path, str):
+            seen.add(path.casefold())
+        if reason is not None:
+            violations.append(
+                {"path": path if isinstance(path, str) else None, "reason": reason}
+            )
+    if not violations:
+        return
+    out_of_scope = [v["path"] for v in violations if v["reason"] == "path_out_of_scope"]
+    other = [v for v in violations if v["reason"] != "path_out_of_scope"]
+    segments = []
+    if out_of_scope:
+        segments.append(f"越域路径 {len(out_of_scope)} 个：{', '.join(out_of_scope)}")
+    if other:
+        segments.append(
+            "无效/重复路径："
+            + ", ".join(f"{v['path']!r}（{v['reason']}）" for v in other)
+        )
+    scope_text = ", ".join(str(scope) for scope in writable_paths) or "（无授权写域）"
+    raise OrchestratorError(
+        "ERR_EXEC_AI_RESPONSE",
+        "写域护栏整批拒绝，未落盘任何文件；"
+        + "；".join(segments)
+        + f"。授权写域：{scope_text}。"
+        "请仅在授权写域内重新产出全部文件，越域内容须改放到写域内，不得写到域外、不得静默省略。",
+        {
+            "reason": "path_out_of_scope" if out_of_scope else violations[0]["reason"],
+            "path": violations[0]["path"],
+            "write_scope_guard": True,
+            "rejected_batch": True,
+            "files_written": 0,
+            "retryable": True,
+            "out_of_scope_paths": out_of_scope,
+            "violations": violations,
+            "writable_paths": writable_paths[:20],
+            "reported_paths": [
+                e.get("path") for e in files if isinstance(e, dict) and isinstance(e.get("path"), str)
+            ],
+        },
+    )
+
+
 def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: bool = True) -> ArtifactManifest:
     files = result.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= 100:
         raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "模型必须返回 1 至 100 个产物文件。")
+    # Hard guard first: no file of this batch touches disk until every path
+    # is proven inside the authorized write scope (see helper docstring).
+    _guard_artifact_write_scope(files, context)
     written, paths = [], set()
     for entry in files:
         path = entry.get("path") if isinstance(entry, dict) else None
-        parts = PurePosixPath(path).parts if isinstance(path, str) else ()
-        if (
-            not parts
-            or len(path) > 384
-            or "\\" in path
-            or path != "/".join(parts)
-            or any(
-                part.endswith((".", " "))
-                or _is_reserved_windows_name(part)
-                or any(ord(char) < 32 or char in '<>"|?*' for char in part)
-                for part in parts
-            )
-            or path.casefold() in paths
-            or not is_path_allowed(path, context["writable_paths"])
-        ):
-            if not parts:
-                reason = "invalid_path"
-            elif len(path) > 384 or "\\" in path or path != "/".join(parts):
-                reason = "invalid_path"
-            elif any(
-                part.endswith((".", " "))
-                or _is_reserved_windows_name(part)
-                or any(ord(char) < 32 or char in '<>"|?*' for char in part)
-                for part in parts
-            ):
-                reason = "invalid_path_component"
-            elif path.casefold() in paths:
-                reason = "duplicate_path"
-            else:
-                reason = "path_out_of_scope"
+        # Defense in depth: the batch guard above already proved every path,
+        # re-check at the write site so a future caller bypassing the guard
+        # still cannot land a file outside the write scope.
+        reason = _artifact_path_violation(path, paths, context.get("writable_paths") or [])
+        if reason is not None:
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型产物路径无效或越界：{path if isinstance(path, str) else entry!r}（{reason}）。",
