@@ -28,7 +28,7 @@ from se_contracts.context import (
     build_output_contract,
     pack_task_context,
 )
-from se_contracts.contracts_builder import build_asset_schemas_contract
+from se_contracts.contracts_builder import build_asset_schemas_contract, build_state_events_contract
 from se_contracts.handoff import load_handoff_bundle
 from se_contracts.schemas import (
     EventContractItem,
@@ -44,6 +44,7 @@ from se_contracts.schemas import (
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
+PROJ_HANDOFF = ROOT / "handoff" / "proj-cc59fe" / "v1.0.0"
 
 SYS_IDS = [f"SYS-{i:03d}" for i in range(1, 9)]
 #: 每个状态/事件被多少下游任务反向引用（真实交接包里 13~27 条）。
@@ -521,6 +522,127 @@ class ContextSlimmingTest(unittest.TestCase):
             self.assertTrue(top_acs)
         else:
             self.assertEqual([str(x) for x in requirement_acs], top_acs)
+
+    # ------------------------------------------------------------------
+    # 5. ART/NAR 契约规则必须把 L1 确定性检查的硬约束告知模型
+    # ------------------------------------------------------------------
+    def test_11_art_context_declares_shared_base_frame_id_rule(self) -> None:
+        """同 reuse_group 资产必须共用同一个 base_frame_id（ART.REUSE.DECLARED）。"""
+        ctx = pack_task_context(self.session, self.bundle, self.art)
+        rule = ctx["output_contract"]["binary_rule"]
+        self.assertIn("同 reuse_group 内所有资产必须使用完全相同的 base_frame_id", rule)
+        self.assertIn("ART.REUSE.DECLARED", rule)
+        self.assertIn("base_frame_id", rule)
+        self.assertIn("reuse_group 非空时必填", rule)
+        # 直接调用 build_output_contract 同样生效（不依赖 pack 路径）
+        direct = build_output_contract(self.art)
+        self.assertIn("同 reuse_group 内所有资产必须使用完全相同的 base_frame_id", direct["binary_rule"])
+
+    def test_12_nar_context_requires_per_item_event_and_state_coverage(self) -> None:
+        """index.yaml 必须逐条覆盖 trigger_event_ids 与 linked_state_ids。"""
+        ctx = pack_task_context(self.session, self.bundle, self.nar)
+        rule = ctx["output_contract"]["index_rule"]
+        self.assertIn("逐条覆盖", rule)
+        self.assertIn("requirement.trigger_event_ids", rule)
+        self.assertIn("requirement.linked_state_ids", rule)
+        self.assertIn("when.event_trigger.event_id", rule)
+        self.assertIn("when.state_condition.state_id", rule)
+        self.assertIn("NAR.INDEX.COVERAGE", rule)
+        # 规则引用的字段必须真实存在于本任务 requirement 中
+        requirement = ctx["requirement"]
+        self.assertTrue(requirement["trigger_event_ids"])
+        self.assertTrue(requirement["linked_state_ids"])
+
+
+@unittest.skipUnless(PROJ_HANDOFF.is_dir(), "proj-cc59fe handoff not present")
+class RealHandoffContextRulesTest(unittest.TestCase):
+    """用真实 handoff/proj-cc59fe 验证 ART/NAR 规则文案与字段可见性。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bundle = load_handoff_bundle(PROJ_HANDOFF)
+        contract, _ = build_state_events_contract(cls.bundle)
+        nar_task = TaskRecord(
+            task_id="REQ-NAR-SCN001-001",
+            title="NAR SCN001",
+            kind=TaskKind.NAR,
+            dev_stage="DEV_STAGE_2",
+            role="ROLE_NARRATIVE",
+            req_id="REQ-NAR-SCN001-001",
+            gdd_ref="GDD-M01",
+            writable_paths=["game/data/narrative/req-nar-scn001-001/"],
+        )
+        cls.nar_task = nar_task
+        cls.session = SessionState(
+            project_id=cls.bundle.manifest.project_id,
+            spec_version=cls.bundle.manifest.spec_version,
+            canonical_sha256=cls.bundle.manifest.canonical_sha256,
+            scope_tier=cls.bundle.manifest.scope_tier,
+            handoff_dir=str(PROJ_HANDOFF),
+            state_events=contract,
+            asset_schemas=build_asset_schemas_contract(),
+            tasks={nar_task.task_id: nar_task},
+        )
+
+    def test_real_nar_context_exposes_trigger_events_and_coverage_rule(self) -> None:
+        ctx = pack_task_context(self.session, self.bundle, self.nar_task)
+        requirement = ctx["requirement"]
+        events = requirement["trigger_event_ids"]
+        states = requirement["linked_state_ids"]
+        self.assertTrue(events, "NAR requirement.trigger_event_ids 不应为空")
+        for ev in (
+            "EVT_CASE_OPENED",
+            "EVT_FRAGMENT_INSPECTED",
+            "EVT_NARRATOR_FOCUS_CHANGED",
+            "EVT_SIDE_EVIDENCE_BOUND",
+        ):
+            self.assertIn(ev, events)
+        self.assertTrue(states, "NAR requirement.linked_state_ids 不应为空")
+        self.assertIn("ST_CASE_OPEN", states)
+        # 正向契约声明里也带齐本任务需要覆盖的事件与状态
+        contract_events = {e["id"] for e in ctx["state_event_contract"]["events"]}
+        contract_states = {s["id"] for s in ctx["state_event_contract"]["states"]}
+        self.assertTrue(set(events) <= contract_events)
+        self.assertTrue(set(states) <= contract_states)
+
+        rule = ctx["output_contract"]["index_rule"]
+        self.assertIn("逐条覆盖", rule)
+        self.assertIn("requirement.trigger_event_ids", rule)
+        self.assertIn("when.event_trigger.event_id", rule)
+        self.assertIn("NAR.INDEX.COVERAGE", rule)
+
+    def test_real_art_context_declares_shared_base_frame_id_rule(self) -> None:
+        art_req_ids = [
+            "REQ-ART-COMMON-SYS001-01",
+            "REQ-ART-COMMON-SYS001-02",
+            "REQ-ART-SCN001",
+            "REQ-ART-SCN002-001",
+        ]
+        deliverables = {d.req_id: d for d in self.bundle.art_requirements.stage_deliverables}
+        for req_id in art_req_ids:
+            with self.subTest(req_id=req_id):
+                item = deliverables[req_id]
+                self.assertTrue(item.reuse_group, f"{req_id} 应有 reuse_group")
+                task = TaskRecord(
+                    task_id=req_id,
+                    title=req_id,
+                    kind=TaskKind.ART,
+                    dev_stage="DEV_STAGE_2",
+                    role="ROLE_ART",
+                    req_id=req_id,
+                    gdd_ref="GDD-M01",
+                    reuse_group=item.reuse_group,
+                    writable_paths=[f"game/assets/art/{req_id.lower()}/"],
+                )
+                session = self.session.model_copy(
+                    update={"tasks": {**self.session.tasks, task.task_id: task}}
+                )
+                ctx = pack_task_context(session, self.bundle, task)
+                rule = ctx["output_contract"]["binary_rule"]
+                self.assertIn("同 reuse_group 内所有资产必须使用完全相同的 base_frame_id", rule)
+                self.assertIn("ART.REUSE.DECLARED", rule)
+                self.assertIn("reuse_group 非空时必填", rule)
+                self.assertEqual(ctx["requirement"].get("reuse_group"), item.reuse_group)
 
 
 if __name__ == "__main__":

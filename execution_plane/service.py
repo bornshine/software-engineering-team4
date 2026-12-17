@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -187,6 +188,9 @@ class ExecutionService:
         self.e8_adapter = e8_adapter
         self.guard = guard or (workspace_mgr.store.guard if workspace_mgr is not None else BudgetGuard())
         self.ai_runner = ExecutionAiRunner(self.guard)
+        # 并发 autorun worker 共享同一 service/session：连接初始化（PRAGMA/DDL）与预算读写需串行化。
+        self._connect_lock = threading.RLock()
+        self._budget_lock = threading.RLock()
         self.remote = remote
         # Remote dual-process mode is NO LONGER forced to mock: L3 can run its live AI Roster independently!
         self.force_mock = bool(force_mock)
@@ -222,6 +226,10 @@ class ExecutionService:
         return parsed
 
     def _connect(self):
+        with self._connect_lock:
+            return self._connect_unlocked()
+
+    def _connect_unlocked(self):
         db = sqlite3.connect(self.database, timeout=10)
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
@@ -743,18 +751,19 @@ class ExecutionService:
             self._draft(prospective, bundle)
 
     def _capacity(self, db, session, current):
-        plans = [current] if current else []
-        if self.workspace_mgr is not None:
-            for pid, spec, state in db.execute(
-                "SELECT project_id, spec_version, state FROM execution_plans WHERE project_id<>?", (session.project_id,)
-            ):
-                other = self.workspace_mgr.store.load_session(pid)
-                if other and other.spec_version == spec:
-                    plans.append(json.loads(state))
-        result = capacity_snapshot(plans, session, self.guard, self.capacity_limits, time.time(),
-                                   current=current, template=self.templates.get((session.project_id, session.spec_version)))
-        result["mock_submissions"] = (current or {}).get("mock_submissions", 0)
-        return result
+        with self._budget_lock:
+            plans = [current] if current else []
+            if self.workspace_mgr is not None:
+                for pid, spec, state in db.execute(
+                    "SELECT project_id, spec_version, state FROM execution_plans WHERE project_id<>?", (session.project_id,)
+                ):
+                    other = self.workspace_mgr.store.load_session(pid)
+                    if other and other.spec_version == spec:
+                        plans.append(json.loads(state))
+            result = capacity_snapshot(plans, session, self.guard, self.capacity_limits, time.time(),
+                                       current=current, template=self.templates.get((session.project_id, session.spec_version)))
+            result["mock_submissions"] = (current or {}).get("mock_submissions", 0)
+            return result
 
     def _report_capacity(self, db, key, plan, capacity, group=None):
         signature = stable_json_sha256([capacity_signature(capacity), capacity["mock_submissions"]])
@@ -2794,9 +2803,10 @@ class ExecutionService:
             return result
         if not allow_live:
             raise OrchestratorError("ERR_EXEC_AI_LOCAL", "真实执行 AI 操作仅供本机同源工作台使用。")
-        budget = session.budget.model_copy(
-            update={name: prepared["budget"][name] for name in type(session.budget).model_fields}
-        )
+        with self._budget_lock:
+            budget = session.budget.model_copy(
+                update={name: prepared["budget"][name] for name in type(session.budget).model_fields}
+            )
         key = self.ai_runner.reserve_inflight(session.project_id, action, prepared, budget)
         calls = Calls(self.guard)
         if action == "submit":
@@ -2814,3 +2824,8 @@ class ExecutionService:
             self.ai_runner.release_inflight(key)
             if calls.count and on_usage is not None:
                 on_usage(calls.count, calls.cost)
+
+    def record_usage(self, session, *, calls: int, cost: float) -> bool:
+        """线程安全地累计一次模型调用的资源消耗（供 L3 并行 autorun 的 on_usage 回调使用）。"""
+        with self._budget_lock:
+            return self.guard.record_usage(session.budget, calls=calls, cost=cost)

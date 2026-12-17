@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 import json
 import logging
 import mimetypes
@@ -49,6 +50,7 @@ from .service import ExecutionService
 
 logger = logging.getLogger("execution_plane.server")
 _DISCONNECT_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+_AUTORUN_LOCK_REGISTRY_GUARD = threading.Lock()
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_MAP = {
@@ -231,6 +233,7 @@ class StandaloneExecutionRuntime:
             review_total_budget=self._review_budget_config()["total_char_limit"],
         )
         self._lock = threading.RLock()
+        self._autorun_locks: Dict[str, threading.Lock] = {}
         self._sessions: Dict[str, SessionState] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
@@ -246,7 +249,7 @@ class StandaloneExecutionRuntime:
             return None
 
     def _autorun_max_item_retries(self) -> int:
-        """读取 autorun 对同一子项连续失败的自动重试上限（默认 1，可用配置覆盖）。"""
+        """读取 autorun 对同一子项连续失败的自动重试上限（默认 3，可用配置覆盖）。"""
         cfg = self.config if isinstance(self.config, dict) else {}
         candidates: List[Any] = []
         for key in ("execution_autorun", "autorun"):
@@ -263,7 +266,83 @@ class StandaloneExecutionRuntime:
                 continue
             if value >= 0:
                 return value
-        return 1
+        return 3
+
+    def _autorun_max_workers(self, override: Optional[Any] = None) -> int:
+        """读取 autorun 并行 worker 数：显式参数 > 配置 > 环境变量 SE_EXEC_AUTORUN_WORKERS > 默认 4。"""
+        cfg = self.config if isinstance(self.config, dict) else {}
+        candidates: List[Any] = []
+        if override is not None:
+            candidates.append(override)
+        for key in ("execution_autorun", "autorun"):
+            section = cfg.get(key)
+            if isinstance(section, dict):
+                candidates.extend([section.get("max_workers"), section.get("workers")])
+        candidates.extend([
+            cfg.get("execution_autorun_max_workers"),
+            cfg.get("execution_autorun_workers"),
+            cfg.get("autorun_max_workers"),
+            cfg.get("autorun_workers"),
+            os.environ.get("SE_EXEC_AUTORUN_WORKERS"),
+        ])
+        for raw in candidates:
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if value >= 1:
+                return min(value, 32)
+        return 4
+
+    def _autorun_discipline_caps(self, project_id: str, workers: int) -> Optional[Dict[str, int]]:
+        """返回每个工种生产者池可并发 submit 的上限；无生产者锁约束（mock/假服务）时返回 None。
+
+        ``ProjectWorkers.reserve`` 对同一工种的每个执行 AI 使用非阻塞锁，超出并发会被拒绝为
+        ``ERR_EXEC_CONFLICT``。因此并行调度必须按 roster 中该工种生产者数量限流，避免自相冲突。
+        """
+        try:
+            if getattr(self.apply_command, "__func__", None) is not StandaloneExecutionRuntime.apply_command:
+                return None
+            svc = getattr(self, "service", None)
+            if not isinstance(svc, ExecutionService):
+                return None
+            if getattr(svc.execute_command, "__func__", None) is not ExecutionService.execute_command:
+                return None
+            if bool(getattr(svc, "force_mock", False)):
+                return None
+            with self._lock:
+                session, _bundle = self._require_project(project_id)
+            settings = svc.ai_settings(session)
+            roster = settings.get("roster") if isinstance(settings, dict) else None
+            if not isinstance(roster, dict):
+                return None
+            if str(roster.get("effective_mode") or "").strip().lower() != "live":
+                return None
+            counts: Dict[str, int] = {}
+            for agent in roster.get("producers") or []:
+                if not isinstance(agent, dict):
+                    continue
+                discipline = str(agent.get("discipline") or "").strip()
+                if discipline:
+                    counts[discipline] = counts.get(discipline, 0) + 1
+            if not counts:
+                return None
+            return {disc: max(1, count) for disc, count in counts.items()}
+        except Exception:
+            return None
+
+    @staticmethod
+    def _autorun_slot_key(discipline: str, caps: Optional[Dict[str, int]]) -> str:
+        if not caps:
+            return "_all"
+        if caps.get(discipline):
+            return discipline
+        if discipline == "tech" and caps.get("system"):
+            # ProjectWorkers.reserve 在无 tech 生产者时回退到 system 生产者池。
+            return "system"
+        return discipline
 
     def _review_budget_config(self) -> Dict[str, int]:
         """AI.REVIEW.v1 文本摘录预算（默认 32000/文件、160000 总计，可通过 execution_review 或 execution_autorun 覆盖）。"""
@@ -440,9 +519,23 @@ class StandaloneExecutionRuntime:
 
         def _on_usage(calls: int, cost: float) -> None:
             with self._lock:
-                self.guard.record_usage(session.budget, calls=calls, cost=cost)
+                self.service.record_usage(session, calls=calls, cost=cost)
 
         return self.service.execute_command(session, bundle, action, body, allow_live=allow_live, on_usage=_on_usage)
+
+    def _autorun_project_lock(self, project_id: str) -> threading.Lock:
+        """同一项目同一时刻只允许一个 autorun 驱动，避免并发 claim/重复提交。"""
+        guard = getattr(self, "_lock", None) or _AUTORUN_LOCK_REGISTRY_GUARD
+        with guard:
+            locks = getattr(self, "_autorun_locks", None)
+            if locks is None:
+                locks = {}
+                self._autorun_locks = locks
+            lock = locks.get(project_id)
+            if lock is None:
+                lock = threading.Lock()
+                locks[project_id] = lock
+            return lock
 
     def autorun_group(
         self,
@@ -451,15 +544,36 @@ class StandaloneExecutionRuntime:
         group_id: Optional[str] = None,
         approve_pending: bool = True,
         allow_live: bool = True,
+        max_workers: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        with self._autorun_project_lock(project_id):
+            return self._autorun_group_impl(
+                project_id,
+                group_id=group_id,
+                approve_pending=approve_pending,
+                allow_live=allow_live,
+                max_workers=max_workers,
+            )
+
+    def _autorun_group_impl(
+        self,
+        project_id: str,
+        *,
+        group_id: Optional[str] = None,
+        approve_pending: bool = True,
+        allow_live: bool = True,
+        max_workers: Optional[int] = None,
     ) -> Dict[str, Any]:
         """自动驱动执行层已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver。"""
         from uuid import uuid4
 
+        workers = self._autorun_max_workers(max_workers)
         errors: List[Dict[str, Any]] = []
         failed_tasks: set[str] = set()
         retry_blocked_tasks: set[str] = set()
         stopped_reason: Optional[str] = None
         max_item_retries = self._autorun_max_item_retries()
+        state_lock = threading.RLock()
 
         def _is_retryable_failure(item: Dict[str, Any]) -> bool:
             state = item.get("state")
@@ -475,7 +589,8 @@ class StandaloneExecutionRuntime:
                 entry["task_id"] = task_id
             if isinstance(exc, OrchestratorError) and exc.details:
                 entry["details"] = exc.details
-            errors.append(entry)
+            with state_lock:
+                errors.append(entry)
             logger.warning(
                 "L3 autorun step failed [project=%s group=%s action=%s task=%s error=%s]: %s",
                 project_id,
@@ -527,60 +642,335 @@ class StandaloneExecutionRuntime:
                     "stopped_reason": stopped_reason}
 
         steps: List[Dict[str, Any]] = []
-        for _round in range(60):
-            grp = snap["groups"].get(target_gid)
-            if not grp or not grp.get("mutable") or grp.get("delivery"):
-                break
-            auth_id = grp["manifest"]["authorization_id"]
-            progressed = False
+        if workers <= 1:
+            # 兼容旧行为：SE_EXEC_AUTORUN_WORKERS=1 或 max_workers=1 时保持逐项串行。
+            for _round in range(60):
+                grp = snap["groups"].get(target_gid)
+                if not grp or not grp.get("mutable") or grp.get("delivery"):
+                    break
+                auth_id = grp["manifest"]["authorization_id"]
+                progressed = False
 
-            for tid, item in grp["items"].items():
-                if tid in failed_tasks or tid in retry_blocked_tasks:
-                    continue
-                if item.get("can_claim"):
-                    retry_failure = _is_retryable_failure(item)
-                    retries_used = int(item.get("autorun_retry_count") or 0)
-                    if retry_failure and retries_used >= max_item_retries:
-                        retry_blocked_tasks.add(tid)
-                        stopped_reason = (
-                            f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
-                            "已停止自动 claim，等待人工/G2 介入。"
-                        )
-                        logger.warning(
-                            "L3 autorun stopped retrying item [project=%s group=%s task=%s retries=%s]",
-                            project_id, target_gid, tid, retries_used,
-                        )
+                for tid, item in grp["items"].items():
+                    if tid in failed_tasks or tid in retry_blocked_tasks:
                         continue
-                    claim_body: Dict[str, Any] = {
-                        "spec_version": spec_version,
-                        "group_id": target_gid,
-                        "authorization_id": auth_id,
-                        "task_id": tid,
-                        "expected_revision": item["state_revision"],
-                        "command_id": str(uuid4()),
-                    }
-                    if retry_failure:
-                        claim_body["autorun_retry"] = True
+                    if item.get("can_claim"):
+                        retry_failure = _is_retryable_failure(item)
+                        retries_used = int(item.get("autorun_retry_count") or 0)
+                        if retry_failure and retries_used >= max_item_retries:
+                            retry_blocked_tasks.add(tid)
+                            stopped_reason = (
+                                f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
+                                "已停止自动 claim，等待人工/G2 介入。"
+                            )
+                            logger.warning(
+                                "L3 autorun stopped retrying item [project=%s group=%s task=%s retries=%s]",
+                                project_id, target_gid, tid, retries_used,
+                            )
+                            continue
+                        claim_body: Dict[str, Any] = {
+                            "spec_version": spec_version,
+                            "group_id": target_gid,
+                            "authorization_id": auth_id,
+                            "task_id": tid,
+                            "expected_revision": item["state_revision"],
+                            "command_id": str(uuid4()),
+                        }
+                        if retry_failure:
+                            claim_body["autorun_retry"] = True
+                        try:
+                            snap = self.apply_command(
+                                project_id,
+                                "claim",
+                                claim_body,
+                                allow_live=allow_live,
+                            )
+                            steps.append({"action": "claim", "task_id": tid})
+                        except Exception as exc:
+                            _capture_error("claim", exc, tid)
+                            failed_tasks.add(tid)
+                            snap = self.get_snapshot(project_id)
+                        progressed = True
+                        break
+                    if item.get("state") == "EXECUTING" and item.get("claim"):
+                        try:
+                            snap = self.apply_command(
+                                project_id,
+                                "submit",
+                                {
+                                    "spec_version": spec_version,
+                                    "group_id": target_gid,
+                                    "authorization_id": auth_id,
+                                    "task_id": tid,
+                                    "expected_revision": item["state_revision"],
+                                    "generation": item["claim"]["generation"],
+                                    "claim_token": item["claim"]["token"],
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
+                            steps.append({"action": "submit", "task_id": tid})
+                        except Exception as exc:
+                            _capture_error("submit", exc, tid)
+                            failed_tasks.add(tid)
+                            snap = self.get_snapshot(project_id)
+                        progressed = True
+                        break
+                    if approve_pending and item.get("state") == "PENDING_GOD" and item.get("artifact"):
+                        try:
+                            snap = self.apply_command(
+                                project_id,
+                                "approve",
+                                {
+                                    "spec_version": spec_version,
+                                    "group_id": target_gid,
+                                    "authorization_id": auth_id,
+                                    "task_id": tid,
+                                    "expected_revision": item["state_revision"],
+                                    "artifact_version": item["artifact"]["version"],
+                                    "sha256": item["artifact"]["sha256"],
+                                    "reason": "一键自动推进审核通过",
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
+                            steps.append({"action": "approve", "task_id": tid})
+                        except Exception as exc:
+                            _capture_error("approve", exc, tid)
+                            failed_tasks.add(tid)
+                            snap = self.get_snapshot(project_id)
+                        progressed = True
+                        break
+
+                if progressed:
+                    continue
+
+                if not grp.get("candidate") and not grp.get("blockers"):
                     try:
                         snap = self.apply_command(
                             project_id,
-                            "claim",
-                            claim_body,
+                            "candidate",
+                            {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id,
+                                "expected_revision": grp["state_revision"],
+                                "command_id": str(uuid4()),
+                            },
                             allow_live=allow_live,
                         )
-                        steps.append({"action": "claim", "task_id": tid})
+                        steps.append({"action": "candidate", "group_id": target_gid})
                     except Exception as exc:
-                        _capture_error("claim", exc, tid)
-                        failed_tasks.add(tid)
-                        snap = self.get_snapshot(project_id)
-                    progressed = True
-                    break
-                if item.get("state") == "EXECUTING" and item.get("claim"):
+                        _capture_error("candidate", exc)
+                        break
+                    continue
+
+                if grp.get("candidate") and not grp.get("delivery"):
                     try:
                         snap = self.apply_command(
                             project_id,
-                            "submit",
+                            "deliver",
                             {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id,
+                                "expected_revision": grp["state_revision"],
+                                "candidate_id": grp["candidate"]["candidate_id"],
+                                "package_sha256": grp["candidate"]["package_sha256"],
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                        steps.append({"action": "deliver", "group_id": target_gid})
+                    except Exception as exc:
+                        _capture_error("deliver", exc)
+                    break
+
+                break
+        else:
+            # 依赖感知并行：主循环扫描可 claim 子项，claim+submit(+approve) 在 worker 线程执行；
+            # 每次有任务完成后重新扫描（submit/approve 可能解锁下游依赖）。
+            def _record_step(step: Dict[str, Any]) -> None:
+                with state_lock:
+                    steps.append(step)
+
+            def _mark_failed(task_id: str) -> None:
+                with state_lock:
+                    failed_tasks.add(task_id)
+
+            def _run_item(
+                task_id: str,
+                claim_body: Optional[Dict[str, Any]],
+                submit_body: Optional[Dict[str, Any]],
+                auth_id: str,
+            ) -> None:
+                try:
+                    snap_local: Optional[Dict[str, Any]] = None
+                    if claim_body is not None:
+                        try:
+                            snap_local = self.apply_command(project_id, "claim", claim_body, allow_live=allow_live)
+                            _record_step({"action": "claim", "task_id": task_id})
+                        except Exception as exc:
+                            _capture_error("claim", exc, task_id)
+                            _mark_failed(task_id)
+                            return
+                        grp_local = (snap_local.get("groups") or {}).get(target_gid) or {}
+                        item = (grp_local.get("items") or {}).get(task_id)
+                        if not item or item.get("state") != "EXECUTING" or not item.get("claim"):
+                            return
+                        submit_body = {
+                            "spec_version": spec_version,
+                            "group_id": target_gid,
+                            "authorization_id": auth_id,
+                            "task_id": task_id,
+                            "expected_revision": item["state_revision"],
+                            "generation": item["claim"]["generation"],
+                            "claim_token": item["claim"]["token"],
+                            "command_id": str(uuid4()),
+                        }
+                    if submit_body is None:
+                        return
+                    try:
+                        snap_local = self.apply_command(project_id, "submit", submit_body, allow_live=allow_live)
+                        _record_step({"action": "submit", "task_id": task_id})
+                    except Exception as exc:
+                        _capture_error("submit", exc, task_id)
+                        _mark_failed(task_id)
+                        return
+                    if not approve_pending:
+                        return
+                    grp_local = (snap_local.get("groups") or {}).get(target_gid) or {}
+                    item = (grp_local.get("items") or {}).get(task_id)
+                    if item and item.get("state") == "PENDING_GOD" and item.get("artifact"):
+                        try:
+                            self.apply_command(
+                                project_id,
+                                "approve",
+                                {
+                                    "spec_version": spec_version,
+                                    "group_id": target_gid,
+                                    "authorization_id": auth_id,
+                                    "task_id": task_id,
+                                    "expected_revision": item["state_revision"],
+                                    "artifact_version": item["artifact"]["version"],
+                                    "sha256": item["artifact"]["sha256"],
+                                    "reason": "一键自动推进审核通过",
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
+                            _record_step({"action": "approve", "task_id": task_id})
+                        except Exception as exc:
+                            _capture_error("approve", exc, task_id)
+                            _mark_failed(task_id)
+                except Exception as exc:  # pragma: no cover - 兜底：worker 异常不拖垮其他在途子项
+                    _capture_error("submit", exc, task_id)
+                    _mark_failed(task_id)
+
+            discipline_caps = self._autorun_discipline_caps(project_id, workers)
+            in_flight: Dict[str, Tuple[Future, str]] = {}
+            slot_in_flight: Dict[str, int] = {}
+            max_rounds = max(240, 60 * workers)
+
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="l3-autorun") as pool:
+                for _round in range(max_rounds):
+                    # 回收已完成任务，释放 worker/工种槽位
+                    for task_id in list(in_flight):
+                        fut, slot = in_flight[task_id]
+                        if not fut.done():
+                            continue
+                        del in_flight[task_id]
+                        slot_in_flight[slot] = max(0, slot_in_flight.get(slot, 0) - 1)
+                        try:
+                            fut.result()
+                        except Exception as exc:  # pragma: no cover - worker 已自行捕获
+                            _capture_error("submit", exc, task_id)
+                            _mark_failed(task_id)
+
+                    snap = self.get_snapshot(project_id)
+                    grp = snap["groups"].get(target_gid)
+                    if not grp or not grp.get("mutable") or grp.get("delivery"):
+                        break
+                    auth_id = grp["manifest"]["authorization_id"]
+                    with state_lock:
+                        failed_now = set(failed_tasks)
+                        blocked_now = set(retry_blocked_tasks)
+
+                    # 1) 待批件快速 approve（不触发模型调用，主线程串行即可并尽快解锁下游）
+                    approved_any = False
+                    if approve_pending:
+                        for tid, item in list(grp["items"].items()):
+                            if tid in in_flight or tid in failed_now:
+                                continue
+                            if item.get("state") == "PENDING_GOD" and item.get("artifact"):
+                                try:
+                                    self.apply_command(
+                                        project_id,
+                                        "approve",
+                                        {
+                                            "spec_version": spec_version,
+                                            "group_id": target_gid,
+                                            "authorization_id": auth_id,
+                                            "task_id": tid,
+                                            "expected_revision": item["state_revision"],
+                                            "artifact_version": item["artifact"]["version"],
+                                            "sha256": item["artifact"]["sha256"],
+                                            "reason": "一键自动推进审核通过",
+                                            "command_id": str(uuid4()),
+                                        },
+                                        allow_live=allow_live,
+                                    )
+                                    _record_step({"action": "approve", "task_id": tid})
+                                except Exception as exc:
+                                    _capture_error("approve", exc, tid)
+                                    _mark_failed(tid)
+                                approved_any = True
+                                break
+                    if approved_any:
+                        continue
+
+                    # 2) 扫描可 claim / 已在执行中的子项，按 worker 与工种生产者上限派发任务
+                    for tid, item in list(grp["items"].items()):
+                        if len(in_flight) >= workers:
+                            break
+                        if tid in in_flight or tid in failed_now or tid in blocked_now:
+                            continue
+                        discipline = str(item.get("discipline") or "system")
+                        slot = self._autorun_slot_key(discipline, discipline_caps)
+                        slot_cap = workers if discipline_caps is None else max(1, int(discipline_caps.get(slot, 1)))
+                        if slot_in_flight.get(slot, 0) >= slot_cap:
+                            continue
+                        if item.get("can_claim"):
+                            retry_failure = _is_retryable_failure(item)
+                            retries_used = int(item.get("autorun_retry_count") or 0)
+                            if retry_failure and retries_used >= max_item_retries:
+                                with state_lock:
+                                    retry_blocked_tasks.add(tid)
+                                    stopped_reason = (
+                                        f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
+                                        "已停止自动 claim，等待人工/G2 介入。"
+                                    )
+                                logger.warning(
+                                    "L3 autorun stopped retrying item [project=%s group=%s task=%s retries=%s]",
+                                    project_id, target_gid, tid, retries_used,
+                                )
+                                continue
+                            claim_body: Dict[str, Any] = {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id,
+                                "task_id": tid,
+                                "expected_revision": item["state_revision"],
+                                "command_id": str(uuid4()),
+                            }
+                            if retry_failure:
+                                claim_body["autorun_retry"] = True
+                            fut = pool.submit(_run_item, tid, claim_body, None, auth_id)
+                            in_flight[tid] = (fut, slot)
+                            slot_in_flight[slot] = slot_in_flight.get(slot, 0) + 1
+                            continue
+                        if item.get("state") == "EXECUTING" and item.get("claim"):
+                            submit_body = {
                                 "spec_version": spec_version,
                                 "group_id": target_gid,
                                 "authorization_id": auth_id,
@@ -589,87 +979,62 @@ class StandaloneExecutionRuntime:
                                 "generation": item["claim"]["generation"],
                                 "claim_token": item["claim"]["token"],
                                 "command_id": str(uuid4()),
-                            },
-                            allow_live=allow_live,
+                            }
+                            fut = pool.submit(_run_item, tid, None, submit_body, auth_id)
+                            in_flight[tid] = (fut, slot)
+                            slot_in_flight[slot] = slot_in_flight.get(slot, 0) + 1
+
+                    if in_flight:
+                        futures_wait(
+                            [fut for fut, _slot in in_flight.values()],
+                            return_when=FIRST_COMPLETED,
                         )
-                        steps.append({"action": "submit", "task_id": tid})
-                    except Exception as exc:
-                        _capture_error("submit", exc, tid)
-                        failed_tasks.add(tid)
-                        snap = self.get_snapshot(project_id)
-                    progressed = True
+                        continue
+
+                    # 3) 无在途任务且无可派发子项：尝试合流 / 交付
+                    if not grp.get("candidate") and not grp.get("blockers"):
+                        try:
+                            self.apply_command(
+                                project_id,
+                                "candidate",
+                                {
+                                    "spec_version": spec_version,
+                                    "group_id": target_gid,
+                                    "authorization_id": auth_id,
+                                    "expected_revision": grp["state_revision"],
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
+                            _record_step({"action": "candidate", "group_id": target_gid})
+                        except Exception as exc:
+                            _capture_error("candidate", exc)
+                            break
+                        continue
+
+                    if grp.get("candidate") and not grp.get("delivery"):
+                        try:
+                            self.apply_command(
+                                project_id,
+                                "deliver",
+                                {
+                                    "spec_version": spec_version,
+                                    "group_id": target_gid,
+                                    "authorization_id": auth_id,
+                                    "expected_revision": grp["state_revision"],
+                                    "candidate_id": grp["candidate"]["candidate_id"],
+                                    "package_sha256": grp["candidate"]["package_sha256"],
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
+                            _record_step({"action": "deliver", "group_id": target_gid})
+                        except Exception as exc:
+                            _capture_error("deliver", exc)
+                        break
                     break
-                if approve_pending and item.get("state") == "PENDING_GOD" and item.get("artifact"):
-                    try:
-                        snap = self.apply_command(
-                            project_id,
-                            "approve",
-                            {
-                                "spec_version": spec_version,
-                                "group_id": target_gid,
-                                "authorization_id": auth_id,
-                                "task_id": tid,
-                                "expected_revision": item["state_revision"],
-                                "artifact_version": item["artifact"]["version"],
-                                "sha256": item["artifact"]["sha256"],
-                                "reason": "一键自动推进审核通过",
-                                "command_id": str(uuid4()),
-                            },
-                            allow_live=allow_live,
-                        )
-                        steps.append({"action": "approve", "task_id": tid})
-                    except Exception as exc:
-                        _capture_error("approve", exc, tid)
-                        failed_tasks.add(tid)
-                        snap = self.get_snapshot(project_id)
-                    progressed = True
-                    break
 
-            if progressed:
-                continue
-
-            if not grp.get("candidate") and not grp.get("blockers"):
-                try:
-                    snap = self.apply_command(
-                        project_id,
-                        "candidate",
-                        {
-                            "spec_version": spec_version,
-                            "group_id": target_gid,
-                            "authorization_id": auth_id,
-                            "expected_revision": grp["state_revision"],
-                            "command_id": str(uuid4()),
-                        },
-                        allow_live=allow_live,
-                    )
-                    steps.append({"action": "candidate", "group_id": target_gid})
-                except Exception as exc:
-                    _capture_error("candidate", exc)
-                    break
-                continue
-
-            if grp.get("candidate") and not grp.get("delivery"):
-                try:
-                    snap = self.apply_command(
-                        project_id,
-                        "deliver",
-                        {
-                            "spec_version": spec_version,
-                            "group_id": target_gid,
-                            "authorization_id": auth_id,
-                            "expected_revision": grp["state_revision"],
-                            "candidate_id": grp["candidate"]["candidate_id"],
-                            "package_sha256": grp["candidate"]["package_sha256"],
-                            "command_id": str(uuid4()),
-                        },
-                        allow_live=allow_live,
-                    )
-                    steps.append({"action": "deliver", "group_id": target_gid})
-                except Exception as exc:
-                    _capture_error("deliver", exc)
-                break
-
-            break
+            snap = self.get_snapshot(project_id)
 
         delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
         return {
@@ -1127,6 +1492,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     group_id=body.get("group_id"),
                     approve_pending=bool(body.get("approve_pending", True)),
                     allow_live=allow_live,
+                    max_workers=body.get("max_workers"),
                 )
                 self._send_json(200, res)
                 return

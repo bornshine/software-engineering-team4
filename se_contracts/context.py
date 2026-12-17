@@ -194,8 +194,10 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
         return {
             "required_files": [f"game/data/narrative/{slug}/index.yaml"],
             "index_rule": (
-                "index.yaml 顶层必须含非空 items 列表，每项含 line_id/req_id/speaker/text/when，"
-                "覆盖全部 linked_state_ids 与 trigger_event_ids；严格遵守 discipline_global_constraints 中的"
+                "index.yaml 顶层必须含非空 items 列表，每项含 line_id/req_id/speaker/text/when；"
+                "items 必须逐条覆盖 requirement.trigger_event_ids 中的每个事件（用 when.event_trigger.event_id 标注），"
+                "并逐条覆盖 requirement.linked_state_ids 中的每个状态（用 when.state_condition.state_id 标注）；"
+                "缺任一 → L1 NAR.INDEX.COVERAGE FAIL。严格遵守 discipline_global_constraints 中的"
                 "单句字数上限（如 ≤60 字，建议单句控制在 45 字以内）且严禁出现禁用词。"
             ),
         }
@@ -203,7 +205,10 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
         return {
             "required_files": [f"game/assets/art/{slug}/index.yaml"],
             "binary_rule": (
-                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~5 项核心资产（asset_id/req_id/file/kind/size_px/base_frame_id/intent），"
+                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~5 项核心资产（asset_id/req_id/file/kind/size_px/base_frame_id/intent）；"
+                "items 每项含 base_frame_id（reuse_group 非空时必填）；"
+                "同 reuse_group 内所有资产必须使用完全相同的 base_frame_id（复用组共享基础帧）；"
+                "缺少或组内不一致会导致 L1 ART.REUSE.DECLARED FAIL。"
                 "严禁手写 PNG 字节，合规矢量 SVG 由确定性资产合成器按 items 中的精确 size_px 与色板自动落盘。"
             ),
             "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/art/{slug}/{slug}_01.svg。",
