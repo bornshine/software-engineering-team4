@@ -180,11 +180,14 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
         return {
             "required_files": [f"game/assets/art/{slug}/index.yaml"],
             "binary_rule": (
-                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~5 项核心资产（asset_id/req_id/file/kind/size_px/base_frame_id/intent）；"
+                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~5 项核心资产（asset_id/req_id/file/kind/size_px/base_frame_id/intent/binds）；"
                 "items 每项含 base_frame_id（reuse_group 非空时必填）；"
                 "同 reuse_group 内所有资产必须使用完全相同的 base_frame_id（复用组共享基础帧）；"
                 "缺少或组内不一致会导致 L1 ART.REUSE.DECLARED FAIL。"
-                "严禁手写 PNG 字节，合规矢量 SVG 由确定性资产合成器按 items 中的精确 size_px 与色板自动落盘。"
+                "binds 仅支持 state_id + value 字段（关联契约内 ST_* 状态与整数值），不得使用 event_id 等 schema 外字段，否则 ART.ASSET.SCHEMA FAIL。"
+                "SVG 必须由你直接写出：files 数组须包含 items 中每个资产 file 对应的 SVG 文本（含需求要求的视觉要素：描边/色块/层次/构图/文字细节/色调变化等，不得只输出极简占位几何体）；"
+                "若未提供 SVG，确定性合成器只会按 size_px 生成极简占位几何图（单 rect+circle），评审会因缺少视觉要素判 FAIL。"
+                "严禁手写 PNG 字节。"
             ),
             "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/art/{slug}/{slug}_01.svg。",
         }
