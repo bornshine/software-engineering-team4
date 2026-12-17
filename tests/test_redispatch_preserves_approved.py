@@ -136,7 +136,13 @@ class TestRedispatchPreservesApproved(unittest.TestCase):
                 raise
         return event
 
-    def _grant(self, session):
+    def _grant(self, session, guidance=None):
+        contexts = {}
+        for tid in TIDS:
+            ctx = {"task_id": tid}
+            if guidance is not None:
+                ctx["guidance_notes"] = list(guidance.get(tid, []))
+            contexts[tid] = ctx
         return {
             "handoff_dir": str(FIXTURE),
             "engine_plugin_id": "html5-web",
@@ -146,10 +152,10 @@ class TestRedispatchPreservesApproved(unittest.TestCase):
             "tech_commit": "0" * 40,
             "external_tasks": {},
             "write_scopes": {tid: list(session.tasks[tid].writable_paths) for tid in TIDS},
-            "task_contexts": {tid: {"task_id": tid} for tid in TIDS},
+            "task_contexts": contexts,
         }
 
-    def _dispatch(self, rt, session, bundle, revision_seq, seq):
+    def _dispatch(self, rt, session, bundle, revision_seq, seq, guidance=None):
         authorization_id = str(uuid4())
         self._send(
             rt,
@@ -162,7 +168,7 @@ class TestRedispatchPreservesApproved(unittest.TestCase):
                 "authorization_id": authorization_id,
                 "revision_seq": revision_seq,
             },
-            self._grant(session),
+            self._grant(session, guidance=guidance),
             seq,
         )
         return authorization_id
@@ -364,6 +370,76 @@ class TestRedispatchPreservesApproved(unittest.TestCase):
             self.assertEqual(item["state"], "QUEUED", tid)
             self.assertTrue(any("E8_BUILD_FAILED" in fb for fb in item["feedback"]), item["feedback"])
             self.assertEqual(item["autorun_retry_count"], 0)
+
+    def test_revoke_spec_after_cancel_running_allows_redispatch_with_current_guidance(self) -> None:
+        rt, session, bundle, revision_seq, key = self._setup(TEMPLATE_INDEPENDENT)
+        old_guidance = {
+            "SYS-001": ["旧轮 guidance SYS"],
+            "ART-001": ["旧轮 guidance ART"],
+            "AUD-001": ["旧轮 guidance AUD"],
+        }
+        auth1 = self._dispatch(rt, session, bundle, revision_seq, 1, guidance=old_guidance)
+
+        def _approve_and_start(plan):
+            group = plan["dispatched"][GROUP]
+            for tid in ("SYS-001", "ART-001"):
+                group["items"][tid].update(
+                    _approved_item(tid, retries=2, feedback=[f"{tid} 已批准反馈"])
+                )
+            aud = group["items"]["AUD-001"]
+            aud["state"] = "EXECUTING"
+            aud["claim"] = {"generation": 1, "token": "tok-old", "expires_at": 9999999999.0}
+
+        self._mutate_plan(rt, key, _approve_and_start)
+        # L2 cancel_running emits E1_CONTROL(REVOKE_SPEC).
+        self._send(
+            rt,
+            session,
+            bundle,
+            "execution_control",
+            {"action": "REVOKE_SPEC", "reason": "取消所有在途执行任务"},
+            {},
+            2,
+        )
+        revoked = self._stored_group(rt, key)
+        self.assertTrue(revoked.get("revoke_requested"))
+        self.assertEqual(revoked["items"]["AUD-001"]["state"], "QUEUED")
+        self.assertIsNone(revoked["items"]["AUD-001"]["claim"])
+        self.assertEqual(revoked["items"]["SYS-001"]["state"], "APPROVED")
+        self.assertEqual(revoked["items"]["ART-001"]["state"], "APPROVED")
+        self.assertTrue(ExecutionService._redispatchable_group(revoked))
+
+        new_guidance = {
+            "SYS-001": ["本轮 guidance SYS：只改 SYS-001"],
+            "ART-001": ["本轮 guidance ART"],
+            "AUD-001": ["本轮 guidance AUD：先补缺失导出"],
+        }
+        # Must be accepted (HTTP 200 semantics) instead of 409 ERR_EXEC_CONFLICT.
+        auth2 = self._dispatch(rt, session, bundle, revision_seq, 3, guidance=new_guidance)
+        snap = rt.get_snapshot(PROJECT)["groups"][GROUP]
+        self.assertEqual(snap["manifest"]["authorization_id"], auth2)
+        self.assertEqual(snap["authorization_epoch"], 2)
+        self.assertEqual(snap["superseded_authorizations"], [auth1])
+
+        # APPROVED items keep their artifacts/checks/feedback/retry counters.
+        for tid in ("SYS-001", "ART-001"):
+            item = snap["items"][tid]
+            self.assertEqual(item["state"], "APPROVED", tid)
+            self.assertFalse(item["can_claim"], tid)
+            self.assertEqual(item["artifact"]["checks"],
+                             [{"check_id": "L1.TEST", "result": "PASS", "detail": "ok"}])
+            self.assertIn(f"{tid} 已批准反馈", item["feedback"])
+            self.assertEqual(item["autorun_retry_count"], 2)
+        aud = snap["items"]["AUD-001"]
+        self.assertEqual(aud["state"], "QUEUED")
+        self.assertTrue(aud["can_claim"])
+        # Current-round attachment guidance replaces stale item guidance.
+        for tid, expected in new_guidance.items():
+            item = snap["items"][tid]
+            self.assertEqual(item["guidance_notes"], expected, tid)
+            for stale in old_guidance[tid]:
+                self.assertNotIn(stale, item["guidance_notes"])
+            self.assertIn(expected[0], item["feedback"])
 
 
 if __name__ == "__main__":

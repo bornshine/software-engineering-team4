@@ -164,6 +164,108 @@ def stage_l1_replay_harness(session, task, workdir) -> Optional[str]:
         return None
 
 
+def build_producer_replay_rules(session, task, ctx) -> str:
+    """Build generic, current-contract-driven replay/test rules for TECH/SYS producers.
+
+    Everything project-specific (harness commands, data format, contract IDs) is taken
+    from the current session/task context. Never hardcode another project's identifiers
+    or rules here: every TECH/SYS task receives this prompt.
+    """
+    if task.kind not in (TaskKind.TECH, TaskKind.SYS):
+        return ""
+    excerpt = ctx.get("tech_profile_excerpt") if isinstance(ctx, dict) else None
+    excerpt = excerpt if isinstance(excerpt, dict) else {}
+    harness = excerpt.get("runtime_harness")
+    if not isinstance(harness, dict) or not harness:
+        profile = getattr(session, "tech_profile", None)
+        harness = getattr(profile, "runtime_harness", None) or {}
+    commands = [
+        f"{key}=`{cmd}`"
+        for key, cmd in harness.items()
+        if isinstance(cmd, str) and cmd.strip()
+    ]
+    if commands:
+        harness_text = (
+            "6. 工程骨架与脚本必须可离线真实执行：当前 tech_profile_excerpt.runtime_harness 声明了"
+            + "、".join(commands)
+            + "；上述命令以 game/ 为工作目录执行，必须保证按声明可离线直接执行成功且不依赖未安装的"
+            "第三方 npm 包或网络下载；package.json 必须提供与 runtime_harness 一致的脚本；"
+            "脚本必须真实 import 或读取 game/src/ 下的实际模型、系统实现或契约文件并做真实断言/校验，"
+            "校验失败必须以非零退出码结束；禁止只打印成功并退出 0 或少于 10 行且无实际 import/断言的"
+            "占位脚本，禁止在脚本里复制内联逻辑替代导入实际模块。"
+        )
+    else:
+        harness_text = (
+            "6. 工程骨架与脚本必须可离线真实执行：若 tech_profile_excerpt.runtime_harness 声明了"
+            "构建/测试/回放命令，则必须保证这些命令可离线直接执行成功；package.json（若属于当前引擎"
+            "契约）必须提供一致脚本；脚本必须真实 import 或读取 game/src/ 下的实际实现或契约文件并做"
+            "真实断言/校验，校验失败必须以非零退出码结束；禁止只打印成功并退出 0 的占位脚本，"
+            "禁止复制内联逻辑替代导入实际模块。"
+        )
+    data_format = str(excerpt.get("data_format") or "").strip().lower()
+    if data_format == "json":
+        format_text = (
+            "4. 必须按 tech_profile_excerpt.data_format=json 交付数据格式契约：在授权写域内生成"
+            "可解析的 JSON 契约/配置，完整定义共享状态、存档数据字段、类型与取值范围，并与 runtime_harness "
+            "中声明的存档校验命令配合完成离线往返校验；不得只给类型声明而不交付契约文件，"
+            "不得把契约写到授权写域之外。"
+        )
+    else:
+        format_text = (
+            "4. 必须按 tech_profile_excerpt.data_format 交付数据格式契约：当 data_format 为 yaml"
+            "（或契约要求 YAML）时，必须在授权写域内生成真实可解析的 .yaml 契约文件，完整定义共享状态、"
+            "存档数据字段、类型与取值范围，并与 runtime_harness 中声明的存档校验命令配合完成离线往返校验；"
+            "不得只给类型声明而不交付契约文件，不得把契约写到授权写域之外。"
+        )
+    return (
+        "硬性要求（必须全部满足）："
+        "1. 回放必须完全确定性：禁止使用 Date.now()、new Date()、Math.random()、performance.now()、"
+        "crypto.randomUUID() 或任何系统时间、随机数、环境相关来源；事件 ID、时间戳、序号等必须由"
+        "输入状态、事件顺序或固定种子确定性推导，同一输入重复回放必须产生完全一致的结果；"
+        "所有产物文件（包括注释、字符串和脚本）均禁止出现 Date.now、new Date、Math.random、"
+        "performance.now、crypto.randomUUID 字面量。"
+        "2. 事件与状态列表排序必须显式确定性：禁止使用 localeCompare 或依赖区域设置的字符串比较；"
+        "必须按数值型 timestamp、递增 seq 或共享状态中的单调计数器排序，并给出明确的稳定并列打破规则"
+        "（如相同时间戳再按数值型序号比较）；禁止使用模块级可变变量/全局计数器，所有事件 seq/序号必须"
+        "由共享状态确定性推导（例如 state.eventsLog.length 或共享状态中的 nextSeq 字段）。"
+        "3. 回放器必须驱动当前任务 requirement 与 state_event_contract 对应的全部系统实现，并在每一步"
+        "推进时将同一共享状态对象传入并合并各系统的返回状态，确保每一步推进后各系统的状态变更在同一"
+        "对象上一致可见；场景断言必须基于该共享状态的真实变化，不得各自复制初始状态或只做形式检查。"
+        + format_text
+        + "5. 系统逻辑必须完整实现 state_event_contract 与 requirement 中每条 business_rules / edge_cases："
+        "对每个 inputs 条目按其 source_text 实现触发前置条件与上下文检查（包含契约规定的初始值、"
+        "数值范围钳位、事件触发条件、同帧并发事件优先级等边界）；必须同时支持 inputs 动作与 "
+        "inject_event 事件（EVT_*）驱动，不得只处理 inputs 而遗漏 events；同一结算帧必须先收集该帧"
+        "全部 actions 再统一结算状态与事件，不得按 actions 出现顺序逐个立即发出不可撤回事件；"
+        "业务优先级与状态变化必须在系统层/共享规则函数内根据契约计算，禁止在回放器中硬编码改写状态"
+        "或过滤事件来打补丁；禁止用返回常量的空桩函数代替真实状态计算。"
+        + harness_text
+        + "7. 场景回放协议：场景文件位于 game/tests/scenarios/<req>/index.yaml（scenario/v1），"
+        "回放器读取 scenario 的 initial_state、steps、actions、expect，并按 scenario.steps[].actions "
+        "驱动 transitions/set_state/when_state/emit_events，同时支持 {input: 'IN_*'} 与 "
+        "{inject_event: 'EVT_*'} 两类动作；状态/事件/输入标识符只能使用 "
+        "output_contract.allowed_contract_ids 中声明的精确 ID（若上下文未提供该字段，则只能使用 "
+        "state_event_contract 中已声明的 ID），严禁自造契约外 ST_*/EVT_*/IN_* 标识符，"
+        "否则 L1 CONTRACT.ID.CLOSED 失败。"
+        "8. 测试脚本必须直接 import current requirement / output_contract 对应的真实系统与回放实现，"
+        "覆盖 acceptance_criteria 的各条款、边界与同帧优先级，不得在测试脚本中重写一份逻辑来通过自测；"
+        "测试必须从契约规定初始值开始构造，禁止修改初始前提、跳过步骤、弱化断言或在注释中承认未实现来"
+        "让测试通过；实现不满足需求时应修改实现而不是放宽测试。"
+        "9. 代码必须完整确定且简洁，文件只保留必要实现与契约 ID，不写解释性/推测性注释；"
+        "禁止出现 TODO、未实现、暂假设、可能失败、“for now”、“we assume”、placeholder/占位 等字样。"
+        "输出前必须逐条自检本提示、output_contract 与 previous_feedback，全部满足后再返回；"
+        "不得返回占位、摘录、省略号或不完整文件。最终红线（任一不满足即不合格）："
+        "返回 JSON 的 files[].path 必须全部是相对 POSIX 路径（正斜杠）、全部位于授权写域内且路径"
+        "不得重复（含大小写重复），禁止绝对路径、盘符或反斜杠；所有 import 语句位于文件顶部且脚本可由"
+        "当前引擎运行时直接执行无语法/导入错误；所有文件禁止出现 Date.now/new Date/Math.random/"
+        "performance.now/crypto.randomUUID 字面量；禁止出现 placeholder、占位、TODO、未实现、暂假设、"
+        "可能失败、for now、we assume 或返回常量的空桩函数；若当前引擎使用 TypeScript 且本机 Node "
+        "原生执行可擦除语法，则所有仅导入类型的语句必须使用 import type，禁止把 interface/type 作为"
+        "运行时值导入，不得使用 enum、namespace、参数属性、装饰器等需转译语法；"
+        "每个脚本必须真实 import 或读取实际产物，校验失败必须以非零退出码结束。"
+    )
+
+
 def _feedback_list(value) -> list:
     """Normalize persisted item feedback into list[str] (legacy data may be a plain str)."""
     if value is None:
@@ -710,6 +812,10 @@ class ExecutionService:
             elif ctrl_action == "REVOKE_SPEC":
                 plan["revoked"] = True
                 for g in plan["dispatched"].values():
+                    # L2 cancel_running sends REVOKE_SPEC and later re-dispatches the same
+                    # group with fresh guidance. Mark the group so L3 accepts the
+                    # replacement authorization instead of returning 409 ERR_EXEC_CONFLICT.
+                    g["revoke_requested"] = True
                     for item in g["items"].values():
                         if item["state"] == "EXECUTING":
                             item["state"] = "QUEUED"
@@ -1917,15 +2023,41 @@ class ExecutionService:
             return False
         if status in {"TECH_REJECTED", "REWORK_REQUESTED"}:
             return True
+        # REVOKE_SPEC / cancel_running marked this group for replacement, or the
+        # caller recorded a rework request on the group record itself.
+        if group.get("revoke_requested") or group.get("status") == "REWORK_REQUESTED":
+            return True
         if group.get("candidate"):
             return False
         items = group.get("items") or {}
         active_states = {"EXECUTING", "SUBMITTED", "SCREENING", "PENDING_GOD", "WAITING_DISPOSITION"}
-        if any(item.get("state") in active_states for item in items.values()):
+        if any(
+            not isinstance(item, dict)
+            or item.get("state") in active_states
+            for item in items.values()
+        ):
             return False
         if group.get("revoked_deliveries"):
             return True
-        return any(item.get("state") in {"REJECTED_BY_GOD", "SCREEN_REJECTED"} for item in items.values())
+        if any(item.get("state") in {"REJECTED_BY_GOD", "SCREEN_REJECTED"} for item in items.values()):
+            return True
+        # A group whose items are all settled/idle (APPROVED/QUEUED, or PENDING_*
+        # other than PENDING_GOD) and carry no active claim may be safely replaced.
+        if items and all(
+            isinstance(item, dict)
+            and (
+                item.get("state") in {"APPROVED", "QUEUED"}
+                or (
+                    isinstance(item.get("state"), str)
+                    and item["state"].startswith("PENDING_")
+                    and item["state"] != "PENDING_GOD"
+                )
+            )
+            and not item.get("claim")
+            for item in items.values()
+        ):
+            return True
+        return False
 
     @staticmethod
     def _apply_rework_carryover(new_group, old_group):
@@ -2456,144 +2588,7 @@ class ExecutionService:
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
                         artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
-                    replay_rules = ""
-                    if task.kind in (TaskKind.TECH, TaskKind.SYS):
-                        replay_rules = (
-                            "硬性要求（必须全部满足）："
-                            "1. 回放必须完全确定性：禁止使用 Date.now()、new Date()、Math.random()、"
-                            "performance.now()、crypto.randomUUID() 或任何系统时间、随机数、环境相关来源；"
-                            "事件 ID、时间戳、序号等必须由输入状态、事件顺序或固定种子确定性推导，"
-                            "同一输入重复回放必须产生完全一致的结果；所有产物文件（包括注释、字符串和 scripts 脚本）"
-                            "均禁止出现 Date.now、new Date、Math.random、performance.now、crypto.randomUUID 字面量；"
-                            "perf.js 使用固定迭代次数与结果摘要，不得使用计时 API。"
-                            "2. 事件与状态列表排序必须显式确定性：禁止使用 localeCompare 或依赖区域设置的字符串比较；"
-                            "必须按数值型 timestamp、递增 seq 或全局单调计数器排序，并给出明确的稳定并列打破规则"
-                            "（如相同时间戳再按数值型序号比较）；不得仅按事件 ID 字符串字典序排序，"
-                            "否则 e10 会排在 e2 之前导致重放顺序错误。"
-                            "3. replay_harness 必须共享并合并两个系统的同一个状态对象：每步推进时将同一共享状态对象"
-                            "传入并合并两个系统（例如 curse_system 与 court_system）的返回状态，确保每一步推进后"
-                            "两系统的状态变更在同一对象上一致可见；场景断言必须基于该共享状态的真实变化，"
-                            "不得各自复制初始状态或只做形式检查。"
-                            "4. 必须产出 tech_profile_excerpt 要求的数据格式契约：当 data_format 为 yaml（或契约要求 YAML）时，"
-                            "必须在授权写域内（例如 game/contracts/ 或 game/data/schema/ 下）生成真实可解析的 .yaml 契约文件，"
-                            "完整定义共享状态、存档数据字段、类型与取值范围，并在 game/package.json 中提供 "
-                            "runtime_harness 声明的脚本（如 build、test、replay、saveload-check 等），"
-                            "使存档 YAML 契约可离线校验；上述脚本必须能离线直接执行成功（仅使用 Node 内置能力与已生成文件，"
-                            "不依赖未安装的第三方包或网络下载，不得用直接退出 0 的占位脚本充数）。"
-                            "不得只给 TypeScript 接口而不交付 YAML 契约文件，"
-                            "不得把契约写到授权写域之外（例如仓库根 contracts/ 不属于本任务写域）。"
-                            "5. 系统逻辑必须完整实现 state_event_contract：对每个 inputs 条目按 source_text 实现"
-                            "触发前置条件与上下文检查，例如 IN_SPRING_SAMPLE_SAMPLE 是玩家在宵禁阶段使用"
-                            "「落胎泉试样」道具，curse_system 必须先校验当前处于宵禁阶段再按规则推进 "
-                            "ST_WATER_CURSE_STAGE，并处理阶段边界与对应事件；若契约未单列昼夜阶段字段，"
-                            "应在共享状态与 YAML 存档契约中显式建模宵禁阶段并在系统逻辑中校验；"
-                            "不得省略阶段前提、只做数值递减或忽略上下文；只使用契约内 ST_/EVT_/IN_ 标识符。"
-                            "系统和回放必须同时支持 inputs 动作与 inject_event/事件（EVT_*）驱动："
-                            "EVT_DRINK_RIVER_WATER 必须使 ST_WATER_CURSE_STAGE 从 0 变为 1，"
-                            "EVT_BREAK_CURSE 必须使 ST_WATER_CURSE_STAGE 归 0 并锁定不可再升，"
-                            "EVT_DEBATE_EXPOSED 必须按规则触发；不得只处理 inputs 而遗漏 events。"
-                            "EVT_DRINK_RIVER_WATER 规则明确：未破咒锁定（!ST_CURSE_LOCKED）时令 "
-                            "ST_WATER_CURSE_STAGE = Math.max(ST_WATER_CURSE_STAGE, 1)（即 0->1，已有阶段保持），"
-                            "破咒锁定后不可再升；不得只写 stage === 0 分支导致其他阶段行为未定义。"
-                            "6. 工程骨架与脚本必须可离线真实执行：game/package.json 必须设置 "
-                            "\"type\":\"module\" 并提供 runtime_harness 声明的全部脚本"
-                            "（build、test、replay、saveload-check、perf、preview）；这些脚本必须真实 "
-                            "import 或调用 game/src/ 下的实际模型与系统实现并做真实断言/校验，"
-                            "本机 Node v24 可直接运行可擦除语法的 TypeScript（import 路径写 .ts，"
-                            "package.json 设 \"type\":\"module\"）；所有仅导入类型的语句必须使用 "
-                            "`import type { ... } from '...ts'`，禁止把 interface/type 作为运行时值导入"
-                            "（例如 import { GameState } 会触发 SyntaxError），不得使用 enum、namespace、"
-                            "参数属性、装饰器等需转译语法；build.js 必须实际动态 import 全部源模块验证可加载，"
-                            "所有脚本执行时 cwd 固定为 game/；build.js 只做离线静态校验：读取并解析 "
-                            "package.json 与 save_schema.yaml、检查全部必需源文件存在且非空，禁止使用任何 "
-                            "动态 import、pathToFileURL、盘符路径或 process.cwd()/.. 解析；需要脚本目录时用 "
-                            "`path.dirname(fileURLToPath(import.meta.url))`；实际模块加载由 test.js/直接 import "
-                            "相对路径（如 ../src/types.ts）验证；禁止只打印成功并退出 0 的占位脚本"
-                            "（单行 console.log + process.exit(0) 或少于 10 行且无实际 import/断言的脚本视为占位），"
-                            "禁止在脚本里复制一份内联逻辑替代导入实际模块，校验失败必须以非零退出码结束；"
-                            "禁止 require/import 任何第三方 npm 包（不得出现 js-yaml 等外部包名，"
-                            "不写 dependencies，不假设 npm install 可用）；save_schema.yaml 明确定义一个"
-                            "简单的受限 YAML 子集（键值标量、布尔、整数、内联数组/固定字段对象），"
-                            "saveload-check.js 用纯 JavaScript 针对该受限子集实现完整确定性的序列化/反序列化"
-                            "（不要写声称通用但实际不完整的 YAML 解析器），并对至少两种不同非空状态"
-                            "（含事件日志与边界值）做真实存读档往返断言；解析失败必须抛出错误并使脚本非零退出，"
-                            "禁止 catch 后静默回退为空数组或默认值。"
-                            "build.js、replay.js、saveload-check.js、perf.js、preview.js 都必须真实 import "
-                            "game/src/ 下的模块或读取契约文件并执行实际检查，禁止出现 placeholder/占位/仅 "
-                            "console.log 加 process.exit(0) 的空壳实现；若脚本只需简单包装，也必须真正执行"
-                            "对应模块并校验结果。"
-                            "7. 系统逻辑必须按 requirement.system_deliverables 中每条 business_rules 与 "
-                            "edge_cases 完整实现：包含契约规定的初始值（例如 ST_COURT_SUSPICION 初始值 20）、"
-                            "数值范围钳位、事件触发条件、同帧并发事件优先级以及破咒后的锁定不可再升等边界；"
-                            "不得只实现部分输入、把未定义行为留空或只做简化假设。"
-                            "court_system 必须显式实现：ST_COURT_SUSPICION 初始值 20；action.context.is_false === true 视为伪证 +25，"
-                            "其余视为实证 -15 "
-                            "并钳位 [0,100]；>=60 将共享状态 highSuspicionWarning 设为 true；>=100 触发 EVT_DEBATE_EXPOSED "
-                            "并中止当日质询；IN_ADVANCE_PHASE_SWITCH_PHASE 按第 1 日至第 7 日确定性切换昼夜/宵禁；"
-                            "第 7 日昼间质询结束（第 7 日 DAY 切换为 NIGHT 时）且疑心 <100 时将共享状态 finalBranchReached 设为 true，"
-                            "此后不再发生常规疑心递增/扣减；禁止用返回常量的空桩函数（如 hasWarning(){ return false; }）代替真实状态计算。"
-                            "curse_system 的 IN_SPRING_SAMPLE_SAMPLE 必须校验宵禁阶段且 "
-                            "action.context.is_genuine === true 才触发 EVT_BREAK_CURSE；非真品不得破咒。"
-                            "跨系统同帧优先级不得在 replay_harness 过滤或改写状态：在系统函数入口用局部 "
-                            "`const hasBreakInFrame = actions.some(...)` 一次性判断当前 frame 是否含 "
-                            "EVT_BREAK_CURSE；仅当同一 frame 同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，"
-                            "强制置 ST_WATER_CURSE_STAGE=0、ST_CURSE_LOCKED=true 且该帧不产生 EVT_DEBATE_EXPOSED；"
-                            "ST_CURSE_LOCKED 只锁定诅咒阶段不可再升，不得永久抑制 court_system 在后续帧"
-                            "独立结算疑心值或触发 EVT_DEBATE_EXPOSED；court_system 的疑心结算与锁定状态无关。"
-                            "禁止使用模块级可变变量/全局计数器（如 let globalSeq = 0）；所有事件 seq/序号必须"
-                            "由共享状态推导（例如 state.eventsLog.length 或共享状态中的 nextSeq 字段），"
-                            "确保多实例与重复回放完全确定。"
-                            "回放与系统必须按 frame 批处理同一结算帧：先收集该帧全部 actions 再统一结算状态与事件，"
-                            "禁止按 actions 出现顺序逐个立即发出不可撤回事件；同帧同时满足 EVT_BREAK_CURSE 与 "
-                            "EVT_DEBATE_EXPOSED 时必须强制优先且仅结算 EVT_BREAK_CURSE，最终 ST_WATER_CURSE_STAGE=0，"
-                            "事件日志不得包含 EVT_DEBATE_EXPOSED，不得进入暴露结局。"
-                            "业务优先级与状态回退必须在系统层/共享规则函数内根据契约计算，"
-                            "禁止在 replay_harness 中硬编码改写 ST_WATER_CURSE_STAGE=0 或过滤事件来打补丁；"
-                            "replay_harness 只负责读取场景、按 frame 收集动作、驱动系统并合并同一共享状态、比对 expect，"
-                            "replay_harness.ts 中禁止出现 .filter(/.map( 过滤或改写 eventsLog、禁止赋值任何 ST_ 字段、"
-                            "禁止出现 ST_WATER_CURSE_STAGE 或 EVT_DEBATE_EXPOSED 字面量；"
-                            "同帧优先级必须由 curse_system 与 court_system 在产生事件前用局部 hasBreakInFrame 判断；"
-                            "业务优先级与状态回退必须通过系统层函数/共享规则函数完成。"
-                            "代码必须完整确定且简洁，代码文件只保留必要实现与契约 ID，不写解释性/推测性注释；"
-                            "禁止出现 TODO、未实现、暂假设、可能失败、"
-                            "“for now”、“we assume” 等自我怀疑或未完成注释。"
-                            "8. game/src/replay_harness.ts 必须真正实现场景回放协议并导出可导入函数，"
-                            "而非只写注释：读取 scenario/v1 的 initial_state、steps、actions、expect，"
-                            "按 frame 分组收集同帧全部 input 与 inject_event 后，再在同一共享状态对象上"
-                            "按确定性顺序调用 curse_system 与 court_system 并合并/沿用返回状态，"
-                            "最后输出状态与事件；排序必须使用数值型 seq/timestamp 并带稳定并列规则；"
-                            "不得遗漏 inject_event 或只处理 input。"
-                            "9. 测试脚本必须直接 import game/src/systems/*.ts 与 game/src/replay_harness.ts "
-                            "中的真实实现，覆盖 system_deliverables 的 acceptance_criteria（含数值钳位、"
-                            "宵禁阶段前置检查、同帧 EVT_BREAK_CURSE 优先于 EVT_DEBATE_EXPOSED 等），"
-                            "不得在测试脚本中重写一份逻辑来通过自测；测试必须从契约规定初始值"
-                            "（例如 ST_WATER_CURSE_STAGE=0、ST_COURT_SUSPICION=20）开始构造，"
-                            "禁止修改初始前提、跳过步骤、弱化断言或在注释中承认未实现来让测试通过；"
-                            "实现不满足需求时应修改实现而不是放宽测试；至少覆盖 AC1（初始 0 后 inject_event "
-                            "EVT_DRINK_RIVER_WATER 再连续两次 IN_CONCEAL_DISGUISE 得 3）与同帧并发优先规则"
-                            "（同帧注入 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 后终态 0 且不包含暴露事件）；"
-                            "同时必须覆盖 SYS-002 的疑心值初始值 20/伪证 +25/实证 -15 与 [0,100] 钳位、"
-                            ">=60 高疑心警示、>=100 触发 EVT_DEBATE_EXPOSED、昼夜阶段切换、"
-                            "压制伪证与第 7 日终局边界、破咒后的后续帧继续提交伪证仍正常增加疑心并触发暴露、"
-                            "以及复杂状态（含事件日志/边界值）的受限 YAML 存读档往返断言，"
-                            "未覆盖任一需求条款视为交付不合格。"
-                            "输出前必须逐条自检本提示全部硬性约束与 previous_feedback，全部满足后再返回；"
-                            "不得返回占位、摘录、省略号或不完整文件。"
-                            "最终红线（任一不满足即不合格）：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径"
-                            "（正斜杠）、全部以 game/ 开头并位于授权写域内、路径不得重复（含大小写重复），"
-                            "禁止绝对路径、盘符、反斜杠或写到 contracts/ 根目录；"
-                            "所有类型导入使用 import type、所有 import 语句位于文件顶部且 npm test 可由 Node v24 "
-                            "直接执行无语法/导入错误；所有文件禁止出现 Date.now/new Date/Math.random/"
-                            "performance.now/crypto.randomUUID 字面量；禁止出现 placeholder、占位、TODO、"
-                            "未实现、暂假设、可能失败、for now、we assume 或返回常量的空桩函数；"
-                            "每个脚本必须真实 import 或读取实际产物，且所有导出名、字段名（如 frame/frameIndex）"
-                            "在 types.ts、replay_harness.ts、scripts/test.js、scripts/replay.js 之间必须一致；"
-                            "每个测试必须从契约初始值开始覆盖全部 SYS-001/SYS-002 验收标准与边界；"
-                            "replay_harness 不得过滤事件或直接改写 ST_ 字段；注释不得出现 placeholder/Fallback/简化/假设等字样。"
-                            "10. save_schema.yaml 必须明确共享状态/存档字段、类型、取值范围、事件日志排序键与 "
-                            "默认值，并被打包脚本 saveload-check.js 真实读取/校验（验证任意状态的 YAML 存读档"
-                            "往返一致且不依赖系统时间/随机数），不得只用硬编码字符串检查初始空对象。"
-                        )
+                    replay_rules = build_producer_replay_rules(session, task, ctx)
                     result = calls.call(agent,
                         '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                         '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'

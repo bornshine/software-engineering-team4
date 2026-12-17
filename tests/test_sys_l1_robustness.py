@@ -374,7 +374,7 @@ class TestSysOutputContract(unittest.TestCase):
         contract = build_output_contract(task, "html5-web")
         rule = contract.get("contract_id_array_rule") or ""
         self.assertIn("字符串数组", rule)
-        self.assertIn("IN_SWITCH_NARRATOR", rule)
+        self.assertIn("allowed_contract_ids", rule)
         self.assertIn("严禁写成对象数组", rule)
         # 契约仍然保留既有字段，避免破坏下游消费方
         self.assertIn("transitions_rule", contract)
@@ -386,7 +386,7 @@ class TestSysOutputContract(unittest.TestCase):
         ctx = pack_task_context(self.session, self.bundle, task)
         rule = (ctx.get("output_contract") or {}).get("contract_id_array_rule") or ""
         self.assertIn("字符串数组", rule)
-        self.assertIn("IN_SWITCH_NARRATOR", rule)
+        self.assertIn("allowed_contract_ids", rule)
 
     def test_non_sys_contracts_are_unaffected(self) -> None:
         tech = build_output_contract(self.session.tasks["TECH-001"], "html5-web")
