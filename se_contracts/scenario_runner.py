@@ -238,6 +238,27 @@ def _as_string_list(value: Any) -> List[str]:
     return []
 
 
+MANAGED_REPLAY_HARNESS_REL = "game/tools/scenario_replay.mjs"
+
+
+def refresh_authoritative_replay_harness(workdir: Path) -> Optional[str]:
+    """E8 接收前置：把候选 workdir 的受管回放器刷新为当前权威模板。
+
+    与 ``stage_authoritative_replay_harness`` 的区别：后者只在 L3 一次性生产沙箱
+    缺失时补齐，且不覆盖已有文件；这里的 ``game/tools/scenario_replay.mjs`` 是
+    编排器受管注入文件，必须覆盖旧 bootstrap 注入的历史模板，确保 E8 的 L1
+    真实回放使用当前契约语义（when_state 操作符 / act.mode 条件 / clamp）。
+    返回相对路径；权威模板缺失时返回 None。
+    """
+    if not AUTHORITATIVE_REPLAY_TEMPLATE.is_file():
+        return None
+    target = workdir / MANAGED_REPLAY_HARNESS_REL
+    template_text = AUTHORITATIVE_REPLAY_TEMPLATE.read_text(encoding="utf-8")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(template_text, encoding="utf-8", newline="\n")
+    return MANAGED_REPLAY_HARNESS_REL
+
+
 def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Optional[str]:
     """真实通道前置：工作区缺少命令引用的权威回放器时，把模板落到命令指向的相对路径。
 

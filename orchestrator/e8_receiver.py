@@ -24,7 +24,7 @@ from se_contracts.context import pack_task_context
 from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256, stable_json_sha256
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
-from se_contracts.scenario_runner import load_scenarios_from_dir
+from se_contracts.scenario_runner import load_scenarios_from_dir, refresh_authoritative_replay_harness
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, HandoffBundle, OrchestratorError, SessionState, TaskKind
 from se_contracts.write_scope import is_path_allowed
 
@@ -264,6 +264,16 @@ def receive_e8_package(
             req_defect_findings: List[Dict[str, Any]] = []
             l1_failures: List[str] = []
             l2_failures: List[str] = []
+            # 0. 刷新受管权威回放器模板（bootstrap 与 production 全组别生效）。
+            # 候选 workdir 基于 main 创建，可能仍带有旧 bootstrap 注入的历史模板；
+            # 必须在 L1 回放之前刷新，且刷新结果纳入 managed_outputs/changed_files，
+            # 保证 QA 看到的 workdir 与 L1 一致、候选提交随后可把新模板带回 main。
+            refreshed_harness = refresh_authoritative_replay_harness(workdir)
+            if refreshed_harness:
+                hsha = compute_file_sha256(workdir / refreshed_harness)
+                expected_files[refreshed_harness] = hsha
+                managed_outputs[refreshed_harness] = hsha
+
             policies = group_entry.get("item_policies") or {}
             expected_ids = set(group_entry.get("task_ids") or [])
             landing_sources: Dict[str, str] = {}
