@@ -305,8 +305,9 @@ class TestL2Migration(unittest.TestCase):
         pool.validate()
         self.assertEqual(pool.mode, "live")
         slot = pool.slots["ROLE_QA_INTEG"]
-        # 真实测评配置：L2 QA 已切到 magpie 便宜档（auto/glm-5-turbo），不得是贵模型或 CLI
-        self.assertEqual(slot.model, "auto/glm-5-turbo")
+        # 2026-12-17 用户授权升级：L2 QA primary 切到上位替代 auto/qwen3.8-max，fallback auto/glm-5.4
+        self.assertEqual(slot.model, "auto/qwen3.8-max")
+        self.assertEqual(slot.fallback_model, "auto/glm-5.4")
         self.assertEqual(slot.provider, "magpie")
         self.assertEqual(slot.timeout_sec, 180)
 
@@ -396,7 +397,7 @@ class TestL3Migration(unittest.TestCase):
 
 
 class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
-    """真实测评硬约束：默认自动发现不得带入本地 CLI 与贵模型，只留 magpie 便宜/免费档。"""
+    """默认自动发现不得带入本地 CLI 与未授权贵模型，只留 magpie 便宜/免费档与已选定上位替代档。"""
 
     def test_model_pool_default_filter_blocks_cli_and_expensive(self) -> None:
         from model_library import ModelPoolStore, is_expensive_model
@@ -426,14 +427,22 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
             models = snap["models"]
             self.assertEqual(
                 sorted(m["id"] for m in models),
-                ["magpie::auto/deepseek-v4.1-flash", "magpie::auto/glm-5-turbo"],
+                [
+                    "magpie::auto/deepseek-v4.1-flash",
+                    "magpie::auto/glm-5-turbo",
+                    "magpie::auto/glm-5.4",
+                    "magpie::auto/mimo-v2.6-pro",
+                    "magpie::auto/qwen3.8-max",
+                    "magpie::auto/step-5",
+                ],
             )
             self.assertTrue(all(m["adapter"] == "api" and m["provider"] == "magpie" for m in models))
             self.assertFalse(any(m["adapter"] == "cli" for m in models))
             self.assertFalse(any(is_expensive_model(m["model"]) for m in models))
             self.assertEqual(snap["diagnostics"]["enabled_cli_models"], 0)
             self.assertGreaterEqual(snap["discovery_filter"]["cli"], 1)
-            self.assertGreaterEqual(snap["discovery_filter"]["expensive"], 1)
+            # 未获授权的贵模型仍被拦截：kimi-k3.1-pro / minimax-m4
+            self.assertGreaterEqual(snap["discovery_filter"]["expensive"], 2)
 
             # 显式开关可恢复旧行为（保留手工/显式启用能力）
             legacy = pool.refresh_local_models(
@@ -447,8 +456,13 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
             self.assertIn("cli::codex-cli", ids)
             self.assertIn("magpie::auto/step-5", ids)
 
-    def test_model_library_presets_are_cheap_magpie_only(self) -> None:
-        from model_library import MODEL_LIBRARY_PRESETS, is_expensive_model
+    def test_model_library_presets_use_approved_magpie_models_only(self) -> None:
+        from model_library import (
+            MODEL_LIBRARY_PRESETS,
+            SELECTED_MAGPIE_ALLOWLIST,
+            UNAVAILABLE_MAGPIE_MODELS,
+            is_expensive_model,
+        )
 
         for preset in MODEL_LIBRARY_PRESETS.values():
             for sid, spec in preset["slots"].items():
@@ -456,10 +470,8 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
                 self.assertEqual(spec["provider"], "magpie", (preset["id"], sid))
                 self.assertEqual(spec["runtime"], "api", (preset["id"], sid))
                 self.assertFalse(is_expensive_model(spec["model"]), (preset["id"], sid, spec["model"]))
-                self.assertTrue(
-                    spec["model"].startswith("auto/") and (spec["model"].endswith("-free") or "flash" in spec["model"] or "turbo" in spec["model"]),
-                    (preset["id"], sid, spec["model"]),
-                )
+                self.assertIn(spec["model"], SELECTED_MAGPIE_ALLOWLIST, (preset["id"], sid, spec["model"]))
+                self.assertNotIn(spec["model"], UNAVAILABLE_MAGPIE_MODELS, (preset["id"], sid, spec["model"]))
 
     def test_unavailable_magpie_models_removed_from_allowlist_presets_and_roster(self) -> None:
         from model_library import CHEAP_MAGPIE_ALLOWLIST, MODEL_LIBRARY_PRESETS, is_cheap_magpie_candidate

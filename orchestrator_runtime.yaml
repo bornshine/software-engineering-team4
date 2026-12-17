@@ -11,14 +11,14 @@ qa_verifier:
   mode: api
   provider: magpie
   runtime: ""
-  model: "auto/glm-5-turbo"
+  model: "auto/qwen3.8-max"
   api_base: "http://127.0.0.1:3425/v1"
   api_key_env: "MAGPIE_API_KEY"
   api_key: ""
   vision: true
   timeout_sec: 180                    # 单次 L2 QA 请求超时上限（硬上限 180s）
   max_attempts: 2                     # 单次 QA 调用的总请求上限（含重试/格式降级，硬上限 4）
-  fallback_model: ""                  # 可选：同角色备用模型（同 provider/api_base/api_key）
+  fallback_model: "auto/glm-5.4"        # 备用模型（同 provider/api_base/api_key）
 
 policy:
   max_attempts: 3                     # 首次 + 2 次重试（默认兜底）

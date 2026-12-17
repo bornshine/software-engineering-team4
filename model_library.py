@@ -109,9 +109,9 @@ def _magpie_spec(model: str, *, api_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict
 
 
 # ---------------------------------------------------------------------------
-# 真实测评硬约束：模型池默认只自动纳入「本机 magpie HTTP 网关的便宜/免费档」
+# 模型池自动发现策略（2026-12-17 用户授权升级）：
 # - 绝不自动纳入任何本地 CLI（codex-cli / gemini-cli / claude-cli / agy-cli）；
-# - 绝不自动纳入贵模型（kimi-k3*、qwen3.8-max、step-5、mimo-v2.6-pro、glm-5.4、minimax-m4 等）。
+# - 默认放行「便宜/免费档 + 已实测选定的上位替代模型」，其余贵模型（kimi-k3*、minimax-m4 等）仍拦截。
 # 显式手工添加（origin=manual）与显式开关（allow_cli=True / exclude_expensive=False）不受限制。
 # ---------------------------------------------------------------------------
 
@@ -121,6 +121,20 @@ CHEAP_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
     "auto/glm-5-turbo",
     "auto/qwen3.8-flash",
 )
+
+# 用户授权：真实链路返工过慢，已选定的上位替代模型（贵一点可接受）默认放行。
+# - L3 producer: auto/deepseek-v4-pro
+# - L3 reviewer / L2 QA primary: auto/qwen3.8-max
+# - fallback / 降级候选: auto/glm-5.4、auto/step-5、auto/mimo-v2.6-pro
+PREMIUM_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
+    "auto/deepseek-v4-pro",
+    "auto/qwen3.8-max",
+    "auto/glm-5.4",
+    "auto/step-5",
+    "auto/mimo-v2.6-pro",
+)
+
+SELECTED_MAGPIE_ALLOWLIST: Tuple[str, ...] = CHEAP_MAGPIE_ALLOWLIST + PREMIUM_MAGPIE_ALLOWLIST
 
 # 实测不可用/不可靠的便宜档：不得进入默认白名单、预设或 roster 默认值。
 # - auto/muse-ember-1.1-free：HTTP 403（OpenCode Go 地域不可用）；
@@ -181,11 +195,11 @@ def is_cli_pool_entry(entry: Dict[str, Any]) -> bool:
 
 
 def is_expensive_model(model_id: str) -> bool:
-    """判断模型名是否属于已知贵模型/高价档位（白名单档位优先判定为便宜）。"""
+    """判断模型名是否属于已知贵模型/高价档位（便宜档与已选定上位档优先放行）。"""
     low = (model_id or "").strip().lower()
     if not low:
         return False
-    if low in CHEAP_MAGPIE_ALLOWLIST:
+    if low in SELECTED_MAGPIE_ALLOWLIST:
         return False
     return any(pattern in low for pattern in EXPENSIVE_MODEL_PATTERNS)
 
@@ -201,7 +215,7 @@ def is_cheap_magpie_candidate(entry: Dict[str, Any], *, allow_free_suffix: bool 
         return False
     if model in UNAVAILABLE_MAGPIE_MODELS:
         return False
-    if model in CHEAP_MAGPIE_ALLOWLIST:
+    if model in SELECTED_MAGPIE_ALLOWLIST:
         return True
     if allow_free_suffix and model.endswith("-free") and not is_expensive_model(model):
         return True
@@ -259,7 +273,7 @@ def filter_auto_discovered_entries(
         if model in UNAVAILABLE_MAGPIE_MODELS:
             dropped["unavailable"] += 1
             continue
-        if model in CHEAP_MAGPIE_ALLOWLIST:
+        if model in SELECTED_MAGPIE_ALLOWLIST:
             allowlisted.append(raw)
         elif model.endswith("-free"):
             free_suffix.append(raw)
@@ -276,37 +290,37 @@ def filter_auto_discovered_entries(
 MODEL_LIBRARY_PRESETS: Dict[str, Dict[str, Any]] = {
     "magpie_free_economy": {
         "id": "magpie_free_economy",
-        "name": "方案 A · Magpie 便宜/免费档优先（推荐省钱）",
-        "description": "5 档全部走本机 Magpie HTTP 网关便宜/免费白名单档（deepseek/mimo/glm/qwen 异构 + 免费位），无 CLI、无贵模型",
+        "name": "方案 A · Magpie 上位替代模型（推荐质量优先）",
+        "description": "5 档走本机 Magpie HTTP 网关：producer=deepseek-v4-pro，reviewer/QA=qwen3.8-max，创意/架构=glm-5.4/mimo-v2.6-pro，轻量=deepseek-v4.1-flash；无 CLI",
         "slots": {
-            "architect": _magpie_spec("auto/deepseek-v4.1-flash"),
-            "engineer": _magpie_spec("auto/qwen3.8-flash"),
-            "creative": _magpie_spec("auto/mimo-v2.6-flash"),
-            "vision_qa": _magpie_spec("auto/glm-5-turbo"),
+            "architect": _magpie_spec("auto/glm-5.4"),
+            "engineer": _magpie_spec("auto/deepseek-v4-pro"),
+            "creative": _magpie_spec("auto/mimo-v2.6-pro"),
+            "vision_qa": _magpie_spec("auto/qwen3.8-max"),
             "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },
     "magpie_free_plus_haiku": {
         "id": "magpie_free_plus_haiku",
-        "name": "方案 A+ · 便宜档主力 + 免费位视觉审校",
-        "description": "生产端走 Magpie 便宜档，独立 QA/视觉审校位改用 0 消耗免费档（仍跨厂商异构，无 CLI、无贵模型）",
+        "name": "方案 A+ · 上位替代 + step-5 创意位",
+        "description": "生产端 deepseek-v4-pro，独立 QA/视觉审校 qwen3.8-max，创意位 step-5，架构位 glm-5.4（仍跨厂商异构，无 CLI）",
         "slots": {
-            "architect": _magpie_spec("auto/deepseek-v4.1-flash"),
-            "engineer": _magpie_spec("auto/qwen3.8-flash"),
-            "creative": _magpie_spec("auto/mimo-v2.6-flash"),
-            "vision_qa": _magpie_spec("auto/glm-5-turbo"),
+            "architect": _magpie_spec("auto/glm-5.4"),
+            "engineer": _magpie_spec("auto/deepseek-v4-pro"),
+            "creative": _magpie_spec("auto/step-5"),
+            "vision_qa": _magpie_spec("auto/qwen3.8-max"),
             "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },
     "magpie_fast_demo": {
         "id": "magpie_fast_demo",
-        "name": "方案 B · 便宜档极速演示版",
-        "description": "核心节点选用便宜档中最快的 flash/turbo 档，轻量/创意继续走免费位控成本（无 CLI、无贵模型）",
+        "name": "方案 B · 上位替代 + 轻量便宜档",
+        "description": "核心节点 deepseek-v4-pro/qwen3.8-max，架构位 glm-5.4，创意位 mimo-v2.6-pro，轻量位 deepseek-v4.1-flash（无 CLI）",
         "slots": {
-            "architect": _magpie_spec("auto/glm-5-turbo"),
-            "engineer": _magpie_spec("auto/qwen3.8-flash"),
-            "creative": _magpie_spec("auto/mimo-v2.6-flash"),
-            "vision_qa": _magpie_spec("auto/deepseek-v4.1-flash"),
+            "architect": _magpie_spec("auto/glm-5.4"),
+            "engineer": _magpie_spec("auto/deepseek-v4-pro"),
+            "creative": _magpie_spec("auto/mimo-v2.6-pro"),
+            "vision_qa": _magpie_spec("auto/qwen3.8-max"),
             "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },

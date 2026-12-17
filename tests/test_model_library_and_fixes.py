@@ -42,18 +42,17 @@ class TestModelLibraryAndFixes(unittest.TestCase):
             self.assertEqual(snap["active_preset"], "magpie_free_economy")
             self.assertEqual(len(snap["slots"]), 5)
             slot_models = {s["slot"]: s["model"] for s in snap["slots"]}
-            # 5 档全部走 Magpie 便宜/免费路由组；剔除实测不可用的
-            # auto/muse-ember-1.1-free（403）与 auto/subq-savant-1.4-free（无响应）后，
-            # 可用便宜档剩 4 家（deepseek/qwen/mimo/glm），5 个槽位共用这 4 家，
-            # 不再为凑「5 家异构」把不可用模型放回预设。
-            self.assertEqual(len(set(slot_models.values())), 4)
+            # 2026-12-17 用户授权升级：默认预设改用上位替代模型（producer=deepseek-v4-pro，
+            # reviewer/QA=qwen3.8-max，架构=glm-5.4，创意=mimo-v2.6-pro，轻量=deepseek-v4.1-flash）。
+            self.assertEqual(len(set(slot_models.values())), 5)
             self.assertEqual(
                 set(slot_models.values()),
                 {
+                    "auto/deepseek-v4-pro",
+                    "auto/qwen3.8-max",
+                    "auto/glm-5.4",
+                    "auto/mimo-v2.6-pro",
                     "auto/deepseek-v4.1-flash",
-                    "auto/qwen3.8-flash",
-                    "auto/mimo-v2.6-flash",
-                    "auto/glm-5-turbo",
                 },
             )
             for m in slot_models.values():
@@ -490,9 +489,9 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 self.assertEqual(body["applied"]["deliberation"], 15)
                 self.assertEqual(body["applied"]["orchestrator"], 6)
                 self.assertEqual(body["applied"]["execution_projects"], ["xiyou-nverguo"])
-                # 新契约：默认预设已改为 magpie 便宜/免费白名单档（architect / vision_qa 槽位）
-                self.assertEqual(d_eng.registry.get("lead_designer").model, "auto/deepseek-v4.1-flash")
-                self.assertEqual(o_eng.qa_registry.get_qa_spec()["model"], "auto/glm-5-turbo")
+                # 2026-12-17 用户授权升级：默认预设为上位替代模型（architect=glm-5.4 / vision_qa=qwen3.8-max）
+                self.assertEqual(d_eng.registry.get("lead_designer").model, "auto/glm-5.4")
+                self.assertEqual(o_eng.qa_registry.get_qa_spec()["model"], "auto/qwen3.8-max")
                 # 三个引擎均以显式 --mock(force_mock=True) 启动：模型库接口传 force_mock=false
                 # 不得把显式 mock 锁反转成 live；mock 运行必须始终带 mock 标记且不可被误认为真实模式。
                 self.assertTrue(d_eng.is_mock_mode(), "显式 --mock 启动的 L1 不得被 API 翻转为 live")
