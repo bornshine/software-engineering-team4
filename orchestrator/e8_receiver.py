@@ -16,6 +16,7 @@ from base64 import b64decode
 import hashlib
 import logging
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Tuple
@@ -38,6 +39,10 @@ GENERATED_PATHS = tuple(
 )
 TREE_CHECK_VERSION = "orchestrator-e8/v4"
 logger = logging.getLogger("orchestrator.e8_receiver")
+
+# E8 冒烟作用域：执行组只负责本组 SYS 任务的场景，其余模块场景属于尚未生产的组。
+SYS_TASK_ID_RE = re.compile(r"^SYS-\d{3}$")
+MANAGED_SMOKE_TOOL_RELS = ("game/tools/run_smoke_tests.mjs", "game/tools/build_check.mjs")
 
 
 def _git(git, args, *, cwd=None) -> str:
@@ -101,6 +106,64 @@ def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
         if node.is_symlink() or (callable(is_junction) and is_junction()):
             raise IntegrationError("PATH_LINK", f"集成路径包含链接：{path}")
     return target
+
+
+def _group_smoke_req_ids(session: SessionState, group_entry: Dict[str, Any]) -> List[str]:
+    """计算执行组的冒烟作用域：该组 task_ids 中 SYS 任务对应的 req ids。
+
+    bootstrap / 纯美术组没有 SYS 任务时返回空列表（调用方据此不设作用域，
+    冒烟按既有行为跑全部场景）。
+    """
+    req_ids: List[str] = []
+    seen: set[str] = set()
+    for tid in group_entry.get("task_ids") or []:
+        task_id = str(tid)
+        task = session.tasks.get(task_id)
+        is_sys = bool(SYS_TASK_ID_RE.fullmatch(task_id)) or (
+            task is not None and getattr(task, "kind", None) == TaskKind.SYS
+        )
+        if not is_sys:
+            continue
+        req_id = str(getattr(task, "req_id", None) or task_id).strip().upper()
+        if req_id and req_id not in seen:
+            seen.add(req_id)
+            req_ids.append(req_id)
+    return req_ids
+
+
+def _refresh_managed_smoke_harness(session: SessionState, workdir: Path) -> List[str]:
+    """把候选 workdir 的受管冒烟/构建脚本刷新为当前引擎插件模板。
+
+    与 ``refresh_authoritative_replay_harness`` 配套：E8 候选树基于 main 创建，
+    可能仍带 bootstrap 时期注入的旧模板（旧版冒烟脚本不支持按 req 作用域过滤）。
+    插件不可用或模板缺失时静默跳过，不改变 E8 判定口径。
+    """
+    engine_plugin_id = str(getattr(session.tech_profile, "engine_plugin_id", "") or "").strip()
+    if not engine_plugin_id:
+        return []
+    try:
+        from engine_plugins.registry import get_engine_plugin_registry
+
+        plugin = get_engine_plugin_registry().resolve(engine_plugin_id)
+    except Exception as exc:  # 插件不可用不阻断 E8，由交付物审计单独判定
+        logger.warning("E8 冒烟脚本刷新跳过（插件不可用 %s）: %s", engine_plugin_id, exc)
+        return []
+    # 插件实例由注册中心以文件路径动态加载（模块未必登记在 sys.modules），
+    # 这里通过类方法的 globals 取插件模块里的受管工具模板常量。
+    plugin_globals = getattr(getattr(type(plugin), "inject_harness", None), "__globals__", {}) or {}
+    tool_files = plugin_globals.get("TOOL_FILES")
+    if not isinstance(tool_files, dict):
+        return []
+    refreshed: List[str] = []
+    for rel in MANAGED_SMOKE_TOOL_RELS:
+        text = tool_files.get(rel)
+        if not isinstance(text, str) or not text.strip():
+            continue
+        target = workdir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
+        refreshed.append(rel)
+    return refreshed
 
 
 def run_l2_group_reviews(
@@ -273,6 +336,11 @@ def receive_e8_package(
                 hsha = compute_file_sha256(workdir / refreshed_harness)
                 expected_files[refreshed_harness] = hsha
                 managed_outputs[refreshed_harness] = hsha
+            # 0b. 同步刷新受管冒烟/构建脚本（旧 bootstrap 模板不支持按 req 作用域过滤）。
+            for rel in _refresh_managed_smoke_harness(session, workdir):
+                tsha = compute_file_sha256(workdir / rel)
+                expected_files[rel] = tsha
+                managed_outputs[rel] = tsha
 
             policies = group_entry.get("item_policies") or {}
             expected_ids = set(group_entry.get("task_ids") or [])
@@ -449,6 +517,9 @@ def receive_e8_package(
                         )
 
             # 6. Run build + smoke (honors require_real_e8 in BOTH local and remote modes!)
+            # 冒烟按执行组作用域过滤：M01 只跑 SYS-001 的场景，避免把 M02..M08 尚未生产
+            # 的模块场景算成本组冒烟失败（bootstrap/纯美术组无 SYS 任务 -> 不设作用域）。
+            smoke_req_ids = _group_smoke_req_ids(session, group_entry)
             bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
                 session,
                 target_dir=workdir,
@@ -459,6 +530,7 @@ def receive_e8_package(
                 force_run=require_real_e8,
                 integration_base=base,
                 require_both=require_real_e8,
+                smoke_req_ids=smoke_req_ids or None,
             )
             if bs_rec.result == "NOT_RUN" and not is_mock_mode:
                 raise IntegrationError(

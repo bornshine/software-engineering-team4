@@ -707,6 +707,39 @@ const scenarioResults = [];
 let scenariosFound = 0;
 let scenariosRun = 0;
 
+// ---- 冒烟作用域：SE_SMOKE_REQ_IDS（逗号分隔的 req 白名单，大小写不敏感）----
+// 未设置时保持原行为（跑全部场景）；设置时只跑本执行组负责的 req，
+// 避免把尚未生产的模块场景误判为冒烟失败。
+const smokeScopeRaw = String(process.env.SE_SMOKE_REQ_IDS || "").trim();
+const scopedReqIds = [];
+const scopedReqSet = new Set();
+if (smokeScopeRaw) {
+  for (const part of smokeScopeRaw.split(",")) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toUpperCase();
+    if (scopedReqSet.has(key)) continue;
+    scopedReqSet.add(key);
+    scopedReqIds.push(clean);
+  }
+}
+let skippedOutOfScope = 0;
+
+function scenarioReqId(scenario, source) {
+  const declared = String((scenario && scenario.req_id) || "").trim();
+  if (declared) return declared;
+  // 回退：场景条目缺少 req_id 时，用场景文件所在目录名（game/tests/scenarios/<req>/）匹配
+  const relPath = rel(source.file);
+  const match = relPath.match(/(?:^|\/)tests\/scenarios\/([^/]+)\//i);
+  return match ? match[1] : "";
+}
+
+function inSmokeScope(reqId) {
+  if (!scopedReqSet.size) return true;
+  const key = String(reqId || "").trim().toUpperCase();
+  return Boolean(key) && scopedReqSet.has(key);
+}
+
 function collectScenarios(source) {
   let data;
   if (source.kind === "json") {
@@ -740,7 +773,11 @@ try {
     for (const scenario of scenarios) {
       scenariosFound += 1;
       const sid = String((scenario && scenario.scenario_id) || "");
-      const rid = String((scenario && scenario.req_id) || "");
+      const rid = scenarioReqId(scenario, source);
+      if (!inSmokeScope(rid)) {
+        skippedOutOfScope += 1;
+        continue;
+      }
       if (!scenario || typeof scenario !== "object" || !sid || !rid || !Array.isArray(scenario.steps) || typeof scenario.expect !== "object") {
         errors.push(`${rel(source.file)}: 场景条目缺少 scenario_id/req_id/steps/expect`);
         continue;
@@ -748,7 +785,9 @@ try {
       if (!fs.existsSync(replayPath)) continue;
       if (!tmpDir) tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "html5-smoke-"));
       const scenFile = path.join(tmpDir, `${sid.replace(/[^A-Za-z0-9._-]/g, "_")}.json`);
-      fs.writeFileSync(scenFile, JSON.stringify(scenario), "utf-8");
+      // 条目未声明 req_id 时用目录名补全，保证回放器仍能按 req 定位系统实现。
+      const replayScenario = scenario.req_id ? scenario : { ...scenario, req_id: rid };
+      fs.writeFileSync(scenFile, JSON.stringify(replayScenario), "utf-8");
       const proc = spawnSync(process.execPath, [replayPath, scenFile], {
         cwd: root,
         encoding: "utf-8",
@@ -798,9 +837,11 @@ const payload = {
   parsed_json: parsedJson,
   scenarios_found: scenariosFound,
   scenarios_run: scenariosRun,
+  skipped_out_of_scope: skippedOutOfScope,
   scenario_results: scenarioResults,
   errors,
 };
+if (scopedReqIds.length) payload.scoped_req_ids = scopedReqIds;
 if (errors.length) {
   emit(payload);
   process.exit(1);

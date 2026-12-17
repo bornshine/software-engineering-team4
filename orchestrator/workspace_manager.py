@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
@@ -307,11 +308,22 @@ class WorkspaceManager:
         integration_base: Optional[str] = None,
         timeout_sec: int = 120,
         require_both: bool = False,
+        smoke_req_ids: Optional[List[str]] = None,
     ) -> Tuple[bool, CheckEvidenceRecord, Optional[str]]:
-        """Execute check #24 INTEG.BUILD.SMOKE and archive full logs."""
+        """Execute check #24 INTEG.BUILD.SMOKE and archive full logs.
+
+        ``smoke_req_ids`` 非空时，仅给 smoke 子进程注入 ``SE_SMOKE_REQ_IDS``
+        （逗号分隔的 req 白名单），让冒烟只跑本执行组负责的系统场景；
+        build 命令与未传该参数的调用方行为保持不变。
+        """
         harness = session.tech_profile.runtime_harness or {}
         build_cmd = str(harness.get("build") or "").strip()
         smoke_cmd = str(harness.get("smoke") or harness.get("unit_test") or "").strip()
+        smoke_req_scope: List[str] = []
+        for raw in smoke_req_ids or []:
+            clean = str(raw or "").strip()
+            if clean and clean not in smoke_req_scope:
+                smoke_req_scope.append(clean)
         target_info: Dict[str, Any] = {
             "project_id": session.project_id,
             "spec_version": session.spec_version,
@@ -321,6 +333,7 @@ class WorkspaceManager:
             **({"integration_base": integration_base} if integration_base else {}),
             **({"candidate_commit": candidate_commit} if candidate_commit else {}),
             **({"candidate_tree": candidate_tree} if candidate_tree else {}),
+            **({"smoke_req_ids": list(smoke_req_scope)} if smoke_req_scope else {}),
         }
 
         if is_mock_mode and not force_run:
@@ -396,6 +409,10 @@ class WorkspaceManager:
 
         for label, cmd in steps:
             try:
+                step_env = None
+                if label == "smoke" and smoke_req_scope:
+                    step_env = dict(os.environ)
+                    step_env["SE_SMOKE_REQ_IDS"] = ",".join(smoke_req_scope)
                 proc = subprocess.run(
                     cmd,
                     shell=True,
@@ -405,6 +422,7 @@ class WorkspaceManager:
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout_sec,
+                    env=step_env,
                 )
                 exit_codes[label] = proc.returncode
                 log_chunks.append(
@@ -444,6 +462,7 @@ class WorkspaceManager:
                 "build_and_smoke_commands": {"build": build_cmd, "smoke": smoke_cmd},
                 "exit_codes": exit_codes,
                 "build_and_smoke_log_path": log_rel,
+                **({"smoke_req_ids": list(smoke_req_scope)} if smoke_req_scope else {}),
                 **({"error": fail_summary} if fail_summary else {}),
             },
             check_version=CHECK_VERSION,
