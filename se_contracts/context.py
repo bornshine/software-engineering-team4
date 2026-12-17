@@ -10,6 +10,7 @@ ENGINE_TECH_REQUIRED_FILES: Dict[str, List[str]] = {
     "web-canvas-ts": [
         "game/package.json",
         "game/tsconfig.json",
+        "game/index.html",
         "game/src/main.ts",
         "game/tests/replay.test.mjs",
     ],
@@ -38,13 +39,15 @@ ENGINE_TECH_REQUIRED_FILES: Dict[str, List[str]] = {
 TECH_CONTRACT_NOTES: Dict[str, str] = {
     "web-canvas-ts": (
         "建立精炼可运行的最小工程骨架：1) game/package.json（scripts 中声明的每个脚本目标必须真实存在，严禁悬空路径）；"
-        "2) game/tsconfig.json（合法 JSON）与 game/src/main.ts（最小可编译入口，使 npm run build 可通过）；"
-        "3) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
+        "2) game/index.html（可玩入口页，必须引用入口脚本）与 game/tsconfig.json（合法 JSON）；"
+        "3) game/src/main.ts 必须是实质可玩入口逻辑（至少 500 字节，含真实游戏状态/渲染/输入处理，"
+        "严禁 export {}、空文件或占位常量，使 npm run build 可通过）；"
+        "4) game/tests/replay.test.mjs（基于 node:test 的自包含或测试 dist/main.js 的最小契约/回放测试桩，使 npm test 可通过；"
         "严禁依赖自写 game/tools/scenario_replay.mjs 的私有导出，因该文件在合入主线后会由编排器统一覆盖为权威回放器，仅导出 evaluateScenario/runScenario/replayScenario）。"
     ),
     "html5-web": (
         "建立零构建原生 HTML5 工程骨架：1) game/index.html（必须通过 <script type=\"module\" src=\"./src/main.js\"> 引用入口脚本）；"
-        "2) game/src/main.js（ES Module 入口，可直接由 Node 语法检查通过，使用 Canvas 2D 渲染）；"
+        "2) game/src/main.js（ES Module 实质可玩入口，至少 800 字节，含真实游戏状态/Canvas 2D 渲染/输入处理，严禁空壳模板，可直接由 Node 语法检查通过）；"
         "3) game/styles.css（页面样式）；4) game/package.json（type=module，scripts 中 build/test/replay 等目标必须真实存在）；"
         "5) game/tools/ 下的 Node 工具脚本（构建校验、冒烟、权威场景回放），不得删除或伪造其输出。"
         "严禁产出 TypeScript/打包器依赖；游戏必须能由静态服务器直接打开试玩。"

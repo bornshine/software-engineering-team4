@@ -219,6 +219,10 @@ class StandaloneExecutionRuntime:
         else:
             remote = None
 
+        self.integration_owner = self._integration_config()[0]
+        self.total_merge_require_human_approval = self._integration_config()[1]
+        self._pending_total_events: list = []
+        total_merger = self._build_total_merger(remote)
         self.service = ExecutionService(
             self.state_root,
             workspace_mgr=None,
@@ -231,13 +235,87 @@ class StandaloneExecutionRuntime:
             guard=self.guard,
             review_excerpt_limit=self._review_budget_config()["file_char_limit"],
             review_total_budget=self._review_budget_config()["total_char_limit"],
+            total_merger=total_merger,
+            integration_owner=self.integration_owner,
+            total_merge_require_human_approval=self.total_merge_require_human_approval,
         )
+        for event_args, event_kwargs in self._pending_total_events:
+            self.service.record_total_event(*event_args, **event_kwargs)
+        self._pending_total_events = []
         self._lock = threading.RLock()
         self._autorun_locks: Dict[str, threading.Lock] = {}
         self._sessions: Dict[str, SessionState] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
         self._default_roster: Optional[Dict[str, Any]] = self._load_default_roster()
+
+    def _integration_config(self) -> Tuple[str, bool]:
+        """integration_owner / total_merge_require_human_approval from config.
+
+        Top-level keys win; a nested ``total_integration`` mapping
+        (``owner`` / ``require_human_approval``) is also accepted.
+        Defaults: owner=execution, human approval off (scheme §2).
+        """
+        cfg = self.config if isinstance(self.config, dict) else {}
+        nested = cfg.get("total_integration") if isinstance(cfg.get("total_integration"), dict) else {}
+        owner = str(cfg.get("integration_owner") or nested.get("owner") or "execution").strip().lower()
+        if owner not in {"execution", "orchestrator"}:
+            raise ValueError(f"integration_owner must be execution or orchestrator, got {owner!r}")
+        require_human = cfg.get("total_merge_require_human_approval",
+                                nested.get("require_human_approval", False))
+        return owner, bool(require_human)
+
+    def _build_total_merger(self, remote):
+        """Construct the total merger for injection into the service.
+
+        Returns None while owner=orchestrator (legacy) or while
+        ``execution_plane/total_merger.py`` has not landed yet; the service
+        then records pending submissions and reports
+        ``integration.available=False`` instead of failing construction.
+        QA config / evidence / events delegate to the service once it exists
+        (late binding), so roster edits take effect without a restart.
+        """
+        if self.integration_owner != "execution":
+            return None
+        try:
+            from .total_merger import TotalMerger
+        except ImportError:
+            logger.warning("total_merger module not available yet; total merge pending")
+            return None
+        return TotalMerger(
+            self.state_root,
+            require_human_approval=self.total_merge_require_human_approval,
+            qa_config_provider=self._total_qa_config,
+            evidence_log_writer=self._write_total_evidence_log,
+            blob_store=getattr(remote, "blob_store", None) if remote else None,
+            event_sink=self._total_event_sink,
+        )
+
+    def _total_qa_config(self, *args, **kwargs) -> Dict[str, Any]:
+        service = getattr(self, "service", None)
+        if service is not None:
+            return service.total_qa_config(*args, **kwargs)
+        from .ai import Roster
+
+        return Roster.defaults().total_qa_config(force_mock=True)
+
+    def _write_total_evidence_log(self, project_id, filename, log_text) -> str:
+        service = getattr(self, "service", None)
+        if service is not None:
+            return service.write_total_evidence_log(project_id, filename, log_text)
+        safe_project = re.sub(r"[^A-Za-z0-9._-]", "_", str(project_id or "project")) or "project"
+        safe_name = Path(str(filename or "evidence.log")).name or "evidence.log"
+        dest = self.state_root / safe_project / "evidence" / "logs" / safe_name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(self.guard.redact_text(str(log_text)), encoding="utf-8")
+        return f"evidence/logs/{safe_name}"
+
+    def _total_event_sink(self, *args, **kwargs):
+        service = getattr(self, "service", None)
+        if service is not None:
+            return service.record_total_event(*args, **kwargs)
+        self._pending_total_events.append((args, kwargs))
+        return None
 
     def _load_default_roster(self) -> Optional[Dict[str, Any]]:
         if not self._default_roster_path.is_file():
@@ -564,7 +642,12 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         max_workers: Optional[int] = None,
     ) -> Dict[str, Any]:
-        """自动驱动执行层已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver。"""
+        """自动驱动已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver -> 总合流 receive。
+
+        owner=execution 且总合流器可用时，deliver 后自动 receive 到
+        MERGED / TECH_ACCEPTED(待人工批准) / TECH_REJECTED(判责) 为止；
+        机器类失败保持 DELIVERED，下一次 autorun 可重试 receive。
+        """
         from uuid import uuid4
 
         workers = self._autorun_max_workers(max_workers)
@@ -642,6 +725,61 @@ class StandaloneExecutionRuntime:
                     "stopped_reason": stopped_reason}
 
         steps: List[Dict[str, Any]] = []
+
+        def _autorun_total_merge(record_step) -> None:
+            nonlocal snap, stopped_reason
+            service = getattr(self, "service", None)
+            if service is None or getattr(service, "integration_owner", None) != "execution":
+                return
+            try:
+                if not service.total_merger_available():
+                    return
+            except Exception:
+                return
+            snap = self.get_snapshot(project_id)
+            grp = (snap.get("groups") or {}).get(target_gid) or {}
+            delivery = grp.get("delivery") or {}
+            if delivery.get("status") != "DELIVERED" or not grp.get("candidate"):
+                return
+            try:
+                snap = self.apply_command(
+                    project_id,
+                    "receive",
+                    {
+                        "spec_version": spec_version,
+                        "group_id": target_gid,
+                        "authorization_id": grp["manifest"]["authorization_id"],
+                        "expected_revision": grp["state_revision"],
+                        "candidate_id": grp["candidate"]["candidate_id"],
+                        "package_sha256": grp["candidate"]["package_sha256"],
+                        "command_id": str(uuid4()),
+                    },
+                    allow_live=allow_live,
+                )
+                record_step({"action": "receive", "group_id": target_gid})
+            except Exception as exc:
+                _capture_error("receive", exc)
+                snap = self.get_snapshot(project_id)
+                return
+            grp = (snap.get("groups") or {}).get(target_gid) or {}
+            status = (grp.get("delivery") or {}).get("status")
+            if status == "TECH_REJECTED":
+                stopped_reason = "总合流退回，已生成判责提案，等待返工或上帝裁决。"
+            elif status == "TECH_ACCEPTED":
+                stopped_reason = "总合流验证通过，等待人工批准生效（activate）。"
+
+        _initial_grp = (snap.get("groups") or {}).get(target_gid) or {}
+        if (_initial_grp.get("delivery") or {}).get("status") == "DELIVERED":
+            _autorun_total_merge(lambda step: steps.append(step))
+            delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
+            return {
+                "snapshot": snap,
+                "steps": steps,
+                "group_id": target_gid,
+                "delivered": delivered,
+                "errors": errors,
+                "stopped_reason": stopped_reason,
+            }
         if workers <= 1:
             # 兼容旧行为：SE_EXEC_AUTORUN_WORKERS=1 或 max_workers=1 时保持逐项串行。
             for _round in range(60):
@@ -782,6 +920,7 @@ class StandaloneExecutionRuntime:
                             allow_live=allow_live,
                         )
                         steps.append({"action": "deliver", "group_id": target_gid})
+                        _autorun_total_merge(lambda step: steps.append(step))
                     except Exception as exc:
                         _capture_error("deliver", exc)
                     break
@@ -1029,6 +1168,7 @@ class StandaloneExecutionRuntime:
                                 allow_live=allow_live,
                             )
                             _record_step({"action": "deliver", "group_id": target_gid})
+                            _autorun_total_merge(_record_step)
                         except Exception as exc:
                             _capture_error("deliver", exc)
                         break
@@ -1530,7 +1670,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, rt.emit_status_report(m.group(1)))
                 return
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z]+)", path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z_]+)", path)
             if m:
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
                 res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)

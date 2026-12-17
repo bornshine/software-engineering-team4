@@ -49,6 +49,8 @@ class RemoteExecutionTest(unittest.TestCase):
         for role, peer in [(AUTHORITY, WORKER), (WORKER, AUTHORITY)]:
             config = {
                 "state_root": str(self.root / role / "state"),
+                # Legacy E1/E8 roundtrip: orchestrator owns integration.
+                "integration_owner": "orchestrator",
                 "workspace_root": str(self.root / role / "workspace"),
                 "execution_remote": {
                     "role": role,

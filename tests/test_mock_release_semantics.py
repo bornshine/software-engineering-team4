@@ -83,7 +83,7 @@ class TestMockReleaseSemantics(unittest.TestCase):
             base_dir=ROOT,
             force_mock=True,
             channel=InMemoryExecutionChannel(blob_root=self.root / "blobs"),
-        )
+integration_owner="orchestrator")
         # --mock must not silently rewrite config into a "test release allowed" state.
         self.assertFalse(bool((engine.config.get("test_mode") or {}).get("all_workers_mock")))
         self.assertFalse(engine._allow_mock_test_verification())
@@ -93,7 +93,7 @@ class TestMockReleaseSemantics(unittest.TestCase):
             base_dir=ROOT,
             force_mock=False,
             channel=InMemoryExecutionChannel(blob_root=self.root / "blobs2"),
-        )
+integration_owner="orchestrator")
         self.assertFalse(only_all_workers._allow_mock_test_verification())
 
     def test_mock_qa_final_report_is_never_passed_or_release_eligible(self) -> None:
@@ -109,7 +109,7 @@ class TestMockReleaseSemantics(unittest.TestCase):
             base_dir=ROOT,
             force_mock=True,
             channel=channel,
-        )
+integration_owner="orchestrator")
         engine.load_project(FIXTURE)
         engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
         l1 = Level1Report(passed=True, failed_checks=[], manual_required=[], details={})
@@ -137,7 +137,7 @@ class TestMockReleaseSemantics(unittest.TestCase):
             base_dir=ROOT,
             force_mock=True,
             channel=InMemoryExecutionChannel(blob_root=self.root / "blobs"),
-        )
+integration_owner="orchestrator")
         sess, _ = engine.load_project(FIXTURE)
         _, head_commit, head_tree, clean = engine._git_head_and_tree(PROJECT)
         self.assertTrue(clean, "fixture workspace should be clean")
@@ -179,7 +179,7 @@ class TestMockReleaseSemantics(unittest.TestCase):
             base_dir=ROOT,
             force_mock=False,
             channel=InMemoryExecutionChannel(blob_root=self.root / "blobs"),
-        )
+integration_owner="orchestrator")
         self.assertFalse(engine.is_mock_mode())
         sess, _ = engine.load_project(FIXTURE)
         engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
@@ -220,7 +220,7 @@ class TestMockReleaseSemantics(unittest.TestCase):
             base_dir=ROOT,
             force_mock=False,
             channel=InMemoryExecutionChannel(blob_root=self.root / "blobs"),
-        )
+integration_owner="orchestrator")
         sess, _ = engine.load_project(FIXTURE)
         engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
         _, head_commit, head_tree, clean = engine._git_head_and_tree(PROJECT)
@@ -341,7 +341,7 @@ class TestMockReleaseSemantics(unittest.TestCase):
             },
             base_dir=ROOT,
             force_mock=True,
-        )
+integration_owner="orchestrator")
         exec_rt = StandaloneExecutionRuntime(
             {"state_root": str(self.root / "l3_state")}, base_dir=ROOT, force_mock=False
         )

@@ -226,7 +226,9 @@ class TestIntegratedFeatures(unittest.TestCase):
             root = Path(tmp)
             # 1. 启动独立 HTTP 协议桥 L3 执行服务器
             exec_rt = StandaloneExecutionRuntime(
-                {"state_root": str(root / "exec"), "execution_http_bridge": True, "handoff_root": str(root / "handoff")},
+                {"state_root": str(root / "exec"), "execution_http_bridge": True, "handoff_root": str(root / "handoff"),
+                 # Legacy E8 roundtrip test: orchestrator owns integration.
+                 "integration_owner": "orchestrator"},
                 base_dir=REPO_ROOT,
                 force_mock=True,
             )
@@ -250,7 +252,7 @@ class TestIntegratedFeatures(unittest.TestCase):
                 "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
             }
             d_eng = DeliberationEngine(d_cfg, base_dir=REPO_ROOT, force_mock=True)
-            o_eng = OrchestratorEngine(o_cfg, base_dir=REPO_ROOT, force_mock=True)
+            o_eng = OrchestratorEngine(o_cfg, base_dir=REPO_ROOT, force_mock=True, integration_owner="orchestrator")
             studio_srv = StudioHTTPServer(
                 ("127.0.0.1", 0),
                 d_eng,
@@ -403,6 +405,7 @@ class TestIntegratedFeatures(unittest.TestCase):
                     "state_root": str(root / "exec"),
                     "execution_http_bridge": True,
                     "shared_blob_dir": str(shared_dir),
+                    "integration_owner": "orchestrator",  # legacy E8 roundtrip
                 },
                 base_dir=REPO_ROOT,
                 force_mock=True,
@@ -427,7 +430,7 @@ class TestIntegratedFeatures(unittest.TestCase):
                     },
                     base_dir=REPO_ROOT,
                     force_mock=True,
-                )
+integration_owner="orchestrator")
                 self.assertTrue(getattr(o_eng.channel, "shared_blob_mode", False))
                 handoff_dir = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
                 sess, _mode = o_eng.load_project(handoff_dir)

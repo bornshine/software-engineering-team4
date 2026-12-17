@@ -78,7 +78,7 @@ class TestFixerCoreFixes(unittest.TestCase):
                 "policy": {"max_attempts": 3, "human_spot_check": []},
                 "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
             }
-            engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=ch)
+            engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=ch, integration_owner="orchestrator")
             engine.load_project(FIXTURE)
             session = engine.get_session(PROJECT)
             base_seq = int(session.last_event_seq)
@@ -120,7 +120,7 @@ class TestFixerCoreFixes(unittest.TestCase):
                 "policy": {"max_attempts": 3, "human_spot_check": ["AUD"]},
                 "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
             }
-            engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=ch)
+            engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=ch, integration_owner="orchestrator")
             engine.load_project(FIXTURE)
             engine.apply_gate_decision(PROJECT, "G1", {})
             session = engine.get_session(PROJECT)
@@ -291,7 +291,7 @@ class TestFixerCoreFixes(unittest.TestCase):
                 {"state_root": str(root / "st"), "workspace_root": str(root / "ws")},
                 base_dir=ROOT,
                 force_mock=True,
-            )
+integration_owner="orchestrator")
             engine.load_project(FIXTURE)
             sess = engine.get_session(PROJECT)
             audit = audit_deliverable(sess, root)
@@ -305,7 +305,7 @@ class TestFixerCoreFixes(unittest.TestCase):
                 {"state_root": str(root / "st"), "workspace_root": str(root / "ws")},
                 base_dir=ROOT,
                 force_mock=True,
-            )
+integration_owner="orchestrator")
             engine.load_project(FIXTURE)
             sess = engine.get_session(PROJECT)
             bundle = engine._get_bundle(sess)

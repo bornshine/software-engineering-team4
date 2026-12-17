@@ -295,7 +295,7 @@ class TestL2QAModelResilience(unittest.TestCase):
 
     def test_qa_final_model_failure_persists_error_and_can_retry(self) -> None:
         channel = InMemoryExecutionChannel(blob_root=self.root / "qafinal_blobs")
-        engine = OrchestratorEngine(_l2_config(self.root / "qafinal"), base_dir=ROOT, force_mock=True, channel=channel)
+        engine = OrchestratorEngine(_l2_config(self.root / "qafinal"), base_dir=ROOT, force_mock=True, channel=channel, integration_owner="orchestrator")
         engine.load_project(FIXTURE)
         engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
         timeout_error = OrchestratorError(
@@ -342,8 +342,8 @@ class TestL2E8Isolation(unittest.TestCase):
     def _new_engine(self) -> tuple[OrchestratorEngine, InMemoryExecutionChannel]:
         channel = InMemoryExecutionChannel(blob_root=self.root / "blobs")
         engine = OrchestratorEngine(
-            _l2_config(self.root), base_dir=ROOT, force_mock=True, channel=channel
-        )
+            _l2_config(self.root), base_dir=ROOT, force_mock=True, channel=channel,
+integration_owner="orchestrator")
         return engine, channel
 
     def test_single_qa_member_failure_isolated_in_group_reviews(self) -> None:

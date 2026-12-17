@@ -49,6 +49,7 @@ FAST_EXCLUDE = frozenset(
         "test_mock_e2e_flow",
         "test_orchestrator_v1",
         "test_studio_unified",
+        "test_total_merger",
     }
 )
 
@@ -86,6 +87,17 @@ AFFECTED_RULES: list[tuple[str, tuple[str, ...]]] = [
             "test_l2_l3_model_resilience",
             "test_fixer_core_fixes",
             "test_sys_l1_robustness",
+            "test_total_merger",
+        ),
+    ),
+    (
+        r"^execution_plane/total_(merger|verify|store|adapter)\.py$",
+        (
+            "test_total_merger",
+            "test_decoupled_architecture",
+            "test_mock_e2e_flow",
+            "test_l3_review_rework",
+            "test_no_false_green",
         ),
     ),
     (
@@ -302,7 +314,18 @@ AFFECTED_RULES: list[tuple[str, tuple[str, ...]]] = [
     ),
     (r"^deliberation_app\.py$", ("test_deliberation_v2", "test_deliberation_resilience", "test_decoupled_architecture")),
     # --- shared contracts -------------------------------------------------
-    (r"^se_contracts/model_pool\.py$", ("test_model_pool", "test_model_library_and_fixes")),
+    (r"^se_contracts/model_pool\.py$", ("test_model_pool", "test_model_library_and_fixes", "test_total_merger")),
+    (
+        r"^se_contracts/(integration|integration_workspace|harness_bootstrap|level2_qa|git_sandbox|deliverable_audit)\.py$",
+        (
+            "test_total_merger",
+            "test_decoupled_architecture",
+            "test_mock_e2e_flow",
+            "test_qa_grounding",
+            "test_no_false_green",
+            "test_orchestrator_v1",
+        ),
+    ),
     (
         r"^se_contracts/context\.py$",
         (

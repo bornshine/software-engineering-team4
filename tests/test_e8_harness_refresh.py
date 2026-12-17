@@ -58,7 +58,7 @@ def _make_engine(root: Path) -> OrchestratorEngine:
         "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
     }
     channel = InMemoryExecutionChannel(blob_root=root / "blobs")
-    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=channel)
+    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=channel, integration_owner="orchestrator")
     engine.load_project(FIXTURE)
     engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
     return engine

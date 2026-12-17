@@ -187,7 +187,7 @@ class TestMockE2EFlow(unittest.TestCase):
             base_dir=ROOT,
             force_mock=force_mock,
             channel=channel,
-        )
+integration_owner="orchestrator")
         engine.load_project(FIXTURE, engine_plugin_id=engine_plugin_id, force_new_project=True)
         engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
         return engine, channel

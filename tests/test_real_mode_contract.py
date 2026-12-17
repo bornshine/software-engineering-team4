@@ -48,7 +48,7 @@ def _make_orchestrator_engine(tmp: Path, *, force_mock: bool) -> OrchestratorEng
         "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
         "test_mode": {"all_workers_mock": False},
     }
-    return OrchestratorEngine(cfg, base_dir=ROOT, force_mock=force_mock)
+    return OrchestratorEngine(cfg, base_dir=ROOT, force_mock=force_mock, integration_owner="orchestrator")
 
 
 def _make_execution_runtime(tmp: Path, *, force_mock: bool) -> StandaloneExecutionRuntime:
@@ -92,7 +92,7 @@ def _make_mock_qa_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:
         "policy": {"max_attempts": 3, "human_spot_check": [], "oversized_task_hours": 16},
         "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
     }
-    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True)
+    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, integration_owner="orchestrator")
     sess, _mode = engine.load_project(FIXTURE)
     pid = sess.project_id
     engine.apply_gate_decision(pid, "G1", {"option": "confirm"})

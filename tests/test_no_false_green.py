@@ -62,7 +62,7 @@ def _make_mock_qa_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:
         "policy": {"max_attempts": 3, "human_spot_check": [], "oversized_task_hours": 16},
         "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
     }
-    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True)
+    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, integration_owner="orchestrator")
     sess, _mode = engine.load_project(FIXTURE)
     pid = sess.project_id
     engine.apply_gate_decision(pid, "G1", {"option": "confirm"})
@@ -140,7 +140,7 @@ def _make_live_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:
         "policy": {"max_attempts": 3, "human_spot_check": [], "oversized_task_hours": 16},
         "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
     }
-    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=False)
+    engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=False, integration_owner="orchestrator")
     sess, _mode = engine.load_project(FIXTURE)
     pid = sess.project_id
     engine.apply_gate_decision(pid, "G1", {"option": "confirm"})
@@ -686,7 +686,7 @@ class TestNoFalseGreenE8ReceiptMockMode(unittest.TestCase):
                 "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
                 "execution_integration": {"checks": {"require_real_e8": True}},
             }
-            engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=channel)
+            engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=channel, integration_owner="orchestrator")
             self.assertTrue(engine.is_mock_mode())
             sess, _ = engine.load_project(FIXTURE)
             pid = sess.project_id

@@ -330,11 +330,18 @@ class ModelPool:
         """
         if self.mode == "mock":
             return "mock"
-        return "mock" if any(slot.is_mock for slot in self.slots.values()) else "live"
+        # total_qa is exempt: it defaults to mock while production runs
+        # live, and QA evidence is labelled via verification_mode /
+        # release_eligible instead of flipping the whole pool to mock.
+        return "mock" if any(
+            slot.is_mock for role, slot in self.slots.items() if role != "total_qa"
+        ) else "live"
 
     def display_mode(self) -> DisplayMode:
         """Derived, display-only state: ``live``/``mock``/``mixed`` (never persisted)."""
-        adapters = {slot.mode for slot in self.slots.values()}
+        adapters = {
+            slot.mode for role, slot in self.slots.items() if role != "total_qa"
+        }
         if not adapters:
             return self.mode
         if adapters == {"live"}:
@@ -362,7 +369,12 @@ class ModelPool:
                     f"槽位键 {role!r} 与 slot.role={slot.role!r} 不一致。",
                     {"key": role, "role": slot.role},
                 )
-            slot.validate(self.mode)
+            if role == "total_qa":
+                # Exempt from live-pool mock ban (see effective_mode);
+                # adapter legality still checked.
+                slot.validate("mock")
+            else:
+                slot.validate(self.mode)
         return self
 
     # -- serialisation ------------------------------------------------------
@@ -574,7 +586,7 @@ def from_l3_roster(roster: Mapping[str, Any]) -> ModelPool:
         slot = _spec_to_slot(f"reviewer:{discipline}", agent, default_timeout=150)
         slot.extras.update({"discipline": str(discipline), "kind": "reviewer"})
         slots[slot.role] = slot
-    for kind in ("dispatch", "merge"):
+    for kind in ("dispatch", "merge", "total_qa"):
         agent = payload.get(kind)
         if isinstance(agent, Mapping):
             slot = _spec_to_slot(kind, agent, default_timeout=150)
@@ -615,7 +627,7 @@ def to_l3_roster(pool: ModelPool) -> Dict[str, Any]:
             producers.append({"id": agent_id, "discipline": discipline, **model})
         elif role.startswith("reviewer:"):
             reviewers[role.split(":", 1)[1]] = model
-        elif role in ("dispatch", "merge"):
+        elif role in ("dispatch", "merge", "total_qa"):
             tail[role] = model
     roster: Dict[str, Any] = {
         # Roster 的严格 schema（extra=forbid）只接受旧口径 mode=api|mock；
@@ -625,6 +637,21 @@ def to_l3_roster(pool: ModelPool) -> Dict[str, Any]:
         "reviewers": reviewers,
         "dispatch": tail.get("dispatch", _slot_to_model(ModelSlot(role="dispatch"))),
         "merge": tail.get("merge", _slot_to_model(ModelSlot(role="merge"))),
+        # total_qa defaults to mock (deepseek-v4-pro pick) until configured
+        # live; roundtrip must preserve a configured live slot verbatim.
+        "total_qa": tail.get(
+            "total_qa",
+            {
+                "adapter": "mock",
+                "provider": "mock",
+                "model": "deepseek-v4-pro",
+                "api_base": "",
+                "api_key_env": "QA_API_KEY",
+                "fallback_model": "",
+                "timeout_sec": 180,
+                "max_attempts": 2,
+            },
+        ),
     }
     return roster
 

@@ -1,0 +1,1352 @@
+"""Verification pipeline for the total merger (scheme §3.2/§5.2, implementer B).
+
+Migrated and adapted from the legacy orchestrator E8 receiver
+(``orchestrator/e8_receiver.py`` receive/publish segments, read-only reference;
+this module never imports ``orchestrator`` -- the static layer guard in
+``tests/test_decoupled_architecture.py`` test_01 keeps that true). All shared
+infrastructure comes from the sunk ``se_contracts`` pieces:
+
+- ``se_contracts.integration_workspace.WorkspaceManager`` -- deterministic
+  module_binding / generated indices, contracts persistence, build+smoke.
+  Adaptation: the manager is constructed with
+  ``workspace_root=<state_root>/total_integration`` and
+  ``state_root=<state_root>`` so its ``_assert_workspace_contained`` accepts
+  the total-project verify worktrees; repo operations themselves go through
+  ``se_contracts.git_sandbox.GitSandbox`` bound directly to
+  ``<state_root>/total_integration/<project>/<spec>/repo`` (the manager's
+  ``git_for``/``main_workspace`` layout is the orchestrator's and is not used).
+- ``se_contracts.harness_bootstrap`` -- BOOTSTRAP replay-harness injection.
+- ``se_contracts.level1`` / ``se_contracts.level2_qa`` -- per-task L1 (+INTEG
+  L1) and independent QA with the three-way verdict.
+- ``se_contracts.scenario_runner.refresh_authoritative_replay_harness``.
+
+Differences from legacy E8 receive, by design:
+
+- Input is the execution-local candidate (group_entry + artifacts dict)
+  instead of a delivery attachment; blob-store file references still resolve.
+- The candidate commit also carries ``.se-total.json`` (merge manifest) and,
+  for revision packages, deletions of the superseded package's exclusive
+  files; staging is ``git add -A`` over the whole worktree instead of the
+  legacy ``game``/``contracts`` pathspec so deletions and the manifest land.
+- Candidate ref is the contract's ``refs/total-candidates/<group>/<sha12>``.
+- Artifact-class failures return a structured outcome (never raise);
+  machine-class failures (``MACHINE_FAILURE_CODES``) raise IntegrationError
+  so the caller can requeue and retry. Requirement defects return the
+  SUSPENDED_REQ_DEFECT outcome -- no CR is emitted (scheme §5.2.6).
+- Missing session/bundle snapshots are replaced by a clearly-marked synthetic
+  minimal context so L1/L2 still run deterministically instead of being
+  skipped; evidence records ``synthetic_context`` when that happens.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import subprocess
+from base64 import b64decode
+from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from se_contracts.context import pack_task_context
+from se_contracts.contracts_builder import build_state_events_contract
+from se_contracts.git_sandbox import GitSandbox
+from se_contracts.harness_bootstrap import inject_authoritative_replay_harness
+from se_contracts.hashing import canonical_content_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.integration import (
+    ERR_BASE_CHANGED,
+    ERR_CANDIDATE_CHANGED,
+    ERR_GIT_ERROR,
+    ERR_MERGE_VERIFY,
+    ERR_PROJECT_DIRTY,
+    ERR_REQUIREMENT_DEFECT,
+    ERR_WORKTREE_CREATE,
+    MACHINE_FAILURE_CODES,
+    TOTAL_MANIFEST_FILENAME,
+    IntegrationError,
+    PackageFailure,
+    candidate_ref_for,
+)
+from se_contracts.integration_workspace import WorkspaceManager
+from se_contracts.level1 import run_level1_checks
+from se_contracts.level2_qa import run_level2_qa
+from se_contracts.protocol import ArtifactBlobStore, decode_artifact_entry
+from se_contracts.scenario_runner import (
+    author_scenarios_for_sys,
+    load_scenarios_from_dir,
+    refresh_authoritative_replay_harness,
+)
+from se_contracts.schemas import (
+    SAFE_IDENTIFIER_RE,
+    ArtifactFile,
+    ArtifactManifest,
+    HandoffBundle,
+    Level1Report,
+    OrchestratorError,
+    SessionState,
+    TaskKind,
+    TaskRecord,
+    TaskStatus,
+)
+from se_contracts.write_scope import is_path_allowed
+
+__all__ = [
+    "CONTRACT_PATHS",
+    "GENERATED_PATHS",
+    "VerifyOutcome",
+    "is_mock_qa_config",
+    "run_git",
+    "main_head",
+    "clean_head",
+    "head_tree",
+    "is_ancestor",
+    "verify_candidate_files",
+    "tree_files_of_commit",
+    "ensure_session",
+    "ensure_bundle",
+    "ensure_task",
+    "verify_package",
+    "publish_candidate",
+]
+
+logger = logging.getLogger("execution_plane.total_verify")
+
+CONTRACT_PATHS = (
+    "contracts/tech_profile.yaml",
+    "contracts/state_events.json",
+    "contracts/asset_schemas.json",
+)
+GENERATED_PATHS = tuple(
+    f"game/src/generated/{name}.json"
+    for name in ("narrative_index", "art_index", "audio_index", "modules_registry")
+)
+
+_SAFE_GDD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+# ---------------------------------------------------------------------------
+# QA config / verification mode
+# ---------------------------------------------------------------------------
+
+
+def is_mock_qa_config(qa_config: Optional[Dict[str, Any]]) -> bool:
+    """True when qa_config is absent or its adapter/model marks it as mock.
+
+    A config naming a real adapter/model is real; anything else (None, empty,
+    adapter/model containing "mock", mode="mock") is mock evidence and must be
+    labelled verification_mode="mock" (anti false-green, scheme §11.2).
+    """
+    if not qa_config or not isinstance(qa_config, dict):
+        return True
+    mode = str(qa_config.get("mode") or "").strip().lower()
+    if mode == "mock":
+        return True
+    adapter = str(qa_config.get("adapter") or qa_config.get("provider") or "").strip().lower()
+    model = str(qa_config.get("model") or "").strip().lower()
+    if "mock" in adapter or "mock" in model:
+        return True
+    if adapter or model:
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Git helpers (adapted from e8_receiver publish/receive segments)
+# ---------------------------------------------------------------------------
+
+
+def run_git(git: GitSandbox, args: Sequence[str], *, cwd: Optional[Path] = None) -> str:
+    ok, output = git._run_git(list(args), cwd=cwd)
+    if not ok:
+        raise IntegrationError(ERR_GIT_ERROR, output or "总工程 Git 操作失败。", {"args": list(args)})
+    return output
+
+
+def _git_bytes(git: GitSandbox, args: Sequence[str]) -> bytes:
+    try:
+        result = subprocess.run(
+            ["git", *args], cwd=git.repo_dir, capture_output=True, timeout=15
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise IntegrationError(ERR_GIT_ERROR, str(exc)) from exc
+    if result.returncode:
+        raise IntegrationError(
+            ERR_GIT_ERROR, result.stderr.decode("utf-8", errors="replace").strip()
+        )
+    return result.stdout
+
+
+def _blob_digest(git: GitSandbox, commit: str, path: str) -> Optional[str]:
+    entry = _git_bytes(git, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", path])
+    if not entry:
+        return None
+    metadata, _, name = entry.rstrip(b"\x00").partition(b"\t")
+    parts = metadata.split()
+    if len(parts) != 3:
+        return None
+    mode, kind, oid = parts
+    if name != path.encode("utf-8") or kind != b"blob" or mode not in (b"100644", b"100755"):
+        return None
+    raw = _git_bytes(git, ["cat-file", "blob", oid.decode("ascii")])
+    try:
+        return hashlib.sha256(canonical_content_bytes(Path(path), raw)).hexdigest()
+    except UnicodeDecodeError:
+        return None
+
+
+def main_head(git: GitSandbox) -> str:
+    if not (git.repo_dir / ".git").exists():
+        raise IntegrationError(ERR_GIT_ERROR, "总工程 Git 仓库不存在。", {"repo": str(git.repo_dir)})
+    if Path(run_git(git, ["rev-parse", "--show-toplevel"])).resolve() != git.repo_dir:
+        raise IntegrationError(ERR_GIT_ERROR, "当前 Git 根目录与总工程仓库不一致。")
+    branch = run_git(git, ["symbolic-ref", "--short", "HEAD"])
+    if branch != "main":
+        raise IntegrationError(ERR_GIT_ERROR, f"总工程仓库须检出 main，当前为 {branch}。")
+    return run_git(git, ["rev-parse", "HEAD"])
+
+
+def clean_head(git: GitSandbox) -> str:
+    head = main_head(git)
+    dirty = run_git(git, ["status", "--porcelain", "--untracked-files=all"])
+    if dirty:
+        raise IntegrationError(
+            ERR_PROJECT_DIRTY, "总工程存在本地改动，请先处理再重试。", {"git_status": dirty}
+        )
+    return head
+
+
+def head_tree(git: GitSandbox, commit: Optional[str] = None) -> str:
+    return run_git(git, ["rev-parse", f"{commit or 'HEAD'}^{{tree}}"])
+
+
+def is_ancestor(git: GitSandbox, commit: str, ref: str = "HEAD") -> bool:
+    ok, _ = git._run_git(["merge-base", "--is-ancestor", commit, ref])
+    return ok
+
+
+def verify_candidate_files(git: GitSandbox, commit: str, expected: Dict[str, str]) -> None:
+    for path, sha in sorted(expected.items()):
+        actual = _blob_digest(git, commit, path)
+        if actual != sha:
+            raise IntegrationError(
+                ERR_CANDIDATE_CHANGED,
+                f"候选提交缺少文件或摘要不符：{path}",
+                {"path": path, "expected": sha, "actual": actual, "check_id": "PACKAGE.GIT_TREE"},
+            )
+
+
+def tree_files_of_commit(git: GitSandbox, commit: str) -> Dict[str, str]:
+    """path -> canonical sha256 for every blob in a commit tree."""
+    raw = _git_bytes(git, ["ls-tree", "-r", "-z", commit])
+    files: Dict[str, str] = {}
+    for entry in raw.split(b"\x00"):
+        if not entry:
+            continue
+        metadata, _, name = entry.partition(b"\t")
+        parts = metadata.split()
+        if len(parts) != 3 or parts[1] != b"blob":
+            continue
+        path = name.decode("utf-8", errors="replace")
+        digest = _blob_digest(git, commit, path)
+        if digest is not None:
+            files[path] = digest
+    return files
+
+
+# ---------------------------------------------------------------------------
+# Synthetic session / bundle / task context (only when caller gave none)
+# ---------------------------------------------------------------------------
+
+
+def _contract_suffix(req_id: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "_", str(req_id).upper()) or "TOTAL"
+
+
+def _safe_id(value: Any, fallback: str) -> str:
+    text = str(value or "")
+    if SAFE_IDENTIFIER_RE.fullmatch(text) and ".." not in text:
+        return text
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", text).strip("._-")[:64]
+    if cleaned and SAFE_IDENTIFIER_RE.fullmatch(cleaned) and ".." not in cleaned:
+        return cleaned
+    return fallback
+
+
+def ensure_task(
+    session: SessionState,
+    task_id: str,
+    *,
+    group_entry: Optional[Dict[str, Any]] = None,
+    artifact: Optional[Dict[str, Any]] = None,
+) -> TaskRecord:
+    """Return session's task, synthesising a minimal one when absent.
+
+    Synthetic writable_paths come from the group item policy when present,
+    else from the artifact's own file directories (noted as synthetic context
+    in evidence by the caller); with a real session this never triggers.
+    """
+    task = session.tasks.get(task_id)
+    if task is not None:
+        return task
+    group_entry = group_entry or {}
+    group_kind = str(group_entry.get("group_kind") or "")
+    if task_id == "QA-FINAL":
+        kind = TaskKind.QA_FINAL
+    elif task_id.startswith("INTEG-"):
+        kind = TaskKind.INTEG
+    elif group_kind == "bootstrap" or task_id.startswith("TECH"):
+        kind = TaskKind.TECH
+    else:
+        kind = TaskKind.SYS
+    policy = (group_entry.get("item_policies") or {}).get(task_id) or {}
+    scope = [str(p) for p in (policy.get("write_scope") or []) if p]
+    if not scope and artifact:
+        dirs = set()
+        for entry in artifact.get("files") or []:
+            path = str((entry or {}).get("path") or "")
+            if "/" in path:
+                dirs.add(path.rsplit("/", 1)[0] + "/")
+            elif path:
+                dirs.add(path)
+        scope = sorted(dirs)
+    if not scope:
+        scope = ["game/"]
+    gdd_ref = group_entry.get("gdd_ref") or None
+    if task_id.startswith("INTEG-"):
+        gdd_ref = task_id[len("INTEG-"):] or gdd_ref
+    task = TaskRecord(
+        task_id=task_id,
+        title=f"total-merger synthetic task {task_id}",
+        kind=kind,
+        dev_stage="DEV_STAGE_1",
+        role="total_merger",
+        req_id=_safe_id(task_id, "REQ-TOTAL") if kind == TaskKind.SYS else None,
+        gdd_ref=_safe_id(gdd_ref, "GDD-TOTAL") if gdd_ref else None,
+        depends_on=[str(t) for t in (group_entry.get("task_ids") or []) if t != task_id]
+        if kind == TaskKind.INTEG
+        else [],
+        state=TaskStatus.READY,
+        writable_paths=scope,
+    )
+    session.tasks[task_id] = task
+    return task
+
+
+def ensure_session(
+    project_id: str,
+    spec_version: str,
+    session: Optional[SessionState],
+    *,
+    group_entry: Optional[Dict[str, Any]] = None,
+    artifacts: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[SessionState, bool]:
+    """Return (session, synthetic). Real sessions pass through untouched."""
+    if session is not None:
+        return session, False
+    synthetic = SessionState(
+        project_id=_safe_id(project_id, "total-project"),
+        spec_version=_safe_id(spec_version, "v1"),
+        canonical_sha256="0" * 64,
+        scope_tier="total-merger",
+        handoff_dir="",
+    )
+    group_entry = group_entry or {}
+    artifacts = artifacts or {}
+    for task_id in group_entry.get("task_ids") or list(artifacts):
+        ensure_task(synthetic, str(task_id), group_entry=group_entry, artifact=artifacts.get(str(task_id)))
+    gdd_ref = group_entry.get("gdd_ref")
+    if gdd_ref and str(group_entry.get("group_kind") or "") != "bootstrap":
+        ensure_task(synthetic, f"INTEG-{gdd_ref}", group_entry=group_entry)
+    return synthetic, True
+
+
+def ensure_bundle(
+    project_id: str,
+    spec_version: str,
+    bundle: Optional[HandoffBundle],
+    session: SessionState,
+) -> Tuple[HandoffBundle, bool]:
+    """Return (bundle, synthetic). Synthetic bundle carries one system
+    deliverable per SYS task in the session so context packing and mock QA
+    have acceptance criteria to review against."""
+    if bundle is not None:
+        return bundle, False
+    pid = _safe_id(project_id, "total-project")
+    spec = _safe_id(spec_version, "v1")
+    deliverables = []
+    for task in sorted(session.tasks.values(), key=lambda t: t.task_id):
+        if task.kind == TaskKind.SYS and task.req_id:
+            deliverables.append(
+                {
+                    "req_id": task.req_id,
+                    "title": task.title or task.task_id,
+                    "linked_gdd_ref": task.gdd_ref or "GDD-TOTAL",
+                    "inputs": ["total merge synthetic input"],
+                    "business_rules": [f"{task.task_id} 产物须满足总合流验证（合成上下文）。"],
+                    "exposed_state_ids": [
+                        {"id": f"ST_{_contract_suffix(task.req_id)}_READY",
+                         "value_type": "int", "meaning": "synthetic ready flag"}
+                    ],
+                    "emitted_event_ids": [
+                        {"id": f"EVT_{_contract_suffix(task.req_id)}_READY",
+                         "meaning": "synthetic ready event"}
+                    ],
+                    "acceptance_criteria": [f"{task.task_id} 交付文件完整且通过 L1 检查。"],
+                }
+            )
+    if not deliverables:
+        deliverables.append(
+            {
+                "req_id": "REQ-TOTAL",
+                "title": "total merger synthetic deliverable",
+                "linked_gdd_ref": "GDD-TOTAL",
+                "business_rules": ["总工程产物须完整可运行（合成上下文）。"],
+                "acceptance_criteria": ["总工程文件完整且通过终检。"],
+            }
+        )
+    synthetic = HandoffBundle.model_validate(
+        {
+            "source_dir": "",
+            "manifest": {
+                "contract_version": "total-merger-synthetic/v1",
+                "canonical_sha256": "0" * 64,
+                "project_id": pid,
+                "spec_version": spec,
+                "scope_tier": "total-merger",
+                "lead_pillars": [],
+                "derived_pillars": [],
+                "approval_signature": {"status": "synthetic"},
+                "interceptors_passed": {
+                    "linked_gdd_ref_integrity": True,
+                    "system_no_how_blacklist_clean": True,
+                    "cross_table_state_event_closed": True,
+                    "feasibility_cold_reader_audit": True,
+                },
+                "files": [],
+            },
+            "master_gdd_markdown": "",
+            "gdd_index": {
+                "schema_version": "total-merger-synthetic/v1",
+                "source_document": "",
+                "modules": [],
+            },
+            "system_requirements": {
+                "schema_version": "total-merger-synthetic/v1",
+                "discipline": "system",
+                "milestone_scope": "total-merger",
+                "global_constraints": {},
+                "stage_deliverables": deliverables,
+            },
+            "narrative_requirements": {
+                "schema_version": "total-merger-synthetic/v1",
+                "discipline": "narrative",
+                "milestone_scope": "total-merger",
+                "global_constraints": {},
+                "stage_deliverables": [],
+            },
+            "art_requirements": {
+                "schema_version": "total-merger-synthetic/v1",
+                "discipline": "art",
+                "milestone_scope": "total-merger",
+                "global_constraints": {},
+                "stage_deliverables": [],
+            },
+            "audio_requirements": {
+                "schema_version": "total-merger-synthetic/v1",
+                "discipline": "audio",
+                "milestone_scope": "total-merger",
+                "global_constraints": {},
+                "stage_deliverables": [],
+            },
+            "raw_searchable_texts": [
+                text
+                for d in deliverables
+                for text in [*d.get("business_rules", []), *d.get("acceptance_criteria", [])]
+            ],
+            "canon_registry": {
+                "schema_version": "total-merger-synthetic/v1",
+                "project_id": pid,
+                "entries": [],
+            },
+        }
+    )
+    return synthetic, True
+
+
+# ---------------------------------------------------------------------------
+# Package landing + verification
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class VerifyOutcome:
+    verdict: str  # TECH_ACCEPTED | TECH_REJECTED | SUSPENDED_REQ_DEFECT
+    integration_base: Optional[str] = None
+    candidate_commit: Optional[str] = None
+    candidate_tree: Optional[str] = None
+    tree_files: Dict[str, str] = field(default_factory=dict)
+    managed_outputs: List[str] = field(default_factory=list)
+    verification: List[Dict[str, Any]] = field(default_factory=list)
+    verification_mode: str = "mock"
+    l1_reports: Dict[str, Any] = field(default_factory=dict)
+    l2_reports: Dict[str, Any] = field(default_factory=dict)
+    build_smoke: Dict[str, Any] = field(default_factory=dict)
+    build_smoke_log_path: Optional[str] = None
+    requirement_defects: List[Dict[str, Any]] = field(default_factory=list)
+    failure: Optional[PackageFailure] = None
+    synthetic_context: bool = False
+    landed_files: List[str] = field(default_factory=list)
+
+
+def _checked_target(root: Path, path: str, scope: List[str]) -> Path:
+    target = root / path
+    if not is_path_allowed(path, scope) or not target.resolve().is_relative_to(root.resolve()):
+        raise IntegrationError(
+            "WRITE_SCOPE", f"文件超出写域：{path}",
+            {"path": path, "check_id": "FILE.WRITE_SCOPE", "write_scope": scope},
+        )
+    for node in (target, *target.parents):
+        if node == root:
+            break
+        is_junction = getattr(node, "is_junction", None)
+        if node.is_symlink() or (callable(is_junction) and is_junction()):
+            raise IntegrationError(
+                "PATH_LINK", f"集成路径包含链接：{path}",
+                {"path": path, "check_id": "FILE.WRITE_SCOPE"},
+            )
+    return target
+
+
+def _decode_file_bytes(entry: Dict[str, Any], blob_store: Optional[ArtifactBlobStore]) -> bytes:
+    if "text" in entry and entry["text"] is not None:
+        return str(entry["text"]).encode("utf-8")
+    if "content_b64" in entry or "storage_ref" in entry:
+        return decode_artifact_entry(entry, blob_store=blob_store)
+    if "base64" in entry and entry["base64"] is not None:
+        return b64decode(entry["base64"])
+    raise IntegrationError(
+        "FILE_DIGEST", f"制品缺少内容或外部引用：{entry.get('path')}",
+        {"path": entry.get("path"), "check_id": "FILE.HASH"},
+    )
+
+
+def _validate_bindings(
+    artifacts: Dict[str, Dict[str, Any]], group_entry: Dict[str, Any]
+) -> None:
+    """Landing/binding cross-checks (adapted from service landing validation).
+
+    Tolerant shape-wise: bindings may be absent; when present each must be a
+    dict, a named source_task_id must belong to the group/artifacts, and any
+    references must match the source artifact's declared files exactly.
+    """
+    known = set(artifacts) | {str(t) for t in (group_entry.get("task_ids") or [])}
+    for tid, artifact in sorted(artifacts.items()):
+        bindings = artifact.get("bindings")
+        if bindings is None:
+            continue
+        if not isinstance(bindings, list):
+            raise IntegrationError(
+                "E8_BINDINGS_INVALID", f"交付项 {tid} 的 bindings 不是列表。",
+                {"task_id": tid, "check_id": "MERGE.BINDINGS.CLOSED"},
+            )
+        for binding in bindings:
+            if not isinstance(binding, dict):
+                raise IntegrationError(
+                    "E8_BINDINGS_INVALID", f"交付项 {tid} 的 binding 不是对象。",
+                    {"task_id": tid, "check_id": "MERGE.BINDINGS.CLOSED"},
+                )
+            source = binding.get("source_task_id")
+            if source is not None and str(source) not in known:
+                raise IntegrationError(
+                    "E8_BINDINGS_INVALID",
+                    f"交付项 {tid} 的 binding 来源不在本组：{source}",
+                    {"task_id": tid, "source_task_id": source, "check_id": "MERGE.BINDINGS.CLOSED"},
+                )
+            references = binding.get("references")
+            if references is not None and source is not None and str(source) in artifacts:
+                source_files = {
+                    str(f.get("path")): str(f.get("sha256"))
+                    for f in (artifacts[str(source)].get("files") or [])
+                    if isinstance(f, dict)
+                }
+                for ref in references if isinstance(references, list) else []:
+                    if not isinstance(ref, dict):
+                        continue
+                    path, sha = str(ref.get("path")), str(ref.get("sha256"))
+                    if source_files.get(path) != sha:
+                        raise IntegrationError(
+                            "E8_BINDINGS_INVALID",
+                            f"交付项 {tid} 的 binding 引用与源件不符：{path}",
+                            {"task_id": tid, "path": path, "check_id": "MERGE.BINDINGS.CLOSED"},
+                        )
+
+
+def _ensure_scenarios(
+    workdir: Path,
+    session: SessionState,
+    bundle: HandoffBundle,
+    group_entry: Dict[str, Any],
+    *,
+    is_mock: bool,
+    qa_config: Optional[Dict[str, Any]],
+) -> List[str]:
+    """Lock independent QA scenarios for the group's SYS tasks in the worktree.
+
+    Legacy flow authored scenarios onto orchestrator main at dispatch time
+    (engine.dispatch_ready_groups); the total repo has no such step, so the
+    merger authors them deterministically (mock) / via QA config (real) into
+    the candidate worktree before L1, as managed outputs. Existing scenario
+    files already in the total head are reused untouched.
+    """
+    authored: List[str] = []
+    task_ids = list(group_entry.get("task_ids") or [])
+    # Also lock scenarios for this module's INTEG SYS deps whose impl is
+    # already in the total repo (merged earlier) but scenario is missing.
+    gdd_ref = str(group_entry.get("gdd_ref") or "")
+    integ = session.tasks.get(f"INTEG-{gdd_ref}") if gdd_ref else None
+    if integ is not None:
+        for dep_id in integ.depends_on:
+            dep = session.tasks.get(dep_id)
+            if dep is not None and dep.kind == TaskKind.SYS and dep_id not in task_ids:
+                task_ids.append(dep_id)
+    for tid in task_ids:
+        task = session.tasks.get(str(tid))
+        if task is None or task.kind != TaskKind.SYS or not task.req_id:
+            continue
+        try:
+            existing = load_scenarios_from_dir(workdir, task.req_id)
+        except Exception as exc:
+            raise IntegrationError(
+                "E8_SCENARIO_INVALID", f"{task.req_id} 场景索引无效：{exc}",
+                {"task_id": task.task_id, "check_id": "SYS.SCENARIO.REPLAY"},
+            ) from exc
+        if existing:
+            continue
+        if str(tid) not in {str(t) for t in (group_entry.get("task_ids") or [])}:
+            # Module SYS not merged yet (impl absent): INTEG replay is
+            # scoped out below; do not author scenarios for absent impl.
+            impl_present = any(
+                (workdir / p).exists() for p in (task.writable_paths or [])
+                if not p.endswith("/"))
+            impl_dir_present = any(
+                (workdir / p.rstrip("/")).is_dir() and any((workdir / p.rstrip("/")).rglob("*"))
+                for p in (task.writable_paths or []) if p.endswith("/"))
+            if not (impl_present or impl_dir_present):
+                continue
+        sys_item = next(
+            (d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id),
+            None,
+        )
+        if sys_item is None:
+            continue  # L1 will fail honestly: no requirement to author against
+        if session.state_events is None:
+            session.state_events, _ = build_state_events_contract(bundle)
+        errors: List[str] = []
+        try:
+            _specs, rels = author_scenarios_for_sys(
+                bundle, sys_item, session.state_events, workdir,
+                is_mock_mode=is_mock, qa_config=qa_config, error_out=errors,
+            )
+        except OrchestratorError as exc:
+            raise IntegrationError(
+                "E8_SCENARIO_AUTHOR_FAILED",
+                f"{task.req_id} 独立验收场景生成失败：{exc.message}",
+                {"task_id": task.task_id, "check_id": "SYS.SCENARIO.REPLAY",
+                 "orchestrator_code": exc.code, **(exc.details or {})},
+            ) from exc
+        task.scenario_paths = list(rels)
+        authored.extend(rels)
+    return authored
+
+
+def _pack_context_safe(
+    session: SessionState, bundle: HandoffBundle, task: TaskRecord
+) -> Dict[str, Any]:
+    try:
+        ctx = pack_task_context(session, bundle, task)
+    except Exception as exc:  # synthetic/mismatched bundle: keep QA runnable
+        logger.warning("pack_task_context failed for %s: %s", task.task_id, exc)
+        ctx = {
+            "task_id": task.task_id,
+            "acceptance_criteria": [
+                {"ac_id": f"{task.task_id}-AC1", "text": f"{task.task_id} 交付完整且通过检查。"}
+            ],
+            "injected_faults": list(session.demo_faults.get(task.task_id, [])),
+            "synthetic_context": True,
+        }
+    ctx.setdefault("attempt", 1)
+    ctx.setdefault("injected_faults", list(session.demo_faults.get(task.task_id, [])))
+    return ctx
+
+
+def run_l2_group_reviews(
+    session: SessionState,
+    bundle: HandoffBundle,
+    group_entry: Dict[str, Any],
+    artifacts: Dict[str, Dict[str, Any]],
+    workdir: Path,
+    l1_reports: Dict[str, Any],
+    *,
+    is_mock_mode: bool,
+    qa_config: Optional[Dict[str, Any]],
+    extra_review_files: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Independent QA per delivered task (migrated from e8_receiver).
+
+    Per-task model failures are isolated into ``errors`` so the caller can
+    classify them machine-class (retryable) instead of rejecting the package.
+    """
+    l2_reports: Dict[str, Any] = {}
+    l2_errors: Dict[str, Any] = {}
+    req_defect_findings: List[Dict[str, Any]] = []
+    l2_failures: List[str] = []
+    for tid in sorted(str(t) for t in (group_entry.get("task_ids") or [])):
+        task = session.tasks.get(tid)
+        if task is None or tid not in artifacts:
+            continue
+        t_files = [str(f["path"]) for f in (artifacts[tid].get("files") or []) if isinstance(f, dict)]
+        for rel in extra_review_files or []:
+            norm_rel = str(rel).replace("\\", "/")
+            if norm_rel and norm_rel not in t_files and (workdir / norm_rel).is_file():
+                t_files.append(norm_rel)
+        t_l1_data = l1_reports.get(tid)
+        if not t_l1_data:
+            continue
+        try:
+            t_ctx = _pack_context_safe(session, bundle, task)
+            l2_rep = run_level2_qa(
+                task,
+                t_ctx,
+                Level1Report.model_validate(t_l1_data),
+                bundle,
+                workdir,
+                changed_files=t_files,
+                is_mock_mode=is_mock_mode,
+                qa_config=qa_config or {},
+            )
+        except Exception as exc:
+            if isinstance(exc, OrchestratorError):
+                error_code, message, details = exc.code, exc.message, exc.details
+            else:
+                error_code, message, details = "ERR_L2_QA_MODEL_FAILED", str(exc), {}
+            error_entry = {
+                "task_id": tid,
+                "error_code": error_code,
+                "error_type": type(exc).__name__,
+                "message": message[:1000],
+                "details": details if isinstance(details, dict) else {},
+                "model": (qa_config or {}).get("model"),
+                "check_id": "L2.QA",
+            }
+            l2_errors[tid] = error_entry
+            l2_reports[tid] = {
+                "decision": "ERROR",
+                "reviewer_model": str((qa_config or {}).get("model") or "l2-qa"),
+                "findings": [],
+                "notes": f"L2 QA 模型调用失败：{message}",
+                "error": error_entry,
+            }
+            logger.warning("total-merge L2 QA failed [task=%s]: %s", tid, message[:300])
+            continue
+        l2_reports[tid] = l2_rep.model_dump(mode="json")
+        if l2_rep.decision != "PASS":
+            if not l2_rep.findings:
+                l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
+            for finding in l2_rep.findings:
+                if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
+                    req_defect_findings.append(
+                        {"task_id": tid, "finding": finding.model_dump(mode="json")}
+                    )
+                else:
+                    l2_failures.append(f"[{tid}] {finding.evidence or finding.fix_hint or finding.ac_id}")
+    return {
+        "reports": l2_reports,
+        "errors": l2_errors,
+        "requirement_defects": req_defect_findings,
+        "failures": l2_failures,
+    }
+
+
+def _failure_from_error(exc: IntegrationError, outcome: VerifyOutcome) -> PackageFailure:
+    evidence: Dict[str, Any] = dict(exc.evidence or {})
+    evidence.setdefault("check_id", evidence.get("check_id") or exc.code)
+    # Adjudication evidence: keep findings / failures / paths verbatim.
+    if outcome.l1_reports and "l1" not in evidence and "l1_reports" not in evidence:
+        evidence["l1_reports"] = outcome.l1_reports
+    if outcome.l2_reports and "l2_reports" not in evidence:
+        evidence["l2_reports"] = outcome.l2_reports
+    if outcome.requirement_defects:
+        evidence.setdefault("requirement_defects", outcome.requirement_defects)
+    return PackageFailure(
+        code=exc.code,
+        detail=str(exc),
+        evidence=evidence,
+        retryable=exc.code in MACHINE_FAILURE_CODES,
+        machine_failure=exc.code in MACHINE_FAILURE_CODES,
+    )
+
+
+def verify_package(
+    manager: WorkspaceManager,
+    git: GitSandbox,
+    verify_root: Path,
+    session: SessionState,
+    bundle: HandoffBundle,
+    *,
+    group_entry: Dict[str, Any],
+    artifacts: Dict[str, Dict[str, Any]],
+    package_sha256: str,
+    candidate_id: Optional[str] = None,
+    qa_config: Optional[Dict[str, Any]] = None,
+    blob_store: Optional[ArtifactBlobStore] = None,
+    manifest_payload: Optional[Dict[str, Any]] = None,
+    remove_paths: Optional[Sequence[str]] = None,
+    synthetic_context: bool = False,
+) -> VerifyOutcome:
+    """Land one package on an isolated worktree of total head and verify it.
+
+    Returns TECH_ACCEPTED (candidate commit pinned at the deterministic ref,
+    total head untouched -- fast-forward is publish_candidate's job),
+    TECH_REJECTED, or SUSPENDED_REQ_DEFECT. Raises IntegrationError only for
+    machine-class failures.
+    """
+    group_id = str(group_entry.get("group_id") or "")
+    group_kind = str(group_entry.get("group_kind") or "production").lower()
+    gdd_ref = str(group_entry.get("gdd_ref") or "")
+    is_mock = is_mock_qa_config(qa_config)
+    outcome = VerifyOutcome(
+        verdict="TECH_REJECTED",
+        verification_mode="mock" if is_mock else "real",
+        synthetic_context=synthetic_context,
+    )
+    base = clean_head(git)  # PROJECT_DIRTY / GIT_ERROR are machine-class
+    outcome.integration_base = base
+    verify_root.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="total-cand-", dir=verify_root) as temp:
+        workdir = Path(temp) / "candidate"
+        if not git.create_worktree(workdir, base):
+            raise IntegrationError(
+                ERR_WORKTREE_CREATE, "无法创建基于总工程 HEAD 的隔离候选工作树。",
+                {"group_id": group_id, "integration_base": base},
+            )
+        try:
+            _verify_in_worktree(
+                manager, git, workdir, base, session, bundle,
+                group_entry=group_entry, artifacts=artifacts,
+                package_sha256=package_sha256, candidate_id=candidate_id,
+                qa_config=qa_config, blob_store=blob_store,
+                manifest_payload=manifest_payload, remove_paths=remove_paths,
+                is_mock=is_mock, outcome=outcome,
+            )
+        except IntegrationError as exc:
+            if exc.code in MACHINE_FAILURE_CODES:
+                raise
+            outcome.verdict = "TECH_REJECTED"
+            outcome.failure = _failure_from_error(exc, outcome)
+            outcome.verification.append(
+                {
+                    "check_id": str((exc.evidence or {}).get("check_id") or exc.code),
+                    "result": "FAIL",
+                    "detail": str(exc),
+                    "evidence": dict(exc.evidence or {}),
+                }
+            )
+        except OrchestratorError as exc:
+            # Engine-plugin / IO style orchestrator errors are machine-class;
+            # anything else is reported in-band as an artifact rejection.
+            if "PLUGIN" in exc.code or "IO" in exc.code:
+                raise IntegrationError(
+                    "INTEG_IO", exc.message,
+                    {"orchestrator_code": exc.code, **(exc.details or {})},
+                ) from exc
+            outcome.verdict = "TECH_REJECTED"
+            outcome.failure = PackageFailure(
+                code=exc.code, detail=exc.message,
+                evidence={"check_id": exc.code, **(exc.details or {})},
+            )
+            outcome.verification.append(
+                {"check_id": exc.code, "result": "FAIL", "detail": exc.message,
+                 "evidence": dict(exc.details or {})}
+            )
+        finally:
+            git.remove_worktree(workdir)
+    return outcome
+
+
+def _verify_in_worktree(
+    manager: WorkspaceManager,
+    git: GitSandbox,
+    workdir: Path,
+    base: str,
+    session: SessionState,
+    bundle: HandoffBundle,
+    *,
+    group_entry: Dict[str, Any],
+    artifacts: Dict[str, Dict[str, Any]],
+    package_sha256: str,
+    candidate_id: Optional[str],
+    qa_config: Optional[Dict[str, Any]],
+    blob_store: Optional[ArtifactBlobStore],
+    manifest_payload: Optional[Dict[str, Any]],
+    remove_paths: Optional[Sequence[str]],
+    is_mock: bool,
+    outcome: VerifyOutcome,
+) -> None:
+    group_id = str(group_entry.get("group_id") or "")
+    group_kind = str(group_entry.get("group_kind") or "production").lower()
+    gdd_ref = str(group_entry.get("gdd_ref") or "")
+    imported_paths: List[str] = []
+    expected_files: Dict[str, str] = {}
+    managed_outputs: Dict[str, str] = {}
+    l1_failures: List[str] = []
+
+    # 0. Revision replacement: drop the superseded package's exclusive files
+    #    before landing the new ones (never rewrite history, scheme §5.3).
+    removed: List[str] = []
+    for rel in remove_paths or []:
+        rel = str(rel).replace("\\", "/")
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        target = workdir / rel
+        if target.is_file() and not target.is_symlink():
+            target.unlink()
+            removed.append(rel)
+    if removed:
+        outcome.verification.append(
+            {"check_id": "TOTAL.REVISION.REMOVE", "result": "PASS",
+             "detail": f"删除旧包独有文件 {len(removed)} 个",
+             "evidence": {"removed_paths": removed}}
+        )
+
+    # 1. Refresh authoritative replay template (bootstrap + production alike).
+    refreshed = refresh_authoritative_replay_harness(workdir)
+    if refreshed:
+        sha = compute_file_sha256(workdir / refreshed)
+        expected_files[refreshed] = sha
+        managed_outputs[refreshed] = sha
+
+    # 2. Task-set + bindings validation.
+    policies = group_entry.get("item_policies") or {}
+    expected_ids = {str(t) for t in (group_entry.get("task_ids") or [])}
+    landing_sources: Dict[str, str] = {}
+    for source_tid, policy in policies.items():
+        if str((policy or {}).get("landing") or "none").lower() == "required":
+            landing_id = f"SYS-LND-{source_tid}"
+            expected_ids.add(landing_id)
+            landing_sources[landing_id] = str(source_tid)
+    for artifact_id in artifacts:
+        if str(artifact_id).startswith("SYS-LND-"):
+            source = str(artifact_id)[len("SYS-LND-"):]
+            if source in expected_ids and str(artifact_id) not in expected_ids:
+                expected_ids.add(str(artifact_id))
+                landing_sources[str(artifact_id)] = source
+    if not expected_ids:
+        expected_ids = set(artifacts)
+    actual_ids = set(artifacts)
+    if actual_ids != expected_ids:
+        raise IntegrationError(
+            "E8_TASK_SET_MISMATCH",
+            "交付项集合与派单授权不一致。",
+            {
+                "missing": sorted(expected_ids - actual_ids),
+                "extra": sorted(actual_ids - expected_ids),
+                "check_id": "PACKAGE.TASK_SET",
+            },
+        )
+    _validate_bindings(artifacts, group_entry)
+
+    # 2b. Lock independent QA scenarios for SYS tasks (managed outputs).
+    authored_scenarios = _ensure_scenarios(
+        workdir, session, bundle, group_entry, is_mock=is_mock, qa_config=qa_config
+    )
+    for rel in authored_scenarios:
+        fp = workdir / rel
+        if fp.is_file():
+            sha = compute_file_sha256(fp)
+            expected_files[rel] = sha
+            managed_outputs[rel] = sha
+    if authored_scenarios:
+        outcome.verification.append(
+            {"check_id": "TOTAL.SCENARIOS", "result": "PASS",
+             "detail": f"锁定独立验收场景 {len(authored_scenarios)} 个文件",
+             "evidence": {"scenario_files": authored_scenarios}}
+        )
+
+    # 3. Land + hash-verify every file inside its write scope; per-task L1.
+    seen_paths: set = set()
+    for tid, artifact in sorted(artifacts.items()):
+        if not isinstance(artifact, dict):
+            raise IntegrationError(
+                "E8_ARTIFACT_INVALID", f"交付项 {tid} 不是有效工件对象。",
+                {"task_id": tid, "check_id": "PACKAGE.DIGEST"},
+            )
+        artifact_id = artifact.get("artifact_id")
+        if artifact_id is not None and artifact_id != tid:
+            raise IntegrationError(
+                "E8_ARTIFACT_ID", f"交付项 {tid} 的 artifact_id 不匹配。",
+                {"task_id": tid, "expected": tid, "actual": artifact_id, "check_id": "PACKAGE.DIGEST"},
+            )
+        files = artifact.get("files")
+        if not isinstance(files, list) or not files:
+            raise IntegrationError(
+                "E8_ARTIFACT_INVALID", f"交付项 {tid} 缺少文件清单。",
+                {"task_id": tid, "check_id": "PACKAGE.DIGEST"},
+            )
+        file_hashes: Dict[str, str] = {}
+        for entry in files:
+            if not isinstance(entry, dict) or not entry.get("path") or not entry.get("sha256"):
+                raise IntegrationError(
+                    "E8_ARTIFACT_INVALID", f"交付项 {tid} 的文件条目缺少 path/sha256。",
+                    {"task_id": tid, "check_id": "PACKAGE.DIGEST"},
+                )
+            file_hashes[str(entry["path"])] = str(entry["sha256"])
+        declared_sha = artifact.get("sha256")
+        if declared_sha is not None and declared_sha != stable_json_sha256(file_hashes):
+            raise IntegrationError(
+                "E8_ARTIFACT_DIGEST", f"交付项 {tid} 的工件摘要不符。",
+                {"task_id": tid, "expected": stable_json_sha256(file_hashes),
+                 "actual": declared_sha, "check_id": "PACKAGE.DIGEST"},
+            )
+        task = session.tasks.get(tid)
+        policy = policies.get(tid)
+        if tid in landing_sources:
+            scope = [f"game/data/landings/{landing_sources[tid].lower()}/"]
+        elif task is not None:
+            scope = list((policy or {}).get("write_scope") or task.writable_paths)
+        else:
+            raise IntegrationError(
+                "E8_TASK_SET_MISMATCH", f"交付项不属于派单任务: {tid}",
+                {"task_id": tid, "check_id": "PACKAGE.TASK_SET"},
+            )
+        manifest_files: List[ArtifactFile] = []
+        for entry in files:
+            path = str(entry["path"])
+            expected_sha = str(entry["sha256"])
+            if path in seen_paths:
+                raise IntegrationError(
+                    "E8_DUPLICATE_PATH", f"多个交付项声明了同一路径：{path}",
+                    {"path": path, "task_id": tid, "check_id": "PACKAGE.DIGEST"},
+                )
+            seen_paths.add(path)
+            raw = _decode_file_bytes(entry, blob_store)
+            target = _checked_target(workdir, path, scope)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+            actual_sha = compute_file_sha256(target)
+            if actual_sha != expected_sha:
+                raise IntegrationError(
+                    "FILE_DIGEST", f"导入文件摘要不符：{path}",
+                    {"path": path, "task_id": tid, "expected": expected_sha,
+                     "actual": actual_sha, "check_id": "FILE.HASH"},
+                )
+            imported_paths.append(path)
+            expected_files[path] = actual_sha
+            manifest_files.append(ArtifactFile(path=path, sha256=actual_sha))
+
+        if task is not None:
+            manifest = ArtifactManifest(
+                task_id=task.task_id,
+                attempt=int(artifact.get("version") or 1),
+                files=manifest_files,
+            )
+            l1 = run_level1_checks(
+                session, bundle, task, manifest, workdir,
+                [f.path for f in manifest_files],
+                is_mock_mode=is_mock,
+            )
+            outcome.l1_reports[tid] = l1.model_dump(mode="json")
+            if not l1.passed:
+                l1_failures.extend(f"[{tid}] {msg}" for msg in l1.failed_checks)
+
+    outcome.landed_files = list(imported_paths)
+    outcome.verification.append(
+        {"check_id": "PACKAGE.DIGEST", "result": "PASS",
+         "detail": f"核验导入 {len(imported_paths)} 个文件",
+         "evidence": {"files": imported_paths, "synthetic_context": outcome.synthetic_context}}
+    )
+    if l1_failures:
+        raise IntegrationError(
+            "E8_L1_FAILED", "; ".join(l1_failures[:5]),
+            {"failures": l1_failures, "l1": outcome.l1_reports, "check_id": "L1"},
+        )
+    outcome.verification.append(
+        {"check_id": "L1", "result": "PASS",
+         "detail": f"逐任务 L1 通过（{len(outcome.l1_reports)} 项）",
+         "evidence": {"task_ids": sorted(outcome.l1_reports)}}
+    )
+
+    # 4. BOOTSTRAP harness injection / production module binding + generated.
+    if group_kind == "bootstrap":
+        manager.write_contracts_to_main(session, workspace=workdir)
+        harness_files = inject_authoritative_replay_harness(session, workdir)
+        for rel in (*CONTRACT_PATHS, *harness_files):
+            fp = workdir / rel
+            if fp.is_file():
+                sha = compute_file_sha256(fp)
+                expected_files[rel] = sha
+                managed_outputs[rel] = sha
+    elif gdd_ref:
+        if not _SAFE_GDD_RE.fullmatch(gdd_ref) or ".." in gdd_ref:
+            raise IntegrationError(
+                "PATH_TRAVERSAL", f"非法 gdd_ref: {gdd_ref!r}",
+                {"gdd_ref": gdd_ref, "check_id": "MERGE.BINDINGS.CLOSED"},
+            )
+        binding_rel = manager.write_deterministic_module_binding(session, gdd_ref, workspace=workdir)
+        sha = compute_file_sha256(workdir / binding_rel)
+        expected_files[binding_rel] = sha
+        managed_outputs[binding_rel] = sha
+
+    manager.regenerate_shared_generated_files(session, workspace=workdir)
+    for rel in GENERATED_PATHS:
+        fp = workdir / rel
+        if not fp.is_file():
+            raise IntegrationError(
+                "REQUIRED_OUTPUT", f"缺少生成的共享汇总文件：{rel}",
+                {"path": rel, "check_id": "MERGE.GENERATED"},
+            )
+        sha = compute_file_sha256(fp)
+        expected_files[rel] = sha
+        managed_outputs[rel] = sha
+    outcome.verification.append(
+        {"check_id": "MERGE.GENERATED", "result": "PASS",
+         "detail": f"对接件生成 {len(managed_outputs)} 个受管文件",
+         "evidence": {"managed_outputs": sorted(managed_outputs)}}
+    )
+
+    review_extra_files = sorted(managed_outputs)
+    for tid in group_entry.get("task_ids") or []:
+        rep = outcome.l1_reports.get(str(tid))
+        if not isinstance(rep, dict):
+            continue
+        details = dict(rep.get("details") or {})
+        merged_files = list(details.get("changed_files") or [])
+        added = [rel for rel in review_extra_files if rel not in merged_files]
+        details["changed_files"] = [*merged_files, *added]
+        if added:
+            details["managed_injection_files"] = added
+        rep["details"] = details
+
+    # 5. INTEG L1 over the deterministic module binding (production groups).
+    if group_kind != "bootstrap" and gdd_ref:
+        integ_task = session.tasks.get(f"INTEG-{gdd_ref}")
+        if integ_task is not None:
+            binding_rel = f"game/src/modules/{gdd_ref.lower()}/module_binding.json"
+            binding_manifest = ArtifactManifest(
+                task_id=integ_task.task_id, attempt=1,
+                files=[ArtifactFile(path=binding_rel, sha256=expected_files[binding_rel])],
+            )
+            # Scope INTEG replay to SYS tasks actually present in the total
+            # repo (current package or previously merged).  A module group
+            # merging before its CORE sibling must not fail on the absent
+            # SYS impl; skipped deps are recorded, not silently passed.
+            scoped_session = session.model_copy(deep=True)
+            scoped_integ = scoped_session.tasks[integ_task.task_id]
+            kept_deps, skipped_deps = [], []
+            for dep_id in scoped_integ.depends_on:
+                dep = scoped_session.tasks.get(dep_id)
+                if dep is None or dep.kind != TaskKind.SYS:
+                    kept_deps.append(dep_id)
+                    continue
+                present = dep_id in {str(t) for t in (group_entry.get("task_ids") or [])} or any(
+                    (workdir / p.rstrip("/")).exists()
+                    for p in (dep.writable_paths or []))
+                (kept_deps if present else skipped_deps).append(dep_id)
+            scoped_integ.depends_on = kept_deps
+            integ_l1 = run_level1_checks(
+                scoped_session, bundle, scoped_integ, binding_manifest, workdir,
+                [binding_rel], is_mock_mode=is_mock, run_integ_replay=True,
+            )
+            if skipped_deps:
+                outcome.verification.append(
+                    {"check_id": "INTEG.SCOPE", "result": "PASS",
+                     "detail": f"INTEG 复跑范围限于已合入 SYS，未合入跳过 {skipped_deps}",
+                     "evidence": {"skipped_sys_tasks": skipped_deps, "gdd_ref": gdd_ref}})
+            outcome.l1_reports[integ_task.task_id] = integ_l1.model_dump(mode="json")
+            if not integ_l1.passed:
+                raise IntegrationError(
+                    "INTEG_L1_FAILED", "; ".join(integ_l1.failed_checks[:5]),
+                    {"integ_l1": integ_l1.model_dump(mode="json"), "check_id": "INTEG.L1"},
+                )
+            outcome.verification.append(
+                {"check_id": "INTEG.L1", "result": "PASS",
+                 "detail": f"INTEG-{gdd_ref} L1 通过", "evidence": {"gdd_ref": gdd_ref}}
+            )
+
+    # 6. Build + smoke (mock config: NOT_RUN is recorded, never faked PASS).
+    bs_ok, bs_rec, bs_log = manager.run_build_and_smoke(
+        session, target_dir=workdir, stage="TOTAL_MERGE", target_id=group_id,
+        attempt=1, is_mock_mode=is_mock, force_run=not is_mock,
+        integration_base=base, require_both=not is_mock,
+    )
+    outcome.build_smoke = bs_rec.model_dump(mode="json")
+    outcome.build_smoke_log_path = bs_log
+    bs_dump = dict(outcome.build_smoke)
+    bs_dump.setdefault("detail", str(bs_rec.evidence.get("note") or bs_rec.result))
+    bs_dump.setdefault("evidence", dict(bs_rec.evidence))
+    outcome.verification.append(bs_dump)
+    if not is_mock and bs_rec.result == "NOT_RUN":
+        raise IntegrationError(
+            "E8_BUILD_SMOKE_NOT_RUN",
+            "真实模式要求实际执行构建与冒烟，不能以 NOT_RUN 通过总合流。",
+            {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+        )
+    if not bs_ok:
+        raise IntegrationError(
+            "E8_BUILD_SMOKE_FAILED",
+            f"构建冒烟失败: {bs_rec.evidence.get('error', '')}",
+            {"build_smoke": outcome.build_smoke, "log_path": bs_log, "check_id": "INTEG.BUILD.SMOKE"},
+        )
+
+    # 7. Independent QA (three-way verdict; requirement defect suspends).
+    l2_review = run_l2_group_reviews(
+        session, bundle, group_entry, artifacts, workdir, outcome.l1_reports,
+        is_mock_mode=is_mock, qa_config=qa_config,
+        extra_review_files=review_extra_files,
+    )
+    outcome.l2_reports = l2_review["reports"]
+    outcome.requirement_defects = l2_review["requirement_defects"]
+    if outcome.requirement_defects:
+        outcome.verdict = "SUSPENDED_REQ_DEFECT"
+        outcome.failure = PackageFailure(
+            code=ERR_REQUIREMENT_DEFECT,
+            detail="独立 QA 判定需求缺陷，挂起报上帝裁决（降低标准/放弃该件），不发 CR。",
+            evidence={
+                "check_id": "L2.QA",
+                "requirement_defects": outcome.requirement_defects,
+                "findings": [d.get("finding") for d in outcome.requirement_defects],
+                "l2_reports": outcome.l2_reports,
+                "l1_reports": outcome.l1_reports,
+            },
+        )
+        outcome.verification.append(
+            {"check_id": "L2.QA", "result": "FAIL",
+             "detail": "需求缺陷挂起（SUSPENDED_REQ_DEFECT）",
+             "evidence": {"requirement_defects": outcome.requirement_defects}}
+        )
+        outcome.managed_outputs = sorted(managed_outputs)
+        outcome.tree_files = dict(expected_files)
+        return
+    if l2_review["errors"] and not l2_review["failures"]:
+        first = "; ".join(
+            f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+            for tid, entry in sorted(l2_review["errors"].items())[:3]
+        )
+        raise IntegrationError(
+            "E8_L2_QA_MODEL_FAILED", first,
+            {"l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
+             "retryable": True, "check_id": "L2.QA"},
+        )
+    if l2_review["failures"] or l2_review["errors"]:
+        failures = list(l2_review["failures"])
+        failures.extend(
+            f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+            for tid, entry in sorted(l2_review["errors"].items())
+        )
+        findings = [
+            {"task_id": tid, "finding": finding}
+            for tid, rep in outcome.l2_reports.items()
+            for finding in (rep.get("findings") or [])
+        ]
+        raise IntegrationError(
+            "E8_L2_QA_FAILED", "; ".join(failures[:5]),
+            {"l2_failures": failures, "findings": findings,
+             "l2_reports": outcome.l2_reports, "l2_errors": l2_review["errors"],
+             "check_id": "L2.QA"},
+        )
+    outcome.verification.append(
+        {"check_id": "L2.QA", "result": "PASS",
+         "detail": f"独立 QA 通过（{len(outcome.l2_reports)} 项，mode={'mock' if is_mock else 'real'}）",
+         "evidence": {"task_ids": sorted(outcome.l2_reports)}}
+    )
+
+    # 8. Merge manifest + candidate commit pinned at the deterministic ref.
+    if manifest_payload is not None:
+        manifest_path = workdir / TOTAL_MANIFEST_FILENAME
+        manifest_path.write_text(
+            json.dumps(manifest_payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        sha = compute_file_sha256(manifest_path)
+        expected_files[TOTAL_MANIFEST_FILENAME] = sha
+        managed_outputs[TOTAL_MANIFEST_FILENAME] = sha
+
+    if clean_head(git) != base:
+        raise IntegrationError(
+            ERR_BASE_CHANGED, "验证期间总工程 HEAD 已变化，请重新合流。",
+            {"expected": base, "check_id": "PACKAGE.GIT_TREE"},
+        )
+    git._run_git(["config", "core.autocrlf", "false"])
+    run_git(git, ["add", "-A"], cwd=workdir)
+    run_git(
+        git,
+        ["commit", "--allow-empty", "-m",
+         f"[{session.spec_version}] total-merge {group_id} {str(package_sha256)[:12]}"],
+        cwd=workdir,
+    )
+    commit = run_git(git, ["rev-parse", "HEAD"], cwd=workdir)
+    tree = run_git(git, ["rev-parse", "HEAD^{tree}"], cwd=workdir)
+    verify_candidate_files(git, commit, expected_files)
+    run_git(git, ["update-ref", candidate_ref_for(group_id, package_sha256), commit])
+
+    l2_reviewer_mock = any(
+        "mock" in str((rep or {}).get("reviewer_model") or "").lower()
+        for rep in outcome.l2_reports.values()
+        if isinstance(rep, dict)
+    )
+    outcome.verification_mode = "mock" if (is_mock or l2_reviewer_mock) else "real"
+    outcome.verdict = "TECH_ACCEPTED"
+    outcome.candidate_commit = commit
+    outcome.candidate_tree = tree
+    outcome.tree_files = dict(expected_files)
+    outcome.managed_outputs = sorted(managed_outputs)
+    outcome.verification.append(
+        {"check_id": "PACKAGE.GIT_TREE", "result": "PASS",
+         "detail": f"锁定候选树 {len(expected_files)} 文件",
+         "evidence": {"candidate_commit": commit, "candidate_tree": tree,
+                      "candidate_ref": candidate_ref_for(group_id, package_sha256)}}
+    )
+
+
+def publish_candidate(
+    git: GitSandbox,
+    *,
+    candidate_commit: str,
+    candidate_tree: str,
+    integration_base: str,
+    tree_files: Optional[Dict[str, str]] = None,
+) -> str:
+    """Fast-forward total main to a verified candidate (publish segment).
+
+    Idempotent when the candidate is already an ancestor of head. Raises
+    CANDIDATE_CHANGED / BASE_CHANGED / MERGE_VERIFY (artifact-class, in-band
+    for the caller) and GIT_ERROR / PROJECT_DIRTY (machine-class).
+    """
+    head = main_head(git)
+    parent = run_git(git, ["rev-parse", f"{candidate_commit}^"])
+    tree = run_git(git, ["rev-parse", f"{candidate_commit}^{{tree}}"])
+    if parent != integration_base or tree != candidate_tree:
+        raise IntegrationError(
+            ERR_CANDIDATE_CHANGED, "冻结候选提交与验证回执不符。",
+            {"candidate_commit": candidate_commit, "expected_base": integration_base,
+             "actual_parent": parent, "expected_tree": candidate_tree, "actual_tree": tree,
+             "check_id": "PACKAGE.GIT_TREE"},
+        )
+    verify_candidate_files(git, candidate_commit, tree_files or {})
+    if is_ancestor(git, candidate_commit, head):
+        return candidate_commit
+    head = clean_head(git)
+    if head != integration_base:
+        raise IntegrationError(
+            ERR_BASE_CHANGED, "总工程 HEAD 已变化，请重新验证后再快进。",
+            {"expected": integration_base, "actual": head, "check_id": "PACKAGE.GIT_TREE"},
+        )
+    run_git(git, ["merge", "--ff-only", "--no-overwrite-ignore", candidate_commit])
+    if run_git(git, ["rev-parse", "HEAD"]) != candidate_commit:
+        raise IntegrationError(
+            ERR_MERGE_VERIFY, "总工程 HEAD 与候选提交不一致。",
+            {"candidate_commit": candidate_commit, "check_id": "PACKAGE.GIT_TREE"},
+        )
+    return candidate_commit

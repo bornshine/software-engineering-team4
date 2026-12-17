@@ -28,6 +28,11 @@ __all__ = [
     "ProjectWorkers",
     "Roster",
     "StandaloneExecutionRuntime",
+    "TotalMerger",
+    "MergeReceipt",
+    "QaFinalReport",
+    "FinalDelivery",
+    "IntegrationSnapshot",
     "artifact_bytes",
     "artifact_file",
     "artifact_preview",
@@ -46,3 +51,24 @@ __all__ = [
     "synthesize_wav_bytes",
     "validated_roster",
 ]
+
+
+_LAZY_EXPORTS = {
+    # TotalMerger is imported lazily so the package stays importable before
+    # execution_plane/total_merger.py lands (bornshinenew integration window).
+    "TotalMerger": (".total_merger", "TotalMerger"),
+    "MergeReceipt": ("se_contracts.integration", "MergeReceipt"),
+    "QaFinalReport": ("se_contracts.integration", "QaFinalReport"),
+    "FinalDelivery": ("se_contracts.integration", "FinalDelivery"),
+    "IntegrationSnapshot": ("se_contracts.integration", "IntegrationSnapshot"),
+}
+
+
+def __getattr__(name):
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+
+    module = importlib.import_module(target[0], __package__)
+    return getattr(module, target[1])

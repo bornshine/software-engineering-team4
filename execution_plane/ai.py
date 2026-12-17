@@ -35,7 +35,12 @@ from se_contracts.model_pool import (
 )
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError
 from se_contracts.write_scope import is_path_allowed
-from se_llm.cli_client import RUNTIME_DEFAULT_ENV_KEYS, CliLlmClient, resolve_cli_executable
+from se_llm.cli_client import (
+    RUNTIME_DEFAULT_ENV_KEYS,
+    CliLlmClient,
+    extract_json_object,
+    resolve_cli_executable,
+)
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
     HttpLlmClient,
@@ -292,6 +297,26 @@ class Producer(Model):
     discipline: Discipline
 
 
+def default_total_qa() -> Model:
+    """Default total-merger independent QA slot (scheme §3.3/§11.2).
+
+    Mock by default (verification_mode is labelled mock and never
+    release-eligible); the model name is prefilled with the recommended
+    live pick so switching live is an adapter/provider/base-url change only.
+    ``deepseek-v4-pro`` differs from the recommended merge model
+    (``kimi-k2.7-code``), satisfying the independence rule below.  The key
+    is referenced by environment-variable name only, never stored here.
+    """
+    return Model(
+        adapter="mock",
+        provider="mock",
+        model="deepseek-v4-pro",
+        api_key_env="QA_API_KEY",
+        timeout_sec=180,
+        max_attempts=2,
+    )
+
+
 class Roster(Policy):
     #: 前端会把 GET /ai-settings 的 roster 原样回传 POST：允许模型池的只读派生字段
     #: 回传并被丢弃，避免 live/mock 口径字段把合法回传打成 extra_forbidden。
@@ -305,6 +330,9 @@ class Roster(Policy):
     reviewers: dict[Discipline, Model]
     dispatch: Model
     merge: Model
+    #: Independent QA for the total merger (per-package L2 + QA-FINAL).
+    #: Defaulted so rosters persisted before this role existed still load.
+    total_qa: Model = Field(default_factory=default_total_qa)
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -347,14 +375,32 @@ class Roster(Policy):
             raise ValueError("执行 AI 的 ID 必须唯一")
         if not set(DISCIPLINES).issubset(set(self.reviewers)):
             raise ValueError("每个工种恰需一个验收 AI")
+        # 独立性硬拦截（保存时）：总合流独立 QA 不得与合流 AI 同 provider+model，
+        # 否则独立验收名存实亡（方案 §11.2，仿验收 AI 独立性口径）。
+        if (
+            self.total_qa.model
+            and self.total_qa.provider == self.merge.provider
+            and self.total_qa.model == self.merge.model
+        ):
+            raise ValueError(
+                "total_qa 不得与 merge 使用相同 provider+model"
+                f"（{self.merge.provider}/{self.merge.model}）；独立 QA 须异构。"
+            )
         self.validate_pool()
         return self
 
     def effective_mode(self) -> str:
-        """Unified ``live``/``mock`` mode actually in force for this roster."""
+        """Unified ``live``/``mock`` mode actually in force for this roster.
+
+        ``total_qa`` is excluded: it defaults to mock while production runs
+        live, and its evidence is labelled separately via
+        ``verification_mode`` / ``release_eligible`` (anti false-green).
+        Counting it here would flip every live roster to mock.
+        """
         if self.mode == "mock":
             return "mock"
-        return "mock" if any(agent.adapter == "mock" for agent in self.models().values()) else "live"
+        agents = [agent for role, agent in self.models().items() if role != "total_qa"]
+        return "mock" if any(agent.adapter == "mock" for agent in agents) else "live"
 
     def validate_pool(self):
         """Route whole-roster validation through the unified model-pool contract."""
@@ -376,6 +422,7 @@ class Roster(Policy):
             reviewers={kind: Model() for kind in DISCIPLINES},
             dispatch=Model(),
             merge=Model(),
+            total_qa=default_total_qa(),
         )
 
     def models(self):
@@ -384,6 +431,7 @@ class Roster(Policy):
             **{f"reviewer:{kind}": agent for kind, agent in self.reviewers.items()},
             "dispatch": self.dispatch,
             "merge": self.merge,
+            "total_qa": self.total_qa,
         }
 
     def reviewer_for(self, discipline: str) -> Model:
@@ -402,6 +450,38 @@ class Roster(Policy):
             "reviewers": {kind: agent.public_settings() for kind, agent in self.reviewers.items()},
             "dispatch": self.dispatch.public_settings(),
             "merge": self.merge.public_settings(),
+            "total_qa": self.total_qa.public_settings(),
+        }
+
+    def total_qa_config(self, *, force_mock: bool = False) -> dict:
+        """Build the ``qa_config`` dict ``se_contracts.level2_qa`` consumes.
+
+        Shape mirrors the legacy orchestrator ``QaModelRegistry.get_qa_spec``
+        (role/mode/provider/runtime/model/api_base/api_key_env/vision/
+        timeout_sec/max_attempts/fallback_model/api_backoff/pool_mode/
+        effective_mode) so ``run_level2_qa`` and
+        ``resolve_l2_qa_call_settings`` read it unchanged.  The API key is
+        referenced by environment-variable name only; no key value is ever
+        placed in this dict.
+        """
+        agent = self.total_qa
+        mock = bool(force_mock or self.mode == "mock" or agent.adapter == "mock")
+        return {
+            "role": "total_qa",
+            "mode": "mock" if mock else "api",
+            "pool_mode": "mock" if mock else "live",
+            "effective_mode": "mock" if mock else "live",
+            "adapter": agent.adapter,
+            "provider": agent.provider,
+            "runtime": agent.adapter,
+            "model": agent.model,
+            "api_base": agent.api_base,
+            "api_key_env": agent.api_key_env,
+            "vision": True,
+            "timeout_sec": min(int(agent.timeout_sec), 180),
+            "max_attempts": max(1, min(int(agent.max_attempts), 4)),
+            "fallback_model": agent.fallback_model,
+            "api_backoff": {"max_retries": 1, "base_sec": 2.0},
         }
 
     def keep_existing_keys(self, previous):
@@ -412,8 +492,11 @@ class Roster(Policy):
                 agent.api_key = old.api_key
 
     def ensure_ready(self):
-        for agent in self.models().values():
-            agent.check_ready()
+        # total_qa readiness is checked at merge/QA time (machine-failure
+        # path); a misconfigured QA slot must not block production dispatch.
+        for role, agent in self.models().items():
+            if role != "total_qa":
+                agent.check_ready()
 
 
 def validate_model_settings(schema, payload):
@@ -421,7 +504,10 @@ def validate_model_settings(schema, payload):
         return schema.model_validate(payload)
     except ValidationError as exc:
         errors = exc.errors(include_url=False, include_context=False, include_input=False)
-        raise OrchestratorError("ERR_EXEC_AI_CONFIG", "执行 AI 配置无效。", {"fields": errors}) from exc
+        detail = "; ".join(
+            f"{'.'.join(str(p) for p in e.get('loc', ()))}: {e.get('msg', '')}" for e in errors)
+        raise OrchestratorError(
+            "ERR_EXEC_AI_CONFIG", f"执行 AI 配置无效：{detail}", {"fields": errors}) from exc
 
 
 def validated_roster(payload):
@@ -1282,7 +1368,9 @@ class Calls:
         except (ValueError, KeyError, IndexError, AttributeError, TypeError):
             content_text = ""
         try:
-            result = json.loads(content_text)
+            # Compatible gateways/models often wrap JSON in ```json fences
+            # despite instructions; robust extraction handles fences/prose.
+            result = extract_json_object(content_text)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
             return result
@@ -1319,7 +1407,7 @@ class Calls:
                     retry_text = ""
                     try:
                         retry_text = client.extract_content(fallback, protocol) or ""
-                        retry_result = json.loads(retry_text)
+                        retry_result = extract_json_object(retry_text)
                         if isinstance(retry_result, dict):
                             return retry_result
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError):
