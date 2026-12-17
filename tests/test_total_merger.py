@@ -1041,13 +1041,13 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
 
         # 真实模型名不得洗白 mock adapter/provider/pool 标记
         self.assertTrue(is_mock_qa_config(
-            {"adapter": "api", "provider": "mock", "model": "deepseek-v4-pro"}))
+            {"adapter": "api", "provider": "mock", "model": "qwen4-max"}))
         self.assertTrue(is_mock_qa_config(
             {"adapter": "api", "provider": "compatible",
-             "model": "deepseek-v4-pro", "pool_mode": "mock"}))
+             "model": "qwen4-max", "pool_mode": "mock"}))
         self.assertFalse(is_mock_qa_config(
             {"adapter": "api", "provider": "compatible",
-             "model": "deepseek-v4-pro", "pool_mode": "live",
+             "model": "qwen4-max", "pool_mode": "live",
              "effective_mode": "live", "mode": "api"}))
 
         live_cfg = Roster.defaults().total_qa_config()
@@ -1346,13 +1346,13 @@ class TestArchitectureGuards(unittest.TestCase):
 
         # 同 provider+model 保存必须被硬拦截（独立验收不得与合流同模型）
         with self.assertRaises(Exception) as ctx:
-            validated_roster(live_roster("deepseek-v4-pro", "deepseek-v4-pro"))
+            validated_roster(live_roster("qwen4-max", "qwen4-max"))
         self.assertTrue(
             "total_qa" in str(ctx.exception) or "merge" in str(ctx.exception),
             f"拦截错误应点名 total_qa/merge: {ctx.exception}",
         )
-        # 不同模型可保存（对照组，证明拦截只针对同模型）
-        validated_roster(live_roster("kimi-k2.7-code", "deepseek-v4-pro"))
+        # 不同模型可保存（对照组，证明拦截只针对同模型；即默认 merge/total_qa 组合）
+        validated_roster(live_roster("kimi-k2.7-code", "qwen4-max"))
 
 
 class TestTotalEventsNotInRemoteOutbox(ServiceChainFixture):

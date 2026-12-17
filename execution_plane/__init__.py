@@ -4,6 +4,7 @@ from .ai import Calls, ExecutionAiRunner, Model, Producer, ProjectWorkers, Roste
 from .artifacts import artifact_bytes, artifact_file, artifact_preview, artifact_text
 from .asset_synth import materialize_assets, synthesize_svg_bytes, synthesize_wav_bytes
 from .config import DISCIPLINES, ExecutionTemplate, GroupPolicy, ItemPolicy, load_templates
+from .escalation import EscalationPolicy, default_escalation_policies, resolve_escalation, rework_breakdown
 from .mock_producer import MockWorker, ProducerResult, mock_output_paths
 from .plan import build_execution_plan, group_blockers
 from .remote import ExecutionSpool, payload_bytes
@@ -18,6 +19,7 @@ __all__ = [
     "ExecutionRequestHandler",
     "ExecutionService",
     "ExecutionSpool",
+    "EscalationPolicy",
     "ExecutionTemplate",
     "GroupPolicy",
     "ItemPolicy",

@@ -41,6 +41,14 @@ def _mock_sys_transitions(
     second_input = inputs[1] if len(inputs) > 1 else None
     first_event = events[0] if events else None
     if "ST_WATER_CURSE_STAGE" in states and first_input:
+        # AC1 因果与确定性场景对齐：先误饮 0→1，再两次隐瞒 →3 并触发暴露。
+        rules.append(
+            {
+                "on_event": "EVT_DRINK_RIVER_WATER",
+                "when_state": {"ST_WATER_CURSE_STAGE": 0},
+                "set_state": {"ST_WATER_CURSE_STAGE": 1},
+            }
+        )
         rules.append(
             {
                 "on_input": first_input,
@@ -48,6 +56,14 @@ def _mock_sys_transitions(
                 "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]},
             }
         )
+        if "EVT_DEBATE_EXPOSED" in events:
+            rules.append(
+                {
+                    "on_input": first_input,
+                    "when_state": {"ST_WATER_CURSE_STAGE": 3},
+                    "emit_events": ["EVT_DEBATE_EXPOSED"],
+                }
+            )
         if second_input and "EVT_BREAK_CURSE" in events:
             rules.append(
                 {

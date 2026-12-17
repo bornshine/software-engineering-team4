@@ -3211,6 +3211,18 @@ class ExecutionService:
             artifact["generation"] = claim["generation"]
             item["versions"].append(artifact)
             item["claim"] = None
+            escalation_event = artifact.get("model_escalation")
+            if isinstance(escalation_event, dict) and escalation_event:
+                # 升级档证据入事件流 + 子项记录（artifact 版本内亦留一份）：
+                # 含原模型/升级模型/返工次数/任务 id，拒绝升级同样留痕。
+                item.setdefault("model_escalation_events", []).append(escalation_event)
+                self._emit(
+                    db, key, group,
+                    "model_escalated" if escalation_event.get("escalated")
+                    else "model_escalation_blocked",
+                    {**escalation_event, "artifact_version": artifact.get("version")},
+                    actor="execution",
+                )
             self._transition(db, key, group, item, "SUBMITTED", artifact["producer"], generation=item["generation"])
             self._transition(db, key, group, item, "SCREENING", "execution")
             passed = all(check["result"] == "PASS" for check in artifact["checks"])

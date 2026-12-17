@@ -559,6 +559,29 @@ def to_l2_qa_spec(pool: ModelPool, *, role: str = L2_QA_ROLE) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 L3_DISCIPLINES: Tuple[str, ...] = ("system", "narrative", "art", "audio")
+
+#: L3 Roster 11 角色默认模型名（速度优化配置，2026-12-17 拍板）——单一事实源：
+#: ``execution_plane.ai.Roster.defaults()`` 与下方 ``to_l3_roster`` 缺槽回退
+#: 共用本表，避免两处默认表漂移。只预填 model 名，adapter/provider 语义不变
+#: （生产/验收/分派/合流仍为未配置的 api 占位，total_qa 仍为 mock 占位，
+#: 切 live 只改 adapter/provider/base-url）。每工种执行与验收异家族，
+#: total_qa（qwen4-max）与 merge（kimi-k2.7-code）异家族且更重速度，
+#: 满足独立验收的 provider+model 异构校验。
+L3_DEFAULT_PRODUCER_MODELS: Dict[str, str] = {
+    "system": "qwen3-coder-flash",
+    "narrative": "qwen4-max",
+    "art": "qwen3.7-plus",
+    "audio": "qwen-flash",
+}
+L3_DEFAULT_REVIEWER_MODELS: Dict[str, str] = {
+    "system": "glm-5.4",
+    "narrative": "glm-5.3",
+    "art": "deepseek-v4.1-flash-1214",
+    "audio": "deepseek-v4.1-flash",
+}
+L3_DEFAULT_DISPATCH_MODEL = "qwen-flash"
+L3_DEFAULT_MERGE_MODEL = "kimi-k2.7-code"
+L3_DEFAULT_TOTAL_QA_MODEL = "qwen4-max"
 L3_MODEL_FIELDS: Tuple[str, ...] = (
     "adapter",
     "provider",
@@ -641,18 +664,27 @@ def to_l3_roster(pool: ModelPool) -> Dict[str, Any]:
         "mode": "mock" if pool.mode == "mock" else "api",
         "producers": producers,
         "reviewers": reviewers,
-        "dispatch": tail.get("dispatch", _slot_to_model(ModelSlot(role="dispatch"))),
-        "merge": tail.get("merge", _slot_to_model(ModelSlot(role="merge"))),
-        # total_qa defaults to the mock placeholder (deepseek-v4-pro pick)
-        # until configured live -- unusable for live merge/QA-FINAL, never
-        # release evidence; roundtrip must preserve a configured live slot
-        # verbatim.
+        # 缺槽回退只预填默认模型名（L3_DEFAULT_* 表），adapter/provider
+        # 占位语义不变，与 Roster.defaults() 同口径。
+        "dispatch": tail.get(
+            "dispatch",
+            _slot_to_model(ModelSlot(role="dispatch", model=L3_DEFAULT_DISPATCH_MODEL)),
+        ),
+        "merge": tail.get(
+            "merge",
+            _slot_to_model(ModelSlot(role="merge", model=L3_DEFAULT_MERGE_MODEL)),
+        ),
+        # total_qa defaults to the mock placeholder (qwen4-max pick: a
+        # different family from the kimi-k2.7-code merge slot, chosen for
+        # speed) until configured live -- unusable for live merge/QA-FINAL,
+        # never release evidence; roundtrip must preserve a configured live
+        # slot verbatim.
         "total_qa": tail.get(
             "total_qa",
             {
                 "adapter": "mock",
                 "provider": "mock",
-                "model": "deepseek-v4-pro",
+                "model": L3_DEFAULT_TOTAL_QA_MODEL,
                 "api_base": "",
                 "api_key_env": "QA_API_KEY",
                 "fallback_model": "",
@@ -676,6 +708,11 @@ __all__ = [
     "L1_SECTION_KEYS",
     "L1_SPECIALIST_DISCIPLINES",
     "L2_QA_ROLE",
+    "L3_DEFAULT_DISPATCH_MODEL",
+    "L3_DEFAULT_MERGE_MODEL",
+    "L3_DEFAULT_PRODUCER_MODELS",
+    "L3_DEFAULT_REVIEWER_MODELS",
+    "L3_DEFAULT_TOTAL_QA_MODEL",
     "L3_DISCIPLINES",
     "L3_MODEL_FIELDS",
     "ModelPool",

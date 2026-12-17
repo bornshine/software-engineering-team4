@@ -29,6 +29,11 @@ from se_contracts.budget import BudgetGuard
 from se_contracts.hashing import compute_file_sha256
 from se_contracts.model_pool import (
     ERR_MOCK_NOT_EXPLICIT,
+    L3_DEFAULT_DISPATCH_MODEL,
+    L3_DEFAULT_MERGE_MODEL,
+    L3_DEFAULT_PRODUCER_MODELS,
+    L3_DEFAULT_REVIEWER_MODELS,
+    L3_DEFAULT_TOTAL_QA_MODEL,
     PoolModeError,
     from_l3_roster,
     normalize_mode,
@@ -63,6 +68,13 @@ except ImportError:  # pragma: no cover - 共享模块暂缺时的兼容兜底
 
 from .asset_synth import materialize_assets
 from .config import Discipline, Identifier, Policy
+from .escalation import (
+    EscalationDiscipline,
+    EscalationPolicy,
+    default_escalation_policies,
+    merge_escalation_policies,
+    resolve_escalation,
+)
 
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -305,15 +317,16 @@ def default_total_qa() -> Model:
     and the total merger refuses merge/QA-FINAL until a real adapter is
     configured (mock evidence can never release). The model name is
     prefilled with the recommended live pick so switching live is an
-    adapter/provider/base-url change only. ``deepseek-v4-pro`` differs from
-    the recommended merge model (``kimi-k2.7-code``), satisfying the
-    independence rule below. The key is referenced by environment-variable
-    name only, never stored here.
+    adapter/provider/base-url change only. ``qwen4-max`` is a different
+    family from the recommended merge model (``kimi-k2.7-code``) and is
+    the speed-optimised pick for total QA, satisfying the independence
+    rule below. The key is referenced by environment-variable name only,
+    never stored here.
     """
     return Model(
         adapter="mock",
         provider="mock",
-        model="deepseek-v4-pro",
+        model=L3_DEFAULT_TOTAL_QA_MODEL,
         api_key_env="QA_API_KEY",
         timeout_sec=180,
         max_attempts=2,
@@ -336,6 +349,19 @@ class Roster(Policy):
     #: Independent QA for the total merger (per-package L2 + QA-FINAL).
     #: Defaulted so rosters persisted before this role existed still load.
     total_qa: Model = Field(default_factory=default_total_qa)
+    #: Per-discipline producer-model escalation after repeated rework
+    #: (see execution_plane/escalation.py).  Independent of the model
+    #: table above: defaulted so persisted rosters still load, partial
+    #: configs are completed with defaults.  Only ``system`` (program /
+    #: SYS-class) is enabled by default (2 reworks -> qwen4-max).
+    escalation: dict[EscalationDiscipline, EscalationPolicy] = Field(
+        default_factory=default_escalation_policies
+    )
+
+    @field_validator("escalation", mode="after")
+    @classmethod
+    def complete_escalation_policies(cls, value):
+        return merge_escalation_policies(value)
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -423,11 +449,21 @@ class Roster(Policy):
 
     @classmethod
     def defaults(cls):
+        # 11 角色默认模型名预填（速度优化配置，表在 se_contracts.model_pool
+        # 的 L3_DEFAULT_*，与 to_l3_roster 缺槽回退共用）。只换 model 名：
+        # adapter/provider 占位语义不变（生产/验收/分派/合流仍为未配置的
+        # api 占位、total_qa 仍为 mock 占位），不擅自启用付费调用，
+        # 切 live 仍须配置 adapter/provider/base-url 与密钥环境变量。
         return cls(
-            producers=[Producer(id=kind, discipline=kind) for kind in DISCIPLINES],
-            reviewers={kind: Model() for kind in DISCIPLINES},
-            dispatch=Model(),
-            merge=Model(),
+            producers=[
+                Producer(id=kind, discipline=kind, model=L3_DEFAULT_PRODUCER_MODELS[kind])
+                for kind in DISCIPLINES
+            ],
+            reviewers={
+                kind: Model(model=L3_DEFAULT_REVIEWER_MODELS[kind]) for kind in DISCIPLINES
+            },
+            dispatch=Model(model=L3_DEFAULT_DISPATCH_MODEL),
+            merge=Model(model=L3_DEFAULT_MERGE_MODEL),
             total_qa=default_total_qa(),
         )
 
@@ -457,6 +493,10 @@ class Roster(Policy):
             "dispatch": self.dispatch.public_settings(),
             "merge": self.merge.public_settings(),
             "total_qa": self.total_qa.public_settings(),
+            "escalation": {
+                kind: policy.model_dump(mode="json")
+                for kind, policy in self.escalation.items()
+            },
         }
 
     def total_qa_config(self, *, force_mock: bool = False) -> dict:
@@ -1944,6 +1984,15 @@ class ExecutionAiRunner:
             kind = item["discipline"]
             preferred = prepared["group"].get("dispatch_ai", {}).get("assignments", {}).get(item["task_id"])
             agent, slot = self.workers.reserve(project, roster, kind, preferred)
+            reviewer = roster.reviewer_for(kind)
+            # 升级档：同一子项返工达阈值后，本次生产自动换强模型（通用
+            # 机制，默认仅 system 工种开启；与同工种验收同 provider+model
+            # 时拒绝升级并记录原因，见 escalation.resolve_escalation）。
+            # 锁仍按原 producer 持有，roster 配置本身不被改写。
+            effective_agent, escalation_event = resolve_escalation(
+                agent, reviewer, discipline=kind, item=item,
+                policies=getattr(roster, "escalation", None),
+            )
             try:
                 artifact = produce_fn(
                     session,
@@ -1951,14 +2000,19 @@ class ExecutionAiRunner:
                     prepared["group"],
                     item,
                     prepared["budget"],
-                    agent=agent,
-                    reviewer=roster.reviewer_for(kind),
+                    agent=effective_agent,
+                    reviewer=reviewer,
                     calls=calls,
                     review_lock=self.workers.role(project, f"review:{kind}"),
                 )
             finally:
                 slot.release()
-            return {"artifact": artifact, "input_sha256": prepared["input_sha256"]}
+            if escalation_event is not None and isinstance(artifact, dict):
+                # Attempt evidence: persisted with the artifact version and
+                # re-emitted into the event stream by the service on submit.
+                artifact["model_escalation"] = escalation_event
+            return {"artifact": artifact, "input_sha256": prepared["input_sha256"],
+                    "model_escalation": escalation_event}
 
         if action == "dispatch":
             if roster.dispatch.adapter == "mock":
