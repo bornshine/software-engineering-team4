@@ -478,8 +478,8 @@ class TestE8HarnessInjectionConsistency(unittest.TestCase):
             "test_mode": {"all_workers_mock": True, "allow_mock_verification_for_tests": True},
         }
         engine = OrchestratorEngine(config, base_dir=ROOT, force_mock=True, channel=channel)
-        engine.load_project(FIXTURE)
-        engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
+        engine.load_project(FIXTURE, engine_plugin_id="html5-web")
+        engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm", "engine_plugin_id": "html5-web"})
         engine.dispatch_ready_groups(PROJECT)
         auth_id = channel.sent_events[-1]["event"]["payload"]["authorization_id"]
         payload, artifacts = self._build_boot_delivery(auth_id)

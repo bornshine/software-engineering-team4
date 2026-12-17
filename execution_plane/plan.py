@@ -89,7 +89,7 @@ def _auto_full_groups(tasks, bundle):
                 last_in_reuse[child.reuse_group] = child.task_id
             policies[child.task_id] = {
                 "task_id": child.task_id,
-                "rigidity": "AUTO",
+                "rigidity": "RIGID" if child.kind in (TaskKind.ART, TaskKind.AUD) else "AUTO",
                 "landing": "required" if (has_sys and child.kind == TaskKind.NAR) else "none",
                 "write_scope": None,
                 "depends_on": deps,
@@ -256,9 +256,23 @@ def build_execution_plan(session, bundle, *, template=None, overlays=None, requi
     digest = {"groups": groups, "task_edges": task_edges, "demo": demo_enabled}
     if config:
         digest["template"] = config
+    legacy_sha256 = None
+    if not template:
+        legacy_groups = {
+            gid: {
+                **grp,
+                "item_policies": {
+                    tid: {**pol, "rigidity": "AUTO"}
+                    for tid, pol in (grp.get("item_policies") or {}).items()
+                },
+            }
+            for gid, grp in groups.items()
+        }
+        legacy_sha256 = stable_json_sha256({"groups": legacy_groups, "task_edges": task_edges, "demo": demo_enabled})
     return {
         "revision_seq": 1,
         "graph_sha256": stable_json_sha256(digest),
+        **({"legacy_sha256": legacy_sha256} if legacy_sha256 else {}),
         "groups": groups,
         "demo": demo_enabled,
         "task_edges": task_edges,

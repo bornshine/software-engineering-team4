@@ -581,6 +581,60 @@ html, body {
   opacity: 0.56;
 }
 
+.model-row.is-single-target {
+  border-color: var(--gold-border);
+  background: linear-gradient(125deg, rgba(212, 180, 117, 0.1), transparent 55%), var(--surface-well);
+}
+
+.filter-toggle-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-sub);
+}
+
+.filter-toggle-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.single-model-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+}
+
+.single-model-bar.is-active {
+  border-color: var(--gold-border);
+  background: rgba(212, 180, 117, 0.1);
+}
+
+.single-model-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--gold-bright);
+  white-space: nowrap;
+}
+
+.single-model-bar .sp-select {
+  flex: 1 1 260px;
+  min-width: 220px;
+}
+
 .model-row-main {
   display: flex;
   align-items: center;

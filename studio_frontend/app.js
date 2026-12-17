@@ -71,6 +71,9 @@
     poolOverrides: {},
     poolEndpoints: [],
     poolLayerFilter: "all",
+    poolAllowCli: true,
+    poolExcludeExpensive: false,
+    poolAllowNonMagpie: true,
     poolBusy: false,
     // 引擎插件中心状态
     pluginData: null,
@@ -969,6 +972,10 @@
     state.poolSingleId = data.single_model_id || "";
     state.poolOverrides = { ...(data.overrides || {}) };
     state.poolEndpoints = [...(data.custom_endpoints || [])];
+    const df = data.discovery_filter || {};
+    if (typeof df.allow_cli === "boolean") state.poolAllowCli = df.allow_cli;
+    if (typeof df.exclude_expensive === "boolean") state.poolExcludeExpensive = df.exclude_expensive;
+    if (typeof df.allow_non_magpie === "boolean") state.poolAllowNonMagpie = df.allow_non_magpie;
     state.poolModels = (data.models || []).map((m) => ({
       ...m,
       _expanded: false,
@@ -978,6 +985,98 @@
     }));
   }
 
+  function buildCleanPoolModels() {
+    return state.poolModels
+      .filter((m) => (m.model || "").trim() || m.adapter === "cli")
+      .map((m) => ({
+        id: m.id.startsWith("manual::") ? `${m.provider}::${(m.model || m.runtime).trim()}` : m.id,
+        label: (m.label || "").trim() || (m.model || m.runtime).split("/").pop() || "模型",
+        adapter: m.adapter,
+        provider: m.provider,
+        runtime: m.runtime,
+        model: (m.model || "").trim(),
+        api_base: m.api_base || "",
+        api_key_env: m.api_key_env || defaultEnvFor(m.provider),
+        enabled: Boolean(m.enabled),
+        origin: m.origin || "manual",
+        source_id: m.source_id || m.provider,
+        source_kind: m.source_kind || (m.adapter === "cli" ? "cli" : "manual"),
+        source_name: m.source_name || "手动添加",
+        cli_path: m.cli_path || "",
+        ...(m._newKey ? { api_key: m._newKey } : {}),
+      }));
+  }
+
+  async function previewPoolRouting() {
+    if (!state.poolData) return;
+    try {
+      const res = await apiPost("/api/studio/model-pool/preview", {
+        strategy: state.poolStrategy,
+        single_model_id: state.poolSingleId,
+        overrides: state.poolOverrides,
+        models: buildCleanPoolModels(),
+      });
+      if (state.poolData) {
+        state.poolData = {
+          ...state.poolData,
+          strategy: res.strategy,
+          single_model_id: res.single_model_id,
+          overrides: res.overrides,
+          all_routing: res.all_routing,
+          routing_by_layer: res.routing_by_layer,
+          diagnostics: res.diagnostics,
+        };
+      }
+    } catch (_) {
+      /* ignore preview errors */
+    }
+    renderModelsPanel();
+  }
+
+  async function applyPoolToAllLayers({ forceSingleModelId = "" } = {}) {
+    state.poolBusy = true;
+    renderModelsPanel();
+    try {
+      if (forceSingleModelId) {
+        const hit = state.poolModels.find((m) => m.id === forceSingleModelId);
+        if (hit) hit.enabled = true;
+        state.poolStrategy = "single_model";
+        state.poolSingleId = forceSingleModelId;
+        state.poolOverrides = {};
+      }
+      const cleanModels = buildCleanPoolModels();
+      const hasLive = cleanModels.some((m) => m.enabled);
+      const res = await apiPost("/api/studio/model-pool/apply", {
+        strategy: state.poolStrategy,
+        single_model_id: state.poolSingleId,
+        overrides: state.poolOverrides,
+        custom_endpoints: state.poolEndpoints,
+        force_mock: !hasLive,
+        models: cleanModels,
+      });
+      hydratePoolState(res);
+      await refreshStudioStatus();
+      const ap = res.applied || {};
+      if (forceSingleModelId) {
+        const picked = (res.models || []).find((m) => m.id === forceSingleModelId);
+        const name = picked ? (picked.label || picked.model || picked.runtime) : forceSingleModelId;
+        toast(`已一键全员切换为单模型「${name}」，并热同步至三层（L1:${ap.deliberation || 0} / L2:${ap.orchestrator || 0} / L3:${ap.execution_mode || "api"}）`, "ok");
+      } else {
+        toast(
+          hasLive
+            ? `已同步生效到三层：L1(${ap.deliberation || 0}) · L2 QA(${ap.orchestrator || 0}) · L3(${ap.execution_mode || "api"})`
+            : "当前无已启用实机模型，已切换为 Mock 仿真模式",
+          "ok"
+        );
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    } finally {
+      state.poolBusy = false;
+      renderModelsPanel();
+    }
+  }
+
   async function openModelsPanel({ refresh = false } = {}) {
     setOverlay("models");
     const root = $("panel-models");
@@ -985,7 +1084,12 @@
       root.innerHTML = `<div class="panel-inner"><div class="sp-card"><p class="panel-sub">正在实时扫描本机模型网关（Magpie / Ollama / LM Studio）与本地 CLI…</p></div></div>`;
       try {
         const data = refresh
-          ? await apiPost("/api/studio/model-pool/refresh", { custom_endpoints: state.poolEndpoints })
+          ? await apiPost("/api/studio/model-pool/refresh", {
+              custom_endpoints: state.poolEndpoints,
+              allow_cli: state.poolAllowCli,
+              exclude_expensive: state.poolExcludeExpensive,
+              allow_non_magpie: state.poolAllowNonMagpie,
+            })
           : await apiGet("/api/studio/model-pool?refresh=1");
         hydratePoolState(data);
         await refreshStudioStatus();
@@ -1008,7 +1112,10 @@
     const allRouting = data.all_routing || [];
 
     const enabledChat = state.poolModels.filter((m) => m.enabled && m.available !== false && (m.modality || "chat") === "chat");
+    const allChatModels = state.poolModels.filter((m) => m.available !== false && (m.modality || "chat") === "chat");
     const cliCount = enabledChat.filter((m) => m.adapter === "cli").length;
+    const activeSingleId = state.poolSingleId || (enabledChat[0]?.id || allChatModels[0]?.id || "");
+    if (!state.poolSingleId && activeSingleId) state.poolSingleId = activeSingleId;
 
     const sourcesHtml = sources
       .map((src) => {
@@ -1054,8 +1161,10 @@
               .slice(0, 5)
               .map((t) => `<span class="chip">${esc(tagLabels[t] || t)}</span>`)
               .join("");
+            const isCurrentSingle = state.poolStrategy === "single_model" && state.poolSingleId === m.id;
+            const isChat = (m.modality || "chat") === "chat";
             return `
-              <div class="model-row ${m.enabled ? "" : "is-disabled"}">
+              <div class="model-row ${m.enabled ? "" : "is-disabled"} ${isCurrentSingle ? "is-single-target" : ""}">
                 <div class="model-row-main">
                   <div class="model-row-left">
                     <input type="checkbox" data-mp-toggle="${idx}" ${m.enabled ? "checked" : ""} />
@@ -1066,6 +1175,7 @@
                         <span class="chip ${isCli ? "cli" : "gold"}">${esc(isCli ? "本地 CLI" : m.source_name || m.provider)}</span>
                         <span class="chip">${esc(VENDOR_ZH[m.vendor] || m.vendor || "自定义")}</span>
                         ${m.origin === "manual" ? `<span class="chip">手动</span>` : ""}
+                        ${isCurrentSingle ? `<span class="chip gold">★ 当前全局单模型</span>` : ""}
                       </div>
                       <div class="model-sub-line">
                         <code>${esc(isCli ? m.cli_path || m.runtime : m.model)}</code>
@@ -1074,6 +1184,11 @@
                     </div>
                   </div>
                   <div class="panel-actions">
+                    ${
+                      isChat
+                        ? `<button type="button" class="studio-btn btn-xs ${isCurrentSingle ? "gold-outline" : ""}" data-mp-use-single="${esc(m.id)}" ${state.poolBusy ? "disabled" : ""} title="一键将三层全部 Agent 切换为只用此模型并立即保存同步">${isCurrentSingle ? "✓ 全局单模型" : "⚡ 设为全局单模型"}</button>`
+                        : ""
+                    }
                     <button type="button" class="studio-btn btn-xs" data-mp-test="${idx}" ${m._testing ? "disabled" : ""}>${m._testing ? "测通中…" : "测通"}</button>
                     <button type="button" class="studio-btn btn-xs" data-mp-expand="${idx}">${m._expanded ? "收起 ▴" : "编辑 ▾"}</button>
                   </div>
@@ -1110,6 +1225,13 @@
     for (const r of filteredRouting) {
       (grouped[r.group] = grouped[r.group] || []).push(r);
     }
+    const liveApplied = data.live_applied || {};
+    const liveForRole = (r) => {
+      if (r.layer === "deliberation") return (liveApplied.deliberation || {})[r.key] || "";
+      if (r.layer === "orchestrator") return liveApplied.orchestrator_qa || "";
+      if (r.layer === "execution") return (liveApplied.execution || {})[r.key] || "";
+      return "";
+    };
     const recsHtml = Object.entries(grouped)
       .map(
         ([grp, rows]) => `
@@ -1118,6 +1240,7 @@
             ${rows
               .map((r) => {
                 const ovVal = state.poolOverrides[r.key] || "";
+                const curLive = liveForRole(r);
                 const candBtns = (r.recommendations || [])
                   .map(
                     (c, ci) => `
@@ -1132,17 +1255,17 @@
                   <div class="rec-row">
                     <div>
                       <div class="rec-role-name">${esc(r.label)}</div>
-                      <div class="rec-reason">${esc(r.reason || "")}</div>
+                      <div class="rec-reason">${esc(r.reason || "")}${curLive ? ` · <strong>运行中：${esc(curLive)}</strong>` : ""}</div>
                     </div>
                     <div class="rec-candidates">
                       ${candBtns || `<span class="chip">暂无可推荐本地模型</span>`}
                     </div>
                     <select class="sp-select" data-mp-override="${esc(r.key)}">
                       <option value="" ${!ovVal ? "selected" : ""}>自动推荐（${esc(r.model_label)}）</option>
-                      ${enabledChat
+                      ${allChatModels
                         .map(
                           (m) =>
-                            `<option value="${esc(m.id)}" ${ovVal === m.id ? "selected" : ""}>指定：${esc(m.label || m.model)}${m.adapter === "cli" ? " [CLI]" : ""}</option>`
+                            `<option value="${esc(m.id)}" ${ovVal === m.id ? "selected" : ""}>指定：${esc(m.label || m.model || m.runtime)}${m.adapter === "cli" ? " [CLI]" : ""} (${esc(m.source_name || m.provider)})</option>`
                         )
                         .join("")}
                     </select>
@@ -1177,6 +1300,11 @@
             </div>
           </div>
           <div class="source-grid">${sourcesHtml}</div>
+          <div class="filter-toggle-bar">
+            <span class="panel-sub" style="margin:0;">扫描来源（已取消白名单限制，完整扫描本机可用模型）：</span>
+            <label class="filter-toggle-item"><input type="checkbox" id="mp-opt-cli" ${state.poolAllowCli ? "checked" : ""} ${state.poolBusy ? "disabled" : ""} /> 包含本地 CLI（如 agy-cli / codex-cli）</label>
+            <label class="filter-toggle-item"><input type="checkbox" id="mp-opt-nonmagpie" ${state.poolAllowNonMagpie ? "checked" : ""} ${state.poolBusy ? "disabled" : ""} /> 包含 Ollama / LM Studio / 自定义网关</label>
+          </div>
           ${
             state.poolEndpoints.length
               ? `<div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
@@ -1194,8 +1322,24 @@
 
         <div class="sp-card gold">
           <div class="sp-card-head">
-            <span class="sp-card-title">推荐与调度策略</span>
+            <span class="sp-card-title">推荐与调度策略（点击即实时重算下方三层分配）</span>
             <div class="panel-actions">${strategyBtns}</div>
+          </div>
+          <div class="single-model-bar ${state.poolStrategy === "single_model" ? "is-active" : ""}">
+            <span class="single-model-label">🎯 指定单模型一键全托管：</span>
+            <select id="mp-single-select" class="sp-select" ${!allChatModels.length || state.poolBusy ? "disabled" : ""}>
+              ${
+                allChatModels.length
+                  ? allChatModels
+                      .map(
+                        (m) =>
+                          `<option value="${esc(m.id)}" ${activeSingleId === m.id ? "selected" : ""}>${esc(m.label || m.model || m.runtime)} · ${esc(m.adapter === "cli" ? "本地 CLI" : m.source_name || m.provider)}${m.enabled ? "" : "（未勾选，点击将自动启用）"}</option>`
+                      )
+                      .join("")
+                  : `<option value="">暂无可用模型，请先刷新扫描</option>`
+              }
+            </select>
+            <button type="button" class="studio-btn primary btn-xs" id="mp-apply-single" ${!allChatModels.length || state.poolBusy ? "disabled" : ""}>⚡ 一键全员使用此模型（同步三层）</button>
           </div>
           ${warningsHtml}
           <div class="model-list">${modelsHtml}</div>
@@ -1219,15 +1363,21 @@
       </div>`;
 
     $("mp-close").onclick = () => setOverlay(null);
-    $("mp-refresh").onclick = async () => {
+    const doRefresh = async () => {
       state.poolBusy = true;
       renderModelsPanel();
       try {
-        const res = await apiPost("/api/studio/model-pool/refresh", { custom_endpoints: state.poolEndpoints });
+        const res = await apiPost("/api/studio/model-pool/refresh", {
+          custom_endpoints: state.poolEndpoints,
+          allow_cli: state.poolAllowCli,
+          exclude_expensive: false,
+          allow_non_magpie: state.poolAllowNonMagpie,
+        });
         hydratePoolState(res);
         await refreshStudioStatus();
         const cnt = (res.models || []).filter((m) => m.origin === "discovered").length;
-        toast(`扫描完成：发现 ${cnt} 个本机可用模型/CLI`, "ok");
+        const cliCnt = (res.models || []).filter((m) => m.adapter === "cli").length;
+        toast(`扫描完成：发现 ${cnt} 个本机模型（含 ${cliCnt} 个本地 CLI）`, "ok");
       } catch (err) {
         toast(err.message, "err");
       } finally {
@@ -1235,6 +1385,48 @@
         renderModelsPanel();
       }
     };
+    $("mp-refresh").onclick = doRefresh;
+
+    if ($("mp-opt-cli")) {
+      $("mp-opt-cli").onchange = (e) => {
+        state.poolAllowCli = e.target.checked;
+        void doRefresh();
+      };
+    }
+    if ($("mp-opt-nonmagpie")) {
+      $("mp-opt-nonmagpie").onchange = (e) => {
+        state.poolAllowNonMagpie = e.target.checked;
+        void doRefresh();
+      };
+    }
+
+    if ($("mp-single-select")) {
+      $("mp-single-select").onchange = (e) => {
+        state.poolSingleId = e.target.value;
+        if (state.poolStrategy === "single_model") {
+          void previewPoolRouting();
+        }
+      };
+    }
+
+    if ($("mp-apply-single")) {
+      $("mp-apply-single").onclick = () => {
+        const chosen = $("mp-single-select")?.value || state.poolSingleId;
+        if (!chosen) {
+          toast("请先选择一个模型", "err");
+          return;
+        }
+        void applyPoolToAllLayers({ forceSingleModelId: chosen });
+      };
+    }
+
+    root.querySelectorAll("[data-mp-use-single]").forEach((btn) => {
+      btn.onclick = () => {
+        const targetId = btn.dataset.mpUseSingle;
+        if (!targetId) return;
+        void applyPoolToAllLayers({ forceSingleModelId: targetId });
+      };
+    });
 
     $("mp-add-ep").onclick = async () => {
       const val = ($("mp-custom-ep")?.value || "").trim();
@@ -1251,9 +1443,15 @@
     });
 
     root.querySelectorAll("[data-mp-strategy]").forEach((btn) => {
-      btn.onclick = () => {
+      btn.onclick = async () => {
         state.poolStrategy = btn.dataset.mpStrategy;
-        renderModelsPanel();
+        if (state.poolStrategy === "single_model" && !state.poolSingleId) {
+          const first = state.poolModels.find((m) => m.enabled && (m.modality || "chat") === "chat");
+          if (first) state.poolSingleId = first.id;
+        }
+        await previewPoolRouting();
+        const stMeta = strategies.find((s) => s.id === state.poolStrategy);
+        toast(`已切换预览「${stMeta ? stMeta.name : state.poolStrategy}」，下方三层推荐已实时重算；点击「保存并同步应用到三层」生效`, "ok");
       };
     });
 
@@ -1294,7 +1492,7 @@
     root.querySelectorAll("[data-mp-toggle]").forEach((cb) => {
       cb.onchange = () => {
         state.poolModels[Number(cb.dataset.mpToggle)].enabled = cb.checked;
-        renderModelsPanel();
+        void previewPoolRouting();
       };
     });
 
@@ -1364,66 +1562,30 @@
 
     root.querySelectorAll("[data-mp-pick-role]").forEach((btn) => {
       btn.onclick = () => {
-        state.poolOverrides[btn.dataset.mpPickRole] = btn.dataset.mpPickModel;
-        renderModelsPanel();
+        const mid = btn.dataset.mpPickModel;
+        const hit = state.poolModels.find((m) => m.id === mid);
+        if (hit && !hit.enabled) hit.enabled = true;
+        state.poolOverrides[btn.dataset.mpPickRole] = mid;
+        void applyPoolToAllLayers();
       };
     });
 
     root.querySelectorAll("[data-mp-override]").forEach((sel) => {
       sel.onchange = () => {
         const rk = sel.dataset.mpOverride;
-        if (sel.value) state.poolOverrides[rk] = sel.value;
-        else delete state.poolOverrides[rk];
+        if (sel.value) {
+          const hit = state.poolModels.find((m) => m.id === sel.value);
+          if (hit && !hit.enabled) hit.enabled = true;
+          state.poolOverrides[rk] = sel.value;
+        } else {
+          delete state.poolOverrides[rk];
+        }
+        void applyPoolToAllLayers();
       };
     });
 
-    $("mp-apply-all").onclick = async () => {
-      state.poolBusy = true;
-      renderModelsPanel();
-      try {
-        const cleanModels = state.poolModels
-          .filter((m) => (m.model || "").trim() || m.adapter === "cli")
-          .map((m) => ({
-            id: m.id.startsWith("manual::") ? `${m.provider}::${(m.model || m.runtime).trim()}` : m.id,
-            label: (m.label || "").trim() || (m.model || m.runtime).split("/").pop() || "模型",
-            adapter: m.adapter,
-            provider: m.provider,
-            runtime: m.runtime,
-            model: (m.model || "").trim(),
-            api_base: m.api_base || "",
-            api_key_env: m.api_key_env || defaultEnvFor(m.provider),
-            enabled: Boolean(m.enabled),
-            origin: m.origin || "manual",
-            source_id: m.source_id || m.provider,
-            source_kind: m.source_kind || (m.adapter === "cli" ? "cli" : "manual"),
-            source_name: m.source_name || "手动添加",
-            cli_path: m.cli_path || "",
-            ...(m._newKey ? { api_key: m._newKey } : {}),
-          }));
-        const hasLive = cleanModels.some((m) => m.enabled);
-        const res = await apiPost("/api/studio/model-pool/apply", {
-          strategy: state.poolStrategy,
-          single_model_id: state.poolSingleId,
-          overrides: state.poolOverrides,
-          custom_endpoints: state.poolEndpoints,
-          force_mock: !hasLive,
-          models: cleanModels,
-        });
-        hydratePoolState(res);
-        await refreshStudioStatus();
-        const ap = res.applied || {};
-        toast(
-          hasLive
-            ? `已同步生效到三层：L1(${ap.deliberation || 0}) · L2 QA(${ap.orchestrator || 0}) · L3(${ap.execution_mode || "api"})`
-            : "当前无已启用实机模型，已切换为 Mock 仿真模式",
-          "ok"
-        );
-      } catch (err) {
-        toast(err.message, "err");
-      } finally {
-        state.poolBusy = false;
-        renderModelsPanel();
-      }
+    $("mp-apply-all").onclick = () => {
+      void applyPoolToAllLayers();
     };
   }
 

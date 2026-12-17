@@ -271,8 +271,43 @@ def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Option
     ``stage_harness`` 说明）；E8/L2 的候选树不得改写。
     """
     match = _REPLAY_HARNESS_RE.search(str(replay_cmd or ""))
-    if not match or not AUTHORITATIVE_REPLAY_TEMPLATE.is_file():
+    if not AUTHORITATIVE_REPLAY_TEMPLATE.is_file():
         return None
+    if not match:
+        # web-canvas-ts 等引擎使用 `npm run replay -- {scenario_file}`；
+        # L3 单任务生产沙箱通常缺少 TECH-001 产出的 game/package.json 与 tools/scenario_replay.mjs，
+        # 按同样只补不改口径落盘最小 package.json 与权威回放模板，避免 ENOENT 误判实现失败。
+        if not re.search(r"\bnpm\s+run\s+replay\b", str(replay_cmd or "")):
+            return None
+        game_dir = workdir / "game"
+        pkg_path = game_dir / "package.json"
+        harness_path = workdir / MANAGED_REPLAY_HARNESS_REL
+        if pkg_path.is_file() or (workdir / "package.json").is_file() or harness_path.is_file():
+            return None
+        try:
+            template_text = AUTHORITATIVE_REPLAY_TEMPLATE.read_text(encoding="utf-8")
+            harness_path.parent.mkdir(parents=True, exist_ok=True)
+            harness_path.write_text(template_text, encoding="utf-8", newline="\n")
+            pkg_path.parent.mkdir(parents=True, exist_ok=True)
+            pkg_path.write_text(
+                json.dumps(
+                    {
+                        "name": "l3-sandbox-replay",
+                        "private": True,
+                        "type": "module",
+                        "scripts": {"replay": "node tools/scenario_replay.mjs"},
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+        except OSError as exc:  # 补齐失败不改变判定口径，交给命令自身报错
+            logger.warning("npm replay 沙箱回放器补齐失败 [%s]: %s", harness_path, exc)
+            return None
+        return MANAGED_REPLAY_HARNESS_REL
     rel = match.group("path").replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]

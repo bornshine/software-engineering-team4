@@ -367,7 +367,7 @@ class TestModelLibraryAndFixes(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
             engine = OrchestratorEngine({"state_root": str(ws / "st"), "workspace_root": str(ws / "ws")}, base_dir=ROOT, force_mock=True)
-            engine.load_project(FIXTURE)
+            engine.load_project(FIXTURE, engine_plugin_id="html5-web")
             session = engine.get_session("xiyou-nverguo")
 
             main_ws = ws / "proj"
