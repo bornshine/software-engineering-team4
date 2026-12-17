@@ -9,7 +9,7 @@
   无用的 meaning 与 inputs.source_text、requirement 内逐字重复的副本；
 - 保留：required_files、writable_paths、guidance_notes、本任务 requirements、
   state/event 正向声明（id / value_type / owner_req / exposed_state_ids /
-  emitted_event_ids）以及「只输出必需文件」的硬约束。
+  emitted_event_ids）以及「必须含必需文件、可补辅助文件」的输出约束。
 
 为复现真实体量，测试在 fixture 交接包之上注入与 handoff/proj-cc59fe 同规模的
 状态/事件契约（14 states / 16 events / 28 inputs，每项约 20 条反向索引）与
@@ -441,19 +441,32 @@ class ContextSlimmingTest(unittest.TestCase):
                 self.assertTrue(ctx["output_contract"]["required_files"])
                 self.assertEqual(ctx["writable_paths"], list(task.writable_paths))
                 self.assertEqual(ctx["guidance_notes"], list(task.guidance_notes))
-                # 超产防护：只允许输出 required_files 列出的文件
-                self.assertEqual(
-                    ctx["output_contract"]["max_files"],
-                    len(ctx["output_contract"]["required_files"]),
-                )
+                # 防超产但不锁死多文件架构：上限必须覆盖必需文件且留足辅助文件余量
+                required = ctx["output_contract"]["required_files"]
+                max_files = ctx["output_contract"]["max_files"]
+                self.assertGreaterEqual(max_files, len(required) + 8)
+                if task.kind in (TaskKind.TECH, TaskKind.INTEG):
+                    self.assertGreaterEqual(max_files, 32)
                 self.assertEqual(ctx["output_contract"]["output_policy"], OUTPUT_FILE_POLICY)
 
     def test_07_output_contract_keeps_required_files_and_engine(self) -> None:
         contract = build_output_contract(self.tech, "html5-web")
         self.assertIn("game/index.html", contract["required_files"])
         self.assertEqual(contract["engine_plugin_id"], "html5-web")
-        self.assertEqual(contract["max_files"], len(contract["required_files"]))
+        # 7 个必需文件 + 辅助文件（tools/、src/generated/ 等）余量：至少 32
+        self.assertGreaterEqual(contract["max_files"], len(contract["required_files"]) + 8)
+        self.assertGreaterEqual(contract["max_files"], 32)
         self.assertEqual(contract["output_policy"], OUTPUT_FILE_POLICY)
+
+    def test_07b_output_policy_allows_auxiliary_files_and_forbids_dangling_refs(self) -> None:
+        """policy 必须允许辅助文件（不再锁死为 only required_files），同时禁止悬空引用。"""
+        self.assertIn("required_files", OUTPUT_FILE_POLICY)
+        self.assertIn("辅助文件", OUTPUT_FILE_POLICY)
+        self.assertIn("writable_paths", OUTPUT_FILE_POLICY)
+        self.assertIn("不要引用不存在的文件", OUTPUT_FILE_POLICY)
+        self.assertNotIn("不得输出额外文件", OUTPUT_FILE_POLICY)
+        self.assertNotIn("不要输出额外文件", OUTPUT_FILE_POLICY)
+        self.assertNotIn("不得超过 max_files", OUTPUT_FILE_POLICY)
 
     def test_08_context_keys_are_backward_compatible(self) -> None:
         """键名不得变化：下游 execution_plane / revision 指纹依赖固定键集合。"""

@@ -73,22 +73,41 @@ TECH_CONTRACT_NOTES: Dict[str, str] = {
 #: 这些工种不需要 state/event 的散文释义（它们不撰写叙事文案，只做骨架与绑定）。
 MEANINGLESS_TASK_KINDS = frozenset({TaskKind.TECH, TaskKind.INTEG})
 
-#: 显式约束模型不要超产：实测裁剪后模型曾输出 89k 字符撞 max_tokens 截断成非法 JSON。
+#: 显式约束模型不要超产，同时不锁死多文件架构：实测裁剪后模型曾输出 89k 字符撞
+#: max_tokens 截断成非法 JSON；但把上限压到 len(required_files) 又会让模型只产必需
+#: 文件、漏掉 tools/ 与 src/generated/ 等被引用的辅助文件（real-e2e P1 记录）。
 OUTPUT_FILE_POLICY = (
-    "只输出 output_contract.required_files 中列出的文件，files 数组长度不得超过 max_files；"
-    "不要输出额外文件，不要输出解释或总结文字。"
+    "必须包含 output_contract.required_files 中列出的全部文件；"
+    "如需可补充必要的辅助文件（如 tools/、src/generated/ 下的脚本/数据）且必须位于 writable_paths 内；"
+    "不要输出解释或总结文字；不要引用不存在的文件。"
 )
 
+#: 辅助文件余量：在 required_files 之外额外允许的文件数（下限 8，TECH/INTEG 至少 32）。
+OUTPUT_AUX_FILE_SLACK = 16
+OUTPUT_MAX_FILES_FLOOR = 8
+OUTPUT_MAX_FILES_MIN_BY_KIND = {
+    TaskKind.TECH: 32,
+    TaskKind.INTEG: 32,
+}
 
-def _attach_output_policy(contract: Dict[str, Any]) -> Dict[str, Any]:
-    """给产物契约补上「只输出必需文件」的硬约束与文件数上限。
+
+def _max_files_for(task: Optional[TaskRecord], required_files: List[Any]) -> int:
+    """计算 files 数组上限：足够容纳必需文件 + 合理辅助文件，避免锁死多文件架构。"""
+    base = len(required_files) + OUTPUT_AUX_FILE_SLACK
+    if task is not None:
+        base = max(base, OUTPUT_MAX_FILES_MIN_BY_KIND.get(task.kind, 0))
+    return max(base, OUTPUT_MAX_FILES_FLOOR)
+
+
+def _attach_output_policy(contract: Dict[str, Any], task: Optional[TaskRecord] = None) -> Dict[str, Any]:
+    """给产物契约补上「必须含必需文件、可补辅助文件」的约束与文件数上限。
 
     仅在 required_files 非空时声明 max_files：空清单（未知工种回退分支）由
     writable_paths 决定落盘范围，不能把上限写成 0。
     """
     required = contract.get("required_files") or []
     if required:
-        contract["max_files"] = len(required)
+        contract["max_files"] = _max_files_for(task, required)
         contract["output_policy"] = OUTPUT_FILE_POLICY
     return contract
 
@@ -128,8 +147,8 @@ def _resolve_tech_engine_id(engine_plugin_id: Optional[str]) -> str:
 
 
 def build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = None) -> Dict[str, Any]:
-    """§3.3 / §4.1 / §4.2 产物契约（含「只输出必需文件」的硬约束）。"""
-    return _attach_output_policy(_build_output_contract(task, engine_plugin_id))
+    """§3.3 / §4.1 / §4.2 产物契约（含「必须含必需文件、可补辅助文件」的约束）。"""
+    return _attach_output_policy(_build_output_contract(task, engine_plugin_id), task)
 
 
 def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = None) -> Dict[str, Any]:
