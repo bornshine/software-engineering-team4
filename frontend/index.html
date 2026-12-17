@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>制作排程 · 第二层编排工程台</title>
-  <link rel="stylesheet" href="styles.css" />
+<link rel="stylesheet" href="styles.css?v=6.2.0" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -116,8 +116,8 @@
           <div class="edge-controls" id="dag-toolbar">
             <span class="edge-label">视图</span>
             <div class="seg-switch seg-compact" id="dag-view-switch" role="group" aria-label="制作流程视图">
-              <button class="seg-btn dag-view-btn active" data-dag-view="topology" type="button">模块脉络</button>
-              <button class="seg-btn dag-view-btn" data-dag-view="swimlane" type="button">四阶段泳道</button>
+              <button class="seg-btn dag-view-btn active" data-dag-view="architecture" type="button" title="v6.2 模块化架构视图：模块卡片 + 任务 + 波次顺序 + 跨模块关联 + 联调节点">架构视图</button>
+              <button class="seg-btn dag-view-btn" data-dag-view="swimlane" type="button" title="v6.2 模块 × 四阶段泳道：每个模块一行，四个阶段各自的小任务 + 前置/下游 + 联调检查点">四阶段泳道</button>
             </div>
             <span class="edge-label">连线</span>
             <div class="seg-switch seg-compact">
@@ -215,6 +215,6 @@
 
   <script src="execution.js"></script>
   <script src="execution-checks.js"></script>
-  <script src="app.js"></script>
+<script src="app.js?v=6.2.0"></script>
 </body>
 </html>

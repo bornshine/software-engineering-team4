@@ -1228,7 +1228,14 @@
     const liveApplied = data.live_applied || {};
     const liveForRole = (r) => {
       if (r.layer === "deliberation") return (liveApplied.deliberation || {})[r.key] || "";
-      if (r.layer === "orchestrator") return liveApplied.orchestrator_qa || "";
+      if (r.layer === "orchestrator") {
+        // Each orchestrator-side role (QA verifier / DAG architect) has its own live
+        // slot; prefer the per-role map and fall back to the legacy single QA field.
+        const byKey = (liveApplied.orchestrator || {})[r.key];
+        if (byKey) return byKey;
+        if (r.key === "orch::ROLE_DAG_ARCHITECT") return liveApplied.orchestrator_arch || "";
+        return liveApplied.orchestrator_qa || "";
+      }
       if (r.layer === "execution") return (liveApplied.execution || {})[r.key] || "";
       return "";
     };

@@ -1,4 +1,4 @@
-﻿const STAGES = [
+const STAGES = [
   { id: "DEV_STAGE_1", title: "阶段 1 · 工程搭建", sub: "基础架构" },
   { id: "DEV_STAGE_2", title: "阶段 2 · 并行制作", sub: "分项生产" },
   { id: "DEV_STAGE_3", title: "阶段 3 · 模块整合", sub: "联合测试" },
@@ -102,7 +102,7 @@ let isMockMode = true;
 let selectedTaskId = null;
 let selectedTaskDetail = null;
 let edgeMode = "all"; // all | focus | critical
-let dagViewMode = "topology"; // topology | swimlane
+let dagViewMode = "architecture"; // architecture | topology | swimlane
 let selectedGroupId = null;
 let topologyMeta = null;
 let topologyModel = null;
@@ -110,6 +110,46 @@ let topologyEndpointSupported = true;
 let loadedTopologyProjectId = null;
 let eventSource = null;
 let sseEvents = [];
+
+/* ---------------- v6 架构规划（planning）状态：旧项目按需补齐模块化 DAG ----------------
+ * 数据来源：GET /api/projects/{pid}/topology 的兄弟键 planning（不在 architecture 里）。
+ * 旧项目（无 architecture）时按 planning.status 显示占位 UI；missing + can_generate 时
+ * 自动触发一次 POST /api/projects/{pid}/architecture/plan，并轮询 topology 直到 ready/failed。
+ * 仅前端状态，不写 session、不直接调用除 planning 契约以外的接口。 */
+const ARCH_PLAN_POLL_MS = 2500;
+const ARCH_PLAN_POLL_MAX_TICKS = 240; // ~10 分钟安全上限：后台异常时不无限轮询
+const ARCH_PLAN_TEXT = {
+  auto: "正在为旧项目生成模块化 DAG…",
+  retrigger: "正在重新规划模块化 DAG…",
+  planning: "LLM 架构师正在分析策划案并绘制模块化 DAG…",
+  planningSub: "可继续浏览旧拓扑或稍后切回「架构视图」，规划完成后会自动展示模块卡片、跨模块关联与联调节点。",
+  loading: "架构规划已完成，正在加载模块化 DAG…",
+  failedTitle: "模块化架构规划失败",
+  failedFallback: "架构规划失败（未返回具体原因）",
+  timeout: "架构规划等待超时，请点击重试",
+  disabled: "模块化架构规划未启用（dag_architect.mode=off）",
+  readonly:
+    "旧项目在途：模块化 DAG 为只读诊断视图；模块/任务进度取自真实状态，联调检查点尚未接入执行链",
+};
+const archPlanState = {
+  pid: null, // planning/error 归属的项目；切项目时清空旧值，定时器按代数失效
+  planning: null, // 最近一次 topology.planning 或 POST 响应的规范化结果
+  inflight: new Set(), // 正在 POST /architecture/plan 的 pid（防重）
+  autoAttempted: new Set(), // 已自动触发过规划 POST 的 pid（防 render 循环反复 POST）
+  pollPid: null,
+  pollTimer: null,
+  pollGen: 0,
+  pollRunning: false,
+  pollTicks: 0,
+  error: null, // 仅记录前端 POST / 等待超时错误；后端规划失败原因在 planning.error
+};
+// 依赖可注入：浏览器默认走 refreshSession / apiPost / setTimeout；node 单测替换以验证状态机。
+const archPlanDeps = {
+  refresh: () => refreshSession(),
+  post: (url, body) => apiPost(url, body),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (id) => clearTimeout(id),
+};
 
 function esc(val) {
   return String(val ?? "")
@@ -283,19 +323,23 @@ async function refreshSession() {
     emitL2State();
     return;
   }
-  const res = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/session`);
+  const reqPid = currentProjectId;
+  archPlanActivateProject(reqPid);
+  const res = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/session`);
+  if (reqPid !== currentProjectId) return; // 请求期间已切换项目：丢弃旧响应，避免串项目
   sessionData = res.session;
   concurrencyMap = res.concurrency || concurrencyMap;
   isMockMode = Boolean(res.mock_mode);
   sseEvents = res.events_tail || [];
   try {
-    executionOverview = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/execution`);
+    executionOverview = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/execution`);
   } catch {
     executionOverview = null;
   }
+  if (reqPid !== currentProjectId) return;
   if (topologyEndpointSupported) {
     try {
-      topologyMeta = await apiGet(`/api/projects/${encodeURIComponent(currentProjectId)}/topology`);
+      topologyMeta = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/topology`);
     } catch (err) {
       topologyMeta = null;
       if (String((err && err.message) || "").includes("ERR_NOT_FOUND")) {
@@ -305,11 +349,17 @@ async function refreshSession() {
   } else {
     topologyMeta = null;
   }
-  if (loadedTopologyProjectId !== currentProjectId) {
-    loadedTopologyProjectId = currentProjectId;
+  if (reqPid !== currentProjectId) return;
+  // /topology 响应新增的兄弟键 planning（status/planning/can_generate/backfill_mode/error…）同步到前端状态；
+  // 旧后端没有该键时 normalizePlanning 返回 null（保持旧行为：静默回退旧拓扑）。
+  archPlanSyncTopology(topologyMeta);
+  if (loadedTopologyProjectId !== reqPid) {
+    loadedTopologyProjectId = reqPid;
     selectedGroupId = null;
+    resetArchViewState();
   }
   await refreshModeAndEvidence();
+  if (reqPid !== currentProjectId) return;
   topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
 
   const taskIds = Object.keys(sessionData.tasks || {});
@@ -320,15 +370,18 @@ async function refreshSession() {
   if (selectedTaskId) {
     try {
       selectedTaskDetail = await apiGet(
-        `/api/projects/${encodeURIComponent(currentProjectId)}/tasks/${encodeURIComponent(selectedTaskId)}`
+        `/api/projects/${encodeURIComponent(reqPid)}/tasks/${encodeURIComponent(selectedTaskId)}`
       );
     } catch {
       selectedTaskDetail = null;
     }
   }
+  if (reqPid !== currentProjectId) return;
   renderAll();
-  executionBoard.sync(currentProjectId, sessionData.spec_version);
-  executionChecks.sync(currentProjectId);
+  executionBoard.sync(reqPid, sessionData.spec_version);
+  executionChecks.sync(reqPid);
+  // 旧项目（无 architecture）：按 planning 自动触发一次规划 POST 并轮询；ready 后自动展示架构视图。
+  archPlanAfterRefresh(reqPid);
 }
 
 async function refreshModeAndEvidence() {
@@ -1885,6 +1938,7 @@ function hoverTopologyNode(nodeId) {
 function renderTopology() {
   const wrap = document.getElementById("dag-canvas-wrap");
   if (!wrap) return;
+  wrap.classList.remove("arch-wrap", "phase-wrap");
   const model = deriveTopology(sessionData, executionOverview, topologyMeta);
   topologyModel = model;
   wrap.innerHTML = buildTopologyHtml(model, {
@@ -1937,20 +1991,79 @@ function renderTopology() {
 
 function renderDagView() {
   if (!sessionData) return;
+  if (dagViewMode === "architecture") {
+    // v6 架构视图（模块化 DAG）。有 architecture 时渲染模块化 DAG；
+    // 旧项目没有 architecture 时按 /topology 的 planning 兄弟键显示占位/错误/横幅，
+    // 仅在提交前旧后端（无 planning）或规划被关闭时回退旧拓扑渲染。
+    const { ui } = archPlanCurrentUi();
+    if (ui.kind === "architecture") {
+      if (renderArchitecture()) {
+        setDagViewButtons("architecture");
+        return;
+      }
+      // 理论上不会走到（normalizeArchitecture 已成功）；兜底回退旧拓扑。
+      setDagViewButtons("topology");
+      renderTopology();
+      return;
+    }
+    if (ui.kind === "legacy") {
+      // 旧后端（/topology 响应没有 planning 键）：与历史行为一致，静默回退旧拓扑。
+      setDagViewButtons("architecture");
+      renderTopology();
+      return;
+    }
+    if (ui.kind === "disabled") {
+      // 架构规划被关闭（dag_architect.mode=off）：回退旧拓扑，并在 DAG 区域顶部说明原因。
+      setDagViewButtons("architecture");
+      renderTopology();
+      const wrap = typeof document !== "undefined" ? document.getElementById("dag-canvas-wrap") : null;
+      if (wrap) wrap.innerHTML = buildArchPlanNoticeHtml(ui) + wrap.innerHTML;
+      return;
+    }
+    // triggering / planning / auto / loading / failed：渲染规划状态占位（不渲染空图，也不再静默回退旧界面）。
+    if (renderArchitecture()) {
+      setDagViewButtons("architecture");
+      return;
+    }
+    setDagViewButtons("architecture");
+    renderTopology();
+    return;
+  }
   if (dagViewMode === "swimlane") {
+    setDagViewButtons("swimlane");
+    const { arch, ui } = archPlanCurrentUi();
+    if (arch && renderPhaseSwimlane(arch, ui)) return;
+    // 无模块化架构时：规划中/失败/待触发仍显示规划占位，而不是退回旧 6 角色泳道；
+    // 仅旧后端（legacy）或明确关闭时回退旧版泳道。
+    if (ui && ["triggering", "planning", "auto", "loading", "failed"].includes(ui.kind)) {
+      if (renderArchitecture()) { setDagViewButtons("swimlane"); return; }
+    }
     renderDag();
     return;
   }
+  setDagViewButtons("topology");
   renderTopology();
 }
 
 function redrawActiveDagEdges() {
   if (!sessionData) return;
+  if (dagViewMode === "architecture") {
+    // v6.1: 架构视图在 Studio iframe 首次渲染时仍处于 display:none（宽度 0），auto-fit 只能回落到 100%；
+    // 当 iframe 可见（studio:shown / resize）时重新按当前容器宽度适配一次，避免默认画布被裁切。
+    if (archViewState.autoFit && document.getElementById("arch-world")) {
+      const fit = archFitZoom();
+      if (Math.abs(fit - archViewState.zoom) > 0.001) { archViewState.zoom = fit; archApplyZoom(); }
+    }
+    return; // 架构视图用 SVG 自身 viewBox 自适应，无需重绘
+  }
   if (dagViewMode === "topology") {
     if (topologyModel) {
       drawTopologyEdges(topologyModel, { edgeMode, selectedTaskId, selectedGroupId });
     }
     return;
+  }
+  if (dagViewMode === "swimlane" && (typeof document !== "undefined" && document.getElementById("phase-board-scroll"))) {
+    return; // 四阶段泳道为 DOM 网格，无需重绘旧 SVG 边
   }
   const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
   drawDagEdges(sessionData.edges || [], mainSet);
@@ -1958,6 +2071,7 @@ function redrawActiveDagEdges() {
 
 function renderDag() {
   const wrap = document.getElementById("dag-canvas-wrap");
+  if (wrap) wrap.classList.remove("arch-wrap", "phase-wrap");
   const tasks = Object.values(sessionData.tasks || {});
   const edges = sessionData.edges || [];
   const mainSet = new Set((sessionData.cpm && sessionData.cpm.main_path) || []);
@@ -2703,7 +2817,8 @@ function bindStaticEvents() {
 
   document.querySelectorAll(".dag-view-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      dagViewMode = btn.getAttribute("data-dag-view") === "swimlane" ? "swimlane" : "topology";
+      const view = btn.getAttribute("data-dag-view");
+      dagViewMode = view === "swimlane" ? "swimlane" : "architecture";
       document.querySelectorAll(".dag-view-btn").forEach((b) => b.classList.toggle("active", b === btn));
       renderDagView();
     });
@@ -2715,6 +2830,7 @@ function bindStaticEvents() {
 
   document.getElementById("project-select").addEventListener("change", async (e) => {
     currentProjectId = e.target.value;
+    archPlanActivateProject(currentProjectId); // 立即停掉旧项目的规划轮询并清空 planning/error
     selectedGroupId = null;
     topologyMeta = null;
     topologyModel = null;
@@ -2731,6 +2847,7 @@ function bindStaticEvents() {
       const handoffDir = document.getElementById("fixture-select").value;
       const res = await apiPost("/api/projects/load", { handoff_dir: handoffDir });
       currentProjectId = res.session.project_id;
+      archPlanActivateProject(currentProjectId);
       showToast(`加载成功 (${res.load_mode})：${res.session.spec_version}`);
       await refreshProjectsList();
       await refreshSession();
@@ -2749,6 +2866,7 @@ function bindStaticEvents() {
         fixturesMeta[0];
       const res = await apiPost("/api/projects/load", { handoff_dir: v1.path, force_new_project: true });
       currentProjectId = res.session.project_id;
+      archPlanActivateProject(currentProjectId);
       showToast("已全新初始化 v1.0.0");
       await refreshProjectsList();
       await refreshSession();
@@ -2946,6 +3064,7 @@ function bindStaticEvents() {
           await refreshProjectsList();
           if (msg.project_id && projectsMeta.some((p) => p.project_id === msg.project_id)) {
             currentProjectId = msg.project_id;
+            archPlanActivateProject(currentProjectId);
             const pSel = document.getElementById("project-select");
             if (pSel) pSel.value = currentProjectId;
             selectedGroupId = null;
@@ -2984,6 +3103,2530 @@ function bindStaticEvents() {
   }
 }
 
+// ======================================================================
+// v6 架构视图（模块化 DAG 地图）：模块卡片 + 卡片内任务 + 跨模块关联边 + 联调节点
+// 纯原生 JS / SVG，无外部依赖；数据来自 topology.architecture（arch-view/v1）。
+// 旧项目没有 architecture 字段时由 renderDagView 自动回退到旧拓扑渲染。
+// ======================================================================
+const ARCH_TIER_ORDER = ["Q3", "Q2", "Q1", "Q0"];
+const ARCH_TIER_LABEL = { Q3: "完整交付", Q2: "轻度减重", Q1: "大幅减重", Q0: "延后/裁剪" };
+const ARCH_MODULE_STATE_LABEL = { DONE: "已完成", ACTIVE: "进行中", PARTIAL: "部分完成", PENDING: "未开始", EMPTY: "无任务" };
+const ARCH_LINK_STATUS_LABEL = { satisfied: "已满足", pending: "待联调", blocked: "受阻", unknown: "未知" };
+const ARCH_PROPOSAL_STATUS_LABEL = { pending: "待审批", approved: "已批准", rejected: "已驳回" };
+const ARCH_LINK_KINDS = ["contract", "arbitration", "dependency"];
+const ARCH_KIND_ZH = { contract: "契约", arbitration: "仲裁", dependency: "依赖" };
+const ARCH_IN_FLIGHT = new Set(["RUNNING", "WAITING_VERIFY", "WAITING_DECISION"]);
+const ARCH_ACTIVE_GROUP_STATUS = new Set(["DISPATCHED", "TECH_ACCEPTED", "MILESTONE_ACTIVE"]);
+const ARCH_SOURCE_LABEL = {
+  llm: "LLM 规划",
+  llm_repaired: "LLM 规划（已修复）",
+  deterministic: "确定性规划",
+  mock: "Mock 规划",
+  shadow_fallback: "影子回退规划",
+  unknown: "未知来源",
+};
+const ARCH_LAYOUT = {
+  cardW: 300, gapX: 28, gapY: 30, padX: 24, padY: 18,
+  headH: 84, headGap: 6, rowH: 30, collapsedH: 22, cardPadV: 20, footGap: 4, footH: 24,
+  xW: 248, xH: 118, xGapX: 20, xGapY: 18, bandTitleH: 28, bandGap: 30,
+  waveTitleH: 30, waveGapY: 24,
+  uW: 152, uH: 56, uGapX: 12, uGapY: 10,
+  zoomMin: 0.5, zoomMax: 1.6, zoomStep: 0.1,
+};
+const ARCH_CARD_BASE_H = ARCH_LAYOUT.cardPadV + ARCH_LAYOUT.headH + ARCH_LAYOUT.headGap + ARCH_LAYOUT.footGap + ARCH_LAYOUT.footH; // 138
+
+let archViewState = { focus: null, collapsed: {}, edgeKind: "all", zoom: 1, autoFit: true };
+
+function resetArchViewState() {
+  archViewState = { focus: null, collapsed: {}, edgeKind: "all", zoom: 1, autoFit: true };
+}
+
+function archArr(v) { return Array.isArray(v) ? v : []; }
+function archStr(v, fallback) {
+  if (v === null || v === undefined || v === "") return fallback === undefined ? "" : fallback;
+  return String(v);
+}
+function archNum(v, fallback) { const n = Number(v); return Number.isFinite(n) ? n : (fallback || 0); }
+function archTier(v) {
+  const t = String(v === null || v === undefined ? "" : v).trim().toUpperCase();
+  return ARCH_TIER_ORDER.includes(t) ? t : "Q3";
+}
+function archStateKey(v) {
+  const s = String(v === null || v === undefined ? "" : v).toUpperCase().replace(/[^A-Z0-9_]/g, "");
+  return s || "PENDING";
+}
+function archKindKey(kind) {
+  const k = String(kind === null || kind === undefined ? "" : kind).toLowerCase();
+  return ARCH_LINK_KINDS.includes(k) ? k : "other";
+}
+function archKindClass(kind) { return archKindKey(kind); }
+function archToneClass(state) { return "tone-" + archStateKey(state); }
+function archRound(v) { return Math.round(v * 10) / 10; }
+function archClamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function archShortId(id, maxLen) {
+  const s = String(id === null || id === undefined ? "" : id);
+  const m = maxLen || 14;
+  return s.length > m ? s.slice(0, m - 1) + "…" : s;
+}
+function archTextWidth(text, size) {
+  // 估算像素宽度（中文按 1em、ASCII 按 0.6em），仅用于标签底框。
+  const s = String(text === null || text === undefined ? "" : text);
+  let w = 0;
+  for (const ch of s) w += ch.charCodeAt(0) > 255 ? 1 : 0.6;
+  return w * size;
+}
+
+// ---------- 归一化：后端 arch-view/v1 → 前端容错模型 ----------
+
+function normalizeArchTask(raw, moduleId) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const tid = archStr(r.task_id, "");
+  const state = archStateKey(r.state);
+  const tier = archTier(r.quality_tier);
+  const skip = r.skip && typeof r.skip === "object" ? r.skip : {};
+  const done = r.done === true || state === "SUCCEEDED" || skip.waiver === true;
+  return {
+    task_id: tid,
+    title: archStr(r.title, tid),
+    kind: archStr(r.kind, ""),
+    role: archStr(r.role, ""),
+    priority: archStr(r.priority, ""),
+    state,
+    state_zh: archStr(r.state_zh, state),
+    quality_tier: tier,
+    quality_tier_label: ARCH_TIER_LABEL[tier],
+    descoped: r.descoped === true || tier !== "Q3",
+    group_id: r.group_id === null || r.group_id === undefined || r.group_id === "" ? null : String(r.group_id),
+    group_status: archStr(r.group_status, ""),
+    in_flight: r.in_flight === true || ARCH_IN_FLIGHT.has(state),
+    done,
+    failed: r.failed === true || state === "FAILED",
+    blocked: r.blocked === true || state === "BLOCKED",
+    blocked_by: archArr(r.blocked_by).map(String),
+    depends_on: archArr(r.depends_on).map(String),
+    estimate_hours: Number.isFinite(Number(r.estimate_hours)) ? Number(r.estimate_hours) : null,
+    gdd_ref: archStr(r.gdd_ref, ""),
+    dev_stage: archStr(r.dev_stage, ""),
+    is_xintegr: r.is_xintegr === true,
+    // v6.2 只读顺序投影：seq=模块内依赖批次（同批可并行），order=模块内展示全序。
+    seq: Number.isFinite(Number(r.seq)) && Number(r.seq) > 0 ? Math.floor(Number(r.seq)) : null,
+    order: Number.isFinite(Number(r.order)) && Number(r.order) > 0 ? Math.floor(Number(r.order)) : null,
+    intra_depends_on: archArr(r.intra_depends_on).map(String),
+    cross_depends_on: archArr(r.cross_depends_on).filter((x) => x && typeof x === "object").map((x) => ({ task_id: archStr(x.task_id, ""), module_id: archStr(x.module_id, "") })),
+    skip_waiver: skip.waiver === true,
+    skip_reason: archStr(skip.reason, ""),
+    micro_steps: archArr(r.micro_steps).map(String),
+    substeps: archArr(r.substeps).map(String),
+    acceptance_focus: archArr(r.acceptance_focus).map(String),
+    rationale: archStr(r.rationale, ""),
+    module_id: moduleId || null,
+    raw: r,
+  };
+}
+
+function archDeriveModuleState(total, done, running, failed, activeGroup) {
+  if (!total) return "EMPTY";
+  if (done >= total) return "DONE";
+  if (running > 0 || activeGroup > 0 || (done > 0 && failed === 0)) return "ACTIVE";
+  if (done > 0 || failed > 0) return "PARTIAL";
+  return "PENDING";
+}
+
+function normalizeArchModule(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const rawTasks = archArr(r.tasks).filter((t) => t && typeof t === "object");
+  const byId = new Map(rawTasks.map((t) => [String(t.task_id), t]));
+  const ids = archArr(r.task_ids).map(String).filter(Boolean);
+  if (!ids.length) for (const t of rawTasks) if (t.task_id) ids.push(String(t.task_id));
+  const seen = new Set();
+  const tasks = [];
+  for (const tid of ids) {
+    if (seen.has(tid)) continue;
+    seen.add(tid);
+    const t = byId.get(tid);
+    if (t) tasks.push(normalizeArchTask(t, archStr(r.module_id, "")));
+    else {
+      tasks.push(normalizeArchTask({ task_id: tid, title: tid, state: "MISSING", state_zh: "未找到" }, archStr(r.module_id, "")));
+    }
+  }
+  const total = tasks.length;
+  const done = tasks.filter((t) => t.done).length;
+  const running = tasks.filter((t) => t.in_flight).length;
+  const failed = tasks.filter((t) => t.failed).length;
+  const blocked = tasks.filter((t) => t.blocked).length;
+  const descoped = tasks.filter((t) => t.descoped).length;
+  let state = archStateKey(r.state);
+  if (!["DONE", "ACTIVE", "PARTIAL", "PENDING", "EMPTY"].includes(state)) {
+    state = archDeriveModuleState(total, done, running, failed, 0);
+  }
+  let progress = Number(r.progress_pct);
+  if (!Number.isFinite(progress)) progress = total ? Math.round((done / total) * 100) : 0;
+  const module_id = archStr(r.module_id, `M${String(index + 1).padStart(2, "0")}`);
+  // 后端 architecture 视图给 group_ids:[...] + group_status:{gid: status}；旧/手写数据可能给 groups:[{group_id}]。
+  // 两者都兼容，并在缺失时从任务自身的 group_id 兜底，保证模块卡片能显示真实执行组而不是误报「未入执行组」。
+  const rawGroups = archArr(r.groups).map((g) => (typeof g === "string" ? g : archStr(g && g.group_id, ""))).filter(Boolean);
+  const rawGroupIds = archArr(r.group_ids).map(String).filter(Boolean);
+  const taskGroups = tasks.map((t) => t.group_id).filter(Boolean);
+  const groupIds = Array.from(new Set([...rawGroups, ...rawGroupIds, ...taskGroups]));
+  const gsMap = r.group_status && typeof r.group_status === "object" && !Array.isArray(r.group_status) ? r.group_status : {};
+  const liveGroups = groupIds.filter((gid) => ARCH_ACTIVE_GROUP_STATUS.has(String(gsMap[gid] || "").toUpperCase()));
+  const groupStatusText = typeof r.group_status === "string" ? r.group_status : "";
+  const xintegrIds = archArr(r.xintegr_ids).map(String).filter(Boolean);
+  return {
+    module_id,
+    title: archStr(r.title, module_id),
+    gdd_ref: archStr(r.gdd_ref, ""),
+    pillar: archStr(r.pillar, ""),
+    priority: archStr(r.priority, ""),
+    core: r.core === true,
+    summary: archStr(r.summary, ""),
+    state,
+    total,
+    done,
+    running,
+    failed,
+    blocked,
+    descoped,
+    progress_pct: archClamp(Math.round(progress), 0, 100),
+    task_ids: tasks.map((t) => t.task_id),
+    tasks,
+    groups: groupIds,
+    group_ids: groupIds,
+    live_groups: liveGroups,
+    group_status: groupStatusText,
+    group_status_map: gsMap,
+    xintegr_ids: xintegrIds,
+    // v6.2 模块顺序/波次（只读投影；旧后端缺失时由前端按依赖兜底推导）。
+    plan_index: Number.isFinite(Number(r.plan_index)) ? Number(r.plan_index) : index,
+    wave: Number.isFinite(Number(r.wave)) ? Math.max(0, Math.floor(Number(r.wave))) : null,
+    wave_label: archStr(r.wave_label, ""),
+    order: Number.isFinite(Number(r.order)) && Number(r.order) > 0 ? Math.floor(Number(r.order)) : null,
+    module_depends_on: archArr(r.module_depends_on).map(String).filter(Boolean),
+    module_blocks: archArr(r.module_blocks).map(String).filter(Boolean),
+    cyclic: r.cyclic === true,
+    task_order: archArr(r.task_order).map(String).filter(Boolean),
+    task_batches: archArr(r.task_batches).filter((b) => b && typeof b === "object").map((b) => ({ seq: Number(b.seq) || 1, label: archStr(b.label, ""), task_ids: archArr(b.task_ids).map(String), parallel: b.parallel === true })),
+    raw: r,
+  };
+}
+
+function normalizeArchXintegr(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const node_id = archStr(r.node_id, `XINTEG-${index + 1}`);
+  const triggers = archArr(r.triggers).filter((t) => t && typeof t === "object").map((t) => ({
+    task_id: archStr(t.task_id, ""),
+    title: archStr(t.title, ""),
+    state: archStateKey(t.state),
+    done: t.done === true || archStateKey(t.state) === "SUCCEEDED",
+  }));
+  const state = archStateKey(r.state);
+  return {
+    node_id,
+    title: archStr(r.title, node_id),
+    module_ids: archArr(r.module_ids).map(String).filter(Boolean),
+    canonical_module_ids: [],
+    trigger_task_ids: archArr(r.trigger_task_ids).map(String).filter(Boolean),
+    triggers,
+    state,
+    state_zh: archStr(r.state_zh, state),
+    status_zh: archStr(r.status_zh, state),
+    symbols: archArr(r.symbols).map(String),
+    checks: archArr(r.checks).map(String),
+    rationale: archStr(r.rationale, ""),
+    depends_on: archArr(r.depends_on).map(String),
+    group_id: r.group_id === null || r.group_id === undefined || r.group_id === "" ? null : String(r.group_id),
+    gdd_refs: archArr(r.gdd_refs).map(String),
+    total: archNum(r.total, 0),
+    done: archNum(r.done, 0),
+    running: archNum(r.running, 0),
+    failed: archNum(r.failed, 0),
+    raw: r,
+  };
+}
+
+function normalizeArchLink(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const kind = archStr(r.kind, "dependency").toLowerCase() || "dependency";
+  const status = ["satisfied", "pending", "blocked", "unknown"].includes(String(r.status || "")) ? String(r.status) : "unknown";
+  return {
+    link_id: archStr(r.link_id, `XL-${String(index + 1).padStart(3, "0")}`),
+    from_task: archStr(r.from_task, ""),
+    to_task: archStr(r.to_task, ""),
+    from_module: archStr(r.from_module, ""),
+    to_module: archStr(r.to_module, ""),
+    kind,
+    symbols: archArr(r.symbols).map(String),
+    rationale: archStr(r.rationale, ""),
+    hard: r.hard === true || (r.hard !== false && kind === "dependency"),
+    status,
+    status_zh: archStr(r.status_zh, ARCH_LINK_STATUS_LABEL[status] || status),
+    from_state: archStr(r.from_state, "MISSING"),
+    to_state: archStr(r.to_state, "MISSING"),
+  };
+}
+
+function normalizeArchProposal(raw, index) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const status = ["pending", "approved", "rejected"].includes(String(r.status || "")) ? String(r.status) : "pending";
+  const changes = archArr(r.changes).filter((c) => c && typeof c === "object").map((c) => ({
+    task_id: archStr(c.task_id, ""),
+    from_tier: archTier(c.from_tier),
+    to_tier: archTier(c.to_tier),
+    reason: archStr(c.reason || c.note || c.rationale || c.detail, ""),
+    hours_factor: c.hours_factor === null || c.hours_factor === undefined ? null : c.hours_factor,
+  }));
+  const taskIds = Array.from(new Set([...archArr(r.task_ids).map(String), ...changes.map((c) => c.task_id)].filter(Boolean)));
+  return {
+    proposal_id: archStr(r.proposal_id, `PROP-${String(index + 1).padStart(3, "0")}`),
+    status,
+    status_zh: archStr(r.status_zh, ARCH_PROPOSAL_STATUS_LABEL[status] || status),
+    changes,
+    task_ids: taskIds,
+    change_count: changes.length,
+    authorization: archStr(r.authorization, ""),
+    rationale: archStr(r.rationale || r.reason || r.summary || "", ""),
+  };
+}
+
+function resolveArchModuleId(arch, ref) {
+  const s = archStr(ref, "");
+  if (!s || !arch || !Array.isArray(arch.modules)) return "";
+  const hit = arch.modules.find((m) => m.module_id === s || (m.gdd_ref && m.gdd_ref === s));
+  return hit ? hit.module_id : "";
+}
+
+function archXintegrModuleIds(arch, x) {
+  const out = [];
+  const push = (id) => { if (id && !out.includes(id)) out.push(id); };
+  for (const ref of archArr(x.module_ids)) push(resolveArchModuleId(arch, ref));
+  for (const ref of archArr(x.canonical_module_ids)) push(resolveArchModuleId(arch, ref));
+  if (arch && Array.isArray(arch.modules)) {
+    for (const tid of archArr(x.trigger_task_ids)) {
+      const mod = arch.modules.find((m) => m.task_ids.includes(tid));
+      if (mod) push(mod.module_id);
+    }
+  }
+  return out;
+}
+
+function archLegacyNodes(arch) {
+  const xIds = new Set(archArr(arch.xintegr).map((x) => x.node_id));
+  return archArr(arch.unassigned).filter((t) => !xIds.has(t.task_id));
+}
+
+/* ======================================================================
+ * v6 架构规划（planning）占位 / 自动触发 / 轮询状态机
+ * ----------------------------------------------------------------------
+ * 后端契约：GET /api/projects/{pid}/topology 响应新增兄弟键 planning（不在 architecture 内）：
+ *   { status: "ready"|"planning"|"missing"|"failed", planning: bool, architecture_enabled: bool,
+ *     can_generate: bool, error: string|null, backfill_mode: "full"|"visual_only"|null,
+ *     source, fallback_reason, model, provider, mode, started_at, finished_at }
+ * 触发：POST /api/projects/{pid}/architecture/plan，body {} 或 {force:true}，返回同形状 planning。
+ * 行为：
+ *   ready + architecture       → 正常渲染模块化 DAG；backfill_mode=visual_only 时顶部只读横幅。
+ *   missing + can_generate     → 自动 POST 一次（按 pid 去重）→ 轮询 topology（2.5s）→ ready/failed。
+ *   planning                   → 加载占位 + 轮询。
+ *   failed                     → 错误信息 + 「重试规划」（POST {force:true}）。
+ *   missing + !can_generate    → 回退旧拓扑 + 提示“模块化架构规划未启用（dag_architect.mode=off）”。
+ *   旧后端没有 planning 键      → 保持原行为，静默回退旧拓扑（legacy）。
+ * 只读前端状态，不写 session；不调用除 planning 契约以外的接口。
+ * ====================================================================== */
+
+function normalizePlanning(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const statusRaw = archStr(raw.status, "missing");
+  const status = ["ready", "planning", "missing", "failed"].includes(statusRaw) ? statusRaw : "missing";
+  const backfill = archStr(raw.backfill_mode, "");
+  const optStr = (v) => (v == null || v === "" ? null : String(v));
+  return {
+    status,
+    planning: raw.planning === true || status === "planning",
+    architecture_enabled: raw.architecture_enabled !== false,
+    can_generate: raw.can_generate === true,
+    error: optStr(raw.error),
+    backfill_mode: backfill === "full" || backfill === "visual_only" ? backfill : null,
+    source: optStr(raw.source),
+    fallback_reason: optStr(raw.fallback_reason),
+    model: optStr(raw.model),
+    provider: optStr(raw.provider),
+    mode: optStr(raw.mode),
+    started_at: optStr(raw.started_at),
+    finished_at: optStr(raw.finished_at),
+  };
+}
+
+function archIsVisualOnly(arch, planning) {
+  return Boolean(
+    (planning && planning.backfill_mode === "visual_only") ||
+      (arch && (arch.backfill_mode === "visual_only" || arch.backfill === "visual_only" || arch.backfill === true || arch.executable === false))
+  );
+}
+
+// 纯函数：决定架构视图此刻应显示什么。返回 { kind, title, detail, error?, readonly, planning }。
+// kind: architecture | legacy | disabled | auto | triggering | planning | loading | failed
+function resolveArchPlanUi(arch, planning, opts) {
+  const o = opts || {};
+  const inflight = Boolean(o.inflight);
+  const error = o.error ? String(o.error) : "";
+  const autoAttempted = Boolean(o.autoAttempted);
+  const readonly = archIsVisualOnly(arch, planning);
+  if (arch) return { kind: "architecture", readonly, planning: planning || null };
+  if (!planning) return { kind: "legacy", planning: null };
+  const status = planning.status;
+  if (error) {
+    return {
+      kind: "failed",
+      title: ARCH_PLAN_TEXT.failedTitle,
+      detail: "规划请求未成功；可点击「重试规划」再次尝试，或等待页面自动重试。",
+      error,
+      readonly: false,
+      planning,
+      canRetry: true,
+      autoAttempted,
+    };
+  }
+  if (inflight) {
+    return {
+      kind: "triggering",
+      title: status === "failed" ? ARCH_PLAN_TEXT.retrigger : ARCH_PLAN_TEXT.auto,
+      detail: ARCH_PLAN_TEXT.planningSub,
+      readonly: false,
+      planning,
+    };
+  }
+  if (planning.planning || status === "planning") {
+    return { kind: "planning", title: ARCH_PLAN_TEXT.planning, detail: ARCH_PLAN_TEXT.planningSub, readonly: false, planning };
+  }
+  if (status === "failed") {
+    const errText = planning.error || ARCH_PLAN_TEXT.failedFallback;
+    return {
+      kind: "failed",
+      title: ARCH_PLAN_TEXT.failedTitle,
+      detail: "LLM 架构规划未产出可用结果；可查看错误后点击「重试规划」。",
+      error: errText,
+      readonly: false,
+      planning,
+      canRetry: true,
+      autoAttempted,
+    };
+  }
+  if (status === "ready") {
+    return {
+      kind: "loading",
+      title: ARCH_PLAN_TEXT.loading,
+      detail: "规划已完成，architecture 字段可能稍后随 /topology 返回；正在等待下一次刷新。",
+      readonly: false,
+      planning,
+    };
+  }
+  if (status === "missing" && planning.can_generate) {
+    return {
+      kind: "auto",
+      title: autoAttempted ? ARCH_PLAN_TEXT.retrigger : ARCH_PLAN_TEXT.auto,
+      detail: autoAttempted
+        ? "已触发过自动规划；若长时间无结果，可点击「重新触发规划」再次请求。"
+        : ARCH_PLAN_TEXT.planningSub,
+      readonly: false,
+      planning,
+      autoAttempted,
+    };
+  }
+  // missing && !can_generate：架构规划被关闭（dag_architect.mode=off）。
+  return {
+    kind: "disabled",
+    title: ARCH_PLAN_TEXT.disabled,
+    detail: "当前项目没有 architecture_plan，且架构规划被关闭；已回退旧版拓扑视图。",
+    readonly: false,
+    planning,
+  };
+}
+
+function archPlanMetaHtml(planning) {
+  const p = planning || {};
+  const bits = [];
+  if (p.model) bits.push(`模型 <b>${esc(p.model)}</b>`);
+  if (p.provider) bits.push(`提供方 <b>${esc(p.provider)}</b>`);
+  if (p.mode) bits.push(`模式 <b>${esc(p.mode)}</b>`);
+  if (p.source) bits.push(`来源 <b>${esc(p.source)}</b>`);
+  if (p.started_at) bits.push(`开始 <b>${esc(p.started_at)}</b>`);
+  if (!bits.length) return "";
+  return `<div class="arch-plan-meta" data-arch-plan-meta>${bits.join('<span class="arch-plan-meta-sep">·</span>')}</div>`;
+}
+
+// 旧项目规划中 / 失败 / 待触发的 DAG 区域占位卡片。
+function buildArchPlanStateHtml(ui) {
+  if (!ui || typeof ui !== "object") return "";
+  const kind = ui.kind || "legacy";
+  const planning = ui.planning || {};
+  const busy = kind === "triggering" || kind === "planning" || kind === "loading" || kind === "auto";
+  const cls = kind === "failed" ? "is-failed" : busy ? "is-busy" : "";
+  let html = `<div class="arch-plan-state arch-plan-${esc(kind)} ${cls}" data-arch-plan-state="${esc(kind)}" role="status" aria-live="polite">`;
+  html += `<div class="arch-plan-card">`;
+  html += `<div class="arch-plan-icon" aria-hidden="true">${kind === "failed" ? "!" : '<span class="arch-plan-spinner"></span>'}</div>`;
+  html += `<div class="arch-plan-body">`;
+  html += `<div class="arch-plan-title">${esc(ui.title || "")}</div>`;
+  if (ui.detail) html += `<div class="arch-plan-detail">${esc(ui.detail)}</div>`;
+  html += archPlanMetaHtml(planning);
+  if (kind === "failed") {
+    html += `<div class="arch-plan-error" data-arch-plan-error>${esc(ui.error || ui.detail || ARCH_PLAN_TEXT.failedFallback)}</div>`;
+    html += `<div class="arch-plan-actions"><button type="button" class="arch-plan-retry" data-arch-plan-retry="force" title="重新请求 LLM 架构规划">重试规划</button><span class="arch-plan-action-tip">将携带 {"force": true} 重新请求 POST /architecture/plan</span></div>`;
+  } else if (kind === "auto" && ui.autoAttempted) {
+    html += `<div class="arch-plan-actions"><button type="button" class="arch-plan-retry" data-arch-plan-retry="auto" title="再次触发架构规划（force:false）">重新触发规划</button><span class="arch-plan-action-tip">将再次请求 POST /architecture/plan</span></div>`;
+  }
+  if (kind === "auto" || kind === "triggering" || kind === "planning") {
+    html += `<div class="arch-plan-wait">正在等待架构规划返回：页面每 ${Math.round(ARCH_PLAN_POLL_MS / 1000)} 秒自动刷新一次 topology，就绪后自动切换到模块化 DAG。</div>`;
+  }
+  html += `</div></div></div>`;
+  return html;
+}
+
+// 架构规划被关闭（mode=off）时的回退提示，拼接在旧拓扑 HTML 之前。
+function buildArchPlanNoticeHtml(ui) {
+  const planning = (ui && ui.planning) || {};
+  const mode = planning.mode ? `（当前 mode=${esc(planning.mode)}）` : "";
+  return `<div class="arch-plan-notice" data-arch-plan-state="disabled" role="status">
+    <span class="arch-plan-notice-badge">提示</span>
+    <span class="arch-plan-notice-text"><b>${esc(ARCH_PLAN_TEXT.disabled)}</b><span class="arch-plan-notice-sub">当前项目没有 architecture_plan${mode}，架构视图已回退旧版拓扑；如需模块化 DAG，请在配置中启用 LLM 架构规划后重新加载。</span></span>
+  </div>`;
+}
+
+// 旧项目在途补齐（backfill_mode=visual_only）时的只读诊断横幅，插入架构视图顶部。
+function buildArchReadonlyBannerHtml() {
+  return `<div class="arch-readonly-banner" role="status" data-arch-readonly="visual_only"><span class="arch-readonly-badge">只读诊断视图</span><span class="arch-readonly-text">${esc(ARCH_PLAN_TEXT.readonly)}</span></div>`;
+}
+
+// 切换项目时调用：停掉旧项目的轮询并清空归属旧项目的 planning/error（autoAttempted / inflight 按 pid 保留）。
+function archPlanActivateProject(pid) {
+  const next = pid || null;
+  if (archPlanState.pid === next) return;
+  archPlanStopPoll();
+  archPlanState.pid = next;
+  archPlanState.planning = null;
+  archPlanState.error = null;
+}
+
+// refreshSession 拉到 topology 后调用：把兄弟键 planning 同步进前端状态（没有该键 → null → legacy 回退）。
+function archPlanSyncTopology(topo) {
+  const raw = topo && typeof topo === "object" ? topo.planning : null;
+  const planning = normalizePlanning(raw);
+  archPlanState.planning = planning;
+  if (planning && (planning.planning || planning.status === "ready" || planning.status === "failed")) {
+    archPlanState.error = null;
+  }
+}
+
+function archPlanCurrentUi() {
+  const planning = archPlanState.planning;
+  const arch = normalizeArchitecture(topologyMeta, sessionData);
+  const pid = currentProjectId;
+  const ui = resolveArchPlanUi(arch, planning, {
+    inflight: pid ? archPlanState.inflight.has(pid) : false,
+    error: archPlanState.error,
+    autoAttempted: pid ? archPlanState.autoAttempted.has(pid) : false,
+  });
+  return { arch, ui, planning };
+}
+
+function archPlanRenderCurrent() {
+  if (typeof document === "undefined" || !sessionData) return;
+  if (dagViewMode !== "architecture") return;
+  renderDagView();
+}
+
+function archPlanStopPoll() {
+  if (archPlanState.pollTimer != null) {
+    try {
+      archPlanDeps.clearTimer(archPlanState.pollTimer);
+    } catch {
+      /* ignore */
+    }
+  }
+  archPlanState.pollTimer = null;
+  archPlanState.pollRunning = false;
+  archPlanState.pollPid = null;
+  archPlanState.pollTicks = 0;
+  archPlanState.pollGen += 1;
+}
+
+// 每 ARCH_PLAN_POLL_MS 调一次 refresh()（浏览器里是 refreshSession），直到 architecture 出现 / failed / 超时。
+// 轮询用代数（pollGen）失效：切项目、手动停止后旧定时器回调直接返回，不会串项目。
+function archPlanEnsurePoll(pid) {
+  if (!pid || pid !== currentProjectId || archPlanState.pid !== pid) return;
+  if (archPlanState.pollPid === pid && (archPlanState.pollTimer != null || archPlanState.pollRunning)) return;
+  archPlanStopPoll();
+  archPlanState.pollPid = pid;
+  archPlanState.pollTicks = 0;
+  const gen = archPlanState.pollGen;
+  const tick = async () => {
+    archPlanState.pollTimer = null;
+    if (gen !== archPlanState.pollGen || currentProjectId !== pid) return;
+    archPlanState.pollTicks += 1;
+    if (archPlanState.pollTicks > ARCH_PLAN_POLL_MAX_TICKS) {
+      archPlanState.pollRunning = false;
+      archPlanState.pollPid = null;
+      archPlanState.error = ARCH_PLAN_TEXT.timeout;
+      archPlanRenderCurrent();
+      return;
+    }
+    archPlanState.pollRunning = true;
+    try {
+      await archPlanDeps.refresh();
+    } catch {
+      // 轮询失败不立刻报错：后台规划可能仍在进行，下一拍继续；占位由 render 驱动。
+    }
+    if (gen !== archPlanState.pollGen || currentProjectId !== pid) return;
+    archPlanState.pollRunning = false;
+    const planning = archPlanState.planning;
+    const arch = normalizeArchitecture(topologyMeta, sessionData);
+    const keep =
+      !arch &&
+      !archPlanState.error &&
+      Boolean(planning) &&
+      (planning.planning ||
+        planning.status === "planning" ||
+        planning.status === "ready" ||
+        (planning.status === "missing" && planning.can_generate && archPlanState.autoAttempted.has(pid)));
+    if (keep) {
+      archPlanState.pollTimer = archPlanDeps.setTimer(tick, ARCH_PLAN_POLL_MS);
+    } else {
+      archPlanState.pollPid = null;
+      archPlanState.pollTicks = 0;
+    }
+    archPlanRenderCurrent();
+  };
+  archPlanState.pollTimer = archPlanDeps.setTimer(tick, ARCH_PLAN_POLL_MS);
+}
+
+// refreshSession 末尾调用：按最新 planning 决定是否自动触发、继续轮询或停止。
+function archPlanAfterRefresh(pid) {
+  if (!pid || pid !== currentProjectId) return;
+  if (archPlanState.pid !== pid) return;
+  const planning = archPlanState.planning;
+  const arch = normalizeArchitecture(topologyMeta, sessionData);
+  if (arch || !planning || archPlanState.error) {
+    archPlanStopPoll();
+    return;
+  }
+  if (planning.planning || planning.status === "planning") {
+    archPlanEnsurePoll(pid);
+    return;
+  }
+  if (planning.status === "failed") {
+    archPlanStopPoll();
+    return;
+  }
+  if (planning.status === "ready") {
+    // 规划已完成但 architecture 尚未随本次 topology 返回：下一拍 topology 应带上。
+    archPlanEnsurePoll(pid);
+    return;
+  }
+  if (planning.status === "missing" && planning.can_generate) {
+    if (!archPlanState.autoAttempted.has(pid) && !archPlanState.inflight.has(pid)) {
+      archPlanState.autoAttempted.add(pid);
+      archPlanTrigger(pid, { force: false });
+    } else {
+      archPlanEnsurePoll(pid);
+    }
+    return;
+  }
+  archPlanStopPoll();
+}
+
+// POST /api/projects/{pid}/architecture/plan。同一 pid 只允许一个在途请求。
+async function archPlanTrigger(pid, opts) {
+  const o = opts || {};
+  if (!pid || pid !== currentProjectId || archPlanState.pid !== pid) return null;
+  if (archPlanState.inflight.has(pid)) return null;
+  archPlanState.inflight.add(pid);
+  archPlanState.error = null;
+  archPlanRenderCurrent();
+  let resp = null;
+  try {
+    resp = await archPlanDeps.post(`/api/projects/${encodeURIComponent(pid)}/architecture/plan`, { force: Boolean(o.force) });
+    if (pid !== currentProjectId) return resp;
+    const next = normalizePlanning(resp);
+    if (next) {
+      archPlanState.planning = next;
+      if (topologyMeta && typeof topologyMeta === "object") topologyMeta.planning = resp;
+    }
+    if (!next || next.planning || next.status === "planning") {
+      archPlanEnsurePoll(pid);
+    } else if (next.status === "ready") {
+      // 规划非常快：POST 直接返回 ready，立刻刷新 topology 取 architecture。
+      archPlanState.inflight.delete(pid);
+      try {
+        await archPlanDeps.refresh();
+      } catch {
+        /* 下一次轮询/刷新再取 */
+      }
+      if (pid !== currentProjectId) return resp;
+      if (!normalizeArchitecture(topologyMeta, sessionData)) archPlanEnsurePoll(pid);
+      return resp;
+    } else if (next.status === "missing" && next.can_generate) {
+      archPlanEnsurePoll(pid);
+    } else {
+      archPlanStopPoll();
+    }
+  } catch (err) {
+    if (pid === currentProjectId && archPlanState.pid === pid) {
+      archPlanState.error = String((err && err.message) || "架构规划请求失败");
+      archPlanStopPoll();
+    }
+  } finally {
+    archPlanState.inflight.delete(pid);
+    if (pid === currentProjectId) archPlanRenderCurrent();
+  }
+  return resp;
+}
+
+// 「重试规划」按钮：force=true → POST {force:true}；auto=true → POST {force:false}。
+function archPlanRetry(pid, force) {
+  if (!pid || pid !== currentProjectId || archPlanState.pid !== pid) return null;
+  if (archPlanState.inflight.has(pid)) return null;
+  if (force) archPlanState.autoAttempted.add(pid);
+  archPlanState.error = null;
+  return archPlanTrigger(pid, { force: Boolean(force) });
+}
+
+function bindArchPlanActions(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return;
+  root.querySelectorAll("[data-arch-plan-retry]").forEach((btn) => {
+    if (btn.__archPlanBound) return;
+    btn.__archPlanBound = true;
+    btn.addEventListener("click", () => {
+      const mode = btn.getAttribute("data-arch-plan-retry") === "force" ? "force" : "auto";
+      const pid = currentProjectId;
+      if (!pid) return;
+      archPlanRetry(pid, mode === "force");
+    });
+  });
+}
+
+// node 单测用：注入当前项目/拓扑/session/视图模式与状态（浏览器不使用）。
+function archPlanTestSetContext(patch) {
+  const p = patch || {};
+  if (p.resetTimers) archPlanStopPoll();
+  if ("projectId" in p) currentProjectId = p.projectId;
+  if ("topologyMeta" in p) topologyMeta = p.topologyMeta;
+  if ("sessionData" in p) sessionData = p.sessionData;
+  if ("dagViewMode" in p) dagViewMode = p.dagViewMode;
+  if ("planning" in p) archPlanState.planning = normalizePlanning(p.planning);
+  if ("pid" in p) archPlanState.pid = p.pid;
+  if ("error" in p) archPlanState.error = p.error;
+  if ("autoAttempted" in p) archPlanState.autoAttempted = new Set(p.autoAttempted || []);
+  if ("inflight" in p) archPlanState.inflight = new Set(p.inflight || []);
+}
+
+// 数据来源：GET /api/projects/{pid}/topology 响应体——本项目读取 topologyMeta.architecture
+// （即接口返回的 data.architecture，arch-view/v1）；旧项目没有该字段时返回 null 回退旧视图。
+function normalizeArchitecture(topologyMeta, sessionData) {
+  const raw = topologyMeta && typeof topologyMeta === "object" ? topologyMeta.architecture : null;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawModules = archArr(raw.modules).filter((m) => m && typeof m === "object");
+  if (!rawModules.length) return null;
+
+  const modules = [];
+  const usedIds = new Set();
+  rawModules.forEach((rm, i) => {
+    const mod = normalizeArchModule(rm, i);
+    let mid = mod.module_id;
+    let n = 2;
+    while (usedIds.has(mid)) { mid = `${mod.module_id}-${n}`; n += 1; }
+    usedIds.add(mid);
+    mod.module_id = mid;
+    mod.tasks.forEach((t) => { t.module_id = mid; });
+    modules.push(mod);
+  });
+
+  const xintegr = archArr(raw.xintegr).filter((x) => x && typeof x === "object").map(normalizeArchXintegr).filter((x) => x.node_id);
+  const crossLinks = archArr(raw.cross_links).filter((l) => l && typeof l === "object").map(normalizeArchLink).filter((l) => l.from_task || l.to_task);
+  const unassigned = archArr(raw.unassigned).filter((t) => t && typeof t === "object").map((t) => normalizeArchTask(t, null));
+
+  // 防御：实时 session 里存在、但视图任何位置都没放的任务，补进兼容节点，绝不丢任务。
+  if (sessionData && sessionData.tasks && typeof sessionData.tasks === "object") {
+    const seen = new Set();
+    for (const m of modules) for (const t of m.tasks) seen.add(t.task_id);
+    for (const t of unassigned) seen.add(t.task_id);
+    for (const x of xintegr) seen.add(x.node_id);
+    for (const tid of Object.keys(sessionData.tasks)) {
+      if (seen.has(tid)) continue;
+      const live = sessionData.tasks[tid] || {};
+      const isX = String(tid).toUpperCase().startsWith("XINTEG") || String(live.kind || "").toUpperCase() === "XINTEG";
+      unassigned.push(normalizeArchTask({
+        task_id: tid, title: live.title || tid, kind: live.kind || "", role: live.role || "",
+        priority: live.priority || "", state: live.state || "PENDING", depends_on: live.depends_on || [],
+        estimate_hours: live.estimate_hours, gdd_ref: live.gdd_ref, dev_stage: live.dev_stage,
+        is_xintegr: isX,
+        group_id: live.group_id || null, quality_tier: live.quality_tier || "Q3",
+      }, null));
+    }
+  }
+
+  // 联调节点 → 规范模块（module_id 或 gdd_ref 引用都能解析；再按触发器任务归属补充）
+  for (const x of xintegr) {
+    x.canonical_module_ids = archXintegrModuleIds({ modules }, x);
+    if (!x.triggers.length) {
+      x.triggers = x.trigger_task_ids.map((tid) => {
+        const live = sessionData && sessionData.tasks ? sessionData.tasks[tid] : null;
+        return {
+          task_id: tid, title: live ? String(live.title || "") : "",
+          state: live ? archStateKey(live.state) : "MISSING",
+          done: Boolean(live && (archStateKey(live.state) === "SUCCEEDED" || (live.skip && live.skip.waiver === true))),
+        };
+      });
+    }
+    x.total = x.trigger_task_ids.length;
+    x.done = x.triggers.filter((t) => t.done).length;
+    x.running = x.triggers.filter((t) => ARCH_IN_FLIGHT.has(t.state)).length;
+    x.failed = x.triggers.filter((t) => t.state === "FAILED").length;
+  }
+  for (const m of modules) {
+    const hit = xintegr
+      .filter((x) => x.canonical_module_ids.includes(m.module_id) || x.trigger_task_ids.some((tid) => m.task_ids.includes(tid)))
+      .map((x) => x.node_id);
+    m.xintegr_ids = Array.from(new Set([...m.xintegr_ids, ...hit]));
+  }
+
+  // v6.2：只读顺序投影（波次/模块内批次）。后端 /topology 已给 ordering 时直接沿用；
+  // 旧后端或手工 fixture 缺失时按「任务跨模块 depends_on + 硬 dependency 关联」兜底推导。
+  const ordering = applyArchOrdering(modules, crossLinks, raw.ordering || null);
+
+  const allTasks = [...modules.flatMap((m) => m.tasks), ...unassigned];
+
+  // 质量档：后端给出 tiers；缺失时按任务 quality_tier 反推。
+  const rawTiers = raw.tiers && typeof raw.tiers === "object" ? raw.tiers : {};
+  const tiers = {};
+  for (const tier of ARCH_TIER_ORDER) {
+    const pool = allTasks.filter((t) => t.quality_tier === tier).map((t) => t.task_id);
+    const rt = rawTiers[tier] && typeof rawTiers[tier] === "object" ? rawTiers[tier] : null;
+    const rawIds = rt ? archArr(rt.task_ids).map(String) : [];
+    const rawCount = rt && Number.isFinite(Number(rt.count)) ? Number(rt.count) : null;
+    const count = rawCount === null ? pool.length : rawCount;
+    const ids = Array.from(new Set([...pool, ...rawIds]));
+    // 借 tiers.task_ids 修正任务上的档位标记（弱数据兜底）
+    for (const tid of ids) {
+      const t = allTasks.find((x) => x.task_id === tid);
+      if (t && t.quality_tier === "Q3" && tier !== "Q3") {
+        t.quality_tier = tier;
+        t.quality_tier_label = ARCH_TIER_LABEL[tier];
+        t.descoped = true;
+      }
+    }
+    tiers[tier] = {
+      tier,
+      label: (rt && archStr(rt.label, ARCH_TIER_LABEL[tier])) || ARCH_TIER_LABEL[tier],
+      count,
+      task_ids: ids,
+    };
+  }
+
+  const rawDesc = raw.descoping && typeof raw.descoping === "object" ? raw.descoping : {};
+  const proposals = archArr(rawDesc.proposals).map(normalizeArchProposal);
+  const pendingProposals = proposals.filter((p) => p.status === "pending");
+  const descopedTasks = allTasks.filter((t) => t.descoped);
+  const descopedCountRaw = Number(rawDesc.descoped_count);
+  const descopedCount = Number.isFinite(descopedCountRaw) ? descopedCountRaw : descopedTasks.length;
+  const pendingRaw = Number(rawDesc.pending_count);
+  const pendingCount = Number.isFinite(pendingRaw) ? pendingRaw : pendingProposals.length;
+  const descoping = {
+    active: rawDesc.active === true || descopedCount > 0 || proposals.length > 0 || Object.keys(rawDesc).length > 0,
+    descoped_count: descopedCount,
+    pending_count: pendingCount,
+    proposals,
+    summary: rawDesc.summary && typeof rawDesc.summary === "object" ? rawDesc.summary : {},
+    tiers: rawDesc.tiers && typeof rawDesc.tiers === "object" ? rawDesc.tiers : {},
+  };
+
+  const arbitration = archArr(raw.arbitration).filter((a) => a && typeof a === "object").map((a) => ({
+    participants: archArr(a.participants).map(String),
+    module_ids: archArr(a.module_ids).map(String),
+    constraint: archStr(a.constraint, ""),
+    source: archStr(a.source, ""),
+  }));
+
+  const xintegrDone = xintegr.filter((x) => x.state === "SUCCEEDED").length;
+  const stats = {
+    modules_total: modules.length,
+    modules_done: modules.filter((m) => m.state === "DONE").length,
+    modules_active: modules.filter((m) => m.state === "ACTIVE").length,
+    modules_partial: modules.filter((m) => m.state === "PARTIAL").length,
+    modules_pending: modules.filter((m) => m.state === "PENDING").length,
+    modules_empty: modules.filter((m) => m.state === "EMPTY").length,
+    tasks_total: allTasks.length,
+    tasks_done: allTasks.filter((t) => t.done).length,
+    tasks_running: allTasks.filter((t) => t.in_flight).length,
+    tasks_failed: allTasks.filter((t) => t.failed).length,
+    xintegr_total: xintegr.length,
+    xintegr_done: xintegrDone,
+    descoped_tasks: descopedCount,
+    unassigned_total: unassigned.length,
+    missing_tasks: [...modules.flatMap((m) => m.tasks), ...unassigned].filter((t) => t.state === "MISSING").length,
+    cross_link_count: crossLinks.length,
+    arbitration_count: arbitration.length,
+  };
+
+  return {
+    schema_version: archStr(raw.schema_version, "arch-view/v1"),
+    source: archStr(raw.source, "unknown"),
+    arch_schema_version: archStr(raw.arch_schema_version, ""),
+    // 后端拓扑投影：legacy 回填视图 executable=False（只读诊断）；真实/LLM 规划 True。
+    executable: typeof raw.executable === "boolean" ? raw.executable : null,
+    backfill: raw.backfill === true || raw.backfill === "visual_only" || archStr(raw.backfill_mode, "") === "visual_only",
+    // 旧项目在途补齐标记来自 /topology 的兄弟键 planning.backfill_mode（architecture 自身同名字段兼容优先）。
+    backfill_mode:
+      archStr(raw.backfill_mode, "") ||
+      (typeof raw.backfill === "string" ? raw.backfill : "") ||
+      (topologyMeta && typeof topologyMeta.planning === "object" && topologyMeta.planning
+        ? archStr(topologyMeta.planning.backfill_mode, "")
+        : ""),
+    strategy_summary: archStr(raw.strategy_summary, ""),
+    project_id: archStr(raw.project_id, ""),
+    spec_version: archStr(raw.spec_version, ""),
+    fallback_reason: raw.fallback_reason ? String(raw.fallback_reason) : null,
+    risks: archArr(raw.risks).map(String),
+    modules,
+    unassigned,
+    xintegr,
+    cross_links: crossLinks,
+    arbitration,
+    tiers,
+    descoping,
+    stats,
+    ordering,
+  };
+}
+
+// ---------- 跨模块关联聚合 + 分层布局 + 边几何 ----------
+
+function applyArchOrdering(modules, crossLinks, rawOrdering) {
+  const mods = archArr(modules);
+  const raw = rawOrdering && typeof rawOrdering === "object" ? rawOrdering : {};
+  const planPos = new Map(mods.map((m, i) => [m.module_id, i]));
+  const taskToMod = new Map();
+  mods.forEach((m) => m.tasks.forEach((t) => taskToMod.set(t.task_id, m.module_id)));
+  const depMap = new Map();
+  const addDep = (fm, tm) => {
+    if (!fm || !tm || fm === tm || !planPos.has(fm) || !planPos.has(tm)) return;
+    depMap.set(fm + "\u0001" + tm, [fm, tm]);
+  };
+  mods.forEach((m) => m.tasks.forEach((t) => archArr(t.depends_on).forEach((d) => {
+    const dm = taskToMod.get(String(d));
+    if (dm) addDep(dm, m.module_id);
+  })));
+  for (const l of archArr(crossLinks)) {
+    // 只有硬依赖决定波次；contract / arbitration 等软关联永不参与分层。
+    if (archKindKey(l.kind) !== "dependency" || l.hard === false) continue;
+    const fm = resolveArchModuleId({ modules: mods }, l.from_module) || taskToMod.get(l.from_task);
+    const tm = resolveArchModuleId({ modules: mods }, l.to_module) || taskToMod.get(l.to_task);
+    addDep(fm, tm);
+  }
+  const deps = [...depMap.values()];
+  const cyclic = new Set(archArr(raw.cyclic_modules).map(String));
+  const rawWaves = archArr(raw.waves);
+  let waveOf = new Map();
+  for (const w of rawWaves) {
+    if (!w || typeof w !== "object") continue;
+    const wn = Number.isFinite(Number(w.wave)) ? Math.max(0, Number(w.wave)) : 0;
+    for (const mid of archArr(w.module_ids)) {
+      const rm = resolveArchModuleId({ modules: mods }, mid);
+      if (rm) waveOf.set(rm, wn);
+    }
+  }
+  if (!waveOf.size || mods.some((m) => !waveOf.has(m.module_id))) {
+    mods.forEach((m) => { if (Number.isFinite(m.wave)) waveOf.set(m.module_id, m.wave); });
+  }
+  if (!waveOf.size || mods.some((m) => !waveOf.has(m.module_id))) {
+    // 前端兜底：Kahn 最长路分层；剩余节点视为循环成员，回落第 0 波（有限、不挂起）。
+    waveOf = new Map();
+    const adj = new Map(mods.map((m) => [m.module_id, []]));
+    const indeg = new Map(mods.map((m) => [m.module_id, 0]));
+    for (const [fm, tm] of deps) {
+      adj.get(fm).push(tm);
+      indeg.set(tm, (indeg.get(tm) || 0) + 1);
+    }
+    const queue = mods.filter((m) => (indeg.get(m.module_id) || 0) === 0).map((m) => m.module_id);
+    queue.sort((a, b) => planPos.get(a) - planPos.get(b));
+    const seen = new Set();
+    while (queue.length) {
+      const u = queue.shift();
+      if (seen.has(u)) continue;
+      seen.add(u);
+      for (const v of adj.get(u) || []) {
+        waveOf.set(v, Math.max(waveOf.get(v) || 0, (waveOf.get(u) || 0) + 1));
+        indeg.set(v, (indeg.get(v) || 1) - 1);
+        if (indeg.get(v) === 0) queue.push(v);
+      }
+      queue.sort((a, b) => planPos.get(a) - planPos.get(b));
+    }
+    for (const m of mods) {
+      if (!seen.has(m.module_id)) { cyclic.add(m.module_id); waveOf.set(m.module_id, 0); }
+    }
+  }
+  for (const m of mods) {
+    if (Number.isFinite(m.wave)) waveOf.set(m.module_id, m.wave);
+    if (!waveOf.has(m.module_id)) waveOf.set(m.module_id, 0);
+  }
+  const ordered = [...mods].sort((a, b) => (waveOf.get(a.module_id) || 0) - (waveOf.get(b.module_id) || 0)
+    || (planPos.get(a.module_id) - planPos.get(b.module_id)));
+  const depsIn = new Map(mods.map((m) => [m.module_id, []]));
+  const depsOut = new Map(mods.map((m) => [m.module_id, []]));
+  for (const [fm, tm] of deps) {
+    depsOut.get(fm).push(tm);
+    depsIn.get(tm).push(fm);
+  }
+  const orderRank = new Map(ordered.map((m, i) => [m.module_id, i]));
+  const sortByOrder = (a, b) => (orderRank.get(a) || 0) - (orderRank.get(b) || 0);
+  ordered.forEach((m, i) => {
+    const wave = waveOf.get(m.module_id) || 0;
+    m.plan_index = Number.isFinite(m.plan_index) ? m.plan_index : planPos.get(m.module_id);
+    m.wave = wave;
+    m.wave_label = `第 ${wave + 1} 波`;
+    m.order = Number.isFinite(m.order) && m.order > 0 ? m.order : i + 1;
+    m.cyclic = Boolean(m.cyclic || cyclic.has(m.module_id));
+    m.module_depends_on = Array.from(new Set([...archArr(m.module_depends_on), ...depsIn.get(m.module_id)].map(String).filter(Boolean))).sort(sortByOrder);
+    m.module_blocks = Array.from(new Set([...archArr(m.module_blocks), ...depsOut.get(m.module_id)].map(String).filter(Boolean))).sort(sortByOrder);
+  });
+  for (const m of mods) {
+    const local = m.tasks;
+    const localIdx = new Map(local.map((t, i) => [t.task_id, i]));
+    const levels = new Map(local.map((t) => [t.task_id, 1]));
+    for (let pass = 0; pass < local.length; pass++) {
+      let changed = false;
+      for (const t of local) {
+        for (const d of archArr(t.depends_on)) {
+          if (!localIdx.has(String(d))) continue;
+          const cand = Math.min(local.length + 1, (levels.get(String(d)) || 1) + 1);
+          if (cand > (levels.get(t.task_id) || 1)) { levels.set(t.task_id, cand); changed = true; }
+        }
+      }
+      if (!changed) break;
+    }
+    local.forEach((t, i) => {
+      const deps2 = archArr(t.depends_on).map(String);
+      t.intra_depends_on = deps2.filter((d) => localIdx.has(d));
+      t.cross_depends_on = deps2.filter((d) => taskToMod.has(d) && taskToMod.get(d) !== m.module_id).map((d) => ({ task_id: d, module_id: taskToMod.get(d) }));
+      if (!Number.isFinite(t.seq) || t.seq <= 0) t.seq = levels.get(t.task_id) || 1;
+      if (!Number.isFinite(t.order) || t.order <= 0) t.order = i + 1;
+    });
+    const sortedTasks = [...local].sort((a, b) => (a.seq || 1) - (b.seq || 1) || (a.order || 0) - (b.order || 0) || (localIdx.get(a.task_id) - localIdx.get(b.task_id)));
+    m.task_order = sortedTasks.map((t) => t.task_id);
+    const batches = [];
+    for (const t of sortedTasks) {
+      let b = batches.find((x) => x.seq === (t.seq || 1));
+      if (!b) { b = { seq: t.seq || 1, label: `第 ${t.seq || 1} 批`, task_ids: [], parallel: false }; batches.push(b); }
+      b.task_ids.push(t.task_id);
+      if (b.task_ids.length > 1) b.parallel = true;
+    }
+    m.task_batches = batches;
+  }
+  const waveNums = [...new Set(mods.map((m) => m.wave))].sort((a, b) => a - b);
+  const waves = waveNums.map((w) => {
+    const list = ordered.filter((m) => m.wave === w);
+    return { wave: w, label: `第 ${w + 1} 波`, module_ids: list.map((m) => m.module_id), count: list.length };
+  });
+  return {
+    schema_version: archStr(raw.schema_version, "arch-order/v1"),
+    method: archStr(raw.method, rawWaves.length ? "dependency_waves" : "frontend_dependency_waves"),
+    source: archStr(raw.source, rawWaves.length ? "session_task_depends_on" : "task_depends_on+hard_dependency_links"),
+    waves,
+    wave_count: waves.length,
+    cyclic_modules: Array.from(cyclic).filter((id) => planPos.has(id)).sort(sortByOrder),
+    soft_links_ignored: raw.soft_links_ignored !== false,
+    note: archStr(raw.note, "波次仅由硬依赖推导；contract/arbitration 为横向关联，不改变顺序；同波模块可并行，任务批次 #n 为模块内依赖层级。"),
+  };
+}
+
+function aggregateArchLinks(arch) {
+  const groups = [];
+  const index = new Map();
+  for (const link of archArr(arch.cross_links)) {
+    const fm = resolveArchModuleId(arch, link.from_module) || resolveArchModuleId(arch, (arch.modules.find((m) => m.task_ids.includes(link.from_task)) || {}).module_id);
+    const tm = resolveArchModuleId(arch, link.to_module) || resolveArchModuleId(arch, (arch.modules.find((m) => m.task_ids.includes(link.to_task)) || {}).module_id);
+    if (!fm || !tm || fm === tm) continue;
+    const key = `${fm}→${tm}`;
+    let agg = index.get(key);
+    if (!agg) {
+      agg = {
+        id: `arch-link-${index.size + 1}`, from_module: fm, to_module: tm, links: [],
+        kinds: [], symbols: [], hard: false, count: 0, label: "", status: "unknown", status_zh: ARCH_LINK_STATUS_LABEL.unknown,
+      };
+      index.set(key, agg);
+      groups.push(agg);
+    }
+    agg.links.push(link);
+    const k = archKindKey(link.kind);
+    if (!agg.kinds.includes(k)) agg.kinds.push(k);
+    for (const s of link.symbols) if (!agg.symbols.includes(s)) agg.symbols.push(s);
+    if (link.hard) agg.hard = true;
+  }
+  for (const agg of groups) {
+    agg.count = agg.links.length;
+    agg.label = agg.kinds.join("/");
+    if (agg.links.some((l) => l.status === "blocked")) agg.status = "blocked";
+    else if (agg.links.some((l) => l.status === "pending")) agg.status = "pending";
+    else if (agg.links.every((l) => l.status === "satisfied")) agg.status = "satisfied";
+    else agg.status = "unknown";
+    agg.status_zh = ARCH_LINK_STATUS_LABEL[agg.status] || agg.status;
+  }
+  return groups;
+}
+
+function computeArchLayers(modules, aggEdges) {
+  const layers = new Map();
+  modules.forEach((m) => layers.set(m.module_id, 0));
+  const ids = new Set(modules.map((m) => m.module_id));
+  // 仅按真实依赖（dependency）分层；contract / arbitration 是横向关联，不参与层级。
+  const depEdges = archArr(aggEdges).filter((e) => e.kinds.includes("dependency") && ids.has(e.from_module) && ids.has(e.to_module) && e.from_module !== e.to_module);
+  for (let pass = 0; pass < modules.length; pass++) {
+    let changed = false;
+    for (const e of depEdges) {
+      const cand = Math.min(modules.length, (layers.get(e.from_module) || 0) + 1);
+      if (cand > (layers.get(e.to_module) || 0)) { layers.set(e.to_module, cand); changed = true; }
+    }
+    if (!changed) break;
+  }
+  return layers;
+}
+
+function archColumnCount(n) {
+  if (n <= 1) return 1;
+  if (n <= 2) return n;
+  if (n <= 4) return 2;
+  if (n <= 9) return 3;
+  return 4;
+}
+
+function archModuleHeight(mod, collapsed) {
+  const rows = collapsed || !mod.tasks.length ? ARCH_LAYOUT.collapsedH : mod.tasks.length * ARCH_LAYOUT.rowH;
+  return ARCH_CARD_BASE_H + rows;
+}
+
+function computeArchLayout(arch, opts) {
+  const o = opts || {};
+  const collapsed = o.collapsed || {};
+  const L = ARCH_LAYOUT;
+  const aggEdges = o.aggEdges || aggregateArchLinks(arch);
+  const layers = computeArchLayers(arch.modules, aggEdges);
+  const planIndex = new Map(arch.modules.map((m, i) => [m.module_id, i]));
+  const pinned = o.order && o.order.length ? o.order : null;
+  const sorted = [...arch.modules].sort((a, b) => {
+    if (pinned) {
+      const ia = pinned.indexOf(a.module_id); const ib = pinned.indexOf(b.module_id);
+      if (ia !== ib) return (ia < 0 ? 1e9 : ia) - (ib < 0 ? 1e9 : ib);
+    }
+    const wa = Number.isFinite(a.wave) ? a.wave : (layers.get(a.module_id) || 0);
+    const wb = Number.isFinite(b.wave) ? b.wave : (layers.get(b.module_id) || 0);
+    return (wa - wb)
+      || ((Number.isFinite(a.order) ? a.order : (planIndex.get(a.module_id) || 0) + 1) - (Number.isFinite(b.order) ? b.order : (planIndex.get(b.module_id) || 0) + 1))
+      || ((planIndex.get(a.module_id) || 0) - (planIndex.get(b.module_id) || 0));
+  });
+  // v6.2：按硬依赖波次分带（每个 band 内最多 3/4 列），不再把全部模块平铺成网格；
+  // 这样 BOOTSTRAP → 并行模块 → 终验/联调 的层次不会被列折行打乱。
+  const waveGroups = new Map();
+  sorted.forEach((m) => {
+    const w = Number.isFinite(m.wave) ? m.wave : (layers.get(m.module_id) || 0);
+    if (!waveGroups.has(w)) waveGroups.set(w, []);
+    waveGroups.get(w).push(m);
+  });
+  const waveKeys = [...waveGroups.keys()].sort((a, b) => a - b);
+  const maxWaveLen = waveKeys.reduce((mx, w) => Math.max(mx, waveGroups.get(w).length), 0);
+  const cols = maxWaveLen ? archColumnCount(maxWaveLen) : 1;
+  const worldW = L.padX * 2 + cols * L.cardW + (cols - 1) * L.gapX;
+  const pos = new Map();
+  const bands = [];
+  let cursorY = L.padY;
+  let modulesBottom = L.padY;
+  waveKeys.forEach((w, wi) => {
+    const group = waveGroups.get(w) || [];
+    const bandTitleY = cursorY;
+    const cardsY = bandTitleY + L.waveTitleH;
+    const rowHeights = [];
+    group.forEach((m, i) => {
+      const r = Math.floor(i / cols);
+      rowHeights[r] = Math.max(rowHeights[r] || 0, archModuleHeight(m, Boolean(collapsed[m.module_id])));
+    });
+    const rowY = [];
+    let y = cardsY;
+    for (let r = 0; r < rowHeights.length; r++) { rowY.push(y); y += rowHeights[r] + L.gapY; }
+    const bottom = rowHeights.length ? rowY[rowHeights.length - 1] + rowHeights[rowHeights.length - 1] : cardsY;
+    group.forEach((m, i) => {
+      const col = i % cols; const row = Math.floor(i / cols);
+      pos.set(m.module_id, {
+        module_id: m.module_id, x: L.padX + col * (L.cardW + L.gapX), y: rowY[row], w: L.cardW,
+        h: archModuleHeight(m, Boolean(collapsed[m.module_id])), layer: w, wave: w, col, row,
+      });
+    });
+    bands.push({
+      wave: w, label: archStr(group[0] && group[0].wave_label, `第 ${w + 1} 波`), y: bandTitleY, titleY: bandTitleY, cardsY, bottom,
+      module_ids: group.map((m) => m.module_id), count: group.length, cyclic: group.some((m) => m.cyclic === true),
+    });
+    modulesBottom = bottom;
+    if (wi < waveKeys.length - 1) cursorY = bottom + L.waveGapY;
+  });
+
+  let nextY = modulesBottom;
+  let xBand = null;
+  const xintegrRects = [];
+  const xList = archArr(arch.xintegr);
+  if (xList.length) {
+    const xCols = Math.max(1, Math.floor((worldW - L.padX * 2 + L.xGapX) / (L.xW + L.xGapX)));
+    const bandY = modulesBottom + L.bandGap;
+    const cardsY = bandY + L.bandTitleH;
+    const rows = Math.ceil(xList.length / xCols);
+    xList.forEach((x, i) => {
+      xintegrRects.push({
+        node_id: x.node_id, x: L.padX + (i % xCols) * (L.xW + L.xGapX),
+        y: cardsY + Math.floor(i / xCols) * (L.xH + L.xGapY), w: L.xW, h: L.xH,
+      });
+    });
+    xBand = { y: bandY, titleY: bandY, cardsY, cols: xCols, rows };
+    nextY = cardsY + rows * L.xH + (rows - 1) * L.xGapY;
+  }
+
+  let uBand = null;
+  const uRects = [];
+  const legacyNodes = archLegacyNodes(arch);
+  if (legacyNodes.length) {
+    const uCols = Math.max(1, Math.floor((worldW - L.padX * 2 + L.uGapX) / (L.uW + L.uGapX)));
+    const bandY = nextY + L.bandGap;
+    const cardsY = bandY + L.bandTitleH;
+    const rows = Math.ceil(legacyNodes.length / uCols);
+    legacyNodes.forEach((t, i) => {
+      uRects.push({
+        task_id: t.task_id, x: L.padX + (i % uCols) * (L.uW + L.uGapX),
+        y: cardsY + Math.floor(i / uCols) * (L.uH + L.uGapY), w: L.uW, h: L.uH,
+      });
+    });
+    uBand = { y: bandY, titleY: bandY, cardsY, cols: uCols, rows };
+    nextY = cardsY + rows * L.uH + (rows - 1) * L.uGapY;
+  }
+
+  const worldH = Math.max(200, nextY + L.padY);
+  return {
+    cols, width: worldW, height: worldH, padX: L.padX, padY: L.padY,
+    modules: arch.modules.map((m) => pos.get(m.module_id)),
+    ordering: sorted.map((m) => m.module_id),
+    xintegr: xintegrRects,
+    unassigned: uRects,
+    legacy_nodes: legacyNodes,
+    bands: { xintegr: xBand, unassigned: uBand, waves: bands },
+    waves: bands,
+    modulesBottom, layers,
+  };
+}
+
+function archChooseSides(a, b) {
+  const dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  const dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  if (b.y >= a.y + a.h * 0.7 && Math.abs(dx) < Math.max(a.w, b.w) * 0.6) return ["bottom", "top"];
+  if (a.y >= b.y + b.h * 0.7 && Math.abs(dx) < Math.max(a.w, b.w) * 0.6) return ["top", "bottom"];
+  if (Math.abs(dx) >= Math.abs(dy) * 0.35) return dx >= 0 ? ["right", "left"] : ["left", "right"];
+  return dy >= 0 ? ["bottom", "top"] : ["top", "bottom"];
+}
+
+function archAnchor(rect, side, idx, count) {
+  const c = Math.max(1, count || 1);
+  const f = (idx + 1) / (c + 1);
+  if (side === "left") return { x: rect.x, y: rect.y + rect.h * f };
+  if (side === "right") return { x: rect.x + rect.w, y: rect.y + rect.h * f };
+  if (side === "top") return { x: rect.x + rect.w * f, y: rect.y };
+  return { x: rect.x + rect.w * f, y: rect.y + rect.h };
+}
+
+function archEdgeGeometry(p0, s0, p1, s1) {
+  const dx = p1.x - p0.x;
+  const dy = p1.y - p0.y;
+  const kx = archClamp(Math.abs(dx) * 0.45, 36, 130);
+  const ky = archClamp(Math.abs(dy) * 0.5, 26, 96);
+  const offX = (side, k) => (side === "right" ? k : side === "left" ? -k : 0);
+  const offY = (side, k) => (side === "bottom" ? k : side === "top" ? -k : 0);
+  const c1 = { x: p0.x + offX(s0, kx), y: p0.y + offY(s0, ky) };
+  const c2 = { x: p1.x + offX(s1, kx), y: p1.y + offY(s1, ky) };
+  const r = (v) => Math.round(v * 10) / 10;
+  return {
+    path: `M ${r(p0.x)} ${r(p0.y)} C ${r(c1.x)} ${r(c1.y)}, ${r(c2.x)} ${r(c2.y)}, ${r(p1.x)} ${r(p1.y)}`,
+    mid: { x: r((p0.x + 3 * c1.x + 3 * c2.x + p1.x) / 8), y: r((p0.y + 3 * c1.y + 3 * c2.y + p1.y) / 8) },
+  };
+}
+
+function buildArchEdges(arch, layout, aggEdges, opts) {
+  const o = opts || {};
+  const agg = aggEdges || aggregateArchLinks(arch);
+  const moduleRects = new Map(layout.modules.map((r) => [r.module_id, r]));
+  const plans = [];
+  for (const a of agg) {
+    const ra = moduleRects.get(a.from_module);
+    const rb = moduleRects.get(a.to_module);
+    if (!ra || !rb || ra === rb) continue;
+    const sides = archChooseSides(ra, rb);
+    plans.push({ agg: a, a: ra, b: rb, sides });
+  }
+  const usage = new Map();
+  for (const p of plans) {
+    for (const [rect, side] of [[p.a, p.sides[0]], [p.b, p.sides[1]]]) {
+      const k = rect.module_id + "|" + side;
+      usage.set(k, (usage.get(k) || 0) + 1);
+    }
+  }
+  const seen = new Map();
+  return plans.map((p) => {
+    const k0 = p.a.module_id + "|" + p.sides[0];
+    const i0 = seen.get(k0) || 0; seen.set(k0, i0 + 1);
+    const k1 = p.b.module_id + "|" + p.sides[1];
+    const i1 = seen.get(k1) || 0; seen.set(k1, i1 + 1);
+    const p0 = archAnchor(p.a, p.sides[0], i0, usage.get(k0) || 1);
+    const p1 = archAnchor(p.b, p.sides[1], i1, usage.get(k1) || 1);
+    const geo = archEdgeGeometry(p0, p.sides[0], p1, p.sides[1]);
+    return {
+      id: p.agg.id, agg: p.agg, from: p.a.module_id, to: p.b.module_id,
+      fromSide: p.sides[0], toSide: p.sides[1], p0, p1, path: geo.path, mid: geo.mid,
+    };
+  });
+}
+
+function buildArchXEdges(arch, layout) {
+  const moduleRects = new Map(layout.modules.map((r) => [r.module_id, r]));
+  const xRects = new Map(layout.xintegr.map((r) => [r.node_id, r]));
+  const out = [];
+  const modBottomUse = new Map();
+  const xTopUse = new Map();
+  const rows = [];
+  for (const x of archArr(arch.xintegr)) {
+    const xr = xRects.get(x.node_id);
+    if (!xr) continue;
+    const mids = archXintegrModuleIds(arch, x).filter((id) => moduleRects.has(id));
+    for (const mid of mids) rows.push({ x, xr, mid, mr: moduleRects.get(mid) });
+  }
+  const xCounts = new Map();
+  for (const row of rows) xCounts.set(row.x.node_id, (xCounts.get(row.x.node_id) || 0) + 1);
+  const xSeen = new Map();
+  for (const row of rows) {
+    const mi = modBottomUse.get(row.mid) || 0; modBottomUse.set(row.mid, mi + 1);
+    const xi = xSeen.get(row.x.node_id) || 0; xSeen.set(row.x.node_id, xi + 1);
+    // 模块底边锚点：该模块所有联调边均分（先统计总数）
+    const totalMod = rows.filter((r) => r.mid === row.mid).length;
+    const totalX = xCounts.get(row.x.node_id) || 1;
+    const a0 = archAnchor(row.mr, "bottom", mi, totalMod);
+    const a1 = archAnchor(row.xr, "top", xi, totalX);
+    const geo = archEdgeGeometry(a0, "bottom", a1, "top");
+    out.push({ module_id: row.mid, node_id: row.x.node_id, path: geo.path, mid: geo.mid, p0: a0, p1: a1 });
+  }
+  return out;
+}
+
+// ---------- 查找与聚焦 ----------
+
+function archFindModule(arch, mid) { return archArr(arch.modules).find((m) => m.module_id === mid) || null; }
+function archFindXintegr(arch, nid) { return archArr(arch.xintegr).find((x) => x.node_id === nid) || null; }
+function archFindTask(arch, tid) {
+  if (!tid) return null;
+  for (const m of archArr(arch.modules)) {
+    const t = m.tasks.find((x) => x.task_id === tid);
+    if (t) return t;
+  }
+  return archArr(arch.unassigned).find((t) => t.task_id === tid) || null;
+}
+function archTaskModuleId(arch, tid) {
+  const m = archArr(arch.modules).find((mod) => mod.task_ids.includes(tid));
+  return m ? m.module_id : "";
+}
+function archFocusModules(arch, aggEdges, xEdges, focus) {
+  if (!focus || !focus.type || !focus.id) return null;
+  const set = new Set();
+  const addMod = (id) => { if (id) set.add(id); };
+  const addForModule = (mid) => {
+    if (!mid) return;
+    addMod(mid);
+    for (const e of archArr(aggEdges)) {
+      if (e.from_module === mid) addMod(e.to_module);
+      if (e.to_module === mid) addMod(e.from_module);
+    }
+    for (const x of archArr(arch.xintegr)) {
+      const mids = archXintegrModuleIds(arch, x);
+      if (mids.includes(mid)) mids.forEach(addMod);
+    }
+  };
+  if (focus.type === "module") addForModule(focus.id);
+  else if (focus.type === "task") {
+    const modId = archTaskModuleId(arch, focus.id);
+    if (modId) addForModule(modId);
+    for (const x of archArr(arch.xintegr)) {
+      if (x.node_id === focus.id || x.trigger_task_ids.includes(focus.id)) archXintegrModuleIds(arch, x).forEach(addMod);
+    }
+  } else if (focus.type === "xinteg") {
+    const x = archFindXintegr(arch, focus.id);
+    if (x) archXintegrModuleIds(arch, x).forEach(addForModule);
+  } else if (focus.type === "link") {
+    const e = archArr(aggEdges).find((a) => a.id === focus.id);
+    if (e) { addForModule(e.from_module); addForModule(e.to_module); }
+  }
+  return set.size ? set : null;
+}
+
+// ---------- 详情面板 ----------
+
+function archModuleChipHtml(arch, mid) {
+  const m = archFindModule(arch, mid);
+  if (!m) return `<span class="arch-chip arch-chip-ghost">${esc(mid || "?")}</span>`;
+  return `<button type="button" class="arch-chip arch-mod-chip state-${m.state}" data-arch-focus-module="${esc(m.module_id)}" title="聚焦模块 ${esc(m.module_id)} ${esc(m.title)}">${esc(m.module_id)} · ${esc(m.title)}</button>`;
+}
+
+function archLinkRowHtml(link) {
+  const k = archKindClass(link.kind);
+  const syms = link.symbols.length
+    ? link.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("")
+    : `<span class="arch-muted">无 symbol</span>`;
+  const st = ["satisfied", "pending", "blocked", "unknown"].includes(link.status) ? link.status : "unknown";
+  const end = (tid, state) => `<span class="arch-link-end">${esc(tid || "?")}${state ? ` <em class="${archToneClass(state)}">${esc(state)}</em>` : ""}</span>`;
+  return `<div class="arch-link-row kind-${k} status-${st}" data-arch-link-row="${esc(link.link_id)}">
+    <div class="arch-link-row-head"><span class="arch-link-id">${esc(link.link_id)}</span><span class="arch-kind-tag kind-${k}">${esc(link.kind || "dependency")}</span><span class="arch-link-status status-${st}">${esc(link.status_zh || ARCH_LINK_STATUS_LABEL[st] || st)}</span><span class="arch-chip">${link.hard ? "hard 硬约束" : "soft 软关联"}</span></div>
+    <div class="arch-link-route">${end(link.from_task, link.from_state)}<span class="arch-link-arrow">→</span>${end(link.to_task, link.to_state)}<span class="arch-link-mods">${esc(link.from_module || "?")} → ${esc(link.to_module || "?")}</span></div>
+    <div class="arch-link-syms">${syms}</div>
+    ${link.rationale ? `<div class="arch-link-rationale">${esc(link.rationale)}</div>` : ""}
+  </div>`;
+}
+
+function archProposalRowHtml(p) {
+  const st = ["pending", "approved", "rejected"].includes(p.status) ? p.status : "pending";
+  const changes = p.changes.length
+    ? p.changes.map((c) => {
+        const live = null;
+        return `<div class="arch-change-row"><span class="arch-change-id">${esc(c.task_id || "?")}</span><span class="arch-change-tiers">${esc(c.from_tier)} → ${esc(c.to_tier)}</span>${c.hours_factor !== null && c.hours_factor !== undefined ? `<span class="arch-chip">工时 ×${esc(c.hours_factor)}</span>` : ""}${c.reason ? `<span class="arch-change-reason">${esc(c.reason)}</span>` : ""}</div>`;
+      }).join("")
+    : `<div class="arch-muted">（无变更明细）</div>`;
+  return `<div class="arch-proposal status-${st}" data-arch-proposal="${esc(p.proposal_id)}">
+    <div class="arch-proposal-head"><span class="arch-proposal-id">${esc(p.proposal_id)}</span><span class="arch-proposal-status status-${st}">${esc(p.status_zh)}</span>${p.authorization ? `<span class="arch-chip">授权 ${esc(p.authorization)}</span>` : ""}<span class="arch-chip">${p.change_count} 项变更</span></div>
+    ${changes}
+    ${p.rationale ? `<div class="arch-proposal-why">${esc(p.rationale)}</div>` : ""}
+  </div>`;
+}
+
+function archDetailTaskRowHtml(arch, t, selected) {
+  const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+  return `<button type="button" class="arch-detail-task st-${t.state}${selected ? " is-selected" : ""}" data-arch-task="${esc(t.task_id)}" title="查看任务 ${esc(t.task_id)} 详情">
+    <span class="dot st-${t.state}"></span>
+    <span class="arch-task-id">${esc(t.task_id)}</span>
+    <span class="arch-detail-task-title">${esc(t.title)}</span>
+    ${t.priority ? `<span class="arch-prio arch-prio-sm prio-${esc(t.priority)}">${esc(t.priority)}</span>` : ""}
+    ${triggerNodes.length ? `<span class="arch-trig-mark" title="触发联调节点 ${esc(triggerNodes.join("、"))}">联调</span>` : ""}
+    <span class="arch-tier tier-${t.quality_tier}${t.descoped ? " is-descoped" : ""}" title="${esc(t.quality_tier_label)}${t.descoped ? "（已减重）" : ""}">${t.quality_tier}${t.descoped ? "·减" : ""}</span>
+  </button>`;
+}
+
+function archListHtml(items, cls, ordered) {
+  const list = archArr(items);
+  if (!list.length) return "";
+  const tag = ordered ? "ol" : "ul";
+  return `<${tag} class="arch-step-list ${cls || ""}">${list.map((s) => `<li>${esc(s)}</li>`).join("")}</${tag}>`;
+}
+
+function archXintegrChecksHtml(x) {
+  if (!x || !x.checks || !x.checks.length) return `<div class="arch-muted">（未定义联调检查项）</div>`;
+  return `<ol class="arch-step-list arch-check-list">${x.checks.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>`;
+}
+
+function archXintegrTriggerRowsHtml(arch, x, selectedId) {
+  if (!x || !x.triggers.length) return `<div class="arch-muted">（无触发任务）</div>`;
+  return x.triggers.map((tr) => {
+    const live = archFindTask(arch, tr.task_id);
+    if (live) return archDetailTaskRowHtml(arch, live, selectedId === live.task_id);
+    return `<div class="arch-detail-task is-missing"><span class="dot st-MISSING"></span><span class="arch-task-id">${esc(tr.task_id)}</span><span class="arch-detail-task-title">${esc(tr.title || "（任务记录缺失）")}</span><span class="arch-chip">${esc(tr.state)}</span></div>`;
+  }).join("");
+}
+
+function archDetailCloseHtml() {
+  return `<button type="button" class="arch-detail-close" data-arch-focus-close="1" title="取消聚焦 / 关闭详情">× 关闭</button>`;
+}
+
+function buildArchModuleDetailHtml(arch, mod) {
+  const links = archArr(arch.cross_links).filter((l) => {
+    const fm = resolveArchModuleId(arch, l.from_module) || archTaskModuleId(arch, l.from_task);
+    const tm = resolveArchModuleId(arch, l.to_module) || archTaskModuleId(arch, l.to_task);
+    return fm === mod.module_id || tm === mod.module_id;
+  });
+  const xs = archArr(arch.xintegr).filter((x) => archXintegrModuleIds(arch, x).includes(mod.module_id) || x.trigger_task_ids.some((tid) => mod.task_ids.includes(tid)));
+  const proposals = archArr(arch.descoping.proposals).filter((p) => p.changes.some((c) => mod.task_ids.includes(c.task_id)) || p.task_ids.some((tid) => mod.task_ids.includes(tid)));
+  const arbs = archArr(arch.arbitration).filter((a) => a.module_ids.some((r) => resolveArchModuleId(arch, r) === mod.module_id) || a.participants.some((p) => mod.task_ids.includes(p)));
+  return `<div class="arch-detail-inner" data-arch-detail="module" data-arch-detail-id="${esc(mod.module_id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">模块</span><span class="arch-mod-id">${esc(mod.module_id)}</span><span class="arch-state-badge m-${mod.state}">${esc(ARCH_MODULE_STATE_LABEL[mod.state] || mod.state)}</span>${mod.core ? `<span class="arch-chip arch-core-chip">核心</span>` : ""}${mod.priority ? `<span class="arch-prio prio-${esc(mod.priority)}">${esc(mod.priority)}</span>` : ""}${mod.gdd_ref ? `<span class="arch-chip">${esc(mod.gdd_ref)}</span>` : ""}</div>
+      <h3 class="arch-detail-title">${esc(mod.title)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    ${mod.summary ? `<p class="arch-detail-summary">${esc(mod.summary)}</p>` : ""}
+    <div class="arch-detail-meta">
+      <span class="arch-chip">完成 ${mod.done}/${mod.total}</span>
+      ${mod.running ? `<span class="arch-chip tone-RUNNING">进行中 ${mod.running}</span>` : ""}
+      ${mod.failed ? `<span class="arch-chip tone-FAILED">失败 ${mod.failed}</span>` : ""}
+      ${mod.blocked ? `<span class="arch-chip tone-BLOCKED">受阻 ${mod.blocked}</span>` : ""}
+      ${mod.descoped ? `<span class="arch-chip arch-chip-warn">已减重 ${mod.descoped}</span>` : ""}
+      ${mod.pillar ? `<span class="arch-chip">支柱 ${esc(mod.pillar)}</span>` : ""}
+      ${mod.groups.length ? mod.groups.map((g) => `<span class="arch-chip arch-group-chip${archArr(mod.live_groups).includes(g) ? " is-live" : ""}">执行组 ${esc(g)}${archArr(mod.live_groups).includes(g) ? " · 执行中" : ""}</span>`).join("") : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
+    </div>
+    <div class="arch-detail-section arch-order-section">
+      <div class="arch-detail-section-title">执行顺序与模块关联</div>
+      <div class="arch-detail-meta">
+        ${Number.isFinite(mod.wave) ? `<span class="arch-chip">${esc(mod.wave_label || `第 ${mod.wave + 1} 波`)}</span>` : ""}
+        ${Number.isFinite(mod.order) ? `<span class="arch-chip">全序 #${esc(String(mod.order))}</span>` : ""}
+        ${archArr(mod.module_depends_on).length ? archArr(mod.module_depends_on).map((id) => `<button type="button" class="arch-chip arch-dep-chip" data-arch-focus-module="${esc(id)}" title="前置模块 ${esc(id)}（硬依赖）">前置 ${esc(id)}</button>`).join("") : `<span class="arch-chip arch-chip-ghost">前置：无（起点）</span>`}
+        ${archArr(mod.module_blocks).length ? `<span class="arch-chip arch-chip-ghost" title="下游模块：${esc(archArr(mod.module_blocks).join("、"))}">下游 ${esc(archArr(mod.module_blocks).join("/"))}</span>` : ""}
+        ${mod.cyclic ? `<span class="arch-chip arch-chip-warn">循环依赖成员</span>` : ""}
+      </div>
+      ${archArr(mod.task_batches).length ? `<div class="arch-batch-list">${archArr(mod.task_batches).map((b) => `<div class="arch-batch-row"><span class="arch-seq-chip">#${esc(String(b.seq))}</span><span class="arch-sub-label">${esc(b.label || `第 ${b.seq} 批`)}${b.parallel ? ` · 同批 ${archArr(b.task_ids).length} 项可并行` : " · 串行单任务"}</span><span class="arch-batch-ids">${archArr(b.task_ids).map((id) => `<code class="arch-sym">${esc(id)}</code>`).join(" ")}</span></div>`).join("")}</div>` : ""}
+      <div class="arch-muted">顺序由任务跨模块 depends_on 与 hard dependency 边推导；contract / arbitration 为不决定排期的软关联，见下方“跨模块关联”。</div>
+    </div>
+    <div class="arch-detail-section">
+      <div class="arch-detail-section-title">模块任务 <span class="arch-count">${mod.total}</span></div>
+      <div class="arch-detail-task-list">${mod.tasks.length ? archOrderedTasks(mod).map((t) => archDetailTaskRowHtml(arch, t, false)).join("") : `<div class="arch-muted">该模块尚未拆解任务。</div>`}</div>
+      ${mod.raw && archArr(mod.raw.missing_task_ids).length ? `<div class="arch-missing">计划中列出但任务记录缺失：${archArr(mod.raw.missing_task_ids).map((id) => `<code class="arch-sym">${esc(id)}</code>`).join("")}</div>` : ""}
+    </div>
+    ${xs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">联调节点 <span class="arch-count">${xs.length}</span></div>${xs.map((x) => `<div class="arch-x-detail" data-arch-x-detail="${esc(x.node_id)}"><button type="button" class="arch-x-link" data-arch-focus-xinteg="${esc(x.node_id)}">${esc(x.node_id)} · ${esc(x.title)} <span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></button><div class="arch-x-meta">${x.symbols.length ? x.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("") : ""}</div><div class="arch-x-checks"><span class="arch-sub-label">联调检查项</span>${archXintegrChecksHtml(x)}</div>${x.rationale ? `<div class="arch-link-rationale">${esc(x.rationale)}</div>` : ""}</div>`).join("")}</div>` : ""}
+    ${links.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">跨模块关联 <span class="arch-count">${links.length}</span></div>${links.map(archLinkRowHtml).join("")}</div>` : ""}
+    ${arbs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">仲裁约束 <span class="arch-count">${arbs.length}</span></div>${arbs.map((a) => `<div class="arch-arb-row"><div class="arch-arb-parts">${a.participants.map((p) => `<code class="arch-sym">${esc(p)}</code>`).join("")}</div><div class="arch-arb-constraint">${esc(a.constraint)}</div>${a.source ? `<div class="arch-muted">来源：${esc(a.source)}</div>` : ""}</div>`).join("")}</div>` : ""}
+    ${proposals.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">减重提案 <span class="arch-count">${proposals.length}</span></div>${proposals.map(archProposalRowHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function buildArchTaskDetailHtml(arch, t) {
+  const mod = t.module_id ? archFindModule(arch, t.module_id) : null;
+  const links = archArr(arch.cross_links).filter((l) => l.from_task === t.task_id || l.to_task === t.task_id);
+  const xs = archArr(arch.xintegr).filter((x) => x.node_id === t.task_id || x.trigger_task_ids.includes(t.task_id));
+  const proposals = archArr(arch.descoping.proposals).filter((p) => p.task_ids.includes(t.task_id) || p.changes.some((c) => c.task_id === t.task_id));
+  const steps = t.micro_steps;
+  const subs = t.substeps;
+  const sameSteps = steps.length && subs.length && steps.join("\u0001") === subs.join("\u0001");
+  return `<div class="arch-detail-inner" data-arch-detail="task" data-arch-detail-id="${esc(t.task_id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">任务</span><span class="arch-task-id">${esc(t.task_id)}</span><span class="dot st-${t.state}"></span><span class="arch-detail-state ${archToneClass(t.state)}">${esc(t.state_zh || t.state)}</span>${t.kind ? `<span class="arch-chip">${esc(t.kind)}</span>` : ""}${t.priority ? `<span class="arch-prio prio-${esc(t.priority)}">${esc(t.priority)}</span>` : ""}<span class="arch-tier tier-${t.quality_tier}${t.descoped ? " is-descoped" : ""}">${t.quality_tier}${t.descoped ? "·减" : ""}</span>${t.is_xintegr ? `<span class="arch-chip arch-x-chip">联调节点</span>` : ""}</div>
+      <h3 class="arch-detail-title">${esc(t.title)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    <div class="arch-detail-meta">
+      ${mod ? archModuleChipHtml(arch, mod.module_id) : `<span class="arch-chip arch-chip-ghost">未归属策划模块</span>`}
+      <span class="arch-chip">质量档 ${esc(t.quality_tier_label)}${t.descoped ? " · 已减重" : ""}</span>
+      ${Number.isFinite(t.seq) ? `<span class="arch-chip" title="模块内第 ${t.seq} 批依赖层级，同批任务可并行">模块内第 ${t.seq} 批</span>` : ""}
+      ${t.group_id ? `<span class="arch-chip arch-group-chip">执行组 ${esc(t.group_id)}${t.group_status ? ` · ${esc(t.group_status)}` : ""}</span>` : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
+      ${t.estimate_hours !== null ? `<span class="arch-chip">预估 ${esc(t.estimate_hours)}h</span>` : ""}
+      ${t.gdd_ref ? `<span class="arch-chip">${esc(t.gdd_ref)}</span>` : ""}
+      ${t.dev_stage ? `<span class="arch-chip">${esc(t.dev_stage)}</span>` : ""}
+    </div>
+    ${t.rationale ? `<p class="arch-detail-summary">${esc(t.rationale)}</p>` : ""}
+    ${t.skip_waiver ? `<div class="arch-note">该任务已通过豁免跳过${t.skip_reason ? `：${esc(t.skip_reason)}` : ""}</div>` : ""}
+    ${t.blocked_by.length ? `<div class="arch-note">受阻于：${t.blocked_by.map((id) => `<code class="arch-sym">${esc(id)}</code>`).join("")}</div>` : ""}
+    ${t.depends_on.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">依赖任务 <span class="arch-count">${t.depends_on.length}</span></div><div class="arch-dep-chips">${t.depends_on.map((id) => `<button type="button" class="arch-chip arch-dep-chip" data-arch-task="${esc(id)}">${esc(id)}</button>`).join("")}</div></div>` : ""}
+    ${steps.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">执行微步骤 <span class="arch-count">${steps.length}</span></div>${archListHtml(steps, "arch-micro-list", true)}</div>` : ""}
+    ${subs.length && !sameSteps ? `<div class="arch-detail-section"><div class="arch-detail-section-title">规划子步骤 <span class="arch-count">${subs.length}</span></div>${archListHtml(subs, "arch-substep-list", true)}</div>` : ""}
+    ${!steps.length && !subs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">执行微步骤</div><div class="arch-muted">（规划未提供微步骤）</div></div>` : ""}
+    ${t.acceptance_focus.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">验收关注点 <span class="arch-count">${t.acceptance_focus.length}</span></div><div class="arch-accept-list">${t.acceptance_focus.map((s) => `<span class="arch-chip arch-accept-chip">${esc(s)}</span>`).join("")}</div></div>` : ""}
+    ${xs.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">关联联调节点 <span class="arch-count">${xs.length}</span></div>${xs.map((x) => `<div class="arch-x-detail" data-arch-x-detail="${esc(x.node_id)}"><button type="button" class="arch-x-link" data-arch-focus-xinteg="${esc(x.node_id)}">${esc(x.node_id)} · ${esc(x.title)} <span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></button>${x.symbols.length ? `<div class="arch-x-meta">${x.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("")}</div>` : ""}<div class="arch-x-checks"><span class="arch-sub-label">联调检查项</span>${archXintegrChecksHtml(x)}</div>${x.trigger_task_ids.includes(t.task_id) ? `<div class="arch-muted">该任务是此联调节点的触发器。</div>` : ""}</div>`).join("")}</div>` : ""}
+    ${links.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">关联边 <span class="arch-count">${links.length}</span></div>${links.map(archLinkRowHtml).join("")}</div>` : ""}
+    ${proposals.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">减重提案 <span class="arch-count">${proposals.length}</span></div>${proposals.map(archProposalRowHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function buildArchXintegDetailHtml(arch, x) {
+  const mids = archXintegrModuleIds(arch, x);
+  const links = archArr(arch.cross_links).filter((l) => x.trigger_task_ids.includes(l.from_task) || x.trigger_task_ids.includes(l.to_task));
+  const proposals = archArr(arch.descoping.proposals).filter((p) => p.task_ids.some((tid) => x.trigger_task_ids.includes(tid)) || p.changes.some((c) => x.trigger_task_ids.includes(c.task_id)));
+  return `<div class="arch-detail-inner" data-arch-detail="xinteg" data-arch-detail-id="${esc(x.node_id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">联调节点</span><span class="arch-x-id">${esc(x.node_id)}</span><span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span>${x.group_id ? `<span class="arch-chip arch-group-chip">执行组 ${esc(x.group_id)}</span>` : ""}<span class="arch-chip">触发 ${x.done}/${x.total}</span></div>
+      <h3 class="arch-detail-title">${esc(x.title)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    <div class="arch-detail-meta">${mids.length ? mids.map((m) => archModuleChipHtml(arch, m)).join("") : `<span class="arch-chip arch-chip-ghost">未关联到策划模块</span>`}${x.gdd_refs.length ? `<span class="arch-chip">${esc(x.gdd_refs.join(" / "))}</span>` : ""}</div>
+    ${x.rationale ? `<p class="arch-detail-summary">${esc(x.rationale)}</p>` : ""}
+    <div class="arch-detail-section"><div class="arch-detail-section-title">触发任务 <span class="arch-count">${x.trigger_task_ids.length}</span></div><div class="arch-detail-task-list">${archXintegrTriggerRowsHtml(arch, x, null)}</div></div>
+    ${x.symbols.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">联调符号 <span class="arch-count">${x.symbols.length}</span></div><div class="arch-accept-list">${x.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("")}</div></div>` : ""}
+    <div class="arch-detail-section"><div class="arch-detail-section-title">联调检查项 <span class="arch-count">${x.checks.length}</span></div>${archXintegrChecksHtml(x)}</div>
+    ${x.depends_on.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">依赖 <span class="arch-count">${x.depends_on.length}</span></div><div class="arch-dep-chips">${x.depends_on.map((id) => `<code class="arch-sym">${esc(id)}</code>`).join("")}</div></div>` : ""}
+    ${links.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">触发任务相关边 <span class="arch-count">${links.length}</span></div>${links.map(archLinkRowHtml).join("")}</div>` : ""}
+    ${proposals.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">减重提案 <span class="arch-count">${proposals.length}</span></div>${proposals.map(archProposalRowHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function buildArchLinkDetailHtml(arch, agg) {
+  const syms = agg.symbols.length ? agg.symbols.map((s) => `<code class="arch-sym">${esc(s)}</code>`).join("") : `<span class="arch-muted">无 symbol</span>`;
+  const kindTags = agg.kinds.map((k) => `<span class="arch-kind-tag kind-${archKindClass(k)}">${esc(k)}</span>`).join("");
+  return `<div class="arch-detail-inner" data-arch-detail="link" data-arch-detail-id="${esc(agg.id)}">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">跨模块关联</span><span class="arch-link-status status-${esc(agg.status)}">${esc(agg.status_zh)}</span>${kindTags}<span class="arch-chip">${agg.hard ? "hard 硬约束" : "soft 软关联"}</span><span class="arch-chip">${agg.count} 条链路</span></div>
+      <h3 class="arch-detail-title">${archModuleChipHtml(arch, agg.from_module)}<span class="arch-link-arrow">→</span>${archModuleChipHtml(arch, agg.to_module)}</h3>
+      ${archDetailCloseHtml()}
+    </div>
+    <div class="arch-detail-section"><div class="arch-detail-section-title">联调符号 <span class="arch-count">${agg.symbols.length}</span></div><div class="arch-accept-list">${syms}</div></div>
+    <div class="arch-detail-section"><div class="arch-detail-section-title">包含的链路 <span class="arch-count">${agg.links.length}</span></div>${agg.links.map(archLinkRowHtml).join("")}</div>
+  </div>`;
+}
+
+function buildArchDetailHtml(arch, opts) {
+  const o = opts || {};
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  if (focus && focus.type === "module") {
+    const m = archFindModule(arch, focus.id);
+    if (m) return buildArchModuleDetailHtml(arch, m);
+  } else if (focus && focus.type === "task") {
+    const t = archFindTask(arch, focus.id);
+    if (t) return buildArchTaskDetailHtml(arch, t);
+    const x = archFindXintegr(arch, focus.id);
+    if (x) return buildArchXintegDetailHtml(arch, x);
+  } else if (focus && focus.type === "xinteg") {
+    const x = archFindXintegr(arch, focus.id);
+    if (x) return buildArchXintegDetailHtml(arch, x);
+  } else if (focus && focus.type === "link") {
+    const agg = aggregateArchLinks(arch).find((a) => a.id === focus.id || a.links.some((l) => l.link_id === focus.id));
+    if (agg) return buildArchLinkDetailHtml(arch, agg);
+  }
+  const strategy = arch.strategy_summary ? `<p class="arch-detail-summary">${esc(arch.strategy_summary)}</p>` : "";
+  const risks = arch.risks && arch.risks.length ? `<div class="arch-detail-section"><div class="arch-detail-section-title">规划风险 <span class="arch-count">${arch.risks.length}</span></div><ul class="arch-step-list arch-risk-list">${arch.risks.map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>` : "";
+  const fb = arch.fallback_reason ? `<div class="arch-note">规划回退原因：${esc(arch.fallback_reason)}</div>` : "";
+  return `<div class="arch-detail-inner arch-detail-empty" data-arch-detail="overview">
+    <div class="arch-detail-head">
+      <div class="arch-detail-title-row"><span class="arch-detail-kind">架构概览</span><span class="arch-chip">${esc(ARCH_SOURCE_LABEL[arch.source] || arch.source || "未知来源")}</span><span class="arch-chip">${esc(arch.schema_version)}</span></div>
+      <h3 class="arch-detail-title">点击模块卡片 / 任务 / 联调节点 / 关联边查看详情</h3>
+    </div>
+    ${strategy}${fb}${risks}
+    <div class="arch-detail-section arch-detail-help">
+      <div class="arch-detail-section-title">操作说明</div>
+      <ul class="arch-step-list">
+        <li>点击<b>模块卡片</b>：查看模块任务、跨模块关联、联调节点检查项、仲裁约束与减重提案；再次点击取消聚焦。</li>
+        <li>点击<b>任务行</b>：查看执行微步骤 / 规划子步骤、验收关注点、质量档与相关边；右侧任务详情同步打开。</li>
+        <li>点击<b>联调节点卡片</b>：查看触发任务、联调符号与检查项；触发任务在模块卡片内带「联调」标记。</li>
+        <li>点击<b>关联边</b>：查看该跨模块关联包含的所有链路与 symbol；悬停边或任务可高亮相关对象。</li>
+        <li><b>Ctrl + 滚轮</b>缩放，拖拽空白处平移；顶部可筛选关联边类型、展开/收起模块内任务。</li>
+      </ul>
+    </div>
+  </div>`;
+}
+
+// ---------- 关联边 SVG ----------
+
+function buildArchitectureEdgesSvg(arch, layout, opts) {
+  const o = opts || {};
+  const aggEdges = o.aggEdges || aggregateArchLinks(arch);
+  const edges = o.edges || buildArchEdges(arch, layout, aggEdges);
+  const xEdges = o.xEdges || buildArchXEdges(arch, layout);
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  const edgeKind = o.edgeKind || "all";
+  const focusMods = o.focusMods === undefined ? archFocusModules(arch, aggEdges, xEdges, focus) : o.focusMods;
+  const focusTaskIds = new Set();
+  let focusX = null;
+  if (focus && focus.type === "task") focusTaskIds.add(focus.id);
+  if (focus && focus.type === "xinteg") {
+    focusX = focus.id;
+    const x = archFindXintegr(arch, focus.id);
+    if (x) x.trigger_task_ids.forEach((tid) => focusTaskIds.add(tid));
+  }
+  const arrowColors = { contract: "#d4b475", arbitration: "#b18eb8", dependency: "#7ba1b7", other: "#8a8d94", blocked: "#c45a45", unknown: "#8a8d94" };
+  const defs = `<defs>${Object.keys(arrowColors).map((k) => `<marker id="arch-arrow-${k}" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="${arrowColors[k]}"></path></marker>`).join("")}<marker id="arch-arrow-x" viewBox="0 0 10 10" refX="8.4" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 0 1 L 9 5 L 0 9 z" fill="#5fa79c"></path></marker></defs>`;
+  const parts = [];
+
+  for (const e of edges) {
+    const agg = e.agg;
+    if (edgeKind !== "all" && !agg.kinds.includes(edgeKind)) continue;
+    const sel = Boolean(focus) && focus.type === "link" && focus.id === e.id;
+    const related = Boolean(focus) && (
+      sel
+      || (focus.type === "module" && (e.from === focus.id || e.to === focus.id))
+      || (focusMods && focusMods.has(e.from) && focusMods.has(e.to))
+    );
+    const dimmed = Boolean(focusMods) && !(focusMods.has(e.from) && focusMods.has(e.to));
+    const taskHit = agg.links.some((l) => focusTaskIds.has(l.from_task) || focusTaskIds.has(l.to_task));
+    const firstKind = archKindClass(agg.kinds[0] || "");
+    const cls = ["arch-edge-group", "kind-" + firstKind, "kinds-" + agg.kinds.map(archKindClass).join("-"), "status-" + agg.status, agg.hard ? "is-hard" : "is-soft", sel ? "is-selected" : "", related ? "is-related" : "", taskHit ? "is-task-hit" : "", dimmed && !sel ? "is-dimmed" : ""].filter(Boolean).join(" ");
+    const taskIds = Array.from(new Set(agg.links.flatMap((l) => [l.from_task, l.to_task]).filter(Boolean)));
+    const marker = agg.status === "blocked" ? "blocked" : agg.status === "unknown" ? "unknown" : (ARCH_LINK_KINDS.includes(firstKind) ? firstKind : "other");
+    const label = agg.label + (agg.count > 1 ? ` ×${agg.count}` : "");
+    const lw = archClamp(Math.round(archTextWidth(label, 9) + 16), 40, 190);
+    const lx = archClamp(e.mid.x, lw / 2 + 6, Math.max(lw / 2 + 6, layout.width - lw / 2 - 6));
+    const ly = archClamp(e.mid.y - 4, 14, Math.max(14, layout.height - 46));
+    let symHtml = "";
+    if (agg.symbols.length) {
+      const symText = agg.symbols.slice(0, 4).join(" · ") + (agg.symbols.length > 4 ? " …" : "");
+      const sw = archClamp(Math.round(archTextWidth(symText, 9) + 16), 40, 220);
+      symHtml = `<g class="arch-edge-sym-wrap" transform="translate(0, 20)"><rect class="arch-edge-sym-bg" x="${-sw / 2}" y="-8.5" width="${sw}" height="17" rx="8.5"></rect><text class="arch-edge-sym" text-anchor="middle" y="3.2">${esc(symText)}</text></g>`;
+    }
+    const titleText = `跨模块关联 ${agg.from_module} → ${agg.to_module} · ${agg.label} · ${agg.status_zh}${agg.symbols.length ? " · " + agg.symbols.join(", ") : ""}`;
+    parts.push(`<g class="${cls}" data-arch-edge="${esc(e.id)}" data-from-module="${esc(e.from)}" data-to-module="${esc(e.to)}" data-arch-kind="${esc(agg.label)}" data-arch-status="${esc(agg.status)}" data-arch-tasks="${esc(taskIds.join(" "))}" data-arch-symbols="${esc(agg.symbols.join("|"))}" tabindex="0" role="button" aria-label="${esc(titleText)}">
+      <title>${esc(titleText)}</title>
+      <path class="arch-edge-hit" d="${e.path}"></path>
+      <path class="arch-edge-line" d="${e.path}" marker-end="url(#arch-arrow-${marker})"></path>
+      <g class="arch-edge-label" transform="translate(${archRound(lx)}, ${archRound(ly)})">
+        <rect class="arch-edge-label-bg" x="${-lw / 2}" y="-9" width="${lw}" height="18" rx="9"></rect>
+        <text class="arch-edge-label-text" text-anchor="middle" y="3.2">${esc(label)}</text>
+        ${symHtml}
+      </g>
+    </g>`);
+  }
+
+  for (const xe of xEdges) {
+    const x = archFindXintegr(arch, xe.node_id);
+    const xm = archXintegrModuleIds(arch, x || { module_ids: [], trigger_task_ids: [] });
+    const sel = Boolean(focus) && ((focus.type === "xinteg" && focus.id === xe.node_id) || (focus.type === "task" && x && x.trigger_task_ids.includes(focus.id)));
+    const related = Boolean(focus) && (sel || (focus.type === "module" && xm.includes(focus.id)) || (focusMods && focusMods.has(xe.module_id) && xm.some((m) => focusMods.has(m))));
+    const dimmed = Boolean(focusMods) && !(focusMods.has(xe.module_id) && xm.some((m) => focusMods.has(m)));
+    const cls = ["arch-xedge-group", sel ? "is-selected" : "", related ? "is-related" : "", dimmed && !sel ? "is-dimmed" : ""].filter(Boolean).join(" ");
+    parts.push(`<g class="${cls}" data-arch-xedge-from="${esc(xe.module_id)}" data-arch-xedge-to="${esc(xe.node_id)}"><title>联调关联：${esc(xe.module_id)} → ${esc(xe.node_id)}</title><path class="arch-xedge-line" d="${xe.path}" marker-end="url(#arch-arrow-x)"></path></g>`);
+  }
+
+  return `<svg class="arch-svg" xmlns="http://www.w3.org/2000/svg" width="${layout.width}" height="${layout.height}" viewBox="0 0 ${layout.width} ${layout.height}" aria-hidden="true">${defs}${parts.join("")}</svg>`;
+}
+
+// ---------- 架构视图 HTML（统计条 / 工具栏 / 模块卡片 / 联调节点 / 兼容节点 / 详情） ----------
+
+function archModuleBadgeHtml(state) {
+  const s = archStateKey(state);
+  return `<span class="arch-state-badge m-${s}" title="模块状态：${esc(ARCH_MODULE_STATE_LABEL[s] || s)}">${esc(ARCH_MODULE_STATE_LABEL[s] || s)}</span>`;
+}
+
+function archPriorityHtml(priority, small) {
+  if (!priority) return "";
+  return `<span class="arch-prio${small ? " arch-prio-sm" : ""} prio-${esc(priority)}">${esc(priority)}</span>`;
+}
+
+function archTierChipHtml(tier, descoped) {
+  const t = archTier(tier);
+  return `<span class="arch-tier tier-${t}${descoped ? " is-descoped" : ""}" title="质量档 ${esc(t)} · ${esc(ARCH_TIER_LABEL[t])}${descoped ? " · 已减重" : ""}">${t}${descoped ? "·减" : ""}</span>`;
+}
+
+function archTaskRowHtml(arch, t, ctx) {
+  const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+  const sel = ctx.selTaskIds.has(t.task_id);
+  const seq = Number.isFinite(t.seq) && t.seq > 0 ? t.seq : null;
+  const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state} · ${t.quality_tier_label}${t.descoped ? "（已减重）" : ""}${seq ? ` · 模块内第 ${seq} 批（同批可并行）` : ""}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
+  return `<div class="arch-task-row st-${t.state}${sel ? " is-selected" : ""}" data-arch-task="${esc(t.task_id)}" data-arch-task-state="${esc(t.state)}" data-arch-tier="${esc(t.quality_tier)}"${t.descoped ? ` data-arch-descoped="1"` : ""}${triggerNodes.length ? ` data-arch-xintegr="${esc(triggerNodes.join(" "))}"` : ""} role="button" tabindex="0" title="${esc(tip)}">
+      <span class="dot st-${t.state}"></span>
+      ${seq ? `<span class="arch-seq-chip" title="模块内第 ${seq} 批依赖层级 · 同批任务可并行">#${seq}</span>` : ""}
+      <span class="arch-task-id">${esc(t.task_id)}</span>
+      <span class="arch-task-title">${esc(t.title)}</span>
+      ${archPriorityHtml(t.priority, true)}
+      ${triggerNodes.length ? `<span class="arch-trig-mark" title="联调节点触发器：${esc(triggerNodes.join("、"))}">联调</span>` : ""}
+      ${archTierChipHtml(t.quality_tier, t.descoped)}
+    </div>`;
+}
+
+function archOrderedTasks(mod) {
+  const tasks = archArr(mod && mod.tasks);
+  const taskOrder = archArr(mod && mod.task_order);
+  const rank = new Map(taskOrder.map((id, i) => [id, i]));
+  return [...tasks].sort((a, b) => {
+    const sa = Number.isFinite(a.seq) ? a.seq : 1; const sb = Number.isFinite(b.seq) ? b.seq : 1;
+    if (sa !== sb) return sa - sb;
+    const ra = rank.has(a.task_id) ? rank.get(a.task_id) : 1e6; const rb = rank.has(b.task_id) ? rank.get(b.task_id) : 1e6;
+    if (ra !== rb) return ra - rb;
+    return (a.order || 0) - (b.order || 0);
+  });
+}
+
+function archModuleCardHtml(arch, mod, rect, ctx) {
+  const collapsed = Boolean(ctx.collapsed[mod.module_id]);
+  const isSel = ctx.selModule === mod.module_id;
+  const inFocus = ctx.focusMods ? ctx.focusMods.has(mod.module_id) : false;
+  const cls = ["arch-mod-card", "state-" + mod.state, isSel ? "is-selected" : "", inFocus && !isSel ? "is-related" : "", ctx.focusMods && !inFocus ? "is-dimmed" : "", collapsed ? "is-collapsed" : ""].filter(Boolean).join(" ");
+  const fillCls = mod.state === "DONE" ? "fill-ok" : mod.state === "ACTIVE" ? "fill-gold" : mod.state === "PARTIAL" ? "fill-warn" : mod.state === "EMPTY" ? "fill-empty" : "fill-steel";
+  const liveGroups = archArr(mod.live_groups);
+  const rowsHtml = collapsed
+    ? `<div class="arch-row-collapsed">任务已收起 · 完成 ${mod.done}/${mod.total}</div>`
+    : (mod.tasks.length ? archOrderedTasks(mod).map((t) => archTaskRowHtml(arch, t, ctx)).join("") : `<div class="arch-empty-hint">尚未拆解任务</div>`);
+  const waveNo = Number.isFinite(mod.wave) ? mod.wave + 1 : null;
+  const orderNo = Number.isFinite(mod.order) && mod.order > 0 ? mod.order : null;
+  const deps = archArr(mod.module_depends_on);
+  const orderTip = `模块执行顺序：${orderNo ? "第 " + orderNo + " 位" : "未定"}${waveNo ? " · 第 " + waveNo + " 波" : ""}${deps.length ? " · 前置模块：" + deps.join("、") : " · 无前置模块（起点）"}${mod.cyclic ? " · 位于循环依赖中，按强连通分量展示" : ""}`;
+  const orderChip = (waveNo || orderNo) ? `<span class="arch-order-chip" title="${esc(orderTip)}">${waveNo ? `W${waveNo}` : ""}${waveNo && orderNo ? "·" : ""}${orderNo ? `#${orderNo}` : ""}</span>` : "";
+  const depsMeta = `<span class="arch-mod-deps" title="${esc(orderTip)}">${deps.length ? `前置 ${esc(deps.join("/"))}` : "无前置模块"}${mod.cyclic ? " · 循环" : ""}</span>`;
+  const meta = [
+    depsMeta,
+    `<span class="arch-mod-done">完成 ${mod.done}/${mod.total}</span>`,
+    mod.running ? `<span class="arch-meta-run tone-RUNNING">进行中 ${mod.running}</span>` : "",
+    mod.failed ? `<span class="arch-meta-fail tone-FAILED">失败 ${mod.failed}</span>` : "",
+    mod.blocked ? `<span class="arch-meta-blocked tone-BLOCKED">受阻 ${mod.blocked}</span>` : "",
+    mod.descoped ? `<span class="arch-meta-descoped">减重 ${mod.descoped}</span>` : "",
+  ].join("");
+  const foot = `<footer class="arch-mod-foot">
+    ${mod.groups.length ? mod.groups.slice(0, 2).map((g) => `<span class="arch-chip arch-group-chip${liveGroups.includes(g) ? " is-live" : ""}" title="执行组 ${esc(g)}${liveGroups.includes(g) ? " · 执行中" : ""}">组 ${esc(archShortId(g, 12))}${liveGroups.includes(g) ? " · 执行中" : ""}</span>`).join("") + (mod.groups.length > 2 ? `<span class="arch-chip arch-chip-ghost" title="该模块共 ${mod.groups.length} 个执行组：${esc(mod.groups.join("、"))}">+${mod.groups.length - 2}</span>` : "") : `<span class="arch-chip arch-chip-ghost">未入执行组</span>`}
+    ${mod.xintegr_ids.length ? `<span class="arch-chip arch-x-chip" title="关联联调节点：${esc(mod.xintegr_ids.join("、"))}">联调 ${mod.xintegr_ids.length}</span>` : ""}
+    <span class="arch-card-cta">详情 ›</span>
+  </footer>`;
+  return `<article class="${cls}" data-arch-module="${esc(mod.module_id)}" data-module-state="${esc(mod.state)}" data-arch-progress="${mod.progress_pct}" tabindex="0" role="button" aria-label="模块 ${esc(mod.module_id)} ${esc(mod.title)}，${esc(ARCH_MODULE_STATE_LABEL[mod.state] || mod.state)}，完成 ${mod.done}/${mod.total}" style="left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px">
+    <header class="arch-mod-head">
+      <div class="arch-mod-top">
+        <span class="arch-mod-id">${esc(mod.module_id)}</span>
+        ${orderChip}
+        ${mod.gdd_ref ? `<span class="arch-mod-ref" title="GDD 引用">${esc(mod.gdd_ref)}</span>` : ""}
+        ${archModuleBadgeHtml(mod.state)}
+        ${mod.core ? `<span class="arch-chip arch-core-chip" title="核心模块">核心</span>` : ""}
+        ${archPriorityHtml(mod.priority, false)}
+        <button type="button" class="arch-collapse-btn" data-arch-toggle="${esc(mod.module_id)}" title="${collapsed ? "展开任务" : "收起任务"}" aria-label="${collapsed ? "展开" : "收起"}模块 ${esc(mod.module_id)} 的任务">${collapsed ? "▸" : "▾"}</button>
+      </div>
+      <div class="arch-mod-title" title="${esc(mod.title)}">${esc(mod.title)}</div>
+      <div class="arch-mod-meta">${meta}</div>
+      <div class="track arch-mod-track" role="progressbar" aria-label="${esc(mod.module_id)} 进度" aria-valuenow="${mod.progress_pct}" aria-valuemin="0" aria-valuemax="100"><div class="fill ${fillCls}" style="width:${mod.progress_pct}%"></div></div>
+    </header>
+    <div class="arch-mod-body">${rowsHtml}</div>
+    ${foot}
+  </article>`;
+}
+
+function archXCardHtml(arch, x, rect, ctx) {
+  const mids = archXintegrModuleIds(arch, x);
+  const isSel = ctx.selX === x.node_id;
+  const taskHit = Boolean(ctx.focus) && ctx.focus.type === "task" && x.trigger_task_ids.includes(ctx.focus.id);
+  const inFocus = ctx.focusMods ? mids.some((m) => ctx.focusMods.has(m)) : true;
+  const cls = ["arch-x-card", "st-" + x.state, isSel || taskHit ? "is-selected" : "", inFocus && !(isSel || taskHit) ? "is-related" : "", ctx.focusMods && !inFocus ? "is-dimmed" : ""].filter(Boolean).join(" ");
+  const symText = x.symbols.length ? x.symbols.slice(0, 4).join(" · ") + (x.symbols.length > 4 ? " …" : "") : "无 symbol";
+  return `<article class="${cls}" data-arch-xinteg-card="${esc(x.node_id)}" data-arch-x-state="${esc(x.state)}" data-arch-x-modules="${esc(mids.join(" "))}" data-arch-triggers="${esc(x.trigger_task_ids.join(" "))}" style="left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px" tabindex="0" role="button" aria-label="联调节点 ${esc(x.node_id)} ${esc(x.title)}，${esc(x.status_zh)}，触发任务 ${x.done}/${x.total}">
+    <div class="arch-x-top"><span class="arch-x-id">${esc(x.node_id)}</span><span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></div>
+    <div class="arch-x-title" title="${esc(x.title)}">${esc(x.title)}</div>
+    <div class="arch-x-mods">${mids.length ? mids.map((m) => `<span class="arch-x-mod">${esc(m)}</span>`).join("") : `<span class="arch-muted">未关联模块</span>`}<span class="arch-x-trig">触发 ${x.done}/${x.total}</span>${x.checks.length ? `<span class="arch-x-check-count">检查 ${x.checks.length}</span>` : ""}</div>
+    <div class="arch-x-syms" title="${esc(x.symbols.join(", ") || "无 symbol")}">${esc(symText)}</div>
+  </article>`;
+}
+
+function archUnassignedCardHtml(arch, t, rect, ctx) {
+  const isSel = ctx.selTaskIds.has(t.task_id) && Boolean(ctx.focus) && ctx.focus.type === "task";
+  const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+  const cls = ["arch-u-card", "st-" + t.state, isSel ? "is-selected" : ""].filter(Boolean).join(" ");
+  const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
+  return `<article class="${cls}" data-arch-unassigned="${esc(t.task_id)}" data-arch-u-state="${esc(t.state)}" style="left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px" tabindex="0" role="button" title="${esc(tip)}">
+    <div class="arch-u-top"><span class="dot st-${t.state}"></span><span class="arch-u-id">${esc(t.task_id)}</span>${archPriorityHtml(t.priority, true)}</div>
+    <div class="arch-u-title">${esc(t.title)}</div>
+  </article>`;
+}
+
+function archLegendHtml(edgeKind) {
+  const kinds = [{ k: "all", label: "全部关联" }, { k: "contract", label: "contract 契约" }, { k: "arbitration", label: "arbitration 仲裁" }, { k: "dependency", label: "dependency 依赖" }];
+  const kindBtns = kinds.map(({ k, label }) => `<button type="button" class="arch-kind-filter kind-${k}${edgeKind === k ? " is-active" : ""}" data-arch-edge-kind="${k}" aria-pressed="${edgeKind === k ? "true" : "false"}" title="筛选 ${k === "all" ? "全部" : k} 类型的跨模块关联边"><span class="arch-kind-swatch kind-${k}"></span>${esc(label)}</button>`).join("");
+  return `<div class="arch-legend">
+    <div class="arch-legend-group"><span class="arch-legend-title">模块状态</span><span class="arch-legend-item"><span class="arch-swatch m-DONE"></span>已完成</span><span class="arch-legend-item"><span class="arch-swatch m-ACTIVE"></span>进行中</span><span class="arch-legend-item"><span class="arch-swatch m-PARTIAL"></span>部分完成</span><span class="arch-legend-item"><span class="arch-swatch m-PENDING"></span>未开始</span><span class="arch-legend-item"><span class="arch-swatch m-EMPTY"></span>无任务</span></div>
+    <div class="arch-legend-group"><span class="arch-legend-title">关联边</span>${kindBtns}<span class="arch-legend-item"><span class="arch-xedge-swatch"></span>联调关联</span></div>
+    <div class="arch-legend-group arch-legend-tiers"><span class="arch-legend-title">质量档</span><span class="arch-legend-item">${archTierChipHtml("Q3", false)} 完整交付</span><span class="arch-legend-item">${archTierChipHtml("Q2", true)} 轻度减重</span><span class="arch-legend-item">${archTierChipHtml("Q1", true)} 大幅减重</span><span class="arch-legend-item">${archTierChipHtml("Q0", true)} 延后/裁剪</span></div>
+  </div>`;
+}
+
+function archStatsHtml(arch) {
+  const s = arch.stats;
+  const pending = arch.descoping.pending_count || 0;
+  const src = ARCH_SOURCE_LABEL[arch.source] || arch.source || "未知来源";
+  return `<section class="arch-stats" aria-label="架构视图统计">
+    <div class="arch-stat"><span class="arch-stat-label">已完成模块</span><strong class="arch-stat-value" data-arch-stat="modules">${s.modules_done}/${s.modules_total}</strong></div>
+    <div class="arch-stat"><span class="arch-stat-label">任务</span><strong class="arch-stat-value" data-arch-stat="tasks">${s.tasks_done}/${s.tasks_total}</strong><span class="arch-stat-sub">进行中 ${s.tasks_running} · 失败 ${s.tasks_failed}</span></div>
+    <div class="arch-stat"><span class="arch-stat-label">联调节点</span><strong class="arch-stat-value" data-arch-stat="xintegr">${s.xintegr_done}/${s.xintegr_total}</strong></div>
+    <div class="arch-stat${s.descoped_tasks || pending ? " has-descoping" : ""}"><span class="arch-stat-label">已减重</span><strong class="arch-stat-value" data-arch-stat="descoped">${s.descoped_tasks}</strong><span class="arch-stat-unit">个</span>${pending ? `<span class="arch-pending-chip" data-arch-pending="${pending}" title="存在待人工审批的减重提案">待审批提案 ${pending}</span>` : ""}</div>
+    <div class="arch-stat arch-stat-source"><span class="arch-stat-label">规划来源</span><span class="arch-chip arch-source-chip">${esc(src)}</span><span class="arch-stat-sub">${esc(arch.schema_version)}</span></div>
+  </section>`;
+}
+
+function buildArchitectureHtml(archOrTopology, opts) {
+  const o = opts || {};
+  let arch = archOrTopology;
+  if (arch && arch.architecture) arch = normalizeArchitecture(arch, o.session || null);
+  // 只接受架构视图（normalizeArchitecture 的产物，或带 .architecture 的 /topology 响应）。
+  // 旧拓扑（project-topology/v1、deriveTopology 的回退结果）没有 descoping/stats/数组型 xintegr → 一律返回空串走旧渲染。
+  if (!arch || typeof arch !== "object" || arch.schema_version === "project-topology/v1") return "";
+  if (!Array.isArray(arch.modules) || !arch.modules.length || !arch.stats || !arch.descoping || !Array.isArray(arch.xintegr)) return "";
+  const L = ARCH_LAYOUT;
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  const collapsed = o.collapsed === undefined ? archViewState.collapsed : o.collapsed;
+  const edgeKind = ["all", "contract", "arbitration", "dependency"].includes(o.edgeKind) ? o.edgeKind : (o.edgeKind === undefined ? (archViewState.edgeKind || "all") : "all");
+  const zoom = archClamp(Number(o.zoom === undefined ? archViewState.zoom : o.zoom) || 1, L.zoomMin, L.zoomMax);
+  // 旧项目在途补齐（backfill_mode=visual_only）：顶部显示只读诊断横幅；可经 opts.readonly / arch.backfill_mode 触发。
+  const readonly = o.readonly === true || o.backfillMode === "visual_only" || arch.backfill_mode === "visual_only" || arch.backfill === "visual_only" || arch.backfill === true || arch.executable === false;
+
+  const aggEdges = aggregateArchLinks(arch);
+  const layout = computeArchLayout(arch, { collapsed, aggEdges });
+  const edges = buildArchEdges(arch, layout, aggEdges);
+  const xEdges = buildArchXEdges(arch, layout);
+  const focusMods = archFocusModules(arch, aggEdges, xEdges, focus);
+
+  const selModule = focus && focus.type === "module" ? focus.id : (focus && focus.type === "task" ? archTaskModuleId(arch, focus.id) : "");
+  const selX = focus && focus.type === "xinteg" ? focus.id : "";
+  const selTaskIds = new Set();
+  if (focus && focus.type === "task") selTaskIds.add(focus.id);
+  if (focus && focus.type === "xinteg") {
+    const fx = archFindXintegr(arch, focus.id);
+    if (fx) fx.trigger_task_ids.forEach((tid) => selTaskIds.add(tid));
+  }
+  const ctx = { arch, aggEdges, edges, xEdges, focus, focusMods, selModule, selX, selTaskIds, collapsed, layout };
+
+  const svg = buildArchitectureEdgesSvg(arch, layout, { aggEdges, edges, xEdges, focus, edgeKind, focusMods });
+
+  let body = svg;
+  // v6.2：波次横带——按硬依赖推导的执行波次分区展示；同波模块可并行，软关联不参与分层。
+  for (const band of archArr(layout.waves)) {
+    const wmods = band.module_ids.map((id) => archFindModule(arch, id)).filter(Boolean);
+    const wTasks = wmods.reduce((n, m) => n + archArr(m.tasks).length, 0);
+    const wDone = wmods.reduce((n, m) => n + archArr(m.tasks).filter((t) => t.done).length, 0);
+    const wModDone = wmods.filter((m) => m.state === "DONE").length;
+    body += `<div class="arch-wave-band-title" data-arch-wave="${esc(String(band.wave))}" style="left:${L.padX}px;top:${band.titleY}px;width:${layout.width - L.padX * 2}px">
+      <span class="arch-band-name">${esc(band.label)}</span>
+      <span class="arch-band-sub">${band.count} 个模块${band.count > 1 ? " · 同波可并行" : " · 串行等待上游"} · 模块完成 ${wModDone}/${band.count} · 任务 ${wDone}/${wTasks}${band.cyclic ? " · 含循环依赖（按强连通分量展示）" : ""}</span>
+      <span class="arch-band-count">${band.count} 模块</span>
+    </div>`;
+    body += `<div class="arch-wave-band-rule" style="left:${L.padX}px;top:${band.titleY + 25}px;width:${layout.width - L.padX * 2}px"></div>`;
+  }
+  const xBand = layout.bands.xintegr;
+  if (xBand) {
+    const xDone = arch.xintegr.filter((x) => x.state === "SUCCEEDED").length;
+    body += `<div class="arch-band-title arch-band-x" style="left:${L.padX}px;top:${xBand.titleY}px;width:${layout.width - L.padX * 2}px"><span class="arch-band-name">联调节点</span><span class="arch-band-sub">跨模块集成里程碑 · 触发任务在模块卡片内带「联调」标记</span><span class="arch-band-count">完成 ${xDone}/${arch.xintegr.length}</span></div>`;
+  }
+  const uBand = layout.bands.unassigned;
+  if (uBand) {
+    body += `<div class="arch-band-title arch-band-u" style="left:${L.padX}px;top:${uBand.titleY}px;width:${layout.width - L.padX * 2}px"><span class="arch-band-name">兼容节点</span><span class="arch-band-sub">基础工程 / 模块联调 / 终验（不属于策划模块）</span><span class="arch-band-count">${layout.legacy_nodes.length} 项</span></div>`;
+  }
+  for (const rect of layout.modules) {
+    const mod = archFindModule(arch, rect.module_id);
+    if (mod) body += archModuleCardHtml(arch, mod, rect, ctx);
+  }
+  for (const rect of layout.xintegr) {
+    const x = archFindXintegr(arch, rect.node_id);
+    if (x) body += archXCardHtml(arch, x, rect, ctx);
+  }
+  layout.unassigned.forEach((rect, i) => {
+    const t = layout.legacy_nodes[i];
+    if (t) body += archUnassignedCardHtml(arch, t, rect, ctx);
+  });
+
+  const focusKey = focus && focus.type && focus.id ? `${focus.type}:${focus.id}` : "";
+  const detail = buildArchDetailHtml(arch, { focus });
+
+  return `<div class="arch-root" data-arch-focus="${esc(focusKey)}" data-arch-edge-filter="${esc(edgeKind)}" data-arch-source="${esc(arch.source)}">
+    ${readonly ? buildArchReadonlyBannerHtml() : ""}
+    ${archStatsHtml(arch)}
+    <div class="arch-toolbar">
+      ${archLegendHtml(edgeKind)}
+      <div class="arch-zoom" role="group" aria-label="缩放">
+        <button type="button" class="arch-zoom-btn" data-arch-zoom="out" title="缩小" aria-label="缩小">−</button>
+        <span id="arch-zoom-label" class="arch-zoom-label" title="当前缩放比例">${Math.round(zoom * 100)}%</span>
+        <button type="button" class="arch-zoom-btn" data-arch-zoom="in" title="放大" aria-label="放大">＋</button>
+        <button type="button" class="arch-zoom-btn arch-zoom-fit" data-arch-zoom="reset" title="适应宽度并重置缩放">适应</button>
+      </div>
+    </div>
+    <div class="arch-hint">按硬依赖分波（W1、W2…）：同波模块可并行，软关联只提示不决定顺序；任务前 <span class="arch-seq-chip">#n</span> 表示模块内第 n 批依赖层级（同批可并行）。点击模块 / 任务 / 联调节点 / 关联边查看详情，再次点击取消聚焦；Ctrl + 滚轮缩放，拖拽空白处平移。</div>
+    <div class="arch-main">
+      <div class="arch-canvas-col">
+        <div class="arch-canvas-scroll" id="arch-canvas-scroll" tabindex="-1">
+          <div class="arch-canvas-sizer" id="arch-canvas-sizer" style="width:${Math.round(layout.width * zoom)}px;height:${Math.round(layout.height * zoom)}px">
+            <div class="arch-world" id="arch-world" data-world-w="${layout.width}" data-world-h="${layout.height}" style="width:${layout.width}px;height:${layout.height}px;transform:scale(${zoom});transform-origin:0 0">
+              ${body}
+            </div>
+          </div>
+        </div>
+      </div>
+      <aside class="arch-detail-slot" id="arch-detail-slot" aria-live="polite">${detail}</aside>
+    </div>
+  </div>`;
+}
+
+// ---------- v6.2 四阶段泳道（模块 × 四阶段；无旧 6 角色行） ----------
+
+function phaseModulesOrdered(arch) {
+  const mods = archArr(arch && arch.modules);
+  const idx = new Map(mods.map((m, i) => [m.module_id, i]));
+  return [...mods].sort((a, b) => {
+    const wa = Number.isFinite(a.wave) ? a.wave : 0; const wb = Number.isFinite(b.wave) ? b.wave : 0;
+    if (wa !== wb) return wa - wb;
+    const oa = Number.isFinite(a.order) ? a.order : idx.get(a.module_id) + 1; const ob = Number.isFinite(b.order) ? b.order : idx.get(b.module_id) + 1;
+    if (oa !== ob) return oa - ob;
+    return idx.get(a.module_id) - idx.get(b.module_id);
+  });
+}
+
+function phaseStageOf(t) {
+  const d = archStr(t && t.dev_stage, "");
+  if (STAGES.some((s) => s.id === d)) return d;
+  const kind = archStr(t && t.kind, "").toUpperCase();
+  const id = archStr(t && t.task_id, "").toUpperCase();
+  if (kind === "QA_FINAL" || id === "QA-FINAL" || id.startsWith("QA-")) return "DEV_STAGE_4";
+  if (kind === "INTEG" || kind === "XINTEG" || id.startsWith("INTEG") || id.startsWith("XINTEG")) return "DEV_STAGE_3";
+  if (kind === "TECH" || id.startsWith("TECH")) return "DEV_STAGE_1";
+  return "DEV_STAGE_2";
+}
+
+// 模块对之间的关联计数：dependency 来自任务跨模块 depends_on（或 hard dependency 链路），
+// arbitration / contract 来自 cross_links。矩阵与行头共用同一口径。
+function phaseLinkIndex(arch) {
+  const pairs = new Map();
+  const key = (a, b) => `${a}→${b}`;
+  const ensure = (fm, tm) => {
+    const k = key(fm, tm);
+    if (!pairs.has(k)) pairs.set(k, { dependency: 0, arbitration: 0, contract: 0 });
+    return pairs.get(k);
+  };
+  const taskToMod = new Map();
+  archArr(arch && arch.modules).forEach((m) => archArr(m.tasks).forEach((t) => taskToMod.set(t.task_id, m.module_id)));
+  const taskDeps = new Map();
+  archArr(arch && arch.modules).forEach((m) => archArr(m.tasks).forEach((t) => {
+    archArr(t.depends_on).forEach((d) => {
+      const dm = taskToMod.get(d);
+      if (dm && dm !== m.module_id) taskDeps.set(key(dm, m.module_id), (taskDeps.get(key(dm, m.module_id)) || 0) + 1);
+    });
+  }));
+  for (const l of archArr(arch && arch.cross_links)) {
+    const fm = resolveArchModuleId(arch, l.from_module) || taskToMod.get(l.from_task);
+    const tm = resolveArchModuleId(arch, l.to_module) || taskToMod.get(l.to_task);
+    if (!fm || !tm || fm === tm) continue;
+    const k = archKindKey(l.kind);
+    if (k === "dependency" || k === "arbitration" || k === "contract") ensure(fm, tm)[k] += 1;
+  }
+  for (const [k, n] of taskDeps) {
+    const [fm, tm] = k.split("→");
+    const p = ensure(fm, tm);
+    if (p.dependency === 0) p.dependency = n;
+  }
+  // 后端/推导出的 module_depends_on 作为兜底（极端情况下只有聚合依赖、没有明细链）。
+  archArr(arch && arch.modules).forEach((m) => archArr(m.module_depends_on).forEach((fm) => {
+    if (fm && fm !== m.module_id) { const p = ensure(fm, m.module_id); if (p.dependency === 0) p.dependency = 1; }
+  }));
+  return pairs;
+}
+
+function phasePairCodes(p, edgeKind) {
+  if (!p) return [];
+  const kinds = edgeKind && edgeKind !== "all" ? [edgeKind] : ["dependency", "arbitration", "contract"];
+  const code = { dependency: "D", arbitration: "A", contract: "C" };
+  return kinds.filter((k) => p[k] > 0).map((k) => ({ kind: k, code: code[k], count: p[k], text: `${code[k]}${p[k]}` }));
+}
+
+function phasePairTitle(fm, tm, p) {
+  const bits = [];
+  if (p.dependency) bits.push(`硬依赖 ${p.dependency}`);
+  if (p.arbitration) bits.push(`仲裁 ${p.arbitration}`);
+  if (p.contract) bits.push(`契约 ${p.contract}`);
+  return `${fm} → ${tm}：${bits.length ? bits.join("，") : "无直接关联"}`;
+}
+
+function buildPhaseMatrixHtml(arch, edgeKind, open) {
+  const mods = phaseModulesOrdered(arch);
+  if (mods.length < 2) return "";
+  const pairs = phaseLinkIndex(arch);
+  const colHeads = mods.map((m) => `<th scope="col"><button type="button" class="phase-mx-mod" data-phase-module="${esc(m.module_id)}" title="${esc(m.module_id + " · " + m.title)}">${esc(m.module_id)}</button></th>`).join("");
+  const rows = mods.map((fm) => {
+    const cells = mods.map((tm) => {
+      if (fm.module_id === tm.module_id) return `<td class="phase-mx-cell is-self" title="同一模块">·</td>`;
+      const p = pairs.get(`${fm.module_id}→${tm.module_id}`);
+      const codes = phasePairCodes(p, edgeKind);
+      const title = phasePairTitle(fm.module_id, tm.module_id, p || { dependency: 0, arbitration: 0, contract: 0 });
+      if (!codes.length) return `<td class="phase-mx-cell is-empty" title="${esc(title)}">·</td>`;
+      return `<td class="phase-mx-cell has-link"><button type="button" class="phase-mx-btn" data-phase-matrix-from="${esc(fm.module_id)}" data-phase-matrix-to="${esc(tm.module_id)}" aria-label="${esc(title + "；点击查看关联详情")}" title="${esc(title + "；点击查看关联详情")}">${codes.map((c) => `<span class="phase-mx-code kind-${c.kind}">${esc(c.text)}</span>`).join("")}</button></td>`;
+    }).join("");
+    return `<tr><th scope="row"><button type="button" class="phase-mx-mod" data-phase-module="${esc(fm.module_id)}" title="${esc(fm.module_id + " · " + fm.title)}"><span class="phase-mx-wave">W${Number.isFinite(fm.wave) ? fm.wave + 1 : 1}</span>${esc(fm.module_id)}</button></th>${cells}</tr>`;
+  }).join("");
+  const totalLinks = [...pairs.values()].reduce((n, p) => n + p.dependency + p.arbitration + p.contract, 0);
+  return `<details class="phase-matrix"${open === false ? "" : " open"} data-phase-matrix="1">
+    <summary>模块关联矩阵 <span class="phase-matrix-sub">行 → 列（上游/来源 → 下游/接收） · D 硬依赖 · A 仲裁 · C 契约 · 共 ${totalLinks} 条关系 · 点击单元格查看该关联详情</span></summary>
+    <div class="phase-matrix-scroll">
+      <table class="phase-matrix-table" aria-label="模块关联矩阵">
+        <thead><tr><th scope="col" class="phase-mx-corner">上游 ↓ / 下游 →</th>${colHeads}</tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="phase-matrix-note">D 决定执行波次（硬依赖，必须等待）；A 仲裁与 C 契约是跨模块联调时必须对齐的软关联，不决定排期。空白格表示两模块无直接关联。</div>
+  </details>`;
+}
+
+function buildPhaseLaneHtml(arch, mod, ctx) {
+  const focus = ctx.focus;
+  const tasks = archOrderedTasks(mod);
+  const deps = archArr(mod.module_depends_on);
+  const blocks = archArr(mod.module_blocks);
+  const xs = archArr(mod.xintegr_ids);
+  const pairs = ctx.pairs;
+  let relCount = 0;
+  for (const [k, p] of pairs) {
+    const [a, b] = k.split("→");
+    if (a === mod.module_id || b === mod.module_id) relCount += p.dependency + p.arbitration + p.contract;
+  }
+  const sel = Boolean(focus) && ((focus.type === "module" && focus.id === mod.module_id) || (focus.type === "task" && tasks.some((t) => t.task_id === focus.id)));
+  const fillCls = mod.state === "DONE" ? "fill-ok" : mod.state === "ACTIVE" ? "fill-gold" : mod.state === "PARTIAL" ? "fill-warn" : mod.state === "EMPTY" ? "fill-empty" : "fill-steel";
+  const waveNo = Number.isFinite(mod.wave) ? mod.wave + 1 : null;
+  const orderNo = Number.isFinite(mod.order) ? mod.order : null;
+  const depChips = deps.length ? deps.map((id) => `<span class="phase-rel-chip" data-phase-module="${esc(id)}" title="前置模块 ${esc(id)}（硬依赖）；点击查看">${esc(id)}</span>`).join("") : `<span class="phase-rel-empty">无（起点）</span>`;
+  const blockChips = blocks.length ? blocks.map((id) => `<span class="phase-rel-chip phase-rel-chip-out" data-phase-module="${esc(id)}" title="下游模块 ${esc(id)}；点击查看">${esc(id)}</span>`).join("") : `<span class="phase-rel-empty">—</span>`;
+  const head = `<div class="phase-lane-head${sel ? " is-selected" : ""}" data-phase-module="${esc(mod.module_id)}" role="button" tabindex="0" aria-label="模块 ${esc(mod.module_id)} ${esc(mod.title)}，${esc(ARCH_MODULE_STATE_LABEL[mod.state] || mod.state)}，第 ${waveNo || "?"} 波，全序第 ${orderNo || "?"} 位，完成 ${mod.done}/${mod.total}">
+    <div class="phase-lane-top"><span class="arch-order-chip" title="执行顺序：第 ${waveNo || "?"} 波 · 全序 #${orderNo || "?"}">${waveNo ? `W${waveNo}` : ""}${waveNo && orderNo ? "·" : ""}${orderNo ? `#${orderNo}` : ""}</span><span class="arch-mod-id">${esc(mod.module_id)}</span>${archModuleBadgeHtml(mod.state)}${mod.core ? `<span class="arch-chip arch-core-chip">核心</span>` : ""}${mod.priority ? archPriorityHtml(mod.priority, false) : ""}</div>
+    <div class="phase-lane-title" title="${esc(mod.title)}">${esc(mod.title)}</div>
+    <div class="phase-lane-meta"><span class="phase-lane-done">完成 ${mod.done}/${mod.total}</span>${mod.running ? `<span class="phase-lane-run">进行中 ${mod.running}</span>` : ""}${mod.failed ? `<span class="phase-lane-fail">失败 ${mod.failed}</span>` : ""}${mod.descoped ? `<span class="phase-lane-descoped">减重 ${mod.descoped}</span>` : ""}<span class="phase-rel-count" title="该模块参与的全部跨模块关系（硬依赖 + 仲裁 + 契约）">关联 ${relCount}</span></div>
+    <div class="track phase-lane-track" role="progressbar" aria-label="${esc(mod.module_id)} 进度" aria-valuenow="${mod.progress_pct}" aria-valuemin="0" aria-valuemax="100"><div class="fill ${fillCls}" style="width:${mod.progress_pct}%"></div></div>
+    <div class="phase-lane-rel"><span class="phase-rel-label">前置</span>${depChips}<span class="phase-rel-label">下游</span>${blockChips}</div>
+    ${xs.length ? `<div class="phase-lane-x" title="关联联调节点：${esc(xs.join("、"))}">联调检查点 ${xs.map((id) => `<code class="arch-sym">${esc(id)}</code>`).join(" ")}</div>` : ""}
+  </div>`;
+  const cells = STAGES.map((stage) => {
+    const list = tasks.filter((t) => phaseStageOf(t) === stage.id);
+    const cards = list.length ? list.map((t) => {
+      const seq = Number.isFinite(t.seq) && t.seq > 0 ? t.seq : null;
+      const triggerNodes = archArr(arch.xintegr).filter((x) => x.trigger_task_ids.includes(t.task_id)).map((x) => x.node_id);
+      const isSel = Boolean(focus) && focus.type === "task" && focus.id === t.task_id;
+      const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state} · ${t.quality_tier_label}${t.descoped ? "（已减重）" : ""}${seq ? ` · 模块内第 ${seq} 批` : ""}${triggerNodes.length ? " · 触发联调节点 " + triggerNodes.join("、") : ""}`;
+      return `<button type="button" class="phase-task st-${t.state}${isSel ? " is-selected" : ""}${t.descoped ? " is-descoped" : ""}" data-phase-task="${esc(t.task_id)}" data-phase-task-state="${esc(t.state)}" data-phase-task-stage="${esc(stage.id)}" title="${esc(tip)}" aria-label="${esc(tip)}">
+        <span class="phase-task-top"><span class="dot st-${t.state}"></span>${seq ? `<span class="arch-seq-chip" title="模块内第 ${seq} 批依赖层级 · 同批可并行">#${seq}</span>` : ""}<span class="phase-task-id">${esc(t.task_id)}</span>${archPriorityHtml(t.priority, true)}${archTierChipHtml(t.quality_tier, t.descoped)}</span>
+        <span class="phase-task-title" title="${esc(t.title)}">${esc(t.title)}</span>
+        <span class="phase-task-foot"><span class="phase-task-state">${esc(t.state_zh || t.state)}</span>${triggerNodes.length ? `<span class="phase-task-trig">联调</span>` : ""}${t.kind ? `<span class="phase-task-kind">${esc(t.kind)}</span>` : ""}</span>
+      </button>`;
+    }).join("") : `<div class="phase-cell-empty">—</div>`;
+    return `<div class="phase-cell" data-phase-stage="${esc(stage.id)}" data-phase-module="${esc(mod.module_id)}" data-phase-count="${list.length}">${cards}</div>`;
+  }).join("");
+  return `<section class="phase-lane${sel ? " is-selected" : ""}" data-phase-lane="${esc(mod.module_id)}" data-phase-wave="${esc(String(mod.wave))}" aria-label="模块泳道 ${esc(mod.module_id)}"><div class="phase-lane-grid">${head}${cells}</div></section>`;
+}
+
+function buildPhaseSideBandsHtml(arch, focus) {
+  const xs = archArr(arch.xintegr);
+  let html = "";
+  if (xs.length) {
+    html += `<section class="phase-side-band" data-phase-xband="1"><div class="phase-side-band-title"><span>跨模块联调检查点</span><span class="phase-side-band-sub">触发任务完成才会激活 · 点击查看检查项与触发任务（联调检查点不代表真实集成测试已通过）</span></div><div class="phase-side-grid">${xs.map((x) => {
+      const mids = archXintegrModuleIds(arch, x);
+      const sel = Boolean(focus) && focus.type === "xinteg" && focus.id === x.node_id;
+      return `<button type="button" class="phase-x-card st-${x.state}${sel ? " is-selected" : ""}" data-phase-xinteg="${esc(x.node_id)}" title="${esc(x.node_id + " · " + x.title + " · " + x.status_zh)}">
+        <span class="phase-x-top"><span class="phase-x-id">${esc(x.node_id)}</span><span class="arch-state-badge x-${x.state}">${esc(x.status_zh)}</span></span>
+        <span class="phase-x-title">${esc(x.title)}</span>
+        <span class="phase-x-meta">${mids.length ? mids.map((m) => `<span class="arch-x-mod">${esc(m)}</span>`).join("") : "未关联模块"}<span class="phase-x-trig">触发 ${x.done}/${x.total}</span>${x.checks.length ? `<span class="phase-x-check">检查 ${x.checks.length}</span>` : ""}</span>
+      </button>`;
+    }).join("")}</div></section>`;
+  }
+  const un = archLegacyNodes(arch);
+  if (un.length) {
+    html += `<section class="phase-side-band" data-phase-uband="1"><div class="phase-side-band-title"><span>基础工程 / 终验 / 兼容任务</span><span class="phase-side-band-sub">不属于策划模块但属于项目 DAG 的任务；点击查看详情</span></div><div class="phase-side-grid phase-side-grid-tasks">${un.map((t) => {
+      const sel = Boolean(focus) && focus.type === "task" && focus.id === t.task_id;
+      const tip = `${t.task_id} · ${t.title} · ${t.state_zh || t.state}`;
+      return `<button type="button" class="phase-u-card st-${t.state}${sel ? " is-selected" : ""}" data-phase-unassigned="${esc(t.task_id)}" title="${esc(tip)}"><span class="dot st-${t.state}"></span><span class="phase-u-id">${esc(t.task_id)}</span><span class="phase-u-title">${esc(t.title)}</span><span class="phase-u-state">${esc(t.state_zh || t.state)}</span></button>`;
+    }).join("")}</div></section>`;
+  }
+  return html;
+}
+
+function buildPhaseSwimlaneHtml(archOrTopology, opts) {
+  const o = opts || {};
+  let arch = archOrTopology;
+  if (arch && arch.architecture) arch = normalizeArchitecture(arch, o.session || null);
+  if (!arch || typeof arch !== "object" || arch.schema_version === "project-topology/v1") return "";
+  if (!Array.isArray(arch.modules) || !arch.modules.length || !arch.stats || !arch.descoping || !Array.isArray(arch.xintegr)) return "";
+  const focus = o.focus === undefined ? archViewState.focus : o.focus;
+  const edgeKind = ["all", "contract", "arbitration", "dependency"].includes(o.edgeKind) ? o.edgeKind : (o.edgeKind === undefined ? (archViewState.edgeKind || "all") : "all");
+  const readonly = o.readonly === true || o.backfillMode === "visual_only" || arch.backfill_mode === "visual_only" || arch.backfill === "visual_only" || arch.backfill === true || arch.executable === false;
+  const mods = phaseModulesOrdered(arch);
+  const pairs = phaseLinkIndex(arch);
+  const lanes = mods.map((m) => buildPhaseLaneHtml(arch, m, { focus, pairs })).join("");
+  const matrix = buildPhaseMatrixHtml(arch, edgeKind, o.matrixOpen);
+  const sideBands = buildPhaseSideBandsHtml(arch, focus);
+  const stageHead = `<div class="phase-grid-head"><div class="phase-grid-corner">模块 ↓ / 四阶段 →</div>${STAGES.map((s) => `<div class="phase-grid-stage" data-phase-stage-head="${esc(s.id)}"><span class="phase-grid-stage-title">${esc(s.title)}</span><span class="phase-grid-stage-sub">${esc(s.sub)}</span></div>`).join("")}</div>`;
+  const focusKey = focus && focus.type && focus.id ? `${focus.type}:${focus.id}` : "";
+  const detail = buildArchDetailHtml(arch, { focus });
+  return `<div class="arch-root phase-root" data-phase-root="1" data-arch-focus="${esc(focusKey)}" data-arch-edge-filter="${esc(edgeKind)}" data-phase-edge-filter="${esc(edgeKind)}" data-arch-source="${esc(arch.source)}">
+    ${readonly ? buildArchReadonlyBannerHtml() : ""}
+    ${archStatsHtml(arch)}
+    <div class="phase-toolbar">${archLegendHtml(edgeKind)}<span class="phase-toolbar-note">行 = 模块（按硬依赖波次与全序） · 列 = 四阶段 · 任务 #n = 模块内依赖批次（同批可并行）</span></div>
+    <div class="arch-hint">按模块查看每个模块在四阶段里做了什么、还剩什么；行头显示波次/全序/前置与下游模块，顶部矩阵显示模块间硬依赖（D）、仲裁（A）与契约（C）。点击模块、任务、矩阵单元格或联调检查点查看详情；再次点击取消聚焦。</div>
+    ${matrix}
+    <div class="arch-main phase-main">
+      <div class="phase-board-col">
+        <div class="phase-board-scroll" id="phase-board-scroll" tabindex="-1">
+          <div class="phase-board-inner">
+            ${stageHead}
+            <div class="phase-lanes">${lanes || `<div class="phase-empty-all">暂无可展示的模块。</div>`}</div>
+            ${sideBands}
+          </div>
+        </div>
+      </div>
+      <aside class="arch-detail-slot phase-detail-slot" id="phase-detail-slot" aria-live="polite">${detail}</aside>
+    </div>
+  </div>`;
+}
+
+function renderPhaseSwimlane(arch, ui) {
+  if (typeof document === "undefined" || !arch) return false;
+  const wrap = document.getElementById("dag-canvas-wrap");
+  if (!wrap) return false;
+  let embedded = false;
+  try { embedded = typeof window !== "undefined" && !!window.self && window.self !== window.top; } catch (_) { embedded = true; }
+  const html = buildPhaseSwimlaneHtml(arch, { focus: archViewState.focus, edgeKind: archViewState.edgeKind, matrixOpen: !embedded });
+  if (!html) return false;
+  const prev = document.getElementById("phase-board-scroll");
+  const keep = prev && prev.parentElement && typeof prev.scrollTop === "number" ? { top: prev.scrollTop, left: prev.scrollLeft } : null;
+  wrap.classList.remove("arch-wrap", "arch-plan-wrap");
+  wrap.classList.add("phase-wrap");
+  wrap.innerHTML = html;
+  bindPhaseEvents(wrap);
+  const scroller = document.getElementById("phase-board-scroll");
+  if (scroller) {
+    if (keep) { scroller.scrollTop = keep.top; scroller.scrollLeft = keep.left; }
+    else {
+      const active = scroller.querySelector(".phase-task.is-selected, .phase-lane.is-selected, .phase-matrix .is-selected");
+      if (active && typeof active.scrollIntoView === "function") {
+        try { active.scrollIntoView({ block: "nearest", inline: "nearest" }); } catch { /* ignore */ }
+      }
+    }
+  }
+  return true;
+}
+
+function phaseFocusTask(tid) {
+  if (!tid) return;
+  archViewState.focus = { type: "task", id: tid };
+  if (sessionData && sessionData.tasks && sessionData.tasks[tid] && typeof selectTask === "function") selectTask(tid);
+  else renderDagView();
+}
+
+function phaseHandleClick(ev) {
+  const root = ev.currentTarget;
+  const target = ev.target;
+  if (!root || !target || typeof target.closest !== "function") return;
+  const kindBtn = target.closest("[data-arch-edge-kind]");
+  if (kindBtn) {
+    const k = kindBtn.getAttribute("data-arch-edge-kind");
+    archViewState.edgeKind = ["all", "contract", "arbitration", "dependency"].includes(k) ? k : "all";
+    renderDagView();
+    return;
+  }
+  const closeBtn = target.closest("[data-arch-focus-close]");
+  if (closeBtn) { archViewState.focus = null; renderDagView(); return; }
+  const matrixBtn = target.closest("[data-phase-matrix-from]");
+  if (matrixBtn) {
+    const fm = matrixBtn.getAttribute("data-phase-matrix-from");
+    const tm = matrixBtn.getAttribute("data-phase-matrix-to");
+    const agg = aggregateArchLinks(normalizeArchitecture(topologyMeta, sessionData) || { modules: [], cross_links: [] }).find((a) => a.from_module === fm && a.to_module === tm);
+    const cur = archViewState.focus;
+    if (agg) archViewState.focus = cur && cur.type === "link" && cur.id === agg.id ? null : { type: "link", id: agg.id };
+    else archViewState.focus = cur && cur.type === "module" && cur.id === fm ? null : { type: "module", id: fm };
+    renderDagView();
+    return;
+  }
+  const taskEl = target.closest("[data-phase-task]");
+  if (taskEl) { phaseFocusTask(taskEl.getAttribute("data-phase-task")); return; }
+  const uEl = target.closest("[data-phase-unassigned]");
+  if (uEl) { phaseFocusTask(uEl.getAttribute("data-phase-unassigned")); return; }
+  const detailTask = target.closest("[data-arch-task]");
+  if (detailTask) { phaseFocusTask(detailTask.getAttribute("data-arch-task")); return; }
+  const xCard = target.closest("[data-phase-xinteg], [data-arch-focus-xinteg]");
+  if (xCard) {
+    const id = xCard.getAttribute("data-phase-xinteg") || xCard.getAttribute("data-arch-focus-xinteg");
+    const cur = archViewState.focus;
+    archViewState.focus = cur && cur.type === "xinteg" && cur.id === id ? null : { type: "xinteg", id };
+    renderDagView();
+    return;
+  }
+  const modEl = target.closest("[data-phase-module], [data-arch-focus-module]");
+  if (modEl) {
+    const mid = modEl.getAttribute("data-phase-module") || modEl.getAttribute("data-arch-focus-module");
+    const cur = archViewState.focus;
+    archViewState.focus = cur && cur.type === "module" && cur.id === mid ? null : { type: "module", id: mid };
+    renderDagView();
+    return;
+  }
+}
+
+function phaseHandleKeydown(ev) {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const target = ev.target;
+  if (!target || typeof target.closest !== "function") return;
+  const el = target.closest('[role="button"]');
+  if (!el) return;
+  const tag = (el.tagName || "").toLowerCase();
+  if (tag === "button") return;
+  ev.preventDefault();
+  el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+}
+
+function bindPhaseEvents(root) {
+  if (!root || typeof root.addEventListener !== "function") return;
+  root.addEventListener("click", phaseHandleClick);
+  root.addEventListener("keydown", phaseHandleKeydown);
+}
+
+// ---------- DOM 渲染与交互 ----------
+
+function archFindRoot() {
+  const wrap = document.getElementById("dag-canvas-wrap");
+  if (!wrap) return null;
+  return wrap.querySelector(".arch-root");
+}
+
+function setDagViewButtons(mode) {
+  document.querySelectorAll(".dag-view-btn").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-dag-view") === (mode === "topology" ? "architecture" : mode));
+  });
+}
+
+function archApplyZoom() {
+  if (typeof document === "undefined") return;
+  const world = document.getElementById("arch-world");
+  if (!world) return;
+  const w = Number(world.getAttribute("data-world-w")) || 0;
+  const h = Number(world.getAttribute("data-world-h")) || 0;
+  const zoom = archClamp(Number(archViewState.zoom) || 1, ARCH_LAYOUT.zoomMin, ARCH_LAYOUT.zoomMax);
+  world.style.transform = `scale(${zoom})`;
+  const sizer = document.getElementById("arch-canvas-sizer");
+  if (sizer) { sizer.style.width = Math.round(w * zoom) + "px"; sizer.style.height = Math.round(h * zoom) + "px"; }
+  const label = document.getElementById("arch-zoom-label");
+  if (label) label.textContent = Math.round(zoom * 100) + "%";
+  const fitBtn = document.querySelector('#dag-canvas-wrap [data-arch-zoom="reset"]');
+  if (fitBtn) fitBtn.classList.toggle("is-active", Boolean(archViewState.autoFit));
+}
+
+function archFitZoom() {
+  if (typeof document === "undefined") return 1;
+  const scroller = document.getElementById("arch-canvas-scroll");
+  const world = document.getElementById("arch-world");
+  if (!scroller || !world) return 1;
+  const w = Number(world.getAttribute("data-world-w")) || 0;
+  const avail = scroller.clientWidth - 2;
+  if (!w || avail <= 0) return 1;
+  return archClamp(avail / w, ARCH_LAYOUT.zoomMin, 1);
+}
+
+function renderArchitecture() {
+  if (typeof document === "undefined" || !sessionData) return false;
+  const wrap = document.getElementById("dag-canvas-wrap");
+  if (!wrap) return false;
+  wrap.classList.remove("phase-wrap");
+  const { arch, ui } = archPlanCurrentUi();
+  if (!arch) {
+    wrap.classList.remove("arch-wrap");
+    wrap.classList.remove("arch-plan-wrap");
+    if (ui.kind === "legacy" || ui.kind === "disabled") return false;
+    // 旧项目规划中 / 失败 / 待触发：在 DAG 区域显示占位状态（不再静默回退旧界面）。
+    wrap.classList.add("arch-plan-wrap");
+    wrap.innerHTML = buildArchPlanStateHtml(ui);
+    bindArchPlanActions(wrap);
+    return true;
+  }
+  wrap.classList.remove("arch-plan-wrap");
+  const prevScroll = document.getElementById("arch-canvas-scroll");
+  const keepScroll = prevScroll ? { left: prevScroll.scrollLeft, top: prevScroll.scrollTop } : null;
+  if (archViewState.autoFit) {
+    const fit = archFitZoom();
+    archViewState.zoom = fit;
+  }
+  const html = buildArchitectureHtml(arch, { focus: archViewState.focus, collapsed: archViewState.collapsed, edgeKind: archViewState.edgeKind, zoom: archViewState.zoom, readonly: ui.readonly });
+  if (!html) { wrap.classList.remove("arch-wrap"); return false; }
+  wrap.classList.add("arch-wrap");
+  wrap.innerHTML = html;
+  bindArchitectureEvents();
+  // v6.1 fix: on the FIRST render there is no #arch-world in the DOM yet when the auto-fit
+  // above runs, so archFitZoom() returned 1 and the canvas opened at 100% (clipped in the
+  // embedded studio column) until some later refresh re-rendered it. Recompute the fit now
+  // that the new world is mounted, and apply it in place.
+  if (archViewState.autoFit) {
+    const fitNow = archFitZoom();
+    if (Math.abs(fitNow - archViewState.zoom) > 0.001) archViewState.zoom = fitNow;
+  }
+  archApplyZoom();
+  if (keepScroll) {
+    const scroller = document.getElementById("arch-canvas-scroll");
+    if (scroller) { scroller.scrollLeft = keepScroll.left; scroller.scrollTop = keepScroll.top; }
+  }
+  return true;
+}
+
+function archSetFocus(focus) {
+  archViewState.focus = focus || null;
+  renderArchitecture();
+}
+
+function archActivateTask(tid) {
+  if (!tid) return;
+  const arch = normalizeArchitecture(topologyMeta, sessionData);
+  if (!arch) return;
+  if (archFindXintegr(arch, tid)) { archViewState.focus = { type: "xinteg", id: tid }; renderArchitecture(); return; }
+  archViewState.focus = { type: "task", id: tid };
+  if (sessionData && sessionData.tasks && sessionData.tasks[tid] && typeof selectTask === "function") {
+    selectTask(tid);
+  } else {
+    renderArchitecture();
+  }
+}
+
+function archClearHover(root) {
+  const marks = ["is-hover", "is-link-hover", "is-task-hover"];
+  root.querySelectorAll(".is-hover, .is-link-hover, .is-task-hover").forEach((el) => marks.forEach((c) => el.classList.remove(c)));
+}
+
+function archApplyHover(ev) {
+  const root = ev.currentTarget;
+  const target = ev.target;
+  if (!root || !target || typeof target.closest !== "function") return;
+  archClearHover(root);
+  const taskEl = target.closest("[data-arch-task]");
+  const edgeEl = target.closest("[data-arch-edge]");
+  const xEdge = target.closest("[data-arch-xedge-from]");
+  const xCard = target.closest("[data-arch-xinteg-card]");
+  const modCard = target.closest("[data-arch-module]");
+  if (taskEl) {
+    const tid = taskEl.getAttribute("data-arch-task");
+    root.querySelectorAll("[data-arch-edge]").forEach((g) => {
+      const tids = (g.getAttribute("data-arch-tasks") || "").split(/\s+/);
+      if (tids.includes(tid)) g.classList.add("is-hover");
+    });
+    root.querySelectorAll("[data-arch-xinteg-card]").forEach((c) => {
+      const tr = (c.getAttribute("data-arch-triggers") || "").split(/\s+/);
+      if (tr.includes(tid)) c.classList.add("is-hover");
+    });
+  } else if (edgeEl) {
+    const from = edgeEl.getAttribute("data-from-module");
+    const to = edgeEl.getAttribute("data-to-module");
+    root.querySelectorAll("[data-arch-module]").forEach((c) => {
+      const mid = c.getAttribute("data-arch-module");
+      if (mid === from || mid === to) c.classList.add("is-link-hover");
+    });
+    const tids = (edgeEl.getAttribute("data-arch-tasks") || "").split(/\s+/);
+    root.querySelectorAll("[data-arch-task]").forEach((r) => {
+      if (tids.includes(r.getAttribute("data-arch-task"))) r.classList.add("is-task-hover");
+    });
+  } else if (xEdge) {
+    const from = xEdge.getAttribute("data-arch-xedge-from");
+    const to = xEdge.getAttribute("data-arch-xedge-to");
+    root.querySelectorAll("[data-arch-module]").forEach((c) => {
+      if (c.getAttribute("data-arch-module") === from) c.classList.add("is-link-hover");
+    });
+    root.querySelectorAll("[data-arch-xinteg-card]").forEach((c) => {
+      if (c.getAttribute("data-arch-xinteg-card") === to) c.classList.add("is-link-hover");
+    });
+  } else if (xCard) {
+    const nid = xCard.getAttribute("data-arch-xinteg-card");
+    root.querySelectorAll("[data-arch-task]").forEach((r) => {
+      const xids = (r.getAttribute("data-arch-xintegr") || "").split(/\s+/);
+      if (xids.includes(nid)) r.classList.add("is-task-hover");
+    });
+    root.querySelectorAll("[data-arch-xedge-from]").forEach((g) => {
+      if (g.getAttribute("data-arch-xedge-to") === nid) g.classList.add("is-hover");
+    });
+  } else if (modCard) {
+    const mid = modCard.getAttribute("data-arch-module");
+    root.querySelectorAll("[data-arch-edge]").forEach((g) => {
+      if (g.getAttribute("data-from-module") === mid || g.getAttribute("data-to-module") === mid) g.classList.add("is-hover");
+    });
+    root.querySelectorAll("[data-arch-xedge-from]").forEach((g) => {
+      if (g.getAttribute("data-arch-xedge-from") === mid) g.classList.add("is-hover");
+    });
+  }
+}
+
+function archHandleClick(ev) {
+  const root = ev.currentTarget;
+  const target = ev.target;
+  if (!root || !target || typeof target.closest !== "function") return;
+  const zoomBtn = target.closest("[data-arch-zoom]");
+  if (zoomBtn) {
+    const action = zoomBtn.getAttribute("data-arch-zoom");
+    if (action === "reset") {
+      archViewState.autoFit = true;
+      archViewState.zoom = archFitZoom();
+    } else {
+      archViewState.autoFit = false;
+      archViewState.zoom = archClamp((Number(archViewState.zoom) || 1) + (action === "in" ? ARCH_LAYOUT.zoomStep : -ARCH_LAYOUT.zoomStep), ARCH_LAYOUT.zoomMin, ARCH_LAYOUT.zoomMax);
+    }
+    renderArchitecture();
+    return;
+  }
+  const kindBtn = target.closest("[data-arch-edge-kind]");
+  if (kindBtn) {
+    const k = kindBtn.getAttribute("data-arch-edge-kind");
+    archViewState.edgeKind = ["all", "contract", "arbitration", "dependency"].includes(k) ? k : "all";
+    renderArchitecture();
+    return;
+  }
+  const closeBtn = target.closest("[data-arch-focus-close]");
+  if (closeBtn) { archSetFocus(null); return; }
+  const toggleBtn = target.closest("[data-arch-toggle]");
+  if (toggleBtn) {
+    const mid = toggleBtn.getAttribute("data-arch-toggle");
+    archViewState.collapsed[mid] = !archViewState.collapsed[mid];
+    renderArchitecture();
+    return;
+  }
+  const taskEl = target.closest("[data-arch-task]");
+  if (taskEl) { archActivateTask(taskEl.getAttribute("data-arch-task")); return; }
+  const modChip = target.closest("[data-arch-focus-module]");
+  if (modChip) {
+    const mid = modChip.getAttribute("data-arch-focus-module");
+    archViewState.focus = archViewState.focus && archViewState.focus.type === "module" && archViewState.focus.id === mid ? null : { type: "module", id: mid };
+    renderArchitecture();
+    return;
+  }
+  const xLink = target.closest("[data-arch-focus-xinteg]");
+  if (xLink) { archActivateTask(xLink.getAttribute("data-arch-focus-xinteg")); return; }
+  const edgeEl = target.closest("[data-arch-edge]");
+  if (edgeEl) {
+    const id = edgeEl.getAttribute("data-arch-edge");
+    archViewState.focus = archViewState.focus && archViewState.focus.type === "link" && archViewState.focus.id === id ? null : { type: "link", id };
+    renderArchitecture();
+    return;
+  }
+  const xCard = target.closest("[data-arch-xinteg-card]");
+  if (xCard) { archActivateTask(xCard.getAttribute("data-arch-xinteg-card")); return; }
+  const uCard = target.closest("[data-arch-unassigned]");
+  if (uCard) { archActivateTask(uCard.getAttribute("data-arch-unassigned")); return; }
+  const modCard = target.closest("[data-arch-module]");
+  if (modCard) {
+    const mid = modCard.getAttribute("data-arch-module");
+    archViewState.focus = archViewState.focus && archViewState.focus.type === "module" && archViewState.focus.id === mid ? null : { type: "module", id: mid };
+    renderArchitecture();
+    return;
+  }
+}
+
+function archHandleKeydown(ev) {
+  if (ev.key !== "Enter" && ev.key !== " ") return;
+  const target = ev.target;
+  if (!target || typeof target.closest !== "function") return;
+  const el = target.closest('[role="button"], [data-arch-edge]');
+  if (!el) return;
+  const tag = (el.tagName || "").toLowerCase();
+  if (tag === "button") return; // 原生按钮自行触发 click
+  ev.preventDefault();
+  el.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+}
+
+function archHandleWheel(ev) {
+  if (!ev.ctrlKey && !ev.metaKey) return;
+  const scroller = document.getElementById("arch-canvas-scroll");
+  if (!scroller) return;
+  if (typeof scroller.contains === "function" && ev.target && !scroller.contains(ev.target)) return;
+  ev.preventDefault();
+  const rect = scroller.getBoundingClientRect();
+  const oldZoom = Number(archViewState.zoom) || 1;
+  const wx = (scroller.scrollLeft + (ev.clientX - rect.left)) / oldZoom;
+  const wy = (scroller.scrollTop + (ev.clientY - rect.top)) / oldZoom;
+  archViewState.autoFit = false;
+  archViewState.zoom = archClamp(oldZoom + (ev.deltaY < 0 ? ARCH_LAYOUT.zoomStep : -ARCH_LAYOUT.zoomStep), ARCH_LAYOUT.zoomMin, ARCH_LAYOUT.zoomMax);
+  renderArchitecture();
+  const sc2 = document.getElementById("arch-canvas-scroll");
+  if (sc2) {
+    sc2.scrollLeft = wx * archViewState.zoom - (ev.clientX - rect.left);
+    sc2.scrollTop = wy * archViewState.zoom - (ev.clientY - rect.top);
+  }
+}
+
+function bindArchitectureEvents() {
+  const root = archFindRoot();
+  if (!root) return;
+  root.addEventListener("click", archHandleClick);
+  root.addEventListener("keydown", archHandleKeydown);
+  root.addEventListener("mouseover", archApplyHover);
+  root.addEventListener("mouseleave", () => archClearHover(root));
+  root.addEventListener("wheel", archHandleWheel, { passive: false });
+  root.addEventListener("mousedown", (ev) => {
+    if (ev.button !== 0) return;
+    const target = ev.target;
+    if (!target || typeof target.closest !== "function") return;
+    const scroller = document.getElementById("arch-canvas-scroll");
+    if (!scroller || !scroller.contains(target)) return;
+    if (target.closest("[data-arch-task], [data-arch-edge], [data-arch-module], [data-arch-xinteg-card], [data-arch-unassigned], [data-arch-toggle], button")) return;
+    ev.preventDefault();
+    const start = { x: ev.clientX, y: ev.clientY, left: scroller.scrollLeft, top: scroller.scrollTop };
+    scroller.classList.add("is-panning");
+    const onMove = (e2) => {
+      scroller.scrollLeft = start.left - (e2.clientX - start.x);
+      scroller.scrollTop = start.top - (e2.clientY - start.y);
+    };
+    const onUp = () => {
+      scroller.classList.remove("is-panning");
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+    };
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     deriveTopology,
@@ -3000,6 +5643,66 @@ if (typeof module !== "undefined" && module.exports) {
     STAGES,
     ROLES,
     ROLE_ORDER,
+    // v6 架构视图
+    normalizeArchitecture,
+    normalizeArchTask,
+    aggregateArchLinks,
+    computeArchLayers,
+    computeArchLayout,
+    archModuleHeight,
+    archLegacyNodes,
+    resolveArchModuleId,
+    archXintegrModuleIds,
+    buildArchEdges,
+    buildArchXEdges,
+    buildArchitectureEdgesSvg,
+    buildArchitectureHtml,
+    buildArchDetailHtml,
+    buildArchModuleDetailHtml,
+    buildArchTaskDetailHtml,
+    buildArchXintegDetailHtml,
+    buildArchLinkDetailHtml,
+    archChooseSides,
+    archEdgeGeometry,
+    archFocusModules,
+    archFindTask,
+    ARCH_LAYOUT,
+    ARCH_TIER_ORDER,
+    ARCH_LINK_KINDS,
+    // v6 架构规划（旧项目按需补齐模块化 DAG）：纯函数 + 状态机（单测用）
+    normalizePlanning,
+    archIsVisualOnly,
+    resolveArchPlanUi,
+    buildArchPlanStateHtml,
+    buildArchPlanNoticeHtml,
+    buildArchReadonlyBannerHtml,
+    archPlanCurrentUi,
+    archPlanRetry,
+    archPlanTestSetContext,
+    archPlanDeps,
+    archPlanState,
+    ARCH_PLAN_POLL_MS,
+    ARCH_PLAN_POLL_MAX_TICKS,
+    ARCH_PLAN_TEXT,
+    archPlanActivateProject,
+    archPlanAfterRefresh,
+    archPlanTrigger,
+    archPlanEnsurePoll,
+    archPlanStopPoll,
+    bindArchPlanActions,
+    // v6.2 四阶段泳道（模块 × 四阶段）纯函数与构建器
+    phaseModulesOrdered,
+    phaseStageOf,
+    phaseLinkIndex,
+    phasePairCodes,
+    buildPhaseMatrixHtml,
+    buildPhaseLaneHtml,
+    buildPhaseSideBandsHtml,
+    buildPhaseSwimlaneHtml,
+    // DOM 渲染入口（node 单测用假 DOM 驱动状态机；浏览器侧由 bootstrap/事件调用）
+    renderDagView,
+    renderTopology,
+    refreshSession,
   };
 } else if (typeof document !== "undefined") {
   bootstrap();

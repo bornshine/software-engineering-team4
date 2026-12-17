@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .dag_builder import validate_dag_acyclic
 from .schemas import CpmSummary, TaskKind, TaskRecord, TaskStatus
@@ -25,8 +25,32 @@ KIND_TO_PILLAR = {
 PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
 
 
-def _effective_duration(t: TaskRecord) -> float:
-    return round(max(0.0, t.estimate_hours + t.delay_hours), 2)
+def _override_hours(overrides: Optional[Mapping[str, Any]], task_id: str) -> Optional[float]:
+    """取减重等场景给出的有效工时覆盖值；非法/缺失返回 None（回退到 estimate_hours）。"""
+    if not overrides or task_id not in overrides:
+        return None
+    value = overrides[task_id]
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        return None
+    if hours != hours or hours in (float("inf"), float("-inf")):
+        return None
+    return max(0.0, hours)
+
+
+def _effective_duration(t: TaskRecord, overrides: Optional[Mapping[str, Any]] = None) -> float:
+    """
+    单个任务的有效工时（工期 + 延迟）。
+
+    overrides 为可选的 {task_id: effective_hours}（descoping 减重后工时）：命中时用覆盖值替换
+    estimate_hours，delay_hours 仍按原语义追加；不传或未命中时逐字段保持旧行为。
+    """
+    override = _override_hours(overrides, t.task_id)
+    estimate = override if override is not None else t.estimate_hours
+    return round(max(0.0, estimate + t.delay_hours), 2)
 
 
 def _select_main_critical_path(
@@ -34,6 +58,7 @@ def _select_main_critical_path(
     task_map: Dict[str, TaskRecord],
     successors: Dict[str, List[str]],
     project_total: float,
+    overrides: Optional[Mapping[str, Any]] = None,
 ) -> List[str]:
     """
     从并列关键路径中确定性选出一条代表最长链：
@@ -62,7 +87,7 @@ def _select_main_critical_path(
     def dfs(tid: str) -> Tuple[float, List[str]]:
         if tid in memo:
             return memo[tid]
-        dur = _effective_duration(task_map[tid])
+        dur = _effective_duration(task_map[tid], overrides)
         nxts = critical_succ.get(tid, [])
         if not nxts:
             res = (dur, [tid])
@@ -97,6 +122,7 @@ def _compute_resource_waits(
     tasks: List[TaskRecord],
     task_map: Dict[str, TaskRecord],
     concurrency: Dict[str, int],
+    overrides: Optional[Mapping[str, Any]] = None,
 ) -> None:
     """
     §6.5 资源约束等待提示（仅在甘特图单独标注，不污染理论 slack）：
@@ -120,7 +146,7 @@ def _compute_resource_waits(
         actual_start = max(pred_finish, earliest_slot, reuse_ready)
 
         wait_h = max(0.0, round(actual_start - pred_finish, 2))
-        dur = _effective_duration(t)
+        dur = _effective_duration(t, overrides)
         finish = round(actual_start + dur, 2)
 
         t.resource_wait_hours = wait_h
@@ -131,16 +157,26 @@ def _compute_resource_waits(
 
 
 def compute_cpm(
-    tasks: List[TaskRecord],
-    lead_pillars: List[str],
+    tasks: Any,
+    lead_pillars: Optional[List[str]] = None,
     concurrency: Optional[Dict[str, int]] = None,
     baseline_cp_length: Optional[float] = None,
+    *,
+    duration_overrides: Optional[Mapping[str, Any]] = None,
 ) -> CpmSummary:
     """
     §6.5 标准 CPM 正逆推 + 单条最长关键路径分母 + 双口径防自欺进度计算。
     - 修正历史 v3.0 重复累加并行关键路径工期的 bug：分母严格等于 max(EF)。
     - SKIPPED 任务不计入进度分子，豁免放行项单独记录 waived_tasks。
+    - tasks 可为 TaskRecord 列表或其 dict（按插入顺序取 values）。
+    - duration_overrides: 可选 {task_id: effective_hours}（减重模块的降档工时）；命中时以覆盖值
+      代替 estimate_hours 参与 ES/EF/LS/slack、主关键路径与总工时，不传时与旧调用逐字段一致。
+      注意：会把 es/ef/ls/slack/is_critical 等写回传入的 TaskRecord，调用方若不希望改原对象请先深拷贝。
     """
+    if isinstance(tasks, dict):
+        tasks = list(tasks.values())
+    else:
+        tasks = list(tasks or [])
     if not tasks:
         return CpmSummary()
 
@@ -155,7 +191,7 @@ def compute_cpm(
     for tid in topo_order:
         t = task_map[tid]
         es = max((task_map[dep].ef for dep in t.depends_on), default=0.0)
-        ef = round(es + _effective_duration(t), 2)
+        ef = round(es + _effective_duration(t, duration_overrides), 2)
         t.es = round(es, 2)
         t.ef = ef
 
@@ -166,29 +202,35 @@ def compute_cpm(
         t = task_map[tid]
         succs = successors[tid]
         lf = project_total if not succs else min(task_map[s].ls for s in succs)
-        ls = round(lf - _effective_duration(t), 2)
+        ls = round(lf - _effective_duration(t, duration_overrides), 2)
         t.lf = round(lf, 2)
         t.ls = ls
         t.slack = round(max(0.0, t.ls - t.es), 2)
         t.is_critical = t.slack <= 1e-6
 
     # 3. 确定性选取唯一主关键路径（用于单链分母与主展示）
-    main_path = _select_main_critical_path(tasks, task_map, successors, project_total)
+    main_path = _select_main_critical_path(tasks, task_map, successors, project_total, duration_overrides)
     main_set = set(main_path)
     for t in tasks:
         t.on_main_critical_path = t.task_id in main_set
 
     # 4. 资源等待独立标注（不影响 slack）
-    _compute_resource_waits(tasks, task_map, concurrency or {})
+    _compute_resource_waits(tasks, task_map, concurrency or {}, duration_overrides)
 
     # 5. 双口径进度（严格只计 SUCCEEDED，SKIPPED 不计入分子）
     cp_den = project_total
     cp_num = round(
-        sum(_effective_duration(task_map[tid]) for tid in main_path if task_map[tid].state == TaskStatus.SUCCEEDED),
+        sum(
+            _effective_duration(task_map[tid], duration_overrides)
+            for tid in main_path
+            if task_map[tid].state == TaskStatus.SUCCEEDED
+        ),
         2,
     )
-    total_all = round(sum(_effective_duration(t) for t in tasks), 2)
-    done_all = round(sum(_effective_duration(t) for t in tasks if t.state == TaskStatus.SUCCEEDED), 2)
+    total_all = round(sum(_effective_duration(t, duration_overrides) for t in tasks), 2)
+    done_all = round(
+        sum(_effective_duration(t, duration_overrides) for t in tasks if t.state == TaskStatus.SUCCEEDED), 2
+    )
 
     progress_cp = round((cp_num / cp_den) * 100.0, 2) if cp_den > 0 else 0.0
     progress_all = round((done_all / total_all) * 100.0, 2) if total_all > 0 else 0.0

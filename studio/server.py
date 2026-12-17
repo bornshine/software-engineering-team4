@@ -121,8 +121,10 @@ class StudioHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.deliberation_engine = deliberation_engine
         self.orchestrator_engine = orchestrator_engine
-        # L2 only exposes its QA-only registry; production AI roster lives exclusively in L3 execution_plane.
-        self.deliberation_engine._orch_registry = self.orchestrator_engine.qa_registry
+        # L2 exposes a composite orchestrator registry with BOTH orchestrator-side model
+        # roles (independent QA verifier + DAG architect); production AI roster lives
+        # exclusively in L3 execution_plane.
+        self.deliberation_engine._orch_registry = self.orchestrator_engine.orchestrator_registry
         self.execution_url = (execution_url or "").strip().rstrip("/") or None
         self.execution_runtime = execution_runtime
         self.studio_frontend_dir = studio_frontend_dir.resolve()
@@ -720,7 +722,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         exec_mode = str(resolved["roster_mode"])
 
         orch_agents = d_eng.model_pool.expand_orchestrator_workers()
-        o_eng.qa_registry.apply_settings({"agents": orch_agents, "force_mock": effective_mock})
+        # Fan out to both orchestrator model slots (QA verifier + DAG architect).
+        o_eng.orchestrator_registry.apply_settings({"agents": orch_agents, "force_mock": effective_mock})
 
         default_roster = d_eng.model_pool.expand_execution_roster(mode=exec_mode)
         updated_l3: List[str] = []
@@ -1154,6 +1157,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         except Exception:
             pass
         l2_qa = ""
+        l2_arch = ""
         try:
             qa = srv.orchestrator_engine.qa_registry.get_qa_spec()
             if isinstance(qa, dict):
@@ -1163,6 +1167,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     prov = str(qa.get("provider") or qa.get("runtime") or "")
                     mod = str(qa.get("model") or "")
                     l2_qa = f"{prov} · {mod}" if mod else prov
+        except Exception:
+            pass
+        try:
+            arch = srv.orchestrator_engine.arch_registry.get_arch_spec()
+            if isinstance(arch, dict):
+                if str(arch.get("mode") or "") == "mock" or arch.get("adapter") == "mock":
+                    l2_arch = "mock"
+                else:
+                    prov = str(arch.get("provider") or arch.get("runtime") or "")
+                    mod = str(arch.get("model") or "")
+                    l2_arch = f"{prov} · {mod}" if mod else prov
         except Exception:
             pass
         l3_map: Dict[str, str] = {}
@@ -1213,6 +1228,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         return {
             "deliberation": l1_map,
             "orchestrator_qa": l2_qa,
+            "orchestrator_arch": l2_arch,
+            "orchestrator": {
+                "orch::ROLE_QA_INTEG": l2_qa,
+                "orch::ROLE_DAG_ARCHITECT": l2_arch,
+            },
             "execution": l3_map,
         }
 

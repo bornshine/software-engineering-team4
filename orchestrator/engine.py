@@ -59,7 +59,31 @@ from se_contracts.state_owner import atomic_write_text, utc_now_iso
 from .change_request import build_and_export_change_request
 from .contract_validator import validate_handoff_bundle
 from .cpm import compute_cpm, dispatch_priority_key
+from . import descoping as descoping_mod
+from .architecture_compiler import compile_architecture, xintegr_node_ids
+from .architecture_backfill import build_backfill_architecture, is_backfill_plan
+from .architect_registry import (
+    ArchitectModelRegistry,
+    CompositeOrchestratorRegistry,
+    build_architect_client,
+)
+from .architecture_planner import (
+    ARCH_SCHEMA_VERSION,
+    ArchitecturePlanResult,
+    architecture_hash,
+    build_architecture_directive,
+    load_architecture,
+    normalize_arch_config,
+    plan_architecture,
+    save_architecture,
+)
 from .dag_builder import build_task_graph
+from .delegation_contract import (
+    MERGE_AUDIT_RECEIPT_SCHEMA,
+    build_delivery_directive,
+    normalize_delegation_config,
+    validate_merge_audit_receipt,
+)
 from .delta_reconciler import reconcile_delta_upgrade
 from .e1_planner import build_e1_plan, group_is_ready, load_e1_templates
 from .e8_receiver import check_delta_workspace, publish_e8_package, receive_e8_package
@@ -270,6 +294,15 @@ class OrchestratorEngine:
         self.store = StateStore(state_root, self.guard)
         self.workspace_mgr = WorkspaceManager(workspace_root, self.store)
         self.qa_registry = QaModelRegistry(self.config, state_root=state_root, force_mock=force_mock)
+        # v6.1: the DAG architect is a first-class orchestrator model role
+        # (ROLE_DAG_ARCHITECT), selected from the unified model pool independently
+        # of the QA verifier and of L3 execution workers.
+        self.arch_registry = ArchitectModelRegistry(self.config, state_root=state_root, force_mock=force_mock)
+        # v6.1: one hot-switchable orchestrator surface exposing BOTH model roles
+        # (independent QA verifier + DAG architect) to the Studio model centre and
+        # the L1 -> L2 model-library/pool sync.  QA and architect stay separate
+        # registries/slots underneath so either can be switched independently.
+        self.orchestrator_registry = CompositeOrchestratorRegistry(self.qa_registry, self.arch_registry)
 
         template_paths = list(self.config.get("execution_templates") or [])
         if self.config.get("execution_demo"):
@@ -285,6 +318,9 @@ class OrchestratorEngine:
         self._sse_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._runtime_status: Dict[str, Dict[str, Any]] = {}
         self.job_runner = OrchestrationJobRunner(self, state_root / "orchestration_jobs")
+        # v6.1: per-project architecture backfill/planning status (display-only legacy
+        # backfill never touches execution state).  Guarded by self._lock.
+        self._arch_runs: Dict[str, Dict[str, Any]] = {}
 
     def _init_channel(self, state_root: Path) -> ExecutionChannel:
         remote_cfg = self.config.get("execution_remote")
@@ -429,6 +465,17 @@ class OrchestratorEngine:
     def test_qa_model_connection(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self.qa_registry.test_connection(payload)
 
+    # v6.1: DAG architect (ROLE_DAG_ARCHITECT) model-settings accessors.  Kept
+    # separate from QA accessors so existing QA-only callers keep their contract.
+    def get_architect_model_settings(self) -> Dict[str, Any]:
+        return self.arch_registry.get_settings_snapshot()
+
+    def update_architect_model_settings(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return self.arch_registry.apply_settings(payload)
+
+    def test_architect_model_connection(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        return self.arch_registry.test_connection(payload)
+
     # -----------------------------------------------------------------------
     # E1/E8 Control Sidecar Persistence
     # -----------------------------------------------------------------------
@@ -444,7 +491,8 @@ class OrchestratorEngine:
                 return data
         b = bundle or self._get_bundle(session)
         tpl = self.e1_templates.get((session.project_id, session.spec_version))
-        plan = build_e1_plan(session, b, template=tpl)
+        architecture = self._get_architecture(session.project_id, session.spec_version)
+        plan = build_e1_plan(session, b, template=tpl, architecture=architecture)
         state = {
             "project_id": session.project_id,
             "spec_version": session.spec_version,
@@ -454,12 +502,512 @@ class OrchestratorEngine:
             "last_e12_report": None,
             "paused_by_control": False,
         }
+        if architecture is not None:
+            state["architecture_hash"] = plan.get("architecture_hash")
         self._save_e1_e8_state(session.project_id, state)
         return state
 
     def _save_e1_e8_state(self, project_id: str, state: Dict[str, Any]) -> None:
         safe = self.guard.redact_obj(state)
         atomic_write_text(self._e1_e8_state_path(project_id), json.dumps(safe, ensure_ascii=False, indent=2) + "\n")
+
+    # -----------------------------------------------------------------------
+    # v6: Architecture sidecar, descoping state and CPM overrides
+    # -----------------------------------------------------------------------
+
+    def _architecture_path(self, project_id: str) -> Path:
+        return self.store.project_dir(project_id) / "architecture_plan.json"
+
+    def _architecture_record(self, project_id: str) -> Optional[Dict[str, Any]]:
+        return load_architecture(self._architecture_path(project_id))
+
+    def _get_architecture(self, project_id: str, spec_version: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Return the executable arch-plan/v1 dict for this project/spec, or None.
+
+        Legacy *display-only* backfill plans (``source=legacy_backfill``) are never
+        returned here: every execution path (E1 grouping, XINTEG checkpoints,
+        descoping, CPM overrides) must keep using the legacy task graph untouched.
+        """
+        rec = self._architecture_record(project_id)
+        if not rec:
+            return None
+        plan = rec.get("plan")
+        if not isinstance(plan, dict):
+            return None
+        if is_backfill_plan(plan):
+            return None
+        if spec_version is not None:
+            rec_spec = str((rec.get("meta") or {}).get("spec_version") or "")
+            if rec_spec and rec_spec != str(spec_version):
+                return None
+        return plan
+
+    def _session_has_plannable_tasks(self, session: SessionState) -> bool:
+        for task in session.tasks.values():
+            kind = str(getattr(getattr(task, "kind", ""), "value", getattr(task, "kind", "")) or "").upper()
+            tid = str(getattr(task, "task_id", "") or "").upper()
+            if kind == "XINTEG" or tid.startswith("XINTEG-"):
+                continue
+            return True
+        return False
+
+    def _backfill_plan_is_fresh(self, plan: Dict[str, Any], session: SessionState) -> bool:
+        plan_ids = {
+            str(t.get("task_id"))
+            for t in (plan.get("tasks") or [])
+            if isinstance(t, dict) and t.get("task_id")
+        }
+        live_ids = {
+            str(tid)
+            for tid, task in session.tasks.items()
+            if str(getattr(getattr(task, "kind", ""), "value", getattr(task, "kind", "")) or "").upper()
+            not in ("XINTEG",)
+            and not str(tid).upper().startswith("XINTEG-")
+        }
+        return plan_ids == live_ids
+
+    def _get_architecture_display(
+        self, project_id: str, spec_version: Optional[str] = None, *, persist: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """Return ``{plan, meta, backfill}`` for *visualisation* only.
+
+        - Real arch-plan/v1 (LLM or deterministic) → returned as-is.
+        - Legacy project without any arch plan → derived display-only backfill plan
+          (``backfill=True``). Pure reads (GET topology / architecture / overview)
+          must never write to the project state dir; only an explicit planning
+          trigger (``persist=True`` from ``start_architecture_planning``) caches it.
+        - Legacy backfill is rebuilt when the live task set changes.
+        Must be called with ``self._lock`` held.
+        """
+        session = self.store.load_session(project_id)
+        if session is None:
+            return None
+        rec = self._architecture_record(project_id) or {}
+        plan = rec.get("plan") if isinstance(rec.get("plan"), dict) else None
+        meta = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+        if plan is not None and spec_version is not None:
+            rec_spec = str((meta or {}).get("spec_version") or "")
+            if rec_spec and rec_spec != str(spec_version):
+                plan = None
+        if plan is not None and not is_backfill_plan(plan):
+            return {"plan": plan, "meta": meta or {}, "backfill": False}
+        if plan is not None and is_backfill_plan(plan) and self._backfill_plan_is_fresh(plan, session):
+            return {"plan": plan, "meta": meta or {}, "backfill": True}
+        if not self._session_has_plannable_tasks(session):
+            return None
+        try:
+            bundle = self._get_bundle(session)
+        except Exception:
+            bundle = None
+        result = build_backfill_architecture(session, bundle)
+        result.meta["spec_version"] = session.spec_version
+        result.meta["project_id"] = project_id
+        if persist:
+            save_architecture(self._architecture_path(project_id), result)
+        return {"plan": result.plan, "meta": result.meta, "backfill": True}
+
+    def _arch_registry_mode(self) -> str:
+        try:
+            return str(self.arch_registry.get_arch_spec().get("effective_mode") or "off")
+        except Exception:
+            return "off"
+
+    def get_architecture_status(self, project_id: str) -> Dict[str, Any]:
+        """Planning/display state contract consumed by the studio UI (``planning`` key).
+
+        Shape: ``{status, planning, architecture_enabled, can_generate, error,
+        backfill_mode, source, fallback_reason, model, provider, mode,
+        started_at, finished_at}``.
+        """
+        with self._lock:
+            session = self._load_session(project_id)
+            spec = session.spec_version
+            real = self._get_architecture(project_id, spec)
+            run = dict(self._arch_runs.get(project_id) or {})
+            tasks_exist = self._session_has_plannable_tasks(session)
+            reg_enabled = bool(self.arch_registry.can_generate())
+            reg_mode = self._arch_registry_mode()
+            base: Dict[str, Any] = {
+                "status": "missing",
+                "planning": False,
+                "architecture_enabled": bool(reg_enabled or tasks_exist),
+                "can_generate": bool(tasks_exist or reg_enabled),
+                "error": None,
+                "backfill_mode": None,
+                "source": None,
+                "fallback_reason": None,
+                "model": None,
+                "provider": None,
+                "mode": reg_mode if reg_enabled else "off",
+                "started_at": run.get("started_at"),
+                "finished_at": run.get("finished_at"),
+            }
+            if real is not None:
+                rec_meta = (self._architecture_record(project_id) or {}).get("meta") or {}
+                fallback = real.get("fallback_reason") or rec_meta.get("fallback_reason")
+                base.update(
+                    {
+                        "status": "ready",
+                        "planning": False,
+                        "source": str(real.get("source") or rec_meta.get("source") or ""),
+                        "fallback_reason": fallback,
+                        "model": rec_meta.get("model"),
+                        "provider": rec_meta.get("provider"),
+                        "mode": "fallback" if fallback else ("mock" if str(rec_meta.get("model") or "").lower().startswith("mock") else "llm"),
+                    }
+                )
+                return base
+            display = self._get_architecture_display(project_id, spec)
+            if display is not None and display.get("backfill"):
+                dmeta = display.get("meta") or {}
+                base.update(
+                    {
+                        "status": "ready",
+                        "planning": False,
+                        "backfill_mode": "visual_only",
+                        "source": "legacy_backfill",
+                        "fallback_reason": None,
+                        "model": None,
+                        "provider": None,
+                        "mode": "backfill",
+                        "started_at": run.get("started_at"),
+                        "finished_at": run.get("finished_at") or dmeta.get("created_at"),
+                    }
+                )
+                return base
+            if run.get("status") == "planning":
+                base.update({"status": "planning", "planning": True})
+                return base
+            if run.get("status") == "failed":
+                base.update({"status": "failed", "error": run.get("error") or "架构规划失败"})
+                return base
+            if not tasks_exist and reg_enabled:
+                # Planner is enabled but this project has no task baseline yet; the UI
+                # shows a retry-able failure instead of silently falling back.
+                base.update(
+                    {
+                        "status": "failed",
+                        "planning": False,
+                        "error": "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。",
+                    }
+                )
+                return base
+            return base
+
+    def start_architecture_planning(self, project_id: str, *, force: bool = False) -> Dict[str, Any]:
+        """Ensure a displayable modular architecture exists for ``project_id``.
+
+        Legacy projects (tasks exist, no arch plan) get a synchronous, read-only
+        backfill (fast: derived from existing tasks + GDD interaction matrix). Real
+        LLM planning only happens when a project is initialised/imported in v6 mode
+        (``_init_new_project``); it is never re-run against a live legacy session.
+        Idempotent: repeated calls and ``force`` return the current status.
+        """
+        with self._lock:
+            session = self._load_session(project_id)
+            spec = session.spec_version
+            run = self._arch_runs.setdefault(project_id, {})
+            real = self._get_architecture(project_id, spec)
+            if real is not None:
+                return self.get_architecture_status(project_id)
+            if run.get("status") == "planning":
+                return self.get_architecture_status(project_id)
+            if self._session_has_plannable_tasks(session):
+                run["status"] = "ready"
+                run["started_at"] = run.get("started_at") or utc_now_iso()
+                run["finished_at"] = utc_now_iso()
+                run["error"] = None
+                try:
+                    display = self._get_architecture_display(project_id, spec, persist=True)
+                except Exception as exc:  # pragma: no cover - defensive
+                    run["status"] = "failed"
+                    run["error"] = self.guard.redact_text(str(exc))
+                    return self.get_architecture_status(project_id)
+                if display is None:
+                    run["status"] = "failed"
+                    run["error"] = "无法从当前任务与策划案回填模块化架构。"
+                return self.get_architecture_status(project_id)
+            if self.arch_registry.can_generate():
+                run["status"] = "failed"
+                run["started_at"] = run.get("started_at") or utc_now_iso()
+                run["finished_at"] = utc_now_iso()
+                run["error"] = "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。"
+            return self.get_architecture_status(project_id)
+
+    def _descoping_state(self, project_id: str, spec_version: Optional[str] = None) -> Dict[str, Any]:
+        # descoping.load_state/save_state resolve paths as
+        # ``<state_root>/<project_id>/descoping_state.json``; pass the store's state root
+        # (NOT project_dir, which would nest the project id twice and never be found).
+        try:
+            state = descoping_mod.load_state(self.store.state_root, project_id)
+        except Exception:
+            state = descoping_mod.empty_state(project_id, spec_version)
+        if spec_version and state.get("spec_version") and state.get("spec_version") != spec_version:
+            state = descoping_mod.empty_state(project_id, spec_version)
+        return state
+
+    def _save_descoping_state(self, project_id: str, state: Dict[str, Any]) -> None:
+        safe = self.guard.redact_obj(state)
+        descoping_mod.save_state(self.store.state_root, project_id, safe)
+
+    def _duration_overrides(self, project_id: str, spec_version: Optional[str] = None) -> Dict[str, float]:
+        arch = self._get_architecture(project_id, spec_version)
+        if not arch:
+            return {}
+        try:
+            return descoping_mod.duration_overrides(arch, self._descoping_state(project_id, spec_version))
+        except Exception:
+            return {}
+
+    def _refresh_cpm_locked(self, session: SessionState) -> None:
+        session.cpm = compute_cpm(
+            list(session.tasks.values()),
+            session.lead_pillars,
+            duration_overrides=self._duration_overrides(session.project_id, session.spec_version),
+        )
+
+    def _plan_and_compile_architecture(
+        self, bundle: HandoffBundle, graph: Any, *, engine_plugin_id: Optional[str] = None
+    ) -> Optional[ArchitecturePlanResult]:
+        """Run the LLM architect (or deterministic fallback) and refine the baseline graph.
+
+        Returns None when ``dag_architect.mode == "off"`` (legacy behaviour preserved).
+        """
+        cfg = normalize_arch_config(self.config)
+        if str(cfg.get("mode") or "off").lower() == "off":
+            return None
+        planner_cfg = self.arch_registry.get_planner_config()
+        if str(planner_cfg.get("mode") or "off").lower() == "off":
+            planner_cfg = dict(cfg)
+        spec = self.arch_registry.get_arch_spec()
+        arch_client = build_architect_client(spec)
+        result = plan_architecture(
+            bundle,
+            {t.task_id: t for t in graph.tasks},
+            config=planner_cfg,
+            client=arch_client,
+            is_mock=self.is_mock_mode(),
+        )
+        compiled = compile_architecture(
+            bundle, {t.task_id: t for t in graph.tasks}, result.plan, engine_plugin_id=engine_plugin_id
+        )
+        ordered = [compiled[t.task_id] for t in graph.tasks] + [
+            compiled[nid] for nid in xintegr_node_ids(result.plan) if nid in compiled
+        ]
+        # keep any baseline task that is not in the plan (defensive; normally only XINTEG is added)
+        seen = {t.task_id for t in ordered}
+        ordered.extend(t for tid, t in compiled.items() if tid not in seen)
+        graph.tasks = ordered
+        result.meta["spec_version"] = bundle.manifest.spec_version
+        result.meta["project_id"] = bundle.manifest.project_id
+        save_architecture(self._architecture_path(bundle.manifest.project_id), result)
+        return result
+
+    def _activate_xintegr_locked(
+        self, session: SessionState, merged_commit: Optional[str] = None
+    ) -> List[str]:
+        """Mark XINTEG coordination checkpoints satisfied once all trigger tasks succeeded.
+
+        XINTEG nodes are orchestrator-side checkpoints (never dispatched to L3). They are
+        satisfied when every trigger task is SUCCEEDED/waived-SKIPPED; QA-FINAL waits on them.
+        """
+        arch = self._get_architecture(session.project_id, session.spec_version)
+        if not arch:
+            return []
+        nodes = {str(x.get("node_id")): x for x in arch.get("xintegr", []) if x.get("node_id")}
+        activated: List[str] = []
+        changed = True
+        while changed:
+            changed = False
+            for nid, node in nodes.items():
+                task = session.tasks.get(nid)
+                if task is None or task.state in (TaskStatus.SUCCEEDED, TaskStatus.SKIPPED):
+                    continue
+                triggers = [str(t) for t in node.get("trigger_task_ids", [])]
+                if not triggers:
+                    continue
+                ok = all(
+                    tid in session.tasks
+                    and (
+                        session.tasks[tid].state == TaskStatus.SUCCEEDED
+                        or (session.tasks[tid].state == TaskStatus.SKIPPED and session.tasks[tid].skip.waiver is True)
+                    )
+                    for tid in triggers
+                )
+                if not ok:
+                    continue
+                evidence = [
+                    {
+                        "task_id": tid,
+                        "last_commit": session.tasks[tid].last_commit,
+                        "state": session.tasks[tid].state.value,
+                    }
+                    for tid in triggers
+                ]
+                task.state = TaskStatus.SUCCEEDED
+                task.last_commit = merged_commit or task.last_commit
+                payload = {
+                    "node_id": nid,
+                    "title": node.get("title"),
+                    "module_ids": node.get("module_ids", []),
+                    "trigger_task_ids": triggers,
+                    "checks": node.get("checks", []),
+                    "evidence": evidence,
+                    "verification_mode": "checkpoint",
+                    "verified_by": "orchestrator",
+                }
+                self._emit(session, "XINTEG_VERIFIED", task_id=nid, payload=payload)
+                activated.append(nid)
+                changed = True
+        return activated
+
+    # -----------------------------------------------------------------------
+    # v6: workload descoping (减重) — proposal / approval / rejection
+    # -----------------------------------------------------------------------
+
+    def _descoping_event_payload(self, outcome: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "status": outcome.get("status"),
+            "proposal_id": outcome.get("proposal_id"),
+            "gap_before_hours": outcome.get("gap_before_hours"),
+            "gap_after_hours": outcome.get("gap_after_hours"),
+            "residual_gap_hours": outcome.get("residual_gap_hours"),
+            "available_hours": outcome.get("available_hours"),
+            "estimated_remaining_hours": outcome.get("estimated_remaining_hours"),
+            "cp_after_hours": outcome.get("cp_after_hours"),
+            "applied": [
+                {k: item.get(k) for k in ("task_id", "from", "to", "from_tier", "to_tier", "reason", "cp_gain_hours")}
+                for item in (outcome.get("applied") or [])
+            ],
+            "pending_count": len(outcome.get("pending") or []),
+            "message": outcome.get("message"),
+        }
+
+    def _maybe_auto_descope_locked(self, session: SessionState, report: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Trigger descoping planning from an E12 report carrying scheduling-pressure numbers."""
+        architecture = self._get_architecture(session.project_id, session.spec_version)
+        if architecture is None:
+            return None
+        available = report.get("available_hours")
+        estimated = report.get("estimated_remaining_hours")
+        if not isinstance(available, (int, float)) or isinstance(available, bool):
+            return None
+        if not isinstance(estimated, (int, float)) or isinstance(estimated, bool):
+            return None
+        state = self._descoping_state(session.project_id, session.spec_version)
+        new_state, outcome = descoping_mod.plan_descoping(
+            session, architecture, report, config=self.config, state=state
+        )
+        self._save_descoping_state(session.project_id, new_state)
+        if outcome.get("status") not in ("within_budget", "invalid_report"):
+            self._emit(session, "DESCOPING_PLANNED", payload=self._descoping_event_payload(outcome))
+        self._refresh_cpm_locked(session)
+        return outcome
+
+    def request_descoping(self, project_id: str, report: Dict[str, Any]) -> Dict[str, Any]:
+        """Plan workload descoping for a time-pressure report (from L3 or the human director)."""
+        with self._lock:
+            session = self._load_session(project_id)
+            architecture = self._get_architecture(project_id, session.spec_version)
+            if architecture is None:
+                raise OrchestratorError("ERR_ARCH_DISABLED", "该项目未启用架构计划（arch-plan/v1），不能进行减重规划。")
+            if not isinstance(report, dict):
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "减重压力报告必须是 JSON 对象。")
+            state = self._descoping_state(project_id, session.spec_version)
+            new_state, outcome = descoping_mod.plan_descoping(
+                session, architecture, report, config=self.config, state=state
+            )
+            self._save_descoping_state(project_id, new_state)
+            self._emit(session, "DESCOPING_PLANNED", payload=self._descoping_event_payload(outcome))
+            self._refresh_cpm_locked(session)
+            self.store.save_session(session)
+            pending = [p for p in new_state.get("proposals", []) if isinstance(p, dict) and p.get("status") == "pending"]
+            return {
+                "outcome": outcome,
+                "pending_proposals": pending,
+                "summary": new_state.get("summary"),
+                "tiers": new_state.get("tiers"),
+            }
+
+    def get_descoping(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            session = self._load_session(project_id)
+            state = self._descoping_state(project_id, session.spec_version)
+            pending = [p for p in state.get("proposals", []) if isinstance(p, dict) and p.get("status") == "pending"]
+            return {
+                "project_id": project_id,
+                "spec_version": session.spec_version,
+                "architecture_enabled": self._get_architecture(project_id, session.spec_version) is not None,
+                "state": state,
+                "pending_proposals": pending,
+                "summary": state.get("summary"),
+            }
+
+    def get_architecture(self, project_id: str) -> Dict[str, Any]:
+        """Return the module architecture plan (real arch plan, or legacy backfill for display)."""
+        with self._lock:
+            session = self._load_session(project_id)
+            real = self._get_architecture(project_id, session.spec_version)
+            display = self._get_architecture_display(project_id, session.spec_version)
+            if display is None:
+                return {
+                    "project_id": project_id,
+                    "spec_version": session.spec_version,
+                    "enabled": False,
+                    "executable": False,
+                    "backfill": False,
+                    "plan": None,
+                    "meta": None,
+                }
+            plan = display["plan"]
+            backfill = bool(display.get("backfill"))
+            return {
+                "project_id": project_id,
+                "spec_version": session.spec_version,
+                "enabled": True,
+                "executable": real is not None,
+                "backfill": backfill,
+                "backfill_mode": "visual_only" if backfill else None,
+                "plan": plan,
+                "meta": display.get("meta") or {},
+            }
+
+    def decide_descoping(
+        self,
+        project_id: str,
+        proposal_id: str,
+        *,
+        approve: bool,
+        task_ids: Optional[List[str]] = None,
+        reviewer: str = "human_director",
+    ) -> Dict[str, Any]:
+        with self._lock:
+            session = self._load_session(project_id)
+            architecture = self._get_architecture(project_id, session.spec_version)
+            if architecture is None:
+                raise OrchestratorError("ERR_ARCH_DISABLED", "该项目未启用架构计划（arch-plan/v1），不能审批减重提案。")
+            state = self._descoping_state(project_id, session.spec_version)
+            if approve:
+                new_state, outcome = descoping_mod.approve_proposal(
+                    state, proposal_id, task_ids=task_ids, reviewer=reviewer
+                )
+                event_type = "DESCOPING_APPROVED"
+            else:
+                new_state, outcome = descoping_mod.reject_proposal(
+                    state, proposal_id, reviewer=reviewer
+                )
+                event_type = "DESCOPING_REJECTED"
+            self._save_descoping_state(project_id, new_state)
+            self._emit(session, event_type, payload=self._descoping_event_payload(outcome))
+            self._refresh_cpm_locked(session)
+            self.store.save_session(session)
+            pending = [p for p in new_state.get("proposals", []) if isinstance(p, dict) and p.get("status") == "pending"]
+            return {
+                "outcome": outcome,
+                "pending_proposals": pending,
+                "summary": new_state.get("summary"),
+                "tiers": new_state.get("tiers"),
+            }
 
     # -----------------------------------------------------------------------
     # Project Queries, Contracts, Baseline & Evidence
@@ -505,6 +1053,39 @@ class OrchestratorEngine:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
             state = self._load_e1_e8_state(session, bundle)
+            arch_display = self._get_architecture_display(project_id, session.spec_version)
+            arch_rec = arch_display["plan"] if arch_display is not None else None
+            arch_is_backfill = bool(arch_display.get("backfill")) if arch_display is not None else False
+            desc_state = self._descoping_state(project_id, session.spec_version)
+            architecture_view = None
+            if arch_rec is not None:
+                plan = arch_rec
+                arch_meta = arch_display.get("meta") or {}
+                architecture_view = {
+                    "enabled": True,
+                    "executable": not arch_is_backfill,
+                    "backfill": arch_is_backfill,
+                    "backfill_mode": "visual_only" if arch_is_backfill else None,
+                    "schema_version": plan.get("schema_version"),
+                    "architecture_hash": plan.get("architecture_hash"),
+                    "meta": arch_meta,
+                    "module_count": len(plan.get("modules") or []),
+                    "task_count": len(plan.get("tasks") or []),
+                    "cross_link_count": len(plan.get("cross_links") or []),
+                    "xintegr_count": len(plan.get("xintegr") or []),
+                    "modules": [
+                        {
+                            "module_id": m.get("module_id"),
+                            "name": m.get("name") or m.get("title"),
+                            "kind": m.get("kind") or ("backfill" if arch_is_backfill else None),
+                            "task_ids": list(m.get("task_ids") or []),
+                        }
+                        for m in (plan.get("modules") or [])
+                    ],
+                }
+            pending_desc = [
+                p for p in (desc_state.get("proposals") or []) if isinstance(p, dict) and p.get("status") == "pending"
+            ]
             return {
                 "project_id": session.project_id,
                 "spec_version": session.spec_version,
@@ -517,7 +1098,149 @@ class OrchestratorEngine:
                 "pending_deliveries": sorted(state["pending_deliveries"].keys()),
                 "last_e12_report": state.get("last_e12_report"),
                 "paused_by_control": bool(state.get("paused_by_control")),
+                "architecture": architecture_view,
+                "descoping": {
+                    "summary": desc_state.get("summary"),
+                    "pending_count": len(pending_desc),
+                    "pending_proposals": [
+                        {
+                            "proposal_id": p.get("proposal_id"),
+                            "status": p.get("status"),
+                            "candidate_count": len(p.get("candidates") or p.get("items") or []),
+                        }
+                        for p in pending_desc
+                    ],
+                    "tiers": desc_state.get("tiers") or {},
+                },
             }
+
+    def _delegation_config(self) -> Dict[str, Any]:
+        return normalize_delegation_config(self.config)
+
+    def _verify_delegated_git_ground_truth(
+        self, project_id: str, receipt: Dict[str, Any], *, target_branch: Optional[str] = None
+    ) -> Tuple[bool, str]:
+        """Deterministic git audit of an execution-layer receipt (commit/tree/base/branch reachability)."""
+        commit = str(receipt.get("git_commit_sha") or "")
+        tree = str(receipt.get("git_tree_sha") or "")
+        base = str(receipt.get("integration_base") or "")
+        branch = target_branch or str(receipt.get("target_branch") or "main")
+        if not (commit and tree and base):
+            return False, "回执缺少 git_commit_sha / git_tree_sha / integration_base"
+        try:
+            git = self.workspace_mgr.git_for(project_id)
+            repo_dir = Path(git.repo_dir)
+        except Exception as exc:  # pragma: no cover - defensive
+            return False, f"无法定位项目 Git 沙箱: {exc}"
+        if not (repo_dir / ".git").is_dir():
+            return False, "项目 Git 沙箱不存在，无法核验执行层自报的合流提交"
+
+        def run(args: List[str]) -> Tuple[bool, str]:
+            try:
+                ok, out = git._run_git(args)
+            except Exception as exc:  # pragma: no cover - defensive
+                return False, str(exc)
+            return bool(ok), str(out or "").strip()
+
+        ok, _ = run(["cat-file", "-e", f"{commit}^{{commit}}"])
+        if not ok:
+            return False, f"git_commit_sha 不存在于项目仓库: {commit}"
+        ok, actual_tree = run(["rev-parse", f"{commit}^{{tree}}"])
+        if not ok or actual_tree != tree:
+            return False, "git_tree_sha 与执行层提交的真实 tree 不一致"
+        ok, _ = run(["merge-base", "--is-ancestor", base, commit])
+        if not ok:
+            return False, "integration_base 不是执行层提交的祖先（历史被改写或基线不符）"
+        target_ref = f"refs/heads/{branch}"
+        ok, _ = run(["rev-parse", "--verify", target_ref])
+        if not ok:
+            return False, f"目标分支不存在: {branch}"
+        ok, _ = run(["merge-base", "--is-ancestor", commit, target_ref])
+        if not ok:
+            return False, f"执行层声称合流的提交尚未进入目标分支 {branch}"
+        return True, ""
+
+    def _delegated_receipt_from_delivery(
+        self,
+        session: SessionState,
+        group_id: str,
+        group_entry: Dict[str, Any],
+        dispatch_rec: Dict[str, Any],
+        delivery_payload: Dict[str, Any],
+        artifacts: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Validate ``merge_audit_receipt`` + evidence + git ground truth and build an E8 receipt.
+
+        Raises OrchestratorError("ERR_EXEC_CONFLICT", ...) when the receipt is present but invalid.
+        """
+        raw = delivery_payload.get("merge_audit_receipt")
+        evidence = delivery_payload.get("verification_evidence")
+        result = validate_merge_audit_receipt(
+            raw,
+            group_id=group_id,
+            authorization_id=str(dispatch_rec.get("authorization_id") or ""),
+            revision_seq=dispatch_rec.get("revision_seq", 0),
+            task_ids=list(group_entry.get("task_ids") or []),
+            group_kind=str(group_entry.get("group_kind") or "production"),
+            baseline=delivery_payload.get("baseline"),
+            manifest_sha256=delivery_payload.get("manifest_sha256"),
+            candidate_id=delivery_payload.get("candidate_id"),
+            verification_evidence=evidence,
+            config=self.config,
+        )
+        if not result["valid"]:
+            raise OrchestratorError(
+                "ERR_EXEC_CONFLICT",
+                "委托回执校验失败: " + "; ".join(result["errors"][:8]),
+                {"receipt_errors": result["errors"]},
+            )
+        rc = result["receipt"]
+        git_ok, git_err = self._verify_delegated_git_ground_truth(session.project_id, rc)
+        if not git_ok:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", f"委托回执 Git 核验失败: {git_err}", {"git_error": git_err})
+        tree_files: Dict[str, str] = {}
+        for _tid, art in (artifacts or {}).items():
+            if not isinstance(art, dict):
+                continue
+            for f in art.get("files") or []:
+                if isinstance(f, dict) and isinstance(f.get("path"), str) and isinstance(f.get("sha256"), str):
+                    tree_files[f["path"]] = f["sha256"]
+        checks = rc["verification_summary"].get("checks") or []
+        return {
+            "verdict": "TECH_ACCEPTED",
+            "verification_mode": "delegated_receipt",
+            "self_verified": True,
+            "group_id": group_id,
+            "candidate_id": rc["candidate_id"],
+            "package_sha256": delivery_payload.get("package_sha256"),
+            "manifest_sha256": delivery_payload.get("manifest_sha256"),
+            "baseline": delivery_payload.get("baseline"),
+            "candidate_commit": rc["git_commit_sha"],
+            "candidate_tree": rc["git_tree_sha"],
+            "integration_base": rc["integration_base"],
+            "target_branch": rc["target_branch"],
+            "merged_by": rc["merged_by"],
+            "merged_at": rc["merged_at"],
+            "git_commit_sha": rc["git_commit_sha"],
+            "git_tree_sha": rc["git_tree_sha"],
+            "tree_files": tree_files,
+            "verification": [
+                {
+                    "name": c.get("name"),
+                    "status": c.get("status"),
+                    "evidence_ref": c.get("evidence_ref"),
+                    "source": "execution_layer",
+                }
+                for c in checks
+            ],
+            "verification_summary": rc["verification_summary"],
+            "merge_audit_receipt": rc,
+            "evidence_sha256": rc["evidence_sha256"],
+            "artifact_manifest_sha256": rc["artifact_manifest_sha256"],
+            "accepted_at": utc_now_iso(),
+            "release_eligible": True,
+            "verification_notes": ["delegated_receipt_audited", "l2_e8_build_and_merge_skipped"],
+        }
 
     def _git_head_and_tree(self, project_id: str) -> Tuple[Optional[str], Optional[str], Optional[str], bool]:
         git = self.workspace_mgr.git_for(project_id)
@@ -717,6 +1440,11 @@ class OrchestratorEngine:
         )
         graph = build_task_graph(bundle, engine_plugin_id=tech_profile.engine_plugin_id)
         apply_estimates(graph.tasks, self.config)
+        arch_result = self._plan_and_compile_architecture(
+            bundle, graph, engine_plugin_id=tech_profile.engine_plugin_id
+        )
+        if arch_result is not None:
+            apply_estimates(graph.tasks, self.config)
         cpm = compute_cpm(graph.tasks, bundle.manifest.lead_pillars)
         se_contract, contract_warns = build_state_events_contract(bundle)
         asset_contract = build_asset_schemas_contract()
@@ -762,6 +1490,22 @@ class OrchestratorEngine:
                 "critical_path": session.cpm.main_path,
             },
         )
+        if arch_result is not None:
+            plan = arch_result.plan
+            self._emit(
+                session,
+                "ARCHITECTURE_PLANNED",
+                payload={
+                    "source": arch_result.source,
+                    "model": arch_result.meta.get("model"),
+                    "module_count": len(plan.get("modules", [])),
+                    "task_count": len(plan.get("tasks", [])),
+                    "cross_link_count": len(plan.get("cross_links", [])),
+                    "xintegr_count": len(plan.get("xintegr", [])),
+                    "architecture_hash": arch_result.meta.get("plan_hash"),
+                    "fallback_reason": arch_result.meta.get("fallback_reason"),
+                },
+            )
         return session
 
     def _recover_existing_session(self, session: SessionState, bundle: HandoffBundle) -> SessionState:
@@ -1103,7 +1847,7 @@ class OrchestratorEngine:
                         self._save_e1_e8_state(project_id, state)
 
                 self._refresh_dependencies_locked(session)
-                session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
+                self._refresh_cpm_locked(session)
                 session.gate_decisions.append(
                     GateDecision(gate_id="G2", target=task_id, option=action, note=note, decided_by=actor, decided_at=utc_now_iso())
                 )
@@ -1286,7 +2030,7 @@ class OrchestratorEngine:
                         target_task_ids=sorted(closure),
                     )
                     self._refresh_dependencies_locked(session)
-                    session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
+                    self._refresh_cpm_locked(session)
                     session.gate_decisions.append(
                         GateDecision(gate_id="G4", target=project_id, option="REJECT_TASKS", note=note, decided_by=actor, decided_at=utc_now_iso())
                     )
@@ -1371,6 +2115,8 @@ class OrchestratorEngine:
 
             self._refresh_dependencies_locked(session)
             plan_groups = state["plan"]["groups"]
+            architecture = self._get_architecture(project_id, session.spec_version)
+            desc_state = self._descoping_state(project_id, session.spec_version) if architecture is not None else None
             active_groups = {
                 gid for gid, rec in state["dispatched"].items() if rec.get("status") == "MILESTONE_ACTIVE"
             }
@@ -1416,6 +2162,18 @@ class OrchestratorEngine:
 
             if not candidates:
                 return {"dispatched_groups": []}
+
+            # v6: CPM-aware dispatch order (lowest slack first) when the architecture plan is active.
+            if architecture is not None:
+                def _group_priority(entry: Dict[str, Any]) -> Any:
+                    keys = [
+                        dispatch_priority_key(session.tasks[tid], session.lead_pillars)
+                        for tid in entry["task_ids"]
+                        if tid in session.tasks
+                    ]
+                    return (min(keys) if keys else (1e9, 9, 99, entry["group_id"]), entry["group_id"])
+
+                candidates.sort(key=_group_priority)
 
             # Author & lock independent QA scenarios on main for any SYS tasks in candidates before dispatching E1
             authored_any = False
@@ -1528,6 +2286,28 @@ class OrchestratorEngine:
                     "budget_slice": budget_slice,
                     "reuse_groups": entry.get("reuse_groups", []),
                 }
+                if architecture is not None and desc_state is not None:
+                    arch_directive = build_architecture_directive(architecture, entry["task_ids"])
+                    quality_directives = descoping_mod.quality_directives(
+                        architecture, desc_state, task_ids=list(entry["task_ids"])
+                    )
+                    e1_payload["architecture_directive"] = arch_directive
+                    e1_payload["quality_directives"] = quality_directives
+                    e1_payload["delivery_directive"] = build_delivery_directive(
+                        group_id=gid,
+                        group_kind=str(entry.get("group_kind", "production")),
+                        task_ids=list(entry["task_ids"]),
+                        spec_version=session.spec_version,
+                        spec_commit=str(head_commit or ""),
+                        architecture_directive=arch_directive,
+                        quality_directives=quality_directives,
+                        config=self.config,
+                    )
+                    e1_payload["capabilities"] = [
+                        "arch-directive/v1",
+                        "quality-directives/v1",
+                        "delivery-directive/v1",
+                    ]
                 tech_commit = None if entry.get("group_kind") == "bootstrap" else (
                     session.tasks["TECH-001"].last_commit if "TECH-001" in session.tasks and session.tasks["TECH-001"].last_commit else head_commit
                 )
@@ -1573,6 +2353,7 @@ class OrchestratorEngine:
                     "group_id": gid,
                     "group_kind": entry.get("group_kind", "production"),
                     "gdd_ref": entry.get("gdd_ref"),
+                    "architecture_module_id": entry.get("architecture_module_id"),
                     "authorization_id": auth_id,
                     "revision_seq": state["plan"]["revision_seq"],
                     "status": "DISPATCHED",
@@ -1766,6 +2547,24 @@ class OrchestratorEngine:
                             decided_by="orchestrator",
                         )
                         self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": reason})
+                    # v6: when the report carries scheduling pressure, plan descoping automatically.
+                    try:
+                        desc_outcome = self._maybe_auto_descope_locked(session, payload)
+                        if desc_outcome is not None:
+                            state["last_descoping_outcome"] = {
+                                "status": desc_outcome.get("status"),
+                                "proposal_id": desc_outcome.get("proposal_id"),
+                                "applied_count": len(desc_outcome.get("applied") or []),
+                                "pending_count": len(desc_outcome.get("pending") or []),
+                                "gap_before_hours": desc_outcome.get("gap_before_hours"),
+                                "gap_after_hours": desc_outcome.get("gap_after_hours"),
+                                "residual_gap_hours": desc_outcome.get("residual_gap_hours"),
+                                "available_hours": desc_outcome.get("available_hours"),
+                                "estimated_remaining_hours": desc_outcome.get("estimated_remaining_hours"),
+                                "message": desc_outcome.get("message"),
+                            }
+                    except Exception as exc:
+                        errors.append({"event_id": eid, "reason": f"减重规划失败: {exc}"})
                 if eid:
                     seen_ids[eid] = digest
                 self._save_e1_e8_state(project_id, state)
@@ -1863,43 +2662,82 @@ class OrchestratorEngine:
             elif is_mock and not self._allow_mock_test_verification():
                 require_real_e8 = True
 
+        # v6 delegated delivery: L3 self-verifies + merges + commits and returns merge_audit_receipt.
+        # L2 audits the receipt (binding + evidence digest + git ground truth) and skips rebuild/merge.
+        delegation_cfg = self._delegation_config()
+        delegated_receipt: Optional[Dict[str, Any]] = None
+        delegated_error: Optional[str] = None
+        delegated_error_code = ""
+        if delegation_cfg["mode"] == "delegated":
+            raw_receipt = delivery_payload.get("merge_audit_receipt")
+            if raw_receipt is not None:
+                if delivery_mode == "mock":
+                    delegated_error = "委托回执不能用于 mock 产出交付"
+                    delegated_error_code = "DELEGATED_RECEIPT_INVALID"
+                else:
+                    try:
+                        delegated_receipt = self._delegated_receipt_from_delivery(
+                            session, group_id, group_entry, dispatch_rec, delivery_payload, artifacts
+                        )
+                    except OrchestratorError as exc:
+                        delegated_error = str(getattr(exc, "message", exc))
+                        delegated_error_code = "DELEGATED_RECEIPT_INVALID"
+            elif not delegation_cfg["l2_keeps_e8_gate"] and delegation_cfg.get("require_receipt", True):
+                delegated_error = "delegation.mode=delegated 且 l2_keeps_e8_gate=false：交付必须携带合法 merge_audit_receipt 与 verification_evidence"
+                delegated_error_code = "DELEGATED_RECEIPT_REQUIRED"
+
         # Run isolated worktree verification outside lock
-        try:
-            receipt = receive_e8_package(
-                self.workspace_mgr,
-                session,
-                bundle,
-                group_entry=group_entry,
-                delivery_payload=delivery_payload,
-                artifacts=artifacts,
-                blob_store=self.channel.blob_store,
-                qa_config=qa_cfg,
-                is_mock_mode=is_mock,
-                require_real_e8=require_real_e8,
-                enforce_deliverable_audit=enforce_e8_audit,
-            )
-        except IntegrationError as exc:
-            receipt = {
-                "verdict": "TECH_REJECTED",
-                "group_id": group_id,
-                "candidate_id": delivery_payload.get("candidate_id"),
-                "package_sha256": delivery_payload.get("package_sha256"),
-                "failure": {"code": exc.code, "detail": str(exc), "evidence": exc.evidence},
-            }
-        except Exception as exc:
-            self._record_runtime_error(project_id, "e8_receive", exc)
+        if delegated_receipt is not None:
+            receipt = delegated_receipt
+        elif delegated_error is not None:
             receipt = {
                 "verdict": "TECH_REJECTED",
                 "group_id": group_id,
                 "candidate_id": delivery_payload.get("candidate_id"),
                 "package_sha256": delivery_payload.get("package_sha256"),
                 "failure": {
-                    "code": "E8_VERIFY_INTERNAL_ERROR",
-                    "detail": self.guard.redact_text(str(exc)),
-                    "evidence": {"error_type": type(exc).__name__},
+                    "code": delegated_error_code or "DELEGATED_RECEIPT_INVALID",
+                    "detail": delegated_error,
+                    "evidence": {"delegation_mode": delegation_cfg["mode"]},
                 },
-                "retryable": True,
             }
+        else:
+            try:
+                receipt = receive_e8_package(
+                    self.workspace_mgr,
+                    session,
+                    bundle,
+                    group_entry=group_entry,
+                    delivery_payload=delivery_payload,
+                    artifacts=artifacts,
+                    blob_store=self.channel.blob_store,
+                    qa_config=qa_cfg,
+                    is_mock_mode=is_mock,
+                    require_real_e8=require_real_e8,
+                    enforce_deliverable_audit=enforce_e8_audit,
+                )
+            except IntegrationError as exc:
+                receipt = {
+                    "verdict": "TECH_REJECTED",
+                    "group_id": group_id,
+                    "candidate_id": delivery_payload.get("candidate_id"),
+                    "package_sha256": delivery_payload.get("package_sha256"),
+                    "failure": {"code": exc.code, "detail": str(exc), "evidence": exc.evidence},
+                }
+            except Exception as exc:
+                self._record_runtime_error(project_id, "e8_receive", exc)
+                receipt = {
+                    "verdict": "TECH_REJECTED",
+                    "group_id": group_id,
+                    "candidate_id": delivery_payload.get("candidate_id"),
+                    "package_sha256": delivery_payload.get("package_sha256"),
+                    "failure": {
+                        "code": "E8_VERIFY_INTERNAL_ERROR",
+                        "detail": self.guard.redact_text(str(exc)),
+                        "evidence": {"error_type": type(exc).__name__},
+                    },
+                    "retryable": True,
+                }
 
         with self._lock:
             session = self._load_session(project_id)
@@ -2019,7 +2857,7 @@ class OrchestratorEngine:
             self._release_group_budget_reservation(session, state, group_id)
             self.channel.send_event(project_id, session.spec_version, "task_package_tech_result", receipt, actor="orchestrator")
             self._save_e1_e8_state(project_id, state)
-            session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
+            self._refresh_cpm_locked(session)
             self.store.save_session(session)
             verdict_payload: Dict[str, Any] = {"group_id": group_id, "evidence_path": evidence_rel}
             if consumed_guidance:
@@ -2072,10 +2910,18 @@ class OrchestratorEngine:
             if integration_base and receipt.get("integration_base") != integration_base:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "集成基线与技术回执不符。")
 
-            try:
-                merged_commit = publish_e8_package(self.workspace_mgr, session, receipt)
-            except IntegrationError as exc:
-                raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
+            if str(receipt.get("verification_mode") or "") == "delegated_receipt":
+                # v6: execution layer already merged & committed; L2 only re-audits git ground truth
+                # and never re-runs publish/merge for delegated deliveries.
+                git_ok, git_err = self._verify_delegated_git_ground_truth(project_id, receipt)
+                if not git_ok:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", f"委托交付 Git 复核失败: {git_err}", {"git_error": git_err})
+                merged_commit = str(receipt.get("git_commit_sha") or receipt.get("candidate_commit") or "")
+            else:
+                try:
+                    merged_commit = publish_e8_package(self.workspace_mgr, session, receipt)
+                except IntegrationError as exc:
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", str(exc), exc.evidence) from exc
 
             self._release_group_budget_reservation(session, state, group_id)
             rec_entry["status"] = "MILESTONE_ACTIVE"
@@ -2116,7 +2962,10 @@ class OrchestratorEngine:
                             integ_task.artifacts = [ArtifactFile(path=binding_rel, sha256=tree_files[binding_rel])]
 
             self._refresh_dependencies_locked(session)
-            session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
+            xintegr_activated = self._activate_xintegr_locked(session, merged_commit)
+            if xintegr_activated:
+                self._refresh_dependencies_locked(session)
+            self._refresh_cpm_locked(session)
             milestone_payload = {
                 "group_id": group_id,
                 "authorization_id": rec_entry.get("authorization_id"),
@@ -2138,6 +2987,7 @@ class OrchestratorEngine:
                 "activated_at": rec_entry["activated_at"],
                 "approved_by": actor,
                 "audit_id": f"milestone-{group_id}-{rec_entry['activated_at']}",
+                "xintegr_activated": xintegr_activated,
             }
             if consumed_guidance:
                 milestone_payload["consumed_guidance_notes"] = consumed_guidance
@@ -2356,7 +3206,7 @@ class OrchestratorEngine:
             else:
                 qa_task.state = TaskStatus.FAILED
                 qa_task.attempts_failed += 1
-            session.cpm = compute_cpm(list(session.tasks.values()), session.lead_pillars)
+            self._refresh_cpm_locked(session)
             self.store.save_session(session)
             if l2_error is not None:
                 self._emit(
