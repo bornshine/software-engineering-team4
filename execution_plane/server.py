@@ -227,6 +227,8 @@ class StandaloneExecutionRuntime:
             force_mock=bool(force_mock or self.config.get("test_mode", {}).get("all_workers_mock", False)),
             e8_adapter=None,
             guard=self.guard,
+            review_excerpt_limit=self._review_budget_config()["file_char_limit"],
+            review_total_budget=self._review_budget_config()["total_char_limit"],
         )
         self._lock = threading.RLock()
         self._sessions: Dict[str, SessionState] = {}
@@ -262,6 +264,58 @@ class StandaloneExecutionRuntime:
             if value >= 0:
                 return value
         return 1
+
+    def _review_budget_config(self) -> Dict[str, int]:
+        """AI.REVIEW.v1 文本摘录预算（默认 32000/文件、160000 总计，可通过 execution_review 或 execution_autorun 覆盖）。"""
+        from .artifacts import REVIEW_FILE_TEXT_LIMIT, REVIEW_TOTAL_TEXT_BUDGET
+
+        file_limit = REVIEW_FILE_TEXT_LIMIT
+        total_limit = REVIEW_TOTAL_TEXT_BUDGET
+        cfg = self.config if isinstance(self.config, dict) else {}
+        sections = []
+        for key in ("execution_review", "execution_autorun", "autorun"):
+            section = cfg.get(key)
+            if isinstance(section, dict):
+                sections.append(section)
+        candidates_file: List[Any] = []
+        candidates_total: List[Any] = []
+        for section in sections:
+            candidates_file.extend([
+                section.get("file_char_limit"),
+                section.get("excerpt_chars"),
+                section.get("review_file_char_limit"),
+                section.get("review_excerpt_chars"),
+            ])
+            candidates_total.extend([
+                section.get("total_char_limit"),
+                section.get("total_budget"),
+                section.get("review_total_char_limit"),
+                section.get("review_total_budget"),
+            ])
+        candidates_file.extend([
+            cfg.get("execution_review_file_chars"),
+            cfg.get("review_excerpt_chars"),
+        ])
+        candidates_total.extend([
+            cfg.get("execution_review_total_chars"),
+            cfg.get("review_total_chars"),
+        ])
+        for raw, target in ((candidates_file, "file"), (candidates_total, "total")):
+            for value in raw:
+                if value is None:
+                    continue
+                try:
+                    parsed = int(value)
+                except (TypeError, ValueError):
+                    continue
+                if parsed < 1:
+                    continue
+                if target == "file":
+                    file_limit = parsed
+                else:
+                    total_limit = parsed
+                break
+        return {"file_char_limit": file_limit, "total_char_limit": total_limit}
 
     def set_default_roster(self, roster: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:

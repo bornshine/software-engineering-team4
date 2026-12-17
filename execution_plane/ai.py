@@ -13,6 +13,7 @@ from http.client import HTTPException
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import TemporaryDirectory
@@ -81,6 +82,54 @@ REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible", "magpie"}
 CLI_PROVIDERS = {"agy-cli", "codex-cli", "claude-cli", "gemini-cli"}
 logger = logging.getLogger("execution_plane.ai")
+
+#: `Calls.note` 保存验收/评审说明的最大字符数（原 2000 会截掉失败原因）。
+NOTE_MAX_CHARS = 12000
+#: 失败理由超长时优先保留的「失败原因/未能检查内容/修改建议」线索。
+_STRONG_FAILURE_HINTS = (
+    "未能检查", "失败", "未通过", "不通过", "缺陷", "缺少", "缺失", "不符合", "未满足",
+    "未实现", "未覆盖", "未验证", "截断", "不完整", "结论", "建议", "修改", "返工",
+    "fail", "failed", "missing", "invalid",
+)
+_WEAK_FAILURE_HINTS = ("无法", "不能", "问题", "错误", "风险", "error")
+
+
+def prioritize_failure_text(value, limit: int = NOTE_MAX_CHARS) -> str:
+    """Truncate a FAIL review reason while keeping failure findings ahead of positive rationale.
+
+    Reviewers often write a long positive "依据…" section first and put the actual
+    failure findings ("未能检查的内容…/缺陷…/结论…") later. When the reason exceeds
+    ``limit``, keep failure-bearing sentences first and fill the remaining budget
+    with an excerpt of the original text.
+    """
+    text = str(value or "").strip()
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    segments = [segment.strip() for segment in re.split(r"(?<=[。！？；;\n])", text) if segment.strip()]
+    if len(segments) <= 1:
+        segments = [segment.strip() for segment in re.split(r"(?<=[，,])", text) if segment.strip()]
+    scored = []
+    for index, segment in enumerate(segments):
+        low = segment.lower()
+        if any(hint in low for hint in _STRONG_FAILURE_HINTS):
+            scored.append((2, index, segment))
+        elif any(hint in low for hint in _WEAK_FAILURE_HINTS):
+            scored.append((1, index, segment))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    focus_segments = [segment for _, _, segment in scored]
+    if not focus_segments:
+        return text[:limit]
+    header = "【失败原因/未能检查要点（优先保留）】\n"
+    focus = "".join(focus_segments)
+    if len(header) + len(focus) >= limit:
+        return (header + focus)[:limit]
+    separator = "\n【原始理由节选】\n"
+    remaining = limit - len(header) - len(focus) - len(separator)
+    if remaining > 0:
+        return header + focus + separator + text[:remaining]
+    return header + focus
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -1223,7 +1272,7 @@ class Calls:
     def note(self, value):
         if not isinstance(value, str) or not value.strip():
             raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "模型响应缺少有效说明。")
-        return self.guard.redact_text(value.strip()[:2000])
+        return self.guard.redact_text(value.strip()[:NOTE_MAX_CHARS])
 
 
 class ProjectWorkers:

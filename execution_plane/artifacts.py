@@ -18,6 +18,11 @@ TEXT_SUFFIXES = set(CONTRACT_TEXT_SUFFIXES) | {
 }
 #: 单个文本文件内联 `text` 的最大字符数；超过时截断并保留完整 content_b64。
 TEXT_EMBED_MAX_CHARS = 64 * 1024
+#: AI.REVIEW.v1 静态审阅默认的单文件文本上限与总文本预算（字符）。
+#: 真实产物 main.js 约 24–26KB、tools/*.mjs 约 4–7KB，32KB/文件 + 160KB 总预算可完整覆盖。
+REVIEW_FILE_TEXT_LIMIT = 32000
+REVIEW_TOTAL_TEXT_BUDGET = 160000
+TRUNCATION_MARKER = "\n...[truncated at {limit} chars; total {total} chars]"
 
 
 def is_text_path(path: str) -> bool:
@@ -82,13 +87,40 @@ def artifact_bytes(entry: Dict[str, Any], *, blob_store: Optional[ArtifactBlobSt
 def artifact_text_excerpt(
     entry: Dict[str, Any],
     *,
-    limit: int = 4000,
+    limit: int = REVIEW_FILE_TEXT_LIMIT,
     blob_store: Optional[ArtifactBlobStore] = None,
+    truncate_marker: bool = True,
 ) -> str:
     """Return readable text excerpt for review, falling back to decoding base64 payloads."""
+    text = _artifact_full_text(entry, blob_store=blob_store)
+    if not text:
+        return ""
+    limit = max(0, int(limit))
+    if len(text) <= limit:
+        return text
+    excerpt = text[:limit]
+    if truncate_marker:
+        excerpt += TRUNCATION_MARKER.format(limit=limit, total=len(text))
+    return excerpt
+
+
+def _artifact_full_text(
+    entry: Dict[str, Any],
+    *,
+    blob_store: Optional[ArtifactBlobStore] = None,
+) -> str:
+    """Best-effort full UTF-8 text for a text artifact entry."""
     text = entry.get("text")
     if isinstance(text, str) and text:
-        return text[:limit]
+        if not entry.get("text_truncated"):
+            return text
+        # 内联 text 被 TEXT_EMBED_MAX_CHARS 截断时，优先从完整载荷恢复全文供审阅。
+        if entry.get("content_b64") is not None or entry.get("base64") is not None or entry.get("storage_ref"):
+            try:
+                return artifact_bytes(entry, blob_store=blob_store).decode("utf-8", errors="replace")
+            except Exception:
+                return text
+        return text
     if not (is_text_path(str(entry.get("path") or "")) or "text" in entry):
         return ""
     if entry.get("content_b64") is None and entry.get("base64") is None and not entry.get("storage_ref"):
@@ -97,4 +129,69 @@ def artifact_text_excerpt(
         raw = artifact_bytes(entry, blob_store=blob_store)
     except Exception:
         return ""
-    return raw.decode("utf-8", errors="replace")[:limit]
+    return raw.decode("utf-8", errors="replace")
+
+
+def _allocate_review_budgets(lengths: list[int], *, per_file_limit: int, total_budget: int) -> list[int]:
+    """Allocate per-file excerpt caps within a shared total budget (fair water-filling)."""
+    per_file_limit = max(0, int(per_file_limit))
+    total_budget = max(0, int(total_budget))
+    caps = [min(max(0, int(length)), per_file_limit) for length in lengths]
+    if sum(caps) <= total_budget:
+        return caps
+    alloc = [0] * len(caps)
+    remaining = total_budget
+    active = {index for index, cap in enumerate(caps) if cap > 0}
+    while active and remaining > 0:
+        share = remaining // len(active)
+        if share <= 0:
+            for index in sorted(active):
+                if remaining <= 0:
+                    break
+                alloc[index] += 1
+                remaining -= 1
+            break
+        for index in sorted(active):
+            if remaining <= 0:
+                break
+            give = min(share, caps[index] - alloc[index])
+            if give > 0:
+                alloc[index] += give
+                remaining -= give
+        active = {index for index in active if alloc[index] < caps[index]}
+    return alloc
+
+
+def review_text_excerpts(
+    entries: list[Dict[str, Any]],
+    *,
+    per_file_limit: int = REVIEW_FILE_TEXT_LIMIT,
+    total_budget: int = REVIEW_TOTAL_TEXT_BUDGET,
+    blob_store: Optional[ArtifactBlobStore] = None,
+) -> list[Dict[str, Any]]:
+    """Build AI.REVIEW.v1 text excerpts with a per-file cap and shared total budget.
+
+    Returns one dict per entry: ``text_excerpt``, ``text_chars`` (full length),
+    ``text_truncated`` (whether the excerpt is shorter than the full text) and
+    ``excerpt_limit`` (the cap applied to this file).
+    """
+    texts = [_artifact_full_text(entry, blob_store=blob_store) for entry in entries]
+    caps = _allocate_review_budgets(
+        [len(text) for text in texts],
+        per_file_limit=per_file_limit,
+        total_budget=total_budget,
+    )
+    results: list[Dict[str, Any]] = []
+    for text, cap in zip(texts, caps):
+        total = len(text)
+        truncated = total > cap
+        excerpt = text[:cap]
+        if truncated:
+            excerpt += TRUNCATION_MARKER.format(limit=cap, total=total)
+        results.append({
+            "text_excerpt": excerpt,
+            "text_chars": total,
+            "text_truncated": truncated,
+            "excerpt_limit": cap,
+        })
+    return results
