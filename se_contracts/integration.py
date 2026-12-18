@@ -399,6 +399,11 @@ class QaFinalReport(BaseModel):
     release_blockers: List[str] = Field(default_factory=list)
     verification_notes: List[str] = Field(default_factory=list)
     verification_mode: VerificationMode = "mock"
+    # Rework generation this report was produced under (fix412 item 6):
+    # any rework after QA-FINAL bumps the integration generation, so a
+    # report bound to the same head but an older generation must not pass
+    # the release gate.
+    rework_generation: int = 0
     upstream_mock_groups: List[str] = Field(default_factory=list)
     stale_reason: Optional[str] = None
     verified_at: Optional[str] = None
@@ -413,6 +418,7 @@ class QaFinalReport(BaseModel):
             "passed": self.passed,
             "release_eligible": self.release_eligible,
             "verification_mode": self.verification_mode,
+            "rework_generation": self.rework_generation,
             "blocking_reasons": list(self.blocking_reasons),
             "release_blockers": list(self.release_blockers),
             "verified_at": self.verified_at,
@@ -427,6 +433,9 @@ class CompletionRecord(BaseModel):
     mode: CompletionMode
     by: str
     at: str
+    # Rework generation at completion time (fix412 item 6); a completion
+    # from an older generation does not satisfy QA-FINAL/release gates.
+    rework_generation: int = 0
 
 
 class PackageReceiptIndexEntry(BaseModel):

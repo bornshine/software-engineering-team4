@@ -1076,6 +1076,10 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
             project_id=PROJECT, spec_version=SPEC,
             head_commit=self.driver.head(), passed=True,
             release_eligible=True, verification_mode="real",
+            # fix412 item 6: a real QA-FINAL report carries the rework
+            # generation it ran under (reject_total above bumped it).
+            rework_generation=int(
+                merger.store.get_integration(PROJECT, SPEC)["rework_generation"]),
             blocking_reasons=[], release_blockers=[], upstream_mock_groups=[],
             triggered_by="human_director",
         )

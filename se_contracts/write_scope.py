@@ -30,6 +30,47 @@ def is_path_allowed(rel_posix: str, allowed_prefixes: Iterable[str]) -> bool:
     return False
 
 
+def _scope_parts(scope_text: str):
+    text = str(scope_text).replace("\\", "/")
+    path = PurePosixPath(text)
+    if not path.parts or path.is_absolute() or ".." in path.parts or ":" in text:
+        return None
+    return text, path, text.endswith("/")
+
+
+def intersect_write_scopes(authorized: Iterable[str], local: Iterable[str]) -> list:
+    """Intersection of two write scopes (fix412 item 5).
+
+    Scope entries are directory prefixes (trailing ``/``) or exact files.
+    Two entries intersect only when one contains the other; the narrower
+    entry wins.  Disjoint entries contribute nothing, so an authorized
+    ``game/src/`` against a local ``game/`` yields ``["game/src/"]`` and
+    never widens back to the local scope.
+    """
+    result: list = []
+    for auth_raw in authorized or []:
+        auth = _scope_parts(auth_raw)
+        if auth is None:
+            continue
+        auth_text, auth_path, auth_dir = auth
+        for local_raw in local or []:
+            loc = _scope_parts(local_raw)
+            if loc is None:
+                continue
+            loc_text, loc_path, loc_dir = loc
+            if auth_text == loc_text:
+                narrower = auth_text
+            elif auth_dir and loc_path.is_relative_to(auth_path):
+                narrower = loc_text
+            elif loc_dir and auth_path.is_relative_to(loc_path):
+                narrower = auth_text
+            else:
+                continue
+            if narrower not in result:
+                result.append(narrower)
+    return result
+
+
 def get_scenario_dir(req_id: str) -> str:
     import re as _re
 

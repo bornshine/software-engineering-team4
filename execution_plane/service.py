@@ -68,7 +68,7 @@ from se_contracts.schemas import (
     TaskStatus,
 )
 from se_contracts.state_owner import utc_now_iso
-from se_contracts.write_scope import is_path_allowed
+from se_contracts.write_scope import intersect_write_scopes, is_path_allowed
 
 from .ai import (
     MAX_CALL_TIMEOUT,
@@ -567,6 +567,16 @@ class ExecutionService:
         self._total_merger = total_merger
         self._total_merger_unavailable = False
         self._total_merger_lock = threading.RLock()
+        # 第 7 项：total 命令在外部调用（合流/QA）前事务登记。并发同
+        # command_id 等待登记方完成并复用其结果；登记方靠心跳续期，
+        # 心跳停滞超过 stale 秒视为进程已死，等待方才可接管重跑。
+        self.command_wait_seconds = 3600.0
+        self.command_stale_seconds = 180.0
+        # Rework invalidations for the total merger (fix412 item 6), queued
+        # while a service transaction holds the DB write lock and flushed
+        # after commit (the merger store shares the same SQLite file).
+        self._pending_rework_invalidations: list = []
+        self._pending_rework_lock = threading.Lock()
         self._total_event_local = threading.local()
         self.guard = guard or (workspace_mgr.store.guard if workspace_mgr is not None else BudgetGuard())
         self.ai_runner = ExecutionAiRunner(self.guard)
@@ -653,7 +663,15 @@ class ExecutionService:
                 ON execution_events(project_id, spec_version, seq);
             CREATE TABLE IF NOT EXISTS execution_commands (
                 project_id TEXT, spec_version TEXT, command_id TEXT, fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'completed', result TEXT,
+                owner TEXT, updated_at REAL,
                 PRIMARY KEY (project_id, spec_version, command_id)
+            );
+            CREATE TABLE IF NOT EXISTS execution_usage (
+                project_id TEXT, spec_version TEXT, authorization_id TEXT NOT NULL DEFAULT '',
+                calls_used INTEGER NOT NULL DEFAULT 0, cost_used REAL NOT NULL DEFAULT 0,
+                calls_cap INTEGER, cost_cap REAL, updated_at REAL,
+                PRIMARY KEY (project_id, spec_version, authorization_id)
             );
             CREATE TABLE IF NOT EXISTS execution_ai_settings (
                 project_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, roster TEXT NOT NULL
@@ -663,6 +681,18 @@ class ExecutionService:
                 PRIMARY KEY (project_id, revision)
             );
         """)
+        # 旧库 execution_commands 只有指纹列：补命令登记状态列（旧行
+        # 默认 completed，与原「已执行」语义一致）。
+        for ddl in (
+            "ALTER TABLE execution_commands ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'",
+            "ALTER TABLE execution_commands ADD COLUMN result TEXT",
+            "ALTER TABLE execution_commands ADD COLUMN owner TEXT",
+            "ALTER TABLE execution_commands ADD COLUMN updated_at REAL",
+        ):
+            try:
+                db.execute(ddl)
+            except sqlite3.OperationalError:
+                pass
         if self.remote:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS execution_remote_inbox (
@@ -814,6 +844,53 @@ class ExecutionService:
 
     def total_merger_available(self) -> bool:
         return self._get_total_merger() is not None
+
+    @staticmethod
+    def _require_not_paused_or_revoked(plan, what="接单/领取/提交"):
+        """Pause/revoke gate shared by dispatch, claim and submit (item 4).
+
+        PAUSE/REVOKE_SPEC only recorded flags before; the claim path never
+        read them, so a paused plan still issued work and a revoked
+        authorization could claim the next generation.
+        """
+        plan = plan or {}
+        require(not plan.get("revoked"),
+                f"授权已被编排器撤销（REVOKE_SPEC），旧授权不能再{what}。")
+        require(not plan.get("paused_by_orchestrator"),
+                f"编排器已暂停派单（PAUSE），暂停期间不能{what}："
+                f"{plan.get('pause_reason') or '编排器暂停派单'}")
+
+    def _queue_total_rework_invalidation(self, key, reason, rework_id=None):
+        with self._pending_rework_lock:
+            self._pending_rework_invalidations.append((key, reason, rework_id))
+
+    def _flush_total_rework_invalidations(self):
+        """Apply queued rework invalidations to the total merger.
+
+        Must run outside any service DB transaction.  Failures keep the
+        entry queued for the next flush (conservative: the release gate
+        stays blocked by the plan-side rework until it lands).
+        """
+        with self._pending_rework_lock:
+            pending, self._pending_rework_invalidations = (
+                self._pending_rework_invalidations, [])
+        if not pending:
+            return
+        merger = self._get_total_merger()
+        if merger is None or not hasattr(merger, "invalidate_for_rework"):
+            return
+        failed = []
+        for key, reason, rework_id in pending:
+            try:
+                merger.invalidate_for_rework(
+                    key[0], key[1], reason=reason, rework_id=rework_id)
+            except Exception:  # noqa: BLE001 - retry on next flush
+                logger.exception("total rework invalidation failed for %s", key)
+                failed.append((key, reason, rework_id))
+        if failed:
+            with self._pending_rework_lock:
+                self._pending_rework_invalidations = (
+                    failed + self._pending_rework_invalidations)
 
     def total_qa_config(self, *args, **kwargs) -> dict:
         """qa_config_provider for the total merger (flexible call shape).
@@ -1134,6 +1211,7 @@ class ExecutionService:
                         db.execute("BEGIN IMMEDIATE")
                         replay = self._receive_remote(db, key, session, bundle, sequence, event, attachment, digest)
                     # The inbox record, state and audit event have committed.
+                    self._flush_total_rework_invalidations()
                     duplicates += int(replay)
                     received += int(not replay)
                     self.remote.ack(path, key, event["event_id"], digest)
@@ -1200,16 +1278,21 @@ class ExecutionService:
                 plan.pop("pause_reason", None)
             elif ctrl_action == "REVOKE_SPEC":
                 plan["revoked"] = True
+                # New authorization generation: claims stamped with the old
+                # generation can neither be re-claimed nor submitted.
+                plan["authorization_generation"] = (
+                    int(plan.get("authorization_generation") or 0) + 1)
                 for g in plan["dispatched"].values():
                     for item in g["items"].values():
+                        item["claim"] = None
                         if item["state"] == "EXECUTING":
                             item["state"] = "QUEUED"
-                            item["claim"] = None
                             item["state_revision"] += 1
                     g["state_revision"] += 1
             elif ctrl_action == "REWORK_TASK":
                 target_tasks = set(payload.get("target_task_ids") or [])
                 reason = str(payload.get("reason") or "编排器要求返工")
+                rework_hit = False
                 for g in plan["dispatched"].values():
                     hit = False
                     for item in g["items"].values():
@@ -1222,11 +1305,18 @@ class ExecutionService:
                             item["state_revision"] += 1
                             hit = True
                     if hit:
+                        rework_hit = True
                         if g.get("delivery"):
                             g.setdefault("revoked_deliveries", []).append({**g["delivery"], "revoked_at": utc_now_iso(), "reason": reason})
                             g["delivery"] = None
                         self._invalidate_candidate(db, key, g)
                         g["state_revision"] += 1
+                if rework_hit:
+                    # Same-head old QA-FINAL must not pass the release gate:
+                    # bump the rework generation (flushed to the total
+                    # merger after this transaction commits).
+                    plan["rework_generation"] = int(plan.get("rework_generation") or 0) + 1
+                    self._queue_total_rework_invalidation(key, reason)
             else:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"未知控制指令: {ctrl_action}")
             self._emit(db, key, None, kind, {}, received_event=event)
@@ -1247,7 +1337,20 @@ class ExecutionService:
         group = plan["dispatched"].get(gid)
         active = self._confirmed_active(session, plan)
         if kind == "group_dispatched":
+            # 接单 gate (item 4): a paused/revoked plan takes no new grants.
+            self._require_not_paused_or_revoked(plan, "接单")
             replaced_group = group
+            # 第 8 项：同一组、同一授权 ID、同一修订的重送（编排层丢回包后
+            # 复用落盘待发事件）是重复接单，判重返回，不重复建单也不拒绝。
+            # 换新授权的重派仍走下方 redispatchable 校验。
+            if (
+                group is not None
+                and event["emitted_by"] == "orchestrator"
+                and payload.get("authorization_id") == group["manifest"]["authorization_id"]
+                and payload.get("revision_seq") == group["manifest"]["revision_seq"]
+            ):
+                db.execute("INSERT INTO execution_remote_inbox VALUES (?,?,?,?)", (*key, event_id, digest))
+                return True
             require(
                 not session.parent_version and (group is None or self._redispatchable_group(group)),
                 "已有授权或规格升级，请使用新的试点通道。",
@@ -1311,6 +1414,19 @@ class ExecutionService:
                     require(isinstance(scopes, list) and bool(scopes)
                             and all(is_path_allowed(p, session.tasks[tid].writable_paths) for p in scopes),
                             f"E1 写域超出编排上限: {tid}")
+                    # Persist authorized ∩ local scope (item 5): generation
+                    # prompts, produce checks and package verification all
+                    # read item["write_scope"], so narrowing it here is what
+                    # keeps out-of-authorization artifacts from being
+                    # accepted under the wider local scope.
+                    item = group["items"][tid]
+                    narrowed = intersect_write_scopes(scopes, item["write_scope"])
+                    require(bool(narrowed),
+                            f"E1 授权写域与本地写域无交集: {tid}")
+                    item["authorized_write_scope"] = list(scopes)
+                    item["write_scope"] = narrowed
+                for tid, fingerprint in fingerprint_items(group).items():
+                    group["items"][tid]["input_fingerprint"] = fingerprint
                 group["remote_context_sha256"] = self._remote_context(session)
                 group["v2_remote_grant"] = True
             else:
@@ -1330,6 +1446,14 @@ class ExecutionService:
             self._apply_v6_directives(
                 group, parse_e1_directives(payload, attachment), session
             )
+            # 第 9 项：E1 budget_slice 按授权持久化，容量/预算检查据此
+            # 收紧上限（旧逻辑直接丢弃，独立服务回落默认 2000 次）。
+            registered_slice = self._register_authorization_budget(
+                db, key, auth,
+                payload.get("budget_slice") or attachment.get("budget_slice"),
+            )
+            if registered_slice:
+                group["budget_slice"] = registered_slice
             plan["dispatched"][gid] = group
         else:
             require(group is not None and sequence > group.get("remote_event_seq", 0)
@@ -1555,17 +1679,102 @@ class ExecutionService:
                                           tasks={task.task_id: task for task in graph.tasks})
             self._draft(prospective, bundle)
 
+    # -------------------------------------------------------------------
+    # 第 9 项：用量按授权持久化（execution_usage），容量汇总全部有效租约
+    # -------------------------------------------------------------------
+
+    @staticmethod
+    def _usage_totals(db, key):
+        """Persisted (calls_used, cost_used, calls_cap, cost_cap) for a project/spec.
+
+        Caps sum the per-authorization E1 budget slices registered for this
+        project/spec; ``None`` cap means no authorization slice was ever
+        registered (local dispatch), so the session/config cap governs.
+        """
+        row = db.execute(
+            "SELECT COALESCE(SUM(calls_used),0), COALESCE(SUM(cost_used),0),"
+            " SUM(calls_cap), SUM(cost_cap) FROM execution_usage"
+            " WHERE project_id=? AND spec_version=?",
+            key,
+        ).fetchone()
+        return int(row[0]), float(row[1]), row[2], row[3]
+
+    def _register_authorization_budget(self, db, key, authorization_id, budget_slice):
+        """Persist an E1 budget slice against its authorization (idempotent).
+
+        Called inside the caller's transaction when a group_dispatched grant
+        is accepted, so the cap survives session/service rebuilds instead of
+        falling back to the standalone default (2000 calls).
+        """
+        if not isinstance(budget_slice, dict) or not authorization_id:
+            return None
+        calls_cap = budget_slice.get("calls_cap")
+        cost_cap = budget_slice.get("cost_cap")
+        calls_cap = int(calls_cap) if type(calls_cap) is int and calls_cap > 0 else None
+        cost_cap = float(cost_cap) if isinstance(cost_cap, (int, float)) and cost_cap > 0 else None
+        if calls_cap is None and cost_cap is None:
+            return None
+        db.execute(
+            "INSERT INTO execution_usage(project_id,spec_version,authorization_id,"
+            "calls_used,cost_used,calls_cap,cost_cap,updated_at) VALUES (?,?,?,0,0,?,?,?)"
+            " ON CONFLICT(project_id,spec_version,authorization_id) DO UPDATE SET"
+            " calls_cap=excluded.calls_cap, cost_cap=excluded.cost_cap,"
+            " updated_at=excluded.updated_at",
+            (*key, str(authorization_id), calls_cap, cost_cap, time.time()),
+        )
+        return {"calls_cap": calls_cap, "cost_cap": cost_cap,
+                "per_attempt_call_cap": budget_slice.get("per_attempt_call_cap")}
+
+    def _effective_budget_session(self, db, session):
+        """Session copy whose budget reflects persisted usage + authorized caps.
+
+        Used = max(in-memory session, persisted): record_usage updates both,
+        so max avoids double counting while a rebuilt session (used=0, cap
+        back to the 2000 default) still sees the persisted totals and the
+        tighter E1 slice cap.
+        """
+        key = (session.project_id, session.spec_version)
+        calls_used, cost_used, calls_cap, cost_cap = self._usage_totals(db, key)
+        budget = session.budget
+        update = {
+            "calls_used": max(int(budget.calls_used), calls_used),
+            "cost_used": max(float(budget.cost_used), cost_used),
+        }
+        if calls_cap:
+            update["calls_cap"] = min(int(budget.calls_cap), int(calls_cap)) \
+                if budget.calls_cap > 0 else int(calls_cap)
+        if cost_cap:
+            update["cost_cap"] = min(float(budget.cost_cap), float(cost_cap)) \
+                if budget.cost_cap > 0 else float(cost_cap)
+        if all(getattr(budget, name) == value for name, value in update.items()):
+            return session
+        return session.model_copy(update={"budget": budget.model_copy(update=update)})
+
     def _capacity(self, db, session, current):
+        if db is None:
+            # Direct callers (tests / in-memory paths) may pass no
+            # connection; open our own so persisted usage/leases count.
+            with closing(self._connect()) as own_db:
+                return self._capacity(own_db, session, current)
         with self._budget_lock:
+            # 有效租约是执行层全局容量：汇总 DB 中全部计划（其他项目、
+            # 其他规格）的未过期 claim，不再依赖 workspace_mgr 是否存在
+            # （独立服务 workspace_mgr=None 时旧逻辑漏算其他项目）。
+            # 当前计划用内存版（可能尚未落盘），其余用落盘版。
             plans = [current] if current else []
-            if self.workspace_mgr is not None:
-                for pid, spec, state in db.execute(
-                    "SELECT project_id, spec_version, state FROM execution_plans WHERE project_id<>?", (session.project_id,)
-                ):
-                    other = self.workspace_mgr.store.load_session(pid)
-                    if other and other.spec_version == spec:
-                        plans.append(json.loads(state))
-            result = capacity_snapshot(plans, session, self.guard, self.capacity_limits, time.time(),
+            for pid, spec, state in db.execute(
+                "SELECT project_id, spec_version, state FROM execution_plans"
+            ):
+                if (pid, spec) == (session.project_id, session.spec_version):
+                    continue
+                try:
+                    other = json.loads(state)
+                except ValueError:
+                    continue
+                if isinstance(other, dict) and isinstance(other.get("dispatched"), dict):
+                    plans.append(other)
+            effective = self._effective_budget_session(db, session)
+            result = capacity_snapshot(plans, effective, self.guard, self.capacity_limits, time.time(),
                                        current=current, template=self.templates.get((session.project_id, session.spec_version)))
             result["mock_submissions"] = (current or {}).get("mock_submissions", 0)
             return result
@@ -1817,8 +2026,16 @@ class ExecutionService:
                 self._reopen_release_group(db, key, plan["dispatched"][gid], None if gid in rebuild_all else direct, rework)
             self._emit(db, key, None, "project_release_rework", rework, "orchestrator", actor)
             plan["release_rework"] = rework
+            # Bind the rework to the release gate (item 6): the plan-side
+            # generation mirrors the merger bump flushed after commit, so
+            # a same-head QA-FINAL from before the rework cannot release.
+            plan["rework_generation"] = int(plan.get("rework_generation") or 0) + 1
+            rework["rework_generation"] = plan["rework_generation"]
             self._save(db, key, plan)
-            return rework
+        self._queue_total_rework_invalidation(
+            key, note or "封版退回返工", rework_id=rework["rework_id"])
+        self._flush_total_rework_invalidations()
+        return rework
 
     def _reopen_release_group(self, db, key, group, direct, rework):
         affected = set(group["items"]) if direct is None else set(group["items"]) & direct
@@ -1855,6 +2072,7 @@ class ExecutionService:
             db.execute("DELETE FROM execution_groups WHERE project_id=?", (project_id,))
             db.execute("DELETE FROM execution_plans WHERE project_id=?", (project_id,))
             db.execute("DELETE FROM execution_commands WHERE project_id=?", (project_id,))
+            db.execute("DELETE FROM execution_usage WHERE project_id=?", (project_id,))
             db.execute("DELETE FROM execution_events WHERE project_id=?", (project_id,))
 
     def snapshot(self, session, bundle):
@@ -1938,7 +2156,10 @@ class ExecutionService:
                         ],
                     }
                 item["capacity_wait"] = capacity_reasons(capacity, (item["discipline"],)) if self._can_claim(group, item) else []
-                item["can_claim"] = role != "orchestrator" and self._can_claim(group, item) and not item["capacity_wait"]
+                item["can_claim"] = (role != "orchestrator" and self._can_claim(group, item)
+                                     and not item["capacity_wait"]
+                                     and not (plan or {}).get("paused_by_orchestrator")
+                                     and not (plan or {}).get("revoked"))
                 del item["versions"]
             group["timeline"] = [
                 {"seq": seq, **json.loads(event)}
@@ -2015,12 +2236,26 @@ class ExecutionService:
             if legacy else None,
         }
 
-    def reconcile(self, session, bundle=None, *, recovery_only=False):
-        """Complete durable human promotion intents, then expose ownership and receipts."""
+    def reconcile(self, session, bundle=None, *, recovery_only=False,
+                  merger_reconcile=True):
+        """Startup/periodic recovery: merger reconcile, due freezes, projection.
+
+        ``recovery_only`` skips plan creation and the capacity report but
+        still processes due freezes and promotes merged-package projections
+        (第 10 项：启动与定期流程都走这里).  ``merger_reconcile=False``
+        skips the heavy total-merger reconcile on periodic ticks.
+        """
         if not self.database.exists() and (recovery_only or session.project_id not in self.template_projects):
             return set(), []
         key = (session.project_id, session.spec_version)
-        if self.integration_owner == INTEGRATION_OWNER_EXECUTION and self.database.exists():
+        if recovery_only:
+            # 无已落盘计划就没有可恢复的投影/冻结；也避免启动对账为
+            # 从未派发的项目误建总工程。
+            with closing(self._connect()) as db:
+                if not self._load(db, key):
+                    return set(), []
+        if (merger_reconcile and self.integration_owner == INTEGRATION_OWNER_EXECUTION
+                and self.database.exists()):
             # Total-merger crash recovery (scheme §8) runs outside the service
             # write transaction: the merger owns its tables in the same DB
             # file and must not contend with BEGIN IMMEDIATE below.
@@ -2058,7 +2293,9 @@ class ExecutionService:
                 self._save(db, key, plan)
             now = time.time()
             for group in plan["dispatched"].values():
-                for item in group["items"].values() if not recovery_only else ():
+                # 到期冻结属于恢复流程：启动/定期 reconcile 都要处理，
+                # recovery_only 也不例外（旧逻辑 recovery_only 跳过冻结）。
+                for item in group["items"].values():
                     block = item.get("blocking")
                     if block and not block.get("resolved_at") and not block.get("frozen_at") and now >= block["freeze_due_at"]:
                         block["frozen_at"] = utc_now_iso()
@@ -2068,13 +2305,23 @@ class ExecutionService:
                 if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
                     if delivery and delivery.get("status") in {"DELIVERED", "TECH_ACCEPTED"}:
                         merger = self._get_total_merger()
-                        merged = set()
+                        # 按交付包摘要对账：只有当前 delivery 的
+                        # package_sha256 本身已 MERGED 才提升投影，
+                        # 同组旧包已合流不能误升新包（第 10 项）。
+                        package_merged = False
                         if merger is not None:
                             try:
-                                merged = set(merger.merged_groups(key[0], key[1]) or ())
+                                if hasattr(merger, "package_status"):
+                                    package_merged = merger.package_status(
+                                        key[0], key[1], group["group_id"],
+                                        delivery.get("package_sha256"),
+                                    ) == "MERGED"
+                                else:
+                                    package_merged = group["group_id"] in set(
+                                        merger.merged_groups(key[0], key[1]) or ())
                             except Exception as exc:  # pragma: no cover - defensive
-                                logger.warning("total merger merged_groups failed: %s", exc)
-                        if group["group_id"] in merged:
+                                logger.warning("total merger package_status failed: %s", exc)
+                        if package_merged:
                             # Crash window: merger fast-forwarded but the plan
                             # save never landed.  Promote the projection;
                             # receipt fields already on delivery are kept,
@@ -2209,6 +2456,7 @@ class ExecutionService:
             except Exception:
                 db.rollback()
                 raise
+        self._flush_total_rework_invalidations()
         return {"received": not replay, "duplicate": bool(replay), "sequence": sequence,
                 "event_id": event["event_id"]}
 
@@ -2300,10 +2548,29 @@ class ExecutionService:
     #
     # The merger writes its own tables in the same SQLite file, so it must
     # never run while the service holds BEGIN IMMEDIATE.  Phase A validates
-    # under a short transaction, phase B calls the merger lock-free (its
-    # operations are idempotent on (group_id, package_sha256)), phase C
-    # revalidates and applies the projection + command record atomically.
+    # and registers the command (in_progress) under a short transaction --
+    # before any external merger/QA call -- phase B calls the merger
+    # lock-free and persists its result (external_done), phase C applies
+    # the projection and completes the command record atomically.
+    # Concurrent duplicates wait for the registered owner and reuse the
+    # persisted result instead of re-running the external call.
     # -----------------------------------------------------------------------
+
+    def _command_row(self, db, key, command_id):
+        return db.execute(
+            "SELECT fingerprint, status, result, owner, updated_at FROM execution_commands"
+            " WHERE project_id=? AND spec_version=? AND command_id=?",
+            (*key, command_id),
+        ).fetchone()
+
+    def _replayed_total(self, db, key, session, bundle, row):
+        replayed = {**self._snapshot(db, key, session, bundle), "replayed": True}
+        if row is not None and row[2]:
+            try:
+                replayed["integration_action"] = json.loads(row[2])
+            except ValueError:
+                pass
+        return replayed
 
     def _total_command(self, session, bundle, action, body, key, role, command_id, signature):
         require(self.integration_owner == INTEGRATION_OWNER_EXECUTION,
@@ -2311,53 +2578,140 @@ class ExecutionService:
         require(role == "execution" or session.project_state in MUTABLE_PROJECT_STATES,
                 "当前编排状态不允许修改执行组。")
         is_group_action = action in {"deliver", "receive", "activate"}
+        owner = uuid4().hex
+        deadline = time.time() + max(1.0, float(self.command_wait_seconds))
+        stale_after = max(0.1, float(self.command_stale_seconds))
 
-        # ---- Phase A: validate + capture ----
-        with closing(self._connect()) as db, db:
-            db.execute("BEGIN IMMEDIATE")
-            previous = db.execute(
-                "SELECT fingerprint FROM execution_commands WHERE project_id=? AND spec_version=? AND command_id=?",
-                (*key, command_id),
-            ).fetchone()
-            if previous:
-                require(previous[0] == signature, "此命令编号已用于另一操作。")
-                return {**self._snapshot(db, key, session, bundle), "replayed": True}
-            plan = self._load(db, key)
-            draft = self._draft(session, bundle, plan)
-            require(not plan or plan["graph_sha256"] == draft["graph_sha256"],
-                    "任务图已变化，拒绝修改已发布计划。")
-            if plan:
-                plan.setdefault("task_edges", draft["task_edges"])
-                plan.setdefault("overlays", draft["overlays"])
-            captured = self._validate_total_action(session, plan, action, body, role)
-            plan_snapshot = copy.deepcopy(plan) if plan else None
-            group_snapshot = copy.deepcopy(captured.get("group")) if captured.get("group") else None
-
-        # ---- Phase B: merger call (no service transaction held) ----
-        merger = self._get_total_merger(required=action != "deliver")
-        result: dict = {"action": action}
-        buffer: list = []
-        if action == "deliver" and merger is None:
-            result.update(status="PENDING_MERGER_UNAVAILABLE", total_package_status="QUEUED")
-        elif is_group_action:
-            result, buffer = self._run_merger_call(
-                key, lambda: self._total_group_phase_b(merger, key, plan_snapshot, group_snapshot,
-                                                       session, bundle, action, body, captured))
-        else:
-            result, buffer = self._run_merger_call(
-                key, lambda: self._total_project_phase_b(merger, key, plan_snapshot, session, bundle, action, captured))
-
-        # ---- Phase C: apply projection + record command ----
-        try:
+        # ---- Phase A: validate + register command BEFORE any external call ----
+        # 第 7 项：旧逻辑外部调用完成后才登记，同 command_id 并发会重复
+        # 触发 QA/合流。现在校验通过即在同一事务登记 in_progress；
+        # 并发重复方等待登记方完成并复用其落盘结果，最多一次外部调用。
+        while True:
+            wait_for_owner = False
             with closing(self._connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
-                previous = db.execute(
-                    "SELECT fingerprint FROM execution_commands WHERE project_id=? AND spec_version=? AND command_id=?",
-                    (*key, command_id),
-                ).fetchone()
+                previous = self._command_row(db, key, command_id)
                 if previous:
                     require(previous[0] == signature, "此命令编号已用于另一操作。")
-                    return {**self._snapshot(db, key, session, bundle), "replayed": True}
+                    if previous[1] == "completed":
+                        return self._replayed_total(db, key, session, bundle, previous)
+                    updated_at = previous[4] or 0
+                    if time.time() - updated_at < stale_after:
+                        wait_for_owner = True
+                if not wait_for_owner:
+                    plan = self._load(db, key)
+                    draft = self._draft(session, bundle, plan)
+                    require(not plan or plan["graph_sha256"] == draft["graph_sha256"],
+                            "任务图已变化，拒绝修改已发布计划。")
+                    if plan:
+                        plan.setdefault("task_edges", draft["task_edges"])
+                        plan.setdefault("overlays", draft["overlays"])
+                    if action == "deliver":
+                        self._require_not_paused_or_revoked(plan, "提交任务包")
+                    captured = self._validate_total_action(session, plan, action, body, role)
+                    plan_snapshot = copy.deepcopy(plan) if plan else None
+                    group_snapshot = copy.deepcopy(captured.get("group")) if captured.get("group") else None
+                    stored_result = None
+                    if previous is None:
+                        db.execute(
+                            "INSERT INTO execution_commands(project_id,spec_version,command_id,"
+                            "fingerprint,status,owner,updated_at) VALUES (?,?,?,?,?,?,?)",
+                            (*key, command_id, signature, "in_progress", owner, time.time()),
+                        )
+                    else:
+                        # 登记方心跳停滞（进程已死）才接管；external_done
+                        # 带已落盘的外部结果，接管只补投影、不重跑 QA。
+                        if previous[1] == "external_done" and previous[2]:
+                            try:
+                                stored_result = json.loads(previous[2])
+                            except ValueError:
+                                stored_result = None
+                        cursor = db.execute(
+                            "UPDATE execution_commands SET owner=?, updated_at=?, status=?"
+                            " WHERE project_id=? AND spec_version=? AND command_id=?"
+                            " AND owner IS ? AND updated_at IS ?",
+                            (owner, time.time(),
+                             "external_done" if stored_result is not None else "in_progress",
+                             *key, command_id, previous[3], previous[4]),
+                        )
+                        wait_for_owner = cursor.rowcount != 1
+            if not wait_for_owner:
+                break
+            # 并发重复方：轮询登记行，完成则复用结果，消失/停滞则重试登记。
+            while True:
+                if time.time() > deadline:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT", "同一命令正在执行中，请稍后重试。")
+                time.sleep(0.05)
+                with closing(self._connect()) as db, db:
+                    db.execute("BEGIN")
+                    row = self._command_row(db, key, command_id)
+                    if row is not None and row[1] == "completed":
+                        require(row[0] == signature, "此命令编号已用于另一操作。")
+                        return self._replayed_total(db, key, session, bundle, row)
+                if row is None or time.time() - (row[4] or 0) >= stale_after:
+                    break
+
+        heartbeat_stop = threading.Event()
+
+        def _heartbeat():
+            interval = min(30.0, max(0.05, stale_after / 3))
+            while not heartbeat_stop.wait(interval):
+                try:
+                    with closing(self._connect()) as db, db:
+                        db.execute(
+                            "UPDATE execution_commands SET updated_at=?"
+                            " WHERE project_id=? AND spec_version=? AND command_id=? AND owner=?",
+                            (time.time(), *key, command_id, owner),
+                        )
+                except Exception:
+                    pass
+
+        heartbeat = threading.Thread(target=_heartbeat, daemon=True,
+                                     name=f"exec-command-{command_id[:8]}")
+        heartbeat.start()
+        external_done = stored_result is not None
+        try:
+            # ---- Phase B: merger call (no service transaction held) ----
+            buffer: list = []
+            if stored_result is not None:
+                result = stored_result
+            else:
+                merger = self._get_total_merger(required=action != "deliver")
+                result = {"action": action}
+                if action == "deliver" and merger is None:
+                    result.update(status="PENDING_MERGER_UNAVAILABLE",
+                                  total_package_status="QUEUED")
+                elif is_group_action:
+                    result, buffer = self._run_merger_call(
+                        key, lambda: self._total_group_phase_b(
+                            merger, key, plan_snapshot, group_snapshot,
+                            session, bundle, action, body, captured))
+                else:
+                    result, buffer = self._run_merger_call(
+                        key, lambda: self._total_project_phase_b(
+                            merger, key, plan_snapshot, session, bundle, action, captured))
+                # 外部结果先落盘再做投影：投影前中断时同 command_id
+                # 重试/接管直接复用该结果，不重复计费调用 QA。
+                with closing(self._connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        "UPDATE execution_commands SET status='external_done', result=?,"
+                        " updated_at=? WHERE project_id=? AND spec_version=?"
+                        " AND command_id=? AND owner=?",
+                        (json.dumps(result, ensure_ascii=False, default=str),
+                         time.time(), *key, command_id, owner),
+                    )
+                external_done = True
+
+            # ---- Phase C: apply projection + complete the command record ----
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                row = self._command_row(db, key, command_id)
+                if row is not None and row[1] == "completed" and row[3] != owner:
+                    return self._replayed_total(db, key, session, bundle, row)
+                require(row is not None and row[3] == owner,
+                        "命令登记已被接管，请刷新后重试。")
                 plan = self._load(db, key)
                 if plan:
                     plan.setdefault("task_edges", draft["task_edges"])
@@ -2375,15 +2729,40 @@ class ExecutionService:
                 )
                 if plan:
                     self._save(db, key, plan)
-                db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
+                db.execute(
+                    "UPDATE execution_commands SET status='completed', result=?, updated_at=?"
+                    " WHERE project_id=? AND spec_version=? AND command_id=? AND owner=?",
+                    (json.dumps(result, ensure_ascii=False, default=str),
+                     time.time(), *key, command_id, owner),
+                )
                 return {**self._snapshot(db, key, session, bundle),
                         "replayed": False, "integration_action": result}
-        except sqlite3.IntegrityError:
-            # Concurrent duplicate command_id won the insert; merger work was
-            # idempotent and reconcile promotes any missed projection.
-            with closing(self._connect()) as db, db:
-                db.execute("BEGIN")
-                return {**self._snapshot(db, key, session, bundle), "replayed": True}
+        except BaseException:
+            # 外部未完成：释放登记，允许同 command_id 重试（等待方随即
+            # 可接管）。外部已完成但投影失败：保留 external_done 并置
+            # 为停滞，等待方/重试立即接管补投影、不重跑外部调用。
+            try:
+                with closing(self._connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if external_done:
+                        db.execute(
+                            "UPDATE execution_commands SET updated_at=0"
+                            " WHERE project_id=? AND spec_version=? AND command_id=?"
+                            " AND owner=? AND status='external_done'",
+                            (*key, command_id, owner),
+                        )
+                    else:
+                        db.execute(
+                            "DELETE FROM execution_commands WHERE project_id=?"
+                            " AND spec_version=? AND command_id=? AND owner=?"
+                            " AND status='in_progress'",
+                            (*key, command_id, owner),
+                        )
+            except Exception:
+                pass
+            raise
+        finally:
+            heartbeat_stop.set()
 
     def _validate_total_action(self, session, plan, action, body, role) -> dict:
         captured: dict = {}
@@ -2926,6 +3305,18 @@ class ExecutionService:
 
     def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
                 prepare_ai=False, checked_ai=None):
+        # Flush queued rework invalidations before (so accept_total sees the
+        # bumped generation) and after (rework decided by this command).
+        self._flush_total_rework_invalidations()
+        try:
+            return self._command_impl(
+                session, bundle, action, body, prepare_e8=prepare_e8,
+                checked_e8=checked_e8, prepare_ai=prepare_ai, checked_ai=checked_ai)
+        finally:
+            self._flush_total_rework_invalidations()
+
+    def _command_impl(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
+                      prepare_ai=False, checked_ai=None):
         key = (session.project_id, session.spec_version)
         role = self.remote_role(session)
         if role:
@@ -2980,9 +3371,10 @@ class ExecutionService:
                         "请先派发至少一个执行组，运行期才可重排。")
                 plan = self._replan(db, key, session, bundle, plan, draft, body)
                 self._save(db, key, plan)
-                db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
+                db.execute("INSERT INTO execution_commands(project_id,spec_version,command_id,fingerprint) VALUES (?,?,?,?)", (*key, command_id, signature))
                 return {**self._snapshot(db, key, session, bundle), "replayed": False}
             if action == "dispatch":
+                self._require_not_paused_or_revoked(plan, "派发/接单")
                 entry_hint = draft["groups"].get(body.get("group_id")) if body.get("group_id") else None
                 dispatched_now = (plan or {}).get("dispatched", {})
                 allow_boot = (
@@ -3071,6 +3463,9 @@ class ExecutionService:
                               if item["manifest"]["authorization_id"] == authorization), None) if plan else None
                 require(group is not None or plan is None, "执行组授权已变化，请刷新后重试。")
                 require(group is not None, "请先派发执行组。")
+                if action in {"claim", "submit"}:
+                    self._require_not_paused_or_revoked(
+                        plan, "领取" if action == "claim" else "提交")
                 require(body.get("group_id", group["group_id"]) == group["group_id"], "执行组授权与目标不一致。")
                 if role == "execution" and self.integration_owner != INTEGRATION_OWNER_EXECUTION:
                     require(not group["delivery"], "远程交付已锁定，试点不支持交付后的撤回或返工。")
@@ -3120,7 +3515,7 @@ class ExecutionService:
             updated_capacity = self._capacity(db, session, plan)
             self._report_capacity(db, key, plan, updated_capacity, group, session=session)
             self._save(db, key, plan)
-            db.execute("INSERT INTO execution_commands VALUES (?,?,?,?)", (*key, command_id, signature))
+            db.execute("INSERT INTO execution_commands(project_id,spec_version,command_id,fingerprint) VALUES (?,?,?,?)", (*key, command_id, signature))
             return {**self._snapshot(db, key, session, bundle), "replayed": False}
 
     def validate_delta(self, session, bundle, graph):
@@ -3566,6 +3961,30 @@ class ExecutionService:
             "machine_gap_count": item["machine_gap_count"], **extra,
         }, actor=actor)
 
+    @staticmethod
+    def _approval_audit(body, action):
+        """区分人工审批与经显式授权的自动审批（清单第 12 项）。
+
+        返回 (approval_mode, approval_source, actor)。缺省 approval_mode
+        为 human（前端人工批准/打回/撤销路径不变，actor=human_director）；
+        auto 只允许 approve/retryround，且必须带非空 approval_source
+        说明授权来源（如 explicit_request:approve_pending 或配置键名），
+        actor 记 auto_approver，绝不冒充 human_director。reject/revoke/
+        abandongroup 等人工裁决不接受 auto。
+        """
+        mode = body.get("approval_mode") or "human"
+        require(mode in {"human", "auto"}, "approval_mode 只能是 human 或 auto。")
+        source = body.get("approval_source")
+        if mode == "auto":
+            require(action in {"approve", "retryround"},
+                    "自动审批只适用于 approve/retryround，人工裁决不能走 auto。")
+            require(isinstance(source, str) and 0 < len(source.strip()) <= 256,
+                    "自动审批需要显式授权来源 approval_source。")
+            return "auto", source.strip(), "auto_approver"
+        require(source is None or (isinstance(source, str) and len(source.strip()) <= 256),
+                "approval_source 格式无效。")
+        return "human", (source.strip() if isinstance(source, str) and source.strip() else "manual"), "human_director"
+
     def _item_action(self, db, key, plan, group, session, bundle, action, body, *, roster=None, checked_ai=None):
         task_id = body.get("task_id")
         item = group["items"].get(task_id) if isinstance(task_id, str) else None
@@ -3574,12 +3993,24 @@ class ExecutionService:
         require(type(revision) is int and item["state_revision"] == revision, "子项已变化，请刷新后重试。")
         if action == "claim":
             require(self._can_claim(group, item), "前置审批未完成，或子项已有有效领取。")
+            # autorun 重试计数只为可重试失败消耗：SCREEN_REJECTED 是机器
+            # 初审打回（重做即重试）；QUEUED/REJECTED_BY_GOD 须 last_ai_error
+            # 明确 retryable。不可重试错误即使调用方误标 autorun_retry，
+            # 也不消耗重试次数（清单第 11 项）。
+            last_error = item.get("last_ai_error")
+            retryable_failure = item["state"] == "SCREEN_REJECTED" or (
+                isinstance(last_error, dict) and bool(last_error.get("retryable")))
             item["generation"] += 1
-            if body.get("autorun_retry"):
+            if body.get("autorun_retry") and retryable_failure:
                 item["autorun_retry_count"] = int(item.get("autorun_retry_count") or 0) + 1
             item["claim"] = {
                 "generation": item["generation"], "token": str(uuid4()),
                 "expires_at": time.time() + CLAIM_SECONDS,
+                # Bind the claim to the authorization generation/epoch it was
+                # issued under; revoke or re-dispatch invalidates it.
+                "authorization_generation": int(plan.get("authorization_generation") or 0),
+                "authorization_epoch": int(group.get("authorization_epoch") or 1),
+                "authorization_id": group["manifest"]["authorization_id"],
             }
             self._emit(db, key, group, "item_authorized", {
                 "task_id": task_id, "write_scope": item["write_scope"],
@@ -3610,6 +4041,22 @@ class ExecutionService:
                         "task_id": task_id,
                         "claim_generation": claim["generation"],
                         "expected_generation": body.get("generation"),
+                    },
+                )
+            if (int(claim.get("authorization_generation") or 0)
+                    != int(plan.get("authorization_generation") or 0)
+                    or int(claim.get("authorization_epoch") or 1)
+                    != int(group.get("authorization_epoch") or 1)
+                    or claim.get("authorization_id", group["manifest"]["authorization_id"])
+                    != group["manifest"]["authorization_id"]):
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "领取凭证属于已撤销/已被替换的旧授权世代，不能再提交。",
+                    {
+                        "reason": "authorization_generation_mismatch",
+                        "task_id": task_id,
+                        "claim_authorization_generation": claim.get("authorization_generation"),
+                        "authorization_generation": plan.get("authorization_generation"),
                     },
                 )
             if claim["expires_at"] <= time.time():
@@ -3682,12 +4129,29 @@ class ExecutionService:
             feedback = str(body.get("reason", "")).strip()
             require(action != "reject" or feedback, "请填写打回原因。")
             require(len(feedback) <= 2000, "审批说明最多 2000 字。")
+            approval_mode, approval_source, approval_actor = self._approval_audit(body, action)
             item["feedback"] = _feedback_list(feedback)
             item["autorun_retry_count"] = 0
             if action == "reject":
                 item.pop("last_ai_error", None)
+            if action == "approve":
+                item["last_approval"] = {
+                    "approval_mode": approval_mode,
+                    "approval_source": approval_source,
+                    "actor": approval_actor,
+                    "at": utc_now_iso(),
+                    "artifact_version": current["version"],
+                    "sha256": current["sha256"],
+                    "reason": feedback,
+                }
             target = {"approve": "APPROVED", "reject": "REJECTED_BY_GOD", "revoke": "PENDING_GOD"}[action]
-            self._transition(db, key, group, item, target, "human_director", reason=feedback)
+            self._transition(db, key, group, item, target, approval_actor, reason=feedback,
+                             approval_mode=approval_mode, approval_source=approval_source)
+            if action in {"reject", "revoke"}:
+                # Rework decision: old QA-FINAL (same head) must not release.
+                plan["rework_generation"] = int(plan.get("rework_generation") or 0) + 1
+                self._queue_total_rework_invalidation(
+                    key, feedback or f"人工{action} {task_id}")
             if action == "reject":
                 self._record_human_reject(db, key, plan, group, session, item)
             if action == "revoke":
@@ -4183,17 +4647,23 @@ class ExecutionService:
             item = group["items"].get(task_id) if isinstance(task_id, str) else None
             block = item.get("blocking") if item else None
             require(block and not block.get("resolved_at") and block["block_id"] == body.get("block_id"), "阻塞轮次已变化。")
+            # retryround 可经显式授权自动重开（actor=auto_approver 并记录
+            # 授权来源）；abandongroup 是人工裁决，auto 在此被拒绝。
+            approval_mode, approval_source, approval_actor = self._approval_audit(body, action)
             block.update(resolved_at=utc_now_iso(), disposition="RETRY_ORIGINAL" if action == "retryround" else "ABANDON_TASK",
-                         disposition_reason=reason)
+                         disposition_reason=reason, approval_mode=approval_mode,
+                         approval_source=approval_source, disposition_by=approval_actor)
             item.setdefault("blocking_history", []).append(dict(block))
-            self._emit(db, key, group, "god_disposition", block, actor="human_director")
+            self._emit(db, key, group, "god_disposition", block, actor=approval_actor)
             if block.get("frozen_at"):
                 self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": False})
             if action == "retryround":
                 item.update(reject_round=block["round"] + 1, round_rejects=0,
                             feedback=_feedback_list(reason), claim=None, autorun_retry_count=0)
                 item.pop("last_ai_error", None)
-                self._transition(db, key, group, item, "REJECTED_BY_GOD", "human_director", new_round=item["reject_round"])
+                self._transition(db, key, group, item, "REJECTED_BY_GOD", approval_actor,
+                                 new_round=item["reject_round"],
+                                 approval_mode=approval_mode, approval_source=approval_source)
             else:
                 group["abandoned"] = {"task_id": task_id, "block_id": block["block_id"], "reason": reason}
                 self._invalidate_candidate(db, key, group)
@@ -4260,6 +4730,11 @@ class ExecutionService:
             verdict["reviewed_artifact"] = candidate["items"][task_id]
         group.setdefault("dispatch_orders", []).append(verdict)
         self._emit(db, key, group, "dispatch_order", verdict, actor="human_director" if action == "resolve" else "deterministic_mock")
+        if decided:
+            # Decided rework (any scope): bind it to the release gate so a
+            # same-head QA-FINAL from before cannot pass accept_total.
+            plan["rework_generation"] = int(plan.get("rework_generation") or 0) + 1
+            self._queue_total_rework_invalidation(key, reason)
         if not decided:
             group["pending_review"] = order
         elif scope == TOTAL_MERGE_SCOPE:
@@ -5137,6 +5612,11 @@ class ExecutionService:
                 plan = self._load(db, key)
                 group = None
                 item = None
+                # 先验证授权与世代、再记录错误（清单第 11 项）：迟到的
+                # 旧授权/旧世代失败不得写 last_ai_error/feedback、不得改
+                # 状态或重试计数。旧实现先写错误再验 claim，且授权不匹配
+                # 时回落 group_id 查找，旧世代错误会污染新世代。
+                stale_reason = None
                 if plan:
                     auth = body.get("authorization_id") if isinstance(body, dict) else None
                     gid = body.get("group_id") if isinstance(body, dict) else None
@@ -5146,11 +5626,39 @@ class ExecutionService:
                              if g["manifest"]["authorization_id"] == auth),
                             None,
                         )
-                    if group is None and isinstance(gid, str):
+                        if group is None:
+                            stale_reason = "authorization_mismatch"
+                        elif isinstance(gid, str) and group["group_id"] != gid:
+                            stale_reason = "authorization_group_mismatch"
+                            group = None
+                    elif isinstance(gid, str):
                         group = plan["dispatched"].get(gid)
-                    if group is not None and action == "submit" and isinstance(body, dict):
-                        tid = body.get("task_id")
-                        item = group["items"].get(tid) if isinstance(tid, str) else None
+                    if group is not None and action == "submit":
+                        tid = body.get("task_id") if isinstance(body, dict) else None
+                        candidate_item = group["items"].get(tid) if isinstance(tid, str) else None
+                        claim = (candidate_item or {}).get("claim") or {}
+                        same_claim = (
+                            candidate_item is not None
+                            and candidate_item.get("state") == "EXECUTING"
+                            and claim.get("generation") == body.get("generation")
+                            and claim.get("token") == body.get("claim_token")
+                        )
+                        if same_claim:
+                            item = candidate_item
+                        else:
+                            stale_reason = "claim_replaced"
+                elif action == "submit":
+                    stale_reason = "plan_missing"
+                if stale_reason is not None:
+                    # 丢弃迟到错误：不写状态、不发事件、不保存计划。
+                    logger.warning(
+                        "Dropping stale L3 AI failure [project=%s action=%s task=%s "
+                        "error=%s reason=%s]: %s",
+                        session.project_id, action,
+                        body.get("task_id") if isinstance(body, dict) else None,
+                        error_code, stale_reason, message[:300],
+                    )
+                    return
                 if item is not None:
                     item["last_ai_error"] = error_entry
                     # 把本次 AI 调用失败的原因写进 feedback，让下一次重试（同一 claim 生命周期内）
@@ -5158,19 +5666,13 @@ class ExecutionService:
                     failure_note = f"上次生成失败（{error_code}）：{message[:600]}"
                     if retryable and failure_note not in _feedback_list(item.get("feedback")):
                         item["feedback"] = _feedback_list(item.get("feedback")) + [failure_note]
-                    if item.get("state") == "EXECUTING":
-                        claim = item.get("claim") or {}
-                        same_claim = (
-                            claim.get("generation") == body.get("generation")
-                            and claim.get("token") == body.get("claim_token")
-                        )
-                        if same_claim:
-                            item["claim"] = None
-                            self._transition(
-                                db, key, group, item, "QUEUED", "execution",
-                                reason="ai_call_failed", error_code=error_code,
-                            )
-                            group["state_revision"] += 1
+                    # 世代已在上方验证：当前 claim 即失败的那一代。
+                    item["claim"] = None
+                    self._transition(
+                        db, key, group, item, "QUEUED", "execution",
+                        reason="ai_call_failed", error_code=error_code,
+                    )
+                    group["state_revision"] += 1
                 if group is not None and action != "submit":
                     group["last_ai_error"] = error_entry
                 payload = {
@@ -5267,10 +5769,43 @@ class ExecutionService:
             return self.command(session, bundle, action, body, checked_ai=checked)
         finally:
             self.ai_runner.release_inflight(key)
-            if calls.count and on_usage is not None:
-                on_usage(calls.count, calls.cost)
+            if calls.count:
+                if on_usage is not None:
+                    on_usage(calls.count, calls.cost)
+                else:
+                    # 无回调时服务自己落盘用量，避免直调 execute_command
+                    # 的用量只留在会话内存、重启归零（第 9 项）。
+                    self.record_usage(
+                        session, calls=calls.count, cost=calls.cost,
+                        authorization_id=body.get("authorization_id"),
+                    )
 
-    def record_usage(self, session, *, calls: int, cost: float) -> bool:
-        """线程安全地累计一次模型调用的资源消耗（供 L3 并行 autorun 的 on_usage 回调使用）。"""
+    def record_usage(self, session, *, calls: int, cost: float,
+                     authorization_id=None) -> bool:
+        """累计模型调用消耗：按授权持久化 + 同步会话内存镜像。
+
+        持久化行以 (project, spec, authorization_id) 为键；无授权上下文
+        （如 dispatch AI）记在项目级 '' 行。重启/会话重建后 _capacity
+        从 execution_usage 恢复已用与 E1 切片上限，第二次调用仍被拒。
+        """
+        calls = max(0, int(calls))
+        cost = round(max(0.0, float(cost)), 6)
         with self._budget_lock:
-            return self.guard.record_usage(session.budget, calls=calls, cost=cost)
+            key = (session.project_id, session.spec_version)
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "INSERT INTO execution_usage(project_id,spec_version,authorization_id,"
+                    "calls_used,cost_used,updated_at) VALUES (?,?,?,?,?,?)"
+                    " ON CONFLICT(project_id,spec_version,authorization_id) DO UPDATE SET"
+                    " calls_used=calls_used+excluded.calls_used,"
+                    " cost_used=ROUND(cost_used+excluded.cost_used,6),"
+                    " updated_at=excluded.updated_at",
+                    (*key, str(authorization_id or ""), calls, cost, time.time()),
+                )
+                effective = self._effective_budget_session(db, session)
+            # 会话镜像照旧累加；容量口径取 max(会话, 持久化)，两边同增
+            # 不双算，会话重建后由持久化兜底（见 _effective_budget_session）。
+            self.guard.record_usage(session.budget, calls=calls, cost=cost)
+            ok, _ = self.guard.can_dispatch(effective.budget)
+            return ok

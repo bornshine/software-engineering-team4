@@ -684,7 +684,8 @@ class TotalMerger:
         ):
             return False
         completion = CompletionRecord(
-            mode=CompletionMode.MANIFEST, by=TOTAL_EVENT_SOURCE, at=utc_now_iso()
+            mode=CompletionMode.MANIFEST, by=TOTAL_EVENT_SOURCE, at=utc_now_iso(),
+            rework_generation=self._rework_generation(row),
         )
         self.store.update_integration(
             project_id, spec_version,
@@ -698,6 +699,53 @@ class TotalMerger:
         )
         return True
 
+    @staticmethod
+    def _rework_generation(row: Optional[Dict[str, Any]]) -> int:
+        try:
+            return int((row or {}).get("rework_generation") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def invalidate_for_rework(
+        self, project_id: str, spec_version: str, *, reason: str = "",
+        rework_id: Optional[str] = None,
+    ) -> int:
+        """Bind a rework decision to the release gate (fix412 item 6).
+
+        Bumps the rework generation and clears the completion record, so a
+        QA-FINAL report produced before the rework -- even one bound to the
+        same Git head -- no longer satisfies ``accept_total``.  Only a fresh
+        completion + QA-FINAL under the new generation restores release.
+        Returns the new generation (current one when already RELEASED or no
+        integration row exists yet).
+        """
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        with self._lock_for(project_id, spec_version):
+            row = self.store.get_integration(project_id, spec_version)
+            if not row or row.get("state") == TotalIntegrationState.RELEASED.value:
+                return self._rework_generation(row)
+            generation = self._rework_generation(row) + 1
+            fields: Dict[str, Any] = {
+                "rework_generation": generation, "completion": None,
+            }
+            if row.get("completion") or row.get("state") in (
+                TotalIntegrationState.QA_FINAL_RUNNING.value,
+                TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value,
+            ):
+                fields["state"] = TotalIntegrationState.REWORK.value
+            self.store.update_integration(project_id, spec_version, **fields)
+            self._emit(
+                project_id, spec_version, EVENT_TOTAL_REJECTED,
+                {"reason": reason, "rework_id": rework_id,
+                 "rework_generation": generation, "source": "rework_invalidation"},
+            )
+            logger.info(
+                "total rework generation -> %s (%s/%s): %s",
+                generation, project_id, spec_version, reason,
+            )
+            return generation
+
     def _invalidate_completion(self, project_id: str, spec_version: str, reason: str) -> None:
         row = self.store.get_integration(project_id, spec_version)
         if row and (row.get("completion") or row.get("state") in (
@@ -707,6 +755,7 @@ class TotalMerger:
             self.store.update_integration(
                 project_id, spec_version,
                 completion=None, state=TotalIntegrationState.COLLECTING.value,
+                rework_generation=self._rework_generation(row) + 1,
             )
             logger.info("total completion invalidated (%s/%s): %s", project_id, spec_version, reason)
 
@@ -1441,11 +1490,15 @@ class TotalMerger:
                 raise IntegrationError(
                     ERR_TOTAL_STATE_CONFLICT, "总工程已 RELEASED。", {"state": row.get("state")}
                 )
-            if row.get("completion"):
+            existing = row.get("completion")
+            if existing and int(existing.get("rework_generation") or 0) == self._rework_generation(row):
                 return self._snapshot(project_id, spec_version)
+            # A completion from an older rework generation is stale: fall
+            # through and record a fresh one under the current generation.
             self._raise_if_blocked(project_id, spec_version, "declare_complete")
             completion = CompletionRecord(
-                mode=CompletionMode.DECLARED, by=declared_by, at=utc_now_iso()
+                mode=CompletionMode.DECLARED, by=declared_by, at=utc_now_iso(),
+                rework_generation=self._rework_generation(row),
             )
             self.store.update_integration(
                 project_id, spec_version,
@@ -1481,6 +1534,15 @@ class TotalMerger:
                 raise IntegrationError(
                     ERR_TOTAL_STATE_CONFLICT, "总工程已 RELEASED，不能再跑 QA-FINAL。", {}
                 )
+            completion = row.get("completion")
+            if completion and int(completion.get("rework_generation") or 0) != self._rework_generation(row):
+                # Stale completion from before a rework: it must not carry
+                # QA-FINAL (or the release gate) under the new generation.
+                self.store.update_integration(
+                    project_id, spec_version, completion=None,
+                    state=TotalIntegrationState.COLLECTING.value,
+                )
+                row = self.store.get_integration(project_id, spec_version) or row
             if not row.get("completion"):
                 self._maybe_auto_complete(project_id, spec_version)
                 row = self.store.get_integration(project_id, spec_version) or row
@@ -1540,6 +1602,10 @@ class TotalMerger:
         triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
     ) -> QaFinalReport:
         git = self._git(project_id, spec_version)
+        # Stamp the report with the generation QA started under; a rework
+        # landing mid-QA bumps the generation and the report goes stale.
+        rework_generation = self._rework_generation(
+            self.store.get_integration(project_id, spec_version))
         head_commit = clean_head(git)  # dirty total repo: machine-class, retryable
         head_tree_value = head_tree(git, head_commit)
         sess, bund, synthetic = self._qa_context(project_id, spec_version, session, bundle)
@@ -1734,6 +1800,7 @@ class TotalMerger:
             release_blockers=release_blockers,
             verification_notes=notes,
             verification_mode=verification_mode,  # type: ignore[arg-type]
+            rework_generation=rework_generation,
             upstream_mock_groups=upstream_mock_groups,
             stale_reason=stale_reason,
             verified_at=utc_now_iso(),
@@ -1877,6 +1944,22 @@ class TotalMerger:
                      "head_commit": head_commit,
                      "passed": report.passed if report else None},
                 )
+            generation = self._rework_generation(row)
+            completion = row.get("completion") or {}
+            if (report.rework_generation != generation
+                    or int(completion.get("rework_generation") or 0) != generation):
+                # Rework after QA-FINAL invalidates the old acceptance even
+                # when the Git head never moved (fix412 item 6).
+                raise IntegrationError(
+                    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                    "QA-FINAL 报告属于返工前的旧世代，不能总验收；"
+                    "须在新世代重新完成并重跑 QA-FINAL。",
+                    {"reason": "rework_generation_mismatch",
+                     "report_rework_generation": report.rework_generation,
+                     "completion_rework_generation": completion.get("rework_generation"),
+                     "rework_generation": generation,
+                     "head_commit": head_commit},
+                )
             if report.verification_mode != "real" or report.upstream_mock_groups:
                 # Mock evidence is a unit-test/debug double only: it parks at
                 # AWAITING_TOTAL_ACCEPTANCE and can never RELEASE or tag.
@@ -1947,14 +2030,17 @@ class TotalMerger:
                     ERR_TOTAL_STATE_CONFLICT,
                     "总工程已 RELEASED，不能打回（改版请走新 spec_version）。", {},
                 )
+            generation = self._rework_generation(row) + 1
             self.store.update_integration(
                 project_id, spec_version,
                 completion=None,
+                rework_generation=generation,
                 state=TotalIntegrationState.REWORK.value,
             )
             self._emit(
                 project_id, spec_version, EVENT_TOTAL_REJECTED,
-                {"rejected_by": rejected_by, "reason": reason, "audit_id": audit_id},
+                {"rejected_by": rejected_by, "reason": reason, "audit_id": audit_id,
+                 "rework_generation": generation},
             )
             return self._snapshot(project_id, spec_version)
 

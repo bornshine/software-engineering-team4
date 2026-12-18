@@ -261,7 +261,63 @@ class StandaloneExecutionRuntime:
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
         self._default_roster: Optional[Dict[str, Any]] = self._load_default_roster()
         self._loaded_projects_path = self.state_root / "_loaded_projects.json"
+        # 第 10 项：启动恢复已加载项目时 load_handoff 内做启动对账；
+        # 之后定期对账处理到期冻结与投影提升（间隔可配，0 关闭）。
+        self._reconcile_stop = threading.Event()
+        self._reconcile_thread: Optional[threading.Thread] = None
         self._restore_persisted_projects()
+        self._start_periodic_reconcile()
+
+    def _reconcile_interval_seconds(self) -> float:
+        raw = (self.config or {}).get("execution_reconcile_interval_seconds", 300)
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return 300.0
+
+    def _start_periodic_reconcile(self) -> None:
+        interval = self._reconcile_interval_seconds()
+        if interval <= 0:
+            return
+
+        def _loop() -> None:
+            while not self._reconcile_stop.wait(interval):
+                try:
+                    self.run_periodic_reconcile()
+                except Exception:
+                    logger.exception("periodic execution reconcile failed")
+
+        self._reconcile_thread = threading.Thread(
+            target=_loop, daemon=True, name="l3-periodic-reconcile")
+        self._reconcile_thread.start()
+
+    def run_periodic_reconcile(self) -> Dict[str, Any]:
+        """One periodic tick: due freezes + merged-projection promotion.
+
+        Heavy total-merger reconcile runs at startup (load_handoff); ticks
+        only promote projections by package digest and freeze due items.
+        """
+        with self._lock:
+            projects = [(self._sessions[pid], self._bundles[pid])
+                        for pid in sorted(self._sessions) if pid in self._bundles]
+        reconciled, errors = [], []
+        for session, bundle in projects:
+            try:
+                self.service.reconcile(session, bundle, recovery_only=True,
+                                       merger_reconcile=False)
+                reconciled.append(session.project_id)
+            except Exception as exc:
+                errors.append({"project_id": session.project_id,
+                               "error": str(exc)})
+                logger.warning("periodic reconcile failed [project=%s]: %s",
+                               session.project_id, exc)
+        return {"reconciled": reconciled, "errors": errors}
+
+    def close(self) -> None:
+        """Stop the periodic reconcile thread (daemon; safe to call twice)."""
+        stop = getattr(self, "_reconcile_stop", None)
+        if stop is not None:
+            stop.set()
 
     def _restore_persisted_projects(self) -> None:
         if not self._loaded_projects_path.is_file():
@@ -430,6 +486,53 @@ class StandaloneExecutionRuntime:
             if value >= 0:
                 return value
         return 3
+
+    def _autorun_auto_approve(self, approve_pending: Optional[bool]) -> Tuple[bool, Optional[str]]:
+        """解析 autorun 是否可自动通过待批件/重开阻塞（清单第 12 项）。
+
+        默认关闭：待批件保留待人工审批。只有显式授权才开启——
+        1) 调用方显式传 approve_pending=True（HTTP body 同名字段，如前端
+           「⚡ 自动通过」按钮），来源记 explicit_request:approve_pending；
+        2) 未传（None）时查显式配置：execution_autorun.auto_approve_pending
+           / autorun.auto_approve_pending / execution_autorun_auto_approve_pending
+           / autorun_auto_approve_pending / 环境变量
+           SE_EXEC_AUTORUN_AUTO_APPROVE_PENDING，来源记命中的配置键名。
+        返回 (enabled, approval_source)；source 随 approve/retryround
+        命令写入审计，区分 auto 与 human_director。
+        """
+        if approve_pending is not None:
+            if not isinstance(approve_pending, bool):
+                raise OrchestratorError(
+                    "ERR_SCHEMA_INVALID", "approve_pending 必须是布尔值。")
+            return approve_pending, ("explicit_request:approve_pending" if approve_pending else None)
+        cfg = self.config if isinstance(self.config, dict) else {}
+        candidates: List[Tuple[Any, str]] = []
+        for key in ("execution_autorun", "autorun"):
+            section = cfg.get(key)
+            if isinstance(section, dict):
+                candidates.append((section.get("auto_approve_pending"),
+                                   f"config:{key}.auto_approve_pending"))
+        candidates.extend([
+            (cfg.get("execution_autorun_auto_approve_pending"),
+             "config:execution_autorun_auto_approve_pending"),
+            (cfg.get("autorun_auto_approve_pending"),
+             "config:autorun_auto_approve_pending"),
+            (os.environ.get("SE_EXEC_AUTORUN_AUTO_APPROVE_PENDING"),
+             "env:SE_EXEC_AUTORUN_AUTO_APPROVE_PENDING"),
+        ])
+        for raw, source in candidates:
+            if raw is None:
+                continue
+            if isinstance(raw, bool):
+                enabled = raw
+            elif isinstance(raw, str):
+                enabled = raw.strip().lower() in {"1", "true", "yes", "on"}
+            elif isinstance(raw, (int, float)):
+                enabled = raw != 0
+            else:
+                continue
+            return enabled, (source if enabled else None)
+        return False, None
 
     def _autorun_max_workers(self, override: Optional[Any] = None) -> int:
         """读取 autorun 并行 worker 数：显式参数 > 配置 > 环境变量 SE_EXEC_AUTORUN_WORKERS > 默认 4。"""
@@ -640,6 +743,15 @@ class StandaloneExecutionRuntime:
                         )
                 except Exception:
                     pass
+            # 第 10 项启动对账：合流成功后、状态投影写入前中断的，
+            # 按交付包摘要恢复投影且不重复合流；到期冻结一并处理。
+            # 无已落盘计划时 service.reconcile 直接返回，不误建总工程。
+            try:
+                self.service.reconcile(session, bundle, recovery_only=True)
+            except Exception:
+                logger.exception(
+                    "startup execution reconcile failed [project=%s]",
+                    session.project_id)
             return session
 
     def list_projects(self) -> List[str]:
@@ -685,7 +797,10 @@ class StandaloneExecutionRuntime:
 
         def _on_usage(calls: int, cost: float) -> None:
             with self._lock:
-                self.service.record_usage(session, calls=calls, cost=cost)
+                self.service.record_usage(
+                    session, calls=calls, cost=cost,
+                    authorization_id=body.get("authorization_id"),
+                )
 
         return self.service.execute_command(session, bundle, action, body, allow_live=allow_live, on_usage=_on_usage)
 
@@ -708,7 +823,7 @@ class StandaloneExecutionRuntime:
         project_id: str,
         *,
         group_id: Optional[str] = None,
-        approve_pending: bool = True,
+        approve_pending: Optional[bool] = None,
         allow_live: bool = True,
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
@@ -728,7 +843,7 @@ class StandaloneExecutionRuntime:
         project_id: str,
         *,
         group_id: Optional[str] = None,
-        approve_pending: bool = True,
+        approve_pending: Optional[bool] = None,
         allow_live: bool = True,
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
@@ -738,9 +853,15 @@ class StandaloneExecutionRuntime:
         owner=execution 且总合流器可用时，deliver 后自动 receive 到
         MERGED / TECH_ACCEPTED(待人工批准) / TECH_REJECTED(判责) 为止；
         机器类失败保持 DELIVERED，下一次 autorun 可重试 receive。
+
+        approve_pending 缺省 None：自动通过待批件/重开阻塞默认关闭，
+        待批件保留待人工审批；只有显式传 True 或显式配置
+        execution_autorun.auto_approve_pending 等开启时才自动审批，
+        且审计记 auto_approver + 授权来源（见 _autorun_auto_approve）。
         """
         from uuid import uuid4
 
+        approve_pending, approval_source = self._autorun_auto_approve(approve_pending)
         workers = self._autorun_max_workers(max_workers)
         errors: List[Dict[str, Any]] = []
         failed_tasks: set[str] = set()
@@ -750,10 +871,18 @@ class StandaloneExecutionRuntime:
         state_lock = threading.RLock()
 
         def _is_retryable_failure(item: Dict[str, Any]) -> bool:
+            # 按 retryable 决定是否自动重试（清单第 11 项）：机器初审
+            # 打回可重做；AI 调用失败只在 last_ai_error.retryable 时
+            # 才算可重试，不可重试错误不消耗 autorun 重试次数。
             state = item.get("state")
             if state == "SCREEN_REJECTED":
                 return True
-            return state in {"QUEUED", "REJECTED_BY_GOD"} and bool(item.get("last_ai_error"))
+            last_error = item.get("last_ai_error")
+            return (
+                state in {"QUEUED", "REJECTED_BY_GOD"}
+                and isinstance(last_error, dict)
+                and bool(last_error.get("retryable"))
+            )
 
         def _capture_error(action_name: str, exc: BaseException, task_id: Optional[str] = None) -> None:
             error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
@@ -902,11 +1031,13 @@ class StandaloneExecutionRuntime:
                                     "expected_revision": grp["state_revision"],
                                     "block_id": item["blocking"]["block_id"],
                                     "reason": "用户触发自动通过并交付，开启新一轮重做",
+                                    "approval_mode": "auto",
+                                    "approval_source": approval_source,
                                     "command_id": str(uuid4()),
                                 },
                                 allow_live=allow_live,
                             )
-                            steps.append({"action": "retryround", "task_id": tid})
+                            steps.append({"action": "retryround", "task_id": tid, "approval_mode": "auto", "approval_source": approval_source})
                         except Exception as exc:
                             _capture_error("retryround", exc, tid)
                             failed_tasks.add(tid)
@@ -989,11 +1120,13 @@ class StandaloneExecutionRuntime:
                                     "artifact_version": item["artifact"]["version"],
                                     "sha256": item["artifact"]["sha256"],
                                     "reason": "一键自动推进审核通过",
+                                    "approval_mode": "auto",
+                                    "approval_source": approval_source,
                                     "command_id": str(uuid4()),
                                 },
                                 allow_live=allow_live,
                             )
-                            steps.append({"action": "approve", "task_id": tid})
+                            steps.append({"action": "approve", "task_id": tid, "approval_mode": "auto", "approval_source": approval_source})
                         except Exception as exc:
                             _capture_error("approve", exc, tid)
                             failed_tasks.add(tid)
@@ -1115,11 +1248,13 @@ class StandaloneExecutionRuntime:
                                     "artifact_version": item["artifact"]["version"],
                                     "sha256": item["artifact"]["sha256"],
                                     "reason": "一键自动推进审核通过",
+                                    "approval_mode": "auto",
+                                    "approval_source": approval_source,
                                     "command_id": str(uuid4()),
                                 },
                                 allow_live=allow_live,
                             )
-                            _record_step({"action": "approve", "task_id": task_id})
+                            _record_step({"action": "approve", "task_id": task_id, "approval_mode": "auto", "approval_source": approval_source})
                         except Exception as exc:
                             _capture_error("approve", exc, task_id)
                             _mark_failed(task_id)
@@ -1175,11 +1310,13 @@ class StandaloneExecutionRuntime:
                                             "expected_revision": grp["state_revision"],
                                             "block_id": item["blocking"]["block_id"],
                                             "reason": "用户触发自动通过并交付，开启新一轮重做",
+                                            "approval_mode": "auto",
+                                            "approval_source": approval_source,
                                             "command_id": str(uuid4()),
                                         },
                                         allow_live=allow_live,
                                     )
-                                    _record_step({"action": "retryround", "task_id": tid})
+                                    _record_step({"action": "retryround", "task_id": tid, "approval_mode": "auto", "approval_source": approval_source})
                                 except Exception as exc:
                                     _capture_error("retryround", exc, tid)
                                     _mark_failed(tid)
@@ -1199,11 +1336,13 @@ class StandaloneExecutionRuntime:
                                             "artifact_version": item["artifact"]["version"],
                                             "sha256": item["artifact"]["sha256"],
                                             "reason": "一键自动推进审核通过",
+                                            "approval_mode": "auto",
+                                            "approval_source": approval_source,
                                             "command_id": str(uuid4()),
                                         },
                                         allow_live=allow_live,
                                     )
-                                    _record_step({"action": "approve", "task_id": tid})
+                                    _record_step({"action": "approve", "task_id": tid, "approval_mode": "auto", "approval_source": approval_source})
                                 except Exception as exc:
                                     _capture_error("approve", exc, tid)
                                     _mark_failed(tid)
@@ -1320,6 +1459,18 @@ class StandaloneExecutionRuntime:
 
             snap = self.get_snapshot(project_id)
 
+        if not approve_pending and stopped_reason is None:
+            final_grp = (snap.get("groups") or {}).get(target_gid) or {}
+            pending = [
+                tid for tid, item in (final_grp.get("items") or {}).items()
+                if item.get("state") == "PENDING_GOD"
+                or (item.get("state") == "WAITING_DISPOSITION" and item.get("blocking"))
+            ]
+            if pending:
+                stopped_reason = (
+                    f"待人工审批/处置：{', '.join(sorted(pending))}"
+                    "（自动审批未显式开启，approve_pending/config 均未授权）。"
+                )
         delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
         return {
             "snapshot": snap,
@@ -1815,7 +1966,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 res = rt.autorun_group(
                     m.group(1),
                     group_id=body.get("group_id"),
-                    approve_pending=bool(body.get("approve_pending", True)),
+                    approve_pending=body.get("approve_pending"),
                     allow_live=allow_live,
                     max_workers=body.get("max_workers"),
                     reset_retries=bool(body.get("reset_retries", False)),

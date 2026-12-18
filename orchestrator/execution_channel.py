@@ -142,6 +142,8 @@ class ExecutionChannel:
         *,
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
+        event_id: Optional[str] = None,
+        emitted_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         raise NotImplementedError
 
@@ -186,17 +188,24 @@ class InMemoryExecutionChannel(ExecutionChannel):
         *,
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
+        event_id: Optional[str] = None,
+        emitted_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
+        if event_id:
+            # 重送同一待发事件：复用已发送记录，不重复入队。
+            for record in self.sent_events:
+                if record["event"]["event_id"] == event_id:
+                    return record
         self._seq += 1
         event = {
-            "event_id": str(uuid4()),
+            "event_id": event_id or str(uuid4()),
             "event_type": event_type,
             "interface_version": INTERFACE_VERSION_V3,
             "source": "orchestrator",
             "project_id": project_id,
             "spec_version": spec_version,
-            "emitted_at": utc_now_iso(),
+            "emitted_at": emitted_at or utc_now_iso(),
             "emitted_by": emitted_by,
             "payload": payload,
         }
@@ -310,6 +319,8 @@ class SpoolExecutionChannel(ExecutionChannel):
         *,
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
+        event_id: Optional[str] = None,
+        emitted_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         if (project_id, spec_version) != (self.project_id, self.spec_version):
             raise OrchestratorError(
@@ -317,16 +328,35 @@ class SpoolExecutionChannel(ExecutionChannel):
                 f"执行通道绑定 {self.project_id}@{self.spec_version}，当前项目 {project_id}@{spec_version} 不匹配。",
             )
         emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
+        if event_id:
+            if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", event_id):
+                raise OrchestratorError("ERR_EXEC_CHANNEL", f"event_id 格式非法: {event_id!r}")
+            # 重送同一待发事件：spool 里已有该事件文件则原样复用，
+            # 不写新序号文件（新序号会改变消息摘要、被执行层判为 ID 冲突）。
+            existing = sorted((self.root / self.role / "messages").glob(f"*-{event_id}.json"))
+            if existing:
+                msg = json.loads(existing[0].read_bytes())
+                msg.pop("mac", None)
+                ev = msg.get("event") or {}
+                if (
+                    ev.get("event_type") != event_type
+                    or ev.get("payload") != payload
+                    or (msg.get("attachment") or {}) != (attachment or {})
+                ):
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT", "event_id 已绑定其他待发事件内容，拒绝复用。"
+                    )
+                return msg
         self._seq += 1
         self._seq_file.write_text(str(self._seq), encoding="utf-8")
         event = {
-            "event_id": str(uuid4()),
+            "event_id": event_id or str(uuid4()),
             "event_type": event_type,
             "interface_version": INTERFACE_VERSION_V3,
             "source": self.role,
             "project_id": project_id,
             "spec_version": spec_version,
-            "emitted_at": utc_now_iso(),
+            "emitted_at": emitted_at or utc_now_iso(),
             "emitted_by": emitted_by,
             "payload": payload,
         }
@@ -582,16 +612,20 @@ class HttpExecutionChannel(ExecutionChannel):
         *,
         attachment: Optional[Dict[str, Any]] = None,
         actor: str = "orchestrator",
+        event_id: Optional[str] = None,
+        emitted_at: Optional[str] = None,
     ) -> Dict[str, Any]:
         emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
+        # 重送时复用 event_id/emitted_at：整封事件与首次发送逐字一致，
+        # 执行层按 event_id+摘要判重并返回 duplicate，而非拒绝新授权。
         event = {
-            "event_id": str(uuid4()),
+            "event_id": event_id or str(uuid4()),
             "event_type": event_type,
             "interface_version": INTERFACE_VERSION_V3,
             "source": "orchestrator",
             "project_id": project_id,
             "spec_version": spec_version,
-            "emitted_at": utc_now_iso(),
+            "emitted_at": emitted_at or utc_now_iso(),
             "emitted_by": emitted_by,
             "payload": payload,
         }

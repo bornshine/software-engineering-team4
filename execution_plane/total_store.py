@@ -47,7 +47,7 @@ _PACKAGE_JSON_COLUMNS = ("receipt", "failure", "payload")
 _INTEGRATION_COLUMNS = (
     "project_id", "spec_version", "state", "repo_path", "head_commit", "head_tree",
     "expected_groups", "completion", "qa_final_report", "final_delivery",
-    "state_revision", "created_at", "updated_at",
+    "rework_generation", "state_revision", "created_at", "updated_at",
 )
 _PACKAGE_COLUMNS = (
     "project_id", "spec_version", "group_id", "package_sha256", "candidate_id",
@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS total_integration (
     completion TEXT,
     qa_final_report TEXT,
     final_delivery TEXT,
+    rework_generation INTEGER NOT NULL DEFAULT 0,
     state_revision INTEGER NOT NULL DEFAULT 0,
     created_at TEXT,
     updated_at TEXT,
@@ -112,6 +113,7 @@ CREATE INDEX IF NOT EXISTS idx_total_events_project
 _MIGRATIONS = {
     "total_integration": {
         "final_delivery": "TEXT",
+        "rework_generation": "INTEGER NOT NULL DEFAULT 0",
         "created_at": "TEXT",
         "updated_at": "TEXT",
     },

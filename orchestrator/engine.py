@@ -1832,6 +1832,7 @@ class OrchestratorEngine:
                         if rec and rec.get("status") != "MILESTONE_ACTIVE":
                             rec["status"] = "REWORK_REQUESTED"
                             rec["revoked_at"] = utc_now_iso()
+                            rec.pop("pending_event", None)  # revoked: never resend persisted pending event
                             state["pending_deliveries"].pop(gid, None)
                             self._release_group_budget_reservation(session, state, gid)
                             changed_group = True
@@ -1999,6 +2000,7 @@ class OrchestratorEngine:
                         if rec:
                             rec["status"] = "REWORK_REQUESTED"
                             rec["revoked_at"] = utc_now_iso()
+                            rec.pop("pending_event", None)  # revoked: never resend persisted pending event
                             state["pending_deliveries"].pop(gid, None)
                             self._release_group_budget_reservation(session, state, gid)
                     self._save_e1_e8_state(project_id, state)
@@ -2074,8 +2076,21 @@ class OrchestratorEngine:
             session = self._load_session(project_id)
             if session.project_state != ProjectState.RUNNING:
                 raise OrchestratorError("ERR_PROJECT_NOT_RUNNING", f"项目处于 {session.project_state.value}，无法派发 E1。")
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            # 第 8 项：已落盘的待发事件（发送后回包丢失/进程中断）必须能重送，
+            # 不受新派单预算守卫拦截——其预算预留已在首次发送前持久化。
+            pending_gids = {
+                gid
+                for gid, rec in state["dispatched"].items()
+                if rec.get("status") == "DISPATCH_PENDING"
+                and isinstance(rec.get("pending_event"), dict)
+                and gid in state["plan"]["groups"]
+                and (not group_id or gid == group_id)
+            }
             ok_budget, budget_reason = self.guard.can_dispatch(session.budget)
-            if not ok_budget:
+            budget_blocked = not ok_budget
+            if budget_blocked and not pending_gids:
                 exhausted, exhaustion_reason = self._budget_usage_exhausted(session.budget)
                 if exhausted:
                     session.project_state = transition_project_state(session.project_state, ProjectState.PAUSED)
@@ -2092,8 +2107,6 @@ class OrchestratorEngine:
                 # 剩余预算已被在途组预留，暂停新派单但不要把项目误判为预算耗尽。
                 return {"dispatched_groups": [], "paused": False, "reason": budget_reason}
 
-            bundle = self._get_bundle(session)
-            state = self._load_e1_e8_state(session, bundle)
             if state.get("paused_by_control"):
                 return {"dispatched_groups": [], "paused": True}
 
@@ -2108,6 +2121,13 @@ class OrchestratorEngine:
             candidates: List[Dict[str, Any]] = []
             for gid, entry in sorted(plan_groups.items()):
                 if group_id and gid != group_id:
+                    continue
+                if gid in pending_gids:
+                    # 待发重送：授权已发出（或可能已发出），任务状态已是 RUNNING，
+                    # 不再走就绪/尝试次数检查，原样重送落盘的待发事件。
+                    candidates.append(entry)
+                    continue
+                if budget_blocked:
                     continue
                 cur = state["dispatched"].get(gid)
                 if cur and cur.get("status") not in ("TECH_REJECTED", "REWORK_REQUESTED"):
@@ -2143,6 +2163,8 @@ class OrchestratorEngine:
             qa_cfg = self.qa_registry.get_qa_spec()
             scenario_map: Dict[str, List[Dict[str, Any]]] = {}
             for entry in candidates:
+                if entry["group_id"] in pending_gids:
+                    continue  # 待发事件内容已锁定，重送不重新著场景
                 for tid in entry["task_ids"]:
                     task = session.tasks[tid]
                     if task.kind == TaskKind.SYS and task.req_id:
@@ -2188,10 +2210,45 @@ class OrchestratorEngine:
 
             _, head_commit, _, _ = self._git_head_and_tree(project_id)
             dispatched_ids: List[str] = []
-            budget_limited = False
-            budget_limit_reason = ""
+            budget_limited = budget_blocked
+            budget_limit_reason = budget_reason if budget_blocked else ""
 
             for idx, entry in enumerate(candidates):
+                if entry["group_id"] in pending_gids:
+                    # 重送落盘的待发事件：复用事件 ID 与授权 ID，不重复预留预算。
+                    # 执行层已接单时按 event_id/授权判重，未接单时正常建单。
+                    gid = entry["group_id"]
+                    rec = state["dispatched"][gid]
+                    pending = rec["pending_event"]
+                    # v6.3 selective rework: a resent rework dispatch must not
+                    # flip already-approved siblings back to RUNNING.
+                    resent_rework_ids = set(rec.get("rework_task_ids") or [])
+                    for tid in entry["task_ids"]:
+                        if resent_rework_ids and tid not in resent_rework_ids:
+                            continue
+                        if tid in session.tasks:
+                            session.tasks[tid].state = TaskStatus.RUNNING
+                    self.channel.send_event(
+                        project_id,
+                        session.spec_version,
+                        "group_dispatched",
+                        pending["payload"],
+                        attachment=pending.get("attachment") or {},
+                        event_id=pending["event_id"],
+                        emitted_at=pending.get("emitted_at"),
+                    )
+                    rec["status"] = "DISPATCHED"
+                    rec.pop("pending_event", None)
+                    rec["resent_at"] = utc_now_iso()
+                    dispatched_ids.append(gid)
+                    self._emit(
+                        session,
+                        "E1_GROUP_DISPATCHED",
+                        payload={"group_id": gid, "group_kind": entry.get("group_kind"), "task_ids": entry["task_ids"], "authorization_id": rec.get("authorization_id"), "resent": True},
+                    )
+                    self._save_e1_e8_state(project_id, state)
+                    self.store.save_session(session)
+                    continue
                 candidates_left = max(1, len(candidates) - idx)
                 if session.budget.calls_cap > 0:
                     calls_left = session.budget.calls_cap - session.budget.calls_used - session.budget.calls_reserved
@@ -2336,24 +2393,22 @@ class OrchestratorEngine:
                             for group in production.values() for tid in group["task_ids"]
                         },
                     }
-                try:
-                    self.channel.send_event(
-                        project_id, session.spec_version, "group_dispatched", e1_payload, attachment=attachment
-                    )
-                except Exception:
-                    self.guard.settle_dispatch(
-                        session.budget, reserved_calls=slice_calls, reserved_cost=slice_cost
-                    )
-                    raise
-                state["dispatched"][gid] = {
+                # 第 8 项：按任务组先持久化待发事件（含事件 ID、授权 ID、
+                # 整封 payload/attachment 与预算预留），再发送。回包丢失或
+                # 后续组出错时，磁盘上已有记录，重送复用同一事件/授权，
+                # 执行层判重而非拒绝新授权；逐组落盘，不再批量保存。
+                event_id = str(uuid4())
+                emitted_at = utc_now_iso()
+                record = {
                     "group_id": gid,
                     "group_kind": entry.get("group_kind", "production"),
                     "gdd_ref": entry.get("gdd_ref"),
                     "architecture_module_id": entry.get("architecture_module_id"),
                     "authorization_id": auth_id,
+                    "event_id": event_id,
                     "revision_seq": state["plan"]["revision_seq"],
-                    "status": "DISPATCHED",
-                    "dispatched_at": utc_now_iso(),
+                    "status": "DISPATCH_PENDING",
+                    "dispatched_at": emitted_at,
                     "budget_slice": budget_slice,
                     "budget_reserved": {
                         "calls": slice_calls,
@@ -2363,13 +2418,38 @@ class OrchestratorEngine:
                     "baseline": attachment["baseline"],
                     "task_ids": list(entry["task_ids"]),
                     **({"rework_task_ids": sorted(rework_ids)} if rework_ids else {}),
+                    "pending_event": {
+                        "event_id": event_id,
+                        "emitted_at": emitted_at,
+                        "payload": e1_payload,
+                        "attachment": attachment,
+                    },
                 }
+                state["dispatched"][gid] = record
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
+                # 发送异常时无法区分「未送达」与「已接单但回包丢失」：
+                # 保留 DISPATCH_PENDING 与预算预留，下次派发原样重送，
+                # 不释放预留、不换新授权。
+                self.channel.send_event(
+                    project_id,
+                    session.spec_version,
+                    "group_dispatched",
+                    e1_payload,
+                    attachment=attachment,
+                    event_id=event_id,
+                    emitted_at=emitted_at,
+                )
+                record["status"] = "DISPATCHED"
+                record.pop("pending_event", None)
                 dispatched_ids.append(gid)
                 self._emit(
                     session,
                     "E1_GROUP_DISPATCHED",
                     payload={"group_id": gid, "group_kind": entry.get("group_kind"), "task_ids": entry["task_ids"], "authorization_id": auth_id},
                 )
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
 
             self._save_e1_e8_state(project_id, state)
             self.store.save_session(session)
@@ -2509,6 +2589,7 @@ class OrchestratorEngine:
                         "received_at": utc_now_iso(),
                     }
                     disp["status"] = "DELIVERED"
+                    disp.pop("pending_event", None)
                     disp["delivery_meta"] = {
                         "candidate_id": payload.get("candidate_id"),
                         "package_sha256": payload.get("package_sha256"),
@@ -3317,6 +3398,9 @@ class OrchestratorEngine:
                     if rec.get("status") != "MILESTONE_ACTIVE" and in_flight:
                         rec["status"] = "REWORK_REQUESTED"
                         rec["revoked_at"] = utc_now_iso()
+                        # A revoked dispatch must never be resent from its
+                        # persisted pending event (item 8 x item 4).
+                        rec.pop("pending_event", None)
                         state["pending_deliveries"].pop(gid, None)
                         self._release_group_budget_reservation(session, state, gid)
                 for t in session.tasks.values():

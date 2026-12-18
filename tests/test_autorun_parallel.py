@@ -289,7 +289,9 @@ class TestAutorunParallelScheduler(unittest.TestCase):
             {"task_id": "SYS-LND-001", "discipline": "system", "depends_on": ["SYS-001", "NAR-001"]},
         ]
         rt = _FakeRuntime(items, submit_delay=0.08)
-        result = StandaloneExecutionRuntime.autorun_group(rt, PROJECT, group_id=rt.group_id, max_workers=4)
+        # RIGID 待批件须显式授权自动审批（默认关闭，清单第 12 项）。
+        result = StandaloneExecutionRuntime.autorun_group(
+            rt, PROJECT, group_id=rt.group_id, max_workers=4, approve_pending=True)
         self.assertEqual(result["errors"], [], result)
         self.assertTrue(result["delivered"], result)
         events = rt.events()
@@ -336,7 +338,9 @@ class TestAutorunParallelScheduler(unittest.TestCase):
         ]
         rt = _FakeRuntime(items, submit_delay=0.02, config={})
         with patch.dict(os.environ, {"SE_EXEC_AUTORUN_WORKERS": "1"}):
-            result = StandaloneExecutionRuntime.autorun_group(rt, PROJECT, group_id=rt.group_id)
+            # RIGID 待批件须显式授权自动审批（默认关闭，清单第 12 项）。
+            result = StandaloneExecutionRuntime.autorun_group(
+                rt, PROJECT, group_id=rt.group_id, approve_pending=True)
         self.assertTrue(result["delivered"], result)
         self.assertEqual(rt.max_active, 1)
         self.assertEqual(
