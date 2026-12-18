@@ -13,6 +13,8 @@ Replaces orchestrator/execution_integration.py & execution_evidence.py with zero
 from __future__ import annotations
 
 from base64 import b64decode
+import copy
+from datetime import datetime, timezone
 import hashlib
 import logging
 from pathlib import Path
@@ -23,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from se_contracts.context import pack_task_context
 from se_contracts.hashing import TEXT_SUFFIXES, canonical_content_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts import level2_qa as l2_qa
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import ArtifactBlobStore, IntegrationError, decode_artifact_entry
 from se_contracts.scenario_runner import load_scenarios_from_dir, refresh_authoritative_replay_harness
@@ -166,6 +169,233 @@ def _refresh_managed_smoke_harness(session: SessionState, workdir: Path) -> List
     return refreshed
 
 
+def _l2_cache_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _l2_cache_text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _l2_cache_meta(
+    qa_config: Dict[str, Any], *, is_mock_mode: bool, allow_config_bound_reuse: bool
+) -> Dict[str, Any]:
+    """Collect the version/runtime binding that invalidates L2 reuse.
+
+    - prompt revision: explicit qa_prompt_version/prompt_version declaration or
+      the built-in constant, plus the actual sha256 of the built prompt;
+    - rule revision: explicit qa_rule_version/rule_version declaration or the
+      built-in constant, plus a digest of the bound rule implementation source;
+    - runtime identity: qa_runtime_version / deployment_id / effective_model
+      declared by the caller. Live reuse is conservative when all are absent
+      (unless an explicit legacy opt-in is passed).
+    """
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    route = l2_qa.resolve_l2_qa_route(cfg, is_mock_mode=bool(is_mock_mode))
+    runtime_version = _l2_cache_text(cfg.get("qa_runtime_version")) or _l2_cache_text(cfg.get("runtime_version"))
+    deployment_id = _l2_cache_text(cfg.get("qa_deployment_id")) or _l2_cache_text(cfg.get("deployment_id"))
+    declared_effective_model = _l2_cache_text(cfg.get("effective_model")) or _l2_cache_text(
+        cfg.get("effective_qa_model")
+    )
+    runtime_identity_present = bool(runtime_version or deployment_id or declared_effective_model)
+    cache_eligible = bool(is_mock_mode or runtime_identity_present or allow_config_bound_reuse)
+    expected_effective_model = (
+        "" if is_mock_mode else (declared_effective_model or str(route.get("model") or ""))
+    )
+    api_base = l2_qa._redact_l2_qa_text(str(route.get("api_base") or ""))
+    vision_enabled = bool(route.get("vision_enabled")) and not bool(is_mock_mode)
+    return {
+        "prompt_version": l2_qa.get_l2_prompt_version(cfg),
+        "rule_version": l2_qa.get_l2_rule_version(cfg),
+        "rule_impl_digest": l2_qa.get_l2_rule_implementation_digest(),
+        "runtime_version": runtime_version,
+        "deployment_id": deployment_id,
+        "declared_effective_model": declared_effective_model,
+        "expected_effective_model": expected_effective_model,
+        "runtime_identity_present": runtime_identity_present,
+        "cache_eligible": cache_eligible,
+        "vision_enabled": vision_enabled,
+        "runtime": {
+            "eligible": cache_eligible,
+            "runtime_identity_present": runtime_identity_present,
+            "runtime_version": runtime_version,
+            "deployment_id": deployment_id,
+            "declared_effective_model": declared_effective_model,
+            "expected_effective_model": expected_effective_model,
+            "configured_model": str(route.get("model") or ""),
+            "fallback_model": str(route.get("fallback_model") or ""),
+            "provider": str(route.get("provider") or ""),
+            "api_base": api_base,
+            "vision_enabled": vision_enabled,
+        },
+    }
+
+
+def _l2_source_receipt(
+    group_entry: Dict[str, Any], review_provenance: Optional[Dict[str, Any]]
+) -> Dict[str, str]:
+    """Credential-free source receipt metadata for an L2 review report.
+
+    The E8 delivery receipt itself is produced after L2, so there is no E8
+    receipt id yet at review time. We bind the stable identifiers available at
+    intake: authorization id, group id, candidate id, package/manifest hashes.
+    Only allowlisted scalar fields are copied (never arbitrary payload data).
+    """
+    raw = review_provenance if isinstance(review_provenance, dict) else {}
+    receipt: Dict[str, str] = {"origin": "receive_e8_package" if raw else "run_l2_group_reviews"}
+    for key in ("group_id", "candidate_id", "package_sha256", "authorization_id", "manifest_sha256"):
+        value = raw.get(key)
+        if value is None and key == "group_id":
+            value = group_entry.get("group_id")
+        text = _l2_cache_text(value)
+        if text:
+            receipt[key] = l2_qa._redact_l2_qa_text(text)[:256]
+    return receipt
+
+
+def _l2_source_receipt_id(receipt: Dict[str, str]) -> str:
+    return "l2-src-" + stable_json_sha256(receipt)[:20]
+
+
+def _l2_source_report_id(source_receipt_id: str, task_id: str, review_key: str) -> str:
+    return "l2-report-" + stable_json_sha256(
+        {"source_receipt_id": source_receipt_id, "task_id": task_id, "review_key": review_key}
+    )[:24]
+
+
+_L2_KEY_CONTEXT_FIELDS = (
+    "spec_version",
+    "requirement",
+    "discipline_global_constraints",
+    "gdd_module",
+    "state_event_contract",
+    "asset_schema",
+    "canon_entries",
+    "adr_entries",
+    "reference_images",
+    "reuse_references",
+    "upstream_artifacts",
+    "scenarios_readonly",
+    "tech_profile_excerpt",
+    "writable_paths",
+    "output_contract",
+    "acceptance_criteria",
+    "previous_failures",
+    "guidance_notes",
+    "injected_faults",
+    "understanding_echo",
+    "system_interaction_matrix",
+)
+
+
+def _l2_task_context_snapshot(task: Any, t_ctx: Dict[str, Any]) -> Dict[str, Any]:
+    """Stable QA-visible/task context for the cache key.
+
+    Excludes volatile attempt counters and remaining-budget/limits so that
+    unchanged work can still be reused across E8 rounds, while any change to
+    acceptance criteria, requirement, canon/ADR, guidance, contracts or other
+    substantive task context invalidates reuse.
+    """
+    snapshot: Dict[str, Any] = {
+        key: t_ctx[key] for key in _L2_KEY_CONTEXT_FIELDS if key in t_ctx
+    }
+    snapshot["task"] = {
+        "task_id": task.task_id,
+        "title": task.title,
+        "kind": task.kind.value if hasattr(task.kind, "value") else task.kind,
+        "role": task.role,
+        "req_id": task.req_id,
+        "gdd_ref": task.gdd_ref,
+        "reuse_group": task.reuse_group,
+        "depends_on": list(task.depends_on),
+        "writable_paths": list(task.writable_paths),
+        "scenario_paths": list(task.scenario_paths),
+        "guidance_notes": list(task.guidance_notes),
+    }
+    return snapshot
+
+
+def _l2_previous_report_reusable(
+    previous_report: Any,
+    review_key: str,
+    *,
+    is_mock_mode: bool,
+    expected_effective_model: str,
+    prompt_version: str,
+    rule_version: str,
+    prompt_digest: str,
+    rule_impl_digest: str,
+    task_context_digest: str,
+    runtime_version: str,
+    deployment_id: str,
+    runtime_identity_present: bool,
+    allow_config_bound_reuse: bool = False,
+) -> Tuple[bool, str]:
+    """Decide whether a previous L2 report can be reused.
+
+    The review_key already binds inputs/config/versions. This second gate
+    validates the audit trail and the effective-model selection, and refuses
+    reuse when the prior report lacks source/version provenance or when live
+    runtime identity was never declared.
+    """
+    if not isinstance(previous_report, dict):
+        return False, "missing_previous_report"
+    decision = str(previous_report.get("decision") or "")
+    if decision != "PASS":
+        return False, f"previous_decision_{decision or 'missing'}"
+    if previous_report.get("review_key") != review_key:
+        return False, "review_key_mismatch"
+    if not is_mock_mode and not runtime_identity_present and not allow_config_bound_reuse:
+        return False, "missing_runtime_identity"
+    audit = previous_report.get("review_audit")
+    if not isinstance(audit, dict):
+        return False, "missing_review_audit"
+    if audit.get("schema_version") != l2_qa.L2_QA_CACHE_SCHEMA_VERSION:
+        return False, "audit_schema_mismatch"
+    source_report_id = str(audit.get("source_report_id") or "").strip()
+    source_receipt_id = str(audit.get("source_receipt_id") or "").strip()
+    receipt = audit.get("source_receipt")
+    if (
+        not source_report_id
+        or not source_receipt_id
+        or not isinstance(receipt, dict)
+        or not str(receipt.get("origin") or "").strip()
+    ):
+        return False, "missing_source_audit"
+    reviewed_at = str(audit.get("reviewed_at") or "").strip()
+    if not reviewed_at:
+        return False, "missing_reviewed_at"
+    try:
+        parsed_reviewed_at = datetime.fromisoformat(reviewed_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False, "invalid_reviewed_at"
+    if parsed_reviewed_at.tzinfo is None:
+        return False, "missing_reviewed_at_timezone"
+    prev_effective = str(
+        audit.get("effective_model") or previous_report.get("reviewer_model") or ""
+    ).strip()
+    if not prev_effective:
+        return False, "missing_effective_model"
+    if str(audit.get("prompt_version") or "") != prompt_version:
+        return False, "prompt_version_mismatch"
+    if str(audit.get("rule_version") or "") != rule_version:
+        return False, "rule_version_mismatch"
+    if str(audit.get("prompt_digest") or "") != prompt_digest:
+        return False, "prompt_digest_mismatch"
+    if str(audit.get("rule_impl_digest") or "") != rule_impl_digest:
+        return False, "rule_impl_digest_mismatch"
+    if str(audit.get("task_context_digest") or "") != task_context_digest:
+        return False, "task_context_digest_mismatch"
+    if not is_mock_mode:
+        if str(audit.get("runtime_version") or "") != runtime_version:
+            return False, "runtime_version_mismatch"
+        if str(audit.get("deployment_id") or "") != deployment_id:
+            return False, "deployment_id_mismatch"
+        if expected_effective_model and prev_effective != expected_effective_model:
+            return False, "effective_model_changed"
+    return True, "unchanged"
+
+
 def run_l2_group_reviews(
     session: SessionState,
     bundle: HandoffBundle,
@@ -178,6 +408,8 @@ def run_l2_group_reviews(
     qa_config: Dict[str, Any],
     extra_review_files: Optional[List[str]] = None,
     previous_l2_reports: Optional[Dict[str, Any]] = None,
+    review_provenance: Optional[Dict[str, Any]] = None,
+    allow_config_bound_reuse: bool = False,
 ) -> Dict[str, Any]:
     """Run independent L2 QA for each delivered task, isolating per-task model failures.
 
@@ -186,6 +418,12 @@ def run_l2_group_reviews(
     extra_review_files 是注入/编排生成的受管文件（如 bootstrap harness 注入的
     game/tools/*.mjs 与改写后的 game/package.json），必须一并纳入 L2 审阅文件清单，
     否则 QA 看到的 workdir（package.json scripts）与 changed_files 不一致。
+
+    R-04: reuse is a per-task cache keyed on everything the reviewer saw
+    (declared files, L1, extra managed files, sanitized qa_config, prompt/rule
+    versions and implementations, runtime/deployment/effective-model binding,
+    acceptance/task context via the actual built prompt). Only a prior PASS with
+    a matching key and an intact audit trail is reused; any other task reruns.
     """
     from se_contracts.schemas import Level1Report
 
@@ -197,10 +435,22 @@ def run_l2_group_reviews(
     # subset instead of discarding already-approved items in the same authorization.
     l2_feedback: Dict[str, List[str]] = {}
     l2_reused: List[str] = []
-    # v6.4: a sibling that already passed L2 in the previous E8 round can be
-    # reused when nothing the reviewer saw changed. The key binds the task's
-    # declared file hashes, its L1 evidence, managed extra files, the QA model
-    # config and mock/real mode. Any mismatch -> rerun the real review.
+    cache_decisions: Dict[str, Dict[str, Any]] = {}
+    # R-04: per-task reuse when everything the reviewer saw/depended on is
+    # unchanged. The key binds declared files, L1, extra managed files, the
+    # sanitized QA config, the actual built prompt, prompt/rule versions and rule
+    # implementation, and the declared runtime/deployment/effective-model route.
+    # A missing or mismatching key/audit -> rerun the real review.
+    qa_cfg = qa_config if isinstance(qa_config, dict) else {}
+    cache_meta = _l2_cache_meta(
+        qa_cfg,
+        is_mock_mode=bool(is_mock_mode),
+        allow_config_bound_reuse=bool(allow_config_bound_reuse),
+    )
+    sanitized_qa_config = l2_qa.sanitize_l2_qa_config(qa_cfg)
+    source_receipt = _l2_source_receipt(group_entry, review_provenance)
+    source_receipt_id = _l2_source_receipt_id(source_receipt)
+    vision_enabled = bool(cache_meta.get("vision_enabled"))
     extra_digest: Dict[str, str] = {}
     for rel in extra_review_files or []:
         norm_rel = str(rel).replace("\\", "/")
@@ -222,37 +472,106 @@ def run_l2_group_reviews(
         t_l1_data = l1_reports.get(tid)
         if not t_l1_data:
             continue
-        review_key = stable_json_sha256(
-            {
-                "task_id": tid,
-                "files": sorted(
-                    (str(f.get("path") or ""), str(f.get("sha256") or ""))
-                    for f in (artifacts[tid].get("files") or [])
-                    if isinstance(f, dict)
-                ),
-                "l1": t_l1_data,
-                "extra": extra_digest,
-                "qa_config": qa_config or {},
-                "is_mock_mode": bool(is_mock_mode),
-            }
-        )
         previous_report = (previous_l2_reports or {}).get(tid)
-        if (
-            isinstance(previous_report, dict)
-            and previous_report.get("decision") == "PASS"
-            and previous_report.get("review_key") == review_key
-        ):
-            cached = dict(previous_report)
-            cached["reused"] = True
-            l2_reports[tid] = cached
-            l2_reused.append(tid)
-            continue
+        review_key = ""
+        t_ctx = None
+        prompt_digest = ""
+        cache_miss_reason = ""
         try:
             t_ctx = pack_task_context(session, bundle, task)
+            l1_model = Level1Report.model_validate(t_l1_data)
+            prompt_messages = l2_qa.build_l2_review_messages(
+                task,
+                t_ctx,
+                l1_model,
+                workdir,
+                t_files,
+                vision_enabled=vision_enabled,
+            )
+            prompt_digest = stable_json_sha256(prompt_messages)
+            context_digest = stable_json_sha256(_l2_task_context_snapshot(task, t_ctx))
+            review_key = stable_json_sha256(
+                {
+                    "cache_schema": l2_qa.L2_QA_CACHE_SCHEMA_VERSION,
+                    "task_id": tid,
+                    "files": sorted(
+                        (str(f.get("path") or ""), str(f.get("sha256") or ""))
+                        for f in (artifacts[tid].get("files") or [])
+                        if isinstance(f, dict)
+                    ),
+                    "l1": t_l1_data,
+                    "extra": extra_digest,
+                    "qa_config": sanitized_qa_config,
+                    "is_mock_mode": bool(is_mock_mode),
+                    "prompt": {
+                        "version": cache_meta["prompt_version"],
+                        "digest": prompt_digest,
+                    },
+                    "context": {
+                        "digest": context_digest,
+                    },
+                    "rules": {
+                        "version": cache_meta["rule_version"],
+                        "impl_digest": cache_meta["rule_impl_digest"],
+                    },
+                    "runtime": cache_meta["runtime"],
+                }
+            )
+            reusable, reuse_reason = _l2_previous_report_reusable(
+                previous_report,
+                review_key,
+                is_mock_mode=bool(is_mock_mode),
+                expected_effective_model=cache_meta["expected_effective_model"],
+                prompt_version=cache_meta["prompt_version"],
+                rule_version=cache_meta["rule_version"],
+                prompt_digest=prompt_digest,
+                rule_impl_digest=cache_meta["rule_impl_digest"],
+                task_context_digest=context_digest,
+                runtime_version=cache_meta["runtime_version"],
+                deployment_id=cache_meta["deployment_id"],
+                runtime_identity_present=cache_meta["runtime_identity_present"],
+                allow_config_bound_reuse=bool(allow_config_bound_reuse),
+            )
+            if reusable:
+                now_iso = _l2_cache_now_iso()
+                cached = copy.deepcopy(previous_report)
+                previous_audit = dict(cached.get("review_audit") or {})
+                previous_audit["cache_status"] = "reused"
+                previous_audit["reused_at"] = now_iso
+                try:
+                    previous_audit["reuse_count"] = int(previous_audit.get("reuse_count") or 0) + 1
+                except (TypeError, ValueError):
+                    previous_audit["reuse_count"] = 1
+                cached["review_audit"] = previous_audit
+                cached["reused"] = True
+                cached["reused_at"] = now_iso
+                # Keep the ORIGINAL review time/effective model/versions/source;
+                # only cache_status/reused_at/reuse_count describe this reuse.
+                cached["reviewed_at"] = previous_audit.get("reviewed_at")
+                cached["effective_model"] = previous_audit.get("effective_model")
+                cached["source_report_id"] = previous_audit.get("source_report_id")
+                cached["prompt_version"] = previous_audit.get("prompt_version")
+                cached["rule_version"] = previous_audit.get("rule_version")
+                l2_reports[tid] = cached
+                l2_reused.append(tid)
+                cache_decisions[tid] = {
+                    "cache_hit": True,
+                    "reason": reuse_reason,
+                    "review_key": review_key,
+                    "source_report_id": previous_audit.get("source_report_id"),
+                    "reviewed_at": previous_audit.get("reviewed_at"),
+                    "effective_model": previous_audit.get("effective_model"),
+                }
+                continue
+            # Distinguish "no prior review set at all" (first review) from
+            # "a prior review set exists but this task is absent from it".
+            cache_miss_reason = (
+                "fresh_review" if not previous_l2_reports else reuse_reason
+            )
             l2_rep = run_level2_qa(
                 task,
                 t_ctx,
-                Level1Report.model_validate(t_l1_data),
+                l1_model,
                 bundle,
                 workdir,
                 changed_files=t_files,
@@ -278,21 +597,78 @@ def run_l2_group_reviews(
             }
             l2_errors[tid] = error_entry
             _feedback_bucket(tid).append(f"L2 QA 模型调用失败：{message[:300]}；请重新验证本任务产物。")
+            error_review_key = review_key or stable_json_sha256(
+                {
+                    "task_id": tid,
+                    "cache_schema": l2_qa.L2_QA_CACHE_SCHEMA_VERSION,
+                    "prompt_build_failed": True,
+                    "is_mock_mode": bool(is_mock_mode),
+                }
+            )
             l2_reports[tid] = {
                 "decision": "ERROR",
                 "reviewer_model": str((qa_config or {}).get("model") or "l2-qa"),
                 "findings": [],
                 "notes": f"L2 QA 模型调用失败：{message}",
                 "error": error_entry,
-                "review_key": review_key,
+                "review_key": error_review_key,
                 "reused": False,
+            }
+            cache_decisions[tid] = {
+                "cache_hit": False,
+                "reason": cache_miss_reason or "review_error",
+                "review_key": error_review_key,
             }
             logger.warning("E8 L2 QA model call failed [task=%s]: %s", tid, message[:300])
             continue
         report_entry = l2_rep.model_dump(mode="json")
         report_entry["review_key"] = review_key
         report_entry["reused"] = False
+        reviewed_at = _l2_cache_now_iso()
+        source_report_id = _l2_source_report_id(source_receipt_id, tid, review_key)
+        effective_model = str(
+            report_entry.get("reviewer_model") or cache_meta["expected_effective_model"] or ""
+        )
+        review_audit = {
+            "schema_version": l2_qa.L2_QA_CACHE_SCHEMA_VERSION,
+            "cache_status": "fresh",
+            "review_key": review_key,
+            "source_report_id": source_report_id,
+            "source_receipt_id": source_receipt_id,
+            "source_receipt": dict(source_receipt),
+            "reviewed_at": reviewed_at,
+            "effective_model": effective_model,
+            "configured_model": cache_meta["runtime"]["configured_model"],
+            "fallback_model": cache_meta["runtime"]["fallback_model"],
+            "declared_effective_model": cache_meta["declared_effective_model"] or None,
+            "runtime_version": cache_meta["runtime_version"] or None,
+            "deployment_id": cache_meta["deployment_id"] or None,
+            "prompt_version": cache_meta["prompt_version"],
+            "rule_version": cache_meta["rule_version"],
+            "prompt_digest": prompt_digest,
+            "task_context_digest": context_digest,
+            "rule_impl_digest": cache_meta["rule_impl_digest"],
+            "cache_eligible": cache_meta["cache_eligible"],
+            "runtime_identity_present": cache_meta["runtime_identity_present"],
+            "is_mock_mode": bool(is_mock_mode),
+        }
+        report_entry["review_audit"] = review_audit
+        report_entry["reviewed_at"] = reviewed_at
+        report_entry["effective_model"] = effective_model
+        report_entry["source_report_id"] = source_report_id
+        report_entry["prompt_version"] = cache_meta["prompt_version"]
+        report_entry["rule_version"] = cache_meta["rule_version"]
         l2_reports[tid] = report_entry
+        cache_decisions[tid] = {
+            "cache_hit": False,
+            "reason": cache_miss_reason or "fresh_review",
+            "review_key": review_key,
+            "source_report_id": source_report_id,
+            "reviewed_at": reviewed_at,
+            "effective_model": effective_model,
+            "prompt_digest": prompt_digest,
+            "rule_impl_digest": cache_meta["rule_impl_digest"],
+        }
         if l2_rep.decision != "PASS":
             if not l2_rep.findings:
                 l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
@@ -329,6 +705,7 @@ def run_l2_group_reviews(
         "failures": l2_failures,
         "feedback": {tid: msgs for tid, msgs in sorted(l2_feedback.items()) if msgs},
         "reused_task_ids": sorted(l2_reused),
+        "cache_decisions": cache_decisions,
     }
 
 
@@ -647,6 +1024,13 @@ def receive_e8_package(
                 qa_config=qa_config or {},
                 extra_review_files=review_extra_files,
                 previous_l2_reports=previous_l2_reports,
+                review_provenance={
+                    "group_id": group_id,
+                    "candidate_id": candidate_id,
+                    "package_sha256": package_sha,
+                    "authorization_id": str(delivery_payload.get("authorization_id") or ""),
+                    "manifest_sha256": str(delivery_payload.get("manifest_sha256") or ""),
+                },
             )
             l2_reports = l2_review["reports"]
             l2_errors = l2_review["errors"]
@@ -654,6 +1038,7 @@ def receive_e8_package(
             l2_failures = l2_review["failures"]
             l2_feedback = l2_review.get("feedback") or {}
             l2_reused_task_ids = list(l2_review.get("reused_task_ids") or [])
+            l2_cache_decisions = l2_review.get("cache_decisions") or {}
             failed_task_ids = sorted(l2_feedback)
 
             if req_defect_findings:
@@ -668,6 +1053,7 @@ def receive_e8_package(
                     "l1_reports": l1_reports,
                     "l2_reports": l2_reports,
                     "reused_task_ids": l2_reused_task_ids,
+                    "l2_cache_decisions": l2_cache_decisions,
                     "build_smoke": bs_rec.model_dump(mode="json"),
                     "check_version": TREE_CHECK_VERSION,
                 }
@@ -687,6 +1073,7 @@ def receive_e8_package(
                         "l2_errors": l2_errors,
                         "l2_reports": l2_reports,
                         "reused_task_ids": l2_reused_task_ids,
+                        "l2_cache_decisions": l2_cache_decisions,
                         "l2_failures": l2_failures,
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
@@ -709,6 +1096,7 @@ def receive_e8_package(
                         "l2_failures": failures,
                         "l2_reports": l2_reports,
                         "reused_task_ids": l2_reused_task_ids,
+                        "l2_cache_decisions": l2_cache_decisions,
                         "l2_errors": l2_errors,
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
@@ -765,6 +1153,7 @@ def receive_e8_package(
                 "l1_reports": l1_reports,
                 "l2_reports": l2_reports,
                 "reused_task_ids": l2_reused_task_ids,
+                "l2_cache_decisions": l2_cache_decisions,
                 "build_smoke": bs_rec.model_dump(mode="json"),
                 "build_smoke_log_path": bs_log,
                 "deliverable_audit": deliverable_audit,

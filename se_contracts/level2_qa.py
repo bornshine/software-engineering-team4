@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import inspect
 import json
 import logging
 import mimetypes
@@ -50,8 +52,16 @@ __all__ = [
     "L2_QA_MAX_ATTEMPTS_DEFAULT",
     "L2_QA_MAX_ATTEMPTS_HARD_CAP",
     "L2_QA_MAX_BACKOFF_SEC",
+    "L2_QA_PROMPT_VERSION",
+    "L2_QA_RULE_VERSION",
+    "L2_QA_CACHE_SCHEMA_VERSION",
     "TEXT_ARTIFACT_SUFFIXES",
     "IMAGE_ARTIFACT_SUFFIXES",
+    "get_l2_prompt_version",
+    "get_l2_rule_version",
+    "get_l2_rule_implementation_digest",
+    "sanitize_l2_qa_config",
+    "resolve_l2_qa_route",
     "resolve_l2_qa_call_settings",
     "should_require_spot_check",
     "collect_artifact_excerpts",
@@ -65,6 +75,221 @@ L2_QA_TIMEOUT_MAX_SEC = 180.0
 L2_QA_MAX_ATTEMPTS_DEFAULT = 2
 L2_QA_MAX_ATTEMPTS_HARD_CAP = 4
 L2_QA_MAX_BACKOFF_SEC = 10.0
+
+# R-04：L2 复验复用的版本绑定。显式版本用于人工失效/灰度；prompt_digest 与
+# rule_impl_digest 由实际构建的提示词、实际参与判定/接地的规则实现计算，避免
+# “代码或提示词改了但忘了 bump 版本号”时静默复用旧结论。
+L2_QA_PROMPT_VERSION = "l2-qa-prompt-v1"
+L2_QA_RULE_VERSION = "l2-qa-rules-v1"
+L2_QA_CACHE_SCHEMA_VERSION = "l2-qa-cache-v2"
+
+_L2_QA_RULE_SOURCE_FUNCS = (
+    "resolve_l2_qa_call_settings",
+    "_call_l2_qa_model",
+    "_validate_requirement_quote",
+    "_normalize_findings",
+    "collect_artifact_excerpts",
+    "_build_deterministic_checks",
+    "_refute_package_script_claim",
+    "_refute_missing_file_claim",
+    "_refute_content_mismatch_claim",
+    "_split_claim_clauses",
+    "_apply_grounding_review",
+    "build_l2_review_messages",
+    "_coerce_verify_finding",
+    "run_level2_qa",
+)
+
+_L2_QA_SAFE_CONFIG_KEYS = {
+    "api_key_env",
+    "key_env",
+    "max_tokens",
+    "token_budget",
+    "prompt_tokens",
+    "completion_tokens",
+}
+_L2_QA_SENSITIVE_CONFIG_KEYS = {
+    "api_key",
+    "apikey",
+    "key",
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "pwd",
+    "authorization",
+    "proxy_authorization",
+    "auth",
+    "bearer",
+    "cookie",
+    "cookies",
+    "set_cookie",
+    "credential",
+    "credentials",
+    "private_key",
+    "access_key",
+    "secret_key",
+    "signing_key",
+    "signature",
+    "headers",
+}
+_L2_QA_SENSITIVE_KEY_SUFFIXES = (
+    "_api_key",
+    "_apikey",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_token",
+    "_access_key",
+    "_secret_key",
+    "_private_key",
+    "_credential",
+    "_credentials",
+    "_auth",
+    "_signature",
+    "_signing_key",
+)
+_L2_QA_SECRET_VALUE_PATTERNS = (
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{6,}"), r"\1<redacted>"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}"), "<redacted>"),
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,})\b"), "<redacted>"),
+    (re.compile(r"(?i)\b(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,;&]+"), r"\1=<redacted>"),
+    (re.compile(r"://[^/\s@]+@"), "://<redacted>@"),
+)
+
+
+def _l2_qa_revision_value(value: Any) -> str:
+    if isinstance(value, (str, int, float)) and not isinstance(value, bool):
+        return str(value).strip()
+    return ""
+
+
+def get_l2_prompt_version(qa_config: Optional[Dict[str, Any]] = None) -> str:
+    """Return the effective prompt revision: explicit config declaration or built-in."""
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    for key in ("qa_prompt_version", "prompt_version"):
+        value = _l2_qa_revision_value(cfg.get(key))
+        if value:
+            return value
+    return str(L2_QA_PROMPT_VERSION)
+
+
+def get_l2_rule_version(qa_config: Optional[Dict[str, Any]] = None) -> str:
+    """Return the effective QA decision-rule revision: explicit config or built-in."""
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    for key in ("qa_rule_version", "rule_version"):
+        value = _l2_qa_revision_value(cfg.get(key))
+        if value:
+            return value
+    return str(L2_QA_RULE_VERSION)
+
+
+def get_l2_rule_implementation_digest() -> str:
+    """Hash the source of the actual prompt/grounding/classification rule functions.
+
+    A version constant alone can be forgotten when someone edits a rule. This
+    digest changes automatically whenever the bound implementation changes, so
+    an old L2 PASS cannot be silently reused under different decision logic.
+    """
+    namespace = globals()
+    chunks: List[str] = []
+    for name in _L2_QA_RULE_SOURCE_FUNCS:
+        fn = namespace.get(name)
+        try:
+            source = inspect.getsource(fn) if fn is not None else f"<missing:{name}>"
+        except (OSError, TypeError):
+            source = f"<unavailable:{name}>"
+        chunks.append(name + "\n" + source.replace("\r\n", "\n").replace("\r", "\n"))
+    return hashlib.sha256("\n\n".join(chunks).encode("utf-8")).hexdigest()
+
+
+def _redact_l2_qa_text(value: str) -> str:
+    text = str(value)
+    for pattern, replacement in _L2_QA_SECRET_VALUE_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _is_sensitive_l2_qa_key(key: Any) -> bool:
+    normalized = re.sub(r"[^a-z0-9]+", "_", str(key).strip().lower()).strip("_")
+    if normalized in _L2_QA_SAFE_CONFIG_KEYS:
+        return False
+    if normalized in _L2_QA_SENSITIVE_CONFIG_KEYS:
+        return True
+    return normalized.endswith(_L2_QA_SENSITIVE_KEY_SUFFIXES)
+
+
+def _sanitize_l2_qa_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        sanitized: Dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = _redact_l2_qa_text(str(key))
+            if _is_sensitive_l2_qa_key(key):
+                sanitized[key_text] = "<redacted>"
+            else:
+                sanitized[key_text] = _sanitize_l2_qa_value(item)
+        return sanitized
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_l2_qa_value(item) for item in value]
+    if isinstance(value, str):
+        return _redact_l2_qa_text(value)
+    return value
+
+
+def sanitize_l2_qa_config(qa_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return a credential-free, JSON-shaped copy of qa_config for hashing/audit.
+
+    Secrets never enter the cache key input or the review audit. The key still
+    binds every non-secret setting (model, fallback, endpoint, timeout/retries,
+    runtime/deployment declarations), so a config change still invalidates reuse.
+    """
+    if not isinstance(qa_config, dict):
+        return {}
+    return _sanitize_l2_qa_value(qa_config)
+
+
+def resolve_l2_qa_route(
+    qa_config: Optional[Dict[str, Any]], *, is_mock_mode: bool = False
+) -> Dict[str, Any]:
+    """Resolve the effective QA route (provider/base/model/fallback/vision) once.
+
+    Shared by ``run_level2_qa`` and cache-key construction so the route bound in
+    the key is the same route the model call actually uses. ``api_base`` returned
+    here may contain credentials from the environment; callers storing/auditing
+    it must run it through ``_redact_l2_qa_text`` (or ``sanitize_l2_qa_config``).
+    """
+    cfg = qa_config if isinstance(qa_config, dict) else {}
+    model_name = str(cfg.get("model") or ("gpt-4o-mini" if not is_mock_mode else "")).strip()
+    raw_fallback = cfg.get("fallback_model")
+    fallback_model = raw_fallback.strip() if isinstance(raw_fallback, str) else ""
+    if fallback_model == model_name:
+        fallback_model = ""
+    if is_mock_mode:
+        return {
+            "provider": "mock",
+            "api_base": "",
+            "model": model_name,
+            "fallback_model": fallback_model,
+            "vision_enabled": False,
+        }
+    provider = str(cfg.get("provider") or "openai").strip().lower()
+    raw_base = str(cfg.get("api_base") or "").strip()
+    if provider == "magpie":
+        api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
+    else:
+        api_base = (
+            raw_base
+            or os.environ.get("QA_BASE_URL")
+            or os.environ.get("OPENAI_BASE_URL")
+            or "https://api.openai.com/v1"
+        ).rstrip("/")
+    return {
+        "provider": provider,
+        "api_base": api_base,
+        "model": model_name,
+        "fallback_model": fallback_model,
+        "vision_enabled": bool(cfg.get("vision", True)),
+    }
 
 
 def resolve_l2_qa_call_settings(qa_config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1315,17 +1540,12 @@ def run_level2_qa(
 
     # 真实 API 独立审阅（附真实产出文件内容与可选视觉预览图；支持 Magpie 本地反代网关）
     cfg = qa_config or {}
-    provider = str(cfg.get("provider") or "openai").strip().lower()
-    raw_base = str(cfg.get("api_base") or "").strip()
-    if provider == "magpie":
-        api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
-    else:
-        api_base = (
-            raw_base
-            or os.environ.get("QA_BASE_URL")
-            or os.environ.get("OPENAI_BASE_URL")
-            or "https://api.openai.com/v1"
-        ).rstrip("/")
+    route = resolve_l2_qa_route(cfg, is_mock_mode=False)
+    provider = route["provider"]
+    api_base = route["api_base"]
+    model_name = route["model"]
+    fallback_model = route["fallback_model"]
+    vision_enabled = route["vision_enabled"]
 
     key_env = str(cfg.get("api_key_env") or "").strip()
     api_key = (
@@ -1337,7 +1557,6 @@ def run_level2_qa(
     )
     if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
         api_key = "magpie"
-    model_name = str(cfg.get("model") or "gpt-4o-mini")
     if not api_key:
         logger.error("L2 QA 模型调用失败：未配置 API 密钥（model=%s）。", model_name)
         raise OrchestratorError(
@@ -1370,7 +1589,6 @@ def run_level2_qa(
             notes="L2 审阅缺少真实产出文件或存在缺失路径，确定性拒绝通过。",
         )
 
-    vision_enabled = bool(cfg.get("vision", True))
     messages = build_l2_review_messages(
         task,
         ctx,
@@ -1384,10 +1602,6 @@ def run_level2_qa(
     timeout_sec = float(settings["timeout_sec"])
     attempts = int(settings["attempts"])
     base_sec = float(settings["base_sec"])
-    raw_fallback = cfg.get("fallback_model")
-    fallback_model = raw_fallback.strip() if isinstance(raw_fallback, str) else ""
-    if fallback_model == model_name:
-        fallback_model = ""
     used_fallback = False
     logger.info(
         "L2 QA 调用配置 [task=%s model=%s timeout=%ss attempts=%s max_retries=%s fallback=%s]",

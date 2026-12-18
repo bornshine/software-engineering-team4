@@ -1185,7 +1185,7 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 - `Calls._call_primary` 的 retryable HTTP（429/5xx）与 timeout/connection 分支：重试前计算 `delay = _retry_delay_seconds(spec, attempt, exc)`，`if delay > 0: time.sleep(delay)`；指数退避 `base * 2**(attempt-1)`，cap 为 `retry_max_backoff_sec`；上游 `Retry-After`（数字秒）至少等其值，单次上限 120s；非法/负数/NaN 忽略；0 基线仍可跑重试循环但不等待（测试/本地闸门可配）。
 - 日志包含"等待 %.2fs 后重试"；不改 429 重试分类、错误码映射与预算账本字段。注意：持久化 roster 中若显式写死 `max_attempts: 1`，仍按显式值；本改动让新生成默认值具备 3 次预算。`Retry-After` 的 HTTP-date 形式未解析（只认数字秒），按指数退避处理。
 
-#### 17.2.3 第二层复验复用：`orchestrator/e8_receiver.py` + `orchestrator/engine.py`
+#### 17.2.3 第二层复验复用：`orchestrator/e8_receiver.py` + `orchestrator/engine.py`（v6.4 初版；R-04 修订见 17.2.5）
 
 - `run_l2_group_reviews(..., previous_l2_reports=None)`：对每个任务计算
   `review_key = stable_json_sha256({task_id, files: sorted([(path, sha256)]), l1: t_l1_data, extra: {managed_extra_rel: sha256}, qa_config, is_mock_mode})`。
@@ -1194,12 +1194,41 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 - `receive_e8_package(..., previous_l2_reports=None)` 透传；accepted 回执、SUSPENDED/失败 evidence 都写 `reused_task_ids`，失败 evidence 仍带完整 `l2_reports`（含失败项的报告与 feedback）。`engine.py::_l2_reports_from_receipt` 从顶层或 `failure.evidence` 取上轮报告（关键路径：被拒回执的报告在 evidence 里）；`dispatch_ready_groups` 在新派发记录中保存上轮报告，`receive_e8_package` 优先从本轮 `dispatch_rec.receipt` 取，没有就取 `dispatch_rec.previous_l2_reports`。
 - 这一版把雷点 3 从"每轮整组全量复验"变为"未变更且上轮 PASS 的兄弟复用，失败项/变更项才复验"；被拒后重派的 L2 调用数从"整组任务数"降到"失败项数"。局限：QA 提示词/评分标准代码本身的版本没有进入 `review_key`（只绑定 `qa_config`/模型与输入）；若 QA 判定标准在同一配置下被热改，需要再把提示词/规则版本纳入 key。本轮先保证内容、配置、L1、extra 文件变更必失效。
 
+> 说明：以上为 v6.4 初版实现记录。QA 提示词/判定规则版本、任务上下文、有效模型/部署标识与审计字段已由 R-04 在 17.2.5 补齐；当前实现的 `review_key`、复用闸门与残余边界以 17.2.5 为准。
+
 #### 17.2.4 测试夹具/句柄修复（非业务断言豁免）
 
 - `execution_plane/total_store.py`：所有 `with self._lock, self._connect() as conn:` 改为 `with self._lock, closing(self._connect()) as conn, conn:`。`sqlite3.Connection` 的上下文只 commit/rollback、不关闭，Windows 上会把临时 SQLite 句柄留到 `TemporaryDirectory` 清理（`WinError 32`），也容易让随后用例出现锁竞争；`closing` 保证真正关闭。
 - `tests/test_restore_version.py`：`load_plan`/`save_plan` 的 `sqlite3.connect` 改 `closing(...)` 并显式 `commit()`。纯基线 `e843e4c` 上单独运行 `test_restore_mock_source_rejected` 也会以同样 `WinError 32` 失败（在 `.team/baseline_e843e4c/` 干净 worktree 复核），故这是上游测试夹具在 Windows 的预存清理缺陷，本轮只修夹具、不改其断言。
 - `tests/test_fix412_g2.py`：同类 `closing(sqlite3.connect(...))` 调整，避免在断言通过后 teardown 报错。
 - `tests/test_l2_l3_model_resilience.py::TestL3ModelResilience.test_l3_autorun_isolates_item_failure_and_retries_recoverably` 的 runtime 显式 `integration_owner="orchestrator"`：该用例注入的是 mock total_qa，并在旧 E8 收件语义下断言 `ERR_EXEC_AI_PROVIDER` 后的可恢复重试；`e843e4c` 默认 `integration_owner="execution"` 时 submit 走 total merger，会在 E8 前因 `TOTAL_QA_CONFIG_UNAVAILABLE` 拒绝，测试目标（AI 调用失败隔离）无法到达。这只是显式选择旧收件路径，不放宽断言；在 `e843e4c` 纯基线上该用例同样失败（报 `TOTAL_QA_CONFIG_UNAVAILABLE`）。
+
+#### 17.2.5 R-04（L2 复验复用质量边界，基于 `48f94df` 的 `fix/r04-l2-cache` 分支）
+
+R-04 针对 17.2.3 初版只把产物、L1、extra、`qa_config`、`is_mock_mode` 放进 key 的缺口，补齐版本/路由/上下文绑定与可审计字段；`reused`/`reused_task_ids` 的逐任务语义和返回结构保持向后兼容。
+
+- **`review_key` 的组成（`orchestrator/e8_receiver.py::run_l2_group_reviews`）**：在原有 `cache_schema`、`task_id`、声明产物 `files: sorted[(path, sha256)]`、`l1` 原始报告、`extra` 受管文件真实 sha256、脱敏 `qa_config`、`is_mock_mode` 基础上，新增：
+  - `prompt.version`：`qa_prompt_version`/`prompt_version` 显式声明，缺省 `L2_QA_PROMPT_VERSION`；`prompt.digest`：实际 `build_l2_review_messages(...)` 消息的 sha256（提示词文本/验收条目等实际渲染输入变化都会改变它）；
+  - `rules.version`：`qa_rule_version`/`rule_version` 显式声明，缺省 `L2_QA_RULE_VERSION`；`rules.impl_digest`：`get_l2_rule_implementation_digest()` 对 `_L2_QA_RULE_SOURCE_FUNCS`（`build_l2_review_messages`、`run_level2_qa`、`_call_l2_qa_model`、判定/接地/归一化/确定性检查等实际规则函数源码）的 sha256；改了判定实现但忘 bump 版本也会失效；
+  - `context.digest`：`_l2_task_context_snapshot(task, t_ctx)` 的 sha256。快照包含任务字段（`task_id`/`title`/`kind`/`role`/`req_id`/`gdd_ref`/`reuse_group`/`depends_on`/`writable_paths`/`scenario_paths`/`guidance_notes`）与 QA 上下文 `pack_task_context` 的实质字段（`requirement`、`acceptance_criteria`、`canon_entries`、`adr_entries`、约束/GDD/状态事件/资产契约、reference/reuse/upstream、scenarios、`output_contract`、`previous_failures`、`guidance_notes`、`injected_faults`、`understanding_echo`、`system_interaction_matrix` 等）；排除 attempt 计数、剩余预算/限额等易变字段，避免内容未变却因轮次计数不同而误失效。`guidance_notes` 即使未渲染进提示词文本，也由该摘要强制失效；
+  - `runtime`：`qa_runtime_version`/`runtime_version`、`qa_deployment_id`/`deployment_id`、`effective_model`/`effective_qa_model` 声明，以及 `configured_model`、`fallback_model`、`provider`、脱敏 `api_base`、`vision_enabled`、`expected_effective_model = declared_effective_model or configured model`、`cache_eligible`、`runtime_identity_present`、`allow_config_bound_reuse` 是否生效。`qa_config` 先经 `sanitize_l2_qa_config` 脱敏；`effective_model` 声明或实际路由模型变化会改变 key。
+- **复用闸门（`_l2_previous_report_reusable`，key 相同之外的第二道校验）**：
+  - 上轮必须 `decision == "PASS"`，且 `review_key` 与当前相同；旧 FAIL/ERROR/缺失 → 仅对应任务重审，其他任务不受牵连；
+  - `review_audit` 必须存在且 `schema_version == L2_QA_CACHE_SCHEMA_VERSION`（`l2-qa-cache-v2`）；`source_report_id`、`source_receipt_id`、`source_receipt.origin` 非空；`reviewed_at` 必须是带时区的合法 ISO-8601；`effective_model` 非空；
+  - `prompt_version`、`rule_version`、`prompt_digest`、`rule_impl_digest`、`task_context_digest` 必须与当前重算值一致；
+  - live 模式还要求 `runtime_version`、`deployment_id` 与当前声明一致，且上轮实际 `effective_model` 等于 `expected_effective_model`（未显式声明时取配置主模型）；
+  - live 且三项 runtime 身份（`qa_runtime_version`、`qa_deployment_id`、`effective_model`）全缺时，默认 `cache_eligible=False`，上轮报告以 `missing_runtime_identity` 重审，不复用；仅当生成与复用两侧都显式传 `allow_config_bound_reuse=True` 时才允许"配置绑定复用"（该 opt-in 及其 `eligible` 取值也进入 key，单侧 opt-in 会因 key 不同重审）。mock 模式沿用原行为，不要求 runtime 身份；
+  - 任一不满足都调用真实 `run_level2_qa`；`cache_decisions[tid]` 记录 `cache_hit`、`reason`（`fresh_review` / `unchanged` / `review_key_mismatch` / `previous_decision_FAIL` / `previous_decision_ERROR` / `missing_previous_report` / `missing_runtime_identity` / `missing_review_audit` / `missing_source_audit` / `missing_reviewed_at` / `effective_model_changed` 等）及审计三元组（`source_report_id`/`reviewed_at`/`effective_model`）。"上一轮报告集为空/没有 `previous_l2_reports`"记 `fresh_review`；"有上一轮报告集但缺该 task"记 `missing_previous_report`。
+- **配置不变但实际路由变化**：若配置主模型为 `qa-primary`、备用为 `qa-backup` 且未声明 `effective_model`，首轮实际由备用回答，则首轮报告审计 `effective_model=qa-backup`；次轮配置不变但主模型恢复并 PASS 时，即使静态 `review_key` 完全相同，闸门仍以 `effective_model_changed` 拒绝复用，必须重新由期望模型 PASS 后才可复用；反之若声明了 `effective_model=qa-primary` 但实际回执模型不是它，也会失效。由此把"配置声明的主/备模型选择与实际生效模型"绑定进复用条件。
+- **审计字段**：fresh 报告顶层与 `review_audit` 保留 `review_key`、`source_report_id`（`l2-report-` + 来源回执 id/task/key 的摘要）、`source_receipt_id`（`l2-src-` + 来源回执摘要）、`source_receipt`（仅 allowlist 的 `origin`/`authorization_id`/`group_id`/`candidate_id`/`package_sha256`/`manifest_sha256`，经度脱敏且不复制任意 payload）、`reviewed_at`、`effective_model`、`configured_model`、`fallback_model`、`declared_effective_model`、`runtime_version`、`deployment_id`、`prompt_version`/`prompt_digest`、`rule_version`/`rule_impl_digest`、`task_context_digest`、`cache_eligible`、`runtime_identity_present`、`is_mock_mode`。复用旧 PASS 时**不重写原审信息**：保留原 `reviewed_at`/`effective_model`/版本/来源标识，只在 `review_audit` 追加 `cache_status="reused"`、`reused_at`、`reuse_count`，顶层追加 `reused=True`、`reused_at`；`cache_decisions` 命中项记录原 `source_report_id`/`reviewed_at`/`effective_model`。`qa_config`、`api_base` 与来源回执均脱敏，凭据（`api_key`、嵌套 token、带用户密码/查询密钥的 `api_base` 等）不写入报告；单测以多种假密钥断言首轮/复用轮 JSON 均不泄露。
+- **回执接入**：`receive_e8_package` 将 `run_l2_group_reviews` 返回的 `cache_decisions` 作为 `l2_cache_decisions` 写入 accepted、SUSPENDED/失败 evidence（`E8_L2_QA_MODEL_FAILED`、`E8_L2_QA_FAILED`、`SUSPENDED_REQ_DEFECT`）与 `TECH_ACCEPTED` 回执，既有 `reused_task_ids` 同步保留；`engine.py::_l2_reports_from_receipt` 对历史报告的提取无需修改（本分支未改 `orchestrator/engine.py`）。旧回执没有 `review_audit`/版本字段时不会被误复用（`missing_review_audit` 等）。
+- **L2 逐任务命中与 L3 重做范围分开（不写不实承诺）**：`run_l2_group_reviews` 按 task 独立计算 key/闸门；可信失败子集场景（例如 NAR-001 FAIL、SYS-001 PASS，且 L3 的 `rework_directive.failed_task_ids` 可信）只重审失败项，PASS 兄弟复用。没有可信失败子集时，L3 的 `ExecutionService._rework_scope` 返回 `None`，沿用 legacy"整组重置"行为；但这不等于 L2 必须整组重审——L2 仍逐任务判断：上轮 PASS 且 key/审计匹配的兄弟可复用，只有缺失可用上轮报告、产物/L1/上下文变化或版本变化的 task 才重审；若 `previous_l2_reports` 为空则全部 fresh。测试明确验证这两种范围以及"无可信失败子集时 L2 仍复用无变化 PASS 兄弟"。
+- **R-04 残余/边界（如实声明）**：
+  1. `effective_model` 来自 `reviewer_model` 回执字符串与调用方声明，是执行层自报值，不是服务端签名/不可伪造的模型修订证明。若服务端在同一 `deployment_id`/同一模型名下静默换权、灰度映射或模型别名漂移，客户端无法自动感知；必须由发布/运维流程在模型修订变化时更新 `qa_runtime_version`、`qa_deployment_id`、`effective_model`（或重建 QA 请求/版本声明），使 key 与审计失效。无显式 runtime 身份的 live 调用默认保守不复用（需显式 opt-in 才按配置绑定复用），不把"无法取得实际服务端模型版本"伪装成已绑定。
+  2. `L2_QA_PROMPT_VERSION`/`L2_QA_RULE_VERSION` 默认常量不变时，提示词/规则实现的变化由 `prompt_digest`/`rule_impl_digest` 自动捕获；但若规则依赖外部数据文件、环境变量或动态插件且未进入提示词/绑定函数源码，摘要不会覆盖，需把它们纳入显式版本声明或 QA 上下文。
+  3. mock 模式为了离线测试/历史兼容不要求 runtime 身份；不要把 mock 结果与 live 结果混用（`is_mock_mode` 在 key 中，二者不会互命中）。
+  4. L2 复用只保证"审阅输入与声明版本相同则复用旧 PASS"；QA 漏报跨任务回归、验收标准本身遗漏需求等评审正确性问题仍在，不能把"有复用"说成"评审绝不漏检"。
+  5. 本分支仅验证单元/联合虚拟/相关回归，不调用真实外部 QA/LLM；真实服务端版本探测、模型修订查询与部署侧联动仍是后续集成工作。
 
 ### 17.3 第二层 + 第三层联合虚拟测试
 
@@ -1209,6 +1238,7 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 - 新增 `tests/test_v64_l3_retry.py`（6 项，全部通过）：Producer 默认 3 次/TotalQA 默认 2 次；指数退避封顶；HTTP 429 后成功且 `backoff=0` 时零等待；`Retry-After` 驱动等待；持续 429 耗尽抛出 `ERR_EXEC_AI_PROVIDER`；transport timeout/connection 重试后恢复。
 - 新增 `tests/test_v64_l3_selective_rework.py`（5 项，全部通过）：保留 `APPROVED` 兄弟与 `versions`、只重置 scope + 下游闭包；从旧 E8 evidence 推导 scope；无可信 scope 保留旧整组重置；指令 ids 全不认识时不部分保留；显式指令优先于旧证据。
 - 目标回归：见 17.5 的实测日志（含 `tests.test_l2_l3_model_resilience`、`test_mock_e2e_flow`、`test_contract_parity_and_rework`、`test_l3_review_rework`、`test_e8_harness_refresh`、`test_e8_smoke_scope`、`test_l2_control_emitted_by`、`test_restore_version`、`test_fix412_g2`、`test_execution_ai` 等，共 110 项）。
+- R-04 补丁新增 `tests/test_v64_r04_l2_cache.py`（17 项，全部通过；`.team_r04_test.log` → `Ran 17 tests in 12.259s` / `OK`）：按单维度覆盖提示词/规则版本及规则实现变化、有效模型/运行时版本/部署标识变化、配置不变但实际 fallback 路由变化、验收条目/canon/ADR/任务 guidance 上下文变化、产物/L1/extra 变化、旧 FAIL/ERROR/缺失来源、18 种审计/来源/版本篡改、无 runtime 身份的保守策略与两侧 opt-in、mock 模式、凭据不泄露、完整审计字段，以及 L2 逐任务命中与 L3 可信子集/legacy 整组重置的区分。为满足 R-04 的 live 复用显式 runtime 绑定，`tests/test_v64_joint_virtual.py` 中 fake QA 复用场景的 `qa_config` 补充了 `qa_runtime_version`/`qa_deployment_id`/`effective_model`（`fake-qa` 与桩返回模型一致），原断言未放宽。
 - 仍未验证：真实外部 QA/LLM、真实 L3 模型在 429/超时下的端到端重派、真实构建/浏览器游戏验收；本轮"联合虚拟测试"限定为真实 L2 状态机 + 真实 L3 运行时/HTTP 协议 + mock 模型产物与 fake QA 的本地闭环。
 
 ### 17.4 本轮后仍存在的雷点/残余（如实声明，不视为已解决）
@@ -1216,7 +1246,7 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 1. **雷点 2 的跨组自动推进未闭环**：`_autorun_group_impl` 仍一次只驱动一个组；需要由调用方对下一个就绪组再次调用。L2 milestone 自动批准/人工门保留（`e843e4c` 的自动审批是显式开关，默认关闭、有审计）；未新增"连续跑完多个就绪组 + 失败熔断"的编排循环。属第三层控制面；本版不宣称全自动推进已修完。可在下一次用清晰接口 `autorun_next_ready_groups(...)` 实现并配并发/幂等测试。
 2. **雷点 4 垂直切片未实现**：无 `pilot_profile`/最小可玩闭环切片计划、无切片退出标准；仍按阶段与模块铺开，只是联调更早被模块契约/跨模块 XINTEG 约束。属第二层规划 + 第三层交付契约，需要独立设计，不做"伪切片"。
 3. **任务内快速修复（P0-3）未实现**：L3 失败后仍是重新 claim 整份生成，无"同会话按失败清单局部修复"回炉；要降低单任务成本需要执行层新增修复回合协议与验收。
-4. **L2 QA 失败归因粒度依赖模型输出**：L3 已消费 `failed_task_ids`；若 QA 只给组级失败/无法定位任务，`_failure_rework_task_ids` 仍回退整组（安全优先）。QA 漏报跨任务回归、提示词/规则版本变化未纳入 `review_key` 等仍是风险，不能把"有复用"说成"评审绝不漏检"。
+4. **L2 QA 失败归因粒度依赖模型输出**：L3 已消费 `failed_task_ids`；若 QA 只给组级失败/无法定位任务，`_failure_rework_task_ids` 仍回退整组（安全优先）。QA 漏报跨任务回归仍是风险，不能把"有复用"说成"评审绝不漏检"。提示词/规则版本/任务上下文/声明路由与来源审计已在 R-04 纳入 `review_key` 与 `review_audit`（见 17.2.5）；残余边界（服务端实际模型修订无法自动感知、同部署下静默换权/别名漂移需发布流程更新版本标识、无显式 runtime 身份时默认保守失效）同样见 17.2.5 末条。
 5. **真实模型路径未验**：本轮不调用外部 API；真实 429 是否带 `Retry-After`、真实模型是否遵守契约、真实游戏构建/运行，均需在真实环境补跑。
 
 ### 17.5 验证记录与提交（提交前核对）
@@ -1230,6 +1260,11 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 - 全量回归（`7059c12` 树，`python -m unittest discover -s tests -p "test_*.py" -v`）：`.team/full_test_v64_final.log` → `Ran 645 tests in 1183.930s` → **`FAILED (failures=6, errors=2, skipped=7)`、`EXIT=1`**。**不是全绿**，8 个异常用例为：`test_autorun_parallel` 2 项（`test_real_service_parallel_dependency_and_discipline_gating`、`test_real_service_workers_one_is_serial`，旧用例在 `integration_owner=execution` 默认值下遇到 live 模式 mock total_qa 的 `TOTAL_QA_CONFIG_UNAVAILABLE`）；`test_model_pool.TestL3Migration` 3 项（`test_l3_export_round_trips_through_real_roster_schema`、`test_l3_mock_roundtrip`、`test_real_l3_roster_roundtrip`，契约/roster 字段不一致）；`test_write_scope_guard` 1 项（`test_all_in_scope_batch_still_materializes`，Windows 反斜杠路径断言）；`test_total_merger` 2 项 ERROR（`test_tampered_artifact_rejected_and_adjudicated_to_item`、`test_deliver_receive_keep_total_events_local`，teardown 的 `WinError 32`，临时 `execution.sqlite3` 仍被其他连接占用）。**基线对照**：在干净 `e843e4c` worktree 单跑同 8 个用例（`.team/baseline_full_fail_check.log`）→ `Ran 8 tests in 25.769s`、`FAILED (failures=4, errors=6)`，**同一组 8 个用例全部在基线也失败**；本树把它们收敛为 `failures=6, errors=2`（2 个 autorun_parallel 用例不再同时抛 teardown error），没有新增失败用例。以上 4 类问题均非本轮改动引入，属于基线 e843e4c 的旧测试适配/Windows 句柄/契约层字段问题；本轮不扩大范围改它们，也不以此宣称全量通过。
 - 联合测试探针：`.team/probe_joint_v3.log`（EXIT=0）记录了与正式测试相同的首轮/重派快照、QA 调用计数与 `reused` 标志；正式断言以 `tests/test_v64_joint_virtual.py` 为准。
 - 分支与提交：`new-SE` 基于 `e843e4c`；代码/测试/文档提交 **`7059c12`**，随后一个只改本节的 docs 提交回填全量结果；只 `git push origin HEAD:new-SE`，不合并 `main`、不合其他分支，不 force push；`.team/` 与 `汇报材料/` 不入库。
+- **R-04 补丁（独立 worktree/分支 `fix/r04-l2-cache`，基线 `48f94df`）**：
+  - 文件范围：`orchestrator/e8_receiver.py`、`se_contracts/level2_qa.py`、`tests/test_v64_r04_l2_cache.py`（新增）、`tests/test_v64_joint_virtual.py`（仅补充 live 复用所需显式 runtime 配置）、本设计文档；**未改** `orchestrator/engine.py`，未触碰 R-01/R-02/R-03 文件；不 push、不合并。
+  - 目标测试：`python -m unittest tests.test_v64_r04_l2_cache -v` → `.team_r04_test.log`：`Ran 17 tests in 12.259s` / `OK` / `EXIT=0`；`tests.test_v64_joint_virtual`（含 `TestL2ReviewReuseUnit` 与真实 HTTP 联合虚拟流程）在回归中通过。
+  - 相关回归：`tests.test_v64_joint_virtual tests.test_e8_harness_refresh tests.test_e8_smoke_scope tests.test_l2_l3_model_resilience tests.test_l3_review_rework tests.test_v64_l3_selective_rework` → `.team_r04_regression.log` 首轮 45 项中 44 项通过，唯一失败为 `TestL3ModelResilience.test_l3_autorun_isolates_item_failure_and_retries_recoverably` 瞬时 `OperationalError: database is locked`（SQLite 并发锁，非 R-04 断言/代码路径），单独重跑 → `.team_r04_retry.log`：`Ran 1 test in 1.902s` / `OK` / `EXIT=0`；`tests.test_orchestrator_execution_bridge tests.test_orchestrator_v1 tests.test_v64_l3_retry tests.test_l2_control_emitted_by tests.test_review_excerpt_feedback` → `.team_r04_regression2.log`：`Ran 37 tests in 43.338s` / `OK` / `EXIT=0`。仓库不存在 `tests/test_v64_l2_review_reuse.py`，对应旧覆盖位于 `tests/test_v64_joint_virtual.py::TestL2ReviewReuseUnit`。
+  - 提交：本分支 R-04 提交以 `git log -1 --format=%H` 为准（提交信息：`fix(r04): bind L2 QA reuse to prompt/rules/context/runtime versions and audit sources`）；前序 17.5 的 110 项/645 项记录属于 `e843e4c`→`7059c12` 的 v6.4 初版历史，不是 R-04 分支的全量结论；R-04 未跑完整全量套件。
 
 ### 17.6 R-05 生产验收缺口证据补录（v6.5，2026-12-18，分支 `fix/r05-production-evidence`，基线 `48f94df`）
 

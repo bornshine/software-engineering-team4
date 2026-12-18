@@ -41,6 +41,15 @@ _NAR = {
     "files": [{"path": "game/data/narrative/nar-001/index.yaml", "sha256": "b" * 64}],
 }
 
+# R-04: live reuse requires an explicit runtime/deployment/effective-model
+# binding; the patched QA stub below reports the effective model "fake-qa".
+_R04_QA_CONFIG = {
+    "model": "qa-primary",
+    "qa_runtime_version": "qa-runtime-v64-test",
+    "qa_deployment_id": "qa-deployment-v64-test",
+    "effective_model": "fake-qa",
+}
+
 
 def _l2_config(root: Path) -> dict:
     return {
@@ -97,7 +106,7 @@ class TestL2ReviewReuseUnit(unittest.TestCase):
                     workdir,
                     l1_reports,
                     is_mock_mode=False,
-                    qa_config={"model": "qa-primary"},
+                    qa_config=dict(_R04_QA_CONFIG),
                 )
             self.assertEqual(set(calls), {"SYS-001", "NAR-001"})
             self.assertEqual(first["reused_task_ids"], [])
@@ -121,7 +130,7 @@ class TestL2ReviewReuseUnit(unittest.TestCase):
                     workdir,
                     l1_reports,
                     is_mock_mode=False,
-                    qa_config={"model": "qa-primary"},
+                    qa_config=dict(_R04_QA_CONFIG),
                     previous_l2_reports=first["reports"],
                 )
             self.assertEqual(calls, [])
@@ -144,7 +153,7 @@ class TestL2ReviewReuseUnit(unittest.TestCase):
                     workdir,
                     l1_reports,
                     is_mock_mode=False,
-                    qa_config={"model": "qa-primary"},
+                    qa_config=dict(_R04_QA_CONFIG),
                     previous_l2_reports=first["reports"],
                 )
             self.assertEqual(calls, ["NAR-001"])
