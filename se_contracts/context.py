@@ -197,9 +197,9 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
                 "同 reuse_group 内所有资产必须使用完全相同的 base_frame_id（复用组共享基础帧）；"
                 "缺少或组内不一致会导致 L1 ART.REUSE.DECLARED FAIL。"
                 "binds 仅支持 state_id + value 字段（关联契约内 ST_* 状态与整数值），不得使用 event_id 等 schema 外字段，否则 ART.ASSET.SCHEMA FAIL。"
-                "SVG 必须由你直接写出：files 数组须包含 items 中每个资产 file 对应的 SVG 文本（含需求要求的视觉要素：描边/色块/层次/构图/文字细节/色调变化等，不得只输出极简占位几何体）；"
-                "若未提供 SVG，确定性合成器只会按 size_px 生成极简占位几何图（单 rect+circle），评审会因缺少视觉要素判 FAIL。"
-                "严禁手写 PNG 字节。"
+                "本轮为占位素材阶段：只需输出 index.yaml（items 列全本任务要求的全部资产，数量/kind/file/size_px/binds 齐备）；"
+                "可不写 SVG 文件内容——确定性资产合成器会按 items 的 size_px 自动生成极简占位 SVG 落盘，评审/QA 不会因占位几何图判 FAIL；"
+                "如需也可附 SVG 文本，但不必追求复杂视觉要素。严禁手写 PNG 字节。"
             ),
             "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/art/{slug}/{slug}_01.svg。",
         }

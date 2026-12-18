@@ -1167,6 +1167,20 @@ class Calls:
                         spec.model,
                         exc.code,
                     )
+                    if exc.code == 429:
+                        # 上游限流（OpenCode Go 等）：按 Retry-After 或指数退避等待，避免瞬时打满 3 次直接失败。
+                        delay = 0.0
+                        try:
+                            ra = exc.headers.get("Retry-After") if exc.headers else None
+                            if ra is not None and str(ra).strip().replace(".", "", 1).isdigit():
+                                delay = float(str(ra).strip())
+                        except Exception:
+                            delay = 0.0
+                        if delay <= 0:
+                            delay = min(5.0 * (2 ** (attempt - 1)), 30.0)
+                        delay = min(delay, 60.0)
+                        logger.warning("上游 429 限流，退避 %.1fs 后重试 [model=%s]", delay, spec.model)
+                        time.sleep(delay)
                     continue
                 raise OrchestratorError(
                     "ERR_EXEC_AI_PROVIDER",

@@ -1131,6 +1131,9 @@ def build_l2_review_messages(
              "对『可无缝循环 30 秒 / 总时长 60-90 秒』类 AC：loop=true + 循环元数据/intent 说明，"
              "或 duration_sec 达合成器上限（30s，如 duration_sec=30.0）即视为满足；"
              "不得要求单文件 >30s，不得因 duration_sec=30.0 判 FAIL；"
+             "占位素材阶段：允许 ART 使用合成器生成的极简占位 SVG（单 rect/circle 几何体），允许 AUD 使用合成代理 WAV；"
+             "不得因『SVG 仅为极简占位几何体/缺复杂视觉要素』或『音频为代理波形』判 FAIL，"
+             "只核查结构（items 数量与 kind、file/size_px/base_frame_id/binds 字段合法、binds 仅 state_id+value、契约内 ID 精确、未越界写域、未手写 PNG/WAV 字节）；"
              "不要仅因自动化合成资产并非人工精绘位图或数分钟录音室母带而判 FAIL。"
         )
     sys_prompt = (
