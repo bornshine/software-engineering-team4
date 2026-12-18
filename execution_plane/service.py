@@ -1437,7 +1437,9 @@ class ExecutionService:
                         "E1 规格、计划修订、契约或写域不一致。")
                 group["remote_context_sha256"] = attachment["context_sha256"]
             if replaced_group is not None:
-                self._apply_rework_carryover(group, replaced_group)
+                self._apply_rework_carryover(
+                    group, replaced_group, payload.get("rework_directive")
+                )
             self._merge_guidance_notes(group, attachment)
             # new-SE v6: parse + persist the four E1 top-level directives
             # (plan v3 manifest extras included).  Absent directives ->
@@ -3436,7 +3438,9 @@ class ExecutionService:
                 group = self._dispatch(session, bundle, plan, entry, active)
                 self._carry_delta(db, key, session, bundle, plan, group)
                 if existing_group is not None:
-                    self._apply_rework_carryover(group, existing_group)
+                    self._apply_rework_carryover(
+                        group, existing_group, body.get("rework_directive")
+                    )
                 # Local dispatch may carry the same v6 directives an E1
                 # would (coordinator-constructed delegated runs); absent
                 # directives leave the legacy path untouched.
@@ -3742,8 +3746,77 @@ class ExecutionService:
         return any(item.get("state") in {"REJECTED_BY_GOD", "SCREEN_REJECTED"} for item in items.values())
 
     @staticmethod
-    def _apply_rework_carryover(new_group, old_group):
-        """Preserve rework guidance/version history while resetting claims and state."""
+    def _rework_scope(old_group, directive=None):
+        """Resolve the L3 items that must be re-produced by a selective rework.
+
+        The orchestrator (v6.3) sends ``rework_directive.failed_task_ids`` and
+        only re-dispatches the failed subset.  We extend that seed set with
+        the in-group dependency closure (including derived landing items) so
+        an approved sibling is not invalidated, while anything that consumes a
+        failed artifact inside the same group is still regenerated.
+
+        Returns ``None`` only when no trustworthy scope is available, meaning
+        the legacy "reset the whole group" behaviour must be kept.
+        """
+        items = old_group.get("items") or {}
+        raw = directive if isinstance(directive, dict) else {}
+        raw_ids = raw.get("failed_task_ids", raw.get("task_ids"))
+        directive_present = isinstance(directive, dict) and (
+            "failed_task_ids" in directive or "task_ids" in directive
+        )
+        seeds = {
+            str(tid) for tid in (raw_ids if isinstance(raw_ids, (list, tuple, set)) else [])
+            if isinstance(tid, str) and tid in items
+        }
+        if directive_present and not seeds:
+            # A directive that names only unknown items is malformed/stale;
+            # never silently substitute an older receipt for it.
+            return None
+        if not seeds:
+            # Local coordinator dispatches may not carry rework_directive.
+            # The stored E8 receipt is then the same authority the orchestrator
+            # used: only trust it when it explicitly names failed task ids.
+            delivery = old_group.get("delivery") or {}
+            if isinstance(delivery, dict):
+                delivery = delivery.get("e8_audit") or delivery
+            failure = delivery.get("failure") if isinstance(delivery, dict) else None
+            evidence = failure.get("evidence") if isinstance(failure, dict) else None
+            if isinstance(delivery, dict) and delivery.get("status") == "TECH_REJECTED" and isinstance(evidence, dict):
+                stored = evidence.get("failed_task_ids")
+                seeds = {
+                    str(tid) for tid in (stored if isinstance(stored, (list, tuple, set)) else [])
+                    if isinstance(tid, str) and tid in items
+                }
+        if not seeds:
+            return None
+        children = {
+            tid: [dep for dep in (item.get("downstream_intra") or []) if dep in items]
+            for tid, item in items.items()
+        }
+        # Derived landing items are dependents of their source task and are
+        # therefore already in downstream_intra; keeping the closure generic
+        # also covers any future user-configurable deriver edge.
+        scope = set(seeds)
+        pending = list(seeds)
+        while pending:
+            current = pending.pop()
+            for child in children.get(current, []):
+                if child not in scope:
+                    scope.add(child)
+                    pending.append(child)
+        return scope
+
+    @staticmethod
+    def _apply_rework_carryover(new_group, old_group, directive=None):
+        """Selective rework carryover (v6.4).
+
+        Legacy behaviour (no trustworthy scope): keep guidance/version history
+        but reset every item.  With a scope from E1's rework_directive / the
+        stored E8 failure, only failed items and their in-group dependents are
+        reset; previously APPROVED siblings keep state and artifact versions,
+        so the orchestrator's "re-dispatched subset" does not turn back into a
+        full-group re-production inside L3.
+        """
         old_manifest = old_group.get("manifest") or {}
         old_auth = old_manifest.get("authorization_id")
         superseded = list(old_group.get("superseded_authorizations") or [])
@@ -3752,6 +3825,8 @@ class ExecutionService:
         new_group["superseded_authorizations"] = superseded
         new_group["authorization_epoch"] = int(old_group.get("authorization_epoch") or 1) + 1
         old_items = old_group.get("items") or {}
+        rework_scope = ExecutionService._rework_scope(old_group, directive)
+        preserved_ids: set[str] = set()
         old_delivery = old_group.get("delivery") or {}
         old_delivery = old_delivery.get("e8_audit") or old_delivery
         e8_updated: set[str] = set()
@@ -3765,6 +3840,22 @@ class ExecutionService:
         for tid, item in (new_group.get("items") or {}).items():
             old_item = old_items.get(tid)
             if not isinstance(old_item, dict):
+                continue
+            if (rework_scope is not None and tid not in rework_scope
+                    and old_item.get("state") == "APPROVED"):
+                # Keep the already accepted sibling exactly as approved under
+                # the superseded authorization; only rebind group epoch/auth.
+                for field in ("state", "state_revision", "generation", "versions",
+                              "god_reject_count", "machine_gap_count",
+                              "autorun_retry_count", "last_approval",
+                              "model_escalation_events"):
+                    if field in old_item:
+                        item[field] = copy.deepcopy(old_item[field])
+                item["claim"] = None
+                item["feedback"] = _feedback_list(old_item.get("feedback"))
+                item["guidance_notes"] = _feedback_list(old_item.get("guidance_notes"))
+                item.pop("last_ai_error", None)
+                preserved_ids.add(tid)
                 continue
             if tid not in e8_updated and old_item.get("state") != "APPROVED":
                 feedback = _feedback_list(old_item.get("feedback"))
@@ -3785,6 +3876,11 @@ class ExecutionService:
             if isinstance(versions, list) and versions:
                 item["versions"] = list(versions)
             item["autorun_retry_count"] = 0
+        new_group["rework_scope"] = {
+            "task_ids": sorted(rework_scope) if rework_scope is not None else sorted(old_items),
+            "preserved_task_ids": sorted(preserved_ids),
+            "mode": "selective" if rework_scope is not None else "legacy_full_reset",
+        }
         return new_group
 
     @staticmethod

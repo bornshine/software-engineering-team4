@@ -221,6 +221,23 @@ def _failure_rework_task_ids(evidence: Any, task_ids: Iterable[str]) -> List[str
     return [tid for tid in valid if tid in ids] or valid
 
 
+def _l2_reports_from_receipt(receipt: Any) -> Optional[Dict[str, Any]]:
+    """Extract L2 reports from either an accepted receipt or a rejected one.
+
+    Accepted receipts keep ``l2_reports`` at the top level; rejected receipts
+    carry them under ``failure.evidence.l2_reports``. The latter shape is what
+    the next E8 round needs to reuse already-PASS sibling reviews.
+    """
+    if not isinstance(receipt, dict):
+        return None
+    reports = receipt.get("l2_reports")
+    if not isinstance(reports, dict):
+        failure = receipt.get("failure") if isinstance(receipt.get("failure"), dict) else {}
+        evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+        reports = evidence.get("l2_reports")
+    return reports if isinstance(reports, dict) else None
+
+
 def _mock_verified_groups(state: Dict[str, Any]) -> List[str]:
     """列出以 mock 回执被接收/生效的执行组。
 
@@ -2279,6 +2296,9 @@ class OrchestratorEngine:
                 write_scopes: Dict[str, List[str]] = {}
                 prev_rec = state["dispatched"].get(entry["group_id"]) or {}
                 rework_ids = set(prev_rec.get("rework_task_ids") or [])
+                prev_l2_reports = _l2_reports_from_receipt(prev_rec.get("receipt"))
+                if not prev_l2_reports:
+                    prev_l2_reports = prev_rec.get("previous_l2_reports")
                 for tid in entry["task_ids"]:
                     task = session.tasks[tid]
                     policy = (entry.get("item_policies") or {}).get(tid) or {}
@@ -2418,6 +2438,11 @@ class OrchestratorEngine:
                     "baseline": attachment["baseline"],
                     "task_ids": list(entry["task_ids"]),
                     **({"rework_task_ids": sorted(rework_ids)} if rework_ids else {}),
+                    **(
+                        {"previous_l2_reports": prev_l2_reports}
+                        if isinstance(prev_l2_reports, dict) and prev_l2_reports
+                        else {}
+                    ),
                     "pending_event": {
                         "event_id": event_id,
                         "emitted_at": emitted_at,
@@ -2709,6 +2734,9 @@ class OrchestratorEngine:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未派发，不能接收 E8 交付。")
             if dispatch_rec.get("status") == "MILESTONE_ACTIVE":
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 已生效，不能重新接收旧交付。")
+            previous_l2_reports = _l2_reports_from_receipt(dispatch_rec.get("receipt"))
+            if not previous_l2_reports:
+                previous_l2_reports = dispatch_rec.get("previous_l2_reports")
             if delivery_payload is None or artifacts is None:
                 pending = state["pending_deliveries"].get(group_id)
                 if not pending:
@@ -2812,6 +2840,7 @@ class OrchestratorEngine:
                     is_mock_mode=is_mock,
                     require_real_e8=require_real_e8,
                     enforce_deliverable_audit=enforce_e8_audit,
+                    previous_l2_reports=previous_l2_reports if isinstance(previous_l2_reports, dict) else None,
                 )
             except IntegrationError as exc:
                 receipt = {

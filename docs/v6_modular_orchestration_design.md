@@ -1149,3 +1149,84 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 - 合入基线：`b53b9dd`（`origin/new-SE` 推送前最新）；v6.3 初版备份：`backup/v63-scoped-65baf7a`、`backup/v63-local-0f1d9c7`。
 - 明确**不在**本轮净 diff（相对 `b53b9dd` 无变更）：`execution_plane/*`、`se_contracts/*`、`frontend/*`、`deliberation/*`、`orchestrator_runtime.yaml`、`run_all.py`、`orchestrator/delegation_contract.py`、`tests/test_execution_ai.py`、`tests/test_restore_version.py`、`tests/test_l2_l3_model_resilience.py` 等；上游对这些文件的改动属于 `b53b9dd`，原样保留。
 - 只推送 `origin new-SE`；不合并 `main` 或其他分支；不 force push；`.team/` 与 `汇报材料/` 不入库。
+
+---
+
+## 17. v6.4：复核 e843e4c 的五雷点并修复执行层缺口（第二层 + 第三层联合虚拟测试）
+
+### 17.1 本轮触发、基线与核查方法
+
+- 用户要求（2026-12-18 11:17）：拉取 `new-SE` 最新版本，扫描五个雷点是否已经修完；还没修完的先回答"剩哪几个、属于哪一层"，再进行修复并汇报；最后做第二层 + 第三层联合虚拟测试；每半小时汇报一次进度；最终仍只推送 `new-SE`，不合并不推到 `main`/其他分支。
+- 基线：先把本地 `new-SE` 快进到远端最新 **`e843e4c`**（`fix(execution): 剩余问题4-12 …`），工作树干净后逐项检索代码与测试。此前本地 `c6aa759` 与远端已分叉；本轮全部提交以一个基于 `e843e4c` 的单个提交落在 `new-SE` 上，不包含旧分叉提交，也不 force push，不合并 `main`/其他分支。
+- 核查结论（改代码前）：`e843e4c` 已修的是**执行层并发/安全/幂等/审计**——暂停撤销后的接单闸门、授权写域与本地写域取交集、返工世代让旧 QA 结论失效、`command_id` 幂等先登记、派发待发事件先落盘、用量/容量跨重启持久化、启动/周期对账、旧世代错误不污染重试计数、自动审批必须显式授权并审计。这属于"剩余问题 4–12"；**五个雷点当时仍有缺口**：
+  1. **返工爆炸半径（第三层）**：编排层 v6.3 已只重派失败子集（`E1.rework_directive`），但 `execution_plane/service.py` 的 `_apply_rework_carryover` 仍整组重置 `APPROVED` 兄弟，`_receive`/本地派发也未把 `rework_directive` 传进去 → 账面上的"只重派 1 项"在 L3 仍变成整组重生产。
+  2. **组串行/不能自动推进（第三层控制面，部分第二层）**：`_autorun_group_impl` 每次只驱动一个组；没有自动连续推进后续就绪组的链式循环和失败熔断；L2 milestone 仍需人工批准（`e843e4c` 只提供显式的自动审批开关，默认关闭）。本轮保留该残余（见 17.4）。
+  3. **固定复验成本（第二层）**：`orchestrator/e8_receiver.py::run_l2_group_reviews` 每轮对组内所有有产物的任务重跑 L2，没有按产物哈希复用已通过结论。
+  4. **垂直切片（第二层规划 + 第三层交付契约）**：全仓仍没有 `pilot_profile`/最小可玩闭环计划模式；任务与集成仍按阶段铺开。本轮保留该残余（见 17.4）。
+  5. **429/超时与反馈（第三层生产调用为主）**：编排层 L2 反馈回灌与 L2 QA 退避已有；但 `execution_plane/ai.py` 的 `Model.max_attempts` 默认 1，retryable 分支直接 `continue` 无 sleep、不读 `Retry-After`。
+- 另观察到 **任务内快速修复（P0-3，第三层）** 仍未做：生产仍是一轮整份 `files[]` 生成，失败后须重新 claim 整份重出，没有同会话按失败清单局部回炉；本轮保留该残余（见 17.4）。
+
+### 17.2 本轮修复（全部落在第二层/第三层，未改前端、契约与减重策略）
+
+#### 17.2.1 第三层选择性返工：让 `rework_directive` 真正落到 `execution_plane/service.py`
+
+- `_apply_rework_carryover(new_group, old_group, directive=None)` 新增可选指令；新增 `_rework_scope(old_group, directive=None)`。优先级：
+  1. 显式 `directive.failed_task_ids` / `task_ids`（`orchestrator/engine.py` 在重派 E1 顶层携带 `rework_directive`，`execution_plane/service.py` 的远程 `_receive` 与本地 dispatch 两处传入）；
+  2. 旧组 `delivery`/`e8_audit` 中 `TECH_REJECTED` 的 `failure.evidence.failed_task_ids`（兼容不带指令的本地派发）；
+  3. 都没有可信 scope → 返回 `None`，保留旧"整组重置"行为，不静默假设可以保留。
+- scope = 失败 seeds ∪ `downstream_intra` 闭包（含派生 landing 项，因为它们本来就是源任务的下游）；scope 外的旧 `APPROVED` 兄弟保留 `state/state_revision/generation/versions/god_reject_count/machine_gap_count/autorun_retry_count/last_approval/model_escalation_events` 并清空 claim、保留 feedback/guidance；失败项与组内下游重置但保留版本历史。新组写 `rework_scope = {task_ids, preserved_task_ids, mode: "selective" | "legacy_full_reset"}`，便于审计。
+- 安全边界：指令存在但 ids 全部不认识 → 返回 `None`（走旧整组重置），宁可多花钱也不按过期/畸形指令误保留；显式指令与旧证据不一致时以显式指令为准；无任何可信 scope 时不会从旧回执猜 scope。
+- 因此 v6.3 的"E1 只重派失败子集"与 L3 的"只重生产失败项 + 同组真正依赖下游"终于一致；已批准兄弟的 `versions` 与产物体积不再被清零。
+
+#### 17.2.2 第三层生产调用退避：`execution_plane/ai.py`
+
+- 新增 `MAX_RETRY_AFTER_SECONDS = 120.0`、`_parse_retry_after(exc)`、`_retry_delay_seconds(spec, attempt, exc)`。
+- `Model` 新增 `retry_backoff_sec`（默认 `2.0`，`ge=0, le=300`）与 `retry_max_backoff_sec`（默认 `30.0`，`ge=0, le=600`）；`Producer.max_attempts` 默认从 1 提升为 **3**（两次重试）；`Model` 基类默认 1、`total_qa` 保持默认 2。
+- `Calls._call_primary` 的 retryable HTTP（429/5xx）与 timeout/connection 分支：重试前计算 `delay = _retry_delay_seconds(spec, attempt, exc)`，`if delay > 0: time.sleep(delay)`；指数退避 `base * 2**(attempt-1)`，cap 为 `retry_max_backoff_sec`；上游 `Retry-After`（数字秒）至少等其值，单次上限 120s；非法/负数/NaN 忽略；0 基线仍可跑重试循环但不等待（测试/本地闸门可配）。
+- 日志包含"等待 %.2fs 后重试"；不改 429 重试分类、错误码映射与预算账本字段。注意：持久化 roster 中若显式写死 `max_attempts: 1`，仍按显式值；本改动让新生成默认值具备 3 次预算。`Retry-After` 的 HTTP-date 形式未解析（只认数字秒），按指数退避处理。
+
+#### 17.2.3 第二层复验复用：`orchestrator/e8_receiver.py` + `orchestrator/engine.py`
+
+- `run_l2_group_reviews(..., previous_l2_reports=None)`：对每个任务计算
+  `review_key = stable_json_sha256({task_id, files: sorted([(path, sha256)]), l1: t_l1_data, extra: {managed_extra_rel: sha256}, qa_config, is_mock_mode})`。
+  `extra` 是 `extra_review_files` 中实际存在的工作树文件真实 sha256（不仅文件名）；`l1` 为任务的 L1 报告；`qa_config` 与 `is_mock_mode` 绑定审阅配置。
+- 只有上轮 `decision == "PASS"` 且 `review_key` 相同才复用：直接沿用报告（标 `reused=True`，保留原 `review_key`），不调用 QA 模型；所有本轮新报告也写 `review_key`/`reused=False`；返回 `reused_task_ids`。**没有 key、key 不同、上轮非 PASS、上轮模型报错/异常、产物哈希变了 → 都重跑真实 L2**；无"只凭 task_id 猜缓存"。
+- `receive_e8_package(..., previous_l2_reports=None)` 透传；accepted 回执、SUSPENDED/失败 evidence 都写 `reused_task_ids`，失败 evidence 仍带完整 `l2_reports`（含失败项的报告与 feedback）。`engine.py::_l2_reports_from_receipt` 从顶层或 `failure.evidence` 取上轮报告（关键路径：被拒回执的报告在 evidence 里）；`dispatch_ready_groups` 在新派发记录中保存上轮报告，`receive_e8_package` 优先从本轮 `dispatch_rec.receipt` 取，没有就取 `dispatch_rec.previous_l2_reports`。
+- 这一版把雷点 3 从"每轮整组全量复验"变为"未变更且上轮 PASS 的兄弟复用，失败项/变更项才复验"；被拒后重派的 L2 调用数从"整组任务数"降到"失败项数"。局限：QA 提示词/评分标准代码本身的版本没有进入 `review_key`（只绑定 `qa_config`/模型与输入）；若 QA 判定标准在同一配置下被热改，需要再把提示词/规则版本纳入 key。本轮先保证内容、配置、L1、extra 文件变更必失效。
+
+#### 17.2.4 测试夹具/句柄修复（非业务断言豁免）
+
+- `execution_plane/total_store.py`：所有 `with self._lock, self._connect() as conn:` 改为 `with self._lock, closing(self._connect()) as conn, conn:`。`sqlite3.Connection` 的上下文只 commit/rollback、不关闭，Windows 上会把临时 SQLite 句柄留到 `TemporaryDirectory` 清理（`WinError 32`），也容易让随后用例出现锁竞争；`closing` 保证真正关闭。
+- `tests/test_restore_version.py`：`load_plan`/`save_plan` 的 `sqlite3.connect` 改 `closing(...)` 并显式 `commit()`。纯基线 `e843e4c` 上单独运行 `test_restore_mock_source_rejected` 也会以同样 `WinError 32` 失败（在 `.team/baseline_e843e4c/` 干净 worktree 复核），故这是上游测试夹具在 Windows 的预存清理缺陷，本轮只修夹具、不改其断言。
+- `tests/test_fix412_g2.py`：同类 `closing(sqlite3.connect(...))` 调整，避免在断言通过后 teardown 报错。
+- `tests/test_l2_l3_model_resilience.py::TestL3ModelResilience.test_l3_autorun_isolates_item_failure_and_retries_recoverably` 的 runtime 显式 `integration_owner="orchestrator"`：该用例注入的是 mock total_qa，并在旧 E8 收件语义下断言 `ERR_EXEC_AI_PROVIDER` 后的可恢复重试；`e843e4c` 默认 `integration_owner="execution"` 时 submit 走 total merger，会在 E8 前因 `TOTAL_QA_CONFIG_UNAVAILABLE` 拒绝，测试目标（AI 调用失败隔离）无法到达。这只是显式选择旧收件路径，不放宽断言；在 `e843e4c` 纯基线上该用例同样失败（报 `TOTAL_QA_CONFIG_UNAVAILABLE`）。
+
+### 17.3 第二层 + 第三层联合虚拟测试
+
+- 新增 `tests/test_v64_joint_virtual.py`（2 项，已通过 `.team/test_v64_joint.log`: `Ran 2 tests in 15.302s` → `OK`）：
+  1. `TestL2ReviewReuseUnit.test_unchanged_pass_reused_changed_artifact_reruns`：fake QA 首轮 2 次调用；第二轮输入不变 → 0 次调用、两报告 `reused=True`、`reused_task_ids` 覆盖两兄弟；只修改 NAR-001 产物 sha → 第三轮只重审 NAR-001，SYS-001 仍复用。
+  2. `TestL2L3JointVirtualFlow.test_partial_failure_redispatch_reuses_approved_siblings`：真实 `StandaloneExecutionRuntime(force_mock=True, integration_owner="orchestrator", execution_http_bridge=True)` + 真实 `ExecutionHTTPServer`（本地随机端口）+ `OrchestratorEngine(force_mock=True, integration_owner="orchestrator", execution_url=...)` 走 HTTP 协议；**L2 用 fake QA、L3 产物用 `MockWorker`，不调用真实外部模型/网络**。流程：bootstrap → `TG-GDD-M01` 首次 4 个 L2 调用，ART-001 判 FAIL → 真实 E8 返回 `TECH_REJECTED`，evidence `failed_task_ids=["ART-001"]` → 编排层重派 → L3 快照 `ART-001=QUEUED artifact=True`，`AUD-001/NAR-001/SYS-001=APPROVED artifact=True` → 重做 autorun 步骤只有 `claim/submit/approve:ART-001` + `candidate/deliver`（5 步，首轮 14 步） → 第二轮 QA 调用仅 `ART-001`，`AUD/NAR/SYS` 的 `reused=True`、`reused_task_ids` 匹配 → E8 `TECH_ACCEPTED` → G2 抽检 `approve_spot_check` 放行 → `MILESTONE_ACTIVE`，TOTAL 5.2s。
+- 新增 `tests/test_v64_l3_retry.py`（6 项，全部通过）：Producer 默认 3 次/TotalQA 默认 2 次；指数退避封顶；HTTP 429 后成功且 `backoff=0` 时零等待；`Retry-After` 驱动等待；持续 429 耗尽抛出 `ERR_EXEC_AI_PROVIDER`；transport timeout/connection 重试后恢复。
+- 新增 `tests/test_v64_l3_selective_rework.py`（5 项，全部通过）：保留 `APPROVED` 兄弟与 `versions`、只重置 scope + 下游闭包；从旧 E8 evidence 推导 scope；无可信 scope 保留旧整组重置；指令 ids 全不认识时不部分保留；显式指令优先于旧证据。
+- 目标回归：见 17.5 的实测日志（含 `tests.test_l2_l3_model_resilience`、`test_mock_e2e_flow`、`test_contract_parity_and_rework`、`test_l3_review_rework`、`test_e8_harness_refresh`、`test_e8_smoke_scope`、`test_l2_control_emitted_by`、`test_restore_version`、`test_fix412_g2`、`test_execution_ai` 等，共 110 项）。
+- 仍未验证：真实外部 QA/LLM、真实 L3 模型在 429/超时下的端到端重派、真实构建/浏览器游戏验收；本轮"联合虚拟测试"限定为真实 L2 状态机 + 真实 L3 运行时/HTTP 协议 + mock 模型产物与 fake QA 的本地闭环。
+
+### 17.4 本轮后仍存在的雷点/残余（如实声明，不视为已解决）
+
+1. **雷点 2 的跨组自动推进未闭环**：`_autorun_group_impl` 仍一次只驱动一个组；需要由调用方对下一个就绪组再次调用。L2 milestone 自动批准/人工门保留（`e843e4c` 的自动审批是显式开关，默认关闭、有审计）；未新增"连续跑完多个就绪组 + 失败熔断"的编排循环。属第三层控制面；本版不宣称全自动推进已修完。可在下一次用清晰接口 `autorun_next_ready_groups(...)` 实现并配并发/幂等测试。
+2. **雷点 4 垂直切片未实现**：无 `pilot_profile`/最小可玩闭环切片计划、无切片退出标准；仍按阶段与模块铺开，只是联调更早被模块契约/跨模块 XINTEG 约束。属第二层规划 + 第三层交付契约，需要独立设计，不做"伪切片"。
+3. **任务内快速修复（P0-3）未实现**：L3 失败后仍是重新 claim 整份生成，无"同会话按失败清单局部修复"回炉；要降低单任务成本需要执行层新增修复回合协议与验收。
+4. **L2 QA 失败归因粒度依赖模型输出**：L3 已消费 `failed_task_ids`；若 QA 只给组级失败/无法定位任务，`_failure_rework_task_ids` 仍回退整组（安全优先）。QA 漏报跨任务回归、提示词/规则版本变化未纳入 `review_key` 等仍是风险，不能把"有复用"说成"评审绝不漏检"。
+5. **真实模型路径未验**：本轮不调用外部 API；真实 429 是否带 `Retry-After`、真实模型是否遵守契约、真实游戏构建/运行，均需在真实环境补跑。
+
+### 17.5 验证记录与提交（提交前核对）
+
+- 基线：`e843e4c`（`origin/new-SE`）；本轮相对基线的净改动为：
+  - 第三层：`execution_plane/service.py`（选择性返工消费指令 + `rework_scope`）、`execution_plane/ai.py`（退避）、`execution_plane/total_store.py`（SQLite 关闭）；
+  - 第二层：`orchestrator/e8_receiver.py`（L2 复验复用）、`orchestrator/engine.py`（上轮报告传递）；
+  - 测试：新增 `tests/test_v64_joint_virtual.py`（2）、`tests/test_v64_l3_retry.py`（6）、`tests/test_v64_l3_selective_rework.py`（5），修改 `tests/test_fix412_g2.py`、`tests/test_l2_l3_model_resilience.py`、`tests/test_restore_version.py`；
+  - 文档：本节。
+- 目标回归（110 项，`tests.test_v64_joint_virtual tests.test_v64_l3_retry tests.test_v64_l3_selective_rework tests.test_v63_selective_rework tests.test_l2_l3_model_resilience tests.test_mock_e2e_flow tests.test_contract_parity_and_rework tests.test_l3_review_rework tests.test_e8_harness_refresh tests.test_e8_smoke_scope tests.test_l2_control_emitted_by tests.test_restore_version tests.test_fix412_g2 tests.test_execution_ai`）：最终 `.team/regression_v64_targeted3.log` → `Ran 110 tests in 143.203s` → **`OK`、`EXIT=0`**（0 failure / 0 error，含此前两个夹具问题修复后的回归）。此前一轮 `.team/regression_v64_targeted2.log` 中仅有 `test_l3_autorun_isolates_item_failure_and_retries_recoverably` 在整套顺序运行时报一次 `OperationalError`（数据库锁竞争），单跑与最终整套复跑均通过；`total_store` 的 SQLite 显式关闭 + 最终整套复跑通过，说明该瞬时锁竞争已消除，但 Windows 下仍有同类句柄风险，若后续全量再出现将按基线对照归类。
+- 全量回归：结果见 `.team/full_test_v64_final.log`（如未在提交前跑完，会如实报告进度；不谎称全绿）。已知纯基线 `e843e4c` 在 Windows 上本身有若干测试夹具清理故障（本轮已修 `total_store`/`test_restore_version`/`test_fix412_g2` 的句柄问题）；若全量仍有非本 diff 引入的失败，会列明基线对照。
+- 联合测试探针：`.team/probe_joint_v3.log`（EXIT=0）记录了与正式测试相同的首轮/重派快照、QA 调用计数与 `reused` 标志；正式断言以 `tests/test_v64_joint_virtual.py` 为准。
+- 分支与提交：`new-SE` 基于 `e843e4c`；本轮提交为单一提交（提交哈希在最终汇报给出）；只 `git push origin HEAD:new-SE`，不合并 `main`、不合其他分支，不 force push；`.team/` 与 `汇报材料/` 不入库。

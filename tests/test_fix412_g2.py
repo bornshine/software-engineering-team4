@@ -109,7 +109,7 @@ class _Base(unittest.TestCase):
 
     def edit_plan(self, mutate):
         db_path = self.state_root / "execution.sqlite3"
-        with sqlite3.connect(db_path) as db:
+        with closing(sqlite3.connect(db_path)) as db, db:
             row = db.execute(
                 "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?",
                 (PROJECT, SPEC)).fetchone()
@@ -171,7 +171,7 @@ class TestItem7CommandRegistration(_Base):
                   "qa_final": {"passed": True, "release_eligible": False,
                                "verification_mode": "mock"}}
         signature = stable_json_sha256({"action": "run_qa_final", "body": body})
-        with sqlite3.connect(self.state_root / "execution.sqlite3") as db:
+        with closing(sqlite3.connect(self.state_root / "execution.sqlite3")) as db, db:
             db.execute(
                 "INSERT INTO execution_commands(project_id,spec_version,command_id,"
                 "fingerprint,status,result,owner,updated_at) VALUES (?,?,?,?,?,?,?,?)",
@@ -180,7 +180,7 @@ class TestItem7CommandRegistration(_Base):
         result = rt.apply_command(PROJECT, "run_qa_final", dict(body))
         self.assertEqual(calls, [], "external_done 接管不得重跑 QA")
         self.assertEqual(result["integration_action"], stored)
-        with sqlite3.connect(self.state_root / "execution.sqlite3") as db:
+        with closing(sqlite3.connect(self.state_root / "execution.sqlite3")) as db:
             status = db.execute(
                 "SELECT status FROM execution_commands WHERE command_id=?",
                 (body["command_id"],)).fetchone()[0]
@@ -272,7 +272,7 @@ class TestItem9PersistedUsage(_Base):
         other_plan = {"dispatched": {"TG-OTHER": {"items": {"SYS-OTHER": {
             "state": "EXECUTING", "discipline": "system",
             "claim": {"expires_at": time.time() + 3600}}}}}}
-        with sqlite3.connect(self.state_root / "execution.sqlite3") as db:
+        with closing(sqlite3.connect(self.state_root / "execution.sqlite3")) as db, db:
             db.execute("INSERT INTO execution_plans VALUES (?,?,?)",
                        ("other-project", SPEC, json.dumps(other_plan)))
         capacity = rt.get_snapshot(PROJECT)["capacity"]
@@ -290,7 +290,7 @@ class TestItem9PersistedUsage(_Base):
             })
 
         # 租约消失后同一容量放行，证明拒绝来自跨项目汇总而非本地状态。
-        with sqlite3.connect(self.state_root / "execution.sqlite3") as db:
+        with closing(sqlite3.connect(self.state_root / "execution.sqlite3")) as db, db:
             db.execute("DELETE FROM execution_plans WHERE project_id='other-project'")
         self.cmd(rt, "claim", FIRST_PILOT, task_id="SYS-001",
                  expected_revision=item["state_revision"])

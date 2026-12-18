@@ -12,6 +12,7 @@ from graphlib import TopologicalSorter
 from http.client import HTTPException
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -81,6 +82,45 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 CALL_TIMEOUT = 240
 MAX_CALL_TIMEOUT = 300
 MAX_CALL_ATTEMPTS = 3
+#: 单次等待上限：既尊重上游 Retry-After，也避免异常头把执行线程挂死。
+MAX_RETRY_AFTER_SECONDS = 120.0
+
+
+def _parse_retry_after(exc: BaseException) -> float | None:
+    """Return numeric ``Retry-After`` seconds from an HTTP error, if present."""
+    if not isinstance(exc, HTTPError):
+        return None
+    try:
+        raw = str(exc.headers.get("Retry-After") or "").strip() if exc.headers else ""
+    except Exception:
+        return None
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
+
+
+def _retry_delay_seconds(spec: Model, attempt: int, exc: BaseException | None = None) -> float:
+    """Exponential backoff for the failed attempt (1-based), honoring Retry-After.
+
+    ``attempt`` is the attempt that just failed: after attempt 1 the wait is
+    ``retry_backoff_sec``; after attempt 2 it is twice that, capped at
+    ``retry_max_backoff_sec``.  When the upstream sends ``Retry-After`` we wait
+    at least that long (bounded by ``MAX_RETRY_AFTER_SECONDS`` so a bad header
+    cannot pin the worker forever).
+    """
+    base = max(0.0, float(getattr(spec, "retry_backoff_sec", 0.0) or 0.0))
+    cap = max(base, float(getattr(spec, "retry_max_backoff_sec", 0.0) or 0.0))
+    delay = min(cap, base * (2 ** max(0, int(attempt) - 1))) if base > 0 else 0.0
+    retry_after = _parse_retry_after(exc) if exc is not None else None
+    if retry_after is not None:
+        delay = max(delay, min(retry_after, MAX_RETRY_AFTER_SECONDS))
+    return max(0.0, delay)
 #: 便宜推理模型在「不限制推理长度」时会陷入超长 reasoning（实测 300s+ 无 content）。
 #: magpie 网关接受 ``reasoning_effort: "none"`` 并关闭推理（reasoning_tokens=0），
 #: 这是让 TECH-001 级大 context 在 150s 内返回的关键；可用环境变量覆盖。
@@ -223,6 +263,11 @@ class Model(Policy):
     fallback_model: str = Field(default="", max_length=128, pattern=r"^[a-zA-Z0-9._/:-]*$")
     timeout_sec: int = Field(default_factory=default_call_timeout, ge=1, le=MAX_CALL_TIMEOUT)
     max_attempts: int = Field(default=1, ge=1, le=MAX_CALL_ATTEMPTS)
+    #: Retry budget for retryable HTTP failures (429 / 5xx / transport).  Applies
+    #: to actual API attempts, not to CLI calls; 0 disables the wait while still
+    #: allowing the retry loop to run (tests / deterministic local gates).
+    retry_backoff_sec: float = Field(default=2.0, ge=0, le=300)
+    retry_max_backoff_sec: float = Field(default=30.0, ge=0, le=600)
     #: 推理强度（none/minimal/low/...）。留空表示「按 provider 默认」：
     #: magpie 默认发送 ``none``（关闭推理，避免大任务陷入超长 reasoning）；其他 provider 不发送。
     reasoning_effort: str = Field(default="", max_length=16)
@@ -307,6 +352,10 @@ class Model(Policy):
 class Producer(Model):
     id: Identifier
     discipline: Discipline
+    #: Production calls are expensive but a single transient 429/timeout must
+    #: not burn a whole task attempt.  Three attempts (two retries) is the
+    #: default for newly created rosters; persisted rosters may override it.
+    max_attempts: int = Field(default=3, ge=1, le=MAX_CALL_ATTEMPTS)
 
 
 def default_total_qa() -> Model:
@@ -1304,13 +1353,17 @@ class Calls:
                     attempt -= 1
                     continue
                 if is_retryable_http_error(exc) and attempt < total_attempts:
+                    delay = _retry_delay_seconds(spec, attempt, exc)
                     logger.warning(
-                        "执行 AI 请求第 %s/%s 次失败 [model=%s]: HTTP %s，将重试。",
+                        "执行 AI 请求第 %s/%s 次失败 [model=%s]: HTTP %s，等待 %.2fs 后重试。",
                         attempt,
                         total_attempts,
                         spec.model,
                         exc.code,
+                        delay,
                     )
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 raise OrchestratorError(
                     "ERR_EXEC_AI_PROVIDER",
@@ -1327,13 +1380,17 @@ class Calls:
                 cause = exc.reason if isinstance(exc, URLError) else exc
                 is_timeout = isinstance(cause, TimeoutError)
                 if is_retryable_http_error(exc) and attempt < total_attempts:
+                    delay = _retry_delay_seconds(spec, attempt, exc)
                     logger.warning(
-                        "执行 AI 请求第 %s/%s 次失败 [model=%s]: %s，将重试。",
+                        "执行 AI 请求第 %s/%s 次失败 [model=%s]: %s，等待 %.2fs 后重试。",
                         attempt,
                         total_attempts,
                         spec.model,
                         "timeout" if is_timeout else "connection_error",
+                        delay,
                     )
+                    if delay > 0:
+                        time.sleep(delay)
                     continue
                 if is_timeout:
                     raise OrchestratorError(

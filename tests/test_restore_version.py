@@ -19,6 +19,7 @@ import json
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
@@ -112,7 +113,10 @@ class RestoreFixture(unittest.TestCase):
 
     # -- 落盘 plan 手术：历史 real v1 + 回归 v2 + 组重开 --
     def load_plan(self):
-        with sqlite3.connect(self.rt.service.database) as db:
+        # sqlite3.Connection's context manager only commits/rolls back; it does
+        # not close the handle. On Windows an unclosed handle keeps the DB file
+        # locked past TemporaryDirectory cleanup (WinError 32), so close it.
+        with closing(sqlite3.connect(self.rt.service.database)) as db:
             row = db.execute(
                 "SELECT state FROM execution_plans "
                 "WHERE project_id=? AND spec_version=?",
@@ -120,11 +124,12 @@ class RestoreFixture(unittest.TestCase):
         return json.loads(row[0])
 
     def save_plan(self, plan):
-        with sqlite3.connect(self.rt.service.database) as db:
+        with closing(sqlite3.connect(self.rt.service.database)) as db:
             db.execute(
                 "UPDATE execution_plans SET state=? "
                 "WHERE project_id=? AND spec_version=?",
                 (json.dumps(plan, ensure_ascii=False), PROJECT, SPEC))
+            db.commit()
 
     def plan_item(self, plan=None):
         plan = plan or self.load_plan()

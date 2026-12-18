@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -148,7 +149,7 @@ class TotalStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.executescript(_SCHEMA)
             for table, columns in _MIGRATIONS.items():
                 existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
@@ -182,7 +183,7 @@ class TotalStore:
     # -- total_integration ---------------------------------------------------
 
     def get_integration(self, project_id: str, spec_version: str) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT * FROM total_integration WHERE project_id=? AND spec_version=?",
                 (project_id, spec_version),
@@ -194,7 +195,7 @@ class TotalStore:
     ) -> Dict[str, Any]:
         """Insert the integration row if absent; return the current row either way."""
         now = utc_now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             conn.execute(
                 "INSERT OR IGNORE INTO total_integration"
                 " (project_id, spec_version, state, repo_path, state_revision, created_at, updated_at)"
@@ -242,7 +243,7 @@ class TotalStore:
         if expected_revision is not None:
             sql += " AND state_revision=?"
             params.append(int(expected_revision))
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cursor = conn.execute(sql, params)
             conn.commit()
             changed = cursor.rowcount
@@ -267,7 +268,7 @@ class TotalStore:
     def get_package(
         self, project_id: str, spec_version: str, group_id: str, package_sha256: str
     ) -> Optional[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT * FROM total_packages"
                 " WHERE project_id=? AND spec_version=? AND group_id=? AND package_sha256=?",
@@ -276,7 +277,7 @@ class TotalStore:
         return self._row_dict(row, _PACKAGE_JSON_COLUMNS)
 
     def list_packages(self, project_id: str, spec_version: str) -> List[Dict[str, Any]]:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM total_packages WHERE project_id=? AND spec_version=?"
                 " ORDER BY submitted_at, group_id, package_sha256",
@@ -302,7 +303,7 @@ class TotalStore:
             sql += f" AND status IN ({','.join('?' for _ in statuses)})"
             params.extend(statuses)
         sql += " ORDER BY submitted_at DESC, rowid DESC LIMIT 1"
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             row = conn.execute(sql, params).fetchone()
         return self._row_dict(row, _PACKAGE_JSON_COLUMNS)
 
@@ -337,7 +338,7 @@ class TotalStore:
             _encode(values[name]) if name in _PACKAGE_JSON_COLUMNS else values.get(name)
             for name in columns
         ]
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cursor = conn.execute(
                 f"INSERT OR IGNORE INTO total_packages ({','.join(columns)}) VALUES ({placeholders})",
                 params,
@@ -374,7 +375,7 @@ class TotalStore:
         assignments.append("updated_at=?")
         params.append(utc_now_iso())
         params.extend([project_id, spec_version, group_id, package_sha256])
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cursor = conn.execute(
                 f"UPDATE total_packages SET {', '.join(assignments)}"
                 " WHERE project_id=? AND spec_version=? AND group_id=? AND package_sha256=?",
@@ -404,7 +405,7 @@ class TotalStore:
         source: str = "execution",
     ) -> Dict[str, Any]:
         now = utc_now_iso()
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             cursor = conn.execute(
                 "INSERT INTO total_events (project_id, spec_version, event_type, source, payload, created_at)"
                 " VALUES (?,?,?,?,?,?)",
@@ -426,7 +427,7 @@ class TotalStore:
         self, project_id: str, spec_version: str, *, limit: int = 20
     ) -> List[Dict[str, Any]]:
         """Most recent events first."""
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM total_events WHERE project_id=? AND spec_version=?"
                 " ORDER BY id DESC LIMIT ?",

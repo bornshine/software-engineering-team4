@@ -525,7 +525,16 @@ class TestL3ModelResilience(unittest.TestCase):
 
     def test_l3_autorun_isolates_item_failure_and_retries_recoverably(self) -> None:
         runtime = StandaloneExecutionRuntime(
-            {"state_root": str(self.root / "l3_state"), "execution_templates": [str(XIYOU_TPL)]},
+            {
+                "state_root": str(self.root / "l3_state"),
+                "execution_templates": [str(XIYOU_TPL)],
+                # This test asserts the legacy E8 receive gate semantics. Under
+                # the default owner=execution (e843e4c) submit goes to the total
+                # merger, which rejects the intentionally mock total_qa before
+                # E8 is reached; the orchestrator-owned receive path is what the
+                # test fixtures below patch and assert.
+                "integration_owner": "orchestrator",
+            },
             base_dir=ROOT,
             force_mock=False,
         )
@@ -601,7 +610,7 @@ class TestL3ModelResilience(unittest.TestCase):
         self.assertTrue(first["errors"], first)
         self.assertEqual(first["errors"][0]["action"], "submit")
         self.assertEqual(first["errors"][0]["task_id"], "SYS-001")
-        self.assertEqual(first["errors"][0]["error_code"], "ERR_EXEC_AI_PROVIDER")
+        self.assertEqual(first["errors"][0]["error_code"], "ERR_EXEC_AI_PROVIDER", first["errors"])
         group = runtime.get_snapshot(PROJECT)["groups"][FIRST_PILOT]
         sys_item = group["items"]["SYS-001"]
         self.assertEqual(sys_item["state"], "QUEUED")

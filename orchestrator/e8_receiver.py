@@ -177,6 +177,7 @@ def run_l2_group_reviews(
     is_mock_mode: bool,
     qa_config: Dict[str, Any],
     extra_review_files: Optional[List[str]] = None,
+    previous_l2_reports: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run independent L2 QA for each delivered task, isolating per-task model failures.
 
@@ -195,6 +196,16 @@ def run_l2_group_reviews(
     # v6.3: structured per-task rework feedback so L3 only re-produces the failed
     # subset instead of discarding already-approved items in the same authorization.
     l2_feedback: Dict[str, List[str]] = {}
+    l2_reused: List[str] = []
+    # v6.4: a sibling that already passed L2 in the previous E8 round can be
+    # reused when nothing the reviewer saw changed. The key binds the task's
+    # declared file hashes, its L1 evidence, managed extra files, the QA model
+    # config and mock/real mode. Any mismatch -> rerun the real review.
+    extra_digest: Dict[str, str] = {}
+    for rel in extra_review_files or []:
+        norm_rel = str(rel).replace("\\", "/")
+        if norm_rel and norm_rel not in extra_digest and (workdir / norm_rel).is_file():
+            extra_digest[norm_rel] = compute_file_sha256(workdir / norm_rel)
 
     def _feedback_bucket(tid: str) -> List[str]:
         return l2_feedback.setdefault(tid, [])
@@ -210,6 +221,31 @@ def run_l2_group_reviews(
                 t_files.append(norm_rel)
         t_l1_data = l1_reports.get(tid)
         if not t_l1_data:
+            continue
+        review_key = stable_json_sha256(
+            {
+                "task_id": tid,
+                "files": sorted(
+                    (str(f.get("path") or ""), str(f.get("sha256") or ""))
+                    for f in (artifacts[tid].get("files") or [])
+                    if isinstance(f, dict)
+                ),
+                "l1": t_l1_data,
+                "extra": extra_digest,
+                "qa_config": qa_config or {},
+                "is_mock_mode": bool(is_mock_mode),
+            }
+        )
+        previous_report = (previous_l2_reports or {}).get(tid)
+        if (
+            isinstance(previous_report, dict)
+            and previous_report.get("decision") == "PASS"
+            and previous_report.get("review_key") == review_key
+        ):
+            cached = dict(previous_report)
+            cached["reused"] = True
+            l2_reports[tid] = cached
+            l2_reused.append(tid)
             continue
         try:
             t_ctx = pack_task_context(session, bundle, task)
@@ -248,10 +284,15 @@ def run_l2_group_reviews(
                 "findings": [],
                 "notes": f"L2 QA 模型调用失败：{message}",
                 "error": error_entry,
+                "review_key": review_key,
+                "reused": False,
             }
             logger.warning("E8 L2 QA model call failed [task=%s]: %s", tid, message[:300])
             continue
-        l2_reports[tid] = l2_rep.model_dump(mode="json")
+        report_entry = l2_rep.model_dump(mode="json")
+        report_entry["review_key"] = review_key
+        report_entry["reused"] = False
+        l2_reports[tid] = report_entry
         if l2_rep.decision != "PASS":
             if not l2_rep.findings:
                 l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
@@ -287,6 +328,7 @@ def run_l2_group_reviews(
         "requirement_defects": req_defect_findings,
         "failures": l2_failures,
         "feedback": {tid: msgs for tid, msgs in sorted(l2_feedback.items()) if msgs},
+        "reused_task_ids": sorted(l2_reused),
     }
 
 
@@ -328,6 +370,7 @@ def receive_e8_package(
     is_mock_mode: bool = True,
     require_real_e8: bool = False,
     enforce_deliverable_audit: bool = False,
+    previous_l2_reports: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Import an E8 delivery into an isolated candidate worktree and run L1 + build/smoke + L2 QA.
 
@@ -603,12 +646,14 @@ def receive_e8_package(
                 is_mock_mode=is_mock_mode,
                 qa_config=qa_config or {},
                 extra_review_files=review_extra_files,
+                previous_l2_reports=previous_l2_reports,
             )
             l2_reports = l2_review["reports"]
             l2_errors = l2_review["errors"]
             req_defect_findings = l2_review["requirement_defects"]
             l2_failures = l2_review["failures"]
             l2_feedback = l2_review.get("feedback") or {}
+            l2_reused_task_ids = list(l2_review.get("reused_task_ids") or [])
             failed_task_ids = sorted(l2_feedback)
 
             if req_defect_findings:
@@ -622,6 +667,7 @@ def receive_e8_package(
                     "requirement_defects": req_defect_findings,
                     "l1_reports": l1_reports,
                     "l2_reports": l2_reports,
+                    "reused_task_ids": l2_reused_task_ids,
                     "build_smoke": bs_rec.model_dump(mode="json"),
                     "check_version": TREE_CHECK_VERSION,
                 }
@@ -640,6 +686,7 @@ def receive_e8_package(
                     {
                         "l2_errors": l2_errors,
                         "l2_reports": l2_reports,
+                        "reused_task_ids": l2_reused_task_ids,
                         "l2_failures": l2_failures,
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
@@ -661,6 +708,7 @@ def receive_e8_package(
                     {
                         "l2_failures": failures,
                         "l2_reports": l2_reports,
+                        "reused_task_ids": l2_reused_task_ids,
                         "l2_errors": l2_errors,
                         "l2_feedback": l2_feedback,
                         "failed_task_ids": failed_task_ids,
@@ -716,6 +764,7 @@ def receive_e8_package(
                 "verification": checks,
                 "l1_reports": l1_reports,
                 "l2_reports": l2_reports,
+                "reused_task_ids": l2_reused_task_ids,
                 "build_smoke": bs_rec.model_dump(mode="json"),
                 "build_smoke_log_path": bs_log,
                 "deliverable_audit": deliverable_audit,
