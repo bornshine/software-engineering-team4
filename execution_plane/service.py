@@ -2225,6 +2225,10 @@ class ExecutionService:
             "can_dispatch": any(entry["can_dispatch"] for entry in entries),
             "dispatch_blocker": dispatch_blocker(session),
             "mutable": bool(mutable),
+            # R-01 链式自动推进的组间安全闸门（只读投影；暂停/撤销仍由既有命令写入）。
+            "paused": bool((plan or {}).get("paused_by_orchestrator")),
+            "pause_reason": (plan or {}).get("pause_reason"),
+            "authorization_revoked": bool((plan or {}).get("revoked")),
             "last_event_seq": cursor,
             "group": to_show[0] if to_show else None,
             "groups": {group["group_id"]: group for group in to_show},

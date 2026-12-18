@@ -52,6 +52,16 @@ from .service import ExecutionService
 logger = logging.getLogger("execution_plane.server")
 _DISCONNECT_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 _AUTORUN_LOCK_REGISTRY_GUARD = threading.Lock()
+# R-01 跨组链式自动推进的默认终态/重放缓存上限（详见 docs/r01_autorun_chain.md）。
+# 链式自动推进只把「已激活」视为可继续的终态；TECH_ACCEPTED / DELIVERED 仍处于
+# 人工激活门或 L2 交接边界，TECH_REJECTED 是失败终态，均不可配置为可继续终态。
+_AUTORUN_CHAIN_TERMINAL_STATUSES = ("MILESTONE_ACTIVE",)
+_AUTORUN_CHAIN_REPLAY_LIMIT = 64
+
+
+def _autorun_chain_clock() -> float:
+    """单调时钟（秒）。测试可替换本函数以验证时间预算。"""
+    return time.monotonic()
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_MAP = {
@@ -256,6 +266,7 @@ class StandaloneExecutionRuntime:
         self._pending_total_events = []
         self._lock = threading.RLock()
         self._autorun_locks: Dict[str, threading.Lock] = {}
+        self._autorun_chain_replays: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._sessions: Dict[str, SessionState] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
@@ -562,6 +573,149 @@ class StandaloneExecutionRuntime:
                 return min(value, 32)
         return 4
 
+    def _autorun_chain_policy(
+        self,
+        *,
+        max_groups: Optional[Any] = None,
+        max_errors: Optional[Any] = None,
+        max_duration_sec: Optional[Any] = None,
+        approve_pending: Optional[bool] = None,
+        max_workers: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """解析 R-01 跨组链式自动推进的保守策略（默认不越过任何人工门）。
+
+        - max_groups（默认 3）：单次调用最多开始驱动多少个组（含失败组）。
+        - max_errors（默认 1）：累计失败/错误熔断阈值；默认首个错误即停。
+        - max_duration_sec（默认 1800；0 表示不限）：组间检查的总时长预算。
+        - allowed_integration_owners（默认 execution/orchestrator）：不在其中则
+          以 unsupported_owner 拒绝推进。
+        - terminal_statuses（默认各 owner 仅 MILESTONE_ACTIVE）：只有到达本 owner
+          允许终态的组才自动继续；TECH_REJECTED 永远熔断，不可配为终态。
+        - approve_pending 复用 `_autorun_auto_approve`：默认关闭，仅显式请求、
+          显式配置或环境变量授权时开启，并保留真实 approval_source 审计。
+
+        配置读取顺序：显式参数 > config["execution_autorun_chain"][key] >
+        config["execution_autorun_chain_<key>"] > 对应环境变量（仅数值项）> 默认。
+        策略不合法时抛 OrchestratorError(ERR_SCHEMA_INVALID)，不会静默放宽。
+        """
+        cfg = self.config if isinstance(self.config, dict) else {}
+        section = cfg.get("execution_autorun_chain")
+        section = section if isinstance(section, dict) else {}
+
+        def _pick(key: str, explicit: Any, env: Optional[str] = None) -> Any:
+            if explicit is not None:
+                return explicit
+            raw = section.get(key)
+            if raw is not None:
+                return raw
+            top = cfg.get(f"execution_autorun_chain_{key}")
+            if top is not None:
+                return top
+            if env:
+                env_raw = os.environ.get(env)
+                if env_raw is not None:
+                    return env_raw
+            return None
+
+        def _as_int(raw: Any, name: str, minimum: int) -> int:
+            if isinstance(raw, bool) or raw is None:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", f"{name} 必须为整数（>= {minimum}）。")
+            try:
+                value = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", f"{name} 必须为整数（>= {minimum}）。") from exc
+            if isinstance(raw, float) and raw != value:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", f"{name} 必须为整数（>= {minimum}）。")
+            if value < minimum:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", f"{name} 必须 >= {minimum}。")
+            return value
+
+        raw_groups = _pick("max_groups", max_groups, "SE_EXEC_AUTORUN_CHAIN_MAX_GROUPS")
+        groups_value = 3 if raw_groups is None else _as_int(raw_groups, "max_groups", 1)
+        raw_errors = _pick("max_errors", max_errors, "SE_EXEC_AUTORUN_CHAIN_MAX_ERRORS")
+        errors_value = 1 if raw_errors is None else _as_int(raw_errors, "max_errors", 1)
+        raw_duration = _pick("max_duration_sec", max_duration_sec, "SE_EXEC_AUTORUN_CHAIN_MAX_DURATION_SEC")
+        if raw_duration is None:
+            duration_value = 1800.0
+        else:
+            if isinstance(raw_duration, bool):
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "max_duration_sec 必须为 >= 0 的数值（0 表示不限）。")
+            try:
+                duration_value = float(raw_duration)
+            except (TypeError, ValueError) as exc:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "max_duration_sec 必须为 >= 0 的数值（0 表示不限）。") from exc
+            if not (duration_value == duration_value) or duration_value in (float("inf"), float("-inf")) or duration_value < 0:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "max_duration_sec 必须为 >= 0 的有限数值（0 表示不限）。")
+
+        raw_owners = section.get(
+            "allowed_integration_owners",
+            cfg.get("execution_autorun_chain_allowed_integration_owners"),
+        )
+        if raw_owners is None:
+            owners = ["execution", "orchestrator"]
+        else:
+            if isinstance(raw_owners, str):
+                raw_owners = [part.strip() for part in raw_owners.split(",") if part.strip()]
+            if not isinstance(raw_owners, (list, tuple)) or not raw_owners:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "allowed_integration_owners 必须为非空列表。")
+            owners = []
+            for item in raw_owners:
+                if not isinstance(item, str) or item not in ("execution", "orchestrator"):
+                    raise OrchestratorError(
+                        "ERR_SCHEMA_INVALID", "allowed_integration_owners 仅支持 execution/orchestrator。")
+                if item not in owners:
+                    owners.append(item)
+
+        default_terminal = {"execution": ["MILESTONE_ACTIVE"], "orchestrator": ["MILESTONE_ACTIVE"]}
+        raw_terminal = section.get(
+            "terminal_statuses",
+            cfg.get("execution_autorun_chain_terminal_statuses"),
+        )
+        if raw_terminal is None:
+            terminal = {key: list(value) for key, value in default_terminal.items()}
+        elif isinstance(raw_terminal, (list, tuple)):
+            terminal = {key: list(raw_terminal) for key in ("execution", "orchestrator")}
+        elif isinstance(raw_terminal, dict):
+            unknown_owners = [key for key in raw_terminal if key not in ("execution", "orchestrator")]
+            if unknown_owners:
+                raise OrchestratorError(
+                    "ERR_SCHEMA_INVALID",
+                    f"terminal_statuses 含未知 owner：{', '.join(map(str, unknown_owners))}。")
+            terminal = {
+                key: list(raw_terminal.get(key, default_terminal[key]))
+                for key in ("execution", "orchestrator")
+            }
+        else:
+            raise OrchestratorError(
+                "ERR_SCHEMA_INVALID", "terminal_statuses 必须为 owner->状态列表 的映射或状态列表。")
+        for owner_key, statuses in terminal.items():
+            if not isinstance(statuses, (list, tuple)) or not statuses:
+                raise OrchestratorError(
+                    "ERR_SCHEMA_INVALID", f"terminal_statuses[{owner_key}] 必须为非空状态列表。")
+            for status in statuses:
+                if status not in _AUTORUN_CHAIN_TERMINAL_STATUSES:
+                    raise OrchestratorError(
+                        "ERR_SCHEMA_INVALID",
+                        f"terminal_statuses[{owner_key}] 含不支持的状态 {status!r}；"
+                        f"仅允许 {', '.join(_AUTORUN_CHAIN_TERMINAL_STATUSES)}（TECH_REJECTED 永远熔断）。")
+            if len(set(statuses)) != len(statuses):
+                raise OrchestratorError(
+                    "ERR_SCHEMA_INVALID", f"terminal_statuses[{owner_key}] 不可含重复状态。")
+            terminal[owner_key] = list(statuses)
+
+        approved, approval_source = self._autorun_auto_approve(approve_pending)
+        workers = self._autorun_max_workers(max_workers)
+        return {
+            "max_groups": groups_value,
+            "max_errors": errors_value,
+            "max_duration_sec": duration_value,
+            "allowed_integration_owners": owners,
+            "terminal_statuses": terminal,
+            "approve_pending": approved,
+            "approval_source": approval_source,
+            "max_workers": workers,
+        }
+
     def _autorun_discipline_caps(self, project_id: str, workers: int) -> Optional[Dict[str, int]]:
         """返回每个工种生产者池可并发 submit 的上限；无生产者锁约束（mock/假服务）时返回 None。
 
@@ -836,6 +990,48 @@ class StandaloneExecutionRuntime:
                 allow_live=allow_live,
                 max_workers=max_workers,
                 reset_retries=reset_retries,
+            )
+
+    def autorun_chain(
+        self,
+        project_id: str,
+        *,
+        max_groups: Optional[Any] = None,
+        max_errors: Optional[Any] = None,
+        max_duration_sec: Optional[Any] = None,
+        approve_pending: Optional[bool] = None,
+        allow_live: bool = True,
+        max_workers: Optional[int] = None,
+        command_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """R-01：显式、可审计、可停止的跨组链式自动推进（opt-in）。
+
+        与 `autorun_group` 的区别：按执行计划顺序，从第一个已授权/就绪组开始，
+        收尾后继续驱动下一可推进组，直到所有计划组到达允许终态或触发停因。
+        单组 `autorun_group` 的默认行为不变；本方法只编排既有单组实现，不重写
+        单组执行，也不越过 L2 人工抽检/激活门。同一项目同一时刻只允许一个
+        驱动（复用项目锁），故一次只有一个组处于活动推进。
+
+        幂等：提供 command_id 时，同一 (project_id, command_id) 重送返回首次
+        结果（replayed=True）且不重复授权/交付；不提供时仅依赖状态幂等——
+        已到终态的组、待人工门/激活/拒收/暂停/撤销状态不会产生新的授权或交付。
+        重放缓存仅驻留进程内（最多 64 条）；进程重启后用新 command_id 重试即可，
+        状态幂等仍保证不会重复授权或交付。策略与返回结构见 docs/r01_autorun_chain.md。
+        """
+        if command_id is not None:
+            if not isinstance(command_id, str) or not command_id.strip() or len(command_id) > 200:
+                raise OrchestratorError("ERR_SCHEMA_INVALID", "command_id 必须为非空字符串（<=200 字符）。")
+            command_id = command_id.strip()
+        with self._autorun_project_lock(project_id):
+            return self._autorun_chain_impl(
+                project_id,
+                max_groups=max_groups,
+                max_errors=max_errors,
+                max_duration_sec=max_duration_sec,
+                approve_pending=approve_pending,
+                allow_live=allow_live,
+                max_workers=max_workers,
+                command_id=command_id,
             )
 
     def _autorun_group_impl(
@@ -1481,6 +1677,480 @@ class StandaloneExecutionRuntime:
             "stopped_reason": stopped_reason,
         }
 
+    def _autorun_chain_impl(
+        self,
+        project_id: str,
+        *,
+        max_groups: Optional[Any] = None,
+        max_errors: Optional[Any] = None,
+        max_duration_sec: Optional[Any] = None,
+        approve_pending: Optional[bool] = None,
+        allow_live: bool = True,
+        max_workers: Optional[int] = None,
+        command_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """R-01 链式自动推进实现；调用方必须已持有 `_autorun_project_lock`。
+
+        只编排既有 `_autorun_group_impl`：每个组仍走 dispatch -> claim -> submit
+        -> (可选 approve) -> candidate -> deliver -> receive 的原路径与全部安全
+        控制（暂停/撤销闸门、幂等 command_id、写域、审计）。本函数仅负责：
+        组间预算/错误熔断、按 owner 终态决定是否继续、遇到人工门/激活门/拒收
+        立即停止，以及把结果整理成可恢复的结构化记录。
+        """
+        from uuid import uuid4
+
+        cache = getattr(self, "_autorun_chain_replays", None)
+        replay_key = (project_id, command_id) if command_id else None
+        if replay_key is not None and isinstance(cache, dict) and replay_key in cache:
+            cached = cache[replay_key]
+            return {**json.loads(json.dumps(cached)), "replayed": True}
+
+        policy = self._autorun_chain_policy(
+            max_groups=max_groups,
+            max_errors=max_errors,
+            max_duration_sec=max_duration_sec,
+            approve_pending=approve_pending,
+            max_workers=max_workers,
+        )
+        limit_groups = policy["max_groups"]
+        limit_errors = policy["max_errors"]
+        limit_duration = policy["max_duration_sec"]
+        allowed_owners = policy["allowed_integration_owners"]
+        terminal_map = policy["terminal_statuses"]
+        workers = policy["max_workers"]
+        started_wall = time.time()
+        started_clock = _autorun_chain_clock()
+        groups_out: List[Dict[str, Any]] = []
+        all_steps: List[Dict[str, Any]] = []
+        all_errors: List[Dict[str, Any]] = []
+        attempted: set[str] = set()
+        groups_driven = 0
+        error_count = 0
+        stop_code: Optional[str] = None
+        stop_detail: Optional[str] = None
+        owner: Optional[str] = None
+        snap: Optional[Dict[str, Any]] = None
+
+        def _iso(ts: float) -> str:
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+        def _stop(code: str, detail: str) -> None:
+            nonlocal stop_code, stop_detail
+            if stop_code is None:
+                stop_code, stop_detail = code, detail
+
+        def _exc_entry(action_name: str, exc: BaseException, gid: Optional[str]) -> Dict[str, Any]:
+            error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
+            message = exc.message if isinstance(exc, OrchestratorError) else str(exc)
+            entry: Dict[str, Any] = {"action": action_name, "error_code": error_code, "message": message}
+            if gid:
+                entry["group_id"] = gid
+            if isinstance(exc, OrchestratorError) and exc.details:
+                entry["details"] = exc.details
+            return entry
+
+        def _ids(values: Any) -> List[str]:
+            out: List[str] = []
+            for value in values or []:
+                if isinstance(value, dict):
+                    for key in ("group_id", "milestone_id", "block_id", "task_id", "reason", "code", "message"):
+                        if value.get(key):
+                            out.append(str(value[key]))
+                            break
+                    else:
+                        out.append(json.dumps(value, ensure_ascii=False, sort_keys=True)[:80])
+                else:
+                    out.append(str(value))
+            return out
+
+        def _pending_items(grp: Dict[str, Any]) -> List[str]:
+            return sorted(
+                tid for tid, item in (grp.get("items") or {}).items()
+                if item.get("state") == "PENDING_GOD"
+                or (item.get("state") == "WAITING_DISPOSITION" and item.get("blocking"))
+            )
+
+        def _delivery_gate(grp: Dict[str, Any], owner_name: str) -> Tuple[str, Optional[str], Optional[str]]:
+            """按 owner/终态策略判定一个已派发组能否继续（R-01 策略核心）。"""
+            gid = grp.get("group_id")
+            status = (grp.get("delivery") or {}).get("status")
+            terminal = terminal_map.get(owner_name, [])
+            if status in terminal:
+                return "completed", None, None
+            if status == "TECH_REJECTED":
+                return "tech_rejected", "tech_rejected", (
+                    f"组 {gid} 总合流退回 TECH_REJECTED；链式立即熔断，不再派发后续组，等待返工或人工裁决。")
+            if status == "TECH_ACCEPTED":
+                return "waiting_activation", "waiting_activation", (
+                    f"组 {gid} 技术验收通过（TECH_ACCEPTED）但尚未激活为 MILESTONE_ACTIVE，"
+                    "等待人工批准/激活门；链式不自动过门，也不派发依赖其激活的下游组。")
+            if status == "MILESTONE_ACTIVE":
+                return "terminal_status_not_allowed", "terminal_status_not_allowed", (
+                    f"组 {gid} 已达到 MILESTONE_ACTIVE，但当前策略 terminal_statuses 未允许继续推进。")
+            if status == "DELIVERED":
+                if owner_name == "execution":
+                    if grp.get("mutable"):
+                        return "resumable", None, None
+                    return "error", "error", (
+                        f"组 {gid} 已交付（DELIVERED）但未到达允许终态且已不可变，无法继续推进。")
+                return "waiting_activation", "waiting_activation", (
+                    f"组 {gid} 已交付（DELIVERED）；integration_owner={owner_name} 时由编排层/L2 负责合流与激活，"
+                    "链式在 L2 激活门/跨层边界停下，不伪造跨组闭环。")
+            if status:
+                return "error", "error", f"组 {gid} 交付状态 {status} 未被链式策略识别，停止。"
+            # 总合流退回（TECH_REJECTED）后服务端会清空 delivery/candidate 并把子项置为
+            # REJECTED_BY_GOD 等待返工/上帝裁决；拒收事实保留在 last_total_rejection。
+            # 这是显式的失败终态，链式必须熔断，不能把空 delivery 当作“未开始”继续空转。
+            last_rejection = grp.get("last_total_rejection")
+            if isinstance(last_rejection, dict) and not grp.get("candidate") and not status:
+                failure = last_rejection.get("failure") if isinstance(last_rejection.get("failure"), dict) else {}
+                reason = str(failure.get("detail") or last_rejection.get("status") or "等待返工或人工裁决")
+                code = str(failure.get("code") or "TOTAL_MERGE_REJECTED")
+                return "tech_rejected", "tech_rejected", (
+                    f"组 {gid} 总合流退回 TECH_REJECTED（{code}：{reason}）；"
+                    "链式立即熔断，不再派发后续组，等待返工或人工裁决。")
+            pending = _pending_items(grp)
+            if pending:
+                return "waiting_manual_approval", "waiting_manual_approval", (
+                    f"组 {gid} 存在待人工审批/处置子项：{', '.join(pending)}"
+                    "（自动审批未显式授权）；链式停住，不越过人工门。")
+            return "incomplete", None, None
+
+        try:
+            while True:
+                snap = self.get_snapshot(project_id)
+                owner = snap.get("integration_owner") or getattr(getattr(self, "service", None), "integration_owner", None)
+                plan = snap.get("plan") or {}
+                entries = plan.get("groups") or []
+                groups = snap.get("groups") or {}
+
+                # 0) 安全闸门：暂停/撤销/未授权 owner 在每次驱动前都检查（含组间）。
+                if snap.get("paused"):
+                    _stop("paused", "项目已被暂停（paused_by_orchestrator），链式停止；恢复后可用新的 command_id 继续。")
+                    break
+                if snap.get("authorization_revoked"):
+                    _stop("authorization_revoked", "项目授权已被撤销（revoked），链式立即停止；不自动重新授权或派发。")
+                    break
+                if owner not in allowed_owners:
+                    _stop(
+                        "unsupported_owner",
+                        f"integration_owner={owner!r} 不在 allowed_integration_owners={allowed_owners} 中，链式拒绝推进。",
+                    )
+                    break
+
+                # 1) 预检已派发组：允许终态跳过；遇到拒收/激活门/不允许终态/错误则停。
+                gate_stop: Optional[Tuple[str, str]] = None
+                resumable_gid: Optional[str] = None
+                for entry in entries:
+                    gid = entry.get("group_id")
+                    grp = groups.get(gid)
+                    if not grp:
+                        continue
+                    outcome, code, detail = _delivery_gate(grp, owner)
+                    if outcome in ("completed", "incomplete"):
+                        continue
+                    if outcome == "resumable":
+                        if resumable_gid is None:
+                            resumable_gid = gid
+                        continue
+                    gate_stop = (code or "error", detail or f"组 {gid} 状态异常。")
+                    break
+                if gate_stop is not None:
+                    _stop(*gate_stop)
+                    break
+
+                # 2) 选下一组：先续跑遗留 DELIVERED（execution owner 的 receive 重试），
+                #    再按计划顺序选第一个 can_dispatch 的未派发就绪组；一次只推进一个组。
+                candidate_gid: Optional[str] = None
+                candidate_mode: Optional[str] = None
+                if resumable_gid is not None and resumable_gid not in attempted:
+                    candidate_gid, candidate_mode = resumable_gid, "resume"
+                if candidate_gid is None:
+                    for entry in entries:
+                        gid = entry.get("group_id")
+                        if not gid or gid in groups or gid in attempted:
+                            continue
+                        if entry.get("can_dispatch"):
+                            candidate_gid, candidate_mode = gid, "dispatch"
+                            break
+                if candidate_gid is None:
+                    if resumable_gid is not None and resumable_gid in attempted:
+                        _stop(
+                            "error",
+                            f"组 {resumable_gid} 本次已重试总合流但仍停留在 DELIVERED，链式停止以免死循环。",
+                        )
+                    break
+
+                # 3) 预算（组间检查）：时间预算与组数预算都只在还有可推进组时触发。
+                if limit_duration > 0 and (_autorun_chain_clock() - started_clock) >= limit_duration:
+                    _stop(
+                        "budget_exhausted",
+                        f"已达到时长预算 max_duration_sec={limit_duration}，下一候选组 {candidate_gid} 未推进；"
+                        "可用新的 command_id 继续。",
+                    )
+                    break
+                if groups_driven >= limit_groups:
+                    _stop(
+                        "max_groups_exceeded",
+                        f"已达到组数预算 max_groups={limit_groups}，下一候选组 {candidate_gid} 未推进；"
+                        "可用新的 command_id 或提高预算继续。",
+                    )
+                    break
+
+                gid = candidate_gid
+                attempted.add(gid)
+                groups_driven += 1
+                group_record: Dict[str, Any] = {
+                    "sequence": len(groups_out) + 1,
+                    "group_id": gid,
+                    "mode": candidate_mode,
+                    "outcome": "error",
+                    "delivery_status": None,
+                    "steps": [],
+                    "errors": [],
+                    "stopped_reason": None,
+                    "delivered": False,
+                }
+                res: Dict[str, Any] = {"steps": [], "errors": [], "stopped_reason": None, "delivered": False}
+                dispatch_failed = False
+                if candidate_mode == "dispatch":
+                    try:
+                        self.apply_command(
+                            project_id,
+                            "dispatch",
+                            {
+                                "spec_version": snap["spec_version"],
+                                "group_id": gid,
+                                "plan_revision": snap["plan"]["revision_seq"],
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                    except Exception as exc:
+                        entry_err = _exc_entry("dispatch", exc, gid)
+                        res = {"steps": [], "errors": [entry_err], "stopped_reason": f"派发失败：{entry_err['message']}",
+                               "delivered": False}
+                        dispatch_failed = True
+                if not dispatch_failed:
+                    try:
+                        # 原样传 approve_pending，让单组实现重新解析并保留真实 approval_source 审计。
+                        res = self._autorun_group_impl(
+                            project_id,
+                            group_id=gid,
+                            approve_pending=approve_pending,
+                            allow_live=allow_live,
+                            max_workers=workers,
+                            reset_retries=False,
+                        )
+                    except Exception as exc:
+                        entry_err = _exc_entry("autorun_group", exc, gid)
+                        res = {"steps": [], "errors": [entry_err],
+                               "stopped_reason": f"执行组异常：{entry_err['message']}", "delivered": False}
+
+                # 以权威快照重新读取该组终态，不信任单组返回的 delivered 布尔（拒收也 delivered=True）。
+                snap = self.get_snapshot(project_id)
+                grp = (snap.get("groups") or {}).get(gid) or {}
+                raw_steps = list(res.get("steps") or [])
+                for st in raw_steps:
+                    item = dict(st)
+                    item.setdefault("group_id", gid)
+                    group_record["steps"].append(item)
+                    all_steps.append(item)
+                raw_errors: List[Dict[str, Any]] = []
+                for err_item in res.get("errors") or []:
+                    item = dict(err_item)
+                    item.setdefault("group_id", gid)
+                    raw_errors.append(item)
+                all_errors.extend(raw_errors)
+                group_record["errors"] = raw_errors
+                legacy_stop = res.get("stopped_reason")
+                group_record["stopped_reason"] = legacy_stop
+                group_record["delivered"] = bool(res.get("delivered"))
+                delivery_status = ((grp.get("delivery") or {}).get("status")) if grp else None
+                group_record["delivery_status"] = delivery_status
+
+                if grp:
+                    outcome, code, detail = _delivery_gate(grp, owner)
+                else:
+                    outcome, code, detail = "error", "error", f"组 {gid} 未出现在执行计划中（dispatch 可能失败）。"
+                if outcome == "resumable":
+                    outcome, code, detail = "error", "error", (
+                        f"组 {gid} 仍停留在 DELIVERED，未能在本次调用内完成总合流，链式停止。")
+                if outcome == "incomplete":
+                    if raw_errors:
+                        outcome, code, detail = "error", "error", (
+                            f"组 {gid} 未完成交付：{legacy_stop or '存在执行错误'}（errors={len(raw_errors)}）。")
+                    elif legacy_stop:
+                        # 例如子项连续失败达到自动重试上限（等待人工/G2 介入）——按错误熔断，
+                        # 不伪称人工审批门；待批件已由 _delivery_gate 归为 waiting_manual_approval。
+                        outcome, code, detail = "error", "error", f"组 {gid} 未完成交付：{legacy_stop}"
+                    else:
+                        outcome, code, detail = "error", "error", f"组 {gid} 未完成交付且无明确停因，链式停止以免空转。"
+
+                error_count += len(raw_errors)
+                if outcome == "error" and not raw_errors:
+                    error_count += 1
+                group_record["outcome"] = outcome
+                if outcome == "tech_rejected" and isinstance(grp.get("last_total_rejection"), dict):
+                    # 结构化保留拒收原因（code/detail/evidence/package_sha256），便于调用方恢复与审计。
+                    group_record["rejection"] = grp["last_total_rejection"]
+                if outcome != "completed" and not group_record["stopped_reason"]:
+                    group_record["stopped_reason"] = detail
+                groups_out.append(group_record)
+
+                if outcome == "error":
+                    if error_count >= limit_errors:
+                        _stop(
+                            "error",
+                            f"累计错误达到熔断阈值 max_errors={limit_errors}（累计 {error_count} 个）；"
+                            f"最后错误组 {gid}：{detail}",
+                        )
+                        break
+                    continue
+                if outcome != "completed":
+                    _stop(code or outcome, detail or f"组 {gid} 停在 {outcome}。")
+                    break
+                # 组到达允许终态；若过程中累计错误已达阈值，先熔断再考虑下一组。
+                if error_count >= limit_errors:
+                    _stop(
+                        "error",
+                        f"组 {gid} 已到允许终态，但累计错误达到熔断阈值 max_errors={limit_errors}"
+                        f"（累计 {error_count} 个），停止推进下一组。",
+                    )
+                    break
+        except Exception as exc:
+            entry_err = _exc_entry("autorun_chain", exc, None)
+            all_errors.append(entry_err)
+            error_count += 1
+            _stop("error", f"链式推进异常中止：{entry_err['message']}")
+
+        try:
+            snap = self.get_snapshot(project_id)
+        except Exception as exc:
+            if stop_code is None:
+                entry_err = _exc_entry("snapshot", exc, None)
+                all_errors.append(entry_err)
+                error_count += 1
+                _stop("error", f"无法读取最终快照：{entry_err['message']}")
+            if snap is None:
+                snap = {"project_id": project_id, "spec_version": "", "groups": {}, "plan": {"groups": []}}
+
+        if stop_code is None:
+            entries = (snap.get("plan") or {}).get("groups") or []
+            groups = snap.get("groups") or {}
+            owner_now = snap.get("integration_owner") or owner
+            owner_terminal = set(terminal_map.get(owner_now or "", []))
+            remaining: List[Dict[str, Any]] = []
+            for entry in entries:
+                gid = entry.get("group_id")
+                grp = groups.get(gid)
+                if grp is None:
+                    remaining.append({"group_id": gid, "entry": entry})
+                    continue
+                status = (grp.get("delivery") or {}).get("status")
+                if status in owner_terminal or status == "TECH_REJECTED":
+                    continue
+                remaining.append({"group_id": gid, "entry": entry, "grp": grp})
+            error_records = [rec for rec in groups_out if rec.get("outcome") == "error"]
+            if not entries and not groups:
+                plan_error = (snap.get("plan") or {}).get("error")
+                _stop(
+                    "dependency_blocked",
+                    "没有可推进的执行计划（plan 为空" + (f"：{plan_error}" if plan_error else "") + "）。",
+                )
+            elif not remaining:
+                if error_records:
+                    last_err = error_records[-1]
+                    _stop(
+                        "error",
+                        f"链式推进结束：前面组出现错误（最后错误组 {last_err.get('group_id')}），详见 errors/groups。",
+                    )
+                else:
+                    _stop(
+                        "completed",
+                        f"链式推进完成：共驱动 {groups_driven} 组、累计 {len(all_steps)} 步，"
+                        "所有计划组均已达到允许终态。",
+                    )
+            elif error_records:
+                last_err = error_records[-1]
+                _stop(
+                    "error",
+                    f"链式推进结束：存在错误组（最后错误组 {last_err.get('group_id')}），"
+                    f"且仍有 {len(remaining)} 个组未推进。",
+                )
+            else:
+                parts: List[str] = []
+                for item in remaining:
+                    gid = item["group_id"]
+                    entry = item["entry"]
+                    grp = item.get("grp") or {}
+                    bits: List[str] = []
+                    blockers = entry.get("blockers") or grp.get("blockers") or []
+                    if blockers:
+                        bits.append("blockers=" + ",".join(_ids(blockers)))
+                    if entry.get("freeze_reasons"):
+                        bits.append("freeze=" + ",".join(_ids(entry.get("freeze_reasons"))))
+                    if entry.get("capacity_wait"):
+                        bits.append("capacity_wait=" + ",".join(_ids(entry.get("capacity_wait"))))
+                    if entry.get("ownership_blocker"):
+                        bits.append("ownership_blocked")
+                    if grp.get("delivery") and not bits:
+                        bits.append(f"delivery={((grp.get('delivery') or {}).get('status'))}")
+                    if not bits:
+                        bits.append(f"status={entry.get('status')}")
+                    parts.append(f"{gid}[{'; '.join(bits)}]")
+                dispatch_blocker_text = snap.get("dispatch_blocker")
+                if isinstance(dispatch_blocker_text, dict):
+                    parts.append("dispatch_blocker=" + str(
+                        dispatch_blocker_text.get("message") or dispatch_blocker_text.get("code") or dispatch_blocker_text))
+                elif dispatch_blocker_text:
+                    parts.append(f"dispatch_blocker={dispatch_blocker_text}")
+                _stop(
+                    "dependency_blocked",
+                    "剩余组暂不可推进（依赖未解锁/被冻结/容量或归属受阻）：" + "；".join(parts),
+                )
+
+        finished_wall = time.time()
+        elapsed = max(0.0, _autorun_chain_clock() - started_clock)
+        result: Dict[str, Any] = {
+            "project_id": project_id,
+            "command_id": command_id,
+            "status": stop_code,
+            "completed": stop_code == "completed",
+            "stopped_reason": stop_code,
+            "stop_detail": stop_detail,
+            "policy": policy,
+            "budget": {
+                "max_groups": limit_groups,
+                "groups_driven": groups_driven,
+                "max_errors": limit_errors,
+                "errors": error_count,
+                "max_duration_sec": limit_duration,
+                "elapsed_sec": round(elapsed, 3),
+            },
+            "groups": groups_out,
+            "steps": all_steps,
+            "errors": all_errors,
+            # 整链语义：只有所有已派发组都到达允许终态（status=completed）才为 True；
+            # 中途被人工门/激活门/拒收/错误/预算截停时，即使前面的组已交付也为 False。
+            "delivered": stop_code == "completed",
+            "replayed": False,
+            "started_at": _iso(started_wall),
+            "finished_at": _iso(finished_wall),
+            "snapshot": snap,
+        }
+        if replay_key is not None:
+            if not isinstance(cache, dict):
+                cache = {}
+                self._autorun_chain_replays = cache
+            cache[replay_key] = json.loads(json.dumps(result))
+            while len(cache) > _AUTORUN_CHAIN_REPLAY_LIMIT:
+                oldest = next(iter(cache))
+                if oldest == replay_key:
+                    break
+                cache.pop(oldest, None)
+        return result
+
     def list_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:
         with self._lock:
             session, _ = self._require_project(project_id)
@@ -1970,6 +2640,22 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     allow_live=allow_live,
                     max_workers=body.get("max_workers"),
                     reset_retries=bool(body.get("reset_retries", False)),
+                )
+                self._send_json(200, res)
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun_chain", path)
+            if m:
+                allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
+                res = rt.autorun_chain(
+                    m.group(1),
+                    max_groups=body.get("max_groups"),
+                    max_errors=body.get("max_errors"),
+                    max_duration_sec=body.get("max_duration_sec"),
+                    approve_pending=body.get("approve_pending"),
+                    allow_live=allow_live,
+                    max_workers=body.get("max_workers"),
+                    command_id=body.get("command_id"),
                 )
                 self._send_json(200, res)
                 return
