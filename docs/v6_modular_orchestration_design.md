@@ -1391,3 +1391,36 @@ R-04 针对 17.2.3 初版只把产物、L1、extra、`qa_config`、`is_mock_mode
 - 已有相关回归（本分支实测）：`tests.test_v64_l3_selective_rework tests.test_v64_l3_retry tests.test_l3_review_rework tests.test_fix412_g4 tests.test_v64_l3_repair_turn tests.test_bootstrap_skeleton_review tests.test_review_excerpt_feedback` → `Ran 83 tests in 42.981s` → `OK`。`tests.test_autorun_parallel tests.test_fix412_g1 tests.test_fix412_g2 tests.test_fix412_g3 tests.test_l2_l3_model_resilience tests.test_contract_parity_and_rework tests.test_restore_version` → `Ran 58 tests in 93.169s`，其中 `test_autorun_parallel.TestAutorunParallelRealService` 2 项失败为基线 `48f94df` 已存在的旧问题（live 模式下 mock `total_qa` 触发 `TOTAL_QA_CONFIG_UNAVAILABLE`，已在干净基线归档单独复跑确认同样失败），其余 56 项通过。
 - 回归批 C（执行层 AI/主流程/引导/远程/选择性返工/写域等）：`tests.test_execution_ai tests.test_execution_pilot tests.test_execution_remote tests.test_mock_e2e_flow tests.test_v63_selective_rework tests.test_mock_release_semantics tests.test_no_false_green tests.test_l1_robustness tests.test_program_escalation tests.test_write_scope_guard tests.test_materialize_tolerance tests.test_fix412_g1` → `Ran 108 tests in 208.201s`，1 项失败为 `test_write_scope_guard.WriteScopeGuardTests.test_all_in_scope_batch_still_materializes`（Windows 下 `landed_files()` 返回反斜杠路径与 POSIX 期望不符），已在基线 `48f94df` 归档上单跑复现同样失败，属既有平台问题；其余 107 项通过。
 - 限制：全部为本地虚拟测试/fake 模型，不调用真实外部 API。
+
+## 19. v6.5：R-01～R-06 收口、集成验证与联合虚拟测试（`new-SE`，基线 `48f94df`）
+
+> 详细逐项报告（含证据、命令、残余边界、推送状态）见 [docs/v6.5_remediation_and_joint_verification.md](./v6.5_remediation_and_joint_verification.md)。本节为总览与验收入口。
+
+### 19.1 收口结论
+
+本轮从拉取时的远端 `new-SE @ 48f94df` 出发（`docs: add v6.4 remaining issues list`，历史包含 `e843e4c`）；v6.4 清单的 **R-01～R-06 六项均已完成实现、集成与验证**（R-05 的可控 HTTP 故障契约闭环，但真实外部生产项仍按未验证声明）：
+
+| 项 | 所属层 | 实现提交（集成分支落地） | 关键验证 |
+|---|---|---|---|
+| R-01 跨组链式自动推进 | 第三层控制面（人工门仍保留） | `2fc2588` → `a3d4fea` | 12 项新测试；与旧 `autorun_parallel` 22 项 OK；联合套件通过 |
+| R-02 垂直切片与扩面闸门 | 第二层规划 + 第三层交付/派发门 | `9b8ef33` → `b73d8bd` | 11 项新测试；90 项相关回归 OK（2 skip） |
+| R-03 任务内受限修复回合 | 第三层执行 | `dbefd6a` → `9d36397` | 38 项新测试；与重试/执行回归 74 项 OK |
+| R-04 L2 复验复用版本/审计绑定 | 第二层（`e8_receiver.py` + `level2_qa.py`） | `0148901` → `8f2e8c1` | 17 项新测试；相关 30 项 OK |
+| R-05 HTTP-date `Retry-After` 与真实回环故障契约 | 第三层模型调用 + 跨层验证 | `1846efa` → `1bfed09` | 10 项真实回环故障测试；相关 36 项 OK；canary/构建证据见 §17.6 |
+| R-06 8 个基线遗留失败 | 测试 / 契约 / 第三层夹具 | `caa8847` → `99f3367` | 8 个原失败用例修复；相关 86 项 OK；全量结果见 19.3 |
+
+各提交已在 `new-SE` 上按顺序 cherry-pick，每条均独立复跑核心回归；未合并 `main`、未 force push。
+
+### 19.2 第二层 × 第三层联合虚拟测试（本轮实跑）
+
+```powershell
+python -B -m unittest -v tests.test_v64_joint_virtual tests.test_decoupled_architecture `
+  tests.test_integrated_features tests.test_autorun_chain tests.test_v64_l3_repair_turn
+```
+
+**`Ran 68 tests in 256.289s` → `OK`**（`.team/v65_joint_virtual.log`）。覆盖：真实 L2 状态机 + 真实 L3 HTTP 的失败子集重派/已批准兄弟保留/第二轮仅失败项重审/3 个兄弟复用/`TECH_ACCEPTED → G2 → MILESTONE_ACTIVE`；`OrchestratorHTTPServer` + `ExecutionHTTPServer` 双 HTTP 服务全生命周期（bootstrap→4 学科→G4 发布、E12 预算暂停、E8 升级 G3、`max_attempts` 人工决策、G4 当前树绑定等 12 项）；L1 完成自动启动 L2 并桥接 L3（4 项）；R-01 链式安全边界（12 项）；R-03 repair turn（38 项）。模型产物为 mock、L2 审核为 fake QA——不是真实外部 LLM 生产验收。
+
+### 19.3 全量回归与残余边界
+
+- 全量命令：`python -B -m unittest discover -s tests -p "test_*.py" -v`，日志 `.team/full_test_v65_final.log`；**`Ran 733 tests in 1872.478s` → `OK (skipped=7)`、`EXIT=0`**（无 FAIL/ERROR）。历史 v6.4 基线全量为 `Ran 645 tests in 1183.930s` → `FAILED (failures=6, errors=2, skipped=7)`；本轮新增 88 项测试（12+11+38+17+10）并修复原 8 个失败用例，`645+88=733`。
+- **未验证/残余（不得误读为全部关闭）**：真实供应商 429/主备切换、完整生产任务与独立 L2 QA、目标发布构建、人工可玩性、`scenario_replay` 协议修复；`effective_model` 为执行层自报；R-03 repair 定位为失败文本启发式且默认关闭；R-02 旧项目/自定义模板无 `plan["pilot"]` 时退化为旧行为、G2 手动审批不在闸门内、前端 badge 未做；R-01 默认不自动审批/不自动 RESUME。详见 v6.5 报告 §六。
