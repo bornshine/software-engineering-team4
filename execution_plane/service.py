@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import inspect
@@ -75,7 +76,9 @@ from .ai import (
     NOTE_MAX_CHARS,
     Calls,
     ExecutionAiRunner,
+    RepairPatchRejected,
     Roster,
+    apply_repair_patch,
     materialize,
     prioritize_failure_text,
     validated_roster,
@@ -86,6 +89,7 @@ from .artifacts import (
     artifact_bytes,
     artifact_file,
     artifact_preview,
+    is_text_path,
     review_text_excerpts,
 )
 from .capacity import DEFAULT_LIMITS, capacity_reasons, capacity_signature, capacity_snapshot
@@ -101,6 +105,18 @@ from .integ_runtime import (
     static_violations as _integ_static_violations,
 )
 from .mock_producer import MockWorker, mock_output_paths
+from .repair import (
+    REPAIR_INSTRUCTIONS,
+    calls_count,
+    localize_repair_scope,
+    normalize_repair_policy,
+    repair_budget_stop,
+    repair_escalation,
+    repair_failure_check,
+    repair_pass_check,
+    repair_round_cost,
+    STOP_REASON_TEXT,
+)
 from .plan import build_execution_plan, group_blockers
 from .remote import ROUTES
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
@@ -536,13 +552,42 @@ def group_disciplines(entry):
     return entry.get("disciplines_present", ["system", "narrative"])
 
 
+def _check_audit_summary(check: dict) -> dict:
+    """把一条检查压缩成修复审计里的摘要（保留结论/原因/失败清单，不复制整份 L1 证据）。"""
+    view = {"check_id": check.get("check_id"), "result": check.get("result")}
+    detail = check.get("detail")
+    if isinstance(detail, str) and detail:
+        view["detail"] = detail[:400]
+    evidence = check.get("evidence")
+    if isinstance(evidence, dict):
+        failed = evidence.get("failed_checks")
+        if isinstance(failed, list) and failed:
+            view["failed_checks"] = failed[:20]
+    return view
+
+
+def _repair_input_file(entry: dict) -> dict:
+    """把授权修复的基版本文件整理为模型输入：文本给 content，二进制给 base64（附路径与摘要）。"""
+    payload = {"path": entry["path"], "sha256": entry["sha256"], "bytes": entry.get("bytes")}
+    raw = artifact_bytes(entry)
+    if not is_text_path(entry["path"]):
+        payload["base64"] = base64.b64encode(raw).decode("ascii")
+        return payload
+    try:
+        payload["content"] = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        payload["base64"] = base64.b64encode(raw).decode("ascii")
+    return payload
+
+
 class ExecutionService:
     def __init__(self, state_root: Path, workspace_mgr=None, *, templates=None, freeze_hours=72, capacity=None, remote=None,
                  e8_check_config=None, force_mock=False, e8_adapter=None, guard=None,
                  review_excerpt_limit=None, review_total_budget=None,
                  total_merger=None, integration_owner=INTEGRATION_OWNER_EXECUTION,
                  total_merge_require_human_approval=False,
-                 delegation_target_branch=None, schedule_available_hours=None):
+                 delegation_target_branch=None, schedule_available_hours=None,
+                 repair_policy=None):
         state_root.mkdir(parents=True, exist_ok=True)
         self.state_root = Path(state_root)
         self.database = state_root / "execution.sqlite3"
@@ -596,6 +641,9 @@ class ExecutionService:
         self.review_total_budget = self._positive_int(
             review_total_budget, REVIEW_TOTAL_TEXT_BUDGET, "review_total_budget"
         )
+        # R-03 受限修复回合：显式策略（运行时配置 execution_repair）缺省关闭；
+        # 非法配置在构造期 fail fast，避免带着拼错的策略静默禁用修复。
+        self.repair_policy = normalize_repair_policy(repair_policy)
         # E12 调度压力：可用工时配置。优先级 显式参数 > 环境变量
         # SE_SCHEDULE_AVAILABLE_HOURS > 未配置（None）。未配置时状态报告
         # 只发旧字段（capacity/paused/active_freezes），不带压力字段，
@@ -4184,6 +4232,33 @@ class ExecutionService:
             artifact["input_sha256"] = input_sha
             artifact["generation"] = claim["generation"]
             item["versions"].append(artifact)
+            repair_event = artifact.get("repair")
+            if isinstance(repair_event, dict) and repair_event.get("enabled"):
+                # R-03 审计事件：无论修复通过（repaired）、无需修复（not_needed）还是
+                # 确定停因升级（escalated），都在版本入库的同一事务里留痕，重送幂等
+                # 命中同一版本时不会重复发事件。
+                rounds = repair_event.get("rounds") or []
+                self._emit(
+                    db, key, group, "repair_round",
+                    {
+                        "task_id": item["task_id"],
+                        "artifact_version": artifact.get("version"),
+                        "generation": claim["generation"],
+                        "artifact_sha256": artifact.get("sha256"),
+                        "outcome": repair_event.get("outcome"),
+                        "stop_reason": repair_event.get("stop_reason"),
+                        "escalation": repair_event.get("escalation"),
+                        "authorized_files": sorted({
+                            path for record in rounds for path in (record.get("authorized_files") or [])
+                        }),
+                        "changed_files": [
+                            entry for record in rounds for entry in (record.get("changed_files") or [])
+                        ],
+                        "rounds": rounds,
+                        "calls": repair_event.get("calls"),
+                    },
+                    actor="execution",
+                )
             item["claim"] = None
             escalation_event = artifact.get("model_escalation")
             if isinstance(escalation_event, dict) and escalation_event:
@@ -4862,6 +4937,7 @@ class ExecutionService:
 
     def _produce(self, session, bundle, group, item, budget, *, agent=None, reviewer=None, calls=None, review_lock=None):
         version = len(item["versions"]) + 1
+        initial_call_count = calls_count(calls)
         producer = agent.id if agent else "deterministic_mock"
         producer_model_used = ""
         live_producer = agent is not None and agent.adapter != "mock"
@@ -5166,9 +5242,20 @@ class ExecutionService:
                 "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
                 "evidence": {"violations": violations},
             })
-        if reviewer and all(check["result"] == "PASS" for check in checks):
+        # R-03：初始审查只跑一次；质量失败且显式启用受限修复策略时，在同一次
+        # _produce、同一任务上下文内进入“受限修复回合”：只授权失败定位到的文件。
+        live_reviewer = reviewer is None or reviewer.adapter != "mock"
+        live_review_calls = 0
+        initial_live_review_calls = 0
+        repair_calls = 0
+        reviewer_model_used = ""
+        reviewer_fallback_used = False
+
+        def _run_review(cur_files, cur_declared, cur_checks):
+            """在给定候选文件上运行一次异构验收；把 AI.REVIEW.v1 追加进 cur_checks。"""
+            nonlocal live_review_calls, reviewer_model_used, reviewer_fallback_used
             excerpts = review_text_excerpts(
-                files,
+                cur_files,
                 per_file_limit=self.review_excerpt_limit,
                 total_budget=self.review_total_budget,
             )
@@ -5188,7 +5275,7 @@ class ExecutionService:
             if is_bootstrap_tech:
                 # 骨架口径：剥掉 requirement 里的 SYS 业务规则注入，审校只看骨架面。
                 review_task = skeleton_review_context(review_task)
-            review_input = {"task": review_task, "artifact_sha256": stable_json_sha256(declared),
+            review_input = {"task": review_task, "artifact_sha256": stable_json_sha256(cur_declared),
                             "files": [{
                                 "path": f["path"],
                                 "sha256": f["sha256"],
@@ -5198,10 +5285,10 @@ class ExecutionService:
                                 "binary_bytes": f.get("bytes"),
                                 **({"text_truncated": True, "truncated": True, "excerpt_limit": ex["excerpt_limit"]}
                                    if ex["text_truncated"] or f.get("text_truncated") else {}),
-                            } for f, ex in zip(files, excerpts)],
-                            "checks": [{"check_id": c["check_id"], "result": c["result"]} for c in checks]}
+                            } for f, ex in zip(cur_files, excerpts)],
+                            "checks": [{"check_id": c["check_id"], "result": c["result"]} for c in cur_checks]}
             if reviewer.adapter == "mock":
-                review = {"passed": all(check["result"] == "PASS" for check in checks), "reason": "Mock 验收依据确定性检查结果。"}
+                review = {"passed": all(check["result"] == "PASS" for check in cur_checks), "reason": "Mock 验收依据确定性检查结果。"}
                 reviewer_model_used = reviewer.model
                 reviewer_fallback_used = False
             else:
@@ -5218,6 +5305,7 @@ class ExecutionService:
                         + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech, review=True),
                         review_input,
                     )
+                    live_review_calls += 1
                 reviewer_model_used = getattr(calls, "last_model_used", "") or reviewer.model
                 reviewer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
             raw_passed = review.get("passed")
@@ -5242,26 +5330,252 @@ class ExecutionService:
             if not isinstance(raw_reason, str) or not raw_reason.strip():
                 raw_reason = "异构验收 AI 核对通过。" if raw_passed else "异构验收 AI 核对未通过。"
             detail_reason = raw_reason if raw_passed else prioritize_failure_text(raw_reason, NOTE_MAX_CHARS)
-            checks.append({"check_id": "AI.REVIEW.v1", "result": "PASS" if raw_passed else "FAIL",
-                           "detail": calls.note(detail_reason),
-                           "evidence": {
-                               "provider": reviewer.provider,
-                               "model": reviewer_model_used,
-                               "adapter": reviewer.adapter,
-                               **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE}
-                                  if is_bootstrap_tech else {}),
-                               **({"fallback_used": True, "fallback_model": reviewer.fallback_model}
-                                  if reviewer_fallback_used else {}),
-                           }})
+            cur_checks.append({"check_id": "AI.REVIEW.v1", "result": "PASS" if raw_passed else "FAIL",
+                               "detail": calls.note(detail_reason),
+                               "evidence": {
+                                   "provider": reviewer.provider,
+                                   "model": reviewer_model_used,
+                                   "adapter": reviewer.adapter,
+                                   **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE}
+                                      if is_bootstrap_tech else {}),
+                                   **({"fallback_used": True, "fallback_model": reviewer.fallback_model}
+                                      if reviewer_fallback_used else {}),
+                               }})
+
+        if reviewer and all(check["result"] == "PASS" for check in checks):
+            _run_review(files, declared, checks)
+        initial_live_review_calls = live_review_calls
+        initial_logical_calls = (1 if live_producer else 0) + live_review_calls
+        has_live_reviewer = reviewer is not None and reviewer.adapter != "mock"
+        repair_supported = not item.get("derived")
+
+        # ---------------- R-03 受限修复回合 ----------------
+        repair_policy = self.repair_policy
+        repair_audit = None
+        if repair_policy.get("enabled"):
+            repair_audit = {
+                "enabled": True,
+                "policy": {
+                    key: repair_policy[key]
+                    for key in ("max_rounds", "max_files", "max_patch_chars", "max_calls")
+                },
+                "attempted": False,
+                "outcome": "not_applicable" if not (live_producer and repair_supported and agent is not None)
+                else ("not_needed" if all(check["result"] == "PASS" for check in checks) else "escalated"),
+                "stop_reason": None,
+                "escalation": None,
+                "rounds": [],
+                "calls": {
+                    "initial": initial_logical_calls,
+                    "repair": 0,
+                    "re_reviews": 0,
+                    "total": initial_logical_calls,
+                },
+            }
+        repair_attempted = bool(
+            repair_policy.get("enabled") and live_producer and repair_supported and agent is not None
+            and any(check["result"] != "PASS" for check in checks)
+        )
+        if repair_attempted:
+            repair_audit["attempted"] = True
+            current_files, current_declared, current_checks = list(files), dict(declared), list(checks)
+            stop_reason = None
+            round_no = 0
+
+            def _run_repair_checks(candidate_files):
+                """在修复后的候选文件上重跑 L1、清单/联调静态门与复审（等价于一次完整审查）。"""
+                candidate_declared = {entry["path"]: entry["sha256"] for entry in candidate_files}
+                with TemporaryDirectory(prefix="se-exec-repair-") as repair_dir:
+                    repair_root = Path(repair_dir)
+                    for entry in candidate_files:
+                        target = repair_root / entry["path"]
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(artifact_bytes(entry))
+                    # 与首次生产沙箱保持同一验收口径：SYS 的独立场景索引是每次生产时
+                    # 由 QA 确定性著写到一次性工作目录的（不属于产物清单/写域），
+                    # 复审沙箱若不重新著写，L1 会误报「缺少独立验收场景文件」。
+                    if task.kind == TaskKind.SYS and task.req_id and not is_integ_runtime:
+                        repair_sys_req = next(
+                            (s for s in bundle.system_requirements.stage_deliverables
+                             if s.req_id == task.req_id), None)
+                        if repair_sys_req is not None:
+                            author_scenarios_for_sys(bundle, repair_sys_req, session.state_events, repair_root)
+                    stage_l1_replay_harness(session, task, repair_root)
+                    candidate_manifest = ArtifactManifest(
+                        task_id=item["task_id"],
+                        attempt=version,
+                        files=[ArtifactFile(path=entry["path"], sha256=entry["sha256"]) for entry in candidate_files],
+                    )
+                    repair_report = run_level1_checks_guarded(
+                        session, bundle, task, candidate_manifest, repair_root,
+                        list(candidate_declared), is_mock_mode=False,
+                    )
+                new_checks = [{
+                    "check_id": f"{task.kind.value}.L1.v1",
+                    "result": "PASS" if repair_report.passed and not repair_report.manual_required else "FAIL",
+                    "detail": "共享编排 L1 确定性检查",
+                    "evidence": repair_report.model_dump(mode="json"),
+                }, {
+                    "check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
+                    "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in candidate_files],
+                }]
+                if is_integ_runtime:
+                    repair_violations = _integ_static_violations(candidate_files)
+                    new_checks.append({
+                        "check_id": "INTEG.RUNTIME.STATIC.v1",
+                        "result": "FAIL" if repair_violations else "PASS",
+                        "detail": "；".join(repair_violations) if repair_violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
+                        "evidence": {"violations": repair_violations},
+                    })
+                if reviewer and all(check["result"] == "PASS" for check in new_checks):
+                    _run_review(candidate_files, candidate_declared, new_checks)
+                return new_checks
+
+            while True:
+                if round_no >= repair_policy["max_rounds"]:
+                    stop_reason = "repair_limit_reached"
+                    break
+                base_artifact_sha256 = stable_json_sha256(current_declared)
+                localized = localize_repair_scope(
+                    current_files, current_checks, item.get("acceptance_criteria"),
+                    max_files=repair_policy["max_files"],
+                )
+                authorized_files = list(localized["authorized_files"])
+                record = {
+                    "round": round_no + 1,
+                    "base_artifact_sha256": base_artifact_sha256,
+                    "base_files": [
+                        {"path": entry["path"], "sha256": entry["sha256"]}
+                        for entry in current_files if entry["path"] in authorized_files
+                    ],
+                    "authorized_files": authorized_files,
+                    "failed_checks": localized["failed_checks"],
+                    "unmatched_checks": localized["unmatched_checks"],
+                    "acceptance_criteria": localized["acceptance_criteria"],
+                    "acceptance_criteria_source": localized["acceptance_criteria_source"],
+                    "model": None,
+                    "fallback_used": False,
+                    "outcome": None,
+                    "stop_reason": None,
+                    "violations": [],
+                    "detail": "",
+                    "changed_files": [],
+                    "preserved_files": [{"path": entry["path"], "sha256": entry["sha256"]} for entry in current_files],
+                    "checks": [_check_audit_summary(check) for check in current_checks],
+                    "artifact_sha256": base_artifact_sha256,
+                    "patch_chars": 0,
+                    "patch_reason": "",
+                }
+                if localized["stop_reason"] is not None:
+                    record["outcome"] = "rejected"
+                    record["stop_reason"] = localized["stop_reason"]
+                    record["detail"] = STOP_REASON_TEXT.get(localized["stop_reason"], "")
+                    repair_audit["rounds"].append(record)
+                    stop_reason = localized["stop_reason"]
+                    break
+                logical_used = (1 if live_producer else 0) + live_review_calls + repair_calls
+                counted = calls_count(calls)
+                actual_used = (
+                    counted - initial_call_count
+                    if counted is not None and initial_call_count is not None else logical_used
+                )
+                budget_stop = repair_budget_stop(
+                    repair_policy, budget,
+                    logical_used=logical_used,
+                    actual_used=actual_used,
+                    round_cost=repair_round_cost(live_reviewer=has_live_reviewer),
+                )
+                if budget_stop is not None:
+                    record["outcome"] = "rejected"
+                    record["stop_reason"] = budget_stop
+                    record["detail"] = STOP_REASON_TEXT.get(budget_stop, "")
+                    repair_audit["rounds"].append(record)
+                    stop_reason = budget_stop
+                    break
+                authorized_set = set(authorized_files)
+                repair_input = {
+                    "task": {k: v for k, v in ctx.items() if k != "previous_feedback"},
+                    "attempt": version,
+                    "repair_round": record["round"],
+                    "base_artifact_sha256": base_artifact_sha256,
+                    "write_scope": item["write_scope"],
+                    "failed_checks": localized["failed_checks"],
+                    "acceptance_criteria": localized["acceptance_criteria"],
+                    "authorized_files": [
+                        _repair_input_file(entry) for entry in current_files if entry["path"] in authorized_set
+                    ],
+                    "preserved_files": [
+                        {"path": entry["path"], "sha256": entry["sha256"]}
+                        for entry in current_files if entry["path"] not in authorized_set
+                    ],
+                }
+                repair_result = calls.call(agent, REPAIR_INSTRUCTIONS, repair_input)
+                repair_calls += 1
+                record["model"] = getattr(calls, "last_model_used", "") or agent.model
+                record["fallback_used"] = bool(getattr(calls, "last_used_fallback", False))
+                round_no = record["round"]
+                try:
+                    applied = apply_repair_patch(
+                        repair_result, current_files,
+                        base_artifact_sha256=base_artifact_sha256,
+                        authorized_files=authorized_files,
+                        write_scope=item["write_scope"],
+                        max_patch_chars=repair_policy["max_patch_chars"],
+                        max_files=repair_policy["max_files"],
+                    )
+                except RepairPatchRejected as exc:
+                    record["outcome"] = "rejected"
+                    record["stop_reason"] = exc.reason
+                    record["violations"] = exc.violations
+                    record["detail"] = exc.message
+                    repair_audit["rounds"].append(record)
+                    stop_reason = exc.reason
+                    break
+                record["outcome"] = "applied"
+                record["changed_files"] = applied["changed"]
+                record["preserved_files"] = applied["preserved"]
+                record["artifact_sha256"] = applied["artifact_sha256"]
+                record["patch_chars"] = applied["patch_chars"]
+                record["patch_reason"] = applied["reason"]
+                current_files = applied["files"]
+                current_declared = {entry["path"]: entry["sha256"] for entry in current_files}
+                current_checks = _run_repair_checks(current_files)
+                record["checks"] = [_check_audit_summary(check) for check in current_checks]
+                repair_audit["rounds"].append(record)
+                if all(check["result"] == "PASS" for check in current_checks):
+                    stop_reason = None
+                    break
+                # 修复后仍有检查失败：还有轮次就继续（授权范围按新的失败面重新定位），
+                # 否则下一轮循环顶部以 repair_limit_reached 确定停因并升级。
+                stop_reason = None
+            repair_audit["calls"].update({
+                "repair": repair_calls,
+                "re_reviews": live_review_calls - initial_live_review_calls,
+                "total": initial_logical_calls + repair_calls + (live_review_calls - initial_live_review_calls),
+            })
+            files, declared, checks = current_files, current_declared, current_checks
+            if stop_reason is None and all(check["result"] == "PASS" for check in checks):
+                repair_audit["outcome"] = "repaired"
+                repair_audit["stop_reason"] = None
+                repair_audit["escalation"] = None
+                checks = checks + [repair_pass_check(repair_audit)]
+            else:
+                if stop_reason is None:
+                    stop_reason = "repair_limit_reached"
+                repair_audit["outcome"] = "escalated"
+                repair_audit["stop_reason"] = stop_reason
+                repair_audit["escalation"] = repair_escalation(stop_reason)
+                checks = checks + [repair_failure_check(repair_audit, stop_reason)]
         sha256 = stable_json_sha256(declared)
         # mock 收紧：生产或审校任一为 mock，证据只能标 mock，不得冒充 real。
-        live_reviewer = reviewer is None or reviewer.adapter != "mock"
         verification_mode = "real" if (live_producer and live_reviewer) else "mock"
         return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
                 "checks": checks, "created_at": utc_now_iso(), "producer": producer,
                 "verification_mode": verification_mode,
                 **({"worker_model": producer_model_used or agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
-                    "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {})}
+                    "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {}),
+                **({"repair": repair_audit} if repair_audit is not None else {})}
+
 
     def _candidate_matches(self, group, candidate):
         index = self._package_index(group)

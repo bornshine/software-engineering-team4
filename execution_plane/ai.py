@@ -12,6 +12,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from graphlib import TopologicalSorter
 from http.client import HTTPException
+import hashlib
 import json
 import logging
 import math
@@ -29,7 +30,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from se_contracts.budget import BudgetGuard
-from se_contracts.hashing import compute_file_sha256
+from se_contracts.hashing import compute_file_sha256, stable_json_sha256
 from se_contracts.model_pool import (
     ERR_MOCK_NOT_EXPLICIT,
     L3_DEFAULT_DISPATCH_MODEL,
@@ -43,6 +44,7 @@ from se_contracts.model_pool import (
 )
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError
 from se_contracts.write_scope import is_path_allowed
+from .artifacts import artifact_file
 from se_llm.cli_client import (
     RUNTIME_DEFAULT_ENV_KEYS,
     CliLlmClient,
@@ -2010,6 +2012,191 @@ def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: 
         if not has_binary:
             manifest = materialize_assets(kind=kind, ctx=context, workdir=root, manifest=manifest)
     return manifest
+
+
+class RepairPatchRejected(ValueError):
+    """受限修复补丁被严格校验拒绝；``reason`` 为确定停因，供审计与升级路径使用。"""
+
+    def __init__(self, reason: str, message: str, *, violations: list | None = None):
+        super().__init__(message)
+        self.reason = reason
+        self.message = message
+        self.violations = list(violations or [])
+
+
+def _repair_patch_payload(path: str, entry: dict) -> tuple[bytes, int]:
+    """按 ``materialize`` 的口径解码补丁里的新文件内容，返回 ``(原始字节, 计入补丁大小的字符数)``。
+
+    文本文件优先 ``content``（字符串，或 dict/list 序列化为缩进 JSON；CRLF 归一为 LF，
+    与 ``materialize`` 写盘口径一致）；二进制文件优先 ``base64``。两者都提供时按文件类型取用
+    其一，另一项不参与大小计算，避免重复计费。
+    """
+    text = entry.get("content")
+    encoded = entry.get("base64")
+    if text is None and encoded is None:
+        raise ValueError("缺少 content 或 base64")
+    is_binary = _artifact_is_binary_path(path)
+    if text is not None and encoded is not None:
+        order = ["base64", "content"] if is_binary else ["content", "base64"]
+    else:
+        order = ["content"] if text is not None else ["base64"]
+    for source in order:
+        if source == "content":
+            if isinstance(text, str):
+                return text.replace("\r\n", "\n").encode("utf-8"), len(text)
+            if isinstance(text, (dict, list)):
+                serialized = json.dumps(text, ensure_ascii=False, indent=2)
+                return serialized.replace("\r\n", "\n").encode("utf-8"), len(serialized)
+            continue
+        if isinstance(encoded, str):
+            try:
+                data = b64decode(encoded, validate=True)
+            except ValueError:
+                continue
+            return data, len(data)
+    raise ValueError("content/base64 类型不支持或无法解码")
+
+
+def apply_repair_patch(
+    result,
+    base_files: list[dict],
+    *,
+    base_artifact_sha256: str,
+    authorized_files,
+    write_scope,
+    max_patch_chars: int,
+    max_files: int,
+) -> dict:
+    """R-03 受限修复补丁的严格校验与应用（纯函数：不写盘、不修改入参）。
+
+    校验顺序：响应形态与补丁数量 → 基版本摘要回显 → 逐路径“合法/写域内/白名单/基文件摘要”
+    → 内容解码与补丁大小 → 至少一个文件摘要发生变化。任一越界、基摘要不符或格式非法
+    都整批拒绝（不部分应用），抛 :class:`RepairPatchRejected`，其 ``reason`` 即确定停因：
+    ``out_of_scope`` / ``base_mismatch`` / ``invalid_patch`` / ``scope_too_large`` /
+    ``patch_too_large``。
+
+    返回 ``files`` 为应用补丁后的完整产物条目列表：未修改（或内容未变）的文件沿用基版本
+    条目、摘要原样保留；被修改文件重算 sha256。``changed``/``preserved`` 记录前后摘要，
+    ``artifact_sha256`` 为按路径排序后的声明摘要，可直接与版本管理/``claim`` 对账。
+    """
+    if not isinstance(result, dict):
+        raise RepairPatchRejected("invalid_patch", "修复模型必须返回 JSON 对象。")
+    patches = result.get("patches")
+    if not isinstance(patches, list) or not patches:
+        raise RepairPatchRejected(
+            "invalid_patch", "patches 必须是非空数组，只包含被修改文件的完整新内容。"
+        )
+    if len(patches) > max_files:
+        raise RepairPatchRejected(
+            "scope_too_large", f"补丁文件数 {len(patches)} 超过 max_files={max_files} 上限，整批拒绝。"
+        )
+    base_by_path: dict[str, dict] = {}
+    for entry in base_files or []:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("path"), str)
+            or not isinstance(entry.get("sha256"), str)
+        ):
+            raise RepairPatchRejected("invalid_patch", "基版本文件条目缺少 path/sha256，无法校验补丁。")
+        base_by_path[entry["path"]] = entry
+    if not base_by_path:
+        raise RepairPatchRejected("invalid_patch", "基版本无文件，无法应用局部修复。")
+    echoed = result.get("base_artifact_sha256")
+    if not isinstance(echoed, str) or echoed.strip().lower() != str(base_artifact_sha256).strip().lower():
+        raise RepairPatchRejected(
+            "base_mismatch",
+            "修复返回的 base_artifact_sha256 缺失或与当前已验证版本摘要不符，拒绝应用任何补丁。",
+            violations=[{"path": None, "reason": "base_artifact_sha256_mismatch"}],
+        )
+    authorized = {path for path in (authorized_files or []) if isinstance(path, str)}
+    scope = list(write_scope or [])
+    seen: set[str] = set()
+    violations: list[dict] = []
+    pending: list[tuple[str, bytes, int]] = []
+    for index, entry in enumerate(patches):
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            violations.append({"path": None, "reason": f"invalid_patch_entry[{index}]"})
+            continue
+        path = entry["path"]
+        path_issue = _artifact_path_violation(path, seen, scope)
+        seen.add(path.casefold())
+        if path_issue is not None:
+            violations.append({"path": path, "reason": path_issue})
+            continue
+        if path not in authorized or path not in base_by_path:
+            violations.append({"path": path, "reason": "not_authorized"})
+            continue
+        base_entry = base_by_path[path]
+        base_sha = entry.get("base_sha256")
+        if not isinstance(base_sha, str) or base_sha.strip().lower() != base_entry["sha256"].lower():
+            violations.append({"path": path, "reason": "base_sha256_mismatch"})
+            continue
+        try:
+            data, chars = _repair_patch_payload(path, entry)
+        except (ValueError, TypeError) as exc:
+            violations.append({"path": path, "reason": f"invalid_content: {exc}"})
+            continue
+        pending.append((path, data, chars))
+    if violations:
+        reasons = {item["reason"] for item in violations}
+        if reasons & {"path_out_of_scope", "invalid_path", "invalid_path_component", "not_authorized"}:
+            stop_reason = "out_of_scope"
+        elif reasons & {"base_sha256_mismatch"}:
+            stop_reason = "base_mismatch"
+        else:
+            stop_reason = "invalid_patch"
+        message = "修复补丁校验未通过，整批拒绝（未应用任何文件）：" + "；".join(
+            f"{item.get('path') or '<batch>'}（{item['reason']}）" for item in violations
+        )
+        raise RepairPatchRejected(stop_reason, message, violations=violations)
+    patch_chars = sum(chars for _, _, chars in pending)
+    if patch_chars > max_patch_chars:
+        raise RepairPatchRejected(
+            "patch_too_large",
+            f"修复补丁总字符数 {patch_chars} 超过 max_patch_chars={max_patch_chars} 上限，整批拒绝。",
+            violations=[{"path": None, "reason": "patch_too_large"}],
+        )
+    new_raw = {path: data for path, data, _ in pending}
+    new_chars = {path: chars for path, _, chars in pending}
+    files: list[dict] = []
+    changed: list[dict] = []
+    preserved: list[dict] = []
+    for entry in base_files:
+        path = entry["path"]
+        base_sha = entry["sha256"]
+        raw = new_raw.get(path)
+        if raw is None:
+            files.append(entry)
+            preserved.append({"path": path, "sha256": base_sha})
+            continue
+        new_sha = hashlib.sha256(raw).hexdigest()
+        if new_sha == base_sha:
+            files.append(entry)
+            preserved.append({"path": path, "sha256": base_sha})
+            continue
+        files.append(artifact_file(path, new_sha, raw))
+        changed.append({
+            "path": path,
+            "base_sha256": base_sha,
+            "new_sha256": new_sha,
+            "chars": new_chars.get(path, len(raw)),
+        })
+    if not changed:
+        raise RepairPatchRejected(
+            "invalid_patch",
+            "修复补丁未实际改变任何授权文件内容（新摘要与基版本一致），无法推进修复。",
+            violations=[{"path": path, "reason": "unchanged_content"} for path in new_raw],
+        )
+    declared = {entry["path"]: entry["sha256"] for entry in files}
+    return {
+        "files": files,
+        "changed": changed,
+        "preserved": preserved,
+        "base_artifact_sha256": base_artifact_sha256,
+        "artifact_sha256": stable_json_sha256(declared),
+        "patch_chars": patch_chars,
+        "reason": str(result.get("reason") or "")[:500],
+    }
 
 
 class ExecutionAiRunner:

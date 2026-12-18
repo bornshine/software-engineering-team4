@@ -1344,3 +1344,46 @@ R-04 针对 17.2.3 初版只把产物、L1、extra、`qa_config`、`is_mock_mode
 6. **QA bundle 执行**：`tests/scenarios/sys-*/index.yaml`（6 份）未能由 `tools/scenario_replay.mjs` 执行（schema 不匹配且非零失败被吞为 exit 0）；仅 `tests/replay.test.mjs` 的 5 项规则级回放通过。
 
 **结论**：可控 HTTP 故障语义（含 HTTP-date）已由真实回环端点的 10 项测试闭环；真实模型小请求、历史产物真实构建与自动浏览器冒烟各留有原始证据；但真实 429、完整生产任务/独立 QA、目标构建与人工可玩性仍属未验证，R-05 不能标记为全部通过。
+
+## 18. R-03 受限任务内修复回合（repair turn，分支 `fix/r03-repair-round`，基线 `48f94df`）
+
+> 本节关闭 17.4 第 3 项“任务内快速修复（P0-3）未实现”。改动只涉及执行层（第三层）；L2 编排、前端、契约 schema 未改。
+
+### 18.1 目标与显式配置
+
+- 目标：质量失败（L1 / FILE.MANIFEST / 联调静态门 / `AI.REVIEW.v1`）后，尽量在**同一任务、同一次 `_produce`、同一任务上下文**内只修复定位到的授权文件，不整份重生成；其余文件条目与 sha256 原样保留；修复后重跑 L1 与 AI.REVIEW 复审。无法安全局部修复时给出确定停因，并升级为下一轮同任务整份重生成。
+- 显式配置：运行时配置 JSON 的 `execution_repair` 对象（`execution_plane/server.py` 构造 `ExecutionService(repair_policy=config.get("execution_repair"))`，启动时归一化；改配置需重建运行时）。**缺省关闭**，未配置或 `enabled: false` 时 `_produce` 行为与基线一致（无 `repair` 字段、无 `REPAIR.PATCH.v1` 检查、无 `repair_round` 事件）。
+  | 键 | 类型/范围 | 默认 | 含义 |
+  |---|---|---|---|
+  | `enabled` | bool | `false` | 是否启用受限修复回合 |
+  | `max_rounds` | int 0..5 | `1` | 单次 `_produce` 最多修复轮次；0 表示首次失败即停因升级 |
+  | `max_files` | int 1..20 | `8` | 单轮最多授权/接受的补丁文件数（分配到的授权文件超限即 `scope_too_large`） |
+  | `max_patch_chars` | int 256..500000 | `60000` | 单轮补丁总字符数上限（文本按字符、二进制按字节） |
+  | `max_calls` | int 0..100 | `0` | 单次 `_produce` 逻辑模型调用上限；0 自动取 `2*(1+max_rounds)`（生产+审校 + 每轮修复+复审） |
+- 非法类型、未知键、越界值在构造期 `ValueError` fail fast（不静默禁用）。仅当生产者是真实模型（`agent.adapter != "mock"`）、`item` 非派生（非 landing 项）且策略启用时进入修复；mock 生产者/派生项即使有 FAIL 也不修复，审计 `outcome="not_applicable"`。
+
+### 18.2 流程（`execution_plane/service.py::_produce` + `execution_plane/repair.py`）
+
+1. 首轮生产后按既有顺序跑 L1 → FILE.MANIFEST →（联调）INTEG.RUNTIME.STATIC →（有 reviewer 且前序全过）AI.REVIEW；全过则 `outcome="not_needed"`，不产生修复调用。
+2. 有 FAIL 且启用修复 → 进入 `while` 修复回合（每轮）：
+   - **失败面定位** `repair.localize_repair_scope(files, checks, acceptance_criteria, max_files)`：只扫描 FAIL 检查的 `detail` / 失败面字段（`failed_checks`、`manual_required`、`violations`、`errors`、`issues`、`hash_mismatches` 等），绝不扫描全量 `changed_files` 或通过项；按已知基文件整路径或“全局唯一 basename”匹配。任一 FAIL 无法定位到基文件 → `not_localized`；定位文件数 > `max_files` → `scope_too_large`；定位到基版本不存在的新文件不会授权。验收条款按 AC id（≥3 字符）或归一化全文命中失败文本；无命中则如实把该任务全部条款列入并标 `acceptance_criteria_source="all"`（`matched`/`none` 同理）。
+   - **调用前预算判定** `repair.repair_budget_stop`：同时核对策略 `max_calls`（逻辑调用：首次生产 1 + 每次真实审校 1 + 修复 1 + 复审 1）、会话 `calls_cap`、单次 `per_attempt_call_cap`；实际调用数优先取 `Calls.count` 增量（含 HTTP 重试），测试假对象无计数时按逻辑调用计。下一轮“修复+复审”放不下 → `budget_exceeded`，不发起调用。
+   - **修复调用**：`calls.call(agent, REPAIR_INSTRUCTIONS, repair_input)`。`repair_input` 含：任务上下文（去掉 `previous_feedback`，避免旧整份反馈误导）、`attempt`、`repair_round`、`base_artifact_sha256`（当前已验证版本摘要 `stable_json_sha256({path: sha256})`）、`write_scope`、`failed_checks`、`acceptance_criteria`、`authorized_files`（每个授权文件的 path/sha256/bytes + 完整当前内容：文本 `content`、二进制 `base64`；只读取当前基版本）、`preserved_files`（其余文件 path/sha256）；**不发送未授权文件内容**。
+   - **严格补丁校验/应用** `ai.apply_repair_patch(result, base_files, base_artifact_sha256=…, authorized_files=…, write_scope=…, max_patch_chars=…, max_files=…)`（纯函数，不写盘、不改入参）。返回 JSON 契约：`{"base_artifact_sha256":"<回显>","patches":[{"path":"<授权 path>","base_sha256":"<回显基文件 sha>","content":"<完整新全文>"}（二进制改用 base64）],"reason":"<原因>"}`。任一违规**整批拒绝、不部分应用**：结构/空补丁/重复路径/路径非法/未授权/不在基版本 → `out_of_scope` 或 `invalid_patch`；基版本总摘要或单文件基摘要不符 → `base_mismatch`；补丁数超 `max_files` → `scope_too_large`；总字符超限 → `patch_too_large`；未实际改变任何文件 → `invalid_patch`。通过后仅替换被改文件（重算 sha256，条目用 `artifact_file(path, new_sha, raw)`），未改文件沿用原条目/摘要；`changed_files` 记 `{path, base_sha256, new_sha256, chars}`，`preserved_files` 记所有未变文件摘要，重算 `artifact_sha256`。
+   - **复审**：在全新一次性沙箱写回候选文件（同 `materialize` 口径），重跑 L1（`run_level1_checks_guarded(..., is_mock_mode=False)`）→ FILE.MANIFEST →（联调）INTEG 静态门 → 前序全过时再跑 AI.REVIEW（新摘录、新 `artifact_sha256`、新 `checks`）；SYS 任务会按既有确定性方式补写独立验收场景索引，避免修复沙箱缺场景误报。通过后追加 `REPAIR.PATCH.v1` PASS。
+   - 复审仍 FAIL 且还有轮次 → 以新失败面继续定位下一轮（授权范围重新计算）；轮次耗尽仍 FAIL → `repair_limit_reached`。
+3. **确定停因 / 升级路径**：停因集合 `not_localized` / `scope_too_large` / `budget_exceeded` / `base_mismatch` / `out_of_scope` / `invalid_patch` / `patch_too_large` / `repair_limit_reached`。任一停因 → `outcome="escalated"`、`escalation={"mode":"full_regeneration_next_round","stop_reason":…,"detail":…}`，失败版本照常落库并在 `checks` 追加 `REPAIR.PATCH.v1` FAIL（detail/evidence 带停因、各轮审计与 `failed_checks`），下一轮 claim 走既有 `previous_feedback` 在同一任务上整份重生成；不会把局部半成品标 PASS，也不新增自动派发。未失败即 `outcome="repaired"` 并追加 `REPAIR.PATCH.v1` PASS。
+
+### 18.3 审计与幂等
+
+- 版本记录新增可选 `artifact["repair"]`：`enabled`、`policy`、`attempted`、`outcome`（`not_needed`/`repaired`/`escalated`/`not_applicable`）、`stop_reason`、`escalation`、`calls{initial,repair,re_reviews,total}`、`rounds[]`（每轮：`round`、`base_artifact_sha256`、`base_files`、`authorized_files`、`failed_checks`、`unmatched_checks`、`acceptance_criteria`、`acceptance_criteria_source`、`model`、`fallback_used`、`outcome`（`applied`/`rejected`）、`stop_reason`、`violations`、`detail`、`changed_files`、`preserved_files`、`artifact_sha256`、`patch_chars`、`patch_reason`、`checks` 摘要）。
+- `submit` 入库同一事务发出 `repair_round` 事件（仅策略启用时）：`task_id`、`artifact_version`、`generation`、`artifact_sha256`、`outcome`、`stop_reason`、`escalation`、`authorized_files`、`changed_files`、`rounds`、`calls`，`actor="execution"`；重送同一 `submit`/`command_id` 命中幂等缓存时不再调模型、不重复计费、不重复落版本/事件。
+- 兼容：`claim`/`submit` 幂等与版本管理未改；失败版本（含 `REPAIR.PATCH.v1` FAIL）与既有 `AI.REVIEW.v1` FAIL 走同一反馈路径；与选择性返工（`rework_directive`/E8 evidence 重置失败项、保留已批准兄弟）、L1 校验、`FILE.MANIFEST`、联调静态门、`model_escalation` 事件共存；修复调用同样经 `Calls` 计入用量/预算审计。
+- 残余边界：授权范围由失败文本中的路径/唯一 basename 启发式定位（模型若只描述功能不写文件名则 `not_localized` 升级，宁可不修）；验收条款映射依赖 id/全文命中（否则全量列出并标注）；仅真实生产模型参与修复；基版本文件全文放入修复输入（受既有单次预算/上下文长度限制）；`max_calls` 按逻辑调用计，HTTP 重试另由 `Calls`/既有预算账本约束；不保证模型补丁语义正确——仍以复审 PASS 为准。
+
+### 18.4 验证记录
+
+- 新增 `tests/test_v64_l3_repair_turn.py`（38 项，`python -B -m unittest tests.test_v64_l3_repair_turn` → `Ran 38 tests in 4.914s` → `OK`）：策略归一化/默认关闭/fail fast；失败面定位（路径/唯一 basename、不匹配通过项、AC 映射、`not_localized`、`scope_too_large`、缺失新文件不授权）；`apply_repair_patch`（白名单/写域/基版本总摘要与单文件基摘要/重复路径/新增文件/超 `max_files`/超字符/未变化/多文件部分修改保留其余摘要/二进制 base64/文本 content）；预算判定（`max_calls`、`per_attempt_call_cap`、`calls_cap`、逻辑与实际计数）；`_produce` 级：启用后首次 `AI.REVIEW` 失败 → 局部修复 → 复审通过；兄弟任务不重做；越界、基版本不符、超预算、达到修复上限的确定停因与 `REPAIR.PATCH.v1` FAIL；`_item_action`/端到端（真实 `claim`/`submit` + fake `Calls`）首次失败→同任务局部修复→任务通过、兄弟 `ART-001` 未生产/未失败、重送同 submit 幂等（无新增调用/用量/版本/事件）、`repair_round` 事件审计；未配置/`enabled:false` 时不产生 `repair` 字段与事件。
+- 已有相关回归（本分支实测）：`tests.test_v64_l3_selective_rework tests.test_v64_l3_retry tests.test_l3_review_rework tests.test_fix412_g4 tests.test_v64_l3_repair_turn tests.test_bootstrap_skeleton_review tests.test_review_excerpt_feedback` → `Ran 83 tests in 42.981s` → `OK`。`tests.test_autorun_parallel tests.test_fix412_g1 tests.test_fix412_g2 tests.test_fix412_g3 tests.test_l2_l3_model_resilience tests.test_contract_parity_and_rework tests.test_restore_version` → `Ran 58 tests in 93.169s`，其中 `test_autorun_parallel.TestAutorunParallelRealService` 2 项失败为基线 `48f94df` 已存在的旧问题（live 模式下 mock `total_qa` 触发 `TOTAL_QA_CONFIG_UNAVAILABLE`，已在干净基线归档单独复跑确认同样失败），其余 56 项通过。
+- 回归批 C（执行层 AI/主流程/引导/远程/选择性返工/写域等）：`tests.test_execution_ai tests.test_execution_pilot tests.test_execution_remote tests.test_mock_e2e_flow tests.test_v63_selective_rework tests.test_mock_release_semantics tests.test_no_false_green tests.test_l1_robustness tests.test_program_escalation tests.test_write_scope_guard tests.test_materialize_tolerance tests.test_fix412_g1` → `Ran 108 tests in 208.201s`，1 项失败为 `test_write_scope_guard.WriteScopeGuardTests.test_all_in_scope_batch_still_materializes`（Windows 下 `landed_files()` 返回反斜杠路径与 POSIX 期望不符），已在基线 `48f94df` 归档上单跑复现同样失败，属既有平台问题；其余 107 项通过。
+- 限制：全部为本地虚拟测试/fake 模型，不调用真实外部 API。

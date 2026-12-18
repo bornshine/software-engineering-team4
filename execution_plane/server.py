@@ -252,6 +252,7 @@ class StandaloneExecutionRuntime:
             guard=self.guard,
             review_excerpt_limit=self._review_budget_config()["file_char_limit"],
             review_total_budget=self._review_budget_config()["total_char_limit"],
+            repair_policy=self.config.get("execution_repair"),
             total_merger=total_merger,
             integration_owner=self.integration_owner,
             total_merge_require_human_approval=self.total_merge_require_human_approval,
