@@ -1230,3 +1230,82 @@ v6.1 虽然让旧项目也能看到模块化 DAG，但实际打开页面仍有�
 - 全量回归（`7059c12` 树，`python -m unittest discover -s tests -p "test_*.py" -v`）：`.team/full_test_v64_final.log` → `Ran 645 tests in 1183.930s` → **`FAILED (failures=6, errors=2, skipped=7)`、`EXIT=1`**。**不是全绿**，8 个异常用例为：`test_autorun_parallel` 2 项（`test_real_service_parallel_dependency_and_discipline_gating`、`test_real_service_workers_one_is_serial`，旧用例在 `integration_owner=execution` 默认值下遇到 live 模式 mock total_qa 的 `TOTAL_QA_CONFIG_UNAVAILABLE`）；`test_model_pool.TestL3Migration` 3 项（`test_l3_export_round_trips_through_real_roster_schema`、`test_l3_mock_roundtrip`、`test_real_l3_roster_roundtrip`，契约/roster 字段不一致）；`test_write_scope_guard` 1 项（`test_all_in_scope_batch_still_materializes`，Windows 反斜杠路径断言）；`test_total_merger` 2 项 ERROR（`test_tampered_artifact_rejected_and_adjudicated_to_item`、`test_deliver_receive_keep_total_events_local`，teardown 的 `WinError 32`，临时 `execution.sqlite3` 仍被其他连接占用）。**基线对照**：在干净 `e843e4c` worktree 单跑同 8 个用例（`.team/baseline_full_fail_check.log`）→ `Ran 8 tests in 25.769s`、`FAILED (failures=4, errors=6)`，**同一组 8 个用例全部在基线也失败**；本树把它们收敛为 `failures=6, errors=2`（2 个 autorun_parallel 用例不再同时抛 teardown error），没有新增失败用例。以上 4 类问题均非本轮改动引入，属于基线 e843e4c 的旧测试适配/Windows 句柄/契约层字段问题；本轮不扩大范围改它们，也不以此宣称全量通过。
 - 联合测试探针：`.team/probe_joint_v3.log`（EXIT=0）记录了与正式测试相同的首轮/重派快照、QA 调用计数与 `reused` 标志；正式断言以 `tests/test_v64_joint_virtual.py` 为准。
 - 分支与提交：`new-SE` 基于 `e843e4c`；代码/测试/文档提交 **`7059c12`**，随后一个只改本节的 docs 提交回填全量结果；只 `git push origin HEAD:new-SE`，不合并 `main`、不合其他分支，不 force push；`.team/` 与 `汇报材料/` 不入库。
+
+### 17.6 R-05 生产验收缺口证据补录（v6.5，2026-12-18，分支 `fix/r05-production-evidence`，基线 `48f94df`）
+
+> 范围声明：本节只把「可控 HTTP 故障」从替换 opener / 注入 `HTTPError` 升级为真实回环 HTTP 端点 + 真实 `urllib` 调用路径；供应商 canary 是经本机 magpie 网关的 2 次极小真实模型请求；构建与浏览器冒烟跑的是主工作区历史生成产物（E8 bootstrap 骨架），不是 R-02 垂直切片、也不是本分支产物。真实供应商 429、拟发布 owner/roster 下的完整生产任务、独立 L2 QA 模型判定、人工可玩性仍未验证，**R-05 不宣称全量关闭**。
+
+#### 17.6.1 HTTP-date 支持与真实回环故障契约
+
+- `execution_plane/ai.py` 的 `_parse_retry_after` 现在同时接受 RFC 9110 的 delta-seconds 与 HTTP-date：数字按原值；HTTP-date 用 `email.utils.parsedate_to_datetime` 解析后换算为相对 `time.time()` 的剩余秒数（无时区按 UTC），过去时间返回 `0.0`（即「立即重试」，最终等待仍为本地退避）；负数/NaN/inf、非法日期、缺失头返回 `None`，由 `_retry_delay_seconds` 回退本地指数退避。**该实现取代 §17.2.2 中「HTTP-date 未解析（只认数字秒）」的旧限制说明**，旧文保留为 v6.4 历史记录。
+- 等待公式不变：`delay = min(cap, base * 2**(attempt-1))`；`retry_after is not None` 时 `delay = max(delay, min(retry_after, MAX_RETRY_AFTER_SECONDS=120))`。因此数字 `0` 与过去的 HTTP-date 都表示「不额外等待」，实际仍保留本地退避；超过 120s 的 `Retry-After` 被截到 120s。429/5xx/timeout/connection 的重试分类、`max_attempts` 预算、错误码映射未改。
+- 新增 `tests/test_v65_http_fault_contract.py`（10 项）：`ThreadingHTTPServer` 在 `127.0.0.1:0` 起真实 HTTP 端点，记录每次 POST 的到达时刻、状态码、`Retry-After`、`Authorization` 有无与模型名；**不替换 `urllib` opener、不 patch `time.sleep`**，走 `Calls`/`Producer`/`Model` 的真实请求路径，只用很小的 `retry_backoff_sec` 配置控制耗时。实际等待由端点相邻请求的 `arrived_monotonic` 间隔与客户端 `elapsed` 共同断言。
+
+| 场景（端点脚本 → 期望） | 实际请求 | 关键观测（场景总耗时见 `.team/r05_http_fault_evidence.json`） |
+| --- | --- | --- |
+| 429 `Retry-After: 1` → 200 | 2 次（429, 200） | `calls.count=2`；请求间隔 ≥0.85s、<3s；200 响应 usage 计入 `calls.cost>0`；总耗时 1.038s |
+| 503 → 200 | 2 次（503, 200） | 本地退避 0.25s，间隔 ≥0.2s、<1.5s；总耗时 0.2947s |
+| 真实读超时（端点挂 1.5s，`timeout_sec=1`）→ 200 | 2 次 | 首次真实 socket 超时，间隔 ≥1.05s、<3.5s；总耗时 1.1431s |
+| 对端无响应断开 → 200 | 2 次 | 首次 `response_status=null`、`scripted=disconnect_without_response`；间隔 ≥0.07s；总耗时 0.1385s |
+| 429 `Retry-After: <未来 HTTP-date>` → 200 | 2 次（429, 200） | 间隔 ≥ 剩余秒数−0.25 且 < 剩余秒数+1.0（不叠加本地退避）；总耗时 1.2572s |
+| 429 `Retry-After: not-a-date` → 200 | 2 次 | 非法头降级为本地退避 0.2s（间隔 0.15–1.2s）；总耗时 0.2331s |
+| 429 `Retry-After: <过去 60s 的 HTTP-date>` → 200 | 2 次 | 过去日期视为立即重试，只等本地退避 0.2s（间隔 0.15–1.2s）；总耗时 0.2368s |
+| 耗尽：429(`Retry-After: 1`) / 503 / 500 | 3 次 | 抛 `OrchestratorError(ERR_EXEC_AI_PROVIDER)`，`details.reason=http_error`、`upstream_status=500`、`attempts=3`、`model=r05-loopback`；间隔 ≥0.85s 与 ≥0.18s；再等 0.35s 仍无第 4 次请求；总耗时 1.2406s |
+| 耗尽：两次真实超时（`max_attempts=2`） | 2 次 | 抛 `ERR_EXEC_AI_PROVIDER`、`timeout`，无第 3 次请求；总耗时 2.0839s |
+| `_parse_retry_after` 单元矩阵 | 0 次 | 数字、未来/过去 HTTP-date、非法串、负数、NaN、inf、缺失头与 120s 上限 |
+
+- 复跑命令与结果（worktree 根目录，Python 3.14.7）：
+  - `python -B -W error::ResourceWarning -m unittest tests.test_v65_http_fault_contract -v`（并设 `R05_HTTP_EVIDENCE_JSON=.team/r05_http_fault_evidence.json`）→ `Ran 10 tests in 8.428s`、**OK、EXIT=0**（`.team/r05_test_v65_final.log`，9 个 HTTP 场景原始记录 `.team/r05_http_fault_evidence.json`）。
+  - 回归 `python -B -m unittest tests.test_v64_l3_retry tests.test_execution_ai -v` → `Ran 26 tests in 16.086s`、**OK、EXIT=0**（`.team/r05_regression_v64_v65.log`）。
+- 边界：以上 429/5xx/timeout/断开均为**替身端点**产生的可控故障；未观察到供应商真实 429/5xx，也未触发真实网络超时。
+
+#### 17.6.2 真实模型 canary（有限范围，2 次请求）
+
+- 环境：`orchestrator_runtime.yaml`（sha256 `eb4b5b6470360528fb62dff8240b4b313b962e0e48d167a25d11520f55e87075`）配置 `qa_verifier` 主模型 `auto/deepseek-v4-pro`、备选 `auto/deepseek-v4.1-flash`，`dag_architect` 为 `auto/glm-5.4`；`api_base=http://127.0.0.1:3425/v1`（本机 magpie 回环网关），`api_key_env=MAGPIE_API_KEY`，YAML 内无 key、环境变量 `MAGPIE_API_KEY`/`OPENAI_API_KEY` 均未设置（回环网关无需密钥，Authorization 头不落盘；未输出/提交任何密钥）。网关 `/v1/models` HTTP 200、21 个模型；canary 取 `qa_verifier` 的备选模型 `auto/deepseek-v4.1-flash`（列表价最低）。代码版本：分支基线 `48f94df` + 工作树修改，`execution_plane/ai.py` sha256 `9d0fdc821a400ffa4691dfac9180b2fc91e9ceec75a004415cff8bf047960297`、测试文件 sha256 `ffb242961ddc8da4703c772a991b41b9728b0c0649476b02f1d9df37d9cd9db8`（与提交内容一致）。
+- 运行方式：工作树外 `.team/r05_canary.py` 通过真实 `Model`/`Calls` 调用 `POST http://127.0.0.1:3425/v1/chat/completions`，单请求、`max_attempts=1`、`reasoning_effort=none`、超时 60s、单次预算上限 $0.001；**不经过完整 owner/roster 生产任务，不调用 QA 模型**。
+- 记录：
+
+| # | 形态 / max_tokens | HTTP | 脱敏请求 ID | 网关模型头 / 响应 model | 延迟（首响应 / 调用） | 结果与用量 | 费用 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 流式 SSE（网关默认）/ 64 | 200 | `4fb9323ce5a2c5b4cc7d5a7ea57ef178` | `workbuddy/deepseek-v4.1-flash` / 未捕获 | 5.6566s / 5.7982s | 解析出 `{"canary":"R05_OK","n":1}`；SSE 旁路未抓原始 usage，`calls.cost=1.8e-05`（本地价表） | 无 usage 行 |
+| 2 | 非流式（`SE_EXEC_AI_STREAM=0`）/ 32 | 200 | `b5e487901b6be94f0f01f0bd145b95cc`（响应 id `chatcmpl-b5e487901b6be94f0f01f0bd145b95cc`） | `workbuddy/deepseek-v4.1-flash` / `group/auto-deepseek-v4-1-flash` | 2.4447s / 2.445s | 内容 `{"canary":"R05_OK","n":1,"nonce":"7d30a8f2741b"}`、`finish_reason=stop`；usage prompt 70 / completion 26 / total 96、reasoning 0；`calls.cost=2.6e-05` | 网关列表价估算 2.61e-05 USD |
+
+- 合计 2 次真实请求、输出预算 64+32 tokens；本地价表合计 4.4e-05 USD，可归属的按量费用 2.61e-05 USD（第 1 次 usage 未捕获）。第 2 次为补齐 usage/费用证据的极小补充请求；两次均 HTTP 200、无重试、无主备切换（`fallback_invoked=false`、`last_used_fallback=false`）。
+- 证据：`.team/r05_real_canary_evidence.json`、`.team/r05_real_canary_evidence_nonstream.json`、日志 `.team/r05_real_canary*.log`、脚本 `.team/r05_canary.py`。独立 QA：**没有**调用独立 L2 QA 模型；仅由 `.team/r05_canary_qa.py` 对已记录证据做确定性校验（78 项检查全部通过、`verdict=PASS`，见 `.team/r05_canary_qa_report.json` / `.team/r05_canary_qa.log`），并明确标注 `NOT an L2 QA model verdict`。canary「产物」仅为 JSON 回复，不是完整任务产物。
+- 未覆盖：主模型 `auto/deepseek-v4-pro` / `auto/glm-5.4` 未调用，主→备容灾未验证；真实供应商 429/5xx/超时未出现；无法从响应头确认真实权重版本（仅见 `workbuddy/deepseek-v4.1-flash` 与 `group/auto-deepseek-v4-1-flash` 别名）。
+
+#### 17.6.3 真实构建/运行命令（历史生成产物，非本分支产物）
+
+- 构建对象：主工作区 `workspace/proj-546523/game`（`lighthouse-watch-game`，web-canvas-ts：TypeScript + Canvas2D；workspace 仓库 HEAD `3013fe1`、工作树干净；24 个源文件，源树 sha256 `0eccf711fac8fe8ae87062e07f1ed2e6716e432ab6a764a30cfbee1ff9762fad`）。该目录被主仓 `.gitignore` 忽略，是历史 E8 bootstrap 产物（12-17），**不是本分支 `48f94df` 的构建结果，也不是尚未产出的 R-02 垂直切片**（`wt-r02` 仍在基线 `48f94df`）。本仓库内没有可构建的 `game/` 工程。
+- 可重复探针（`.team/r05_build_probe.ps1`，只读源、在 `.team/r05_build_probe/game` 临时副本内操作；先删除副本 `dist/` 证明从源码重建）：Node v24.15.0 / npm 12.0.2。
+
+| 命令（副本 `game/` 内） | 退出码 | 耗时 | 关键输出/产物 |
+| --- | --- | --- | --- |
+| `npm run build`（`tsc -p tsconfig.json`） | 0 | 1.107s | 新生成 `dist/` 12 个文件，含 `dist/main.js` 6742B、`dist/modules/engine.js` 12323B 与 `.d.ts`/`.map` |
+| `npm test`（`node --test tests/replay.test.mjs`） | 0 | 0.870s | 5/5 通过（契约 16 状态/12 事件/3 输入；确定性五回合+黎明三键回放至 VICTORY；幽灵船绿灯；灯温 100 熔断；存读档回环） |
+| `node tools/saveload_check.mjs` | 0 | 0.090s | `{"ok":true,"turn":2,"phase":"TURN_ACTIVE"}` |
+| `node tools/perf_probe.mjs` | 0 | 0.090s | `{"ok":true,"ticks":600,"elapsedMs":1.605}` |
+| `node tools/render_preview.mjs` | 0 | 0.082s | `{"ok":true,"target":"index.html",...,"size":"1280x720"}`（仅目标存在性检查） |
+| `node tools/scenario_replay.mjs tests/scenarios/sys-001/index.yaml` | 0 | 0.086s | **非通过**：输出 `{"passed":false,...,"errors":["无法解析场景 JSON: ..."]}`；存档的 6 份 QA bundle 是 `scenario_bundle/v1` YAML，而该 CLI 读 `scenario/v1` JSON，且 `passed:false` 时进程仍退出 0（工具自身缺陷，未改）。这些 bundle 未被执行验证 |
+
+- 证据：`.team/r05_build_evidence.json`（含源文件哈希、逐命令输出、dist 清单与退出码）、`.team/r05_build_logs/*.log`、`.team/r05_build_probe.ps1`。构建产物为未跟踪临时副本，未提交。
+
+#### 17.6.4 自动化浏览器冒烟（非人工可玩性验收）
+
+- 在 `.team/r05_build_probe/game` 上用 `python -m http.server 8765 --bind 127.0.0.1` 静态托管，Chrome 158.0.8127.108 headless 通过 CDP 打开 `http://127.0.0.1:8765/index.html`；用 `Input.dispatchMouseEvent` 在按钮中心做**真实鼠标点击**（每次点击前 `elementFromPoint` 命中按钮），不是 `element.click()`；脚本 `.team/r05_browser_smoke.mjs`，证据 `.team/r05_browser_smoke_evidence.json`。
+- 实际点击序列（9 次）：鸣笛→绿灯→红灯→红灯→鸣笛→绿灯→红灯→（黎明）鸣笛→绿灯。HUD 轨迹：`1/6 TURN_ACTIVE` → `2/6` → `3/6` → `4/6` → `5/6` → `6/6 DAWN_REVIEW`（日志 `EVT_LATE_TELEGRAM_REVEALED (T6)`，按钮改标「体面封存/自曝误判」）→ `EVT_FOGHORN_ECHO_TRIGGERED (T6)` → `6/6 VICTORY`（`EVT_RUN_TERMINATED (T6)`，灯油 37 / 灯温 57 / 港口安全 100 / ↑ HIGH · 24）；12 项自动检查全部通过。
+- 网络：`index.html`、`dist/main.js`、`dist/generated/contracts.js`、`dist/modules/engine.js`、`dist/generated/data_schema.js` 均 200；仅 `favicon.ico` 404（`index.html` 未声明 icon，纯外观）。无 JS 异常/未处理 rejection；控制台仅上述 favicon 404 与本探针 `getImageData` 像素采样诱发的 Canvas2D `willReadFrequently` 警告。
+- 截图：`.team/r05_browser_shots/00_initial.png`、`07_dawn_review.png`、`09_victory.png`；服务/浏览器日志 `.team/r05_browser_server.log`、`.team/r05_browser_chrome.log`。
+- 观察（未修，非 R-05 范围）：VICTORY 后三个按钮仍 `disabled=false` 且标签回到放行/拦停/鸣笛文案（只有 DAWN_REVIEW 显示封存/自曝），可能被继续点击；历史产物中的小体验缺口。
+- 这是**自动化的规则/DOM/Canvas 冒烟**，不等于人工试玩判定；人工可玩性仍未验收。
+
+#### 17.6.5 仍未验证与结论边界
+
+1. **真实供应商 429**：未触发、未观察，canary 均为 200；若验收硬性要求供应商侧受控事件/可归属响应，仍缺该项证据。
+2. **真实生产任务与主备容灾**：未在拟发布 owner/roster 下运行完整任务（如历史真实建图），canary 仅直调备选小模型 2 次；主模型 `auto/deepseek-v4-pro`/`auto/glm-5.4` 与 fallback 切换未验。
+3. **独立 QA**：未调用独立 L2 QA 模型；仅有确定性脚本校验（78 项通过）与自动化浏览器断言。
+4. **目标发布构建**：只构建了主工作区历史 E8 产物；本分支无游戏源码，R-02 垂直切片尚未产出，不能把本次构建当作最终交付包验收。
+5. **人工可玩性**：未进行；仅自动 headless Chrome 鼠标点击至 VICTORY。
+6. **QA bundle 执行**：`tests/scenarios/sys-*/index.yaml`（6 份）未能由 `tools/scenario_replay.mjs` 执行（schema 不匹配且非零失败被吞为 exit 0）；仅 `tests/replay.test.mjs` 的 5 项规则级回放通过。
+
+**结论**：可控 HTTP 故障语义（含 HTTP-date）已由真实回环端点的 10 项测试闭环；真实模型小请求、历史产物真实构建与自动浏览器冒烟各留有原始证据；但真实 429、完整生产任务/独立 QA、目标构建与人工可玩性仍属未验证，R-05 不能标记为全部通过。

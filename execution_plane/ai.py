@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from base64 import b64decode
 from dataclasses import dataclass, field
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from graphlib import TopologicalSorter
 from http.client import HTTPException
 import json
@@ -87,7 +89,15 @@ MAX_RETRY_AFTER_SECONDS = 120.0
 
 
 def _parse_retry_after(exc: BaseException) -> float | None:
-    """Return numeric ``Retry-After`` seconds from an HTTP error, if present."""
+    """Return ``Retry-After`` delay seconds from an HTTP error, if present.
+
+    RFC 9110 allows both delta-seconds (``Retry-After: 120``) and an HTTP-date
+    (``Retry-After: Wed, 21 Oct 2015 07:28:00 GMT``).  Delta-seconds are used
+    as-is; an HTTP-date is converted to the remaining wait relative to now
+    (a date in the past means "retry now", i.e. 0 seconds).  Anything else
+    (negative/NaN/inf numbers, malformed dates, missing header) returns
+    ``None`` so the caller falls back to its local exponential backoff.
+    """
     if not isinstance(exc, HTTPError):
         return None
     try:
@@ -99,10 +109,27 @@ def _parse_retry_after(exc: BaseException) -> float | None:
     try:
         seconds = float(raw)
     except (TypeError, ValueError):
+        seconds = None
+    if seconds is not None:
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return seconds
+    try:
+        target = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if not math.isfinite(seconds) or seconds < 0:
+    if target is None:
         return None
-    return seconds
+    if target.tzinfo is None:
+        # RFC 9110 HTTP-dates are always GMT; asctime-style dates parse naive.
+        target = target.replace(tzinfo=timezone.utc)
+    try:
+        delta = target.timestamp() - time.time()
+    except (OverflowError, OSError, ValueError):
+        return None
+    if not math.isfinite(delta):
+        return None
+    return max(0.0, delta)
 
 
 def _retry_delay_seconds(spec: Model, attempt: int, exc: BaseException | None = None) -> float:
