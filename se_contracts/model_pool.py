@@ -594,6 +594,27 @@ L3_MODEL_FIELDS: Tuple[str, ...] = (
 )
 
 
+def _default_total_qa_spec() -> Dict[str, Any]:
+    """Default ``total_qa`` slot, mirroring ``execution_plane.ai.default_total_qa``.
+
+    Persisted rosters written before the total-merger QA role existed have no
+    ``total_qa`` key.  ``Roster.model_validate`` fills it with the mock
+    placeholder; the pool conversion must do the same so that
+    ``from_l3_roster -> to_l3_roster -> Roster -> from_l3_roster`` truly
+    round-trips to an equal pool instead of growing an extra default slot.
+    """
+    return {
+        "adapter": "mock",
+        "provider": "mock",
+        "model": L3_DEFAULT_TOTAL_QA_MODEL,
+        "api_base": "",
+        "api_key_env": "QA_API_KEY",
+        "fallback_model": "",
+        "timeout_sec": 180,
+        "max_attempts": 2,
+    }
+
+
 def from_l3_roster(roster: Mapping[str, Any]) -> ModelPool:
     """Convert a ``Roster`` payload (dict or ``model_dump()``) into a pool."""
     payload = dict(roster or {})
@@ -617,6 +638,9 @@ def from_l3_roster(roster: Mapping[str, Any]) -> ModelPool:
         slots[slot.role] = slot
     for kind in ("dispatch", "merge", "total_qa"):
         agent = payload.get(kind)
+        if kind == "total_qa" and not isinstance(agent, Mapping):
+            # 旧 roster 没有 total_qa 槽位，与 Roster 的默认工厂保持同口径。
+            agent = _default_total_qa_spec()
         if isinstance(agent, Mapping):
             slot = _spec_to_slot(kind, agent, default_timeout=150)
             slot.extras.update({"kind": kind})
@@ -681,16 +705,7 @@ def to_l3_roster(pool: ModelPool) -> Dict[str, Any]:
         # slot verbatim.
         "total_qa": tail.get(
             "total_qa",
-            {
-                "adapter": "mock",
-                "provider": "mock",
-                "model": L3_DEFAULT_TOTAL_QA_MODEL,
-                "api_base": "",
-                "api_key_env": "QA_API_KEY",
-                "fallback_model": "",
-                "timeout_sec": 180,
-                "max_attempts": 2,
-            },
+            _default_total_qa_spec(),
         ),
     }
     return roster

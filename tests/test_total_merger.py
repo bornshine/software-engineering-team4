@@ -36,6 +36,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -547,7 +548,9 @@ class TestServiceFailureAdjudication(ServiceChainFixture):
         # candidate 后篡改 SYS-001 产物正文（sha 不变，package_index 不变）：
         # deliver 持久化的载荷带坏正文，总合流哈希校验必须抓到。
         db_path = self.state_root / "execution.sqlite3"
-        with sqlite3.connect(db_path) as db:
+        # sqlite3.Connection 的上下文管理器只提交/回滚，不关闭连接；Windows
+        # 下未关闭的连接会持有 DB 句柄，导致 teardown 删除临时目录 WinError 32。
+        with closing(sqlite3.connect(db_path)) as db:
             row = db.execute(
                 "SELECT state FROM execution_plans WHERE project_id=? AND spec_version=?",
                 (PROJECT, SPEC),
@@ -562,6 +565,7 @@ class TestServiceFailureAdjudication(ServiceChainFixture):
                 "UPDATE execution_plans SET state=? WHERE project_id=? AND spec_version=?",
                 (json.dumps(plan, ensure_ascii=False), PROJECT, SPEC),
             )
+            db.commit()
         self.cmd("deliver", M01_CORE)
         self.cmd("receive", M01_CORE)
 
@@ -1224,7 +1228,7 @@ class TestRestartRecovery(DirectMergerFixture):
 
     def _total_db(self) -> Path:
         for path in sorted(self.state_root.rglob("*.sqlite3")):
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db:
                 tables = {r[0] for r in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'")}
             if "total_packages" in tables:
@@ -1232,7 +1236,7 @@ class TestRestartRecovery(DirectMergerFixture):
         self.fail(f"total_packages 表未找到于 {self.state_root}（B 持久化缺失）")
 
     def _set_package_status(self, group_id: str, status: str) -> None:
-        with sqlite3.connect(self._total_db()) as db:
+        with closing(sqlite3.connect(self._total_db())) as db:
             cur = db.execute(
                 "UPDATE total_packages SET status=? "
                 "WHERE project_id=? AND spec_version=? AND group_id=?",
@@ -1240,6 +1244,7 @@ class TestRestartRecovery(DirectMergerFixture):
             )
             self.assertGreaterEqual(cur.rowcount, 1,
                                     f"total_packages 无 {group_id} 行可改")
+            db.commit()
 
     def _fresh_driver(self) -> MergerDriver:
         return MergerDriver(self, self.state_root, self.factory)
@@ -1513,7 +1518,7 @@ class TestTotalEventsNotInRemoteOutbox(ServiceChainFixture):
                              "MILESTONE_ACTIVE")
 
         db_path = self.state_root / "execution.sqlite3"
-        with sqlite3.connect(db_path) as db:
+        with closing(sqlite3.connect(db_path)) as db:
             tables = {r[0] for r in db.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("execution_remote_outbox", tables,

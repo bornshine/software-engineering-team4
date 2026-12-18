@@ -35,7 +35,11 @@ from se_contracts.model_pool import (
 ROOT = Path(__file__).resolve().parents[1]
 L1_SETTINGS = ROOT / ".deliberation" / "_runtime_settings.json"
 L2_SETTINGS = ROOT / ".orchestrator" / "_qa_settings.json"
-L3_ROSTER = ROOT / ".execution_plane" / "_default_ai_roster.json"
+# L3 真实默认 roster 的受控快照（无凭据、随仓库跟踪）。运行期
+# .execution_plane/ 被 gitignore，干净 worktree / 评审环境没有本机副本；
+# 直接读它会让 schema 往返测试静默退化成“缺文件”。快照与
+# .execution_plane/_default_ai_roster.json 的线上默认配置保持一致。
+L3_ROSTER = ROOT / "fixtures" / "config" / "l3_roster_live.json"
 
 
 def _live_slot(role: str = "lead_designer", **kwargs) -> ModelSlot:

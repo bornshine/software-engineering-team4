@@ -36,7 +36,7 @@ class WriteScopeGuardTests(unittest.TestCase):
 
     def landed_files(self) -> list[str]:
         return sorted(
-            str(path.relative_to(self.root))
+            path.relative_to(self.root).as_posix()
             for path in self.root.rglob("*")
             if path.is_file()
         )

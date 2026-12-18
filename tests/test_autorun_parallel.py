@@ -536,6 +536,12 @@ class TestAutorunParallelRealService(unittest.TestCase):
                 "state_root": str(state_root),
                 "execution_templates": [str(self.template)],
                 "execution_autorun": {"max_item_retries": 0},
+                # 本用例验证 L3 并发调度/依赖门控与旧式 E8 交付，不覆盖执行层
+                # 总合流；旧 roster 的 total_qa 是 mock 占位，默认
+                # integration_owner=execution 会额外触发 receive/总合流并以
+                # TOTAL_QA_CONFIG_UNAVAILABLE 拒绝。显式走 legacy E8 路径，
+                # 保持原断言（步序只到 candidate/deliver）不变。
+                "integration_owner": "orchestrator",
             },
             base_dir=ROOT,
             force_mock=False,
