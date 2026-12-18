@@ -402,6 +402,10 @@ flowchart LR
 - 它**不会**自动运行跨模块测试、不会替执行层做集成验证。联调检查项（`checks`）与涉及符号会随 `arch-directive.xintegr_targets` 与 E1 的 `delivery_directive.coordination` 下发给执行层，要求在各组自检与 QA 阶段执行；最终是否真的联调通过，仍由 L3/CI + QA 验收负责。
 - 若旧项目/旧会话没有 XINTEG TaskRecord，前端显示"未生成"（`MISSING`）而不是报错；不阻塞旧流程。
 - 若 LLM 生成的 XINTEG 覆盖不全，校验会检查覆盖关系；回退图由 `_derive_relations` 按交互矩阵全量生成。
+- v6.4 R-02 增补：XINTEG 联调路径现在是"垂直切片（pilot profile）"的锚点——架构计划顶层 `pilot_profile`
+  声明一条跨模块交互路径 + 任务依赖闭包 + 交付清单/预算/退出标准；E1 计划顶层 `pilot` 记录切片组/扩面组；
+  `dispatch_ready_groups` 在切片验收通过前不给扩面组派发授权（显式 `waiting_pilot`/`pilot_failed`/`pilot_pending_approval`/
+  `pilot_budget_exceeded`/`pilot_exit_criteria_unmet` 停因），通过后按既有依赖释放。详见 `docs/r02_vertical_slice_pilot_gate.md`。
 
 ### 5.5 对执行层的实际影响（本期）
 

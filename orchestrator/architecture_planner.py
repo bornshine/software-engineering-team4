@@ -36,6 +36,7 @@ from se_contracts.schemas import (
     TaskRecord,
     TaskStatus,
 )
+from orchestrator.pilot_profile import build_default_pilot_profile, validate_pilot_profile
 
 PRODUCTION_KINDS = (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
 ARCH_SCHEMA_VERSION = "arch-plan/v1"
@@ -69,6 +70,11 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     "max_repair_rounds": 2,
     "fallback": "deterministic",
     "record_plan": True,
+    # R-02 扩面闸门：auto = 新架构计划一律携带 pilot_profile（最小垂直切片），扩面组必须等切片
+    # 验收通过才可派发；off = 只保留 profile 计划数据、不阻断派发（旧项目/无 pilot 计划的
+    # 行为始终不受影响）。由 engine 从配置 dag_architect.pilot_gate 读取
+    # （兼容旧别名 architecture.pilot_gate）。
+    "pilot_gate": "auto",
 }
 
 
@@ -293,7 +299,8 @@ _ARCH_SYSTEM_PROMPT = """你是一名严谨的游戏制作软件架构师兼编�
 6. 硬依赖克制：tasks[].depends_on 只写“真实数据/契约前置”（如 B 必须等 A 的产物才能开工），尽量少写跨模块硬依赖；能用 XINTEG + 软关联表达的就不要写成硬依赖。depends_on 只能引用已存在任务 ID；不得成环；不得形成模块级环（模块间硬依赖必须是无环 DAG）。
 7. 不得把 TECH-001、INTEG-*、QA-FINAL 写进 modules/tasks；它们由编排层自动生成。
 8. 所有输出用中文（ID/符号保持原样）。strategy_summary 用 2~3 句说明拆分策略、跨模块联调组织方式与关键路径取舍；risks 列出 2~4 条风险及缓解措施。
-9. symbols 只能使用上下文中真实出现的契约符号，不得臆造。"""
+9. symbols 只能使用上下文中真实出现的契约符号，不得臆造。
+10. pilot_profile（最小可玩垂直切片，先最小闭环、验收通过后再扩面）：选一条跨模块交互路径（通常一个 XINTEG 及其触发任务），声明切片模块与覆盖这些模块全部任务的依赖闭包 task_ids（必须包含全部前置依赖）；deliverables/budget/exit_criteria 必须与切片规模匹配，exit_criteria 的 require_* 不得关闭，policy.enforcement 固定为 gate、release 固定为 after_pilot_passed。未声明 pilot_profile 时校验器会按 XINTEG 自动推导一个确定性切片，不影响校验通过。"""
 
 
 def _arch_output_schema_text(context: Dict[str, Any]) -> str:
@@ -349,6 +356,21 @@ def _arch_output_schema_text(context: Dict[str, Any]) -> str:
                     "rationale": "为什么需要联调",
                 }
             ],
+            "pilot_profile": {
+                "schema_version": "pilot-profile/v1",
+                "pilot_id": "PILOT-M01-M03",
+                "title": "最小可玩闭环（占位示例，按实际路径改写）",
+                "modules": ["M01", "M03"],
+                "task_ids": ["SYS-001", "REQ-NARR-SCN001"],
+                "interaction_path": {"xintegr_ids": ["XINTEG-M01-M03"]},
+                "budget": {"max_tasks": 2, "max_groups": 2, "max_hours": 8, "max_failed_attempts": 1},
+                "exit_criteria": {
+                    "require_groups_active": True,
+                    "require_tasks_succeeded": True,
+                    "require_xintegr_succeeded": True,
+                    "require_deliverables_complete": True,
+                },
+            },
             "risks": [{"summary": "风险", "mitigation": "缓解措施"}],
         },
         ensure_ascii=False,
@@ -375,6 +397,7 @@ def build_arch_prompts(
 - 跨模块软关联（cross_links/arbitration）不参与调度；硬依赖 depends_on 只写真实前置，跨模块硬依赖尽量 <= 3 条，且模块级不得成环。
 - symbols 只能从上下文中的真实符号（ST_*、EVT_*、IN_* 等）选择，不得臆造。
 - risks 给 2~4 条并带 mitigation；strategy_summary 说明模块拆分、跨模块联调、关键路径与减重余量考虑。
+- 可选 pilot_profile：声明“先最小闭环、通过后再扩面”的垂直切片（一条跨模块交互路径 + 切片任务依赖闭包 + 交付清单/预算/退出标准）；不声明时校验器按 XINTEG 自动推导。声明后必须与 modules/tasks 自洽，否则按校验错误要求重画。
 - 你必须在模块层就体现“模块之间有关联、可联调”：不要把四个平行大模块各自堆任务。
 """
     if previous_plan is None or not errors:
@@ -554,7 +577,7 @@ def deterministic_plan(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
 
     task_modules = _task_module_map(task_entries)
     links, arbitration, xintegr, risks = _derive_relations(bundle, baseline_graph, modules, task_modules)
-    return {
+    plan: Dict[str, Any] = {
         "schema_version": ARCH_SCHEMA_VERSION,
         "source": "deterministic",
         "fallback_reason": None,
@@ -571,6 +594,10 @@ def deterministic_plan(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
         "xintegr": xintegr,
         "risks": risks,
     }
+    # R-02：确定性基线与 LLM 计划一样，总是附带一个显式的最小垂直切片 profile
+    # （选跨模块 XINTEG 交互路径 → 依赖闭包 → 交付清单/预算/退出标准），由编译器带到 E1。
+    plan["pilot_profile"] = build_default_pilot_profile(plan, baseline_graph)
+    return plan
 
 
 # ---------------------------------------------------------------------------
@@ -1216,6 +1243,16 @@ def validate_and_normalize(
         "xintegr": xintegr,
         "risks": risks,
     }
+    # R-02：pilot_profile 走与 modules/tasks 同样的校验/修复通道。LLM 未声明时自动推导
+    # （warning，不算错误）；声明了但引用不存在/不是依赖闭包/预算不足/弱化退出标准 → errors，
+    # 触发既有修复轮或确定性回退。确定性基线总是自带合法 profile。
+    pilot_raw = plan.get("pilot_profile") if isinstance(plan, dict) else None
+    pilot_normalized, pilot_errors, pilot_warnings = validate_pilot_profile(
+        pilot_raw, normalized, baseline_graph
+    )
+    errors.extend(pilot_errors)
+    warnings.extend(pilot_warnings)
+    normalized["pilot_profile"] = pilot_normalized
     return normalized, errors, warnings
 
 

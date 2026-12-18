@@ -103,6 +103,9 @@ dag_architect:
   max_repair_rounds: 2
   fallback: deterministic
   record_plan: true
+  # R-02 垂直切片扩面闸门：auto（默认）= 架构计划携带 pilot_profile 时，切片验收通过前
+  # 阻断扩面组派发；off = 仅保留切片计划数据、不阻断派发（LLM/计划不能自行关闭）。
+  pilot_gate: auto
 
 # 2) 减重（工作量裁减）：执行层报告时间不够时，按优先级/档位提出自动+待人工审批的减重方案。
 descoping:

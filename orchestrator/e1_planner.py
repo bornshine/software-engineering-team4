@@ -17,6 +17,7 @@ from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.schemas import HandoffBundle, OrchestratorError, SessionState, TaskKind, TaskStatus
 from se_contracts.write_scope import is_path_allowed
+from orchestrator.pilot_profile import build_e1_pilot_state
 
 KIND_TO_DISCIPLINE = {
     TaskKind.TECH: "tech",
@@ -58,6 +59,7 @@ def build_e1_plan(
     *,
     template: Optional[Dict[str, Any]] = None,
     architecture: Optional[Dict[str, Any]] = None,
+    pilot_gate: str = "auto",
 ) -> Dict[str, Any]:
     """Build deterministic E1 group plan covering TECH-001 (BOOTSTRAP) + all production tasks.
 
@@ -224,6 +226,14 @@ def build_e1_plan(
     if architecture_used:
         plan["schema_version"] = "e1-plan/v3"
         plan["architecture_hash"] = stable_json_sha256(architecture)
+    # R-02: derive the vertical-slice boundary from the architecture profile.
+    # Old/template plans (no pilot_profile) keep the exact pre-R-02 layout.
+    if architecture_used and isinstance(architecture, dict):
+        pilot_state = build_e1_pilot_state(
+            architecture.get("pilot_profile"), groups, gate_mode=pilot_gate
+        )
+        if pilot_state is not None:
+            plan["pilot"] = pilot_state
     return plan
 
 

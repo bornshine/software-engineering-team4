@@ -105,6 +105,7 @@ from .integration_contract import (
     resolve_integration_policy,
 )
 from .job_runner import OrchestrationJobRunner
+from .pilot_profile import PILOT_WAITING, evaluate_pilot_gate
 from .project_fsm import transition_project_state
 from .state_store import StateStore
 from .verifier.level2_qa import run_level2_qa, should_require_spot_check
@@ -543,7 +544,13 @@ class OrchestratorEngine:
         b = bundle or self._get_bundle(session)
         tpl = self.e1_templates.get((session.project_id, session.spec_version))
         architecture = self._get_architecture(session.project_id, session.spec_version)
-        plan = build_e1_plan(session, b, template=tpl, architecture=architecture)
+        plan = build_e1_plan(
+            session,
+            b,
+            template=tpl,
+            architecture=architecture,
+            pilot_gate=self._pilot_gate_mode(),
+        )
         state = {
             "project_id": session.project_id,
             "spec_version": session.spec_version,
@@ -2059,6 +2066,89 @@ class OrchestratorEngine:
         except (TypeError, ValueError):
             return 3
 
+    def _pilot_gate_mode(self) -> str:
+        """Operator switch for the vertical-slice expansion gate (R-02).
+
+        The gate is ON by default (``"auto"``) for architecture plans that carry a
+        ``pilot_profile``. Only an explicit configuration value ``off``
+        (``dag_architect.pilot_gate=off``; legacy alias ``architecture.pilot_gate``)
+        disables it; LLM/plan output can never turn the gate off.
+        """
+        cfg = self.config if isinstance(self.config, dict) else {}
+        raw: Any = None
+        for key in ("dag_architect", "architecture"):
+            block = cfg.get(key)
+            if isinstance(block, dict) and block.get("pilot_gate") is not None:
+                raw = block.get("pilot_gate")
+                break
+        if raw is None:
+            return "auto"
+        val = str(getattr(raw, "value", raw)).strip().lower()
+        return "off" if val in ("off", "false", "0", "disabled", "none") else "auto"
+
+    def _pilot_gate_snapshot(
+        self,
+        session: SessionState,
+        state: Dict[str, Any],
+        architecture: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Evaluate the expansion gate for a loaded E1/E8 state (read-only)."""
+        plan = state.get("plan") if isinstance(state, dict) else {}
+        plan = plan if isinstance(plan, dict) else {}
+        plan_groups = plan.get("groups") if isinstance(plan.get("groups"), dict) else {}
+        pilot = plan.get("pilot") if isinstance(plan.get("pilot"), dict) else None
+        profile = architecture.get("pilot_profile") if isinstance(architecture, dict) else None
+        tasks = getattr(session, "tasks", {}) or {}
+        task_states: Dict[str, str] = {}
+        task_decisions: Dict[str, Optional[str]] = {}
+        task_hours: Dict[str, float] = {}
+        task_attempts: Dict[str, int] = {}
+        task_waived: Dict[str, bool] = {}
+        for tid, task in tasks.items():
+            key = str(tid)
+            task_states[key] = str(getattr(getattr(task, "state", None), "value", getattr(task, "state", "")) or "PENDING")
+            dk = getattr(task, "decision_kind", None)
+            if dk is not None:
+                task_decisions[key] = str(getattr(dk, "value", dk))
+            try:
+                task_hours[key] = float(getattr(task, "estimate_hours", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                task_hours[key] = 0.0
+            try:
+                task_attempts[key] = int(getattr(task, "attempts_failed", 0) or 0)
+            except (TypeError, ValueError):
+                task_attempts[key] = 0
+            skip = getattr(task, "skip", None)
+            task_waived[key] = bool(getattr(skip, "waiver", False))
+        group_kinds = {
+            str(gid): str((entry or {}).get("group_kind") or "production")
+            for gid, entry in plan_groups.items()
+            if isinstance(entry, dict)
+        }
+        expansion = pilot.get("expansion_group_ids") if isinstance(pilot, dict) else None
+        return evaluate_pilot_gate(
+            profile if isinstance(profile, dict) else None,
+            pilot,
+            all_group_ids=[str(g) for g in plan_groups],
+            group_kinds=group_kinds,
+            dispatched=state.get("dispatched") if isinstance(state.get("dispatched"), dict) else {},
+            task_states=task_states,
+            task_decisions=task_decisions,
+            task_hours=task_hours,
+            task_attempts=task_attempts,
+            task_waived=task_waived,
+            expansion_group_ids=expansion if isinstance(expansion, list) and expansion else None,
+        )
+
+    def get_pilot_gate(self, project_id: str) -> Dict[str, Any]:
+        """Read-only expansion-gate snapshot for a project (API / tests / UI)."""
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            architecture = self._get_architecture(project_id, session.spec_version)
+            return self._pilot_gate_snapshot(session, state, architecture)
+
     def _task_satisfied(self, task: Optional[TaskRecord]) -> bool:
         if task is None:
             return False
@@ -2134,6 +2224,14 @@ class OrchestratorEngine:
             active_groups = {
                 gid for gid, rec in state["dispatched"].items() if rec.get("status") == "MILESTONE_ACTIVE"
             }
+            # R-02 vertical slice gate: until the pilot slice passes its exit criteria,
+            # expansion groups MUST NOT receive new dispatch authorization through
+            # this normal entry. Already-emitted pending events are re-sent below
+            # (authorization already exists) so work in flight is never stranded.
+            pilot_gate = self._pilot_gate_snapshot(session, state, architecture)
+            pilot_blocked_gids: set = set()
+            if pilot_gate is not None and not pilot_gate.get("allowed"):
+                pilot_blocked_gids = {str(g) for g in (pilot_gate.get("blocked_groups") or [])}
 
             candidates: List[Dict[str, Any]] = []
             for gid, entry in sorted(plan_groups.items()):
@@ -2143,6 +2241,9 @@ class OrchestratorEngine:
                     # 待发重送：授权已发出（或可能已发出），任务状态已是 RUNNING，
                     # 不再走就绪/尝试次数检查，原样重送落盘的待发事件。
                     candidates.append(entry)
+                    continue
+                if gid in pilot_blocked_gids:
+                    # 扩面组在切片通过前不获得授权（不是隐藏：返回明确状态/停因）。
                     continue
                 if budget_blocked:
                     continue
@@ -2161,7 +2262,17 @@ class OrchestratorEngine:
                     candidates.append(entry)
 
             if not candidates:
-                return {"dispatched_groups": []}
+                result: Dict[str, Any] = {"dispatched_groups": []}
+                if pilot_gate is not None and not pilot_gate.get("allowed"):
+                    result.update(
+                        {
+                            "status": pilot_gate.get("status"),
+                            "reason": pilot_gate.get("reason"),
+                            "blocked_groups": sorted(pilot_blocked_gids),
+                            "pilot_gate": pilot_gate,
+                        }
+                    )
+                return result
 
             # v6: CPM-aware dispatch order (lowest slack first) when the architecture plan is active.
             if architecture is not None:
@@ -2481,6 +2592,11 @@ class OrchestratorEngine:
             result: Dict[str, Any] = {"dispatched_groups": dispatched_ids}
             if budget_limited:
                 result.update({"budget_limited": True, "reason": budget_limit_reason})
+            if pilot_gate is not None and not pilot_gate.get("allowed"):
+                result["status"] = pilot_gate.get("status")
+                result["reason"] = pilot_gate.get("reason")
+                result["blocked_groups"] = sorted(pilot_blocked_gids)
+                result["pilot_gate"] = pilot_gate
             return result
 
     def _reject_incoming_message(

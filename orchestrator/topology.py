@@ -22,6 +22,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import re
 
 from se_contracts.schemas import HandoffBundle, SessionState, TaskStatus
+from orchestrator.pilot_profile import evaluate_pilot_gate
 
 PRODUCTION_KINDS = {"SYS", "NAR", "ART", "AUD"}
 SCN_RE = re.compile(r"SCN-?(\d+)", re.IGNORECASE)
@@ -576,6 +577,82 @@ def _apply_order_projection(
     }
 
 
+def _build_pilot_projection(
+    arch: Dict[str, Any],
+    pilot: Optional[Dict[str, Any]],
+    group_rows: List[Dict[str, Any]],
+    tasks: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """R-02: read-only vertical-slice projection (pilot boundary + live gate state).
+
+    Returns ``None`` for old projects/plans without ``plan["pilot"]`` so the
+    architecture view stays exactly as it was before R-02.
+    """
+    if not isinstance(pilot, dict) or not pilot:
+        return None
+    profile = arch.get("pilot_profile") if isinstance(arch.get("pilot_profile"), dict) else None
+    status_by_group = {str(g.get("group_id") or ""): str(g.get("status") or "PENDING") for g in group_rows}
+    kinds_by_group = {str(g.get("group_id") or ""): str(g.get("group_kind") or "production") for g in group_rows}
+    pilot_group_ids = [str(g) for g in (pilot.get("pilot_group_ids") or []) if str(g) in status_by_group]
+    expansion_group_ids = [str(g) for g in (pilot.get("expansion_group_ids") or []) if str(g) in status_by_group]
+    gate = evaluate_pilot_gate(
+        profile,
+        pilot,
+        all_group_ids=list(status_by_group),
+        group_kinds=kinds_by_group,
+        dispatched={gid: {"status": st} for gid, st in status_by_group.items()},
+        task_states={str(tid): str((t or {}).get("state") or "PENDING") for tid, t in tasks.items()},
+        task_hours={str(tid): float((t or {}).get("estimate_hours", 0.0) or 0.0) for tid, t in tasks.items()},
+        task_attempts={str(tid): int((t or {}).get("attempts_failed", 0) or 0) for tid, t in tasks.items()},
+        task_waived={str(tid): bool(((t or {}).get("skip") or {}).get("waiver")) for tid, t in tasks.items()},
+        expansion_group_ids=expansion_group_ids or None,
+    )
+    pilot_set = set(pilot_group_ids)
+    pilot_task_ids = sorted(
+        {
+            str(t)
+            for g in group_rows
+            if str(g.get("group_id") or "") in pilot_set
+            for t in (g.get("task_ids") or [])
+        }
+        | {str(t) for t in (pilot.get("pilot_task_ids") or [])}
+    )
+    expansion_task_ids = sorted(
+        {
+            str(t)
+            for g in group_rows
+            if str(g.get("group_id") or "") not in pilot_set and str(g.get("group_kind") or "production") != "bootstrap"
+            for t in (g.get("task_ids") or [])
+        }
+        - set(pilot_task_ids)
+    )
+    modules = [str(m) for m in (pilot.get("pilot_module_ids") or (profile or {}).get("modules") or [])]
+    return {
+        "schema_version": "pilot-view/v1",
+        "pilot_id": str(pilot.get("pilot_id") or (profile or {}).get("pilot_id") or ""),
+        "title": str((profile or {}).get("title") or ""),
+        "goal": str((profile or {}).get("goal") or ""),
+        "enforcement": str(pilot.get("enforcement") or "gate"),
+        "status": gate.get("status"),
+        "phase": gate.get("phase"),
+        "allowed": bool(gate.get("allowed")),
+        "passed": bool(gate.get("passed")),
+        "reason": gate.get("reason"),
+        "reasons": list(gate.get("reasons") or []),
+        "pilot_module_ids": modules,
+        "pilot_group_ids": list(gate.get("pilot_groups") or pilot_group_ids),
+        "expansion_group_ids": list(gate.get("expansion_groups") or expansion_group_ids),
+        "blocked_groups": list(gate.get("blocked_groups") or []),
+        "pilot_task_ids": pilot_task_ids,
+        "expansion_task_ids": expansion_task_ids,
+        "interaction_path": (profile or {}).get("interaction_path"),
+        "deliverables": list((profile or {}).get("deliverables") or []),
+        "budget": gate.get("budget") or {},
+        "exit_criteria": list(gate.get("checks") or []),
+        "gate": gate,
+    }
+
+
 def _build_architecture_view(
     architecture: Any,
     descoping: Any,
@@ -585,6 +662,7 @@ def _build_architecture_view(
     integrations: List[Dict[str, Any]],
     project_id: str,
     spec_version: str,
+    pilot: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Project the normalized arch plan onto live session state for the module-map view.
 
@@ -598,13 +676,16 @@ def _build_architecture_view(
 
     task_group: Dict[str, str] = {}
     group_status: Dict[str, str] = {}
+    group_kinds: Dict[str, str] = {}
     for group in group_rows:
         gid = str(group.get("group_id") or "")
         if not gid:
             continue
         group_status[gid] = str(group.get("status") or "PENDING")
+        group_kinds[gid] = str(group.get("group_kind") or "production")
         for tid in _as_str_list(group.get("task_ids")):
             task_group[tid] = gid
+    pilot_projection = _build_pilot_projection(arch, pilot, group_rows, tasks)
 
     plan_tasks: Dict[str, Dict[str, Any]] = {}
     for raw in _as_list(arch.get("tasks")):
@@ -785,6 +866,19 @@ def _build_architecture_view(
                 "xintegr_ids": [],
             }
         )
+
+    if pilot_projection is not None:
+        _pilot_gids = set(pilot_projection["pilot_group_ids"])
+        for m in modules_out:
+            gids = set(_as_str_list(m.get("group_ids")))
+            if _as_str_list(m.get("group_ids")) and all(group_kinds.get(g) == "bootstrap" for g in gids):
+                role = "bootstrap"
+            elif gids & _pilot_gids:
+                role = "pilot"
+            else:
+                role = "expansion"
+            m["pilot_role"] = role
+            m["pilot"] = role == "pilot"
 
     # ------------------------------------------------------------------
     # XINTEG joint-integration nodes (plan order, then session-only nodes)
@@ -1000,7 +1094,7 @@ def _build_architecture_view(
     }
 
     is_backfill = bool(arch.get("backfill")) or str(arch.get("source") or "") == "legacy_backfill"
-    return {
+    view = {
         "schema_version": ARCH_VIEW_SCHEMA,
         "source": str(arch.get("source") or "unknown"),
         "arch_schema_version": str(arch.get("schema_version") or ""),
@@ -1024,6 +1118,10 @@ def _build_architecture_view(
         "stats": stats,
         "ordering": ordering,
     }
+    # R-02: plans without a pilot profile keep the exact pre-R-02 view shape.
+    if pilot_projection is not None:
+        view["pilot"] = pilot_projection
+    return view
 
 
 def build_project_topology(
@@ -1292,6 +1390,26 @@ def build_project_topology(
             }
         )
 
+    # R-02: vertical-slice boundary markers. Only attached when the E1 plan has a
+    # pilot slice; old plans/arch views keep their exact pre-R-02 shape.
+    pilot_projection = _build_pilot_projection(
+        architecture if isinstance(architecture, dict) else {},
+        plan.get("pilot") if isinstance(plan.get("pilot"), dict) else None,
+        groups_out,
+        tasks,
+    )
+    if pilot_projection is not None:
+        _pilot_gids = set(pilot_projection["pilot_group_ids"])
+        for g in groups_out:
+            if g["group_kind"] == "bootstrap":
+                role = "bootstrap"
+            elif g["group_id"] in _pilot_gids:
+                role = "pilot"
+            else:
+                role = "expansion"
+            g["pilot_role"] = role
+            g["pilot"] = role == "pilot"
+
     # ------------------------------------------------------------------
     # 3. Module metadata, integration nodes, QA nodes
     # ------------------------------------------------------------------
@@ -1345,6 +1463,17 @@ def build_project_topology(
                 "interactions": interactions_by_module.get(module_id, []),
             }
         )
+    if pilot_projection is not None:
+        _pilot_gids = set(pilot_projection["pilot_group_ids"])
+        for m in modules_out:
+            if m["module_id"] == "BOOTSTRAP":
+                role = "bootstrap"
+            elif any(g in _pilot_gids for g in m["group_ids"]):
+                role = "pilot"
+            else:
+                role = "expansion"
+            m["pilot_role"] = role
+            m["pilot"] = role == "pilot"
     module_map = {m["module_id"]: m for m in modules_out}
 
     integrations_out: List[Dict[str, Any]] = []
@@ -1558,5 +1687,6 @@ def build_project_topology(
             integrations=integrations_out,
             project_id=topology["project_id"],
             spec_version=topology["spec_version"],
+            pilot=plan.get("pilot") if isinstance(plan.get("pilot"), dict) else None,
         )
     return topology
