@@ -2162,7 +2162,7 @@
       system_no_how_blacklist_clean: "只写玩法不绑代码",
       cross_table_state_event_closed: "状态与设定前后一致",
       pacing_and_cognitive_load_audit: "开局 5 分钟易上手",
-      understanding_echo_aligned: "四部门理解一致",
+      understanding_echo_aligned: "四部门复述齐全",
       feasibility_cold_reader_audit: "玩家盲测体验通过",
     };
 
@@ -2191,14 +2191,15 @@
       `
       : "";
 
+    const blockers = report.issues.filter(i => i.severity === "BLOCKING").length;
     const canProceedStep5 = Boolean(report.passed || report.fuse_tripped_for_human);
 
     container.innerHTML = `
       <div class="table-section" style="max-width:880px;">
         <div class="stage-bar">
           <div class="stage-bar-left">
-            <h2>质量体检</h2>
-            <span class="stage-tag">${report.passed ? "9/9 项全部通过" : `${report.issues.length} 项待修`} · 前5分钟新概念 ${report.first_5min_new_concepts}/3</span>
+            <h2>质量体检 · 第 ${report.round_index} 轮 · 已修补 ${s.step4_patch_rounds} 轮</h2>
+            <span class="stage-tag">${report.passed ? "9/9 项全部通过" : `${blockers} 项阻塞`} · 前5分钟新概念 ${report.first_5min_new_concepts}/3</span>
           </div>
           <div class="stage-bar-tools">
             <button class="ghost-btn" id="btn-re-audit">重检</button>
@@ -2206,10 +2207,12 @@
             <button class="${canProceedStep5 ? "primary-btn" : "quiet-btn"}" id="btn-goto-step5" ${canProceedStep5 ? "" : "disabled"}>确认定稿 →</button>
           </div>
         </div>
+        ${report.repair_note ? `<p>${esc(report.repair_note)}</p>` : ""}
+        ${report.fuse_tripped_for_human ? `<p>已熔断 · ${esc(report.fuse_reason || "请人工裁决")}</p>` : ""}
         <div class="audit-seal-grid">${sealCards}</div>
         <div class="game-card gold-card" style="padding:15px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
           <span style="font-size:13.5px; color:var(--text-sub);">${esc(report.auditor_notes)}</span>
-          <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "通过" : `${report.issues.length} 待修`}</span>
+          <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "通过" : `${blockers} 项阻塞`}</span>
         </div>
         ${issuesHtml}
       </div>
@@ -2252,6 +2255,18 @@
     const rev = state.directorReview || {};
     const isFrozen = s.stage === "FROZEN";
 
+    const audit = s.step4_reports.at(-1);
+    const override = audit?.fuse_tripped_for_human && !audit.passed;
+    const review = override ? `
+      <div class="game-card">
+        <p>第 ${audit.round_index} 轮熔断 · ${esc(audit.fuse_reason)}。请逐项签署主观阻塞，机械错误仍会被编排拒收。</p>
+        ${audit.issues.filter(i => i.severity === "BLOCKING").map(i => `
+          <div><label>${i.layer === "4B_EXPERIENCE" ?
+              `<input type="checkbox" name="override" value="${esc(i.issue_id)}"> 签署豁免` : "机械硬错误"}
+          ${esc(i.issue_id)} · ${esc(i.target_tree_path)} · ${esc(i.message)}</label></div>`).join("")}
+        <input class="input" id="signer" placeholder="签署人姓名或账号（必填）">
+      </div>` : "";
+
     const echoBrief = ["system", "narrative", "art", "audio"]
       .map((d) => {
         const ec = (rev.understanding_echoes || {})[d];
@@ -2290,6 +2305,7 @@
       `
       : `
         <div class="signoff-bar">
+          ${review}
           <input id="signoff-note" class="input" placeholder="定稿备注（可选）" />
           <button class="primary-btn" id="btn-freeze-signoff">✦ 确认定稿并导出</button>
         </div>
@@ -2339,7 +2355,11 @@
         playTone("stamp");
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step5/freeze`, {
-            approved_by: "human_director",
+            approved_by: override ? $("signer").value.trim() : "human_director",
+            ...(override ? {
+              override_ids: [...container.querySelectorAll('input[name="override"]:checked')].map(el => el.value),
+              report_sha256: rev.report_sha256,
+            } : {}),
             note: $("signoff-note").value.trim(),
           });
           await refreshProjectsList();

@@ -44,7 +44,8 @@ from .step2_skeleton import (
     retry_reviewer_review,
 )
 from .step3_tree_fill import generate_whole_table_echoes, run_step3_tree_fill, tree_reduce
-from .step4_auditor import run_step4_audit
+from .step4_auditor import audit_digest, check_progress, run_step4_audit
+from .step4_repair import repair_experience, renumber_requirements
 from .step5_handoff import build_director_review_summary, freeze_handoff_bundle
 
 
@@ -1787,16 +1788,21 @@ class DeliberationEngine:
         project_id: str,
         *,
         stream_id: Optional[str] = None,
+        _repair=None,
     ) -> Tuple[DeliberationSession, Step4AuditReport]:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
         try:
             with self._lock:
                 session = self.get_session(project_id)
+                base_token = self._session_token(session)
+                if _repair:
+                    candidate, expected, fixes, note = _repair
+                    self._require_unchanged(session, expected, project_id)
+                    session = candidate
                 if session.boundary is None or session.step2.frozen_skeleton is None:
                     raise DeliberationError("ERR_STEP4_NOT_READY", "尚未完成 Step 3 填肉归并。")
                 policy = self.config.get("policy", {})
                 round_idx = len(session.step4_reports) + 1
-                base_token = self._session_token(session)
                 boundary_copy = session.boundary.model_copy(deep=True)
                 skeleton_copy = session.step2.frozen_skeleton.model_copy(deep=True)
                 step3_copy = session.step3.model_copy(deep=True)
@@ -1813,12 +1819,26 @@ class DeliberationEngine:
                 round_index=round_idx,
                 max_first_5min_concepts=int(policy.get("max_first_5min_concepts", 3)),
                 max_anchor_systems=int(policy.get("max_anchor_systems", 2)),
+                patch_rounds=session.step4_patch_rounds,
                 max_patch_rounds=int(policy.get("max_step4_patch_rounds", 2)),
                 emit=emit,
             )
             with self._lock:
                 session = self.get_session(project_id)
                 self._require_unchanged(session, base_token, project_id)
+                if _repair:
+                    session = candidate
+                    report.repair_note = note
+                    self._append_event(session, "STEP4_AUTO_FIXED",
+                                       payload={"patch_round": session.step4_patch_rounds, "fixes_applied": fixes})
+                report.content_sha256 = audit_digest(session)
+                if session.step4_reports and not report.passed:
+                    previous = session.step4_reports[-1]
+                    before = sum(i.severity == "BLOCKING" for i in previous.issues)
+                    after = sum(i.severity == "BLOCKING" for i in report.issues)
+                    if reason := check_progress(before, after):
+                        report.fuse_tripped_for_human = True
+                        report.fuse_reason = reason
                 # run_step4_audit 可能把 GOLDEN_SPARK 旁路写入 backlog_ideas，需合并回会话
                 session.backlog_ideas = backlog_copy
                 session.step4_reports.append(report)
@@ -1974,9 +1994,9 @@ class DeliberationEngine:
 
             policy = self.config.get("policy", {})
             max_rounds = int(policy.get("max_step4_patch_rounds", 2))
-            if session.step4_patch_rounds >= max_rounds:
-                if session.step4_reports:
-                    session.step4_reports[-1].fuse_tripped_for_human = True
+            if session.step4_patch_rounds >= max_rounds and session.step4_reports:
+                session.step4_reports[-1].fuse_reason = "已达到修补轮次上限"
+                session.step4_reports[-1].fuse_tripped_for_human = True
                 session.stage = DeliberationStage.STEP5_AWAITING_SIGNOFF
                 self._save_session(session)
                 return session, session.step4_reports[-1]
@@ -2052,25 +2072,21 @@ class DeliberationEngine:
             max_anchor_systems=int(policy.get("max_anchor_systems", 2)),
         )
 
+        step = candidate.step3
+        skeleton = candidate.step2.frozen_skeleton
+        count = renumber_requirements(step, skeleton)
+        tree_reduce(candidate.boundary, skeleton, step)
+        changed, note = repair_experience(candidate, self.registry)
+        if count is None:
+            note += "编号归属不明，保留重复编号待人工处理。"
         candidate.step4_patch_rounds += 1
-        tree_reduce(candidate.boundary, candidate.step2.frozen_skeleton, candidate.step3)
-        generate_whole_table_echoes(candidate.boundary, candidate.step3, self.registry, emit=emit)
-        for d, echo in candidate.step3.understanding_echoes.items():
-            if d in candidate.step3.reduced_requirements:
-                candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
+        tree_reduce(candidate.boundary, skeleton, step)
         self._validate_session(candidate)
-
-        with self._lock:
-            fresh = self.get_session(project_id)
-            self._require_unchanged(fresh, base_token, project_id)
-            self._append_event(
-                candidate,
-                "STEP4_AUTO_FIXED",
-                payload={"patch_round": candidate.step4_patch_rounds, "fixes_applied": fixes_applied},
-            )
-            self._save_session(candidate)
-        safe_emit(emit, "lead_designer", "", kind="message", step="step4", text=f"已完成 {fixes_applied} 处自动化完善，交由体检员复检！", tag="修补完成")
-        return self.step4_run_audit(project_id, stream_id=stream_id)
+        # Commit the candidate and its re-audit together, only after a valid response.
+        return self.step4_run_audit(
+            project_id, stream_id=stream_id,
+            _repair=(candidate, base_token, fixes_applied + (count or 0) + changed, note),
+        )
 
     # ------------------------------------------------------------------
     # Step 5 · 导演终审首屏 / 采纳 GOLDEN_SPARK / 冻结签发交接包
@@ -2094,6 +2110,8 @@ class DeliberationEngine:
         project_id: str,
         *,
         approved_by: str = "human_director",
+        override_ids: Optional[List[str]] = None,
+        report_sha256: str = "",
         note: str = "",
     ) -> Tuple[DeliberationSession, Path, str]:
         with self._lock:
@@ -2119,6 +2137,7 @@ class DeliberationEngine:
                 handoff_root=self.handoff_root,
                 store=self.store,
                 approved_by=approved_by,
+                override_ids=override_ids, report_sha256=report_sha256,
                 note=note,
                 diff_summary=diff_summary,
             )

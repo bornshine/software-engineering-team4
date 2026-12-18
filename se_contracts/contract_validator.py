@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from se_contracts.audit import interceptors_accepted
+
 import hashlib
 from pathlib import Path
 from typing import Dict, List, Optional, Set
@@ -226,23 +228,7 @@ def _check_signature_and_interceptors(manifest: Manifest) -> None:
             {"approval_signature": sig.model_dump()},
         )
     ic = manifest.interceptors_passed
-    required_checks = [
-        ic.linked_gdd_ref_integrity,
-        ic.system_no_how_blacklist_clean,
-        ic.cross_table_state_event_closed,
-        ic.feasibility_cold_reader_audit,
-    ]
-    optional_checks = [
-        v
-        for v in (
-            ic.gdd_bidirectional_na_closed,
-            ic.no_placeholder_words_clean,
-            ic.pacing_and_cognitive_load_audit,
-            ic.understanding_echo_aligned,
-        )
-        if v is not None
-    ]
-    if not all(required_checks) or not all(optional_checks):
+    if not interceptors_accepted(manifest):
         raise OrchestratorError(
             "ERR_UPSTREAM_INTERCEPTOR_FAILED",
             "上游 Stage 3 确定性拦截器或终审未全通过。",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from se_contracts.audit import fingerprint
 from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -558,6 +559,12 @@ class Step4AuditReport(BaseModel):
     issues: List[AuditIssue] = Field(default_factory=list)
     passed: bool = False
     fuse_tripped_for_human: bool = False
+    fuse_reason: str = ""
+    content_sha256: str = ""
+    repair_note: str = ""
+
+    def digest(self):
+        return fingerprint(self.model_dump(mode="json"))
     auditor_notes: str = ""
 
 
