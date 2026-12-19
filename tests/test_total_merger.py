@@ -1045,8 +1045,7 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
         self.assertEqual(self.driver.snapshot().get("state"),
                          "AWAITING_TOTAL_ACCEPTANCE")
 
-        # 上帝打回 -> REWORK，改版包重新合流 -> 再次终检（mock 仍不可发布，
-        # 注入真实报告对象后才 RELEASED）
+        # 上帝打回 -> REWORK，改版包重新合流 -> 再次调试终检。
         snap = _as_dict(merger.reject_total(
             PROJECT, SPEC, rejected_by="human_director", reason="总验收打回"))
         self.assertEqual(snap.get("state"), "REWORK", snap)
@@ -1073,7 +1072,7 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
                          "AWAITING_TOTAL_ACCEPTANCE")
         self.assertNotIn(f"release/{SPEC}",
                          _git(self.driver.repo(), "tag", "--list").splitlines())
-        # RELEASED 路径覆盖：构造真实模式报告对象（不调真 API）绑定当前 head
+        # 只把报告标成 real，仍缺正式计划、回执与入口证据。
         from se_contracts.integration import QaFinalReport
 
         real_report = QaFinalReport(
@@ -1092,24 +1091,12 @@ class TestCompletionAndQaFinal(DirectMergerFixture):
             qa_final_report=real_report.model_dump(mode="json"),
             state="AWAITING_TOTAL_ACCEPTANCE",
         )
-        final = merger.accept_total(PROJECT, SPEC, approved_by="human_director",
-                                    audit_id=f"audit-{uuid4().hex[:8]}")
-        self.assertEqual(_get(final, "release_tag"), f"release/{SPEC}")
-        self.assertEqual(self.driver.snapshot().get("state"), "RELEASED")
-        self.assertIn(f"release/{SPEC}",
-                      _git(self.driver.repo(), "tag", "--list").splitlines())
-        tag_commit = _git(self.driver.repo(), "rev-parse", f"release/{SPEC}^{{commit}}")
-        self.assertEqual(tag_commit, self.driver.head())
-        # 已 RELEASED 重复 accept 幂等归档：返回既有交付、tag 不移动
-        again = merger.accept_total(PROJECT, SPEC, approved_by="human_director",
-                                    audit_id=f"audit-{uuid4().hex[:8]}")
-        self.assertEqual(_get(again, "release_tag"), f"release/{SPEC}")
-        self.assertEqual(
-            _git(self.driver.repo(), "rev-parse", f"release/{SPEC}^{{commit}}"),
-            tag_commit, "重复 accept 不得移动 release tag")
-        # RELEASED 后再合流新包应被状态冲突拒绝（不许发布后偷改总工程）
-        with self.assertRaises(IntegrationError):
-            self.driver.merge(self.factory.build(M01_MEDIA))
+        with self.assertRaises(IntegrationError) as ctx:
+            merger.accept_total(PROJECT, SPEC, approved_by="human_director",
+                                audit_id=f"audit-{uuid4().hex[:8]}")
+        self.assertEqual(_error_code(ctx.exception), "TOTAL_QA_FINAL_NOT_PASSED")
+        self.assertEqual(self.driver.snapshot().get("state"), "AWAITING_TOTAL_ACCEPTANCE")
+        self.assertNotIn(f"release/{SPEC}", _git(self.driver.repo(), "tag", "--list").splitlines())
 
     def test_reject_total_blocks_auto_complete_until_revision_merges(self):
         """AWAITING 打回后旧包仍 MERGED：QA 不得在旧 head 自动完成重跑。

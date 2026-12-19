@@ -429,8 +429,57 @@ class TestOrchestratorV1(unittest.TestCase):
 
                 with urllib.request.urlopen(f"{base}/api/projects/xiyou-nverguo/graph", timeout=15) as r:
                     graph = json.loads(r.read().decode("utf-8"))
-                self.assertEqual(len(graph["tasks"]), 12)
-                self.assertEqual(len(graph["edges"]), 18)
+                # 原有 12 个任务必须完整保留；整体 L2/L3 联修新增必需的运行时联调任务
+                # INTEG-RUNTIME，并接入 QA-FINAL 与全部生产任务依赖边。
+                legacy_tasks = {
+                    "TECH-001", "SYS-001", "SYS-002", "NAR-001", "NAR-002",
+                    "ART-001", "ART-002", "AUD-001", "AUD-002",
+                    "INTEG-GDD-M01", "INTEG-GDD-M02", "QA-FINAL",
+                }
+                self.assertEqual(set(graph["tasks"]), legacy_tasks | {"INTEG-RUNTIME"})
+                self.assertEqual(len(graph["tasks"]), 13)
+                runtime = graph["tasks"]["INTEG-RUNTIME"]
+                runtime_deps = [
+                    "ART-001", "ART-002", "AUD-001", "AUD-002",
+                    "NAR-001", "NAR-002", "SYS-001", "SYS-002",
+                ]
+                self.assertEqual(runtime["kind"], "SYS")
+                self.assertEqual(runtime["depends_on"], runtime_deps)
+                self.assertEqual(runtime["writable_paths"], [
+                    "game/src/main.js",
+                    "game/index.html",
+                    "game/src/modules/input_handler.js",
+                    "game/src/modules/contract_registry.js",
+                    "game/src/modules/game_state.js",
+                    "game/src/modules/renderer.js",
+                    "game/src/modules/gdd-m01/",
+                    "game/tests/integration/",
+                ])
+                self.assertEqual(
+                    graph["tasks"]["QA-FINAL"]["depends_on"],
+                    ["INTEG-GDD-M01", "INTEG-GDD-M02", "INTEG-RUNTIME"],
+                )
+                legacy_edges = {
+                    ("TECH-001", tid)
+                    for tid in (
+                        "SYS-001", "SYS-002", "NAR-001", "NAR-002",
+                        "ART-001", "ART-002", "AUD-001", "AUD-002",
+                    )
+                } | {
+                    (src, "INTEG-GDD-M01")
+                    for src in ("SYS-001", "NAR-001", "ART-001", "AUD-001")
+                } | {
+                    (src, "INTEG-GDD-M02")
+                    for src in ("SYS-002", "NAR-002", "ART-002", "AUD-002")
+                } | {
+                    ("INTEG-GDD-M01", "QA-FINAL"),
+                    ("INTEG-GDD-M02", "QA-FINAL"),
+                }
+                expected_edges = legacy_edges | {
+                    (dep, "INTEG-RUNTIME") for dep in runtime_deps
+                } | {("INTEG-RUNTIME", "QA-FINAL")}
+                self.assertEqual({tuple(edge) for edge in graph["edges"]}, expected_edges)
+                self.assertEqual(len(graph["edges"]), 27)
             finally:
                 srv.shutdown()
                 t.join(timeout=5)

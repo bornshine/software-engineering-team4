@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from .deliverable_specs import (
@@ -10,6 +11,47 @@ from .deliverable_specs import (
     get_engine_deliverable_spec,
 )
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
+
+
+_CONTRACT_SYMBOL_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
+
+
+def _contract_symbol_ids(contract: Any) -> set[str]:
+    if not contract:
+        return set()
+    return {
+        *(s.id for s in getattr(contract, "states", []) or []),
+        *(e.id for e in getattr(contract, "events", []) or []),
+        *(i.id for i in getattr(contract, "inputs", []) or []),
+    }
+
+
+def _replace_unauthorized_symbols(value: Any, allowed_ids: set[str]) -> Any:
+    """Remove contract-like tokens outside ``allowed_ids`` from prompt-visible data.
+
+    The TECH/bootstrap context carries hand-written priority guidance and
+    guidance examples with explicit ST_/EVT_/IN_ literals.  Any literal that is
+    not declared by the handoff contract must not leak into the model prompt
+    (otherwise producers copy it and L1 CONTRACT.ID.CLOSED rejects the output).
+    Authorized identifiers remain untouched; unauthorized ones are replaced with
+    a neutral phrase so the surrounding sentence stays readable.
+    """
+    if not allowed_ids:
+        return value
+    if isinstance(value, str):
+        def _replacement(match: re.Match[str]) -> str:
+            ident = match.group(0)
+            if ident in allowed_ids:
+                return ident
+            prefix = ident.split("_", 1)[0]
+            return {"ST": "该状态", "EVT": "该事件", "IN": "该输入"}.get(prefix, "该契约项")
+
+        return _CONTRACT_SYMBOL_RE.sub(_replacement, value)
+    if isinstance(value, list):
+        return [_replace_unauthorized_symbols(item, allowed_ids) for item in value]
+    if isinstance(value, dict):
+        return {key: _replace_unauthorized_symbols(item, allowed_ids) for key, item in value.items()}
+    return value
 
 
 ENGINE_TECH_REQUIRED_FILES: Dict[str, List[str]] = {
@@ -438,7 +480,7 @@ def pack_task_context(
             "scope_tier": bundle.manifest.scope_tier,
             "lead_pillars": bundle.manifest.lead_pillars,
             "runtime_environment_note": "本机 Node.js v24 原生支持可擦除语法 TypeScript，可直接执行 import 路径含 .ts 的模块，无需 ts-node/esbuild 或任何第三方包。",
-            "frame_priority_semantics": "ST_CURSE_LOCKED 只表示破咒后 ST_WATER_CURSE_STAGE 锁定不可再升；SYS-002 的 ST_COURT_SUSPICION 结算与 EVT_DEBATE_EXPOSED 触发在后续帧独立生效。仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，按契约强制优先结算 EVT_BREAK_CURSE、丢弃该帧的 EVT_DEBATE_EXPOSED；不得永久抑制之后帧的疑心结算与暴露事件。",
+            "frame_priority_semantics": "破咒后的锁定标记只表示破咒后 ST_WATER_CURSE_STAGE 锁定不可再升；SYS-002 的 ST_COURT_SUSPICION 结算与 EVT_DEBATE_EXPOSED 触发在后续帧独立生效。仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，按契约强制优先结算 EVT_BREAK_CURSE、丢弃该帧的 EVT_DEBATE_EXPOSED；不得永久抑制之后帧的疑心结算与暴露事件。",
             "system_inputs": [
                 {"req_id": d.req_id, "inputs": d.inputs}
                 for d in bundle.system_requirements.stage_deliverables
@@ -495,6 +537,11 @@ def pack_task_context(
         if contract:
             relevant_state_ids = {s.id for s in contract.states}
             relevant_event_ids = {e.id for e in contract.events}
+            # TECH 提示同样只能出现契约白名单内的 ST_/EVT_/IN_ 标识符；
+            # 手写/派生提示中任何未授权字面量在进入上下文前剥离。
+            requirement_obj = _replace_unauthorized_symbols(
+                requirement_obj, _contract_symbol_ids(contract)
+            )
     elif task.kind == TaskKind.SYS and task.req_id:
         item = next(d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id)
         requirement_obj = item.model_dump(mode="json")
@@ -687,13 +734,14 @@ def pack_task_context(
     if session.tech_profile is not None:
         engine_plugin_id = getattr(session.tech_profile, "engine_plugin_id", None)
     out_contract = build_output_contract(task, engine_plugin_id)
-    if task.kind == TaskKind.SYS:
+    if task.kind in (TaskKind.TECH, TaskKind.SYS):
         if contract:
             out_contract["allowed_contract_ids"] = {
                 "states": [s.id for s in contract.states],
                 "events": [e.id for e in contract.events],
                 "inputs": [i.id for i in contract.inputs],
             }
+    if task.kind == TaskKind.SYS:
         req_sc_inputs: List[str] = []
         for sc in scenario_payloads or []:
             if not isinstance(sc, dict):

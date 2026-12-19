@@ -1,4 +1,5 @@
 from __future__ import annotations
+from se_contracts.release_plan import runtime_task
 
 from collections import deque
 from typing import Any, Dict, List, Optional
@@ -53,6 +54,7 @@ def build_task_graph(
     bundle: HandoffBundle,
     *,
     engine_plugin_id: Optional[str] = None,
+    runtime_integration: bool = False,
 ) -> TaskGraph:
     """
     §6.1~§6.2 确定性建图：
@@ -178,6 +180,10 @@ def build_task_graph(
             )
         )
         integ_ids.append(integ_id)
+
+    if runtime_integration:
+        tasks.append(runtime_task([tid for children in module_children.values() for tid in children]))
+        integ_ids.append(tasks[-1].task_id)
 
     tasks.append(
         TaskRecord(

@@ -1,0 +1,72 @@
+"""L2's versioned plan shared at the E1/E8 boundary."""
+from copy import deepcopy
+
+from .hashing import stable_json_sha256
+from .schemas import OrchestratorError, TaskKind, TaskRecord
+
+RUNTIME_TASK_ID = "INTEG-RUNTIME"
+RUNTIME_GROUP_ID = "TG-INTEG-RUNTIME"
+RUNTIME_SCOPE = (
+    "game/src/main.js", "game/index.html", "game/src/modules/input_handler.js",
+    "game/src/modules/contract_registry.js", "game/src/modules/game_state.js",
+    "game/src/modules/renderer.js", "game/src/modules/gdd-m01/", "game/tests/integration/",
+)
+
+
+def runtime_task(production_ids):
+    return TaskRecord(task_id=RUNTIME_TASK_ID, title="运行时联调：接入真实入口",
+                      kind=TaskKind.SYS, dev_stage="DEV_STAGE_3", role="ROLE_TECH_LEAD",
+                      priority="P0", depends_on=sorted(set(production_ids)),
+                      writable_paths=list(RUNTIME_SCOPE))
+
+
+def publish_plan(session, plan):
+    content = {
+        "schema_version": "release-plan/v1",
+        "project_id": session.project_id, "spec_version": session.spec_version,
+        "plan_version": plan["revision_seq"], "groups": deepcopy(plan["groups"]),
+        "task_edges": deepcopy(plan["task_edges"]),
+        "acceptance": {"engine": session.tech_profile.engine_plugin_id,
+                       "handoff_sha256": session.canonical_sha256,
+                       "scenarios": "approved-by-plan"},
+    }
+    return {**content, "plan_sha256": stable_json_sha256(content)}
+
+
+def validate_published_plan(session, plan):
+    if not isinstance(plan, dict):
+        raise OrchestratorError("ERR_EXEC_CONFLICT", "缺少 L2 发布计划。")
+    groups, edges = plan.get("groups"), plan.get("task_edges")
+    local_edges = {tid: sorted(task.depends_on) for tid, task in session.tasks.items()}
+    contents = {name: value for name, value in plan.items() if name != "plan_sha256"}
+    if (plan.get("schema_version") != "release-plan/v1"
+            or plan.get("plan_sha256") != stable_json_sha256(contents)
+            or (plan.get("project_id"), plan.get("spec_version")) != (session.project_id, session.spec_version)
+            or type(plan.get("plan_version")) is not int or plan["plan_version"] < 1
+            or not isinstance(groups, dict) or edges != local_edges
+            or plan.get("acceptance") != {"engine": session.tech_profile.engine_plugin_id,
+                                          "handoff_sha256": session.canonical_sha256,
+                                          "scenarios": "approved-by-plan"}):
+        raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划的版本、摘要、任务图或验收绑定不符。")
+    owners = {}
+    for gid, group in groups.items():
+        if (not isinstance(group, dict) or group.get("group_id") != gid
+                or type(group.get("required")) is not bool or not group.get("task_ids")
+                or not isinstance(group.get("depends_on"), list)):
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划组契约无效。")
+        for tid in group["task_ids"]:
+            if tid not in local_edges or tid in owners:
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划任务重复或不存在。")
+            owners[tid] = gid
+    expected = {tid for tid, task in session.tasks.items()
+                if task.kind in (TaskKind.TECH, TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)}
+    integ = groups.get(RUNTIME_GROUP_ID) or {}
+    if set(owners) != expected or (RUNTIME_TASK_ID in expected and
+            (integ.get("task_ids") != [RUNTIME_TASK_ID] or integ.get("required") is not True)):
+        raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划缺少生产或必需运行时联调任务。")
+    for gid, group in groups.items():
+        mandatory = {owners[dep] for tid in group["task_ids"] for dep in local_edges[tid]
+                     if dep in owners and owners[dep] != gid}
+        if not mandatory <= set(group["depends_on"]) <= set(groups) - {gid}:
+            raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划跨组依赖不完整或无效。")
+    return plan

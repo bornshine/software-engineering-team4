@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -17,10 +18,117 @@ import yaml
 
 KEY_ENV_SEND = "SE_ORCHESTRATOR_KEY"
 KEY_ENV_RECEIVE = "SE_EXECUTION_KEY"
+CHANNEL_KEY_DIR = ".channel_keys"
 
 
 def _valid_key(value: str | None) -> bool:
     return bool(re.fullmatch(r"[0-9a-fA-F]{64}", value or ""))
+
+
+def _first_explicit_key(base_env: dict[str, str], names: tuple[str, ...]) -> str | None:
+    """Return the first non-empty valid 32-byte hex key from explicit env names."""
+    for name in names:
+        value = str(base_env.get(name) or "").strip()
+        if _valid_key(value):
+            return value
+    return None
+
+
+def _channel_key_path(spool_dir: Path, channel_id: str) -> Path:
+    # channel_id is validated by _resolve_channel_id before this helper is called.
+    return spool_dir / CHANNEL_KEY_DIR / f"{channel_id}.json"
+
+
+def _read_channel_keys(path: Path) -> tuple[str, str] | None:
+    try:
+        if not path.is_file():
+            return None
+        # Tighten permissions on legacy key files as well (best effort on Windows).
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        orch_key = str(data.get("orchestrator_key") or "").strip()
+        exec_key = str(data.get("execution_key") or "").strip()
+        if not _valid_key(orch_key) or not _valid_key(exec_key):
+            return None
+        if orch_key.lower() == exec_key.lower():
+            return None
+        return orch_key.lower(), exec_key.lower()
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _write_channel_keys(path: Path, channel_id: str, orch_key: str, exec_key: str) -> None:
+    """Persist per-channel keys atomically with owner-only permissions, never logging them."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    payload = json.dumps(
+        {
+            "version": 1,
+            "channel_id": channel_id,
+            "orchestrator_key": orch_key,
+            "execution_key": exec_key,
+        },
+        ensure_ascii=False,
+        indent=2,
+    ) + "\n"
+    tmp = path.with_name(f".{path.name}.{secrets.token_hex(6)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def resolve_spool_channel_keys(
+    spool_dir: Path,
+    channel_id: str,
+    base_env: dict[str, str],
+) -> tuple[str, str]:
+    """Resolve or create the protocol key pair bound to one spool channel.
+
+    Explicit env configuration always wins (ORCHESTRATOR_API_TOKEN /
+    SE_ORCHESTRATOR_KEY for the orchestrator send key and SE_EXECUTION_KEY for
+    the execution send key).  When a side is not explicitly configured, the
+    previously persisted key for the same channel is reused so restarting with
+    the same channel keeps verifying earlier spool messages instead of rotating
+    keys on every launch.  Only the existing 32-byte hex HMAC scheme is used.
+    """
+    key_path = _channel_key_path(spool_dir, channel_id)
+    stored = _read_channel_keys(key_path)
+    stored_orch, stored_exec = stored if stored else (None, None)
+    explicit_orch = _first_explicit_key(base_env, ("ORCHESTRATOR_API_TOKEN", KEY_ENV_SEND))
+    explicit_exec = _first_explicit_key(base_env, (KEY_ENV_RECEIVE,))
+    orch_key = explicit_orch or stored_orch or secrets.token_hex(32)
+    exec_key = explicit_exec or stored_exec or secrets.token_hex(32)
+    if exec_key.lower() == orch_key.lower():
+        # Direction keys must differ (execution remote rejects equal keys).
+        exec_key = secrets.token_hex(32)
+    orch_norm, exec_norm = orch_key.lower(), exec_key.lower()
+    if stored is None or stored[0] != orch_norm or stored[1] != exec_norm:
+        _write_channel_keys(key_path, channel_id, orch_norm, exec_norm)
+    resolved_orch = explicit_orch if explicit_orch is not None and explicit_orch.lower() == orch_norm else orch_norm
+    resolved_exec = explicit_exec if explicit_exec is not None and explicit_exec.lower() == exec_norm else exec_norm
+    return resolved_orch, resolved_exec
 
 
 def _resolve_channel_id(spool_dir: Path, requested: str) -> str:
@@ -136,12 +244,7 @@ def main() -> None:
 
     if args.transport == "spool":
         channel_id = _resolve_channel_id(spool_dir, args.channel_id)
-        orch_key = env.get(KEY_ENV_SEND, "")
-        exec_key = env.get(KEY_ENV_RECEIVE, "")
-        if not _valid_key(orch_key):
-            orch_key = secrets.token_hex(32)
-        if not _valid_key(exec_key) or exec_key == orch_key:
-            exec_key = secrets.token_hex(32)
+        orch_key, exec_key = resolve_spool_channel_keys(spool_dir, channel_id, os.environ)
         env[KEY_ENV_SEND] = orch_key
         env[KEY_ENV_RECEIVE] = exec_key
         env["ORCHESTRATOR_API_TOKEN"] = orch_key

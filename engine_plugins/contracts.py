@@ -8,7 +8,9 @@ manifest inside `plugins/engines/<plugin-dir>/` (or register via Python entry po
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import os
 import re
+import secrets
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
@@ -17,6 +19,75 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
 
 PLUGIN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
+
+#: 系统声明与系统测试路径必须与 SYS 任务写域一致：目录与文件名全部使用小写 slug。
+#: 注入到所有引擎插件提示词，覆盖 bootstrap/TECH-001 生成的系统骨架路径。
+SYSTEM_PATH_CASE_RULE = (
+    "系统声明与系统测试路径必须严格使用小写 req_id slug："
+    "game/src/systems/<req_id 小写>/<req_id 小写>_system.json 与 "
+    "game/tests/systems/<req_id 小写>/；例如 SYS-001 必须写作 "
+    "game/src/systems/sys-001/sys-001_system.json，"
+    "禁止使用 game/src/systems/SYS-001/ 或 SYS-001_system.json 等大写路径。"
+)
+
+
+def normalize_system_skeleton_paths(workspace: Path) -> List[str]:
+    """Normalize uppercase system skeleton directories/file names to lowercase slugs.
+
+    Bootstrap/TECH-001 AI output sometimes writes ``game/src/systems/SYS-001/
+    SYS-001_system.json`` while the SYS write domain requires
+    ``game/src/systems/sys-001/sys-001_system.json``.  On case-insensitive
+    filesystems (Windows) the uppercase physical path survives in the Git tree
+    and later candidate verification looking for the lowercase path fails.
+    This deterministic pass renames them before commit/verification and returns
+    the relative POSIX paths that were renamed (or moved to lowercase).
+    """
+    root_ws = Path(workspace)
+    modified: List[str] = []
+    case_insensitive = os.name == "nt"
+
+    def _case_only_rename(src: Path, dst: Path) -> bool:
+        tmp = src.parent / f".se-case-{secrets.token_hex(6)}"
+        try:
+            os.rename(src, tmp)
+            os.rename(tmp, dst)
+        except OSError:
+            try:
+                if tmp.exists():
+                    os.rename(tmp, src)
+            except OSError:
+                pass
+            return False
+        return True
+
+    for rel_root in ("game/src/systems", "game/tests/systems"):
+        root = root_ws / rel_root
+        if not root.is_dir():
+            continue
+        for entry in sorted(list(root.iterdir()), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            lower_dir = entry.name.lower()
+            target_dir = root / lower_dir
+            if entry.name != lower_dir:
+                if not case_insensitive and target_dir.exists():
+                    continue
+                if not _case_only_rename(entry, target_dir):
+                    continue
+                entry = target_dir
+                modified.append(entry.relative_to(root_ws).as_posix())
+            for child in sorted(list(entry.iterdir()), key=lambda p: p.name):
+                if child.is_dir():
+                    continue
+                lower_name = child.name.lower()
+                if child.name == lower_name:
+                    continue
+                target_file = entry / lower_name
+                if not case_insensitive and target_file.exists():
+                    continue
+                if _case_only_rename(child, target_file):
+                    modified.append(target_file.relative_to(root_ws).as_posix())
+    return sorted(set(modified))
 
 
 class PluginValidationError(Exception):
@@ -186,6 +257,7 @@ class GameEnginePlugin(ABC):
             f"目标平台={tech_profile.platform}，开发语言={tech_profile.language}，"
             f"渲染后端={tech_profile.render}，数据格式={tech_profile.data_format}。"
             f"所有产出必须严格遵循 tech_profile.directories 中的目录结构。"
+            f"{SYSTEM_PATH_CASE_RULE}"
         )
 
     def validate_artifact_files(

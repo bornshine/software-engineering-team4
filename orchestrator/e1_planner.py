@@ -15,6 +15,7 @@ import yaml
 
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.release_plan import RUNTIME_GROUP_ID, RUNTIME_TASK_ID
 from se_contracts.schemas import HandoffBundle, OrchestratorError, SessionState, TaskKind, TaskStatus
 from se_contracts.write_scope import is_path_allowed
 from orchestrator.pilot_profile import build_e1_pilot_state
@@ -134,6 +135,7 @@ def build_e1_plan(
                 "business_milestones": list(g.get("business_milestones") or milestones),
                 "item_policies": policies,
                 "reuse_groups": sorted({t.reuse_group for t in sources if t.reuse_group}),
+                "required": True if is_integration else g.get("required", True),
             }
         # Ensure TECH-001 always has a BOOTSTRAP group when TECH-001 is present and not already assigned
         if "TECH-001" in tasks and not any("TECH-001" in grp["task_ids"] for grp in groups.values()):
@@ -212,6 +214,19 @@ def build_e1_plan(
             gid = f"TG-{mod}"
             groups[gid] = _make_production_group(gid, mod, mod_tasks, bundle, boot_deps)
 
+    if RUNTIME_TASK_ID in tasks and RUNTIME_GROUP_ID not in groups:
+        task = tasks[RUNTIME_TASK_ID]
+        groups[RUNTIME_GROUP_ID] = {
+            "group_id": RUNTIME_GROUP_ID, "group_kind": "integration", "gdd_ref": None,
+            "task_ids": [RUNTIME_TASK_ID], "depends_on": [], "checkpoint": f"{RUNTIME_GROUP_ID}-M1",
+            "disciplines_present": ["system"], "business_milestones": [bundle.system_requirements.milestone_scope],
+            "item_policies": {RUNTIME_TASK_ID: {"task_id": RUNTIME_TASK_ID, "rigidity": "AUTO",
+                                               "landing": "none", "write_scope": list(task.writable_paths),
+                                               "depends_on": []}},
+            "reuse_groups": [], "required": True,
+        }
+    for group in groups.values():
+        group.setdefault("required", True)
     validate_dag_acyclic(list(tasks.values()))
     _propagate_group_dependencies(groups, tasks)
     task_edges = {tid: sorted(t.depends_on) for tid, t in sorted(tasks.items())}

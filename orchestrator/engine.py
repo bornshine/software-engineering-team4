@@ -11,6 +11,7 @@ Strictly decoupled from L3 Execution Plane:
 """
 
 from __future__ import annotations
+from se_contracts.release_plan import publish_plan
 
 from collections import deque
 from functools import wraps
@@ -551,6 +552,8 @@ class OrchestratorEngine:
             architecture=architecture,
             pilot_gate=self._pilot_gate_mode(),
         )
+        if self.integration_owner == "execution":
+            plan["published_plan"] = publish_plan(session, plan)
         state = {
             "project_id": session.project_id,
             "spec_version": session.spec_version,
@@ -1506,7 +1509,8 @@ class OrchestratorEngine:
             engine_plugin_id=engine_plugin_id,
             selection_source=("handoff_preferred" if engine_plugin_id else None),
         )
-        graph = build_task_graph(bundle, engine_plugin_id=tech_profile.engine_plugin_id)
+        graph = build_task_graph(bundle, engine_plugin_id=tech_profile.engine_plugin_id,
+                                 runtime_integration=self.integration_owner == "execution")
         apply_estimates(graph.tasks, self.config)
         arch_result = self._plan_and_compile_architecture(
             bundle, graph, engine_plugin_id=tech_profile.engine_plugin_id
@@ -2511,7 +2515,9 @@ class OrchestratorEngine:
                     "write_scopes": write_scopes,
                     "task_contexts": task_contexts,
                 }
-                if state["plan"].get("architecture_hash"):
+                if state["plan"].get("published_plan"):
+                    attachment["published_plan"] = state["plan"]["published_plan"]
+                elif state["plan"].get("architecture_hash"):
                     production = {
                         group_id: {"gdd_ref": group["gdd_ref"], "task_ids": group["task_ids"]}
                         for group_id, group in state["plan"]["groups"].items()

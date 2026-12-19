@@ -43,6 +43,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
 from base64 import b64decode
@@ -98,6 +99,7 @@ from .integ_runtime import (
     enrich_context as _enrich_integ_context,
     is_integ_task,
     static_violations as _integ_static_violations,
+    system_declarations_for as _integ_system_declarations,
 )
 from .total_adapter import (
     build_verification_evidence,
@@ -249,13 +251,21 @@ def is_ancestor(git: GitSandbox, commit: str, ref: str = "HEAD") -> bool:
 
 
 def verify_candidate_files(git: GitSandbox, commit: str, expected: Dict[str, str]) -> None:
+    windows_paths: Dict[str, List[str]] = {}
+    if os.name == "nt" and expected:
+        raw = _git_bytes(git, ["ls-tree", "-r", "--name-only", "-z", commit])
+        for name in raw.decode("utf-8", errors="surrogateescape").split("\x00"):
+            if name:
+                windows_paths.setdefault(name.casefold(), []).append(name)
     for path, sha in sorted(expected.items()):
-        actual = _blob_digest(git, commit, path)
+        matches = windows_paths.get(path.casefold(), [path])
+        actual = _blob_digest(git, commit, matches[0]) if len(matches) == 1 else None
         if actual != sha:
             raise IntegrationError(
                 ERR_CANDIDATE_CHANGED,
                 f"候选提交缺少文件或摘要不符：{path}",
-                {"path": path, "expected": sha, "actual": actual, "check_id": "PACKAGE.GIT_TREE"},
+                {"path": path, "expected": sha, "actual": actual,
+                 "path_matches": matches, "check_id": "PACKAGE.GIT_TREE"},
             )
 
 
@@ -1054,12 +1064,13 @@ def _verify_in_worktree(
         for entry in files:
             path = str(entry["path"])
             expected_sha = str(entry["sha256"])
-            if path in seen_paths:
+            path_key = path.casefold() if os.name == "nt" else path
+            if path_key in seen_paths:
                 raise IntegrationError(
                     "E8_DUPLICATE_PATH", f"多个交付项声明了同一路径：{path}",
                     {"path": path, "task_id": tid, "check_id": "PACKAGE.DIGEST"},
                 )
-            seen_paths.add(path)
+            seen_paths.add(path_key)
             raw = _decode_file_bytes(entry, blob_store)
             target = _checked_target(workdir, path, scope)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1118,7 +1129,10 @@ def _verify_in_worktree(
                 "text": fp.read_text(encoding="utf-8", errors="replace")
                 if fp.is_file() else "",
             })
-        violations = _integ_static_violations(landed)
+        violations = _integ_static_violations(
+            landed,
+            system_declarations=_integ_system_declarations(session, bundle),
+        )
         if violations:
             raise IntegrationError(
                 "E8_INTEG_RUNTIME_STATIC", "; ".join(violations[:5]),

@@ -49,6 +49,7 @@ unchanged (C injects the redacting writer).
 
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import logging
 import re
@@ -59,6 +60,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from se_contracts.contracts_builder import build_asset_schemas_contract, build_state_events_contract
 from se_contracts.git_sandbox import GitSandbox
+from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import (
     CHECK_VERSION,
     ERR_BASE_CHANGED,
@@ -82,6 +84,7 @@ from se_contracts.integration import (
     MACHINE_FAILURE_CODES,
     TOTAL_EVENT_SOURCE,
     TOTAL_MANIFEST_FILENAME,
+    candidate_ref_for,
     CompletionMode,
     CompletionRecord,
     FinalDelivery,
@@ -119,6 +122,8 @@ from .total_store import TotalStore, utc_now_iso
 from .total_verify import (
     GENERATED_PATHS,
     VerifyOutcome,
+    _blob_digest,
+    _git_bytes,
     _pack_context_safe,
     clean_head,
     ensure_bundle,
@@ -133,6 +138,13 @@ from .total_verify import (
     tree_files_of_commit,
     verify_package,
 )
+from .release_evidence import (
+    build_candidate_receipt, build_withdrawal_receipt, create_verified_tag, optional_withdrawal_paths,
+    previous_writers, verify_release_history, verify_scenario_binding,
+)
+from .release_contract import ReleaseContract
+from .html_release_entry import run_html_entry
+from se_contracts.write_scope import is_path_allowed
 
 __all__ = ["TotalMerger"]
 
@@ -189,6 +201,9 @@ class TotalMerger:
         blob_store=None,
         event_sink: Optional[Callable[[str, str, str, Dict[str, Any]], None]] = None,
         deliverable_auditor: Optional[Callable[[SessionState, Path], Dict[str, Any]]] = None,
+        release_contracts=None,
+        release_plan_provider=None,
+        require_published_plan=False,
     ) -> None:
         self.state_root = Path(state_root).resolve()
         self.state_root.mkdir(parents=True, exist_ok=True)
@@ -201,6 +216,9 @@ class TotalMerger:
         self.blob_store = blob_store
         self.event_sink = event_sink
         self.deliverable_auditor = deliverable_auditor
+        self.release_contracts = deepcopy(release_contracts if release_contracts is not None else [])
+        self.release_plan_provider = release_plan_provider
+        self.require_published_plan = require_published_plan
         # Manager only supplies connector generation / contracts / build-smoke;
         # its workspace layout is not used (GitSandbox binds the repo directly).
         self._manager = WorkspaceManager(
@@ -223,6 +241,52 @@ class TotalMerger:
         _validate_id(project_id, "project_id")
         _validate_id(spec_version, "spec_version")
         return self._base_dir(project_id, spec_version) / "repo"
+
+    def write_scope_base(self, project_id, spec_version, scope):
+        git = self._git(project_id, spec_version)
+        if not (git.repo_dir / ".git").exists():
+            return {}
+        head = main_head(git)
+        paths = _git_bytes(git, ["ls-tree", "-r", "--name-only", "-z", head]).decode("utf-8")
+        return {path: _blob_digest(git, head, path) for path in paths.split("\x00")
+                if path and is_path_allowed(path, scope)}
+
+    def _release_contract(self, project_id, spec_version, *, required=True):
+        if not isinstance(self.release_contracts, list):
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布审批配置必须为列表。")
+        options = [item for item in self.release_contracts if isinstance(item, dict)
+                   and (item.get("project_id"), item.get("spec_version")) == (project_id, spec_version)]
+        if not options and not required:
+            return None
+        if len(options) != 1:
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "必须有唯一的运营审批发布配置。",
+                                   {"reason": "release_contract_missing_or_ambiguous"})
+        try:
+            contract = ReleaseContract.model_validate(options[0])
+        except ValueError as exc:
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "运营审批发布配置无效。",
+                                   {"reason": "release_contract_invalid", "validation": str(exc)}) from exc
+        plan = self.release_plan_provider(project_id, spec_version) if self.release_plan_provider else None
+        published = (plan or {}).get("published_plan")
+        if self.require_published_plan and not published:
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式发布须有 L2 发布的权威计划。",
+                                   {"reason": "published_plan_missing"})
+        if published:
+            authoritative = published["groups"]
+            required_groups = [gid for gid, entry in authoritative.items() if entry["required"]]
+            optional_groups = [gid for gid, entry in authoritative.items() if not entry["required"]]
+            if (set(contract.required_groups) != set(required_groups)
+                    or set(contract.optional_groups) != set(optional_groups)
+                    or contract.engine != published["acceptance"]["engine"]):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "运营审批与 L2 分组或引擎冲突。",
+                                       {"reason": "release_plan_changed"})
+        groups = set(contract.required_groups + contract.optional_groups)
+        if (not plan or plan.get("revoked") or plan.get("graph_sha256") != contract.plan_sha256
+                or set(plan.get("groups") or {}) != groups):
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批配置与当前执行计划不一致。",
+                                   {"reason": "release_plan_changed", "approved_plan": contract.plan_sha256,
+                                    "current_plan": (plan or {}).get("graph_sha256")})
+        return contract
 
     def _verify_root(self, project_id: str, spec_version: str) -> Path:
         return self._base_dir(project_id, spec_version) / "verify_worktrees"
@@ -433,6 +497,11 @@ class TotalMerger:
     def _merge_payload(self, row: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[str, Any]:
         """Fill/refresh stored payload parts from a later call; persist if changed."""
         stored = dict(row.get("payload") or {})
+        if (row.get("receipt") or {}).get("release_receipt"):
+            for key in ("group_entry", "artifacts"):
+                if incoming.get(key) is not None and incoming[key] != stored.get(key):
+                    raise IntegrationError(ERR_TOTAL_STATE_CONFLICT, "已经核验的候选授权及产物不可变。",
+                                           {"group_id": row["group_id"], "field": key})
         changed = False
         for key, value in incoming.items():
             if value is not None and stored.get(key) != value:
@@ -488,14 +557,13 @@ class TotalMerger:
                 "verification_mode": receipt.get("verification_mode"),
             }
         if merging is not None:
-            # The merging package's own candidate_commit cannot be inside the
-            # commit that creates it; it is backfilled by the next merge and
-            # is authoritative in the store / final-delivery receipt index.
+            # The candidate cannot embed its own Git object ID. Its retained
+            # ref resolves to the verified commit as soon as verification ends.
             entries[merging["group_id"]] = {
                 "group_id": merging["group_id"],
                 "package_sha256": merging["package_sha256"],
                 "candidate_id": merging.get("candidate_id"),
-                "candidate_commit": None,
+                "candidate_ref": candidate_ref_for(merging["group_id"], merging["package_sha256"]),
                 "merged_at": merging_merged_at or utc_now_iso(),
                 "verification_mode": merging_mode,
             }
@@ -674,14 +742,8 @@ class TotalMerger:
         expected = row.get("expected_groups")
         if not expected:
             return False
-        blockers, packages = self._blockers(project_id, spec_version)
-        if blockers:
-            return False
-        latest = self._latest_by_group(packages)
-        if not all(
-            (latest.get(g) or {}).get("status") == TotalPackageStatus.MERGED.value
-            for g in expected
-        ):
+        blockers, missing, merged_count = self._completion_blockers(project_id, spec_version)
+        if blockers or missing or not merged_count:
             return False
         completion = CompletionRecord(
             mode=CompletionMode.MANIFEST, by=TOTAL_EVENT_SOURCE, at=utc_now_iso(),
@@ -1042,6 +1104,26 @@ class TotalMerger:
                 )
             raise
 
+        independent_receipt = None
+        if outcome.verdict == "TECH_ACCEPTED" and outcome.verification_mode == "real":
+            git = self._git(project_id, spec_version)
+            try:
+                independent_receipt = build_candidate_receipt(
+                    git, row, outcome, group_entry, artifacts, remove_paths,
+                    previous_writers(git, outcome.integration_base, packages,
+                                     extra_receipts=self._release_withdrawals(project_id, spec_version)),
+                    contract=self._release_contract(project_id, spec_version, required=False),
+                )
+            except IntegrationError as exc:
+                if exc.code in MACHINE_FAILURE_CODES:
+                    self.store.update_package(
+                        project_id, spec_version, row["group_id"], row["package_sha256"],
+                        status=TotalPackageStatus.QUEUED.value,
+                    )
+                    raise
+                outcome.verdict = "TECH_REJECTED"
+                outcome.failure = PackageFailure(code=exc.code, detail=str(exc), evidence=exc.evidence)
+
         if outcome.verdict == "SUSPENDED_REQ_DEFECT":
             receipt = self._receipt_from_outcome(
                 row, outcome, status=TotalPackageStatus.SUSPENDED_REQ_DEFECT
@@ -1093,7 +1175,9 @@ class TotalMerger:
             integration_base=outcome.integration_base,
             candidate_commit=outcome.candidate_commit,
             candidate_tree=outcome.candidate_tree,
-            receipt=receipt.model_dump(mode="json"), failure=None,
+            receipt={**receipt.model_dump(mode="json"),
+                     **({"release_receipt": independent_receipt} if independent_receipt else {})},
+            failure=None,
             promotion_pending=pending,
         )
         self._emit(
@@ -1348,7 +1432,6 @@ class TotalMerger:
         finally:
             if original_commit:
                 git = self._git(project_id, spec_version)
-                from se_contracts.integration import candidate_ref_for
 
                 git._run_git(
                     ["update-ref", candidate_ref_for(row["group_id"], row["package_sha256"]),
@@ -1372,7 +1455,8 @@ class TotalMerger:
             extra = dict(receipt.model_extra or {})
             # The original delegated audit receipt stays authoritative
             # for the original merge commit; reverify does not re-mint.
-            for key in ("merge_audit_receipt", "verification_evidence", "delegation"):
+            for key in ("merge_audit_receipt", "verification_evidence", "delegation", "release_receipt",
+                        "backfill_original_authorization", "backfill_verification"):
                 original_extra = dict(original_receipt.model_extra or {}) if original_receipt else {}
                 if key in original_extra and key not in extra:
                     extra[key] = original_extra[key]
@@ -1404,6 +1488,10 @@ class TotalMerger:
             update={"candidate_commit": original_commit, "candidate_tree": row.get("candidate_tree")}
         )
         extra = dict(receipt.model_extra or {})
+        original_extra = dict(original_receipt.model_extra or {}) if original_receipt else {}
+        for key in ("release_receipt", "backfill_original_authorization", "backfill_verification"):
+            if key in original_extra:
+                extra[key] = original_extra[key]
         extra["reverified_at"] = reverified_at
         extra["reverify_failed"] = True
         self.store.update_package(
@@ -1513,6 +1601,238 @@ class TotalMerger:
 
     # -- QA-FINAL ---------------------------------------------------------------------
 
+    def _release_withdrawals(self, project_id, spec_version):
+        return [event["payload"] for event in self.store.list_events(
+            project_id, spec_version, event_type="total_optional_withdrawal", limit=None)]
+
+    def _backfill_release_receipts(self, project_id, spec_version, contract, session, bundle, config):
+        if not contract.audit_backfill:
+            return
+        git = self._git(project_id, spec_version)
+        head = clean_head(git)
+        plan = self.release_plan_provider(project_id, spec_version)
+        packages = self.store.list_packages(project_id, spec_version)
+        on_main = run_git(git, ["rev-list", "--first-parent", "--reverse", head]).splitlines()
+        by_commit = {row.get("candidate_commit"): row for row in packages}
+        if set(contract.audit_backfill) - set(on_main[1:]):
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批的回填提交不在当前合流履历。",
+                                   {"reason": "backfill_candidate_unverifiable"})
+        for commit in on_main[1:]:
+            if commit not in contract.audit_backfill:
+                continue
+            row = by_commit.get(commit)
+            if row is None or row["status"] not in {"MERGED", "SUPERSEDED"}:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审计回填找不到原合流候选。",
+                                       {"reason": "backfill_candidate_unverifiable", "candidate_commit": commit})
+            original = row.get("receipt") or {}
+            independent = original.get("release_receipt") or {}
+            if independent.get("release_binding") == contract.identity:
+                continue
+            gid = row["group_id"]
+            group_entry, artifacts, original_session, original_bundle, synthetic, _ = self._package_context(
+                project_id, spec_version, row)
+            current_manifest = ((plan.get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
+            authorization = group_entry.get("release_authorization")
+            if not authorization:
+                v6 = group_entry.get("v6") or {}
+                delegated = original.get("merge_audit_receipt") or {}
+                audit = validate_merge_audit_receipt(
+                    delegated, original.get("verification_evidence"), group_id=gid,
+                    authorization_id=current_manifest.get("authorization_id"),
+                    revision_seq=current_manifest.get("revision_seq"), task_ids=v6.get("task_ids"),
+                    candidate_id=row.get("candidate_id"), manifest_sha256=stable_json_sha256(current_manifest),
+                    target_branch=(v6.get("delegation") or {}).get("target_branch"),
+                )
+                if (current_manifest.get("authorization_id") and audit["valid"]
+                        and delegated.get("git_commit_sha") == commit
+                        and delegated.get("git_tree_sha") == row["candidate_tree"]):
+                    authorization = {
+                        "authorization_id": current_manifest["authorization_id"],
+                        "revision_seq": current_manifest.get("revision_seq"),
+                        "graph_sha256": current_manifest.get("graph_sha256"),
+                        "manifest_sha256": stable_json_sha256(current_manifest),
+                    }
+            if (not authorization or not authorization.get("authorization_id")
+                    or not current_manifest
+                    or authorization.get("manifest_sha256") != stable_json_sha256(current_manifest)
+                    or head_tree(git, commit) != row.get("candidate_tree")
+                    or synthetic or original.get("verification_mode") != "real"):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "原提交或原授权无法审计核验，须重建候选。",
+                                       {"reason": "backfill_authorization_unverifiable", "candidate_commit": commit})
+            verify_scenario_binding(git, head, contract.scenario_files, complete=True)
+            repro_key = stable_json_sha256({"audit_backfill": commit, **contract.identity})
+            try:
+                outcome = verify_package(
+                    self._manager, git, self._verify_root(project_id, spec_version),
+                    (session or original_session).model_copy(deep=True), bundle or original_bundle,
+                    group_entry=group_entry, artifacts=artifacts, package_sha256=repro_key,
+                    candidate_id=row["candidate_id"], qa_config=config, blob_store=self.blob_store,
+                )
+                if outcome.verdict != "TECH_ACCEPTED" or outcome.verification_mode != "real":
+                    raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "旧候选未通过当前审批场景复验。",
+                                           {"reason": "backfill_reverification_failed", "candidate_commit": commit})
+                reverified_commit = outcome.candidate_commit
+                outcome.candidate_commit = commit
+                outcome.candidate_tree = row["candidate_tree"]
+                outcome.integration_base = row["integration_base"]
+                outcome.managed_outputs = original.get("managed_outputs") or []
+                outcome.tree_files = original.get("tree_files") or {}
+                proof = build_candidate_receipt(
+                    git, row, outcome, {**group_entry, "release_authorization": authorization},
+                    artifacts, [], previous_writers(
+                        git, row["integration_base"], packages,
+                        extra_receipts=self._release_withdrawals(project_id, spec_version)),
+                    contract=contract, reverified_commit=reverified_commit,
+                )
+            finally:
+                git._run_git(["update-ref", "-d", candidate_ref_for(gid, repro_key)])
+            proof.pop("receipt_sha256")
+            proof.update(origin="audit_backfill", audit_id=contract.audit_backfill[commit],
+                         reverified_against=head, original_receipt_sha256=stable_json_sha256(original))
+            proof["receipt_sha256"] = stable_json_sha256(proof)
+            row = self.store.update_package(
+                project_id, spec_version, gid, row["package_sha256"],
+                receipt={**original, "release_receipt": proof,
+                         "backfill_original_authorization": authorization,
+                         "backfill_verification": outcome.verification},
+            )
+            packages = [row if item.get("candidate_commit") == commit else item for item in packages]
+
+    def _withdraw_failed_optionals(self, project_id, spec_version, contract):
+        git = self._git(project_id, spec_version)
+        packages = self.store.list_packages(project_id, spec_version)
+        latest = self._latest_by_group(packages)
+        plan = self.release_plan_provider(project_id, spec_version)
+        for gid in contract.optional_groups:
+            failed = latest.get(gid) or {}
+            if failed.get("status") not in {"REJECTED", "SUSPENDED_REQ_DEFECT"}:
+                continue
+            head = clean_head(git)
+            if not any(row["group_id"] == gid and row.get("candidate_commit")
+                       and is_ancestor(git, row["candidate_commit"], head) for row in packages):
+                continue
+            failure_sha = stable_json_sha256({"package": failed["package_sha256"],
+                                              "failure": failed.get("failure")})
+            withdrawals = self._release_withdrawals(project_id, spec_version)
+            if any(receipt["group_id"] == gid and receipt["failure_sha256"] == failure_sha
+                   and is_ancestor(git, receipt["candidate_commit"], head) for receipt in withdrawals):
+                self._supersede_withdrawn(project_id, spec_version, git, head, packages, gid)
+                continue
+            downstream, _source = self._downstream_closure(
+                project_id, spec_version, gid, plan.get("groups"))
+            if any((latest.get(dep) or {}).get("status") == TotalPackageStatus.MERGED.value
+                   for dep in downstream):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "失败的可选组已有合流依赖方，不能安全撤除。",
+                                       {"reason": "optional_withdrawal_has_dependents", "group_id": gid})
+            history = verify_release_history(git, head, packages, extra_receipts=withdrawals)
+            sources = optional_withdrawal_paths(history, gid)
+            verify_root = self._verify_root(project_id, spec_version)
+            verify_root.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix="optional-withdrawal-", dir=verify_root) as temp:
+                checkout = Path(temp) / "wt"
+                if not git.create_worktree(checkout, head):
+                    raise IntegrationError(ERR_WORKTREE_CREATE, "无法创建可选组撤除检出。")
+                try:
+                    for path, source in sources.items():
+                        if source:
+                            run_git(git, ["--literal-pathspecs", "restore", "--source", source,
+                                          "--staged", "--worktree", "--", path], cwd=checkout)
+                        elif (checkout / path).is_file():
+                            run_git(git, ["--literal-pathspecs", "rm", "--", path], cwd=checkout)
+                    manifest_path = checkout / TOTAL_MANIFEST_FILENAME
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    manifest["packages"] = [entry for entry in manifest["packages"] if entry["group_id"] != gid]
+                    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                                             encoding="utf-8", newline="\n")
+                    run_git(git, ["add", "--", TOTAL_MANIFEST_FILENAME], cwd=checkout)
+                    run_git(git, ["commit", "--allow-empty", "-m", f"Withdraw failed optional group {gid}"],
+                            cwd=checkout)
+                    commit = run_git(git, ["rev-parse", "HEAD"], cwd=checkout)
+                    receipt = build_withdrawal_receipt(git, gid, head, commit, sources, contract, failure_sha)
+                    self.store.add_event(project_id, spec_version, "total_optional_withdrawal",
+                                         receipt, source=TOTAL_EVENT_SOURCE)
+                    publish_candidate(git, candidate_commit=commit, candidate_tree=receipt["candidate_tree"],
+                                      integration_base=head)
+                finally:
+                    git.remove_worktree(checkout)
+            self._sync_head(project_id, spec_version)
+            self._supersede_withdrawn(project_id, spec_version, git, commit, packages, gid)
+
+    def _supersede_withdrawn(self, project_id, spec_version, git, head, packages, group_id):
+        for row in packages:
+            if (row["group_id"] == group_id and row["status"] in {"MERGED", "DIRTY"}
+                    and row.get("candidate_commit") and is_ancestor(git, row["candidate_commit"], head)):
+                self.store.update_package(
+                    project_id, spec_version, group_id, row["package_sha256"],
+                    status=TotalPackageStatus.SUPERSEDED.value, promotion_pending=False,
+                )
+
+    def _release_gate(self, project_id, spec_version, git, head, *, engine=None):
+        contract = self._release_contract(project_id, spec_version)
+        if contract.engine not in {"html5-web", "web-canvas-ts"} or (engine and engine != contract.engine):
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "所选引擎没有匹配的真实入口发布验收。",
+                                   {"reason": "release_entry_unsupported", "engine": engine or contract.engine})
+        packages = self.store.list_packages(project_id, spec_version)
+        latest = self._latest_by_group(packages)
+        missing = [gid for gid in contract.required_groups
+                   if (latest.get(gid) or {}).get("status") != TotalPackageStatus.MERGED.value]
+        if missing:
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "必需组尚未全部合流。",
+                                   {"reason": "required_groups_incomplete", "missing_groups": missing})
+        history = verify_release_history(git, head, packages,
+                                         extra_receipts=self._release_withdrawals(project_id, spec_version))
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        current_plan = self.release_plan_provider(project_id, spec_version)
+        withdrawals = self._release_withdrawals(project_id, spec_version)
+        for gid in contract.optional_groups:
+            failed = latest.get(gid) or {}
+            if failed.get("status") == TotalPackageStatus.MERGED.value:
+                continue
+            if not any(row["group_id"] == gid and row.get("candidate_commit")
+                       and is_ancestor(git, row["candidate_commit"], head) for row in packages):
+                continue
+            failed_identity = stable_json_sha256({"package": failed.get("package_sha256"),
+                                                  "failure": failed.get("failure")})
+            if not any(receipt["group_id"] == gid and receipt["failure_sha256"] == failed_identity
+                       and receipt["receipt_sha256"] in history["receipts"] for receipt in withdrawals):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "失败的可选组尚未安全撤除。",
+                                       {"reason": "optional_withdrawal_required", "group_id": gid})
+        for gid, row in latest.items():
+            if row["status"] != TotalPackageStatus.MERGED.value:
+                continue
+            receipt = row.get("receipt") or {}
+            independent = receipt.get("release_receipt") or {}
+            manifest = ((current_plan.get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
+            authorization = independent.get("authorization") or {}
+            if (gid not in approved_groups or not row.get("candidate_commit")
+                    or independent.get("receipt_sha256") not in history["receipts"]
+                    or independent.get("release_binding") != contract.identity
+                    or not manifest.get("authorization_id")
+                    or authorization.get("authorization_id") != manifest["authorization_id"]
+                    or authorization.get("manifest_sha256") != stable_json_sha256(manifest)
+                    or receipt.get("verification_mode") != "real"):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "组缺少绑定当前审批的有效合流回执。",
+                                       {"reason": "active_candidate_receipt_invalid", "group_id": gid})
+            v6 = ((((row.get("payload") or {}).get("group_entry") or {}).get("v6")) or {})
+            if is_delegated(v6):
+                audit_receipt = receipt.get("merge_audit_receipt") or {}
+                audit = validate_merge_audit_receipt(
+                    audit_receipt, receipt.get("verification_evidence"), group_id=gid,
+                    authorization_id=v6.get("authorization_id"), revision_seq=v6.get("revision_seq"),
+                    task_ids=v6.get("task_ids"), candidate_id=row.get("candidate_id"),
+                    manifest_sha256=v6.get("artifact_manifest_sha256"),
+                    target_branch=v6["delegation"]["target_branch"],
+                )
+                if (not audit["valid"] or audit_receipt.get("git_commit_sha") != row["candidate_commit"]
+                        or audit_receipt.get("git_tree_sha") != row["candidate_tree"]):
+                    raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "委托合流回执无效。",
+                                           {"reason": "delegated_receipt_invalid", "group_id": gid})
+        verify_scenario_binding(git, head, contract.scenario_files, complete=True)
+        published = current_plan.get("published_plan") or {}
+        return contract, {**contract.identity, "plan_version": published.get("plan_version"),
+                          "history_sha256": stable_json_sha256(history),
+                          "history_receipts": history["receipts"]}
+
     def run_qa_final(
         self,
         project_id: str,
@@ -1568,7 +1888,12 @@ class TotalMerger:
             # Refuse live->mock QA fallback before any state change, so a
             # blocked config leaves the integration untouched (not stuck in
             # QA_FINAL_RUNNING).
-            self._qa_config()
+            config = self._qa_config()
+            if not is_mock_qa_config(config):
+                contract = self._release_contract(project_id, spec_version, required=False)
+                if contract:
+                    self._backfill_release_receipts(project_id, spec_version, contract, sess_in, bund_in, config)
+                    self._withdraw_failed_optionals(project_id, spec_version, contract)
             self.store.update_integration(
                 project_id, spec_version,
                 state=TotalIntegrationState.QA_FINAL_RUNNING.value,
@@ -1639,6 +1964,8 @@ class TotalMerger:
         verify_root.mkdir(parents=True, exist_ok=True)
         l2_error: Optional[Dict[str, Any]] = None
         deliverable_audit: Dict[str, Any] = {}
+        release_evidence = None
+        release_gate_error = None
         with TemporaryDirectory(prefix="total-qafinal-", dir=verify_root) as temp:
             checkout = Path(temp) / "wt"
             if not git.create_worktree(checkout, head_commit):
@@ -1646,6 +1973,23 @@ class TotalMerger:
                     ERR_WORKTREE_CREATE, "无法创建 QA-FINAL 隔离检出。", {"head_commit": head_commit}
                 )
             try:
+                if not is_mock:
+                    try:
+                        engine = getattr(sess.tech_profile, "engine_plugin_id", None)
+                        if not engine:
+                            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式终检缺少引擎选择。",
+                                                   {"reason": "release_engine_missing"})
+                        contract, gate = self._release_gate(project_id, spec_version, git, head_commit, engine=engine)
+                        steps = run_html_entry(checkout, contract.html_cases,
+                                               browser_executable=contract.browser_executable)
+                        release_evidence = {**gate, "engine": engine, "head_commit": head_commit,
+                                            "head_tree": head_tree_value, "entry": "game/index.html",
+                                            "entry_result": "PASS", "steps": steps}
+                    except IntegrationError as exc:
+                        release_gate_error = {"reason": exc.evidence.get("reason", exc.code),
+                                              "detail": str(exc), "evidence": exc.evidence}
+                    except Exception as exc:
+                        release_gate_error = {"reason": "real_entry_failed", "detail": str(exc)}
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
                 l1_rep = run_level1_checks(
                     sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock
@@ -1716,6 +2060,8 @@ class TotalMerger:
 
         if not l1_rep.passed:
             blocking.append("l1_checks_failed")
+        if release_gate_error:
+            blocking.append(release_gate_error["reason"])
         if not bs_ok:
             blocking.append("build_smoke_failed")
         if l2_rep.decision != "PASS":
@@ -1787,6 +2133,7 @@ class TotalMerger:
             if "main_changed_or_dirty_during_qa_final" not in blocking:
                 blocking.append("main_changed_or_dirty_during_qa_final")
             passed = False
+        release_blockers = list(dict.fromkeys([*blocking, *release_blockers]))
         release_eligible = bool(passed and verification_mode == "real" and not release_blockers)
 
         report = QaFinalReport(
@@ -1814,6 +2161,8 @@ class TotalMerger:
             triggered_by=triggered_by,
             synthetic_context=synthetic,
             scoped_out_sys_tasks=scoped_out_sys,
+            release_evidence=release_evidence,
+            release_gate_error=release_gate_error,
             **({"l2_error": l2_error} if l2_error else {}),
         )
         if passed:
@@ -1838,7 +2187,10 @@ class TotalMerger:
             project_id, spec_version, EVENT_QA_FINAL_COMPLETED,
             {"passed": passed, "release_eligible": release_eligible,
              "verification_mode": verification_mode, "head_commit": head_commit,
-             "blocking_reasons": blocking, "triggered_by": triggered_by},
+             "blocking_reasons": blocking, "release_blockers": release_blockers,
+             "state": (TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value if passed
+                       else TotalIntegrationState.COLLECTING.value),
+             "triggered_by": triggered_by},
         )
         return report
 
@@ -1869,6 +2221,7 @@ class TotalMerger:
             ):
                 continue
             receipt = pkg.get("receipt") or {}
+            independent = receipt.get("release_receipt") or {}
             receipts.append(
                 PackageReceiptIndexEntry(
                     group_id=pkg["group_id"],
@@ -1878,8 +2231,16 @@ class TotalMerger:
                     candidate_commit=pkg.get("candidate_commit"),
                     verification_mode=receipt.get("verification_mode"),
                     merged_at=receipt.get("merged_at"),
+                    **({"release_receipt_sha256": independent["receipt_sha256"],
+                        "release_receipt_origin": independent["origin"]} if independent else {}),
                 )
             )
+        commits = {(entry.group_id, entry.package_sha256): entry.candidate_commit
+                   for entry in receipts}
+        for package in manifest.get("packages") or []:
+            commit = commits.get((package.get("group_id"), package.get("package_sha256")))
+            if commit:
+                package["candidate_commit"] = commit
         return FinalDelivery(
             project_id=project_id,
             spec_version=spec_version,
@@ -1984,6 +2345,22 @@ class TotalMerger:
                 )
             tag = release_tag_for(spec_version)
             git = self._git(project_id, spec_version)
+            if clean_head(git) != head_commit or head_tree(git, head_commit) != report.head_tree:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布树已变化，必须重新终检。")
+            evidence = (report.model_extra or {}).get("release_evidence") or {}
+            contract, gate = self._release_gate(project_id, spec_version, git, head_commit,
+                                                engine=evidence.get("engine"))
+            if (any(evidence.get(key) != value for key, value in gate.items())
+                    or evidence.get("head_commit") != head_commit
+                    or evidence.get("head_tree") != report.head_tree
+                    or evidence.get("engine") != contract.engine
+                    or evidence.get("entry_result") != "PASS"
+                    or evidence.get("steps") != [
+                        {"case": case.id, "step": step.id, "outcome": step.outcome}
+                        for case in contract.html_cases for step in case.steps
+                    ]):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "缺少当前发布树的真实入口通过证据。",
+                                       {"reason": "real_entry_evidence_missing_or_stale"})
             # Never move an existing release tag: same target is a no-op,
             # a different target is a conflict for a human to resolve.
             ok, existing = git._run_git(["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
@@ -1994,8 +2371,6 @@ class TotalMerger:
                     f"release tag {tag} 已存在且指向 {existing[:12]}，拒绝移动到 {head_commit[:12]}。",
                     {"release_tag": tag, "tag_commit": existing, "head_commit": head_commit},
                 )
-            if not existing:
-                run_git(git, ["tag", tag, head_commit or "HEAD"])
             delivery = self._build_final_delivery(
                 project_id, spec_version, release_tag=tag
             )
@@ -2003,6 +2378,12 @@ class TotalMerger:
             delivery_data["accepted_by"] = approved_by
             delivery_data["audit_id"] = audit_id
             delivery_data["accepted_at"] = utc_now_iso()
+            if delivery.head_commit != head_commit or delivery.head_tree != report.head_tree:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布记录与终检树不一致。")
+            if self._release_contract(project_id, spec_version).identity != contract.identity:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "运营审批已变化，须重新终检。")
+            if not existing:
+                create_verified_tag(git, tag, head_commit)
             self.store.update_integration(
                 project_id, spec_version,
                 state=TotalIntegrationState.RELEASED.value,
@@ -2070,32 +2451,7 @@ class TotalMerger:
                             row.get("promotion_pending")
                             or (head_commit and is_ancestor(git, row["candidate_commit"], head_commit))):
                         if head_commit and is_ancestor(git, row["candidate_commit"], head_commit):
-                            receipt = self._stored_receipt(row)
-                            merged_at = (receipt.merged_at if receipt else None) or utc_now_iso()
-                            if receipt is not None:
-                                receipt = receipt.model_copy(update={
-                                    "status": TotalPackageStatus.MERGED,
-                                    "verdict": "TECH_ACCEPTED",
-                                    "merged_at": merged_at,
-                                    "promotion_pending": False,
-                                })
-                            self.store.update_package(
-                                project_id, spec_version, row["group_id"], row["package_sha256"],
-                                status=TotalPackageStatus.MERGED.value, promotion_pending=False,
-                                receipt=receipt.model_dump(mode="json") if receipt else row.get("receipt"),
-                                failure=None,
-                            )
-                            self._emit(
-                                project_id, spec_version, EVENT_TOTAL_PACKAGE_MERGED,
-                                {"group_id": row["group_id"],
-                                 "package_sha256": row["package_sha256"],
-                                 "reconciled": True, "merged_at": merged_at},
-                            )
-                            self._after_merge_bookkeeping(
-                                project_id, spec_version,
-                                self.store.get_package(project_id, spec_version, row["group_id"], row["package_sha256"]) or row,
-                                plan_groups=(row.get("payload") or {}).get("plan_groups"),
-                            )
+                            self._publish_pending(project_id, spec_version, row, approved_by=None)
                         elif row.get("promotion_pending") and self.require_human_approval:
                             pass  # human-approval hold: reconcile must not fast-forward
                         elif row.get("integration_base") == head_commit:

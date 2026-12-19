@@ -17,6 +17,7 @@ from engine_plugins.contracts import (
     EngineEnvironmentStatus,
     EnginePluginManifest,
     GameEnginePlugin,
+    normalize_system_skeleton_paths,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -141,6 +142,9 @@ class WebCanvasTsPlugin(GameEnginePlugin):
 
     def inject_harness(self, session: SessionState, workspace: Path) -> List[str]:
         modified: List[str] = []
+        # TECH bootstrap skeleton may have used uppercase system paths; normalize
+        # to the lowercase SYS write domain before commit/verification.
+        modified.extend(normalize_system_skeleton_paths(workspace))
         if not REPLAY_TEMPLATE_PATH.is_file():
             return modified
 

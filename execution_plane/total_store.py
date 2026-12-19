@@ -424,15 +424,21 @@ class TotalStore:
         }
 
     def list_events(
-        self, project_id: str, spec_version: str, *, limit: int = 20
+        self, project_id: str, spec_version: str, *, limit: int | None = 20,
+        event_type: str | None = None,
     ) -> List[Dict[str, Any]]:
         """Most recent events first."""
+        query = "SELECT * FROM total_events WHERE project_id=? AND spec_version=?"
+        args: list[Any] = [project_id, spec_version]
+        if event_type is not None:
+            query += " AND event_type=?"
+            args.append(event_type)
+        query += " ORDER BY id DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            args.append(max(1, int(limit)))
         with self._lock, closing(self._connect()) as conn, conn:
-            rows = conn.execute(
-                "SELECT * FROM total_events WHERE project_id=? AND spec_version=?"
-                " ORDER BY id DESC LIMIT ?",
-                (project_id, spec_version, max(1, int(limit))),
-            ).fetchall()
+            rows = conn.execute(query, args).fetchall()
         events = []
         for row in rows:
             data = dict(row)

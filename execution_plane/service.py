@@ -103,6 +103,7 @@ from .integ_runtime import (
     is_integ_task,
     plan_extension_added_groups,
     static_violations as _integ_static_violations,
+    system_declarations_for as _integ_system_declarations,
 )
 from .mock_producer import MockWorker, mock_output_paths
 from .repair import (
@@ -118,6 +119,7 @@ from .repair import (
     STOP_REASON_TEXT,
 )
 from .plan import build_execution_plan, group_blockers
+from se_contracts.release_plan import validate_published_plan
 from .remote import ROUTES
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
 from .schedule_pressure import (
@@ -773,16 +775,19 @@ class ExecutionService:
                 except sqlite3.OperationalError:
                     pass
             bound = db.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
-            if not bound and (db.execute("SELECT 1 FROM execution_plans LIMIT 1").fetchone()
-                              or db.execute("SELECT 1 FROM execution_groups LIMIT 1").fetchone()):
-                # The HTTP bridge is an additive transport for an existing local
-                # execution project; the fixed spool pilot still requires a
-                # dedicated state directory because its binding is immutable.
-                if not getattr(self.remote, "http_bridge", False):
-                    db.close()
-                    raise ValueError("Use a fresh execution state directory for the remote pilot")
-            with db:
-                db.execute("INSERT OR IGNORE INTO execution_remote_binding VALUES (1,?)", (json.dumps(self.remote.binding()),))
+            if bound is not None:
+                stored = bound
+            else:
+                if (db.execute("SELECT 1 FROM execution_plans LIMIT 1").fetchone()
+                        or db.execute("SELECT 1 FROM execution_groups LIMIT 1").fetchone()):
+                    # The HTTP bridge is an additive transport for an existing local
+                    # execution project; the fixed spool pilot still requires a
+                    # dedicated state directory because its binding is immutable.
+                    if not getattr(self.remote, "http_bridge", False):
+                        db.close()
+                        raise ValueError("Use a fresh execution state directory for the remote pilot")
+                with db:
+                    db.execute("INSERT OR IGNORE INTO execution_remote_binding VALUES (1,?)", (json.dumps(self.remote.binding()),))
                 stored = db.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
             if json.loads(stored[0]) != self.remote.binding():
                 db.close()
@@ -892,6 +897,10 @@ class ExecutionService:
 
     def total_merger_available(self) -> bool:
         return self._get_total_merger() is not None
+
+    def release_plan(self, project_id, spec_version):
+        with closing(self._connect()) as db:
+            return self._load(db, (project_id, spec_version))
 
     @staticmethod
     def _require_not_paused_or_revoked(plan, what="接单/领取/提交"):
@@ -1295,6 +1304,23 @@ class ExecutionService:
         plan = self._load(db, key)
         payload = event["payload"]
         kind = event["event_type"]
+        published = attachment.get("published_plan") if kind == "group_dispatched" else None
+        if published is not None:
+            require(event["emitted_by"] == "orchestrator", "发布计划必须经 L2 签发。")
+            validate_published_plan(session, published)
+            frozen = (plan or {}).get("published_plan")
+            require(frozen is None or frozen == published, "已接单的 L2 发布计划已变化。")
+            require(frozen is not None or not (plan or {}).get("dispatched"), "本地旧派单不可转作正式授权。")
+            manifest_groups = (payload.get("manifest") or {}).get("groups")
+            require(manifest_groups == [published["groups"].get(payload.get("group_id"))]
+                    and payload.get("group_id") in published["groups"]
+                    and payload.get("revision_seq") == published["plan_version"],
+                    "E1 授权组、任务、依赖或版本与 L2 发布计划不符。")
+            if frozen is None:
+                plan = {"published_plan": published, "dispatched": {}}
+                plan.update(self._draft(session, bundle, plan))
+        elif kind == "group_dispatched" and (plan or {}).get("published_plan"):
+            require(False, "正式 E1 派单缺少 L2 发布计划。")
         projection = attachment.get("grouping_projection") if kind == "group_dispatched" else None
         draft = None
         if projection is not None:
@@ -1692,6 +1718,20 @@ class ExecutionService:
         )
 
     def _draft(self, session, bundle, plan=None):
+        published = (plan or {}).get("published_plan")
+        if published is not None:
+            validate_published_plan(session, published)
+            groups = copy.deepcopy(published["groups"])
+            owners = {tid: gid for gid, entry in groups.items() for tid in entry["task_ids"]}
+            for gid, entry in groups.items():
+                entry["external_tasks"] = sorted({dep for tid in entry["task_ids"]
+                                                   for dep in published["task_edges"][tid] if dep not in owners})
+                entry.setdefault("sample_rates", {})
+                entry.setdefault("sample_seed", 0)
+            return {"groups": groups, "task_edges": published["task_edges"],
+                    "graph_sha256": published["plan_sha256"], "revision_seq": published["plan_version"],
+                    "template": None, "demo": False, "overlays": {"task": [], "group": []},
+                    "max_items": 60}
         template = self._template(session)
         draft = build_execution_plan(session, bundle, template=template, overlays=(plan or {}).get("overlays"),
                                      grouping_projection=(plan or {}).get("grouping_projection"))
@@ -2663,6 +2703,15 @@ class ExecutionService:
                     if action == "deliver":
                         self._require_not_paused_or_revoked(plan, "提交任务包")
                     captured = self._validate_total_action(session, plan, action, body, role)
+                    planned_groups = set((plan or draft).get("groups") or {})
+                    if (action == "set_expected_groups" and (plan or {}).get("published_plan")
+                            and captured["expected_groups"] is not None):
+                        supplied = set(captured["expected_groups"])
+                        if supplied != planned_groups:
+                            raise OrchestratorError(
+                                "ERR_EXEC_CONFLICT", "交付组清单必须与执行计划一致。",
+                                {"missing_expected": sorted(planned_groups - supplied),
+                                 "unexpected_groups": sorted(supplied - planned_groups)})
                     plan_snapshot = copy.deepcopy(plan) if plan else None
                     group_snapshot = copy.deepcopy(captured.get("group")) if captured.get("group") else None
                     stored_result = None
@@ -4800,7 +4849,10 @@ class ExecutionService:
                 except Exception:
                     text = entry.get("text")
                 static_files.append({"path": entry["path"], "text": text})
-            violations = _integ_static_violations(static_files)
+            violations = _integ_static_violations(
+                static_files,
+                system_declarations=_integ_system_declarations(session, bundle),
+            )
             checks.append({
                 "check_id": "INTEG.RUNTIME.STATIC.v1",
                 "result": "FAIL" if violations else "PASS",
@@ -4940,6 +4992,7 @@ class ExecutionService:
         initial_call_count = calls_count(calls)
         producer = agent.id if agent else "deterministic_mock"
         producer_model_used = ""
+        declared_bases = {}
         live_producer = agent is not None and agent.adapter != "mock"
         # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
         is_bootstrap_tech = False
@@ -5015,6 +5068,10 @@ class ExecutionService:
                         if group["v6"].get(key) is not None
                     }
                 if live_producer:
+                    merger = self._get_total_merger()
+                    if merger is not None and hasattr(merger, "write_scope_base"):
+                        ctx["total_write_scope_base_sha256"] = merger.write_scope_base(
+                            session.project_id, session.spec_version, item["write_scope"])
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
                         artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
@@ -5060,7 +5117,7 @@ class ExecutionService:
                             "EVT_DRINK_RIVER_WATER 必须使 ST_WATER_CURSE_STAGE 从 0 变为 1，"
                             "EVT_BREAK_CURSE 必须使 ST_WATER_CURSE_STAGE 归 0 并锁定不可再升，"
                             "EVT_DEBATE_EXPOSED 必须按规则触发；不得只处理 inputs 而遗漏 events。"
-                            "EVT_DRINK_RIVER_WATER 规则明确：未破咒锁定（!ST_CURSE_LOCKED）时令 "
+                            "EVT_DRINK_RIVER_WATER 规则明确：尚未进入破咒后的锁定状态时令 "
                             "ST_WATER_CURSE_STAGE = Math.max(ST_WATER_CURSE_STAGE, 1)（即 0->1，已有阶段保持），"
                             "破咒锁定后不可再升；不得只写 stage === 0 分支导致其他阶段行为未定义。"
                             "6. 工程骨架与脚本必须可离线真实执行：game/package.json 必须设置 "
@@ -5105,8 +5162,8 @@ class ExecutionService:
                             "跨系统同帧优先级不得在 replay_harness 过滤或改写状态：在系统函数入口用局部 "
                             "`const hasBreakInFrame = actions.some(...)` 一次性判断当前 frame 是否含 "
                             "EVT_BREAK_CURSE；仅当同一 frame 同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，"
-                            "强制置 ST_WATER_CURSE_STAGE=0、ST_CURSE_LOCKED=true 且该帧不产生 EVT_DEBATE_EXPOSED；"
-                            "ST_CURSE_LOCKED 只锁定诅咒阶段不可再升，不得永久抑制 court_system 在后续帧"
+                            "强制置 ST_WATER_CURSE_STAGE=0、记录破咒后的锁定语义，且该帧不产生 EVT_DEBATE_EXPOSED；"
+                            "锁定只约束诅咒阶段不可再升，不得永久抑制 court_system 在后续帧"
                             "独立结算疑心值或触发 EVT_DEBATE_EXPOSED；court_system 的疑心结算与锁定状态无关。"
                             "禁止使用模块级可变变量/全局计数器（如 let globalSeq = 0）；所有事件 seq/序号必须"
                             "由共享状态推导（例如 state.eventsLog.length 或共享状态中的 nextSeq 字段），"
@@ -5190,9 +5247,18 @@ class ExecutionService:
                         # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
                         + scenario_prompt_section(ctx.get("scenarios_readonly"))
                         + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
-                        + scope_override, ctx)
-                    producer_model_used = getattr(calls, "last_model_used", "") or agent.model
+                        + scope_override
+                        + "若覆盖总工程中的现有文件，files 条目必须明确声明从 "
+                          "total_write_scope_base_sha256 读取的 base_sha256。", ctx)
                     manifest = materialize(result, ctx, root)
+                    for entry in result.get("files") or []:
+                        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                            base_sha = entry.get("base_sha256")
+                            if base_sha is not None:
+                                require(isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{64}", base_sha),
+                                        "覆盖产物的 base_sha256 必须为 64 位十六进制 SHA-256。")
+                                declared_bases[entry["path"]] = base_sha
+                    producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                 else:
                     result = MockWorker(task.role).run(ctx, root, 30)
                     require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
@@ -5235,7 +5301,10 @@ class ExecutionService:
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
         if is_integ_runtime:
             # 联调确定性静态门：必备入口文件、无骨架残留、index 引用、写域。
-            violations = _integ_static_violations(files)
+            violations = _integ_static_violations(
+                files,
+                system_declarations=_integ_system_declarations(session, bundle),
+            )
             checks.append({
                 "check_id": "INTEG.RUNTIME.STATIC.v1",
                 "result": "FAIL" if violations else "PASS",
@@ -5420,7 +5489,10 @@ class ExecutionService:
                     "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in candidate_files],
                 }]
                 if is_integ_runtime:
-                    repair_violations = _integ_static_violations(candidate_files)
+                    repair_violations = _integ_static_violations(
+                        candidate_files,
+                        system_declarations=_integ_system_declarations(session, bundle),
+                    )
                     new_checks.append({
                         "check_id": "INTEG.RUNTIME.STATIC.v1",
                         "result": "FAIL" if repair_violations else "PASS",
@@ -5567,6 +5639,9 @@ class ExecutionService:
                 repair_audit["escalation"] = repair_escalation(stop_reason)
                 checks = checks + [repair_failure_check(repair_audit, stop_reason)]
         sha256 = stable_json_sha256(declared)
+        for file in files:
+            if file["path"] in declared_bases:
+                file["base_sha256"] = declared_bases[file["path"]]
         # mock 收紧：生产或审校任一为 mock，证据只能标 mock，不得冒充 real。
         verification_mode = "real" if (live_producer and live_reviewer) else "mock"
         return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
@@ -5600,11 +5675,14 @@ class ExecutionService:
                 paths.add(path)
                 files[path] = file["sha256"]
             require(files and stable_json_sha256(files) == artifact["sha256"], "候选包产物摘要无效。")
+            file_bases = {file["path"]: file["base_sha256"] for file in artifact["files"]
+                          if "base_sha256" in file}
             index[item["task_id"]] = {
                 "artifact_version": artifact["version"], "sha256": artifact["sha256"],
                 "state_revision": item["state_revision"], "files": files, "checks": artifact["checks"],
                 "verification_mode": artifact.get("verification_mode")
                 or ("mock" if artifact.get("worker_mode") == "mock" or artifact.get("producer") == "deterministic_mock" else "real"),
+                **({"file_base_sha256": file_bases} if file_bases else {}),
             }
         bindings = [binding for item in group["items"].values() for binding in item["versions"][-1]["bindings"]]
         for binding in bindings:
@@ -6204,20 +6282,24 @@ class ExecutionService:
         """
         calls = max(0, int(calls))
         cost = round(max(0.0, float(cost)), 6)
+        key = (session.project_id, session.spec_version)
+        # Do the SQLite write before taking _budget_lock: command transactions
+        # hold the DB write lock and then acquire _budget_lock in _capacity(),
+        # so taking _budget_lock first here would invert the lock order and
+        # deadlock under parallel autorun with live models.
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO execution_usage(project_id,spec_version,authorization_id,"
+                "calls_used,cost_used,updated_at) VALUES (?,?,?,?,?,?)"
+                " ON CONFLICT(project_id,spec_version,authorization_id) DO UPDATE SET"
+                " calls_used=calls_used+excluded.calls_used,"
+                " cost_used=ROUND(cost_used+excluded.cost_used,6),"
+                " updated_at=excluded.updated_at",
+                (*key, str(authorization_id or ""), calls, cost, time.time()),
+            )
+            effective = self._effective_budget_session(db, session)
         with self._budget_lock:
-            key = (session.project_id, session.spec_version)
-            with closing(self._connect()) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute(
-                    "INSERT INTO execution_usage(project_id,spec_version,authorization_id,"
-                    "calls_used,cost_used,updated_at) VALUES (?,?,?,?,?,?)"
-                    " ON CONFLICT(project_id,spec_version,authorization_id) DO UPDATE SET"
-                    " calls_used=calls_used+excluded.calls_used,"
-                    " cost_used=ROUND(cost_used+excluded.cost_used,6),"
-                    " updated_at=excluded.updated_at",
-                    (*key, str(authorization_id or ""), calls, cost, time.time()),
-                )
-                effective = self._effective_budget_session(db, session)
             # 会话镜像照旧累加；容量口径取 max(会话, 持久化)，两边同增
             # 不双算，会话重建后由持久化兜底（见 _effective_budget_session）。
             self.guard.record_usage(session.budget, calls=calls, cost=cost)

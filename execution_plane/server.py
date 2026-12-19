@@ -46,6 +46,7 @@ from se_contracts.write_scope import get_scenario_dir
 
 from .config import load_templates
 from .integ_runtime import build_task as _build_integ_runtime_task
+from se_contracts.release_plan import runtime_task
 from .remote import ExecutionSpool, HttpProtocolRemote
 from .service import ExecutionService
 
@@ -156,7 +157,11 @@ def _build_local_session_from_bundle(
     # 正式运行时联调任务：依赖全部生产任务，TG-INTEG-RUNTIME 组承载；
     # INTEG-<module> 控制面节点保持原样（见 integ_runtime 模块说明）。
     production_ids = [tid for children in mod_children.values() for tid in children]
-    if production_ids:
+    if config.get("integration_owner") == "execution":
+        task = runtime_task(production_ids)
+        tasks[task.task_id] = task
+        integ_ids.append(task.task_id)
+    elif production_ids:
         integ_task = _build_integ_runtime_task(production_ids)
         tasks[integ_task.task_id] = integ_task
     tasks["QA-FINAL"] = TaskRecord(
@@ -436,6 +441,9 @@ class StandaloneExecutionRuntime:
             evidence_log_writer=self._write_total_evidence_log,
             blob_store=getattr(remote, "blob_store", None) if remote else None,
             event_sink=self._total_event_sink,
+            release_contracts=self.config.get("total_release_contracts"),
+            release_plan_provider=lambda project, spec: self.service.release_plan(project, spec),
+            require_published_plan=True,
         )
 
     def _total_qa_config(self, *args, **kwargs) -> Dict[str, Any]:

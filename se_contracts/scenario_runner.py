@@ -1031,6 +1031,15 @@ def _run_via_external_harness(
                     stripped_cmd = replay_cmd.strip().lower()
                     if stripped_cmd.startswith(("npm ", "npx ", "pnpm ", "yarn ", "node tools/")):
                         run_cwd = workdir / "game"
+                run_env = None
+                if replay_cmd.strip().lower().startswith(("npm ", "npx ")):
+                    # npm prints its lifecycle banner to stdout, which would
+                    # corrupt the replay harness's single-JSON-object contract.
+                    # Silence only npm's own logging; script stdout/stderr and
+                    # exit codes still pass through unchanged.
+                    run_env = dict(os.environ)
+                    run_env["npm_config_loglevel"] = "silent"
+                    run_env.setdefault("npm_config_update_notifier", "false")
                 proc = subprocess.run(
                     cmd,
                     shell=True,
@@ -1040,6 +1049,7 @@ def _run_via_external_harness(
                     encoding="utf-8",
                     errors="replace",
                     timeout=timeout_sec,
+                    env=run_env,
                 )
                 exit_code = proc.returncode
                 log_lines.append(f"=== {sc.scenario_id} (exit={exit_code}) ===\nCMD: {cmd}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")

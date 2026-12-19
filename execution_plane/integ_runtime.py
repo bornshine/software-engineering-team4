@@ -509,7 +509,39 @@ def _loads_real_declaration(text: str, rel: str) -> bool:
                 and "JSON.parse" in text)
 
 
-def static_violations(files: Iterable[Dict[str, Any]]) -> List[str]:
+def system_declarations_for(session: Any = None, bundle: Any = None) -> List[str]:
+    """Derive the runtime-consumed SYS declaration paths from the real handoff.
+
+    The original validation only knew the xiyou fixture's ``sys-001`` /
+    ``sys-002`` names.  Callers with session/bundle pass the derived list so
+    the same static gate works for any project's SYS requirements.
+    """
+    req_ids: List[str] = []
+    sys_reqs = getattr(bundle, "system_requirements", None) if bundle is not None else None
+    deliverables = getattr(sys_reqs, "stage_deliverables", None) if sys_reqs is not None else None
+    if deliverables:
+        req_ids = [str(item.req_id) for item in deliverables if getattr(item, "req_id", None)]
+    if not req_ids and session is not None:
+        tasks = getattr(session, "tasks", {}) or {}
+        req_ids = [
+            str(getattr(task, "req_id"))
+            for task in tasks.values()
+            if getattr(task, "kind", None) == TaskKind.SYS and getattr(task, "req_id", None)
+        ]
+        if not req_ids:
+            states = getattr(getattr(session, "state_events", None), "states", None) or []
+            req_ids = [str(getattr(state, "owner_req")) for state in states if getattr(state, "owner_req", None)]
+    return [
+        f"game/src/systems/{rid.lower()}/{rid.lower()}_system.json"
+        for rid in sorted(set(req_ids))
+    ]
+
+
+def static_violations(
+    files: Iterable[Dict[str, Any]],
+    *,
+    system_declarations: Optional[Sequence[str]] = None,
+) -> List[str]:
     """确定性静态门：必备文件（含两个集成测试）、骨架残留、入口引用、写域，
     以及集成测试假声明门（禁内嵌 transitions/on_input/on_event 定义、
     runtime_integration 必须加载真实 sys-001/sys-002 *_system.json）。
@@ -521,6 +553,11 @@ def static_violations(files: Iterable[Dict[str, Any]]) -> List[str]:
     同样整包拒绝并点名文件，不靠审校模型自觉（假声明曾被反复复制）。
     """
     violations: List[str] = []
+    declarations = (
+        [str(path) for path in system_declarations]
+        if system_declarations is not None
+        else list(REAL_SYSTEM_DECLARATIONS)
+    )
     file_list = list(files)
     paths = [str(f.get("path") or "") for f in file_list]
     for rel in REQUIRED_FILES:
@@ -558,7 +595,7 @@ def static_violations(files: Iterable[Dict[str, Any]]) -> List[str]:
                     f"{path} 内嵌自造系统声明定义（{'、'.join(embedded)}）："
                     "集成测试禁止内嵌 transitions/on_input/on_event 声明，"
                     "必须加载真实 "
-                    + " 与 ".join(REAL_SYSTEM_DECLARATIONS)
+                    + " 与 ".join(declarations)
                     + " 原文件，整包拒绝")
     # 真实声明加载门：runtime_integration 在交付内且有全文时，两个真实
     # 声明都必须被加载（缺文件已由必备文件门点名，不重复报）。
@@ -567,7 +604,7 @@ def static_violations(files: Iterable[Dict[str, Any]]) -> List[str]:
          if str(f.get("path") or "") == RUNTIME_TEST_FILE
          and isinstance(f.get("text"), str)), None)
     if runtime_text is not None:
-        for rel in REAL_SYSTEM_DECLARATIONS:
+        for rel in declarations:
             if not _loads_real_declaration(runtime_text, rel):
                 violations.append(
                     f"{RUNTIME_TEST_FILE} 未加载真实系统声明 {rel}"

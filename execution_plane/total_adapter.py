@@ -99,6 +99,13 @@ def build_group_entry(
         "checkpoint": entry.get("checkpoint") or group.get("checkpoint"),
     }
     v6 = group.get("v6")
+    manifest = group["manifest"]
+    normalized["release_authorization"] = {
+        "authorization_id": manifest.get("authorization_id"),
+        "revision_seq": manifest.get("revision_seq"),
+        "graph_sha256": manifest.get("graph_sha256"),
+        "manifest_sha256": stable_json_sha256(manifest),
+    }
     if isinstance(v6, dict) and v6:
         normalized["v6"] = build_v6_context(
             v6,
