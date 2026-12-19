@@ -157,13 +157,13 @@ class TestOrchestratorV1(unittest.TestCase):
             self.assertNotIn("市井说书人旁观视角彩蛋", txt)
             self.assertNotIn("ideas_backlog", txt)
 
-    # O4 & O5: 确定性建图 (13节点26边；L2-1 新增 INTEG-RUNTIME 及其依赖边) 与共享契约 state_events.json 一致性
+    # O4 & O5: 确定性建图 (13节点27边；L2-1 新增 INTEG-RUNTIME、其 8 条依赖边及 QA-FINAL→INTEG-RUNTIME 边) 与共享契约 state_events.json 一致性
     def test_o4_o5_deterministic_dag_and_shared_contract(self) -> None:
         b = load_handoff_bundle(FIXTURE_V1, auxiliary_mode="compat")
         g1 = build_task_graph(b)
         g2 = build_task_graph(b)
         self.assertEqual(len(g1.tasks), 13)  # + INTEG-RUNTIME（L2-1）
-        self.assertEqual(len(g1.edges), 26)
+        self.assertEqual(len(g1.edges), 27)
         self.assertIn("INTEG-RUNTIME", {t.task_id for t in g1.tasks})
         self.assertEqual(g1.model_dump(mode="json"), g2.model_dump(mode="json"))
 

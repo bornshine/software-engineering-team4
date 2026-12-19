@@ -1723,8 +1723,12 @@ class OrchestratorEngine:
             engine_plugin_id=engine_plugin_id,
             selection_source=("handoff_preferred" if engine_plugin_id else None),
         )
-        graph = build_task_graph(bundle, engine_plugin_id=tech_profile.engine_plugin_id,
-                                 runtime_integration=self.integration_owner == "execution")
+        # 正式 P0 运行时联调任务始终进入 L2 图/E1 计划：L2-1 要求 L2 与 L3
+        # 在两种 integration_owner 下都持有同形的 INTEG-RUNTIME 任务；
+        # integration_owner 只决定合流/E8 归属，不决定该任务是否存在。
+        # （L3 侧 execution owner 用 runtime_task，legacy 用 build_task，ID/写域/
+        # 依赖一致；见 se_contracts.integ_runtime_contract 与 tests/test_l2_runtime_integration。）
+        graph = build_task_graph(bundle, engine_plugin_id=tech_profile.engine_plugin_id)
         apply_estimates(graph.tasks, self.config)
         arch_result = self._plan_and_compile_architecture(
             bundle, graph, engine_plugin_id=tech_profile.engine_plugin_id

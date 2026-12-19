@@ -17,7 +17,7 @@ assert.equal(x.summary.integration_count, 3);
 assert.equal(x.summary.qa_count, 1);
 assert.equal(x.summary.task_count, 13);
 assert.equal(x.summary.landing_count, 2);
-assert.equal(x.summary.edge_count, 10);
+assert.equal(x.summary.edge_count, 11);
 assert.equal(x.groups[0].group_id, "TG-BOOTSTRAP-TECH");
 assert.deepEqual(x.groupMap["TG-GDD-M01"].depends_on, ["TG-BOOTSTRAP-TECH"]);
 assert.deepEqual(x.groupMap["TG-GDD-M02"].depends_on, ["TG-BOOTSTRAP-TECH"]);
@@ -29,7 +29,7 @@ assert.ok(x.edges.some((e) => e.from === "INTEG-GDD-M01" && e.to === "QA-FINAL" 
 assert.deepEqual(x.criticalPath.nodes, [
   "TG-BOOTSTRAP-TECH",
   "TG-GDD-M01",
-  "INTEG-GDD-M01",
+  "INTEG-RUNTIME",
   "QA-FINAL",
 ]);
 const xHtml = app.buildTopologyHtml(x, { selectedTaskId: "TECH-001", selectedGroupId: null, edgeMode: "all" });

@@ -1572,10 +1572,13 @@ def build_project_topology(
 
     node_for_task: Dict[str, str] = {}
     for tid in tasks:
-        if tid in owner:
-            node_for_task[tid] = owner[tid]
-        elif tid in integ_map:
+        # 联调节点（含 TG-INTEG-RUNTIME 内的 INTEG-RUNTIME）在拓扑图里是独立
+        # integration 节点，优先映射到自身 task_id；否则关键路径会被映射回
+        # group 节点，而 QA 边由 integration 节点发出，导致路径缺末端 qa 边。
+        if tid in integ_map:
             node_for_task[tid] = tid
+        elif tid in owner:
+            node_for_task[tid] = owner[tid]
         elif tid in qa_map:
             node_for_task[tid] = tid
 

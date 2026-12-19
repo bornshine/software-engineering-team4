@@ -321,6 +321,21 @@ class TestDecoupledArchitecture(unittest.TestCase):
             engine.activate_milestone("xiyou-nverguo", gid)
         self.assertEqual(engine.get_session("xiyou-nverguo").tasks["INTEG-GDD-M02"].state, TaskStatus.SUCCEEDED)
 
+        # Step 3b: P0 runtime integration is a real E1 group (L2-1) and must
+        # finish before QA-FINAL: it wires every production module into the
+        # real entry.  The old template's five groups are extended by it.
+        d4 = engine.dispatch_ready_groups("xiyou-nverguo")
+        self.assertEqual(d4["dispatched_groups"], ["TG-INTEG-RUNTIME"])
+        p, arts = _produce_group_artifacts_with_l3_mock(
+            engine, "xiyou-nverguo", "TG-INTEG-RUNTIME", blob_store=channel.blob_store
+        )
+        channel.push_from_execution("xiyou-nverguo", "v1.0.0", "task_package_delivered", p, attachment={"artifacts": arts})
+        engine.sync_execution("xiyou-nverguo")
+        rec = engine.receive_e8_package("xiyou-nverguo", "TG-INTEG-RUNTIME")
+        self.assertEqual(rec["verdict"], "TECH_ACCEPTED", rec)
+        engine.activate_milestone("xiyou-nverguo", "TG-INTEG-RUNTIME")
+        self.assertEqual(engine.get_session("xiyou-nverguo").tasks["INTEG-RUNTIME"].state, TaskStatus.SUCCEEDED)
+
         # Step 4: Built-in QA-FINAL（零 Worker）在显式 mock 模式下如实标记 mock；
         # mock 调试允许 passed=true，但 release_eligible 恒为 false，G4 必须明确拒绝发布。
         qa_res = engine.run_qa_final("xiyou-nverguo")

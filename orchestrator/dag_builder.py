@@ -54,14 +54,16 @@ def build_task_graph(
     bundle: HandoffBundle,
     *,
     engine_plugin_id: Optional[str] = None,
-    runtime_integration: bool = False,
+    runtime_integration: bool = True,
 ) -> TaskGraph:
     """
     §6.1~§6.2 确定性建图：
     - 1 个 TECH-001 (DEV_STAGE_1)
     - N 个生产任务，任务 ID 严格沿用 req_id (DEV_STAGE_2)
     - M 个模块联调任务 INTEG-<gdd_id> (DEV_STAGE_3)
-    - 1 个运行时联调任务 INTEG-RUNTIME (DEV_STAGE_3)，依赖全部生产任务
+    - 1 个运行时联调任务 INTEG-RUNTIME (DEV_STAGE_3)，依赖全部生产任务。
+      默认包含该任务：它是正式 P0 联调包，L2 图/E1 计划/L3 总合流必须同形；
+      ``integration_owner`` 只决定由谁执行 E8/合并，不决定任务是否存在。
     - 1 个 QA-FINAL (DEV_STAGE_4)
 
     ``engine_plugin_id`` 透传到 ``get_task_writable_paths``，使引擎插件自定义写域生效；

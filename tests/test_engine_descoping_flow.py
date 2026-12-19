@@ -85,21 +85,23 @@ class EngineDescopingAutoResolvedTests(unittest.TestCase):
         )
         self.assertEqual(sorted(ids), ["NAR-001", "NAR-002", "SYS-001", "SYS-002"])
         before = self.eng.get_session(self.pid).cpm
-        self.assertAlmostEqual(before.cp_length_hours, 20.0, places=2)
+        # L2-1 正式 P0 运行时联调任务把关键路径延长到 22.0h
+        # （TECH-001 6h → SYS-001 6h → INTEG-RUNTIME 6h → QA-FINAL 4h）。
+        self.assertAlmostEqual(before.cp_length_hours, 22.0, places=2)
 
         result = self.eng.request_descoping(
             self.pid,
-            {"available_hours": 19.0, "estimated_remaining_hours": 20.0, "item_states": {}},
+            {"available_hours": 21.0, "estimated_remaining_hours": 22.0, "item_states": {}},
         )
         outcome = result["outcome"]
         self.assertEqual(outcome["status"], "auto_resolved")
         self.assertGreaterEqual(len(outcome["applied"]), 1)
         self.assertEqual(outcome["pending"], [])
         # First break the parallel critical tie (SYS-001 Q3->Q2: CP unchanged), then shorten the
-        # remaining critical task (SYS-002 Q3->Q2: CP 20.0h -> 19.0h, gain 1.0h == gap).
+        # remaining critical task (SYS-002 Q3->Q2: CP 22.0h -> 21.0h, gain 1.0h == gap).
         applied = [(c["task_id"], c["to_tier"]) for c in outcome["applied"]]
         self.assertEqual(applied, [("SYS-001", "Q2"), ("SYS-002", "Q2")])
-        self.assertAlmostEqual(outcome["cp_after_hours"], 19.0, places=2)
+        self.assertAlmostEqual(outcome["cp_after_hours"], 21.0, places=2)
         self.assertLessEqual(outcome["residual_gap_hours"], 0.0)
         self.assertEqual(result["tiers"]["SYS-001"]["tier"], "Q2")
         self.assertEqual(result["tiers"]["SYS-002"]["tier"], "Q2")
@@ -117,7 +119,7 @@ class EngineDescopingAutoResolvedTests(unittest.TestCase):
 
         # CPM is recomputed with the effective (descoped) durations and persisted with the session.
         session = self.eng.get_session(self.pid)
-        self.assertAlmostEqual(session.cpm.cp_length_hours, 19.0, places=2)
+        self.assertAlmostEqual(session.cpm.cp_length_hours, 21.0, places=2)
         self.assertIn("TECH-001", session.cpm.main_path)
         # L2-1 adds the P0 INTEG-RUNTIME task (estimate 4h, rework ratio 0.5 => 6h
         # in the budgeted total); everything else is unchanged from the 57.6h baseline.
@@ -198,7 +200,7 @@ class EngineDescopingApprovalTests(unittest.TestCase):
                          [("SYS-001", "Q3", "Q2"), ("SYS-002", "Q3", "Q2")])
         # Not yet applied: tiers empty and CPM unchanged.
         self.assertEqual(result["tiers"], {})
-        self.assertAlmostEqual(self.eng.get_session(self.pid).cpm.cp_length_hours, 20.0, places=2)
+        self.assertAlmostEqual(self.eng.get_session(self.pid).cpm.cp_length_hours, 22.0, places=2)
         # pending_count counts distinct tasks with pending changes (2 tasks, 2 steps).
         self.assertEqual(self.eng.get_descoping(self.pid)["summary"]["pending_count"], 2)
         self.assertEqual(self.eng.get_descoping(self.pid)["summary"]["pending_step_count"], 2)
@@ -210,7 +212,7 @@ class EngineDescopingApprovalTests(unittest.TestCase):
         self.assertEqual(decided["tiers"]["SYS-002"]["tier"], "Q2")
         self.assertEqual(decided["tiers"]["SYS-001"]["authorization"], "human")
         self.assertEqual(decided["pending_proposals"], [])
-        self.assertAlmostEqual(self.eng.get_session(self.pid).cpm.cp_length_hours, 19.0, places=2)
+        self.assertAlmostEqual(self.eng.get_session(self.pid).cpm.cp_length_hours, 21.0, places=2)
         got = self.eng.get_descoping(self.pid)
         self.assertEqual(got["summary"]["pending_count"], 0)
         self.assertEqual(got["state"]["tiers"]["SYS-001"]["tier"], "Q2")
@@ -228,7 +230,7 @@ class EngineDescopingApprovalTests(unittest.TestCase):
         self.assertEqual(decided["outcome"]["status"], "rejected")
         self.assertEqual(decided["tiers"], {})
         self.assertEqual(decided["pending_proposals"], [])
-        self.assertAlmostEqual(self.eng.get_session(self.pid).cpm.cp_length_hours, 20.0, places=2)
+        self.assertAlmostEqual(self.eng.get_session(self.pid).cpm.cp_length_hours, 22.0, places=2)
         got = self.eng.get_descoping(self.pid)
         self.assertEqual(got["state"]["proposals"][0]["status"], "rejected")
         self.assertEqual(got["summary"]["pending_count"], 0)

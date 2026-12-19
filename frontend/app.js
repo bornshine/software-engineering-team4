@@ -1244,8 +1244,11 @@ function deriveTopology(session, overview, serverTopology) {
   // 7. Critical path highlight (CPM main_path mapped onto group/integ/QA nodes).
   const nodeForTask = {};
   Object.keys(tasks).forEach((tid) => {
-    if (owner[tid]) nodeForTask[tid] = owner[tid];
-    else if (integMap[tid]) nodeForTask[tid] = tid;
+    // Mirror orchestrator/topology.py: integration nodes (including
+    // INTEG-RUNTIME inside TG-INTEG-RUNTIME) stay task nodes so the QA edge
+    // they emit is part of the highlighted critical path.
+    if (integMap[tid]) nodeForTask[tid] = tid;
+    else if (owner[tid]) nodeForTask[tid] = owner[tid];
     else if (qaMap[tid]) nodeForTask[tid] = tid;
   });
   const criticalNodes = [];

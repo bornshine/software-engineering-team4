@@ -98,7 +98,9 @@ class TestVizTopologyXiyou(_EngineCase):
         self.assertEqual(summary["task_count"], 13)
         self.assertEqual(summary["landing_count"], 2)
         self.assertEqual(summary["checkpoint_count"], 4)
-        self.assertEqual(summary["edge_count"], 10)
+        # INTEG-RUNTIME 依赖 2 个生产组 + QA-FINAL 新增对 INTEG-RUNTIME 的 qa 边；
+        # 与 L2-1 的正式运行时联调任务一致（旧拓扑回退路径也同步反映该 P0 任务）。
+        self.assertEqual(summary["edge_count"], 11)
         self.assertEqual(summary["bootstrap_unlock_count"], 2)
         self.assertEqual(summary["inter_group_dependency_count"], 2)  # M01/M02 -> TG-INTEG-RUNTIME
         self.assertEqual(summary["parallel_module_count"], 2)
@@ -139,25 +141,30 @@ class TestVizTopologyXiyou(_EngineCase):
         self.assertEqual(integrations["INTEG-GDD-M01"]["upstream_task_count"], 4)
         qa = topo["qa_nodes"][0]
         self.assertEqual(qa["task_id"], "QA-FINAL")
-        self.assertEqual(sorted(qa["waiting_integrations"]), ["INTEG-GDD-M01", "INTEG-GDD-M02"])
+        self.assertEqual(
+            sorted(qa["waiting_integrations"]),
+            ["INTEG-GDD-M01", "INTEG-GDD-M02", "INTEG-RUNTIME"],
+        )
 
         edges = {(e["from"], e["to"], e["kind"]) for e in topo["edges"]}
         self.assertIn(("TG-BOOTSTRAP-TECH", "TG-GDD-M01", "dependency"), edges)
         self.assertIn(("TG-GDD-M01", "INTEG-GDD-M01", "merge"), edges)
         self.assertIn(("INTEG-GDD-M01", "QA-FINAL", "qa"), edges)
+        # 正式 P0 INTEG-RUNTIME（6h）把关键路径从 INTEG-GDD-M01 改写为运行时联调组
         self.assertEqual(topo["critical_path"]["nodes"], [
             "TG-BOOTSTRAP-TECH",
             "TG-GDD-M01",
-            "INTEG-GDD-M01",
+            "INTEG-RUNTIME",
             "QA-FINAL",
         ])
+        # critical_path.edges 是集合语义（由邻接表派生），顺序不承载含义
         self.assertEqual(
-            topo["critical_path"]["edges"],
-            [
-                ["TG-BOOTSTRAP-TECH", "TG-GDD-M01"],
-                ["TG-GDD-M01", "INTEG-GDD-M01"],
-                ["INTEG-GDD-M01", "QA-FINAL"],
-            ],
+            {tuple(e) for e in topo["critical_path"]["edges"]},
+            {
+                ("TG-BOOTSTRAP-TECH", "TG-GDD-M01"),
+                ("TG-GDD-M01", "INTEG-RUNTIME"),
+                ("INTEG-RUNTIME", "QA-FINAL"),
+            },
         )
 
     def test_e1_planner_lifts_cross_group_task_dependency(self) -> None:

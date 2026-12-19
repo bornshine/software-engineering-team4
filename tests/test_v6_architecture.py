@@ -557,7 +557,10 @@ class LegacyWithoutArchitectureTests(unittest.TestCase):
             session = eng.get_session(pid)
             self.assertEqual(len(session.tasks), 13)  # 8 production + TECH + 2 INTEG + runtime + QA-FINAL
             self.assertFalse(any(t.startswith("XINTEG-") for t in session.tasks))
-            self.assertEqual(session.tasks["QA-FINAL"].depends_on, ["INTEG-GDD-M01", "INTEG-GDD-M02"])
+            self.assertEqual(
+                session.tasks["QA-FINAL"].depends_on,
+                ["INTEG-GDD-M01", "INTEG-GDD-M02", "INTEG-RUNTIME"],
+            )
             bundle = eng._get_bundle(session)
             overview = eng.get_execution_overview(pid)
             # Direct legacy topology build (no architecture passed) is unchanged ...

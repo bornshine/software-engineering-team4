@@ -17,10 +17,13 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import uuid4
 
 from execution_plane import StandaloneExecutionRuntime
 from execution_plane.artifacts import artifact_file
+from execution_plane.total_verify import head_tree
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import QaFinalReport
 from se_contracts.schemas import OrchestratorError
@@ -229,11 +232,24 @@ class TestAuthorizedWriteScopeIntersection(_RemoteBootFixture):
 
 class TestReworkGenerationReleaseGate(ServiceChainFixture):
     def _real_report(self, head, generation):
+        # accept_total now also enforces the release-entry evidence gate
+        # (covered end-to-end by test_l3_release_hard_gate).  This fixture
+        # builds mock packages, so it isolates the rework-generation half:
+        # the contract/gate below are the minimal shape accept_total still
+        # verifies, while the report carries the matching real-tree evidence.
+        merger = self.rt.service._get_total_merger()
+        tree = head_tree(merger._git(PROJECT, SPEC), head)
         return QaFinalReport(
             project_id=PROJECT, spec_version=SPEC, head_commit=head,
+            head_tree=tree,
             passed=True, release_eligible=True, verification_mode="real",
             rework_generation=generation, upstream_mock_groups=[],
             triggered_by="human_director",
+            release_evidence={
+                "approval_id": "fix412-release-gate", "engine": "html5-web",
+                "head_commit": head, "head_tree": tree,
+                "entry_result": "PASS", "steps": [],
+            },
         )
 
     def test_same_head_rework_invalidates_old_qa_new_generation_releases(self):
@@ -247,6 +263,15 @@ class TestReworkGenerationReleaseGate(ServiceChainFixture):
         self.assertEqual(self.integration()["state"], "AWAITING_TOTAL_ACCEPTANCE")
         old_generation = int(
             merger.store.get_integration(PROJECT, SPEC)["rework_generation"])
+        gate_contract = SimpleNamespace(
+            engine="html5-web", identity={"approval_id": "fix412-release-gate"},
+            html_cases=[])
+        gate = {"approval_id": "fix412-release-gate"}
+        self._exercise_rework_generation(
+            merger, head, old_generation, gate_contract, gate)
+
+    def _exercise_rework_generation(
+            self, merger, head, old_generation, gate_contract, gate):
         # Real-mode report object (mock QA evidence itself never releases).
         merger.store.update_integration(
             PROJECT, SPEC,
@@ -277,8 +302,10 @@ class TestReworkGenerationReleaseGate(ServiceChainFixture):
                         "rework_generation": old_generation},
             state="AWAITING_TOTAL_ACCEPTANCE")
         with self.assertRaises(Exception) as raised:
-            self.cmd("accept_total", approved_by="human_director",
-                     actor="human_director", audit_id=f"audit-{uuid4().hex[:8]}")
+            with patch.object(merger, "_release_gate", return_value=(gate_contract, gate)), \
+                    patch.object(merger, "_release_contract", return_value=gate_contract):
+                self.cmd("accept_total", approved_by="human_director",
+                         actor="human_director", audit_id=f"audit-{uuid4().hex[:8]}")
         details = getattr(raised.exception, "details", {}) or {}
         self.assertEqual(details.get("code"), "TOTAL_QA_FINAL_NOT_PASSED", details)
         self.assertNotEqual(self.integration()["state"], "RELEASED")
@@ -304,8 +331,10 @@ class TestReworkGenerationReleaseGate(ServiceChainFixture):
             PROJECT, SPEC,
             qa_final_report=self._real_report(head, new_generation).model_dump(mode="json"),
             state="AWAITING_TOTAL_ACCEPTANCE")
-        self.cmd("accept_total", approved_by="human_director",
-                 actor="human_director", audit_id=f"audit-{uuid4().hex[:8]}")
+        with patch.object(merger, "_release_gate", return_value=(gate_contract, gate)), \
+                patch.object(merger, "_release_contract", return_value=gate_contract):
+            self.cmd("accept_total", approved_by="human_director",
+                     actor="human_director", audit_id=f"audit-{uuid4().hex[:8]}")
         self.assertEqual(self.integration()["state"], "RELEASED")
 
 

@@ -1,5 +1,5 @@
 """L2's versioned plan shared at the E1/E8 boundary."""
-from copy import deepcopy
+from copy import copy, deepcopy
 
 from .hashing import stable_json_sha256
 from .schemas import OrchestratorError, TaskKind, TaskRecord
@@ -31,6 +31,57 @@ def publish_plan(session, plan):
                        "scenarios": "approved-by-plan"},
     }
     return {**content, "plan_sha256": stable_json_sha256(content)}
+
+
+def adopt_published_plan_graph(session, plan, *, validate=True):
+    """Mirror L2's authoritative task graph into the L3 session.
+
+    L2 compiles architecture-only checkpoints such as ``XINTEG-*`` and
+    module-level hard dependencies into its plan.  They are not dispatch
+    groups, but the plan graph is still the authority for ordering.  A
+    freshly built L3 session only knows the handoff-derived production
+    graph, so before validating a published plan we mirror the L2-only
+    INTEG checkpoints and the authoritative edges into the session.
+
+    Unknown non-XINTEG tasks are never invented: they are left for
+    ``validate_published_plan`` to reject.  Validation runs against a
+    copy first, so a rejected plan cannot mutate the live session.
+    """
+    if not isinstance(plan, dict) or not isinstance(plan.get("task_edges"), dict):
+        return plan
+    edges = plan["task_edges"]
+    candidate = deepcopy(session.tasks)
+    for tid, deps in edges.items():
+        if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps):
+            continue
+        if tid in candidate:
+            continue
+        if not str(tid).startswith("XINTEG-"):
+            continue
+        candidate[tid] = TaskRecord(
+            task_id=tid,
+            title=f"跨模块联调检查点 {tid}"[:120],
+            kind=TaskKind.INTEG,
+            dev_stage="DEV_STAGE_3",
+            role="ROLE_TECH_LEAD",
+            priority="P1",
+            depends_on=sorted(set(deps)),
+            estimate_hours=2.0,
+            writable_paths=[],
+            scenario_paths=[],
+            guidance_notes=["L2 侧跨模块联调检查点（仅用于计划图校验，不向 L3 派发）。"],
+        )
+    for tid, task in candidate.items():
+        deps = edges.get(tid)
+        if isinstance(deps, list) and all(isinstance(dep, str) for dep in deps):
+            task.depends_on = sorted(set(deps))
+    view = copy(session)
+    view.tasks = candidate
+    if validate:
+        validate_published_plan(view, plan)
+    session.tasks.clear()
+    session.tasks.update(candidate)
+    return plan
 
 
 def validate_published_plan(session, plan):

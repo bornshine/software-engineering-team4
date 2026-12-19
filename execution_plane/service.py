@@ -119,7 +119,7 @@ from .repair import (
     STOP_REASON_TEXT,
 )
 from .plan import build_execution_plan, group_blockers
-from se_contracts.release_plan import validate_published_plan
+from se_contracts.release_plan import adopt_published_plan_graph
 from .remote import ROUTES
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
 from .schedule_pressure import (
@@ -1315,7 +1315,7 @@ class ExecutionService:
         published = attachment.get("published_plan") if kind == "group_dispatched" else None
         if published is not None:
             require(event["emitted_by"] == "orchestrator", "发布计划必须经 L2 签发。")
-            validate_published_plan(session, published)
+            adopt_published_plan_graph(session, published)
             frozen = (plan or {}).get("published_plan")
             require(frozen is None or frozen == published, "已接单的 L2 发布计划已变化。")
             require(frozen is not None or not (plan or {}).get("dispatched"), "本地旧派单不可转作正式授权。")
@@ -1728,7 +1728,7 @@ class ExecutionService:
     def _draft(self, session, bundle, plan=None):
         published = (plan or {}).get("published_plan")
         if published is not None:
-            validate_published_plan(session, published)
+            adopt_published_plan_graph(session, published)
             groups = copy.deepcopy(published["groups"])
             owners = {tid: gid for gid, entry in groups.items() for tid in entry["task_ids"]}
             for gid, entry in groups.items():
@@ -2393,6 +2393,16 @@ class ExecutionService:
                                           "reused_ids": [], "revoked_claim_ids": [], "retained_claim_ids": []})
                     self._emit(db, key, None, "execution_plan_revised", plan["last_revision"], "orchestrator", "orchestrator")
                 self._save(db, key, plan)
+            if plan.get("published_plan"):
+                # A restarted L3 rebuilds its session from the handoff, while
+                # L2-only checkpoints (XINTEG-*) and architecture hard edges
+                # only live in the published plan.  Mirror them back before
+                # recovery consumes the plan graph.
+                try:
+                    adopt_published_plan_graph(session, plan["published_plan"])
+                except OrchestratorError as exc:
+                    logger.warning("published plan graph mirror failed [project=%s]: %s",
+                                   key[0], exc)
             now = time.time()
             for group in plan["dispatched"].values():
                 # 到期冻结属于恢复流程：启动/定期 reconcile 都要处理，
@@ -5256,8 +5266,9 @@ class ExecutionService:
                         + scenario_prompt_section(ctx.get("scenarios_readonly"))
                         + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
                         + scope_override
-                        + "若覆盖总工程中的现有文件，files 条目必须明确声明从 "
-                          "total_write_scope_base_sha256 读取的 base_sha256。", ctx)
+                        + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
+                           "total_write_scope_base_sha256 读取的 base_sha256。"
+                           if ctx.get("total_write_scope_base_sha256") else ""), ctx)
                     manifest = materialize(result, ctx, root)
                     for entry in result.get("files") or []:
                         if isinstance(entry, dict) and isinstance(entry.get("path"), str):
