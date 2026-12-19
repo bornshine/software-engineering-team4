@@ -1537,6 +1537,13 @@ class TotalMerger:
         blockers, packages = self._blockers(project_id, spec_version)
         row = self.store.get_integration(project_id, spec_version) or {}
         expected = row.get("expected_groups") or []
+        contract = self._release_contract(project_id, spec_version, required=False)
+        if contract:
+            expected = contract.required_groups
+            optional = set(contract.optional_groups)
+            blockers = {status: [gid for gid in groups if gid not in optional]
+                        for status, groups in blockers.items()}
+            blockers = {status: groups for status, groups in blockers.items() if groups}
         latest = self._latest_by_group(packages)
         missing = [
             g for g in expected
