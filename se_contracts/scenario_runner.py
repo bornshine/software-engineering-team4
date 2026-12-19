@@ -14,6 +14,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .hashing import stable_json_sha256
+from .scenario_policy import (
+    SCENARIO_BUNDLE_SCHEMA,
+    SCENARIO_POLICY_VERSION,
+    assert_scenario_coverage,
+    build_coverage,
+    compute_scenario_fingerprint,
+    inspect_scenario_bundle,
+    read_scenario_bundle,
+)
 from .schemas import (
     HandoffBundle,
     OrchestratorError,
@@ -449,11 +458,18 @@ def _sanitize_authored_scenarios(
                 if not isinstance(raw_act, dict):
                     continue
                 act_clean: Dict[str, str] = {}
-                if raw_act.get("input") and str(raw_act["input"]).strip() in declared_inputs:
+                raw_op = str(raw_act.get("op") or "").strip().lower()
+                raw_slot = str(raw_act.get("slot") or "").strip()
+                if raw_op in ("save", "load") and raw_slot:
+                    # L2-3: save/load are first-class deterministic ops used by
+                    # ACs that require 100% state consistency around a round-trip.
+                    act_clean["op"] = raw_op
+                    act_clean["slot"] = raw_slot[:64]
+                elif raw_act.get("input") and str(raw_act["input"]).strip() in declared_inputs:
                     act_clean["input"] = str(raw_act["input"]).strip()
                 elif raw_act.get("inject_event") and str(raw_act["inject_event"]).strip() in declared_events:
                     act_clean["inject_event"] = str(raw_act["inject_event"]).strip()
-                if act_clean and raw_act.get("mode") not in (None, ""):
+                if act_clean and "input" in act_clean and raw_act.get("mode") not in (None, ""):
                     act_clean["mode"] = str(raw_act["mode"]).strip()
                 if act_clean:
                     actions.append(act_clean)
@@ -730,6 +746,7 @@ def author_scenarios_for_sys(
     contract: StateEventsContract,
     target_root: Path,
     *,
+    spec_version: str = "",
     force_revision_note: str = "",
     is_mock_mode: bool = True,
     qa_config: Optional[Dict[str, Any]] = None,
@@ -765,6 +782,7 @@ def author_scenarios_for_sys(
                     force_revision_note=force_revision_note,
                 )
                 validate_scenarios(scenarios, sys_item, contract)
+                assert_scenario_coverage(scenarios, sys_item, contract)
             except Exception as exc:
                 if isinstance(exc, OrchestratorError):
                     err_text = f"{exc.code}: {exc.message}"
@@ -851,21 +869,26 @@ def author_scenarios_for_sys(
                         events_exclude=[],
                     ),
                 )
-            elif "ST_COURT_SUSPICION" in exposed_states:
+            elif "ST_COURT_SUSPICION" in exposed_states and idx == 2:
+                # AC2 存读档：疑心值推进到 45 后存档，继续推到 70，再读档必须回到 45；
+                # 同时断言不误触发暴露事件。op 是回放协议的一等动作，不是实现产物。
                 submit = first_input or "IN_SUBMIT_EVIDENCE"
+                excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
                 spec = ScenarioSpec(
                     scenario_id=scen_id,
                     req_id=req_id,
                     covers=[ac_id],
-                    initial_state={"ST_COURT_SUSPICION": 0},
+                    initial_state={"ST_COURT_SUSPICION": 20},
                     steps=[
-                        ScenarioStep(frame=i, actions=[{"input": submit, "mode": "bad_forged"}])
-                        for i in range(1, 5)
+                        ScenarioStep(frame=1, actions=[{"input": submit, "mode": "bad_forged"}]),
+                        ScenarioStep(frame=2, actions=[{"op": "save", "slot": "slot_a"}]),
+                        ScenarioStep(frame=3, actions=[{"input": submit, "mode": "bad_forged"}]),
+                        ScenarioStep(frame=4, actions=[{"op": "load", "slot": "slot_a"}]),
                     ],
                     expect=ScenarioExpect(
-                        final_state={"ST_COURT_SUSPICION": 100},
-                        events_include=["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in emitted_events else [],
-                        events_exclude=[],
+                        final_state={"ST_COURT_SUSPICION": 45},
+                        events_include=[],
+                        events_exclude=excl,
                     ),
                 )
             else:
@@ -878,15 +901,63 @@ def author_scenarios_for_sys(
 
             scenarios.append(spec)
 
+        if "ST_COURT_SUSPICION" in exposed_states and len(sys_item.acceptance_criteria) >= 2:
+            # L2-3: 显式覆盖数值下界、上界、跨 7 日阶段推进与第 7 日结算分支。
+            # 这些场景都带 input 驱动和终态/禁忌事件断言，不能只靠 S01 一路加到 100。
+            submit = first_input or "IN_SUBMIT_EVIDENCE"
+            phase = second_input or "IN_ADVANCE_PHASE_SWITCH_PHASE"
+            excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
+            inc = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in emitted_events else []
+            base_idx = len(scenarios) + 1
+            ac1_id = f"{req_id}-AC1"
+            scenarios.extend([
+                ScenarioSpec(
+                    scenario_id=f"{req_id}-S{base_idx:02d}",
+                    req_id=req_id,
+                    covers=[ac1_id],
+                    initial_state={"ST_COURT_SUSPICION": 10},
+                    steps=[ScenarioStep(frame=1, actions=[{"input": submit, "mode": "valid_proof"}])],
+                    expect=ScenarioExpect(final_state={"ST_COURT_SUSPICION": 0}, events_exclude=excl),
+                ),
+                ScenarioSpec(
+                    scenario_id=f"{req_id}-S{base_idx + 1:02d}",
+                    req_id=req_id,
+                    covers=[ac1_id],
+                    initial_state={"ST_COURT_SUSPICION": 90},
+                    steps=[ScenarioStep(frame=1, actions=[{"input": submit, "mode": "bad_forged"}])],
+                    expect=ScenarioExpect(
+                        final_state={"ST_COURT_SUSPICION": 100},
+                        events_include=inc,
+                        events_exclude=[],
+                    ),
+                ),
+                ScenarioSpec(
+                    scenario_id=f"{req_id}-S{base_idx + 2:02d}",
+                    req_id=req_id,
+                    covers=[ac1_id],
+                    initial_state={"ST_COURT_SUSPICION": 20},
+                    steps=[
+                        *[ScenarioStep(frame=day, actions=[{"input": phase}]) for day in range(1, 8)],
+                        ScenarioStep(frame=8, actions=[{"input": submit, "mode": "valid_proof"}]),
+                    ],
+                    expect=ScenarioExpect(final_state={"ST_COURT_SUSPICION": 5}, events_exclude=excl),
+                ),
+            ])
+
     validate_scenarios(scenarios, sys_item, contract)
+    coverage = assert_scenario_coverage(scenarios, sys_item, contract)
 
     scen_rel_dir = get_scenario_dir(req_id)
     out_dir = target_root / scen_rel_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     out_file = out_dir / "index.yaml"
     payload = {
-        "schema_version": "scenario_bundle/v1",
+        "schema_version": SCENARIO_BUNDLE_SCHEMA,
         "req_id": req_id,
+        "spec_version": str(spec_version or ""),
+        "policy_version": SCENARIO_POLICY_VERSION,
+        "fingerprint": compute_scenario_fingerprint(sys_item, contract, spec_version=spec_version),
+        "coverage": coverage,
         "revision_note": force_revision_note,
         "scenarios": [s.model_dump(mode="json") for s in scenarios],
     }
@@ -925,6 +996,12 @@ def validate_scenarios(
                 )
         for step in sc.steps:
             for act in step.actions:
+                if "op" in act:
+                    if str(act.get("op")) not in ("save", "load") or not str(act.get("slot") or "").strip():
+                        raise OrchestratorError(
+                            "ERR_SCENARIO_INVALID",
+                            f"场景 {sc.scenario_id} 含非法存档动作（仅支持 save/load + 非空 slot）: {act}",
+                        )
                 if "inject_event" in act and act["inject_event"] not in declared_events:
                     raise OrchestratorError(
                         "ERR_SCENARIO_INVALID",
@@ -1110,9 +1187,21 @@ def _apply_generic_transition_rules(
     diagnostics = diagnostics if diagnostics is not None else []
     state = dict(sc.initial_state)
     emitted: List[str] = []
+    saved_states: Dict[str, Dict[str, Any]] = {}
     rule_index = 0
     for step in sc.steps:
         for act in step.actions:
+            act_op = str(act.get("op") or "").strip().lower()
+            act_slot = str(act.get("slot") or "").strip()
+            if act_op == "save" and act_slot:
+                saved_states[act_slot] = dict(state)
+                continue
+            if act_op == "load" and act_slot:
+                if act_slot in saved_states:
+                    state = dict(saved_states[act_slot])
+                else:
+                    diagnostics.append({"reason": "load_unknown_slot", "slot": act_slot})
+                continue
             act_input = act.get("input")
             act_event = act.get("inject_event")
             for rule in transitions:
@@ -1181,10 +1270,23 @@ def _apply_builtin_demo_rules(sc: ScenarioSpec) -> Tuple[Dict[str, Any], List[st
     state = dict(sc.initial_state)
     emitted: List[str] = []
     broken_curse = False
+    saved_states: Dict[str, Tuple[Dict[str, Any], bool]] = {}
     for step in sc.steps:
         injected: Set[str] = set()
         produced: Set[str] = set()
         for act in step.actions:
+            act_op = str(act.get("op") or "").strip().lower()
+            act_slot = str(act.get("slot") or "").strip()
+            if act_op == "save" and act_slot:
+                # 存读档只快照“已暴露状态 + 内部破咒锁”，不产生业务事件。
+                saved_states[act_slot] = (dict(state), broken_curse)
+                continue
+            if act_op == "load" and act_slot:
+                if act_slot in saved_states:
+                    snap_state, snap_broken = saved_states[act_slot]
+                    state = dict(snap_state)
+                    broken_curse = snap_broken
+                continue
             if "inject_event" in act:
                 injected.add(act["inject_event"])
             act_input = act.get("input", "")

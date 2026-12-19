@@ -89,9 +89,19 @@ def _mock_sys_transitions(
             "set_state": {"ST_COURT_SUSPICION": "+25"},
             "clamp": {"ST_COURT_SUSPICION": [0, 100]},
         }
-        if "EVT_DEBATE_EXPOSED" in events:
-            bad_rule["emit_events"] = ["EVT_DEBATE_EXPOSED"]
         rules.append(bad_rule)
+        if "EVT_DEBATE_EXPOSED" in events:
+            # 需求：只有疑心值达到/超过 100 的当帧才暴露；45→70 等中间值
+            # 不得触发。规则按顺序求值，此规则读取上一条 bad_rule 更新后的
+            # 状态（clamp 后 >=100 等价于 ==100）。
+            rules.append(
+                {
+                    "on_input": first_input,
+                    "mode": "bad_forged",
+                    "when_state": {"ST_COURT_SUSPICION": {"gte": 100}},
+                    "emit_events": ["EVT_DEBATE_EXPOSED"],
+                }
+            )
     if not rules and first_event:
         # 通用项目：契约输入驱动实现发出其声明的首个业务事件（与确定性验收场景一致）。
         for inp in inputs:

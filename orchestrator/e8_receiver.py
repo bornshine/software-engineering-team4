@@ -898,12 +898,15 @@ def receive_e8_package(
                         sha = compute_file_sha256(fp)
                         expected_files[rel] = sha
                         managed_outputs[rel] = sha
-            else:
+            elif gdd_ref:
                 # 4. Option 2B: deterministically write module_binding.json & regenerate shared game/src/generated/*.json
                 binding_rel = manager.write_deterministic_module_binding(session, gdd_ref, workspace=workdir)
                 bsha = compute_file_sha256(workdir / binding_rel)
                 expected_files[binding_rel] = bsha
                 managed_outputs[binding_rel] = bsha
+            # else: 非模块组（如 TG-INTEG-RUNTIME，group_kind=integration,
+            # gdd_ref=None）没有模块绑定文件；其产物是跨模块运行时集成包，
+            # 只做 L1/E8 校验与共享生成文件重建，不伪造 module_binding。
 
             manager.regenerate_shared_generated_files(session, workspace=workdir)
             for rel in GENERATED_PATHS:

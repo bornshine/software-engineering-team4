@@ -1,0 +1,261 @@
+"""L2-3: versioned scenario bundles, coverage policy and stale-bundle refresh.
+
+Covers:
+- scenario-policy/v1 coverage requirements derived from the frozen xiyou contract;
+- SYS-002 boundary, 7-day phase, settlement and save/load scenarios replay green;
+- v1 / changed spec-version / tampered-coverage bundles are rejected as stale;
+- total merger ``_ensure_scenarios`` refreshes stale bundles and reuses fresh ones;
+- the injected JS replay harness implements save/load snapshots (L2-3 contract).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any, Dict, List
+
+import yaml
+
+from execution_plane.total_verify import _ensure_scenarios
+from se_contracts.contracts_builder import build_state_events_contract
+from se_contracts.handoff import load_handoff_bundle
+from se_contracts.scenario_policy import (
+    SCENARIO_BUNDLE_SCHEMA,
+    build_coverage,
+    inspect_scenario_bundle,
+)
+from se_contracts.scenario_runner import (
+    author_scenarios_for_sys,
+    load_scenarios_from_dir,
+    run_scenarios_replay_with_evidence,
+)
+from se_contracts.schemas import SessionState, TaskKind, TaskRecord
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
+
+
+def _write_min_impl(workdir: Path, req_id: str) -> None:
+    target = workdir / "game" / "src" / "systems" / req_id.lower() / f"{req_id.lower()}_system.json"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps({"id": req_id}, ensure_ascii=False), encoding="utf-8")
+
+
+class TestL23ScenarioPolicy(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.bundle = load_handoff_bundle(FIXTURE)
+        cls.contract, _ = build_state_events_contract(cls.bundle)
+        cls.sys001 = next(
+            d for d in cls.bundle.system_requirements.stage_deliverables if d.req_id == "SYS-001"
+        )
+        cls.sys002 = next(
+            d for d in cls.bundle.system_requirements.stage_deliverables if d.req_id == "SYS-002"
+        )
+
+    def _author_sys002(self, root: Path, spec_version: str = "v1.0.0"):
+        return author_scenarios_for_sys(
+            self.bundle,
+            self.sys002,
+            self.contract,
+            root,
+            spec_version=spec_version,
+            is_mock_mode=True,
+        )
+
+    def test_sys001_not_false_positive_on_missing_phase_contract(self) -> None:
+        specs, _ = author_scenarios_for_sys(
+            self.bundle, self.sys001, self.contract, Path(tempfile.mkdtemp()), spec_version="v1.0.0",
+            is_mock_mode=True,
+        )
+        report = build_coverage(specs, self.sys001, self.contract)
+        self.assertEqual(report["status"], "complete", report)
+        self.assertFalse(report["requirements"]["phase_required"])
+        self.assertFalse(report["requirements"]["settlement_required"])
+        self.assertEqual([], [g for g in report["gaps"] if g.get("applicable", True)])
+
+    def test_sys002_policy_boundaries_phase_settlement_save_load(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_min_impl(root, "SYS-002")
+            specs, rels = self._author_sys002(root)
+            self.assertEqual(
+                ["SYS-002-S01", "SYS-002-S02", "SYS-002-S03", "SYS-002-S04", "SYS-002-S05"],
+                [s.scenario_id for s in specs],
+            )
+            self.assertTrue(rels and rels[0].endswith("game/tests/scenarios/sys-002/index.yaml"))
+            s02 = next(s for s in specs if s.scenario_id == "SYS-002-S02")
+            ops = [a for step in s02.steps for a in step.actions if "op" in a]
+            self.assertEqual(
+                [{"op": "save", "slot": "slot_a"}, {"op": "load", "slot": "slot_a"}], ops
+            )
+            s05 = next(s for s in specs if s.scenario_id == "SYS-002-S05")
+            phase_actions = [
+                a for step in s05.steps for a in step.actions
+                if a.get("input") == "IN_ADVANCE_PHASE_SWITCH_PHASE"
+            ]
+            self.assertEqual(7, len(phase_actions))
+            insp = inspect_scenario_bundle(root, self.sys002, self.contract, spec_version="v1.0.0")
+            self.assertTrue(insp["fresh"], insp)
+            cov = insp["coverage"]
+            self.assertEqual("complete", cov["status"])
+            self.assertEqual(["ST_COURT_SUSPICION"], cov["covered"]["boundary_low"])
+            self.assertEqual(["ST_COURT_SUSPICION"], cov["covered"]["boundary_high"])
+            self.assertEqual(7, cov["covered"]["max_phase_actions"])
+            self.assertTrue(cov["covered"]["settlement"])
+            self.assertTrue(cov["covered"]["save_load"])
+            self.assertEqual([], cov["tautology_risks"])
+            ok, errors, ev = run_scenarios_replay_with_evidence(
+                specs, root, "SYS-002", is_mock_mode=True
+            )
+            self.assertTrue(ok, errors)
+            self.assertEqual(5, len(ev["per_scenario_results"]))
+            finals = {r["scenario_id"]: r["final_state"]["ST_COURT_SUSPICION"]
+                      for r in ev["per_scenario_results"]}
+            self.assertEqual(
+                {"SYS-002-S01": 100, "SYS-002-S02": 45, "SYS-002-S03": 0,
+                 "SYS-002-S04": 100, "SYS-002-S05": 5},
+                finals,
+            )
+
+    def test_coverage_gaps_for_weak_scenario_subset(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            specs, _ = self._author_sys002(Path(td))
+        weak = [s for s in specs if s.scenario_id == "SYS-002-S01"]
+        report = build_coverage(weak, self.sys002, self.contract)
+        self.assertEqual("gaps", report["status"])
+        cats = {g["category"] for g in report["gaps"] if g.get("applicable", True)}
+        self.assertIn("ac_coverage", cats)
+        self.assertIn("boundary_low", cats)
+        self.assertIn("phase_day", cats)
+        self.assertIn("settlement", cats)
+        self.assertIn("save_load", cats)
+
+    def test_tautology_risk_is_blocking(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            specs, _ = self._author_sys002(Path(td))
+            weak = [s for s in specs if s.scenario_id in ("SYS-002-S01", "SYS-002-S04")]
+            from se_contracts.schemas import ScenarioExpect, ScenarioSpec, ScenarioStep
+            taut = ScenarioSpec(
+                scenario_id="SYS-002-TAUT",
+                req_id="SYS-002",
+                covers=["SYS-002-AC1"],
+                initial_state={"ST_COURT_SUSPICION": 20},
+                steps=[ScenarioStep(frame=1, actions=[{"inject_event": "EVT_DEBATE_EXPOSED"}])],
+                expect=ScenarioExpect(events_include=["EVT_DEBATE_EXPOSED"]),
+            )
+            report = build_coverage([*weak, taut], self.sys002, self.contract)
+        self.assertIn("SYS-002-TAUT", report["tautology_risks"])
+        insp = inspect_scenario_bundle(
+            Path(tempfile.mkdtemp()), self.sys002, self.contract, spec_version="v1.0.0"
+        )
+        self.assertFalse(insp["fresh"])
+
+    def test_stale_bundle_reasons(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_min_impl(root, "SYS-002")
+            self._author_sys002(root)
+            idx = root / "game" / "scenarios" / "sys-002" / "index.yaml"
+            if not idx.exists():
+                rels = load_scenarios_from_dir(root, "SYS-002")
+                self.assertTrue(rels)
+                idx = next(p for p in root.rglob("index.yaml"))
+            original = idx.read_text(encoding="utf-8")
+            # spec_version is part of the fingerprint.
+            insp = inspect_scenario_bundle(root, self.sys002, self.contract, spec_version="v9.9.9")
+            self.assertFalse(insp["fresh"])
+            self.assertEqual("fingerprint_mismatch", insp["reason"])
+            # Legacy v1 bundle must not be reused.
+            data = yaml.safe_load(original)
+            data["schema_version"] = "scenario_bundle/v1"
+            idx.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+            insp = inspect_scenario_bundle(root, self.sys002, self.contract, spec_version="v1.0.0")
+            self.assertFalse(insp["fresh"])
+            self.assertEqual("outdated_schema_version", insp["reason"])
+            # Tampered coverage: drop scenarios but keep the original fingerprint.
+            data = yaml.safe_load(original)
+            self.assertEqual(SCENARIO_BUNDLE_SCHEMA, data["schema_version"])
+            data["scenarios"] = data["scenarios"][:1]
+            idx.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+            insp = inspect_scenario_bundle(root, self.sys002, self.contract, spec_version="v1.0.0")
+            self.assertFalse(insp["fresh"])
+            self.assertEqual("coverage_gap", insp["reason"])
+            # Malformed bundle -> regenerate rather than crash.
+            idx.write_text("scenarios: [::bad", encoding="utf-8")
+            insp = inspect_scenario_bundle(root, self.sys002, self.contract, spec_version="v1.0.0")
+            self.assertFalse(insp["fresh"])
+            self.assertTrue(insp["reason"].startswith("malformed:"))
+
+    def test_total_verify_refreshes_stale_and_reuses_fresh(self) -> None:
+        task = TaskRecord(
+            task_id="SYS-002",
+            title="七日朝议质询与疑心值结算系统",
+            kind=TaskKind.SYS,
+            dev_stage="DEV_STAGE_1",
+            role="TECH",
+            req_id="SYS-002",
+        )
+        session = SessionState(
+            project_id="xiyou-nverguo",
+            spec_version="v1.0.0",
+            canonical_sha256="test",
+            scope_tier="full",
+            handoff_dir=str(FIXTURE),
+            tasks={"SYS-002": task},
+        )
+        with tempfile.TemporaryDirectory() as td:
+            workdir = Path(td)
+            group = {"task_ids": ["SYS-002"]}
+            first = _ensure_scenarios(workdir, session, self.bundle, group, is_mock=True, qa_config=None)
+            self.assertEqual(1, len(first))
+            insp = inspect_scenario_bundle(workdir, self.sys002, self.contract, spec_version="v1.0.0")
+            self.assertTrue(insp["fresh"], insp)
+            self.assertEqual(5, len(insp["scenarios"]))
+            # A fresh bundle is reused without rewriting (returned authored list empty).
+            second = _ensure_scenarios(workdir, session, self.bundle, group, is_mock=True, qa_config=None)
+            self.assertEqual([], second)
+            # Simulate a stale v1/weak bundle left in the total head.
+            idx = next(p for p in workdir.rglob("index.yaml") if "sys-002" in p.as_posix().lower())
+            data = yaml.safe_load(idx.read_text(encoding="utf-8"))
+            data["schema_version"] = "scenario_bundle/v1"
+            data["scenarios"] = data["scenarios"][:1]
+            idx.write_text(yaml.safe_dump(data, allow_unicode=True), encoding="utf-8")
+            third = _ensure_scenarios(workdir, session, self.bundle, group, is_mock=True, qa_config=None)
+            self.assertEqual(1, len(third))
+            insp = inspect_scenario_bundle(workdir, self.sys002, self.contract, spec_version="v1.0.0")
+            self.assertTrue(insp["fresh"], insp)
+            self.assertEqual(5, len(insp["scenarios"]))
+
+    def test_js_replay_save_load_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write_min_impl(root, "SYS-002")
+            specs, _ = self._author_sys002(root)
+        s02 = next(s for s in specs if s.scenario_id == "SYS-002-S02")
+        template = (ROOT / "se_contracts" / "templates" / "scenario_replay.mjs").resolve().as_uri()
+        # evaluateScenario reads the system JSON relative to the template's gameRoot; pass
+        # an inline spec via applyTransitions instead (same transition evaluator).
+        script = (
+            f"import {{ applyTransitions }} from {json.dumps(template)};\n"
+            f"const scenario = {json.dumps(s02.model_dump(mode='json'), ensure_ascii=False)};\n"
+            "const transitions = [{on_input: 'IN_SUBMIT_EVIDENCE_SUBMIT', mode: 'bad_forged', "
+            "set_state: {'ST_COURT_SUSPICION': '+25'}, clamp: {'ST_COURT_SUSPICION': [0, 100]}}];\n"
+            "const { state, emitted } = applyTransitions(scenario, transitions);\n"
+            "console.log(JSON.stringify({state, emitted}));\n"
+        )
+        proc = subprocess.run(
+            ["node", "--input-type=module", "-e", script],
+            cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(0, proc.returncode, proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(45, out["state"]["ST_COURT_SUSPICION"])
+        self.assertEqual([], out["emitted"])
+
+
+if __name__ == "__main__":
+    unittest.main()

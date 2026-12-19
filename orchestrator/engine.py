@@ -43,7 +43,11 @@ from se_contracts.integration import (
 )
 from se_contracts.level1 import run_level1_checks
 from se_contracts.protocol import IntegrationError, build_control_event_payload
-from se_contracts.scenario_runner import author_scenarios_for_sys, load_scenarios_from_dir
+from se_contracts.scenario_runner import (
+    author_scenarios_for_sys,
+    inspect_scenario_bundle,
+    load_scenarios_from_dir,
+)
 from se_contracts.schemas import (
     ArtifactFile,
     ArtifactManifest,
@@ -1825,6 +1829,7 @@ class OrchestratorEngine:
                         session.state_events,
                         self.workspace_mgr.main_workspace(project_id),
                         is_mock_mode=self.is_mock_mode(),
+                        spec_version=session.spec_version,
                         qa_config=self.qa_registry.get_qa_spec(),
                         force_revision_note=note or "G2 人工裁定重写验收场景",
                         error_out=sc_errors,
@@ -2300,18 +2305,24 @@ class OrchestratorEngine:
                 for tid in entry["task_ids"]:
                     task = session.tasks[tid]
                     if task.kind == TaskKind.SYS and task.req_id:
-                        existing_sc = load_scenarios_from_dir(self.workspace_mgr.main_workspace(project_id), task.req_id)
+                        main_root = self.workspace_mgr.main_workspace(project_id)
+                        sys_item = next(
+                            d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
+                        )
+                        assert session.state_events is not None
+                        inspection = inspect_scenario_bundle(
+                            main_root, sys_item, session.state_events,
+                            spec_version=session.spec_version,
+                        )
+                        existing_sc = inspection["scenarios"] if inspection["fresh"] else []
                         if not existing_sc:
-                            sys_item = next(
-                                d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
-                            )
-                            assert session.state_events is not None
                             sc_errors = []
                             sc_specs, sc_rels = author_scenarios_for_sys(
                                 bundle,
                                 sys_item,
                                 session.state_events,
-                                self.workspace_mgr.main_workspace(project_id),
+                                main_root,
+                                spec_version=session.spec_version,
                                 is_mock_mode=self.is_mock_mode(),
                                 qa_config=qa_cfg,
                                 error_out=sc_errors,
@@ -2325,7 +2336,16 @@ class OrchestratorEngine:
                                 )
                             task.scenario_paths = sc_rels
                             authored_any = True
-                            self._emit(session, "SCENARIO_AUTHORED", task_id=tid, payload={"paths": sc_rels, "count": len(sc_specs)})
+                            self._emit(
+                                session,
+                                "SCENARIO_AUTHORED",
+                                task_id=tid,
+                                payload={
+                                    "paths": sc_rels,
+                                    "count": len(sc_specs),
+                                    "refresh_reason": inspection["reason"],
+                                },
+                            )
                             existing_sc = sc_specs
                         scenario_map[tid] = [s.model_dump(mode="json") for s in existing_sc]
 

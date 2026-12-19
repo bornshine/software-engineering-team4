@@ -93,12 +93,28 @@ function whenStateConditionMatches(actual, condition, key, ruleIndex, diagnostic
 }
 
 export function applyTransitions(scenario, transitions) {
-  const state = { ...(scenario.initial_state || {}) };
+  let state = { ...(scenario.initial_state || {}) };
   const emitted = [];
+  const savedStates = new Map();
   const diagnostics = [];
   let ruleIndex = 0;
   for (const step of scenario.steps || []) {
     for (const act of step.actions || []) {
+      // L2-3: save/load ops snapshot/restore exposed state only; they never emit.
+      const actOp = String(act.op || "").trim().toLowerCase();
+      const actSlot = String(act.slot || "").trim();
+      if (actOp === "save" && actSlot) {
+        savedStates.set(actSlot, { ...state });
+        continue;
+      }
+      if (actOp === "load" && actSlot) {
+        if (savedStates.has(actSlot)) {
+          state = { ...savedStates.get(actSlot) };
+        } else {
+          diagnostics.push(`load 引用了尚未保存的 slot: ${actSlot}`);
+        }
+        continue;
+      }
       const actInput = act.input;
       const actEvent = act.inject_event;
       // 证据语义：inject_event 只是输入刺激（用于匹配规则的 on_event），绝不进入 emitted；

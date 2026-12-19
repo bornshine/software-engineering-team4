@@ -77,7 +77,7 @@ from se_contracts.level2_qa import run_level2_qa
 from se_contracts.protocol import ArtifactBlobStore, decode_artifact_entry
 from se_contracts.scenario_runner import (
     author_scenarios_for_sys,
-    load_scenarios_from_dir,
+    inspect_scenario_bundle,
     refresh_authoritative_replay_harness,
 )
 from se_contracts.schemas import (
@@ -651,14 +651,27 @@ def _ensure_scenarios(
         task = session.tasks.get(str(tid))
         if task is None or task.kind != TaskKind.SYS or not task.req_id:
             continue
+        sys_item = next(
+            (d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id),
+            None,
+        )
+        if sys_item is None:
+            continue  # L1 will fail honestly: no requirement to author against
+        if session.state_events is None:
+            session.state_events, _ = build_state_events_contract(bundle)
         try:
-            existing = load_scenarios_from_dir(workdir, task.req_id)
+            inspection = inspect_scenario_bundle(
+                workdir, sys_item, session.state_events,
+                spec_version=session.spec_version,
+            )
         except Exception as exc:
             raise IntegrationError(
                 "E8_SCENARIO_INVALID", f"{task.req_id} 场景索引无效：{exc}",
                 {"task_id": task.task_id, "check_id": "SYS.SCENARIO.REPLAY"},
             ) from exc
-        if existing:
+        if inspection["fresh"]:
+            # L2-3: 仅复用政策版本/指纹/覆盖均一致的场景；旧 v1 或需求变更
+            # 的场景一律按当前契约重新生成，不能永久继承弱场景。
             continue
         if str(tid) not in {str(t) for t in (group_entry.get("task_ids") or [])}:
             # Module SYS not merged yet (impl absent): INTEG replay is
@@ -671,18 +684,11 @@ def _ensure_scenarios(
                 for p in (task.writable_paths or []) if p.endswith("/"))
             if not (impl_present or impl_dir_present):
                 continue
-        sys_item = next(
-            (d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id),
-            None,
-        )
-        if sys_item is None:
-            continue  # L1 will fail honestly: no requirement to author against
-        if session.state_events is None:
-            session.state_events, _ = build_state_events_contract(bundle)
         errors: List[str] = []
         try:
             _specs, rels = author_scenarios_for_sys(
                 bundle, sys_item, session.state_events, workdir,
+                spec_version=session.spec_version,
                 is_mock_mode=is_mock, qa_config=qa_config, error_out=errors,
             )
         except OrchestratorError as exc:

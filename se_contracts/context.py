@@ -10,6 +10,7 @@ from .deliverable_specs import (
     ENGINE_DELIVERABLE_SPECS,
     get_engine_deliverable_spec,
 )
+from .integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
 
 
@@ -542,6 +543,53 @@ def pack_task_context(
             requirement_obj = _replace_unauthorized_symbols(
                 requirement_obj, _contract_symbol_ids(contract)
             )
+    elif task.kind == TaskKind.SYS and task.task_id == RUNTIME_INTEG_TASK_ID and not task.req_id:
+        # L2-1 把 TG-INTEG-RUNTIME 纳入 L2 派发/验收后，它和普通 SYS 不同：
+        # 没有 GDD/req 归属，也没有系统需求的 acceptance_criteria。若不补
+        # 验收条款，L2 QA 会按“空 AC 禁止默认 PASS”确定性打回整个联调组
+        # （见 level2_qa.run_level2_qa 的 insufficient_criteria 分支）。
+        # 这里依据 INTEG-RUNTIME 共享契约与 guidance 生成可审阅的验收条款；
+        # 不改 L3 生产上下文，也不伪造 SYS 需求。
+        discipline_gc = bundle.system_requirements.global_constraints
+        if bundle.system_requirements.understanding_echo is not None:
+            understanding_echo = bundle.system_requirements.understanding_echo.model_dump(mode="json")
+        requirement_obj = {
+            "task_id": task.task_id,
+            "title": task.title,
+            "scope": "formally_scheduled_runtime_integration",
+            "deliverable_spec": (
+                "正式运行时联调包：把全部已合入 SYS 系统声明与叙事/美术/音频 generated 索引"
+                "真正接入运行时入口；入口文件为 game/src/main.js 与 game/index.html。"
+            ),
+            "guidance": list(task.guidance_notes),
+            "required_files": ["game/src/main.js", "game/index.html"],
+        }
+        acceptance_list = [
+            {
+                "ac_id": "INTEG-RUNTIME-AC1",
+                "text": (
+                    "运行时入口 game/src/main.js 与 game/index.html 真正接入已合入的 SYS 系统声明"
+                    "与 narrative/art/audio generated 索引，不再是 TECH 骨架占位，且不越出本任务写域。"
+                ),
+            },
+            {
+                "ac_id": "INTEG-RUNTIME-AC2",
+                "text": (
+                    "只消费 *_system.json、generated 索引与 module_binding，禁止改写这些受管文件；"
+                    "反馈/资源选择按索引 binds/when 通用解析，禁止硬编码 line id 或 asset id。"
+                ),
+            },
+            {
+                "ac_id": "INTEG-RUNTIME-AC3",
+                "text": (
+                    "交付可执行的运行时集成测试与入口冒烟测试（game/tests/integration/），"
+                    "覆盖入口加载、系统声明接入及基本输入/事件驱动，不允许占位测试。"
+                ),
+            },
+        ]
+        if contract:
+            relevant_state_ids = {s.id for s in contract.states}
+            relevant_event_ids = {e.id for e in contract.events}
     elif task.kind == TaskKind.SYS and task.req_id:
         item = next(d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id)
         requirement_obj = item.model_dump(mode="json")
