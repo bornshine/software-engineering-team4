@@ -405,6 +405,19 @@ class TestAutorunParallelScheduler(unittest.TestCase):
         self.assertEqual(rt.max_active_by_discipline.get("system"), 1)
         self.assertGreaterEqual(rt.max_active, 2)
 
+    def test_sys_gets_one_rebuild_after_cap(self):
+        for workers in (1, 4):
+            rt = _FakeRuntime(
+                [{"task_id": "SYS-001", "discipline": "system"}],
+                submit_delay=0, screen_reject_task="SYS-001",
+                config={"execution_autorun": {"max_item_retries": 1}},
+            )
+            with patch.object(rt, "apply_command", wraps=rt.apply_command) as calls:
+                rt.autorun_group(PROJECT, group_id=rt.group_id, max_workers=workers)
+            claims = [c.args[2] for c in calls.call_args_list if c.args[1] == "claim"]
+            self.assertEqual([c.get("rebuild_sys", False) for c in claims], [False, False, True])
+            self.assertEqual(rt.submit_counts["SYS-001"], 3)
+
     def test_parallel_retry_cap_matches_serial_semantics(self) -> None:
         items = [
             {"task_id": "SYS-001", "discipline": "system"},

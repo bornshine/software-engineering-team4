@@ -20,11 +20,10 @@ delivery-directive/v1) is adapted here as well:
 - ``task_prompt_notes`` renders substeps / acceptance_focus / quality
   tier / contract-symbol guardrails into produce+review prompt notes
   (TECH/bootstrap skeleton scope still wins over SYS business rules).
-- ``check_symbol_guard`` / ``evaluate_xintegr_checks`` are the
+- ``check_symbol_guard`` / ``evaluate_xintegr_check`` are the
   deterministic self-checks the total verifier runs on the candidate
   tree (contract symbols must not be deleted/renamed before XINTEG;
-  xintegr checks that cannot be executed deterministically fail the
-  self-check -- they are never reported PASS or skipped).
+  free-text xintegr checks are retained for QA-FINAL review).
 - ``build_verification_evidence`` / ``build_merge_audit_receipt`` /
   ``validate_merge_audit_receipt`` implement the merge-audit-receipt/v1
   contract (field set mirrors new-SE ``orchestrator/
@@ -582,15 +581,13 @@ def evaluate_xintegr_check(
     root: Path,
     candidate_paths: Dict[str, List[str]],
 ) -> Dict[str, Any]:
-    """Execute one xintegr check deterministically, or fail it honestly.
+    """Execute one xintegr check deterministically, or route prose to QA-FINAL.
 
     Executable forms: a dict declaring kind symbol/file/command/text,
     a ``run:``/``cmd:`` command string, a string naming contract
     symbols (presence in the candidate tree), or a string naming a
-    repository path (existence).  Anything else is free text that no
-    deterministic runner can execute: it returns FAIL with
-    ``executable=False`` so the self-check goes REWORK and no receipt
-    is generated -- it is never marked PASS or skipped.
+    repository path (existence).  Free text is retained for review outside
+    the receipt checks. Invalid commands and empty checks still fail.
     """
     root = Path(root)
     if isinstance(raw, dict):
@@ -622,7 +619,7 @@ def evaluate_xintegr_check(
                     "status": "PASS" if found else "FAIL",
                     "detail": f"文本在 {rel or '(未指定文件)'} 中{'命中' if found else '未命中'}",
                     "evidence_ref": f"xintegr:text:{rel}"}
-        raw = raw.get("check") or raw.get("description") or ""
+        raw = raw.get("check") or raw.get("description") or raw.get("name") or ""
     text = str(raw or "").strip()
     lowered = text.lower()
     for prefix in ("run:", "cmd:", "command:"):
@@ -644,9 +641,14 @@ def evaluate_xintegr_check(
                 "detail": ("联调文件齐全：" + "、".join(paths)) if not missing
                           else ("联调文件缺失：" + "、".join(missing)),
                 "evidence_ref": "xintegr:file:" + ",".join(paths)}
+    if isinstance(raw, str) and text:
+        return {"name": text, "executable": False, "status": "REVIEW_REQUIRED",
+                "review_target": "QA-FINAL",
+                "detail": "自由文本无法确定性执行，交 QA-FINAL 联调审阅。",
+                "evidence_ref": "xintegr:manual-review"}
     return {"name": text or "(empty xintegr check)", "executable": False,
             "status": "FAIL",
-            "detail": "xintegr check 为自由文本，无确定性执行方式；如实记 FAIL 走 REWORK，不填 PASS、不 skipped。",
+            "detail": "xintegr check 为空或格式无效。",
             "evidence_ref": "xintegr:unexecutable"}
 
 

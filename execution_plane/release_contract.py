@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from se_contracts.hashing import stable_json_sha256
 
@@ -39,6 +39,36 @@ class BrowserCase(BaseModel):
     steps: list[BrowserStep] = Field(min_length=1, max_length=12)
 
 
+class GodotStep(BaseModel):
+    """One approved interaction against the real Godot main scene.
+
+    The game exposes ``se_state`` (or ``se_get_state()``) and
+    ``se_drive(action)`` on its main-scene root node; see
+    ``execution_plane.godot_release_entry`` for the producer contract.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: Name
+    action: Name
+    before: str
+    after: str
+    outcome: Literal["win", "loss"] | None = None
+
+    @model_validator(mode="after")
+    def _changed(self):
+        if self.before == self.after:
+            raise ValueError("入口步骤必须断言输入前后的状态变化。")
+        return self
+
+
+class GodotCase(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: Name
+    steps: list[GodotStep] = Field(min_length=1, max_length=12)
+
+
 class ReleaseContract(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -54,7 +84,19 @@ class ReleaseContract(BaseModel):
     engine: Name
     html_cases: list[BrowserCase] = Field(default_factory=list, max_length=8)
     browser_executable: str | None = None
+    # exclude_if keeps pre-Godot contracts' identity hash unchanged when the
+    # Godot fields are at their defaults, while still binding them into the
+    # identity whenever a Godot contract actually declares cases/executable.
+    godot_cases: list[GodotCase] = Field(
+        default_factory=list, max_length=8, exclude_if=lambda value: not value)
+    godot_executable: str | None = Field(
+        default=None, exclude_if=lambda value: value is None)
     audit_backfill: dict[GitObject, Name] = Field(default_factory=dict)
+
+    @field_validator("engine", mode="before")
+    @classmethod
+    def _normalize_engine(cls, value):
+        return value.strip().lower() if isinstance(value, str) else value
 
     @model_validator(mode="after")
     def _consistent(self):
@@ -76,6 +118,13 @@ class ReleaseContract(BaseModel):
         if self.engine in {"html5-web", "web-canvas-ts"} and not any(
                 case.steps[-1].outcome for case in self.html_cases):
             raise ValueError("HTML 真实入口必须包含终局断言。")
+        if self.engine == "godot4-2d":
+            if self.html_cases:
+                raise ValueError("Godot 发布契约不得混入 HTML 入口用例。")
+            if not any(case.steps[-1].outcome for case in self.godot_cases):
+                raise ValueError("Godot 真实入口必须包含终局断言。")
+        elif self.godot_cases:
+            raise ValueError("非 Godot 发布契约不得声明 Godot 入口用例。")
         return self
 
     @property

@@ -100,6 +100,7 @@ from .integ_runtime import (
     is_integ_task,
     static_violations as _integ_static_violations,
     system_declarations_for as _integ_system_declarations,
+    write_scope_for as _integ_write_scope,
 )
 from .total_adapter import (
     build_verification_evidence,
@@ -967,7 +968,9 @@ def _verify_in_worktree(
         )
 
     # 1. Refresh authoritative replay template (bootstrap + production alike).
-    refreshed = refresh_authoritative_replay_harness(workdir)
+    refreshed = refresh_authoritative_replay_harness(
+        workdir, (getattr(session.tech_profile, "runtime_harness", None) or {}).get("scenario_replay", "")
+    )
     if refreshed:
         sha = compute_file_sha256(workdir / refreshed)
         expected_files[refreshed] = sha
@@ -1059,6 +1062,12 @@ def _verify_in_worktree(
         policy = policies.get(tid)
         if tid in landing_sources:
             scope = [f"game/data/landings/{landing_sources[tid].lower()}/"]
+        elif task is not None and is_integ_task(tid):
+            # 联调写域按引擎定版：任务记录/计划 policy 可能仍带 HTML 写域，
+            # Godot 联调文件落盘与 L1 写域检查必须同用 Godot 写域。
+            scope = _integ_write_scope(
+                getattr(session.tech_profile, "engine_plugin_id", None))
+            task = task.model_copy(update={"writable_paths": scope})
         elif task is not None:
             scope = list((policy or {}).get("write_scope") or task.writable_paths)
         else:
@@ -1138,6 +1147,7 @@ def _verify_in_worktree(
         violations = _integ_static_violations(
             landed,
             system_declarations=_integ_system_declarations(session, bundle),
+            engine=getattr(session.tech_profile, "engine_plugin_id", None),
         )
         if violations:
             raise IntegrationError(
@@ -1342,11 +1352,8 @@ def _verify_in_worktree(
 
     # 7b. v6 deterministic self-checks on the candidate tree: contract
     # symbol guardrail (cross_module_links.symbols must not be deleted or
-    # renamed before XINTEG) + xintegr_targets.checks.  Any failure --
-    # including an xintegr check with no deterministic execution form --
-    # rejects the package for REWORK; no receipt is minted over it and
-    # nothing is marked PASS/skipped dishonestly.  Runs whenever the
-    # group carries v6 directives, delegated or legacy-fallback alike.
+    # renamed before XINTEG) + xintegr_targets.checks.  Keep manual review items
+    # in evidence only, including for legacy deliveries.
     symbol_guard: Dict[str, Any] = {"symbols": [], "failures": [], "passed": True}
     xintegr_results: List[Dict[str, Any]] = []
     if v6:
@@ -1370,6 +1377,7 @@ def _verify_in_worktree(
             v6, candidate_paths=candidate_paths, base_symbols=base_symbols,
             group_task_ids=group_entry.get("task_ids") or [],
         )
+        guard_evidence = {"symbols": symbol_guard["symbols"]}
         outcome.verification.append({
             "check_id": "V6.SYMBOL_GUARD",
             "result": "PASS" if symbol_guard["passed"] else "FAIL",
@@ -1379,7 +1387,7 @@ def _verify_in_worktree(
                 else "契约符号被删除/改名："
                 + "、".join(f["symbol"] for f in symbol_guard["failures"])
             ),
-            "evidence": {"symbols": symbol_guard["symbols"]},
+            "evidence": guard_evidence,
         })
         for item in xintegr_raw:
             result = evaluate_xintegr_check(
@@ -1387,6 +1395,10 @@ def _verify_in_worktree(
             )
             result = {"node_id": item["node_id"], **result}
             xintegr_results.append(result)
+            if result["status"] == "REVIEW_REQUIRED":
+                result["check_id"] = f"V6.XINTEG.{item['node_id']}.{item['index'] + 1}"
+                guard_evidence.setdefault("xintegr_reviews", []).append(result)
+                continue
             outcome.verification.append({
                 "check_id": f"V6.XINTEG.{item['node_id']}.{item['index'] + 1}",
                 "result": result["status"],

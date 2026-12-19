@@ -24,6 +24,7 @@ from orchestrator.architecture_planner import (
     ARCH_SCHEMA_VERSION,
     PRODUCTION_KINDS,
     XINTEG_PREFIX,
+    _production_tasks,
     architecture_hash,
 )
 

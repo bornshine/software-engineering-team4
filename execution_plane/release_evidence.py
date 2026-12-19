@@ -155,6 +155,10 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
                           declared_base_sha256=declared_base)
         elif path in managed_paths and outcome.tree_files.get(path) == change["after_sha256"]:
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
+        elif "/.godot/" in f"/{path}" or path.startswith(".godot/") or path.endswith((".import",".uid")):
+            # Godot editor/build 生成目录（.godot/.gdignore 等）非生产者内容，
+            # 归属为引擎生成件，不要求生产者声明。
+            change.update(writer="engine_generated", declared_base_sha256=change["before_sha256"])
         elif path in removed and change["after_sha256"] is None and (
                 prior and prior["group_id"] == row["group_id"]):
             change.update(writer="replacement", declared_base_sha256=change["before_sha256"])
@@ -296,6 +300,66 @@ def build_withdrawal_receipt(git, group_id, base, commit, sources, contract, fai
         "failure_sha256": failure_sha256, "changes": changes,
     }
     return {**result, "receipt_sha256": stable_json_sha256(result)}
+
+
+HTML_ENTRY_ENGINES = {"html5-web", "web-canvas-ts"}
+GODOT_ENTRY_ENGINE = "godot4-2d"
+RELEASE_ENTRY_ENGINES = HTML_ENTRY_ENGINES | {GODOT_ENTRY_ENGINE}
+RELEASE_ENTRY_PATHS = {
+    "html5-web": "game/index.html",
+    "web-canvas-ts": "game/index.html",
+    GODOT_ENTRY_ENGINE: "game/project.godot",
+}
+
+
+def expected_entry_steps(contract):
+    """Approved entry steps in evidence shape, for accept-time comparison."""
+    cases = contract.godot_cases if contract.engine == GODOT_ENTRY_ENGINE else contract.html_cases
+    return [
+        {"case": case.id, "step": step.id, "outcome": step.outcome}
+        for case in cases for step in case.steps
+    ]
+
+
+def run_release_entry(checkout, contract):
+    """Run the real-entry gate for the contract's engine.
+
+    Returns ``(entry_path, completed_steps)``.  Unsupported engines and
+    missing/failing entry evidence raise; nothing passes by default.
+    """
+    if contract.engine in HTML_ENTRY_ENGINES:
+        from .html_release_entry import run_html_entry
+
+        steps = run_html_entry(
+            checkout, contract.html_cases,
+            browser_executable=contract.browser_executable)
+    elif contract.engine == GODOT_ENTRY_ENGINE:
+        from .godot_release_entry import run_godot_entry
+
+        steps = run_godot_entry(
+            checkout, contract.godot_cases,
+            godot_executable=contract.godot_executable)
+    else:
+        _deny("release_entry_unsupported", engine=contract.engine)
+    if steps != expected_entry_steps(contract):
+        _deny("real_entry_evidence_missing_or_stale", engine=contract.engine)
+    return RELEASE_ENTRY_PATHS[contract.engine], steps
+
+
+def verify_entry_evidence(contract, evidence, gate, head_commit, head_tree_value):
+    """Accept-time re-check that entry evidence matches this contract/tree."""
+    if (
+        any(evidence.get(key) != value for key, value in gate.items())
+        or evidence.get("head_commit") != head_commit
+        or evidence.get("head_tree") != head_tree_value
+        or evidence.get("engine") != contract.engine
+        or evidence.get("entry") != RELEASE_ENTRY_PATHS.get(contract.engine)
+        or evidence.get("entry_result") != "PASS"
+        or evidence.get("steps") != expected_entry_steps(contract)
+        or not expected_entry_steps(contract)
+    ):
+        _deny("real_entry_evidence_missing_or_stale", engine=contract.engine)
+    return True
 
 
 def create_verified_tag(git, tag, head):

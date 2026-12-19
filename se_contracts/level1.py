@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .check_registry import CHECK_VERSION, validate_evidence_record
+from .context import contract_id_whitelist, flatten_contract_ids, sys_contract_for_checks
 from .deliverable_specs import validate_tech_substantive_outputs
 from .hashing import compute_file_sha256, stable_json_sha256
 from .schemas import (
@@ -213,11 +214,6 @@ def run_level1_checks(
     )
 
     contract = session.state_events
-    allowed_contract_ids: Set[str] = set()
-    if contract:
-        allowed_contract_ids |= {s.id for s in contract.states}
-        allowed_contract_ids |= {e.id for e in contract.events}
-        allowed_contract_ids |= {i.id for i in contract.inputs}
 
     if task.kind == TaskKind.TECH:
         has_pkg = (workdir / "game" / "package.json").exists()
@@ -278,13 +274,16 @@ def run_level1_checks(
 
     elif task.kind == TaskKind.SYS and task.req_id:
         # 6. CONTRACT.ID.CLOSED: 只检查 ST_/EVT_/IN_ 前缀标识符，不误杀内部变量名
+        # 旧会话可能保存了二次派生的 IN_IN_*。仅沿用仍匹配的描述性输入映射。
+        effective_contract = sys_contract_for_checks(session, bundle)
+        allowed_contract_ids = flatten_contract_ids(contract_id_whitelist(effective_contract))
         unknown_idents: List[Dict[str, str]] = []
         for rel in changed_files:
             p = workdir / rel
             if p.exists() and p.suffix.lower() in {".json", ".ts", ".js", ".py", ".gd", ".cs", ".yaml", ".yml"}:
                 content = p.read_text(encoding="utf-8", errors="ignore")
                 for ident in sorted(set(CONTRACT_IDENT_RE.findall(content))):
-                    if allowed_contract_ids and ident not in allowed_contract_ids:
+                    if ident not in allowed_contract_ids:
                         failed.append(f"代码使用了契约外标识符 {ident} ({rel})")
                         unknown_idents.append({"path": rel, "identifier": ident})
         check_records.append(
@@ -293,7 +292,7 @@ def run_level1_checks(
                 base_target,
                 "FAIL" if unknown_idents else "PASS",
                 {
-                    "contract_sha256": session.contract_sha256.get("state_events", ""),
+                    "contract_sha256": effective_contract.contract_sha256,
                     "namespaces": ["ST_", "EVT_", "IN_"],
                     "unknown_ids": unknown_idents,
                 },

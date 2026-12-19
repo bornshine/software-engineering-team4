@@ -395,6 +395,8 @@ integration_owner="orchestrator")
         self.assertEqual(review["reports"]["SYS-001"]["decision"], "ERROR")
         self.assertEqual(review["errors"]["SYS-001"]["error_code"], "ERR_L2_QA_MODEL_FAILED")
         self.assertEqual(review["errors"]["SYS-001"]["error_type"], "OrchestratorError")
+        self.assertNotIn("SYS-001", review["feedback"])
+        self.assertEqual(review["errors"]["SYS-001"]["category"], "qa_transport_error")
         self.assertEqual(review["failures"], [])
         self.assertEqual(review["requirement_defects"], [])
 
@@ -974,16 +976,31 @@ class TestL2QANoFalseGreenCriteria(unittest.TestCase):
                 with patch(
                     "orchestrator.verifier.level2_qa.open_http_request",
                     return_value=self._api_response(content),
-                ):
-                    rep = self._run(self.ctx, is_mock_mode=False, qa_config=self.qa_config)
-                self.assertEqual(rep.decision, "FAIL", rep.model_dump())
-                self.assertTrue(rep.findings, rep.model_dump())
-                self.assertTrue(any(f.result == "FAIL" for f in rep.findings), rep.model_dump())
-                self.assertTrue(
-                    any("result" in f.evidence or "findings" in f.evidence for f in rep.findings),
-                    rep.model_dump(),
-                )
+                ) as request:
+                    with self.assertRaises(OrchestratorError) as raised:
+                        self._run(self.ctx, is_mock_mode=False, qa_config=self.qa_config)
+                self.assertEqual(request.call_count, 3)
+                self.assertEqual(raised.exception.code, "ERR_L2_QA_MODEL_FAILED")
+                self.assertEqual(raised.exception.details["error_type"], "qa_transport_error")
 
+    def test_invalid_json_then_empty_then_valid(self):
+        for result in ("PASS", "FAIL"):
+            good = {"decision": result, "findings": [
+                {"ac_id": "SYS-001-AC1", "result": result, "evidence": "qa review"}
+            ]}
+            with patch("se_contracts.level2_qa.open_http_request", side_effect=[
+                _FakeResponse({"choices": [{"message": {"content": "{broken"}}]}),
+                self._api_response({"decision": "PASS", "findings": []}),
+                self._api_response(good),
+            ]) as request:
+                rep = self._run(self.ctx, is_mock_mode=False, qa_config=self.qa_config)
+            self.assertEqual(rep.decision, result)
+            for call in request.call_args_list[1:]:
+                prompt = json.loads(call.args[0].data)["messages"][-1]["content"]
+                self.assertIn("SYS-001-AC1", prompt)
+                self.assertIn("findings", prompt)
+
+    def test_valid_pass(self):
         # 对照：模型显式给出覆盖 AC 的 PASS finding 时仍可 PASS（证明失败不是恒假）。
         good = {
             "decision": "PASS",

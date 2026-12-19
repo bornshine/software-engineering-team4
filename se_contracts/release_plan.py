@@ -1,26 +1,267 @@
-"""L2's versioned plan shared at the E1/E8 boundary."""
+"""L2's versioned plan shared at the E1/E8 boundary.
+
+验收依据（acceptance_basis，P0「同一份完成依据」整改）：新发布的计划在
+``acceptance`` 里内嵌 ``acceptance_basis`` + ``acceptance_basis_sha256``，
+把检查注册表版本/check_config 摘要、逐任务验收标准摘要、场景清单摘要与
+组规则（required/optional、任务归属、组依赖）冻结进同一摘要；basis 属于
+plan 内容，故 ``plan_sha256`` 天然覆盖它，任一判据变更都会改变 plan_sha，
+旧取证/旧报告无法冒充新判据下的完成。
+
+旧计划兼容策略：basis 上线前已落盘的计划 acceptance 只有
+``{engine, handoff_sha256, scenarios}`` 三键，``validate_published_plan``
+仍接受（在途项目不因升级被 409 卡死），消费者以
+``acceptance_basis_sha256=None`` / ``legacy_plan=True`` 显式记录其为旧口径，
+不得把缺失 basis 当作已绑定。只要 acceptance 带 basis（或 basis_sha）任一
+字段，就必须两字段齐全且内部一致、与组规则/引擎/handoff 对齐，否则拒绝；
+新 ``publish_plan`` 永远写 basis，不再产生旧口径计划。
+"""
 from copy import copy, deepcopy
 
+from .check_registry import CHECK_VERSION
 from .hashing import stable_json_sha256
 from .schemas import OrchestratorError, TaskKind, TaskRecord
+from .write_scope import get_scenario_dir
+
+ACCEPTANCE_BASIS_SCHEMA_VERSION = "acceptance-basis/v1"
 
 RUNTIME_TASK_ID = "INTEG-RUNTIME"
 RUNTIME_GROUP_ID = "TG-INTEG-RUNTIME"
+#: L2 架构规划的跨模块联调检查点前缀。XINTEG 节点只存在于编排层
+#: session（architecture_compiler 注入、engine 按触发任务登记完成），
+#: 从不派发给 L3，exec 镜像 session 里也没有它们——发布计划的任务图
+#: 必须按 L3 可见口径投影，否则 arch 开启的项目 dispatch 必 409。
+XINTEG_PREFIX = "XINTEG-"
+
+
+def is_xintegr_task(task_id):
+    return str(task_id or "").upper().startswith(XINTEG_PREFIX)
+
+
+def l3_task_edges(edges):
+    """把任务边表投影为 L3 可见图：去掉 XINTEG 节点及其入边。
+
+    QA-FINAL 在 L2 图里额外等待全部 XINTEG 检查点；L3 侧 QA 等待的
+    是 INTEG-GDD-*/INTEG-RUNTIME，XINTEG 由 L2 自己登记，不进 L3 图。
+    """
+    return {tid: [dep for dep in deps if not is_xintegr_task(dep)]
+            for tid, deps in (edges or {}).items() if not is_xintegr_task(tid)}
+#: HTML 联调写域（原样，向后兼容）。
 RUNTIME_SCOPE = (
     "game/src/main.js", "game/index.html", "game/src/modules/input_handler.js",
     "game/src/modules/contract_registry.js", "game/src/modules/game_state.js",
     "game/src/modules/renderer.js", "game/src/modules/gdd-m01/", "game/tests/integration/",
 )
+#: Godot 联调写域：工程文件 + 场景/脚本目录 + 入口脚本 + 集成测试目录。
+#: 与 execution_plane.integ_runtime.GODOT_WRITE_SCOPE 同形（se_contracts
+#: 不反向依赖 execution_plane，故在此独立声明，测试断言两处一致）。
+GODOT_RUNTIME_SCOPE = (
+    "game/project.godot", "game/scenes/", "game/scripts/",
+    "game/src/main.gd", "game/tests/integration/",
+)
 
 
-def runtime_task(production_ids):
+def runtime_scope_for(engine=None):
+    """按引擎选联调写域：id 含 godot 给 Godot 写域，其余保持 HTML 原样。"""
+    if "godot" in str(engine or "").lower():
+        return GODOT_RUNTIME_SCOPE
+    return RUNTIME_SCOPE
+
+
+def runtime_task(production_ids, engine=None):
     return TaskRecord(task_id=RUNTIME_TASK_ID, title="运行时联调：接入真实入口",
                       kind=TaskKind.SYS, dev_stage="DEV_STAGE_3", role="ROLE_TECH_LEAD",
                       priority="P0", depends_on=sorted(set(production_ids)),
-                      writable_paths=list(RUNTIME_SCOPE))
+                      writable_paths=list(runtime_scope_for(engine)))
 
 
-def publish_plan(session, plan):
+def _deliverables_by_req(bundle):
+    """bundle 四类需求表 -> {req_id: deliverable}（无 bundle 时为空）。"""
+    out = {}
+    if bundle is None:
+        return out
+    for attr in ("system_requirements", "narrative_requirements",
+                 "art_requirements", "audio_requirements"):
+        table = getattr(bundle, attr, None)
+        for item in getattr(table, "stage_deliverables", None) or []:
+            req_id = getattr(item, "req_id", None)
+            if req_id:
+                out[str(req_id)] = item
+    return out
+
+
+def _group_rules(groups):
+    entries = []
+    for gid in sorted(groups or {}):
+        group = groups[gid] if isinstance(groups[gid], dict) else {}
+        entries.append({
+            "group_id": gid,
+            "required": group.get("required") is True,
+            "task_ids": sorted(str(t) for t in group.get("task_ids") or []),
+            "depends_on": sorted(str(g) for g in group.get("depends_on") or []),
+        })
+    rules = {
+        "groups": entries,
+        "required_groups": [e["group_id"] for e in entries if e["required"]],
+        "optional_groups": [e["group_id"] for e in entries if not e["required"]],
+        # 完成口径：required 组全合流才算完成；optional 仅经运营合同豁免。
+        "completion_rule": "all_required_groups_merged",
+    }
+    rules["sha256"] = stable_json_sha256(rules)
+    return rules
+
+
+def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
+                           check_config_error=None):
+    """冻结「什么算完成」的判据摘要（可得范围内，缺失项显式标注来源）。
+
+    - 检查注册表：check_config 在场时绑定 registry_version/registry_sha256/
+      check_version/check_config_sha256/check_count；不在场时只绑定代码内
+      CHECK_VERSION 并记 ``source="unavailable"``（+ 原因），不伪造摘要。
+    - 任务验收标准：bundle 在场时逐任务绑定 req 的 AC 原文摘要与 ac_id；
+      无 bundle 时退回 session 任务的 req_id/写域/场景路径摘要，source 标注。
+    - 场景清单：优先 check_config.scenario_sources，其次 bundle SYS 需求
+      推导的场景目录/index/ac_id，再次 session 任务 scenario_paths。
+    - 组规则：由发布 groups 直接推导，校验时可独立复算比对。
+    """
+    tasks = getattr(session, "tasks", None) or {}
+    deliverables = _deliverables_by_req(bundle)
+    group_task_ids = sorted({str(t) for group in (groups or {}).values()
+                             if isinstance(group, dict)
+                             for t in group.get("task_ids") or []})
+    task_entries = []
+    for tid in group_task_ids:
+        task = tasks.get(tid)
+        req_id = getattr(task, "req_id", None) or (tid if tid in deliverables else None)
+        item = deliverables.get(str(req_id)) if req_id else None
+        criteria = [str(c) for c in (getattr(item, "acceptance_criteria", None) or [])]
+        kind = getattr(task, "kind", None)
+        task_entries.append({
+            "task_id": tid,
+            "kind": getattr(kind, "value", kind),
+            "req_id": str(req_id) if req_id else None,
+            "ac_ids": [f"{req_id}-AC{i}" for i in range(1, len(criteria) + 1)] if req_id else [],
+            "criteria_count": len(criteria),
+            "criteria_sha256": stable_json_sha256(criteria) if criteria else None,
+            "writable_paths_sha256": stable_json_sha256(
+                sorted(getattr(task, "writable_paths", None) or [])),
+            "scenario_paths": sorted(getattr(task, "scenario_paths", None) or []),
+        })
+    task_acceptance = {
+        "source": "handoff_bundle" if deliverables else "session_tasks",
+        "tasks": task_entries,
+    }
+    task_acceptance["sha256"] = stable_json_sha256(task_acceptance)
+
+    scenario_sources = None
+    if isinstance(check_config, dict) and check_config.get("scenario_sources") is not None:
+        scenario_sources = deepcopy(check_config["scenario_sources"])
+        scenario_source = "check_config"
+    elif bundle is not None:
+        scenario_sources = []
+        sys_table = getattr(bundle, "system_requirements", None)
+        for item in getattr(sys_table, "stage_deliverables", None) or []:
+            req_id = str(getattr(item, "req_id", "") or "")
+            if not req_id:
+                continue
+            try:
+                scen_dir = get_scenario_dir(req_id)
+            except Exception:
+                continue
+            criteria = getattr(item, "acceptance_criteria", None) or []
+            scenario_sources.append({
+                "req_id": req_id,
+                "gdd_ref": getattr(item, "linked_gdd_ref", None),
+                "scenario_dir": scen_dir,
+                "scenario_index": f"{scen_dir}index.yaml",
+                "ac_ids": [f"{req_id}-AC{i}" for i in range(1, len(criteria) + 1)],
+            })
+        scenario_source = "handoff_bundle"
+    else:
+        scenario_sources = [
+            {"task_id": e["task_id"], "scenario_paths": e["scenario_paths"]}
+            for e in task_entries if e["scenario_paths"]
+        ]
+        scenario_source = "session_tasks"
+    scenarios = {
+        "mode": "approved-by-plan",
+        "source": scenario_source,
+        "sources": scenario_sources,
+    }
+    scenarios["sha256"] = stable_json_sha256(scenarios)
+
+    if isinstance(check_config, dict) and check_config.get("config_sha256"):
+        check_registry = {
+            "source": "project_check_config",
+            "check_version": check_config.get("check_version") or CHECK_VERSION,
+            "registry_schema_version": check_config.get("registry_schema_version"),
+            "registry_version": check_config.get("registry_version"),
+            "registry_sha256": check_config.get("registry_sha256"),
+            "check_config_sha256": check_config.get("config_sha256"),
+            "check_count": len(check_config.get("checks") or []),
+        }
+    else:
+        check_registry = {
+            "source": "unavailable",
+            "check_version": CHECK_VERSION,
+            "registry_schema_version": None,
+            "registry_version": None,
+            "registry_sha256": None,
+            "check_config_sha256": None,
+            "check_count": None,
+        }
+        if check_config_error:
+            check_registry["unavailable_reason"] = str(check_config_error)[:300]
+
+    return {
+        "schema_version": ACCEPTANCE_BASIS_SCHEMA_VERSION,
+        "engine": session.tech_profile.engine_plugin_id,
+        "handoff_sha256": session.canonical_sha256,
+        "check_registry": check_registry,
+        "task_acceptance": task_acceptance,
+        "scenarios": scenarios,
+        "group_rules": _group_rules(groups),
+    }
+
+
+def acceptance_basis_sha256(basis):
+    return stable_json_sha256(basis) if isinstance(basis, dict) else None
+
+
+def published_acceptance_evidence(published_plan):
+    """从已发布计划提取可写入最终报告/完成投影的验收证据引用。
+
+    旧计划（无 basis）返回 ``legacy_plan=True`` 且 basis 摘要为 None，
+    让报告显式暴露「未绑定同一判据」，而不是静默缺字段。
+    """
+    if not isinstance(published_plan, dict):
+        return None
+    acceptance = published_plan.get("acceptance") or {}
+    basis = acceptance.get("acceptance_basis")
+    basis_sha = acceptance.get("acceptance_basis_sha256")
+    registry = (basis or {}).get("check_registry") or {}
+    return {
+        "plan_sha256": published_plan.get("plan_sha256"),
+        "plan_version": published_plan.get("plan_version"),
+        "engine": acceptance.get("engine"),
+        "handoff_sha256": acceptance.get("handoff_sha256"),
+        "acceptance_basis_sha256": basis_sha if isinstance(basis, dict) else None,
+        "acceptance_basis_valid": bool(
+            isinstance(basis, dict) and basis_sha == acceptance_basis_sha256(basis)),
+        "legacy_plan": not isinstance(basis, dict),
+        "check_version": registry.get("check_version"),
+        "check_registry_version": registry.get("registry_version"),
+        "check_config_sha256": registry.get("check_config_sha256"),
+        "task_acceptance_sha256": ((basis or {}).get("task_acceptance") or {}).get("sha256"),
+        "scenarios_sha256": ((basis or {}).get("scenarios") or {}).get("sha256"),
+        "group_rules_sha256": ((basis or {}).get("group_rules") or {}).get("sha256"),
+    }
+
+
+def publish_plan(session, plan, *, bundle=None, check_config=None,
+                 check_config_error=None):
+    basis = build_acceptance_basis(
+        session, plan["groups"], bundle=bundle, check_config=check_config,
+        check_config_error=check_config_error)
     content = {
         "schema_version": "release-plan/v1",
         "project_id": session.project_id, "spec_version": session.spec_version,
@@ -28,11 +269,118 @@ def publish_plan(session, plan):
         "task_edges": deepcopy(plan["task_edges"]),
         "acceptance": {"engine": session.tech_profile.engine_plugin_id,
                        "handoff_sha256": session.canonical_sha256,
-                       "scenarios": "approved-by-plan"},
+                       "scenarios": "approved-by-plan",
+                       "acceptance_basis": basis,
+                       "acceptance_basis_sha256": acceptance_basis_sha256(basis)},
     }
     return {**content, "plan_sha256": stable_json_sha256(content)}
 
 
+def scenario_approval_binding(published_plan, *, contract_plan_sha256=None,
+                              scenario_files=None):
+    """SYS 场景批准绑定（解「合流时著写、哈希无法提前批准」死锁）。
+
+    场景由独立 QA 在合流验证时著写进 game/tests/scenarios/，运营在跑前
+    批准 release contract 时不可能知道文件哈希。最小可行口径：运营批准
+    的是已发布计划 + handoff 摘要（publish_plan 的 acceptance 已声明
+    scenarios="approved-by-plan" 并绑定 handoff_sha256/engine），场景
+    内容在合流时著写、回执里逐文件记哈希，发布门再核对回执哈希与
+    head 实际文件一致——批准绑定到计划/需求摘要，而非文件哈希预批准。
+
+    返回绑定 dict 表示可走 approved-by-plan；以下情况返回 None（保持
+    旧严格口径）：运营已在 contract 里逐文件预批准哈希（scenario_files
+    非空）、无已发布计划、计划未声明 approved-by-plan、计划摘要与
+    contract 批准的 plan_sha256 不符、handoff 摘要缺失。
+    """
+    if scenario_files:
+        return None
+    if not isinstance(published_plan, dict):
+        return None
+    acceptance = published_plan.get("acceptance") or {}
+    if acceptance.get("scenarios") != "approved-by-plan":
+        return None
+    plan_sha256 = published_plan.get("plan_sha256")
+    if not plan_sha256 or not acceptance.get("handoff_sha256"):
+        return None
+    if contract_plan_sha256 and contract_plan_sha256 != plan_sha256:
+        return None
+    evidence = published_acceptance_evidence(published_plan) or {}
+    return {
+        "mode": "approved-by-plan",
+        "plan_sha256": plan_sha256,
+        "plan_version": published_plan.get("plan_version"),
+        "handoff_sha256": acceptance.get("handoff_sha256"),
+        "engine": acceptance.get("engine"),
+        # 场景批准与同一验收判据绑定；旧计划为 None + legacy_plan=True。
+        "acceptance_basis_sha256": evidence.get("acceptance_basis_sha256"),
+        "legacy_plan": evidence.get("legacy_plan", True),
+    }
+
+
+def _task_graph_compatible(session, edges, local_edges):
+    """L2 发布任务图与 exec 镜像基线图是否相容。
+
+    两侧图本就不恒等，合法差异只有架构规划（arch）引入的两类：
+    ① XINTEG-* 检查点只在 L2 图里（QA-FINAL 额外等它们）——已落盘的
+       旧发布计划带 XINTEG 边，须兼容；新计划在 publish/e1 投影时已剔除。
+    ② 生产任务可被 arch 加硬依赖（compile_architecture 改 depends_on），
+       exec 镜像从 handoff 重建、无从知道——只许加、不许减：基线依赖
+       （含 TECH-001 前置、INTEG-RUNTIME 等全部生产任务）一条不能丢，
+       新增依赖只能指向 TECH/生产任务（指向 INTEG/XINTEG/QA 会在 L3
+       等一个永不派发的节点而死锁），整图必须无环。
+    TECH / 模块 INTEG / INTEG-RUNTIME / QA-FINAL 的基线边不许改动
+    （QA 仅可多等已声明的 XINTEG）。
+    """
+    if not isinstance(edges, dict) or not edges:
+        return False
+    production = {tid for tid, task in session.tasks.items()
+                  if task.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
+                  and tid != RUNTIME_TASK_ID}
+    extra_keys = set(edges) - set(local_edges)
+    if set(local_edges) - set(edges) or not all(is_xintegr_task(t) for t in extra_keys):
+        return False
+    graph = {}
+    for tid, deps in edges.items():
+        if (not isinstance(tid, str) or not isinstance(deps, list)
+                or not all(isinstance(d, str) for d in deps)
+                or len(set(deps)) != len(deps) or tid in deps):
+            return False
+        graph[tid] = set(deps)
+    for tid in extra_keys:  # XINTEG 触发任务必须是生产任务
+        if not graph[tid] or not graph[tid] <= production:
+            return False
+    for tid, baseline in local_edges.items():
+        deps, base = graph[tid], set(baseline)
+        if not base <= deps:
+            return False
+        extra = deps - base
+        if tid == "QA-FINAL":
+            if not extra <= extra_keys:
+                return False
+        elif tid in production:
+            if not extra <= (production | {"TECH-001"}) - {tid}:
+                return False
+        elif extra:
+            return False
+    # 无环（Kahn）：arch 硬依赖成环会在 L3 派发/就绪判定上死锁。
+    indegree = {tid: 0 for tid in graph}
+    followers = {tid: [] for tid in graph}
+    for tid, deps in graph.items():
+        for dep in deps:
+            if dep not in graph:
+                return False
+            followers[dep].append(tid)
+            indegree[tid] += 1
+    ready = [tid for tid, deg in indegree.items() if deg == 0]
+    seen = 0
+    while ready:
+        node = ready.pop()
+        seen += 1
+        for nxt in followers[node]:
+            indegree[nxt] -= 1
+            if indegree[nxt] == 0:
+                ready.append(nxt)
+    return seen == len(graph)
 def adopt_published_plan_graph(session, plan, *, validate=True):
     """Mirror L2's authoritative task graph into the L3 session.
 
@@ -84,7 +432,68 @@ def adopt_published_plan_graph(session, plan, *, validate=True):
     return plan
 
 
-def validate_published_plan(session, plan):
+def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
+    """验收绑定校验：旧三键计划兼容放行，带 basis 的计划必须全一致。
+
+    无 bundle/check_config 时（L3 exec 镜像口径）校验 basis 内部摘要、
+    引擎/handoff 与 session 对齐、组规则可由 groups 复算、任务验收清单
+    恰覆盖组内任务；传入 bundle/check_config 时（L2 发布侧） 还要
+    全量复算 basis 并逐字段比对，判据漂移（AC/注册表/场景源变更）即拒绝。
+    """
+    acceptance = plan.get("acceptance")
+    if not isinstance(acceptance, dict):
+        return False
+    base = {"engine": session.tech_profile.engine_plugin_id,
+            "handoff_sha256": session.canonical_sha256,
+            "scenarios": "approved-by-plan"}
+    if acceptance == base:
+        return True  # 旧计划兼容（见模块 docstring），basis 缺失由消费者显式记录。
+    if set(acceptance) != {*base, "acceptance_basis", "acceptance_basis_sha256"}:
+        return False
+    if any(acceptance.get(k) != v for k, v in base.items()):
+        return False
+    basis = acceptance.get("acceptance_basis")
+    if not isinstance(basis, dict):
+        return False
+    if acceptance.get("acceptance_basis_sha256") != acceptance_basis_sha256(basis):
+        return False
+    if (basis.get("schema_version") != ACCEPTANCE_BASIS_SCHEMA_VERSION
+            or basis.get("engine") != base["engine"]
+            or basis.get("handoff_sha256") != base["handoff_sha256"]):
+        return False
+    groups = plan.get("groups") if isinstance(plan.get("groups"), dict) else {}
+    if basis.get("group_rules") != _group_rules(groups):
+        return False
+    task_acceptance = basis.get("task_acceptance") or {}
+    entries = task_acceptance.get("tasks")
+    group_task_ids = sorted({str(t) for group in groups.values()
+                             if isinstance(group, dict)
+                             for t in group.get("task_ids") or []})
+    if (not isinstance(entries, list)
+            or [e.get("task_id") for e in entries if isinstance(e, dict)] != group_task_ids
+            or task_acceptance.get("sha256") != stable_json_sha256(
+                {k: v for k, v in task_acceptance.items() if k != "sha256"})):
+        return False
+    scenarios = basis.get("scenarios") or {}
+    if (scenarios.get("mode") != "approved-by-plan"
+            or scenarios.get("sha256") != stable_json_sha256(
+                {k: v for k, v in scenarios.items() if k != "sha256"})):
+        return False
+    registry = basis.get("check_registry") or {}
+    if not registry.get("check_version"):
+        return False
+    if registry.get("source") == "project_check_config" and not (
+            registry.get("check_config_sha256") and registry.get("registry_version")):
+        return False
+    if bundle is not None or check_config is not None:
+        expected = build_acceptance_basis(
+            session, groups, bundle=bundle, check_config=check_config)
+        if basis != expected:
+            return False
+    return True
+
+
+def validate_published_plan(session, plan, *, bundle=None, check_config=None):
     if not isinstance(plan, dict):
         raise OrchestratorError("ERR_EXEC_CONFLICT", "缺少 L2 发布计划。")
     groups, edges = plan.get("groups"), plan.get("task_edges")
@@ -94,10 +503,10 @@ def validate_published_plan(session, plan):
             or plan.get("plan_sha256") != stable_json_sha256(contents)
             or (plan.get("project_id"), plan.get("spec_version")) != (session.project_id, session.spec_version)
             or type(plan.get("plan_version")) is not int or plan["plan_version"] < 1
-            or not isinstance(groups, dict) or edges != local_edges
-            or plan.get("acceptance") != {"engine": session.tech_profile.engine_plugin_id,
-                                          "handoff_sha256": session.canonical_sha256,
-                                          "scenarios": "approved-by-plan"}):
+            or not isinstance(groups, dict)
+            or not _task_graph_compatible(session, edges, local_edges)
+            or not _acceptance_valid(session, plan, bundle=bundle,
+                                     check_config=check_config)):
         raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划的版本、摘要、任务图或验收绑定不符。")
     owners = {}
     for gid, group in groups.items():
@@ -116,7 +525,8 @@ def validate_published_plan(session, plan):
             (integ.get("task_ids") != [RUNTIME_TASK_ID] or integ.get("required") is not True)):
         raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划缺少生产或必需运行时联调任务。")
     for gid, group in groups.items():
-        mandatory = {owners[dep] for tid in group["task_ids"] for dep in local_edges[tid]
+        # 跨组强制依赖按发布图算（含 arch 新增硬依赖），不按 exec 基线图。
+        mandatory = {owners[dep] for tid in group["task_ids"] for dep in edges[tid]
                      if dep in owners and owners[dep] != gid}
         if not mandatory <= set(group["depends_on"]) <= set(groups) - {gid}:
             raise OrchestratorError("ERR_EXEC_CONFLICT", "L2 发布计划跨组依赖不完整或无效。")

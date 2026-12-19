@@ -165,7 +165,7 @@ def mock_output_paths(
     if kind == "TECH":
         from se_contracts.deliverable_specs import get_mock_tech_paths
 
-        return get_mock_tech_paths(engine_plugin_id), ()
+        return get_mock_tech_paths(engine_plugin_id.strip().lower() if engine_plugin_id else None), ()
     slug = req_id.lower()
     if kind == "SYS" and req_id == _INTEG_RUNTIME_TASK_ID:
         # 联调包 mock 必需产出在精确写域内：入口 + index + 两个必备集成

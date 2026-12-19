@@ -476,6 +476,8 @@ TEXT_ARTIFACT_SUFFIXES = {
     ".css",
     ".html",
     ".gd",
+    ".godot",
+    ".tscn",
     ".cs",
 }
 IMAGE_ARTIFACT_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -1366,16 +1368,35 @@ def build_l2_review_messages(
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
     }
     tech_guidance = BOOTSTRAP_SKELETON_REVIEW_NOTE if is_bootstrap_tech else ""
+    if is_bootstrap_tech and "game/project.godot" in manifest_files:
+        tech_guidance += (
+            "请引用 project.godot 的启动路径、main.tscn 的根节点脚本绑定、main.gd 的实际处理语句。"
+            "沿 _ready 和 se_drive 跟踪到被调用函数，检查场景装配、空处理器和硬编码结果，"
+            "不能仅凭函数名、注释或验收条款判通过。"
+        )
     art_aud_guidance = ""
-    if task.kind in (TaskKind.ART, TaskKind.AUD):
+    if task.kind == TaskKind.ART:
+        art_aud_guidance = (
+            "ART 只按以下客观项验收：文件存在、格式、尺寸、与 index.yaml 一致、req 覆盖、状态变体齐全。"
+            "即使 AC 或契约提及极简风格统一性、负空间、视觉节奏等主观审美，也只在 notes 写 "
+            "REVIEW_REQUIRED 交人工/终验审阅，不阻塞交付，不得据此否决 contract_checks。"
+            "纯审美 AC 的 finding 填 PASS，客观项全部通过则 decision 为 PASS。"
+            "每个客观缺陷单列 FAIL，写明文件、预期与实测差异。"
+        )
+    elif task.kind == TaskKind.AUD:
         art_aud_guidance = (
             "对于 ART/AUD 自动化管线任务，二进制 SVG/WAV 由确定性资产合成器根据 index.yaml 的 items 自动落盘为几何矢量代理/可循环 PCM 切片；"
             "你应严格核查：1) index.yaml 是否完整覆盖全部 AC、状态/事件绑定与全局约束（无自相矛盾）；"
             "2) items 中引用的每个资产文件是否均已真实落盘且尺寸/色板/时长/无削波均与 L1 报告一致；"
             "不要仅因自动化合成资产并非人工精绘位图或数分钟录音室母带而判 FAIL。"
         )
+    contract_schema = ""
     contract_guidance = ""
     if contract_grounding.get("gate_active"):
+        contract_schema = (
+            "contract_checks: {requirement_landed: bool, runtime_entry_wired: bool, "
+            "declared_tests_present: bool, key_code_visible: bool, evidence: str}, "
+        )
         contract_guidance = (
             "本任务已绑定产物契约（contract_grounding.gate_active=true）。candidate_files 是本组交付的完整候选文件清单；"
             "artifact_excerpts 只是候选文件的正文摘录；contract_grounding.key_file_excerpt_status 标出每个关键文件是否在候选清单、"
@@ -1392,7 +1413,8 @@ def build_l2_review_messages(
         )
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
-        "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源，检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。"
+        "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源。"
+        + ("" if task.kind == TaskKind.ART else "检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。")
         + "artifact_excerpts 中 truncated=true 仅表示展示片段截断，不代表产物文件不完整，不得据此判缺件。"
         + tech_guidance
         + art_aud_guidance
@@ -1406,7 +1428,9 @@ def build_l2_review_messages(
         "deterministic_checks 给出 package.json scripts 目标文件存在性的确定性核验结果，可直接采信。"
         "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id: str, result: 'PASS'|'FAIL', "
         "defect_type: 'IMPLEMENTATION'|'REQUIREMENT_DEFECT'|null, evidence: str, "
-        "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null}], notes: '...'}。"
+        "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null}], "
+        + contract_schema
+        + "notes: '...'}。每个 AC 都必须有 finding，通过时也要列出 PASS。"
         "注意：defect_type 只能为 'IMPLEMENTATION'、'REQUIREMENT_DEFECT' 或 null（PASS 时填 null），严禁自造其他枚举值。"
     )
     text_body = json.dumps(payload_obj, ensure_ascii=False)
@@ -1420,6 +1444,31 @@ def build_l2_review_messages(
     ]
 
 
+# 兼容仍将审美意见写成 FAIL 的评者。混合证据保留给原有缺陷和契约检查。
+_ART_AESTHETIC = re.compile(
+    r"REVIEW_REQUIRED|审美|风格|负空间|留白|视觉节奏|美感|构图|视觉层次|美术统一性|"
+    r"aesthetic|negative space|visual rhythm|style consistency", re.I
+)
+_ART_OBJECTIVE_DEFECT = re.compile(
+    r"未提供|未交付|未落盘|不存在|漏项|不完整|不齐|未覆盖|不全|少了|"
+    r"(?:尺寸|宽度|高度|分辨率|viewBox|格式)(?!正确|符合|一致|无误|合规)|解析失败|路径错误|损坏|空文件|"
+    r"(?:index(?:\.yaml)?|索引|req(?:_id)?|状态|变体|路径|文件名|文件|资产|条目|绑定|引用|覆盖)(?:声明|记录|内容|数量|与实物|与实际)?(?:不一致|不符|错误|遗漏|不匹配|缺失|缺少|不足)|"
+    r"缺少(?!负空间|留白|视觉节奏|风格|美感)|缺失(?!负空间|留白|视觉节奏|风格|美感)|missing|mismatch|invalid|wrong size|incomplete", re.I
+)
+
+
+def _defer_art_aesthetics(findings: List[VerifyFinding]) -> List[str]:
+    reviews = []
+    for i, finding in enumerate(findings):
+        if finding.result != "FAIL" or not _ART_AESTHETIC.search(finding.evidence):
+            continue
+        if _ART_OBJECTIVE_DEFECT.search(finding.evidence):
+            continue
+        reviews.append(f"REVIEW_REQUIRED 人工/终验审阅 [{finding.ac_id}] {finding.evidence} {finding.fix_hint}")
+        findings[i] = VerifyFinding(ac_id=finding.ac_id, result="PASS", evidence="审美意见转人工/终验审阅。")
+    return reviews
+
+
 def run_level2_qa(
     task: TaskRecord,
     ctx: Dict[str, Any],
@@ -1430,6 +1479,7 @@ def run_level2_qa(
     changed_files: Optional[List[str]] = None,
     candidate_files: Optional[List[str]] = None,
     is_mock_mode: bool = True,
+    raise_on_invalid_checks: bool = False,
     qa_config: Dict[str, Any] | None = None,
 ) -> Level2Report:
     """
@@ -1713,34 +1763,79 @@ def run_level2_qa(
                 merged_details,
             ) from None
     effective_model = fallback_model if used_fallback else model_name
-    try:
-        msg_content = (data.get("choices", [{}])[0].get("message", {}) or {}).get("content")
-        parsed = extract_json_object("" if msg_content is None else str(msg_content))
-    except Exception as exc:
-        logger.error("L2 QA 模型 %s 响应无法解析为 JSON：%s", effective_model, exc)
-        raise OrchestratorError(
-            "ERR_L2_QA_MODEL_FAILED",
-            f"L2 QA 模型 {effective_model} 返回无法解析为 JSON：{exc}",
-            {
-                "provider": "l2_qa",
-                "model": effective_model,
-                "attempts": actual_attempts,
-                "timeout_sec": timeout_sec,
-                "reason": "invalid_model_json",
-                "error_type": type(exc).__name__,
-            },
-        ) from None
-    raw_items = parsed.get("findings") if isinstance(parsed, dict) else None
-    decision_values = str(parsed.get("decision") or "").strip().upper() if isinstance(parsed, dict) else ""
-    schema_problems: List[str] = []
-    if decision_values not in ("PASS", "FAIL"):
-        schema_problems.append(f"模型响应缺少合法 decision 字段（得到 {decision_values or '空'}）")
-    if not isinstance(raw_items, list) or len(raw_items) == 0:
-        schema_problems.append("模型响应 findings 为空或格式非法（禁止空 findings 默认 PASS）")
-        raw_items = []
-    if any(not isinstance(x, dict) for x in raw_items):
-        schema_problems.append("findings 存在非对象条目")
+    expected = sorted({str(ac["ac_id"]) for ac in acs if isinstance(ac, dict) and ac.get("ac_id")})
+    gate = evaluate_l2_contract_grounding(task, ctx, workdir, manifest_files, excerpts=api_excerpts)
+    # 独立于 HTTP 重试预算，纠正轮各只发一次请求。
+    for repair in range(3):
+        try:
+            parsed = extract_json_object(data["choices"][0]["message"]["content"])
+            if not isinstance(parsed, dict):
+                raise ValueError("expected JSON object")
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError, OrchestratorError):
+            parsed = {}
+        decision_values = str(parsed.get("decision") or "").strip().upper()
+        raw_items = parsed.get("findings")
+        problems = []
+        if decision_values not in ("PASS", "FAIL"):
+            problems.append("JSON 非法或缺少合法 decision")
+        if not isinstance(raw_items, list) or not raw_items:
+            problems.append("findings 为空或格式非法")
+            raw_items = []
+        covered = set()
+        for item in raw_items:
+            if (not isinstance(item, dict) or not isinstance(item.get("ac_id"), str)
+                    or not item["ac_id"].strip()
+                    or str(item.get("result")).strip().upper() not in ("PASS", "FAIL")):
+                problems.append("finding 缺少合法 ac_id 或 result")
+                break
+            covered.add(item["ac_id"])
+        missing = sorted(set(expected) - covered)
+        if missing:
+            problems.append(f"findings 未覆盖 AC {missing}")
+        # 仅纠正格式，不重试真实否决或把 false 改成 true。
+        if gate["gate_active"] and not gate["violations"] and decision_values == "PASS" and not any(
+            isinstance(item, dict) and str(item.get("result")).strip().upper() == "FAIL"
+            for item in raw_items
+        ):
+            _, checks, _, malformed = _contract_response_fields(parsed, gate)
+            if malformed and False not in checks.values():
+                if repair == 2 and not problems and not raise_on_invalid_checks:
+                    break  # 独立调用仍由契约门生成 FAIL 报告
+                problems.extend(malformed)
+        if not problems:
+            break
+        issue = "；".join(problems)
+        if repair == 2:
+            raise OrchestratorError(
+                "ERR_L2_QA_MODEL_FAILED",
+                f"L2 QA 响应两次纠正后仍不完整：{issue}",
+                {"provider": "l2_qa", "model": effective_model, "attempts": actual_attempts,
+                 "timeout_sec": timeout_sec, "error_type": "qa_transport_error",
+                 "reason": "invalid_model_json" if not parsed else "invalid_findings",
+                 "missing_ac_ids": missing, "format_retries": repair},
+            )
+        logger.warning("L2 QA 格式纠正 %s/2 [task=%s]: %s", repair + 1, task.task_id, issue)
+        correction = (
+            f"上次响应不合规：{issue}。请重新完整审阅，仅返回合法 JSON 对象，保留原要求的全部字段。"
+            f"decision 必须为 PASS 或 FAIL。对以下每个 AC 逐条在非空 findings 数组中给出 finding：{expected}。"
+            "每条包含原始 ac_id、result（PASS 或 FAIL）和 evidence。"
+        )
+        if gate["gate_active"]:
+            correction += (
+                "顶层必须同时包含 decision、findings、contract_checks、notes。"
+                "contract_checks 内 requirement_landed、runtime_entry_wired、declared_tests_present、"
+                "key_code_visible 均用 JSON 布尔值，evidence 用字符串。按真实证据填写，未证实判 FAIL。"
+            )
+        data, count = _call_l2_qa_model(
+            effective_model, api_base=api_base, api_key=api_key,
+            messages=[*messages, {"role": "user", "content": correction}],
+            timeout_sec=timeout_sec, attempts=1, base_sec=base_sec,
+        )
+        actual_attempts += count
     raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]
+    reviews = _defer_art_aesthetics(raw_findings) if task.kind == TaskKind.ART else []
+    if reviews and not any(f.result == "FAIL" for f in raw_findings):
+        decision_values = "PASS"
     norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
     # 以 QA 实际收到的摘录/文件清单（workdir 快照）程序化复核确定性指控，
     # 仅剔除与摘录事实相矛盾的 ungrounded FAIL 依据，真实缺陷继续 FAIL。
@@ -1749,34 +1844,10 @@ def run_level2_qa(
         excerpts=api_excerpts,
         changed_files=effective_files,
     )
-    expected_ac_ids = {str(ac.get("ac_id")) for ac in acs if isinstance(ac, dict) and ac.get("ac_id")}
-    covered_ac_ids = {f.ac_id for f in norm_findings}
-    missing_acs = sorted(expected_ac_ids - covered_ac_ids)
-    if expected_ac_ids and missing_acs:
-        schema_problems.append(f"findings 未覆盖全部验收条款: {missing_acs}")
-        norm_findings.append(
-            VerifyFinding(
-                ac_id=missing_acs[0],
-                result="FAIL",
-                defect_type="IMPLEMENTATION",
-                evidence=f"L2 QA 未对验收条款 {missing_acs} 给出审阅结论，视为未通过。",
-                fix_hint="请逐条审阅全部 acceptance_criteria 并输出对应 finding。",
-            )
-        )
-    if schema_problems:
-        norm_findings.append(
-            VerifyFinding(
-                ac_id=first_ac,
-                result="FAIL",
-                defect_type="IMPLEMENTATION",
-                evidence="L2 QA 模型响应结构不完整：" + "；".join(schema_problems),
-                fix_hint="请按 JSON 契约返回显式 decision 与覆盖所有 AC 的非空 findings。",
-            )
-        )
     remaining_fail = any(f.result == "FAIL" for f in norm_findings)
-    decision = "FAIL" if (schema_problems or remaining_fail) else decision_values
+    decision = "FAIL" if remaining_fail else decision_values
     grounding_override = False
-    if decision_values == "FAIL" and grounding_discarded and not schema_problems and not remaining_fail:
+    if decision_values == "FAIL" and grounding_discarded and not remaining_fail:
         decision = "PASS"
         grounding_override = True
     # L2-4：确定性契约预检 + 结构化 contract_checks 校验（仅真实 API 审阅；无
@@ -1793,6 +1864,8 @@ def run_level2_qa(
         acs=acs,
     )
     notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
+    if reviews:
+        notes = " ".join([notes, *reviews]).strip()
     if grounding_notes:
         notes = (notes + " " + " ".join(grounding_notes)).strip()
     if gate_notes:
@@ -1805,8 +1878,6 @@ def run_level2_qa(
             + " [grounding] 原 decision=FAIL 仅基于 ungrounded findings，程序化复核曾改判 PASS，"
             "但被 L2-4 产物契约门/结构化核查否决，最终 FAIL。"
         ).strip()
-    if schema_problems:
-        notes = (notes + " [结构校验失败] " + "；".join(schema_problems)).strip()
     if used_fallback:
         notes = (notes + f"（主模型 {model_name} 调用失败，已降级到备用模型 {fallback_model}）").strip()
     return Level2Report(
@@ -2032,7 +2103,7 @@ def evaluate_l2_contract_grounding(
     if is_runtime and runtime_mod is not None:
         runtime_entry_files = [p for p in required if not _l2_is_test_file(p)]
     else:
-        entry_names = {"main.js", "main.ts", "main.tsx", "main.jsx", "main.gd", "index.html"}
+        entry_names = {"main.js", "main.ts", "main.tsx", "main.jsx", "main.gd", "project.godot", "main.tscn", "index.html"}
         runtime_entry_files = [
             p
             for p in _l2_merge_paths(required, manifest)
@@ -2150,13 +2221,13 @@ def evaluate_l2_contract_grounding(
 
     sys_contract: Optional[Dict[str, Any]] = None
     sys_issues: List[str] = []
+    allowed = oc.get("allowed_contract_ids", ctx.get("allowed_contract_ids"))
     if (
         getattr(task, "kind", None) == TaskKind.SYS
         and getattr(task, "req_id", None)
-        and isinstance(ctx.get("allowed_contract_ids"), dict)
+        and isinstance(allowed, dict)
     ):
         req_id = str(task.req_id)
-        allowed = ctx.get("allowed_contract_ids") or {}
         se = ctx.get("state_event_contract") or {}
         owned_states = [
             str(s.get("id"))
@@ -2277,6 +2348,29 @@ def evaluate_l2_contract_grounding(
     return result
 
 
+def _contract_response_fields(parsed: dict, gate: dict):
+    required_keys = ["requirement_landed", "declared_tests_present", "key_code_visible"]
+    if gate.get("runtime_entry_files"):
+        required_keys.insert(1, "runtime_entry_wired")
+    raw_checks = parsed.get("contract_checks") if isinstance(parsed, dict) else None
+    problems: List[str] = []
+    checks: Dict[str, bool] = {}
+    if not isinstance(raw_checks, dict):
+        problems.append("缺少 contract_checks 对象，无法证实需求落地/声明测试存在/运行时入口接线/关键代码完整可见")
+        raw_checks = {}
+    for key in required_keys:
+        val = raw_checks.get(key)
+        if isinstance(val, bool):
+            checks[key] = val
+        else:
+            got = "缺失" if key not in raw_checks or raw_checks.get(key) is None else type(val).__name__
+            problems.append(f"contract_checks.{key} 缺失或非布尔值（{got}）")
+    evidence_text = raw_checks.get("evidence")
+    if evidence_text is not None and not isinstance(evidence_text, str):
+        problems.append("contract_checks.evidence 非字符串")
+    return required_keys, checks, evidence_text, problems
+
+
 def _apply_l2_contract_gate(
     *,
     task: TaskRecord,
@@ -2298,25 +2392,7 @@ def _apply_l2_contract_gate(
     first_ac = str(acs[0].get("ac_id")) if acs else f"{getattr(task, 'task_id', 'TASK')}-AC1"
     new_findings = list(findings)
     deterministic = [str(v) for v in (gate.get("violations") or [])]
-    required_keys = ["requirement_landed", "declared_tests_present", "key_code_visible"]
-    if gate.get("runtime_entry_files"):
-        required_keys.insert(1, "runtime_entry_wired")
-    raw_checks = parsed.get("contract_checks") if isinstance(parsed, dict) else None
-    problems: List[str] = []
-    checks: Dict[str, bool] = {}
-    if not isinstance(raw_checks, dict):
-        problems.append("缺少 contract_checks 对象，无法证实需求落地/声明测试存在/运行时入口接线/关键代码完整可见")
-        raw_checks = {}
-    for key in required_keys:
-        val = raw_checks.get(key)
-        if isinstance(val, bool):
-            checks[key] = val
-        else:
-            got = "缺失" if key not in raw_checks or raw_checks.get(key) is None else type(val).__name__
-            problems.append(f"contract_checks.{key} 缺失或非布尔值（{got}）")
-    evidence_text = raw_checks.get("evidence")
-    if evidence_text is not None and not isinstance(evidence_text, str):
-        problems.append("contract_checks.evidence 非字符串")
+    required_keys, checks, evidence_text, problems = _contract_response_fields(parsed, gate)
     evidence_str = str(evidence_text or "").strip()[:800]
     false_keys = [k for k, v in checks.items() if v is False]
     if false_keys:

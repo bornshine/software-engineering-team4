@@ -14,7 +14,9 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
-from orchestrator.engine import OrchestratorEngine
+from orchestrator.engine import OrchestratorEngine, build_e1_plan
+from execution_plane.service import ExecutionService
+from se_contracts.schemas import OrchestratorError
 from run_all import _load_base_yaml, configure_execution_integration
 try:
     from tests.test_total_merger import BOOT, FIXTURE, PROJECT, ROOT, SPEC, ServiceChainFixture
@@ -60,6 +62,51 @@ class TestDispatchPendingResend(ServiceChainFixture):
             path = hits[0]
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def test_checkpoint_stays_local_and_does_not_break_dispatch(self):
+        checkpoint = "XINTEG-M01-M02"
+
+        def with_checkpoint(*args, **kwargs):
+            plan = build_e1_plan(*args, **kwargs)
+            plan["task_edges"][checkpoint] = ["SYS-001"]
+            plan["task_edges"]["QA-FINAL"].append(checkpoint)
+            return plan
+
+        self.eng.integration_owner = "execution"
+        with patch("orchestrator.engine.build_e1_plan", side_effect=with_checkpoint):
+            self.assertEqual(self.eng.dispatch_ready_groups(PROJECT)["dispatched_groups"], [BOOT])
+        plan = self._e1_e8_state_on_disk()["plan"]
+        self.assertIn(checkpoint, plan["task_edges"])
+        self.assertNotIn(checkpoint, json.dumps(plan["published_plan"]))
+
+        # A recovered session may still have a checkpoint absent from the dispatch graph.
+        dispatch = ExecutionService._dispatch
+
+        def with_legacy_task(session, bundle, draft, entry, active):
+            session.tasks[checkpoint] = session.tasks["TECH-001"].model_copy(
+                update={"task_id": checkpoint})
+            return dispatch(session, bundle, draft, entry, active)
+
+        with patch.object(ExecutionService, "_dispatch", staticmethod(with_legacy_task)):
+            self.assertEqual(self.cmd("sync")["errors"], [])
+        self.assertNotIn(checkpoint, json.dumps(self.group(BOOT)["manifest"]))
+
+    def test_one_pending_failure_does_not_block_next_group(self):
+        state = self.eng._load_e1_e8_state(self.eng._load_session(PROJECT))
+        for gid in list(state["plan"]["groups"])[:2]:
+            state["dispatched"][gid] = {
+                "group_id": gid, "authorization_id": str(uuid4()), "status": "DISPATCH_PENDING",
+                "pending_event": {"event_id": str(uuid4()), "payload": {"group_id": gid}},
+            }
+        self.eng._save_e1_e8_state(PROJECT, state)
+        failure = OrchestratorError("ERR_EXEC_CONFLICT", "'XINTEG-M01-M02'", {"http_status": 500})
+        with patch.object(self.eng.channel, "send_event", side_effect=[failure, {}]) as send:
+            result = self.eng.dispatch_ready_groups(PROJECT)
+        first, second = [call.args[3]["group_id"] for call in send.call_args_list]
+        self.assertEqual(result["dispatched_groups"], [second])
+        error, = result["dispatch_errors"]
+        self.assertEqual((error["group_id"], error["http_status"]), (first, 500))
+        self.assertEqual(error["code"], "ERR_EXEC_CONFLICT")
+
     def test_lost_response_restart_resend_reuses_ids_without_duplicate_order(self):
         captured = {}
         real_send = self.eng.channel.send_event
@@ -83,8 +130,14 @@ class TestDispatchPendingResend(ServiceChainFixture):
             raise RuntimeError("simulated lost dispatch response")
 
         with patch.object(self.eng.channel, "send_event", side_effect=send_then_lose_response):
-            with self.assertRaises(RuntimeError):
-                self.eng.dispatch_ready_groups(PROJECT)
+            result = self.eng.dispatch_ready_groups(PROJECT)
+            self.assertEqual(result["dispatched_groups"], [])
+            error, = result["dispatch_errors"]
+            self.assertEqual(error["group_id"], BOOT)
+            self.assertIn("lost dispatch response", error["message"])
+            self.assertEqual(self._e1_e8_state_on_disk()["dispatched"][BOOT]["last_dispatch_error"], error)
+            retry = self.eng.dispatch_ready_groups(PROJECT)
+            self.assertEqual(retry["dispatch_errors"][0]["event_id"], error["event_id"])
 
         auth_id = captured["payload"]["authorization_id"]
         self.assertEqual(captured["disk_status_before_send"], "DISPATCH_PENDING")
@@ -160,6 +213,25 @@ class TestDispatchPendingResend(ServiceChainFixture):
             group_before["manifest"]["authorization_id"],
         )
         self.assertEqual(group_after["state_revision"], group_before["state_revision"])
+
+
+
+
+class TestDispatchHttpError(unittest.TestCase):
+    def test_http_500_preserves_status_and_checkpoint(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from orchestrator.execution_channel import HttpExecutionChannel
+
+        channel = HttpExecutionChannel("http://localhost", request_attempts=1)
+        body = BytesIO(b'{"message":"XINTEG-M01-M02"}')
+        failure = HTTPError(channel.base_url, 500, "error", {}, body)
+        with patch("orchestrator.execution_channel.urlopen", side_effect=failure):
+            with self.assertRaises(OrchestratorError) as caught:
+                channel.send_event(PROJECT, SPEC, "group_dispatched", {})
+        self.assertEqual(caught.exception.code, "ERR_EXEC_CONFLICT")
+        self.assertEqual(caught.exception.details["http_status"], 500)
+        self.assertIn("XINTEG-M01-M02", str(caught.exception))
 
 
 if __name__ == "__main__":

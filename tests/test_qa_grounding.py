@@ -123,6 +123,46 @@ class TestL2QAGrounding(unittest.TestCase):
             "notes": "reviewed",
         }
 
+    def test_art_review_scope_and_production(self):
+        from execution_plane.service import ART_PRODUCTION_PROMPT
+
+        self.assertIn("极简几何 SVG", ART_PRODUCTION_PROMPT)
+        self.task.kind = TaskKind.ART
+        prompt = build_l2_review_messages(
+            self.task, self.ctx, self.l1, self.workdir, [], vision_enabled=False,
+        )[0]["content"]
+        for term in ("文件存在", "格式", "尺寸", "index.yaml", "req 覆盖", "状态变体", "REVIEW_REQUIRED"):
+            self.assertIn(term, prompt)
+        self.assertNotIn("风格违背", prompt)
+
+    def test_art_subjective_rejection_is_review_only(self):
+        path = self._write("game/icon.svg", "<svg/>")
+        evidence = "尺寸正确，极简风格统一性不足，缺少负空间，视觉节奏混乱"
+        response = self._fake_qa_response(evidence)
+        self.assertEqual(self._run_api([path], response).decision, "FAIL")
+        self.task.kind = TaskKind.ART
+        report = self._run_api([path], response)
+        self.assertEqual(report.decision, "PASS")
+        self.assertEqual(report.findings[0].result, "PASS")
+        self.assertIsNone(report.findings[0].defect_type)
+        self.assertIn("REVIEW_REQUIRED", report.notes)
+        self.assertIn(evidence, report.notes)
+        self.assertEqual(self._run_api(["game/absent.svg"], response).decision, "FAIL")
+
+    def test_art_objective_defects_still_block(self):
+        self.task.kind = TaskKind.ART
+        path = self._write("game/icon.svg", '<svg width="12"/>')
+        defect = '尺寸错误，要求 24，实际 width="12"'
+        response = self._fake_qa_response("视觉节奏不佳，缺少状态变体 pressed")
+        self.assertEqual(self._run_api([path], response).decision, "FAIL")
+        response = self._fake_qa_response("负空间不足，" + defect)
+        self.assertEqual(self._run_api([path], response).decision, "FAIL")
+        response = self._fake_qa_response("视觉节奏不佳")
+        response["findings"].extend(self._fake_qa_response(defect)["findings"])
+        report = self._run_api([path], response)
+        self.assertEqual(report.decision, "FAIL")
+        self.assertIn("REVIEW_REQUIRED", report.notes)
+
     def test_package_script_hallucination_is_discarded_against_excerpt(self) -> None:
         pkg_rel = self._write(
             "game/package.json",

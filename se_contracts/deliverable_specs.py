@@ -118,9 +118,11 @@ ENGINE_DELIVERABLE_SPECS: Dict[str, EngineDeliverableSpec] = {
         mock_extra_files=("game/package.json",),
         contract_notes=(
             "建立 Godot 4 工程骨架：1) game/project.godot（config_version=5，run/main_scene 指向 res://scenes/main.tscn）；"
-            "2) game/scenes/main.tscn（含 [gd_scene] 头与脚本 ext_resource）；3) game/src/main.gd（extends Node2D 的实质入口脚本 ≥150 字节）；"
+            "2) game/scenes/main.tscn（含 [gd_scene] 头，根节点挂载 res://src/main.gd）；3) game/src/main.gd（extends Node2D 的实质入口脚本 ≥150 字节）；"
             "4) game/tools/ 下的 GDScript 无头工具（场景回放/单测/性能/存读档），不得删除或伪造其输出；"
-            "5) game/package.json 仅作元数据，不得引入 npm 构建链。"
+            "5) main.gd 必须含实质逻辑：_ready() 初始化契约状态并装配场景，var se_state: String 暴露当前状态，"
+            "func se_drive(action: String) -> void 分派命名输入并根据处理结果更新 se_state，禁止空函数或硬编码结果。"
+            "main.gd 注册表须完整覆盖 state_event_contract.yaml 与 contracts/state_events.json 中的 ST_/EVT_/IN_ ID，不得自造。两份契约只读，以上下文 state_event_contract 为准。"
         ),
     ),
 }
@@ -205,7 +207,9 @@ def validate_tech_substantive_outputs(
 
     if not strict_audit:
         # L1 checks package.json non-empty + non-placeholder scripts when package.json exists.
-        script_errs, _ = validate_package_json_scripts(workdir, require_non_empty=True)
+        script_errs, _ = validate_package_json_scripts(
+            workdir, require_non_empty=spec.engine_id != "godot4-2d"
+        )
         errors.extend(script_errs)
 
     # 1. Mandatory entry files must exist and be non-empty

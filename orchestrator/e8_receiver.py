@@ -578,6 +578,7 @@ def run_l2_group_reviews(
                 workdir,
                 changed_files=t_files,
                 candidate_files=list(t_files),
+                raise_on_invalid_checks=True,
                 is_mock_mode=is_mock_mode,
                 qa_config=qa_config or {},
             )
@@ -593,13 +594,13 @@ def run_l2_group_reviews(
             error_entry = {
                 "task_id": tid,
                 "error_code": error_code,
+                "category": "qa_transport_error",
                 "error_type": type(exc).__name__,
                 "message": message[:1000],
                 "details": details if isinstance(details, dict) else {},
                 "model": (qa_config or {}).get("model"),
             }
             l2_errors[tid] = error_entry
-            _feedback_bucket(tid).append(f"L2 QA 模型调用失败：{message[:300]}；请重新验证本任务产物。")
             error_review_key = review_key or stable_json_sha256(
                 {
                     "task_id": tid,
@@ -673,10 +674,11 @@ def run_l2_group_reviews(
             "rule_impl_digest": cache_meta["rule_impl_digest"],
         }
         if l2_rep.decision != "PASS":
-            if not l2_rep.findings:
+            failed_findings = [f for f in l2_rep.findings if f.result == "FAIL"]
+            if not failed_findings:
                 l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
                 _feedback_bucket(tid).append(f"L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
-            for finding in l2_rep.findings:
+            for finding in failed_findings:
                 if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
@@ -782,7 +784,9 @@ def receive_e8_package(
             # 候选 workdir 基于 main 创建，可能仍带有旧 bootstrap 注入的历史模板；
             # 必须在 L1 回放之前刷新，且刷新结果纳入 managed_outputs/changed_files，
             # 保证 QA 看到的 workdir 与 L1 一致、候选提交随后可把新模板带回 main。
-            refreshed_harness = refresh_authoritative_replay_harness(workdir)
+            refreshed_harness = refresh_authoritative_replay_harness(
+                workdir, (getattr(session.tech_profile, "runtime_harness", None) or {}).get("scenario_replay", "")
+            )
             if refreshed_harness:
                 hsha = compute_file_sha256(workdir / refreshed_harness)
                 expected_files[refreshed_harness] = hsha
@@ -1090,11 +1094,6 @@ def receive_e8_package(
 
             if l2_failures or l2_errors:
                 failures = list(l2_failures)
-                if l2_errors:
-                    failures.extend(
-                        f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
-                        for tid, entry in sorted(l2_errors.items())
-                    )
                 raise IntegrationError(
                     "E8_L2_QA_FAILED",
                     "; ".join(failures[:5]),

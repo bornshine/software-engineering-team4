@@ -6,7 +6,8 @@ import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from unittest.mock import patch
 from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
@@ -119,6 +120,115 @@ class ExecutionPilotTest(unittest.TestCase):
                 artifact_version=art["version"],
                 sha256=art["sha256"],
             )
+
+    def drift_baseline(self):
+        self.rt._sessions[PROJECT].contract_sha256["registry"] = "b" * 64
+        group = self.group()
+        self.assertFalse(group["mutable"])
+        self.assertFalse(group["baseline_matches"])
+        return dict(old_baseline=group["baseline"], new_baseline=group["current_baseline"],
+                    confirm_rebind=True, reason="运营核对注册表修复")
+
+    def test_rebind_requires_human_confirmation_and_pinned_baselines(self):
+        self.cmd("dispatch")
+        binding = self.drift_baseline()
+        for change in ({"confirm_rebind": 1}, {"approval_mode": "auto"}, {"reason": " "},
+                       {"old_baseline": "stale"}, {"new_baseline": "stale"}, {"expected_revision": -1}):
+            with self.subTest(change=change), self.assertRaises(OrchestratorError):
+                self.cmd("rebind_baseline", **(binding | change))
+        self.assertEqual(self.group()["baseline"], binding["old_baseline"])
+        group = self.group()
+        body = dict(binding, command_id=str(uuid4()), spec_version=SPEC, group_id=FIRST,
+                    authorization_id=group["manifest"]["authorization_id"],
+                    expected_revision=group["state_revision"])
+        with self.assertRaisesRegex(OrchestratorError, "本机"):
+            self.rt.apply_command(PROJECT, "rebind_baseline", body, allow_live=False)
+        self.rt.apply_command(PROJECT, "rebind_baseline", body)
+        self.assertTrue(self.rt.apply_command(PROJECT, "rebind_baseline", body)["replayed"])
+        self.assertTrue(self.group()["mutable"])
+        self.produce(SYS)
+
+    def test_resolve_rebind_atomic_and_audited(self):
+        self.cmd("dispatch")
+        self.produce(SYS)
+        self.produce(NAR, approve=True)
+        self.produce(LAND)
+        self.cmd("candidate")
+        self.cmd("rejectpackage", reason="需核对")
+        group = self.group()
+        binding = self.drift_baseline()
+        review = dict(review_id=group["pending_review"]["review_id"], scope="merge_itself")
+        with self.assertRaises(OrchestratorError):
+            self.cmd("resolve", **review, reason="重打包")
+        with self.assertRaises(OrchestratorError):
+            self.cmd("rebind_baseline", **binding)
+        with self.assertRaises(OrchestratorError):
+            self.cmd("resolve", **binding, **(review | {"review_id": "stale"}))
+        self.assertEqual(self.group()["baseline"], binding["old_baseline"])
+        self.cmd("resolve", **binding, **review)
+        result = self.group()
+        self.assertEqual(result["baseline"], binding["new_baseline"])
+        self.assertIsNone(result["candidate"])
+        self.assertIsNone(result["pending_review"])
+        event, = [e for e in result["timeline"] if e["event_type"] == "baseline_rebound"]
+        self.assertEqual(event["emitted_by"], "human_director")
+        for field in ("old_baseline", "new_baseline", "reason"):
+            self.assertEqual(event["payload"][field], binding[field])
+        self.cmd("candidate")
+        self.assertNotEqual(self.group()["candidate"]["package_sha256"], group["candidate"]["package_sha256"])
+
+    def mark_remote_grant(self):
+        service = self.rt.service
+        key = (PROJECT, SPEC)
+        context = service._remote_context(self.rt._sessions[PROJECT])
+        with closing(service._connect()) as db, db:
+            plan = service._load(db, key)
+            plan["dispatched"][FIRST].update(remote_context_sha256=context, v2_remote_grant=True)
+            service._save(db, key, plan)
+        return context
+
+    def test_remote_resolve_rebind(self):
+        self.cmd("dispatch")
+        self.produce(SYS)
+        self.produce(NAR, approve=True)
+        self.produce(LAND)
+        self.cmd("candidate")
+        self.cmd("rejectpackage", reason="需核对")
+        old_context = self.mark_remote_grant()
+        with patch.object(self.rt.service, "remote_role", return_value="execution"):
+            binding = self.drift_baseline()
+            before = self.group()
+            review = dict(review_id=before["pending_review"]["review_id"], scope="merge_itself")
+            with self.assertRaises(OrchestratorError):
+                self.cmd("resolve", **binding, **(review | {"review_id": "stale"}))
+            self.assertEqual(self.group()["remote_context_sha256"], old_context)
+            self.cmd("resolve", **binding, **review)
+            after = self.group()
+            self.assertTrue(after["baseline_matches"])
+            self.assertIsNone(after["pending_review"])
+            self.assertEqual(after["manifest"], before["manifest"])
+            event, = [e for e in after["timeline"] if e["event_type"] == "baseline_rebound"]
+            self.assertEqual(event["emitted_by"], "human_director")
+            payload = event["payload"]
+            self.assertEqual(payload["authorization_id"], before["manifest"]["authorization_id"])
+            self.assertEqual(payload["old_remote_context_sha256"], old_context)
+            self.assertEqual(payload["new_remote_context_sha256"], after["remote_context_sha256"])
+            self.cmd("candidate")
+
+    def test_remote_direct_rebind_requires_execution_owner(self):
+        self.cmd("dispatch")
+        self.mark_remote_grant()
+        binding = self.drift_baseline()
+        with self.assertRaisesRegex(OrchestratorError, "执行端"):
+            self.cmd("rebind_baseline", **binding)
+        with patch.object(self.rt.service, "remote_role", return_value="execution"):
+            with patch.object(self.rt.service, "integration_owner", "orchestrator"):
+                with self.assertRaisesRegex(OrchestratorError, "角色"):
+                    self.cmd("rebind_baseline", **binding)
+            with self.assertRaises(OrchestratorError):
+                self.cmd("rebind_baseline", approval_mode="auto", **binding)
+            self.cmd("rebind_baseline", **binding)
+            self.assertTrue(self.group()["mutable"])
 
     def test_1_dispatch_produce_approve_candidate_deliver_lifecycle(self) -> None:
         self.cmd("dispatch", FIRST)

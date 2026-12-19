@@ -168,6 +168,24 @@ class TestBootstrapSkeletonReview(unittest.TestCase):
             agent=_producer(), reviewer=_reviewer(), calls=calls, review_lock=threading.Lock(),
         )
 
+    def test_godot_producer_and_review(self):
+        from se_contracts.context import ENGINE_TECH_REQUIRED_FILES
+        self.session = self.rt.load_handoff(FIXTURE, engine_plugin_id="godot4-2d", selection_source="test")
+        self.bundle = self.rt._bundles[PROJECT]
+        files = {path: "extends Node2D\n" for path in ENGINE_TECH_REQUIRED_FILES["godot4-2d"]}
+        calls = _StrictSkeletonCalls(files)
+        self._produce(calls)
+        producer, ctx = calls.contexts[0]
+        review, data = next(pair for pair in calls.contexts if "独立核对" in pair[0])
+        pkg = next(f for f in data["files"] if f["path"] == "game/package.json")
+        self.assertNotIn("scripts", json.loads(pkg["text_excerpt"]))
+        self.assertEqual(ctx["acceptance_criteria"], data["task"]["acceptance_criteria"])
+        for text in (producer, review + data["task"]["acceptance_criteria"][0]["text"]):
+            for token in (*files, "_ready", "se_state", "se_drive", "ST_/EVT_/IN_"):
+                self.assertIn(token, text)
+            for token in (".mjs", "smoke_check", "package.json", "构建/冒烟"):
+                self.assertNotIn(token, text)
+
     def test_skeleton_without_sys_business_detail_passes_review(self) -> None:
         calls = _StrictSkeletonCalls()
         artifact = self._produce(calls)
@@ -358,7 +376,7 @@ class TestSysProducePromptUnchanged(unittest.TestCase):
 class TestL2SkeletonScope(unittest.TestCase):
     """L2 QA（总合流复验）同口径：TECH 收窄，SYS 全量不变。"""
 
-    def _messages(self, kind: TaskKind, task_id: str):
+    def _messages(self, kind: TaskKind, task_id: str, engine=None):
         task = TaskRecord(task_id=task_id, title=task_id, kind=kind,
                           dev_stage="DEV_STAGE_1", role="test",
                           req_id="SYS-001" if kind == TaskKind.SYS else None)
@@ -377,6 +395,10 @@ class TestL2SkeletonScope(unittest.TestCase):
             },
             "acceptance_criteria": [{"ac_id": f"{task_id}-AC1", "text": "验收"}],
         }
+        if engine:
+            ctx["output_contract"] = {"engine_plugin_id": engine}
+            with tempfile.TemporaryDirectory() as tmp:
+                return build_l2_review_messages(task, ctx, Level1Report(passed=True), Path(tmp), [])
         with tempfile.TemporaryDirectory() as tmp:
             workdir = Path(tmp)
             (workdir / "game").mkdir()
@@ -387,6 +409,14 @@ class TestL2SkeletonScope(unittest.TestCase):
             return build_l2_review_messages(
                 task, ctx, Level1Report(passed=True), workdir, ["game/package.json"]
             )
+
+    def test_godot_l2_scope(self):
+        messages = self._messages(TaskKind.TECH, "TECH-001", "godot4-2d")
+        ac = json.loads(messages[1]["content"])["acceptance_criteria"][0]["text"]
+        self.assertIn("game/tools/scenario_replay.gd", ac)
+        self.assertIn("se_drive", ac)
+        for token in (".mjs", "smoke_check", "构建/冒烟"):
+            self.assertNotIn(token, messages[0]["content"] + ac)
 
     def test_tech_l2_review_uses_skeleton_scope(self) -> None:
         messages = self._messages(TaskKind.TECH, "TECH-001")

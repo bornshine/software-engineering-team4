@@ -29,6 +29,10 @@ from unittest.mock import patch
 
 from execution_plane import Model, Producer, StandaloneExecutionRuntime
 from execution_plane.service import (
+    _inject_e8_failure_feedback,
+    _sys_input_prompt,
+    _normalize_sys_inputs,
+    artifact_bytes,
     BOOTSTRAP_REVIEW_INSTRUCTIONS,
     BOOTSTRAP_TECH_PRODUCE_RULES,
 )
@@ -150,6 +154,92 @@ def _reviewer() -> Model:
 
 class TestSysProduceReviewPromptInjection(unittest.TestCase):
     """SYS 集成：生产与审校提示都显式带同一批场景原文，且与 L1 回放同源。"""
+
+    def test_godot_sys_inputs_and_qa_rework(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rt = _runtime(tmp)
+            session = rt.load_handoff(FIXTURE, engine_plugin_id="godot4-2d",
+                                      selection_source="test")
+            bundle = rt._bundles[PROJECT]
+            task = session.tasks["SYS-002"]
+            req = next(r for r in bundle.system_requirements.stage_deliverables
+                       if r.req_id == task.req_id)
+            self.assertEqual(_sys_input_prompt({"requirement": {"inputs": req.inputs}}), "")
+            inputs = ["IN_PRESS", "IN_RELEASE", "se_drive"]
+            req.inputs = inputs
+            producer = Producer(id="sys-producer", discipline="system", adapter="api",
+                                provider="magpie", model="fake-producer",
+                                api_base="http://127.0.0.1:3425/v1")
+            finding = {"result": "FAIL", "evidence": "实际 [IN_IN_PRESS_2,IN_IN_RELEASE_2,IN_SE_DRIVE_2]",
+                       "fix_hint": "保持 se_drive 小写"}
+            failure = {"detail": "摘要", "evidence": {"l2_failures": ["[SYS-002] 输入清单错误"], "findings": [
+                {"task_id": "SYS-002", "finding": finding},
+                {"task_id": "SYS-001", "finding": {"evidence": "其他任务"}},
+                {"task_id": "SYS-002", "finding": {"result": "PASS", "evidence": "已通过"}},
+            ]}}
+            for route in ("initial", "e8", "total"):
+                with self.subTest(route=route):
+                    item = _item(task, "system", task.writable_paths)
+                    group = {"items": {task.task_id: item}}
+                    if route == "e8":
+                        _inject_e8_failure_feedback(group, failure)
+                    elif route == "total":
+                        group["last_total_rejection"] = {"failure": failure}
+                        item["feedback"] = ["摘要"]
+                    calls = _RecordingCalls({})
+                    with patch.object(calls, "call", side_effect=StopIteration) as call:
+                        with self.assertRaises(StopIteration):
+                            rt.service._produce(session, bundle, group, item,
+                                                {"per_attempt_call_cap": 20},
+                                                agent=producer, calls=calls)
+                    _, prompt, ctx = call.call_args.args
+                    self.assertIn("requirement.inputs = " + json.dumps(inputs), prompt)
+                    self.assertIn("逐字复制 requirement.inputs", prompt)
+                    self.assertIn("不得改名", prompt)
+                    self.assertIn("前缀或后缀", prompt)
+                    if route == "initial":
+                        self.assertEqual(ctx["previous_feedback"], [])
+                    else:
+                        feedback = " ".join(ctx["previous_feedback"])
+                        self.assertIn("输入清单错误", feedback)
+                        self.assertIn(json.dumps(finding, ensure_ascii=False), feedback)
+                        self.assertNotIn("其他任务", feedback)
+                        self.assertNotIn("已通过", feedback)
+
+            path = "game/src/systems/sys-002/sys-002_system.json"
+            renamed = ["IN_IN_PRESS_2", "IN_IN_RELEASE_2", "IN_SE_DRIVE_2"]
+            doc = {"inputs": renamed, "transitions": [{"on_input": renamed[0]}]}
+            calls = _RecordingCalls({path: json.dumps(doc)})
+            expected = dict(doc, inputs=inputs)
+
+            def failing_l1(session, bundle, task, manifest, root, *args, **kwargs):
+                self.assertEqual(json.loads((root / path).read_bytes()), expected)
+                return SimpleNamespace(passed=False, manual_required=[],
+                                       model_dump=lambda mode: {"passed": False})
+
+            with patch("execution_plane.service.run_level1_checks_guarded", side_effect=failing_l1):
+                artifact = rt.service._produce(
+                    session, bundle, {"items": {}}, _item(task, "system", task.writable_paths),
+                    {"per_attempt_call_cap": 20}, agent=producer, calls=calls)
+            self.assertEqual(json.loads(artifact_bytes(artifact["files"][0])), expected)
+            self.assertEqual(artifact["checks"][0]["result"], "FAIL")
+            self.assertEqual(artifact["sys_input_normalizations"], [
+                {"path": path, "round": 0, "source": "requirement.inputs",
+                 "before": renamed, "after": inputs}])
+
+    def test_sys_normalization_scope_and_idempotence(self):
+        path = "game/src/systems/sys-002/sys-002_system.json"
+        entries = [{"path": path, "content": {}},
+                   {"path": path, "content": "{"},
+                   {"path": path.replace("002", "001"), "content": "{}"}]
+        original = [dict(entry) for entry in entries]
+        self.assertEqual(_normalize_sys_inputs(entries, "SYS-002", None, 0), [])
+        self.assertEqual(entries, original)
+        changes = _normalize_sys_inputs(entries, "SYS-002", [], 1)
+        self.assertEqual(changes[0]["round"], 1)
+        self.assertEqual(json.loads(entries[0]["content"]), {"inputs": []})
+        self.assertEqual(entries[1:], original[1:])
+        self.assertEqual(_normalize_sys_inputs(entries, "SYS-002", [], 2), [])
 
     def test_sys_prompts_carry_authored_scenarios_verbatim(self) -> None:
         with tempfile.TemporaryDirectory(prefix="scenario_prompt_sys_") as tmp:

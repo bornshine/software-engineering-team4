@@ -180,6 +180,36 @@ class TestAsyncDispatch(unittest.TestCase):
                 srv.shutdown()
                 t.join(timeout=5)
 
+    def test_failed_author_isolated_from_other_ready_group(self) -> None:
+        eng, _ = self._new_running_project("isolated")
+
+        def author(bundle, item, *args, **kwargs):
+            if item.req_id == "SYS-001":
+                raise engine_module.OrchestratorError("ERR_SCENARIO_COVERAGE_GAP", "door_progress")
+            return REAL_AUTHOR(bundle, item, *args, **kwargs)
+
+        with patch.object(engine_module, "author_scenarios_for_sys", side_effect=author), \
+             patch.object(engine_module, "group_is_ready", return_value=True), \
+             patch.object(eng, "_emit", wraps=eng._emit) as emit:
+            result = eng.dispatch_ready_groups(PROJECT)
+        self.assertNotIn(M01, result["dispatched_groups"])
+        self.assertTrue(result["dispatched_groups"], result)
+        failure, = result["scenario_authoring_errors"]
+        self.assertEqual(result["dispatch_blockers"][M01],
+                         {"stage": "scenario_authoring", "failures": [failure]})
+        self.assertEqual(failure["group_id"], M01)
+        self.assertEqual(failure["message"], "door_progress")
+        self.assertEqual([c.kwargs["payload"] for c in emit.call_args_list
+                          if c.args[1] == "SCENARIO_AUTHOR_FAILED"], [failure])
+
+    def test_failed_author_can_retry_next_dispatch(self) -> None:
+        eng, _ = self._new_running_project("retry")
+        with patch.object(engine_module, "author_scenarios_for_sys", side_effect=ValueError("bad scenario")):
+            result = eng.dispatch_ready_groups(PROJECT, group_id=M01)
+        self.assertEqual(result["dispatched_groups"], [])
+        self.assertEqual(result["scenario_authoring_errors"][0]["code"], "ValueError")
+        self.assertEqual(eng.dispatch_ready_groups(PROJECT, group_id=M01)["dispatched_groups"], [M01])
+
     def test_direct_dispatch_keeps_synchronous_semantics_and_idempotency(self) -> None:
         delay = 1.0
         eng, ch = self._new_running_project("sync")

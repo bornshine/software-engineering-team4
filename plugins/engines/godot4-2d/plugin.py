@@ -52,6 +52,38 @@ func _load_system_spec(req_id: String) -> Variant:
 				return parsed
 	return null
 
+func _equal(a: Variant, b: Variant) -> bool:
+	# JSON numbers parse as floats. Avoid invalid cross-type Variant comparisons.
+	return typeof(a) == typeof(b) and a == b
+
+func _matches(value: Variant, condition: Variant) -> bool:
+	if typeof(condition) != TYPE_DICTIONARY:
+		return _equal(value, condition)
+	for op in condition:
+		var expected = condition[op]
+		match op:
+			"eq":
+				if not _equal(value, expected):
+					return false
+			"ne":
+				if _equal(value, expected):
+					return false
+			"in":
+				if typeof(expected) != TYPE_ARRAY or not expected.has(value):
+					return false
+			"lt", "lte", "gt", "gte":
+				if not str(value).is_valid_float() or not str(expected).is_valid_float():
+					return false
+				var a := float(value)
+				var b := float(expected)
+				if not is_finite(a) or not is_finite(b):
+					return false
+				if (op == "lt" and a >= b) or (op == "lte" and a > b) or (op == "gt" and a <= b) or (op == "gte" and a < b):
+					return false
+			_:
+				return false
+	return true
+
 func _init() -> void:
 	var args := OS.get_cmdline_user_args()
 	if args.is_empty():
@@ -138,7 +170,11 @@ func _init() -> void:
 					if not declared_inputs.is_empty() and not declared_inputs.has(inp_id):
 						errors.append("系统实现未声明输入 %s" % inp_id)
 
-	var state: Dictionary = initial_state.duplicate(true)
+	var state: Dictionary = {}
+	var defaults = impl.get("initial_state", {})
+	if typeof(defaults) == TYPE_DICTIONARY:
+		state = defaults.duplicate(true)
+	state.merge(initial_state, true)
 	var emitted: Array = []
 	var transitions: Array = []
 	var raw_transitions = impl.get("transitions", [])
@@ -156,8 +192,7 @@ func _init() -> void:
 					continue
 				var act_input := str(act.get("input", ""))
 				var act_event := str(act.get("inject_event", ""))
-				if act.has("inject_event") and act_event != "":
-					emitted.append(act_event)
+				# Injected events stimulate on_event rules, never count as outputs.
 				for rule in transitions:
 					if typeof(rule) != TYPE_DICTIONARY:
 						continue
@@ -171,7 +206,7 @@ func _init() -> void:
 					var matched := true
 					if typeof(when_st) == TYPE_DICTIONARY:
 						for k in when_st.keys():
-							if not state.has(k) or state[k] != when_st[k]:
+							if not state.has(k) or not _matches(state[k], when_st[k]):
 								matched = false
 								break
 					if not matched:
@@ -207,7 +242,7 @@ func _init() -> void:
 	var expected_final = expect.get("final_state", {})
 	if typeof(expected_final) == TYPE_DICTIONARY:
 		for k in expected_final.keys():
-			if state.get(k) != expected_final[k]:
+			if not _equal(state.get(k), expected_final[k]):
 				errors.append("期望 %s=%s，实际=%s" % [str(k), JSON.stringify(expected_final[k]), JSON.stringify(state.get(k))])
 	var include_events = expect.get("events_include", [])
 	if typeof(include_events) == TYPE_ARRAY:
@@ -336,6 +371,16 @@ MAIN_GD_TEMPLATE = r'''extends Node2D
 var _title: String = "__TITLE__"
 var _modules: Array = []
 
+## 发布门真实入口契约：主场景根节点暴露可断言状态与核心交互驱动。
+## 生产者实现真实玩法时保留这两个接口：se_state 反映当前可观测状态
+## （终局为 "won"/"lost" 等终局值），se_drive(action) 执行命名核心交互。
+var se_state: String = "playing"
+
+func se_drive(action: String) -> void:
+	if action == "finish" and se_state == "playing":
+		se_state = "won"
+		queue_redraw()
+
 func _ready() -> void:
 	var cfg_path := "res://generated/modules_registry.json"
 	if FileAccess.file_exists(cfg_path):
@@ -350,6 +395,7 @@ func _draw() -> void:
 	var font := ThemeDB.fallback_font
 	draw_string(font, Vector2(48, 84), _title, HORIZONTAL_ALIGNMENT_LEFT, -1, 32, Color("#f3ede0"))
 	draw_string(font, Vector2(48, 128), "Godot 4 · GDScript · modules: %d" % _modules.size(), HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color("#c8a85a"))
+	draw_string(font, Vector2(48, 164), "state: %s" % se_state, HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color("#f3ede0"))
 '''
 
 MAIN_TSCN_TEMPLATE = r'''[gd_scene load_steps=2 format=3]
@@ -724,6 +770,7 @@ def _discover_godot_candidates() -> List[Path]:
                 Path("/snap/bin"),
                 Path("/opt"),
                 home / ".local" / "bin",
+                home / "workspace" / "tools" / "godot",
                 Path("/var/lib/flatpak/exports/bin"),
             ]
         )
@@ -841,14 +888,22 @@ def _find_godot_binary() -> str:
 
 
 def _harness_commands(godot_cmd: str, fps: Any = 60) -> Dict[str, str]:
-    """生成 Godot 4 CLI 命令：--no-header 确保脚本 stdout 为纯净 JSON，供执行层回放器解析。"""
+    """生成 Godot 4 CLI 命令：--no-header 确保脚本 stdout 为纯净 JSON，供执行层回放器解析。
+
+    命令必须与调用方 cwd 无关：scenario_replay 在工程根运行，而
+    INTEG.BUILD.SMOKE 见 game/package.json 会把 cwd 切进 game/。旧版
+    ``--path game`` 在后者拼出 game/game 必挂。``cd game || cd .`` 在
+    工程根进 game/、在 game/ 内原地不动（POSIX sh 与 cmd.exe 均支持
+    ``||``/``&&``），之后 ``--path .`` 恒指 Godot 工程根。
+    """
+    prefix = "cd game || cd . && "
     return {
-        "build": f"{godot_cmd} --headless --path game --editor --quit",
-        "unit_test": f"{godot_cmd} --headless --no-header --path game --script res://tools/run_unit_tests.gd",
-        "scenario_replay": f"{godot_cmd} --headless --no-header --path game --script res://tools/scenario_replay.gd -- {{scenario_file}}",
-        "perf_probe": f"{godot_cmd} --headless --no-header --path game --script res://tools/perf_probe.gd -- --fps {fps} --seconds 30",
-        "save_load_roundtrip": f"{godot_cmd} --headless --no-header --path game --script res://tools/save_load_check.gd",
-        "render_preview": f"{godot_cmd} --headless --no-header --path game --script res://tools/render_preview.gd -- {{asset_file}}",
+        "build": f"{prefix}{godot_cmd} --headless --path . --editor --quit",
+        "unit_test": f"{prefix}{godot_cmd} --headless --no-header --path . --script res://tools/run_unit_tests.gd",
+        "scenario_replay": f"{prefix}{godot_cmd} --headless --no-header --path . --script res://tools/scenario_replay.gd -- {{scenario_file}}",
+        "perf_probe": f"{prefix}{godot_cmd} --headless --no-header --path . --script res://tools/perf_probe.gd -- --fps {fps} --seconds 30",
+        "save_load_roundtrip": f"{prefix}{godot_cmd} --headless --no-header --path . --script res://tools/save_load_check.gd",
+        "render_preview": f"{prefix}{godot_cmd} --headless --no-header --path . --script res://tools/render_preview.gd -- {{asset_file}}",
     }
 
 
@@ -1424,8 +1479,14 @@ class Godot4Plugin(GameEnginePlugin):
             updated = False
             for key, value in fresh.items():
                 current = str(harness_cfg.get(key) or "").strip()
-                # 缺失时补齐；若此前仅用了占位命令 "godot" 而现已探测到真实路径，则升级为真实 CLI 路径
-                if not current or (current.startswith("godot ") and env.executable_path):
+                # 缺失时补齐；占位命令 "godot" 升级为真实 CLI 路径；
+                # 旧版 "--path game" 在 BUILD.SMOKE 的 game/ cwd 下拼出
+                # game/game 必挂，必须迁移到 cwd 无关的新命令。
+                if (
+                    not current
+                    or (current.startswith("godot ") and env.executable_path)
+                    or " --path game" in current
+                ):
                     harness_cfg[key] = value
                     updated = True
             if updated:
@@ -1439,6 +1500,12 @@ class Godot4Plugin(GameEnginePlugin):
             "主场景位于 game/scenes/，脚本位于 game/src/，使用 GDScript 4 语法与 Node2D/Control 场景树；"
             "系统数据保持 game/src/systems/<req>/<req>_system.json 的 JSON 数据驱动格式；"
             "不要产出 TypeScript/npm 构建链依赖（package.json 仅作元数据）；新增 .gd/.tscn 文件必须语法合法；"
+            "发布门真实入口契约（由有主场景写域的骨架与联调任务实现，SYS 只交付授权系统声明和域内测试）：主场景根节点脚本暴露 var se_state: String（当前可观测状态，"
+            "开局如 \"playing\"、终局为 \"won\"/\"lost\" 等终局值；或等价的 func se_get_state() -> String）与 "
+            "func se_drive(action: String) -> void（执行命名核心交互，如 \"finish\"/\"confirm\"/\"move_left\"，"
+            "必须驱动真实玩法逻辑使 se_state 随之变化，严禁只翻状态变量造假）；发布验收会无头导入工程、"
+            "实例化主场景、逐步断言 se_state 的输入前/后值并要求至少一个终局（win/loss）断言，"
+            "缺接口或状态不变化即阻止发布。骨架 main.gd 已含该接口示例，改玩法时保留并接真实逻辑。"
             "工程必须可直接用 Godot 4 编辑器打开并运行主场景；控制 Godot 编辑器的唯一通道是用户自行安装的 "
             "Godot AI MCP 插件（addons/godot_ai），本平台不会代为安装或配置 MCP，也不要在产物中写入 "
             "addons/godot_ai、_mcp_game_helper autoload 或 .mcp.json 配置；若用户未安装 MCP，则不能操作 Godot 编辑器。"

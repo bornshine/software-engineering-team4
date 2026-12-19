@@ -11,7 +11,7 @@ Strictly decoupled from L3 Execution Plane:
 """
 
 from __future__ import annotations
-from se_contracts.release_plan import publish_plan
+from se_contracts.release_plan import l3_task_edges, publish_plan, published_acceptance_evidence
 
 from collections import deque
 from functools import wraps
@@ -682,6 +682,7 @@ class OrchestratorEngine:
                 "qa_final_failure": conv_state.get("qa_final_failure"),
                 "qa_final": conv_state.get("qa_final"),
                 "l3_integration": conv_state.get("l3_integration"),
+                "l3_completion": conv_state.get("l3_completion"),
             }
 
     def is_mock_mode(self) -> bool:
@@ -760,7 +761,18 @@ class OrchestratorEngine:
             pilot_gate=self._pilot_gate_mode(),
         )
         if self.integration_owner == "execution":
-            plan["published_plan"] = publish_plan(session, plan)
+            # acceptance_basis 绑定检查注册表/check_config 与逐任务 AC/场景源；
+            # check_config 构建失败不阻断发布，basis 内显式记 unavailable 原因。
+            try:
+                check_config = build_project_check_config(
+                    session, b, self.config, self.base_dir)
+                check_config_error = None
+            except Exception as exc:
+                check_config, check_config_error = None, str(exc)
+            plan["published_plan"] = publish_plan(
+                session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])},
+                bundle=b, check_config=check_config,
+                check_config_error=check_config_error)
         state = {
             "project_id": session.project_id,
             "spec_version": session.spec_version,
@@ -1373,6 +1385,7 @@ class OrchestratorEngine:
                 "qa_final_failure": state.get("qa_final_failure"),
                 "qa_final": state.get("qa_final"),
                 "l3_integration": state.get("l3_integration"),
+                "l3_completion": state.get("l3_completion"),
                 "architecture": architecture_view,
                 "descoping": {
                     "summary": desc_state.get("summary"),
@@ -2495,7 +2508,15 @@ class OrchestratorEngine:
         authored: Dict[str, Dict[str, Any]] = {}
         while True:
             try:
-                return self._dispatch_ready_groups_locked(project_id, group_id=group_id, authored=authored)
+                result = self._dispatch_ready_groups_locked(project_id, group_id=group_id, authored=authored)
+                failures = [res["failure"] for res in authored.values() if "failure" in res]
+                if failures:
+                    result["scenario_authoring_errors"] = failures
+                    for failure in failures:
+                        result.setdefault("dispatch_blockers", {}).setdefault(
+                            failure["group_id"], {"stage": "scenario_authoring"}
+                        ).setdefault("failures", []).append(failure)
+                return result
             except _ScenarioAuthoringRequired as need:
                 self._author_scenarios_for_dispatch(need, authored)
 
@@ -2542,16 +2563,33 @@ class OrchestratorEngine:
             try:
                 for item in still_missing:
                     sc_errors: List[str] = []
-                    sc_specs, sc_rels = author_scenarios_for_sys(
-                        need.bundle,
-                        item["sys_item"],
-                        need.state_events,
-                        need.workspace,
-                        spec_version=need.spec_version,
-                        is_mock_mode=need.is_mock_mode,
-                        qa_config=need.qa_cfg,
-                        error_out=sc_errors,
-                    )
+                    try:
+                        sc_specs, sc_rels = author_scenarios_for_sys(
+                            need.bundle,
+                            item["sys_item"],
+                            need.state_events,
+                            need.workspace,
+                            spec_version=need.spec_version,
+                            is_mock_mode=need.is_mock_mode,
+                            qa_config=need.qa_cfg,
+                            error_out=sc_errors,
+                        )
+                    except Exception as exc:
+                        tid = item["task_id"]
+                        failure = {
+                            "group_id": item["group_id"],
+                            "task_id": tid,
+                            "req_id": item["req_id"],
+                            "spec_version": need.spec_version,
+                            "code": exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__,
+                            "message": exc.message if isinstance(exc, OrchestratorError) else str(exc),
+                            "errors": sc_errors,
+                        }
+                        authored[tid] = {"failure": failure}
+                        with self._lock:
+                            self._emit(self._load_session(project_id), "SCENARIO_AUTHOR_FAILED",
+                                       task_id=tid, payload=failure)
+                        continue
                     results.append(
                         {
                             "task_id": item["task_id"],
@@ -2661,6 +2699,7 @@ class OrchestratorEngine:
             if pilot_gate is not None and not pilot_gate.get("allowed"):
                 pilot_blocked_gids = {str(g) for g in (pilot_gate.get("blocked_groups") or [])}
 
+            blockers: Dict[str, Any] = {}
             candidates: List[Dict[str, Any]] = []
             for gid, entry in sorted(plan_groups.items()):
                 if group_id and gid != group_id:
@@ -2670,10 +2709,15 @@ class OrchestratorEngine:
                     # 不再走就绪/尝试次数检查，原样重送落盘的待发事件。
                     candidates.append(entry)
                     continue
+                # Failed tasks block their entire group for this invocation only.
+                if any("failure" in authored.get(tid, {}) for tid in entry["task_ids"]):
+                    continue
                 if gid in pilot_blocked_gids:
+                    blockers[gid] = {"stage": "pilot", "reason": pilot_gate.get("reason")}
                     # 扩面组在切片通过前不获得授权（不是隐藏：返回明确状态/停因）。
                     continue
                 if budget_blocked:
+                    blockers[gid] = {"stage": "budget", "reason": budget_reason}
                     continue
                 cur = state["dispatched"].get(gid)
                 if cur and cur.get("status") not in ("TECH_REJECTED", "REWORK_REQUESTED"):
@@ -2686,11 +2730,22 @@ class OrchestratorEngine:
                         and session.tasks[tid].attempts_failed >= max_attempts
                         for tid in (rework_ids or entry["task_ids"])
                     ):
+                        blockers[gid] = {"stage": "attempts", "limit": max_attempts,
+                                         "attempts": {t: session.tasks[t].attempts_failed for t in entry["task_ids"]}}
                         continue
                     candidates.append(entry)
+                else:
+                    blockers[gid] = {
+                        "stage": "readiness",
+                        "missing_active_groups": sorted(set(entry.get("depends_on", [])) - active_groups),
+                        "task_states": {t: session.tasks[t].state.value if t in session.tasks else "MISSING"
+                                        for t in entry["task_ids"]},
+                    }
 
             if not candidates:
                 result: Dict[str, Any] = {"dispatched_groups": []}
+                if blockers:
+                    result["dispatch_blockers"] = blockers
                 if pilot_gate is not None and not pilot_gate.get("allowed"):
                     result.update(
                         {
@@ -2750,6 +2805,7 @@ class OrchestratorEngine:
                         else:
                             missing_authoring.append(
                                 {
+                                    "group_id": entry["group_id"],
                                     "task_id": tid,
                                     "req_id": task.req_id,
                                     "sys_item": sys_item,
@@ -2774,13 +2830,38 @@ class OrchestratorEngine:
             budget_limited = budget_blocked
             budget_limit_reason = budget_reason if budget_blocked else ""
 
+            dispatch_errors = []
+
+            def send_pending(record):
+                pending = record["pending_event"]
+                try:
+                    self.channel.send_event(
+                        project_id, session.spec_version, "group_dispatched",
+                        pending["payload"], attachment=pending.get("attachment") or {},
+                        event_id=pending["event_id"], emitted_at=pending.get("emitted_at"),
+                    )
+                except Exception as exc:
+                    error = self.guard.redact_obj({
+                        "group_id": record["group_id"], "event_id": pending["event_id"],
+                        "authorization_id": record["authorization_id"], "at": utc_now_iso(),
+                        "code": getattr(exc, "code", type(exc).__name__),
+                        "message": str(exc)[:1000], "retryable": True,
+                        "http_status": exc.details.get("http_status") if isinstance(exc, OrchestratorError) else None,
+                    })
+                    record["last_dispatch_error"] = error
+                    dispatch_errors.append(error)
+                    self._save_e1_e8_state(project_id, state)
+                    self._emit(session, "E1_GROUP_DISPATCH_FAILED", payload=error)
+                    return False
+                record.pop("last_dispatch_error", None)
+                return True
+
             for idx, entry in enumerate(candidates):
                 if entry["group_id"] in pending_gids:
                     # 重送落盘的待发事件：复用事件 ID 与授权 ID，不重复预留预算。
                     # 执行层已接单时按 event_id/授权判重，未接单时正常建单。
                     gid = entry["group_id"]
                     rec = state["dispatched"][gid]
-                    pending = rec["pending_event"]
                     # v6.3 selective rework: a resent rework dispatch must not
                     # flip already-approved siblings back to RUNNING.
                     resent_rework_ids = set(rec.get("rework_task_ids") or [])
@@ -2789,15 +2870,8 @@ class OrchestratorEngine:
                             continue
                         if tid in session.tasks:
                             session.tasks[tid].state = TaskStatus.RUNNING
-                    self.channel.send_event(
-                        project_id,
-                        session.spec_version,
-                        "group_dispatched",
-                        pending["payload"],
-                        attachment=pending.get("attachment") or {},
-                        event_id=pending["event_id"],
-                        emitted_at=pending.get("emitted_at"),
-                    )
+                    if not send_pending(rec):
+                        continue
                     rec["status"] = "DISPATCHED"
                     rec.pop("pending_event", None)
                     rec["resent_at"] = utc_now_iso()
@@ -3002,15 +3076,8 @@ class OrchestratorEngine:
                 # 发送异常时无法区分「未送达」与「已接单但回包丢失」：
                 # 保留 DISPATCH_PENDING 与预算预留，下次派发原样重送，
                 # 不释放预留、不换新授权。
-                self.channel.send_event(
-                    project_id,
-                    session.spec_version,
-                    "group_dispatched",
-                    e1_payload,
-                    attachment=attachment,
-                    event_id=event_id,
-                    emitted_at=emitted_at,
-                )
+                if not send_pending(record):
+                    continue
                 record["status"] = "DISPATCHED"
                 record.pop("pending_event", None)
                 dispatched_ids.append(gid)
@@ -3025,8 +3092,12 @@ class OrchestratorEngine:
             self._save_e1_e8_state(project_id, state)
             self.store.save_session(session)
             result: Dict[str, Any] = {"dispatched_groups": dispatched_ids}
+            if blockers:
+                result["dispatch_blockers"] = blockers
+            if dispatch_errors:
+                result["dispatch_errors"] = dispatch_errors
             if budget_limited:
-                result.update({"budget_limited": True, "reason": budget_limit_reason})
+                result.update({"budget_limited": True, "budget_reason": budget_limit_reason, "reason": budget_limit_reason})
             if pilot_gate is not None and not pilot_gate.get("allowed"):
                 result["status"] = pilot_gate.get("status")
                 result["reason"] = pilot_gate.get("reason")
@@ -3269,16 +3340,190 @@ class OrchestratorEngine:
             self._save_e1_e8_state(project_id, state)
             return result
 
+    def _project_l3_completion(
+        self, project_id: str, session: SessionState, state: Dict[str, Any],
+        integration: Dict[str, Any], qa: Optional[Dict[str, Any]],
+        summary: Dict[str, Any], now_iso: str,
+    ) -> Dict[str, Any]:
+        """把 L3 完成态投影回 L2（只读投影 + 报告引用，L3 报告为完成权威）。"""
+        integ_state = str(integration.get("state") or "")
+        target = (ProjectState.RELEASED if integ_state == "RELEASED"
+                  else ProjectState.AWAITING_RELEASE)
+        delivery = integration.get("final_delivery") \
+            if isinstance(integration.get("final_delivery"), dict) else {}
+        full_report = delivery.get("qa_final_report") \
+            if isinstance(delivery.get("qa_final_report"), dict) else {}
+        qa = qa or {}
+        head_commit = qa.get("head_commit") or full_report.get("head_commit") \
+            or integration.get("head_commit")
+        head_tree = qa.get("head_tree") or full_report.get("head_tree") \
+            or integration.get("head_tree")
+        evidence = full_report.get("acceptance_evidence") \
+            if isinstance(full_report.get("acceptance_evidence"), dict) else {}
+        acceptance_evidence = {
+            "plan_sha256": qa.get("plan_sha256") or full_report.get("plan_sha256")
+                           or evidence.get("plan_sha256"),
+            "acceptance_basis_sha256": qa.get("acceptance_basis_sha256")
+                or full_report.get("acceptance_basis_sha256")
+                or evidence.get("acceptance_basis_sha256"),
+            "check_config_sha256": qa.get("check_config_sha256")
+                or evidence.get("check_config_sha256"),
+            "check_version": qa.get("check_version") or full_report.get("check_version")
+                             or evidence.get("check_version"),
+            "legacy_plan": evidence.get("legacy_plan"),
+        }
+        local_evidence = published_acceptance_evidence(
+            ((state.get("plan") or {}).get("published_plan")))
+        if local_evidence:
+            acceptance_evidence["local_plan_sha256"] = local_evidence.get("plan_sha256")
+            acceptance_evidence["local_acceptance_basis_sha256"] = \
+                local_evidence.get("acceptance_basis_sha256")
+            acceptance_evidence["acceptance_basis_matches_local_plan"] = bool(
+                acceptance_evidence["acceptance_basis_sha256"]
+                and acceptance_evidence["acceptance_basis_sha256"]
+                == local_evidence.get("acceptance_basis_sha256"))
+        dedup = stable_json_sha256({
+            "state": integ_state, "head_commit": head_commit, "head_tree": head_tree,
+            "verified_at": qa.get("verified_at") or full_report.get("verified_at"),
+            "rework_generation": qa.get("rework_generation")
+                                 if qa.get("rework_generation") is not None
+                                 else full_report.get("rework_generation"),
+            "release_tag": delivery.get("release_tag"),
+            "acceptance_basis_sha256": acceptance_evidence["acceptance_basis_sha256"],
+        })
+        previous = state.get("l3_completion") \
+            if isinstance(state.get("l3_completion"), dict) else {}
+        if previous.get("dedup") == dedup and session.project_state == target:
+            state["l3_integration"] = {**summary, "qa_final_passed": True,
+                                       "completion_projected": True}
+            return {"changed": False, "failed": False, "completed": True,
+                    "state": integ_state, "qa_final_passed": True,
+                    "project_state": session.project_state.value, "dedup": dedup}
+        eligible = (ProjectState.RUNNING, ProjectState.PAUSED, ProjectState.QA_FAILED,
+                    ProjectState.AWAITING_RELEASE, ProjectState.RELEASED)
+        ignored_reason = None
+        if session.project_state not in eligible:
+            # 人工终态/增量中（BLOCKED/APPLYING_DELTA 等）：只记录投影不抢状态。
+            ignored_reason = "l2_state_" + session.project_state.value
+        elif session.project_state == ProjectState.RELEASED and target != ProjectState.RELEASED:
+            ignored_reason = "l2_already_released"
+        report_payload = {
+            **full_report,
+            "schema_version": full_report.get("schema_version") or qa.get("schema_version"),
+            "project_id": project_id,
+            "spec_version": session.spec_version,
+            "head_commit": head_commit,
+            "head_tree": head_tree,
+            "passed": True,
+            "release_eligible": qa.get("release_eligible",
+                                       full_report.get("release_eligible")),
+            "verification_mode": qa.get("verification_mode")
+                                 or full_report.get("verification_mode"),
+            "blocking_reasons": list(qa.get("blocking_reasons")
+                                     or full_report.get("blocking_reasons") or []),
+            "release_blockers": list(qa.get("release_blockers")
+                                     or full_report.get("release_blockers") or []),
+            "verified_at": qa.get("verified_at") or full_report.get("verified_at"),
+            "source": "l3_execution_snapshot",
+            "integration_state": integ_state,
+            "release_tag": delivery.get("release_tag"),
+            "acceptance_evidence": acceptance_evidence,
+            "acceptance_basis_sha256": acceptance_evidence["acceptance_basis_sha256"],
+            "plan_sha256": acceptance_evidence["plan_sha256"],
+        }
+        report_ref = self.store.write_evidence_json(
+            project_id, "QA_FINAL_REPORT",
+            f"qa_final_{session.spec_version}.json", report_payload)
+        projection: Dict[str, Any] = {
+            "passed": True,
+            "completed": True,
+            "source": "l3_execution_snapshot",
+            "integration_state": integ_state,
+            "project_state": target.value if not ignored_reason
+                             else session.project_state.value,
+            "report_ref": report_ref,
+            "head_commit": head_commit,
+            "head_tree": head_tree,
+            "verified_at": report_payload["verified_at"],
+            "rework_generation": qa.get("rework_generation")
+                                 if qa.get("rework_generation") is not None
+                                 else full_report.get("rework_generation"),
+            "release_tag": delivery.get("release_tag"),
+            "acceptance_evidence": acceptance_evidence,
+            "acceptance_basis_sha256": acceptance_evidence["acceptance_basis_sha256"],
+            "plan_sha256": acceptance_evidence["plan_sha256"],
+            "dedup": dedup,
+            "synced_at": now_iso,
+        }
+        if ignored_reason:
+            projection["ignored_reason"] = ignored_reason
+        state["l3_completion"] = projection
+        state["qa_final"] = {**projection, "blocking_reasons": []}
+        state["l3_integration"] = {**summary, "qa_final_passed": True,
+                                   "completion_projected": not ignored_reason,
+                                   "l3_completion": projection}
+        if ignored_reason:
+            self._save_e1_e8_state(project_id, state)
+            return {"changed": False, "failed": False, "completed": True,
+                    "state": integ_state, "qa_final_passed": True,
+                    "project_state": session.project_state.value,
+                    "ignored_reason": ignored_reason, "dedup": dedup}
+        state.pop("qa_final_failure", None)
+        # 状态链逐级走 FSM：PAUSED->RUNNING->AWAITING_RELEASE->RELEASED。
+        chain = []
+        if session.project_state == ProjectState.PAUSED:
+            chain.append(ProjectState.RUNNING)
+        if target in (ProjectState.AWAITING_RELEASE, ProjectState.RELEASED) \
+                and session.project_state != ProjectState.AWAITING_RELEASE \
+                and session.project_state != ProjectState.RELEASED:
+            chain.append(ProjectState.AWAITING_RELEASE)
+        if target == ProjectState.RELEASED \
+                and session.project_state != ProjectState.RELEASED:
+            chain.append(ProjectState.RELEASED)
+        for step in chain:
+            session.project_state = transition_project_state(session.project_state, step)
+        qa_task = session.tasks.get("QA-FINAL")
+        if qa_task is not None:
+            qa_task.state = TaskStatus.SUCCEEDED
+            if head_commit:
+                qa_task.last_commit = head_commit
+        session.qa_final_report_ref = report_ref
+        self.store.save_session(session)
+        self._save_e1_e8_state(project_id, state)
+        self._emit(session, "QA_FINAL_PASSED", task_id="QA-FINAL", payload={
+            "passed": True, "source": "l3_execution_snapshot",
+            "integration_state": integ_state,
+            "project_state": session.project_state.value,
+            "report_ref": report_ref, "head_commit": head_commit,
+            "acceptance_basis_sha256": acceptance_evidence["acceptance_basis_sha256"],
+            "plan_sha256": acceptance_evidence["plan_sha256"],
+        })
+        self._emit(session, "PROJECT_STATE_CHANGED", payload={
+            "project_state": session.project_state.value,
+            "reason": "l3_qa_final_passed" if target == ProjectState.AWAITING_RELEASE
+                      else "l3_released",
+            "source": "l3_execution_snapshot",
+        })
+        return {"changed": True, "failed": False, "completed": True,
+                "state": integ_state, "qa_final_passed": True,
+                "project_state": session.project_state.value,
+                "report_ref": report_ref, "dedup": dedup}
+
     def _sync_l3_integration_qa_state(
         self, project_id: str, session: SessionState, state: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
-        """L2-6: integration_owner=execution 时把 L3 终检（总体验收前 QA-FINAL）失败同步为 L2 的 QA_FAILED。
+        """L2-6 + P0 完成权威: integration_owner=execution 时以 L3 终检报告为准同步 L2 状态。
 
         仅 HTTP 通道提供只读快照；InMemory/不可达/旧执行层一律静默跳过（返回 None），
-        不改变 sync 的既有结果。L3 的 QA-FINAL FAILED 会回流 COLLECTING/REWORK，本方法据此把
-        L2 从 RUNNING/PAUSED 转入 QA_FAILED，记录失败原因并产生人工升级事件（无需改 execution_plane）。
-        同一失败（dedup 相同）只升级一次；人工 resume/G2 之后针对该失败记为已确认（ack），
-        直到 L3 出现新的终检失败轮次才会再次触发。
+        不改变 sync 的既有结果。失败：L3 QA-FINAL FAILED 回流 COLLECTING/REWORK 时把
+        L2 从 RUNNING/PAUSED 转入 QA_FAILED 并产生人工升级事件；同一失败（dedup 相同）
+        只升级一次，人工 resume/G2 后记为已确认（ack），新失败轮次才再触发。
+        完成：L3 passed 且进入 AWAITING_TOTAL_ACCEPTANCE 时把 L2 投影为
+        AWAITING_RELEASE，L3 RELEASED 时投影为 RELEASED，并保存只读完成投影
+        （state["l3_completion"]）与 QA-FINAL 报告引用（evidence 文件 +
+        session.qa_final_report_ref），含 acceptance_basis 证据与本地发布计划
+        的一致性标记——正式路径不再等待 legacy run_qa_final 的 AWAITING_RELEASE。
+        仅 passed=True 但 L3 仍 COLLECTING（未达完成态）不投影，避免假完成。
         """
         request = getattr(self.channel, "_request", None)
         if not callable(request) or getattr(self.channel, "mode", "") != "http":
@@ -3310,6 +3555,12 @@ class OrchestratorEngine:
             "spec_version": session.spec_version,
         }
         if qa is None or qa.get("passed") is not False:
+            # P0 完成态回写：passed + L3 完成态（待总验收/已发布）才投影，
+            # 单纯 passed 但仍 COLLECTING 保持旧行为（不假完成）。
+            if integ_state in ("AWAITING_TOTAL_ACCEPTANCE", "RELEASED") and (
+                    qa is None or qa.get("passed") is True):
+                return self._project_l3_completion(
+                    project_id, session, state, integration, qa, summary, now_iso)
             state["l3_integration"] = {
                 **summary,
                 "qa_final_passed": qa.get("passed") if isinstance(qa, dict) else None,
@@ -3853,9 +4104,28 @@ class OrchestratorEngine:
                 pending = state["pending_deliveries"].get(group_id)
                 if not pending:
                     delegation = self._delegation_config()
-                    if delegation["mode"] != "delegated" or delegation["l2_keeps_e8_gate"]:
+                    if delegation["mode"] != "delegated":
+                        # 旧式 E8 接收才受 integration_owner 门禁；委托模式下
+                        # pending 为空只是「回执尚未同步到 L2」（总合流未合流/
+                        # 被拒时执行层不发 task_package_delivered），与
+                        # l2_keeps_e8_gate 无关（该开关只决定无回执时能否走
+                        # L2 旧门兜底，且仅 owner=orchestrator 时成立）。
+                        # 此前默认 l2_keeps_e8_gate=True 会在此误报旧路径禁用，
+                        # 掩盖总合流拒收的真实原因。
                         self._require_legacy_integration_owner("receive_e8_package", group_id)
-                    raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未收到 E8 交付包。")
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT",
+                        f"执行组 {group_id} 尚未收到 E8 交付包：pending_deliveries 为空，"
+                        "委托回执未同步到 L2（先 sync_execution；若总合流已拒收，"
+                        "执行层不会发出 task_package_delivered，需先走返工/裁决）。",
+                        {
+                            "group_id": group_id,
+                            "integration_owner": self.integration_owner,
+                            "delegation_mode": delegation["mode"],
+                            "l2_keeps_e8_gate": delegation["l2_keeps_e8_gate"],
+                            "pending_deliveries": sorted(state["pending_deliveries"].keys()),
+                        },
+                    )
                 delivery_payload = pending["delivery_payload"]
                 artifacts = pending["artifacts"]
             if not isinstance(delivery_payload, dict) or not isinstance(artifacts, dict):
@@ -4427,6 +4697,9 @@ class OrchestratorEngine:
             rec for rec in l1_rep.check_records if str(rec.check_id).endswith("SCENARIO.REPLAY")
         ]
         for rec in scenario_records:
+            if rec.result == "NOT_APPLICABLE":
+                verification_notes.append(f"scenario_replay_not_applicable:{rec.check_id}")
+                continue
             if rec.run_mode != "REAL" or rec.result != "PASS":
                 _mark_mock_only(
                     f"scenario_replay_not_real:{rec.check_id}:{rec.result}/{rec.run_mode}"

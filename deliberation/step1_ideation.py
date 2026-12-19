@@ -394,6 +394,14 @@ def draw_and_screen_pillar_cards(
         }
         resp = adapter.invoke("step1_draw_card", sys_prompt, payload)
         if not resp.ok:
+            # 单个发牌手通道失败（如上游 403/断连）时换池内其他模型补抽，
+            # 不让一家通道拖死整轮抽卡；全部失败才报错。
+            for alt in pool:
+                if alt is adapter:
+                    continue
+                resp = alt.invoke("step1_draw_card", sys_prompt, payload)
+                if resp.ok:
+                    return _build_idea_card(idx, angle, alt, resp.payload)
             raise DeliberationError("ERR_STEP1_DRAW_FAILED", resp.error_message)
         return _build_idea_card(idx, angle, adapter, resp.payload)
 

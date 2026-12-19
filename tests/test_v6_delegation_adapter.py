@@ -3,7 +3,7 @@
 覆盖：E1 四字段解析/保存、plan v3 manifest 容忍、target_branch 硬边界
 （未显式配置 bornshinenew 拒绝 delegated 回退 legacy、绝不直合 main）、
 substeps/acceptance_focus/quality tier 进提示（TECH 骨架优先）、契约
-符号护栏、xintegr checks 确定性执行（不可执行走 REWORK 不填 PASS）、
+符号护栏、xintegr checks 确定性执行（自由文本转审阅）、
 合流后 merge_audit_receipt + verification_evidence 生成与上报时序、
 非法回执拒绝、旧 E1 无 directive 不受影响。
 
@@ -182,10 +182,10 @@ class TestAdapterUnits(unittest.TestCase):
             v6, candidate_paths={"EVT_BREAK_CURSE": ["contracts/state_events.json"]},
             base_symbols={"EVT_BREAK_CURSE"}, group_task_ids=["TECH-001"])
         self.assertTrue(guard_ok["passed"])
-        # 不可执行的自由文本 xintegr -> FAIL 且 executable=False
+        # 不可执行的自由文本 xintegr -> REVIEW_REQUIRED 且 executable=False
         bad = evaluate_xintegr_check("联调时看看感觉对不对", root=ROOT,
                                      candidate_paths={})
-        self.assertEqual(bad["status"], "FAIL")
+        self.assertEqual(bad["status"], "REVIEW_REQUIRED")
         self.assertFalse(bad["executable"])
         good = evaluate_xintegr_check(
             "EVT_BREAK_CURSE 联调", root=ROOT,
@@ -431,9 +431,23 @@ class TestV6SelfCheckBlocksMerge(DirectMergerFixture):
         self.assertEqual(evidence.get("delegation_error"), "REWORK_NEEDED")
         self.assertNotIn("merge_audit_receipt", _as_dict(receipt))
 
-    def test_unexecutable_xintegr_check_rejected_rework(self):
+    def test_free_text_is_review_only(self):
+        note = "联调时人工看看跨模块感觉是否顺畅"
         pkg = self._boot_pkg_with_v6(make_directives(
-            xintegr_checks=["联调时人工看看跨模块感觉是否顺畅"]))
+            xintegr_checks=[note, "EVT_BREAK_CURSE"]))
+        receipt = self.driver.merge(pkg)
+        self.assertEqual(_status(receipt), "MERGED", _as_dict(receipt))
+        evidence = _get(receipt, "verification_evidence")
+        review, executed = evidence["xintegr"]
+        self.assertEqual(review["name"], note)
+        self.assertEqual(review["review_target"], "QA-FINAL")
+        self.assertEqual(review["status"], "REVIEW_REQUIRED")
+        self.assertEqual(executed["status"], "PASS")
+        self.assertNotIn(review["check_id"], [c["name"] for c in evidence["checks"]])
+
+    def test_executable_xintegr_failure_still_reworks(self):
+        pkg = self._boot_pkg_with_v6(make_directives(
+            xintegr_checks=["联调时人工看看跨模块感觉是否顺畅", "EVT_MISSING_TEST"]))
         receipt = self.driver.merge(pkg)
         self.assertEqual(_status(receipt), "REJECTED", _as_dict(receipt))
         failure = _get(receipt, "failure") or {}

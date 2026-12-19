@@ -29,6 +29,7 @@ from orchestrator.delegation_contract import (
 )
 from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
+from se_contracts.schemas import OrchestratorError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_V1 = REPO_ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -340,6 +341,20 @@ class TestDelegatedE8Engine(unittest.TestCase):
         failure = receipt.get("failure") or {}
         self.assertEqual(failure.get("code"), "DELEGATED_RECEIPT_INVALID")
         self.assertIn("Git 核验失败", str(failure.get("detail")))
+
+    def test_receive_without_pending_delivery_is_conflict_not_legacy_disabled(self) -> None:
+        # fullchain14 回归：owner=execution、委托模式、l2_keeps_e8_gate
+        # 取默认值 True 时，pending 为空（总合流拒收未发回执）曾误报
+        # ERR_INTEGRATION_OWNER_DISABLED「旧路径已禁用」，掩盖真实原因。
+        eng, ch = self._new_engine()  # 不传 l2_keeps_e8_gate -> 默认 True
+        self.assertEqual(eng.integration_owner, "execution")
+        self.assertTrue(eng._delegation_config()["l2_keeps_e8_gate"])
+        multi = self._bootstrap_dispatch(eng, ch)
+        with self.assertRaises(OrchestratorError) as ctx:
+            eng.receive_e8_package(PROJECT, multi["group_id"])
+        self.assertEqual(ctx.exception.code, "ERR_EXEC_CONFLICT")
+        self.assertIn("pending_deliveries", ctx.exception.message)
+        self.assertEqual(ctx.exception.details.get("delegation_mode"), "delegated")
 
     def test_missing_receipt_is_rejected_when_l2_gate_disabled(self) -> None:
         eng, ch = self._new_engine(l2_keeps_e8_gate=False)

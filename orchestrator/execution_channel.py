@@ -542,8 +542,8 @@ class HttpExecutionChannel(ExecutionChannel):
                         time.sleep(delay)
                     continue
                 if isinstance(message, str) and message:
-                    raise OrchestratorError("ERR_EXEC_CONFLICT", message) from exc
-                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}") from exc
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", message, {"http_status": exc.code}) from exc
+                raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行层 HTTP 请求失败: {exc.code}", {"http_status": exc.code}) from exc
             except (URLError, TimeoutError, ConnectionError) as exc:
                 last_exc = exc
                 if attempt < self.request_attempts - 1:

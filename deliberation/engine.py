@@ -27,6 +27,7 @@ from .schemas import (
     PillarName,
     Step0FormInput,
     Step0Boundary,
+    AuditIssue,
     Step4AuditReport,
     Step2State,
     SystemNodeFill,
@@ -84,8 +85,8 @@ def _default_canon_for_project(project_id: str, seed_idea: str) -> List[CanonFac
         CanonFactEntry(
             canon_id="CANON-CORE-01",
             category="world_rule",
-            name="核心代价守恒",
-            immutable_facts=[f"围绕「{clean_seed}」，任何高收益捷径必伴随不可逆的可观测代价。"],
+            name="种子核心不变量",
+            immutable_facts=[f"围绕「{clean_seed}」，核心体验、胜负条件与范围边界以种子定义为准；不得派生与种子冲突的失败、代价或额外系统。"],
         )
     ]
 
@@ -1956,8 +1957,26 @@ class DeliberationEngine:
 
         return self.step4_run_audit(project_id)
 
+    # 4A 机械类 issue：由占位词清洗/req_id 去重/Canon 模板对齐等机械手段处理，不走语义修复
+    _STEP4_MECHANICAL_CODES = frozenset(
+        {
+            "DUPLICATE_REQ_ID",
+            "CANON_RULE_MISMATCH",
+            "CANON_CONTRADICTS_SEED",
+            "UNDECLARED_STATE_REF",
+            "UNDECLARED_EVENT_REF",
+            "UNDECLARED_CANON_REF",
+            "MISSING_UNDERSTANDING_ECHO",
+        }
+    )
+
+    @classmethod
+    def _step4_semantic_fixable(cls, issue: AuditIssue) -> bool:
+        """语义类可修复 issue：非机械类且体检员给出了明确改写方向。"""
+        return issue.code not in cls._STEP4_MECHANICAL_CODES and bool((issue.suggested_fix or "").strip())
+
     def step4_auto_fix(self, project_id: str, *, stream_id: Optional[str] = None) -> Tuple[DeliberationSession, Step4AuditReport]:
-        """针对 Step 4 体检红灯问题执行一键自动修复并重检（受 2 轮熔断保护，绝不让用户卡死在体检页）。"""
+        """针对 Step 4 体检红灯问题执行一键自动修复并重检（机械清洗 + 语义修复；熔断后仍有可修复项时放宽至 max_rounds+3 硬顶）。"""
         from .step2_skeleton import clamp_pacing_budget
         from .step4_auditor import HOW_BLACKLIST_RE, PLACEHOLDER_RE
 
@@ -1967,7 +1986,16 @@ class DeliberationEngine:
             session = self.get_session(project_id)
             if session.boundary is None or session.step2.frozen_skeleton is None:
                 raise DeliberationError("ERR_STEP4_NOT_READY", "缺少冻结骨架，无法自动修复。")
-            if session.step4_reports and (session.step4_reports[-1].passed or session.step4_reports[-1].fuse_tripped_for_human):
+            _last = session.step4_reports[-1] if session.step4_reports else None
+            _fixable = bool(
+                _last
+                and any(
+                    i.code in ("DUPLICATE_REQ_ID", "CANON_RULE_MISMATCH", "CANON_CONTRADICTS_SEED")
+                    or self._step4_semantic_fixable(i)
+                    for i in _last.issues
+                )
+            )
+            if session.step4_reports and (session.step4_reports[-1].passed or (session.step4_reports[-1].fuse_tripped_for_human and not _fixable)):
                 session.stage = DeliberationStage.STEP5_AWAITING_SIGNOFF
                 self._save_session(session)
                 return session, session.step4_reports[-1]
@@ -1975,11 +2003,14 @@ class DeliberationEngine:
             policy = self.config.get("policy", {})
             max_rounds = int(policy.get("max_step4_patch_rounds", 2))
             if session.step4_patch_rounds >= max_rounds:
-                if session.step4_reports:
-                    session.step4_reports[-1].fuse_tripped_for_human = True
-                session.stage = DeliberationStage.STEP5_AWAITING_SIGNOFF
-                self._save_session(session)
-                return session, session.step4_reports[-1]
+                # 熔断放宽：仍有可修复 issue 时不直接交人，允许继续修补，硬顶 max_rounds+3 防死循环
+                if not (_fixable and session.step4_patch_rounds < max_rounds + 3):
+                    if session.step4_reports:
+                        session.step4_reports[-1].fuse_tripped_for_human = True
+                    session.stage = DeliberationStage.STEP5_AWAITING_SIGNOFF
+                    self._save_session(session)
+                    return session, session.step4_reports[-1]
+            _semantic_issues = [i for i in _last.issues if self._step4_semantic_fixable(i)] if _last else []
             base_token = self._session_token(session)
             candidate = session.model_copy(deep=True)
 
@@ -2045,6 +2076,42 @@ class DeliberationEngine:
                     item.acceptance_criteria = cleaned_ac
                     fixes_applied += 1
 
+        # 2.5 重复 req_id 去重（多 SYS 的 common_deliverables 常撞号）+ 模板 Canon 与种子对齐
+        _seen_req = set()
+        for sf in candidate.step3.system_fills.values():
+            for item in list(sf.common_deliverables) + [sf.system_deliverable]:
+                rid = str(getattr(item, "req_id", "") or "")
+                if rid and rid in _seen_req:
+                    base_rid = rid
+                    n = 2
+                    while f"{base_rid}-{n}" in _seen_req:
+                        n += 1
+                    item.req_id = f"{base_rid}-{n}"
+                    fixes_applied += 1
+                    rid = item.req_id
+                if rid:
+                    _seen_req.add(rid)
+        for wf in candidate.step3.world_fills.values():
+            for item in wf.deliverables:
+                rid = str(getattr(item, "req_id", "") or "")
+                if rid and rid in _seen_req:
+                    n = 2
+                    while f"{rid}-{n}" in _seen_req:
+                        n += 1
+                    item.req_id = f"{rid}-{n}"
+                    fixes_applied += 1
+                    rid = item.req_id
+                if rid:
+                    _seen_req.add(rid)
+        for entry in candidate.canon_entries:
+            facts = " ".join(entry.immutable_facts or [])
+            if "高收益捷径" in facts or "代价守恒" in (entry.name or ""):
+                entry.name = "种子核心不变量"
+                entry.immutable_facts = [
+                    "核心体验、胜负条件与范围边界以种子定义为准；不得派生与种子冲突的失败、代价或额外系统。"
+                ]
+                fixes_applied += 1
+
         # 3. 节奏与前 5 分钟概念预算校准
         clamp_pacing_budget(
             candidate.step2.frozen_skeleton,
@@ -2058,6 +2125,14 @@ class DeliberationEngine:
         for d, echo in candidate.step3.understanding_echoes.items():
             if d in candidate.step3.reduced_requirements:
                 candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
+
+        # 4. 语义修复：lead_designer 针对体验类 issue（ECHO_CANON_DRIFT 等）产出 echo/canon 补丁。
+        # 顺序说明：必须放在 generate_whole_table_echoes 之后——该函数会让四工种 specialist
+        # 重新生成全部 understanding_echoes，若语义补丁在此之前应用会被整表复述整盘覆盖；
+        # 在此之后应用，并在补丁内部把改过的 echo 同步回 reduced_requirements[d]["understanding_echo"]，
+        # 保证落盘两处一致、复检看到的是修复后的文本。任何失败都不抛错，仅保留机械修复结果。
+        if _semantic_issues:
+            fixes_applied += self._apply_step4_semantic_fix(candidate, _semantic_issues, emit)
         self._validate_session(candidate)
 
         with self._lock:
@@ -2071,6 +2146,93 @@ class DeliberationEngine:
             self._save_session(candidate)
         safe_emit(emit, "lead_designer", "", kind="message", step="step4", text=f"已完成 {fixes_applied} 处自动化完善，交由体检员复检！", tag="修补完成")
         return self.step4_run_audit(project_id, stream_id=stream_id)
+
+    def _apply_step4_semantic_fix(
+        self,
+        candidate: DeliberationSession,
+        semantic_issues: List[AuditIssue],
+        emit: Optional[LiveEmitter],
+    ) -> int:
+        """调用 lead_designer 对语义类 issue 产出 JSON 补丁并应用。
+
+        只改 issue 指向的对象（understanding_echoes 的 summary / canon_entries 的 immutable_facts），
+        严格按 suggested_fix 方向、与边界种子对齐。模型失败或补丁解析失败时不抛错，
+        返回已应用补丁数（0 表示仅保留机械修复结果）。
+        """
+        try:
+            adp = self.registry.get("lead_designer")
+            safe_emit(emit, "lead_designer", adp, kind="typing", step="step4", text="正在按体检意见改写理解复述与 Canon 表述…")
+            resp = adp.invoke(
+                "step4_semantic_fix",
+                (
+                    "你是主策划，负责按体检员意见做最小化语义修复。"
+                    "逐条对照 issues 的 suggested_fix 改写方向，只修改 issue 指向的对象："
+                    "understanding_echoes 中对应工种的 summary，或 canon_entries 中对应 canon 的 immutable_facts。"
+                    "所有改写必须与 seed_idea 严格对齐，不得派生种子中不存在的功能、系统或情绪误导。"
+                    "未提及的工种与 canon 一律不要出现在补丁里。"
+                    '严格只输出一个合法 JSON 对象：{"echo_summaries": {discipline: 新summary}, '
+                    '"canon_facts": {canon_id: [facts]}}；无需修改的键省略，全部无需修改时输出空对象。'
+                ),
+                {
+                    "project_id": candidate.boundary.project_id if candidate.boundary else "",
+                    "seed_idea": candidate.boundary.seed_idea if candidate.boundary else "",
+                    "issues": [
+                        {
+                            "code": i.code,
+                            "severity": i.severity,
+                            "target_tree_path": i.target_tree_path,
+                            "message": i.message,
+                            "suggested_fix": i.suggested_fix,
+                        }
+                        for i in semantic_issues
+                    ],
+                    "understanding_echoes": {
+                        str(k): v.model_dump(mode="json") for k, v in candidate.step3.understanding_echoes.items()
+                    },
+                    "canon_entries": [c.model_dump(mode="json") for c in candidate.canon_entries],
+                },
+            )
+            if not resp.ok:
+                return 0
+            patch = resp.payload if isinstance(resp.payload, dict) else {}
+            applied = 0
+            echo_summaries = patch.get("echo_summaries")
+            if isinstance(echo_summaries, dict):
+                for disc, new_summary in echo_summaries.items():
+                    echo = candidate.step3.understanding_echoes.get(disc)
+                    if echo is None or not isinstance(new_summary, str) or not new_summary.strip():
+                        continue
+                    echo.summary = new_summary.strip()
+                    # generate_whole_table_echoes 已先行整表重写 echoes，补丁在其后应用，
+                    # 这里必须把改过的 echo 同步回 reduced_requirements，避免两处不一致
+                    if disc in candidate.step3.reduced_requirements:
+                        candidate.step3.reduced_requirements[disc]["understanding_echo"] = echo.model_dump(mode="json")
+                    applied += 1
+            canon_facts = patch.get("canon_facts")
+            if isinstance(canon_facts, dict):
+                for canon_id, facts in canon_facts.items():
+                    entry = next((c for c in candidate.canon_entries if c.canon_id == canon_id), None)
+                    if entry is None or not isinstance(facts, list):
+                        continue
+                    cleaned = [str(f).strip() for f in facts if str(f).strip()]
+                    if not cleaned:
+                        continue
+                    entry.immutable_facts = cleaned
+                    applied += 1
+            if applied:
+                safe_emit(
+                    emit,
+                    "lead_designer",
+                    adp,
+                    kind="message",
+                    step="step4",
+                    text=f"已按体检意见完成 {applied} 处语义改写（理解复述 / Canon 对齐种子）。",
+                    tag="语义修复",
+                )
+            return applied
+        except Exception:
+            # 语义修复是增强手段：任何异常都不阻断主流程，保留机械修复结果
+            return 0
 
     # ------------------------------------------------------------------
     # Step 5 · 导演终审首屏 / 采纳 GOLDEN_SPARK / 冻结签发交接包

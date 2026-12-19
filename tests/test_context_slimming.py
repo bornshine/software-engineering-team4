@@ -399,6 +399,36 @@ class ContextSlimmingTest(unittest.TestCase):
                     # NAR/ART/AUD 要写文案与美术/音频意图，散文释义必须保留
                     self.assertTrue(contract["states"][0].get("meaning"))
 
+    def test_audio_binding_example_and_review_share_contract(self) -> None:
+        from execution_plane.service import _audio_prompt
+
+        original = copy.deepcopy(self.session.asset_schemas.schemas)
+        ctx = pack_task_context(self.session, self.bundle, self.aud)
+        self.assertEqual(self.session.asset_schemas.schemas, original)
+        schema = ctx["asset_schema"]
+        self.assertIn("intent", schema["optional"])
+        rule = ctx["output_contract"]["audio_binding_rule"]
+        example = json.loads(rule[rule.index("{"):])
+        interval = example["binds"]["state_range"]
+        self.assertEqual(set(interval), set(schema["binds_one_of"]["state_range"]))
+        self.assertIs(type(interval["min"]), int)
+        self.assertIs(type(interval["max"]), int)
+        self.assertLess(interval["min"], interval["max"])
+        self.assertIn("频率", example["intent"])
+        self.assertIn("线性降至", example["intent"])
+        self.assertIn("binds.event_trigger.event_id", rule)
+        self.assertIn(rule, _audio_prompt(ctx))
+        review = _audio_prompt(ctx, review=True)
+        self.assertIn(rule, review)
+        self.assertIn("不得要求规格外字段", review)
+
+    def test_audio_prompt_is_scoped_to_audio(self) -> None:
+        from execution_plane.service import _audio_prompt
+
+        for ctx in ({}, pack_task_context(self.session, self.bundle, self.art)):
+            self.assertEqual(_audio_prompt(ctx), "")
+            self.assertEqual(_audio_prompt(ctx, review=True), "")
+
     def test_04_nar_art_aud_keep_their_requirement_entries(self) -> None:
         for task, expected_req in ((self.nar, "NAR-001"), (self.art, "ART-001"), (self.aud, "AUD-001")):
             with self.subTest(kind=task.kind.value):

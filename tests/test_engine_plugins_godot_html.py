@@ -784,11 +784,15 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
                 {
                     "req_id": "SYS-001",
                     "inputs": ["IN_A"],
+                    "initial_state": {"ST_X": 2, "phase": "playing"},
                     "transitions": [
                         {
                             "on_input": "IN_A",
                             "set_state": {"ST_X": "+1"},
                             "clamp": {"ST_X": [0, 3]},
+                        },
+                        {
+                            "when_state": {"ST_X": {"gte": 1, "lt": 2}},
                             "emit_events": ["EVT_X"],
                         }
                     ],
@@ -804,8 +808,9 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
             req_id="SYS-001",
             covers=["SYS-001-AC1"],
             initial_state={"ST_X": 0},
-            steps=[ScenarioStep(frame=1, actions=[{"input": "IN_A"}])],
-            expect=ScenarioExpect(final_state={"ST_X": 1}, events_include=["EVT_X"]),
+            steps=[ScenarioStep(frame=1, actions=[{"inject_event": "EVT_IN"}, {"input": "IN_A"}])],
+            expect=ScenarioExpect(final_state={"ST_X": 1, "phase": "playing"},
+                                  events_include=["EVT_X"], events_exclude=["EVT_IN"]),
         )
         ok, errs, ev = run_scenarios_replay_with_evidence(
             [scenario],

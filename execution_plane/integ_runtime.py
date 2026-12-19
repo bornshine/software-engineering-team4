@@ -235,13 +235,370 @@ SCOPE_OVERRIDE = (
 #: 静态残留扫描（生产侧检查 + 总合流确定性门共用）。
 RESIDUE_MARKERS = ("SKELETON", "placeholder", "占位", "TODO", "未实现")
 
+# ---------------------------------------------------------------------------
+# 参数化联调面（2026-12-19 Godot 全链路子任务 B）
+#
+# 上面的模块常量是西游夹具时代的 HTML 口径，保留作向后兼容（既有测试与
+# 未传参调用方）；真实生产/审校/静态门一律走下面的参数化函数：AC/提示按
+# 项目实际 SYS/NAR 需求推导，无 SYS 时不要求编造系统逻辑，写域/必备文件
+# 按引擎区分（html 原样，godot 给 project.godot/scenes/scripts/src/main.gd）。
+# ---------------------------------------------------------------------------
+
+GODOT_WRITE_SCOPE: List[str] = [
+    "game/project.godot",
+    "game/scenes/",
+    "game/scripts/",
+    "game/src/main.gd",
+    "game/tests/integration/",
+]
+
+GODOT_REQUIRED_TEST_FILES: List[str] = [
+    "game/tests/integration/runtime_integration.gd",
+]
+
+GODOT_REQUIRED_FILES: List[str] = [
+    "game/project.godot",
+    "game/scenes/main.tscn",
+    "game/src/main.gd",
+    *GODOT_REQUIRED_TEST_FILES,
+]
+
+GODOT_FORBIDDEN_PATHS: List[str] = [
+    "game/src/systems/",
+    "game/src/generated/",
+    "game/contracts/",
+    "contracts/",
+    "game/data/",
+    "game/assets/",
+    "game/addons/",
+]
+
+
+def engine_family(engine: Any = None) -> str:
+    """引擎族：id 含 godot 为 godot，其余（html5-web/web-canvas-ts/未知）为 html。"""
+    return "godot" if "godot" in str(engine or "").lower() else "html"
+
+
+def write_scope_for(engine: Any = None) -> List[str]:
+    return list(GODOT_WRITE_SCOPE if engine_family(engine) == "godot" else WRITE_SCOPE)
+
+
+def required_files_for(engine: Any = None) -> List[str]:
+    return list(GODOT_REQUIRED_FILES if engine_family(engine) == "godot" else REQUIRED_FILES)
+
+
+def required_test_files_for(engine: Any = None) -> List[str]:
+    return list(
+        GODOT_REQUIRED_TEST_FILES if engine_family(engine) == "godot" else REQUIRED_TEST_FILES)
+
+
+def forbidden_paths_for(engine: Any = None) -> List[str]:
+    return list(GODOT_FORBIDDEN_PATHS if engine_family(engine) == "godot" else FORBIDDEN_PATHS)
+
+
+def _req_ids_from_bundle(bundle: Any, attr: str) -> List[str]:
+    table = getattr(bundle, attr, None) if bundle is not None else None
+    deliverables = getattr(table, "stage_deliverables", None) if table is not None else None
+    if not deliverables:
+        return []
+    return sorted({str(d.req_id) for d in deliverables if getattr(d, "req_id", None)})
+
+
+def _req_ids_from_session(session: Any, kind: TaskKind) -> List[str]:
+    tasks = getattr(session, "tasks", None) or {}
+    return sorted({
+        str(task.req_id) for task in tasks.values()
+        if getattr(task, "kind", None) == kind and getattr(task, "req_id", None)
+    })
+
+
+def integ_params(session: Any = None, bundle: Any = None) -> Dict[str, Any]:
+    """从 session/bundle 推导联调参数（引擎、SYS/NAR/ART/AUD 需求、契约事件）。
+
+    SYS 以 bundle.system_requirements 为准、session 任务兜底；无 SYS 时
+    system_req_ids=[]，下游 AC/提示/静态门据此走「不适用」口径，绝不
+    回退到西游 SYS-001/002。
+    """
+    profile = getattr(session, "tech_profile", None) if session is not None else None
+    engine = getattr(profile, "engine_plugin_id", None)
+    def _ids(attr: str, kind: TaskKind) -> List[str]:
+        # bundle 给出该需求表（含空清单）时以 bundle 为准；只有 bundle
+        # 缺失/形状异常才回退 session 任务，避免无 SYS 被猜出 SYS。
+        if bundle is not None and getattr(bundle, attr, None) is not None:
+            return _req_ids_from_bundle(bundle, attr)
+        return _req_ids_from_session(session, kind)
+
+    sys_ids = _ids("system_requirements", TaskKind.SYS)
+    nar_ids = _ids("narrative_requirements", TaskKind.NAR)
+    art_ids = _ids("art_requirements", TaskKind.ART)
+    aud_ids = _ids("audio_requirements", TaskKind.AUD)
+    contract = getattr(session, "state_events", None) if session is not None else None
+    event_ids = [str(e.id) for e in (getattr(contract, "events", None) or []) if getattr(e, "id", None)]
+    input_ids = [str(i.id) for i in (getattr(contract, "inputs", None) or []) if getattr(i, "id", None)]
+    return {
+        "engine": engine,
+        "engine_family": engine_family(engine),
+        "system_req_ids": sys_ids,
+        "narrative_req_ids": nar_ids,
+        "art_req_ids": art_ids,
+        "audio_req_ids": aud_ids,
+        "event_ids": event_ids,
+        "input_ids": input_ids,
+        "write_scope": write_scope_for(engine),
+        "required_files": required_files_for(engine),
+        "required_test_files": required_test_files_for(engine),
+        "forbidden_paths": forbidden_paths_for(engine),
+    }
+
+
+def _declaration_paths(sys_req_ids: Sequence[str]) -> List[str]:
+    return [
+        f"game/src/systems/{rid.lower()}/{rid.lower()}_system.json"
+        for rid in sys_req_ids
+    ]
+
+
+def guidance_note_for(params: Dict[str, Any]) -> str:
+    sys_ids = params.get("system_req_ids") or []
+    if params.get("engine_family") == "godot":
+        entry = "Godot 主场景（game/scenes/main.tscn + game/src/main.gd）"
+    else:
+        entry = "运行时入口（game/src/main.js）"
+    if sys_ids:
+        systems = f"把已合入 SYS 系统声明（{'、'.join(sys_ids)}）与叙事/美术/音频 generated 索引真正接入{entry}。"
+    else:
+        systems = (
+            f"本项目无 SYS 系统需求：只把叙事/美术/音频 generated 索引与已合入内容接入{entry}，"
+            "不得编造系统声明、状态机或业务规则。")
+    return (
+        "INTEG-RUNTIME 正式联调包：" + systems
+        + "只消费 *_system.json / generated 索引 / module_binding，禁止改写它们；"
+        "反馈选择按索引 binds/when 通用解析，禁止硬编码 line/asset id。"
+    )
+
+
+def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
+    """按项目实际需求推导的联调 AC（6 条，id 与旧口径一致）。"""
+    sys_ids = list(params.get("system_req_ids") or [])
+    nar_ids = list(params.get("narrative_req_ids") or [])
+    declarations = _declaration_paths(sys_ids)
+    godot = params.get("engine_family") == "godot"
+    media = "叙事/美术/音频"
+    if godot:
+        ac1 = (
+            "构建/冒烟不回归：总合流 INTEG.BUILD.SMOKE 实跑通过，"
+            "game/project.godot 含 config_version=5 且 run/main_scene 指向 "
+            "res://scenes/main.tscn，主场景以 ext_resource 引用 "
+            "res://src/main.gd，现有骨架事实保持等价成立。")
+        ac3 = (
+            "入口可加载：game/scenes/main.tscn 为合法 [gd_scene]，"
+            "game/src/main.gd 为实质 GDScript 入口（extends 节点类、"
+            "_ready 初始化联调接线），Godot 无头导入/冒烟不报错。")
+        ac6 = (
+            "输入与路径正确：玩家输入经统一适配层转换为契约输入 "
+            "{input: id, seq} 再推进共享状态，seq 单调递增且由状态推导；"
+            "资源/索引路径用 res:// 相对 game/ 根解析，无盘符/绝对路径/"
+            "../ 逃逸。")
+    else:
+        ac1 = (
+            "构建/冒烟不回归：总合流 INTEG.BUILD.SMOKE 实跑通过，"
+            "game/index.html 以 script 标签引用 ./src/main.js，现有 build/smoke "
+            "脚本断言的骨架事实（契约 ID 声明等）保持等价成立。")
+        ac3 = (
+            "入口可加载：main.js 顶层 DOM 访问带 typeof document/window 环境"
+            "守卫，Node 直接 import 不崩；必交付 game/tests/integration/"
+            "main_dom_smoke.test.mjs，带 DOM 桩（document/window/canvas/"
+            "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝。")
+        ac6 = (
+            "输入适配与路径正确：input_handler.poll() 的 [{id, seq}] 经适配层"
+            "转换为 {input: id, seq} 再喂 contract_registry.processInput，seq "
+            "单调递增且由状态推导；索引 file 路径剥掉 game/ 前缀后相对 "
+            "index.html 解析。")
+    test_file = required_test_files_for(params.get("engine"))[0]
+    if sys_ids:
+        ac2 = (
+            f"集成测试闭环：必交付 {test_file}，构造纯运行时核心后注入开局"
+            "事件（以 state_event_contract/需求为准）并喂入输入序列，断言"
+            f"共享状态真实变化且{media}反馈由 generated 索引解析选出（非空、"
+            "来自索引条目），失败以非零退出码结束；改版整包替换漏交该文件"
+            "即删除旧测试，静态门整包拒绝。systems 只能用真实声明：该测试"
+            "须加载 " + " 与 ".join(declarations) + " 原文件，集成测试文件"
+            "禁止内嵌 transitions/on_input/on_event 自造声明定义（静态门"
+            "整包拒绝并点名）；按真实声明逐条断言 "
+            + "、".join(sys_ids) + " 的 transitions 语义（方向以声明原文为准，"
+            "不得凭记忆改写期望）。")
+        ac5 = (
+            "全系统与索引数据驱动接入：全部已合入 SYS 系统声明（"
+            + "、".join(sys_ids) + "）注册进统一 systems 数组并在同一共享"
+            f"状态上推进；{media}反馈按 generated 索引的 binds/when 通用"
+            "解析，不硬编码任何具体 line_id/asset_id/台词文本。")
+    else:
+        ac2 = (
+            f"集成测试闭环：必交付 {test_file}，断言入口可加载、已合入内容"
+            f"（叙事需求 {'、'.join(nar_ids) if nar_ids else '无'} 等）经 "
+            f"generated 索引解析选出{media}反馈（非空、来自索引条目），失败"
+            "以非零退出码结束；改版整包替换漏交该文件即删除旧测试，静态门"
+            "整包拒绝。本项目无 SYS：测试不得内嵌 transitions/on_input/"
+            "on_event 自造系统声明，也不得断言不存在的系统状态变化。")
+        ac5 = (
+            "索引数据驱动接入：本项目无 SYS 系统需求，不得编造系统声明/"
+            f"状态机/业务规则；{media}反馈按 generated 索引的 binds/when "
+            "通用解析，不硬编码任何具体 line_id/asset_id/台词文本；无索引"
+            "条目时反馈为空但不抛错。")
+    texts = [
+        ac1,
+        ac2,
+        ac3,
+        ("无骨架残留：全部产物文件不含 SKELETON、placeholder、占位、TODO、"
+         "未实现字样，TECH 占位接线被真实联调逻辑替换。"),
+        ac5,
+        ac6,
+    ]
+    return [{"ac_id": f"{TASK_ID}-AC{i + 1}", "text": text} for i, text in enumerate(texts)]
+
+
+def produce_rules_for(params: Dict[str, Any]) -> str:
+    """参数化生产提示：只引用本项目真实 SYS/NAR/事件，不带其它项目语义。"""
+    sys_ids = list(params.get("system_req_ids") or [])
+    declarations = _declaration_paths(sys_ids)
+    events = list(params.get("event_ids") or [])
+    godot = params.get("engine_family") == "godot"
+    scope = "、".join(params.get("write_scope") or [])
+    required = "、".join(params.get("required_files") or [])
+    if godot:
+        entry_rules = (
+            "入口形态：game/project.godot（config_version=5、run/main_scene="
+            "res://scenes/main.tscn）、game/scenes/main.tscn（[gd_scene] + "
+            "ext_resource 引用 res://src/main.gd）、game/src/main.gd 为实质"
+            "入口脚本；联调核心放 game/scripts/，场景放 game/scenes/。"
+            "集成测试 game/tests/integration/runtime_integration.gd 为可无头"
+            "运行的 GDScript（extends SceneTree 或等价入口，失败 quit(非零)）。")
+    else:
+        entry_rules = (
+            "入口形态：纯运行时核心放写域模块目录（如 "
+            "game/src/modules/gdd-m01/），main.js 只做薄装配（取 DOM、fetch、"
+            "绑事件、渲染），核心以依赖注入接收 systems 声明与 generated "
+            "数据，浏览器与集成测试共用同一核心；顶层访问 document/window/"
+            "canvas 前加 typeof 守卫，Node import 全部产物不崩。集成测试必"
+            "交付 game/tests/integration/runtime_integration.test.mjs 与 "
+            "main_dom_smoke.test.mjs（node 可直跑、无第三方包、禁 jsdom、禁 "
+            "import.meta patch/globalThis.import 改写模块解析，不改 "
+            "package.json；后者带 DOM 桩冒烟 import+初始化不抛错）。")
+    if sys_ids:
+        systems_rules = (
+            "systems 数组：game/src/systems/ 下每个 *_system.json（"
+            + "、".join(sys_ids) + "）逐个注册进统一 systems 数组，同一共享"
+            "状态按确定性顺序推进 inputs 与 inject_event；初始值取契约/声明"
+            "默认值，业务规则由声明 transitions 数据驱动，不在运行时重写 "
+            "SYS 分支、不改声明本身。集成测试只能用真实声明：加载 "
+            + " 与 ".join(declarations)
+            + " 原文件注入（文件名逐字出现），禁止内嵌 transitions/on_input/"
+            "on_event 自造声明定义（对象字面量/JSON 字符串/赋值改写都不行，"
+            "静态门扫描整包拒绝并点名）；按真实声明逐条断言 transitions "
+            "语义，期望方向以声明原文为准。")
+    else:
+        systems_rules = (
+            "本项目无 SYS 系统需求：不得编造 *_system.json、transitions、"
+            "状态机或业务规则，不得在集成测试内嵌 transitions/on_input/"
+            "on_event 自造声明；联调只接 generated 索引与已合入内容。")
+    if godot and sys_ids:
+        systems_rules += (
+            "主场景根脚本暴露 se_state 和 se_drive(action)，把交互映射到声明的输入与 mode。"
+            "按回放器顺序执行全部匹配规则，when_state 支持字面量和 eq/ne/lt/lte/gt/gte/in，注入事件不计入产出，"
+            "带符号增量应用 clamp，收集 emit_events。持续交互按固定步长驱动。")
+    event_rules = (
+        "开局/注入事件只用 state_event_contract 中真实存在的事件（"
+        + ("、".join(events) if events else "本项目契约无事件，则不注入任何编造事件")
+        + "），经普通事件通道注入（不直接改 ST_ 字段），重复初始化/读档"
+        "不重复注入。")
+    return (
+        "硬性要求（INTEG-RUNTIME 联调，全部满足）：把已合入内容与 generated "
+        "索引接进运行时入口，不再写 SYS 系统。integ_reference 是总工程 head "
+        "只读摘录，以它核对接口形状，不臆造文件/导出名；未覆盖接口按契约与"
+        "索引形状通用处理。"
+        + entry_rules
+        + systems_rules
+        + "generated 反馈：加载 game/src/generated/ 的 narrative/art/audio "
+        "索引与 modules_registry，状态/事件变化后按 binds/when 通用解析——"
+        "when.state_condition{state_id,values}、when.event_trigger{event_id}、"
+        "binds{state_id,value}、binds.event_trigger{event_id} 都兼容（字段缺失"
+        "跳过不抛错），选中条目交渲染层；严禁硬编码 line_id/asset_id/台词/"
+        "资源文件名，反馈只来自索引条目。"
+        + event_rules
+        + "输入适配：玩家输入逐条转 {input: id, seq} 再推进共享状态，seq "
+        "全局单调递增、由共享状态推导（如 nextSeq），禁止模块级可变计数器；"
+        "路径相对 game/ 根解析（HTML 索引 file 带 game/ 前缀时剥掉该前缀、"
+        "相对 index.html 解析；Godot 用 res://），无盘符/绝对路径/../ 逃逸。"
+        "去骨架：产物禁止 SKELETON、placeholder、占位、TODO、未实现与常量"
+        "空桩；build/smoke 断言的骨架事实保持等价成立、不回归。确定性："
+        "禁止 Date.now、new Date、Math.random、performance.now、"
+        "crypto.randomUUID、localeCompare 字面量（GDScript 同理禁止随机/"
+        "系统时间驱动业务状态），排序用数值 seq+稳定并列规则。"
+        f"必交付文件：{required}（整包替换：改版/返工也必须完整重交全部"
+        "必备文件，漏交即删除上一版对应文件、静态门整包拒绝）。集成测试"
+        "断言输入->状态/反馈闭环（无 SYS 时只断言入口加载与索引反馈），"
+        "失败非零退出，不弱化断言、不在测试重写业务。"
+        f"写域：files[].path 全在授权写域内（{scope}）；禁产 *_system.json、"
+        "game/src/generated/*、module_binding.json、contracts/、"
+        "game/contracts/、game/package.json、game/data/、game/assets/。"
+        "改版/返工最小修改：integ_reference 已含当前 head 联调写域文件原文"
+        "（未标 truncated 即完整原文），在上一版原文基础上只改 "
+        "previous_feedback 点名的问题，未提及文件逐字保留重交，不得重写/"
+        "重构/改名/删减断言；唯一例外是旧集成测试里的内嵌自造声明，必须"
+        "删除改加载真实声明（无 SYS 时直接删除），其余断言逐字保留。"
+        "输出前逐条自检与 previous_feedback；不返回摘录/省略号/不完整文件。"
+    )
+
+
+def review_note_for(params: Dict[str, Any]) -> str:
+    sys_ids = list(params.get("system_req_ids") or [])
+    declarations = _declaration_paths(sys_ids)
+    required = "、".join(params.get("required_files") or [])
+    if sys_ids:
+        systems = (
+            "全部 SYS 系统声明（" + "、".join(sys_ids) + "）是否都注册进 "
+            "systems 数组并在同一共享状态推进；集成测试是否只用真实声明——"
+            "须加载 " + " 与 ".join(declarations) + " 原文件，任一集成测试"
+            "文件内嵌 transitions/on_input/on_event 自造声明定义必判 FAIL "
+            "并点名文件；")
+    else:
+        systems = (
+            "本项目无 SYS：产物是否未编造系统声明/状态机/业务规则，集成"
+            "测试是否未内嵌 transitions/on_input/on_event 自造声明；")
+    return (
+        "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
+        + systems
+        + "叙事/美术/音频反馈是否按 generated 索引 binds/when 通用解析且无"
+        "硬编码 line_id/asset_id/台词；开局事件是否只用契约真实事件并经"
+        "事件通道注入；输入是否适配为 {input:id,seq} 且 seq 单调；资源路径"
+        "是否正确；入口是否可加载（HTML 带 Node 环境守卫 / Godot 主场景与"
+        "脚本引用正确）；产物是否无 SKELETON/placeholder/占位/TODO/未实现"
+        f"残留；必备文件（{required}）是否都在交付清单内（整包替换漏交即删"
+        "旧文件，缺一必判 FAIL）且集成测试真实断言闭环。任一不满足判 FAIL "
+        "并指明文件与位置。"
+    )
+
+
+def scope_override_for(engine: Any = None) -> str:
+    return (
+        "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
+        f"本任务授权写域仅为：{'、'.join(write_scope_for(engine))}。"
+        "返回的每个 files[].path 必须位于上述写域内（文件项只允许该文件本身）；"
+        "系统声明 *_system.json、generated 索引、module_binding、contracts、"
+        "package.json 等写域外文件一律不要产出，只读取消费。"
+    )
+
 
 def is_integ_task(task_id: Any) -> bool:
     return str(task_id or "") == TASK_ID
 
 
-def build_task(production_task_ids: Sequence[str]) -> TaskRecord:
-    """联调任务记录：依赖全部生产任务（组级 depends_on 由 plan 推导）。"""
+def build_task(production_task_ids: Sequence[str], engine: Any = None) -> TaskRecord:
+    """联调任务记录：依赖全部生产任务（组级 depends_on 由 plan 推导）。
+
+    engine 缺省保持 HTML 写域（向后兼容）；Godot 项目传 engine_plugin_id
+    得 Godot 写域。调用方未传 engine 时，service 派发处按 session 引擎覆盖。
+    """
     return TaskRecord(
         task_id=TASK_ID,
         title=TITLE,
@@ -252,12 +609,12 @@ def build_task(production_task_ids: Sequence[str]) -> TaskRecord:
         gdd_ref=None,
         priority="P0",
         depends_on=sorted(set(production_task_ids)),
-        writable_paths=list(WRITE_SCOPE),
+        writable_paths=write_scope_for(engine),
         guidance_notes=[GUIDANCE_NOTE],
     )
 
 
-def group_entry(*, business_milestones: Sequence[str]) -> Dict[str, Any]:
+def group_entry(*, business_milestones: Sequence[str], engine: Any = None) -> Dict[str, Any]:
     """auto 计划（无模板）下的联调组条目；模板路径由 plan.py 组装同形条目。"""
     return {
         "group_id": GROUP_ID,
@@ -276,7 +633,7 @@ def group_entry(*, business_milestones: Sequence[str]) -> Dict[str, Any]:
                 "task_id": TASK_ID,
                 "rigidity": "AUTO",
                 "landing": "none",
-                "write_scope": list(WRITE_SCOPE),
+                "write_scope": write_scope_for(engine),
                 "depends_on": [],
             }
         },
@@ -288,24 +645,30 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
 
     pack_task_context 对 req_id=None 的 SYS 不产 requirement/AC/契约 ID，
     联调生产者/审校/L2 QA 都需要这些面；在此统一注入，三处共用同一口径。
+    AC/写域/必备文件按项目实际 SYS/NAR 与引擎参数化推导（integ_params），
+    无 SYS 时不要求编造系统逻辑，Godot 时给 Godot 入口面。
     """
     contract = getattr(session, "state_events", None)
-    systems: List[str] = []
+    params = integ_params(session, bundle)
     modules: List[str] = []
     try:
-        systems = [d.req_id for d in bundle.system_requirements.stage_deliverables]
         modules = [m.gdd_id for m in bundle.gdd_index.modules]
     except Exception:  # 合成 bundle 形状异常时不阻断，提示仍自洽
         pass
-    ctx["acceptance_criteria"] = copy.deepcopy(ACCEPTANCE_CRITERIA)
+    ctx["acceptance_criteria"] = acceptance_criteria_for(params)
     ctx["requirement"] = {
         "task_id": TASK_ID,
         "title": TITLE,
-        # summary 不再复制 GUIDANCE_NOTE（guidance_notes 已带一份，避免重复注入）。
+        # summary 不再复制 guidance（guidance_notes 已带一份，避免重复注入）。
         "summary": TITLE,
-        "write_scope": list(WRITE_SCOPE),
-        "forbidden_paths": list(FORBIDDEN_PATHS),
-        "system_req_ids": systems,
+        "engine": params["engine"],
+        "engine_family": params["engine_family"],
+        "write_scope": list(params["write_scope"]),
+        "forbidden_paths": list(params["forbidden_paths"]),
+        "system_req_ids": list(params["system_req_ids"]),
+        "narrative_req_ids": list(params["narrative_req_ids"]),
+        "art_req_ids": list(params["art_req_ids"]),
+        "audio_req_ids": list(params["audio_req_ids"]),
         "gdd_module_ids": modules,
     }
     if contract is not None:
@@ -315,23 +678,38 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
             "inputs": [{"id": i.id, "req_id": i.req_id} for i in contract.inputs],
         }
     out = dict(ctx.get("output_contract") or {})
-    out["required_files"] = list(REQUIRED_FILES)
+    out["required_files"] = list(params["required_files"])
     out["max_files"] = max(int(out.get("max_files") or 0), 16)
     out.pop("transitions_rule", None)
+    declarations = _declaration_paths(params["system_req_ids"])
+    if declarations:
+        declaration_note = (
+            "集成测试禁止内嵌 transitions/on_input/on_event 自造声明，"
+            "runtime_integration 必须加载真实 " + " 与 ".join(declarations)
+            + " 原文件，违者静态门整包拒绝并点名。")
+    else:
+        declaration_note = (
+            "本项目无 SYS：集成测试禁止内嵌 transitions/on_input/on_event "
+            "自造系统声明，不得编造系统逻辑。")
     out["notes"] = (
-        "必交付 main.js+index.html+两个集成测试文件（"
-        "game/tests/integration/runtime_integration.test.mjs、"
-        "main_dom_smoke.test.mjs）；整包替换漏交即删除旧文件、静态门整包"
-        "拒绝。集成测试禁止内嵌 transitions/on_input/on_event 自造声明，"
-        "runtime_integration 必须加载真实 "
-        "game/src/systems/sys-001/sys-001_system.json 与 "
-        "sys-002/sys-002_system.json（fs read+JSON.parse 或 import），"
-        "违者静态门整包拒绝并点名。核心放写域模块目录。")
+        "必交付 " + "、".join(params["required_files"])
+        + "；整包替换漏交即删除旧文件、静态门整包拒绝。"
+        + declaration_note
+        + "核心放写域内（" + "、".join(params["write_scope"]) + "）。")
     ctx["output_contract"] = out
-    notes = list(ctx.get("guidance_notes") or [])
-    if GUIDANCE_NOTE not in notes:
-        notes.append(GUIDANCE_NOTE)
+    # 旧通用 guidance 与参数化 guidance 二选一，避免无 SYS/Godot 时口径打架。
+    notes = [n for n in (ctx.get("guidance_notes") or []) if n != GUIDANCE_NOTE]
+    guidance = guidance_note_for(params)
+    if guidance not in notes:
+        notes.append(guidance)
     ctx["guidance_notes"] = notes
+    ctx["integ_params"] = {
+        key: params[key] for key in (
+            "engine", "engine_family", "system_req_ids", "narrative_req_ids",
+            "art_req_ids", "audio_req_ids", "event_ids", "input_ids",
+            "write_scope", "required_files", "required_test_files",
+            "forbidden_paths")
+    }
     return ctx
 
 
@@ -401,17 +779,26 @@ def _reference_excerpt(rel: str, text: str, cap: int) -> str:
     return text[:cap]
 
 
-def collect_reference(repo: Optional[Path], head: Optional[str] = None) -> Dict[str, Any]:
+def collect_reference(
+    repo: Optional[Path], head: Optional[str] = None, engine: Any = None,
+) -> Dict[str, Any]:
     """从总工程 head 工作树摘录联调相关文件（只读，带截断标记）。
 
-    生产者默认看不到总工程现有文件；联调必须对齐现有 main.js/模块接口与
+    生产者默认看不到总工程现有文件；联调必须对齐现有入口/模块接口与
     系统声明/generated 形状，故在生产上下文注入摘录。顺序即优先级：
-    全部联调写域文件原文在前（main.js/index.html/四 modules/gdd-m01
-    目录含 runtime_core/tests/integration 两集成测试，改版最小修改、
-    未提及文件逐字保留靠它），只读消费面 JSON 结构摘要殿后共用剩余
-    预算——预算紧张时先牺牲摘要，绝不截断写域原文。repo 不存在时返回
-    空清单并注明，生产提示已要求按契约形状通用处理。
+    全部联调写域文件原文在前（HTML: main.js/index.html/四 modules/
+    gdd-m01/tests；Godot: project.godot/scenes/scripts/src/main.gd/
+    tests，改版最小修改、未提及文件逐字保留靠它），只读消费面 JSON
+    结构摘要殿后共用剩余预算——预算紧张时先牺牲摘要，绝不截断写域
+    原文。repo 不存在时返回空清单并注明，生产提示已要求按契约形状
+    通用处理。
     """
+    godot = engine_family(engine) == "godot"
+    reference_fixed = (
+        ["game/project.godot", "game/src/main.gd"] if godot else list(_REFERENCE_FIXED))
+    reference_write_dirs = (
+        ("game/scenes/", "game/scripts/", "game/tests/integration/")
+        if godot else _REFERENCE_WRITE_DIRS)
     files: List[Dict[str, Any]] = []
     total = 0
     if repo is not None and Path(repo).is_dir():
@@ -424,9 +811,9 @@ def collect_reference(repo: Optional[Path], head: Optional[str] = None) -> Dict[
                 seen.add(rel)
                 rels.append(rel)
 
-        for rel in _REFERENCE_FIXED:
+        for rel in reference_fixed:
             add(rel)
-        for write_dir in _REFERENCE_WRITE_DIRS:
+        for write_dir in reference_write_dirs:
             base = root / write_dir
             if base.is_dir():
                 for path in sorted(p for p in base.rglob("*") if p.is_file()):
@@ -505,8 +892,15 @@ def _loads_real_declaration(text: str, rel: str) -> bool:
     if re.search(r"""(?:\bfrom|\bimport|\brequire)\s*\(?\s*["'][^"']*"""
                  + re.escape(filename), text):
         return True
-    return bool(re.search(r"\b(?:readFileSync|readFile)\s*\(", text)
-                and "JSON.parse" in text)
+    if re.search(r"\b(?:readFileSync|readFile)\s*\(", text) and "JSON.parse" in text:
+        return True
+    # GDScript: FileAccess.get_file_as_string / open + JSON.parse_string，
+    # 或 load/preload 资源路径逐字含声明文件名。
+    if re.search(r"\bFileAccess\b", text) and (
+            "JSON.parse_string" in text or "JSON.new" in text):
+        return True
+    return bool(re.search(r"""\b(?:load|preload)\s*\(\s*["'][^"']*"""
+                          + re.escape(filename), text))
 
 
 def system_declarations_for(session: Any = None, bundle: Any = None) -> List[str]:
@@ -521,7 +915,9 @@ def system_declarations_for(session: Any = None, bundle: Any = None) -> List[str
     deliverables = getattr(sys_reqs, "stage_deliverables", None) if sys_reqs is not None else None
     if deliverables:
         req_ids = [str(item.req_id) for item in deliverables if getattr(item, "req_id", None)]
-    if not req_ids and session is not None:
+    # bundle 明确给出 system_requirements（含空清单=无 SYS）时以它为准，
+    # 不再回退 session 猜测，避免无 SYS 项目被要求加载不存在的声明。
+    if not req_ids and sys_reqs is None and session is not None:
         tasks = getattr(session, "tasks", {}) or {}
         req_ids = [
             str(getattr(task, "req_id"))
@@ -541,16 +937,22 @@ def static_violations(
     files: Iterable[Dict[str, Any]],
     *,
     system_declarations: Optional[Sequence[str]] = None,
+    engine: Any = None,
 ) -> List[str]:
-    """确定性静态门：必备文件（含两个集成测试）、骨架残留、入口引用、写域，
+    """确定性静态门：必备文件（含集成测试）、骨架残留、入口引用、写域，
     以及集成测试假声明门（禁内嵌 transitions/on_input/on_event 定义、
-    runtime_integration 必须加载真实 sys-001/sys-002 *_system.json）。
+    runtime_integration 必须加载本项目真实 *_system.json）。
 
     files: [{path, text}]（text 可缺省，此时只查路径面）。生产侧
     （service INTEG.RUNTIME.STATIC.v1，审校前）与总合流侧（total_verify
     E8_INTEG_RUNTIME_STATIC，落盘后）共用：任一必备文件缺失即整包拒绝，
     改版漏交测试文件不再靠审校模型放行与否；内嵌假声明/未加载真实声明
     同样整包拒绝并点名文件，不靠审校模型自觉（假声明曾被反复复制）。
+
+    engine 决定写域/必备文件/入口检查（godot: project.godot/main.tscn/
+    main.gd；html 原样）。system_declarations 传空列表表示本项目无 SYS：
+    不要求加载任何声明（但仍禁内嵌自造声明）；传 None 保持旧默认
+    （西游 sys-001/002）向后兼容，真实调用方应传推导结果。
     """
     violations: List[str] = []
     declarations = (
@@ -558,11 +960,15 @@ def static_violations(
         if system_declarations is not None
         else list(REAL_SYSTEM_DECLARATIONS)
     )
+    scope = write_scope_for(engine)
+    required_files = required_files_for(engine)
+    required_tests = required_test_files_for(engine)
+    godot = engine_family(engine) == "godot"
     file_list = list(files)
     paths = [str(f.get("path") or "") for f in file_list]
-    for rel in REQUIRED_FILES:
+    for rel in required_files:
         if rel not in paths:
-            if rel in REQUIRED_TEST_FILES:
+            if rel in required_tests:
                 violations.append(
                     f"联调包缺少必备集成测试文件 {rel}"
                     "（整包替换漏交即删除上一版测试，整包拒绝）")
@@ -570,7 +976,7 @@ def static_violations(
                 violations.append(f"联调包缺少必备文件 {rel}")
     for entry in file_list:
         path = str(entry.get("path") or "")
-        if path and not is_path_allowed(path, WRITE_SCOPE):
+        if path and not is_path_allowed(path, scope):
             violations.append(f"联调产物超出写域: {path}")
         # 写域目录（gdd-m01/）内仍禁写受管文件：module_binding 由合流器
         # 确定性再生，系统声明/generated 只消费不改写。
@@ -584,31 +990,47 @@ def static_violations(
         for marker in RESIDUE_MARKERS:
             if marker.lower() in lowered:
                 violations.append(f"{path} 含骨架残留字样 {marker}")
-        if path == "game/index.html" and "./src/main.js" not in text:
+        if not godot and path == "game/index.html" and "./src/main.js" not in text:
             violations.append("game/index.html 未引用 ./src/main.js")
+        if godot and path == "game/project.godot":
+            if "config_version=5" not in text:
+                violations.append("game/project.godot 缺少 config_version=5")
+            if "run/main_scene" not in text or "scenes/main.tscn" not in text:
+                violations.append(
+                    "game/project.godot 未把 run/main_scene 指向 scenes/main.tscn")
+        if godot and path == "game/scenes/main.tscn":
+            if "[gd_scene" not in text:
+                violations.append("game/scenes/main.tscn 缺少 [gd_scene] 头")
+            if "src/main.gd" not in text:
+                violations.append("game/scenes/main.tscn 未引用 src/main.gd")
         if path.startswith(INTEGRATION_TEST_DIR):
             embedded = sorted({label for pattern, label
                                in _EMBEDDED_DECLARATION_PATTERNS
                                if pattern.search(text)})
             if embedded:
+                if declarations:
+                    remedy = "必须加载真实 " + " 与 ".join(declarations) + " 原文件"
+                else:
+                    remedy = "本项目无 SYS，不得编造系统声明"
                 violations.append(
                     f"{path} 内嵌自造系统声明定义（{'、'.join(embedded)}）："
                     "集成测试禁止内嵌 transitions/on_input/on_event 声明，"
-                    "必须加载真实 "
-                    + " 与 ".join(declarations)
-                    + " 原文件，整包拒绝")
-    # 真实声明加载门：runtime_integration 在交付内且有全文时，两个真实
-    # 声明都必须被加载（缺文件已由必备文件门点名，不重复报）。
+                    + remedy + "，整包拒绝")
+    # 真实声明加载门：runtime_integration 在交付内且有全文时，本项目全部
+    # 真实声明都必须被加载（缺文件已由必备文件门点名，不重复报）；无 SYS
+    # （declarations 为空）不适用，不要求加载不存在的声明。
+    runtime_test_file = required_tests[0] if required_tests else RUNTIME_TEST_FILE
     runtime_text = next(
         (str(f.get("text")) for f in file_list
-         if str(f.get("path") or "") == RUNTIME_TEST_FILE
+         if str(f.get("path") or "") == runtime_test_file
          and isinstance(f.get("text"), str)), None)
     if runtime_text is not None:
         for rel in declarations:
             if not _loads_real_declaration(runtime_text, rel):
                 violations.append(
-                    f"{RUNTIME_TEST_FILE} 未加载真实系统声明 {rel}"
-                    "（须 fs read+JSON.parse 或 import 该原文件）："
+                    f"{runtime_test_file} 未加载真实系统声明 {rel}"
+                    "（须读原文件并解析：HTML fs read+JSON.parse/import，"
+                    "Godot FileAccess+JSON.parse_string）："
                     "集成测试只能用真实声明，禁止内嵌自造 "
                     "transitions/on_input/on_event，整包拒绝")
     return violations

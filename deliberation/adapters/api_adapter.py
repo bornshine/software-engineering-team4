@@ -57,6 +57,69 @@ def _open_http_request(req: urllib.request.Request, *, timeout: float) -> Any:
     return urllib.request.urlopen(req, timeout=timeout)
 
 
+def _parse_sse_chat_completion(body: bytes) -> Dict[str, Any]:
+    """解析 OpenAI 兼容 SSE 流：逐行 data: {...} 拼接 delta.content，data: [DONE] 结束。
+
+    返回形状与非流式响应一致（choices[0].delta.content + finish_reason），
+    供下游统一走 _extract_content / finish_reason 逻辑。
+    """
+    text = body.decode("utf-8", errors="replace")
+    parts: list = []
+    finish_reason: Optional[str] = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if not data or data == "[DONE]":
+            if data == "[DONE]":
+                break
+            continue
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            continue
+        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+        if not isinstance(choices, list) or not choices:
+            continue
+        choice0 = choices[0] if isinstance(choices[0], dict) else {}
+        delta = choice0.get("delta") or {}
+        piece = delta.get("content")
+        if piece:
+            parts.append(str(piece))
+        fr = choice0.get("finish_reason")
+        if fr:
+            finish_reason = fr
+    return {"choices": [{"finish_reason": finish_reason, "delta": {"content": "".join(parts)}}]}
+
+
+def _read_response_json(resp: Any, *, protocol: str, stream: bool) -> Dict[str, Any]:
+    """读取响应体并解析为 dict。
+
+    openai_compat 且请求了 stream 时按 SSE 解析；若服务端忽略 stream 直接
+    返回普通 JSON（Content-Type 非 text/event-stream 且首字节为 '{'），
+    则按原 JSON 路径解析。
+    """
+    try:
+        body = resp.read()
+    except Exception as exc:  # IncompleteRead: 流式响应尾部断连时用已读部分
+        body = getattr(exc, "partial", b"") or b""
+        if not body:
+            raise
+    if protocol != "openai_compat" or not stream:
+        return json.loads(body.decode("utf-8"))
+    content_type = ""
+    try:
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+    except Exception:
+        pass
+    if "text/event-stream" not in content_type:
+        stripped = body.lstrip()
+        if stripped[:1] == b"{":
+            return json.loads(body.decode("utf-8"))
+    return _parse_sse_chat_completion(body)
+
+
 def _is_quota_exhausted(code: int, detail: str) -> bool:
     """判断是否属于「额度/频率耗尽」——这类错误重试没有意义，应立即让位给下一档通道。"""
     if code == 429:
@@ -152,6 +215,7 @@ class ApiRuntimeAdapter:
         include_response_format: bool = True,
         include_temperature: bool = True,
         max_tokens: Optional[int] = None,
+        include_stream: bool = True,
     ) -> tuple[urllib.request.Request, str]:
         temp = 0.7 if task_kind in ("step1_draw_card", "step1_draw_cards_batch") else 0.25
         # 紧凑序列化：不发送多余空白，降低大载荷（如整份骨架 JSON）的 token 与传输开销
@@ -223,6 +287,10 @@ class ApiRuntimeAdapter:
             req_payload["response_format"] = {"type": "json_object"}
         if max_tokens is not None:
             req_payload["max_tokens"] = max_tokens
+        if include_stream:
+            # 百炼等兼容网关对非流式大响应会断连（403/RemoteDisconnected/IncompleteRead），
+            # 实证同载荷 stream=true 返回 200，故 openai_compat 默认走流式。
+            req_payload["stream"] = True
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"{base}/chat/completions",
@@ -239,8 +307,12 @@ class ApiRuntimeAdapter:
         if protocol == "anthropic_native":
             blocks = raw.get("content", [])
             return "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-        msg = raw.get("choices", [{}])[0].get("message", {}) or {}
+        choice0 = raw.get("choices", [{}])[0]
+        msg = choice0.get("message", {}) or {}
         content = msg.get("content")
+        if content is None:
+            # SSE 流式聚合后的结果放在 delta.content
+            content = (choice0.get("delta") or {}).get("content")
         return "" if content is None else str(content)
 
     def invoke(
@@ -266,6 +338,7 @@ class ApiRuntimeAdapter:
 
         include_rf = True
         include_temp = True
+        include_stream = True
         cur_max_tokens: Optional[int] = None
         cur_sys_prompt = system_prompt
         req, protocol = self._build_http_request(
@@ -276,6 +349,7 @@ class ApiRuntimeAdapter:
             include_response_format=include_rf,
             include_temperature=include_temp,
             max_tokens=cur_max_tokens,
+            include_stream=include_stream,
         )
         use_local_sem = is_loopback_url(req.full_url)
         http_timeout = max(30, min(timeout_sec, 180))
@@ -295,7 +369,7 @@ class ApiRuntimeAdapter:
                 global_guard = _get_local_gateway_semaphore() if use_local_sem else nullcontext()
                 with global_guard:
                     with _open_http_request(req, timeout=http_timeout) as resp:
-                        raw = json.loads(resp.read().decode("utf-8"))
+                        raw = _read_response_json(resp, protocol=protocol, stream=include_stream)
                 choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) else {}
                 finish_reason = choice0.get("finish_reason") if isinstance(choice0, dict) else None
                 content = self._extract_content(raw, protocol)
@@ -310,6 +384,7 @@ class ApiRuntimeAdapter:
                         include_response_format=include_rf,
                         include_temperature=include_temp,
                         max_tokens=cur_max_tokens,
+                        include_stream=include_stream,
                     )
                     continue
                 parsed = extract_json_object(content)
@@ -339,6 +414,7 @@ class ApiRuntimeAdapter:
                         include_response_format=include_rf,
                         include_temperature=include_temp,
                         max_tokens=cur_max_tokens,
+                        include_stream=include_stream,
                     )
                     continue
                 break
@@ -359,6 +435,10 @@ class ApiRuntimeAdapter:
                         if "temperature" not in low or "response_format" in low or "json_object" in low:
                             include_rf = False
                             rebuilt = True
+                    if include_stream and ("stream" in low or "unsupported" in low):
+                        # 服务端不支持 stream 参数时降级为非流式重试
+                        include_stream = False
+                        rebuilt = True
                     if cur_max_tokens is not None and "max_tokens" in low:
                         cur_max_tokens = None
                         rebuilt = True
@@ -371,13 +451,14 @@ class ApiRuntimeAdapter:
                             include_response_format=include_rf,
                             include_temperature=include_temp,
                             max_tokens=cur_max_tokens,
+                            include_stream=include_stream,
                         )
                         continue
                 if _is_quota_exhausted(exc.code, detail):
                     # 额度/频率耗尽：原地指数退避只会把整条流水线拖死，
                     # 直接结束本模型的尝试，让上层立刻切换到下一档通道。
                     break
-                if (exc.code == 429 or exc.code >= 500) and attempt + 1 < total_attempts:
+                if (exc.code in (403, 408, 429) or exc.code >= 500) and attempt + 1 < total_attempts:
                     time.sleep(self.backoff_base_sec * (2**attempt))
                     continue
                 break

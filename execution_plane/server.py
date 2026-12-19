@@ -98,6 +98,8 @@ def _build_local_session_from_bundle(
     selection_source: Optional[str] = None,
 ) -> SessionState:
     """Build a standalone L3 mirror SessionState directly from an immutable L1 handoff bundle."""
+    if isinstance(engine_plugin_id, str):
+        engine_plugin_id = engine_plugin_id.strip().lower() or None
     tasks: Dict[str, TaskRecord] = {}
     tasks["TECH-001"] = TaskRecord(
         task_id="TECH-001",
@@ -1075,6 +1077,14 @@ class StandaloneExecutionRuntime:
         max_item_retries = self._autorun_max_item_retries()
         state_lock = threading.RLock()
 
+        def _rebuild_sys(item, retries_used):
+            # One bounded strategy change after ordinary retries, including resumed groups.
+            task_id = str(item.get("task_id") or "")
+            return (max_item_retries > 0 and retries_used == max_item_retries
+                    and item.get("state") == "SCREEN_REJECTED"
+                    and item.get("discipline") == "system"
+                    and task_id.startswith("SYS-") and not task_id.startswith("SYS-LND-"))
+
         def _is_retryable_failure(item: Dict[str, Any]) -> bool:
             # 按 retryable 决定是否自动重试（清单第 11 项）：机器初审
             # 打回可重做；AI 调用失败只在 last_ai_error.retryable 时
@@ -1252,7 +1262,7 @@ class StandaloneExecutionRuntime:
                     if item.get("can_claim"):
                         retry_failure = _is_retryable_failure(item)
                         retries_used = int(item.get("autorun_retry_count") or 0)
-                        if retry_failure and retries_used >= max_item_retries:
+                        if retry_failure and retries_used >= max_item_retries and not _rebuild_sys(item, retries_used):
                             retry_blocked_tasks.add(tid)
                             stopped_reason = (
                                 f"子项 {tid} 连续失败已达自动重试上限 {max_item_retries}，"
@@ -1273,6 +1283,8 @@ class StandaloneExecutionRuntime:
                         }
                         if retry_failure:
                             claim_body["autorun_retry"] = True
+                            if _rebuild_sys(item, retries_used):
+                                claim_body["rebuild_sys"] = True
                         try:
                             snap = self.apply_command(
                                 project_id,
@@ -1570,7 +1582,7 @@ class StandaloneExecutionRuntime:
                         if item.get("can_claim"):
                             retry_failure = _is_retryable_failure(item)
                             retries_used = int(item.get("autorun_retry_count") or 0)
-                            if retry_failure and retries_used >= max_item_retries:
+                            if retry_failure and retries_used >= max_item_retries and not _rebuild_sys(item, retries_used):
                                 with state_lock:
                                     retry_blocked_tasks.add(tid)
                                     stopped_reason = (
@@ -1592,6 +1604,8 @@ class StandaloneExecutionRuntime:
                             }
                             if retry_failure:
                                 claim_body["autorun_retry"] = True
+                                if _rebuild_sys(item, retries_used):
+                                    claim_body["rebuild_sys"] = True
                             fut = pool.submit(_run_item, tid, claim_body, None, auth_id)
                             in_flight[tid] = (fut, slot)
                             slot_in_flight[slot] = slot_in_flight.get(slot, 0) + 1
@@ -2301,6 +2315,8 @@ class ExecutionHTTPServer(ThreadingHTTPServer):
         runtime: StandaloneExecutionRuntime,
         frontend_dir: Path,
     ) -> None:
+        from .autorun_jobs import AutorunJobs
+        self.autorun_jobs = AutorunJobs()
         self.runtime = runtime
         self.frontend_dir = frontend_dir.resolve()
         super().__init__(server_address, ExecutionRequestHandler)
@@ -2413,6 +2429,14 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
         try:
             raw_path = self._validated_path(raw_path)
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/jobs/([a-f0-9]{32})", self._strip_prefix(raw_path)[0])
+            if m:
+                job = self.server.autorun_jobs.get(*m.groups())
+                if job is None:
+                    self._send_error_json(404, "ERR_JOB_NOT_FOUND", "任务不存在或已过期。")
+                else:
+                    self._send_json(200, job)
+                return
             if raw_path == "/api/health":
                 remote = rt.service.remote
                 force_mock = bool(rt.service.force_mock)
@@ -2621,7 +2645,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     return
                 if not target.is_dir() or not (target / "manifest.json").is_file():
                     raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", "handoff_dir 不存在或缺少 manifest.json。")
-                req_engine = str(body.get("engine_plugin_id") or "").strip() or None
+                req_engine = str(body.get("engine_plugin_id") or "").strip().lower() or None
                 sel_source = str(body.get("engine_selection_source") or "").strip() or None
                 sess = rt.load_handoff(
                     target,
@@ -2642,7 +2666,8 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun", path)
             if m:
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
-                res = rt.autorun_group(
+                status, res = self.server.autorun_jobs.submit(
+                    rt.autorun_group,
                     m.group(1),
                     group_id=body.get("group_id"),
                     approve_pending=body.get("approve_pending"),
@@ -2650,13 +2675,14 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     max_workers=body.get("max_workers"),
                     reset_retries=bool(body.get("reset_retries", False)),
                 )
-                self._send_json(200, res)
+                self._send_json(status, res)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun_chain", path)
             if m:
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
-                res = rt.autorun_chain(
+                status, res = self.server.autorun_jobs.submit(
+                    rt.autorun_chain,
                     m.group(1),
                     max_groups=body.get("max_groups"),
                     max_errors=body.get("max_errors"),
@@ -2666,7 +2692,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     max_workers=body.get("max_workers"),
                     command_id=body.get("command_id"),
                 )
-                self._send_json(200, res)
+                self._send_json(status, res)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/protocol/(send|ack|reject)", path)
@@ -2714,8 +2740,11 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/([a-z_]+)", path)
             if m:
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
+                if m.group(2) in {"dead_letters", "replay_dead_letter"} and not allow_live:
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求。")
+                    return
                 res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
-                self._send_json(200, res)
+                self._send_json(422 if res.get("degraded") else 200, res)
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")

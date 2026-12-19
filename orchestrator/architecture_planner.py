@@ -1327,7 +1327,8 @@ def normalize_arch_config(config: Any) -> Dict[str, Any]:
     if isinstance(src, dict):
         block = src.get("dag_architect") or src.get("dag_architect_config")
     if not isinstance(block, dict):
-        block = {}
+        # 已归一化的扁平配置（engine 传 planner_cfg=dict(cfg)）直接当 block
+        block = src if isinstance(src, dict) and "mode" in src else {}
     for key in DEFAULT_ARCHITECT_CONFIG:
         if key in block and block[key] is not None:
             cfg[key] = block[key]

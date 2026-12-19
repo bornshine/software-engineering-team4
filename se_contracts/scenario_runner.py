@@ -18,6 +18,7 @@ from .scenario_policy import (
     SCENARIO_BUNDLE_SCHEMA,
     SCENARIO_POLICY_VERSION,
     assert_scenario_coverage,
+    state_bounds,
     build_coverage,
     compute_scenario_fingerprint,
     inspect_scenario_bundle,
@@ -250,7 +251,26 @@ def _as_string_list(value: Any) -> List[str]:
 MANAGED_REPLAY_HARNESS_REL = "game/tools/scenario_replay.mjs"
 
 
-def refresh_authoritative_replay_harness(workdir: Path) -> Optional[str]:
+def _uses_godot_replay(replay_cmd: str) -> bool:
+    return bool(re.search(r"(?:^|\s)--script\s+res://tools/scenario_replay\.gd(?:\s|$)", replay_cmd or ""))
+
+
+def _write_godot_replay(workdir: Path, *, refresh: bool) -> Optional[str]:
+    from importlib import import_module
+
+    rel = "game/tools/scenario_replay.gd"
+    target = workdir / rel
+    if any(path.is_symlink() for path in (target, target.parent, target.parent.parent)):
+        return None
+    if not refresh and target.exists():
+        return None
+    template = import_module("plugins.engines.godot4-2d.plugin").REPLAY_TEMPLATE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(template, encoding="utf-8", newline="\n")
+    return rel
+
+
+def refresh_authoritative_replay_harness(workdir: Path, replay_cmd: str = "") -> Optional[str]:
     """E8 接收前置：把候选 workdir 的受管回放器刷新为当前权威模板。
 
     与 ``stage_authoritative_replay_harness`` 的区别：后者只在 L3 一次性生产沙箱
@@ -259,6 +279,8 @@ def refresh_authoritative_replay_harness(workdir: Path) -> Optional[str]:
     真实回放使用当前契约语义（when_state 操作符 / act.mode 条件 / clamp）。
     返回相对路径；权威模板缺失时返回 None。
     """
+    if _uses_godot_replay(replay_cmd):
+        return _write_godot_replay(workdir, refresh=True)
     if not AUTHORITATIVE_REPLAY_TEMPLATE.is_file():
         return None
     target = workdir / MANAGED_REPLAY_HARNESS_REL
@@ -279,6 +301,8 @@ def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Option
     只允许在一次性生产沙箱里调用（见 ``run_scenarios_replay_with_evidence`` 的
     ``stage_harness`` 说明）；E8/L2 的候选树不得改写。
     """
+    if _uses_godot_replay(replay_cmd):
+        return _write_godot_replay(workdir, refresh=False)
     match = _REPLAY_HARNESS_RE.search(str(replay_cmd or ""))
     if not AUTHORITATIVE_REPLAY_TEMPLATE.is_file():
         return None
@@ -626,11 +650,15 @@ def _author_scenarios_via_llm(
         "contract_events": [e.model_dump(mode="json") for e in contract.events],
         "contract_inputs": [i.model_dump(mode="json") for i in contract.inputs if i.req_id == sys_item.req_id],
         "relevant_adrs": rel_adrs,
+        "required_final_bounds": state_bounds(sys_item),
         "revision_note": force_revision_note,
     }
     sys_prompt = (
         "你是独立 QA 场景设计师。只根据需求卡、共享契约和 ADR 编写可机读的 scenario/v1 验收场景。"
         "必须覆盖 acceptance_criteria 中的每一条 ac_id；只能引用契约内声明的状态、事件和输入 ID。"
+        "每个场景须断言状态变化或非注入事件。初值检查请结合输入驱动的变化，required_final_bounds 两端均须分别作为终值。"
+        "渐进、持续或累积规则须按动作逐步推进，不得把一次普通输入等同于瞬间达边界；"
+        "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
         '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
     )
@@ -740,6 +768,45 @@ def _author_scenarios_via_llm(
     )
 
 
+def _door_progress_cases(item: SystemDeliverable, contract: StateEventsContract) -> List[ScenarioSpec]:
+    """Only bind the known press/release semantics, never guess from numeric bounds alone."""
+    inputs = {i.source_text: i.id for i in contract.inputs if i.req_id == item.req_id}
+    if not (
+        {"IN_PRESS", "IN_RELEASE", "se_drive"} <= inputs.keys()
+        and state_bounds(item).get("door_progress") == (0, 1)
+        and "se_state" in {s.id for s in item.exposed_state_ids}
+        and "EVT_DOOR_OPENED" in {e.id for e in item.emitted_event_ids}
+    ):
+        return []
+    criteria = item.acceptance_criteria
+    signatures = ("初始值为playing", "door_progress逐渐增长", "door_progress开始减少",
+                  "EVT_DOOR_OPENED", "se_drive(action=finish)")
+    if len(criteria) != len(signatures) or not all(k in ac for k, ac in zip(signatures, criteria)):
+        return []
+    req = item.req_id
+    cases = []
+    for idx, (action, start, end, acs) in enumerate([
+        ("IN_RELEASE", 0.5, 0, [1, 3]),
+        ("IN_PRESS", 0, 1, [2, 4]),
+        ("se_drive", 0, 1, [5]),
+    ], 1):
+        command = {"input": inputs[action]}
+        if action == "se_drive":
+            command["mode"] = "finish"
+        cases.append(ScenarioSpec(
+            scenario_id=f"{req}-S{idx:02d}", req_id=req,
+            covers=[f"{req}-AC{i}" for i in acs],
+            initial_state={"door_progress": start},
+            steps=[ScenarioStep(frame=1, actions=[command])],
+            expect=ScenarioExpect(
+                final_state={"door_progress": end, "se_state": "won" if end else "playing"},
+                events_include=["EVT_DOOR_OPENED"] if end else [],
+                events_exclude=[] if end else ["EVT_DOOR_OPENED"],
+            ),
+        ))
+    return cases
+
+
 def author_scenarios_for_sys(
     bundle: HandoffBundle,
     sys_item: SystemDeliverable,
@@ -774,15 +841,23 @@ def author_scenarios_for_sys(
         )
         if has_key:
             try:
-                scenarios = _author_scenarios_via_llm(
-                    bundle,
-                    sys_item,
-                    contract,
-                    qa_config,
-                    force_revision_note=force_revision_note,
-                )
-                validate_scenarios(scenarios, sys_item, contract)
-                assert_scenario_coverage(scenarios, sys_item, contract)
+                revision = force_revision_note
+                for attempt in range(2):
+                    scenarios = _author_scenarios_via_llm(
+                        bundle, sys_item, contract, qa_config, force_revision_note=revision,
+                    )
+                    try:
+                        validate_scenarios(scenarios, sys_item, contract)
+                        assert_scenario_coverage(scenarios, sys_item, contract)
+                        break
+                    except OrchestratorError as gap:
+                        if attempt or gap.code not in ("ERR_SCENARIO_INVALID", "ERR_SCENARIO_COVERAGE_GAP"):
+                            raise
+                        revision = (
+                            f"{force_revision_note}\n上次校验失败：{gap.message}。"
+                            "请返回修正后的完整场景集。边界场景须用契约输入驱动，"
+                            "在 expect.final_state 断言对应终值，不能仅设置初值。"
+                        )
             except Exception as exc:
                 if isinstance(exc, OrchestratorError):
                     err_text = f"{exc.code}: {exc.message}"
@@ -799,6 +874,8 @@ def author_scenarios_for_sys(
         elif error_out is not None:
             error_out.append("未配置 QA 模型密钥，使用确定性场景兜底。")
 
+    if not scenarios:
+        scenarios = _door_progress_cases(sys_item, contract)
     if not scenarios:
         req_inputs = [i for i in contract.inputs if i.req_id == req_id]
         first_input = req_inputs[0].id if req_inputs else None

@@ -777,7 +777,7 @@ def triage_proposals(
             ]
         },
         timeout_sec=TRIAGE_TIMEOUT_SEC,
-        max_attempts=1,
+        max_attempts=3,
     )
     if t_resp.ok:
         for cl in t_resp.payload.get("semantic_conflicts", []):
@@ -1089,8 +1089,8 @@ def merge_and_verify_skeleton(
                 "changes": [c.model_dump(mode="json") for c in changes],
                 "blast_radius_summary": blast_radius,
             },
-            timeout_sec=120,
-            max_attempts=1,
+            timeout_sec=180,
+            max_attempts=3,
         )
         if not resp.ok:
             raise DeliberationError("ERR_STEP2_DIFF_VERIFY_FAILED", resp.error_message)

@@ -14,6 +14,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -120,6 +121,28 @@ class TestL23ScenarioPolicy(unittest.TestCase):
                  "SYS-002-S04": 100, "SYS-002-S05": 5},
                 finals,
             )
+
+    def test_boundary_feedback_rewrites_once_then_falls_back_if_needed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            full, _ = self._author_sys002(root)
+            weak = [s for s in full if s.scenario_id != "SYS-002-S03"]
+            for second in (full, weak):
+                errors = []
+                with patch("se_contracts.scenario_runner._author_scenarios_via_llm",
+                           side_effect=[weak, second]) as model:
+                    specs, _ = author_scenarios_for_sys(
+                        self.bundle, self.sys002, self.contract, root,
+                        is_mock_mode=False, qa_config={"api_key": "fake"},
+                        force_revision_note="original", error_out=errors,
+                    )
+                self.assertEqual(model.call_count, 2)
+                note = model.call_args.kwargs["force_revision_note"]
+                self.assertIn("original", note)
+                self.assertIn("ST_COURT_SUSPICION", note)
+                self.assertIn("下界 0", note)
+                self.assertEqual(bool(errors), second is weak)
+                self.assertEqual(build_coverage(specs, self.sys002, self.contract)["status"], "complete")
 
     def test_coverage_gaps_for_weak_scenario_subset(self) -> None:
         with tempfile.TemporaryDirectory() as td:

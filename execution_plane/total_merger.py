@@ -141,9 +141,12 @@ from .total_verify import (
 from .release_evidence import (
     build_candidate_receipt, build_withdrawal_receipt, create_verified_tag, optional_withdrawal_paths,
     previous_writers, verify_release_history, verify_scenario_binding,
+    RELEASE_ENTRY_ENGINES, run_release_entry, verify_entry_evidence,
 )
 from .release_contract import ReleaseContract
 from .html_release_entry import run_html_entry
+from se_contracts.release_plan import (
+    published_acceptance_evidence, scenario_approval_binding)
 from se_contracts.write_scope import is_path_allowed
 
 __all__ = ["TotalMerger"]
@@ -186,6 +189,25 @@ def _coerce_bundle(value: Any) -> Optional[HandoffBundle]:
     return None
 
 
+def scenario_replay_outcomes(check_records):
+    """QA-FINAL 场景回放判定：返回 (blocking_reasons, notes)。
+
+    无 SYS 时 level1 给 NOT_APPLICABLE/NONE——不适用而非失败，只记 note；
+    有 SYS 时 NOT_RUN/FAIL/非 REAL 仍是 blocking（mock 模式下调用方再
+    降级为 release_blocker）。PASS/REAL 不产生任何条目。
+    """
+    blocking, notes = [], []
+    for rec in check_records:
+        if not str(rec.check_id).endswith("SCENARIO.REPLAY"):
+            continue
+        if rec.result == "NOT_APPLICABLE":
+            notes.append(f"scenario_replay_not_applicable:{rec.check_id}")
+        elif rec.run_mode != "REAL" or rec.result != "PASS":
+            blocking.append(
+                f"scenario_replay_not_real:{rec.check_id}:{rec.result}/{rec.run_mode}")
+    return blocking, notes
+
+
 class TotalMerger:
     """Single-writer total-project merger; see module docstring."""
 
@@ -204,6 +226,7 @@ class TotalMerger:
         release_contracts=None,
         release_plan_provider=None,
         require_published_plan=False,
+        machine_failure_retries=1,
     ) -> None:
         self.state_root = Path(state_root).resolve()
         self.state_root.mkdir(parents=True, exist_ok=True)
@@ -219,6 +242,11 @@ class TotalMerger:
         self.release_contracts = deepcopy(release_contracts if release_contracts is not None else [])
         self.release_plan_provider = release_plan_provider
         self.require_published_plan = require_published_plan
+        # 机器失败（L2 QA 模型失败/工作树等）有界自动重触发次数：包回
+        # QUEUED 后无人再调 run_merge 是 HTML 真跑的死等点，故在同一次
+        # run_merge 内重试；默认 1 次额外尝试，耗尽仍抛机器失败、包保持
+        # QUEUED 可由运营再次 receive 重触发。设 0 关闭。
+        self.machine_failure_retries = max(0, int(machine_failure_retries))
         # Manager only supplies connector generation / contracts / build-smoke;
         # its workspace layout is not used (GitSandbox binds the repo directly).
         self._manager = WorkspaceManager(
@@ -251,7 +279,7 @@ class TotalMerger:
         return {path: _blob_digest(git, head, path) for path in paths.split("\x00")
                 if path and is_path_allowed(path, scope)}
 
-    def _release_contract(self, project_id, spec_version, *, required=True):
+    def _release_contract(self, project_id, spec_version, *, required=True, plan=None):
         if not isinstance(self.release_contracts, list):
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布审批配置必须为列表。")
         options = [item for item in self.release_contracts if isinstance(item, dict)
@@ -266,8 +294,9 @@ class TotalMerger:
         except ValueError as exc:
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "运营审批发布配置无效。",
                                    {"reason": "release_contract_invalid", "validation": str(exc)}) from exc
-        plan = self.release_plan_provider(project_id, spec_version) if self.release_plan_provider else None
-        published = (plan or {}).get("published_plan")
+        if plan is None:
+            plan = self._current_plan(project_id, spec_version)
+        published = plan.get("published_plan")
         if self.require_published_plan and not published:
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式发布须有 L2 发布的权威计划。",
                                    {"reason": "published_plan_missing"})
@@ -287,6 +316,96 @@ class TotalMerger:
                                    {"reason": "release_plan_changed", "approved_plan": contract.plan_sha256,
                                     "current_plan": (plan or {}).get("graph_sha256")})
         return contract
+
+    # -- SYS scenario approval (approved-by-plan) -------------------------------
+    # 场景在合流验证时著写，运营跑前无法预批准文件哈希（死锁）。运营批准
+    # 已发布计划+handoff（acceptance.scenarios="approved-by-plan"）时，
+    # 场景集在合流回执里逐文件记哈希、发布门核对回执与 head 一致；
+    # contract 逐文件预批准哈希（scenario_files 非空）时保持旧严格口径。
+
+    def _acceptance_evidence(self, project_id, spec_version):
+        """当前发布计划的 acceptance_basis 证据引用（无计划/provider 时 None）。
+
+        最终报告与发布门都记录同一份：plan_sha256 + acceptance_basis_sha256
+        + check_config_sha256，L2 据此把完成投影与本地发布计划对齐；旧计划
+        legacy_plan=True、basis 摘要为 None，显式暴露未绑定同一判据。
+        """
+        if not self.release_plan_provider:
+            return None
+        try:
+            plan = self.release_plan_provider(project_id, spec_version) or {}
+        except Exception:
+            return None
+        return published_acceptance_evidence(plan.get("published_plan"))
+
+    def _scenario_binding(self, project_id, spec_version, contract):
+        if contract is None or not self.release_plan_provider:
+            return None
+        plan = self.release_plan_provider(project_id, spec_version) or {}
+        return scenario_approval_binding(
+            plan.get("published_plan"),
+            contract_plan_sha256=contract.plan_sha256,
+            scenario_files=contract.scenario_files,
+        )
+
+    @staticmethod
+    def _actual_scenario_files(git, commit):
+        paths = _git_bytes(
+            git, ["ls-tree", "-r", "--name-only", "-z", commit]).decode("utf-8")
+        return {
+            path: _blob_digest(git, commit, path)
+            for path in paths.split("\x00")
+            if path.startswith("game/tests/scenarios/")
+        }
+
+    def _effective_scenario_contract(self, project_id, spec_version, git, commit, contract):
+        """Return (contract_for_receipt, binding, actual_scenario_files).
+
+        approved-by-plan 时把候选提交里实际著写的场景集填入 contract 副本
+        供 build_candidate_receipt 校验；原 contract identity 不变（回执
+        后处理把 release_binding 写回原 identity 并附 scenario_approval）。
+        """
+        binding = self._scenario_binding(project_id, spec_version, contract)
+        if binding is None:
+            return contract, None, None
+        actual = self._actual_scenario_files(git, commit)
+        effective = contract.model_copy(update={
+            "scenario_files": actual,
+            "scenario_sha256": stable_json_sha256(actual),
+        })
+        return effective, binding, actual
+
+    @staticmethod
+    def _bind_receipt_scenario(receipt, contract, binding, actual):
+        if binding is None or not isinstance(receipt, dict):
+            return receipt
+        receipt["release_binding"] = contract.identity
+        receipt["scenario_approval"] = {
+            **binding,
+            "scenario_files": actual,
+            "scenario_sha256": stable_json_sha256(actual),
+        }
+        receipt.pop("receipt_sha256", None)
+        receipt["receipt_sha256"] = stable_json_sha256(receipt)
+        return receipt
+
+    def _run_with_machine_retry(self, fn):
+        """机器类失败有界重触发：fn 抛 MACHINE_FAILURE_CODES 时重试。
+
+        包在 _verify_and_merge 内已回 QUEUED 并 bump attempt；重试即再次
+        验证同一包（L2 QA 模型瞬时失败可自愈）。非机器失败不重试。
+        """
+        retries = 0
+        while True:
+            try:
+                return fn()
+            except IntegrationError as exc:
+                if exc.code not in MACHINE_FAILURE_CODES or retries >= self.machine_failure_retries:
+                    raise
+                retries += 1
+                logger.warning(
+                    "total merge machine failure %s, auto-retry %s/%s",
+                    exc.code, retries, self.machine_failure_retries)
 
     def _verify_root(self, project_id: str, spec_version: str) -> Path:
         return self._base_dir(project_id, spec_version) / "verify_worktrees"
@@ -571,6 +690,7 @@ class TotalMerger:
             "check_version": CHECK_VERSION,
             "project_id": project_id,
             "spec_version": spec_version,
+            "rework_generation": self._rework_generation(self.store.get_integration(project_id, spec_version)),
             "packages": [entries[g] for g in sorted(entries)],
             "updated_at": utc_now_iso(),
         }
@@ -736,8 +856,7 @@ class TotalMerger:
             # 清单表面齐全也不能自动完成，否则 reconcile / run_qa_final 会
             # 在改版合入前于旧 head 上重组 completion、重跑 QA，静默跳过
             # 返工。改版合入的 _after_merge_bookkeeping 先把 REWORK 翻回
-            # COLLECTING 再调本函数，故正常改版收尾不受影响；显式
-            # declare_complete 仍是人工出口，不在此拦截。
+            # COLLECTING 再调本函数，故正常改版收尾不受影响。
             return False
         expected = row.get("expected_groups")
         if not expected:
@@ -823,6 +942,20 @@ class TotalMerger:
 
     # -- submit -------------------------------------------------------------------
 
+    def _check_package_replay(self, integration, row):
+        if not self._rework_generation(integration):
+            return
+        gid = row["group_id"]
+        plan = self._current_plan(row["project_id"], row["spec_version"])
+        group = ((plan or {}).get("dispatched") or {}).get(gid) or {}
+        revoked = group.get("revoked_deliveries") or []
+        if (any(item.get("package_sha256") == row["package_sha256"] for item in revoked)
+                or row["status"] == TotalPackageStatus.SUPERSEDED.value
+                or (integration["state"] == TotalIntegrationState.REWORK.value
+                    and row["status"] == TotalPackageStatus.MERGED.value and not group)):
+            raise IntegrationError(ERR_TOTAL_STATE_CONFLICT, "返工后不得复用旧交付包。",
+                                   {"group_id": gid, "package_sha256": row["package_sha256"]})
+
     def submit_package(
         self,
         project_id: str,
@@ -863,6 +996,7 @@ class TotalMerger:
             )
             existing = self.store.get_package(project_id, spec_version, group_id, package_sha256)
             if existing is not None:
+                self._check_package_replay(integration, existing)
                 if candidate_id and not existing.get("candidate_id"):
                     existing = self.store.update_package(
                         project_id, spec_version, group_id, package_sha256,
@@ -928,6 +1062,7 @@ class TotalMerger:
                     {"group_id": group_id},
                 )
             row = self._select_package(project_id, spec_version, group_id, package_sha256)
+            self._check_package_replay(integration, row)
             payload_in = self._payload_dict(
                 group_entry=group_entry, artifacts=artifacts, plan_groups=plan_groups,
                 session=sess_in, bundle=bund_in, submitted_by=TOTAL_EVENT_SOURCE,
@@ -982,7 +1117,8 @@ class TotalMerger:
                         {"group_id": group_id, "package_sha256": row["package_sha256"],
                          "merged_package_sha256": other["package_sha256"]},
                     )
-            return self._verify_and_merge(project_id, spec_version, row)
+            return self._run_with_machine_retry(
+                lambda: self._verify_and_merge(project_id, spec_version, row))
 
     def _select_package(
         self, project_id: str, spec_version: str, group_id: str,
@@ -1037,6 +1173,14 @@ class TotalMerger:
         if gdd_ref and group_entry.get("group_kind") != "bootstrap":
             ensure_task(sess, f"INTEG-{gdd_ref}", group_entry=group_entry)
         bund, synthetic_bundle = ensure_bundle(project_id, spec_version, bund, sess)
+        if not synthetic_bundle:
+            # Existing queued candidates and dirty retries bypass production.
+            # Keep the submitted payload immutable for replay and auditing.
+            from .service import _normalize_sys_artifact
+            artifacts = deepcopy(artifacts)
+            for tid, artifact in artifacts.items():
+                if isinstance(artifact, dict):
+                    _normalize_sys_artifact(sess.tasks.get(tid), bund, artifact, self.blob_store, session=sess)
         return (
             group_entry, artifacts, sess, bund,
             synthetic_session or synthetic_bundle, payload.get("plan_groups"),
@@ -1108,12 +1252,22 @@ class TotalMerger:
         if outcome.verdict == "TECH_ACCEPTED" and outcome.verification_mode == "real":
             git = self._git(project_id, spec_version)
             try:
+                release_contract = self._release_contract(
+                    project_id, spec_version, required=False)
+                effective_contract, scenario_binding, actual_scenarios = (
+                    self._effective_scenario_contract(
+                        project_id, spec_version, git,
+                        outcome.candidate_commit, release_contract)
+                    if release_contract is not None else (None, None, None))
                 independent_receipt = build_candidate_receipt(
                     git, row, outcome, group_entry, artifacts, remove_paths,
                     previous_writers(git, outcome.integration_base, packages,
                                      extra_receipts=self._release_withdrawals(project_id, spec_version)),
-                    contract=self._release_contract(project_id, spec_version, required=False),
+                    contract=effective_contract,
                 )
+                independent_receipt = self._bind_receipt_scenario(
+                    independent_receipt, release_contract,
+                    scenario_binding, actual_scenarios)
             except IntegrationError as exc:
                 if exc.code in MACHINE_FAILURE_CODES:
                     self.store.update_package(
@@ -1380,8 +1534,9 @@ class TotalMerger:
         _validate_id(group_id, "group_id")
         _validate_sha(package_sha256)
         with self._lock_for(project_id, spec_version):
-            self._ensure_integration(project_id, spec_version)
+            integration = self._ensure_integration(project_id, spec_version)
             row = self._select_package(project_id, spec_version, group_id, package_sha256)
+            self._check_package_replay(integration, row)
             if row["status"] == TotalPackageStatus.MERGED.value:
                 receipt = self._stored_receipt(row)
                 if receipt is not None:
@@ -1510,6 +1665,19 @@ class TotalMerger:
 
     # -- completion -----------------------------------------------------------------
 
+    def _current_plan(self, project_id, spec_version):
+        return (self.release_plan_provider(project_id, spec_version) if self.release_plan_provider else None) or {}
+
+    @staticmethod
+    def _planned_groups(plan):
+        if not plan or plan.get("revoked"):
+            return {}
+        published = plan.get("published_plan")
+        if not published:
+            return plan.get("groups") or {}
+        groups = published.get("groups") or {}
+        return groups if set(groups) == set(plan.get("groups") or {}) else {}
+
     def set_expected_groups(
         self,
         project_id: str,
@@ -1518,33 +1686,48 @@ class TotalMerger:
     ) -> IntegrationSnapshot:
         _validate_id(project_id, "project_id")
         _validate_id(spec_version, "spec_version")
-        groups = None
-        if expected_groups is not None:
-            groups = [_validate_id(str(g), "expected_group") for g in expected_groups]
-            groups = list(dict.fromkeys(groups))
+        if (not isinstance(expected_groups, (list, tuple)) or not expected_groups
+                or not all(isinstance(g, str) for g in expected_groups)):
+            raise IntegrationError(ERR_TOTAL_STATE_CONFLICT, "交付组清单必须为非空组 ID 数组。")
+        groups = [_validate_id(g, "expected_group") for g in expected_groups]
         with self._lock_for(project_id, spec_version):
+            planned = set(self._planned_groups(self._current_plan(project_id, spec_version)))
+            if set(groups) != planned or len(groups) != len(planned):
+                raise IntegrationError(ERR_TOTAL_STATE_CONFLICT, "交付组清单必须与完整执行计划一致。",
+                                       {"missing_expected": sorted(planned - set(groups)),
+                                        "unexpected_groups": sorted(set(groups) - planned)})
             self._ensure_integration(project_id, spec_version)
             self.store.update_integration(
                 project_id, spec_version, expected_groups=groups
             )
-            if groups:
-                self._maybe_auto_complete(project_id, spec_version)
+            self._maybe_auto_complete(project_id, spec_version)
             return self._snapshot(project_id, spec_version)
 
     def _completion_blockers(
         self, project_id: str, spec_version: str
     ) -> Tuple[Dict[str, List[str]], List[str], int]:
         blockers, packages = self._blockers(project_id, spec_version)
-        row = self.store.get_integration(project_id, spec_version) or {}
-        expected = row.get("expected_groups") or []
-        contract = self._release_contract(project_id, spec_version, required=False)
-        if contract:
+        # The persisted list only opts into automatic completion. Without
+        # an approved optional exemption every planned group must merge.
+        plan = self._current_plan(project_id, spec_version)
+        expected = sorted(self._planned_groups(plan))
+        if not expected:
+            blockers["PLAN_UNAVAILABLE"] = []
+            return blockers, [], 0
+        contract = self._release_contract(project_id, spec_version, required=False, plan=plan)
+        if contract and plan.get("published_plan"):
             expected = contract.required_groups
             optional = set(contract.optional_groups)
             blockers = {status: [gid for gid in groups if gid not in optional]
                         for status, groups in blockers.items()}
             blockers = {status: groups for status, groups in blockers.items() if groups}
         latest = self._latest_by_group(packages)
+        # One revised group can leave REWORK while other revoked groups
+        # still point at their previous merged revisions.
+        for gid, group in (plan.get("dispatched") or {}).items():
+            if gid in latest and any(item.get("package_sha256") == latest[gid]["package_sha256"]
+                                     for item in group.get("revoked_deliveries") or []):
+                del latest[gid]
         missing = [
             g for g in expected
             if (latest.get(g) or {}).get("status") != TotalPackageStatus.MERGED.value
@@ -1585,12 +1768,14 @@ class TotalMerger:
                 raise IntegrationError(
                     ERR_TOTAL_STATE_CONFLICT, "总工程已 RELEASED。", {"state": row.get("state")}
                 )
+            if row.get("state") == TotalIntegrationState.REWORK.value:
+                raise IntegrationError(ERR_TOTAL_NOT_COMPLETE, "打回后须先合入返工包。")
+            self._raise_if_blocked(project_id, spec_version, "declare_complete")
             existing = row.get("completion")
             if existing and int(existing.get("rework_generation") or 0) == self._rework_generation(row):
                 return self._snapshot(project_id, spec_version)
             # A completion from an older rework generation is stale: fall
             # through and record a fresh one under the current generation.
-            self._raise_if_blocked(project_id, spec_version, "declare_complete")
             completion = CompletionRecord(
                 mode=CompletionMode.DECLARED, by=declared_by, at=utc_now_iso(),
                 rework_generation=self._rework_generation(row),
@@ -1666,7 +1851,9 @@ class TotalMerger:
                     or synthetic or original.get("verification_mode") != "real"):
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "原提交或原授权无法审计核验，须重建候选。",
                                        {"reason": "backfill_authorization_unverifiable", "candidate_commit": commit})
-            verify_scenario_binding(git, head, contract.scenario_files, complete=True)
+            scenario_binding = self._scenario_binding(project_id, spec_version, contract)
+            if scenario_binding is None:
+                verify_scenario_binding(git, head, contract.scenario_files, complete=True)
             repro_key = stable_json_sha256({"audit_backfill": commit, **contract.identity})
             try:
                 outcome = verify_package(
@@ -1684,13 +1871,18 @@ class TotalMerger:
                 outcome.integration_base = row["integration_base"]
                 outcome.managed_outputs = original.get("managed_outputs") or []
                 outcome.tree_files = original.get("tree_files") or {}
+                effective_contract, scenario_binding, actual_scenarios = (
+                    self._effective_scenario_contract(
+                        project_id, spec_version, git, reverified_commit, contract))
                 proof = build_candidate_receipt(
                     git, row, outcome, {**group_entry, "release_authorization": authorization},
                     artifacts, [], previous_writers(
                         git, row["integration_base"], packages,
                         extra_receipts=self._release_withdrawals(project_id, spec_version)),
-                    contract=contract, reverified_commit=reverified_commit,
+                    contract=effective_contract, reverified_commit=reverified_commit,
                 )
+                proof = self._bind_receipt_scenario(
+                    proof, contract, scenario_binding, actual_scenarios)
             finally:
                 git._run_git(["update-ref", "-d", candidate_ref_for(gid, repro_key)])
             proof.pop("receipt_sha256")
@@ -1776,7 +1968,7 @@ class TotalMerger:
 
     def _release_gate(self, project_id, spec_version, git, head, *, engine=None):
         contract = self._release_contract(project_id, spec_version)
-        if contract.engine not in {"html5-web", "web-canvas-ts"} or (engine and engine != contract.engine):
+        if contract.engine not in RELEASE_ENTRY_ENGINES or (engine and engine != contract.engine):
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "所选引擎没有匹配的真实入口发布验收。",
                                    {"reason": "release_entry_unsupported", "engine": engine or contract.engine})
         packages = self.store.list_packages(project_id, spec_version)
@@ -1834,11 +2026,47 @@ class TotalMerger:
                         or audit_receipt.get("git_tree_sha") != row["candidate_tree"]):
                     raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "委托合流回执无效。",
                                            {"reason": "delegated_receipt_invalid", "group_id": gid})
-        verify_scenario_binding(git, head, contract.scenario_files, complete=True)
         published = current_plan.get("published_plan") or {}
-        return contract, {**contract.identity, "plan_version": published.get("plan_version"),
-                          "history_sha256": stable_json_sha256(history),
-                          "history_receipts": history["receipts"]}
+        scenario_binding = scenario_approval_binding(
+            published, contract_plan_sha256=contract.plan_sha256,
+            scenario_files=contract.scenario_files)
+        gate = {**contract.identity, "plan_version": published.get("plan_version"),
+                "history_sha256": stable_json_sha256(history),
+                "history_receipts": history["receipts"]}
+        acceptance_evidence = published_acceptance_evidence(published)
+        if acceptance_evidence:
+            if not acceptance_evidence["legacy_plan"] and not acceptance_evidence["acceptance_basis_valid"]:
+                raise IntegrationError(
+                    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                    "发布计划 acceptance_basis 摘要不一致，验收判据不可信。",
+                    {"reason": "acceptance_basis_mismatch"})
+            gate["acceptance_evidence"] = acceptance_evidence
+            gate["acceptance_basis_sha256"] = acceptance_evidence["acceptance_basis_sha256"]
+        if scenario_binding is None:
+            verify_scenario_binding(git, head, contract.scenario_files, complete=True)
+        else:
+            # approved-by-plan：场景集以合流回执逐文件哈希为准，head 实际
+            # 文件必须与回执记录一致（合流后改场景即在此拦截），并把实际
+            # 场景摘要记入发布证据供运营事后批准/审计。
+            actual_scenarios = self._actual_scenario_files(git, head)
+            for gid, row in latest.items():
+                if row["status"] != TotalPackageStatus.MERGED.value:
+                    continue
+                approval = ((row.get("receipt") or {}).get("release_receipt") or {}).get(
+                    "scenario_approval") or {}
+                for path, digest in (approval.get("scenario_files") or {}).items():
+                    if actual_scenarios.get(path) != digest:
+                        raise IntegrationError(
+                            ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                            "合流后验收场景已被改动，与回执记录不符。",
+                            {"reason": "release_scenario_digest_mismatch",
+                             "group_id": gid, "path": path})
+            gate["scenario_approval"] = {
+                **scenario_binding,
+                "scenario_files": actual_scenarios,
+                "scenario_sha256": stable_json_sha256(actual_scenarios),
+            }
+        return contract, gate
 
     def run_qa_final(
         self,
@@ -1987,10 +2215,9 @@ class TotalMerger:
                             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式终检缺少引擎选择。",
                                                    {"reason": "release_engine_missing"})
                         contract, gate = self._release_gate(project_id, spec_version, git, head_commit, engine=engine)
-                        steps = run_html_entry(checkout, contract.html_cases,
-                                               browser_executable=contract.browser_executable)
+                        entry, steps = run_release_entry(checkout, contract)
                         release_evidence = {**gate, "engine": engine, "head_commit": head_commit,
-                                            "head_tree": head_tree_value, "entry": "game/index.html",
+                                            "head_tree": head_tree_value, "entry": entry,
                                             "entry_result": "PASS", "steps": steps}
                     except IntegrationError as exc:
                         release_gate_error = {"reason": exc.evidence.get("reason", exc.code),
@@ -2065,6 +2292,13 @@ class TotalMerger:
             else:
                 blocking.append(reason)
 
+        acceptance_evidence = self._acceptance_evidence(project_id, spec_version)
+        if acceptance_evidence and not acceptance_evidence["legacy_plan"] \
+                and not acceptance_evidence["acceptance_basis_valid"]:
+            blocking.append("acceptance_basis_mismatch")
+        elif acceptance_evidence and acceptance_evidence["legacy_plan"]:
+            notes.append("legacy_published_plan: 发布计划无 acceptance_basis，"
+                         "最终报告未绑定统一验收判据摘要")
         if not l1_rep.passed:
             blocking.append("l1_checks_failed")
         if release_gate_error:
@@ -2089,11 +2323,10 @@ class TotalMerger:
             blocking.append(
                 "l1_manual_required:" + ",".join(str(x) for x in l1_rep.manual_required[:3])
             )
-        for rec in l1_rep.check_records:
-            if str(rec.check_id).endswith("SCENARIO.REPLAY") and (
-                rec.run_mode != "REAL" or rec.result != "PASS"
-            ):
-                mark_mock_only(f"scenario_replay_not_real:{rec.check_id}:{rec.result}/{rec.run_mode}")
+        replay_blocking, replay_notes = scenario_replay_outcomes(l1_rep.check_records)
+        notes.extend(replay_notes)
+        for reason in replay_blocking:
+            mark_mock_only(reason)
         if bs_rec.result != "PASS" or bs_rec.run_mode != "REAL":
             mark_mock_only(f"build_smoke_not_real:{bs_rec.result}/{bs_rec.run_mode}")
         if l2_mock:
@@ -2170,6 +2403,12 @@ class TotalMerger:
             scoped_out_sys_tasks=scoped_out_sys,
             release_evidence=release_evidence,
             release_gate_error=release_gate_error,
+            acceptance_evidence=acceptance_evidence,
+            acceptance_basis_sha256=(acceptance_evidence or {}).get("acceptance_basis_sha256"),
+            plan_sha256=(acceptance_evidence or {}).get("plan_sha256"),
+            check_config_sha256=(acceptance_evidence or {}).get("check_config_sha256"),
+            **({"check_version": acceptance_evidence["check_version"]}
+               if acceptance_evidence and acceptance_evidence.get("check_version") else {}),
             **({"l2_error": l2_error} if l2_error else {}),
         )
         if passed:
@@ -2357,15 +2596,9 @@ class TotalMerger:
             evidence = (report.model_extra or {}).get("release_evidence") or {}
             contract, gate = self._release_gate(project_id, spec_version, git, head_commit,
                                                 engine=evidence.get("engine"))
-            if (any(evidence.get(key) != value for key, value in gate.items())
-                    or evidence.get("head_commit") != head_commit
-                    or evidence.get("head_tree") != report.head_tree
-                    or evidence.get("engine") != contract.engine
-                    or evidence.get("entry_result") != "PASS"
-                    or evidence.get("steps") != [
-                        {"case": case.id, "step": step.id, "outcome": step.outcome}
-                        for case in contract.html_cases for step in case.steps
-                    ]):
+            try:
+                verify_entry_evidence(contract, evidence, gate, head_commit, report.head_tree)
+            except Exception:
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "缺少当前发布树的真实入口通过证据。",
                                        {"reason": "real_entry_evidence_missing_or_stale"})
             # Never move an existing release tag: same target is a no-op,
@@ -2421,7 +2654,7 @@ class TotalMerger:
             generation = self._rework_generation(row) + 1
             self.store.update_integration(
                 project_id, spec_version,
-                completion=None,
+                completion=None, qa_final_report=None, final_delivery=None,
                 rework_generation=generation,
                 state=TotalIntegrationState.REWORK.value,
             )
@@ -2558,6 +2791,19 @@ class TotalMerger:
         if isinstance(row.get("qa_final_report"), dict):
             try:
                 qa_summary = QaFinalReport.model_validate(row["qa_final_report"]).summary()
+                # 摘要投影带上验收证据引用，L2 完成投影据此与本地计划对齐。
+                raw_report = row["qa_final_report"]
+                raw_evidence = raw_report.get("acceptance_evidence") \
+                    if isinstance(raw_report.get("acceptance_evidence"), dict) else {}
+                qa_summary.update({
+                    "check_version": raw_report.get("check_version"),
+                    "plan_sha256": raw_report.get("plan_sha256") or raw_evidence.get("plan_sha256"),
+                    "acceptance_basis_sha256": raw_report.get("acceptance_basis_sha256")
+                        or raw_evidence.get("acceptance_basis_sha256"),
+                    "check_config_sha256": raw_report.get("check_config_sha256")
+                        or raw_evidence.get("check_config_sha256"),
+                    "legacy_plan": raw_evidence.get("legacy_plan"),
+                })
             except Exception:
                 qa_summary = None
         head_commit = row.get("head_commit")

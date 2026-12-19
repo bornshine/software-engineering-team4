@@ -78,6 +78,11 @@ def propose_tech_profile(
     return profile
 
 
+def is_requirement_input_id(value: object) -> bool:
+    """与 SYS 产物规范化共用判定，保留动作名的原始拼写。"""
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", value) is not None
+
+
 def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int) -> str:
     """为系统输入自然语言描述生成稳定、唯一的 IN_* 动作标识符。"""
     matched_parts: List[str] = []
@@ -112,7 +117,7 @@ def build_state_events_contract(
     §5.3 与 §9.2 步骤 2：
     - states / events 完全由代码从系统需求表提取；
     - referenced_by 通过正则扫描 business_rules / edge_cases 生成；
-    - inputs 按 source_text 逐字匹配沿用旧 IN_* 标识，新增或改写项登记需要补登列表。
+    - 显式动作 ID 原样登记，描述性 inputs 按 source_text 逐字匹配沿用旧 IN_* 标识，新增或改写项登记需要补登列表。
     """
     state_map: Dict[str, StateContractItem] = {}
     event_map: Dict[str, EventContractItem] = {}
@@ -174,13 +179,23 @@ def build_state_events_contract(
         for inp in previous_contract.inputs:
             prev_by_key[(inp.req_id, inp.source_text)] = inp.id
 
-    used_input_ids: Set[str] = set()
+    # 先预留所有显式 ID，避免旧映射或自然语言派生名抢占后续需求的动作。
+    used_input_ids = {
+        text for req in bundle.system_requirements.stage_deliverables
+        for text in req.inputs if is_requirement_input_id(text)
+    }
     inputs: List[InputActionDef] = []
     new_or_changed_inputs: List[str] = []
 
     for sys_item in bundle.system_requirements.stage_deliverables:
         for idx, text in enumerate(sys_item.inputs, start=1):
             key = (sys_item.req_id, text)
+            if is_requirement_input_id(text):
+                # 同一动作可被多个系统使用，保留每个 req_id 的绑定。
+                inputs.append(InputActionDef(id=text, req_id=sys_item.req_id, source_text=text))
+                if previous_contract is not None and prev_by_key.get(key) != text:
+                    new_or_changed_inputs.append(text)
+                continue
             if key in prev_by_key and prev_by_key[key] not in used_input_ids:
                 in_id = prev_by_key[key]
                 used_input_ids.add(in_id)

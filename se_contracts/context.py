@@ -5,6 +5,7 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from .contracts_builder import build_state_events_contract
 from .deliverable_specs import (
     DEFAULT_ENGINE_ID,
     ENGINE_DELIVERABLE_SPECS,
@@ -64,6 +65,12 @@ def _declared_id(item: Any) -> str:
     else:
         value = getattr(item, "id", None)
     return str(value).strip() if value is not None else ""
+
+
+def sys_contract_for_checks(session: SessionState, bundle: HandoffBundle):
+    """需求决定显式 ID，旧会话仅提供仍匹配的描述性输入映射。"""
+    contract, _ = build_state_events_contract(bundle, session.state_events)
+    return contract
 
 
 def contract_id_whitelist(contract: Any) -> Dict[str, List[str]]:
@@ -346,13 +353,13 @@ BOOTSTRAP_SKELETON_REVIEW_NOTE = (
     "本任务是 bootstrap/TECH-001 工程骨架，按骨架口径审校：只审 "
     "1) 共享状态/事件/数据格式契约完整且自洽（契约 ID 与 state_event_contract 一致、无自造 ID）；"
     "2) 工程入口存在且有实质逻辑（非空壳/占位），output_contract.required_files 齐全；"
-    "3) 构建/冒烟脚本非占位且目标文件真实存在（实际运行由后续阶段执行）；"
+    "3) 仅核对本引擎验收标准列出的工具，脚本非占位且目标文件真实存在，不得追加其他引擎产物；"
     "4) 回放 harness/回放测试桩就位；"
     "5) 写域、哈希与文件格式合规。"
     "禁止以 SYS 业务规则打回骨架：具体玩法事件处理、同帧并发优先级、业务日志、"
     "数值结算/钳位、阶段前置校验等 SYS 业务细节缺失或未实现，不构成骨架失败，"
     "那些由 SYS 任务自身审校、INTEG 与 QA-FINAL 全量把关。"
-    "骨架本身不合格（缺入口/必需文件、契约不一致、构建或冒烟脚本占位或悬空、"
+    "骨架本身不合格（缺入口/必需文件、契约不一致、必需工具占位或悬空、"
     "回放 harness 缺失、写域/哈希/格式违规）仍必须判 FAIL。"
     "审校契约 ID 时只校验以 ST_/EVT_/IN_ 开头的全大写标识符；"
     "submittedEvidence/currentDay/phase/final_state 等小写开头的内部持久化键不是契约 ID，"
@@ -368,6 +375,16 @@ BOOTSTRAP_SKELETON_ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
         ),
     }
 ]
+
+
+def godot_tech_criteria() -> List[Dict[str, str]]:
+    spec = ENGINE_DELIVERABLE_SPECS["godot4-2d"]
+    return [{"ac_id": "TECH-001-AC1", "text": (
+        "Godot TECH 仅验收共享状态/事件和数据格式契约及以下骨架文件："
+        + "、".join(spec.required_files) + "。" + spec.contract_notes
+        + "无头工具必须可执行、非占位，回放须调用真实入口。写域/哈希/格式合规。"
+        "SYS 业务细节不在本任务审校范围，其他引擎的工具要求及相关返工意见不适用。"
+    )}]
 
 
 def skeleton_review_requirement(requirement_obj: Any) -> Dict[str, Any]:
@@ -410,7 +427,12 @@ def skeleton_review_context(ctx: Dict[str, Any]) -> Dict[str, Any]:
     """
     narrowed = copy.deepcopy(ctx) if isinstance(ctx, dict) else {}
     narrowed["requirement"] = skeleton_review_requirement(narrowed.get("requirement"))
-    narrowed["acceptance_criteria"] = copy.deepcopy(BOOTSTRAP_SKELETON_ACCEPTANCE_CRITERIA)
+    engine = ((narrowed.get("output_contract") or {}).get("engine_plugin_id")
+              or (narrowed.get("tech_profile_excerpt") or {}).get("engine_plugin_id"))
+    narrowed["acceptance_criteria"] = (
+        godot_tech_criteria() if engine == "godot4-2d"
+        else copy.deepcopy(BOOTSTRAP_SKELETON_ACCEPTANCE_CRITERIA)
+    )
     narrowed.pop("understanding_echo", None)
     narrowed["review_scope"] = BOOTSTRAP_SKELETON_REVIEW_SCOPE
     narrowed["review_scope_note"] = BOOTSTRAP_SKELETON_REVIEW_NOTE
@@ -579,6 +601,7 @@ def _build_output_contract(
         reset_input_sample = input_ids[1] if len(input_ids) > 1 else input_sample
         state_sample = _sample_contract_id(whitelist, "states", "ST_<状态ID>")
         event_sample = _sample_contract_id(whitelist, "events", "EVT_<事件ID>")
+        godot = _resolve_tech_engine_id(engine_plugin_id) == "godot4-2d"
         complete_example = json.dumps(
             {
                 "on_input": input_sample,
@@ -602,11 +625,15 @@ def _build_output_contract(
         object_array_example = json.dumps({"id": input_sample}, ensure_ascii=False, separators=(",", ":"))
         return {
             "required_files": [f"game/src/systems/{slug}/{slug}_system.json"],
+            **({"engine_plugin_id": "godot4-2d",
+                "initial_state_rule": "initial_state 以状态 ID 为键给出默认值；场景提供的字段优先。"}
+               if godot else {}),
             "transitions_rule": (
                 "必须在 *_system.json 中声明 inputs 数组与 transitions 规则表，"
                 "每条规则支持 {on_input?, on_event?, mode?, when_state?, set_state?, clamp?, emit_events?}。"
-                "mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用（建议不写 mode）。"
-                "when_state 值为字面量（严格相等）或操作符对象 {eq,ne,lt,lte,gt,gte,in}（多个操作符需全部满足，in 用数组）。"
+                + ("mode 可选：规则写了 mode 时仅匹配带同 mode 的 action。" if godot else
+                   "mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用（建议不写 mode）。")
+                + "when_state 值为字面量（严格相等）或操作符对象 {eq,ne,lt,lte,gt,gte,in}（多个操作符需全部满足，in 用数组）。"
                 "set_state 值为字面量或 '+N'/'-N' 增量字符串（可配 clamp）。"
                 "when_state/set_state/clamp 都是以状态 ID 为键的映射对象，严禁写成裸字符串/裸数组，"
                 "完整示例（ID 均取自本任务真实契约，仅示范语法）：" + complete_example + "；"
@@ -623,9 +650,9 @@ def _build_output_contract(
             ),
             "scenario_vocabulary": (
                 "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'}、{inject_event: 'EVT_*'}，"
-                "或 {op: 'save', slot: '...'} / {op: 'load', slot: '...'}"
-                "（存读档仅保存/恢复已暴露的共享状态，用于 AC 存读档，不涉及任何契约 ID）；"
-                "动作可附带 mode 字段，规则 mode 语义见 transitions_rule。"
+                + ("" if godot else "或 {op: 'save', slot: '...'} / {op: 'load', slot: '...'}"
+                "（存读档仅保存/恢复已暴露的共享状态，用于 AC 存读档，不涉及任何契约 ID）；")
+                + "动作可附带 mode 字段，规则 mode 语义见 transitions_rule。"
             ),
             "symbol_rule": build_symbol_rule(),
         }
@@ -656,9 +683,18 @@ def _build_output_contract(
         return {
             "required_files": [f"game/assets/audio/{slug}/index.yaml"],
             "binary_rule": (
-                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~6 条核心音频（asset_id/req_id/file/kind/duration_sec/binds），"
+                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~6 条核心音频（asset_id/req_id/file/kind/duration_sec，按需加 binds/intent），"
                 "每条 duration_sec 控制在 0.5~8.0 秒（长环境声/BGM 用可循环短切片表达并在 intent 说明循环方式），"
                 "严禁手写 WAV 字节，合规 16-bit PCM WAV 由确定性资产合成器为 items 中每一项自动落盘。"
+            ),
+            "audio_binding_rule": (
+                '事件触发用 binds.event_trigger.event_id，覆盖 trigger_event_ids。'
+                '状态区间用 binds.state_range，必须同时含 state_id、整数 min 和 max（min ≤ max，表示状态值边界，不是 Hz）。'
+                'ID 和区间按本任务契约与需求填写。要求随状态发生频率漂移时，同条还须用 intent 说明'
+                '状态如何驱动频率变化（方向或映射，遵守需求指定的频段和曲线）；仅写名称、区间或音量变化不足。'
+                '示例（替换为真实 ID 和范围，数值非验收条件）：'
+                '{"binds":{"state_range":{"state_id":"<状态ID>","min":0,"max":10}},'
+                '"intent":"状态从 0 增至 10 时，中心频率从 80 Hz 线性降至 60 Hz"}'
             ),
             "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/audio/{slug}/{slug}_01.wav。",
         }
@@ -750,7 +786,7 @@ def pack_task_context(
     guidance_notes / 本任务 requirements 与 state/event 正向声明。
     """
     gdd_mod = next((m for m in bundle.gdd_index.modules if m.gdd_id == task.gdd_ref), None)
-    contract = session.state_events
+    contract = sys_contract_for_checks(session, bundle) if task.kind == TaskKind.SYS else session.state_events
     schemas = session.asset_schemas.schemas if session.asset_schemas else {}
 
     requirement_obj: Dict[str, Any] = {}
@@ -907,7 +943,10 @@ def pack_task_context(
         acceptance_list = build_acceptance_criteria(item.req_id, item.acceptance_criteria)
         relevant_state_ids = set(item.linked_state_ids)
         relevant_event_ids = set(item.trigger_event_ids)
-        asset_schema = schemas.get("audio_asset", {})
+        # intent 是索引层的说明字段。仅扩展任务视图，保留原始契约及其哈希。
+        asset_schema = dict(schemas.get("audio_asset", {}))
+        if "intent" not in asset_schema.get("optional", []) + asset_schema.get("required", []):
+            asset_schema["optional"] = [*asset_schema.get("optional", []), "intent"]
     elif task.kind == TaskKind.INTEG and task.gdd_ref:
         discipline_gc = bundle.system_requirements.global_constraints
         # INTEG 只关心「本模块依赖里含有的 SYS 之间」的仲裁规则：一对都不涉及的 SYS×SYS
@@ -1048,6 +1087,8 @@ def pack_task_context(
         engine_plugin_id = getattr(session.tech_profile, "engine_plugin_id", None)
     whitelist = contract_id_whitelist(contract)
     out_contract = build_output_contract(task, engine_plugin_id, allowed_contract_ids=whitelist)
+    if task.kind == TaskKind.TECH and out_contract.get("engine_plugin_id") == "godot4-2d":
+        acceptance_list = godot_tech_criteria()
     if task.kind in (TaskKind.TECH, TaskKind.SYS):
         if contract:
             out_contract["allowed_contract_ids"] = whitelist
