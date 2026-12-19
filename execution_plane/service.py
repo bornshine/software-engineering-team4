@@ -694,7 +694,15 @@ class ExecutionService:
             return self._connect_unlocked()
 
     def _connect_unlocked(self):
-        db = sqlite3.connect(self.database, timeout=10)
+        # v6.7 hardening: autorun workers submit concurrently and each submit is a
+        # two-phase command (prepare transaction -> live AI outside the lock ->
+        # commit transaction). The in-process lock-order inversion that used to
+        # make a worker wait out the busy timeout is fixed in record_usage (which
+        # now takes the SQLite write lock before _budget_lock, the same order as
+        # _capacity). Keep a 30s busy timeout as a defensive bound for external
+        # SQLite contenders/checkpoint activity; it cannot change state semantics.
+        db = sqlite3.connect(self.database, timeout=30.0)
+        db.execute("PRAGMA busy_timeout=30000")
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
             CREATE TABLE IF NOT EXISTS execution_groups (

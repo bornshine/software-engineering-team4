@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import closing
 from io import BytesIO
@@ -464,6 +466,75 @@ class TestL3ModelResilience(unittest.TestCase):
         )
         payload.update(overrides)
         return Model(**payload)
+
+    def test_record_usage_never_holds_budget_lock_while_waiting_on_db(self) -> None:
+        """Regression for the v6.7 autorun `database is locked` deadlock.
+
+        `_command_impl` holds a SQLite write transaction and calls `_capacity`,
+        which takes `_budget_lock`. `record_usage` must therefore take the DB
+        write lock BEFORE `_budget_lock`; taking `_budget_lock` first forms a
+        cycle and eventually surfaces `OperationalError` that masks the real
+        AI error. This test holds a DB write transaction, starts
+        `record_usage`, and asserts the budget lock is still acquirable while
+        that call waits on SQLite.
+        """
+        runtime = StandaloneExecutionRuntime(
+            {
+                "state_root": str(self.root / "lock_order_state"),
+                "execution_templates": [str(XIYOU_TPL)],
+                "integration_owner": "orchestrator",
+            },
+            base_dir=ROOT,
+            force_mock=True,
+        )
+        session = runtime.load_handoff(FIXTURE)
+        service = runtime.service
+        write_held = threading.Event()
+        release_write = threading.Event()
+        writer_errors: list[BaseException] = []
+
+        def hold_write_transaction() -> None:
+            try:
+                with closing(service._connect()) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    write_held.set()
+                    release_write.wait(10)
+                    db.rollback()
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                writer_errors.append(exc)
+                write_held.set()
+
+        writer = threading.Thread(target=hold_write_transaction, daemon=True)
+        writer.start()
+        self.assertTrue(write_held.wait(5), "writer could not take the SQLite write lock")
+
+        result: dict = {}
+
+        def record() -> None:
+            try:
+                result["ok"] = service.record_usage(session, calls=1, cost=0.0)
+            except BaseException as exc:  # pragma: no cover - asserted below
+                result["error"] = exc
+
+        recorder = threading.Thread(target=record, daemon=True)
+        recorder.start()
+        # Let record_usage reach its wait for the SQLite write lock.
+        time.sleep(0.35)
+        acquired = service._budget_lock.acquire(timeout=0.5)
+        if acquired:
+            service._budget_lock.release()
+        release_write.set()
+        writer.join(5)
+        recorder.join(10)
+
+        self.assertEqual(writer_errors, [])
+        self.assertNotIn("error", result, result.get("error"))
+        self.assertTrue(
+            acquired,
+            "record_usage held _budget_lock while waiting on SQLite: "
+            "lock-order inversion with _command_impl -> _capacity",
+        )
+        self.assertTrue(result.get("ok"))
 
     def test_timeout_bounded_attempts_and_error_recorded(self) -> None:
         opener = Mock()

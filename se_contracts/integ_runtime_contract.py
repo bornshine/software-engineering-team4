@@ -4,7 +4,8 @@ L3 已经在 ``execution_plane/integ_runtime.py`` 中定义并运行 ``INTEG-RUN
 任务与 ``TG-INTEG-RUNTIME`` 组；L2 过去没有这两个对象，导致 E1 计划与 L3
 计划组集合不一致、TG-INTEG-RUNTIME 永远不被 L2 派发/验收。本模块把 L2 与
 L3 必须逐字段一致的契约放在一起，L2 直接消费；L3 的既有定义保持不变，
-由 ``tests/test_l2_runtime_integration.py`` 做逐字段一致性校验，防止漂移。
+由 ``tests/test_v67_l2_l3_joint_virtual.py`` 的契约一致性用例做逐字段校验，
+并由同文件的真实 HTTP 联合虚拟流程验证 TG-INTEG-RUNTIME 的跨层派发/验收，防止漂移。
 
 这里只放共享常量与纯构造器，不引入任何 execution_plane 依赖。
 """

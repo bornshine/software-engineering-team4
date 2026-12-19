@@ -119,7 +119,9 @@ class EngineDescopingAutoResolvedTests(unittest.TestCase):
         session = self.eng.get_session(self.pid)
         self.assertAlmostEqual(session.cpm.cp_length_hours, 19.0, places=2)
         self.assertIn("TECH-001", session.cpm.main_path)
-        self.assertAlmostEqual(session.cpm.total_all_hours, 57.6, places=2)
+        # L2-1 adds the P0 INTEG-RUNTIME task (estimate 4h, rework ratio 0.5 => 6h
+        # in the budgeted total); everything else is unchanged from the 57.6h baseline.
+        self.assertAlmostEqual(session.cpm.total_all_hours, 63.6, places=2)
         # The original estimate is preserved on the task; effective duration lives in quality tiers.
         self.assertAlmostEqual(session.tasks["SYS-001"].estimate_hours, 6.0, places=2)
 
