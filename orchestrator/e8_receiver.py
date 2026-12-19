@@ -487,6 +487,8 @@ def run_l2_group_reviews(
                 workdir,
                 t_files,
                 vision_enabled=vision_enabled,
+                # L2-4: 完整候选清单随 payload 下发给组级 QA（与摘录文件同一清单）。
+                candidate_files=list(t_files),
             )
             prompt_digest = stable_json_sha256(prompt_messages)
             context_digest = stable_json_sha256(_l2_task_context_snapshot(task, t_ctx))
@@ -575,6 +577,7 @@ def run_l2_group_reviews(
                 bundle,
                 workdir,
                 changed_files=t_files,
+                candidate_files=list(t_files),
                 is_mock_mode=is_mock_mode,
                 qa_config=qa_config or {},
             )

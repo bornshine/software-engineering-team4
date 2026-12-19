@@ -65,6 +65,7 @@ __all__ = [
     "resolve_l2_qa_call_settings",
     "should_require_spot_check",
     "collect_artifact_excerpts",
+    "evaluate_l2_contract_grounding",
     "build_l2_review_messages",
     "run_level2_qa",
 ]
@@ -98,6 +99,10 @@ _L2_QA_RULE_SOURCE_FUNCS = (
     "build_l2_review_messages",
     "_coerce_verify_finding",
     "run_level2_qa",
+    "evaluate_l2_contract_grounding",
+    "_apply_l2_contract_gate",
+    "_l2_is_test_file",
+    "_l2_excerpt_budget",
 )
 
 _L2_QA_SAFE_CONFIG_KEYS = {
@@ -1320,17 +1325,30 @@ def build_l2_review_messages(
     changed_files: List[str],
     *,
     vision_enabled: bool = False,
+    candidate_files: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。"""
+    """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。
+
+    L2-4: payload 同时附带完整候选文件清单 candidate_files 与契约落地确定性
+    预检 contract_grounding（必备产物/声明测试文件/运行时入口/关键代码可见性），
+    使 QA 不再只凭旧骨架或声明判断需求是否落地。
+    """
     # bootstrap/TECH 骨架口径：剥掉 SYS 业务规则注入（SYS/INTEG/QA-FINAL 不变）。
     is_bootstrap_tech = task.kind == TaskKind.TECH
     if is_bootstrap_tech:
         ctx = skeleton_review_context(ctx)
     acs = ctx.get("acceptance_criteria", [])
+    manifest_files = _l2_normalize_candidate_files(
+        candidate_files if candidate_files is not None else changed_files
+    )
     excerpts, image_blocks = collect_artifact_excerpts(
         workdir,
         changed_files,
         include_images=vision_enabled,
+        **_l2_excerpt_budget(ctx),
+    )
+    contract_grounding = evaluate_l2_contract_grounding(
+        task, ctx, workdir, manifest_files, excerpts=excerpts
     )
     payload_obj: Dict[str, Any] = {
         "task_id": task.task_id,
@@ -1341,6 +1359,8 @@ def build_l2_review_messages(
         "l1_report": l1_report.model_dump(mode="json"),
         "canon_entries": ctx.get("canon_entries", []),
         "adr_entries": ctx.get("adr_entries", []),
+        "candidate_files": manifest_files,
+        "contract_grounding": contract_grounding,
         "artifact_excerpts": excerpts,
         "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
@@ -1354,12 +1374,29 @@ def build_l2_review_messages(
             "2) items 中引用的每个资产文件是否均已真实落盘且尺寸/色板/时长/无削波均与 L1 报告一致；"
             "不要仅因自动化合成资产并非人工精绘位图或数分钟录音室母带而判 FAIL。"
         )
+    contract_guidance = ""
+    if contract_grounding.get("gate_active"):
+        contract_guidance = (
+            "本任务已绑定产物契约（contract_grounding.gate_active=true）。candidate_files 是本组交付的完整候选文件清单；"
+            "artifact_excerpts 只是候选文件的正文摘录；contract_grounding.key_file_excerpt_status 标出每个关键文件是否在候选清单、"
+            "是否缺失、是否被截断（truncated=true）。除既有 findings 外，你必须在 JSON 顶层输出 contract_checks 对象，逐项给出布尔值与 evidence："
+            "{requirement_landed: 本轮 requirement/acceptance_criteria 描述的需求与接口是否已在候选产物中真实落地（而不是仅有旧骨架、占位、声明或旧实现）；"
+            "runtime_entry_wired: contract_grounding.runtime_entry_files 列出的运行时入口是否真实加载/调用本轮需求相关的模块、数据与接口，"
+            "而不是保留旧骨架或未接线的旧入口（该列表为空表示本任务不独立交付运行入口，此字段填 true）；"
+            "declared_tests_present: contract_grounding.declared_test_files 列出的每个声明测试文件是否既出现在 candidate_files 中又存在于候选工作区；"
+            "key_code_visible: contract_grounding.key_file_excerpt_status 中全部关键代码是否完整可见（无缺失、无截断）；evidence: str}。"
+            "contract_grounding.violations 是确定性预检已确认的违规，可直接采信。"
+            "只要任一核查为 false，或属于无法从候选清单/摘录证实的项，必须判 decision='FAIL' 并给出对应 FAIL finding；"
+            "不得因为 l1_report 声明通过、产物由旧版本/旧骨架声明而来、或旧骨架仍可运行就判 PASS。"
+            "contract_checks 缺失、字段缺失或非布尔值将被系统按未证实强制判 FAIL。"
+        )
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
         "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源，检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。"
         + "artifact_excerpts 中 truncated=true 仅表示展示片段截断，不代表产物文件不完整，不得据此判缺件。"
         + tech_guidance
         + art_aud_guidance
+        + contract_guidance
         + "若当前为 INTEG / QA_FINAL 联调任务且缺陷根因在上游已合并任务（必须在 depends_on 内），请在 finding 中填写 suspect_upstream_task_id。"
         "若判 REQUIREMENT_DEFECT，必须逐字引用需求原文填入 requirement_quote。"
         "强制证据接地规则：任何关于文件缺失、脚本悬空、字段内容不符的 FAIL 指控，"
@@ -1391,6 +1428,7 @@ def run_level2_qa(
     workdir: Path,
     *,
     changed_files: Optional[List[str]] = None,
+    candidate_files: Optional[List[str]] = None,
     is_mock_mode: bool = True,
     qa_config: Dict[str, Any] | None = None,
 ) -> Level2Report:
@@ -1418,6 +1456,9 @@ def run_level2_qa(
     first_ac = str(acs[0]["ac_id"]) if acs else f"{task.task_id}-AC1"
     allowed_up = set(task.depends_on)
     effective_files = list(changed_files) if changed_files is not None else list(l1_report.details.get("changed_files", []))
+    manifest_files = _l2_normalize_candidate_files(
+        candidate_files if candidate_files is not None else effective_files
+    )
 
     # 空 AC 确定性硬失败（mock 与 API 分支皆然）：没有验收条款就无从审阅，禁止空 findings 默认 PASS。
     if not acs:
@@ -1566,7 +1607,12 @@ def run_level2_qa(
         )
 
     # 真实 API 路径同样先做确定性文件存在性校验：不得把缺失/空交付交给模型"自由裁量"。
-    api_excerpts, _ = collect_artifact_excerpts(workdir, effective_files, include_images=False)
+    api_excerpts, _ = collect_artifact_excerpts(
+        workdir,
+        effective_files,
+        include_images=False,
+        **_l2_excerpt_budget(ctx),
+    )
     api_missing = [item.get("path") for item in api_excerpts if item.get("kind") == "missing"]
     api_real_count = sum(1 for item in api_excerpts if item.get("kind") != "missing")
     if api_real_count == 0 or api_missing or not effective_files:
@@ -1596,6 +1642,7 @@ def run_level2_qa(
         workdir,
         effective_files,
         vision_enabled=vision_enabled,
+        candidate_files=manifest_files,
     )
 
     settings = resolve_l2_qa_call_settings(cfg)
@@ -1732,11 +1779,32 @@ def run_level2_qa(
     if decision_values == "FAIL" and grounding_discarded and not schema_problems and not remaining_fail:
         decision = "PASS"
         grounding_override = True
+    # L2-4：确定性契约预检 + 结构化 contract_checks 校验（仅真实 API 审阅；无
+    # output_contract 的旧手写上下文 gate_active=False，保持旧行为）。
+    decision, norm_findings, gate_notes, _contract_gate = _apply_l2_contract_gate(
+        task=task,
+        ctx=ctx,
+        workdir=workdir,
+        candidate_files=manifest_files,
+        excerpts=api_excerpts,
+        parsed=parsed if isinstance(parsed, dict) else {},
+        findings=norm_findings,
+        decision=decision,
+        acs=acs,
+    )
     notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
     if grounding_notes:
         notes = (notes + " " + " ".join(grounding_notes)).strip()
-    if grounding_override:
+    if gate_notes:
+        notes = (notes + " " + gate_notes).strip()
+    if grounding_override and decision == "PASS":
         notes = (notes + " [grounding] 原 decision=FAIL 仅基于 ungrounded findings，程序化复核后改判 PASS。").strip()
+    elif grounding_override:
+        notes = (
+            notes
+            + " [grounding] 原 decision=FAIL 仅基于 ungrounded findings，程序化复核曾改判 PASS，"
+            "但被 L2-4 产物契约门/结构化核查否决，最终 FAIL。"
+        ).strip()
     if schema_problems:
         notes = (notes + " [结构校验失败] " + "；".join(schema_problems)).strip()
     if used_fallback:
@@ -1798,3 +1866,520 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
         fix_hint=fix_hint,
         suspect_upstream_task_id=suspect_str,
     )
+
+
+# ---------------------------------------------------------------------------
+# L2-4：组级 L2 QA「需求→产物落地」确定性预检 + 结构化核查结果校验
+# ---------------------------------------------------------------------------
+# 背景：组级 L2 QA 仅凭 L1 报告/旧骨架/声明即可判 PASS，放行了没有把本轮需求与
+# 接口真正接线落地的产物。本段防线全部是确定性代码，不依赖模型自觉：
+#   1) 输入完整：给 QA 的 payload 附带完整 candidate_files 候选清单与契约
+#      grounding 摘要（必备产物/声明测试文件/运行时入口/关键文件摘录可见性）；
+#   2) 确定性预检：必备产物、声明测试文件是否在候选清单且真实落盘非空，关键
+#      文件是否仍被截断，INTEG-RUNTIME 复用 execution_plane 的静态门，SYS 规则
+#      是否覆盖本任务负责的输入/状态/事件且不引用契约外 ID；任一不满足直接 FAIL；
+#   3) 结构化校验：契约绑定的 API 审阅必须返回布尔 contract_checks（需求落地、
+#      运行时入口接线、声明测试存在、关键代码完整可见）；缺失/非布尔/false 均按
+#      未证实强制 FAIL，禁止默认放行。
+# 仅对真实 API 审阅（非 mock）生效：mock 产物显式标记 MOCK PRODUCED 不可发布，
+# 且 mock 夹具不承担契约落地语义；无 output_contract 的手写上下文保持旧行为。
+
+L2_CONTRACT_GATE_VERSION = "l2-contract-gate-v1"
+_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 60000
+_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 240000
+_L2_RUNTIME_INTEG_TASK_ID = "INTEG-RUNTIME"
+_L2_TEST_FILE_NAME_RE = re.compile(
+    r"(?:^test_.+\.py$|(?:_test|_tests|\.test|\.spec)\.[A-Za-z0-9]+$)", re.I
+)
+_L2_TEST_CODE_SUFFIXES = {
+    "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "gd", "cs", "sh", "bat", "ps1",
+}
+_L2_CONTRACT_CHECK_KEYS = (
+    "requirement_landed",
+    "runtime_entry_wired",
+    "declared_tests_present",
+    "key_code_visible",
+)
+
+
+def _l2_excerpt_budget(ctx: Dict[str, Any]) -> Dict[str, int]:
+    """契约绑定的审阅放大摘录预算，避免真实大型入口/核心文件被 12k/60k 截断；
+    非契约绑定的历史调用保持 collect_artifact_excerpts 默认值。"""
+    if isinstance(ctx, dict) and isinstance(ctx.get("output_contract"), dict):
+        return {
+            "max_chars_per_file": _L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE,
+            "max_total_chars": _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS,
+        }
+    return {}
+
+
+def _l2_is_test_file(path: str) -> bool:
+    norm = _norm_rel_path(path).lower()
+    if not norm:
+        return False
+    name = norm.rsplit("/", 1)[-1]
+    if _L2_TEST_FILE_NAME_RE.search(name):
+        return True
+    suffix = name.rsplit(".", 1)[-1] if "." in name else ""
+    return ("/tests/" in "/" + norm) and suffix in _L2_TEST_CODE_SUFFIXES
+
+
+def _l2_normalize_candidate_files(candidate_files: Any) -> List[str]:
+    out: List[str] = []
+    if not isinstance(candidate_files, (list, tuple, set)):
+        return out
+    for raw in candidate_files:
+        norm = _norm_rel_path(raw)
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
+def _l2_merge_paths(existing: List[str], extra: List[str]) -> List[str]:
+    """合并路径并去掉同义后缀（如 tests/x.test.mjs 与 game/tests/x.test.mjs）。"""
+    merged = list(existing)
+    for raw in extra:
+        norm = _norm_rel_path(raw)
+        if not norm:
+            continue
+        if any(
+            norm == old or old.endswith("/" + norm) or norm.endswith("/" + old)
+            for old in merged
+        ):
+            continue
+        merged.append(norm)
+    return merged
+
+
+def _l2_manifest_has(path: str, manifest_set: set[str]) -> bool:
+    norm = _norm_rel_path(path)
+    if not norm:
+        return False
+    if norm in manifest_set:
+        return True
+    return any(item.endswith("/" + norm) for item in manifest_set)
+
+
+def evaluate_l2_contract_grounding(
+    task: TaskRecord,
+    ctx: Dict[str, Any],
+    workdir: Path,
+    candidate_files: Any,
+    *,
+    excerpts: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """L2-4 确定性契约落地预检（纯函数，无模型调用）。
+
+    返回可 JSON 序列化的 dict；``gate_active=False`` 表示该任务未绑定
+    output_contract（旧手写上下文），调用方保持旧行为。``violations`` 是确定性
+    的拒绝理由（非空即必须判 FAIL，与 QA 模型结论无关）。
+    """
+    manifest = _l2_normalize_candidate_files(candidate_files)
+    manifest_set = set(manifest)
+    result: Dict[str, Any] = {
+        "gate_version": L2_CONTRACT_GATE_VERSION,
+        "gate_active": False,
+        "task_id": str(getattr(task, "task_id", "") or ""),
+        "is_runtime_integration": False,
+        "candidate_files": manifest,
+        "required_files": [],
+        "declared_test_files": [],
+        "runtime_entry_files": [],
+        "key_file_excerpt_status": [],
+        "violations": [],
+        "precheck": {},
+    }
+    oc = ctx.get("output_contract") if isinstance(ctx, dict) else None
+    if not isinstance(oc, dict):
+        return result
+    result["gate_active"] = True
+
+    tid = str(getattr(task, "task_id", "") or "")
+    is_runtime = tid == _L2_RUNTIME_INTEG_TASK_ID
+    result["is_runtime_integration"] = is_runtime
+    runtime_mod = None
+    if is_runtime:
+        try:
+            from execution_plane import integ_runtime as runtime_mod  # type: ignore
+        except Exception:
+            runtime_mod = None
+
+    required: List[str] = []
+    declared: List[str] = []
+    if is_runtime and runtime_mod is not None:
+        # pack_task_context 对 req_id=None 的 SYS 只生成占位 SYS 契约（不存在的
+        # integ-runtime_system.json）。INTEG-RUNTIME 的权威契约是 execution_plane
+        # 的运行时联调包定义，L2 以它为准，避免按假路径误杀真实交付。
+        required = _l2_normalize_candidate_files(list(runtime_mod.REQUIRED_FILES))
+        declared = _l2_normalize_candidate_files(list(runtime_mod.REQUIRED_TEST_FILES))
+    else:
+        required = _l2_normalize_candidate_files(oc.get("required_files") or [])
+    declared = _l2_merge_paths(declared, [p for p in required if _l2_is_test_file(p)])
+    for key in ("required_test_files", "test_files"):
+        extra = oc.get(key)
+        if isinstance(extra, (list, tuple)):
+            declared = _l2_merge_paths(declared, [str(x) for x in extra if isinstance(x, str)])
+    # 验收条款里显式点名「必交付/必须带」的测试文件同样属于声明测试文件。
+    for ac in ctx.get("acceptance_criteria") or []:
+        if not isinstance(ac, dict):
+            continue
+        text = str(ac.get("text") or "")
+        if text:
+            declared = _l2_merge_paths(
+                declared, [p for p in _extract_paths(text) if _l2_is_test_file(p)]
+            )
+
+    if is_runtime and runtime_mod is not None:
+        runtime_entry_files = [p for p in required if not _l2_is_test_file(p)]
+    else:
+        entry_names = {"main.js", "main.ts", "main.tsx", "main.jsx", "main.gd", "index.html"}
+        runtime_entry_files = [
+            p
+            for p in _l2_merge_paths(required, manifest)
+            if p.rsplit("/", 1)[-1].lower() in entry_names and not _l2_is_test_file(p)
+        ]
+
+    ex = excerpts
+    if ex is None:
+        try:
+            ex, _ = collect_artifact_excerpts(
+                workdir, manifest, include_images=False, **_l2_excerpt_budget(ctx)
+            )
+        except Exception:
+            ex = []
+    ex_by: Dict[str, Dict[str, Any]] = {}
+    for item in ex or []:
+        if isinstance(item, dict):
+            p = _norm_rel_path(item.get("path"))
+            if p:
+                ex_by[p] = item
+
+    def _find_excerpt(path: str) -> Optional[Dict[str, Any]]:
+        if path in ex_by:
+            return ex_by[path]
+        for key, item in ex_by.items():
+            if key.endswith("/" + path) or path.endswith("/" + key):
+                return item
+        return None
+
+    violations: List[str] = []
+    missing_required: List[str] = []
+    missing_declared: List[str] = []
+    truncated_key: List[str] = []
+
+    if is_runtime and runtime_mod is None:
+        violations.append("INTEG-RUNTIME 契约常量无法加载，无法证实声明测试文件/运行时入口，按未证实拒绝")
+
+    for rel in required:
+        if not _l2_manifest_has(rel, manifest_set):
+            missing_required.append(rel)
+            violations.append(f"必备产物 {rel} 不在候选文件清单 candidate_files 中")
+            continue
+        entry = _find_excerpt(rel)
+        if entry is None or entry.get("kind") == "missing":
+            missing_required.append(rel)
+            violations.append(f"候选清单声明的必备产物 {rel} 在候选工作区缺失，无法证实落地")
+        elif int(entry.get("size_bytes") or 0) <= 0:
+            missing_required.append(rel)
+            violations.append(f"必备产物 {rel} 为空文件，无法证实需求落地")
+
+    for rel in declared:
+        if not _l2_manifest_has(rel, manifest_set):
+            missing_declared.append(rel)
+            violations.append(
+                f"声明测试文件 {rel} 未出现在候选文件清单 candidate_files 中（不得仅凭 L1 报告或旧声明视为已交付）"
+            )
+            continue
+        entry = _find_excerpt(rel)
+        if entry is None or entry.get("kind") == "missing":
+            missing_declared.append(rel)
+            violations.append(f"声明测试文件 {rel} 在候选工作区缺失，无法证实测试已随本轮交付")
+        elif int(entry.get("size_bytes") or 0) <= 0:
+            missing_declared.append(rel)
+            violations.append(f"声明测试文件 {rel} 为空文件，无法证实测试已随本轮交付")
+
+    key_paths = _l2_merge_paths(required, declared + runtime_entry_files)
+    key_status: List[Dict[str, Any]] = []
+    for rel in key_paths:
+        entry = _find_excerpt(rel)
+        kind = str(entry.get("kind")) if isinstance(entry, dict) else "absent"
+        truncated = bool(entry.get("truncated")) if isinstance(entry, dict) else False
+        key_status.append(
+            {
+                "path": rel,
+                "in_candidate_files": _l2_manifest_has(rel, manifest_set),
+                "excerpt_kind": kind,
+                "truncated": truncated,
+                "size_bytes": int(entry.get("size_bytes") or 0) if isinstance(entry, dict) else 0,
+            }
+        )
+        if kind == "text" and truncated:
+            actual = _norm_rel_path(entry.get("path")) if isinstance(entry, dict) else rel
+            truncated_key.append(actual or rel)
+            violations.append(
+                f"关键文件 {actual or rel} 的代码摘录被截断（{int(entry.get('size_bytes') or 0) if isinstance(entry, dict) else 0} 字节超出单文件/总预算），"
+                "无法核验关键接线与需求落地，按未证实拒绝"
+            )
+
+    runtime_static_violations: List[str] = []
+    if is_runtime and runtime_mod is not None:
+        try:
+            from se_contracts.write_scope import is_path_allowed as _l2_path_in_scope
+        except Exception:
+            _l2_path_in_scope = None  # type: ignore[assignment]
+        static_files: List[Dict[str, Any]] = []
+        for rel in manifest:
+            try:
+                in_scope = bool(_l2_path_in_scope(rel, list(runtime_mod.WRITE_SCOPE))) if _l2_path_in_scope else True
+            except Exception:
+                in_scope = True
+            if not in_scope:
+                # 非本任务写域的受管/外部文件（E8 注入）不归 L2-4 运行时接线门判定。
+                continue
+            entry = ex_by.get(rel)
+            if entry and entry.get("kind") == "text" and not entry.get("truncated"):
+                static_files.append({"path": rel, "text": str(entry.get("content") or "")})
+            else:
+                static_files.append({"path": rel})
+        try:
+            runtime_static_violations = [str(v) for v in runtime_mod.static_violations(static_files)]
+        except Exception as exc:  # fail closed：静态门本身故障不能放行
+            runtime_static_violations = [
+                f"INTEG-RUNTIME 确定性静态门执行失败（{type(exc).__name__}: {exc}），按未证实拒绝"
+            ]
+
+    sys_contract: Optional[Dict[str, Any]] = None
+    sys_issues: List[str] = []
+    if (
+        getattr(task, "kind", None) == TaskKind.SYS
+        and getattr(task, "req_id", None)
+        and isinstance(ctx.get("allowed_contract_ids"), dict)
+    ):
+        req_id = str(task.req_id)
+        allowed = ctx.get("allowed_contract_ids") or {}
+        se = ctx.get("state_event_contract") or {}
+        owned_states = [
+            str(s.get("id"))
+            for s in se.get("states") or []
+            if isinstance(s, dict) and str(s.get("owner_req") or "") == req_id and s.get("id")
+        ]
+        owned_events = [
+            str(e.get("id"))
+            for e in se.get("events") or []
+            if isinstance(e, dict) and str(e.get("owner_req") or "") == req_id and e.get("id")
+        ]
+        owned_inputs = [
+            str(i.get("id"))
+            for i in se.get("inputs") or []
+            if isinstance(i, dict) and str(i.get("req_id") or "") == req_id and i.get("id")
+        ]
+        allowed_states = {str(x) for x in (allowed.get("states") or []) if x}
+        allowed_events = {str(x) for x in (allowed.get("events") or []) if x}
+        allowed_inputs = {str(x) for x in (allowed.get("inputs") or []) if x}
+        artifact_rel = required[0] if required else ""
+        entry = _find_excerpt(artifact_rel) if artifact_rel else None
+        data: Any = None
+        artifact_seen = bool(entry and entry.get("kind") == "text" and not entry.get("truncated"))
+        if artifact_seen:
+            try:
+                data = json.loads(str(entry.get("content") or ""))
+            except Exception:
+                sys_issues.append(f"系统产物 {artifact_rel} 不是合法 JSON，无法证实需求已落地为可执行规则")
+        if data is not None and not isinstance(data, dict):
+            sys_issues.append(f"系统产物 {artifact_rel} 顶层不是对象，无法核实 transitions 规则表")
+            data = None
+        used_inputs: set[str] = set()
+        used_events: set[str] = set()
+        emitted_events: set[str] = set()
+        touched_states: set[str] = set()
+        rule_count = 0
+        if isinstance(data, dict):
+            transitions = data.get("transitions")
+            if not isinstance(transitions, list) or not transitions:
+                sys_issues.append(
+                    f"系统产物 {artifact_rel} 缺少非空 transitions 规则表，需求未落地为可执行状态迁移"
+                )
+                transitions = []
+            rule_count = len(transitions)
+            for rule in transitions:
+                if not isinstance(rule, dict):
+                    sys_issues.append(f"系统产物 {artifact_rel} 的 transitions 含非对象规则")
+                    continue
+                v = rule.get("on_input")
+                if isinstance(v, str) and v:
+                    used_inputs.add(v)
+                    if allowed_inputs and v not in allowed_inputs:
+                        sys_issues.append(f"规则 on_input 引用契约外输入 {v}")
+                v = rule.get("on_event")
+                if isinstance(v, str) and v:
+                    used_events.add(v)
+                    if allowed_events and v not in allowed_events:
+                        sys_issues.append(f"规则 on_event 引用契约外事件 {v}")
+                for e in rule.get("emit_events") or []:
+                    if isinstance(e, str) and e:
+                        emitted_events.add(e)
+                        if allowed_events and e not in allowed_events:
+                            sys_issues.append(f"规则 emit_events 引用契约外事件 {e}")
+                for key in ("set_state", "when_state", "clamp"):
+                    mapping = rule.get(key)
+                    if isinstance(mapping, dict):
+                        for sid in mapping:
+                            touched_states.add(str(sid))
+                            if allowed_states and str(sid) not in allowed_states:
+                                sys_issues.append(f"规则 {key} 引用契约外状态 {sid}")
+            for inp in owned_inputs:
+                if inp not in used_inputs:
+                    sys_issues.append(f"本任务负责的输入 {inp} 未被任何 transitions 规则处理（需求→产物未落地）")
+            for st in owned_states:
+                if st not in touched_states:
+                    sys_issues.append(f"本任务负责的状态 {st} 未被任何 transitions 规则读写（需求→产物未落地）")
+            for ev in owned_events:
+                if ev not in emitted_events:
+                    sys_issues.append(f"本任务负责的事件 {ev} 未被任何 transitions 规则 emit（需求→产物未落地）")
+        sys_contract = {
+            "artifact": artifact_rel,
+            "artifact_readable": bool(artifact_seen and isinstance(data, dict)),
+            "owned_inputs": owned_inputs,
+            "owned_states": owned_states,
+            "owned_events": owned_events,
+            "rule_count": rule_count,
+            "issues": list(dict.fromkeys(sys_issues)),
+        }
+
+    all_violations = list(
+        dict.fromkeys(
+            [v for v in violations if v]
+            + runtime_static_violations
+            + list(sys_contract["issues"] if sys_contract else sys_issues)
+        )
+    )
+    precheck = {
+        "required_files": required,
+        "declared_test_files": declared,
+        "runtime_entry_files": runtime_entry_files,
+        "missing_required_files": missing_required,
+        "missing_declared_test_files": missing_declared,
+        "truncated_key_files": truncated_key,
+        "runtime_static_violations": runtime_static_violations,
+        "sys_contract": sys_contract,
+        "violations": all_violations,
+    }
+    result.update(
+        {
+            "required_files": required,
+            "declared_test_files": declared,
+            "runtime_entry_files": runtime_entry_files,
+            "key_file_excerpt_status": key_status,
+            "violations": all_violations,
+            "precheck": precheck,
+        }
+    )
+    return result
+
+
+def _apply_l2_contract_gate(
+    *,
+    task: TaskRecord,
+    ctx: Dict[str, Any],
+    workdir: Path,
+    candidate_files: List[str],
+    excerpts: List[Dict[str, Any]],
+    parsed: Dict[str, Any],
+    findings: List[VerifyFinding],
+    decision: str,
+    acs: List[Dict[str, Any]],
+) -> Tuple[str, List[VerifyFinding], str, Dict[str, Any]]:
+    """L2-4：确定性契约预检 + contract_checks 结构化校验；任一不满足强制 FAIL。"""
+    gate = evaluate_l2_contract_grounding(
+        task, ctx, workdir, candidate_files, excerpts=excerpts
+    )
+    if not gate.get("gate_active"):
+        return decision, findings, "", gate
+    first_ac = str(acs[0].get("ac_id")) if acs else f"{getattr(task, 'task_id', 'TASK')}-AC1"
+    new_findings = list(findings)
+    deterministic = [str(v) for v in (gate.get("violations") or [])]
+    required_keys = ["requirement_landed", "declared_tests_present", "key_code_visible"]
+    if gate.get("runtime_entry_files"):
+        required_keys.insert(1, "runtime_entry_wired")
+    raw_checks = parsed.get("contract_checks") if isinstance(parsed, dict) else None
+    problems: List[str] = []
+    checks: Dict[str, bool] = {}
+    if not isinstance(raw_checks, dict):
+        problems.append("缺少 contract_checks 对象，无法证实需求落地/声明测试存在/运行时入口接线/关键代码完整可见")
+        raw_checks = {}
+    for key in required_keys:
+        val = raw_checks.get(key)
+        if isinstance(val, bool):
+            checks[key] = val
+        else:
+            got = "缺失" if key not in raw_checks or raw_checks.get(key) is None else type(val).__name__
+            problems.append(f"contract_checks.{key} 缺失或非布尔值（{got}）")
+    evidence_text = raw_checks.get("evidence")
+    if evidence_text is not None and not isinstance(evidence_text, str):
+        problems.append("contract_checks.evidence 非字符串")
+    evidence_str = str(evidence_text or "").strip()[:800]
+    false_keys = [k for k, v in checks.items() if v is False]
+    if false_keys:
+        problems.append("QA 自述 contract_checks 未通过项: " + ", ".join(false_keys))
+
+    notes_parts: List[str] = []
+    decision_out = decision
+    if deterministic:
+        decision_out = "FAIL"
+        evidence = "L2-4 产物契约确定性门拒绝通过：" + "；".join(deterministic)[:1400]
+        if evidence_str:
+            evidence += f"（QA 自述证据：{evidence_str}）"
+        new_findings.append(
+            VerifyFinding(
+                ac_id=first_ac,
+                result="FAIL",
+                defect_type="IMPLEMENTATION",
+                evidence=evidence,
+                fix_hint=(
+                    "补交真实落地产物：必备/声明测试文件进入候选清单并真实落盘，运行时入口真实接线、"
+                    "状态迁移覆盖本任务负责的输入/状态/事件，关键文件不得被截断；修复后重新提交 L2 审阅。"
+                ),
+            )
+        )
+        notes_parts.append(
+            "[L2-4 contract gate] deterministic_violations="
+            + json.dumps(deterministic, ensure_ascii=False)[:900]
+        )
+    if problems:
+        decision_out = "FAIL"
+        if decision != "FAIL":
+            evidence = "L2 QA 结构化产物落地核查不完整或未通过，按未证实处理判 FAIL：" + "；".join(problems)
+            if evidence_str:
+                evidence += f"（QA 自述证据：{evidence_str}）"
+            new_findings.append(
+                VerifyFinding(
+                    ac_id=first_ac,
+                    result="FAIL",
+                    defect_type="IMPLEMENTATION",
+                    evidence=evidence,
+                    fix_hint=(
+                        "请按契约核对候选清单与摘录，在 JSON 顶层输出 contract_checks"
+                        "（requirement_landed/runtime_entry_wired/declared_tests_present/key_code_visible/evidence）；"
+                        "任一未通过或无法证实必须判 FAIL。"
+                    ),
+                )
+            )
+        notes_parts.append(
+            "[L2-4 contract gate] contract_checks_problems="
+            + json.dumps(problems, ensure_ascii=False)[:900]
+        )
+    notes_parts.append(
+        "[L2-4 contract gate] "
+        + json.dumps(
+            {
+                "gate_version": gate.get("gate_version"),
+                "required_keys": required_keys,
+                "checks": checks,
+                "deterministic_violations": len(deterministic),
+                "declared_test_files": gate.get("declared_test_files"),
+                "runtime_entry_files": gate.get("runtime_entry_files"),
+            },
+            ensure_ascii=False,
+        )[:1200]
+    )
+    return decision_out, new_findings, " ".join(notes_parts), gate
