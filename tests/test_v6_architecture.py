@@ -31,6 +31,7 @@ from orchestrator.engine import OrchestratorEngine
 from orchestrator.execution_channel import InMemoryExecutionChannel
 from orchestrator.topology import build_project_topology
 from se_contracts.handoff import load_handoff_bundle
+from se_contracts.integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from se_contracts.schemas import OrchestratorError, TaskKind, TaskStatus
 from se_contracts.state_owner import force_rmtree
 
@@ -113,7 +114,7 @@ class ArchitecturePlannerTests(unittest.TestCase):
         # Every production task is covered exactly once, with micro-steps and acceptance focus.
         covered = [tid for m in plan["modules"] for tid in m["task_ids"]]
         production = {t.task_id for t in self.baseline.values() if t.kind in (
-            TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)}
+            TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)} - {RUNTIME_INTEG_TASK_ID}
         self.assertEqual(set(covered), production)
         self.assertEqual(len(covered), len(set(covered)))
         self.assertGreaterEqual(len(plan["modules"]), ap.min_modules_for(self.context))
@@ -292,7 +293,7 @@ class ArchitectureCompilerTests(unittest.TestCase):
         self.assertTrue(set(xids).issubset(set(compiled["QA-FINAL"].depends_on)))
         # Production tasks carry micro-steps / acceptance focus and all depend on TECH-001.
         production = {t.task_id for t in self.baseline.values() if t.kind in (
-            TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)}
+            TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)} - {RUNTIME_INTEG_TASK_ID}
         for tid in production:
             self.assertIn(TECH, compiled[tid].depends_on, tid)
             notes = "\n".join(compiled[tid].guidance_notes)
@@ -364,7 +365,13 @@ class EngineArchitectureV6Tests(unittest.TestCase):
         source = str(plan.get("source") or "")
         self.assertTrue(source.startswith("deterministic"), source)
         session = self.eng.get_session(self.pid)
-        self.assertEqual(len(session.tasks), 14)
+        # v6.5/L2-1: graph also carries the runtime integration task, which is
+        # outside the 8 production tasks and is never assigned to an art module.
+        self.assertEqual(len(session.tasks), 15)
+        self.assertIn(RUNTIME_INTEG_TASK_ID, session.tasks)
+        self.assertEqual(session.tasks[RUNTIME_INTEG_TASK_ID].state, TaskStatus.PENDING)
+        self.assertEqual(session.tasks[RUNTIME_INTEG_TASK_ID].kind, TaskKind.SYS)
+        self.assertEqual(session.tasks[RUNTIME_INTEG_TASK_ID].priority, "P0")
         for xid in ("XINTEG-M01-M02", "XINTEG-M03-M04"):
             self.assertIn(xid, session.tasks)
             self.assertEqual(session.tasks[xid].kind, TaskKind.INTEG)
@@ -389,7 +396,7 @@ class EngineArchitectureV6Tests(unittest.TestCase):
         # legacy fields are still there
         for key in ("groups", "modules", "integrations", "qa_nodes", "edges", "summary", "lineage"):
             self.assertIn(key, topo)
-        self.assertEqual(len(topo["groups"]), 5)  # TG-BOOTSTRAP-TECH + TG-M01..M04
+        self.assertEqual(len(topo["groups"]), 6)  # + TG-INTEG-RUNTIME
         av = topo["architecture"]
         self.assertEqual(av["schema_version"], "arch-view/v1")
         self.assertEqual(len(av["modules"]), 4)
@@ -398,7 +405,7 @@ class EngineArchitectureV6Tests(unittest.TestCase):
         self.assertEqual(stats["tasks_total"], 8)
         self.assertEqual(stats["xintegr_total"], 2)
         self.assertEqual(stats["cross_link_count"], 6)
-        self.assertEqual(stats["unassigned_total"], 6)
+        self.assertEqual(stats["unassigned_total"], 7)
         for m in av["modules"]:
             self.assertIn(m["state"], ("PENDING", "pending"))
             self.assertEqual(m["total"], 2)
@@ -409,7 +416,7 @@ class EngineArchitectureV6Tests(unittest.TestCase):
         self.assertEqual({x["node_id"] for x in av["xintegr"]}, {"XINTEG-M01-M02", "XINTEG-M03-M04"})
         self.assertEqual(
             {u["task_id"] for u in av["unassigned"]},
-            {"TECH-001", "INTEG-GDD-M01", "INTEG-GDD-M02", "XINTEG-M01-M02", "XINTEG-M03-M04", "QA-FINAL"},
+            {"TECH-001", "INTEG-GDD-M01", "INTEG-GDD-M02", "XINTEG-M01-M02", "XINTEG-M03-M04", "QA-FINAL", RUNTIME_INTEG_TASK_ID},
         )
         self.assertEqual(set(av["tiers"].keys()), {"Q3", "Q2", "Q1", "Q0"})
         self.assertEqual(av["descoping"]["schema_version"], "descoping/v1")
@@ -460,7 +467,7 @@ class EngineArchitectureV6Tests(unittest.TestCase):
         plan = e1_state["plan"]
         self.assertEqual(plan["schema_version"], "e1-plan/v3")
         groups = plan["groups"]
-        self.assertEqual(set(groups.keys()), {"TG-BOOTSTRAP-TECH", "TG-M01", "TG-M02", "TG-M03", "TG-M04"})
+        self.assertEqual(set(groups.keys()), {"TG-BOOTSTRAP-TECH", "TG-M01", "TG-M02", "TG-M03", "TG-M04", "TG-INTEG-RUNTIME"})
         self.assertEqual(e1_state["dispatched"].keys(), {"TG-BOOTSTRAP-TECH"})
         for mid in ("M01", "M02", "M03", "M04"):
             g = groups[f"TG-{mid}"]
@@ -548,7 +555,7 @@ class LegacyWithoutArchitectureTests(unittest.TestCase):
             # ... while the execution path still has NO architecture plan at all.
             self.assertIsNone(eng._get_architecture(pid))
             session = eng.get_session(pid)
-            self.assertEqual(len(session.tasks), 12)  # 8 production + TECH + 2 INTEG + QA-FINAL
+            self.assertEqual(len(session.tasks), 13)  # 8 production + TECH + 2 INTEG + runtime + QA-FINAL
             self.assertFalse(any(t.startswith("XINTEG-") for t in session.tasks))
             self.assertEqual(session.tasks["QA-FINAL"].depends_on, ["INTEG-GDD-M01", "INTEG-GDD-M02"])
             bundle = eng._get_bundle(session)
@@ -559,7 +566,7 @@ class LegacyWithoutArchitectureTests(unittest.TestCase):
                 architecture=None, descoping=eng.get_descoping(pid)["state"],
             )
             self.assertNotIn("architecture", topo)
-            self.assertEqual(len(topo["groups"]), 3)  # TG-BOOTSTRAP-TECH + TG-GDD-M01 + TG-GDD-M02
+            self.assertEqual(len(topo["groups"]), 4)  # + TG-INTEG-RUNTIME (L2-1)
             # ... and the display projection built from the backfill is flagged read-only.
             display = eng._get_architecture_display(pid)
             self.assertTrue(display["backfill"])
@@ -571,7 +578,7 @@ class LegacyWithoutArchitectureTests(unittest.TestCase):
             self.assertTrue(topo_view["architecture"]["backfill"])
             self.assertFalse(topo_view["architecture"]["executable"])
             self.assertEqual(topo_view["architecture"]["backfill_mode"], "visual_only")
-            self.assertEqual(len(topo_view["groups"]), 3)  # groups stay execution-derived
+            self.assertEqual(len(topo_view["groups"]), 4)  # groups stay execution-derived (+runtime)
             with self.assertRaises(OrchestratorError) as ctx:
                 eng.request_descoping(pid, {"available_hours": 1, "estimated_remaining_hours": 9})
             self.assertEqual(ctx.exception.code, "ERR_ARCH_DISABLED")

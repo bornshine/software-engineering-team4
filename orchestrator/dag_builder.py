@@ -61,6 +61,7 @@ def build_task_graph(
     - 1 个 TECH-001 (DEV_STAGE_1)
     - N 个生产任务，任务 ID 严格沿用 req_id (DEV_STAGE_2)
     - M 个模块联调任务 INTEG-<gdd_id> (DEV_STAGE_3)
+    - 1 个运行时联调任务 INTEG-RUNTIME (DEV_STAGE_3)，依赖全部生产任务
     - 1 个 QA-FINAL (DEV_STAGE_4)
 
     ``engine_plugin_id`` 透传到 ``get_task_writable_paths``，使引擎插件自定义写域生效；
@@ -182,8 +183,19 @@ def build_task_graph(
         integ_ids.append(integ_id)
 
     if runtime_integration:
-        tasks.append(runtime_task([tid for children in module_children.values() for tid in children]))
-        integ_ids.append(tasks[-1].task_id)
+        # L2-1: when the execution plane owns runtime integration (the default
+        # ``integration_owner=execution``), both layers must add the same
+        # INTEG-RUNTIME TaskRecord (title/deps/write scope). L3 constructs it
+        # with ``se_contracts.release_plan.runtime_task``; L2 uses the very same
+        # builder. Legacy ``integration_owner=orchestrator`` keeps the old graph.
+        production_ids = [
+            task.task_id for task in tasks
+            if task.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
+            and task.gdd_ref
+        ]
+        if production_ids:
+            tasks.append(runtime_task(production_ids))
+            integ_ids.append(tasks[-1].task_id)
 
     tasks.append(
         TaskRecord(

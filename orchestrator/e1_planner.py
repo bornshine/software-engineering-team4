@@ -15,7 +15,12 @@ import yaml
 
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
-from se_contracts.release_plan import RUNTIME_GROUP_ID, RUNTIME_TASK_ID
+from se_contracts.integ_runtime_contract import (
+    CHECKPOINT as RUNTIME_INTEG_CHECKPOINT,
+    GROUP_ID as RUNTIME_INTEG_GROUP_ID,
+    TASK_ID as RUNTIME_INTEG_TASK_ID,
+    WRITE_SCOPE as RUNTIME_INTEG_WRITE_SCOPE,
+)
 from se_contracts.schemas import HandoffBundle, OrchestratorError, SessionState, TaskKind, TaskStatus
 from se_contracts.write_scope import is_path_allowed
 from orchestrator.pilot_profile import build_e1_pilot_state
@@ -214,17 +219,27 @@ def build_e1_plan(
             gid = f"TG-{mod}"
             groups[gid] = _make_production_group(gid, mod, mod_tasks, bundle, boot_deps)
 
-    if RUNTIME_TASK_ID in tasks and RUNTIME_GROUP_ID not in groups:
-        task = tasks[RUNTIME_TASK_ID]
-        groups[RUNTIME_GROUP_ID] = {
-            "group_id": RUNTIME_GROUP_ID, "group_kind": "integration", "gdd_ref": None,
-            "task_ids": [RUNTIME_TASK_ID], "depends_on": [], "checkpoint": f"{RUNTIME_GROUP_ID}-M1",
-            "disciplines_present": ["system"], "business_milestones": [bundle.system_requirements.milestone_scope],
-            "item_policies": {RUNTIME_TASK_ID: {"task_id": RUNTIME_TASK_ID, "rigidity": "AUTO",
-                                               "landing": "none", "write_scope": list(task.writable_paths),
-                                               "depends_on": []}},
-            "reuse_groups": [], "required": True,
-        }
+    # L2-1: the formal runtime-integration group must exist in the L2 E1 plan,
+    # not only in the L3 local plan. Without it the plan never dispatches
+    # INTEG-RUNTIME and L2/L3 expected-group sets diverge (the L3 total gate
+    # waits forever for a group L2 does not know about).
+    #
+    # It is deliberately *not* part of ``grouping_projection``: that projection
+    # carries production module membership and L3's ``_project_production_groups``
+    # rejects the reserved INTEG group; L3 derives the identical integration
+    # group itself from its local task graph.
+    if RUNTIME_INTEG_TASK_ID in tasks and not any(
+        RUNTIME_INTEG_TASK_ID in grp.get("task_ids", []) for grp in groups.values()
+    ):
+        if RUNTIME_INTEG_GROUP_ID in groups:
+            raise OrchestratorError(
+                "ERR_EXEC_CONFIG", f"E1 组 ID 冲突: {RUNTIME_INTEG_GROUP_ID}"
+            )
+        groups[RUNTIME_INTEG_GROUP_ID] = _make_runtime_integration_group(
+            tasks[RUNTIME_INTEG_TASK_ID], bundle
+        )
+    # Remote release hard-gate contract: every group carries an explicit
+    # boolean ``required``; ``validate_published_plan`` rejects groups without it.
     for group in groups.values():
         group.setdefault("required", True)
     validate_dag_acyclic(list(tasks.values()))
@@ -272,6 +287,7 @@ def _make_bootstrap_group(tech_task, bundle: HandoffBundle) -> Dict[str, Any]:
             }
         },
         "reuse_groups": [],
+        "required": True,
     }
 
 
@@ -316,6 +332,30 @@ def _make_production_group(
         "business_milestones": milestones,
         "item_policies": policies,
         "reuse_groups": sorted(last_in_reuse.keys()),
+    }
+
+
+def _make_runtime_integration_group(task: Any, bundle: HandoffBundle) -> Dict[str, Any]:
+    """E1 entry for TG-INTEG-RUNTIME (mirrors execution_plane.integ_runtime)."""
+    return {
+        "group_id": RUNTIME_INTEG_GROUP_ID,
+        "group_kind": "integration",
+        "gdd_ref": None,
+        "checkpoint": RUNTIME_INTEG_CHECKPOINT,
+        "task_ids": [task.task_id],
+        "depends_on": [],
+        "disciplines_present": ["system"],
+        "business_milestones": [bundle.system_requirements.milestone_scope],
+        "item_policies": {
+            task.task_id: {
+                "task_id": task.task_id,
+                "rigidity": "AUTO",
+                "landing": "none",
+                "write_scope": list(task.writable_paths or RUNTIME_INTEG_WRITE_SCOPE),
+                "depends_on": [],
+            }
+        },
+        "reuse_groups": [],
     }
 
 

@@ -44,7 +44,14 @@ from se_contracts.state_owner import force_rmtree
 
 FIXTURE_V2 = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.1.0"
 PILOT_GROUPS = ["TG-M01", "TG-M02"]
+# Production modules that expand after the pilot passes. They become dispatch-ready
+# as soon as the gate opens (M03/M04 have no expansion dependencies).
 EXPANSION_GROUPS = ["TG-M03", "TG-M04"]
+# Pilot metadata must also fence the runtime integration group (L2-1 added
+# TG-INTEG-RUNTIME, which depends on every production task). It is blocked/fenced
+# by the gate while the pilot is pending, but is *not* dispatched together with
+# M03/M04 because its task dependencies are not satisfied yet.
+ALL_EXPANSION_GROUPS = ["TG-INTEG-RUNTIME"] + EXPANSION_GROUPS
 PILOT_TASKS = {"NAR-001", "SYS-001", "ART-001", "AUD-001"}
 ARCH_DAG = {
     "mode": "api",
@@ -499,6 +506,8 @@ class PilotProfilePlanTests(unittest.TestCase):
         pilot = build_e1_pilot_state(profile, groups)
         self.assertIsNotNone(pilot)
         self.assertEqual(pilot["pilot_group_ids"], PILOT_GROUPS)
+        # This pure state-machine fixture is the compact 4-module plan (no
+        # TG-INTEG-RUNTIME group), so its only expansion groups are M03/M04.
         self.assertEqual(pilot["expansion_group_ids"], EXPANSION_GROUPS)
         self.assertEqual(pilot["external_task_ids"], ["TECH-001"])
         self.assertEqual(pilot["enforcement"], "gate")
@@ -507,7 +516,10 @@ class PilotProfilePlanTests(unittest.TestCase):
 
         all_gids = list(groups)
         all_tids = ["TECH-001", "XINTEG-M01-M02"] + sorted(profile["task_ids"])
-        kinds = {g: ("bootstrap" if g == "TG-BOOTSTRAP-TECH" else "production") for g in all_gids}
+        kinds = {
+            g: ("bootstrap" if g == "TG-BOOTSTRAP-TECH" else ("integration" if g == "TG-INTEG-RUNTIME" else "production"))
+            for g in all_gids
+        }
         hours = {tid: 4.0 for tid in all_tids}
 
         def _run(dispatch_status, task_states, attempts=None, prof=None, state=None):
@@ -620,8 +632,8 @@ class PilotGateEndToEndTests(unittest.TestCase):
             self.assertEqual(gate0["status"], "waiting_pilot")
             self.assertFalse(gate0["allowed"])
             self.assertEqual(gate0["pilot_groups"], PILOT_GROUPS)
-            self.assertEqual(gate0["expansion_groups"], EXPANSION_GROUPS)
-            self.assertEqual(gate0["blocked_groups"], EXPANSION_GROUPS)
+            self.assertEqual(gate0["expansion_groups"], ALL_EXPANSION_GROUPS)
+            self.assertEqual(gate0["blocked_groups"], ALL_EXPANSION_GROUPS)
 
             first = engine.dispatch_ready_groups(project_id)
             self.assertEqual(first["dispatched_groups"], ["TG-BOOTSTRAP-TECH"])
@@ -704,7 +716,7 @@ class PilotGateEndToEndTests(unittest.TestCase):
             self.assertEqual(pilot["phase"], PILOT_PASSED)
             self.assertTrue(pilot["allowed"])
             self.assertEqual(pilot["pilot_group_ids"], PILOT_GROUPS)
-            self.assertEqual(pilot["expansion_group_ids"], EXPANSION_GROUPS)
+            self.assertEqual(pilot["expansion_group_ids"], ALL_EXPANSION_GROUPS)
             self.assertEqual(pilot["pilot_module_ids"], ["M01", "M02"])
             self.assertTrue(pilot["interaction_path"])
             self.assertTrue(pilot["deliverables"])
@@ -721,6 +733,7 @@ class PilotGateEndToEndTests(unittest.TestCase):
                     "TG-M02": "pilot",
                     "TG-M03": "expansion",
                     "TG-M04": "expansion",
+                    "TG-INTEG-RUNTIME": "expansion",
                 },
             )
             bootstrap_group = next(g for g in topo["groups"] if g["group_id"] == "TG-BOOTSTRAP-TECH")
@@ -754,8 +767,8 @@ class PilotGateDispatchTests(unittest.TestCase):
         dispatched = res.get("dispatched_groups") or []
         # Expansion groups must never be authorized while the pilot is not passed.
         # (The gate may still re-dispatch a rejected *pilot* group for rework.)
-        self.assertFalse([g for g in dispatched if g in EXPANSION_GROUPS], res)
-        if group_id in EXPANSION_GROUPS:
+        self.assertFalse([g for g in dispatched if g in ALL_EXPANSION_GROUPS], res)
+        if group_id in ALL_EXPANSION_GROUPS:
             self.assertEqual(dispatched, [], res)
         if group_id is None:
             self.assertTrue(set(dispatched) <= set(PILOT_GROUPS), res)
@@ -763,7 +776,7 @@ class PilotGateDispatchTests(unittest.TestCase):
         self.assertIn("TG-M03", res.get("blocked_groups") or [], res)
         self.assertFalse(res.get("pilot_gate", {}).get("allowed", True))
         state, _session = _pilot_state(engine, project_id)
-        for gid in EXPANSION_GROUPS:
+        for gid in ALL_EXPANSION_GROUPS:
             self.assertNotIn(gid, state.get("dispatched") or {}, gid)
         return res
 
@@ -787,7 +800,7 @@ class PilotGateDispatchTests(unittest.TestCase):
         gate = engine.get_pilot_gate(project_id)
         self.assertEqual(gate["status"], "pilot_failed")
         self.assertFalse(gate["allowed"])
-        self.assertEqual(gate["blocked_groups"], EXPANSION_GROUPS)
+        self.assertEqual(gate["blocked_groups"], ALL_EXPANSION_GROUPS)
         self.assertIn("pilot_group_failed", {r["code"] for r in gate["reasons"]})
         self.assertIn("TG-M01", gate["reasons"][0].get("group_id", ""))
 

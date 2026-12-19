@@ -88,24 +88,32 @@ class TestVizTopologyXiyou(_EngineCase):
         self.assertEqual(topo["schema_version"], "project-topology/v1")
         self.assertEqual(topo["generated_from"], "read_only_derived")
         summary = topo["summary"]
-        self.assertEqual(summary["group_count"], 3)
+        # v6.5/L2-1: runtime integration group is now part of the E1 plan.
+        self.assertEqual(summary["group_count"], 4)
         self.assertEqual(summary["production_group_count"], 2)
         self.assertEqual(summary["bootstrap_group_count"], 1)
         self.assertEqual(summary["module_count"], 2)
-        self.assertEqual(summary["integration_count"], 2)
+        self.assertEqual(summary["integration_count"], 3)
         self.assertEqual(summary["qa_count"], 1)
-        self.assertEqual(summary["task_count"], 12)
+        self.assertEqual(summary["task_count"], 13)
         self.assertEqual(summary["landing_count"], 2)
-        self.assertEqual(summary["checkpoint_count"], 3)
-        self.assertEqual(summary["edge_count"], 6)
+        self.assertEqual(summary["checkpoint_count"], 4)
+        self.assertEqual(summary["edge_count"], 10)
         self.assertEqual(summary["bootstrap_unlock_count"], 2)
-        self.assertEqual(summary["inter_group_dependency_count"], 0)
+        self.assertEqual(summary["inter_group_dependency_count"], 2)  # M01/M02 -> TG-INTEG-RUNTIME
         self.assertEqual(summary["parallel_module_count"], 2)
         self.assertIn("模块组并行", summary["insight"])
         self.assertIn("并非无序平铺", summary["insight"])
 
         groups = {g["group_id"]: g for g in topo["groups"]}
-        self.assertEqual(list(groups), ["TG-BOOTSTRAP-TECH", "TG-GDD-M01", "TG-GDD-M02"])
+        self.assertEqual(
+            list(groups),
+            ["TG-BOOTSTRAP-TECH", "TG-INTEG-RUNTIME", "TG-GDD-M01", "TG-GDD-M02"],
+        )
+        runtime_group = groups["TG-INTEG-RUNTIME"]
+        self.assertEqual(runtime_group["group_kind"], "integration")
+        self.assertEqual(runtime_group["task_ids"], ["INTEG-RUNTIME"])
+        self.assertEqual(runtime_group["depends_on"], ["TG-GDD-M01", "TG-GDD-M02"])
         boot = groups["TG-BOOTSTRAP-TECH"]
         self.assertEqual(boot["group_kind"], "bootstrap")
         self.assertEqual(boot["checkpoint"], "TG-BOOTSTRAP-TECH-M0")
@@ -125,7 +133,7 @@ class TestVizTopologyXiyou(_EngineCase):
         self.assertTrue(m01["lineage"]["requirement_count"] >= 4)
 
         integrations = {i["task_id"]: i for i in topo["integrations"]}
-        self.assertEqual(set(integrations), {"INTEG-GDD-M01", "INTEG-GDD-M02"})
+        self.assertEqual(set(integrations), {"INTEG-GDD-M01", "INTEG-GDD-M02", "INTEG-RUNTIME"})
         self.assertEqual(integrations["INTEG-GDD-M01"]["waiting_groups"], ["TG-GDD-M01"])
         self.assertEqual(integrations["INTEG-GDD-M01"]["module_checkpoints"], ["TG-GDD-M01-M1"])
         self.assertEqual(integrations["INTEG-GDD-M01"]["upstream_task_count"], 4)
@@ -166,7 +174,7 @@ class TestVizTopologyXiyou(_EngineCase):
         topo = build_project_topology(session, bundle, overview)
         groups = {g["group_id"]: g for g in topo["groups"]}
         self.assertIn("TG-GDD-M01", groups["TG-GDD-M02"]["depends_on"])
-        self.assertEqual(topo["summary"]["inter_group_dependency_count"], 1)
+        self.assertEqual(topo["summary"]["inter_group_dependency_count"], 3)
         self.assertEqual(topo["summary"]["parallel_group_ids"], ["TG-GDD-M01"])
         self.assertTrue(
             any(
@@ -1036,13 +1044,14 @@ class TestArchitectureTopology(_EngineCase):
 
         # -- unassigned: TECH / INTEG / QA / tasks outside plan modules / XINTEG
         unassigned = {t["task_id"]: t for t in a["unassigned"]}
-        self.assertEqual(len(a["unassigned"]), 10)
+        self.assertEqual(len(a["unassigned"]), 11)
         self.assertEqual(
             set(unassigned),
             {
                 "TECH-001",
                 "INTEG-GDD-M01",
                 "INTEG-GDD-M02",
+                "INTEG-RUNTIME",
                 "QA-FINAL",
                 "ART-002",
                 "AUD-001",
@@ -1160,7 +1169,7 @@ class TestArchitectureTopology(_EngineCase):
                 "xintegr_total": 2,
                 "xintegr_done": 1,
                 "descoped_tasks": 4,
-                "unassigned_total": 10,
+                "unassigned_total": 11,
                 "missing_tasks": 1,
                 "cross_link_count": 7,
                 "arbitration_count": 1,
@@ -1188,6 +1197,7 @@ class TestArchitectureTopology(_EngineCase):
                 "AUD-001",
                 "INTEG-GDD-M01",
                 "INTEG-GDD-M02",
+                "INTEG-RUNTIME",
                 "NAR-002",
                 "QA-FINAL",
                 "SYS-001",
@@ -1196,7 +1206,7 @@ class TestArchitectureTopology(_EngineCase):
                 "XINTEG-GDD-M01-02",
             ],
         )
-        self.assertEqual(sum(t["count"] for t in tiers.values()), 14)
+        self.assertEqual(sum(t["count"] for t in tiers.values()), 15)
         # tier counts agree with each projected task's quality_tier
         all_nodes = [t for m in a["modules"] for t in m["tasks"]] + list(a["unassigned"])
         for tier in ("Q3", "Q2", "Q1", "Q0"):
@@ -1240,16 +1250,16 @@ class TestArchitectureTopology(_EngineCase):
         self.assertEqual(desc["summary"], {})
         self.assertEqual(desc["tiers"], {})
         all_nodes = [t for m in a["modules"] for t in m["tasks"]] + list(a["unassigned"])
-        self.assertEqual(len(all_nodes), 12)
+        self.assertEqual(len(all_nodes), 13)
         self.assertTrue(all(t["quality_tier"] == "Q3" and t["descoped"] is False for t in all_nodes))
         self.assertTrue(all(t["descoping"] is None for t in all_nodes))
-        self.assertEqual(a["tiers"]["Q3"]["count"], 12)
+        self.assertEqual(a["tiers"]["Q3"]["count"], 13)
         for tier in ("Q2", "Q1", "Q0"):
             self.assertEqual(a["tiers"][tier]["count"], 0)
             self.assertEqual(a["tiers"][tier]["task_ids"], [])
         self.assertEqual(a["stats"]["descoped_tasks"], 0)
         self.assertEqual(a["stats"]["tasks_total"], 4)
-        self.assertEqual(a["stats"]["unassigned_total"], 8)
+        self.assertEqual(a["stats"]["unassigned_total"], 9)
 
     def test_tolerates_malformed_plan_descoping_and_missing_tasks(self) -> None:
         # 1) empty architecture plan -> a stable empty view; every task is unassigned.
@@ -1261,11 +1271,11 @@ class TestArchitectureTopology(_EngineCase):
         self.assertEqual(a["cross_links"], [])
         self.assertEqual(a["arbitration"], [])
         self.assertFalse(a["descoping"]["active"])
-        self.assertEqual(len(a["unassigned"]), 12)
+        self.assertEqual(len(a["unassigned"]), 13)
         self.assertEqual(a["stats"]["modules_total"], 0)
         self.assertEqual(a["stats"]["tasks_total"], 0)
-        self.assertEqual(a["stats"]["unassigned_total"], 12)
-        self.assertEqual(a["tiers"]["Q3"]["count"], 12)
+        self.assertEqual(a["stats"]["unassigned_total"], 13)
+        self.assertEqual(a["tiers"]["Q3"]["count"], 13)
 
         # 2) badly shaped plan / descoping: never raises, shape stays stable.
         plan = {
@@ -1375,7 +1385,7 @@ class TestArchitectureTopology(_EngineCase):
         self.assertEqual(partial["descoping"]["pending_count"], 1)
         self.assertTrue(partial["descoping"]["active"])
         self.assertEqual(partial["tiers"]["Q2"]["task_ids"], ["ART-001"])
-        self.assertEqual(partial["tiers"]["Q3"]["count"], 11)
+        self.assertEqual(partial["tiers"]["Q3"]["count"], 12)
         self.assertEqual(partial["tiers"]["Q3"]["task_ids"], sorted(k for k in session.tasks if k != "ART-001"))
         self.assertEqual(partial["stats"]["descoped_tasks"], 1)
         # module stays consistent with the task projection (SYS-001: Q3, not descoped)

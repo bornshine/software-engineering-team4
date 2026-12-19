@@ -29,6 +29,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from se_contracts.schemas import (
     HandoffBundle,
     OrchestratorError,
@@ -142,7 +143,10 @@ def _gdd_index(bundle: HandoffBundle) -> Dict[str, Any]:
 
 def _production_tasks(baseline_graph: Dict[str, TaskRecord]) -> List[TaskRecord]:
     return sorted(
-        [t for t in baseline_graph.values() if t.kind in PRODUCTION_KINDS],
+        [
+            t for t in baseline_graph.values()
+            if t.kind in PRODUCTION_KINDS and t.task_id != RUNTIME_INTEG_TASK_ID
+        ],
         key=lambda t: t.task_id,
     )
 

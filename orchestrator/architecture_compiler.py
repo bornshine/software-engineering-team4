@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
+from se_contracts.integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from se_contracts.schemas import HandoffBundle, OrchestratorError, TaskKind, TaskRecord, TaskStatus
 
 from orchestrator.architecture_planner import (
@@ -43,7 +44,10 @@ def compile_architecture(
 ) -> Dict[str, TaskRecord]:
     """Return a new task graph (dict) compiled from baseline + architecture plan."""
     graph: Dict[str, TaskRecord] = {tid: t.model_copy(deep=True) for tid, t in baseline_graph.items()}
-    prod_ids = {t.task_id for t in graph.values() if t.kind in PRODUCTION_KINDS}
+    prod_ids = {
+        t.task_id for t in graph.values()
+        if t.kind in PRODUCTION_KINDS and t.task_id != RUNTIME_INTEG_TASK_ID
+    }
     plan_tasks = {t["task_id"]: t for t in plan.get("tasks", [])}
     missing_plan = sorted(prod_ids - set(plan_tasks))
     if missing_plan:

@@ -1226,7 +1226,9 @@ function deriveTopology(session, overview, serverTopology) {
   });
 
   // 8. Summary / insight.
-  const prodGroups = groups.filter((g) => g.group_kind !== "bootstrap");
+  // v6.5/L2-1: TG-INTEG-RUNTIME has group_kind="integration"; only real
+  // production groups are module groups (runtime is shown via integrations).
+  const prodGroups = groups.filter((g) => g.group_kind === "production");
   const bootIds = groups.filter((g) => g.group_kind === "bootstrap").map((g) => g.group_id);
   const prodIds = prodGroups.map((g) => g.group_id);
   const parallelGroupIds = prodGroups
@@ -1606,7 +1608,7 @@ function qaCardHtml(qa, model, opts) {
 
 function checkpointChainHtml(model) {
   const bootGroups = model.groups.filter((g) => g.group_kind === "bootstrap");
-  const prodGroups = model.groups.filter((g) => g.group_kind !== "bootstrap");
+  const prodGroups = model.groups.filter((g) => g.group_kind === "production");
   const chip = (label, extraClass, title) =>
     `<span class="topo-chain-chip ${extraClass}" title="${esc(title || "")}">${esc(label)}</span>`;
   const arrow = `<span class="topo-chain-arrow" aria-hidden="true">→</span>`;
@@ -1713,7 +1715,7 @@ function buildTopologyHtml(model, opts) {
   }
   const summary = model.summary;
   const bootGroups = model.groups.filter((g) => g.group_kind === "bootstrap");
-  const prodGroups = model.groups.filter((g) => g.group_kind !== "bootstrap");
+  const prodGroups = model.groups.filter((g) => g.group_kind === "production");
   const statChips = [
     `<span class="topo-stat"><strong>${summary.module_count}</strong> 个 GDD 模块</span>`,
     `<span class="topo-stat"><strong>${summary.production_group_count}</strong> 个生产组</span>`,

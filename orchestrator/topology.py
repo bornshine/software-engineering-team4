@@ -1433,6 +1433,11 @@ def build_project_topology(
         group_entries.items(),
         key=lambda kv: (0 if kv[1].get("group_kind") == "bootstrap" else 1, str(kv[1].get("gdd_ref") or ""), kv[0]),
     ):
+        # v6.5/L2-1: TG-INTEG-RUNTIME is an integration group (group_kind=
+        # "integration"), not a GDD production module. It is projected through
+        # ``integrations``/``groups`` and must not be counted as a module.
+        if entry.get("group_kind") not in ("production", "bootstrap"):
+            continue
         module_id = str(entry.get("gdd_ref") or ("BOOTSTRAP" if entry.get("group_kind") == "bootstrap" else entry["group_id"]))
         if module_id in seen_modules:
             continue
@@ -1593,7 +1598,9 @@ def build_project_topology(
     # ------------------------------------------------------------------
     # 5. Summary / insight
     # ------------------------------------------------------------------
-    prod_groups = [g for g in groups_out if g["group_kind"] != "bootstrap"]
+    # Only real production groups are "module groups"; integration groups
+    # (incl. TG-INTEG-RUNTIME) and the bootstrap group are tracked separately.
+    prod_groups = [g for g in groups_out if g["group_kind"] == "production"]
     boot_groups = [g for g in groups_out if g["group_kind"] == "bootstrap"]
     boot_ids = {g["group_id"] for g in boot_groups}
     prod_ids = {g["group_id"] for g in prod_groups}

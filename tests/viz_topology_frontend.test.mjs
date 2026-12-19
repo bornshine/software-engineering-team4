@@ -11,13 +11,13 @@ const payload = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 
 // ---- xiyou-nverguo: fallback derivation (old server without /topology) ----
 const x = app.deriveTopology(payload.xiyou.session, payload.xiyou.overview, null);
-assert.equal(x.summary.group_count, 3);
+assert.equal(x.summary.group_count, 4);
 assert.equal(x.summary.production_group_count, 2);
-assert.equal(x.summary.integration_count, 2);
+assert.equal(x.summary.integration_count, 3);
 assert.equal(x.summary.qa_count, 1);
-assert.equal(x.summary.task_count, 12);
+assert.equal(x.summary.task_count, 13);
 assert.equal(x.summary.landing_count, 2);
-assert.equal(x.summary.edge_count, 6);
+assert.equal(x.summary.edge_count, 10);
 assert.equal(x.groups[0].group_id, "TG-BOOTSTRAP-TECH");
 assert.deepEqual(x.groupMap["TG-GDD-M01"].depends_on, ["TG-BOOTSTRAP-TECH"]);
 assert.deepEqual(x.groupMap["TG-GDD-M02"].depends_on, ["TG-BOOTSTRAP-TECH"]);
@@ -62,7 +62,7 @@ s2.tasks["SYS-002"].depends_on = ["TECH-001", "SYS-001"];
 const x2 = app.deriveTopology(s2, payload.xiyou.overview, null);
 assert.ok(x2.groupMap["TG-GDD-M02"].depends_on.includes("TG-GDD-M01"));
 assert.ok(x2.edges.some((e) => e.from === "TG-GDD-M01" && e.to === "TG-GDD-M02" && e.kind === "dependency"));
-assert.equal(x2.summary.inter_group_dependency_count, 1);
+assert.equal(x2.summary.inter_group_dependency_count, 3);
 assert.ok(!x2.summary.parallel_group_ids.includes("TG-GDD-M02"));
 const x2Html = app.buildTopologyHtml(x2, { selectedTaskId: null, selectedGroupId: null, edgeMode: "all" });
 assert.ok(x2Html.includes("模块组间前置依赖"));
