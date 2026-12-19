@@ -9,10 +9,24 @@ VALID_PROJECT_TRANSITIONS: Dict[ProjectState, Set[ProjectState]] = {
     ProjectState.AWAITING_TECH_CONFIRM: {ProjectState.RUNNING, ProjectState.APPLYING_DELTA},
     ProjectState.RUNNING: {
         ProjectState.PAUSED,
+        ProjectState.BLOCKED,
+        ProjectState.QA_FAILED,
         ProjectState.AWAITING_RELEASE,
         ProjectState.APPLYING_DELTA,
     },
-    ProjectState.PAUSED: {ProjectState.RUNNING, ProjectState.APPLYING_DELTA},
+    ProjectState.PAUSED: {
+        ProjectState.RUNNING,
+        ProjectState.BLOCKED,
+        ProjectState.QA_FAILED,
+        ProjectState.APPLYING_DELTA,
+    },
+    # L2-6: 人工 resume / G2 retry 后重新进入 RUNNING；终检重跑通过后可直接进入待发布。
+    ProjectState.BLOCKED: {ProjectState.RUNNING, ProjectState.APPLYING_DELTA},
+    ProjectState.QA_FAILED: {
+        ProjectState.RUNNING,
+        ProjectState.AWAITING_RELEASE,
+        ProjectState.APPLYING_DELTA,
+    },
     ProjectState.AWAITING_RELEASE: {
         ProjectState.RELEASED,
         ProjectState.RUNNING,

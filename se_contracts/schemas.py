@@ -391,6 +391,10 @@ class ProjectState(str, Enum):
     AWAITING_TECH_CONFIRM = "AWAITING_TECH_CONFIRM"
     RUNNING = "RUNNING"
     PAUSED = "PAUSED"
+    # L2-6: 终检（QA-FINAL）未通过 / 返工收敛停止。二者都是需要人工介入的显式非 RUNNING 状态；
+    # 人工 resume / G2 retry 可以回到 RUNNING（重新获得预算）。
+    QA_FAILED = "QA_FAILED"
+    BLOCKED = "BLOCKED"
     AWAITING_RELEASE = "AWAITING_RELEASE"
     RELEASED = "RELEASED"
     APPLYING_DELTA = "APPLYING_DELTA"

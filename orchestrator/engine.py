@@ -244,6 +244,167 @@ def _l2_reports_from_receipt(receipt: Any) -> Optional[Dict[str, Any]]:
     return reports if isinstance(reports, dict) else None
 
 
+# ---------------------------------------------------------------------------
+# L2-6: 返工收敛（轮次上限 + 无进展检测）
+#
+# 计数与停滞判定完全落在编排层：groups 的返工轮次/历史持久化在 E8 sidecar
+# （state["rework_convergence"][gid]；重新派发会整体替换 state["dispatched"][gid]，
+# 故权威存档独立于收件记录），单任务尝试次数沿用已有的
+# TaskRecord.attempts_failed；项目级停止原因与人工升级记录在
+# state["last_escalation"]/state["escalations"] 与事件流中可查。
+# 执行层协同边界：L2 只能通过既有 task_package_tech_result 回执（rework_task_ids /
+# rework_stop）与 execution_control(PAUSE) 告知 L3 停止；L3 自身的 rework_generation
+# 预算与 autorun 停止语义不在本层（见报告“残余风险”）。
+# ---------------------------------------------------------------------------
+DEFAULT_REWORK_MAX_ROUNDS = 3
+DEFAULT_REWORK_NO_PROGRESS_ROUNDS = 2
+REWORK_STOP_ROUNDS_EXHAUSTED = "REWORK_ROUNDS_EXHAUSTED"
+REWORK_STOP_NO_PROGRESS = "REWORK_NO_PROGRESS"
+REWORK_STOP_TASK_ATTEMPTS = "TASK_ATTEMPTS_EXHAUSTED"
+
+
+def _rework_convergence_config(config: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """读取返工收敛配置：``rework_convergence`` 或 ``policy.rework_convergence``。
+
+    ``max_rounds``: 同一执行组允许的 E8 非基础设施类拒绝轮次上限（默认 3）。
+    ``no_progress_rounds``: 连续多少轮“失败签名 + 失败任务文件内容”均无变化即停（默认 2）。
+    """
+    cfg = config if isinstance(config, dict) else {}
+    raw = cfg.get("rework_convergence")
+    if not isinstance(raw, dict):
+        policy = cfg.get("policy")
+        raw = policy.get("rework_convergence") if isinstance(policy, dict) else None
+    raw = raw if isinstance(raw, dict) else {}
+
+    def _clamp(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            val = int(raw.get(key, default))
+        except (TypeError, ValueError):
+            val = default
+        return max(lo, min(hi, val))
+
+    return {
+        "max_rounds": _clamp("max_rounds", DEFAULT_REWORK_MAX_ROUNDS, 1, 100),
+        "no_progress_rounds": _clamp("no_progress_rounds", DEFAULT_REWORK_NO_PROGRESS_ROUNDS, 1, 50),
+    }
+
+
+def _e8_failure_signature(
+    evidence: Any, failed_task_ids: Iterable[str], failure_code: str
+) -> Dict[str, Any]:
+    """FAIL 的 AC / 任务 / 缺陷类型集合。只取结构化字段，不含证据文本等易变内容。"""
+    ev = evidence if isinstance(evidence, dict) else {}
+    failed = sorted({str(t) for t in (failed_task_ids or []) if str(t)})
+    reports = ev.get("l2_reports") if isinstance(ev.get("l2_reports"), dict) else {}
+    feedback = ev.get("l2_feedback") if isinstance(ev.get("l2_feedback"), dict) else {}
+    tasks: Dict[str, Any] = {}
+    for tid in failed:
+        rep = reports.get(tid) if isinstance(reports.get(tid), dict) else {}
+        findings = rep.get("findings") if isinstance(rep.get("findings"), list) else []
+        ac_ids: Set[str] = set()
+        defect_types: Set[str] = set()
+        results: Set[str] = set()
+        for item in findings:
+            if not isinstance(item, dict):
+                continue
+            result = str(item.get("result") or "FAIL").upper()
+            if result == "PASS":
+                continue
+            ac_ids.add(str(item.get("ac_id") or ""))
+            defect_types.add(str(item.get("defect_type") or item.get("category") or ""))
+            results.add(result)
+        ac_ids.discard("")
+        defect_types.discard("")
+        entry: Dict[str, Any] = {
+            "task_id": tid,
+            "decision": str(rep.get("decision") or ""),
+            "ac_ids": sorted(ac_ids),
+            "defect_types": sorted(defect_types),
+            "results": sorted(results),
+        }
+        if not entry["ac_ids"] and not entry["defect_types"]:
+            # 无结构化 findings（L1/构建/冒烟或 L2 基础设施错误）时退回失败反馈摘要，
+            # 至少保证同一失败消息重复出现时能被识别为“签名重复”。
+            messages = feedback.get(tid) if isinstance(feedback.get(tid), list) else []
+            normalized = sorted({" ".join(str(m).split()) for m in messages if str(m).strip()})
+            entry["feedback_digest"] = stable_json_sha256(normalized) if normalized else ""
+        tasks[tid] = entry
+    return {"failure_code": str(failure_code or ""), "tasks": tasks}
+
+
+def _e8_delivery_file_fingerprint(
+    artifacts: Any, failed_task_ids: Iterable[str]
+) -> Dict[str, Any]:
+    """本轮交付物的文件集合 + 内容哈希。优先只看失败任务的文件（兄弟任务噪声不算进展）。"""
+    arts = artifacts if isinstance(artifacts, dict) else {}
+    failed = {str(t) for t in (failed_task_ids or []) if str(t)}
+
+    def _collect(tids: Iterable[str]) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for tid in sorted(set(tids)):
+            art = arts.get(tid)
+            if not isinstance(art, dict):
+                continue
+            files = art.get("files")
+            if not isinstance(files, list):
+                continue
+            for item in files:
+                if not isinstance(item, dict):
+                    continue
+                path = str(item.get("path") or "").replace("\\", "/")
+                sha = str(item.get("sha256") or item.get("digest") or item.get("blob_sha256") or "")
+                if path:
+                    out[f"{tid}:{path}"] = sha
+        return out
+
+    files = _collect(failed)
+    scope = "failed_tasks"
+    if not files:
+        files = _collect([str(k) for k in arts.keys()])
+        scope = "all_tasks"
+    return {"files": files, "scope": scope, "digest": stable_json_sha256(files)}
+
+
+def _rework_convergence_overview(state: Any) -> Dict[str, Any]:
+    """给 runtime_status / execution_overview 用的收敛视图（含停止原因与历史）。"""
+    st = state if isinstance(state, dict) else {}
+    dispatched = st.get("dispatched") if isinstance(st.get("dispatched"), dict) else {}
+    # L2-6: 权威存档在顶层 state["rework_convergence"][gid]（dispatch 重新派发会整体
+    # 替换 state["dispatched"][gid]）；这里兼容旧数据，回退读取收件记录上的字段。
+    stored = st.get("rework_convergence") if isinstance(st.get("rework_convergence"), dict) else {}
+    candidates: Dict[Any, Any] = {}
+    for gid, conv in stored.items():
+        if isinstance(conv, dict):
+            candidates[gid] = conv
+    for gid, rec in dispatched.items():
+        if not isinstance(rec, dict) or gid in candidates:
+            continue
+        conv = rec.get("rework_convergence") if isinstance(rec.get("rework_convergence"), dict) else {}
+        if conv:
+            candidates[gid] = conv
+    groups: Dict[str, Any] = {}
+    for gid, conv in sorted(candidates.items(), key=lambda item: str(item[0])):
+        rec = dispatched.get(gid) if isinstance(dispatched.get(gid), dict) else {}
+        stop = conv.get("stop") if isinstance(conv.get("stop"), dict) else None
+        if stop is None and isinstance(rec.get("rework_stop"), dict):
+            stop = rec["rework_stop"]
+        if not conv and not stop:
+            continue
+        groups[str(gid)] = {
+            "round": int(conv.get("round") or 0),
+            "max_rounds": conv.get("max_rounds"),
+            "no_progress_rounds": conv.get("no_progress_rounds"),
+            "stall_streak": int(conv.get("stall_streak") or 0),
+            "stopped": bool(stop),
+            "stop": stop if isinstance(stop, dict) else None,
+            "history": list(conv.get("history") or [])[-20:],
+        }
+    return {
+        "groups": groups,
+        "stopped_groups": sorted(gid for gid, item in groups.items() if item.get("stopped")),
+    }
+
+
 def _mock_verified_groups(state: Dict[str, Any]) -> List[str]:
     """列出以 mock 回执被接收/生效的执行组。
 
@@ -465,6 +626,10 @@ class OrchestratorEngine:
             sess = self._load_session(project_id)
             st = self._runtime_status.get(project_id, {})
             channel = self._channel_status()
+            try:
+                conv_state = self._load_e1_e8_state(sess, self._get_bundle(sess))
+            except Exception:
+                conv_state = {}
             return {
                 "project_id": project_id,
                 "project_state": sess.project_state.value,
@@ -479,6 +644,13 @@ class OrchestratorEngine:
                 "active_jobs": [
                     j for j in self.job_runner.list_jobs(project_id, limit=10) if j.get("status") in ("PENDING", "RUNNING")
                 ],
+                # L2-6: 返工收敛/终检失败的可查证据（停止原因、人工升级、最近一次终检结果）。
+                "rework_convergence": _rework_convergence_overview(conv_state),
+                "escalations": list(conv_state.get("escalations") or [])[-10:],
+                "last_escalation": conv_state.get("last_escalation"),
+                "qa_final_failure": conv_state.get("qa_final_failure"),
+                "qa_final": conv_state.get("qa_final"),
+                "l3_integration": conv_state.get("l3_integration"),
             }
 
     def is_mock_mode(self) -> bool:
@@ -1163,6 +1335,13 @@ class OrchestratorEngine:
                 "pending_deliveries": sorted(state["pending_deliveries"].keys()),
                 "last_e12_report": state.get("last_e12_report"),
                 "paused_by_control": bool(state.get("paused_by_control")),
+                # L2-6: 返工收敛停止原因 / 人工升级记录 / 终检失败记录。
+                "rework_convergence": _rework_convergence_overview(state),
+                "escalations": list(state.get("escalations") or [])[-10:],
+                "last_escalation": state.get("last_escalation"),
+                "qa_final_failure": state.get("qa_final_failure"),
+                "qa_final": state.get("qa_final"),
+                "l3_integration": state.get("l3_integration"),
                 "architecture": architecture_view,
                 "descoping": {
                     "summary": desc_state.get("summary"),
@@ -1862,6 +2041,9 @@ class OrchestratorEngine:
                         if task_id not in (group_entry.get("task_ids") or []):
                             continue
                         rec = state["dispatched"].get(gid)
+                        # L2-6: 人工 G2 retry 为该组重新授予收敛预算（保留历史与升级记录）。
+                        if self._reset_rework_convergence_budget(state, group_id=gid):
+                            changed_group = True
                         if rec and rec.get("status") != "MILESTONE_ACTIVE":
                             rec["status"] = "REWORK_REQUESTED"
                             rec["revoked_at"] = utc_now_iso()
@@ -1869,6 +2051,10 @@ class OrchestratorEngine:
                             state["pending_deliveries"].pop(gid, None)
                             self._release_group_budget_reservation(session, state, gid)
                             changed_group = True
+                    if session.project_state == ProjectState.BLOCKED:
+                        # 人工已对受阻任务给出 G2 处置：解除项目级 BLOCKED，恢复自动编排。
+                        session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
+                        changed_group = True
                     if changed_group:
                         self._save_e1_e8_state(project_id, state)
 
@@ -2819,6 +3005,14 @@ class OrchestratorEngine:
 
             self._save_e1_e8_state(project_id, state)
             self.store.save_session(session)
+            # L2-6: 委托执行层时，L2 的终检失败状态从 L3 快照同步（仅 HTTP 通道；其它通道静默跳过）。
+            l3_qa_sync = None
+            try:
+                l3_qa_sync = self._sync_l3_integration_qa_state(project_id, session, state)
+            except Exception as exc:  # 快照同步失败绝不影响投递/回执同步主流程
+                logger.warning("L3 QA 状态同步失败 [project=%s]: %s", project_id, exc)
+            if l3_qa_sync is not None and l3_qa_sync.get("changed"):
+                self._save_e1_e8_state(project_id, state)
             confirmed, pending = (
                 self.channel.outbox_status()
                 if hasattr(self.channel, "outbox_status")
@@ -2836,6 +3030,9 @@ class OrchestratorEngine:
                 "rejected_count": len(rejected_messages),
                 "errors": errors,
             }
+            if l3_qa_sync is not None:
+                result["project_state"] = session.project_state.value
+                result["l3_qa_sync"] = l3_qa_sync
             state["last_sync"] = {
                 "at": utc_now_iso(),
                 "received": result["received"],
@@ -2848,6 +3045,556 @@ class OrchestratorEngine:
             }
             self._save_e1_e8_state(project_id, state)
             return result
+
+    def _sync_l3_integration_qa_state(
+        self, project_id: str, session: SessionState, state: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """L2-6: integration_owner=execution 时把 L3 终检（总体验收前 QA-FINAL）失败同步为 L2 的 QA_FAILED。
+
+        仅 HTTP 通道提供只读快照；InMemory/不可达/旧执行层一律静默跳过（返回 None），
+        不改变 sync 的既有结果。L3 的 QA-FINAL FAILED 会回流 COLLECTING/REWORK，本方法据此把
+        L2 从 RUNNING/PAUSED 转入 QA_FAILED，记录失败原因并产生人工升级事件（无需改 execution_plane）。
+        同一失败（dedup 相同）只升级一次；人工 resume/G2 之后针对该失败记为已确认（ack），
+        直到 L3 出现新的终检失败轮次才会再次触发。
+        """
+        request = getattr(self.channel, "_request", None)
+        if not callable(request) or getattr(self.channel, "mode", "") != "http":
+            return None
+        try:
+            snap = request("GET", f"/projects/{project_id}/execution")
+        except Exception:
+            return None
+        if not isinstance(snap, dict):
+            return None
+        if str(snap.get("spec_version") or "") != str(session.spec_version):
+            return None
+        integration = snap.get("integration") if isinstance(snap.get("integration"), dict) else {}
+        if not integration:
+            return None
+        owner = str(integration.get("owner") or snap.get("integration_owner") or "").strip().lower()
+        if owner != "execution":
+            return None
+        qa = integration.get("qa_final") if isinstance(integration.get("qa_final"), dict) else None
+        integ_state = str(integration.get("state") or "")
+        now_iso = utc_now_iso()
+        summary: Dict[str, Any] = {
+            "owner": owner,
+            "state": integ_state,
+            "head_commit": integration.get("head_commit"),
+            "head_commit_short": integration.get("head_commit_short"),
+            "synced_at": now_iso,
+            "qa_final": qa,
+            "spec_version": session.spec_version,
+        }
+        if qa is None or qa.get("passed") is not False:
+            state["l3_integration"] = {
+                **summary,
+                "qa_final_passed": qa.get("passed") if isinstance(qa, dict) else None,
+            }
+            return {
+                "changed": False,
+                "failed": False,
+                "state": integ_state,
+                "qa_final_passed": qa.get("passed") if isinstance(qa, dict) else None,
+            }
+
+        blocking = [str(x) for x in (qa.get("blocking_reasons") or [])]
+        dedup = stable_json_sha256(
+            {
+                "state": integ_state,
+                "head_commit": qa.get("head_commit") or integration.get("head_commit"),
+                "head_tree": qa.get("head_tree") or integration.get("head_tree"),
+                "verified_at": qa.get("verified_at"),
+                "rework_generation": qa.get("rework_generation"),
+                "blocking": blocking,
+                "release_blockers": list(qa.get("release_blockers") or []),
+            }
+        )
+        # 人工已对“同一失败”做过 resume/G2：不把人工恢复后的 RUNNING/PAUSED 立即打回 QA_FAILED。
+        if session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED) and state.get("l3_qa_failure_ack") == dedup:
+            state["l3_integration"] = {**summary, "qa_final_failed": True, "acknowledged": True}
+            return {
+                "changed": False,
+                "failed": True,
+                "state": integ_state,
+                "qa_final_passed": False,
+                "acknowledged": True,
+            }
+        if session.project_state == ProjectState.QA_FAILED and state.get("l3_qa_failure_notified") == dedup:
+            state["l3_integration"] = {**summary, "qa_final_failed": True}
+            return {"changed": False, "failed": True, "state": integ_state, "qa_final_passed": False}
+        if session.project_state not in (ProjectState.RUNNING, ProjectState.PAUSED, ProjectState.QA_FAILED):
+            # 已给出人工终态（BLOCKED/RELEASED/AWAITING_RELEASE/APPLYING_DELTA）：只记录证据不改状态。
+            state["l3_integration"] = {**summary, "qa_final_failed": True}
+            return {
+                "changed": False,
+                "failed": True,
+                "state": integ_state,
+                "qa_final_passed": False,
+                "ignored_reason": "l2_state_" + session.project_state.value,
+            }
+        if session.project_state != ProjectState.QA_FAILED:
+            session.project_state = transition_project_state(session.project_state, ProjectState.QA_FAILED)
+        failure_record: Dict[str, Any] = {
+            "passed": False,
+            "reason": "qa_final_failed_in_execution_plane",
+            "detail": (
+                "执行层终检（QA-FINAL）未通过，L3 已回流 COLLECTING/返工；"
+                "L2 转入 QA_FAILED 等待人工裁定：" + (", ".join(blocking) or "unknown")
+            ),
+            "source": "l3_execution_snapshot",
+            "integration_state": integ_state,
+            "report_ref": None,
+            "qa_final": qa,
+            "blocking_reasons": blocking,
+            "release_blockers": list(qa.get("release_blockers") or []),
+            "head_commit": qa.get("head_commit") or integration.get("head_commit"),
+            "verified_at": qa.get("verified_at"),
+            "rework_generation": qa.get("rework_generation"),
+            "detected_at": now_iso,
+            "project_state": session.project_state.value,
+            "requires_human": True,
+            "dedup": dedup,
+        }
+        state["qa_final_failure"] = failure_record
+        state["qa_final"] = failure_record
+        state["l3_qa_failure_notified"] = dedup
+        state["l3_integration"] = {**summary, "qa_final_failed": True}
+        escalations = state.get("escalations")
+        if not isinstance(escalations, list):
+            escalations = []
+            state["escalations"] = escalations
+        esc = {
+            "kind": "qa_final_failure",
+            "reason": failure_record["reason"],
+            "source": "l3_execution_snapshot",
+            "detail": failure_record["detail"],
+            "blocking_reasons": blocking,
+            "release_blockers": failure_record["release_blockers"],
+            "integration_state": integ_state,
+            "head_commit": failure_record["head_commit"],
+            "verified_at": failure_record["verified_at"],
+            "project_state": session.project_state.value,
+            "requires_human": True,
+            "at": now_iso,
+        }
+        escalations.append(esc)
+        del escalations[:-20]
+        state["last_escalation"] = esc
+        self.store.save_session(session)
+        self._save_e1_e8_state(project_id, state)
+        self._emit(
+            session,
+            "QA_FINAL_FAILED",
+            task_id="QA-FINAL",
+            payload={
+                "passed": False,
+                "reason": failure_record["reason"],
+                "source": "l3_execution_snapshot",
+                "integration_state": integ_state,
+                "project_state": session.project_state.value,
+                "blocking_reasons": blocking,
+                "release_blockers": failure_record["release_blockers"],
+                "head_commit": failure_record["head_commit"],
+                "verified_at": failure_record["verified_at"],
+                "requires_human": True,
+            },
+        )
+        self._emit(
+            session,
+            "HUMAN_ESCALATION_REQUIRED",
+            task_id="QA-FINAL",
+            payload={
+                "kind": "qa_final_failure",
+                "reason": failure_record["reason"],
+                "source": "l3_execution_snapshot",
+                "detail": failure_record["detail"],
+                "integration_state": integ_state,
+                "blocking_reasons": blocking,
+                "project_state": session.project_state.value,
+                "requires_human": True,
+            },
+        )
+        self._emit(
+            session,
+            "PROJECT_STATE_CHANGED",
+            payload={
+                "project_state": session.project_state.value,
+                "reason": "qa_final_failed",
+                "source": "l3_execution_snapshot",
+                "requires_human": True,
+            },
+        )
+        return {
+            "changed": True,
+            "failed": True,
+            "state": integ_state,
+            "qa_final_passed": False,
+            "project_state": session.project_state.value,
+            "dedup": dedup,
+        }
+
+    # ------------------------------------------------------------------
+    # L2-6: 返工收敛计划 / 停止落地 / 人工升级事件
+    # ------------------------------------------------------------------
+    def _plan_rework_convergence(
+        self,
+        *,
+        session: SessionState,
+        rec_entry: Dict[str, Any],
+        group_entry: Dict[str, Any],
+        evidence: Dict[str, Any],
+        artifacts: Optional[Dict[str, Any]],
+        failure_code: str,
+        failed_task_ids: List[str],
+        max_attempts: int,
+        cfg: Dict[str, int],
+        group_id: str,
+        now_iso: str,
+    ) -> Dict[str, Any]:
+        """记录一轮非基础设施类返工拒绝，判定是否停止（轮次上限 / 无进展 / 单任务穷尽）。"""
+        max_rounds = int(cfg.get("max_rounds") or DEFAULT_REWORK_MAX_ROUNDS)
+        no_progress_rounds = int(cfg.get("no_progress_rounds") or DEFAULT_REWORK_NO_PROGRESS_ROUNDS)
+        conv = rec_entry.get("rework_convergence")
+        if not isinstance(conv, dict):
+            conv = {"round": 0, "history": [], "stall_streak": 0, "stopped": False, "budget_generation": 1}
+            rec_entry["rework_convergence"] = conv
+        if not isinstance(conv.get("history"), list):
+            conv["history"] = []
+        failed_sorted = sorted({str(t) for t in (failed_task_ids or []) if str(t)})
+        existing_stop = conv.get("stop") if isinstance(conv.get("stop"), dict) else None
+        if existing_stop is None and isinstance(rec_entry.get("rework_stop"), dict):
+            existing_stop = rec_entry["rework_stop"]
+        if conv.get("stopped") or existing_stop is not None:
+            # 已停止后重复收到的旧交付不再计数、不再重复升级。
+            stop = dict(existing_stop or {})
+            stop.setdefault("stop_code", REWORK_STOP_TASK_ATTEMPTS)
+            stop.setdefault("reason", "max_attempts")
+            stop["already_stopped"] = True
+            round_now = int(conv.get("round") or 0)
+            return {
+                "round": round_now,
+                "summary": {
+                    "round": round_now,
+                    "max_rounds": max_rounds,
+                    "no_progress_rounds": no_progress_rounds,
+                    "stall_streak": int(conv.get("stall_streak") or 0),
+                    "progress": False,
+                    "failure_code": failure_code,
+                    "failed_task_ids": failed_sorted,
+                    "stopped": True,
+                    "stop_code": stop.get("stop_code"),
+                    "stop_reason": stop.get("reason"),
+                    "detail": stop.get("detail"),
+                    "already_stopped": True,
+                },
+                "stop": stop,
+                "already_stopped": True,
+            }
+
+        round_no = int(conv.get("round") or 0) + 1
+        signature = _e8_failure_signature(evidence, failed_sorted, failure_code)
+        signature_digest = stable_json_sha256(signature)
+        fingerprint = _e8_delivery_file_fingerprint(artifacts, failed_sorted)
+        files = fingerprint["files"]
+        files_digest = fingerprint["digest"]
+        file_scope = fingerprint["scope"]
+        prev = conv.get("previous") if isinstance(conv.get("previous"), dict) else None
+        prev_files = conv.get("last_files") if isinstance(conv.get("last_files"), dict) else {}
+        changed_files: List[str] = []
+        if prev is not None:
+            changed_files = [
+                key for key in sorted(set(files) | set(prev_files))
+                if files.get(key) != prev_files.get(key)
+            ]
+        same_failure = bool(prev is not None and prev.get("signature_digest") == signature_digest)
+        same_files = bool(
+            prev is not None
+            and prev.get("files_digest") == files_digest
+            and prev.get("file_scope") == file_scope
+        )
+        progress = True if prev is None else not (same_failure and same_files)
+        prev_streak = int(conv.get("stall_streak") or 0)
+        stall_streak = 0 if progress else prev_streak + 1
+        existing_failed = [tid for tid in failed_sorted if tid in session.tasks]
+        exhausted = bool(existing_failed) and all(
+            (session.tasks[tid].attempts_failed + 1) >= max(1, int(max_attempts))
+            for tid in existing_failed
+        )
+
+        stop: Optional[Dict[str, Any]] = None
+        if round_no >= max_rounds:
+            stop = {
+                "stop_code": REWORK_STOP_ROUNDS_EXHAUSTED,
+                "reason": "max_rounds",
+                "block_project": True,
+                "detail": (
+                    f"执行组 {group_id} 返工已达轮次上限 {round_no}/{max_rounds}"
+                    f"（失败码 {failure_code or 'unknown'}），停止自动返工并升级人工裁定。"
+                ),
+            }
+        elif stall_streak >= no_progress_rounds:
+            stop = {
+                "stop_code": REWORK_STOP_NO_PROGRESS,
+                "reason": "no_progress",
+                "block_project": True,
+                "detail": (
+                    f"执行组 {group_id} 连续 {stall_streak} 轮返工无实质进展"
+                    f"（失败签名与失败任务文件内容均未变化；第 {round_no} 轮，失败码 {failure_code or 'unknown'}），"
+                    "停止自动返工并升级人工裁定。"
+                ),
+            }
+        elif exhausted:
+            stop = {
+                "stop_code": REWORK_STOP_TASK_ATTEMPTS,
+                "reason": "max_attempts",
+                "block_project": False,
+                "detail": (
+                    f"执行组 {group_id} 的失败任务已达单任务尝试上限（max_attempts={max_attempts}，"
+                    f"第 {round_no} 轮，失败码 {failure_code or 'unknown'}），停止自动返工，等待人工裁定。"
+                ),
+            }
+
+        history = list(conv.get("history") or [])
+        history.append(
+            {
+                "round": round_no,
+                "failure_code": failure_code,
+                "failed_task_ids": failed_sorted,
+                "signature": signature,
+                "signature_digest": signature_digest,
+                "files_digest": files_digest,
+                "file_scope": file_scope,
+                "changed_files": changed_files[:50],
+                "changed_files_total": len(changed_files),
+                "progress": progress,
+                "stall_streak": stall_streak,
+                "at": now_iso,
+                "stopped": stop is not None,
+                "stop_code": (stop or {}).get("stop_code"),
+                "stop_reason": (stop or {}).get("reason"),
+            }
+        )
+        conv["history"] = history[-20:]
+        conv["round"] = round_no
+        conv["stall_streak"] = stall_streak
+        conv["max_rounds"] = max_rounds
+        conv["no_progress_rounds"] = no_progress_rounds
+        conv["previous"] = {
+            "signature_digest": signature_digest,
+            "files_digest": files_digest,
+            "file_scope": file_scope,
+        }
+        conv["last_files"] = files
+        conv["updated_at"] = now_iso
+
+        if stop is not None:
+            will_block = bool(stop.get("block_project")) and session.project_state in (
+                ProjectState.RUNNING,
+                ProjectState.PAUSED,
+            )
+            stop.update(
+                {
+                    "block_project": will_block,
+                    "project_state": ProjectState.BLOCKED.value if will_block else session.project_state.value,
+                    "group_id": group_id,
+                    "round": round_no,
+                    "max_rounds": max_rounds,
+                    "no_progress_rounds": no_progress_rounds,
+                    "stall_streak": stall_streak,
+                    "failure_code": failure_code,
+                    "failed_task_ids": failed_sorted,
+                    "task_ids": list(rec_entry.get("task_ids") or group_entry.get("task_ids") or []),
+                    "signature_digest": signature_digest,
+                    "files_digest": files_digest,
+                    "changed_files": changed_files[:50],
+                    "changed_files_total": len(changed_files),
+                    "at": now_iso,
+                    "already_stopped": False,
+                }
+            )
+            conv["stopped"] = True
+            conv["stop"] = stop
+            rec_entry["rework_stop"] = stop
+        else:
+            conv["stopped"] = False
+            conv.pop("stop", None)
+            rec_entry.pop("rework_stop", None)
+
+        return {
+            "round": round_no,
+            "summary": {
+                "round": round_no,
+                "max_rounds": max_rounds,
+                "no_progress_rounds": no_progress_rounds,
+                "stall_streak": stall_streak,
+                "progress": progress,
+                "failure_code": failure_code,
+                "failed_task_ids": failed_sorted,
+                "failure_signature_digest": signature_digest,
+                "files_digest": files_digest,
+                "file_scope": file_scope,
+                "changed_files": changed_files[:50],
+                "changed_files_total": len(changed_files),
+                "stopped": stop is not None,
+                "stop_code": (stop or {}).get("stop_code"),
+                "stop_reason": (stop or {}).get("reason"),
+                "detail": (stop or {}).get("detail") or "",
+            },
+            "stop": stop,
+            "already_stopped": False,
+        }
+
+    def _finalize_rework_convergence_stop(
+        self,
+        project_id: str,
+        session: SessionState,
+        state: Dict[str, Any],
+        group_id: str,
+        stop: Dict[str, Any],
+        evidence_rel: Optional[str],
+    ) -> None:
+        """落地停止：BLOCKED 终态（组级停止）、持久升级记录、向 L3 发 PAUSE 意图。"""
+        rec = state["dispatched"].get(group_id)
+        conv: Any = None
+        if isinstance(rec, dict):
+            rec.pop("rework_task_ids", None)
+            rec.pop("rework_feedback", None)
+            conv = rec.get("rework_convergence")
+            if isinstance(conv, dict):
+                conv["stop"] = stop
+                if stop.get("block_project"):
+                    conv["project_state"] = ProjectState.BLOCKED.value
+            rec["rework_stop"] = stop
+        conv_store = state.get("rework_convergence")
+        if not isinstance(conv_store, dict):
+            conv_store = {}
+            state["rework_convergence"] = conv_store
+        if isinstance(conv, dict):
+            conv_store[group_id] = conv
+        elif isinstance(conv_store.get(group_id), dict):
+            conv_store[group_id]["stop"] = stop
+            if stop.get("block_project"):
+                conv_store[group_id]["project_state"] = ProjectState.BLOCKED.value
+        if stop.get("block_project") and session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED):
+            session.project_state = transition_project_state(session.project_state, ProjectState.BLOCKED)
+            stop["project_state"] = session.project_state.value
+        escalations = state.get("escalations")
+        if not isinstance(escalations, list):
+            escalations = []
+            state["escalations"] = escalations
+        record = {
+            "kind": "rework_convergence",
+            "group_id": group_id,
+            "stop_code": stop.get("stop_code"),
+            "reason": stop.get("reason"),
+            "detail": stop.get("detail"),
+            "round": stop.get("round"),
+            "max_rounds": stop.get("max_rounds"),
+            "no_progress_rounds": stop.get("no_progress_rounds"),
+            "stall_streak": stop.get("stall_streak"),
+            "failed_task_ids": list(stop.get("failed_task_ids") or []),
+            "project_state": session.project_state.value,
+            "evidence_path": evidence_rel,
+            "at": stop.get("at") or utc_now_iso(),
+            "requires_human": True,
+        }
+        escalations.append(record)
+        del escalations[:-20]
+        state["last_escalation"] = record
+        if stop.get("block_project"):
+            try:
+                self._send_execution_control(
+                    project_id,
+                    session.spec_version,
+                    action="PAUSE",
+                    reason=f"返工收敛停止[{stop.get('stop_code')}]: {stop.get('detail')}",
+                    decided_by="orchestrator",
+                )
+            except Exception as exc:  # 控制消息发送失败不能回滚已决定的停止状态
+                errors = state.get("control_errors")
+                if not isinstance(errors, list):
+                    errors = []
+                    state["control_errors"] = errors
+                errors.append(
+                    {
+                        "at": utc_now_iso(),
+                        "action": "PAUSE",
+                        "reason": "rework_convergence_stop",
+                        "error": self.guard.redact_text(str(exc))[:300],
+                    }
+                )
+                del errors[:-20:]
+
+    def _reset_rework_convergence_budget(self, state: Dict[str, Any], *, group_id: Optional[str] = None) -> bool:
+        """人工 resume / G2 retry 后重置收敛预算（保留 history 与 escalations 供审计）。"""
+        changed = False
+        seen: set = set()
+        conv_store = state.get("rework_convergence") if isinstance(state.get("rework_convergence"), dict) else {}
+        dispatched = state.get("dispatched") if isinstance(state.get("dispatched"), dict) else {}
+        if group_id is not None:
+            gids = [group_id]
+        else:
+            gids = sorted(set(dispatched) | set(conv_store), key=str)
+        for gid in gids:
+            rec = dispatched.get(gid) if isinstance(dispatched.get(gid), dict) else {}
+            for conv in (rec.get("rework_convergence"), conv_store.get(gid)):
+                if not isinstance(conv, dict) or id(conv) in seen:
+                    continue
+                seen.add(id(conv))
+                conv["round"] = 0
+                conv["stall_streak"] = 0
+                conv["stopped"] = False
+                conv["budget_generation"] = int(conv.get("budget_generation") or 1) + 1
+                conv["resumed_at"] = utc_now_iso()
+                for _k in ("stop", "previous", "last_files", "project_state"):
+                    conv.pop(_k, None)
+                changed = True
+            if rec.get("rework_stop") is not None:
+                rec.pop("rework_stop", None)
+                changed = True
+        return changed
+
+    def _emit_rework_convergence_events(
+        self, session: SessionState, stop: Dict[str, Any], evidence_rel: Optional[str]
+    ) -> None:
+        """人工升级事件：返工停止原因、升级请求、BLOCKED 状态迁移（SSE 监听者同样收到）。"""
+        payload = {
+            "group_id": stop.get("group_id"),
+            "stop_code": stop.get("stop_code"),
+            "reason": stop.get("reason"),
+            "detail": stop.get("detail"),
+            "round": stop.get("round"),
+            "max_rounds": stop.get("max_rounds"),
+            "no_progress_rounds": stop.get("no_progress_rounds"),
+            "stall_streak": stop.get("stall_streak"),
+            "failure_code": stop.get("failure_code"),
+            "failed_task_ids": stop.get("failed_task_ids") or [],
+            "signature_digest": stop.get("signature_digest"),
+            "files_digest": stop.get("files_digest"),
+            "changed_files": stop.get("changed_files") or [],
+            "changed_files_total": stop.get("changed_files_total"),
+            "project_state": session.project_state.value,
+            "requires_human": True,
+            "evidence_path": evidence_rel,
+        }
+        self._emit(session, "REWORK_CONVERGENCE_STOPPED", payload=payload)
+        self._emit(
+            session,
+            "HUMAN_ESCALATION_REQUIRED",
+            payload={"kind": "rework_convergence", **payload},
+        )
+        if stop.get("block_project"):
+            self._emit(
+                session,
+                "PROJECT_STATE_CHANGED",
+                payload={
+                    "project_state": session.project_state.value,
+                    "reason": stop.get("stop_code"),
+                    "group_id": stop.get("group_id"),
+                    "requires_human": True,
+                },
+            )
 
     @_serialized_operation("e8_receive")
     def receive_e8_package(
@@ -3015,6 +3762,19 @@ class OrchestratorEngine:
                 group_id,
                 {"group_id": group_id, "group_kind": group_entry.get("group_kind", "production"), "gdd_ref": group_entry.get("gdd_ref"), "task_ids": list(group_entry["task_ids"])},
             )
+            # L2-6: 收敛状态以顶层 state["rework_convergence"][gid] 为权威存档——dispatch 重新派发
+            # 会整体替换 state["dispatched"][gid] 记录，计数/停止标记不能只挂在收件记录上。
+            conv_store = state.get("rework_convergence")
+            if not isinstance(conv_store, dict):
+                conv_store = {}
+                state["rework_convergence"] = conv_store
+            stored_conv = conv_store.get(group_id)
+            if isinstance(stored_conv, dict):
+                rec_entry["rework_convergence"] = stored_conv
+                if isinstance(stored_conv.get("stop"), dict):
+                    rec_entry["rework_stop"] = stored_conv["stop"]
+            elif isinstance(rec_entry.get("rework_convergence"), dict):
+                conv_store[group_id] = rec_entry["rework_convergence"]
             verdict = receipt["verdict"]
             if delivery_mode == "mock" and verdict == "TECH_ACCEPTED" and delegated_receipt is None:
                 # Mock 产出必须如实标记为 mock 验收，永远不可发布（G4 将据此拒绝）。
@@ -3035,6 +3795,42 @@ class OrchestratorEngine:
                 receipt.setdefault("accepted_at", now_iso)
             else:
                 receipt.setdefault("rejected_at", now_iso)
+            # L2-6: 先计入本轮返工并判定收敛（轮次上限 / 无进展 / 单任务穷尽），
+            # 结果写入 receipt 后再落 E8_RECEIPT 证据，保证证据与回执一致。
+            conv_plan: Optional[Dict[str, Any]] = None
+            conv_stop: Optional[Dict[str, Any]] = None
+            conv_already_stopped = False
+            failure: Dict[str, Any] = {}
+            failure_code = ""
+            retryable_infra = False
+            if verdict == "TECH_REJECTED":
+                failure = receipt.get("failure") if isinstance(receipt.get("failure"), dict) else {}
+                failure_code = str(failure.get("code") or "")
+                retryable_infra = bool(receipt.get("retryable")) or failure_code in RETRYABLE_E8_FAILURE_CODES
+                if not retryable_infra:
+                    evidence_obj = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+                    conv_plan = self._plan_rework_convergence(
+                        session=session,
+                        rec_entry=rec_entry,
+                        group_entry=group_entry,
+                        evidence=evidence_obj,
+                        artifacts=artifacts,
+                        failure_code=failure_code,
+                        failed_task_ids=_failure_rework_task_ids(evidence_obj, group_entry["task_ids"]),
+                        max_attempts=self._max_attempts(),
+                        cfg=_rework_convergence_config(self.config),
+                        group_id=group_id,
+                        now_iso=now_iso,
+                    )
+                    conv_stop = conv_plan.get("stop") if isinstance(conv_plan, dict) else None
+                    conv_already_stopped = bool(conv_plan.get("already_stopped")) if isinstance(conv_plan, dict) else False
+                    receipt["rework_convergence"] = conv_plan["summary"]
+                    if isinstance(rec_entry.get("rework_convergence"), dict):
+                        state.setdefault("rework_convergence", {})[group_id] = rec_entry["rework_convergence"]
+                    if conv_stop is not None:
+                        receipt["rework_stop"] = conv_stop
+                        if conv_stop.get("block_project"):
+                            receipt["project_state"] = ProjectState.BLOCKED.value
             evidence_rel = self.store.write_evidence_json(
                 project_id, "E8_RECEIPT", f"e8_{group_id}_{verdict.lower()}.json", receipt
             )
@@ -3082,7 +3878,7 @@ class OrchestratorEngine:
                             task = session.tasks[tid]
                             if tid in failed_ids:
                                 task.attempts_failed += 1
-                                if task.attempts_failed >= max_attempts:
+                                if conv_stop is not None or task.attempts_failed >= max_attempts:
                                     task.state = TaskStatus.WAITING_DECISION
                                     task.decision_kind = DecisionKind.RETRY_EXHAUSTED
                                 else:
@@ -3092,6 +3888,10 @@ class OrchestratorEngine:
                                 # v6.3: preserve approved siblings inside this authorization;
                                 # L3 keeps their artifacts and only re-produces failed_ids.
                                 task.state = TaskStatus.WAITING_VERIFY
+                    if conv_stop is not None:
+                        # 收敛停止：不再下发可自动重试的失败任务范围，失败任务挂起等人工裁定。
+                        rec_entry.pop("rework_task_ids", None)
+                        rec_entry.pop("rework_feedback", None)
             elif verdict == "SUSPENDED_REQ_DEFECT":
                 for item in receipt.get("requirement_defects") or []:
                     tid = item["task_id"]
@@ -3102,6 +3902,11 @@ class OrchestratorEngine:
                 # A new accepted receipt supersedes any previous partial-rework scope.
                 rec_entry.pop("rework_task_ids", None)
                 rec_entry.pop("rework_feedback", None)
+                # 已验收的组结束本轮返工收敛周期（后续 delta 重新计预算）。
+                rec_entry.pop("rework_stop", None)
+                rec_entry.pop("rework_convergence", None)
+                if isinstance(state.get("rework_convergence"), dict):
+                    state["rework_convergence"].pop(group_id, None)
                 # Check if any task in this group requires human SPOT_CHECK
                 for tid in group_entry["task_ids"]:
                     t = session.tasks.get(tid)
@@ -3112,10 +3917,16 @@ class OrchestratorEngine:
                         t.state = TaskStatus.WAITING_VERIFY
 
             self._release_group_budget_reservation(session, state, group_id)
+            if conv_stop is not None and not conv_already_stopped:
+                self._finalize_rework_convergence_stop(
+                    project_id, session, state, group_id, conv_stop, evidence_rel
+                )
             self.channel.send_event(project_id, session.spec_version, "task_package_tech_result", receipt, actor="orchestrator")
             self._save_e1_e8_state(project_id, state)
             self._refresh_cpm_locked(session)
             self.store.save_session(session)
+            if conv_stop is not None and not conv_already_stopped:
+                self._emit_rework_convergence_events(session, conv_stop, evidence_rel)
             self._emit(session, f"E8_{verdict}", payload={"group_id": group_id, "evidence_path": evidence_rel})
             return receipt
 
@@ -3276,7 +4087,7 @@ class OrchestratorEngine:
         self._require_legacy_integration_owner("run_qa_final")
         with self._lock:
             session = self._load_session(project_id)
-            if session.project_state != ProjectState.RUNNING:
+            if session.project_state not in (ProjectState.RUNNING, ProjectState.QA_FAILED):
                 raise OrchestratorError("ERR_PROJECT_NOT_RUNNING", f"项目状态为 {session.project_state.value}，无法执行 QA-FINAL。")
             qa_task = session.tasks.get("QA-FINAL")
             if qa_task is None:
@@ -3473,13 +4284,63 @@ class OrchestratorEngine:
                 project_id, "QA_FINAL_REPORT", f"qa_final_{session.spec_version}.json", report_payload
             )
             session.qa_final_report_ref = report_ref
+            state = self._load_e1_e8_state(session, bundle)
+            qa_state = state.get("qa_final") if isinstance(state.get("qa_final"), dict) else {}
+            state["qa_final"] = qa_state
             if passed:
                 qa_task.state = TaskStatus.SUCCEEDED
                 qa_task.last_commit = head_commit
                 session.project_state = transition_project_state(session.project_state, ProjectState.AWAITING_RELEASE)
+                qa_state.clear()
+                qa_state.update(
+                    {
+                        "passed": True,
+                        "report_ref": report_ref,
+                        "blocking_reasons": [],
+                        "at": utc_now_iso(),
+                    }
+                )
+                state.pop("qa_final_failure", None)
             else:
                 qa_task.state = TaskStatus.FAILED
                 qa_task.attempts_failed += 1
+                # L2-6: 终检失败是显式项目终态，不再停留 RUNNING；人工 resume / G2 retry / 重跑 QA-FINAL 获得新预算。
+                if session.project_state in (ProjectState.RUNNING, ProjectState.PAUSED, ProjectState.QA_FAILED):
+                    session.project_state = transition_project_state(session.project_state, ProjectState.QA_FAILED)
+                failed_at = utc_now_iso()
+                failure_record: Dict[str, Any] = {
+                    "passed": False,
+                    "reason": "qa_final_failed",
+                    "detail": "QA-FINAL 未通过：" + (", ".join(report_payload.get("blocking_reasons", [])) or "unknown"),
+                    "report_ref": report_ref,
+                    "blocking_reasons": list(report_payload.get("blocking_reasons", [])),
+                    "l2_error": l2_error,
+                    "failed_at": failed_at,
+                    "project_state": session.project_state.value,
+                    "requires_human": True,
+                }
+                qa_state.clear()
+                qa_state.update(failure_record)
+                state["qa_final_failure"] = failure_record
+                escalations = state.get("escalations")
+                if not isinstance(escalations, list):
+                    escalations = []
+                    state["escalations"] = escalations
+                esc = {
+                    "kind": "qa_final_failure",
+                    "reason": "qa_final_failed",
+                    "detail": failure_record["detail"],
+                    "blocking_reasons": failure_record["blocking_reasons"],
+                    "report_ref": report_ref,
+                    "l2_error": l2_error,
+                    "project_state": session.project_state.value,
+                    "requires_human": True,
+                    "at": failed_at,
+                }
+                escalations.append(esc)
+                del escalations[:-20]
+                state["last_escalation"] = esc
+            self._save_e1_e8_state(project_id, state)
             self._refresh_cpm_locked(session)
             self.store.save_session(session)
             if l2_error is not None:
@@ -3488,6 +4349,34 @@ class OrchestratorEngine:
                     "QA_FINAL_L2_MODEL_FAILED",
                     task_id="QA-FINAL",
                     payload={"error": l2_error, "report_ref": report_ref},
+                )
+            if not passed:
+                self._emit(
+                    session,
+                    "QA_FINAL_FAILED",
+                    task_id="QA-FINAL",
+                    payload={
+                        "passed": False,
+                        "reason": "qa_final_failed",
+                        "report_ref": report_ref,
+                        "project_state": session.project_state.value,
+                        "blocking_reasons": report_payload.get("blocking_reasons", []),
+                        "requires_human": True,
+                    },
+                )
+                self._emit(
+                    session,
+                    "HUMAN_ESCALATION_REQUIRED",
+                    task_id="QA-FINAL",
+                    payload={
+                        "kind": "qa_final_failure",
+                        "reason": "qa_final_failed",
+                        "detail": "QA-FINAL 未通过：" + (", ".join(report_payload.get("blocking_reasons", [])) or "unknown"),
+                        "report_ref": report_ref,
+                        "blocking_reasons": report_payload.get("blocking_reasons", []),
+                        "project_state": session.project_state.value,
+                        "requires_human": True,
+                    },
                 )
             self._emit(
                 session,
@@ -3499,6 +4388,14 @@ class OrchestratorEngine:
                     "project_state": session.project_state.value,
                     "blocking_reasons": report_payload.get("blocking_reasons", []),
                     **({"l2_error": l2_error} if l2_error is not None else {}),
+                },
+            )
+            self._emit(
+                session,
+                "PROJECT_STATE_CHANGED",
+                payload={
+                    "project_state": session.project_state.value,
+                    "reason": "qa_final_passed" if passed else "qa_final_failed",
                 },
             )
             result: Dict[str, Any] = {
@@ -3536,8 +4433,18 @@ class OrchestratorEngine:
                 return {"project_state": session.project_state.value}
 
             if action == "resume":
-                if session.project_state == ProjectState.PAUSED:
+                was_state = session.project_state
+                if session.project_state in (ProjectState.PAUSED, ProjectState.BLOCKED, ProjectState.QA_FAILED):
+                    if session.project_state == ProjectState.BLOCKED:
+                        # L2-6: 人工 resume 解阻并授予新一轮返工预算；历史/升级记录保留可查，
+                        # 被挂起的失败任务仍需人工 G2 retry 才会重新进入自动返工。
+                        self._reset_rework_convergence_budget(state)
                     session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
+                if was_state == ProjectState.QA_FAILED:
+                    state.pop("qa_final_failure", None)
+                    if state.get("l3_qa_failure_notified"):
+                        # 人工已确认这次执行层终检失败：下一次 sync 不再把 RUNNING 立刻打回 QA_FAILED。
+                        state["l3_qa_failure_ack"] = state.get("l3_qa_failure_notified")
                 state["paused_by_control"] = False
                 self._save_e1_e8_state(project_id, state)
                 self._send_execution_control(
@@ -3586,6 +4493,7 @@ class OrchestratorEngine:
                 dispatched = self.dispatch_ready_groups(project_id)
                 synced = self.sync_execution(project_id)
                 qa_res = None
+                session = self._load_session(project_id)
                 qa_task = session.tasks.get("QA-FINAL")
                 if (
                     session.project_state == ProjectState.RUNNING

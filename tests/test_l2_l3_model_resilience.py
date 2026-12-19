@@ -311,7 +311,8 @@ class TestL2QAModelResilience(unittest.TestCase):
             self.assertFalse(failed["passed"])
             self.assertEqual(failed["l2_error"]["error_code"], "ERR_L2_QA_MODEL_FAILED")
             self.assertEqual(failed["report"]["l2_error"]["details"]["reason"], "timeout")
-            self.assertEqual(failed["project_state"], "RUNNING")
+            # L2-6: 终检 QA-FINAL 失败后项目进入明确终态 QA_FAILED，不再停留 RUNNING。
+            self.assertEqual(failed["project_state"], "QA_FAILED")
             session = engine.get_session(PROJECT)
             self.assertEqual(session.tasks["QA-FINAL"].state, TaskStatus.FAILED)
             types = [ev["event_type"] for ev in engine.store.read_events(PROJECT)]
@@ -328,7 +329,7 @@ class TestL2QAModelResilience(unittest.TestCase):
             self.assertEqual(recovered["report"].get("verification_mode"), "mock", recovered["report"])
             self.assertIs(recovered["report"].get("release_eligible"), False, recovered["report"])
             self.assertTrue(recovered["report"].get("blocking_reasons"), recovered["report"])
-            self.assertEqual(recovered["project_state"], "RUNNING")
+            self.assertEqual(recovered["project_state"], "QA_FAILED")
             self.assertNotIn("l2_error", recovered)
             self.assertEqual(recovered["report"]["l2_report"]["decision"], "PASS")
 

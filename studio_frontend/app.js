@@ -19,6 +19,8 @@
     AWAITING_TECH_CONFIRM: "待确认方案",
     RUNNING: "制作中",
     PAUSED: "已暂停",
+    QA_FAILED: "终检失败",
+    BLOCKED: "返工受阻",
     AWAITING_RELEASE: "待封版",
     RELEASED: "已发布",
     APPLYING_DELTA: "更新中",
