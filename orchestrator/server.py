@@ -551,7 +551,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/dispatch", path)
             if m:
-                self._send_json(200, engine.dispatch_ready_groups(m.group(1), group_id=body.get("group_id")))
+                # Async by contract: enqueue on the engine job runner and return 202 + job_id.
+                # Scenario authoring / dispatch can make slow LLM calls, so the HTTP request must
+                # never execute it synchronously. Poll GET .../control-jobs/<job_id> for completion.
+                job = engine.job_runner.submit(m.group(1), "dispatch", body)
+                self._send_json(202, job)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/sync", path)

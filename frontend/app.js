@@ -236,6 +236,40 @@ async function apiPost(url, payload = {}) {
   return data;
 }
 
+// Async control jobs: dispatch/step/sync/etc. return 202 + job_id and run in the background.
+// Poll GET .../control-jobs/<job_id> until terminal, then resolve with the job result payload.
+async function waitControlJob(projectId, jobOrId, { timeoutMs = 10 * 60 * 1000, intervalMs = 900 } = {}) {
+  const jobId = typeof jobOrId === "string" ? jobOrId : jobOrId?.job_id;
+  if (!jobId) return jobOrId || {};
+  const started = Date.now();
+  let lastStatus = null;
+  for (;;) {
+    const job = await apiGet(`/api/projects/${encodeURIComponent(projectId)}/control-jobs/${encodeURIComponent(jobId)}`);
+    if (job.status === "SUCCEEDED") return job.result || {};
+    if (job.status === "FAILED") {
+      const err = job.error || {};
+      throw new Error(`[${err.error_code || "ERR_JOB_FAILED"}] ${err.message || "后台任务执行失败"}`);
+    }
+    if (job.status !== lastStatus) {
+      lastStatus = job.status;
+      showToast(job.status === "PENDING" ? "后台任务排队中，完成后会自动刷新…" : "后台任务执行中，请稍候…");
+    }
+    if (Date.now() - started > timeoutMs) {
+      throw new Error(`[ERR_JOB_TIMEOUT] 后台任务 ${jobId} 仍在运行，请稍后刷新查看结果`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
+async function runExecutionDispatch(payload = {}) {
+  const job = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/dispatch`, payload);
+  // New contract: 202 + job_id. Fall back transparently for an older synchronous server (200 + dispatched_groups).
+  if (job && job.job_id && job.status) {
+    return await waitControlJob(currentProjectId, job);
+  }
+  return job || {};
+}
+
 async function studioPost(url, payload = {}) {
   const resp = await fetch(url, {
     method: "POST",
@@ -2680,7 +2714,7 @@ window.receiveE8Group = async (groupId) => {
 window.activateMilestoneGroup = async (groupId) => {
   try {
     await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/activate`, { group_id: groupId });
-    const disp = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/dispatch`, {}).catch(() => ({ dispatched_groups: [] }));
+    const disp = await runExecutionDispatch({}).catch(() => ({ dispatched_groups: [] }));
     const nextG = disp.dispatched_groups || [];
     showToast(nextG.length ? `${groupId} 已合入，自动派发下一批：${nextG.join("、")}` : `${groupId} 已合入主分支`);
     await refreshSession();
@@ -2912,7 +2946,7 @@ function bindStaticEvents() {
 
   document.getElementById("btn-run-wave").addEventListener("click", async () => {
     try {
-      const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/dispatch`, {});
+      const res = await runExecutionDispatch({});
       const groups = res.dispatched_groups || [];
       showToast(groups.length ? `已启动制作分组：${groups.join("、")}` : "当前没有可启动的制作分组");
       await refreshSession();

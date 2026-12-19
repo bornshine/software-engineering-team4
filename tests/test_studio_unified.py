@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, Tuple
@@ -37,6 +38,19 @@ def _http_req(
 def _http_json(url: str, *, method: str = "GET", payload: Dict[str, Any] | None = None) -> Tuple[int, Dict[str, Any]]:
     status, raw, _ = _http_req(url, method=method, payload=payload)
     return status, json.loads(raw.decode("utf-8"))
+
+
+def _wait_control_job(base_url: str, project_id: str, job: Dict[str, Any], *, timeout: float = 90.0) -> Dict[str, Any]:
+    """Poll an async control job until it leaves PENDING/RUNNING."""
+    deadline = time.time() + timeout
+    while job.get("status") in ("PENDING", "RUNNING"):
+        if time.time() > deadline:
+            raise AssertionError(f"control job {job.get('job_id')} did not finish: {job}")
+        time.sleep(0.05)
+        code, job = _http_json(f"{base_url}/orchestrator/api/projects/{project_id}/control-jobs/{job['job_id']}")
+        if code != 200:
+            raise AssertionError(f"GET control job failed: {code} {job}")
+    return job
 
 
 class TestUnifiedStudio(unittest.TestCase):
@@ -203,8 +217,15 @@ class TestUnifiedStudio(unittest.TestCase):
             payload={"option": "APPROVE_TECH_PROFILE", "note": "ok"},
         )
         self.assertEqual(code, 200)
-        code, disp = _http_json(f"{self.base}/orchestrator/api/projects/{pid}/execution/dispatch", method="POST", payload={})
-        self.assertEqual(code, 200, disp)
+        code, disp_job = _http_json(
+            f"{self.base}/orchestrator/api/projects/{pid}/execution/dispatch", method="POST", payload={}
+        )
+        self.assertEqual(code, 202, disp_job)
+        self.assertEqual(disp_job.get("status"), "PENDING", disp_job)
+        self.assertIn("job_id", disp_job)
+        disp_job = _wait_control_job(self.base, pid, disp_job)
+        self.assertEqual(disp_job.get("status"), "SUCCEEDED", disp_job)
+        disp = disp_job.get("result") or {}
         self.assertIn("TG-BOOTSTRAP-TECH", disp["dispatched_groups"])
 
         # 6. 反向回流：从第二层发起 CR 并自动触发第一层 Tier A Delta RFC（L2 -> L1）

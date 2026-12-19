@@ -123,6 +123,32 @@ logger = logging.getLogger("orchestrator.engine")
 RETRYABLE_E8_FAILURE_CODES = {"E8_L2_QA_MODEL_FAILED", "E8_VERIFY_INTERNAL_ERROR"}
 
 
+class _ScenarioAuthoringRequired(Exception):
+    """Internal sentinel: scenario authoring must run outside the project lock."""
+
+    def __init__(
+        self,
+        *,
+        project_id: str,
+        workspace: Path,
+        bundle: HandoffBundle,
+        state_events: Any,
+        qa_cfg: Any,
+        is_mock_mode: bool,
+        spec_version: str,
+        items: List[Dict[str, Any]],
+    ) -> None:
+        super().__init__("scenario authoring required")
+        self.project_id = project_id
+        self.workspace = workspace
+        self.bundle = bundle
+        self.state_events = state_events
+        self.qa_cfg = qa_cfg
+        self.is_mock_mode = is_mock_mode
+        self.spec_version = spec_version
+        self.items = items
+
+
 def _serialized_operation(name: str):
     """Reject concurrent long-running mutations for the same project."""
 
@@ -506,6 +532,11 @@ class OrchestratorEngine:
 
         self.channel: ExecutionChannel = channel or self._init_channel(state_root)
         self._lock = threading.RLock()
+        # Per-project scenario-authoring mutex. Held ONLY while authoring QA scenarios
+        # (which can call an LLM for minutes); never while holding self._lock, so other
+        # requests and health probes are not blocked. See dispatch_ready_groups().
+        self._scenario_author_locks: Dict[str, threading.Lock] = {}
+        self._scenario_author_locks_guard = threading.Lock()
         self._active_operations: Dict[str, str] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
         self._sse_listeners: List[Callable[[Dict[str, Any]], None]] = []
@@ -1863,6 +1894,26 @@ class OrchestratorEngine:
         )
 
     def apply_gate_decision(self, project_id: str, gate: str, body: Dict[str, Any]) -> SessionState:
+        gate_u = gate.upper()
+        raw_action = str(body.get("action") or body.get("option") or "rework")
+        if gate_u == "G2" and raw_action == "rewrite_scenario":
+            # Rewriting a QA acceptance scenario may call a slow authoring LLM. Author outside the
+            # project lock, then re-acquire it for the state transition / E1 bookkeeping.
+            return self._apply_g2_rewrite_scenario(project_id, body)
+        nested_payload = body.get("payload") if isinstance(body.get("payload"), dict) else {}
+        auto_dispatch = gate_u == "G1" and bool(body.get("auto_dispatch") or nested_payload.get("auto_dispatch"))
+        session = self._apply_gate_decision_locked(project_id, gate, body)
+        if auto_dispatch:
+            # Dispatch outside the gate-decision lock so slow scenario authoring does not block
+            # other requests on this project (dispatch_ready_groups acquires its own lock).
+            try:
+                self.dispatch_ready_groups(project_id)
+                session = self._load_session(project_id)
+            except Exception as exc:
+                self._record_runtime_error(project_id, "g1_auto_dispatch", exc)
+        return session
+
+    def _apply_gate_decision_locked(self, project_id: str, gate: str, body: Dict[str, Any]) -> SessionState:
         gate = gate.upper()
         with self._lock:
             session = self._load_session(project_id)
@@ -1945,12 +1996,6 @@ class OrchestratorEngine:
                         "engine_selection_reason": session.tech_profile.engine_selection_reason,
                     },
                 )
-                if bool(body.get("auto_dispatch") or nested_payload.get("auto_dispatch")):
-                    try:
-                        self.dispatch_ready_groups(project_id)
-                        session = self._load_session(project_id)
-                    except Exception as exc:
-                        self._record_runtime_error(project_id, "g1_auto_dispatch", exc)
                 return session
 
             if gate == "G2":
@@ -1996,37 +2041,6 @@ class OrchestratorEngine:
                         raise OrchestratorError("ERR_GATE_INVALID_STATE", f"任务 {task_id} 未处于抽检挂起状态。")
                     task.decision_kind = None
                     task.state = TaskStatus.SUCCEEDED
-                elif action == "rewrite_scenario":
-                    if task.kind != TaskKind.SYS or not task.req_id:
-                        raise OrchestratorError("ERR_GATE_INVALID_STATE", "仅系统任务支持重写独立验收场景。")
-                    sys_item = next(d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id)
-                    assert session.state_events is not None
-                    sc_errors: List[str] = []
-                    sc_specs, sc_rels = author_scenarios_for_sys(
-                        bundle,
-                        sys_item,
-                        session.state_events,
-                        self.workspace_mgr.main_workspace(project_id),
-                        is_mock_mode=self.is_mock_mode(),
-                        spec_version=session.spec_version,
-                        qa_config=self.qa_registry.get_qa_spec(),
-                        force_revision_note=note or "G2 人工裁定重写验收场景",
-                        error_out=sc_errors,
-                    )
-                    if sc_errors:
-                        self._emit(
-                            session,
-                            "SCENARIO_AUTHOR_FALLBACK",
-                            task_id=task_id,
-                            payload={"errors": sc_errors, "fallback": "deterministic_revision"},
-                        )
-                    task.scenario_paths = sc_rels
-                    task.decision_kind = None
-                    task.state = TaskStatus.READY
-                    git = self.workspace_mgr.git_for(project_id)
-                    c, _ = git.commit_all(f"[{session.spec_version}] G2 rewrite scenarios for {task.req_id}", spec_version=session.spec_version)
-                    if c:
-                        session.git_commits.append(c)
                 elif action in ("skip_waive", "skip_block"):
                     task.state = TaskStatus.SKIPPED
                     task.skip.waiver = (action == "skip_waive")
@@ -2250,6 +2264,99 @@ class OrchestratorEngine:
 
             raise OrchestratorError("ERR_GATE_UNKNOWN", f"未知门禁: {gate}")
 
+    def _apply_g2_rewrite_scenario(self, project_id: str, body: Dict[str, Any]) -> SessionState:
+        """G2 ``rewrite_scenario``: author the revised QA scenario outside the project lock."""
+        actor = str(body.get("actor") or "human_director")
+        note = str(body.get("note") or "")
+        task_id = str(body.get("task_id") or body.get("target") or "")
+
+        # Phase 1 (locked): validate and snapshot inputs for the authoring call.
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            task = session.tasks.get(task_id)
+            if task is None:
+                raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
+            if task.kind != TaskKind.SYS or not task.req_id:
+                raise OrchestratorError("ERR_GATE_INVALID_STATE", "仅系统任务支持重写独立验收场景。")
+            req_id = task.req_id
+            sys_item = next(d for d in bundle.system_requirements.stage_deliverables if d.req_id == req_id)
+            assert session.state_events is not None
+            state_events = session.state_events
+            qa_cfg = self.qa_registry.get_qa_spec()
+            is_mock_mode = self.is_mock_mode()
+            spec_version = session.spec_version
+
+        # Phase 2 (no project/global lock): slow authoring LLM / deterministic fallback.
+        force_revision_note = note or "G2 人工裁定重写验收场景"
+        with self._scenario_author_lock_for(project_id):
+            sc_errors: List[str] = []
+            _sc_specs, sc_rels = author_scenarios_for_sys(
+                bundle,
+                sys_item,
+                state_events,
+                self.workspace_mgr.main_workspace(project_id),
+                spec_version=spec_version,
+                is_mock_mode=is_mock_mode,
+                qa_config=qa_cfg,
+                force_revision_note=force_revision_note,
+                error_out=sc_errors,
+            )
+
+        # Phase 3 (locked): apply the G2 decision against fresh state.
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            task = session.tasks.get(task_id)
+            if task is None:
+                raise OrchestratorError("ERR_TASK_NOT_FOUND", f"未找到任务: {task_id}")
+            if sc_errors:
+                self._emit(
+                    session,
+                    "SCENARIO_AUTHOR_FALLBACK",
+                    task_id=task_id,
+                    payload={"errors": sc_errors, "fallback": "deterministic_revision"},
+                )
+            task.scenario_paths = sc_rels
+            task.decision_kind = None
+            task.state = TaskStatus.READY
+            git = self.workspace_mgr.git_for(project_id)
+            c, _ = git.commit_all(
+                f"[{session.spec_version}] G2 rewrite scenarios for {task.req_id}", spec_version=session.spec_version
+            )
+            if c:
+                session.git_commits.append(c)
+            state = self._load_e1_e8_state(session, bundle)
+            changed_group = False
+            for gid, group_entry in state["plan"]["groups"].items():
+                if task_id not in (group_entry.get("task_ids") or []):
+                    continue
+                rec = state["dispatched"].get(gid)
+                if rec and rec.get("status") != "MILESTONE_ACTIVE":
+                    rec["status"] = "REWORK_REQUESTED"
+                    rec["revoked_at"] = utc_now_iso()
+                    rec.pop("pending_event", None)  # revoked: never resend persisted pending event
+                    state["pending_deliveries"].pop(gid, None)
+                    self._release_group_budget_reservation(session, state, gid)
+                    changed_group = True
+            if changed_group:
+                self._save_e1_e8_state(project_id, state)
+            self._refresh_dependencies_locked(session)
+            self._refresh_cpm_locked(session)
+            session.gate_decisions.append(
+                GateDecision(
+                    gate_id="G2",
+                    target=task_id,
+                    option="rewrite_scenario",
+                    note=note,
+                    decided_by=actor,
+                    decided_at=utc_now_iso(),
+                )
+            )
+            self.store.save_session(session)
+            self._emit(session, "GATE_G2_DECIDED", task_id=task_id, payload={"action": "rewrite_scenario", "actor": actor})
+            return session
+
     # -----------------------------------------------------------------------
     # Pure Control Plane: E1 Dispatch -> Sync -> E8 Receive -> Milestone Activate -> QA-FINAL
     # -----------------------------------------------------------------------
@@ -2373,7 +2480,129 @@ class OrchestratorEngine:
         reserved["settled"] = True
 
     def dispatch_ready_groups(self, project_id: str, *, group_id: Optional[str] = None) -> Dict[str, Any]:
-        """Lock QA acceptance scenarios for SYS tasks, then issue E1_DISPATCH authorizations to L3."""
+        """Lock QA acceptance scenarios for SYS tasks, then issue E1_DISPATCH authorizations to L3.
+
+        Direct Python callers keep the synchronous contract (all ready groups dispatched before
+        returning). Scenario authoring is the only phase that may run outside ``self._lock``:
+        missing scenarios surface through an internal sentinel, are authored under a per-project
+        authoring mutex, then the locked pass is re-entered so the dispatch decision is always
+        recomputed against fresh session/state.
+        """
+        authored: Dict[str, Dict[str, Any]] = {}
+        while True:
+            try:
+                return self._dispatch_ready_groups_locked(project_id, group_id=group_id, authored=authored)
+            except _ScenarioAuthoringRequired as need:
+                self._author_scenarios_for_dispatch(need, authored)
+
+    def _scenario_author_lock_for(self, project_id: str) -> threading.Lock:
+        with self._scenario_author_locks_guard:
+            lock = self._scenario_author_locks.get(project_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._scenario_author_locks[project_id] = lock
+            return lock
+
+    def _author_scenarios_for_dispatch(
+        self, need: "_ScenarioAuthoringRequired", authored: Dict[str, Dict[str, Any]]
+    ) -> None:
+        """Author missing QA scenarios WITHOUT holding the project lock.
+
+        Only the per-project authoring mutex is held, which serializes concurrent scenario
+        authors for the same project without blocking unrelated reads/health requests. The
+        project lock is re-acquired briefly to re-check current files and to persist results.
+        """
+        project_id = need.project_id
+        with self._scenario_author_lock_for(project_id):
+            with self._lock:
+                still_missing: List[Dict[str, Any]] = []
+                for item in need.items:
+                    if item["task_id"] in authored:
+                        continue
+                    # Another author (or a previous pass of this call) already wrote these scenarios.
+                    # L2-3: only a bundle whose meta spec_version matches the current
+                    # session is fresh; stale scenarios still need re-authoring.
+                    inspection = inspect_scenario_bundle(
+                        need.workspace,
+                        item["sys_item"],
+                        need.state_events,
+                        spec_version=need.spec_version,
+                    )
+                    if inspection["fresh"] and inspection["scenarios"]:
+                        continue
+                    still_missing.append(item)
+                if not still_missing:
+                    return
+            results: List[Dict[str, Any]] = []
+            author_exc: Optional[BaseException] = None
+            try:
+                for item in still_missing:
+                    sc_errors: List[str] = []
+                    sc_specs, sc_rels = author_scenarios_for_sys(
+                        need.bundle,
+                        item["sys_item"],
+                        need.state_events,
+                        need.workspace,
+                        spec_version=need.spec_version,
+                        is_mock_mode=need.is_mock_mode,
+                        qa_config=need.qa_cfg,
+                        error_out=sc_errors,
+                    )
+                    results.append(
+                        {
+                            "task_id": item["task_id"],
+                            "specs": sc_specs,
+                            "rels": sc_rels,
+                            "errors": sc_errors,
+                            "reason": str(item.get("reason") or ""),
+                        }
+                    )
+            except BaseException as exc:  # persist completed work, then propagate as before
+                author_exc = exc
+            finally:
+                if results:
+                    with self._lock:
+                        session = self._load_session(project_id)
+                        for res in results:
+                            tid = res["task_id"]
+                            task = session.tasks.get(tid)
+                            if task is not None:
+                                task.scenario_paths = res["rels"]
+                            if res["errors"]:
+                                self._emit(
+                                    session,
+                                    "SCENARIO_AUTHOR_FALLBACK",
+                                    task_id=tid,
+                                    payload={"errors": res["errors"], "fallback": "deterministic"},
+                                )
+                            self._emit(
+                                session,
+                                "SCENARIO_AUTHORED",
+                                task_id=tid,
+                                payload={
+                                    "paths": res["rels"],
+                                    "count": len(res["specs"]),
+                                    "refresh_reason": res.get("reason") or "",
+                                },
+                            )
+                            authored[tid] = res
+                        self.store.save_session(session)
+                        git = self.workspace_mgr.git_for(project_id)
+                        c_sc, ok_sc = git.commit_all(
+                            f"[{session.spec_version}] scenarios: lock independent QA scenarios before E1",
+                            spec_version=session.spec_version,
+                        )
+                        if not ok_sc:
+                            session.git_sync_pending = True
+                        if c_sc:
+                            session.git_commits.append(c_sc)
+                        self.store.save_session(session)
+            if author_exc is not None:
+                raise author_exc
+
+    def _dispatch_ready_groups_locked(
+        self, project_id: str, *, group_id: Optional[str], authored: Dict[str, Dict[str, Any]]
+    ) -> Dict[str, Any]:
         with self._lock:
             session = self._load_session(project_id)
             if session.project_state != ProjectState.RUNNING:
@@ -2481,10 +2710,12 @@ class OrchestratorEngine:
 
                 candidates.sort(key=_group_priority)
 
-            # Author & lock independent QA scenarios on main for any SYS tasks in candidates before dispatching E1
-            authored_any = False
+            # Lock-independent QA scenarios must exist on main for SYS tasks in candidates before
+            # dispatching E1. Detection happens here under the lock; actual authoring (possibly a
+            # slow LLM call) happens outside it via the _ScenarioAuthoringRequired sentinel.
             qa_cfg = self.qa_registry.get_qa_spec()
             scenario_map: Dict[str, List[Dict[str, Any]]] = {}
+            missing_authoring: List[Dict[str, Any]] = []
             for entry in candidates:
                 if entry["group_id"] in pending_gids:
                     continue  # 待发事件内容已锁定，重送不重新著场景
@@ -2496,55 +2727,43 @@ class OrchestratorEngine:
                             d for d in bundle.system_requirements.stage_deliverables if d.req_id == task.req_id
                         )
                         assert session.state_events is not None
+                        # L2-3: a scenario bundle written for an older --spec-version is
+                        # stale and must be re-authored (coverage-grounded) before E1.
                         inspection = inspect_scenario_bundle(
-                            main_root, sys_item, session.state_events,
+                            main_root,
+                            sys_item,
+                            session.state_events,
                             spec_version=session.spec_version,
                         )
                         existing_sc = inspection["scenarios"] if inspection["fresh"] else []
-                        if not existing_sc:
-                            sc_errors = []
-                            sc_specs, sc_rels = author_scenarios_for_sys(
-                                bundle,
-                                sys_item,
-                                session.state_events,
-                                main_root,
-                                spec_version=session.spec_version,
-                                is_mock_mode=self.is_mock_mode(),
-                                qa_config=qa_cfg,
-                                error_out=sc_errors,
+                        if existing_sc:
+                            scenario_map[tid] = [s.model_dump(mode="json") for s in existing_sc]
+                        elif tid in authored:
+                            # Already authored earlier in this call but nothing landed on disk:
+                            # reuse the returned specs instead of invoking the LLM again.
+                            task.scenario_paths = authored[tid]["rels"]
+                            scenario_map[tid] = [s.model_dump(mode="json") for s in authored[tid]["specs"]]
+                        else:
+                            missing_authoring.append(
+                                {
+                                    "task_id": tid,
+                                    "req_id": task.req_id,
+                                    "sys_item": sys_item,
+                                    "reason": inspection["reason"],
+                                }
                             )
-                            if sc_errors:
-                                self._emit(
-                                    session,
-                                    "SCENARIO_AUTHOR_FALLBACK",
-                                    task_id=tid,
-                                    payload={"errors": sc_errors, "fallback": "deterministic"},
-                                )
-                            task.scenario_paths = sc_rels
-                            authored_any = True
-                            self._emit(
-                                session,
-                                "SCENARIO_AUTHORED",
-                                task_id=tid,
-                                payload={
-                                    "paths": sc_rels,
-                                    "count": len(sc_specs),
-                                    "refresh_reason": inspection["reason"],
-                                },
-                            )
-                            existing_sc = sc_specs
-                        scenario_map[tid] = [s.model_dump(mode="json") for s in existing_sc]
-
-            if authored_any:
-                git = self.workspace_mgr.git_for(project_id)
-                c_sc, ok_sc = git.commit_all(
-                    f"[{session.spec_version}] scenarios: lock independent QA scenarios before E1",
+            if missing_authoring:
+                assert session.state_events is not None
+                raise _ScenarioAuthoringRequired(
+                    project_id=project_id,
+                    workspace=self.workspace_mgr.main_workspace(project_id),
+                    bundle=bundle,
+                    state_events=session.state_events,
+                    qa_cfg=qa_cfg,
+                    is_mock_mode=self.is_mock_mode(),
                     spec_version=session.spec_version,
+                    items=missing_authoring,
                 )
-                if not ok_sc:
-                    session.git_sync_pending = True
-                if c_sc:
-                    session.git_commits.append(c_sc)
 
             _, head_commit, _, _ = self._git_head_and_tree(project_id)
             dispatched_ids: List[str] = []
@@ -4411,6 +4630,31 @@ class OrchestratorEngine:
             return result
 
     def control(self, project_id: str, action: str, *, actor: str = "human_director") -> Dict[str, Any]:
+        if action == "step":
+            # Never hold the project lock across dispatch: missing SYS scenarios may need a slow
+            # scenario-authoring LLM call, which dispatch_ready_groups() runs outside self._lock.
+            dispatched = self.dispatch_ready_groups(project_id)
+            synced = self.sync_execution(project_id)
+            qa_res = None
+            with self._lock:
+                session = self._load_session(project_id)
+                qa_task = session.tasks.get("QA-FINAL")
+                qa_ready = (
+                    session.project_state == ProjectState.RUNNING
+                    and qa_task is not None
+                    and qa_task.state in (TaskStatus.PENDING, TaskStatus.READY)
+                    and all(self._task_satisfied(session.tasks.get(d)) for d in qa_task.depends_on)
+                )
+            if qa_ready:
+                qa_res = self.run_qa_final(project_id)
+            with self._lock:
+                project_state = self._load_session(project_id).project_state.value
+            return {
+                "project_state": project_state,
+                "dispatched": dispatched,
+                "synced": synced,
+                "qa_final": qa_res,
+            }
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
@@ -4488,26 +4732,6 @@ class OrchestratorEngine:
                 self.store.save_session(session)
                 self._emit(session, "RUNNING_TASKS_CANCELLED", payload={})
                 return {"project_state": session.project_state.value}
-
-            if action == "step":
-                dispatched = self.dispatch_ready_groups(project_id)
-                synced = self.sync_execution(project_id)
-                qa_res = None
-                session = self._load_session(project_id)
-                qa_task = session.tasks.get("QA-FINAL")
-                if (
-                    session.project_state == ProjectState.RUNNING
-                    and qa_task is not None
-                    and qa_task.state in (TaskStatus.PENDING, TaskStatus.READY)
-                    and all(self._task_satisfied(session.tasks.get(d)) for d in qa_task.depends_on)
-                ):
-                    qa_res = self.run_qa_final(project_id)
-                return {
-                    "project_state": self._load_session(project_id).project_state.value,
-                    "dispatched": dispatched,
-                    "synced": synced,
-                    "qa_final": qa_res,
-                }
 
             raise OrchestratorError("ERR_CONTROL_INVALID", f"不支持的控制动作: {action}")
 

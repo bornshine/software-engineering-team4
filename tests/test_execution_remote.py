@@ -138,6 +138,18 @@ class RemoteExecutionTest(unittest.TestCase):
             self.assertEqual(response.code, expected, payload)
         return payload
 
+    def dispatch(self, role: str, body: dict) -> dict:
+        """POST /execution/dispatch returns 202 + job_id; poll the control job and return its result."""
+        job = self.api(role, "/execution/dispatch", body, expected=202)
+        self.assertIn("job_id", job)
+        deadline = time.time() + 120
+        while job.get("status") in ("PENDING", "RUNNING"):
+            self.assertLess(time.time(), deadline, job)
+            time.sleep(0.05)
+            job = self.api(role, f"/control-jobs/{job['job_id']}")
+        self.assertEqual(job.get("status"), "SUCCEEDED", job)
+        return job.get("result") or {}
+
     def l3_snapshot(self) -> dict:
         return self.api(WORKER, "/execution")
 
@@ -216,7 +228,7 @@ class RemoteExecutionTest(unittest.TestCase):
         self.api(AUTHORITY, "/gates/G1/decision", {"option": "confirm"})
         # L3 cannot dispatch on its own in remote execution role
         self.l3_act("dispatch", BOOT, expected=409)
-        disp = self.api(AUTHORITY, "/execution/dispatch", {"group_id": BOOT})
+        disp = self.dispatch(AUTHORITY, {"group_id": BOOT})
         self.assertEqual(disp["dispatched_groups"], [BOOT])
         self.assertFalse(self.l3_snapshot()["groups"])
 
@@ -326,7 +338,7 @@ class RemoteExecutionTest(unittest.TestCase):
         self.assertEqual(act["status"], "MILESTONE_ACTIVE")
         self.assertEqual(self.l2_git_head(), acc["candidate_commit"])
 
-        disp2 = self.api(AUTHORITY, "/execution/dispatch", {"group_id": FIRST})
+        disp2 = self.dispatch(AUTHORITY, {"group_id": FIRST})
         self.assertEqual(disp2["dispatched_groups"], [FIRST])
 
         self.stop(WORKER)
