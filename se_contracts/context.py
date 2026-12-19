@@ -3,7 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .deliverable_specs import (
     DEFAULT_ENGINE_ID,
@@ -14,28 +14,265 @@ from .integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
 
 
-_CONTRACT_SYMBOL_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
+# ---------------------------------------------------------------------------
+# L2-5 契约符号单一数据源：契约 ID 白名单 ≠ 内部符号键
+# ---------------------------------------------------------------------------
+# 背景（12_19检验成果 L2-5）：提示里曾写死 ST_CURSE_LOCKED / IN_SWITCH_NARRATOR /
+# ST_CASE_OPEN 等与真实契约无关的 ID，symbol_rule 又笼统要求"严禁自造 ST_*/EVT_*/IN_*
+# 标识符"，让审校把 submittedEvidence、currentDay、phase、final_state 等合法内部键
+# 误判成契约 ID。修复口径：
+#   * 契约 ID 白名单只从真实 state/event/input 契约读取（contract_id_whitelist）；
+#   * 只有全大写的 ST_/EVT_/IN_* 才是契约 ID；小写开头的驼峰/蛇形键是内部符号键，
+#     不参与契约白名单判定（classify_contract_symbol / collect_unknown_contract_references）；
+#   * 提示、allowed_contract_ids、自检守卫共用同一白名单，绝不再手写契约 ID 字面量。
+CONTRACT_ID_PREFIXES = ("ST_", "EVT_", "IN_")
+
+#: 与 se_contracts.level1 的 CONTRACT.ID.CLOSED（\b 边界）同口径，但显式用 ASCII
+#: 邻接排除：Python 里中文字符属于 \w，\b 会漏掉紧贴中文的 ST_XXX；这里取更严格的
+#: ASCII 边界（level1 能匹配的这里都能匹配），保证提示/自检不会比校验器更宽松。
+CONTRACT_ID_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9_]+(?![A-Za-z0-9_])")
+
+#: 合法内部符号键的代表性样例（小写开头的 camelCase / snake_case 持久化键、数据结构键）。
+#: 仅用于统一提示口径，不是穷举清单，也不参与契约白名单。
+INTERNAL_SYMBOL_KEY_EXAMPLES = (
+    "submittedEvidence",
+    "currentDay",
+    "phase",
+    "final_state",
+    "initial_state",
+    "states",
+    "events",
+    "inputs",
+)
 
 
-def _contract_symbol_ids(contract: Any) -> set[str]:
-    if not contract:
-        return set()
-    return {
-        *(s.id for s in getattr(contract, "states", []) or []),
-        *(e.id for e in getattr(contract, "events", []) or []),
-        *(i.id for i in getattr(contract, "inputs", []) or []),
-    }
+def _contract_section_items(contract: Any, section: str) -> List[Any]:
+    if contract is None:
+        return []
+    if isinstance(contract, dict):
+        items = contract.get(section)
+    else:
+        items = getattr(contract, section, None)
+    return list(items) if isinstance(items, (list, tuple)) else []
 
 
-def _replace_unauthorized_symbols(value: Any, allowed_ids: set[str]) -> Any:
-    """Remove contract-like tokens outside ``allowed_ids`` from prompt-visible data.
+def _declared_id(item: Any) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, dict):
+        value = item.get("id")
+    else:
+        value = getattr(item, "id", None)
+    return str(value).strip() if value is not None else ""
 
-    The TECH/bootstrap context carries hand-written priority guidance and
-    guidance examples with explicit ST_/EVT_/IN_ literals.  Any literal that is
-    not declared by the handoff contract must not leak into the model prompt
-    (otherwise producers copy it and L1 CONTRACT.ID.CLOSED rejects the output).
-    Authorized identifiers remain untouched; unauthorized ones are replaced with
-    a neutral phrase so the surrounding sentence stays readable.
+
+def contract_id_whitelist(contract: Any) -> Dict[str, List[str]]:
+    """L2-5 单一数据源：从真实 state/event/input 契约读出唯一允许的契约 ID 集合。
+
+    ``contract`` 可为 ``StateEventsContract``（pydantic 模型）或等价的
+    ``{"states": [...], "events": [...], "inputs": [...]}`` 字典，元素可为含
+    ``id`` 的对象/字典或裸字符串。返回 ``{"states": [...], "events": [...],
+    "inputs": [...]}``（保持契约声明顺序、去重）。
+
+    ``output_contract.allowed_contract_ids``、提示中的示例 ID、领域提示过滤与
+    不一致守卫全部只从本函数取数；任何提示都不得再手写 ST_/EVT_/IN_ 字面量。
+    """
+    whitelist: Dict[str, List[str]] = {}
+    for section in ("states", "events", "inputs"):
+        ids: List[str] = []
+        for item in _contract_section_items(contract, section):
+            cid = _declared_id(item)
+            if cid and cid not in ids:
+                ids.append(cid)
+        whitelist[section] = ids
+    return whitelist
+
+
+def flatten_contract_ids(whitelist: Any) -> Set[str]:
+    """把 contract_id_whitelist 结果或任意 ID 可迭代对象摊平为集合。"""
+    allowed: Set[str] = set()
+    if isinstance(whitelist, dict):
+        for section in ("states", "events", "inputs"):
+            values = whitelist.get(section)
+            if not isinstance(values, (list, tuple, set, frozenset)):
+                values = [values] if values else []
+            for value in values:
+                cid = _declared_id(value)
+                if cid:
+                    allowed.add(cid)
+    elif isinstance(whitelist, (list, tuple, set, frozenset)):
+        for value in whitelist:
+            cid = _declared_id(value)
+            if cid:
+                allowed.add(cid)
+    return allowed
+
+
+def is_contract_identifier(symbol: Any) -> bool:
+    """是否形如 ST_*/EVT_*/IN_* 的契约标识符（前缀大写且整体全大写）。
+
+    ``submittedEvidence``、``currentDay``、``phase``、``final_state`` 等内部符号键
+    返回 False：它们不受契约 ID 白名单约束。
+    """
+    if not isinstance(symbol, str):
+        return False
+    return bool(CONTRACT_ID_PATTERN.fullmatch(symbol.strip()))
+
+
+def classify_contract_symbol(symbol: Any, allowed_ids: Any) -> str:
+    """区分契约 ID 与内部符号键，供提示、审校与守卫共用。
+
+    返回：
+    - ``"allowed-contract-id"``：ST_/EVT_/IN_* 且在 allowed_ids 白名单内；
+    - ``"unknown-contract-id"``：形似 ST_/EVT_/IN_* 但不在白名单（必须拒绝）；
+    - ``"internal-key"``：其它内部符号键（不参与契约 ID 白名单判定）。
+    """
+    name = str(symbol or "").strip()
+    if not is_contract_identifier(name):
+        return "internal-key"
+    allowed = allowed_ids if isinstance(allowed_ids, (set, frozenset)) else flatten_contract_ids(allowed_ids)
+    return "allowed-contract-id" if name in allowed else "unknown-contract-id"
+
+
+def find_contract_identifiers(text: Any) -> List[str]:
+    """按出现顺序提取文本中的契约标识符（去重）；内部符号键不会命中。"""
+    found: List[str] = []
+    for token in CONTRACT_ID_PATTERN.findall(str(text or "")):
+        if token not in found:
+            found.append(token)
+    return found
+
+
+def find_unknown_contract_ids(text: Any, allowed_ids: Any) -> List[str]:
+    """返回文本中出现、但不在 allowed_ids 内的契约标识符（内部键不会命中）。"""
+    allowed = allowed_ids if isinstance(allowed_ids, (set, frozenset)) else flatten_contract_ids(allowed_ids)
+    return [token for token in find_contract_identifiers(text) if token not in allowed]
+
+
+def collect_unknown_contract_references(value: Any, allowed_ids: Any) -> List[Dict[str, str]]:
+    """递归扫描 JSON 兼容结构里的所有字符串，列出不在 allowed_ids 内的契约 ID。
+
+    内部符号键（submittedEvidence/currentDay/phase/final_state…）不是 ST_/EVT_/IN_*
+    契约标识符，永远不会被本函数报告。
+    """
+    allowed = allowed_ids if isinstance(allowed_ids, (set, frozenset)) else flatten_contract_ids(allowed_ids)
+    hits: List[Dict[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, item in node.items():
+                walk(item, f"{path}.{key}" if path else str(key))
+        elif isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                walk(item, f"{path}[{idx}]")
+        elif isinstance(node, str):
+            for token in find_contract_identifiers(node):
+                if token not in allowed and (path, token) not in seen:
+                    seen.add((path, token))
+                    hits.append({"path": path, "id": token})
+
+    walk(value, "")
+    return hits
+
+
+def build_symbol_rule() -> str:
+    """SYS 产物的符号口径：契约 ID 白名单与内部符号键分开判定。"""
+    internal_keys = "、".join(INTERNAL_SYMBOL_KEY_EXAMPLES)
+    return (
+        "契约 ID 与内部符号键分开判定："
+        "仅形如 ST_*/EVT_*/IN_*（前缀大写且整体全大写）的契约标识符必须出现在 "
+        "output_contract.allowed_contract_ids 中，"
+        "严禁在任何产物文件（.json/.ts/.js/.py 等，含注释、类型名、字符串与示例）中自造或引用白名单外的 "
+        "ST_*/EVT_*/IN_* 标识符；"
+        f"而 {internal_keys} 等小写开头的驼峰/蛇形名称是实现内部持久化键或数据结构键，"
+        "不是契约 ID，不在 allowed_contract_ids 白名单校验范围内（审校/QA 不得据此判 FAIL）；"
+        "且 *_system.json 的 inputs 必须包含 required_scenario_inputs 中的全部输入 ID。"
+    )
+
+
+#: TECH 契约语义提示（项目领域提示，仅在真实契约确实声明了所引用 ID 时才呈现）。
+#: 每条文本引用的契约 ID 由 find_contract_identifiers 自动提取，渲染时逐条与真实
+#: 契约白名单取交集：不存在的 ID 既不出现在提示里，也不会凭空新造状态。
+_FRAME_PRIORITY_SEMANTICS_HINT = (
+    "破咒后 ST_WATER_CURSE_STAGE 归 0 并锁定不可再升（“锁定”是状态的取值语义，"
+    "不是额外的契约状态，不得为此新造 ST_ 标识符）；"
+    "SYS-002 的 ST_COURT_SUSPICION 结算与 EVT_DEBATE_EXPOSED 触发在后续帧独立生效。"
+    "仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，按契约强制优先结算 "
+    "EVT_BREAK_CURSE、丢弃该帧的 EVT_DEBATE_EXPOSED；不得永久抑制之后帧的疑心结算与暴露事件。"
+)
+
+_CONTRACT_ACTION_EVENT_MAPPING_HINTS: List[Dict[str, str]] = [
+    {
+        "term_in_requirements": "误饮子母河水",
+        "contract_ref": "EVT_DRINK_RIVER_WATER",
+        "kind": "event",
+        "guidance": "通过 scenario steps[].actions[].inject_event 注入；状态 ST_WATER_CURSE_STAGE 由 0 变为 1；不是 input，不得新造 IN_ 标识符。",
+    },
+    {
+        "term_in_requirements": "隐瞒/伪装",
+        "contract_ref": "IN_CONCEAL_DISGUISE",
+        "kind": "input",
+        "guidance": "通过 scenario steps[].actions[].input 触发；未被拆穿时 ST_WATER_CURSE_STAGE +1（上限 3）；阶段 3 再隐瞒立即触发 EVT_DEBATE_EXPOSED。",
+    },
+    {
+        "term_in_requirements": "宵禁阶段使用落胎泉试样",
+        "contract_ref": "IN_SPRING_SAMPLE_SAMPLE",
+        "kind": "input",
+        "guidance": "仅当处于宵禁阶段且 action.context.is_genuine === true（核验为真品落胎泉）时成功触发 EVT_BREAK_CURSE，ST_WATER_CURSE_STAGE 归 0 并锁定不可再升；伪造或未核验不得破咒。",
+    },
+    {
+        "term_in_requirements": "向案台呈递证物卡（伪证/实证）",
+        "contract_ref": "IN_SUBMIT_EVIDENCE_SUBMIT",
+        "kind": "input",
+        "guidance": "真伪通过共享状态或动作上下文的显式确定性字段区分；伪证 +25、实证 -15，结果钳位到 [0,100]；不得新造 IN_ 标识符。",
+    },
+    {
+        "term_in_requirements": "昼夜阶段切换",
+        "contract_ref": "IN_ADVANCE_PHASE_SWITCH_PHASE",
+        "kind": "input",
+        "guidance": "驱动第 1 日至第 7 日及昼夜/宵禁阶段确定性切换，并处理第 7 日终局边界。",
+    },
+]
+
+
+def contract_hints_for(allowed_ids: Any) -> Dict[str, Any]:
+    """按真实契约白名单过滤领域提示：只呈现引用 ID 全部已声明的条目。
+
+    ``allowed_ids`` 可为 contract_id_whitelist 的结果、裸 ID 集合，或任意含
+    states/events/inputs 的契约字典/对象。没有真实契约时返回 {}，绝不把某个
+    项目（西游）的领域 ID 注入其它项目的提示。
+    """
+    if isinstance(allowed_ids, (set, frozenset)):
+        allowed = {str(x).strip() for x in allowed_ids if str(x).strip()}
+    elif isinstance(allowed_ids, dict) and "states" in allowed_ids and "events" in allowed_ids:
+        allowed = flatten_contract_ids(allowed_ids)
+    elif isinstance(allowed_ids, (list, tuple)):
+        allowed = {str(x).strip() for x in allowed_ids if str(x).strip()}
+    else:
+        allowed = flatten_contract_ids(contract_id_whitelist(allowed_ids))
+    hints: Dict[str, Any] = {}
+    if not allowed:
+        return hints
+    frame_refs = set(find_contract_identifiers(_FRAME_PRIORITY_SEMANTICS_HINT))
+    if frame_refs and frame_refs <= allowed:
+        hints["frame_priority_semantics"] = _FRAME_PRIORITY_SEMANTICS_HINT
+    mapping: List[Dict[str, str]] = []
+    for entry in _CONTRACT_ACTION_EVENT_MAPPING_HINTS:
+        refs = set(find_contract_identifiers(json.dumps(entry, ensure_ascii=False)))
+        if entry.get("contract_ref") in allowed and refs <= allowed:
+            mapping.append(copy.deepcopy(entry))
+    if mapping:
+        hints["contract_action_event_mapping"] = mapping
+    return hints
+
+
+def _replace_unauthorized_symbols(value: Any, allowed_ids: Set[str]) -> Any:
+    """把提示可见数据中未声明的 ST_/EVT_/IN_ 字面量替换为中性描述。
+
+    与 L2-5 的白名单/自检守卫共用 ``CONTRACT_ID_PATTERN`` 与同一份真实契约
+    ID 集合；只处理原始 GDD 需求文本等自由文本字段（例如 ``business_rules``
+    里手写的 ST_FAKE_UNDECLARED），不删除授权 ID，也不改变字段结构。
     """
     if not allowed_ids:
         return value
@@ -47,11 +284,14 @@ def _replace_unauthorized_symbols(value: Any, allowed_ids: set[str]) -> Any:
             prefix = ident.split("_", 1)[0]
             return {"ST": "该状态", "EVT": "该事件", "IN": "该输入"}.get(prefix, "该契约项")
 
-        return _CONTRACT_SYMBOL_RE.sub(_replacement, value)
+        return CONTRACT_ID_PATTERN.sub(_replacement, value)
     if isinstance(value, list):
         return [_replace_unauthorized_symbols(item, allowed_ids) for item in value]
     if isinstance(value, dict):
-        return {key: _replace_unauthorized_symbols(item, allowed_ids) for key, item in value.items()}
+        return {
+            key: _replace_unauthorized_symbols(item, allowed_ids)
+            for key, item in value.items()
+        }
     return value
 
 
@@ -114,6 +354,9 @@ BOOTSTRAP_SKELETON_REVIEW_NOTE = (
     "那些由 SYS 任务自身审校、INTEG 与 QA-FINAL 全量把关。"
     "骨架本身不合格（缺入口/必需文件、契约不一致、构建或冒烟脚本占位或悬空、"
     "回放 harness 缺失、写域/哈希/格式违规）仍必须判 FAIL。"
+    "审校契约 ID 时只校验以 ST_/EVT_/IN_ 开头的全大写标识符；"
+    "submittedEvidence/currentDay/phase/final_state 等小写开头的内部持久化键不是契约 ID，"
+    "不得按契约白名单判违规。"
 )
 BOOTSTRAP_SKELETON_ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
     {
@@ -280,12 +523,35 @@ def _resolve_tech_engine_id(engine_plugin_id: Optional[str]) -> str:
     return str(engine_plugin_id or "").strip().lower()
 
 
-def build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = None) -> Dict[str, Any]:
-    """§3.3 / §4.1 / §4.2 产物契约（含「必须含必需文件、可补辅助文件」的约束）。"""
-    return _attach_output_policy(_build_output_contract(task, engine_plugin_id), task)
+def build_output_contract(
+    task: TaskRecord,
+    engine_plugin_id: Optional[str] = None,
+    *,
+    allowed_contract_ids: Optional[Dict[str, List[str]]] = None,
+) -> Dict[str, Any]:
+    """§3.3 / §4.1 / §4.2 产物契约（含「必须含必需文件、可补辅助文件」的约束）。
+
+    ``allowed_contract_ids`` 只接受 contract_id_whitelist(...) 产出的
+    ``{"states": [...], "events": [...], "inputs": [...]}``：传入时 SYS 规则里的
+    示例 ID 全部取自真实契约；不传时使用不可被契约 ID 正则匹配的占位符，绝不
+    手写看似真实却不存在的契约 ID。
+    """
+    return _attach_output_policy(
+        _build_output_contract(task, engine_plugin_id, allowed_contract_ids=allowed_contract_ids), task
+    )
 
 
-def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = None) -> Dict[str, Any]:
+def _sample_contract_id(whitelist: Dict[str, List[str]], section: str, fallback: str) -> str:
+    ids = whitelist.get(section) or []
+    return ids[0] if ids else fallback
+
+
+def _build_output_contract(
+    task: TaskRecord,
+    engine_plugin_id: Optional[str] = None,
+    *,
+    allowed_contract_ids: Optional[Dict[str, List[str]]] = None,
+) -> Dict[str, Any]:
     """§3.3 / §4.1 / §4.2 向 Worker 显式注入精确产物路径、二进制规则与回放词表契约。
 
     TECH-001 的产物清单按所选引擎插件生成（html5-web / godot4-2d / web-canvas-ts）；
@@ -307,6 +573,33 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
             payload["engine_contract_fallback"] = True
         return payload
     if task.kind == TaskKind.SYS:
+        whitelist = allowed_contract_ids if isinstance(allowed_contract_ids, dict) else {}
+        input_ids = whitelist.get("inputs") or []
+        input_sample = _sample_contract_id(whitelist, "inputs", "IN_<输入ID>")
+        reset_input_sample = input_ids[1] if len(input_ids) > 1 else input_sample
+        state_sample = _sample_contract_id(whitelist, "states", "ST_<状态ID>")
+        event_sample = _sample_contract_id(whitelist, "events", "EVT_<事件ID>")
+        complete_example = json.dumps(
+            {
+                "on_input": input_sample,
+                "when_state": {state_sample: {"lt": 3}},
+                "set_state": {state_sample: "+1"},
+                "clamp": {state_sample: [0, 3]},
+                "emit_events": [],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        reset_example = json.dumps(
+            {
+                "on_input": reset_input_sample,
+                "set_state": {state_sample: 0},
+                "emit_events": [event_sample],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        object_array_example = json.dumps({"id": input_sample}, ensure_ascii=False, separators=(",", ":"))
         return {
             "required_files": [f"game/src/systems/{slug}/{slug}_system.json"],
             "transitions_rule": (
@@ -316,24 +609,25 @@ def _build_output_contract(task: TaskRecord, engine_plugin_id: Optional[str] = N
                 "when_state 值为字面量（严格相等）或操作符对象 {eq,ne,lt,lte,gt,gte,in}（多个操作符需全部满足，in 用数组）。"
                 "set_state 值为字面量或 '+N'/'-N' 增量字符串（可配 clamp）。"
                 "when_state/set_state/clamp 都是以状态 ID 为键的映射对象，严禁写成裸字符串/裸数组，"
-                '完整示例：{"on_input":"IN_EXAMPLE","when_state":{"ST_EXAMPLE":{"lt":3}},'
-                '"set_state":{"ST_EXAMPLE":"+1"},"clamp":{"ST_EXAMPLE":[0,3]},"emit_events":[]}；'
-                '归零示例：{"on_input":"IN_EXAMPLE_RESET","set_state":{"ST_EXAMPLE":0},'
-                '"emit_events":["EVT_EXAMPLE_DONE"]}。'
+                "完整示例（ID 均取自本任务真实契约，仅示范语法）：" + complete_example + "；"
+                "归零示例：" + reset_example + "。"
             ),
             "contract_id_array_rule": (
                 "*_system.json 的 inputs / states / events 必须是契约原始 ID 的字符串数组，"
-                '例如 "inputs": ["IN_SWITCH_NARRATOR"]、"states": ["ST_CASE_OPEN"]、'
-                '"events": ["EVT_CASE_OPENED"]；严禁写成对象数组（如 [{"id": "IN_SWITCH_NARRATOR"}]）'
+                f'例如 "inputs": ["{input_sample}"]、"states": ["{state_sample}"]、'
+                f'"events": ["{event_sample}"]；以上示例 ID 均来自 '
+                "output_contract.allowed_contract_ids（真实契约），不得另行新造；"
+                f"严禁写成对象数组（如 [{object_array_example}]）"
                 "或 {ID: 说明} 映射：真实回放器只认字符串元素，对象元素会被视为「未声明」"
                 "并让 SYS.SCENARIO.REPLAY 判失败。"
             ),
-            "scenario_vocabulary": "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'} 或 {inject_event: 'EVT_*'}。",
-            "symbol_rule": (
-                "严禁在任何 .json/.ts/.js 文件（含注释与类型名）中自造契约外 ST_*/EVT_*/IN_* 标识符，"
-                "只能使用 output_contract.allowed_contract_ids 中已声明的精确 ID；"
-                "且 *_system.json 的 inputs 必须包含 required_scenario_inputs 中的全部输入 ID。"
+            "scenario_vocabulary": (
+                "严格对齐 scenario/v1：steps[].actions 为 {input: 'IN_*'}、{inject_event: 'EVT_*'}，"
+                "或 {op: 'save', slot: '...'} / {op: 'load', slot: '...'}"
+                "（存读档仅保存/恢复已暴露的共享状态，用于 AC 存读档，不涉及任何契约 ID）；"
+                "动作可附带 mode 字段，规则 mode 语义见 transitions_rule。"
             ),
+            "symbol_rule": build_symbol_rule(),
         }
     if task.kind == TaskKind.NAR:
         return {
@@ -481,7 +775,6 @@ def pack_task_context(
             "scope_tier": bundle.manifest.scope_tier,
             "lead_pillars": bundle.manifest.lead_pillars,
             "runtime_environment_note": "本机 Node.js v24 原生支持可擦除语法 TypeScript，可直接执行 import 路径含 .ts 的模块，无需 ts-node/esbuild 或任何第三方包。",
-            "frame_priority_semantics": "破咒后的锁定标记只表示破咒后 ST_WATER_CURSE_STAGE 锁定不可再升；SYS-002 的 ST_COURT_SUSPICION 结算与 EVT_DEBATE_EXPOSED 触发在后续帧独立生效。仅在同一结算帧同时出现 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，按契约强制优先结算 EVT_BREAK_CURSE、丢弃该帧的 EVT_DEBATE_EXPOSED；不得永久抑制之后帧的疑心结算与暴露事件。",
             "system_inputs": [
                 {"req_id": d.req_id, "inputs": d.inputs}
                 for d in bundle.system_requirements.stage_deliverables
@@ -499,50 +792,22 @@ def pack_task_context(
                 }
                 for d in bundle.system_requirements.stage_deliverables
             ],
-            "contract_action_event_mapping": [
-                {
-                    "term_in_requirements": "误饮子母河水",
-                    "contract_ref": "EVT_DRINK_RIVER_WATER",
-                    "kind": "event",
-                    "guidance": "通过 scenario steps[].actions[].inject_event 注入；状态 ST_WATER_CURSE_STAGE 由 0 变为 1；不是 input，不得新造 IN_ 标识符。",
-                },
-                {
-                    "term_in_requirements": "隐瞒/伪装",
-                    "contract_ref": "IN_CONCEAL_DISGUISE",
-                    "kind": "input",
-                    "guidance": "通过 scenario steps[].actions[].input 触发；未被拆穿时 ST_WATER_CURSE_STAGE +1（上限 3）；阶段 3 再隐瞒立即触发 EVT_DEBATE_EXPOSED。",
-                },
-                {
-                    "term_in_requirements": "宵禁阶段使用落胎泉试样",
-                    "contract_ref": "IN_SPRING_SAMPLE_SAMPLE",
-                    "kind": "input",
-                    "guidance": "仅当处于宵禁阶段且 action.context.is_genuine === true（核验为真品落胎泉）时成功触发 EVT_BREAK_CURSE，ST_WATER_CURSE_STAGE 归 0 并锁定不可再升；伪造或未核验不得破咒。",
-                },
-                {
-                    "term_in_requirements": "向案台呈递证物卡（伪证/实证）",
-                    "contract_ref": "IN_SUBMIT_EVIDENCE_SUBMIT",
-                    "kind": "input",
-                    "guidance": "真伪通过共享状态或动作上下文的显式确定性字段区分；伪证 +25、实证 -15，结果钳位到 [0,100]；不得新造 IN_ 标识符。",
-                },
-                {
-                    "term_in_requirements": "昼夜阶段切换",
-                    "contract_ref": "IN_ADVANCE_PHASE_SWITCH_PHASE",
-                    "kind": "input",
-                    "guidance": "驱动第 1 日至第 7 日及昼夜/宵禁阶段确定性切换，并处理第 7 日终局边界。",
-                },
-            ],
         }
+        tech_hints = contract_hints_for(contract_id_whitelist(contract))
+        if tech_hints:
+            requirement_obj.update(tech_hints)
+        # GDD 原文的 business_rules/edge_cases 等可能手写未声明的契约 ID；
+        # 它们会诱导 TECH 照抄进共享契约，因此在进入模型前按白名单剥离。
+        if contract:
+            requirement_obj = _replace_unauthorized_symbols(
+                requirement_obj, flatten_contract_ids(contract_id_whitelist(contract))
+            )
         acceptance_list = [
             {"ac_id": "TECH-001-AC1", "text": "生成共享状态/事件契约、数据格式契约、工程骨架与回放测试桩。"}
         ]
         if contract:
             relevant_state_ids = {s.id for s in contract.states}
             relevant_event_ids = {e.id for e in contract.events}
-            # TECH 提示同样只能出现契约白名单内的 ST_/EVT_/IN_ 标识符；
-            # 手写/派生提示中任何未授权字面量在进入上下文前剥离。
-            requirement_obj = _replace_unauthorized_symbols(
-                requirement_obj, _contract_symbol_ids(contract)
-            )
     elif task.kind == TaskKind.SYS and task.task_id == RUNTIME_INTEG_TASK_ID and not task.req_id:
         # L2-1 把 TG-INTEG-RUNTIME 纳入 L2 派发/验收后，它和普通 SYS 不同：
         # 没有 GDD/req 归属，也没有系统需求的 acceptance_criteria。若不补
@@ -781,14 +1046,11 @@ def pack_task_context(
     engine_plugin_id = None
     if session.tech_profile is not None:
         engine_plugin_id = getattr(session.tech_profile, "engine_plugin_id", None)
-    out_contract = build_output_contract(task, engine_plugin_id)
+    whitelist = contract_id_whitelist(contract)
+    out_contract = build_output_contract(task, engine_plugin_id, allowed_contract_ids=whitelist)
     if task.kind in (TaskKind.TECH, TaskKind.SYS):
         if contract:
-            out_contract["allowed_contract_ids"] = {
-                "states": [s.id for s in contract.states],
-                "events": [e.id for e in contract.events],
-                "inputs": [i.id for i in contract.inputs],
-            }
+            out_contract["allowed_contract_ids"] = whitelist
     if task.kind == TaskKind.SYS:
         req_sc_inputs: List[str] = []
         for sc in scenario_payloads or []:

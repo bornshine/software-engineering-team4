@@ -23,7 +23,12 @@ from unittest.mock import patch
 
 from execution_plane import MockWorker, Model, Producer, StandaloneExecutionRuntime
 from execution_plane.service import run_level1_checks_guarded
-from se_contracts.context import build_output_contract, pack_task_context
+from se_contracts.context import (
+    build_output_contract,
+    contract_id_whitelist,
+    find_contract_identifiers,
+    pack_task_context,
+)
 from se_contracts.scenario_runner import (
     run_scenarios_replay_with_evidence,
 )
@@ -371,10 +376,15 @@ class TestSysOutputContract(unittest.TestCase):
 
     def test_sys_output_contract_requires_string_id_arrays(self) -> None:
         task = self.session.tasks["SYS-001"]
-        contract = build_output_contract(task, "html5-web")
+        whitelist = contract_id_whitelist(self.session.state_events)
+        contract = build_output_contract(task, "html5-web", allowed_contract_ids=whitelist)
         rule = contract.get("contract_id_array_rule") or ""
         self.assertIn("字符串数组", rule)
-        self.assertIn("IN_SWITCH_NARRATOR", rule)
+        self.assertIn(whitelist["inputs"][0], rule)
+        self.assertNotIn("IN_SWITCH_NARRATOR", rule)
+        found = set(find_contract_identifiers(rule))
+        self.assertTrue(found)
+        self.assertLessEqual(found, {x for ids in whitelist.values() for x in ids})
         self.assertIn("严禁写成对象数组", rule)
         # 契约仍然保留既有字段，避免破坏下游消费方
         self.assertIn("transitions_rule", contract)
@@ -386,7 +396,10 @@ class TestSysOutputContract(unittest.TestCase):
         ctx = pack_task_context(self.session, self.bundle, task)
         rule = (ctx.get("output_contract") or {}).get("contract_id_array_rule") or ""
         self.assertIn("字符串数组", rule)
-        self.assertIn("IN_SWITCH_NARRATOR", rule)
+        allowed = (ctx.get("output_contract") or {}).get("allowed_contract_ids") or {}
+        self.assertTrue(allowed.get("inputs"))
+        self.assertIn(allowed["inputs"][0], rule)
+        self.assertNotIn("IN_SWITCH_NARRATOR", rule)
 
     def test_non_sys_contracts_are_unaffected(self) -> None:
         tech = build_output_contract(self.session.tasks["TECH-001"], "html5-web")
