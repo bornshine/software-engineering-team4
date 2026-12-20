@@ -1471,6 +1471,13 @@ def build_l2_review_messages(
             "不得因为 l1_report 声明通过、产物由旧版本/旧骨架声明而来、或旧骨架仍可运行就判 PASS。"
             "contract_checks 缺失、字段缺失或非布尔值将被系统按未证实强制判 FAIL。"
         )
+        if task.kind == TaskKind.SYS:
+            contract_guidance += (
+                "SYS 声明式系统允许在 *_system.json 的 initial_state 中声明非契约命名空间"
+                "（不以 ST_/EVT_/IN_ 开头）的内部记忆键，并在 transitions 的 when_state/set_state 中引用，"
+                "以表达跨动作锁定/历史语义；这些内部键不写入 states 暴露数组，属于合法实现，"
+                "不得仅因 initial_state 或规则引用此类内部键而判契约外状态或接口不合契约。"
+            )
     sys_guidance = ""
     if task.kind == TaskKind.SYS:
         sys_guidance = (
@@ -2338,6 +2345,7 @@ def evaluate_l2_contract_grounding(
         used_events: set[str] = set()
         emitted_events: set[str] = set()
         touched_states: set[str] = set()
+        internal_states: set[str] = set()
         rule_count = 0
         if isinstance(data, dict):
             transitions = data.get("transitions")
@@ -2346,6 +2354,16 @@ def evaluate_l2_contract_grounding(
                     f"系统产物 {artifact_rel} 缺少非空 transitions 规则表，需求未落地为可执行状态迁移"
                 )
                 transitions = []
+            raw_initial = data.get("initial_state")
+            if isinstance(raw_initial, dict):
+                for sid_raw in raw_initial:
+                    sid_internal = str(sid_raw)
+                    if (sid_internal not in allowed_states
+                            and not sid_internal.startswith(("ST_", "EVT_", "IN_"))):
+                        # SYS 声明式系统无法只用暴露状态表达跨动作锁定/历史记忆时，
+                        # 允许 initial_state 声明非契约命名空间（非 ST_/EVT_/IN_）的
+                        # 内部记忆键并在规则中引用；states 暴露数组仍只允许契约 ID。
+                        internal_states.add(sid_internal)
             rule_count = len(transitions)
             for rule in transitions:
                 if not isinstance(rule, dict):
@@ -2371,7 +2389,8 @@ def evaluate_l2_contract_grounding(
                     if isinstance(mapping, dict):
                         for sid in mapping:
                             touched_states.add(str(sid))
-                            if allowed_states and str(sid) not in allowed_states:
+                            if (allowed_states and str(sid) not in allowed_states
+                                    and str(sid) not in internal_states):
                                 sys_issues.append(f"规则 {key} 引用契约外状态 {sid}")
             for inp in owned_inputs:
                 if inp not in used_inputs:
@@ -2388,6 +2407,7 @@ def evaluate_l2_contract_grounding(
             "owned_inputs": owned_inputs,
             "owned_states": owned_states,
             "owned_events": owned_events,
+            "internal_states": sorted(internal_states),
             "rule_count": rule_count,
             "issues": list(dict.fromkeys(sys_issues)),
         }

@@ -12,8 +12,15 @@ from .total_verify import _blob_digest, _git_bytes, head_tree, run_git
 
 def _deny(reason, **evidence):
     print(f"[release-evidence] deny reason={reason} evidence={str(evidence)[:800]}", flush=True)
+    detail = "发布证据校验失败。"
+    if reason == "shared_path_base_mismatch" and evidence.get("path"):
+        detail = (
+            f"发布证据校验失败：共享路径 {evidence.get('path')} 的 base_sha256 缺失或不匹配"
+            f"（expected={evidence.get('expected')}）；覆盖总工程已有文件时 files 条目必须声明"
+            " total_write_scope_base_sha256 中的 base_sha256。"
+        )
     raise IntegrationError(
-        ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布证据校验失败。",
+        ERR_TOTAL_QA_FINAL_NOT_PASSED, detail,
         {"reason": reason, **evidence},
     )
 

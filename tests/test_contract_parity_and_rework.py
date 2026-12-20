@@ -75,7 +75,9 @@ class ContractParityAndReworkTests(unittest.TestCase):
             base_dir=ROOT,
             force_mock=force_mock,
         )
-        eng.load_project(FIXTURE)
+        # Pin the engine so the assertion below does not depend on the
+        # gitignored repo-root .studio_engine_plugins.json local default.
+        eng.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
         return eng
 
     # ------------------------------------------------------------------

@@ -38,7 +38,9 @@ AUTHORITY, WORKER = "orchestrator", "execution"
 
 class RemoteExecutionTest(unittest.TestCase):
     def setUp(self) -> None:
-        temp = tempfile.TemporaryDirectory(prefix="se-e1-e8-v2-")
+        # Child processes can briefly keep state/server.lock open on Windows
+        # after terminate(); do not turn cleanup races into teardown errors.
+        temp = tempfile.TemporaryDirectory(prefix="se-e1-e8-v2-", ignore_cleanup_errors=True)
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.spool = self.root / "spool"

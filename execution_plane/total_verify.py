@@ -620,6 +620,40 @@ def _validate_bindings(
                         )
 
 
+def _sys_impl_present(workdir: Path, task: Any) -> bool:
+    """Return whether a SYS task's real implementation (not scaffold) is in workdir.
+
+    The handoff baseline ships placeholder ``*_system.json`` files with
+    ``status: contract_declared`` and no transitions.  Existence checks alone
+    therefore treat every SYS task as merged, which wrongly pulls unmerged
+    SYS deps into INTEG replay (and fails for missing approved scenarios).
+    """
+    for rel in (task.writable_paths or []):
+        raw = str(rel).strip()
+        if not raw:
+            continue
+        target = workdir / raw.rstrip("/")
+        if not target.exists():
+            continue
+        candidates = [target] if target.is_file() else [
+            p for p in target.rglob("*.json") if p.is_file()
+        ]
+        for fp in candidates:
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            transitions = data.get("transitions")
+            if isinstance(transitions, list) and transitions:
+                return True
+            status = str(data.get("status") or "").strip()
+            if status and status != "contract_declared":
+                return True
+    return False
+
+
 def _ensure_scenarios(
     workdir: Path,
     session: SessionState,
@@ -677,13 +711,7 @@ def _ensure_scenarios(
         if str(tid) not in {str(t) for t in (group_entry.get("task_ids") or [])}:
             # Module SYS not merged yet (impl absent): INTEG replay is
             # scoped out below; do not author scenarios for absent impl.
-            impl_present = any(
-                (workdir / p).exists() for p in (task.writable_paths or [])
-                if not p.endswith("/"))
-            impl_dir_present = any(
-                (workdir / p.rstrip("/")).is_dir() and any((workdir / p.rstrip("/")).rglob("*"))
-                for p in (task.writable_paths or []) if p.endswith("/"))
-            if not (impl_present or impl_dir_present):
+            if not _sys_impl_present(workdir, task):
                 continue
         errors: List[str] = []
         try:
@@ -1016,7 +1044,8 @@ def _verify_in_worktree(
     else:
         from se_contracts.release_plan import stage_approved_scenarios
         # 全部已批准场景注入候选树：旧基线里的过期场景文件否则会在
-        # 回执绑定校验时以 digest mismatch 拒绝本组（场景单一事实源）。
+        # 回执绑定校验时以 digest mismatch 拒绝本组（场景单一事实源）；
+        # 同时覆盖依赖 SYS 任务的已批准场景（例如 INTEG 组需要复跑的上游场景）。
         authored_scenarios = stage_approved_scenarios(
             workdir, approved_scenarios, None, replace_stale=True)
     for rel in authored_scenarios:
@@ -1241,9 +1270,8 @@ def _verify_in_worktree(
                 if dep is None or dep.kind != TaskKind.SYS:
                     kept_deps.append(dep_id)
                     continue
-                present = dep_id in {str(t) for t in (group_entry.get("task_ids") or [])} or any(
-                    (workdir / p.rstrip("/")).exists()
-                    for p in (dep.writable_paths or []))
+                present = (dep_id in {str(t) for t in (group_entry.get("task_ids") or [])}
+                           or _sys_impl_present(workdir, dep))
                 (kept_deps if present else skipped_deps).append(dep_id)
             scoped_integ.depends_on = kept_deps
             integ_l1 = run_level1_checks(

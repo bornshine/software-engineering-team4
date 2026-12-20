@@ -137,7 +137,7 @@ def run_html_entry(checkout, checks, *, browser_executable=None):
     executable = _browser_executable(browser_executable)
     handler = partial(_GameHandler, directory=str(root))
     with (
-        TemporaryDirectory(prefix="se-release-browser-") as profile,
+        TemporaryDirectory(prefix="se-release-browser-", ignore_cleanup_errors=True) as profile,
         ThreadingHTTPServer(("127.0.0.1", 0), handler) as server,
     ):
         thread = Thread(target=server.serve_forever, daemon=True)
@@ -199,5 +199,21 @@ def run_html_entry(checkout, checks, *, browser_executable=None):
                 try:
                     browser.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    browser.kill()
-                    browser.wait(timeout=5)
+                    # Chromium/Edge spawns child processes that keep the profile
+                    # directory locked on Windows; kill the whole process tree
+                    # so failed runs still release their temporary profile.
+                    if os.name == "nt":
+                        try:
+                            subprocess.run(
+                                ["taskkill", "/PID", str(browser.pid), "/T", "/F"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+                                check=False,
+                            )
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                    else:
+                        browser.kill()
+                    try:
+                        browser.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass

@@ -3802,13 +3802,24 @@ class ExecutionService:
                                 "task_id", "item_id", "suspect_upstream_task_id"} \
                             and isinstance(item, str) and item:
                         refs.append(item)
-                    elif name in {"paths", "files", "check_ids", "evidence_refs", "failed_checks"} \
+                    elif name in {"paths", "files", "check_ids", "evidence_refs", "failed_checks",
+                                  "failed_task_ids", "failed_items"} \
                             and isinstance(item, list):
                         refs.extend(ref for ref in item if isinstance(ref, str) and ref)
                     else:
                         collect(item, depth + 1)
             elif isinstance(value, list):
                 for item in value:
+                    # 仅采集失败项的归责线索；PASS 项也会带 task_id，若一并收集会
+                    # 让多个 item scope 并存，提案退化为 ASK_GOD 并卡死自动返工。
+                    if isinstance(item, dict):
+                        finding = item.get("finding")
+                        result = item.get("result")
+                        found_result = finding.get("result") if isinstance(finding, dict) else None
+                        if str(result or "").strip().upper() in {"PASS", "PASSED", "OK"}:
+                            continue
+                        if str(found_result or "").strip().upper() in {"PASS", "PASSED", "OK"}:
+                            continue
                     collect(item, depth + 1)
 
         collect(failure.get("evidence") or {})
@@ -3823,6 +3834,11 @@ class ExecutionService:
                 mapped.append((ref, ("item", ref)))
             elif "/generated/" in ref or ref.endswith("module_binding.json") or ref == ".se-total.json":
                 mapped.append((ref, (TOTAL_MERGE_SCOPE, None)))
+        detail_text = str(failure.get("detail") or "")
+        if not mapped and detail_text:
+            for tid in candidate_items:
+                if f"[{tid}]" in detail_text:
+                    mapped.append((tid, ("item", tid)))
         scopes = {(scope, task_id) for _ref, (scope, task_id) in mapped}
         item_scopes = {s for s in scopes if s[0] == "item"}
         if len(item_scopes) == 1 and scopes - item_scopes <= {(TOTAL_MERGE_SCOPE, None)}:
@@ -5846,6 +5862,25 @@ class ExecutionService:
                                 require(isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{64}", base_sha),
                                         "覆盖产物的 base_sha256 必须为 64 位十六进制 SHA-256。")
                                 declared_bases[entry["path"]] = base_sha
+                    scope_base = ctx.get("total_write_scope_base_sha256")
+                    if isinstance(scope_base, dict):
+                        normalized_base = {
+                            str(p).replace("\\", "/").lstrip("./"): str(h)
+                            for p, h in scope_base.items()
+                            if isinstance(p, str) and isinstance(h, str)
+                        }
+                        # 覆盖总工程已有文件时，base_sha256 是集成基的客观事实。
+                        # 模型漏写该字段时由编排器按写域基线哈希补齐，避免产物明明基于
+                        # 该文件却因 declared=None 被合流发布证据门误判为共享路径冲突。
+                        for entry in manifest.files:
+                            path = str(entry.path)
+                            if path in normalized_base and path not in declared_bases:
+                                declared_bases[path] = normalized_base[path]
+                        for entry in result.get("files") or []:
+                            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                                norm = str(entry["path"]).replace("\\", "/").lstrip("./")
+                                if norm in normalized_base and norm not in declared_bases:
+                                    declared_bases[norm] = normalized_base[norm]
                     producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                     producer_served_model = getattr(calls, "last_served_model", "") or ""
                 else:
@@ -6638,8 +6673,22 @@ class ExecutionService:
             targets = [dispatched[group_id]] if (group_id and group_id in dispatched) else list(dispatched.values())
             for grp in targets:
                 for item in (grp.get("items") or {}).values():
-                    if item.get("state") in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"} and not item.get("claim") and int(item.get("autorun_retry_count") or 0) > 0:
+                    state = item.get("state")
+                    last_error = item.get("last_ai_error")
+                    # QUEUED 且 last_ai_error 可重试是网关超时/429 后的典型状态；
+                    # 此前只重置 SCREEN_REJECTED/REJECTED_BY_GOD，导致显式重触发
+                    # autorun(reset_retries=true) 也清不掉重试计数而死锁在 NOOP。
+                    queued_retryable = (
+                        state == "QUEUED"
+                        and isinstance(last_error, dict)
+                        and bool(last_error.get("retryable"))
+                    )
+                    if (state in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}) \
+                            and not item.get("claim") \
+                            and int(item.get("autorun_retry_count") or 0) > 0:
                         item["autorun_retry_count"] = 0
+                        if queued_retryable:
+                            item.pop("last_ai_error", None)
                         reset_count += 1
             if reset_count:
                 self._save(db, key, plan)

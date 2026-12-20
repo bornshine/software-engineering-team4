@@ -62,7 +62,10 @@ _AUTORUN_CHAIN_REPLAY_LIMIT = 64
 
 def _autorun_chain_clock() -> float:
     """单调时钟（秒）。测试可替换本函数以验证时间预算。"""
-    return time.monotonic()
+    # perf_counter() has sub-microsecond resolution on Windows, whereas
+    # time.monotonic() can stay on the same tick for consecutive calls and
+    # make tiny positive budgets non-deterministic.
+    return time.perf_counter()
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_MAP = {

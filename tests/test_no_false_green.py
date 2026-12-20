@@ -63,7 +63,9 @@ def _make_mock_qa_engine(tmp: Path) -> tuple[OrchestratorEngine, str]:
         "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
     }
     engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, integration_owner="orchestrator")
-    sess, _mode = engine.load_project(FIXTURE)
+    # Pin the engine so this fixture does not depend on the gitignored
+    # repo-root .studio_engine_plugins.json local default.
+    sess, _mode = engine.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
     pid = sess.project_id
     engine.apply_gate_decision(pid, "G1", {"option": "confirm"})
     sess = engine.get_session(pid)

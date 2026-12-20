@@ -405,8 +405,19 @@ def _task_graph_compatible(session, edges, local_edges):
     TECH / 模块 INTEG / INTEG-RUNTIME / QA-FINAL 的基线边不许改动
     （QA 仅可多等已声明的 XINTEG）。
     """
-    if not isinstance(edges, dict) or not edges:
+    if not isinstance(edges, dict) or not edges or not isinstance(local_edges, dict):
         return False
+    # A newly published plan projects architecture-only XINTEG checkpoints out
+    # for L3 (l3_task_edges strips them from task_edges), while the L2 session
+    # that dispatches the plan still carries those XINTEG tasks/dependencies.
+    # Compare against the non-XINTEG view of the session side so both layers
+    # validate the same graph; legacy plans that keep XINTEG keys remain
+    # accepted via extra_keys below.
+    local_edges = {
+        tid: [dep for dep in deps if not is_xintegr_task(dep)]
+        for tid, deps in local_edges.items()
+        if not is_xintegr_task(tid)
+    }
     production = {tid for tid, task in session.tasks.items()
                   if task.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
                   and tid != RUNTIME_TASK_ID}

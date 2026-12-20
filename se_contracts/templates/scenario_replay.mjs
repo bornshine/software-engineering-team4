@@ -92,13 +92,23 @@ function whenStateConditionMatches(actual, condition, key, ruleIndex, diagnostic
   return matched;
 }
 
-export function applyTransitions(scenario, transitions) {
-  let state = { ...(scenario.initial_state || {}) };
+export function applyTransitions(scenario, transitions, initialStateDefaults = {}, framePolicy = {}) {
+  // 系统 initial_state 给出状态默认值（含实现内部锁标记等），场景 initial_state
+  // 提供的字段优先；此前只取场景字段会让 when_state 引用内部状态时永不匹配。
+  let state = { ...(initialStateDefaults || {}), ...(scenario.initial_state || {}) };
   const emitted = [];
   const savedStates = new Map();
   const diagnostics = [];
+  const policy = framePolicy && typeof framePolicy === "object" && !Array.isArray(framePolicy)
+    ? framePolicy
+    : {};
+  const breakEvent = String(policy.break_priority_event || "");
+  const suppressedOnBreak = new Set(
+    Array.isArray(policy.suppressed_on_break) ? policy.suppressed_on_break.map(String) : []
+  );
   let ruleIndex = 0;
   for (const step of scenario.steps || []) {
+    const frameEmitted = [];
     for (const act of step.actions || []) {
       // L2-3: save/load ops snapshot/restore exposed state only; they never emit.
       const actOp = String(act.op || "").trim().toLowerCase();
@@ -156,9 +166,15 @@ export function applyTransitions(scenario, transitions) {
             ? [rule.emit_event]
             : [];
         for (const ev of evList) {
-          emitted.push(String(ev));
+          frameEmitted.push(String(ev));
         }
       }
+    }
+    // 同一结算帧内若产生 break_priority_event，压制 suppressed_on_break 事件。
+    const suppressFrame = Boolean(breakEvent) && frameEmitted.includes(breakEvent);
+    for (const ev of frameEmitted) {
+      if (suppressFrame && suppressedOnBreak.has(ev)) continue;
+      emitted.push(ev);
     }
   }
   return { state, emitted, diagnostics };
@@ -286,7 +302,20 @@ export function evaluateScenario(scenario, implOverride = null) {
       errors: [tautologyReason],
     };
   }
-  const { state, emitted, diagnostics } = applyTransitions(scenario || {}, transitions);
+  const implInitialState =
+    impl && typeof impl.initial_state === "object" && !Array.isArray(impl.initial_state)
+      ? impl.initial_state
+      : {};
+  const implFramePolicy =
+    impl && typeof impl.frame_policy === "object" && !Array.isArray(impl.frame_policy)
+      ? impl.frame_policy
+      : {};
+  const { state, emitted, diagnostics } = applyTransitions(
+    scenario || {},
+    transitions,
+    implInitialState,
+    implFramePolicy
+  );
 
   for (const [k, expectedVal] of Object.entries(expect.final_state || {})) {
     if (state[k] !== expectedVal) {

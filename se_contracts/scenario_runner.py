@@ -1301,6 +1301,8 @@ def _apply_generic_transition_rules(
     *,
     req_id: str = "",
     diagnostics: Optional[List[Dict[str, Any]]] = None,
+    initial_state_defaults: Optional[Dict[str, Any]] = None,
+    frame_policy: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """
     通用数据驱动状态迁移解释器：支持任意 2D 游戏在 sys-*_system.json 中声明 transitions 规则表，
@@ -1310,11 +1312,21 @@ def _apply_generic_transition_rules(
     emitted 只包含实现规则 `emit_events`/`emit_event` 真正产生的事件。
     """
     diagnostics = diagnostics if diagnostics is not None else []
-    state = dict(sc.initial_state)
+    # 系统 initial_state 是状态默认值，场景 initial_state 仅覆盖其声明的字段；
+    # 否则 when_state 引用内部状态（如锁标记）时永远读不到默认值而失配。
+    state = {**(initial_state_defaults or {}), **dict(sc.initial_state)}
     emitted: List[str] = []
     saved_states: Dict[str, Dict[str, Any]] = {}
     rule_index = 0
+    policy = frame_policy if isinstance(frame_policy, dict) else {}
+    break_event = str(policy.get("break_priority_event") or "")
+    raw_suppressed = policy.get("suppressed_on_break")
+    suppressed_on_break = (
+        {str(ev) for ev in raw_suppressed if isinstance(ev, str) and ev}
+        if isinstance(raw_suppressed, (list, tuple, set)) else set()
+    )
     for step in sc.steps:
+        frame_emitted: List[str] = []
         for act in step.actions:
             act_op = str(act.get("op") or "").strip().lower()
             act_slot = str(act.get("slot") or "").strip()
@@ -1381,7 +1393,12 @@ def _apply_generic_transition_rules(
                 if not emit_list and rule.get("emit_event"):
                     emit_list = _as_string_list(rule["emit_event"])
                 for ev in emit_list:
-                    emitted.append(str(ev))
+                    frame_emitted.append(str(ev))
+        suppress_frame = bool(break_event) and break_event in frame_emitted
+        for ev in frame_emitted:
+            if suppress_frame and ev in suppressed_on_break:
+                continue
+            emitted.append(ev)
     return state, emitted
 
 
@@ -1605,8 +1622,14 @@ def run_scenarios_replay_with_evidence(
 
         injected_events = sorted(_scenario_injected_events(sc))
         if has_declared_transitions:
+            raw_impl_initial = impl_data.get("initial_state")
+            impl_initial_defaults = raw_impl_initial if isinstance(raw_impl_initial, dict) else {}
+            raw_frame_policy = impl_data.get("frame_policy")
+            impl_frame_policy = raw_frame_policy if isinstance(raw_frame_policy, dict) else {}
             state, emitted = _apply_generic_transition_rules(
-                sc, declared_transitions, req_id=req_id, diagnostics=diagnostics
+                sc, declared_transitions, req_id=req_id, diagnostics=diagnostics,
+                initial_state_defaults=impl_initial_defaults,
+                frame_policy=impl_frame_policy,
             )
         else:
             state, emitted = _apply_builtin_demo_rules(sc)

@@ -273,26 +273,27 @@ class TestVizTopologyRealProject(_EngineCase):
     def test_real_project_has_structured_fanout_and_convergence(self) -> None:
         topo = self._topology()
         summary = topo["summary"]
-        self.assertEqual(summary["group_count"], 9)
+        # v6.5/L2-1: runtime integration group is now part of every L2/E1 plan.
+        self.assertEqual(summary["group_count"], 10)
         self.assertEqual(summary["production_group_count"], 8)
         self.assertEqual(summary["bootstrap_group_count"], 1)
         self.assertEqual(summary["module_count"], 8)
-        self.assertEqual(summary["integration_count"], 8)
+        self.assertEqual(summary["integration_count"], 9)
         self.assertEqual(summary["qa_count"], 1)
-        self.assertEqual(summary["task_count"], 73)
+        self.assertEqual(summary["task_count"], 74)
         self.assertEqual(summary["landing_count"], 10)
-        self.assertEqual(summary["checkpoint_count"], 9)
-        self.assertEqual(summary["edge_count"], 24)
-        self.assertEqual(summary["session_edge_count"], 134)
+        self.assertEqual(summary["checkpoint_count"], 10)
+        self.assertEqual(summary["edge_count"], 41)
+        self.assertEqual(summary["session_edge_count"], 198)
         self.assertEqual(summary["bootstrap_unlock_count"], 8)
-        self.assertEqual(summary["inter_group_dependency_count"], 0)
+        self.assertEqual(summary["inter_group_dependency_count"], 8)
         self.assertEqual(summary["parallel_module_count"], 8)
         self.assertEqual(summary["integration_rule_count"], 28)
         self.assertEqual(summary["cross_module_interaction_count"], 28)
 
         groups = {g["group_id"]: g for g in topo["groups"]}
-        self.assertEqual(len(groups), 9)
-        self.assertEqual(sum(g["task_count"] for g in topo["groups"]), 64)
+        self.assertEqual(len(groups), 10)
+        self.assertEqual(sum(g["task_count"] for g in topo["groups"]), 65)
         prod = [g for g in topo["groups"] if g["group_kind"] == "production"]
         self.assertEqual(sum(g["task_count"] for g in prod), 63)
         self.assertEqual(
@@ -301,6 +302,14 @@ class TestVizTopologyRealProject(_EngineCase):
         )
         self.assertTrue(all(g["depends_on"] == ["TG-BOOTSTRAP-TECH"] for g in prod))
         self.assertEqual(sum(g["landing_count"] for g in prod), 10)
+        runtime_group = groups["TG-INTEG-RUNTIME"]
+        self.assertEqual(runtime_group["group_kind"], "integration")
+        self.assertEqual(runtime_group["task_ids"], ["INTEG-RUNTIME"])
+        self.assertEqual(runtime_group["checkpoint"], "TG-INTEG-RUNTIME-M1")
+        self.assertEqual(
+            runtime_group["depends_on"],
+            [f"TG-GDD-M0{i}" for i in range(1, 9)],
+        )
         self.assertEqual(groups["TG-GDD-M01"]["module_title"], "物证碎片与旁证锚点")
         self.assertEqual(groups["TG-GDD-M01"]["task_count"], 11)
         self.assertEqual(groups["TG-GDD-M03"]["task_count"], 15)
@@ -315,18 +324,19 @@ class TestVizTopologyRealProject(_EngineCase):
         # 7 system-interaction rules per module (C(8,2)=28), all cross-module soft rules.
         self.assertTrue(all(len(m["interactions"]) == 7 for m in topo["modules"] if m["module_id"] != "BOOTSTRAP"))
 
-        self.assertEqual(len(topo["integrations"]), 8)
+        self.assertEqual(len(topo["integrations"]), 9)
         self.assertEqual(len(topo["qa_nodes"]), 1)
-        self.assertEqual(topo["qa_nodes"][0]["integration_count"], 8)
+        self.assertEqual(topo["qa_nodes"][0]["integration_count"], 9)
+        self.assertIn("INTEG-RUNTIME", topo["qa_nodes"][0]["waiting_integrations"])
         self.assertEqual(topo["critical_path"]["main_path"], ["TECH-001", "SYS-003", "INTEG-GDD-M03", "QA-FINAL"])
         self.assertEqual(
             topo["critical_path"]["nodes"],
             ["TG-BOOTSTRAP-TECH", "TG-GDD-M03", "INTEG-GDD-M03", "QA-FINAL"],
         )
         self.assertEqual(len(topo["critical_path"]["edges"]), 3)
-        self.assertEqual(sum(1 for e in topo["edges"] if e["kind"] == "dependency"), 8)
-        self.assertEqual(sum(1 for e in topo["edges"] if e["kind"] == "merge"), 8)
-        self.assertEqual(sum(1 for e in topo["edges"] if e["kind"] == "qa"), 8)
+        self.assertEqual(sum(1 for e in topo["edges"] if e["kind"] == "dependency"), 16)
+        self.assertEqual(sum(1 for e in topo["edges"] if e["kind"] == "merge"), 16)
+        self.assertEqual(sum(1 for e in topo["edges"] if e["kind"] == "qa"), 9)
         self.assertEqual(sum(1 for e in topo["edges"] if e["critical"]), 3)
 
     def test_topology_api_is_read_only_on_released_like_state(self) -> None:

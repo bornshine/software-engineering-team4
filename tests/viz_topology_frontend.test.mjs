@@ -75,19 +75,30 @@ assert.ok(app.buildTopologyHtml(empty, {}).includes("暂无"));
 // ---- proj-cc59fe: full data with backend /topology enrichment ----
 if (payload.proj) {
   const m = app.deriveTopology(payload.proj.session, payload.proj.overview, payload.proj.topo);
-  assert.equal(m.summary.group_count, 9);
+  assert.equal(m.summary.group_count, 10);
   assert.equal(m.summary.production_group_count, 8);
   assert.equal(m.summary.module_count, 8);
-  assert.equal(m.summary.integration_count, 8);
+  assert.equal(m.summary.integration_count, 9);
   assert.equal(m.summary.qa_count, 1);
-  assert.equal(m.summary.task_count, 73);
+  assert.equal(m.summary.task_count, 74);
   assert.equal(m.summary.landing_count, 10);
-  assert.equal(m.summary.checkpoint_count, 9);
-  assert.equal(m.summary.edge_count, 24);
-  assert.equal(m.summary.inter_group_dependency_count, 0);
+  assert.equal(m.summary.checkpoint_count, 10);
+  assert.equal(m.summary.edge_count, 41);
+  assert.equal(m.summary.inter_group_dependency_count, 8);
   assert.equal(m.summary.parallel_module_count, 8);
   assert.equal(m.summary.integration_rule_count, 28);
   assert.equal(m.summary.cross_module_interaction_count, 28);
+  assert.equal(m.groupMap["TG-INTEG-RUNTIME"].group_kind, "integration");
+  assert.deepEqual(m.groupMap["TG-INTEG-RUNTIME"].depends_on, [
+    "TG-GDD-M01",
+    "TG-GDD-M02",
+    "TG-GDD-M03",
+    "TG-GDD-M04",
+    "TG-GDD-M05",
+    "TG-GDD-M06",
+    "TG-GDD-M07",
+    "TG-GDD-M08",
+  ]);
   assert.equal(m.groupMap["TG-GDD-M01"].module_title, "物证碎片与旁证锚点");
   assert.equal(m.groupMap["TG-GDD-M01"].checkpoint, "TG-GDD-M01-M1");
   assert.equal(m.groupMap["TG-GDD-M01"].tasks.length, 11);
@@ -134,7 +145,8 @@ if (payload.proj) {
   }
   assert.ok(html.includes('data-merge-row="QA-FINAL"'));
   assert.equal((html.match(/class="topo-lineage"/g) || []).length, 8);
-  assert.equal((html.match(/data-topo-node=/g) || []).length, 1 + 8 + 8 + 1);
+  // bootstrap 1 + production groups 8 + integrations 9 (INTEG-GDD-M01..08 + INTEG-RUNTIME) + QA 1
+  assert.equal((html.match(/data-topo-node=/g) || []).length, 1 + 8 + 9 + 1);
   // resolve focus: selectedGroupId wins over selectedTaskId
   assert.equal(app.resolveTopologyFocusNode(m, "SYS-003", "TG-GDD-M05"), "TG-GDD-M05");
   assert.equal(app.resolveTopologyFocusNode(m, "INTEG-GDD-M01", null), "INTEG-GDD-M01");

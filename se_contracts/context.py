@@ -625,19 +625,43 @@ def _build_output_contract(
         object_array_example = json.dumps({"id": input_sample}, ensure_ascii=False, separators=(",", ":"))
         return {
             "required_files": [f"game/src/systems/{slug}/{slug}_system.json"],
-            **({"engine_plugin_id": "godot4-2d",
-                "initial_state_rule": "initial_state 以状态 ID 为键给出默认值；场景提供的字段优先。"}
-               if godot else {}),
+            "initial_state_rule": (
+                "initial_state 以状态 ID 为键给出默认值（场景提供的字段优先），也可额外声明实现内部记忆键"
+                '（不得以 ST_/EVT_/IN_ 开头，如 {"curseLocked": false}）用于跨动作锁定/历史语义；'
+                "when_state/set_state/clamp 可引用 allowed_contract_ids.states 中已声明的状态或上述 initial_state 中声明的内部记忆键，"
+                "严禁新造 ST_/EVT_/IN_ 前缀 ID；states 数组仍只能填 allowed_contract_ids.states 的原始 ID（内部记忆键不要写进 states）；"
+                "同帧事件优先级用 frame_policy 表达。"
+            ),
+            **({"engine_plugin_id": "godot4-2d"} if godot else {}),
             "transitions_rule": (
                 "必须在 *_system.json 中声明 inputs 数组与 transitions 规则表，"
                 "每条规则支持 {on_input?, on_event?, mode?, when_state?, set_state?, clamp?, emit_events?}。"
-                + ("mode 可选：规则写了 mode 时仅匹配带同 mode 的 action。" if godot else
-                   "mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用（建议不写 mode）。")
+                + ("mode 可选：规则写了 mode 时仅匹配带同 mode 的 action，action 不带 mode 时规则照常适用；"
+                   "若需求按 mode 区分不同分支（如未被拆穿/被拆穿、成功/失败），对应规则必须写明 mode，"
+                   "仅通用于所有模式的规则才省略 mode。")
                 + "when_state 值为字面量（严格相等）或操作符对象 {eq,ne,lt,lte,gt,gte,in}（多个操作符需全部满足，in 用数组）。"
                 "set_state 值为字面量或 '+N'/'-N' 增量字符串（可配 clamp）。"
                 "when_state/set_state/clamp 都是以状态 ID 为键的映射对象，严禁写成裸字符串/裸数组，"
                 "完整示例（ID 均取自本任务真实契约，仅示范语法）：" + complete_example + "；"
                 "归零示例：" + reset_example + "。"
+                "规则按声明顺序逐条判定：when_state 读取当前状态（含同一动作前序规则已写入的更新），"
+                "前置条件更严格的规则（如边界/溢出分支）应排在前置更宽的规则之前。"
+                "注意防止同动作级联误触发：若同一 on_input 下存在互斥分支（例如昼夜翻转 DAY→NIGHT 与 NIGHT→DAY），"
+                "前一条规则改写状态后可能立刻满足后一条规则；必须用 mode 或内部守卫键让一次动作只命中互斥分支之一，"
+                "或调整守卫使其互斥，避免一次输入连续迁移两次；确需同动作链式结算（如加值后按新值触发阈值事件）才保留顺序并用守卫防止重复。"
+            ),
+            "frame_policy_rule": (
+                "若需求要求同一结算帧内事件并发优先级（如某事件压制另一事件），"
+                "在 *_system.json 顶层声明 frame_policy，如 "
+                '{"frame_policy": {"break_priority_event": "EVT_<优先事件ID>", "suppressed_on_break": ["EVT_<被压制事件ID>"]}}；'
+                "回放器同一 frame 内若产生 break_priority_event，会压制 suppressed_on_break 中列出的事件。"
+                "frame_policy 只是声明元数据，不替代 when_state/set_state 的合法状态键约束。"
+            ),
+            "contract_grounding_rule": (
+                "确定性预检会核对：本任务负责的每个 input 必须出现在某条规则的 on_input；"
+                "每个 state 必须出现在某条规则的 set_state/when_state/clamp；"
+                "每个 event 必须出现在某条规则的 emit_events（inject_event 只是输入刺激，不算实现产出）。"
+                "任何 owned input/state/event 未被规则覆盖都会被 L2 QA 直接判失败。"
             ),
             "contract_id_array_rule": (
                 "*_system.json 的 inputs / states / events 必须是契约原始 ID 的字符串数组，"
@@ -671,10 +695,15 @@ def _build_output_contract(
         return {
             "required_files": [f"game/assets/art/{slug}/index.yaml"],
             "binary_rule": (
-                "顶层必须使用 items 列表键（不要用 assets 等别名键），列出 2~5 项核心资产（asset_id/req_id/file/kind/size_px/base_frame_id/intent）；"
+                "顶层必须使用 items 列表键（不要用 assets 等别名键）；必须按 requirement.deliverable_spec 与 acceptance_criteria 逐项列全全部核心资产档位"
+                "（不要少列或把多个角色/神态档位合并成单项；例如 4 档状态列 4 项，2 位角色各 3 档神态差分共列 6 项；总文件数不得超过 output_contract.max_files）；"
+                "每项含 asset_id/req_id/file/kind/size_px/base_frame_id/variant/intent；"
                 "items 每项含 base_frame_id（reuse_group 非空时必填）；"
-                "同 reuse_group 内所有资产必须使用完全相同的 base_frame_id（复用组共享基础帧）；"
+                "同 reuse_group 内所有资产必须使用完全相同的 base_frame_id（复用组共享基础帧；即使包含多位角色也共用同一个 base_frame_id 元数据，角色/神态差异通过各自 SVG 图元与 variant/intent 表达，不得拆分 base_frame_id）；"
                 "缺少或组内不一致会导致 L1 ART.REUSE.DECLARED FAIL。"
+                "矢量 SVG 必须为每个资产写出与基础帧一致且可区分的内容：仅允许使用 requirement.global_constraints.color_palette 中声明的精确十六进制色值"
+                "（不得自造色板外颜色，明暗用 fill-opacity/stroke-opacity）；同复用组的每个差分 SVG 必须保留与基础帧相同的核心基础体块几何，"
+                "只在其上叠加/修改眉眼、线条、装饰等神态差异图元，不得多份雷同只改 <title>，也不得丢失基础体块；"
                 "严禁手写 PNG 字节，合规矢量 SVG 由确定性资产合成器按 items 中的精确 size_px 与色板自动落盘。"
             ),
             "path_rule": f"每项 file 必须写相对工程根完整路径，例如 game/assets/art/{slug}/{slug}_01.svg。",
