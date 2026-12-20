@@ -12,7 +12,7 @@ import time
 import urllib.error
 import urllib.request
 from contextlib import nullcontext
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -336,6 +336,59 @@ def resolve_l2_qa_call_settings(qa_config: Optional[Dict[str, Any]]) -> Dict[str
     }
 
 
+def _read_l2_qa_response(resp: Any, *, stream: bool) -> Dict[str, Any]:
+    """将 OpenAI SSE 增量还原为下游审阅、纠正流程使用的 message。"""
+    try:
+        body = resp.read()
+    except IncompleteRead as exc:
+        if not exc.partial:
+            raise
+        body = exc.partial
+
+    # 部分网关忽略 stream，直接返回完整 JSON。
+    if not stream or body.lstrip().startswith(b"{"):
+        return json.loads(body.decode("utf-8"))
+
+    parts: List[str] = []
+    finish_reason = None
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
+        line = line.strip()
+        if not line.startswith(b"data:"):
+            continue
+        data = line[5:].strip()
+        if data == b"[DONE]":
+            break
+        if not data:
+            continue
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            # 断连可能截断最后一个事件。中间事件损坏时不能跳过审阅内容。
+            if index == len(lines) - 1 and parts:
+                break
+            raise
+        if not isinstance(chunk, dict) or "error" in chunk:
+            raise ValueError("L2 QA SSE 返回错误事件")
+        choices = chunk.get("choices")
+        if not choices:  # usage 或心跳
+            continue
+        if not isinstance(choices, list) or not isinstance(choices[0], dict):
+            raise ValueError("L2 QA SSE choices 格式错误")
+        choice = choices[0]
+        delta = choice.get("delta") or {}
+        if not isinstance(delta, dict):
+            raise ValueError("L2 QA SSE delta 格式错误")
+        content = delta.get("content")
+        if isinstance(content, str) and content:
+            parts.append(content)
+        if choice.get("finish_reason"):
+            finish_reason = choice["finish_reason"]
+    if not parts:
+        raise ValueError("L2 QA SSE 缺少审阅内容")
+    return {"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish_reason}]}
+
+
 def _call_l2_qa_model(
     model_name: str,
     *,
@@ -345,6 +398,7 @@ def _call_l2_qa_model(
     timeout_sec: float,
     attempts: int,
     base_sec: float,
+    stream: bool = False,
 ) -> Tuple[Dict[str, Any], int]:
     """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request."""
     use_local_sem = is_loopback_url(api_base)
@@ -357,6 +411,8 @@ def _call_l2_qa_model(
     for attempt_index in range(total_attempts):
         requests_made += 1
         payload: Dict[str, Any] = {"model": model_name, "messages": messages}
+        if stream:
+            payload["stream"] = True
         if with_temp:
             payload["temperature"] = 0.1
         if with_rf:
@@ -370,7 +426,7 @@ def _call_l2_qa_model(
         try:
             with guard:
                 with open_http_request(req, timeout=timeout_sec) as resp:
-                    raw = json.loads(resp.read().decode("utf-8"))
+                    raw = _read_l2_qa_response(resp, stream=stream)
             if not isinstance(raw, dict):
                 raise ValueError("L2 QA 模型响应不是 JSON 对象")
             return raw, requests_made
@@ -1695,6 +1751,7 @@ def run_level2_qa(
         candidate_files=manifest_files,
     )
 
+    stream = cfg.get("stream") is True
     settings = resolve_l2_qa_call_settings(cfg)
     timeout_sec = float(settings["timeout_sec"])
     attempts = int(settings["attempts"])
@@ -1718,7 +1775,7 @@ def run_level2_qa(
             messages=messages,
             timeout_sec=timeout_sec,
             attempts=attempts,
-            base_sec=base_sec,
+            base_sec=base_sec, stream=stream,
         )
     except OrchestratorError as primary_exc:
         logger.warning("L2 QA 主模型调用失败 [task=%s model=%s]: %s", task.task_id, model_name, primary_exc.message)
@@ -1738,7 +1795,7 @@ def run_level2_qa(
                 messages=messages,
                 timeout_sec=timeout_sec,
                 attempts=1,
-                base_sec=base_sec,
+                base_sec=base_sec, stream=stream,
             )
             used_fallback = True
             actual_attempts = int(primary_exc.details.get("attempts", attempts)) + fallback_attempts
@@ -1829,7 +1886,7 @@ def run_level2_qa(
         data, count = _call_l2_qa_model(
             effective_model, api_base=api_base, api_key=api_key,
             messages=[*messages, {"role": "user", "content": correction}],
-            timeout_sec=timeout_sec, attempts=1, base_sec=base_sec,
+            timeout_sec=timeout_sec, attempts=1, base_sec=base_sec, stream=stream,
         )
         actual_attempts += count
     raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]

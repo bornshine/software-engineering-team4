@@ -59,7 +59,21 @@ class TestSysInputRepack(unittest.TestCase):
         self.session.state_events.inputs = [
             template.model_copy(update=dict(req_id=self.task.req_id, id=old, source_text=new))
             for old, new in zip(legacy, req.inputs)]
-        raw = json.dumps(dict(inputs=legacy, transitions=[
+        self._check_candidate_migration(req, legacy)
+
+    def test_candidate_after_handoff_contract_rebuild(self):
+        from se_contracts.contracts_builder import build_state_events_contract
+
+        first, req = self.bundle.system_requirements.stage_deliverables[:2]
+        self.assertEqual(req.req_id, self.task.req_id)
+        first.inputs = req.inputs = ["IN_PRESS", "IN_RELEASE", "se_drive"]
+        self.session.state_events, _ = build_state_events_contract(self.bundle)
+        legacy = ["IN_IN_PRESS_2", "IN_IN_RELEASE_2", "IN_SE_DRIVE_2"]
+        self.assertTrue(set(legacy).isdisjoint(a.id for a in self.session.state_events.inputs))
+        self._check_candidate_migration(req, legacy, already_repacked=True)
+
+    def _check_candidate_migration(self, req, legacy, already_repacked=False):
+        raw = json.dumps(dict(inputs=req.inputs if already_repacked else legacy, transitions=[
             dict(on_input=action) for action in legacy])).encode()
         sha = hashlib.sha256(raw).hexdigest()
         self.old.update(files=[artifact_file(self.path, sha, raw)],

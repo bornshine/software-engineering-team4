@@ -1177,6 +1177,8 @@ def _run_via_external_harness(
                 else f'{replay_cmd} "{scen_file}"'
             )
             sc_errors: List[str] = []
+            # Candidate checks hash the log across two independent replay runs.
+            log_cmd = cmd.replace(str(scen_file), "{scenario_dir}/" + scen_file.name)
             observed_covers: List[str] = []
             exit_code: Optional[int] = None
             try:
@@ -1206,17 +1208,17 @@ def _run_via_external_harness(
                     env=run_env,
                 )
                 exit_code = proc.returncode
-                log_lines.append(f"=== {sc.scenario_id} (exit={exit_code}) ===\nCMD: {cmd}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
+                log_lines.append(f"=== {sc.scenario_id} (exit={exit_code}) ===\nCMD: {log_cmd}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
             except subprocess.TimeoutExpired as exc:
                 outcome = "TIMEOUT"
                 sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩超时 ({timeout_sec}s)")
                 stdout = _timeout_text(exc.stdout)
                 stderr = _timeout_text(exc.stderr)
-                log_lines.append(f"=== {sc.scenario_id} (TIMEOUT {timeout_sec}s) ===\nCMD: {cmd}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+                log_lines.append(f"=== {sc.scenario_id} (TIMEOUT {timeout_sec}s) ===\nCMD: {log_cmd}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
             except OSError as exc:
                 outcome = "START_ERROR"
                 sc_errors.append(f"{sc.scenario_id}: 真实回放测试桩启动失败: {exc}")
-                log_lines.append(f"=== {sc.scenario_id} (ERROR) ===\nCMD: {cmd}\n{exc}")
+                log_lines.append(f"=== {sc.scenario_id} (ERROR) ===\nCMD: {log_cmd}\n{exc}")
             else:
                 if proc.returncode != 0:
                     outcome = "COMMAND_FAILED"

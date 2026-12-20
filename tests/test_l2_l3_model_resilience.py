@@ -11,6 +11,7 @@ import threading
 import time
 import unittest
 from contextlib import closing
+from http.client import IncompleteRead
 from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -172,6 +173,66 @@ class TestL2QAModelResilience(unittest.TestCase):
         cfg.update(overrides)
         return cfg
 
+    def test_stream_partial_body_and_format_repair(self) -> None:
+        def event(delta):
+            return b"data: " + json.dumps(
+                {"choices": [{"delta": delta}]}, ensure_ascii=False
+            ).encode() + b"\r\n\r\n"
+
+        first = _FakeResponse({})
+        first.read = Mock(return_value=event({"content": '{"decision":'}) + b"data: [DONE]\n")
+        body = (
+            b": heartbeat\n\ndata: {\"choices\":[]}\n\n"
+            + event({"reasoning_content": "忽略推理"})
+            + event({"content": '{"decision":"PASS","findings":['})
+            + event({"content": '{"ac_id":"SYS-001-AC1","result":"PASS","evidence":"满足需求"}]}'})
+            + b'data: {"cho'
+        )
+        repaired = _FakeResponse({})
+        repaired.read = Mock(side_effect=IncompleteRead(body))
+        with patch("orchestrator.verifier.level2_qa.open_http_request",
+                   side_effect=[first, repaired]) as request:
+            report = run_level2_qa(
+                self.task, self.ctx, self.l1, self.bundle, self.workdir,
+                changed_files=[self.sys_rel], is_mock_mode=False,
+                qa_config=self._qa_config(stream=True),
+            )
+        self.assertEqual(report.decision, "PASS")
+        self.assertEqual(request.call_count, 2)
+        for call in request.call_args_list:
+            self.assertIs(json.loads(call.args[0].data)["stream"], True)
+
+    def test_non_stream_request_preserves_json_path(self) -> None:
+        from se_contracts.level2_qa import _call_l2_qa_model
+
+        payload = {"choices": [{"message": {"content": "ok"}}]}
+        for options in ({}, {"stream": False}):
+            with self.subTest(options=options), patch(
+                "orchestrator.verifier.level2_qa.open_http_request"
+            ) as request:
+                response = request.return_value.__enter__.return_value
+                response.read.side_effect = IncompleteRead(json.dumps(payload).encode())
+                result = _call_l2_qa_model(
+                    "qa-primary", api_base="https://qa.example/v1", api_key="test",
+                    messages=[], timeout_sec=10, attempts=1, base_sec=0, **options,
+                )
+                self.assertEqual(result, (payload, 1))
+                self.assertNotIn("stream", json.loads(request.call_args.args[0].data))
+
+    def test_stream_done_and_empty_partial(self) -> None:
+        from se_contracts.level2_qa import _read_l2_qa_response
+
+        resp = Mock()
+        resp.read.return_value = (
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n'
+            b'data: [DONE]\n\ndata: {"error":"ignored"}\n'
+        )
+        choice = _read_l2_qa_response(resp, stream=True)["choices"][0]
+        self.assertEqual(choice, {"message": {"content": "ok"}, "finish_reason": "stop"})
+        resp.read.side_effect = IncompleteRead(b"")
+        with self.assertRaises(IncompleteRead):
+            _read_l2_qa_response(resp, stream=True)
+
     def test_timeout_is_bounded_by_max_attempts_and_logged(self) -> None:
         timeouts: list[float] = []
 
@@ -217,6 +278,7 @@ class TestL2QAModelResilience(unittest.TestCase):
 
         def _open(req, *, timeout):
             payload = json.loads(req.data.decode("utf-8"))
+            self.assertIs(payload["stream"], True)
             seen_models.append(payload["model"])
             timeouts.append(timeout)
             if payload["model"] == "qa-primary":
@@ -247,7 +309,7 @@ class TestL2QAModelResilience(unittest.TestCase):
             )
 
         qa_config = self._qa_config(
-            timeout_sec=17, max_attempts=1, fallback_model="qa-backup", api_backoff={"max_retries": 3, "base_sec": 0}
+            stream=True, timeout_sec=17, max_attempts=1, fallback_model="qa-backup", api_backoff={"max_retries": 3, "base_sec": 0}
         )
         with patch("orchestrator.verifier.level2_qa.open_http_request", side_effect=_open):
             report = run_level2_qa(

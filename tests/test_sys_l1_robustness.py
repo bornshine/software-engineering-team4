@@ -144,6 +144,24 @@ def _write_system(work: Path, impl: dict, *, under_game: bool = True) -> Path:
     return path
 
 
+class TestReplayEvidence(unittest.TestCase):
+    def test_independent_replays_have_identical_command_logs(self):
+        from se_contracts.scenario_runner import _run_via_external_harness
+
+        scenario = _scenario()
+        output = json.dumps(dict(passed=True, scenario_id=scenario.scenario_id, covers=scenario.covers))
+        with tempfile.TemporaryDirectory() as tmp, patch("se_contracts.scenario_runner.subprocess.run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = output
+            run.return_value.stderr = ""
+            results = [_run_via_external_harness([scenario], Path(tmp), "replay {scenario_file}")
+                       for _ in range(2)]
+        self.assertTrue(results[0][0])
+        self.assertNotEqual(run.call_args_list[0], run.call_args_list[1])
+        self.assertEqual(results[0], results[1])
+        self.assertIn("scenario-0.json", results[0][-1])
+
+
 class TestObjectArrayInputsTolerance(unittest.TestCase):
     """缺陷 3/4：inputs 为对象数组时不得抛 TypeError。"""
 

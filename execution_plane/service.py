@@ -173,7 +173,7 @@ def _sys_input_ids(ctx):
     return inputs
 
 
-def _normalize_sys_inputs(entries, req_id, inputs, round_no, session=None):
+def _normalize_sys_inputs(entries, req_id, inputs, round_no, session=None, *, bundle=None):
     if inputs is None or not req_id or not isinstance(entries, list):
         return []
     slug = req_id.lower()
@@ -197,6 +197,20 @@ def _normalize_sys_inputs(entries, req_id, inputs, round_no, session=None):
             contract = getattr(session, "state_events", None)
             aliases = {a.id: a.source_text for a in contract.inputs
                        if a.req_id == req_id and a.source_text in inputs and a.id not in inputs} if contract else {}
+            # Standalone restart rebuilds the contract from the handoff and loses
+            # legacy IDs. Replay the old allocator in global requirement order
+            # for stored artifacts only. Current action names take precedence.
+            if bundle is not None and contract:
+                from se_contracts.contracts_builder import _derive_input_id
+                used = set()
+                current = {a.id for a in contract.inputs}
+                for req in bundle.system_requirements.stage_deliverables:
+                    for idx, text in enumerate(req.inputs, 1):
+                        old = _derive_input_id(req.req_id, text, used, idx)
+                        if req.req_id == req_id and text in inputs and old not in current and old not in inputs:
+                            aliases.setdefault(old, text)
+                    if req.req_id == req_id:
+                        break
             transitions = doc.get("transitions")
             migrated = {}
             if aliases and isinstance(transitions, list):
@@ -222,12 +236,12 @@ def _normalize_sys_inputs(entries, req_id, inputs, round_no, session=None):
     return evidence
 
 
-def _normalize_sys_bytes(path, raw, req_id, inputs, round_no, session=None):
+def _normalize_sys_bytes(path, raw, req_id, inputs, round_no, session=None, *, bundle=None):
     try:
         payload = {"path": path, "content": raw.decode("utf-8")}
     except UnicodeDecodeError:
         return raw, []
-    changes = _normalize_sys_inputs([payload], req_id, inputs, round_no, session)
+    changes = _normalize_sys_inputs([payload], req_id, inputs, round_no, session, bundle=bundle)
     return (payload["content"].encode("utf-8") if changes else raw), changes
 
 
@@ -258,7 +272,7 @@ def _normalize_sys_artifact(task, bundle, artifact, blob_store=None, round_no=0,
         return []  # The verifier reports missing or unreadable files.
     if hashlib.sha256(raw).hexdigest() != hashes[path]:
         return []
-    raw, changes = _normalize_sys_bytes(path, raw, task.req_id, inputs, round_no, session)
+    raw, changes = _normalize_sys_bytes(path, raw, task.req_id, inputs, round_no, session, bundle=bundle)
     if changes:
         hashes[path] = hashlib.sha256(raw).hexdigest()
         replacement = artifact_file(path, hashes[path], raw)
