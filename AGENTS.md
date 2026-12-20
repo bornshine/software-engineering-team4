@@ -1,0 +1,163 @@
+# AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
+
+> 最后更新：2026-12-20。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
+
+## 1. 项目是什么
+
+多智能体游戏生成系统（软件工程实践第四组）：输入一个游戏想法，经讨论、编排、执行三层，
+自动产出一个**人能直接上手游玩**的游戏。HTML / Godot 只是载体；机制跑通、测试全绿、
+门禁放行都不算完成——人打开能玩、有反馈、知道怎么赢怎么输、能走到结局，才算完成。
+
+已实证的里程碑：
+
+- **HTML 版已真跑 RELEASED 一次**（2026-12-17，`bornshinenew` 分支，tag `release/v1.0.0`）：
+执行层用真实 API 生产六个包（TECH / M01 / M02 / 联调等），QA-FINAL 真跑通过，
+产物为可玩的 HTML 游戏。这证明执行层单独能出可玩游戏，**不证明 new-SE 整条链**。
+- **Godot 全链路真跑进行中**（2026-12-19 起）：L1 讨论真跑完成、handoff 冻结，
+L2 建图通过，L3 派单生产中（见第 3 节）。尚未 RELEASED，游戏尚不能交付试玩。
+
+## 2. 三层架构与分工
+
+共享底座 `se_contracts/`（契约、模式、场景回放、发布计划）+ `se_llm/`（模型调用），
+三层零跨层导入，只经契约与协议通信。
+
+- **L1 讨论层**（`deliberation/`，入口 `deliberation_app.py`）：决定 What。
+产出 GDD、叙事/美术/音频/程序四张纯需求表、canon、ADR，Step 5 冻结 handoff 交付包。
+零引擎/How 污染，符号（`ST_*/EVT_*/IN_*`）全闭合。契约见
+`docs/layer1_to_orchestrator_contract.md` 与 `docs/deliberation_layer_spec.md`。
+- **L2 编排层**（`orchestrator/`，入口 `app.py`）：把需求翻译成模块 DAG 与任务组，
+按组发 **E1 授权**（E1 是开工令，不是任务表；任务表/handoff 预载），
+负责调度、审计与独立复验（L1 确定性检查 + L2 独立 QA）。**L2 不生产游戏内容**，
+内部生产 Worker 已删除，执行层是必经生产路径。规范见 `docs/orchestrator_layer_spec.md`。
+- **L3 执行层**（`execution_plane/`，入口 `execution_app.py`）：11 个角色
+（程序/叙事/美术/音频四工种生产 + 对应审校 + 分派 + 总合流 QA 等）。
+小包经**总合流器**（`execution_plane/total_merger.py`）增量合入执行层自有总工程，
+QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-protocol/v2`
+（HMAC-SHA256 + 内容寻址 ArtifactBlobStore，spool 共享目录或 HTTP 桥）。
+
+**整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
+
+核心契约（改代码前先理解，细节见 `docs/12_20_l2_l3_audit_remediation.md`、
+`docs/l3_release_hard_gate.md`）：
+
+- **单一事实源**：计划、场景、产物身份、完成定义只有一个依据；
+`acceptance_basis`（v2）绑定逐任务 AC、检查注册表与阈值、批准场景、组规则、
+会话/交接摘要，L3 发布门与最终报告都校验它。
+- **expected_groups 强一致**：正式完成要求 L2 权威计划 + 必需组全量合流；
+空清单、子集、无计划清单不能缩小正式范围。
+- **场景审批**：正式项目首次派发先准备场景并返回 `scenario_approval_required`，
+经 G2 `approve_scenarios`（带 `manifest_sha256` 与 actor）批准后冻结；
+批准场景文件贯穿合流、复验、restore，摘要漂移显式阻断。派发后改需求/验收
+须走新规格版本、重新批准、重新验收。
+- **完成权威回写**：L2 只接受匹配当前验收依据、Git 树、返工代次的 L3 报告；
+L3 RELEASED 后 L2 投影为 RELEASED，返工撤回旧投影。
+- **reject 回执契约**：打回后重投新包、新候选提交、新回执，旧记录留档可查。
+- **发布硬门**：证据齐备才打 tag，绝不先 tag。逐组独立回执、最终 Git 树、
+**真实入口验收**（HTML 用真实浏览器点击观察 `playing → won`；
+Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通过才 RELEASED。
+**mock 证据不得发布**；验收与发布必须用真实 API 证据。
+- **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
+审计记 `auto_approver`，不得冒充人工。
+
+## 3. 当前状态（2026-12-20）
+
+- **主线分支 `new-SE`**；`main` 不直接动（合并须经负责人确认，PR #23 曾 dirty 待处理）。
+`bornshinenew` 为 HTML RELEASED 的历史分支，不再推进。
+- **Godot 全链路**：8 组中 6 组已激活合流（TG-BOOTSTRAP-TECH、TG-M01、TG-M02、
+TG-M03、TG-M04、TG-M06），卡 **TG-M05**（SYS-002 按压时长逻辑与美术产物
+L2 QA 收敛中）；TG-INTEG-RUNTIME 联调组未派；QA-FINAL 未跑，未 RELEASED。
+游戏 `one-click-door-godot` 尚不能交付试玩。
+- **审计整改**（`docs/12_20_l2_l3_remaining_audit.md` → `docs/12_20_l2_l3_audit_remediation.md`）：
+P0（完成权威回写、acceptance_basis、expected_groups、场景单一来源、reject 回执）
+基本闭环；P1（QA-FINAL 状态同步、最终 QA 上下文绑定、默认 execution owner E2E）
+部分完成——单链证明（`tests/test_single_chain_release_e2e.py`）模型层是确定性桩，
+机制通 ≠ 真模型能收敛；**L3-10 预算公平未做**（失败计费、重试预算、roster
+版本审批待定）；L3-11 autorun 异步已做进程内 202，跨重启持久化未做。
+- **全量回归基线不干净**：`python tools/test_gate.py full --jobs 8` 在干净
+`586b1e3` 上为 907 项 / 10 failures / 12 errors / 12 skipped；整合后 913 项，
+失败集为基线真子集、无新增红灯。改代码后至少跑相关定向测试，
+并确认失败集不扩大。
+
+## 4. 协作规矩
+
+- **分支**：所有改动推 `new-SE`；推前先核对远端头，有新提交先整合再推；
+不直接动 `main`。
+- **提交说明三段**：逐项列；未到项；当前卡点与下一步。
+只推已验证的改动，半成品留本地并在说明中标注。
+- **密钥**：只经环境变量注入，绝不进仓库、日志、提交说明。
+⚠️ 已知问题：`orchestrator_runtime.yaml` 含明文 `api_key` 字段随仓库分发，
+待轮换并迁移到 `api_key_env`；在修复前不要再往任何配置文件里写明文密钥。
+- **不绕过**：不改数据库、不锁场景、不降验收标准来维持全绿；
+碰到问题修问题，重大架构/验收标准变更先报负责人。
+- **证据口径**：汇报区分 mock/桩证据与真实 API 证据；
+「组已合流」≠「整链可发布」；虚拟验证不算真跑。
+
+## 5. 模型与计费
+
+- 真实运行用阿里云百炼兼容接口的真实 API。计费顺序：模型免费额度先扣，
+扣完走按量付费，学生代金券抵扣按量费用——**免费额度耗尽的模型可继续用**，
+不必停用（2026-12-20 查账单坐实：券持续抵扣百炼费用）。
+- **停用 `qwen3.7-plus`**：该模型有 20% 优惠与代金券互斥，券抵为 0，
+产生需现金支付的应付，现金余额为 0 时触发欠费停服。同系列模型若出现
+同类现金应付报错，立即停用并留痕。
+- 模型额度耗尽/限流时，立即换同档或更强替代模型并留痕（哪个换哪个、原因），
+不要卡住等、不要降级到弱模型空转。强模型优先用于升级档、审校与 QA，
+以收敛速度为准，不必省 token。
+- 执行层 roster 在执行服务配置中维护（11 角色）；换模型后确认
+执行/审校跨家族，避免同模型自审。
+
+## 6. 怎么跑
+
+依赖：`requirements.txt`（pydantic、PyYAML、websocket-client）。
+
+```bash
+# 一键联调：L3 执行服务 (8081) + L1/L2 Studio 门户 (8080)
+python run_all.py --mock --demo-seed --studio-port 8080 --execution-port 8081
+
+# 分层独立启动
+python deliberation_app.py --mock --port 8765 # L1 讨论层
+python app.py --mock --port 8000 # L2 编排层
+python execution_app.py --execution-template examples/execution/xiyou_v2_full.yaml --port 8081 # L3 执行层
+python studio_app.py --mock --demo-seed --execution-url http://127.0.0.1:8081 --port 8080 # L1+L2 门户
+```
+
+- `--mock` 为离线仿真（零 API Key）；真实运行去掉 `--mock` 并经环境变量注入密钥，
+各层模型配置见 README「模型配置彻底分层」一节。
+- 测试：`python -m unittest discover -s tests -v`（全量）；
+全量门禁对照：`python tools/test_gate.py full --jobs 8`；
+定向示例：`python -m unittest tests.test_single_chain_release_e2e -v`。
+- 真跑全链路：L1 冻结 handoff → L2 建图派单（首次派发先走 G2 场景审批）→
+L3 按组生产合流 → 联调组 → declare_complete → QA-FINAL（真实入口）→
+发布硬门 → RELEASED。发布合同配置见 `docs/l3_release_hard_gate.md`
+（`total_release_contracts` 由运营审批配置，API 请求体不可覆盖）。
+- Godot 本机验证：用 Godot 4.7.x 无头导入并运行主场景
+（`godot --headless --import` 后运行主场景，观察终局状态）；
+导入前删除工程内 `.godot/` 缓存目录，避免跨平台缓存假报错。
+发布入口门实现见 `execution_plane/godot_release_entry.py`，
+HTML 入口门见 `execution_plane/html_release_entry.py`。
+
+## 7. 已知坑
+
+- **SYS 声明式表达力**：系统声明（transitions）表达不了按压时长等连续量时，
+场景作者容易发明需求外数值、生产者猜常量、L2 QA 按真实标准打回，
+三方口径不一致是 TG-M05 长时间不收敛的根源。对策是数值单一事实源约定
+（基线/惩罚/推进公式/mode 分支写进三方提示词）；数值接地校验尚未做。
+- **场景审批是新人工关口**：自动化脚本不适配 G2 `approve_scenarios`
+会被 `scenario_approval_required` 拦住派发，续跑脚本先适配再跑。
+- **单链证明用模型桩**：`test_single_chain_release_e2e` 的模型层是确定性桩，
+只证明管线配合，不证明真模型收敛；且该测试写死要求真实 Edge，
+无 Edge 的机器上会跳过/报错（Windows+Edge 上跑通）。
+- **npm 回放 stdout 污染**：`npm run replay` 的 banner 会污染 JSON 输出，
+回放/构建命令须带 `--silent`（或注入 `npm_config_loglevel=silent`）。
+- **浏览器门前置条件**：HTML 真实入口验收需要本机 Chrome/Chromium/Edge
+（运营配置 `browser_executable` 指定路径）与 `websocket-client`；
+root 环境跑 Chrome 需 `--no-sandbox`。配置/浏览器缺失会阻止正式发布，
+这是设计行为，不要绕过。
+- **Godot 独立回放协议**：Godot 实际 CLI 构建与冒烟能执行，
+但独立回放因 stdout 未满足单一 JSON 对象协议被拒绝；
+Godot 正式发布限制继续生效，真实入口证据齐备前只出内部构建。
+- **引擎生成件归属**：Godot 生成的 `.godot/`、`.import`、`.uid` 等文件
+在合流归因时须按生成件处理，否则发布证据校验会报无归因候选变更。
+- **预算预留**：预算上限/预留会卡派单且打回不释放，调预算前先确认
+是真超支还是预留口径问题（L3-10 未做，见第 3 节）。
