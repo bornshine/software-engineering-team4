@@ -446,6 +446,8 @@ class StandaloneExecutionRuntime:
             release_contracts=self.config.get("total_release_contracts"),
             release_plan_provider=lambda project, spec: self.service.release_plan(project, spec),
             require_published_plan=True,
+            check_config_provider=lambda session, bundle: build_project_check_config(
+                session, bundle, self.config, self.base_dir),
         )
 
     def _total_qa_config(self, *args, **kwargs) -> Dict[str, Any]:

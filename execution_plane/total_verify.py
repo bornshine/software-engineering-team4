@@ -851,6 +851,7 @@ def verify_package(
     manifest_payload: Optional[Dict[str, Any]] = None,
     remove_paths: Optional[Sequence[str]] = None,
     synthetic_context: bool = False,
+    approved_scenarios: Optional[Dict[str, Any]] = None,
 ) -> VerifyOutcome:
     """Land one package on an isolated worktree of total head and verify it.
 
@@ -886,6 +887,7 @@ def verify_package(
                 qa_config=qa_config, blob_store=blob_store,
                 manifest_payload=manifest_payload, remove_paths=remove_paths,
                 is_mock=is_mock, outcome=outcome,
+                approved_scenarios=approved_scenarios,
             )
         except IntegrationError as exc:
             if exc.code in MACHINE_FAILURE_CODES:
@@ -940,6 +942,7 @@ def _verify_in_worktree(
     remove_paths: Optional[Sequence[str]],
     is_mock: bool,
     outcome: VerifyOutcome,
+    approved_scenarios: Optional[Dict[str, Any]] = None,
 ) -> None:
     group_id = str(group_entry.get("group_id") or "")
     group_kind = str(group_entry.get("group_kind") or "production").lower()
@@ -1007,9 +1010,15 @@ def _verify_in_worktree(
     _validate_bindings(artifacts, group_entry)
 
     # 2b. Lock independent QA scenarios for SYS tasks (managed outputs).
-    authored_scenarios = _ensure_scenarios(
-        workdir, session, bundle, group_entry, is_mock=is_mock, qa_config=qa_config
-    )
+    if approved_scenarios is None:
+        authored_scenarios = _ensure_scenarios(
+            workdir, session, bundle, group_entry, is_mock=is_mock, qa_config=qa_config)
+    else:
+        from se_contracts.release_plan import stage_approved_scenarios
+        authored_scenarios = stage_approved_scenarios(
+            workdir, approved_scenarios,
+            [task.req_id for tid, task in session.tasks.items()
+             if tid in expected_ids and task.kind == TaskKind.SYS and task.req_id])
     for rel in authored_scenarios:
         fp = workdir / rel
         if fp.is_file():

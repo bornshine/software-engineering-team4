@@ -7,22 +7,20 @@
 plan 内容，故 ``plan_sha256`` 天然覆盖它，任一判据变更都会改变 plan_sha，
 旧取证/旧报告无法冒充新判据下的完成。
 
-旧计划兼容策略：basis 上线前已落盘的计划 acceptance 只有
-``{engine, handoff_sha256, scenarios}`` 三键，``validate_published_plan``
-仍接受（在途项目不因升级被 409 卡死），消费者以
-``acceptance_basis_sha256=None`` / ``legacy_plan=True`` 显式记录其为旧口径，
-不得把缺失 basis 当作已绑定。只要 acceptance 带 basis（或 basis_sha）任一
-字段，就必须两字段齐全且内部一致、与组规则/引擎/handoff 对齐，否则拒绝；
-新 ``publish_plan`` 永远写 basis，不再产生旧口径计划。
+正式验收要求 v2 basis，其中包含 L2 实际批准的场景内容、摘要、版本及审批记录。
+诊断读取仍兼容 v1 basis 与没有 basis 的历史计划。
 """
 from copy import copy, deepcopy
+from hashlib import sha256
+from pathlib import Path
 
 from .check_registry import CHECK_VERSION
-from .hashing import stable_json_sha256
+from .hashing import compute_file_sha256, stable_json_sha256
 from .schemas import OrchestratorError, TaskKind, TaskRecord
 from .write_scope import get_scenario_dir
 
 ACCEPTANCE_BASIS_SCHEMA_VERSION = "acceptance-basis/v1"
+FROZEN_BASIS_SCHEMA_VERSION = "acceptance-basis/v2"
 
 RUNTIME_TASK_ID = "INTEG-RUNTIME"
 RUNTIME_GROUP_ID = "TG-INTEG-RUNTIME"
@@ -111,7 +109,7 @@ def _group_rules(groups):
 
 
 def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
-                           check_config_error=None):
+                           check_config_error=None, scenario_approval=None):
     """冻结「什么算完成」的判据摘要（可得范围内，缺失项显式标注来源）。
 
     - 检查注册表：check_config 在场时绑定 registry_version/registry_sha256/
@@ -183,7 +181,7 @@ def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
         ]
         scenario_source = "session_tasks"
     scenarios = {
-        "mode": "approved-by-plan",
+        "mode": "frozen" if scenario_approval is not None else "approved-by-plan",
         "source": scenario_source,
         "sources": scenario_sources,
     }
@@ -212,8 +210,9 @@ def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
         if check_config_error:
             check_registry["unavailable_reason"] = str(check_config_error)[:300]
 
-    return {
-        "schema_version": ACCEPTANCE_BASIS_SCHEMA_VERSION,
+    basis = {
+        "schema_version": (FROZEN_BASIS_SCHEMA_VERSION if scenario_approval is not None
+                           else ACCEPTANCE_BASIS_SCHEMA_VERSION),
         "engine": session.tech_profile.engine_plugin_id,
         "handoff_sha256": session.canonical_sha256,
         "check_registry": check_registry,
@@ -221,6 +220,77 @@ def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
         "scenarios": scenarios,
         "group_rules": _group_rules(groups),
     }
+    if scenario_approval is not None:
+        basis["scenario_approval"] = deepcopy(scenario_approval)
+        basis["bundle_sha256"] = stable_json_sha256(bundle.model_dump(mode="json", exclude={"source_dir"}))
+        basis["session"] = {"project_id": session.project_id, "spec_version": session.spec_version}
+        basis["check_registry"]["checks_sha256"] = stable_json_sha256(check_config["checks"])
+        for entry in task_entries:
+            policy = next((group.get("item_policies", {}).get(entry["task_id"])
+                           for group in groups.values() if entry["task_id"] in group["task_ids"]), None)
+            entry["output_policy_sha256"] = stable_json_sha256(policy)
+        task_acceptance["sha256"] = stable_json_sha256(
+            {k: v for k, v in task_acceptance.items() if k != "sha256"})
+    return basis
+
+
+def approved_scenario_files(plan):
+    """Return the frozen scenario manifest, or None for an unapproved plan."""
+    if not isinstance(plan, dict):
+        return None
+    acceptance = plan.get("acceptance") or {}
+    basis = acceptance.get("acceptance_basis")
+    if (not isinstance(basis, dict) or basis.get("schema_version") != FROZEN_BASIS_SCHEMA_VERSION
+            or acceptance.get("scenarios") != "frozen"
+            or not acceptance.get("acceptance_basis_sha256")
+            or acceptance["acceptance_basis_sha256"] != acceptance_basis_sha256(basis)
+            or plan.get("plan_sha256") != stable_json_sha256(
+                {k: v for k, v in plan.items() if k != "plan_sha256"})):
+        return None
+    approval = basis.get("scenario_approval") or {}
+    files = approval.get("files")
+    if (approval.get("version") != plan.get("plan_version") or not approval.get("approved_by")
+            or not isinstance(files, dict)
+            or approval.get("manifest_sha256") != stable_json_sha256(files)):
+        return None
+    expected = {f"{get_scenario_dir(entry['req_id'])}index.yaml"
+                for entry in (basis.get("task_acceptance") or {}).get("tasks", [])
+                if entry.get("kind") == "SYS" and entry.get("req_id")}
+    if set(files) != expected:
+        return None
+    for file in files.values():
+        if (not isinstance(file, dict) or not isinstance(file.get("content"), str)
+                or sha256(file["content"].encode("utf-8")).hexdigest() != file.get("sha256")):
+            return None
+    return files
+
+
+def require_frozen_context(plan, session, bundle):
+    files = approved_scenario_files(plan)
+    if files is None:
+        raise OrchestratorError("ERR_ACCEPTANCE_BASIS_UNAPPROVED", "缺少 L2 批准的验收场景版本。")
+    validate_published_plan(session, plan)
+    basis = plan["acceptance"]["acceptance_basis"]
+    if (basis["session"] != {"project_id": session.project_id, "spec_version": session.spec_version}
+            or basis["bundle_sha256"] != stable_json_sha256(
+                bundle.model_dump(mode="json", exclude={"source_dir"}))):
+        raise OrchestratorError("ERR_ACCEPTANCE_CONTEXT_DRIFT", "验收会话或交接包与发布计划不一致。")
+    return files
+
+
+def stage_approved_scenarios(root, files, req_ids):
+    paths = []
+    for req_id in sorted(set(req_ids)):
+        rel = f"{get_scenario_dir(req_id)}index.yaml"
+        if rel not in files:
+            raise OrchestratorError("ERR_ACCEPTANCE_SCENARIO_MISSING", f"缺少已批准场景 {rel}。")
+        target = Path(root) / rel
+        if target.is_file() and compute_file_sha256(target) != files[rel]["sha256"]:
+            raise OrchestratorError("ERR_ACCEPTANCE_SCENARIO_DRIFT", f"验收场景与已批准内容不符 {rel}。")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(files[rel]["content"].encode("utf-8"))
+        paths.append(rel)
+    return paths
 
 
 def acceptance_basis_sha256(basis):
@@ -252,16 +322,17 @@ def published_acceptance_evidence(published_plan):
         "check_registry_version": registry.get("registry_version"),
         "check_config_sha256": registry.get("check_config_sha256"),
         "task_acceptance_sha256": ((basis or {}).get("task_acceptance") or {}).get("sha256"),
-        "scenarios_sha256": ((basis or {}).get("scenarios") or {}).get("sha256"),
+        "scenarios_sha256": (((basis or {}).get("scenario_approval") or {}).get("manifest_sha256")
+                             or ((basis or {}).get("scenarios") or {}).get("sha256")),
         "group_rules_sha256": ((basis or {}).get("group_rules") or {}).get("sha256"),
     }
 
 
 def publish_plan(session, plan, *, bundle=None, check_config=None,
-                 check_config_error=None):
+                 check_config_error=None, scenario_approval=None):
     basis = build_acceptance_basis(
         session, plan["groups"], bundle=bundle, check_config=check_config,
-        check_config_error=check_config_error)
+        check_config_error=check_config_error, scenario_approval=scenario_approval)
     content = {
         "schema_version": "release-plan/v1",
         "project_id": session.project_id, "spec_version": session.spec_version,
@@ -269,7 +340,7 @@ def publish_plan(session, plan, *, bundle=None, check_config=None,
         "task_edges": deepcopy(plan["task_edges"]),
         "acceptance": {"engine": session.tech_profile.engine_plugin_id,
                        "handoff_sha256": session.canonical_sha256,
-                       "scenarios": "approved-by-plan",
+                       "scenarios": "frozen" if scenario_approval is not None else "approved-by-plan",
                        "acceptance_basis": basis,
                        "acceptance_basis_sha256": acceptance_basis_sha256(basis)},
     }
@@ -450,6 +521,9 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
         return True  # 旧计划兼容（见模块 docstring），basis 缺失由消费者显式记录。
     if set(acceptance) != {*base, "acceptance_basis", "acceptance_basis_sha256"}:
         return False
+    frozen = acceptance.get("scenarios") == "frozen"
+    if frozen:
+        base["scenarios"] = "frozen"
     if any(acceptance.get(k) != v for k, v in base.items()):
         return False
     basis = acceptance.get("acceptance_basis")
@@ -457,7 +531,8 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
         return False
     if acceptance.get("acceptance_basis_sha256") != acceptance_basis_sha256(basis):
         return False
-    if (basis.get("schema_version") != ACCEPTANCE_BASIS_SCHEMA_VERSION
+    schema = FROZEN_BASIS_SCHEMA_VERSION if frozen else ACCEPTANCE_BASIS_SCHEMA_VERSION
+    if (basis.get("schema_version") != schema
             or basis.get("engine") != base["engine"]
             or basis.get("handoff_sha256") != base["handoff_sha256"]):
         return False
@@ -475,7 +550,7 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
                 {k: v for k, v in task_acceptance.items() if k != "sha256"})):
         return False
     scenarios = basis.get("scenarios") or {}
-    if (scenarios.get("mode") != "approved-by-plan"
+    if (scenarios.get("mode") != base["scenarios"]
             or scenarios.get("sha256") != stable_json_sha256(
                 {k: v for k, v in scenarios.items() if k != "sha256"})):
         return False
@@ -485,9 +560,16 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
     if registry.get("source") == "project_check_config" and not (
             registry.get("check_config_sha256") and registry.get("registry_version")):
         return False
-    if bundle is not None or check_config is not None:
+    if frozen and (approved_scenario_files(plan) is None or registry.get("source") != "project_check_config"):
+        return False
+    if frozen and bundle is not None and basis.get("bundle_sha256") != stable_json_sha256(
+            bundle.model_dump(mode="json", exclude={"source_dir"})):
+        return False
+    if (not frozen and (bundle is not None or check_config is not None)) or (
+            frozen and bundle is not None and check_config is not None):
         expected = build_acceptance_basis(
-            session, groups, bundle=bundle, check_config=check_config)
+            session, groups, bundle=bundle, check_config=check_config,
+            scenario_approval=basis.get("scenario_approval") if frozen else None)
         if basis != expected:
             return False
     return True

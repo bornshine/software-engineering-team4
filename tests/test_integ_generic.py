@@ -27,10 +27,8 @@ from execution_plane.integ_runtime import (
     system_declarations_for,
     write_scope_for,
 )
-from execution_plane.release_evidence import build_candidate_receipt
 from execution_plane.total_merger import TotalMerger, scenario_replay_outcomes
-from execution_plane.total_verify import head_tree, main_head, run_git
-from se_contracts.hashing import compute_file_sha256, stable_json_sha256
+from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import IntegrationError
 from se_contracts.release_plan import (
     GODOT_RUNTIME_SCOPE,
@@ -256,7 +254,7 @@ class TestScenarioApprovedByPlan(unittest.TestCase):
             published, contract_plan_sha256="b" * 64, scenario_files={}))
         self.assertIsNone(scenario_approval_binding(None, scenario_files={}))
 
-    def test_receipt_and_gate_with_authored_scenarios(self):
+    def test_old_plan_cannot_approve_scenarios_written_during_merge(self):
         published = self._published()
         manifest = {"authorization_id": "boot-approval",
                     "graph_sha256": published["plan_sha256"]}
@@ -283,62 +281,13 @@ class TestScenarioApprovedByPlan(unittest.TestCase):
             merger._ensure_integration("p", "v1")
             git = merger._git("p", "v1")
             repo = git.repo_dir
-            base = main_head(git)
-            main_js = repo / "game/src/main.js"
-            main_js.parent.mkdir(parents=True, exist_ok=True)
-            main_js.write_text("export const x = 1;\n", encoding="utf-8")
-            scenario = repo / "game/tests/scenarios/sys-101/case.json"
-            scenario.parent.mkdir(parents=True, exist_ok=True)
-            scenario.write_text('{"scenario_id": "S1"}\n', encoding="utf-8")
-            run_git(git, ["add", "--", "game"])
-            run_git(git, ["commit", "-m", "BOOT"])
-            commit = main_head(git)
-            files = [{"path": "game/src/main.js",
-                      "sha256": compute_file_sha256(main_js)}]
-            artifacts = {"TECH-001": {"version": 1, "files": files}}
-            auth = {**manifest, "manifest_sha256": stable_json_sha256(manifest)}
-            entry = {"release_authorization": auth}
-            row = {"project_id": "p", "spec_version": "v1", "group_id": "BOOT",
-                   "package_sha256": stable_json_sha256(artifacts),
-                   "candidate_id": "boot-candidate", "candidate_commit": commit,
-                   "integration_base": base,
-                   "candidate_tree": head_tree(git, commit), "status": "MERGED",
-                   "payload": {"group_entry": entry, "artifacts": artifacts}}
-            outcome = NS(
-                candidate_commit=commit, integration_base=base,
-                candidate_tree=row["candidate_tree"],
-                managed_outputs=["game/tests/scenarios/sys-101/case.json"],
-                tree_files={
-                    "game/src/main.js": files[0]["sha256"],
-                    "game/tests/scenarios/sys-101/case.json":
-                        compute_file_sha256(scenario)},
-                verification=[{"result": "PASS"}])
+            scenario = git.repo_dir / "game/tests/scenarios/sys-101/index.yaml"
+            scenario.parent.mkdir(parents=True)
+            scenario.write_text("scenarios: []", encoding="utf-8")
             release_contract = merger._release_contract("p", "v1")
-            effective, binding, actual = merger._effective_scenario_contract(
-                "p", "v1", git, commit, release_contract)
-            self.assertIsNotNone(binding)
-            self.assertEqual(
-                list(actual), ["game/tests/scenarios/sys-101/case.json"])
-            proof = build_candidate_receipt(
-                git, row, outcome, entry, artifacts, [], {},
-                contract=effective)
-            proof = merger._bind_receipt_scenario(
-                proof, release_contract, binding, actual)
-            self.assertEqual(proof["release_binding"], release_contract.identity)
-            self.assertEqual(proof["scenario_approval"]["scenario_files"], actual)
-            row["receipt"] = {"release_receipt": proof, "verification_mode": "real"}
-            merger.store.insert_package(row)
-            _, gate = merger._release_gate("p", "v1", git, commit,
-                                           engine="html5-web")
-            self.assertEqual(
-                gate["scenario_approval"]["scenario_files"], actual)
-            # 合流后改场景 -> 发布门拦截
-            scenario.write_text('{"scenario_id": "tampered"}\n', encoding="utf-8")
-            run_git(git, ["add", "--", "game"])
-            run_git(git, ["commit", "-m", "tamper"])
-            with self.assertRaises(IntegrationError):
-                merger._release_gate("p", "v1", git, main_head(git),
-                                     engine="html5-web")
+            with self.assertRaises(IntegrationError) as error:
+                merger._effective_scenario_contract("p", "v1", release_contract)
+            self.assertEqual(error.exception.evidence["reason"], "approved_scenarios_missing")
 
 
 class TestMachineFailureRetry(unittest.TestCase):

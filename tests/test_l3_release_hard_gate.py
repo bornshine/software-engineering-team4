@@ -1,6 +1,9 @@
 """Release proof tests use disposable Git repos and a real local browser."""
 
+from hashlib import sha256
+import json
 from pathlib import Path
+import sys
 import threading
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -10,7 +13,8 @@ from uuid import uuid4
 
 from execution_plane.server import ExecutionHTTPServer, StandaloneExecutionRuntime
 from orchestrator.engine import OrchestratorEngine
-from se_contracts.schemas import OrchestratorError
+from orchestrator.execution_channel import InMemoryExecutionChannel
+from se_contracts.schemas import Level2Report, OrchestratorError, ProjectState
 
 from execution_plane.html_release_entry import _browser_executable, run_html_entry
 from execution_plane.integ_runtime import static_violations, system_declarations_for
@@ -23,11 +27,11 @@ from execution_plane.release_evidence import (
     verify_scenario_binding,
 )
 from execution_plane.total_merger import TotalMerger
-from execution_plane.total_verify import ensure_bundle, ensure_session, head_tree, main_head, run_git
+from execution_plane.total_verify import ensure_bundle, ensure_session, ensure_task, head_tree, main_head, run_git
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
-from se_contracts.release_plan import validate_published_plan
+from se_contracts.release_plan import approved_scenario_files, publish_plan, require_frozen_context, validate_published_plan
+from se_contracts.scenario_runner import author_scenarios_for_sys
 from se_contracts.integration import IntegrationError, QaFinalReport
-from se_contracts.schemas import CheckEvidenceRecord, Level1Report, Level2Report
 
 
 PROJECT = "release-fixture"
@@ -63,6 +67,28 @@ class ReleaseHistoryTest(unittest.TestCase):
         self.repo = self.git.repo_dir
         self.contract = self.merger._release_contract(PROJECT, SPEC)
 
+    def _freeze_plan(self):
+        session, _ = ensure_session(PROJECT, SPEC, None)
+        session.tech_profile.engine_plugin_id = "html5-web"
+        session.tech_profile.engine_selection_source = "explicit_request"
+        ensure_task(session, "QA-FINAL")
+        for gid in self.plan["groups"]:
+            ensure_task(session, f"TECH-{gid}")
+        bundle, _ = ensure_bundle(PROJECT, SPEC, None, session)
+        groups = {gid: {"group_id": gid, "required": gid == "BOOT", "task_ids": [f"TECH-{gid}"], "depends_on": []}
+                  for gid in self.plan["groups"]}
+        approval = {"version": 1, "approved_by": "fixture", "files": {},
+                    "manifest_sha256": stable_json_sha256({})}
+        plan = publish_plan(session, {"revision_seq": 1, "groups": groups,
+                                      "task_edges": {tid: list(task.depends_on)
+                                                     for tid, task in session.tasks.items()}},
+                            bundle=bundle, scenario_approval=approval,
+                            check_config={"config_sha256": "b" * 64, "registry_version": "fixture", "checks": []})
+        self.plan.update(published_plan=plan, groups=groups, graph_sha256=plan["plan_sha256"])
+        self.merger.release_contracts[0]["plan_sha256"] = plan["plan_sha256"]
+        self.contract = self.merger._release_contract(PROJECT, SPEC)
+        return session, bundle
+
     def _commit_package(self, group, text, base_sha=None, previous=None, html=False,
                         managed=None):
         base = main_head(self.git)
@@ -86,7 +112,7 @@ class ReleaseHistoryTest(unittest.TestCase):
         run_git(self.git, ["commit", "-m", group])
         commit = main_head(self.git)
         sha = compute_file_sha256(path)
-        manifest = {"authorization_id": group + "-approval", "graph_sha256": GRAPH}
+        manifest = {"authorization_id": group + "-approval", "graph_sha256": self.plan["graph_sha256"]}
         self.plan.setdefault("dispatched", {})[group] = {"manifest": manifest}
         auth = {**manifest, "manifest_sha256": stable_json_sha256(manifest)}
         entry = {"release_authorization": auth}
@@ -101,10 +127,15 @@ class ReleaseHistoryTest(unittest.TestCase):
             candidate_commit=commit, integration_base=base, candidate_tree=row["candidate_tree"],
             managed_outputs=list(managed), tree_files=tree_files,
             verification=[{"result": "PASS"}],
+            l1_reports={f"TECH-{group}": {"passed": True}},
+            l2_reports={f"TECH-{group}": {"decision": "PASS"}},
         )
         proof = build_candidate_receipt(self.git, row, outcome, entry, artifacts, [],
                                         previous or {}, contract=self.contract)
-        row["receipt"] = {"release_receipt": proof, "verification_mode": "real"}
+        if self.plan.get("published_plan"):
+            self.merger._bind_acceptance_receipt(proof, self.contract, PROJECT, SPEC, outcome)
+        row["receipt"] = {"release_receipt": proof, "verification_mode": "real",
+                          "l1_reports": outcome.l1_reports, "l2_reports": outcome.l2_reports}
         self.merger.store.insert_package(row)
         return row, sha
 
@@ -166,6 +197,7 @@ class ReleaseHistoryTest(unittest.TestCase):
         self.assertEqual(error.exception.evidence["reason"], "release_required_output_missing")
 
     def test_failed_optional_is_rolled_back_with_receipt(self):
+        self._freeze_plan()
         boot, sha = self._commit_package("BOOT", "first")
         option, _ = self._commit_package("OPTIONAL", "second", sha, {PATH: {"group_id": "BOOT"}})
         self.merger.store.update_package(PROJECT, SPEC, "OPTIONAL", option["package_sha256"],
@@ -181,6 +213,7 @@ class ReleaseHistoryTest(unittest.TestCase):
         self.assertNotEqual(boot["candidate_commit"], head)
 
     def test_accept_rejects_qa_without_real_entry_before_any_tag(self):
+        self._freeze_plan()
         self._commit_package("BOOT", "first")
         head = main_head(self.git)
         tree = head_tree(self.git, head)
@@ -194,14 +227,14 @@ class ReleaseHistoryTest(unittest.TestCase):
         self.assertEqual(run_git(self.git, ["tag", "--list"]), "")
 
     def test_audit_backfill_reverifies_original_authorization(self):
+        session, bundle = self._freeze_plan()
         row, sha = self._commit_package("BOOT", "first")
         commit = row["candidate_commit"]
         self.merger.release_contracts[0]["audit_backfill"] = {commit: "backfill-approval"}
         contract = self.merger._release_contract(PROJECT, SPEC)
-        manifest = {"authorization_id": "source-authorization", "revision_seq": 1, "graph_sha256": GRAPH}
+        manifest = {"authorization_id": "source-authorization", "revision_seq": 1,
+                    "graph_sha256": self.plan["graph_sha256"]}
         self.plan["dispatched"] = {"BOOT": {"manifest": manifest}}
-        session, _ = ensure_session(PROJECT, SPEC, None)
-        bundle, _ = ensure_bundle(PROJECT, SPEC, None, session)
         payload = row["payload"]
         payload["session"] = session.model_dump(mode="json")
         payload["bundle"] = bundle.model_dump(mode="json")
@@ -215,6 +248,8 @@ class ReleaseHistoryTest(unittest.TestCase):
         payload["group_entry"]["release_authorization"]["manifest_sha256"] = stable_json_sha256(manifest)
         self.merger.store.update_package(PROJECT, SPEC, "BOOT", row["package_sha256"], payload=payload)
         verified = SimpleNamespace(verdict="TECH_ACCEPTED", verification_mode="real", candidate_commit=commit,
+                                   l1_reports={"TECH-BOOT": {"passed": True}},
+                                   l2_reports={"TECH-BOOT": {"decision": "PASS"}},
                                    verification=[{"check_id": "fixture-recheck", "result": "PASS"}])
         with patch("execution_plane.total_merger.verify_package", return_value=verified) as reverify:
             self.merger._backfill_release_receipts(PROJECT, SPEC, contract, session, bundle, {"model": "fixture"})
@@ -235,34 +270,105 @@ class ReleaseHistoryTest(unittest.TestCase):
             self.merger._release_gate(PROJECT, SPEC, self.git, head)
         self.assertEqual(error.exception.evidence["reason"], "release_plan_changed")
 
+    def test_formal_paths_reject_missing_basis_and_stale_qa_inputs(self):
+        self.merger.require_published_plan = True
+        self.merger.qa_config = {"model": "fixture-review", "mode": "real"}
+        with self.assertRaises(IntegrationError):
+            self.merger.set_expected_groups(PROJECT, SPEC, ["BOOT", "OPTIONAL"])
+        with self.assertRaises(IntegrationError) as error:
+            self.merger.declare_complete(PROJECT, SPEC, declared_by="fixture")
+        self.assertIn("APPROVED_ACCEPTANCE_BASIS_REQUIRED", error.exception.evidence["blockers"])
+
+        session, bundle = self._freeze_plan()
+        with self.assertRaises(IntegrationError) as error:
+            self.merger._frozen_scenarios(PROJECT, SPEC, session, bundle, True)
+        self.assertEqual(error.exception.evidence["reason"], "synthetic_context")
+        stale = session.model_copy(update={"canonical_sha256": "a" * 64})
+        with self.assertRaises(IntegrationError):
+            self.merger._frozen_scenarios(PROJECT, SPEC, stale, bundle, False)
+        self.merger.check_config_provider = lambda *_: {"config_sha256": "drifted"}
+        with self.assertRaises(IntegrationError) as error:
+            self.merger._frozen_scenarios(PROJECT, SPEC, session, bundle, False)
+        self.assertEqual(error.exception.evidence["reason"], "check_config_drift")
+
     def test_real_html_qa_binds_history_and_checks_before_tag(self):
         try:
             _browser_executable(None)
         except RuntimeError as exc:
             self.skipTest(str(exc))
-        self._commit_package("BOOT", ENTRY, html=True)
+        session, bundle = self._freeze_plan()
         self.merger.qa_config = {"model": "fixture-review", "mode": "real"}
-        session, _ = ensure_session(PROJECT, SPEC, None)
-        session.tech_profile.engine_plugin_id = "html5-web"
-        session.tech_profile.engine_selection_source = "explicit_request"
-        bundle, _ = ensure_bundle(PROJECT, SPEC, None, session)
-        self.merger.declare_complete(PROJECT, SPEC, declared_by="fixture")
-        smoke = CheckEvidenceRecord(check_id="INTEG.BUILD.SMOKE", result="PASS", run_mode="REAL")
+        self.merger.require_published_plan = True
+        session.tech_profile.runtime_harness = {
+            "build": f'"{sys.executable}" -c "from pathlib import Path; assert Path(\'src/main.js\').is_file()"',
+            "smoke": f'"{sys.executable}" -c "from pathlib import Path; assert \'#go\' in Path(\'src/main.js\').read_text()"',
+            "perf_probe": f'"{sys.executable}" -c "from time import perf_counter; assert perf_counter() > 0"',
+            "save_load_roundtrip": f'"{sys.executable}" -c "import json; assert json.loads(json.dumps([1])) == [1]"',
+        }
+        manifest = {"authorization_id": "fixture-boot", "graph_sha256": self.plan["graph_sha256"]}
+        self.plan["dispatched"] = {"BOOT": {"manifest": manifest}}
+        entry = {"group_id": "BOOT", "group_kind": "bootstrap", "task_ids": ["TECH-BOOT"],
+                 "release_authorization": {**manifest, "manifest_sha256": stable_json_sha256(manifest)}}
+        review = Level2Report(decision="PASS", reviewer_model="fixture-review")
+
+        def merge(version):
+            contents = {PATH: ENTRY + "\n" + ("// Local interactive entry.\n" * 20) + str(version) + ";",
+                        "game/index.html": INDEX,
+                        "game/package.json": json.dumps({"type": "module", "scripts": {
+                            "build": session.tech_profile.runtime_harness["build"],
+                            "test": session.tech_profile.runtime_harness["smoke"]}})}
+            files = [{"path": path, "text": value, "sha256": sha256(value.encode()).hexdigest()}
+                     for path, value in contents.items()]
+            artifacts = {"TECH-BOOT": {"version": version, "files": files}}
+            digest = stable_json_sha256(artifacts)
+            self.merger.submit_package(PROJECT, SPEC, "BOOT", digest, f"fixture-{version}",
+                                       group_entry=entry, artifacts=artifacts, session=session, bundle=bundle)
+            receipt = self.merger.run_merge(PROJECT, SPEC, "BOOT", digest)
+            self.assertEqual(receipt.verdict, "TECH_ACCEPTED", receipt.model_dump())
+            return receipt
+
         with (
-            patch("execution_plane.total_merger.run_level1_checks", return_value=Level1Report(passed=True)),
-            patch("execution_plane.total_merger.run_level2_qa",
-                  return_value=Level2Report(decision="PASS", reviewer_model="fixture-review")),
-            patch.object(self.merger._manager, "run_build_and_smoke", return_value=(True, smoke, None)),
+            patch("execution_plane.total_verify.run_level2_qa", return_value=review),
+            patch("execution_plane.total_merger.run_level2_qa", return_value=review),
         ):
+            first = merge(1)
+            self.merger.declare_complete(PROJECT, SPEC, declared_by="fixture")
+            before = self.merger.run_qa_final(PROJECT, SPEC, session=session, bundle=bundle)
+            self.assertTrue(before.release_eligible, before.model_dump())
+            self.merger.reject_total(PROJECT, SPEC, rejected_by="fixture", reason="revision needed")
+            self.plan["dispatched"]["BOOT"]["revoked_deliveries"] = [
+                {"package_sha256": first.package_sha256}]
+            with self.assertRaises(IntegrationError):
+                self.merger.run_merge(PROJECT, SPEC, "BOOT", first.package_sha256)
+            second = merge(2)
+            self.assertNotEqual(first.candidate_commit, second.candidate_commit)
+            self.merger.declare_complete(PROJECT, SPEC, declared_by="fixture")
             report = self.merger.run_qa_final(PROJECT, SPEC, session=session, bundle=bundle)
+        self.assertGreater(report.rework_generation, before.rework_generation)
         self.assertTrue(report.release_eligible, report.model_dump())
         self.assertEqual(run_git(self.git, ["tag", "--list"]), "")
-        with patch("execution_plane.total_merger.create_verified_tag") as tag:
-            final = self.merger.accept_total(PROJECT, SPEC, approved_by="fixture")
-            tag.assert_called_once()
-            self.assertEqual(tag.call_args.args[-1], report.head_commit)
+        channel = InMemoryExecutionChannel(blob_root=self.repo.parent / "projection-blobs")
+        channel.mode = "http"
+        channel._request = lambda *_: {
+            "spec_version": SPEC,
+            "integration": self.merger.snapshot_projection(PROJECT, SPEC),
+            "plan": {"graph_sha256": self.plan["graph_sha256"]},
+        }
+        engine = OrchestratorEngine(
+            {"state_root": str(self.repo.parent / "l2"), "workspace_root": str(self.repo.parent / "l2-ws")},
+            channel=channel, force_mock=True, integration_owner="execution")
+        session.project_state = ProjectState.RUNNING
+        engine.store.save_session(session)
+        engine._bundles[f"{PROJECT}@{SPEC}:{session.canonical_sha256}"] = bundle
+        engine._save_e1_e8_state(PROJECT, {
+            "spec_version": SPEC, "plan": self.plan, "dispatched": {}, "pending_deliveries": {},
+        })
+        self.assertEqual(engine.sync_execution(PROJECT)["project_state"], "AWAITING_RELEASE")
+        final = self.merger.accept_total(PROJECT, SPEC, approved_by="fixture")
+        self.assertEqual(run_git(self.git, ["rev-parse", final.release_tag]), report.head_commit)
         self.assertEqual(final.head_tree, report.head_tree)
-        self.assertEqual(run_git(self.git, ["tag", "--list"]), "")
+        self.assertEqual(engine.sync_execution(PROJECT)["project_state"], "RELEASED")
+        self.assertFalse(engine.sync_execution(PROJECT)["l3_qa_sync"]["changed"])
 
 
     def test_managed_injection_override_of_declared_file_is_receipted(self):
@@ -369,7 +475,28 @@ class TestPublishedPlanLoopback(unittest.TestCase):
                     sorted(tid for tid, task in session.tasks.items()
                            if task.kind.value in {"SYS", "NAR", "ART", "AUD"} and tid != "INTEG-RUNTIME"),
                 )
-                dispatched = engine.dispatch_ready_groups(pid)
+                def author_locally(*args, **kwargs):
+                    kwargs["is_mock_mode"] = True
+                    return author_scenarios_for_sys(*args, **kwargs)
+
+                with (
+                    patch.object(engine, "is_mock_mode", return_value=False),
+                    patch("orchestrator.engine.author_scenarios_for_sys", side_effect=author_locally),
+                ):
+                    proposal = engine.dispatch_ready_groups(pid)
+                    self.assertTrue(proposal.get("scenario_approval_required"), proposal)
+                    self.assertEqual(proposal["dispatched_groups"], [])
+                    self.assertTrue(proposal["scenario_files"])
+                    with self.assertRaises(OrchestratorError):
+                        engine.apply_gate_decision(pid, "G2", {
+                            "action": "approve_scenarios", "manifest_sha256": "0" * 64})
+                    engine.apply_gate_decision(pid, "G2", {
+                        "action": "approve_scenarios", "manifest_sha256": proposal["manifest_sha256"]})
+                    state = engine._load_e1_e8_state(engine.get_session(pid))
+                    published = state["plan"]["published_plan"]
+                    self.assertEqual(published["plan_version"], 2)
+                    self.assertEqual(set(approved_scenario_files(published)), set(proposal["scenario_files"]))
+                    dispatched = engine.dispatch_ready_groups(pid)
                 self.assertEqual(dispatched.get("dispatched_groups"), ["TG-BOOTSTRAP-TECH"])
                 state = engine._load_e1_e8_state(engine.get_session(pid))
                 snap = exec_rt.get_snapshot(pid)
@@ -381,6 +508,7 @@ class TestPublishedPlanLoopback(unittest.TestCase):
                 self.assertEqual(set(stored_plan["groups"]), set(published["groups"]))
                 self.assertEqual(stored_plan["task_edges"], published["task_edges"])
                 validate_published_plan(exec_rt._sessions[pid], published)
+                require_frozen_context(published, exec_rt._sessions[pid], engine._get_bundle(engine.get_session(pid)))
                 group = snap["groups"]["TG-BOOTSTRAP-TECH"]
                 self.assertEqual(group["manifest"]["revision_seq"], published["plan_version"])
                 self.assertEqual(group["manifest"]["graph_sha256"], published["plan_sha256"])
@@ -405,6 +533,23 @@ class TestPublishedPlanLoopback(unittest.TestCase):
                 self.assertEqual(receipt.get("verdict"), "TECH_ACCEPTED", receipt)
                 self.assertEqual(receipt.get("verification_mode"), "delegated_receipt")
                 self.assertTrue(receipt.get("merge_audit_receipt"))
+
+                rejected = exec_rt.apply_command(pid, "reject_total", {
+                    "command_id": str(uuid4()), "spec_version": session.spec_version,
+                    "rejected_by": "fixture", "audit_id": "fixture-rework",
+                    "reason": "Request a new bootstrap revision", "rejected_task_ids": ["TECH-001"],
+                })
+                self.assertEqual(rejected["integration_action"]["status"], "REWORK")
+                revised = exec_rt.autorun_group(pid, group_id="TG-BOOTSTRAP-TECH",
+                                               approve_pending=True, max_workers=1)
+                self.assertTrue(revised.get("delivered"), revised.get("errors"))
+                exec_rt.poll_protocol(pid)
+                engine.sync_execution(pid)
+                new_receipt = engine.receive_e8_package(pid, "TG-BOOTSTRAP-TECH")
+                self.assertEqual(new_receipt.get("verdict"), "TECH_ACCEPTED", new_receipt)
+                self.assertNotEqual(new_receipt["package_sha256"], receipt["package_sha256"])
+                self.assertNotEqual(new_receipt["candidate_commit"], receipt["candidate_commit"])
+                self.assertTrue(new_receipt.get("merge_audit_receipt"))
             finally:
                 server.shutdown()
                 server.server_close()

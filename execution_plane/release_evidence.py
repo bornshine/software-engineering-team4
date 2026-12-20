@@ -119,6 +119,7 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
         if missing:
             _deny("release_required_output_missing", group_id=row["group_id"], paths=missing)
     managed_paths = set(outcome.managed_outputs or ())
+    unchanged_managed = {}
     for path, (_, _, file) in declared.items():
         actual = _blob_digest(git, commit, path)
         if actual == file["sha256"]:
@@ -128,6 +129,8 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
         # file before the candidate commit is created.  Its final blob must be
         # exactly the managed output recorded by the verifier.
         if path in managed_paths and outcome.tree_files.get(path) == actual:
+            if path not in changes:
+                unchanged_managed[path] = {"declared_sha256": file["sha256"], "verified_sha256": actual}
             continue
         _deny("candidate_artifact_mismatch", path=path, commit=commit)
     for path, change in changes.items():
@@ -172,6 +175,8 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
                                                      for path, (_, _, file) in declared.items()}),
         "verification_sha256": stable_json_sha256(outcome.verification),
     }
+    if unchanged_managed:
+        result["unchanged_managed"] = unchanged_managed
     return {**result, "receipt_sha256": stable_json_sha256(result)}
 
 
@@ -218,6 +223,8 @@ def verify_release_history(git, head, packages, *, extra_receipts=()):
                     path: file["sha256"] for path, (_, _, file) in declared.items()}):
                 _deny("release_receipt_artifact_mismatch", commit=commit)
             recorded_changes = receipt.get("changes") or {}
+            unchanged_managed = receipt.get("unchanged_managed") or {}
+            used_unchanged = set()
             for path, (_, _, file) in declared.items():
                 actual = _blob_digest(git, commit, path)
                 if actual == file["sha256"]:
@@ -227,7 +234,16 @@ def verify_release_history(git, head, packages, *, extra_receipts=()):
                         and recorded.get("after_sha256") == actual
                         and recorded.get("managed_over_declared_sha256") == file["sha256"]):
                     continue
+                if (path not in recorded_changes and actual is not None
+                        and unchanged_managed.get(path) == {
+                            "declared_sha256": file["sha256"], "verified_sha256": actual}
+                        and _blob_digest(git, base, path) == actual
+                        and (writers.get(path) or {}).get("writer") == "merger_managed"):
+                    used_unchanged.add(path)
+                    continue
                 _deny("release_receipt_artifact_mismatch", commit=commit, path=path)
+            if set(unchanged_managed) != used_unchanged:
+                _deny("release_receipt_managed_binding_mismatch", commit=commit)
         elif receipt.get("origin") != "optional_withdrawal" or not receipt.get("authorization"):
             _deny("unknown_release_receipt_origin", commit=commit)
         if (receipt.get("integration_base"), receipt.get("candidate_tree")) != (base, head_tree(git, commit)):

@@ -61,7 +61,7 @@ from se_contracts.protocol import (
     externalize_package_artifacts,
     sign_event_envelope,
 )
-from se_contracts.scenario_runner import author_scenarios_for_sys, stage_authoritative_replay_harness
+from se_contracts.scenario_runner import author_scenarios_for_sys, load_scenarios_from_dir, stage_authoritative_replay_harness
 from se_contracts.schemas import (
     ArtifactFile,
     ArtifactManifest,
@@ -123,7 +123,10 @@ from .repair import (
     STOP_REASON_TEXT,
 )
 from .plan import build_execution_plan, group_blockers
-from se_contracts.release_plan import adopt_published_plan_graph, is_xintegr_task
+from se_contracts.release_plan import (
+    adopt_published_plan_graph, approved_scenario_files, is_xintegr_task, require_frozen_context,
+    stage_approved_scenarios,
+)
 from .remote import ROUTES
 from .revision import artifact_input, edit_overlay, fingerprint_items, source_input
 from .schedule_pressure import (
@@ -512,10 +515,14 @@ def run_level1_checks_guarded(
         ) from exc
 
 
-def _stage_sys_scenarios(session, bundle, task, root):
-    """独立场景不在产物清单中，每个 L1 沙箱都要按当前需求重新生成。"""
+def _stage_sys_scenarios(session, bundle, task, root, *, published_plan=None, require_approved=False):
+    """Stage the plan's immutable scenarios in the L1 sandbox."""
     if task.kind != TaskKind.SYS or not task.req_id:
         return []
+    if require_approved or approved_scenario_files(published_plan) is not None:
+        approved = require_frozen_context(published_plan, session, bundle)
+        stage_approved_scenarios(root, approved, [task.req_id])
+        return load_scenarios_from_dir(root, task.req_id)
     req = next((r for r in bundle.system_requirements.stage_deliverables
                 if r.req_id == task.req_id), None)
     if req is None:
@@ -1601,6 +1608,8 @@ class ExecutionService:
         if published is not None:
             require(event["emitted_by"] == "orchestrator", "发布计划必须经 L2 签发。")
             adopt_published_plan_graph(session, published)
+            if self.integration_owner == "execution" and not self.force_mock:
+                require_frozen_context(published, session, bundle)
             frozen = (plan or {}).get("published_plan")
             require(frozen is None or frozen == published, "已接单的 L2 发布计划已变化。")
             require(frozen is not None or not (plan or {}).get("dispatched"), "本地旧派单不可转作正式授权。")
@@ -1827,7 +1836,9 @@ class ExecutionService:
         else:
             require(group is not None and sequence > group.get("remote_event_seq", 0)
                     and type(payload.get("revision_seq")) is int and not group.get("abandoned")
-                    and not group.get("pending_review") and not group.get("revoked_deliveries")
+                    and not group.get("pending_review")
+                    and not any(old.get("package_sha256") == payload.get("package_sha256")
+                                for old in group.get("revoked_deliveries") or [])
                     and (group["manifest"]["authorization_id"], group["manifest"]["revision_seq"])
                     == (payload.get("authorization_id"), payload.get("revision_seq"))
                     and (group.get("v2_remote_grant") or self._baseline_matches(session, group))
@@ -1841,6 +1852,10 @@ class ExecutionService:
                 self._import_delivery(session, bundle, group, payload, attachment)
             else:
                 self._import_receipt(group, event, attachment)
+                if kind == "task_package_tech_result" and payload.get("status") == "TECH_REJECTED":
+                    stop = payload.get("rework_stop")
+                    if isinstance(stop, dict) and stop.get("stop_code"):
+                        group["rework_stop"] = copy.deepcopy(stop)
             group["state_revision"] += 1
         group["remote_event_seq"] = sequence
         self._emit(db, key, group, kind, {}, received_event=event)
@@ -2430,6 +2445,9 @@ class ExecutionService:
                                                                 "rework_id": rework["rework_id"]})
         self._invalidate_candidate(db, key, group)
         group.update(delivery=None, pending_review=None, upstream={})
+        group["package_revision"] = max(
+            int(group.get("package_revision") or 0), int((delivery or {}).get("package_revision") or 0),
+            int(group.get("merge_revision") or 0)) + 1
         group["manifest"]["groups"][0]["approved_upstream"] = {}
         group["state_revision"] += 1
         for tid in sorted(affected):
@@ -3191,6 +3209,7 @@ class ExecutionService:
             require(group is not None, "请先派发执行组。")
             require(body.get("group_id", group["group_id"]) == group["group_id"], "执行组授权与目标不一致。")
             require(not group.get("abandoned"), "执行组已放弃。")
+            require(not group.get("rework_stop"), "该授权的返工已停止，等待编排层重新派发。")
             require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
             require(self._baseline_matches(session, group), "技术契约或基线已变化，当前执行组已锁定。")
             active = self._confirmed_active(session, plan)
@@ -3899,6 +3918,7 @@ class ExecutionService:
                     require(not group["delivery"], "远程交付已锁定，试点不支持交付后的撤回或返工。")
                 require(role == "execution" or session.project_state in MUTABLE_PROJECT_STATES, "当前编排状态不允许修改执行组。")
                 require(not group.get("abandoned"), "执行组已放弃。")
+                require(not group.get("rework_stop"), "该授权的返工已停止，等待编排层重新派发。")
                 rebind = action == "rebind_baseline" or (action == "resolve" and "confirm_rebind" in body)
                 if rebind:
                     if group.get("remote_context_sha256") or group.get("v2_remote_grant"):
@@ -4479,7 +4499,7 @@ class ExecutionService:
         claimable = item["state"] in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"} or (
             item["state"] == "EXECUTING" and item["claim"]["expires_at"] <= time.time()
         )
-        return not group.get("abandoned") and not group.get("pending_review") and not group["delivery"] and claimable and all(
+        return not group.get("abandoned") and not group.get("pending_review") and not group.get("rework_stop") and not group["delivery"] and claimable and all(
             group["items"][dep]["state"] == "APPROVED" for dep in item["depends_on"]
         )
 
@@ -5066,7 +5086,8 @@ class ExecutionService:
         new_version = len(versions) + 1
 
         checks = self._restore_deterministic_checks(
-            session, bundle, group, item, new_files, bindings, new_version)
+            session, bundle, group, item, new_files, bindings, new_version,
+            published_plan=plan.get("published_plan"), restoring=True)
         failed = [c for c in checks if c["result"] != "PASS"]
         if failed:
             fail("restore_checks_failed",
@@ -5143,7 +5164,7 @@ class ExecutionService:
         group["state_revision"] += 1
 
     def _restore_deterministic_checks(self, session, bundle, group, item,
-                                      files, bindings, new_version):
+                                      files, bindings, new_version, *, published_plan=None, restoring=False):
         """restore 时对拷贝（及 override 后）文件重跑 submit 路径的非 AI 检查。
 
         与 _produce 同口径：非 derived 跑 L1（真实口径 is_mock_mode=False，
@@ -5177,7 +5198,9 @@ class ExecutionService:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(
                         artifact_bytes(entry, blob_store=blob_store))
-                _stage_sys_scenarios(session, bundle, task, root)
+                _stage_sys_scenarios(
+                    session, bundle, task, root, published_plan=published_plan,
+                    require_approved=restoring and self.integration_owner == "execution" and not self.force_mock)
                 stage_l1_replay_harness(session, task, root)
                 report = run_level1_checks_guarded(
                     session, bundle, task, manifest, root, list(declared),
@@ -5414,7 +5437,11 @@ class ExecutionService:
                     # 否则 Godot 联调文件会被 HTML 写域误杀。
                     task = task.model_copy(update={"writable_paths": _integ_write_scope(
                         getattr(session.tech_profile, "engine_plugin_id", None))})
-                authored = _stage_sys_scenarios(session, bundle, task, root)
+                published = None
+                if task.kind == TaskKind.SYS and task.req_id and self.integration_owner == "execution":
+                    plan = self.release_plan(session.project_id, session.spec_version) or {}
+                    published = plan.get("published_plan")
+                authored = _stage_sys_scenarios(session, bundle, task, root, published_plan=published)
                 scenarios = [scenario.model_dump(mode="json") for scenario in authored]
                 ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
                 if is_integ_runtime:
@@ -5907,7 +5934,7 @@ class ExecutionService:
                         target = repair_root / entry["path"]
                         target.parent.mkdir(parents=True, exist_ok=True)
                         target.write_bytes(artifact_bytes(entry))
-                    _stage_sys_scenarios(session, bundle, task, repair_root)
+                    _stage_sys_scenarios(session, bundle, task, repair_root, published_plan=published)
                     stage_l1_replay_harness(session, task, repair_root)
                     candidate_manifest = ArtifactManifest(
                         task_id=item["task_id"],

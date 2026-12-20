@@ -632,6 +632,9 @@ def _l3_snapshot(*, passed: bool, verified_at: str, rework_generation: int = 2) 
     }
 
 
+from tests.test_acceptance_basis import bind_snapshot_basis
+
+
 class TestL3SnapshotQaSync(unittest.TestCase):
     """integration_owner=execution：L3 终检 FAILED 回流 COLLECTING 时，L2 不能仍显示 RUNNING。"""
 
@@ -643,10 +646,11 @@ class TestL3SnapshotQaSync(unittest.TestCase):
     def _new_engine(self, channel):
         engine = OrchestratorEngine(
             _l2_config(self.root), base_dir=ROOT, force_mock=True, channel=channel,
-            integration_owner="orchestrator",
+            integration_owner="execution",
         )
         engine.load_project(FIXTURE)
         engine.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
+        bind_snapshot_basis(engine, channel.snapshot)
         return engine
 
     def test_l3_qa_final_failed_snapshot_moves_l2_to_qa_failed_idempotently(self) -> None:
@@ -700,6 +704,7 @@ class TestL3SnapshotQaSync(unittest.TestCase):
 
         # L3 出现新的终检失败轮次（verified_at/代次变化）→ 再次升级为 QA_FAILED。
         channel.snapshot = _l3_snapshot(passed=False, verified_at="2026-12-19T09:30:00Z", rework_generation=3)
+        bind_snapshot_basis(engine, channel.snapshot)
         third = engine.sync_execution(PROJECT)
         self.assertEqual(third["l3_qa_sync"]["changed"], True)
         self.assertEqual(third["project_state"], "QA_FAILED")

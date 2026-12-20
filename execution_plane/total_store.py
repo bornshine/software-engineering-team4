@@ -280,7 +280,7 @@ class TotalStore:
         with self._lock, closing(self._connect()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM total_packages WHERE project_id=? AND spec_version=?"
-                " ORDER BY submitted_at, group_id, package_sha256",
+                " ORDER BY submitted_at, rowid",
                 (project_id, spec_version),
             ).fetchall()
         return [self._row_dict(row, _PACKAGE_JSON_COLUMNS) for row in rows]  # type: ignore[misc]

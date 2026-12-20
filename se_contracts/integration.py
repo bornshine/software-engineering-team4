@@ -508,6 +508,7 @@ class IntegrationSnapshot(BaseModel):
     head_commit: Optional[str] = None
     head_commit_short: Optional[str] = None
     head_tree: Optional[str] = None
+    rework_generation: int = 0
     counts: PackageCounts = Field(default_factory=PackageCounts)
     #: Total-task manifest (None until set; entry point undecided, scheme §5.4).
     expected_groups: Optional[List[str]] = None
