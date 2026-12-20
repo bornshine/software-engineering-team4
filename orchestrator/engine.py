@@ -4494,7 +4494,9 @@ class OrchestratorEngine:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "E8 验收期间派单授权或候选包已变化。")
             existing_receipt = rec_entry.get("receipt") or {}
             if (existing_receipt.get("package_sha256") == package_sha256
-                    and existing_receipt.get("verdict") == "TECH_ACCEPTED"):
+                    and existing_receipt.get("verdict") == "TECH_ACCEPTED"
+                    and receipt.get("verdict") == "TECH_ACCEPTED"
+                    and existing_receipt.get("integration_base") == receipt.get("integration_base")):
                 return existing_receipt
             # L2-6: 收敛状态以顶层 state["rework_convergence"][gid] 为权威存档——dispatch 重新派发
             # 会整体替换 state["dispatched"][gid] 记录，计数/停止标记不能只挂在收件记录上。

@@ -27,6 +27,7 @@ from engine_plugins.contracts import (
     EngineEnvironmentStatus,
     EnginePluginManifest,
     GameEnginePlugin,
+    normalize_system_skeleton_paths,
 )
 from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
 from se_contracts.state_owner import atomic_write_text
@@ -1430,6 +1431,8 @@ class Godot4Plugin(GameEnginePlugin):
         game_dir = workspace / "game"
         game_dir.mkdir(parents=True, exist_ok=True)
         modified: List[str] = []
+        # TECH 骨架可能写出大写系统路径；与内置 web-canvas-ts 共用同一小写归一化。
+        modified.extend(normalize_system_skeleton_paths(workspace))
 
         # 1. 注入权威无头回放/测试脚本（每次覆盖为插件最新版本）
         for rel, content in TOOL_FILES.items():

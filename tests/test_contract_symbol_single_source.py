@@ -295,6 +295,58 @@ class TestContractSymbolSingleSource(unittest.TestCase):
         # 与 L2-3 协同：动作级 mode 语义仍由 transitions_rule 承载
         self.assertIn("mode", contract["transitions_rule"])
 
+    # ---- 6. L1 守卫与共享识别/白名单一致 --------------------------------
+    def test_l1_guard_rejects_cjk_adjacent_ghost_contract_id(self) -> None:
+        from se_contracts.level1 import run_level1_checks
+        from se_contracts.schemas import ArtifactManifest
+
+        task = self.session.tasks["SYS-001"]
+        rel = "game/src/systems/sys-001/sys-001_system.json"
+        allowed = flatten_contract_ids(contract_id_whitelist(self.session.state_events))
+        self.assertIn("ST_WATER_CURSE_STAGE", allowed)
+        with tempfile.TemporaryDirectory(prefix="l25_l1_") as tmp:
+            root = Path(tmp)
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+
+            def closed_check(content: str):
+                target.write_text(content, encoding="utf-8")
+                report = run_level1_checks(
+                    self.session,
+                    self.bundle,
+                    task,
+                    ArtifactManifest(task_id=task.task_id, attempt=1),
+                    root,
+                    [rel],
+                    is_mock_mode=True,
+                )
+                record = next(
+                    r for r in report.check_records if r.check_id == "CONTRACT.ID.CLOSED"
+                )
+                return report, record
+
+            # 旧 \b 正则会漏掉紧贴中文的幽灵 ID；共享 ASCII 边界识别必须让 L1 真正拒绝。
+            report, record = closed_check(
+                json.dumps({"note": "使用ST_CURSE_LOCKED标记破咒"}, ensure_ascii=False)
+            )
+            self.assertFalse(report.passed)
+            self.assertEqual(record.result, "FAIL")
+            self.assertEqual(
+                record.evidence["unknown_ids"],
+                [{"path": rel, "identifier": "ST_CURSE_LOCKED"}],
+            )
+            self.assertTrue(
+                any("ST_CURSE_LOCKED" in msg for msg in report.failed_checks),
+                report.failed_checks,
+            )
+
+            # 同一写法下，白名单内的真实契约 ID 不被误拒。
+            _report_ok, record_ok = closed_check(
+                json.dumps({"note": "使用ST_WATER_CURSE_STAGE标记"}, ensure_ascii=False)
+            )
+            self.assertEqual(record_ok.result, "PASS")
+            self.assertEqual(record_ok.evidence["unknown_ids"], [])
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

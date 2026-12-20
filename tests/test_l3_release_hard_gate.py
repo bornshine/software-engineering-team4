@@ -3,6 +3,7 @@
 from hashlib import sha256
 import json
 from pathlib import Path
+import subprocess
 import sys
 import threading
 from tempfile import TemporaryDirectory
@@ -31,7 +32,7 @@ from execution_plane.total_verify import ensure_bundle, ensure_session, ensure_t
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
 from se_contracts.release_plan import approved_scenario_files, publish_plan, require_frozen_context, validate_published_plan
 from se_contracts.scenario_runner import author_scenarios_for_sys
-from se_contracts.integration import IntegrationError, QaFinalReport
+from se_contracts.integration import ERR_TOTAL_STATE_CONFLICT, IntegrationError, QaFinalReport
 
 
 PROJECT = "release-fixture"
@@ -195,6 +196,70 @@ class ReleaseHistoryTest(unittest.TestCase):
         with self.assertRaises(IntegrationError) as error:
             self._commit_package("BOOT", "first")
         self.assertEqual(error.exception.evidence["reason"], "release_required_output_missing")
+
+    def test_case_insensitive_tree_path_collision_is_rejected(self):
+        def git(*args, input_bytes=None):
+            proc = subprocess.run(
+                ["git", *args], cwd=self.repo, input=input_bytes,
+                capture_output=True, timeout=15,
+            )
+            self.assertEqual(
+                proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace")
+            )
+            return proc.stdout.decode("utf-8").strip()
+
+        blob = git("hash-object", "-w", "--stdin", input_bytes=b"{}\n")
+
+        def mktree(entries):
+            data = "".join(
+                f"{mode} {kind} {oid}\t{name}\n" for mode, kind, oid, name in entries
+            ).encode("utf-8")
+            return git("mktree", input_bytes=data)
+
+        upper = mktree([("100644", "blob", blob, "SYS-001_system.json")])
+        lower = mktree([("100644", "blob", blob, "sys-001_system.json")])
+        systems = mktree([
+            ("040000", "tree", upper, "SYS-001"),
+            ("040000", "tree", lower, "sys-001"),
+        ])
+        src = mktree([("040000", "tree", systems, "systems")])
+        game = mktree([("040000", "tree", src, "src")])
+        root = mktree([("040000", "tree", game, "game")])
+        commit = git("commit-tree", root, "-m", "case-insensitive path collision")
+        with self.assertRaises(IntegrationError) as error:
+            verify_scenario_binding(self.git, commit, {}, complete=False)
+        self.assertEqual(
+            error.exception.evidence["reason"], "ambiguous_release_tree_path"
+        )
+
+    def test_legacy_null_candidate_commit_cannot_publish(self):
+        row, _ = self._commit_package("BOOT", "first")
+        head = main_head(self.git)
+        legacy_receipt = {
+            "verdict": "TECH_ACCEPTED",
+            "status": "MERGED",
+            "project_id": PROJECT,
+            "spec_version": SPEC,
+            "group_id": "BOOT",
+            "package_sha256": row["package_sha256"],
+            "candidate_commit": None,
+            "candidate_tree": row["candidate_tree"],
+            "integration_base": row["integration_base"],
+        }
+        stored = self.merger.store.update_package(
+            PROJECT, SPEC, "BOOT", row["package_sha256"],
+            candidate_commit=None,
+            receipt=legacy_receipt,
+        )
+        # 回执本身可解析，但历史记录没有候选提交绑定，发布门必须拒绝且不动 main。
+        self.assertIsNotNone(self.merger._stored_receipt(stored))
+        with self.assertRaises(IntegrationError) as error:
+            self.merger._publish_pending(
+                PROJECT, SPEC, stored, approved_by="fixture"
+            )
+        self.assertEqual(error.exception.code, ERR_TOTAL_STATE_CONFLICT)
+        self.assertEqual(error.exception.evidence, {"group_id": "BOOT"})
+        self.assertEqual(main_head(self.git), head)
 
     def test_failed_optional_is_rolled_back_with_receipt(self):
         self._freeze_plan()

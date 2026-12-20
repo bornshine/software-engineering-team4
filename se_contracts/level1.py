@@ -9,7 +9,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from .check_registry import CHECK_VERSION, validate_evidence_record
-from .context import contract_id_whitelist, flatten_contract_ids, sys_contract_for_checks
+from .context import (
+    contract_id_whitelist,
+    find_unknown_contract_ids,
+    flatten_contract_ids,
+    sys_contract_for_checks,
+)
 from .deliverable_specs import validate_tech_substantive_outputs
 from .hashing import compute_file_sha256, stable_json_sha256
 from .schemas import (
@@ -28,7 +33,6 @@ from .scenario_runner import (
     run_scenarios_replay_with_evidence,
 )
 
-CONTRACT_IDENT_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
 HEX_COLOR_RE = re.compile(r"#[0-9A-Fa-f]{6}\b")
 MAX_CHARS_RE = re.compile(r"≤\s*(\d+)\s*字")
 SVG_WIDTH_RE = re.compile(r'\bwidth\s*=\s*"([0-9]+(?:\.[0-9]+)?)(?:px)?"')
@@ -282,10 +286,11 @@ def run_level1_checks(
             p = workdir / rel
             if p.exists() and p.suffix.lower() in {".json", ".ts", ".js", ".py", ".gd", ".cs", ".yaml", ".yml"}:
                 content = p.read_text(encoding="utf-8", errors="ignore")
-                for ident in sorted(set(CONTRACT_IDENT_RE.findall(content))):
-                    if ident not in allowed_contract_ids:
-                        failed.append(f"代码使用了契约外标识符 {ident} ({rel})")
-                        unknown_idents.append({"path": rel, "identifier": ident})
+                # 与提示/审校共用同一套契约符号识别（ASCII 边界，中文紧邻也命中），
+                # 不再用本文件独立的 \b 正则漏掉紧贴中文的幽灵 ID。
+                for ident in sorted(set(find_unknown_contract_ids(content, allowed_contract_ids))):
+                    failed.append(f"代码使用了契约外标识符 {ident} ({rel})")
+                    unknown_idents.append({"path": rel, "identifier": ident})
         check_records.append(
             _make_record(
                 "CONTRACT.ID.CLOSED",

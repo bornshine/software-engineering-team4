@@ -22,6 +22,7 @@ from engine_plugins.contracts import (
     EngineEnvironmentStatus,
     EnginePluginManifest,
     GameEnginePlugin,
+    normalize_system_skeleton_paths,
 )
 from se_contracts.schemas import HandoffBundle, SessionState, TaskKind, TechProfile
 from se_contracts.state_owner import atomic_write_text
@@ -1195,6 +1196,8 @@ class HTML5WebPlugin(GameEnginePlugin):
         game_dir = workspace / "game"
         game_dir.mkdir(parents=True, exist_ok=True)
         modified: List[str] = []
+        # TECH 骨架可能写出大写系统路径；与内置 web-canvas-ts 共用同一小写归一化。
+        modified.extend(normalize_system_skeleton_paths(workspace))
 
         # 1. 注入权威 Node 场景回放器（与桌面/编排层共享 scenario/v1 协议）
         replay_target = workspace / "game" / "tools" / "scenario_replay.mjs"

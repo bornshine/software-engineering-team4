@@ -28,9 +28,9 @@ from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStat
 #   * 提示、allowed_contract_ids、自检守卫共用同一白名单，绝不再手写契约 ID 字面量。
 CONTRACT_ID_PREFIXES = ("ST_", "EVT_", "IN_")
 
-#: 与 se_contracts.level1 的 CONTRACT.ID.CLOSED（\b 边界）同口径，但显式用 ASCII
+#: 与 se_contracts.level1 的 CONTRACT.ID.CLOSED 共用同一识别函数；显式用 ASCII
 #: 邻接排除：Python 里中文字符属于 \w，\b 会漏掉紧贴中文的 ST_XXX；这里取更严格的
-#: ASCII 边界（level1 能匹配的这里都能匹配），保证提示/自检不会比校验器更宽松。
+#: ASCII 边界，并保证提示/自检与 L1 校验器不会出现更宽松一侧。
 CONTRACT_ID_PATTERN = re.compile(r"(?<![A-Za-z0-9_])(?:ST|EVT|IN)_[A-Z0-9_]+(?![A-Za-z0-9_])")
 
 #: 合法内部符号键的代表性样例（小写开头的 camelCase / snake_case 持久化键、数据结构键）。

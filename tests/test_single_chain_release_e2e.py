@@ -1,0 +1,634 @@
+"""Single-process L2->L3 release chain for the default execution-owner HTML project.
+
+Deterministic local stub scope (explicitly marked):
+- scenario authoring (`author_scenarios_for_sys`) is authored locally with its
+  deterministic mock branch so G2 can approve real frozen scenario bytes;
+- L3 model calls (producer / reviewer / dispatch / merge / total_qa) go through
+  a local loopback OpenAI-compatible endpoint that returns deterministic files
+  and PASS judgments; no external network or paid model is used;
+- L2/L3 L2-QA model verdicts are a deterministic local PASS stub (no mock
+  adapter, no mock reviewer name) in `total_verify` and `total_merger`.
+
+Real, non-stubbed behavior in the same run:
+- L2 G1 confirm, G2 `approve_scenarios`, v2 frozen acceptance basis publication;
+- real HTTP E1 dispatch + E8 delivery/receipt between L2 and L3;
+- rework (`reject_total`) -> re-production -> re-delivery -> new L2 receipt;
+- all required groups merged into one isolated total Git repository;
+- real Edge (msedge) entry click via `run_release_entry`, real Node build/smoke;
+- real Git fast-forward and release tag creation in the isolated repo;
+- L2 `AWAITING_RELEASE` -> `RELEASED` completion projection and idempotency.
+"""
+from __future__ import annotations
+
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from execution_plane.ai import Roster
+from execution_plane.html_release_entry import _browser_executable
+from execution_plane.mock_producer import MockWorker
+from execution_plane.server import ExecutionHTTPServer, StandaloneExecutionRuntime
+from execution_plane.total_verify import run_git
+from orchestrator.engine import OrchestratorEngine
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.release_plan import (
+    approved_scenario_files,
+    published_acceptance_evidence,
+)
+from se_contracts.scenario_runner import author_scenarios_for_sys
+from se_contracts.schemas import Level2Report, ProjectState, TaskStatus
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
+PROJECT = "xiyou-nverguo"
+SPEC = "v1.0.0"
+
+CASE = {
+    "id": "finish",
+    "steps": [{
+        "id": "click-finish", "click": "#go", "selector": "#state",
+        "before": "playing", "after": "won", "outcome": "win",
+    }],
+}
+INDEX = (
+    '<!doctype html>\n<html lang="zh-CN">\n<head>\n'
+    '  <meta charset="utf-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1" />\n'
+    '  <title>Isolated HTML game</title>\n  <link rel="stylesheet" href="./styles.css" />\n'
+    '</head>\n<body>\n  <main id="app">\n    <h1>Isolated Game</h1>\n'
+    '    <button id="go">Finish</button>\n    <output id="state">playing</output>\n'
+    '    <canvas id="game-canvas" width="320" height="180"></canvas>\n  </main>\n'
+    '  <script type="module" src="./src/main.js"></script>\n</body>\n</html>\n'
+)
+TECH_MAIN = r'''const gameState = { phase: "playing", frames: 0, items: [] };
+
+export function step(dt) {
+  gameState.frames += 1;
+  if (gameState.phase === "playing" && gameState.frames > 3) {
+    gameState.items.push({ id: gameState.frames, at: Number((gameState.frames * dt).toFixed(3)) });
+  }
+  return gameState;
+}
+
+export function render(ctx, canvas) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#1f2428";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = "#f3ede0";
+  ctx.font = "14px sans-serif";
+  ctx.fillText(`frame ${gameState.frames}`, 12, 24);
+}
+
+export function finish() {
+  if (gameState.phase !== "playing") return false;
+  gameState.phase = "won";
+  return true;
+}
+
+export function startGame() {
+  if (typeof document === "undefined") return gameState;
+  if (typeof document.getElementById === "function") {
+    const button = document.getElementById("go");
+    const output = document.getElementById("state");
+    if (button && output) {
+      button.addEventListener("click", (event) => {
+        if (event.isTrusted && finish()) output.textContent = gameState.phase;
+      });
+    }
+    const canvas = document.getElementById("game-canvas");
+    if (canvas && typeof canvas.getContext === "function") {
+      const ctx = canvas.getContext("2d");
+      if (ctx) render(ctx, canvas);
+    }
+  }
+  return gameState;
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  window.addEventListener("DOMContentLoaded", () => startGame());
+}
+
+export { gameState };
+'''
+STYLES = "body { margin: 0; background: #1f2428; color: #f3ede0; font-family: sans-serif; }\n#app { padding: 16px; }\n"
+BUILD_CHECK = '''import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const errors = [];
+for (const rel of ["index.html", "src/main.js", "styles.css", "package.json"]) {
+  if (!fs.existsSync(path.join(root, rel))) errors.push(`missing ${rel}`);
+}
+const res = spawnSync(process.execPath, ["--check", path.join(root, "src", "main.js")], { encoding: "utf8" });
+if (res.status !== 0) errors.push(`main.js syntax: ${(res.stderr || "").trim()}`);
+console.log(JSON.stringify({ passed: errors.length === 0, errors }));
+process.exit(errors.length ? 1 : 0);
+'''
+SMOKE = '''import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const errors = [];
+if (!fs.existsSync(path.join(root, "index.html"))) errors.push("missing index.html");
+const main = await import(pathToFileURL(path.join(root, "src", "main.js")).href);
+const started = main.startGame();
+if (!started) errors.push("startGame returned falsy");
+const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
+if (!html.includes("./src/main.js")) errors.push("index does not load main.js");
+console.log(JSON.stringify({ passed: errors.length === 0, errors }));
+process.exit(errors.length ? 1 : 0);
+'''
+SCENARIO_STUB = '''import fs from "node:fs";
+const file = process.argv[2];
+const scenario = file && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
+console.log(JSON.stringify({ passed: Boolean(scenario), scenario_id: scenario?.scenario_id || "", errors: scenario ? [] : ["missing scenario"] }));
+'''
+INTEG_MAIN = r'''export const systems = [];
+export function adaptPoll(entries, state) {
+  return entries.map((entry) => {
+    state.nextSeq = Math.max(state.nextSeq || 0, (entry.seq || 0) + 1);
+    return { input: entry.id, seq: entry.seq };
+  });
+}
+export function resolveAssetPath(file) {
+  return String(file || "").replace(/^game\//, "");
+}
+export function selectFeedback(items, state, eventId) {
+  return (items || []).filter((item) => {
+    const when = item.when || {};
+    const binds = item.binds || {};
+    if (when.event_trigger) return when.event_trigger.event_id === eventId;
+    if (binds.event_trigger) return binds.event_trigger.event_id === eventId;
+    const cond = when.state_condition;
+    if (cond) return (cond.values || []).includes(state[cond.state_id]);
+    if (binds.state_id) return state[binds.state_id] === binds.value;
+    return false;
+  });
+}
+export function finish() {
+  return true;
+}
+export function startGame() {
+  if (typeof document === "undefined") return { systems, started: false };
+  if (typeof document.getElementById === "function") {
+    const button = document.getElementById("go");
+    const output = document.getElementById("state");
+    if (button && output) {
+      button.addEventListener("click", (event) => {
+        if (event.isTrusted && finish()) output.textContent = "won";
+      });
+    }
+  }
+  return { systems, started: true };
+}
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  window.addEventListener("DOMContentLoaded", () => startGame());
+}
+'''
+INTEG_TEST = '''import { existsSync, readFileSync } from "node:fs";
+import { adaptPoll, resolveAssetPath, selectFeedback } from "../../src/main.js";
+const loadDecl = (rel) => {
+  const url = new URL(rel, import.meta.url);
+  return existsSync(url) ? JSON.parse(readFileSync(url, "utf8")) : null;
+};
+const sys001 = loadDecl("../../src/systems/sys-001/sys-001_system.json");
+const sys002 = loadDecl("../../src/systems/sys-002/sys-002_system.json");
+for (const decl of [sys001, sys002]) {
+  if (decl && !Array.isArray(decl.transitions)) process.exit(1);
+}
+const state = { ST_WATER_CURSE_STAGE: 1, nextSeq: 0 };
+const adapted = adaptPoll([{ id: "IN_CONCEAL_DISGUISE", seq: 1 }], state);
+if (adapted[0].input !== "IN_CONCEAL_DISGUISE" || adapted[0].seq !== 1) process.exit(1);
+if (resolveAssetPath("game/assets/art/x.svg") !== "assets/art/x.svg") process.exit(1);
+const picked = selectFeedback(
+  [{ line_id: "L1", when: { state_condition: { state_id: "ST_WATER_CURSE_STAGE", values: [1] } } }],
+  state, null);
+if (picked.length !== 1) process.exit(1);
+console.log("integ runtime integration ok");
+'''
+INTEG_SMOKE = '''globalThis.window = { addEventListener() {} };
+globalThis.document = {};
+const main = await import("../../src/main.js");
+const started = main.startGame();
+if (!started || started.started !== true) process.exit(1);
+console.log("integ runtime dom smoke ok");
+'''
+
+
+def _custom_tech_files():
+    pkg = {
+        "name": "isolated-html5-game", "version": "0.1.0", "private": True, "type": "module",
+        "scripts": {
+            "build": "node tools/build_check.mjs",
+            "test": "node tools/run_smoke_tests.mjs",
+            "replay": "node tools/scenario_replay.mjs",
+        },
+    }
+    return {
+        "game/index.html": INDEX,
+        "game/src/main.js": TECH_MAIN,
+        "game/styles.css": STYLES,
+        "game/package.json": json.dumps(pkg, ensure_ascii=False, indent=2) + "\n",
+        "game/tools/build_check.mjs": BUILD_CHECK,
+        "game/tools/run_smoke_tests.mjs": SMOKE,
+        "game/tools/scenario_replay.mjs": SCENARIO_STUB,
+    }
+
+
+def _custom_integ_files():
+    return {
+        "game/src/main.js": INTEG_MAIN,
+        "game/index.html": INDEX,
+        "game/tests/integration/runtime_integration.test.mjs": INTEG_TEST,
+        "game/tests/integration/main_dom_smoke.test.mjs": INTEG_SMOKE,
+    }
+
+
+class _StubModelHandler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if (self.path != "/v1/chat/completions"
+                or self.headers.get("Authorization") != "Bearer local-test-key"):
+            self.send_error(401)
+            return
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        model = payload["model"]
+        context = json.loads(payload["messages"][1]["content"])
+        self.server.calls.append((model, context.get("task_id"), context.get("kind")))
+        if model == "dispatch":
+            group = context["groups"][0]
+            workers = {agent["discipline"]: agent["id"] for agent in context["producers"]}
+            result = {
+                "group_id": group["group_id"],
+                "reason": "deterministic dispatch",
+                "assignments": {task["task_id"]: workers[task["discipline"]] for task in group["tasks"]},
+            }
+        elif model == "merge":
+            order = []
+            items = context["items"]
+            while len(order) < len(items):
+                order.extend(
+                    tid for tid, item in items.items()
+                    if tid not in order and set(item["depends_on"]) <= set(order)
+                )
+            result = {"order": order, "summary": "deterministic merge order"}
+        elif model.startswith("review-"):
+            result = {"passed": True, "reason": "deterministic local stub review"}
+        elif "source" in context:
+            result = {"summary": "runtime index loading from approved source digest"}
+        else:
+            task_id = str(context.get("task_id") or "")
+            bases = context.get("total_write_scope_base_sha256") or {}
+
+            def entry_for(path, raw):
+                item = {"path": path, "base64": base64.b64encode(raw).decode()}
+                if path in bases:
+                    item["base_sha256"] = bases[path]
+                return item
+
+            if task_id == "TECH-001":
+                files = [
+                    entry_for(path, text.encode("utf-8"))
+                    for path, text in _custom_tech_files().items()
+                ]
+            elif task_id == "INTEG-RUNTIME":
+                files = [
+                    entry_for(path, text.encode("utf-8"))
+                    for path, text in _custom_integ_files().items()
+                ]
+            else:
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    manifest = MockWorker("test").run(context, root, 30).manifest
+                    files = []
+                    for entry in manifest.files:
+                        raw = (root / entry.path).read_bytes()
+                        if entry.path.endswith(".json") and context.get("kind") == "SYS":
+                            try:
+                                obj = json.loads(raw.decode("utf-8"))
+                                if isinstance(obj, dict):
+                                    obj.pop("mock_produced", None)
+                                    obj.pop("verification_mode", None)
+                                raw = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
+                            except Exception:
+                                pass
+                        files.append(entry_for(entry.path, raw))
+            result = {"files": files}
+        response = json.dumps({"choices": [{"message": {"content": json.dumps(result)}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(response)))
+        self.end_headers()
+        self.wfile.write(response)
+
+
+def _free_port() -> int:
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    return port
+
+
+class TestSingleChainRelease(unittest.TestCase):
+    def test_execution_owner_single_project_release_chain(self):
+        browser = _browser_executable(None)
+        if "msedge" not in Path(browser).name.lower():
+            self.skipTest(f"需要真实 Edge 浏览器，当前找到: {browser}")
+        old_key = os.environ.get("SE_EXEC_TEST_API_KEY")
+        os.environ["SE_EXEC_TEST_API_KEY"] = "local-test-key"
+        self.addCleanup(self._restore_env, old_key)
+
+        base = Path(tempfile.mkdtemp(prefix="single_chain_release_"))
+        self.addCleanup(self._cleanup_base, base)
+        provider = ThreadingHTTPServer(("127.0.0.1", 0), _StubModelHandler)
+        provider.calls = []
+        provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
+        provider_thread.start()
+        pbase = f"http://127.0.0.1:{provider.server_port}"
+        engine_port = _free_port()
+        eng_cfg = {
+            "state_root": str(base / "orch"),
+            "workspace_root": str(base / "ws"),
+            "execution_url": f"http://127.0.0.1:{engine_port}",
+            "shared_blob_dir": str(base / "shared_blobs"),
+            "delegation": {"target_branch": "new-SE"},
+            "delegated_git_root": str(base / "exec" / "total_integration"),
+            "ingest": {"auxiliary_files": "compat"},
+            "policy": {"max_attempts": 3, "human_spot_check": [], "oversized_task_hours": 16},
+            "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
+            "qa_verifier": {
+                "mode": "api", "provider": "compatible", "api_base": pbase + "/v1",
+                "model": "l2-stub", "api_key_env": "SE_EXEC_TEST_API_KEY", "vision": True,
+            },
+        }
+        engine = OrchestratorEngine(
+            eng_cfg, base_dir=ROOT, force_mock=False, integration_owner="execution")
+        self.assertFalse(engine.is_mock_mode())
+        session, _mode = engine.load_project(FIXTURE, engine_plugin_id="html5-web")
+        pid = session.project_id
+        engine.apply_gate_decision(pid, "G1", {
+            "action": "confirm", "tech_profile": session.tech_profile.model_dump(mode="json")})
+
+        def author_locally(*args, **kwargs):
+            kwargs["is_mock_mode"] = True
+            return author_scenarios_for_sys(*args, **kwargs)
+
+        with patch("orchestrator.engine.author_scenarios_for_sys", side_effect=author_locally):
+            proposal = engine.dispatch_ready_groups(pid)
+        self.assertTrue(proposal.get("scenario_approval_required"), proposal)
+        self.assertEqual(proposal.get("dispatched_groups"), [])
+        approved_files = proposal.get("scenario_files") or {}
+        self.assertTrue(approved_files)
+        with self.assertRaises(Exception):
+            engine.apply_gate_decision(pid, "G2", {
+                "action": "approve_scenarios", "manifest_sha256": "0" * 64})
+        engine.apply_gate_decision(pid, "G2", {
+            "action": "approve_scenarios", "manifest_sha256": proposal["manifest_sha256"]})
+        state = engine._load_e1_e8_state(engine.get_session(pid))
+        published = state["plan"]["published_plan"]
+        self.assertEqual(published["plan_version"], 2)
+        self.assertEqual(set(approved_scenario_files(published)), set(approved_files))
+        required = sorted(gid for gid, entry in published["groups"].items() if entry.get("required"))
+        self.assertEqual(required, [
+            "TG-BOOTSTRAP-TECH", "TG-GDD-M01", "TG-GDD-M02", "TG-INTEG-RUNTIME"])
+
+        contract_cfg = {
+            "project_id": pid, "spec_version": SPEC, "approval_id": "isolated-approval",
+            "plan_sha256": published["plan_sha256"],
+            "scenario_files": {}, "scenario_sha256": stable_json_sha256({}),
+            "required_groups": required, "optional_groups": [],
+            "engine": "html5-web", "html_cases": [CASE],
+            "browser_executable": browser,
+        }
+        exec_rt = StandaloneExecutionRuntime({
+            "state_root": str(base / "exec"),
+            "execution_http_bridge": True,
+            "shared_blob_dir": str(base / "shared_blobs"),
+            "integration_owner": "execution",
+            "delegation": {"target_branch": "new-SE"},
+            "total_release_contracts": [contract_cfg],
+            "execution_reconcile_interval_seconds": 0,
+        }, base_dir=ROOT, force_mock=False)
+        self.addCleanup(exec_rt.close)
+        roster = Roster.defaults().model_dump()
+        roster["mode"] = "api"
+        settings = {"provider": "compatible", "api_base": pbase + "/v1",
+                    "api_key_env": "SE_EXEC_TEST_API_KEY"}
+        for agent in roster["producers"]:
+            agent.update(settings, model=f"producer-{agent['id']}", adapter="api")
+        for role, agent in roster["reviewers"].items():
+            agent.update(settings, model=f"review-{role}", adapter="api")
+        for role in ("dispatch", "merge"):
+            roster[role].update(settings, model=role, adapter="api")
+        roster["total_qa"].update(settings, model="total-qa", adapter="api")
+        exec_rt.set_default_roster(roster)
+
+        server = ExecutionHTTPServer(("127.0.0.1", engine_port), exec_rt, ROOT / "frontend")
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+
+        def deterministic_l2(*args, **kwargs):
+            return Level2Report(
+                decision="PASS", reviewer_model="local-deterministic-stub",
+                findings=[], notes="deterministic local model stub")
+
+        patchers = [
+            patch("execution_plane.total_verify.run_level2_qa", side_effect=deterministic_l2),
+            patch("execution_plane.total_merger.run_level2_qa", side_effect=deterministic_l2),
+            patch("orchestrator.engine.author_scenarios_for_sys", side_effect=author_locally),
+        ]
+        for pch in patchers:
+            pch.start()
+        try:
+            self.assertEqual(engine.channel.mode, "http")
+            self.assertTrue(engine.channel.base_url.startswith("http://127.0.0.1:"))
+
+            def cmd(action, **fields):
+                body = {"command_id": str(uuid4()), "spec_version": SPEC, **fields}
+                return exec_rt.apply_command(pid, action, body)
+
+            def deliver_group(gid, *, activate=True):
+                ar = exec_rt.autorun_group(
+                    pid, group_id=gid, approve_pending=True, max_workers=1)
+                self.assertTrue(ar.get("delivered"), (gid, ar.get("errors"), ar))
+                exec_rt.poll_protocol(pid)
+                synced = engine.sync_execution(pid)
+                self.assertIn(gid, synced.get("received_deliveries") or [], synced)
+                rec = engine.receive_e8_package(pid, gid)
+                self.assertEqual(rec.get("verdict"), "TECH_ACCEPTED", rec)
+                self.assertEqual(rec.get("verification_mode"), "delegated_receipt", rec)
+                self.assertTrue(rec.get("merge_audit_receipt"))
+                engine.sync_execution(pid)
+                if activate:
+                    act = engine.activate_milestone(pid, gid)
+                    self.assertEqual(act.get("status"), "MILESTONE_ACTIVE", act)
+                    engine.sync_execution(pid)
+                return rec
+
+            first = engine.dispatch_ready_groups(pid)
+            self.assertEqual(first.get("dispatched_groups"), ["TG-BOOTSTRAP-TECH"], first)
+            self.assertIn(pid, exec_rt._sessions)
+            self.assertEqual(
+                exec_rt.get_snapshot(pid)["plan"]["graph_sha256"], published["plan_sha256"])
+
+            processed = {}
+            boot = "TG-BOOTSTRAP-TECH"
+            first_boot = deliver_group(boot, activate=False)
+            processed[boot] = first_boot
+
+            before_rework = exec_rt.get_snapshot(pid)["integration"]["rework_generation"]
+            rejected = cmd(
+                "reject_total", rejected_by="isolated-test", audit_id="rework-1",
+                reason="deterministic rework before activation",
+                rejected_task_ids=["TECH-001"])
+            self.assertEqual(rejected["integration_action"]["status"], "REWORK")
+            rework_generation = rejected["integration"]["rework_generation"]
+            self.assertGreater(rework_generation, before_rework)
+            engine.sync_execution(pid)
+
+            second_boot = deliver_group(boot, activate=True)
+            self.assertEqual(second_boot["verdict"], "TECH_ACCEPTED")
+            self.assertNotEqual(second_boot["package_sha256"], first_boot["package_sha256"])
+            self.assertNotEqual(second_boot["candidate_commit"], first_boot["candidate_commit"])
+            processed[boot] = second_boot
+
+            guard = 0
+            while len(processed) < len(required) and guard < 12:
+                guard += 1
+                dispatched = engine.dispatch_ready_groups(pid)
+                gids = dispatched.get("dispatched_groups") or []
+                self.assertTrue(gids, (processed, dispatched))
+                for gid in gids:
+                    processed[gid] = deliver_group(gid, activate=True)
+            self.assertEqual(sorted(processed), required)
+            self.assertEqual(
+                {r["verification_mode"] for r in processed.values()},
+                {"delegated_receipt"})
+
+            declared = cmd("declare_complete", declared_by="isolated-test")
+            self.assertEqual(declared["integration_action"]["status"], "DECLARED")
+            qa = cmd("run_qa_final", triggered_by="isolated-test", actor="isolated-test")
+            self.assertEqual(qa["integration_action"]["status"], "PASSED")
+            report_summary = qa["integration_action"]["qa_final"]
+            self.assertTrue(report_summary["passed"])
+            self.assertTrue(report_summary["release_eligible"])
+            self.assertEqual(report_summary["verification_mode"], "real")
+            self.assertEqual(report_summary["blocking_reasons"], [])
+            self.assertEqual(report_summary["release_blockers"], [])
+
+            snap = exec_rt.get_snapshot(pid)
+            integration = snap["integration"]
+            self.assertEqual(integration["state"], "AWAITING_TOTAL_ACCEPTANCE")
+            self.assertEqual(integration["rework_generation"], rework_generation)
+            self.assertEqual(integration["counts"]["merged"], 4)
+            self.assertEqual(integration["counts"]["rejected"], 0)
+            merger = exec_rt.service._get_total_merger()
+            latest_packages = {}
+            for row in merger.store.list_packages(pid, SPEC):
+                latest_packages[row["group_id"]] = row
+            for gid in required:
+                self.assertTrue(latest_packages.get(gid), gid)
+                self.assertEqual(latest_packages[gid]["status"], "MERGED", latest_packages[gid])
+                self.assertEqual(
+                    (latest_packages[gid].get("receipt") or {}).get("verification_mode"),
+                    "real")
+            evidence = published_acceptance_evidence(published)
+            self.assertEqual(
+                integration["qa_final"]["acceptance_basis_sha256"],
+                evidence["acceptance_basis_sha256"])
+            self.assertEqual(integration["qa_final"]["plan_sha256"], published["plan_sha256"])
+
+            l2_awaiting = engine.sync_execution(pid)
+            self.assertEqual(l2_awaiting["project_state"], "AWAITING_RELEASE")
+            self.assertTrue(l2_awaiting["l3_qa_sync"]["completed"])
+
+            accepted = cmd("accept_total", approved_by="isolated-test", audit_id="accept-1")
+            self.assertEqual(accepted["integration_action"]["status"], "RELEASED")
+            final_delivery = exec_rt.service._get_total_merger().final_delivery(pid, SPEC)
+            self.assertIsNotNone(final_delivery)
+            final_report = final_delivery.qa_final_report
+            self.assertIsNotNone(final_report)
+            self.assertTrue(final_report.release_eligible)
+            self.assertEqual(final_report.acceptance_basis_sha256,
+                             evidence["acceptance_basis_sha256"])
+            release_evidence = (final_report.model_extra or {}).get("release_evidence") or {}
+            self.assertEqual(release_evidence.get("entry"), "game/index.html")
+            self.assertEqual(release_evidence.get("entry_result"), "PASS")
+            self.assertEqual(release_evidence.get("steps"), [
+                {"case": "finish", "step": "click-finish", "outcome": "win"}])
+            self.assertEqual(final_report.rework_generation, rework_generation)
+
+            git = merger._git(pid, SPEC)
+            repo = merger.repo_path(pid, SPEC)
+            tag = final_delivery.release_tag
+            self.assertEqual(tag, "release/v1.0.0")
+            self.assertEqual(
+                run_git(git, ["rev-parse", f"refs/tags/{tag}^{{commit}}"]),
+                final_report.head_commit)
+            self.assertEqual(run_git(git, ["rev-parse", "main"]), final_report.head_commit)
+            self.assertEqual(run_git(git, ["status", "--porcelain"]), "")
+            self.assertEqual(run_git(git, ["tag", "--list"]).splitlines(), [tag])
+            integ_receipt = next(
+                receipt for receipt in final_delivery.package_receipts
+                if receipt.group_id == "TG-INTEG-RUNTIME")
+            self.assertEqual(
+                run_git(git, ["show", "-s", "--format=%s", f"refs/tags/{tag}"]),
+                f"[{SPEC}] TG-INTEG-RUNTIME: total-merge TG-INTEG-RUNTIME "
+                f"{integ_receipt.package_sha256[:12]}")
+            self.assertTrue((Path(repo) / "game" / "index.html").is_file())
+
+            l2_released = engine.sync_execution(pid)
+            self.assertEqual(l2_released["project_state"], "RELEASED")
+            self.assertTrue(l2_released["l3_qa_sync"]["changed"])
+            session_after = engine.get_session(pid)
+            self.assertEqual(session_after.project_state, ProjectState.RELEASED)
+            self.assertEqual(session_after.tasks["QA-FINAL"].state, TaskStatus.SUCCEEDED)
+            self.assertTrue(session_after.qa_final_report_ref)
+            report_path = engine.store.project_dir(pid) / session_after.qa_final_report_ref
+            projected = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(projected["acceptance_basis_sha256"],
+                             evidence["acceptance_basis_sha256"])
+            self.assertEqual(projected["source"], "l3_execution_snapshot")
+            l2_again = engine.sync_execution(pid)
+            self.assertEqual(l2_again["project_state"], "RELEASED")
+            self.assertFalse(l2_again["l3_qa_sync"]["changed"])
+            self.assertTrue(any(m == "producer-system" or m.startswith("producer-")
+                                for m, _tid, _kind in provider.calls))
+        finally:
+            for pch in patchers:
+                pch.stop()
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=5)
+            provider.shutdown()
+            provider.server_close()
+            provider_thread.join(timeout=5)
+
+    @staticmethod
+    def _restore_env(old):
+        if old is None:
+            os.environ.pop("SE_EXEC_TEST_API_KEY", None)
+        else:
+            os.environ["SE_EXEC_TEST_API_KEY"] = old
+
+    @staticmethod
+    def _cleanup_base(base: Path):
+        import shutil
+        shutil.rmtree(base, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    import unittest
+
+    unittest.main()

@@ -18,6 +18,7 @@ from engine_plugins.contracts import (
     SYSTEM_PATH_CASE_RULE,
     normalize_system_skeleton_paths,
 )
+from engine_plugins.registry import EnginePluginRegistry
 from orchestrator.tech_bootstrap import get_task_writable_paths
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.context import pack_task_context
@@ -159,6 +160,46 @@ class BootstrapLowercasePathTest(unittest.TestCase):
                 sorted(p.name for p in (ws2 / "game" / "src" / "systems").iterdir()),
                 ["sys-003"],
             )
+
+    def test_external_plugin_entries_normalize_uppercase_tech_skeleton(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="skeleton_external_") as tmp:
+            root = Path(tmp)
+            registry = EnginePluginRegistry(
+                base_dir=ROOT,
+                settings_path=root / "engine_plugins.json",
+            )
+            for engine in ("html5-web", "godot4-2d"):
+                with self.subTest(engine=engine):
+                    ws = root / engine
+                    upper_dir = ws / "game" / "src" / "systems" / "SYS-010"
+                    upper_dir.mkdir(parents=True)
+                    (upper_dir / "SYS-010_system.json").write_text("{}", encoding="utf-8")
+                    test_dir = ws / "game" / "tests" / "systems" / "SYS-011"
+                    test_dir.mkdir(parents=True)
+                    (test_dir / "SYS-011.test.js").write_text("// test\n", encoding="utf-8")
+
+                    plugin = registry.resolve(engine)
+                    session = SimpleNamespace(project_id="p", tech_profile=None)
+                    modified = plugin.inject_harness(session, ws)
+                    self.assertIn("game/src/systems/sys-010", modified)
+                    self.assertIn("game/src/systems/sys-010/sys-010_system.json", modified)
+                    self.assertIn("game/tests/systems/sys-011", modified)
+                    self.assertIn("game/tests/systems/sys-011/sys-011.test.js", modified)
+                    self.assertEqual(
+                        sorted(p.name for p in (ws / "game" / "src" / "systems").iterdir()),
+                        ["sys-010"],
+                    )
+                    self.assertEqual(
+                        sorted(
+                            p.name
+                            for p in (ws / "game" / "src" / "systems" / "sys-010").iterdir()
+                        ),
+                        ["sys-010_system.json"],
+                    )
+                    self.assertEqual(
+                        sorted(p.name for p in (ws / "game" / "tests" / "systems").iterdir()),
+                        ["sys-011"],
+                    )
 
     def test_tech_bootstrap_writable_paths_are_lowercase(self) -> None:
         paths = get_task_writable_paths(TaskKind.SYS, req_id="SYS-001")
