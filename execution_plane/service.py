@@ -172,7 +172,7 @@ GODOT_SYS_RULES = (
     "仅增减支持 clamp 的 [下限,上限]。用 emit_events 数组发事件。"
     "逐条验证场景及未覆盖的业务规则，不得按场景编号硬编码。"
     "数值单一事实源（与 QA 场景作者共享，2026-12-20）：需求未给数值时统一约定——"
-    "阻力类状态 initial_state 基线=1.0，惩罚规则 when_state 阻力=1 时 set 2.0、=2 时 set 3.0 并 emit 惩罚事件；"
+    "阻力类状态 initial_state 基线=1.0，惩罚只写一条增量规则 set_state 阻力=\"+1\" 并 emit 惩罚事件；禁止分档赋值阶梯（when 阻力=1 set 2.0、when 阻力=2 set 3.0 会在同一动作内级联命中 1->2->3->4，确定性预检直接打回）；"
     "推进输入按 when_state 阻力分档：=1 推进+0.5、=2 推进+0.25、>=3 推进+0.125（clamp[0,1]），达1.0 转终局状态并发完成事件；"
     "按压释放分支靠 mode 区分：on_input=IN_RELEASE 且 mode=similar 才惩罚，mode=dissimilar 或无 mode 不惩罚、不改阻力。"
     "禁止发明契约外内部状态（如 press_start_time/last_duration/similar_count/press_count），只用契约 states。"
@@ -2866,7 +2866,7 @@ class ExecutionService:
                 # recovery_only 也不例外（旧逻辑 recovery_only 跳过冻结）。
                 for item in group["items"].values():
                     block = item.get("blocking")
-                    if block and not block.get("resolved_at") and not block.get("frozen_at") and now >= block["freeze_due_at"]:
+                    if block and not block.get("resolved_at") and not block.get("frozen_at") and block.get("freeze_due_at") and now >= block["freeze_due_at"]:  # 硬闸/NO_VERDICT block 无 freeze_due_at（2026-12-21 reconcile KeyError 实证）
                         block["frozen_at"] = utc_now_iso()
                         self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": True})
                         self._save(db, key, plan)
@@ -4696,8 +4696,20 @@ class ExecutionService:
         abandongroup 等人工裁决不接受 auto。
         """
         mode = body.get("approval_mode") or "human"
-        require(mode in {"human", "auto"}, "approval_mode 只能是 human 或 auto。")
+        require(mode in {"human", "auto", "operator"},
+                "approval_mode 只能是 human、auto 或 operator。")
         source = body.get("approval_source")
+        if mode == "operator":
+            # 运营裁决通道（2026-12-21）：收敛硬闸/NO_VERDICT 挂起的正式出口之一。
+            # 与 auto 的区别：auto 是 approve_pending 批量自动通过，永不得重开硬闸挂起；
+            # operator 是运营方在负责人显式授权（如限定尝试次数续跑）下逐项裁决，
+            # 必须带 approval_source 说明授权出处，actor 记 operator_auto_approver，
+            # 绝不冒充 human_director。只允许 retryround，不允许 approve/abandon。
+            require(action == "retryround",
+                    "运营裁决只适用于 retryround 解挂，approve/abandongroup 不能走 operator。")
+            require(isinstance(source, str) and 0 < len(source.strip()) <= 256,
+                    "运营裁决需要显式授权来源 approval_source。")
+            return "operator", source.strip(), "operator_auto_approver"
         if mode == "auto":
             require(action in {"approve", "retryround"},
                     "自动审批只适用于 approve/retryround，人工裁决不能走 auto。")

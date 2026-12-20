@@ -100,10 +100,15 @@ reject 后终检报告快照保留）；P0-2 冒烟作用域（bootstrap 空作�
 autorun 锁解耦、F10 重启基线持久化、F14 预留文案区分；`orchestrator_runtime.yaml`
 明文 api_key 已删改 `api_key_env: SE_ORCHESTRATOR_API_KEY`（旧 key 轮换仍须负责人
 执行）。未到项见本轮提交说明。
-- **Godot 全链路（真 API 已跑 168 轮，2026-12-20 晚）**：8 组中 6 组已激活合流
-（TG-BOOTSTRAP-TECH、TG-M01、TG-M02、TG-M03、TG-M04、TG-M06），卡 **TG-M05**
-（美术三件 SVG 状态语义区分连续被 L2 QA 打回，生产规则已补、生产者未收敛）；
-TG-INTEG-RUNTIME 联调组等 M05；QA-FINAL 未跑通，未 RELEASED。
+- **Godot 全链路（真 API 168 轮 + 2026-12-21 续跑 10 波）**：8 组中 **7 组已激活合流**
+（TG-BOOTSTRAP-TECH、TG-M01~M06，含 TG-M05 于续跑第 7 波 MILESTONE_ACTIVE，
+总工程 head `860d29df`）；只剩 TG-INTEG-RUNTIME 未派——L2 dispatched 状态停在
+DELIVERED（pending 回执未 receive/activate），pilot 扩面闸据 L2 状态阻断联调派发，
+续跑脚本已修（MILESTONE_ACTIVE 且有 pending 时仍走 receive+activate），待再批次数续跑；
+QA-FINAL 未跑，未 RELEASED。续跑实证修复：SYS 分档赋值级联阶梯预检+提示词矛盾修正、
+asset_synth intent 结构几何（门框中空/门板凹槽/符文）、approval_mode=operator 运营裁决
+解挂通道、check config 等价 harness 命令规范化（L2/L3 摘要漂移）、reconcile 硬闸
+block 守卫。失败记账见续跑现场 run_state/failure_ledger_20261221.md（本地）。
 游戏 `one-click-door-godot` 尚不能交付试玩。168 轮实证沉淀的待修复项见
 `docs/12_20_repair_list_for_codex.md`（P0 挡 RELEASED 项在前）。
 - **审计整改**（`docs/12_20_l2_l3_remaining_audit.md` → `docs/12_20_l2_l3_audit_remediation.md`）：

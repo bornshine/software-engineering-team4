@@ -140,6 +140,21 @@ def _extract_project_thresholds(session: SessionState, bundle: HandoffBundle, ch
     }
 
 
+def canonicalize_harness_command(cmd: Any) -> Any:
+    """规范化 harness 命令的等价 shell 前缀写法（2026-12-21 实证漂移）。
+
+    L2 持久化 session 的旧模板 ``cd game || cd . && ...`` 与 L3 从 bundle
+    重建 session 的新模板 ``{ cd game 2>/dev/null || cd .; } && ...`` 语义
+    等价，但字符串进 check_config 哈希后两侧摘要漂移，总合流 receive 被
+    check_config_drift 误拦。构建 check config 时统一为新模板写法。"""
+    if not isinstance(cmd, str):
+        return cmd
+    text = cmd.strip()
+    for old in ("cd game || cd . && ", "cd game 2>/dev/null || cd . && "):
+        if text.startswith(old):
+            return "{ cd game 2>/dev/null || cd .; } && " + text[len(old):]
+    return cmd
+
 def _check_applicability(
     check_id: str,
     session: SessionState,
@@ -200,20 +215,20 @@ def _check_applicability(
         return applicable, ("非程序内容件可声明 1:1 落地索引" if applicable else "纯程序项目无内容落地"), {}
     if check_id == "SYS.SCENARIO.REPLAY":
         return has_sys, ("项目包含系统需求并由独立 QA 编写场景" if has_sys else "无系统需求"), {
-            "scenario_replay_cmd": session.tech_profile.runtime_harness.get("scenario_replay"),
+            "scenario_replay_cmd": canonicalize_harness_command(session.tech_profile.runtime_harness.get("scenario_replay")),
         }
     if check_id == "INTEG.BUILD.SMOKE":
         return has_integ, ("模块集成候选需要按技术契约执行构建与冒烟并保存日志" if has_integ else "无模块联调节点"), {
-            "build_cmd": session.tech_profile.runtime_harness.get("build"),
-            "smoke_cmd": session.tech_profile.runtime_harness.get("smoke") or session.tech_profile.runtime_harness.get("unit_test"),
+            "build_cmd": canonicalize_harness_command(session.tech_profile.runtime_harness.get("build")),
+            "smoke_cmd": canonicalize_harness_command(session.tech_profile.runtime_harness.get("smoke") or session.tech_profile.runtime_harness.get("unit_test")),
         }
     if check_id == "INTEG.SCENARIO.REPLAY":
         return has_integ and has_sys, "模块集成候选复跑模块关联 SYS 场景", {
-            "scenario_replay_cmd": session.tech_profile.runtime_harness.get("scenario_replay"),
+            "scenario_replay_cmd": canonicalize_harness_command(session.tech_profile.runtime_harness.get("scenario_replay")),
         }
     if check_id == "QA_FINAL.SCENARIO.REPLAY":
         return has_sys, "封版候选执行全项目适用 SYS 及跨模块场景回放", {
-            "scenario_replay_cmd": session.tech_profile.runtime_harness.get("scenario_replay"),
+            "scenario_replay_cmd": canonicalize_harness_command(session.tech_profile.runtime_harness.get("scenario_replay")),
         }
     return True, "默认适用", {}
 
@@ -248,13 +263,16 @@ def build_project_check_config(
 
     harness = dict(session.tech_profile.runtime_harness)
     commands = {
-        "build": harness.get("build"),
-        "smoke": harness.get("smoke") or harness.get("unit_test"),
-        "unit_test": harness.get("unit_test"),
-        "scenario_replay": harness.get("scenario_replay"),
-        "perf_probe": harness.get("perf_probe"),
-        "save_load_roundtrip": harness.get("save_load_roundtrip"),
-        "render_preview": harness.get("render_preview"),
+        key: canonicalize_harness_command(value)
+        for key, value in {
+            "build": harness.get("build"),
+            "smoke": harness.get("smoke") or harness.get("unit_test"),
+            "unit_test": harness.get("unit_test"),
+            "scenario_replay": harness.get("scenario_replay"),
+            "perf_probe": harness.get("perf_probe"),
+            "save_load_roundtrip": harness.get("save_load_roundtrip"),
+            "render_preview": harness.get("render_preview"),
+        }.items()
     }
 
     evidence_root = f"{session.project_id}/{evidence_subdir}"

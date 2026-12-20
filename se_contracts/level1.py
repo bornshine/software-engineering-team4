@@ -51,6 +51,43 @@ SVG_HEIGHT_RE = re.compile(r'\bheight\s*=\s*"([0-9]+(?:\.[0-9]+)?)(?:px)?"')
 SVG_VIEWBOX_RE = re.compile(r'\bviewBox\s*=\s*"\s*[-0-9.]+\s+[-0-9.]+\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?)\s*"')
 
 
+def find_cascade_ladder_rules(transitions: Any) -> List[str]:
+    """检测分档赋值阶梯：同 (on_input,on_event,mode) 下 when X=a set X=b
+    与 when X=b set X=c 并存时，回放器同动作内所有命中顺序生效会级联
+    a->b->c（2026-12-21 SYS-002 实证：阻力 1->2->3->4，期望 2.0）。
+    返回可执行反馈列表；增量写法（set "+1"）与分档推进（when 阻力分档
+    set 另一状态 progress）不误报。"""
+    findings: List[str] = []
+    if not isinstance(transitions, list):
+        return findings
+    rules = [r for r in transitions if isinstance(r, dict)]
+    def scalar(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+    for i, a in enumerate(rules):
+        when_a = a.get("when_state") if isinstance(a.get("when_state"), dict) else {}
+        set_a = a.get("set_state") if isinstance(a.get("set_state"), dict) else {}
+        for key, target in set_a.items():
+            if key not in when_a or not scalar(when_a[key]) or not scalar(target):
+                continue
+            for b in rules:
+                if b is a:
+                    continue
+                if (b.get("on_input"), b.get("on_event"), b.get("mode")) != \
+                        (a.get("on_input"), a.get("on_event"), a.get("mode")):
+                    continue
+                when_b = b.get("when_state") if isinstance(b.get("when_state"), dict) else {}
+                set_b = b.get("set_state") if isinstance(b.get("set_state"), dict) else {}
+                if scalar(when_b.get(key)) and float(when_b[key]) == float(target) \
+                        and scalar(set_b.get(key)):
+                    findings.append(
+                        f"transitions 级联阶梯：{a.get('on_input')} mode={a.get('mode')} "
+                        f"when {key}={when_a[key]} set {key}={target} 与 when {key}={when_b[key]} "
+                        f"set {key}={set_b[key]} 会在同一动作内级联命中"
+                        f"（{when_a[key]}->{target}->{set_b[key]}）。"
+                        f"改单条增量规则 set_state {key} 增量字符串（如 \"+1\"），不要分档赋值。")
+                    break
+    return findings
+
 def _check_required_index_fields(items: Any, required_fields: List[str], kind_label: str) -> List[str]:
     if not isinstance(items, list) or not items:
         return [f"{kind_label} index.yaml 缺少非空 items 列表。"]
@@ -359,6 +396,22 @@ def run_level1_checks(
                     "findings": grounding["findings"],
                 },
                 run_mode="REAL"))
+
+        # 级联阶梯预检（2026-12-21）：先于回放给可执行反馈，避免生产者
+        # 只看到期望/实际数值差而重复分档赋值写法触发收敛硬闸。
+        cascade_findings: List[str] = []
+        for rel in changed_files:
+            p = workdir / rel
+            if p.is_file() and p.suffix.lower() == ".json" and "_system" in p.name:
+                try:
+                    doc = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+                except Exception:
+                    continue
+                if isinstance(doc, dict):
+                    cascade_findings.extend(find_cascade_ladder_rules(doc.get("transitions")))
+        if cascade_findings:
+            failed.extend(cascade_findings)
+            details["cascade_ladder"] = cascade_findings
 
         # 19. SYS.SCENARIO.REPLAY（真实模式下自动透传 tech_profile.runtime_harness['scenario_replay']）
         scenarios = load_scenarios_from_dir(workdir, task.req_id)

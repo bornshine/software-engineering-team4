@@ -417,6 +417,42 @@ def synthesize_svg_bytes(
         lines.extend(_state_svg_lines(canonical_state, w, h, colors, px, py))
         lines.append("</svg>\n")
         return "\n".join(lines).encode("utf-8")
+    # intent 结构分支（2026-12-21 M05 实证）：无 state 的不同资产（门框/门板/符文）
+    # 此前全落 else 通用 rect+circle 模板，index intent 声明的中空/凹槽/符文结构
+    # 几何上不存在，被 L2 QA 正确打回。按 intent 关键词生成可辨结构几何；
+    # 顺序符文>门框>门板（门框 intent 常提及门板滑动空间、符文 intent 常提及门板）。
+    cx, cy = w // 2, h // 2
+    if any(k in low_meta for k in ("符文", "rune", "glyph", "铭文")):
+        r = max(8, min(w, h) // 3)
+        lines.append(f'  <polygon points="{cx},{cy - r} {cx + r},{cy} {cx},{cy + r} {cx - r},{cy}" fill="none" stroke="{accent}" stroke-width="3" />')
+        lines.append(f'  <circle cx="{cx}" cy="{cy}" r="{max(4, r // 2)}" fill="{primary}" fill-opacity="0.45" stroke="{primary}" stroke-width="2" />')
+        lines.append(f'  <line x1="{cx}" y1="{cy - r}" x2="{cx}" y2="{cy + r}" stroke="{highlight}" stroke-width="2" />')
+        lines.append(f'  <line x1="{cx - r}" y1="{cy}" x2="{cx + r}" y2="{cy}" stroke="{highlight}" stroke-width="2" />')
+        lines.append(f'  <circle cx="{cx}" cy="{cy}" r="{max(3, r // 5)}" fill="{accent}" />')
+        lines.append("</svg>\n")
+        return "\n".join(lines).encode("utf-8")
+    if any(k in low_meta for k in ("门框", "frame", "门洞", "滑槽")):
+        # 中空门框：外框粗描边 + 内洞透明（fill none）+ 两侧滑槽线，预留门板空间
+        inset = max(6, min(w, h) // 10)
+        lines.append(f'  <rect x="{inset // 2}" y="{inset // 2}" width="{w - inset}" height="{h - inset}" rx="{max(2, min(w, h) // 24)}" fill="none" stroke="{primary}" stroke-width="{max(4, min(w, h) // 16)}" />')
+        lines.append(f'  <rect x="{inset * 2}" y="{inset * 2}" width="{max(4, w - inset * 4)}" height="{max(4, h - inset * 3)}" fill="none" stroke="{accent}" stroke-width="2" stroke-dasharray="8 5" />')
+        for sx in (inset, w - inset):
+            lines.append(f'  <line x1="{sx}" y1="{inset * 2}" x2="{sx}" y2="{h - inset}" stroke="{highlight}" stroke-width="3" />')
+        lines.append(f'  <rect x="{inset // 2}" y="{h - inset}" width="{w - inset}" height="{max(3, inset // 2)}" fill="{accent}" />')
+        lines.append("</svg>\n")
+        return "\n".join(lines).encode("utf-8")
+    if any(k in low_meta for k in ("门板", "panel", "凹槽", "groove", "石门", "door")):
+        # 门板：实心板体 + 横向凹槽（多条横线）+ 把手圆，区别于门框中空
+        inset = max(4, min(w, h) // 14)
+        lines.append(f'  <rect x="{inset}" y="{inset}" width="{w - inset * 2}" height="{h - inset * 2}" rx="{max(2, min(w, h) // 20)}" fill="{primary}" fill-opacity="0.85" stroke="{accent}" stroke-width="3" />')
+        grooves = 4
+        for i in range(grooves):
+            gy = int(h * (0.22 + 0.56 * i / max(1, grooves - 1)))
+            lines.append(f'  <line x1="{inset * 2}" y1="{gy}" x2="{w - inset * 2}" y2="{gy}" stroke="{bg}" stroke-width="{max(2, min(w, h) // 40)}" />')
+            lines.append(f'  <line x1="{inset * 2}" y1="{gy + max(2, min(w, h) // 40)}" x2="{w - inset * 2}" y2="{gy + max(2, min(w, h) // 40)}" stroke="{highlight}" stroke-width="1" opacity="0.7" />')
+        lines.append(f'  <circle cx="{int(w * 0.78)}" cy="{cy}" r="{max(4, min(w, h) // 18)}" fill="none" stroke="{accent}" stroke-width="3" />')
+        lines.append("</svg>\n")
+        return "\n".join(lines).encode("utf-8")
     if is_bg:
         lines.append(f'  <rect x="0" y="0" width="{w}" height="{h}" fill="{bg}" />')
         horizon = int(h * 0.62)
