@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
-from .plain_language import UI_SIMPLICITY_HARD_RULE, short_text
+from .plain_language import HUMAN_DIRECTIVES_PROMPT_RULE, UI_SIMPLICITY_HARD_RULE, short_text
 from .schemas import (
     CanonFactEntry,
     DeliberationError,
@@ -274,6 +274,7 @@ def run_step3_tree_fill(
     canon_entries: List[CanonFactEntry],
     registry: AdapterRegistry,
     *,
+    human_directives: Optional[List[str]] = None,
     emit: Optional[LiveEmitter] = None,
 ) -> Step3State:
     """
@@ -284,6 +285,7 @@ def run_step3_tree_fill(
     - 3D：四工种各自通读归并后的整张纯需求表，独立生成全局 understanding_echo。
     """
     step3 = Step3State()
+    directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
     valid_gdd_ids = {s.gdd_id for s in skeleton.systems}
     valid_canon_ids = {c.canon_id for c in canon_entries}
     state_meta = {
@@ -305,6 +307,7 @@ def run_step3_tree_fill(
                 f"{STEP3_ROLE_HINTS['system']}"
                 f"{ACCEPTANCE_INTENT_RULE}"
                 f"{UI_SIMPLICITY_HARD_RULE}"
+                f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
                 "一次性产出本系统的 5 槽位、系统需求卡与跨场景通用表现需求（不得重复拆分具体场景资产）。"
                 '严格只输出一个合法 JSON 对象：{"anchor_heading": str, "entry_trigger": str, "core_rules": str, '
                 '"win_exit": str, "fail_exit": str, "experience_intent": str, "acceptance_oracle": str, "anchor_polish_note": str, '
@@ -324,6 +327,7 @@ def run_step3_tree_fill(
                 "root": skeleton.root.model_dump(mode="json"),
                 "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
                 "system_node": sys_node.model_dump(mode="json"),
+                "human_directives": directives,
             },
             timeout_sec=180,
         )
@@ -387,10 +391,13 @@ def run_step3_tree_fill(
     def _fill_interaction_matrix() -> List[SystemInteractionRuleDraft]:
         im_resp = registry.get("specialist:system").invoke(
             "step3_interaction_matrix",
-            '汇总全部系统状态与事件，产出 system_interaction_matrix 锁死跨系统同帧并发仲裁规则。严格只输出一个合法 JSON 对象：{"rules": [{"pair": ["SYS-001", "SYS-002"], "concurrent_trigger": str, "resolution_rule": str}]}。',
+            '汇总全部系统状态与事件，产出 system_interaction_matrix 锁死跨系统同帧并发仲裁规则。'
+            f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+            '严格只输出一个合法 JSON 对象：{"rules": [{"pair": ["SYS-001", "SYS-002"], "concurrent_trigger": str, "resolution_rule": str}]}。',
             {
                 "system_ids": [s.sys_id for s in skeleton.systems],
                 "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
+                "human_directives": directives,
             },
         )
         if not im_resp.ok:
@@ -409,11 +416,13 @@ def run_step3_tree_fill(
             "step3_scene_beats",
             '你是本场景内容牵头方。在唤醒其他工种前，先写 5 行极简场景情绪节拍卡（起承转合与静默/高潮拐点），供其余工种同步对齐。'
             f"{UI_SIMPLICITY_HARD_RULE}"
+            f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
             '严格只输出一个合法 JSON 对象：{"emotion_beats": [str, str, str, str, str]}。',
             {
                 "leaf": leaf.model_dump(mode="json"),
                 "parent_summary": parent_summary,
                 "root_promise": skeleton.root.core_experience_promise,
+                "human_directives": directives,
             },
         )
         if not beats_resp.ok:
@@ -438,6 +447,7 @@ def run_step3_tree_fill(
                     f"你是{DISCIPLINE_ROLE_ZH.get(disc, disc)}纯需求专家。{STEP3_ROLE_HINTS.get(disc, '')}"
                     f"{ACCEPTANCE_INTENT_RULE}"
                     f"{UI_SIMPLICITY_HARD_RULE}"
+                    f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
                     "严格依据本场景 5 行情绪节拍卡与冻结符号表产出场景绑定需求，绝不越界重写全局系统或已冻结设定。"
                     '严格只输出一个合法 JSON 对象：{"deliverable": {"req_id": str, "discipline": "' + disc + '", '
                     '"tree_path": str, "title": str, "linked_gdd_ref": str, "priority": "P0"|"P1"|"P2", "size_hint": "S"|"M"|"L", '
@@ -452,6 +462,7 @@ def run_step3_tree_fill(
                     "emotion_beats": beats,
                     "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
                     "canon_entries": [c.model_dump(mode="json") for c in canon_entries],
+                    "human_directives": directives,
                 },
                 timeout_sec=180,
             )
@@ -545,13 +556,13 @@ def run_step3_tree_fill(
             step3.world_fills[lf.scene_id] = world_map[lf.scene_id]
 
     # ---- 3B+：文案填充（玩法/美术/音频定稿后，由叙事文案主笔写出玩家可见文案，并入现有叙事需求表） ----
-    generate_copywriting_pack(boundary, skeleton, canon_entries, step3, registry, emit=emit)
+    generate_copywriting_pack(boundary, skeleton, canon_entries, step3, registry, human_directives=directives, emit=emit)
 
     # ---- 3C：$0 Python DFS Tree Reduce 确定性归并 ----
     tree_reduce(boundary, skeleton, step3)
 
     # ---- 3D：四工种通读各自归并后的整张需求表，生成全局 understanding_echo ----
-    generate_whole_table_echoes(boundary, step3, registry, emit=emit)
+    generate_whole_table_echoes(boundary, step3, registry, human_directives=directives, emit=emit)
     # 回填进归并草稿
     for disc in ALL_DISCIPLINES:
         if disc in step3.understanding_echoes and disc in step3.reduced_requirements:
@@ -582,6 +593,7 @@ def generate_copywriting_pack(
     step3: Step3State,
     registry: AdapterRegistry,
     *,
+    human_directives: Optional[List[str]] = None,
     emit: Optional[LiveEmitter] = None,
 ) -> None:
     """
@@ -590,6 +602,7 @@ def generate_copywriting_pack(
     不改需求表结构、不改交付格式。
     """
     adp = registry.get("specialist:narrative")
+    directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
     safe_emit(
         emit,
         "specialist:narrative",
@@ -639,7 +652,7 @@ def generate_copywriting_pack(
     ]
     resp = adp.invoke(
         "step3_copywriting",
-        COPYWRITING_PROMPT,
+        COPYWRITING_PROMPT + "\n" + HUMAN_DIRECTIVES_PROMPT_RULE,
         {
             "project_id": boundary.project_id,
             "project_name": boundary.project_name,
@@ -653,6 +666,7 @@ def generate_copywriting_pack(
             "canon": [c.model_dump(mode="json") for c in canon_entries],
             "systems": systems_payload,
             "scenes": scenes_payload,
+            "human_directives": directives,
         },
         timeout_sec=180,
         max_attempts=2,
@@ -1130,18 +1144,22 @@ def generate_whole_table_echoes(
     step3: Step3State,
     registry: AdapterRegistry,
     *,
+    human_directives: Optional[List[str]] = None,
     emit: Optional[LiveEmitter] = None,
 ) -> None:
     """Step 3D：四工种各自通读归并后的整张需求表，独立生成 ≤150 字全局 understanding_echo。"""
     for d in ALL_DISCIPLINES:
         safe_emit(emit, f"specialist:{d}", registry.get(f"specialist:{d}"), kind="typing", step="step3", text="正在通读总表并复述理解…")
+    directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
 
     def _echo_one(disc: DisciplineName) -> Tuple[DisciplineName, UnderstandingEchoDraft]:
         adp = registry.get(f"specialist:{disc}")
         tbl = step3.reduced_requirements.get(disc, {})
         resp = adp.invoke(
             "step3_understanding_echo",
-            f'你是 {disc} 专家。通读已归并的整张 {disc} 纯需求表，用 <=150 字大白话输出反向复述，验证对整部游戏体验理解无跑偏。严格只输出一个合法 JSON 对象：{{"summary": str, "anti_examples": [str, str]}}。',
+            f'你是 {disc} 专家。通读已归并的整张 {disc} 纯需求表，用 <=150 字大白话输出反向复述，验证对整部游戏体验理解无跑偏。'
+            f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+            '严格只输出一个合法 JSON 对象：{"summary": str, "anti_examples": [str, str]}。',
             {
                 "project_id": boundary.project_id,
                 "seed_idea": boundary.seed_idea,
@@ -1159,6 +1177,7 @@ def generate_whole_table_echoes(
                     }
                     for x in tbl.get("stage_deliverables", [])
                 ],
+                "human_directives": directives,
             },
         )
         if not resp.ok:

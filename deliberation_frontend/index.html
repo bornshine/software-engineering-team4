@@ -40,6 +40,12 @@
       <nav class="step-nav" id="step-nav" aria-label="设计步骤"></nav>
 
       <div class="top-right">
+        <button id="btn-design-boards-top" class="quiet-btn hidden" title="查看白板设计图：当前方案的概念总览、首屏线框与场景路线">
+          设计图
+        </button>
+        <button id="btn-human-note" class="quiet-btn hidden" title="随时写下你的想法或修改意见，L1 下一步会照你的话改">
+          ✎ 我想说
+        </button>
         <button id="btn-chat-toggle" class="quiet-btn chat-top-btn" title="查看 AI 策划团队实时讨论与记录">
           <span class="chat-top-dot" aria-hidden="true"></span>
           <span id="btn-chat-label">讨论实况</span>
@@ -82,6 +88,26 @@
 
     <!-- 轻量提示浮标 -->
     <div id="toast-root" class="toast-root"></div>
+
+    <!-- 人类发言区：随时写下想法与修改意见；少量未落实的发言会进入下一次 L1 生成 -->
+    <section id="human-note-panel" class="human-note-panel hidden" aria-label="我的想法与修改">
+      <header class="hn-head">
+        <div>
+          <strong>我想说</strong>
+          <span class="hn-sub">你的想法会进入下一步生成，也可以用来改白板设计图</span>
+        </div>
+        <button id="btn-human-note-close" type="button" class="icon-close" aria-label="收起">×</button>
+      </header>
+      <p class="hn-hint">
+        融合卡之后有新点子、看着设计图想改哪里，都可以直接写在这里。只把还没落实的少量发言带入下一次生成，不堆上下文。
+      </p>
+      <div id="human-note-list" class="hn-list"></div>
+      <textarea id="human-note-input" class="input hn-textarea" rows="4" placeholder="例如：这两张卡合起来，我想改成……；首屏不要放这么多字；主角其实是个……"></textarea>
+      <div class="hn-actions">
+        <span id="human-note-target-hint" class="panel-hint"></span>
+        <button id="btn-human-note-submit" type="button" class="primary-btn">记下，带入下一步 →</button>
+      </div>
+    </section>
   </div>
 
   <!-- 按需展开的右侧项目记录抽屉 -->

@@ -281,6 +281,9 @@
     session: null,
     directorReview: null,
     reader: null,
+    designBoards: [],
+    designBoardModalId: null,
+    humanNotesOpen: false,
     viewStep: "step0",
     pageMode: "workspace", // "workspace" | "models"
     modelsLayer: "deliberation",
@@ -502,6 +505,7 @@
     state.session = data.session;
     state.directorReview = data.director_review || null;
     state.reader = data.reader || null;
+    state.designBoards = data.design_boards || [];
     state.currentProjectId = data.session.project_id;
     const hit = state.projects.find((p) => p.project_id === data.session.project_id);
     if (hit) {
@@ -517,6 +521,7 @@
     syncLocalPicksFromSession();
     connectSSE(state.currentProjectId);
     renderAll();
+    if (state.humanNotesOpen) renderHumanNotePanel();
     emitL1State();
     loadProjectDiscussion(state.currentProjectId);
   }
@@ -1171,6 +1176,20 @@
     $("btn-settings").classList.toggle("hidden", IN_STUDIO);
     $("btn-settings").classList.toggle("gold-outline", state.pageMode === "models");
     $("btn-sound").textContent = state.soundOn ? "音效 开" : "音效 关";
+    const btnHuman = $("btn-human-note");
+    if (btnHuman) {
+      const hasProjSession = Boolean(state.session) && state.pageMode === "workspace";
+      btnHuman.classList.toggle("hidden", !hasProjSession);
+      const openNoteCount = hasProjSession
+        ? (state.session.human_notes || []).filter((n) => n.status === "OPEN").length
+        : 0;
+      btnHuman.textContent = openNoteCount ? `✎ 我想说 (${openNoteCount})` : "✎ 我想说";
+      btnHuman.classList.toggle("gold-outline", Boolean(state.humanNotesOpen && hasProjSession));
+    }
+    const btnDesignTop = $("btn-design-boards-top");
+    if (btnDesignTop) {
+      btnDesignTop.classList.toggle("hidden", !(state.session && state.pageMode === "workspace"));
+    }
   }
 
   function renderAll() {
@@ -1411,7 +1430,7 @@
     const nextZh = nextLeadPillar ? PILLAR_ZH[nextLeadPillar] || nextLeadPillar : "";
     const gridCls = aliveCards.length <= 3 ? "card-table-grid cols-3" : "card-table-grid";
     const seenCount = (ps.seen_angle_ids?.length || 0) || aliveCards.length;
-    const totalAnglesForPillar = state.meta?.angle_deck?.pillar_counts?.[ps.pillar]?.total || 24;
+    const totalAnglesForPillar = state.meta?.angle_deck?.pillar_counts?.[ps.pillar]?.total || 48;
 
     // 顺序优先级步骤条（先选完主维度，再自动承接进入下一维度）
     const stepperHtml = leadPillars
@@ -1680,6 +1699,7 @@
           <span class="stage-tag">第 ${ps.reroll_count + 1} 次 Roll · 「${curZh}」专属词库已看 ${seenCount}/${totalAnglesForPillar} 视角</span>
         </div>
         <div class="stage-bar-tools">
+          <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图：概念总览、首屏线框与场景路线">看白板设计图</button>
           <button class="quiet-btn gold-outline" id="btn-reroll" title="在本维度内随机重抽一批全新视角，融合区已挑卡牌不会丢失">↻ 随机 Roll 一批</button>
           ${deadCards.length ? `<button class="quiet-btn" id="btn-view-red">已筛除 (${deadCards.length})</button>` : ""}
         </div>
@@ -2291,6 +2311,7 @@
           </div>
           <div class="stage-bar-tools">
             <button class="quiet-btn gold-outline" id="btn-step2-replay">💬 复现圆桌讨论</button>
+            <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图">看白板设计图</button>
             <button class="quiet-btn" id="btn-view-tree">查看完整大纲</button>
             ${latestDiff ? `<button class="quiet-btn" id="btn-view-diff">修改记录</button>` : ""}
           </div>
@@ -2967,6 +2988,7 @@
             <span class="stage-tag">点击卡片看详情</span>
           </div>
           <div class="stage-bar-tools">
+            <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图">看白板设计图</button>
             <button class="quiet-btn gold-outline" id="btn-view-requirements">具体要求（${requirementTotalCount(s)} 条）</button>
             <button class="quiet-btn" id="btn-preview-gdd">预览策划案</button>
             <button class="primary-btn" id="btn-run-step4">质量体检 →</button>
@@ -3220,6 +3242,7 @@
             <h2>${isFrozen ? "已定稿导出" : "确认定稿"}</h2>
           </div>
           <div class="stage-bar-tools">
+            <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图">看白板设计图</button>
             <button class="quiet-btn gold-outline" id="btn-step5-requirements">具体要求（${requirementTotalCount(s)} 条）</button>
             <button class="quiet-btn" id="btn-open-adr">决策记录 (${(rev.adr_summaries || []).length})</button>
           </div>
@@ -4092,6 +4115,7 @@
   }
 
   function openModal(title, subtitle, html, { wide = false } = {}) {
+    $("modal-box").classList.remove("design-wide");
     $("modal-title").textContent = title;
     $("modal-subtitle").textContent = subtitle || "";
     $("modal-body").innerHTML = html;
@@ -4100,10 +4124,172 @@
     $("modal-box").classList.remove("hidden");
   }
   function closeModal() {
+    state.designBoardModalId = null;
+    $("modal-box").classList.remove("design-wide");
     $("modal-backdrop").classList.add("hidden");
     $("modal-box").classList.add("hidden");
     $("modal-box").classList.remove("wide");
   }
+
+  const HUMAN_NOTE_TARGET_ZH = {
+    general: "整体想法",
+    design_board: "设计图修改",
+    step1_fusion: "卡片融合",
+    step2: "方案评审",
+    step3: "详细设计",
+  };
+
+  function humanNoteTargetNow() {
+    if (state.viewStep === "step1") return "step1_fusion";
+    if (state.viewStep === "step2") return "step2";
+    if (state.viewStep === "step3") return "step3";
+    return "general";
+  }
+
+  function humanNotesHtml(limit = 0) {
+    const notes = [...(state.session?.human_notes || [])].reverse();
+    const shown = limit > 0 ? notes.slice(0, limit) : notes;
+    if (!shown.length) {
+      return `<div class="hn-empty">还没有写下想法。融合卡后冒出新点子、看着设计图想改哪里，都可以直接说。</div>`;
+    }
+    return shown
+      .map((n) => {
+        const applied = n.status === "APPLIED";
+        const target = HUMAN_NOTE_TARGET_ZH[n.target] || n.target || "整体想法";
+        const stamp = applied ? `已带入 · ${n.applied_in || "下一步生成"}` : "待带入下一步";
+        return `
+          <div class="hn-item ${applied ? "applied" : "open"}">
+            <div class="hn-item-head">
+              <span class="hn-target">${esc(target)}</span>
+              <span class="hn-status">${esc(stamp)}</span>
+              <button type="button" class="hn-del" data-del-note="${esc(n.note_id)}" title="删掉这条发言">×</button>
+            </div>
+            <div class="hn-item-text">${esc(n.text)}</div>
+          </div>`;
+      })
+      .join("");
+  }
+
+  function renderHumanNotePanel() {
+    const panel = $("human-note-panel");
+    if (!panel) return;
+    const show = Boolean(state.humanNotesOpen && state.session);
+    panel.classList.toggle("hidden", !show);
+    if (!show) return;
+    const list = $("human-note-list");
+    if (list) {
+      list.innerHTML = humanNotesHtml(0);
+      list.querySelectorAll("[data-del-note]").forEach((btn) => {
+        btn.onclick = () => deleteHumanNote(btn.dataset.delNote);
+      });
+    }
+    const hint = $("human-note-target-hint");
+    if (hint) {
+      const target = humanNoteTargetNow();
+      const targetZh = HUMAN_NOTE_TARGET_ZH[target] || "整体想法";
+      hint.textContent = target === "step1_fusion"
+        ? `现在说的会用于：${targetZh}（会按你的话重新融合并刷新设计图）`
+        : `现在说的会带入：${targetZh} · 只送少量未落实的发言进下一步生成`;
+    }
+  }
+
+  async function submitHumanNote(text, target, { reopenBoardId = null } = {}) {
+    const clean = String(text || "").trim();
+    if (!clean) {
+      toast("先写下你的想法或要改的地方再提交", "");
+      return false;
+    }
+    if (!state.currentProjectId) {
+      toast("先打开一个项目再写想法", "");
+      return false;
+    }
+    try {
+      const data = await api("POST", `/api/projects/${encodeURIComponent(state.currentProjectId)}/human-notes`, {
+        text: clean,
+        target: target || "general",
+      });
+      applySessionPayload(data, { autoFollowStage: false, triggerDeal: false });
+      if (reopenBoardId) openDesignBoardModal(reopenBoardId);
+      else if (state.humanNotesOpen) renderHumanNotePanel();
+      toast("记下了：下一步 L1 生成会按你的话改", "ok");
+      return true;
+    } catch (err) {
+      toast(`没记上：${err.message}`, "err");
+      return false;
+    }
+  }
+
+  async function deleteHumanNote(noteId, reopenBoardId = null) {
+    if (!state.currentProjectId || !noteId) return;
+    try {
+      const data = await api("POST", `/api/projects/${encodeURIComponent(state.currentProjectId)}/human-notes/${encodeURIComponent(noteId)}/delete`, {});
+      applySessionPayload(data, { autoFollowStage: false, triggerDeal: false });
+      if (reopenBoardId) openDesignBoardModal(reopenBoardId);
+      else if (state.humanNotesOpen) renderHumanNotePanel();
+      toast("已删掉这条发言", "ok");
+    } catch (err) {
+      toast(`没删掉：${err.message}`, "err");
+    }
+  }
+
+  function openDesignBoardModal(boardId = null) {
+    if (!state.session) {
+      toast("先打开一个项目再看设计图", "");
+      return;
+    }
+    const boards = state.designBoards || [];
+    if (!boards.length) {
+      openModal(
+        "白板设计图",
+        "当前方案还没有可展示的设计图",
+        `<div class="panel-hint">会话里还没有白板设计图数据。刷新页面或重启 L1 服务后再试；设计图由当前方案实时生成，不走生图模型。</div>`,
+        { wide: true }
+      );
+      return;
+    }
+    const active = boards.find((b) => b.id === boardId) || boards[0];
+    state.designBoardModalId = active.id;
+    const tabs = boards
+      .map((b) => {
+        const label = String(b.title || "").replace(/^白板设计图\s*·\s*/, "") || b.id;
+        return `<button type="button" class="db-tab${b.id === active.id ? " active" : ""}" data-db-tab="${esc(b.id)}">${esc(label)}</button>`;
+      })
+      .join("");
+    const html = `
+      <div class="db-modal">
+        <div class="db-main">
+          <div class="db-tabs">${tabs}</div>
+          <div class="db-canvas" id="db-canvas">${active.svg || ""}</div>
+          <div class="db-foot panel-hint">这是按当前方案画的白板设计图（静态 SVG，不走生图模型），会随你的发言、卡片融合与合稿刷新；左侧/右侧批注就是人类发言在成稿上的留痕。</div>
+        </div>
+        <aside class="db-side">
+          <div class="db-side-title">对这张设计图说点什么</div>
+          <p class="panel-hint">想改布局、画面焦点、文案、角色气质或界面简繁，直接写在这里；它会进入下一步 L1 生成，并刷新设计图。</p>
+          <textarea id="db-note-input" class="input" rows="4" placeholder="例如：首屏别放这么多字；把目标提示改成图标；主角想更沉默一点……"></textarea>
+          <button type="button" class="primary-btn" id="btn-db-note-submit">记下，并让 L1 下一步照改 →</button>
+          <div class="db-notes-head">最近的发言</div>
+          <div class="db-notes-list" id="db-notes-list">${humanNotesHtml(4)}</div>
+        </aside>
+      </div>`;
+    openModal("白板设计图 · 当前方案长什么样", active.subtitle || "静态白板草图，随方案实时刷新", html, { wide: true });
+    $("modal-box").classList.add("design-wide");
+    const body = $("modal-body");
+    body.querySelectorAll("[data-db-tab]").forEach((btn) => {
+      btn.onclick = () => openDesignBoardModal(btn.dataset.dbTab);
+    });
+    const submitBtn = $("btn-db-note-submit");
+    if (submitBtn) {
+      submitBtn.onclick = async () => {
+        const ta = $("db-note-input");
+        const ok = await submitHumanNote(ta?.value || "", "design_board", { reopenBoardId: active.id });
+        if (ok && ta) ta.value = "";
+      };
+    }
+    body.querySelectorAll("[data-del-note]").forEach((btn) => {
+      btn.onclick = () => deleteHumanNote(btn.dataset.delNote, active.id);
+    });
+  }
+
   function closeDrawer() {
     $("drawer-backdrop").classList.add("hidden");
     $("side-drawer").classList.add("hidden");
@@ -4134,6 +4320,48 @@
         setChatOpen(!state.chatOpen, { manual: true });
       };
     }
+    if ($("btn-human-note")) {
+      $("btn-human-note").onclick = () => {
+        playTone("pick");
+        state.humanNotesOpen = !state.humanNotesOpen;
+        renderTopbar();
+        renderHumanNotePanel();
+        if (state.humanNotesOpen) {
+          setTimeout(() => {
+            const ta = $("human-note-input");
+            if (ta) ta.focus();
+          }, 0);
+        }
+      };
+    }
+    if ($("btn-human-note-close")) {
+      $("btn-human-note-close").onclick = () => {
+        state.humanNotesOpen = false;
+        renderTopbar();
+        renderHumanNotePanel();
+      };
+    }
+    if ($("btn-human-note-submit")) {
+      $("btn-human-note-submit").onclick = async () => {
+        const ta = $("human-note-input");
+        const target = humanNoteTargetNow();
+        const ok = await submitHumanNote(ta?.value || "", target);
+        if (ok && ta) ta.value = "";
+      };
+    }
+    if ($("btn-design-boards-top")) {
+      $("btn-design-boards-top").onclick = () => {
+        playTone("pick");
+        openDesignBoardModal();
+      };
+    }
+    document.addEventListener("click", (e) => {
+      const trigger = e.target && e.target.closest ? e.target.closest("[data-open-design-boards]") : null;
+      if (!trigger) return;
+      e.preventDefault();
+      playTone("pick");
+      openDesignBoardModal();
+    });
     if ($("chat-pill")) {
       $("chat-pill").onclick = () => setChatOpen(true, { manual: true });
     }

@@ -664,6 +664,12 @@ class MockRuntimeAdapter:
                 roles.append({"card_id": c["card_id"], "title": c["title"], "role": c.get("dimension") or c.get("angle_name") or "叙事切面"})
             synth_title = " × ".join(c["title"][:7] for c in cards[:3])[:26]
             synth_pitch = "；".join(f"借「{c['title']}」承载{c.get('dimension') or '叙事层'}" for c in cards) + "，编织为基调统一的故事骨架。"
+        directives = [str(x).strip() for x in (data.get("human_directives") or []) if str(x).strip()]
+        if directives:
+            raw_note = directives[-1]
+            note_text = raw_note.split("]", 2)[-1].strip() if raw_note.count("]") >= 2 else raw_note
+            note_text = note_text[:36]
+            synth_pitch = f"{synth_pitch} 已按人类补充调整：{note_text}。"
         return {
             "pair_results": pairs,
             "synthesized_title": synth_title,

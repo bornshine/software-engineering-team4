@@ -521,13 +521,13 @@ class TestModelLibraryAndFixes(unittest.TestCase):
         prefixes = {"gameplay": "GAM-", "narrative": "NAR-", "art": "ART-", "audio": "AUD-"}
         all_ids = set()
         for pillar, (reg, wild) in decks.items():
-            self.assertEqual(len(reg), 18)
-            self.assertEqual(len(wild), 6)
+            self.assertEqual(len(reg), 30)
+            self.assertEqual(len(wild), 18)
             for a in [*reg, *wild]:
                 self.assertTrue(a.angle_id.startswith(prefixes[pillar]), f"{pillar} got foreign angle {a.angle_id}")
                 self.assertNotIn(a.angle_id, all_ids)
                 all_ids.add(a.angle_id)
-        self.assertEqual(len(all_ids), 96)
+        self.assertEqual(len(all_ids), 192)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

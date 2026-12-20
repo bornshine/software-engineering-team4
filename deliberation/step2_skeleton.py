@@ -7,6 +7,7 @@ from .adapters.base import AdapterRegistry, AdapterResponse
 from .live_chat import LiveEmitter, safe_emit
 from .plain_language import (
     EXIT_TYPE_ZH,
+    HUMAN_DIRECTIVES_PROMPT_RULE,
     PITCH_WRITING_RULES,
     PLAIN_WRITING_RULES,
     REVIEWER_ROLE_ZH,
@@ -584,6 +585,7 @@ def draft_skeleton_and_run_roundtable(
     pillar_states: List[PillarIdeationState],
     registry: AdapterRegistry,
     *,
+    human_directives: Optional[List[str]] = None,
     emit: Optional[LiveEmitter] = None,
 ) -> Step2State:
     """
@@ -653,6 +655,7 @@ def draft_skeleton_and_run_roundtable(
         }
         for ps in pillar_states
     ]
+    directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
     draft_resp = lead.invoke(
         "step2_draft_skeleton",
         (
@@ -660,6 +663,7 @@ def draft_skeleton_and_run_roundtable(
             "必须包含 Root 四锁、GDD-Mxx 映射、ST_*/EVT_*/IN_* 符号签名表与 onboarding_phase。"
             f"{PITCH_WRITING_RULES}"
             f"{UI_SIMPLICITY_HARD_RULE}"
+            f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
             '严格只输出一个合法 JSON 对象（严禁额外未知字段）：'
             '{"milestone_scope": str, "core_loop_overview": str, '
             '"root": {"commercial_positioning": str, "ten_sec_store_pitch": str, "core_experience_promise": str, '
@@ -683,6 +687,7 @@ def draft_skeleton_and_run_roundtable(
             "boundary": boundary.model_dump(mode="json"),
             "pillar_brief": pillar_brief.model_dump(mode="json") if pillar_brief else None,
             "locked_concepts": locked_concepts,
+            "human_directives": directives,
         },
         timeout_sec=180,
         max_attempts=2,
@@ -1017,7 +1022,11 @@ def resolve_pile_b_conflict(
     return conflict
 
 
-def _build_merge_rewrite_prompt(to_version: str, alignment_feedback: str = "") -> str:
+def _build_merge_rewrite_prompt(
+    to_version: str,
+    alignment_feedback: str = "",
+    human_directives: Optional[List[str]] = None,
+) -> str:
     feedback_rule = ""
     if str(alignment_feedback or "").strip():
         feedback_rule = (
@@ -1025,12 +1034,20 @@ def _build_merge_rewrite_prompt(to_version: str, alignment_feedback: str = "") -
             "必须优先把它落实到对应系统/场景/全局规则里，并同步改写 root.ten_sec_store_pitch 与 core_experience_promise，"
             "让新的游戏速览准确贴合导演的意图。\n"
         )
+    directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
+    directive_rule = ""
+    if directives:
+        directive_rule = (
+            "7. 人类导演写下了新的补充想法 / 修改意见（见 human_directives），必须优先落实到对应系统、场景、"
+            "全局规则与游戏速览中，不要只在说明里复述。\n"
+        )
     return (
         "你是游戏主策划（唯一大脑），现在负责合稿：把圆桌已经拍板的修改建议和分歧裁决，真正落实到唯一的大纲骨架里，"
         "产出可继续展开的新版本。"
         f"{PLAIN_WRITING_RULES}"
         f"{PITCH_WRITING_RULES}"
         f"{UI_SIMPLICITY_HARD_RULE}"
+        f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
         "硬性要求：\n"
         "1. 只输出一个合法 JSON 对象，顶层与旧骨架保持相同结构与字段名"
         "（schema_version/version/milestone_scope/pillar_brief/root/core_loop_overview/symbol_registry/systems/world_regions），"
@@ -1044,6 +1061,7 @@ def _build_merge_rewrite_prompt(to_version: str, alignment_feedback: str = "") -
         f"5. 用户可见的标题与说明保持直白中文；version 固定填 \"{to_version}\"；"
         "除非决策改变了核心玩法，否则保留精炼好读的 root.ten_sec_store_pitch 与 core_experience_promise。\n"
         f"{feedback_rule}"
+        f"{directive_rule}"
         "只输出 JSON 对象本身，不要解释。"
     )
 
@@ -1099,6 +1117,7 @@ def _revise_skeleton_with_lead(
     boundary: Optional[Step0Boundary],
     emit: Optional[LiveEmitter],
     alignment_feedback: str = "",
+    human_directives: Optional[List[str]] = None,
 ) -> GameTreeSkeleton:
     lead = registry.get("lead_designer")
     safe_emit(
@@ -1114,6 +1133,7 @@ def _revise_skeleton_with_lead(
         "to_version": to_version,
         "skeleton": old_skeleton.model_dump(mode="json"),
         "user_alignment_feedback": str(alignment_feedback or "").strip(),
+        "human_directives": [str(x).strip() for x in (human_directives or []) if str(x).strip()],
         "accepted_proposals": [
             {
                 "proposal_id": p.proposal_id,
@@ -1143,7 +1163,7 @@ def _revise_skeleton_with_lead(
     }
     resp = lead.invoke(
         "step2_merge_skeleton",
-        _build_merge_rewrite_prompt(to_version, alignment_feedback),
+        _build_merge_rewrite_prompt(to_version, alignment_feedback, human_directives),
         payload,
         timeout_sec=180,
         max_attempts=2,
@@ -1168,6 +1188,7 @@ def merge_and_verify_skeleton(
     emit: Optional[LiveEmitter] = None,
     boundary: Optional[Step0Boundary] = None,
     alignment_feedback: str = "",
+    human_directives: Optional[List[str]] = None,
 ) -> Tuple[SkeletonDiffReview, bool]:
     """
     Step 2E：主策一次性合稿出 v1（最多 v2）+ $0 自动附带 Root 影响面 → 四方只验 Diff 锁死。
@@ -1210,12 +1231,22 @@ def merge_and_verify_skeleton(
     changes: List[DiffChangeRecord] = []
     changed_paths: List[str] = []
     feedback_clean = str(alignment_feedback or "").strip()
+    directives_clean = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
     if feedback_clean:
         changes.append(
             DiffChangeRecord(
                 target_tree_paths=["Root"],
                 source_ref="USER-ALIGNMENT",
                 summary=f"按你对游戏速览的补充调整：{short_text(feedback_clean, 96)}",
+            )
+        )
+        changed_paths.append("Root")
+    if directives_clean:
+        changes.append(
+            DiffChangeRecord(
+                target_tree_paths=["Root"],
+                source_ref="HUMAN-NOTES",
+                summary=f"按人类导演补充调整：{short_text('；'.join(directives_clean), 96)}",
             )
         )
         changed_paths.append("Root")
@@ -1259,7 +1290,7 @@ def merge_and_verify_skeleton(
         changed_paths.extend(conf.target_tree_paths)
 
     # 合稿产出新版本骨架：主策按已拍板的建议与分歧裁决真正重写对应节点，而不是只记日志
-    if accepted_props or step2.pile_b_conflicts or feedback_clean:
+    if accepted_props or step2.pile_b_conflicts or feedback_clean or directives_clean:
         new_skel = _revise_skeleton_with_lead(
             step2.current_skeleton,
             to_version=to_ver,
@@ -1269,6 +1300,7 @@ def merge_and_verify_skeleton(
             boundary=boundary,
             emit=emit,
             alignment_feedback=feedback_clean,
+            human_directives=directives_clean,
         )
     else:
         new_skel = step2.current_skeleton.model_copy(deep=True)

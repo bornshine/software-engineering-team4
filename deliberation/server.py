@@ -173,6 +173,7 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             engine.store.unsubscribe_live(channel, q)
 
     def _session_response(self, engine: DeliberationEngine, project_id: str) -> Dict[str, Any]:
+        from .design_boards import build_design_boards
         from .plain_language import build_reader_payload
 
         sess = engine.get_session(project_id)
@@ -180,6 +181,7 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             "session": sess.model_dump(mode="json"),
             "director_review": engine.step5_get_review(project_id),
             "reader": build_reader_payload(sess),
+            "design_boards": build_design_boards(sess),
         }
 
     def do_GET(self) -> None:
@@ -422,6 +424,22 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                     action=str(body.get("action", "confirm")),
                     feedback=str(body.get("feedback", "")),
                 )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/human-notes$", path)
+            if m:
+                sess = engine.add_human_note(
+                    m.group(1),
+                    text=str(body.get("text", "")),
+                    target=str(body.get("target", "general")),
+                )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/human-notes/([^/]+)/delete$", path)
+            if m:
+                sess = engine.delete_human_note(m.group(1), m.group(2))
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 

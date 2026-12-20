@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
+from .plain_language import HUMAN_DIRECTIVES_PROMPT_RULE
 from .schemas import (
     AngleCard,
     DeliberationError,
@@ -719,6 +720,7 @@ def _run_fusion_over_cards(
     max_cards: int = 4,
     upstream_locked_pillars: Optional[Sequence[Dict[str, Any]]] = None,
     primary_card_id: Optional[str] = None,
+    human_directives: Optional[Sequence[str]] = None,
     emit: Optional[LiveEmitter] = None,
 ) -> FusionCheckResult:
     """四维度专属融合检验（玩法主次挂载 / 叙事切面编织 / 美术基底+表现 / 音频底色+点缀）并输出融合定调预览。"""
@@ -753,8 +755,9 @@ def _run_fusion_over_cards(
     selected_ids = [c.card_id for c in ordered_cards]
     default_roles = _default_role_breakdown(ordered_cards, pillar_label, resolved_primary_id)
     default_title, default_pitch = _default_synthesized_pitch(ordered_cards, pillar_label, resolved_primary_id)
+    directives = [str(x).strip() for x in (human_directives or []) if str(x).strip()]
 
-    if len(ordered_cards) == 1:
+    if len(ordered_cards) == 1 and not directives:
         return FusionCheckResult(
             pillar=pillar_label,
             fusion_mode=f_rule["mode"],
@@ -783,6 +786,7 @@ def _run_fusion_over_cards(
         "primary_card_id": resolved_primary_id,
         "upstream_locked_pillars": list(upstream_locked_pillars or []),
         "selected_cards": [c.model_dump(mode="json") for c in ordered_cards],
+        "human_directives": directives,
     }
     if f_rule["requires_primary"]:
         fusion_payload["primary_card"] = ordered_cards[0].model_dump(mode="json")
@@ -792,6 +796,7 @@ def _run_fusion_over_cards(
         "step1_fusion_check",
         (
             f"你是【{f_zh} ({pillar_label})】同维度融合判官与定调合稿专家。{f_rule['judge_instruction']}"
+            f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
             f"遍历全部 C(N,2) 组「{f_zh}」卡片组合（严禁混入其他维度视角，仅把前置锁定维度作为气质背景参考），对每一对给出 verdict："
             "COMPATIBLE | ADAPTABLE（附 1 句同维度融合边界约束 adaptation_constraint）| INCOMPATIBLE。"
             "同时必须基于本维度融合结构，直接合成一个可读的「融合后新定调」（synthesized_title <= 18字，synthesized_pitch 35~75字）以及每张卡的 role_breakdown。"
@@ -801,6 +806,8 @@ def _run_fusion_over_cards(
             '"synthesized_title": str, "synthesized_pitch": str, '
             '"role_breakdown": [{"card_id": str, "title": str, "role": str}]}。'
             f"要求：pair 必须填输入卡片的精确 card_id，pair_results 数量必须精确为 {expected_pairs} 组。"
+            "如果 human_directives 非空，必须把人类导演的补充想法直接体现进 synthesized_title / synthesized_pitch（允许改写定调与命名），"
+            "不要原样照抄旧卡标题。"
         ),
         fusion_payload,
     )
@@ -895,6 +902,7 @@ def run_step1_fusion_check(
     main_card_id: str,
     sub_card_ids: List[str],
     registry: AdapterRegistry,
+    human_directives: Optional[Sequence[str]] = None,
 ) -> FusionCheckResult:
     """兼容单柱主+副融合接口。"""
     clean_subs = [cid for cid in dict.fromkeys(sub_card_ids) if cid != main_card_id]
@@ -916,6 +924,7 @@ def run_step1_fusion_check(
         registry=registry,
         max_cards=3,
         primary_card_id=main_card_id,
+        human_directives=human_directives,
     )
 
 
@@ -927,6 +936,7 @@ def run_step1_tray_fusion_check(
     pillar_label: Optional[PillarName] = None,
     upstream_locked_pillars: Optional[Sequence[Dict[str, Any]]] = None,
     primary_card_id: Optional[str] = None,
+    human_directives: Optional[Sequence[str]] = None,
     emit: Optional[LiveEmitter] = None,
 ) -> FusionCheckResult:
     """本维度融合区检验（按玩法/叙事/美术/音频各自融合规则校验并合成定调预览）。"""
@@ -947,5 +957,6 @@ def run_step1_tray_fusion_check(
         max_cards=4,
         upstream_locked_pillars=upstream_locked_pillars,
         primary_card_id=primary_card_id,
+        human_directives=human_directives,
         emit=emit,
     )

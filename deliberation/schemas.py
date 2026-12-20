@@ -585,6 +585,21 @@ class PitchAlignment(BaseModel):
     updated_at: str = ""
 
 
+class HumanNote(BaseModel):
+    """人类随时写下的想法 / 修改意见：带入后续 L1 生成，并在白板设计图上作为批注显示。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    note_id: str
+    text: str
+    target: str = "general"  # general | design_board | step1_fusion | step2 | step3 ...
+    stage: str = ""
+    status: Literal["OPEN", "APPLIED"] = "OPEN"
+    created_at: str = ""
+    applied_in: str = ""
+    applied_at: str = ""
+
+
 class DeltaRfcInput(BaseModel):
     """兼容 Layer 2 导出的 change_request.yaml。"""
 
@@ -638,6 +653,7 @@ class DeliberationSession(BaseModel):
 
     signoff: DirectorSignoff = Field(default_factory=DirectorSignoff)
     pitch_alignment: PitchAlignment = Field(default_factory=PitchAlignment)
+    human_notes: List[HumanNote] = Field(default_factory=list)
     frozen_handoff_dir: Optional[str] = None
     frozen_canonical_sha256: Optional[str] = None
     last_diff_summary: Optional[Dict[str, Any]] = None

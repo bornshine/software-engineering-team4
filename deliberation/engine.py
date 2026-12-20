@@ -24,6 +24,7 @@ from .schemas import (
     DeltaRfcInput,
     DeliverableDraft,
     FusionCheckResult,
+    HumanNote,
     PillarIdeationState,
     PillarName,
     PitchAlignment,
@@ -654,6 +655,7 @@ class DeliberationEngine:
                 return session
             boundary_copy = session.boundary.model_copy(deep=True)
             pillar_states_copy = [ps.model_copy(deep=True) for ps in session.pillar_states]
+            human_directives = self._open_human_note_texts(session)
 
         # 锁外执行 LLM 起草 + 圆桌盲审（可能耗时数十秒至数百秒）
         draft_error: Optional[Tuple[str, str]] = None
@@ -663,6 +665,7 @@ class DeliberationEngine:
                 boundary_copy,
                 pillar_states_copy,
                 self.registry,
+                human_directives=human_directives,
                 emit=emit,
             )
         except Exception as exc:
@@ -697,6 +700,7 @@ class DeliberationEngine:
                 return session
             assert new_step2 is not None
             session.step2 = new_step2
+            self._mark_human_notes_applied(session, "评审方案起草")
             session.stage = DeliberationStage.STEP2_SKELETON_REVIEW
             failed = list(session.step2.failed_reviewers)
             for role in failed:
@@ -1026,6 +1030,7 @@ class DeliberationEngine:
                 base_token = self._session_token(session)
                 tray_copy = [c.model_copy(deep=True) for c in cur.tray_cards]
                 pillar_label = cur.pillar
+                human_directives = self._open_human_note_texts(session)
             # 锁外执行融合检验模型调用
             res = run_step1_tray_fusion_check(
                 tray_copy,
@@ -1034,6 +1039,7 @@ class DeliberationEngine:
                 pillar_label=pillar_label,
                 upstream_locked_pillars=upstream_list,
                 primary_card_id=primary_card_id,
+                human_directives=human_directives,
                 emit=emit,
             )
             with self._lock:
@@ -1045,6 +1051,7 @@ class DeliberationEngine:
                 cur.selected_main_id = res.primary_card_id or (res.selected_card_ids[0] if res.selected_card_ids else None)
                 cur.selected_sub_ids = [cid for cid in res.selected_card_ids if cid != cur.selected_main_id]
                 self._sync_session_mirror(session, cur)
+                self._mark_human_notes_applied(session, "卡片融合定调")
                 self._append_event(
                     session,
                     "STEP1_TRAY_FUSION_CHECKED",
@@ -1106,6 +1113,7 @@ class DeliberationEngine:
                 primary_changed = primary_card_id and f_res is not None and f_res.primary_card_id != primary_card_id
                 needs_fusion = f_res is None or set(f_res.selected_card_ids) != set(clean_ids) or bool(primary_changed)
                 base_token = self._session_token(session)
+                human_directives = self._open_human_note_texts(session)
                 if needs_fusion:
                     chosen_copy = [c.model_copy(deep=True) for c in chosen_cards]
                     fusion_pillar_label = cur.pillar
@@ -1119,6 +1127,7 @@ class DeliberationEngine:
                     pillar_label=fusion_pillar_label,
                     upstream_locked_pillars=upstream_list,
                     primary_card_id=fusion_primary,
+                    human_directives=human_directives,
                     emit=emit,
                 )
 
@@ -1141,6 +1150,10 @@ class DeliberationEngine:
                 cur = self._active_pillar_state(session)
                 self._ensure_active_tray(session, cur)
                 clean_ids = list(dict.fromkeys(card_ids))
+                # 只有本轮真正重跑了融合检验（带入了发言）才把 OPEN 发言标为已带入；
+                # 否则发言留给紧接其后的 Step 2 起草 / 合稿消费，避免被无声吞掉。
+                if needs_fusion:
+                    self._mark_human_notes_applied(session, "卡片融合定调")
                 pool_map = {c.card_id: c for c in cur.cards}
                 for c in cur.tray_cards:
                     pool_map[c.card_id] = c
@@ -1347,12 +1360,14 @@ class DeliberationEngine:
             cur = self._active_pillar_state(session)
             base_token = self._session_token(session)
             cur_copy = cur.model_copy(deep=True)
+            human_directives = self._open_human_note_texts(session)
         # 锁外执行融合检验模型调用
         result = run_step1_fusion_check(
             cur_copy,
             main_card_id=main_card_id,
             sub_card_ids=sub_card_ids,
             registry=self.registry,
+            human_directives=human_directives,
         )
         with self._lock:
             session = self.get_session(project_id)
@@ -1361,6 +1376,7 @@ class DeliberationEngine:
             cur.selected_main_id = main_card_id
             cur.selected_sub_ids = [cid for cid in sub_card_ids if cid != main_card_id]
             cur.fusion_check = result
+            self._mark_human_notes_applied(session, "卡片融合定调")
             if result.overall == "INCOMPATIBLE":
                 session.stage = DeliberationStage.STEP1_CARD_PICK
             else:
@@ -1662,6 +1678,78 @@ class DeliberationEngine:
             self._save_session(session)
             return session
 
+    # ------------------------------------------------------------------
+    # 人类发言区：随时写下的想法 / 修改意见（少量 OPEN 发言注入下一次生成）
+    # ------------------------------------------------------------------
+    def _open_human_note_texts(self, session: DeliberationSession) -> List[str]:
+        notes = [n for n in (session.human_notes or []) if n.status == "OPEN" and str(n.text or "").strip()]
+        return [f"[{n.note_id}][{n.target}] {short_text(str(n.text).strip(), 420)}" for n in notes[:12]]
+
+    def _mark_human_notes_applied(self, session: DeliberationSession, label: str) -> None:
+        now = utc_now_iso()
+        for n in session.human_notes or []:
+            if n.status == "OPEN":
+                n.status = "APPLIED"
+                n.applied_in = label
+                n.applied_at = now
+
+    def add_human_note(
+        self,
+        project_id: str,
+        *,
+        text: str,
+        target: str = "general",
+    ) -> DeliberationSession:
+        clean = str(text or "").strip()
+        if not clean:
+            raise DeliberationError("ERR_HUMAN_NOTE_EMPTY", "请先写下你的想法或修改意见。")
+        clean = clean[:2000]
+        target_clean = str(target or "general").strip()[:40] or "general"
+        with self._lock:
+            session = self.get_session(project_id)
+            used = {n.note_id for n in session.human_notes}
+            seq = len(session.human_notes) + 1
+            while f"NOTE-{seq:03d}" in used:
+                seq += 1
+            note = HumanNote(
+                note_id=f"NOTE-{seq:03d}",
+                text=clean,
+                target=target_clean,
+                stage=str(session.stage.value if hasattr(session.stage, "value") else session.stage),
+                status="OPEN",
+                created_at=utc_now_iso(),
+            )
+            session.human_notes.append(note)
+            # Step 1 融合区里人类改写想法：作废旧融合预览，强制按最新发言重新融合（让发言真正改到定调）
+            if target_clean in ("step1_fusion", "general") and session.stage in (
+                DeliberationStage.STEP1_CARD_PICK,
+                DeliberationStage.STEP1_FUSION_CONFIRM,
+            ):
+                cur = self._active_pillar_state(session)
+                if cur is not None and (cur.fusion_check is not None or session.tray_fusion_check is not None):
+                    cur.fusion_check = None
+                    session.tray_fusion_check = None
+                    if session.stage == DeliberationStage.STEP1_FUSION_CONFIRM:
+                        session.stage = DeliberationStage.STEP1_CARD_PICK
+            self._append_event(
+                session,
+                "HUMAN_NOTE_ADDED",
+                payload={"note_id": note.note_id, "target": note.target, "stage": note.stage},
+            )
+            self._save_session(session)
+            return session
+
+    def delete_human_note(self, project_id: str, note_id: str) -> DeliberationSession:
+        with self._lock:
+            session = self.get_session(project_id)
+            before = len(session.human_notes)
+            session.human_notes = [n for n in session.human_notes if n.note_id != note_id]
+            if len(session.human_notes) == before:
+                raise DeliberationError("ERR_HUMAN_NOTE_NOT_FOUND", "没有找到这条发言，可能已经被删除了。")
+            self._append_event(session, "HUMAN_NOTE_DELETED", payload={"note_id": note_id})
+            self._save_session(session)
+            return session
+
     def step2_decide_pile_a(
         self,
         project_id: str,
@@ -1756,6 +1844,7 @@ class DeliberationEngine:
                     else ""
                 )
                 alignment_feedback = old_align.feedback if old_align.status == "NEEDS_ADJUSTMENT" else ""
+                human_directives = self._open_human_note_texts(session)
             # 锁外执行合稿 + 四方复核模型调用（传入副本，失败时不污染磁盘状态）
             try:
                 diff_rev, frozen = merge_and_verify_skeleton(
@@ -1766,6 +1855,7 @@ class DeliberationEngine:
                     emit=emit,
                     boundary=boundary_snapshot,
                     alignment_feedback=alignment_feedback,
+                    human_directives=human_directives,
                 )
             except Exception as exc:
                 code = str(getattr(exc, "code", "ERR_STEP2_MERGE_FAILED") or "ERR_STEP2_MERGE_FAILED")
@@ -1795,6 +1885,7 @@ class DeliberationEngine:
                 self._require_unchanged(session, base_token, project_id)
                 session.step2 = step2_snapshot
                 session.adr_entries = adr_snapshot
+                self._mark_human_notes_applied(session, "方案合稿")
                 new_pitch = (
                     str(session.step2.current_skeleton.root.ten_sec_store_pitch or "")
                     if session.step2.current_skeleton is not None
@@ -1844,18 +1935,21 @@ class DeliberationEngine:
                 boundary_copy = session.boundary.model_copy(deep=True)
                 skeleton_copy = session.step2.frozen_skeleton.model_copy(deep=True)
                 canon_copy = [c.model_copy(deep=True) for c in session.canon_entries]
+                human_directives = self._open_human_note_texts(session)
             # 锁外执行 Step 3 全部 LLM 填充（历史最长 500s+）
             new_step3 = run_step3_tree_fill(
                 boundary_copy,
                 skeleton_copy,
                 canon_copy,
                 self.registry,
+                human_directives=human_directives,
                 emit=emit,
             )
             with self._lock:
                 session = self.get_session(project_id)
                 self._require_unchanged(session, base_token, project_id)
                 session.step3 = new_step3
+                self._mark_human_notes_applied(session, "展开详细设计")
                 session.stage = DeliberationStage.STEP3_FILLED
                 self._append_event(
                     session,
