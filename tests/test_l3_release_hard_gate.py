@@ -28,9 +28,10 @@ from execution_plane.release_evidence import (
     verify_scenario_binding,
 )
 from execution_plane.total_merger import TotalMerger
-from execution_plane.total_verify import ensure_bundle, ensure_session, ensure_task, head_tree, main_head, run_git
+from execution_plane.total_verify import approved_scenario_scope, ensure_bundle, ensure_session, ensure_task, head_tree, main_head, run_git
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
-from se_contracts.release_plan import approved_scenario_files, publish_plan, require_frozen_context, validate_published_plan
+from se_contracts.release_plan import approved_scenario_files, publish_plan, require_frozen_context, stage_approved_scenarios, validate_published_plan
+from se_contracts.schemas import SessionState
 from se_contracts.scenario_runner import author_scenarios_for_sys
 from se_contracts.integration import ERR_TOTAL_STATE_CONFLICT, IntegrationError, QaFinalReport
 
@@ -643,6 +644,93 @@ class TestGenericRuntimeStaticGate(unittest.TestCase):
             {"path": "game/tests/integration/main_dom_smoke.test.mjs", "text": "console.log('ok');\n"},
         ]
         self.assertEqual(static_violations(files, system_declarations=declarations), [])
+
+
+class TestApprovedScenarioScope(unittest.TestCase):
+    """P0-2 负例：场景注入按组作用域收窄。"""
+
+    def _session(self):
+        session = SessionState(
+            project_id="scope-fixture", spec_version="v1",
+            canonical_sha256="0" * 64, scope_tier="test", handoff_dir="")
+        ensure_task(session, "TECH-001",
+                    group_entry={"group_kind": "bootstrap", "task_ids": ["TECH-001"]})
+        ensure_task(session, "SYS-001",
+                    group_entry={"group_kind": "production", "task_ids": ["SYS-001"]})
+        ensure_task(session, "SYS-002",
+                    group_entry={"group_kind": "production", "task_ids": ["SYS-002"]})
+        return session
+
+    @staticmethod
+    def _approved(*req_ids):
+        files = {}
+        for req_id in req_ids:
+            content = f"scenario: {req_id}\n"
+            files[f"game/tests/scenarios/{req_id.lower()}/index.yaml"] = {
+                "content": content,
+                "sha256": sha256(content.encode("utf-8")).hexdigest(),
+            }
+        return files
+
+    def test_bootstrap_empty_scope_injects_nothing(self):
+        # bootstrap 无 SYS 任务：作用域为空是定义语义，不注入任何场景，
+        # 否则 TECH 候选树被无关场景污染、E8 回执同步失败（P0-2）。
+        with TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            approved = self._approved("SYS-001", "SYS-002")
+            scope = approved_scenario_scope(
+                workdir, self._session(),
+                {"group_id": "TG-BOOTSTRAP-TECH", "group_kind": "bootstrap",
+                 "task_ids": ["TECH-001"]},
+                approved)
+            self.assertEqual(scope["req_ids"], [])
+            self.assertEqual(len(scope["skipped_unrelated_scenarios"]), 2)
+            staged = stage_approved_scenarios(
+                workdir, approved, scope["req_ids"], replace_stale=True)
+            self.assertEqual(staged, [])
+            self.assertFalse((workdir / "game/tests/scenarios").exists())
+
+    def test_stale_existing_scenario_replaced_unrelated_not_added(self):
+        # 旧基线已有过期场景（digest mismatch）仍被 replace 到批准内容；
+        # 树中不存在的无关场景不被新增。
+        with TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            approved = self._approved("SYS-001", "SYS-002")
+            stale_rel = "game/tests/scenarios/sys-001/index.yaml"
+            stale_path = workdir / stale_rel
+            stale_path.parent.mkdir(parents=True)
+            stale_path.write_text("scenario: STALE\n", encoding="utf-8")
+            scope = approved_scenario_scope(
+                workdir, self._session(),
+                {"group_id": "TG-BOOTSTRAP-TECH", "group_kind": "bootstrap",
+                 "task_ids": ["TECH-001"]},
+                approved)
+            self.assertEqual(scope["stale_replace_req_ids"], ["SYS-001"])
+            self.assertEqual(scope["req_ids"], ["SYS-001"])
+            staged = stage_approved_scenarios(
+                workdir, approved, scope["req_ids"], replace_stale=True)
+            self.assertEqual(staged, [stale_rel])
+            self.assertEqual(compute_file_sha256(stale_path),
+                             approved[stale_rel]["sha256"])
+            self.assertFalse(
+                (workdir / "game/tests/scenarios/sys-002/index.yaml").exists())
+
+    def test_group_scope_only_own_sys(self):
+        with TemporaryDirectory() as tmp:
+            workdir = Path(tmp)
+            approved = self._approved("SYS-001", "SYS-002")
+            scope = approved_scenario_scope(
+                workdir, self._session(),
+                {"group_id": "TG-GDD-M01-CORE", "group_kind": "production",
+                 "task_ids": ["SYS-001"]},
+                approved)
+            self.assertEqual(scope["req_ids"], ["SYS-001"])
+            staged = stage_approved_scenarios(
+                workdir, approved, scope["req_ids"], replace_stale=True)
+            self.assertEqual(
+                staged, ["game/tests/scenarios/sys-001/index.yaml"])
+            self.assertFalse(
+                (workdir / "game/tests/scenarios/sys-002/index.yaml").exists())
 
 
 if __name__ == "__main__":

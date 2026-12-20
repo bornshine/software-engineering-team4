@@ -663,25 +663,29 @@ class TestResetAutorunRetries(ChainFixture):
         self._fail_claim(BOOT, tid)
         self._fail_claim(BOOT, tid)
         item = self.group(BOOT)["items"][tid]
-        self.assertEqual(item["state"], "QUEUED")
-        self.assertEqual(item["autorun_retry_count"], 2)
+        # NO_VERDICT 三态（2026-12-21）：机器超时不计返工/重试计数，
+        # 连败 3 次挂起待人工，不打回生产者。
+        self.assertEqual(item["state"], "WAITING_DISPOSITION")
+        self.assertEqual(item["autorun_retry_count"], 0)
+        self.assertEqual(item["machine_failure_streak"], 3)
+        self.assertEqual(item["blocking"]["kind"], "no_verdict")
         self.assertTrue(item.get("last_ai_error"))
-        # 死锁复现：autorun 达上限停止 claim，不推进。
+        # 挂起期间 autorun 不推进、不烧轮次。
         out = self.rt.autorun_group(PROJECT, group_id=BOOT, max_workers=1)
-        self.assertIn("连续失败已达自动重试上限", out["stopped_reason"] or "")
         self.assertEqual(
-            self.group(BOOT)["items"][tid]["autorun_retry_count"], 2)
-        # 正式命令重置：计数清零、last_ai_error 摘除、留痕。
+            self.group(BOOT)["items"][tid]["machine_failure_streak"], 3)
+        # 正式命令重置（人工出口）：解挂、连败清零、last_ai_error 摘除、留痕。
         self.cmd("reset_autorun_retries", BOOT, task_id=tid,
                  reason="新一轮脚本运行/模型配置变更，正式重置")
         item = self.group(BOOT)["items"][tid]
+        self.assertEqual(item["state"], "QUEUED")
         self.assertEqual(item["autorun_retry_count"], 0)
+        self.assertEqual(item["machine_failure_streak"], 0)
         self.assertNotIn("last_ai_error", item)
-        self.assertEqual(item["autorun_retry_resets"][-1]["previous_count"], 2)
+        self.assertEqual(
+            item["autorun_retry_resets"][-1]["previous_machine_failure_streak"], 3)
         self.assertIn("模型配置变更",
                       item["autorun_retry_resets"][-1]["reason"])
-        # 失败原文仍在 feedback，生产者可见。
-        self.assertIn("超时", str(item.get("feedback")))
         # 重置后 autorun 可继续 claim 并推进（mock 生产）。
         out = self.rt.autorun_group(PROJECT, group_id=BOOT, max_workers=1)
         self.assertNotIn("连续失败已达自动重试上限",
@@ -716,7 +720,9 @@ class TestResetAutorunRetries(ChainFixture):
             "submit", body, SimpleNamespace(last_error=None, count=1, cost=0.0),
             OrchestratorError("ERR_EXEC_AI_PROVIDER", "模型调用超时 300s"))
         self._fail_claim(BOOT, tid)
-        self.assertEqual(self.group(BOOT)["items"][tid]["autorun_retry_count"], 1)
+        # 机器失败不计 autorun_retry_count，只记连败 streak。
+        self.assertEqual(self.group(BOOT)["items"][tid]["autorun_retry_count"], 0)
+        self.assertEqual(self.group(BOOT)["items"][tid]["machine_failure_streak"], 2)
         with self.assertRaises(Exception):
             self.cmd("reset_autorun_retries", BOOT, task_id=tid, reason="  ")
         with self.assertRaises(Exception):
@@ -725,7 +731,7 @@ class TestResetAutorunRetries(ChainFixture):
             self.cmd("reset_autorun_retries", BOOT, task_id=tid, reason="x",
                      expected_revision=999999)
         # 计数未被失败的重置尝试动过。
-        self.assertEqual(self.group(BOOT)["items"][tid]["autorun_retry_count"], 1)
+        self.assertEqual(self.group(BOOT)["items"][tid]["machine_failure_streak"], 2)
 
 
 class TestExistingPlanExtension(ChainFixture):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -126,7 +127,10 @@ class QaModelRegistry:
             "model": str(qa_cfg.get("model", default_model)),
             "api_base": str(qa_cfg.get("api_base", default_base)),
             "api_key_env": str(qa_cfg.get("api_key_env", "MAGPIE_API_KEY")),
-            "api_key": str(qa_cfg.get("api_key", "")),
+            # P2-7: 配置文件明文 api_key 不再读取，密钥只经 api_key_env
+            # 环境变量注入（HttpLlmClient 环境变量优先）；UI 录入的密钥
+            # 走 state_root 持久化设置，不进仓库配置。
+            "api_key": "",
             "vision": bool(qa_cfg.get("vision", True)),
             "timeout_sec": _bounded_int(
                 qa_cfg.get("timeout_sec"), QA_DEFAULT_TIMEOUT_SEC, minimum=1, maximum=QA_MAX_TIMEOUT_SEC
@@ -192,7 +196,8 @@ class QaModelRegistry:
     def get_settings_snapshot(self) -> Dict[str, Any]:
         spec = self.get_qa_spec()
         public = {k: v for k, v in spec.items() if k != "api_key"}
-        public["has_api_key"] = bool(spec.get("api_key"))
+        public["has_api_key"] = bool(spec.get("api_key")) or bool(
+            os.environ.get(str(spec.get("api_key_env") or ""), "").strip())
         snapshot = {
             "layer": "orchestrator_qa_only",
             "force_mock": self.force_mock,

@@ -12,18 +12,15 @@ FINAL_TASK_ID = "QA-FINAL"
 
 
 def resolve_engine_plugin_id(engine_plugin_id: Optional[str] = None) -> Optional[str]:
-    """规范化引擎插件 ID；未显式传入时回退到注册中心当前默认插件（保持旧调用方兼容）。"""
-    clean = str(engine_plugin_id or "").strip().lower()
-    if clean:
-        return clean
-    try:
-        from engine_plugins.registry import get_engine_plugin_registry
+    """规范化引擎插件 ID；未显式传入返回 None（P1-3）。
 
-        snap = get_engine_plugin_registry().get_snapshot(probe_env=False)
-        default_id = str(snap.get("default_plugin_id") or "").strip().lower()
-        return default_id or None
-    except Exception:
-        return None
+    不再回退注册中心默认插件（内置默认 web-canvas-ts）：引擎缺失时静默按
+    HTML 写域建图正是 90-104 轮联调误杀的根源。调用方须显式传项目引擎
+    （session.tech_profile.engine_plugin_id）；传 None 时写域走引擎无关的
+    标准 game/ 目录规范，由上层在正式派发前校验引擎已确认。
+    """
+    clean = str(engine_plugin_id or "").strip().lower()
+    return clean or None
 
 
 def refresh_task_writable_paths(
@@ -67,7 +64,7 @@ def build_task_graph(
     - 1 个 QA-FINAL (DEV_STAGE_4)
 
     ``engine_plugin_id`` 透传到 ``get_task_writable_paths``，使引擎插件自定义写域生效；
-    未传入时回退到注册中心当前默认插件。
+    未传入时不默认任何引擎（P1-3），写域走引擎无关的标准目录规范。
     """
     resolved_engine = resolve_engine_plugin_id(engine_plugin_id)
     tasks: List[TaskRecord] = []
@@ -196,7 +193,8 @@ def build_task_graph(
             and task.gdd_ref
         ]
         if production_ids:
-            tasks.append(runtime_task(production_ids))
+            # P1-3: 联调写域按项目引擎选（Godot 不再拿 HTML 写域）。
+            tasks.append(runtime_task(production_ids, engine=resolved_engine))
             integ_ids.append(tasks[-1].task_id)
 
     tasks.append(

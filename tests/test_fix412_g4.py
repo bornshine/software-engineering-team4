@@ -141,11 +141,12 @@ class TestStaleFailureDoesNotPollute(_Fixture):
         item = self.group(rt, BOOT)["items"]["TECH-001"]
         self.assertEqual(item["state"], "QUEUED")
         self.assertEqual(item["last_ai_error"]["message"], "gen1 timeout")
-        # 第二代以 autorun 重试领取，计数 1。
+        # 第二代以 autorun 重试领取；机器失败不计重试计数（NO_VERDICT）。
         item = self._claim(rt, autorun_retry=True)
         gen2 = dict(item["claim"])
         self.assertEqual(gen2["generation"], gen1["generation"] + 1)
-        self.assertEqual(item["autorun_retry_count"], 1)
+        self.assertEqual(item["autorun_retry_count"], 0)
+        self.assertEqual(item["machine_failure_streak"], 1)
 
         before_item = self.group(rt, BOOT)["items"]["TECH-001"]
         before_revision = self.group(rt, BOOT)["state_revision"]
@@ -163,7 +164,8 @@ class TestStaleFailureDoesNotPollute(_Fixture):
         self.assertEqual(after["state"], "EXECUTING")
         self.assertEqual(after["claim"]["generation"], gen2["generation"])
         self.assertEqual(after["claim"]["token"], gen2["token"])
-        self.assertEqual(after["autorun_retry_count"], 1)
+        self.assertEqual(after["autorun_retry_count"], 0)
+        self.assertEqual(after["machine_failure_streak"], 1)
         self.assertEqual(after["last_ai_error"], before_item["last_ai_error"])
         self.assertEqual(after.get("feedback"), before_item.get("feedback"))
         self.assertEqual(self.group(rt, BOOT)["state_revision"], before_revision)
@@ -193,11 +195,14 @@ class TestStaleFailureDoesNotPollute(_Fixture):
         # 即使调用方误标 autorun_retry，也不消耗重试次数。
         item = self._claim(rt, autorun_retry=True)
         self.assertEqual(item["autorun_retry_count"], 0)
-        # 可重试错误则正常消耗。
+        # 机器失败（provider 超时）走 NO_VERDICT：不消耗返工/重试计数，
+        # 只记 machine_failure_streak（2026-12-21 三态语义）。
         self.record_failure(rt, BOOT, "TECH-001", dict(item["claim"]), auth,
                             "ERR_EXEC_AI_PROVIDER", "provider timeout")
         item = self._claim(rt, autorun_retry=True)
-        self.assertEqual(item["autorun_retry_count"], 1)
+        self.assertEqual(item["autorun_retry_count"], 0)
+        self.assertEqual(item["machine_failure_streak"], 1)
+        self.assertEqual(item["last_ai_error"]["verdict"], "NO_VERDICT")
 
     def test_autorun_retries_only_retryable_failures(self):
         rt = self._boot_claimed()

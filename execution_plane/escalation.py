@@ -3,9 +3,13 @@
 Speed/quality tradeoff: a cheap producer model handles the first attempts;
 once the same item has bounced back for rework ``rework_threshold`` times,
 production for that item automatically switches to a stronger model.  The
-mechanism is discipline-generic and roster-configurable -- only ``system``
-(program / SYS-class work) is enabled by default, escalating to
-``qwen4-max`` after 2 reworks; other disciplines stay off unless configured.
+mechanism is discipline-generic and roster-configurable -- ``system``
+(program / SYS-class work) and ``art`` are enabled by default, escalating
+to ``qwen4-max`` after 2 reworks (art: SVG state-semantics rework was the
+M05 convergence bottleneck; qwen4-max is cross-family with the default art
+reviewer deepseek-v4.1-flash-1214, and the reviewer-conflict guard still
+applies to whatever reviewer is configured); narrative/audio stay off
+unless configured.
 
 Hard independence rule: the escalated producer must never collide with the
 same discipline's reviewer on ``provider + model`` (the escalated spec
@@ -36,6 +40,7 @@ EscalationDiscipline = Literal["system", "narrative", "art", "audio"]
 #: with the recommended system reviewer (glm-5.4); the conflict guard below
 #: still applies to whatever reviewer is actually configured.
 DEFAULT_SYSTEM_ESCALATION_MODEL = "qwen4-max"
+DEFAULT_ART_ESCALATION_MODEL = "qwen4-max"
 DEFAULT_REWORK_THRESHOLD = 2
 
 
@@ -57,12 +62,17 @@ class EscalationPolicy(Policy):
 
 
 def default_escalation_policies() -> dict:
-    """Default policies: program work escalates, everything else is off."""
+    """Default policies: program and art work escalate, the rest is off."""
     policies = {kind: EscalationPolicy() for kind in ESCALATION_DISCIPLINES}
     policies["system"] = EscalationPolicy(
         enabled=True,
         rework_threshold=DEFAULT_REWORK_THRESHOLD,
         model=DEFAULT_SYSTEM_ESCALATION_MODEL,
+    )
+    policies["art"] = EscalationPolicy(
+        enabled=True,
+        rework_threshold=DEFAULT_REWORK_THRESHOLD,
+        model=DEFAULT_ART_ESCALATION_MODEL,
     )
     return policies
 

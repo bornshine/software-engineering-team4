@@ -211,6 +211,187 @@ def scenario_replay_outcomes(check_records):
     return blocking, notes
 
 
+# ---------------------------------------------------------------------------
+# QA-FINAL verdict three-state (F19 / P0-4)
+# ---------------------------------------------------------------------------
+# PASS       -- QA-FINAL actually ran and passed.
+# REJECT     -- QA-FINAL actually ran and judged the product not passing
+#               (genuine L1/build/L2-QA failure): rework is warranted.
+# NO_VERDICT -- QA-FINAL could not produce a verdict: prerequisites failed
+#               before L2 QA executed (release_gate_error), or the QA model
+#               call failed in transport (disconnect/timeout/429/5xx).
+#               NO_VERDICT is retryable / resumable and must never be
+#               recorded as ``l2_qa_not_passed`` or bounced to producers
+#               as a product defect.  ``passed``/``blocking_reasons`` keep
+#               their legacy meaning for backward compatibility.
+
+QA_VERDICT_PASS = "PASS"
+QA_VERDICT_REJECT = "REJECT"
+QA_VERDICT_NO_VERDICT = "NO_VERDICT"
+
+_TRANSPORT_REASONS = frozenset({
+    "timeout", "connection_error", "transport_error", "qa_transport_error",
+    "rate_limited", "rate_limit", "too_many_requests",
+})
+_TRANSPORT_MARKERS = (
+    "timeout", "timed out", "connection", "disconnect", "transport",
+    "rate limit", "rate_limit", "too many requests", "429",
+    "断连", "超时", "限流", "连接失败", "连接重置",
+)
+
+
+def is_qa_transport_error(error: Any) -> bool:
+    """True when a QA model failure is transport-class (P0-4).
+
+    Accepts the ``l2_error`` dict recorded by QA-FINAL, an exception, or a
+    plain message.  Structured signals win: ``details.reason`` in the
+    transport set, or ``details.upstream_status`` 429/5xx (mirroring
+    ``se_llm.http_client.is_retryable_http_error``).  Format/JSON defects
+    (``invalid_model_json`` etc.) are *not* transport failures.
+    """
+    if error is None:
+        return False
+    if isinstance(error, (TimeoutError, ConnectionError)):
+        return True
+    details: Dict[str, Any] = {}
+    message = ""
+    if isinstance(error, dict):
+        details = error.get("details") if isinstance(error.get("details"), dict) else {}
+        message = str(error.get("message") or "")
+        code = str(error.get("error_code") or "")
+    else:
+        details = getattr(error, "details", None) or {}
+        if not isinstance(details, dict):
+            details = {}
+        message = str(getattr(error, "message", "") or error)
+        code = str(getattr(error, "code", "") or "")
+    reason = str(details.get("reason") or "").strip().lower()
+    if reason in _TRANSPORT_REASONS:
+        return True
+    if reason in ("invalid_model_json", "invalid_findings", "response_error"):
+        return False
+    status = details.get("upstream_status", details.get("status_code"))
+    try:
+        status_int = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status_int = None
+    if status_int is not None:
+        return status_int == 429 or 500 <= status_int < 600
+    if reason == "http_error":
+        return False  # non-429/5xx HTTP errors are not transport retries
+    haystack = f"{code} {message}".lower()
+    if any(marker in haystack for marker in _TRANSPORT_MARKERS):
+        return True
+    return bool(re.search(r"\bhttp 5\d\d\b", haystack))
+
+
+def qa_final_verdict(
+    *, passed: bool, blocking_reasons: Sequence[str],
+    release_gate_error: Optional[Dict[str, Any]] = None,
+    l2_error: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Derive the three-state QA-FINAL verdict from legacy report fields.
+
+    A not-executed prerequisite or a transport failure means QA-FINAL
+    issued no judgement at all, so the verdict is NO_VERDICT even when
+    other blockers (e.g. L1) are also recorded -- they stay in
+    ``blocking_reasons`` for the resumed run to re-judge.  REJECT is
+    reserved for a QA-FINAL that actually executed and judged not-pass.
+    """
+    transport = is_qa_transport_error(l2_error) if l2_error else False
+    prerequisites_failed = bool(release_gate_error)
+    l2_executed = not prerequisites_failed and not transport and not (
+        l2_error and str(l2_error.get("error_code") or "") == "ERR_TOTAL_QA_PREREQUISITES")
+    if passed:
+        return {"verdict": QA_VERDICT_PASS, "retryable": False,
+                "l2_qa_executed": True, "verdict_reason": "qa_final_passed"}
+    if prerequisites_failed or transport:
+        return {
+            "verdict": QA_VERDICT_NO_VERDICT, "retryable": True,
+            "l2_qa_executed": False,
+            "verdict_reason": ("qa_prerequisites_not_executed"
+                               if prerequisites_failed else "l2_qa_transport_failed"),
+        }
+    return {"verdict": QA_VERDICT_REJECT, "retryable": False,
+            "l2_qa_executed": l2_executed,
+            "verdict_reason": "qa_final_rejected"}
+
+
+# ---------------------------------------------------------------------------
+# TECH revision early cutoff (P0-5 minimal)
+# ---------------------------------------------------------------------------
+# When a bootstrap/TECH package is revised, downstream merged groups were
+# unconditionally dirtied (and, at the service layer, their deliveries
+# cleared for re-production).  Minimal early cutoff: if the revision's
+# *interface surface* -- contract/generated/registry/binding/harness files
+# plus the ST_/EVT_/IN_ symbol set declared in artifact texts -- is
+# byte-identical to the superseded package's, downstream groups keep
+# MERGED (delivery preserved, no re-production, no re-verify).  Any
+# interface change, or an unknown surface (blob-only artifacts without
+# text), falls back to the conservative DIRTY + reverify-only path.
+# Boundary: non-interface runtime changes inside TECH are not re-verified
+# per downstream group under cutoff; QA-FINAL still verifies the whole
+# tree before release, so the release gate is not weakened.
+
+_INTERFACE_PATH_MARKERS = (
+    "contracts/", "game/src/generated/", "game/tests/scenarios/",
+    "tech_profile", "state_events", "asset_schemas", "modules_registry",
+    "module_binding", "_system.json", "replay_harness", "scenario_replay",
+)
+_SYMBOL_RE = re.compile(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b")
+
+
+def interface_surface(payload: Any) -> Optional[Dict[str, Any]]:
+    """Interface surface of a stored package payload, or None if unknown."""
+    artifacts = (payload or {}).get("artifacts") if isinstance(payload, dict) else None
+    if not isinstance(artifacts, dict) or not artifacts:
+        return None
+    files: Dict[str, str] = {}
+    symbols: Set[str] = set()
+    saw_text = False
+    for artifact in artifacts.values():
+        if not isinstance(artifact, dict):
+            return None
+        for entry in artifact.get("files") or []:
+            if not isinstance(entry, dict) or not entry.get("path"):
+                return None
+            path = str(entry["path"]).replace("\\", "/")
+            if any(marker in path for marker in _INTERFACE_PATH_MARKERS):
+                files[path] = str(entry.get("sha256") or "")
+            text = entry.get("text")
+            if isinstance(text, str):
+                saw_text = True
+                symbols.update(_SYMBOL_RE.findall(text))
+    if not saw_text and not files:
+        return None  # blob-only package: surface unknown, stay conservative
+    surface = {"files": files, "symbols": sorted(symbols)}
+    surface["sha256"] = stable_json_sha256(surface)
+    return surface
+
+
+def early_cutoff_decision(old_payload: Any, new_payload: Any) -> Dict[str, Any]:
+    """P0-5: may downstream groups skip dirtying for this TECH revision?"""
+    old = interface_surface(old_payload)
+    new = interface_surface(new_payload)
+    if old is None or new is None:
+        return {"cutoff": False, "reason": "interface_surface_unknown",
+                "old_interface_sha256": (old or {}).get("sha256"),
+                "new_interface_sha256": (new or {}).get("sha256")}
+    if old["sha256"] == new["sha256"]:
+        return {"cutoff": True, "reason": "interface_surface_unchanged",
+                "old_interface_sha256": old["sha256"],
+                "new_interface_sha256": new["sha256"]}
+    changed_symbols = sorted(set(old["symbols"]) ^ set(new["symbols"]))
+    changed_files = sorted(
+        p for p in {*old["files"], *new["files"]}
+        if old["files"].get(p) != new["files"].get(p))
+    return {"cutoff": False, "reason": "interface_surface_changed",
+            "old_interface_sha256": old["sha256"],
+            "new_interface_sha256": new["sha256"],
+            "changed_symbols": changed_symbols[:20],
+            "changed_interface_files": changed_files[:20]}
+
+
 class TotalMerger:
     """Single-writer total-project merger; see module docstring."""
 
@@ -783,9 +964,17 @@ class TotalMerger:
         *,
         plan_groups: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
-        """Supersede older group packages, dirty merged downstream, auto-complete."""
+        """Supersede older group packages, dirty merged downstream, auto-complete.
+
+        P0-5 minimal early cutoff: a bootstrap/TECH revision whose
+        interface surface is unchanged does not dirty downstream groups
+        (they stay MERGED, delivery preserved); otherwise downstream is
+        DIRTY with ``reverify_only`` evidence (re-verify, never
+        re-produce).  See ``early_cutoff_decision`` for the boundary.
+        """
         packages = self.store.list_packages(project_id, spec_version)
         superseded: List[str] = []
+        superseded_rows: List[Dict[str, Any]] = []
         for row in packages:
             if (
                 row["group_id"] == merged_row["group_id"]
@@ -797,6 +986,7 @@ class TotalMerger:
                     status=TotalPackageStatus.SUPERSEDED.value, promotion_pending=False,
                 )
                 superseded.append(row["package_sha256"])
+                superseded_rows.append(row)
                 self._emit(
                     project_id, spec_version, EVENT_TOTAL_PACKAGE_SUPERSEDED,
                     {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
@@ -806,29 +996,63 @@ class TotalMerger:
             project_id, spec_version, merged_row["group_id"], plan_groups
         )
         dirtied: List[str] = []
+        early_cutoff_groups: List[str] = []
+        cutoff: Optional[Dict[str, Any]] = None
+        merged_entry = (merged_row.get("payload") or {}).get("group_entry") or {}
+        is_bootstrap = (
+            str(merged_entry.get("group_kind") or "").lower() == "bootstrap"
+            or merged_row["group_id"] == "TG-BOOTSTRAP-TECH"
+            or any(str(t).startswith("TECH")
+                   for t in (merged_entry.get("task_ids") or []))
+        )
+        if downstream and superseded_rows and is_bootstrap:
+            cutoff = early_cutoff_decision(
+                superseded_rows[-1].get("payload"), merged_row.get("payload"))
         if downstream:
             latest = self._latest_by_group(self.store.list_packages(project_id, spec_version))
             for gid in sorted(downstream):
                 row = latest.get(gid)
                 if row and row["status"] == TotalPackageStatus.MERGED.value:
+                    if cutoff and cutoff.get("cutoff"):
+                        # Interface unchanged: keep MERGED, delivery intact.
+                        early_cutoff_groups.append(gid)
+                        continue
+                    evidence: Dict[str, Any] = {
+                        "check_id": "TOTAL.DIRTY",
+                        "upstream_group": merged_row["group_id"],
+                        "graph_source": graph_source,
+                        # 复验清脏语义：下游只对新 head 复验，不重生产、
+                        # 不清 delivery（service 层据此路由 receive 复验）。
+                        "reverify_only": True,
+                    }
+                    if cutoff:
+                        evidence["early_cutoff"] = cutoff
                     self.store.update_package(
                         project_id, spec_version, gid, row["package_sha256"],
                         status=TotalPackageStatus.DIRTY.value,
                         failure=PackageFailure(
                             code="TOTAL_DIRTY_DOWNSTREAM",
-                            detail=f"上游组 {merged_row['group_id']} 已改版合流，本组须对新 head 复验。",
-                            evidence={"check_id": "TOTAL.DIRTY", "upstream_group": merged_row["group_id"],
-                                      "graph_source": graph_source},
+                            detail=f"上游组 {merged_row['group_id']} 已改版合流，本组须对新 head 复验（只复验、不重生产）。",
+                            evidence=evidence,
                         ).model_dump(mode="json"),
                     )
                     dirtied.append(gid)
+        if early_cutoff_groups:
+            self._emit(
+                project_id, spec_version, "total_early_cutoff",
+                {"group_id": merged_row["group_id"],
+                 "early_cutoff_groups": early_cutoff_groups,
+                 "early_cutoff": cutoff},
+            )
         integration = self.store.get_integration(project_id, spec_version) or {}
         if integration.get("state") == TotalIntegrationState.REWORK.value:
             self.store.update_integration(
                 project_id, spec_version, state=TotalIntegrationState.COLLECTING.value
             )
         self._maybe_auto_complete(project_id, spec_version)
-        return {"superseded": superseded, "dirty_groups": dirtied, "graph_source": graph_source}
+        return {"superseded": superseded, "dirty_groups": dirtied,
+                "early_cutoff_groups": early_cutoff_groups,
+                "early_cutoff": cutoff, "graph_source": graph_source}
 
     def _maybe_auto_complete(self, project_id: str, spec_version: str) -> bool:
         row = self.store.get_integration(project_id, spec_version)
@@ -2305,29 +2529,65 @@ class TotalMerger:
                     except Exception as exc:
                         deliverable_audit = {"passed": False, "errors": [f"auditor failed: {exc}"]}
                 qa_ctx = _pack_context_safe(sess, bund, qa_task)
-                try:
-                    if release_gate_error:
-                        raise OrchestratorError(
-                            "ERR_TOTAL_QA_PREREQUISITES", "终检前置证据校验失败。",
-                            release_gate_error)
-                    l2_rep = run_level2_qa(
-                        qa_task, qa_ctx, l1_rep, bund, checkout,
-                        changed_files=reviewed_files, is_mock_mode=is_mock,
-                        qa_config=qa_config or {},
-                    )
-                except Exception as exc:
+                if release_gate_error:
+                    # F19: prerequisites failed before L2 QA could run.
+                    # Record NO_VERDICT explicitly -- never fabricate an
+                    # L2 QA FAIL / l2_qa_not_passed for a QA that did not
+                    # execute.  Entry/gate detail rides in
+                    # release_gate_error on the report and event.
                     l2_error = {
-                        "error_code": getattr(exc, "code", type(exc).__name__),
-                        "message": getattr(exc, "message", str(exc)),
-                        "details": getattr(exc, "details", {}) or {},
+                        "error_code": "ERR_TOTAL_QA_PREREQUISITES",
+                        "message": "终检前置证据校验失败，L2 QA 未执行（NO_VERDICT）。",
+                        "details": release_gate_error,
                     }
-                    logger.warning("QA-FINAL L2 QA failed [%s]: %s", project_id, l2_error["message"])
+                    logger.warning(
+                        "QA-FINAL prerequisites failed, L2 QA not executed "
+                        "[%s]: %s", project_id, release_gate_error)
                     l2_rep = Level2Report(
-                        decision="FAIL",
+                        decision="SKIPPED",
                         reviewer_model=str((qa_config or {}).get("model") or "l2-qa"),
                         findings=[],
-                        notes=f"L2 QA 模型调用失败：{l2_error['message']}",
+                        notes=("L2 QA 未执行：终检前置证据校验失败"
+                               f"（{release_gate_error.get('reason')}）："
+                               f"{release_gate_error.get('detail', '')}"),
                     )
+                else:
+                    try:
+                        l2_rep = run_level2_qa(
+                            qa_task, qa_ctx, l1_rep, bund, checkout,
+                            changed_files=reviewed_files, is_mock_mode=is_mock,
+                            qa_config=qa_config or {},
+                        )
+                    except Exception as exc:
+                        l2_error = {
+                            "error_code": getattr(exc, "code", type(exc).__name__),
+                            "message": getattr(exc, "message", str(exc)),
+                            "details": getattr(exc, "details", {}) or {},
+                        }
+                        if is_qa_transport_error(l2_error):
+                            # P0-4: transport failure is NO_VERDICT,
+                            # retryable/resumable, not a product reject.
+                            logger.warning(
+                                "QA-FINAL L2 QA transport failed (NO_VERDICT) "
+                                "[%s]: %s", project_id, l2_error["message"])
+                            l2_rep = Level2Report(
+                                decision="SKIPPED",
+                                reviewer_model=str(
+                                    (qa_config or {}).get("model") or "l2-qa"),
+                                findings=[],
+                                notes=(f"L2 QA 传输失败，未产生判定（NO_VERDICT，"
+                                       f"可重试/续复验）：{l2_error['message']}"),
+                            )
+                        else:
+                            logger.warning("QA-FINAL L2 QA failed [%s]: %s",
+                                           project_id, l2_error["message"])
+                            l2_rep = Level2Report(
+                                decision="FAIL",
+                                reviewer_model=str(
+                                    (qa_config or {}).get("model") or "l2-qa"),
+                                findings=[],
+                                notes=f"L2 QA 模型调用失败：{l2_error['message']}",
+                            )
             finally:
                 git.remove_worktree(checkout)
 
@@ -2369,10 +2629,23 @@ class TotalMerger:
                 flush=True)
         if release_gate_error:
             blocking.append(release_gate_error["reason"])
+            blocking.append("qa_final_no_verdict")
+            notes.append(
+                "qa_final_no_verdict: 终检前置失败，L2 QA 未执行；"
+                f"release_gate_error={release_gate_error}")
         if not bs_ok:
             blocking.append("build_smoke_failed")
         if l2_rep.decision != "PASS":
-            blocking.append("l2_qa_not_passed")
+            if release_gate_error:
+                pass  # F19: not executed != QA judged not-passed
+            elif l2_error and is_qa_transport_error(l2_error):
+                blocking.append("l2_qa_transport_failed")
+                blocking.append("qa_final_no_verdict")
+                notes.append(
+                    "qa_final_no_verdict: L2 QA 传输失败（断连/超时/限流/5xx），"
+                    "未产生判定；可重试/续复验，不打回生产者。")
+            else:
+                blocking.append("l2_qa_not_passed")
         if is_mock:
             release_blockers.append("mock_mode_not_release_eligible")
             notes.append("mock_mode_debug_verification: passed 仅为单元测试/调试替身证据，不可发布（release_eligible=False）")
@@ -2441,6 +2714,12 @@ class TotalMerger:
             passed = False
         release_blockers = list(dict.fromkeys([*blocking, *release_blockers]))
         release_eligible = bool(passed and verification_mode == "real" and not release_blockers)
+        verdict_info = qa_final_verdict(
+            passed=passed, blocking_reasons=blocking,
+            release_gate_error=release_gate_error, l2_error=l2_error)
+        if verdict_info["verdict"] == QA_VERDICT_NO_VERDICT:
+            # NO_VERDICT never releases and never counts as QA rejection.
+            release_eligible = False
 
         report = QaFinalReport(
             project_id=project_id,
@@ -2469,6 +2748,12 @@ class TotalMerger:
             scoped_out_sys_tasks=scoped_out_sys,
             release_evidence=release_evidence,
             release_gate_error=release_gate_error,
+            # F19/P0-4 three-state verdict (extra fields, backward
+            # compatible: passed/blocking_reasons keep legacy meaning).
+            verdict=verdict_info["verdict"],
+            verdict_reason=verdict_info["verdict_reason"],
+            retryable=verdict_info["retryable"],
+            l2_qa_executed=verdict_info["l2_qa_executed"],
             acceptance_evidence=acceptance_evidence,
             acceptance_basis_sha256=(acceptance_evidence or {}).get("acceptance_basis_sha256"),
             plan_sha256=(acceptance_evidence or {}).get("plan_sha256"),
@@ -2478,30 +2763,50 @@ class TotalMerger:
             **({"l2_error": l2_error} if l2_error else {}),
         )
         if passed:
+            next_state = TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value
             self.store.update_integration(
                 project_id, spec_version,
                 qa_final_report=report.model_dump(mode="json"),
-                state=TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value,
+                state=next_state,
+                head_commit=head_commit, head_tree=head_tree_value,
+            )
+        elif verdict_info["verdict"] == QA_VERDICT_NO_VERDICT:
+            # NO_VERDICT: QA produced no judgement, so producers are not
+            # bounced and completion is retained -- run_qa_final can be
+            # re-run directly (续复验) once prerequisites/transport heal.
+            # The report still binds head+generation, so accept_total
+            # cannot use it (passed=False, state != AWAITING).
+            next_state = TotalIntegrationState.COLLECTING.value
+            self.store.update_integration(
+                project_id, spec_version,
+                qa_final_report=report.model_dump(mode="json"),
+                state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,
             )
         else:
             # Back to COLLECTING for rework; completion cleared so a revised
             # package set must re-complete (manifest auto re-triggers on merge,
             # declared mode needs a fresh declare_complete).
+            next_state = TotalIntegrationState.COLLECTING.value
             self.store.update_integration(
                 project_id, spec_version,
                 qa_final_report=report.model_dump(mode="json"),
                 completion=None,
-                state=TotalIntegrationState.COLLECTING.value,
+                state=next_state,
                 head_commit=head_commit, head_tree=head_tree_value,
             )
         self._emit(
             project_id, spec_version, EVENT_QA_FINAL_COMPLETED,
             {"passed": passed, "release_eligible": release_eligible,
+             "verdict": verdict_info["verdict"],
+             "verdict_reason": verdict_info["verdict_reason"],
+             "retryable": verdict_info["retryable"],
+             "l2_qa_executed": verdict_info["l2_qa_executed"],
+             "release_gate_error": release_gate_error,
+             "l2_error": l2_error,
              "verification_mode": verification_mode, "head_commit": head_commit,
              "blocking_reasons": blocking, "release_blockers": release_blockers,
-             "state": (TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value if passed
-                       else TotalIntegrationState.COLLECTING.value),
+             "state": next_state,
              "triggered_by": triggered_by},
         )
         return report
@@ -2732,16 +3037,31 @@ class TotalMerger:
                     "总工程已 RELEASED，不能打回（改版请走新 spec_version）。", {},
                 )
             generation = self._rework_generation(row) + 1
+            # F19: retain the QA-FINAL report as an audit snapshot instead
+            # of clearing it -- the failure root cause (incl.
+            # release_gate_error / entry detail) must stay queryable after
+            # reject.  Safety: state=REWORK + completion cleared + the
+            # report's older rework_generation mean accept_total and
+            # run_qa_final cannot reuse it; snapshot marks it stale.
+            qa_snapshot = row.get("qa_final_report") \
+                if isinstance(row.get("qa_final_report"), dict) else None
             self.store.update_integration(
                 project_id, spec_version,
-                completion=None, qa_final_report=None, final_delivery=None,
+                completion=None, final_delivery=None,
                 rework_generation=generation,
                 state=TotalIntegrationState.REWORK.value,
             )
             self._emit(
                 project_id, spec_version, EVENT_TOTAL_REJECTED,
                 {"rejected_by": rejected_by, "reason": reason, "audit_id": audit_id,
-                 "rework_generation": generation},
+                 "rework_generation": generation,
+                 "qa_final_report_retained": qa_snapshot is not None,
+                 "qa_final_verdict": (qa_snapshot or {}).get("verdict"),
+                 "qa_final_blocking_reasons":
+                     (qa_snapshot or {}).get("blocking_reasons"),
+                 "release_gate_error": (qa_snapshot or {}).get("release_gate_error"),
+                 "qa_final_report_sha256": (
+                     stable_json_sha256(qa_snapshot) if qa_snapshot else None)},
             )
             return self._snapshot(project_id, spec_version)
 
@@ -2876,6 +3196,18 @@ class TotalMerger:
                 raw_evidence = raw_report.get("acceptance_evidence") \
                     if isinstance(raw_report.get("acceptance_evidence"), dict) else {}
                 qa_summary.update({
+                    # F19/P0-4: three-state verdict + gate detail in the
+                    # projection; stale marks a retained pre-rework audit
+                    # snapshot (reject_total no longer clears the report).
+                    "verdict": raw_report.get("verdict") or (
+                        QA_VERDICT_PASS if raw_report.get("passed")
+                        else QA_VERDICT_REJECT),
+                    "verdict_reason": raw_report.get("verdict_reason"),
+                    "retryable": bool(raw_report.get("retryable")),
+                    "l2_qa_executed": raw_report.get("l2_qa_executed"),
+                    "release_gate_error": raw_report.get("release_gate_error"),
+                    "stale": int(raw_report.get("rework_generation") or 0)
+                        != self._rework_generation(row),
                     "current_rework_generation": self._rework_generation(row),
                     "plan_version": raw_evidence.get("plan_version"),
                     "check_version": raw_report.get("check_version"),

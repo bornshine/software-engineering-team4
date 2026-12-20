@@ -171,7 +171,8 @@ class ArchitectModelRegistry:
             "model": model,
             "api_base": api_base,
             "api_key_env": str(block.get("api_key_env", DEFAULT_ARCHITECT_CONFIG["api_key_env"]) or "MAGPIE_API_KEY"),
-            "api_key": str(block.get("api_key") or ""),
+            # P2-7: 配置文件明文 api_key 不再读取，只经 api_key_env 环境变量注入。
+            "api_key": "",
             "timeout_sec": _bounded_int(
                 block.get("timeout_sec"), ARCHITECT_DEFAULT_TIMEOUT_SEC, minimum=5, maximum=ARCHITECT_MAX_TIMEOUT_SEC
             ),

@@ -12,6 +12,11 @@ node; the plugin skeleton in ``plugins/engines/godot4-2d`` already does):
   logic, not just flip ``se_state``: the release gate only proves the entry
   is playable end-to-end, scenario replay proves the rules.
 
+This is the Godot half of real-entry/v1 (see
+``se_contracts.entry_contract``); a deterministic pre-check scans the
+shipped scripts for ``se_state``/``se_drive`` and fails fast with
+contract-pointing errors before the engine is even launched.
+
 The gate copies ``game/`` to a temp dir (the checkout is never dirtied),
 imports the project headlessly, then runs an injected harness that
 instantiates the configured main scene, asserts each approved step's
@@ -28,6 +33,11 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+
+from se_contracts.entry_contract import (
+    check_godot_entry_contract,
+    format_entry_contract_errors,
+)
 
 HARNESS_REL = "tools/se_release_entry.gd"
 _MARKER = "SE_GODOT_ENTRY "
@@ -83,9 +93,9 @@ func _run() -> void:
 		root.add_child(inst)
 		await _wait_frames(3)
 		if not _has_state(inst):
-			_errors.append("主场景根节点未暴露 se_state 属性或 se_get_state() 方法")
+			_errors.append("主场景根节点未暴露 se_state 属性或 se_get_state() 方法（真实入口契约 real-entry/v1：根节点脚本须有 var se_state: String = \"playing\"，终局为 won/lost）")
 		if not inst.has_method("se_drive"):
-			_errors.append("主场景根节点未暴露 se_drive(action) 方法")
+			_errors.append("主场景根节点未暴露 se_drive(action) 方法（真实入口契约 real-entry/v1：根节点脚本须有 func se_drive(action: String) -> void 驱动真实玩法更新 se_state）")
 		var steps = case_data.get("steps", [])
 		if typeof(steps) == TYPE_ARRAY:
 			for step in steps:
@@ -94,13 +104,13 @@ func _run() -> void:
 				var step_id := str(step.get("id", ""))
 				var before := _read_state(inst)
 				if before != str(step.get("before", "")):
-					_errors.append("步骤 %s 输入前状态期望 %s，实际 %s" % [step_id, str(step.get("before", "")), before])
+					_errors.append("步骤 %s 输入前 se_state 期望 %s，实际 %s（真实入口契约 real-entry/v1：初始状态须为 playing）" % [step_id, str(step.get("before", "")), before])
 				if inst.has_method("se_drive"):
 					inst.call("se_drive", str(step.get("action", "")))
 				await _wait_frames(5)
 				var after := _read_state(inst)
 				if after != str(step.get("after", "")):
-					_errors.append("步骤 %s 输入后状态期望 %s，实际 %s" % [step_id, str(step.get("after", "")), after])
+					_errors.append("步骤 %s 输入后 se_state 期望 %s，实际 %s（真实入口契约 real-entry/v1：se_drive 须驱动真实玩法使 se_state 到达终局 won/lost）" % [step_id, str(step.get("after", "")), after])
 				_results.append({
 					"case": case_id,
 					"step": step_id,
@@ -202,6 +212,11 @@ def run_godot_entry(checkout, checks, *, godot_executable=None):
         raise RuntimeError("总工程缺少真实 Godot 入口 game/project.godot。")
     if not checks:
         raise RuntimeError("Godot 真实入口验收缺少审批用例（godot_cases 为空）。")
+    # F18：确定性预检 se_state/se_drive 契约面，缺失时不启动引擎
+    # 就给出可执行错误；预检通过仍须无头实跑主场景（不降标准）。
+    contract_errors = check_godot_entry_contract(checkout)
+    if contract_errors:
+        raise AssertionError(format_entry_contract_errors(contract_errors))
     executable, _version = _godot_executable(godot_executable)
     cases = [
         {

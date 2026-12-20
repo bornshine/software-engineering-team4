@@ -20,12 +20,22 @@ total_release_contracts:
       - id: outcome
         steps:
           - id: finish
-            click: "#finish"
-            selector: "#result"
+            click: '[data-testid="game-start"]'
+            selector: '[data-testid="game-state"]'
+            attribute: data-game-state
             before: playing
             after: won
             outcome: win
 ```
+
+真实入口契约（`real-entry/v1`，单一事实源 `se_contracts/entry_contract.py`）：
+HTML 游戏必须提供可点击入口 `[data-testid="game-start"]` 与状态节点
+`[data-testid="game-state"]`，其 `data-game-state` 属性随真实玩法在
+`ready/playing/paused/won/lost` 间更新；Godot 游戏必须提供
+`se_state`/`se_drive`。TECH/INTEG 生产者提示词已强制该契约，入口门在启动
+浏览器/引擎前做确定性预检。发布合同 `html_cases` 默认值由
+`se_contracts.entry_contract.default_html_cases()` 生成后经运营审批写入，
+不得按产物 DOM 反推合同。
 
 计划摘要和两类组的并集必须与当前执行计划一致。场景文件使用产品已有的 UTF-8/LF 规范摘要。QA-FINAL 检查发布树中实际场景文件的集合和摘要。批准场景发生变化后，须在新审批下重新验收。无场景的项目可明确批准空映射及其摘要。
 

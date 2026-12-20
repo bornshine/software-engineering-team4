@@ -26,8 +26,16 @@ class BudgetGuard:
         eff_cost = round(budget.cost_used + budget.cost_reserved + max(0.0, float(pending_cost)), 6)
         eff_calls = budget.calls_used + budget.calls_reserved + max(0, int(pending_calls))
         if budget.cost_cap > 0 and (budget.cost_used + budget.cost_reserved >= budget.cost_cap or (pending_cost > 0 and eff_cost > budget.cost_cap)):
+            # F14: 区分「真用完」与「在途预留占满」——后者组 settle 后释放，
+            # 不是项目费用耗尽，文案不得误导为已达上限。
+            if budget.cost_used < budget.cost_cap and budget.cost_reserved > 0:
+                return False, (f"项目费用被在途预留占满，待在途组 settle 后释放"
+                               f" (已用{budget.cost_used:.4f}+预留{budget.cost_reserved:.4f} / {budget.cost_cap:.4f})")
             return False, f"项目费用已达上限 ({budget.cost_used:.4f}+预留{budget.cost_reserved:.4f} / {budget.cost_cap:.4f})"
         if budget.calls_cap > 0 and (budget.calls_used + budget.calls_reserved >= budget.calls_cap or (pending_calls > 0 and eff_calls > budget.calls_cap)):
+            if budget.calls_used < budget.calls_cap and budget.calls_reserved > 0:
+                return False, (f"模型调用次数被在途预留占满，待在途组 settle 后释放"
+                               f" (已用{budget.calls_used}+预留{budget.calls_reserved} / {budget.calls_cap})")
             return False, f"模型调用次数已达上限 ({budget.calls_used}+预留{budget.calls_reserved} / {budget.calls_cap})"
         return True, ""
 

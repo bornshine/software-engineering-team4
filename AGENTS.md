@@ -81,10 +81,25 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 - **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
 审计记 `auto_approver`，不得冒充人工。
 
-## 3. 当前状态（2026-12-20）
+## 3. 当前状态（2026-12-21）
 
 - **主线分支 `new-SE`**；`main` 不直接动（合并须经负责人确认，PR #23 曾 dirty 待处理）。
 `bornshinenew` 为 HTML RELEASED 的历史分支，不再推进。
+- **`bornshinenew2` 修复轮（2026-12-21，自 new-SE@00f0303 切出，待负责人审查合并）**：
+F18 真实入口契约 real-entry/v1（`se_contracts/entry_contract.py`，HTML
+data-testid/data-game-state、Godot se_state/se_drive，生产者提示词强制+入口门
+确定性预检，发布合同默认值 `default_html_cases()` 经审批写入）；F19+NO_VERDICT
+三态（PASS/REJECT/NO_VERDICT，传输失败不判终检失败、不计返工、挂起待人工，
+reject 后终检报告快照保留）；P0-2 冒烟作用域（bootstrap 空作用域不注入，红测试
+转绿）；M05 量化门（asset_synth 逐项 keep-or-synth、state 结构化枚举、
+`ART.STATE.STRUCT_DIFF` 结构差异预检）；SYS 数值接地最小版
+（`SYS.NUMERIC.GROUNDING`，默认 warn 提示级，环境变量可升 fail）；收敛硬闸
+（同错误指纹/产物哈希无变化硬停车，auto retryround 不得重开挂起）；R-03 局部
+修复与美术升级档默认开启；P1-2 返工状态一等同步+自动重派；P1-4 engine.py
+游戏专属硬编码改通用判据；编排域引擎缺失明确报错不默认 HTML；F9 只读接口与
+autorun 锁解耦、F10 重启基线持久化、F14 预留文案区分；`orchestrator_runtime.yaml`
+明文 api_key 已删改 `api_key_env: SE_ORCHESTRATOR_API_KEY`（旧 key 轮换仍须负责人
+执行）。未到项见本轮提交说明。
 - **Godot 全链路（真 API 已跑 168 轮，2026-12-20 晚）**：8 组中 6 组已激活合流
 （TG-BOOTSTRAP-TECH、TG-M01、TG-M02、TG-M03、TG-M04、TG-M06），卡 **TG-M05**
 （美术三件 SVG 状态语义区分连续被 L2 QA 打回，生产规则已补、生产者未收敛）；

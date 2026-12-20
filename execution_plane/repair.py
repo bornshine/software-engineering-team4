@@ -11,7 +11,7 @@ FAIL，供下一轮整份重生成读取（升级路径）。
 审计检查构造，不写盘、不调用模型。补丁应用与白名单/基摘要校验在
 ``execution_plane.ai.apply_repair_patch``，回合编排在
 ``ExecutionService._produce``；显式配置键为运行时配置 ``execution_repair``
-（缺省关闭，不影响既有行为）。
+（缺省开启；显式 ``enabled: false`` 可关）。
 """
 
 from __future__ import annotations
@@ -107,7 +107,7 @@ def _bounded_int(value, default: int, *, low: int, high: int, name: str) -> int:
 
 
 def normalize_repair_policy(value) -> dict:
-    """把显式配置 ``execution_repair`` 归一化为严谨策略；缺省/None 为关闭。
+    """把显式配置 ``execution_repair`` 归一化为严谨策略；缺省/None 为开启（R-03 已验证）。
 
     非法类型、越界值或未知键直接抛 ``ValueError``（构造期 fail fast），
     避免带着拼错的配置静默禁用修复。
@@ -122,7 +122,7 @@ def normalize_repair_policy(value) -> dict:
             "execution_repair 含未知配置项: " + ", ".join(unknown)
             + "（允许项: " + ", ".join(sorted(REPAIR_POLICY_KEYS)) + "）。"
         )
-    enabled = value.get("enabled", False)
+    enabled = value.get("enabled", True)
     if not isinstance(enabled, bool):
         raise ValueError("execution_repair.enabled 必须是布尔值。")
     max_rounds = _bounded_int(

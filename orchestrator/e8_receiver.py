@@ -143,6 +143,9 @@ def _refresh_managed_smoke_harness(session: SessionState, workdir: Path) -> List
     """
     engine_plugin_id = str(getattr(session.tech_profile, "engine_plugin_id", "") or "").strip()
     if not engine_plugin_id:
+        # P1-3: 引擎缺失明确留痕，不静默按 HTML 冒烟脚本处理。
+        logger.warning("E8 冒烟脚本刷新跳过：项目缺少引擎信息 "
+                       "(tech_profile.engine_plugin_id)，未默认 HTML 模板")
         return []
     try:
         from engine_plugins.registry import get_engine_plugin_registry

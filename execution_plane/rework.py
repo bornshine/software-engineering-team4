@@ -120,3 +120,155 @@ def active_freezes(plan):
             block = item.get("blocking")
             if block and block.get("frozen_at") and not block.get("resolved_at"):
                 yield block
+
+
+# ---------------------------------------------------------------------------
+# NO_VERDICT 三态与收敛硬闸（2026-12-21 修复轮 D）
+#
+# 验收结论三态，与终检侧（total_verify / QA-FINAL）共用命名：
+#   PASS       验收通过
+#   REJECT     语义打回（产物/审校明确不通过，计返工、给生产者反馈）
+#   NO_VERDICT 机器失败（传输/限流/超时/5xx/检查器内部崩溃）：没有产生
+#              验收结论，不得判终检失败、不得打回生产者、不得计返工次数；
+#              重试耗尽后挂起待人工（WAITING_DISPOSITION + blocking 标记）。
+# ---------------------------------------------------------------------------
+
+import hashlib as _hashlib
+import json as _json
+import re as _re
+
+VERDICT_PASS = "PASS"
+VERDICT_REJECT = "REJECT"
+VERDICT_NO_VERDICT = "NO_VERDICT"
+VERDICTS = (VERDICT_PASS, VERDICT_REJECT, VERDICT_NO_VERDICT)
+
+#: 机器失败连续重试上限（与 autorun 默认 max_item_retries=3 对齐）：
+#: 达到后挂起待人工，不再自动烧轮次。语义打回不走这条计数。
+NO_VERDICT_MAX_MACHINE_RETRIES = 3
+
+#: 同错误指纹 / 产物哈希无变化的收敛硬闸阈值：连续达到即硬停车挂起待人工。
+CONVERGENCE_FINGERPRINT_THRESHOLD = 2
+
+_MACHINE_REASONS = frozenset({
+    "rate_limit", "rate_limited", "too_many_requests", "quota",
+    "timeout", "timed_out", "deadline_exceeded",
+    "transport", "connection", "connection_error", "connect_error",
+    "network", "dns", "tls", "eof", "reset", "broken_pipe",
+    "server_error", "upstream_error", "provider_unavailable",
+    "service_unavailable", "bad_gateway", "gateway_timeout",
+    "overloaded", "capacity",
+})
+_MACHINE_MESSAGE_HINTS = (
+    "429", "too many requests", "rate limit", "限流", "超时", "timeout",
+    "timed out", "connection", "连接失败", "断连", "502", "503", "504",
+    "bad gateway", "service unavailable", "gateway timeout",
+)
+
+
+def _status_of(details):
+    if not isinstance(details, dict):
+        return None
+    for key in ("http_status", "status", "status_code", "upstream_status"):
+        value = details.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return None
+
+
+def classify_machine_failure(error_code, details=None, calls_error=None, message=""):
+    """机器失败（NO_VERDICT）分类；语义失败返回 None。
+
+    只认结构化信号优先：错误码 ERR_EXEC_AI_PROVIDER（传输/限流/超时/5xx
+    在 ai.Calls 内已重试+备用模型降级后仍失败）与 ERR_EXEC_L1_INTERNAL
+    （确定性检查器自身崩溃）是机器失败；details/calls_error 带 429/5xx
+    状态或机器类 reason 同样是。ERR_EXEC_AI_RESPONSE（模型返回非法内容）
+    是生产者语义问题，不在此列。message 提示仅在错误码为 provider 类
+    时作辅助归类（reason 细分），不单独把语义错误洗成机器失败。
+    """
+    details = details if isinstance(details, dict) else {}
+    calls_error = calls_error if isinstance(calls_error, dict) else {}
+    nested = calls_error.get("details") if isinstance(calls_error.get("details"), dict) else {}
+    status = _status_of(details) or _status_of(nested) or _status_of(calls_error)
+    reason = str(details.get("reason") or nested.get("reason") or "").strip().lower()
+    code = str(error_code or "")
+    if code == "ERR_EXEC_L1_INTERNAL":
+        return {"verdict": VERDICT_NO_VERDICT, "kind": "checker_internal",
+                "error_code": code, "http_status": status, "reason": reason or "l1_internal"}
+    machine = (
+        code == "ERR_EXEC_AI_PROVIDER"
+        or status == 429
+        or (isinstance(status, int) and status >= 500)
+        or reason in _MACHINE_REASONS
+        or bool(details.get("machine_failure") or nested.get("machine_failure"))
+    )
+    if not machine:
+        return None
+    if status == 429 or reason in {"rate_limit", "rate_limited", "too_many_requests", "quota"}:
+        kind = "rate_limit"
+    elif reason in {"timeout", "timed_out", "deadline_exceeded"}:
+        kind = "timeout"
+    elif isinstance(status, int) and status >= 500:
+        kind = "upstream_5xx"
+    elif reason in _MACHINE_REASONS:
+        kind = "transport"
+    else:
+        text = str(message or "").lower()
+        if any(hint in text for hint in ("429", "rate limit", "限流")):
+            kind = "rate_limit"
+        elif any(hint in text for hint in ("超时", "timeout", "timed out")):
+            kind = "timeout"
+        elif any(hint in text for hint in _MACHINE_MESSAGE_HINTS):
+            kind = "transport"
+        else:
+            kind = "provider"
+    return {"verdict": VERDICT_NO_VERDICT, "kind": kind,
+            "error_code": code, "http_status": status, "reason": reason or kind}
+
+
+def _normalize_failure_text(text):
+    """指纹归一化：抹掉数字/哈希/路径等易变部分，保留错误骨架。"""
+    text = str(text or "").lower()
+    text = _re.sub(r"[0-9a-f]{16,}", "<hash>", text)
+    text = _re.sub(r"\d+(?:\.\d+)?", "<n>", text)
+    text = _re.sub(r"\s+", " ", text).strip()
+    return text[:400]
+
+
+def failure_fingerprint(*, error_code="", failed_check_ids=(), message="",
+                        artifact_sha256=""):
+    """同一任务失败指纹：错误码 + 失败检查集合 + 归一化原因骨架。
+
+    产物哈希单独记录（见 convergence_gate 的 unchanged 判定），不混入
+    指纹——同一错误换了产物仍应被识别为同指纹，反之产物没变但错误
+    变了也应停车，两条判据独立。
+    """
+    payload = {
+        "error_code": str(error_code or ""),
+        "failed_checks": sorted({str(c) for c in failed_check_ids if c}),
+        "message": _normalize_failure_text(message),
+    }
+    return _hashlib.sha256(
+        _json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def convergence_gate(history, *, threshold=CONVERGENCE_FINGERPRINT_THRESHOLD):
+    """收敛硬闸：history 为按时间序的失败记录 [{fingerprint, artifact_sha256}]。
+
+    最近 ``threshold`` 条同指纹，或最近 ``threshold`` 条产物哈希相同且
+    非空（产物无变化地反复失败），返回停车原因 dict；否则 None。
+    WARNING_LEVELS 的人工打回警告阶梯与本闸独立、保持不变。
+    """
+    records = [r for r in (history or []) if isinstance(r, dict)]
+    if threshold < 2 or len(records) < threshold:
+        return None
+    tail = records[-threshold:]
+    fingerprints = [str(r.get("fingerprint") or "") for r in tail]
+    if fingerprints[0] and len(set(fingerprints)) == 1:
+        return {"gate": "same_failure_fingerprint", "threshold": threshold,
+                "fingerprint": fingerprints[0], "consecutive": threshold}
+    hashes = [str(r.get("artifact_sha256") or "") for r in tail]
+    if hashes[0] and len(set(hashes)) == 1:
+        return {"gate": "artifact_unchanged", "threshold": threshold,
+                "artifact_sha256": hashes[0], "consecutive": threshold}
+    return None

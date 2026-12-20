@@ -1,4 +1,14 @@
-"""Exercise the shipped HTML entry in a local Chromium-family browser."""
+"""Exercise the shipped HTML entry in a local Chromium-family browser.
+
+Producer contract (real-entry/v1, see ``se_contracts.entry_contract``):
+``game/index.html`` exposes a clickable ``data-testid="game-start"``
+entry and a ``data-testid="game-state"`` node whose ``data-game-state``
+attribute starts at ``playing`` and reaches ``won``/``lost`` at the end.
+Approved cases using those contract selectors are pre-checked
+deterministically and fail fast with contract-pointing errors; legacy
+operator-approved selectors still run in the real browser unchanged
+(no standard is lowered either way).
+"""
 
 from __future__ import annotations
 
@@ -14,6 +24,14 @@ from threading import Thread
 import time
 from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler
+
+from se_contracts.entry_contract import (
+    HTML_START_SELECTOR,
+    HTML_STATE_ATTRIBUTE,
+    HTML_STATE_SELECTOR,
+    check_html_entry_contract,
+    format_entry_contract_errors,
+)
 
 
 class _GameHandler(SimpleHTTPRequestHandler):
@@ -42,10 +60,11 @@ def _browser_executable(configured):
 
 
 class _BrowserPage:
-    def __init__(self, connection, origin, deadline):
+    def __init__(self, connection, origin, deadline, contract_hint=""):
         self.connection = connection
         self.origin = origin
         self.deadline = deadline
+        self.contract_hint = contract_hint
         self.sequence = 0
         self.errors = []
         self.responses = {}
@@ -95,11 +114,18 @@ class _BrowserPage:
             "(attribute ? node.getAttribute(attribute) : node.textContent.trim()) : null;})()"
         )
         end = min(self.deadline, time.monotonic() + 5)
+        actual = None
         while time.monotonic() < end:
-            if self.evaluate(expression) == expected:
+            actual = self.evaluate(expression)
+            if actual == expected:
                 return
             time.sleep(0.05)
-        raise AssertionError(f"入口断言 {step.id} 未达到预期状态。")
+        observed = "节点不存在" if actual is None else repr(actual)
+        hint = f" {self.contract_hint}" if self.contract_hint else ""
+        raise AssertionError(
+            f"入口断言 {step.id} 未达到预期状态：selector={step.selector} "
+            f"attribute={step.attribute or 'textContent'} 期望 {expected!r}，"
+            f"实际 {observed}。{hint}")
 
     def wait_ready(self, timeout=5.0):
         end = min(self.deadline, time.monotonic() + timeout)
@@ -122,7 +148,10 @@ class _BrowserPage:
         )
         point = self.evaluate(expression)
         if not point:
-            raise AssertionError("找不到可点击的真实入口控件。")
+            hint = f" {self.contract_hint}" if self.contract_hint else ""
+            raise AssertionError(
+                f"找不到可点击的真实入口控件：selector={selector}"
+                f"（节点缺失、隐藏或无尺寸）。{hint}")
         self.call("Input.dispatchMouseEvent", type="mousePressed", button="left", clickCount=1, **point)
         self.call("Input.dispatchMouseEvent", type="mouseReleased", button="left", clickCount=1, **point)
 
@@ -134,6 +163,20 @@ def run_html_entry(checkout, checks, *, browser_executable=None):
     root = checkout / "game"
     if not (root / "index.html").is_file():
         raise RuntimeError("总工程缺少真实 HTML 入口 game/index.html。")
+    # F18：契约选择器的用例先做确定性预检，缺 testid/状态节点时
+    # 不启动浏览器就给出可执行错误；旧批准选择器不预检拦截，
+    # 但失败信息同样附带契约诊断（不降标准、不绕过浏览器实测）。
+    contract_errors = check_html_entry_contract(checkout)
+    uses_contract = any(
+        step.click == HTML_START_SELECTOR
+        or (step.selector == HTML_STATE_SELECTOR
+            and step.attribute == HTML_STATE_ATTRIBUTE)
+        for case in checks for step in case.steps
+    )
+    if uses_contract and contract_errors:
+        raise AssertionError(format_entry_contract_errors(contract_errors))
+    contract_hint = (
+        format_entry_contract_errors(contract_errors) if contract_errors else "")
     executable = _browser_executable(browser_executable)
     handler = partial(_GameHandler, directory=str(root))
     with (
@@ -169,7 +212,7 @@ def run_html_entry(checkout, checks, *, browser_executable=None):
                 raise RuntimeError("浏览器验收会话必须在回环地址。")
             connection = create_connection(socket_url, timeout=3, suppress_origin=True)
             try:
-                page = _BrowserPage(connection, origin, deadline)
+                page = _BrowserPage(connection, origin, deadline, contract_hint)
                 page.call("Runtime.enable")
                 page.call("Fetch.enable", patterns=[{"urlPattern": "*"}])
                 completed = []

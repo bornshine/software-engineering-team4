@@ -19,7 +19,6 @@ from se_contracts.integ_runtime_contract import (
     CHECKPOINT as RUNTIME_INTEG_CHECKPOINT,
     GROUP_ID as RUNTIME_INTEG_GROUP_ID,
     TASK_ID as RUNTIME_INTEG_TASK_ID,
-    WRITE_SCOPE as RUNTIME_INTEG_WRITE_SCOPE,
 )
 from se_contracts.schemas import HandoffBundle, OrchestratorError, SessionState, TaskKind, TaskStatus
 from se_contracts.write_scope import is_path_allowed
@@ -335,6 +334,17 @@ def _make_production_group(
     }
 
 
+def _runtime_integ_write_scope(task: Any) -> List[str]:
+    scope = list(getattr(task, "writable_paths", None) or [])
+    if not scope:
+        raise OrchestratorError(
+            "ERR_ENGINE_PLUGIN_MISSING",
+            f"联调任务 {getattr(task, 'task_id', '?')} 缺少按引擎确定的写域"
+            "（writable_paths 为空）；请先确认项目引擎并重建任务图，"
+            "不再默认 HTML 写域。")
+    return scope
+
+
 def _make_runtime_integration_group(task: Any, bundle: HandoffBundle) -> Dict[str, Any]:
     """E1 entry for TG-INTEG-RUNTIME (mirrors execution_plane.integ_runtime)."""
     return {
@@ -351,7 +361,9 @@ def _make_runtime_integration_group(task: Any, bundle: HandoffBundle) -> Dict[st
                 "task_id": task.task_id,
                 "rigidity": "AUTO",
                 "landing": "none",
-                "write_scope": list(task.writable_paths or RUNTIME_INTEG_WRITE_SCOPE),
+                # P1-3: 联调写域缺失明确报错，不默认 HTML 写域
+                # （main.js/index.html）误杀非 HTML 引擎项目。
+                "write_scope": _runtime_integ_write_scope(task),
                 "depends_on": [],
             }
         },

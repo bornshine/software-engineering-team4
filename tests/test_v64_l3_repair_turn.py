@@ -247,14 +247,15 @@ class TestRepairPolicy(_RepairBase):
         self.assertEqual(
             normalize_repair_policy(None),
             {
-                "enabled": False,
+                "enabled": True,  # R-03 默认开启（2026-12-21 修复轮 D）
                 "max_rounds": 1,
                 "max_files": 8,
                 "max_patch_chars": 60_000,
                 "max_calls": 4,
             },
         )
-        self.assertEqual(normalize_repair_policy({})["enabled"], False)
+        self.assertEqual(normalize_repair_policy({})["enabled"], True)
+        self.assertEqual(normalize_repair_policy({"enabled": False})["enabled"], False)
         enabled = normalize_repair_policy({"enabled": True})
         self.assertTrue(enabled["enabled"])
         self.assertEqual(enabled["max_calls"], 4)
@@ -726,9 +727,15 @@ class TestProduceRepairRound(_RepairBase):
             [("TECH.L1.v1", "PASS"), ("FILE.MANIFEST.v1", "PASS"), ("AI.REVIEW.v1", "PASS")],
         )
 
-    def test_disabled_by_default_no_repair_attempt(self) -> None:
+    def test_enabled_by_default_and_explicit_off_no_repair_attempt(self) -> None:
+        # R-03 默认开启（2026-12-21 修复轮 D）：无配置即走受限修复回合。
         calls = _RepairFakeCalls()
         _rt, _session, artifact = self._produce(calls)
+        self.assertEqual(calls.kinds, ["produce", "review", "repair", "review"])
+        self.assertIn("repair", artifact)
+        # 显式 enabled=False 仍可关：不尝试修复、原样 FAIL。
+        calls = _RepairFakeCalls()
+        _rt, _session, artifact = self._produce(calls, repair={"enabled": False})
         self.assertEqual(calls.kinds, ["produce", "review"])
         self.assertEqual(calls.count, 2)
         self.assertNotIn("repair", artifact)

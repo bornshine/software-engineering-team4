@@ -771,7 +771,7 @@ class TestL3ModelResilience(unittest.TestCase):
                 ev["event_type"] == "artifact_state_changed"
                 and ev["payload"].get("task_id") == "SYS-001"
                 and ev["payload"].get("to_state") == "QUEUED"
-                and ev["payload"].get("reason") == "ai_call_failed"
+                and ev["payload"].get("reason") == "ai_call_failed_no_verdict"
                 for ev in events
             )
         )

@@ -935,26 +935,47 @@ class StandaloneExecutionRuntime:
             raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"执行层未加载项目: {project_id}")
         return session, bundle
 
-    def get_snapshot(self, project_id: str) -> Dict[str, Any]:
+    def _project_refs(self, project_id: str) -> Tuple[SessionState, HandoffBundle]:
+        """F9：短暂持锁取引用；只读调用在锁外执行，不被 autorun 写路径阻塞。"""
         with self._lock:
-            session, bundle = self._require_project(project_id)
-            return self.service.snapshot(session, bundle)
+            return self._require_project(project_id)
+
+    def get_snapshot(self, project_id: str) -> Dict[str, Any]:
+        session, bundle = self._project_refs(project_id)
+        return self.service.snapshot(session, bundle)
 
     def get_screen(self, project_id: str) -> Dict[str, Any]:
-        with self._lock:
-            session, bundle = self._require_project(project_id)
-            return self.service.screen_snapshot(session, bundle)
+        session, bundle = self._project_refs(project_id)
+        return self.service.screen_snapshot(session, bundle)
 
     def get_check_index(self, project_id: str) -> Dict[str, Any]:
-        with self._lock:
-            session, bundle = self._require_project(project_id)
-            cfg = build_project_check_config(session, bundle, self.config, self.base_dir)
-            return {"production": False, "config": cfg}
+        session, bundle = self._project_refs(project_id)
+        cfg = build_project_check_config(session, bundle, self.config, self.base_dir)
+        return {"production": False, "config": cfg}
 
     def ai_settings(self, project_id: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        with self._lock:
-            session, _ = self._require_project(project_id)
+        session, _ = self._project_refs(project_id)
+        if body is None:  # 只读不拿写锁
+            return self.service.ai_settings(session, None)
+        with self._lock:  # 写 roster 仍串行化
             return self.service.ai_settings(session, body)
+
+    def health_snapshot(self) -> Dict[str, Any]:
+        """F9：/api/health 快路径——不拿 _lock、不查 DB、不逐项目读 roster。
+
+        autorun 长生产/总合流期间 health 必须秒回；mode 用默认 roster
+        口径近似（精确 effective_mode 仍可经状态接口查）。
+        """
+        projects = sorted(list(self._sessions.keys()))
+        if self.service.force_mock:
+            mode = "mock"
+        else:
+            raw = str((self._default_roster or {}).get("pool_mode")
+                      or (self._default_roster or {}).get("mode")
+                      or "live").strip().lower() \
+                if isinstance(self._default_roster, dict) else "live"
+            mode = "mock" if raw == "mock" else "live"
+        return {"projects": projects, "mode": mode}
 
     def test_ai_connection(self, project_id: str, body: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1244,7 +1265,8 @@ class StandaloneExecutionRuntime:
                 for tid, item in grp["items"].items():
                     if tid in failed_tasks or tid in retry_blocked_tasks:
                         continue
-                    if approve_pending and item.get("state") == "WAITING_DISPOSITION" and item.get("blocking"):
+                    if approve_pending and item.get("state") == "WAITING_DISPOSITION" and item.get("blocking") \
+                            and item["blocking"].get("kind") not in ("convergence_gate", "no_verdict"):
                         try:
                             snap = self.apply_command(
                                 project_id,
@@ -1525,7 +1547,8 @@ class StandaloneExecutionRuntime:
                         for tid, item in list(grp["items"].items()):
                             if tid in in_flight or tid in failed_now:
                                 continue
-                            if item.get("state") == "WAITING_DISPOSITION" and item.get("blocking"):
+                            if item.get("state") == "WAITING_DISPOSITION" and item.get("blocking") \
+                                    and item["blocking"].get("kind") not in ("convergence_gate", "no_verdict"):
                                 try:
                                     self.apply_command(
                                         project_id,
@@ -1689,6 +1712,18 @@ class StandaloneExecutionRuntime:
 
             snap = self.get_snapshot(project_id)
 
+        if stopped_reason is None:
+            final_grp0 = (snap.get("groups") or {}).get(target_gid) or {}
+            parked = [
+                tid for tid, item in (final_grp0.get("items") or {}).items()
+                if item.get("state") == "WAITING_DISPOSITION"
+                and (item.get("blocking") or {}).get("kind") in ("convergence_gate", "no_verdict")
+            ]
+            if parked:
+                stopped_reason = (
+                    f"收敛硬闸/NO_VERDICT 挂起待人工裁决：{', '.join(sorted(parked))}"
+                    "（自动审批不得重开，已停止自动推进该子项）。"
+                )
         if not approve_pending and stopped_reason is None:
             final_grp = (snap.get("groups") or {}).get(target_gid) or {}
             pending = [
@@ -2186,9 +2221,8 @@ class StandaloneExecutionRuntime:
         return result
 
     def list_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:
-        with self._lock:
-            session, _ = self._require_project(project_id)
-            return self.service.read_events(session, since_seq)
+        session, _ = self._project_refs(project_id)
+        return self.service.read_events(session, since_seq)
 
     def get_artifact_file(
         self,
@@ -2199,15 +2233,14 @@ class StandaloneExecutionRuntime:
         rel_path: str,
         version: Optional[int] = None,
     ) -> Tuple[bytes, str]:
-        with self._lock:
-            session, _ = self._require_project(project_id)
-            return self.service.read_artifact_file(
-                session,
-                group_id=group_id,
-                task_id=task_id,
-                rel_path=rel_path,
-                version=version,
-            )
+        session, _ = self._project_refs(project_id)
+        return self.service.read_artifact_file(
+            session,
+            group_id=group_id,
+            task_id=task_id,
+            rel_path=rel_path,
+            version=version,
+        )
 
     def emit_status_report(
         self,
@@ -2256,9 +2289,8 @@ class StandaloneExecutionRuntime:
         return summary
 
     def poll_protocol(self, project_id: str, after_seq: int = 0, limit: int = 100) -> Dict[str, Any]:
-        with self._lock:
-            session, bundle = self._require_project(project_id)
-            return self.service.poll_protocol_events(session, after_seq=after_seq, limit=limit)
+        session, bundle = self._project_refs(project_id)
+        return self.service.poll_protocol_events(session, after_seq=after_seq, limit=limit)
 
     def reject_protocol(self, project_id: str, event_id: Any, reason: Any = "") -> Dict[str, Any]:
         with self._lock:
@@ -2307,8 +2339,10 @@ class StandaloneExecutionRuntime:
                                 "ERR_EXEC_CONFLICT",
                                 f"E1 派单附带的 handoff 项目 ID ({loaded.project_id}) 与目标项目 ({project_id}) 不一致。",
                             )
-            session, bundle = self._require_project(project_id)
-            return self.service.receive_protocol_event(session, bundle, event, attachment)
+        session, bundle = self._project_refs(project_id)
+        # F9：receive 可能跨总合流/模型长调用，锁外执行；并发由 service
+        # 侧 DB 事务与协议序号校验串行化，只读接口不再被它阻塞。
+        return self.service.receive_protocol_event(session, bundle, event, attachment)
 
     def ack_protocol(self, project_id: str, event_id: Any) -> Dict[str, Any]:
         with self._lock:
@@ -2451,13 +2485,14 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             if raw_path == "/api/health":
                 remote = rt.service.remote
                 force_mock = bool(rt.service.force_mock)
-                effective_mode = rt.effective_mode()
+                health = rt.health_snapshot()
+                effective_mode = health["mode"]
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "layer": "execution_plane",
-                        "projects": rt.list_projects(),
+                        "projects": health["projects"],
                         "force_mock": force_mock,
                         "mode": effective_mode,
                         "effective_mode": effective_mode,

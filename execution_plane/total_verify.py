@@ -129,6 +129,7 @@ __all__ = [
     "ensure_task",
     "verify_package",
     "publish_candidate",
+    "approved_scenario_scope",
 ]
 
 logger = logging.getLogger("execution_plane.total_verify")
@@ -732,6 +733,84 @@ def _ensure_scenarios(
     return authored
 
 
+def approved_scenario_scope(
+    workdir: Path,
+    session: SessionState,
+    group_entry: Dict[str, Any],
+    approved_scenarios: Dict[str, Any],
+) -> Dict[str, Any]:
+    """P0-2: req_ids whose approved scenarios may be staged for this group.
+
+    Scope is deliberately narrow (the previous ``req_ids=None`` staging
+    injected *every* approved scenario into every candidate tree, which
+    polluted e.g. the bootstrap/TECH candidate with unrelated SYS scenario
+    files and broke its delegated-receipt/E8 sync):
+
+    - SYS tasks belonging to this group;
+    - SYS dependencies of this module's INTEG task whose implementation is
+      already present (merged earlier or in this package) -- the F6 INTEG
+      scope-staging behaviour, unchanged;
+    - for the runtime-integration group, SYS tasks whose implementation is
+      already present in the tree (its replay surface);
+    - plus any approved scenario file that *already exists* in the tree
+      with a stale digest (replace-stale only: an existing expired file is
+      refreshed to the approved content so receipt binding does not fail
+      with a digest mismatch, but no unrelated scenario is newly added).
+
+    Empty scope (e.g. bootstrap/TECH with no SYS task and no stale file
+    already in the tree) means: stage nothing.  That is a defined,
+    successful outcome -- scenarios enter the tree with their owning SYS
+    group (or a later INTEG replay group), never via bootstrap.
+    """
+    group_task_ids = [str(t) for t in (group_entry.get("task_ids") or [])]
+    scoped: List[str] = []
+
+    def _add_req(task: Any) -> None:
+        req_id = str(getattr(task, "req_id", "") or "")
+        if req_id and req_id not in scoped:
+            scoped.append(req_id)
+
+    for tid in group_task_ids:
+        task = session.tasks.get(tid)
+        if task is not None and task.kind == TaskKind.SYS:
+            _add_req(task)
+    gdd_ref = str(group_entry.get("gdd_ref") or "")
+    integ = session.tasks.get(f"INTEG-{gdd_ref}") if gdd_ref else None
+    if integ is not None:
+        for dep_id in integ.depends_on:
+            dep = session.tasks.get(dep_id)
+            if dep is None or dep.kind != TaskKind.SYS:
+                continue
+            if dep_id in group_task_ids or _sys_impl_present(workdir, dep):
+                _add_req(dep)
+    if str(group_entry.get("group_id") or "") == INTEG_GROUP_ID or any(
+        is_integ_task(tid) for tid in group_task_ids
+    ):
+        for task in session.tasks.values():
+            if task.kind == TaskKind.SYS and _sys_impl_present(workdir, task):
+                _add_req(task)
+    stale: List[str] = []
+    unrelated: List[str] = []
+    for rel in sorted(approved_scenarios or {}):
+        req_id = rel.split("/")[-2].upper() if "/" in rel else ""
+        if req_id in scoped:
+            continue
+        target = workdir / rel
+        approved_sha = str((approved_scenarios.get(rel) or {}).get("sha256") or "")
+        if target.is_file() and approved_sha and compute_file_sha256(target) != approved_sha:
+            # Existing-but-expired: replace only, never add new files.
+            if req_id and req_id not in stale:
+                stale.append(req_id)
+        else:
+            unrelated.append(rel)
+    return {
+        "req_ids": sorted({*scoped, *stale}),
+        "scoped_req_ids": sorted(scoped),
+        "stale_replace_req_ids": sorted(stale),
+        "skipped_unrelated_scenarios": unrelated,
+    }
+
+
 def _pack_context_safe(
     session: SessionState, bundle: HandoffBundle, task: TaskRecord
 ) -> Dict[str, Any]:
@@ -1038,27 +1117,42 @@ def _verify_in_worktree(
     _validate_bindings(artifacts, group_entry)
 
     # 2b. Lock independent QA scenarios for SYS tasks (managed outputs).
+    scenario_scope: Optional[Dict[str, Any]] = None
     if approved_scenarios is None:
         authored_scenarios = _ensure_scenarios(
             workdir, session, bundle, group_entry, is_mock=is_mock, qa_config=qa_config)
     else:
         from se_contracts.release_plan import stage_approved_scenarios
-        # 全部已批准场景注入候选树：旧基线里的过期场景文件否则会在
-        # 回执绑定校验时以 digest mismatch 拒绝本组（场景单一事实源）；
-        # 同时覆盖依赖 SYS 任务的已批准场景（例如 INTEG 组需要复跑的上游场景）。
+        # P0-2 按组作用域收窄：只注入本组 SYS / INTEG 已合入依赖的已批准
+        # 场景，外加替换树中已存在的过期场景文件；不新增无关场景。
+        # bootstrap 等无 SYS 组作用域为空 => 不注入（定义语义，见
+        # approved_scenario_scope），场景随所属 SYS 组进入总工程。
+        scenario_scope = approved_scenario_scope(
+            workdir, session, group_entry, approved_scenarios)
         authored_scenarios = stage_approved_scenarios(
-            workdir, approved_scenarios, None, replace_stale=True)
+            workdir, approved_scenarios, scenario_scope["req_ids"],
+            replace_stale=True)
     for rel in authored_scenarios:
         fp = workdir / rel
         if fp.is_file():
             sha = compute_file_sha256(fp)
             expected_files[rel] = sha
             managed_outputs[rel] = sha
-    if authored_scenarios:
+    if authored_scenarios or scenario_scope is not None:
+        evidence: Dict[str, Any] = {"scenario_files": authored_scenarios}
+        if scenario_scope is not None:
+            evidence.update({
+                "scoped_req_ids": scenario_scope["scoped_req_ids"],
+                "stale_replace_req_ids": scenario_scope["stale_replace_req_ids"],
+                "skipped_unrelated_count": len(
+                    scenario_scope["skipped_unrelated_scenarios"]),
+            })
         outcome.verification.append(
             {"check_id": "TOTAL.SCENARIOS", "result": "PASS",
-             "detail": f"锁定独立验收场景 {len(authored_scenarios)} 个文件",
-             "evidence": {"scenario_files": authored_scenarios}}
+             "detail": (f"锁定独立验收场景 {len(authored_scenarios)} 个文件"
+                        if authored_scenarios else
+                        "本组场景作用域为空，不注入已批准场景（bootstrap 语义）"),
+             "evidence": evidence}
         )
 
     # 3. Land + hash-verify every file inside its write scope; per-task L1.

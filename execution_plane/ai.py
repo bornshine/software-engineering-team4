@@ -71,6 +71,7 @@ except ImportError:  # pragma: no cover - 共享模块暂缺时的兼容兜底
             return float(default)
         return max(float(minimum), min(parsed, float(maximum)))
 
+from . import asset_synth as _asset_synth
 from .asset_synth import materialize_assets
 from .config import Discipline, Identifier, Policy
 from .escalation import (
@@ -1868,6 +1869,95 @@ def _guard_artifact_write_scope(files: list, context: dict) -> None:
     )
 
 
+
+_BINARY_ASSET_SUFFIXES = (".svg", ".png", ".wav")
+
+
+def _declared_asset_paths(context: dict, root: Path, manifest) -> list:
+    """index.yaml 逐项声明的资产文件路径（相对写域根的 posix 路径）。
+
+    解析失败/无声明返回 []，调用侧回退旧 any-binary 行为。
+    """
+    idx = next((f.path for f in manifest.files
+                if f.path.lower().endswith("index.yaml")), None)
+    if not idx:
+        return []
+    try:
+        import yaml as _yaml
+        raw = _yaml.safe_load((root / idx).read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    items = None
+    if isinstance(raw, dict):
+        items = raw.get("items") or raw.get("assets") or raw.get("entries")
+    elif isinstance(raw, list):
+        items = raw
+    if not isinstance(items, list):
+        return []
+    scopes = list(context.get("writable_paths") or [])
+    base = (scopes[0].replace("\\", "/").rstrip("/") + "/") if scopes else ""
+    declared = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        rel = str(entry.get("file") or "").replace("\\", "/").strip().lstrip("/")
+        if not rel:
+            continue
+        if base and not rel.startswith(base):
+            rel = base + rel.rsplit("/", 1)[-1] if "/" not in rel else rel
+        declared.append(rel)
+    return declared
+
+
+def _materialize_assets_per_item(kind: str, context: dict, root: Path, manifest):
+    """逐项判断资产合成：只合成缺失/不合格（空文件）的声明项。
+
+    旧行为 any-binary 绕开：只要有一件 SVG/PNG/WAV 就整批不合成，单项
+    缺失只能靠 L1 打回整份重生成。新行为先逐项核对 index.yaml 声明：
+    全齐则原样保留模型产物；有缺失时优先用 asset_synth 的逐项 API
+    （materialize_missing_assets 或 materialize_assets 的
+    only_paths/missing_paths/only_missing 参数，防御性探测）；新 API
+    不存在时回退旧行为（无任何二进制才整批合成），不擅自覆盖模型已
+    产出的合格资产。
+    """
+    declared = _declared_asset_paths(context, root, manifest)
+    present = {f.path for f in manifest.files}
+    def _ok(path):
+        if path not in present:
+            return False
+        try:
+            return (root / path).stat().st_size > 0
+        except OSError:
+            return False
+    missing = [path for path in declared if not _ok(path)]
+    if declared:
+        # 新逐项 API 自带合格判定（存在/尺寸/色板/结构差异），有声明即
+        # 委托全项判定：缺失/不合格只合成该项，合格模型件保留。
+        fn = getattr(_asset_synth, "materialize_missing_assets", None)
+        if callable(fn):
+            return fn(kind=kind, ctx=context, workdir=root,
+                      manifest=manifest, missing_paths=missing)
+        if not missing:
+            return manifest
+        try:
+            import inspect as _inspect
+            params = _inspect.signature(materialize_assets).parameters
+        except (TypeError, ValueError):
+            params = {}
+        for kw in ("only_paths", "missing_paths", "only_missing"):
+            if kw in params:
+                value = True if kw == "only_missing" else missing
+                return materialize_assets(kind=kind, ctx=context, workdir=root,
+                                          manifest=manifest, **{kw: value})
+        # 新 API 不存在：回退旧行为（见下）。
+    has_binary = any(f.path.lower().endswith(_BINARY_ASSET_SUFFIXES)
+                     for f in manifest.files)
+    if not has_binary:
+        return materialize_assets(kind=kind, ctx=context, workdir=root,
+                                  manifest=manifest)
+    return manifest
+
+
 def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: bool = True) -> ArtifactManifest:
     files = result.get("files") if isinstance(result, dict) else None
     if not isinstance(files, list) or not 1 <= len(files) <= 100:
@@ -2065,13 +2155,12 @@ def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: 
         attempt=int(context.get("attempt", 1)),
         files=written,
     )
-    # Deterministic ART/AUD asset synthesizer: if the LLM only emitted index.yaml (no SVG/WAV binaries),
-    # synthesize L1-compliant SVG/WAV files from the declared intent automatically.
+    # Deterministic ART/AUD asset synthesizer, per declared item: synthesize
+    # only the missing/empty assets from index.yaml intent;合格的模型产物
+    # 原样保留（旧 any-binary 整批绕开已改为逐项判断）。
     kind = str(context.get("kind") or "")
     if enable_asset_synth and kind in ("ART", "AUD"):
-        has_binary = any(f.path.lower().endswith((".svg", ".png", ".wav")) for f in manifest.files)
-        if not has_binary:
-            manifest = materialize_assets(kind=kind, ctx=context, workdir=root, manifest=manifest)
+        manifest = _materialize_assets_per_item(kind, context, root, manifest)
     return manifest
 
 
@@ -2300,11 +2389,28 @@ class ExecutionAiRunner:
             pending = sum(count for entry, count in self._inflight.items() if entry[0] == project_id)
             allowed, reason = self.guard.can_dispatch(budget_model, pending_calls=pending + needed)
             if not allowed or (budget_model.per_attempt_call_cap and needed > budget_model.per_attempt_call_cap):
-                raise OrchestratorError("ERR_EXEC_CONFLICT", reason or "单次尝试的调用预算不足。")
+                # F14：文案区分「已用」与「在途预留」——预留只是并发占位，
+                # 在途操作结束/被拒收/取消时即释放，不计入已用账本；拒收
+                # 本身不落预留（raise 前未写入 _inflight）。
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    "预算预留不足（非已用超限）："
+                    f"已用 {budget_model.calls_used} 次/${budget_model.cost_used:.4f}，"
+                    f"在途预留 {pending} 次、本次需预留 {needed} 次，"
+                    f"上限 {budget_model.calls_cap} 次/${budget_model.cost_cap:.4f}；"
+                    "在途预留将在对应操作结束/拒收/取消时释放。"
+                    + (f"（{reason}）" if reason else ""),
+                    {"budget_reserved_pending": pending,
+                     "budget_reserve_needed": needed,
+                     "calls_used": budget_model.calls_used,
+                     "cost_used": budget_model.cost_used},
+                )
             self._inflight[key] = needed
         return key
 
     def release_inflight(self, key: tuple) -> None:
+        """释放预算预留（幂等）：成功/拒收/取消/异常路径统一经
+        execute_command 的 finally 调用，重复释放无副作用。"""
         with self._lock:
             self._inflight.pop(key, None)
 
@@ -2318,7 +2424,7 @@ class ExecutionAiRunner:
             agent, slot = self.workers.reserve(project, roster, kind, preferred)
             reviewer = roster.reviewer_for(kind)
             # 升级档：同一子项返工达阈值后，本次生产自动换强模型（通用
-            # 机制，默认仅 system 工种开启；与同工种验收同 provider+model
+            # 机制，默认 system/art 工种开启；与同工种验收同 provider+model
             # 时拒绝升级并记录原因，见 escalation.resolve_escalation）。
             # 锁仍按原 producer 持有，roster 配置本身不被改写。
             effective_agent, escalation_event = resolve_escalation(

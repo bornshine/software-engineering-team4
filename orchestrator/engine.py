@@ -294,6 +294,137 @@ REWORK_STOP_NO_PROGRESS = "REWORK_NO_PROGRESS"
 REWORK_STOP_TASK_ATTEMPTS = "TASK_ATTEMPTS_EXHAUSTED"
 
 
+# ---------------------------------------------------------------------------
+# P1-2: reject_total 返工状态同步（L3 快照 -> L2 dispatched 一等状态）
+#
+# L3 reject_total 后组 delivery 撤销、子项回 QUEUED（blockers 非空），且组上
+# 留有 rework_scope（返工范围，selective/legacy_full_reset）。L2 若仍把该组标
+# MILESTONE_ACTIVE 等“已生效”状态，dispatch 永不重派（145-149 轮实证）。
+# 同步判据刻意收紧防误伤（146 轮曾误伤已合流组）：integration 处于
+# REWORK/COLLECTING、组无 delivery、blockers 非空、rework_scope.task_ids 与
+# blockers 交集非空、且 L2 记录处于“已生效”类状态，四者缺一不动。
+# COLLECTING 也纳入：一组改版先合入后 integration 先回 COLLECTING，其余被
+# 打回组仍待返工，只认 REWORK 会漏同步；新重派的组状态为 DISPATCHED 不在
+# 源状态集内，不会被打回 REWORK_REQUESTED 形成循环。rework_generation
+# 已同步过的记录跳过，保证重复 sync 幂等。
+# ---------------------------------------------------------------------------
+REWORK_SYNC_SOURCE_STATUSES = frozenset({"MILESTONE_ACTIVE", "TECH_ACCEPTED", "DELIVERED"})
+REWORK_SYNC_INTEGRATION_STATES = frozenset({"REWORK", "COLLECTING"})
+
+
+def apply_l3_rework_sync(
+    dispatched: Dict[str, Any],
+    snap_groups: Any,
+    *,
+    integration_state: str,
+    rework_generation: Any = None,
+    synced_at: str = "",
+) -> List[Dict[str, Any]]:
+    """把 L3 reject_total 返工组同步为 L2 ``REWORK_REQUESTED``。
+
+    就地修改 ``dispatched`` 中命中的记录，返回本次状态迁移列表
+    ``[{group_id, task_ids, previous_status}]``；无迁移返回空列表。
+    纯状态函数（不读盘/不发事件），供跨层契约测试直接覆盖。
+    """
+    if integration_state not in REWORK_SYNC_INTEGRATION_STATES:
+        return []
+    if not isinstance(dispatched, dict) or not isinstance(snap_groups, dict):
+        return []
+    generation = rework_generation if type(rework_generation) is int else None
+    transitions: List[Dict[str, Any]] = []
+    for gid, grp in sorted(snap_groups.items(), key=lambda item: str(item[0])):
+        if not isinstance(grp, dict) or grp.get("delivery"):
+            continue
+        blockers = [str(b) for b in (grp.get("blockers") or []) if str(b)]
+        scope = grp.get("rework_scope") if isinstance(grp.get("rework_scope"), dict) else {}
+        scope_ids = [str(t) for t in (scope.get("task_ids") or []) if str(t)]
+        task_ids = [t for t in scope_ids if t in blockers]
+        if not blockers or not task_ids:
+            continue
+        rec = dispatched.get(gid)
+        if not isinstance(rec, dict):
+            continue
+        previous = str(rec.get("status") or "")
+        if previous not in REWORK_SYNC_SOURCE_STATUSES:
+            continue
+        synced_generation = rec.get("rework_synced_generation")
+        if generation is not None and type(synced_generation) is int \
+                and synced_generation >= generation:
+            continue
+        rec["status"] = "REWORK_REQUESTED"
+        rec["rework_task_ids"] = task_ids
+        rec.pop("pending_event", None)
+        rec["rework"] = {
+            "source": "l3_reject_total",
+            "integration_state": integration_state,
+            "rework_generation": generation,
+            "task_ids": list(task_ids),
+            "previous_status": previous,
+            "synced_at": synced_at,
+        }
+        if generation is not None:
+            rec["rework_synced_generation"] = generation
+        transitions.append({
+            "group_id": str(gid),
+            "task_ids": list(task_ids),
+            "previous_status": previous,
+        })
+    return transitions
+
+
+def frozen_scenario_invalid(
+    scenarios: Any,
+    *,
+    contract_inputs: Iterable[str],
+    contract_events: Iterable[str],
+    contract_states: Iterable[str] = (),
+    event_mode_requirements: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """P1-4: 已冻结场景是否客观无效（通用结构判据，无游戏专属标识符）。
+
+    无效情形：动作引用契约外输入/注入事件；期望事件不在契约事件集内；
+    期望/初始状态引用契约外 ``ST_*`` 状态；期望事件却无任何驱动动作
+    （事件模式不完整，恒不可达）。“某事件须由特定 mode 动作触发”这类
+    游戏专属规则不在引擎内写死，经项目配置
+    ``scenario_migration.event_mode_requirements = {EVT_X: [mode, ...]}``
+    注入（默认空，即不启用）。
+    """
+    inputs = {str(i) for i in contract_inputs}
+    events = {str(e) for e in contract_events}
+    states = {str(s) for s in contract_states}
+    requirements = event_mode_requirements if isinstance(event_mode_requirements, dict) else {}
+    for sc in scenarios or []:
+        if not isinstance(sc, dict):
+            continue
+        actions = [
+            act for step in (sc.get("steps") or []) if isinstance(step, dict)
+            for act in (step.get("actions") or []) if isinstance(act, dict)
+        ]
+        for act in actions:
+            if "input" in act and str(act["input"]) not in inputs:
+                return True
+            if "inject_event" in act and str(act["inject_event"]) not in events:
+                return True
+        expect = sc.get("expect") if isinstance(sc.get("expect"), dict) else {}
+        expected_events = [str(e) for e in (expect.get("events_include") or [])]
+        excluded_events = [str(e) for e in (expect.get("events_exclude") or [])]
+        if any(e not in events for e in expected_events + excluded_events):
+            return True
+        if expected_events and not actions:
+            return True
+        for key in list((expect.get("final_state") or {}).keys()) \
+                + list((sc.get("initial_state") or {}).keys()):
+            if str(key).startswith("ST_") and states and str(key) not in states:
+                return True
+        modes = {str(a.get("mode")) for a in actions if a.get("mode")}
+        for event_id, required_modes in requirements.items():
+            if str(event_id) in expected_events:
+                required = {str(m) for m in (required_modes or [])}
+                if required and not (modes & required):
+                    return True
+    return False
+
+
 def _rework_convergence_config(config: Optional[Dict[str, Any]]) -> Dict[str, int]:
     """读取返工收敛配置：``rework_convergence`` 或 ``policy.rework_convergence``。
 
@@ -1999,7 +2130,13 @@ class OrchestratorEngine:
                     or ""
                 ).strip()
                 base_tp = session.tech_profile
-                if req_plugin_id and (base_tp is None or req_plugin_id != getattr(base_tp, "engine_plugin_id", "web-canvas-ts")):
+                # P1-3: 引擎缺失明确报错，不默认 web-canvas-ts/HTML。
+                if base_tp is None and not req_plugin_id:
+                    raise OrchestratorError(
+                        "ERR_ENGINE_PLUGIN_MISSING",
+                        "G1 确认缺少引擎信息：项目无 tech_profile 且请求未指定 "
+                        "engine_plugin_id；请显式选择引擎插件。")
+                if req_plugin_id and (base_tp is None or req_plugin_id != getattr(base_tp, "engine_plugin_id", "")):
                     base_tp = propose_tech_profile(
                         bundle,
                         engine_plugin_id=req_plugin_id,
@@ -2021,13 +2158,23 @@ class OrchestratorEngine:
                     session.tech_profile = base_tp
                 cur_source = str(getattr(session.tech_profile, "engine_selection_source", "") or "").strip()
                 if cur_source in ("", "auto_builtin_fallback", "legacy_default"):
-                    confirmed_eid = getattr(session.tech_profile, "engine_plugin_id", "web-canvas-ts")
+                    confirmed_eid = str(getattr(session.tech_profile, "engine_plugin_id", "") or "").strip()
+                    if not confirmed_eid:
+                        raise OrchestratorError(
+                            "ERR_ENGINE_PLUGIN_MISSING",
+                            "G1 确认的 tech_profile 缺少 engine_plugin_id；"
+                            "请显式选择引擎插件，不默认 HTML。")
                     session.tech_profile.engine_selection_source = "g1_explicit_request"
                     session.tech_profile.engine_selection_reason = (
                         f"G1 显式指定引擎插件 {req_plugin_id}"
                         if req_plugin_id
                         else f"G1 人工确认引擎插件 {confirmed_eid}"
                     )
+                if not str(getattr(session.tech_profile, "engine_plugin_id", "") or "").strip():
+                    raise OrchestratorError(
+                        "ERR_ENGINE_PLUGIN_MISSING",
+                        "G1 确认的 tech_profile 缺少 engine_plugin_id；"
+                        "请显式选择引擎插件，不默认 HTML。")
                 session.tech_profile.confirmed_at = utc_now_iso()
                 session.tech_profile.confirmed_by = actor
                 self.workspace_mgr.write_contracts_to_main(session)
@@ -2645,20 +2792,27 @@ class OrchestratorEngine:
         # 修正后 basis 须更新，场景判据本身未漂移，supersedes 链续记。
         # 冻结场景引用当前契约外输入（旧注册表派生 ID bug）时判据客观无效，
         # 允许纠正迁移：新场景须经著写校验，旧组靠 audit_backfill 复验。
-        _contract_inputs = {i.id for i in session.state_events.inputs} if session.state_events else set()
+        # P1-4: 通用结构判据（契约外引用/事件模式不完整），游戏专属的
+        # “事件须由特定 mode 触发”规则经项目配置注入，引擎不写死标识符。
+        _migration_cfg = self.config.get("scenario_migration") if isinstance(self.config, dict) else None
+        _event_mode_requirements = (
+            _migration_cfg.get("event_mode_requirements")
+            if isinstance(_migration_cfg, dict) else None
+        )
         _existing_invalid = False
         if existing:
+            _se = session.state_events
             for _f in existing.values():
-                for _sc in (yaml.safe_load(_f["content"]) or {}).get("scenarios", []):
-                    for _step in _sc.get("steps", []):
-                        for _act in _step.get("actions", []):
-                            if "input" in _act and _act["input"] not in _contract_inputs:
-                                _existing_invalid = True
-                    if "EVT_RHYTHM_PENALTY" in ((_sc.get("expect") or {}).get("events_include") or []):
-                        _modes = [_a.get("mode") for _s in _sc.get("steps", [])
-                                  for _a in _s.get("actions", [])]
-                        if "similar" not in _modes:
-                            _existing_invalid = True
+                _scenarios = (yaml.safe_load(_f["content"]) or {}).get("scenarios", [])
+                if frozen_scenario_invalid(
+                    _scenarios,
+                    contract_inputs={i.id for i in _se.inputs} if _se else set(),
+                    contract_events={e.id for e in _se.events} if _se else set(),
+                    contract_states={st.id for st in _se.states} if _se else set(),
+                    event_mode_requirements=_event_mode_requirements,
+                ):
+                    _existing_invalid = True
+                    break
         migrating = bool(state["dispatched"]) and (
             existing is None or existing == files or _existing_invalid)
         if state["dispatched"] and not migrating:
@@ -3347,6 +3501,33 @@ class OrchestratorEngine:
         return False
 
     def sync_execution(self, project_id: str) -> Dict[str, Any]:
+        """Poll E8/E12, then auto-redispatch groups bounced by reject_total (P1-2).
+
+        Redispatch runs outside the sync lock: dispatch may author scenarios
+        (slow LLM call) and must not hold ``self._lock`` across it. A group
+        that cannot redispatch yet (project not RUNNING, budget, readiness)
+        is recorded in ``rework_redispatched`` instead of failing the sync;
+        its REWORK_REQUESTED state stays for the next dispatch pass.
+        """
+        result = self._sync_execution_locked(project_id)
+        rework_groups = [str(g) for g in (result.get("rework_groups") or [])]
+        if rework_groups:
+            redispatched: Dict[str, Any] = {}
+            for gid in rework_groups:
+                try:
+                    outcome = self.dispatch_ready_groups(project_id, group_id=gid)
+                    redispatched[gid] = {
+                        "dispatched_groups": outcome.get("dispatched_groups") or [],
+                        "dispatch_blockers": outcome.get("dispatch_blockers") or {},
+                    }
+                except OrchestratorError as exc:
+                    redispatched[gid] = {"error": exc.code, "message": exc.message}
+                except Exception as exc:  # 重派失败不拖垮已完成的同步
+                    redispatched[gid] = {"error": type(exc).__name__, "message": str(exc)}
+            result["rework_redispatched"] = redispatched
+        return result
+
+    def _sync_execution_locked(self, project_id: str) -> Dict[str, Any]:
         """Poll incoming E8 deliveries & E12 status reports from ExecutionChannel."""
         with self._lock:
             session = self._load_session(project_id)
@@ -3516,6 +3697,10 @@ class OrchestratorEngine:
             self.store.save_session(session)
             # L2-6: 委托执行层时，L2 的终检失败状态从 L3 快照同步（仅 HTTP 通道；其它通道静默跳过）。
             l3_qa_sync = None
+            _prev_rework = state.get("l3_rework_sync") or {}
+            _rework_marker_before = (_prev_rework.get("synced_at"),
+                                     tuple(_prev_rework.get("groups") or []),
+                                     _prev_rework.get("rework_generation"))
             try:
                 l3_qa_sync = self._sync_l3_integration_qa_state(project_id, session, state)
             except Exception as exc:  # 快照同步失败绝不影响投递/回执同步主流程
@@ -3542,6 +3727,12 @@ class OrchestratorEngine:
             if l3_qa_sync is not None:
                 result["project_state"] = session.project_state.value
                 result["l3_qa_sync"] = l3_qa_sync
+            _rework_sync = state.get("l3_rework_sync") or {}
+            _rework_marker_after = (_rework_sync.get("synced_at"),
+                                    tuple(_rework_sync.get("groups") or []),
+                                    _rework_sync.get("rework_generation"))
+            if _rework_sync.get("synced_at") and _rework_marker_after != _rework_marker_before:
+                result["rework_groups"] = list(_rework_sync.get("groups") or [])
             state["last_sync"] = {
                 "at": utc_now_iso(),
                 "received": result["received"],
@@ -3796,31 +3987,42 @@ class OrchestratorEngine:
             if qa is None or generation != current_generation:
                 return {"changed": True, "failed": False, "state": integ_state,
                         "project_state": session.project_state.value}
-        # reject_total 打回后 L3 组 delivery 撤销、子项 missing，但 L2
-        # dispatched 仍 MILESTONE_ACTIVE，dispatch 永不重派（145轮实证）。
-        # 以 L3 快照为准同步返工状态，允许重新派单授权。
-        if integ_state == "REWORK":
-            _changed_rework = False
-            for _gid, _grp in (snap.get("groups") or {}).items():
-                if not isinstance(_grp, dict):
-                    continue
-                _blockers = [str(b) for b in (_grp.get("blockers") or [])]
-                # 已合流组 delivery 同样为 None 且 blockers 非空（146轮误伤），
-                # 只认被 reject_total 打回的组：有总合流拒收记录/返工范围/撤销交付。
-                if (_grp.get("delivery") or not _blockers
-                        or not _grp.get("rework_scope")):
-                    continue
-                _rec = state["dispatched"].get(_gid)
-                if _rec and _rec.get("status") == "MILESTONE_ACTIVE":
-                    _rec["status"] = "REWORK_REQUESTED"
-                    _rec["rework_task_ids"] = _blockers
-                    for _tid in _blockers:
-                        if _tid in session.tasks:
-                            session.tasks[_tid].state = TaskStatus.FAILED
-                    _changed_rework = True
-            if _changed_rework:
-                self.store.save_session(session)
-                self._save_e1_e8_state(project_id, state)
+        # P1-2: reject_total 打回事件作为一等状态同步到 L2 dispatched
+        # （REWORK_REQUESTED + rework 记录），判据见 apply_l3_rework_sync。
+        # 同步结果记入 state["l3_rework_sync"] 并发事件，sync_execution
+        # 据此在锁外自动重派被打回组，不再靠人工发现后手动 dispatch。
+        _rework_transitions = apply_l3_rework_sync(
+            state["dispatched"],
+            snap.get("groups") or {},
+            integration_state=integ_state,
+            rework_generation=current_generation,
+            synced_at=now_iso,
+        )
+        if _rework_transitions:
+            for _tr in _rework_transitions:
+                for _tid in _tr["task_ids"]:
+                    if _tid in session.tasks:
+                        session.tasks[_tid].state = TaskStatus.FAILED
+                self._emit(session, "GROUP_REWORK_SYNCED", payload={
+                    "group_id": _tr["group_id"],
+                    "task_ids": _tr["task_ids"],
+                    "previous_status": _tr["previous_status"],
+                    "integration_state": integ_state,
+                    "rework_generation": current_generation
+                    if type(current_generation) is int else None,
+                    "source": "l3_reject_total",
+                })
+            state["l3_rework_sync"] = {
+                "groups": [t["group_id"] for t in _rework_transitions],
+                "transitions": _rework_transitions,
+                "integration_state": integ_state,
+                "rework_generation": current_generation
+                if type(current_generation) is int else None,
+                "synced_at": now_iso,
+            }
+            summary["rework_groups"] = [t["group_id"] for t in _rework_transitions]
+            self.store.save_session(session)
+            self._save_e1_e8_state(project_id, state)
         ignored = None
         if (qa is None or qa.get("verification_mode") != "real"
                 or approved_scenario_files(published) is None):

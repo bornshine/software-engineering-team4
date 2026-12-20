@@ -137,6 +137,14 @@ from .schedule_pressure import (
 )
 from .rework import (
     CONFIDENCE_THRESHOLD,
+    CONVERGENCE_FINGERPRINT_THRESHOLD,
+    NO_VERDICT_MAX_MACHINE_RETRIES,
+    VERDICT_NO_VERDICT,
+    VERDICT_PASS,
+    VERDICT_REJECT,
+    classify_machine_failure,
+    convergence_gate,
+    failure_fingerprint,
     REWORK_SCOPES,
     TOTAL_MERGE_SCOPE,
     WARNING_LEVELS,
@@ -904,7 +912,7 @@ class ExecutionService:
         self.review_total_budget = self._positive_int(
             review_total_budget, REVIEW_TOTAL_TEXT_BUDGET, "review_total_budget"
         )
-        # R-03 受限修复回合：显式策略（运行时配置 execution_repair）缺省关闭；
+        # R-03 受限修复回合：策略（运行时配置 execution_repair）缺省开启，显式 enabled=false 可关；
         # 非法配置在构造期 fail fast，避免带着拼错的策略静默禁用修复。
         self.repair_policy = normalize_repair_policy(repair_policy)
         # E12 调度压力：可用工时配置。优先级 显式参数 > 环境变量
@@ -1571,7 +1579,10 @@ class ExecutionService:
                 # one this session now reports; accept any known source
                 # spelling of the same context.
                 if group.get("v2_remote_grant"):
-                    for alt_src in (
+                    stored_src = group.get("engine_selection_source")
+                    candidates = ([stored_src] if isinstance(stored_src, str)
+                                  and stored_src.strip() else [])
+                    for alt_src in (*candidates,
                         "studio_handoff",
                         "l3_handoff_explicit",
                         "l3_registry_default",
@@ -1933,6 +1944,12 @@ class ExecutionService:
                     group["items"][tid]["input_fingerprint"] = fingerprint
                 group["remote_context_sha256"] = self._remote_context(session)
                 group["v2_remote_grant"] = True
+                # F10：派发时的 engine_selection_source 随组落盘；重启重建
+                # SessionState 时即使来源拼写是自定义值（如 driver 名），
+                # 基线比对也能按派发口径复原，不再误判 baseline_matches。
+                group["engine_selection_source"] = (
+                    session.tech_profile.engine_selection_source
+                    if session.tech_profile else None)
             else:
                 from .total_adapter import strip_manifest_v3_keys
                 require(stable_json_sha256(strip_manifest_v3_keys(payload.get("manifest")))
@@ -1940,6 +1957,10 @@ class ExecutionService:
                         and attachment == self._grant_fields(authorized_context, group, entry),
                         "E1 规格、计划修订、契约或写域不一致。")
                 group["remote_context_sha256"] = attachment["context_sha256"]
+                group["engine_selection_source"] = (
+                    attachment.get("engine_selection_source")
+                    or (session.tech_profile.engine_selection_source
+                        if session.tech_profile else None))
             if replaced_group is not None:
                 self._apply_rework_carryover(
                     group, replaced_group, payload.get("rework_directive")
@@ -4701,7 +4722,10 @@ class ExecutionService:
             # 也不消耗重试次数（清单第 11 项）。
             last_error = item.get("last_ai_error")
             retryable_failure = item["state"] == "SCREEN_REJECTED" or (
-                isinstance(last_error, dict) and bool(last_error.get("retryable")))
+                isinstance(last_error, dict) and bool(last_error.get("retryable"))
+                # NO_VERDICT 机器失败不计返工/重试次数：其重试上限由
+                # machine_failure_streak 独立封顶并挂起待人工。
+                and last_error.get("verdict") != VERDICT_NO_VERDICT)
             item["generation"] += 1
             if body.get("autorun_retry") and retryable_failure:
                 item["autorun_retry_count"] = int(item.get("autorun_retry_count") or 0) + 1
@@ -4831,8 +4855,23 @@ class ExecutionService:
             self._transition(db, key, group, item, "SUBMITTED", artifact["producer"], generation=item["generation"])
             self._transition(db, key, group, item, "SCREENING", "execution")
             passed = all(check["result"] == "PASS" for check in artifact["checks"])
+            artifact["verdict"] = VERDICT_PASS if passed else VERDICT_REJECT
             if not passed:
                 item["machine_gap_count"] += 1
+                item["machine_failure_streak"] = 0
+                failed_checks = [c for c in artifact["checks"] if c["result"] != "PASS"]
+                history = item.setdefault("failure_fingerprints", [])
+                history.append({
+                    "fingerprint": failure_fingerprint(
+                        error_code="SCREEN_REJECTED",
+                        failed_check_ids=[c.get("check_id") for c in failed_checks],
+                        message=" · ".join(
+                            _check_failure_reason(c) for c in failed_checks),
+                    ),
+                    "artifact_sha256": artifact.get("sha256"),
+                    "at": utc_now_iso(),
+                })
+                del history[:-8]
                 if checked_ai is not None:
                     failure_text = " · ".join(
                         reason
@@ -4846,9 +4885,23 @@ class ExecutionService:
                     item["feedback"] = _feedback_list(failure_text or "共享编排 L1 确定性检查")
             else:
                 item["autorun_retry_count"] = 0
+                item["machine_failure_streak"] = 0
+                item["failure_fingerprints"] = []
                 item.pop("last_ai_error", None)
             target = ("PENDING_GOD" if human_review(item) else "APPROVED") if passed else "SCREEN_REJECTED"
-            self._transition(db, key, group, item, target, "execution", checks=artifact["checks"])
+            self._transition(db, key, group, item, target, "execution", checks=artifact["checks"],
+                             verdict=artifact["verdict"])
+            if not passed:
+                gate = convergence_gate(item.get("failure_fingerprints"))
+                if gate:
+                    # 收敛硬闸：同指纹/产物无变化连续达阈值，硬停车挂起
+                    # 待人工，不再让 autorun 烧轮次（WARNING_LEVELS 不变）。
+                    self._park_item_for_human(
+                        db, key, group, item, kind="convergence_gate",
+                        verdict=VERDICT_REJECT,
+                        reason=(f"同一任务连续 {gate['threshold']} 次同错误指纹"
+                                f"（{gate['gate']}）未收敛，已硬停车挂起待人工裁决。"),
+                        extra={"gate": gate})
         else:
             current = item["versions"][-1] if item["versions"] else {}
             require(bool(current) and current["version"] == body.get("artifact_version")
@@ -4903,6 +4956,37 @@ class ExecutionService:
             if dependent["state"] not in {"QUEUED", "WAITING_DISPOSITION"}:
                 dependent["claim"] = None
                 self._transition(db, key, group, dependent, "QUEUED", "execution", invalidated_by=item["task_id"])
+
+    def _park_item_for_human(self, db, key, group, item, *, kind, verdict,
+                             reason, extra=None):
+        """挂起待人工：复用 WAITING_DISPOSITION + blocking 人工关口。
+
+        NO_VERDICT（机器失败重试耗尽）与收敛硬闸共用此出口；人工经
+        retryround/abandongroup 裁决（auto 仅显式授权，默认人工关口开）。
+        不计 god/machine 返工计数、不改 feedback——挂起不是打回。
+        """
+        block = {
+            "block_id": str(uuid4()),
+            "task_id": item["task_id"],
+            "kind": kind,
+            "verdict": verdict,
+            "level": 3,
+            "round": item.get("reject_round", 1),
+            "round_rejects": item.get("round_rejects", 0),
+            "reason": reason,
+            "task_blocked": True,
+            "blocked_since": utc_now_iso(),
+            "affected_items": [item["task_id"]],
+            "affected_tasks": [],
+            "affected_groups": [group["group_id"]],
+            **(extra or {}),
+        }
+        item["blocking"] = block
+        item["claim"] = None
+        self._transition(db, key, group, item, "WAITING_DISPOSITION",
+                         "execution", verdict=verdict, park_kind=kind)
+        self._emit(db, key, group, "item_parked_for_human", dict(block))
+        return block
 
     def _record_human_reject(self, db, key, plan, group, session, item):
         item["round_rejects"] = item.get("round_rejects", item["god_reject_count"]) + 1
@@ -4991,16 +5075,29 @@ class ExecutionService:
         require(item is not None, "执行子项不存在。")
         require(not group.get("delivery") and not group.get("pending_review"),
                 "任务包已交付或有待裁决打回，请先走 resolve/返工通道。")
-        require(item.get("state") in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}
+        # NO_VERDICT 挂起（WAITING_DISPOSITION + blocking.kind=no_verdict）
+        # 同样以本命令为人工出口：服务商恢复后操作方显式重置解挂。
+        blocking = item.get("blocking") if isinstance(item.get("blocking"), dict) else {}
+        no_verdict_parked = (item.get("state") == "WAITING_DISPOSITION"
+                             and blocking.get("kind") == "no_verdict")
+        require((item.get("state") in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}
+                 or no_verdict_parked)
                 and not item.get("claim"),
                 "只有未被领取的可重试子项可重置 autorun 计数。")
         previous = int(item.get("autorun_retry_count") or 0)
-        require(previous > 0, "该子项 autorun 重试计数为 0，无需重置。")
+        previous_streak = int(item.get("machine_failure_streak") or 0)
+        require(previous > 0 or previous_streak > 0 or no_verdict_parked,
+                "该子项 autorun 重试计数为 0，无需重置。")
         record = {
             "at": utc_now_iso(), "previous_count": previous,
+            "previous_machine_failure_streak": previous_streak,
             "reason": reason, "actor": "human_director",
         }
         item["autorun_retry_count"] = 0
+        item["machine_failure_streak"] = 0
+        if no_verdict_parked:
+            item["state"] = "QUEUED"
+            item.pop("blocking", None)
         item.pop("last_ai_error", None)
         item.setdefault("autorun_retry_resets", []).append(record)
         item["state_revision"] += 1
@@ -5429,6 +5526,11 @@ class ExecutionService:
             # retryround 可经显式授权自动重开（actor=auto_approver 并记录
             # 授权来源）；abandongroup 是人工裁决，auto 在此被拒绝。
             approval_mode, approval_source, approval_actor = self._approval_audit(body, action)
+            # 收敛硬闸 / NO_VERDICT 挂起只能人工裁决：approve_pending 的
+            # auto retryround 不得自动重开，否则硬停车形同虚设、继续烧轮次。
+            require(not (approval_mode == "auto"
+                         and block.get("kind") in ("convergence_gate", "no_verdict")),
+                    "收敛硬闸/NO_VERDICT 挂起须人工裁决，自动审批不得重开。")
             block.update(resolved_at=utc_now_iso(), disposition="RETRY_ORIGINAL" if action == "retryround" else "ABANDON_TASK",
                          disposition_reason=reason, approval_mode=approval_mode,
                          approval_source=approval_source, disposition_by=approval_actor)
@@ -5438,7 +5540,8 @@ class ExecutionService:
                 self._emit(db, key, group, "downstream_frozen", {**block, "downstream_frozen": False})
             if action == "retryround":
                 item.update(reject_round=block["round"] + 1, round_rejects=0,
-                            feedback=_feedback_list(reason), claim=None, autorun_retry_count=0)
+                            feedback=_feedback_list(reason), claim=None, autorun_retry_count=0,
+                            machine_failure_streak=0, failure_fingerprints=[])
                 item.pop("last_ai_error", None)
                 self._transition(db, key, group, item, "REJECTED_BY_GOD", approval_actor,
                                  new_round=item["reject_round"],
@@ -6206,6 +6309,7 @@ class ExecutionService:
                     break
                 authorized_set = set(authorized_files)
                 repair_input = {
+                    "task_id": item["task_id"],
                     "task": {k: v for k, v in ctx.items() if k != "previous_feedback"},
                     "attempt": version,
                     "repair_round": record["round"],
@@ -6685,8 +6789,12 @@ class ExecutionService:
                     )
                     if (state in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"}) \
                             and not item.get("claim") \
-                            and int(item.get("autorun_retry_count") or 0) > 0:
+                            and (int(item.get("autorun_retry_count") or 0) > 0
+                                 or int(item.get("machine_failure_streak") or 0) > 0):
                         item["autorun_retry_count"] = 0
+                        # NO_VERDICT 机器连败随显式重触发清零（服务商恢复后
+                        # 不应一失败就挂起）；已挂起项不在此列，须人工裁决。
+                        item["machine_failure_streak"] = 0
                         if queued_retryable:
                             item.pop("last_ai_error", None)
                         reset_count += 1
@@ -6787,6 +6895,11 @@ class ExecutionService:
             "ERR_EXEC_AI_RESPONSE",
             "ERR_EXEC_L1_INTERNAL",
         } or bool(details.get("retryable"))
+        # NO_VERDICT：传输/限流/超时/5xx/检查器崩溃没有产生验收结论，
+        # 与语义打回（REJECT）分离——不判失败、不打回生产者、不计返工。
+        machine = classify_machine_failure(
+            error_code, details, calls_error, message)
+        verdict = VERDICT_NO_VERDICT if machine else VERDICT_REJECT
         error_entry = {
             "at": now,
             "action": action,
@@ -6797,6 +6910,8 @@ class ExecutionService:
             "cost": round(float(getattr(calls, "cost", 0.0) or 0.0), 6),
             "retryable": retryable,
             "calls_error": calls_error,
+            "verdict": verdict,
+            **({"machine_failure": machine} if machine else {}),
         }
         logger.warning(
             "L3 AI call failed [project=%s action=%s task=%s error=%s]: %s",
@@ -6861,20 +6976,55 @@ class ExecutionService:
                     return
                 if item is not None:
                     item["last_ai_error"] = error_entry
-                    # 把本次 AI 调用失败的原因写进 feedback，让下一次重试（同一 claim 生命周期内）
-                    # 能看到「上次为什么失败」，而不是从零开始重复同样的错误。
-                    failure_note = f"上次生成失败（{error_code}）：{message[:600]}"
-                    if retryable and failure_note not in _feedback_list(item.get("feedback")):
-                        item["feedback"] = _feedback_list(item.get("feedback")) + [failure_note]
-                    # 世代已在上方验证：当前 claim 即失败的那一代。
                     item["claim"] = None
-                    self._transition(
-                        db, key, group, item, "QUEUED", "execution",
-                        reason="ai_call_failed", error_code=error_code,
-                    )
+                    if machine:
+                        # 机器失败：不写 feedback（不是生产者的错）、不计
+                        # machine_gap/god 返工；连败达上限挂起待人工。
+                        streak = int(item.get("machine_failure_streak") or 0) + 1
+                        item["machine_failure_streak"] = streak
+                        error_entry["machine_failure_streak"] = streak
+                        if streak >= NO_VERDICT_MAX_MACHINE_RETRIES:
+                            self._park_item_for_human(
+                                db, key, group, item, kind="no_verdict",
+                                verdict=VERDICT_NO_VERDICT,
+                                reason=(f"机器失败（{machine['kind']}）连续 {streak} 次"
+                                        "仍无验收结论（NO_VERDICT），已挂起待人工；"
+                                        "未判失败、未打回生产者。"),
+                                extra={"machine_failure": machine,
+                                       "machine_failure_streak": streak})
+                        else:
+                            self._transition(
+                                db, key, group, item, "QUEUED", "execution",
+                                reason="ai_call_failed_no_verdict",
+                                error_code=error_code, verdict=verdict,
+                            )
+                    else:
+                        item["machine_failure_streak"] = 0
+                        # 把本次 AI 调用失败的原因写进 feedback，让下一次重试（同一 claim 生命周期内）
+                        # 能看到「上次为什么失败」，而不是从零开始重复同样的错误。
+                        failure_note = f"上次生成失败（{error_code}）：{message[:600]}"
+                        if retryable and failure_note not in _feedback_list(item.get("feedback")):
+                            item["feedback"] = _feedback_list(item.get("feedback")) + [failure_note]
+                        self._transition(
+                            db, key, group, item, "QUEUED", "execution",
+                            reason="ai_call_failed", error_code=error_code,
+                            verdict=verdict,
+                        )
                     group["state_revision"] += 1
                 if group is not None and action != "submit":
                     group["last_ai_error"] = error_entry
+                    if machine:
+                        # 回填复验/终检侧传输失败：只标记 NO_VERDICT 待重试，
+                        # 不得据此判终检失败（终检侧同名三态消费此标记）。
+                        group["no_verdict"] = {
+                            "verdict": VERDICT_NO_VERDICT,
+                            "action": action,
+                            "at": now,
+                            "machine_failure": machine,
+                            "error_code": error_code,
+                        }
+                    else:
+                        group.pop("no_verdict", None)
                 payload = {
                     **error_entry,
                     **({"group_id": group["group_id"]} if group is not None else {}),

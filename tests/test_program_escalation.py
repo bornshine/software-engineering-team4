@@ -170,7 +170,10 @@ class TestResolveEscalation(unittest.TestCase):
         self.assertTrue(system.enabled)
         self.assertEqual(system.rework_threshold, 2)
         self.assertEqual(system.model, "qwen4-max")
-        for kind in ("narrative", "art", "audio"):
+        # 美术升级档默认开启（2026-12-21 修复轮 D，M05 收敛瓶颈）
+        self.assertTrue(roster.escalation["art"].enabled)
+        self.assertEqual(roster.escalation["art"].model, "qwen4-max")
+        for kind in ("narrative", "audio"):
             self.assertFalse(roster.escalation[kind].enabled, kind)
         # public_settings 原样回传（前端口径）与存量 JSON（无 escalation）都可用
         again = Roster.model_validate(roster.public_settings())

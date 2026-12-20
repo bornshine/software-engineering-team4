@@ -130,7 +130,15 @@ def reconcile_delta_upgrade(
                 changed_contract_ids.add(k)
 
     # 步骤 3：确定性建出新版 TaskGraph 并估算工期
-    new_graph = build_task_graph(new_bundle)
+    # P1-3: 引擎信息必须贯穿建图；缺失明确报错，不默认 HTML 写域。
+    _engine_plugin_id = str(
+        getattr(session.tech_profile, "engine_plugin_id", "") or "").strip()
+    if not _engine_plugin_id:
+        raise OrchestratorError(
+            "ERR_ENGINE_PLUGIN_MISSING",
+            "项目缺少已确认的引擎插件（tech_profile.engine_plugin_id），"
+            "升版建图无法确定写域；请先经 G1 确认引擎。")
+    new_graph = build_task_graph(new_bundle, engine_plugin_id=_engine_plugin_id)
     apply_estimates(new_graph.tasks, config)
     new_task_map: Dict[str, TaskRecord] = {t.task_id: t for t in new_graph.tasks}
 
@@ -220,7 +228,8 @@ def reconcile_delta_upgrade(
             wpaths = (
                 old_task.writable_paths
                 if old_task
-                else get_task_writable_paths(TaskKind.SYS, req_id=dep_id)
+                else get_task_writable_paths(TaskKind.SYS, req_id=dep_id,
+                                             engine_plugin_id=_engine_plugin_id)
             )
             arch_dir, dep_commit = workspace_mgr.archive_deprecated_task(
                 session, dep_id, wpaths, diff.to_version

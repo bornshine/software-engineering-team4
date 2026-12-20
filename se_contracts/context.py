@@ -11,6 +11,7 @@ from .deliverable_specs import (
     ENGINE_DELIVERABLE_SPECS,
     get_engine_deliverable_spec,
 )
+from .entry_contract import entry_contract_prompt
 from .integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
 
@@ -588,6 +589,9 @@ def _build_output_contract(
             "required_files": list(spec.required_files),
             "notes": spec.contract_notes,
             "engine_plugin_id": effective_id,
+            # F18：骨架必须从第一天就带稳定可观测入口（HTML testid /
+            # Godot se_state+se_drive），否则发布门与产物无契约关联。
+            "real_entry_contract": entry_contract_prompt(effective_id),
         }
         if not known:
             if engine_id:
@@ -736,6 +740,8 @@ def _build_output_contract(
         return {
             "required_files": [f"game/src/modules/{str(task.gdd_ref).lower()}/module_binding.json"],
             "binding_rule": "module_binding.json 必须含 bound_events 数组，完整覆盖本模块上游全部事件。",
+            # F18：联调不得删除/改名 TECH 骨架的真实入口契约面。
+            "real_entry_contract": entry_contract_prompt(engine_plugin_id),
         }
     return {"required_files": [], "notes": "仅在 writable_paths 内落盘产物。"}
 
@@ -900,6 +906,9 @@ def pack_task_context(
             ),
             "guidance": list(task.guidance_notes),
             "required_files": _required,
+            # F18：运行时联调是入口文件的最终写入者，必须实现/保留
+            # 稳定可观测入口契约（HTML testid / Godot se_state+se_drive）。
+            "real_entry_contract": entry_contract_prompt(_engine),
         }
         acceptance_list = [
             {

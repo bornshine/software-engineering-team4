@@ -335,18 +335,21 @@ class TestAutorunRetryLimit(unittest.TestCase):
                 s for s in first["steps"] if s.get("action") == "submit" and s.get("task_id") == "NAR-001"
             ]
             self.assertEqual(len(nar_submits), 2, first["steps"])
-            self.assertEqual(producer_calls["NAR-001"], 2)
+            # 每轮 submit = 生产 + R-03 受限修复各 1 次（repair 默认开启）。
+            self.assertEqual(producer_calls["NAR-001"], 4)
             self.assertTrue(first.get("stopped_reason"), first)
             self.assertIn("NAR-001", first["stopped_reason"])
             item = first["snapshot"]["groups"][FIRST_PILOT]["items"]["NAR-001"]
-            self.assertEqual(item["state"], "SCREEN_REJECTED")
+            # 同错误指纹/产物无变化连续 2 次 → 收敛硬闸挂起待人工，
+            # approve_pending 自动审批不得重开（2026-12-21 修复轮 D）。
+            self.assertEqual(item["state"], "WAITING_DISPOSITION")
+            self.assertEqual(item["blocking"]["kind"], "convergence_gate")
             self.assertEqual(item["autorun_retry_count"], 1)
-            # _can_claim 保留不变，但 autorun 层已停止自动重试。
-            self.assertTrue(item["can_claim"])
+            self.assertFalse(item["can_claim"])
 
             second = rt.autorun_group(PROJECT, group_id=FIRST_PILOT, approve_pending=True, allow_live=True)
             self.assertTrue(second.get("stopped_reason"), second)
-            self.assertEqual(producer_calls["NAR-001"], 2)
+            self.assertEqual(producer_calls["NAR-001"], 4)
             self.assertFalse(
                 [s for s in second["steps"] if s.get("action") == "submit" and s.get("task_id") == "NAR-001"],
                 second["steps"],

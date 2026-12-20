@@ -1,0 +1,380 @@
+"""真实入口契约（real-entry/v1）：稳定可观测的发布入口约定，单一事实源。
+
+背景（12_20 API 测试报告 F18）：发布合同 ``html_cases`` 是运营手写的占位
+猜测（``click #start-button`` / ``observe #game-state``），而真实产物
+``game/index.html`` 只有 canvas/#hud/data-input 按钮、``main.js`` 没有
+playing/won 状态字面量，QA-FINAL 真实入口门因此必然失败、未 RELEASED。
+根源是生产者与发布门之间没有事先约定的稳定入口/观测面。
+
+本模块把约定写成契约，供三方共用同一口径，禁止各写一份：
+
+- 生产者提示词（``se_contracts.context`` 的 TECH/INTEG 段）引用
+  :func:`html_entry_contract_prompt` / :func:`godot_entry_contract_prompt`；
+- 发布合同默认值由 :func:`default_html_cases` 生成（与契约对齐，
+  不由产物 DOM 反推；仍须经运营审批写入发布合同，不自动注入）；
+- 确定性检查 :func:`check_html_entry_contract` /
+  :func:`check_godot_entry_contract` 扫描产物源码，缺入口/缺状态节点/
+  状态值不合法时给出可执行的修复错误，发布门据此 fail-fast 并指向契约。
+
+契约本体：
+
+HTML（html5-web / web-canvas-ts）
+    - 可点击主入口：``<button data-testid="game-start" type="button">``
+      真实可见、有尺寸、玩家可点；点击必须驱动真实核心玩法推进，
+      禁止只翻状态造假，禁止隐藏/占位。
+    - 状态节点：``<output data-testid="game-state"
+      data-game-state="playing"></output>``；``data-game-state`` 只能取
+      :data:`ENTRY_STATES`（可带 ``:`` 后缀，如 ``playing:1``），初始
+      必须 ``playing``，每次状态变化同步更新该属性，终局为
+      ``won``/``lost``。
+    - 不得改用自创 id/选择器替代上述 testid。
+
+Godot（godot4-2d）
+    - 主场景根节点脚本暴露 ``var se_state: String``（或
+      ``func se_get_state() -> String``），取值同上，初始 ``playing``，
+      终局 ``won``/``lost``；
+    - ``func se_drive(action: String) -> void`` 执行命名核心交互，
+      必须驱动真实玩法逻辑使 ``se_state`` 随之变化。
+
+确定性检查只证明契约面存在且状态词表合法，不证明玩法真实；
+真实浏览器点击 / Godot 无头运行的入口门仍是发布证据，不可替代。
+"""
+
+from __future__ import annotations
+
+import copy
+import re
+from pathlib import Path
+from typing import Dict, List, Mapping, Union
+
+ENTRY_CONTRACT_VERSION = "real-entry/v1"
+
+#: 入口状态词表（HTML data-game-state 与 Godot se_state 共用）。
+#: 允许 ``playing:1`` 式后缀编码进度，冒号前必须是词表内状态。
+ENTRY_STATES = ("ready", "playing", "paused", "won", "lost")
+ENTRY_INITIAL_STATE = "playing"
+ENTRY_TERMINAL_STATES = ("won", "lost")
+
+HTML_START_TESTID = "game-start"
+HTML_STATE_TESTID = "game-state"
+HTML_STATE_ATTRIBUTE = "data-game-state"
+HTML_START_SELECTOR = f'[data-testid="{HTML_START_TESTID}"]'
+HTML_STATE_SELECTOR = f'[data-testid="{HTML_STATE_TESTID}"]'
+
+GODOT_STATE_MEMBER = "se_state"
+GODOT_STATE_GETTER = "se_get_state"
+GODOT_DRIVE_METHOD = "se_drive"
+
+
+def is_legal_entry_state(value: object) -> bool:
+    """状态值是否合法：词表内状态，可带 ``:`` 后缀（如 ``playing:1``）。"""
+    if not isinstance(value, str) or not value:
+        return False
+    return value.split(":", 1)[0] in ENTRY_STATES
+
+
+def default_html_cases() -> List[Dict[str, object]]:
+    """发布合同 ``html_cases`` 的契约对齐默认值（深拷贝，调用方可自由改）。
+
+    与契约同源生成，不由产物 DOM 反推：点击 ``game-start`` 入口，
+    断言 ``game-state`` 节点的 ``data-game-state`` 由 ``playing``
+    变为终局 ``won``。核心玩法需多次点击推进的游戏，运营审批时按
+    同一选择器把步骤展开为多步即可，不得改用产物自创选择器。
+    本函数只生成候选默认值；写入发布合同仍走运营审批，不自动注入
+    （自动注入会改变合同 identity 并绕过人工关口）。
+    """
+    return copy.deepcopy([
+        {
+            "id": "real-entry-outcome",
+            "steps": [
+                {
+                    "id": "click-game-start",
+                    "click": HTML_START_SELECTOR,
+                    "selector": HTML_STATE_SELECTOR,
+                    "attribute": HTML_STATE_ATTRIBUTE,
+                    "before": ENTRY_INITIAL_STATE,
+                    "after": "won",
+                    "outcome": "win",
+                }
+            ],
+        }
+    ])
+
+
+def html_entry_contract_prompt() -> str:
+    """HTML 生产者（TECH 骨架 / INTEG 联调）强制入口契约提示词。"""
+    return (
+        f"【真实入口契约 {ENTRY_CONTRACT_VERSION}（发布硬门，缺一不可）】"
+        f'game/index.html 必须含可点击主入口 <button data-testid="{HTML_START_TESTID}" '
+        'type="button">开始</button>（真实可见、有尺寸、玩家可点，禁止隐藏或占位）'
+        f'与状态节点 <output data-testid="{HTML_STATE_TESTID}" '
+        f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"></output>；'
+        f"{HTML_STATE_ATTRIBUTE} 只能取 {'/'.join(ENTRY_STATES)}"
+        "（可带 :后缀如 playing:1），初始必须为 playing，每次状态变化必须同步更新"
+        "该属性（如 stateNode.dataset.gameState = nextState），到达终局时必须为 "
+        f"{'/'.join(ENTRY_TERMINAL_STATES)}。"
+        f"点击 {HTML_START_TESTID} 必须驱动真实核心玩法推进（禁止只翻状态造假）；"
+        "若核心玩法需多次点击推进，保持该按钮可重复点击并在每次点击后更新状态。"
+        f"发布门将用真实浏览器点击 {HTML_START_SELECTOR} 并断言 "
+        f"{HTML_STATE_SELECTOR} 的 {HTML_STATE_ATTRIBUTE} 由 playing 变为 won；"
+        "不得改用自创 id/选择器替代上述 testid，联调时也不得删除或改名这两个节点。"
+    )
+
+
+def godot_entry_contract_prompt() -> str:
+    """Godot 生产者（TECH 骨架 / INTEG 联调）强制入口契约提示词。"""
+    return (
+        f"【真实入口契约 {ENTRY_CONTRACT_VERSION}（发布硬门，缺一不可）】"
+        "主场景根节点脚本必须暴露 var se_state: String（或 func se_get_state() -> String）"
+        f"作为当前可观测状态，取值只能为 {'/'.join(ENTRY_STATES)}"
+        "（可带 :后缀如 playing:1），初始必须为 playing，到达终局时必须为 "
+        f"{'/'.join(ENTRY_TERMINAL_STATES)}；并暴露 "
+        "func se_drive(action: String) -> void 执行命名核心交互，"
+        "必须驱动真实玩法逻辑使 se_state 随之变化（禁止只翻状态变量造假）。"
+        "发布门将无头导入工程、实例化主场景、逐步调用 se_drive 并断言 "
+        "se_state 由 playing 变为 won；联调时不得删除或改名 se_state/se_drive。"
+    )
+
+
+def entry_contract_prompt(engine_plugin_id: object = None) -> str:
+    """按引擎取入口契约提示词；引擎未知时两套都给（INTEG 兜底）。"""
+    engine = str(engine_plugin_id or "").strip().lower()
+    if "godot" in engine:
+        return godot_entry_contract_prompt()
+    if engine:
+        return html_entry_contract_prompt()
+    return html_entry_contract_prompt() + godot_entry_contract_prompt()
+
+
+# ---------------------------------------------------------------------------
+# 确定性检查：扫描产物源码，错误信息可直接照着修
+# ---------------------------------------------------------------------------
+
+SourceLike = Union[Mapping[str, str], str, Path]
+
+_SKIP_DIR_PARTS = {"node_modules", ".godot", "__pycache__", "tests", "test"}
+_TEXT_SUFFIXES = {".html", ".htm", ".js", ".mjs", ".ts", ".tsx", ".gd"}
+
+
+def _collect_files(source: SourceLike) -> Dict[str, str]:
+    """把 mapping 或目录（checkout 根或 game/ 本身）收成 {posix路径: 文本}。
+
+    测试目录与生成目录不算产物证据：testid 只出现在测试里不等于
+    游戏入口实现了契约。
+    """
+    files: Dict[str, str] = {}
+    if isinstance(source, Mapping):
+        items = [(str(k).replace("\\", "/"), str(v)) for k, v in source.items()]
+    else:
+        root = Path(source)
+        game = root / "game"
+        base = game if game.is_dir() else root
+        items = []
+        if base.is_dir():
+            for path in sorted(base.rglob("*")):
+                if not path.is_file() or path.suffix.lower() not in _TEXT_SUFFIXES:
+                    continue
+                rel = path.relative_to(base).as_posix()
+                try:
+                    items.append((f"game/{rel}", path.read_text(
+                        encoding="utf-8", errors="replace")))
+                except OSError:
+                    continue
+    for rel, text in items:
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        if any(part in _SKIP_DIR_PARTS for part in parts[:-1]):
+            continue
+        if parts and (".test." in parts[-1] or parts[-1].endswith("_test.gd")):
+            continue
+        files["/".join(parts)] = text
+    return files
+
+
+def _tag_with_testid(html: str, testid: str):
+    """返回带指定 data-testid 的开标签 (tag, attrs文本)，找不到返回 None。"""
+    pattern = re.compile(
+        r"<([A-Za-z][\w-]*)\b([^>]*\bdata-testid\s*=\s*[\"']"
+        + re.escape(testid) + r"[\"'][^>]*)>",
+        re.IGNORECASE,
+    )
+    match = pattern.search(html)
+    return (match.group(1).lower(), match.group(2)) if match else None
+
+
+def _js_creates_testid(script: str, testid: str) -> bool:
+    """脚本是否动态创建带该 testid 的节点（setAttribute/dataset/innerHTML）。"""
+    quoted = r"[\"'`]" + re.escape(testid) + r"[\"'`]"
+    return bool(
+        re.search(r"setAttribute\(\s*[\"']data-testid[\"']\s*,\s*" + quoted, script)
+        or re.search(r"\.dataset\.testid\s*=\s*" + quoted, script)
+        # innerHTML 造节点须带标签上下文；querySelector('[data-testid=...]')
+        # 只是引用选择器，不算创建了节点（F18 误判教训）。
+        or re.search(r"<[A-Za-z][^>]*data-testid\s*=\s*[\"']"
+                     + re.escape(testid) + r"[\"']", script)
+    )
+
+
+def _state_literal_assignments(script: str) -> List[str]:
+    """脚本里给 data-game-state 赋的字面量（dataset.gameState/setAttribute）。"""
+    values = re.findall(
+        r"\.dataset\.gameState\s*=\s*[\"'`]([^\"'`]+)[\"'`]", script)
+    values += re.findall(
+        r"setAttribute\(\s*[\"']data-game-state[\"']\s*,\s*[\"'`]([^\"'`]+)[\"'`]",
+        script)
+    return values
+
+
+def _has_dynamic_state_setter(script: str) -> bool:
+    return bool(
+        re.search(r"\.dataset\.gameState\s*=", script)
+        or re.search(r"setAttribute\(\s*[\"']data-game-state[\"']\s*,", script)
+    )
+
+
+def check_html_entry_contract(source: SourceLike) -> List[str]:
+    """确定性检查 HTML 产物是否满足真实入口契约；返回错误列表（空=通过）。
+
+    ``source`` 可为 {路径: 文本} 映射，或 checkout 根 / game 目录。
+    每条错误都点名缺哪个 testid/属性/状态值并给出修复写法。
+    """
+    files = _collect_files(source)
+    errors: List[str] = []
+    html_files = {p: t for p, t in files.items()
+                  if p.lower().endswith((".html", ".htm"))}
+    script_files = {p: t for p, t in files.items()
+                    if p.lower().endswith((".js", ".mjs", ".ts", ".tsx"))}
+    index = next((t for p, t in html_files.items()
+                  if p.endswith("index.html")), "")
+    if not index:
+        errors.append(
+            "缺真实入口页 game/index.html：发布门从该页进入，"
+            f'页面须含 <button data-testid="{HTML_START_TESTID}" type="button"> 与 '
+            f'<output data-testid="{HTML_STATE_TESTID}" '
+            f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"></output>。')
+    html_all = "\n".join(html_files.values())
+    # 内联 <script> 与外部脚本同等对待：接线/状态更新可写在任一处。
+    script_all = "\n".join([*script_files.values(), html_all])
+
+    # 1) 可点击主入口
+    start_tag = _tag_with_testid(html_all, HTML_START_TESTID)
+    start_created = _js_creates_testid(script_all, HTML_START_TESTID)
+    if start_tag is None and not start_created:
+        errors.append(
+            f'缺可点击主入口 data-testid="{HTML_START_TESTID}"：在 game/index.html '
+            f'加入真实可见的 <button data-testid="{HTML_START_TESTID}" '
+            'type="button">开始</button> 并接线到真实核心玩法；'
+            "自创 id（如 #start-button）不能替代契约 testid。")
+    elif start_tag is not None:
+        tag, attrs = start_tag
+        clickable = (
+            tag in ("button", "a", "input")
+            or re.search(r"role\s*=\s*[\"']button[\"']", attrs)
+            or "onclick" in attrs
+        )
+        if not clickable:
+            errors.append(
+                f'data-testid="{HTML_START_TESTID}" 挂在不可点击的 <{tag}> 上：'
+                '改用 <button type="button">（或 role="button" 并接线 click），'
+                "发布门用真实指针点击该节点。")
+    wired = bool(
+        re.search(r"addEventListener\(\s*[\"']click[\"']", script_all)
+        or re.search(r"\.onclick\s*=", script_all)
+        or (start_tag is not None and "onclick" in start_tag[1])
+    )
+    if (start_tag is not None or start_created) and not wired:
+        errors.append(
+            f'入口 data-testid="{HTML_START_TESTID}" 未接线：脚本须为其注册 '
+            "click 处理并驱动真实核心玩法推进（禁止只翻状态造假）。")
+
+    # 2) 状态节点与 data-game-state
+    state_tag = _tag_with_testid(html_all, HTML_STATE_TESTID)
+    if state_tag is None and not _js_creates_testid(script_all, HTML_STATE_TESTID):
+        errors.append(
+            f'缺状态节点 data-testid="{HTML_STATE_TESTID}"：在 game/index.html '
+            f'加入 <output data-testid="{HTML_STATE_TESTID}" '
+            f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"></output>，'
+            "状态变化时同步更新该属性；canvas 内部状态发布门观测不到。")
+    initial_values = re.findall(
+        r"data-game-state\s*=\s*[\"']([^\"']*)[\"']", html_all)
+    assigned_values = _state_literal_assignments(script_all)
+    for value in [*initial_values, *assigned_values]:
+        if not is_legal_entry_state(value):
+            errors.append(
+                f"{HTML_STATE_ATTRIBUTE} 状态值不合法：{value!r}，只能取 "
+                f"{'/'.join(ENTRY_STATES)}（可带 :后缀如 playing:1）。")
+    dynamic = _has_dynamic_state_setter(script_all)
+    if not dynamic:
+        errors.append(
+            f"状态节点从不更新：脚本须在状态变化时写 {HTML_STATE_ATTRIBUTE}"
+            "（如 stateNode.dataset.gameState = nextState），"
+            f"终局写 {'/'.join(ENTRY_TERMINAL_STATES)}；静态属性过不了入口门。")
+    literals = set(initial_values) | set(assigned_values)
+    playing_evidence = ENTRY_INITIAL_STATE in literals or (
+        dynamic and re.search(r"[\"'`]playing(?::[^\"'`]*)?[\"'`]", script_all))
+    if not playing_evidence:
+        errors.append(
+            f"缺初始状态 {ENTRY_INITIAL_STATE!r}：状态节点初始 "
+            f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"，'
+            "发布门点击前先断言该状态。")
+    terminal_evidence = any(
+        is_legal_entry_state(v) and v.split(":", 1)[0] in ENTRY_TERMINAL_STATES
+        for v in literals
+    ) or (dynamic and re.search(r"[\"'`](?:won|lost)[\"'`]", script_all))
+    if not terminal_evidence:
+        errors.append(
+            "缺终局状态 won/lost：核心玩法到达终局时脚本须把 "
+            f"{HTML_STATE_ATTRIBUTE} 写为 won（或 lost），"
+            "发布门以终局断言证明游戏可玩到结局。")
+    return errors
+
+
+def check_godot_entry_contract(source: SourceLike) -> List[str]:
+    """确定性检查 Godot 产物是否暴露 se_state/se_drive；返回错误列表。
+
+    ``source`` 可为 {路径: 文本} 映射，或 checkout 根 / game 目录。
+    只查契约面存在性与状态词表；根节点挂载与真实推进由无头入口门证明。
+    """
+    files = _collect_files(source)
+    errors: List[str] = []
+    gd_files = {p: t for p, t in files.items() if p.lower().endswith(".gd")}
+    # tools/ 下是平台回放/单测工具，其中的 se_drive 字样不算游戏实现。
+    game_gd = {p: t for p, t in gd_files.items()
+               if "/tools/" not in f"/{p}" and not p.startswith("tools/")}
+    script_all = "\n".join(game_gd.values())
+
+    has_state = bool(
+        re.search(r"^\s*(?:@export\s+)?var\s+se_state\b", script_all, re.MULTILINE)
+        or re.search(r"^\s*func\s+se_get_state\s*\(", script_all, re.MULTILINE)
+    )
+    if not has_state:
+        errors.append(
+            "缺可观测状态 se_state：主场景根节点脚本须暴露 "
+            'var se_state: String = "playing"（或 func se_get_state() -> String），'
+            "发布门据此断言 playing→won；联调时不得删除或改名。")
+    if not re.search(r"^\s*func\s+se_drive\s*\(", script_all, re.MULTILINE):
+        errors.append(
+            "缺核心交互入口 se_drive：主场景根节点脚本须暴露 "
+            "func se_drive(action: String) -> void，执行命名核心交互并驱动"
+            "真实玩法逻辑更新 se_state（禁止只翻状态变量造假）。")
+    initial = re.findall(
+        r"var\s+se_state\b[^=\n]*=\s*[\"']([^\"']*)[\"']", script_all)
+    assigned = re.findall(r"\bse_state\s*=\s*[\"']([^\"']*)[\"']", script_all)
+    for value in [*initial, *assigned]:
+        if not is_legal_entry_state(value):
+            errors.append(
+                f"se_state 状态值不合法：{value!r}，只能取 "
+                f"{'/'.join(ENTRY_STATES)}（可带 :后缀如 playing:1）。")
+    if has_state and not re.search(r"[\"'`]playing(?::[^\"'`]*)?[\"'`]", script_all):
+        errors.append(
+            '缺初始状态 "playing"：se_state 初始必须为 "playing"，'
+            "发布门驱动前先断言该状态。")
+    if has_state and not re.search(r"[\"'`](?:won|lost)[\"'`]", script_all):
+        errors.append(
+            '缺终局状态 won/lost：核心玩法到达终局时 se_state 必须为 "won"'
+            '（或 "lost"），发布门以终局断言证明游戏可玩到结局。')
+    return errors
+
+
+def format_entry_contract_errors(errors: List[str]) -> str:
+    """把检查错误拼成指向契约的单行消息（发布门失败信息用）。"""
+    return f"真实入口契约 {ENTRY_CONTRACT_VERSION} 不满足：" + "；".join(errors)

@@ -122,6 +122,14 @@ def _extract_project_thresholds(session: SessionState, bundle: HandoffBundle, ch
             "clip_peak_16bit_max": int(checks_cfg.get("audio_clip_peak_16bit", 32767)),
             "scan_scope": "full_duration_all_channels",
         },
+        "art_state_struct_diff": {
+            "min_struct_diff_score": float(
+                checks_cfg.get("art_state_diff_min_score", ART_STATE_DIFF_MIN_SCORE)
+            ),
+        },
+        "numeric_grounding": {
+            "mode": str(checks_cfg.get("numeric_grounding_mode", "warn")).lower(),
+        },
         # XINTEG 是 L2 侧检查点、不进 L3 图：写域上限只记生产/联调任务，
         # 否则 L2/L3 两侧 session 任务集不同导致 check_config 摘要漂移。
         "write_scope_ceilings": {
@@ -177,6 +185,14 @@ def _check_applicability(
         return applicable, ("美术资产声明了复用组" if applicable else "未声明美术复用组"), {
             "reuse_groups": thresholds["art"]["reuse_groups"],
         }
+    if check_id == ART_STATE_DIFF_CHECK_ID:
+        return has_art, ("项目包含美术资源需求，同组不同 state 做结构差异量化" if has_art else "无美术需求"), dict(
+            thresholds.get("art_state_struct_diff") or {}
+        )
+    if check_id == NUMERIC_GROUNDING_CHECK_ID:
+        return has_sys, ("项目包含系统需求，场景/SYS 数值须接地" if has_sys else "无系统需求"), dict(
+            thresholds.get("numeric_grounding") or {}
+        )
     if check_id in ("AUD.DECODE", "AUD.DURATION", "AUD.CLIP"):
         return has_aud, ("项目包含音频资源需求" if has_aud else "无音频需求"), thresholds["audio"]
     if check_id == "LANDING.SOURCE.PINNED":
@@ -315,3 +331,244 @@ def build_project_check_config(
     }
     body["config_sha256"] = stable_json_sha256(body)
     return body
+
+
+# ---------------------------------------------------------------------------
+# 扩展检查注册（27 项 YAML 注册表之外的确定性量化门，2026-12-21 P0-1/P0-3）
+#
+# docs/execution_checks.v1.yaml 是冻结的 27 项注册表（load_check_registry 硬校验
+# 27 项），新增量化门不改 YAML、不改计数，在此以扩展注册表登记 check_id、
+# 适用条件与默认阈值；执行处在 se_contracts/level1.py，证据仍走同一
+# CheckEvidenceRecord 六字段契约。阈值可经 checks 配置覆盖（见
+# _extract_project_thresholds 的 art_state_struct_diff / numeric_grounding）。
+# ---------------------------------------------------------------------------
+
+ART_STATE_DIFF_CHECK_ID = "ART.STATE.STRUCT_DIFF"
+NUMERIC_GROUNDING_CHECK_ID = "SYS.NUMERIC.GROUNDING"
+ART_STATE_DIFF_MIN_SCORE = 0.18
+
+EXTENDED_CHECKS: Dict[str, Dict[str, Any]] = {
+    ART_STATE_DIFF_CHECK_ID: {
+        "level": "L1",
+        "stages": ["ITEM_L1"],
+        "owner": "deterministic",
+        "failure_policy": "BLOCK",
+        "description": "同复用组/同资产不同 state 的 SVG 结构差异度量化预检："
+                       "同构仅改尺寸/仅改色判定不合格，先于 LLM QA 给量化分数与可执行反馈。",
+        "thresholds": {"min_struct_diff_score": ART_STATE_DIFF_MIN_SCORE},
+        "evidence": ["threshold", "pairs", "failures"],
+    },
+    NUMERIC_GROUNDING_CHECK_ID: {
+        "level": "L1",
+        "stages": ["ITEM_L1"],
+        "owner": "deterministic",
+        "failure_policy": "WARN_DEFAULT_FAIL_CONFIGURABLE",
+        "description": "SYS 数值接地：场景/SYS 产物中的裸数值须能在 handoff/契约文本"
+                       "数值注册表中找到出处；默认提示级，配置可升硬拒。",
+        "thresholds": {"mode": "warn"},
+        "evidence": ["mode", "registry_size", "scanned_count", "grounded_count", "findings"],
+    },
+}
+
+
+# --- SVG 结构差异量化（纯 Python，零模型调用） -------------------------------
+#
+# 归一化口径（防作弊）：
+# - 坐标空间取 viewBox（无则 width/height），几何数值按坐标空间归一，
+#   因此整体等比缩放（仅改尺寸）归一后完全一致，差异度为 0；
+# - fill/stroke 等颜色属性与 opacity 不进签名，仅改色差异度为 0；
+# - title/desc/metadata/style 元素与 id/class/data-* 属性不进签名，
+#   改标签文字/改 id 不能冒充状态差异；
+# - 元素集合、归一几何、属性结构三路多重集距离加权得 0~1 分数。
+
+import xml.etree.ElementTree as _ET
+from collections import Counter as _Counter
+
+_SVG_IGNORED_TAGS = {"title", "desc", "metadata", "style", "defs"}
+_SVG_COLOR_ATTRS = {"fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"}
+_SVG_APPEARANCE_ATTRS = _SVG_COLOR_ATTRS | {
+    "opacity", "fill-opacity", "stroke-opacity", "fill-rule", "clip-rule",
+}
+_SVG_IGNORED_ATTRS = {"id", "class", "style", "href", "xlink:href"}
+_SVG_X_ATTRS = {"x", "cx", "x1", "x2", "width", "rx", "fx"}
+_SVG_Y_ATTRS = {"y", "cy", "y1", "y2", "height", "ry", "fy"}
+_SVG_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+
+
+def _svg_local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower() if isinstance(tag, str) else ""
+
+
+def _svg_coord_space(root: Any) -> Tuple[float, float]:
+    vb = str(root.get("viewBox") or "").replace(",", " ").split()
+    if len(vb) == 4:
+        try:
+            w, h = float(vb[2]), float(vb[3])
+            if w > 0 and h > 0:
+                return w, h
+        except ValueError:
+            pass
+    def _dim(name: str) -> float:
+        m = _SVG_NUM_RE.search(str(root.get(name) or ""))
+        return float(m.group(0)) if m and float(m.group(0)) > 0 else 100.0
+    return _dim("width"), _dim("height")
+
+
+def _svg_normalize_value(attr: str, value: str, cw: float, ch: float) -> str:
+    nums = [float(n) for n in _SVG_NUM_RE.findall(value)]
+    if not nums:
+        return value.strip().lower()
+    if attr == "points":
+        norm = [round(n / (cw if i % 2 == 0 else ch), 4) for i, n in enumerate(nums)]
+    elif attr in _SVG_X_ATTRS:
+        norm = [round(n / cw, 4) for n in nums]
+    elif attr in _SVG_Y_ATTRS:
+        norm = [round(n / ch, 4) for n in nums]
+    elif attr in ("r", "stroke-width", "stroke-dasharray", "stroke-dashoffset"):
+        norm = [round(n / max(1.0, min(cw, ch)), 4) for n in nums]
+    elif attr == "d":
+        cmds = "".join(re.findall(r"[A-Za-z]", value))
+        norm = [round(n / max(cw, ch), 4) for n in nums]
+        return f"{cmds}:{'/'.join(str(n) for n in norm)}"
+    elif attr == "transform":
+        funcs = re.findall(r"([A-Za-z]+)\s*\(", value)
+        norm = [round(n, 4) for n in nums]
+        return f"{','.join(funcs)}:{'/'.join(str(n) for n in norm)}"
+    else:
+        norm = [round(n, 4) for n in nums]
+    return "/".join(str(n) for n in norm)
+
+
+def parse_svg_structure(svg_text: str) -> Optional[Dict[str, Any]]:
+    """解析 SVG 为结构签名；解析失败返回 None。"""
+    try:
+        root = _ET.fromstring(svg_text.encode("utf-8") if isinstance(svg_text, str) else svg_text)
+    except Exception:
+        return None
+    if _svg_local(root.tag) != "svg":
+        return None
+    cw, ch = _svg_coord_space(root)
+    elements: _Counter = _Counter()
+    geometry: _Counter = _Counter()
+    attr_structure: _Counter = _Counter()
+    for el in root.iter():
+        tag = _svg_local(el.tag)
+        if not tag or tag == "svg" or tag in _SVG_IGNORED_TAGS:
+            continue
+        elements[tag] += 1
+        kept = {
+            k.rsplit("}", 1)[-1].lower(): v
+            for k, v in el.attrib.items()
+            if k.rsplit("}", 1)[-1].lower() not in _SVG_IGNORED_ATTRS
+            and not k.rsplit("}", 1)[-1].lower().startswith("data-")
+        }
+        geom = tuple(sorted(
+            (k, _svg_normalize_value(k, str(v), cw, ch))
+            for k, v in kept.items()
+            if k not in _SVG_APPEARANCE_ATTRS
+        ))
+        # 属性结构同样排除颜色/opacity：仅改色（含增删 opacity）差异度须为 0
+        attr_structure[(tag, tuple(k for k, _ in geom))] += 1
+        geometry[(tag, geom)] += 1
+    return {
+        "elements": elements,
+        "geometry": geometry,
+        "attr_structure": attr_structure,
+        "element_count": int(sum(elements.values())),
+    }
+
+
+def _counter_distance(a: _Counter, b: _Counter) -> float:
+    total = sum((a | b).values())
+    if total == 0:
+        return 0.0
+    return 1.0 - sum((a & b).values()) / total
+
+
+def svg_structural_diff(
+    svg_a: str,
+    svg_b: str,
+    *,
+    min_score: float = ART_STATE_DIFF_MIN_SCORE,
+) -> Dict[str, Any]:
+    """两件 SVG 的结构差异度（0=同构，1=完全不同）与可执行反馈。"""
+    sig_a = parse_svg_structure(svg_a)
+    sig_b = parse_svg_structure(svg_b)
+    if sig_a is None or sig_b is None:
+        return {
+            "score": 0.0, "passed": False, "min_score": min_score,
+            "element_distance": 0.0, "geometry_distance": 0.0, "attr_distance": 0.0,
+            "feedback": "SVG 无法解析为合法 XML，无法做结构差异预检；先修复 SVG 语法。",
+        }
+    elem_d = _counter_distance(sig_a["elements"], sig_b["elements"])
+    geom_d = _counter_distance(sig_a["geometry"], sig_b["geometry"])
+    attr_d = _counter_distance(sig_a["attr_structure"], sig_b["attr_structure"])
+    score = round(0.45 * elem_d + 0.40 * geom_d + 0.15 * attr_d, 4)
+    passed = score >= min_score
+    if passed:
+        feedback = f"结构差异度 {score:.2f} ≥ 阈值 {min_score:.2f}，状态可辨。"
+    elif score == 0.0:
+        feedback = (
+            "结构差异度 0.00：两状态同构（仅改尺寸/仅改色/仅改标签不计差异）。"
+            "须为每个 state 增加独有元素（如虚线轮廓/光线/裂纹/徽记）、"
+            "改变构图（元素增减或位置重排）或改变形状类型后再提交。"
+        )
+    else:
+        feedback = (
+            f"结构差异度 {score:.2f} < 阈值 {min_score:.2f}"
+            f"（元素距离 {elem_d:.2f} / 几何距离 {geom_d:.2f} / 属性距离 {attr_d:.2f}）："
+            "差异太小，玩家难以分辨状态。增加该 state 独有元素、删改共享元素或重排构图，"
+            "不要只挪动单个元素或只改颜色/尺寸。"
+        )
+    return {
+        "score": score, "passed": passed, "min_score": min_score,
+        "element_distance": round(elem_d, 4),
+        "geometry_distance": round(geom_d, 4),
+        "attr_distance": round(attr_d, 4),
+        "element_counts": [sig_a["element_count"], sig_b["element_count"]],
+        "feedback": feedback,
+    }
+
+
+def evaluate_art_state_pairs(
+    items: List[Dict[str, Any]],
+    *,
+    min_score: float = ART_STATE_DIFF_MIN_SCORE,
+) -> Dict[str, Any]:
+    """对同组不同 state 的 SVG 逐对量化。
+
+    items 每项: {asset_id, state, file, svg_text, group}。group 缺省同组；
+    state 缺失或相同的一对不比较（计 skipped），无可比对时 applicable=False。
+    """
+    pairs: List[Dict[str, Any]] = []
+    failures: List[Dict[str, Any]] = []
+    skipped = 0
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            a, b = items[i], items[j]
+            if str(a.get("group") or "") != str(b.get("group") or ""):
+                continue
+            sa = str(a.get("state") or "").strip().lower()
+            sb = str(b.get("state") or "").strip().lower()
+            if not sa or not sb or sa == sb:
+                skipped += 1
+                continue
+            diff = svg_structural_diff(str(a.get("svg_text") or ""), str(b.get("svg_text") or ""),
+                                       min_score=min_score)
+            pair = {
+                "asset_ids": [str(a.get("asset_id") or ""), str(b.get("asset_id") or "")],
+                "states": [sa, sb],
+                "files": [str(a.get("file") or ""), str(b.get("file") or "")],
+                **diff,
+            }
+            pairs.append(pair)
+            if not diff["passed"]:
+                failures.append(pair)
+    return {
+        "applicable": bool(pairs),
+        "passed": not failures,
+        "threshold": min_score,
+        "pairs": pairs,
+        "failures": failures,
+        "skipped_pairs": skipped,
+    }

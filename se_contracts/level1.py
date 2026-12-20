@@ -8,7 +8,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
-from .check_registry import CHECK_VERSION, validate_evidence_record
+from .check_registry import (
+    ART_STATE_DIFF_CHECK_ID,
+    CHECK_VERSION,
+    NUMERIC_GROUNDING_CHECK_ID,
+    evaluate_art_state_pairs,
+    validate_evidence_record,
+)
+from .numeric_grounding import (
+    NumericGroundingConfig,
+    collect_registry_from_bundle,
+    scan_numeric_grounding,
+)
 from .context import (
     contract_id_whitelist,
     find_unknown_contract_ids,
@@ -26,7 +37,7 @@ from .schemas import (
     TaskKind,
     TaskRecord,
 )
-from .write_scope import is_path_allowed
+from .write_scope import get_scenario_dir, is_path_allowed
 from .scenario_runner import (
     find_tautological_scenarios,
     load_scenarios_from_dir,
@@ -125,6 +136,7 @@ def run_level1_checks(
     target_meta: Optional[Dict[str, Any]] = None,
     run_integ_replay: bool = True,
     run_external_replay: Optional[bool] = None,
+    numeric_grounding_mode: Optional[str] = None,
 ) -> Level1Report:
     """
     §8.2 L1 确定性脚本检查（零模型调用，必过）+ 27 项注册表证据输出：
@@ -305,6 +317,49 @@ def run_level1_checks(
             )
         )
 
+        # SYS.NUMERIC.GROUNDING（P0-3 扩展检查）：场景/SYS 产物裸数值须能在
+        # handoff/契约数值注册表找到出处。默认提示级（warn，不挡通过），
+        # numeric_grounding_mode="fail" 或环境变量 SE_NUMERIC_GROUNDING_MODE=fail 升硬拒。
+        grounding_artifacts: Dict[str, str] = {}
+        for rel in changed_files:
+            p = workdir / rel
+            if p.is_file() and p.suffix.lower() in {".json", ".ts", ".js", ".py", ".gd", ".cs", ".yaml", ".yml", ".md"}:
+                grounding_artifacts[rel] = p.read_text(encoding="utf-8", errors="ignore")
+        scen_dir = workdir / get_scenario_dir(task.req_id)
+        if scen_dir.is_dir():
+            for scen_file in sorted(scen_dir.rglob("*")):
+                if scen_file.is_file() and scen_file.suffix.lower() in {".yaml", ".yml", ".json"}:
+                    rel = scen_file.relative_to(workdir).as_posix()
+                    grounding_artifacts.setdefault(
+                        rel, scen_file.read_text(encoding="utf-8", errors="ignore"))
+        grounding_cfg = NumericGroundingConfig.from_env(numeric_grounding_mode)
+        if not grounding_artifacts:
+            check_records.append(_make_record(
+                NUMERIC_GROUNDING_CHECK_ID, base_target, "NOT_APPLICABLE",
+                {"mode": grounding_cfg.mode, "reason": "无场景/SYS 产物可扫描"},
+                run_mode="NONE"))
+        else:
+            grounding = scan_numeric_grounding(
+                grounding_artifacts,
+                collect_registry_from_bundle(bundle, session),
+                grounding_cfg,
+            )
+            details["numeric_grounding"] = grounding
+            if grounding_cfg.mode == "fail" and grounding["findings"]:
+                failed.extend(f["feedback"] for f in grounding["findings"])
+            check_records.append(_make_record(
+                NUMERIC_GROUNDING_CHECK_ID, base_target,
+                "PASS" if grounding["passed"] else "FAIL",
+                {
+                    "mode": grounding["mode"],
+                    "registry_size": grounding["registry_size"],
+                    "scanned_count": grounding["scanned_count"],
+                    "grounded_count": grounding["grounded_count"],
+                    "exempt_count": grounding["exempt_count"],
+                    "findings": grounding["findings"],
+                },
+                run_mode="REAL"))
+
         # 19. SYS.SCENARIO.REPLAY（真实模式下自动透传 tech_profile.runtime_harness['scenario_replay']）
         scenarios = load_scenarios_from_dir(workdir, task.req_id)
         replay_cmd = session.tech_profile.runtime_harness.get("scenario_replay")
@@ -464,6 +519,7 @@ def run_level1_checks(
         reuse_errs: List[str] = []
         bitmap_report: List[Dict[str, Any]] = []
         measured_sizes: List[Dict[str, Any]] = []
+        state_gate_items: List[Dict[str, Any]] = []
 
         if not idx_path.exists():
             msg = f"美术任务缺少 {idx_path.relative_to(workdir).as_posix()}"
@@ -527,6 +583,21 @@ def run_level1_checks(
                     if expected_wh and actual_wh and actual_wh != expected_wh:
                         failed.append(f"矢量资产 {asset_rel} 实际尺寸 {list(actual_wh)} 与声明 {list(expected_wh)} 不符")
                         size_errs.append({"asset_id": asset_id, "path": asset_rel, "expected_size": list(expected_wh), "actual_size": list(actual_wh)})
+                    state_label = str(entry.get("state") or entry.get("state_id") or "").strip().lower()
+                    if not state_label:
+                        # 无显式 state 时从 asset_id 关键词兜底推断，避免绕开量化门
+                        m_state = re.search(
+                            r"(?:^|[_\-])(on|off|warn|alert|rewind|burst|locked|unlocked|open|closed|"
+                            r"success|fail|empty|full|hover|pressed|disabled|damaged|idle)(?:$|[_\-])",
+                            asset_id.lower())
+                        state_label = m_state.group(1) if m_state else ""
+                    state_gate_items.append({
+                        "asset_id": asset_id,
+                        "state": state_label,
+                        "file": asset_rel,
+                        "group": art_item.reuse_group or str(entry.get("base_frame_id") or task.req_id),
+                        "svg_text": svg_txt,
+                    })
                     found_colors = {c.upper() for c in HEX_COLOR_RE.findall(svg_txt)}
                     illegal = found_colors - palette
                     if palette and illegal:
@@ -554,6 +625,17 @@ def run_level1_checks(
             if bitmap_report:
                 details["bitmap_color_report"] = bitmap_report
 
+        # ART.STATE.STRUCT_DIFF（P0-1 扩展检查）：同组不同 state 结构差异量化，
+        # 同构仅改尺寸/仅改色判定不合格，先于 LLM QA 给分数与可执行反馈。
+        state_gate = evaluate_art_state_pairs(state_gate_items)
+        details["art_state_struct_diff"] = state_gate
+        if state_gate["applicable"] and not state_gate["passed"]:
+            for failure in state_gate["failures"]:
+                failed.append(
+                    f"美术状态结构差异不合格 {failure['asset_ids']} states={failure['states']}: "
+                    f"{failure['feedback']}"
+                )
+
         check_records.extend([
             _make_record("FILE.SCHEMA", base_target, "FAIL" if schema_errs else "PASS",
                          {"path": idx_path.relative_to(workdir).as_posix(), "schema_id": "art_asset", "validation_errors": schema_errs},
@@ -572,6 +654,19 @@ def run_level1_checks(
                 "NOT_APPLICABLE" if not art_item.reuse_group else ("FAIL" if reuse_errs else "PASS"),
                 {"reuse_group": art_item.reuse_group, "errors": reuse_errs},
                 run_mode="NONE" if not art_item.reuse_group else "REAL",
+            ),
+            _make_record(
+                ART_STATE_DIFF_CHECK_ID,
+                base_target,
+                "NOT_APPLICABLE" if not state_gate["applicable"]
+                else ("PASS" if state_gate["passed"] else "FAIL"),
+                {
+                    "threshold": state_gate["threshold"],
+                    "pairs": state_gate["pairs"],
+                    "failures": state_gate["failures"],
+                    "skipped_pairs": state_gate["skipped_pairs"],
+                },
+                run_mode="NONE" if not state_gate["applicable"] else "REAL",
             ),
         ])
 
