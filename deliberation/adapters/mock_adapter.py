@@ -875,8 +875,11 @@ class MockRuntimeAdapter:
             "core_loop_overview": f"围绕「{topic}」：初遇触发核心代价印记 → 主舞台执行核心动作博弈控制危机值 → 倒计时内破局或触发终局分支。",
             "root": {
                 "commercial_positioning": f"中小成本风格化 2D 独立切片（{topic}），聚焦强情绪钩子与高复玩循环。",
-                "ten_sec_store_pitch": f"在「{topic}」的世界里，每一轮看似稳妥的操作都暗藏代价，你敢在危机满溢前亮底牌吗？",
-                "core_experience_promise": "高密度抉择张力与克制风格化美学统一，拒绝冗长注水与重资产堆料。",
+                "ten_sec_store_pitch": (
+                    f"在「{topic}」的世界里，你只有一局几分钟的时间：一边做着看似稳妥的操作，一边在暗藏代价的冒险里押注。"
+                    "每次选择都会立刻改写局面、把底牌亮给对手——你敢在危机满溢前抢先亮牌吗？"
+                ),
+                "core_experience_promise": "高密度抉择张力与克制风格化美学统一：每一局都能清楚说出自己赢在哪、输在哪，拒绝冗长注水与重资产堆料。",
                 "shared_entities": [
                     {"entity_id": "ENT_PROTAGONIST", "name": "主角", "role_summary": "玩家操作核心"},
                     {"entity_id": "ENT_RIVAL", "name": "核心对手", "role_summary": "规则与压力施压方"},
@@ -1134,7 +1137,12 @@ class MockRuntimeAdapter:
             "adr_rationale": "",
         }
 
-    # ---- Step 2E：四方只验 Diff ----
+    # ---- Step 2E：主策合稿重写骨架 / 四方只验 Diff ----
+    def _handle_step2_merge_skeleton(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        skel = dict(data.get("skeleton") or {})
+        skel["version"] = str(data.get("to_version") or skel.get("version") or "v1")
+        return skel
+
     def _handle_step2_verify_diff(self, data: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "verdict": "OK",
@@ -1191,8 +1199,8 @@ class MockRuntimeAdapter:
                         {"id": "EVT_BREAK_CURSE", "meaning": "成功以真品落胎泉破除因果印记"},
                     ],
                     "acceptance_criteria": [
-                        "[SYS-001-AC1] 给定初始态 0，连续输入误饮 + 2次隐瞒后 ST_WATER_CURSE_STAGE 精确等于 3。",
-                        "[SYS-001-AC2] 同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，最终状态为 0 且不进入暴露结局。",
+                        "[SYS-001-AC1][HARD] 给定初始态 0，连续输入误饮 + 2次隐瞒后 ST_WATER_CURSE_STAGE 精确等于 3。",
+                        "[SYS-001-AC2][HARD] 同帧并发 EVT_BREAK_CURSE 与 EVT_DEBATE_EXPOSED 时，最终状态为 0 且不进入暴露结局。",
                     ],
                 },
                 "common_deliverables": [
@@ -1209,8 +1217,8 @@ class MockRuntimeAdapter:
                         "reuse_group": "UI_INK_SEAL_SET",
                         "deliverable_spec": "提供对应 ST_WATER_CURSE_STAGE 0/1/2/3 四档的水墨水纹叠加徽记与边缘染墨滤镜规格（2D 矢量/精灵图，共享同一底框复用）。",
                         "acceptance_criteria": [
-                            "[ART-001-AC1] 四档视觉差异在 1280x720 缩略尺度下 1 秒内肉眼可区分，且仅用规定石青/焦墨色板。",
-                            "[ART-001-AC2] 不遮挡核心对话字幕区与呈证交互热区。",
+                            "[ART-001-AC1][TARGET range=0.5s~1.0s] 四档视觉差异在 1280x720 缩略尺度下 1 秒内肉眼可区分，且仅用规定石青/焦墨色板。",
+                            "[ART-001-AC2][HARD] 不遮挡核心对话字幕区与呈证交互热区。",
                         ],
                     },
                     {
@@ -1225,7 +1233,7 @@ class MockRuntimeAdapter:
                         "trigger_event_ids": ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE"],
                         "deliverable_spec": "提供初饮水声异响 SFX（1.2s）、印记每升一档的低频水滴余韵 SFX（复用变调 3 档）以及破咒清越石磬 SFX（2.0s）。",
                         "acceptance_criteria": [
-                            "[AUD-001-AC1] EVT_DRINK_RIVER_WATER 与 EVT_BREAK_CURSE 触发反馈情绪反差鲜明，峰值不削波。"
+                            "[AUD-001-AC1][HARD] EVT_DRINK_RIVER_WATER 与 EVT_BREAK_CURSE 触发反馈情绪反差鲜明，峰值不削波。"
                         ],
                     },
                 ],
@@ -1269,8 +1277,8 @@ class MockRuntimeAdapter:
                         {"id": "EVT_DEBATE_EXPOSED", "meaning": "身份暴露或疑心值满溢触发的朝堂危机事件"}
                     ],
                     "acceptance_criteria": [
-                        "[SYS-002-AC1] 呈递实证使疑心值低于 0 时精确钳位为 0；达到或超过 100 时当帧触发 EVT_DEBATE_EXPOSED。",
-                        "[SYS-002-AC2] 存读档还原任意一日质询现场时，ST_COURT_SUSPICION 与已呈递证物集合 100% 一致。",
+                        "[SYS-002-AC1][HARD] 呈递实证使疑心值低于 0 时精确钳位为 0；达到或超过 100 时当帧触发 EVT_DEBATE_EXPOSED。",
+                        "[SYS-002-AC2][HARD] 存读档还原任意一日质询现场时，ST_COURT_SUSPICION 与已呈递证物集合 100% 一致。",
                     ],
                 },
                 "common_deliverables": [],
@@ -1298,7 +1306,7 @@ class MockRuntimeAdapter:
                     "trigger_event_ids": [],
                     "reuse_group": "UI_STATUS_SET",
                     "deliverable_spec": f"提供与 {st_id} 绑定的清晰分层状态标识与反馈动效规格，复用统一底框。",
-                    "acceptance_criteria": [f"[ART-{idx_num}-AC1] 1280x720 下 1 秒内可辨识状态档位变化且不遮挡交互区。"],
+                    "acceptance_criteria": [f"[ART-{idx_num}-AC1][HARD] 1280x720 下 1 秒内可辨识状态档位变化且不遮挡交互区。"],
                 }
             )
         if sys_node.get("needs_common_sfx"):
@@ -1314,7 +1322,7 @@ class MockRuntimeAdapter:
                     "linked_state_ids": [st_id],
                     "trigger_event_ids": [e["id"] for e in own_events],
                     "deliverable_spec": f"提供 {st_id} 阶段递增与 {ev_id} 触发时的清晰反馈 SFX。",
-                    "acceptance_criteria": [f"[AUD-{idx_num}-AC1] 触发反馈鲜明、峰值不削波且延迟 <=80ms。"],
+                    "acceptance_criteria": [f"[AUD-{idx_num}-AC1][TARGET range=40ms~80ms] 触发反馈鲜明、峰值不削波且延迟 <=80ms。"],
                 }
             )
         return {
@@ -1343,8 +1351,8 @@ class MockRuntimeAdapter:
                 "exposed_state_ids": [{"id": s["id"], "value_type": s["value_type"], "meaning": s["meaning"]} for s in own_states],
                 "emitted_event_ids": [{"id": e["id"], "meaning": e["meaning"]} for e in own_events],
                 "acceptance_criteria": [
-                    f"[{sys_id}-AC1] 连续边界输入下 {st_id} 精确钳位且零溢出。",
-                    f"[{sys_id}-AC2] 存读档恢复任意回合状态与事件历史 100% 一致。",
+                    f"[{sys_id}-AC1][HARD] 连续边界输入下 {st_id} 精确钳位且零溢出。",
+                    f"[{sys_id}-AC2][HARD] 存读档恢复任意回合状态与事件历史 100% 一致。",
                 ],
             },
             "common_deliverables": common,
@@ -1409,8 +1417,8 @@ class MockRuntimeAdapter:
                         "canon_refs": ["CANON-LOC-01", "CANON-RULE-01"],
                         "deliverable_spec": "提供印记阶段 1/2/3 各 2 组短独白（每组 ≤60 字）及破咒后的 1 段收束对话（≤120 字），严格体现从侥幸隐瞒到直面抉择的语气递进。",
                         "acceptance_criteria": [
-                            "[NAR-001-AC1] 所有台词均符合全局克制古雅语调，无任何禁用样张风格词汇。",
-                            "[NAR-001-AC2] 覆盖 ST_WATER_CURSE_STAGE=1/2/3 与两个触发事件，无空文本分支。",
+                            "[NAR-001-AC1][HARD] 所有台词均符合全局克制古雅语调，无任何禁用样张风格词汇。",
+                            "[NAR-001-AC2][HARD] 覆盖 ST_WATER_CURSE_STAGE=1/2/3 与两个触发事件，无空文本分支。",
                         ],
                     }
                 }
@@ -1430,7 +1438,7 @@ class MockRuntimeAdapter:
                             "canon_refs": ["CANON-CHAR-01", "CANON-CHAR-02"],
                             "deliverable_spec": "编写 3 组高低疑心区间（0-39 / 40-79 / 80-99）的太师压迫追问分支，以及 EVT_DEBATE_EXPOSED 触发时的朝堂摊牌对峙演出文本。",
                             "acceptance_criteria": [
-                                "[NAR-002-AC1] 三个疑心区间语气梯度清晰可辨，且国主台词始终保持借势试探立场，不与 CANON-CHAR-01 吃书。"
+                                "[NAR-002-AC1][HARD] 三个疑心区间语气梯度清晰可辨，且国主台词始终保持借势试探立场，不与 CANON-CHAR-01 吃书。"
                             ],
                         }
                     }
@@ -1449,7 +1457,7 @@ class MockRuntimeAdapter:
                             "reuse_group": "CHAR_PORTRAIT_DIFF",
                             "deliverable_spec": "两位核心角色各 1 套基础工笔立绘 + 3 档神态差分（平静/试探/峻厉），配合高疑心区间（>=80）案台朱砂裂纹警示框。",
                             "acceptance_criteria": [
-                                "[ART-002-AC1] 人物轮廓与背景明度差清晰，满足图底分离铁律；严格复用基础体块，不重画全身动态。"
+                                "[ART-002-AC1][HARD] 人物轮廓与背景明度差清晰，满足图底分离铁律；严格复用基础体块，不重画全身动态。"
                             ],
                         }
                     }
@@ -1467,7 +1475,7 @@ class MockRuntimeAdapter:
                             "trigger_event_ids": ["EVT_DEBATE_EXPOSED"],
                             "deliverable_spec": "提供 2 轨无缝循环古琴/箫 BGM（常态平静轨 + 疑心>=60 叠入紧绷弦音轨）及 EVT_DEBATE_EXPOSED 骤停重击 SFX。",
                             "acceptance_criteria": [
-                                "[AUD-002-AC1] 常态轨与紧绷轨同 BPM 可平滑淡入淡出，EVT_DEBATE_EXPOSED 触发时能在 150ms 内压低 BGM 突出惊堂警示。"
+                                "[AUD-002-AC1][TARGET range=80ms~150ms] 常态轨与紧绷轨同 BPM 可平滑淡入淡出，EVT_DEBATE_EXPOSED 触发时能在 150ms 内压低 BGM 突出惊堂警示。"
                             ],
                         }
                     }
@@ -1490,7 +1498,7 @@ class MockRuntimeAdapter:
             "linked_state_ids": st_pick,
             "trigger_event_ids": ev_pick if disc != "art" else [],
             "deliverable_spec": f"严格紧扣场景 5 行情绪节拍，完成 {leaf['title']} 对应 {st_pick} 状态档位与触发反馈的纯业务交付规格。",
-            "acceptance_criteria": [f"[{req_id}-AC1] 覆盖全部约定状态区间与触发事件，且与上栏全局风格锁一致。"],
+            "acceptance_criteria": [f"[{req_id}-AC1][HARD] 覆盖全部约定状态区间与触发事件，且与上栏全局风格锁一致。"],
         }
         if disc == "narrative":
             deliv["canon_refs"] = canon_ids
@@ -1499,6 +1507,74 @@ class MockRuntimeAdapter:
         return {"deliverable": deliv}
 
     # ---- Step 3D：四工种整表反向复述（understanding_echo） ----
+    def _handle_step3_copywriting(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        """Step 3B+ 文案填充：在系统/美术/音频定稿后，按场景产出可用的角色名册、对白与界面文案。"""
+        seed = str(data.get("seed_idea", ""))
+        pid = str(data.get("project_id", ""))
+        scenes = data.get("scenes", []) or []
+        if _is_nverguo(seed, pid):
+            characters = [
+                {"name": "玄奘", "role": "入朝取经人", "voice": "克制、谨慎、少言"},
+                {"name": "国主", "role": "女儿国主", "voice": "冷静、礼数周全、话中带锋"},
+                {"name": "太师", "role": "朝堂礼法维护者", "voice": "古板、步步紧逼"},
+            ]
+            style_guide = "克制古雅的宫廷礼法口吻，短句藏锋，玩家可见文本不用系统术语。"
+            lead_lines = [
+                {"speaker": "玄奘", "line": "前头就是殿门了。"},
+                {"speaker": "国主", "line": "入殿之后，少说多看。"},
+            ]
+            objective = "稳住心神，见机行事"
+        else:
+            characters = [
+                {"name": "沈骁", "role": "主角 / 行动者", "voice": "短促、果断、少解释"},
+                {"name": "老栓", "role": "同行同伴", "voice": "沉稳、口语化、带经验"},
+                {"name": "霍恩", "role": "对手 / 守关者", "voice": "冷硬、命令式、短句"},
+            ]
+            style_guide = "短促有画面感的中文台词，少解释多行动；界面提示直白，不出现系统代号或现代术语。"
+            lead_lines = [
+                {"speaker": "沈骁", "line": "别回头，按计划走。"},
+                {"speaker": "老栓", "line": "稳住，我压着后头。"},
+            ]
+            objective = "看清局势，完成目标"
+        out_scenes: List[Dict[str, Any]] = []
+        for idx, sc in enumerate(scenes):
+            if not isinstance(sc, dict):
+                continue
+            sid = str(sc.get("scene_id") or f"SCN-{idx + 1:02d}")
+            title = str(sc.get("title") or sid)
+            beats = sc.get("emotion_beats") or []
+            first_beat = str(beats[0]) if beats else ""
+            narration = (
+                f"{title}：稳住心神，先看清局势再动手。"
+                if not _is_nverguo(seed, pid)
+                else f"入殿前停在「{title}」，先稳住心神。"
+            )
+            dialogue = [dict(line) for line in lead_lines]
+            if dialogue:
+                dialogue[-1]["line"] = f"{dialogue[-1]['line']}"
+            out_scenes.append(
+                {
+                    "scene_id": sid,
+                    "scene_heading": title,
+                    "narration": narration[:60],
+                    "dialogue": dialogue,
+                    "ui_copy": [
+                        {"where": "场景标题", "text": title[:18]},
+                        {"where": "目标提示", "text": objective},
+                        {"where": "教学提示", "text": "按提示操作，留意时机"},
+                    ],
+                    "acceptance_criteria": [
+                        "[HARD] 本场对白与旁白均为短句，说话人明确。",
+                        "[HARD] 界面文案与玩家当前操作对应，不含系统代号与占位词。",
+                    ],
+                }
+            )
+        return {
+            "style_guide": style_guide,
+            "characters": characters,
+            "scenes": out_scenes,
+        }
+
     def _handle_step3_understanding_echo(self, data: Dict[str, Any]) -> Dict[str, Any]:
         disc = str(data["discipline"])
         seed = str(data.get("seed_idea", ""))

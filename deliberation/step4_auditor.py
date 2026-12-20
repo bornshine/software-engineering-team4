@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional, Set
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
+from .plain_language import DISCIPLINE_ZH, PLAIN_WRITING_RULES, UI_SIMPLICITY_HARD_RULE
 from .schemas import (
     AuditIssue,
     BacklogIdea,
@@ -23,6 +24,14 @@ HOW_BLACKLIST_RE = re.compile(
     r"\b(?:Godot|Unity|Unreal|UE5|GDScript|MonoBehaviour|CharacterBody2D|SceneTree|Prefab|ShaderGraph|CanvasLayer|Rigidbody2D|C#|TypeScript|React)\b|\.(?:gd|cs|tscn|prefab|cpp|ts)\b",
     re.IGNORECASE,
 )
+
+SLOT_ZH = {
+    "entry_trigger": "触发条件",
+    "core_rules": "核心规则",
+    "win_exit": "成功结局",
+    "fail_exit": "失败结局",
+    "acceptance_oracle": "验收标准",
+}
 
 
 def run_step4_audit(
@@ -78,6 +87,7 @@ def run_step4_audit(
     # 1. 5 槽位完备性
     slots_ok = True
     for mod in modules:
+        mod_title = str(mod.get("title") or mod.get("gdd_id") or "未命名模块")
         for slot in ("entry_trigger", "core_rules", "win_exit", "fail_exit", "acceptance_oracle"):
             if not str(mod.get(slot, "")).strip():
                 slots_ok = False
@@ -85,8 +95,8 @@ def run_step4_audit(
                     "4A_MECHANICAL",
                     "MISSING_5_SLOT",
                     f"SYSTEMS/{mod['gdd_id']}",
-                    f"模块 {mod['gdd_id']} 缺失必需槽位 '{slot}'。",
-                    fix=f"补全 {mod['gdd_id']} 的 {slot} 客观描述。",
+                    f"「{mod_title}」还缺「{SLOT_ZH.get(slot, slot)}」这一项。",
+                    fix=f"把「{mod_title}」的{SLOT_ZH.get(slot, slot)}补成具体可验收的说明。",
                 )
 
     # 2. 零占位词扫描
@@ -107,8 +117,8 @@ def run_step4_audit(
                 "4A_MECHANICAL",
                 "PLACEHOLDER_WORD_DETECTED",
                 fname,
-                f"文件 {fname} 检出偷懒占位词：'{m.group(0)}'。",
-                fix="替换为具体可验收的业务规格。",
+                f"策划案里还有没填完的占位词「{m.group(0)}」。",
+                fix="把它替换成具体可执行的设计说明。",
             )
 
     # 3. 零遗漏双向覆盖（linked_gdd_ref 有效性 + covered ∪ explicit_na == ALL_GDD_MODULE_IDS）
@@ -123,7 +133,12 @@ def run_step4_audit(
             gref = str(item.get("linked_gdd_ref", ""))
             if rid in seen_req_ids:
                 linked_ref_ok = False
-                _add("4A_MECHANICAL", "DUPLICATE_REQ_ID", str(item.get("tree_path", rid)), f"重复需求编号 {rid}。")
+                _add(
+                    "4A_MECHANICAL",
+                    "DUPLICATE_REQ_ID",
+                    str(item.get("tree_path", rid)),
+                    "有一条需求重复登记了，请检查是否重复。",
+                )
             seen_req_ids.add(rid)
             if gref not in gdd_ids:
                 linked_ref_ok = False
@@ -131,7 +146,7 @@ def run_step4_audit(
                     "4A_MECHANICAL",
                     "DANGLING_GDD_REF",
                     str(item.get("tree_path", rid)),
-                    f"{rid} 引用了不存在的模块 {gref}。",
+                    f"「{item.get('title') or '有一条需求'}」关联了不存在的模块，请检查关联模块。",
                 )
             else:
                 covered.add(gref)
@@ -148,7 +163,7 @@ def run_step4_audit(
                 "4A_MECHANICAL",
                 "UNCOVERED_GDD_MODULE",
                 f"requirements/{disc}",
-                f"{disc} 纯需求表存在静默遗漏模块：{sorted(missing)}（未产出需求也未声明 explicit_na_refs）。",
+                f"{DISCIPLINE_ZH.get(disc, disc)}的纯需求表漏掉了 {len(missing)} 个模块：既没写需求，也没说明不做。",
             )
 
     # 4. 纯 What 防线（system_requirements.yaml 过实现词黑名单）
@@ -161,8 +176,8 @@ def run_step4_audit(
             "4A_MECHANICAL",
             "HOW_BLACKLIST_HIT",
             "SYSTEMS/*",
-            f"system_requirements.yaml 检出禁止的实现词/引擎绑定：'{how_match.group(0)}'。",
-            fix="改写为纯外部可观测的业务规则与状态迁移。",
+            f"系统规则里混进了具体实现或引擎词「{how_match.group(0)}」，策划案应该只写玩法规则。",
+            fix="改写成玩家和策划能直接看懂、能从外部观察到的规则与结果。",
         )
 
     # 5. 跨表 ST_* / EVT_* 与 Canon ID 闭合
@@ -184,15 +199,30 @@ def run_step4_audit(
             for st_id in item.get("linked_state_ids", []):
                 if st_id not in declared_states:
                     cross_table_ok = False
-                    _add("4A_MECHANICAL", "UNDECLARED_STATE_REF", tpath, f"{item['req_id']} 引用未声明状态 {st_id}。")
+                    _add(
+                        "4A_MECHANICAL",
+                        "UNDECLARED_STATE_REF",
+                        tpath,
+                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的状态，请先补上定义。",
+                    )
             for ev_id in item.get("trigger_event_ids", []):
                 if ev_id not in declared_events:
                     cross_table_ok = False
-                    _add("4A_MECHANICAL", "UNDECLARED_EVENT_REF", tpath, f"{item['req_id']} 引用未声明事件 {ev_id}。")
+                    _add(
+                        "4A_MECHANICAL",
+                        "UNDECLARED_EVENT_REF",
+                        tpath,
+                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的事件，请先补上定义。",
+                    )
             for cid in item.get("canon_refs", []):
                 if cid not in canon_ids:
                     cross_table_ok = False
-                    _add("4A_MECHANICAL", "UNDECLARED_CANON_REF", tpath, f"{item['req_id']} 引用不存在的 Canon {cid}。")
+                    _add(
+                        "4A_MECHANICAL",
+                        "UNDECLARED_CANON_REF",
+                        tpath,
+                        f"「{item.get('title') or item['req_id']}」引用了一条不存在的核心设定，请核对设定名称。",
+                    )
 
     # 6. 首 5 分钟新概念硬统计 <= 3 & ANCHOR <= 2 & 4 表 understanding_echo 非空
     first_5min_concepts = sum(s.concept_count for s in skeleton.systems if s.onboarding_phase == "first_5min")
@@ -204,8 +234,8 @@ def run_step4_audit(
             "4A_MECHANICAL",
             "FIRST_5MIN_OVERLOAD",
             "SYSTEMS/*",
-            f"首 5 分钟核心新概念数为 {first_5min_concepts}，超过硬上限 {max_first_5min_concepts}。",
-            fix="将次要系统的 onboarding_phase 调整为 early 或 mid 阶梯解锁。",
+            f"开局 5 分钟要教的新概念有 {first_5min_concepts} 个，超过上限 {max_first_5min_concepts} 个。",
+            fix="把次要系统的教学往后挪一挪，按阶段逐步解锁，降低开局压力。",
         )
     if anchor_count > max_anchor_systems:
         pacing_mech_ok = False
@@ -213,7 +243,8 @@ def run_step4_audit(
             "4A_MECHANICAL",
             "TOO_MANY_ANCHORS",
             "SYSTEMS/*",
-            f"ANCHOR 高光位数量为 {anchor_count}，超过硬上限 {max_anchor_systems}。",
+            f"重点打磨的系统有 {anchor_count} 个，超过上限 {max_anchor_systems} 个。",
+            fix="把次要系统降为常规模块，集中精力打磨重点系统。",
         )
 
     echo_present_ok = all(
@@ -221,7 +252,13 @@ def run_step4_audit(
         for d in ("system", "narrative", "art", "audio")
     )
     if not echo_present_ok:
-        _add("4A_MECHANICAL", "MISSING_UNDERSTANDING_ECHO", "Step3D", "存在工种缺失整表 understanding_echo 反向复述。")
+        _add(
+            "4A_MECHANICAL",
+            "MISSING_UNDERSTANDING_ECHO",
+            "Step3D",
+            "有工种还没写出对完整方案的理解复述。",
+            fix="补齐四部门的方案理解复述，确保大家理解一致。",
+        )
 
     # ---- 4B：异构单轮轻量体验与保真体检 ----
     auditor = registry.get("post_write_auditor")
@@ -230,8 +267,15 @@ def run_step4_audit(
         "step4_experience_audit",
         (
             "你是异构写后体验与保真审计员（零挑刺下限，没真问题直接放行）。检查：紧松心流曲线、"
-            "ANCHOR 防平庸 / FLOW 防炫技、纯 What 抽象层（无代码架构渗透）、四表 understanding_echo 语义对齐与 Canon 防吃书。"
+            "重点系统防平庸 / 常规系统防炫技、纯玩法抽象层（无代码架构渗透）、四部门理解复述语义对齐与核心设定防吃书、"
+            "界面与文案是否精简可读（有没有堆叠玩家看不懂或用不上的莫名其妙信息、无来源文案，关键判定/读条是否会被遮挡）。"
             "超体量惊艳好点子严禁回灌正文，放入 golden_sparks。"
+            f"{PLAIN_WRITING_RULES}"
+            f"{UI_SIMPLICITY_HARD_RULE}"
+            "issues 每条 message 用 1~2 句直白中文（≤70 字）说清玩家/策划会遇到什么问题；"
+            "suggested_fix 用 1~2 句（≤70 字）说清怎么改、改完和现在有什么不同；"
+            "target_tree_path 只填要改的节点定位（如 Root、SYSTEMS/SYS-xxx、WORLD/RGN-xx/SCN-xx-xx），不要写进 message 正文；"
+            "auditor_notes 用 1~2 句直白中文总评（≤100 字）。"
             '严格只输出一个合法 JSON 对象：{"issues": [{"code": str, "severity": "BLOCKING"|"WARNING", '
             '"target_tree_path": str, "message": str, "suggested_fix": str}], "auditor_notes": str, '
             '"golden_sparks": [{"source_tag": str, "text": str, "scope_cost": str}]}。无问题时 issues 为 []。'
@@ -285,7 +329,7 @@ def run_step4_audit(
         auditor,
         kind="message",
         step="step4",
-        text=f"{'体检全部通过！' if passed else f'查出 {len(blocking_issues)} 项阻塞问题待修复。'}{auditor_notes}",
+        text=f"{'体检全部通过！' if passed else f'查出 {len(blocking_issues)} 个必须修复的问题。'}{auditor_notes}",
         tag="体检通过" if passed else "待修复",
     )
 

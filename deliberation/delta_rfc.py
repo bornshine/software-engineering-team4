@@ -114,7 +114,7 @@ def apply_tier_a_local_delta(
         if sf.system_deliverable.req_id in impacted:
             sf.system_deliverable.business_rules.append(delta_note)
             sf.system_deliverable.acceptance_criteria.append(
-                f"[{sf.system_deliverable.req_id}-AC{len(sf.system_deliverable.acceptance_criteria) + 1}] 已按 {rfc.request_id} 生效：{rfc.requested_delta}"
+                f"[{sf.system_deliverable.req_id}-AC{len(sf.system_deliverable.acceptance_criteria) + 1}][HARD] 已按 {rfc.request_id} 生效：{rfc.requested_delta}"
             )
             reasons[sf.system_deliverable.req_id] = rfc.requested_delta
         for cd in sf.common_deliverables:
@@ -128,7 +128,7 @@ def apply_tier_a_local_delta(
             if d.req_id in impacted:
                 d.deliverable_spec = f"{d.deliverable_spec} {delta_note}"
                 d.acceptance_criteria.append(
-                    f"[{d.req_id}-AC{len(d.acceptance_criteria) + 1}] 已按 {rfc.request_id} 生效：{rfc.requested_delta}"
+                    f"[{d.req_id}-AC{len(d.acceptance_criteria) + 1}][HARD] 已按 {rfc.request_id} 生效：{rfc.requested_delta}"
                 )
                 reasons[d.req_id] = rfc.requested_delta
 

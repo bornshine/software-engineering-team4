@@ -5,6 +5,17 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .adapters.base import AdapterRegistry, AdapterResponse
 from .live_chat import LiveEmitter, safe_emit
+from .plain_language import (
+    EXIT_TYPE_ZH,
+    PITCH_WRITING_RULES,
+    PLAIN_WRITING_RULES,
+    REVIEWER_ROLE_ZH,
+    ROLE_ZH,
+    UI_SIMPLICITY_HARD_RULE,
+    role_zh,
+    short_text,
+    strip_legacy_merge_note,
+)
 from .schemas import (
     AdrEntry,
     BacklogIdea,
@@ -65,7 +76,7 @@ def clamp_pacing_budget(
             s.onboarding_phase = "early"
 
 
-def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Step0Boundary) -> Dict[str, Any]:
+def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundary] = None) -> Dict[str, Any]:
     """清理真实 LLM 返回骨架中的多余字段与轻微结构差异，保证匹配 GameTreeSkeleton(extra='forbid')。"""
     src = raw.get("skeleton") if isinstance(raw.get("skeleton"), dict) and "root" not in raw else raw
     if not isinstance(src, dict):
@@ -111,9 +122,17 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Step0Boundary) -> Dic
             "audio_global_constraints",
         },
     )
-    root.setdefault("commercial_positioning", f"2D 风格化独立切片（{boundary.project_name or boundary.project_id}）")
-    root.setdefault("ten_sec_store_pitch", boundary.seed_idea[:80])
-    root.setdefault("core_experience_promise", boundary.seed_idea[:80])
+    if boundary is not None:
+        root.setdefault(
+            "commercial_positioning",
+            f"2D 风格化独立切片（{boundary.project_name or boundary.project_id}）",
+        )
+        root.setdefault("ten_sec_store_pitch", boundary.seed_idea[:80])
+        root.setdefault("core_experience_promise", boundary.seed_idea[:80])
+    else:
+        root.setdefault("commercial_positioning", "")
+        root.setdefault("ten_sec_store_pitch", "")
+        root.setdefault("core_experience_promise", "")
     if isinstance(root.get("shared_entities"), list):
         root["shared_entities"] = [
             _pick_keys(e, {"entity_id", "name", "role_summary"})
@@ -160,7 +179,7 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Step0Boundary) -> Dic
         "inputs": clean_inputs,
     }
 
-    default_pillar = boundary.lead_pillars[0] if boundary.lead_pillars else "gameplay"
+    default_pillar = boundary.lead_pillars[0] if boundary is not None and boundary.lead_pillars else "gameplay"
     clean_systems: List[Dict[str, Any]] = []
     for idx, s in enumerate(out.get("systems", []), start=1):
         if not isinstance(s, dict):
@@ -303,8 +322,13 @@ def _review_instruction(role: ReviewerRole, boundary: Step0Boundary, skeleton_ve
             else "（当前 narrative_weight_tier=LORE_LIGHT_ATMOSPHERE，严禁硬塞长过场和复杂对话树！）"
         )
     return (
-        f"你是常驻圆桌评委（{role}）{extra_rule}。独立盲审骨架 {skeleton_version}，无真问题直接签 PASS；"
+        f"你是常驻圆桌评委（{role_zh(role)}）{extra_rule}。独立盲审骨架 {skeleton_version}，无真问题直接签 PASS；"
         "有意见必须交带级别和替代方案的结构化修改单。"
+        f"{PLAIN_WRITING_RULES}"
+        f"{UI_SIMPLICITY_HARD_RULE}"
+        "failure_reason 用 1~2 句直白中文（建议 25~70 字）讲清问题与坏结果；"
+        "proposed_alternative 用 1~2 句直白中文（建议 25~90 字）讲清改成什么、改完和现在有什么区别；"
+        "要改哪个节点只填在 target_tree_paths 里，不要把路径或编号写进正文。"
         '严格只输出一个合法 JSON 对象：{"verdict": "PASS"|"PROPOSE_CHANGES", '
         '"proposals": [{"proposal_id": str, "reviewer_role": "' + role + '", '
         '"severity": "HARD_CONSTRAINT"|"DESIGN_SUGGESTION", "target_tree_paths": [str], '
@@ -447,7 +471,10 @@ def emit_reviewer_submission(
             adapter_or_model,
             kind="message",
             step="step2",
-            text=f"我提 {len(sub.proposals)} 条意见：『{p0.failure_reason}』建议改成：{p0.proposed_alternative}",
+            text=(
+                f"我提 {len(sub.proposals)} 条意见。第一条：{short_text(p0.failure_reason, 60)} "
+                f"建议改成：{short_text(p0.proposed_alternative, 80)}"
+            ),
             tag="必须解决" if p0.severity == "HARD_CONSTRAINT" else "优化建议",
         )
 
@@ -532,7 +559,7 @@ def retry_reviewer_review(
         if role not in step2.failed_reviewers:
             step2.failed_reviewers.append(role)
         step2.review_errors[role] = err
-        step2.last_error = f"评审员 {role} 重试失败：{err}"
+        step2.last_error = f"评审员 {role_zh(role)} 重试失败：{err}"
         emit_reviewer_failure(emit, role, adp, err)
         return False, err
 
@@ -631,6 +658,8 @@ def draft_skeleton_and_run_roundtable(
         (
             "你是游戏主策（唯一大脑）。基于 Step 1 锁定概念与第一支柱定调备忘，起草唯一双主干树骨架 v0，"
             "必须包含 Root 四锁、GDD-Mxx 映射、ST_*/EVT_*/IN_* 符号签名表与 onboarding_phase。"
+            f"{PITCH_WRITING_RULES}"
+            f"{UI_SIMPLICITY_HARD_RULE}"
             '严格只输出一个合法 JSON 对象（严禁额外未知字段）：'
             '{"milestone_scope": str, "core_loop_overview": str, '
             '"root": {"commercial_positioning": str, "ten_sec_store_pitch": str, "core_experience_promise": str, '
@@ -730,7 +759,7 @@ def draft_skeleton_and_run_roundtable(
             kind="message",
             step="step2",
             text=(
-                f"本轮有 {len(failed_reviewers)} 位评审员未完成（{'、'.join(failed_reviewers)}）。"
+                f"本轮有 {len(failed_reviewers)} 位评审员未完成（{'、'.join(role_zh(r) for r in failed_reviewers)}）。"
                 "骨架 v0 与其余评审意见已保存，稍后可在评审页单独重试对应评审员。"
             ),
             tag="评审待补全",
@@ -762,7 +791,10 @@ def triage_proposals(
     triage_adp = registry.get("conflict_triage")
     t_resp = triage_adp.invoke(
         "step2_semantic_triage",
-        '你是轻量冲突分拣器。仅阅读各修改单摘要，识别诉求互相矛盾的修改单对（含跨节点语义冲突）。严格只输出一个合法 JSON 对象：{"semantic_conflicts": [{"proposal_ids": [str], "reason": str}]}。',
+        "你是轻量冲突分拣器。仅阅读各修改单摘要，识别诉求互相矛盾的修改单对（含跨节点语义冲突）。"
+        f"{PLAIN_WRITING_RULES}"
+        "reason 用 1 句直白中文（≤50 字）说明双方各想要什么、为什么互相打架，不要出现编号与路径。"
+        '严格只输出一个合法 JSON 对象：{"semantic_conflicts": [{"proposal_ids": [str], "reason": str}]}。',
         {
             "proposals": [
                 {
@@ -797,7 +829,7 @@ def triage_proposals(
                     conflict_groups.append(
                         (
                             {pa.proposal_id, pb.proposal_id},
-                            f"同路径硬红线碰撞：{pa.reviewer_role} vs {pb.reviewer_role}",
+                            f"{role_zh(pa.reviewer_role)}和{role_zh(pb.reviewer_role)}都盯上了同一处设计，但两边要求改法互相冲突",
                         )
                     )
                     already_in_b.update({pa.proposal_id, pb.proposal_id})
@@ -850,14 +882,14 @@ def decide_pile_a_item(
     if prop.severity == "HARD_CONSTRAINT" and action == "REJECT_TO_BACKLOG":
         raise DeliberationError(
             "ERR_HARD_CONSTRAINT_CANNOT_REJECT",
-            f"{proposal_id} 为 HARD_CONSTRAINT 硬红线，主策无权驳回！请采纳或主动升级至堆 B 协商。",
+            "这条是必须解决的硬性红线，不能直接跳过；请选择采纳，或把它转入分歧讨论。",
         )
 
     step2.pile_a_decisions = [d for d in step2.pile_a_decisions if d.proposal_id != proposal_id]
     dec = PileADecision(
         proposal_id=proposal_id,
         action=action,  # type: ignore[arg-type]
-        lead_note=lead_note or ("采纳入改稿清单" if action == "ACCEPT" else "留存灵感池备忘"),
+        lead_note=lead_note or ("采纳并写入下一版方案" if action == "ACCEPT" else "留作以后备选"),
     )
     step2.pile_a_decisions.append(dec)
 
@@ -936,6 +968,12 @@ def resolve_pile_b_conflict(
         "step2_pile_b_resolve",
         (
             "你是堆 B 迷你专场主持人。只针对当前 1 个冲突，按指定出口产出收敛方案。"
+            f"{PLAIN_WRITING_RULES}"
+            "final_decision 用 1~3 句直白中文说清最后怎么定、各方取舍是什么；"
+            "adr_rationale 用 1 句直白中文说明为什么这样定；"
+            "human_ab_options 是给人类导演直接点选的两张卡片：label 用 12~24 字说清选它意味着什么（不要带『方案 A/B』前缀），"
+            "tradeoff 用 1~2 句（≤70 字）说清选它的好处、代价以及和另一个方案的实际区别，"
+            "resulting_decision 用 1~2 句直白中文说清选了它方案会怎么改；所有字段都不要写内部编号、路径与代码符号。"
             '严格只输出一个合法 JSON 对象：{"exit_type": "COMPROMISE_THIRD_WAY"|"PILLAR_WEIGHT_RULING"|"HUMAN_AB_CHOICE", '
             '"rounds_used": 1|2, "final_decision": str, "all_parties_bottom_line_safe": bool, "adr_rationale": str, '
             '"human_ab_options": [{"option_id": "A"|"B", "label": str, "tradeoff": str, "resulting_decision": str}]}。'
@@ -979,6 +1017,148 @@ def resolve_pile_b_conflict(
     return conflict
 
 
+def _build_merge_rewrite_prompt(to_version: str, alignment_feedback: str = "") -> str:
+    feedback_rule = ""
+    if str(alignment_feedback or "").strip():
+        feedback_rule = (
+            "6. 人类导演核对游戏速览时写下了补充说明（见 user_alignment_feedback），"
+            "必须优先把它落实到对应系统/场景/全局规则里，并同步改写 root.ten_sec_store_pitch 与 core_experience_promise，"
+            "让新的游戏速览准确贴合导演的意图。\n"
+        )
+    return (
+        "你是游戏主策划（唯一大脑），现在负责合稿：把圆桌已经拍板的修改建议和分歧裁决，真正落实到唯一的大纲骨架里，"
+        "产出可继续展开的新版本。"
+        f"{PLAIN_WRITING_RULES}"
+        f"{PITCH_WRITING_RULES}"
+        f"{UI_SIMPLICITY_HARD_RULE}"
+        "硬性要求：\n"
+        "1. 只输出一个合法 JSON 对象，顶层与旧骨架保持相同结构与字段名"
+        "（schema_version/version/milestone_scope/pillar_brief/root/core_loop_overview/symbol_registry/systems/world_regions），"
+        "不要增加未定义字段，不要丢掉既有字段。\n"
+        "2. 对每条『已采纳建议』与每条『已确定的分歧裁决』，必须改动对应系统/场景/全局规则/符号表里的实际内容，"
+        "让改完的方案真正体现这些决定；未涉及的节点、字段与措辞尽量保持原样。\n"
+        "3. 需要新增或调整的状态、事件、输入写进 symbol_registry；改系统或场景时同步相关引用。"
+        "除非裁决明确要求，不要删除或新建现有系统与场景节点。\n"
+        "4. 绝对不要把决定记录、采纳日志或『已合稿修订』之类的话追加进 core_loop_overview 或其他正文；"
+        "core_loop_overview 只保留简洁的核心循环描述。\n"
+        f"5. 用户可见的标题与说明保持直白中文；version 固定填 \"{to_version}\"；"
+        "除非决策改变了核心玩法，否则保留精炼好读的 root.ten_sec_store_pitch 与 core_experience_promise。\n"
+        f"{feedback_rule}"
+        "只输出 JSON 对象本身，不要解释。"
+    )
+
+
+def _coerce_merged_skeleton(
+    raw: Any,
+    old: GameTreeSkeleton,
+    to_version: str,
+    boundary: Optional[Step0Boundary],
+) -> GameTreeSkeleton:
+    if not isinstance(raw, dict):
+        raise ValueError("返回内容不是 JSON 对象")
+    src = raw.get("skeleton") if isinstance(raw.get("skeleton"), dict) and "root" not in raw else raw
+    if not isinstance(src, dict) or not isinstance(src.get("root"), dict):
+        raise ValueError("返回内容缺少完整的骨架结构")
+
+    data = dict(src)
+    old_dump = old.model_dump(mode="json")
+    data.setdefault("schema_version", old_dump.get("schema_version", "game_tree_skeleton/v2.1"))
+    data.setdefault("milestone_scope", old_dump.get("milestone_scope", "vertical_slice_act1"))
+    if data.get("pillar_brief") is None:
+        data["pillar_brief"] = old_dump.get("pillar_brief")
+    data.setdefault("core_loop_overview", old_dump.get("core_loop_overview", ""))
+    old_root = old_dump.get("root", {})
+    root_src = data.get("root") if isinstance(data.get("root"), dict) else {}
+    for key, value in old_root.items():
+        if key not in root_src or root_src.get(key) in (None, ""):
+            root_src[key] = value
+    data["root"] = root_src
+    data["version"] = to_version
+
+    clean = _sanitize_skeleton_dict(data, boundary)
+    clean["version"] = to_version
+    clean["core_loop_overview"] = strip_legacy_merge_note(clean.get("core_loop_overview", ""))
+    new_skel = GameTreeSkeleton.model_validate(clean)
+
+    old_sys_ids = {s.sys_id for s in old.systems}
+    old_scene_ids = {leaf.scene_id for reg in old.world_regions for leaf in reg.leaves}
+    new_sys_ids = {s.sys_id for s in new_skel.systems}
+    new_scene_ids = {leaf.scene_id for reg in new_skel.world_regions for leaf in reg.leaves}
+    if new_sys_ids != old_sys_ids or new_scene_ids != old_scene_ids:
+        raise ValueError("合稿结果意外增删了核心系统或关键场景节点")
+    return new_skel
+
+
+def _revise_skeleton_with_lead(
+    old_skeleton: GameTreeSkeleton,
+    *,
+    to_version: str,
+    accepted_proposals: List[ChangeProposalItem],
+    conflicts: List[ConflictItem],
+    registry: AdapterRegistry,
+    boundary: Optional[Step0Boundary],
+    emit: Optional[LiveEmitter],
+    alignment_feedback: str = "",
+) -> GameTreeSkeleton:
+    lead = registry.get("lead_designer")
+    safe_emit(
+        emit,
+        "lead_designer",
+        lead,
+        kind="typing",
+        step="step2",
+        text="正在把大家拍板的修改真正写进大纲，产出新版方案…",
+    )
+    payload = {
+        "from_version": old_skeleton.version,
+        "to_version": to_version,
+        "skeleton": old_skeleton.model_dump(mode="json"),
+        "user_alignment_feedback": str(alignment_feedback or "").strip(),
+        "accepted_proposals": [
+            {
+                "proposal_id": p.proposal_id,
+                "reviewer_name": role_zh(p.reviewer_role),
+                "severity": p.severity,
+                "target_tree_paths": list(p.target_tree_paths),
+                "problem": p.failure_reason,
+                "suggestion": p.proposed_alternative,
+            }
+            for p in accepted_proposals
+        ],
+        "resolved_conflicts": [
+            {
+                "conflict_id": c.conflict_id,
+                "target_tree_paths": list(c.target_tree_paths),
+                "reason": c.triage_reason,
+                "exit_type": c.exit_type,
+                "decision": c.final_decision,
+                "chosen_human_option": c.chosen_human_option,
+                "chosen_human_option_label": next(
+                    (o.label for o in c.human_ab_options if o.option_id == c.chosen_human_option),
+                    "",
+                ),
+            }
+            for c in conflicts
+        ],
+    }
+    resp = lead.invoke(
+        "step2_merge_skeleton",
+        _build_merge_rewrite_prompt(to_version, alignment_feedback),
+        payload,
+        timeout_sec=180,
+        max_attempts=2,
+    )
+    if not resp.ok:
+        raise DeliberationError(
+            "ERR_STEP2_MERGE_REWRITE_FAILED",
+            f"主策划合稿失败：{resp.error_message or '模型未返回有效结果'}",
+        )
+    try:
+        return _coerce_merged_skeleton(resp.payload, old_skeleton, to_version, boundary)
+    except Exception as exc:
+        raise DeliberationError("ERR_STEP2_MERGE_REWRITE_FAILED", f"主策划合稿结果无法使用：{exc}")
+
+
 def merge_and_verify_skeleton(
     step2: Step2State,
     adr_entries: List[AdrEntry],
@@ -986,6 +1166,8 @@ def merge_and_verify_skeleton(
     *,
     max_revisions: int = 2,
     emit: Optional[LiveEmitter] = None,
+    boundary: Optional[Step0Boundary] = None,
+    alignment_feedback: str = "",
 ) -> Tuple[SkeletonDiffReview, bool]:
     """
     Step 2E：主策一次性合稿出 v1（最多 v2）+ $0 自动附带 Root 影响面 → 四方只验 Diff 锁死。
@@ -1000,7 +1182,7 @@ def merge_and_verify_skeleton(
     if missing_roles:
         raise DeliberationError(
             "ERR_STEP2_REVIEW_PENDING",
-            f"圆桌评审尚未完成，缺少评审：{'、'.join(missing_roles)}。请先重试对应评审员。",
+            f"圆桌评审尚未完成，缺少：{'、'.join(role_zh(r) for r in missing_roles)}。请先重试对应评审员。",
             {"missing_reviewers": missing_roles},
         )
 
@@ -1008,10 +1190,18 @@ def merge_and_verify_skeleton(
     decided_a = {d.proposal_id for d in step2.pile_a_decisions}
     pending_a = [p.proposal_id for p in step2.pile_a_proposals if p.proposal_id not in decided_a]
     if pending_a:
-        raise DeliberationError("ERR_STEP2_PILE_A_PENDING", f"堆 A 仍有未批复修改单：{pending_a}")
+        raise DeliberationError(
+            "ERR_STEP2_PILE_A_PENDING",
+            f"还有 {len(pending_a)} 条修改建议没做决定，请先逐条选择采纳、暂不采用或交大家讨论。",
+            {"pending_proposal_ids": pending_a},
+        )
     unresolved_b = [c.conflict_id for c in step2.pile_b_conflicts if c.status != "RESOLVED"]
     if unresolved_b:
-        raise DeliberationError("ERR_STEP2_PILE_B_PENDING", f"堆 B 仍有未收敛冲突：{unresolved_b}")
+        raise DeliberationError(
+            "ERR_STEP2_PILE_B_PENDING",
+            f"还有 {len(unresolved_b)} 处观点分歧没有定下来，请先处理完再合稿。",
+            {"unresolved_conflict_ids": unresolved_b},
+        )
 
     from_ver = step2.current_skeleton.version
     step2.revision_count += 1
@@ -1019,16 +1209,28 @@ def merge_and_verify_skeleton(
 
     changes: List[DiffChangeRecord] = []
     changed_paths: List[str] = []
+    feedback_clean = str(alignment_feedback or "").strip()
+    if feedback_clean:
+        changes.append(
+            DiffChangeRecord(
+                target_tree_paths=["Root"],
+                source_ref="USER-ALIGNMENT",
+                summary=f"按你对游戏速览的补充调整：{short_text(feedback_clean, 96)}",
+            )
+        )
+        changed_paths.append("Root")
     prop_map = {p.proposal_id: p for sub in step2.submissions for p in sub.proposals}
+    accepted_props: List[ChangeProposalItem] = []
 
     for dec in step2.pile_a_decisions:
         if dec.action == "ACCEPT" and dec.proposal_id in prop_map:
             pr = prop_map[dec.proposal_id]
+            accepted_props.append(pr)
             changes.append(
                 DiffChangeRecord(
                     target_tree_paths=list(pr.target_tree_paths),
                     source_ref=pr.proposal_id,
-                    summary=f"[{pr.reviewer_role}] 采纳：{pr.proposed_alternative}",
+                    summary=f"采纳{role_zh(pr.reviewer_role)}的建议：{short_text(pr.proposed_alternative, 96)}",
                 )
             )
             changed_paths.extend(pr.target_tree_paths)
@@ -1046,21 +1248,32 @@ def merge_and_verify_skeleton(
                 )
 
     for conf in step2.pile_b_conflicts:
+        exit_label = EXIT_TYPE_ZH.get(str(conf.exit_type or ""), "已定下方案")
         changes.append(
             DiffChangeRecord(
                 target_tree_paths=list(conf.target_tree_paths),
                 source_ref=conf.conflict_id,
-                summary=f"[{conf.exit_type}] {conf.final_decision}",
+                summary=f"{exit_label}：{short_text(conf.final_decision, 110)}",
             )
         )
         changed_paths.extend(conf.target_tree_paths)
 
-    # 合稿产出新版本骨架
-    new_skel = step2.current_skeleton.model_copy(deep=True)
-    new_skel.version = to_ver
-    if changes:
-        note_line = "；".join(c.summary for c in changes[:2])
-        new_skel.core_loop_overview = f"{new_skel.core_loop_overview}（已合稿修订：{note_line}）"
+    # 合稿产出新版本骨架：主策按已拍板的建议与分歧裁决真正重写对应节点，而不是只记日志
+    if accepted_props or step2.pile_b_conflicts or feedback_clean:
+        new_skel = _revise_skeleton_with_lead(
+            step2.current_skeleton,
+            to_version=to_ver,
+            accepted_proposals=accepted_props,
+            conflicts=list(step2.pile_b_conflicts),
+            registry=registry,
+            boundary=boundary,
+            emit=emit,
+            alignment_feedback=feedback_clean,
+        )
+    else:
+        new_skel = step2.current_skeleton.model_copy(deep=True)
+        new_skel.version = to_ver
+        new_skel.core_loop_overview = strip_legacy_merge_note(new_skel.core_loop_overview)
 
     blast_radius = compute_blast_radius(new_skel, list(dict.fromkeys(changed_paths)))
     safe_emit(
@@ -1081,7 +1294,10 @@ def merge_and_verify_skeleton(
         adp = registry.get(f"reviewer:{role}")
         resp = adp.invoke(
             "step2_verify_diff",
-            '你只需阅读骨架 Diff 与 Root 影响面摘要，回答确定性是非题：硬红线修好了吗？有没有引发新副作用？严格只输出一个合法 JSON 对象：{"verdict": "OK"|"NEW_CONFLICT"|"HARD_CONSTRAINT_UNFIXED", "note": str}。',
+            "你只需阅读本轮大纲改动清单与影响面摘要，回答确定性是非题：之前提的硬性问题改好了吗？有没有引发新副作用？"
+            f"{PLAIN_WRITING_RULES}"
+            "note 用 1 句直白中文（≤40 字）说明结论。"
+            '严格只输出一个合法 JSON 对象：{"verdict": "OK"|"NEW_CONFLICT"|"HARD_CONSTRAINT_UNFIXED", "note": str}。',
             {
                 "reviewer_role": role,
                 "from_version": from_ver,
@@ -1113,7 +1329,7 @@ def merge_and_verify_skeleton(
                 registry.get(f"reviewer:{role}"),
                 kind="message",
                 step="step2",
-                text=(f"改动复核确认无副作用，通过 OK。{note}".strip() if v == "OK" else f"复核发现问题：{note or v}"),
+                text=(f"改动复核确认没问题，通过。{note}".strip() if v == "OK" else f"复核发现问题：{note or '仍有隐患'}"),
                 tag="OK" if v == "OK" else "异议",
             )
 
@@ -1139,26 +1355,27 @@ def merge_and_verify_skeleton(
     if step2.revision_count >= max_revisions:
         next_idx = len(step2.pile_b_conflicts) + 1
         bad_roles = [r for r, v in verdicts.items() if v != "OK"]
+        bad_names = "、".join(role_zh(r) for r in bad_roles)
         step2.pile_b_conflicts.append(
             ConflictItem(
                 conflict_id=f"CONF-{next_idx:02d}",
                 target_tree_paths=list(dict.fromkeys(changed_paths)) or ["Root"],
                 involved_roles=["lead_designer", *bad_roles],
                 competing_proposals=[],
-                triage_reason=f"骨架已达 v{max_revisions} 修订上限但 {bad_roles} 仍有未解红线，触发人类终审逃生阀。",
+                triage_reason=f"方案已经改了两轮，但{bad_names or '评委'}还觉得有硬性问题没解决，需要你最后拍板。",
                 status="AWAITING_HUMAN_AB",
                 exit_type="HUMAN_AB_CHOICE",
                 human_ab_options=[
                     HumanABOption(
                         option_id="A",
-                        label="方案 A · 裁剪争议范围保红线安全",
-                        tradeoff="缩减该分支体量以确保 100% 满足全部硬红线。",
+                        label="缩小争议内容的范围，先保证硬性要求全部满足",
+                        tradeoff="方案更稳、硬性问题清零，代价是这块内容的体量或表现力会缩水。",
                         resulting_decision="裁剪存在副作用的边缘分支，锁定剩余安全骨架冻结。",
                     ),
                     HumanABOption(
                         option_id="B",
-                        label="方案 B · 维持体验主张并显式豁免降级",
-                        tradeoff="保留原定体验钩子，将受影响表现资产降级为极简差分。",
+                        label="保住原定体验，把受影响的部分降级为简单实现",
+                        tradeoff="核心体验钩子保留，代价是受影响的表现资产统一降为极简版本。",
                         resulting_decision="保留体验主张并将受影响资产统一降级为极简复用差分，写入 ADR 冻结。",
                     ),
                 ],

@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from .adapters.base import AdapterRegistry, build_adapter_registry
 from .delta_rfc import apply_tier_a_local_delta, bump_spec_version, compute_deterministic_diff_summary
 from .live_chat import LiveEmitter, safe_emit, synthesize_discussion_from_session
+from .plain_language import build_reader_payload, humanize_text, short_text
 from .runtime_config import load_angle_deck, load_pillar_angle_decks
 from .schemas import (
     CanonFactEntry,
@@ -25,6 +26,7 @@ from .schemas import (
     FusionCheckResult,
     PillarIdeationState,
     PillarName,
+    PitchAlignment,
     Step0FormInput,
     Step0Boundary,
     AuditIssue,
@@ -466,7 +468,15 @@ class DeliberationEngine:
     def get_discussion_history(self, project_id: str) -> List[Dict[str, Any]]:
         persisted = self.store.read_discussion_chat(project_id)
         if persisted:
-            return persisted
+            sess = self.get_session(project_id)
+            reader = build_reader_payload(sess)
+            out: List[Dict[str, Any]] = []
+            for msg in persisted:
+                item = dict(msg)
+                if isinstance(item.get("text"), str):
+                    item["text"] = humanize_text(item["text"], reader=reader)
+                out.append(item)
+            return out
         sess = self.get_session(project_id)
         return synthesize_discussion_from_session(sess)
 
@@ -1599,6 +1609,59 @@ class DeliberationEngine:
     # ------------------------------------------------------------------
     # Step 2 · 堆 A 单步批复 / 堆 B 专场与人类 A/B 裁决 / 2E 合稿验 Diff
     # ------------------------------------------------------------------
+    def step2_set_pitch_alignment(
+        self,
+        project_id: str,
+        *,
+        action: str = "confirm",
+        feedback: str = "",
+    ) -> DeliberationSession:
+        """人类导演核对「游戏速览」短简介：确认理解一致，或补充哪里和预想不同。"""
+        with self._lock:
+            session = self.get_session(project_id)
+            if session.step2.current_skeleton is None and session.step2.frozen_skeleton is None:
+                raise DeliberationError("ERR_STEP2_NO_SKELETON", "方案大纲尚未起草，暂时无法核对游戏速览。")
+            act = str(action or "confirm").strip().lower()
+            note = str(feedback or "").strip()
+            if len(note) > 600:
+                raise DeliberationError(
+                    "ERR_ALIGNMENT_FEEDBACK_TOO_LONG",
+                    "补充说明请控制在 600 字以内，方便主策划准确理解。",
+                )
+            if act == "confirm":
+                session.pitch_alignment = PitchAlignment(
+                    status="CONFIRMED",
+                    feedback=note,
+                    updated_at=utc_now_iso(),
+                )
+            elif act == "feedback":
+                if not note:
+                    raise DeliberationError("ERR_ALIGNMENT_FEEDBACK_EMPTY", "请先写下哪里和你想的不一样。")
+                if session.step2.frozen_skeleton is not None:
+                    raise DeliberationError(
+                        "ERR_ALIGNMENT_LOCKED",
+                        "方案已锁定，无法再按补充重写大纲；如需调整，请在定稿页使用「局部修改出新版」。",
+                    )
+                session.pitch_alignment = PitchAlignment(
+                    status="NEEDS_ADJUSTMENT",
+                    feedback=note,
+                    updated_at=utc_now_iso(),
+                )
+            elif act == "reset":
+                session.pitch_alignment = PitchAlignment(status="PENDING", feedback="", updated_at=utc_now_iso())
+            else:
+                raise DeliberationError(
+                    "ERR_ALIGNMENT_ACTION_INVALID",
+                    "未知的对齐操作，仅支持 confirm / feedback / reset。",
+                )
+            self._append_event(
+                session,
+                "STEP2_PITCH_ALIGNMENT_UPDATED",
+                payload=session.pitch_alignment.model_dump(mode="json"),
+            )
+            self._save_session(session)
+            return session
+
     def step2_decide_pile_a(
         self,
         project_id: str,
@@ -1685,6 +1748,14 @@ class DeliberationEngine:
                 base_token = self._session_token(session)
                 step2_snapshot = session.step2.model_copy(deep=True)
                 adr_snapshot = [a.model_copy(deep=True) for a in session.adr_entries]
+                boundary_snapshot = session.boundary.model_copy(deep=True) if session.boundary else None
+                old_align = session.pitch_alignment.model_copy(deep=True)
+                old_pitch = (
+                    str(session.step2.current_skeleton.root.ten_sec_store_pitch or "")
+                    if session.step2.current_skeleton is not None
+                    else ""
+                )
+                alignment_feedback = old_align.feedback if old_align.status == "NEEDS_ADJUSTMENT" else ""
             # 锁外执行合稿 + 四方复核模型调用（传入副本，失败时不污染磁盘状态）
             try:
                 diff_rev, frozen = merge_and_verify_skeleton(
@@ -1693,6 +1764,8 @@ class DeliberationEngine:
                     self.registry,
                     max_revisions=max_rev,
                     emit=emit,
+                    boundary=boundary_snapshot,
+                    alignment_feedback=alignment_feedback,
                 )
             except Exception as exc:
                 code = str(getattr(exc, "code", "ERR_STEP2_MERGE_FAILED") or "ERR_STEP2_MERGE_FAILED")
@@ -1722,6 +1795,24 @@ class DeliberationEngine:
                 self._require_unchanged(session, base_token, project_id)
                 session.step2 = step2_snapshot
                 session.adr_entries = adr_snapshot
+                new_pitch = (
+                    str(session.step2.current_skeleton.root.ten_sec_store_pitch or "")
+                    if session.step2.current_skeleton is not None
+                    else ""
+                )
+                if old_align.status == "NEEDS_ADJUSTMENT" or (
+                    old_align.status == "CONFIRMED" and new_pitch != old_pitch
+                ):
+                    session.pitch_alignment = PitchAlignment(
+                        status="PENDING",
+                        feedback="",
+                        updated_at=utc_now_iso(),
+                    )
+                    self._append_event(
+                        session,
+                        "STEP2_PITCH_ALIGNMENT_UPDATED",
+                        payload=session.pitch_alignment.model_dump(mode="json"),
+                    )
                 if frozen:
                     session.stage = DeliberationStage.STEP2_FROZEN
                 else:

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List, Optional
 
+from .plain_language import build_reader_payload, humanize_text, short_text
+
 LiveEmitter = Callable[[Dict[str, Any]], None]
 
 SPEAKER_META: Dict[str, Dict[str, str]] = {
@@ -74,8 +76,18 @@ def safe_emit(
 def synthesize_discussion_from_session(session: Any) -> List[Dict[str, Any]]:
     """当历史项目缺少实时聊天记录时，从会话真实产物还原「AI 圆桌群聊」脚本以供复现播放。"""
     msgs: List[Dict[str, Any]] = []
+    reader = build_reader_payload(session)
 
-    def _add(role_key: str, step: str, text: str, *, kind: str = "message", tag: str = "", model: str = "") -> None:
+    def _add(
+        role_key: str,
+        step: str,
+        text: str,
+        *,
+        kind: str = "message",
+        tag: str = "",
+        model: str = "",
+        limit: int = 1200,
+    ) -> None:
         meta = SPEAKER_META.get(role_key, {"name": role_key, "suit": "✦"})
         msgs.append(
             {
@@ -86,7 +98,7 @@ def synthesize_discussion_from_session(session: Any) -> List[Dict[str, Any]]:
                 "speaker_name": meta["name"],
                 "suit": meta["suit"],
                 "model": model,
-                "text": text,
+                "text": short_text(humanize_text(text, reader=reader), limit),
                 "tag": tag,
             }
         )
@@ -139,7 +151,7 @@ def synthesize_discussion_from_session(session: Any) -> List[Dict[str, Any]]:
             _add(
                 r_key,
                 "step2",
-                f"提出 {len(sub.proposals)} 条意见：『{p0.failure_reason}』建议：{p0.proposed_alternative}",
+                f"我提了 {len(sub.proposals)} 条意见。第一条：{p0.failure_reason} 建议改成：{p0.proposed_alternative}",
                 tag="必须解决" if p0.severity == "HARD_CONSTRAINT" else "优化建议",
             )
     for conf in s2.pile_b_conflicts or []:

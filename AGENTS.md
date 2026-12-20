@@ -59,7 +59,8 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
 **整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
 
 核心契约（改代码前先理解，细节见 `docs/12_20_l2_l3_audit_remediation.md`、
-`docs/l3_release_hard_gate.md`）：
+`docs/l3_release_hard_gate.md`；下一阶段验收契约分层见
+`docs/12_20_l1_l2_l3_acceptance_contract.md`）：
 
 - **单一事实源**：计划、场景、产物身份、完成定义只有一个依据；
 `acceptance_basis`（v2）绑定逐任务 AC、检查注册表与阈值、批准场景、组规则、
@@ -91,14 +92,22 @@ TG-INTEG-RUNTIME 联调组等 M05；QA-FINAL 未跑通，未 RELEASED。
 游戏 `one-click-door-godot` 尚不能交付试玩。168 轮实证沉淀的待修复项见
 `docs/12_20_repair_list_for_codex.md`（P0 挡 RELEASED 项在前）。
 - **审计整改**（`docs/12_20_l2_l3_remaining_audit.md` → `docs/12_20_l2_l3_audit_remediation.md`）：
-P0（完成权威回写、acceptance_basis、expected_groups、场景单一来源、reject 回执）与
-P1（QA-FINAL 状态同步与 HTTP 422 失败语义、最终 QA 上下文绑定、默认 execution owner E2E、
-L3-11 前端 202 异步作业轮询）及 **L3-10**（429/连接错误/0内容超时/400 参数兼容重建不计入
-`billable_calls`、`served_model` 真实模型溯源、在途换模型锁 `roster_locked_inflight` 与强制审计）
-均已在代码与单测层面闭环；同时修复了 Windows `cmd.exe` 下 Godot CLI 优先级静默跳过 bug 与
-`TotalMerger.accept_total` 扩展字段读取异常。**仍未完成**：单链证明
-（`tests/test_single_chain_release_e2e.py`）模型层仍是确定性桩，机制通 ≠ 真模型能收敛；
-L3-11 异步作业跨进程重启持久化未做；真实付费 API 全链路尚未完成收敛发布。
+  P0（完成权威回写、acceptance_basis、expected_groups、场景单一来源、reject 回执）与
+  P1（QA-FINAL 状态同步与 HTTP 422 失败语义、最终 QA 上下文绑定、默认 execution owner E2E、
+  L3-11 前端 202 异步作业轮询）及 **L3-10**（429/连接错误/0内容超时/400 参数兼容重建不计入
+  `billable_calls`、`served_model` 真实模型溯源、在途换模型锁 `roster_locked_inflight` 与强制审计）
+  均已在代码与单测层面闭环；同时修复了 Windows `cmd.exe` 下 Godot CLI 优先级静默跳过 bug 与
+  `TotalMerger.accept_total` 扩展字段读取异常。**仍未完成**：单链证明
+  （`tests/test_single_chain_release_e2e.py`）模型层仍是确定性桩，机制通 ≠ 真模型能收敛；
+  L3-11 异步作业跨进程重启持久化未做；真实付费 API 全链路尚未完成收敛发布。
+- **L1 讨论层更新（2026-12-20，本轮提交）**：
+  - 游戏速览对齐：Step 2/Step 5 展示 10 秒卖点、核心体验承诺与核心循环，提供「确认 / 有出入补充」，补充会带入下一次合稿；评审建议、堆 B 分歧、体检问题与抽屉文案人话化，UI 清理内部编号。
+  - 需求与对话可读：Step 3 / Step 5 新增「具体要求（N 条）」弹层，可按程序/叙事/美术/音频及「UI / 可读性」筛选并关键词搜索，展开看完整要求与验收标准，切部门显示该工种理解与反例；讨论实况全文不截断、按步骤分段并人话化。
+  - 文案补齐：Step 3 新增 **3B+ 文案填充**，在系统（玩法/代码）与美术/音频需求定稿后由叙事文案主笔产出全局角色名册与每个场景的短对白、旁白/简报、界面提示文案（按现有 narrative 需求表格式并入；即使 `needs.narrative=false` 或 `LORE_LIGHT` 也产出极短文案，不写长对话树）。
+  - 验收意图输出：`acceptance_criteria` 语义改为交给 L2 翻译的验收意图，强制 `[HARD]` / `[TARGET range=min~max]` / `[ADVISORY]` 强度标记，历史无标签按 `[HARD]` 兜底；提示词、文案生成、Delta RFC、mock 与交接契约文档同步。新增 `tests/test_l1_plain_language.py`、`tests/test_l1_copywriting.py`、`tests/test_l1_acceptance_intent.py`，相关 L1 回归通过。
+  - UI 精简硬性规定：`UI_SIMPLICITY_HARD_RULE` 写入 Step 2 主策起草/合稿/评审、Step 3 各工种/场景节拍/文案提示词及文案验收标准、Step 4 体验体检——玩家可见界面只留当下判断/行动必需的最小信息，同一屏只突出一个行动焦点，能用图标/形状/短词说清就不写长句，严禁堆砌装饰性文字、设定解说、重复提示、内部代号、占位词和玩家看不懂或用不上的「莫名其妙信息」；任何新增 HUD/弹层/提示/文案必须说明何时出现/看到后做什么/何时消失；前摇读条、关键判定与交互热区永不被遮挡；同一时间只教一个新操作/新概念；每个界面/场景须给信息预算（同屏元素数、文字行数/字数上限）并写成可验收标准。交接契约与 L1 规格文档同步为硬禁令。
+- **下一阶段任务：L1→L2→L3 验收契约分层与动态调标**（设计约定与实现清单见 `docs/12_20_l1_l2_l3_acceptance_contract.md`）：
+  L1 只输出带强度标签的验收意图；L2 把 L1 意图编译成带源文溯源的 `acceptance_contract`，替换当前 `se_contracts/context.py` 将 L1 AC 直接透传为任务验收标准的做法，并与场景/检查注册表/阈值一起冻进新版 `acceptance_basis`，独立 QA 按契约验收；L3 只按当前契约生产与举证，遇标准问题只能提交带证据包的 `criteria_change_request`，不得改契约/场景或自批。**L2 在 L1 预授权包络内（澄清/收紧、等价测量替换、`[TARGET range=..]` 范围内任务级微调，且不触碰 HARD/发布硬门/必做范围与覆盖、自动批准次数不超上限）可自主批准，无需人类逐次知情或审批；但必须显式启用策略、经 0-Token 包络校验、全程留痕（`auto_approver` 不得冒充人工）并在发布报告展示验收保真摘要，人类可事后审计/撤回。** 超出包络（放宽/删项/降硬指标/超范围）必须人类审批；只有 L3 反复失败且证据表明确属 L1 意图矛盾或不可实现时，才由 L2 走 Delta RFC 修改 L1。当前进度：L1 验收意图标记已完成；L2 契约编译、L3 CCR 协议、自主包络策略与 L1 回流联动待实现。
 - **全量回归与 UI 现状**：
   - `python tools/test_gate.py full --jobs 8` 已由旧基线 `10F / 12E` 清零至 **`91 / 91` 模块全过（`923 ran / 14 skipped / 0 failures / 0 errors`）**（14 项跳过均为本机缺失外部夹具/Godot MCP 等环境项，未弱化任何门禁）；
   - 前端断言测试通过（`node tests/ui_truth_frontend.test.mjs`、`node tests/test_arch_viz_frontend.mjs` 641 项）；

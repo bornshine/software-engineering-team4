@@ -575,6 +575,16 @@ class DirectorSignoff(BaseModel):
     note: str = ""
 
 
+class PitchAlignment(BaseModel):
+    """人类导演对「游戏速览」短简介的核对状态：先对信息，再继续细审。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["PENDING", "CONFIRMED", "NEEDS_ADJUSTMENT"] = "PENDING"
+    feedback: str = ""
+    updated_at: str = ""
+
+
 class DeltaRfcInput(BaseModel):
     """兼容 Layer 2 导出的 change_request.yaml。"""
 
@@ -627,6 +637,7 @@ class DeliberationSession(BaseModel):
     backlog_ideas: List[BacklogIdea] = Field(default_factory=list)
 
     signoff: DirectorSignoff = Field(default_factory=DirectorSignoff)
+    pitch_alignment: PitchAlignment = Field(default_factory=PitchAlignment)
     frozen_handoff_dir: Optional[str] = None
     frozen_canonical_sha256: Optional[str] = None
     last_diff_summary: Optional[Dict[str, Any]] = None

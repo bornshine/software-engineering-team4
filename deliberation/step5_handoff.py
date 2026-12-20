@@ -68,6 +68,7 @@ def build_director_review_summary(session: DeliberationSession) -> Dict[str, Any
         "commercial_positioning": skel.root.commercial_positioning if skel else "",
         "ten_sec_store_pitch": skel.root.ten_sec_store_pitch if skel else "",
         "core_experience_promise": skel.root.core_experience_promise if skel else "",
+        "pitch_alignment": session.pitch_alignment.model_dump(mode="json"),
         "understanding_echoes": {
             k: v.model_dump(mode="json") for k, v in session.step3.understanding_echoes.items()
         },

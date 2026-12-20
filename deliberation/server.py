@@ -173,10 +173,13 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
             engine.store.unsubscribe_live(channel, q)
 
     def _session_response(self, engine: DeliberationEngine, project_id: str) -> Dict[str, Any]:
+        from .plain_language import build_reader_payload
+
         sess = engine.get_session(project_id)
         return {
             "session": sess.model_dump(mode="json"),
             "director_review": engine.step5_get_review(project_id),
+            "reader": build_reader_payload(sess),
         }
 
     def do_GET(self) -> None:
@@ -408,6 +411,16 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                     proposal_id=str(body.get("proposal_id", "")),
                     action=str(body.get("action", "ACCEPT")),
                     lead_note=str(body.get("lead_note", "")),
+                )
+                self._send_json(200, self._session_response(engine, sess.project_id))
+                return
+
+            m = re.match(r"^/api/projects/([^/]+)/alignment$", path)
+            if m:
+                sess = engine.step2_set_pitch_alignment(
+                    m.group(1),
+                    action=str(body.get("action", "confirm")),
+                    feedback=str(body.get("feedback", "")),
                 )
                 self._send_json(200, self._session_response(engine, sess.project_id))
                 return
