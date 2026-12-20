@@ -36,6 +36,26 @@ L2 建图通过，L3 派单生产中（见第 3 节）。尚未 RELEASED，游�
 QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-protocol/v2`
 （HMAC-SHA256 + 内容寻址 ArtifactBlobStore，spool 共享目录或 HTTP 桥）。
 
+### 2.1 编排器（L2）内置 Agent 与确定性子系统
+
+> **维护要求**：每次修改编排器架构、Agent 角色/提示词/路由、门禁与验收策略、L2↔L3 协议或拓扑可视化并验证通过后，**必须同步更新本节与第 3 节现状**。
+
+L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`），当前仅内置 **2 个独立 LLM Agent 角色**（在 Studio「动态模型中心」独立槽位托管、可零重启热切换，严禁与 L3 生产模型混用），其余调度、建图、CPM、Git 沙箱与 L1 机械检查均为确定性 0-Token 引擎：
+
+1. **DAG 架构师（`ROLE_DAG_ARCHITECT` / 槽位 `orch::ROLE_DAG_ARCHITECT`）**
+   - **模块**：`orchestrator/architecture_planner.py`、`architecture_compiler.py`、`architect_registry.py`、`architecture_backfill.py`、`pilot_profile.py`
+   - **配置与接口**：`orchestrator_runtime.yaml` → `dag_architect`（持久化 `_architect_settings.json`）；`GET/POST /api/settings/architect-model` 与 `/test`；支持 HTTP API 与本地 CLI（`CliArchitectClient`）。
+   - **职责与护栏**：将第一层冻结 `HandoffBundle` 拆解为模块化架构方案（`modules` × 微步骤 × `cross_links` / `arbitration` × `XINTEG` 联调检查点 × `risks` 风险与缓解措施 × 可选 R-02 `pilot_profile`）。不合规输出自动修复（默认 2 轮），仍失败则确定性回退并在 `architecture_plan.json.meta` 记 `fallback_reason`；旧项目回填视图严格标 `backfill: true, executable: false`（只读诊断）；R-02 垂直切片扩面闸门由 `pilot_gate: auto` 强制执行，LLM 不可自行关闭。
+2. **独立 QA 与验收场景审阅员（`ROLE_QA_INTEG` / 槽位 `orch::ROLE_QA_INTEG`）**
+   - **模块**：`orchestrator/verifier/qa_client.py`、`level2_qa.py`（下沉至 `se_contracts/level2_qa.py`）、`scenario_runner.py`（下沉至 `se_contracts/scenario_runner.py`）
+   - **配置与接口**：`orchestrator_runtime.yaml` → `qa_verifier`（持久化 `_qa_settings.json`）；`GET/POST /api/settings/qa-model` 与 `/test`；支持多模态 `vision: true` 与 `fallback_model` 降级（硬上限 `timeout_sec <= 180s`、`max_attempts <= 4`）。
+   - **职责与护栏**：贯彻「作者不验自己」双盲独立——（a）锁外异步编写只读 `scenario/v1` 验收场景（L2-2）；（b）基于完整清单、真实文件摘录、视觉图与契约证据独立评审（L2-4），判 `REQUIREMENT_DEFECT` 强制逐字引用原需求触发 G3 变更单，避免甩锅死循环；支持 R-04 绑定提示词/规则/上下文/运行时版本的缓存复用与溯源审计。
+3. **编排器 0-Token 确定性核心子系统**
+   - **接入安检**：`handoff_loader.py`、`contract_validator.py`（规范化 SHA-256、兼容 v1.0~v1.2、物理隔离 `ideas_backlog.md`）。
+   - **建图排期与减重**：`dag_builder.py`（Kahn 判环）、`estimator.py`、`cpm.py`（关键路径与 4 级优先级）、`tech_bootstrap.py`（`ST_*/EVT_*/IN_*` 契约与独占写域）、`descoping.py`（`Q3→Q0` 减重与核心保护）。
+   - **调度/收敛/升版**：`engine.py`、`project_fsm.py`（7 态与 G1~G4 门禁）、`job_runner.py`、`budget_guard.py`、`context_packer.py`（L2-5 契约 ID 白名单与内部符号分离）、`delta_reconciler.py`（L2-6 返工上限/停滞检测/`QA_FAILED` 终态/Delta RFC 精确复用）、`change_request.py`。
+   - **沙箱 Git / L1 校验 / 协议桥 / 可视化**：`git_sandbox.py`、`workspace_manager.py`、`harness_bootstrap.py`、`verifier/level1.py`、`check_registry.py`、`deliverable_audit.py`、`e1_planner.py`、`e8_receiver.py`、`delegation_contract.py`、`execution_channel.py`、`integration_contract.py`、`topology.py`（只读拓扑与 `arch.risks` 风险文本格式化）、`server.py`。
+
 **整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
 
 核心契约（改代码前先理解，细节见 `docs/12_20_l2_l3_audit_remediation.md`、
@@ -69,15 +89,18 @@ TG-M03、TG-M04、TG-M06），卡 **TG-M05**（SYS-002 按压时长逻辑与美�
 L2 QA 收敛中）；TG-INTEG-RUNTIME 联调组未派；QA-FINAL 未跑，未 RELEASED。
 游戏 `one-click-door-godot` 尚不能交付试玩。
 - **审计整改**（`docs/12_20_l2_l3_remaining_audit.md` → `docs/12_20_l2_l3_audit_remediation.md`）：
-P0（完成权威回写、acceptance_basis、expected_groups、场景单一来源、reject 回执）
-基本闭环；P1（QA-FINAL 状态同步、最终 QA 上下文绑定、默认 execution owner E2E）
-部分完成——单链证明（`tests/test_single_chain_release_e2e.py`）模型层是确定性桩，
-机制通 ≠ 真模型能收敛；**L3-10 预算公平未做**（失败计费、重试预算、roster
-版本审批待定）；L3-11 autorun 异步已做进程内 202，跨重启持久化未做。
-- **全量回归基线不干净**：`python tools/test_gate.py full --jobs 8` 在干净
-`586b1e3` 上为 907 项 / 10 failures / 12 errors / 12 skipped；整合后 913 项，
-失败集为基线真子集、无新增红灯。改代码后至少跑相关定向测试，
-并确认失败集不扩大。
+P0（完成权威回写、acceptance_basis、expected_groups、场景单一来源、reject 回执）与
+P1（QA-FINAL 状态同步与 HTTP 422 失败语义、最终 QA 上下文绑定、默认 execution owner E2E、
+L3-11 前端 202 异步作业轮询）及 **L3-10**（429/连接错误/0内容超时/400 参数兼容重建不计入
+`billable_calls`、`served_model` 真实模型溯源、在途换模型锁 `roster_locked_inflight` 与强制审计）
+均已在代码与单测层面闭环；同时修复了 Windows `cmd.exe` 下 Godot CLI 优先级静默跳过 bug 与
+`TotalMerger.accept_total` 扩展字段读取异常。**仍未完成**：单链证明
+（`tests/test_single_chain_release_e2e.py`）模型层仍是确定性桩，机制通 ≠ 真模型能收敛；
+L3-11 异步作业跨进程重启持久化未做；真实付费 API 全链路尚未完成收敛发布。
+- **全量回归与 UI 现状**：
+  - `python tools/test_gate.py full --jobs 8` 已由旧基线 `10F / 12E` 清零至 **`91 / 91` 模块全过（`923 ran / 14 skipped / 0 failures / 0 errors`）**（14 项跳过均为本机缺失外部夹具/Godot MCP 等环境项，未弱化任何门禁）；
+  - 前端断言测试通过（`node tests/ui_truth_frontend.test.mjs`、`node tests/test_arch_viz_frontend.mjs` 641 项）；
+  - L3 执行控制台、执行实时大屏（`frontend/screen.html`）、L2 拓扑/泳道与 Studio 顶栏已完成 Quiet Card Table 暗色体系美化与 `arch.risks` 字典可读化，经 `1440×900` / `786×900` 实机浏览器复验零控制台报错。
 
 ## 4. 协作规矩
 
@@ -126,7 +149,8 @@ python studio_app.py --mock --demo-seed --execution-url http://127.0.0.1:8081 --
 各层模型配置见 README「模型配置彻底分层」一节。
 - 测试：`python -m unittest discover -s tests -v`（全量）；
 全量门禁对照：`python tools/test_gate.py full --jobs 8`；
-定向示例：`python -m unittest tests.test_single_chain_release_e2e -v`。
+前端契约与拓扑断言：`node tests/ui_truth_frontend.test.mjs`、`node tests/test_arch_viz_frontend.mjs`；
+定向示例：`python -m unittest tests.test_single_chain_release_e2e tests.test_l310_budget_and_roster -v`。
 - 真跑全链路：L1 冻结 handoff → L2 建图派单（首次派发先走 G2 场景审批）→
 L3 按组生产合流 → 联调组 → declare_complete → QA-FINAL（真实入口）→
 发布硬门 → RELEASED。发布合同配置见 `docs/l3_release_hard_gate.md`
@@ -159,5 +183,6 @@ root 环境跑 Chrome 需 `--no-sandbox`。配置/浏览器缺失会阻止正式
 Godot 正式发布限制继续生效，真实入口证据齐备前只出内部构建。
 - **引擎生成件归属**：Godot 生成的 `.godot/`、`.import`、`.uid` 等文件
 在合流归因时须按生成件处理，否则发布证据校验会报无归因候选变更。
-- **预算预留**：预算上限/预留会卡派单且打回不释放，调预算前先确认
-是真超支还是预留口径问题（L3-10 未做，见第 3 节）。
+- **预算预留与重试计费**：L3-10 已落地非计费重试统计（429/超时/连接错误不扣 `calls_used`）、
+`served_model` 真实模型记录与在途换模型锁（`tests/test_l310_budget_and_roster.py`）；
+但真实付费 API 并发压测下的预算预留释放仍待实机联调验证，调预算前先核对 `non_billable_calls` 与预留口径。

@@ -4026,7 +4026,29 @@ function normalizeArchitecture(topologyMeta, sessionData) {
     project_id: archStr(raw.project_id, ""),
     spec_version: archStr(raw.spec_version, ""),
     fallback_reason: raw.fallback_reason ? String(raw.fallback_reason) : null,
-    risks: archArr(raw.risks).map(String),
+    risks: archArr(raw.risks)
+      .map((item) => {
+        if (item && typeof item === "object") {
+          const summary = String(item.summary || item.risk || item.title || item.description || item.text || "").trim();
+          const mitigation = String(item.mitigation || item.action || item.workaround || "").trim();
+          if (summary && mitigation) return `${summary}（缓解：${mitigation}）`;
+          if (summary) return summary;
+          if (mitigation) return `缓解：${mitigation}`;
+          return Object.entries(item)
+            .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
+            .map(([k, v]) => `${k}: ${v}`)
+            .join(" · ");
+        }
+        const s = String(item ?? "").trim();
+        if (s.startsWith("{") && s.endsWith("}")) {
+          const mSum = s.match(/['"](?:summary|risk|title|description)['"]\s*:\s*['"]([^'"]+)['"]/);
+          const mMit = s.match(/['"](?:mitigation|action|workaround)['"]\s*:\s*['"]([^'"]+)['"]/);
+          if (mSum && mMit) return `${mSum[1]}（缓解：${mMit[1]}）`;
+          if (mSum) return mSum[1];
+        }
+        return s;
+      })
+      .filter(Boolean),
     modules,
     unassigned,
     xintegr,

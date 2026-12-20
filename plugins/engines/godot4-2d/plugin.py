@@ -897,7 +897,12 @@ def _harness_commands(godot_cmd: str, fps: Any = 60) -> Dict[str, str]:
     工程根进 game/、在 game/ 内原地不动（POSIX sh 与 cmd.exe 均支持
     ``||``/``&&``），之后 ``--path .`` 恒指 Godot 工程根。
     """
-    prefix = "cd game || cd . && "
+    if os.name == "nt":
+        # Windows cmd.exe parses `A || B && C` as `A || (B && C)`, which skips Godot
+        # whenever `cd game` succeeds! Parentheses group in-process in cmd.exe.
+        prefix = "(cd game 2>nul || cd .) && "
+    else:
+        prefix = "{ cd game 2>/dev/null || cd .; } && "
     return {
         "build": f"{prefix}{godot_cmd} --headless --path . --editor --quit",
         "unit_test": f"{prefix}{godot_cmd} --headless --no-header --path . --script res://tools/run_unit_tests.gd",

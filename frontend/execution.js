@@ -11,7 +11,7 @@ const executionBoard = (() => {
   };
   const DISC_SUIT = { tech: "★", system: "⬡", narrative: "✦", art: "◈", audio: "♪" };
   const actionLabels = {
-    dispatch: "开始本组制作", autorunreview: "▶ 运行生产（画面/音频停在人工检验）", autorun: "⚡ 自动通过并提交总合流器", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
+    dispatch: "开始本组制作", autorunreview: "▸ 运行生产（画面/音频停在人工检验）", autorun: "✦ 自动通过并提交总合流器", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
     revoke: "撤销批准", candidate: "打包待交付", deliver: "提交总合流器",
     receive: "提交总合流器", activate: "确认合入总工程",
     declare_complete: "宣布全部交完", run_qa_final: "运行终检",
@@ -331,7 +331,7 @@ const executionBoard = (() => {
     const cols = Array.from({ length: maxLv + 1 }, () => []);
     groups.forEach((g) => cols[levelMap.get(g.group_id) || 0].push(g));
 
-    const stageNames = ["阶段 1 · 基础工程搭建", "阶段 2 · 分模块并行生产", "阶段 3 · 下游整合交付"];
+    const stageNames = ["阶段 1 · 基础工程搭建", "阶段 2 · 分模块并行生产", "阶段 3 · 下游整合交付", "阶段 4 · 运行时联调与终检"];
 
     const colsHtml = cols
       .map(
@@ -565,8 +565,8 @@ const executionBoard = (() => {
           </div>
           <div class="exec-inspect-filters">
             <button type="button" class="quiet-btn btn-xs ${!pendingOnly && !producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="all">全部 (${allItems.length})</button>
-            <button type="button" class="quiet-btn btn-xs ${pendingOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="pending">🔍 仅看待你检验 (${pendingCount})</button>
-            <button type="button" class="quiet-btn btn-xs ${producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="produced">📦 已有产出 (${producedCount})</button>
+            <button type="button" class="quiet-btn btn-xs ${pendingOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="pending">◈ 仅看待你检验 (${pendingCount})</button>
+            <button type="button" class="quiet-btn btn-xs ${producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="produced">✦ 已有产出 (${producedCount})</button>
           </div>
         </div>
 
@@ -597,10 +597,11 @@ const executionBoard = (() => {
   }
 
   function renderProgress(row) {
+    const pct = row.total ? Math.min(100, Math.round((row.approved / row.total) * 100)) : 0;
     return `<article class="exec-discipline">
-      <div class="exec-between"><strong>${DISC_SUIT[row.discipline] || "✦"} ${labels[row.discipline] || row.discipline}</strong><span>${row.approved} / ${row.total} 已通过</span></div>
-      <progress aria-label="${labels[row.discipline] || row.discipline}进度" max="${Math.max(1, row.total)}" value="${row.approved}"></progress>
-      <p>待审核 ${row.pending} · 制作中 ${row.executing} · 待产出 ${row.missing}</p>
+      <div class="exec-between"><strong>${DISC_SUIT[row.discipline] || "✦"} ${labels[row.discipline] || row.discipline}</strong><span class="num">${row.approved} / ${row.total} 已通过</span></div>
+      <div class="track" style="margin:8px 0;"><div class="fill ${pct === 100 ? "fill-ok" : "fill-gold"}" style="width:${pct}%"></div></div>
+      <p class="num">待审核 ${row.pending} · 制作中 ${row.executing} · 待产出 ${row.missing}</p>
       </article>`;
   }
 
@@ -656,12 +657,15 @@ const executionBoard = (() => {
     const passed = checks.filter((c) => c.result === "PASS").length;
     const allOk = checks.length > 0 && passed === checks.length;
     const provider = artifact.worker_provider || (artifact.worker_mode === "mock" ? "mock" : "");
-    const model = artifact.worker_model || artifact.producer || "未记录";
-    const runnerLabel = provider && provider !== "mock" ? `${provider} · ${model}` : `${model}`;
+    const model = artifact.served_model || artifact.worker_model || artifact.producer || "未记录";
+    const reqModel = artifact.requested_model && artifact.served_model && artifact.requested_model !== artifact.served_model
+      ? ` (请求 ${artifact.requested_model})`
+      : "";
+    const runnerLabel = provider && provider !== "mock" ? `${provider} · ${model}${reqModel}` : `${model}`;
     const timeStr = artifact.created_at ? new Date(artifact.created_at).toLocaleTimeString() : "";
     return `
       <div class="exec-run-trace">
-        <span class="exec-trace-pill">🤖 执行者：<code>${esc(runnerLabel)}</code></span>
+        <span class="exec-trace-pill">✦ 执行者：<code>${esc(runnerLabel)}</code></span>
         <span class="exec-trace-pill ${allOk ? "is-ok" : "is-warn"}">${allOk ? "✓" : "!"} 自动体检 ${passed}/${checks.length} 通过</span>
         ${timeStr ? `<span class="exec-trace-time">产出时间 ${esc(timeStr)}</span>` : ""}
       </div>
@@ -686,7 +690,7 @@ const executionBoard = (() => {
                 <img src="${esc(url)}" alt="${esc(shortName)}" loading="lazy" />
               </div>
               <div class="exec-preview-foot">
-                <div class="exec-preview-name" title="${esc(file.path)}">🎨 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+                <div class="exec-preview-name" title="${esc(file.path)}">◈ ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
                 ${inspectBtn}
               </div>
             </div>`;
@@ -695,7 +699,7 @@ const executionBoard = (() => {
           return `
             <div class="exec-preview-card kind-audio">
               <div class="exec-preview-audio-box">
-                <div class="exec-preview-name" title="${esc(file.path)}">🎵 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+                <div class="exec-preview-name" title="${esc(file.path)}">♪ ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
                 <audio controls preload="metadata" src="${esc(url)}"></audio>
               </div>
               <div class="exec-preview-foot">
@@ -707,18 +711,18 @@ const executionBoard = (() => {
           return `
             <div class="exec-preview-card kind-html">
               <div class="exec-preview-code-box">
-                <div class="exec-preview-name" title="${esc(file.path)}">🌐 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+                <div class="exec-preview-name" title="${esc(file.path)}">◇ ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
                 <p class="exec-note" style="margin:4px 0 0;">可交互网页 / 画面原型，支持直接沙箱试看。</p>
               </div>
               <div class="exec-preview-foot">
-                <button type="button" class="primary-btn btn-xs" data-exec-action="preview" data-group="${esc(groupId)}" data-task="${esc(taskId)}" data-path="${esc(file.path)}" data-kind="html" data-version="${esc(artifact.version)}">▶ 沙箱预览画面</button>
+                <button type="button" class="primary-btn btn-xs" data-exec-action="preview" data-group="${esc(groupId)}" data-task="${esc(taskId)}" data-path="${esc(file.path)}" data-kind="html" data-version="${esc(artifact.version)}">▸ 沙箱预览画面</button>
               </div>
             </div>`;
         }
         const snippet = String(file.preview || "").split(/\r?\n/).slice(0, 7).join("\n");
         return `
           <div class="exec-preview-card kind-code">
-            <div class="exec-preview-name" title="${esc(file.path)}">📄 ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
+            <div class="exec-preview-name" title="${esc(file.path)}">⬡ ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
             <pre class="exec-preview-snippet">${esc(snippet || "（空文件）")}</pre>
             <div class="exec-preview-foot">
               ${inspectBtn}
@@ -910,15 +914,18 @@ const executionBoard = (() => {
       .map(([key, status]) => `<span class="exec-inspect-chip ${key === "merged" ? "is-ok" : ["rejected", "suspended_req_defect", "dirty"].includes(key) && counts[key] ? "is-alert" : ""}">${TOTAL_PACKAGE_LABELS[status]} <strong>${Number(counts[key] || 0)}</strong></span>`)
       .join("");
     const completion = integ.completion
-      ? `<p class="exec-note">完成信号：${integ.completion.mode === "declared" ? "已宣布全部交完" : "总任务清单已齐"} · ${esc(integ.completion.by || "")} · ${esc(integ.completion.at || "")}</p>`
+      ? `<div class="exec-total-summary-item">完成信号：${integ.completion.mode === "declared" ? "已宣布全部交完" : "总任务清单已齐"} · ${esc(integ.completion.by || "")} · ${esc(integ.completion.at || "")}</div>`
       : "";
     const qa = integ.qa_final;
     const qaHtml = qa
-      ? `<p class="exec-note">终检（QA-FINAL）：${qa.passed ? "✓ 通过" : "✕ 未通过"} · ${qa.verification_mode === "mock" ? "Mock 证据（不可发布）" : "真实证据"}${qa.release_eligible ? " · 可发布" : ""}${qa.head_commit_short ? ` · 绑定总工程 <code>${esc(qa.head_commit_short)}</code>` : ""}${qa.blocking_reasons?.length ? `<br>阻断原因：${esc(qa.blocking_reasons.join("、"))}` : ""}</p>`
+      ? `<div class="exec-total-summary-item ${qa.passed ? "is-ok" : "is-fail"}">终检（QA-FINAL）：${qa.passed ? "✓ 通过" : "✕ 未通过"} · ${qa.verification_mode === "mock" ? "Mock 证据（不可发布）" : "真实证据"}${qa.release_eligible ? " · 可发布" : ""}${qa.head_commit_short ? ` · 绑定总工程 <code>${esc(qa.head_commit_short)}</code>` : ""}${qa.blocking_reasons?.length ? `<br>阻断原因：${esc(qa.blocking_reasons.join("、"))}` : ""}</div>`
       : "";
     const fin = integ.final_delivery;
     const finHtml = fin
-      ? `<p class="exec-note">最终交付：总工程 <code>${esc(fin.head_commit_short || (fin.head_commit || "").slice(0, 12) || "—")}</code> · 已合流包回执 ${(fin.package_receipts || []).length} 份${fin.release_tag ? ` · 发布标记 <code>${esc(fin.release_tag)}</code>` : ""}</p>`
+      ? `<div class="exec-total-summary-item is-ok">最终交付：总工程 <code>${esc(fin.head_commit_short || (fin.head_commit || "").slice(0, 12) || "—")}</code> · 已合流包回执 ${(fin.package_receipts || []).length} 份${fin.release_tag ? ` · 发布标记 <code>${esc(fin.release_tag)}</code>` : ""}</div>`
+      : "";
+    const summariesHtml = (completion || qaHtml || finHtml)
+      ? `<div class="exec-total-summary-list">${completion}${qaHtml}${finHtml}</div>`
       : "";
     const field = (name) => `total:${name}`;
     const input = (name, label, placeholder) =>
@@ -927,34 +934,36 @@ const executionBoard = (() => {
     if (snapshot.remote_role === "orchestrator") {
       ops = `<p class="exec-note">总合流操作在执行层本地进行，编排端只读。</p>`;
     } else if (integ.state === "COLLECTING" || integ.state === "REWORK") {
-      ops = `<div class="exec-actions">
+      ops = `<div class="exec-total-ops">
+        <div class="exec-total-form-row">
           ${input("declared_by", "宣布人", "human_director")}
-          ${btn("declare_complete")}${btn("run_qa_final", "", true)}
+          <div class="exec-total-btns">${btn("declare_complete")}${btn("run_qa_final", "", true)}</div>
         </div>
-        <div class="exec-actions">
+        <div class="exec-total-form-row">
           ${input("expected_groups", "总任务清单（组 ID，空格/逗号分隔）", (integ.expected_groups || []).join(" "))}
-          ${btn("set_expected_groups", "", true)}
-        </div>`;
+          <div class="exec-total-btns">${btn("set_expected_groups", "", true)}</div>
+        </div>
+      </div>`;
     } else if (integ.state === "QA_FINAL_RUNNING") {
-      ops = `<p class="exec-note">终检运行中，完成后进入总验收。</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div>`;
+      ops = `<div class="exec-total-ops"><p class="exec-note">终检运行中，完成后进入总验收。</p><div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`;
     } else if (integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
       // Mock 证据不可发布：只有真 API QA-FINAL（real + release_eligible）
       // 才给总验收通过入口；mock 停在此处，须配真实 total_qa 重跑终检。
       const releasable = Boolean(qa && qa.passed && qa.verification_mode === "real" && qa.release_eligible);
-      ops = (releasable ? `<div class="exec-actions">
+      ops = `<div class="exec-total-ops">` + (releasable ? `<div class="exec-total-form-row">
           ${input("approved_by", "总验收批准人", "human_director")}
           ${input("accept_audit_id", "审计编号（可空，自动生成）", "")}
-          ${btn("accept_total")}
-        </div>` : `<p class="exec-note">当前终检为 Mock 证据（不可发布）：请配置真实 total_qa 并以真 API 重跑终检（QA-FINAL），真实证据通过后才能总验收发布。</p>
-        <div class="exec-actions">${btn("run_qa_final", "", true)}</div>`) + `
-        <div class="exec-actions">
+          <div class="exec-total-btns">${btn("accept_total")}</div>
+        </div>` : `<div class="exec-total-summary-item">当前终检为 Mock 证据（不可发布）：请配置真实 total_qa 并以真 API 重跑终检（QA-FINAL），真实证据通过后才能总验收发布。<div class="exec-actions">${btn("run_qa_final", "", true)}</div></div>`) + `
+        <div class="exec-total-form-row">
           ${input("rejected_by", "打回人", "human_director")}
           ${input("reject_reason", "打回原因（必填）", "")}
           ${input("reject_audit_id", "审计编号（可空，自动生成）", "")}
-          ${btn("reject_total", "", true)}
-        </div>`;
+          <div class="exec-total-btns">${btn("reject_total", "", true)}</div>
+        </div>
+      </div>`;
     } else if (integ.state === "RELEASED") {
-      ops = `<p class="exec-note">总验收已通过，完整游戏已发布。</p>`;
+      ops = `<div class="exec-total-ops"><div class="exec-total-summary-item is-ok">总验收已通过，完整游戏已发布。</div></div>`;
     }
     return `<section class="game-card exec-section" aria-label="总工程进度">
       <div class="exec-section-head">
@@ -966,7 +975,7 @@ const executionBoard = (() => {
       </div>
       <div class="track"><div class="fill fill-ok" style="width:${pct}%"></div></div>
       <div class="exec-inspect-stats" style="margin-top:10px;">${chips}</div>
-      ${completion}${qaHtml}${finHtml}${ops}
+      ${summariesHtml}${ops}
     </section>`;
   }
 
@@ -1203,6 +1212,7 @@ const executionBoard = (() => {
       render();
     } else if (action === "autorun" || action === "autorunreview") {
       if (busy || !selection) return;
+      const currentSel = selection;
       const approvePending = action === "autorun";
       busy = true;
       error = "";
@@ -1210,15 +1220,51 @@ const executionBoard = (() => {
         ? "正在自动执行当前产出组（通过全部校验并提交总合流器）…"
         : "正在驱动 AI 执行产出（工程/代码自动校验通过，画面与音频停在主观人工检验）…";
       render();
-      void apiPost(`${selection.url}/autorun`, {
+      const pollAutorunJob = async (ticket) => {
+        if (!ticket || !ticket.job_id || (ticket.status !== "queued" && ticket.status !== "running")) {
+          return ticket;
+        }
+        const jobId = ticket.job_id;
+        notice = approvePending
+          ? `已提交自动执行任务（${jobId.slice(0, 8)}），正在后台推进生产与校验…`
+          : `已提交执行产出任务（${jobId.slice(0, 8)}），正在后台运行中…`;
+        render();
+        const startedAt = Date.now();
+        while (Date.now() - startedAt < 25 * 60 * 1000) {
+          await new Promise((resolve) => setTimeout(resolve, 1200));
+          if (selection !== currentSel) throw new Error("项目已切换，停止等待旧执行任务。");
+          const job = await apiGet(`${currentSel.url}/jobs/${encodeURIComponent(jobId)}`);
+          if (job.status === "queued" || job.status === "running") {
+            const elapsedSec = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+            notice = `后台执行任务运行中（${jobId.slice(0, 8)} · ${elapsedSec}s）…`;
+            void refresh();
+            render();
+            continue;
+          }
+          if (job.result && typeof job.result === "object") {
+            if (job.status === "failed" && job.error_code && !job.result.stopped_reason && !(job.result.errors || []).length) {
+              return { ...job.result, stopped_reason: job.error_code };
+            }
+            return job.result;
+          }
+          if (job.status === "failed") {
+            throw new Error(`后台执行失败（${job.error_code || "ERR_AUTORUN_FAILED"}）`);
+          }
+          return job;
+        }
+        throw new Error("等待后台执行任务超时，请刷新页面查看最新进度。");
+      };
+      void apiPost(`${currentSel.url}/autorun`, {
         group_id: button.dataset.task || selectedGroupId || undefined,
         approve_pending: approvePending,
         reset_retries: true,
       })
+        .then(pollAutorunJob)
         .then(async (res) => {
           if (res.snapshot) snapshot = res.snapshot;
+          else await refresh(true);
           if (res.group_id && snapshot?.groups?.[res.group_id]) selectedGroupId = res.group_id;
-          await refreshAux(selection);
+          await refreshAux(currentSel);
           const errs = Array.isArray(res.errors) ? res.errors : [];
           const errSummary = errs
             .map((e) => `${e.task_id ? `[${e.task_id}] ` : ""}${e.action || ""}: ${e.message || e.error_code || "失败"}`)

@@ -97,3 +97,40 @@ class IndependentTests(unittest.TestCase):
                     break
                 time.sleep(.01)
             self.assertEqual(job["error_code"], code)
+
+    def test_run_qa_final_http_status_matches_business_outcome(self):
+        runtime = Mock()
+        server = SimpleNamespace(runtime=runtime, autorun_jobs=AutorunJobs(), server_address=("127.0.0.1", 80))
+
+        def post_qa():
+            raw = ("POST /api/projects/p/execution/run_qa_final HTTP/1.0\r\nHost: localhost\r\n"
+                   "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+            conn = Mock()
+            conn.makefile.return_value = BytesIO(raw.encode())
+            output = BytesIO()
+            conn.sendall.side_effect = output.write
+            ExecutionRequestHandler(conn, ("127.0.0.1", 1234), server)
+            headers, body = output.getvalue().split(b"\r\n\r\n", 1)
+            return int(headers.split()[1]), json.loads(body)
+
+        runtime.apply_command.return_value = {
+            "integration_action": {
+                "action": "run_qa_final",
+                "status": "FAILED",
+                "qa_final": {"passed": False, "blocking_reasons": ["l2_qa_not_passed"], "release_blockers": ["l2_qa_not_passed"]},
+            }
+        }
+        status, body = post_qa()
+        self.assertEqual(status, 422, body)
+        self.assertEqual(body["integration_action"]["status"], "FAILED")
+
+        runtime.apply_command.return_value = {
+            "integration_action": {
+                "action": "run_qa_final",
+                "status": "PASSED",
+                "qa_final": {"passed": True, "blocking_reasons": [], "release_blockers": []},
+            }
+        }
+        status, body = post_qa()
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["integration_action"]["status"], "PASSED")

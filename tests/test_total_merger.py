@@ -636,7 +636,34 @@ class TestServiceIdempotencyAndCompletion(ServiceChainFixture):
         self.assertEqual(self.integration().get("head_commit"), head_after_core)
         self.assertEqual((self.integration().get("counts") or {}).get("merged"), 2)
 
+    def _switch_to_two_group_plan(self):
+        tpl = self.root / "two_groups_v2.yaml"
+        tpl.write_text(
+            "schema_version: execution-template/v2\n"
+            "project_id: xiyou-nverguo\n"
+            "spec_versions: [v1.0.0, v1.1.0]\n"
+            "example: true\n"
+            "groups:\n"
+            "  - group_id: TG-BOOTSTRAP-TECH\n"
+            "    group_kind: bootstrap\n"
+            "    checkpoint: TG-BOOTSTRAP-TECH-M0\n"
+            "    items:\n"
+            "      - {task_id: TECH-001, rigidity: AUTO}\n"
+            "  - group_id: TG-GDD-M01-CORE\n"
+            "    group_kind: production\n"
+            "    checkpoint: TG-GDD-M01-CORE-M1\n"
+            "    depends_on: [TG-BOOTSTRAP-TECH]\n"
+            "    items:\n"
+            "      - {task_id: SYS-001, rigidity: AUTO}\n"
+            "      - {task_id: NAR-001, rigidity: RIGID, landing: required}\n",
+            encoding="utf-8",
+        )
+        self.state_root = self.root / "state_two_groups"
+        self.rt = self._new_runtime({"execution_templates": [str(tpl)]})
+        self.rt.load_handoff(FIXTURE)
+
     def test_expected_manifest_qa_final_and_accept_total(self):
+        self._switch_to_two_group_plan()
         self.cmd("set_expected_groups", expected_groups=[BOOT, M01_CORE])
         self.merge_group(BOOT)
         integration = self.integration()
@@ -690,6 +717,7 @@ class TestServiceIdempotencyAndCompletion(ServiceChainFixture):
         也不得自动完成于旧 head）；重产->候选->deliver->receive 改版
         合入后 QA-FINAL 重跑回 AWAITING，不自动 accept。
         """
+        self._switch_to_two_group_plan()
         self.cmd("set_expected_groups", expected_groups=[BOOT, M01_CORE])
         self.merge_group(BOOT)
         self.merge_group(M01_CORE)
@@ -1012,6 +1040,12 @@ class TestRevisionReplacement(DirectMergerFixture):
 
 class TestCompletionAndQaFinal(DirectMergerFixture):
     """§9.5 完成双通道 + QA-FINAL + accept/reject。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.driver.merger.release_plan_provider = (
+            lambda pid, spec: {"groups": {BOOT: {}, M01_CORE: {}}}
+        )
 
     def test_declare_complete_preconditions_and_reject_rework_cycle(self):
         from se_contracts.integration import IntegrationError
@@ -1344,14 +1378,28 @@ class TestLegacyOrchestratorPath(unittest.TestCase):
         )
 
     def test_owner_execution_disables_legacy_e8_path(self):
+        # 1) 默认 delegated 模式下：无已同步委托回执的 receive_e8_package 报告未收件冲突，
+        #    activate_milestone / run_qa_final 仍拒绝旧路径。
         engine, _ = self._engine("execution", self.root / "exec_owner")
         engine.dispatch_ready_groups(PROJECT)
-        self._assert_disabled("receive_e8_package",
-                              lambda: engine.receive_e8_package(PROJECT, BOOT))
+        with self.assertRaises(Exception) as recv_ctx:
+            engine.receive_e8_package(PROJECT, BOOT)
+        self.assertEqual(_error_code(recv_ctx.exception), "ERR_EXEC_CONFLICT")
         self._assert_disabled("activate_milestone",
                               lambda: engine.activate_milestone(PROJECT, BOOT))
         self._assert_disabled("run_qa_final",
                               lambda: engine.run_qa_final(PROJECT))
+
+        # 2) 显式 legacy 委托模式下：三条旧路径全部抛 INTEGRATION_OWNER_DISABLED。
+        legacy_engine, _ = self._engine("execution", self.root / "exec_owner_legacy")
+        legacy_engine.config["delegation"] = {"mode": "legacy"}
+        legacy_engine.dispatch_ready_groups(PROJECT)
+        self._assert_disabled("receive_e8_package",
+                              lambda: legacy_engine.receive_e8_package(PROJECT, BOOT))
+        self._assert_disabled("activate_milestone",
+                              lambda: legacy_engine.activate_milestone(PROJECT, BOOT))
+        self._assert_disabled("run_qa_final",
+                              lambda: legacy_engine.run_qa_final(PROJECT))
 
     def test_owner_orchestrator_legacy_receive_still_works(self):
         """legacy 回滚证据：owner=orchestrator 时旧 mock e2e 关键断言仍过。"""

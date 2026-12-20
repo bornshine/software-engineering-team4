@@ -362,8 +362,8 @@ class AutorunChainTest(unittest.TestCase):
         original_apply = rt.apply_command
         original_artifacts = rt.service._total_artifacts
 
-        def tampered_artifacts(group):
-            arts = original_artifacts(group)
+        def tampered_artifacts(group, *args, **kwargs):
+            arts = original_artifacts(group, *args, **kwargs)
             if group.get("group_id") == UP:
                 arts = copy.deepcopy(arts)
                 # 交付后篡改工件摘要，让总合流校验给出确定性的 TECH_REJECTED。
@@ -669,7 +669,9 @@ class AutorunChainTest(unittest.TestCase):
         port = srv.server_address[1]
         url = f"http://127.0.0.1:{port}/api/projects/{PROJECT}/execution/autorun_chain"
 
-        def post(payload: dict):
+        import time as _time
+
+        def post_and_wait(payload: dict):
             req = Request(
                 url,
                 data=json.dumps(payload).encode("utf-8"),
@@ -680,11 +682,21 @@ class AutorunChainTest(unittest.TestCase):
                 method="POST",
             )
             with urlopen(req, timeout=120) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8"))
+                status = resp.status
+                ticket = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(status, 202, ticket)
+            job_url = f"http://127.0.0.1:{port}/api/projects/{PROJECT}/execution/jobs/{ticket['job_id']}"
+            for _ in range(600):
+                with urlopen(job_url, timeout=30) as jresp:
+                    job = json.loads(jresp.read().decode("utf-8"))
+                if job.get("status") not in ("queued", "running"):
+                    return status, job.get("result") or job
+                _time.sleep(0.05)
+            self.fail(f"autorun_chain job {ticket['job_id']} timed out")
 
         # 第一次：只允许驱动 1 组 → 第一组激活、第二组已就绪但被预算截停。
-        code, res = post({"max_groups": 1, "command_id": "route-chain-1"})
-        self.assertEqual(code, 200)
+        code, res = post_and_wait({"max_groups": 1, "command_id": "route-chain-1"})
+        self.assertEqual(code, 202)
         self.assertEqual(res["command_id"], "route-chain-1")
         self.assertEqual(res["status"], "max_groups_exceeded")
         self.assertFalse(res["completed"])
@@ -694,16 +706,16 @@ class AutorunChainTest(unittest.TestCase):
         self.assertFalse(res["delivered"])
 
         # 同一 command_id 重送：HTTP 层同样命中缓存，不重复授权/交付。
-        code, replay = post({"max_groups": 1, "command_id": "route-chain-1"})
-        self.assertEqual(code, 200)
+        code, replay = post_and_wait({"max_groups": 1, "command_id": "route-chain-1"})
+        self.assertEqual(code, 202)
         self.assertTrue(replay["replayed"])
         self.assertEqual(replay["status"], "max_groups_exceeded")
         self.assertEqual(replay["budget"]["groups_driven"], 1)
         self.assertEqual(replay["groups"], res["groups"])
 
         # 新的 command_id 续跑剩余组 → 全链 completed。
-        code, done = post({"command_id": "route-chain-2"})
-        self.assertEqual(code, 200)
+        code, done = post_and_wait({"command_id": "route-chain-2"})
+        self.assertEqual(code, 202)
         self.assertEqual(done["status"], "completed")
         self.assertEqual(done["stopped_reason"], "completed")
         self.assertTrue(done["completed"])

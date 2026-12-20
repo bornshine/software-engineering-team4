@@ -336,13 +336,25 @@ class TestIntegratedFeatures(unittest.TestCase):
                 self.assertEqual(pushed["session"]["project_state"], "RUNNING")
                 self.assertIn("TG-BOOTSTRAP-TECH", pushed["dispatched_groups"])
 
+                def _post_autorun_and_wait(payload_dict):
+                    code, ticket = _http_json(
+                        f"{studio_base}/execution/api/projects/{pid}/execution/autorun",
+                        method="POST",
+                        payload=payload_dict,
+                    )
+                    self.assertEqual(code, 202, ticket)
+                    jid = ticket["job_id"]
+                    import time as _time
+                    for _ in range(300):
+                        jc, job = _http_json(f"{studio_base}/execution/api/projects/{pid}/execution/jobs/{jid}")
+                        self.assertEqual(jc, 200, job)
+                        if job.get("status") not in ("queued", "running"):
+                            return job.get("result") or job
+                        _time.sleep(0.05)
+                    self.fail(f"autorun job {jid} timed out")
+
                 # 验证 L3 已收到项目与 E1 派单，先以 approve_pending=False 生产并验证产出文件实物预览 API
-                c, ar_rev = _http_json(
-                    f"{studio_base}/execution/api/projects/{pid}/execution/autorun",
-                    method="POST",
-                    payload={"group_id": "TG-BOOTSTRAP-TECH", "approve_pending": False},
-                )
-                self.assertEqual(c, 200, ar_rev)
+                ar_rev = _post_autorun_and_wait({"group_id": "TG-BOOTSTRAP-TECH", "approve_pending": False})
                 tech_item = ar_rev["snapshot"]["groups"]["TG-BOOTSTRAP-TECH"]["items"]["TECH-001"]
                 self.assertIsNotNone(tech_item.get("artifact"))
                 first_file = tech_item["artifact"]["files"][0]
@@ -355,12 +367,7 @@ class TestIntegratedFeatures(unittest.TestCase):
                 self.assertGreater(len(fbody), 0)
 
                 # 再自动批准并交付 E8 回 L2！
-                c, ar = _http_json(
-                    f"{studio_base}/execution/api/projects/{pid}/execution/autorun",
-                    method="POST",
-                    payload={"group_id": "TG-BOOTSTRAP-TECH", "approve_pending": True},
-                )
-                self.assertEqual(c, 200, ar)
+                ar = _post_autorun_and_wait({"group_id": "TG-BOOTSTRAP-TECH", "approve_pending": True})
                 self.assertTrue(ar["delivered"], ar)
 
                 # L2 同步接收 E8 -> 独立验收 -> 激活里程碑 -> TECH-001 SUCCEEDED!

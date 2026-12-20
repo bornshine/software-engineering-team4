@@ -24,6 +24,10 @@ def _load_script():
 
 
 class TestGodotFullchainReceivePath(unittest.TestCase):
+    def setUp(self) -> None:
+        if not SCRIPT.is_file():
+            self.skipTest(f"local runner script not present: {SCRIPT}")
+
     def test_l2_config_explicitly_disables_l2_e8_gate(self) -> None:
         mod = _load_script()
         cfg = mod.build_l2_config(

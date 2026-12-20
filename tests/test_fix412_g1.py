@@ -231,6 +231,32 @@ class TestAuthorizedWriteScopeIntersection(_RemoteBootFixture):
 
 
 class TestReworkGenerationReleaseGate(ServiceChainFixture):
+    def _new_runtime(self, extra_config=None):
+        tpl = self.root / "two_groups_v2.yaml"
+        tpl.write_text(
+            "schema_version: execution-template/v2\n"
+            "project_id: xiyou-nverguo\n"
+            "spec_versions: [v1.0.0, v1.1.0]\n"
+            "example: true\n"
+            "groups:\n"
+            "  - group_id: TG-BOOTSTRAP-TECH\n"
+            "    group_kind: bootstrap\n"
+            "    checkpoint: TG-BOOTSTRAP-TECH-M0\n"
+            "    items:\n"
+            "      - {task_id: TECH-001, rigidity: AUTO}\n"
+            "  - group_id: TG-GDD-M01-CORE\n"
+            "    group_kind: production\n"
+            "    checkpoint: TG-GDD-M01-CORE-M1\n"
+            "    depends_on: [TG-BOOTSTRAP-TECH]\n"
+            "    items:\n"
+            "      - {task_id: SYS-001, rigidity: AUTO}\n"
+            "      - {task_id: NAR-001, rigidity: RIGID, landing: required}\n",
+            encoding="utf-8",
+        )
+        cfg = {"execution_templates": [str(tpl)]}
+        cfg.update(extra_config or {})
+        return super()._new_runtime(cfg)
+
     def _real_report(self, head, generation):
         # accept_total now also enforces the release-entry evidence gate
         # (covered end-to-end by test_l3_release_hard_gate).  This fixture
@@ -245,10 +271,15 @@ class TestReworkGenerationReleaseGate(ServiceChainFixture):
             passed=True, release_eligible=True, verification_mode="real",
             rework_generation=generation, upstream_mock_groups=[],
             triggered_by="human_director",
+            plan_sha256="b" * 64,
+            acceptance_basis_sha256="a" * 64,
             release_evidence={
                 "approval_id": "fix412-release-gate", "engine": "html5-web",
+                "entry": "game/index.html",
+                "acceptance_basis_sha256": "a" * 64,
                 "head_commit": head, "head_tree": tree,
-                "entry_result": "PASS", "steps": [],
+                "entry_result": "PASS",
+                "steps": [{"case": "c1", "step": "s1", "outcome": "win"}],
             },
         )
 
@@ -265,8 +296,8 @@ class TestReworkGenerationReleaseGate(ServiceChainFixture):
             merger.store.get_integration(PROJECT, SPEC)["rework_generation"])
         gate_contract = SimpleNamespace(
             engine="html5-web", identity={"approval_id": "fix412-release-gate"},
-            html_cases=[])
-        gate = {"approval_id": "fix412-release-gate"}
+            html_cases=[SimpleNamespace(id="c1", steps=[SimpleNamespace(id="s1", outcome="win")])])
+        gate = {"approval_id": "fix412-release-gate", "acceptance_basis_sha256": "a" * 64}
         self._exercise_rework_generation(
             merger, head, old_generation, gate_contract, gate)
 
@@ -303,7 +334,8 @@ class TestReworkGenerationReleaseGate(ServiceChainFixture):
             state="AWAITING_TOTAL_ACCEPTANCE")
         with self.assertRaises(Exception) as raised:
             with patch.object(merger, "_release_gate", return_value=(gate_contract, gate)), \
-                    patch.object(merger, "_release_contract", return_value=gate_contract):
+                    patch.object(merger, "_release_contract", return_value=gate_contract), \
+                    patch.object(merger, "_frozen_scenarios", return_value={}):
                 self.cmd("accept_total", approved_by="human_director",
                          actor="human_director", audit_id=f"audit-{uuid4().hex[:8]}")
         details = getattr(raised.exception, "details", {}) or {}
@@ -332,7 +364,8 @@ class TestReworkGenerationReleaseGate(ServiceChainFixture):
             qa_final_report=self._real_report(head, new_generation).model_dump(mode="json"),
             state="AWAITING_TOTAL_ACCEPTANCE")
         with patch.object(merger, "_release_gate", return_value=(gate_contract, gate)), \
-                patch.object(merger, "_release_contract", return_value=gate_contract):
+                patch.object(merger, "_release_contract", return_value=gate_contract), \
+                patch.object(merger, "_frozen_scenarios", return_value={}):
             self.cmd("accept_total", approved_by="human_director",
                      actor="human_director", audit_id=f"audit-{uuid4().hex[:8]}")
         self.assertEqual(self.integration()["state"], "RELEASED")

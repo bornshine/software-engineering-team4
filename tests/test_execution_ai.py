@@ -609,7 +609,7 @@ class ExecutionAITest(unittest.TestCase):
                 "数值结算/钳位",
                 "SYS 业务实现明确不在 TECH-001 范围内，由后续 SYS 任务完成",
                 "不要为凑 SYS 规则堆代码",
-                "不要在构建/冒烟/回放测试里断言 SYS 业务结果",
+                "也不要在骨架测试里断言 SYS 业务结果",
             ):
                 self.assertIn(phrase, tech_instructions)
             # 骨架五项：契约完整一致/入口实质逻辑/构建冒烟可跑/harness 就位/写域格式。

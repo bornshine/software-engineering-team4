@@ -148,10 +148,12 @@ class ReleaseEvidenceDispatchTest(unittest.TestCase):
 
 class HarnessCommandTest(unittest.TestCase):
     def test_commands_are_cwd_agnostic(self):
+        import os as _os
         module = _load_plugin_module()
+        expected_prefix = "(cd game 2>nul || cd .) && " if _os.name == "nt" else "{ cd game 2>/dev/null || cd .; } && "
         for key, cmd in module._harness_commands("godot").items():
             self.assertNotIn("--path game", cmd, key)
-            self.assertTrue(cmd.startswith("cd game || cd . && "), (key, cmd))
+            self.assertTrue(cmd.startswith(expected_prefix), (key, cmd))
             self.assertIn("--path .", cmd, key)
 
 

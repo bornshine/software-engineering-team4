@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+import ast
 import re
 
 from se_contracts.schemas import HandoffBundle, SessionState, TaskStatus
@@ -221,6 +222,59 @@ def _as_str_list(value: Any) -> List[str]:
     out: List[str] = []
     for item in _as_list(value):
         text = str(item) if item is not None else ""
+        if text:
+            out.append(text)
+    return out
+
+
+def _format_risk_item(item: Any) -> str:
+    if isinstance(item, str):
+        raw = item.strip()
+        if not raw:
+            return ""
+        if raw.startswith("{") and raw.endswith("}"):
+            try:
+                parsed = ast.literal_eval(raw)
+                if isinstance(parsed, dict):
+                    item = parsed
+                else:
+                    return raw
+            except (ValueError, SyntaxError):
+                return raw
+        else:
+            return raw
+    if isinstance(item, dict):
+        summary = str(
+            item.get("summary")
+            or item.get("risk")
+            or item.get("title")
+            or item.get("description")
+            or item.get("detail")
+            or item.get("text")
+            or ""
+        ).strip()
+        mitigation = str(
+            item.get("mitigation")
+            or item.get("action")
+            or item.get("workaround")
+            or item.get("resolution")
+            or ""
+        ).strip()
+        if summary and mitigation:
+            return f"{summary}（缓解：{mitigation}）"
+        if summary:
+            return summary
+        if mitigation:
+            return f"缓解：{mitigation}"
+        parts = [f"{k}: {v}" for k, v in item.items() if v is not None and str(v).strip()]
+        return " · ".join(parts)
+    return str(item).strip() if item is not None else ""
+
+
+def _format_risks_list(value: Any) -> List[str]:
+    out: List[str] = []
+    for item in _as_list(value):
+        text = _format_risk_item(item)
         if text:
             out.append(text)
     return out
@@ -1107,7 +1161,7 @@ def _build_architecture_view(
         "project_id": str(project_id or ""),
         "spec_version": str(spec_version or ""),
         "fallback_reason": arch.get("fallback_reason"),
-        "risks": _as_str_list(arch.get("risks")),
+        "risks": _format_risks_list(arch.get("risks")),
         "modules": modules_out,
         "unassigned": unassigned,
         "xintegr": xintegr_out,

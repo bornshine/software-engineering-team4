@@ -245,11 +245,13 @@ class RemoteExecutionTest(unittest.TestCase):
         offline = grant.with_suffix(".offline")
         grant.rename(offline)
 
-        res = self.api(WORKER, "/execution/sync", {})
+        res = self.api(WORKER, "/execution/sync", {}, expected=422)
+        self.assertTrue(res.get("degraded"), res)
         self.assertEqual(len(res["errors"]), 6, res)
+        self.assertEqual(res.get("dead_letter_count"), 6, res)
         self.assertFalse(self.l3_snapshot()["groups"])
         for p in (spoof, bad_scope, bad_project, bad_spec, bad_channel, bad_rev):
-            p.unlink()
+            p.unlink(missing_ok=True)
         offline.rename(grant)
 
         # 3. Valid E1 accepted by L3 & acked

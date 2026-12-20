@@ -121,8 +121,25 @@ class _Base(unittest.TestCase):
 
 
 class TestItem7CommandRegistration(_Base):
+    def _new_boot_only_runtime(self):
+        tpl = self.root / "boot_only_v2.yaml"
+        tpl.write_text(
+            "schema_version: execution-template/v2\n"
+            "project_id: xiyou-nverguo\n"
+            "spec_versions: [v1.0.0, v1.1.0]\n"
+            "example: true\n"
+            "groups:\n"
+            "  - group_id: TG-BOOTSTRAP-TECH\n"
+            "    group_kind: bootstrap\n"
+            "    checkpoint: TG-BOOTSTRAP-TECH-M0\n"
+            "    items:\n"
+            "      - {task_id: TECH-001, rigidity: AUTO}\n",
+            encoding="utf-8",
+        )
+        return self.new_runtime(execution_templates=[str(tpl)])
+
     def test_concurrent_same_command_id_runs_qa_once_same_result(self):
-        rt = self.new_runtime()
+        rt = self._new_boot_only_runtime()
         rt.load_handoff(FIXTURE)
         self.cmd(rt, "set_expected_groups", expected_groups=[BOOT])
         self.merge_boot(rt)
@@ -155,7 +172,7 @@ class TestItem7CommandRegistration(_Base):
                          [False, True])
 
     def test_external_done_reservation_recovers_without_rerunning_qa(self):
-        rt = self.new_runtime()
+        rt = self._new_boot_only_runtime()
         rt.load_handoff(FIXTURE)
         self.cmd(rt, "set_expected_groups", expected_groups=[BOOT])
         self.merge_boot(rt)

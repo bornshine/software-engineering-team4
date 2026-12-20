@@ -2746,7 +2746,18 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求。")
                     return
                 res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
-                self._send_json(422 if res.get("degraded") else 200, res)
+                is_qa_failed = (
+                    m.group(2) == "run_qa_final"
+                    and isinstance(res, dict)
+                    and (
+                        res.get("status") == "FAILED"
+                        or (
+                            isinstance(res.get("integration_action"), dict)
+                            and res["integration_action"].get("status") == "FAILED"
+                        )
+                    )
+                )
+                self._send_json(422 if (isinstance(res, dict) and (res.get("degraded") or is_qa_failed)) else 200, res)
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到执行层接口: {raw_path}")

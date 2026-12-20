@@ -991,6 +991,9 @@ class ExecutionService:
             "ALTER TABLE execution_commands ADD COLUMN result TEXT",
             "ALTER TABLE execution_commands ADD COLUMN owner TEXT",
             "ALTER TABLE execution_commands ADD COLUMN updated_at REAL",
+            "ALTER TABLE execution_usage ADD COLUMN non_billable_calls INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE execution_usage ADD COLUMN failure_counts TEXT NOT NULL DEFAULT '{}'",
+            "ALTER TABLE execution_ai_audit ADD COLUMN change_meta TEXT NOT NULL DEFAULT '{}'",
         ):
             try:
                 db.execute(ddl)
@@ -1060,27 +1063,102 @@ class ExecutionService:
         row = db.execute("SELECT revision, roster FROM execution_ai_settings WHERE project_id=?", (project_id,)).fetchone()
         return (row[0], Roster.model_validate_json(row[1])) if row else (0, Roster.defaults())
 
+    def _inflight_tasks_for_project(self, db, project_id: str) -> list[dict]:
+        """L3-10: 检测该项目当前是否有执行中（EXECUTING / 有效租约 / 进行中 AI 调用）的子项。"""
+        active: list[dict] = []
+        now = time.time()
+        rows = db.execute(
+            "SELECT spec_version, state FROM execution_plans WHERE project_id=?",
+            (project_id,),
+        ).fetchall()
+        for spec_version, raw in rows:
+            try:
+                plan = json.loads(raw)
+            except Exception:
+                continue
+            for gid, group in (plan.get("dispatched") or {}).items():
+                for tid, item in (group.get("items") or {}).items():
+                    claim = item.get("claim")
+                    claim_live = isinstance(claim, dict) and float(claim.get("expires_at") or 0) > now
+                    if item.get("state") == "EXECUTING" or claim_live:
+                        active.append({
+                            "spec_version": spec_version,
+                            "group_id": gid,
+                            "task_id": tid,
+                            "state": item.get("state"),
+                        })
+        with self.ai_runner._lock:
+            for inflight_key in self.ai_runner._inflight:
+                if inflight_key[0] == project_id:
+                    entry = {
+                        "spec_version": None,
+                        "group_id": inflight_key[2],
+                        "task_id": inflight_key[3],
+                        "state": f"INFLIGHT:{inflight_key[1]}",
+                    }
+                    if not any(
+                        a["group_id"] == entry["group_id"] and a["task_id"] == entry["task_id"]
+                        for a in active
+                    ):
+                        active.append(entry)
+        return active
+
     def ai_settings(self, session, body=None):
         with closing(self._connect()) as db, db:
             if body is not None:
                 db.execute("BEGIN IMMEDIATE")
             revision, roster = self._roster(db, session.project_id)
+            active_tasks = self._inflight_tasks_for_project(db, session.project_id)
             if body is not None:
                 require(type(body.get("revision")) is int and body["revision"] == revision,
                         "执行 AI 配置已变化，请重新载入。")
+                forced = bool(body.get("force", False))
+                change_reason = str(body.get("reason") or "").strip()
+                change_actor = str(body.get("actor") or "human_director").strip() or "human_director"
+                if active_tasks and not forced:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT",
+                        "存在执行中的任务子项，运行中默认锁定 AI 模型配置；如需强行变更请显式传入 force=true 与变更原因。",
+                        {
+                            "reason": "roster_locked_inflight",
+                            "revision": revision,
+                            "active_tasks": active_tasks,
+                        },
+                    )
+                if active_tasks and forced and not change_reason:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFLICT",
+                        "运行中强制变更 AI 模型配置必须填写非空变更原因（reason）。",
+                        {
+                            "reason": "roster_force_reason_required",
+                            "revision": revision,
+                            "active_tasks": active_tasks,
+                        },
+                    )
                 replacement = validated_roster(body.get("roster"))
                 replacement.keep_existing_keys(roster)
                 roster = replacement
                 revision += 1
                 encoded = roster.model_dump_json()
+                change_meta = {
+                    "actor": change_actor[:128],
+                    "reason": change_reason[:500],
+                    "forced_during_inflight": bool(active_tasks and forced),
+                    "active_tasks": active_tasks if active_tasks else [],
+                }
                 db.execute("INSERT OR REPLACE INTO execution_ai_settings VALUES (?,?,?)",
                            (session.project_id, revision, encoded))
-                db.execute("INSERT INTO execution_ai_audit VALUES (?,?,?,?)",
-                           (session.project_id, revision, utc_now_iso(), json.dumps(roster.public_settings(), ensure_ascii=False)))
+                db.execute(
+                    "INSERT INTO execution_ai_audit(project_id, revision, changed_at, roster, change_meta) VALUES (?,?,?,?,?)",
+                    (session.project_id, revision, utc_now_iso(),
+                     json.dumps(roster.public_settings(), ensure_ascii=False),
+                     json.dumps(change_meta, ensure_ascii=False)),
+                )
             effective_mode = "mock" if self.force_mock else _roster_mode(roster)
             return {"revision": revision, "roster": roster.public_settings(),
                     "saved_keys": [role for role, agent in roster.models().items() if agent.api_key],
-                    "force_mock": self.force_mock, "effective_mode": effective_mode}
+                    "force_mock": self.force_mock, "effective_mode": effective_mode,
+                    "roster_locked": bool(active_tasks), "active_tasks": active_tasks}
 
     # -----------------------------------------------------------------------
     # Total merger wiring (bornshinenew scheme §3.3/§6/§7/§8)
@@ -5400,6 +5478,7 @@ class ExecutionService:
         initial_call_count = calls_count(calls)
         producer = agent.id if agent else "deterministic_mock"
         producer_model_used = ""
+        producer_served_model = ""
         declared_bases = {}
         live_producer = agent is not None and agent.adapter != "mock"
         # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
@@ -5714,11 +5793,13 @@ class ExecutionService:
                                         "覆盖产物的 base_sha256 必须为 64 位十六进制 SHA-256。")
                                 declared_bases[entry["path"]] = base_sha
                     producer_model_used = getattr(calls, "last_model_used", "") or agent.model
+                    producer_served_model = getattr(calls, "last_served_model", "") or ""
                 else:
                     result = MockWorker(task.role).run(ctx, root, 30)
                     require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
                     manifest = result.manifest
                     producer_model_used = ""
+                    producer_served_model = ""
                 # Check the actual materialized file, including MockWorker and
                 # dual content/base64 responses where materialize chose one.
                 if sys_inputs is not None and task.req_id:
@@ -5850,6 +5931,7 @@ class ExecutionService:
                     )
                     live_review_calls += 1
                 reviewer_model_used = getattr(calls, "last_model_used", "") or reviewer.model
+                reviewer_served_model = getattr(calls, "last_served_model", "") or ""
                 reviewer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
             raw_passed = review.get("passed")
             if type(raw_passed) is not bool:
@@ -5877,7 +5959,9 @@ class ExecutionService:
                                "detail": calls.note(detail_reason),
                                "evidence": {
                                    "provider": reviewer.provider,
-                                   "model": reviewer_model_used,
+                                   "model": reviewer_served_model or reviewer_model_used,
+                                   "requested_model": reviewer_model_used,
+                                   **({"served_model": reviewer_served_model} if reviewer_served_model else {}),
                                    "adapter": reviewer.adapter,
                                    **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE}
                                       if is_bootstrap_tech else {}),
@@ -6052,7 +6136,10 @@ class ExecutionService:
                     repair_input["task"]["previous_feedback"] = prev_fb
                 repair_result = calls.call(agent, REPAIR_INSTRUCTIONS + sys_prompt, repair_input)
                 repair_calls += 1
-                record["model"] = getattr(calls, "last_model_used", "") or agent.model
+                record["model"] = getattr(calls, "last_served_model", "") or getattr(calls, "last_model_used", "") or agent.model
+                record["requested_model"] = getattr(calls, "last_model_used", "") or agent.model
+                if getattr(calls, "last_served_model", ""):
+                    record["served_model"] = getattr(calls, "last_served_model", "")
                 record["fallback_used"] = bool(getattr(calls, "last_used_fallback", False))
                 round_no = record["round"]
                 try:
@@ -6132,7 +6219,9 @@ class ExecutionService:
                 "checks": checks, "created_at": utc_now_iso(), "producer": producer,
                 "verification_mode": verification_mode,
                 **({"sys_input_normalizations": input_normalizations} if input_normalizations else {}),
-                **({"worker_model": producer_model_used or agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
+                **({"worker_model": producer_served_model or producer_model_used or agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
+                    "requested_model": producer_model_used or agent.model,
+                    **({"served_model": producer_served_model} if producer_served_model else {}),
                     "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {}),
                 **({"repair": repair_audit} if repair_audit is not None else {})}
 
@@ -6780,47 +6869,84 @@ class ExecutionService:
             return self.command(session, bundle, action, body, checked_ai=checked)
         finally:
             self.ai_runner.release_inflight(key)
-            if calls.count:
+            billable = getattr(calls, "billable_calls", calls.count)
+            non_billable = int(getattr(calls, "non_billable_count", 0) or 0)
+            failure_counts = dict(getattr(calls, "failed_attempts_by_reason", None) or {})
+            if billable or calls.cost or non_billable:
                 if on_usage is not None:
-                    on_usage(calls.count, calls.cost)
+                    on_usage(billable, calls.cost)
+                    if non_billable or failure_counts:
+                        self.record_usage(
+                            session, calls=0, cost=0.0,
+                            authorization_id=body.get("authorization_id"),
+                            non_billable_calls=non_billable,
+                            failure_counts=failure_counts,
+                        )
                 else:
                     # 无回调时服务自己落盘用量，避免直调 execute_command
                     # 的用量只留在会话内存、重启归零（第 9 项）。
                     self.record_usage(
-                        session, calls=calls.count, cost=calls.cost,
+                        session, calls=billable, cost=calls.cost,
                         authorization_id=body.get("authorization_id"),
+                        non_billable_calls=non_billable,
+                        failure_counts=failure_counts,
                     )
 
     def record_usage(self, session, *, calls: int, cost: float,
-                     authorization_id=None) -> bool:
+                     authorization_id=None, non_billable_calls: int = 0,
+                     failure_counts: dict | None = None) -> bool:
         """累计模型调用消耗：按授权持久化 + 同步会话内存镜像。
 
         持久化行以 (project, spec, authorization_id) 为键；无授权上下文
         （如 dispatch AI）记在项目级 '' 行。重启/会话重建后 _capacity
         从 execution_usage 恢复已用与 E1 切片上限，第二次调用仍被拒。
+        L3-10：非计费重试（429/连接失败/零内容超时/参数兼容重建）单独记入
+        non_billable_calls 与 failure_counts，不扣 calls_used 配额。
         """
         calls = max(0, int(calls))
+        non_billable_calls = max(0, int(non_billable_calls))
         cost = round(max(0.0, float(cost)), 6)
         key = (session.project_id, session.spec_version)
+        auth_key = str(authorization_id or "")
         # Do the SQLite write before taking _budget_lock: command transactions
         # hold the DB write lock and then acquire _budget_lock in _capacity(),
         # so taking _budget_lock first here would invert the lock order and
         # deadlock under parallel autorun with live models.
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            existing_failures = {}
+            if failure_counts:
+                row = db.execute(
+                    "SELECT failure_counts FROM execution_usage WHERE project_id=? AND spec_version=? AND authorization_id=?",
+                    (*key, auth_key),
+                ).fetchone()
+                if row and row[0]:
+                    try:
+                        parsed = json.loads(row[0])
+                        if isinstance(parsed, dict):
+                            existing_failures = {str(k): int(v) for k, v in parsed.items()}
+                    except Exception:
+                        existing_failures = {}
+                for reason, cnt in failure_counts.items():
+                    rkey = str(reason)
+                    existing_failures[rkey] = existing_failures.get(rkey, 0) + max(0, int(cnt))
+            failure_json = json.dumps(existing_failures, ensure_ascii=False)
             db.execute(
                 "INSERT INTO execution_usage(project_id,spec_version,authorization_id,"
-                "calls_used,cost_used,updated_at) VALUES (?,?,?,?,?,?)"
+                "calls_used,cost_used,non_billable_calls,failure_counts,updated_at) VALUES (?,?,?,?,?,?,?,?)"
                 " ON CONFLICT(project_id,spec_version,authorization_id) DO UPDATE SET"
                 " calls_used=calls_used+excluded.calls_used,"
                 " cost_used=ROUND(cost_used+excluded.cost_used,6),"
+                " non_billable_calls=non_billable_calls+excluded.non_billable_calls,"
+                " failure_counts=CASE WHEN excluded.failure_counts='{}' THEN execution_usage.failure_counts ELSE excluded.failure_counts END,"
                 " updated_at=excluded.updated_at",
-                (*key, str(authorization_id or ""), calls, cost, time.time()),
+                (*key, auth_key, calls, cost, non_billable_calls, failure_json, time.time()),
             )
             effective = self._effective_budget_session(db, session)
         with self._budget_lock:
             # 会话镜像照旧累加；容量口径取 max(会话, 持久化)，两边同增
             # 不双算，会话重建后由持久化兜底（见 _effective_budget_session）。
-            self.guard.record_usage(session.budget, calls=calls, cost=cost)
+            if calls or cost:
+                self.guard.record_usage(session.budget, calls=calls, cost=cost)
             ok, _ = self.guard.can_dispatch(effective.budget)
             return ok

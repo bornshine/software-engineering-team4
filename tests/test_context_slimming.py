@@ -366,11 +366,13 @@ class ContextSlimmingTest(unittest.TestCase):
             sorted(e["id"] for e in requirement["emitted_event_ids"]),
             ["EVT_BREAK_CURSE", "EVT_DRINK_RIVER_WATER"],
         )
-        # 契约 ID 白名单是 SYS 的硬约束，必须仍然存在且覆盖正向声明
+        # 契约 ID 白名单是 SYS 的硬约束，必须仍然存在且覆盖正向声明（按需求推导的权威契约）
+        from se_contracts.context import sys_contract_for_checks
+        expected_contract = sys_contract_for_checks(self.session, self.bundle)
         allowed = ctx["output_contract"]["allowed_contract_ids"]
         self.assertIn("ST_WATER_CURSE_STAGE", allowed["states"])
         self.assertIn("EVT_BREAK_CURSE", allowed["events"])
-        self.assertEqual(len(allowed["states"]), len(self.session.state_events.states))
+        self.assertEqual(len(allowed["states"]), len(expected_contract.states))
 
     # ------------------------------------------------------------------
     # 3. NAR / ART / AUD / INTEG 各自体积下降，且正向声明保留

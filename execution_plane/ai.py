@@ -910,8 +910,23 @@ class Calls:
     last_error: dict | None = None
     last_used_fallback: bool = False
     last_model_used: str = ""
+    last_requested_model: str = ""
+    last_served_model: str = ""
+    last_upstream_status: int | None = None
+    non_billable_count: int = 0
+    failed_attempts_by_reason: dict[str, int] = field(default_factory=dict)
     #: 长调用期间的心跳回调（L3 用它续租 claim，避免模型还没返回 claim 就过期）。
     heartbeat: object | None = None
+
+    @property
+    def billable_calls(self) -> int:
+        """L3-10 公平计费口径：纯 429/连接失败/零内容超时/参数兼容重建不扣任务调用配额。"""
+        return max(0, int(self.count) - int(self.non_billable_count))
+
+    def _record_non_billable(self, reason: str) -> None:
+        self.non_billable_count += 1
+        key = str(reason or "unknown")
+        self.failed_attempts_by_reason[key] = self.failed_attempts_by_reason.get(key, 0) + 1
 
     def _resolve_opener(self, url: str):
         if self.opener is not None:
@@ -944,6 +959,9 @@ class Calls:
         self.last_error = None
         self.last_used_fallback = False
         self.last_model_used = spec.model or spec.provider
+        self.last_requested_model = spec.model or spec.provider
+        self.last_served_model = ""
+        self.last_upstream_status = None
         fallback = None
         fallback_name = (spec.fallback_model or "").strip()
         if fallback_name and fallback_name != spec.model:
@@ -974,6 +992,8 @@ class Calls:
             )
             self.last_used_fallback = True
             self.last_model_used = fallback_name
+            self.last_requested_model = fallback_name
+            self.last_served_model = ""
             try:
                 return self._call_primary(fallback, instructions, context, attempts=1)
             except OrchestratorError as fallback_exc:
@@ -1194,6 +1214,8 @@ class Calls:
                                 detail,
                             ) from None
                         if outcome.timed_out:
+                            if outcome.content_chars == 0 and outcome.reasoning_chars == 0:
+                                self._record_non_billable("timeout")
                             if attempt < total_attempts:
                                 logger.warning(
                                     "执行 AI 流式请求第 %s/%s 次超时 [model=%s]: 已收 content=%s reasoning=%s 字符，将重试。",
@@ -1335,6 +1357,7 @@ class Calls:
                                     continue
                 break
             except HTTPError as exc:
+                self.last_upstream_status = int(exc.code)
                 detail = ""
                 try:
                     detail = exc.read().decode("utf-8", errors="replace")[:320]
@@ -1378,9 +1401,12 @@ class Calls:
                         use_stream = False
                         rebuilt = True
                 if rebuilt and rebuilds < 4:
+                    self._record_non_billable("param_rebuild")
                     rebuilds += 1
                     attempt -= 1
                     continue
+                if exc.code == 429:
+                    self._record_non_billable("http_429")
                 if is_retryable_http_error(exc) and attempt < total_attempts:
                     delay = _retry_delay_seconds(spec, attempt, exc)
                     logger.warning(
@@ -1403,11 +1429,15 @@ class Calls:
                         "attempts": attempt,
                         "timeout_seconds": timeout,
                         "model": spec.model,
+                        "billable_calls": self.billable_calls,
+                        "non_billable_calls": self.non_billable_count,
+                        "failed_attempts_by_reason": dict(self.failed_attempts_by_reason),
                     },
                 ) from None
             except (OSError, HTTPException) as exc:
                 cause = exc.reason if isinstance(exc, URLError) else exc
                 is_timeout = isinstance(cause, TimeoutError)
+                self._record_non_billable("timeout" if is_timeout else "connection_error")
                 if is_retryable_http_error(exc) and attempt < total_attempts:
                     delay = _retry_delay_seconds(spec, attempt, exc)
                     logger.warning(
@@ -1472,6 +1502,11 @@ class Calls:
                         "model": spec.model,
                     },
                 ) from None
+        self.last_upstream_status = 200
+        if isinstance(raw, dict):
+            served = str(raw.get("model") or "").strip()
+            if served:
+                self.last_served_model = served
         try:
             _, _, cost = extract_usage_and_cost(raw, protocol, spec.model)
         except (ValueError, TypeError, AttributeError, OverflowError):
@@ -1543,6 +1578,10 @@ class Calls:
                 )
                 if fallback is not None:
                     self.count += 1
+                    if isinstance(fallback, dict):
+                        fb_served = str(fallback.get("model") or "").strip()
+                        if fb_served:
+                            self.last_served_model = fb_served
                     try:
                         _, _, retry_cost = extract_usage_and_cost(fallback, protocol, spec.model)
                         self.cost += retry_cost
@@ -1830,9 +1869,31 @@ def _guard_artifact_write_scope(files: list, context: dict) -> None:
 
 
 def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: bool = True) -> ArtifactManifest:
-    files = result.get("files")
+    files = result.get("files") if isinstance(result, dict) else None
     if not isinstance(files, list) or not 1 <= len(files) <= 100:
-        raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "模型必须返回 1 至 100 个产物文件。")
+        if not isinstance(result, dict) or "files" not in result:
+            reason = "missing_files_field"
+        elif not isinstance(files, list):
+            reason = "files_not_list"
+        elif len(files) == 0:
+            reason = "empty_files_list"
+        else:
+            reason = "too_many_files"
+        try:
+            preview = json.dumps(result, ensure_ascii=False, default=str)[:400]
+        except Exception:
+            preview = repr(result)[:400]
+        raise OrchestratorError(
+            "ERR_EXEC_AI_RESPONSE",
+            "模型必须返回 1 至 100 个产物文件。",
+            {
+                "reason": reason,
+                "files_type": type(files).__name__,
+                "files_count": len(files) if isinstance(files, list) else None,
+                "result_keys": sorted(str(k) for k in result.keys())[:30] if isinstance(result, dict) else [],
+                "raw_preview": preview,
+            },
+        )
     # Hard guard first: no file of this batch touches disk until every path
     # is proven inside the authorized write scope (see helper docstring).
     _guard_artifact_write_scope(files, context)

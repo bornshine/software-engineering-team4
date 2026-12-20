@@ -2647,8 +2647,8 @@ class TotalMerger:
             delivery_data["audit_id"] = audit_id
             delivery_data["accepted_at"] = utc_now_iso()
             delivery_data["release_receipt"] = {
-                "plan_sha256": report.plan_sha256,
-                "acceptance_basis_sha256": report.acceptance_basis_sha256,
+                "plan_sha256": getattr(report, "plan_sha256", None),
+                "acceptance_basis_sha256": getattr(report, "acceptance_basis_sha256", None),
                 "rework_generation": generation,
                 "head_commit": head_commit,
                 "head_tree": report.head_tree,

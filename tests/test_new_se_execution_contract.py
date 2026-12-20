@@ -9,7 +9,7 @@ from uuid import uuid4
 from orchestrator.engine import OrchestratorEngine, plan_architecture
 from run_all import _load_base_yaml, configure_execution_integration
 from se_contracts.hashing import delivery_index_matches, stable_json_sha256
-from test_total_merger import BOOT, FIXTURE, PROJECT, ROOT, SPEC, ServiceChainFixture
+from tests.test_total_merger import BOOT, FIXTURE, PROJECT, ROOT, SPEC, ServiceChainFixture
 
 
 class TestNewSEExecutionContract(ServiceChainFixture):

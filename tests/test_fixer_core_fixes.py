@@ -195,18 +195,21 @@ class TestFixerCoreFixes(unittest.TestCase):
                 json.dumps({"decision": "PASS", "findings": []}),
                 json.dumps({"decision": "PASS", "findings": [{"ac_id": "WRONG-AC", "result": "PASS"}]}),
             ):
-                with patch("orchestrator.verifier.level2_qa.open_http_request", return_value=_Resp(content)):
-                    rep = run_level2_qa(
-                        task,
-                        ctx,
-                        Level1Report(passed=True, failed_checks=[], manual_required=[], details={}),
-                        load_handoff_bundle(FIXTURE),
-                        root,
-                        changed_files=[rel],
-                        is_mock_mode=False,
-                        qa_config=cfg,
-                    )
-                self.assertEqual(rep.decision, "FAIL", content)
+                with patch("orchestrator.verifier.level2_qa.open_http_request", side_effect=lambda *a, **k: _Resp(content)) as req_mock:
+                    with self.assertRaises(OrchestratorError) as exc_ctx:
+                        run_level2_qa(
+                            task,
+                            ctx,
+                            Level1Report(passed=True, failed_checks=[], manual_required=[], details={}),
+                            load_handoff_bundle(FIXTURE),
+                            root,
+                            changed_files=[rel],
+                            is_mock_mode=False,
+                            qa_config=cfg,
+                        )
+                self.assertEqual(exc_ctx.exception.code, "ERR_L2_QA_MODEL_FAILED", content)
+                self.assertEqual(exc_ctx.exception.details.get("error_type"), "qa_transport_error", content)
+                self.assertEqual(req_mock.call_count, 3, content)
 
     def test_tautological_scenario_rejected_and_missing_transitions_replay_fails(self) -> None:
         bundle = load_handoff_bundle(FIXTURE)
