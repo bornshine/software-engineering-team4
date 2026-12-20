@@ -122,9 +122,12 @@ def _extract_project_thresholds(session: SessionState, bundle: HandoffBundle, ch
             "clip_peak_16bit_max": int(checks_cfg.get("audio_clip_peak_16bit", 32767)),
             "scan_scope": "full_duration_all_channels",
         },
+        # XINTEG 是 L2 侧检查点、不进 L3 图：写域上限只记生产/联调任务，
+        # 否则 L2/L3 两侧 session 任务集不同导致 check_config 摘要漂移。
         "write_scope_ceilings": {
             tid: list(task.writable_paths)
             for tid, task in sorted(session.tasks.items())
+            if not tid.startswith("XINTEG-")
         },
     }
 

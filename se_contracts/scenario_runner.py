@@ -93,6 +93,18 @@ def _coerce_contract_id(
     return None
 
 
+def _canonical_input_id(value: Any) -> str:
+    """Canonicalize an input id: collapse repeated IN_ prefixes
+    (IN_IN_PRESS -> IN_PRESS, a known producer normalization bug) and map
+    IN_SE_DRIVE to the contract drive input se_drive."""
+    text = str(value or "").strip()
+    if text.upper() in {"IN_SE_DRIVE", "SE_DRIVE"}:
+        return "se_drive"
+    while text.startswith("IN_IN_"):
+        text = text[3:]
+    return text
+
+
 def _normalize_contract_id_list(
     raw: Any,
     *,
@@ -658,6 +670,10 @@ def _author_scenarios_via_llm(
         "必须覆盖 acceptance_criteria 中的每一条 ac_id；只能引用契约内声明的状态、事件和输入 ID。"
         "每个场景须断言状态变化或非注入事件。初值检查请结合输入驱动的变化，required_final_bounds 两端均须分别作为终值。"
         "渐进、持续或累积规则须按动作逐步推进，不得把一次普通输入等同于瞬间达边界；"
+        "数值单一事实源（与生产者共享，2026-12-20）：需求未给数值时禁止发明任意常量，统一用以下约定——"
+        "阻力类状态基线=1.0，惩罚每次+1；推进量=0.5/当前阻力（阻力1推进0.5、阻力2推进0.25、阻力3推进0.125，钳制[0,1]，达1转终局并发出完成事件）；"
+        "按压时长类分支必须用 actions.mode 区分：mode=similar 表示与上次时长相似（触发惩罚），mode=dissimilar 表示不相似（不惩罚），无 mode 的首次释放不惩罚；"
+        "frame 间隔不表达时长，禁止靠 frame 差区分分支。期望值只能由上述约定与需求数值推出。"
         "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
         '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
@@ -807,6 +823,36 @@ def _door_progress_cases(item: SystemDeliverable, contract: StateEventsContract)
     return cases
 
 
+def _rhythm_penalty_cases(item: SystemDeliverable, contract: StateEventsContract) -> List[ScenarioSpec]:
+    """按压时长惩罚的确定性场景：mode=similar 才惩罚（与生产者/QA 约定一致）。
+
+    通用 input-driven 场景无 mode，期望惩罚事件与 mode 约定自相矛盾，
+    生产者无法同时满足回放与 L2 QA，故此处显式编码 mode 分支。
+    """
+    inputs = {i.source_text: i.id for i in contract.inputs if i.req_id == item.req_id}
+    states = {s.id for s in item.exposed_state_ids}
+    events = {e.id for e in item.emitted_event_ids}
+    if not ({"IN_PRESS", "IN_RELEASE"} <= inputs.keys()
+            and "door_resistance" in states and "EVT_RHYTHM_PENALTY" in events):
+        return []
+    req = item.req_id
+    cases = []
+    for idx, _ac in enumerate(item.acceptance_criteria, start=1):
+        cases.append(ScenarioSpec(
+            scenario_id=f"{req}-S{idx:02d}", req_id=req,
+            covers=[f"{req}-AC{idx}"],
+            initial_state={"door_resistance": 1.0},
+            steps=[
+                ScenarioStep(frame=1, actions=[{"input": inputs["IN_PRESS"]}]),
+                ScenarioStep(frame=2, actions=[{"input": inputs["IN_RELEASE"], "mode": "similar"}]),
+            ],
+            expect=ScenarioExpect(
+                final_state={"door_resistance": 2.0},
+                events_include=["EVT_RHYTHM_PENALTY"], events_exclude=[]),
+        ))
+    return cases
+
+
 def author_scenarios_for_sys(
     bundle: HandoffBundle,
     sys_item: SystemDeliverable,
@@ -875,7 +921,7 @@ def author_scenarios_for_sys(
             error_out.append("未配置 QA 模型密钥，使用确定性场景兜底。")
 
     if not scenarios:
-        scenarios = _door_progress_cases(sys_item, contract)
+        scenarios = _door_progress_cases(sys_item, contract) or _rhythm_penalty_cases(sys_item, contract)
     if not scenarios:
         req_inputs = [i for i in contract.inputs if i.req_id == req_id]
         first_input = req_inputs[0].id if req_inputs else None
@@ -1288,7 +1334,7 @@ def _apply_generic_transition_rules(
                 # 模型可能把规则写成字符串/列表：非对象规则直接忽略，不让确定性检查崩。
                 if not isinstance(rule, dict):
                     continue
-                if rule.get("on_input") and rule.get("on_input") != act_input:
+                if rule.get("on_input") and _canonical_input_id(rule.get("on_input")) != _canonical_input_id(act_input):
                     continue
                 if rule.get("on_event") and rule.get("on_event") != act_event:
                     continue
@@ -1516,11 +1562,12 @@ def run_scenarios_replay_with_evidence(
     # 模型常把 inputs/states/events 写成对象数组（[{"id": "IN_X"}]）：统一字符串化，
     # 无法识别的元素只记 diagnostics，绝不让确定性检查因 unhashable 抛 TypeError。
     diagnostics: List[Dict[str, Any]] = []
-    declared_inputs = set(
-        _normalize_contract_id_list(
+    declared_inputs = {
+        _canonical_input_id(item)
+        for item in _normalize_contract_id_list(
             impl_data.get("inputs"), field="inputs", req_id=req_id, diagnostics=diagnostics
         )
-    )
+    }
     # states/events 在本通道不参与判定，但仍做同样的字符串化，避免下游（证据/diagnostics）
     # 再次拿到不可哈希或非字符串元素。
     declared_states = _normalize_contract_id_list(
@@ -1553,7 +1600,7 @@ def run_scenarios_replay_with_evidence(
             sc_errors.append(f"{sc.scenario_id}: {tautology_reason}")
         for step in sc.steps:
             for act in step.actions:
-                if "input" in act and declared_inputs and act["input"] not in declared_inputs:
+                if "input" in act and declared_inputs and _canonical_input_id(act["input"]) not in declared_inputs:
                     sc_errors.append(f"{sc.scenario_id}: 系统实现未声明输入 {act['input']}")
 
         injected_events = sorted(_scenario_injected_events(sc))

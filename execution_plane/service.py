@@ -124,7 +124,8 @@ from .repair import (
 )
 from .plan import build_execution_plan, group_blockers
 from se_contracts.release_plan import (
-    adopt_published_plan_graph, approved_scenario_files, is_xintegr_task, require_frozen_context,
+    adopt_published_plan_graph, approved_scenario_files, is_xintegr_task, l3_task_edges,
+    require_frozen_context,
     stage_approved_scenarios,
 )
 from .remote import ROUTES
@@ -162,6 +163,20 @@ GODOT_SYS_RULES = (
     "when_state 仅匹配已存在字段的字面量相等；set_state 直接赋值或用带符号数字字符串增减，"
     "仅增减支持 clamp 的 [下限,上限]。用 emit_events 数组发事件。"
     "逐条验证场景及未覆盖的业务规则，不得按场景编号硬编码。"
+    "数值单一事实源（与 QA 场景作者共享，2026-12-20）：需求未给数值时统一约定——"
+    "阻力类状态 initial_state 基线=1.0，惩罚规则 when_state 阻力=1 时 set 2.0、=2 时 set 3.0 并 emit 惩罚事件；"
+    "推进输入按 when_state 阻力分档：=1 推进+0.5、=2 推进+0.25、>=3 推进+0.125（clamp[0,1]），达1.0 转终局状态并发完成事件；"
+    "按压释放分支靠 mode 区分：on_input=IN_RELEASE 且 mode=similar 才惩罚，mode=dissimilar 或无 mode 不惩罚、不改阻力。"
+    "禁止发明契约外内部状态（如 press_start_time/last_duration/similar_count/press_count），只用契约 states。"
+    "示例 transitions（字段名按本任务契约替换）："
+    # 惩罚只写一条增量规则：分档赋值规则会在同一动作内级联命中（1->2->3）。
+    "{\"on_input\":\"IN_RELEASE\",\"mode\":\"similar\",\"set_state\":{\"door_resistance\":\"+1\"},\"emit_events\":[\"EVT_RHYTHM_PENALTY\"]}、"
+    "{\"on_input\":\"se_drive\",\"when_state\":{\"door_resistance\":1.0},\"set_state\":{\"door_progress\":\"+0.5\"}}、"
+    "{\"on_input\":\"se_drive\",\"when_state\":{\"door_resistance\":2.0},\"set_state\":{\"door_progress\":\"+0.25\"}}、"
+    "终局规则 when_state door_progress=1.0 时 set se_state=won 并 emit 完成事件（注意规则顺序：推进规则在前、终局规则在后）。"
+    "输入 ID 必须与契约逐字一致，禁止双前缀（如 IN_IN_PRESS/IN_SE_DRIVE）：契约给 IN_PRESS 就写 IN_PRESS，推进规则 on_input 必须是场景实际发送的输入（IN_PRESS/se_drive），否则回放 door_progress 恒为 0 被 QA 打回。"
+    "每个契约 input 必须被至少一条 transitions 规则处理（确定性门）：IN_PRESS 写无副作用规则 "
+    "{\"on_input\":\"IN_PRESS\",\"set_state\":{}}；推进增量带 clamp:[0,1]。"
 )
 
 def _sys_input_ids(ctx):
@@ -323,6 +338,7 @@ ART_PRODUCTION_PROMPT = (
     "美术采用极简几何 SVG，以少量基础形状、统一线宽和契约色板构成清晰轮廓，"
     "保留负空间，用形状或明暗变化区分状态，保持系列视觉节奏一致。"
     "按 output_contract 交付，逐项核对 index.yaml 中的路径、格式、尺寸、req 覆盖及全部状态变体。"
+    "每件 SVG 必须有可区分的状态语义（轮廓/明暗/色板差异写进 intent），禁止三件同构仅改尺寸；index.yaml 每项写明 state/intent 对应需求状态。"
 )
 
 
@@ -1672,6 +1688,33 @@ class ExecutionService:
                 )
         return result
 
+    def _adopt_plan_migration(self, plan, published, session, bundle):
+        """旧批次场景冻结迁移：新计划须以 supersedes 链指向当前已接单计划，
+        组与任务边逐项不变、冻结上下文有效，才采用新 published_plan。
+        已派发组授权不变（graph 旧摘要由发布契约 superseded 清单承认，
+        回执靠 audit_backfill 按冻结场景复验重建）。"""
+        frozen = (plan or {}).get("published_plan") or {}
+        approval = (((published.get("acceptance") or {}).get("acceptance_basis") or {})
+                    .get("scenario_approval") or {})
+        require(approval.get("supersedes_plan_sha256") == frozen.get("plan_sha256")
+                and published.get("groups") == frozen.get("groups")
+                # 旧计划任务边含 XINTEG 节点，新发布投影已剔除：按 L3
+                # 生产边比对，XINTEG 差异不算任务图变更。
+                and published.get("task_edges") == l3_task_edges(frozen.get("task_edges")),
+                "计划迁移 supersedes 链或组/任务边不符，拒绝采用。")
+        adopt_published_plan_graph(session, published)
+        if self.integration_owner == "execution" and not self.force_mock:
+            require_frozen_context(published, session, bundle)
+        plan.setdefault("plan_migrations", []).append({
+            "from_plan_sha256": frozen.get("plan_sha256"),
+            "to_plan_sha256": published.get("plan_sha256"),
+            "plan_version": published.get("plan_version"),
+            "adopted_at": utc_now_iso()})
+        plan["published_plan"] = published
+        plan["graph_sha256"] = published["plan_sha256"]
+        plan["revision_seq"] = published["plan_version"]
+        return plan
+
     def _receive_remote(self, db, key, session, bundle, sequence, event, attachment, digest):
         event_id = event["event_id"]
         previous = db.execute("SELECT digest FROM execution_remote_inbox WHERE project_id=? AND spec_version=? "
@@ -1689,7 +1732,9 @@ class ExecutionService:
             if self.integration_owner == "execution" and not self.force_mock:
                 require_frozen_context(published, session, bundle)
             frozen = (plan or {}).get("published_plan")
-            require(frozen is None or frozen == published, "已接单的 L2 发布计划已变化。")
+            if frozen is not None and frozen != published:
+                plan = self._adopt_plan_migration(plan, published, session, bundle)
+                frozen = published
             require(frozen is not None or not (plan or {}).get("dispatched"), "本地旧派单不可转作正式授权。")
             manifest_groups = (payload.get("manifest") or {}).get("groups")
             require(manifest_groups == [published["groups"].get(payload.get("group_id"))]
@@ -1724,7 +1769,12 @@ class ExecutionService:
             require(event["emitted_by"] == "orchestrator", "控制指令必须由编排器签发。")
             ctrl_action = payload.get("action")
             plan = plan or {**draft, "dispatched": {}}
-            if ctrl_action == "PAUSE":
+            if ctrl_action == "ADOPT_PLAN_MIGRATION":
+                published = attachment.get("published_plan")
+                require(isinstance(published, dict), "计划迁移指令缺少 published_plan。")
+                if (plan.get("published_plan") or {}).get("plan_sha256") != published.get("plan_sha256"):
+                    plan = self._adopt_plan_migration(plan, published, session, bundle)
+            elif ctrl_action == "PAUSE":
                 plan["paused_by_orchestrator"] = True
                 plan["pause_reason"] = str(payload.get("reason") or "编排器暂停派单")
             elif ctrl_action == "RESUME":
@@ -5559,6 +5609,10 @@ class ExecutionService:
                     if prev_fb:
                         sys_prompt += "\n逐条修复 previous_feedback 中的 QA finding 和失败检查，按需求复核。\n"
                 ctx.update(attempt=version, injected_faults=[], previous_feedback=prev_fb)
+                if is_integ_runtime:
+                    # 旧授权可能带 HTML 写域：生产前按引擎刷新联调写域。
+                    item["write_scope"] = _integ_write_scope(
+                        getattr(session.tech_profile, "engine_plugin_id", None))
                 ctx["writable_paths"] = item["write_scope"]
                 ctx["runtime_limits"]["per_attempt_call_cap"] = budget["per_attempt_call_cap"]
                 item_guidance = _feedback_list(item.get("guidance_notes"))
@@ -6242,9 +6296,14 @@ class ExecutionService:
         for item in group["items"].values():
             artifact = item["versions"][-1]
             files = {}
+            # 旧授权联调写域可能仍是 HTML 版；候选校验按引擎写域并集放行。
+            _scope = item["write_scope"]
+            if is_integ_task(item["task_id"]):
+                _scope = sorted(set(_scope) | set(_integ_write_scope("godot4-2d"))
+                                | set(_integ_write_scope(None)))
             for file in artifact["files"]:
                 path = file["path"]
-                require(path not in paths and is_path_allowed(path, item["write_scope"]), "候选包存在路径冲突或越界。")
+                require(path not in paths and is_path_allowed(path, _scope), "候选包存在路径冲突或越界。")
                 require(hashlib.sha256(artifact_bytes(file, blob_store=blob_store)).hexdigest() == file["sha256"], "候选包文件哈希无效。")
                 paths.add(path)
                 files[path] = file["sha256"]
@@ -6579,7 +6638,7 @@ class ExecutionService:
             targets = [dispatched[group_id]] if (group_id and group_id in dispatched) else list(dispatched.values())
             for grp in targets:
                 for item in (grp.get("items") or {}).values():
-                    if item.get("state") in {"SCREEN_REJECTED", "REJECTED_BY_GOD"} and int(item.get("autorun_retry_count") or 0) > 0:
+                    if item.get("state") in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"} and not item.get("claim") and int(item.get("autorun_retry_count") or 0) > 0:
                         item["autorun_retry_count"] = 0
                         reset_count += 1
             if reset_count:

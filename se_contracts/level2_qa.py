@@ -410,7 +410,11 @@ def _call_l2_qa_model(
     requests_made = 0
     for attempt_index in range(total_attempts):
         requests_made += 1
-        payload: Dict[str, Any] = {"model": model_name, "messages": messages}
+        # max_tokens 必须显式给足：服务端默认上限会截断长 findings JSON
+        # （Unterminated string），QA 结论整包作废（2026-12-20 真跑实证）。
+        payload: Dict[str, Any] = {"model": model_name, "messages": messages,
+                                   "max_tokens": 16384,
+                                   "reasoning_effort": "none"}
         if stream:
             payload["stream"] = True
         if with_temp:
@@ -1467,9 +1471,20 @@ def build_l2_review_messages(
             "不得因为 l1_report 声明通过、产物由旧版本/旧骨架声明而来、或旧骨架仍可运行就判 PASS。"
             "contract_checks 缺失、字段缺失或非布尔值将被系统按未证实强制判 FAIL。"
         )
+    sys_guidance = ""
+    if task.kind == TaskKind.SYS:
+        sys_guidance = (
+            "SYS 声明式系统验收口径（与生产者/QA 场景作者共享，2026-12-20）："
+            "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
+            "按压时长分支靠 on_input 的 mode 区分（mode=similar 触发惩罚、mode=dissimilar 或无 mode 不惩罚）；"
+            "数值约定：阻力基线1.0、惩罚+1、推进量0.5/阻力（1->0.5、2->0.25、3->0.125，钳制[0,1]，达1转终局并发完成事件）。"
+            "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
+            "按回放行为与契约状态/事件是否正确判定。"
+        )
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
-        "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源。"
+        + sys_guidance
+        + "必须仔细审查 artifact_excerpts 中的真实产出代码/文本/资源。"
         + ("" if task.kind == TaskKind.ART else "检查是否存在针对测试场景写死作弊、遗漏边界分支或风格违背。")
         + "artifact_excerpts 中 truncated=true 仅表示展示片段截断，不代表产物文件不完整，不得据此判缺件。"
         + tech_guidance
@@ -2013,8 +2028,8 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
 # 且 mock 夹具不承担契约落地语义；无 output_contract 的手写上下文保持旧行为。
 
 L2_CONTRACT_GATE_VERSION = "l2-contract-gate-v1"
-_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 60000
-_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 240000
+_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 10000
+_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 30000
 _L2_RUNTIME_INTEG_TASK_ID = "INTEG-RUNTIME"
 _L2_TEST_FILE_NAME_RE = re.compile(
     r"(?:^test_.+\.py$|(?:_test|_tests|\.test|\.spec)\.[A-Za-z0-9]+$)", re.I
@@ -2138,8 +2153,11 @@ def evaluate_l2_contract_grounding(
         # pack_task_context 对 req_id=None 的 SYS 只生成占位 SYS 契约（不存在的
         # integ-runtime_system.json）。INTEG-RUNTIME 的权威契约是 execution_plane
         # 的运行时联调包定义，L2 以它为准，避免按假路径误杀真实交付。
-        required = _l2_normalize_candidate_files(list(runtime_mod.REQUIRED_FILES))
-        declared = _l2_normalize_candidate_files(list(runtime_mod.REQUIRED_TEST_FILES))
+        _engine = ((ctx.get("output_contract") or {}).get("engine_plugin_id")
+                   or (ctx.get("tech_profile_excerpt") or {}).get("engine_plugin_id")
+                   or ("godot4-2d" if "game/project.godot" in manifest_set else None))
+        required = _l2_normalize_candidate_files(runtime_mod.required_files_for(_engine))
+        declared = _l2_normalize_candidate_files(runtime_mod.required_test_files_for(_engine))
     else:
         required = _l2_normalize_candidate_files(oc.get("required_files") or [])
     declared = _l2_merge_paths(declared, [p for p in required if _l2_is_test_file(p)])
@@ -2258,7 +2276,7 @@ def evaluate_l2_contract_grounding(
         static_files: List[Dict[str, Any]] = []
         for rel in manifest:
             try:
-                in_scope = bool(_l2_path_in_scope(rel, list(runtime_mod.WRITE_SCOPE))) if _l2_path_in_scope else True
+                in_scope = bool(_l2_path_in_scope(rel, runtime_mod.write_scope_for(_engine))) if _l2_path_in_scope else True
             except Exception:
                 in_scope = True
             if not in_scope:
@@ -2270,7 +2288,7 @@ def evaluate_l2_contract_grounding(
             else:
                 static_files.append({"path": rel})
         try:
-            runtime_static_violations = [str(v) for v in runtime_mod.static_violations(static_files)]
+            runtime_static_violations = [str(v) for v in runtime_mod.static_violations(static_files, engine=_engine)]
         except Exception as exc:  # fail closed：静态门本身故障不能放行
             runtime_static_violations = [
                 f"INTEG-RUNTIME 确定性静态门执行失败（{type(exc).__name__}: {exc}），按未证实拒绝"

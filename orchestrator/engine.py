@@ -1819,6 +1819,13 @@ class OrchestratorEngine:
     def _recover_existing_session(self, session: SessionState, bundle: HandoffBundle) -> SessionState:
         self.workspace_mgr.cleanup_all_verify_worktrees(session.project_id)
         session.handoff_dir = str(bundle.source_dir)
+        # 契约注册表口径修正后旧会话仍存旧派生 ID（如 IN_IN_PRESS_2）：
+        # 恢复时按当前口径重建，显式 ID 原样登记，场景/生产者口径对齐。
+        rebuilt, _warns = build_state_events_contract(bundle, session.state_events)
+        if rebuilt.model_dump() != (session.state_events.model_dump()
+                                    if session.state_events else None):
+            session.state_events = rebuilt
+            session.warnings.append("state_events 契约已按当前注册表口径重建（输入 ID 迁移）")
         self.store.save_session(session)
         self._emit(session, "SESSION_RECOVERED", payload={"spec_version": session.spec_version})
         return session
@@ -1891,6 +1898,7 @@ class OrchestratorEngine:
         target_group_ids: Optional[Iterable[str]] = None,
         target_task_ids: Optional[Iterable[str]] = None,
         budget_remaining: Optional[Dict[str, Any]] = None,
+        attachment: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Send an L3 control instruction with a fixed protocol issuer.
 
@@ -1912,6 +1920,7 @@ class OrchestratorEngine:
             spec_version,
             "execution_control",
             payload,
+            attachment=attachment,
             actor="orchestrator",
         )
 
@@ -2496,6 +2505,12 @@ class OrchestratorEngine:
                 task_attempts[key] = 0
             skip = getattr(task, "skip", None)
             task_waived[key] = bool(getattr(skip, "waiver", False))
+        # 完成权威：组已 MILESTONE_ACTIVE 即其任务已验收生效；审计回填
+        # 重交付会把任务打回 WAITING_VERIFY，不得据此锁死扩面派发。
+        for gid, entry in plan_groups.items():
+            if ((state.get("dispatched") or {}).get(gid) or {}).get("status") == "MILESTONE_ACTIVE":
+                for tid in (entry or {}).get("task_ids") or []:
+                    task_states[str(tid)] = "SUCCEEDED"
         group_kinds = {
             str(gid): str((entry or {}).get("group_kind") or "production")
             for gid, entry in plan_groups.items()
@@ -2622,12 +2637,40 @@ class OrchestratorEngine:
         if (existing == files and evidence.get("check_config_sha256") == check_config["config_sha256"]
                 and evidence.get("handoff_sha256") == session.canonical_sha256):
             return session
-        if state["dispatched"]:
+        # 旧批次迁移：计划从未冻结（existing 为 None）但已有派发时，允许
+        # 一次性批准当前场景并记录 supersedes 链；已冻结计划变更场景仍须
+        # 新需求版本（批次内判据不可漂移）。旧组回执靠 audit_backfill 按
+        # 冻结场景复验重建，不静默沿用旧绑定。
+        # 场景内容不变（existing==files）时也允许重冻结：检查配置口径
+        # 修正后 basis 须更新，场景判据本身未漂移，supersedes 链续记。
+        # 冻结场景引用当前契约外输入（旧注册表派生 ID bug）时判据客观无效，
+        # 允许纠正迁移：新场景须经著写校验，旧组靠 audit_backfill 复验。
+        _contract_inputs = {i.id for i in session.state_events.inputs} if session.state_events else set()
+        _existing_invalid = False
+        if existing:
+            for _f in existing.values():
+                for _sc in (yaml.safe_load(_f["content"]) or {}).get("scenarios", []):
+                    for _step in _sc.get("steps", []):
+                        for _act in _step.get("actions", []):
+                            if "input" in _act and _act["input"] not in _contract_inputs:
+                                _existing_invalid = True
+                    if "EVT_RHYTHM_PENALTY" in ((_sc.get("expect") or {}).get("events_include") or []):
+                        _modes = [_a.get("mode") for _s in _sc.get("steps", [])
+                                  for _a in _s.get("actions", [])]
+                        if "similar" not in _modes:
+                            _existing_invalid = True
+        migrating = bool(state["dispatched"]) and (
+            existing is None or existing == files or _existing_invalid)
+        if state["dispatched"] and not migrating:
             raise OrchestratorError(
                 "ERR_ACCEPTANCE_BATCH_ACTIVE", "已有派发授权，请通过新需求版本重新批准并验收。")
+        old_plan = plan.get("published_plan") or {}
         plan["revision_seq"] += 1
         approval = {"version": plan["revision_seq"], "approved_by": actor, "approved_at": utc_now_iso(),
                     "manifest_sha256": manifest_sha256, "files": files}
+        if migrating:
+            approval["supersedes_plan_sha256"] = old_plan.get("plan_sha256")
+            approval["migrated_dispatched_groups"] = sorted(state["dispatched"])
         plan["published_plan"] = publish_plan(
             session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])}, bundle=bundle,
             check_config=check_config,
@@ -2639,6 +2682,15 @@ class OrchestratorEngine:
         self.store.save_session(session)
         self._emit(session, "ACCEPTANCE_SCENARIOS_APPROVED", payload={
             "manifest_sha256": manifest_sha256, "plan_version": plan["revision_seq"], "actor": actor})
+        if migrating:
+            # L3 已接单旧计划：同步迁移指令，L3 校验 supersedes 链后采用
+            # 新 published_plan（组/任务边不变），否则新派单与合流全被拒。
+            self._send_execution_control(
+                session.project_id, session.spec_version,
+                action="ADOPT_PLAN_MIGRATION",
+                reason="旧批次场景冻结迁移：批准当前场景，组与任务边不变",
+                decided_by=actor,
+                attachment={"published_plan": plan["published_plan"]})
         return session
 
     def _author_scenarios_for_dispatch(
@@ -2855,7 +2907,14 @@ class OrchestratorEngine:
                                         for t in entry["task_ids"]},
                     }
 
-            if not candidates:
+            # 正式未冻结批次（新批次或旧批次迁移）即使暂无就绪候选，也要
+            # 先著写场景并返回批准提案，否则批准入口永远等不到（联调组
+            # 就绪时才暴露，届时合流已被冻结门拦死）。
+            _formal_unfrozen = (self.integration_owner == "execution"
+                                and not self.is_mock_mode()
+                                and approved_scenario_files(
+                                    state["plan"].get("published_plan")) is None)
+            if not candidates and not _formal_unfrozen:
                 result: Dict[str, Any] = {"dispatched_groups": []}
                 if blockers:
                     result["dispatch_blockers"] = blockers
@@ -2897,7 +2956,7 @@ class OrchestratorEngine:
                 basis = published_acceptance_evidence(published)
                 if local_check_config["config_sha256"] != basis["check_config_sha256"]:
                     raise OrchestratorError("ERR_ACCEPTANCE_CHECK_DRIFT", "检查配置已变更，请重新批准验收版本。")
-            author_groups = plan_groups.values() if formal and frozen is None and candidates else candidates
+            author_groups = plan_groups.values() if formal and frozen is None else candidates
             for entry in author_groups:
                 if entry["group_id"] in pending_gids:
                     continue  # 待发事件内容已锁定，重送不重新著场景
@@ -2952,13 +3011,14 @@ class OrchestratorEngine:
                     items=missing_authoring,
                 )
 
-            if formal and frozen is None and candidates:
+            if formal and frozen is None:
                 if any("failure" in result for result in authored.values()):
                     return {"dispatched_groups": [], "paused": False, "scenario_approval_required": True}
                 files = self._scenario_approval_files(session, bundle, plan_groups)
                 return {"dispatched_groups": [], "paused": False, "scenario_approval_required": True,
                         "manifest_sha256": stable_json_sha256(files),
-                        "scenario_files": {path: file["sha256"] for path, file in files.items()}}
+                        "scenario_files": {path: file["sha256"] for path, file in files.items()},
+                        "dispatch_blockers": blockers}
 
             _, head_commit, _, _ = self._git_head_and_tree(project_id)
             dispatched_ids: List[str] = []
@@ -3736,6 +3796,31 @@ class OrchestratorEngine:
             if qa is None or generation != current_generation:
                 return {"changed": True, "failed": False, "state": integ_state,
                         "project_state": session.project_state.value}
+        # reject_total 打回后 L3 组 delivery 撤销、子项 missing，但 L2
+        # dispatched 仍 MILESTONE_ACTIVE，dispatch 永不重派（145轮实证）。
+        # 以 L3 快照为准同步返工状态，允许重新派单授权。
+        if integ_state == "REWORK":
+            _changed_rework = False
+            for _gid, _grp in (snap.get("groups") or {}).items():
+                if not isinstance(_grp, dict):
+                    continue
+                _blockers = [str(b) for b in (_grp.get("blockers") or [])]
+                # 已合流组 delivery 同样为 None 且 blockers 非空（146轮误伤），
+                # 只认被 reject_total 打回的组：有总合流拒收记录/返工范围/撤销交付。
+                if (_grp.get("delivery") or not _blockers
+                        or not _grp.get("rework_scope")):
+                    continue
+                _rec = state["dispatched"].get(_gid)
+                if _rec and _rec.get("status") == "MILESTONE_ACTIVE":
+                    _rec["status"] = "REWORK_REQUESTED"
+                    _rec["rework_task_ids"] = _blockers
+                    for _tid in _blockers:
+                        if _tid in session.tasks:
+                            session.tasks[_tid].state = TaskStatus.FAILED
+                    _changed_rework = True
+            if _changed_rework:
+                self.store.save_session(session)
+                self._save_e1_e8_state(project_id, state)
         ignored = None
         if (qa is None or qa.get("verification_mode") != "real"
                 or approved_scenario_files(published) is None):

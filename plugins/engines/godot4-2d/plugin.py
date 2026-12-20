@@ -53,6 +53,14 @@ func _load_system_spec(req_id: String) -> Variant:
 				return parsed
 	return null
 
+func _canon_input(value: String) -> String:
+	var text := value.strip_edges()
+	if text.to_upper() == "IN_SE_DRIVE" or text.to_upper() == "SE_DRIVE":
+		return "se_drive"
+	while text.begins_with("IN_IN_"):
+		text = text.substr(3)
+	return text
+
 func _equal(a: Variant, b: Variant) -> bool:
 	# JSON numbers parse as floats. Avoid invalid cross-type Variant comparisons.
 	return typeof(a) == typeof(b) and a == b
@@ -154,7 +162,7 @@ func _init() -> void:
 	var raw_inputs = impl.get("inputs", [])
 	if typeof(raw_inputs) == TYPE_ARRAY:
 		for inp in raw_inputs:
-			declared_inputs[str(inp)] = true
+			declared_inputs[_canon_input(str(inp))] = true
 	var steps = scenario.get("steps", [])
 	if typeof(steps) == TYPE_ARRAY:
 		for step in steps:
@@ -167,7 +175,7 @@ func _init() -> void:
 				if typeof(act) != TYPE_DICTIONARY:
 					continue
 				if act.has("input"):
-					var inp_id := str(act.get("input"), "")
+					var inp_id := _canon_input(str(act.get("input", "")))
 					if not declared_inputs.is_empty() and not declared_inputs.has(inp_id):
 						errors.append("系统实现未声明输入 %s" % inp_id)
 
@@ -191,13 +199,13 @@ func _init() -> void:
 			for act in actions:
 				if typeof(act) != TYPE_DICTIONARY:
 					continue
-				var act_input := str(act.get("input", ""))
+				var act_input := _canon_input(str(act.get("input", "")))
 				var act_event := str(act.get("inject_event", ""))
 				# Injected events stimulate on_event rules, never count as outputs.
 				for rule in transitions:
 					if typeof(rule) != TYPE_DICTIONARY:
 						continue
-					if rule.has("on_input") and str(rule.get("on_input")) != act_input:
+					if rule.has("on_input") and _canon_input(str(rule.get("on_input"))) != act_input:
 						continue
 					if rule.has("on_event") and str(rule.get("on_event")) != act_event:
 						continue

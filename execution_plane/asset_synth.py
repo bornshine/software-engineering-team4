@@ -31,6 +31,8 @@ def synthesize_wav_bytes(
     *,
     duration_sec: float = 1.2,
     freq_hz: float = 440.0,
+    freq_end_hz: float | None = None,
+    drift_period_sec: float | None = None,
     sample_rate: int = 16000,
     peak_ratio: float = 0.42,
 ) -> bytes:
@@ -45,13 +47,21 @@ def synthesize_wav_bytes(
         wf.setframerate(sample_rate)
         fade = max(1, min(n_frames // 10, int(0.02 * sample_rate)))
         frames = bytearray()
+        phase = 0.0
         for i in range(n_frames):
             env = 1.0
             if i < fade:
                 env = i / fade
             elif i > n_frames - fade:
                 env = max(0.0, (n_frames - i) / fade)
-            sample = int(amp * env * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+            if freq_end_hz and drift_period_sec:
+                phase_t = i / sample_rate
+                inst = (freq_hz + freq_end_hz) / 2 + (freq_end_hz - freq_hz) / 2 * math.sin(2.0 * math.pi * phase_t / drift_period_sec - math.pi / 2)
+                # integrate instantaneous frequency numerically via cumulative phase
+                phase += 2.0 * math.pi * inst / sample_rate
+                sample = int(amp * env * math.sin(phase))
+            else:
+                sample = int(amp * env * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
             sample = max(-32766, min(32766, sample))
             frames.extend(struct.pack("<h", sample))
         wf.writeframes(bytes(frames))
@@ -314,7 +324,13 @@ def materialize_assets(
             out_path = workdir / rel_file
             out_path.parent.mkdir(parents=True, exist_ok=True)
             freq = 330.0 + ((idx * 110) % 440)
-            out_path.write_bytes(synthesize_wav_bytes(duration_sec=dur, freq_hz=freq))
+            intent = str(item.get("intent") or "")
+            hz = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*Hz", intent)]
+            per = re.search(r"(\d+(?:\.\d+)?)\s*秒周期", intent)
+            if len(hz) >= 2 and per:
+                out_path.write_bytes(synthesize_wav_bytes(duration_sec=dur, freq_hz=min(hz), freq_end_hz=max(hz), drift_period_sec=float(per.group(1))))
+            else:
+                out_path.write_bytes(synthesize_wav_bytes(duration_sec=dur, freq_hz=freq))
             produced[rel_file] = out_path
             normalized_items.append(item)
 

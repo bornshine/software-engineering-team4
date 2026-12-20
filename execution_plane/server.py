@@ -1182,7 +1182,13 @@ class StandaloneExecutionRuntime:
             snap = self.get_snapshot(project_id)
             grp = (snap.get("groups") or {}).get(target_gid) or {}
             delivery = grp.get("delivery") or {}
-            if delivery.get("status") != "DELIVERED" or not grp.get("candidate"):
+            dirty = False
+            if delivery.get("status") == "MILESTONE_ACTIVE" and grp.get("candidate"):
+                merger = service._get_total_merger()
+                dirty = bool(merger is not None and hasattr(merger, "package_status")
+                             and merger.package_status(project_id, spec_version, target_gid,
+                                                       grp["candidate"]["package_sha256"]) == "DIRTY")
+            if (delivery.get("status") != "DELIVERED" and not dirty) or not grp.get("candidate"):
                 return
             try:
                 snap = self.apply_command(
@@ -1212,7 +1218,7 @@ class StandaloneExecutionRuntime:
                 stopped_reason = "总合流验证通过，等待人工批准生效（activate）。"
 
         _initial_grp = (snap.get("groups") or {}).get(target_gid) or {}
-        if (_initial_grp.get("delivery") or {}).get("status") == "DELIVERED":
+        if (_initial_grp.get("delivery") or {}).get("status") in ("DELIVERED", "MILESTONE_ACTIVE"):
             _autorun_total_merge(lambda step: steps.append(step))
             delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
             return {

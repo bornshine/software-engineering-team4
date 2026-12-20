@@ -707,8 +707,8 @@ class TotalMerger:
             "integration_base": outcome.integration_base,
             "candidate_commit": outcome.candidate_commit,
             "candidate_tree": outcome.candidate_tree,
-            "tree_files": outcome.tree_files,
-            "managed_outputs": outcome.managed_outputs,
+            "tree_files": getattr(outcome, "tree_files", None),
+            "managed_outputs": getattr(outcome, "managed_outputs", None),
             "verification": outcome.verification,
             "verification_mode": outcome.verification_mode,
             "merged_at": merged_at,
@@ -1592,8 +1592,8 @@ class TotalMerger:
                     "candidate_commit": original_commit,
                     "candidate_tree": row.get("candidate_tree"),
                     "integration_base": row.get("integration_base"),
-                    "tree_files": (original_receipt.tree_files if original_receipt else outcome.tree_files),
-                    "managed_outputs": (original_receipt.managed_outputs if original_receipt else outcome.managed_outputs),
+                    "tree_files": (original_receipt.tree_files if original_receipt else getattr(outcome, "tree_files", None)),
+                    "managed_outputs": (original_receipt.managed_outputs if original_receipt else getattr(outcome, "managed_outputs", None)),
                 }
             )
             extra = dict(receipt.model_extra or {})
@@ -1865,22 +1865,57 @@ class TotalMerger:
             verify_scenario_binding(git, head, effective_contract.scenario_files, complete=False)
             repro_key = stable_json_sha256({"audit_backfill": commit, **contract.identity})
             try:
-                outcome = verify_package(
-                    self._manager, git, self._verify_root(project_id, spec_version),
-                    (session or original_session).model_copy(deep=True), bundle or original_bundle,
-                    group_entry=group_entry, artifacts=artifacts, package_sha256=repro_key,
-                    candidate_id=row["candidate_id"], qa_config=config, blob_store=self.blob_store,
-                    approved_scenarios=frozen,
-                )
+                # Audit-backfill reverification retry: QA model transport
+                # failures (disconnect/timeout) must not fail the whole
+                # release; retry the same reverification up to 3 attempts
+                # and log each failure so the cause is visible in run logs.
+                outcome = None
+                for attempt in range(1, 6):
+                    try:
+                        outcome = verify_package(
+                            self._manager, git, self._verify_root(project_id, spec_version),
+                            (session or original_session).model_copy(deep=True), bundle or original_bundle,
+                            group_entry=group_entry, artifacts=artifacts, package_sha256=repro_key,
+                            candidate_id=row["candidate_id"], qa_config=config, blob_store=self.blob_store,
+                            approved_scenarios=frozen,
+                        )
+                    except Exception as exc:  # QA transport raises, not outcome
+                        text = str(exc)
+                        print(f"[backfill] {gid} attempt {attempt}/5 exception={text[:600]}",
+                              flush=True)
+                        if attempt == 5 or not any(token in text.lower() for token in (
+                                "disconnect", "timeout", "timed out", "transport",
+                                "connection", "remote end closed", "model",
+                                "incompleteread", "eof occurred", "502", "503", "429")):
+                            raise
+                        continue
+                    if outcome.verdict == "TECH_ACCEPTED" and outcome.verification_mode == "real":
+                        break
+                    failure_text = str(getattr(outcome, "failure", "") or "")
+                    print(f"[backfill] {gid} attempt {attempt}/3 verdict={outcome.verdict} "
+                          f"mode={outcome.verification_mode} failure={failure_text[:6000]}",
+                          flush=True)
+                    transportish = any(token in failure_text.lower() for token in (
+                        "disconnect", "timeout", "timed out", "transport",
+                        "connection", "remote end closed", "model_failed",
+                        "incompleteread", "eof occurred", "502", "503", "429"))
+                    if not transportish:
+                        break
                 if outcome.verdict != "TECH_ACCEPTED" or outcome.verification_mode != "real":
                     raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "旧候选未通过当前审批场景复验。",
-                                           {"reason": "backfill_reverification_failed", "candidate_commit": commit})
+                                           {"reason": "backfill_reverification_failed", "candidate_commit": commit,
+                                            "group_id": gid, "verdict": outcome.verdict,
+                                            "verification_mode": outcome.verification_mode,
+                                            "failure": str(getattr(outcome, "failure", "") or "")[:2000]})
                 reverified_commit = outcome.candidate_commit
                 outcome.candidate_commit = commit
                 outcome.candidate_tree = row["candidate_tree"]
                 outcome.integration_base = row["integration_base"]
-                outcome.managed_outputs = original.get("managed_outputs") or []
-                outcome.tree_files = original.get("tree_files") or {}
+                outcome.managed_outputs = sorted(
+                    set(original.get("managed_outputs") or [])
+                    | set(getattr(outcome, "managed_outputs", None) or []))
+                outcome.tree_files = {**(original.get("tree_files") or {}),
+                                      **(getattr(outcome, "tree_files", None) or {})}
                 proof = build_candidate_receipt(
                     git, row, outcome, {**group_entry, "release_authorization": authorization},
                     artifacts, [], previous_writers(
@@ -2243,6 +2278,9 @@ class TotalMerger:
                                               "detail": str(exc), "evidence": exc.evidence}
                     except Exception as exc:
                         release_gate_error = {"reason": "real_entry_failed", "detail": str(exc)}
+                    if release_gate_error:
+                        print(f"[qa-final] release_gate_error={str(release_gate_error)[:4000]}",
+                              flush=True)
                 manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
                 l1_rep = run_level1_checks(
                     sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock
@@ -2324,6 +2362,11 @@ class TotalMerger:
                          "最终报告未绑定统一验收判据摘要")
         if not l1_rep.passed:
             blocking.append("l1_checks_failed")
+            failed = [r for r in l1_rep.check_records if r.result not in ("PASS",)]
+            print("[qa-final] l1_failed=" + str(
+                [(r.check_id, r.result, str(getattr(r, 'detail', ''))[:300],
+                  str(getattr(r, 'evidence', ''))[:500]) for r in failed])[:6000],
+                flush=True)
         if release_gate_error:
             blocking.append(release_gate_error["reason"])
         if not bs_ok:

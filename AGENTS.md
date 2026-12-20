@@ -84,10 +84,12 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 
 - **主线分支 `new-SE`**；`main` 不直接动（合并须经负责人确认，PR #23 曾 dirty 待处理）。
 `bornshinenew` 为 HTML RELEASED 的历史分支，不再推进。
-- **Godot 全链路**：8 组中 6 组已激活合流（TG-BOOTSTRAP-TECH、TG-M01、TG-M02、
-TG-M03、TG-M04、TG-M06），卡 **TG-M05**（SYS-002 按压时长逻辑与美术产物
-L2 QA 收敛中）；TG-INTEG-RUNTIME 联调组未派；QA-FINAL 未跑，未 RELEASED。
-游戏 `one-click-door-godot` 尚不能交付试玩。
+- **Godot 全链路（真 API 已跑 168 轮，2026-12-20 晚）**：8 组中 6 组已激活合流
+（TG-BOOTSTRAP-TECH、TG-M01、TG-M02、TG-M03、TG-M04、TG-M06），卡 **TG-M05**
+（美术三件 SVG 状态语义区分连续被 L2 QA 打回，生产规则已补、生产者未收敛）；
+TG-INTEG-RUNTIME 联调组等 M05；QA-FINAL 未跑通，未 RELEASED。
+游戏 `one-click-door-godot` 尚不能交付试玩。168 轮实证沉淀的待修复项见
+`docs/12_20_repair_list_for_codex.md`（P0 挡 RELEASED 项在前）。
 - **审计整改**（`docs/12_20_l2_l3_remaining_audit.md` → `docs/12_20_l2_l3_audit_remediation.md`）：
 P0（完成权威回写、acceptance_basis、expected_groups、场景单一来源、reject 回执）与
 P1（QA-FINAL 状态同步与 HTTP 422 失败语义、最终 QA 上下文绑定、默认 execution owner E2E、

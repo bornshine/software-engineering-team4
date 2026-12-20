@@ -92,6 +92,10 @@ class ReleaseContract(BaseModel):
     godot_executable: str | None = Field(
         default=None, exclude_if=lambda value: value is None)
     audit_backfill: dict[GitObject, Name] = Field(default_factory=dict)
+    # 旧批次迁移：已派发组授权 graph 摘要指向被 supersedes 的旧计划；
+    # 运营在契约里显式承认该链（exclude_if 保持旧契约 identity 不变）。
+    superseded_plan_sha256s: list[Digest] = Field(
+        default_factory=list, exclude_if=lambda value: not value)
 
     @field_validator("engine", mode="before")
     @classmethod

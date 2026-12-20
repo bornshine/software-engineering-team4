@@ -692,6 +692,7 @@ def _build_output_contract(
                 '状态区间用 binds.state_range，必须同时含 state_id、整数 min 和 max（min ≤ max，表示状态值边界，不是 Hz）。'
                 'ID 和区间按本任务契约与需求填写。要求随状态发生频率漂移时，同条还须用 intent 说明'
                 '状态如何驱动频率变化（方向或映射，遵守需求指定的频段和曲线）；仅写名称、区间或音量变化不足。'
+                '禁止 state_range min=max=0 的退化区间；se_state 是字符串状态不得用数值区间冒充，环境音持续存在用 door_progress 区间 min=0、max=1 绑定并在 intent 写明频率漂移频段与周期（如 45-55Hz、约8秒正弦漂移）。'
                 '示例（替换为真实 ID 和范围，数值非验收条件）：'
                 '{"binds":{"state_range":{"state_id":"<状态ID>","min":0,"max":10}},'
                 '"intent":"状态从 0 增至 10 时，中心频率从 80 Hz 线性降至 60 Hz"}'
@@ -800,6 +801,12 @@ def pack_task_context(
     understanding_echo: Optional[Dict[str, Any]] = None
     system_interaction_rules: List[Dict[str, Any]] = []
 
+    _engine = str(getattr(session.tech_profile, "engine_plugin_id", "") or "")
+    _godot = "godot" in _engine.lower()
+    _entry = ("game/project.godot、game/scenes/main.tscn 与 game/src/main.gd"
+              if _godot else "game/src/main.js 与 game/index.html")
+    _required = (["game/project.godot", "game/scenes/main.tscn", "game/src/main.gd"]
+                 if _godot else ["game/src/main.js", "game/index.html"])
     if task.kind == TaskKind.TECH:
         discipline_gc = bundle.system_requirements.global_constraints
         if bundle.system_requirements.understanding_echo is not None:
@@ -860,16 +867,16 @@ def pack_task_context(
             "scope": "formally_scheduled_runtime_integration",
             "deliverable_spec": (
                 "正式运行时联调包：把全部已合入 SYS 系统声明与叙事/美术/音频 generated 索引"
-                "真正接入运行时入口；入口文件为 game/src/main.js 与 game/index.html。"
+                f"真正接入运行时入口；入口文件为 {_entry}。"
             ),
             "guidance": list(task.guidance_notes),
-            "required_files": ["game/src/main.js", "game/index.html"],
+            "required_files": _required,
         }
         acceptance_list = [
             {
                 "ac_id": "INTEG-RUNTIME-AC1",
                 "text": (
-                    "运行时入口 game/src/main.js 与 game/index.html 真正接入已合入的 SYS 系统声明"
+                    f"运行时入口 {_entry} 真正接入已合入的 SYS 系统声明"
                     "与 narrative/art/audio generated 索引，不再是 TECH 骨架占位，且不越出本任务写域。"
                 ),
             },

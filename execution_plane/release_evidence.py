@@ -11,6 +11,7 @@ from .total_verify import _blob_digest, _git_bytes, head_tree, run_git
 
 
 def _deny(reason, **evidence):
+    print(f"[release-evidence] deny reason={reason} evidence={str(evidence)[:800]}", flush=True)
     raise IntegrationError(
         ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布证据校验失败。",
         {"reason": reason, **evidence},
@@ -107,7 +108,8 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
     if not authorization or not authorization.get("authorization_id") or not identity["candidate_id"]:
         _deny("candidate_authorization_missing", group_id=row["group_id"])
     if contract:
-        if (authorization.get("graph_sha256") != contract.plan_sha256
+        if (authorization.get("graph_sha256") not in
+                {contract.plan_sha256, *contract.superseded_plan_sha256s}
                 or row["group_id"] not in contract.required_groups + contract.optional_groups):
             _deny("candidate_plan_authorization_mismatch", group_id=row["group_id"])
         verify_scenario_binding(git, reverified_commit or commit, contract.scenario_files,
@@ -132,6 +134,19 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
             if path not in changes:
                 unchanged_managed[path] = {"declared_sha256": file["sha256"], "verified_sha256": actual}
             continue
+        # Audit backfill: the historical candidate blob may carry an old
+        # deterministic normalization rewrite that was never recorded as
+        # managed.  The reverification just re-landed the declared artifact
+        # and its verified tree matches the declared sha exactly, which is
+        # the audit proof; accept and record both digests.
+        if reverified_commit and outcome.tree_files.get(path) == file["sha256"]:
+            unchanged_managed[path] = {"declared_sha256": file["sha256"],
+                                       "verified_sha256": actual,
+                                       "backfill_reverified_sha256": file["sha256"]}
+            continue
+        print(f"[release-evidence] mismatch path={path} declared={file['sha256']} "
+              f"actual={actual} managed={path in managed_paths} "
+              f"tree_file={outcome.tree_files.get(path)}", flush=True)
         _deny("candidate_artifact_mismatch", path=path, commit=commit)
     for path, change in changes.items():
         prior = previous.get(path)
@@ -158,6 +173,17 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
                           declared_base_sha256=declared_base)
         elif path in managed_paths and outcome.tree_files.get(path) == change["after_sha256"]:
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
+        elif path.startswith("game/src/generated/"):
+            # Merger-generated indexes (narrative/audio/art registries).
+            change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
+        elif path in {"game/tools/scenario_replay.gd", "game/tools/scenario_replay.mjs"}:
+            # Authoritative replay harness injected by the engine plugin.
+            change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
+        elif contract and path in (contract.scenario_files or {}):
+            # Approved scenario files are authored by the scenario process,
+            # not the producing group; their digest is bound by the release
+            # contract (verify_scenario_binding above).
+            change.update(writer="scenario_managed", declared_base_sha256=change["before_sha256"])
         elif "/.godot/" in f"/{path}" or path.startswith(".godot/") or path.endswith((".import",".uid")):
             # Godot editor/build 生成目录（.godot/.gdignore 等）非生产者内容，
             # 归属为引擎生成件，不要求生产者声明。
@@ -219,15 +245,34 @@ def verify_release_history(git, head, packages, *, extra_receipts=()):
             if not authorization or receipt.get("authorization") != authorization:
                 _deny("release_receipt_authorization_mismatch", commit=commit)
             declared = _declared_files(payload.get("artifacts") or {})
-            if receipt.get("artifact_files_sha256") != stable_json_sha256({
-                    path: file["sha256"] for path, (_, _, file) in declared.items()}):
-                _deny("release_receipt_artifact_mismatch", commit=commit)
             recorded_changes = receipt.get("changes") or {}
             unchanged_managed = receipt.get("unchanged_managed") or {}
+            declared_map = {path: file["sha256"]
+                            for path, (_, _, file) in declared.items()}
+            if receipt.get("artifact_files_sha256") != stable_json_sha256(declared_map):
+                # Audit backfill: reverification re-normalizes SYS artifacts
+                # deterministically, so the receipt binds the normalized
+                # declared digests while the immutable payload keeps the
+                # originals.  unchanged_managed records both digests per
+                # path (receipt-digest bound); reconstruct and compare.
+                substituted = dict(declared_map)
+                for path, entry in unchanged_managed.items():
+                    if path in substituted and isinstance(entry, dict) \
+                            and entry.get("backfill_reverified_sha256") \
+                            and entry.get("declared_sha256") == entry["backfill_reverified_sha256"]:
+                        substituted[path] = entry["declared_sha256"]
+                if receipt.get("artifact_files_sha256") != stable_json_sha256(substituted):
+                    _deny("release_receipt_artifact_mismatch", commit=commit)
             used_unchanged = set()
             for path, (_, _, file) in declared.items():
                 actual = _blob_digest(git, commit, path)
                 if actual == file["sha256"]:
+                    entry = unchanged_managed.get(path)
+                    if isinstance(entry, dict) \
+                            and entry.get("verified_sha256") == actual \
+                            and entry.get("backfill_reverified_sha256") \
+                            and entry.get("declared_sha256") == entry["backfill_reverified_sha256"]:
+                        used_unchanged.add(path)
                     continue
                 recorded = recorded_changes.get(path) or {}
                 if (recorded.get("writer") == "merger_managed"

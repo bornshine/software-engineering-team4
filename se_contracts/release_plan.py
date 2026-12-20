@@ -278,14 +278,17 @@ def require_frozen_context(plan, session, bundle):
     return files
 
 
-def stage_approved_scenarios(root, files, req_ids):
+def stage_approved_scenarios(root, files, req_ids, replace_stale=False):
     paths = []
+    if req_ids is None:
+        req_ids = [rel.split("/")[-2].upper() for rel in files]
     for req_id in sorted(set(req_ids)):
         rel = f"{get_scenario_dir(req_id)}index.yaml"
         if rel not in files:
             raise OrchestratorError("ERR_ACCEPTANCE_SCENARIO_MISSING", f"缺少已批准场景 {rel}。")
         target = Path(root) / rel
-        if target.is_file() and compute_file_sha256(target) != files[rel]["sha256"]:
+        if (not replace_stale and target.is_file()
+                and compute_file_sha256(target) != files[rel]["sha256"]):
             raise OrchestratorError("ERR_ACCEPTANCE_SCENARIO_DRIFT", f"验收场景与已批准内容不符 {rel}。")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(files[rel]["content"].encode("utf-8"))
@@ -408,7 +411,10 @@ def _task_graph_compatible(session, edges, local_edges):
                   if task.kind in (TaskKind.SYS, TaskKind.NAR, TaskKind.ART, TaskKind.AUD)
                   and tid != RUNTIME_TASK_ID}
     extra_keys = set(edges) - set(local_edges)
-    if set(local_edges) - set(edges) or not all(is_xintegr_task(t) for t in extra_keys):
+    # 反向亦合法：L2 本地会话带 XINTEG，投影后的发布计划已剔除。
+    missing_keys = set(local_edges) - set(edges)
+    if (not all(is_xintegr_task(t) for t in extra_keys)
+            or not all(is_xintegr_task(t) for t in missing_keys)):
         return False
     graph = {}
     for tid, deps in edges.items():
@@ -421,7 +427,10 @@ def _task_graph_compatible(session, edges, local_edges):
         if not graph[tid] or not graph[tid] <= production:
             return False
     for tid, baseline in local_edges.items():
-        deps, base = graph[tid], set(baseline)
+        if tid in missing_keys:
+            continue
+        deps = graph[tid]
+        base = {d for d in baseline if d not in missing_keys}
         if not base <= deps:
             return False
         extra = deps - base
@@ -470,6 +479,11 @@ def adopt_published_plan_graph(session, plan, *, validate=True):
         return plan
     edges = plan["task_edges"]
     candidate = deepcopy(session.tasks)
+    # 计划图已投影剔除 XINTEG（新发布口径）时，清掉会话里旧计划镜像的
+    # XINTEG 检查点，否则 local_edges 多出节点、校验误判任务图变更。
+    if not any(is_xintegr_task(tid) for tid in edges):
+        candidate = {tid: task for tid, task in candidate.items()
+                     if not is_xintegr_task(tid)}
     for tid, deps in edges.items():
         if not isinstance(deps, list) or not all(isinstance(dep, str) for dep in deps):
             continue

@@ -1015,10 +1015,10 @@ def _verify_in_worktree(
             workdir, session, bundle, group_entry, is_mock=is_mock, qa_config=qa_config)
     else:
         from se_contracts.release_plan import stage_approved_scenarios
+        # 全部已批准场景注入候选树：旧基线里的过期场景文件否则会在
+        # 回执绑定校验时以 digest mismatch 拒绝本组（场景单一事实源）。
         authored_scenarios = stage_approved_scenarios(
-            workdir, approved_scenarios,
-            [task.req_id for tid, task in session.tasks.items()
-             if tid in expected_ids and task.kind == TaskKind.SYS and task.req_id])
+            workdir, approved_scenarios, None, replace_stale=True)
     for rel in authored_scenarios:
         fp = workdir / rel
         if fp.is_file():
