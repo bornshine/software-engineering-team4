@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>架构关系画布 · 游策工作台</title>
+  <link rel="stylesheet" href="architecture.css?v=6.9.1" />
+</head>
+<body>
+  <div id="arch-app" class="arch-studio">
+    <!-- 顶部轻盈控制栏 -->
+    <header class="arch-topbar">
+      <div class="tb-left">
+        <span class="tb-suit" aria-hidden="true">✦</span>
+        <div class="tb-title-group">
+          <h1>架构关系画布</h1>
+          <span id="arch-subtitle" class="tb-subtitle">正在加载架构方案…</span>
+        </div>
+        <label class="tb-project-wrap" title="切换查看的项目">
+          <span class="sr-only">当前项目</span>
+          <select id="arch-project-select" class="tb-select"></select>
+        </label>
+        <span id="arch-source-pill" class="tb-pill hidden"></span>
+      </div>
+
+      <div class="tb-center" role="toolbar" aria-label="连线筛选与显示选项">
+        <div class="seg-group" id="arch-edge-filters" role="group" aria-label="关联类型筛选">
+          <button type="button" class="seg-item active" data-filter="all">全部连线</button>
+          <button type="button" class="seg-item" data-filter="dependency"><i class="sw sw-dep"></i>硬依赖</button>
+          <button type="button" class="seg-item" data-filter="contract"><i class="sw sw-con"></i>接口契约</button>
+          <button type="button" class="seg-item" data-filter="arbitration"><i class="sw sw-arb"></i>仲裁约束</button>
+          <button type="button" class="seg-item" data-filter="focus_only">仅看选中</button>
+        </div>
+        <button type="button" id="btn-toggle-labels" class="tb-toggle" aria-pressed="false" title="常驻显示连线上的中文关系标签（默认悬停或选中时显示）">连线文字</button>
+        <button type="button" id="btn-toggle-xintegr" class="tb-toggle active" aria-pressed="true" title="显示或隐藏跨模块联调检查点">联调节点</button>
+      </div>
+
+      <div class="tb-right">
+        <button type="button" id="btn-reset-layout" class="tb-btn" title="清除手动拖动位置，恢复整齐自动排布">重置排布</button>
+        <button type="button" id="btn-fit-view" class="tb-btn" title="自动缩放并居中显示全部模块">适应全图</button>
+        <button type="button" id="btn-refresh" class="tb-btn" title="刷新最新项目状态与架构数据">刷新</button>
+        <button type="button" id="btn-open-overview" class="tb-btn gold-outline" title="展开或收起右侧详情栏">架构概览</button>
+        <a id="btn-back-orch" class="tb-btn" href="./" title="返回第二层编排工程台">返回工作台</a>
+      </div>
+    </header>
+
+    <!-- 只读回填 / 警告提示条（按需显示） -->
+    <div id="arch-banner" class="arch-banner hidden" role="status"></div>
+
+    <!-- 主画布 + 右侧滑出详情栏 -->
+    <main class="arch-stage">
+      <section class="arch-viewport" id="arch-viewport" tabindex="0" aria-label="交互式架构关系画布">
+        <div class="arch-grid-bg" id="arch-grid-bg" aria-hidden="true"></div>
+
+        <!-- 世界坐标变换层 -->
+        <div class="arch-world" id="arch-world">
+          <div class="arch-bands-layer" id="arch-bands-layer"></div>
+          <svg class="arch-edges-svg" id="arch-edges-svg" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"></svg>
+          <div class="arch-nodes-layer" id="arch-nodes-layer"></div>
+        </div>
+
+        <!-- 空态 / 加载态 / 规划中态 -->
+        <div id="arch-empty-state" class="arch-empty-state hidden"></div>
+
+        <!-- 左上悬浮精简统计胶囊 -->
+        <div class="hud-stats" id="arch-hud-stats" aria-label="架构统计"></div>
+
+        <!-- 左下悬浮图例与缩放工具条 -->
+        <div class="hud-bottom-left">
+          <div class="hud-zoom" role="group" aria-label="画布缩放控制">
+            <button type="button" class="hud-icon-btn" id="btn-zoom-out" title="缩小画布（快捷键 -）" aria-label="缩小">−</button>
+            <button type="button" class="hud-zoom-val" id="btn-zoom-100" title="重置为 100% 比例">100%</button>
+            <button type="button" class="hud-icon-btn" id="btn-zoom-in" title="放大画布（快捷键 +）" aria-label="放大">＋</button>
+            <span class="hud-sep" aria-hidden="true"></span>
+            <button type="button" class="hud-text-btn" id="btn-hud-fit" title="缩放至完整展示全部模块（快捷键 0）">适应全图</button>
+            <button type="button" class="hud-text-btn" id="btn-toggle-all-tasks" title="一键展开或收起所有模块内的任务列表">收起任务</button>
+          </div>
+          <div class="hud-legend" aria-label="连线与状态图例">
+            <span><i class="leg-line dep"></i>硬依赖</span>
+            <span><i class="leg-line con"></i>接口契约</span>
+            <span><i class="leg-line arb"></i>仲裁约束</span>
+            <span><i class="leg-line xint"></i>联调关联</span>
+            <span class="hud-sep" aria-hidden="true"></span>
+            <span class="hud-tip">滚轮缩放 · 拖空白平移 · 拖模块自由移动 · 点击模块或小任务看详情</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右侧按需滑出详情栏（默认收起，点击模块/小任务/连线/概览时展开） -->
+      <aside class="arch-drawer" id="arch-drawer" aria-label="详细信息面板" aria-hidden="true">
+        <div class="drawer-inner" id="arch-drawer-body"></div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="architecture.js?v=6.9.1"></script>
+</body>
+</html>

@@ -3049,6 +3049,26 @@ body.execution-only #tab-execution {
 
 /* ---------- 工具栏 / 图例 / 缩放 ---------- */
 .arch-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 14px; padding: 7px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
+.arch-open-standalone-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--gold-border-soft);
+  background: var(--gold-soft);
+  color: var(--gold-bright);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: border-color 140ms var(--ease-out), background-color 140ms var(--ease-out);
+}
+.arch-open-standalone-btn:hover {
+  border-color: var(--gold-border);
+  background: rgba(212, 180, 117, 0.22);
+  color: #f6e1b2;
+}
 .arch-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; flex: 1 1 auto; min-width: 0; }
 .arch-legend-group { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .arch-legend-title { font-size: 10.5px; color: var(--text-faint); letter-spacing: 0.06em; }

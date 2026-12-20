@@ -54,7 +54,7 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
    - **接入安检**：`handoff_loader.py`、`contract_validator.py`（规范化 SHA-256、兼容 v1.0~v1.2、物理隔离 `ideas_backlog.md`）。
    - **建图排期与减重**：`dag_builder.py`（Kahn 判环）、`estimator.py`、`cpm.py`（关键路径与 4 级优先级）、`tech_bootstrap.py`（`ST_*/EVT_*/IN_*` 契约与独占写域）、`descoping.py`（`Q3→Q0` 减重与核心保护）。
    - **调度/收敛/升版**：`engine.py`、`project_fsm.py`（7 态与 G1~G4 门禁）、`job_runner.py`、`budget_guard.py`、`context_packer.py`（L2-5 契约 ID 白名单与内部符号分离）、`delta_reconciler.py`（L2-6 返工上限/停滞检测/`QA_FAILED` 终态/Delta RFC 精确复用）、`change_request.py`。
-   - **沙箱 Git / L1 校验 / 协议桥 / 可视化**：`git_sandbox.py`、`workspace_manager.py`、`harness_bootstrap.py`、`verifier/level1.py`、`check_registry.py`、`deliverable_audit.py`、`e1_planner.py`、`e8_receiver.py`、`delegation_contract.py`、`execution_channel.py`、`integration_contract.py`、`topology.py`（只读拓扑与 `arch.risks` 风险文本格式化）、`server.py`。
+   - **沙箱 Git / L1 校验 / 协议桥 / 可视化**：`git_sandbox.py`、`workspace_manager.py`、`harness_bootstrap.py`、`verifier/level1.py`、`check_registry.py`、`deliverable_audit.py`、`e1_planner.py`、`e8_receiver.py`、`delegation_contract.py`、`execution_channel.py`、`integration_contract.py`、`topology.py`（只读拓扑与 `arch.risks` 风险文本格式化）、`server.py`（含独立架构画布静态路由 `/architecture.html`、`/architecture/` 与 Studio 重定向 `/architecture/` → `/orchestrator/architecture.html`）。
 
 **整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
 
@@ -100,7 +100,8 @@ L3-11 异步作业跨进程重启持久化未做；真实付费 API 全链路尚
 - **全量回归与 UI 现状**：
   - `python tools/test_gate.py full --jobs 8` 已由旧基线 `10F / 12E` 清零至 **`91 / 91` 模块全过（`923 ran / 14 skipped / 0 failures / 0 errors`）**（14 项跳过均为本机缺失外部夹具/Godot MCP 等环境项，未弱化任何门禁）；
   - 前端断言测试通过（`node tests/ui_truth_frontend.test.mjs`、`node tests/test_arch_viz_frontend.mjs` 641 项）；
-  - L3 执行控制台、执行实时大屏（`frontend/screen.html`）、L2 拓扑/泳道与 Studio 顶栏已完成 Quiet Card Table 暗色体系美化与 `arch.risks` 字典可读化，经 `1440×900` / `786×900` 实机浏览器复验零控制台报错。
+  - L3 执行控制台、执行实时大屏（`frontend/screen.html`）、L2 拓扑/泳道与 Studio 顶栏已完成 Quiet Card Table 暗色体系美化与 `arch.risks` 字典可读化，经 `1440×900` / `786×900` 实机浏览器复验零控制台报错；
+  - 新增独立全屏**架构关系画布**（`frontend/architecture.html` + `architecture.css` + `architecture.js`，入口 `/architecture/` 与 L2 顶栏「独立架构画布 ↗」）：支持自由拖动模块并实时重排正交圆角连线、光标锚定滚轮缩放与平移、点击模块/小任务在右侧按需滑出全中文详情与实时状态面板，已通过 `tests/test_architecture_standalone.py` 与实机浏览器交互复验。
 
 ## 4. 协作规矩
 

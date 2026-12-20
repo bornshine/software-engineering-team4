@@ -26,6 +26,11 @@ MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 STATIC_MAP = {
     "/": "index.html",
     "/index.html": "index.html",
+    "/architecture": "architecture.html",
+    "/architecture/": "architecture.html",
+    "/architecture.html": "architecture.html",
+    "/architecture.css": "architecture.css",
+    "/architecture.js": "architecture.js",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
     "/execution.js": "execution.js",

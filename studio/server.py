@@ -1290,6 +1290,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/orchestrator":
                 self._send_redirect("/orchestrator/")
                 return
+            if path in {"/architecture", "/architecture/"}:
+                target = "/orchestrator/architecture.html"
+                if parsed.query:
+                    target = f"{target}?{parsed.query}"
+                self._send_redirect(target)
+                return
             if path in {"/execution", "/screen"}:
                 self._send_redirect(path + "/")
                 return

@@ -5064,6 +5064,7 @@ function buildArchitectureHtml(archOrTopology, opts) {
         <span id="arch-zoom-label" class="arch-zoom-label" title="当前缩放比例">${Math.round(zoom * 100)}%</span>
         <button type="button" class="arch-zoom-btn" data-arch-zoom="in" title="放大" aria-label="放大">＋</button>
         <button type="button" class="arch-zoom-btn arch-zoom-fit" data-arch-zoom="reset" title="适应宽度并重置缩放">适应</button>
+        <a class="arch-open-standalone-btn" data-arch-open-standalone="1" href="architecture.html${arch.project_id ? `?project=${encodeURIComponent(arch.project_id)}` : ""}" target="_blank" rel="noopener" title="在独立全屏画布中打开：可自由拖动模块、放大缩小、全中文规整连线与侧栏详情">独立画布 ↗</a>
       </div>
     </div>
     <div class="arch-hint">按硬依赖分波（W1、W2…）：同波模块可并行，软关联只提示不决定顺序；任务前 <span class="arch-seq-chip">#n</span> 表示模块内第 n 批依赖层级（同批可并行）。点击模块 / 任务 / 联调节点 / 关联边查看详情，再次点击取消聚焦；Ctrl + 滚轮缩放，拖拽空白处平移。</div>
@@ -5439,6 +5440,12 @@ function archFitZoom() {
 
 function renderArchitecture() {
   if (typeof document === "undefined" || !sessionData) return false;
+  const standaloneBtn = document.getElementById("btn-open-arch-standalone");
+  if (standaloneBtn) {
+    standaloneBtn.href = currentProjectId
+      ? `architecture.html?project=${encodeURIComponent(currentProjectId)}`
+      : "architecture.html";
+  }
   const wrap = document.getElementById("dag-canvas-wrap");
   if (!wrap) return false;
   wrap.classList.remove("phase-wrap");
