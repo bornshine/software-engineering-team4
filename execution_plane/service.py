@@ -5136,7 +5136,9 @@ class ExecutionService:
         }
         group["state_revision"] += 1
         self._emit(db, key, group, "criteria_change_request",
-                   {**rows[request["request_id"]], **group["acceptance_binding"]})
+                   {**rows[request["request_id"]], **group["acceptance_binding"],
+                    "evidence_files": dict(files),
+                    "failed_checks": sorted(failed)})
 
     @staticmethod
     def _can_claim(group, item):

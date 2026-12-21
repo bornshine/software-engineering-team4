@@ -2048,10 +2048,13 @@ def run_level2_qa(
     gate = evaluate_l2_contract_grounding(task, ctx, workdir, manifest_files, excerpts=api_excerpts)
     if ctx.get("acceptance_contract_sha256") and gate.get("truncated_key_files"):
         incomplete = set(gate["truncated_key_files"])
+        # 证据预算超限不再硬阻断：降级为可重试的「证据不全」NO_VERDICT（不产生语义判卷）。
         raise OrchestratorError(
-            "ERR_L2_QA_EVIDENCE_BUDGET",
-            "独立审阅所需关键文件超出证据预算，无法给出结论。",
-            {"reason": "evidence_budget_exhausted", "attempts": 0, "retryable": False,
+            "ERR_L2_QA_EVIDENCE_INCOMPLETE",
+            "独立审阅所需关键文件超出证据预算，证据不全（NO_VERDICT），可扩充预算或分片续读后重试。",
+            {"reason": "evidence_incomplete", "verdict": "NO_VERDICT",
+             "attempts": 0, "retryable": True,
+             "retry_after_evidence_expansion": True,
              "files": [{k: v for k, v in item.items() if k != "content"}
                        for item in api_excerpts if item.get("path") in incomplete]},
         )

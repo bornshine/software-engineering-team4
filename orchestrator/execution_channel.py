@@ -683,7 +683,7 @@ class HttpExecutionChannel(ExecutionChannel):
                 event_raw,
                 attachment,
                 self.protocol_key,
-                require_signature=self.require_incoming_signature,
+                require_signature=bool(self.protocol_key) or self.require_incoming_signature,
                 label="执行层协议消息",
             )
         except OrchestratorError as exc:

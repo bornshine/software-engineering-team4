@@ -3802,6 +3802,18 @@ class OrchestratorEngine:
                         if binding["plan_sha256"] != published["plan_sha256"]:
                             grant_plan = (state.get("acceptance_plan_history") or {}).get(binding["plan_sha256"])
                         item = validate_change_request(request, grant_plan, task_id)
+                        # L2 独立回查 L3 随 CCR 上报的产物摘要与失败检查快照，防止只验请求形状。
+                        if "evidence_files" in payload or "failed_checks" in payload:
+                            known_files = payload.get("evidence_files")
+                            known_failed = payload.get("failed_checks")
+                            if not isinstance(known_files, dict) or not isinstance(known_failed, list):
+                                raise ValueError("CCR 证据快照格式无效")
+                            failed_set = {str(c) for c in known_failed}
+                            for ref in request.get("evidence") or []:
+                                if (known_files.get(ref.get("path")) != ref.get("sha256")
+                                        or ref.get("check_id") not in failed_set):
+                                    raise ValueError(
+                                        "CCR 证据与 L3 上报的文件摘要或失败检查不符")
                         requests = state.setdefault("criteria_change_requests", {})
                         prior = requests.get(request["request_id"])
                         if prior is not None and any(prior.get(k) != payload.get(k) for k in (
@@ -4415,7 +4427,16 @@ class OrchestratorEngine:
             reviewer = review.get("reviewer")
             allowed = self._independent_reviewers_for(project_id)
             reviewer_key = reviewer.strip().lower() if isinstance(reviewer, str) else ""
-            if allowed is not None and reviewer_key not in allowed:
+            if not allowed:
+                self._emit(session, "CRITERIA_REVIEW_UNCONFIGURED", payload={
+                    "project_id": project_id, "request_id": request_id,
+                    "reason": "independent_reviewers_unconfigured",
+                    "message": "未配置独立复核主体名单，已禁用独立复核批准。",
+                })
+                raise OrchestratorError(
+                    "ERR_CRITERIA_REVIEW_UNAUTHORIZED",
+                    "未配置 independent_reviewers 独立复核名单，已禁用独立复核批准。")
+            if reviewer_key not in allowed:
                 raise OrchestratorError(
                     "ERR_CRITERIA_REVIEW_UNAUTHORIZED", "复核主体不在独立复核名单。")
             if reviewer_key and any(
