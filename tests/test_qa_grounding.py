@@ -570,6 +570,15 @@ class TestSysContractGrounding(unittest.TestCase):
         })
         self.assertEqual(report.decision, "PASS", report.model_dump())
 
+    def test_wave34_reworded_miskill_is_refuted(self) -> None:
+        report = self._run({
+            "SYS-002-AC1": "实际为模式匹配而非真实节奏分析。",
+            "SYS-002-AC3": "更严重的是：resistance=1.0 时推进量为 0.5，但未说明如何从 1.0 变为 2.0，且未体现‘进度随阻力变化’的动态反馈。 最终 state 显示 door_progress 仍为 0.0，表明推进未发生。",
+            "SYS-002-AC4": "更重要的是，当前 transitions 中无任何路径使 door_progress 从 0.0 升至 1.0，因为 resistance=1.0 时只加 0.5，resistance=2.0 时加 0.25，resistance=3 时加 0.125，三者相加最多 0.875，无法达到 1.0。 因此，door_progress 永远无法达 1.0，状态 won 不可能触发。",
+            "SYS-002-AC5": "se_drive 仅在特定 resistance 条件下推进 progress，但未处理 se_state 的状态流转。 此外，module_binding.json 中绑定事件为 EVT_DOOR_OPENED 和 EVT_RHYTHM_PENALTY，但 sys-002_system.json 中并未在 se_state 变为 \"won\" 时发出 EVT_DOOR_OPENED，而是通过 when_state: {door_progress: 1.0} 触发。 然而，由于 door_progress 无法达到 1.0，该事件永不触发。 同时，se_state 仅在 door_progress=1.0 时变为 \"won\"，但未在其他路径中定义，导致接口不一致。",
+        })
+        self.assertEqual(report.decision, "PASS", report.model_dump())
+
     def test_real_penalty_defect_still_fails(self) -> None:
         report = self._run({
             "SYS-002-AC2": "mode=similar 时未触发 EVT_RHYTHM_PENALTY，且 door_resistance 未增加。未记录按压时长。",
