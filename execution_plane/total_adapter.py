@@ -327,10 +327,18 @@ def build_v6_context(
         "task_ids": [str(t) for t in task_ids],
         "authorization_id": manifest.get("authorization_id"),
         "revision_seq": manifest.get("revision_seq"),
-        # Same digest the candidate package publishes as
-        # manifest_sha256 (service._package_index), so the receipt's
-        # artifact_manifest_sha256 binds to the delivered manifest.
-        "artifact_manifest_sha256": stable_json_sha256(manifest) if manifest else None,
+        # Bind to the digest frozen when the candidate package was
+        # built (service._package_index publishes it as
+        # manifest_sha256).  Recomputing from the live manifest here
+        # drifts: the manifest mutates after delivery (rework scope,
+        # restore), so the receipt would name a manifest the delivery
+        # never carried and L2 validation rejects it
+        # (DELEGATED_RECEIPT_REQUIRED, wave48-50 TG-M03).
+        "artifact_manifest_sha256": (
+            (group.get("candidate") or {}).get("manifest_sha256")
+            or (group.get("delivery") or {}).get("manifest_sha256")
+            or (stable_json_sha256(manifest) if manifest else None)
+        ),
         "delegation": policy,
     }
 

@@ -3287,8 +3287,12 @@ class ExecutionService:
                 delivery = group["delivery"]
                 if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
                     if (delivery and delivery.get("status") == "MILESTONE_ACTIVE"
-                            and delivery.get("v6_delivered_emitted_for")
-                            != delivery.get("package_sha256")):
+                            and (delivery.get("v6_delivered_emitted_for")
+                                 != delivery.get("package_sha256")
+                                 or (delivery.get("delegation") or {}).get("receipt_status")
+                                 == "invalid_not_emitted"
+                                 or self._last_delivered_lacked_receipt(
+                                     db, key, group))):
                         # 合流投影已落盘但 task_package_delivered 未发出
                         # （崩溃窗口/旧状态）：补发委托回执，否则 L2
                         # pending_deliveries 永远为空、receive 无从审起。
@@ -4117,6 +4121,36 @@ class ExecutionService:
         delivery.pop("promotion_pending", None)
         delivery.pop("failure", None)
 
+    def _last_delivered_lacked_receipt(self, db, key, group) -> bool:
+        """True when the last emitted delivery for this package carried
+        no merge_audit_receipt but the delivery now has one (receipt
+        re-issue after manifest-binding repair): L2 pending payload is
+        stale and must be refreshed by a re-emission."""
+        delivery = group.get("delivery") or {}
+        if not delivery.get("merge_audit_receipt"):
+            return False
+        try:
+            rows = db.execute(
+                "SELECT event FROM execution_remote_outbox "
+                "WHERE project_id=? AND spec_version=? ORDER BY seq DESC LIMIT 50",
+                key).fetchall()
+        except Exception:
+            return False
+        for (raw,) in rows:
+            try:
+                event = json.loads(raw)
+            except Exception:
+                continue
+            if event.get("event_type") != "task_package_delivered":
+                continue
+            payload = event.get("payload") or {}
+            if payload.get("group_id") != group.get("group_id"):
+                continue
+            if payload.get("package_sha256") != delivery.get("package_sha256"):
+                return False
+            return not payload.get("merge_audit_receipt")
+        return False
+
     def _emit_v6_delivered(self, db, key, group, session):
         """Emit task_package_delivered for a v6 group, once per package.
 
@@ -4139,7 +4173,15 @@ class ExecutionService:
         policy = resolve_delegation(v6, self.delegation_target_branch)
         delegated = is_delegated({**v6, "delegation": policy})
         marker = delivery.get("v6_delivered_emitted_for")
-        if marker == delivery.get("package_sha256"):
+        if marker == delivery.get("package_sha256") and not (
+                delegated
+                and ((delivery.get("delegation") or {}).get("receipt_status")
+                     == "invalid_not_emitted"
+                     or self._last_delivered_lacked_receipt(db, key, group))):
+            # Already emitted with a valid receipt.  An invalid-receipt
+            # emission may be re-emitted once the receipt is re-minted
+            # (manifest-binding repair below); L2 deduplicates by
+            # candidate/package identity.
             return False
         payload = {**delivery, "delegation": {
             "effective_mode": policy.get("effective_mode"),
@@ -4163,6 +4205,51 @@ class ExecutionService:
                 manifest_sha256=delivery.get("manifest_sha256"),
                 target_branch=policy["target_branch"],
             )
+            if not audit["valid"] and isinstance(receipt, dict) and isinstance(evidence, dict) \
+                    and audit["errors"] == ["artifact_manifest_sha256 与交付 manifest_sha256 不一致"] \
+                    and delivery.get("manifest_sha256"):
+                # Receipt was minted against a live-manifest digest that
+                # drifted after the candidate froze its manifest_sha256
+                # (wave48-50 TG-M03).  Re-mint bound to the frozen
+                # delivery manifest; every other field (commit, tree,
+                # evidence) is unchanged and revalidated below.
+                from .total_adapter import build_merge_audit_receipt
+                try:
+                    receipt = build_merge_audit_receipt(
+                        v6={**v6, "delegation": policy,
+                            "authorization_id": group["manifest"]["authorization_id"],
+                            "revision_seq": group["manifest"]["revision_seq"],
+                            "artifact_manifest_sha256": delivery["manifest_sha256"]},
+                        group_id=group["group_id"],
+                        candidate_id=delivery.get("candidate_id"),
+                        task_ids=sorted({item["source_task_id"]
+                                         for item in group["items"].values()}),
+                        integration_base=delivery.get("integration_base") or "",
+                        git_commit_sha=delivery.get("candidate_commit") or "",
+                        git_tree_sha=delivery.get("candidate_tree") or "",
+                        merged_at=delivery.get("merged_at") or utc_now_iso(),
+                        verification_evidence=evidence,
+                    )
+                    audit = validate_merge_audit_receipt(
+                        receipt, evidence, group_id=group["group_id"],
+                        authorization_id=group["manifest"]["authorization_id"],
+                        revision_seq=group["manifest"]["revision_seq"],
+                        task_ids=sorted({item["source_task_id"]
+                                         for item in group["items"].values()}),
+                        candidate_id=delivery.get("candidate_id"),
+                        manifest_sha256=delivery.get("manifest_sha256"),
+                        target_branch=policy["target_branch"],
+                    )
+                    if audit["valid"]:
+                        delivery["merge_audit_receipt"] = receipt
+                        delivery.pop("v6_delivered_emitted_for", None)
+                        delivery["delegation"] = {
+                            **(delivery.get("delegation") or {}),
+                            "receipt_status": "generated",
+                            "receipt_reminted": "manifest_binding",
+                        }
+                except ValueError:
+                    pass
             if not audit["valid"]:
                 # Let L2 issue a technical rejection or use its configured legacy E8 gate.
                 payload.pop("merge_audit_receipt", None)
@@ -4175,6 +4262,9 @@ class ExecutionService:
                 payload["merge_audit_receipt"] = receipt
                 payload["verification_evidence"] = evidence
                 payload["delegation"]["receipt_status"] = "generated"
+                if (delivery.get("delegation") or {}).get("receipt_reminted"):
+                    payload["delegation"]["receipt_reminted"] = \
+                        delivery["delegation"]["receipt_reminted"]
         else:
             payload.pop("merge_audit_receipt", None)
             payload.pop("verification_evidence", None)

@@ -4265,6 +4265,31 @@ class OrchestratorEngine:
                     if (payload["package_sha256"] == previous.get("package_sha256")
                             or (previous.get("package_sha256") and "package_revision" in payload
                                 and revision <= previous.get("package_revision", -1))):
+                        # Receipt re-issue for the same package (manifest
+                        # binding repair, wave51-60 TG-M03): the pending
+                        # payload may lack merge_audit_receipt while the
+                        # re-emitted delivery carries it.  Refresh the
+                        # pending payload instead of dedup-swallowing it.
+                        pending = state["pending_deliveries"].get(gid) or {}
+                        old_payload = pending.get("delivery_payload") or {}
+                        if (payload.get("merge_audit_receipt")
+                                and not old_payload.get("merge_audit_receipt")):
+                            state["pending_deliveries"][gid] = {
+                                "delivery_payload": payload,
+                                "artifacts": arts,
+                                "received_at": utc_now_iso(),
+                            }
+                            disp["status"] = "DELIVERED"
+                            received_deliveries.append(gid)
+                            self._emit(session, "E8_DELIVERY_RECEIVED",
+                                       payload={"group_id": gid,
+                                                "receipt_reissued": True})
+                            if eid:
+                                seen_ids[eid] = digest
+                            self._save_e1_e8_state(project_id, state)
+                            self.channel.ack_incoming(
+                                project_id, session.spec_version, msg)
+                            continue
                         ignored_deliveries.append(gid)
                         if eid:
                             seen_ids[eid] = digest
