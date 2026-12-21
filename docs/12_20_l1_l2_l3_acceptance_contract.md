@@ -190,6 +190,12 @@ L3 执行端提交 `POST /api/projects/<id>/execution/criteria_change_request`�
 发送签名驳回并保留决议。
 
 G2 批次可使用 `envelope_policy.<project_id>` 配置，显式传入 `enabled: true`、
-`task_kinds` 和最多 2 次的 `max_auto_approvals`。确定性评估要求仅修改原始
-TARGET 范围内的一个数值，保持单位、措辞和检查不变。评估结果记录在 CCR 上。
-自动批准、调标后计划升版及重验、人工撤回、等价测量复核与 Delta RFC 回流尚待接通。
+`task_kinds` 和最多 2 次的 `max_auto_approvals`。可自动批准的请求只修改原始
+TARGET 范围内的单一 QA 评审数值，保持单位、措辞、确定性检查和场景不变。L2
+写入原文、证据、提出者、原授权、时间、策略和旧依据，从原始批准版重算变更链，
+给受影响组签发新 E1。L3 按本地留存请求、原授权和前一版独立计算同一结果后接单。
+
+发布沿用原运营审批的组、引擎、场景及硬门。已合流的候选使用原授权和文件摘要在新
+依据下复验并更新回执，旧结论不能通过新发布门。新 v3 批次缺少归因时返回
+`attribution_required` 并等待人工点名。已批准变更的人为撤回、等价测量复核和
+CCR 到 Delta RFC 的自动流转尚待接通。

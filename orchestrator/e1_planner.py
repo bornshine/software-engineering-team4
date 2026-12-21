@@ -377,6 +377,7 @@ def group_is_ready(
     active_groups: set[str],
     *,
     rework_ids: Optional[Iterable[str]] = None,
+    replaces_inflight: bool = False,
 ) -> bool:
     """Whether an execution group is ready for (re)dispatch.
 
@@ -394,6 +395,8 @@ def group_is_ready(
         allowed = (TaskStatus.PENDING, TaskStatus.READY, TaskStatus.FAILED)
         if rework and tid not in rework:
             allowed = (*allowed, TaskStatus.WAITING_VERIFY)
+            if replaces_inflight:
+                allowed = (*allowed, TaskStatus.RUNNING)
         if task.state not in allowed:
             return False
     return True

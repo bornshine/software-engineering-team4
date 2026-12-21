@@ -552,6 +552,21 @@ class TotalMerger:
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "运营审批与 L2 分组或引擎冲突。",
                                        {"reason": "release_plan_changed"})
         groups = set(contract.required_groups + contract.optional_groups)
+        if published and plan.get("acceptance_revisions") and plan.get("graph_sha256") != contract.plan_sha256:
+            revisions = plan["acceptance_revisions"]
+            current = plan["graph_sha256"]
+            approved = contract.plan_sha256
+            cursor = approved
+            predecessors = []
+            for revision in revisions:
+                if revision["from_plan_sha256"] == cursor:
+                    predecessors.append(cursor)
+                    cursor = revision["to_plan_sha256"]
+            if predecessors and cursor == current == published.get("plan_sha256"):
+                contract = contract.model_copy(update={
+                    "plan_sha256": current,
+                    "superseded_plan_sha256s": sorted(set(contract.superseded_plan_sha256s) | set(predecessors)),
+                })
         if (not plan or plan.get("revoked") or plan.get("graph_sha256") != contract.plan_sha256
                 or set(plan.get("groups") or {}) != groups):
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批配置与当前执行计划不一致。",
@@ -2105,11 +2120,13 @@ class TotalMerger:
             project_id, spec_version, event_type="total_optional_withdrawal", limit=None)]
 
     def _backfill_release_receipts(self, project_id, spec_version, contract, session, bundle, config):
-        if not contract.audit_backfill:
+        plan = self.release_plan_provider(project_id, spec_version)
+        revisions = {item["from_plan_sha256"]: item["change_id"]
+                     for item in (plan or {}).get("acceptance_revisions", [])}
+        if not contract.audit_backfill and not revisions:
             return
         git = self._git(project_id, spec_version)
         head = clean_head(git)
-        plan = self.release_plan_provider(project_id, spec_version)
         acceptance = self._acceptance_evidence(project_id, spec_version) or {}
         packages = self.store.list_packages(project_id, spec_version)
         on_main = run_git(git, ["rev-list", "--first-parent", "--reverse", head]).splitlines()
@@ -2118,9 +2135,13 @@ class TotalMerger:
             raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批的回填提交不在当前合流履历。",
                                    {"reason": "backfill_candidate_unverifiable"})
         for commit in on_main[1:]:
-            if commit not in contract.audit_backfill:
-                continue
             row = by_commit.get(commit)
+            entry = ((row or {}).get("payload") or {}).get("group_entry") or {}
+            grant_graph = (entry.get("release_authorization") or {}).get("graph_sha256")
+            change_id = revisions.get(grant_graph) if grant_graph in contract.superseded_plan_sha256s else None
+            audit_id = contract.audit_backfill.get(commit) or (f"CCR-{change_id}" if change_id else None)
+            if not audit_id:
+                continue
             if row is None or row["status"] not in {"MERGED", "SUPERSEDED"}:
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审计回填找不到原合流候选。",
                                        {"reason": "backfill_candidate_unverifiable", "candidate_commit": commit})
@@ -2289,7 +2310,7 @@ class TotalMerger:
             finally:
                 git._run_git(["update-ref", "-d", candidate_ref_for(gid, repro_key)])
             proof.pop("receipt_sha256")
-            proof.update(origin="audit_backfill", audit_id=contract.audit_backfill[commit],
+            proof.update(origin="audit_backfill", audit_id=audit_id,
                          reverified_against=head, original_receipt_sha256=stable_json_sha256(original))
             proof["receipt_sha256"] = stable_json_sha256(proof)
             row = self.store.update_package(

@@ -3061,7 +3061,8 @@ class OrchestratorEngine:
                 if cur and cur.get("status") not in ("TECH_REJECTED", "REWORK_REQUESTED"):
                     continue
                 rework_ids = set(cur.get("rework_task_ids") or []) if cur else set()
-                if group_is_ready(session, entry, active_groups, rework_ids=rework_ids or None):
+                if group_is_ready(session, entry, active_groups, rework_ids=rework_ids or None,
+                                  replaces_inflight=bool(cur and cur.get("criteria_change_id"))):
                     max_attempts = self._max_attempts()
                     if any(
                         (session.tasks.get(tid) is not None)
@@ -3361,6 +3362,8 @@ class OrchestratorEngine:
                             previous_authorization_id=prev_rec["authorization_id"],
                             rework_generation=prev_rec["rework"]["rework_generation"],
                         )
+                    if prev_rec.get("criteria_change_id"):
+                        e1_payload["rework_directive"]["criteria_change_id"] = prev_rec["criteria_change_id"]
                 tech_commit = None if entry.get("group_kind") == "bootstrap" else (
                     session.tasks["TECH-001"].last_commit if "TECH-001" in session.tasks and session.tasks["TECH-001"].last_commit else head_commit
                 )
@@ -3696,7 +3699,9 @@ class OrchestratorEngine:
                             or payload["serial"] > prior.get("serial", 0)):
                         state["last_l3_integration_receipt"] = payload
                 elif etype == "criteria_change_request":
-                    from se_contracts.acceptance_contract import check_envelope, validate_change_request
+                    from se_contracts.acceptance_contract import (
+                        advance_acceptance_plan, check_envelope, validate_change_request,
+                    )
 
                     request = payload.get("request")
                     gid = payload.get("group_id")
@@ -3712,17 +3717,40 @@ class OrchestratorEngine:
                                 or payload.get("request_sha256") != stable_json_sha256(request)):
                             raise ValueError("CCR 当前授权或证据摘要不匹配")
                         published = state["plan"].get("published_plan")
-                        item = validate_change_request(request, published, task_id)
+                        grant_plan = published
+                        if binding["plan_sha256"] != published["plan_sha256"]:
+                            grant_plan = (state.get("acceptance_plan_history") or {}).get(binding["plan_sha256"])
+                        item = validate_change_request(request, grant_plan, task_id)
                         requests = state.setdefault("criteria_change_requests", {})
                         prior = requests.get(request["request_id"])
                         if prior is not None and any(prior.get(k) != payload.get(k) for k in (
                                 "request_sha256", "authorization_id", "group_id")):
                             raise ValueError("CCR 请求 ID 已绑定其他内容")
-                        requests.setdefault(request["request_id"], {
-                            **payload, "status": "AWAITING_DECISION", "received_at": utc_now_iso(),
-                            "envelope_check": check_envelope(published, request, item,
-                                                             session.tasks[task_id].kind.value),
-                        })
+                        if prior is None:
+                            task = session.tasks[task_id]
+                            received_at = utc_now_iso()
+                            finding = (check_envelope(published, request, item, task.kind.value)
+                                       if grant_plan is published else "stale_basis")
+                            record = {**payload, "status": "AWAITING_DECISION",
+                                      "received_at": received_at, "envelope_check": finding}
+                            if (finding == "target_in_envelope"
+                                    and session.project_state == ProjectState.RUNNING
+                                    and grant.get("status") == "DISPATCHED"
+                                    and gid not in state["pending_deliveries"]):
+                                advanced = advance_acceptance_plan(
+                                    published, request, task.kind.value, at=received_at,
+                                    group_id=gid, authorization_id=grant["authorization_id"])
+                                state.setdefault("acceptance_plan_history", {})[published["plan_sha256"]] = published
+                                state["plan"].update(published_plan=advanced, revision_seq=advanced["plan_version"])
+                                self._release_group_budget_reservation(session, state, gid)
+                                grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
+                                             criteria_change_id=request["request_id"])
+                                task.state = TaskStatus.FAILED
+                                record.update(status="APPROVED", auto_approver="L2_ENVELOPE_POLICY/v1",
+                                              plan_sha256_after=advanced["plan_sha256"],
+                                              acceptance_basis_sha256_after=
+                                                  advanced["acceptance"]["acceptance_basis_sha256"])
+                            requests[request["request_id"]] = record
                     except (ValueError, OrchestratorError) as exc:
                         _reject_business(msg, eid, digest, str(exc))
                         continue
@@ -3816,6 +3844,12 @@ class OrchestratorEngine:
                                     _rework_sync.get("rework_generation"))
             if _rework_sync.get("synced_at") and _rework_marker_after != _rework_marker_before:
                 result["rework_groups"] = list(_rework_sync.get("groups") or [])
+            criteria_rework = [gid for gid, grant in state["dispatched"].items()
+                               if ((grant.get("criteria_change_id") and grant.get("status") == "REWORK_REQUESTED")
+                                   or ((grant.get("pending_event") or {}).get("payload") or {}).get(
+                                       "rework_directive", {}).get("criteria_change_id"))]
+            if criteria_rework:
+                result["rework_groups"] = sorted(set(result.get("rework_groups", ())) | set(criteria_rework))
             state["last_sync"] = {
                 "at": utc_now_iso(),
                 "received": result["received"],
@@ -3845,6 +3879,8 @@ class OrchestratorEngine:
             if entry is None:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "找不到此 CCR。")
             prior = entry.get("decision")
+            if entry.get("status") == "APPROVED":
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "已生效的调标须走版本化撤回。")
             if prior and (prior["actor"], prior["reason"]) != (actor, reason):
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "CCR 已有其他决议。")
             decision = prior or {"request_id": request_id, "group_id": entry["group_id"],

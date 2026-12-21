@@ -10,7 +10,7 @@ Deterministic local stub scope (explicitly marked):
   adapter, no mock reviewer name) in `total_verify` and `total_merger`.
 
 Real, non-stubbed behavior in the same run:
-- L2 G1 confirm, G2 `approve_scenarios`, v2 frozen acceptance basis publication;
+- L2 G1 confirm, G2 `approve_scenarios`, v3 frozen acceptance basis and governed CCR;
 - real HTTP E1 dispatch + E8 delivery/receipt between L2 and L3;
 - rework (`reject_total`) -> re-production -> re-delivery -> new L2 receipt;
 - all required groups merged into one isolated total Git repository;
@@ -26,9 +26,11 @@ import json
 import os
 from pathlib import Path
 import socket
+import shutil
 import tempfile
 import threading
 import unittest
+import yaml
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -36,6 +38,7 @@ from execution_plane.ai import Roster
 from execution_plane.html_release_entry import _browser_executable
 from execution_plane.mock_producer import MockWorker
 from execution_plane.server import ExecutionHTTPServer, StandaloneExecutionRuntime
+from execution_plane.service import run_level1_checks_guarded
 from execution_plane.total_verify import run_git
 from orchestrator.engine import OrchestratorEngine
 from se_contracts.hashing import stable_json_sha256
@@ -44,7 +47,8 @@ from se_contracts.release_plan import (
     published_acceptance_evidence,
 )
 from se_contracts.scenario_runner import author_scenarios_for_sys
-from se_contracts.schemas import Level2Report, ProjectState, TaskStatus
+from se_contracts.schemas import Level2Report, OrchestratorError, ProjectState, TaskStatus
+from tests.test_handoff_integrity import _rehash_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -351,6 +355,14 @@ class TestSingleChainRelease(unittest.TestCase):
 
         base = Path(tempfile.mkdtemp(prefix="single_chain_release_"))
         self.addCleanup(self._cleanup_base, base)
+        fixture = base / "handoff" / PROJECT / SPEC
+        shutil.copytree(FIXTURE, fixture)
+        requirements = fixture / "requirements" / "audio_requirements.yaml"
+        audio = yaml.safe_load(requirements.read_text(encoding="utf-8"))
+        audio["stage_deliverables"][0]["acceptance_criteria"].append(
+            "[TARGET range=2~4] 环境提示间隔目标为 3 秒。")
+        requirements.write_text(yaml.safe_dump(audio, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        _rehash_manifest(fixture)
         provider = ThreadingHTTPServer(("127.0.0.1", 0), _StubModelHandler)
         provider.calls = []
         provider_thread = threading.Thread(target=provider.serve_forever, daemon=True)
@@ -366,16 +378,17 @@ class TestSingleChainRelease(unittest.TestCase):
             "delegated_git_root": str(base / "exec" / "total_integration"),
             "ingest": {"auxiliary_files": "compat"},
             "policy": {"max_attempts": 3, "human_spot_check": [], "oversized_task_hours": 16},
+            "envelope_policy": {PROJECT: {"enabled": True, "task_kinds": ["AUD"]}},
             "budget": {"project_cost_cap": 50.0, "project_call_cap": 2000, "per_attempt_call_cap": 40},
             "qa_verifier": {
                 "mode": "api", "provider": "compatible", "api_base": pbase + "/v1",
                 "model": "l2-stub", "api_key_env": "SE_EXEC_TEST_API_KEY", "vision": True,
             },
         }
-        engine = OrchestratorEngine(
-            eng_cfg, base_dir=ROOT, force_mock=False, integration_owner="execution")
+        engine = OrchestratorEngine(eng_cfg, base_dir=ROOT, force_mock=False)
+        self.assertEqual(engine.integration_owner, "execution")
         self.assertFalse(engine.is_mock_mode())
-        session, _mode = engine.load_project(FIXTURE, engine_plugin_id="html5-web")
+        session, _mode = engine.load_project(fixture, engine_plugin_id="html5-web")
         pid = session.project_id
         engine.apply_gate_decision(pid, "G1", {
             "action": "confirm", "tech_profile": session.tech_profile.model_dump(mode="json")})
@@ -400,7 +413,7 @@ class TestSingleChainRelease(unittest.TestCase):
         self.assertEqual(published["plan_version"], 2)
         basis = published["acceptance"]["acceptance_basis"]
         self.assertEqual(basis["schema_version"], "acceptance-basis/v3")
-        self.assertFalse(basis["envelope_policy"]["enabled"])
+        self.assertTrue(basis["envelope_policy"]["enabled"])
         self.assertEqual(basis["acceptance_contract_sha256"], stable_json_sha256(basis["acceptance_contract"]))
         self.assertEqual(set(approved_scenario_files(published)), set(approved_files))
         required = sorted(gid for gid, entry in published["groups"].items() if entry.get("required"))
@@ -417,13 +430,14 @@ class TestSingleChainRelease(unittest.TestCase):
         }
         exec_rt = StandaloneExecutionRuntime({
             "state_root": str(base / "exec"),
+            "handoff_root": str(base / "handoff"),
             "execution_http_bridge": True,
             "shared_blob_dir": str(base / "shared_blobs"),
-            "integration_owner": "execution",
             "delegation": {"target_branch": "new-SE"},
             "total_release_contracts": [contract_cfg],
             "execution_reconcile_interval_seconds": 0,
         }, base_dir=ROOT, force_mock=False)
+        self.assertEqual(exec_rt.integration_owner, "execution")
         self.addCleanup(exec_rt.close)
         roster = Roster.defaults().model_dump()
         roster["mode"] = "api"
@@ -492,6 +506,13 @@ class TestSingleChainRelease(unittest.TestCase):
             processed[boot] = first_boot
 
             before_rework = exec_rt.get_snapshot(pid)["integration"]["rework_generation"]
+            with self.assertRaises(OrchestratorError) as unknown_attribution:
+                cmd("reject_total", rejected_by="isolated-test", audit_id="unattributed",
+                    reason="No verified attribution")
+            self.assertEqual(unknown_attribution.exception.details["reason"], "attribution_required")
+            unchanged = exec_rt.get_snapshot(pid)
+            self.assertEqual(unchanged["integration"]["rework_generation"], before_rework)
+            self.assertEqual(unchanged["groups"][boot]["delivery"]["package_sha256"], first_boot["package_sha256"])
             rejected = cmd(
                 "reject_total", rejected_by="isolated-test", audit_id="rework-1",
                 reason="deterministic rework before activation",
@@ -510,6 +531,65 @@ class TestSingleChainRelease(unittest.TestCase):
             self.assertNotEqual(second_boot["package_sha256"], first_boot["package_sha256"])
             self.assertNotEqual(second_boot["candidate_commit"], first_boot["candidate_commit"])
             processed[boot] = second_boot
+
+            audio_gid, audio_tid = "TG-GDD-M01", "AUD-001"
+            dispatched = engine.dispatch_ready_groups(pid, group_id=audio_gid)
+            self.assertEqual(dispatched["dispatched_groups"], [audio_gid], dispatched)
+            group = exec_rt.get_snapshot(pid)["groups"][audio_gid]
+            original_auth = group["manifest"]["authorization_id"]
+            auth_fields = {"authorization_id": original_auth, "group_id": audio_gid, "task_id": audio_tid}
+            claimed = cmd("claim", expected_revision=group["items"][audio_tid]["state_revision"], **auth_fields)
+            item = claimed["groups"][audio_gid]["items"][audio_tid]
+
+            def local_failed_check(*args, **kwargs):
+                report = run_level1_checks_guarded(*args, **kwargs)
+                return report.model_copy(update={"passed": False, "failed_checks": ["Fixture timing mismatch"]})
+
+            with patch("execution_plane.service.run_level1_checks_guarded", side_effect=local_failed_check):
+                failed_attempt = cmd("submit", expected_revision=item["state_revision"],
+                                     claim_token=item["claim"]["token"], generation=item["claim"]["generation"],
+                                     **auth_fields)
+            group = failed_attempt["groups"][audio_gid]
+            artifact = group["items"][audio_tid]["artifact"]
+            check = next(record["check_id"] for record in artifact["checks"] if record["result"] == "FAIL")
+            file = artifact["files"][0]
+            target = basis["acceptance_contract"]["tasks"][audio_tid][-1]
+            request = {
+                "task_id": audio_tid, "request_id": str(uuid4()), "ac_id": target["ac_id"],
+                "source_req_id": audio_tid, "source_ac_id": target["source_ac_id"],
+                "acceptance_basis_sha256": published["acceptance"]["acceptance_basis_sha256"],
+                "acceptance_contract_sha256": basis["acceptance_contract_sha256"],
+                "original_standard": target["observable_statement"],
+                "proposed_standard": "环境提示间隔目标为 5 秒。",
+                "change_type": "IN_ENVELOPE_TARGET", "attempt": artifact["version"], "attempt_count": 1,
+                "replacement_verification": "核验提示间隔。", "preserved_invariants": "保留音效事件及限制。",
+                "risk_and_impact": "单个环境提示。", "reproduction": "本地替身产生可定位的失败记录。",
+                "attempted_solutions": ["按固定夹具生成音效。"],
+                "evidence": [{"check_id": check, "path": file["path"], "sha256": file["sha256"]}],
+            }
+            cmd("criteria_change_request", expected_revision=group["state_revision"],
+                request=request, **auth_fields)
+            engine.sync_execution(pid)
+            denied = engine.criteria_change_requests(pid)[request["request_id"]]
+            self.assertEqual(denied["envelope_check"], "target_outside_range")
+            self.assertEqual(denied["status"], "AWAITING_DECISION")
+            engine.reject_criteria_change(pid, request["request_id"], "isolated-test", "超出 L1 范围")
+            group = exec_rt.get_snapshot(pid)["groups"][audio_gid]
+            request = {**request, "request_id": str(uuid4()), "proposed_standard": "环境提示间隔目标为 4 秒。"}
+            cmd("criteria_change_request", expected_revision=group["state_revision"], request=request, **auth_fields)
+            switched = engine.sync_execution(pid)
+            self.assertEqual(switched["rework_redispatched"][audio_gid]["dispatched_groups"], [audio_gid], switched)
+            grant = exec_rt.get_snapshot(pid)["groups"][audio_gid]
+            self.assertNotEqual(grant["manifest"]["authorization_id"], original_auth)
+            revised = exec_rt.service.release_plan(pid, SPEC)["published_plan"]
+            self.assertNotEqual(revised["plan_sha256"], published["plan_sha256"])
+            before = basis["scenario_approval"]
+            after = revised["acceptance"]["acceptance_basis"]["scenario_approval"]
+            self.assertEqual({k: v for k, v in before.items() if k != "version"},
+                             {k: v for k, v in after.items() if k != "version"})
+            self.assertEqual(engine.criteria_change_requests(pid)[request["request_id"]]["status"], "APPROVED")
+            published = revised
+            processed[audio_gid] = deliver_group(audio_gid)
 
             guard = 0
             while len(processed) < len(required) and guard < 12:
@@ -552,6 +632,16 @@ class TestSingleChainRelease(unittest.TestCase):
                     (latest_packages[gid].get("receipt") or {}).get("verification_mode"),
                     "real")
             evidence = published_acceptance_evidence(published)
+            for gid in required:
+                proof = latest_packages[gid]["receipt"]["release_receipt"]
+                self.assertEqual(proof["acceptance_basis_sha256"], evidence["acceptance_basis_sha256"])
+            boot_receipt = latest_packages[boot]["receipt"]
+            self.assertEqual(boot_receipt["release_receipt"]["origin"], "audit_backfill")
+            self.assertEqual(boot_receipt["release_receipt"]["authorization"],
+                             boot_receipt["backfill_previous_receipt"]["release_receipt"]["authorization"])
+            self.assertNotEqual(
+                boot_receipt["release_receipt"]["acceptance_basis_sha256"],
+                boot_receipt["backfill_previous_receipt"]["release_receipt"]["acceptance_basis_sha256"])
             self.assertEqual(
                 integration["qa_final"]["acceptance_basis_sha256"],
                 evidence["acceptance_basis_sha256"])
@@ -613,6 +703,19 @@ class TestSingleChainRelease(unittest.TestCase):
             self.assertFalse(l2_again["l3_qa_sync"]["changed"])
             self.assertTrue(any(m == "producer-system" or m.startswith("producer-")
                                 for m, _tid, _kind in provider.calls))
+            self._verified_release = True
+            if os.environ.get("SE_TEST_PRINT_EVIDENCE") == "1":
+                print(json.dumps({
+                    "project": pid, "integration_owner": "execution", "transport": "http",
+                    "plan_version": published["plan_version"], "plan_sha256": published["plan_sha256"],
+                    "acceptance_basis_sha256": evidence["acceptance_basis_sha256"],
+                    "scenarios_sha256": evidence["scenarios_sha256"],
+                    "head_commit": final_report.head_commit, "head_tree": final_report.head_tree,
+                    "release_tag": tag, "merged_groups": required, "rework_generation": rework_generation,
+                    "entry_result": release_evidence["entry_result"], "steps": release_evidence["steps"],
+                    "l2_state": session_after.project_state.value, "model_evidence": "deterministic_stubs",
+                    "repo": str(repo), "l2_report": str(report_path),
+                }, ensure_ascii=False))
         finally:
             for pch in patchers:
                 pch.stop()
@@ -630,10 +733,9 @@ class TestSingleChainRelease(unittest.TestCase):
         else:
             os.environ["SE_EXEC_TEST_API_KEY"] = old
 
-    @staticmethod
-    def _cleanup_base(base: Path):
-        import shutil
-        shutil.rmtree(base, ignore_errors=True)
+    def _cleanup_base(self, base: Path):
+        if not getattr(self, "_verified_release", False) or os.environ.get("SE_TEST_KEEP_RELEASE_REPO") != "1":
+            shutil.rmtree(base, ignore_errors=True)
 
 
 if __name__ == "__main__":

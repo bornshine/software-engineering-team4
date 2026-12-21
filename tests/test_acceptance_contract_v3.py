@@ -6,7 +6,8 @@ from uuid import uuid4
 
 from orchestrator.engine import apply_l3_rework_sync
 from se_contracts.acceptance_contract import (
-    check_envelope, compile_contract, contract_context, normalize_envelope_policy, validate_change_request,
+    advance_acceptance_plan, check_envelope, compile_contract, contract_context, normalize_envelope_policy,
+    validate_change_request, validated_predecessors,
 )
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
 from se_contracts.level2_qa import _l2_excerpt_budget, collect_artifact_excerpts
@@ -28,10 +29,14 @@ class TestCompiledAcceptance(TestCase):
         )
         self.basis = {
             "acceptance_contract": self.contract,
+            "acceptance_contract_sha256": stable_json_sha256(self.contract),
             "envelope_policy": normalize_envelope_policy({"enabled": True, "task_kinds": ["AUD"]}),
+            "scenario_approval": {"version": 2, "approved_by": "fixture", "files": {}},
         }
         self.plan = {"acceptance": {"acceptance_basis": self.basis,
-                                    "acceptance_basis_sha256": stable_json_sha256(self.basis)}}
+                                    "acceptance_basis_sha256": stable_json_sha256(self.basis)},
+                     "groups": {"TG-M1": {"task_ids": [self.tid]}}, "plan_version": 2}
+        self.plan["plan_sha256"] = stable_json_sha256(self.plan)
         ctx = contract_context(self.plan, self.tid)
         self.item = ctx["acceptance_items"][0]
         self.request = {
@@ -72,6 +77,21 @@ class TestCompiledAcceptance(TestCase):
         ):
             with self.assertRaises(OrchestratorError):
                 validate_change_request(request, self.plan, self.tid)
+
+    def test_evolution_replays_from_the_original_approved_version(self):
+        options = {"at": "2026-12-21T00:00:00Z", "group_id": "TG-M1", "authorization_id": "a1"}
+        revised = advance_acceptance_plan(self.plan, self.request, "AUD", **options)
+        original = self.plan["plan_sha256"]
+        tasks = {self.tid: SimpleNamespace(kind="AUD")}
+        self.assertEqual(validated_predecessors(revised, self.contract, tasks), [original])
+        ctx = contract_context(revised, self.tid)
+        self.assertEqual(ctx["acceptance_criteria"][0]["text"], "Loop length is 4 seconds.")
+        self.assertNotEqual(revised["plan_sha256"], original)
+        with self.assertRaises(OrchestratorError):
+            advance_acceptance_plan(revised, self.request, "AUD", **options)
+        revised["groups"]["TG-M1"]["required"] = False
+        with self.assertRaises((ValueError, OrchestratorError)):
+            validated_predecessors(revised, self.contract, tasks)
 
 
 class TestReworkReceipt(TestCase):

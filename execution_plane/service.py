@@ -1703,7 +1703,7 @@ class ExecutionService:
                 )
         return result
 
-    def _adopt_plan_migration(self, plan, published, session, bundle):
+    def _adopt_plan_migration(self, plan, published, session, bundle, *, grant_group_id=None):
         """旧批次场景冻结迁移：新计划须以 supersedes 链指向当前已接单计划，
         组与任务边逐项不变、冻结上下文有效，才采用新 published_plan。
         已派发组授权不变（graph 旧摘要由发布契约 superseded 清单承认，
@@ -1711,6 +1711,39 @@ class ExecutionService:
         frozen = (plan or {}).get("published_plan") or {}
         approval = (((published.get("acceptance") or {}).get("acceptance_basis") or {})
                     .get("scenario_approval") or {})
+        old_contract = ((frozen.get("acceptance") or {}).get("acceptance_basis") or {}).get("acceptance_contract") or {}
+        new_contract = ((published.get("acceptance") or {}).get("acceptance_basis") or {}).get("acceptance_contract") or {}
+        old_changes = old_contract.get("change_log") or []
+        new_changes = new_contract.get("change_log") or []
+        if new_changes != old_changes:
+            from se_contracts.acceptance_contract import advance_acceptance_plan
+
+            require(len(new_changes) == len(old_changes) + 1 and new_changes[:-1] == old_changes,
+                    "CCR 计划须按代次逐次采用。")
+            change = new_changes[-1]
+            require(change["group_id"] == grant_group_id, "CCR 升版必须随对应组的新 E1 发送。")
+            group = plan["dispatched"].get(change["group_id"]) or {}
+            ccr = (group.get("criteria_change_requests") or {}).get(change["change_id"])
+            require(ccr is not None and ccr["status"] == "AWAITING_DECISION" and not group.get("delivery")
+                    and change["request"] == ccr["request"]
+                    and change["authorization_id"] == group["manifest"]["authorization_id"],
+                    "CCR 升版缺少对应的原执行授权及待裁决请求。")
+            task = session.tasks[change["task_id"]]
+            expected = advance_acceptance_plan(
+                frozen, ccr["request"], task.kind.value, at=change["at"],
+                group_id=change["group_id"], authorization_id=change["authorization_id"])
+            require(expected == published, "CCR 升版改变了包络外的计划、批准场景或验收项。")
+            require_frozen_context(published, session, bundle)
+            ccr.update(status="APPROVED", decision=change)
+            group["acceptance_redispatch"] = {"change_id": change["change_id"], "task_id": change["task_id"]}
+            plan.setdefault("acceptance_revisions", []).append({
+                "from_plan_sha256": frozen["plan_sha256"], "to_plan_sha256": published["plan_sha256"],
+                "change_id": change["change_id"],
+            })
+            plan["published_plan"] = published
+            plan["graph_sha256"] = published["plan_sha256"]
+            plan["revision_seq"] = published["plan_version"]
+            return plan
         require(approval.get("supersedes_plan_sha256") == frozen.get("plan_sha256")
                 and published.get("groups") == frozen.get("groups")
                 # 旧计划任务边含 XINTEG 节点，新发布投影已剔除：按 L3
@@ -1748,7 +1781,8 @@ class ExecutionService:
                 require_frozen_context(published, session, bundle)
             frozen = (plan or {}).get("published_plan")
             if frozen is not None and frozen != published:
-                plan = self._adopt_plan_migration(plan, published, session, bundle)
+                plan = self._adopt_plan_migration(plan, published, session, bundle,
+                                                  grant_group_id=payload.get("group_id"))
                 frozen = published
             require(frozen is not None or not (plan or {}).get("dispatched"), "本地旧派单不可转作正式授权。")
             manifest_groups = (payload.get("manifest") or {}).get("groups")
@@ -1888,8 +1922,17 @@ class ExecutionService:
                         "E1 授权 ID 已绑定不同派单内容。")
                 db.execute("INSERT INTO execution_remote_inbox VALUES (?,?,?,?)", (*key, event_id, digest))
                 return True
+            change = (group or {}).get("acceptance_redispatch")
+            directive = payload.get("rework_directive") or {}
+            changes = (((published or {}).get("acceptance") or {}).get("acceptance_basis") or {}).get(
+                "acceptance_contract", {}).get("change_log") or []
+            if change:
+                require(bool(changes) and changes[-1]["group_id"] == gid
+                        and directive.get("criteria_change_id") == change["change_id"]
+                        and directive.get("failed_task_ids") == [change["task_id"]],
+                        "CCR 后的新授权必须与已批准的调标范围一致。")
             require(
-                not session.parent_version and (group is None or self._redispatchable_group(group)),
+                not session.parent_version and (group is None or change or self._redispatchable_group(group)),
                 "已有授权或规格升级，请使用新的试点通道。",
             )
             require(event["emitted_by"] == "orchestrator" and not self._group_waiting(session, draft["groups"][gid], active),
@@ -1903,7 +1946,7 @@ class ExecutionService:
                         and directive.get("rework_generation") == revocation["rework_generation"]
                         and set(directive.get("failed_task_ids") or ()) == set(revocation["task_ids"]),
                         "E1 返工授权与本组撤回回执不符。")
-            elif (prior_delivery.get("e8_audit") or {}).get("status") != "TECH_REJECTED":
+            elif not change and (prior_delivery.get("e8_audit") or {}).get("status") != "TECH_REJECTED":
                 self._require_unowned_tasks(session, [draft["groups"][gid]])
             entry = draft["groups"][gid]
             is_v2_grant = isinstance(attachment.get("task_contexts"), dict)
@@ -2009,6 +2052,8 @@ class ExecutionService:
                 self._apply_rework_carryover(
                     group, replaced_group, payload.get("rework_directive")
                 )
+                if change:
+                    group["criteria_change_requests"] = copy.deepcopy(replaced_group["criteria_change_requests"])
             self._merge_guidance_notes(group, attachment)
             # new-SE v6: parse + persist the four E1 top-level directives
             # (plan v3 manifest extras included).  Absent directives ->
@@ -3543,14 +3588,24 @@ class ExecutionService:
         dispatched = (plan or {}).get("dispatched", {})
         task_ids = captured.get("rejected_task_ids")
         group_ids = captured.get("rejected_group_ids")
+        acceptance = ((plan or {}).get("published_plan") or {}).get("acceptance") or {}
+        compiled = bool((acceptance.get("acceptance_basis") or {}).get("acceptance_contract"))
+        if compiled:
+            if not (task_ids or group_ids):
+                raise OrchestratorError("ERR_EXEC_CONFLICT", "请核对证据并明确要返工的执行组或任务。",
+                                        {"reason": "attribution_required"})
+            require(task_ids is None or isinstance(task_ids, list), "rejected_task_ids 必须是任务 ID 数组。")
+            require(group_ids is None or isinstance(group_ids, list), "rejected_group_ids 必须是执行组 ID 数组。")
+            require(not (task_ids and group_ids), "请用一种范围明确此次返工。")
         if isinstance(task_ids, list) and task_ids:
             known = {tid for group in dispatched.values() for tid in (group.get("items") or {})}
             known.update(tid for gid in dispatched if gid in groups for tid in groups[gid]["task_ids"])
-            require(all(isinstance(tid, str) and tid in known for tid in task_ids),
+            require(all(isinstance(tid, str) and (not compiled or tid in known) for tid in task_ids),
                     "rejected_task_ids 必须引用已派发的任务。")
             return set(task_ids)
         if isinstance(group_ids, list) and group_ids:
-            require(all(isinstance(gid, str) and gid in groups for gid in group_ids),
+            require(all(isinstance(gid, str) and gid in groups and (not compiled or gid in dispatched)
+                        for gid in group_ids),
                     "rejected_group_ids 含未知执行组。")
             return {tid for gid in group_ids for tid in groups[gid]["task_ids"]}
         merged = [gid for gid, group in dispatched.items()
@@ -4793,6 +4848,9 @@ class ExecutionService:
         self._require_not_paused_or_revoked(plan, "提交 CCR")
         request = body.get("request") or {}
         task_id = request.get("task_id") if isinstance(request, dict) else None
+        binding = group.get("acceptance_binding") or {}
+        require(binding and binding.get("plan_sha256") == plan.get("graph_sha256"),
+                "此执行组沿用原授权，验收版本已改变，请由 L2 核对后提交。")
         validate_change_request(request, plan.get("published_plan"), task_id)
         item = group["items"].get(task_id) or {}
         require(item.get("source_task_id") == task_id and not item.get("derived"),

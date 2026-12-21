@@ -182,3 +182,72 @@ def check_envelope(plan, request, item, task_kind):
     if Decimal(new[0][0]) == Decimal(old[0][0]):
         return "unchanged"
     return "target_in_envelope"
+
+
+def advance_acceptance_plan(plan, request, task_kind, *, at, group_id, authorization_id):
+    """Advance only a verified rubric target. Keep the approval and release scope pinned."""
+    task_id = request["task_id"]
+    item = validate_change_request(request, plan, task_id)
+    result = check_envelope(plan, request, item, task_kind)
+    if result != "target_in_envelope":
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST", f"CCR 须转独立裁决: {result}。")
+    groups = plan["groups"]
+    if group_id not in groups or task_id not in groups[group_id]["task_ids"] or not authorization_id or not at:
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST", "CCR 缺少原派单的任务组、授权或时间。")
+    advanced = deepcopy(plan)
+    advanced["plan_version"] += 1
+    acceptance = advanced["acceptance"]
+    basis = acceptance["acceptance_basis"]
+    contract = basis["acceptance_contract"]
+    if any(change["change_id"] == request["request_id"] for change in contract["change_log"]):
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST", "CCR 已经批准。")
+    target = next(item for item in contract["tasks"][task_id] if item["ac_id"] == request["ac_id"])
+    target["observable_statement"] = request["proposed_standard"]
+    contract["version"] += 1
+    contract["change_log"].append({
+        "change_id": request["request_id"], "task_id": task_id, "group_id": group_id,
+        "authorization_id": authorization_id, "task_kind": task_kind, "at": at,
+        "auto_approver": "L2_ENVELOPE_POLICY/v1", "policy_id": basis["envelope_policy"]["policy_id"],
+        "source_req_id": target["source_req_id"], "source_ac_id": target["source_ac_id"],
+        "previous_plan_sha256": plan["plan_sha256"],
+        "previous_basis_sha256": acceptance["acceptance_basis_sha256"],
+        "request": deepcopy(request),
+    })
+    basis["scenario_approval"]["version"] = advanced["plan_version"]
+    basis["acceptance_contract_sha256"] = stable_json_sha256(contract)
+    acceptance["acceptance_basis_sha256"] = stable_json_sha256(basis)
+    advanced["plan_sha256"] = stable_json_sha256({k: v for k, v in advanced.items() if k != "plan_sha256"})
+    return advanced
+
+
+def validated_predecessors(plan, original_contract, tasks):
+    """Reconstruct the original plan and replay all changes before trusting the chain."""
+    current = plan["acceptance"]["acceptance_basis"]["acceptance_contract"]
+    changes = current.get("change_log")
+    if not isinstance(changes, list) or len(changes) > 2 * len(tasks):
+        raise ValueError("Invalid contract change log.")
+    if not changes:
+        if current != original_contract:
+            raise ValueError("Compiled criteria differ from source.")
+        return []
+    replay = deepcopy(plan)
+    replay["plan_version"] -= len(changes)
+    if replay["plan_version"] < 1:
+        raise ValueError("Invalid contract origin version.")
+    acceptance = replay["acceptance"]
+    basis = acceptance["acceptance_basis"]
+    basis["acceptance_contract"] = deepcopy(original_contract)
+    basis["scenario_approval"]["version"] = replay["plan_version"]
+    basis["acceptance_contract_sha256"] = stable_json_sha256(original_contract)
+    acceptance["acceptance_basis_sha256"] = stable_json_sha256(basis)
+    replay["plan_sha256"] = stable_json_sha256({k: v for k, v in replay.items() if k != "plan_sha256"})
+    predecessors = []
+    for change in changes:
+        task = tasks[change["task_id"]]
+        kind = getattr(task.kind, "value", task.kind)
+        predecessors.append(replay["plan_sha256"])
+        replay = advance_acceptance_plan(replay, change["request"], kind, at=change["at"],
+                                         group_id=change["group_id"], authorization_id=change["authorization_id"])
+    if replay != plan:
+        raise ValueError("Contract audit chain does not match the published plan.")
+    return predecessors

@@ -16,7 +16,9 @@ from pathlib import Path
 
 from .check_registry import CHECK_VERSION
 from .hashing import compute_file_sha256, stable_json_sha256
-from .acceptance_contract import CONTRACT_SCHEMA, compile_contract, normalize_envelope_policy
+from .acceptance_contract import (
+    CONTRACT_SCHEMA, compile_contract, normalize_envelope_policy, validated_predecessors,
+)
 from .schemas import OrchestratorError, TaskKind, TaskRecord
 from .write_scope import get_scenario_dir
 
@@ -633,16 +635,23 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
             actual_ids[tid] = [item.get("ac_id") for item in items]
         if actual_ids != expected_ids:
             return False
-        if bundle is not None and contract != compile_contract(
-                entries, _deliverables_by_req(bundle), registry, basis["scenario_approval"],
-                handoff_version=bundle.manifest.spec_version):
-            return False
+        if bundle is not None:
+            original = compile_contract(entries, _deliverables_by_req(bundle), registry, basis["scenario_approval"],
+                                        handoff_version=bundle.manifest.spec_version)
+            try:
+                validated_predecessors(plan, original, session.tasks)
+            except (KeyError, ValueError, TypeError, OrchestratorError):
+                return False
     if (not frozen and (bundle is not None or check_config is not None)) or (
             frozen and bundle is not None and check_config is not None):
         expected = build_acceptance_basis(
             session, groups, bundle=bundle, check_config=check_config,
             scenario_approval=basis.get("scenario_approval") if frozen else None,
             compile_intent=compiled, envelope_policy=basis.get("envelope_policy"))
+        if compiled:
+            # The source compiler and deterministic audit replay verified the revised contract above.
+            expected["acceptance_contract"] = contract
+            expected["acceptance_contract_sha256"] = basis["acceptance_contract_sha256"]
         if basis != expected:
             return False
     return True
