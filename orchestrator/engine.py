@@ -3621,6 +3621,9 @@ class OrchestratorEngine:
         """
         result = self._sync_execution_locked(project_id)
         rework_groups = [str(g) for g in (result.get("rework_groups") or [])]
+        for gid in (result.get("recovery_redispatch_groups") or []):
+            if gid not in rework_groups:
+                rework_groups.append(gid)
         if rework_groups:
             redispatched: Dict[str, Any] = {}
             for gid in rework_groups:
@@ -3930,6 +3933,9 @@ class OrchestratorEngine:
                 result["project_state"] = session.project_state.value
                 result["l3_qa_sync"] = l3_qa_sync
                 result["l3_projection_issues"] = state.get("l3_projection_issues") or {}
+                result["projection_recovery"] = l3_qa_sync.get("projection_recovery") or []
+                result["recovery_redispatch_groups"] = (
+                    l3_qa_sync.get("recovery_redispatch_groups") or [])
             _rework_sync = state.get("l3_rework_sync") or {}
             _rework_marker_after = (_rework_sync.get("synced_at"),
                                     tuple(_rework_sync.get("groups") or []),
@@ -4778,6 +4784,192 @@ class OrchestratorEngine:
                 "project_state": session.project_state.value,
                 "report_ref": report_ref, "dedup": dedup}
 
+    PROJECTION_RECOVERY_LIMIT = 2
+
+    @staticmethod
+    def _projection_artifacts_digest(group):
+        items = group.get("items") if isinstance(group.get("items"), dict) else {}
+        snapshot = {}
+        for tid, item in sorted(items.items()):
+            versions = item.get("versions") if isinstance(item, dict) else None
+            last = versions[-1] if isinstance(versions, list) and versions else {}
+            snapshot[tid] = (last or {}).get("sha256") if isinstance(last, dict) else None
+        return stable_json_sha256(snapshot), set(items)
+
+    def _projection_receipt_verified(self, gid, grant, snap_group, state):
+        """Validate an upstream receipt with existing receipt audit; return (changed, valid, digest)."""
+        delivery = snap_group.get("delivery") if isinstance(snap_group.get("delivery"), dict) else {}
+        receipt = snap_group.get("upstream_receipt") or delivery.get("merge_audit_receipt")
+        evidence = (snap_group.get("upstream_receipt_evidence")
+                    or delivery.get("verification_evidence"))
+        if not isinstance(receipt, dict):
+            return False, False, None
+        try:
+            audit = validate_merge_audit_receipt(
+                receipt,
+                group_id=gid,
+                authorization_id=str(receipt.get("authorization_id") or grant.get("authorization_id") or ""),
+                revision_seq=receipt.get("revision_seq"),
+                task_ids=receipt.get("task_ids") or grant.get("task_ids") or [],
+                verification_evidence=evidence,
+            )
+        except Exception:
+            return False, False, None
+        if not audit.get("valid"):
+            return False, False, None
+        digest = stable_json_sha256(audit["receipt"])
+        previous = (state.get("l3_projection_receipts") or {}).get(gid)
+        return digest != previous, True, digest
+
+    def _recover_l3_projection_issues(self, session, state, issues, snap_groups, snap, now_iso):
+        """检测→告警→限次自动恢复→审计；越界或超限升级人工。"""
+        result = {"changed": False, "audit": [], "redispatch_groups": []}
+        alerts = state.setdefault("l3_projection_alerts", {})
+        baselines = state.setdefault("l3_projection_baselines", {})
+        attempts = state.setdefault("projection_recovery_attempts", {})
+        escalations = state.setdefault("projection_escalations", {})
+        audit_log = state.setdefault("projection_recovery_audit", [])
+        receipts = state.setdefault("l3_projection_receipts", {})
+        for gid, issue in sorted((issues or {}).items()):
+            reason = str(issue.get("reason") or "")
+            key = f"{gid}:{reason}"
+            alert_marker = stable_json_sha256(issue)
+            if (alerts.get(key) or {}).get("marker") != alert_marker:
+                alerts[key] = {"group_id": gid, "reason": reason, "marker": alert_marker,
+                               "at": now_iso, "issue": deepcopy(issue)}
+                result["changed"] = True
+                try:
+                    self._emit(session, "L3_PROJECTION_ISSUE_DETECTED", payload={
+                        "group_id": gid, "issue": deepcopy(issue), "key": key})
+                except Exception:
+                    pass
+            grant = (state.get("dispatched") or {}).get(gid)
+            snap_group = snap_groups.get(gid) if isinstance(snap_groups, dict) else None
+            if not isinstance(grant, dict) or not isinstance(snap_group, dict):
+                continue
+            if (grant.get("projection_escalations") or {}).get(key):
+                continue
+            count = int(attempts.get(key, 0))
+            if count >= self.PROJECTION_RECOVERY_LIMIT:
+                escalations[key] = {
+                    "group_id": gid, "reason": reason, "attempts": count,
+                    "escalated_at": now_iso, "human_required": True,
+                    "action": "suspended_pending_human",
+                }
+                grant.setdefault("projection_escalations", {})[key] = deepcopy(escalations[key])
+                result["changed"] = True
+                try:
+                    self._emit(session, "L3_PROJECTION_ESCALATED", payload=escalations[key])
+                except Exception:
+                    pass
+                continue
+            artifacts_digest, task_ids = self._projection_artifacts_digest(snap_group)
+            baseline = baselines.get(gid)
+            if baseline is None:
+                baselines[gid] = {"artifacts_sha256": artifacts_digest,
+                                  "task_ids": sorted(task_ids), "recorded_at": now_iso}
+                artifacts_unchanged = not (snap_group.get("delivery") or {})
+                result["changed"] = True
+            else:
+                artifacts_unchanged = baseline.get("artifacts_sha256") == artifacts_digest
+            expected_tasks = {str(t) for t in (grant.get("task_ids") or [])}
+            scope_unchanged = bool(expected_tasks) and set(task_ids) == expected_tasks
+            action = None
+            before = deepcopy(issue)
+            escalated_reason = None
+            if reason == "activation_not_projected":
+                delivery = snap_group.get("delivery") or {}
+                if delivery.get("status") == "MILESTONE_ACTIVE" and scope_unchanged:
+                    action = "project_activation"
+                    before_status = grant.get("status")
+                    grant.update(status="MILESTONE_ACTIVE", rejected_at=None)
+                    grant["activation_projection"] = {
+                        "package_sha256": delivery.get("package_sha256"),
+                        "milestone_id": delivery.get("milestone_id"),
+                        "projected_at": now_iso,
+                        "source": "l3_projection_snapshot",
+                    }
+                    before = {"status": before_status, **before}
+                else:
+                    escalated_reason = "activation_projection_out_of_bounds"
+            elif reason in {"authorization_drift", "upstream_receipt_drift"}:
+                changed, valid, digest = self._projection_receipt_verified(
+                    gid, grant, snap_group, state)
+                if not valid:
+                    escalated_reason = "upstream_receipt_unverifiable"
+                elif not changed:
+                    escalated_reason = "upstream_receipt_unchanged"
+                elif not artifacts_unchanged:
+                    escalated_reason = "artifacts_changed"
+                elif not scope_unchanged:
+                    escalated_reason = "authorization_scope_changed"
+                else:
+                    action = "resign_or_redispatch_same_scope"
+                    receipts[gid] = digest
+                    before = {"status": grant.get("status"),
+                              "authorization_id": grant.get("authorization_id"),
+                              "task_ids": sorted(expected_tasks)}
+                    grant.update(status="REWORK_REQUESTED",
+                                 rework_task_ids=sorted(expected_tasks),
+                                 projection_resign_reason=reason)
+                    grants = grant.setdefault("projection_recovery", {})
+                    grants[key] = {"action": action, "at": now_iso,
+                                   "actor": "system_auto_recovery"}
+                    result["redispatch_groups"].append(gid)
+            elif reason == "baseline_drift":
+                changed, valid, digest = self._projection_receipt_verified(
+                    gid, grant, snap_group, state)
+                if valid and changed and artifacts_unchanged and scope_unchanged:
+                    action = "auto_rebind_projection_baseline"
+                    receipts[gid] = digest
+                    before = {"baseline_sha256": grant.get("baseline_sha256")}
+                    grant["baseline_sha256"] = stable_json_sha256({
+                        "plan_sha256": (snap.get("plan") or {}).get("graph_sha256"),
+                        "group_id": gid, "artifacts_sha256": artifacts_digest})
+                    grant["baseline_auto_rebound"] = {"at": now_iso,
+                                                      "source": "upstream_receipt_verified"}
+                else:
+                    escalated_reason = ("artifacts_changed" if not artifacts_unchanged
+                                        else "scope_changed" if not scope_unchanged
+                                        else "upstream_receipt_unverifiable_or_unchanged")
+            else:
+                escalated_reason = "unhandled_projection_issue"
+            if action is None and escalated_reason:
+                record = {
+                    "group_id": gid, "reason": reason, "attempt": count,
+                    "escalated_at": now_iso, "human_required": True,
+                    "action": "escalate_human", "detail": escalated_reason,
+                    "actor": "system_auto_recovery",
+                }
+                escalations[key] = record
+                grant.setdefault("projection_escalations", {})[key] = deepcopy(record)
+                audit_log.append(record)
+                result["audit"].append(record)
+                result["changed"] = True
+                try:
+                    self._emit(session, "L3_PROJECTION_ESCALATED", payload=record)
+                except Exception:
+                    pass
+                continue
+            if action is None:
+                continue
+            attempts[key] = count + 1
+            record = {
+                "group_id": gid, "reason": reason, "attempt": count + 1,
+                "action": action, "actor": "system_auto_recovery",
+                "at": now_iso, "before": before,
+                "after": {"reason": reason, "artifacts_sha256": artifacts_digest},
+                "issue_key": key,
+            }
+            audit_log.append(record)
+            result["audit"].append(record)
+            result["changed"] = True
+            try:
+                self._emit(session, "L3_PROJECTION_AUTO_RECOVERED", payload=record)
+            except Exception:
+                pass
+        return result
+
     def _sync_l3_integration_qa_state(
         self, project_id: str, session: SessionState, state: Dict[str, Any]
     ) -> Optional[Dict[str, Any]]:
@@ -4855,6 +5047,14 @@ class OrchestratorEngine:
             elif group.get("authorization_blocker"):
                 projection_issues[gid] = {"reason": group["authorization_blocker"]}
         state["l3_projection_issues"] = projection_issues
+        recovery = self._recover_l3_projection_issues(
+            session, state, projection_issues, snap_groups, snap, now_iso)
+        if recovery.get("changed"):
+            self._save_e1_e8_state(project_id, state)
+        if recovery.get("redispatch_groups"):
+            summary["recovery_redispatch_groups"] = recovery["redispatch_groups"]
+        if recovery.get("audit"):
+            summary["projection_recovery"] = recovery["audit"]
         if approved_scenario_files(published) is not None:
             if plan_sha != local.get("plan_sha256"):
                 return {"changed": False, "state": integ_state, "ignored_reason": "execution_plan_drift",

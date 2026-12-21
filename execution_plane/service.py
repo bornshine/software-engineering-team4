@@ -1091,8 +1091,24 @@ class ExecutionService:
         row = db.execute("SELECT revision, roster FROM execution_ai_settings WHERE project_id=?", (project_id,)).fetchone()
         return (row[0], Roster.model_validate_json(row[1])) if row else (0, Roster.defaults())
 
+    @staticmethod
+    def _claim_live(item, now):
+        claim = item.get("claim")
+        return isinstance(claim, dict) and float(claim.get("expires_at") or 0) > now
+
+    @classmethod
+    def _item_inflight(cls, item, now):
+        """统一在途判据：EXECUTING 仅在租约仍有效时算在途，过期残留自动释放。"""
+        if item.get("state") == "EXECUTING":
+            return cls._claim_live(item, now)
+        return cls._claim_live(item, now)
+
     def _inflight_tasks_for_project(self, db, project_id: str) -> list[dict]:
-        """L3-10: 检测该项目当前是否有执行中（EXECUTING / 有效租约 / 进行中 AI 调用）的子项。"""
+        """L3-10: 检测该项目当前是否有执行中（EXECUTING / 有效租约 / 进行中 AI 调用）的子项。
+
+        与 _can_claim 统一过期判据：EXECUTING 但 claim 过期的崩溃残留不再永久锁 roster，
+        自动释放回 QUEUED 并写审计；同一问题自动恢复超过 2 次则挂起升级人工。
+        """
         active: list[dict] = []
         now = time.time()
         rows = db.execute(
@@ -1104,17 +1120,70 @@ class ExecutionService:
                 plan = json.loads(raw)
             except Exception:
                 continue
+            dirty = False
+            audit = plan.setdefault("roster_recovery_audit", [])
+            attempts = plan.setdefault("roster_recovery_attempts", {})
+            escalations = plan.setdefault("roster_recovery_escalations", {})
             for gid, group in (plan.get("dispatched") or {}).items():
                 for tid, item in (group.get("items") or {}).items():
-                    claim = item.get("claim")
-                    claim_live = isinstance(claim, dict) and float(claim.get("expires_at") or 0) > now
-                    if item.get("state") == "EXECUTING" or claim_live:
+                    stale_exec = (item.get("state") == "EXECUTING"
+                                  and not self._claim_live(item, now))
+                    if stale_exec:
+                        key = f"{gid}:{tid}:stale_executing"
+                        if key in escalations:
+                            active.append({
+                                "spec_version": spec_version, "group_id": gid,
+                                "task_id": tid, "state": "EXECUTING_ESCALATED",
+                                "reason": "roster_recovery_limit_exceeded",
+                            })
+                            continue
+                        count = int(attempts.get(key, 0))
+                        if count >= 2:
+                            escalations[key] = {
+                                "group_id": gid, "task_id": tid, "attempts": count,
+                                "reason": "roster_recovery_limit_exceeded",
+                                "human_required": True, "at": utc_now_iso(),
+                            }
+                            audit.append({"actor": "system_auto_recovery",
+                                          "action": "escalate_human",
+                                          "reason": "stale_executing_over_limit",
+                                          "group_id": gid, "task_id": tid,
+                                          "at": utc_now_iso()})
+                            dirty = True
+                            active.append({
+                                "spec_version": spec_version, "group_id": gid,
+                                "task_id": tid, "state": "EXECUTING_ESCALATED",
+                                "reason": "roster_recovery_limit_exceeded",
+                            })
+                            continue
+                        before = {"state": item.get("state"), "claim": item.get("claim")}
+                        item["state"] = "QUEUED"
+                        item["claim"] = None
+                        item["state_revision"] = int(item.get("state_revision") or 0) + 1
+                        attempts[key] = count + 1
+                        audit.append({
+                            "actor": "system_auto_recovery",
+                            "action": "release_stale_executing",
+                            "reason": "claim_expired_executing_residue",
+                            "group_id": gid, "task_id": tid,
+                            "attempt": count + 1, "before": before,
+                            "after": {"state": "QUEUED", "claim": None},
+                            "at": utc_now_iso(),
+                        })
+                        dirty = True
+                        continue
+                    if self._item_inflight(item, now):
                         active.append({
                             "spec_version": spec_version,
                             "group_id": gid,
                             "task_id": tid,
                             "state": item.get("state"),
                         })
+            if dirty:
+                db.execute(
+                    "UPDATE execution_plans SET state=? WHERE project_id=? AND spec_version=?",
+                    (json.dumps(plan, ensure_ascii=False), project_id, spec_version),
+                )
         with self.ai_runner._lock:
             for inflight_key in self.ai_runner._inflight:
                 if inflight_key[0] == project_id:
@@ -1612,6 +1681,125 @@ class ExecutionService:
     def _upstream_matches(group, active):
         return all(gid in active and all(active[gid].get(k) == v for k, v in receipt.items())
                    for gid, receipt in group["upstream"].items())
+
+    @staticmethod
+    def _group_artifacts_digest(group):
+        snapshot = {}
+        for tid, item in sorted((group.get("items") or {}).items()):
+            versions = item.get("versions") if isinstance(item, dict) else None
+            last = versions[-1] if isinstance(versions, list) and versions else {}
+            snapshot[tid] = (last or {}).get("sha256") if isinstance(last, dict) else None
+        return stable_json_sha256(snapshot)
+
+    def _verify_upstream_renewal_receipt(self, dep, receipt, group):
+        """校验上游回执真实性；不可验证的回执绝不能触发自动重签。"""
+        if not isinstance(receipt, dict):
+            return False
+        audit_receipt = receipt.get("merge_audit_receipt")
+        evidence = receipt.get("verification_evidence")
+        if isinstance(audit_receipt, dict):
+            from orchestrator.delegation_contract import validate_merge_audit_receipt
+
+            try:
+                audit = validate_merge_audit_receipt(
+                    audit_receipt,
+                    group_id=dep,
+                    authorization_id=str(audit_receipt.get("authorization_id") or ""),
+                    revision_seq=audit_receipt.get("revision_seq"),
+                    task_ids=audit_receipt.get("task_ids") or [],
+                    verification_evidence=evidence,
+                )
+            except Exception:
+                return False
+            return bool(audit.get("valid"))
+        expected_sha = receipt.get("receipt_sha256")
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            return False
+        body = {k: receipt.get(k) for k in ("package_sha256", "candidate_commit", "milestone_id")}
+        if not body.get("package_sha256"):
+            return False
+        return expected_sha == stable_json_sha256(body)
+
+    def _try_auto_renew_expired_authorization(
+        self, session, plan, group, active, *, db=None, key=None
+    ):
+        """授权过期/上游回执漂移自愈：仅上游回执变更真实、本组产物未变且范围未扩大时自动重签。"""
+        audit = group.setdefault("recovery_audit", [])
+        attempts = group.setdefault("authorization_recovery_attempts", {})
+        gid = group.get("group_id", "")
+        key_name = f"{gid}:authorization_expired"
+        digest = self._group_artifacts_digest(group)
+        baseline = group.get("authorization_artifacts_sha256")
+        artifacts_unchanged = baseline is None or baseline == digest
+        upstream_changes = {}
+        receipts_valid = True
+        for dep, expected in (group.get("upstream") or {}).items():
+            current = active.get(dep) if isinstance(active, dict) else None
+            if not isinstance(current, dict):
+                receipts_valid = False
+                continue
+            changed_fields = {k: {"before": expected.get(k), "after": current.get(k)}
+                              for k in set(expected) | {k2 for k2 in ("package_sha256", "candidate_commit", "milestone_id") if k2 in current}
+                              if expected.get(k) != current.get(k)}
+            if changed_fields:
+                upstream_changes[dep] = changed_fields
+                if not self._verify_upstream_renewal_receipt(dep, current, group):
+                    receipts_valid = False
+        scope_unchanged = set(group.get("items") or {}) == set(group.get("task_ids") or group.get("items") or {})
+        reason = None
+        if not upstream_changes:
+            reason = "upstream_receipt_unchanged"
+        elif not receipts_valid:
+            reason = "upstream_receipt_unverifiable"
+        elif not artifacts_unchanged:
+            reason = "artifacts_changed"
+        elif not scope_unchanged:
+            reason = "authorization_scope_changed"
+        if reason is not None:
+            record = {
+                "actor": "system_auto_recovery", "action": "escalate_human",
+                "reason": reason, "group_id": gid, "human_required": True,
+                "upstream_changes": upstream_changes, "at": utc_now_iso(),
+            }
+            if count := int(attempts.get(key_name, 0)):
+                record["attempts"] = count
+            group["authorization_recovery_escalation"] = record
+            audit.append(record)
+            if db is not None and key is not None:
+                self._emit(db, key, group, "authorization_renewal_escalated", record,
+                           actor="system_auto_recovery")
+            return False
+        count = int(attempts.get(key_name, 0))
+        if count >= 2:
+            record = {
+                "actor": "system_auto_recovery", "action": "escalate_human",
+                "reason": "auto_renewal_limit_exceeded", "group_id": gid,
+                "attempts": count, "human_required": True, "at": utc_now_iso(),
+            }
+            group["authorization_recovery_escalation"] = record
+            audit.append(record)
+            if db is not None and key is not None:
+                self._emit(db, key, group, "authorization_renewal_escalated", record,
+                           actor="system_auto_recovery")
+            return False
+        before = {"upstream": copy.deepcopy(group.get("upstream")),
+                  "authorization_artifacts_sha256": baseline}
+        group["authorization_artifacts_sha256"] = digest
+        self._pin_upstream(group, active)
+        attempts[key_name] = count + 1
+        record = {
+            "actor": "system_auto_recovery", "action": "auto_renew_authorization",
+            "reason": "upstream_receipt_changed_artifacts_unchanged",
+            "group_id": gid, "attempt": count + 1, "before": before,
+            "after": {"upstream": copy.deepcopy(group.get("upstream")),
+                      "authorization_artifacts_sha256": digest},
+            "upstream_changes": upstream_changes, "at": utc_now_iso(),
+        }
+        audit.append(record)
+        if db is not None and key is not None:
+            self._emit(db, key, group, "authorization_auto_renewed", record,
+                       actor="system_auto_recovery")
+        return True
 
     def _group_waiting(self, session, entry, active):
         if self.remote_role(session) == "execution":
@@ -3527,6 +3715,9 @@ class ExecutionService:
                         and hasattr(merger, "package_status")
                         and merger.package_status(session.project_id, session.spec_version,
                                                   group["group_id"], delivery["package_sha256"]) == "DIRTY")
+                if not upstream_matches and action in {"deliver", "receive", "activate"}:
+                    upstream_matches = self._try_auto_renew_expired_authorization(
+                        session, plan, group, active)
                 require(upstream_matches, "上游生效回执已改变，远程授权已过期。")
             require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
                     "执行组处于冻结状态。")
@@ -4308,7 +4499,11 @@ class ExecutionService:
                 missing = self._group_waiting(session, plan["groups"][group["group_id"]], active)
                 require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
                 if role:
-                    require(self._upstream_matches(group, active), "上游生效回执已改变，远程授权已过期。")
+                    if not self._upstream_matches(group, active):
+                        self._try_auto_renew_expired_authorization(
+                            session, plan, group, active, db=db, key=key)
+                    require(self._upstream_matches(group, active),
+                            "上游生效回执已改变，远程授权已过期。")
                 else:
                     self._pin_upstream(group, active)
                 require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
