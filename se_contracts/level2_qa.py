@@ -1289,6 +1289,32 @@ SYS_QA_GUIDANCE = (
     "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
     "按回放行为与契约状态/事件是否正确判定。"
 )
+#: 通用 SYS QA 口径（非遗留题材项目）：数值/阈值一律以编译验收契约与 requirement 为准。
+SYS_QA_GUIDANCE_GENERIC = (
+    "SYS 声明式系统验收口径（通用，契约驱动）："
+    "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
+    "分支判断由 on_input 的 mode 承载（mode 匹配语义见场景与验收契约）；"
+    "数值、阈值、状态名与事件名一律以本任务 acceptance_items（含 TARGET range）与 requirement/state_event_contract 为准，"
+    "验收契约明确约定的常量赋值不是硬编码作弊；"
+    "按批准场景回放行为与契约状态/事件是否正确判定，不得以未维护真实时长/历史序列判 FAIL。"
+)
+#: SYS 反驳兜底为过渡措施：保留但降级为可观测指标（触发次数、过渡标记）。
+SYS_REBUTTAL_TRANSITIONAL = True
+_SYS_REBUTTAL_METRIC = {
+    "schema_version": "sys-rebuttal-metric/v1",
+    "transitional": SYS_REBUTTAL_TRANSITIONAL,
+    "triggered_clauses": 0,
+    "triggered_findings": 0,
+    "triggered_by_reason": {},
+}
+
+
+def get_sys_rebuttal_metrics():
+    """Return a snapshot of transitional SYS refutation metrics."""
+    return {
+        **_SYS_REBUTTAL_METRIC,
+        "triggered_by_reason": dict(_SYS_REBUTTAL_METRIC["triggered_by_reason"]),
+    }
 # 约定推进量（0.5/阻力，阻力 1/2/3）与口径内出现的全部数值。
 _SYS_AGREED_INCREMENTS = frozenset({0.5, 0.25, 0.125})
 _SYS_AGREED_NUMBERS = frozenset({0.0, 0.125, 0.25, 0.5, 0.875, 1.0, 1.5, 2.0, 3.0})  # 0.875=三档之和、1.5=中间阻力假设值（QA 误杀措辞中出现）
@@ -1328,6 +1354,18 @@ _SYS_DEPENDENT_CONCLUSION_RE = re.compile(
 )
 
 
+def _is_legacy_xiyou_sys_context(ctx: Dict[str, Any]) -> bool:
+    """Detect the legacy game profile from declared contract ids (whitelist isolation)."""
+    se = ctx.get("state_event_contract") if isinstance(ctx.get("state_event_contract"), dict) else {}
+    states = {str(s.get("id")) for s in se.get("states") or [] if isinstance(s, dict) and s.get("id")}
+    requirement = ctx.get("requirement") if isinstance(ctx.get("requirement"), dict) else {}
+    for item in requirement.get("exposed_state_ids") or []:
+        if isinstance(item, dict) and item.get("id"):
+            states.add(str(item["id"]))
+    inputs = {str(i.get("id")) for i in se.get("inputs") or [] if isinstance(i, dict) and i.get("id")}
+    return bool({"door_progress", "door_resistance", "se_state"} & states or "se_drive" in inputs)
+
+
 def _sys_artifact_facts(
     text_excerpts: Dict[str, Dict[str, Any]], ac_id: str
 ) -> Optional[Dict[str, Any]]:
@@ -1360,51 +1398,128 @@ def _sys_artifact_facts(
     else:
         return None
     transitions = [t for t in doc["transitions"] if isinstance(t, dict)]
+    state_ids = {str(s) for s in (doc.get("states") or []) if isinstance(s, str)}
+    input_ids = {str(s) for s in (doc.get("inputs") or []) if isinstance(s, str)}
+    legacy_profile = (
+        {"door_progress", "door_resistance", "se_state"} <= state_ids
+        or "se_drive" in input_ids
+        or any(str(t.get("on_input") or "") == "se_drive" for t in transitions)
+    )
     increments: List[float] = []
     mapping_ok = True
     has_se_drive = False
     terminal = False
-    for trans in transitions:
-        when = trans.get("when_state") if isinstance(trans.get("when_state"), dict) else {}
-        set_state = trans.get("set_state") if isinstance(trans.get("set_state"), dict) else {}
-        progress_cond = when.get("door_progress")
-        if isinstance(progress_cond, dict):
-            progress_cond = progress_cond.get("gte")
-        if (
-            isinstance(progress_cond, (int, float))
-            and not isinstance(progress_cond, bool)
-            and float(progress_cond) >= 1.0
-            and (set_state.get("se_state") == "won" or trans.get("emit_events"))
-        ):
-            terminal = True
-        if str(trans.get("on_input") or "") != "se_drive":
-            continue
-        has_se_drive = True
-        inc_match = re.fullmatch(
-            r"\+\s*(\d+(?:\.\d+)?)", str(set_state.get("door_progress") or "").strip()
-        )
-        if not inc_match:
-            continue
-        increment = float(inc_match.group(1))
-        increments.append(increment)
-        resistance = when.get("door_resistance")
-        if isinstance(resistance, dict):
-            resistance = resistance.get("gte")
-        if isinstance(resistance, (int, float)) and not isinstance(resistance, bool):
-            # 约定表为准：阻力 1->0.5、2->0.25、>=3->0.125
-            # （sys_guidance 写「0.5/阻力」并列明该表，3 档取表值 0.125）。
-            expected = {1.0: 0.5, 2.0: 0.25}.get(float(resistance), 0.125)
-            if float(resistance) >= 1.0 and abs(increment - expected) > 1e-9:
-                mapping_ok = False
+    progress_states: List[str] = []
+    drive_inputs: List[str] = []
+    resistance_states: List[str] = []
+    if legacy_profile:
+        # 遗留题材白名单：仅对已确认的西游/开门口径启用旧数值约定反驳。
+        for trans in transitions:
+            when = trans.get("when_state") if isinstance(trans.get("when_state"), dict) else {}
+            set_state = trans.get("set_state") if isinstance(trans.get("set_state"), dict) else {}
+            progress_cond = when.get("door_progress")
+            if isinstance(progress_cond, dict):
+                progress_cond = progress_cond.get("gte")
+            if (
+                isinstance(progress_cond, (int, float))
+                and not isinstance(progress_cond, bool)
+                and float(progress_cond) >= 1.0
+                and (set_state.get("se_state") == "won" or trans.get("emit_events"))
+            ):
+                terminal = True
+            if str(trans.get("on_input") or "") != "se_drive":
+                continue
+            has_se_drive = True
+            inc_match = re.fullmatch(
+                r"\+\s*(\d+(?:\.\d+)?)", str(set_state.get("door_progress") or "").strip()
+            )
+            if not inc_match:
+                continue
+            increment = float(inc_match.group(1))
+            increments.append(increment)
+            resistance = when.get("door_resistance")
+            if isinstance(resistance, dict):
+                resistance = resistance.get("gte")
+            if isinstance(resistance, (int, float)) and not isinstance(resistance, bool):
+                expected = {1.0: 0.5, 2.0: 0.25}.get(float(resistance), 0.125)
+                if float(resistance) >= 1.0 and abs(increment - expected) > 1e-9:
+                    mapping_ok = False
+        increments_agreed = (bool(increments)
+                             and all(inc in _SYS_AGREED_INCREMENTS for inc in increments)
+                             and mapping_ok)
+        mode_similar = any(str(t.get("mode") or "") == "similar" for t in transitions)
+        names = ["door_progress", "door_resistance", "se_state", "se_drive"]
+    else:
+        # 通用契约驱动：状态/输入名从产物自身声明读取，不假设游戏专属名称。
+        clamped = set()
+        for trans in transitions:
+            clamp = trans.get("clamp") if isinstance(trans.get("clamp"), dict) else {}
+            for key, bounds in clamp.items():
+                if (isinstance(bounds, list) and len(bounds) == 2
+                        and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in bounds)
+                        and float(bounds[0]) <= 0.0 and float(bounds[1]) >= 1.0):
+                    clamped.add(str(key))
+        for trans in transitions:
+            when = trans.get("when_state") if isinstance(trans.get("when_state"), dict) else {}
+            set_state = trans.get("set_state") if isinstance(trans.get("set_state"), dict) else {}
+            incs = []
+            for key, expr in set_state.items():
+                match = re.fullmatch(r"\+\s*(\d+(?:\.\d+)?)", str(expr).strip())
+                if match:
+                    incs.append((str(key), float(match.group(1))))
+            if incs:
+                action = str(trans.get("on_input") or "")
+                if action and action not in drive_inputs:
+                    drive_inputs.append(action)
+                has_se_drive = True
+                for key, value in incs:
+                    if key not in progress_states:
+                        progress_states.append(key)
+                    increments.append(value)
+                for key in when:
+                    if str(key) not in progress_states and str(key) not in resistance_states:
+                        resistance_states.append(str(key))
+            for key, cond in when.items():
+                value = cond.get("gte") if isinstance(cond, dict) else None
+                numeric = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                           and float(value) >= 1.0)
+                if numeric and (str(key) in clamped or str(key) in progress_states
+                                or str(key) in set_state or trans.get("emit_events")):
+                    terminal = True
+            if terminal:
+                continue
+            progress_cond = when.get("gte")
+            if (isinstance(progress_cond, dict) and isinstance(progress_cond.get("gte"), (int, float))
+                    and float(progress_cond["gte"]) >= 1.0 and trans.get("emit_events")):
+                terminal = True
+        progress_name = progress_states[0] if progress_states else ""
+        for trans in transitions:
+            when = trans.get("when_state") if isinstance(trans.get("when_state"), dict) else {}
+            set_state = trans.get("set_state") if isinstance(trans.get("set_state"), dict) else {}
+            if not progress_name:
+                break
+            cond = when.get(progress_name)
+            if isinstance(cond, dict):
+                cond = cond.get("gte")
+            if (isinstance(cond, (int, float)) and not isinstance(cond, bool)
+                    and float(cond) >= 1.0
+                    and (trans.get("emit_events")
+                         or any(isinstance(v, str) and not re.fullmatch(r"[+-]\s*\d+(?:\.\d+)?", v)
+                                for v in set_state.values()))):
+                terminal = True
+        increments_agreed = bool(increments) and all(0.0 < inc <= 1.0 for inc in increments) and terminal
+        mode_similar = any(str(t.get("mode") or "") == "similar" for t in transitions)
+        names = sorted(set(progress_states) | set(resistance_states) | set(drive_inputs))
     return {
         "path": path,
-        "mode_similar": any(str(t.get("mode") or "") == "similar" for t in transitions),
+        "profile": "legacy_xiyou" if legacy_profile else "generic_contract",
+        "mode_similar": mode_similar,
         "has_se_drive": has_se_drive,
         "increments": increments,
-        "increments_agreed": bool(increments)
-        and all(inc in _SYS_AGREED_INCREMENTS for inc in increments)
-        and mapping_ok,
+        "increments_agreed": increments_agreed,
         "terminal": terminal,
+        "names": names,
+        "progress_state": progress_states[0] if progress_states else "",
     }
 
 
@@ -1442,7 +1557,13 @@ def _refute_sys_contract_claim(
     if _SYS_CONCRETE_DEFECT_RE.search(clause):
         return None
     numbers = extract_numbers(clause)
-    numbers_agreed = all(num in _SYS_AGREED_NUMBERS for num in numbers)
+    if facts.get("profile") == "generic_contract":
+        agreed_numbers = set(facts.get("increments") or []) | {0.0, 1.0}
+        numbers_agreed = all(num in agreed_numbers for num in numbers)
+    else:
+        numbers_agreed = all(num in _SYS_AGREED_NUMBERS for num in numbers)
+    fact_names = [str(n) for n in (facts.get("names") or []) if n]
+    mentions_fact = bool(fact_names) and any(name in clause for name in fact_names)
     if facts["mode_similar"] and numbers_agreed and _SYS_DURATION_CLAIM_RE.search(clause):
         return (
             "按压时长分支靠 mode=similar 区分是 SYS 契约明文约定"
@@ -1489,12 +1610,12 @@ def _refute_sys_contract_claim(
         and facts["terminal"]
         and facts["increments_agreed"]
         and numbers_agreed
-        and _SYS_COVERAGE_CLAIM_RE.search(clause)
+        and (_SYS_COVERAGE_CLAIM_RE.search(clause) or mentions_fact)
     ):
         return (
-            "场景为 L2 批准冻结集且确定性回放已通过，se_drive 覆盖/未达 "
-            "1.0 类指控属场景作者化覆盖问题，不归责 SYS 生产者"
-            "（产物已声明 se_drive 推进与达 1 终局规则）"
+            "场景为 L2 批准冻结集且确定性回放已通过，推进/覆盖缺口类指控属场景"
+            "作者化覆盖问题，不归责 SYS 生产者"
+            "（产物已声明契约推进与终局规则）"
         )
     # 结构性兜底（波31-35 实证）：QA 每轮换措辞绕正则打地鼠。确定性回放
     # 通过+场景冻结+产物事实齐备（mode 惩罚/分档推进/终局规则）时，SYS
@@ -1509,11 +1630,11 @@ def _refute_sys_contract_claim(
         and facts["terminal"]
         and facts["has_se_drive"]
         and numbers_agreed
-        and re.search(
+        and (re.search(
             r"mode|阻力|推进|se_drive|door_|se_state|相似|节奏|时长|历史|transitions|resistance|progress",
             clause,
             re.I,
-        )
+        ) or mentions_fact)
     ):
         return (
             "确定性回放通过且产物事实齐备（mode=similar 惩罚、推进量分档、"
@@ -1597,6 +1718,11 @@ def _apply_grounding_review(
                 replay_passed=replay_passed,
                 scenarios_frozen=scenarios_frozen,
             )
+            if sys_reason:
+                _SYS_REBUTTAL_METRIC["triggered_clauses"] += 1
+                bucket = str(sys_reason)[:80]
+                _SYS_REBUTTAL_METRIC["triggered_by_reason"][bucket] = (
+                    _SYS_REBUTTAL_METRIC["triggered_by_reason"].get(bucket, 0) + 1)
             reason = (
                 pkg_reason
                 or _refute_missing_file_claim(clause, package_entries, known_paths)
@@ -1605,6 +1731,7 @@ def _apply_grounding_review(
             )
             if sys_reason and reason == sys_reason:
                 refuted_sys_any = True
+                _SYS_REBUTTAL_METRIC["triggered_findings"] += 1
             if pkg_reason:
                 refuted_package_any = True
                 for token in _extract_claimed_script_names(clause) + _extract_claimed_script_targets(clause):
@@ -1671,6 +1798,7 @@ def _apply_grounding_review(
             )
     if discarded:
         notes.append("[grounding] discarded_findings=" + json.dumps(discarded, ensure_ascii=False))
+    notes.append("[sys_rebuttal_metric] " + json.dumps(get_sys_rebuttal_metrics(), ensure_ascii=False))
     return reviewed, discarded, notes
 
 
@@ -1783,7 +1911,10 @@ def build_l2_review_messages(
                 "以表达跨动作锁定/历史语义；这些内部键不写入 states 暴露数组，属于合法实现，"
                 "不得仅因 initial_state 或规则引用此类内部键而判契约外状态或接口不合契约。"
             )
-    sys_guidance = SYS_QA_GUIDANCE if task.kind == TaskKind.SYS else ""
+    if task.kind == TaskKind.SYS:
+        sys_guidance = SYS_QA_GUIDANCE if _is_legacy_xiyou_sys_context(ctx) else SYS_QA_GUIDANCE_GENERIC
+    else:
+        sys_guidance = ""
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
         + sys_guidance

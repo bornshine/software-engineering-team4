@@ -317,6 +317,7 @@ def contract_context(published_plan, task_id):
         "acceptance_contract_sha256": stable_json_sha256(contract),
         "acceptance_basis_sha256": acceptance["acceptance_basis_sha256"],
         "acceptance_items": items,
+        "acceptance_contract_compile_warnings": deepcopy(contract.get("compile_warnings") or []),
     }
     if items:
         result["acceptance_criteria"] = [

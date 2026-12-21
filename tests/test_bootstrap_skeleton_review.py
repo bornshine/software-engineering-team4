@@ -311,10 +311,10 @@ class _SysProduceCalls:
         return str(value)
 
 
-class TestSysProducePromptUnchanged(unittest.TestCase):
-    """F2 反向锁死：SYS 生产提示仍是全量业务硬要求，不得随 TECH 收窄而改弱。"""
+class TestSysProducePromptContractDriven(unittest.TestCase):
+    """任务 4.4：SYS 生产提示验收段由契约/上下文生成，代码内不再硬编码游戏专属状态名。"""
 
-    def test_sys_produce_prompt_keeps_full_business_rules(self) -> None:
+    def test_sys_produce_prompt_is_contract_driven_not_game_hardcoded(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sys_produce_prompt_") as tmp:
             rt = StandaloneExecutionRuntime(
                 {"state_root": str(Path(tmp) / "l3_state")}, base_dir=ROOT, force_mock=False
@@ -349,28 +349,35 @@ class TestSysProducePromptUnchanged(unittest.TestCase):
                 review_lock=threading.Lock(),
             )
         instructions = calls.contexts[0][0]
-        # 全量 SYS 硬要求代表性标记（与收窄前 TECH/SYS 共用文本一致）。
+        # 验收段来自本任务上下文/契约：含本任务真实验收条款与契约 ID。
         for marker in (
-            "硬性要求（必须全部满足）：",
-            "replay_harness 必须共享并合并两个系统的同一个状态对象",
+            "【验收契约",
+            "SYS-001-AC1",
+            "给定初始态 0",
+            "本任务契约 ID",
+            "ST_WATER_CURSE_STAGE",
             "IN_SPRING_SAMPLE_SAMPLE",
-            "必须先校验当前处于宵禁阶段",
-            "ST_COURT_SUSPICION 初始值 20",
-            "EVT_DRINK_RIVER_WATER",
-            "hasBreakInFrame",
-            "finalBranchReached",
-            "is_genuine === true",
-            "受限 YAML 子集",
-            "save_schema.yaml",
-            "同时必须覆盖 SYS-002",
-            "最终红线（任一不满足即不合格）",
-            "不得永久抑制 court_system",
+            "回放必须完全确定性",
+            "HARD 条款必须全部满足",
+            "TARGET 条款按 range 数值判定",
+            "禁止照抄其他题材常量",
+            "state_event_contract",
         ):
             self.assertIn(marker, instructions)
-        # 不得混入骨架收窄口径；量级仍是全量（收窄前 replay_rules 为 6622 字）。
-        self.assertNotIn("bootstrap/TECH-001 骨架口径", instructions)
-        self.assertNotIn("SYS 业务实现明确不在 TECH-001 范围内", instructions)
-        self.assertGreater(len(instructions), 6000)
+        # 代码硬编码的游戏专属常量/措辞已移除（不得再出现）。
+        for marker in (
+            "curse_system",
+            "court_system",
+            "hasBreakInFrame",
+            "finalBranchReached",
+            "ST_COURT_SUSPICION 初始值 20",
+            "is_genuine === true",
+            "受限 YAML 子集",
+            "不得永久抑制 court_system",
+            "bootstrap/TECH-001 骨架口径",
+            "SYS 业务实现明确不在 TECH-001 范围内",
+        ):
+            self.assertNotIn(marker, instructions)
 
 
 class TestL2SkeletonScope(unittest.TestCase):

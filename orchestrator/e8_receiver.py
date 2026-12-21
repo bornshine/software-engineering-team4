@@ -413,6 +413,7 @@ def run_l2_group_reviews(
     previous_l2_reports: Optional[Dict[str, Any]] = None,
     review_provenance: Optional[Dict[str, Any]] = None,
     allow_config_bound_reuse: bool = False,
+    published_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run independent L2 QA for each delivered task, isolating per-task model failures.
 
@@ -481,7 +482,7 @@ def run_l2_group_reviews(
         prompt_digest = ""
         cache_miss_reason = ""
         try:
-            t_ctx = pack_task_context(session, bundle, task)
+            t_ctx = pack_task_context(session, bundle, task, published_plan=published_plan)
             l1_model = Level1Report.model_validate(t_l1_data)
             prompt_messages = l2_qa.build_l2_review_messages(
                 task,
@@ -756,6 +757,7 @@ def receive_e8_package(
     require_real_e8: bool = False,
     enforce_deliverable_audit: bool = False,
     previous_l2_reports: Optional[Dict[str, Any]] = None,
+    published_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Import an E8 delivery into an isolated candidate worktree and run L1 + build/smoke + L2 QA.
 
@@ -882,6 +884,8 @@ def receive_e8_package(
                         attempt=int(artifact.get("version") or 1),
                         files=manifest_files,
                     )
+                    from se_contracts.acceptance_contract import frozen_numeric_grounding_mode
+
                     l1 = run_level1_checks(
                         session,
                         bundle,
@@ -890,6 +894,7 @@ def receive_e8_package(
                         workdir,
                         [f.path for f in manifest_files],
                         is_mock_mode=(is_mock_mode and not require_real_e8),
+                        numeric_grounding_mode=frozen_numeric_grounding_mode(published_plan),
                     )
                     l1_reports[tid] = l1.model_dump(mode="json")
                     if not l1.passed:
@@ -1037,6 +1042,7 @@ def receive_e8_package(
                 qa_config=qa_config or {},
                 extra_review_files=review_extra_files,
                 previous_l2_reports=previous_l2_reports,
+                published_plan=published_plan,
                 review_provenance={
                     "group_id": group_id,
                     "candidate_id": candidate_id,

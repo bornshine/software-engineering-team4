@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -14,6 +15,8 @@ from .deliverable_specs import (
 from .entry_contract import entry_contract_prompt
 from .integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
 from .schemas import HandoffBundle, SessionState, TaskKind, TaskRecord, TaskStatus
+
+logger = logging.getLogger("se_contracts.context")
 
 
 # ---------------------------------------------------------------------------
@@ -725,7 +728,9 @@ def _build_output_contract(
                 '状态区间用 binds.state_range，必须同时含 state_id、整数 min 和 max（min ≤ max，表示状态值边界，不是 Hz）。'
                 'ID 和区间按本任务契约与需求填写。要求随状态发生频率漂移时，同条还须用 intent 说明'
                 '状态如何驱动频率变化（方向或映射，遵守需求指定的频段和曲线）；仅写名称、区间或音量变化不足。'
-                '禁止 state_range min=max=0 的退化区间；se_state 是字符串状态不得用数值区间冒充，环境音持续存在用 door_progress 区间 min=0、max=1 绑定并在 intent 写明频率漂移频段与周期（如 45-55Hz、约8秒正弦漂移）。'
+                '禁止 state_range min=max=0 的退化区间；字符串枚举状态不得用数值区间冒充，'
+                '环境音持续存在时用契约声明的数值状态区间 [0,1]（替换为真实状态 ID）绑定，'
+                '并在 intent 写明频率漂移频段与周期（如 45-55Hz、约8秒正弦漂移）。'
                 '示例（替换为真实 ID 和范围，数值非验收条件）：'
                 '{"binds":{"state_range":{"state_id":"<状态ID>","min":0,"max":10}},'
                 '"intent":"状态从 0 增至 10 时，中心频率从 80 Hz 线性降至 60 Hz"}'
@@ -1195,4 +1200,12 @@ def pack_task_context(
         if compiled.get("acceptance_items"):
             payload["requirement"].pop("acceptance_criteria", None)
         payload.update(compiled)
+    if not payload.get("acceptance_items"):
+        # 遗留入口/旧批次无编译契约：回退 L1 原文口径，显式告警不得静默。
+        # 不新增顶层键（下游 context 指纹与旧契约锁定固定键集合），经日志告警。
+        logger.warning(
+            "NO_COMPILED_CONTRACT_RAW_L1_FALLBACK project=%s task=%s spec=%s",
+            getattr(session, "project_id", ""), getattr(task, "task_id", ""),
+            getattr(session, "spec_version", ""),
+        )
     return payload

@@ -670,9 +670,9 @@ def _author_scenarios_via_llm(
         "必须覆盖 acceptance_criteria 中的每一条 ac_id；只能引用契约内声明的状态、事件和输入 ID。"
         "每个场景须断言状态变化或非注入事件。初值检查请结合输入驱动的变化，required_final_bounds 两端均须分别作为终值。"
         "渐进、持续或累积规则须按动作逐步推进，不得把一次普通输入等同于瞬间达边界；"
-        "数值单一事实源（与生产者共享，2026-12-20）：需求未给数值时禁止发明任意常量，统一用以下约定——"
-        "阻力类状态基线=1.0，惩罚每次+1；推进量=0.5/当前阻力（阻力1推进0.5、阻力2推进0.25、阻力3推进0.125，钳制[0,1]，达1转终局并发出完成事件）；"
-        "按压时长类分支必须用 actions.mode 区分：mode=similar 表示与上次时长相似（触发惩罚），mode=dissimilar 表示不相似（不惩罚），无 mode 的首次释放不惩罚；"
+        "数值与阈值单一事实源（与生产者共享，契约驱动）：数值、阈值与终值边界一律取自 requirement 与 acceptance_criteria 的声明；"
+        "需求未给数值时禁止发明任意常量或照抄其他题材常量；验收条款声明 TARGET range 时预期值须落在其数值上下限内；"
+        "同一输入存在多分支时必须用 actions.mode 区分，mode 语义须与需求/验收条款约定一致且模式匹配以回放器语义为准（规则与动作双方都声明 mode 时才要求一致）；"
         "frame 间隔不表达时长，禁止靠 frame 差区分分支。期望值只能由上述约定与需求数值推出。"
         "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
@@ -784,8 +784,33 @@ def _author_scenarios_via_llm(
     )
 
 
+#: 遗留题材确定性场景生成白名单：仅对已识别的旧西游/开门项目启用其专属
+#: 场景模板；其他题材统一走契约驱动的通用场景生成器（不假设游戏专属状态名）。
+LEGACY_XIYOU_SCENARIO_PROFILE = "legacy-xiyou-scenario-profile/v1"
+_LEGACY_PROFILE_STATES = {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION",
+                          "door_progress", "door_resistance", "se_state"}
+_LEGACY_PROFILE_INPUTS = {"IN_PRESS", "IN_RELEASE", "se_drive", "IN_SUBMIT_EVIDENCE",
+                          "IN_CHOOSE_CONCEAL", "IN_SPRING_SAMPLE_SAMPLE",
+                          "IN_ADVANCE_PHASE_SWITCH_PHASE"}
+
+
+def _scenario_profile(item: SystemDeliverable, contract: StateEventsContract) -> str:
+    states = {str(s.id) for s in item.exposed_state_ids}
+    inputs = {str(i.source_text) for i in contract.inputs if i.req_id == item.req_id}
+    inputs |= {str(i.id) for i in contract.inputs if i.req_id == item.req_id}
+    tokens = ("IN_PRESS", "IN_RELEASE", "se_drive", "IN_SE_DRIVE", "IN_SUBMIT",
+              "IN_ADVANCE_PHASE", "IN_CONCEAL", "IN_SPRING_SAMPLE")
+    if {"ST_WATER_CURSE_STAGE", "ST_COURT_SUSPICION"} & states:
+        return "legacy_xiyou"
+    if (states & _LEGACY_PROFILE_STATES) and any(tok in inp for inp in inputs for tok in tokens):
+        return "legacy_xiyou"
+    return "generic"
+
+
 def _door_progress_cases(item: SystemDeliverable, contract: StateEventsContract) -> List[ScenarioSpec]:
-    """Only bind the known press/release semantics, never guess from numeric bounds alone."""
+    """Only bind the known press/release semantics, never guess from numeric bounds alone.
+
+    遗留题材白名单用例（见 LEGACY_XIYOU_SCENARIO_PROFILE）。"""
     inputs = {i.source_text: i.id for i in contract.inputs if i.req_id == item.req_id}
     if not (
         {"IN_PRESS", "IN_RELEASE", "se_drive"} <= inputs.keys()
@@ -921,7 +946,10 @@ def author_scenarios_for_sys(
             error_out.append("未配置 QA 模型密钥，使用确定性场景兜底。")
 
     if not scenarios:
-        scenarios = _door_progress_cases(sys_item, contract) or _rhythm_penalty_cases(sys_item, contract)
+        if _scenario_profile(sys_item, contract) == "legacy_xiyou":
+            scenarios = _door_progress_cases(sys_item, contract) or _rhythm_penalty_cases(sys_item, contract)
+
+    legacy_profile = _scenario_profile(sys_item, contract) == "legacy_xiyou"
     if not scenarios:
         req_inputs = [i for i in contract.inputs if i.req_id == req_id]
         first_input = req_inputs[0].id if req_inputs else None
@@ -934,7 +962,7 @@ def author_scenarios_for_sys(
             ac_id = f"{req_id}-AC{idx}"
             scen_id = f"{req_id}-S{idx:02d}"
 
-            if "ST_WATER_CURSE_STAGE" in exposed_states and idx == 1:
+            if legacy_profile and "ST_WATER_CURSE_STAGE" in exposed_states and idx == 1:
                 # AC1 因果：先误饮（注入 EVT_DRINK_RIVER_WATER，0→1）再两次隐瞒（→3）。
                 # 不断言注入事件本身（避免恒真回显），只断言终态。
                 conceal = first_input or "IN_CHOOSE_CONCEAL"
@@ -954,7 +982,7 @@ def author_scenarios_for_sys(
                         events_exclude=[],
                     ),
                 )
-            elif "ST_WATER_CURSE_STAGE" in exposed_states and "EVT_BREAK_CURSE" in emitted_events:
+            elif legacy_profile and "ST_WATER_CURSE_STAGE" in exposed_states and "EVT_BREAK_CURSE" in emitted_events:
                 # AC2 同帧并发：落胎泉试样破咒与暴露事件同帧，破咒优先、暴露被抑制。
                 excl = ["EVT_DEBATE_EXPOSED"] if "EVT_DEBATE_EXPOSED" in all_contract_events else []
                 break_input = second_input or first_input or "IN_SPRING_SAMPLE_SAMPLE"
@@ -973,7 +1001,7 @@ def author_scenarios_for_sys(
                         events_exclude=excl,
                     ),
                 )
-            elif "ST_COURT_SUSPICION" in exposed_states and idx == 1:
+            elif legacy_profile and "ST_COURT_SUSPICION" in exposed_states and idx == 1:
                 spec = ScenarioSpec(
                     scenario_id=scen_id,
                     req_id=req_id,
@@ -992,7 +1020,7 @@ def author_scenarios_for_sys(
                         events_exclude=[],
                     ),
                 )
-            elif "ST_COURT_SUSPICION" in exposed_states and idx == 2:
+            elif legacy_profile and "ST_COURT_SUSPICION" in exposed_states and idx == 2:
                 # AC2 存读档：疑心值推进到 45 后存档，继续推到 70，再读档必须回到 45；
                 # 同时断言不误触发暴露事件。op 是回放协议的一等动作，不是实现产物。
                 submit = first_input or "IN_SUBMIT_EVIDENCE"
@@ -1024,7 +1052,7 @@ def author_scenarios_for_sys(
 
             scenarios.append(spec)
 
-        if "ST_COURT_SUSPICION" in exposed_states and len(sys_item.acceptance_criteria) >= 2:
+        if legacy_profile and "ST_COURT_SUSPICION" in exposed_states and len(sys_item.acceptance_criteria) >= 2:
             # L2-3: 显式覆盖数值下界、上界、跨 7 日阶段推进与第 7 日结算分支。
             # 这些场景都带 input 驱动和终态/禁忌事件断言，不能只靠 S01 一路加到 100。
             submit = first_input or "IN_SUBMIT_EVIDENCE"

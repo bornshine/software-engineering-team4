@@ -19,6 +19,9 @@ from .schemas import (
 
 STATE_OR_EVENT_RE = re.compile(r"\b(?:ST|EVT)_[A-Z0-9_]+\b")
 
+#: 遗留题材词典白名单（仅用于旧需求自然语言动作的中文关键词映射）。
+#: 通用项目不依赖该词典：ASCII 词元或摘要哈希兜底可派生稳定契约 ID。
+LEGACY_INPUT_LEXICON_PROFILE = "legacy-natural-language-input-lexicon/v1"
 KNOWN_INPUT_TOKENS = {
     "隐瞒": "CONCEAL",
     "伪装": "DISGUISE",

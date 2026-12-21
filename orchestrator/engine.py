@@ -5875,6 +5875,7 @@ class OrchestratorEngine:
                     require_real_e8=require_real_e8,
                     enforce_deliverable_audit=enforce_e8_audit,
                     previous_l2_reports=previous_l2_reports if isinstance(previous_l2_reports, dict) else None,
+                    published_plan=(state.get("plan") or {}).get("published_plan"),
                 )
             except IntegrationError as exc:
                 receipt = {
@@ -6256,7 +6257,9 @@ class OrchestratorEngine:
             is_mock = self.is_mock_mode()
             # 上游执行组若是以 mock 回执接收/生效的，整条交付链就是 mock 产物：
             # 即使此刻 L2 QA 已切到 live，QA-FINAL 也必须如实标记为 mock 且不可发布。
-            mock_groups = _mock_verified_groups(self._load_e1_e8_state(session, bundle))
+            e1e8_state = self._load_e1_e8_state(session, bundle)
+            mock_groups = _mock_verified_groups(e1e8_state)
+            qa_published_plan = (e1e8_state.get("plan") or {}).get("published_plan")
             qa_task.state = TaskStatus.WAITING_VERIFY
             self.store.save_session(session)
 
@@ -6266,6 +6269,8 @@ class OrchestratorEngine:
         reviewed_files: List[str] = []
         with self.workspace_mgr.isolated_checkout(project_id, head_commit or "HEAD", prefix="qafinal-") as checkout_dir:
             manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
+            from se_contracts.acceptance_contract import frozen_numeric_grounding_mode
+
             l1_rep = run_level1_checks(
                 session,
                 bundle,
@@ -6274,6 +6279,7 @@ class OrchestratorEngine:
                 checkout_dir,
                 [],
                 is_mock_mode=is_mock,
+                numeric_grounding_mode=frozen_numeric_grounding_mode(qa_published_plan),
             )
             bs_ok, bs_rec, bs_log = self.workspace_mgr.run_build_and_smoke(
                 session,
@@ -6295,7 +6301,7 @@ class OrchestratorEngine:
                 and ".git" not in p.parts
             )
             deliverable_audit = audit_deliverable(session, checkout_dir)
-            qa_ctx = pack_task_context(session, bundle, qa_task)
+            qa_ctx = pack_task_context(session, bundle, qa_task, published_plan=qa_published_plan)
             try:
                 l2_rep = run_level2_qa(
                     qa_task,

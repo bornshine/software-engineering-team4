@@ -22,8 +22,8 @@ CONTEXT_INPUTS = (
 )
 
 
-def source_input(session, bundle, task, external):
-    context = pack_task_context(session, bundle, task)
+def source_input(session, bundle, task, external, *, published_plan=None):
+    context = pack_task_context(session, bundle, task, published_plan=published_plan)
     return stable_json_sha256(
         {
             "context": {key: context.get(key) for key in CONTEXT_INPUTS},

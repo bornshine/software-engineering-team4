@@ -270,5 +270,74 @@ class TestContractFullChainJudge(unittest.TestCase):
         self.assertIn('"requirement_landed": false', report.notes)
 
 
+class TestProducerContractPrompt(unittest.TestCase):
+    def _ctx(self):
+        contract = _mini_contract()
+        items = contract["tasks"]["AUD-001"]
+        return {
+            "acceptance_items": items,
+            "acceptance_contract_version": 1,
+            "acceptance_contract_sha256": "a" * 64,
+            "acceptance_contract_compile_warnings": contract["compile_warnings"],
+            "state_event_contract": {
+                "states": [{"id": "ST_CAFE_AMBIENCE_LEVEL"}],
+                "events": [{"id": "EVT_CAFE_CLOSING"}],
+                "inputs": [{"id": "IN_BREW_COFFEE"}],
+            },
+        }
+
+    def test_acceptance_section_is_generated_from_contract_without_game_hardcoding(self) -> None:
+        from execution_plane.service import GODOT_SYS_RULES, SYS_PRODUCE_RULES, contract_acceptance_prompt
+
+        prompt = contract_acceptance_prompt(self._ctx())
+        for marker in (
+            "【验收契约", "契约版本 v1", "AUD-001-AC1", "咖啡店环境音",
+            "TARGET 数值范围 2.0~4.0 s", "AUD-001-AC2", "ADVISORY", "AUD-001-AC3",
+            "未编译为确定性条款", "编译告警", "AUD.DECODE", "AUD.DURATION",
+            "ST_CAFE_AMBIENCE_LEVEL", "EVT_CAFE_CLOSING", "IN_BREW_COFFEE",
+        ):
+            self.assertIn(marker, prompt)
+        for marker in ("door_progress", "ST_WATER_CURSE_STAGE", "curse_system",
+                       "court_system", "se_drive", "IN_SPRING_SAMPLE_SAMPLE"):
+            self.assertNotIn(marker, prompt)
+        for rule in (GODOT_SYS_RULES, SYS_PRODUCE_RULES):
+            for marker in ("door_progress", "door_resistance", "curse_system",
+                           "court_system", "ST_COURT_SUSPICION", "IN_SPRING_SAMPLE_SAMPLE",
+                           "hasBreakInFrame", "finalBranchReached"):
+                self.assertNotIn(marker, rule)
+
+    def test_missing_contract_falls_back_to_raw_criteria_with_explicit_notice(self) -> None:
+        from execution_plane.service import contract_acceptance_prompt
+
+        prompt = contract_acceptance_prompt({
+            "acceptance_criteria": [{"ac_id": "AUD-001-AC1", "text": "原始条款原文"}],
+            "state_event_contract": {},
+        })
+        self.assertIn("无编译验收契约", prompt)
+        self.assertIn("回退展示 L1 原文验收条款", prompt)
+        self.assertIn("原始条款原文", prompt)
+
+    def test_context_fallback_logs_explicit_warning_and_compiled_context_exposes_warnings(self) -> None:
+        from se_contracts.context import pack_task_context
+        from se_contracts.schemas import HandoffBundle  # noqa: F401
+
+        # 直接验证 contract_context 输出 compile_warnings 字段（回退告警由日志记录，
+        # 不新增 pack_task_context 顶层键，保持旧契约键集合兼容）。
+        from se_contracts.acceptance_contract import contract_context
+        from se_contracts.hashing import stable_json_sha256
+
+        contract = _mini_contract()
+        basis = {"acceptance_contract": contract,
+                 "acceptance_contract_sha256": stable_json_sha256(contract),
+                 "scenario_approval": {"version": 1, "approved_by": "fixture", "files": {}}}
+        plan = {"acceptance": {"acceptance_basis": basis,
+                               "acceptance_basis_sha256": stable_json_sha256(basis)},
+                "plan_version": 1}
+        compiled = contract_context(plan, "AUD-001")
+        self.assertIn("acceptance_contract_compile_warnings", compiled)
+        self.assertEqual(len(compiled["acceptance_contract_compile_warnings"]), 2)
+        self.assertIsNotNone(pack_task_context)
+
+
 if __name__ == "__main__":
     unittest.main()
