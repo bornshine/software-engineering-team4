@@ -93,6 +93,35 @@ def compute_deterministic_diff_summary(
     }
 
 
+def summarize_rfc_capability_constraints(rfc: DeltaRfcInput) -> Dict[str, Any]:
+    """Summarize ``proven_capabilities`` & ``capability_boundary`` from ``change_request/v2``."""
+    grouped: Dict[str, List[str]] = {
+        "seam_verified": [],
+        "solo_and_merged": [],
+        "solo_only": [],
+    }
+    for entry in getattr(rfc, "proven_capabilities", None) or []:
+        if not isinstance(entry, dict):
+            continue
+        rid = str(entry.get("req_id") or "").strip()
+        scope = str(entry.get("verified_scope") or "solo_only").strip()
+        if not rid:
+            continue
+        bucket = grouped.setdefault(scope, [])
+        if rid not in bucket:
+            bucket.append(rid)
+    boundary = getattr(rfc, "capability_boundary", None) or {}
+    works = [str(x).strip() for x in (boundary.get("what_works_reliably") or []) if str(x).strip()] if isinstance(boundary, dict) else []
+    fails = [str(x).strip() for x in (boundary.get("what_fails_reliably") or []) if str(x).strip()] if isinstance(boundary, dict) else []
+    return {
+        "schema_version": str(getattr(rfc, "schema_version", "change_request/v1")),
+        "proven_by_scope": grouped,
+        "proven_req_ids": sorted({rid for items in grouped.values() for rid in items}),
+        "what_works_reliably": works,
+        "what_fails_reliably": fails,
+    }
+
+
 def apply_tier_a_local_delta(
     session: DeliberationSession,
     rfc: DeltaRfcInput,
@@ -100,11 +129,22 @@ def apply_tier_a_local_delta(
     """
     Tier A · 局部口径 / 验收 / 数值补清：
     基于持久化树源码快照（step3.system_fills / world_fills）精准定位受影响 req_id 做局部修订，
-    保留所有未受影响节点 100% 不动。
+    保留所有未受影响节点 100% 不动。消费 ``change_request/v2`` 时同时携带能力边界保留约束。
     """
     impacted = set(rfc.impacted_req_ids)
     if not impacted:
         raise DeliberationError("ERR_DELTA_EMPTY_IMPACT", "Tier A Delta RFC 至少需指定 1 个受影响 req_id。")
+
+    cap_summary = summarize_rfc_capability_constraints(rfc)
+    is_v2 = cap_summary["schema_version"] == "change_request/v2"
+    boundary_note = ""
+    if is_v2 and (cap_summary["what_works_reliably"] or cap_summary["proven_by_scope"].get("seam_verified")):
+        parts: List[str] = []
+        if cap_summary["proven_by_scope"].get("seam_verified"):
+            parts.append("已过接缝保留=" + ",".join(sorted(cap_summary["proven_by_scope"]["seam_verified"])))
+        if cap_summary["what_works_reliably"]:
+            parts.append("稳定能力=" + "；".join(cap_summary["what_works_reliably"]))
+        boundary_note = f"[CAPABILITY_BOUNDARY {rfc.request_id}] " + " | ".join(parts)
 
     reasons: Dict[str, str] = {}
     delta_note = f"[RFC {rfc.request_id}] {rfc.requested_delta}"
@@ -113,20 +153,22 @@ def apply_tier_a_local_delta(
     for sf in session.step3.system_fills.values():
         if sf.system_deliverable.req_id in impacted:
             sf.system_deliverable.business_rules.append(delta_note)
+            if boundary_note:
+                sf.system_deliverable.business_rules.append(boundary_note)
             sf.system_deliverable.acceptance_criteria.append(
                 f"[{sf.system_deliverable.req_id}-AC{len(sf.system_deliverable.acceptance_criteria) + 1}][HARD] 已按 {rfc.request_id} 生效：{rfc.requested_delta}"
             )
             reasons[sf.system_deliverable.req_id] = rfc.requested_delta
         for cd in sf.common_deliverables:
             if cd.req_id in impacted:
-                cd.deliverable_spec = f"{cd.deliverable_spec} {delta_note}"
+                cd.deliverable_spec = f"{cd.deliverable_spec} {delta_note}" + (f" {boundary_note}" if boundary_note else "")
                 reasons[cd.req_id] = rfc.requested_delta
 
     # 2. 检查主干②场景节点
     for wf in session.step3.world_fills.values():
         for d in wf.deliverables:
             if d.req_id in impacted:
-                d.deliverable_spec = f"{d.deliverable_spec} {delta_note}"
+                d.deliverable_spec = f"{d.deliverable_spec} {delta_note}" + (f" {boundary_note}" if boundary_note else "")
                 d.acceptance_criteria.append(
                     f"[{d.req_id}-AC{len(d.acceptance_criteria) + 1}][HARD] 已按 {rfc.request_id} 生效：{rfc.requested_delta}"
                 )

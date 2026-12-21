@@ -364,7 +364,43 @@ def build_project_check_config(
 
 ART_STATE_DIFF_CHECK_ID = "ART.STATE.STRUCT_DIFF"
 NUMERIC_GROUNDING_CHECK_ID = "SYS.NUMERIC.GROUNDING"
+SEAM_SYMBOL_CLOSURE_CHECK_ID = "SEAM.CONTRACT.SYMBOL_CLOSURE"
+SEAM_BUILD_ENTRY_STATIC_CHECK_ID = "SEAM.BUILD_AND_ENTRY_STATIC"
+SEAM_REPLAY_CROSS_MODULE_CHECK_ID = "SEAM.REPLAY.CROSS_MODULE"
+SEAM_ASSET_INDEX_BINDING_CHECK_ID = "SEAM.ASSET.INDEX_BINDING"
+NUMERIC_PROBE_AUDIO_DUCKING_ID = "AUD.DUCKING.LATENCY_MS"
+NUMERIC_PROBE_FRAME_RATE_ID = "PERF.FRAME_RATE.FPS"
+SEAM_CHECK_IDS = frozenset(
+    {
+        SEAM_SYMBOL_CLOSURE_CHECK_ID,
+        SEAM_BUILD_ENTRY_STATIC_CHECK_ID,
+        SEAM_REPLAY_CROSS_MODULE_CHECK_ID,
+        SEAM_ASSET_INDEX_BINDING_CHECK_ID,
+    }
+)
+REGISTERED_NUMERIC_PROBES = frozenset(
+    {
+        NUMERIC_PROBE_AUDIO_DUCKING_ID,
+        NUMERIC_PROBE_FRAME_RATE_ID,
+    }
+)
 ART_STATE_DIFF_MIN_SCORE = 0.18
+
+
+def is_registered_seam_check(check_id: str) -> bool:
+    """Return True iff ``check_id`` is a registered seam check in EXTENDED_CHECKS."""
+    return str(check_id or "") in SEAM_CHECK_IDS
+
+
+def get_registered_numeric_probes() -> frozenset[str]:
+    """Return the immutable set of registered deterministic numeric probe check IDs."""
+    return REGISTERED_NUMERIC_PROBES
+
+
+def is_registered_numeric_probe(check_id: str) -> bool:
+    """Return True iff ``check_id`` is a registered numeric probe in EXTENDED_CHECKS."""
+    return str(check_id or "") in REGISTERED_NUMERIC_PROBES
+
 
 EXTENDED_CHECKS: Dict[str, Dict[str, Any]] = {
     ART_STATE_DIFF_CHECK_ID: {
@@ -386,6 +422,60 @@ EXTENDED_CHECKS: Dict[str, Dict[str, Any]] = {
                        "数值注册表中找到出处；默认提示级，配置可升硬拒。",
         "thresholds": {"mode": "warn"},
         "evidence": ["mode", "registry_size", "scanned_count", "grounded_count", "findings"],
+    },
+    SEAM_SYMBOL_CLOSURE_CHECK_ID: {
+        "level": "SEAM",
+        "stages": ["SEAM_VERIFY"],
+        "owner": "deterministic",
+        "failure_policy": "BLOCK",
+        "description": "跨模块合流树 ST_*/EVT_*/IN_* 契约符号闭合检查（复用 CONTRACT.ID.CLOSED）。",
+        "thresholds": {},
+        "evidence": ["contract_sha256", "checked_files", "unknown_ids", "contract_conflicts"],
+    },
+    SEAM_BUILD_ENTRY_STATIC_CHECK_ID: {
+        "level": "SEAM",
+        "stages": ["SEAM_VERIFY"],
+        "owner": "deterministic",
+        "failure_policy": "BLOCK",
+        "description": "静态入口契约预检与构建冒烟复用（仅调用 check_*_entry_contract，不跑终局门）。",
+        "thresholds": {},
+        "evidence": ["engine", "build_smoke_source", "build_smoke_result", "entry_errors"],
+    },
+    SEAM_REPLAY_CROSS_MODULE_CHECK_ID: {
+        "level": "SEAM",
+        "stages": ["SEAM_VERIFY"],
+        "owner": "deterministic",
+        "failure_policy": "BLOCK",
+        "description": "G2 冻结的 seam_scenario/v1 跨模块联合回放场景检查（A0b 启用）。",
+        "thresholds": {},
+        "evidence": ["scenario_digests", "failed_scenarios"],
+    },
+    SEAM_ASSET_INDEX_BINDING_CHECK_ID: {
+        "level": "SEAM",
+        "stages": ["SEAM_VERIFY"],
+        "owner": "deterministic",
+        "failure_policy": "BLOCK",
+        "description": "跨工种叙事/美术/音频资产索引与 SYS 状态事件绑定存在性检查（A1 启用）。",
+        "thresholds": {},
+        "evidence": ["checked_indexes", "missing_refs"],
+    },
+    NUMERIC_PROBE_AUDIO_DUCKING_ID: {
+        "level": "PROBE",
+        "stages": ["ITEM_L1", "SEAM_VERIFY"],
+        "owner": "deterministic",
+        "failure_policy": "METRIC",
+        "description": "音频闪避/压低延迟毫秒数数值探针（输出 evidence.measured_value，单位 ms）。",
+        "thresholds": {"unit": "ms", "value_field": "evidence.measured_value"},
+        "evidence": ["measured_value", "unit"],
+    },
+    NUMERIC_PROBE_FRAME_RATE_ID: {
+        "level": "PROBE",
+        "stages": ["ITEM_L1", "SEAM_VERIFY"],
+        "owner": "deterministic",
+        "failure_policy": "METRIC",
+        "description": "常规场景帧率数值探针（输出 evidence.measured_value，单位 fps）。",
+        "thresholds": {"unit": "fps", "value_field": "evidence.measured_value"},
+        "evidence": ["measured_value", "unit"],
     },
 }
 

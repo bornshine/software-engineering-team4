@@ -95,6 +95,55 @@ class TestL1AcceptanceIntent(unittest.TestCase):
             ["[NAR-001-AC1][HARD] 台词不使用系统代号。"],
         )
 
+    def test_normalize_target_with_direction_and_legacy_regex_compatibility(self) -> None:
+        # 规范写法：range 在 target 之前
+        self.assertEqual(
+            normalize_acceptance_criteria(
+                ["[AUD-002-AC1][target range = 80ms~150ms target <= 80ms] 压低延迟。"]
+            ),
+            ["[AUD-002-AC1][TARGET range=80ms~150ms target<=80ms] 压低延迟。"],
+        )
+        self.assertEqual(
+            normalize_acceptance_criteria(
+                ["[SYS-003-AC1][TARGET range=45fps~60fps target>=55fps] 常规帧率。"]
+            ),
+            ["[SYS-003-AC1][TARGET range=45fps~60fps target>=55fps] 常规帧率。"],
+        )
+        # 误写反序：自动规整为 range 在前
+        self.assertEqual(
+            normalize_acceptance_criteria(
+                ["[ART-001-AC1][TARGET target<=0.5s range=0.5s~1.0s] 缩略辨识。"]
+            ),
+            ["[ART-001-AC1][TARGET range=0.5s~1.0s target<=0.5s] 缩略辨识。"],
+        )
+        # 越界/单位冲突：丢弃无效 target，但保留 TARGET range，绝不静默升级 HARD
+        self.assertEqual(
+            normalize_acceptance_criteria(
+                ["[AUD-002-AC1][TARGET range=80ms~150ms target<=200ms] 越界示例。"]
+            ),
+            ["[AUD-002-AC1][TARGET range=80ms~150ms] 越界示例。"],
+        )
+        self.assertEqual(
+            normalize_acceptance_criteria(
+                ["[AUD-002-AC1][TARGET range=80ms~150ms target<=1s] 单位冲突。"]
+            ),
+            ["[AUD-002-AC1][TARGET range=80ms~150ms] 单位冲突。"],
+        )
+        # 向后兼容负例：新格式喂给旧正则仍识别为 TARGET，绝不兜底成 HARD
+        old_re = re.compile(
+            r"^\[(?P<kind>HARD|ADVISORY|TARGET)(?:\s+range\s*=\s*(?P<range>[^\]]+))?\]\s*",
+            re.IGNORECASE,
+        )
+        for sample in (
+            "[TARGET range=0.5s~1.0s target<=0.5s] 缩略辨识。",
+            "[TARGET range=45fps~60fps target>=55fps] 常规帧率。",
+        ):
+            m = old_re.match(sample)
+            self.assertIsNotNone(m, sample)
+            self.assertEqual(m.group("kind").upper(), "TARGET")
+            self.assertIn("target", m.group("range"))
+            self.assertIsNotNone(TAG_RE.match(sample))
+
     def test_l1_acceptance_intent_tags_flow_into_reduced_tables_and_handoff(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="delib_accept_intent_"))
         self.addCleanup(shutil.rmtree, tmp, True)

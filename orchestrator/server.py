@@ -392,6 +392,21 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.get_descoping(m.group(1)))
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/acceptance-contract", path)
+            if m:
+                self._send_json(200, engine.get_acceptance_contract(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/seam-receipts", path)
+            if m:
+                self._send_json(200, engine.get_seam_receipts(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/ccrs", path)
+            if m:
+                self._send_json(200, engine.get_ccrs(m.group(1)))
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)
             requests = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests", path)
             if requests:
@@ -547,6 +562,9 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/change-requests", path)
             if m:
+                if body.get("schema_version") == "change_request/v2":
+                    self._send_json(200, engine.export_change_request_v2(m.group(1), body))
+                    return
                 cr = engine.create_change_request(
                     m.group(1),
                     trigger_source=str(body.get("trigger_source") or "playtest_feedback"),
@@ -555,6 +573,45 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                     requested_delta=str(body.get("requested_delta") or body.get("summary") or "按反馈微调"),
                 )
                 self._send_json(200, {"change_request": cr.model_dump(mode="json")})
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/change-requests/v2", path)
+            if m:
+                self._send_json(200, engine.export_change_request_v2(m.group(1), body))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/acceptance-contract/migrate-v3", path)
+            if m:
+                self._send_json(
+                    200,
+                    engine.migrate_acceptance_basis_v2_to_v3(
+                        m.group(1),
+                        actor=str(body.get("actor") or "human_director"),
+                        note=str(body.get("note") or ""),
+                    ),
+                )
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/ccrs", path)
+            if m:
+                self._send_json(200, engine.submit_project_ccr(m.group(1), body))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/ccrs/([^/]+)/decision", path)
+            if m:
+                self._send_json(200, engine.decide_project_ccr(m.group(1), m.group(2), body))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/acceptance-contract/changes/([^/]+)/revoke", path)
+            if m:
+                self._send_json(
+                    200,
+                    engine.revoke_project_contract_adjustment(
+                        m.group(1),
+                        m.group(2),
+                        actor=str(body.get("actor") or "human_director"),
+                    ),
+                )
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/control/([a-z_]+)", path)

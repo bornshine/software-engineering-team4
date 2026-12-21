@@ -144,6 +144,9 @@ EVENT_TOTAL_COMPLETION_DECLARED = "total_completion_declared"
 EVENT_QA_FINAL_COMPLETED = "qa_final_completed"
 EVENT_TOTAL_ACCEPTED = "total_accepted"
 EVENT_TOTAL_REJECTED = "total_rejected"
+EVENT_SEAM_VERIFY_PASSED = "total_seam_verify_passed"
+EVENT_SEAM_VERIFY_FAILED = "total_seam_verify_failed"
+EVENT_SEAM_REWORK_LIMIT = "total_seam_rework_limit"
 
 TOTAL_INTEGRATION_EVENTS = (
     EVENT_TOTAL_PACKAGE_SUBMITTED,
@@ -155,6 +158,9 @@ TOTAL_INTEGRATION_EVENTS = (
     EVENT_QA_FINAL_COMPLETED,
     EVENT_TOTAL_ACCEPTED,
     EVENT_TOTAL_REJECTED,
+    EVENT_SEAM_VERIFY_PASSED,
+    EVENT_SEAM_VERIFY_FAILED,
+    EVENT_SEAM_REWORK_LIMIT,
 )
 
 #: ``source`` value for every total-integration event.
@@ -473,6 +479,9 @@ class FinalDelivery(BaseModel):
     qa_final_report: Optional[QaFinalReport] = None
     package_receipts: List[PackageReceiptIndexEntry] = Field(default_factory=list)
     release_tag: Optional[str] = None
+    #: Cross-host reproducible tree archive stored in ArtifactBlobStore (v2.4 R5-5).
+    tree_archive_ref: Optional[str] = None
+    tree_archive_sha256: Optional[str] = None
 
 
 class PackageCounts(BaseModel):
@@ -519,11 +528,15 @@ class IntegrationSnapshot(BaseModel):
     qa_final: Optional[Dict[str, Any]] = None
     #: Present only when ready for / past total acceptance.
     final_delivery: Optional[FinalDelivery] = None
+    #: Independent seam verification receipts for the current head (empty for v1/v2).
+    seam_receipts: List[Dict[str, Any]] = Field(default_factory=list)
 
     def to_projection(self) -> Dict[str, Any]:
         data = self.model_dump(mode="json")
         if data.get("head_commit") and not data.get("head_commit_short"):
             data["head_commit_short"] = short_commit(data["head_commit"])
+        if not data.get("seam_receipts"):
+            data.pop("seam_receipts", None)
         return data
 
 

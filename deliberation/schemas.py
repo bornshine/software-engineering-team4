@@ -601,22 +601,29 @@ class HumanNote(BaseModel):
 
 
 class DeltaRfcInput(BaseModel):
-    """兼容 Layer 2 导出的 change_request.yaml。"""
+    """兼容 Layer 2 导出的 change_request.yaml（v1 与 v2）。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = "change_request/v1"
+    schema_version: Literal["change_request/v1", "change_request/v2"] = "change_request/v1"
     request_id: str
     project_id: str
     base_spec_version: str
     trigger_source: Literal[
         "playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter",
-        "l1_contradiction_ccr",
+        "l1_contradiction_ccr", "verification_escalation",
     ]
     impacted_req_ids: List[str] = Field(default_factory=list)
     problem_statement: str
     requested_delta: str
     delta_tier: Literal["TIER_A_LOCAL_TUNING", "TIER_B_CHAPTER_EXTEND", "TIER_C_CORE_PIVOT"] = "TIER_A_LOCAL_TUNING"
+    # change_request/v2 optional bidirectional capability baseline fields (v2.4 §7.1)
+    escalation_context: Optional[Dict[str, Any]] = None
+    proven_capabilities: List[Dict[str, Any]] = Field(default_factory=list)
+    unachievable_or_conflicting: List[Dict[str, Any]] = Field(default_factory=list)
+    capability_boundary: Optional[Dict[str, Any]] = None
+    l2_adjustment_history: List[Dict[str, Any]] = Field(default_factory=list)
+    recommended_l1_options: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class DeliberationSession(BaseModel):

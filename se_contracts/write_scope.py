@@ -71,6 +71,9 @@ def intersect_write_scopes(authorized: Iterable[str], local: Iterable[str]) -> l
     return result
 
 
+SEAM_SCENARIOS_PREFIX = "game/tests/scenarios/seams/"
+
+
 def get_scenario_dir(req_id: str) -> str:
     import re as _re
 
@@ -80,3 +83,19 @@ def get_scenario_dir(req_id: str) -> str:
     if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", clean) or ".." in clean:
         raise OrchestratorError("ERR_PATH_TRAVERSAL", f"非法 req_id: {req_id!r}")
     return f"game/tests/scenarios/{clean.lower()}/"
+
+
+def get_seam_scenario_dir(checkpoint_id: str) -> str:
+    import re as _re
+
+    from .schemas import OrchestratorError
+
+    clean = str(checkpoint_id or "")
+    if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", clean) or ".." in clean:
+        raise OrchestratorError("ERR_PATH_TRAVERSAL", f"非法 checkpoint_id: {checkpoint_id!r}")
+    return f"{SEAM_SCENARIOS_PREFIX}{clean.lower()}/"
+
+
+def is_seam_scenario_path(rel_posix: str) -> bool:
+    normalized = str(rel_posix or "").replace("\\", "/").lstrip("./")
+    return normalized.startswith(SEAM_SCENARIOS_PREFIX)

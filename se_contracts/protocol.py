@@ -29,6 +29,7 @@ ROUTES_V2 = {
         "task_package_tech_result",
         "project_review_result",
         "execution_control",       # E1_CONTROL: PAUSE / RESUME / REVOKE_SPEC / REWORK_TASK
+        "ccr_decision",            # Stage B1: L2 -> L3 CCR decision envelope
     },
     "execution": {
         "task_package_delivered",
@@ -39,7 +40,7 @@ ROUTES_V2 = {
 }
 
 CONTROL_ACTIONS = {"PAUSE", "RESUME", "REVOKE_SPEC", "REWORK_TASK", "ADOPT_PLAN_MIGRATION",
-                   "REJECT_CRITERIA_CHANGE", "APPROVE_CRITERIA_CHANGE"}
+                   "REJECT_CRITERIA_CHANGE", "APPROVE_CRITERIA_CHANGE", "ADOPT_CONTRACT_REVISION"}
 TECH_RESULTS = {"TECH_ACCEPTED", "TECH_REJECTED", "SUSPENDED_REQ_DEFECT"}
 
 ENVELOPE_KEYS = {

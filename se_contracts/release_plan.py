@@ -26,6 +26,7 @@ from .write_scope import get_scenario_dir
 ACCEPTANCE_BASIS_SCHEMA_VERSION = "acceptance-basis/v1"
 FROZEN_BASIS_SCHEMA_VERSION = "acceptance-basis/v2"
 CONTRACT_BASIS_SCHEMA_VERSION = "acceptance-basis/v3"
+GOVERNED_BASIS_SCHEMA_VERSION = CONTRACT_BASIS_SCHEMA_VERSION
 
 RUNTIME_TASK_ID = "INTEG-RUNTIME"
 RUNTIME_GROUP_ID = "TG-INTEG-RUNTIME"
@@ -115,7 +116,9 @@ def _group_rules(groups):
 
 def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
                            check_config_error=None, scenario_approval=None, compile_intent=True,
-                           envelope_policy=None, previous_contract=None, migration=None):
+                           envelope_policy=None, previous_contract=None, migration=None,
+                           acceptance_contract=None, seam_checkpoints=None,
+                           trusted_seam_runner_digests=None):
     """冻结「什么算完成」的判据摘要（可得范围内，缺失项显式标注来源）。
 
     - 检查注册表：check_config 在场时绑定 registry_version/registry_sha256/
@@ -251,6 +254,26 @@ def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
             basis["acceptance_contract"] = contract
             basis["acceptance_contract_sha256"] = stable_json_sha256(contract)
             basis["envelope_policy"] = normalize_envelope_policy(envelope_policy)
+    if (
+        acceptance_contract is not None
+        or seam_checkpoints is not None
+        or trusted_seam_runner_digests is not None
+    ):
+        # Coexist cleanly with remote single-task `basis["acceptance_contract"]`:
+        # store seam governance data in additive `seam_contract` / `seam_checkpoints` keys.
+        basis["schema_version"] = CONTRACT_BASIS_SCHEMA_VERSION
+        if acceptance_contract is not None:
+            if hasattr(acceptance_contract, "summary"):
+                basis["seam_contract"] = acceptance_contract.summary()
+            else:
+                basis["seam_contract"] = deepcopy(acceptance_contract)
+        basis["seam_checkpoints"] = [
+            cp.model_dump(mode="json") if hasattr(cp, "model_dump") else deepcopy(cp)
+            for cp in (seam_checkpoints or [])
+        ]
+        basis["trusted_seam_runner_digests"] = sorted(
+            {str(d) for d in (trusted_seam_runner_digests or []) if d}
+        )
     return basis
 
 
@@ -277,6 +300,17 @@ def approved_scenario_files(plan):
     expected = {f"{get_scenario_dir(entry['req_id'])}index.yaml"
                 for entry in (basis.get("task_acceptance") or {}).get("tasks", [])
                 if entry.get("kind") == "SYS" and entry.get("req_id")}
+    seam_contract = basis.get("seam_contract") or {}
+    if isinstance(seam_contract, dict):
+        for sc in seam_contract.get("seam_clauses") or []:
+            if (isinstance(sc, dict)
+                    and sc.get("seam_tier") == "replay_scenario"
+                    and sc.get("required", True) is not False
+                    and not sc.get("deferred_reason")):
+                for rel in sc.get("scenario_paths") or []:
+                    norm = str(rel or "").replace("\\", "/").lstrip("./")
+                    if norm:
+                        expected.add(norm)
     if set(files) != expected:
         return None
     for file in files.values():
@@ -340,6 +374,7 @@ def published_acceptance_evidence(published_plan):
         "engine": acceptance.get("engine"),
         "handoff_sha256": acceptance.get("handoff_sha256"),
         "acceptance_basis_sha256": basis_sha if isinstance(basis, dict) else None,
+        "basis_schema_version": (basis or {}).get("schema_version") if isinstance(basis, dict) else None,
         "acceptance_basis_valid": bool(
             isinstance(basis, dict) and basis_sha == acceptance_basis_sha256(basis)),
         "legacy_plan": not isinstance(basis, dict),
@@ -350,6 +385,11 @@ def published_acceptance_evidence(published_plan):
         "scenarios_sha256": (((basis or {}).get("scenario_approval") or {}).get("manifest_sha256")
                              or ((basis or {}).get("scenarios") or {}).get("sha256")),
         "group_rules_sha256": ((basis or {}).get("group_rules") or {}).get("sha256"),
+        **({
+            "seam_checkpoints_count": len(
+                published_plan.get("seam_checkpoints") or (basis or {}).get("seam_checkpoints") or []
+            ),
+        } if (published_plan.get("seam_checkpoints") or (basis or {}).get("seam_checkpoints")) else {}),
         **({
             "acceptance_contract_version": contract["version"],
             "acceptance_contract_sha256": basis["acceptance_contract_sha256"],
@@ -364,12 +404,16 @@ def published_acceptance_evidence(published_plan):
 
 def publish_plan(session, plan, *, bundle=None, check_config=None,
                  check_config_error=None, scenario_approval=None, envelope_policy=None,
-                 compile_intent=True, previous_contract=None, migration=None):
+                 compile_intent=True, previous_contract=None, migration=None,
+                 acceptance_contract=None, seam_checkpoints=None,
+                 trusted_seam_runner_digests=None):
     basis = build_acceptance_basis(
         session, plan["groups"], bundle=bundle, check_config=check_config,
         check_config_error=check_config_error, scenario_approval=scenario_approval,
         envelope_policy=envelope_policy, compile_intent=compile_intent,
-        previous_contract=previous_contract, migration=migration)
+        previous_contract=previous_contract, migration=migration,
+        acceptance_contract=acceptance_contract, seam_checkpoints=seam_checkpoints,
+        trusted_seam_runner_digests=trusted_seam_runner_digests)
     content = {
         "schema_version": "release-plan/v1",
         "project_id": session.project_id, "spec_version": session.spec_version,
@@ -381,6 +425,11 @@ def publish_plan(session, plan, *, bundle=None, check_config=None,
                        "acceptance_basis": basis,
                        "acceptance_basis_sha256": acceptance_basis_sha256(basis)},
     }
+    if seam_checkpoints:
+        content["seam_checkpoints"] = [
+            cp.model_dump(mode="json") if hasattr(cp, "model_dump") else deepcopy(cp)
+            for cp in seam_checkpoints
+        ]
     return {**content, "plan_sha256": stable_json_sha256(content)}
 
 
@@ -590,7 +639,8 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
         return False
     if acceptance.get("acceptance_basis_sha256") != acceptance_basis_sha256(basis):
         return False
-    schemas = ({FROZEN_BASIS_SCHEMA_VERSION, CONTRACT_BASIS_SCHEMA_VERSION} if frozen
+    has_seam_gov = basis.get("seam_contract") is not None or basis.get("seam_checkpoints") is not None
+    schemas = ({FROZEN_BASIS_SCHEMA_VERSION, CONTRACT_BASIS_SCHEMA_VERSION} if (frozen or has_seam_gov)
                else {ACCEPTANCE_BASIS_SCHEMA_VERSION})
     if (basis.get("schema_version") not in schemas
             or basis.get("engine") != base["engine"]
@@ -625,7 +675,7 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
     if frozen and bundle is not None and basis.get("bundle_sha256") != stable_json_sha256(
             bundle.model_dump(mode="json", exclude={"source_dir"})):
         return False
-    compiled = basis["schema_version"] == CONTRACT_BASIS_SCHEMA_VERSION
+    compiled = basis["schema_version"] == CONTRACT_BASIS_SCHEMA_VERSION and isinstance(basis.get("acceptance_contract"), dict)
     if compiled:
         contract = basis.get("acceptance_contract")
         if (not isinstance(contract, dict) or contract.get("schema_version") != CONTRACT_SCHEMA
@@ -655,7 +705,10 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
         expected = build_acceptance_basis(
             session, groups, bundle=bundle, check_config=check_config,
             scenario_approval=basis.get("scenario_approval") if frozen else None,
-            compile_intent=compiled, envelope_policy=basis.get("envelope_policy"))
+            compile_intent=compiled, envelope_policy=basis.get("envelope_policy"),
+            acceptance_contract=basis.get("seam_contract") if has_seam_gov else None,
+            seam_checkpoints=basis.get("seam_checkpoints") if has_seam_gov else None,
+            trusted_seam_runner_digests=basis.get("trusted_seam_runner_digests") if has_seam_gov else None)
         if compiled:
             # The source compiler and deterministic audit replay verified the revised contract above.
             expected["acceptance_contract"] = contract

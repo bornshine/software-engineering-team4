@@ -124,3 +124,24 @@ delegation:
   l2_keeps_e8_gate: true        # 允许编排层负责合流时回退旧 E8；执行层负责合流时必须提供回执
   # 本仓库的交付分支是 new-SE（不得合入 main）；换仓库部署时必须在 YAML 改为此仓库的交付分支。
   target_branch: new-SE
+
+# 4) 验收契约治理（v2.4 §8.2）：A0a 默认仅对新项目启用 acceptance-basis/v3 与静态接缝闸门；
+#    在途 v2 项目不变；Stage B（CCR 与自动包络）默认关闭。
+acceptance_governance:
+  new_project_basis_version: "acceptance-basis/v3"
+  executable_xinteg_enabled: true
+  max_seam_rework_attempts: 2
+  auto_reopen_high_confidence_only: false
+  ccr_enabled: false
+  l3_substantive_failures_before_ccr: 2
+  envelope_policy:
+    enabled: false
+    shadow_mode: true
+    policy_id: "L2_ENVELOPE_POLICY/v1"
+    max_auto_adjustments_per_scope: 2
+    max_project_auto_adjustments: 4
+    max_target_step_ratio: 0.5
+    allow_free_clarify_once_per_clause: true
+    allow_hard_auto_modification: false
+    allow_auto_conflict_descoping: false
+    q0_requires_human: true

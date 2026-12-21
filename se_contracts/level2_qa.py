@@ -30,6 +30,7 @@ from .contract_checks import (
 )
 from .numeric_grounding import NumericGroundingConfig, extract_numbers
 from .schemas import (
+    FAILURE_CATEGORY_VALUES,
     HandoffBundle,
     Level1Report,
     Level2Report,
@@ -606,6 +607,8 @@ def _normalize_findings(
                     requirement_quote=f.requirement_quote,
                     fix_hint=f.fix_hint or "QA 未能给出有效原文引用，按实现缺陷打回重做。",
                     suspect_upstream_task_id=suspect,
+                    failure_category=f.failure_category,
+                    failing_symbol_or_path=f.failing_symbol_or_path,
                 )
                 extra_notes.append(f"{f.ac_id}: REQUIREMENT_DEFECT 缺少有效原文逐字引用，系统强制降级为 IMPLEMENTATION。")
             elif suspect != f.suspect_upstream_task_id:
@@ -1933,7 +1936,9 @@ def build_l2_review_messages(
         "deterministic_checks 给出 package.json scripts 目标文件存在性的确定性核验结果，可直接采信。"
         "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id: str, result: 'PASS'|'FAIL', "
         "defect_type: 'IMPLEMENTATION'|'REQUIREMENT_DEFECT'|null, evidence: str, "
-        "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null}], "
+        "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null, "
+        "failure_category: 'SCENARIO_ASSERT'|'CONTRACT_SYMBOL'|'WRITE_SCOPE'|'BUILD_OR_IMPORT'|'ENTRY_CONTRACT'|'UI_OCCLUSION'|'STATE_INDISTINCT'|'AUDIO_TIMING_OR_CLIP'|'NARRATIVE_TONE'|'OTHER'|null, "
+        "failing_symbol_or_path: str|null}], "
         + contract_schema
         + "notes: '...'}。每个 AC 都必须有 finding，通过时也要列出 PASS。"
         "注意：defect_type 只能为 'IMPLEMENTATION'、'REQUIREMENT_DEFECT' 或 null（PASS 时填 null），严禁自造其他枚举值。"
@@ -2523,6 +2528,17 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
     suspect = raw.get("suspect_upstream_task_id")
     suspect_str = str(suspect).strip() if suspect not in (None, "") else None
 
+    # Stage B1 (R4-1 / R5-3): never guess failure_category from free-text evidence.
+    raw_fc = str(raw.get("failure_category") or "").strip().upper()
+    failure_category = raw_fc if raw_fc in FAILURE_CATEGORY_VALUES else None
+
+    raw_sym = raw.get("failing_symbol_or_path")
+    failing_symbol_or_path: Optional[str] = None
+    if isinstance(raw_sym, str):
+        sym_clean = raw_sym.strip().replace("\\", "/")
+        if sym_clean and not re.search(r"\s", sym_clean) and len(sym_clean) <= 180:
+            failing_symbol_or_path = sym_clean
+
     return VerifyFinding(
         ac_id=ac_id,
         result=result,  # type: ignore[arg-type]
@@ -2531,6 +2547,8 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
         requirement_quote=req_quote_str,
         fix_hint=fix_hint,
         suspect_upstream_task_id=suspect_str,
+        failure_category=failure_category,  # type: ignore[arg-type]
+        failing_symbol_or_path=failing_symbol_or_path,
     )
 
 

@@ -1223,7 +1223,7 @@ class MockRuntimeAdapter:
                         "reuse_group": "UI_INK_SEAL_SET",
                         "deliverable_spec": "提供对应 ST_WATER_CURSE_STAGE 0/1/2/3 四档的水墨水纹叠加徽记与边缘染墨滤镜规格（2D 矢量/精灵图，共享同一底框复用）。",
                         "acceptance_criteria": [
-                            "[ART-001-AC1][TARGET range=0.5s~1.0s] 四档视觉差异在 1280x720 缩略尺度下 1 秒内肉眼可区分，且仅用规定石青/焦墨色板。",
+                            "[ART-001-AC1][TARGET range=0.5s~1.0s target<=0.5s] 四档视觉差异在 1280x720 缩略尺度下初始目标 0.5s 内（授权最宽 1.0s）肉眼可区分，且仅用规定石青/焦墨色板。",
                             "[ART-001-AC2][HARD] 不遮挡核心对话字幕区与呈证交互热区。",
                         ],
                     },
@@ -1328,7 +1328,7 @@ class MockRuntimeAdapter:
                     "linked_state_ids": [st_id],
                     "trigger_event_ids": [e["id"] for e in own_events],
                     "deliverable_spec": f"提供 {st_id} 阶段递增与 {ev_id} 触发时的清晰反馈 SFX。",
-                    "acceptance_criteria": [f"[AUD-{idx_num}-AC1][TARGET range=40ms~80ms] 触发反馈鲜明、峰值不削波且延迟 <=80ms。"],
+                    "acceptance_criteria": [f"[AUD-{idx_num}-AC1][TARGET range=40ms~80ms target<=40ms] 触发反馈鲜明、峰值不削波，初始目标延迟 <=40ms（授权最宽 <=80ms）。"],
                 }
             )
         return {
@@ -1481,7 +1481,7 @@ class MockRuntimeAdapter:
                             "trigger_event_ids": ["EVT_DEBATE_EXPOSED"],
                             "deliverable_spec": "提供 2 轨无缝循环古琴/箫 BGM（常态平静轨 + 疑心>=60 叠入紧绷弦音轨）及 EVT_DEBATE_EXPOSED 骤停重击 SFX。",
                             "acceptance_criteria": [
-                                "[AUD-002-AC1][TARGET range=80ms~150ms] 常态轨与紧绷轨同 BPM 可平滑淡入淡出，EVT_DEBATE_EXPOSED 触发时能在 150ms 内压低 BGM 突出惊堂警示。"
+                                "[AUD-002-AC1][TARGET range=80ms~150ms target<=80ms] 常态轨与紧绷轨同 BPM 可平滑淡入淡出，EVT_DEBATE_EXPOSED 触发时初始目标 80ms 内（授权最宽 150ms）压低 BGM 突出惊堂警示。"
                             ],
                         }
                     }

@@ -454,6 +454,12 @@
         rationale: str(x.rationale, ""),
         done: Number(x.done) || 0,
         total: Number(x.total) || triggers.length,
+        seam_receipt: x.seam_receipt || null,
+        receipt_status: str(x.receipt_status || (x.seam_receipt && x.seam_receipt.status) || "", ""),
+        head_tree_sha256: str(x.head_tree_sha256 || (x.seam_receipt && x.seam_receipt.head_tree_sha256) || "", ""),
+        seam_runner_code_digest: str(x.seam_runner_code_digest || (x.seam_receipt && x.seam_receipt.seam_runner_code_digest) || "", ""),
+        check_records: arr(x.check_records || (x.seam_receipt && x.seam_receipt.check_records)),
+        diagnosis: x.diagnosis || null,
       };
     });
 
@@ -1586,6 +1592,29 @@
           <div class="drawer-sec-title"><span>联调核验检查项</span><span class="drawer-sec-count">${x.checks.length} 条</span></div>
           ${x.checks.length ? `<ol class="d-ordered">${x.checks.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>` : `<div class="d-muted">暂未列出具体检查项。</div>`}
         </div>
+        ${(() => {
+          const sr = state.seamReceipts && state.seamReceipts.receipts && state.seamReceipts.receipts[x.node_id] || x.seam_receipt;
+          const dg = state.seamReceipts && state.seamReceipts.diagnoses && state.seamReceipts.diagnoses[x.node_id] || x.diagnosis;
+          if (!sr && !dg) return "";
+          const st = sr ? String(sr.status || sr.verdict || "PENDING").toUpperCase() : "";
+          const stLabel = { PASS: "已通过", PASSED: "已通过", FAILED: "未通过", FAIL: "未通过", PENDING: "待核验", SUPERSEDED: "已过期" }[st] || st;
+          const recs = sr && Array.isArray(sr.check_records) ? sr.check_records : [];
+          return `
+            <div class="drawer-section">
+              <div class="drawer-sec-title"><span>接缝回执（真实执行证据）</span>${st ? `<span class="d-chip">${esc(stLabel)}</span>` : ""}</div>
+              ${sr && sr.head_tree_sha256 ? `<div class="drawer-code-sub">树摘要：${esc(String(sr.head_tree_sha256).slice(0, 16))}…</div>` : ""}
+              ${sr && sr.seam_runner_code_digest ? `<div class="drawer-code-sub">执行器摘要：${esc(String(sr.seam_runner_code_digest).slice(0, 16))}…</div>` : ""}
+              ${recs.length ? `<ol class="d-ordered">${recs.map((r) => `<li>${esc(r.check_id || "")} · ${esc(r.result || "")} (${esc(r.run_mode || "")})</li>`).join("")}</ol>` : ""}
+            </div>
+            ${dg ? `<div class="drawer-section">
+              <div class="drawer-sec-title"><span>故障归因诊断</span><span class="d-chip">${esc(dg.attribution_confidence || "LOW")}</span></div>
+              <div class="drawer-summary">${esc(dg.reason || "")}</div>
+              ${Array.isArray(dg.suspect_tasks) && dg.suspect_tasks.length ? `<div class="chip-wrap">${dg.suspect_tasks.map(taskChip).join("")}</div>` : ""}
+              ${Array.isArray(dg.seam_pair) && dg.seam_pair.length ? `<div class="drawer-code-sub">接缝组合：${esc(dg.seam_pair.join(" × "))}</div>` : ""}
+              ${(st === "FAILED" || st === "FAIL") ? `<button type="button" class="tb-btn gold-outline" id="btn-export-crv2" data-cp="${esc(x.node_id)}" style="margin-top:8px">导出 change_request/v2</button>` : ""}
+            </div>` : ""}
+          `;
+        })()}
       `;
     } else if (f.type === "edge") {
       const agg = findEdge(f.id);
@@ -1649,6 +1678,28 @@
     }
 
     els.drawerBody.innerHTML = html;
+    const exportBtn = document.getElementById("btn-export-crv2");
+    if (exportBtn) {
+      exportBtn.addEventListener("click", async () => {
+        const cp = exportBtn.getAttribute("data-cp") || "";
+        exportBtn.disabled = true;
+        try {
+          const r = await fetch(`${API_BASE}/api/projects/${encodeURIComponent(state.projectId)}/change-requests/v2`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              trigger_source: "verification_escalation",
+              impacted_req_ids: [],
+              problem_statement: `接缝检查点 ${cp} 回执失败，需人工/L1 审阅能力边界。`,
+              requested_delta: `请审阅 ${cp} 失败证据并决定最小修订方案。`,
+            }),
+          });
+          exportBtn.textContent = r.ok ? "已导出 change_request/v2" : `导出失败 (${r.status})`;
+        } catch {
+          exportBtn.textContent = "导出失败";
+        }
+      });
+    }
     els.drawer.classList.add("is-open");
     els.drawer.setAttribute("aria-hidden", "false");
   }
@@ -1733,9 +1784,10 @@
 
     els.subtitle.textContent = "正在同步架构与实时状态…";
     try {
-      const [topoResp, sessResp] = await Promise.all([
+      const [topoResp, sessResp, seamResp] = await Promise.all([
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/topology`),
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/session`).catch(() => null),
+        fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/seam-receipts`).catch(() => null),
       ]);
       if (!topoResp.ok) throw new Error(`获取项目拓扑失败（HTTP ${topoResp.status}）`);
       state.topology = await topoResp.json();
@@ -1744,6 +1796,11 @@
         state.session = sr.session || sr;
       } else {
         state.session = null;
+      }
+      if (seamResp && seamResp.ok) {
+        state.seamReceipts = await seamResp.json().catch(() => null);
+      } else {
+        state.seamReceipts = null;
       }
 
       state.arch = normalizeArchPayload(state.topology, state.session);

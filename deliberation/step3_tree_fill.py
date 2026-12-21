@@ -68,6 +68,7 @@ COPYWRITING_PROMPT = (
     "不改变胜负规则；玩家可见文字中绝对不能出现系统代号、事件/状态符号、现代游戏术语或工程黑话。\n"
     "5. scenes 必须覆盖输入里的每一个 scene_id，按原顺序返回，scene_id 原样填写，不得遗漏或编造新场景。\n"
     "6. scenes[*].acceptance_criteria 每项也按 L1 验收意图格式书写：以 [HARD] / [TARGET range=min~max] / "
+    "[TARGET range=min~max target<=V]（越小越好） / [TARGET range=min~max target>=V]（越大越好） / "
     "[ADVISORY] 开头，写清玩家可观察的结果，不写测试脚本、场景文件路径或运行命令。\n"
     f"{UI_SIMPLICITY_HARD_RULE}\n"
     "严格只输出一个合法 JSON 对象："
@@ -82,22 +83,74 @@ ACCEPTANCE_INTENT_RULE = (
     "验收标准写法（L1 输出约定）：每条 acceptance_criteria 都是交给第二层翻译成可执行验收契约的「验收意图」，"
     "不是直接执行的测试脚本或检查命令。必须按以下强度标签开头（保留原有 [<REQ_ID>-ACn>] 编号时，标签紧随编号之后）："
     "[HARD] 不可退让的硬底线（底线/边界/失败条件/不可违背的约束）；"
-    "[TARGET range=min~max] 可量化、允许在给定范围内调整的目标（如时长、百分比、延迟；无弹性范围时写 [TARGET]）；"
+    "[TARGET range=min~max] 可量化、允许在给定范围内调整的目标（如时长、百分比、延迟；"
+    "推荐同时显式写出初始目标与比较方向，且 target 必须放在 range 之后："
+    "越小越好写 [TARGET range=min~max target<=V]，越大越好写 [TARGET range=min~max target>=V]，"
+    "无弹性范围时写 [TARGET]）；"
     "[ADVISORY] 可裁剪的打磨建议。每条写清玩家或系统可观察到的结果与反例，"
     "不写引擎命令、运行命令、场景文件路径或测试脚本实现细节。"
 )
 
 _AC_REQ_PREFIX_RE = re.compile(r"^(\[[A-Za-z0-9_.-]+-AC\d+\])\s*")
 _AC_STRENGTH_TAG_RE = re.compile(
-    r"^\[(?P<kind>HARD|ADVISORY|TARGET)(?:\s+range\s*=\s*(?P<range>[^\]]+))?\]\s*",
+    r"^\[(?P<kind>HARD|ADVISORY|TARGET)(?:\s+(?P<attrs>[^\]]+))?\]\s*",
     re.IGNORECASE,
 )
+_AC_RANGE_ATTR_RE = re.compile(r"\brange\s*=\s*(?P<range>[^\s\]]+)", re.IGNORECASE)
+_AC_TARGET_ATTR_RE = re.compile(r"\btarget\s*(?P<op><=|>=)\s*(?P<val>[^\s\]]+)", re.IGNORECASE)
+_AC_QTY_RE = re.compile(r"^(?P<num>-?\d+(?:\.\d+)?)\s*(?P<unit>[A-Za-z%]+)?$")
+
+
+def _parse_ac_qty(raw: str) -> Optional[tuple[float, str]]:
+    m = _AC_QTY_RE.match(str(raw or "").strip())
+    if not m:
+        return None
+    try:
+        return float(m.group("num")), str(m.group("unit") or "").strip().lower()
+    except ValueError:
+        return None
+
+
+def _normalize_target_tag(attrs: str) -> str:
+    """规范化 TARGET 标签属性，保持 range 在 target 之前（向后兼容旧正则）。"""
+    compact = re.sub(r"\s*=\s*", "=", str(attrs or "").strip())
+    compact = re.sub(r"\s*(<=|>=)\s*", r"\1", compact)
+    if not compact:
+        return "[TARGET]"
+    rm = _AC_RANGE_ATTR_RE.search(compact)
+    tm = _AC_TARGET_ATTR_RE.search(compact)
+    if not rm:
+        if tm:
+            return f"[TARGET target{tm.group('op')}{tm.group('val')}]"
+        return "[TARGET]"
+    rng = rm.group("range").strip()
+    if not tm:
+        return f"[TARGET range={rng}]"
+    op = tm.group("op")
+    val_raw = tm.group("val").strip()
+    parts = rng.split("~")
+    if len(parts) == 2:
+        lo = _parse_ac_qty(parts[0])
+        hi = _parse_ac_qty(parts[1])
+        tv = _parse_ac_qty(val_raw)
+        if lo is not None and hi is not None and tv is not None:
+            lo_v, lo_u = lo
+            hi_v, hi_u = hi
+            tv_v, tv_u = tv
+            units = {u for u in (lo_u, hi_u, tv_u) if u}
+            if len(units) <= 1 and lo_v <= tv_v <= hi_v:
+                return f"[TARGET range={rng} target{op}{val_raw}]"
+            # 边界/单位不合法：保留 TARGET range，不静默升为 HARD，也不透传无效 target
+            return f"[TARGET range={rng}]"
+    return f"[TARGET range={rng} target{op}{val_raw}]"
 
 
 def normalize_acceptance_criteria(criteria: Any) -> List[str]:
     """把 L1 验收意图规整为「可选 [REQ-ACn] + 强度标签 + 陈述」的兼容文本格式。
 
-    - 保留已有 [HARD] / [TARGET range=min~max] / [ADVISORY] 标签并统一大小写格式；
+    - 保留已有 [HARD] / [TARGET range=min~max] / [TARGET range=min~max target<=V] /
+      [TARGET range=min~max target>=V] / [ADVISORY] 标签并统一大小写与属性顺序；
+    - 误写成 [TARGET target<=V range=min~max] 时确定性重写为 range 在前；
     - 历史无标签条目按最保守的 [HARD] 兜底（旧交接包/旧数据仍可被下游解析）；
     - 不改字段类型，不破坏 v1.2 `List[str]` 与 L2 现有按文本消费的逻辑。
     """
@@ -118,8 +171,17 @@ def normalize_acceptance_criteria(criteria: Any) -> List[str]:
         tm = _AC_STRENGTH_TAG_RE.match(rest)
         if tm:
             kind = tm.group("kind").upper()
-            rng = (tm.group("range") or "").strip()
-            tag = f"[{kind} range={rng}]" if kind == "TARGET" and rng else f"[{kind}]"
+            attrs = (tm.group("attrs") or "").strip()
+            if kind == "TARGET":
+                tag = _normalize_target_tag(attrs)
+            elif not attrs:
+                tag = f"[{kind}]"
+            else:
+                # 未知带属性非 TARGET 标签：按原有严格格式保守兜底 HARD
+                tag = "[HARD]"
+                joined = f"{prefix}{tag} {rest}".strip()
+                out.append(joined)
+                continue
             rest = rest[tm.end() :].strip()
         else:
             tag = "[HARD]"

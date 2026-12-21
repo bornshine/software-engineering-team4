@@ -7120,6 +7120,19 @@ class ExecutionService:
             raise ValueError(f"note 必须是字符串或 None，收到 {note!r}")
         available = self._resolve_available_hours(available_hours)
         key = (session.project_id, session.spec_version)
+        # Read seam receipts BEFORE opening the BEGIN IMMEDIATE transaction
+        # (and never lazily construct TotalStore/DDL inside a write txn).
+        seam_receipts_payload: Optional[List[Dict[str, Any]]] = None
+        merger = self._total_merger
+        if merger is not None and hasattr(merger, "list_seam_receipts"):
+            try:
+                seam_rows = merger.list_seam_receipts(key[0], key[1], current_head_only=True)
+                if seam_rows:
+                    seam_receipts_payload = [
+                        r.get("receipt") or r for r in seam_rows if isinstance(r, dict)
+                    ]
+            except Exception:
+                seam_receipts_payload = None
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             plan = self._load(db, key)
@@ -7136,6 +7149,8 @@ class ExecutionService:
                 else:
                     report = {**report, **pressure}
                     pressure_included = True
+            if seam_receipts_payload:
+                report = {**report, "seam_receipts": seam_receipts_payload}
             self._emit(db, key, None, "execution_status_report", report, source="execution", actor="execution")
             if pressure_included:
                 self._record_pressure_sent(key, plan, signature, "manual")

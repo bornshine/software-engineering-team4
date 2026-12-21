@@ -717,6 +717,7 @@ def _build_architecture_view(
     project_id: str,
     spec_version: str,
     pilot: Optional[Dict[str, Any]] = None,
+    overview: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Project the normalized arch plan onto live session state for the module-map view.
 
@@ -968,7 +969,22 @@ def _build_architecture_view(
                     "done": _arch_task_is_done(t) if t else False,
                 }
             )
-        return {
+        raw_seam_receipts = (
+            (overview or {}).get("seam_receipts")
+            or (overview or {}).get("integration", {}).get("seam_receipts")
+            or {}
+        )
+        seam_rec_map: Dict[str, Dict[str, Any]] = {}
+        if isinstance(raw_seam_receipts, dict):
+            seam_rec_map = {str(k): v for k, v in raw_seam_receipts.items() if isinstance(v, dict)}
+        elif isinstance(raw_seam_receipts, list):
+            for rec in raw_seam_receipts:
+                if isinstance(rec, dict) and rec.get("checkpoint_id"):
+                    seam_rec_map[str(rec["checkpoint_id"])] = rec
+        seam_diag_map = (overview or {}).get("seam_diagnoses") if isinstance((overview or {}).get("seam_diagnoses"), dict) else {}
+        seam_rec = seam_rec_map.get(node_id)
+        seam_diag = seam_diag_map.get(node_id)
+        node_out = {
             "node_id": node_id,
             "task_id": node_id,
             "title": str(raw.get("title") or (sess or {}).get("title") or node_id),
@@ -986,6 +1002,15 @@ def _build_architecture_view(
             "group_id": task_group.get(node_id),
             "is_xintegr": True,
         }
+        if seam_rec is not None:
+            node_out["seam_receipt"] = seam_rec
+            node_out["receipt_status"] = seam_rec.get("status")
+            node_out["head_tree_sha256"] = seam_rec.get("head_tree_sha256")
+            node_out["seam_runner_code_digest"] = seam_rec.get("seam_runner_code_digest")
+            node_out["check_records"] = seam_rec.get("check_records") or []
+        if seam_diag is not None:
+            node_out["diagnosis"] = seam_diag
+        return node_out
 
     for raw in plan_xintegr:
         node_id = str(raw.get("node_id") or raw.get("task_id") or "")
@@ -1752,5 +1777,6 @@ def build_project_topology(
             project_id=topology["project_id"],
             spec_version=topology["spec_version"],
             pilot=plan.get("pilot") if isinstance(plan.get("pilot"), dict) else None,
+            overview=overview,
         )
     return topology

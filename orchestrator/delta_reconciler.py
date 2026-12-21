@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .cpm import compute_cpm
 from .dag_builder import build_task_graph
@@ -69,6 +69,9 @@ def reconcile_delta_upgrade(
     workspace_mgr: WorkspaceManager,
     aux_warnings: List[str],
     execution_reaccept: Optional[Set[str]] = None,
+    verified_scopes: Optional[Dict[str, str]] = None,
+    seam_checkpoints: Optional[Sequence[Dict[str, Any]]] = None,
+    seam_clauses: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[DeltaReport, List[str]]:
     """
     §9.2 增量热重排核心算法（步骤 0 ~ 9）：
@@ -248,8 +251,35 @@ def reconcile_delta_upgrade(
     # 只保留新图中存在的种子节点
     valid_seeds = {s for s in seeds if s in new_task_map}
 
-    # 步骤 5：下游传递闭包
+    # 步骤 5：下游传递闭包（A1：同时纳管受影响的 XINTEG-* / 下游 INTEG-* / QA-FINAL）
     dirty = _collect_downstream_closure(valid_seeds, new_graph.edges)
+    if dirty:
+        dirty_req_ids = {
+            str(new_task_map[tid].req_id)
+            for tid in dirty
+            if tid in new_task_map and new_task_map[tid].req_id
+        }
+        impacted_cps: Set[str] = set()
+        for sc in seam_clauses or []:
+            if not isinstance(sc, dict):
+                continue
+            src_reqs = {str(r) for r in (sc.get("source_req_ids") or []) if r}
+            if src_reqs & dirty_req_ids or src_reqs & dirty:
+                cp_id = str(sc.get("checkpoint_id") or "")
+                if cp_id:
+                    impacted_cps.add(cp_id)
+        for cp in seam_checkpoints or []:
+            if not isinstance(cp, dict):
+                continue
+            cp_id = str(cp.get("checkpoint_id") or "")
+            if cp_id and (cp_id in impacted_cps or cp_id in dirty):
+                if cp_id in new_task_map:
+                    dirty.add(cp_id)
+        # Recompute downstream closure after adding impacted XINTEG checkpoints.
+        dirty = _collect_downstream_closure(dirty & set(new_task_map), new_graph.edges)
+        for tid, t_obj in new_task_map.items():
+            if tid in impacted_cps or t_obj.kind == TaskKind.QA_FINAL or tid == "QA-FINAL":
+                dirty.add(tid)
 
     # 步骤 8：检查 unchanged_ids 是否被独立判定入脏
     unchanged_set = set(diff.changes.unchanged_ids)
@@ -286,6 +316,21 @@ def reconcile_delta_upgrade(
             new_t.delta_tag = "DIRTY_RERUN"
             dirty_ids.append(tid)
         elif old_t.state == TaskStatus.SUCCEEDED:
+            # A1 (v2.4 §7.2): solo_only evidence MUST NOT be reused as merged/seam-verified.
+            scope = verified_scopes.get(tid) if verified_scopes is not None else None
+            if verified_scopes is not None and scope == "solo_only":
+                new_t.state = TaskStatus.PENDING
+                new_t.attempts_failed = 0
+                new_t.delay_hours = 0.0
+                new_t.attempt_epoch = old_t.attempt_epoch + 1
+                new_t.next_attempt_seq = old_t.next_attempt_seq
+                new_t.history = list(old_t.history)
+                new_t.delta_tag = "DIRTY_RERUN"
+                dirty_ids.append(tid)
+                msg = f"DELTA_REUSE_BLOCKED: {tid} 仅具备 solo_only 证据，未合流/未过接缝，禁止直接复用。"
+                warnings.append(msg)
+                store.append_event(session, "CONSISTENCY_WARNING", task_id=tid, payload={"message": msg})
+                continue
             # 100% 原样继承产物与哈希
             new_t.state = TaskStatus.SUCCEEDED
             new_t.artifacts = list(old_t.artifacts)

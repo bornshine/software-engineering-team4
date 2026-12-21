@@ -343,17 +343,24 @@ class DiffSummary(BaseModel):
 class ChangeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: str = "change_request/v1"
+    schema_version: Literal["change_request/v1", "change_request/v2"] = "change_request/v1"
     request_id: Identifier
     project_id: Identifier
     base_spec_version: Identifier
     trigger_source: Literal[
         "playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter",
-        "l1_contradiction_ccr",
+        "l1_contradiction_ccr", "verification_escalation",
     ]
     impacted_req_ids: List[Identifier]
     problem_statement: str
     requested_delta: str
+    # change_request/v2 optional bidirectional capability baseline fields (v2.4 §7.1)
+    escalation_context: Optional[Dict[str, Any]] = None
+    proven_capabilities: List[Dict[str, Any]] = Field(default_factory=list)
+    unachievable_or_conflicting: List[Dict[str, Any]] = Field(default_factory=list)
+    capability_boundary: Optional[Dict[str, Any]] = None
+    l2_adjustment_history: List[Dict[str, Any]] = Field(default_factory=list)
+    recommended_l1_options: List[Dict[str, Any]] = Field(default_factory=list)
 
 
 class AuxiliaryFileRecord(BaseModel):
@@ -542,6 +549,32 @@ class ArtifactManifest(BaseModel):
     cost: float = 0.0
 
 
+FAILURE_CATEGORY_VALUES = (
+    "SCENARIO_ASSERT",
+    "CONTRACT_SYMBOL",
+    "WRITE_SCOPE",
+    "BUILD_OR_IMPORT",
+    "ENTRY_CONTRACT",
+    "UI_OCCLUSION",
+    "STATE_INDISTINCT",
+    "AUDIO_TIMING_OR_CLIP",
+    "NARRATIVE_TONE",
+    "OTHER",
+)
+FailureCategoryLiteral = Literal[
+    "SCENARIO_ASSERT",
+    "CONTRACT_SYMBOL",
+    "WRITE_SCOPE",
+    "BUILD_OR_IMPORT",
+    "ENTRY_CONTRACT",
+    "UI_OCCLUSION",
+    "STATE_INDISTINCT",
+    "AUDIO_TIMING_OR_CLIP",
+    "NARRATIVE_TONE",
+    "OTHER",
+]
+
+
 class VerifyFinding(BaseModel):
     ac_id: str
     result: Literal["PASS", "FAIL"]
@@ -550,6 +583,9 @@ class VerifyFinding(BaseModel):
     requirement_quote: Optional[str] = None
     fix_hint: str = ""
     suspect_upstream_task_id: Optional[str] = None
+    # Stage B1 (v2.4 R4-1 / R5-3): structured fields for non-free-text error fingerprinting.
+    failure_category: Optional[FailureCategoryLiteral] = None
+    failing_symbol_or_path: Optional[str] = None
 
 
 class CheckEvidenceRecord(BaseModel):

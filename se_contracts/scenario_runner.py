@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
-from .hashing import stable_json_sha256
+from .hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from .seam_governance import SEAM_SCENARIO_SCHEMA_VERSION, SeamScenarioSpec
 from .scenario_policy import (
     SCENARIO_BUNDLE_SCHEMA,
     SCENARIO_POLICY_VERSION,
@@ -33,7 +34,7 @@ from .schemas import (
     StateEventsContract,
     SystemDeliverable,
 )
-from .write_scope import get_scenario_dir
+from .write_scope import get_scenario_dir, get_seam_scenario_dir, get_seam_scenario_dir
 from se_llm import (
     DEFAULT_MAGPIE_API_BASE,
     clamp_http_timeout,
@@ -1736,3 +1737,437 @@ def run_scenarios_replay(
         is_mock_mode=is_mock_mode,
     )
     return ok, errs
+
+
+def load_seam_scenarios_from_paths(
+    root: Path,
+    scenario_paths: Sequence[str],
+    *,
+    checkpoint_id: Optional[str] = None,
+) -> Tuple[List[SeamScenarioSpec], Dict[str, str]]:
+    """Load ``seam_scenario/v1`` YAML files separately from single-``req_id`` scenarios.
+
+    Returns ``(scenarios, digests_by_rel_posix)`` using canonical UTF-8 LF SHA-256.
+    """
+    root = Path(root).resolve()
+    scenarios: List[SeamScenarioSpec] = []
+    digests: Dict[str, str] = {}
+    for raw_rel in scenario_paths or []:
+        rel = str(raw_rel or "").replace("\\", "/").lstrip("./")
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            raise ValueError(f"非法接缝场景路径：{raw_rel!r}")
+        target = (root / rel).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise FileNotFoundError(f"缺少接缝场景文件：{rel}")
+        raw_bytes = canonical_file_bytes(target)
+        digests[rel] = compute_file_sha256(target)
+        data = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
+        if isinstance(data, dict) and isinstance(data.get("scenarios"), list):
+            items = data["scenarios"]
+        elif isinstance(data, dict) and data.get("schema_version") == SEAM_SCENARIO_SCHEMA_VERSION:
+            items = [data]
+        else:
+            raise ValueError(f"无效接缝场景文件格式：{rel}")
+        for item in items:
+            sc = SeamScenarioSpec.model_validate(item)
+            if checkpoint_id and sc.checkpoint_id != checkpoint_id:
+                raise ValueError(
+                    f"接缝场景 {sc.scenario_id} checkpoint_id={sc.checkpoint_id} 与预期 {checkpoint_id} 不符。"
+                )
+            scenarios.append(sc)
+    return scenarios, digests
+
+
+def load_seam_scenarios(
+    root: Path, checkpoint_id: str
+) -> Tuple[List[SeamScenarioSpec], Dict[str, str]]:
+    """Load ``game/tests/scenarios/seams/<checkpoint_id>/index.yaml`` if present."""
+    rel = f"{get_seam_scenario_dir(checkpoint_id)}index.yaml"
+    if not (Path(root) / rel).is_file():
+        return [], {}
+    return load_seam_scenarios_from_paths(root, [rel], checkpoint_id=checkpoint_id)
+
+
+def _decode_seam_replay_result(stdout: str, scenario: SeamScenarioSpec) -> Dict[str, Any]:
+    def unique_fields(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("接缝回放结果包含重复字段")
+        return obj
+
+    def invalid_constant(value):
+        raise ValueError(f"接缝回放结果包含无效 JSON 常量 {value}")
+
+    try:
+        result = json.loads(stdout, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("接缝回放标准输出必须是单一 JSON 对象") from exc
+    if not isinstance(result, dict) or type(result.get("passed")) is not bool:
+        raise ValueError("接缝回放必须返回显式布尔 passed")
+    if result.get("scenario_id") != scenario.scenario_id:
+        raise ValueError(
+            f"接缝回放 scenario_id 不符：got={result.get('scenario_id')} expected={scenario.scenario_id}"
+        )
+    if result.get("checkpoint_id") != scenario.checkpoint_id:
+        raise ValueError(
+            f"接缝回放 checkpoint_id 不符：got={result.get('checkpoint_id')} expected={scenario.checkpoint_id}"
+        )
+    covers = result.get("covers")
+    if (
+        not isinstance(covers, list)
+        or any(not isinstance(c, str) for c in covers)
+        or len(covers) != len(set(covers))
+        or set(covers) != set(scenario.covers)
+    ):
+        raise ValueError("接缝回放 covers 与输入场景声明不符")
+    diagnostics = result.get("errors", [])
+    if not isinstance(diagnostics, list) or any(not isinstance(m, str) for m in diagnostics):
+        raise ValueError("接缝回放 errors 必须是文本列表")
+    if result["passed"] and diagnostics:
+        raise ValueError("接缝回放 passed=true 与错误诊断矛盾")
+    return result
+
+
+def run_seam_scenarios_replay(
+    scenarios: Sequence[SeamScenarioSpec],
+    workdir: Path,
+    *,
+    replay_cmd: Optional[str] = None,
+    timeout_sec: int = 60,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """Execute ``seam_scenario/v1`` cross-module scenarios through the configured replay harness."""
+    workdir = Path(workdir).resolve()
+    cmd_tpl = str(replay_cmd or "").strip()
+    scenario_ids = [sc.scenario_id for sc in scenarios]
+    if not scenarios or not cmd_tpl:
+        err = "缺少待执行的 seam_scenario/v1 场景。" if not scenarios else "未配置接缝回放命令 replay_cmd。"
+        return False, [err], {
+            "run_mode": "NONE",
+            "scenario_ids": scenario_ids,
+            "results": [],
+        }
+
+    errors: List[str] = []
+    results: List[Dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="orch_seam_scen_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        for idx, sc in enumerate(scenarios):
+            scen_file = tmp_root / f"seam-scenario-{idx}.json"
+            scen_file.write_text(
+                json.dumps(sc.model_dump(mode="json"), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            cmd = (
+                cmd_tpl.replace("{scenario_file}", f'"{scen_file}"')
+                if "{scenario_file}" in cmd_tpl
+                else f'{cmd_tpl} "{scen_file}"'
+            )
+            run_cwd = workdir
+            if (workdir / "game" / "package.json").is_file() and not (workdir / "package.json").is_file():
+                stripped = cmd_tpl.lower()
+                if stripped.startswith(("npm ", "npx ", "pnpm ", "yarn ", "node tools/")):
+                    run_cwd = workdir / "game"
+            sc_errors: List[str] = []
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(run_cwd),
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                )
+            except subprocess.TimeoutExpired:
+                sc_errors.append(f"{sc.scenario_id}: 接缝回放超时（>{timeout_sec}s）")
+                errors.extend(sc_errors)
+                results.append({"scenario_id": sc.scenario_id, "passed": False, "errors": sc_errors})
+                continue
+            except OSError as exc:
+                sc_errors.append(f"{sc.scenario_id}: 接缝回放进程启动失败：{exc}")
+                errors.extend(sc_errors)
+                results.append({"scenario_id": sc.scenario_id, "passed": False, "errors": sc_errors})
+                continue
+
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()[:500]
+                try:
+                    decoded = _decode_seam_replay_result((proc.stdout or "").strip(), sc)
+                    sc_errors.extend(decoded.get("errors") or [f"退出码 {proc.returncode}"])
+                except ValueError:
+                    sc_errors.append(f"{sc.scenario_id}: 回放进程退出码 {proc.returncode} {detail}".strip())
+                errors.extend(sc_errors)
+                results.append({"scenario_id": sc.scenario_id, "passed": False, "errors": sc_errors})
+                continue
+
+            try:
+                decoded = _decode_seam_replay_result((proc.stdout or "").strip(), sc)
+            except ValueError as exc:
+                sc_errors.append(f"{sc.scenario_id}: {exc}")
+                errors.extend(sc_errors)
+                results.append({"scenario_id": sc.scenario_id, "passed": False, "errors": sc_errors})
+                continue
+
+            if not decoded["passed"]:
+                sc_errors.extend(decoded.get("errors") or [f"{sc.scenario_id}: 回放断言未通过"])
+                errors.extend(sc_errors)
+            results.append(decoded)
+
+    passed = bool(results) and not errors and all(r.get("passed") is True for r in results)
+    return passed, errors, {
+        "run_mode": "REAL",
+        "scenario_ids": scenario_ids,
+        "results": results,
+    }
+
+
+
+
+# ---------------------------------------------------------------------------
+
+
+def _seam_scenario_tautology_reason(spec: SeamScenarioSpec) -> Optional[str]:
+    """Reject empty/echo-only seam scenarios (mirrors ``_scenario_tautology_reason``)."""
+    injected: Set[str] = set()
+    has_input = False
+    for step in spec.steps:
+        for act in step.actions:
+            if act.get("inject_event"):
+                injected.add(str(act["inject_event"]))
+            if act.get("input"):
+                has_input = True
+    exp_events = set(spec.expect.events_include or [])
+    state_changes = [
+        k for k, v in (spec.expect.final_state or {}).items()
+        if spec.initial_state.get(k) != v
+    ]
+    if exp_events and exp_events.issubset(injected):
+        return f"期望事件 {sorted(exp_events)} 全部来自 inject_event 回显（恒真接缝场景）。"
+    if not exp_events and not state_changes:
+        return "未断言任何跨模块状态变化或实现事件（空跑接缝场景）。"
+    if state_changes and injected and not has_input:
+        return f"期望状态变化 {sorted(state_changes)} 无 input 驱动（恒真接缝场景）。"
+    return None
+
+
+def _pick_threshold_ref_for_seam(contract: Any, req_ids: Sequence[str]) -> Optional[str]:
+    """Find a matching TARGET clause ``threshold_ref`` (never hardcoding mutable numbers)."""
+    wanted = set(str(x) for x in req_ids if x)
+    clauses = getattr(contract, "task_clauses", None)
+    if clauses is None and isinstance(contract, dict):
+        clauses = contract.get("task_clauses") or []
+    for tc in clauses or []:
+        strength = getattr(tc, "strength", None) if not isinstance(tc, dict) else tc.get("strength")
+        req_id = getattr(tc, "source_req_id", None) if not isinstance(tc, dict) else tc.get("source_req_id")
+        clause_id = getattr(tc, "clause_id", None) if not isinstance(tc, dict) else tc.get("clause_id")
+        t_spec = getattr(tc, "target_spec", None) if not isinstance(tc, dict) else tc.get("target_spec")
+        if strength != "TARGET" or not clause_id or str(req_id or "") not in wanted:
+            continue
+        if t_spec is None:
+            continue
+        auto_adj = getattr(t_spec, "auto_adjustable", False) if not isinstance(t_spec, dict) else bool(t_spec.get("auto_adjustable"))
+        active_thr = getattr(t_spec, "active_threshold", None) if not isinstance(t_spec, dict) else t_spec.get("active_threshold")
+        if auto_adj or active_thr is not None:
+            return f"{clause_id}.active_threshold"
+    return None
+
+
+def _deterministic_seam_scenario(
+    *,
+    seam_id: str,
+    checkpoint_id: str,
+    req_ids: List[str],
+    title: str,
+    state_events: StateEventsContract,
+    threshold_ref: Optional[str] = None,
+) -> Optional[SeamScenarioSpec]:
+    """Build a non-tautological ``seam_scenario/v1`` strictly from declared contract symbols."""
+    if len(req_ids) < 2:
+        return None
+    req_set = set(req_ids)
+    inputs = [i.id for i in state_events.inputs if getattr(i, "req_id", None) in req_set]
+    events = [
+        e.id
+        for e in state_events.events
+        if (getattr(e, "owner_req", None) or getattr(e, "req_id", None)) in req_set
+    ]
+    if not inputs:
+        inputs = [i.id for i in state_events.inputs]
+    if not events:
+        events = [e.id for e in state_events.events]
+    if not inputs or not events:
+        return None
+    steps = [
+        ScenarioStep(frame=idx, actions=[{"input": inp}])
+        for idx, inp in enumerate(inputs[:4], start=1)
+    ]
+    exp_events = list(dict.fromkeys(events[:2]))
+    spec = SeamScenarioSpec(
+        schema_version=SEAM_SCENARIO_SCHEMA_VERSION,
+        scenario_id=f"{seam_id}-S01",
+        checkpoint_id=checkpoint_id,
+        req_ids=req_ids,
+        covers=[seam_id],
+        title=title or f"{seam_id} 跨模块联合回放",
+        initial_state={},
+        steps=steps,
+        expect=ScenarioExpect(final_state={}, events_include=exp_events, events_exclude=[]),
+        threshold_ref=threshold_ref,
+    )
+    if _seam_scenario_tautology_reason(spec):
+        return None
+    return spec
+
+
+def _author_one_seam_scenario_via_llm(
+    *,
+    seam_id: str,
+    checkpoint_id: str,
+    req_ids: List[str],
+    rule_text: str,
+    state_events: StateEventsContract,
+    threshold_ref: Optional[str],
+    qa_config: Dict[str, Any],
+) -> Optional[SeamScenarioSpec]:
+    """Ask ROLE_QA_INTEG to author one non-tautological ``seam_scenario/v1`` JSON."""
+    api_base = str(qa_config.get("api_base") or "").rstrip("/")
+    model = str(qa_config.get("model") or "").strip()
+    api_key_env = str(qa_config.get("api_key_env") or "OPENAI_API_KEY").strip()
+    api_key = str(qa_config.get("api_key") or os.environ.get(api_key_env, "")).strip()
+    if not api_base or not model:
+        return None
+    declared_inputs = sorted({i.id for i in state_events.inputs})
+    declared_states = sorted({s.id for s in state_events.states})
+    declared_events = sorted({e.id for e in state_events.events})
+    sys_prompt = (
+        "你是独立 QA 场景作者（ROLE_QA_INTEG）。请为跨系统交互规则编写 1 个非恒真的 "
+        "seam_scenario/v1 JSON 对象，严禁硬编码可变阈值数值，严禁只用 inject_event 回显断言。"
+    )
+    user_payload = {
+        "seam_id": seam_id,
+        "checkpoint_id": checkpoint_id,
+        "req_ids": req_ids,
+        "rule": rule_text,
+        "threshold_ref": threshold_ref,
+        "declared_inputs": declared_inputs,
+        "declared_states": declared_states,
+        "declared_events": declared_events,
+    }
+    body = json.dumps(
+        {
+            "model": model,
+            "temperature": 0.1,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+            ],
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    timeout = clamp_http_timeout(qa_config.get("timeout_sec"), default=60.0)
+    req = urllib.request.Request(f"{api_base}/chat/completions", data=body, headers=headers, method="POST")
+    sem = get_local_gateway_semaphore() if is_loopback_url(api_base) else nullcontext()
+    try:
+        with sem:
+            with open_http_request(req, timeout=timeout) as resp:
+                raw_resp = json.loads(resp.read().decode("utf-8"))
+        content = raw_resp["choices"][0]["message"]["content"]
+        parsed = extract_json_object(content)
+        if not isinstance(parsed, dict):
+            return None
+        parsed["schema_version"] = SEAM_SCENARIO_SCHEMA_VERSION
+        parsed["checkpoint_id"] = checkpoint_id
+        parsed["req_ids"] = req_ids
+        parsed["covers"] = [seam_id]
+        parsed.setdefault("scenario_id", f"{seam_id}-S01")
+        if threshold_ref:
+            # Force symbolic threshold_ref rather than LLM-hardcoded mutable threshold.
+            parsed["threshold_ref"] = threshold_ref
+        spec = SeamScenarioSpec.model_validate(parsed)
+        if _seam_scenario_tautology_reason(spec):
+            return None
+        return spec
+    except Exception as exc:
+        logger.warning("ROLE_QA_INTEG 接缝场景编写失败 [%s]，将尝试确定性回退: %s", seam_id, exc)
+        return None
+
+
+def author_seam_scenarios_for_matrix(
+    workdir: Path,
+    bundle: HandoffBundle,
+    contract: Any,
+    state_events: StateEventsContract,
+    *,
+    checkpoint_id: str = "XINTEG-REPLAY-01",
+    qa_config: Optional[Dict[str, Any]] = None,
+    is_mock_mode: bool = False,
+) -> Dict[str, List[str]]:
+    """Author ``seam_scenario/v1`` YAML files for ``system_interaction_matrix`` clauses (A1).
+
+    Writes under ``game/tests/scenarios/seams/<checkpoint_id>/<slug>.yaml`` (``scenario_managed``),
+    uses symbolic ``threshold_ref`` (never hardcoding mutable ``active_threshold``), rejects
+    tautologies, and skips clauses for which no valid cross-module assertion can be constructed.
+    Returns mapping ``{seam_id: [rel_path, ...]}``.
+    """
+    workdir = Path(workdir).resolve()
+    seam_clauses = getattr(contract, "seam_clauses", None)
+    if seam_clauses is None and isinstance(contract, dict):
+        seam_clauses = contract.get("seam_clauses") or []
+
+    out: Dict[str, List[str]] = {}
+    out_dir_rel = get_seam_scenario_dir(checkpoint_id)
+    out_dir = workdir / out_dir_rel
+
+    for sc in seam_clauses or []:
+        tier = getattr(sc, "seam_tier", None) if not isinstance(sc, dict) else sc.get("seam_tier")
+        if tier != "replay_scenario":
+            continue
+        seam_id = str((getattr(sc, "seam_id", None) if not isinstance(sc, dict) else sc.get("seam_id")) or "").strip()
+        req_ids = [
+            str(x).strip()
+            for x in ((getattr(sc, "source_req_ids", None) if not isinstance(sc, dict) else sc.get("source_req_ids")) or [])
+            if str(x).strip()
+        ]
+        rule_text = str((getattr(sc, "observable_statement", None) if not isinstance(sc, dict) else sc.get("observable_statement")) or "")
+        if not seam_id or len(req_ids) < 2:
+            continue
+
+        threshold_ref = _pick_threshold_ref_for_seam(contract, req_ids)
+        spec: Optional[SeamScenarioSpec] = None
+        if qa_config and not is_mock_mode:
+            spec = _author_one_seam_scenario_via_llm(
+                seam_id=seam_id,
+                checkpoint_id=checkpoint_id,
+                req_ids=req_ids,
+                rule_text=rule_text,
+                state_events=state_events,
+                threshold_ref=threshold_ref,
+                qa_config=qa_config,
+            )
+        if spec is None:
+            spec = _deterministic_seam_scenario(
+                seam_id=seam_id,
+                checkpoint_id=checkpoint_id,
+                req_ids=req_ids,
+                title=rule_text,
+                state_events=state_events,
+                threshold_ref=threshold_ref,
+            )
+        if spec is None:
+            continue
+
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", seam_id).strip("_").lower()
+        target = out_dir / f"{slug}.yaml"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"schema_version": SEAM_SCENARIO_SCHEMA_VERSION, "scenarios": [spec.model_dump(mode="json")]}
+        target.write_text(
+            yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),
+            encoding="utf-8",
+            newline="\n",
+        )
+        out[seam_id] = [target.relative_to(workdir).as_posix()]
+    return out

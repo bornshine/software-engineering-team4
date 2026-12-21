@@ -6,6 +6,7 @@ import subprocess
 
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import ERR_GIT_ERROR, ERR_TOTAL_QA_FINAL_NOT_PASSED, IntegrationError
+from se_contracts.write_scope import is_seam_scenario_path
 
 from .total_verify import _blob_digest, _git_bytes, head_tree, run_git
 
@@ -192,10 +193,10 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
         elif path in {"game/tools/scenario_replay.gd", "game/tools/scenario_replay.mjs"}:
             # Authoritative replay harness injected by the engine plugin.
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
-        elif contract and path in (contract.scenario_files or {}):
-            # Approved scenario files are authored by the scenario process,
-            # not the producing group; their digest is bound by the release
-            # contract (verify_scenario_binding above).
+        elif contract and (path in (contract.scenario_files or {}) or (is_seam_scenario_path(path) and path in (contract.scenario_files or {}))):
+            # Approved scenario files (incl. game/tests/scenarios/seams/*) are authored by
+            # the scenario process, not the producing group; their digest is bound by the
+            # release contract (verify_scenario_binding above).
             change.update(writer="scenario_managed", declared_base_sha256=change["before_sha256"])
         elif "/.godot/" in f"/{path}" or path.startswith(".godot/") or path.endswith((".import",".uid")):
             # Godot editor/build 生成目录（.godot/.gdignore 等）非生产者内容，

@@ -58,6 +58,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
+from se_contracts.seam_governance import (
+    ERR_SEAM_RECEIPTS_MISSING_OR_FAILED,
+    ERR_SEAM_REWORK_LIMIT_REACHED,
+    SeamReceiptStatus,
+    compute_runner_env_digest,
+)
 from se_contracts.contracts_builder import build_asset_schemas_contract, build_state_events_contract
 from se_contracts.git_sandbox import GitSandbox
 from se_contracts.hashing import stable_json_sha256
@@ -73,6 +79,9 @@ from se_contracts.integration import (
     ERR_TOTAL_STATE_CONFLICT,
     ERR_WORKTREE_CREATE,
     EVENT_QA_FINAL_COMPLETED,
+    EVENT_SEAM_REWORK_LIMIT,
+    EVENT_SEAM_VERIFY_FAILED,
+    EVENT_SEAM_VERIFY_PASSED,
     EVENT_TOTAL_ACCEPTED,
     EVENT_TOTAL_COMPLETION_DECLARED,
     EVENT_TOTAL_MERGE_REJECTED,
@@ -113,6 +122,11 @@ from se_contracts.schemas import (
     SessionState,
     StateEventsContract,
     TaskKind,
+)
+from se_contracts.seam_runner import (
+    pack_tree_archive,
+    run_seam_checkpoint,
+    seam_runner_code_digest,
 )
 
 from .total_adapter import (
@@ -468,6 +482,9 @@ class TotalMerger:
         require_published_plan=False,
         check_config_provider=None,
         machine_failure_retries=1,
+        max_seam_rework_attempts=2,
+        seam_env_provider=None,
+        seam_build_smoke_runner=None,
     ) -> None:
         self.state_root = Path(state_root).resolve()
         self.state_root.mkdir(parents=True, exist_ok=True)
@@ -489,6 +506,9 @@ class TotalMerger:
         # run_merge 内重试；默认 1 次额外尝试，耗尽仍抛机器失败、包保持
         # QUEUED 可由运营再次 receive 重触发。设 0 关闭。
         self.machine_failure_retries = max(0, int(machine_failure_retries))
+        self.max_seam_rework_attempts = max(1, int(max_seam_rework_attempts))
+        self.seam_env_provider = seam_env_provider
+        self.seam_build_smoke_runner = seam_build_smoke_runner
         # Manager only supplies connector generation / contracts / build-smoke;
         # its workspace layout is not used (GitSandbox binds the repo directly).
         self._manager = WorkspaceManager(
@@ -1664,6 +1684,12 @@ class TotalMerger:
                 ERR_TOTAL_STATE_CONFLICT, "包没有已验证的候选提交，不能快进。",
                 {"group_id": row["group_id"]},
             )
+        # Phase 1 (v2.4 R5-2): persist promotion_pending intent BEFORE Git fast-forward.
+        if not row.get("promotion_pending"):
+            row = self.store.update_package(
+                project_id, spec_version, row["group_id"], row["package_sha256"],
+                promotion_pending=True,
+            )
         git = self._git(project_id, spec_version)
         try:
             publish_candidate(
@@ -1791,12 +1817,46 @@ class TotalMerger:
                 else:
                     extra.pop("merge_audit_receipt", None)
                     extra["delegation"].update(receipt_status="not_generated", receipt_error=detail)
-        row = self.store.update_package(
-            project_id, spec_version, row["group_id"], row["package_sha256"],
-            status=TotalPackageStatus.MERGED.value, promotion_pending=False,
-            receipt={**receipt.model_dump(mode="json"), **extra}, failure=None,
+        # Phase 3 (v2.4 R5-2): single SQLite transaction marks MERGED, clears
+        # promotion_pending, updates head, supersedes ALL old-head seam rows,
+        # and creates PENDING rows for ready checkpoints on the new head.
+        new_head_commit: Optional[str] = None
+        new_head_tree: Optional[str] = None
+        if (git.repo_dir / ".git").exists():
+            try:
+                new_head_commit = main_head(git)
+                new_head_tree = head_tree(git, new_head_commit)
+            except IntegrationError:
+                new_head_commit = row.get("candidate_commit")
+                new_head_tree = row.get("candidate_tree")
+        seam_ctx = self._seam_plan_context(project_id, spec_version)
+        ready_checkpoints: List[Dict[str, Any]] = []
+        group_revisions: Dict[str, int] = {}
+        basis_sha: Optional[str] = None
+        runner_env_digest: Optional[str] = None
+        if seam_ctx is not None:
+            basis_sha = seam_ctx["basis_sha256"]
+            runner_env_digest = seam_ctx["runner_env_digest"]
+            ready_checkpoints, group_revisions = self._ready_seam_checkpoints(
+                project_id,
+                spec_version,
+                seam_ctx["checkpoints"],
+                include_merged_group=row["group_id"],
+            )
+        committed = self.store.commit_package_merge_and_seams(
+            project_id,
+            spec_version,
+            row["group_id"],
+            row["package_sha256"],
+            receipt={**receipt.model_dump(mode="json"), **extra},
+            new_head_commit=new_head_commit,
+            new_head_tree=new_head_tree,
+            acceptance_basis_sha256=basis_sha,
+            runner_env_digest=runner_env_digest,
+            ready_checkpoints=ready_checkpoints,
+            group_revisions=group_revisions,
         )
-        self._sync_head(project_id, spec_version)
+        row = committed["package"]
         if plan_groups is None:
             plan_groups = (row.get("payload") or {}).get("plan_groups")
         bookkeeping = self._after_merge_bookkeeping(
@@ -1814,8 +1874,24 @@ class TotalMerger:
             {"group_id": row["group_id"], "package_sha256": row["package_sha256"],
              "candidate_commit": row.get("candidate_commit"), "merged_at": merged_at,
              "approved_by": approved_by, "dirty_groups": bookkeeping["dirty_groups"],
-             "delegation_receipt": bool(extra.get("merge_audit_receipt"))},
+             "delegation_receipt": bool(extra.get("merge_audit_receipt")),
+             "superseded_seam_receipts": committed["superseded_seam_receipts"],
+             "pending_seam_checkpoints": committed["pending_checkpoints"]},
         )
+        if seam_ctx is not None and committed["pending_checkpoints"]:
+            try:
+                payload = row.get("payload") or {}
+                self.run_pending_seams(
+                    project_id,
+                    spec_version,
+                    session=payload.get("session"),
+                    bundle=payload.get("bundle"),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "post-merge seam execution deferred (%s/%s): %s",
+                    project_id, spec_version, exc,
+                )
         return receipt
 
     def approve_merge(
@@ -2057,13 +2133,66 @@ class TotalMerger:
         merged_count = sum(
             1 for r in latest.values() if r["status"] == TotalPackageStatus.MERGED.value
         )
+        # v2.4 R3-3 / R5-2: verify independent seam ledger for current head & runner_env_digest.
+        seam_ctx = self._seam_plan_context(project_id, spec_version)
+        if seam_ctx is not None:
+            required_cps = [
+                cp for cp in seam_ctx["checkpoints"]
+                if isinstance(cp, dict) and cp.get("required", True) is not False
+            ]
+            if required_cps:
+                integ = self.store.get_integration(project_id, spec_version) or {}
+                cur_tree = str(integ.get("head_tree") or "")
+                missing_or_failed: List[str] = []
+                limit_reached: List[str] = []
+                for cp in required_cps:
+                    cp_id = str(cp.get("checkpoint_id") or "")
+                    rec = self.store.get_seam_receipt(
+                        project_id,
+                        spec_version,
+                        cp_id,
+                        cur_tree,
+                        seam_ctx["basis_sha256"],
+                        seam_ctx["runner_env_digest"],
+                    ) if cur_tree else None
+                    if rec is not None and rec.get("status") == SeamReceiptStatus.PASS.value:
+                        continue
+                    missing_or_failed.append(cp_id)
+                    if rec is not None and rec.get("status") == SeamReceiptStatus.FAILED.value:
+                        prior_failed = self.store.seam_rework_attempts(
+                            project_id, spec_version, cp_id, seam_ctx["basis_sha256"]
+                        )
+                        if prior_failed >= self.max_seam_rework_attempts:
+                            limit_reached.append(cp_id)
+                if limit_reached:
+                    blockers["SEAM_REWORK_LIMIT_REACHED"] = sorted(limit_reached)
+                elif missing_or_failed:
+                    blockers["SEAM_RECEIPTS_MISSING_OR_FAILED"] = sorted(missing_or_failed)
         return blockers, missing, merged_count
 
     def _raise_if_blocked(self, project_id: str, spec_version: str, action: str) -> None:
         blockers, missing, merged_count = self._completion_blockers(project_id, spec_version)
         dirty = blockers.get(TotalPackageStatus.DIRTY.value) or []
-        other = {k: v for k, v in blockers.items() if k != TotalPackageStatus.DIRTY.value}
-        if dirty and not other and not missing:
+        seam_limit = blockers.get("SEAM_REWORK_LIMIT_REACHED") or []
+        seam_missing = blockers.get("SEAM_RECEIPTS_MISSING_OR_FAILED") or []
+        other = {
+            k: v
+            for k, v in blockers.items()
+            if k not in (TotalPackageStatus.DIRTY.value, "SEAM_REWORK_LIMIT_REACHED", "SEAM_RECEIPTS_MISSING_OR_FAILED")
+        }
+        if seam_limit and not other and not dirty and not missing:
+            raise IntegrationError(
+                ERR_SEAM_REWORK_LIMIT_REACHED,
+                f"{action} 前置不满足：接缝检查点连续返工达上限 {seam_limit}，请人工升级或导出 change_request/v2。",
+                {"blocking_checkpoints": seam_limit, "blockers": blockers},
+            )
+        if seam_missing and not other and not dirty and not missing:
+            raise IntegrationError(
+                ERR_SEAM_RECEIPTS_MISSING_OR_FAILED,
+                f"{action} 前置不满足：当前 head 缺少必需的接缝 PASS 回执 {seam_missing}。",
+                {"blocking_checkpoints": seam_missing, "blockers": blockers},
+            )
+        if dirty and not other and not missing and not seam_missing and not seam_limit:
             raise IntegrationError(
                 ERR_TOTAL_DIRTY_PACKAGES,
                 f"{action} 前置不满足：下游组标脏待复验 {dirty}。",
@@ -2523,6 +2652,20 @@ class TotalMerger:
                     project_id, spec_version
                 )
                 dirty = blockers.get(TotalPackageStatus.DIRTY.value) or []
+                seam_limit = blockers.get("SEAM_REWORK_LIMIT_REACHED") or []
+                seam_missing = blockers.get("SEAM_RECEIPTS_MISSING_OR_FAILED") or []
+                if seam_limit and len(blockers) == 1:
+                    raise IntegrationError(
+                        ERR_SEAM_REWORK_LIMIT_REACHED,
+                        f"QA-FINAL 前置不满足：接缝检查点连续返工达上限 {seam_limit}。",
+                        {"blocking_checkpoints": seam_limit, "blockers": blockers},
+                    )
+                if seam_missing and len(blockers) == 1:
+                    raise IntegrationError(
+                        ERR_SEAM_RECEIPTS_MISSING_OR_FAILED,
+                        f"QA-FINAL 前置不满足：当前 head 缺少必需的接缝 PASS 回执 {seam_missing}。",
+                        {"blocking_checkpoints": seam_missing, "blockers": blockers},
+                    )
                 if dirty and len(blockers) == 1:
                     raise IntegrationError(
                         ERR_TOTAL_DIRTY_PACKAGES,
@@ -3020,6 +3163,19 @@ class TotalMerger:
             commit = commits.get((package.get("group_id"), package.get("package_sha256")))
             if commit:
                 package["candidate_commit"] = commit
+        tree_archive_ref: Optional[str] = None
+        tree_archive_sha256: Optional[str] = None
+        if self.blob_store is not None and head_commit:
+            repo_dir = self.repo_path(project_id, spec_version)
+            if (repo_dir / ".git").exists():
+                try:
+                    tree_archive_ref, tree_archive_sha256 = pack_tree_archive(
+                        repo_dir, head_commit, self.blob_store
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "pack_tree_archive failed (%s/%s): %s", project_id, spec_version, exc
+                    )
         return FinalDelivery(
             project_id=project_id,
             spec_version=spec_version,
@@ -3030,6 +3186,8 @@ class TotalMerger:
             qa_final_report=report,
             package_receipts=receipts,
             release_tag=release_tag,
+            tree_archive_ref=tree_archive_ref,
+            tree_archive_sha256=tree_archive_sha256,
         )
 
     def final_delivery(self, project_id: str, spec_version: str) -> Optional[FinalDelivery]:
@@ -3318,8 +3476,314 @@ class TotalMerger:
                         project_id, spec_version, completion=None,
                         state=TotalIntegrationState.COLLECTING.value,
                     )
+            # v2.4 R5-2: recover pending/missing seams after crash window B
+            # (or after Phase 3 replay in window A).
+            try:
+                self.run_pending_seams(project_id, spec_version, session=sess, bundle=bund)
+            except Exception as exc:
+                logger.warning("reconcile run_pending_seams failed (%s/%s): %s", project_id, spec_version, exc)
             self._maybe_auto_complete(project_id, spec_version)
             return self._snapshot(project_id, spec_version)
+
+    # -- seam verification ledger (v2.4 §4.1, §4.4) -----------------------------------
+
+    def _current_runner_env_digest(
+        self,
+        project_id: str,
+        spec_version: str,
+        basis: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        env: Dict[str, Any] = {}
+        if callable(self.seam_env_provider):
+            try:
+                env = dict(self.seam_env_provider(project_id, spec_version) or {})
+            except Exception as exc:
+                logger.warning("seam_env_provider failed (%s/%s): %s", project_id, spec_version, exc)
+        if not env.get("build_smoke_config_sha256"):
+            reg = (basis or {}).get("check_registry") or {}
+            env["build_smoke_config_sha256"] = str(reg.get("check_config_sha256") or "")
+        engine = str((basis or {}).get("engine") or "html")
+        return compute_runner_env_digest(
+            seam_runner_code_digest=str(env.get("seam_runner_code_digest") or seam_runner_code_digest()),
+            build_smoke_config_sha256=str(env.get("build_smoke_config_sha256") or ""),
+            harness_template_version=str(env.get("harness_template_version") or "harness/v1"),
+            engine_toolchain_version=str(env.get("engine_toolchain_version") or f"{engine}/v1"),
+        )
+
+    def _seam_plan_context(self, project_id: str, spec_version: str) -> Optional[Dict[str, Any]]:
+        plan = self._current_plan(project_id, spec_version)
+        published = plan.get("published_plan")
+        if not isinstance(published, dict):
+            return None
+        acceptance = published.get("acceptance") or {}
+        basis = acceptance.get("acceptance_basis")
+        if not isinstance(basis, dict):
+            return None
+        checkpoints = published.get("seam_checkpoints")
+        if not isinstance(checkpoints, list):
+            checkpoints = basis.get("seam_checkpoints")
+        if not isinstance(checkpoints, list) or not checkpoints:
+            return None
+        basis_sha = str(acceptance.get("acceptance_basis_sha256") or "")
+        if not basis_sha:
+            return None
+        contract_summary = basis.get("seam_contract") or basis.get("acceptance_contract") or {}
+        seam_clauses = list(contract_summary.get("seam_clauses") or [])
+        return {
+            "published_plan": published,
+            "basis": basis,
+            "basis_sha256": basis_sha,
+            "checkpoints": checkpoints,
+            "seam_clauses": seam_clauses,
+            "runner_env_digest": self._current_runner_env_digest(project_id, spec_version, basis),
+        }
+
+    def _ready_seam_checkpoints(
+        self,
+        project_id: str,
+        spec_version: str,
+        checkpoints: Sequence[Dict[str, Any]],
+        *,
+        include_merged_group: Optional[str] = None,
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+        packages = self.store.list_packages(project_id, spec_version)
+        latest = self._latest_by_group(packages)
+        merged_groups = {
+            gid
+            for gid, r in latest.items()
+            if r.get("status") == TotalPackageStatus.MERGED.value
+        }
+        if include_merged_group:
+            merged_groups.add(include_merged_group)
+        revs = {
+            gid: int((r.get("merge_revision") or 0))
+            for gid, r in latest.items()
+            if gid in merged_groups
+        }
+        ready: List[Dict[str, Any]] = []
+        for cp in checkpoints:
+            if not isinstance(cp, dict) or not cp.get("checkpoint_id"):
+                continue
+            triggers = [str(g) for g in (cp.get("trigger_groups") or [])]
+            if not triggers or all(g in merged_groups for g in triggers):
+                ready.append(cp)
+        return ready, revs
+
+    def _latest_session_bundle(
+        self,
+        project_id: str,
+        spec_version: str,
+        session: Any = None,
+        bundle: Any = None,
+    ) -> Tuple[Optional[SessionState], Optional[HandoffBundle]]:
+        sess = _coerce_session(session)
+        bund = _coerce_bundle(bundle)
+        if sess is not None and bund is not None:
+            return sess, bund
+        for pkg in reversed(self.store.list_packages(project_id, spec_version)):
+            payload = pkg.get("payload") or {}
+            if sess is None and payload.get("session") is not None:
+                sess = _coerce_session(payload.get("session"))
+            if bund is None and payload.get("bundle") is not None:
+                bund = _coerce_bundle(payload.get("bundle"))
+            if sess is not None and bund is not None:
+                break
+        return sess, bund
+
+    def _seam_evidence_dir(self, project_id: str, spec_version: str) -> Path:
+        d = self._base_dir(project_id, spec_version) / "seam_evidence"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def list_seam_receipts(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        current_head_only: bool = True,
+    ) -> List[Dict[str, Any]]:
+        integ = self.store.get_integration(project_id, spec_version) or {}
+        if current_head_only:
+            cur_tree = str(integ.get("head_tree") or "")
+            if not cur_tree:
+                return []
+            return self.store.list_seam_receipts(
+                project_id, spec_version, head_tree_sha256=cur_tree
+            )
+        return self.store.list_seam_receipts(project_id, spec_version)
+
+    def run_pending_seams(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        session: Any = None,
+        bundle: Any = None,
+        replay_cmd: Optional[str] = None,
+        force_retry_failed: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Execute pending (or retryable) static seam checkpoints on the current head."""
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        with self._lock_for(project_id, spec_version):
+            seam_ctx = self._seam_plan_context(project_id, spec_version)
+            if seam_ctx is None:
+                return []
+            integ = self.store.get_integration(project_id, spec_version)
+            if not integ or not integ.get("head_commit") or not integ.get("head_tree"):
+                return []
+            cur_commit = str(integ["head_commit"])
+            cur_tree = str(integ["head_tree"])
+            basis_sha = seam_ctx["basis_sha256"]
+            env_digest = seam_ctx["runner_env_digest"]
+            self.store.supersede_old_head_seam_receipts(project_id, spec_version, cur_tree)
+            ready, revs = self._ready_seam_checkpoints(
+                project_id, spec_version, seam_ctx["checkpoints"]
+            )
+            if not ready:
+                return []
+            sess, bund = self._latest_session_bundle(
+                project_id, spec_version, session=session, bundle=bundle
+            )
+            if sess is None or bund is None:
+                return []
+            git = self._git(project_id, spec_version)
+            results: List[Dict[str, Any]] = []
+            # Look for cached build_smoke ONLY on matching head_tree & runner_env_digest.
+            cached_bs: Optional[Dict[str, Any]] = None
+            for pkg in reversed(self.store.list_packages(project_id, spec_version)):
+                if pkg.get("status") != TotalPackageStatus.MERGED.value:
+                    continue
+                rec = pkg.get("receipt") or {}
+                if (
+                    pkg.get("candidate_tree") == cur_tree
+                    and isinstance(rec.get("build_smoke"), dict)
+                    and rec.get("runner_env_digest") == env_digest
+                ):
+                    cached_bs = rec["build_smoke"]
+                    break
+            for cp in ready:
+                cp_id = str(cp.get("checkpoint_id") or "")
+                row, _ = self.store.ensure_seam_receipt_pending(
+                    project_id,
+                    spec_version,
+                    cp_id,
+                    cur_tree,
+                    basis_sha,
+                    env_digest,
+                    head_commit=cur_commit,
+                    group_revisions=revs,
+                    retry_failed=force_retry_failed,
+                )
+                if row["status"] == SeamReceiptStatus.PASS.value:
+                    results.append(row)
+                    continue
+                if row["status"] != SeamReceiptStatus.PENDING.value:
+                    results.append(row)
+                    continue
+                checkout = self._verify_root(project_id, spec_version) / f"seam-{cp_id}-{cur_tree[:8]}"
+                try:
+                    if not git.create_worktree(checkout, cur_commit):
+                        raise IntegrationError(
+                            ERR_WORKTREE_CREATE, f"无法创建接缝校验工作树：{cp_id}", {"checkpoint_id": cp_id}
+                        )
+                    rework_attempt = self.store.seam_rework_attempts(
+                        project_id, spec_version, cp_id, basis_sha, exclude_head_tree_sha256=cur_tree
+                    )
+                    # Stage G2-frozen seam scenarios if present in acceptance_basis/v3.
+                    frozen_files = (
+                        ((seam_ctx["basis"].get("scenario_approval") or {}).get("files")) or {}
+                    )
+                    approved_sc_digests: Optional[Dict[str, str]] = None
+                    if isinstance(frozen_files, dict) and frozen_files:
+                        approved_sc_digests = {}
+                        for cl in seam_ctx["seam_clauses"]:
+                            if cl.get("seam_tier") != "replay_scenario" or cl.get("deferred_reason"):
+                                continue
+                            for raw_rel in cl.get("scenario_paths") or []:
+                                rel = str(raw_rel or "").replace("\\", "/").lstrip("./")
+                                entry = frozen_files.get(rel)
+                                if isinstance(entry, dict) and isinstance(entry.get("content"), str):
+                                    approved_sc_digests[rel] = str(entry.get("sha256") or "")
+                                    dst = checkout / rel
+                                    if not dst.is_file():
+                                        dst.parent.mkdir(parents=True, exist_ok=True)
+                                        dst.write_bytes(entry["content"].encode("utf-8"))
+                    effective_replay_cmd = replay_cmd
+                    if not effective_replay_cmd:
+                        harness = getattr(getattr(sess, "tech_profile", None), "runtime_harness", None) or {}
+                        effective_replay_cmd = str(harness.get("scenario_replay") or "").strip() or None
+                    seam_receipt = run_seam_checkpoint(
+                        checkout,
+                        project_id=project_id,
+                        spec_version=spec_version,
+                        checkpoint=cp,
+                        seam_clauses=seam_ctx["seam_clauses"],
+                        head_commit=cur_commit,
+                        head_tree_sha256=cur_tree,
+                        acceptance_basis_sha256=basis_sha,
+                        runner_env_digest=env_digest,
+                        session=sess,
+                        bundle=bund,
+                        group_revisions=revs,
+                        cached_build_smoke=cached_bs,
+                        build_smoke_runner=self.seam_build_smoke_runner,
+                        approved_scenario_digests=approved_sc_digests,
+                        replay_cmd=effective_replay_cmd,
+                        attempt=int(row.get("attempt") or 1),
+                        rework_attempt=rework_attempt,
+                        run_mode="REAL",
+                    )
+                    receipt_dict = seam_receipt.model_dump(mode="json")
+                    ev_path = self._seam_evidence_dir(project_id, spec_version) / f"{seam_receipt.receipt_id}.json"
+                    ev_path.write_text(
+                        json.dumps(receipt_dict, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                        encoding="utf-8",
+                    )
+                    updated = self.store.record_seam_receipt_result(
+                        project_id,
+                        spec_version,
+                        cp_id,
+                        cur_tree,
+                        basis_sha,
+                        env_digest,
+                        status=seam_receipt.status,
+                        verdict=seam_receipt.verdict or "FAIL",
+                        seam_runner_code_digest=seam_receipt.seam_runner_code_digest,
+                        check_records=[r.model_dump(mode="json") for r in seam_receipt.check_records],
+                        receipt=receipt_dict,
+                        evidence_archive_path=seam_receipt.evidence_archive_path,
+                        verified_at=seam_receipt.verified_at,
+                        group_revisions=revs,
+                        scenario_digests=seam_receipt.scenario_digests,
+                    )
+                    results.append(updated)
+                    if seam_receipt.status == SeamReceiptStatus.PASS:
+                        self._emit(
+                            project_id, spec_version, EVENT_SEAM_VERIFY_PASSED,
+                            {"checkpoint_id": cp_id, "receipt_id": seam_receipt.receipt_id,
+                             "head_tree_sha256": cur_tree, "runner_env_digest": env_digest},
+                        )
+                    else:
+                        self._emit(
+                            project_id, spec_version, EVENT_SEAM_VERIFY_FAILED,
+                            {"checkpoint_id": cp_id, "receipt_id": seam_receipt.receipt_id,
+                             "head_tree_sha256": cur_tree, "runner_env_digest": env_digest,
+                             "rework_attempt": rework_attempt,
+                             "check_records": [r.model_dump(mode="json") for r in seam_receipt.check_records]},
+                        )
+                        total_failed_rounds = self.store.seam_rework_attempts(
+                            project_id, spec_version, cp_id, basis_sha
+                        )
+                        if total_failed_rounds >= self.max_seam_rework_attempts:
+                            self._emit(
+                                project_id, spec_version, EVENT_SEAM_REWORK_LIMIT,
+                                {"checkpoint_id": cp_id, "failed_rounds": total_failed_rounds,
+                                 "max_seam_rework_attempts": self.max_seam_rework_attempts},
+                            )
+                finally:
+                    git.remove_worktree(checkout)
+            return results
 
     # -- projections / queries ---------------------------------------------------------------
 
@@ -3389,6 +3853,11 @@ class TotalMerger:
             TotalIntegrationState.RELEASED.value,
         ):
             delivery = self.final_delivery(project_id, spec_version)
+        cur_tree = str(row.get("head_tree") or "")
+        seam_receipts = (
+            self.store.list_seam_receipts(project_id, spec_version, head_tree_sha256=cur_tree)
+            if cur_tree else []
+        )
         return IntegrationSnapshot(
             state=TotalIntegrationState(row.get("state") or "COLLECTING"),
             rework_generation=self._rework_generation(row),
@@ -3402,6 +3871,7 @@ class TotalMerger:
             completion=completion,
             qa_final=qa_summary,
             final_delivery=delivery,
+            seam_receipts=seam_receipts,
         )
 
     def snapshot_projection(self, project_id: str, spec_version: str) -> Dict[str, Any]:
