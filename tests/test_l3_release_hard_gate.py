@@ -27,13 +27,22 @@ from execution_plane.release_evidence import (
     verify_release_history,
     verify_scenario_binding,
 )
-from execution_plane.total_merger import TotalMerger
+from execution_plane.total_merger import (
+    TotalMerger,
+    _backfill_exception_is_machine_failure,
+    _backfill_outcome_is_machine_failure,
+)
 from execution_plane.total_verify import approved_scenario_scope, ensure_bundle, ensure_session, ensure_task, head_tree, main_head, run_git
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
 from se_contracts.release_plan import approved_scenario_files, publish_plan, require_frozen_context, stage_approved_scenarios, validate_published_plan
 from se_contracts.schemas import SessionState
 from se_contracts.scenario_runner import author_scenarios_for_sys
-from se_contracts.integration import ERR_TOTAL_STATE_CONFLICT, IntegrationError, QaFinalReport
+from se_contracts.integration import (
+    ERR_TOTAL_STATE_CONFLICT,
+    IntegrationError,
+    PackageFailure,
+    QaFinalReport,
+)
 
 
 PROJECT = "release-fixture"
@@ -324,6 +333,88 @@ class ReleaseHistoryTest(unittest.TestCase):
         self.assertEqual(stored["receipt"]["release_receipt"]["origin"], "audit_backfill")
         self.assertEqual(stored["receipt"]["release_receipt"]["audit_id"], "backfill-approval")
         self.merger._release_gate(PROJECT, SPEC, self.git, commit)
+
+    def test_audit_backfill_original_authorization_after_redispatch(self):
+        # 组在计划迁移后被重派单（新 authorization/revision/graph）时，
+        # 旧提交的原授权与当前 manifest 必然不同；回填须按合流当时证据链
+        # （superseded 图链 + 委托回执 + 原生回执）核验原授权，而不是
+        # 要求原授权等于当前派单。未被契约承认的旧 graph 仍拒绝。
+        session, bundle = self._freeze_plan()
+        row, sha = self._commit_package("BOOT", "first")
+        commit = row["candidate_commit"]
+        old_graph = "d" * 64
+        old_manifest = {"authorization_id": "old-authorization", "revision_seq": 1,
+                        "graph_sha256": old_graph}
+        old_auth = {**old_manifest, "manifest_sha256": stable_json_sha256(old_manifest)}
+        payload = row["payload"]
+        payload["session"] = session.model_dump(mode="json")
+        payload["bundle"] = bundle.model_dump(mode="json")
+        payload["group_entry"] = {
+            "group_id": "BOOT", "task_ids": ["TECH-BOOT"],
+            "release_authorization": old_auth,
+            "v6": {"authorization_id": "old-authorization", "revision_seq": 1,
+                   "artifact_manifest_sha256": old_auth["manifest_sha256"],
+                   "task_ids": ["TECH-BOOT"],
+                   "delegation": {"effective_mode": "delegated",
+                                  "target_branch": "new-SE"}},
+        }
+        checks = [{"name": "fixture-check", "status": "PASS",
+                   "evidence_ref": "total-verify:fixture"}]
+        verification_evidence = {"checks": checks}
+        delegated = {
+            "schema_version": "merge-audit-receipt/v1",
+            "candidate_id": row["candidate_id"], "group_id": "BOOT",
+            "authorization_id": "old-authorization", "revision_seq": 1,
+            "integration_base": row["integration_base"],
+            "git_commit_sha": commit, "git_tree_sha": row["candidate_tree"],
+            "target_branch": "new-SE", "merged_by": "execution@local",
+            "merged_at": "2026-12-20T00:00:00Z", "task_ids": ["TECH-BOOT"],
+            "verification_summary": {"total": 1, "passed": 1, "failed": 0,
+                                     "skipped": 0, "checks": checks},
+            "evidence_sha256": stable_json_sha256(verification_evidence),
+            "artifact_manifest_sha256": old_auth["manifest_sha256"],
+        }
+        native = dict(row["receipt"]["release_receipt"])
+        native["authorization"] = old_auth
+        native.pop("receipt_sha256", None)
+        native["receipt_sha256"] = stable_json_sha256(native)
+        original = {"verification_mode": "real", "tree_files": {PATH: sha},
+                    "release_receipt": native,
+                    "merge_audit_receipt": delegated,
+                    "verification_evidence": verification_evidence}
+        self.merger.store.update_package(PROJECT, SPEC, "BOOT", row["package_sha256"],
+                                         payload=payload, receipt=original)
+        # 当前派单已是新授权（重派单），与原授权不同。
+        new_manifest = {"authorization_id": "new-authorization", "revision_seq": 7,
+                        "graph_sha256": self.plan["graph_sha256"]}
+        self.plan["dispatched"] = {"BOOT": {"manifest": new_manifest}}
+        self.merger.release_contracts[0]["audit_backfill"] = {commit: "backfill-approval"}
+        # 旧 graph 未进运营承认的 superseded 链：拒绝。
+        contract = self.merger._release_contract(PROJECT, SPEC)
+        with self.assertRaises(IntegrationError) as error:
+            self.merger._backfill_release_receipts(
+                PROJECT, SPEC, contract, session, bundle, {"model": "fixture"})
+        self.assertEqual(error.exception.evidence["reason"],
+                         "backfill_authorization_unverifiable")
+        # 承认 superseded 链后，按原证据链核验通过并复验重建回执，
+        # 回执保留原授权（不冒充当前派单授权）。
+        self.merger.release_contracts[0]["superseded_plan_sha256s"] = [old_graph]
+        contract = self.merger._release_contract(PROJECT, SPEC)
+        verified = SimpleNamespace(
+            verdict="TECH_ACCEPTED", verification_mode="real", candidate_commit=commit,
+            l1_reports={"TECH-BOOT": {"passed": True}},
+            l2_reports={"TECH-BOOT": {"decision": "PASS"}},
+            verification=[{"check_id": "fixture-recheck", "result": "PASS"}])
+        with patch("execution_plane.total_merger.verify_package",
+                   return_value=verified) as reverify:
+            self.merger._backfill_release_receipts(
+                PROJECT, SPEC, contract, session, bundle, {"model": "fixture"})
+            reverify.assert_called_once()
+        stored = self.merger.store.get_package(PROJECT, SPEC, "BOOT", row["package_sha256"])
+        proof = stored["receipt"]["release_receipt"]
+        self.assertEqual(proof["origin"], "audit_backfill")
+        self.assertEqual(proof["authorization"], old_auth)
+        self.assertEqual(stored["receipt"]["backfill_original_authorization"], old_auth)
 
     def test_approved_plan_drift_or_unsupported_engine_is_rejected(self):
         self._commit_package("BOOT", "first")
@@ -731,6 +822,44 @@ class TestApprovedScenarioScope(unittest.TestCase):
                 staged, ["game/tests/scenarios/sys-001/index.yaml"])
             self.assertFalse(
                 (workdir / "game/tests/scenarios/sys-002/index.yaml").exists())
+
+
+class BackfillRetryClassificationTest(unittest.TestCase):
+    """audit_backfill 重试只认结构化机器失败；语义 REJECTED 不重试，
+    failure 文本含 502/429 等数字子串（哈希/数值）不得误判传输类。"""
+
+    def test_semantic_rejection_with_digit_substrings_not_retried(self):
+        outcome = SimpleNamespace(
+            verdict="TECH_REJECTED",
+            failure=PackageFailure(
+                code="E8_L2_QA_FAILED",
+                detail="L2 QA 判定失败：door_progress 增量 0.502 与哈希 a429b502 不符",
+                evidence={"l2_failures": ["[SYS-002] 推进量 0.5/0.25/0.125 硬编码"]},
+            ),
+        )
+        self.assertFalse(_backfill_outcome_is_machine_failure(outcome))
+
+    def test_machine_outcome_retried(self):
+        for failure in (
+            PackageFailure(code="E8_L2_QA_MODEL_FAILED", detail="qa transport"),
+            PackageFailure(code="E8_L2_QA_FAILED", detail="x",
+                           evidence={"verdict": "NO_VERDICT"}),
+            PackageFailure(code="E8_L2_QA_FAILED", detail="x",
+                           retryable=True, machine_failure=True),
+        ):
+            outcome = SimpleNamespace(verdict="TECH_REJECTED", failure=failure)
+            self.assertTrue(_backfill_outcome_is_machine_failure(outcome), failure)
+
+    def test_exception_classification_is_structural(self):
+        self.assertTrue(_backfill_exception_is_machine_failure(
+            IntegrationError("E8_L2_QA_MODEL_FAILED", "transport")))
+        self.assertTrue(_backfill_exception_is_machine_failure(ConnectionError("reset")))
+        self.assertTrue(_backfill_exception_is_machine_failure(TimeoutError()))
+        # 语义异常文本含数字子串不算传输类。
+        self.assertFalse(_backfill_exception_is_machine_failure(
+            RuntimeError("candidate 502429 rejected: door_progress 0.502")))
+        self.assertFalse(_backfill_exception_is_machine_failure(
+            IntegrationError(ERR_TOTAL_STATE_CONFLICT, "state conflict 429")))
 
 
 if __name__ == "__main__":

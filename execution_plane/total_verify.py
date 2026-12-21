@@ -846,6 +846,7 @@ def run_l2_group_reviews(
     is_mock_mode: bool,
     qa_config: Optional[Dict[str, Any]],
     extra_review_files: Optional[List[str]] = None,
+    approved_scenarios: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Independent QA per delivered task (migrated from e8_receiver).
 
@@ -879,6 +880,9 @@ def run_l2_group_reviews(
                 changed_files=t_files,
                 is_mock_mode=is_mock_mode,
                 qa_config=qa_config or {},
+                # 批准冻结场景集在场时，se_drive 覆盖缺口不归责生产者
+                # （L2 程序化复核据此 + 确定性回放通过剔除该类 clause）。
+                approved_scenarios_frozen=bool(approved_scenarios),
             )
         except Exception as exc:
             if isinstance(exc, OrchestratorError):
@@ -906,9 +910,16 @@ def run_l2_group_reviews(
             continue
         l2_reports[tid] = l2_rep.model_dump(mode="json")
         if l2_rep.decision != "PASS":
-            if not l2_rep.findings:
+            # 只把 result=FAIL 的 finding 计为 failure（与 e8_receiver 同口径）。
+            # grounding 复核把全部 clause 被反驳的 finding 转 PASS、evidence
+            # 留剔除记录作审计；若不按 result 过滤，剔除记录本身会被当成
+            # l2_failure 误杀整组（2026-12-21 TG-M05 SYS-002 现场）。
+            failed_findings = [f for f in l2_rep.findings if f.result == "FAIL"]
+            if not failed_findings:
+                # decision=FAIL 却无 FAIL finding（模型判定不一致）：仍记一条
+                # 通用 failure，不放行假绿。
                 l2_failures.append(f"[{tid}] L2 QA 判定失败：{l2_rep.notes or l2_rep.decision}")
-            for finding in l2_rep.findings:
+            for finding in failed_findings:
                 if finding.defect_type == "REQUIREMENT_DEFECT" or getattr(finding, "category", None) == "REQUIREMENT_DEFECT":
                     req_defect_findings.append(
                         {"task_id": tid, "finding": finding.model_dump(mode="json")}
@@ -1424,6 +1435,7 @@ def _verify_in_worktree(
         session, bundle, group_entry, artifacts, workdir, outcome.l1_reports,
         is_mock_mode=is_mock, qa_config=qa_config,
         extra_review_files=review_extra_files,
+        approved_scenarios=approved_scenarios,
     )
     outcome.l2_reports = l2_review["reports"]
     outcome.requirement_defects = l2_review["requirement_defects"]

@@ -15,6 +15,7 @@ from se_contracts.deliverable_specs import (
     HTML5_SKELETON_MARKERS,
     HTML5_TEMPLATE_MARKERS,
     PLACEHOLDER_SCRIPT_RE,
+    engine_requires_package_json,
     validate_package_json_scripts,
     validate_tech_substantive_outputs,
 )
@@ -79,7 +80,9 @@ def audit_deliverable(session: SessionState, workdir: Path) -> Dict[str, Any]:
     if pkg_info.get("package_json"):
         checks["scripts"] = pkg_info.get("scripts") or {}
         errors.extend(script_errs)
-    else:
+    elif engine_requires_package_json(engine_id):
+        # Godot 等引擎骨架不含 package.json（SSOT required_files），
+        # 构建/冒烟走 runtime_harness 的引擎命令，不在此误杀。
         errors.append("缺少 game/package.json，无法执行真实构建与冒烟。")
 
     harness = getattr(profile, "runtime_harness", None) or {}

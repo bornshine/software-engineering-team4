@@ -285,6 +285,55 @@ def is_qa_transport_error(error: Any) -> bool:
     return bool(re.search(r"\bhttp 5\d\d\b", haystack))
 
 
+def _backfill_outcome_is_machine_failure(outcome: Any) -> bool:
+    """audit_backfill 复验 outcome 是否机器类失败（NO_VERDICT/传输），可重试。
+
+    只认结构化信号：failure.code 在 MACHINE_FAILURE_CODES 内、failure
+    标记 machine_failure/retryable、或 evidence 明示 verdict=NO_VERDICT。
+    语义 TECH_REJECTED 一律不重试——其 failure 文本含哈希/数值子串
+    （如 502/429）曾被旧 transportish 文本匹配误判，连重试 5 次白烧
+    真 API 且拆掉已激活组（2026-12-21 resume3b 现场）。
+    """
+    failure = getattr(outcome, "failure", None)
+    if failure is None:
+        return False
+    if isinstance(failure, dict):
+        code = str(failure.get("code") or "")
+        evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+        return bool(
+            code in MACHINE_FAILURE_CODES
+            or failure.get("machine_failure")
+            or failure.get("retryable")
+            or str(evidence.get("verdict") or "").upper() == QA_VERDICT_NO_VERDICT
+        )
+    evidence = getattr(failure, "evidence", None)
+    evidence = evidence if isinstance(evidence, dict) else {}
+    return bool(
+        str(getattr(failure, "code", "") or "") in MACHINE_FAILURE_CODES
+        or getattr(failure, "machine_failure", False)
+        or getattr(failure, "retryable", False)
+        or str(evidence.get("verdict") or "").upper() == QA_VERDICT_NO_VERDICT
+    )
+
+
+def _backfill_exception_is_machine_failure(exc: BaseException) -> bool:
+    """audit_backfill 复验抛出的异常是否机器类失败（NO_VERDICT/传输）。
+
+    verify_package 对机器失败抛 IntegrationError（code 在
+    MACHINE_FAILURE_CODES）；QA 模型传输失败经 OrchestratorError
+    ERR_L2_QA_MODEL_FAILED + is_qa_transport_error 结构化判定；
+    原生连接/超时异常按类型判定。禁止再对异常文本做数字子串匹配。
+    """
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    code = str(getattr(exc, "code", "") or "")
+    if code in MACHINE_FAILURE_CODES:
+        return True
+    if code == "ERR_L2_QA_MODEL_FAILED":
+        return is_qa_transport_error(exc)
+    return False
+
+
 def qa_final_verdict(
     *, passed: bool, blocking_reasons: Sequence[str],
     release_gate_error: Optional[Dict[str, Any]] = None,
@@ -2076,23 +2125,85 @@ class TotalMerger:
                         "graph_sha256": current_manifest.get("graph_sha256"),
                         "manifest_sha256": stable_json_sha256(current_manifest),
                     }
+            # 原授权核验两条等价路径：
+            # 1) 组未重派单：原授权 manifest 与当前派单 manifest 摘要一致；
+            # 2) 组已重派单（计划迁移后新 authorization/revision/graph）：
+            #    当前 manifest 必然与原授权不同，改按合流当时留下的证据链
+            #    核验原授权——graph 须在运营契约承认的 superseded 链内
+            #    （与 build_candidate_receipt 同一口径）、任务范围与当前
+            #    published_plan 逐项一致、v6 上下文与原授权一致，且在场的
+            #    委托合流回执/原生发布回执须全部按原授权校验通过（至少
+            #    一件在场）。任一在场证据校验失败即不可核验，不跳过。
+            matches_current = bool(
+                current_manifest and authorization
+                and authorization.get("manifest_sha256") == stable_json_sha256(current_manifest))
+            original_chain = False
+            if authorization and authorization.get("authorization_id") and not matches_current:
+                v6 = group_entry.get("v6") or {}
+                published_group = (((plan.get("published_plan") or {}).get("groups") or {})
+                                   .get(gid) or {})
+                graph_ok = authorization.get("graph_sha256") in {
+                    contract.plan_sha256, *contract.superseded_plan_sha256s}
+                scope_ok = bool(
+                    gid in contract.required_groups + contract.optional_groups
+                    and published_group.get("task_ids")
+                    and set(published_group["task_ids"])
+                    == {str(t) for t in group_entry.get("task_ids") or []})
+                v6_ok = not v6 or (
+                    v6.get("authorization_id") == authorization.get("authorization_id")
+                    and v6.get("revision_seq") == authorization.get("revision_seq")
+                    and v6.get("artifact_manifest_sha256")
+                    == authorization.get("manifest_sha256"))
+                delegated = original.get("merge_audit_receipt") or {}
+                delegated_ok = None
+                if delegated:
+                    audit = validate_merge_audit_receipt(
+                        delegated, original.get("verification_evidence"), group_id=gid,
+                        authorization_id=authorization.get("authorization_id"),
+                        revision_seq=authorization.get("revision_seq"),
+                        task_ids=v6.get("task_ids") or group_entry.get("task_ids"),
+                        candidate_id=row.get("candidate_id"),
+                        manifest_sha256=authorization.get("manifest_sha256"),
+                        target_branch=(v6.get("delegation") or {}).get("target_branch"),
+                    )
+                    delegated_ok = bool(
+                        audit["valid"]
+                        and delegated.get("git_commit_sha") == commit
+                        and delegated.get("git_tree_sha") == row["candidate_tree"]
+                        and delegated.get("integration_base") == row.get("integration_base"))
+                native_ok = None
+                if independent:
+                    native_ok = bool(
+                        independent.get("authorization") == authorization
+                        and independent.get("group_id") == gid
+                        and independent.get("package_sha256") == row["package_sha256"]
+                        and independent.get("candidate_id") == row.get("candidate_id")
+                        and independent.get("candidate_commit") == commit
+                        and independent.get("candidate_tree") == row.get("candidate_tree")
+                        and independent.get("integration_base") == row.get("integration_base")
+                        and independent.get("receipt_sha256") == stable_json_sha256(
+                            {k: v for k, v in independent.items() if k != "receipt_sha256"}))
+                evidence = [ok for ok in (delegated_ok, native_ok) if ok is not None]
+                original_chain = bool(
+                    graph_ok and scope_ok and v6_ok and evidence and all(evidence))
             if (not authorization or not authorization.get("authorization_id")
-                    or not current_manifest
-                    or authorization.get("manifest_sha256") != stable_json_sha256(current_manifest)
+                    or not (matches_current or original_chain)
                     or head_tree(git, commit) != row.get("candidate_tree")
                     or synthetic or original.get("verification_mode") != "real"):
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "原提交或原授权无法审计核验，须重建候选。",
-                                       {"reason": "backfill_authorization_unverifiable", "candidate_commit": commit})
+                                       {"reason": "backfill_authorization_unverifiable", "candidate_commit": commit,
+                                        "group_id": gid})
             verify_session, verify_bundle = session or original_session, bundle or original_bundle
             frozen = self._frozen_scenarios(project_id, spec_version, verify_session, verify_bundle, synthetic)
             effective_contract = self._effective_scenario_contract(project_id, spec_version, contract)
             verify_scenario_binding(git, head, effective_contract.scenario_files, complete=False)
             repro_key = stable_json_sha256({"audit_backfill": commit, **contract.identity})
             try:
-                # Audit-backfill reverification retry: QA model transport
-                # failures (disconnect/timeout) must not fail the whole
-                # release; retry the same reverification up to 3 attempts
-                # and log each failure so the cause is visible in run logs.
+                # Audit-backfill reverification retry: only machine-class
+                # (NO_VERDICT/transport) failures retry, up to 5 attempts,
+                # judged structurally (_backfill_*_is_machine_failure).
+                # Semantic TECH_REJECTED never retries. Each failure is
+                # logged so the cause is visible in run logs.
                 outcome = None
                 for attempt in range(1, 6):
                     try:
@@ -2107,23 +2218,20 @@ class TotalMerger:
                         text = str(exc)
                         print(f"[backfill] {gid} attempt {attempt}/5 exception={text[:600]}",
                               flush=True)
-                        if attempt == 5 or not any(token in text.lower() for token in (
-                                "disconnect", "timeout", "timed out", "transport",
-                                "connection", "remote end closed", "model",
-                                "incompleteread", "eof occurred", "502", "503", "429")):
+                        # 只重试机器类（NO_VERDICT/传输）失败，结构化判定；
+                        # 语义失败与文本含数字子串一律不重试。
+                        if attempt == 5 or not _backfill_exception_is_machine_failure(exc):
                             raise
                         continue
                     if outcome.verdict == "TECH_ACCEPTED" and outcome.verification_mode == "real":
                         break
                     failure_text = str(getattr(outcome, "failure", "") or "")
-                    print(f"[backfill] {gid} attempt {attempt}/3 verdict={outcome.verdict} "
+                    print(f"[backfill] {gid} attempt {attempt}/5 verdict={outcome.verdict} "
                           f"mode={outcome.verification_mode} failure={failure_text[:6000]}",
                           flush=True)
-                    transportish = any(token in failure_text.lower() for token in (
-                        "disconnect", "timeout", "timed out", "transport",
-                        "connection", "remote end closed", "model_failed",
-                        "incompleteread", "eof occurred", "502", "503", "429"))
-                    if not transportish:
+                    # 语义 TECH_REJECTED/SUSPENDED 不重试：重试只会重复同一
+                    # 判定并白烧真 API；机器类失败才进入下一 attempt。
+                    if not _backfill_outcome_is_machine_failure(outcome):
                         break
                 if outcome.verdict != "TECH_ACCEPTED" or outcome.verification_mode != "real":
                     raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "旧候选未通过当前审批场景复验。",

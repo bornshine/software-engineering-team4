@@ -442,6 +442,165 @@ class TestL2QAGrounding(unittest.TestCase):
         self.assertIn("game/package.json", [item["path"] for item in payload["artifact_excerpts"]])
 
 
+_SYS002_SYSTEM = {
+    "schema_version": "system/v1",
+    "req_id": "SYS-002",
+    "inputs": ["IN_PRESS", "IN_RELEASE", "se_drive"],
+    "states": ["door_resistance", "door_progress", "se_state"],
+    "events": ["EVT_RHYTHM_PENALTY", "EVT_DOOR_OPENED"],
+    "initial_state": {"door_resistance": 1.0, "door_progress": 0.0, "se_state": "playing"},
+    "transitions": [
+        {"on_input": "IN_PRESS", "set_state": {}},
+        {"on_input": "IN_RELEASE", "mode": "similar",
+         "set_state": {"door_resistance": "+1"}, "emit_events": ["EVT_RHYTHM_PENALTY"]},
+        {"on_input": "IN_RELEASE", "mode": "dissimilar", "set_state": {}, "emit_events": []},
+        {"on_input": "se_drive", "when_state": {"door_resistance": 1.0},
+         "set_state": {"door_progress": "+0.5"}, "clamp": {"door_progress": [0, 1]}},
+        {"on_input": "se_drive", "when_state": {"door_resistance": 2.0},
+         "set_state": {"door_progress": "+0.25"}, "clamp": {"door_progress": [0, 1]}},
+        {"on_input": "se_drive", "when_state": {"door_resistance": {"gte": 3.0}},
+         "set_state": {"door_progress": "+0.125"}, "clamp": {"door_progress": [0, 1]}},
+        {"on_input": "se_drive", "when_state": {"door_progress": 1.0},
+         "set_state": {"se_state": "won"}, "emit_events": ["EVT_DOOR_OPENED"]},
+    ],
+}
+
+
+class TestSysContractGrounding(unittest.TestCase):
+    """SYS 契约口径反驳：与 sys_guidance 明文矛盾的误杀 clause 剔除，
+    真缺陷（未触发/数值不符/无 mode 规则/未冻结覆盖）保留 FAIL。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="sys_qa_grounding_")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.bundle = load_handoff_bundle(FIXTURE)
+        self.task = TaskRecord(
+            task_id="SYS-002", title="石门系统", kind=TaskKind.SYS,
+            dev_stage="DEV_STAGE_2", role="ROLE_SYS_DEV", req_id="SYS-002",
+            priority="P0", depends_on=[], writable_paths=["game/"],
+        )
+        self.workdir = self.root / "workdir"
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.qa_config = {
+            "mode": "api", "provider": "openai",
+            "api_base": "https://qa.example/v1", "model": "qa-primary",
+            "api_key": "sk-local-test", "vision": False,
+            "timeout_sec": 25, "max_attempts": 1,
+            "api_backoff": {"max_retries": 0, "base_sec": 0},
+        }
+
+    def _write_system(self, doc: dict) -> str:
+        rel = "game/src/systems/sys-002/sys-002_system.json"
+        path = self.workdir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        return rel
+
+    def _run(self, evidence_by_ac: dict, *, doc=None, numeric_mode="warn",
+             replay_passed=True, frozen=True) -> Level2Report:
+        rel = self._write_system(doc or _SYS002_SYSTEM)
+        ctx = {
+            "acceptance_criteria": [
+                {"ac_id": ac, "text": "验收"} for ac in evidence_by_ac
+            ],
+            "attempt": 1,
+        }
+        l1 = Level1Report(passed=True, failed_checks=[], manual_required=[], details={
+            "numeric_grounding": {"mode": numeric_mode, "passed": True, "findings": []},
+            "sys_replay": {
+                "run_mode": "REAL",
+                "errors": [] if replay_passed else ["replay failed"],
+                "per_scenario_results": [
+                    {"scenario_id": "SC-1", "passed": replay_passed, "covers": []}
+                ],
+            },
+        })
+        content = {
+            "decision": "FAIL",
+            "findings": [
+                {"ac_id": ac, "result": "FAIL", "defect_type": "IMPLEMENTATION",
+                 "evidence": evidence, "requirement_quote": None,
+                 "fix_hint": "修复后重交。", "suspect_upstream_task_id": None}
+                for ac, evidence in evidence_by_ac.items()
+            ],
+            "notes": "reviewed",
+        }
+        with patch(
+            "orchestrator.verifier.level2_qa.open_http_request",
+            return_value=_FakeResponse(
+                {"choices": [{"message": {"content": json.dumps(content, ensure_ascii=False)}}]}
+            ),
+        ):
+            return run_level2_qa(
+                self.task, ctx, l1, self.bundle, self.workdir,
+                changed_files=[rel], is_mock_mode=False,
+                qa_config=self.qa_config, approved_scenarios_frozen=frozen,
+            )
+
+    def test_log_miskill_findings_are_refuted(self) -> None:
+        # 2026-12-21 resume3b 现场五条 finding 原文（节录）：时长/mode、
+        # 约定数值硬编码、se_drive 覆盖/未达 1.0 三类误杀全部剔除。
+        report = self._run({
+            "SYS-002-AC1": "transitions 的 IN_RELEASE 触发规则未正确记录按压时长。需在 IN_PRESS 时记录起始时间，在 IN_RELEASE 时计算时长。但当前系统仅通过 mode=similar 判断，未实现时长记录逻辑。",
+            "SYS-002-AC2": "虽然 transitions 中存在 mode=similar 时触发 EVT_RHYTHM_PENALTY，但该机制依赖于输入模式而非真实时长比较。系统未实现对按压时长的数值记录与比较逻辑，属于虚假触发，违反了业务规则。",
+            "SYS-002-AC3": "door_progress 增量（+0.5, +0.25, +0.125）为硬编码常量（0.5, 0.25, 0.125），且未在契约数值注册表中声明。此类数值必须从单一事实源获取，否则视为作弊。此外，因缺乏真实时长判断，整体逻辑链断裂。",
+            "SYS-002-AC4": "door_progress 被设置为 +0.5、+0.25、+0.125，但最终状态始终为 0.0。这表明 door_progress 没有达到 1.0 的临界点，因此 se_state 无法切换至 'won'。根本原因在于：1) 推进量过小（最大仅 0.5）；2) 未实现持续推进逻辑（se_drive 输入未被正确循环调用）；3) 缺少对 door_progress 达到 1.0 的检测和状态变更规则。",
+            "SYS-002-AC5": "se_drive 输入被用于推进 door_progress，但其行为未与外部接口功能对齐。当前系统未验证其是否真实接收或处理该信号。测试场景均未包含 se_drive 的实际输入动作，导致该 AC 无法被有效覆盖。此外，module_binding.json 未绑定 se_drive 输入，说明接口未完整集成。",
+        })
+        self.assertEqual(report.decision, "PASS", report.model_dump())
+        self.assertTrue(all(f.result == "PASS" for f in report.findings))
+        self.assertIn("discarded_findings", report.notes)
+
+    def test_real_penalty_defect_still_fails(self) -> None:
+        report = self._run({
+            "SYS-002-AC2": "mode=similar 时未触发 EVT_RHYTHM_PENALTY，且 door_resistance 未增加。未记录按压时长。",
+        })
+        self.assertEqual(report.decision, "FAIL", report.model_dump())
+        kept = " ".join(f.evidence for f in report.findings if f.result == "FAIL")
+        self.assertIn("未触发", kept)
+
+    def test_wrong_increment_still_fails(self) -> None:
+        doc = json.loads(json.dumps(_SYS002_SYSTEM))
+        doc["transitions"][3]["set_state"]["door_progress"] = "+0.7"
+        report = self._run(
+            {"SYS-002-AC3": "se_drive 推进量为 0.7，与约定不符，且为硬编码常量无出处。"},
+            doc=doc,
+        )
+        self.assertEqual(report.decision, "FAIL", report.model_dump())
+
+    def test_duration_claim_kept_without_mode_rule(self) -> None:
+        doc = json.loads(json.dumps(_SYS002_SYSTEM))
+        doc["transitions"] = [
+            t for t in doc["transitions"] if t.get("mode") != "similar"
+        ]
+        report = self._run(
+            {"SYS-002-AC1": "未实现时长记录逻辑，仅通过 mode=similar 判断。"},
+            doc=doc,
+        )
+        self.assertEqual(report.decision, "FAIL", report.model_dump())
+
+    def test_coverage_claim_kept_without_frozen_or_replay(self) -> None:
+        evidence = {"SYS-002-AC5": "测试场景均未包含 se_drive 的实际输入动作，导致该 AC 无法被有效覆盖。"}
+        self.assertEqual(self._run(evidence, frozen=False).decision, "FAIL")
+        self.assertEqual(self._run(evidence, replay_passed=False).decision, "FAIL")
+        self.assertEqual(self._run(evidence).decision, "PASS")
+
+    def test_warn_numeric_provenance_not_fail_basis_but_fail_mode_is(self) -> None:
+        evidence = {"SYS-002-AC3": "惩罚量 7 为硬编码常量，未在契约数值注册表中声明。"}
+        self.assertEqual(self._run(evidence, numeric_mode="warn").decision, "PASS")
+        self.assertEqual(self._run(evidence, numeric_mode="fail").decision, "FAIL")
+
+    def test_mixed_finding_keeps_real_defect_clause(self) -> None:
+        report = self._run({
+            "SYS-002-AC1": "未记录按压时长，仅通过 mode=similar 判断。IN_RELEASE 后 se_state 状态转移错误，提前进入 won。",
+        })
+        self.assertEqual(report.decision, "FAIL", report.model_dump())
+        kept = " ".join(f.evidence for f in report.findings if f.result == "FAIL")
+        self.assertIn("状态转移错误", kept)
+        self.assertNotIn("未记录按压时长", kept)
+
+
 class TestE8HarnessInjectionConsistency(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="e8_injection_consistency_")
@@ -582,6 +741,110 @@ class TestE8HarnessInjectionConsistency(unittest.TestCase):
             {"perf", "saveload-check", "preview", "start"}.issubset({item["script"] for item in pkg_checks}),
             pkg_checks,
         )
+
+
+class TestTotalVerifyDiscardedFindingNotFailure(unittest.TestCase):
+    """2026-12-21 TG-M05 现场：grounding 全部反驳转 PASS 的 finding，
+    其剔除记录 evidence 不得被 total_verify 计入 l2_failures 误杀整组；
+    真 FAIL（未反驳 clause）仍保留。"""
+
+    # 日志 resume3d_20261221_0918.log 01:34/01:55 原文形态（节录）。
+    _DISCARDED = (
+        "原 FAIL finding 经程序化复核判定为 ungrounded，已从 FAIL 依据中剔除："
+        "按压时长分支靠 mode=similar 区分是 SYS 契约明文约定"
+        "（回放器不提供真实时刻/时长），且产物 transitions 确有 "
+        "mode=similar 规则；以未记录/未比较真实时长判 FAIL 与约定矛盾；"
+        "按压时长分支靠 mode=similar 区分是 SYS 契约明文约定"
+        "（回放器不提供真实时刻/时长），且产物 transitions 确有 "
+        "mode=similar 规则；以未记录/未比较真实时长判 FAIL 与约定矛盾"
+    )
+
+    def _run_group(self, report: Level2Report) -> dict:
+        from types import SimpleNamespace
+
+        from execution_plane.total_verify import run_l2_group_reviews
+
+        task = TaskRecord(
+            task_id="SYS-002", title="石门系统", kind=TaskKind.SYS,
+            dev_stage="DEV_STAGE_2", role="ROLE_SYS_DEV", req_id="SYS-002",
+            priority="P0", depends_on=[], writable_paths=["game/"],
+        )
+        session = SimpleNamespace(tasks={"SYS-002": task}, demo_faults={})
+        with tempfile.TemporaryDirectory(prefix="total_verify_l2_") as tmp, patch(
+            "execution_plane.total_verify.run_level2_qa", return_value=report
+        ):
+            return run_l2_group_reviews(
+                session, None, {"task_ids": ["SYS-002"]},
+                {"SYS-002": {"files": [
+                    {"path": "game/src/systems/sys-002/sys-002_system.json"}
+                ]}},
+                Path(tmp),
+                {"SYS-002": Level1Report(
+                    passed=True, failed_checks=[], manual_required=[], details={}
+                ).model_dump(mode="json")},
+                is_mock_mode=False, qa_config={},
+            )
+
+    def test_discarded_pass_record_not_counted_real_fail_kept(self) -> None:
+        report = Level2Report(
+            decision="FAIL", reviewer_model="qa-primary",
+            findings=[
+                VerifyFinding(ac_id="SYS-002-AC1", result="PASS",
+                              evidence=self._DISCARDED),
+                VerifyFinding(ac_id="SYS-002-AC2", result="FAIL",
+                              defect_type="IMPLEMENTATION",
+                              evidence="mode=similar 时未触发 EVT_RHYTHM_PENALTY。"),
+            ],
+            notes="[grounding] discarded_findings=[...]",
+        )
+        result = self._run_group(report)
+        self.assertEqual(len(result["failures"]), 1, result)
+        self.assertIn("未触发 EVT_RHYTHM_PENALTY", result["failures"][0])
+        self.assertNotIn("ungrounded", " ".join(result["failures"]))
+        self.assertNotIn("已从 FAIL 依据中剔除", " ".join(result["failures"]))
+
+    def test_all_refuted_pass_produces_no_failure(self) -> None:
+        report = Level2Report(
+            decision="PASS", reviewer_model="qa-primary",
+            findings=[VerifyFinding(ac_id="SYS-002-AC1", result="PASS",
+                                    evidence=self._DISCARDED)],
+            notes="[grounding] 原 decision=FAIL 仅基于 ungrounded findings，"
+                  "程序化复核后改判 PASS。",
+        )
+        result = self._run_group(report)
+        self.assertEqual(result["failures"], [], result)
+        self.assertEqual(result["requirement_defects"], [], result)
+
+    def test_partial_refute_keeps_only_unrefuted_clause(self) -> None:
+        # 部分反驳后 finding 仍 FAIL、evidence 只剩未反驳 clause（level2_qa
+        # 已剥离被反驳子句）；同组另一条全反驳 PASS 记录不进 failures。
+        report = Level2Report(
+            decision="FAIL", reviewer_model="qa-primary",
+            findings=[
+                VerifyFinding(ac_id="SYS-002-AC1", result="PASS",
+                              evidence=self._DISCARDED),
+                VerifyFinding(ac_id="SYS-002-AC1", result="FAIL",
+                              defect_type="IMPLEMENTATION",
+                              evidence="IN_RELEASE 后 se_state 状态转移错误，提前进入 won。"),
+            ],
+            notes="reviewed",
+        )
+        result = self._run_group(report)
+        self.assertEqual(len(result["failures"]), 1, result)
+        self.assertIn("状态转移错误", result["failures"][0])
+        self.assertNotIn("未记录/未比较真实时长", result["failures"][0])
+
+    def test_fail_decision_without_fail_finding_still_blocks(self) -> None:
+        # 不降标准：decision=FAIL 却无 FAIL finding（判定不一致）仍记 failure。
+        report = Level2Report(
+            decision="FAIL", reviewer_model="qa-primary",
+            findings=[VerifyFinding(ac_id="SYS-002-AC1", result="PASS",
+                                    evidence="QA 审阅通过。")],
+            notes="模型判定不一致",
+        )
+        result = self._run_group(report)
+        self.assertEqual(len(result["failures"]), 1, result)
+        self.assertIn("L2 QA 判定失败", result["failures"][0])
 
 
 if __name__ == "__main__":

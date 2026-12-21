@@ -49,7 +49,7 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
 2. **独立 QA 与验收场景审阅员（`ROLE_QA_INTEG` / 槽位 `orch::ROLE_QA_INTEG`）**
    - **模块**：`orchestrator/verifier/qa_client.py`、`level2_qa.py`（下沉至 `se_contracts/level2_qa.py`）、`scenario_runner.py`（下沉至 `se_contracts/scenario_runner.py`）
    - **配置与接口**：`orchestrator_runtime.yaml` → `qa_verifier`（持久化 `_qa_settings.json`）；`GET/POST /api/settings/qa-model` 与 `/test`；支持多模态 `vision: true` 与 `fallback_model` 降级（硬上限 `timeout_sec <= 180s`、`max_attempts <= 4`）。
-   - **职责与护栏**：贯彻「作者不验自己」双盲独立——（a）锁外异步编写只读 `scenario/v1` 验收场景（L2-2）；（b）基于完整清单、真实文件摘录、视觉图与契约证据独立评审（L2-4），判 `REQUIREMENT_DEFECT` 强制逐字引用原需求触发 G3 变更单，避免甩锅死循环；支持 R-04 绑定提示词/规则/上下文/运行时版本的缓存复用与溯源审计。
+   - **职责与护栏**：贯彻「作者不验自己」双盲独立——（a）锁外异步编写只读 `scenario/v1` 验收场景（L2-2）；（b）基于完整清单、真实文件摘录、视觉图与契约证据独立评审（L2-4），判 `REQUIREMENT_DEFECT` 强制逐字引用原需求触发 G3 变更单，避免甩锅死循环；支持 R-04 绑定提示词/规则/上下文/运行时版本的缓存复用与溯源审计；SYS 契约口径（mode 时长分支/约定推进量/warn 数值接地/冻结场景 se_drive 覆盖）除提示词 `SYS_QA_GUIDANCE` 外另有程序化复核 `_refute_sys_contract_claim` 剔除与明文约定矛盾的误杀 clause（须产物 transitions 事实确证，具体行为错误保留 FAIL）；audit_backfill 复验只重试结构化机器类（NO_VERDICT/传输）失败，语义 REJECTED 不重试。
 3. **编排器 0-Token 确定性核心子系统**
    - **接入安检**：`handoff_loader.py`、`contract_validator.py`（规范化 SHA-256、兼容 v1.0~v1.2、物理隔离 `ideas_backlog.md`）。
    - **建图排期与减重**：`dag_builder.py`（Kahn 判环）、`estimator.py`、`cpm.py`（关键路径与 4 级优先级）、`tech_bootstrap.py`（`ST_*/EVT_*/IN_*` 契约与独占写域）、`descoping.py`（`Q3→Q0` 减重与核心保护）。
@@ -100,11 +100,14 @@ reject 后终检报告快照保留）；P0-2 冒烟作用域（bootstrap 空作�
 autorun 锁解耦、F10 重启基线持久化、F14 预留文案区分；`orchestrator_runtime.yaml`
 明文 api_key 已删改 `api_key_env: SE_ORCHESTRATOR_API_KEY`（旧 key 轮换仍须负责人
 执行）。未到项见本轮提交说明。
-- **Godot 全链路（真 API 168 轮 + 2026-12-21 续跑 20 波）**：8 组中 **7 组已激活合流**
-（TG-BOOTSTRAP-TECH、TG-M01~M06，L2 侧亦全 MILESTONE_ACTIVE、pending 清空，
-总工程 head `7453980`）；TG-INTEG-RUNTIME 已真生产两版，均被 L2 QA 以集成测试
-文件摘录截断无法核验打回（契约摘录预算旧值 10000/30000 名为放大实则小于默认
-12000/60000，已修至 24000/90000，待再批波次验证）；QA-FINAL 未跑，未 RELEASED。
+- **Godot 全链路（真 API 168 轮 + 2026-12-21 续跑至波27）**：8 组曾全激活合流
+（9 包 MERGED、head `9be2313`）并 declare_complete；QA-FINAL 审计回填 TG-M05
+被 L2 QA SYS 语义误杀，续跑脚本旧版硬编码误判 TECH 双前缀 reject_total，
+且显式判责被下游闭包扩至全部 8 组打回 QUEUED（state=REWORK、head 与 9 包
+MERGED 未动）。已修：scoped reject 只重开命名组（下游改版合入标 DIRTY 复验）、
+Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口径，
+此前同指纹硬闸死循环）、续跑脚本按结构化 group_id 判责 + mutable 门 +
+`--restore-merged` 正式 restore 恢复通道。恢复待批波次验证，未 RELEASED。
 续跑实证修复：SYS 分档赋值级联阶梯预检+提示词矛盾修正、asset_synth intent 结构
 几何、approval_mode=operator 运营裁决解挂通道、check config 等价 harness 命令
 规范化、materialize 接受 result 列表为 files 别名（qwen4-max 键名不符）、L2 契约

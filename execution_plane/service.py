@@ -2554,7 +2554,7 @@ class ExecutionService:
             return rework
         return None
 
-    def reject_release(self, session, rejected, actor, note, payload):
+    def reject_release(self, session, rejected, actor, note, payload, *, scoped=False):
         if not self.database.exists():
             return None
         key = (session.project_id, session.spec_version)
@@ -2563,7 +2563,8 @@ class ExecutionService:
             plan = self._load(db, key)
             if not plan:
                 return None
-            direct, affected, rebuild_all, source_ids, reset = release_rework(plan, session, rejected)
+            direct, affected, rebuild_all, source_ids, reset = release_rework(
+                plan, session, rejected, scoped=scoped)
             if not affected:
                 return None
             rework = {"rework_id": str(uuid4()), "task_ids": sorted(reset), "source_ids": sorted(source_ids),
@@ -3562,8 +3563,15 @@ class ExecutionService:
                                          reason=captured["reason"], audit_id=captured["audit_id"])
             payload = {"source": "total_acceptance", "reason": captured["reason"],
                        "evidence": captured.get("evidence"), "audit_id": captured["audit_id"]}
+            # Explicit adjudication (rejected_task_ids/group_ids) reopens
+            # only the named groups; downstream merged packages go DIRTY
+            # on revision merge and clear by reverify, not re-production.
+            # No explicit scope keeps the conservative full closure.
+            scoped = bool(captured.get("rejected_task_ids")
+                          or captured.get("rejected_group_ids"))
             rework = self.reject_release(session, set(captured["rejected_tasks"]),
-                                         captured["rejected_by"], captured["reason"], payload)
+                                         captured["rejected_by"], captured["reason"], payload,
+                                         scoped=scoped)
             return {"action": action, "status": "REWORK",
                     "integration": self._dto_dict(snapshot),
                     "rework": ({"rework_id": rework["rework_id"],

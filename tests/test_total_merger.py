@@ -762,6 +762,29 @@ class TestServiceIdempotencyAndCompletion(ServiceChainFixture):
         self.assertEqual(integration.get("state"), "AWAITING_TOTAL_ACCEPTANCE")
         self.assertTrue((integration.get("qa_final") or {}).get("passed"))
 
+    def test_reject_total_scoped_root_group_keeps_downstream(self):
+        """显式判责打回根组 BOOT：下游 M01 不得被闭包推倒。
+
+        2026-12-21 实证：reject TECH+INTEG 经 task_edges 下游闭包
+        把全部 8 组打回 QUEUED。scoped 后只重开命名组，下游保留
+        delivery，待改版合入时标 DIRTY 复验。
+        """
+        self._switch_to_two_group_plan()
+        self.cmd("set_expected_groups", expected_groups=[BOOT, M01_CORE])
+        self.merge_group(BOOT)
+        self.merge_group(M01_CORE)
+        result = self.cmd(
+            "reject_total", rejected_by="human_director", actor="human_director",
+            audit_id="audit-revise-boot", rejected_group_ids=[BOOT],
+            reason="TECH 骨架注册表须修正")
+        rework = (result.get("integration_action") or {}).get("rework") or {}
+        self.assertEqual(rework.get("affected_groups"), [BOOT], rework)
+        self.assertIsNone(self.group(BOOT)["delivery"])
+        self.assertEqual(self.group(BOOT)["items"]["TECH-001"]["state"], "QUEUED")
+        self.assertEqual(self.group(M01_CORE)["delivery"]["status"],
+                         "MILESTONE_ACTIVE")
+        self.assertEqual(self.integration().get("state"), "REWORK")
+
     def test_dirty_downstream_reverified_via_receive_command(self):
         """DIRTY 下游包经 service receive 复验清脏（不重产）。
 

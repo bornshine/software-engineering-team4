@@ -21,6 +21,7 @@ from .context import (
     BOOTSTRAP_SKELETON_REVIEW_SCOPE,
     skeleton_review_context,
 )
+from .numeric_grounding import NumericGroundingConfig, extract_numbers
 from .schemas import (
     HandoffBundle,
     Level1Report,
@@ -94,6 +95,7 @@ _L2_QA_RULE_SOURCE_FUNCS = (
     "_refute_package_script_claim",
     "_refute_missing_file_claim",
     "_refute_content_mismatch_claim",
+    "_refute_sys_contract_claim",
     "_split_claim_clauses",
     "_apply_grounding_review",
     "build_l2_review_messages",
@@ -1258,11 +1260,220 @@ def _refute_content_mismatch_claim(
     return f"声称文件内容包含 {refuted_literals!r}，但提供的摘录中未出现该片段"
 
 
+# SYS 契约口径单一事实源：build_l2_review_messages 的 sys_guidance 与下方
+# _refute_sys_contract_claim 程序化复核共用同一文本/数值，提示词口径与
+# 剔除口径不漂移。QA 模型无视提示词、按真实时刻/数值出处/场景覆盖反复
+# 误杀符合约定的 SYS 产物时，复核只剔除与明文约定直接矛盾的 clause；
+# 具体行为错误（未触发/数值不符等）一律保留 FAIL，不降验收标准。
+SYS_QA_GUIDANCE = (
+    "SYS 声明式系统验收口径（与生产者/QA 场景作者共享，2026-12-20）："
+    "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
+    "按压时长分支靠 on_input 的 mode 区分（mode=similar 触发惩罚、mode=dissimilar 或无 mode 不惩罚）；"
+    "数值约定：阻力基线1.0、惩罚+1、推进量0.5/阻力（1->0.5、2->0.25、3->0.125，钳制[0,1]，达1转终局并发完成事件）。"
+    "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
+    "按回放行为与契约状态/事件是否正确判定。"
+)
+# 约定推进量（0.5/阻力，阻力 1/2/3）与口径内出现的全部数值。
+_SYS_AGREED_INCREMENTS = frozenset({0.5, 0.25, 0.125})
+_SYS_AGREED_NUMBERS = frozenset({0.0, 0.125, 0.25, 0.5, 1.0, 2.0, 3.0})
+# 具体行为错误指控：出现即整条 clause 保留，SYS 口径反驳不介入。
+_SYS_CONCRETE_DEFECT_RE = re.compile(
+    r"未触发|没有触发|没触发|未发出|未发送|未增加|没有增加|未提升|未钳制|"
+    r"数值错误|计算错误|与约定不符|不符合约定|多触发|误触发|重复触发|"
+    r"应为[^，。；\n]{0,24}实际|实际(?:值)?为|状态转移错误|转移规则错误"
+)
+_SYS_DURATION_CLAIM_RE = re.compile(
+    r"按压时长|时长记录|时长比较|真实时长|真实时刻|起始时间|开始时间|"
+    r"历史时长|记录每次按压|time_diff|last_press|press_duration|"
+    r"依赖于输入模式而非|仅通过\s*mode|虚假触发"
+)
+_SYS_NUMERIC_PROVENANCE_RE = re.compile(
+    r"硬编码|无出处|没有出处|未在[^，。；\n]{0,20}声明|未声明|注册表|"
+    r"单一事实源|发明[^，。；\n]{0,12}数值|裸数值"
+)
+_SYS_COVERAGE_CLAIM_RE = re.compile(
+    r"se_drive[^。；\n]{0,60}(?:未被|未在|未包含|未覆盖|未调用|未绑定|未验证|"
+    r"没有被|未正确|无法被)|"
+    r"(?:未绑定|未包含|未覆盖)\s*se_drive|"
+    r"(?:场景|scenario)[^。；\n]{0,40}(?:未包含|未覆盖|没有|缺少)[^。；\n]{0,30}se_drive|"
+    r"未与[^。；\n]{0,20}对齐|无法被有效覆盖|覆盖缺口|未有效覆盖|"
+    r"未验证[^。；\n]{0,24}(?:真实接收|接收或处理|处理该信号)|"
+    r"door_progress[^。；\n]{0,40}(?:未达到|没有达到|未达|始终为\s*0|停留在\s*0)|"
+    r"最终状态始终为\s*0|推进量过小|推进量不足|最大仅\s*0\.5|"
+    r"缺少[^。；\n]{0,30}达到\s*1\.0[^。；\n]{0,20}(?:检测|状态变更|规则)|"
+    r"未实现持续推进|持续推进逻辑",
+    re.I,
+)
+# 已有 SYS clause 被反驳时，同 finding 内的泛化结论句随之失效（依赖关系，
+# 与 package scripts 指控的依赖剔除同理）；具体行为错误句不走此路。
+_SYS_DEPENDENT_CONCLUSION_RE = re.compile(
+    r"视为作弊|逻辑链断裂|整体[^。；\n]{0,12}断裂|接口未完整集成|"
+    r"无法切换至|根本原因在于\s*$"
+)
+
+
+def _sys_artifact_facts(
+    text_excerpts: Dict[str, Dict[str, Any]], ac_id: str
+) -> Optional[Dict[str, Any]]:
+    """从未截断的 *_system.json 摘录解析 SYS 产物事实；无法确证返回 None。
+
+    只认结构化 transitions：mode=similar 规则、se_drive 推进量与阻力映射、
+    达 1.0 终局规则。摘录缺失/截断/多份且无法按 req_id 对应时不反驳。
+    """
+    docs: List[Tuple[str, Dict[str, Any]]] = []
+    for path, excerpt in text_excerpts.items():
+        if not path.rsplit("/", 1)[-1].endswith("_system.json"):
+            continue
+        if excerpt.get("truncated"):
+            continue
+        try:
+            doc = json.loads(str(excerpt.get("content") or ""))
+        except (TypeError, ValueError):
+            continue
+        if isinstance(doc, dict) and isinstance(doc.get("transitions"), list):
+            docs.append((path, doc))
+    if not docs:
+        return None
+    req_match = re.match(r"(SYS-\d+)", str(ac_id or ""), re.I)
+    req_id = req_match.group(1).upper() if req_match else ""
+    matched = [d for d in docs if str(d[1].get("req_id") or "").upper() == req_id]
+    if matched:
+        path, doc = matched[0]
+    elif len(docs) == 1:
+        path, doc = docs[0]
+    else:
+        return None
+    transitions = [t for t in doc["transitions"] if isinstance(t, dict)]
+    increments: List[float] = []
+    mapping_ok = True
+    has_se_drive = False
+    terminal = False
+    for trans in transitions:
+        when = trans.get("when_state") if isinstance(trans.get("when_state"), dict) else {}
+        set_state = trans.get("set_state") if isinstance(trans.get("set_state"), dict) else {}
+        progress_cond = when.get("door_progress")
+        if isinstance(progress_cond, dict):
+            progress_cond = progress_cond.get("gte")
+        if (
+            isinstance(progress_cond, (int, float))
+            and not isinstance(progress_cond, bool)
+            and float(progress_cond) >= 1.0
+            and (set_state.get("se_state") == "won" or trans.get("emit_events"))
+        ):
+            terminal = True
+        if str(trans.get("on_input") or "") != "se_drive":
+            continue
+        has_se_drive = True
+        inc_match = re.fullmatch(
+            r"\+\s*(\d+(?:\.\d+)?)", str(set_state.get("door_progress") or "").strip()
+        )
+        if not inc_match:
+            continue
+        increment = float(inc_match.group(1))
+        increments.append(increment)
+        resistance = when.get("door_resistance")
+        if isinstance(resistance, dict):
+            resistance = resistance.get("gte")
+        if isinstance(resistance, (int, float)) and not isinstance(resistance, bool):
+            # 约定表为准：阻力 1->0.5、2->0.25、>=3->0.125
+            # （sys_guidance 写「0.5/阻力」并列明该表，3 档取表值 0.125）。
+            expected = {1.0: 0.5, 2.0: 0.25}.get(float(resistance), 0.125)
+            if float(resistance) >= 1.0 and abs(increment - expected) > 1e-9:
+                mapping_ok = False
+    return {
+        "path": path,
+        "mode_similar": any(str(t.get("mode") or "") == "similar" for t in transitions),
+        "has_se_drive": has_se_drive,
+        "increments": increments,
+        "increments_agreed": bool(increments)
+        and all(inc in _SYS_AGREED_INCREMENTS for inc in increments)
+        and mapping_ok,
+        "terminal": terminal,
+    }
+
+
+def _refute_sys_contract_claim(
+    clause: str,
+    *,
+    ac_id: str,
+    task_kind: Any,
+    facts: Optional[Dict[str, Any]],
+    numeric_grounding_mode: Optional[str] = None,
+    replay_passed: bool = False,
+    scenarios_frozen: bool = False,
+) -> Optional[str]:
+    """剔除与 SYS 明文契约口径直接矛盾的 FAIL clause；其余一律保留。
+
+    四类（均须产物事实确证，见 _sys_artifact_facts）：
+    1. 时长/mode：产物确有 mode=similar 规则时，「未记录真实时长」类指控
+       与约定矛盾（回放器不提供真实时刻）。
+    2. 约定数值：推进量 0.5/0.25/0.125 且阻力映射正确时，「硬编码无出处」
+       与数值约定矛盾。
+    3. warn 数值接地：numeric_grounding 为 warn/off（提示级）时，纯出处
+       类指控不得作 FAIL 依据；fail 模式不剔除（约定数值类除外，见 2）。
+    4. se_drive 覆盖：确定性回放通过且场景为批准冻结集、产物确有
+       se_drive 推进与达 1 终局规则时，覆盖缺口/未达 1.0 类指控属场景
+       作者化问题，不归责生产者。
+    clause 含具体行为错误（未触发/数值不符等）或引用口径外数值时不剔除。
+    """
+    if not facts:
+        return None
+    is_sys = task_kind == TaskKind.SYS or bool(
+        re.match(r"SYS-\d+", str(ac_id or ""), re.I)
+    )
+    if not is_sys:
+        return None
+    if _SYS_CONCRETE_DEFECT_RE.search(clause):
+        return None
+    numbers = extract_numbers(clause)
+    numbers_agreed = all(num in _SYS_AGREED_NUMBERS for num in numbers)
+    if facts["mode_similar"] and numbers_agreed and _SYS_DURATION_CLAIM_RE.search(clause):
+        return (
+            "按压时长分支靠 mode=similar 区分是 SYS 契约明文约定"
+            "（回放器不提供真实时刻/时长），且产物 transitions 确有 "
+            "mode=similar 规则；以未记录/未比较真实时长判 FAIL 与约定矛盾"
+        )
+    if _SYS_NUMERIC_PROVENANCE_RE.search(clause):
+        if (
+            facts["increments_agreed"]
+            and numbers_agreed
+            and re.search(r"推进量|增量|door_progress|此类数值|这些数值|常量", clause)
+        ):
+            return (
+                "推进量 0.5/0.25/0.125 是 SYS 数值约定（0.5/阻力）明文常量，"
+                "且产物增量与阻力映射一致，不是无出处硬编码作弊"
+            )
+        if str(numeric_grounding_mode or "").strip().lower() in ("warn", "off"):
+            return (
+                "数值接地当前为 warn 提示级（不挡通过），"
+                "纯数值出处/未声明类指控不得作为 FAIL 依据"
+            )
+    if (
+        replay_passed
+        and scenarios_frozen
+        and facts["has_se_drive"]
+        and facts["terminal"]
+        and facts["increments_agreed"]
+        and numbers_agreed
+        and _SYS_COVERAGE_CLAIM_RE.search(clause)
+    ):
+        return (
+            "场景为 L2 批准冻结集且确定性回放已通过，se_drive 覆盖/未达 "
+            "1.0 类指控属场景作者化覆盖问题，不归责 SYS 生产者"
+            "（产物已声明 se_drive 推进与达 1 终局规则）"
+        )
+    return None
+
+
 def _split_claim_clauses(evidence: str) -> List[str]:
     text = str(evidence or "").strip()
     if not text:
         return []
-    markers = list(re.finditer(r"(?:^|(?<=[\s。；;]))(\d+[).、]\s*)", text, re.M))
+    # 编号标记：1) / 1、/ 1. 均可，但小数（0.5 / 0.25）不是编号，
+    # 点号后跟数字时不切分，否则数值 clause 会被切碎无法复核。
+    markers = list(
+        re.finditer(r"(?:^|(?<=[\s。；;]))(\d+(?:[)、]|\.(?!\d))\s*)", text, re.M)
+    )
     if len(markers) >= 2:
         clauses: List[str] = []
         for idx, marker in enumerate(markers):
@@ -1281,6 +1492,10 @@ def _apply_grounding_review(
     *,
     excerpts: List[Dict[str, Any]],
     changed_files: List[str],
+    task_kind: Any = None,
+    numeric_grounding_mode: Optional[str] = None,
+    replay_passed: bool = False,
+    scenarios_frozen: bool = False,
 ) -> Tuple[List[VerifyFinding], List[Dict[str, Any]], List[str]]:
     """程序化复核 L2 QA 确定性指控，剔除无根据的 FAIL 依据，保留有根据的 FAIL。"""
     known_paths = {_norm_rel_path(p) for p in changed_files if _norm_rel_path(p)}
@@ -1311,14 +1526,28 @@ def _apply_grounding_review(
             continue
         evaluated: List[List[Any]] = []
         refuted_package_any = False
+        refuted_sys_any = False
         package_tokens: List[str] = []
+        sys_facts = _sys_artifact_facts(text_excerpts, finding.ac_id)
         for clause in clauses:
             pkg_reason = _refute_package_script_claim(clause, package_entries, known_paths)
+            sys_reason = _refute_sys_contract_claim(
+                clause,
+                ac_id=finding.ac_id,
+                task_kind=task_kind,
+                facts=sys_facts,
+                numeric_grounding_mode=numeric_grounding_mode,
+                replay_passed=replay_passed,
+                scenarios_frozen=scenarios_frozen,
+            )
             reason = (
                 pkg_reason
                 or _refute_missing_file_claim(clause, package_entries, known_paths)
                 or _refute_content_mismatch_claim(clause, text_excerpts)
+                or sys_reason
             )
+            if sys_reason and reason == sys_reason:
+                refuted_sys_any = True
             if pkg_reason:
                 refuted_package_any = True
                 for token in _extract_claimed_script_names(clause) + _extract_claimed_script_targets(clause):
@@ -1334,6 +1563,15 @@ def _apply_grounding_review(
                     token and token in clause for token in package_tokens
                 ):
                     item[1] = "与已被证伪的 package.json scripts 指控存在依赖关系"
+        if refuted_sys_any:
+            for item in evaluated:
+                if item[1]:
+                    continue
+                clause = item[0]
+                if _SYS_DEPENDENT_CONCLUSION_RE.search(clause) and not (
+                    _SYS_CONCRETE_DEFECT_RE.search(clause)
+                ):
+                    item[1] = "与已被 SYS 契约口径反驳的指控存在依赖关系的泛化结论"
         kept: List[str] = []
         dropped: List[Tuple[str, str]] = []
         for clause, reason in evaluated:
@@ -1478,16 +1716,7 @@ def build_l2_review_messages(
                 "以表达跨动作锁定/历史语义；这些内部键不写入 states 暴露数组，属于合法实现，"
                 "不得仅因 initial_state 或规则引用此类内部键而判契约外状态或接口不合契约。"
             )
-    sys_guidance = ""
-    if task.kind == TaskKind.SYS:
-        sys_guidance = (
-            "SYS 声明式系统验收口径（与生产者/QA 场景作者共享，2026-12-20）："
-            "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
-            "按压时长分支靠 on_input 的 mode 区分（mode=similar 触发惩罚、mode=dissimilar 或无 mode 不惩罚）；"
-            "数值约定：阻力基线1.0、惩罚+1、推进量0.5/阻力（1->0.5、2->0.25、3->0.125，钳制[0,1]，达1转终局并发完成事件）。"
-            "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
-            "按回放行为与契约状态/事件是否正确判定。"
-        )
+    sys_guidance = SYS_QA_GUIDANCE if task.kind == TaskKind.SYS else ""
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
         + sys_guidance
@@ -1559,6 +1788,7 @@ def run_level2_qa(
     is_mock_mode: bool = True,
     raise_on_invalid_checks: bool = False,
     qa_config: Dict[str, Any] | None = None,
+    approved_scenarios_frozen: bool = False,
 ) -> Level2Report:
     """
     §8.3 独立 QA L2 审阅（与作者不同实例、全新会话）：
@@ -1918,10 +2148,38 @@ def run_level2_qa(
     norm_findings, extra = _normalize_findings(raw_findings, bundle, allowed_upstream_ids=allowed_up)
     # 以 QA 实际收到的摘录/文件清单（workdir 快照）程序化复核确定性指控，
     # 仅剔除与摘录事实相矛盾的 ungrounded FAIL 依据，真实缺陷继续 FAIL。
+    # SYS 契约口径反驳的确定性依据：数值接地模式与场景回放结果取 L1 报告
+    # （与 level1 同一配置解析；L1 未记录模式时按环境默认 warn），场景是否
+    # 批准冻结由调用方显式断言（默认 False，不凭空放行覆盖类指控）。
+    l1_details = l1_report.details if isinstance(l1_report.details, dict) else {}
+    numeric_detail = l1_details.get("numeric_grounding")
+    numeric_mode = (
+        str(numeric_detail.get("mode") or "").strip().lower()
+        if isinstance(numeric_detail, dict)
+        else ""
+    ) or NumericGroundingConfig.from_env().mode
+    replay_detail = l1_details.get("sys_replay")
+    per_scenario = (
+        replay_detail.get("per_scenario_results")
+        if isinstance(replay_detail, dict)
+        else None
+    )
+    replay_passed = bool(
+        isinstance(replay_detail, dict)
+        and str(replay_detail.get("run_mode") or "") != "NONE"
+        and not replay_detail.get("errors")
+        and isinstance(per_scenario, list)
+        and per_scenario
+        and all(isinstance(item, dict) and item.get("passed") for item in per_scenario)
+    )
     norm_findings, grounding_discarded, grounding_notes = _apply_grounding_review(
         norm_findings,
         excerpts=api_excerpts,
         changed_files=effective_files,
+        task_kind=task.kind,
+        numeric_grounding_mode=numeric_mode,
+        replay_passed=replay_passed,
+        scenarios_frozen=approved_scenarios_frozen,
     )
     remaining_fail = any(f.result == "FAIL" for f in norm_findings)
     decision = "FAIL" if remaining_fail else decision_values

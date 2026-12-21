@@ -26,7 +26,7 @@ from .context import (
     flatten_contract_ids,
     sys_contract_for_checks,
 )
-from .deliverable_specs import validate_tech_substantive_outputs
+from .deliverable_specs import engine_requires_package_json, validate_tech_substantive_outputs
 from .hashing import compute_file_sha256, stable_json_sha256
 from .schemas import (
     ArtifactManifest,
@@ -269,8 +269,13 @@ def run_level1_checks(
     contract = session.state_events
 
     if task.kind == TaskKind.TECH:
+        # package.json 只对 SSOT required_files 含它的引擎（web/html）
+        # 是骨架必需件；Godot 骨架是 project.godot+GDScript 工具，
+        # 无条件要求会与 Godot AC 矛盾并触发同指纹硬闸死循环。
+        pkg_required = engine_requires_package_json(
+            getattr(session.tech_profile, "engine_plugin_id", None))
         has_pkg = (workdir / "game" / "package.json").exists()
-        if not has_pkg:
+        if pkg_required and not has_pkg:
             failed.append("TECH-001 缺少 game/package.json 工程骨架。")
         json_errors: List[str] = []
         for rel_json in ("game/package.json", "game/tsconfig.json"):
@@ -286,11 +291,11 @@ def run_level1_checks(
             _make_record(
                 "TASK.REQUIRED.OUTPUTS",
                 base_target,
-                "PASS" if (has_pkg and not json_errors) else "FAIL",
+                "PASS" if ((has_pkg or not pkg_required) and not json_errors) else "FAIL",
                 {
                     "source_task_id": task.task_id,
-                    "required_outputs": ["game/package.json"],
-                    "missing_paths": [] if has_pkg else ["game/package.json"],
+                    "required_outputs": ["game/package.json"] if pkg_required else [],
+                    "missing_paths": [] if (has_pkg or not pkg_required) else ["game/package.json"],
                     "json_errors": json_errors,
                 },
                 run_mode="REAL",

@@ -142,6 +142,22 @@ def get_engine_deliverable_spec(engine_plugin_id: Optional[str]) -> Tuple[Engine
     return ENGINE_DELIVERABLE_SPECS[DEFAULT_ENGINE_ID], False
 
 
+def engine_requires_package_json(engine_plugin_id: Optional[str]) -> bool:
+    """Whether the engine's TECH skeleton must ship ``game/package.json``.
+
+    SSOT is ``required_files``: web/html engines list it, godot4-2d
+    does not (its skeleton is project.godot + GDScript tools;
+    package.json is only a mock extra).  Checkers must use this
+    instead of demanding package.json unconditionally -- doing so
+    hard-parked Godot TECH-001 on a same-fingerprint convergence
+    gate while the producer correctly followed the Godot AC
+    (2026-12-21).  Unknown engines fall back to the default spec,
+    which requires it (conservative).
+    """
+    spec, _known = get_engine_deliverable_spec(engine_plugin_id)
+    return "game/package.json" in spec.required_files
+
+
 def get_mock_tech_paths(engine_plugin_id: Optional[str]) -> Tuple[str, ...]:
     """Ordered unique file paths produced by MockWorker for a known engine (minimal fallback if unknown)."""
     eid = normalize_engine_id(engine_plugin_id)

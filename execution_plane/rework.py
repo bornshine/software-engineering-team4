@@ -86,8 +86,37 @@ def impacted(plan, session, group, item):
     return sorted(item_ids), sorted(task_ids), sorted(group_ids)
 
 
-def release_rework(plan, session, rejected):
-    """Find affected execution packages and the source DAG projection they gate."""
+def release_rework(plan, session, rejected, *, scoped=False):
+    """Find affected execution packages and the source DAG projection they gate.
+
+    ``scoped=True`` is the explicit-adjudication path (reject_total with
+    rejected_task_ids / rejected_group_ids): only the named tasks' own
+    groups reopen.  Downstream groups keep their delivery; in
+    total-merger mode the revised package marks merged downstream
+    packages DIRTY on merge, and they clear via receive reverify --
+    reopening every downstream group for re-production (the legacy
+    closure below) destroys already-merged work that only needs
+    re-verification (2026-12-21: rejecting TECH+INTEG reopened all
+    8 groups because TECH is the DAG root).  Without explicit
+    adjudication the conservative full downstream closure applies.
+    """
+    groups = plan["groups"]
+    if scoped:
+        direct = {tid for tid in rejected
+                  if any(tid in entry["task_ids"] for entry in groups.values())}
+        affected = {gid for gid, entry in groups.items()
+                    if direct.intersection(entry["task_ids"])}
+        # Intra-group downstream items are reopened by
+        # _reopen_release_group; mirror them in the reset record.
+        reset = set(direct)
+        dispatched = plan.get("dispatched") or {}
+        for gid in affected:
+            items = (dispatched.get(gid) or {}).get("items") or {}
+            children = {tid: item.get("downstream_intra") or []
+                        for tid, item in items.items()}
+            for tid in direct.intersection(items):
+                reset |= downstream(tid, children)
+        return direct, affected, set(), set(direct), reset
     children = defaultdict(list)
     for tid, task in session.tasks.items():
         for parent in plan.get("task_edges", {}).get(tid, task.depends_on):
