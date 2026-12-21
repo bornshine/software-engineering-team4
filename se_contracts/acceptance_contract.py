@@ -25,13 +25,121 @@ _NUMBER = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
+#: 可执行条款编译：L1 意图 -> 注册表检查 ID 的确定性映射（契约/注册表驱动，无游戏专属词）。
+_CHECK_HINTS = {
+    "NAR": (
+        ("NAR.TEXT.LENGTH", re.compile(r"(?:不超过|≤|<=|字以内|上限|字数|字符数|长度|max[_ ]?chars)", re.I)),
+        ("NAR.TEXT.FORBIDDEN", re.compile(r"(?:禁用|禁止出现|不得出现|禁用词|禁用字面|forbidden)", re.I)),
+        ("NAR.INDEX.COVERAGE", re.compile(r"(?:index\.yaml|索引|逐条覆盖|覆盖.*(?:事件|状态)|trigger_event_ids|linked_state_ids)", re.I)),
+    ),
+    "ART": (
+        ("ART.PALETTE", re.compile(r"(?:色板|配色|palette|十六进制|#[0-9a-f]{6})", re.I)),
+        ("ART.FORMAT", re.compile(r"(?:格式|svg|png|jpe?g|webp|decode|可解码)", re.I)),
+        ("ART.SIZE", re.compile(r"(?:尺寸|分辨率|像素|\d+\s*[x×]\s*\d+|\bpx\b|size_px)", re.I)),
+        ("ART.REUSE.DECLARED", re.compile(r"(?:复用组|reuse_group|base_frame_id|基础帧)", re.I)),
+        ("ART.STATE.STRUCT_DIFF", re.compile(r"(?:状态差异|状态可辨|结构差异|不同\s*state|state\s*variant)", re.I)),
+    ),
+    "AUD": (
+        ("AUD.CLIP", re.compile(r"(?:削波|clipping|峰值|peak|32767)", re.I)),
+        ("AUD.DURATION", re.compile(r"(?:时长|秒|duration|seconds?|length|循环长度)", re.I)),
+        ("AUD.DECODE", re.compile(r"(?:wav|pcm|可解码|decode|可播放|16-bit)", re.I)),
+    ),
+    "SYS": (
+        ("SYS.NUMERIC.GROUNDING", re.compile(r"(?:数值接地|数值出处|裸数值|grounding|硬编码数值)", re.I)),
+    ),
+}
+_TARGET_MEASUREMENT_CHECK_ID = "TARGET.RANGE.MEASUREMENT"
+_UNCOMPILED_REASON = "semantic_intent_no_deterministic_check"
+
+
+def resolve_check_id(task_kind, statement):
+    """Map an acceptance criterion to a real check-registry id (None when semantic only)."""
+    kind = str(task_kind or "").upper()
+    for check_id, pattern in _CHECK_HINTS.get(kind, ()):
+        if pattern.search(str(statement or "")):
+            return check_id
+    return None
+
+
+def _measurement_unit(statement):
+    text = str(statement or "")
+    if re.search(r"毫秒|\bms\b", text, re.I):
+        return "ms"
+    if re.search(r"秒|\bs\b|seconds?|duration|length", text, re.I):
+        return "s"
+    if re.search(r"字|字符|chars?", text, re.I):
+        return "chars"
+    if re.search(r"像素|\bpx\b", text, re.I):
+        return "px"
+    return "count"
+
+
+def _compile_execution_fields(*, kind, strength, statement, path, check_ref, bounds):
+    """Compile an acceptance item into an executable clause with structured evidence."""
+    check_id = None
+    thresholds = None
+    evidence_spec = [{"source": "candidate_artifacts", "fields": ["path", "sha256"]}]
+    warnings = []
+    check_type = "qa_rubric"
+    if path:
+        check_type = "replay_scenario"
+        check_id = "SYS.SCENARIO.REPLAY"
+        check_ref["check_id"] = check_id
+        measurement = {"kind": "scenario_replay", "scenario_path": path, "check_id": check_id}
+        evidence_spec.append({"source": "approved_replay", "fields": ["scenario_id", "passed", "errors"]})
+    elif strength == "TARGET":
+        if bounds is not None:
+            lo, hi = (float(Decimal(bounds.group(1))), float(Decimal(bounds.group(2))))
+            thresholds = {"min": lo, "max": hi, "unit": _measurement_unit(statement)}
+            resolved = resolve_check_id(kind, statement)
+            check_id = resolved or _TARGET_MEASUREMENT_CHECK_ID
+            check_ref["check_id"] = check_id
+            measurement = {"kind": "numeric_range", "check_id": check_id, "min": lo, "max": hi,
+                           "measured_field": "measured_value", "inclusive": True}
+            evidence_spec.append({"source": "deterministic_check", "fields": ["check_id", "measured_value", "result"]})
+        else:
+            measurement = {"kind": "uncompiled", "reason": "target_missing_numeric_range"}
+            warnings.append("target_missing_numeric_range")
+    else:
+        resolved = resolve_check_id(kind, statement)
+        if resolved:
+            check_type = "deterministic"
+            check_id = resolved
+            check_ref["check_id"] = check_id
+            measurement = {"kind": "deterministic_check", "check_id": resolved}
+            evidence_spec.append({"source": "deterministic_check", "fields": ["check_id", "result", "evidence"]})
+        else:
+            measurement = {"kind": "semantic_rubric", "reason": _UNCOMPILED_REASON}
+            warnings.append(_UNCOMPILED_REASON)
+    evidence_spec.append({"source": "independent_qa", "fields": ["ac_id", "result", "evidence"]})
+    uncompiled = bool(warnings)
+    if strength == "TARGET" and uncompiled:
+        measurement = {"kind": "uncompiled", "reason": warnings[0]}
+    return {
+        "check_type": check_type,
+        "check_id": check_id,
+        "thresholds": thresholds,
+        "measurement": measurement,
+        "evidence_spec": evidence_spec,
+        "compiled": not uncompiled,
+        "uncompiled": uncompiled,
+        "uncompiled_code": warnings[0] if warnings else None,
+        "uncompiled_reason": (
+            "TARGET 缺少可解析的数值 range，无法编译为数值判定条款。" if strength == "TARGET" and uncompiled
+            else ("无法映射到确定性检查器，保留语义评审并显式标注未编译。" if uncompiled else None)
+        ),
+    }
+
+
 def compile_contract(task_entries, deliverables, registry, approval, *, handoff_version):
     tasks = {}
+    compile_warnings = []
     for entry in task_entries:
         req_id = entry["req_id"]
         requirement = deliverables.get(req_id)
         items = []
-        path = f"{get_scenario_dir(req_id)}index.yaml" if entry["kind"] == "SYS" and req_id else None
+        kind = entry["kind"]
+        path = f"{get_scenario_dir(req_id)}index.yaml" if kind == "SYS" and req_id else None
         if path not in approval["files"]:
             path = None
         for index, source_text in enumerate(getattr(requirement, "acceptance_criteria", ()), 1):
@@ -54,21 +162,33 @@ def compile_contract(task_entries, deliverables, registry, approval, *, handoff_
                 check_ref.update(scenario_path=path, scenario_sha256=approval["files"][path]["sha256"],
                                  scenario_ac_id=ac_id)
             bounds = _RANGE.fullmatch(label.split("=", 1)[1]) if "=" in label else None
-            items.append({
+            observable = statement or source_text
+            compiled = _compile_execution_fields(
+                kind=kind, strength=strength, statement=observable,
+                path=path, check_ref=check_ref, bounds=bounds,
+            )
+            item = {
                 "ac_id": ac_id, "source_req_id": req_id, "source_ac_id": source_id,
-                "source_text": source_text, "observable_statement": statement or source_text,
+                "source_text": source_text, "observable_statement": observable,
                 "strength": strength,
                 "range": list(bounds.groups()) if bounds else None,
-                "check_type": "replay_scenario" if path else "qa_rubric",
+                "check_type": compiled.pop("check_type"),
                 "check_ref": check_ref,
                 "evidence_required": ["candidate_artifacts", "independent_qa"] + (["approved_replay"] if path else []),
                 "translation_note": ("Approved replay and independent artifact review." if path
                                      else "Independent review against candidate artifacts."),
-            })
+                **compiled,
+            }
+            if item["uncompiled"]:
+                compile_warnings.append({
+                    "task_id": entry["task_id"], "ac_id": ac_id, "strength": strength,
+                    "code": item["uncompiled_code"], "message": item["uncompiled_reason"],
+                })
+            items.append(item)
         if items:
             tasks[entry["task_id"]] = items
     return {"schema_version": CONTRACT_SCHEMA, "version": 1, "handoff_version": handoff_version,
-            "tasks": tasks, "change_log": []}
+            "tasks": tasks, "change_log": [], "compile_warnings": compile_warnings}
 
 
 MIGRATION_REPUBLISH_KIND = "MIGRATION_REPUBLISH"
@@ -181,6 +301,7 @@ def republish_contract(fresh, previous, *, actor, signature, reason, at,
         "handoff_version": fresh.get("handoff_version"),
         "tasks": merged,
         "change_log": deepcopy(previous["change_log"]) + [entry],
+        "compile_warnings": deepcopy(fresh.get("compile_warnings") or []),
     }
 
 
