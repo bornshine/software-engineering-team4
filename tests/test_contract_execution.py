@@ -339,5 +339,45 @@ class TestProducerContractPrompt(unittest.TestCase):
         self.assertIsNotNone(pack_task_context)
 
 
+class TestSysRebuttalMetricAndGenericProfile(unittest.TestCase):
+    def test_rebuttal_metric_is_observable_and_generic_profile_refutes_without_legacy_names(self) -> None:
+        from se_contracts.level2_qa import _apply_grounding_review, get_sys_rebuttal_metrics
+        from se_contracts.schemas import VerifyFinding
+
+        before = get_sys_rebuttal_metrics()
+        self.assertEqual(before["schema_version"], "sys-rebuttal-metric/v1")
+        self.assertTrue(before["transitional"])
+        generic_doc = {
+            "req_id": "SYS-003",
+            "inputs": ["IN_TURN"],
+            "states": ["ST_VOLTAGE", "ST_CHARGE", "ST_SWITCH"],
+            "events": ["EVT_FULL"],
+            "initial_state": {"ST_VOLTAGE": 1.0, "ST_CHARGE": 0.0, "ST_SWITCH": "idle"},
+            "transitions": [
+                {"on_input": "IN_TURN", "mode": "similar", "set_state": {"ST_VOLTAGE": "+1"}},
+                {"on_input": "IN_CRANK", "when_state": {"ST_VOLTAGE": 1.0},
+                 "set_state": {"ST_CHARGE": "+0.5"}, "clamp": {"ST_CHARGE": [0, 1]}},
+                {"on_input": "IN_CRANK", "when_state": {"ST_CHARGE": {"gte": 1.0}},
+                 "set_state": {"ST_SWITCH": "done"}, "emit_events": ["EVT_FULL"]},
+            ],
+        }
+        excerpts = [{"path": "game/src/systems/sys-003/sys-003_system.json", "kind": "text",
+                     "content": json.dumps(generic_doc), "truncated": False}]
+        finding = VerifyFinding(
+            ac_id="SYS-003-AC1", result="FAIL", defect_type="IMPLEMENTATION",
+            evidence="未记录真实时长，仅凭 mode 判断，缺少真实时刻比较。")
+        reviewed, discarded, notes = _apply_grounding_review(
+            [finding], excerpts=excerpts,
+            changed_files=["game/src/systems/sys-003/sys-003_system.json"],
+            task_kind=TaskKind.SYS, numeric_grounding_mode="warn",
+            replay_passed=True, scenarios_frozen=True)
+        after = get_sys_rebuttal_metrics()
+        self.assertGreater(after["triggered_clauses"], before["triggered_clauses"])
+        self.assertGreater(after["triggered_findings"], before["triggered_findings"])
+        self.assertTrue(any("[sys_rebuttal_metric]" in n for n in notes))
+        self.assertTrue(discarded)
+        self.assertEqual(reviewed[0].result, "PASS")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -114,7 +114,7 @@ Git 差异只含合流清单时跳过下游复验；其余变化仍按依赖标�
     POST/G3 路径保留。测试：`tests/test_ccr_boundary_flows.py`（11 项）；
     `tests/test_single_chain_release_e2e.py` 在完整 HTML HTTP 链追加人工撤回、
     重派复验、真实 Edge 入口、隔离仓标签与 L2 持久化 RELEASED（模型仍为本地桩）。
-- **item 53 结构性修复任务包（2026-12-21，本地提交，尚未推送；基于 `6c071a6`）**：
+- **item 53 结构性修复任务包（2026-12-21，已普通快进推送 bornshine 与 new-SE；基线 `6c071a6`）**：
   - 任务 1（`1347e05`）：G2 迁移重发布保留 v3 验收契约 change_log 全链与版本单调递增，
     追加带人工 actor/签名/审批快照的 `MIGRATION_REPUBLISH` 记录；L1 原文与旧契约条款
     不一致显式报 `ERR_ACCEPTANCE_CONTRACT_L1_DRIFT` 待人工裁决（不静默覆盖）；L3
@@ -139,14 +139,42 @@ Git 差异只含合流清单时跳过下游复验；其余变化仍按依赖标�
   - 附带小项（`fde4b0c`）：L2 入站配 `protocol_key` 即强制验签；独立复核名单未配置禁用并告警；
     L2 独立回查 CCR 证据文件摘要/失败检查快照；L2 QA 证据预算超限降级为可重试
     `evidence_incomplete/NO_VERDICT`（不硬阻断）。测试 `tests/test_incidental_ccr_security.py`（2 项）。
-  - **全量门禁（2026-12-21 最终复跑）**：111 模块 / 110 通过 / 1 失败（仍为既有
-    `test_model_pool` 2 项本地设置夹具缺失）；1099 ran / 16 skipped / 2 failures / 0 errors，
-    较基线 107 模块 1080 ran 新增 4 个测试模块 19 项无新增失败；完整报告见
-    `docs/12_21_item53_structural_repair_report.md`。
-  - **未完成**：任务 4（契约从治理账本变执行事实源）与任务 5（三引擎回放语义统一及跨引擎
-    一致性测试）尚未实施；证据预算自动分片续读未实现（仅可重试 NO_VERDICT 口径）。
-    下一步按任务包顺序先做任务 4 的编译可执行条款/检查器消费/QA strength 消费/提示词注入
-    与遗留入口补 published_plan，再做任务 5 的 Py/mjs/Godot 五处边界对齐与 fixture 常驻测试。
+  - 任务 4（`afba83a` + `9042304` + `2ac3247`）：契约从治理账本变执行事实源。
+    编译（`afba83a`）为每条契约项产出可执行条款：`check_id`（注册表映射）、`thresholds`
+    （TARGET range 解析为数值上下限+单位）、`measurement`/`evidence_spec` 结构化证据，
+    无法编译项显式 `uncompiled` + `compile_warnings`（不再静默 qa_rubric）。
+    确定性消费与判卷（`9042304`）：新增 `se_contracts/contract_checks.py`，按契约项
+    `check_id`/TARGET range/场景回放回填逐项 verdict；HARD 失败必 FAIL、TARGET 按 range
+    数值判定（超范围 FAIL/范围内 PASS，覆盖 QA 自述）、ADVISORY 失败仅记 advisory 不阻塞；
+    L2 QA `contract_checks` 四布尔由确定性门事实覆盖 QA 自述并留痕 overrides。
+    提示词/入口/隔离（`2ac3247`）：生产者验收段由 `contract_acceptance_prompt` 从契约生成，
+    删除 SYS/Godot 提示词中游戏专属硬编码状态名与整段题材常量；遗留入口（e8_receiver、
+    run_qa_final、revision.source_input/dispatch）补传 `published_plan`；无编译契约回退
+    L1 原文时显式 `NO_COMPILED_CONTRACT_RAW_L1_FALLBACK` 告警（不增顶层键保持旧指纹兼容）；
+    共享层游戏硬编码隔离为遗留题材白名单/通用契约驱动（SYS 反驳支持通用契约画像）；
+    SYS 反驳兜底保留为过渡措施并输出 `sys-rebuttal-metric/v1` 可观测指标。
+    测试 `tests/test_contract_execution.py`（12 项，含非西游咖啡店题材迷你契约全链判定）。
+  - 任务 5（`c384c03`）：以 Python 解释器为语义基准对齐三引擎五处边界（mode 缺省、
+    输入 ID 归一、save/load、frame_policy、恒真/空 transitions 拦截）；mjs 补 `canonInput`，
+    Godot 模板补 mode 缺省对齐、save/load、frame_policy、恒真与空 transitions 拦截；
+    Python 补空 transitions 拦截与结构拒绝不应用规则。常驻夹具
+    `fixtures/replay_semantics/fixtures.json`（9 用例、五边界各含对齐前后对照）与测试
+    `tests/test_replay_semantics_consistency.py`（4 项：夹具完整性、Py+mjs 全跑一致、
+    Godot 模板静态断言、Godot 运行用例在无 CLI 时 skipped）。对齐说明与 Godot 发布入口
+    验证强度差异见 `docs/12_21_replay_semantics_alignment.md`；发布证据新增
+    `verification_strength`（HTML 真实指针点击 / Godot 无头直调 se_drive）。
+  - **全量门禁（2026-12-21 最终复跑）**：113 模块 / 112 通过 / 1 失败（仍为既有
+    `test_model_pool` 2 项本地设置夹具缺失）；1115 ran / 17 skipped / 2 failures / 0 errors
+    （相对上一轮 111 模块 1099 ran / 16 skipped 新增 2 模块 16 项与 1 项 Godot 无 CLI 跳过，
+    无新增失败或错误）；完整报告见 `docs/12_21_item53_structural_repair_report.md` 与
+    `docs/12_21_item53_task4_5_report.md`。
+  - **未完成**：证据预算自动分片/摘要续读未实现（当前仅超限降级为可重试
+    `evidence_incomplete/NO_VERDICT`）；SYS/场景类人工批准后的 G2 重冻结完整 L2→L3
+    重派真实链路未真跑验证（现有测试覆盖计划级 G2 重冻结登记）；本机无 Godot 4 CLI，
+    Godot 回放运行一致性用例 skipped（模板/夹具/测试代码已落地），Godot 发布入口未补
+    `InputEvent` 注入（以发布证据 `verification_strength` 标注强度差异）。下一步在有 Godot
+    4.x 的机器补跑 `tests/test_replay_semantics_consistency.py`，再做证据预算自动分片续读
+    与 G2 重冻结整链真跑。
 - **主线分支 `new-SE`**；`main` 不直接动（合并须经负责人确认，PR #23 曾 dirty 待处理）。
 `bornshinenew` 为 HTML RELEASED 的历史分支，不再推进。
 - **`bornshinenew2` 修复轮（2026-12-21，自 new-SE@00f0303 切出，待负责人审查合并）**：
