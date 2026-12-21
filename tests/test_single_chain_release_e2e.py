@@ -502,8 +502,28 @@ class TestSingleChainRelease(unittest.TestCase):
 
             processed = {}
             boot = "TG-BOOTSTRAP-TECH"
-            first_boot = deliver_group(boot, activate=False)
+            first_boot = deliver_group(boot)
             processed[boot] = first_boot
+            audio_gid, audio_tid = "TG-GDD-M01", "AUD-001"
+            dispatched = engine.dispatch_ready_groups(pid, group_id=audio_gid)
+            self.assertEqual(dispatched["dispatched_groups"], [audio_gid], dispatched)
+            group = exec_rt.get_snapshot(pid)["groups"][audio_gid]
+            stale_auth = group["manifest"]["authorization_id"]
+            stale_fields = {"authorization_id": stale_auth, "group_id": audio_gid, "task_id": audio_tid}
+            with patch("execution_plane.service.CLAIM_SECONDS", 0):
+                expired = cmd("claim", expected_revision=group["items"][audio_tid]["state_revision"], **stale_fields)
+            item = expired["groups"][audio_gid]["items"][audio_tid]
+            with self.assertRaises(OrchestratorError) as expired_lease:
+                cmd("submit", expected_revision=item["state_revision"], claim_token=item["claim"]["token"],
+                    generation=item["claim"]["generation"], **stale_fields)
+            self.assertEqual(expired_lease.exception.details["reason"], "claim_expired")
+            stale_submission = {"expected_revision": item["state_revision"],
+                                "claim_token": item["claim"]["token"],
+                                "generation": item["claim"]["generation"], **stale_fields}
+            # 先让旧授权组完成一次生效交付（释放 L2 预算预留），再重开活动前驱，
+            # 使该组的上游生效回执发生漂移并验证定向重签闭环。
+            first_audio = deliver_group(audio_gid)
+            self.assertEqual(first_audio["verdict"], "TECH_ACCEPTED", first_audio)
 
             before_rework = exec_rt.get_snapshot(pid)["integration"]["rework_generation"]
             with self.assertRaises(OrchestratorError) as unknown_attribution:
@@ -515,7 +535,7 @@ class TestSingleChainRelease(unittest.TestCase):
             self.assertEqual(unchanged["groups"][boot]["delivery"]["package_sha256"], first_boot["package_sha256"])
             rejected = cmd(
                 "reject_total", rejected_by="isolated-test", audit_id="rework-1",
-                reason="deterministic rework before activation",
+                reason="deterministic revision of the active predecessor",
                 rejected_task_ids=["TECH-001"])
             self.assertEqual(rejected["integration_action"]["status"], "REWORK")
             rework_generation = rejected["integration"]["rework_generation"]
@@ -532,11 +552,28 @@ class TestSingleChainRelease(unittest.TestCase):
             self.assertNotEqual(second_boot["candidate_commit"], first_boot["candidate_commit"])
             processed[boot] = second_boot
 
-            audio_gid, audio_tid = "TG-GDD-M01", "AUD-001"
-            dispatched = engine.dispatch_ready_groups(pid, group_id=audio_gid)
-            self.assertEqual(dispatched["dispatched_groups"], [audio_gid], dispatched)
+            with self.assertRaisesRegex(OrchestratorError, "上游生效回执已改变"):
+                cmd("submit", **stale_submission)
+            drift = engine.sync_execution(pid)
+            self.assertEqual(drift["l3_projection_issues"][audio_gid]["reason"], "upstream_receipt_drift")
+            self.assertNotIn(audio_gid, drift.get("rework_groups") or [])
+            previous_plan_sha256 = published["plan_sha256"]
+            reset = cmd("reject_total", rejected_by="isolated-test", audit_id="upstream-drift-1",
+                        reason="Reissue the dispatched group against the accepted predecessor",
+                        rejected_group_ids=[audio_gid])
+            self.assertEqual(reset["integration_action"]["rework"]["affected_groups"], [audio_gid])
+            rework_generation = reset["integration"]["rework_generation"]
+            recovered = engine.sync_execution(pid)
+            self.assertEqual(recovered.get("rework_groups"), [audio_gid], recovered)
+            self.assertEqual(recovered["rework_redispatched"][audio_gid]["dispatched_groups"], [audio_gid], recovered)
             group = exec_rt.get_snapshot(pid)["groups"][audio_gid]
+            self.assertEqual(group["manifest"]["graph_sha256"], previous_plan_sha256)
+            self.assertEqual(group["manifest"]["groups"][0]["approved_upstream"][boot]["package_sha256"],
+                             second_boot["package_sha256"])
+            with self.assertRaises(OrchestratorError):
+                cmd("submit", **stale_submission)
             original_auth = group["manifest"]["authorization_id"]
+            self.assertNotEqual(original_auth, stale_auth)
             auth_fields = {"authorization_id": original_auth, "group_id": audio_gid, "task_id": audio_tid}
             claimed = cmd("claim", expected_revision=group["items"][audio_tid]["state_revision"], **auth_fields)
             item = claimed["groups"][audio_gid]["items"][audio_tid]
