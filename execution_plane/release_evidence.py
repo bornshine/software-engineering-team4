@@ -180,6 +180,12 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
                           declared_base_sha256=declared_base)
         elif path in managed_paths and outcome.tree_files.get(path) == change["after_sha256"]:
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
+        elif path in {"contracts/tech_profile.yaml", "contracts/state_events.json",
+                      "contracts/asset_schemas.json"}:
+            # Authoritative contract files written by the merger/workspace
+            # (write_contracts_to_main), not by the producing group; their
+            # digests are bound by plan/contract hashes elsewhere.
+            change.update(writer="contract_managed", declared_base_sha256=change["before_sha256"])
         elif path.startswith("game/src/generated/"):
             # Merger-generated indexes (narrative/audio/art registries).
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])

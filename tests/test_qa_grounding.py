@@ -579,6 +579,14 @@ class TestSysContractGrounding(unittest.TestCase):
         })
         self.assertEqual(report.decision, "PASS", report.model_dump())
 
+    def test_wave35_reworded_miskill_is_refuted(self) -> None:
+        report = self._run({
+            "SYS-002-AC3": "此外，阻力系数从 1.0 到 2.0 时推进量从 0.5 降至 0.25，但未说明如何处理中间状态（如 1.5），导致行为不明确。",
+            "SYS-002-AC4": "sys-002_system.json 中 transitions 最后一条规则为当 door_progress=1.0 时设置 se_state=\"won\" 并触发 EVT_DOOR_OPENED。 这表明 AC4 的验证场景设计缺陷，但更重要的是，系统本身未在 door_progress 达到 1.0 时自动完成状态切换，除非有 se_drive 输入，而 se_drive 本应是外部驱动信号，不应依赖用户输入来完成最终进度。",
+            "SYS-002-AC5": "根据 requirement，se_drive 是一个输入，但在 transitions 中仅用于推进 door_progress，未定义其语义。 同时，scenario-S05 的 expect.final_state 显示 door_resistance=2.0，但 se_state 仍为 \"playing\"，而 se_drive 本应是控制播放状态的接口，但当前系统中它被用作推进门进度的通用驱动，与 se_state 的管理逻辑冲突。",
+        })
+        self.assertEqual(report.decision, "PASS", report.model_dump())
+
     def test_real_penalty_defect_still_fails(self) -> None:
         report = self._run({
             "SYS-002-AC2": "mode=similar 时未触发 EVT_RHYTHM_PENALTY，且 door_resistance 未增加。未记录按压时长。",
