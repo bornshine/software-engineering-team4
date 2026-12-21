@@ -17,7 +17,8 @@ from pathlib import Path
 from .check_registry import CHECK_VERSION
 from .hashing import compute_file_sha256, stable_json_sha256
 from .acceptance_contract import (
-    CONTRACT_SCHEMA, compile_contract, normalize_envelope_policy, validated_predecessors,
+    CONTRACT_SCHEMA, compile_contract, normalize_envelope_policy, republish_contract,
+    validated_predecessors,
 )
 from .schemas import OrchestratorError, TaskKind, TaskRecord
 from .write_scope import get_scenario_dir
@@ -114,7 +115,7 @@ def _group_rules(groups):
 
 def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
                            check_config_error=None, scenario_approval=None, compile_intent=True,
-                           envelope_policy=None):
+                           envelope_policy=None, previous_contract=None, migration=None):
     """冻结「什么算完成」的判据摘要（可得范围内，缺失项显式标注来源）。
 
     - 检查注册表：check_config 在场时绑定 registry_version/registry_sha256/
@@ -241,6 +242,12 @@ def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
             basis["deterministic_checks"] = deepcopy(check_config["checks"])
             contract = compile_contract(task_entries, deliverables, check_registry, scenario_approval,
                                         handoff_version=bundle.manifest.spec_version)
+            if previous_contract is not None:
+                if not isinstance(migration, dict):
+                    raise OrchestratorError("ERR_CONTRACT_MIGRATION_INVALID",
+                                            "迁移重发布缺少人工签名记录。")
+                contract = republish_contract(contract, previous_contract,
+                                              scenario_approval=scenario_approval, **migration)
             basis["acceptance_contract"] = contract
             basis["acceptance_contract_sha256"] = stable_json_sha256(contract)
             basis["envelope_policy"] = normalize_envelope_policy(envelope_policy)
@@ -357,11 +364,12 @@ def published_acceptance_evidence(published_plan):
 
 def publish_plan(session, plan, *, bundle=None, check_config=None,
                  check_config_error=None, scenario_approval=None, envelope_policy=None,
-                 compile_intent=True):
+                 compile_intent=True, previous_contract=None, migration=None):
     basis = build_acceptance_basis(
         session, plan["groups"], bundle=bundle, check_config=check_config,
         check_config_error=check_config_error, scenario_approval=scenario_approval,
-        envelope_policy=envelope_policy, compile_intent=compile_intent)
+        envelope_policy=envelope_policy, compile_intent=compile_intent,
+        previous_contract=previous_contract, migration=migration)
     content = {
         "schema_version": "release-plan/v1",
         "project_id": session.project_id, "spec_version": session.spec_version,

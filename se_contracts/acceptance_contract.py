@@ -3,7 +3,7 @@
 import re
 from copy import deepcopy
 from decimal import Decimal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .hashing import stable_json_sha256
 from .schemas import OrchestratorError
@@ -69,6 +69,118 @@ def compile_contract(task_entries, deliverables, registry, approval, *, handoff_
             tasks[entry["task_id"]] = items
     return {"schema_version": CONTRACT_SCHEMA, "version": 1, "handoff_version": handoff_version,
             "tasks": tasks, "change_log": []}
+
+
+MIGRATION_REPUBLISH_KIND = "MIGRATION_REPUBLISH"
+_TASK_CHANGE_KINDS = {"in_envelope_target", "independent_review", "human_adjudication"}
+
+
+def _replay_previous_statements(previous, fresh_item, tid, ac_id):
+    """Replay the recorded change chain over the fresh L1 clause; return effective text."""
+    statement = fresh_item["observable_statement"]
+    changes = previous.get("change_log") or []
+    by_id = {entry.get("change_id"): entry for entry in changes if isinstance(entry, dict)}
+    for change in changes:
+        if not isinstance(change, dict):
+            return None
+        kind = change.get("kind")
+        if change.get("task_id") not in (None, tid) or change.get("ac_id") not in (None, ac_id):
+            continue
+        if kind == "withdrawal":
+            withdrew = by_id.get(change.get("withdraws_change_id")) or {}
+            request = withdrew.get("request") or {}
+            if statement != request.get("proposed_standard"):
+                return None
+            statement = change.get("restored_statement")
+        elif kind in _TASK_CHANGE_KINDS or kind in (None, ""):
+            request = change.get("request")
+            if not isinstance(request, dict):
+                return None
+            if request.get("ac_id") != ac_id or request.get("task_id") != tid:
+                continue
+            if statement != request.get("original_standard"):
+                return None
+            statement = request.get("proposed_standard")
+        elif kind == MIGRATION_REPUBLISH_KIND:
+            continue
+        else:
+            return None
+    return statement
+
+
+def republish_contract(fresh, previous, *, actor, signature, reason, at,
+                       scenario_approval=None, change_id=None):
+    """Re-publish a compiled contract without dropping the historical change chain."""
+    require_human_signature(actor, signature, action="契约迁移重发布",
+                            code="ERR_CONTRACT_MIGRATION_SIGNATURE")
+    if (not isinstance(reason, str) or not reason.strip() or len(reason) > 2000
+            or not isinstance(at, str) or not at.strip()):
+        raise OrchestratorError("ERR_CONTRACT_MIGRATION_INVALID", "迁移重发布缺少原因或时间。")
+    if (not isinstance(previous, dict) or previous.get("schema_version") != CONTRACT_SCHEMA
+            or type(previous.get("version")) is not int or previous.get("version") < 1
+            or not isinstance(previous.get("change_log"), list)):
+        raise OrchestratorError("ERR_CONTRACT_MIGRATION_INVALID", "旧契约缺少有效变更链。")
+    old_tasks = previous.get("tasks") or {}
+    new_tasks = fresh.get("tasks") or {}
+    if set(old_tasks) != set(new_tasks):
+        raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_L1_DRIFT",
+                                "L1 原文任务集合与已冻结契约不一致，须人工裁决后再重发布。")
+    merged = {}
+    for tid in sorted(fresh["tasks"]):
+        old_items = old_tasks.get(tid) or []
+        new_items = new_tasks.get(tid) or []
+        old_by_ac = {item.get("ac_id"): item for item in old_items}
+        new_by_ac = {item.get("ac_id"): item for item in new_items}
+        if list(old_by_ac) != list(new_by_ac):
+            raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_L1_DRIFT",
+                                    f"L1 原文验收项与已冻结契约不一致: {tid}。")
+        replayed = []
+        for item in new_items:
+            ac_id = item["ac_id"]
+            old_item = old_by_ac[ac_id]
+            for key in ("source_text", "strength", "range", "source_req_id",
+                        "source_ac_id", "check_type"):
+                if old_item.get(key) != item.get(key):
+                    raise OrchestratorError(
+                        "ERR_ACCEPTANCE_CONTRACT_L1_DRIFT",
+                        f"L1 原文条款与已冻结契约不一致: {tid}/{ac_id} ({key})。")
+            effective = _replay_previous_statements(previous, item, tid, ac_id)
+            if effective != old_item.get("observable_statement"):
+                raise OrchestratorError(
+                    "ERR_ACCEPTANCE_CONTRACT_L1_DRIFT",
+                    f"L1 原文条款与已冻结契约不一致，须人工裁决: {tid}/{ac_id}。")
+            published_item = deepcopy(item)
+            published_item["observable_statement"] = old_item["observable_statement"]
+            replayed.append(published_item)
+        merged[tid] = replayed
+    try:
+        change_id = change_id or str(uuid4())
+        if str(UUID(str(change_id))) != change_id:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise OrchestratorError("ERR_CONTRACT_MIGRATION_INVALID", "迁移变更编号必须为 UUID。")
+    entry = {
+        "kind": MIGRATION_REPUBLISH_KIND,
+        "change_id": change_id,
+        "at": at.strip(),
+        "actor": actor.strip(),
+        "signature": signature.strip(),
+        "reason": reason.strip(),
+        "previous_contract_version": previous["version"],
+        "previous_contract_sha256": stable_json_sha256(previous),
+        "previous_handoff_version": previous.get("handoff_version"),
+        "handoff_version": fresh.get("handoff_version"),
+        "differences": [],
+    }
+    if isinstance(scenario_approval, dict):
+        entry["scenario_approval"] = deepcopy(scenario_approval)
+    return {
+        "schema_version": CONTRACT_SCHEMA,
+        "version": previous["version"] + 1,
+        "handoff_version": fresh.get("handoff_version"),
+        "tasks": merged,
+        "change_log": deepcopy(previous["change_log"]) + [entry],
+    }
 
 
 def contract_context(published_plan, task_id):
@@ -547,6 +659,27 @@ def apply_recorded_acceptance_change(plan, change, task_kind):
             actor=change["actor"], signature=change["signature"], reason=change["reason"],
             expected_previous_plan_sha256=change.get("previous_plan_sha256"),
             expected_previous_basis_sha256=change.get("previous_basis_sha256"))
+    elif kind == MIGRATION_REPUBLISH_KIND:
+        require_human_signature(change.get("actor"), change.get("signature"),
+                                action="契约迁移重发布",
+                                code="ERR_CONTRACT_MIGRATION_SIGNATURE")
+        if (not isinstance(change.get("reason"), str) or not change["reason"].strip()
+                or not isinstance(change.get("at"), str) or not change["at"].strip()
+                or type(change.get("previous_contract_version")) is not int):
+            raise OrchestratorError("ERR_CONTRACT_MIGRATION_INVALID", "迁移重发布记录无效。")
+        advanced = deepcopy(plan)
+        advanced["plan_version"] += 1
+        contract = advanced["acceptance"]["acceptance_basis"]["acceptance_contract"]
+        if contract.get("version") != change["previous_contract_version"]:
+            raise OrchestratorError("ERR_CONTRACT_MIGRATION_INVALID", "迁移重发布版本不连续。")
+        contract["version"] = change["previous_contract_version"] + 1
+        if "handoff_version" in change:
+            contract["handoff_version"] = change["handoff_version"]
+        if isinstance(change.get("scenario_approval"), dict):
+            advanced["acceptance"]["acceptance_basis"]["scenario_approval"] = deepcopy(
+                change["scenario_approval"])
+        contract["change_log"].append(deepcopy(change))
+        advanced = _seal_plan(advanced)
     else:
         raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST",
                                 f"未知验收变更类型: {kind}。")
@@ -579,8 +712,10 @@ def validated_predecessors(plan, original_contract, tasks):
     replay["plan_sha256"] = stable_json_sha256({k: v for k, v in replay.items() if k != "plan_sha256"})
     predecessors = []
     for change in changes:
-        task = tasks[change["task_id"]]
-        kind = getattr(task.kind, "value", task.kind)
+        kind = None
+        if change.get("kind") != MIGRATION_REPUBLISH_KIND:
+            task = tasks[change["task_id"]]
+            kind = getattr(task.kind, "value", task.kind)
         predecessors.append(replay["plan_sha256"])
         replay = apply_recorded_acceptance_change(replay, change, kind)
     if replay != plan:

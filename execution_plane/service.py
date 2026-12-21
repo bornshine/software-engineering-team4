@@ -1721,6 +1721,23 @@ class ExecutionService:
             require(len(new_changes) == len(old_changes) + 1 and new_changes[:-1] == old_changes,
                     "CCR 计划须按代次逐次采用。")
             change = new_changes[-1]
+            if change.get("kind") == "MIGRATION_REPUBLISH":
+                from se_contracts.acceptance_contract import apply_recorded_acceptance_change
+
+                expected = apply_recorded_acceptance_change(frozen, change, None)
+                require(expected == published,
+                        "迁移重发布改变了未记录的验收项或版本链。")
+                require_frozen_context(published, session, bundle)
+                plan.setdefault("plan_migrations", []).append({
+                    "from_plan_sha256": frozen.get("plan_sha256"),
+                    "to_plan_sha256": published.get("plan_sha256"),
+                    "plan_version": published.get("plan_version"),
+                    "migration_change_id": change.get("change_id"),
+                    "adopted_at": utc_now_iso()})
+                plan["published_plan"] = published
+                plan["graph_sha256"] = published["plan_sha256"]
+                plan["revision_seq"] = published["plan_version"]
+                return plan
             require(change["group_id"] == grant_group_id, "CCR 升版必须随对应组的新 E1 发送。")
             group = plan["dispatched"].get(change["group_id"]) or {}
             task = session.tasks[change["task_id"]]

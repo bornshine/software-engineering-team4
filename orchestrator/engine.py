@@ -2853,13 +2853,24 @@ class OrchestratorEngine:
         if migrating:
             approval["supersedes_plan_sha256"] = old_plan.get("plan_sha256")
             approval["migrated_dispatched_groups"] = sorted(state["dispatched"])
+        old_contract = (old_plan.get("acceptance", {}).get("acceptance_basis", {})
+                        .get("acceptance_contract"))
+        compile_intent = not migrating or bool(old_contract)
+        migration = None
+        if compile_intent and old_contract:
+            migration = {
+                "actor": actor, "signature": manifest_sha256,
+                "reason": "G2 场景冻结迁移重发布：保留验收契约变更链并追加 MIGRATION_REPUBLISH",
+                "at": approval["approved_at"],
+            }
         plan["published_plan"] = publish_plan(
             session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])}, bundle=bundle,
             check_config=check_config,
             scenario_approval=approval,
-            compile_intent=not migrating or bool((old_plan.get("acceptance", {}).get(
-                "acceptance_basis", {})).get("acceptance_contract")),
-            envelope_policy=(self.config.get("envelope_policy") or {}).get(session.project_id))
+            compile_intent=compile_intent,
+            envelope_policy=(self.config.get("envelope_policy") or {}).get(session.project_id),
+            previous_contract=old_contract if compile_intent else None,
+            migration=migration)
         self._save_e1_e8_state(session.project_id, state)
         session.gate_decisions.append(GateDecision(
             gate_id="G2", target=session.project_id, option="approve_scenarios",
