@@ -150,5 +150,21 @@ class MaterializeToleranceTests(unittest.TestCase):
         self.assertTrue(details["strerror"])
 
 
+    def test_result_list_alias_for_files(self):
+        # qwen4-max 真跑格式：{"result": [{"path","content"}]}
+        path = "game/assets/art/req-art-001/door.svg"
+        manifest = materialize(
+            {"result": [{"path": path, "content": "<svg/>"}]},
+            self.context, self.root)
+        self.assertEqual([entry.path for entry in manifest.files], [path])
+        self.assertEqual((self.root / path).read_text(encoding="utf-8"), "<svg/>")
+
+    def test_result_alias_still_enforces_write_scope(self):
+        with self.assertRaises(OrchestratorError):
+            materialize(
+                {"result": [{"path": "outside/evil.txt", "content": "x"}]},
+                self.context, self.root)
+
+
 if __name__ == "__main__":
     unittest.main()

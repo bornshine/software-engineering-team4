@@ -465,5 +465,16 @@ class TestSysContractGate(_GateBase):
         self.assertIn("EVT_B", evidence)
 
 
+class ContractExcerptBudgetTests(unittest.TestCase):
+    def test_contract_budget_exceeds_default_and_covers_integ_file(self):
+        # 2026-12-21 真跑：联调集成测试 10115 字节被 10000 预算截断，
+        # L2 QA 连续两版以无法核验打回。契约预算必须真放大。
+        from se_contracts.level2_qa import _l2_excerpt_budget
+        budget = _l2_excerpt_budget({"output_contract": {}})
+        self.assertGreater(budget["max_chars_per_file"], 12000)
+        self.assertGreater(budget["max_total_chars"], 60000)
+        self.assertGreaterEqual(budget["max_chars_per_file"], 10115)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2035,8 +2035,10 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
 # 且 mock 夹具不承担契约落地语义；无 output_contract 的手写上下文保持旧行为。
 
 L2_CONTRACT_GATE_VERSION = "l2-contract-gate-v1"
-_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 10000
-_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 30000
+# 2026-12-21 真跑实证：旧值 10000/30000 名为放大实则小于默认 12000/60000，
+# 联调集成测试 10115 字节被截断，L2 QA 以无法核验连续两版打回 INTEG。
+_L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 24000
+_L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 90000
 _L2_RUNTIME_INTEG_TASK_ID = "INTEG-RUNTIME"
 _L2_TEST_FILE_NAME_RE = re.compile(
     r"(?:^test_.+\.py$|(?:_test|_tests|\.test|\.spec)\.[A-Za-z0-9]+$)", re.I

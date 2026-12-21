@@ -1960,6 +1960,12 @@ def _materialize_assets_per_item(kind: str, context: dict, root: Path, manifest)
 
 def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: bool = True) -> ArtifactManifest:
     files = result.get("files") if isinstance(result, dict) else None
+    if files is None and isinstance(result, dict) and isinstance(result.get("result"), list):
+        # 2026-12-21 真跑实证：qwen4-max 把产物列表写在 result 键下
+        # （{"result": [{"path": ..., "content": ...}]}），内容合格但键名
+        # 不符被 missing_files_field 整批拒收、返工空转。接受 result
+        # 列表为 files 别名；写域护栏与逐文件校验不变，不降标准。
+        files = result["result"]
     if not isinstance(files, list) or not 1 <= len(files) <= 100:
         if not isinstance(result, dict) or "files" not in result:
             reason = "missing_files_field"
