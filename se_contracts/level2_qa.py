@@ -1286,7 +1286,7 @@ _SYS_CONCRETE_DEFECT_RE = re.compile(
 _SYS_DURATION_CLAIM_RE = re.compile(
     r"按压时长|时长记录|时长比较|真实时长|真实时刻|起始时间|开始时间|"
     r"历史时长|历史按压|按压序列|跨动作|连续相似|节奏判断|节奏记忆|记录每次按压|time_diff|last_press|press_duration|"
-    r"依赖于输入模式而非|仅通过\s*mode|仅凭\s*mode|虚假触发"
+    r"依赖于输入模式而非|仅通过\s*mode|仅凭\s*mode|虚假触发|未定义[^。；\n]{0,16}(?:相似|判定)|相似[^。；\n]{0,12}判定逻辑"
 )
 _SYS_NUMERIC_PROVENANCE_RE = re.compile(
     r"硬编码|无出处|没有出处|未在[^，。；\n]{0,20}声明|未声明|注册表|"
@@ -1300,7 +1300,7 @@ _SYS_COVERAGE_CLAIM_RE = re.compile(
     r"未与[^。；\n]{0,20}对齐|无法被有效覆盖|覆盖缺口|未有效覆盖|"
     r"未验证[^。；\n]{0,24}(?:真实接收|接收或处理|处理该信号)|"
     r"door_progress[^。；\n]{0,40}(?:未达到|没有达到|未达|始终为\s*0|停留在\s*0)|"
-    r"最终状态始终为\s*0|推进量过小|推进量不足|最大仅\s*0\.5|"
+    r"最终状态始终为\s*0|推进量过小|推进量不足|最大仅\s*0\.5|final_state[^。；\n]{0,40}door_progress[^。；\n]{0,20}0|未实际推进进度|最终状态未达\s*1\.0|"
     r"缺少[^。；\n]{0,30}达到\s*1\.0[^。；\n]{0,20}(?:检测|状态变更|规则)|"
     r"未实现持续推进|持续推进逻辑",
     re.I,
@@ -1433,6 +1433,14 @@ def _refute_sys_contract_claim(
             "按压时长分支靠 mode=similar 区分是 SYS 契约明文约定"
             "（回放器不提供真实时刻/时长），且产物 transitions 确有 "
             "mode=similar 规则；以未记录/未比较真实时长判 FAIL 与约定矛盾"
+        )
+    if (
+        facts["increments_agreed"]
+        and re.search(r"阻力[^。；\n]{0,24}(?:未影响|不影响|未改变)[^。；\n]{0,12}推进|开启速度随阻力", clause)
+    ):
+        return (
+            "产物 se_drive 推进量 0.5/0.25/0.125 随 door_resistance 分档，"
+            "阻力影响推进量有产物事实确证，该指控与事实矛盾"
         )
     if (
         facts["increments_agreed"]

@@ -562,6 +562,14 @@ class TestSysContractGrounding(unittest.TestCase):
         self.assertEqual(report.decision, "PASS", report.model_dump())
         self.assertTrue(all(f.result == "PASS" for f in report.findings))
 
+    def test_wave33_reworded_miskill_is_refuted(self) -> None:
+        report = self._run({
+            "SYS-002-AC2": "sys-002_system.json 中 IN_RELEASE 仅在 mode=similar 时增加阻力，但未定义‘相似’的判定逻辑。",
+            "SYS-002-AC3": "阻力系数变化未影响推进量，违背‘石门开启速度随阻力变化’的要求。",
+            "SYS-002-AC4": "sys-002_system.json 中 when_state: {door_progress: 1.0} 触发 se_state 变为 won 并 emit EVT_DOOR_OPENED，但 scenario_replay.gd 在所有测试中 final_state 的 door_progress 均为 0.0，说明系统未实际推进进度。最终状态未达 1.0，无法触发胜利状态。",
+        })
+        self.assertEqual(report.decision, "PASS", report.model_dump())
+
     def test_real_penalty_defect_still_fails(self) -> None:
         report = self._run({
             "SYS-002-AC2": "mode=similar 时未触发 EVT_RHYTHM_PENALTY，且 door_resistance 未增加。未记录按压时长。",
