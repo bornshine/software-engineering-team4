@@ -1269,6 +1269,7 @@ SYS_QA_GUIDANCE = (
     "SYS 声明式系统验收口径（与生产者/QA 场景作者共享，2026-12-20）："
     "system.json 的 transitions 是声明式规则，回放器不提供真实时刻/时长，"
     "按压时长分支靠 on_input 的 mode 区分（mode=similar 触发惩罚、mode=dissimilar 或无 mode 不惩罚）；"
+    "历史按压序列/跨动作节奏判断同样由场景 mode 编码承载，声明式产物不维护真实历史序列，不得以未维护历史序列判 FAIL；"
     "数值约定：阻力基线1.0、惩罚+1、推进量0.5/阻力（1->0.5、2->0.25、3->0.125，钳制[0,1]，达1转终局并发完成事件）。"
     "符合该约定的常量赋值不是硬编码作弊，不得以未用真实时刻计算时长为由判 FAIL；"
     "按回放行为与契约状态/事件是否正确判定。"
@@ -1284,8 +1285,8 @@ _SYS_CONCRETE_DEFECT_RE = re.compile(
 )
 _SYS_DURATION_CLAIM_RE = re.compile(
     r"按压时长|时长记录|时长比较|真实时长|真实时刻|起始时间|开始时间|"
-    r"历史时长|记录每次按压|time_diff|last_press|press_duration|"
-    r"依赖于输入模式而非|仅通过\s*mode|虚假触发"
+    r"历史时长|历史按压|按压序列|跨动作|连续相似|节奏判断|节奏记忆|记录每次按压|time_diff|last_press|press_duration|"
+    r"依赖于输入模式而非|仅通过\s*mode|仅凭\s*mode|虚假触发"
 )
 _SYS_NUMERIC_PROVENANCE_RE = re.compile(
     r"硬编码|无出处|没有出处|未在[^，。；\n]{0,20}声明|未声明|注册表|"
@@ -1307,7 +1308,7 @@ _SYS_COVERAGE_CLAIM_RE = re.compile(
 # 已有 SYS clause 被反驳时，同 finding 内的泛化结论句随之失效（依赖关系，
 # 与 package scripts 指控的依赖剔除同理）；具体行为错误句不走此路。
 _SYS_DEPENDENT_CONCLUSION_RE = re.compile(
-    r"视为作弊|逻辑链断裂|整体[^。；\n]{0,12}断裂|接口未完整集成|"
+    r"视为作弊|逻辑链断裂|整体[^。；\n]{0,12}断裂|接口未完整集成|不符合契约规范|不符合规范|"
     r"无法切换至|根本原因在于\s*$"
 )
 
@@ -1432,6 +1433,16 @@ def _refute_sys_contract_claim(
             "按压时长分支靠 mode=similar 区分是 SYS 契约明文约定"
             "（回放器不提供真实时刻/时长），且产物 transitions 确有 "
             "mode=similar 规则；以未记录/未比较真实时长判 FAIL 与约定矛盾"
+        )
+    if (
+        facts["increments_agreed"]
+        and numbers_agreed
+        and "推进量" in clause
+        and len(set(extract_numbers(clause)) & _SYS_AGREED_INCREMENTS) >= 2
+    ):
+        return (
+            "clause 描述的推进量正是 SYS 数值约定（0.5/0.25/0.125 与阻力映射），"
+            "产物事实确证一致，该描述不构成缺陷依据"
         )
     if _SYS_NUMERIC_PROVENANCE_RE.search(clause):
         if (

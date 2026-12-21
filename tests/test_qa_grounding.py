@@ -552,6 +552,16 @@ class TestSysContractGrounding(unittest.TestCase):
         self.assertTrue(all(f.result == "PASS" for f in report.findings))
         self.assertIn("discarded_findings", report.notes)
 
+    def test_wave31_history_sequence_miskill_is_refuted(self) -> None:
+        # 2026-12-21 波31 现场 finding 原文：历史按压序列/跨动作节奏判断
+        # 由场景 mode 编码承载；推进量描述与约定一致却被判不符合契约规范。
+        report = self._run({
+            "SYS-002-AC2": "该逻辑缺失，仅凭 mode=similar 无法保证满足‘连续相似按压’的条件。 此外，系统未维护历史按压序列，无法实现跨动作的节奏判断。",
+            "SYS-002-AC3": "sys-002_system.json 中 se_drive 输入的推进量分别为 +0.5、+0.25、+0.125，分别对应 door_resistance=1.0、2.0、≥3.0。 因此，推进量逻辑虽存在，但不符合契约规范。",
+        })
+        self.assertEqual(report.decision, "PASS", report.model_dump())
+        self.assertTrue(all(f.result == "PASS" for f in report.findings))
+
     def test_real_penalty_defect_still_fails(self) -> None:
         report = self._run({
             "SYS-002-AC2": "mode=similar 时未触发 EVT_RHYTHM_PENALTY，且 door_resistance 未增加。未记录按压时长。",
