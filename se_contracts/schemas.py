@@ -347,7 +347,10 @@ class ChangeRequest(BaseModel):
     request_id: Identifier
     project_id: Identifier
     base_spec_version: Identifier
-    trigger_source: Literal["playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter"]
+    trigger_source: Literal[
+        "playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter",
+        "l1_contradiction_ccr",
+    ]
     impacted_req_ids: List[Identifier]
     problem_statement: str
     requested_delta: str

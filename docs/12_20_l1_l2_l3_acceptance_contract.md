@@ -197,5 +197,44 @@ TARGET 范围内的单一 QA 评审数值，保持单位、措辞、确定性检
 
 发布沿用原运营审批的组、引擎、场景及硬门。已合流的候选使用原授权和文件摘要在新
 依据下复验并更新回执，旧结论不能通过新发布门。新 v3 批次缺少归因时返回
-`attribution_required` 并等待人工点名。已批准变更的人为撤回、等价测量复核和
-CCR 到 Delta RFC 的自动流转尚待接通。
+`attribution_required` 并等待人工点名。
+
+### 2026-12-21 CCR 剩余三项边界实现
+
+1. **版本化撤回（人工签名）**：`POST /api/projects/<id>/execution/criteria-change-requests/<request_id>/withdraw`
+   要求显式 `actor`、`signature`、`reason`、`group_id`、`authorization_id`、当前
+   `expected_plan_sha256` / `expected_acceptance_basis_sha256`；自动审批主体/模式、
+   未签名、未绑定当前组授权、旧 basis 或重复撤回均拒绝。撤回追加
+   `change_log` 的 `kind=withdrawal` 条目（记录撤回对象、恢复标准、人工 actor/签名/
+   理由、前后计划与依据摘要），契约与计划版本 +1，保留原 G2 批准场景字节与组规则
+   复用原审批，并将受影响组置 `REWORK_REQUESTED` 以新 E1 重签/重新授权并复验。
+   若撤回触碰硬指标、非 rubric 检查、场景文件或改变任务/组/验收范围，确定性拒绝
+   并要求走人工发布/G2 审批；旧计划/旧依据上的重放不再被接受。
+2. **等价测量独立复核裁决**：`POST /api/projects/<id>/execution/criteria-change-requests/<request_id>/review`
+   仅处理 `envelope_check=requires_independent_review` 的 CCR。记录独立复核主体、
+   角色、证据（路径+摘要及证据摘要）、范围（任务/组/验收项精确匹配）、结论、
+   理由及绑定计划版本/依据摘要；要求显式 `expected_plan_sha256` /
+   `expected_acceptance_basis_sha256` 与当前计划一致，主体可为
+   `independent_qa`/`human_director`，可经配置 `independent_reviewers` 白名单限制，
+   执行组自身、自动主体与越界范围拒绝。批准追加 `kind=independent_review`、
+   契约/计划版本 +1 并重派受影响组复验；不改写批准的 G2 场景字节，也不允许复核
+   `EQUIVALENT_MEASUREMENT` 以外的类型或硬指标/场景绑定项（须走既有 G2/L1 审批）。
+   已有决议、旧 verdict 或旧 basis 不得复用（返回 stale/冲突）。
+3. **CCR → Delta RFC 自动流转**：L1 矛盾 CCR（`change_type=L1_CHANGE`）通过签名
+   执行通道进入 L2 后，若有效重试次数
+   `max(attempt_count, task.attempts_failed)` 达到阈值（配置
+   `l1_escalation.retry_threshold` 或按 `project_id` 覆盖，默认 2），自动经既有
+   `build_and_export_change_request` 导出 `change_request.yaml` 与
+   `session.change_requests` 记录；新增 `trigger_source=l1_contradiction_ccr`。触发
+   原因、证据引用/摘要、阈值、观察重试数与 CCR 关联写入
+   `CHANGE_REQUEST_EXPORTED` 的 `audit` 字段、`CRITERIA_CHANGE_ESCALATED_L1` 事件、
+   `l1_delta_rfc_escalations` 状态及 CCR 的 `delta_rfc_change_request`；按
+   `(task_id, ac_id, 原/新标准)` 去重，重复同步/同矛盾新 CCR 复用同一 change_request，
+   未达阈值不生成。CCR 仍保持 `AWAITING_DECISION` 且
+   `human_l1_approval_required=true`，不自动批准 L1、不自动升版；手动
+   `POST /change-requests` 与 G3 导出路径保留兼容（G3 亦接受新增 trigger_source）。
+
+测试：`tests/test_ccr_boundary_flows.py` 覆盖三项正常/拒绝路径与 L3 变更日志重放；
+`tests/test_single_chain_release_e2e.py` 在同一完整 HTML HTTP 发布链中追加人工签名
+撤回、受影响组重新授权、新依据复验、真实 Edge 入口、隔离仓标签与 L2 持久化
+RELEASED。模型层仍为确定性本地桩，不含付费真实模型收敛验证。

@@ -17,6 +17,7 @@ from se_contracts.release_plan import (
 )
 
 from collections import deque
+from copy import deepcopy
 from functools import wraps
 import json
 import logging
@@ -30,6 +31,14 @@ from uuid import uuid4
 import yaml
 
 from se_contracts.budget import BudgetGuard
+from se_contracts.acceptance_contract import (
+    DEFAULT_L1_RETRY_THRESHOLD,
+    L1_ESCALATION_TRIGGER_SOURCE,
+    apply_independent_review_plan,
+    apply_withdrawal_plan,
+    normalize_independent_review,
+    require_human_signature,
+)
 from se_contracts.check_registry import build_project_check_config
 from se_contracts.context import pack_task_context
 from se_contracts.contracts_builder import (
@@ -2318,7 +2327,10 @@ class OrchestratorEngine:
                 requested_delta = str(body.get("requested_delta") or nested.get("requested_delta") or summary)
                 affected = list(body.get("affected_req_ids") or ([task_id] if task_id else []))
                 raw_source = str(body.get("trigger_source") or nested.get("trigger_source") or "playtest_feedback")
-                valid_sources = {"playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter"}
+                valid_sources = {
+                    "playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter",
+                    L1_ESCALATION_TRIGGER_SOURCE,
+                }
                 trigger_source = raw_source if raw_source in valid_sources else "playtest_feedback"
                 cr = build_and_export_change_request(
                     session,
@@ -3751,6 +3763,8 @@ class OrchestratorEngine:
                                               acceptance_basis_sha256_after=
                                                   advanced["acceptance"]["acceptance_basis_sha256"])
                             requests[request["request_id"]] = record
+                        self._maybe_escalate_l1_contradiction(
+                            session, state, request["request_id"])
                     except (ValueError, OrchestratorError) as exc:
                         _reject_business(msg, eid, digest, str(exc))
                         continue
@@ -3803,6 +3817,15 @@ class OrchestratorEngine:
                 except Exception as exc:
                     errors.append({"event_id": eid, "reason": f"ACK 落盘失败: {exc}"})
 
+            for _rid, _entry in list((state.get("criteria_change_requests") or {}).items()):
+                if (isinstance(_entry, dict)
+                        and _entry.get("status") == "AWAITING_DECISION"
+                        and isinstance(_entry.get("request"), dict)
+                        and _entry["request"].get("change_type") == "L1_CHANGE"):
+                    try:
+                        self._maybe_escalate_l1_contradiction(session, state, _rid)
+                    except Exception as exc:
+                        errors.append({"reason": f"L1 矛盾回流评估失败: {exc}"})
             self._save_e1_e8_state(project_id, state)
             self.store.save_session(session)
             # 同一校验器消费共享目录的签名回执或 HTTP 快照。
@@ -3868,6 +3891,354 @@ class OrchestratorEngine:
             session = self._load_session(project_id)
             state = self._load_e1_e8_state(session)
             return dict(state.get("criteria_change_requests") or {})
+
+    def _l1_retry_threshold(self, project_id: str) -> int:
+        raw = self.config.get("l1_escalation") if isinstance(self.config, dict) else None
+        if isinstance(raw, dict) and isinstance(raw.get(project_id), dict):
+            cfg = raw[project_id]
+        elif isinstance(raw, dict):
+            cfg = raw
+        else:
+            cfg = {}
+        value = cfg.get("retry_threshold", cfg.get("default_retry_threshold",
+                                                    DEFAULT_L1_RETRY_THRESHOLD))
+        if type(value) is not int or not 1 <= value <= 50:
+            return DEFAULT_L1_RETRY_THRESHOLD
+        return value
+
+    def _maybe_escalate_l1_contradiction(
+        self, session: SessionState, state: Dict[str, Any], request_id: str
+    ) -> Optional[Dict[str, Any]]:
+        entry = (state.get("criteria_change_requests") or {}).get(request_id)
+        if not isinstance(entry, dict):
+            return None
+        request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+        if (entry.get("status") != "AWAITING_DECISION"
+                or request.get("change_type") != "L1_CHANGE"):
+            return entry.get("delta_rfc_change_request")
+        if entry.get("delta_rfc_change_request"):
+            return entry["delta_rfc_change_request"]
+        task_id = str(request.get("task_id") or "")
+        task = session.tasks.get(task_id)
+        if task is None:
+            return None
+        threshold = self._l1_retry_threshold(session.project_id)
+        try:
+            observed = max(int(request.get("attempt_count") or 0),
+                           int(getattr(task, "attempts_failed", 0) or 0))
+        except (TypeError, ValueError):
+            observed = 0
+        if observed < threshold:
+            return None
+        evidence = deepcopy(request.get("evidence") if isinstance(request.get("evidence"), list) else [])
+        evidence_sha = stable_json_sha256(evidence)
+        dedupe_key = stable_json_sha256({
+            "task_id": task_id, "ac_id": request.get("ac_id"),
+            "source_req_id": request.get("source_req_id"),
+            "source_ac_id": request.get("source_ac_id"),
+            "original_standard": request.get("original_standard"),
+            "proposed_standard": request.get("proposed_standard"),
+        })
+        dedupe = state.setdefault("l1_delta_rfc_dedupe", {})
+        escalations = state.setdefault("l1_delta_rfc_escalations", {})
+        now = utc_now_iso()
+        reason = (
+            f"L1 验收意图矛盾（CCR {request_id}，任务 {task_id} / {request.get('ac_id')} "
+            f"已尝试 {observed} 次，达到阈值 {threshold}）：{request.get('reproduction') or ''}"
+        ).strip()
+        prior_id = dedupe.get(dedupe_key)
+        if prior_id:
+            record = {
+                "change_request_id": prior_id,
+                "trigger_source": L1_ESCALATION_TRIGGER_SOURCE,
+                "deduped": True,
+                "threshold": threshold,
+                "observed_retries": observed,
+                "trigger_reason": reason,
+                "evidence": evidence,
+                "evidence_sha256": evidence_sha,
+                "task_id": task_id,
+                "ac_id": request.get("ac_id"),
+                "source_req_id": request.get("source_req_id"),
+                "source_ac_id": request.get("source_ac_id"),
+                "ccr_request_id": request_id,
+                "human_l1_approval_required": True,
+                "recorded_at": now,
+            }
+            escalations[request_id] = record
+            entry["delta_rfc_change_request"] = record
+            entry["l1_human_approval_required"] = True
+            self._emit(session, "CRITERIA_CHANGE_ESCALATION_DEDUPED", payload={
+                "request_id": request_id, "change_request_id": prior_id,
+                "dedupe_key": dedupe_key,
+            })
+            return record
+        audit = {
+            "trigger_reason": reason,
+            "evidence": evidence,
+            "evidence_sha256": evidence_sha,
+            "threshold": threshold,
+            "observed_retries": observed,
+            "ccr_request_id": request_id,
+            "task_id": task_id,
+            "ac_id": request.get("ac_id"),
+            "source_req_id": request.get("source_req_id"),
+            "source_ac_id": request.get("source_ac_id"),
+            "human_l1_approval_required": True,
+        }
+        cr = build_and_export_change_request(
+            session,
+            self.store,
+            trigger_source=L1_ESCALATION_TRIGGER_SOURCE,
+            impacted_req_ids=[str(request.get("source_req_id") or task.req_id or task_id)],
+            problem_statement=reason,
+            requested_delta=(
+                f"{request.get('proposed_standard')}"
+                f"（等价/替代验证：{request.get('replacement_verification')}）"
+            ),
+            audit_metadata=audit,
+        )
+        record = {
+            **audit,
+            "change_request_id": cr.request_id,
+            "trigger_source": L1_ESCALATION_TRIGGER_SOURCE,
+            "processed_at": now,
+        }
+        dedupe[dedupe_key] = cr.request_id
+        escalations[request_id] = record
+        entry["delta_rfc_change_request"] = record
+        entry["l1_human_approval_required"] = True
+        self._emit(session, "CRITERIA_CHANGE_ESCALATED_L1", payload=record)
+        return record
+
+    def _independent_reviewers_for(self, project_id: str) -> Optional[Set[str]]:
+        raw = self.config.get("independent_reviewers") if isinstance(self.config, dict) else None
+        if isinstance(raw, dict):
+            raw = raw.get(project_id)
+        if raw is None:
+            return None
+        if not isinstance(raw, list) or any(
+                not isinstance(item, str) or not item.strip() for item in raw):
+            raise OrchestratorError(
+                "ERR_CONFIG_INVALID", "independent_reviewers 必须是独立复核主体名单。")
+        return {item.strip().lower() for item in raw}
+
+    def review_criteria_change(
+        self, project_id: str, request_id: str, review: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """Independent review verdict for a CCR currently marked requires_independent_review."""
+        if not isinstance(review, dict):
+            raise OrchestratorError("ERR_CRITERIA_REVIEW_INVALID", "复核请求体无效。")
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            entry = (state.get("criteria_change_requests") or {}).get(request_id)
+            if not isinstance(entry, dict):
+                raise OrchestratorError("ERR_CRITERIA_REVIEW_STALE", "找不到此 CCR。")
+            if entry.get("status") != "AWAITING_DECISION":
+                raise OrchestratorError(
+                    "ERR_CRITERIA_REVIEW_STALE", "该 CCR 已有决议，旧裁决不得复用。")
+            if entry.get("envelope_check") != "requires_independent_review":
+                raise OrchestratorError(
+                    "ERR_CRITERIA_REVIEW_OUT_OF_SCOPE",
+                    f"该 CCR 不在独立复核范围: {entry.get('envelope_check')}。")
+            plan = (state.get("plan") or {}).get("published_plan")
+            if not isinstance(plan, dict):
+                raise OrchestratorError("ERR_CRITERIA_REVIEW_STALE", "缺少当前发布计划。")
+            grant = (state.get("dispatched") or {}).get(entry.get("group_id")) or {}
+            binding = grant.get("acceptance_binding") or {}
+            if (grant.get("authorization_id") != entry.get("authorization_id")
+                    or binding.get("plan_sha256") != plan.get("plan_sha256")
+                    or binding.get("acceptance_basis_sha256")
+                    != (plan.get("acceptance") or {}).get("acceptance_basis_sha256")):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_REVIEW_STALE", "复核依据或派单授权与当前计划不一致。")
+            request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+            task_id = str(request.get("task_id") or "")
+            task = session.tasks.get(task_id)
+            if task is None:
+                raise OrchestratorError("ERR_CRITERIA_REVIEW_STALE", "CCR 指向的任务不存在。")
+            reviewer = review.get("reviewer")
+            allowed = self._independent_reviewers_for(project_id)
+            reviewer_key = reviewer.strip().lower() if isinstance(reviewer, str) else ""
+            if allowed is not None and reviewer_key not in allowed:
+                raise OrchestratorError(
+                    "ERR_CRITERIA_REVIEW_UNAUTHORIZED", "复核主体不在独立复核名单。")
+            if reviewer_key and any(
+                    reviewer_key == str(tid).lower()
+                    for tid in (grant.get("task_ids") or [entry.get("request", {}).get("task_id")])):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_REVIEW_UNAUTHORIZED", "执行组成员不能复核自己的 CCR。")
+            at = utc_now_iso()
+            _item, record = normalize_independent_review(
+                plan, request, review, task.kind.value, task_id=task_id,
+                group_id=entry["group_id"], at=at)
+            if record["decision"] == "REJECT":
+                decision = {
+                    "request_id": request_id, "group_id": entry["group_id"],
+                    "authorization_id": entry["authorization_id"],
+                    "request_sha256": entry["request_sha256"],
+                    "actor": record["reviewer"], "reason": record["reason"],
+                    "decided_at": at, "review": deepcopy(record),
+                }
+                entry.update(status="REJECTED", review=record, decision=decision)
+                state.setdefault("independent_review_decisions", {})[request_id] = deepcopy(record)
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
+                self._send_execution_control(
+                    project_id, session.spec_version, action="REJECT_CRITERIA_CHANGE",
+                    decided_by=record["reviewer"], reason=record["reason"],
+                    attachment={"criteria_change_decision": decision})
+                self._emit(session, "CRITERIA_CHANGE_REVIEWED", payload={
+                    "request_id": request_id, "decision": "REJECT",
+                    "reviewer": record["reviewer"],
+                    "plan_sha256": plan["plan_sha256"],
+                    "acceptance_basis_sha256":
+                        plan["acceptance"]["acceptance_basis_sha256"],
+                })
+                return {"request_id": request_id, "status": "REJECTED", "review": record}
+            advanced = apply_independent_review_plan(
+                plan, request, review, task.kind.value, at=at,
+                group_id=entry["group_id"], authorization_id=grant["authorization_id"])
+            change_entry = advanced["acceptance"]["acceptance_basis"][
+                "acceptance_contract"]["change_log"][-1]
+            record = change_entry["review"]
+            state.setdefault("acceptance_plan_history", {})[plan["plan_sha256"]] = plan
+            state["plan"].update(published_plan=advanced, revision_seq=advanced["plan_version"])
+            self._release_group_budget_reservation(session, state, entry["group_id"])
+            grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
+                         criteria_change_id=request_id)
+            task.state = TaskStatus.FAILED
+            state.setdefault("independent_review_decisions", {})[request_id] = deepcopy(record)
+            entry.update(
+                status="APPROVED", review=record,
+                approved_by=record["reviewer"], approval_mode="independent_review",
+                plan_sha256_after=advanced["plan_sha256"],
+                acceptance_basis_sha256_after=
+                    advanced["acceptance"]["acceptance_basis_sha256"])
+            self._save_e1_e8_state(project_id, state)
+            self.store.save_session(session)
+            self._emit(session, "CRITERIA_CHANGE_REVIEWED", payload={
+                "request_id": request_id, "decision": "APPROVE",
+                "reviewer": record["reviewer"],
+                "plan_sha256": advanced["plan_sha256"],
+                "acceptance_basis_sha256":
+                    advanced["acceptance"]["acceptance_basis_sha256"],
+            })
+            return {
+                "request_id": request_id, "status": "APPROVED", "review": record,
+                "plan_sha256": advanced["plan_sha256"],
+                "plan_version": advanced["plan_version"],
+                "acceptance_basis_sha256":
+                    advanced["acceptance"]["acceptance_basis_sha256"],
+            }
+
+    def withdraw_criteria_change(
+        self,
+        project_id: str,
+        request_id: str,
+        *,
+        actor: str = "",
+        signature: str = "",
+        reason: str = "",
+        expected_plan_sha256: str = "",
+        expected_acceptance_basis_sha256: str = "",
+        authorization_id: str = "",
+        group_id: str = "",
+        approval_mode: str = "",
+        auto_approver: str = "",
+    ) -> Dict[str, Any]:
+        """Human-signed versioned withdrawal of a change that has already taken effect."""
+        require_human_signature(
+            actor, signature, action="版本化撤回",
+            code="ERR_CRITERIA_WITHDRAWAL_SIGNATURE",
+            approval_mode=approval_mode, auto_approver=auto_approver)
+        if not isinstance(reason, str) or not reason.strip():
+            raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "撤回需要有效理由。")
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            entry = (state.get("criteria_change_requests") or {}).get(request_id)
+            if not isinstance(entry, dict):
+                raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE", "找不到已批准 CCR。")
+            if entry.get("status") == "WITHDRAWN" or entry.get("withdrawal"):
+                raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE", "该变更已经撤回。")
+            if entry.get("status") != "APPROVED":
+                raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE", "只有已生效变更可撤回。")
+            plan = (state.get("plan") or {}).get("published_plan")
+            if not isinstance(plan, dict):
+                raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "缺少当前发布计划。")
+            acceptance = plan.get("acceptance") or {}
+            if (expected_plan_sha256 != plan.get("plan_sha256")
+                    or expected_acceptance_basis_sha256
+                    != acceptance.get("acceptance_basis_sha256")):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_WITHDRAWAL_STALE", "撤回引用了旧计划或旧验收依据。")
+            if (entry.get("plan_sha256_after")
+                    and entry["plan_sha256_after"] != plan.get("plan_sha256")):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_WITHDRAWAL_STALE", "目标变更已非当前生效版本，须按当前依据重新裁决。")
+            if not group_id or group_id != entry.get("group_id"):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_WITHDRAWAL_UNAUTHORIZED", "撤回未绑定受影响任务组。")
+            grant = (state.get("dispatched") or {}).get(group_id) or {}
+            if not authorization_id or authorization_id != grant.get("authorization_id"):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_WITHDRAWAL_UNAUTHORIZED", "撤回未绑定当前组授权。")
+            request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+            task_id = str(request.get("task_id") or "")
+            ac_id = str(request.get("ac_id") or "")
+            if not task_id or not ac_id:
+                raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "CCR 缺少任务或验收项。")
+            withdrawal_id = str(uuid4())
+            at = utc_now_iso()
+            advanced = apply_withdrawal_plan(
+                plan, withdrawal_id=withdrawal_id, withdraws_change_id=request_id,
+                task_id=task_id, group_id=group_id, ac_id=ac_id,
+                authorization_id=authorization_id, at=at, actor=actor,
+                signature=signature, reason=reason,
+                expected_previous_plan_sha256=plan["plan_sha256"],
+                expected_previous_basis_sha256=acceptance["acceptance_basis_sha256"])
+            change_entry = advanced["acceptance"]["acceptance_basis"][
+                "acceptance_contract"]["change_log"][-1]
+            state.setdefault("acceptance_plan_history", {})[plan["plan_sha256"]] = plan
+            state["plan"].update(published_plan=advanced, revision_seq=advanced["plan_version"])
+            self._release_group_budget_reservation(session, state, group_id)
+            grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
+                         criteria_change_id=withdrawal_id)
+            task = session.tasks.get(task_id)
+            if task is not None:
+                task.state = TaskStatus.FAILED
+            withdrawal_record = {
+                **change_entry,
+                "plan_sha256_after": advanced["plan_sha256"],
+                "acceptance_basis_sha256_after":
+                    advanced["acceptance"]["acceptance_basis_sha256"],
+                "authority": "human_signed",
+            }
+            entry.update(status="WITHDRAWN", withdrawal=withdrawal_record)
+            state.setdefault("criteria_change_withdrawals", {})[withdrawal_id] = withdrawal_record
+            self._save_e1_e8_state(project_id, state)
+            self.store.save_session(session)
+            self._emit(session, "CRITERIA_CHANGE_WITHDRAWN", payload={
+                "request_id": request_id, "withdrawal_id": withdrawal_id,
+                "actor": change_entry["actor"], "group_id": group_id,
+                "authorization_id": authorization_id,
+                "plan_sha256": advanced["plan_sha256"],
+                "acceptance_basis_sha256":
+                    advanced["acceptance"]["acceptance_basis_sha256"],
+                "human_signed": True,
+            })
+            return {
+                "request_id": request_id, "status": "WITHDRAWN",
+                "withdrawal": withdrawal_record,
+                "plan_sha256": advanced["plan_sha256"],
+                "plan_version": advanced["plan_version"],
+                "acceptance_basis_sha256":
+                    advanced["acceptance"]["acceptance_basis_sha256"],
+            }
 
     def reject_criteria_change(self, project_id: str, request_id: str, actor: str, reason: str) -> Dict[str, Any]:
         if not actor or not reason:

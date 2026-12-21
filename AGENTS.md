@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-20。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 最后更新：2026-12-21。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -95,6 +95,25 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 Git 差异只含合流清单时跳过下游复验；其余变化仍按依赖标脏。默认执行权威 HTML
 回归已走 G2、无归因拒绝、定向撤回及重派、CCR 越界待裁决和包络内升版、真实 Edge
 入口 `playing → won`、隔离 Git 打标签和 L2 发布回写，模型使用确定性桩。
+- **CCR 剩余三项边界（2026-12-21，本地提交，尚未推送）**：
+  - 版本化撤回：`POST /api/projects/<id>/execution/criteria-change-requests/<rid>/withdraw`
+    需显式人工 `actor`+`signature`、当前组授权与当前计划/验收依据摘要；追加
+    `change_log.kind=withdrawal`（恢复原标准、前后摘要、签名）、契约与计划版本 +1，
+    沿用原 G2 批准场景与组规则，受影响组 `REWORK_REQUESTED` 新 E1 重签复验；
+    未签名/自动主体/错误授权/旧 basis/重复撤回拒绝，触碰硬指标/场景/范围改审批路径。
+  - 等价测量复核：`POST .../criteria-change-requests/<rid>/review` 仅裁决
+    `envelope_check=requires_independent_review`；记录独立复核主体/角色/证据/精确范围/
+    结论并绑定计划版本与依据摘要（`independent_reviewers` 可配白名单）；批准追加
+    `kind=independent_review`、契约/计划 +1 并重派复验；不改批准场景字节，硬指标/
+    场景/非 EQUIVALENT_MEASUREMENT 类型拒绝并要求 G2/L1 人工审批；旧裁决/basis 拒绝。
+  - CCR→Delta RFC：`L1_CHANGE` CCR 经签名通道进入后，有效重试
+    `max(attempt_count, task.attempts_failed)` 达 `l1_escalation.retry_threshold`
+    （默认 2，可按项目覆盖）即自动导出 `change_request.yaml`（
+    `trigger_source=l1_contradiction_ccr`），原因/证据/阈值写入事件 audit 与状态，
+    按任务/AC/原新标准去重只生成一次；仍 `AWAITING_DECISION` 等人工批准 L1，手动
+    POST/G3 路径保留。测试：`tests/test_ccr_boundary_flows.py`（11 项）；
+    `tests/test_single_chain_release_e2e.py` 在完整 HTML HTTP 链追加人工撤回、
+    重派复验、真实 Edge 入口、隔离仓标签与 L2 持久化 RELEASED（模型仍为本地桩）。
 - **主线分支 `new-SE`**；`main` 不直接动（合并须经负责人确认，PR #23 曾 dirty 待处理）。
 `bornshinenew` 为 HTML RELEASED 的历史分支，不再推进。
 - **`bornshinenew2` 修复轮（2026-12-21，自 new-SE@00f0303 切出，待负责人审查合并）**：
@@ -143,9 +162,9 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
   - UI 精简硬性规定：`UI_SIMPLICITY_HARD_RULE` 写入 Step 2 主策起草/合稿/评审、Step 3 各工种/场景节拍/文案提示词及文案验收标准、Step 4 体验体检——玩家可见界面只留当下判断/行动必需的最小信息，同一屏只突出一个行动焦点，能用图标/形状/短词说清就不写长句，严禁堆砌装饰性文字、设定解说、重复提示、内部代号、占位词和玩家看不懂或用不上的「莫名其妙信息」；任何新增 HUD/弹层/提示/文案必须说明何时出现/看到后做什么/何时消失；前摇读条、关键判定与交互热区永不被遮挡；同一时间只教一个新操作/新概念；每个界面/场景须给信息预算（同屏元素数、文字行数/字数上限）并写成可验收标准。交接契约与 L1 规格文档同步为硬禁令。
   - 白板设计图与人类发言区（本次续更）：新增确定性 SVG 白板设计图（`deliberation/design_boards.py`：概念总览 / 首屏画面线框 / 核心循环与场景路线三张，0 Token、不走生图；会话响应返回 `design_boards`，顶栏与 Step 1/2/3/5 可打开，人类发言以批注便签画在图上）；新增持久化人类发言区「我想说」（`HumanNote` / `human_notes`，`POST /api/projects/<id>/human-notes` 与删除路由），仅把尚未落实的少量 `OPEN` 发言注入下一次融合/起草/合稿/Step 3 各工种与文案（每条截短、最多 12 条），落实后标 `APPLIED + applied_in`；Step 1 中人类对融合的发言会作废旧融合预览并强制按新发言重融合；`data/angle_cards.yaml` 抽卡视角池由每维度 24 扩至 **48 张（30 常规 + 18 狂想）**、四维共 192 张、每维 10 个设计轴，抽卡去重逻辑不变、纯静态数据不增 token。新增 `tests/test_l1_design_and_notes.py`（4 项），本轮 L1 相关 67 项 + `test_model_library_and_fixes` 10 项 + 定向复跑 7 项通过；旧真实会话可正常生成三张设计图。
 - **下一阶段任务：L1→L2→L3 验收契约分层与动态调标**（设计约定与实现清单见 `docs/12_20_l1_l2_l3_acceptance_contract.md`）：
-  L1 只输出带强度标签的验收意图；L2 把 L1 意图编译成带源文溯源的 `acceptance_contract`，替换当前 `se_contracts/context.py` 将 L1 AC 直接透传为任务验收标准的做法，并与场景/检查注册表/阈值一起冻进新版 `acceptance_basis`，独立 QA 按契约验收；L3 只按当前契约生产与举证，遇标准问题只能提交带证据包的 `criteria_change_request`，不得改契约/场景或自批。**L2 在 L1 预授权包络内（澄清/收紧、等价测量替换、`[TARGET range=..]` 范围内任务级微调，且不触碰 HARD/发布硬门/必做范围与覆盖、自动批准次数不超上限）可自主批准，无需人类逐次知情或审批；但必须显式启用策略、经 0-Token 包络校验、全程留痕（`auto_approver` 不得冒充人工）并在发布报告展示验收保真摘要，人类可事后审计/撤回。** 超出包络（放宽/删项/降硬指标/超范围）必须人类审批；只有 L3 反复失败且证据表明确属 L1 意图矛盾或不可实现时，才由 L2 走 Delta RFC 修改 L1。当前进度：L1 验收意图标记已完成；L2 契约编译、L3 CCR 协议、自主包络策略与 L1 回流联动待实现。
+  L1 只输出带强度标签的验收意图；L2 把 L1 意图编译成带源文溯源的 `acceptance_contract`，替换当前 `se_contracts/context.py` 将 L1 AC 直接透传为任务验收标准的做法，并与场景/检查注册表/阈值一起冻进新版 `acceptance_basis`，独立 QA 按契约验收；L3 只按当前契约生产与举证，遇标准问题只能提交带证据包的 `criteria_change_request`，不得改契约/场景或自批。**L2 在 L1 预授权包络内（澄清/收紧、等价测量替换、`[TARGET range=..]` 范围内任务级微调，且不触碰 HARD/发布硬门/必做范围与覆盖、自动批准次数不超上限）可自主批准，无需人类逐次知情或审批；但必须显式启用策略、经 0-Token 包络校验、全程留痕（`auto_approver` 不得冒充人工）并在发布报告展示验收保真摘要，人类可事后审计/撤回。** 超出包络（放宽/删项/降硬指标/超范围）必须人类审批；只有 L3 反复失败且证据表明确属 L1 意图矛盾或不可实现时，才由 L2 走 Delta RFC 修改 L1。当前进度：L1 验收意图标记、L2 契约编译（v3）、L3 CCR 协议、自主包络策略、CCR 三项边界（人工签名版本化撤回、等价测量独立复核裁决、L1 矛盾 CCR 自动回流 Delta RFC）已完成；真实付费模型全链路收敛仍未完成。
 - **全量回归与 UI 现状**：
-  - `python tools/test_gate.py full --jobs 8` 已由旧基线 `10F / 12E` 清零至 **`91 / 91` 模块全过（`923 ran / 14 skipped / 0 failures / 0 errors`）**（14 项跳过均为本机缺失外部夹具/Godot MCP 等环境项，未弱化任何门禁）；
+  - `python tools/test_gate.py full --jobs 8`：**107 模块 / 106 通过 / 1 失败（`test_model_pool` 2 项本地模型配置夹具缺失：`.deliberation/_runtime_settings.json`、`.orchestrator/_qa_settings.json`）；1080 ran / 16 skipped / 2 failures / 0 errors**。与上一轮 106 模块 105 通过（1069 ran / 16 skipped / 2 失败，同为本地模型配置夹具）对照，新增 `test_ccr_boundary_flows` 11 项全过，无新增失败或错误；Web/Godot 跳过项为本机夹具或 CLI 环境边界（本机无 Godot 4 CLI，Godot 真实入口测试 skipped，契约/回放可运行测试通过）；
   - 前端断言测试通过（`node tests/ui_truth_frontend.test.mjs`、`node tests/test_arch_viz_frontend.mjs` 641 项）；
   - L3 执行控制台、执行实时大屏（`frontend/screen.html`）、L2 拓扑/泳道与 Studio 顶栏已完成 Quiet Card Table 暗色体系美化与 `arch.risks` 字典可读化，经 `1440×900` / `786×900` 实机浏览器复验零控制台报错；
   - 新增独立全屏**架构关系画布**（`frontend/architecture.html` + `architecture.css` + `architecture.js`，入口 `/architecture/` 与 L2 顶栏「独立架构画布 ↗」）：支持自由拖动模块并实时重排正交圆角连线、光标锚定滚轮缩放与平移、点击模块/小任务在右侧按需滑出全中文详情与实时状态面板，已通过 `tests/test_architecture_standalone.py` 与实机浏览器交互复验。

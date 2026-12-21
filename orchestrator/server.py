@@ -579,6 +579,30 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                     str(body.get("reason") or "").strip()))
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests/([^/]+)/withdraw", path)
+            if m:
+                self._send_json(200, engine.withdraw_criteria_change(
+                    m.group(1), m.group(2),
+                    actor=str(body.get("actor") or "").strip(),
+                    signature=str(body.get("signature") or ""),
+                    reason=str(body.get("reason") or "").strip(),
+                    expected_plan_sha256=str(body.get("expected_plan_sha256") or "").strip(),
+                    expected_acceptance_basis_sha256=str(
+                        body.get("expected_acceptance_basis_sha256") or "").strip(),
+                    authorization_id=str(body.get("authorization_id") or "").strip(),
+                    group_id=str(body.get("group_id") or "").strip(),
+                    approval_mode=str(body.get("approval_mode") or "").strip(),
+                    auto_approver=str(body.get("auto_approver") or "").strip(),
+                ))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests/([^/]+)/review", path)
+            if m:
+                review = body.get("review") if isinstance(body.get("review"), dict) else body
+                self._send_json(200, engine.review_criteria_change(
+                    m.group(1), m.group(2), review))
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/receive", path)
             if m:
                 gid = str(body.get("group_id") or "")

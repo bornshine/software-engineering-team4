@@ -1716,22 +1716,38 @@ class ExecutionService:
         old_changes = old_contract.get("change_log") or []
         new_changes = new_contract.get("change_log") or []
         if new_changes != old_changes:
-            from se_contracts.acceptance_contract import advance_acceptance_plan
+            from se_contracts.acceptance_contract import apply_recorded_acceptance_change
 
             require(len(new_changes) == len(old_changes) + 1 and new_changes[:-1] == old_changes,
                     "CCR 计划须按代次逐次采用。")
             change = new_changes[-1]
             require(change["group_id"] == grant_group_id, "CCR 升版必须随对应组的新 E1 发送。")
             group = plan["dispatched"].get(change["group_id"]) or {}
+            task = session.tasks[change["task_id"]]
+            if change.get("kind") == "withdrawal":
+                require(bool(group)
+                        and change["authorization_id"] == group["manifest"]["authorization_id"],
+                        "撤回升版缺少对应的原执行授权。")
+                expected = apply_recorded_acceptance_change(frozen, change, task.kind.value)
+                require(expected == published, "撤回升版改变了范围、批准场景或验收项。")
+                require_frozen_context(published, session, bundle)
+                group["acceptance_redispatch"] = {
+                    "change_id": change["change_id"], "task_id": change["task_id"]}
+                plan.setdefault("acceptance_revisions", []).append({
+                    "from_plan_sha256": frozen["plan_sha256"],
+                    "to_plan_sha256": published["plan_sha256"],
+                    "change_id": change["change_id"],
+                })
+                plan["published_plan"] = published
+                plan["graph_sha256"] = published["plan_sha256"]
+                plan["revision_seq"] = published["plan_version"]
+                return plan
             ccr = (group.get("criteria_change_requests") or {}).get(change["change_id"])
             require(ccr is not None and ccr["status"] == "AWAITING_DECISION" and not group.get("delivery")
                     and change["request"] == ccr["request"]
                     and change["authorization_id"] == group["manifest"]["authorization_id"],
                     "CCR 升版缺少对应的原执行授权及待裁决请求。")
-            task = session.tasks[change["task_id"]]
-            expected = advance_acceptance_plan(
-                frozen, ccr["request"], task.kind.value, at=change["at"],
-                group_id=change["group_id"], authorization_id=change["authorization_id"])
+            expected = apply_recorded_acceptance_change(frozen, change, task.kind.value)
             require(expected == published, "CCR 升版改变了包络外的计划、批准场景或验收项。")
             require_frozen_context(published, session, bundle)
             ccr.update(status="APPROVED", decision=change)

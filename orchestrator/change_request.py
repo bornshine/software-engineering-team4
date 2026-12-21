@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import List
+from typing import Any, Dict, List, Optional
 import yaml
 
 from .schemas import ChangeRequest, SessionState, TaskStatus
@@ -16,6 +16,7 @@ def build_and_export_change_request(
     impacted_req_ids: List[str],
     problem_statement: str,
     requested_delta: str,
+    audit_metadata: Optional[Dict[str, Any]] = None,
 ) -> ChangeRequest:
     """
     §9.1：按契约第四章 Schema 生成并导出 change_request.yaml 供第一层 Delta RFC 消费；
@@ -52,6 +53,7 @@ def build_and_export_change_request(
             "trigger_source": trigger_source,
             "impacted_req_ids": impacted_req_ids,
             "path": out_path.as_posix(),
+            **({"audit": audit_metadata} if audit_metadata else {}),
         },
     )
     return cr

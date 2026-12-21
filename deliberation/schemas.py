@@ -609,7 +609,10 @@ class DeltaRfcInput(BaseModel):
     request_id: str
     project_id: str
     base_spec_version: str
-    trigger_source: Literal["playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter"]
+    trigger_source: Literal[
+        "playtest_feedback", "visual_first_frame", "scope_cut", "new_chapter",
+        "l1_contradiction_ccr",
+    ]
     impacted_req_ids: List[str] = Field(default_factory=list)
     problem_statement: str
     requested_delta: str

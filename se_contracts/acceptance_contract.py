@@ -11,10 +11,18 @@ from .write_scope import get_scenario_dir
 
 
 CONTRACT_SCHEMA = "acceptance-contract/v1"
+L1_ESCALATION_TRIGGER_SOURCE = "l1_contradiction_ccr"
+DEFAULT_L1_RETRY_THRESHOLD = 2
+AUTOMATED_IDENTITIES = {
+    "l2_envelope_policy/v1", "orchestrator", "execution", "auto", "auto_approver", "system",
+}
+REVIEW_DECISIONS = {"APPROVE", "REJECT"}
+REVIEW_ROLES = {"independent_qa", "human_director"}
 _SOURCE_ID = re.compile(r"^\[([\w-]+-AC\d+)\]\s*")
 _STRENGTH = re.compile(r"^\[(HARD|ADVISORY|TARGET(?:\s+range=[^\]]+)?)\]\s*", re.I)
 _RANGE = re.compile(r"(-?\d+(?:\.\d+)?)\s*~\s*(-?\d+(?:\.\d+)?)")
 _NUMBER = re.compile(r"(?<![A-Za-z0-9_])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 def compile_contract(task_entries, deliverables, registry, approval, *, handoff_version):
@@ -184,6 +192,147 @@ def check_envelope(plan, request, item, task_kind):
     return "target_in_envelope"
 
 
+def _seal_plan(advanced):
+    acceptance = advanced["acceptance"]
+    basis = acceptance["acceptance_basis"]
+    contract = basis["acceptance_contract"]
+    basis["acceptance_contract_sha256"] = stable_json_sha256(contract)
+    approval = basis.get("scenario_approval")
+    if isinstance(approval, dict):
+        approval["version"] = advanced["plan_version"]
+    acceptance["acceptance_basis_sha256"] = stable_json_sha256(basis)
+    advanced["plan_sha256"] = stable_json_sha256(
+        {k: v for k, v in advanced.items() if k != "plan_sha256"})
+    return advanced
+
+
+def _plan_invariants(plan):
+    acceptance = plan["acceptance"]
+    basis = acceptance["acceptance_basis"]
+    approval = basis.get("scenario_approval")
+    return {
+        "groups": deepcopy(plan.get("groups")),
+        "task_edges": deepcopy(plan.get("task_edges")),
+        "scenario_files": deepcopy(approval.get("files") if isinstance(approval, dict) else None),
+        "scenario_actor": deepcopy(approval.get("approved_by") if isinstance(approval, dict) else None),
+        "deterministic_checks": deepcopy(basis.get("deterministic_checks")),
+        "group_rules": deepcopy(basis.get("group_rules")),
+        "task_acceptance": deepcopy(basis.get("task_acceptance")),
+    }
+
+
+def _human_identity(value):
+    return (isinstance(value, str) and bool(value.strip()) and len(value) <= 120
+            and value.strip().lower() not in AUTOMATED_IDENTITIES)
+
+
+def require_human_signature(actor, signature, *, action, code,
+                            approval_mode="", auto_approver=""):
+    mode = str(approval_mode or "").strip().lower()
+    if (str(auto_approver or "").strip()
+            or mode in {"auto", "auto_approver", "automatic", "l2_envelope_policy/v1"}):
+        raise OrchestratorError(code, f"{action}只能由人工签名发起，不接受自动审批主体。")
+    if not _human_identity(actor) or not isinstance(signature, str) or not signature.strip() \
+            or len(signature) > 512:
+        raise OrchestratorError(code, f"{action}缺少有效人工 actor 或签名。")
+    if signature.strip().lower() in AUTOMATED_IDENTITIES:
+        raise OrchestratorError(code, f"{action}签名不能指向自动主体。")
+
+
+def _valid_review_evidence(evidence):
+    if not isinstance(evidence, list) or not 1 <= len(evidence) <= 20:
+        return False
+    for ref in evidence:
+        if not isinstance(ref, dict) or not set(ref) <= {"check_id", "path", "sha256"}:
+            return False
+        if "check_id" in ref and (not isinstance(ref["check_id"], str) or not ref["check_id"].strip()):
+            return False
+        if (not isinstance(ref.get("path"), str) or not ref["path"].strip()
+                or len(ref["path"]) > 500):
+            return False
+        if not isinstance(ref.get("sha256"), str) or _SHA256.fullmatch(ref["sha256"]) is None:
+            return False
+    return True
+
+
+def normalize_independent_review(plan, request, review, task_kind, *, task_id, group_id, at):
+    """Validate an independent review verdict against the current frozen basis."""
+    def fail(code, reason):
+        raise OrchestratorError(code, reason)
+
+    if not isinstance(plan, dict) or not isinstance(plan.get("acceptance"), dict):
+        fail("ERR_CRITERIA_REVIEW_STALE", "缺少当前发布计划。")
+    basis = plan["acceptance"].get("acceptance_basis") or {}
+    if not isinstance(basis.get("acceptance_contract"), dict):
+        fail("ERR_CRITERIA_REVIEW_STALE", "当前计划没有可复核的验收契约。")
+    item = validate_change_request(request, plan, task_id)
+    if not isinstance(review, dict):
+        fail("ERR_CRITERIA_REVIEW_UNAUTHORIZED", "复核缺少复核主体。")
+    reviewer = review.get("reviewer")
+    role = review.get("reviewer_role")
+    if not _human_identity(reviewer) or role not in REVIEW_ROLES:
+        fail("ERR_CRITERIA_REVIEW_UNAUTHORIZED", "复核主体或角色无独立复核权限。")
+    reviewer_key = reviewer.strip().lower()
+    if reviewer_key in {task_id.lower(), group_id.lower(), item["ac_id"].lower(),
+                        item["source_req_id"].lower(), item["source_ac_id"].lower()}:
+        fail("ERR_CRITERIA_REVIEW_UNAUTHORIZED", "复核主体不能是被复核任务、组或来源本身。")
+    if "plan_sha256" in review or "acceptance_basis_sha256" in review:
+        expected_plan = review.get("plan_sha256")
+        expected_basis = review.get("acceptance_basis_sha256")
+    else:
+        expected_plan = review.get("expected_plan_sha256")
+        expected_basis = review.get("expected_acceptance_basis_sha256")
+    if (expected_plan != plan.get("plan_sha256")
+            or expected_basis != plan["acceptance"].get("acceptance_basis_sha256")):
+        fail("ERR_CRITERIA_REVIEW_STALE", "复核所绑定的计划或验收依据已过期，不得复用旧裁决。")
+    expected_scope = {"task_id": task_id, "group_id": group_id, "ac_id": item["ac_id"]}
+    if review.get("scope") != expected_scope:
+        fail("ERR_CRITERIA_REVIEW_OUT_OF_SCOPE", "复核范围越界或与 CCR 任务/组/验收项不符。")
+    decision = review.get("decision", review.get("conclusion"))
+    if decision not in REVIEW_DECISIONS:
+        fail("ERR_CRITERIA_REVIEW_INVALID", "复核结论必须是 APPROVE 或 REJECT。")
+    reason = review.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
+        fail("ERR_CRITERIA_REVIEW_INVALID", "复核需要有效结论理由。")
+    evidence = review.get("evidence")
+    if not _valid_review_evidence(evidence):
+        fail("ERR_CRITERIA_REVIEW_EVIDENCE", "复核缺少完整证据路径与摘要。")
+    if not isinstance(at, str) or not at.strip():
+        fail("ERR_CRITERIA_REVIEW_INVALID", "复核缺少裁决时间。")
+    if request.get("change_type") != "EQUIVALENT_MEASUREMENT":
+        fail("ERR_CRITERIA_REVIEW_REQUIRES_APPROVAL",
+             "仅 EQUIVALENT_MEASUREMENT 可走独立复核裁决；其他类型须走既有 G2/L1 人工审批。")
+    check_ref = item.get("check_ref") or {}
+    if (item.get("strength") == "HARD" or item.get("check_type") != "qa_rubric"
+            or check_ref.get("scenario_path")):
+        fail("ERR_CRITERIA_REVIEW_REQUIRES_APPROVAL",
+             "涉及硬指标、非 rubric 检查或批准场景字节的复核须走既有 G2 审批路径。")
+    finding = check_envelope(plan, request, item, task_kind)
+    if finding == "approval_limit":
+        fail("ERR_CRITERIA_REVIEW_REQUIRES_APPROVAL",
+             "自动批准次数已达上限，须转人工/L1 复核。")
+    if finding != "requires_independent_review":
+        fail("ERR_CRITERIA_REVIEW_OUT_OF_SCOPE",
+             f"该 CCR 不处于独立复核范围: {finding}。")
+    if decision == "APPROVE" and request.get("proposed_standard") == item.get("observable_statement"):
+        fail("ERR_CRITERIA_REVIEW_INVALID", "复核批准未产生等价测量替换。")
+    return item, {
+        "reviewer": reviewer.strip(),
+        "reviewer_role": role,
+        "decision": decision,
+        "evidence": deepcopy(evidence),
+        "scope": deepcopy(expected_scope),
+        "reason": reason.strip(),
+        "plan_sha256": plan["plan_sha256"],
+        "plan_version": plan["plan_version"],
+        "acceptance_basis_sha256": plan["acceptance"]["acceptance_basis_sha256"],
+        "acceptance_contract_sha256": basis.get("acceptance_contract_sha256"),
+        "request_sha256": stable_json_sha256(request),
+        "evidence_sha256": stable_json_sha256(evidence),
+        "reviewed_at": at,
+    }
+
+
 def advance_acceptance_plan(plan, request, task_kind, *, at, group_id, authorization_id):
     """Advance only a verified rubric target. Keep the approval and release scope pinned."""
     task_id = request["task_id"]
@@ -213,10 +362,197 @@ def advance_acceptance_plan(plan, request, task_kind, *, at, group_id, authoriza
         "previous_basis_sha256": acceptance["acceptance_basis_sha256"],
         "request": deepcopy(request),
     })
-    basis["scenario_approval"]["version"] = advanced["plan_version"]
-    basis["acceptance_contract_sha256"] = stable_json_sha256(contract)
-    acceptance["acceptance_basis_sha256"] = stable_json_sha256(basis)
-    advanced["plan_sha256"] = stable_json_sha256({k: v for k, v in advanced.items() if k != "plan_sha256"})
+    return _seal_plan(advanced)
+
+
+def apply_independent_review_plan(plan, request, review, task_kind, *, at, group_id,
+                                  authorization_id):
+    """Apply an approved EQUIVALENT_MEASUREMENT verdict; never edit scenarios or hard gates."""
+    task_id = request.get("task_id") if isinstance(request, dict) else None
+    if not isinstance(task_id, str):
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST", "CCR 缺少任务 ID。")
+    basis = plan["acceptance"]["acceptance_basis"]
+    contract = basis["acceptance_contract"]
+    group = (plan.get("groups") or {}).get(group_id)
+    if (not isinstance(group, dict) or task_id not in (group.get("task_ids") or [])
+            or not authorization_id or not isinstance(at, str) or not at.strip()):
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST", "复核升版缺少原派单的任务组或授权。")
+    if isinstance(request, dict) and (
+            any(change.get("change_id") == request.get("request_id")
+                for change in contract["change_log"])
+            or any(change.get("kind") == "withdrawal"
+                   and change.get("withdraws_change_id") == request.get("request_id")
+                   for change in contract["change_log"])):
+        raise OrchestratorError("ERR_CRITERIA_REVIEW_STALE", "该 CCR 已有生效决议。")
+    item, record = normalize_independent_review(
+        plan, request, review, task_kind, task_id=task_id, group_id=group_id, at=at)
+    if record["decision"] != "APPROVE":
+        raise OrchestratorError("ERR_CRITERIA_REVIEW_INVALID", "复核拒绝不产生契约升版。")
+    before = _plan_invariants(plan)
+    advanced = deepcopy(plan)
+    advanced["plan_version"] += 1
+    acceptance = advanced["acceptance"]
+    basis = acceptance["acceptance_basis"]
+    contract = basis["acceptance_contract"]
+    target = next(item for item in contract["tasks"][task_id] if item["ac_id"] == request["ac_id"])
+    target["observable_statement"] = request["proposed_standard"]
+    contract["version"] += 1
+    contract["change_log"].append({
+        "kind": "independent_review",
+        "change_id": request["request_id"],
+        "task_id": task_id,
+        "group_id": group_id,
+        "ac_id": request["ac_id"],
+        "authorization_id": authorization_id,
+        "task_kind": task_kind,
+        "at": at,
+        "source_req_id": target["source_req_id"],
+        "source_ac_id": target["source_ac_id"],
+        "previous_plan_sha256": plan["plan_sha256"],
+        "previous_basis_sha256": acceptance["acceptance_basis_sha256"],
+        "request": deepcopy(request),
+        "review": deepcopy(record),
+        "approved_by": record["reviewer"],
+        "approval_mode": "independent_review",
+    })
+    advanced = _seal_plan(advanced)
+    if _plan_invariants(advanced) != before:
+        raise OrchestratorError("ERR_CRITERIA_REVIEW_REQUIRES_APPROVAL",
+                                "复核升版改变了范围、批准场景或硬门，须走既有审批路径。")
+    return advanced
+
+
+def apply_withdrawal_plan(plan, *, withdrawal_id, withdraws_change_id, task_id, group_id,
+                          ac_id, authorization_id, at, actor, signature, reason,
+                          expected_previous_plan_sha256=None,
+                          expected_previous_basis_sha256=None):
+    """Append a human-signed versioned withdrawal reverting one approved change."""
+    require_human_signature(actor, signature, action="版本化撤回",
+                            code="ERR_CRITERIA_WITHDRAWAL_SIGNATURE")
+    try:
+        if str(UUID(str(withdrawal_id))) != withdrawal_id:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "撤回编号必须为 UUID。")
+    if (not isinstance(reason, str) or not reason.strip() or len(reason) > 2000
+            or not isinstance(at, str) or not at.strip()
+            or not isinstance(authorization_id, str) or not authorization_id.strip()
+            or not isinstance(group_id, str) or not group_id.strip()
+            or not isinstance(task_id, str) or not task_id.strip()
+            or not isinstance(ac_id, str) or not ac_id.strip()):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "撤回缺少理由、时间或授权绑定。")
+    if not isinstance(plan, dict) or not isinstance(plan.get("acceptance"), dict):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "缺少当前发布计划。")
+    acceptance = plan["acceptance"]
+    basis = acceptance.get("acceptance_basis") or {}
+    contract = basis.get("acceptance_contract")
+    if not isinstance(contract, dict) or contract.get("schema_version") != CONTRACT_SCHEMA:
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "当前计划缺少可撤回的验收契约。")
+    if ((expected_previous_plan_sha256 is not None
+         and expected_previous_plan_sha256 != plan.get("plan_sha256"))
+            or (expected_previous_basis_sha256 is not None
+                and expected_previous_basis_sha256 != acceptance.get("acceptance_basis_sha256"))):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE",
+                                "撤回引用了旧计划或旧验收依据，拒绝重放。")
+    changes = contract.get("change_log")
+    if not isinstance(changes, list):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "变更日志无效。")
+    if any(entry.get("change_id") == withdrawal_id for entry in changes):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_INVALID", "撤回编号已存在。")
+    target_change = next(
+        (entry for entry in changes if entry.get("change_id") == withdraws_change_id), None)
+    if target_change is None or target_change.get("kind") == "withdrawal":
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE", "找不到可撤回的已批准变更。")
+    if any(entry.get("kind") == "withdrawal"
+           and entry.get("withdraws_change_id") == withdraws_change_id for entry in changes):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE", "该变更已被撤回。")
+    if target_change.get("kind") not in (None, "", "in_envelope_target", "independent_review"):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_REQUIRES_APPROVAL",
+                                "该变更类型撤回须走人工发布审批路径。")
+    target_request = target_change.get("request") if isinstance(target_change, dict) else None
+    if (not isinstance(target_request, dict)
+            or target_change.get("task_id") != task_id
+            or target_change.get("group_id") != group_id
+            or target_request.get("ac_id") != ac_id):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_REQUIRES_APPROVAL",
+                                "撤回改变任务/组/验收范围，须走人工发布审批路径。")
+    items = (contract.get("tasks") or {}).get(task_id) or []
+    target = next((item for item in items if item.get("ac_id") == ac_id), None)
+    if target is None or target.get("observable_statement") != target_request.get("proposed_standard"):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE",
+                                "目标验收项已变化，不能按旧依据撤回。")
+    check_ref = target.get("check_ref") or {}
+    if (target.get("strength") == "HARD" or target.get("check_type") != "qa_rubric"
+            or check_ref.get("scenario_path")):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_REQUIRES_APPROVAL",
+                                "撤回涉及硬指标或批准场景字节，须走人工发布审批路径。")
+    if (target_request.get("source_req_id") != target.get("source_req_id")
+            or target_request.get("source_ac_id") != target.get("source_ac_id")):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE", "撤回来源追溯与当前契约不符。")
+    restored = target_request.get("original_standard")
+    if (not isinstance(restored, str) or not restored.strip()
+            or restored == target.get("observable_statement")):
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_STALE", "撤回后的标准无效或未发生变化。")
+    before = _plan_invariants(plan)
+    advanced = deepcopy(plan)
+    advanced["plan_version"] += 1
+    acceptance = advanced["acceptance"]
+    basis = acceptance["acceptance_basis"]
+    contract = basis["acceptance_contract"]
+    target = next(item for item in contract["tasks"][task_id] if item["ac_id"] == ac_id)
+    target["observable_statement"] = restored
+    contract["version"] += 1
+    contract["change_log"].append({
+        "kind": "withdrawal",
+        "change_id": withdrawal_id,
+        "withdraws_change_id": withdraws_change_id,
+        "task_id": task_id,
+        "group_id": group_id,
+        "ac_id": ac_id,
+        "authorization_id": authorization_id.strip(),
+        "at": at.strip(),
+        "actor": actor.strip(),
+        "signature": signature.strip(),
+        "reason": reason.strip(),
+        "previous_plan_sha256": plan["plan_sha256"],
+        "previous_basis_sha256": acceptance["acceptance_basis_sha256"],
+        "restored_statement": restored,
+    })
+    advanced = _seal_plan(advanced)
+    if _plan_invariants(advanced) != before:
+        raise OrchestratorError("ERR_CRITERIA_WITHDRAWAL_REQUIRES_APPROVAL",
+                                "撤回改变了范围、批准场景或硬门，须走人工发布审批路径。")
+    return advanced
+
+
+def apply_recorded_acceptance_change(plan, change, task_kind):
+    """Replay one recorded change-log entry deterministically from the frozen chain."""
+    if not isinstance(change, dict):
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST", "变更日志条目无效。")
+    kind = change.get("kind")
+    if kind in (None, "", "in_envelope_target"):
+        advanced = advance_acceptance_plan(
+            plan, change["request"], task_kind, at=change["at"],
+            group_id=change["group_id"], authorization_id=change["authorization_id"])
+    elif kind == "independent_review":
+        advanced = apply_independent_review_plan(
+            plan, change["request"], change["review"], task_kind, at=change["at"],
+            group_id=change["group_id"], authorization_id=change["authorization_id"])
+    elif kind == "withdrawal":
+        advanced = apply_withdrawal_plan(
+            plan, withdrawal_id=change["change_id"],
+            withdraws_change_id=change["withdraws_change_id"], task_id=change["task_id"],
+            group_id=change["group_id"], ac_id=change["ac_id"],
+            authorization_id=change["authorization_id"], at=change["at"],
+            actor=change["actor"], signature=change["signature"], reason=change["reason"],
+            expected_previous_plan_sha256=change.get("previous_plan_sha256"),
+            expected_previous_basis_sha256=change.get("previous_basis_sha256"))
+    else:
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST",
+                                f"未知验收变更类型: {kind}。")
+    recomputed = advanced["acceptance"]["acceptance_basis"]["acceptance_contract"]["change_log"][-1]
+    if recomputed != change:
+        raise OrchestratorError("ERR_CRITERIA_CHANGE_REQUEST", "变更日志条目与重算结果不一致。")
     return advanced
 
 
@@ -224,7 +560,7 @@ def validated_predecessors(plan, original_contract, tasks):
     """Reconstruct the original plan and replay all changes before trusting the chain."""
     current = plan["acceptance"]["acceptance_basis"]["acceptance_contract"]
     changes = current.get("change_log")
-    if not isinstance(changes, list) or len(changes) > 2 * len(tasks):
+    if not isinstance(changes, list) or len(changes) > 8 * max(1, len(tasks)):
         raise ValueError("Invalid contract change log.")
     if not changes:
         if current != original_contract:
@@ -246,8 +582,7 @@ def validated_predecessors(plan, original_contract, tasks):
         task = tasks[change["task_id"]]
         kind = getattr(task.kind, "value", task.kind)
         predecessors.append(replay["plan_sha256"])
-        replay = advance_acceptance_plan(replay, change["request"], kind, at=change["at"],
-                                         group_id=change["group_id"], authorization_id=change["authorization_id"])
+        replay = apply_recorded_acceptance_change(replay, change, kind)
     if replay != plan:
         raise ValueError("Contract audit chain does not match the published plan.")
     return predecessors

@@ -561,7 +561,7 @@ schema_version: "change_request/v1"
 request_id: "CR-20261127-01"
 project_id: "xiyou-nverguo"
 base_spec_version: "v1.0.0"
-trigger_source: "playtest_feedback"     # 枚举: playtest_feedback | visual_first_frame | scope_cut | new_chapter
+trigger_source: "playtest_feedback"     # 枚举: playtest_feedback | visual_first_frame | scope_cut | new_chapter | l1_contradiction_ccr
 impacted_req_ids: ["SYS-002", "AUD-002"]
 problem_statement: "试玩显示朝堂疑心值达到 60 时压迫感提示偏晚，玩家误以为仍处于安全区。"
 requested_delta: "将高疑心警示与紧绷音乐轨切入阈值从 60 下调至 50，并同步微调太师中段台词节奏。"

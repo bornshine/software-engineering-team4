@@ -396,7 +396,9 @@ def group_is_ready(
         if rework and tid not in rework:
             allowed = (*allowed, TaskStatus.WAITING_VERIFY)
             if replaces_inflight:
-                allowed = (*allowed, TaskStatus.RUNNING)
+                # 验收契约升版/撤回后仅重跑受影响任务；同组已验收兄弟
+                # （含已生效组投影为 SUCCEEDED 的兄弟）原样保留。
+                allowed = (*allowed, TaskStatus.RUNNING, TaskStatus.SUCCEEDED)
         if task.state not in allowed:
             return False
     return True

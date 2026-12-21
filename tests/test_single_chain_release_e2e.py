@@ -628,6 +628,36 @@ class TestSingleChainRelease(unittest.TestCase):
             published = revised
             processed[audio_gid] = deliver_group(audio_gid)
 
+            revised_state = engine._load_e1_e8_state(engine.get_session(pid))
+            revised_plan = revised_state["plan"]["published_plan"]
+            revised_grant = revised_state["dispatched"][audio_gid]
+            withdrawn = engine.withdraw_criteria_change(
+                pid, request["request_id"], actor="isolated-director",
+                signature="isolated-human-signature", reason="人工撤回已生效的包络内调标",
+                expected_plan_sha256=revised_plan["plan_sha256"],
+                expected_acceptance_basis_sha256=revised_plan["acceptance"]["acceptance_basis_sha256"],
+                authorization_id=revised_grant["authorization_id"], group_id=audio_gid)
+            self.assertEqual(withdrawn["status"], "WITHDRAWN")
+            self.assertEqual(withdrawn["withdrawal"]["kind"], "withdrawal")
+            self.assertEqual(withdrawn["withdrawal"]["actor"], "isolated-director")
+            self.assertEqual(withdrawn["withdrawal"]["signature"],
+                             "isolated-human-signature")
+            self.assertEqual(withdrawn["withdrawal"]["plan_sha256_after"],
+                             withdrawn["plan_sha256"])
+            withdrawn_plan = withdrawn["plan_sha256"]
+            self.assertNotEqual(withdrawn_plan, revised_plan["plan_sha256"])
+            resynced_withdraw = engine.sync_execution(pid)
+            self.assertIn(audio_gid, resynced_withdraw.get("rework_groups") or [], resynced_withdraw)
+            self.assertEqual(
+                resynced_withdraw["rework_redispatched"][audio_gid]["dispatched_groups"],
+                [audio_gid], resynced_withdraw)
+            processed[audio_gid] = deliver_group(audio_gid)
+            self.assertEqual(engine.criteria_change_requests(pid)[
+                request["request_id"]]["status"], "WITHDRAWN")
+            published = engine._load_e1_e8_state(engine.get_session(pid))[
+                "plan"]["published_plan"]
+            self.assertEqual(published["plan_sha256"], withdrawn_plan)
+
             guard = 0
             while len(processed) < len(required) and guard < 12:
                 guard += 1
