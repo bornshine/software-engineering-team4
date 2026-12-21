@@ -379,6 +379,18 @@ def build_withdrawal_receipt(git, group_id, base, commit, sources, contract, fai
 HTML_ENTRY_ENGINES = {"html5-web", "web-canvas-ts"}
 GODOT_ENTRY_ENGINE = "godot4-2d"
 RELEASE_ENTRY_ENGINES = HTML_ENTRY_ENGINES | {GODOT_ENTRY_ENGINE}
+#: 真实入口验证强度等级（写入发布证据并在文档明示差异）：
+#: HTML 经真实浏览器指针点击并观察 DOM 状态；Godot 无头脚本直调 se_drive(action)
+#: 方法（未注入 InputEvent，属不同强度等级，不能等同浏览器真实点击）。
+ENTRY_VERIFICATION_STRENGTH = {
+    "html5-web": "REAL_BROWSER_POINTER_CLICK_OBSERVED_STATE",
+    "web-canvas-ts": "REAL_BROWSER_POINTER_CLICK_OBSERVED_STATE",
+    "godot4-2d": "HEADLESS_DIRECT_SE_DRIVE_CALL",
+}
+
+
+def entry_verification_strength(engine):
+    return ENTRY_VERIFICATION_STRENGTH.get(str(engine or ""), "UNKNOWN")
 RELEASE_ENTRY_PATHS = {
     "html5-web": "game/index.html",
     "web-canvas-ts": "game/index.html",
@@ -431,6 +443,8 @@ def verify_entry_evidence(contract, evidence, gate, head_commit, head_tree_value
         or evidence.get("entry_result") != "PASS"
         or evidence.get("steps") != expected_entry_steps(contract)
         or not expected_entry_steps(contract)
+        or (evidence.get("verification_strength") is not None
+            and evidence.get("verification_strength") != entry_verification_strength(contract.engine))
     ):
         _deny("real_entry_evidence_missing_or_stale", engine=contract.engine)
     return True

@@ -54,6 +54,18 @@ function toComparableNumber(value) {
   return NaN;
 }
 
+// 与 Python 解释器 (_canonical_input_id) 保持一致：去空白、双前缀折叠、
+// IN_SE_DRIVE/SE_DRIVE 映射到契约驱动输入 se_drive。
+export function canonInput(value) {
+  let text = String(value ?? "").trim();
+  const upper = text.toUpperCase();
+  if (upper === "IN_SE_DRIVE" || upper === "SE_DRIVE") return "se_drive";
+  while (text.startsWith("IN_IN_")) {
+    text = text.slice(3);
+  }
+  return text;
+}
+
 function whenStateConditionMatches(actual, condition, key, ruleIndex, diagnostics) {
   if (condition === null || typeof condition !== "object" || Array.isArray(condition)) {
     return actual === condition;
@@ -132,9 +144,9 @@ export function applyTransitions(scenario, transitions, initialStateDefaults = {
       for (const rule of transitions) {
         ruleIndex += 1;
         if (!rule || typeof rule !== "object") continue;
-        if (rule.on_input && rule.on_input !== actInput) continue;
+        if (rule.on_input && canonInput(rule.on_input) !== canonInput(actInput)) continue;
         if (rule.on_event && rule.on_event !== actEvent) continue;
-        // action 未声明 mode 时不约束规则；双方都声明时才要求一致。
+        // action 未声明 mode 时不约束规则；双方都声明时才要求一致（与 Python/Godot 对齐）。
         if (rule.mode && act.mode && rule.mode !== act.mode) continue;
         const whenSt = rule.when_state || {};
         let matched = true;
@@ -257,12 +269,14 @@ export function evaluateScenario(scenario, implOverride = null) {
   }
 
   const errors = [];
-  const declaredInputs = new Set(Array.isArray(impl.inputs) ? impl.inputs.map(String) : []);
+  const declaredInputs = new Set(
+    Array.isArray(impl.inputs) ? impl.inputs.map((x) => canonInput(String(x))) : []
+  );
   const declaredStates = new Set(Array.isArray(impl.states) ? impl.states.map(String) : Object.keys((scenario && scenario.initial_state) || {}));
   const declaredEvents = new Set(Array.isArray(impl.events) ? impl.events.map(String) : []);
   for (const step of (scenario && scenario.steps) || []) {
     for (const act of step.actions || []) {
-      if (act.input && declaredInputs.size > 0 && !declaredInputs.has(act.input)) {
+      if (act.input && declaredInputs.size > 0 && !declaredInputs.has(canonInput(act.input))) {
         errors.push(`系统实现未声明输入 ${act.input}`);
       }
     }

@@ -93,6 +93,74 @@ func _matches(value: Variant, condition: Variant) -> bool:
 				return false
 	return true
 
+func _collect_injected_events(scenario: Dictionary) -> Dictionary:
+	var injected := {}
+	var steps = scenario.get("steps", [])
+	if typeof(steps) == TYPE_ARRAY:
+		for step in steps:
+			if typeof(step) != TYPE_DICTIONARY:
+				continue
+			var actions = step.get("actions", [])
+			if typeof(actions) != TYPE_ARRAY:
+				continue
+			for act in actions:
+				if typeof(act) == TYPE_DICTIONARY and act.has("inject_event") and str(act.get("inject_event", "")) != "":
+					injected[str(act["inject_event"])] = true
+	return injected
+
+func _has_input_action(scenario: Dictionary) -> bool:
+	var steps = scenario.get("steps", [])
+	if typeof(steps) == TYPE_ARRAY:
+		for step in steps:
+			if typeof(step) != TYPE_DICTIONARY:
+				continue
+			var actions = step.get("actions", [])
+			if typeof(actions) != TYPE_ARRAY:
+				continue
+			for act in actions:
+				if typeof(act) == TYPE_DICTIONARY and act.has("input"):
+					return true
+	return false
+
+func _scenario_tautology_reason(scenario: Dictionary) -> String:
+	var initial = scenario.get("initial_state", {})
+	if typeof(initial) != TYPE_DICTIONARY:
+		initial = {}
+	var expect = scenario.get("expect", {})
+	if typeof(expect) != TYPE_DICTIONARY:
+		expect = {}
+	var injected := _collect_injected_events(scenario)
+	var expected_events: Array = []
+	var raw_events = expect.get("events_include", [])
+	if typeof(raw_events) == TYPE_ARRAY:
+		for ev in raw_events:
+			expected_events.append(str(ev))
+	if not expected_events.is_empty():
+		var all_injected := true
+		for ev in expected_events:
+			if not injected.has(ev):
+				all_injected = false
+		if all_injected:
+			return "期望事件全部由 inject_event 注入提供（回显），不能证明实现产生了事件（恒真场景，禁止作为通过依据）"
+	var state_changes: Array = []
+	var final_state = expect.get("final_state", {})
+	if typeof(final_state) == TYPE_DICTIONARY:
+		for k in final_state.keys():
+			if initial.get(str(k)) != final_state[k]:
+				state_changes.append(str(k))
+	var legacy_assertion := false
+	var legacy_states = expect.get("states", {})
+	if typeof(legacy_states) == TYPE_DICTIONARY and not legacy_states.is_empty():
+		legacy_assertion = true
+	var legacy_emitted = expect.get("emitted_events", [])
+	if typeof(legacy_emitted) == TYPE_ARRAY and not legacy_emitted.is_empty():
+		legacy_assertion = true
+	if expected_events.is_empty() and state_changes.is_empty() and not legacy_assertion:
+		return "场景未断言任何状态变化或事件（空跑/同义反复场景，禁止作为通过依据）"
+	if not state_changes.is_empty() and not injected.is_empty() and not _has_input_action(scenario):
+		return "期望状态变化完全由 inject_event 注入造成，缺少 input 动作驱动实现逻辑（恒真场景，禁止作为通过依据）"
+	return ""
+
 func _init() -> void:
 	var args := OS.get_cmdline_user_args()
 	if args.is_empty():
@@ -185,10 +253,61 @@ func _init() -> void:
 		state = defaults.duplicate(true)
 	state.merge(initial_state, true)
 	var emitted: Array = []
+	var saved_states: Dictionary = {}
 	var transitions: Array = []
 	var raw_transitions = impl.get("transitions", [])
 	if typeof(raw_transitions) == TYPE_ARRAY:
 		transitions = raw_transitions
+	# 空 transitions 拦截（与 Python/HTML 解释器对齐）：有正向期望但无可执行规则
+	# 不得放行（空实现 + 期望等于初值即可 passed 属于假绿）。
+	var expect_pre = scenario.get("expect", {})
+	var has_positive_expectation := false
+	if typeof(expect_pre) == TYPE_DICTIONARY:
+		var fs_pre = expect_pre.get("final_state", {})
+		if typeof(fs_pre) == TYPE_DICTIONARY and not fs_pre.is_empty():
+			has_positive_expectation = true
+		var ei_pre = expect_pre.get("events_include", [])
+		if typeof(ei_pre) == TYPE_ARRAY and not ei_pre.is_empty():
+			has_positive_expectation = true
+		var st_pre = expect_pre.get("states", {})
+		if typeof(st_pre) == TYPE_DICTIONARY and not st_pre.is_empty():
+			has_positive_expectation = true
+	if transitions.is_empty() and has_positive_expectation:
+		_emit({
+			"passed": false,
+			"scenario_id": scenario_id,
+			"req_id": req_id,
+			"covers": covers,
+			"final_state": state,
+			"emitted_events": [],
+			"errors": ["系统实现 %s 缺少可执行 transitions，无法证明场景断言（禁止空实现回放假绿）" % req_id],
+		})
+		return
+	# 恒真/空跑场景拦截（与 Python/HTML 解释器同一语义）。
+	var tautology_reason := _scenario_tautology_reason(scenario)
+	if tautology_reason != "":
+		_emit({
+			"passed": false,
+			"scenario_id": scenario_id,
+			"req_id": req_id,
+			"covers": covers,
+			"final_state": state,
+			"emitted_events": [],
+			"injected_events": _collect_injected_events(scenario).keys(),
+			"errors": [tautology_reason],
+		})
+		return
+	# frame_policy 同帧压制（与 Python/HTML 解释器一致）。
+	var frame_policy: Dictionary = {}
+	var raw_frame_policy = impl.get("frame_policy", {})
+	if typeof(raw_frame_policy) == TYPE_DICTIONARY:
+		frame_policy = raw_frame_policy
+	var break_event := str(frame_policy.get("break_priority_event", ""))
+	var suppressed_on_break := {}
+	var raw_suppressed = frame_policy.get("suppressed_on_break", [])
+	if typeof(raw_suppressed) == TYPE_ARRAY:
+		for item in raw_suppressed:
+			suppressed_on_break[str(item)] = true
 	if typeof(steps) == TYPE_ARRAY:
 		for step in steps:
 			if typeof(step) != TYPE_DICTIONARY:
@@ -196,8 +315,19 @@ func _init() -> void:
 			var actions = step.get("actions", [])
 			if typeof(actions) != TYPE_ARRAY:
 				continue
+			var frame_emitted: Array = []
 			for act in actions:
 				if typeof(act) != TYPE_DICTIONARY:
+					continue
+				# save/load 一等动作（与 Python/HTML 解释器对齐）：仅快照/恢复状态，不产生事件。
+				var act_op := str(act.get("op", "")).strip_edges().to_lower()
+				var act_slot := str(act.get("slot", "")).strip_edges()
+				if act_op == "save" and act_slot != "":
+					saved_states[act_slot] = state.duplicate(true)
+					continue
+				if act_op == "load" and act_slot != "":
+					if saved_states.has(act_slot):
+						state = saved_states[act_slot].duplicate(true)
 					continue
 				var act_input := _canon_input(str(act.get("input", "")))
 				var act_event := str(act.get("inject_event", ""))
@@ -209,7 +339,11 @@ func _init() -> void:
 						continue
 					if rule.has("on_event") and str(rule.get("on_event")) != act_event:
 						continue
-					if rule.has("mode") and str(rule.get("mode")) != str(act.get("mode", "")):
+					# mode 缺省语义对齐：仅当规则与动作都声明非空 mode 时才要求相等；
+					# 动作未声明 mode 时不约束规则。
+					var rule_mode := str(rule.get("mode", "")) if rule.has("mode") and rule.get("mode") != null else ""
+					var act_mode := str(act.get("mode", "")) if act.has("mode") and act.get("mode") != null else ""
+					if rule_mode != "" and act_mode != "" and rule_mode != act_mode:
 						continue
 					var when_st = rule.get("when_state", {})
 					var matched := true
@@ -243,7 +377,13 @@ func _init() -> void:
 					elif rule.has("emit_event") and str(rule.get("emit_event")) != "":
 						emit_list = [rule.get("emit_event")]
 					for ev in emit_list:
-						emitted.append(str(ev))
+						frame_emitted.append(str(ev))
+			# 同一结算帧内若产生 break_priority_event，压制 suppressed_on_break 事件。
+			var suppress_frame := break_event != "" and frame_emitted.has(break_event)
+			for ev in frame_emitted:
+				if suppress_frame and suppressed_on_break.has(str(ev)):
+					continue
+				emitted.append(str(ev))
 
 	var expect = scenario.get("expect", {})
 	if typeof(expect) != TYPE_DICTIONARY:

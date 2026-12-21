@@ -1,0 +1,240 @@
+{
+  "schema_version": "replay-semantics-fixtures/v1",
+  "baseline_engine": "python",
+  "description": "Cross-engine scenario replay semantics fixtures (Python / HTML mjs / Godot). Each case pins one of the five boundaries: mode default, input id normalization, save/load, frame_policy, tautology/empty transitions.",
+  "cases": [
+    {
+      "id": "mode_default_action_omits_mode",
+      "boundary": "mode_default",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "rule.mode != act.mode(empty) skipped the rule"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_HIT"],
+        "states": ["value"],
+        "events": ["EVT_HIT"],
+        "initial_state": {"value": 0},
+        "transitions": [
+          {"on_input": "IN_HIT", "mode": "similar", "set_state": {"value": "+1"}, "emit_events": ["EVT_HIT"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S01",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_HIT"}]}],
+        "expect": {"final_state": {"value": 1}, "events_include": ["EVT_HIT"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 1}, "emitted_events": ["EVT_HIT"]}
+    },
+    {
+      "id": "mode_declared_both_sides_must_match",
+      "boundary": "mode_default",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "mode comparison used empty-string default"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_HIT"],
+        "states": ["value"],
+        "events": ["EVT_HIT"],
+        "initial_state": {"value": 0},
+        "transitions": [
+          {"on_input": "IN_HIT", "mode": "similar", "set_state": {"value": "+1"}, "emit_events": ["EVT_HIT"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S02",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [
+          {"frame": 1, "actions": [{"input": "IN_HIT", "mode": "dissimilar"}]},
+          {"frame": 2, "actions": [{"input": "IN_HIT"}]}
+        ],
+        "expect": {"final_state": {"value": 1}, "events_include": ["EVT_HIT"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 1}, "emitted_events": ["EVT_HIT"]}
+    },
+    {
+      "id": "input_id_double_prefix_collapsed",
+      "boundary": "input_id_normalization",
+      "before_alignment": {"engine": "html_mjs", "passed": false, "reason": "raw input string compared without IN_IN_ collapse"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_PRESS"],
+        "states": ["value"],
+        "events": ["EVT_STEP"],
+        "initial_state": {"value": 0},
+        "transitions": [
+          {"on_input": "IN_PRESS", "set_state": {"value": "+1"}, "emit_events": ["EVT_STEP"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S03",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_IN_PRESS"}]}],
+        "expect": {"final_state": {"value": 1}, "events_include": ["EVT_STEP"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 1}, "emitted_events": ["EVT_STEP"]}
+    },
+    {
+      "id": "input_id_drive_alias_canonical",
+      "boundary": "input_id_normalization",
+      "before_alignment": {"engine": "html_mjs", "passed": false, "reason": "IN_SE_DRIVE not mapped to se_drive"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["se_drive"],
+        "states": ["value"],
+        "events": ["EVT_DRIVE"],
+        "initial_state": {"value": 0},
+        "transitions": [
+          {"on_input": "se_drive", "set_state": {"value": "+1"}, "emit_events": ["EVT_DRIVE"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S04",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_SE_DRIVE"}]}],
+        "expect": {"final_state": {"value": 1}, "events_include": ["EVT_DRIVE"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 1}, "emitted_events": ["EVT_DRIVE"]}
+    },
+    {
+      "id": "save_load_roundtrip_state_restore",
+      "boundary": "save_load",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "save/load ops silently ignored"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_TICK"],
+        "states": ["value"],
+        "events": [],
+        "initial_state": {"value": 0},
+        "transitions": [
+          {"on_input": "IN_TICK", "set_state": {"value": "+1"}}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S05",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [
+          {"frame": 1, "actions": [{"input": "IN_TICK"}]},
+          {"frame": 2, "actions": [{"op": "save", "slot": "slot_a"}]},
+          {"frame": 3, "actions": [{"input": "IN_TICK"}]},
+          {"frame": 4, "actions": [{"op": "load", "slot": "slot_a"}]}
+        ],
+        "expect": {"final_state": {"value": 1}, "events_include": [], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 1}, "emitted_events": []}
+    },
+    {
+      "id": "frame_policy_break_suppresses_same_frame_event",
+      "boundary": "frame_policy",
+      "before_alignment": {"engine": "godot", "passed": false, "reason": "frame_policy not applied; EVT_ALARM leaked"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_BREAK", "IN_OK"],
+        "states": ["value"],
+        "events": ["EVT_BREAK", "EVT_ALARM"],
+        "initial_state": {"value": 0},
+        "frame_policy": {"break_priority_event": "EVT_BREAK", "suppressed_on_break": ["EVT_ALARM"]},
+        "transitions": [
+          {"on_input": "IN_BREAK", "set_state": {"value": "+1"}, "emit_events": ["EVT_BREAK", "EVT_ALARM"]},
+          {"on_input": "IN_OK", "emit_events": ["EVT_ALARM"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S06",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_BREAK"}]}],
+        "expect": {"final_state": {"value": 1}, "events_include": ["EVT_BREAK"], "events_exclude": ["EVT_ALARM"]}
+      },
+      "expected": {"passed": true, "final_state": {"value": 1}, "emitted_events": ["EVT_BREAK"]}
+    },
+    {
+      "id": "empty_transitions_rejected_despite_initial_expectation",
+      "boundary": "tautology_empty_transitions",
+      "before_alignment": {"engine": "godot", "passed": true, "reason": "empty transitions with initial-state expectation passed"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_TICK"],
+        "states": ["value"],
+        "events": [],
+        "initial_state": {"value": 0},
+        "transitions": []
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S07",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_TICK"}]}],
+        "expect": {"final_state": {"value": 0}, "events_include": [], "events_exclude": []}
+      },
+      "expected": {"passed": false, "final_state": {"value": 0}, "emitted_events": []}
+    },
+    {
+      "id": "tautology_injected_event_echo_rejected",
+      "boundary": "tautology_empty_transitions",
+      "before_alignment": {"engine": "godot", "passed": true, "reason": "injected event echo counted as emitted event"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_X"],
+        "states": ["value"],
+        "events": ["EVT_ECHO"],
+        "initial_state": {"value": 0},
+        "transitions": [
+          {"on_event": "EVT_ECHO", "emit_events": ["EVT_ECHO"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S08",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [{"frame": 1, "actions": [{"inject_event": "EVT_ECHO"}]}],
+        "expect": {"final_state": {}, "events_include": ["EVT_ECHO"], "events_exclude": []}
+      },
+      "expected": {"passed": false, "final_state": {"value": 0}, "emitted_events": []}
+    },
+    {
+      "id": "tautology_inject_state_change_without_input_rejected",
+      "boundary": "tautology_empty_transitions",
+      "before_alignment": {"engine": "godot", "passed": true, "reason": "state change driven only by injected event accepted"},
+      "impl": {
+        "req_id": "SYS-001",
+        "inputs": ["IN_X"],
+        "states": ["value"],
+        "events": ["EVT_GO"],
+        "initial_state": {"value": 0},
+        "transitions": [
+          {"on_event": "EVT_GO", "set_state": {"value": 1}}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S09",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 0},
+        "steps": [{"frame": 1, "actions": [{"inject_event": "EVT_GO"}]}],
+        "expect": {"final_state": {"value": 1}, "events_include": [], "events_exclude": []}
+      },
+      "expected": {"passed": false, "final_state": {"value": 0}, "emitted_events": []}
+    }
+  ]
+}

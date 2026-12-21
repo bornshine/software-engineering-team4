@@ -1,0 +1,205 @@
+"""Cross-engine scenario replay semantics consistency (Python / HTML mjs / Godot).
+
+Five boundaries pinned by fixtures/replay_semantics/fixtures.json:
+mode default, input id normalization, save/load, frame_policy, tautology/empty transitions.
+
+Godot runtime execution is skipped when no Godot CLI is installed on this machine;
+the Godot template is still checked statically and the same fixtures are ready to run.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from se_contracts.scenario_runner import run_scenarios_replay_with_evidence
+from se_contracts.schemas import ScenarioSpec
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "fixtures" / "replay_semantics" / "fixtures.json"
+MJS_TEMPLATE = ROOT / "se_contracts" / "templates" / "scenario_replay.mjs"
+BOUNDARIES = {
+    "mode_default",
+    "input_id_normalization",
+    "save_load",
+    "frame_policy",
+    "tautology_empty_transitions",
+}
+
+
+def _load_cases():
+    return json.loads(FIXTURES.read_text(encoding="utf-8"))["cases"]
+
+
+def _normalize(value):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, dict):
+        return {key: _normalize(value[key]) for key in sorted(value)}
+    if isinstance(value, list):
+        return [_normalize(item) for item in value]
+    return value
+
+
+def _shape(result):
+    return {
+        "passed": bool(result["passed"]),
+        "final_state": _normalize(result.get("final_state") or {}),
+        "emitted_events": sorted(str(ev) for ev in (result.get("emitted_events") or [])),
+    }
+
+
+def _run_python(case):
+    with tempfile.TemporaryDirectory(prefix="replay_py_") as tmp:
+        workdir = Path(tmp)
+        impl_path = workdir / "game" / "src" / "systems" / "sys-001" / "sys-001_system.json"
+        impl_path.parent.mkdir(parents=True, exist_ok=True)
+        impl_path.write_text(json.dumps(case["impl"], ensure_ascii=False), encoding="utf-8")
+        spec = ScenarioSpec.model_validate(case["scenario"])
+        _ok, _errors, evidence = run_scenarios_replay_with_evidence(
+            [spec], workdir, "SYS-001", replay_cmd=None, is_mock_mode=True)
+        per_result = evidence["per_scenario_results"][0]
+        return {
+            "passed": per_result["passed"],
+            "final_state": per_result["final_state"],
+            "emitted_events": per_result["emitted_events"],
+        }
+
+
+def _run_mjs(case):
+    with tempfile.TemporaryDirectory(prefix="replay_mjs_") as tmp:
+        root = Path(tmp)
+        impl_path = root / "impl.json"
+        scenario_path = root / "scenario.json"
+        runner_path = root / "runner.mjs"
+        impl_path.write_text(json.dumps(case["impl"], ensure_ascii=False), encoding="utf-8")
+        scenario_path.write_text(json.dumps(case["scenario"], ensure_ascii=False), encoding="utf-8")
+        template_uri = MJS_TEMPLATE.as_uri()
+        runner_path.write_text(
+            "import fs from 'node:fs';\n"
+            f"const mod = await import({json.dumps(template_uri)});\n"
+            "const impl = JSON.parse(fs.readFileSync(process.argv[2], 'utf-8'));\n"
+            "const scenario = JSON.parse(fs.readFileSync(process.argv[3], 'utf-8'));\n"
+            "const result = mod.evaluateScenario(scenario, impl);\n"
+            "process.stdout.write(JSON.stringify(result));\n",
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            ["node", str(runner_path), str(impl_path), str(scenario_path)],
+            capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"mjs runner failed: {proc.stderr or proc.stdout}")
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _find_godot():
+    for candidate in (os.environ.get("GODOT_BIN"), "godot", "godot4", "godot.exe", "Godot_v4.7.2-stable_win64_console.exe"):
+        if not candidate:
+            continue
+        found = shutil.which(candidate)
+        if found:
+            return found
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _load_replay_template():
+    import importlib
+
+    module = importlib.import_module("plugins.engines.godot4-2d.plugin")
+    return module.REPLAY_TEMPLATE
+
+
+def _run_godot_case(case, executable):
+    with tempfile.TemporaryDirectory(prefix="replay_godot_") as tmp:
+        root = Path(tmp)
+        impl_path = root / "src" / "systems" / "sys-001" / "sys-001_system.json"
+        impl_path.parent.mkdir(parents=True, exist_ok=True)
+        impl_path.write_text(json.dumps(case["impl"], ensure_ascii=False), encoding="utf-8")
+        scenario_path = root / "scenario.json"
+        scenario_path.write_text(json.dumps(case["scenario"], ensure_ascii=False), encoding="utf-8")
+        harness = root / "replay.gd"
+        harness.write_text(_load_replay_template(), encoding="utf-8")
+        env = dict(os.environ)
+        env["XDG_DATA_HOME"] = str(root / "xdg-data")
+        env["XDG_CONFIG_HOME"] = str(root / "xdg-config")
+        proc = subprocess.run(
+            [executable, "--headless", "--no-header", "--path", str(root),
+             "--script", "res://replay.gd", "--", str(scenario_path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=90, env=env,
+        )
+        payload = None
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    payload = json.loads(line)
+                except ValueError:
+                    continue
+        if payload is None:
+            raise AssertionError(
+                f"Godot replay returned no JSON (exit={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout)[-400:]}")
+        return payload
+
+
+class TestReplaySemanticsFixtures(unittest.TestCase):
+    def test_fixture_covers_five_boundaries_with_before_after_contrast(self) -> None:
+        cases = _load_cases()
+        covered = {case["boundary"] for case in cases}
+        self.assertTrue(BOUNDARIES <= covered, covered)
+        for boundary in BOUNDARIES:
+            contrast = [
+                case for case in cases
+                if case["boundary"] == boundary
+                and case["before_alignment"]["passed"] != case["expected"]["passed"]
+            ]
+            self.assertTrue(contrast, f"缺少对齐前后对照用例: {boundary}")
+
+    def test_python_and_mjs_engines_match_fixture_expected_and_each_other(self) -> None:
+        for case in _load_cases():
+            with self.subTest(case=case["id"]):
+                expected = _shape(case["expected"])
+                py = _shape(_run_python(case))
+                mjs = _shape(_run_mjs(case))
+                self.assertEqual(py, expected, f"python mismatch {case['id']}")
+                self.assertEqual(mjs, expected, f"mjs mismatch {case['id']}")
+                self.assertEqual(py, mjs, f"engine divergence {case['id']}")
+
+    def test_godot_template_contains_all_five_boundary_rules(self) -> None:
+        template = _load_replay_template()
+        for marker in (
+            "_scenario_tautology_reason",
+            "saved_states",
+            "break_priority_event",
+            "suppressed_on_break",
+            "缺少可执行 transitions",
+            "rule_mode",
+            "act_mode",
+            "_canon_input",
+        ):
+            self.assertIn(marker, template)
+
+    def test_godot_engine_matches_fixtures_when_cli_available(self) -> None:
+        executable = _find_godot()
+        if not executable:
+            self.skipTest("本机无 Godot CLI：Godot 回放运行一致性跳过（fixture 与测试代码已落地）")
+        for case in _load_cases():
+            with self.subTest(case=case["id"]):
+                expected = _shape(case["expected"])
+                godot = _shape(_run_godot_case(case, executable))
+                self.assertEqual(godot, expected, f"godot mismatch {case['id']}")
+
+
+if __name__ == "__main__":
+    unittest.main()

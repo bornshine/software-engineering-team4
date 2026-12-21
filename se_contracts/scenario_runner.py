@@ -1643,13 +1643,28 @@ def run_scenarios_replay_with_evidence(
         tautology_reason = _scenario_tautology_reason(sc)
         if tautology_reason:
             sc_errors.append(f"{sc.scenario_id}: {tautology_reason}")
+        empty_transitions = False
+        if has_declared_transitions and not declared_transitions:
+            # 空 transitions 拦截（与 HTML/Godot 解释器对齐）：有正向期望却无
+            # 可执行规则时不得放行（空实现 + 期望等于初值即可 passed 属于假绿）。
+            if sc.expect.final_state or sc.expect.events_include:
+                empty_transitions = True
+                sc_errors.append(
+                    f"{sc.scenario_id}: 系统实现 {req_id} 缺少可执行 transitions，"
+                    "无法证明场景断言（禁止空实现回放假绿）"
+                )
         for step in sc.steps:
             for act in step.actions:
                 if "input" in act and declared_inputs and _canonical_input_id(act["input"]) not in declared_inputs:
                     sc_errors.append(f"{sc.scenario_id}: 系统实现未声明输入 {act['input']}")
 
         injected_events = sorted(_scenario_injected_events(sc))
-        if has_declared_transitions:
+        structural_rejected = bool(tautology_reason) or empty_transitions
+        if structural_rejected:
+            # 与 HTML/Godot 一致：结构性拒绝（恒真/空 transitions）不应用规则，
+            # 保持初态与空事件输出，verdict 为失败。
+            state, emitted = dict(sc.initial_state), []
+        elif has_declared_transitions:
             raw_impl_initial = impl_data.get("initial_state")
             impl_initial_defaults = raw_impl_initial if isinstance(raw_impl_initial, dict) else {}
             raw_frame_policy = impl_data.get("frame_policy")

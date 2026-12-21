@@ -2653,9 +2653,12 @@ class TotalMerger:
                                                    {"reason": "release_engine_missing"})
                         contract, gate = self._release_gate(project_id, spec_version, git, head_commit, engine=engine)
                         entry, steps = run_release_entry(checkout, contract)
+                        from .release_evidence import entry_verification_strength
+
                         release_evidence = {**gate, "engine": engine, "head_commit": head_commit,
                                             "head_tree": head_tree_value, "entry": entry,
-                                            "entry_result": "PASS", "steps": steps}
+                                            "entry_result": "PASS", "steps": steps,
+                                            "verification_strength": entry_verification_strength(engine)}
                     except IntegrationError as exc:
                         release_gate_error = {"reason": exc.evidence.get("reason", exc.code),
                                               "detail": str(exc), "evidence": exc.evidence}
