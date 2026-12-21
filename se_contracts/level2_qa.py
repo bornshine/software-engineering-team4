@@ -22,6 +22,12 @@ from .context import (
     skeleton_review_context,
 )
 from .hashing import compute_file_sha256
+from .contract_checks import (
+    apply_contract_strength,
+    collect_contract_evidence,
+    contract_strength_summary,
+    evaluate_contract_items,
+)
 from .numeric_grounding import NumericGroundingConfig, extract_numbers
 from .schemas import (
     HandoffBundle,
@@ -106,6 +112,8 @@ _L2_QA_RULE_SOURCE_FUNCS = (
     "_apply_l2_contract_gate",
     "_l2_is_test_file",
     "_l2_excerpt_budget",
+    "evaluate_contract_items",
+    "apply_contract_strength",
 )
 
 _L2_QA_SAFE_CONFIG_KEYS = {
@@ -1707,7 +1715,7 @@ def build_l2_review_messages(
         "acceptance_criteria": acs,
         **{key: ctx[key] for key in ("acceptance_items", "acceptance_contract_version",
                                     "acceptance_contract_sha256", "acceptance_basis_sha256",
-                                    "numeric_grounding_mode") if key in ctx},
+                                    "numeric_grounding_mode", "acceptance_contract_compile_warnings") if key in ctx},
         "l1_report": l1_report.model_dump(mode="json"),
         "canon_entries": ctx.get("canon_entries", []),
         "adr_entries": ctx.get("adr_entries", []),
@@ -1761,6 +1769,13 @@ def build_l2_review_messages(
             "不得因为 l1_report 声明通过、产物由旧版本/旧骨架声明而来、或旧骨架仍可运行就判 PASS。"
             "contract_checks 缺失、字段缺失或非布尔值将被系统按未证实强制判 FAIL。"
         )
+        if isinstance(ctx.get("acceptance_items"), list) and ctx["acceptance_items"]:
+            contract_guidance += (
+                "acceptance_items 是编译后的可执行契约条款（含 strength/check_id/thresholds/measurement/uncompiled）："
+                "HARD 未通过必须判 FAIL；TARGET 按 range 数值实测判定（超范围 FAIL、范围内 PASS），不凭语义印象；"
+                "ADVISORY 未通过只记 advisory finding，不阻塞通过；uncompiled=true 的条款为语义评审项。"
+                "确定性检查/回放/数值证据优先于 QA 自述，冲突时以确定性证据为准。"
+            )
         if task.kind == TaskKind.SYS:
             contract_guidance += (
                 "SYS 声明式系统允许在 *_system.json 的 initial_state 中声明非契约命名空间"
@@ -1982,11 +1997,22 @@ def run_level2_qa(
             )
             for ac in acs
         ]
+        notes = f"通过独立 L2 审阅（核查产出文件 {real_count} 份）。"
+        decision = "PASS"
+        contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
+        if contract_items:
+            evidence = collect_contract_evidence(
+                ctx, l1_report.details if isinstance(l1_report.details, dict) else None)
+            strength_result = apply_contract_strength(
+                contract_items, findings, decision, evidence, finding_cls=VerifyFinding)
+            findings, decision = strength_result["findings"], strength_result["decision"]
+            notes += " [L2-4 contract strength] " + json.dumps(
+                contract_strength_summary(strength_result), ensure_ascii=False)[:1200]
         return Level2Report(
-            decision="PASS",
+            decision=decision,  # type: ignore[arg-type]
             reviewer_model="mock-heterogeneous-qa",
             findings=findings,
-            notes=f"通过独立 L2 审阅（核查产出文件 {real_count} 份）。",
+            notes=notes,
         )
 
     # 真实 API 独立审阅（附真实产出文件内容与可选视觉预览图；支持 Magpie 本地反代网关）
@@ -2253,6 +2279,9 @@ def run_level2_qa(
         grounding_override = True
     # L2-4：确定性契约预检 + 结构化 contract_checks 校验（仅真实 API 审阅；无
     # output_contract 的旧手写上下文 gate_active=False，保持旧行为）。
+    contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
+    contract_evidence = collect_contract_evidence(ctx, l1_details) if contract_items else {}
+    contract_eval = evaluate_contract_items(contract_items, contract_evidence) if contract_items else None
     _sys_facts = _sys_artifact_facts(
         {
             _norm_rel_path(e.get("path")): {
@@ -2285,7 +2314,17 @@ def run_level2_qa(
         decision=decision,
         acs=acs,
         sys_facts_verified=_sys_verified,
+        contract_evaluation=contract_eval,
     )
+    strength_notes = ""
+    if contract_items:
+        strength_result = apply_contract_strength(
+            contract_items, norm_findings, decision, contract_evidence, finding_cls=VerifyFinding)
+        decision, norm_findings = strength_result["decision"], strength_result["findings"]
+        strength_notes = (
+            "[L2-4 contract strength] "
+            + json.dumps(contract_strength_summary(strength_result), ensure_ascii=False)[:1800]
+        )
     notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
     if reviews:
         notes = " ".join([notes, *reviews]).strip()
@@ -2293,6 +2332,8 @@ def run_level2_qa(
         notes = (notes + " " + " ".join(grounding_notes)).strip()
     if gate_notes:
         notes = (notes + " " + gate_notes).strip()
+    if strength_notes:
+        notes = (notes + " " + strength_notes).strip()
     if grounding_override and decision == "PASS":
         notes = (notes + " [grounding] 原 decision=FAIL 仅基于 ungrounded findings，程序化复核后改判 PASS。").strip()
     elif grounding_override:
@@ -2830,6 +2871,55 @@ def _contract_response_fields(parsed: dict, gate: dict):
     return required_keys, checks, evidence_text, problems
 
 
+def _deterministic_contract_check_facts(
+    gate: Dict[str, Any], contract_evaluation: Optional[Dict[str, Any]]
+) -> Dict[str, bool]:
+    """Derive contract_checks facts that deterministic gates can prove."""
+    facts: Dict[str, bool] = {}
+    precheck = gate.get("precheck") if isinstance(gate.get("precheck"), dict) else {}
+    violations = [str(v) for v in gate.get("violations") or []]
+    missing_declared = precheck.get("missing_declared_test_files") or []
+    declared = gate.get("declared_test_files") or []
+    if missing_declared:
+        facts["declared_tests_present"] = False
+    elif declared:
+        facts["declared_tests_present"] = True
+
+    truncated = precheck.get("truncated_key_files") or []
+    key_status = gate.get("key_file_excerpt_status") or []
+    if truncated:
+        facts["key_code_visible"] = False
+    elif key_status:
+        visible = all(
+            bool(entry.get("in_candidate_files"))
+            and bool(entry.get("in_candidate_files"))
+            and not bool(entry.get("truncated"))
+            and str(entry.get("excerpt_kind") or "") in ("text", "binary")
+            and int(entry.get("size_bytes") or 0) > 0
+            for entry in key_status if isinstance(entry, dict)
+        )
+        if key_status and all(isinstance(entry, dict) for entry in key_status):
+            facts["key_code_visible"] = visible
+
+    if violations:
+        facts["requirement_landed"] = False
+    elif contract_evaluation and contract_evaluation.get("blocking_failures"):
+        facts["requirement_landed"] = False
+    elif contract_evaluation and contract_evaluation.get("deterministic_requirement_landed"):
+        facts["requirement_landed"] = True
+
+    runtime_entries = gate.get("runtime_entry_files") or []
+    runtime_violations = precheck.get("runtime_static_violations") or []
+    entry_violations = [v for v in violations
+                        if ("运行时入口" in v or "main.js" in v or "index.html" in v
+                            or "main.gd" in v or "project.godot" in v or "main.tscn" in v)]
+    if not runtime_entries:
+        facts["runtime_entry_wired"] = True
+    elif runtime_violations or entry_violations:
+        facts["runtime_entry_wired"] = False
+    return facts
+
+
 def _apply_l2_contract_gate(
     *,
     task: TaskRecord,
@@ -2842,8 +2932,9 @@ def _apply_l2_contract_gate(
     decision: str,
     acs: List[Dict[str, Any]],
     sys_facts_verified: bool = False,
+    contract_evaluation: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, List[VerifyFinding], str, Dict[str, Any]]:
-    """L2-4：确定性契约预检 + contract_checks 结构化校验；任一不满足强制 FAIL。"""
+    """L2-4：确定性契约预检 + contract_checks 结构化校验；确定性证据优先。"""
     gate = evaluate_l2_contract_grounding(
         task, ctx, workdir, candidate_files, excerpts=excerpts
     )
@@ -2854,11 +2945,23 @@ def _apply_l2_contract_gate(
     deterministic = [str(v) for v in (gate.get("violations") or [])]
     required_keys, checks, evidence_text, problems = _contract_response_fields(parsed, gate)
     evidence_str = str(evidence_text or "").strip()[:800]
-    # 波36 实证：QA 自述 requirement_landed=False 的理由仍是 SYS 口径
-    # 分歧（时长记录/连续判断），而确定性回放+产物事实已确证落地。
-    # 确定性证据优先于 QA 自述，仅覆盖 requirement_landed 一项。
+    # 确定性证据优先于 QA 自述：能由检查器/回放/产物事实判定的项直接覆盖自述。
+    deterministic_facts = _deterministic_contract_check_facts(gate, contract_evaluation)
+    self_report_overrides: Dict[str, Dict[str, Any]] = {}
+    for key, det_value in deterministic_facts.items():
+        if key in checks and checks[key] != det_value:
+            self_report_overrides[key] = {
+                "qa_self_report": checks[key], "deterministic": det_value,
+                "overridden_by": "deterministic_evidence",
+            }
+            checks[key] = det_value
+    # 波36 实证：确定性回放+产物事实确证落地时，可覆盖 requirement_landed 自述。
     if sys_facts_verified and checks.get("requirement_landed") is False:
         checks["requirement_landed"] = True
+        self_report_overrides.setdefault("requirement_landed", {
+            "qa_self_report": False, "deterministic": True,
+            "overridden_by": "sys_artifact_facts_and_replay",
+        })
     false_keys = [k for k, v in checks.items() if v is False]
     if false_keys:
         problems.append("QA 自述 contract_checks 未通过项: " + ", ".join(false_keys))
@@ -2916,6 +3019,8 @@ def _apply_l2_contract_gate(
                 "gate_version": gate.get("gate_version"),
                 "required_keys": required_keys,
                 "checks": checks,
+                "deterministic_facts": deterministic_facts,
+                "qa_self_report_overrides": self_report_overrides,
                 "deterministic_violations": len(deterministic),
                 "declared_test_files": gate.get("declared_test_files"),
                 "runtime_entry_files": gate.get("runtime_entry_files"),
