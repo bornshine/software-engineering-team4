@@ -1698,7 +1698,7 @@ class ExecutionService:
         audit_receipt = receipt.get("merge_audit_receipt")
         evidence = receipt.get("verification_evidence")
         if isinstance(audit_receipt, dict):
-            from orchestrator.delegation_contract import validate_merge_audit_receipt
+            from .total_adapter import validate_merge_audit_receipt
 
             try:
                 audit = validate_merge_audit_receipt(

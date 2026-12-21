@@ -4900,7 +4900,11 @@ class OrchestratorEngine:
             escalated_reason = None
             if reason == "activation_not_projected":
                 delivery = snap_group.get("delivery") or {}
-                if delivery.get("status") == "MILESTONE_ACTIVE" and scope_unchanged:
+                receipt = grant.get("receipt") if isinstance(grant.get("receipt"), dict) else {}
+                activation_approved = (receipt.get("verdict") == "TECH_ACCEPTED"
+                                       and bool(grant.get("approved_by") or grant.get("activated_at")))
+                if (delivery.get("status") == "MILESTONE_ACTIVE" and scope_unchanged
+                        and activation_approved):
                     action = "project_activation"
                     before_status = grant.get("status")
                     grant.update(status="MILESTONE_ACTIVE", rejected_at=None)
@@ -4911,6 +4915,8 @@ class OrchestratorEngine:
                         "source": "l3_projection_snapshot",
                     }
                     before = {"status": before_status, **before}
+                elif not activation_approved:
+                    escalated_reason = "activation_requires_e8_human_activation"
                 else:
                     escalated_reason = "activation_projection_out_of_bounds"
             elif reason in {"authorization_drift", "upstream_receipt_drift"}:

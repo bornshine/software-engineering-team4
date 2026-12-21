@@ -75,6 +75,8 @@ class TestL2ProjectionRecovery(unittest.TestCase):
         self._setup()
         grant = self.state["dispatched"][self.gid]
         grant["status"] = "DISPATCHED"
+        grant["receipt"] = {"verdict": "TECH_ACCEPTED", "package_sha256": "d" * 64}
+        grant["approved_by"] = "human_director"
         snap = {self.gid: _snap_group(
             self.gid, self.tasks, auth=grant["authorization_id"],
             delivery={"status": "MILESTONE_ACTIVE", "package_sha256": "d" * 64,
