@@ -1856,7 +1856,7 @@ class ExecutionService:
                 require(isinstance(published, dict), "计划迁移指令缺少 published_plan。")
                 if (plan.get("published_plan") or {}).get("plan_sha256") != published.get("plan_sha256"):
                     plan = self._adopt_plan_migration(plan, published, session, bundle)
-            elif ctrl_action == "REJECT_CRITERIA_CHANGE":
+            elif ctrl_action in {"REJECT_CRITERIA_CHANGE", "APPROVE_CRITERIA_CHANGE"}:
                 decision = attachment.get("criteria_change_decision") or {}
                 target = plan["dispatched"].get(decision.get("group_id")) or {}
                 request = (target.get("criteria_change_requests") or {}).get(decision.get("request_id"))
@@ -1866,7 +1866,8 @@ class ExecutionService:
                         "CCR 决议与请求或当前授权不符。")
                 require(request.get("decision") in (None, decision), "CCR 已有其他决议。")
                 if request.get("decision") is None:
-                    request.update(status="REJECTED", decision=decision)
+                    new_status = "APPROVED" if ctrl_action == "APPROVE_CRITERIA_CHANGE" else "REJECTED"
+                    request.update(status=new_status, decision=decision)
                     target["state_revision"] += 1
             elif ctrl_action == "PAUSE":
                 plan["paused_by_orchestrator"] = True
@@ -2196,7 +2197,11 @@ class ExecutionService:
         revision_fields = {key: payload[key] for key in ("package_revision", "merge_revision") if key in payload}
         group["candidate"] = {**package, **revision_fields, "candidate_id": candidate_id,
                               "package_sha256": payload["package_sha256"]}
-        group["delivery"] = {**group["candidate"], "status": "DELIVERED", "delivered_at": payload.get("delivered_at")}
+        group["delivery"] = {**group["candidate"], "status": "DELIVERED",
+                             "delivered_at": payload.get("delivered_at")}
+        if payload.get("pending_criteria_changes"):
+            group["delivery"]["pending_criteria_changes"] = copy.deepcopy(
+                payload.get("pending_criteria_changes"))
 
     @staticmethod
     def _validate_remote_landing(group, item, artifact):
@@ -3505,7 +3510,7 @@ class ExecutionService:
             require(not group.get("abandoned"), "执行组已放弃。")
             require(not group.get("rework_stop"), "该授权的返工已停止，等待编排层重新派发。")
             require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
-            require(not self._criteria_change_pending(group), "验收标准变更请求等待 L2 裁决。")
+            # CCR 挂起只阻塞相关任务 claim/submit，不冻结整组交付/接收/生效。
             require(not group.get("release_rework_receipt"), "等待 L2 返工新授权。")
             require(self._baseline_matches(session, group), "技术契约或基线已变化，当前执行组已锁定。")
             active = self._confirmed_active(session, plan)
@@ -3906,6 +3911,9 @@ class ExecutionService:
             payload.pop("verification_evidence", None)
             payload["delegation"]["receipt_status"] = "none_legacy_e8"
         payload.pop("v6_delivered_emitted_for", None)
+        pending_ccrs = self._pending_criteria_changes(group)
+        if pending_ccrs:
+            payload["pending_criteria_changes"] = pending_ccrs
         attachment = None
         if self.remote_role(session):
             raw_artifacts = {tid: item["versions"][-1]
@@ -4307,7 +4315,9 @@ class ExecutionService:
                         "执行组处于冻结状态。")
                 before = progress(group)
                 if action in {"claim", "submit", "approve", "candidate", "restore_version"}:
-                    require(not self._criteria_change_pending(group, body.get("task_id")),
+                    pending_task_id = body.get("task_id")
+                    require(not (pending_task_id
+                                 and self._criteria_change_pending(group, pending_task_id)),
                             "验收标准变更请求等待 L2 裁决。")
                     require(not group.get("release_rework_receipt"), "等待 L2 返工新授权。")
                 if rebind:
@@ -4871,9 +4881,28 @@ class ExecutionService:
 
     @staticmethod
     def _criteria_change_pending(group, task_id=None):
-        return any(row["status"] == "AWAITING_DECISION" and
-                   (task_id is None or row["request"]["task_id"] == task_id)
+        if not task_id:
+            return False
+        return any(row.get("status") in {"AWAITING_DECISION", "APPROVED_PENDING_SCENARIO_G2"}
+                   and (row.get("request") or {}).get("task_id") == task_id
                    for row in (group.get("criteria_change_requests") or {}).values())
+
+    @staticmethod
+    def _pending_criteria_changes(group):
+        pending = []
+        for rid, row in (group.get("criteria_change_requests") or {}).items():
+            if row.get("status") not in {"AWAITING_DECISION", "APPROVED_PENDING_SCENARIO_G2"}:
+                continue
+            request = row.get("request") or {}
+            pending.append({
+                "request_id": rid, "task_id": request.get("task_id"),
+                "ac_id": request.get("ac_id"),
+                "change_type": request.get("change_type"),
+                "status": row.get("status"),
+                "request_sha256": row.get("request_sha256"),
+                "submitted_at": row.get("submitted_at"),
+            })
+        return sorted(pending, key=lambda item: str(item.get("request_id")))
 
     def _submit_criteria_change_request(self, db, key, plan, group, body):
         from se_contracts.acceptance_contract import validate_change_request
@@ -6814,6 +6843,9 @@ class ExecutionService:
             if action == "deliver":
                 require(not delivery, "任务包已交付。")
                 group["delivery"] = {**candidate, "status": "DELIVERED", "delivered_at": utc_now_iso()}
+                pending_ccrs = self._pending_criteria_changes(group)
+                if pending_ccrs:
+                    group["delivery"]["pending_criteria_changes"] = pending_ccrs
                 attachment = None
                 if self.remote_role(session):
                     raw_artifacts = {tid: item["versions"][-1] for tid, item in group["items"].items()}
@@ -6824,8 +6856,12 @@ class ExecutionService:
                             force_external=bool(getattr(self.remote, "shared_blob_mode", False)),
                         )["items"]
                     attachment = {"artifacts": raw_artifacts}
-                self._emit(db, key, group, "task_package_delivered", group["delivery"], actor="human_director",
-                           attachment=attachment)
+                deliver_payload = dict(group["delivery"])
+                pending_ccrs = self._pending_criteria_changes(group)
+                if pending_ccrs:
+                    deliver_payload["pending_criteria_changes"] = pending_ccrs
+                self._emit(db, key, group, "task_package_delivered", deliver_payload,
+                           actor="human_director", attachment=attachment)
             elif action == "receive":
                 require(self.e8_adapter is not None, "E8 技术接收由编排层执行。")
                 allowed = {"DELIVERED", "TECH_REJECTED"}

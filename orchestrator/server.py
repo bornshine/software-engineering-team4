@@ -535,6 +535,16 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, sess.model_dump(mode="json"))
                 return
 
+            m = re.fullmatch(r"/api/projects/([^/]+)/change-requests/([^/]+)/outcome", path)
+            if m:
+                self._send_json(200, engine.record_delta_rfc_outcome(
+                    m.group(1), m.group(2),
+                    decision=str(body.get("decision") or "").strip().upper(),
+                    new_spec_version=str(body.get("new_spec_version") or "").strip(),
+                    actor=str(body.get("actor") or "").strip(),
+                    reason=str(body.get("reason") or "").strip()))
+                return
+
             m = re.fullmatch(r"/api/projects/([^/]+)/change-requests", path)
             if m:
                 cr = engine.create_change_request(
@@ -570,6 +580,25 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/sync", path)
             if m:
                 self._send_json(200, engine.sync_execution(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests/([^/]+)/adjudicate", path)
+            if m:
+                self._send_json(200, engine.adjudicate_criteria_change(
+                    m.group(1), m.group(2),
+                    actor=str(body.get("actor") or "").strip(),
+                    signature=str(body.get("signature") or ""),
+                    decision=str(body.get("decision") or "").strip(),
+                    reason=str(body.get("reason") or "").strip(),
+                    request_sha256=str(body.get("request_sha256") or "").strip(),
+                    expected_plan_sha256=str(body.get("expected_plan_sha256") or "").strip(),
+                    expected_acceptance_basis_sha256=str(
+                        body.get("expected_acceptance_basis_sha256") or "").strip(),
+                    authorization_id=str(body.get("authorization_id") or "").strip(),
+                    group_id=str(body.get("group_id") or "").strip(),
+                    approval_mode=str(body.get("approval_mode") or "").strip(),
+                    auto_approver=str(body.get("auto_approver") or "").strip(),
+                ))
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests/([^/]+)/reject", path)

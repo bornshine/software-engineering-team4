@@ -32,6 +32,8 @@ import yaml
 
 from se_contracts.budget import BudgetGuard
 from se_contracts.acceptance_contract import (
+    apply_human_adjudication_plan,
+    normalize_human_adjudication,
     DEFAULT_L1_RETRY_THRESHOLD,
     L1_ESCALATION_TRIGGER_SOURCE,
     apply_independent_review_plan,
@@ -2809,8 +2811,13 @@ class OrchestratorEngine:
         existing = approved_scenario_files(plan.get("published_plan"))
         check_config = build_project_check_config(session, bundle, self.config, self.base_dir)
         evidence = published_acceptance_evidence(plan.get("published_plan")) or {}
+        pending_scenario = [
+            (rid, entry) for rid, entry in (state.get("criteria_change_requests") or {}).items()
+            if isinstance(entry, dict)
+            and entry.get("status") == "APPROVED_PENDING_SCENARIO_G2"]
         if (existing == files and evidence.get("check_config_sha256") == check_config["config_sha256"]
-                and evidence.get("handoff_sha256") == session.canonical_sha256):
+                and evidence.get("handoff_sha256") == session.canonical_sha256
+                and not pending_scenario):
             return session
         # 旧批次迁移：计划从未冻结（existing 为 None）但已有派发时，允许
         # 一次性批准当前场景并记录 supersedes 链；已冻结计划变更场景仍须
@@ -2871,6 +2878,51 @@ class OrchestratorEngine:
             envelope_policy=(self.config.get("envelope_policy") or {}).get(session.project_id),
             previous_contract=old_contract if compile_intent else None,
             migration=migration)
+        published_now = plan["published_plan"]
+        for rid, entry in pending_scenario:
+            adj = entry.get("adjudication") or {}
+            decision_record = {
+                **(entry.get("decision") or {}),
+                "effective_via": "g2_scenario_refreeze",
+                "g2_manifest_sha256": manifest_sha256,
+                "plan_sha256_after": published_now["plan_sha256"],
+                "acceptance_basis_sha256_after":
+                    published_now["acceptance"]["acceptance_basis_sha256"],
+                "refrozen_at": approval["approved_at"],
+            }
+            entry.update(
+                status="APPROVED", decision=decision_record,
+                approval_mode="human_adjudication",
+                requires_scenario_refreeze=False,
+                effective_via="g2_scenario_refreeze",
+                plan_sha256_after=published_now["plan_sha256"],
+                acceptance_basis_sha256_after=
+                    published_now["acceptance"]["acceptance_basis_sha256"],
+                g2_manifest_sha256=manifest_sha256)
+            state.setdefault("scenario_refreeze_decisions", {})[rid] = deepcopy(
+                decision_record)
+            request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+            grant = (state.get("dispatched") or {}).get(entry.get("group_id"))
+            if grant is not None:
+                grant.update(status="REWORK_REQUESTED",
+                             rework_task_ids=[request.get("task_id")],
+                             criteria_change_id=rid)
+                self._release_group_budget_reservation(session, state, entry.get("group_id"))
+            self._emit(session, "CRITERIA_CHANGE_ADJUDICATED", payload={
+                "request_id": rid, "decision": "APPROVE",
+                "effective_via": "g2_scenario_refreeze",
+                "actor": adj.get("actor") or decision_record.get("actor"),
+                "plan_sha256": published_now["plan_sha256"],
+            })
+            self._send_execution_control(
+                session.project_id, session.spec_version,
+                action="APPROVE_CRITERIA_CHANGE",
+                decided_by=adj.get("actor") or "human_director",
+                reason=adj.get("reason") or "G2 场景重新冻结后生效",
+                attachment={"criteria_change_decision": decision_record})
+        state["pending_scenario_adjudications"] = {
+            rid: rec for rid, rec in (state.get("pending_scenario_adjudications") or {}).items()
+            if rid not in {e[0] for e in pending_scenario}}
         self._save_e1_e8_state(session.project_id, state)
         session.gate_decisions.append(GateDecision(
             gate_id="G2", target=session.project_id, option="approve_scenarios",
@@ -3647,6 +3699,9 @@ class OrchestratorEngine:
                                     or any(payload.get(k) != v for k, v in binding.items())):
                         _reject_business(msg, eid, digest, "E8 交付验收依据或计划版本与派单不匹配")
                         continue
+                    if payload.get("pending_criteria_changes"):
+                        state.setdefault("l3_delivery_pending_criteria_changes", {})[gid] = deepcopy(
+                            payload.get("pending_criteria_changes"))
                     arts = attachment.get("artifacts") or {}
                     try:
                         import hashlib
@@ -3755,6 +3810,7 @@ class OrchestratorEngine:
                             finding = (check_envelope(published, request, item, task.kind.value)
                                        if grant_plan is published else "stale_basis")
                             record = {**payload, "status": "AWAITING_DECISION",
+                                      "base_spec_version": session.spec_version,
                                       "received_at": received_at, "envelope_check": finding}
                             if (finding == "target_in_envelope"
                                     and session.project_state == ProjectState.RUNNING
@@ -3837,6 +3893,8 @@ class OrchestratorEngine:
                         self._maybe_escalate_l1_contradiction(session, state, _rid)
                     except Exception as exc:
                         errors.append({"reason": f"L1 矛盾回流评估失败: {exc}"})
+            if self._reconcile_l1_criteria_changes(session, state):
+                self._save_e1_e8_state(project_id, state)
             self._save_e1_e8_state(project_id, state)
             self.store.save_session(session)
             # 同一校验器消费共享目录的签名回执或 HTTP 快照。
@@ -3901,7 +3959,110 @@ class OrchestratorEngine:
         with self._lock:
             session = self._load_session(project_id)
             state = self._load_e1_e8_state(session)
+            if self._reconcile_l1_criteria_changes(session, state):
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
             return dict(state.get("criteria_change_requests") or {})
+
+    def _reconcile_l1_criteria_changes(self, session: SessionState, state: Dict[str, Any]) -> bool:
+        """Close L1_CHANGE CCRs when their Delta RFC is approved/rejected or L1 revises."""
+        changed = False
+        outcomes = state.get("l1_delta_rfc_outcomes") or {}
+        for rid, entry in list((state.get("criteria_change_requests") or {}).items()):
+            if not isinstance(entry, dict):
+                continue
+            request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+            if (request.get("change_type") != "L1_CHANGE"
+                    or entry.get("status") not in ("AWAITING_DECISION", "APPROVED_PENDING_SCENARIO_G2")):
+                continue
+            escalation = entry.get("delta_rfc_change_request") or {}
+            cr_id = escalation.get("change_request_id")
+            outcome = outcomes.get(cr_id) if cr_id else None
+            if isinstance(outcome, dict):
+                if outcome.get("decision") == "APPROVE":
+                    handoff_version = str(outcome.get("new_spec_version") or session.spec_version)
+                    entry.update(
+                        status="RESOLVED",
+                        resolution={
+                            "outcome": "DELTA_RFC_APPROVED",
+                            "change_request_id": cr_id,
+                            "handoff_version": handoff_version,
+                            "actor": outcome.get("actor") or "",
+                            "reason": outcome.get("reason") or "",
+                            "resolved_at": outcome.get("recorded_at") or utc_now_iso(),
+                        },
+                        resolved_by_l1=True,
+                    )
+                    entry.pop("decision", None)
+                    self._emit(session, "CRITERIA_CHANGE_RESOLVED_BY_DELTA_RFC", payload={
+                        "request_id": rid, "change_request_id": cr_id,
+                        "handoff_version": handoff_version,
+                    })
+                    changed = True
+                elif outcome.get("decision") == "REJECT":
+                    decision = {
+                        "request_id": rid, "group_id": entry.get("group_id"),
+                        "authorization_id": entry.get("authorization_id"),
+                        "request_sha256": entry.get("request_sha256"),
+                        "actor": outcome.get("actor") or "delta_rfc",
+                        "reason": outcome.get("reason") or "Delta RFC 驳回",
+                        "decided_at": outcome.get("recorded_at") or utc_now_iso(),
+                        "resolution": "DELTA_RFC_REJECTED",
+                        "change_request_id": cr_id,
+                    }
+                    entry.update(status="REJECTED", decision=decision,
+                                 resolution={"outcome": "DELTA_RFC_REJECTED",
+                                             "change_request_id": cr_id})
+                    self._emit(session, "CRITERIA_CHANGE_REJECTED_BY_DELTA_RFC", payload={
+                        "request_id": rid, "change_request_id": cr_id})
+                    changed = True
+            elif (entry.get("base_spec_version")
+                    and entry.get("base_spec_version") != session.spec_version):
+                entry.update(
+                    status="RESOLVED",
+                    resolution={
+                        "outcome": "DELTA_RFC_APPROVED",
+                        "handoff_version": session.spec_version,
+                        "previous_handoff_version": entry.get("base_spec_version"),
+                        "resolved_at": utc_now_iso(),
+                        "auto_detected": True,
+                    },
+                    resolved_by_l1=True,
+                )
+                self._emit(session, "CRITERIA_CHANGE_RESOLVED_BY_DELTA_RFC", payload={
+                    "request_id": rid, "change_request_id": cr_id,
+                    "handoff_version": session.spec_version,
+                })
+                changed = True
+        return changed
+
+    def record_delta_rfc_outcome(
+        self, project_id: str, change_request_id: str, *,
+        decision: str, new_spec_version: str = "", actor: str = "", reason: str = "",
+    ) -> Dict[str, Any]:
+        """Record L1 Delta RFC approval/rejection and close linked L1_CHANGE CCRs."""
+        if decision not in {"APPROVE", "REJECT"}:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "Delta RFC 结论必须是 APPROVE 或 REJECT。")
+        with self._lock:
+            session = self._load_session(project_id)
+            state = self._load_e1_e8_state(session)
+            outcome = {
+                "change_request_id": change_request_id, "decision": decision,
+                "new_spec_version": new_spec_version or session.spec_version,
+                "actor": actor or "", "reason": reason or "",
+                "recorded_at": utc_now_iso(),
+            }
+            state.setdefault("l1_delta_rfc_outcomes", {})[change_request_id] = outcome
+            changed = self._reconcile_l1_criteria_changes(session, state)
+            self._save_e1_e8_state(project_id, state)
+            self.store.save_session(session)
+            self._emit(session, "DELTA_RFC_OUTCOME_RECORDED", payload=outcome)
+            entries = {rid: entry for rid, entry in (state.get("criteria_change_requests") or {}).items()
+                       if isinstance(entry, dict)
+                       and (entry.get("delta_rfc_change_request") or {}).get("change_request_id")
+                       == change_request_id}
+            return {"outcome": outcome, "reconciled": changed,
+                    "criteria_change_requests": deepcopy(entries)}
 
     def _l1_retry_threshold(self, project_id: str) -> int:
         raw = self.config.get("l1_escalation") if isinstance(self.config, dict) else None
@@ -4033,6 +4194,181 @@ class OrchestratorEngine:
             raise OrchestratorError(
                 "ERR_CONFIG_INVALID", "independent_reviewers 必须是独立复核主体名单。")
         return {item.strip().lower() for item in raw}
+
+    def adjudicate_criteria_change(
+        self, project_id: str, request_id: str, *,
+        actor: str = "", signature: str = "", decision: str = "", reason: str = "",
+        request_sha256: str = "", expected_plan_sha256: str = "",
+        expected_acceptance_basis_sha256: str = "", authorization_id: str = "",
+        group_id: str = "", approval_mode: str = "", auto_approver: str = "",
+    ) -> Dict[str, Any]:
+        """Human-signed general CCR adjudication (approve/reject, sealed to request digest)."""
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            entry = (state.get("criteria_change_requests") or {}).get(request_id)
+            if not isinstance(entry, dict):
+                raise OrchestratorError("ERR_CRITERIA_ADJUDICATION_STALE", "找不到此 CCR。")
+            if entry.get("status") != "AWAITING_DECISION":
+                raise OrchestratorError(
+                    "ERR_CRITERIA_ADJUDICATION_STALE", "该 CCR 已有决议，旧裁决不得复用。")
+            plan = (state.get("plan") or {}).get("published_plan")
+            if not isinstance(plan, dict):
+                raise OrchestratorError("ERR_CRITERIA_ADJUDICATION_STALE", "缺少当前发布计划。")
+            grant = (state.get("dispatched") or {}).get(entry.get("group_id")) or {}
+            binding = grant.get("acceptance_binding") or {}
+            if (grant.get("authorization_id") != entry.get("authorization_id")
+                    or binding.get("plan_sha256") != plan.get("plan_sha256")
+                    or binding.get("acceptance_basis_sha256")
+                    != (plan.get("acceptance") or {}).get("acceptance_basis_sha256")):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_ADJUDICATION_STALE", "裁决依据或派单授权与当前计划不一致。")
+            if group_id and group_id != entry.get("group_id"):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_ADJUDICATION_UNAUTHORIZED", "裁决未绑定受影响任务组。")
+            if authorization_id and authorization_id != grant.get("authorization_id"):
+                raise OrchestratorError(
+                    "ERR_CRITERIA_ADJUDICATION_UNAUTHORIZED", "裁决未绑定当前组授权。")
+            request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
+            task_id = str(request.get("task_id") or "")
+            task = session.tasks.get(task_id)
+            if task is None:
+                raise OrchestratorError("ERR_CRITERIA_ADJUDICATION_STALE", "CCR 指向的任务不存在。")
+            if not entry.get("envelope_check"):
+                from se_contracts.acceptance_contract import check_envelope, validate_change_request
+
+                item = validate_change_request(request, plan, task_id)
+                entry["envelope_check"] = check_envelope(plan, request, item, task.kind.value)
+            at = utc_now_iso()
+            adjudication = {
+                "actor": actor, "signature": signature, "decision": decision,
+                "reason": reason, "request_sha256": request_sha256,
+                "expected_plan_sha256": expected_plan_sha256 or plan.get("plan_sha256"),
+                "expected_acceptance_basis_sha256": expected_acceptance_basis_sha256
+                    or (plan.get("acceptance") or {}).get("acceptance_basis_sha256"),
+                "approval_mode": approval_mode, "auto_approver": auto_approver,
+            }
+            _item, record = normalize_human_adjudication(
+                plan, request, adjudication, task.kind.value, task_id=task_id,
+                group_id=entry["group_id"], at=at, approval_mode=approval_mode,
+                auto_approver=auto_approver)
+            if record["decision"] == "REJECT":
+                decision_record = {
+                    "request_id": request_id, "group_id": entry["group_id"],
+                    "authorization_id": entry["authorization_id"],
+                    "request_sha256": entry["request_sha256"],
+                    "actor": record["actor"], "signature": record["signature"],
+                    "reason": record["reason"], "decided_at": at,
+                    "adjudication": deepcopy(record),
+                    "approval_mode": "human_adjudication",
+                }
+                entry.update(status="REJECTED", adjudication=record,
+                             decision=decision_record)
+                state.setdefault("criteria_change_adjudications", {})[request_id] = deepcopy(record)
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
+                self._send_execution_control(
+                    project_id, session.spec_version, action="REJECT_CRITERIA_CHANGE",
+                    decided_by=record["actor"], reason=record["reason"],
+                    attachment={"criteria_change_decision": decision_record})
+                self._emit(session, "CRITERIA_CHANGE_ADJUDICATED", payload={
+                    "request_id": request_id, "decision": "REJECT",
+                    "actor": record["actor"], "request_sha256": record["request_sha256"],
+                })
+                return {"request_id": request_id, "status": "REJECTED",
+                        "adjudication": record, "decision": decision_record}
+            if record["requires_scenario_refreeze"]:
+                decision_record = {
+                    "request_id": request_id, "group_id": entry["group_id"],
+                    "authorization_id": entry["authorization_id"],
+                    "request_sha256": entry["request_sha256"],
+                    "actor": record["actor"], "signature": record["signature"],
+                    "reason": record["reason"], "decided_at": at,
+                    "adjudication": deepcopy(record),
+                    "approval_mode": "human_adjudication",
+                    "effective_via": "g2_scenario_refreeze",
+                }
+                entry.update(status="APPROVED_PENDING_SCENARIO_G2",
+                             adjudication=record, decision=decision_record,
+                             requires_scenario_refreeze=True)
+                state.setdefault("criteria_change_adjudications", {})[request_id] = deepcopy(record)
+                state.setdefault("pending_scenario_adjudications", {})[request_id] = deepcopy(
+                    decision_record)
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
+                self._emit(session, "CRITERIA_CHANGE_ADJUDICATED", payload={
+                    "request_id": request_id,
+                    "decision": "APPROVE_PENDING_SCENARIO_G2",
+                    "actor": record["actor"],
+                    "request_sha256": record["request_sha256"],
+                })
+                return {"request_id": request_id,
+                        "status": "APPROVED_PENDING_SCENARIO_G2",
+                        "adjudication": record, "decision": decision_record}
+            advanced = apply_human_adjudication_plan(
+                plan, request, adjudication, task.kind.value, at=at,
+                group_id=entry["group_id"], authorization_id=grant["authorization_id"],
+                approval_mode=approval_mode, auto_approver=auto_approver)
+            change_entry = advanced["acceptance"]["acceptance_basis"][
+                "acceptance_contract"]["change_log"][-1]
+            state.setdefault("acceptance_plan_history", {})[plan["plan_sha256"]] = plan
+            state["plan"].update(published_plan=advanced, revision_seq=advanced["plan_version"])
+            self._release_group_budget_reservation(session, state, entry["group_id"])
+            grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
+                         criteria_change_id=request_id)
+            task.state = TaskStatus.FAILED
+            out_of_envelope = request.get("change_type") == "RELAX_OUT_OF_ENVELOPE"
+            decision_record = {
+                "request_id": request_id, "group_id": entry["group_id"],
+                "authorization_id": entry["authorization_id"],
+                "request_sha256": entry["request_sha256"],
+                "actor": record["actor"], "signature": record["signature"],
+                "reason": record["reason"], "decided_at": at,
+                "adjudication": deepcopy(record),
+                "approval_mode": "human_adjudication",
+                "out_of_envelope_human_approved": out_of_envelope,
+                "reauthorization_required": out_of_envelope,
+                "old_acceptance_invalidated": out_of_envelope,
+            }
+            state.setdefault("criteria_change_adjudications", {})[request_id] = deepcopy(record)
+            entry.update(
+                status="APPROVED", adjudication=record, decision=decision_record,
+                approved_by=record["actor"], approval_mode="human_adjudication",
+                out_of_envelope_human_approved=out_of_envelope,
+                reauthorization_required=out_of_envelope,
+                plan_sha256_after=advanced["plan_sha256"],
+                acceptance_basis_sha256_after=
+                    advanced["acceptance"]["acceptance_basis_sha256"],
+                change_log_entry=deepcopy(change_entry))
+            if out_of_envelope:
+                entry["reauthorization"] = {
+                    "required": True, "group_id": entry["group_id"],
+                    "plan_sha256_after": advanced["plan_sha256"],
+                    "old_acceptance_invalidated": True,
+                }
+                grant["criteria_reauthorization_required"] = True
+            self._save_e1_e8_state(project_id, state)
+            self.store.save_session(session)
+            self._send_execution_control(
+                project_id, session.spec_version, action="APPROVE_CRITERIA_CHANGE",
+                decided_by=record["actor"], reason=record["reason"],
+                attachment={"criteria_change_decision": decision_record})
+            self._emit(session, "CRITERIA_CHANGE_ADJUDICATED", payload={
+                "request_id": request_id, "decision": "APPROVE",
+                "actor": record["actor"], "request_sha256": record["request_sha256"],
+                "plan_sha256": advanced["plan_sha256"],
+                "plan_version": advanced["plan_version"],
+                "out_of_envelope_human_approved": out_of_envelope,
+            })
+            return {
+                "request_id": request_id, "status": "APPROVED",
+                "adjudication": record, "decision": decision_record,
+                "plan_sha256": advanced["plan_sha256"],
+                "plan_version": advanced["plan_version"],
+                "acceptance_basis_sha256":
+                    advanced["acceptance"]["acceptance_basis_sha256"],
+            }
 
     def review_criteria_change(
         self, project_id: str, request_id: str, review: Dict[str, Any]

@@ -72,7 +72,8 @@ def compile_contract(task_entries, deliverables, registry, approval, *, handoff_
 
 
 MIGRATION_REPUBLISH_KIND = "MIGRATION_REPUBLISH"
-_TASK_CHANGE_KINDS = {"in_envelope_target", "independent_review", "human_adjudication"}
+_TASK_CHANGE_KINDS = {"in_envelope_target", "independent_review",
+                      "human_adjudication"}
 
 
 def _replay_previous_statements(previous, fresh_item, tid, ac_id):
@@ -445,6 +446,154 @@ def normalize_independent_review(plan, request, review, task_kind, *, task_id, g
     }
 
 
+ADJUDICATION_DECISIONS = {"APPROVE", "REJECT"}
+ADJUDICATION_HUMAN_TYPES = {
+    "CLARIFY", "TIGHTEN", "RELAX_OUT_OF_ENVELOPE", "IN_ENVELOPE_TARGET",
+    "EQUIVALENT_MEASUREMENT",
+}
+_HARD_RELAXATION_TYPES = {"RELAX_OUT_OF_ENVELOPE", "IN_ENVELOPE_TARGET",
+                          "EQUIVALENT_MEASUREMENT", "L1_CHANGE"}
+
+
+def normalize_human_adjudication(plan, request, adjudication, task_kind, *,
+                                 task_id, group_id, at, approval_mode="", auto_approver=""):
+    """Validate a human-signed CCR adjudication bound to request digest and plan basis."""
+    def fail(code, reason):
+        raise OrchestratorError(code, reason)
+
+    item = validate_change_request(request, plan, task_id)
+    if not isinstance(adjudication, dict):
+        fail("ERR_CRITERIA_ADJUDICATION_INVALID", "CCR 人工裁决请求体无效。")
+    actor = str(adjudication.get("actor") or "").strip()
+    signature = str(adjudication.get("signature") or "")
+    require_human_signature(
+        actor, signature, action="CCR 人工裁决",
+        code="ERR_CRITERIA_ADJUDICATION_SIGNATURE",
+        approval_mode=str(adjudication.get("approval_mode") or approval_mode or ""),
+        auto_approver=str(adjudication.get("auto_approver") or auto_approver or ""))
+    decision = adjudication.get("decision")
+    if decision not in ADJUDICATION_DECISIONS:
+        fail("ERR_CRITERIA_ADJUDICATION_INVALID", "CCR 人工裁决结论必须是 APPROVE 或 REJECT。")
+    reason = adjudication.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
+        fail("ERR_CRITERIA_ADJUDICATION_INVALID", "CCR 人工裁决需要有效理由。")
+    expected_plan = adjudication.get("expected_plan_sha256", adjudication.get("plan_sha256"))
+    expected_basis = adjudication.get(
+        "expected_acceptance_basis_sha256", adjudication.get("acceptance_basis_sha256"))
+    if (expected_plan != plan.get("plan_sha256")
+            or expected_basis != plan["acceptance"].get("acceptance_basis_sha256")):
+        fail("ERR_CRITERIA_ADJUDICATION_STALE", "人工裁决绑定的计划或验收依据已过期。")
+    request_sha256 = stable_json_sha256(request)
+    if not isinstance(adjudication.get("request_sha256"), str) or not adjudication["request_sha256"].strip():
+        fail("ERR_CRITERIA_ADJUDICATION_DIGEST", "人工裁决必须显式绑定 request_sha256。")
+    if adjudication["request_sha256"] != request_sha256:
+        fail("ERR_CRITERIA_ADJUDICATION_DIGEST", "人工签名绑定的被裁决内容摘要不符。")
+    if not isinstance(at, str) or not at.strip():
+        fail("ERR_CRITERIA_ADJUDICATION_INVALID", "人工裁决缺少时间。")
+    binding_sha256 = stable_json_sha256({
+        "request_sha256": request_sha256, "plan_sha256": plan["plan_sha256"],
+        "acceptance_basis_sha256": plan["acceptance"]["acceptance_basis_sha256"],
+        "decision": decision, "actor": actor, "signature": signature.strip(),
+        "reason": reason.strip(),
+    })
+    check_ref = item.get("check_ref") or {}
+    scenario_bound = (item.get("check_type") == "replay_scenario"
+                      or bool(check_ref.get("scenario_path"))
+                      or str(task_kind or "").upper() == "SYS")
+    if decision == "APPROVE":
+        change_type = request.get("change_type")
+        if change_type == "L1_CHANGE":
+            fail("ERR_CRITERIA_ADJUDICATION_L1_REQUIRED",
+                 "L1_CHANGE 只能经 Delta RFC 升版 L1 后关闭，不能由 CCR 人工裁决直接批准。")
+        if change_type not in ADJUDICATION_HUMAN_TYPES:
+            fail("ERR_CRITERIA_ADJUDICATION_INVALID", f"不支持的 CCR 人工裁决类型: {change_type}。")
+        if item.get("strength") == "HARD" and change_type in _HARD_RELAXATION_TYPES:
+            fail("ERR_CRITERIA_ADJUDICATION_HARD_RELAXATION",
+                 "HARD 条款不得由任何人工裁决放宽，只能驳回或经 Delta RFC 修改 L1。")
+        if (item.get("strength") == "HARD" and change_type != "TIGHTEN"
+                and request.get("proposed_standard") != item.get("observable_statement")):
+            fail("ERR_CRITERIA_ADJUDICATION_HARD_RELAXATION",
+                 "HARD 条款的标准替换视同放宽，须经 Delta RFC 修改 L1。")
+        if request.get("proposed_standard") == item.get("observable_statement"):
+            fail("ERR_CRITERIA_ADJUDICATION_INVALID", "人工裁决批准未产生验收标准变化。")
+    return item, {
+        "actor": actor, "signature": signature.strip(), "decision": decision,
+        "reason": reason.strip(), "request_sha256": request_sha256,
+        "binding_sha256": binding_sha256, "task_id": task_id, "group_id": group_id,
+        "ac_id": request.get("ac_id"), "task_kind": str(task_kind or ""),
+        "change_type": request.get("change_type"),
+        "requires_scenario_refreeze": scenario_bound,
+        "at": at.strip(), "plan_version": plan["plan_version"],
+        "plan_sha256": plan["plan_sha256"],
+        "acceptance_basis_sha256": plan["acceptance"]["acceptance_basis_sha256"],
+        "acceptance_contract_sha256":
+            plan["acceptance"]["acceptance_basis"].get("acceptance_contract_sha256"),
+    }
+
+
+def _append_human_adjudication(plan, request, record, *, at, group_id,
+                               authorization_id, task_kind):
+    if record["requires_scenario_refreeze"]:
+        raise OrchestratorError(
+            "ERR_CRITERIA_ADJUDICATION_REQUIRES_G2_REFREEZE",
+            "SYS/场景类 CCR 人工批准后须重新冻结场景（G2）才生效，不得绕过场景审批。")
+    task_id = request["task_id"]
+    before = _plan_invariants(plan)
+    advanced = deepcopy(plan)
+    advanced["plan_version"] += 1
+    acceptance = advanced["acceptance"]
+    basis = acceptance["acceptance_basis"]
+    contract = basis["acceptance_contract"]
+    target = next(item for item in contract["tasks"][task_id] if item["ac_id"] == request["ac_id"])
+    target["observable_statement"] = request["proposed_standard"]
+    contract["version"] += 1
+    contract["change_log"].append({
+        "kind": "human_adjudication",
+        "change_id": request["request_id"],
+        "task_id": task_id,
+        "group_id": group_id,
+        "ac_id": request["ac_id"],
+        "authorization_id": authorization_id,
+        "task_kind": str(task_kind or ""),
+        "at": at.strip(),
+        "actor": record["actor"],
+        "signature": record["signature"],
+        "decision": "APPROVE",
+        "reason": record["reason"],
+        "request_sha256": record["request_sha256"],
+        "adjudication_binding_sha256": record["binding_sha256"],
+        "change_type": request["change_type"],
+        "out_of_envelope_human_approved": request["change_type"] == "RELAX_OUT_OF_ENVELOPE",
+        "requires_scenario_refreeze": False,
+        "previous_plan_sha256": plan["plan_sha256"],
+        "previous_basis_sha256": acceptance["acceptance_basis_sha256"],
+        "request": deepcopy(request),
+        "approved_by": record["actor"],
+        "approval_mode": "human_adjudication",
+    })
+    advanced = _seal_plan(advanced)
+    if _plan_invariants(advanced) != before:
+        raise OrchestratorError("ERR_CRITERIA_ADJUDICATION_INVALID",
+                                "人工裁决改变了范围、批准场景或硬门。")
+    return advanced
+
+
+def apply_human_adjudication_plan(plan, request, adjudication, task_kind, *,
+                                  at, group_id, authorization_id, approval_mode="",
+                                  auto_approver=""):
+    """Apply a human-signed approval of a non-HARD-relaxing CCR."""
+    task_id = request.get("task_id") if isinstance(request, dict) else None
+    item, record = normalize_human_adjudication(
+        plan, request, adjudication, task_kind, task_id=task_id,
+        group_id=group_id, at=at, approval_mode=approval_mode, auto_approver=auto_approver)
+    if record["decision"] != "APPROVE":
+        raise OrchestratorError("ERR_CRITERIA_ADJUDICATION_INVALID",
+                                "驳回决议不产生契约升版。")
+    return _append_human_adjudication(
+        plan, request, record, at=at, group_id=group_id,
+        authorization_id=authorization_id, task_kind=task_kind)
+
+
 def advance_acceptance_plan(plan, request, task_kind, *, at, group_id, authorization_id):
     """Advance only a verified rubric target. Keep the approval and release scope pinned."""
     task_id = request["task_id"]
@@ -659,6 +808,22 @@ def apply_recorded_acceptance_change(plan, change, task_kind):
             actor=change["actor"], signature=change["signature"], reason=change["reason"],
             expected_previous_plan_sha256=change.get("previous_plan_sha256"),
             expected_previous_basis_sha256=change.get("previous_basis_sha256"))
+    elif kind == "human_adjudication":
+        adjudication = {
+            "actor": change["actor"], "signature": change["signature"],
+            "decision": change["decision"], "reason": change["reason"],
+            "request_sha256": change["request_sha256"],
+            "expected_plan_sha256": change["previous_plan_sha256"],
+            "expected_acceptance_basis_sha256": change["previous_basis_sha256"],
+        }
+        _item, record = normalize_human_adjudication(
+            plan, change["request"], adjudication, change.get("task_kind") or "",
+            task_id=change["task_id"], group_id=change["group_id"],
+            at=change["at"])
+        advanced = _append_human_adjudication(
+            plan, change["request"], record, at=change["at"],
+            group_id=change["group_id"], authorization_id=change["authorization_id"],
+            task_kind=change.get("task_kind") or "")
     elif kind == MIGRATION_REPUBLISH_KIND:
         require_human_signature(change.get("actor"), change.get("signature"),
                                 action="契约迁移重发布",
