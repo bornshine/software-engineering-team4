@@ -139,6 +139,10 @@ Git 差异只含合流清单时跳过下游复验；其余变化仍按依赖标�
   - 附带小项（`fde4b0c`）：L2 入站配 `protocol_key` 即强制验签；独立复核名单未配置禁用并告警；
     L2 独立回查 CCR 证据文件摘要/失败检查快照；L2 QA 证据预算超限降级为可重试
     `evidence_incomplete/NO_VERDICT`（不硬阻断）。测试 `tests/test_incidental_ccr_security.py`（2 项）。
+  - **全量门禁（2026-12-21 最终复跑）**：111 模块 / 110 通过 / 1 失败（仍为既有
+    `test_model_pool` 2 项本地设置夹具缺失）；1099 ran / 16 skipped / 2 failures / 0 errors，
+    较基线 107 模块 1080 ran 新增 4 个测试模块 19 项无新增失败；完整报告见
+    `docs/12_21_item53_structural_repair_report.md`。
   - **未完成**：任务 4（契约从治理账本变执行事实源）与任务 5（三引擎回放语义统一及跨引擎
     一致性测试）尚未实施；证据预算自动分片续读未实现（仅可重试 NO_VERDICT 口径）。
     下一步按任务包顺序先做任务 4 的编译可执行条款/检查器消费/QA strength 消费/提示词注入
