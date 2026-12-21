@@ -2390,10 +2390,32 @@ class ExecutionService:
                 self._import_delivery(session, bundle, group, payload, attachment)
             else:
                 self._import_receipt(group, event, attachment)
+                if kind == "task_package_tech_result" and payload.get("status") == "TECH_ACCEPTED":
+                    # 接受结论 supersede 历史返工停止标记。
+                    group.pop("rework_stop", None)
                 if kind == "task_package_tech_result" and payload.get("status") == "TECH_REJECTED":
                     stop = payload.get("rework_stop")
                     if isinstance(stop, dict) and stop.get("stop_code"):
                         group["rework_stop"] = copy.deepcopy(stop)
+                    # L2 因缺委托回执拒收并请求补发（波48-60 TG-M03
+                    # 补发链最后一环）：清 once-per-package 标记，
+                    # reconcile 随即补发带回执的同一交付包。仅当请求
+                    # 绑定当前候选包且本组确有回执可发时才清标记，
+                    # 伪造/错包请求不触发。
+                    resend = payload.get("resend_request")
+                    delivery = group.get("delivery") or {}
+                    if (isinstance(resend, dict)
+                            and resend.get("kind") == "merge_audit_receipt"
+                            and resend.get("package_sha256") == delivery.get("package_sha256")
+                            and resend.get("candidate_id") == delivery.get("candidate_id")
+                            and delivery.get("status") == "MILESTONE_ACTIVE"
+                            and delivery.get("merge_audit_receipt")):
+                        delivery.pop("v6_delivered_emitted_for", None)
+                        delivery["receipt_resend_requested_at"] = utc_now_iso()
+                        # 立即补发，不等下一次 reconcile：autorun 的
+                        # reconcile 可能先于 inbox 导入执行，拖到下一波
+                        # L2 会重复拒收并撞 marker 校验（波64 实证）。
+                        self._emit_v6_delivered(db, key, group, session)
             group["state_revision"] += 1
         group["remote_event_seq"] = sequence
         self._emit(db, key, group, kind, {}, received_event=event)
@@ -2488,10 +2510,26 @@ class ExecutionService:
         delivery = group["delivery"]
         payload = event["payload"]
         bound = {"candidate_id", "package_sha256", "manifest_sha256", "baseline"}
+        # 缺回执补发请求只以 candidate+package 绑定：L2 手里的
+        # manifest/baseline 可能正是漂移前的旧值（波61-62 TG-M03
+        # 实证），要求四字段全等会把补发请求本身拒之门外。
+        resend = payload.get("resend_request")
+        if (event["event_type"] == "task_package_tech_result"
+                and payload.get("status") == "TECH_REJECTED"
+                and isinstance(resend, dict)
+                and resend.get("kind") == "merge_audit_receipt"
+                and resend.get("candidate_id") == (delivery or {}).get("candidate_id")
+                and resend.get("package_sha256") == (delivery or {}).get("package_sha256")):
+            bound = {"candidate_id", "package_sha256"}
         require(not attachment and delivery and all(payload.get(k) == delivery[k] for k in bound),
                 "E8 回执未绑定当前交付。")
         if delivery["status"] == "MILESTONE_ACTIVE":
-            require(group.get("v6") and delivery.get("v6_delivered_emitted_for") == delivery["package_sha256"],
+            # 补发请求处理中 marker 已清、补发包在途时，L2 重复发来
+            # 的同一拒收回执应幂等接受，不得以 marker 不符拒收。
+            resend_pending = bool(delivery.get("receipt_resend_requested_at")) and isinstance(
+                payload.get("resend_request"), dict)
+            require(group.get("v6") and (delivery.get("v6_delivered_emitted_for") == delivery["package_sha256"]
+                                         or resend_pending),
                     "E8 回执未绑定执行层合流交付。")
             if event["event_type"] == "task_package_tech_result":
                 require(event["emitted_by"] == "orchestrator" and payload.get("status") in {

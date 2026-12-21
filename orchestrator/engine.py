@@ -150,7 +150,13 @@ from .deliverable_audit import audit_deliverable
 
 logger = logging.getLogger("orchestrator.engine")
 
-RETRYABLE_E8_FAILURE_CODES = {"E8_L2_QA_MODEL_FAILED", "E8_VERIFY_INTERNAL_ERROR"}
+RETRYABLE_E8_FAILURE_CODES = {
+    "E8_L2_QA_MODEL_FAILED",
+    "E8_VERIFY_INTERNAL_ERROR",
+    # 缺委托回执是传输/投影问题而非产物语义失败：不计返工收敛，
+    # 由 L2 请求 L3 补发带回执的同一交付包（波48-60 TG-M03）。
+    "DELEGATED_RECEIPT_REQUIRED",
+}
 
 
 class _ScenarioAuthoringRequired(Exception):
@@ -4296,7 +4302,15 @@ class OrchestratorEngine:
                         self._save_e1_e8_state(project_id, state)
                         self.channel.ack_incoming(project_id, session.spec_version, msg)
                         continue
-                    if disp.get("rework_stop"):
+                    # 缺回执补发例外：L2 主动请求补发的同一候选包
+                    # （带回执）不是新返工，rework_stop 不得拦截，
+                    # 否则补发链在 sync 处被自己拒收（波65-67 实证）。
+                    _resend_req = disp.get("receipt_resend_requested") or {}
+                    _is_requested_resend = (
+                        _resend_req.get("package_sha256") == payload.get("package_sha256")
+                        and _resend_req.get("candidate_id") == payload.get("candidate_id")
+                        and bool(payload.get("merge_audit_receipt")))
+                    if disp.get("rework_stop") and not _is_requested_resend:
                         _reject_business(msg, eid, digest, "E8 返工已停止，须由 L2 重新授权")
                         continue
                     if previous and disp.get("receipt"):
@@ -6471,6 +6485,21 @@ class OrchestratorEngine:
                     "evidence": {"delegation_mode": delegation_cfg["mode"]},
                 },
             }
+            if delegated_error_code == "DELEGATED_RECEIPT_REQUIRED":
+                # 拒收方最清楚缺什么：显式请求 L3 补发同一候选包并
+                # 带上 merge_audit_receipt + verification_evidence。
+                # L3 收到后清 v6_delivered_emitted_for 标记，reconcile
+                # 即补发；L2 侧同时清 delivery_meta（见下方落盘段），
+                # 使补发包按新交付刷新 pending，不被同包去重吞掉。
+                receipt["retryable"] = True
+                receipt["resend_request"] = {
+                    "kind": "merge_audit_receipt",
+                    "group_id": group_id,
+                    "candidate_id": delivery_payload.get("candidate_id"),
+                    "package_sha256": delivery_payload.get("package_sha256"),
+                    "reason": "DELEGATED_RECEIPT_REQUIRED",
+                }
+                receipt["failure"]["evidence"]["resend_request"] = receipt["resend_request"]
         else:
             try:
                 receipt = receive_e8_package(
@@ -6551,10 +6580,14 @@ class OrchestratorEngine:
             receipt["status"] = verdict
             receipt.setdefault("authorization_id", rec_entry.get("authorization_id"))
             receipt.setdefault("revision_seq", rec_entry.get("revision_seq", state["plan"]["revision_seq"]))
-            if dmeta.get("manifest_sha256") is not None:
-                receipt.setdefault("manifest_sha256", dmeta["manifest_sha256"])
-            if dmeta.get("baseline") is not None:
-                receipt.setdefault("baseline", dmeta["baseline"])
+            # manifest/baseline 以本次实际接收的 delivery_payload 为准，
+            # dmeta 兜底：缺回执拒收会清 delivery_meta，二次拒收回执
+            # 若丢这两字段，L3 绑定校验直接拒收补发请求（波62 实证）。
+            for _k in ("manifest_sha256", "baseline"):
+                if delivery_payload.get(_k) is not None:
+                    receipt.setdefault(_k, delivery_payload[_k])
+                elif dmeta.get(_k) is not None:
+                    receipt.setdefault(_k, dmeta[_k])
             receipt.setdefault("managed_outputs", {})
             if verdict == "TECH_ACCEPTED":
                 receipt.setdefault("accepted_at", now_iso)
@@ -6604,6 +6637,15 @@ class OrchestratorEngine:
             rec_entry["receipt"] = receipt
             rec_entry["candidate_commit"] = receipt.get("candidate_commit")
             rec_entry["integration_base"] = receipt.get("integration_base")
+            if (receipt.get("failure") or {}).get("code") == "DELEGATED_RECEIPT_REQUIRED":
+                # 清 delivery_meta 并留补发请求记录：L3 补发的同包
+                # （带回执）到达时 sync 按新交付刷新 pending，而非被
+                # package_sha256 去重吞掉（波55-60 补发链断点）。
+                rec_entry.pop("delivery_meta", None)
+                rec_entry["receipt_resend_requested"] = {
+                    **(receipt.get("resend_request") or {}),
+                    "requested_at": now_iso,
+                }
             # Keep pending_deliveries until MILESTONE_ACTIVE so operator can re-run receive after dirty/base drift!
 
             if verdict == "TECH_REJECTED":
@@ -6665,6 +6707,7 @@ class OrchestratorEngine:
                         session.tasks[tid].decision_kind = DecisionKind.REQUIREMENT_DEFECT
             else:
                 # A new accepted receipt supersedes any previous partial-rework scope.
+                rec_entry.pop("receipt_resend_requested", None)
                 rec_entry.pop("rework_task_ids", None)
                 rec_entry.pop("rework_feedback", None)
                 # 已验收的组结束本轮返工收敛周期（后续 delta 重新计预算）。

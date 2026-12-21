@@ -2127,7 +2127,14 @@ class TotalMerger:
         # One revised group can leave REWORK while other revoked groups
         # still point at their previous merged revisions.
         for gid, group in (plan.get("dispatched") or {}).items():
-            if gid in expected and group.get("rework_stop"):
+            # L2 已 TECH_ACCEPTED 当前合流包时，历史 rework_stop
+            # （如缺回执收敛停止）已被接受结论 supersede，不得再
+            # 阻断 declare_complete（波69 TG-M03 实证）。
+            _audit = ((group.get("delivery") or {}).get("e8_audit") or {})
+            _accepted = (_audit.get("status") == "TECH_ACCEPTED"
+                         and _audit.get("package_sha256")
+                         == (group.get("delivery") or {}).get("package_sha256"))
+            if gid in expected and group.get("rework_stop") and not _accepted:
                 blockers.setdefault("REWORK_STOPPED", []).append(gid)
             if gid in latest and any(item.get("package_sha256") == latest[gid]["package_sha256"]
                                      for item in group.get("revoked_deliveries") or []):

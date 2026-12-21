@@ -371,6 +371,63 @@ class TestDelegatedE8Engine(unittest.TestCase):
         self.assertEqual(receipt["verdict"], "TECH_REJECTED", receipt)
         self.assertEqual((receipt.get("failure") or {}).get("code"), "DELEGATED_RECEIPT_REQUIRED")
 
+    def test_missing_receipt_requests_resend_and_resent_package_is_accepted(self) -> None:
+        # 波48-60 TG-M03 补发链闭环：缺回执拒收须带 resend_request、
+        # 可重试不清返工、清 delivery_meta；L3 补发同包（带回执）
+        # 到达后 sync 刷新 pending、receive 接受。
+        eng, ch = self._new_engine(l2_keeps_e8_gate=False)
+        multi = self._bootstrap_dispatch(eng, ch)
+        gid = multi["group_id"]
+        base, commit, tree = self._commit_delivery(eng, gid)
+        payload, artifacts = self._build_payload(multi, base, commit, tree)
+        stripped = dict(payload)
+        stripped.pop("merge_audit_receipt")
+        stripped.pop("verification_evidence")
+        ch.push_from_execution(PROJECT, SPEC, "task_package_delivered", stripped,
+                               attachment={"artifacts": artifacts})
+        eng.sync_execution(PROJECT)
+        receipt = eng.receive_e8_package(PROJECT, gid)
+        self.assertEqual(receipt["verdict"], "TECH_REJECTED", receipt)
+        self.assertTrue(receipt.get("retryable"), receipt)
+        resend = receipt.get("resend_request") or {}
+        self.assertEqual(resend.get("kind"), "merge_audit_receipt")
+        self.assertEqual(resend.get("package_sha256"), payload["package_sha256"])
+        self.assertEqual(resend.get("candidate_id"), payload["candidate_id"])
+        state = eng._load_e1_e8_state(eng._load_session(PROJECT))
+        disp = state["dispatched"][gid]
+        self.assertNotIn("delivery_meta", disp)
+        self.assertEqual(
+            (disp.get("receipt_resend_requested") or {}).get("package_sha256"),
+            payload["package_sha256"])
+        # L3 补发同一候选包并带回执
+        ch.push_from_execution(PROJECT, SPEC, "task_package_delivered", payload,
+                               attachment={"artifacts": artifacts})
+        sync = eng.sync_execution(PROJECT)
+        self.assertEqual(sync.get("errors"), [], sync)
+        self.assertIn(gid, sync.get("received_deliveries") or [], sync)
+        receipt2 = eng.receive_e8_package(PROJECT, gid)
+        self.assertEqual(receipt2["verdict"], "TECH_ACCEPTED", receipt2)
+        state = eng._load_e1_e8_state(eng._load_session(PROJECT))
+        self.assertNotIn("receipt_resend_requested", state["dispatched"][gid])
+
+    def test_forged_receipt_still_rejected_without_resend(self) -> None:
+        # 负例：回执存在但伪造（证据摘要不符）走 INVALID，不发
+        # resend_request、不清 delivery_meta。
+        eng, ch = self._new_engine(l2_keeps_e8_gate=False)
+        multi = self._bootstrap_dispatch(eng, ch)
+        gid = multi["group_id"]
+        base, commit, tree = self._commit_delivery(eng, gid)
+        payload, artifacts = self._build_payload(multi, base, commit, tree, tamper="evidence")
+        ch.push_from_execution(PROJECT, SPEC, "task_package_delivered", payload,
+                               attachment={"artifacts": artifacts})
+        eng.sync_execution(PROJECT)
+        receipt = eng.receive_e8_package(PROJECT, gid)
+        self.assertEqual(receipt["verdict"], "TECH_REJECTED", receipt)
+        self.assertEqual((receipt.get("failure") or {}).get("code"), "DELEGATED_RECEIPT_INVALID")
+        self.assertNotIn("resend_request", receipt)
+        state = eng._load_e1_e8_state(eng._load_session(PROJECT))
+        self.assertIn("delivery_meta", state["dispatched"][gid])
+
 
 if __name__ == "__main__":
     unittest.main()
