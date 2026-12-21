@@ -878,6 +878,12 @@ class TotalMerger:
         if (row.get("receipt") or {}).get("release_receipt"):
             for key in ("group_entry", "artifacts"):
                 if incoming.get(key) is not None and incoming[key] != stored.get(key):
+                    if row.get("status") == TotalPackageStatus.DIRTY.value:
+                        # DIRTY 复验以存量载荷为准：上游改版后授权/
+                        # group_entry 变化是标脏的常态，不得在复验前
+                        # 被不可变检查拦死（2026-12-21 波41 实证）。
+                        incoming = {**incoming, key: None}
+                        continue
                     raise IntegrationError(ERR_TOTAL_STATE_CONFLICT, "已经核验的候选授权及产物不可变。",
                                            {"group_id": row["group_id"], "field": key})
         changed = False
