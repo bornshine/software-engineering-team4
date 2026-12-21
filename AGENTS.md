@@ -114,6 +114,35 @@ Git 差异只含合流清单时跳过下游复验；其余变化仍按依赖标�
     POST/G3 路径保留。测试：`tests/test_ccr_boundary_flows.py`（11 项）；
     `tests/test_single_chain_release_e2e.py` 在完整 HTML HTTP 链追加人工撤回、
     重派复验、真实 Edge 入口、隔离仓标签与 L2 持久化 RELEASED（模型仍为本地桩）。
+- **item 53 结构性修复任务包（2026-12-21，本地提交，尚未推送；基于 `6c071a6`）**：
+  - 任务 1（`1347e05`）：G2 迁移重发布保留 v3 验收契约 change_log 全链与版本单调递增，
+    追加带人工 actor/签名/审批快照的 `MIGRATION_REPUBLISH` 记录；L1 原文与旧契约条款
+    不一致显式报 `ERR_ACCEPTANCE_CONTRACT_L1_DRIFT` 待人工裁决（不静默覆盖）；L3
+    `_adopt_plan_migration` 识别迁移记录重放校验后采用；`validated_predecessors` 支持迁移代次。
+    测试 `tests/test_migration_contract_chain.py`（3 项）。
+  - 任务 2（`718a796`）：新增人工签名 CCR 通用裁决 `POST .../criteria-change-requests/<id>/adjudicate`
+    与 `apply_human_adjudication_plan`（签名绑定 request_sha256、计划/验收依据摘要；自动主体/
+    摘要不符/旧依据拒）；CLARIFY/TIGHTEN/RELAX_OUT_OF_ENVELOPE 及策略未启用或达上限的
+    TARGET/等价测量可人工批准/驳回；HARD 放宽接口硬拒 `ERR_CRITERIA_ADJUDICATION_HARD_RELAXATION`；
+    L1_CHANGE 人工不得直接批，`POST .../change-requests/<cr>/outcome` 或新 handoff 版本自动
+    RESOLVED/驳回同步 REJECTED；SYS/场景类人工批准保持 `APPROVED_PENDING_SCENARIO_G2`，仅 G2
+    重冻结后生效；RELAX 标记超包络人工批准与受影响组重派；L3 挂起只阻塞相关任务 claim/submit，
+    deliver/receive/activate 不整组冻结且交付载荷携带 `pending_criteria_changes` 清单。
+    测试 `tests/test_ccr_general_adjudication.py`（9 项）。
+  - 任务 3（`e05b61b` + `0b57213`）：L2 投影问题发告警事件并带审计限次自愈（
+    activation_not_projected 仅在已有 E8 TECH_ACCEPTED 与人工激活批准后补投影；
+    authorization_drift/upstream_receipt_drift/baseline_drift 仅在复用既有回执校验验真、
+    上游回执变更且产物未变/范围未变时自动重签或重派；同一问题最多 2 次超限升级人工）；
+    L3 统一 `_item_inflight/_claim_live` 与 `_can_claim` 过期判据并自动释放崩溃残留 EXECUTING
+    （2 次上限后挂起），授权过期同样在验真+产物未变边界内自动续期重签。测试
+    `tests/test_projection_recovery.py`（5 项）。
+  - 附带小项（`fde4b0c`）：L2 入站配 `protocol_key` 即强制验签；独立复核名单未配置禁用并告警；
+    L2 独立回查 CCR 证据文件摘要/失败检查快照；L2 QA 证据预算超限降级为可重试
+    `evidence_incomplete/NO_VERDICT`（不硬阻断）。测试 `tests/test_incidental_ccr_security.py`（2 项）。
+  - **未完成**：任务 4（契约从治理账本变执行事实源）与任务 5（三引擎回放语义统一及跨引擎
+    一致性测试）尚未实施；证据预算自动分片续读未实现（仅可重试 NO_VERDICT 口径）。
+    下一步按任务包顺序先做任务 4 的编译可执行条款/检查器消费/QA strength 消费/提示词注入
+    与遗留入口补 published_plan，再做任务 5 的 Py/mjs/Godot 五处边界对齐与 fixture 常驻测试。
 - **主线分支 `new-SE`**；`main` 不直接动（合并须经负责人确认，PR #23 曾 dirty 待处理）。
 `bornshinenew` 为 HTML RELEASED 的历史分支，不再推进。
 - **`bornshinenew2` 修复轮（2026-12-21，自 new-SE@00f0303 切出，待负责人审查合并）**：
