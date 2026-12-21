@@ -393,6 +393,10 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)
+            requests = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests", path)
+            if requests:
+                self._send_json(200, {"requests": engine.criteria_change_requests(requests.group(1))})
+                return
             if m:
                 self._send_json(200, engine.get_execution_handoff_contract(m.group(1)))
                 return
@@ -566,6 +570,13 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/sync", path)
             if m:
                 self._send_json(200, engine.sync_execution(m.group(1)))
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests/([^/]+)/reject", path)
+            if m:
+                self._send_json(200, engine.reject_criteria_change(
+                    m.group(1), m.group(2), str(body.get("actor") or "").strip(),
+                    str(body.get("reason") or "").strip()))
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/receive", path)

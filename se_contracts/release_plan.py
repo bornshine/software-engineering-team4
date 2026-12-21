@@ -16,11 +16,13 @@ from pathlib import Path
 
 from .check_registry import CHECK_VERSION
 from .hashing import compute_file_sha256, stable_json_sha256
+from .acceptance_contract import CONTRACT_SCHEMA, compile_contract, normalize_envelope_policy
 from .schemas import OrchestratorError, TaskKind, TaskRecord
 from .write_scope import get_scenario_dir
 
 ACCEPTANCE_BASIS_SCHEMA_VERSION = "acceptance-basis/v1"
 FROZEN_BASIS_SCHEMA_VERSION = "acceptance-basis/v2"
+CONTRACT_BASIS_SCHEMA_VERSION = "acceptance-basis/v3"
 
 RUNTIME_TASK_ID = "INTEG-RUNTIME"
 RUNTIME_GROUP_ID = "TG-INTEG-RUNTIME"
@@ -109,7 +111,8 @@ def _group_rules(groups):
 
 
 def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
-                           check_config_error=None, scenario_approval=None):
+                           check_config_error=None, scenario_approval=None, compile_intent=True,
+                           envelope_policy=None):
     """冻结「什么算完成」的判据摘要（可得范围内，缺失项显式标注来源）。
 
     - 检查注册表：check_config 在场时绑定 registry_version/registry_sha256/
@@ -231,6 +234,14 @@ def build_acceptance_basis(session, groups, *, bundle=None, check_config=None,
             entry["output_policy_sha256"] = stable_json_sha256(policy)
         task_acceptance["sha256"] = stable_json_sha256(
             {k: v for k, v in task_acceptance.items() if k != "sha256"})
+        if compile_intent:
+            basis["schema_version"] = CONTRACT_BASIS_SCHEMA_VERSION
+            basis["deterministic_checks"] = deepcopy(check_config["checks"])
+            contract = compile_contract(task_entries, deliverables, check_registry, scenario_approval,
+                                        handoff_version=bundle.manifest.spec_version)
+            basis["acceptance_contract"] = contract
+            basis["acceptance_contract_sha256"] = stable_json_sha256(contract)
+            basis["envelope_policy"] = normalize_envelope_policy(envelope_policy)
     return basis
 
 
@@ -240,7 +251,8 @@ def approved_scenario_files(plan):
         return None
     acceptance = plan.get("acceptance") or {}
     basis = acceptance.get("acceptance_basis")
-    if (not isinstance(basis, dict) or basis.get("schema_version") != FROZEN_BASIS_SCHEMA_VERSION
+    if (not isinstance(basis, dict) or basis.get("schema_version") not in
+            {FROZEN_BASIS_SCHEMA_VERSION, CONTRACT_BASIS_SCHEMA_VERSION}
             or acceptance.get("scenarios") != "frozen"
             or not acceptance.get("acceptance_basis_sha256")
             or acceptance["acceptance_basis_sha256"] != acceptance_basis_sha256(basis)
@@ -269,7 +281,7 @@ def require_frozen_context(plan, session, bundle):
     files = approved_scenario_files(plan)
     if files is None:
         raise OrchestratorError("ERR_ACCEPTANCE_BASIS_UNAPPROVED", "缺少 L2 批准的验收场景版本。")
-    validate_published_plan(session, plan)
+    validate_published_plan(session, plan, bundle=bundle)
     basis = plan["acceptance"]["acceptance_basis"]
     if (basis["session"] != {"project_id": session.project_id, "spec_version": session.spec_version}
             or basis["bundle_sha256"] != stable_json_sha256(
@@ -312,6 +324,7 @@ def published_acceptance_evidence(published_plan):
     basis = acceptance.get("acceptance_basis")
     basis_sha = acceptance.get("acceptance_basis_sha256")
     registry = (basis or {}).get("check_registry") or {}
+    contract = (basis or {}).get("acceptance_contract")
     return {
         "plan_sha256": published_plan.get("plan_sha256"),
         "plan_version": published_plan.get("plan_version"),
@@ -328,14 +341,25 @@ def published_acceptance_evidence(published_plan):
         "scenarios_sha256": (((basis or {}).get("scenario_approval") or {}).get("manifest_sha256")
                              or ((basis or {}).get("scenarios") or {}).get("sha256")),
         "group_rules_sha256": ((basis or {}).get("group_rules") or {}).get("sha256"),
+        **({
+            "acceptance_contract_version": contract["version"],
+            "acceptance_contract_sha256": basis["acceptance_contract_sha256"],
+            "acceptance_fidelity": {
+                "compiled_items": sum(len(items) for items in contract["tasks"].values()),
+                "criteria_changes": len(contract["change_log"]),
+                "envelope_policy": basis["envelope_policy"],
+            },
+        } if isinstance(contract, dict) else {}),
     }
 
 
 def publish_plan(session, plan, *, bundle=None, check_config=None,
-                 check_config_error=None, scenario_approval=None):
+                 check_config_error=None, scenario_approval=None, envelope_policy=None,
+                 compile_intent=True):
     basis = build_acceptance_basis(
         session, plan["groups"], bundle=bundle, check_config=check_config,
-        check_config_error=check_config_error, scenario_approval=scenario_approval)
+        check_config_error=check_config_error, scenario_approval=scenario_approval,
+        envelope_policy=envelope_policy, compile_intent=compile_intent)
     content = {
         "schema_version": "release-plan/v1",
         "project_id": session.project_id, "spec_version": session.spec_version,
@@ -556,8 +580,9 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
         return False
     if acceptance.get("acceptance_basis_sha256") != acceptance_basis_sha256(basis):
         return False
-    schema = FROZEN_BASIS_SCHEMA_VERSION if frozen else ACCEPTANCE_BASIS_SCHEMA_VERSION
-    if (basis.get("schema_version") != schema
+    schemas = ({FROZEN_BASIS_SCHEMA_VERSION, CONTRACT_BASIS_SCHEMA_VERSION} if frozen
+               else {ACCEPTANCE_BASIS_SCHEMA_VERSION})
+    if (basis.get("schema_version") not in schemas
             or basis.get("engine") != base["engine"]
             or basis.get("handoff_sha256") != base["handoff_sha256"]):
         return False
@@ -590,11 +615,34 @@ def _acceptance_valid(session, plan, *, bundle=None, check_config=None):
     if frozen and bundle is not None and basis.get("bundle_sha256") != stable_json_sha256(
             bundle.model_dump(mode="json", exclude={"source_dir"})):
         return False
+    compiled = basis["schema_version"] == CONTRACT_BASIS_SCHEMA_VERSION
+    if compiled:
+        contract = basis.get("acceptance_contract")
+        if (not isinstance(contract, dict) or contract.get("schema_version") != CONTRACT_SCHEMA
+                or not isinstance(contract.get("tasks"), dict)
+                or not isinstance(basis.get("deterministic_checks"), list)
+                or registry.get("checks_sha256") != stable_json_sha256(basis["deterministic_checks"])
+                or basis.get("envelope_policy") != normalize_envelope_policy(basis.get("envelope_policy"))
+                or basis.get("acceptance_contract_sha256") != stable_json_sha256(contract)):
+            return False
+        expected_ids = {entry["task_id"]: entry["ac_ids"] for entry in entries if entry.get("ac_ids")}
+        actual_ids = {}
+        for tid, items in contract["tasks"].items():
+            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                return False
+            actual_ids[tid] = [item.get("ac_id") for item in items]
+        if actual_ids != expected_ids:
+            return False
+        if bundle is not None and contract != compile_contract(
+                entries, _deliverables_by_req(bundle), registry, basis["scenario_approval"],
+                handoff_version=bundle.manifest.spec_version):
+            return False
     if (not frozen and (bundle is not None or check_config is not None)) or (
             frozen and bundle is not None and check_config is not None):
         expected = build_acceptance_basis(
             session, groups, bundle=bundle, check_config=check_config,
-            scenario_approval=basis.get("scenario_approval") if frozen else None)
+            scenario_approval=basis.get("scenario_approval") if frozen else None,
+            compile_intent=compiled, envelope_policy=basis.get("envelope_policy"))
         if basis != expected:
             return False
     return True

@@ -264,10 +264,12 @@ def bind_snapshot_basis(engine, snapshot):
         engine._save_e1_e8_state(PROJECT, state)
     qa = snapshot["integration"]["qa_final"]
     evidence = published_acceptance_evidence(published)
+    snapshot["plan"] = {"graph_sha256": evidence["plan_sha256"]}
     qa.update({key: evidence[key] for key in (
         "plan_version", "plan_sha256", "check_config_sha256", "acceptance_basis_sha256")})
     qa["current_rework_generation"] = qa["rework_generation"]
-    snapshot["integration"].update(head_commit=qa["head_commit"], head_tree=qa["head_tree"])
+    snapshot["integration"].update(head_commit=qa["head_commit"], head_tree=qa["head_tree"],
+                                   rework_generation=qa["rework_generation"])
     delivery = snapshot["integration"].get("final_delivery")
     if delivery is not None:
         report = {**qa, "acceptance_evidence": evidence}
@@ -357,6 +359,41 @@ class TestL3CompletionProjection(unittest.TestCase):
         self.assertEqual(status["l3_completion"]["release_tag"], "release/v1.0.0")
         res4 = engine.sync_execution(PROJECT)
         self.assertFalse(res4["l3_qa_sync"]["changed"])
+
+    def test_compiled_basis_rejects_strength_or_coverage_drift(self):
+        snapshot = _l3_snapshot("COLLECTING")
+        engine = self._engine(_SnapshotChannel(snapshot, blob_root=self.root / "blobs"))
+        bind_snapshot_basis(engine, snapshot)
+        session = engine.get_session(PROJECT)
+        bundle = engine._get_bundle(session)
+        plan = engine._load_e1_e8_state(session)["plan"]["published_plan"]
+        validate_published_plan(session, plan, bundle=bundle, check_config=_check_config())
+        for mutate in (lambda items: items.pop(), lambda items: items[0].update(strength="ADVISORY")):
+            with self.subTest(mutate=mutate):
+                tampered = deepcopy(plan)
+                basis = tampered["acceptance"]["acceptance_basis"]
+                contract = basis["acceptance_contract"]
+                mutate(contract["tasks"]["SYS-001"])
+                basis["acceptance_contract_sha256"] = stable_json_sha256(contract)
+                tampered["acceptance"]["acceptance_basis_sha256"] = stable_json_sha256(basis)
+                with self.assertRaises(OrchestratorError):
+                    validate_published_plan(session, _resign(tampered), bundle=bundle)
+
+    def test_integration_receipt_projection_ignores_reordered_or_wrong_plan(self):
+        channel = InMemoryExecutionChannel(blob_root=self.root / "blobs")
+        engine = self._engine(channel)
+        completed = _l3_snapshot("RELEASED")
+        bind_snapshot_basis(engine, completed)
+        wrong = {**completed, "serial": 3, "plan": {"graph_sha256": "stale"}}
+        channel.push_from_execution(PROJECT, SPEC, "execution_integration_receipt", {**completed, "serial": 2})
+        channel.push_from_execution(PROJECT, SPEC, "execution_integration_receipt", wrong)
+        old = _l3_snapshot("COLLECTING")
+        bind_snapshot_basis(engine, old)
+        channel.push_from_execution(PROJECT, SPEC, "execution_integration_receipt", {**old, "serial": 1})
+        result = engine.sync_execution(PROJECT)
+        self.assertEqual(result["project_state"], "RELEASED")
+        self.assertEqual(result["rejected_count"], 1)
+        self.assertFalse(engine.sync_execution(PROJECT)["l3_qa_sync"]["changed"])
 
 
 class TestTotalMergerAcceptanceEvidence(unittest.TestCase):

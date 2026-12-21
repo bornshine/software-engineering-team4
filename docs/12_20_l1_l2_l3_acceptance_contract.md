@@ -174,3 +174,22 @@ CCR 证据包至少包含：`request_id`、任务/尝试编号、失败检查/�
 
 - 复用：`acceptance_basis` 版本/摘要、G2 `approve_scenarios`、独立 QA 场景编写、`check_registry`、`change_request.py`/Delta RFC、`delta_reconciler` 重试与标脏、人工关口 `approve_pending` 与审计 `auto_approver` 字段。
 - 新增的关键差异：L1 AC 只是意图与强度/范围声明；L2 生成并治理可执行 `acceptance_contract`；L3 提 CCR 而不是私下绕过；包络内自动批准显式化、可审计，包络外严格转人工或回 L1。
+
+### 2026-12-21 本地评审进度
+
+新 G2 批次生成 `acceptance-basis/v3`。回放保留已有位置式 `ac_id`，L1 显式
+`[REQ-ACn]` 另存为 `source_ac_id`，与原文、强度和范围一起可追溯。SYS 指向
+批准的场景文件及其摘要。编排派单、执行生产和合流 QA 读取相同验收项；数值接地
+检查使用冻结检查配置。已接单的历史批次继续按现有批准和历史回执核对。
+
+L3 执行端提交 `POST /api/projects/<id>/execution/criteria_change_request`，带当前组
+授权、状态修订及 `request` 对象。证据引用必须匹配任务当前尝试的失败检查、文件路径
+和摘要。请求走签名执行通道，等待期间阻止该任务提交和该组放行。L2 在
+`GET /api/projects/<id>/execution/criteria-change-requests` 查询请求，通过
+`POST /api/projects/<id>/execution/criteria-change-requests/<request_id>/reject`
+发送签名驳回并保留决议。
+
+G2 批次可使用 `envelope_policy.<project_id>` 配置，显式传入 `enabled: true`、
+`task_kinds` 和最多 2 次的 `max_auto_approvals`。确定性评估要求仅修改原始
+TARGET 范围内的一个数值，保持单位、措辞和检查不变。评估结果记录在 CCR 上。
+自动批准、调标后计划升版及重验、人工撤回、等价测量复核与 Delta RFC 回流尚待接通。

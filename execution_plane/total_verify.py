@@ -52,6 +52,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from se_contracts.acceptance_contract import frozen_numeric_grounding_mode
 from se_contracts.context import pack_task_context
 from se_contracts.contracts_builder import build_state_events_contract
 from se_contracts.git_sandbox import GitSandbox
@@ -812,11 +813,13 @@ def approved_scenario_scope(
 
 
 def _pack_context_safe(
-    session: SessionState, bundle: HandoffBundle, task: TaskRecord
+    session: SessionState, bundle: HandoffBundle, task: TaskRecord, *, published_plan=None
 ) -> Dict[str, Any]:
     try:
-        ctx = pack_task_context(session, bundle, task)
+        ctx = pack_task_context(session, bundle, task, published_plan=published_plan)
     except Exception as exc:  # synthetic/mismatched bundle: keep QA runnable
+        if published_plan is not None:
+            raise
         logger.warning("pack_task_context failed for %s: %s", task.task_id, exc)
         ctx = {
             "task_id": task.task_id,
@@ -847,6 +850,7 @@ def run_l2_group_reviews(
     qa_config: Optional[Dict[str, Any]],
     extra_review_files: Optional[List[str]] = None,
     approved_scenarios: Optional[Dict[str, Any]] = None,
+    published_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Independent QA per delivered task (migrated from e8_receiver).
 
@@ -870,7 +874,7 @@ def run_l2_group_reviews(
         if not t_l1_data:
             continue
         try:
-            t_ctx = _pack_context_safe(session, bundle, task)
+            t_ctx = _pack_context_safe(session, bundle, task, published_plan=published_plan)
             l2_rep = run_level2_qa(
                 task,
                 t_ctx,
@@ -908,7 +912,11 @@ def run_l2_group_reviews(
             }
             logger.warning("total-merge L2 QA failed [task=%s]: %s", tid, message[:300])
             continue
-        l2_reports[tid] = l2_rep.model_dump(mode="json")
+        l2_reports[tid] = {
+            **l2_rep.model_dump(mode="json"),
+            **{key: t_ctx[key] for key in ("acceptance_basis_sha256", "acceptance_contract_sha256")
+               if key in t_ctx},
+        }
         if l2_rep.decision != "PASS":
             # 只把 result=FAIL 的 finding 计为 failure（与 e8_receiver 同口径）。
             # grounding 复核把全部 clause 被反驳的 finding 转 PASS、evidence
@@ -970,6 +978,7 @@ def verify_package(
     remove_paths: Optional[Sequence[str]] = None,
     synthetic_context: bool = False,
     approved_scenarios: Optional[Dict[str, Any]] = None,
+    published_plan: Optional[Dict[str, Any]] = None,
 ) -> VerifyOutcome:
     """Land one package on an isolated worktree of total head and verify it.
 
@@ -1006,6 +1015,7 @@ def verify_package(
                 manifest_payload=manifest_payload, remove_paths=remove_paths,
                 is_mock=is_mock, outcome=outcome,
                 approved_scenarios=approved_scenarios,
+                published_plan=published_plan,
             )
         except IntegrationError as exc:
             if exc.code in MACHINE_FAILURE_CODES:
@@ -1061,6 +1071,7 @@ def _verify_in_worktree(
     is_mock: bool,
     outcome: VerifyOutcome,
     approved_scenarios: Optional[Dict[str, Any]] = None,
+    published_plan: Optional[Dict[str, Any]] = None,
 ) -> None:
     group_id = str(group_entry.get("group_id") or "")
     group_kind = str(group_entry.get("group_kind") or "production").lower()
@@ -1254,6 +1265,7 @@ def _verify_in_worktree(
                 session, bundle, task, manifest, workdir,
                 [f.path for f in manifest_files],
                 is_mock_mode=is_mock,
+                numeric_grounding_mode=frozen_numeric_grounding_mode(published_plan),
             )
             outcome.l1_reports[tid] = l1.model_dump(mode="json")
             if not l1.passed:
@@ -1436,6 +1448,7 @@ def _verify_in_worktree(
         is_mock_mode=is_mock, qa_config=qa_config,
         extra_review_files=review_extra_files,
         approved_scenarios=approved_scenarios,
+        published_plan=published_plan,
     )
     outcome.l2_reports = l2_review["reports"]
     outcome.requirement_defects = l2_review["requirement_defects"]
@@ -1461,6 +1474,8 @@ def _verify_in_worktree(
         outcome.tree_files = dict(expected_files)
         return
     if l2_review["errors"] and not l2_review["failures"]:
+        retryable = all(entry["details"].get("retryable") is not False
+                        for entry in l2_review["errors"].values())
         first = "; ".join(
             f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
             for tid, entry in sorted(l2_review["errors"].items())[:3]
@@ -1468,7 +1483,7 @@ def _verify_in_worktree(
         raise IntegrationError(
             "E8_L2_QA_MODEL_FAILED", first,
             {"l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
-             "retryable": True, "check_id": "L2.QA"},
+             "retryable": retryable, "check_id": "L2.QA"},
         )
     if l2_review["failures"] or l2_review["errors"]:
         failures = list(l2_review["failures"])

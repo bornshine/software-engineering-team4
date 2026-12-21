@@ -494,6 +494,7 @@ def run_level1_checks_guarded(
     changed_files,
     *,
     is_mock_mode: bool,
+    published_plan=None,
 ):
     """Run L1 checks and turn deterministic-checker crashes into structured retryable errors.
 
@@ -503,6 +504,8 @@ def run_level1_checks_guarded(
     而不是冒泡成 ``error_code=TypeError`` 的裸异常。
     """
     try:
+        from se_contracts.acceptance_contract import frozen_numeric_grounding_mode
+
         return run_level1_checks(
             session,
             bundle,
@@ -511,6 +514,7 @@ def run_level1_checks_guarded(
             workdir,
             changed_files,
             is_mock_mode=is_mock_mode,
+            numeric_grounding_mode=frozen_numeric_grounding_mode(published_plan),
         )
     except OrchestratorError:
         raise
@@ -1785,6 +1789,18 @@ class ExecutionService:
                 require(isinstance(published, dict), "计划迁移指令缺少 published_plan。")
                 if (plan.get("published_plan") or {}).get("plan_sha256") != published.get("plan_sha256"):
                     plan = self._adopt_plan_migration(plan, published, session, bundle)
+            elif ctrl_action == "REJECT_CRITERIA_CHANGE":
+                decision = attachment.get("criteria_change_decision") or {}
+                target = plan["dispatched"].get(decision.get("group_id")) or {}
+                request = (target.get("criteria_change_requests") or {}).get(decision.get("request_id"))
+                require(request is not None
+                        and request["request_sha256"] == decision.get("request_sha256")
+                        and decision.get("authorization_id") == target["manifest"]["authorization_id"],
+                        "CCR 决议与请求或当前授权不符。")
+                require(request.get("decision") in (None, decision), "CCR 已有其他决议。")
+                if request.get("decision") is None:
+                    request.update(status="REJECTED", decision=decision)
+                    target["state_revision"] += 1
             elif ctrl_action == "PAUSE":
                 plan["paused_by_orchestrator"] = True
                 plan["pause_reason"] = str(payload.get("reason") or "编排器暂停派单")
@@ -1855,6 +1871,10 @@ class ExecutionService:
             # 接单 gate (item 4): a paused/revoked plan takes no new grants.
             self._require_not_paused_or_revoked(plan, "接单")
             replaced_group = group
+            auth = payload.get("authorization_id")
+            grant_sha = stable_json_sha256({"payload": payload, "attachment": attachment})
+            require(not group or auth not in (group.get("superseded_authorizations") or []),
+                    "E1 授权已被更新的派单替代。")
             # 第 8 项：同一组、同一授权 ID、同一修订的重送（编排层丢回包后
             # 复用落盘待发事件）是重复接单，判重返回，不重复建单也不拒绝。
             # 换新授权的重派仍走下方 redispatchable 校验。
@@ -1864,6 +1884,8 @@ class ExecutionService:
                 and payload.get("authorization_id") == group["manifest"]["authorization_id"]
                 and payload.get("revision_seq") == group["manifest"]["revision_seq"]
             ):
+                require(not group.get("grant_sha256") or group["grant_sha256"] == grant_sha,
+                        "E1 授权 ID 已绑定不同派单内容。")
                 db.execute("INSERT INTO execution_remote_inbox VALUES (?,?,?,?)", (*key, event_id, digest))
                 return True
             require(
@@ -1873,7 +1895,15 @@ class ExecutionService:
             require(event["emitted_by"] == "orchestrator" and not self._group_waiting(session, draft["groups"][gid], active),
                     "授权方或上游生效回执不符。")
             prior_delivery = (replaced_group or {}).get("delivery") or {}
-            if (prior_delivery.get("e8_audit") or {}).get("status") != "TECH_REJECTED":
+            revocation = (replaced_group or {}).get("release_rework_receipt")
+            if revocation:
+                directive = payload.get("rework_directive") or {}
+                require(directive.get("release_rework_id") == revocation["rework_id"]
+                        and directive.get("previous_authorization_id") == revocation["authorization_id"]
+                        and directive.get("rework_generation") == revocation["rework_generation"]
+                        and set(directive.get("failed_task_ids") or ()) == set(revocation["task_ids"]),
+                        "E1 返工授权与本组撤回回执不符。")
+            elif (prior_delivery.get("e8_audit") or {}).get("status") != "TECH_REJECTED":
                 self._require_unowned_tasks(session, [draft["groups"][gid]])
             entry = draft["groups"][gid]
             is_v2_grant = isinstance(attachment.get("task_contexts"), dict)
@@ -1909,10 +1939,24 @@ class ExecutionService:
                     auth_tasks["TECH-001"] = auth_tasks["TECH-001"].model_copy(update={"last_commit": tech_commit})
             authorized_context = session.model_copy(update={"tasks": auth_tasks})
             group = self._dispatch(authorized_context, bundle, plan, entry, active)
-            auth = payload.get("authorization_id")
             require(isinstance(auth, str) and str(UUID(auth)) == auth and not any(g["manifest"]["authorization_id"] == auth
                     for g in plan["dispatched"].values()), "远程授权 ID 无效。")
             group["manifest"]["authorization_id"] = auth
+            group["grant_sha256"] = grant_sha
+            acceptance = (published or {}).get("acceptance") or {}
+            if (acceptance.get("acceptance_basis") or {}).get("acceptance_contract"):
+                from se_contracts.acceptance_contract import contract_context
+
+                contexts = attachment.get("task_contexts") or {}
+                for tid in entry["task_ids"]:
+                    ctx = contexts.get(tid) or {}
+                    expected = contract_context(published, tid)
+                    require(all(ctx.get(k) == v for k, v in expected.items()),
+                            f"E1 验收契约与发布计划不符: {tid}")
+                group["acceptance_binding"] = {
+                    "plan_sha256": published["plan_sha256"],
+                    "acceptance_basis_sha256": acceptance["acceptance_basis_sha256"],
+                }
             require(type(payload.get("revision_seq")) is int and payload["revision_seq"] == plan["revision_seq"],
                     "E1 计划修订不一致。")
             if is_v2_grant:
@@ -2554,7 +2598,8 @@ class ExecutionService:
             return rework
         return None
 
-    def reject_release(self, session, rejected, actor, note, payload, *, scoped=False):
+    def reject_release(self, session, rejected, actor, note, payload, *, scoped=False,
+                       integration_generation=None):
         if not self.database.exists():
             return None
         key = (session.project_id, session.spec_version)
@@ -2570,6 +2615,9 @@ class ExecutionService:
             rework = {"rework_id": str(uuid4()), "task_ids": sorted(reset), "source_ids": sorted(source_ids),
                       "affected_groups": sorted(affected), "payload": payload, "decided_at": utc_now_iso(),
                       "decided_by": actor, "note": note}
+            generation = (integration_generation if type(integration_generation) is int
+                          else int(plan.get("rework_generation") or 0) + 1)
+            rework["rework_generation"] = generation
             for gid in sorted(affected & plan["dispatched"].keys()):
                 self._reopen_release_group(db, key, plan["dispatched"][gid], None if gid in rebuild_all else direct, rework)
             self._emit(db, key, None, "project_release_rework", rework, "orchestrator", actor)
@@ -2577,12 +2625,12 @@ class ExecutionService:
             # Bind the rework to the release gate (item 6): the plan-side
             # generation mirrors the merger bump flushed after commit, so
             # a same-head QA-FINAL from before the rework cannot release.
-            plan["rework_generation"] = int(plan.get("rework_generation") or 0) + 1
-            rework["rework_generation"] = plan["rework_generation"]
+            plan["rework_generation"] = generation
             self._save(db, key, plan)
-        self._queue_total_rework_invalidation(
-            key, note or "封版退回返工", rework_id=rework["rework_id"])
-        self._flush_total_rework_invalidations()
+        if integration_generation is None:
+            self._queue_total_rework_invalidation(
+                key, note or "封版退回返工", rework_id=rework["rework_id"])
+            self._flush_total_rework_invalidations()
         return rework
 
     def _reopen_release_group(self, db, key, group, direct, rework):
@@ -2599,6 +2647,15 @@ class ExecutionService:
             int(group.get("package_revision") or 0), int((delivery or {}).get("package_revision") or 0),
             int(group.get("merge_revision") or 0)) + 1
         group["manifest"]["groups"][0]["approved_upstream"] = {}
+        if group.get("acceptance_binding"):
+            group["release_rework_receipt"] = {
+                **group["acceptance_binding"],
+                "rework_id": rework["rework_id"],
+                "rework_generation": rework["rework_generation"],
+                "authorization_id": group["manifest"]["authorization_id"],
+                "task_ids": sorted({group["items"][tid]["source_task_id"] for tid in affected}),
+                "revoked_package_sha256": (delivery or {}).get("package_sha256"),
+            }
         group["state_revision"] += 1
         for tid in sorted(affected):
             item = group["items"][tid]
@@ -2686,10 +2743,17 @@ class ExecutionService:
             still_waiting = self._group_waiting(session, graph["groups"][group["group_id"]], active) if not plan_error else []
             matches = self._baseline_matches(session, group)
             group["baseline_matches"] = matches
+            group["upstream_receipts_match"] = self._upstream_matches(group, active)
+            group["authorization_blocker"] = (
+                "rework_authorization_required" if group.get("release_rework_receipt") else
+                "baseline_drift" if not matches else
+                "upstream_receipt_drift" if role and not group["upstream_receipts_match"] else None
+            )
             if not matches and (not role or (
                     role == "execution" and self.integration_owner == INTEGRATION_OWNER_EXECUTION)):
                 group["current_baseline"] = integration_baseline(session)
             group["mutable"] = (mutable and matches and not still_waiting
+                                and not group.get("release_rework_receipt")
                                 and not group.get("abandoned")
                                 and not any(group["group_id"] in block["affected_groups"] for block in frozen))
             group["evidence_catalog"] = evidence_catalog(group)
@@ -2986,6 +3050,8 @@ class ExecutionService:
 
     def _emit(self, db, key, group, event_type, payload, source="execution", actor="execution", *, attachment=None,
               received_event=None):
+        if group and event_type == "task_package_delivered" and group.get("acceptance_binding"):
+            payload = {**payload, **group["acceptance_binding"]}
         event = {
             "event_id": str(uuid4()),
             "event_type": event_type,
@@ -3361,12 +3427,24 @@ class ExecutionService:
             require(not group.get("abandoned"), "执行组已放弃。")
             require(not group.get("rework_stop"), "该授权的返工已停止，等待编排层重新派发。")
             require(not group.get("pending_review"), "请先确认待裁决的打回记录。")
+            require(not self._criteria_change_pending(group), "验收标准变更请求等待 L2 裁决。")
+            require(not group.get("release_rework_receipt"), "等待 L2 返工新授权。")
             require(self._baseline_matches(session, group), "技术契约或基线已变化，当前执行组已锁定。")
             active = self._confirmed_active(session, plan)
             missing = self._group_waiting(session, plan["groups"][group["group_id"]], active)
             require(not missing, "执行组仍等待前置生效：" + "、".join(missing))
             if role:
-                require(self._upstream_matches(group, active), "上游生效回执已改变，远程授权已过期。")
+                upstream_matches = self._upstream_matches(group, active)
+                if not upstream_matches and action in {"receive", "activate"}:
+                    delivery = group.get("delivery") or {}
+                    merger = self._get_total_merger()
+                    upstream_matches = (
+                        delivery.get("status") == "MILESTONE_ACTIVE"
+                        and delivery.get("package_sha256") == body.get("package_sha256")
+                        and hasattr(merger, "package_status")
+                        and merger.package_status(session.project_id, session.spec_version,
+                                                  group["group_id"], delivery["package_sha256"]) == "DIRTY")
+                require(upstream_matches, "上游生效回执已改变，远程授权已过期。")
             require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
                     "执行组处于冻结状态。")
             revision = body.get("expected_revision")
@@ -3466,7 +3544,10 @@ class ExecutionService:
         task_ids = captured.get("rejected_task_ids")
         group_ids = captured.get("rejected_group_ids")
         if isinstance(task_ids, list) and task_ids:
-            require(all(isinstance(tid, str) for tid in task_ids), "rejected_task_ids 必须是任务 ID 数组。")
+            known = {tid for group in dispatched.values() for tid in (group.get("items") or {})}
+            known.update(tid for gid in dispatched if gid in groups for tid in groups[gid]["task_ids"])
+            require(all(isinstance(tid, str) and tid in known for tid in task_ids),
+                    "rejected_task_ids 必须引用已派发的任务。")
             return set(task_ids)
         if isinstance(group_ids, list) and group_ids:
             require(all(isinstance(gid, str) and gid in groups for gid in group_ids),
@@ -3569,11 +3650,13 @@ class ExecutionService:
             # No explicit scope keeps the conservative full closure.
             scoped = bool(captured.get("rejected_task_ids")
                           or captured.get("rejected_group_ids"))
+            snapshot_dict = self._dto_dict(snapshot)
             rework = self.reject_release(session, set(captured["rejected_tasks"]),
                                          captured["rejected_by"], captured["reason"], payload,
-                                         scoped=scoped)
+                                         scoped=scoped,
+                                         integration_generation=snapshot_dict.get("rework_generation"))
             return {"action": action, "status": "REWORK",
-                    "integration": self._dto_dict(snapshot),
+                    "integration": snapshot_dict,
                     "rework": ({"rework_id": rework["rework_id"],
                                 "affected_groups": rework["affected_groups"],
                                 "task_ids": rework["task_ids"]} if rework else None)}
@@ -3920,6 +4003,29 @@ class ExecutionService:
                 payload.update(audit_id=captured.get("audit_id"))
             self._emit(db, key, None, event_type, payload,
                        source=TOTAL_EVENT_SOURCE, actor=actor)
+        if (event_type and self.remote and self.remote.role == "execution"
+                and self._remote_owns_key(key)
+                and not getattr(self.remote, "http_bridge", False)):
+            published = (plan or {}).get("published_plan") or {}
+            if ((published.get("acceptance") or {}).get("acceptance_basis") or {}).get("acceptance_contract"):
+                projection = self._integration_projection(db, key)
+                if not projection.get("available") or projection.get("projection_error"):
+                    raise OrchestratorError("ERR_EXEC_CONFLICT", "无法生成总工程对账回执，请重试命令。")
+                serial = db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM execution_events").fetchone()[0]
+                groups = {
+                    gid: {"delivery": {field: group["delivery"].get(field)
+                                       for field in ("status", "package_sha256")} if group.get("delivery") else None,
+                          "blockers": blockers(group),
+                          "manifest": {"authorization_id": group["manifest"]["authorization_id"]},
+                          "release_rework_receipt": group.get("release_rework_receipt")}
+                    for gid, group in plan["dispatched"].items()
+                }
+                # The plan and candidate evidence are independently checked by L2.
+                self._emit(db, key, None, "execution_integration_receipt", {
+                    "serial": serial, "project_id": key[0], "spec_version": key[1],
+                    "plan": {"graph_sha256": published["plan_sha256"]},
+                    "integration": projection, "groups": groups,
+                })
 
     def command(self, session, bundle, action, body, *, prepare_e8=False, checked_e8=None,
                 prepare_ai=False, checked_ai=None):
@@ -3945,7 +4051,8 @@ class ExecutionService:
             if role == "orchestrator":
                 allowed = {"dispatch", "receive", "activate"}
             else:
-                allowed = {"claim", "submit", "approve", "reject", "revoke", "candidate", "deliver"}
+                allowed = {"claim", "submit", "approve", "reject", "revoke", "candidate", "deliver",
+                           "criteria_change_request"}
                 if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
                     allowed |= {"receive", "activate", *TOTAL_ACTIONS,
                                 "rejectpackage", "rejectmilestone", "resolve", "rebind_baseline",
@@ -4111,11 +4218,18 @@ class ExecutionService:
                 require(not any(group["group_id"] in block["affected_groups"] for block in active_freezes(plan)),
                         "执行组处于冻结状态。")
                 before = progress(group)
+                if action in {"claim", "submit", "approve", "candidate", "restore_version"}:
+                    require(not self._criteria_change_pending(group, body.get("task_id")),
+                            "验收标准变更请求等待 L2 裁决。")
+                    require(not group.get("release_rework_receipt"), "等待 L2 返工新授权。")
                 if rebind:
                     self._rebind_baseline(db, key, session, group, action, body)
                 if action == "rebind_baseline":
                     self._invalidate_candidate(db, key, group)
                     group["state_revision"] += 1
+                elif action == "criteria_change_request":
+                    require(role == "execution", "CCR 需要已连接编排层的正式执行通道。")
+                    self._submit_criteria_change_request(db, key, plan, group, body)
                 elif action in {"claim", "submit", "approve", "reject", "revoke"}:
                     if action == "claim":
                         tid = body.get("task_id")
@@ -4595,7 +4709,7 @@ class ExecutionService:
             policy = entry.get("item_policies", {}).get(task.task_id, {})
             rigidity = policy.get("rigidity", "RIGID" if task.kind in (TaskKind.ART, TaskKind.AUD) else "AUTO")
             landing = policy.get("landing", "required" if task.kind == TaskKind.NAR else "none")
-            ctx = pack_task_context(session, bundle, task)
+            ctx = pack_task_context(session, bundle, task, published_plan=plan.get("published_plan"))
             if is_integ_task(task.task_id):
                 _enrich_integ_context(ctx, session, bundle)
                 # 联调写域按引擎定版：计划/模板/任务记录可能仍带 HTML 写域，
@@ -4668,12 +4782,58 @@ class ExecutionService:
         return group
 
     @staticmethod
+    def _criteria_change_pending(group, task_id=None):
+        return any(row["status"] == "AWAITING_DECISION" and
+                   (task_id is None or row["request"]["task_id"] == task_id)
+                   for row in (group.get("criteria_change_requests") or {}).values())
+
+    def _submit_criteria_change_request(self, db, key, plan, group, body):
+        from se_contracts.acceptance_contract import validate_change_request
+
+        self._require_not_paused_or_revoked(plan, "提交 CCR")
+        request = body.get("request") or {}
+        task_id = request.get("task_id") if isinstance(request, dict) else None
+        validate_change_request(request, plan.get("published_plan"), task_id)
+        item = group["items"].get(task_id) or {}
+        require(item.get("source_task_id") == task_id and not item.get("derived"),
+                "CCR 必须指向此授权下的生产任务。")
+        require(body.get("expected_revision") == group["state_revision"] and not group.get("delivery"),
+                "组已变化或已交付，无法在当前尝试提交 CCR。")
+        versions = item.get("versions") or []
+        version = versions[-1] if versions else {}
+        require(version.get("version") == request["attempt"] and request["attempt_count"] <= len(versions),
+                "CCR 尝试编号与已记录产物不符。")
+        files = {file["path"]: file["sha256"] for file in version.get("files") or []}
+        failed = {check.get("check_id") for check in version.get("checks") or []
+                  if check.get("result") == "FAIL"}
+        require(all(files.get(ref["path"]) == ref["sha256"] and ref["check_id"] in failed
+                    for ref in request["evidence"]), "CCR 缺少对应当前失败检查的真实产物证据。")
+        rows = group.setdefault("criteria_change_requests", {})
+        digest = stable_json_sha256(request)
+        known = rows.get(request["request_id"])
+        require(known is None or known["request_sha256"] == digest, "CCR 编号已绑定其他内容。")
+        if known is not None:
+            return
+        require(not self._criteria_change_pending(group, task_id), "该任务已有待裁决 CCR。")
+        rows[request["request_id"]] = {
+            "request": copy.deepcopy(request), "request_sha256": digest, "status": "AWAITING_DECISION",
+            "submitted_at": utc_now_iso(),
+        }
+        group["state_revision"] += 1
+        self._emit(db, key, group, "criteria_change_request",
+                   {**rows[request["request_id"]], **group["acceptance_binding"]})
+
+    @staticmethod
     def _can_claim(group, item):
         claimable = item["state"] in {"QUEUED", "SCREEN_REJECTED", "REJECTED_BY_GOD"} or (
-            item["state"] == "EXECUTING" and item["claim"]["expires_at"] <= time.time()
+            item["state"] == "EXECUTING" and (item.get("claim") or {}).get("expires_at", 0) <= time.time()
         )
-        return not group.get("abandoned") and not group.get("pending_review") and not group.get("rework_stop") and not group["delivery"] and claimable and all(
-            group["items"][dep]["state"] == "APPROVED" for dep in item["depends_on"]
+        return (
+            claimable and not group.get("release_rework_receipt")
+            and not ExecutionService._criteria_change_pending(group, item["task_id"])
+            and not group.get("abandoned") and not group.get("pending_review")
+            and not group.get("rework_stop") and not group["delivery"]
+            and all(group["items"][dep]["state"] == "APPROVED" for dep in item["depends_on"])
         )
 
     def _transition(self, db, key, group, item, target, actor, **extra):
@@ -5465,7 +5625,7 @@ class ExecutionService:
                 stage_l1_replay_harness(session, task, root)
                 report = run_level1_checks_guarded(
                     session, bundle, task, manifest, root, list(declared),
-                    is_mock_mode=False)
+                    is_mock_mode=False, published_plan=published_plan)
             checks.append({
                 "check_id": f"{task.kind.value}.L1.v1",
                 "result": "PASS" if report.passed
@@ -5706,12 +5866,13 @@ class ExecutionService:
                     task = task.model_copy(update={"writable_paths": _integ_write_scope(
                         getattr(session.tech_profile, "engine_plugin_id", None))})
                 published = None
-                if task.kind == TaskKind.SYS and task.req_id and self.integration_owner == "execution":
+                if self.integration_owner == "execution":
                     plan = self.release_plan(session.project_id, session.spec_version) or {}
                     published = plan.get("published_plan")
                 authored = _stage_sys_scenarios(session, bundle, task, root, published_plan=published)
                 scenarios = [scenario.model_dump(mode="json") for scenario in authored]
-                ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios)
+                ctx = pack_task_context(session, bundle, task, scenario_payloads=scenarios,
+                                        published_plan=published)
                 if is_integ_runtime:
                     _enrich_integ_context(ctx, session, bundle)
                     # 联调生产者必须对齐总工程 head 现有接口：注入只读摘录。
@@ -6041,6 +6202,7 @@ class ExecutionService:
                     root,
                     list(declared),
                     is_mock_mode=not live_producer,
+                    published_plan=published,
                 )
                 checks = [{
                     "check_id": f"{task.kind.value}.L1.v1",
@@ -6240,6 +6402,7 @@ class ExecutionService:
                     repair_report = run_level1_checks_guarded(
                         session, bundle, task, candidate_manifest, repair_root,
                         list(candidate_declared), is_mock_mode=False,
+                        published_plan=published,
                     )
                 new_checks = [{
                     "check_id": f"{task.kind.value}.L1.v1",

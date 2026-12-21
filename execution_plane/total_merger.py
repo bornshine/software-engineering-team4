@@ -300,6 +300,8 @@ def _backfill_outcome_is_machine_failure(outcome: Any) -> bool:
     if isinstance(failure, dict):
         code = str(failure.get("code") or "")
         evidence = failure.get("evidence") if isinstance(failure.get("evidence"), dict) else {}
+        if evidence.get("retryable") is False:
+            return False
         return bool(
             code in MACHINE_FAILURE_CODES
             or failure.get("machine_failure")
@@ -308,6 +310,8 @@ def _backfill_outcome_is_machine_failure(outcome: Any) -> bool:
         )
     evidence = getattr(failure, "evidence", None)
     evidence = evidence if isinstance(evidence, dict) else {}
+    if evidence.get("retryable") is False:
+        return False
     return bool(
         str(getattr(failure, "code", "") or "") in MACHINE_FAILURE_CODES
         or getattr(failure, "machine_failure", False)
@@ -327,6 +331,9 @@ def _backfill_exception_is_machine_failure(exc: BaseException) -> bool:
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     code = str(getattr(exc, "code", "") or "")
+    details = getattr(exc, "evidence", None) or getattr(exc, "details", None) or {}
+    if details.get("retryable") is False:
+        return False
     if code in MACHINE_FAILURE_CODES:
         return True
     if code == "ERR_L2_QA_MODEL_FAILED":
@@ -571,7 +578,11 @@ class TotalMerger:
             files = require_frozen_context(published, session, bundle)
             if self.check_config_provider is not None:
                 current = self.check_config_provider(session, bundle)
-                if current["config_sha256"] != published_acceptance_evidence(published)["check_config_sha256"]:
+                evidence = published_acceptance_evidence(published)
+                basis = published["acceptance"]["acceptance_basis"]
+                if (current["config_sha256"] != evidence["check_config_sha256"]
+                        or (evidence.get("acceptance_contract_sha256")
+                            and current["checks"] != basis["deterministic_checks"])):
                     raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "检查配置已偏离验收计划。",
                                            {"reason": "check_config_drift"})
             return files
@@ -1054,9 +1065,25 @@ class TotalMerger:
             or any(str(t).startswith("TECH")
                    for t in (merged_entry.get("task_ids") or []))
         )
-        if downstream and superseded_rows and is_bootstrap:
-            cutoff = early_cutoff_decision(
-                superseded_rows[-1].get("payload"), merged_row.get("payload"))
+        if downstream and superseded_rows:
+            published = self._current_plan(project_id, spec_version).get("published_plan") or {}
+            basis = (published.get("acceptance") or {}).get("acceptance_basis") or {}
+            if basis.get("acceptance_contract"):
+                base = merged_row.get("integration_base")
+                commit = merged_row.get("candidate_commit")
+                cutoff = {"cutoff": False, "reason": "candidate_delta_unverified"}
+                if base and commit:
+                    try:
+                        delta = run_git(self._git(project_id, spec_version), [
+                            "diff", "--name-only", "--no-renames", base, commit, "--",
+                            ".", f":(exclude){TOTAL_MANIFEST_FILENAME}"])
+                        cutoff = {"cutoff": not bool(delta.strip()), "reason": "candidate_tree_delta",
+                                  "base_commit": base, "candidate_commit": commit}
+                    except IntegrationError:
+                        pass
+            elif is_bootstrap:
+                cutoff = early_cutoff_decision(
+                    superseded_rows[-1].get("payload"), merged_row.get("payload"))
         if downstream:
             latest = self._latest_by_group(self.store.list_packages(project_id, spec_version))
             for gid in sorted(downstream):
@@ -1494,6 +1521,7 @@ class TotalMerger:
                 qa_config=qa_config, blob_store=self.blob_store,
                 manifest_payload=manifest, remove_paths=remove_paths,
                 synthetic_context=synthetic, approved_scenarios=frozen,
+                published_plan=published if frozen is not None else None,
             )
         except IntegrationError as exc:
             if exc.code in MACHINE_FAILURE_CODES:
@@ -1838,6 +1866,7 @@ class TotalMerger:
                 qa_config=qa_config, blob_store=self.blob_store,
                 manifest_payload=None, remove_paths=None, synthetic_context=synthetic,
                 approved_scenarios=frozen,
+                published_plan=published if frozen is not None else None,
             )
         except IntegrationError as exc:
             if exc.code in MACHINE_FAILURE_CODES:
@@ -2213,6 +2242,7 @@ class TotalMerger:
                             group_entry=group_entry, artifacts=artifacts, package_sha256=repro_key,
                             candidate_id=row["candidate_id"], qa_config=config, blob_store=self.blob_store,
                             approved_scenarios=frozen,
+                            published_plan=(plan or {}).get("published_plan") if frozen is not None else None,
                         )
                     except Exception as exc:  # QA transport raises, not outcome
                         text = str(exc)

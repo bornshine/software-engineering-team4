@@ -398,6 +398,10 @@ class TestSingleChainRelease(unittest.TestCase):
         state = engine._load_e1_e8_state(engine.get_session(pid))
         published = state["plan"]["published_plan"]
         self.assertEqual(published["plan_version"], 2)
+        basis = published["acceptance"]["acceptance_basis"]
+        self.assertEqual(basis["schema_version"], "acceptance-basis/v3")
+        self.assertFalse(basis["envelope_policy"]["enabled"])
+        self.assertEqual(basis["acceptance_contract_sha256"], stable_json_sha256(basis["acceptance_contract"]))
         self.assertEqual(set(approved_scenario_files(published)), set(approved_files))
         required = sorted(gid for gid, entry in published["groups"].items() if entry.get("required"))
         self.assertEqual(required, [
@@ -495,7 +499,11 @@ class TestSingleChainRelease(unittest.TestCase):
             self.assertEqual(rejected["integration_action"]["status"], "REWORK")
             rework_generation = rejected["integration"]["rework_generation"]
             self.assertGreater(rework_generation, before_rework)
-            engine.sync_execution(pid)
+            self.assertEqual(rework_generation, before_rework + 1)
+            resynced = engine.sync_execution(pid)
+            self.assertIn(boot, resynced.get("rework_groups") or [], resynced)
+            self.assertEqual(resynced["rework_redispatched"][boot]["dispatched_groups"], [boot], resynced)
+            exec_rt.poll_protocol(pid)
 
             second_boot = deliver_group(boot, activate=True)
             self.assertEqual(second_boot["verdict"], "TECH_ACCEPTED")

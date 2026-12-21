@@ -21,6 +21,7 @@ from .context import (
     BOOTSTRAP_SKELETON_REVIEW_SCOPE,
     skeleton_review_context,
 )
+from .hashing import compute_file_sha256
 from .numeric_grounding import NumericGroundingConfig, extract_numbers
 from .schemas import (
     HandoffBundle,
@@ -615,6 +616,8 @@ def collect_artifact_excerpts(
     max_chars_per_file: int = 12000,
     max_total_chars: int = 60000,
     max_image_bytes: int = 2 * 1024 * 1024,
+    priority_paths: Optional[set[str]] = None,
+    bind_source: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     从尝试工作区真实读取 Worker 产出的文本/代码/SVG 正文及可选视觉预览图，
@@ -625,7 +628,8 @@ def collect_artifact_excerpts(
     image_blocks: List[Dict[str, Any]] = []
     used_chars = 0
 
-    for rel in sorted(set(changed_files)):
+    for rel in sorted(set(changed_files), key=lambda path: (
+            _norm_rel_path(path) not in (priority_paths or set()), path)):
         norm_rel = str(rel).replace("\\", "/").lstrip("/")
         fpath = (root_res / norm_rel).resolve()
         if not fpath.is_relative_to(root_res) or not fpath.exists() or not fpath.is_file():
@@ -635,11 +639,12 @@ def collect_artifact_excerpts(
         suffix = fpath.suffix.lower()
         size_bytes = fpath.stat().st_size
         if suffix in TEXT_ARTIFACT_SUFFIXES:
-            raw_text = fpath.read_text(encoding="utf-8", errors="replace")
             remaining = max(0, max_total_chars - used_chars)
             limit = min(max_chars_per_file, remaining)
+            with fpath.open(encoding="utf-8", errors="replace") as source:
+                raw_text = source.read(limit + 1)
             truncated = len(raw_text) > limit
-            snippet = raw_text[:limit] + (f"\n... [truncated {len(raw_text) - limit} chars]" if truncated else "")
+            snippet = raw_text[:limit] + ("\n... [truncated]" if truncated else "")
             used_chars += len(raw_text[:limit])
             excerpts.append(
                 {
@@ -648,6 +653,8 @@ def collect_artifact_excerpts(
                     "size_bytes": size_bytes,
                     "truncated": truncated,
                     "content": snippet,
+                    **({"file_sha256": compute_file_sha256(fpath), "excerpt_chars": min(limit, len(raw_text))}
+                       if bind_source else {}),
                 }
             )
         elif suffix in IMAGE_ARTIFACT_SUFFIXES:
@@ -1687,7 +1694,7 @@ def build_l2_review_messages(
         workdir,
         changed_files,
         include_images=vision_enabled,
-        **_l2_excerpt_budget(ctx),
+        **_l2_excerpt_budget(ctx, workdir, changed_files),
     )
     contract_grounding = evaluate_l2_contract_grounding(
         task, ctx, workdir, manifest_files, excerpts=excerpts
@@ -1698,6 +1705,9 @@ def build_l2_review_messages(
         "depends_on": list(task.depends_on),
         "requirement": ctx.get("requirement", {}),
         "acceptance_criteria": acs,
+        **{key: ctx[key] for key in ("acceptance_items", "acceptance_contract_version",
+                                    "acceptance_contract_sha256", "acceptance_basis_sha256",
+                                    "numeric_grounding_mode") if key in ctx},
         "l1_report": l1_report.model_dump(mode="json"),
         "canon_entries": ctx.get("canon_entries", []),
         "adr_entries": ctx.get("adr_entries", []),
@@ -2011,7 +2021,7 @@ def run_level2_qa(
         workdir,
         effective_files,
         include_images=False,
-        **_l2_excerpt_budget(ctx),
+        **_l2_excerpt_budget(ctx, workdir, effective_files),
     )
     api_missing = [item.get("path") for item in api_excerpts if item.get("kind") == "missing"]
     api_real_count = sum(1 for item in api_excerpts if item.get("kind") != "missing")
@@ -2035,6 +2045,16 @@ def run_level2_qa(
             notes="L2 审阅缺少真实产出文件或存在缺失路径，确定性拒绝通过。",
         )
 
+    gate = evaluate_l2_contract_grounding(task, ctx, workdir, manifest_files, excerpts=api_excerpts)
+    if ctx.get("acceptance_contract_sha256") and gate.get("truncated_key_files"):
+        incomplete = set(gate["truncated_key_files"])
+        raise OrchestratorError(
+            "ERR_L2_QA_EVIDENCE_BUDGET",
+            "独立审阅所需关键文件超出证据预算，无法给出结论。",
+            {"reason": "evidence_budget_exhausted", "attempts": 0, "retryable": False,
+             "files": [{k: v for k, v in item.items() if k != "content"}
+                       for item in api_excerpts if item.get("path") in incomplete]},
+        )
     messages = build_l2_review_messages(
         task,
         ctx,
@@ -2115,7 +2135,6 @@ def run_level2_qa(
             ) from None
     effective_model = fallback_model if used_fallback else model_name
     expected = sorted({str(ac["ac_id"]) for ac in acs if isinstance(ac, dict) and ac.get("ac_id")})
-    gate = evaluate_l2_contract_grounding(task, ctx, workdir, manifest_files, excerpts=api_excerpts)
     # 独立于 HTTP 重试预算，纠正轮各只发一次请求。
     for repair in range(3):
         try:
@@ -2198,7 +2217,7 @@ def run_level2_qa(
     numeric_mode = (
         str(numeric_detail.get("mode") or "").strip().lower()
         if isinstance(numeric_detail, dict)
-        else ""
+        else str(ctx.get("numeric_grounding_mode") or "")
     ) or NumericGroundingConfig.from_env().mode
     replay_detail = l1_details.get("sys_replay")
     per_scenario = (
@@ -2376,14 +2395,32 @@ _L2_CONTRACT_CHECK_KEYS = (
 )
 
 
-def _l2_excerpt_budget(ctx: Dict[str, Any]) -> Dict[str, int]:
+def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str, Any]:
     """契约绑定的审阅放大摘录预算，避免真实大型入口/核心文件被 12k/60k 截断；
     非契约绑定的历史调用保持 collect_artifact_excerpts 默认值。"""
     if isinstance(ctx, dict) and isinstance(ctx.get("output_contract"), dict):
-        return {
+        budget = {
             "max_chars_per_file": _L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE,
             "max_total_chars": _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS,
         }
+        if ctx.get("acceptance_contract_sha256") and workdir is not None:
+            output = ctx["output_contract"]
+            priorities = set(_l2_normalize_candidate_files(output.get("required_files") or []))
+            for ac in ctx.get("acceptance_criteria") or []:
+                priorities.update(_extract_paths(ac.get("text") or ""))
+            root = workdir.resolve()
+            sizes = []
+            for rel in set(paths):
+                path = (root / _norm_rel_path(rel)).resolve()
+                if (path.is_relative_to(root) and path.suffix.lower() in TEXT_ARTIFACT_SUFFIXES
+                        and path.is_file()):
+                    sizes.append(path.stat().st_size)
+                    if _l2_is_test_file(rel):
+                        priorities.add(_norm_rel_path(rel))
+            budget.update(max_chars_per_file=min(48000, max([budget["max_chars_per_file"], *sizes])),
+                          max_total_chars=min(150000, max(budget["max_total_chars"], sum(sizes))),
+                          priority_paths=priorities, bind_source=True)
+        return budget
     return {}
 
 
@@ -2520,7 +2557,7 @@ def evaluate_l2_contract_grounding(
     if ex is None:
         try:
             ex, _ = collect_artifact_excerpts(
-                workdir, manifest, include_images=False, **_l2_excerpt_budget(ctx)
+                workdir, manifest, include_images=False, **_l2_excerpt_budget(ctx, workdir, manifest)
             )
         except Exception:
             ex = []

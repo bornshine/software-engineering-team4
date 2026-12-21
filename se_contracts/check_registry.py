@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 from .hashing import stable_json_sha256
+from .numeric_grounding import NumericGroundingConfig
 from .schemas import CheckEvidenceRecord, HandoffBundle, OrchestratorError, SessionState, TaskKind
 from .write_scope import get_scenario_dir
 
@@ -128,7 +129,7 @@ def _extract_project_thresholds(session: SessionState, bundle: HandoffBundle, ch
             ),
         },
         "numeric_grounding": {
-            "mode": str(checks_cfg.get("numeric_grounding_mode", "warn")).lower(),
+            "mode": NumericGroundingConfig.from_env(str(checks_cfg.get("numeric_grounding_mode") or "")).mode,
         },
         # XINTEG 是 L2 侧检查点、不进 L3 图：写域上限只记生产/联调任务，
         # 否则 L2/L3 两侧 session 任务集不同导致 check_config 摘要漂移。

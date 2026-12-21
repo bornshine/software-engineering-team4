@@ -697,6 +697,9 @@ class TestPublishedPlanLoopback(unittest.TestCase):
                     "reason": "Request a new bootstrap revision", "rejected_task_ids": ["TECH-001"],
                 })
                 self.assertEqual(rejected["integration_action"]["status"], "REWORK")
+                resynced = engine.sync_execution(pid)
+                self.assertEqual(resynced["rework_redispatched"]["TG-BOOTSTRAP-TECH"]["dispatched_groups"],
+                                 ["TG-BOOTSTRAP-TECH"], resynced)
                 revised = exec_rt.autorun_group(pid, group_id="TG-BOOTSTRAP-TECH",
                                                approve_pending=True, max_workers=1)
                 self.assertTrue(revised.get("delivered"), revised.get("errors"))

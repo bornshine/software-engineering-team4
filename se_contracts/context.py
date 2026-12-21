@@ -811,6 +811,7 @@ def pack_task_context(
     task: TaskRecord,
     *,
     scenario_payloads: Optional[List[Dict[str, Any]]] = None,
+    published_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """
     §7.6 最小闭环上下文打包：
@@ -1187,4 +1188,11 @@ def pack_task_context(
         payload["understanding_echo"] = understanding_echo
     if system_interaction_rules:
         payload["system_interaction_matrix"] = system_interaction_rules
+    if published_plan is not None:
+        from .acceptance_contract import contract_context
+
+        compiled = contract_context(published_plan, task.task_id)
+        if compiled.get("acceptance_items"):
+            payload["requirement"].pop("acceptance_criteria", None)
+        payload.update(compiled)
     return payload

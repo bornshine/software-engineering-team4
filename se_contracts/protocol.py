@@ -32,11 +32,14 @@ ROUTES_V2 = {
     },
     "execution": {
         "task_package_delivered",
+        "criteria_change_request",
+        "execution_integration_receipt",
         "execution_status_report", # E12_STATUS_REPORT: capacity / budget / alerts / freezes
     },
 }
 
-CONTROL_ACTIONS = {"PAUSE", "RESUME", "REVOKE_SPEC", "REWORK_TASK", "ADOPT_PLAN_MIGRATION"}
+CONTROL_ACTIONS = {"PAUSE", "RESUME", "REVOKE_SPEC", "REWORK_TASK", "ADOPT_PLAN_MIGRATION",
+                   "REJECT_CRITERIA_CHANGE"}
 TECH_RESULTS = {"TECH_ACCEPTED", "TECH_REJECTED", "SUSPENDED_REQ_DEFECT"}
 
 ENVELOPE_KEYS = {
