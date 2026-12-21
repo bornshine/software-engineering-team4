@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-21。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 最后更新：2026-12-21（深夜合并后补记）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -326,3 +326,76 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
 - **预算预留与重试计费**：L3-10 已落地非计费重试统计（429/超时/连接错误不扣 `calls_used`）、
 `served_model` 真实模型记录与在途换模型锁（`tests/test_l310_budget_and_roster.py`）；
 但真实付费 API 并发压测下的预算预留释放仍待实机联调验证，调预算前先核对 `non_billable_calls` 与预留口径。
+
+## 8. 待人类裁决的核心问题（2026-12-21 合并后；AI 禁止自行修复）
+
+> 以下问题已由本轮真实 API 测试（基线 `8814cdf`，结果 RELEASED，报告 `12_21_API测试报告_8814cdf.md`）
+> 与合并远端 `9138385/ff59155/81f57ba` 后的全量虚拟门禁实证。负责人明确要求：**不要由 AI 自行修改代码/测试/契约来“修绿”或绕过，交人类决策后再立项**。
+
+### 8.1 P0 合并后虚拟门禁 1 红：缺回执补发链与旧测试口径冲突，且存在无回执交付死锁
+
+- 当前 `new-SE@81f57ba` 全量门禁：**119 模块 / 118 通过 / 1 失败**（1148 ran / 12 skipped / 1 failure / 0 errors，383.14s）。
+  失败：`tests/test_new_se_execution_contract.py:138` `TestNewSEExecutionContract.test_merged_delivery_without_receipt_can_be_redispatched`，
+  断言 `self.eng.dispatch_ready_groups(PROJECT)["dispatched_groups"] == [BOOT]`，实际 `[]`（期望 `['TG-BOOTSTRAP-TECH']`）。
+- 归因（临时 worktree 只读复现，主工作树两处本地修改与此无关）：
+  - `81f57ba` 在 `orchestrator/engine.py:153-159` 把 `DELEGATED_RECEIPT_REQUIRED` 加入 `RETRYABLE_E8_FAILURE_CODES`，
+    并在 `:6488-6502` 给拒收回执设置 `retryable=True` 与 `resend_request`；`:6655-6661` 进入可重试分支后不设置 `rework_task_ids`，
+    任务停在 `WAITING_VERIFY` 而非 `FAILED`，`e1_planner.py:388-404` 的 `group_is_ready` 返回 False，故不再重派新 E1。
+  - 该测试断言的是旧语义（缺回执 → 返工并重派新 E1）；但实现同时存在真实死锁：用例故意让 L3 生成 `merge_audit_receipt` 时抛 `ValueError`，
+    L3 交付中根本没有 `merge_audit_receipt`，`execution_plane/service.py:2407-2418` 的补发分支却要求 `delivery.get("merge_audit_receipt")` 为真才补发，
+    `_emit_v6_delivered`（`:4246-4290`）也只重签“已有但 manifest 不一致”的回执；结果 L2 不重派、L3 不补发，该组永久卡在 `TECH_REJECTED`。
+  - 对照：`8814cdf` + `9138385` 的 `Sequence` 修复上该用例 PASS。
+- 人类需决策（AI 不实施）：
+  1. 补恢复路径：允许“`MILESTONE_ACTIVE` 但缺回执”的交付在收到 `resend_request` 时清标记并重铸回执；重铸失败要回报 L2 使其可重派新 E1；
+     同步把 `tests/test_new_se_execution_contract.py:134-141` 更新为新语义（可重试+`resend_request`，补发带回执后接收通过）。
+  2. 或明确采用“缺回执只补发、永不重派”，仅改测试断言 `dispatch=[]`，但须接受无回执交付无法自愈的风险。
+  3. 或回退/收敛 `81f57ba` 中 `DELEGATED_RECEIPT_REQUIRED` 的 retryable 语义与测试口径后再评估。
+- 本轮证据：`.team/1221_full_gate_after_pull.log`、`.team/1221_target_new_se_exec_contract.log`（本地未跟踪）。
+
+### 8.2 P0 A0a-B2 接缝治理在 G2 真实主线 fail-open
+
+- 冻结 `acceptance_basis/v3` 没有 `seam_contract` / `seam_checkpoints` / `trusted_seam_runner_digests`，L3 `total_seam_receipts=0`，整链未触发任何 `SEAM.*` 检查。
+- 根因：初始计划 `orchestrator/engine.py:947-958` 写入了接缝字段，但 G2 `approve_scenarios` 重发布（`:3387-3404`）未传入，
+  `se_contracts/release_plan.py::publish_plan` 只写传参；`execution_plane/server.py:442-455` 构造 `TotalMerger` 也未传 `seam_build_smoke_runner`；
+  `tests/test_a0a_seam_governance.py` 直接调 `publish_plan`，没有覆盖 G2 整链。
+- 人类需决策：是否修复 G2 重发布保留接缝字段并注入 build-smoke runner；修复后 `XINTEG-STATIC-01`/`SEAM.*` 会真正启用，
+  需要新 spec/新 runtime root 专项真跑，预期会新增硬约束与返工，不能在现有已 RELEASED 现场直接打开。
+
+### 8.3 P0 真实入口契约（real-entry/v1）的状态机没有进入需求/验收单一事实源
+
+- `se_contracts/entry_contract.py` 定义了发布门状态机，但 handoff/L1 需求没有定义胜负终局条件；
+  `context.py` 给 INTEG-RUNTIME 的验收 AC 只有 AC1–AC3，没有入口契约项；
+  `check_html_entry_contract` 只在 `execution_plane/html_release_entry.py` 与当前 fail-open 的 `seam_runner.py` 调用，
+  `integ_runtime.py` / `service.py` 筛选、`level2_qa.py`、总合流均不预检；`is_legal_entry_state` 允许 `:后缀` 与 `default_html_cases()`
+  精确断言 `before="playing"` / `after="won"` 冲突。
+- 本轮实证：INTEG v3 一路合入直到 QA-FINAL 才报缺 `won/lost`；v4 因 `playing:day1` 被浏览器前置断言拒；
+  最终 v6 由 `main.js playSession()` 单次点击跑完脚本化一局、`renderer.deriveGameStatus` 以 `curse>=3` 等启发式判终局才通过；
+  L2 QA 已将终局判定策略/第 7 日出口留白列为非阻断观察。
+- 人类需决策：补 L1/验收契约的终局语义表达位、把入口契约纳入 INTEG 验收项并前移确定性预检、统一后缀/精确匹配口径；
+  `entry_contract.py::html_entry_contract_prompt()` 已有一句“禁止把 day/night 写入 data-game-state、首次渲染保持 playing”的提示词消歧（本轮已提交），但不解决上述结构缺口。
+
+### 8.4 P0 SYS 声明式运行时语义缺少共享解释器
+
+- SYS `transitions`（`when_state` 算子 `{lt:3}`、规则声明顺序/同动作级联、`frame_policy`、内部记忆键）在回放侧
+  （`se_contracts/scenario_runner.py` / `templates/scenario_replay.mjs` 等）与 INTEG 生成的 `game/src/modules/gdd-m01/runtime_core.js` 两套实现。
+- 本轮实证：INTEG v5 的 `transitionMatchesState` 用严格相等，真实游戏运行时 `IN_CONCEAL_DISGUISE` 的 `{"lt":3}` 增量规则永不触发，
+  而 9 个批准场景回放全过；L2 QA 在真实入口通过后才发现。SYS-001 的“+1→阈值溢出”同动作级联也仍靠提示词+回放兜底，
+  glm-5.4 连续两版写反规则顺序；新 HEAD 收敛硬闸随后挂起。
+- 人类需决策：抽出跨层共享 JS 运行时/生成绑定，让回放、INTEG 游戏运行时、L2 确定性门使用同一语义实现，并补场景驱动真实运行时的检查
+  （涉及 `scenario_runner.py`、`templates/`、`context.py`、`integ_runtime.py`、`level1.py`、`level2_qa.py`、`total_verify.py`）。
+
+### 8.5 P1 R-03 局部修复缺少“失败检查 → 文件/范围”结构化定位契约
+
+- `execution_plane/repair.py::localize_repair_scope` 只从失败文本用路径子串匹配；`SYS.L1.v1` 场景失败文本无文件路径 → `not_localized`，
+  直接升级整份重生成；SYS-001 v1/v2、SYS-002 v1 的修复审计均为 `authorized_files: []`；两次同指纹触发收敛硬闸 `WAITING_DISPOSITION`，
+  本轮靠官方 `operator retryround`（`approval_source` 留痕、升级 qwen4-max）解挂。
+- 人类需决策：在 `VerifyFinding`/L1 报告/`check_registry.py` 增加结构化失败文件/范围定位，`service.py` 透传、`repair.py` 消费，
+  并与收敛硬闸/运营反馈区分“无法修复”和“未能定位”。
+
+### 8.6 P1 模型路由与 roster 独立性
+
+- 本轮 glm-5.4 对 INTEG 大包两次 300s 超时；qwen4-max 对 SYS-001 首次返回 17k 字非 JSON 文本（重试后成功）；
+  为续跑将 system 生产者切到 `auto/qwen4-max`（备份 `.team/1221_roster_glm_before_switch.json`），
+  此时 system 生产者与 `total_qa` 同模型，只满足 `total_qa != merge` 与 producer/reviewer 跨家族，独立性弱于上一轮；
+  Studio 启动还在 HTTP 监听前同步调用架构规划 LLM（首次 start 90s 超时，约 2.5min 才就绪）。
+- 人类需决策：是否增加任务级模型熔断/同档替代与 JSON 解析护栏、把启动架构规划异步化、以及补 producer 与 total_qa 的独立性校验/roster 调整。

@@ -243,8 +243,8 @@ class TestTechEarlyCutoffIntegration(DirectMergerFixture):
 
         def revise(artifacts):
             entry = next(f for f in artifacts["TECH-001"]["files"]
-                         if f["path"].endswith("src/main.ts"))
-            _rewrite_file(artifacts["TECH-001"], "src/main.ts",
+                         if f["path"].endswith(("src/main.ts", "src/main.js")))
+            _rewrite_file(artifacts["TECH-001"], entry["path"],
                           (entry.get("text") or "") + "\n// revision note\n")
 
         revised = self.factory.build(BOOT, mutate=revise, version=2)
