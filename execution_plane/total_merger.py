@@ -355,6 +355,49 @@ def _backfill_exception_is_machine_failure(exc: BaseException) -> bool:
     return False
 
 
+_EVIDENCE_DRIFT_ERRORS = {
+    "verification_evidence.checks 与回执 verification_summary.checks 不一致",
+    "evidence_sha256 与 verification_evidence 摘要不一致",
+}
+
+
+def _delegated_evidence_ref_drift_only(
+    audit_errors: Any, delegated: Any, verification_evidence: Any,
+) -> bool:
+    """委托回执证据是否仅 evidence_ref 漂移（dirty 复验覆盖证据所致）。
+
+    旧批次 dirty 复验曾把新 verification_evidence 覆盖进回执而委托
+    回执不重签：checks 的 name/status 全同、全 PASS，仅 evidence_ref
+    （含本次运行摘要）变化，evidence_sha256 随之不一致。此形态下
+    回执的身份绑定（授权/候选/manifest/commit/tree）仍可全验，
+    且须有原生 release_receipt 全验兜底才可兼容（调用方保证）；
+    任一 check 增删、改名、状态变化或其它校验错误一律不兼容。
+    """
+    if not isinstance(audit_errors, (list, tuple)) or not audit_errors:
+        return False
+    if not set(audit_errors) <= _EVIDENCE_DRIFT_ERRORS:
+        return False
+    if not isinstance(delegated, dict) or not isinstance(verification_evidence, dict):
+        return False
+    summary_checks = ((delegated.get("verification_summary") or {}).get("checks")
+                      if isinstance(delegated.get("verification_summary"), dict) else None)
+    current_checks = verification_evidence.get("checks")
+    if not isinstance(summary_checks, list) or not isinstance(current_checks, list):
+        return False
+    if len(summary_checks) != len(current_checks) or not summary_checks:
+        return False
+    for old, new in zip(summary_checks, current_checks):
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            return False
+        if old.get("name") != new.get("name") or old.get("status") != "PASS" \
+                or new.get("status") != "PASS":
+            return False
+        if {k: v for k, v in old.items() if k != "evidence_ref"} != \
+                {k: v for k, v in new.items() if k != "evidence_ref"}:
+            return False
+    return True
+
+
 def qa_final_verdict(
     *, passed: bool, blocking_reasons: Sequence[str],
     release_gate_error: Optional[Dict[str, Any]] = None,
@@ -1998,9 +2041,19 @@ class TotalMerger:
             extra = dict(receipt.model_extra or {})
             # The original delegated audit receipt stays authoritative
             # for the original merge commit; reverify does not re-mint.
-            for key in ("merge_audit_receipt", "verification_evidence", "delegation", "release_receipt",
+            # verification_evidence 必须与原委托回执成对保留：新复验
+            # 证据覆盖它会使 evidence_sha256/checks 与回执不一致，
+            # QA-FINAL 回填核验整组误判不可核验（2026-12-21 现场）。
+            # 本次复验证据另存 reverified_verification_evidence。
+            original_extra = dict(original_receipt.model_extra or {}) if original_receipt else {}
+            if "verification_evidence" in original_extra:
+                if extra.get("verification_evidence") != original_extra["verification_evidence"]:
+                    extra["reverified_verification_evidence"] = extra.get("verification_evidence")
+                extra["verification_evidence"] = original_extra["verification_evidence"]
+                if "delegation_evidence_sha256" in original_extra:
+                    extra["delegation_evidence_sha256"] = original_extra["delegation_evidence_sha256"]
+            for key in ("merge_audit_receipt", "delegation", "release_receipt",
                         "backfill_original_authorization", "backfill_verification"):
-                original_extra = dict(original_receipt.model_extra or {}) if original_receipt else {}
                 if key in original_extra and key not in extra:
                     extra[key] = original_extra[key]
             if original_receipt and (extra.get("release_receipt") or {}).get("task_evidence_sha256"):
@@ -2289,7 +2342,7 @@ class TotalMerger:
                                        {"reason": "backfill_candidate_unverifiable", "candidate_commit": commit})
             original = row.get("receipt") or {}
             independent = original.get("release_receipt") or {}
-            if (independent.get("release_binding") == contract.identity
+            if (contract.binding_matches(independent.get("release_binding"))
                     and independent.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
                     and independent.get("task_evidence_sha256")):
                 continue
@@ -2375,6 +2428,15 @@ class TotalMerger:
                         and independent.get("integration_base") == row.get("integration_base")
                         and independent.get("receipt_sha256") == stable_json_sha256(
                             {k: v for k, v in independent.items() if k != "receipt_sha256"}))
+                if delegated_ok is False and native_ok and _delegated_evidence_ref_drift_only(
+                        audit.get("errors"), delegated, original.get("verification_evidence")) \
+                        and delegated.get("git_commit_sha") == commit \
+                        and delegated.get("git_tree_sha") == row["candidate_tree"] \
+                        and delegated.get("integration_base") == row.get("integration_base"):
+                    # 旧批次兼容：dirty 复验覆盖 verification_evidence
+                    # 致委托回执仅 evidence_ref 漂移；身份绑定全验 +
+                    # 原生回执全验兜底，不免核验（见 helper 说明）。
+                    delegated_ok = True
                 evidence = [ok for ok in (delegated_ok, native_ok) if ok is not None]
                 original_chain = bool(
                     graph_ok and scope_ok and v6_ok and evidence and all(evidence))
@@ -2576,14 +2638,31 @@ class TotalMerger:
             dispatch = (current_plan.get("dispatched") or {}).get(gid) or {}
             manifest = dispatch.get("manifest") or {}
             authorization = independent.get("authorization") or {}
-            if (gid not in approved_groups or not row.get("candidate_commit") or dispatch.get("rework_stop")
+            # audit_backfill 回执绑定原授权（重派单后与当前 manifest
+            # 必然不同）：以回填时核验过的 backfill_original_authorization
+            # 为准（verify_release_history 已校验一致），不要求等于
+            # 当前派单；原生回执仍须绑定当前 manifest。
+            if independent.get("origin") == "audit_backfill":
+                authorization_ok = bool(
+                    authorization
+                    and authorization == receipt.get("backfill_original_authorization"))
+            else:
+                authorization_ok = bool(
+                    manifest.get("authorization_id")
+                    and authorization.get("authorization_id") == manifest["authorization_id"]
+                    and authorization.get("manifest_sha256") == stable_json_sha256(manifest))
+            # 历史 rework_stop 已被 L2 TECH_ACCEPTED 当前包 supersede
+            # 时不阻断发布门（与 _completion_blockers 同口径，波69/79）。
+            _audit = ((dispatch.get("delivery") or {}).get("e8_audit") or {})
+            _accepted = (_audit.get("status") == "TECH_ACCEPTED"
+                         and _audit.get("package_sha256") == row["package_sha256"])
+            if (gid not in approved_groups or not row.get("candidate_commit")
+                    or (dispatch.get("rework_stop") and not _accepted)
                     or any(old.get("package_sha256") == row["package_sha256"]
                            for old in dispatch.get("revoked_deliveries") or [])
                     or independent.get("receipt_sha256") not in history["receipts"]
-                    or independent.get("release_binding") != contract.identity
-                    or not manifest.get("authorization_id")
-                    or authorization.get("authorization_id") != manifest["authorization_id"]
-                    or authorization.get("manifest_sha256") != stable_json_sha256(manifest)
+                    or not contract.binding_matches(independent.get("release_binding"))
+                    or not authorization_ok
                     or receipt.get("verification_mode") != "real"):
                 raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "组缺少绑定当前审批的有效合流回执。",
                                        {"reason": "active_candidate_receipt_invalid", "group_id": gid})
@@ -2608,7 +2687,13 @@ class TotalMerger:
                     manifest_sha256=v6.get("artifact_manifest_sha256"),
                     target_branch=v6["delegation"]["target_branch"],
                 )
-                if (not audit["valid"] or audit_receipt.get("git_commit_sha") != row["candidate_commit"]
+                drift_compat = (
+                    independent.get("origin") == "audit_backfill"
+                    and _delegated_evidence_ref_drift_only(
+                        audit.get("errors"), audit_receipt,
+                        receipt.get("verification_evidence")))
+                if ((not audit["valid"] and not drift_compat)
+                        or audit_receipt.get("git_commit_sha") != row["candidate_commit"]
                         or audit_receipt.get("git_tree_sha") != row["candidate_tree"]):
                     raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "委托合流回执无效。",
                                            {"reason": "delegated_receipt_invalid", "group_id": gid})

@@ -98,6 +98,7 @@ from se_contracts.write_scope import is_path_allowed
 from .integ_runtime import (
     GROUP_ID as INTEG_GROUP_ID,
     enrich_context as _enrich_integ_context,
+    existing_system_declarations as _integ_existing_declarations,
     is_integ_task,
     static_violations as _integ_static_violations,
     system_declarations_for as _integ_system_declarations,
@@ -1299,20 +1300,29 @@ def _verify_in_worktree(
                 "text": fp.read_text(encoding="utf-8", errors="replace")
                 if fp.is_file() else "",
             })
+        # workdir 是总工程 base + 候选落盘的合流树：声明加载只要求其中
+        # 真实存在的 *_system.json；handoff 有 SYS 需求但声明未生产/合流
+        # 时豁免并以 warnings 留痕（候选包本身禁写声明，不能按 landed 过滤）。
+        static_warnings: List[str] = []
         violations = _integ_static_violations(
             landed,
             system_declarations=_integ_system_declarations(session, bundle),
             engine=getattr(session.tech_profile, "engine_plugin_id", None),
+            existing_paths=_integ_existing_declarations(workdir),
+            warnings=static_warnings,
         )
         if violations:
             raise IntegrationError(
                 "E8_INTEG_RUNTIME_STATIC", "; ".join(violations[:5]),
-                {"violations": violations, "check_id": "INTEG.RUNTIME.STATIC"},
+                {"violations": violations, "warnings": static_warnings,
+                 "check_id": "INTEG.RUNTIME.STATIC"},
             )
         outcome.verification.append(
             {"check_id": "INTEG.RUNTIME.STATIC", "result": "PASS",
-             "detail": "联调静态门通过（必备文件/无骨架残留/入口引用/写域/集成测试真实声明）",
-             "evidence": {"files": sorted(imported_paths)}}
+             "detail": "联调静态门通过（必备文件/无骨架残留/入口引用/写域/集成测试真实声明）"
+             + ("；告警：" + "；".join(static_warnings) if static_warnings else ""),
+             "evidence": {"files": sorted(imported_paths),
+                          "warnings": static_warnings}}
         )
 
     # 4. BOOTSTRAP harness injection / production module binding + generated.

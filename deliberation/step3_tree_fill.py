@@ -1142,14 +1142,16 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
                 dedup_ev.append({"id": sym_e.id, "meaning": sym_e.meaning or sym_e.id})
         sys_item["emitted_event_ids"] = dedup_ev
 
-    # 跨表引用收口：非系统表仅保留已闭合声明的状态与事件引用，杜绝残留 IN_* 或幻觉符号
+    # 保留符合命名规则的未声明引用，交 Step 4 审计和补声明，避免混合表静默丢失绑定。
     for disc in ("narrative", "art", "audio"):
         for item in bucket_map[disc]:
             if seen_declared_states and "linked_state_ids" in item:
-                item["linked_state_ids"] = [x for x in item["linked_state_ids"] if x in seen_declared_states]
+                item["linked_state_ids"] = [x for x in item["linked_state_ids"] if x in seen_declared_states
+                                            or re.fullmatch(r"ST_[A-Z0-9_]+", str(x))]
             if seen_declared_events and "trigger_event_ids" in item:
                 item["trigger_event_ids"] = [
-                    x for x in item["trigger_event_ids"] if not str(x).startswith("IN_") and x in seen_declared_events
+                    x for x in item["trigger_event_ids"] if not str(x).startswith("IN_") and (
+                        x in seen_declared_events or re.fullmatch(r"EVT_[A-Z0-9_]+", str(x)))
                 ]
 
     all_gdd_ids = [m["gdd_id"] for m in gdd_modules]

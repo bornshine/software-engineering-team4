@@ -138,3 +138,32 @@ class ReleaseContract(BaseModel):
             "scenario_sha256": self.scenario_sha256,
             "contract_sha256": stable_json_sha256(self.model_dump(mode="json")),
         }
+
+    def binding_matches(self, binding) -> bool:
+        """回执 release_binding 是否绑定本契约（允许仅 approval 标签漂移）。
+
+        approval_id 是运营审批标签，不是契约实质：续跑脚本换批次标签
+        重生成契约时标签会变，contract_sha256 随之变，但计划/场景/组/
+        入口用例等实质字段不变，已合流回执不应因此失效（2026-12-22
+        batch2：5 组绑定旧标签、联调组绑定新标签，发布门误拒 TECH）。
+        放行条件可重算证明：把当前契约的 approval_id 换成回执标签后
+        重算 contract_sha256 必须与回执一致——这证明旧契约与当前契约
+        除标签外逐字段相同。任一实质字段不同（计划/场景/组/必需文件/
+        引擎/入口用例/可执行文件/audit_backfill/superseded 链）重算
+        必然不一致，仍拒绝，须走 audit_backfill 真复验重绑；伪造或
+        篡改的 binding（字段缺失/多余、摘要对不上）同样拒绝。
+        """
+        if not isinstance(binding, dict):
+            return False
+        if set(binding) != {"approval_id", "plan_sha256",
+                            "scenario_sha256", "contract_sha256"}:
+            return False
+        approval_id = binding.get("approval_id")
+        if not isinstance(approval_id, str) or not 1 <= len(approval_id) <= 128:
+            return False
+        if (binding.get("plan_sha256") != self.plan_sha256
+                or binding.get("scenario_sha256") != self.scenario_sha256):
+            return False
+        dump = self.model_dump(mode="json")
+        dump["approval_id"] = approval_id
+        return binding.get("contract_sha256") == stable_json_sha256(dump)

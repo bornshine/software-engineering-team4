@@ -57,6 +57,8 @@ def run_step4_audit(
     issues: List[AuditIssue] = []
     idx = 0
 
+    seen_refs = set()
+
     def _add(
         layer: str,
         code: str,
@@ -65,8 +67,13 @@ def run_step4_audit(
         *,
         severity: str = "BLOCKING",
         fix: str = "",
+        symbol: str = "",
     ) -> None:
         nonlocal idx
+        if symbol:
+            if (code, symbol) in seen_refs:
+                return
+            seen_refs.add((code, symbol))
         idx += 1
         issues.append(
             AuditIssue(
@@ -75,7 +82,7 @@ def run_step4_audit(
                 code=code,
                 severity=severity,  # type: ignore[arg-type]
                 target_tree_path=target,
-                message=msg,
+                message=msg, symbol=symbol,
                 suggested_fix=fix,
             )
         )
@@ -203,7 +210,7 @@ def run_step4_audit(
                         "4A_MECHANICAL",
                         "UNDECLARED_STATE_REF",
                         tpath,
-                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的状态，请先补上定义。",
+                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的状态，请先补上定义。", symbol=st_id,
                     )
             for ev_id in item.get("trigger_event_ids", []):
                 if ev_id not in declared_events:
@@ -212,7 +219,7 @@ def run_step4_audit(
                         "4A_MECHANICAL",
                         "UNDECLARED_EVENT_REF",
                         tpath,
-                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的事件，请先补上定义。",
+                        f"「{item.get('title') or item['req_id']}」引用了一个还没定义的事件，请先补上定义。", symbol=ev_id,
                     )
             for cid in item.get("canon_refs", []):
                 if cid not in canon_ids:
@@ -333,6 +340,7 @@ def run_step4_audit(
         tag="体检通过" if passed else "待修复",
     )
 
+    other_checks_ok = not any(i for i in blocking_issues if not i.symbol)
     mechanical_checks = {
         "linked_gdd_ref_integrity": linked_ref_ok,
         "gdd_bidirectional_na_closed": bidirectional_na_ok,
@@ -340,9 +348,9 @@ def run_step4_audit(
         "cross_table_state_event_closed": cross_table_ok,
         "no_placeholder_words_clean": no_placeholder_ok,
         "five_slots_complete": slots_ok,
-        "pacing_and_cognitive_load_audit": pacing_mech_ok and passed,
-        "understanding_echo_aligned": echo_present_ok and passed,
-        "feasibility_cold_reader_audit": passed,
+        "pacing_and_cognitive_load_audit": pacing_mech_ok and other_checks_ok,
+        "understanding_echo_aligned": echo_present_ok and other_checks_ok,
+        "feasibility_cold_reader_audit": other_checks_ok,
     }
 
     return Step4AuditReport(

@@ -31,6 +31,7 @@ from execution_plane.total_merger import (
     TotalMerger,
     _backfill_exception_is_machine_failure,
     _backfill_outcome_is_machine_failure,
+    _delegated_evidence_ref_drift_only,
 )
 from execution_plane.total_verify import approved_scenario_scope, ensure_bundle, ensure_session, ensure_task, head_tree, main_head, run_git
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
@@ -287,6 +288,25 @@ class ReleaseHistoryTest(unittest.TestCase):
         self.assertEqual(gate["approval_id"], self.contract.approval_id)
         self.assertNotEqual(boot["candidate_commit"], head)
 
+    def test_release_gate_tolerates_approval_label_drift_only(self):
+        # 续跑换批次标签重生成契约：approval_id 变、实质不变时，
+        # 已合流回执不得被发布门误拒（2026-12-22 batch2 TECH 现场）；
+        # 实质字段（入口用例）一变仍须拒绝，走 audit_backfill 重绑。
+        self._freeze_plan()
+        row, _ = self._commit_package("BOOT", "first")
+        head = row["candidate_commit"]
+        self.merger.release_contracts[0]["approval_id"] = "renamed-batch-approval"
+        _, gate = self.merger._release_gate(PROJECT, SPEC, self.git, head)
+        self.assertEqual(gate["approval_id"], "renamed-batch-approval")
+        drifted = json.loads(json.dumps(CASE))
+        drifted["steps"][0]["selector"] = "#other-state"
+        self.merger.release_contracts[0]["html_cases"] = [drifted]
+        with self.assertRaises(IntegrationError) as error:
+            self.merger._release_gate(PROJECT, SPEC, self.git, head)
+        self.assertEqual(error.exception.evidence["reason"],
+                         "active_candidate_receipt_invalid")
+        self.assertEqual(error.exception.evidence["group_id"], "BOOT")
+
     def test_accept_rejects_qa_without_real_entry_before_any_tag(self):
         self._freeze_plan()
         self._commit_package("BOOT", "first")
@@ -415,6 +435,91 @@ class ReleaseHistoryTest(unittest.TestCase):
         self.assertEqual(proof["origin"], "audit_backfill")
         self.assertEqual(proof["authorization"], old_auth)
         self.assertEqual(stored["receipt"]["backfill_original_authorization"], old_auth)
+
+    def test_audit_backfill_evidence_ref_drift_compat_and_tamper_rejected(self):
+        # dirty 复验覆盖 verification_evidence 致委托回执仅
+        # evidence_ref 漂移：身份绑定+原生回执全验时兼容；
+        # check 状态被篡改（非漂移）仍拒绝，不免核验。
+        session, bundle = self._freeze_plan()
+        row, sha = self._commit_package("BOOT", "first")
+        commit = row["candidate_commit"]
+        old_graph = "d" * 64
+        old_manifest = {"authorization_id": "old-authorization", "revision_seq": 1,
+                        "graph_sha256": old_graph}
+        old_auth = {**old_manifest, "manifest_sha256": stable_json_sha256(old_manifest)}
+        payload = row["payload"]
+        payload["session"] = session.model_dump(mode="json")
+        payload["bundle"] = bundle.model_dump(mode="json")
+        payload["group_entry"] = {
+            "group_id": "BOOT", "task_ids": ["TECH-BOOT"],
+            "release_authorization": old_auth,
+            "v6": {"authorization_id": "old-authorization", "revision_seq": 1,
+                   "artifact_manifest_sha256": old_auth["manifest_sha256"],
+                   "task_ids": ["TECH-BOOT"],
+                   "delegation": {"effective_mode": "delegated",
+                                  "target_branch": "new-SE"}},
+        }
+        checks = [{"name": "fixture-check", "status": "PASS",
+                   "evidence_ref": "total-verify:fixture:aaaa"}]
+        delegated = {
+            "schema_version": "merge-audit-receipt/v1",
+            "candidate_id": row["candidate_id"], "group_id": "BOOT",
+            "authorization_id": "old-authorization", "revision_seq": 1,
+            "integration_base": row["integration_base"],
+            "git_commit_sha": commit, "git_tree_sha": row["candidate_tree"],
+            "target_branch": "new-SE", "merged_by": "execution@local",
+            "merged_at": "2026-12-20T00:00:00Z", "task_ids": ["TECH-BOOT"],
+            "verification_summary": {"total": 1, "passed": 1, "failed": 0,
+                                     "skipped": 0, "checks": checks},
+            "evidence_sha256": stable_json_sha256({"checks": checks}),
+            "artifact_manifest_sha256": old_auth["manifest_sha256"],
+        }
+        native = dict(row["receipt"]["release_receipt"])
+        native["authorization"] = old_auth
+        native.pop("receipt_sha256", None)
+        native["receipt_sha256"] = stable_json_sha256(native)
+        self.plan["dispatched"] = {"BOOT": {"manifest": {
+            "authorization_id": "new-authorization", "revision_seq": 7,
+            "graph_sha256": self.plan["graph_sha256"]}}}
+        self.merger.release_contracts[0]["audit_backfill"] = {commit: "backfill-approval"}
+        self.merger.release_contracts[0]["superseded_plan_sha256s"] = [old_graph]
+        contract = self.merger._release_contract(PROJECT, SPEC)
+
+        def store_with(current_checks):
+            original = {"verification_mode": "real", "tree_files": {PATH: sha},
+                        "release_receipt": native,
+                        "merge_audit_receipt": delegated,
+                        "verification_evidence": {"checks": current_checks}}
+            self.merger.store.update_package(PROJECT, SPEC, "BOOT",
+                                             row["package_sha256"],
+                                             payload=payload, receipt=original)
+
+        # 篡改：check 状态改 FAIL——非漂移，拒绝。
+        store_with([{"name": "fixture-check", "status": "FAIL",
+                     "evidence_ref": "total-verify:fixture:bbbb"}])
+        with self.assertRaises(IntegrationError) as error:
+            self.merger._backfill_release_receipts(
+                PROJECT, SPEC, contract, session, bundle, {"model": "fixture"})
+        self.assertEqual(error.exception.evidence["reason"],
+                         "backfill_authorization_unverifiable")
+        # 仅 evidence_ref 漂移：兼容核验通过并复验重建。
+        store_with([{"name": "fixture-check", "status": "PASS",
+                     "evidence_ref": "total-verify:fixture:bbbb"}])
+        verified = SimpleNamespace(
+            verdict="TECH_ACCEPTED", verification_mode="real", candidate_commit=commit,
+            l1_reports={"TECH-BOOT": {"passed": True}},
+            l2_reports={"TECH-BOOT": {"decision": "PASS"}},
+            verification=[{"check_id": "fixture-recheck", "result": "PASS"}])
+        with patch("execution_plane.total_merger.verify_package",
+                   return_value=verified):
+            self.merger._backfill_release_receipts(
+                PROJECT, SPEC, contract, session, bundle, {"model": "fixture"})
+        stored = self.merger.store.get_package(PROJECT, SPEC, "BOOT", row["package_sha256"])
+        self.assertEqual(stored["receipt"]["release_receipt"]["origin"], "audit_backfill")
+        # helper 负例：check 增删不算漂移。
+        self.assertFalse(_delegated_evidence_ref_drift_only(
+            ["verification_evidence.checks 与回执 verification_summary.checks 不一致"],
+            delegated, {"checks": []}))
 
     def test_approved_plan_drift_or_unsupported_engine_is_rejected(self):
         self._commit_package("BOOT", "first")

@@ -540,6 +540,7 @@ class AuditIssue(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     issue_id: str
+    symbol: str = ""
     layer: Literal["4A_MECHANICAL", "4B_EXPERIENCE"]
     code: str
     severity: Literal["BLOCKING", "WARNING"] = "BLOCKING"

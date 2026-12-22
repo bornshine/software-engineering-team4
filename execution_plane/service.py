@@ -99,6 +99,7 @@ from .config import DISCIPLINES
 from .integ_runtime import (
     collect_reference as _collect_integ_reference,
     enrich_context as _enrich_integ_context,
+    existing_system_declarations as _integ_existing_declarations,
     integ_params as _integ_params,
     is_integ_task,
     plan_extension_added_groups,
@@ -1408,6 +1409,24 @@ class ExecutionService:
 
     def total_merger_available(self) -> bool:
         return self._get_total_merger() is not None
+
+    def _integ_existing_declaration_paths(self, session):
+        """总工程 head 真实存在的 *_system.json 清单；不可知返回 None。
+
+        联调静态门的声明加载要求只针对真实存在的声明：handoff 有 SYS
+        需求但声明从未生产/合流时（batch2 SYS-002），要求加载不存在的
+        文件会让 INTEG 永远无法通过。清单只能取总工程树——候选包禁写
+        *_system.json，按候选清单过滤会整门误放行。merger/repo 不可用
+        时返回 None，静态门保持旧口径全要求（fail-closed）。
+        """
+        merger = self._get_total_merger()
+        if merger is None:
+            return None
+        try:
+            repo = merger.repo_path(session.project_id, session.spec_version)
+        except Exception:
+            return None
+        return _integ_existing_declarations(repo)
 
     def release_plan(self, project_id, spec_version):
         with closing(self._connect()) as db:
@@ -6201,18 +6220,24 @@ class ExecutionService:
                 except Exception:
                     text = entry.get("text")
                 static_files.append({"path": entry["path"], "text": text})
+            static_warnings: list = []
             violations = _integ_static_violations(
                 static_files,
                 system_declarations=_integ_system_declarations(session, bundle),
                 engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                existing_paths=self._integ_existing_declaration_paths(session),
+                warnings=static_warnings,
             )
             checks.append({
                 "check_id": "INTEG.RUNTIME.STATIC.v1",
                 "result": "FAIL" if violations else "PASS",
                 "detail": "；".join(violations) if violations else
                 "联调静态门通过（必备文件/无残留/入口引用/写域/"
-                "集成测试真实声明，restore 重跑）",
-                "evidence": {"violations": violations},
+                "集成测试真实声明，restore 重跑）"
+                + ("；告警：" + "；".join(static_warnings)
+                   if static_warnings else ""),
+                "evidence": {"violations": violations,
+                             "warnings": static_warnings},
             })
         return checks
 
@@ -6617,16 +6642,22 @@ class ExecutionService:
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
         if is_integ_runtime:
             # 联调确定性静态门：必备入口文件、无骨架残留、index 引用、写域。
+            # 声明加载只要求总工程真实存在的声明（existing_paths），不存在
+            # 的 SYS 声明豁免并以 warnings 留痕，不静默。
+            static_warnings = []
             violations = _integ_static_violations(
                 files,
                 system_declarations=_integ_system_declarations(session, bundle),
                 engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                existing_paths=self._integ_existing_declaration_paths(session),
+                warnings=static_warnings,
             )
             checks.append({
                 "check_id": "INTEG.RUNTIME.STATIC.v1",
                 "result": "FAIL" if violations else "PASS",
-                "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
-                "evidence": {"violations": violations},
+                "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）"
+                + ("；告警：" + "；".join(static_warnings) if static_warnings else ""),
+                "evidence": {"violations": violations, "warnings": static_warnings},
             })
         # R-03：初始审查只跑一次；质量失败且显式启用受限修复策略时，在同一次
         # _produce、同一任务上下文内进入“受限修复回合”：只授权失败定位到的文件。
@@ -6807,16 +6838,21 @@ class ExecutionService:
                     "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in candidate_files],
                 }]
                 if is_integ_runtime:
+                    repair_warnings = []
                     repair_violations = _integ_static_violations(
                         candidate_files,
                         system_declarations=_integ_system_declarations(session, bundle),
                         engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                        existing_paths=self._integ_existing_declaration_paths(session),
+                        warnings=repair_warnings,
                     )
                     new_checks.append({
                         "check_id": "INTEG.RUNTIME.STATIC.v1",
                         "result": "FAIL" if repair_violations else "PASS",
-                        "detail": "；".join(repair_violations) if repair_violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
-                        "evidence": {"violations": repair_violations},
+                        "detail": "；".join(repair_violations) if repair_violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）"
+                        + ("；告警：" + "；".join(repair_warnings) if repair_warnings else ""),
+                        "evidence": {"violations": repair_violations,
+                                     "warnings": repair_warnings},
                     })
                 if reviewer and all(check["result"] == "PASS" for check in new_checks):
                     _run_review(candidate_files, candidate_declared, new_checks)

@@ -163,11 +163,11 @@ def _build_local_session_from_bundle(
     # INTEG-<module> 控制面节点保持原样（见 integ_runtime 模块说明）。
     production_ids = [tid for children in mod_children.values() for tid in children]
     if config.get("integration_owner") == "execution":
-        task = runtime_task(production_ids)
+        task = runtime_task(production_ids, engine=engine_plugin_id)
         tasks[task.task_id] = task
         integ_ids.append(task.task_id)
     elif production_ids:
-        integ_task = _build_integ_runtime_task(production_ids)
+        integ_task = _build_integ_runtime_task(production_ids, engine=engine_plugin_id)
         tasks[integ_task.task_id] = integ_task
     tasks["QA-FINAL"] = TaskRecord(
         task_id="QA-FINAL",

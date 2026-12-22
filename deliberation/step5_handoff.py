@@ -228,6 +228,15 @@ def freeze_handoff_bundle(
             ("requirements/system_requirements.yaml", "system_requirements", len(session.step3.reduced_requirements["system"]["stage_deliverables"])),
             ("memory/canon_registry.yaml", "canon_registry", len(session.canon_entries)),
         ]
+        if (latest_audit.fuse_tripped_for_human and not latest_audit.passed
+                and "[WAIVE_STEP4_SYMBOLS]" in (note or "")):
+            refs = sorted({(i.code, i.symbol) for i in latest_audit.issues
+                           if i.layer == "4A_MECHANICAL" and i.symbol and i.severity == "BLOCKING"})
+            if refs:
+                atomic_write_json(staging / "step4_waivers.json", {
+                    "approved_by": approved_by, "symbols": refs,
+                })
+                managed.append(("step4_waivers.json", "step4_waivers", len(refs)))
         if diff_ref:
             managed.append((diff_ref, "diff_summary", 1))
         for rel in adr_rel_paths:

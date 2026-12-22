@@ -38,6 +38,8 @@ QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-proto
 
 ### 2.1 编排器（L2）内置 Agent 与确定性子系统
 
+- 20261222 优化包本地验证：独立 QA 摘录预算关键文件（契约必备/运行时入口/声明测试/AC 点名，与 contract_grounding key_paths 同口径）按单文件硬上限（契约 24K、验收绑定按既有上限放大至 48K）优先全量摘录，剩余总预算（90K/验收绑定 150K，不变）水位均分非关键文件；关键文件超硬上限或总预算耗尽仍标 truncated 并按未证实拒绝，key_file_excerpt_status 与实际摘录同源（附 excerpt_chars/excerpt_limit）。此前按文件数均分使 game/src/main.gd（9166–9354 字节）被截断、INTEG 两波被拒（opt_wave7-15）。格式纠正仅传问题、缺失 AC 和已覆盖摘要，最多两轮，耗尽按 NO_VERDICT 处理。调用配置 max_tokens 默认 24576、上限 32768。L2 与共享接入校验仅对签批且纳入 handoff 哈希的 Step 4 符号豁免核对全量实际缺口，L2 warnings 记录符号和签批人。其他拦截器与 HARD 不变。
+
 > **维护要求**：每次修改编排器架构、Agent 角色/提示词/路由、门禁与验收策略、L2↔L3 协议或拓扑可视化并验证通过后，**必须同步更新本节与第 3 节现状**。
 
 L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`），当前仅内置 **2 个独立 LLM Agent 角色**（在 Studio「动态模型中心」独立槽位托管、可零重启热切换，严禁与 L3 生产模型混用），其余调度、建图、CPM、Git 沙箱与 L1 机械检查均为确定性 0-Token 引擎：
@@ -92,6 +94,16 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 审计记 `auto_approver`，不得冒充人工。
 
 ## 3. 当前状态（2026-12-21）
+
+- **20261222 优化包本地回归**（单测/夹具，无真实 API 发布证据）
+  - O1a/O7：Godot 脚本按组和错误码计波，同组连续两波 E8_L2_QA_MODEL_FAILED 返回 8。全链终局核对 RELEASED、real QA 资格、交付标签和同提交同树回执，缺证返回 9。dry-config 和 l1 单阶段成功不代表发布。
+  - O1b：见 §2.1。已验证缺 AC、格式错误、已有否决不得反转和预算分摊，真实模型截断改善待测。摘录预算后修（opt_wave7-15 INTEG 两波因 main.gd 摘录截断被拒）：关键文件优先全量（单文件硬上限 24K/验收绑定 48K）、剩余均分非关键、总预算不变，超硬上限仍 truncated 拒绝；定向测试 `KeyFileExcerptBudgetTests` 4 项（大关键+多小、超硬上限、入口未列必备、多关键耗尽总预算），相邻 test_l2_qa_contract_gate/test_acceptance_contract_v3/test_optimization_1222 共 38 项与 test_qa_grounding/test_review_excerpt_feedback/test_l2_l3_model_resilience 共 66 项通过（本地单测，未跑真实 API）。
+  - O4：两条 L3 镜像分支已传引擎，兼容构造器也按引擎取域。Godot/HTML 两种镜像的 INTEG-RUNTIME 写域摘要与 basis 一致。
+  - O2：归并保留合法未声明引用，Step 4 按种类和符号计数并补系统声明。熔断后须显式签批，冻结 note 使用 [WAIVE_STEP4_SYMBOLS]（脚本对应 --allow-step4-fuse-waiver），step4_waivers.json 纳入 manifest.files。未授权、篡改、多余缺口及其他检查失败仍阻断。
+  - tests/test_optimization_1222.py 10 项与相邻 91 项通过。另有 L1 HTTP 路由测试因沙箱拒绝创建套接字未验证。未跑全量、真实 API 或 Godot 发布。O3/O5/O6 未动。
+  - 联调声明加载门只要求总工程真实存在的 *_system.json（2026-12-22 batch2 SYS-002 无声明文件致 INTEG 永不过）：`integ_runtime.static_violations/system_declarations_for` 新增可选 `existing_paths`（None=清单不可知、旧口径全要求 fail-closed），不存在的推导声明豁免加载但进 warnings/日志留痕；service 三处取总合流 repo 清单、total_verify 取合流树、L2 QA 取工作区∪manifest，绝不按候选包清单过滤（禁写声明、会整门误放行）；声明存在未加载仍整包拒绝。定向测试 `IntegDeclarationExistenceTests` 7 项。
+  - 真实入口 finish 派发收敛（2026-12-22 batch2：main.gd 通用引擎只认 IN_BTN_PRESS/RELEASE、finish 无分支致 QA-FINAL real_entry_failed）：INTEG Godot AC/生产提示/审校新增 finish 别名硬规矩（`integ_runtime.GODOT_FINISH_RULE`，有无 SYS 都适用）——se_drive("finish") 须按声明模拟真实输入序列（press 多次达阈值再 release）经 transitions 到达 won，禁直写 se_state/ST_GAME_STATE="won"；静态门查运行时 .gd 有 finish 分支（测试内调用不算、main.gd 无全文不猜）+有声明时查直写 won，序列真达 won 仍由真实入口运行门判定。续跑脚本 QA-FINAL 打回后返工恢复：reject_total 置 release_rework_receipt 使 mutable=False、须 L2 重派新授权，波前先 recover_dispatch（sync+dispatch）再判 actionable，不再 STOP mutable=False；--restore-merged 对 QA-FINAL 打回组（本运行记账或 feedback 识别）禁 restore 缺陷旧版、走返工生产，误判 collateral 组仍可恢复。定向测试 `tests/test_finish_dispatch_rework.py` 10 项。
+  - 发布门 approval 标签漂移兼容（2026-12-22 batch2 6/6 合流后 QA-FINAL 前置误报 `active_candidate_receipt_invalid[TG-BOOTSTRAP-TECH]`）：续跑换 `SE_BATCH_LABEL` 使契约 `approval_id` 漂移（旧 `...-b2-20261222` vs 新 `...-one-click-door-godot-b2`），plan/scenario/实质字段不变，5 组旧回执绑定旧标签被误拒。`ReleaseContract.binding_matches` 仅当把当前契约 approval_id 换成回执标签后重算 `contract_sha256` 与回执一致（证明除标签外逐字段相同）才放行，发布门与 audit_backfill 跳过判断共用；任一实质字段漂移、伪造/篡改 binding 仍拒绝、须走 audit_backfill 真复验重绑。续跑脚本 approval_id 改按 project 稳定派生。定向测试 `tests/test_release_binding_label_drift.py` 4 项 + 发布门集成 1 项。
 
 - **病根修复本地评审**（`bornshine/root-causes-1221`，基于 `7d548b2`）：
 新增 v3 验收编译与溯源、签名 CCR 录入与待裁决、冻结数值接地模式、E1/E8 依据

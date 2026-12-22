@@ -6,7 +6,7 @@
 - 声明测试文件不在候选清单 / 在清单但盘上缺失 → FAIL；
 - 运行时入口未接线（index.html 未引 ./src/main.js）、集成测试内嵌自造声明 → FAIL；
 - 关键代码被摘录预算截断 → FAIL；
-- QA 缺失 contract_checks / 非布尔值 / 自述 false 却判 PASS → FAIL；
+- QA 缺失 contract_checks / 非布尔值 → NO_VERDICT，自述 false 却判 PASS → FAIL；
 - QA payload 必须带完整 candidate_files 与 contract_grounding 摘要；
 - SYS 任务仅声明旧骨架（无 transitions / 未覆盖本任务输入、状态、事件）→ FAIL，完整规则 → PASS。
 """
@@ -26,7 +26,7 @@ from se_contracts.level2_qa import (
     evaluate_l2_contract_grounding,
     run_level2_qa,
 )
-from se_contracts.schemas import Level1Report, TaskKind, TaskRecord
+from se_contracts.schemas import OrchestratorError, Level1Report, TaskKind, TaskRecord
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
@@ -293,18 +293,14 @@ class TestIntegRuntimeContractGate(_GateBase):
         self.assertEqual(
             evaluate_l2_contract_grounding(task, ctx, self.workdir, files)["violations"], []
         )
-        # (a) QA 判 PASS 但完全没有 contract_checks → 未证实，强制 FAIL。
-        rep = self._run_api(task, ctx, files, self._qa_pass())
-        self.assertEqual(rep.decision, "FAIL", rep.model_dump())
-        evidence = " ".join(f.evidence for f in rep.findings if f.result == "FAIL")
-        self.assertIn("contract_checks", evidence)
-        # (b) 非布尔值 → 未证实，强制 FAIL。
+        # 缺失或格式错误仅挂起，不判生产缺陷。明确 false 仍拒绝。
         bad = self._all_true()
         bad["requirement_landed"] = "true"
-        rep = self._run_api(task, ctx, files, self._qa_pass(checks=bad))
-        self.assertEqual(rep.decision, "FAIL", rep.model_dump())
-        evidence = " ".join(f.evidence for f in rep.findings if f.result == "FAIL")
-        self.assertIn("requirement_landed", evidence)
+        for response in (self._qa_pass(), self._qa_pass(checks=bad)):
+            with self.assertRaises(OrchestratorError) as failure:
+                self._run_api(task, ctx, files, response)
+            self.assertEqual(failure.exception.code, "ERR_L2_QA_MODEL_FAILED")
+            self.assertEqual(failure.exception.details["verdict"], "NO_VERDICT")
         # (c) QA 自述运行时入口未接线却判 PASS → 强制 FAIL。
         false_checks = self._all_true()
         false_checks["runtime_entry_wired"] = False
