@@ -169,9 +169,31 @@ class TestWriteScopeAndPrompt(unittest.TestCase):
             "if (!t || t.on_event !== undefined) throw new Error('decl');\n"
             "console.log(sys001, sys002);\n")
         ok = [
-            {"path": "game/src/main.js", "text": "export const systems = [];\n"},
+            {"path": "game/src/main.js",
+             "text": (
+                 "import { createRuntime } from './platform/rule_runtime.mjs';\n"
+                 "export { createRuntime };\n"
+                 "const btn = typeof document !== 'undefined' && document.querySelector"
+                 " ? document.querySelector('[data-testid=\"game-start\"]') : null;\n"
+                 "const stateNode = typeof document !== 'undefined' && document.querySelector"
+                 " ? document.querySelector('[data-testid=\"game-state\"]') : null;\n"
+                 "let progress = 0;\n"
+                 "export const systems = [];\n"
+                 "if (btn && stateNode) {\n"
+                 "  btn.addEventListener('click', () => {\n"
+                 "    progress += 1;\n"
+                 "    stateNode.dataset.gameState = progress >= 1 ? 'won' : 'playing';\n"
+                 "  });\n"
+                 "}\n"
+             )},
             {"path": "game/index.html",
-             "text": '<script type="module" src="./src/main.js"></script>'},
+             "text": (
+                 '<!doctype html><html><body>'
+                 '<button data-testid="game-start" type="button">开始</button>'
+                 '<output data-testid="game-state" data-game-state="playing"></output>'
+                 '<script type="module" src="./src/main.js"></script>'
+                 '</body></html>'
+             )},
             {"path": "game/tests/integration/runtime_integration.test.mjs",
              "text": load_real},
             {"path": "game/tests/integration/main_dom_smoke.test.mjs",

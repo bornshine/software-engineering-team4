@@ -16,14 +16,35 @@ from .state_owner import atomic_write_text
 
 __all__ = [
     "TEMPLATE_PATH",
+    "RULE_RUNTIME_TEMPLATE_PATH",
     "HARNESS_REL_PATH",
+    "HARNESS_RULE_RUNTIME_REL",
+    "PLATFORM_RULE_RUNTIME_REL",
     "CANONICAL_REPLAY_CMD",
     "inject_authoritative_replay_harness",
+    "inject_rule_runtime_assets",
 ]
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "scenario_replay.mjs"
+RULE_RUNTIME_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "rule_runtime.mjs"
 HARNESS_REL_PATH = "game/tools/scenario_replay.mjs"
+HARNESS_RULE_RUNTIME_REL = "game/tools/rule_runtime.mjs"
+PLATFORM_RULE_RUNTIME_REL = "game/src/platform/rule_runtime.mjs"
 CANONICAL_REPLAY_CMD = "node tools/scenario_replay.mjs {scenario_file}"
+
+
+def inject_rule_runtime_assets(workspace: Path) -> List[str]:
+    """把共享规则运行时落盘到回放器旁与平台受管路径（游戏运行时按相对路径导入）。"""
+    modified: List[str] = []
+    if not RULE_RUNTIME_TEMPLATE_PATH.is_file():
+        return modified
+    text = RULE_RUNTIME_TEMPLATE_PATH.read_text(encoding="utf-8")
+    for rel in (HARNESS_RULE_RUNTIME_REL, PLATFORM_RULE_RUNTIME_REL):
+        target = workspace / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, text)
+        modified.append(rel)
+    return modified
 
 
 def inject_authoritative_replay_harness(session: SessionState, workspace: Path) -> List[str]:
@@ -57,6 +78,7 @@ def inject_authoritative_replay_harness(session: SessionState, workspace: Path) 
     if not TEMPLATE_PATH.is_file():
         return modified
 
+    modified.extend(inject_rule_runtime_assets(workspace))
     target_harness = workspace / HARNESS_REL_PATH
     target_harness.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(target_harness, TEMPLATE_PATH.read_text(encoding="utf-8"))

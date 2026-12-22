@@ -64,6 +64,7 @@ _EVIDENCE_FAILURE_KEYS = (
     "unknown_idents",
     "scope_violations",
     "missing_paths",
+    "target_files",
 )
 _DETAILS_FAILURE_KEYS = (
     "hash_mismatches",
@@ -74,6 +75,7 @@ _DETAILS_FAILURE_KEYS = (
     "errors",
     "violations",
     "contract_errors",
+    "target_files",
 )
 
 #: 修复模型提示：只做授权文件的局部修复，回显基摘要，返回被改文件的完整新内容。
@@ -309,6 +311,41 @@ def _match_acceptance_criteria(blobs: list[str], acceptance_criteria) -> tuple[l
     return views, "all"
 
 
+def _structured_target_files(check: dict) -> list[str]:
+    """提取 T4 结构化失败定位（target_files），供局部修复优先消费。
+
+    支持 check["target_files"]、check["evidence"]["target_files"]、
+    evidence.details.target_files、evidence.details.sys_replay.target_files
+    与 SYS.SCENARIO.REPLAY 检查记录里的同名键。
+    """
+    found: list[str] = []
+
+    def add(value) -> None:
+        if isinstance(value, str):
+            norm = value.strip().replace("\\", "/").lstrip("./")
+            if norm and norm not in found:
+                found.append(norm)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                add(item)
+
+    add(check.get("target_files"))
+    evidence = check.get("evidence")
+    if isinstance(evidence, dict):
+        add(evidence.get("target_files"))
+        details = evidence.get("details")
+        if isinstance(details, dict):
+            add(details.get("target_files"))
+            sys_replay = details.get("sys_replay")
+            if isinstance(sys_replay, dict):
+                add(sys_replay.get("target_files"))
+    elif isinstance(evidence, list):
+        for item in evidence:
+            if isinstance(item, dict):
+                add(item.get("target_files"))
+    return found
+
+
 def localize_repair_scope(
     files: list[dict],
     checks: list[dict],
@@ -336,13 +373,22 @@ def localize_repair_scope(
         check_id = str(check.get("check_id") or "CHECK")
         blobs = _failure_blobs(check)
         all_blobs.extend(blobs)
-        hits = _match_paths(blobs, known_paths)
+        structured = _structured_target_files(check)
+        if structured:
+            # T4：结构化定位优先；仍严格限定为当前基版本已知且位于写域内的文件。
+            structured_set = set(structured)
+            hits = [path for path in known_paths if path in structured_set]
+        else:
+            hits = _match_paths(blobs, known_paths)
         reason = _check_reason_for_audit(check)
         failed_checks.append({"check_id": check_id, "reason": reason, "files": hits})
         if hits:
             authorized.update(hits)
         else:
-            unmatched_checks.append({"check_id": check_id, "reason": reason})
+            unmatched = {"check_id": check_id, "reason": reason}
+            if structured:
+                unmatched["structured_target_files"] = structured
+            unmatched_checks.append(unmatched)
     criteria, criteria_source = _match_acceptance_criteria(all_blobs, acceptance_criteria)
     base = {"failed_checks": failed_checks, "acceptance_criteria": criteria,
             "acceptance_criteria_source": criteria_source}

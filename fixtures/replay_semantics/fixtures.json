@@ -235,6 +235,87 @@
         "expect": {"final_state": {"value": 1}, "events_include": [], "events_exclude": []}
       },
       "expected": {"passed": false, "final_state": {"value": 0}, "emitted_events": []}
+    },
+    {
+      "id": "staged_ladder_advances_one_step_only",
+      "boundary": "staged_eval",
+      "before_alignment": {"engine": "python", "passed": false, "reason": "sequential evaluates 1->2 then 2->3 against mutated state in one action"},
+      "impl": {
+        "req_id": "SYS-001",
+        "eval_mode": "staged",
+        "inputs": ["IN_TICK"],
+        "states": ["level"],
+        "events": ["EVT_UP"],
+        "initial_state": {"level": 1},
+        "transitions": [
+          {"on_input": "IN_TICK", "when_state": {"level": 1}, "set_state": {"level": 2}, "emit_events": ["EVT_UP"]},
+          {"on_input": "IN_TICK", "when_state": {"level": 2}, "set_state": {"level": 3}, "emit_events": ["EVT_UP"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S10",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"level": 1},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_TICK"}]}],
+        "expect": {"final_state": {"level": 2}, "events_include": ["EVT_UP"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"level": 2}, "emitted_events": ["EVT_UP"]}
+    },
+    {
+      "id": "staged_post_overflow_rule_before_increment",
+      "boundary": "staged_eval",
+      "before_alignment": {"engine": "python", "passed": false, "reason": "sequential checks post threshold before the increment rule mutates value"},
+      "impl": {
+        "req_id": "SYS-001",
+        "eval_mode": "staged",
+        "inputs": ["IN_HIT"],
+        "states": ["value", "phase_state"],
+        "events": ["EVT_OVERFLOW"],
+        "initial_state": {"value": 2, "phase_state": "open"},
+        "transitions": [
+          {"phase": "post", "when_state": {"value": {"gte": 3}}, "set_state": {"phase_state": "closed"}, "emit_events": ["EVT_OVERFLOW"]},
+          {"on_input": "IN_HIT", "set_state": {"value": "+1"}, "clamp": {"value": [0, 5]}}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S11",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 2, "phase_state": "open"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_HIT"}]}],
+        "expect": {"final_state": {"value": 3, "phase_state": "closed"}, "events_include": ["EVT_OVERFLOW"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 3, "phase_state": "closed"}, "emitted_events": ["EVT_OVERFLOW"]}
+    },
+    {
+      "id": "staged_post_overflow_rule_after_increment",
+      "boundary": "staged_eval",
+      "before_alignment": {"engine": "python", "passed": true, "reason": "sequential happens to pass only when increment precedes the post rule; reversed order fails"},
+      "impl": {
+        "req_id": "SYS-001",
+        "eval_mode": "staged",
+        "inputs": ["IN_HIT"],
+        "states": ["value", "phase_state"],
+        "events": ["EVT_OVERFLOW"],
+        "initial_state": {"value": 2, "phase_state": "open"},
+        "transitions": [
+          {"on_input": "IN_HIT", "set_state": {"value": "+1"}, "clamp": {"value": [0, 5]}},
+          {"phase": "post", "when_state": {"value": {"gte": 3}}, "set_state": {"phase_state": "closed"}, "emit_events": ["EVT_OVERFLOW"]}
+        ]
+      },
+      "scenario": {
+        "schema_version": "scenario/v1",
+        "scenario_id": "SYS-001-S12",
+        "req_id": "SYS-001",
+        "covers": ["SYS-001-AC1"],
+        "initial_state": {"value": 2, "phase_state": "open"},
+        "steps": [{"frame": 1, "actions": [{"input": "IN_HIT"}]}],
+        "expect": {"final_state": {"value": 3, "phase_state": "closed"}, "events_include": ["EVT_OVERFLOW"], "events_exclude": []}
+      },
+      "expected": {"passed": true, "final_state": {"value": 3, "phase_state": "closed"}, "emitted_events": ["EVT_OVERFLOW"]}
     }
   ]
 }

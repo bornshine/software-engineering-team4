@@ -3,6 +3,7 @@
 import re
 from copy import deepcopy
 from decimal import Decimal
+from typing import Any, Dict, List, Optional
 from uuid import UUID, uuid4
 
 from .hashing import stable_json_sha256
@@ -50,14 +51,91 @@ _CHECK_HINTS = {
 }
 _TARGET_MEASUREMENT_CHECK_ID = "TARGET.RANGE.MEASUREMENT"
 _UNCOMPILED_REASON = "semantic_intent_no_deterministic_check"
+VERDICT_OWNER_DETERMINISTIC = "deterministic"
+VERDICT_OWNER_QA_RUBRIC = "qa_rubric"
+
+#: 可注册检验匹配器表（T4）：外部/插件可经 ``register_check_matcher`` 追加
+#: 自定义 ``task_kind -> check_id`` 匹配规则，不必改本文件硬编码。数值越小
+#: 优先级越高；同优先级按注册先后。内置规则按 ``_CHECK_HINTS`` 顺序注册
+#: 为 priority=100，向后兼容既有 statement 映射结果。
+_CHECK_MATCHER_REGISTRY: Dict[str, List[Dict[str, Any]]] = {}
+_CHECK_MATCHER_SEQ = 0
+
+
+def register_check_matcher(task_kind: str, check_id: str, matcher: Any, *, priority: int = 100) -> Dict[str, Any]:
+    """注册一个检验匹配器（regex 或 callable(statement)->bool）。
+
+    返回注册记录（含 task_kind/check_id/priority）；相同 (task_kind, check_id)
+    的重复注册按新条目生效（优先级更高或同优先级后来者覆盖）。无效输入抛 ValueError。
+    """
+    global _CHECK_MATCHER_SEQ
+    kind = str(task_kind or "").strip().upper()
+    cid = str(check_id or "").strip()
+    if not kind or not cid:
+        raise ValueError("register_check_matcher 需要非空 task_kind 与 check_id。")
+    if matcher is None:
+        raise ValueError("register_check_matcher 需要 matcher（regex 或 callable）。")
+    if isinstance(matcher, str):
+        matcher = re.compile(matcher, re.I)
+    if not (hasattr(matcher, "search") or callable(matcher)):
+        raise ValueError("matcher 必须是已编译/字符串 regex 或 callable(statement)->bool。")
+    try:
+        prio = int(priority)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("priority 必须为整数。") from exc
+    _CHECK_MATCHER_SEQ += 1
+    entry = {
+        "task_kind": kind,
+        "check_id": cid,
+        "matcher": matcher,
+        "priority": prio,
+        "order": _CHECK_MATCHER_SEQ,
+    }
+    _CHECK_MATCHER_REGISTRY.setdefault(kind, []).append(entry)
+    return {k: entry[k] for k in ("task_kind", "check_id", "priority")}
+
+
+def list_check_matchers(task_kind: Optional[str] = None) -> List[Dict[str, Any]]:
+    """列出已注册匹配器（按生效优先级排序）：[{task_kind, check_id, priority}]。"""
+    kinds = [str(task_kind).strip().upper()] if task_kind else sorted(_CHECK_MATCHER_REGISTRY)
+    out: List[Dict[str, Any]] = []
+    for kind in kinds:
+        entries = sorted(
+            _CHECK_MATCHER_REGISTRY.get(kind) or [],
+            key=lambda e: (e["priority"], e["order"]),
+        )
+        for entry in entries:
+            out.append({"task_kind": entry["task_kind"], "check_id": entry["check_id"],
+                        "priority": entry["priority"]})
+    return out
+
+
+def _matcher_matches(matcher: Any, statement: str) -> bool:
+    if hasattr(matcher, "search"):
+        return bool(matcher.search(statement))
+    try:
+        return bool(matcher(statement))
+    except Exception:
+        return False
+
+
+for _kind, _rules in _CHECK_HINTS.items():
+    for _check_id, _pattern in _rules:
+        register_check_matcher(_kind, _check_id, _pattern, priority=100)
 
 
 def resolve_check_id(task_kind, statement):
-    """Map an acceptance criterion to a real check-registry id (None when semantic only)."""
+    """Map an acceptance criterion to a real check-registry id (None when semantic only).
+
+    按注册表（内置 + 动态注册）优先级依次匹配；匹配逻辑不再硬编码 if/elif。
+    """
     kind = str(task_kind or "").upper()
-    for check_id, pattern in _CHECK_HINTS.get(kind, ()):
-        if pattern.search(str(statement or "")):
-            return check_id
+    text = str(statement or "")
+    entries = sorted(_CHECK_MATCHER_REGISTRY.get(kind) or [],
+                     key=lambda e: (e["priority"], e["order"]))
+    for entry in entries:
+        if _matcher_matches(entry["matcher"], text):
+            return entry["check_id"]
     return None
 
 
@@ -115,9 +193,20 @@ def _compile_execution_fields(*, kind, strength, statement, path, check_ref, bou
     uncompiled = bool(warnings)
     if strength == "TARGET" and uncompiled:
         measurement = {"kind": "uncompiled", "reason": warnings[0]}
+    # T4 裁决权归属：绑了确定性检查/批准回放/带明确 range 的 TARGET 条款
+    # 由确定性证据裁决（deterministic）；uncompiled/纯语义条款由独立 QA
+    # 按 rubric 语义评审（qa_rubric），两者绝不互相伪装覆盖。
+    if uncompiled:
+        verdict_owner = VERDICT_OWNER_QA_RUBRIC
+    elif path or (strength == "TARGET" and bounds is not None) or (
+            check_type == "deterministic" and bool(check_id)):
+        verdict_owner = VERDICT_OWNER_DETERMINISTIC
+    else:
+        verdict_owner = VERDICT_OWNER_QA_RUBRIC
     return {
         "check_type": check_type,
         "check_id": check_id,
+        "verdict_owner": verdict_owner,
         "thresholds": thresholds,
         "measurement": measurement,
         "evidence_spec": evidence_spec,

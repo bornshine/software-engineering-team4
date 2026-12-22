@@ -3332,6 +3332,51 @@ class OrchestratorEngine:
                         }
         return files
 
+    def _restore_seam_publish_kwargs(
+        self, session, bundle, plan, old_plan, state
+    ) -> Dict[str, Any]:
+        """T5: rebuild the seam-governance publish args for a G2 re-freeze.
+
+        G2 ``approve_scenarios`` re-publishes the plan; without carrying the
+        seam fields over, the frozen ``acceptance_basis`` silently loses
+        ``seam_contract`` / ``seam_checkpoints`` / ``trusted_seam_runner_digests``
+        and every downstream seam check fail-opens (AGENTS.md §8.2).  Recovery
+        order: previously frozen basis (byte-identical re-publish), the persisted
+        compiled contract in ``state["seam_acceptance_contract"]``, then a fresh
+        deterministic compile when the project is on the governed v3 basis.
+        Projects without seam governance return ``{}`` so the legacy publish
+        path keeps writing exactly the fields it wrote before.
+        """
+        basis = (old_plan or {}).get("acceptance") or {}
+        basis = basis.get("acceptance_basis") if isinstance(basis, dict) else None
+        if not isinstance(basis, dict):
+            basis = {}
+        seam_contract = basis.get("seam_contract")
+        seam_checkpoints = basis.get("seam_checkpoints")
+        trusted_digests = basis.get("trusted_seam_runner_digests")
+        if (seam_contract is not None or seam_checkpoints is not None
+                or trusted_digests is not None):
+            return {
+                "acceptance_contract": seam_contract,
+                "seam_checkpoints": seam_checkpoints,
+                "trusted_seam_runner_digests": trusted_digests,
+            }
+        contract = self._load_acceptance_contract(state if isinstance(state, dict) else {})
+        if contract is None:
+            gov_cfg = self._acceptance_governance_config()
+            if gov_cfg.get("new_project_basis_version") != GOVERNED_BASIS_SCHEMA_VERSION:
+                return {}
+            contract = compile_acceptance_contract(
+                session, bundle, plan["groups"],
+                architecture=self._get_architecture(
+                    session.project_id, session.spec_version),
+            )
+        return {
+            "acceptance_contract": contract.summary(),
+            "seam_checkpoints": [cp.model_dump(mode="json") for cp in contract.seam_checkpoints],
+            "trusted_seam_runner_digests": list(contract.trusted_seam_runner_digests),
+        }
+
     def _approve_scenarios(self, session, bundle, actor, note, manifest_sha256):
         state = self._load_e1_e8_state(session, bundle)
         plan = state["plan"]
@@ -3400,6 +3445,10 @@ class OrchestratorEngine:
                 "reason": "G2 场景冻结迁移重发布：保留验收契约变更链并追加 MIGRATION_REPUBLISH",
                 "at": approval["approved_at"],
             }
+        # T5: G2 重发布保留接缝治理字段（旧计划/已编译契约/新编译），
+        # 未启用接缝治理的项目不注入任何空字段。
+        seam_publish = self._restore_seam_publish_kwargs(
+            session, bundle, plan, old_plan, state)
         plan["published_plan"] = publish_plan(
             session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])}, bundle=bundle,
             check_config=check_config,
@@ -3407,7 +3456,8 @@ class OrchestratorEngine:
             compile_intent=compile_intent,
             envelope_policy=(self.config.get("envelope_policy") or {}).get(session.project_id),
             previous_contract=old_contract if compile_intent else None,
-            migration=migration)
+            migration=migration,
+            **seam_publish)
         published_now = plan["published_plan"]
         for rid, entry in pending_scenario:
             adj = entry.get("adjudication") or {}

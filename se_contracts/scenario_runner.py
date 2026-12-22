@@ -49,6 +49,11 @@ SCENARIO_AUTHOR_MAX_ATTEMPTS = 4
 SCENARIO_AUTHOR_MAX_FORMAT_REBUILDS = 2
 #: 权威回放器模板（E8 也会注入同一份）；真实通道在工作区缺少该脚本时据此补齐。
 AUTHORITATIVE_REPLAY_TEMPLATE = Path(__file__).resolve().parent / "templates" / "scenario_replay.mjs"
+RULE_RUNTIME_TEMPLATE = Path(__file__).resolve().parent / "templates" / "rule_runtime.mjs"
+#: 回放器旁（CLI 同目录）与游戏运行时（平台受管路径）各落一份同一共享规则运行时。
+HARNESS_RUNTIME_REL = "game/tools/rule_runtime.mjs"
+PLATFORM_RUNTIME_REL = "game/src/platform/rule_runtime.mjs"
+GODOT_RUNTIME_REL = "game/tools/rule_runtime.gd"
 _REPLAY_HARNESS_RE = re.compile(r"(?P<path>[^\s\"']*tools[/\\]scenario_replay\.mjs)")
 
 
@@ -268,6 +273,24 @@ def _uses_godot_replay(replay_cmd: str) -> bool:
     return bool(re.search(r"(?:^|\s)--script\s+res://tools/scenario_replay\.gd(?:\s|$)", replay_cmd or ""))
 
 
+def _write_rule_runtime_assets(workdir: Path, *, only_missing: bool = False) -> List[str]:
+    """落盘共享规则运行时（回放器旁 + 平台受管路径）；缺失模板时安全跳过。"""
+    written: List[str] = []
+    if not RULE_RUNTIME_TEMPLATE.is_file():
+        return written
+    text = RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8")
+    for rel in (HARNESS_RUNTIME_REL, PLATFORM_RUNTIME_REL):
+        target = workdir / rel
+        if only_missing and target.exists():
+            continue
+        if any(path.is_symlink() for path in (target, target.parent, target.parent.parent)):
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
+        written.append(rel)
+    return written
+
+
 def _write_godot_replay(workdir: Path, *, refresh: bool) -> Optional[str]:
     from importlib import import_module
 
@@ -277,9 +300,15 @@ def _write_godot_replay(workdir: Path, *, refresh: bool) -> Optional[str]:
         return None
     if not refresh and target.exists():
         return None
-    template = import_module("plugins.engines.godot4-2d.plugin").REPLAY_TEMPLATE
+    plugin = import_module("plugins.engines.godot4-2d.plugin")
+    template = plugin.REPLAY_TEMPLATE
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(template, encoding="utf-8", newline="\n")
+    runtime_rel = workdir / GODOT_RUNTIME_REL
+    runtime_src = getattr(plugin, "RULE_RUNTIME_TEMPLATE", "")
+    if runtime_src and (refresh or not runtime_rel.exists()):
+        runtime_rel.parent.mkdir(parents=True, exist_ok=True)
+        runtime_rel.write_text(runtime_src, encoding="utf-8", newline="\n")
     return rel
 
 
@@ -300,7 +329,32 @@ def refresh_authoritative_replay_harness(workdir: Path, replay_cmd: str = "") ->
     template_text = AUTHORITATIVE_REPLAY_TEMPLATE.read_text(encoding="utf-8")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(template_text, encoding="utf-8", newline="\n")
+    _write_rule_runtime_assets(workdir)
     return MANAGED_REPLAY_HARNESS_REL
+
+
+def _safe_stage_rule_runtime(workdir: Path, harness_rel: Optional[str] = None) -> None:
+    """回放沙箱补齐共享规则运行时（失败不改变判定口径，由命令自身报错）。
+
+    ``harness_rel`` 指向实际落盘的 ``scenario_replay.mjs``（可能是根级
+    ``tools/scenario_replay.mjs`` 而非 ``game/tools/...``）；共享运行时必须
+    放在它同目录（``import "./rule_runtime.mjs"`` 以脚本自身位置解析）。
+    """
+    try:
+        _write_rule_runtime_assets(workdir, only_missing=True)
+        if harness_rel:
+            rel_parts = [p for p in Path(harness_rel).as_posix().split("/") if p and p != "."]
+            if rel_parts and ".." not in rel_parts and ":" not in harness_rel:
+                sibling_rel = "/".join(rel_parts[:-1] + ["rule_runtime.mjs"])
+                sibling = workdir / sibling_rel
+                if (not sibling.exists() and RULE_RUNTIME_TEMPLATE.is_file()
+                        and not any(p.is_symlink() for p in (sibling, sibling.parent))):
+                    sibling.parent.mkdir(parents=True, exist_ok=True)
+                    sibling.write_text(
+                        RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8"),
+                        encoding="utf-8", newline="\n")
+    except OSError as exc:
+        logger.warning("共享规则运行时补齐失败: %s", exc)
 
 
 def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Optional[str]:
@@ -353,6 +407,7 @@ def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Option
         except OSError as exc:  # 补齐失败不改变判定口径，交给命令自身报错
             logger.warning("npm replay 沙箱回放器补齐失败 [%s]: %s", harness_path, exc)
             return None
+        _safe_stage_rule_runtime(workdir, MANAGED_REPLAY_HARNESS_REL)
         return MANAGED_REPLAY_HARNESS_REL
     rel = match.group("path").replace("\\", "/")
     while rel.startswith("./"):
@@ -374,7 +429,9 @@ def stage_authoritative_replay_harness(workdir: Path, replay_cmd: str) -> Option
         except OSError as exc:  # 补齐失败不改变判定口径，交给命令自身报错
             logger.warning("权威回放器补齐失败 [%s]: %s", target, exc)
             return None
-        return target.relative_to(workdir).as_posix()
+        staged_rel = target.relative_to(workdir).as_posix()
+        _safe_stage_rule_runtime(workdir, staged_rel)
+        return staged_rel
     return None
 
 
@@ -1324,6 +1381,78 @@ def _run_via_external_harness(
     return len(errors) == 0, errors, per_results, "\n".join(log_lines)
 
 
+def _rule_trigger_matches(rule: Dict[str, Any], act: Dict[str, Any]) -> bool:
+    """规则触发匹配：on_input/on_event 与可选 mode（action 未声明 mode 时不约束）。"""
+    if rule.get("on_input") and _canonical_input_id(rule.get("on_input")) != _canonical_input_id(act.get("input")):
+        return False
+    if rule.get("on_event") and rule.get("on_event") != act.get("inject_event"):
+        return False
+    if rule.get("mode") and act.get("mode") and rule.get("mode") != act.get("mode"):
+        return False
+    return True
+
+
+def _rule_is_post(rule: Dict[str, Any]) -> bool:
+    return str(rule.get("phase") or "").strip().lower() == "post"
+
+
+def _rule_has_trigger(rule: Dict[str, Any]) -> bool:
+    return bool(rule.get("on_input") or rule.get("on_event"))
+
+
+def _apply_generic_rule(
+    rule: Dict[str, Any],
+    *,
+    cond_state: Dict[str, Any],
+    state: Dict[str, Any],
+    rule_index: int,
+    diagnostics: List[Dict[str, Any]],
+    req_id: str,
+    frame_emitted: List[str],
+) -> None:
+    """when_state 在 cond_state 上求值；set_state 顺序合入 state（增量可累加）。"""
+    when_st = _as_rule_mapping(rule.get("when_state"))
+    if any(
+        not _when_state_condition_matches(
+            cond_state.get(k),
+            v,
+            key=str(k),
+            rule_index=rule_index,
+            diagnostics=diagnostics,
+            req_id=req_id,
+        )
+        for k, v in when_st.items()
+    ):
+        return
+    for k, expr in _as_rule_mapping(rule.get("set_state")).items():
+        if isinstance(expr, str) and (expr.startswith("+") or expr.startswith("-")):
+            cur = state.get(k)
+            if cur is None:
+                cur = 0
+            nxt = _numeric_delta(cur, expr)
+            if nxt is None:
+                # 非数值表达式（如 "+?" 或对象）按原样写入，交由场景断言暴露问题。
+                state[k] = expr
+                continue
+            bounds = _as_rule_mapping(rule.get("clamp")).get(k)
+            if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
+                lo = _comparable_number(bounds[0])
+                hi = _comparable_number(bounds[1])
+                if lo is not None and hi is not None:
+                    nxt = max(lo, min(hi, float(nxt)))
+                    if nxt.is_integer():
+                        nxt = int(nxt)
+            state[k] = nxt
+        else:
+            state[k] = expr
+    raw_emit = rule.get("emit_events")
+    emit_list = _as_string_list(raw_emit)
+    if not emit_list and rule.get("emit_event"):
+        emit_list = _as_string_list(rule["emit_event"])
+    for ev in emit_list:
+        frame_emitted.append(str(ev))
+
+
 def _apply_generic_transition_rules(
     sc: ScenarioSpec,
     transitions: List[Dict[str, Any]],
@@ -1332,6 +1461,7 @@ def _apply_generic_transition_rules(
     diagnostics: Optional[List[Dict[str, Any]]] = None,
     initial_state_defaults: Optional[Dict[str, Any]] = None,
     frame_policy: Optional[Dict[str, Any]] = None,
+    eval_mode: str = "",
 ) -> Tuple[Dict[str, Any], List[str]]:
     """
     通用数据驱动状态迁移解释器：支持任意 2D 游戏在 sys-*_system.json 中声明 transitions 规则表，
@@ -1339,8 +1469,20 @@ def _apply_generic_transition_rules(
 
     证据语义：`inject_event` 只是输入刺激（用于匹配规则的 on_event），绝不进入 emitted；
     emitted 只包含实现规则 `emit_events`/`emit_event` 真正产生的事件。
+
+    ``eval_mode``（顶字段，缺省 sequential）：
+    - sequential：按数组顺序逐条判定，when_state 读当前状态（历史语义，100% 兼容旧夹具）；
+    - staged：两阶段求值。阶段 1 仅评估带 on_input/on_event 且 phase != "post" 的规则，
+      when_state 全部基于本动作开始前的快照；阶段 2 基于更新后的状态评估 phase == "post"
+      或（on_input 与 on_event 均为空）的阈值/不变量规则，消除分档级联与顺序依赖。
     """
     diagnostics = diagnostics if diagnostics is not None else []
+    mode_text = str(eval_mode or "").strip().lower()
+    if mode_text not in ("", "sequential", "staged"):
+        diagnostics.append(
+            {"reason": "unknown_eval_mode", "req_id": req_id, "value": str(eval_mode)}
+        )
+    staged = mode_text == "staged"
     # 系统 initial_state 是状态默认值，场景 initial_state 仅覆盖其声明的字段；
     # 否则 when_state 引用内部状态（如锁标记）时永远读不到默认值而失配。
     state = {**(initial_state_defaults or {}), **dict(sc.initial_state)}
@@ -1354,6 +1496,27 @@ def _apply_generic_transition_rules(
         {str(ev) for ev in raw_suppressed if isinstance(ev, str) and ev}
         if isinstance(raw_suppressed, (list, tuple, set)) else set()
     )
+
+    def _flow(rules: List[Any], act: Dict[str, Any], cond_state: Dict[str, Any],
+              frame_emitted: List[str]) -> None:
+        nonlocal rule_index
+        for rule in rules:
+            rule_index += 1
+            # 模型可能把规则写成字符串/列表：非对象规则直接忽略，不让确定性检查崩。
+            if not isinstance(rule, dict):
+                continue
+            if not _rule_trigger_matches(rule, act):
+                continue
+            _apply_generic_rule(
+                rule,
+                cond_state=cond_state,
+                state=state,
+                rule_index=rule_index,
+                diagnostics=diagnostics,
+                req_id=req_id,
+                frame_emitted=frame_emitted,
+            )
+
     for step in sc.steps:
         frame_emitted: List[str] = []
         for act in step.actions:
@@ -1368,61 +1531,21 @@ def _apply_generic_transition_rules(
                 else:
                     diagnostics.append({"reason": "load_unknown_slot", "slot": act_slot})
                 continue
-            act_input = act.get("input")
-            act_event = act.get("inject_event")
-            for rule in transitions:
-                rule_index += 1
-                # 模型可能把规则写成字符串/列表：非对象规则直接忽略，不让确定性检查崩。
-                if not isinstance(rule, dict):
-                    continue
-                if rule.get("on_input") and _canonical_input_id(rule.get("on_input")) != _canonical_input_id(act_input):
-                    continue
-                if rule.get("on_event") and rule.get("on_event") != act_event:
-                    continue
-                # action 未声明 mode 时不约束规则；双方都声明时才要求一致。
-                if rule.get("mode") and act.get("mode") and rule.get("mode") != act.get("mode"):
-                    continue
-                # 检查前置条件 when_state
-                when_st = _as_rule_mapping(rule.get("when_state"))
-                if any(
-                    not _when_state_condition_matches(
-                        state.get(k),
-                        v,
-                        key=str(k),
-                        rule_index=rule_index,
-                        diagnostics=diagnostics,
-                        req_id=req_id,
-                    )
-                    for k, v in when_st.items()
-                ):
-                    continue
-                for k, expr in _as_rule_mapping(rule.get("set_state")).items():
-                    if isinstance(expr, str) and (expr.startswith("+") or expr.startswith("-")):
-                        cur = state.get(k)
-                        if cur is None:
-                            cur = 0
-                        nxt = _numeric_delta(cur, expr)
-                        if nxt is None:
-                            # 非数值表达式（如 "+?" 或对象）按原样写入，交由场景断言暴露问题。
-                            state[k] = expr
-                            continue
-                        bounds = _as_rule_mapping(rule.get("clamp")).get(k)
-                        if isinstance(bounds, (list, tuple)) and len(bounds) == 2:
-                            lo = _comparable_number(bounds[0])
-                            hi = _comparable_number(bounds[1])
-                            if lo is not None and hi is not None:
-                                nxt = max(lo, min(hi, float(nxt)))
-                                if nxt.is_integer():
-                                    nxt = int(nxt)
-                        state[k] = nxt
-                    else:
-                        state[k] = expr
-                raw_emit = rule.get("emit_events")
-                emit_list = _as_string_list(raw_emit)
-                if not emit_list and rule.get("emit_event"):
-                    emit_list = _as_string_list(rule["emit_event"])
-                for ev in emit_list:
-                    frame_emitted.append(str(ev))
+            if staged:
+                snapshot = dict(state)
+                _flow(
+                    [r for r in transitions
+                     if isinstance(r, dict) and not _rule_is_post(r) and _rule_has_trigger(r)],
+                    act, snapshot, frame_emitted,
+                )
+                post_snapshot = dict(state)
+                _flow(
+                    [r for r in transitions
+                     if isinstance(r, dict) and (_rule_is_post(r) or not _rule_has_trigger(r))],
+                    act, post_snapshot, frame_emitted,
+                )
+            else:
+                _flow(transitions, act, state, frame_emitted)
         suppress_frame = bool(break_event) and break_event in frame_emitted
         for ev in frame_emitted:
             if suppress_frame and ev in suppressed_on_break:
@@ -1674,6 +1797,7 @@ def run_scenarios_replay_with_evidence(
                 sc, declared_transitions, req_id=req_id, diagnostics=diagnostics,
                 initial_state_defaults=impl_initial_defaults,
                 frame_policy=impl_frame_policy,
+                eval_mode=str(impl_data.get("eval_mode") or ""),
             )
         else:
             state, emitted = _apply_builtin_demo_rules(sc)

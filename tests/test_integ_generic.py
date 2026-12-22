@@ -117,9 +117,19 @@ class TestGodotScopeAndStaticGate(unittest.TestCase):
          "text": '[gd_scene load_steps=2 format=3]\n'
                  '[ext_resource type="Script" path="res://src/main.gd" id="1"]\n'},
         {"path": "game/src/main.gd",
-         "text": ("extends Node2D\nvar se_state := \"playing\"\n"
-                  "func se_drive(action):\n"
-                  "\tif action == \"finish\":\n\t\t_drive_finish()\n")},
+         "text": (
+             "extends Node2D\n"
+             'const RuleRuntime = preload("res://tools/rule_runtime.gd")\n'
+             'var se_state: String = "playing"\n'
+             'var se_phase: String = "day1"\n'
+             "var _finish_ticks: int = 0\n"
+             "func _drive_finish() -> void:\n"
+             "\t_finish_ticks += 1\n"
+             '\tse_state = ("won" if _finish_ticks > 0 else "playing")\n'
+             "func se_drive(action: String) -> void:\n"
+             '\tif action == "finish":\n'
+             "\t\t_drive_finish()\n"
+         )},
         {"path": "game/scripts/runtime_core.gd", "text": "extends RefCounted\n"},
         {"path": "game/tests/integration/runtime_integration.gd",
          "text": "extends SceneTree\nfunc _init():\n\tquit(0)\n"},

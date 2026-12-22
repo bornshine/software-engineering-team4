@@ -19,6 +19,33 @@ STRENGTH_EVAL_SCHEMA = "contract-strength-eval/v1"
 _DETERMINISTIC_STATUSES = {"PASS", "FAIL"}
 _FINDING_FIELDS = ("ac_id", "result", "defect_type", "evidence", "requirement_quote",
                    "fix_hint", "suspect_upstream_task_id")
+VERDICT_OWNER_DETERMINISTIC = "deterministic"
+VERDICT_OWNER_QA_RUBRIC = "qa_rubric"
+
+
+def item_verdict_owner(item: Dict[str, Any]) -> str:
+    """判卷条款裁决权归属（T4）。
+
+    新契约显式带 ``verdict_owner``；旧契约 / 旧迁移链缺失该字段时按现有
+    ``check_type`` / ``uncompiled`` / ``measurement`` 推断，不改写旧字典。
+    """
+    if not isinstance(item, dict):
+        return VERDICT_OWNER_QA_RUBRIC
+    explicit = str(item.get("verdict_owner") or "").strip()
+    if explicit in (VERDICT_OWNER_DETERMINISTIC, VERDICT_OWNER_QA_RUBRIC):
+        return explicit
+    if item.get("uncompiled"):
+        return VERDICT_OWNER_QA_RUBRIC
+    check_type = str(item.get("check_type") or "")
+    if check_type in ("deterministic", "replay_scenario"):
+        return VERDICT_OWNER_DETERMINISTIC
+    strength = str(item.get("strength") or "").upper()
+    measurement = item.get("measurement") if isinstance(item.get("measurement"), dict) else {}
+    if strength == "TARGET" and (
+        _item_range(item) is not None or measurement.get("kind") == "numeric_range"
+    ):
+        return VERDICT_OWNER_DETERMINISTIC
+    return VERDICT_OWNER_QA_RUBRIC
 
 
 def _number(value: Any) -> Optional[float]:
@@ -184,6 +211,7 @@ def evaluate_contract_items(items: Any, evidence: Optional[Dict[str, Any]] = Non
         check_id = str(check_id) if check_id else None
         check_type = str(item.get("check_type") or "")
         uncompiled = bool(item.get("uncompiled"))
+        verdict_owner = item_verdict_owner(item)
         bounds = _item_range(item)
         status = "QA_RUBRIC"
         source = "qa_rubric"
@@ -191,7 +219,13 @@ def evaluate_contract_items(items: Any, evidence: Optional[Dict[str, Any]] = Non
         measured: Optional[float] = None
         range_payload = {"min": float(bounds["min"]), "max": float(bounds["max"])} if bounds else None
 
-        if strength == "TARGET":
+        if verdict_owner == VERDICT_OWNER_QA_RUBRIC:
+            # 语义/未编译条款完全由独立 QA 裁决，程序不做确定性伪覆盖。
+            if uncompiled:
+                status, source, detail = "UNCOMPILED", "uncompiled", str(item.get("uncompiled_reason") or "")
+            else:
+                status, source = "QA_RUBRIC", "qa_rubric"
+        elif strength == "TARGET":
             if bounds is not None:
                 measured, source = _lookup_measurement(item, index, check_id)
                 if measured is None:
@@ -236,8 +270,11 @@ def evaluate_contract_items(items: Any, evidence: Optional[Dict[str, Any]] = Non
         else:
             status, source = "QA_RUBRIC", "qa_rubric"
 
-        deterministic = status in _DETERMINISTIC_STATUSES and source in (
-            "numeric_range", "deterministic_check", "scenario_replay")
+        deterministic = (
+            verdict_owner == VERDICT_OWNER_DETERMINISTIC
+            and status in _DETERMINISTIC_STATUSES
+            and source in ("numeric_range", "deterministic_check", "scenario_replay")
+        )
         advisory = strength == "ADVISORY"
         advisory_failure = advisory and status == "FAIL"
         if advisory_failure:
@@ -246,6 +283,7 @@ def evaluate_contract_items(items: Any, evidence: Optional[Dict[str, Any]] = Non
         verdicts.append({
             "ac_id": ac_id, "source_ac_id": source_ac_id, "strength": strength,
             "check_id": check_id, "status": status, "source": source,
+            "verdict_owner": verdict_owner,
             "deterministic": deterministic, "blocking": blocking,
             "advisory": advisory, "advisory_failure": advisory_failure,
             "measured": measured, "range": range_payload,
@@ -336,10 +374,12 @@ def apply_contract_strength(
     original_fail_count = sum(1 for f in out_findings
                               if str(getattr(f, "result", "")) == "FAIL")
 
-    # 2) Apply deterministic verdicts per item.
+    # 2) Apply deterministic verdicts per item (仅 deterministic 归属条款).
     for verdict in evaluation["verdicts"]:
         ac_id = verdict["ac_id"]
         if not ac_id or verdict["strength"] == "ADVISORY":
+            continue
+        if verdict.get("verdict_owner") != VERDICT_OWNER_DETERMINISTIC:
             continue
         matching = [f for f in out_findings if str(getattr(f, "ac_id", "")) == ac_id]
         if verdict["deterministic"] and verdict["status"] == "FAIL":
@@ -353,6 +393,7 @@ def apply_contract_strength(
                         and str(getattr(finding, "result", "")) == "FAIL"):
                     overrides.append({
                         "ac_id": ac_id, "source": verdict["source"],
+                        "verdict_owner": verdict.get("verdict_owner"),
                         "deterministic_status": verdict["status"],
                         "qa_excerpt": str(getattr(finding, "evidence", ""))[:300],
                     })
@@ -406,6 +447,8 @@ def apply_contract_strength(
 
 
 def verdict_requires_qa(verdict: Dict[str, Any]) -> bool:
+    if verdict.get("verdict_owner") == VERDICT_OWNER_QA_RUBRIC:
+        return True
     return verdict["status"] in ("NO_MEASUREMENT", "NOT_RUN", "QA_RUBRIC", "UNCOMPILED")
 
 
@@ -415,7 +458,7 @@ def contract_strength_summary(result: Dict[str, Any]) -> Dict[str, Any]:
         "schema_version": result.get("schema_version"),
         "verdicts": [
             {key: v.get(key) for key in (
-                "ac_id", "source_ac_id", "strength", "check_id", "status", "source",
+                "ac_id", "source_ac_id", "strength", "check_id", "verdict_owner", "status", "source",
                 "deterministic", "blocking", "advisory_failure", "measured", "range",
                 "qa_results", "effective_result", "deterministic_overridden_qa", "detail")}
             for v in result.get("verdicts") or []

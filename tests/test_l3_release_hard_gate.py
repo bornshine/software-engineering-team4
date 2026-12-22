@@ -837,8 +837,29 @@ class TestGenericRuntimeStaticGate(unittest.TestCase):
             "console.log(a, b);\n"
         )
         files = [
-            {"path": "game/src/main.js", "text": "export const systems = [];\n"},
-            {"path": "game/index.html", "text": '<script type="module" src="./src/main.js"></script>'},
+            {"path": "game/src/main.js", "text": (
+                "import { createRuntime } from './platform/rule_runtime.mjs';\n"
+                "export { createRuntime };\n"
+                "export const systems = [];\n"
+                "const btn = typeof document !== 'undefined' && document.querySelector"
+                " ? document.querySelector('[data-testid=\"game-start\"]') : null;\n"
+                "const stateEl = typeof document !== 'undefined' && document.querySelector"
+                " ? document.querySelector('[data-testid=\"game-state\"]') : null;\n"
+                "let progress = 0;\n"
+                "if (btn && stateEl) {\n"
+                "  btn.addEventListener('click', () => {\n"
+                "    progress += 1;\n"
+                "    stateEl.dataset.gameState = progress >= 1 ? 'won' : 'playing';\n"
+                "  });\n"
+                "}\n"
+            )},
+            {"path": "game/index.html", "text": (
+                '<!doctype html><html><body>'
+                '<button data-testid="game-start" type="button">开始</button>'
+                '<output data-testid="game-state" data-game-state="playing"></output>'
+                '<script type="module" src="./src/main.js"></script>'
+                '</body></html>'
+            )},
             {"path": "game/tests/integration/runtime_integration.test.mjs", "text": test_text},
             {"path": "game/tests/integration/main_dom_smoke.test.mjs", "text": "console.log('ok');\n"},
         ]

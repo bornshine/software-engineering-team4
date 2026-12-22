@@ -29,6 +29,7 @@ BOUNDARIES = {
     "save_load",
     "frame_policy",
     "tautology_empty_transitions",
+    "staged_eval",
 }
 
 
@@ -119,6 +120,13 @@ def _load_replay_template():
     return module.REPLAY_TEMPLATE
 
 
+def _load_rule_runtime_template():
+    import importlib
+
+    module = importlib.import_module("plugins.engines.godot4-2d.plugin")
+    return module.RULE_RUNTIME_TEMPLATE
+
+
 def _run_godot_case(case, executable):
     with tempfile.TemporaryDirectory(prefix="replay_godot_") as tmp:
         root = Path(tmp)
@@ -129,6 +137,9 @@ def _run_godot_case(case, executable):
         scenario_path.write_text(json.dumps(case["scenario"], ensure_ascii=False), encoding="utf-8")
         harness = root / "replay.gd"
         harness.write_text(_load_replay_template(), encoding="utf-8")
+        runtime_path = root / "tools" / "rule_runtime.gd"
+        runtime_path.parent.mkdir(parents=True, exist_ok=True)
+        runtime_path.write_text(_load_rule_runtime_template(), encoding="utf-8")
         env = dict(os.environ)
         env["XDG_DATA_HOME"] = str(root / "xdg-data")
         env["XDG_CONFIG_HOME"] = str(root / "xdg-config")
@@ -178,6 +189,9 @@ class TestReplaySemanticsFixtures(unittest.TestCase):
 
     def test_godot_template_contains_all_five_boundary_rules(self) -> None:
         template = _load_replay_template()
+        runtime = _load_rule_runtime_template()
+        self.assertIn("rule_runtime.gd", template)
+        combined = template + "\n" + runtime
         for marker in (
             "_scenario_tautology_reason",
             "saved_states",
@@ -188,7 +202,10 @@ class TestReplaySemanticsFixtures(unittest.TestCase):
             "act_mode",
             "_canon_input",
         ):
-            self.assertIn(marker, template)
+            self.assertIn(marker, combined)
+        # T2：Godot 共享运行时同样支持 eval_mode=staged 两阶段求值。
+        for marker in ("eval_mode", "staged", "phase", "post"):
+            self.assertIn(marker, combined)
 
     def test_godot_engine_matches_fixtures_when_cli_available(self) -> None:
         executable = _find_godot()

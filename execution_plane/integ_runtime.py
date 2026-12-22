@@ -27,6 +27,10 @@ import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
+from se_contracts.entry_contract import (
+    check_godot_entry_contract,
+    check_html_entry_contract,
+)
 from se_contracts.schemas import TaskKind, TaskRecord
 from se_contracts.write_scope import is_path_allowed
 
@@ -50,9 +54,12 @@ WRITE_SCOPE: List[str] = [
 ]
 
 #: 禁写面（写域护栏之外的显式声明，提示与静态检查共用）。
+#: game/src/platform/ 是平台受管只读面（共享规则运行时由平台注入），联调只能 import 消费。
 FORBIDDEN_PATHS: List[str] = [
     "game/src/systems/",
     "game/src/generated/",
+    "game/src/platform/",
+    "game/tools/",
     "game/contracts/",
     "contracts/",
     "game/package.json",
@@ -109,7 +116,9 @@ ACCEPTANCE_CRITERIA: List[Dict[str, str]] = [
         "入口可加载：main.js 顶层 DOM 访问带 typeof document/window 环境"
         "守卫，Node 直接 import 不崩；必交付 game/tests/integration/"
         "main_dom_smoke.test.mjs，带 DOM 桩（document/window/canvas/"
-        "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝。")},
+        "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝；"
+        "并满足真实入口契约 real-entry/v1（game-start 按钮 + data-game-state "
+        "精确 5 值，业务阶段写 data-game-phase，点击驱动真实玩法推进到 won/lost）。")},
     {"ac_id": f"{TASK_ID}-AC4", "text": (
         "无骨架残留：全部产物文件不含 SKELETON、placeholder、占位、TODO、"
         "未实现字样，TECH 占位接线被真实联调逻辑替换。")},
@@ -148,6 +157,12 @@ PRODUCE_RULES = (
     "SYS-002 都在内）逐个注册进统一 systems 数组，同一共享状态按确定性顺序"
     "推进 inputs 与 inject_event（EVT_*）；初始值取契约/声明默认值，业务规则"
     "由声明 transitions 数据驱动，不在运行时重写 SYS 分支、不改声明本身。"
+    "规则求值必须 import 平台共享规则运行时 game/src/platform/rule_runtime.mjs "
+    "（如 `import { createRuntime } from '../platform/rule_runtime.mjs'`，"
+    "main.js 用 `./platform/rule_runtime.mjs`）：createRuntime(spec) 后 "
+    "init(overrideState) 与 step(state, action, dtMs = 0) 执行 transitions；"
+    "禁止在联调代码里手写 when_state 算子匹配器（eq/ne/lt/lte/gt/gte/in/mode/clamp）"
+    "或另一套顺序求值。game/src/platform/ 是平台受管只读文件，禁止产出/修改/删除。"
     "3. generated 反馈：加载 game/src/generated/ 的 narrative/art/audio "
     "索引与 modules_registry，状态/事件变化后按 binds/when 通用解析——"
     "when.state_condition{state_id,values}、when.event_trigger{event_id}、"
@@ -269,6 +284,8 @@ GODOT_REQUIRED_FILES: List[str] = [
 GODOT_FORBIDDEN_PATHS: List[str] = [
     "game/src/systems/",
     "game/src/generated/",
+    "game/src/platform/",
+    "game/tools/",
     "game/contracts/",
     "contracts/",
     "game/data/",
@@ -401,6 +418,11 @@ def guidance_note_for(params: Dict[str, Any]) -> str:
     )
 
 
+def integ_acceptance_criteria(params: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+    """联调验收条款入口（含真实入口契约 real-entry/v1 条款）。"""
+    return acceptance_criteria_for(params or {})
+
+
 def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
     """按项目实际需求推导的联调 AC（6 条，id 与旧口径一致）。"""
     sys_ids = list(params.get("system_req_ids") or [])
@@ -417,7 +439,11 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
         ac3 = (
             "入口可加载：game/scenes/main.tscn 为合法 [gd_scene]，"
             "game/src/main.gd 为实质 GDScript 入口（extends 节点类、"
-            "_ready 初始化联调接线），Godot 无头导入/冒烟不报错。")
+            "_ready 初始化联调接线），Godot 无头导入/冒烟不报错；"
+            "并满足真实入口契约 real-entry/v1：主场景根节点暴露 var se_state: String"
+            "（只允许精确取 ready/playing/paused/won/lost，禁止 :后缀，业务阶段写 "
+            "se_phase）与 func se_drive(action: String) -> void，驱动真实玩法推进到 "
+            "won/lost，禁止只翻状态造假。")
         ac6 = (
             "输入与路径正确：玩家输入经统一适配层转换为契约输入 "
             "{input: id, seq} 再推进共享状态，seq 单调递增且由状态推导；"
@@ -432,7 +458,13 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
             "入口可加载：main.js 顶层 DOM 访问带 typeof document/window 环境"
             "守卫，Node 直接 import 不崩；必交付 game/tests/integration/"
             "main_dom_smoke.test.mjs，带 DOM 桩（document/window/canvas/"
-            "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝。")
+            "fetch）冒烟 import 并初始化不抛错；漏交静态门整包拒绝；"
+            "并满足真实入口契约 real-entry/v1：game/index.html 含可点击 "
+            "<button data-testid=\"game-start\" type=\"button\"> 与 <output "
+            "data-testid=\"game-state\" data-game-state=\"playing\">，"
+            "data-game-state 只允许精确取 ready/playing/paused/won/lost"
+            "（禁止 :后缀，业务阶段写 data-game-phase），点击驱动真实核心玩法"
+            "推进到 won/lost（禁止空壳硬写终局字面量）。")
         ac6 = (
             "输入适配与路径正确：input_handler.poll() 的 [{id, seq}] 经适配层"
             "转换为 {input: id, seq} 再喂 contract_registry.processInput，seq "
@@ -497,6 +529,9 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "入口脚本；联调核心放 game/scripts/，场景放 game/scenes/。"
             "集成测试 game/tests/integration/runtime_integration.gd 为可无头"
             "运行的 GDScript（extends SceneTree 或等价入口，失败 quit(非零)）。"
+            "规则求值必须 preload(\"res://tools/rule_runtime.gd\") 并调用 "
+            "create_runtime(spec) / step(state, action, dt_ms = 0)，禁止自写 "
+            "when_state 算子匹配器；game/tools/ 是平台受管只读面。"
             + GODOT_FINISH_RULE)
     else:
         entry_rules = (
@@ -504,8 +539,12 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "game/src/modules/gdd-m01/），main.js 只做薄装配（取 DOM、fetch、"
             "绑事件、渲染），核心以依赖注入接收 systems 声明与 generated "
             "数据，浏览器与集成测试共用同一核心；顶层访问 document/window/"
-            "canvas 前加 typeof 守卫，Node import 全部产物不崩。集成测试必"
-            "交付 game/tests/integration/runtime_integration.test.mjs 与 "
+            "canvas 前加 typeof 守卫，Node import 全部产物不崩。规则求值必须 "
+            "import 平台共享规则运行时 game/src/platform/rule_runtime.mjs"
+            "（createRuntime(spec) 后 init/step(state, action, dtMs = 0)），"
+            "禁止手写 when_state 算子匹配器或另一套求值；game/src/platform/ 是"
+            "平台受管只读面，禁止产出/修改。集成测试必交付 "
+            "game/tests/integration/runtime_integration.test.mjs 与 "
             "main_dom_smoke.test.mjs（node 可直跑、无第三方包、禁 jsdom、禁 "
             "import.meta patch/globalThis.import 改写模块解析，不改 "
             "package.json；后者带 DOM 桩冒烟 import+初始化不抛错）。")
@@ -1076,6 +1115,92 @@ def system_declarations_for(
     return kept
 
 
+def _runtime_core_texts(file_list: List[Dict[str, Any]], *, godot: bool) -> List[tuple]:
+    """候选里带全文的联调运行时核心文件（不含集成测试）。"""
+    core: List[tuple] = []
+    for entry in file_list:
+        path = str(entry.get("path") or "")
+        text = entry.get("text")
+        if not isinstance(text, str):
+            continue
+        if "/tests/" in f"/{path}":
+            continue
+        if godot:
+            if path == "game/src/main.gd" or (
+                path.startswith("game/scripts/") and path.endswith(".gd")
+            ):
+                core.append((path, text))
+        else:
+            if path == "game/src/main.js" or (
+                path.startswith("game/src/modules/")
+                and path.endswith((".js", ".mjs", ".ts", ".tsx"))
+            ):
+                core.append((path, text))
+    return core
+
+
+def _rule_runtime_violations(
+    file_list: List[Dict[str, Any]],
+    declarations: Sequence[str],
+    *,
+    godot: bool,
+) -> List[str]:
+    """有 SYS 声明且候选含运行时核心时，必须引用平台共享 rule_runtime。"""
+    if not declarations:
+        return []
+    core = _runtime_core_texts(file_list, godot=godot)
+    if not core:
+        return []
+    combined = "\n".join(text for _, text in core)
+    if "rule_runtime" in combined:
+        return []
+    # 只有真正在代码里自行实现规则/算子求值（且未引用共享运行时）才判违规；
+    # 纯装配/空桩（历史夹具）不误报，由其它验收门判定实现是否落地。
+    import re as _re
+    if not _re.search(
+        r"when_state|whenState|applyTransitions|transitionMatches|matchWhenState|"
+        r"evalTransitions|whenStateConditionMatches",
+        combined,
+    ):
+        return []
+    shared = (
+        "res://tools/rule_runtime.gd（preload 后 create_runtime/step）"
+        if godot
+        else "game/src/platform/rule_runtime.mjs（import createRuntime 后 init/step）"
+    )
+    return [
+        "联调运行时代码未引用平台共享规则运行时 "
+        + shared
+        + "：禁止手写 when_state 算子匹配器或另一套求值（涉及 "
+        + "、".join(path for path, _ in core)
+        + "）"
+    ]
+
+
+def _entry_contract_violations(
+    file_list: List[Dict[str, Any]], *, godot: bool
+) -> List[str]:
+    """联调候选含入口文件全文时前移执行 real-entry/v1 严格静态预检。"""
+    texts = {
+        str(entry.get("path") or ""): str(entry.get("text"))
+        for entry in file_list
+        if isinstance(entry.get("text"), str) and entry.get("path")
+    }
+    if godot:
+        if "game/src/main.gd" not in texts:
+            return []
+        errors = check_godot_entry_contract(
+            texts, strict_exact_state=True, strict_anti_cheat=True
+        )
+    else:
+        if "game/index.html" not in texts:
+            return []
+        errors = check_html_entry_contract(
+            texts, strict_exact_state=True, strict_anti_cheat=True
+        )
+    return [f"真实入口契约 real-entry/v1 违规: {err}" for err in errors]
+
+
 def static_violations(
     files: Iterable[Dict[str, Any]],
     *,
@@ -1229,6 +1354,12 @@ def static_violations(
                             " 直赋）：有 SYS 声明时终局只能由 transitions 的 "
                             "set_state 经真实输入序列产生，禁止 finish 分支"
                             "直写 won 绕玩法，整包拒绝")
+    # 平台共享规则运行时引用门（T1）：有 SYS 声明且候选带运行时核心全文时，
+    # 必须 import/preload 共享 rule_runtime 执行 transitions，禁止各写一套。
+    violations.extend(_rule_runtime_violations(file_list, declarations, godot=godot))
+    # 真实入口契约静态预检前移（T3）：候选含入口文件全文时直接拦截缺 testid、
+    # 缺终局状态、拼 :后缀、空壳硬写终局等缺陷，不再拖到 QA-FINAL 才暴露。
+    violations.extend(_entry_contract_violations(file_list, godot=godot))
     return violations
 
 

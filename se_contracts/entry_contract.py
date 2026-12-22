@@ -51,7 +51,8 @@ from typing import Dict, List, Mapping, Union
 ENTRY_CONTRACT_VERSION = "real-entry/v1"
 
 #: 入口状态词表（HTML data-game-state 与 Godot se_state 共用）。
-#: 允许 ``playing:1`` 式后缀编码进度，冒号前必须是词表内状态。
+#: 新产物只允许精确取这 5 个值，禁止拼 ``:后缀``；业务阶段（如 day1/night）
+#: 统一另写 ``data-game-phase``（HTML）或 ``se_phase``（Godot）。
 ENTRY_STATES = ("ready", "playing", "paused", "won", "lost")
 ENTRY_INITIAL_STATE = "playing"
 ENTRY_TERMINAL_STATES = ("won", "lost")
@@ -59,19 +60,28 @@ ENTRY_TERMINAL_STATES = ("won", "lost")
 HTML_START_TESTID = "game-start"
 HTML_STATE_TESTID = "game-state"
 HTML_STATE_ATTRIBUTE = "data-game-state"
+HTML_PHASE_ATTRIBUTE = "data-game-phase"
 HTML_START_SELECTOR = f'[data-testid="{HTML_START_TESTID}"]'
 HTML_STATE_SELECTOR = f'[data-testid="{HTML_STATE_TESTID}"]'
 
 GODOT_STATE_MEMBER = "se_state"
 GODOT_STATE_GETTER = "se_get_state"
 GODOT_DRIVE_METHOD = "se_drive"
+GODOT_PHASE_MEMBER = "se_phase"
 
 
-def is_legal_entry_state(value: object) -> bool:
-    """状态值是否合法：词表内状态，可带 ``:`` 后缀（如 ``playing:1``）。"""
+def is_legal_entry_state(value: object, *, allow_suffix: bool = True) -> bool:
+    """状态值是否合法。
+
+    ``allow_suffix=True``（缺省）向后兼容历史测试与旧产物：允许
+    ``playing:1`` 式后缀（冒号前必须在词表内）；``allow_suffix=False``
+    要求精确等于 :data:`ENTRY_STATES` 之一（新产物与严格静态门口径）。
+    """
     if not isinstance(value, str) or not value:
         return False
-    return value.split(":", 1)[0] in ENTRY_STATES
+    if allow_suffix:
+        return value.split(":", 1)[0] in ENTRY_STATES
+    return value in ENTRY_STATES
 
 
 def default_html_cases() -> List[Dict[str, object]]:
@@ -110,14 +120,16 @@ def html_entry_contract_prompt() -> str:
         'type="button">开始</button>（真实可见、有尺寸、玩家可点，禁止隐藏或占位）'
         f'与状态节点 <output data-testid="{HTML_STATE_TESTID}" '
         f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"></output>；'
-        f"{HTML_STATE_ATTRIBUTE} 只能取 {'/'.join(ENTRY_STATES)}"
-        "（可带 :后缀如 playing:1），初始必须为 playing，每次状态变化必须同步更新"
-        "该属性（如 stateNode.dataset.gameState = nextState），到达终局时必须为 "
+        f"{HTML_STATE_ATTRIBUTE} 只允许精确取 {'/'.join(ENTRY_STATES)} 这 5 个值"
+        "（禁止拼接 :后缀），初始必须精确为 playing，每次状态变化必须同步更新"
+        "该属性（如 stateNode.dataset.gameState = nextState），到达终局时必须精确为 "
         f"{'/'.join(ENTRY_TERMINAL_STATES)}。"
-        f"严禁把 day/night 等业务阶段名直接写入 {HTML_STATE_ATTRIBUTE}："
-        "须映射为上述词表值（如 playing:day1），且首次渲染后仍须保持 playing "
-        "直到核心玩法真实推进到新状态。"
-        f"点击 {HTML_START_TESTID} 必须驱动真实核心玩法推进（禁止只翻状态造假）；"
+        f"严禁把 day/night 等业务阶段名或 :后缀直接写入 {HTML_STATE_ATTRIBUTE}："
+        f"业务阶段统一另写 {HTML_PHASE_ATTRIBUTE}（如 "
+        f'<output {HTML_PHASE_ATTRIBUTE}="day1">），{HTML_STATE_ATTRIBUTE} 只表达'
+        "上述精确状态；首次渲染后必须保持 playing 直到核心玩法真实推进到新状态。"
+        f"点击 {HTML_START_TESTID} 必须驱动真实核心玩法推进（禁止只翻状态造假，"
+        "禁止点击处理里不读状态/不调核心逻辑直接硬写终局字面量）；"
         "若核心玩法需多次点击推进，保持该按钮可重复点击并在每次点击后更新状态。"
         f"发布门将用真实浏览器点击 {HTML_START_SELECTOR} 并断言 "
         f"{HTML_STATE_SELECTOR} 的 {HTML_STATE_ATTRIBUTE} 由 playing 变为 won；"
@@ -130,10 +142,11 @@ def godot_entry_contract_prompt() -> str:
     return (
         f"【真实入口契约 {ENTRY_CONTRACT_VERSION}（发布硬门，缺一不可）】"
         "主场景根节点脚本必须暴露 var se_state: String（或 func se_get_state() -> String）"
-        f"作为当前可观测状态，取值只能为 {'/'.join(ENTRY_STATES)}"
-        "（可带 :后缀如 playing:1），初始必须为 playing，到达终局时必须为 "
-        f"{'/'.join(ENTRY_TERMINAL_STATES)}；并暴露 "
-        "func se_drive(action: String) -> void 执行命名核心交互，"
+        f"作为当前可观测状态，取值只允许精确为 {'/'.join(ENTRY_STATES)} 这 5 个值"
+        "（禁止拼接 :后缀），初始必须精确为 playing，到达终局时必须精确为 "
+        f"{'/'.join(ENTRY_TERMINAL_STATES)}；业务阶段（如 day1/night）统一另写 "
+        f"var se_phase: String（或 {GODOT_PHASE_MEMBER} 字段），禁止写入 se_state；"
+        "并暴露 func se_drive(action: String) -> void 执行命名核心交互，"
         "必须驱动真实玩法逻辑使 se_state 随之变化（禁止只翻状态变量造假）。"
         "发布门将无头导入工程、实例化主场景、逐步调用 se_drive 并断言 "
         "se_state 由 playing 变为 won；联调时不得删除或改名 se_state/se_drive。"
@@ -235,14 +248,90 @@ def _has_dynamic_state_setter(script: str) -> bool:
     )
 
 
-def check_html_entry_contract(source: SourceLike) -> List[str]:
+def _click_handler_bodies(script: str) -> List[str]:
+    """提取 addEventListener('click', ...) 回调的 {...} 函数体（轻量括号配对）。"""
+    bodies: List[str] = []
+    for match in re.finditer(r"addEventListener\(\s*[\"']click[\"']\s*,", script):
+        tail = script[match.end():]
+        brace = tail.find("{")
+        if brace == -1 or brace > 400:
+            continue
+        depth = 0
+        end = -1
+        for idx in range(brace, len(tail)):
+            if tail[idx] == "{":
+                depth += 1
+            elif tail[idx] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = idx
+                    break
+        if end > brace:
+            bodies.append(tail[brace + 1:end])
+    return bodies
+
+
+def _direct_terminal_shortcut(script: str) -> bool:
+    """检测“点击处理未读状态/未调核心、直接硬写 dataset.gameState='won'”的空壳造假。"""
+    direct_patterns = (
+        r"(?:[A-Za-z_$][\w$]*\s*\.\s*)?dataset\.gameState\s*=\s*"
+        r"[\"'`](?:won|lost)[\"'`]\s*;?",
+        r"(?:[A-Za-z_$][\w$]*\s*\.\s*)?setAttribute\(\s*[\"']data-game-state[\"']\s*,\s*"
+        r"[\"'`](?:won|lost)[\"'`]\s*\)\s*;?",
+    )
+    for body in _click_handler_bodies(script):
+        cleaned = re.sub(r"//[^\n]*|/\*.*?\*/", "", body, flags=re.S).strip()
+        if not cleaned:
+            continue
+        matched_any = False
+        remainder = cleaned
+        for pattern in direct_patterns:
+            remainder, count = re.subn(pattern, "", remainder)
+            if count:
+                matched_any = True
+        if matched_any and not remainder.strip(" ;\n\t{}"):
+            return True
+    return False
+
+
+def _godot_direct_terminal_shortcut(script: str) -> bool:
+    """检测 se_drive 函数体只直接写 se_state = "won"/"lost"（无真实逻辑）。"""
+    match = re.search(
+        r"(?ms)^\s*func\s+se_drive\s*\([^)]*\)[^:\n]*:\s*\n(.*?)(?=^\s*(?:static\s+)?func\s|\Z)",
+        script,
+    )
+    if not match:
+        return False
+    body_lines: List[str] = []
+    for line in match.group(1).splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if cleaned:
+            body_lines.append(cleaned)
+    if not body_lines:
+        return False
+    return all(
+        re.fullmatch(r"se_state\s*=\s*[\"'](?:won|lost)[\"']", line)
+        for line in body_lines
+    )
+
+
+def check_html_entry_contract(
+    source: SourceLike,
+    *,
+    strict_exact_state: bool = False,
+    strict_anti_cheat: bool = False,
+) -> List[str]:
     """确定性检查 HTML 产物是否满足真实入口契约；返回错误列表（空=通过）。
 
     ``source`` 可为 {路径: 文本} 映射，或 checkout 根 / game 目录。
     每条错误都点名缺哪个 testid/属性/状态值并给出修复写法。
+    ``strict_exact_state=True`` 启用新产物口径：``data-game-state`` 只允许
+    精确 5 值，拒绝 ``:后缀``，业务阶段另写 ``data-game-phase``。
+    ``strict_anti_cheat=True`` 额外拦截“点击处理直接硬写终局字面量”的空壳造假。
     """
     files = _collect_files(source)
     errors: List[str] = []
+    allow_suffix = not strict_exact_state
     html_files = {p: t for p, t in files.items()
                   if p.lower().endswith((".html", ".htm"))}
     script_files = {p: t for p, t in files.items()
@@ -302,10 +391,17 @@ def check_html_entry_contract(source: SourceLike) -> List[str]:
         r"data-game-state\s*=\s*[\"']([^\"']*)[\"']", html_all)
     assigned_values = _state_literal_assignments(script_all)
     for value in [*initial_values, *assigned_values]:
-        if not is_legal_entry_state(value):
-            errors.append(
-                f"{HTML_STATE_ATTRIBUTE} 状态值不合法：{value!r}，只能取 "
-                f"{'/'.join(ENTRY_STATES)}（可带 :后缀如 playing:1）。")
+        if not is_legal_entry_state(value, allow_suffix=allow_suffix):
+            if strict_exact_state:
+                errors.append(
+                    f"{HTML_STATE_ATTRIBUTE} 状态值不合法：{value!r}，新产物只允许精确取 "
+                    f"{'/'.join(ENTRY_STATES)}（禁止 :后缀）；业务阶段统一另写 "
+                    f"{HTML_PHASE_ATTRIBUTE} 属性（如 day1/night），不得写入 "
+                    f"{HTML_STATE_ATTRIBUTE}。")
+            else:
+                errors.append(
+                    f"{HTML_STATE_ATTRIBUTE} 状态值不合法：{value!r}，只能取 "
+                    f"{'/'.join(ENTRY_STATES)}（可带 :后缀如 playing:1）。")
     dynamic = _has_dynamic_state_setter(script_all)
     if not dynamic:
         errors.append(
@@ -313,22 +409,34 @@ def check_html_entry_contract(source: SourceLike) -> List[str]:
             "（如 stateNode.dataset.gameState = nextState），"
             f"终局写 {'/'.join(ENTRY_TERMINAL_STATES)}；静态属性过不了入口门。")
     literals = set(initial_values) | set(assigned_values)
-    playing_evidence = ENTRY_INITIAL_STATE in literals or (
-        dynamic and re.search(r"[\"'`]playing(?::[^\"'`]*)?[\"'`]", script_all))
+    if strict_exact_state:
+        playing_evidence = ENTRY_INITIAL_STATE in literals or (
+            dynamic and re.search(r"[\"'`]playing[\"'`]", script_all))
+    else:
+        playing_evidence = ENTRY_INITIAL_STATE in literals or (
+            dynamic and re.search(r"[\"'`]playing(?::[^\"'`]*)?[\"'`]", script_all))
     if not playing_evidence:
         errors.append(
             f"缺初始状态 {ENTRY_INITIAL_STATE!r}：状态节点初始 "
             f'{HTML_STATE_ATTRIBUTE}="{ENTRY_INITIAL_STATE}"，'
             "发布门点击前先断言该状态。")
-    terminal_evidence = any(
-        is_legal_entry_state(v) and v.split(":", 1)[0] in ENTRY_TERMINAL_STATES
-        for v in literals
-    ) or (dynamic and re.search(r"[\"'`](?:won|lost)[\"'`]", script_all))
+    if strict_exact_state:
+        terminal_evidence = any(v in ENTRY_TERMINAL_STATES for v in literals) or (
+            dynamic and re.search(r"[\"'`](?:won|lost)[\"'`]", script_all))
+    else:
+        terminal_evidence = any(
+            is_legal_entry_state(v) and v.split(":", 1)[0] in ENTRY_TERMINAL_STATES
+            for v in literals
+        ) or (dynamic and re.search(r"[\"'`](?:won|lost)(?::[^\"'`]*)?[\"'`]", script_all))
     if not terminal_evidence:
         errors.append(
             "缺终局状态 won/lost：核心玩法到达终局时脚本须把 "
             f"{HTML_STATE_ATTRIBUTE} 写为 won（或 lost），"
             "发布门以终局断言证明游戏可玩到结局。")
+    if strict_anti_cheat and _direct_terminal_shortcut(script_all):
+        errors.append(
+            "疑似空壳造假：game-start 点击处理未读取任何游戏状态/未调用核心逻辑，"
+            "直接硬写 dataset.gameState='won'/'lost'；点击必须驱动真实核心玩法推进。")
     return errors
 
 
@@ -446,14 +554,21 @@ def _gd_terminal_literal_evidence(code: str) -> bool:
         code))
 
 
-def check_godot_entry_contract(source: SourceLike) -> List[str]:
+def check_godot_entry_contract(
+    source: SourceLike,
+    *,
+    strict_exact_state: bool = False,
+    strict_anti_cheat: bool = False,
+) -> List[str]:
     """确定性检查 Godot 产物是否暴露 se_state/se_drive；返回错误列表。
 
     ``source`` 可为 {路径: 文本} 映射，或 checkout 根 / game 目录。
     只查契约面存在性与状态词表；根节点挂载与真实推进由无头入口门证明。
+    ``strict_exact_state=True`` 拒绝给 se_state 拼 ``:后缀``，业务阶段写 se_phase。
     """
     files = _collect_files(source)
     errors: List[str] = []
+    allow_suffix = not strict_exact_state
     gd_files = {p: t for p, t in files.items() if p.lower().endswith(".gd")}
     # tools/ 下是平台回放/单测工具，其中的 se_drive 字样不算游戏实现。
     game_gd = {p: t for p, t in gd_files.items()
@@ -486,11 +601,21 @@ def check_godot_entry_contract(source: SourceLike) -> List[str]:
         r"var\s+se_state\b[^=\n]*=\s*[\"']([^\"'\n]*)[\"']", script_all)
     assigned = re.findall(r"\bse_state\s*=\s*[\"']([^\"'\n]*)[\"']", script_all)
     for value in [*initial, *assigned]:
-        if not is_legal_entry_state(value):
-            errors.append(
-                f"se_state 状态值不合法：{value!r}，只能取 "
-                f"{'/'.join(ENTRY_STATES)}（可带 :后缀如 playing:1）。")
-    if has_state and not re.search(r"[\"'`]playing(?::[^\"'`]*)?[\"'`]", script_all):
+        if not is_legal_entry_state(value, allow_suffix=allow_suffix):
+            if strict_exact_state:
+                errors.append(
+                    f"se_state 状态值不合法：{value!r}，新产物只允许精确取 "
+                    f"{'/'.join(ENTRY_STATES)}（禁止 :后缀）；业务阶段统一另写 "
+                    f"{GODOT_PHASE_MEMBER}（var se_phase: String）。")
+            else:
+                errors.append(
+                    f"se_state 状态值不合法：{value!r}，只能取 "
+                    f"{'/'.join(ENTRY_STATES)}（可带 :后缀如 playing:1）。")
+    if strict_exact_state:
+        playing_pattern = r"[\"'`]playing[\"'`]"
+    else:
+        playing_pattern = r"[\"'`]playing(?::[^\"'`]*)?[\"'`]"
+    if has_state and not re.search(playing_pattern, script_all):
         errors.append(
             '缺初始状态 "playing"：se_state 初始必须为 "playing"，'
             "发布门驱动前先断言该状态。")
@@ -504,6 +629,10 @@ def check_godot_entry_contract(source: SourceLike) -> List[str]:
             '（或 "lost"；或 se_state 由 ST_GAME_STATE 派生且系统声明 '
             'set_state 含 {"ST_GAME_STATE": "won"}），'
             '发布门以终局断言证明游戏可玩到结局。')
+    if strict_anti_cheat and _godot_direct_terminal_shortcut(script_all):
+        errors.append(
+            "疑似空壳造假：se_drive 函数只直接写 se_state = \"won\"/\"lost\"，"
+            "未驱动真实核心玩法逻辑；须按输入/规则推进状态再更新 se_state。")
     return errors
 
 

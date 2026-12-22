@@ -1823,8 +1823,15 @@ def _apply_grounding_review(
     numeric_grounding_mode: Optional[str] = None,
     replay_passed: bool = False,
     scenarios_frozen: bool = False,
+    structured_verdict_acs: Optional[set] = None,
 ) -> Tuple[List[VerifyFinding], List[Dict[str, Any]], List[str]]:
-    """程序化复核 L2 QA 确定性指控，剔除无根据的 FAIL 依据，保留有根据的 FAIL。"""
+    """程序化复核 L2 QA 确定性指控，剔除无根据的 FAIL 依据，保留有根据的 FAIL。
+
+    ``structured_verdict_acs``（T4）：已存在结构化确定性 verdict 的 AC 不再
+    走 ``_refute_sys_contract_claim`` 过渡兜底——确定性门已拥有裁决权；该
+    反驳仅保留给无契约/无结构化 verdict 的历史批次。
+    """
+    exempt_acs = {str(a) for a in (structured_verdict_acs or set()) if a}
     known_paths = {_norm_rel_path(p) for p in changed_files if _norm_rel_path(p)}
     text_excerpts: Dict[str, Dict[str, Any]] = {}
     for item in excerpts or []:
@@ -1858,15 +1865,18 @@ def _apply_grounding_review(
         sys_facts = _sys_artifact_facts(text_excerpts, finding.ac_id)
         for clause in clauses:
             pkg_reason = _refute_package_script_claim(clause, package_entries, known_paths)
-            sys_reason = _refute_sys_contract_claim(
-                clause,
-                ac_id=finding.ac_id,
-                task_kind=task_kind,
-                facts=sys_facts,
-                numeric_grounding_mode=numeric_grounding_mode,
-                replay_passed=replay_passed,
-                scenarios_frozen=scenarios_frozen,
-            )
+            if str(finding.ac_id) in exempt_acs:
+                sys_reason = None
+            else:
+                sys_reason = _refute_sys_contract_claim(
+                    clause,
+                    ac_id=finding.ac_id,
+                    task_kind=task_kind,
+                    facts=sys_facts,
+                    numeric_grounding_mode=numeric_grounding_mode,
+                    replay_passed=replay_passed,
+                    scenarios_frozen=scenarios_frozen,
+                )
             if sys_reason:
                 _SYS_REBUTTAL_METRIC["triggered_clauses"] += 1
                 bucket = str(sys_reason)[:80]
@@ -1960,6 +1970,7 @@ def build_l2_review_messages(
     *,
     vision_enabled: bool = False,
     candidate_files: Optional[List[str]] = None,
+    contract_eval: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """构造带真实产出文件正文（及可选视觉预览图）的 L2 审阅消息体。
 
@@ -1984,6 +1995,44 @@ def build_l2_review_messages(
     contract_grounding = evaluate_l2_contract_grounding(
         task, ctx, workdir, manifest_files, excerpts=excerpts
     )
+    # T4：verdict_owner=deterministic 且实测 PASS 的条款在给 QA 的条款列表中
+    # 显式标记（确定性门已验真），防止 QA 就实现方式/口径再次误杀。
+    contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
+    if contract_eval is None and contract_items:
+        try:
+            contract_eval = evaluate_contract_items(
+                contract_items,
+                collect_contract_evidence(
+                    ctx, l1_report.details if isinstance(l1_report.details, dict) else None),
+            )
+        except Exception:
+            contract_eval = None
+    deterministic_verified = sorted({
+        str(v.get("ac_id") or "")
+        for v in (contract_eval or {}).get("verdicts") or []
+        if isinstance(v, dict)
+        and v.get("verdict_owner") == "deterministic"
+        and v.get("deterministic")
+        and v.get("status") == "PASS"
+        and v.get("ac_id")
+    })
+    annotated_items: Optional[List[Any]] = None
+    qa_deterministic_marker = (
+        "[已由确定性门验真 PASS，禁止就实现方式/口径再判 FAIL，仅允许举证明确作弊或与契约直接矛盾]"
+    )
+    if deterministic_verified and contract_items:
+        verified_set = set(deterministic_verified)
+        annotated_items = []
+        for item in contract_items:
+            if isinstance(item, dict) and str(item.get("ac_id") or "") in verified_set:
+                annotated_items.append({
+                    **item,
+                    "deterministic_verified": "PASS",
+                    "verdict_owner": "deterministic",
+                    "qa_marker": qa_deterministic_marker,
+                })
+            else:
+                annotated_items.append(item)
     payload_obj: Dict[str, Any] = {
         "task_id": task.task_id,
         "task_kind": task.kind.value,
@@ -2002,6 +2051,10 @@ def build_l2_review_messages(
         "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
     }
+    if annotated_items is not None:
+        payload_obj["acceptance_items"] = annotated_items
+    if deterministic_verified:
+        payload_obj["deterministic_verified_acs"] = list(deterministic_verified)
     tech_guidance = BOOTSTRAP_SKELETON_REVIEW_NOTE if is_bootstrap_tech else ""
     if is_bootstrap_tech and "game/project.godot" in manifest_files:
         tech_guidance += (
@@ -2053,6 +2106,12 @@ def build_l2_review_messages(
                 "ADVISORY 未通过只记 advisory finding，不阻塞通过；uncompiled=true 的条款为语义评审项。"
                 "确定性检查/回放/数值证据优先于 QA 自述，冲突时以确定性证据为准。"
             )
+            if deterministic_verified:
+                contract_guidance += (
+                    "以下条款已由确定性门验真 PASS（acceptance_items 中 deterministic_verified=PASS 且带 qa_marker 标注，"
+                    "verdict_owner=deterministic）：" + "、".join(deterministic_verified)
+                    + "。" + qa_deterministic_marker
+                )
         if task.kind == TaskKind.SYS:
             contract_guidance += (
                 "SYS 声明式系统允许在 *_system.json 的 initial_state 中声明非契约命名空间"
@@ -2289,7 +2348,7 @@ def run_level2_qa(
                 contract_items, findings, decision, evidence, finding_cls=VerifyFinding)
             findings, decision = strength_result["findings"], strength_result["decision"]
             notes += " [L2-4 contract strength] " + json.dumps(
-                contract_strength_summary(strength_result), ensure_ascii=False)[:1200]
+                contract_strength_summary(strength_result), ensure_ascii=False)[:2400]
         return Level2Report(
             decision=decision,  # type: ignore[arg-type]
             reviewer_model="mock-heterogeneous-qa",
@@ -2366,6 +2425,11 @@ def run_level2_qa(
              "files": [{k: v for k, v in item.items() if k != "content"}
                        for item in api_excerpts if item.get("path") in incomplete]},
         )
+    # T4：在组 QA 提示词前先算确定性契约判卷（verdict_owner / 确定性 PASS 标注）。
+    l1_details = l1_report.details if isinstance(l1_report.details, dict) else {}
+    contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
+    contract_evidence = collect_contract_evidence(ctx, l1_details) if contract_items else {}
+    contract_eval = evaluate_contract_items(contract_items, contract_evidence) if contract_items else None
     messages = build_l2_review_messages(
         task,
         ctx,
@@ -2374,6 +2438,7 @@ def run_level2_qa(
         effective_files,
         vision_enabled=vision_enabled,
         candidate_files=manifest_files,
+        contract_eval=contract_eval,
     )
 
     stream = cfg.get("stream") is True
@@ -2535,7 +2600,6 @@ def run_level2_qa(
     # SYS 契约口径反驳的确定性依据：数值接地模式与场景回放结果取 L1 报告
     # （与 level1 同一配置解析；L1 未记录模式时按环境默认 warn），场景是否
     # 批准冻结由调用方显式断言（默认 False，不凭空放行覆盖类指控）。
-    l1_details = l1_report.details if isinstance(l1_report.details, dict) else {}
     numeric_detail = l1_details.get("numeric_grounding")
     numeric_mode = (
         str(numeric_detail.get("mode") or "").strip().lower()
@@ -2556,6 +2620,14 @@ def run_level2_qa(
         and per_scenario
         and all(isinstance(item, dict) and item.get("passed") for item in per_scenario)
     )
+    deterministic_verdict_acs = {
+        str(v.get("ac_id") or "")
+        for v in (contract_eval or {}).get("verdicts") or []
+        if isinstance(v, dict)
+        and v.get("verdict_owner") == "deterministic"
+        and v.get("deterministic")
+        and v.get("ac_id")
+    }
     norm_findings, grounding_discarded, grounding_notes = _apply_grounding_review(
         norm_findings,
         excerpts=api_excerpts,
@@ -2564,6 +2636,7 @@ def run_level2_qa(
         numeric_grounding_mode=numeric_mode,
         replay_passed=replay_passed,
         scenarios_frozen=approved_scenarios_frozen,
+        structured_verdict_acs=deterministic_verdict_acs,
     )
     remaining_fail = any(f.result == "FAIL" for f in norm_findings)
     decision = "FAIL" if remaining_fail else decision_values
@@ -2573,9 +2646,6 @@ def run_level2_qa(
         grounding_override = True
     # L2-4：确定性契约预检 + 结构化 contract_checks 校验（仅真实 API 审阅；无
     # output_contract 的旧手写上下文 gate_active=False，保持旧行为）。
-    contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
-    contract_evidence = collect_contract_evidence(ctx, l1_details) if contract_items else {}
-    contract_eval = evaluate_contract_items(contract_items, contract_evidence) if contract_items else None
     _sys_facts = _sys_artifact_facts(
         {
             _norm_rel_path(e.get("path")): {
@@ -2617,7 +2687,7 @@ def run_level2_qa(
         decision, norm_findings = strength_result["decision"], strength_result["findings"]
         strength_notes = (
             "[L2-4 contract strength] "
-            + json.dumps(contract_strength_summary(strength_result), ensure_ascii=False)[:1800]
+            + json.dumps(contract_strength_summary(strength_result), ensure_ascii=False)[:3200]
         )
     notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
     if reviews:

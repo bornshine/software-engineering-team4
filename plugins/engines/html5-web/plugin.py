@@ -29,6 +29,7 @@ from se_contracts.state_owner import atomic_write_text
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REPLAY_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "scenario_replay.mjs"
+RULE_RUNTIME_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "rule_runtime.mjs"
 
 # 内嵌权威回放模板的兜底副本（正常仓库中直接读取 se_contracts/templates/scenario_replay.mjs）
 FALLBACK_REPLAY_TEMPLATE = r'''#!/usr/bin/env node
@@ -1074,6 +1075,15 @@ def _replay_template() -> str:
     return FALLBACK_REPLAY_TEMPLATE
 
 
+def _rule_runtime_template() -> str:
+    if RULE_RUNTIME_TEMPLATE_PATH.is_file():
+        try:
+            return RULE_RUNTIME_TEMPLATE_PATH.read_text(encoding="utf-8")
+        except Exception:
+            pass
+    return ""
+
+
 class HTML5WebPlugin(GameEnginePlugin):
     """HTML5 + 原生 JavaScript + Canvas 2D 执行层游戏引擎插件（零构建）。"""
 
@@ -1199,10 +1209,15 @@ class HTML5WebPlugin(GameEnginePlugin):
         # TECH 骨架可能写出大写系统路径；与内置 web-canvas-ts 共用同一小写归一化。
         modified.extend(normalize_system_skeleton_paths(workspace))
 
-        # 1. 注入权威 Node 场景回放器（与桌面/编排层共享 scenario/v1 协议）
+        # 1. 注入权威 Node 场景回放器与平台共享规则运行时（与桌面/编排层共享 scenario/v1 协议）
         replay_target = workspace / "game" / "tools" / "scenario_replay.mjs"
         atomic_write_text(replay_target, _replay_template())
         modified.append("game/tools/scenario_replay.mjs")
+        runtime_text = _rule_runtime_template()
+        if runtime_text:
+            for rel in ("game/tools/rule_runtime.mjs", "game/src/platform/rule_runtime.mjs"):
+                atomic_write_text(workspace / rel, runtime_text)
+                modified.append(rel)
 
         # 2. 注入无头构建/冒烟/性能/存读档/预览/本地静态服务器工具脚本
         for rel, content in TOOL_FILES.items():

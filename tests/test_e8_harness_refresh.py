@@ -40,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
 PROJECT = "xiyou-nverguo"
 TEMPLATE = ROOT / "se_contracts" / "templates" / "scenario_replay.mjs"
+RULE_RUNTIME_TEMPLATE = ROOT / "se_contracts" / "templates" / "rule_runtime.mjs"
 NODE = shutil.which("node.exe") or shutil.which("node") or ""
 STALE_HARNESS = (
     "#!/usr/bin/env node\n"
@@ -115,9 +116,12 @@ class TestRefreshHelper(unittest.TestCase):
             self.assertEqual(rel, "game/tools/scenario_replay.mjs")
             refreshed = harness.read_text(encoding="utf-8")
             self.assertEqual(refreshed, TEMPLATE.read_text(encoding="utf-8"))
-            self.assertIn("rule.mode && act.mode", refreshed)
-            self.assertIn("whenStateConditionMatches", refreshed)
-            self.assertIn('op === "eq"', refreshed)
+            runtime_text = (work / "game" / "tools" / "rule_runtime.mjs").read_text(encoding="utf-8")
+            self.assertEqual(runtime_text, RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8"))
+            combined = refreshed + "\n" + runtime_text
+            self.assertIn("rule.mode && action.mode", combined)
+            self.assertIn("whenStateConditionMatches", combined)
+            self.assertIn('op === "eq"', combined)
             self.assertEqual(sibling.read_text(encoding="utf-8"), "// keep me\n")
 
 
@@ -229,9 +233,14 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
         real_l1 = e8_receiver.run_level1_checks
 
         def _spy_l1(session_arg, bundle_arg, task_arg, manifest, workdir, changed, **kwargs):
+            wd = Path(workdir)
             observed.setdefault(
                 "harness_during_l1",
-                (Path(workdir) / "game" / "tools" / "scenario_replay.mjs").read_text(encoding="utf-8"),
+                (wd / "game" / "tools" / "scenario_replay.mjs").read_text(encoding="utf-8"),
+            )
+            observed.setdefault(
+                "rule_runtime_during_l1",
+                (wd / "game" / "tools" / "rule_runtime.mjs").read_text(encoding="utf-8"),
             )
             return real_l1(session_arg, bundle_arg, task_arg, manifest, workdir, changed, **kwargs)
 
@@ -253,9 +262,12 @@ class TestProductionE8HarnessRefresh(unittest.TestCase):
         self.assertEqual(receipt["verdict"], "TECH_ACCEPTED", receipt)
         current_template = TEMPLATE.read_text(encoding="utf-8")
         self.assertEqual(observed.get("harness_during_l1"), current_template)
-        self.assertIn("rule.mode && act.mode", observed["harness_during_l1"])
-        self.assertIn("whenStateConditionMatches", observed["harness_during_l1"])
-        self.assertIn('op === "eq"', observed["harness_during_l1"])
+        runtime_template = RULE_RUNTIME_TEMPLATE.read_text(encoding="utf-8")
+        self.assertEqual(observed.get("rule_runtime_during_l1"), runtime_template)
+        self.assertIn('from "./rule_runtime.mjs"', observed["harness_during_l1"])
+        self.assertIn("rule.mode && action.mode", runtime_template)
+        self.assertIn("whenStateConditionMatches", runtime_template)
+        self.assertIn('op === "eq"', runtime_template)
 
         l1 = receipt["l1_reports"]["SYS-001"]
         self.assertTrue(l1["passed"], l1)

@@ -413,7 +413,9 @@ def run_level1_checks(
                 except Exception:
                     continue
                 if isinstance(doc, dict):
-                    cascade_findings.extend(find_cascade_ladder_rules(doc.get("transitions")))
+                    # eval_mode=staged 下分档规则基于动作前快照求值，不会级联穿透，不误报。
+                    if str(doc.get("eval_mode") or "").strip().lower() != "staged":
+                        cascade_findings.extend(find_cascade_ladder_rules(doc.get("transitions")))
         if cascade_findings:
             failed.extend(cascade_findings)
             details["cascade_ladder"] = cascade_findings
@@ -429,6 +431,14 @@ def run_level1_checks(
             replay_cmd=replay_cmd,
             is_mock_mode=(not use_external_replay),
         )
+        # T4：结构化失败定位——本 SYS 任务的声明文件路径随回放证据落盘，
+        # R-03 局部修复据此精准定位（不依赖失败文本里是否碰巧出现文件名）。
+        slug = str(task.req_id).lower()
+        sys_impl_rel = f"game/src/systems/{slug}/{slug}_system.json"
+        replay_target_files: List[str] = (
+            [sys_impl_rel] if (workdir / sys_impl_rel).is_file() else []
+        )
+        replay_ev["target_files"] = list(replay_target_files)
         tautology_errs = find_tautological_scenarios(scenarios)
         if tautology_errs:
             ok_replay = False
@@ -436,6 +446,11 @@ def run_level1_checks(
             replay_ev["tautology_errors"] = tautology_errs
             replay_ev["errors"] = [*tautology_errs, *(replay_ev.get("errors") or [])]
         if not ok_replay:
+            if replay_target_files:
+                replay_errs = [
+                    *replay_errs,
+                    "SYS 场景回放失败定位文件: " + "、".join(replay_target_files),
+                ]
             failed.extend(replay_errs)
         details["scenarios_checked"] = len(scenarios)
         details["sys_replay"] = replay_ev
@@ -453,6 +468,7 @@ def run_level1_checks(
                     "scenario_ids": replay_ev.get("scenario_ids", []),
                     "ac_coverage": replay_ev.get("ac_coverage", []),
                     "per_scenario_results": replay_ev.get("per_scenario_results", []),
+                    "target_files": list(replay_target_files),
                     "run_log": replay_ev.get("run_log", ""),
                     "errors": replay_errs,
                 },

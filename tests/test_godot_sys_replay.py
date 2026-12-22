@@ -19,13 +19,19 @@ class GodotSysReplay(unittest.TestCase):
             self.assertIsNone(stage(root, command.replace("tools/", "../")))
             rel = stage(root, command)
             self.assertEqual(rel, "game/tools/scenario_replay.gd")
-            self.assertEqual((root / rel).read_text(), plugin.REPLAY_TEMPLATE)
-            (root / rel).write_text("existing")
+            self.assertEqual((root / rel).read_text(encoding="utf-8"), plugin.REPLAY_TEMPLATE)
+            runtime_path = root / "game/tools/rule_runtime.gd"
+            self.assertTrue(runtime_path.is_file())
+            self.assertEqual(runtime_path.read_text(encoding="utf-8"),
+                             plugin.RULE_RUNTIME_TEMPLATE)
+            (root / rel).write_text("existing", encoding="utf-8")
             self.assertIsNone(stage(root, command))
-            self.assertEqual((root / rel).read_text(), "existing")
+            self.assertEqual((root / rel).read_text(encoding="utf-8"), "existing")
 
             self.assertEqual(refresh_authoritative_replay_harness(root, command), rel)
-            self.assertEqual((root / rel).read_text(), plugin.REPLAY_TEMPLATE)
+            self.assertEqual((root / rel).read_text(encoding="utf-8"), plugin.REPLAY_TEMPLATE)
+            self.assertEqual(runtime_path.read_text(encoding="utf-8"),
+                             plugin.RULE_RUNTIME_TEMPLATE)
             self.assertFalse((root / "game/tools/scenario_replay.mjs").exists())
 
     def test_sys_contract_matches_replay(self):

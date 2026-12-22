@@ -67,7 +67,8 @@ INDEX = (
     '  <meta charset="utf-8" />\n  <meta name="viewport" content="width=device-width, initial-scale=1" />\n'
     '  <title>Isolated HTML game</title>\n  <link rel="stylesheet" href="./styles.css" />\n'
     '</head>\n<body>\n  <main id="app">\n    <h1>Isolated Game</h1>\n'
-    '    <button id="go">Finish</button>\n    <output id="state">playing</output>\n'
+    '    <button id="go" data-testid="game-start" type="button">Finish</button>\n'
+    '    <output id="state" data-testid="game-state" data-game-state="playing">playing</output>\n'
     '    <canvas id="game-canvas" width="320" height="180"></canvas>\n  </main>\n'
     '  <script type="module" src="./src/main.js"></script>\n</body>\n</html>\n'
 )
@@ -182,12 +183,17 @@ export function finish() {
 }
 export function startGame() {
   if (typeof document === "undefined") return { systems, started: false };
+  let progress = 0;
   if (typeof document.getElementById === "function") {
     const button = document.getElementById("go");
     const output = document.getElementById("state");
     if (button && output) {
       button.addEventListener("click", (event) => {
-        if (event.isTrusted && finish()) output.textContent = "won";
+        if (!event.isTrusted) return;
+        progress += 1;
+        const nextState = progress >= 1 ? "won" : "playing";
+        output.textContent = nextState;
+        output.dataset.gameState = nextState;
       });
     }
   }

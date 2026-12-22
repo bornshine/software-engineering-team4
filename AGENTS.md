@@ -64,6 +64,8 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
 
 **整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
 
+- **共享规则运行时与判卷归属（2026-12-22，已整合远端 665a5a5，待真实 API 真跑）**：`se_contracts/templates/rule_runtime.mjs`（`createRuntime/init/step/stepFrame`，`when_state` 全算子 `eq/ne/lt/lte/gt/gte/in`、增量/clamp、`frame_policy`、save/load、`eval_mode` 缺省 sequential / `staged` 两阶段）为回放与 INTEG 共用唯一实现，Godot 对应 `game/tools/rule_runtime.gd`；`se_contracts/integ_runtime.py` 静态门要求联调 import/preload 共享运行时；`acceptance_contract.py` 匹配器可注册（`register_check_matcher/list_check_matchers`，内置规则按优先序注册）且条款带 `verdict_owner`（deterministic/qa_rubric），`contract_checks.py` 仅 deterministic 归属允许确定性覆盖并记 `deterministic_overrides`；L2 QA 提示词对确定性实测 PASS 条款加 `deterministic_verified/qa_marker` 标注，`_refute_sys_contract_claim` 收窄为仅无结构化 verdict 历史兜底。
+
 本地评审中的新 G2 批次使用 `acceptance-basis/v3`，冻结逐任务验收项、原文溯源、
 检查配置、场景文件与调标包络。E1/E8 按授权核对计划和验收摘要；L2 对 L3 快照执行
 计划与返工代次对账，正式返工重派须匹配撤回回执。CCR 可提交、查询和驳回；明确启用
@@ -104,7 +106,20 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
   - 联调声明加载门只要求总工程真实存在的 *_system.json（2026-12-22 batch2 SYS-002 无声明文件致 INTEG 永不过）：`integ_runtime.static_violations/system_declarations_for` 新增可选 `existing_paths`（None=清单不可知、旧口径全要求 fail-closed），不存在的推导声明豁免加载但进 warnings/日志留痕；service 三处取总合流 repo 清单、total_verify 取合流树、L2 QA 取工作区∪manifest，绝不按候选包清单过滤（禁写声明、会整门误放行）；声明存在未加载仍整包拒绝。定向测试 `IntegDeclarationExistenceTests` 7 项。
   - 真实入口 finish 派发收敛（2026-12-22 batch2：main.gd 通用引擎只认 IN_BTN_PRESS/RELEASE、finish 无分支致 QA-FINAL real_entry_failed）：INTEG Godot AC/生产提示/审校新增 finish 别名硬规矩（`integ_runtime.GODOT_FINISH_RULE`，有无 SYS 都适用）——se_drive("finish") 须按声明模拟真实输入序列（press 多次达阈值再 release）经 transitions 到达 won，禁直写 se_state/ST_GAME_STATE="won"；静态门查运行时 .gd 有 finish 分支（测试内调用不算、main.gd 无全文不猜）+有声明时查直写 won，序列真达 won 仍由真实入口运行门判定。续跑脚本 QA-FINAL 打回后返工恢复：reject_total 置 release_rework_receipt 使 mutable=False、须 L2 重派新授权，波前先 recover_dispatch（sync+dispatch）再判 actionable，不再 STOP mutable=False；--restore-merged 对 QA-FINAL 打回组（本运行记账或 feedback 识别）禁 restore 缺陷旧版、走返工生产，误判 collateral 组仍可恢复。定向测试 `tests/test_finish_dispatch_rework.py` 10 项。
   - 发布门 approval 标签漂移兼容（2026-12-22 batch2 6/6 合流后 QA-FINAL 前置误报 `active_candidate_receipt_invalid[TG-BOOTSTRAP-TECH]`）：续跑换 `SE_BATCH_LABEL` 使契约 `approval_id` 漂移（旧 `...-b2-20261222` vs 新 `...-one-click-door-godot-b2`），plan/scenario/实质字段不变，5 组旧回执绑定旧标签被误拒。`ReleaseContract.binding_matches` 仅当把当前契约 approval_id 换成回执标签后重算 `contract_sha256` 与回执一致（证明除标签外逐字段相同）才放行，发布门与 audit_backfill 跳过判断共用；任一实质字段漂移、伪造/篡改 binding 仍拒绝、须走 audit_backfill 真复验重绑。续跑脚本 approval_id 改按 project 稳定派生。定向测试 `tests/test_release_binding_label_drift.py` 4 项 + 发布门集成 1 项。
-
+- **检验规则语义修复 T1~T5（2026-12-22，已整合远端 665a5a5，待真实 API 真跑）**：
+  共享规则运行时、`eval_mode: staged` 两阶段求值、real-entry/v1 精确状态与入口门静态前移、
+  可注册匹配器/`verdict_owner`/`SYS.L1` 结构化 `target_files` 局部修复、G2 重发布保留
+  `seam_contract`/`seam_checkpoints`/`trusted_seam_runner_digests` 与 L3 真实
+  `seam_build_smoke_runner` 注入已落地。新增 `tests/test_rule_semantics_repair.py`（11 项）
+  与 `tests/test_g2_seam_republish.py`（3 项）；验证为 Python/Node 夹具与本地 build/smoke 命令
+  （非真实 API；本机无 Godot 4 CLI，Godot 回放运行用例仍 skipped）。合并后需以**新 runtime root**
+  真跑验证：INTEG 复用共享运行时一次过入口门、`total_seam_receipts > 0` 且 `XINTEG-STATIC-01`
+  真实触发、SYS 失败命中 R-03 局部修复。最终全量门禁（合并 665a5a5 后，`test_gate.py full --jobs 8`）：
+  **124 模块 / 123 通过 / 1 失败**（1204 ran / 18 skipped / 1 failure / 0 errors，515.83s），
+  唯一失败为未触碰的既有基线 `tests/test_new_se_execution_contract.py:138`（§8.1）。
+  合并说明：远端 665a5a5 的 `tests/test_optimization_1222.py` 引用未随仓库提交的本地
+  `run_state/run_fullchain_godot.py`，3 项依赖用例显式 `skipUnless`（其余 14 项正常执行）；
+  `tests/test_finish_dispatch_rework.py` 的 finish 夹具补终局状态字面量以符合 real-entry/v1。
 - **病根修复本地评审**（`bornshine/root-causes-1221`，基于 `7d548b2`）：
 新增 v3 验收编译与溯源、签名 CCR 录入与待裁决、冻结数值接地模式、E1/E8 依据
 对账、返工撤回回执与原授权绑定、证据摘录按规模与关键文件分配。正式 v3 改版仅在实际
@@ -366,6 +381,13 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
 
 ### 8.2 P0 A0a-B2 接缝治理在 G2 真实主线 fail-open
 
+> **状态（2026-12-22，已修复并整合远端 665a5a5，待真实 API 真跑）**：已按 `docs/12_22_verification_rule_semantics_repair_spec.md` T5 修复——
+> `engine.py::_approve_scenarios` 重发布时恢复 `seam_contract`/`seam_checkpoints`/`trusted_seam_runner_digests`
+> （旧计划 basis / 已编译 `seam_acceptance_contract` / v3 重新编译，无接缝项目零注入）；`server.py::_build_total_merger`
+> 注入真实 `seam_build_smoke_runner`（复用 `WorkspaceManager.run_build_and_smoke`，缺命令/异常 FAIL 不静默）。
+> 新增 `tests/test_g2_seam_republish.py`（3 项）验证 G2 重发布字段保留与 `total_seam_receipts` 非空。
+> **验证边界**：单元/夹具证据（build smoke 用 stub 或本地 node 命令），非真实 API；旧已 RELEASED 现场未重启，仍须新 spec/新 runtime root 专项真跑。
+
 - 冻结 `acceptance_basis/v3` 没有 `seam_contract` / `seam_checkpoints` / `trusted_seam_runner_digests`，L3 `total_seam_receipts=0`，整链未触发任何 `SEAM.*` 检查。
 - 根因：初始计划 `orchestrator/engine.py:947-958` 写入了接缝字段，但 G2 `approve_scenarios` 重发布（`:3387-3404`）未传入，
   `se_contracts/release_plan.py::publish_plan` 只写传参；`execution_plane/server.py:442-455` 构造 `TotalMerger` 也未传 `seam_build_smoke_runner`；
@@ -374,6 +396,14 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
   需要新 spec/新 runtime root 专项真跑，预期会新增硬约束与返工，不能在现有已 RELEASED 现场直接打开。
 
 ### 8.3 P0 真实入口契约（real-entry/v1）的状态机没有进入需求/验收单一事实源
+
+> **状态（2026-12-22，已修复并整合远端 665a5a5，待真实 API 真跑）**：已按 T3 落地——`entry_contract.py` 明确 `ENTRY_STATES` 精确 5 值/禁止 `:后缀`
+> （`is_legal_entry_state(..., allow_suffix=False)` 严格口径），业务阶段另写 `data-game-phase`/`se_phase`；
+> INTEG 验收 AC3 与 `integ_runtime.py` 生产者/审校提示词、静态门纳入 real-entry/v1；`check_html_entry_contract`/`check_godot_entry_contract`
+> 增加严格状态值与轻量反作弊（点击处理无逻辑直接硬写终局、Godot `se_drive` 仅翻状态）开关（缺省向后兼容）；
+> `static_violations` 对带文本候选执行入口预检（联调/总合流前置）；L2 QA 契约门经同一 `static_violations` 暴露违规。
+> 新增 `tests/test_rule_semantics_repair.py` 严格入口/反作弊用例。**验证边界**：静态检查与夹具，无真实 Edge/Godot 新真跑；
+> `check_*_entry_contract` 仍只证明契约面存在与词表合法，不证明玩法真实。
 
 - `se_contracts/entry_contract.py` 定义了发布门状态机，但 handoff/L1 需求没有定义胜负终局条件；
   `context.py` 给 INTEG-RUNTIME 的验收 AC 只有 AC1–AC3，没有入口契约项；
@@ -388,6 +418,17 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
 
 ### 8.4 P0 SYS 声明式运行时语义缺少共享解释器
 
+> **状态（2026-12-22，已修复并整合远端 665a5a5，待真实 API 真跑）**：已按 T1/T2 抽出共享规则运行时 `se_contracts/templates/rule_runtime.mjs`
+> （`createRuntime/applyTransitions/canonInput/toComparableNumber/whenStateConditionMatches`，`when_state` 全算子
+> `eq/ne/lt/lte/gt/gte/in`、`set_state` 增量与 clamp、`frame_policy`、save/load、`eval_mode` 缺省 sequential / `staged` 两阶段：
+> 阶段 1 `on_input` 规则基于动作前快照，阶段 2 `phase:"post"`/无触发阈值终局规则基于更新后状态）；
+> `scenario_replay.mjs` 改为薄包装静态导入它；`scenario_runner.py`、`plugins/engines/{html5-web,godot4-2d}/plugin.py`、
+> `harness_bootstrap.py` 落盘 `game/tools/rule_runtime.mjs|.gd` 与 `game/src/platform/rule_runtime.mjs`；
+> Python 回放器 `scenario_runner.py` 支持 staged；`integ_runtime.py` 提示词/AC/静态门要求 import/preload 共享运行时，
+> 禁止手写 `when_state` 算子匹配器（纯装配/旧夹具不误报）；回放夹具新增 3 条 staged 用例；SYS 级联阶梯预检对 staged 系统不误报。
+> 新增 `tests/test_rule_semantics_repair.py`（共享运行时算子/staged/clamp/frame_policy、Node↔Python 一致性、静态门）。
+> **验证边界**：Python+Node 夹具已跑；**本机无 Godot 4 CLI，Godot 回放运行用例仍 skipped**（模板静态断言通过）。
+
 - SYS `transitions`（`when_state` 算子 `{lt:3}`、规则声明顺序/同动作级联、`frame_policy`、内部记忆键）在回放侧
   （`se_contracts/scenario_runner.py` / `templates/scenario_replay.mjs` 等）与 INTEG 生成的 `game/src/modules/gdd-m01/runtime_core.js` 两套实现。
 - 本轮实证：INTEG v5 的 `transitionMatchesState` 用严格相等，真实游戏运行时 `IN_CONCEAL_DISGUISE` 的 `{"lt":3}` 增量规则永不触发，
@@ -397,6 +438,17 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
   （涉及 `scenario_runner.py`、`templates/`、`context.py`、`integ_runtime.py`、`level1.py`、`level2_qa.py`、`total_verify.py`）。
 
 ### 8.5 P1 R-03 局部修复缺少“失败检查 → 文件/范围”结构化定位契约
+
+> **状态（2026-12-22，已修复并整合远端 665a5a5，待真实 API 真跑）**：已按 T4 落地——`acceptance_contract.py` 新增可注册匹配器表
+> `register_check_matcher/list_check_matchers`（内置规则按优先序注册，外部 regex/callable 可追加）；
+> 编译条款带 `verdict_owner`（deterministic：确定性 check/批准回放/TARGET 数值范围；qa_rubric：uncompiled/纯语义），
+> 旧契约缺字段时由 `contract_checks.item_verdict_owner` 推断、不改写旧字典；`evaluate_contract_items/apply_contract_strength`
+> 仅 deterministic 归属允许确定性覆盖并记 `deterministic_overrides`，qa_rubric 完全交独立 QA；L2 QA 提示词对确定性实测 PASS
+> 条款加 `deterministic_verified/qa_marker` 标注，`_refute_sys_contract_claim` 收窄为仅无结构化 verdict 历史兜底。
+> 局部修复：`level1.py` SYS 回放失败在 `details.sys_replay.target_files`、`SYS.SCENARIO.REPLAY` evidence 与失败文本写入
+> 声明文件相对路径；`repair.py` 优先消费结构化 `target_files`（限定已知写域，未知仍显式 `not_localized`）。
+> 新增 `tests/test_rule_semantics_repair.py` 定位/裁决权用例；契约与 L2 QA 回归通过。
+> **验证边界**：单元/夹具证据，非真实 API 真跑。
 
 - `execution_plane/repair.py::localize_repair_scope` 只从失败文本用路径子串匹配；`SYS.L1.v1` 场景失败文本无文件路径 → `not_localized`，
   直接升级整份重生成；SYS-001 v1/v2、SYS-002 v1 的修复审计均为 `authorized_files: []`；两次同指纹触发收敛硬闸 `WAITING_DISPOSITION`，
