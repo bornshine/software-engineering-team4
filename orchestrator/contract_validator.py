@@ -9,6 +9,7 @@ from se_contracts.contract_validator import (
     ALLOWED_SCOPE_TIERS,
     validate_handoff_for_execution,
     validate_manifest_integrity,
+    verified_symbol_waivers,
 )
 
 from .handoff_loader import compute_canonical_sha256, compute_file_sha256
@@ -61,11 +62,14 @@ def validate_handoff_bundle(
         )
 
     # A-3 上游拦截器（同时兼容校验 v1.0 核心 4 项与 v1.1/v1.2 新增可选项）
+    waived = verified_symbol_waivers(bundle)
+    for code, symbol in sorted(waived):
+        warnings.append(f"STEP4_WAIVER {code} {symbol} approved_by={sig.approved_by}")
     ic = m.interceptors_passed
     required_checks = [
         ic.linked_gdd_ref_integrity,
         ic.system_no_how_blacklist_clean,
-        ic.cross_table_state_event_closed,
+        ic.cross_table_state_event_closed or bool(waived),
         ic.feasibility_cold_reader_audit,
     ]
     optional_checks = [
@@ -128,14 +132,14 @@ def validate_handoff_bundle(
     for n in bundle.narrative_requirements.stage_deliverables:
         _register_req(n.req_id, n.linked_gdd_ref)
         for st_id in n.linked_state_ids:
-            if st_id not in declared_states:
+            if st_id not in declared_states and ("UNDECLARED_STATE_REF", st_id) not in waived:
                 raise OrchestratorError(
                     "ERR_CROSS_REF_BROKEN",
                     f"叙事需求 {n.req_id} 引用了未在系统表声明的状态 {st_id}。",
                     {"req_id": n.req_id, "state_id": st_id},
                 )
         for ev_id in n.trigger_event_ids:
-            if ev_id not in declared_events:
+            if ev_id not in declared_events and ("UNDECLARED_EVENT_REF", ev_id) not in waived:
                 raise OrchestratorError(
                     "ERR_CROSS_REF_BROKEN",
                     f"叙事需求 {n.req_id} 引用了未在系统表声明的事件 {ev_id}。",
@@ -152,14 +156,14 @@ def validate_handoff_bundle(
     for a in bundle.art_requirements.stage_deliverables:
         _register_req(a.req_id, a.linked_gdd_ref)
         for st_id in a.linked_state_ids:
-            if st_id not in declared_states:
+            if st_id not in declared_states and ("UNDECLARED_STATE_REF", st_id) not in waived:
                 raise OrchestratorError(
                     "ERR_CROSS_REF_BROKEN",
                     f"美术需求 {a.req_id} 引用了未声明状态 {st_id}。",
                     {"req_id": a.req_id, "state_id": st_id},
                 )
         for ev_id in a.trigger_event_ids:
-            if ev_id not in declared_events:
+            if ev_id not in declared_events and ("UNDECLARED_EVENT_REF", ev_id) not in waived:
                 raise OrchestratorError(
                     "ERR_CROSS_REF_BROKEN",
                     f"美术需求 {a.req_id} 引用了未声明事件 {ev_id}。",
@@ -169,14 +173,14 @@ def validate_handoff_bundle(
     for au in bundle.audio_requirements.stage_deliverables:
         _register_req(au.req_id, au.linked_gdd_ref)
         for st_id in au.linked_state_ids:
-            if st_id not in declared_states:
+            if st_id not in declared_states and ("UNDECLARED_STATE_REF", st_id) not in waived:
                 raise OrchestratorError(
                     "ERR_CROSS_REF_BROKEN",
                     f"音频需求 {au.req_id} 引用了未声明状态 {st_id}。",
                     {"req_id": au.req_id, "state_id": st_id},
                 )
         for ev_id in au.trigger_event_ids:
-            if ev_id not in declared_events:
+            if ev_id not in declared_events and ("UNDECLARED_EVENT_REF", ev_id) not in waived:
                 raise OrchestratorError(
                     "ERR_CROSS_REF_BROKEN",
                     f"音频需求 {au.req_id} 引用了未声明事件 {ev_id}。",

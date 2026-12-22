@@ -30,6 +30,7 @@ from .contract_checks import (
 )
 from .numeric_grounding import NumericGroundingConfig, extract_numbers
 from .schemas import (
+    FAILURE_CATEGORY_VALUES,
     HandoffBundle,
     Level1Report,
     Level2Report,
@@ -97,6 +98,7 @@ _L2_QA_RULE_SOURCE_FUNCS = (
     "_call_l2_qa_model",
     "_validate_requirement_quote",
     "_normalize_findings",
+    "_allocate_excerpt_budgets",
     "collect_artifact_excerpts",
     "_build_deterministic_checks",
     "_refute_package_script_claim",
@@ -339,7 +341,12 @@ def resolve_l2_qa_call_settings(qa_config: Optional[Dict[str, Any]]) -> Dict[str
     except (TypeError, ValueError):
         base_sec = 2.0
     base_sec = min(base_sec, L2_QA_MAX_BACKOFF_SEC)
+    try:
+        tokens = int(cfg.get("max_tokens", 24576))
+    except (TypeError, ValueError):
+        tokens = 24576
     return {
+        "max_tokens": max(1, min(tokens, 32768)),
         "timeout_sec": timeout_sec,
         "attempts": attempts,
         "max_retries": max_retries,
@@ -410,12 +417,14 @@ def _call_l2_qa_model(
     attempts: int,
     base_sec: float,
     stream: bool = False,
+    max_tokens: int = 24576,
 ) -> Tuple[Dict[str, Any], int]:
     """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request."""
     use_local_sem = is_loopback_url(api_base)
     guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
     with_rf = True
     with_temp = True
+    with_reasoning = True
     total_attempts = max(1, int(attempts))
     last_failure: Dict[str, Any] = {}
     requests_made = 0
@@ -424,8 +433,12 @@ def _call_l2_qa_model(
         # max_tokens 必须显式给足：服务端默认上限会截断长 findings JSON
         # （Unterminated string），QA 结论整包作废（2026-12-20 真跑实证）。
         payload: Dict[str, Any] = {"model": model_name, "messages": messages,
-                                   "max_tokens": 16384,
-                                   "reasoning_effort": "none"}
+                                   "max_tokens": max_tokens}
+        if with_reasoning:
+            # glm 系只认 low/high/max 且默认推理易超时：直接 low；
+            # 其余模型 none。400 不兼容时下方去参重建兜底。
+            payload["reasoning_effort"] = (
+                "low" if model_name.lower().startswith("glm") else "none")
         if stream:
             payload["stream"] = True
         if with_temp:
@@ -458,6 +471,11 @@ def _call_l2_qa_model(
             low = detail.lower()
             rebuilt = False
             if exc.code == 400:
+                if with_reasoning and "reasoning_effort" in low:
+                    # glm 等模型不接受 reasoning_effort=none（只认
+                    # low/high/max）：去掉该参数重建请求，不降判卷标准。
+                    with_reasoning = False
+                    rebuilt = True
                 if with_temp and "temperature" in low:
                     with_temp = False
                     rebuilt = True
@@ -517,6 +535,7 @@ def _call_l2_qa_model(
         "provider": "l2_qa",
         "model": model_name,
         "attempts": requests_made,
+        "verdict": "NO_VERDICT",
         "timeout_sec": timeout_sec,
         "reason": failure.get("reason"),
         "error_type": failure.get("error_type"),
@@ -606,6 +625,8 @@ def _normalize_findings(
                     requirement_quote=f.requirement_quote,
                     fix_hint=f.fix_hint or "QA 未能给出有效原文引用，按实现缺陷打回重做。",
                     suspect_upstream_task_id=suspect,
+                    failure_category=f.failure_category,
+                    failing_symbol_or_path=f.failing_symbol_or_path,
                 )
                 extra_notes.append(f"{f.ac_id}: REQUIREMENT_DEFECT 缺少有效原文逐字引用，系统强制降级为 IMPLEMENTATION。")
             elif suspect != f.suspect_upstream_task_id:
@@ -616,6 +637,44 @@ def _normalize_findings(
     return normalized, " ".join(extra_notes)
 
 
+def _allocate_excerpt_budgets(
+    lengths: List[int], *, per_file_limit: int, total_budget: int
+) -> List[int]:
+    """非关键文件均分剩余预算（水位填充：小文件用不完的份额让给大文件）。
+
+    ``lengths`` 是各文件大小（字节，作为字符数上限的代理）；返回值是每个
+    文件的摘录字符上限，总和不超过 ``total_budget``，单个不超过
+    ``per_file_limit``。无关键文件时全部文件走这里，即 O1b 的均分口径，
+    只是未用份额不再浪费。
+    """
+    per_file_limit = max(0, int(per_file_limit))
+    total_budget = max(0, int(total_budget))
+    caps = [min(max(0, int(length)), per_file_limit) for length in lengths]
+    if sum(caps) <= total_budget:
+        return caps
+    alloc = [0] * len(caps)
+    remaining = total_budget
+    active = {index for index, cap in enumerate(caps) if cap > 0}
+    while active and remaining > 0:
+        share = remaining // len(active)
+        if share <= 0:
+            for index in sorted(active):
+                if remaining <= 0:
+                    break
+                alloc[index] += 1
+                remaining -= 1
+            break
+        for index in sorted(active):
+            if remaining <= 0:
+                break
+            give = min(share, caps[index] - alloc[index])
+            if give > 0:
+                alloc[index] += give
+                remaining -= give
+        active = {index for index in active if alloc[index] < caps[index]}
+    return alloc
+
+
 def collect_artifact_excerpts(
     workdir: Path,
     changed_files: List[str],
@@ -624,50 +683,138 @@ def collect_artifact_excerpts(
     max_chars_per_file: int = 12000,
     max_total_chars: int = 60000,
     max_image_bytes: int = 2 * 1024 * 1024,
-    priority_paths: Optional[set[str]] = None,
+    priority_paths: Optional[Any] = None,
     bind_source: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     从尝试工作区真实读取 Worker 产出的文本/代码/SVG 正文及可选视觉预览图，
     终结 L2 独立 QA 仅凭 L1 报告“盲审”的缺陷。
+
+    预算分配（2026-12-22 opt_wave7-15 实证修复）：``priority_paths`` 是关键
+    文件（契约必备/运行时入口/声明测试，见 ``_l2_excerpt_budget``），按
+    ``priority_paths`` 顺序优先全量摘录，单文件硬上限为
+    ``max_chars_per_file``（契约口径 24K，验收绑定时按既有上限放大）；
+    剩余总预算再均分给非关键文本文件。总预算 ``max_total_chars`` 不变。
+    此前 O1b 把总预算按文件数均分，关键入口 game/src/main.gd（9166–9354
+    字节）被均分上限截断、L2 QA 连续两波以无法核验拒绝 INTEG。
+    关键文件超过硬上限（或总预算先被更靠前的关键文件耗尽）时仍如实标
+    ``truncated=True``，绝不因优先分配而误放行。
     """
     root_res = workdir.resolve()
-    excerpts: List[Dict[str, Any]] = []
     image_blocks: List[Dict[str, Any]] = []
-    used_chars = 0
+    total_budget = max(0, int(max_total_chars))
+    per_file_cap = max(0, int(max_chars_per_file))
 
-    for rel in sorted(set(changed_files), key=lambda path: (
-            _norm_rel_path(path) not in (priority_paths or set()), path)):
+    # priority_paths 可为有序 list（顺序即优先级）或 set（按路径排序，旧口径）。
+    priority_list: List[str] = []
+    if priority_paths:
+        ordered = (
+            sorted(priority_paths)
+            if isinstance(priority_paths, (set, frozenset))
+            else list(priority_paths)
+        )
+        for raw in ordered:
+            norm = _norm_rel_path(raw)
+            if norm and norm not in priority_list:
+                priority_list.append(norm)
+
+    def _priority_rank(norm_rel: str) -> Optional[int]:
+        for index, priority in enumerate(priority_list):
+            # 后缀匹配与 contract_grounding 的 _find_excerpt 同口径：
+            # 契约里写 src/main.gd、候选清单里是 game/src/main.gd 也算关键。
+            if (
+                norm_rel == priority
+                or norm_rel.endswith("/" + priority)
+                or priority.endswith("/" + norm_rel)
+            ):
+                return index
+        return None
+
+    def _sort_key(path: str) -> Tuple[bool, int, str]:
+        rank = _priority_rank(_norm_rel_path(path))
+        return (rank is None, rank if rank is not None else 0, path)
+
+    entries: List[Dict[str, Any]] = []
+    for rel in sorted(set(changed_files), key=_sort_key):
         norm_rel = str(rel).replace("\\", "/").lstrip("/")
         fpath = (root_res / norm_rel).resolve()
+        entry: Dict[str, Any] = {
+            "norm_rel": norm_rel,
+            "fpath": fpath,
+            "rank": _priority_rank(_norm_rel_path(rel)),
+            "excerpt": None,
+        }
         if not fpath.is_relative_to(root_res) or not fpath.exists() or not fpath.is_file():
-            excerpts.append({"path": norm_rel, "kind": "missing"})
-            continue
+            entry["kind"] = "missing"
+            entry["size_bytes"] = 0
+        else:
+            suffix = fpath.suffix.lower()
+            entry["size_bytes"] = fpath.stat().st_size
+            if suffix in TEXT_ARTIFACT_SUFFIXES:
+                entry["kind"] = "text"
+            elif suffix in IMAGE_ARTIFACT_SUFFIXES:
+                entry["kind"] = "image"
+            else:
+                entry["kind"] = "binary"
+        entries.append(entry)
 
-        suffix = fpath.suffix.lower()
-        size_bytes = fpath.stat().st_size
-        if suffix in TEXT_ARTIFACT_SUFFIXES:
-            remaining = max(0, max_total_chars - used_chars)
-            limit = min(max_chars_per_file, remaining)
-            with fpath.open(encoding="utf-8", errors="replace") as source:
-                raw_text = source.read(limit + 1)
-            truncated = len(raw_text) > limit
-            snippet = raw_text[:limit] + ("\n... [truncated]" if truncated else "")
-            used_chars += len(raw_text[:limit])
-            excerpts.append(
-                {
-                    "path": norm_rel,
-                    "kind": "text",
-                    "size_bytes": size_bytes,
-                    "truncated": truncated,
-                    "content": snippet,
-                    **({"file_sha256": compute_file_sha256(fpath), "excerpt_chars": min(limit, len(raw_text))}
-                       if bind_source else {}),
-                }
-            )
-        elif suffix in IMAGE_ARTIFACT_SUFFIXES:
-            entry: Dict[str, Any] = {"path": norm_rel, "kind": "image", "size_bytes": size_bytes}
-            if include_images and size_bytes <= max_image_bytes:
+    def _read_text(entry: Dict[str, Any], limit: int) -> int:
+        """按 limit 读取并写入 excerpt，返回实际占用字符数。
+
+        truncated 只由实际读取判定：多读 1 字符探知是否还有正文，
+        与 key_file_excerpt_status 的判定同源，不按字节数猜。
+        """
+        limit = max(0, int(limit))
+        fpath = entry["fpath"]
+        with fpath.open(encoding="utf-8", errors="replace") as source:
+            raw_text = source.read(limit + 1)
+        snippet = raw_text[:limit]  # truncated 字段单独标记，正文严格限幅。
+        entry["excerpt"] = {
+            "path": entry["norm_rel"],
+            "kind": "text",
+            "size_bytes": entry["size_bytes"],
+            "truncated": len(raw_text) > limit,
+            "content": snippet,
+            "excerpt_chars": len(snippet),
+            "excerpt_limit": limit,
+            **({"file_sha256": compute_file_sha256(fpath)} if bind_source else {}),
+        }
+        return len(snippet)
+
+    # 关键文件先行：每个取 min(单文件硬上限, 剩余总预算)，小关键文件
+    # 只占实际字符数，省下的预算留给后面的关键/非关键文件。
+    used_chars = 0
+    for entry in entries:
+        if entry["kind"] == "text" and entry["rank"] is not None:
+            limit = min(per_file_cap, max(0, total_budget - used_chars))
+            used_chars += _read_text(entry, limit)
+
+    # 非关键文件均分剩余预算（水位填充，见 _allocate_excerpt_budgets）。
+    non_key_text = [
+        entry for entry in entries if entry["kind"] == "text" and entry["rank"] is None
+    ]
+    allocations = _allocate_excerpt_budgets(
+        [entry["size_bytes"] for entry in non_key_text],
+        per_file_limit=per_file_cap,
+        total_budget=max(0, total_budget - used_chars),
+    )
+    for entry, limit in zip(non_key_text, allocations):
+        used_chars += _read_text(entry, limit)
+
+    excerpts: List[Dict[str, Any]] = []
+    for entry in entries:
+        if entry["excerpt"] is not None:
+            excerpts.append(entry["excerpt"])
+        elif entry["kind"] == "missing":
+            excerpts.append({"path": entry["norm_rel"], "kind": "missing"})
+        elif entry["kind"] == "image":
+            image_entry: Dict[str, Any] = {
+                "path": entry["norm_rel"],
+                "kind": "image",
+                "size_bytes": entry["size_bytes"],
+            }
+            fpath = entry["fpath"]
+            if include_images and entry["size_bytes"] <= max_image_bytes:
                 mime, _ = mimetypes.guess_type(fpath.name)
                 b64 = base64.b64encode(fpath.read_bytes()).decode("ascii")
                 image_blocks.append(
@@ -676,10 +823,12 @@ def collect_artifact_excerpts(
                         "image_url": {"url": f"data:{mime or 'image/png'};base64,{b64}"},
                     }
                 )
-                entry["attached_to_vision"] = True
-            excerpts.append(entry)
+                image_entry["attached_to_vision"] = True
+            excerpts.append(image_entry)
         else:
-            excerpts.append({"path": norm_rel, "kind": "binary", "size_bytes": size_bytes})
+            excerpts.append(
+                {"path": entry["norm_rel"], "kind": "binary", "size_bytes": entry["size_bytes"]}
+            )
 
     return excerpts, image_blocks
 
@@ -1933,7 +2082,9 @@ def build_l2_review_messages(
         "deterministic_checks 给出 package.json scripts 目标文件存在性的确定性核验结果，可直接采信。"
         "严格返回 JSON: {decision: 'PASS'|'FAIL', findings: [{ac_id: str, result: 'PASS'|'FAIL', "
         "defect_type: 'IMPLEMENTATION'|'REQUIREMENT_DEFECT'|null, evidence: str, "
-        "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null}], "
+        "requirement_quote: str|null, fix_hint: str, suspect_upstream_task_id: str|null, "
+        "failure_category: 'SCENARIO_ASSERT'|'CONTRACT_SYMBOL'|'WRITE_SCOPE'|'BUILD_OR_IMPORT'|'ENTRY_CONTRACT'|'UI_OCCLUSION'|'STATE_INDISTINCT'|'AUDIO_TIMING_OR_CLIP'|'NARRATIVE_TONE'|'OTHER'|null, "
+        "failing_symbol_or_path: str|null}], "
         + contract_schema
         + "notes: '...'}。每个 AC 都必须有 finding，通过时也要列出 PASS。"
         "注意：defect_type 只能为 'IMPLEMENTATION'、'REQUIREMENT_DEFECT' 或 null（PASS 时填 null），严禁自造其他枚举值。"
@@ -2249,7 +2400,7 @@ def run_level2_qa(
             messages=messages,
             timeout_sec=timeout_sec,
             attempts=attempts,
-            base_sec=base_sec, stream=stream,
+            base_sec=base_sec, stream=stream, max_tokens=settings["max_tokens"],
         )
     except OrchestratorError as primary_exc:
         logger.warning("L2 QA 主模型调用失败 [task=%s model=%s]: %s", task.task_id, model_name, primary_exc.message)
@@ -2268,8 +2419,10 @@ def run_level2_qa(
                 api_key=api_key,
                 messages=messages,
                 timeout_sec=timeout_sec,
-                attempts=1,
-                base_sec=base_sec, stream=stream,
+                # 至少 2 次：400 参数不兼容（reasoning_effort 等）
+                # 去参重建需要第二次请求才能真正发出。
+                attempts=2,
+                base_sec=base_sec, stream=stream, max_tokens=settings["max_tokens"],
             )
             used_fallback = True
             actual_attempts = int(primary_exc.details.get("attempts", attempts)) + fallback_attempts
@@ -2296,6 +2449,7 @@ def run_level2_qa(
     effective_model = fallback_model if used_fallback else model_name
     expected = sorted({str(ac["ac_id"]) for ac in acs if isinstance(ac, dict) and ac.get("ac_id")})
     # 独立于 HTTP 重试预算，纠正轮各只发一次请求。
+    prior_failure = False
     for repair in range(3):
         try:
             parsed = extract_json_object(data["choices"][0]["message"]["content"])
@@ -2317,11 +2471,11 @@ def run_level2_qa(
                     or not item["ac_id"].strip()
                     or str(item.get("result")).strip().upper() not in ("PASS", "FAIL")):
                 problems.append("finding 缺少合法 ac_id 或 result")
-                break
+                continue
             covered.add(item["ac_id"])
         missing = sorted(set(expected) - covered)
         if missing:
-            problems.append(f"findings 未覆盖 AC {missing}")
+            problems.append("findings 未覆盖 AC")
         # 仅纠正格式，不重试真实否决或把 false 改成 true。
         if gate["gate_active"] and not gate["violations"] and decision_values == "PASS" and not any(
             isinstance(item, dict) and str(item.get("result")).strip().upper() == "FAIL"
@@ -2329,12 +2483,17 @@ def run_level2_qa(
         ):
             _, checks, _, malformed = _contract_response_fields(parsed, gate)
             if malformed and False not in checks.values():
-                if repair == 2 and not problems and not raise_on_invalid_checks:
-                    break  # 独立调用仍由契约门生成 FAIL 报告
                 problems.extend(malformed)
+        if prior_failure and decision_values == "PASS":
+            problems.append("不得将原否决改为通过")
+        contract_checks = parsed.get("contract_checks")
+        if isinstance(contract_checks, dict) and False in contract_checks.values():
+            prior_failure = True
+        prior_failure |= decision_values == "FAIL" or any(
+            isinstance(x, dict) and str(x.get("result")).upper() == "FAIL" for x in raw_items)
         if not problems:
             break
-        issue = "；".join(problems)
+        issue = "；".join(dict.fromkeys(problems))
         if repair == 2:
             raise OrchestratorError(
                 "ERR_L2_QA_MODEL_FAILED",
@@ -2342,12 +2501,16 @@ def run_level2_qa(
                 {"provider": "l2_qa", "model": effective_model, "attempts": actual_attempts,
                  "timeout_sec": timeout_sec, "error_type": "qa_transport_error",
                  "reason": "invalid_model_json" if not parsed else "invalid_findings",
-                 "missing_ac_ids": missing, "format_retries": repair},
+                 "verdict": "NO_VERDICT", "missing_ac_ids": missing, "format_retries": repair},
             )
         logger.warning("L2 QA 格式纠正 %s/2 [task=%s]: %s", repair + 1, task.task_id, issue)
+        summary = [{"ac_id": x["ac_id"], "result": x["result"],
+                    "evidence": _redact_l2_qa_text(str(x.get("evidence", "")))[:160]}
+                   for x in raw_items if isinstance(x, dict) and isinstance(x.get("ac_id"), str)
+                   and x["ac_id"] in covered and "result" in x]
         correction = (
-            f"上次响应不合规：{issue}。请重新完整审阅，仅返回合法 JSON 对象，保留原要求的全部字段。"
-            f"decision 必须为 PASS 或 FAIL。对以下每个 AC 逐条在非空 findings 数组中给出 finding：{expected}。"
+            f"上次响应不合规：{issue}。仅纠正格式，返回完整 JSON，不得臆造证据或推翻否决。缺失 AC：{missing}。"
+            f"decision 必须为 PASS 或 FAIL。完整返回 findings。上轮已覆盖摘要：{json.dumps(summary, ensure_ascii=False)}。"
             "每条包含原始 ac_id、result（PASS 或 FAIL）和 evidence。"
         )
         if gate["gate_active"]:
@@ -2358,8 +2521,8 @@ def run_level2_qa(
             )
         data, count = _call_l2_qa_model(
             effective_model, api_base=api_base, api_key=api_key,
-            messages=[*messages, {"role": "user", "content": correction}],
-            timeout_sec=timeout_sec, attempts=1, base_sec=base_sec, stream=stream,
+            messages=[{"role": "user", "content": correction}],
+            timeout_sec=timeout_sec, attempts=1, base_sec=base_sec, stream=stream, max_tokens=settings["max_tokens"],
         )
         actual_attempts += count
     raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]
@@ -2523,6 +2686,17 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
     suspect = raw.get("suspect_upstream_task_id")
     suspect_str = str(suspect).strip() if suspect not in (None, "") else None
 
+    # Stage B1 (R4-1 / R5-3): never guess failure_category from free-text evidence.
+    raw_fc = str(raw.get("failure_category") or "").strip().upper()
+    failure_category = raw_fc if raw_fc in FAILURE_CATEGORY_VALUES else None
+
+    raw_sym = raw.get("failing_symbol_or_path")
+    failing_symbol_or_path: Optional[str] = None
+    if isinstance(raw_sym, str):
+        sym_clean = raw_sym.strip().replace("\\", "/")
+        if sym_clean and not re.search(r"\s", sym_clean) and len(sym_clean) <= 180:
+            failing_symbol_or_path = sym_clean
+
     return VerifyFinding(
         ac_id=ac_id,
         result=result,  # type: ignore[arg-type]
@@ -2531,6 +2705,8 @@ def _coerce_verify_finding(raw: Dict[str, Any], default_ac: str) -> VerifyFindin
         requirement_quote=req_quote_str,
         fix_hint=fix_hint,
         suspect_upstream_task_id=suspect_str,
+        failure_category=failure_category,  # type: ignore[arg-type]
+        failing_symbol_or_path=failing_symbol_or_path,
     )
 
 
@@ -2555,6 +2731,13 @@ L2_CONTRACT_GATE_VERSION = "l2-contract-gate-v1"
 # 联调集成测试 10115 字节被截断，L2 QA 以无法核验连续两版打回 INTEG。
 _L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE = 24000
 _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS = 90000
+# 运行时入口文件名（与 evaluate_l2_contract_grounding 的 runtime_entry_files
+# 推导同口径）：摘录预算与关键文件状态必须认同一批关键文件，否则入口
+# 没被优先摘录却被按截断拒绝（2026-12-22 main.gd 实证）。
+_L2_RUNTIME_ENTRY_NAMES = {
+    "main.js", "main.ts", "main.tsx", "main.jsx",
+    "main.gd", "project.godot", "main.tscn", "index.html",
+}
 _L2_RUNTIME_INTEG_TASK_ID = "INTEG-RUNTIME"
 _L2_TEST_FILE_NAME_RE = re.compile(
     r"(?:^test_.+\.py$|(?:_test|_tests|\.test|\.spec)\.[A-Za-z0-9]+$)", re.I
@@ -2572,17 +2755,47 @@ _L2_CONTRACT_CHECK_KEYS = (
 
 def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str, Any]:
     """契约绑定的审阅放大摘录预算，避免真实大型入口/核心文件被 12k/60k 截断；
-    非契约绑定的历史调用保持 collect_artifact_excerpts 默认值。"""
+    非契约绑定的历史调用保持 collect_artifact_excerpts 默认值。
+
+    关键文件（priority_paths，有序）与 contract_grounding 的 key_paths
+    同口径：契约必备文件 → 候选清单里的运行时入口 → 声明测试文件 →
+    AC 点名路径。所有契约路径都带优先级（此前只有验收绑定分支带，
+    其余契约审阅的关键入口会被均分预算截断）；验收绑定分支另按既有
+    上限放大单文件/总预算（48K/150K）并绑定源文件摘要。
+    """
     if isinstance(ctx, dict) and isinstance(ctx.get("output_contract"), dict):
-        budget = {
+        output = ctx["output_contract"]
+        budget: Dict[str, Any] = {
             "max_chars_per_file": _L2_CONTRACT_EXCERPT_MAX_CHARS_PER_FILE,
             "max_total_chars": _L2_CONTRACT_EXCERPT_MAX_TOTAL_CHARS,
         }
+        priorities: List[str] = []
+
+        def _add_priorities(candidates: Any) -> None:
+            for rel in _l2_normalize_candidate_files(candidates or []):
+                if rel not in priorities:
+                    priorities.append(rel)
+
+        integ_params = ctx.get("integ_params") if isinstance(ctx.get("integ_params"), dict) else {}
+        _add_priorities(output.get("required_files"))
+        _add_priorities(integ_params.get("required_files"))
+        _add_priorities([
+            rel for rel in _l2_normalize_candidate_files(list(paths or []))
+            if rel.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES
+            and not _l2_is_test_file(rel)
+        ])
+        _add_priorities(output.get("required_test_files"))
+        _add_priorities(output.get("test_files"))
+        _add_priorities(integ_params.get("required_test_files"))
+        _add_priorities([
+            rel for rel in _l2_normalize_candidate_files(list(paths or []))
+            if _l2_is_test_file(rel)
+        ])
+        for ac in ctx.get("acceptance_criteria") or []:
+            if isinstance(ac, dict):
+                _add_priorities(_extract_paths(ac.get("text") or ""))
+        budget["priority_paths"] = priorities
         if ctx.get("acceptance_contract_sha256") and workdir is not None:
-            output = ctx["output_contract"]
-            priorities = set(_l2_normalize_candidate_files(output.get("required_files") or []))
-            for ac in ctx.get("acceptance_criteria") or []:
-                priorities.update(_extract_paths(ac.get("text") or ""))
             root = workdir.resolve()
             sizes = []
             for rel in set(paths):
@@ -2590,11 +2803,9 @@ def _l2_excerpt_budget(ctx: Dict[str, Any], workdir=None, paths=()) -> Dict[str,
                 if (path.is_relative_to(root) and path.suffix.lower() in TEXT_ARTIFACT_SUFFIXES
                         and path.is_file()):
                     sizes.append(path.stat().st_size)
-                    if _l2_is_test_file(rel):
-                        priorities.add(_norm_rel_path(rel))
             budget.update(max_chars_per_file=min(48000, max([budget["max_chars_per_file"], *sizes])),
                           max_total_chars=min(150000, max(budget["max_total_chars"], sum(sizes))),
-                          priority_paths=priorities, bind_source=True)
+                          bind_source=True)
         return budget
     return {}
 
@@ -2721,11 +2932,10 @@ def evaluate_l2_contract_grounding(
     if is_runtime and runtime_mod is not None:
         runtime_entry_files = [p for p in required if not _l2_is_test_file(p)]
     else:
-        entry_names = {"main.js", "main.ts", "main.tsx", "main.jsx", "main.gd", "project.godot", "main.tscn", "index.html"}
         runtime_entry_files = [
             p
             for p in _l2_merge_paths(required, manifest)
-            if p.rsplit("/", 1)[-1].lower() in entry_names and not _l2_is_test_file(p)
+            if p.rsplit("/", 1)[-1].lower() in _L2_RUNTIME_ENTRY_NAMES and not _l2_is_test_file(p)
         ]
 
     ex = excerpts
@@ -2792,7 +3002,20 @@ def evaluate_l2_contract_grounding(
     for rel in key_paths:
         entry = _find_excerpt(rel)
         kind = str(entry.get("kind")) if isinstance(entry, dict) else "absent"
+        # truncated 与实际摘录同源：直接取 collect_artifact_excerpts 读取时
+        # 探知的标记，并附实际摘录字符数/上限供核对，不按 size_bytes 猜
+        # （多字节文本字节数大于字符数，按字节判会误报截断）。
         truncated = bool(entry.get("truncated")) if isinstance(entry, dict) else False
+        excerpt_chars = 0
+        excerpt_limit = None
+        if isinstance(entry, dict) and kind == "text":
+            raw_chars = entry.get("excerpt_chars")
+            excerpt_chars = (
+                int(raw_chars) if isinstance(raw_chars, int)
+                else len(str(entry.get("content") or ""))
+            )
+            raw_limit = entry.get("excerpt_limit")
+            excerpt_limit = int(raw_limit) if isinstance(raw_limit, int) else None
         key_status.append(
             {
                 "path": rel,
@@ -2800,6 +3023,8 @@ def evaluate_l2_contract_grounding(
                 "excerpt_kind": kind,
                 "truncated": truncated,
                 "size_bytes": int(entry.get("size_bytes") or 0) if isinstance(entry, dict) else 0,
+                "excerpt_chars": excerpt_chars,
+                "excerpt_limit": excerpt_limit,
             }
         )
         if kind == "text" and truncated:
@@ -2811,6 +3036,7 @@ def evaluate_l2_contract_grounding(
             )
 
     runtime_static_violations: List[str] = []
+    runtime_static_warnings: List[str] = []
     if is_runtime and runtime_mod is not None:
         try:
             from se_contracts.write_scope import is_path_allowed as _l2_path_in_scope
@@ -2830,8 +3056,31 @@ def evaluate_l2_contract_grounding(
                 static_files.append({"path": rel, "text": str(entry.get("content") or "")})
             else:
                 static_files.append({"path": rel})
+        # 声明加载门只要求真实存在的声明：推导清单取 ctx 注入的
+        # system_req_ids（enrich_context 同口径；缺失时回退静态门旧默认），
+        # 存在清单取候选工作区（总工程+候选合流树）实际 *_system.json 与
+        # manifest 中声明路径的并集。handoff 有 SYS 需求但声明未生产/合流
+        # 时豁免加载并以 warnings 留痕，否则 INTEG 永远无法通过
+        # （2026-12-22 batch2 SYS-002 实证）；存在但未加载仍整包拒绝。
+        _sys_req_ids = None
+        for _src in ((ctx.get("integ_params") or {}), (ctx.get("requirement") or {})):
+            if isinstance(_src, dict) and isinstance(_src.get("system_req_ids"), list):
+                _sys_req_ids = [str(x) for x in _src["system_req_ids"] if str(x).strip()]
+                break
+        _declarations = (
+            [f"game/src/systems/{rid.lower()}/{rid.lower()}_system.json"
+             for rid in sorted(set(_sys_req_ids))]
+            if _sys_req_ids is not None else None)
+        _existing = runtime_mod.existing_system_declarations(workdir)
+        if _existing is not None:
+            _existing = sorted(set(_existing) | {
+                rel for rel in manifest if rel.endswith("_system.json")})
         try:
-            runtime_static_violations = [str(v) for v in runtime_mod.static_violations(static_files, engine=_engine)]
+            runtime_static_violations = [str(v) for v in runtime_mod.static_violations(
+                static_files, engine=_engine,
+                system_declarations=_declarations,
+                existing_paths=_existing,
+                warnings=runtime_static_warnings)]
         except Exception as exc:  # fail closed：静态门本身故障不能放行
             runtime_static_violations = [
                 f"INTEG-RUNTIME 确定性静态门执行失败（{type(exc).__name__}: {exc}），按未证实拒绝"
@@ -2963,6 +3212,7 @@ def evaluate_l2_contract_grounding(
         "missing_declared_test_files": missing_declared,
         "truncated_key_files": truncated_key,
         "runtime_static_violations": runtime_static_violations,
+        "runtime_static_warnings": runtime_static_warnings,
         "sys_contract": sys_contract,
         "violations": all_violations,
     }

@@ -6,6 +6,7 @@ import subprocess
 
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integration import ERR_GIT_ERROR, ERR_TOTAL_QA_FINAL_NOT_PASSED, IntegrationError
+from se_contracts.write_scope import is_seam_scenario_path
 
 from .total_verify import _blob_digest, _git_bytes, head_tree, run_git
 
@@ -151,6 +152,24 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
                                        "verified_sha256": actual,
                                        "backfill_reverified_sha256": file["sha256"]}
             continue
+        # Audit backfill, authoritative replay harness: the plugin
+        # template legitimately changed after the historical merge
+        # (e.g. replay-semantics alignment), so neither the declared
+        # artifact nor the reverified managed tree equals the
+        # historical blob.  The harness is merger-managed (see the
+        # changes loop below) and reverification just re-ran with the
+        # current template; accept and record all three digests.
+        # Only the two harness paths qualify — producer content
+        # mismatch still denies above/below.
+        if reverified_commit and path in managed_paths and path in {
+                "game/tools/scenario_replay.gd", "game/tools/scenario_replay.mjs"} \
+                and outcome.tree_files.get(path):
+            unchanged_managed[path] = {
+                "declared_sha256": file["sha256"],
+                "verified_sha256": actual,
+                "backfill_reverified_sha256": outcome.tree_files[path],
+                "harness_template_drift": True}
+            continue
         print(f"[release-evidence] mismatch path={path} declared={file['sha256']} "
               f"actual={actual} managed={path in managed_paths} "
               f"tree_file={outcome.tree_files.get(path)}", flush=True)
@@ -192,10 +211,10 @@ def build_candidate_receipt(git, row, outcome, group_entry, artifacts, removed, 
         elif path in {"game/tools/scenario_replay.gd", "game/tools/scenario_replay.mjs"}:
             # Authoritative replay harness injected by the engine plugin.
             change.update(writer="merger_managed", declared_base_sha256=change["before_sha256"])
-        elif contract and path in (contract.scenario_files or {}):
-            # Approved scenario files are authored by the scenario process,
-            # not the producing group; their digest is bound by the release
-            # contract (verify_scenario_binding above).
+        elif contract and (path in (contract.scenario_files or {}) or (is_seam_scenario_path(path) and path in (contract.scenario_files or {}))):
+            # Approved scenario files (incl. game/tests/scenarios/seams/*) are authored by
+            # the scenario process, not the producing group; their digest is bound by the
+            # release contract (verify_scenario_binding above).
             change.update(writer="scenario_managed", declared_base_sha256=change["before_sha256"])
         elif "/.godot/" in f"/{path}" or path.startswith(".godot/") or path.endswith((".import",".uid")):
             # Godot editor/build 生成目录（.godot/.gdignore 等）非生产者内容，
@@ -297,6 +316,18 @@ def verify_release_history(git, head, packages, *, extra_receipts=()):
                             "declared_sha256": file["sha256"], "verified_sha256": actual}
                         and _blob_digest(git, base, path) == actual
                         and (writers.get(path) or {}).get("writer") == "merger_managed"):
+                    used_unchanged.add(path)
+                    continue
+                entry = unchanged_managed.get(path)
+                if (path in {"game/tools/scenario_replay.gd",
+                             "game/tools/scenario_replay.mjs"}
+                        and isinstance(entry, dict)
+                        and entry.get("harness_template_drift") is True
+                        and entry.get("declared_sha256") == file["sha256"]
+                        and entry.get("verified_sha256") == actual
+                        and entry.get("backfill_reverified_sha256")):
+                    # 回放 harness 模板在历史合流后升级：回填回执
+                    # 三摘要齐备（声明/历史 blob/复验模板），接受。
                     used_unchanged.add(path)
                     continue
                 _deny("release_receipt_artifact_mismatch", commit=commit, path=path)

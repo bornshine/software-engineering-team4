@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-21。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 最后更新：2026-12-21（深夜合并后补记）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -38,6 +38,8 @@ QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-proto
 
 ### 2.1 编排器（L2）内置 Agent 与确定性子系统
 
+- 20261222 优化包本地验证：独立 QA 摘录预算关键文件（契约必备/运行时入口/声明测试/AC 点名，与 contract_grounding key_paths 同口径）按单文件硬上限（契约 24K、验收绑定按既有上限放大至 48K）优先全量摘录，剩余总预算（90K/验收绑定 150K，不变）水位均分非关键文件；关键文件超硬上限或总预算耗尽仍标 truncated 并按未证实拒绝，key_file_excerpt_status 与实际摘录同源（附 excerpt_chars/excerpt_limit）。此前按文件数均分使 game/src/main.gd（9166–9354 字节）被截断、INTEG 两波被拒（opt_wave7-15）。格式纠正仅传问题、缺失 AC 和已覆盖摘要，最多两轮，耗尽按 NO_VERDICT 处理。调用配置 max_tokens 默认 24576、上限 32768。L2 与共享接入校验仅对签批且纳入 handoff 哈希的 Step 4 符号豁免核对全量实际缺口，L2 warnings 记录符号和签批人。其他拦截器与 HARD 不变。
+
 > **维护要求**：每次修改编排器架构、Agent 角色/提示词/路由、门禁与验收策略、L2↔L3 协议或拓扑可视化并验证通过后，**必须同步更新本节与第 3 节现状**。
 
 L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`），当前仅内置 **2 个独立 LLM Agent 角色**（在 Studio「动态模型中心」独立槽位托管、可零重启热切换，严禁与 L3 生产模型混用），其余调度、建图、CPM、Git 沙箱与 L1 机械检查均为确定性 0-Token 引擎：
@@ -54,7 +56,11 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
    - **接入安检**：`handoff_loader.py`、`contract_validator.py`（规范化 SHA-256、兼容 v1.0~v1.2、物理隔离 `ideas_backlog.md`）。
    - **建图排期与减重**：`dag_builder.py`（Kahn 判环）、`estimator.py`、`cpm.py`（关键路径与 4 级优先级）、`tech_bootstrap.py`（`ST_*/EVT_*/IN_*` 契约与独占写域）、`descoping.py`（`Q3→Q0` 减重与核心保护）。
    - **调度/收敛/升版**：`engine.py`、`project_fsm.py`（7 态与 G1~G4 门禁）、`job_runner.py`、`budget_guard.py`、`context_packer.py`（L2-5 契约 ID 白名单与内部符号分离）、`delta_reconciler.py`（L2-6 返工上限/停滞检测/`QA_FAILED` 终态/Delta RFC 精确复用）、`change_request.py`。
-   - **沙箱 Git / L1 校验 / 协议桥 / 可视化**：`git_sandbox.py`、`workspace_manager.py`、`harness_bootstrap.py`、`verifier/level1.py`、`check_registry.py`、`deliverable_audit.py`、`e1_planner.py`、`e8_receiver.py`、`delegation_contract.py`、`execution_channel.py`、`integration_contract.py`、`topology.py`（只读拓扑与 `arch.risks` 风险文本格式化）、`server.py`（含独立架构画布静态路由 `/architecture.html`、`/architecture/` 与 Studio 重定向 `/architecture/` → `/orchestrator/architecture.html`）。
+   - **沙箱 Git / L1 校验 / 协议桥 / 可视化**：`git_sandbox.py`、`workspace_manager.py`、`harness_bootstrap.py`、`verifier/level1.py`、`check_registry.py`（`EXTENDED_CHECKS` 登记 4 项 `SEAM.*` 接缝检查与 2 项数值探针 `AUD.DUCKING.LATENCY_MS`/`PERF.FRAME_RATE.FPS`，不动 27 项 YAML 计数）、`deliverable_audit.py`、`e1_planner.py`、`e8_receiver.py`、`delegation_contract.py`、`execution_channel.py`、`integration_contract.py`、`topology.py`（只读拓扑、`arch.risks` 格式化与 `xintegr` 节点接缝回执/诊断投影）、`server.py`（含独立架构画布 `/architecture.html`、`/architecture/`，及接缝观测/迁移/CCR/撤回接口：`GET /acceptance-contract`、`GET /seam-receipts`、`POST /change-requests/v2`、`POST /acceptance-contract/migrate-v3`、`GET/POST /ccrs`、`POST /ccrs/<id>/decision`、`POST /acceptance-contract/changes/<id>/revoke`）。
+   - **L2 接缝治理、置信度归因、迁移与 Shadow-Mode 包络（A0a~Stage B2，2026-12-21，整合于 `origin/new-SE@bc5fb20` 之上）**：
+     - 与远端 `se_contracts/acceptance_contract.py`（单任务可执行契约与签名 CCR）零冲突并存，新增共享底座 `se_contracts/seam_governance.py`（冻结 `SeamVerifyReceipt`、`SeamReceiptStatus` 状态机、6 错误码、`[TARGET range=MIN~MAX target<=V]`/`target>=V` 零猜测解析器、`evaluate_target_threshold`/`resolve_threshold_ref`、`seam_scenario/v1`、结构化三元失败指纹 `compute_substantive_error_fingerprint` 与 `SubstantiveFailureTracker`）及 `se_contracts/seam_runner.py`（`seam_runner_code_digest()`、`SEAM.CONTRACT.SYMBOL_CLOSURE`、`SEAM.BUILD_AND_ENTRY_STATIC`、`SEAM.ASSET.INDEX_BINDING`、`SEAM.REPLAY.CROSS_MODULE`、`pack_tree_archive`/`extract_tree_from_delivery` 双模取树、L2 本地强制复跑 `HARD` 回放接缝 `l2_independent_rerun_hard_replay_seams` 与 Layer 1/2/3 防自证核销）。
+     - L2 编排器模块：`orchestrator/acceptance_compiler.py`（编译 `seam_clauses`/`seam_checkpoints`、R5-4 入口触发组硬校验、绑定资产交付物时自动发出 `SEAM.ASSET.INDEX_BINDING`）、`orchestrator/fault_localizer.py`（`fault_diagnosis/v1` 四级置信度 `INFRA`/`HIGH`/`MEDIUM`/`LOW`，保留 `solo_passed_tasks` 不替集成免责，`auto_reopen_high_confidence_only` 默认 `false`）、`orchestrator/acceptance_migration.py`（显式 `v2→v3` 条款 diff 迁移，变严/新接缝标脏且强制重走 G2 审批）、`orchestrator/acceptance_governor.py`（7 条 0-Token 包络守卫、Shadow Mode 默认开启恒返回 `REQUIRES_HUMAN`、`HARD`/冲突降档/`Q0` 硬锁仅人工、一键 `revoke`、`evaluate_shadow_mode_exit_gate` 强制 `N>=50` / 一致率 `>=90%` / 误放宽 `0%` / 零事故 / 负责人签批）、`orchestrator/change_request.py`（`change_request/v2` 与 `proven_capabilities` 三级分类）、`orchestrator/delta_reconciler.py`（依赖闭包含受影响 `XINTEG-*`/`QA-FINAL` 标脏，严格排除 `solo_only` 复用）；`se_contracts/release_plan.py` 以增量字段 `basis["seam_contract"]`/`seam_checkpoints`/`trusted_seam_runner_digests` 与远端 `basis["acceptance_contract"]` 零冲突共存；`se_contracts/scenario_runner.py` 增量支持 `seam_scenario/v1` 与 `author_seam_scenarios_for_matrix`（只引符号 `threshold_ref`）；`se_contracts/schemas.py::VerifyFinding` 与 `se_contracts/level2_qa.py` 新增可选结构化 `failure_category`（10 枚举）与 `failing_symbol_or_path`；`se_contracts/protocol.py` 新增 `ccr_decision` 与 `ADOPT_CONTRACT_REVISION`。
+     - L3 与前端配套：`execution_plane/total_store.py` 新增独立台账表 `total_seam_receipts`（6 元幂等主键含 `runner_env_digest`，不污染 `TotalPackageStatus`）；`execution_plane/total_merger.py` 两阶段 `promotion_pending` 提交 + `reconcile()` 崩溃恢复 + `_completion_blockers()` 阻断 `declare_complete`/`run_qa_final` + `FinalDelivery.tree_archive_ref`；`execution_plane/service.py` 写事务前附带 `seam_receipts`；`frontend/architecture.js` 在 `XINTEG` 抽屉展示真实接缝回执、归因诊断与导出 `change_request/v2` 按钮；`orchestrator_runtime.yaml` 默认 `ccr_enabled: false`、`envelope_policy.enabled: false`、`shadow_mode: true`。
 
 **整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
 
@@ -88,6 +94,16 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 审计记 `auto_approver`，不得冒充人工。
 
 ## 3. 当前状态（2026-12-21）
+
+- **20261222 优化包本地回归**（单测/夹具，无真实 API 发布证据）
+  - O1a/O7：Godot 脚本按组和错误码计波，同组连续两波 E8_L2_QA_MODEL_FAILED 返回 8。全链终局核对 RELEASED、real QA 资格、交付标签和同提交同树回执，缺证返回 9。dry-config 和 l1 单阶段成功不代表发布。
+  - O1b：见 §2.1。已验证缺 AC、格式错误、已有否决不得反转和预算分摊，真实模型截断改善待测。摘录预算后修（opt_wave7-15 INTEG 两波因 main.gd 摘录截断被拒）：关键文件优先全量（单文件硬上限 24K/验收绑定 48K）、剩余均分非关键、总预算不变，超硬上限仍 truncated 拒绝；定向测试 `KeyFileExcerptBudgetTests` 4 项（大关键+多小、超硬上限、入口未列必备、多关键耗尽总预算），相邻 test_l2_qa_contract_gate/test_acceptance_contract_v3/test_optimization_1222 共 38 项与 test_qa_grounding/test_review_excerpt_feedback/test_l2_l3_model_resilience 共 66 项通过（本地单测，未跑真实 API）。
+  - O4：两条 L3 镜像分支已传引擎，兼容构造器也按引擎取域。Godot/HTML 两种镜像的 INTEG-RUNTIME 写域摘要与 basis 一致。
+  - O2：归并保留合法未声明引用，Step 4 按种类和符号计数并补系统声明。熔断后须显式签批，冻结 note 使用 [WAIVE_STEP4_SYMBOLS]（脚本对应 --allow-step4-fuse-waiver），step4_waivers.json 纳入 manifest.files。未授权、篡改、多余缺口及其他检查失败仍阻断。
+  - tests/test_optimization_1222.py 10 项与相邻 91 项通过。另有 L1 HTTP 路由测试因沙箱拒绝创建套接字未验证。未跑全量、真实 API 或 Godot 发布。O3/O5/O6 未动。
+  - 联调声明加载门只要求总工程真实存在的 *_system.json（2026-12-22 batch2 SYS-002 无声明文件致 INTEG 永不过）：`integ_runtime.static_violations/system_declarations_for` 新增可选 `existing_paths`（None=清单不可知、旧口径全要求 fail-closed），不存在的推导声明豁免加载但进 warnings/日志留痕；service 三处取总合流 repo 清单、total_verify 取合流树、L2 QA 取工作区∪manifest，绝不按候选包清单过滤（禁写声明、会整门误放行）；声明存在未加载仍整包拒绝。定向测试 `IntegDeclarationExistenceTests` 7 项。
+  - 真实入口 finish 派发收敛（2026-12-22 batch2：main.gd 通用引擎只认 IN_BTN_PRESS/RELEASE、finish 无分支致 QA-FINAL real_entry_failed）：INTEG Godot AC/生产提示/审校新增 finish 别名硬规矩（`integ_runtime.GODOT_FINISH_RULE`，有无 SYS 都适用）——se_drive("finish") 须按声明模拟真实输入序列（press 多次达阈值再 release）经 transitions 到达 won，禁直写 se_state/ST_GAME_STATE="won"；静态门查运行时 .gd 有 finish 分支（测试内调用不算、main.gd 无全文不猜）+有声明时查直写 won，序列真达 won 仍由真实入口运行门判定。续跑脚本 QA-FINAL 打回后返工恢复：reject_total 置 release_rework_receipt 使 mutable=False、须 L2 重派新授权，波前先 recover_dispatch（sync+dispatch）再判 actionable，不再 STOP mutable=False；--restore-merged 对 QA-FINAL 打回组（本运行记账或 feedback 识别）禁 restore 缺陷旧版、走返工生产，误判 collateral 组仍可恢复。定向测试 `tests/test_finish_dispatch_rework.py` 10 项。
+  - 发布门 approval 标签漂移兼容（2026-12-22 batch2 6/6 合流后 QA-FINAL 前置误报 `active_candidate_receipt_invalid[TG-BOOTSTRAP-TECH]`）：续跑换 `SE_BATCH_LABEL` 使契约 `approval_id` 漂移（旧 `...-b2-20261222` vs 新 `...-one-click-door-godot-b2`），plan/scenario/实质字段不变，5 组旧回执绑定旧标签被误拒。`ReleaseContract.binding_matches` 仅当把当前契约 approval_id 换成回执标签后重算 `contract_sha256` 与回执一致（证明除标签外逐字段相同）才放行，发布门与 audit_backfill 跳过判断共用；任一实质字段漂移、伪造/篡改 binding 仍拒绝、须走 audit_backfill 真复验重绑。续跑脚本 approval_id 改按 project 稳定派生。定向测试 `tests/test_release_binding_label_drift.py` 4 项 + 发布门集成 1 项。
 
 - **病根修复本地评审**（`bornshine/root-causes-1221`，基于 `7d548b2`）：
 新增 v3 验收编译与溯源、签名 CCR 录入与待裁决、冻结数值接地模式、E1/E8 依据
@@ -168,6 +184,14 @@ Git 差异只含合流清单时跳过下游复验；其余变化仍按依赖标�
     （相对上一轮 111 模块 1099 ran / 16 skipped 新增 2 模块 16 项与 1 项 Godot 无 CLI 跳过，
     无新增失败或错误）；完整报告见 `docs/12_21_item53_structural_repair_report.md` 与
     `docs/12_21_item53_task4_5_report.md`。
+- **L2 接缝治理、置信度归因、迁移与 Shadow-Mode 包络（A0a~Stage B2，2026-12-21，整合于 `origin/new-SE@bc5fb20` 之上；单元/夹具验证，非真实 API）**：
+  - 与远端 `se_contracts/acceptance_contract.py` 零冲突并存：新增 `se_contracts/seam_governance.py`（冻结 `SeamVerifyReceipt`、6 错误码、`SeamReceiptStatus`、`[TARGET range=MIN~MAX target<=V]`/`target>=V` 解析、`seam_scenario/v1`、结构化三元指纹与 4 组缺失/自由文本负例）、`se_contracts/seam_runner.py`（含 `SEAM.CONTRACT.SYMBOL_CLOSURE`/`SEAM.BUILD_AND_ENTRY_STATIC`/`SEAM.ASSET.INDEX_BINDING`/`SEAM.REPLAY.CROSS_MODULE`、双模取树与 `HARD` 回放强制 L2 本地复跑）、`orchestrator/acceptance_compiler.py`、`orchestrator/fault_localizer.py`、`orchestrator/acceptance_migration.py`、`orchestrator/acceptance_governor.py`、`execution_plane/total_store.py` 独立台账 `total_seam_receipts` + `total_merger.py` 两阶段提交/崩溃恢复/`_completion_blockers()` 阻断、`frontend/architecture.js` XINTEG 回执/归因抽屉及 `/acceptance-contract`/`/seam-receipts`/`/change-requests/v2`/`/migrate-v3`/`/ccrs`/`/revoke` 接口。
+  - **Stage B3 未开启**：`orchestrator_runtime.yaml` 默认保持 `ccr_enabled: false`、`envelope_policy.enabled: false`、`shadow_mode: true`、`allow_hard_auto_modification: false`、`allow_auto_conflict_descoping: false`、`q0_requires_human: true`，须累计真实 API 样本 `N>=50`、一致率 `>=90%`、误放宽 `0%`、零事故并经负责人书面签批后方可开启自动包络。
+  - **验证结果（2026-12-21 整合后实跑，单测/夹具证据，非真实 API）**：
+    - `python -m unittest tests.test_acceptance_basis tests.test_a0a_seam_governance tests.test_a0b_replay_and_cr_v2 tests.test_a1_asset_delta_and_matrix tests.test_a2_localizer_migration_ui tests.test_stage_b_ccr_governor -v`：**33/33 OK（51.64s）**；
+    - 远端 item 53 / v3 契约回归（`test_acceptance_contract_v3`、`test_contract_execution`、`test_ccr_general_adjudication`、`test_ccr_boundary_flows`、`test_migration_contract_chain`、`test_projection_recovery`、`test_incidental_ccr_security`、`test_replay_semantics_consistency`、`test_qa_grounding`）：**81/81 OK**（加 `test_acceptance_basis` 9/9 OK 共 90 项）；
+    - 前端断言：`node tests/ui_truth_frontend.test.mjs` 通过、`node tests/test_arch_viz_frontend.mjs` **641 checks 通过**；
+    - 全量门禁 `python tools/test_gate.py full --jobs 8`：**118 模块 / 1140 ran / 16 skipped**，110 模块首次通过；发现并修复 `orchestrator/topology.py` `_build_architecture_view` 漏传 `overview` 参数（随后定向复跑 `test_r02_vertical_slice` + `test_v6_architecture` + `test_viz_topology` 46 项中全部 44 项 Python 用例通过，仅余 2 项 `node` 子进程 `WinError 5` 沙箱限制）；隔离复跑 `test_mock_e2e_flow` + `test_no_false_green` **15/15 OK**；其余失败项为 Windows 沙箱限制（`test_engine_plugins_godot_html`、`test_l3_release_hard_gate`、`test_single_chain_release_e2e`）。
   - **未完成**：证据预算自动分片/摘要续读未实现（当前仅超限降级为可重试
     `evidence_incomplete/NO_VERDICT`）；SYS/场景类人工批准后的 G2 重冻结完整 L2→L3
     重派真实链路未真跑验证（现有测试覆盖计划级 G2 重冻结登记）；本机无 Godot 4 CLI，
@@ -314,3 +338,76 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
 - **预算预留与重试计费**：L3-10 已落地非计费重试统计（429/超时/连接错误不扣 `calls_used`）、
 `served_model` 真实模型记录与在途换模型锁（`tests/test_l310_budget_and_roster.py`）；
 但真实付费 API 并发压测下的预算预留释放仍待实机联调验证，调预算前先核对 `non_billable_calls` 与预留口径。
+
+## 8. 待人类裁决的核心问题（2026-12-21 合并后；AI 禁止自行修复）
+
+> 以下问题已由本轮真实 API 测试（基线 `8814cdf`，结果 RELEASED，报告 `12_21_API测试报告_8814cdf.md`）
+> 与合并远端 `9138385/ff59155/81f57ba` 后的全量虚拟门禁实证。负责人明确要求：**不要由 AI 自行修改代码/测试/契约来“修绿”或绕过，交人类决策后再立项**。
+
+### 8.1 P0 合并后虚拟门禁 1 红：缺回执补发链与旧测试口径冲突，且存在无回执交付死锁
+
+- 当前 `new-SE@81f57ba` 全量门禁：**119 模块 / 118 通过 / 1 失败**（1148 ran / 12 skipped / 1 failure / 0 errors，383.14s）。
+  失败：`tests/test_new_se_execution_contract.py:138` `TestNewSEExecutionContract.test_merged_delivery_without_receipt_can_be_redispatched`，
+  断言 `self.eng.dispatch_ready_groups(PROJECT)["dispatched_groups"] == [BOOT]`，实际 `[]`（期望 `['TG-BOOTSTRAP-TECH']`）。
+- 归因（临时 worktree 只读复现，主工作树两处本地修改与此无关）：
+  - `81f57ba` 在 `orchestrator/engine.py:153-159` 把 `DELEGATED_RECEIPT_REQUIRED` 加入 `RETRYABLE_E8_FAILURE_CODES`，
+    并在 `:6488-6502` 给拒收回执设置 `retryable=True` 与 `resend_request`；`:6655-6661` 进入可重试分支后不设置 `rework_task_ids`，
+    任务停在 `WAITING_VERIFY` 而非 `FAILED`，`e1_planner.py:388-404` 的 `group_is_ready` 返回 False，故不再重派新 E1。
+  - 该测试断言的是旧语义（缺回执 → 返工并重派新 E1）；但实现同时存在真实死锁：用例故意让 L3 生成 `merge_audit_receipt` 时抛 `ValueError`，
+    L3 交付中根本没有 `merge_audit_receipt`，`execution_plane/service.py:2407-2418` 的补发分支却要求 `delivery.get("merge_audit_receipt")` 为真才补发，
+    `_emit_v6_delivered`（`:4246-4290`）也只重签“已有但 manifest 不一致”的回执；结果 L2 不重派、L3 不补发，该组永久卡在 `TECH_REJECTED`。
+  - 对照：`8814cdf` + `9138385` 的 `Sequence` 修复上该用例 PASS。
+- 人类需决策（AI 不实施）：
+  1. 补恢复路径：允许“`MILESTONE_ACTIVE` 但缺回执”的交付在收到 `resend_request` 时清标记并重铸回执；重铸失败要回报 L2 使其可重派新 E1；
+     同步把 `tests/test_new_se_execution_contract.py:134-141` 更新为新语义（可重试+`resend_request`，补发带回执后接收通过）。
+  2. 或明确采用“缺回执只补发、永不重派”，仅改测试断言 `dispatch=[]`，但须接受无回执交付无法自愈的风险。
+  3. 或回退/收敛 `81f57ba` 中 `DELEGATED_RECEIPT_REQUIRED` 的 retryable 语义与测试口径后再评估。
+- 本轮证据：`.team/1221_full_gate_after_pull.log`、`.team/1221_target_new_se_exec_contract.log`（本地未跟踪）。
+
+### 8.2 P0 A0a-B2 接缝治理在 G2 真实主线 fail-open
+
+- 冻结 `acceptance_basis/v3` 没有 `seam_contract` / `seam_checkpoints` / `trusted_seam_runner_digests`，L3 `total_seam_receipts=0`，整链未触发任何 `SEAM.*` 检查。
+- 根因：初始计划 `orchestrator/engine.py:947-958` 写入了接缝字段，但 G2 `approve_scenarios` 重发布（`:3387-3404`）未传入，
+  `se_contracts/release_plan.py::publish_plan` 只写传参；`execution_plane/server.py:442-455` 构造 `TotalMerger` 也未传 `seam_build_smoke_runner`；
+  `tests/test_a0a_seam_governance.py` 直接调 `publish_plan`，没有覆盖 G2 整链。
+- 人类需决策：是否修复 G2 重发布保留接缝字段并注入 build-smoke runner；修复后 `XINTEG-STATIC-01`/`SEAM.*` 会真正启用，
+  需要新 spec/新 runtime root 专项真跑，预期会新增硬约束与返工，不能在现有已 RELEASED 现场直接打开。
+
+### 8.3 P0 真实入口契约（real-entry/v1）的状态机没有进入需求/验收单一事实源
+
+- `se_contracts/entry_contract.py` 定义了发布门状态机，但 handoff/L1 需求没有定义胜负终局条件；
+  `context.py` 给 INTEG-RUNTIME 的验收 AC 只有 AC1–AC3，没有入口契约项；
+  `check_html_entry_contract` 只在 `execution_plane/html_release_entry.py` 与当前 fail-open 的 `seam_runner.py` 调用，
+  `integ_runtime.py` / `service.py` 筛选、`level2_qa.py`、总合流均不预检；`is_legal_entry_state` 允许 `:后缀` 与 `default_html_cases()`
+  精确断言 `before="playing"` / `after="won"` 冲突。
+- 本轮实证：INTEG v3 一路合入直到 QA-FINAL 才报缺 `won/lost`；v4 因 `playing:day1` 被浏览器前置断言拒；
+  最终 v6 由 `main.js playSession()` 单次点击跑完脚本化一局、`renderer.deriveGameStatus` 以 `curse>=3` 等启发式判终局才通过；
+  L2 QA 已将终局判定策略/第 7 日出口留白列为非阻断观察。
+- 人类需决策：补 L1/验收契约的终局语义表达位、把入口契约纳入 INTEG 验收项并前移确定性预检、统一后缀/精确匹配口径；
+  `entry_contract.py::html_entry_contract_prompt()` 已有一句“禁止把 day/night 写入 data-game-state、首次渲染保持 playing”的提示词消歧（本轮已提交），但不解决上述结构缺口。
+
+### 8.4 P0 SYS 声明式运行时语义缺少共享解释器
+
+- SYS `transitions`（`when_state` 算子 `{lt:3}`、规则声明顺序/同动作级联、`frame_policy`、内部记忆键）在回放侧
+  （`se_contracts/scenario_runner.py` / `templates/scenario_replay.mjs` 等）与 INTEG 生成的 `game/src/modules/gdd-m01/runtime_core.js` 两套实现。
+- 本轮实证：INTEG v5 的 `transitionMatchesState` 用严格相等，真实游戏运行时 `IN_CONCEAL_DISGUISE` 的 `{"lt":3}` 增量规则永不触发，
+  而 9 个批准场景回放全过；L2 QA 在真实入口通过后才发现。SYS-001 的“+1→阈值溢出”同动作级联也仍靠提示词+回放兜底，
+  glm-5.4 连续两版写反规则顺序；新 HEAD 收敛硬闸随后挂起。
+- 人类需决策：抽出跨层共享 JS 运行时/生成绑定，让回放、INTEG 游戏运行时、L2 确定性门使用同一语义实现，并补场景驱动真实运行时的检查
+  （涉及 `scenario_runner.py`、`templates/`、`context.py`、`integ_runtime.py`、`level1.py`、`level2_qa.py`、`total_verify.py`）。
+
+### 8.5 P1 R-03 局部修复缺少“失败检查 → 文件/范围”结构化定位契约
+
+- `execution_plane/repair.py::localize_repair_scope` 只从失败文本用路径子串匹配；`SYS.L1.v1` 场景失败文本无文件路径 → `not_localized`，
+  直接升级整份重生成；SYS-001 v1/v2、SYS-002 v1 的修复审计均为 `authorized_files: []`；两次同指纹触发收敛硬闸 `WAITING_DISPOSITION`，
+  本轮靠官方 `operator retryround`（`approval_source` 留痕、升级 qwen4-max）解挂。
+- 人类需决策：在 `VerifyFinding`/L1 报告/`check_registry.py` 增加结构化失败文件/范围定位，`service.py` 透传、`repair.py` 消费，
+  并与收敛硬闸/运营反馈区分“无法修复”和“未能定位”。
+
+### 8.6 P1 模型路由与 roster 独立性
+
+- 本轮 glm-5.4 对 INTEG 大包两次 300s 超时；qwen4-max 对 SYS-001 首次返回 17k 字非 JSON 文本（重试后成功）；
+  为续跑将 system 生产者切到 `auto/qwen4-max`（备份 `.team/1221_roster_glm_before_switch.json`），
+  此时 system 生产者与 `total_qa` 同模型，只满足 `total_qa != merge` 与 producer/reviewer 跨家族，独立性弱于上一轮；
+  Studio 启动还在 HTTP 监听前同步调用架构规划 LLM（首次 start 90s 超时，约 2.5min 才就绪）。
+- 人类需决策：是否增加任务级模型熔断/同档替代与 JSON 解析护栏、把启动架构规划异步化、以及补 producer 与 total_qa 的独立性校验/roster 调整。

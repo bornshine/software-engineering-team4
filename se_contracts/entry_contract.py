@@ -43,6 +43,7 @@ Godot（godot4-2d）
 from __future__ import annotations
 
 import copy
+import json
 import re
 from pathlib import Path
 from typing import Dict, List, Mapping, Union
@@ -113,6 +114,9 @@ def html_entry_contract_prompt() -> str:
         "（可带 :后缀如 playing:1），初始必须为 playing，每次状态变化必须同步更新"
         "该属性（如 stateNode.dataset.gameState = nextState），到达终局时必须为 "
         f"{'/'.join(ENTRY_TERMINAL_STATES)}。"
+        f"严禁把 day/night 等业务阶段名直接写入 {HTML_STATE_ATTRIBUTE}："
+        "须映射为上述词表值（如 playing:day1），且首次渲染后仍须保持 playing "
+        "直到核心玩法真实推进到新状态。"
         f"点击 {HTML_START_TESTID} 必须驱动真实核心玩法推进（禁止只翻状态造假）；"
         "若核心玩法需多次点击推进，保持该按钮可重复点击并在每次点击后更新状态。"
         f"发布门将用真实浏览器点击 {HTML_START_SELECTOR} 并断言 "
@@ -153,7 +157,7 @@ def entry_contract_prompt(engine_plugin_id: object = None) -> str:
 SourceLike = Union[Mapping[str, str], str, Path]
 
 _SKIP_DIR_PARTS = {"node_modules", ".godot", "__pycache__", "tests", "test"}
-_TEXT_SUFFIXES = {".html", ".htm", ".js", ".mjs", ".ts", ".tsx", ".gd"}
+_TEXT_SUFFIXES = {".html", ".htm", ".js", ".mjs", ".ts", ".tsx", ".gd", ".json"}
 
 
 def _collect_files(source: SourceLike) -> Dict[str, str]:
@@ -328,6 +332,120 @@ def check_html_entry_contract(source: SourceLike) -> List[str]:
     return errors
 
 
+# ---------------------------------------------------------------------------
+# Godot 终局证据：字面量直写，或 se_state 由共享状态 ST_GAME_STATE 派生
+# 且系统声明 JSON 的 set_state 能把 ST_GAME_STATE 置为 won/lost（batch2
+# 形态：终局值只在声明里，脚本里没有 "won" 字面量，旧检查误判缺终局）。
+# ---------------------------------------------------------------------------
+
+def _strip_gd_comments(script: str) -> str:
+    """去掉 GDScript 注释（保留字符串），注释里的状态词不算证据。"""
+    out, i, n = [], 0, len(script)
+    while i < n:
+        ch = script[i]
+        if ch in "\"'":
+            quote = ch * 3 if script.startswith(ch * 3, i) else ch
+            end = i + len(quote)
+            while end < n:
+                if script[end] == "\\" and len(quote) == 1:
+                    end += 2
+                    continue
+                if script.startswith(quote, end):
+                    end += len(quote)
+                    break
+                end += 1
+            out.append(script[i:end])
+            i = end
+        elif ch == "#":
+            while i < n and script[i] != "\n":
+                i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _assignment_rhs(code: str, match_end: int) -> str:
+    """取赋值号后到本语句结束（括号配平的换行不算结束）的 RHS 文本。"""
+    depth, i = 0, match_end
+    while i < len(code):
+        ch = code[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "\n" and depth == 0:
+            break
+        i += 1
+    return code[match_end:i]
+
+
+_SHARED_GAME_STATE_RE = re.compile(
+    r"""(?:\.get\s*\(\s*&?[\"']ST_GAME_STATE[\"']"""
+    r"""|\[\s*&?[\"']ST_GAME_STATE[\"']\s*\])""")
+_TERMINAL_LITERAL_RE = re.compile(r"""[\"'](?:won|lost)(?::[^\"']*)?[\"']""")
+
+
+def _se_state_derived_from_shared(code: str) -> bool:
+    """se_state 是否由共享状态 ST_GAME_STATE 派生（赋值或 getter 返回）。"""
+    for match in re.finditer(r"\bse_state\b[^=\n]*=(?!=)", code):
+        if _SHARED_GAME_STATE_RE.search(_assignment_rhs(code, match.end())):
+            return True
+    getter = re.search(r"^\s*func\s+se_get_state\s*\(", code, re.MULTILINE)
+    if getter:
+        body = code[getter.end():]
+        nxt = re.search(r"^func\s", body, re.MULTILINE)
+        if nxt:
+            body = body[:nxt.start()]
+        for ret in re.finditer(r"\breturn\b([^\n]*)", body):
+            if _SHARED_GAME_STATE_RE.search(ret.group(1)):
+                return True
+    return False
+
+
+def _declared_terminal_set_state(json_texts) -> bool:
+    """系统声明 JSON 里是否有 set_state 把 ST_GAME_STATE 置为 won/lost。
+
+    须真解析 JSON 并核对 set_state 映射：注释/字符串里提及 won、
+    when_state 匹配 won、其它状态键置 won 都不算终局证据。
+    """
+    def walk(node) -> bool:
+        if isinstance(node, dict):
+            set_state = node.get("set_state")
+            if isinstance(set_state, dict):
+                value = set_state.get("ST_GAME_STATE")
+                if isinstance(value, str) and \
+                        value.split(":", 1)[0] in ENTRY_TERMINAL_STATES:
+                    return True
+            return any(walk(v) for v in node.values())
+        if isinstance(node, list):
+            return any(walk(v) for v in node)
+        return False
+
+    for text in json_texts:
+        try:
+            if walk(json.loads(text)):
+                return True
+        except (ValueError, TypeError):
+            continue
+    return False
+
+
+def _gd_terminal_literal_evidence(code: str) -> bool:
+    """脚本直写终局：se_state 赋值 RHS / return / se_state 键映射含 won/lost。
+
+    仅注释（已剥离）或无关字符串提及 won 不算证据。
+    """
+    for match in re.finditer(r"\bse_state\b[^=\n]*=(?!=)", code):
+        if _TERMINAL_LITERAL_RE.search(_assignment_rhs(code, match.end())):
+            return True
+    if re.search(r"\breturn\s+[\"'](?:won|lost)(?::[^\"']*)?[\"']", code):
+        return True
+    return bool(re.search(
+        r"""[\"']se_state[\"']\s*:\s*[\"'](?:won|lost)(?::[^\"']*)?[\"']""",
+        code))
+
+
 def check_godot_entry_contract(source: SourceLike) -> List[str]:
     """确定性检查 Godot 产物是否暴露 se_state/se_drive；返回错误列表。
 
@@ -340,7 +458,13 @@ def check_godot_entry_contract(source: SourceLike) -> List[str]:
     # tools/ 下是平台回放/单测工具，其中的 se_drive 字样不算游戏实现。
     game_gd = {p: t for p, t in gd_files.items()
                if "/tools/" not in f"/{p}" and not p.startswith("tools/")}
-    script_all = "\n".join(game_gd.values())
+    script_all = _strip_gd_comments("\n".join(game_gd.values()))
+    # 系统声明 JSON（终局 set_state 证据）；tools/ 下同脚本一样不算产物。
+    declaration_json = [
+        t for p, t in files.items()
+        if p.lower().endswith(".json")
+        and "/tools/" not in f"/{p}" and not p.startswith("tools/")
+    ]
 
     has_state = bool(
         re.search(r"^\s*(?:@export\s+)?var\s+se_state\b", script_all, re.MULTILINE)
@@ -356,9 +480,11 @@ def check_godot_entry_contract(source: SourceLike) -> List[str]:
             "缺核心交互入口 se_drive：主场景根节点脚本须暴露 "
             "func se_drive(action: String) -> void，执行命名核心交互并驱动"
             "真实玩法逻辑更新 se_state（禁止只翻状态变量造假）。")
+    # 值限定同行：宽松 [^"']* 会跨字符串边界吞入整段代码误判
+    # 不合法（2026-12-21 波80 真跑实证）；同行非法值仍被捕获校验。
     initial = re.findall(
-        r"var\s+se_state\b[^=\n]*=\s*[\"']([^\"']*)[\"']", script_all)
-    assigned = re.findall(r"\bse_state\s*=\s*[\"']([^\"']*)[\"']", script_all)
+        r"var\s+se_state\b[^=\n]*=\s*[\"']([^\"'\n]*)[\"']", script_all)
+    assigned = re.findall(r"\bse_state\s*=\s*[\"']([^\"'\n]*)[\"']", script_all)
     for value in [*initial, *assigned]:
         if not is_legal_entry_state(value):
             errors.append(
@@ -368,10 +494,16 @@ def check_godot_entry_contract(source: SourceLike) -> List[str]:
         errors.append(
             '缺初始状态 "playing"：se_state 初始必须为 "playing"，'
             "发布门驱动前先断言该状态。")
-    if has_state and not re.search(r"[\"'`](?:won|lost)[\"'`]", script_all):
+    terminal_evidence = _gd_terminal_literal_evidence(script_all) or (
+        _se_state_derived_from_shared(script_all)
+        and _declared_terminal_set_state(declaration_json)
+    )
+    if has_state and not terminal_evidence:
         errors.append(
             '缺终局状态 won/lost：核心玩法到达终局时 se_state 必须为 "won"'
-            '（或 "lost"），发布门以终局断言证明游戏可玩到结局。')
+            '（或 "lost"；或 se_state 由 ST_GAME_STATE 派生且系统声明 '
+            'set_state 含 {"ST_GAME_STATE": "won"}），'
+            '发布门以终局断言证明游戏可玩到结局。')
     return errors
 
 

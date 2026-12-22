@@ -160,6 +160,76 @@ class GodotEntryContractTests(unittest.TestCase):
         errors = check_godot_entry_contract(files)
         self.assertTrue(any("se_drive" in e for e in errors), errors)
 
+    # batch2 形态：se_state 由 ST_GAME_STATE 派生，终局 won 只在系统
+    # 声明 JSON 的 set_state 里，脚本无 "won" 字面量——旧检查误判缺终局。
+    BATCH2_MAIN = (
+        "extends Node2D\n"
+        'var se_state: String = "playing"\n'
+        "var _shared_state: Dictionary = {}\n"
+        "func _sync_state() -> void:\n"
+        '\tse_state = str(_shared_state.get("ST_GAME_STATE", "playing"))\n'
+        "func se_drive(action: String) -> void:\n"
+        "\t_sync_state()\n")
+    BATCH2_SYSTEM = (
+        '{"transitions": [{"on_input": "IN_FINISH",'
+        ' "set_state": {"ST_GAME_STATE": "won"}}]}')
+
+    def test_derived_se_state_with_declared_terminal_passes(self):
+        files = {
+            "game/src/main.gd": self.BATCH2_MAIN,
+            "game/src/systems/sys-001/sys-001_system.json":
+                self.BATCH2_SYSTEM,
+        }
+        self.assertEqual(check_godot_entry_contract(files), [])
+
+    def test_derived_se_state_passes_from_checkout_dir(self):
+        # 调用方传 checkout 目录：声明 JSON 须被收集（旧后缀表漏 .json）。
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            system = root / "game" / "src" / "systems" / "sys-001"
+            system.mkdir(parents=True)
+            (root / "game" / "src" / "main.gd").write_text(
+                self.BATCH2_MAIN, encoding="utf-8")
+            (system / "sys-001_system.json").write_text(
+                self.BATCH2_SYSTEM, encoding="utf-8")
+            self.assertEqual(check_godot_entry_contract(root), [])
+
+    def test_declared_terminal_without_derivation_rejected(self):
+        files = {
+            "game/src/main.gd": (
+                "extends Node2D\n"
+                'var se_state: String = "playing"\n'
+                "func se_drive(action: String) -> void:\n\tpass\n"),
+            "game/src/systems/sys-001/sys-001_system.json":
+                self.BATCH2_SYSTEM,
+        }
+        errors = check_godot_entry_contract(files)
+        self.assertTrue(any("终局" in e for e in errors), errors)
+
+    def test_derived_without_declared_terminal_rejected(self):
+        for system in (
+                '{"transitions": [{"set_state":'
+                ' {"ST_GAME_STATE": "playing"}}]}',
+                '{"transitions": [{"set_state": {"ST_OTHER": "won"},'
+                ' "when_state": {"ST_GAME_STATE": "won"}}]}'):
+            files = {
+                "game/src/main.gd": self.BATCH2_MAIN,
+                "game/src/systems/sys-001/sys-001_system.json": system,
+            }
+            errors = check_godot_entry_contract(files)
+            self.assertTrue(any("终局" in e for e in errors), errors)
+
+    def test_comment_or_string_mention_of_won_rejected(self):
+        files = {"game/src/main.gd": (
+            "extends Node2D\n"
+            '# 终局时 se_state = "won"\n'
+            'var se_state: String = "playing"\n'
+            'var hint: String = "won"\n'
+            "func se_drive(action: String) -> void:\n"
+            '\tprint("won")\n')}
+        errors = check_godot_entry_contract(files)
+        self.assertTrue(any("终局" in e for e in errors), errors)
+
 
 class ProducerPromptTests(unittest.TestCase):
     def _task(self, kind, **kwargs):

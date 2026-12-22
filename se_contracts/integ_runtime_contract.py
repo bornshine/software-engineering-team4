@@ -46,12 +46,14 @@ def production_task_ids(task_ids: Iterable[str]) -> List[str]:
     return sorted({str(tid) for tid in task_ids if str(tid).strip()})
 
 
-def build_runtime_integration_task(production_ids: Iterable[str]) -> TaskRecord:
+def build_runtime_integration_task(production_ids: Iterable[str], engine=None) -> TaskRecord:
     """Construct the L2 INTEG-RUNTIME task record.
 
     Field-by-field parity with ``execution_plane.integ_runtime.build_task`` is
     asserted by tests; changing either side without the other fails CI.
     """
+    from .release_plan import runtime_scope_for
+
     return TaskRecord(
         task_id=TASK_ID,
         title=TITLE,
@@ -62,6 +64,6 @@ def build_runtime_integration_task(production_ids: Iterable[str]) -> TaskRecord:
         gdd_ref=None,
         priority="P0",
         depends_on=production_task_ids(production_ids),
-        writable_paths=list(WRITE_SCOPE),
+        writable_paths=list(runtime_scope_for(engine)),
         guidance_notes=[GUIDANCE_NOTE],
     )

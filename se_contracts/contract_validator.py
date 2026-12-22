@@ -211,7 +211,43 @@ def validate_manifest_integrity(
     return warn_list
 
 
-def _check_signature_and_interceptors(manifest: Manifest) -> None:
+def verified_symbol_waivers(bundle: HandoffBundle):
+    """仅接受被交接摘要覆盖、与当前缺口逐项一致的签批清单。"""
+    import json
+    import re
+
+    m = bundle.manifest
+    sig = m.approval_signature
+    if m.interceptors_passed.cross_table_state_event_closed or "[WAIVE_STEP4_SYMBOLS]" not in sig.note:
+        return set()
+    path = Path(bundle.source_dir) / "step4_waivers.json"
+    entry = next((f for f in m.files if f.path == path.name and f.role == "step4_waivers"), None)
+    if not entry or not path.is_file() or path.is_symlink() or compute_file_sha256(path) != entry.sha256:
+        return set()
+    expected = set()
+    for kind, prefix, declarations, refs in (
+        ("STATE", "ST_", "exposed_state_ids", "linked_state_ids"),
+        ("EVENT", "EVT_", "emitted_event_ids", "trigger_event_ids"),
+    ):
+        known = {v.id for sys in bundle.system_requirements.stage_deliverables
+                 for v in getattr(sys, declarations)}
+        for table in (bundle.art_requirements, bundle.audio_requirements, bundle.narrative_requirements):
+            for item in table.stage_deliverables:
+                for symbol in getattr(item, refs, []) or []:
+                    if symbol not in known:
+                        if not re.fullmatch(prefix + r"[A-Z0-9_]+", symbol):
+                            return set()
+                        expected.add(("UNDECLARED_" + kind + "_REF", symbol))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return set()
+    if data == {"approved_by": sig.approved_by, "symbols": [list(x) for x in sorted(expected)]}:
+        return expected
+    return set()
+
+
+def _check_signature_and_interceptors(manifest: Manifest, *, waived=False) -> None:
     if manifest.contract_version not in ALLOWED_CONTRACT_VERSIONS:
         raise OrchestratorError(
             "ERR_CONTRACT_VERSION_UNSUPPORTED",
@@ -229,7 +265,7 @@ def _check_signature_and_interceptors(manifest: Manifest) -> None:
     required_checks = [
         ic.linked_gdd_ref_integrity,
         ic.system_no_how_blacklist_clean,
-        ic.cross_table_state_event_closed,
+        ic.cross_table_state_event_closed or waived,
         ic.feasibility_cold_reader_audit,
     ]
     optional_checks = [
@@ -279,7 +315,7 @@ def validate_handoff_for_execution(
 
     bundle = load_handoff_bundle(handoff_dir, auxiliary_mode=auxiliary_mode)
     manifest = bundle.manifest
-    _check_signature_and_interceptors(manifest)
+    _check_signature_and_interceptors(manifest, waived=bool(verified_symbol_waivers(bundle)))
     validate_manifest_integrity(Path(bundle.source_dir), manifest, auxiliary_mode=auxiliary_mode)
     if auxiliary_mode == "strict":
         for aux in bundle.auxiliary_files:

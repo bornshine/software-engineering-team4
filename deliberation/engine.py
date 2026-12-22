@@ -2160,6 +2160,35 @@ class DeliberationEngine:
         """语义类可修复 issue：非机械类且体检员给出了明确改写方向。"""
         return issue.code not in cls._STEP4_MECHANICAL_CODES and bool((issue.suggested_fix or "").strip())
 
+    @staticmethod
+    def _declare_missing_symbols(candidate, issues):
+        import re
+
+        systems = [sf.system_deliverable for sf in candidate.step3.system_fills.values()]
+        if not systems:
+            return 0
+        count = 0
+        for code, prefix, field in (
+            ("UNDECLARED_STATE_REF", "ST_", "exposed_state_ids"),
+            ("UNDECLARED_EVENT_REF", "EVT_", "emitted_event_ids"),
+        ):
+            declared = {x["id"] for sys in systems for x in getattr(sys, field)}
+            for symbol in sorted({i.symbol for i in issues if i.code == code} - declared):
+                if not re.fullmatch(prefix + r"[A-Z0-9_]+", symbol):
+                    continue
+                ref_field = "linked_state_ids" if prefix == "ST_" else "trigger_event_ids"
+                refs = [item for disc in ("narrative", "art", "audio")
+                        for item in candidate.step3.reduced_requirements.get(disc, {}).get("stage_deliverables", [])
+                        if symbol in item.get(ref_field, [])]
+                targets = {item.get("linked_gdd_ref") for item in refs}
+                owner = next((s for s in systems if s.linked_gdd_ref in targets), systems[0])
+                entry = {"id": symbol, "meaning": symbol[len(prefix):].replace("_", " ").lower()}
+                if prefix == "ST_":
+                    entry["value_type"] = "number"
+                getattr(owner, field).append(entry)
+                count += 1
+        return count
+
     def step4_auto_fix(self, project_id: str, *, stream_id: Optional[str] = None) -> Tuple[DeliberationSession, Step4AuditReport]:
         """针对 Step 4 体检红灯问题执行一键自动修复并重检（机械清洗 + 语义修复；熔断后仍有可修复项时放宽至 max_rounds+3 硬顶）。"""
         from .step2_skeleton import clamp_pacing_budget
@@ -2175,7 +2204,7 @@ class DeliberationEngine:
             _fixable = bool(
                 _last
                 and any(
-                    i.code in ("DUPLICATE_REQ_ID", "CANON_RULE_MISMATCH", "CANON_CONTRADICTS_SEED")
+                    i.code in ("UNDECLARED_STATE_REF", "UNDECLARED_EVENT_REF", "DUPLICATE_REQ_ID", "CANON_RULE_MISMATCH", "CANON_CONTRADICTS_SEED")
                     or self._step4_semantic_fixable(i)
                     for i in _last.issues
                 )
@@ -2215,7 +2244,7 @@ class DeliberationEngine:
             return ([cleaned] if cleaned else []), True
 
         # 锁外执行清洗、节奏校准、Tree Reduce 与整表复述 LLM 调用
-        fixes_applied = 0
+        fixes_applied = self._declare_missing_symbols(candidate, _last.issues if _last else [])
         # 1. 清理系统 5 槽位缺失、占位词与底层技术实现黑名单
         for sf in candidate.step3.system_fills.values():
             title = sf.system_deliverable.title or sf.sys_id

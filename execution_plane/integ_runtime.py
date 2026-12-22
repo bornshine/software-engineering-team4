@@ -22,12 +22,15 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from se_contracts.schemas import TaskKind, TaskRecord
 from se_contracts.write_scope import is_path_allowed
+
+logger = logging.getLogger(__name__)
 
 GROUP_ID = "TG-INTEG-RUNTIME"
 TASK_ID = "INTEG-RUNTIME"
@@ -273,6 +276,27 @@ GODOT_FORBIDDEN_PATHS: List[str] = [
     "game/addons/",
 ]
 
+#: 真实入口 finish 别名（2026-12-22 batch2 实证）：发布门 godot_cases 固定
+#: step action="finish" 期望 playing->won，但 SYS 声明的真实输入可能是
+#: IN_BTN_PRESS/IN_BTN_RELEASE 这类玩法输入、根本没有 finish/mode=finish
+#: 规则；生产者只写通用转移引擎、不实现 finish 别名时，finish 派发落空、
+#: 状态停在 playing，QA-FINAL real_entry_failed。finish 是入口契约的完成
+#: 别名，不是声明输入：必须在联调层把别名翻译成声明的真实转移序列。
+GODOT_FINISH_RULE = (
+    "真实入口 finish 别名硬规矩：发布门固定以 se_drive(\"finish\") 驱动、"
+    "期望 se_state 由 playing 变为 won，se_drive 必须显式处理 action==\"finish\"。"
+    "finish 必须经真实转移序列到达 won：按 SYS 声明 transitions 推导一条合法"
+    "输入序列（如 IN_BTN_PRESS 重复推进使张力/进度达到阈值、再 "
+    "IN_BTN_RELEASE 命中终局转移），逐个以声明原始 on_input 推进同一共享"
+    "状态（有界循环或声明推导的固定序列均可，终局只能由 transitions 的 "
+    "set_state 产生）；声明已有 mode=finish 规则时命中该规则推进即可。"
+    "禁止 finish 分支直接 se_state=\"won\"、直接写 ST_GAME_STATE=\"won\" 或"
+    "跳过 when_state 绕玩法（静态门扫描、审校判 FAIL）；也禁止只认声明输入、"
+    "对 finish 无分支——无 finish 处理静态门整包拒绝，处理存在但序列不达 "
+    "won 仍由真实入口运行门拒绝。集成测试须断言 se_drive(\"finish\") 后 "
+    "se_state==\"won\"（经上述真实序列，非测试内直写状态）。"
+)
+
 
 def engine_family(engine: Any = None) -> str:
     """引擎族：id 含 godot 为 godot，其余（html5-web/web-canvas-ts/未知）为 html。"""
@@ -398,7 +422,7 @@ def acceptance_criteria_for(params: Dict[str, Any]) -> List[Dict[str, str]]:
             "输入与路径正确：玩家输入经统一适配层转换为契约输入 "
             "{input: id, seq} 再推进共享状态，seq 单调递增且由状态推导；"
             "资源/索引路径用 res:// 相对 game/ 根解析，无盘符/绝对路径/"
-            "../ 逃逸。")
+            "../ 逃逸。" + GODOT_FINISH_RULE)
     else:
         ac1 = (
             "构建/冒烟不回归：总合流 INTEG.BUILD.SMOKE 实跑通过，"
@@ -472,7 +496,8 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "ext_resource 引用 res://src/main.gd）、game/src/main.gd 为实质"
             "入口脚本；联调核心放 game/scripts/，场景放 game/scenes/。"
             "集成测试 game/tests/integration/runtime_integration.gd 为可无头"
-            "运行的 GDScript（extends SceneTree 或等价入口，失败 quit(非零)）。")
+            "运行的 GDScript（extends SceneTree 或等价入口，失败 quit(非零)）。"
+            + GODOT_FINISH_RULE)
     else:
         entry_rules = (
             "入口形态：纯运行时核心放写域模块目录（如 "
@@ -510,7 +535,12 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "各 SYS 声明的输入命名不一致（IN_PRESS/IN_IN_PRESS/se_drive/IN_SE_DRIVE 并存），"
             "se_drive(action) 必须通用派发：对全部已注册声明，凡输入 id 规范化"
             "（剥重复 IN_ 前缀、转小写）后等于 action，或其 transitions 带 mode==action，"
-            "都以该声明原始 on_input 推进；action=finish 时命中带 mode=finish 的规则。"
+            "都以该声明原始 on_input 推进；action=finish 时命中带 mode=finish 的规则；"
+            "声明无 mode=finish 规则、只有玩法输入（如 IN_BTN_PRESS/RELEASE）时，"
+            "finish 别名必须模拟声明的真实输入序列：按 transitions 的 when_state/"
+            "set_state/clamp 推导（如 press 多次使进度量达到 release 终局转移的"
+            "阈值、再 release），逐个原始 on_input 推进同一共享状态直至终局转移"
+            "把状态置 won，有界防死循环；禁止 finish 直接赋 won 绕过 when_state。"
             "无 mode 的规则与回放器同语义：on_input 规范化后为 se_drive 且无 mode 的"
             "when_state 转移是状态驱动规则，每次 se_drive(any action) 都必须按声明顺序"
             "求值（只看 when_state 是否满足），禁止要求 mode==action 才命中——否则"
@@ -597,8 +627,15 @@ def review_note_for(params: Dict[str, Any]) -> str:
         systems = (
             "本项目无 SYS：产物是否未编造系统声明/状态机/业务规则，集成"
             "测试是否未内嵌 transitions/on_input/on_event 自造声明；")
+    finish = (
+        "Godot 入口 se_drive 是否显式处理 action==\"finish\" 且经声明真实"
+        "转移序列（如 press 多次达阈值再 release）到达 won，finish 分支"
+        "直接 se_state=\"won\"/直写 ST_GAME_STATE=\"won\" 绕玩法、或对 "
+        "finish 无分支必判 FAIL；"
+        if params.get("engine_family") == "godot" else "")
     return (
         "本任务是 INTEG-RUNTIME 运行时联调包（静态审阅口径）：逐项核对——"
+        + finish
         + systems
         + "叙事/美术/音频反馈是否按 generated 索引 binds/when 通用解析且无"
         "硬编码 line_id/asset_id/台词；开局事件是否只用契约真实事件并经"
@@ -910,6 +947,18 @@ _EMBEDDED_DECLARATION_PATTERNS = (
 )
 
 
+#: finish 别名静态门（Godot）：运行时 .gd（集成测试不算处理）须出现
+#: "finish" 字面量分支；有 SYS 声明时禁止直写终局状态绕 transitions。
+#: 静态门只查处理存在/直写作弊，不证明序列真达 won——那仍由真实入口
+#: 运行门（godot_cases finish->won 实跑）判定，静态通过不误放行发布。
+_FINISH_LITERAL = re.compile(r"""["']finish["']""")
+_DIRECT_WON_PATTERNS = (
+    re.compile(r"""\bse_state\s*(?::\s*[A-Za-z_]\w*)?\s*=(?!=)\s*["']won["']"""),
+    re.compile(r"""\[\s*["']ST_GAME_STATE["']\s*\]\s*=(?!=)\s*["']won["']"""),
+    re.compile(r"""\.ST_GAME_STATE\s*=(?!=)\s*["']won["']"""),
+)
+
+
 def _loads_real_declaration(text: str, rel: str) -> bool:
     """集成测试是否加载真实声明原文件：文件名逐字出现 + 加载机制。
 
@@ -935,12 +984,72 @@ def _loads_real_declaration(text: str, rel: str) -> bool:
                           + re.escape(filename), text))
 
 
-def system_declarations_for(session: Any = None, bundle: Any = None) -> List[str]:
+def _normalize_rel_path(path: Any) -> str:
+    return str(path or "").replace("\\", "/").lstrip("./")
+
+
+def existing_system_declarations(root: Any) -> Optional[List[str]]:
+    """总工程/候选合流树中真实存在的系统声明清单；清单不可知返回 None。
+
+    root 必须是总工程 head 工作树或「总工程 + 候选」合流树（total_verify
+    的 candidate worktree、service 的总合流 repo、L2 QA 的候选工作区），
+    不能是联调候选包本身——联调写域禁写 *_system.json，候选包清单里永远
+    没有已合流声明，按它过滤会把加载门整门放行。root 不存在或不像总工程
+    树（无 game/）时返回 None，调用方据此保持旧口径（推导清单全要求，
+    fail-closed），不得把「不知道」当「不存在」。
+    """
+    if root is None:
+        return None
+    base = Path(root)
+    if not base.is_dir() or not (base / "game").is_dir():
+        return None
+    return sorted(
+        path.relative_to(base).as_posix()
+        for path in base.glob("game/src/systems/*/*_system.json")
+        if path.is_file()
+    )
+
+
+def filter_existing_declarations(
+    declarations: Sequence[str],
+    existing_paths: Optional[Iterable[str]],
+) -> Tuple[List[str], List[str]]:
+    """按真实存在清单过滤推导声明，返回 (须加载, 不存在而豁免)。
+
+    existing_paths=None 表示存在清单不可知：不豁免任何声明（旧口径）。
+    豁免项必须留痕：本函数记 warning 日志，调用方另应把豁免清单写进
+    检查 evidence（static_violations 的 warnings 出参即为此设）。
+    只过滤不扩张：存在但不在推导清单内的声明不新增加载要求。
+    """
+    derived = [str(path) for path in declarations]
+    if existing_paths is None:
+        return derived, []
+    existing = {_normalize_rel_path(path) for path in existing_paths}
+    kept = [path for path in derived if _normalize_rel_path(path) in existing]
+    missing = [path for path in derived if _normalize_rel_path(path) not in existing]
+    for rel in missing:
+        logger.warning(
+            "系统声明 %s 在总工程中不存在（handoff 有该 SYS 需求但无生产"
+            "任务/声明文件未合流），联调加载门不要求加载该声明", rel)
+    return kept, missing
+
+
+def system_declarations_for(
+    session: Any = None,
+    bundle: Any = None,
+    existing_paths: Optional[Iterable[str]] = None,
+) -> List[str]:
     """Derive the runtime-consumed SYS declaration paths from the real handoff.
 
     The original validation only knew the xiyou fixture's ``sys-001`` /
     ``sys-002`` names.  Callers with session/bundle pass the derived list so
     the same static gate works for any project's SYS requirements.
+
+    existing_paths 给出时（总工程真实存在的 *_system.json 清单，见
+    existing_system_declarations）只保留真实存在的声明：handoff 有 SYS
+    需求但声明文件从未生产/合流时，要求联调测试加载不存在的文件会让
+    INTEG 永远无法通过（2026-12-22 batch2 SYS-002 实证）。被过滤的
+    声明记 warning 日志留痕；existing_paths=None 保持旧口径全要求。
     """
     req_ids: List[str] = []
     sys_reqs = getattr(bundle, "system_requirements", None) if bundle is not None else None
@@ -959,10 +1068,12 @@ def system_declarations_for(session: Any = None, bundle: Any = None) -> List[str
         if not req_ids:
             states = getattr(getattr(session, "state_events", None), "states", None) or []
             req_ids = [str(getattr(state, "owner_req")) for state in states if getattr(state, "owner_req", None)]
-    return [
+    derived = [
         f"game/src/systems/{rid.lower()}/{rid.lower()}_system.json"
         for rid in sorted(set(req_ids))
     ]
+    kept, _missing = filter_existing_declarations(derived, existing_paths)
+    return kept
 
 
 def static_violations(
@@ -970,6 +1081,8 @@ def static_violations(
     *,
     system_declarations: Optional[Sequence[str]] = None,
     engine: Any = None,
+    existing_paths: Optional[Iterable[str]] = None,
+    warnings: Optional[List[str]] = None,
 ) -> List[str]:
     """确定性静态门：必备文件（含集成测试）、骨架残留、入口引用、写域，
     以及集成测试假声明门（禁内嵌 transitions/on_input/on_event 定义、
@@ -985,6 +1098,14 @@ def static_violations(
     main.gd；html 原样）。system_declarations 传空列表表示本项目无 SYS：
     不要求加载任何声明（但仍禁内嵌自造声明）；传 None 保持旧默认
     （西游 sys-001/002）向后兼容，真实调用方应传推导结果。
+
+    existing_paths 是总工程/合流树中真实存在的 *_system.json 清单
+    （existing_system_declarations 产出）：推导声明不在清单内 = 该 SYS
+    声明从未生产/合流，不要求加载（否则 INTEG 永远无法通过），但豁免
+    必须留痕——写入 warnings 出参（调用方落检查 evidence）并记日志，
+    不得静默。existing_paths=None（清单不可知）不豁免任何声明。
+    注意 files 是联调候选包、禁写 *_system.json，绝不能拿 files 清单
+    当 existing_paths（会整门误放行）；声明真实存在但未加载仍整包拒绝。
     """
     violations: List[str] = []
     declarations = (
@@ -992,6 +1113,13 @@ def static_violations(
         if system_declarations is not None
         else list(REAL_SYSTEM_DECLARATIONS)
     )
+    declarations, missing_declarations = filter_existing_declarations(
+        declarations, existing_paths)
+    if missing_declarations and warnings is not None:
+        warnings.extend(
+            f"系统声明 {rel} 在总工程中不存在（无生产任务/未合流），"
+            "联调加载门豁免加载该声明"
+            for rel in missing_declarations)
     scope = write_scope_for(engine)
     required_files = required_files_for(engine)
     required_tests = required_test_files_for(engine)
@@ -1042,6 +1170,10 @@ def static_violations(
             if embedded:
                 if declarations:
                     remedy = "必须加载真实 " + " 与 ".join(declarations) + " 原文件"
+                elif missing_declarations:
+                    remedy = ("本项目 SYS 声明文件尚未合流（"
+                              + " 与 ".join(missing_declarations)
+                              + " 不存在），不得编造系统声明")
                 else:
                     remedy = "本项目无 SYS，不得编造系统声明"
                 violations.append(
@@ -1065,6 +1197,38 @@ def static_violations(
                     "Godot FileAccess+JSON.parse_string）："
                     "集成测试只能用真实声明，禁止内嵌自造 "
                     "transitions/on_input/on_event，整包拒绝")
+    # finish 别名门（Godot）：main.gd 全文在交付内时，运行时 .gd 必须有
+    # finish 处理分支（集成测试里调用 se_drive("finish") 不算处理）；
+    # main.gd 缺失/无全文时不猜（必备文件门与真实入口运行门兜底拒绝）。
+    # 有真实 SYS 声明时另查直写 won 作弊：终局只能由 transitions 产生。
+    if godot:
+        main_text = next(
+            (str(f.get("text")) for f in file_list
+             if str(f.get("path") or "") == "game/src/main.gd"
+             and isinstance(f.get("text"), str)), None)
+        if main_text is not None:
+            runtime_gd = [
+                (str(f.get("path") or ""), str(f.get("text")))
+                for f in file_list
+                if str(f.get("path") or "").endswith(".gd")
+                and not str(f.get("path") or "").startswith(INTEGRATION_TEST_DIR)
+                and isinstance(f.get("text"), str)]
+            if not any(_FINISH_LITERAL.search(text) for _path, text in runtime_gd):
+                violations.append(
+                    "game/src/main.gd 的 se_drive 未处理 action=\"finish\""
+                    "（运行时 .gd 无 finish 分支）：发布门固定以 finish 驱动"
+                    "期望 playing->won，须按 SYS 声明模拟真实输入序列"
+                    "（如 press 多次达阈值再 release）经 transitions 到达 "
+                    "won，整包拒绝")
+            if declarations:
+                for path, text in runtime_gd:
+                    if any(pattern.search(text)
+                           for pattern in _DIRECT_WON_PATTERNS):
+                        violations.append(
+                            f"{path} 直接写终局状态 won（se_state/ST_GAME_STATE"
+                            " 直赋）：有 SYS 声明时终局只能由 transitions 的 "
+                            "set_state 经真实输入序列产生，禁止 finish 分支"
+                            "直写 won 绕玩法，整包拒绝")
     return violations
 
 

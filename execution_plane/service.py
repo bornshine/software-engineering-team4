@@ -99,6 +99,7 @@ from .config import DISCIPLINES
 from .integ_runtime import (
     collect_reference as _collect_integ_reference,
     enrich_context as _enrich_integ_context,
+    existing_system_declarations as _integ_existing_declarations,
     integ_params as _integ_params,
     is_integ_task,
     plan_extension_added_groups,
@@ -1409,6 +1410,24 @@ class ExecutionService:
     def total_merger_available(self) -> bool:
         return self._get_total_merger() is not None
 
+    def _integ_existing_declaration_paths(self, session):
+        """总工程 head 真实存在的 *_system.json 清单；不可知返回 None。
+
+        联调静态门的声明加载要求只针对真实存在的声明：handoff 有 SYS
+        需求但声明从未生产/合流时（batch2 SYS-002），要求加载不存在的
+        文件会让 INTEG 永远无法通过。清单只能取总工程树——候选包禁写
+        *_system.json，按候选清单过滤会整门误放行。merger/repo 不可用
+        时返回 None，静态门保持旧口径全要求（fail-closed）。
+        """
+        merger = self._get_total_merger()
+        if merger is None:
+            return None
+        try:
+            repo = merger.repo_path(session.project_id, session.spec_version)
+        except Exception:
+            return None
+        return _integ_existing_declarations(repo)
+
     def release_plan(self, project_id, spec_version):
         with closing(self._connect()) as db:
             return self._load(db, (project_id, spec_version))
@@ -2390,10 +2409,32 @@ class ExecutionService:
                 self._import_delivery(session, bundle, group, payload, attachment)
             else:
                 self._import_receipt(group, event, attachment)
+                if kind == "task_package_tech_result" and payload.get("status") == "TECH_ACCEPTED":
+                    # 接受结论 supersede 历史返工停止标记。
+                    group.pop("rework_stop", None)
                 if kind == "task_package_tech_result" and payload.get("status") == "TECH_REJECTED":
                     stop = payload.get("rework_stop")
                     if isinstance(stop, dict) and stop.get("stop_code"):
                         group["rework_stop"] = copy.deepcopy(stop)
+                    # L2 因缺委托回执拒收并请求补发（波48-60 TG-M03
+                    # 补发链最后一环）：清 once-per-package 标记，
+                    # reconcile 随即补发带回执的同一交付包。仅当请求
+                    # 绑定当前候选包且本组确有回执可发时才清标记，
+                    # 伪造/错包请求不触发。
+                    resend = payload.get("resend_request")
+                    delivery = group.get("delivery") or {}
+                    if (isinstance(resend, dict)
+                            and resend.get("kind") == "merge_audit_receipt"
+                            and resend.get("package_sha256") == delivery.get("package_sha256")
+                            and resend.get("candidate_id") == delivery.get("candidate_id")
+                            and delivery.get("status") == "MILESTONE_ACTIVE"
+                            and delivery.get("merge_audit_receipt")):
+                        delivery.pop("v6_delivered_emitted_for", None)
+                        delivery["receipt_resend_requested_at"] = utc_now_iso()
+                        # 立即补发，不等下一次 reconcile：autorun 的
+                        # reconcile 可能先于 inbox 导入执行，拖到下一波
+                        # L2 会重复拒收并撞 marker 校验（波64 实证）。
+                        self._emit_v6_delivered(db, key, group, session)
             group["state_revision"] += 1
         group["remote_event_seq"] = sequence
         self._emit(db, key, group, kind, {}, received_event=event)
@@ -2488,10 +2529,26 @@ class ExecutionService:
         delivery = group["delivery"]
         payload = event["payload"]
         bound = {"candidate_id", "package_sha256", "manifest_sha256", "baseline"}
+        # 缺回执补发请求只以 candidate+package 绑定：L2 手里的
+        # manifest/baseline 可能正是漂移前的旧值（波61-62 TG-M03
+        # 实证），要求四字段全等会把补发请求本身拒之门外。
+        resend = payload.get("resend_request")
+        if (event["event_type"] == "task_package_tech_result"
+                and payload.get("status") == "TECH_REJECTED"
+                and isinstance(resend, dict)
+                and resend.get("kind") == "merge_audit_receipt"
+                and resend.get("candidate_id") == (delivery or {}).get("candidate_id")
+                and resend.get("package_sha256") == (delivery or {}).get("package_sha256")):
+            bound = {"candidate_id", "package_sha256"}
         require(not attachment and delivery and all(payload.get(k) == delivery[k] for k in bound),
                 "E8 回执未绑定当前交付。")
         if delivery["status"] == "MILESTONE_ACTIVE":
-            require(group.get("v6") and delivery.get("v6_delivered_emitted_for") == delivery["package_sha256"],
+            # 补发请求处理中 marker 已清、补发包在途时，L2 重复发来
+            # 的同一拒收回执应幂等接受，不得以 marker 不符拒收。
+            resend_pending = bool(delivery.get("receipt_resend_requested_at")) and isinstance(
+                payload.get("resend_request"), dict)
+            require(group.get("v6") and (delivery.get("v6_delivered_emitted_for") == delivery["package_sha256"]
+                                         or resend_pending),
                     "E8 回执未绑定执行层合流交付。")
             if event["event_type"] == "task_package_tech_result":
                 require(event["emitted_by"] == "orchestrator" and payload.get("status") in {
@@ -3287,8 +3344,12 @@ class ExecutionService:
                 delivery = group["delivery"]
                 if self.integration_owner == INTEGRATION_OWNER_EXECUTION:
                     if (delivery and delivery.get("status") == "MILESTONE_ACTIVE"
-                            and delivery.get("v6_delivered_emitted_for")
-                            != delivery.get("package_sha256")):
+                            and (delivery.get("v6_delivered_emitted_for")
+                                 != delivery.get("package_sha256")
+                                 or (delivery.get("delegation") or {}).get("receipt_status")
+                                 == "invalid_not_emitted"
+                                 or self._last_delivered_lacked_receipt(
+                                     db, key, group))):
                         # 合流投影已落盘但 task_package_delivered 未发出
                         # （崩溃窗口/旧状态）：补发委托回执，否则 L2
                         # pending_deliveries 永远为空、receive 无从审起。
@@ -4117,6 +4178,36 @@ class ExecutionService:
         delivery.pop("promotion_pending", None)
         delivery.pop("failure", None)
 
+    def _last_delivered_lacked_receipt(self, db, key, group) -> bool:
+        """True when the last emitted delivery for this package carried
+        no merge_audit_receipt but the delivery now has one (receipt
+        re-issue after manifest-binding repair): L2 pending payload is
+        stale and must be refreshed by a re-emission."""
+        delivery = group.get("delivery") or {}
+        if not delivery.get("merge_audit_receipt"):
+            return False
+        try:
+            rows = db.execute(
+                "SELECT event FROM execution_remote_outbox "
+                "WHERE project_id=? AND spec_version=? ORDER BY seq DESC LIMIT 50",
+                key).fetchall()
+        except Exception:
+            return False
+        for (raw,) in rows:
+            try:
+                event = json.loads(raw)
+            except Exception:
+                continue
+            if event.get("event_type") != "task_package_delivered":
+                continue
+            payload = event.get("payload") or {}
+            if payload.get("group_id") != group.get("group_id"):
+                continue
+            if payload.get("package_sha256") != delivery.get("package_sha256"):
+                return False
+            return not payload.get("merge_audit_receipt")
+        return False
+
     def _emit_v6_delivered(self, db, key, group, session):
         """Emit task_package_delivered for a v6 group, once per package.
 
@@ -4139,7 +4230,15 @@ class ExecutionService:
         policy = resolve_delegation(v6, self.delegation_target_branch)
         delegated = is_delegated({**v6, "delegation": policy})
         marker = delivery.get("v6_delivered_emitted_for")
-        if marker == delivery.get("package_sha256"):
+        if marker == delivery.get("package_sha256") and not (
+                delegated
+                and ((delivery.get("delegation") or {}).get("receipt_status")
+                     == "invalid_not_emitted"
+                     or self._last_delivered_lacked_receipt(db, key, group))):
+            # Already emitted with a valid receipt.  An invalid-receipt
+            # emission may be re-emitted once the receipt is re-minted
+            # (manifest-binding repair below); L2 deduplicates by
+            # candidate/package identity.
             return False
         payload = {**delivery, "delegation": {
             "effective_mode": policy.get("effective_mode"),
@@ -4163,6 +4262,51 @@ class ExecutionService:
                 manifest_sha256=delivery.get("manifest_sha256"),
                 target_branch=policy["target_branch"],
             )
+            if not audit["valid"] and isinstance(receipt, dict) and isinstance(evidence, dict) \
+                    and audit["errors"] == ["artifact_manifest_sha256 与交付 manifest_sha256 不一致"] \
+                    and delivery.get("manifest_sha256"):
+                # Receipt was minted against a live-manifest digest that
+                # drifted after the candidate froze its manifest_sha256
+                # (wave48-50 TG-M03).  Re-mint bound to the frozen
+                # delivery manifest; every other field (commit, tree,
+                # evidence) is unchanged and revalidated below.
+                from .total_adapter import build_merge_audit_receipt
+                try:
+                    receipt = build_merge_audit_receipt(
+                        v6={**v6, "delegation": policy,
+                            "authorization_id": group["manifest"]["authorization_id"],
+                            "revision_seq": group["manifest"]["revision_seq"],
+                            "artifact_manifest_sha256": delivery["manifest_sha256"]},
+                        group_id=group["group_id"],
+                        candidate_id=delivery.get("candidate_id"),
+                        task_ids=sorted({item["source_task_id"]
+                                         for item in group["items"].values()}),
+                        integration_base=delivery.get("integration_base") or "",
+                        git_commit_sha=delivery.get("candidate_commit") or "",
+                        git_tree_sha=delivery.get("candidate_tree") or "",
+                        merged_at=delivery.get("merged_at") or utc_now_iso(),
+                        verification_evidence=evidence,
+                    )
+                    audit = validate_merge_audit_receipt(
+                        receipt, evidence, group_id=group["group_id"],
+                        authorization_id=group["manifest"]["authorization_id"],
+                        revision_seq=group["manifest"]["revision_seq"],
+                        task_ids=sorted({item["source_task_id"]
+                                         for item in group["items"].values()}),
+                        candidate_id=delivery.get("candidate_id"),
+                        manifest_sha256=delivery.get("manifest_sha256"),
+                        target_branch=policy["target_branch"],
+                    )
+                    if audit["valid"]:
+                        delivery["merge_audit_receipt"] = receipt
+                        delivery.pop("v6_delivered_emitted_for", None)
+                        delivery["delegation"] = {
+                            **(delivery.get("delegation") or {}),
+                            "receipt_status": "generated",
+                            "receipt_reminted": "manifest_binding",
+                        }
+                except ValueError:
+                    pass
             if not audit["valid"]:
                 # Let L2 issue a technical rejection or use its configured legacy E8 gate.
                 payload.pop("merge_audit_receipt", None)
@@ -4175,6 +4319,9 @@ class ExecutionService:
                 payload["merge_audit_receipt"] = receipt
                 payload["verification_evidence"] = evidence
                 payload["delegation"]["receipt_status"] = "generated"
+                if (delivery.get("delegation") or {}).get("receipt_reminted"):
+                    payload["delegation"]["receipt_reminted"] = \
+                        delivery["delegation"]["receipt_reminted"]
         else:
             payload.pop("merge_audit_receipt", None)
             payload.pop("verification_evidence", None)
@@ -6073,18 +6220,24 @@ class ExecutionService:
                 except Exception:
                     text = entry.get("text")
                 static_files.append({"path": entry["path"], "text": text})
+            static_warnings: list = []
             violations = _integ_static_violations(
                 static_files,
                 system_declarations=_integ_system_declarations(session, bundle),
                 engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                existing_paths=self._integ_existing_declaration_paths(session),
+                warnings=static_warnings,
             )
             checks.append({
                 "check_id": "INTEG.RUNTIME.STATIC.v1",
                 "result": "FAIL" if violations else "PASS",
                 "detail": "；".join(violations) if violations else
                 "联调静态门通过（必备文件/无残留/入口引用/写域/"
-                "集成测试真实声明，restore 重跑）",
-                "evidence": {"violations": violations},
+                "集成测试真实声明，restore 重跑）"
+                + ("；告警：" + "；".join(static_warnings)
+                   if static_warnings else ""),
+                "evidence": {"violations": violations,
+                             "warnings": static_warnings},
             })
         return checks
 
@@ -6489,16 +6642,22 @@ class ExecutionService:
                        "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
         if is_integ_runtime:
             # 联调确定性静态门：必备入口文件、无骨架残留、index 引用、写域。
+            # 声明加载只要求总工程真实存在的声明（existing_paths），不存在
+            # 的 SYS 声明豁免并以 warnings 留痕，不静默。
+            static_warnings = []
             violations = _integ_static_violations(
                 files,
                 system_declarations=_integ_system_declarations(session, bundle),
                 engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                existing_paths=self._integ_existing_declaration_paths(session),
+                warnings=static_warnings,
             )
             checks.append({
                 "check_id": "INTEG.RUNTIME.STATIC.v1",
                 "result": "FAIL" if violations else "PASS",
-                "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
-                "evidence": {"violations": violations},
+                "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）"
+                + ("；告警：" + "；".join(static_warnings) if static_warnings else ""),
+                "evidence": {"violations": violations, "warnings": static_warnings},
             })
         # R-03：初始审查只跑一次；质量失败且显式启用受限修复策略时，在同一次
         # _produce、同一任务上下文内进入“受限修复回合”：只授权失败定位到的文件。
@@ -6679,16 +6838,21 @@ class ExecutionService:
                     "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in candidate_files],
                 }]
                 if is_integ_runtime:
+                    repair_warnings = []
                     repair_violations = _integ_static_violations(
                         candidate_files,
                         system_declarations=_integ_system_declarations(session, bundle),
                         engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                        existing_paths=self._integ_existing_declaration_paths(session),
+                        warnings=repair_warnings,
                     )
                     new_checks.append({
                         "check_id": "INTEG.RUNTIME.STATIC.v1",
                         "result": "FAIL" if repair_violations else "PASS",
-                        "detail": "；".join(repair_violations) if repair_violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）",
-                        "evidence": {"violations": repair_violations},
+                        "detail": "；".join(repair_violations) if repair_violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）"
+                        + ("；告警：" + "；".join(repair_warnings) if repair_warnings else ""),
+                        "evidence": {"violations": repair_violations,
+                                     "warnings": repair_warnings},
                     })
                 if reviewer and all(check["result"] == "PASS" for check in new_checks):
                     _run_review(candidate_files, candidate_declared, new_checks)
@@ -7120,6 +7284,19 @@ class ExecutionService:
             raise ValueError(f"note 必须是字符串或 None，收到 {note!r}")
         available = self._resolve_available_hours(available_hours)
         key = (session.project_id, session.spec_version)
+        # Read seam receipts BEFORE opening the BEGIN IMMEDIATE transaction
+        # (and never lazily construct TotalStore/DDL inside a write txn).
+        seam_receipts_payload: Optional[List[Dict[str, Any]]] = None
+        merger = self._total_merger
+        if merger is not None and hasattr(merger, "list_seam_receipts"):
+            try:
+                seam_rows = merger.list_seam_receipts(key[0], key[1], current_head_only=True)
+                if seam_rows:
+                    seam_receipts_payload = [
+                        r.get("receipt") or r for r in seam_rows if isinstance(r, dict)
+                    ]
+            except Exception:
+                seam_receipts_payload = None
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             plan = self._load(db, key)
@@ -7136,6 +7313,8 @@ class ExecutionService:
                 else:
                     report = {**report, **pressure}
                     pressure_included = True
+            if seam_receipts_payload:
+                report = {**report, "seam_receipts": seam_receipts_payload}
             self._emit(db, key, None, "execution_status_report", report, source="execution", actor="execution")
             if pressure_included:
                 self._record_pressure_sent(key, plan, signature, "manual")

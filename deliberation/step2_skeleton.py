@@ -1377,6 +1377,16 @@ def merge_and_verify_skeleton(
     step2.diff_reviews.append(diff_review)
 
     all_ok = all(v == "OK" for v in verdicts.values())
+    # 人类 A/B 裁决是终局权威：裁决后合稿复核仍有异议时记录异议
+    # 并按裁决冻结，不得再生同一冲突无限循环（2026-12-22 新批次实证
+    # CONF-06..26 同形态再生）。无人类裁决时行为不变。
+    human_ruled = any(
+        c.status == "RESOLVED" and c.exit_type == "HUMAN_AB_CHOICE"
+        for c in step2.pile_b_conflicts)
+    if human_ruled and not all_ok:
+        notes = {**notes, "_human_ab_ruling": "人类A/B裁决已定调，复核异议记录在案，按裁决冻结"}
+        diff_review.notes = notes
+        all_ok = True
     if all_ok:
         clamp_pacing_budget(new_skel)
         step2.current_skeleton = new_skel
