@@ -213,6 +213,7 @@ def build_llm_http_request(
     api_base: str = "",
     include_response_format: bool = True,
     include_temperature: bool = True,
+    reasoning_effort: Optional[str] = None,
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
 ) -> Tuple[urllib.request.Request, str]:
@@ -280,6 +281,8 @@ def build_llm_http_request(
             {"role": "user", "content": prompt_user},
         ],
     }
+    if reasoning_effort:
+        req_payload["reasoning_effort"] = reasoning_effort
     if include_temperature:
         req_payload["temperature"] = temperature
     if max_tokens:
@@ -310,6 +313,13 @@ def extract_llm_content(raw: Dict[str, Any], protocol: str) -> str:
     return "" if content is None else str(content)
 
 
+class ModelJsonError(ValueError):
+    def __init__(self, content, finish_reason):
+        super().__init__("模型输出无法解析为 JSON")
+        self.content = content[:4000]
+        self.finish_reason = finish_reason
+
+
 class HttpLlmClient:
     """Stateless structured-JSON HTTP LLM client shared by L1, L2 QA/verifier, and L3 execution."""
 
@@ -323,9 +333,11 @@ class HttpLlmClient:
         api_key: Optional[str] = None,
         max_retries: int = 0,
         backoff_base_sec: float = 2.0,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         self.provider = (provider or "openai").strip().lower()
         self.model = model
+        self.reasoning_effort = reasoning_effort
         self.raw_api_base = (api_base or "").strip().rstrip("/")
         if self.provider == "magpie":
             default_base = os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE
@@ -385,6 +397,7 @@ class HttpLlmClient:
         *,
         include_response_format: bool = True,
         include_temperature: bool = True,
+        include_reasoning: bool = True,
         temperature: float = 0.2,
         max_tokens: Optional[int] = None,
     ) -> Tuple[urllib.request.Request, str]:
@@ -397,6 +410,7 @@ class HttpLlmClient:
             api_base=self.raw_api_base or (self.api_base if self.provider == "magpie" else ""),
             include_response_format=include_response_format,
             include_temperature=include_temperature,
+            reasoning_effort=self.reasoning_effort if include_reasoning else None,
             temperature=temperature,
             max_tokens=max_tokens,
         )
@@ -432,6 +446,7 @@ class HttpLlmClient:
             raise ValueError(f"未配置 API 密钥（环境变量 {self.api_key_env} 为空）。")
         include_rf = True
         include_temp = True
+        include_reasoning = bool(self.reasoning_effort)
         attempt = 0
         while True:
             req, protocol = self.build_request(
@@ -440,6 +455,7 @@ class HttpLlmClient:
                 prompt_user,
                 include_response_format=include_rf,
                 include_temperature=include_temp,
+                include_reasoning=include_reasoning,
                 temperature=temperature,
                 max_tokens=max_tokens,
             )
@@ -449,7 +465,12 @@ class HttpLlmClient:
                 with guard:
                     with open_http_request(req, timeout=bounded_timeout) as resp:
                         raw = json.loads(resp.read().decode("utf-8"))
-                parsed = extract_json_object(self.extract_content(raw, protocol))
+                content = self.extract_content(raw, protocol)
+                try:
+                    parsed = extract_json_object(content)
+                except ValueError as exc:
+                    choice = (raw.get("choices") or [{}])[0]
+                    raise ModelJsonError(content, choice.get("finish_reason")) from exc
                 pt, ct, cost = extract_usage_and_cost(raw, protocol, self.model)
                 return parsed, pt, ct, cost
             except urllib.error.HTTPError as exc:
@@ -464,6 +485,9 @@ class HttpLlmClient:
                     pass
                 low = detail.lower()
                 if exc.code == 400 and protocol == "openai_compat":
+                    if include_reasoning and "reasoning_effort" in low:
+                        include_reasoning = False
+                        continue
                     rebuilt = False
                     if include_temp and "temperature" in low:
                         include_temp = False

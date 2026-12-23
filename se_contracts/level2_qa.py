@@ -96,6 +96,8 @@ L2_QA_CACHE_SCHEMA_VERSION = "l2-qa-cache-v2"
 _L2_QA_RULE_SOURCE_FUNCS = (
     "resolve_l2_qa_call_settings",
     "_call_l2_qa_model",
+    "_normalize_qa_shape",
+    "_read_l2_qa_response",
     "_validate_requirement_quote",
     "_normalize_findings",
     "_allocate_excerpt_budgets",
@@ -168,6 +170,7 @@ _L2_QA_SENSITIVE_KEY_SUFFIXES = (
     "_signing_key",
 )
 _L2_QA_SECRET_VALUE_PATTERNS = (
+    (re.compile(r'(?i)("(?:api[_-]?key|token|secret|password|authorization)"\s*:\s*")[^"]*'), r'\1<redacted>'),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=\-]{6,}"), r"\1<redacted>"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{4,}"), "<redacted>"),
     (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,})\b"), "<redacted>"),
@@ -354,6 +357,49 @@ def resolve_l2_qa_call_settings(qa_config: Optional[Dict[str, Any]]) -> Dict[str
     }
 
 
+def _normalize_qa_shape(parsed):
+    obj = dict(parsed) if isinstance(parsed, dict) else {"result": parsed}
+    list_response = False
+    for _ in range(3):
+        if any(k in obj for k in ("findings", "items", "results")):
+            break
+        key = next((k for k in ("result", "review", "data")
+                    if isinstance(obj.get(k), (dict, list))), None)
+        if not key:
+            break
+        inner = obj.pop(key)
+        if isinstance(inner, list):
+            list_response = True
+            obj["findings"] = inner
+            break
+        obj = {**inner, **obj}
+    for alias, key in (("verdict", "decision"), ("results", "findings"), ("items", "findings")):
+        if alias in obj and key not in obj:
+            obj[key] = obj[alias]
+    rows = obj.get("findings")
+    if isinstance(rows, list) and rows:
+        rows = [dict(r, ac_id=r["ac"]) if isinstance(r, dict) and "ac" in r and "ac_id" not in r
+                else r for r in rows]
+        obj["findings"] = rows
+        if list_response and "decision" not in obj and all(
+            isinstance(r, dict) and isinstance(r.get("ac_id"), str) and r["ac_id"].strip()
+            and str(r.get("result")).strip().upper() in ("PASS", "FAIL") for r in rows
+        ):
+            obj["decision"] = "FAIL" if any(
+                r["result"].strip().upper() == "FAIL" for r in rows) else "PASS"
+    return obj
+
+
+def _qa_response_details(data, parsed):
+    choice = (data.get("choices") or [{}])[0] or {}
+    msg = choice.get("message") or {}
+    content = msg.get("content") if isinstance(msg.get("content"), str) else ""
+    return {"content_len": len(content), "finish_reason": choice.get("finish_reason"),
+            "reasoning_len": choice.get("reasoning_len", len(msg.get("reasoning_content") or "")),
+            "parsed_keys": [_redact_l2_qa_text(k) for k in parsed],
+            "content_head": _redact_l2_qa_text(content)[:180]}
+
+
 def _read_l2_qa_response(resp: Any, *, stream: bool) -> Dict[str, Any]:
     """将 OpenAI SSE 增量还原为下游审阅、纠正流程使用的 message。"""
     try:
@@ -368,6 +414,7 @@ def _read_l2_qa_response(resp: Any, *, stream: bool) -> Dict[str, Any]:
         return json.loads(body.decode("utf-8"))
 
     parts: List[str] = []
+    reasoning_len = 0
     finish_reason = None
     lines = body.splitlines()
     for index, line in enumerate(lines):
@@ -397,14 +444,16 @@ def _read_l2_qa_response(resp: Any, *, stream: bool) -> Dict[str, Any]:
         delta = choice.get("delta") or {}
         if not isinstance(delta, dict):
             raise ValueError("L2 QA SSE delta 格式错误")
+        reasoning_len += len(delta.get("reasoning_content") or "")
         content = delta.get("content")
         if isinstance(content, str) and content:
             parts.append(content)
         if choice.get("finish_reason"):
             finish_reason = choice["finish_reason"]
-    if not parts:
-        raise ValueError("L2 QA SSE 缺少审阅内容")
-    return {"choices": [{"message": {"content": "".join(parts)}, "finish_reason": finish_reason}]}
+    choice = {"message": {"content": "".join(parts)}, "finish_reason": finish_reason}
+    if reasoning_len:
+        choice["reasoning_len"] = reasoning_len
+    return {"choices": [choice]}
 
 
 def _call_l2_qa_model(
@@ -1823,6 +1872,7 @@ def _apply_grounding_review(
     numeric_grounding_mode: Optional[str] = None,
     replay_passed: bool = False,
     scenarios_frozen: bool = False,
+    structured_verdict_acs: Optional[set[str]] = None,
 ) -> Tuple[List[VerifyFinding], List[Dict[str, Any]], List[str]]:
     """程序化复核 L2 QA 确定性指控，剔除无根据的 FAIL 依据，保留有根据的 FAIL。"""
     known_paths = {_norm_rel_path(p) for p in changed_files if _norm_rel_path(p)}
@@ -1858,7 +1908,7 @@ def _apply_grounding_review(
         sys_facts = _sys_artifact_facts(text_excerpts, finding.ac_id)
         for clause in clauses:
             pkg_reason = _refute_package_script_claim(clause, package_entries, known_paths)
-            sys_reason = _refute_sys_contract_claim(
+            sys_reason = None if finding.ac_id in (structured_verdict_acs or ()) else _refute_sys_contract_claim(
                 clause,
                 ac_id=finding.ac_id,
                 task_kind=task_kind,
@@ -2002,6 +2052,21 @@ def build_l2_review_messages(
         "deterministic_checks": _build_deterministic_checks(excerpts, changed_files),
         **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE} if is_bootstrap_tech else {}),
     }
+    items = payload_obj.get("acceptance_items")
+    if isinstance(items, list) and items:
+        evaluation = evaluate_contract_items(items, collect_contract_evidence(ctx, l1_report.details))
+        verified = {v["ac_id"] for v in evaluation["verdicts"]
+                    if v["deterministic"] and v["status"] == "PASS"}
+        payload_obj["deterministic_verified_acs"] = sorted(verified)
+        annotated = []
+        for item in items:
+            entry = dict(item)
+            entry.pop("qa_marker", None)
+            entry["deterministic_verified"] = entry.get("ac_id") in verified
+            if entry["deterministic_verified"]:
+                entry["qa_marker"] = "[已由确定性门验真 PASS，禁止就实现方式/口径再判 FAIL，仅允许举证明确作弊或与契约直接矛盾]"
+            annotated.append(entry)
+        payload_obj["acceptance_items"] = annotated
     tech_guidance = BOOTSTRAP_SKELETON_REVIEW_NOTE if is_bootstrap_tech else ""
     if is_bootstrap_tech and "game/project.godot" in manifest_files:
         tech_guidance += (
@@ -2064,6 +2129,8 @@ def build_l2_review_messages(
         sys_guidance = SYS_QA_GUIDANCE if _is_legacy_xiyou_sys_context(ctx) else SYS_QA_GUIDANCE_GENERIC
     else:
         sys_guidance = ""
+    if payload_obj.get("deterministic_verified_acs"):
+        contract_guidance += "已由确定性门验真 PASS 的条款须遵守 qa_marker，仍须审查明确作弊和契约矛盾。"
     sys_prompt = (
         "你是独立 QA 验收专家，必须严守作者与评者分离。"
         + sys_guidance
@@ -2289,7 +2356,7 @@ def run_level2_qa(
                 contract_items, findings, decision, evidence, finding_cls=VerifyFinding)
             findings, decision = strength_result["findings"], strength_result["decision"]
             notes += " [L2-4 contract strength] " + json.dumps(
-                contract_strength_summary(strength_result), ensure_ascii=False)[:1200]
+                contract_strength_summary(strength_result), ensure_ascii=False)
         return Level2Report(
             decision=decision,  # type: ignore[arg-type]
             reviewer_model="mock-heterogeneous-qa",
@@ -2391,9 +2458,25 @@ def run_level2_qa(
         settings["max_retries"],
         fallback_model or "-",
     )
+    def checked_call(model, **kwargs):
+        response, count = _call_l2_qa_model(model, **kwargs)
+        choice = (response.get("choices") or [{}])[0] or {}
+        content = (choice.get("message") or {}).get("content")
+        if choice.get("finish_reason") == "length" or not isinstance(content, str) or not content.strip():
+            try:
+                partial = json.loads(content) if isinstance(content, str) else {}
+            except ValueError:
+                partial = {}
+            raise OrchestratorError("ERR_L2_QA_MODEL_FAILED", "L2 QA 内容为空或被截断",
+                {"model": model, "attempts": count, "timeout_sec": timeout_sec,
+                 "provider": "l2_qa", "error_type": "qa_transport_error", "verdict": "NO_VERDICT",
+                 "reason": "length" if choice.get("finish_reason") == "length" else "empty_content",
+                 **_qa_response_details(response, partial if isinstance(partial, dict) else {})})
+        return response, count
+
     actual_attempts = 0
     try:
-        data, actual_attempts = _call_l2_qa_model(
+        data, actual_attempts = checked_call(
             model_name,
             api_base=api_base,
             api_key=api_key,
@@ -2413,7 +2496,7 @@ def run_level2_qa(
             fallback_model,
         )
         try:
-            data, fallback_attempts = _call_l2_qa_model(
+            data, fallback_attempts = checked_call(
                 fallback_model,
                 api_base=api_base,
                 api_key=api_key,
@@ -2457,6 +2540,8 @@ def run_level2_qa(
                 raise ValueError("expected JSON object")
         except (KeyError, IndexError, TypeError, ValueError, AttributeError, OrchestratorError):
             parsed = {}
+        original = parsed
+        parsed = _normalize_qa_shape(parsed)
         decision_values = str(parsed.get("decision") or "").strip().upper()
         raw_items = parsed.get("findings")
         problems = []
@@ -2490,10 +2575,11 @@ def run_level2_qa(
         if isinstance(contract_checks, dict) and False in contract_checks.values():
             prior_failure = True
         prior_failure |= decision_values == "FAIL" or any(
-            isinstance(x, dict) and str(x.get("result")).upper() == "FAIL" for x in raw_items)
+            isinstance(x, dict) and str(x.get("result")).strip().upper() == "FAIL" for x in raw_items)
         if not problems:
             break
         issue = "；".join(dict.fromkeys(problems))
+        diagnostics = _qa_response_details(data, original)
         if repair == 2:
             raise OrchestratorError(
                 "ERR_L2_QA_MODEL_FAILED",
@@ -2501,9 +2587,10 @@ def run_level2_qa(
                 {"provider": "l2_qa", "model": effective_model, "attempts": actual_attempts,
                  "timeout_sec": timeout_sec, "error_type": "qa_transport_error",
                  "reason": "invalid_model_json" if not parsed else "invalid_findings",
-                 "verdict": "NO_VERDICT", "missing_ac_ids": missing, "format_retries": repair},
+                 "verdict": "NO_VERDICT", "missing_ac_ids": missing, "format_retries": repair, **diagnostics},
             )
-        logger.warning("L2 QA 格式纠正 %s/2 [task=%s]: %s", repair + 1, task.task_id, issue)
+        logger.warning("L2 QA 格式纠正 %s/2 [task=%s content_len=%s parsed_keys=%s]: %s",
+                       repair + 1, task.task_id, diagnostics["content_len"], diagnostics["parsed_keys"], issue)
         summary = [{"ac_id": x["ac_id"], "result": x["result"],
                     "evidence": _redact_l2_qa_text(str(x.get("evidence", "")))[:160]}
                    for x in raw_items if isinstance(x, dict) and isinstance(x.get("ac_id"), str)
@@ -2519,11 +2606,27 @@ def run_level2_qa(
                 "contract_checks 内 requirement_landed、runtime_entry_wired、declared_tests_present、"
                 "key_code_visible 均用 JSON 布尔值，evidence 用字符串。按真实证据填写，未证实判 FAIL。"
             )
-        data, count = _call_l2_qa_model(
-            effective_model, api_base=api_base, api_key=api_key,
-            messages=[{"role": "user", "content": correction}],
-            timeout_sec=timeout_sec, attempts=1, base_sec=base_sec, stream=stream, max_tokens=settings["max_tokens"],
-        )
+        skeleton = {"decision": "FAIL", "findings": [{"ac_id": (missing or expected or [first_ac])[0],
+                    "result": "FAIL", "evidence": "填写实测依据"}],
+                    "contract_checks": {"requirement_landed": False, "runtime_entry_wired": False,
+                    "declared_tests_present": False, "key_code_visible": False, "evidence": "填写依据"},
+                    "notes": ""}
+        correction += "示例仅占位，按证据填写并覆盖所有 AC：" + json.dumps(skeleton, ensure_ascii=False)
+        repair_messages = messages + [
+            {"role": "assistant", "content": data["choices"][0]["message"]["content"][:4000]},
+            {"role": "user", "content": correction}]
+        try:
+            data, count = checked_call(
+                effective_model, api_base=api_base, api_key=api_key, messages=repair_messages,
+                timeout_sec=timeout_sec, attempts=1, base_sec=base_sec, stream=stream, max_tokens=settings["max_tokens"])
+        except OrchestratorError as exc:
+            if used_fallback or not fallback_model or exc.details.get("reason") not in ("length", "empty_content"):
+                raise
+            actual_attempts += exc.details["attempts"]
+            used_fallback, effective_model = True, fallback_model
+            data, count = checked_call(
+                effective_model, api_base=api_base, api_key=api_key, messages=repair_messages,
+                timeout_sec=timeout_sec, attempts=2, base_sec=base_sec, stream=stream, max_tokens=settings["max_tokens"])
         actual_attempts += count
     raw_findings = [_coerce_verify_finding(x, first_ac) for x in raw_items if isinstance(x, dict)]
     reviews = _defer_art_aesthetics(raw_findings) if task.kind == TaskKind.ART else []
@@ -2556,6 +2659,9 @@ def run_level2_qa(
         and per_scenario
         and all(isinstance(item, dict) and item.get("passed") for item in per_scenario)
     )
+    contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
+    contract_evidence = collect_contract_evidence(ctx, l1_details) if contract_items else {}
+    contract_eval = evaluate_contract_items(contract_items, contract_evidence) if contract_items else None
     norm_findings, grounding_discarded, grounding_notes = _apply_grounding_review(
         norm_findings,
         excerpts=api_excerpts,
@@ -2564,6 +2670,7 @@ def run_level2_qa(
         numeric_grounding_mode=numeric_mode,
         replay_passed=replay_passed,
         scenarios_frozen=approved_scenarios_frozen,
+        structured_verdict_acs={v["ac_id"] for v in (contract_eval or {}).get("verdicts", [])},
     )
     remaining_fail = any(f.result == "FAIL" for f in norm_findings)
     decision = "FAIL" if remaining_fail else decision_values
@@ -2573,9 +2680,6 @@ def run_level2_qa(
         grounding_override = True
     # L2-4：确定性契约预检 + 结构化 contract_checks 校验（仅真实 API 审阅；无
     # output_contract 的旧手写上下文 gate_active=False，保持旧行为）。
-    contract_items = ctx.get("acceptance_items") if isinstance(ctx.get("acceptance_items"), list) else []
-    contract_evidence = collect_contract_evidence(ctx, l1_details) if contract_items else {}
-    contract_eval = evaluate_contract_items(contract_items, contract_evidence) if contract_items else None
     _sys_facts = _sys_artifact_facts(
         {
             _norm_rel_path(e.get("path")): {
@@ -2617,7 +2721,7 @@ def run_level2_qa(
         decision, norm_findings = strength_result["decision"], strength_result["findings"]
         strength_notes = (
             "[L2-4 contract strength] "
-            + json.dumps(contract_strength_summary(strength_result), ensure_ascii=False)[:1800]
+            + json.dumps(contract_strength_summary(strength_result), ensure_ascii=False)
         )
     notes = (str(parsed.get("notes", "") if isinstance(parsed, dict) else "") + " " + extra).strip()
     if reviews:

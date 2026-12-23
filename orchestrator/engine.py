@@ -12,8 +12,17 @@ Strictly decoupled from L3 Execution Plane:
 
 from __future__ import annotations
 from se_contracts.release_plan import (
+    GOVERNED_BASIS_SCHEMA_VERSION,
     approved_scenario_files, l3_task_edges, publish_plan, published_acceptance_evidence,
     require_frozen_context,
+)
+from se_contracts.seam_governance import (
+    AcceptanceContractV1,
+    SeamReceiptStatus,
+)
+from se_contracts.seam_runner import (
+    audit_seam_receipt,
+    l2_independent_rerun_hard_replay_seams,
 )
 
 from collections import deque
@@ -63,6 +72,7 @@ from se_contracts.scenario_runner import (
     author_scenarios_for_sys,
     inspect_scenario_bundle,
     load_scenarios_from_dir,
+    load_seam_scenarios_from_paths,
 )
 from se_contracts.schemas import (
     ArtifactFile,
@@ -82,6 +92,10 @@ from se_contracts.schemas import (
 )
 from se_contracts.state_owner import atomic_write_text, utc_now_iso
 
+from .acceptance_compiler import (
+    build_seam_constraints_for_task,
+    compile_acceptance_contract,
+)
 from .change_request import build_and_export_change_request
 from .contract_validator import validate_handoff_bundle
 from .cpm import compute_cpm, dispatch_priority_key
@@ -136,7 +150,13 @@ from .deliverable_audit import audit_deliverable
 
 logger = logging.getLogger("orchestrator.engine")
 
-RETRYABLE_E8_FAILURE_CODES = {"E8_L2_QA_MODEL_FAILED", "E8_VERIFY_INTERNAL_ERROR"}
+RETRYABLE_E8_FAILURE_CODES = {
+    "E8_L2_QA_MODEL_FAILED",
+    "E8_VERIFY_INTERNAL_ERROR",
+    # 缺委托回执是传输/投影问题而非产物语义失败：不计返工收敛，
+    # 由 L2 请求 L3 补发带回执的同一交付包（波48-60 TG-M03）。
+    "DELEGATED_RECEIPT_REQUIRED",
+}
 
 
 class _ScenarioAuthoringRequired(Exception):
@@ -930,10 +950,26 @@ class OrchestratorEngine:
                 check_config_error = None
             except Exception as exc:
                 check_config, check_config_error = None, str(exc)
-            plan["published_plan"] = publish_plan(
-                session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])},
-                bundle=b, check_config=check_config,
-                check_config_error=check_config_error)
+            gov_cfg = self._acceptance_governance_config()
+            if gov_cfg.get("new_project_basis_version") == GOVERNED_BASIS_SCHEMA_VERSION:
+                contract = compile_acceptance_contract(
+                    session, b, plan["groups"], architecture=architecture,
+                )
+                plan["published_plan"] = publish_plan(
+                    session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])},
+                    bundle=b, check_config=check_config,
+                    check_config_error=check_config_error,
+                    acceptance_contract=contract,
+                    seam_checkpoints=contract.seam_checkpoints,
+                    trusted_seam_runner_digests=contract.trusted_seam_runner_digests)
+            else:
+                contract = None
+                plan["published_plan"] = publish_plan(
+                    session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])},
+                    bundle=b, check_config=check_config,
+                    check_config_error=check_config_error)
+        else:
+            contract = None
         state = {
             "project_id": session.project_id,
             "spec_version": session.spec_version,
@@ -943,6 +979,8 @@ class OrchestratorEngine:
             "last_e12_report": None,
             "paused_by_control": False,
         }
+        if contract is not None:
+            state["seam_acceptance_contract"] = contract.model_dump(mode="json")
         if architecture is not None:
             state["architecture_hash"] = plan.get("architecture_hash")
         self._save_e1_e8_state(session.project_id, state)
@@ -1249,9 +1287,23 @@ class OrchestratorEngine:
     ) -> List[str]:
         """Mark XINTEG coordination checkpoints satisfied once all trigger tasks succeeded.
 
-        XINTEG nodes are orchestrator-side checkpoints (never dispatched to L3). They are
-        satisfied when every trigger task is SUCCEEDED/waived-SKIPPED; QA-FINAL waits on them.
+        For projects with ``seam_checkpoints`` / ``seam_contract`` (when
+        ``executable_xinteg_enabled`` is active), rubber-stamping is DISABLED: XINTEG nodes
+        stay PENDING until L2 audits a trusted ``SeamVerifyReceipt`` via
+        ``audit_and_project_seam_receipts``.
         """
+        gov_cfg = self._acceptance_governance_config()
+        e1_path = self._e1_e8_state_path(session.project_id)
+        if gov_cfg.get("executable_xinteg_enabled") and e1_path.is_file():
+            try:
+                e1_state = json.loads(e1_path.read_text(encoding="utf-8"))
+                pub = (e1_state.get("plan") or {}).get("published_plan") or {}
+                basis = ((pub.get("acceptance") or {}).get("acceptance_basis") or {})
+                has_seams = bool(pub.get("seam_checkpoints") or basis.get("seam_checkpoints") or basis.get("seam_contract"))
+                if e1_state.get("spec_version") == session.spec_version and has_seams:
+                    return []
+            except Exception:
+                pass
         arch = self._get_architecture(session.project_id, session.spec_version)
         if not arch:
             return []
@@ -2000,6 +2052,44 @@ class OrchestratorEngine:
         old_bundle = self._get_bundle(session)
         old_state = self._load_e1_e8_state(session, old_bundle)
 
+        # A1 (v2.4 §7.2): build verified_scopes & seam closure metadata when seam contract is active.
+        _delta_verified_scopes: Optional[Dict[str, str]] = None
+        _delta_seam_checkpoints: Optional[List[Dict[str, Any]]] = None
+        _delta_seam_clauses: Optional[List[Dict[str, Any]]] = None
+        _raw_seam_contract = old_state.get("seam_acceptance_contract") or (
+            (((old_state.get("plan") or {}).get("published_plan") or {}).get("acceptance") or {})
+            .get("acceptance_basis", {})
+            .get("seam_contract")
+        )
+        if isinstance(_raw_seam_contract, dict) and _raw_seam_contract.get("seam_clauses") is not None:
+            _dispatched = old_state.get("dispatched") or {}
+            _plan_groups = (old_state.get("plan") or {}).get("groups") or {}
+            _v_receipts = old_state.get("verified_seam_receipts") or {}
+            _seam_groups: Set[str] = set()
+            for _cp_rec in _v_receipts.values():
+                if isinstance(_cp_rec, dict) and _cp_rec.get("status") == "PASS":
+                    for _gid in (_cp_rec.get("group_revisions") or {}).keys():
+                        _seam_groups.add(str(_gid))
+            _t2g: Dict[str, str] = {}
+            for _gid, _entry in _plan_groups.items():
+                if isinstance(_entry, dict):
+                    for _tid in _entry.get("task_ids") or []:
+                        _t2g[str(_tid)] = str(_gid)
+            _delta_verified_scopes = {}
+            for _tid, _task in (session.tasks or {}).items():
+                if _task.state != TaskStatus.SUCCEEDED:
+                    continue
+                _gid = _t2g.get(_tid)
+                _dst = str((_dispatched.get(_gid) or {}).get("status") or "") if _gid else ""
+                if _gid and _gid in _seam_groups and _dst == "MILESTONE_ACTIVE":
+                    _delta_verified_scopes[_tid] = "seam_verified"
+                elif _dst == "MILESTONE_ACTIVE":
+                    _delta_verified_scopes[_tid] = "solo_and_merged"
+                else:
+                    _delta_verified_scopes[_tid] = "solo_only"
+            _delta_seam_checkpoints = list(_raw_seam_contract.get("seam_checkpoints") or [])
+            _delta_seam_clauses = list(_raw_seam_contract.get("seam_clauses") or [])
+
         # Notify L3 to drain in-flight tasks for the old spec via E1_CONTROL(REVOKE_SPEC)
         self._send_execution_control(
             session.project_id,
@@ -2018,6 +2108,9 @@ class OrchestratorEngine:
             store=self.store,
             workspace_mgr=self.workspace_mgr,
             aux_warnings=warnings,
+            verified_scopes=_delta_verified_scopes,
+            seam_checkpoints=_delta_seam_checkpoints,
+            seam_clauses=_delta_seam_clauses,
         )
         for gid in list((old_state.get("dispatched") or {}).keys()):
             self._release_group_budget_reservation(session, old_state, gid)
@@ -2646,6 +2739,400 @@ class OrchestratorEngine:
         val = str(getattr(raw, "value", raw)).strip().lower()
         return "off" if val in ("off", "false", "0", "disabled", "none") else "auto"
 
+    def _acceptance_governance_config(self) -> Dict[str, Any]:
+        """Read ``acceptance_governance`` config (defaults to legacy v2 when absent)."""
+        cfg = self.config if isinstance(self.config, dict) else {}
+        block = cfg.get("acceptance_governance")
+        if not isinstance(block, dict):
+            return {
+                "new_project_basis_version": "acceptance-basis/v2",
+                "executable_xinteg_enabled": False,
+                "max_seam_rework_attempts": 2,
+                "auto_reopen_high_confidence_only": False,
+            }
+        return {
+            "new_project_basis_version": str(block.get("new_project_basis_version") or "acceptance-basis/v2"),
+            "executable_xinteg_enabled": bool(block.get("executable_xinteg_enabled", False)),
+            "max_seam_rework_attempts": max(1, int(block.get("max_seam_rework_attempts", 2))),
+            "auto_reopen_high_confidence_only": bool(block.get("auto_reopen_high_confidence_only", False)),
+            "ccr_enabled": bool(block.get("ccr_enabled", False)),
+            "l3_substantive_failures_before_ccr": max(1, int(block.get("l3_substantive_failures_before_ccr", 2))),
+            "envelope_policy": dict(block.get("envelope_policy") or {}) if isinstance(block.get("envelope_policy"), dict) else {},
+        }
+
+    def prepare_seam_scenarios_for_project(
+        self,
+        project_id: str,
+        *,
+        checkpoint_id: str = "XINTEG-REPLAY-01",
+    ) -> Dict[str, Any]:
+        """Author ``seam_scenario/v1`` files for ``system_interaction_matrix`` clauses (A1)."""
+        from se_contracts.check_registry import get_registered_numeric_probes
+        from se_contracts.scenario_runner import author_seam_scenarios_for_matrix
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            contract = self._load_acceptance_contract(state)
+            plan_groups = (state.get("plan") or {}).get("groups") or {}
+            arch = self._get_architecture(project_id, session.spec_version)
+            if contract is None:
+                contract = compile_acceptance_contract(
+                    session,
+                    bundle,
+                    plan_groups,
+                    architecture=arch,
+                    registered_numeric_probes=get_registered_numeric_probes(),
+                )
+            workdir = self.workspace_mgr.main_workspace(project_id)
+            qa_cfg = self._effective_qa_config()
+            active = author_seam_scenarios_for_matrix(
+                workdir,
+                bundle,
+                contract,
+                session.state_events,
+                checkpoint_id=checkpoint_id,
+                qa_config=qa_cfg,
+                is_mock_mode=self.is_mock_mode(),
+            )
+            if active:
+                contract = compile_acceptance_contract(
+                    session,
+                    bundle,
+                    plan_groups,
+                    architecture=arch,
+                    registered_numeric_probes=get_registered_numeric_probes(),
+                    active_seam_scenarios=active,
+                    contract_revision=contract.contract_revision,
+                )
+            state["seam_acceptance_contract"] = contract.model_dump(mode="json")
+            self._save_e1_e8_state(project_id, state)
+            return {
+                "project_id": project_id,
+                "active_seam_scenarios": active,
+                "contract_revision": contract.contract_revision,
+            }
+
+    def get_acceptance_contract(self, project_id: str) -> Dict[str, Any]:
+        """Read-only acceptance contract & governance summary (A2)."""
+        from .acceptance_governor import build_fidelity_summary
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            gov_cfg = self._acceptance_governance_config()
+            return {
+                "project_id": project_id,
+                "spec_version": session.spec_version,
+                "basis_schema_version": state.get("basis_schema_version") or "acceptance-basis/v2",
+                "acceptance_contract": (state.get("seam_acceptance_contract") or state.get("acceptance_contract")),
+                "migration_diff_v2_v3": state.get("migration_diff_v2_v3"),
+                "g2_reapproval_required": bool(state.get("g2_reapproval_required", False)),
+                "fidelity_summary": build_fidelity_summary(state, raw_policy=gov_cfg.get("envelope_policy")),
+            }
+
+    def get_seam_receipts(self, project_id: str) -> Dict[str, Any]:
+        """Read-only seam receipts + ``FaultLocalizer`` diagnoses for failed checkpoints (A2)."""
+        from .fault_localizer import diagnose_failure
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            gov_cfg = self._acceptance_governance_config()
+            verified = dict(state.get("verified_seam_receipts") or {})
+            latest = dict(state.get("latest_seam_receipts") or {})
+            merged_receipts: Dict[str, Dict[str, Any]] = {}
+            for cp_id, rec in verified.items():
+                if isinstance(rec, dict):
+                    merged_receipts[cp_id] = dict(rec)
+            for cp_id, rec in latest.items():
+                if isinstance(rec, dict):
+                    merged_receipts[cp_id] = dict(rec)
+            diagnoses: Dict[str, Dict[str, Any]] = {}
+            for cp_id, rec in merged_receipts.items():
+                if str(rec.get("status") or "").upper() in ("FAILED", "FAIL"):
+                    diagnoses[cp_id] = diagnose_failure(
+                        scope_id=cp_id,
+                        session=session,
+                        bundle=bundle,
+                        e1_state=state,
+                        seam_receipt=rec,
+                        auto_reopen_high_confidence_only=bool(gov_cfg.get("auto_reopen_high_confidence_only", False)),
+                    )
+            return {
+                "project_id": project_id,
+                "spec_version": session.spec_version,
+                "basis_schema_version": state.get("basis_schema_version") or "acceptance-basis/v2",
+                "receipts": merged_receipts,
+                "verified_seam_receipts": verified,
+                "diagnoses": diagnoses,
+            }
+
+    def export_change_request_v2(self, project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Manual ``change_request/v2`` export carrying proven capabilities & failure evidence (A0b/A2)."""
+        from .change_request import build_and_export_change_request_v2
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            receipts = list((state.get("latest_seam_receipts") or {}).values())
+            for cp_id, vrec in (state.get("verified_seam_receipts") or {}).items():
+                if not any(isinstance(r, dict) and r.get("checkpoint_id") == cp_id for r in receipts):
+                    receipts.append(vrec)
+            cr = build_and_export_change_request_v2(
+                session,
+                self.store,
+                impacted_req_ids=list(payload.get("impacted_req_ids") or payload.get("affected_req_ids") or []),
+                problem_statement=str(payload.get("problem_statement") or payload.get("summary") or "验证升级变更请求"),
+                requested_delta=str(payload.get("requested_delta") or payload.get("summary") or "请基于能力边界做最小修订"),
+                trigger_source=str(payload.get("trigger_source") or "verification_escalation"),
+                e1_state=state,
+                seam_receipts=receipts,
+                escalation_context=payload.get("escalation_context"),
+                unachievable_or_conflicting=payload.get("unachievable_or_conflicting"),
+                capability_boundary=payload.get("capability_boundary"),
+                l2_adjustment_history=payload.get("l2_adjustment_history"),
+                recommended_l1_options=payload.get("recommended_l1_options"),
+            )
+            self.store.save_session(session)
+            return {"change_request": cr.model_dump(mode="json")}
+
+    def migrate_acceptance_basis_v2_to_v3(
+        self,
+        project_id: str,
+        *,
+        actor: str = "human_director",
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """Explicit operator-invoked ``v2 -> v3`` clause-diff migration (A2)."""
+        from .acceptance_migration import migrate_project_v2_to_v3
+
+        return migrate_project_v2_to_v3(self, project_id, actor=actor, note=note)
+
+    def get_ccrs(self, project_id: str) -> Dict[str, Any]:
+        """Stage B: list CCRs, decisions, adjustments, shadow exit gate & locked scopes."""
+        from .acceptance_governor import _ensure_gov_state, build_fidelity_summary
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            gov = _ensure_gov_state(state)
+            gov_cfg = self._acceptance_governance_config()
+            return {
+                "project_id": project_id,
+                "ccrs": list((gov.get("ccrs") or {}).values()),
+                "decisions": dict(gov.get("decisions") or {}),
+                "adjustments": list(gov.get("adjustments") or []),
+                "locked_scopes": dict(gov.get("locked_scopes") or {}),
+                "fidelity_summary": build_fidelity_summary(state, raw_policy=gov_cfg.get("envelope_policy")),
+            }
+
+    def submit_project_ccr(self, project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Stage B: submit a CCR into ``AWAITING_CCR_DECISION`` (shadow recommendation only)."""
+        from se_contracts.seam_governance import CriteriaChangeRequest
+        from se_contracts.check_registry import get_registered_numeric_probes
+        from .acceptance_governor import submit_ccr
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            contract = self._load_acceptance_contract(state)
+            if contract is None:
+                contract = compile_acceptance_contract(
+                    session,
+                    bundle,
+                    (state.get("plan") or {}).get("groups") or {},
+                    architecture=self._get_architecture(project_id, session.spec_version),
+                    registered_numeric_probes=get_registered_numeric_probes(),
+                )
+                state["seam_acceptance_contract"] = contract.model_dump(mode="json")
+            ccr_data = dict(payload or {})
+            ccr_data.setdefault("project_id", project_id)
+            ccr_data.setdefault("spec_version", session.spec_version)
+            ccr_data.setdefault("ccr_id", f"CCR-{len((state.get('ccr_governance') or {}).get('ccrs') or {}) + 1:03d}")
+            ccr = CriteriaChangeRequest.model_validate(ccr_data)
+            gov_cfg = self._acceptance_governance_config()
+            res = submit_ccr(state, contract, ccr, raw_policy=gov_cfg.get("envelope_policy"))
+            self._save_e1_e8_state(project_id, state)
+            self._emit(session, "CCR_SUBMITTED", payload={"ccr_id": ccr.ccr_id, "scope_id": ccr.scope_id, "clause_id": ccr.clause_id})
+            self.store.save_session(session)
+            return res
+
+    def decide_project_ccr(self, project_id: str, ccr_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Stage B: decide a pending CCR (human or B3-gated auto policy)."""
+        from .acceptance_governor import decide_ccr
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            contract = self._load_acceptance_contract(state)
+            if contract is None:
+                raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_MISSING", "项目缺少 acceptance_contract/v1。")
+            gov_cfg = self._acceptance_governance_config()
+            try:
+                updated, decision, adj = decide_ccr(
+                    state,
+                    contract,
+                    ccr_id,
+                    approve=bool(payload.get("approve", False)),
+                    actor=str(payload.get("actor") or "human_director"),
+                    reason=str(payload.get("reason") or ""),
+                    new_threshold=payload.get("new_threshold"),
+                    use_auto_policy=bool(payload.get("use_auto_policy", False)),
+                    raw_policy=gov_cfg.get("envelope_policy"),
+                    b3_exit_gate_passed=bool(payload.get("b3_exit_gate_passed", False)),
+                )
+            except KeyError as exc:
+                raise OrchestratorError("ERR_CCR_NOT_FOUND", str(exc)) from exc
+            self._save_e1_e8_state(project_id, state)
+            self._emit(session, "CCR_DECIDED", payload=decision.model_dump(mode="json"))
+            self.store.save_session(session)
+            return {
+                "decision": decision.model_dump(mode="json"),
+                "adjustment": adj.model_dump(mode="json") if adj else None,
+                "contract_revision": updated.contract_revision,
+            }
+
+    def revoke_project_contract_adjustment(self, project_id: str, change_id: str, *, actor: str = "human_director") -> Dict[str, Any]:
+        """Stage B: one-click human revoke of a contract adjustment."""
+        from .acceptance_governor import revoke_adjustment
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            contract = self._load_acceptance_contract(state)
+            if contract is None:
+                raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_MISSING", "项目缺少 acceptance_contract/v1。")
+            try:
+                updated, adj = revoke_adjustment(state, contract, change_id, actor=actor)
+            except KeyError as exc:
+                raise OrchestratorError("ERR_ADJUSTMENT_NOT_FOUND", str(exc)) from exc
+            self._save_e1_e8_state(project_id, state)
+            self._emit(session, "CONTRACT_ADJUSTMENT_REVOKED", payload={"change_id": change_id, "actor": actor, "contract_revision": updated.contract_revision})
+            self.store.save_session(session)
+            return {
+                "adjustment": adj,
+                "contract_revision": updated.contract_revision,
+            }
+
+    @staticmethod
+    def _load_acceptance_contract(state: Dict[str, Any]) -> Optional[AcceptanceContractV1]:
+        raw = (state.get("seam_acceptance_contract") or state.get("acceptance_contract"))
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return AcceptanceContractV1.model_validate(raw)
+        except Exception:
+            return None
+
+    def _audit_and_project_seam_receipts_locked(
+        self,
+        session: SessionState,
+        state: Dict[str, Any],
+        seam_receipts: List[Dict[str, Any]],
+        *,
+        head_tree_sha256: str,
+        expected_group_revisions: Optional[Dict[str, int]] = None,
+        require_real: bool = True,
+    ) -> Dict[str, Any]:
+        """Inner locked implementation of L2 Layer 1 + Layer 2 seam receipt audit."""
+        published = (state.get("plan") or {}).get("published_plan") or {}
+        acceptance = published.get("acceptance") or {}
+        basis = acceptance.get("acceptance_basis") or {}
+        basis_sha = str(acceptance.get("acceptance_basis_sha256") or "")
+        trusted = list(basis.get("trusted_seam_runner_digests") or [])
+        checkpoints = {
+            str(cp.get("checkpoint_id")): cp
+            for cp in (published.get("seam_checkpoints") or basis.get("seam_checkpoints") or [])
+            if isinstance(cp, dict) and cp.get("checkpoint_id")
+        }
+        seam_clauses = list((((basis.get("seam_contract") or basis.get("acceptance_contract")) or {}).get("seam_clauses")) or [])
+        accepted: List[str] = []
+        rejected: List[Dict[str, Any]] = []
+        for raw in seam_receipts or []:
+            if not isinstance(raw, dict):
+                continue
+            cp_id = str(raw.get("checkpoint_id") or "")
+            if cp_id:
+                state.setdefault("latest_seam_receipts", {})[cp_id] = dict(raw)
+            cp = checkpoints.get(cp_id)
+            if cp is None:
+                rejected.append({"checkpoint_id": cp_id, "code": "ERR_SEAM_RECEIPT_INCOMPLETE",
+                                 "errors": [f"未知接缝检查点：{cp_id}"]})
+                continue
+            ok, err_code, errs = audit_seam_receipt(
+                raw,
+                checkpoint=cp,
+                seam_clauses=seam_clauses,
+                trusted_seam_runner_digests=trusted,
+                expected_head_tree=head_tree_sha256,
+                expected_basis_sha256=basis_sha,
+                expected_group_revisions=expected_group_revisions,
+                require_real=require_real,
+            )
+            if not ok:
+                rejected.append({"checkpoint_id": cp_id, "code": err_code, "errors": errs})
+                self._emit(session, "SEAM_RECEIPT_REJECTED", payload={
+                    "checkpoint_id": cp_id, "code": err_code, "errors": errs,
+                })
+                continue
+            accepted.append(cp_id)
+            state.setdefault("verified_seam_receipts", {})[cp_id] = {
+                "receipt_id": raw.get("receipt_id"),
+                "head_tree_sha256": head_tree_sha256,
+                "runner_env_digest": raw.get("runner_env_digest"),
+                "seam_runner_code_digest": raw.get("seam_runner_code_digest"),
+                "status": SeamReceiptStatus.PASS.value,
+                "verified_at": raw.get("verified_at"),
+            }
+            task = session.tasks.get(cp_id)
+            if task is not None:
+                task.state = TaskStatus.SUCCEEDED
+                task.last_commit = str(raw.get("head_commit") or task.last_commit or "")
+            self._emit(session, "XINTEG_VERIFIED", task_id=cp_id, payload={
+                "node_id": cp_id,
+                "receipt_id": raw.get("receipt_id"),
+                "head_tree_sha256": head_tree_sha256,
+                "seam_runner_code_digest": raw.get("seam_runner_code_digest"),
+                "verification_mode": "seam_receipt_audited",
+                "verified_by": "orchestrator_audit",
+            })
+        return {"accepted": accepted, "rejected": rejected}
+
+    def audit_and_project_seam_receipts(
+        self,
+        project_id: str,
+        seam_receipts: List[Dict[str, Any]],
+        *,
+        head_tree_sha256: str,
+        expected_group_revisions: Optional[Dict[str, int]] = None,
+        require_real: bool = True,
+    ) -> Dict[str, Any]:
+        """L2 Layer 1 + Layer 2 audit of L3-reported seam receipts and XINTEG projection."""
+        with self._lock:
+            session = self.store.load_session(project_id)
+            state = self._load_e1_e8_state(session)
+            result = self._audit_and_project_seam_receipts_locked(
+                session,
+                state,
+                seam_receipts,
+                head_tree_sha256=head_tree_sha256,
+                expected_group_revisions=expected_group_revisions,
+                require_real=require_real,
+            )
+            self._save_e1_e8_state(project_id, state)
+            self.store.save_session(session)
+            return result
+
+
     def _pilot_gate_snapshot(
         self,
         session: SessionState,
@@ -2800,6 +3287,49 @@ class OrchestratorEngine:
                 if not inspection["fresh"] or not inspection["scenarios"]:
                     raise OrchestratorError("ERR_ACCEPTANCE_SCENARIO_MISSING", f"{tid} 缺少有效场景。")
                 files[rel] = {"content": content.decode("utf-8"), "sha256": compute_file_sha256(target)}
+        # A0b-1: include required non-deferred seam_scenario/v1 files in G2 approval manifest.
+        e1_path = self._e1_e8_state_path(session.project_id)
+        if e1_path.is_file():
+            try:
+                e1_data = json.loads(e1_path.read_text(encoding="utf-8"))
+                contract_raw = (
+                    e1_data.get("seam_acceptance_contract")
+                    or (
+                        (((e1_data.get("plan") or {}).get("published_plan") or {}).get("acceptance") or {})
+                        .get("acceptance_basis", {})
+                        .get("seam_contract")
+                    )
+                    or e1_data.get("acceptance_contract")
+                )
+            except Exception:
+                contract_raw = None
+            if isinstance(contract_raw, dict):
+                for sc in contract_raw.get("seam_clauses") or []:
+                    if (
+                        not isinstance(sc, dict)
+                        or sc.get("seam_tier") != "replay_scenario"
+                        or sc.get("required", True) is False
+                        or sc.get("deferred_reason")
+                    ):
+                        continue
+                    for raw_rel in sc.get("scenario_paths") or []:
+                        rel = str(raw_rel or "").replace("\\", "/").lstrip("./")
+                        if not rel or rel in files:
+                            continue
+                        try:
+                            content = canonical_file_bytes(root / rel)
+                            load_seam_scenarios_from_paths(
+                                root, [rel], checkpoint_id=str(sc.get("checkpoint_id") or "") or None
+                            )
+                        except Exception as exc:
+                            raise OrchestratorError(
+                                "ERR_ACCEPTANCE_SCENARIO_MISSING",
+                                f"接缝条款 {sc.get('seam_id')} 缺少有效接缝场景 {rel}：{exc}",
+                            ) from exc
+                        files[rel] = {
+                            "content": content.decode("utf-8"),
+                            "sha256": compute_file_sha256(root / rel),
+                        }
         return files
 
     def _approve_scenarios(self, session, bundle, actor, note, manifest_sha256):
@@ -2808,7 +3338,18 @@ class OrchestratorEngine:
         files = self._scenario_approval_files(session, bundle, plan["groups"])
         if manifest_sha256 != stable_json_sha256(files):
             raise OrchestratorError("ERR_ACCEPTANCE_SCENARIO_DRIFT", "审批摘要与当前场景不一致。")
-        existing = approved_scenario_files(plan.get("published_plan"))
+        old_plan = plan.get("published_plan") or {}
+        existing = approved_scenario_files(old_plan)
+        # 接缝摘要、检查点和可信运行器同源恢复，已冻结但丢字段的计划也须重发。
+        basis = old_plan.get("acceptance", {}).get("acceptance_basis", {})
+        seam = basis.get("seam_contract")
+        checkpoints = basis.get("seam_checkpoints")
+        digests = basis.get("trusted_seam_runner_digests")
+        compiled = self._load_acceptance_contract(state)
+        restore_seams = not (seam and checkpoints and digests) and bool(
+            compiled or seam or checkpoints or digests or old_plan.get("seam_checkpoints")
+            or self._acceptance_governance_config().get("new_project_basis_version")
+            == GOVERNED_BASIS_SCHEMA_VERSION)
         check_config = build_project_check_config(session, bundle, self.config, self.base_dir)
         evidence = published_acceptance_evidence(plan.get("published_plan")) or {}
         pending_scenario = [
@@ -2817,7 +3358,8 @@ class OrchestratorEngine:
             and entry.get("status") == "APPROVED_PENDING_SCENARIO_G2"]
         if (existing == files and evidence.get("check_config_sha256") == check_config["config_sha256"]
                 and evidence.get("handoff_sha256") == session.canonical_sha256
-                and not pending_scenario):
+                and not pending_scenario and not restore_seams
+                and (not seam or old_plan.get("seam_checkpoints") == checkpoints)):
             return session
         # 旧批次迁移：计划从未冻结（existing 为 None）但已有派发时，允许
         # 一次性批准当前场景并记录 supersedes 链；已冻结计划变更场景仍须
@@ -2853,15 +3395,28 @@ class OrchestratorEngine:
         if state["dispatched"] and not migrating:
             raise OrchestratorError(
                 "ERR_ACCEPTANCE_BATCH_ACTIVE", "已有派发授权，请通过新需求版本重新批准并验收。")
-        old_plan = plan.get("published_plan") or {}
         plan["revision_seq"] += 1
         approval = {"version": plan["revision_seq"], "approved_by": actor, "approved_at": utc_now_iso(),
                     "manifest_sha256": manifest_sha256, "files": files}
         if migrating:
             approval["supersedes_plan_sha256"] = old_plan.get("plan_sha256")
             approval["migrated_dispatched_groups"] = sorted(state["dispatched"])
-        old_contract = (old_plan.get("acceptance", {}).get("acceptance_basis", {})
-                        .get("acceptance_contract"))
+        seam_args = {}
+        if restore_seams:
+            if compiled is None:
+                compiled = compile_acceptance_contract(
+                    session, bundle, plan["groups"],
+                    architecture=self._get_architecture(session.project_id, session.spec_version))
+                state["seam_acceptance_contract"] = compiled.model_dump(mode="json")
+            if seam and seam.get("contract_sha256") != compiled.contract_sha256():
+                raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_DRIFT", "无法按原接缝契约恢复检查点和运行器摘要。")
+            seam = compiled.summary()
+            checkpoints = compiled.seam_checkpoints
+            digests = compiled.trusted_seam_runner_digests
+        if seam:
+            seam_args = dict(acceptance_contract=seam, seam_checkpoints=checkpoints,
+                             trusted_seam_runner_digests=digests)
+        old_contract = basis.get("acceptance_contract")
         compile_intent = not migrating or bool(old_contract)
         migration = None
         if compile_intent and old_contract:
@@ -2877,7 +3432,7 @@ class OrchestratorEngine:
             compile_intent=compile_intent,
             envelope_policy=(self.config.get("envelope_policy") or {}).get(session.project_id),
             previous_contract=old_contract if compile_intent else None,
-            migration=migration)
+            migration=migration, **seam_args)
         published_now = plan["published_plan"]
         for rid, entry in pending_scenario:
             adj = entry.get("adjudication") or {}
@@ -3366,8 +3921,13 @@ class OrchestratorEngine:
                     policy = (entry.get("item_policies") or {}).get(tid) or {}
                     scope = list(policy.get("write_scope") or task.writable_paths)
                     write_scopes[tid] = scope
+                    active_seam_contract = self._load_acceptance_contract(state)
+                    seam_constraints = build_seam_constraints_for_task(
+                        active_seam_contract, tid, group_id=gid
+                    )
                     ctx = pack_task_context(session, bundle, task, scenario_payloads=scenario_map.get(tid, []),
-                                            published_plan=state["plan"].get("published_plan"))
+                                            published_plan=state["plan"].get("published_plan"),
+                                            seam_constraints_readonly=seam_constraints or None)
                     ctx["writable_paths"] = scope
                     task_contexts[tid] = ctx
                     # v6.3: only the failed subset is re-produced; already-approved
@@ -3736,13 +4296,46 @@ class OrchestratorEngine:
                     if (payload["package_sha256"] == previous.get("package_sha256")
                             or (previous.get("package_sha256") and "package_revision" in payload
                                 and revision <= previous.get("package_revision", -1))):
+                        # Receipt re-issue for the same package (manifest
+                        # binding repair, wave51-60 TG-M03): the pending
+                        # payload may lack merge_audit_receipt while the
+                        # re-emitted delivery carries it.  Refresh the
+                        # pending payload instead of dedup-swallowing it.
+                        pending = state["pending_deliveries"].get(gid) or {}
+                        old_payload = pending.get("delivery_payload") or {}
+                        if (payload.get("merge_audit_receipt")
+                                and not old_payload.get("merge_audit_receipt")):
+                            state["pending_deliveries"][gid] = {
+                                "delivery_payload": payload,
+                                "artifacts": arts,
+                                "received_at": utc_now_iso(),
+                            }
+                            disp["status"] = "DELIVERED"
+                            received_deliveries.append(gid)
+                            self._emit(session, "E8_DELIVERY_RECEIVED",
+                                       payload={"group_id": gid,
+                                                "receipt_reissued": True})
+                            if eid:
+                                seen_ids[eid] = digest
+                            self._save_e1_e8_state(project_id, state)
+                            self.channel.ack_incoming(
+                                project_id, session.spec_version, msg)
+                            continue
                         ignored_deliveries.append(gid)
                         if eid:
                             seen_ids[eid] = digest
                         self._save_e1_e8_state(project_id, state)
                         self.channel.ack_incoming(project_id, session.spec_version, msg)
                         continue
-                    if disp.get("rework_stop"):
+                    # 缺回执补发例外：L2 主动请求补发的同一候选包
+                    # （带回执）不是新返工，rework_stop 不得拦截，
+                    # 否则补发链在 sync 处被自己拒收（波65-67 实证）。
+                    _resend_req = disp.get("receipt_resend_requested") or {}
+                    _is_requested_resend = (
+                        _resend_req.get("package_sha256") == payload.get("package_sha256")
+                        and _resend_req.get("candidate_id") == payload.get("candidate_id")
+                        and bool(payload.get("merge_audit_receipt")))
+                    if disp.get("rework_stop") and not _is_requested_resend:
                         _reject_business(msg, eid, digest, "E8 返工已停止，须由 L2 重新授权")
                         continue
                     if previous and disp.get("receipt"):
@@ -3873,6 +4466,21 @@ class OrchestratorEngine:
                         )
                         self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": reason})
                     # v6: when the report carries scheduling pressure, plan descoping automatically.
+                    if isinstance(payload.get("seam_receipts"), list) and payload["seam_receipts"]:
+                        head_tree = str(
+                            payload["seam_receipts"][0].get("head_tree_sha256") or ""
+                        )
+                        if head_tree:
+                            try:
+                                state["last_seam_audit"] = self._audit_and_project_seam_receipts_locked(
+                                    session,
+                                    state,
+                                    payload["seam_receipts"],
+                                    head_tree_sha256=head_tree,
+                                    require_real=not self.is_mock_mode(),
+                                )
+                            except Exception as exc:
+                                errors.append({"event_id": eid, "reason": f"接缝回执审计失败: {exc}"})
                     try:
                         desc_outcome = self._maybe_auto_descope_locked(session, payload)
                         if desc_outcome is not None:
@@ -4710,6 +5318,48 @@ class OrchestratorEngine:
         if ignored_reason:
             return {"changed": False, "state": integ_state, "ignored_reason": ignored_reason,
                     "project_state": session.project_state.value}
+        # A0b-1 (v2.4 R4-4 & R5-5): mandatory L2 local independent re-run of HARD
+        # replay_scenario seams before projecting RELEASED when seam checkpoints exist.
+        local_pub = (state.get("plan") or {}).get("published_plan") or {}
+        local_basis = ((local_pub.get("acceptance") or {}).get("acceptance_basis") or {})
+        has_local_seams = bool(local_pub.get("seam_checkpoints") or local_basis.get("seam_checkpoints") or local_basis.get("seam_contract"))
+        if target == ProjectState.RELEASED and has_local_seams:
+            l3_receipts = integration.get("seam_receipts") or delivery.get("seam_receipts") or []
+            harness = getattr(getattr(session, "tech_profile", None), "runtime_harness", None) or {}
+            rerun_ok, rerun_err_code, rerun_detail = l2_independent_rerun_hard_replay_seams(
+                project_id=project_id,
+                spec_version=session.spec_version,
+                delivery=delivery,
+                published_plan=local_pub,
+                l3_seam_receipts=l3_receipts,
+                session=session,
+                bundle=self._get_bundle(session),
+                replay_cmd=str(harness.get("scenario_replay") or "").strip() or None,
+                blob_store=getattr(self.channel, "blob_store", None),
+            )
+            if not rerun_ok:
+                state["l2_seam_rerun_disagreement"] = {
+                    "at": now_iso,
+                    "error_code": rerun_err_code,
+                    "detail": rerun_detail,
+                }
+                self._emit(session, "L2_SEAM_RERUN_DISAGREEMENT", payload={
+                    "error_code": rerun_err_code,
+                    "detail": rerun_detail,
+                })
+                self._save_e1_e8_state(project_id, state)
+                return {
+                    "changed": False,
+                    "failed": True,
+                    "rejected": True,
+                    "error_code": rerun_err_code,
+                    "detail": rerun_detail,
+                    "project_state": session.project_state.value,
+                }
+            state["l2_seam_rerun_passed"] = {
+                "at": now_iso,
+                "checked_checkpoints": rerun_detail.get("checked_checkpoints") or [],
+            }
         report_payload = {
             **full_report,
             "schema_version": full_report.get("schema_version") or qa.get("schema_version"),
@@ -5817,7 +6467,12 @@ class OrchestratorEngine:
         delegated_error_code = ""
         if delegation_cfg["mode"] == "delegated":
             raw_receipt = delivery_payload.get("merge_audit_receipt")
-            if raw_receipt is not None:
+            delegation = delivery_payload.get("delegation")
+            if (raw_receipt is None and isinstance(delegation, dict)
+                    and delegation.get("receipt_status") == "remint_failed"):
+                delegated_error = "执行层补发时重铸 merge_audit_receipt 失败"
+                delegated_error_code = "DELEGATED_RECEIPT_REMINT_FAILED"
+            elif raw_receipt is not None:
                 evidence = delivery_payload.get("verification_evidence")
                 mock_audit = delivery_mode == "mock" or (
                     isinstance(evidence, dict) and evidence.get("verification_mode") == "mock"
@@ -5860,6 +6515,23 @@ class OrchestratorEngine:
                     "evidence": {"delegation_mode": delegation_cfg["mode"]},
                 },
             }
+            if delegated_error_code == "DELEGATED_RECEIPT_REMINT_FAILED":
+                receipt["failure"]["evidence"]["receipt_errors"] = delegation.get("receipt_errors") or []
+            elif delegated_error_code == "DELEGATED_RECEIPT_REQUIRED":
+                # 拒收方最清楚缺什么：显式请求 L3 补发同一候选包并
+                # 带上 merge_audit_receipt + verification_evidence。
+                # L3 收到后清 v6_delivered_emitted_for 标记，reconcile
+                # 即补发；L2 侧同时清 delivery_meta（见下方落盘段），
+                # 使补发包按新交付刷新 pending，不被同包去重吞掉。
+                receipt["retryable"] = True
+                receipt["resend_request"] = {
+                    "kind": "merge_audit_receipt",
+                    "group_id": group_id,
+                    "candidate_id": delivery_payload.get("candidate_id"),
+                    "package_sha256": delivery_payload.get("package_sha256"),
+                    "reason": "DELEGATED_RECEIPT_REQUIRED",
+                }
+                receipt["failure"]["evidence"]["resend_request"] = receipt["resend_request"]
         else:
             try:
                 receipt = receive_e8_package(
@@ -5940,10 +6612,14 @@ class OrchestratorEngine:
             receipt["status"] = verdict
             receipt.setdefault("authorization_id", rec_entry.get("authorization_id"))
             receipt.setdefault("revision_seq", rec_entry.get("revision_seq", state["plan"]["revision_seq"]))
-            if dmeta.get("manifest_sha256") is not None:
-                receipt.setdefault("manifest_sha256", dmeta["manifest_sha256"])
-            if dmeta.get("baseline") is not None:
-                receipt.setdefault("baseline", dmeta["baseline"])
+            # manifest/baseline 以本次实际接收的 delivery_payload 为准，
+            # dmeta 兜底：缺回执拒收会清 delivery_meta，二次拒收回执
+            # 若丢这两字段，L3 绑定校验直接拒收补发请求（波62 实证）。
+            for _k in ("manifest_sha256", "baseline"):
+                if delivery_payload.get(_k) is not None:
+                    receipt.setdefault(_k, delivery_payload[_k])
+                elif dmeta.get(_k) is not None:
+                    receipt.setdefault(_k, dmeta[_k])
             receipt.setdefault("managed_outputs", {})
             if verdict == "TECH_ACCEPTED":
                 receipt.setdefault("accepted_at", now_iso)
@@ -5993,6 +6669,17 @@ class OrchestratorEngine:
             rec_entry["receipt"] = receipt
             rec_entry["candidate_commit"] = receipt.get("candidate_commit")
             rec_entry["integration_base"] = receipt.get("integration_base")
+            if (receipt.get("failure") or {}).get("code") == "DELEGATED_RECEIPT_REQUIRED":
+                # 清 delivery_meta 并留补发请求记录：L3 补发的同包
+                # （带回执）到达时 sync 按新交付刷新 pending，而非被
+                # package_sha256 去重吞掉（波55-60 补发链断点）。
+                rec_entry.pop("delivery_meta", None)
+                rec_entry["receipt_resend_requested"] = {
+                    **(receipt.get("resend_request") or {}),
+                    "requested_at": now_iso,
+                }
+            elif (receipt.get("failure") or {}).get("code") == "DELEGATED_RECEIPT_REMINT_FAILED":
+                rec_entry.pop("receipt_resend_requested", None)
             # Keep pending_deliveries until MILESTONE_ACTIVE so operator can re-run receive after dirty/base drift!
 
             if verdict == "TECH_REJECTED":
@@ -6054,6 +6741,7 @@ class OrchestratorEngine:
                         session.tasks[tid].decision_kind = DecisionKind.REQUIREMENT_DEFECT
             else:
                 # A new accepted receipt supersedes any previous partial-rework scope.
+                rec_entry.pop("receipt_resend_requested", None)
                 rec_entry.pop("rework_task_ids", None)
                 rec_entry.pop("rework_feedback", None)
                 # 已验收的组结束本轮返工收敛周期（后续 delta 重新计预算）。

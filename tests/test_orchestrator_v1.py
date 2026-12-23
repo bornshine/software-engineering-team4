@@ -420,7 +420,7 @@ class TestOrchestratorV1(unittest.TestCase):
             try:
                 req = urllib.request.Request(
                     f"{base}/api/projects/load",
-                    data=json.dumps({"handoff_dir": str(FIXTURE_V1)}).encode("utf-8"),
+                    data=json.dumps({"handoff_dir": str(FIXTURE_V1), "engine_plugin_id": "web-canvas-ts"}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                 )
                 with urllib.request.urlopen(req, timeout=15) as r:

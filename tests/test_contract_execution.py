@@ -245,6 +245,10 @@ class TestContractFullChainJudge(unittest.TestCase):
         self.assertEqual(advisory.result, "PASS")
         self.assertIn("ADVISORY 非阻塞", advisory.evidence)
         self.assertIn('"advisory_findings": [{"ac_id": "AUD-001-AC3"', report.notes)
+        summary, _ = json.JSONDecoder().raw_decode(
+            report.notes.split("[L2-4 contract strength] ", 1)[1])
+        self.assertEqual(len(summary["verdicts"]), 4)
+        self.assertEqual(summary["advisory_findings"][0]["ac_id"], "AUD-001-AC3")
 
     def test_target_out_of_range_fails_even_when_qa_says_pass(self) -> None:
         payload = {

@@ -1348,6 +1348,7 @@ def _build_client(cfg: Dict[str, Any]):
         api_key_env=api_key_env,
         api_key=os.environ.get(api_key_env) or None,
         max_retries=0,
+        reasoning_effort="low" if str(cfg.get("model")).lower().startswith("glm") else None,
     )
 
 
@@ -1482,12 +1483,16 @@ def plan_architecture(
         meta["latency_ms"] = int((time.monotonic() - started) * 1000)
         return det(f"llm_unavailable: {exc}", source="deterministic_fallback")
 
+    from se_llm.http_client import ModelJsonError
+    from se_contracts.level2_qa import _redact_l2_qa_text
+
     previous_plan: Optional[Dict[str, Any]] = None
     last_errors: List[str] = []
     for round_idx in range(max_repair + 1):
         sys_prompt, user_prompt = build_arch_prompts(context, previous_plan=previous_plan, errors=last_errors)
         raw: Any = None
         round_exc: Optional[str] = None
+        parse_failed = False
         for attempt in range(max_attempts):
             meta["attempts"] = int(meta.get("attempts", 0)) + 1
             try:
@@ -1505,9 +1510,20 @@ def plan_architecture(
                 total_cost += float(cost or 0.0)
                 round_exc = None
                 break
+            except (ModelJsonError, json.JSONDecodeError) as exc:
+                content = _redact_l2_qa_text(exc.doc if isinstance(exc, json.JSONDecodeError) else exc.content)
+                meta.update(content_head=content[:180], finish_reason=getattr(exc, "finish_reason", None))
+                parse_failed = True
+                previous_plan = {"invalid_json_excerpt": content[:4000]}
+                last_errors = ["E_JSON: 上轮 JSON 无法解析，请结合原始上下文重写完整架构 JSON。"]
+                errors.extend(last_errors)
+                calls += 1
+                break
             except Exception as exc:
                 round_exc = f"{type(exc).__name__}: {exc}"
                 raw = None
+        if parse_failed:
+            continue
         if round_exc is not None or raw is None:
             last_errors = [f"E_LLM_CALL: 第 {round_idx + 1} 轮模型调用失败: {round_exc or '空响应'}"]
             errors.extend(last_errors)

@@ -5,7 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from run_state.run_fullchain_godot import WaveFailures, released
+from tools.run_fullchain_godot import WaveFailures, released
 from se_contracts import level2_qa as qa
 from se_contracts.contract_validator import validate_handoff_for_execution
 from se_contracts.hashing import stable_json_sha256
@@ -81,8 +81,8 @@ class OptimizationTests(unittest.TestCase):
         for call in request.call_args_list[1:]:
             self.assertEqual(call.kwargs["max_tokens"], 26000)
             messages = call.kwargs["messages"]
-            self.assertEqual(len(messages), 1)
-            self.assertNotIn("artifact_excerpts", str(messages))
+            self.assertEqual(messages[:-2], request.call_args_list[0].kwargs["messages"])
+            self.assertEqual(messages[-2], {"role": "assistant", "content": content})
             self.assertIn("SYS-001-AC2", str(messages))
             self.assertIn("first evidence", str(messages))
 
@@ -192,10 +192,28 @@ class IntegDeclarationExistenceTests(unittest.TestCase):
             f"const s{i} = JSON.parse(readFileSync(new URL("
             f"'../../src/systems/sys-00{i}/sys-00{i}_system.json', "
             f"import.meta.url), 'utf8'));\n" for i in load_ids)
+        main_js = (
+            "import { createRuntime } from './platform/rule_runtime.mjs';\n"
+            "export { createRuntime };\n"
+            "export const systems = [];\n"
+            "if (typeof document !== 'undefined') {\n"
+            "  const btn = document.querySelector('[data-testid=\"game-start\"]');\n"
+            "  const st = document.querySelector('[data-testid=\"game-state\"]');\n"
+            "  let progress = 0;\n"
+            "  if (btn && st) btn.addEventListener('click', () => { progress += 1; "
+            "st.dataset.gameState = progress >= 1 ? 'won' : 'playing'; });\n"
+            "}\n"
+        )
+        index_html = (
+            '<!doctype html><html><body>'
+            '<button data-testid="game-start" type="button">开始</button>'
+            '<output data-testid="game-state" data-game-state="playing"></output>'
+            '<script type="module" src="./src/main.js"></script>'
+            '</body></html>'
+        )
         return [
-            {"path": "game/src/main.js", "text": "export const systems = [];\n"},
-            {"path": "game/index.html",
-             "text": '<script type="module" src="./src/main.js"></script>'},
+            {"path": "game/src/main.js", "text": main_js},
+            {"path": "game/index.html", "text": index_html},
             {"path": "game/tests/integration/runtime_integration.test.mjs",
              "text": "import { readFileSync } from 'node:fs';\n" + loads},
             {"path": "game/tests/integration/main_dom_smoke.test.mjs",

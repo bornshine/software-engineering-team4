@@ -739,11 +739,12 @@ class EnginePluginGodotHtmlTest(unittest.TestCase):
         console_exe = override_dir / "Godot_v4.9.9-stable_win64_console.exe"
         main_exe.write_bytes(b"")
         console_exe.write_bytes(b"")
-        with patch.dict(os.environ, {"GODOT_BIN": str(main_exe)}):
-            overridden = plugin.detect_environment(force=True)
+        with patch.object(module, "_is_windows", return_value=True), \
+                patch.dict(os.environ, {"GODOT_BIN": str(main_exe)}):
+            overridden = module.Godot4Plugin().detect_environment(force=True)
         self.assertTrue(overridden.executable_path.lower().endswith("_console.exe"), overridden.executable_path)
-        if os.name == "nt":
-            self.assertEqual(Path(overridden.executable_path), console_exe.resolve())
+
+        self.assertEqual(Path(overridden.executable_path), console_exe.resolve())
         self.assertIn("4.9.9", overridden.version)
         self.assertFalse(overridden.detected)  # 没有 MCP 仍不可操作
 

@@ -170,8 +170,10 @@ GODOT_SYS_RULES = (
     "主场景、se_drive 接线由 INTEG 负责，回放器由平台提供。禁止要求 SYS 修改这些文件。"
     "inputs/states/events 必须逐字复制 state_event_contract 声明的契约 ID 字符串数组。"
     "声明 initial_state 提供默认状态，场景 initial_state 同名字段优先。"
-    "每个动作依次匹配 transitions 的 on_input/on_event 和可选 mode，所有命中规则顺序生效。"
-    "when_state 仅匹配已存在字段的字面量相等；set_state 直接赋值或用带符号数字字符串增减，"
+    "每个动作依次匹配 transitions 的 on_input/on_event 和可选 mode，缺省按声明顺序逐条生效；"
+    "推荐声明顶层 \"eval_mode\": \"staged\"：阶段 1 推进规则基于动作前快照求值、阶段 2 评估 "
+    "\"phase\": \"post\" 阈值/终局规则（基于更新后状态），避免顺序写反与分档级联。"
+    "when_state 仅匹配已存在字段的字面量相等或 {eq,ne,lt,lte,gt,gte,in}；set_state 直接赋值或用带符号数字字符串增减，"
     "仅增减支持 clamp 的 [下限,上限]。用 emit_events 数组发事件。"
     "禁止发明契约外内部状态，只用契约 states；每个契约 input 必须被至少一条 transitions 规则处理（确定性门）。"
     "按验收契约逐条实现：具体状态名、事件名、数值阈值与推进公式一律取自本任务 acceptance_items/"
@@ -214,6 +216,9 @@ SYS_PRODUCE_RULES = (
     "测试必须从契约规定初始值开始构造，禁止修改初始前提、跳过步骤、弱化断言或返回常量的空桩函数。"
     "9. 输出前必须逐条自检本提示、验收契约与 previous_feedback，全部满足后再返回；"
     "不得返回占位、摘录、省略号或不完整文件。"
+    "10. 推荐顶层声明 \"eval_mode\": \"staged\"（两阶段求值）：推进规则（on_input + set_state 增量）"
+    "在阶段 1 基于动作前快照评估，达阈值后的终局/溢出规则写 \"phase\": \"post\" 在阶段 2 基于更新后状态"
+    "评估，避免同动作分档级联穿透与规则顺序写反（缺省仍为 sequential 完全向后兼容）。"
     "最终红线（任一不满足即不合格）：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径（正斜杠）、"
     "全部位于授权写域内、路径不得重复；禁止绝对路径、盘符、反斜杠；"
     "所有文件禁止出现 placeholder、占位、TODO、未实现、暂假设、可能失败、for now、we assume 或空桩函数；"
@@ -2419,7 +2424,7 @@ class ExecutionService:
                     # L2 因缺委托回执拒收并请求补发（波48-60 TG-M03
                     # 补发链最后一环）：清 once-per-package 标记，
                     # reconcile 随即补发带回执的同一交付包。仅当请求
-                    # 绑定当前候选包且本组确有回执可发时才清标记，
+                    # 仅对绑定当前已合流候选包的补发请求清标记，
                     # 伪造/错包请求不触发。
                     resend = payload.get("resend_request")
                     delivery = group.get("delivery") or {}
@@ -2427,8 +2432,7 @@ class ExecutionService:
                             and resend.get("kind") == "merge_audit_receipt"
                             and resend.get("package_sha256") == delivery.get("package_sha256")
                             and resend.get("candidate_id") == delivery.get("candidate_id")
-                            and delivery.get("status") == "MILESTONE_ACTIVE"
-                            and delivery.get("merge_audit_receipt")):
+                            and delivery.get("status") == "MILESTONE_ACTIVE"):
                         delivery.pop("v6_delivered_emitted_for", None)
                         delivery["receipt_resend_requested_at"] = utc_now_iso()
                         # 立即补发，不等下一次 reconcile：autorun 的
@@ -4184,7 +4188,8 @@ class ExecutionService:
         re-issue after manifest-binding repair): L2 pending payload is
         stale and must be refreshed by a re-emission."""
         delivery = group.get("delivery") or {}
-        if not delivery.get("merge_audit_receipt"):
+        if (not delivery.get("merge_audit_receipt")
+                or (delivery.get("delegation") or {}).get("receipt_status") == "remint_failed"):
             return False
         try:
             rows = db.execute(
@@ -4207,6 +4212,23 @@ class ExecutionService:
                 return False
             return not payload.get("merge_audit_receipt")
         return False
+
+    def _ensure_reminted_target(self, session, receipt):
+        # Initial mint failure also skips TotalMerger's local delivery ref update.
+        # A later group may already have advanced the ref. Never rewind it.
+        git = self._get_total_merger(required=True)._git(session.project_id, session.spec_version)
+        ref = "refs/heads/" + receipt["target_branch"]
+        commit = receipt["git_commit_sha"]
+        found, old = git._run_git(["rev-parse", "--verify", ref])
+        if found:
+            old = old.strip()
+            if git._run_git(["merge-base", "--is-ancestor", commit, old])[0]:
+                return
+            if not git._run_git(["merge-base", "--is-ancestor", old, commit])[0]:
+                raise ValueError(f"重铸回执的候选提交与目标分支 {ref} 已分叉")
+        ok, detail = git._run_git(["update-ref", ref, commit, old if found else "0" * 40])
+        if not ok:
+            raise ValueError(f"重铸回执时更新本地目标分支失败: {detail}")
 
     def _emit_v6_delivered(self, db, key, group, session):
         """Emit task_package_delivered for a v6 group, once per package.
@@ -4262,21 +4284,23 @@ class ExecutionService:
                 manifest_sha256=delivery.get("manifest_sha256"),
                 target_branch=policy["target_branch"],
             )
-            if not audit["valid"] and isinstance(receipt, dict) and isinstance(evidence, dict) \
-                    and audit["errors"] == ["artifact_manifest_sha256 与交付 manifest_sha256 不一致"] \
-                    and delivery.get("manifest_sha256"):
-                # Receipt was minted against a live-manifest digest that
-                # drifted after the candidate froze its manifest_sha256
-                # (wave48-50 TG-M03).  Re-mint bound to the frozen
-                # delivery manifest; every other field (commit, tree,
-                # evidence) is unchanged and revalidated below.
+            resend = bool(delivery.get("receipt_resend_requested_at"))
+            manifest_drift = (
+                isinstance(receipt, dict) and isinstance(evidence, dict)
+                and audit["errors"] == ["artifact_manifest_sha256 与交付 manifest_sha256 不一致"]
+                and delivery.get("manifest_sha256")
+            )
+            # Only an explicit resend may repair failures beyond manifest drift.
+            if not audit["valid"] and (resend or manifest_drift):
                 from .total_adapter import build_merge_audit_receipt
                 try:
+                    if not isinstance(evidence, dict):
+                        raise ValueError("verification_evidence 缺失或格式错误")
                     receipt = build_merge_audit_receipt(
                         v6={**v6, "delegation": policy,
                             "authorization_id": group["manifest"]["authorization_id"],
                             "revision_seq": group["manifest"]["revision_seq"],
-                            "artifact_manifest_sha256": delivery["manifest_sha256"]},
+                            "artifact_manifest_sha256": delivery.get("manifest_sha256")},
                         group_id=group["group_id"],
                         candidate_id=delivery.get("candidate_id"),
                         task_ids=sorted({item["source_task_id"]
@@ -4298,23 +4322,26 @@ class ExecutionService:
                         target_branch=policy["target_branch"],
                     )
                     if audit["valid"]:
+                        if resend and not delivery.get("merge_audit_receipt"):
+                            self._ensure_reminted_target(session, receipt)
                         delivery["merge_audit_receipt"] = receipt
                         delivery.pop("v6_delivered_emitted_for", None)
                         delivery["delegation"] = {
                             **(delivery.get("delegation") or {}),
                             "receipt_status": "generated",
-                            "receipt_reminted": "manifest_binding",
+                            "receipt_reminted": "manifest_binding" if manifest_drift else "resend",
                         }
-                except ValueError:
-                    pass
+                except ValueError as exc:
+                    if resend:
+                        audit = {"valid": False, "errors": [str(exc) or "回执重铸失败"]}
             if not audit["valid"]:
                 # Let L2 issue a technical rejection or use its configured legacy E8 gate.
                 payload.pop("merge_audit_receipt", None)
                 payload.pop("verification_evidence", None)
-                payload["delegation"]["receipt_status"] = "invalid_not_emitted"
+                payload["delegation"]["receipt_status"] = "remint_failed" if resend else "invalid_not_emitted"
                 merge_policy = delivery.get("delegation") or {}
                 receipt_error = merge_policy.get("receipt_error")
-                payload["delegation"]["receipt_errors"] = [receipt_error] if receipt_error else audit["errors"]
+                payload["delegation"]["receipt_errors"] = [receipt_error] if receipt_error and not resend else audit["errors"]
             else:
                 payload["merge_audit_receipt"] = receipt
                 payload["verification_evidence"] = evidence

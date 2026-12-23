@@ -117,15 +117,19 @@ class TestNewSEExecutionContract(ServiceChainFixture):
         self.assertEqual(self.group(BOOT)["delivery"]["status"], "TECH_REJECTED")
 
 
-    def test_merged_delivery_without_receipt_can_be_redispatched(self):
+    def _request_missing_receipt(self):
+        # Exercise delegated delivery even when the local defaults select legacy E8.
+        self.eng.config.setdefault("delegation", {})["target_branch"] = "new-SE"
+        self.rt.service.delegation_target_branch = "new-SE"
         self._dispatch_bootstrap()
         prior_auth = self.group(BOOT)["manifest"]["authorization_id"]
         self.produce_all(BOOT)
         self.cmd("candidate", BOOT)
         self.cmd("deliver", BOOT)
         with patch("execution_plane.total_merger.build_merge_audit_receipt",
-                   side_effect=ValueError("receipt generation failed")):
+                   side_effect=ValueError("receipt generation failed")) as mint:
             self.cmd("receive", BOOT)
+        mint.assert_called()
         delivery = self.group(BOOT)["delivery"]
         self.assertEqual(delivery["status"], "MILESTONE_ACTIVE")
         self.assertNotIn("merge_audit_receipt", delivery)
@@ -133,8 +137,37 @@ class TestNewSEExecutionContract(ServiceChainFixture):
         self.assertIn(BOOT, self.eng.sync_execution(PROJECT)["received_deliveries"])
         receipt = self.eng.receive_e8_package(PROJECT, BOOT)
         self.assertEqual(receipt["failure"]["code"], "DELEGATED_RECEIPT_REQUIRED")
+        self.assertTrue(receipt["retryable"])
+        request = receipt["resend_request"]
+        self.assertEqual(request["kind"], "merge_audit_receipt")
+        self.assertEqual(request["group_id"], BOOT)
+        for field in ("candidate_id", "package_sha256"):
+            self.assertEqual(request[field], delivery[field])
+        return prior_auth
+
+    def test_missing_receipt_resend_remints_receipt_and_is_accepted(self):
+        self._request_missing_receipt()
         self.assertEqual(self.cmd("sync")["errors"], [])
-        self.assertEqual(self.group(BOOT)["delivery"]["e8_audit"]["status"], "TECH_REJECTED")
+        delivery = self.group(BOOT)["delivery"]
+        self.assertTrue(delivery.get("merge_audit_receipt"), delivery["delegation"])
+        self.assertEqual(delivery["delegation"]["receipt_status"], "generated")
+        self.assertIn(BOOT, self.eng.sync_execution(PROJECT)["received_deliveries"])
+        receipt = self.eng.receive_e8_package(PROJECT, BOOT)
+        self.assertEqual(receipt["verdict"], "TECH_ACCEPTED", receipt)
+        self.assertEqual(receipt["verification_mode"], "delegated_receipt")
+
+    def test_failed_receipt_remint_allows_redispatch(self):
+        prior_auth = self._request_missing_receipt()
+        with patch("execution_plane.total_adapter.build_merge_audit_receipt",
+                   side_effect=ValueError("remint failed")):
+            self.assertEqual(self.cmd("sync")["errors"], [])
+        self.assertIn(BOOT, self.eng.sync_execution(PROJECT)["received_deliveries"])
+        receipt = self.eng.receive_e8_package(PROJECT, BOOT)
+        self.assertEqual(receipt["verdict"], "TECH_REJECTED")
+        self.assertEqual(receipt["failure"]["code"], "DELEGATED_RECEIPT_REMINT_FAILED")
+        self.assertEqual(receipt["failure"]["evidence"]["receipt_errors"], ["remint failed"])
+        self.assertNotIn("retryable", receipt)
+        self.assertNotIn("resend_request", receipt)
         self.assertEqual(self.eng.dispatch_ready_groups(PROJECT)["dispatched_groups"], [BOOT])
         replay = self.cmd("sync")
         self.assertEqual(replay["errors"], [], replay)

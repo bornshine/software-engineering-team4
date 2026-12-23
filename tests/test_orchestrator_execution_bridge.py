@@ -131,7 +131,7 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
                 "execution_integration": {"checks": {"require_real_e8": True}},
             }
         )
-        eng.load_project(FIXTURE_V1)
+        eng.load_project(FIXTURE_V1, engine_plugin_id="web-canvas-ts")
         eng.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
 
         # Dispatch & activate BOOTSTRAP so tech_commit exists
@@ -183,7 +183,7 @@ class TestOrchestratorExecutionBridge(unittest.TestCase):
                 "execution_integration": {"checks": {"require_real_e8": True}},
             }
         )
-        eng.load_project(FIXTURE_V1)
+        eng.load_project(FIXTURE_V1, engine_plugin_id="web-canvas-ts")
         py = f'"{sys.executable}"'
         eng.apply_gate_decision(
             PROJECT,

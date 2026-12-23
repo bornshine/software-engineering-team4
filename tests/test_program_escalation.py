@@ -206,6 +206,7 @@ def live_roster(reviewer_model="glm-5.4"):
     for role in ("dispatch", "merge", "total_qa"):
         payload[role].update(adapter="api", provider="compatible",
                              api_base="https://example.invalid/v1")
+    payload["total_qa"]["model"] = "independent-total-qa-test"
     return Roster.model_validate(payload)
 
 

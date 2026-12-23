@@ -42,14 +42,14 @@ class TestModelLibraryAndFixes(unittest.TestCase):
             self.assertEqual(snap["active_preset"], "magpie_free_economy")
             self.assertEqual(len(snap["slots"]), 5)
             slot_models = {s["slot"]: s["model"] for s in snap["slots"]}
-            # 2026-12-17 用户授权升级：默认预设改用上位替代模型（producer=deepseek-v4-pro，
-            # reviewer/QA=qwen3.8-max，架构=glm-5.4，创意=mimo-v2.6-pro，轻量=deepseek-v4.1-flash）。
+            # 2026-12-23 老大决定 deepseek-v4-pro 全换：producer=qwen3.8-max，
+            # reviewer/QA=qwen4-max，架构=glm-5.4，创意=mimo-v2.6-pro，轻量=deepseek-v4.1-flash。
             self.assertEqual(len(set(slot_models.values())), 5)
             self.assertEqual(
                 set(slot_models.values()),
                 {
-                    "auto/deepseek-v4-pro",
                     "auto/qwen3.8-max",
+                    "auto/qwen4-max",
                     "auto/glm-5.4",
                     "auto/mimo-v2.6-pro",
                     "auto/deepseek-v4.1-flash",
@@ -493,9 +493,9 @@ class TestModelLibraryAndFixes(unittest.TestCase):
                 # v6.1: 6 + DAG architect (ROLE_DAG_ARCHITECT)
                 self.assertEqual(body["applied"]["orchestrator"], 7)
                 self.assertEqual(body["applied"]["execution_projects"], ["xiyou-nverguo"])
-                # 2026-12-17 用户授权升级：默认预设为上位替代模型（architect=glm-5.4 / vision_qa=qwen3.8-max）
+                # 2026-12-23 deepseek-v4-pro 全换后：architect=glm-5.4 / vision_qa=qwen4-max
                 self.assertEqual(d_eng.registry.get("lead_designer").model, "auto/glm-5.4")
-                self.assertEqual(o_eng.qa_registry.get_qa_spec()["model"], "auto/qwen3.8-max")
+                self.assertEqual(o_eng.qa_registry.get_qa_spec()["model"], "auto/qwen4-max")
                 # 三个引擎均以显式 --mock(force_mock=True) 启动：模型库接口传 force_mock=false
                 # 不得把显式 mock 锁反转成 live；mock 运行必须始终带 mock 标记且不可被误认为真实模式。
                 self.assertTrue(d_eng.is_mock_mode(), "显式 --mock 启动的 L1 不得被 API 翻转为 live")

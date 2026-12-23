@@ -494,6 +494,23 @@ class Roster(Policy):
                 "total_qa 不得与 merge 使用相同 provider+model"
                 f"（{self.merge.provider}/{self.merge.model}）；独立 QA 须异构。"
             )
+        # §8.6 独立性硬拦截：任一生产者与总合流 QA 同 provider + 同 model
+        # （规范化比较：去 auto/ 路由前缀、忽略大小写）即拒绝——作者不验自己。
+        # 只拦真实调用的硬冲突：mock 占位（未配置/离线演示）不产生真实证据，豁免。
+        total_qa_model = normalize_model_identity(self.total_qa.model)
+        if total_qa_model and self.total_qa.adapter != "mock":
+            for agent in self.producers:
+                if agent.adapter == "mock":
+                    continue
+                if (
+                    agent.provider == self.total_qa.provider
+                    and normalize_model_identity(agent.model) == total_qa_model
+                ):
+                    raise ValueError(
+                        f"total_qa 不得与 producer:{agent.id} 使用相同 provider+model"
+                        f"（{self.total_qa.provider}/{self.total_qa.model}）；"
+                        "总合流独立 QA 须与生产者异构。"
+                    )
         self.validate_pool()
         return self
 
@@ -583,7 +600,7 @@ class Roster(Policy):
 
         Shape mirrors the legacy orchestrator ``QaModelRegistry.get_qa_spec``
         (role/mode/provider/runtime/model/api_base/api_key_env/vision/
-        timeout_sec/max_attempts/fallback_model/api_backoff/pool_mode/
+        stream/max_tokens/timeout_sec/max_attempts/fallback_model/api_backoff/pool_mode/
         effective_mode) so ``run_level2_qa`` and
         ``resolve_l2_qa_call_settings`` read it unchanged.  The API key is
         referenced by environment-variable name only; no key value is ever
@@ -615,6 +632,9 @@ class Roster(Policy):
             "api_base": agent.api_base,
             "api_key_env": agent.api_key_env,
             "vision": True,
+            "stream": agent.stream,
+            "max_tokens": agent.max_tokens or 24576,
+            # 与共享 L2 QA 的 180 秒硬上限一致，显式截断 roster 超时。
             "timeout_sec": min(int(agent.timeout_sec), 180),
             "max_attempts": max(1, min(int(agent.max_attempts), 4)),
             "fallback_model": agent.fallback_model,
@@ -902,6 +922,166 @@ def _message_diagnostics(raw: dict, protocol: str) -> dict:
     return {}
 
 
+def _env_positive_float(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+# ---------------------------------------------------------------- §8.6 任务级模型熔断
+#: 同一任务/角色连续失败（超时或其他模型错误）达到该次数后熔断，后续调用切同档替代。
+DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 2
+#: 熔断冷却时间（秒）：冷却结束允许一次半开试探，成功清零、失败重新计时。
+DEFAULT_CIRCUIT_COOLDOWN_SECONDS = 600.0
+#: 熔断替代硬禁令：qwen3.7-plus（券互斥现金应付，已停用）、deepseek-v4-pro（老大指令不碰）。
+CIRCUIT_BANNED_MODELS = frozenset({"qwen3.7-plus", "deepseek-v4-pro"})
+#: 无 fallback_model 且 roster 同工种 reviewer 不可用时的预置同档映射（按规范化模型名）。
+CIRCUIT_PEER_MODELS = {
+    "qwen3.8-max": "qwen4-max",
+    "qwen4-max": "qwen3.8-max",
+    "glm-5.4": "qwen3.8-max",
+}
+
+
+def normalize_model_identity(value) -> str:
+    """模型名规范化比较口径：去 auto/ 路由前缀、忽略大小写与首尾空白。"""
+    name = str(value or "").strip().lower()
+    while name.startswith("auto/"):
+        name = name[len("auto/"):]
+    return name
+
+
+def _circuit_key_for(spec: "Model", context: dict) -> tuple | None:
+    """熔断键 =（任务或角色键, provider, 规范化模型名）；无模型名（mock 占位）不熔断。"""
+    model = normalize_model_identity(spec.model)
+    if not model:
+        return None
+    task = ""
+    if isinstance(context, dict):
+        task = str(context.get("task_id") or context.get("group_id") or "").strip()
+    return (task or "role", str(spec.provider), model)
+
+
+class ModelCircuitBreaker:
+    """任务级模型熔断器（线程安全，进程内共享；测试可注入独立实例与假时钟）。
+
+    同一键连续失败（超时或其他模型调用错误）达 ``threshold`` 次后熔断：
+    冷却期内 ``before_call`` 返回 ``open``，调用方应切同档替代模型；冷却结束
+    允许一次半开试探（``half_open``，并发下只放一个试探），试探成功清零关闭、
+    失败重新计时冷却。阈值与冷却可用 SE_EXEC_AI_CIRCUIT_THRESHOLD /
+    SE_EXEC_AI_CIRCUIT_COOLDOWN_SEC 覆盖。
+    """
+
+    def __init__(self, threshold: int | None = None, cooldown_sec: float | None = None, clock=None):
+        self.threshold = int(threshold) if threshold else _env_positive_int(
+            "SE_EXEC_AI_CIRCUIT_THRESHOLD", DEFAULT_CIRCUIT_FAILURE_THRESHOLD)
+        self.cooldown_sec = (
+            float(cooldown_sec)
+            if cooldown_sec is not None
+            else _env_positive_float("SE_EXEC_AI_CIRCUIT_COOLDOWN_SEC", DEFAULT_CIRCUIT_COOLDOWN_SECONDS)
+        )
+        self._clock = clock or _monotonic
+        self._states: dict = {}
+        self._lock = Lock()
+
+    def before_call(self, key) -> str:
+        """返回 closed / open / half_open；half_open 表示本调用是冷却后的唯一试探。"""
+        with self._lock:
+            state = self._states.get(key)
+            if not state or state.get("opened_at") is None:
+                return "closed"
+            if self._clock() - state["opened_at"] >= self.cooldown_sec:
+                if state.get("half_open_probe"):
+                    return "open"  # 已有试探在途，其余调用继续走替代
+                state["half_open_probe"] = True
+                return "half_open"
+            return "open"
+
+    def record_success(self, key) -> str | None:
+        with self._lock:
+            state = self._states.get(key)
+            if not state:
+                return None
+            was_open = state.get("opened_at") is not None
+            self._states.pop(key, None)
+            return "circuit_closed" if was_open else None
+
+    def record_failure(self, key, *, reason: str = "") -> str | None:
+        with self._lock:
+            state = self._states.setdefault(
+                key, {"failures": 0, "opened_at": None, "half_open_probe": False, "reason": ""})
+            state["half_open_probe"] = False
+            state["reason"] = str(reason or "")
+            if state.get("opened_at") is not None:
+                # 半开试探失败：重新计时冷却，不累计试探次数。
+                state["opened_at"] = self._clock()
+                return "circuit_reopened"
+            state["failures"] += 1
+            if state["failures"] >= max(1, int(self.threshold)):
+                state["opened_at"] = self._clock()
+                return "circuit_opened"
+            return None
+
+    def snapshot(self) -> dict:
+        """当前熔断状态只读快照（可观测）。"""
+        with self._lock:
+            return {
+                "|".join(str(part) for part in key): dict(state)
+                for key, state in self._states.items()
+            }
+
+    def clear(self) -> None:
+        with self._lock:
+            self._states.clear()
+
+
+#: 进程内共享的默认熔断器；Calls 可用 circuit_breaker 字段注入独立实例（测试隔离）。
+_SHARED_CIRCUIT_BREAKER = ModelCircuitBreaker()
+
+
+def parse_model_json(text):
+    """模型输出 JSON 的有限修复解析（§8.6 护栏）。
+
+    顺序：原样（``extract_json_object`` 已含成对围栏剥离与最大外层对象扫描）
+    → 去 markdown 代码围栏（含未闭合围栏）→ 首个完整 JSON 数组（包装为
+    ``{"result": [...]}``，对象扫描由 extract_json_object 负责）。全部失败抛
+    ``ValueError``，由调用方转成结构化错误（ERR_EXEC_AI_RESPONSE /
+    reason=invalid_model_json + content_head 诊断），绝不把非 JSON 当成功产物。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise ValueError("模型输出为空")
+    candidates = [raw]
+    if raw.startswith("```"):
+        lines = raw.splitlines()
+        inner = lines[1:]
+        if inner and inner[-1].strip().startswith("```"):
+            inner = inner[:-1]
+        stripped = "\n".join(inner).strip()
+        if stripped:
+            candidates.append(stripped)
+    for candidate in candidates:
+        try:
+            return extract_json_object(candidate)
+        except Exception:
+            continue
+    # 补首个完整 JSON 数组（extract_json_object 只扫描对象；数组包装成对象返回）。
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(raw):
+        if ch != "[":
+            continue
+        try:
+            arr, _end = decoder.raw_decode(raw, idx)
+        except ValueError:
+            continue
+        if isinstance(arr, list):
+            return {"result": arr}
+    raise ValueError(f"未在模型输出中解析到合法 JSON：{raw[:180]}")
+
+
 @dataclass
 class Calls:
     guard: BudgetGuard
@@ -918,6 +1098,14 @@ class Calls:
     failed_attempts_by_reason: dict[str, int] = field(default_factory=dict)
     #: 长调用期间的心跳回调（L3 用它续租 claim，避免模型还没返回 claim 就过期）。
     heartbeat: object | None = None
+    #: §8.6 任务级熔断：None 时使用进程内共享熔断器；测试注入独立 ModelCircuitBreaker。
+    circuit_breaker: object | None = None
+    #: 熔断替代选型的同工种 reviewer 来源（run_prepared 注入；可选）。
+    roster: object | None = None
+    #: 本次 Calls 生命周期内的熔断事件（结构化、可观测，随返回值/日志留痕）。
+    circuit_events: list = field(default_factory=list)
+    #: 本次调用因熔断实际切换到的替代模型名（空 = 未切换）。
+    last_circuit_fallback: str = ""
 
     @property
     def billable_calls(self) -> int:
@@ -959,10 +1147,123 @@ class Calls:
                     logger.warning("引擎插件提示词规范注入失败 [plugin=%s]: %s", tp_raw.get("engine_plugin_id"), exc)
         self.last_error = None
         self.last_used_fallback = False
+        self.last_circuit_fallback = ""
         self.last_model_used = spec.model or spec.provider
         self.last_requested_model = spec.model or spec.provider
         self.last_served_model = ""
         self.last_upstream_status = None
+        # ---- §8.6 任务级模型熔断：同一任务/角色连续失败达阈值后切同档替代 ----
+        breaker = self.circuit_breaker if self.circuit_breaker is not None else _SHARED_CIRCUIT_BREAKER
+        circuit_key = _circuit_key_for(spec, context)
+        if breaker is not None and circuit_key is not None:
+            circuit_mode = breaker.before_call(circuit_key)
+            if circuit_mode == "open":
+                alternate = self._circuit_alternate(spec)
+                if alternate is not None:
+                    self._record_circuit_event(
+                        "circuit_open_fallback", circuit_key, spec, alternate_model=alternate.model)
+                    logger.warning(
+                        "任务级熔断生效 [task=%s model=%s]：连续失败达阈值且冷却未结束，"
+                        "本次调用切到同档替代模型 %s。",
+                        circuit_key[0], spec.model, alternate.model,
+                    )
+                    spec = alternate
+                    self.last_circuit_fallback = alternate.model
+                    self.last_model_used = alternate.model or alternate.provider
+                    self.last_requested_model = alternate.model or alternate.provider
+                    # 替代模型的成功/失败记在它自己的熔断键上：替代成功不得关闭
+                    # 原模型的熔断（否则冷却被提前结束，半开试探永远不会发生）。
+                    circuit_key = _circuit_key_for(alternate, context)
+                else:
+                    self._record_circuit_event("circuit_open_no_alternate", circuit_key, spec)
+                    logger.warning(
+                        "任务级熔断生效但无可用同档替代 [task=%s model=%s]，仍用原模型。",
+                        circuit_key[0], spec.model,
+                    )
+            elif circuit_mode == "half_open":
+                self._record_circuit_event("circuit_half_open_probe", circuit_key, spec)
+        try:
+            result = self._call_with_configured_fallback(spec, instructions, context)
+        except OrchestratorError as exc:
+            if breaker is not None and circuit_key is not None:
+                reason = str((exc.details or {}).get("reason") or exc.code or "")
+                event = breaker.record_failure(circuit_key, reason=reason)
+                if event:
+                    self._record_circuit_event(event, circuit_key, spec)
+                    logger.warning(
+                        "模型熔断事件 %s [task=%s model=%s reason=%s]",
+                        event, circuit_key[0], spec.model, reason,
+                    )
+            raise
+        if breaker is not None and circuit_key is not None:
+            event = breaker.record_success(circuit_key)
+            if event:
+                self._record_circuit_event(event, circuit_key, spec)
+                logger.warning(
+                    "模型熔断事件 %s [task=%s model=%s]：半开试探成功，熔断关闭。",
+                    event, circuit_key[0], spec.model,
+                )
+        return result
+
+    def _record_circuit_event(self, event: str, key: tuple, spec: Model, *, alternate_model: str = "") -> None:
+        self.circuit_events.append({
+            "event": str(event),
+            "task": key[0],
+            "provider": key[1],
+            "model": key[2],
+            "requested_model": spec.model,
+            "alternate_model": alternate_model,
+            "at": time.time(),
+        })
+
+    def _circuit_alternate(self, spec: Model) -> "Model | None":
+        """同档替代选型：fallback_model → roster 同工种 reviewer → 预置同档映射。
+
+        替代不得是熔断禁令模型（CIRCUIT_BANNED_MODELS），也不得是当前模型；
+        reviewer 候选只接受同 provider（替代沿用 spec 的网关与密钥环境变量）。
+        """
+        current = normalize_model_identity(spec.model)
+        if not current:
+            return None
+        prefixed = str(spec.model or "").strip().lower().startswith("auto/")
+        candidates: list[str] = []
+        fallback_name = (spec.fallback_model or "").strip()
+        if fallback_name:
+            candidates.append(fallback_name)
+        roster = self.roster
+        if roster is not None:
+            discipline = None
+            for agent in getattr(roster, "producers", None) or []:
+                if agent is spec or (
+                    getattr(agent, "provider", None) == spec.provider
+                    and normalize_model_identity(getattr(agent, "model", "")) == current
+                ):
+                    discipline = getattr(agent, "discipline", None)
+                    break
+            if discipline:
+                try:
+                    reviewer = roster.reviewer_for(discipline)
+                except Exception:
+                    reviewer = None
+                if reviewer is not None and getattr(reviewer, "provider", None) == spec.provider:
+                    candidates.append(str(getattr(reviewer, "model", "") or "").strip())
+        peer = CIRCUIT_PEER_MODELS.get(current)
+        if peer:
+            candidates.append(peer)
+        for name in candidates:
+            normalized = normalize_model_identity(name)
+            if not normalized or normalized == current or normalized in CIRCUIT_BANNED_MODELS:
+                continue
+            model_name = str(name).strip()
+            if prefixed and not model_name.lower().startswith("auto/"):
+                model_name = f"auto/{model_name}"
+            try:
+                return spec.model_copy(update={"model": model_name})
+            except Exception:
+                continue
+        return None
+
+    def _call_with_configured_fallback(self, spec: Model, instructions: str, context: dict) -> dict:
         fallback = None
         fallback_name = (spec.fallback_model or "").strip()
         if fallback_name and fallback_name != spec.model:
@@ -1550,7 +1851,8 @@ class Calls:
         try:
             # Compatible gateways/models often wrap JSON in ```json fences
             # despite instructions; robust extraction handles fences/prose.
-            result = extract_json_object(content_text)
+            # §8.6 护栏：有限修复（去围栏/首个完整 JSON）后仍失败才走结构化错误。
+            result = parse_model_json(content_text)
             if not isinstance(result, dict):
                 raise ValueError("expected object")
             return result
@@ -1591,7 +1893,7 @@ class Calls:
                     retry_text = ""
                     try:
                         retry_text = client.extract_content(fallback, protocol) or ""
-                        retry_result = extract_json_object(retry_text)
+                        retry_result = parse_model_json(retry_text)
                         if isinstance(retry_result, dict):
                             return retry_result
                     except (ValueError, KeyError, IndexError, AttributeError, TypeError):
@@ -1990,6 +2292,21 @@ def materialize(result: dict, context: dict, root: Path, *, enable_asset_synth: 
                 "raw_preview": preview,
             },
         )
+    # 字段别名归一：升级模型曾用 filename/file/name 写路径、code/text 写
+    # 内容，path=None 被写域护栏整批拒（2026-12-23 真跑 SYS-002 实证）。
+    # 只认别名键，写域护栏与逐文件校验不变，不降标准。
+    for entry in files:
+        if isinstance(entry, dict):
+            if not entry.get("path"):
+                for _alias in ("filename", "file", "name", "filepath", "file_path"):
+                    if isinstance(entry.get(_alias), str) and entry[_alias].strip():
+                        entry["path"] = entry[_alias]
+                        break
+            if entry.get("content") is None:
+                for _alias in ("code", "text", "body"):
+                    if isinstance(entry.get(_alias), str):
+                        entry["content"] = entry[_alias]
+                        break
     # Hard guard first: no file of this batch touches disk until every path
     # is proven inside the authorized write scope (see helper docstring).
     _guard_artifact_write_scope(files, context)
@@ -2422,6 +2739,9 @@ class ExecutionAiRunner:
 
     def run_prepared(self, produce_fn, session, bundle, action: str, prepared: dict, calls: Calls) -> dict:
         roster: Roster = prepared["roster"]
+        if getattr(calls, "roster", None) is None:
+            # §8.6：熔断替代选型需要按 roster 查同工种 reviewer；roster 本身不被改写。
+            calls.roster = roster
         project = session.project_id
         if action == "submit":
             item = prepared["item"]

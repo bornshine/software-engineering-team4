@@ -542,7 +542,7 @@ class ExecutionAITest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             rt = StandaloneExecutionRuntime({"state_root": str(root / "l3_state")}, base_dir=ROOT, force_mock=False)
-            session = rt.load_handoff(FIXTURE)
+            session = rt.load_handoff(FIXTURE, engine_plugin_id="web-canvas-ts")
             bundle = load_handoff_bundle(FIXTURE)
             task = session.tasks["TECH-001"]
             item = {"task_id": task.task_id, "source_task_id": task.task_id, "versions": [],

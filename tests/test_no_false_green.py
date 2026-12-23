@@ -690,7 +690,7 @@ class TestNoFalseGreenE8ReceiptMockMode(unittest.TestCase):
             }
             engine = OrchestratorEngine(cfg, base_dir=ROOT, force_mock=True, channel=channel, integration_owner="orchestrator")
             self.assertTrue(engine.is_mock_mode())
-            sess, _ = engine.load_project(FIXTURE)
+            sess, _ = engine.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
             pid = sess.project_id
             engine.apply_gate_decision(pid, "G1", {"option": "confirm"})
             engine.dispatch_ready_groups(pid)

@@ -311,7 +311,7 @@ class TestReworkConvergenceEngine(unittest.TestCase):
         engine = OrchestratorEngine(
             cfg, base_dir=ROOT, force_mock=True, channel=channel, integration_owner="orchestrator"
         )
-        engine.load_project(FIXTURE)
+        engine.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
         engine.apply_gate_decision(PROJECT, "G1", {"note": "approve"})
         first = engine.dispatch_ready_groups(PROJECT)
         self.assertEqual(first["dispatched_groups"], ["TG-BOOTSTRAP-TECH"], first)

@@ -127,12 +127,12 @@ CHEAP_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
 )
 
 # 用户授权：真实链路返工过慢，已选定的上位替代模型（贵一点可接受）默认放行。
-# - L3 producer: auto/deepseek-v4-pro
-# - L3 reviewer / L2 QA primary: auto/qwen3.8-max
+# - L3 producer: auto/qwen3.8-max（2026-12-23 老大决定 deepseek-v4-pro 全换）
+# - L3 reviewer / L2 QA primary: auto/qwen4-max
 # - fallback / 降级候选: auto/glm-5.4、auto/step-5、auto/mimo-v2.6-pro
 PREMIUM_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
-    "auto/deepseek-v4-pro",
     "auto/qwen3.8-max",
+    "auto/qwen4-max",
     "auto/glm-5.4",
     "auto/step-5",
     "auto/mimo-v2.6-pro",
@@ -295,36 +295,36 @@ MODEL_LIBRARY_PRESETS: Dict[str, Dict[str, Any]] = {
     "magpie_free_economy": {
         "id": "magpie_free_economy",
         "name": "方案 A · Magpie 上位替代模型（推荐质量优先）",
-        "description": "5 档走本机 Magpie HTTP 网关：producer=deepseek-v4-pro，reviewer/QA=qwen3.8-max，创意/架构=glm-5.4/mimo-v2.6-pro，轻量=deepseek-v4.1-flash；无 CLI",
+        "description": "5 档走本机 Magpie HTTP 网关：producer=qwen3.8-max，reviewer/QA=qwen4-max，创意/架构=glm-5.4/mimo-v2.6-pro，轻量=deepseek-v4.1-flash；无 CLI",
         "slots": {
             "architect": _magpie_spec("auto/glm-5.4"),
-            "engineer": _magpie_spec("auto/deepseek-v4-pro"),
+            "engineer": _magpie_spec("auto/qwen3.8-max"),
             "creative": _magpie_spec("auto/mimo-v2.6-pro"),
-            "vision_qa": _magpie_spec("auto/qwen3.8-max"),
+            "vision_qa": _magpie_spec("auto/qwen4-max"),
             "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },
     "magpie_free_plus_haiku": {
         "id": "magpie_free_plus_haiku",
         "name": "方案 A+ · 上位替代 + step-5 创意位",
-        "description": "生产端 deepseek-v4-pro，独立 QA/视觉审校 qwen3.8-max，创意位 step-5，架构位 glm-5.4（仍跨厂商异构，无 CLI）",
+        "description": "生产端 qwen3.8-max，独立 QA/视觉审校 qwen4-max，创意位 step-5，架构位 glm-5.4（仍跨厂商异构，无 CLI）",
         "slots": {
             "architect": _magpie_spec("auto/glm-5.4"),
-            "engineer": _magpie_spec("auto/deepseek-v4-pro"),
+            "engineer": _magpie_spec("auto/qwen3.8-max"),
             "creative": _magpie_spec("auto/step-5"),
-            "vision_qa": _magpie_spec("auto/qwen3.8-max"),
+            "vision_qa": _magpie_spec("auto/qwen4-max"),
             "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },
     "magpie_fast_demo": {
         "id": "magpie_fast_demo",
         "name": "方案 B · 上位替代 + 轻量便宜档",
-        "description": "核心节点 deepseek-v4-pro/qwen3.8-max，架构位 glm-5.4，创意位 mimo-v2.6-pro，轻量位 deepseek-v4.1-flash（无 CLI）",
+        "description": "核心节点 qwen3.8-max/qwen4-max，架构位 glm-5.4，创意位 mimo-v2.6-pro，轻量位 deepseek-v4.1-flash（无 CLI）",
         "slots": {
             "architect": _magpie_spec("auto/glm-5.4"),
-            "engineer": _magpie_spec("auto/deepseek-v4-pro"),
+            "engineer": _magpie_spec("auto/qwen3.8-max"),
             "creative": _magpie_spec("auto/mimo-v2.6-pro"),
-            "vision_qa": _magpie_spec("auto/qwen3.8-max"),
+            "vision_qa": _magpie_spec("auto/qwen4-max"),
             "fast_utility": _magpie_spec("auto/deepseek-v4.1-flash"),
         },
     },

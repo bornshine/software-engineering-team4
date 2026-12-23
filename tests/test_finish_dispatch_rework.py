@@ -25,7 +25,7 @@ from execution_plane.integ_runtime import (
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "run_state" / "run_fullchain_godot.py"
+SCRIPT = ROOT / "tools" / "run_fullchain_godot.py"
 
 
 def _params(sys_ids=("SYS-001",), engine="godot4-2d"):
@@ -62,12 +62,16 @@ GENERIC_ENGINE = (
     "extends Node2D\nvar se_state := \"playing\"\n"
     "func se_drive(action):\n\t_advance(action)\n")
 FINISH_SEQUENCE = (
-    "extends Node2D\nvar se_state := \"playing\"\n"
+    "extends Node2D\nvar se_state := \"playing\"\nvar _tension: float = 0.0\n"
     "func se_drive(action):\n"
     "\tif action == \"finish\":\n"
     "\t\tfor i in 3:\n\t\t\t_advance(\"IN_BTN_PRESS\")\n"
     "\t\t_advance(\"IN_BTN_RELEASE\")\n"
-    "\telse:\n\t\t_advance(action)\n")
+    "\telse:\n\t\t_advance(action)\n"
+    "func _advance(action: String) -> void:\n"
+    "\t_tension += 1.0 if action == \"IN_BTN_PRESS\" else -1.0\n"
+    "\tif action == \"IN_BTN_RELEASE\" and _tension >= 0.8:\n"
+    "\t\tse_state = (\"won\" if _tension >= 0.8 else \"playing\")\n")
 
 
 class TestFinishAliasRules(unittest.TestCase):
@@ -149,8 +153,6 @@ def _load_script():
 
 class TestReworkRecoveryScript(unittest.TestCase):
     def setUp(self):
-        if not SCRIPT.is_file():
-            self.skipTest(f"local runner script not present: {SCRIPT}")
         self.mod = _load_script()
 
     def test_rejected_group_needs_redispatch_not_actionable(self):
