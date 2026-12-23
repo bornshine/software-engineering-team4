@@ -2436,11 +2436,11 @@ body.in-studio .topbar {
 .human-note-panel {
   position: fixed;
   right: 26px;
-  bottom: 86px;
-  z-index: 64;
-  width: 390px;
+  bottom: 78px;
+  z-index: 66;
+  width: 396px;
   max-width: calc(100vw - 32px);
-  max-height: 76vh;
+  max-height: 78vh;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -2450,6 +2450,63 @@ body.in-studio .topbar {
   background: rgba(23, 25, 29, 0.98);
   backdrop-filter: blur(12px);
   box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
+  transition: right 0.2s cubic-bezier(0.22, 1, 0.36, 1), bottom 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}
+.human-note-panel.chat-open-offset {
+  right: 440px;
+  bottom: 22px;
+}
+.hn-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hn-filter-group {
+  display: inline-flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+}
+.hn-filter-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+.hn-filter-btn:hover { color: var(--text); }
+.hn-filter-btn.active {
+  background: var(--gold-soft);
+  color: var(--gold);
+  font-weight: 500;
+}
+.hn-summary {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.hn-target-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hn-target-label {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.hn-target-select {
+  flex: 1;
+  padding: 5px 9px;
+  font-size: 12px;
 }
 .hn-head {
   display: flex;
@@ -2474,7 +2531,7 @@ body.in-studio .topbar {
   flex-direction: column;
   gap: 8px;
   overflow-y: auto;
-  max-height: 28vh;
+  max-height: 26vh;
   min-height: 40px;
 }
 .hn-empty {
@@ -2524,7 +2581,7 @@ body.in-studio .topbar {
 }
 .hn-textarea {
   width: 100%;
-  min-height: 92px;
+  min-height: 84px;
   resize: vertical;
   font-size: 13px;
   line-height: 1.65;
@@ -2537,7 +2594,754 @@ body.in-studio .topbar {
 }
 .hn-actions .panel-hint { flex: 1; min-width: 0; font-size: 11.5px; line-height: 1.45; }
 .hn-actions .primary-btn { flex-shrink: 0; }
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   .db-modal { grid-template-columns: 1fr; }
-  .human-note-panel { right: 12px; bottom: 74px; width: calc(100vw - 24px); }
+  .human-note-panel,
+  .human-note-panel.chat-open-offset {
+    right: 12px;
+    bottom: 74px;
+    width: calc(100vw - 24px);
+  }
+}
+
+/* ---------------- 键盘焦点无障碍护栏 ---------------- */
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+summary:focus-visible {
+  outline: 2px solid var(--gold-border);
+  outline-offset: 2px;
+}
+
+/* ---------------- 待带入人类发言提示条 ---------------- */
+.open-notes-ribbon {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--gold-border-soft);
+  background: rgba(212, 180, 117, 0.06);
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+.open-notes-ribbon-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.open-notes-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gold);
+  flex-shrink: 0;
+}
+.open-notes-preview {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------------- Step 1 融合预览快捷按钮与角度分布 ---------------- */
+.fp-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.card-meta-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  color: var(--text-sub);
+}
+.meta-pill.gold {
+  border-color: var(--gold-border-soft);
+  background: var(--gold-soft);
+  color: var(--gold);
+}
+
+/* ---------------- Step 2 四评委状态条、开局定调备忘、符号表与复核注记 ---------------- */
+.roundtable-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+.rt-seat {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12.5px;
+}
+.rt-seat.failed {
+  border-color: rgba(196, 90, 69, 0.45);
+  background: rgba(196, 90, 69, 0.08);
+}
+.rt-seat.passed {
+  border-color: rgba(108, 184, 140, 0.34);
+}
+.rt-seat-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-weight: 500;
+}
+.rt-seat-status {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.rt-seat.passed .rt-seat-status { color: var(--ok); }
+.rt-seat.failed .rt-seat-status { color: #eb9d8f; }
+.rt-seat.has-props .rt-seat-status { color: var(--gold); }
+
+.pillar-brief-box {
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+}
+.pillar-brief-box summary {
+  cursor: pointer;
+  color: var(--gold);
+  font-size: 12.5px;
+  font-weight: 500;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pillar-brief-box summary::-webkit-details-marker { display: none; }
+.pillar-brief-list {
+  margin-top: 10px;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--text-sub);
+  font-size: 12.5px;
+}
+
+.ruling-banner {
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--gold-border-soft);
+  background: rgba(212, 180, 117, 0.08);
+  color: var(--gold);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.verdict-notes-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.verdict-note-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+.verdict-note-row strong {
+  color: var(--text);
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.symbol-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-top: 6px;
+}
+.symbol-table th,
+.symbol-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  vertical-align: top;
+}
+.symbol-table th {
+  color: var(--text-muted);
+  font-weight: 500;
+  font-size: 11px;
+}
+.symbol-table code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--gold);
+}
+
+/* ---------------- 验收强度标签 [HARD] / [TARGET] / [ADVISORY] ---------------- */
+.ac-list {
+  list-style: none;
+  padding-left: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ac-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+}
+.ac-item-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ac-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+.ac-badge.hard {
+  background: rgba(196, 90, 69, 0.16);
+  border: 1px solid rgba(196, 90, 69, 0.44);
+  color: #eb9d8f;
+}
+.ac-badge.target {
+  background: rgba(212, 180, 117, 0.16);
+  border: 1px solid rgba(212, 180, 117, 0.45);
+  color: #e6cb93;
+}
+.ac-badge.advisory {
+  background: rgba(99, 184, 173, 0.14);
+  border: 1px solid rgba(99, 184, 173, 0.36);
+  color: #95d6ce;
+}
+.ac-range-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+}
+.ac-id-code {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.ac-body {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  line-height: 1.58;
+}
+.ac-summary-strip {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+/* ---------------- Step 3 文案与角色名册弹层 & 系统交互矩阵 ---------------- */
+.copy-guide-card {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--gold-border-soft);
+  background: var(--surface-well);
+  margin-bottom: 14px;
+}
+.copy-guide-text {
+  font-size: 13px;
+  color: var(--text);
+  line-height: 1.68;
+  margin-top: 6px;
+}
+.copy-char-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+  margin-bottom: 16px;
+}
+.copy-char-card {
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.copy-char-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.copy-char-head strong {
+  color: var(--gold);
+  font-size: 13.5px;
+  font-weight: 600;
+}
+.copy-char-role {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.copy-char-voice {
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.55;
+}
+.copy-scene-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.copy-scene-card {
+  padding: 14px 16px;
+  border-radius: 13px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.copy-scene-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.copy-scene-head h4 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.copy-narration {
+  padding: 9px 12px;
+  border-radius: 9px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.copy-dialogue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.copy-dialogue-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.copy-speaker {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--gold-soft);
+  border: 1px solid var(--gold-border-soft);
+  color: var(--gold);
+  white-space: nowrap;
+}
+.copy-ui-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 7px;
+}
+.copy-ui-item {
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.copy-ui-where {
+  display: block;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+.copy-ui-text {
+  color: var(--text);
+}
+
+.matrix-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 10px;
+}
+.matrix-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.matrix-pair {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--gold);
+  font-weight: 500;
+}
+.matrix-detail {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  line-height: 1.56;
+}
+.matrix-detail strong {
+  color: var(--text-muted);
+  font-weight: 500;
+  margin-right: 4px;
+}
+
+/* ---------------- Step 4 体检分层、轮次切换、熔断提示与定向修补 ---------------- */
+.audit-round-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.audit-round-pill {
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease;
+}
+.audit-round-pill:hover { color: var(--text); border-color: var(--border-strong); }
+.audit-round-pill.active {
+  border-color: var(--gold-border);
+  background: var(--gold-soft);
+  color: var(--gold);
+}
+.audit-fuse-banner {
+  padding: 13px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(207, 160, 88, 0.48);
+  background: rgba(207, 160, 88, 0.09);
+  color: var(--text-sub);
+  font-size: 12.5px;
+  line-height: 1.62;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.audit-fuse-banner strong { color: var(--warn); }
+.issue-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.issue-layer-tag {
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  color: var(--text-muted);
+}
+.issue-layer-tag.mech {
+  border-color: rgba(212, 180, 117, 0.36);
+  color: var(--gold);
+}
+.issue-layer-tag.exp {
+  border-color: rgba(99, 184, 173, 0.36);
+  color: #95d6ce;
+}
+.issue-symbol-code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: rgba(196, 90, 69, 0.14);
+  border: 1px solid rgba(196, 90, 69, 0.36);
+  color: #eb9d8f;
+}
+.audit-issue-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.07);
+}
+.patch-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* ---------------- Step 5 终审统计、熔断符号豁免签批与版本 Diff ---------------- */
+.step5-counts-bar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin: 4px 0;
+}
+.step5-count-cell {
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+.step5-count-cell span { font-size: 12px; color: var(--text-muted); }
+.step5-count-cell strong {
+  font-size: 15px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.step5-waiver-box {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid rgba(196, 90, 69, 0.45);
+  background: rgba(196, 90, 69, 0.09);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.step5-waiver-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #eb9d8f;
+}
+.step5-waiver-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+.waiver-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid rgba(212, 180, 117, 0.36);
+  background: rgba(17, 18, 22, 0.65);
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text);
+  line-height: 1.55;
+}
+.waiver-check-row input[type="checkbox"] {
+  margin-top: 3px;
+  accent-color: var(--gold);
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+.sha-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.sha-pill:hover { border-color: var(--gold-border-soft); color: var(--gold); }
+
+.diff-summary-card {
+  padding: 12px 14px;
+  border-radius: 11px;
+  border: 1px solid var(--gold-border-soft);
+  background: var(--surface-well);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.diff-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.diff-chip {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+.diff-chip.added { border-color: rgba(108, 184, 140, 0.45); color: var(--ok); background: var(--ok-soft); }
+.diff-chip.modified { border-color: var(--gold-border-soft); color: var(--gold); background: var(--gold-soft); }
+.diff-chip.deprecated { border-color: rgba(196, 90, 69, 0.45); color: #eb9d8f; background: var(--danger-soft); }
+.diff-chip.unchanged { color: var(--text-muted); background: rgba(255, 255, 255, 0.03); }
+
+/* ---------------- Delta RFC v2 能力边界与快速导入 ---------------- */
+.rfc-v2-panel {
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--gold-border-soft);
+  background: var(--surface-well);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.rfc-cap-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.rfc-cap-box {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  color: var(--text-sub);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.rfc-cap-box.ok { border-color: rgba(108, 184, 140, 0.34); }
+.rfc-cap-box.danger { border-color: rgba(196, 90, 69, 0.38); }
+.rfc-option-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.rfc-option-btn {
+  text-align: left;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-sub);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+.rfc-option-btn:hover {
+  border-color: var(--gold-border);
+  background: var(--surface-top);
+  color: var(--text);
+}
+.rfc-req-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+  max-height: 86px;
+  overflow-y: auto;
+}
+.rfc-req-chip {
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.rfc-req-chip:hover { border-color: var(--gold-border-soft); color: var(--text); }
+.rfc-req-chip.picked {
+  border-color: var(--gold-border);
+  background: var(--gold-soft);
+  color: var(--gold);
+}
+
+/* ---------------- 白板设计图缩放与导出工具栏 ---------------- */
+.db-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.db-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.db-zoom-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-muted);
+  min-width: 44px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 960px) {
+  .roundtable-strip,
+  .step5-counts-bar,
+  .rfc-cap-cols {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .roundtable-strip,
+  .step5-counts-bar,
+  .rfc-cap-cols {
+    grid-template-columns: 1fr;
+  }
 }

@@ -3717,3 +3717,329 @@ body.in-studio .phase-board-scroll { max-height: 68vh; }
   .phase-detail-slot { width: 100%; flex: 0 0 auto; max-height: 320px; }
   .phase-board-scroll { max-height: 64vh; }
 }
+
+/* ==========================================================================
+   v7.0 契约与治理面板 / Delta 新标签 / R-02 试点徽标 / 通用按钮与表单
+   ========================================================================== */
+.dag-legacy-edge-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.dag-legacy-edge-controls.hidden {
+  display: none !important;
+}
+.tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  margin-left: 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: var(--gold-soft);
+  border: 1px solid var(--gold-border-soft);
+  color: var(--gold-bright);
+}
+.tab-badge.hidden { display: none; }
+.tag-RETAINED {
+  color: #93dbb1;
+  background: rgba(108, 184, 140, 0.14);
+  border: 1px solid rgba(108, 184, 140, 0.32);
+}
+.tag-DIRTY_RERUN {
+  color: #f0ca89;
+  background: rgba(212, 164, 90, 0.16);
+  border: 1px solid rgba(212, 164, 90, 0.38);
+}
+.tag-NEW {
+  color: #a7cce2;
+  background: rgba(123, 166, 194, 0.16);
+  border: 1px solid rgba(123, 166, 194, 0.36);
+}
+.arch-pilot-chip {
+  color: #a9ded6;
+  background: rgba(100, 173, 162, 0.14);
+  border: 1px solid rgba(100, 173, 162, 0.38);
+}
+.gov-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 2px 10px;
+}
+.gov-card {
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.gov-card h4 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+.gov-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.gov-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.gov-note {
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.5;
+}
+.gov-alert {
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #f4c6bc;
+  background: rgba(196, 90, 69, 0.12);
+  border: 1px solid rgba(196, 90, 69, 0.38);
+}
+.gov-item {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gov-item.is-fail {
+  border-color: rgba(196, 90, 69, 0.44);
+  background: rgba(196, 90, 69, 0.06);
+}
+.gov-item.is-ok {
+  border-color: rgba(108, 184, 140, 0.36);
+}
+.gov-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  font-size: 12px;
+}
+.gov-pill {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--border-strong);
+  color: var(--text-sub);
+}
+.gov-pill.is-ok {
+  color: #93dbb1;
+  background: rgba(108, 184, 140, 0.14);
+  border-color: rgba(108, 184, 140, 0.36);
+}
+.gov-pill.is-warn {
+  color: #f0ca89;
+  background: rgba(212, 164, 90, 0.16);
+  border-color: rgba(212, 164, 90, 0.4);
+}
+.gov-pill.is-fail {
+  color: #f4b4a8;
+  background: rgba(196, 90, 69, 0.16);
+  border-color: rgba(196, 90, 69, 0.44);
+}
+.gov-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.gov-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+  font-variant-numeric: tabular-nums;
+}
+.gov-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.gov-subblock {
+  padding-top: 6px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.gov-subtitle {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+.gov-list {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--text-sub);
+  line-height: 1.55;
+}
+.gov-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.gov-inline-form input,
+.gov-inline-form select,
+.gov-form-grid input,
+.gov-form-grid select {
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-well);
+  color: var(--text);
+  font-size: 12px;
+  font-family: inherit;
+  min-width: 140px;
+}
+.gov-inline-form input:focus-visible,
+.gov-inline-form select:focus-visible,
+.gov-form-grid input:focus-visible,
+.gov-form-grid select:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 1px;
+}
+.gov-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.gov-form-grid label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-sub);
+}
+.gov-details {
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+.gov-details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--gold-bright);
+  user-select: none;
+}
+.gov-check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-sub);
+  cursor: pointer;
+}
+.gov-check-row input[type="checkbox"] {
+  accent-color: var(--gold);
+}
+/* 第三层新增诊断/操作控件（衔接既有 exec-* 体系） */
+.exec-banner-alert {
+  padding: 9px 12px;
+  border-radius: 9px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #f4c6bc;
+  background: rgba(196, 90, 69, 0.14);
+  border: 1px solid rgba(196, 90, 69, 0.42);
+}
+.exec-banner-warn {
+  padding: 9px 12px;
+  border-radius: 9px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #f0ca89;
+  background: rgba(212, 164, 90, 0.14);
+  border: 1px solid rgba(212, 164, 90, 0.4);
+}
+.exec-sub-panel {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+}
+.exec-sub-panel > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+.exec-inline-ctrl {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+.exec-inline-ctrl input,
+.exec-inline-ctrl select {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.exec-seam-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.exec-seam-card {
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12px;
+}
+.exec-seam-card.is-pass { border-color: rgba(108, 184, 140, 0.4); }
+.exec-seam-card.is-fail { border-color: rgba(196, 90, 69, 0.48); background: rgba(196, 90, 69, 0.06); }
+.exec-pkg-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 8px;
+  font-size: 11.5px;
+}
+.exec-pkg-table th,
+.exec-pkg-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+.exec-pkg-table th {
+  color: var(--text-muted);
+  font-weight: 600;
+}

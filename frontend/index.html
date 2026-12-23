@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>制作排程 · 第二层编排工程台</title>
-<link rel="stylesheet" href="styles.css?v=6.9.0" />
+<link rel="stylesheet" href="styles.css?v=7.0.0" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -43,6 +43,7 @@
             <button id="btn-auto-run" class="primary-btn btn-compact" type="button">开始制作</button>
             <button id="btn-pause" class="quiet-btn warn-outline" type="button">暂停</button>
             <button id="btn-cancel-running" class="quiet-btn danger-outline" type="button">停止当前</button>
+            <button id="btn-l2-models" class="quiet-btn hidden" type="button" title="配置编排层独立 QA 与 DAG 架构师模型">模型配置</button>
             <button id="btn-run-wave" class="quiet-btn hidden" type="button">推进一波</button>
             <button id="btn-step" class="quiet-btn hidden" type="button">单步</button>
           </div>
@@ -96,6 +97,7 @@
         </div>
         <div class="kpi-gate-actions">
           <button id="btn-quick-g1" class="primary-btn btn-xs hidden" type="button">确认技术方案</button>
+          <button id="btn-quick-g2-scenarios" class="primary-btn btn-xs hidden" type="button">审批验收场景</button>
           <button id="btn-quick-g4" class="primary-btn btn-xs hidden" type="button">确认发布封版</button>
           <button id="btn-open-cr-modal" class="quiet-btn btn-xs" type="button">+ 提出修改</button>
         </div>
@@ -110,6 +112,7 @@
             <button class="seg-btn tab-btn active" data-tab="dag" type="button">制作流程</button>
             <button class="seg-btn tab-btn" data-tab="gantt" type="button">排期进度</button>
             <button class="seg-btn tab-btn" data-tab="delta" type="button">版本变更</button>
+            <button class="seg-btn tab-btn" data-tab="governance" type="button">契约与治理 <span id="tab-gov-badge" class="tab-badge hidden">0</span></button>
             <button class="seg-btn tab-btn hidden" data-tab="internals" type="button">原理</button>
             <button class="seg-btn tab-btn hidden" data-tab="execution" type="button">产出验收</button>
           </div>
@@ -120,12 +123,14 @@
               <button class="seg-btn dag-view-btn" data-dag-view="swimlane" type="button" title="v6.2 模块 × 四阶段泳道：每个模块一行，四个阶段各自的小任务 + 前置/下游 + 联调检查点">四阶段泳道</button>
             </div>
             <a id="btn-open-arch-standalone" class="arch-open-standalone-btn" href="architecture.html" target="_blank" rel="noopener" title="在独立全屏页面打开架构关系画布（支持拖动模块、放大缩小、规整连线与全中文详情）">独立架构画布 ↗</a>
-            <span class="edge-label">连线</span>
-            <div class="seg-switch seg-compact">
-              <button class="seg-btn edge-btn active" data-edge-mode="all" type="button">全部</button>
-              <button class="seg-btn edge-btn" data-edge-mode="focus" type="button">当前相关</button>
-              <button class="seg-btn edge-btn" data-edge-mode="critical" type="button">核心主线</button>
-            </div>
+            <span id="dag-legacy-edge-controls" class="dag-legacy-edge-controls hidden">
+              <span class="edge-label">连线</span>
+              <div class="seg-switch seg-compact">
+                <button class="seg-btn edge-btn active" data-edge-mode="all" type="button">全部</button>
+                <button class="seg-btn edge-btn" data-edge-mode="focus" type="button">当前相关</button>
+                <button class="seg-btn edge-btn" data-edge-mode="critical" type="button">核心主线</button>
+              </div>
+            </span>
           </div>
         </div>
 
@@ -159,6 +164,11 @@
         <!-- 版本变更 -->
         <div id="tab-delta" class="tab-content">
           <div id="delta-container" class="delta-wrap"></div>
+        </div>
+
+        <!-- 契约与治理（接缝回执 / 验收契约 / CCR / 减重 / 运行态） -->
+        <div id="tab-governance" class="tab-content">
+          <div id="governance-container" class="gov-wrap"></div>
         </div>
 
         <!-- 隐藏保留，避免脚本空指针 -->
@@ -214,8 +224,8 @@
     </div>
   </div>
 
-  <script src="execution.js?v=6.8.1"></script>
-  <script src="execution-checks.js"></script>
-<script src="app.js?v=6.9.0"></script>
+  <script src="execution.js?v=7.0.0"></script>
+  <script src="execution-checks.js?v=7.0.0"></script>
+<script src="app.js?v=7.0.0"></script>
 </body>
 </html>

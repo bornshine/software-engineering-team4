@@ -530,6 +530,11 @@ class IntegrationSnapshot(BaseModel):
     final_delivery: Optional[FinalDelivery] = None
     #: Independent seam verification receipts for the current head (empty for v1/v2).
     seam_receipts: List[Dict[str, Any]] = Field(default_factory=list)
+    #: Current completion blockers & missing expected groups for UI observability.
+    completion_blockers: Dict[str, List[str]] = Field(default_factory=dict)
+    missing_expected_groups: List[str] = Field(default_factory=list)
+    #: Latest per-group total-merge status summary (status/dirty/promotion_pending/failure).
+    packages: List[Dict[str, Any]] = Field(default_factory=list)
 
     def to_projection(self) -> Dict[str, Any]:
         data = self.model_dump(mode="json")
@@ -537,6 +542,12 @@ class IntegrationSnapshot(BaseModel):
             data["head_commit_short"] = short_commit(data["head_commit"])
         if not data.get("seam_receipts"):
             data.pop("seam_receipts", None)
+        if not data.get("completion_blockers"):
+            data.pop("completion_blockers", None)
+        if not data.get("missing_expected_groups"):
+            data.pop("missing_expected_groups", None)
+        if not data.get("packages"):
+            data.pop("packages", None)
         return data
 
 

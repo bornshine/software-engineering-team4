@@ -904,6 +904,11 @@ html, body {
   border-color: rgba(196, 90, 69, 0.7);
 }
 
+.studio-toast.warn {
+  border-color: rgba(207, 160, 88, 0.75);
+  color: #f2d59b;
+}
+
 @media (max-width: 1360px) {
   .studio-mode-layer {
     display: none;

@@ -97,6 +97,7 @@ EXECUTION_DISCIPLINE_REVIEWER_SLOT: Dict[str, str] = {
 EXECUTION_SPECIAL_ROLE_SLOT: Dict[str, str] = {
     "dispatch": "fast_utility",
     "merge": "fast_utility",
+    "total_qa": "architect",
 }
 
 
@@ -373,6 +374,49 @@ def normalize_slot_spec(spec: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
     }
 
 
+def _normalize_exec_model_identity(model: Any) -> str:
+    raw = str(model or "").strip().lower()
+    if raw.startswith("auto/"):
+        raw = raw[5:]
+    return raw
+
+
+def _mock_execution_spec() -> Dict[str, Any]:
+    return {
+        "adapter": "mock",
+        "provider": "mock",
+        "model": "",
+        "api_base": "",
+        "api_key_env": "OPENAI_API_KEY",
+    }
+
+
+def _total_qa_conflicts_with_roster(
+    qa_spec: Optional[Dict[str, Any]],
+    producers: List[Dict[str, Any]],
+    merge_spec: Dict[str, Any],
+) -> bool:
+    if not isinstance(qa_spec, dict) or qa_spec.get("adapter") == "mock":
+        return False
+    qa_model_raw = str(qa_spec.get("model") or "").strip()
+    qa_model_norm = _normalize_exec_model_identity(qa_model_raw)
+    qa_provider = str(qa_spec.get("provider") or "").strip().lower()
+    if not qa_model_norm:
+        return False
+    merge_provider = str(merge_spec.get("provider") or "").strip().lower()
+    merge_model_raw = str(merge_spec.get("model") or "").strip()
+    if qa_provider == merge_provider and qa_model_raw == merge_model_raw:
+        return True
+    for p in producers:
+        if p.get("adapter") == "mock":
+            continue
+        p_provider = str(p.get("provider") or "").strip().lower()
+        p_model_norm = _normalize_exec_model_identity(p.get("model"))
+        if p_provider == qa_provider and p_model_norm == qa_model_norm:
+            return True
+    return False
+
+
 def _to_execution_model_spec(slot_spec: Dict[str, Any]) -> Dict[str, Any]:
     """将统一模型库槽位规格转换为第三层 execution_ai.Model 兼容字典。"""
     adapter = slot_spec["adapter"]
@@ -580,13 +624,44 @@ class ModelLibraryStore:
                 disc: _to_execution_model_spec(self._slots[slot_id])
                 for disc, slot_id in EXECUTION_DISCIPLINE_REVIEWER_SLOT.items()
             }
-            return {
+            dispatch_spec = _to_execution_model_spec(self._slots[EXECUTION_SPECIAL_ROLE_SLOT["dispatch"]])
+            merge_spec = _to_execution_model_spec(self._slots[EXECUTION_SPECIAL_ROLE_SLOT["merge"]])
+            if mode == "mock":
+                total_qa_spec = _mock_execution_spec()
+            else:
+                qa_slot = EXECUTION_SPECIAL_ROLE_SLOT.get("total_qa", "architect")
+                total_qa_spec = _to_execution_model_spec(self._slots[qa_slot])
+                if _total_qa_conflicts_with_roster(total_qa_spec, producers, merge_spec):
+                    resolved_qa = None
+                    for cand_slot in ("architect", "vision_qa", "engineer", "creative", "fast_utility"):
+                        if cand_slot == qa_slot or cand_slot not in self._slots:
+                            continue
+                        cand_spec = _to_execution_model_spec(self._slots[cand_slot])
+                        if not _total_qa_conflicts_with_roster(cand_spec, producers, merge_spec):
+                            resolved_qa = cand_spec
+                            break
+                    if resolved_qa is None:
+                        existing_qa = (existing_roster or {}).get("total_qa")
+                        if (
+                            isinstance(existing_qa, dict)
+                            and existing_qa.get("adapter") != "mock"
+                            and not _total_qa_conflicts_with_roster(existing_qa, producers, merge_spec)
+                        ):
+                            resolved_qa = dict(existing_qa)
+                        else:
+                            resolved_qa = _mock_execution_spec()
+                    total_qa_spec = resolved_qa
+            out: Dict[str, Any] = {
                 "mode": "mock" if mode == "mock" else "api",
                 "producers": producers,
                 "reviewers": reviewers,
-                "dispatch": _to_execution_model_spec(self._slots[EXECUTION_SPECIAL_ROLE_SLOT["dispatch"]]),
-                "merge": _to_execution_model_spec(self._slots[EXECUTION_SPECIAL_ROLE_SLOT["merge"]]),
+                "dispatch": dispatch_spec,
+                "merge": merge_spec,
+                "total_qa": total_qa_spec,
             }
+            if isinstance((existing_roster or {}).get("escalation"), dict):
+                out["escalation"] = copy.deepcopy(existing_roster["escalation"])
+            return out
 
 
 # ---------------------------------------------------------------------------
@@ -919,6 +994,23 @@ EXECUTION_ROUTING_ROLES: List[Dict[str, Any]] = [
         "prefer_tags": ["code", "fast", "review"],
         "prefer_cli": True,
         "avoid_same_vendor_as": [],
+    },
+    {
+        "key": "exec::total_qa",
+        "role_id": "total_qa",
+        "layer": "execution",
+        "group": "L3 · 总合流独立 QA",
+        "label": "总合流独立 QA（合流与 QA-FINAL 终验，须与生产/合流异构）",
+        "prefer_tags": ["review", "vision", "code"],
+        "prefer_cli": False,
+        "prefer_api": True,
+        "avoid_same_vendor_as": [
+            "exec::producer:system",
+            "exec::producer:narrative",
+            "exec::producer:art",
+            "exec::producer:audio",
+            "exec::merge",
+        ],
     },
 ]
 
@@ -1799,10 +1891,52 @@ class ModelPoolStore:
                 spec = _spec_for(f"producer:{disc}")
                 producers.append({"id": str(p.get("id", disc)), "discipline": disc, **spec})
             reviewers = {disc: _spec_for(f"reviewer:{disc}") for disc in ("system", "narrative", "art", "audio")}
-            return {
+            dispatch_spec = _spec_for("dispatch")
+            merge_spec = _spec_for("merge")
+            total_qa_spec = _spec_for("total_qa")
+            if resolved_mode != "mock" and _total_qa_conflicts_with_roster(total_qa_spec, producers, merge_spec):
+                resolved_qa: Optional[Dict[str, Any]] = None
+                chat_cands = [
+                    m
+                    for m in self.models
+                    if m.get("enabled")
+                    and m.get("available", True)
+                    and m.get("modality", "chat") == "chat"
+                    and m.get("adapter") != "mock"
+                ]
+                chat_cands.sort(
+                    key=lambda m: (
+                        1 if "review" in (m.get("tags") or []) else 0,
+                        1 if "vision" in (m.get("tags") or []) else 0,
+                        1 if m.get("adapter") == "api" else 0,
+                        m.get("id", ""),
+                    ),
+                    reverse=True,
+                )
+                for cand in chat_cands:
+                    cand_spec = _to_execution_model_spec(cand)
+                    if not _total_qa_conflicts_with_roster(cand_spec, producers, merge_spec):
+                        resolved_qa = cand_spec
+                        break
+                if resolved_qa is None:
+                    existing_qa = (existing_roster or {}).get("total_qa")
+                    if (
+                        isinstance(existing_qa, dict)
+                        and existing_qa.get("adapter") != "mock"
+                        and not _total_qa_conflicts_with_roster(existing_qa, producers, merge_spec)
+                    ):
+                        resolved_qa = dict(existing_qa)
+                    else:
+                        resolved_qa = _mock_execution_spec()
+                total_qa_spec = resolved_qa
+            out: Dict[str, Any] = {
                 "mode": resolved_mode,
                 "producers": producers,
                 "reviewers": reviewers,
-                "dispatch": _spec_for("dispatch"),
-                "merge": _spec_for("merge"),
+                "dispatch": dispatch_spec,
+                "merge": merge_spec,
+                "total_qa": total_qa_spec,
             }
+            if isinstance((existing_roster or {}).get("escalation"), dict):
+                out["escalation"] = copy.deepcopy(existing_roster["escalation"])
+            return out

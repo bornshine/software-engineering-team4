@@ -274,6 +274,30 @@
     { key: "step5", label: "确认定稿" },
   ];
 
+  const CARD_ROLE_HINT_ZH = {
+    main: "核心骨架卡",
+    rule_mutator: "规则变体卡",
+    flavor_plugin: "风味插件卡",
+  };
+  const NARRATIVE_WEIGHT_ZH = {
+    NARRATIVE_HEAVY: "重叙事驱动",
+    LORE_LIGHT_ATMOSPHERE: "轻叙事氛围",
+  };
+  const DELTA_SOURCE_ZH = {
+    playtest_feedback: "试玩反馈",
+    visual_first_frame: "首帧视觉评审",
+    scope_cut: "体量裁剪",
+    new_chapter: "新增章节内容",
+    l1_contradiction_ccr: "L2 发现需求矛盾 (CCR)",
+    verification_escalation: "L2 验收受阻升级 (能力边界)",
+  };
+  const CAP_SCOPE_ZH = {
+    seam_verified: "跨模块联调已验证",
+    solo_and_merged: "单包通过且已合流",
+    solo_only: "仅单包自测通过",
+  };
+  const REVIEWER_ROLES_ORDER = ["commercial_player", "narrative", "tech", "art"];
+
   const state = {
     meta: null,
     projects: [],
@@ -283,7 +307,11 @@
     reader: null,
     designBoards: [],
     designBoardModalId: null,
+    designBoardZoom: 1,
     humanNotesOpen: false,
+    humanNoteFilter: "all",
+    humanNoteTarget: "auto",
+    step4SelectedRoundIdx: null,
     viewStep: "step0",
     pageMode: "workspace", // "workspace" | "models"
     modelsLayer: "deliberation",
@@ -519,9 +547,11 @@
       playTone("deal");
     }
     syncLocalPicksFromSession();
+    state.step4SelectedRoundIdx = null;
     connectSSE(state.currentProjectId);
     renderAll();
     if (state.humanNotesOpen) renderHumanNotePanel();
+    syncFloatingPanelsLayout();
     emitL1State();
     loadProjectDiscussion(state.currentProjectId);
   }
@@ -768,6 +798,288 @@
       .trim();
   }
 
+  /* ---------------- 验收强度标签解析与渲染（[HARD] / [TARGET] / [ADVISORY]） ---------------- */
+  function parseAcceptanceCriterion(raw) {
+    let text = String(raw || "").trim();
+    let acId = "";
+    const idMatch = text.match(/^\[([A-Za-z0-9_.-]+-AC\d+)\]\s*/);
+    if (idMatch) {
+      acId = idMatch[1];
+      text = text.slice(idMatch[0].length).trim();
+    }
+    let strength = "HARD";
+    let range = "";
+    let targetOp = "";
+    let targetVal = "";
+    let explicitTag = false;
+
+    const tagMatch = text.match(/^\[(HARD|ADVISORY|TARGET)(?:\s+([^\]]+))?\]\s*/i);
+    if (tagMatch) {
+      explicitTag = true;
+      const kind = tagMatch[1].toUpperCase();
+      const attrs = String(tagMatch[2] || "").trim();
+      if (kind === "TARGET") {
+        strength = "TARGET";
+        const rm = attrs.match(/\brange\s*=\s*([^\s\]]+)/i);
+        const tm = attrs.match(/\btarget\s*(<=|>=)\s*([^\s\]]+)/i);
+        if (rm) range = rm[1].trim();
+        if (tm) {
+          targetOp = tm[1];
+          targetVal = tm[2].trim();
+        }
+        text = text.slice(tagMatch[0].length).trim();
+      } else if (!attrs) {
+        strength = kind;
+        text = text.slice(tagMatch[0].length).trim();
+      }
+    }
+
+    const directionLabel =
+      targetOp === "<=" ? "越小越好" : targetOp === ">=" ? "越大越好" : "";
+    return {
+      raw: String(raw || ""),
+      acId,
+      strength,
+      explicitTag,
+      range,
+      targetOp,
+      targetVal,
+      directionLabel,
+      bodyRaw: text,
+      bodyPlain: humanizeText(text),
+    };
+  }
+
+  function renderAcceptanceCriterionItem(raw) {
+    const p = parseAcceptanceCriterion(raw);
+    const badgeCls = p.strength === "TARGET" ? "target" : p.strength === "ADVISORY" ? "advisory" : "hard";
+    const badgeText =
+      p.strength === "TARGET" ? "可调目标" : p.strength === "ADVISORY" ? "打磨建议" : "硬底线";
+    const rangeHtml = p.range
+      ? `<span class="ac-range-pill" title="L1 预授权允许调整区间">区间 ${esc(p.range)}</span>`
+      : "";
+    const targetHtml =
+      p.targetOp && p.targetVal
+        ? `<span class="ac-range-pill" title="初始目标与优化方向">目标 ${p.targetOp === "<=" ? "≤" : "≥"}${esc(p.targetVal)} · ${esc(p.directionLabel)}</span>`
+        : "";
+    const idHtml = p.acId ? `<span class="ac-id-code">${esc(p.acId)}</span>` : "";
+    return `
+      <li class="ac-item">
+        <div class="ac-item-head">
+          <span class="ac-badge ${badgeCls}">${badgeText}</span>
+          ${rangeHtml}
+          ${targetHtml}
+          ${idHtml}
+        </div>
+        <div class="ac-body">${esc(p.bodyPlain || p.bodyRaw)}</div>
+      </li>`;
+  }
+
+  function renderAcceptanceCriteriaList(criteria) {
+    const arr = Array.isArray(criteria) ? criteria.filter((x) => String(x || "").trim()) : [];
+    if (!arr.length) return "";
+    return `<ul class="ac-list">${arr.map(renderAcceptanceCriterionItem).join("")}</ul>`;
+  }
+
+  /* ---------------- 文案包（NAR-COPY-GUIDE + NAR-COPY-*）结构化解析 ---------------- */
+  function parseCopywritingGuideSpec(spec) {
+    const lines = String(spec || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let styleGuide = "";
+    let usageNote = "";
+    const characters = [];
+    let inRoster = false;
+    for (const line of lines) {
+      if (line.startsWith("【整体文案基调】")) {
+        styleGuide = line.replace(/^【整体文案基调】/, "").trim();
+        inRoster = false;
+      } else if (line.startsWith("【角色名册】")) {
+        inRoster = true;
+      } else if (line.startsWith("【使用说明】")) {
+        usageNote = line.replace(/^【使用说明】/, "").trim();
+        inRoster = false;
+      } else if (inRoster && /^[-•]/.test(line)) {
+        const clean = line.replace(/^[-•]\s*/, "").trim();
+        const m = clean.match(/^([^（(：:]+?)(?:[（(]([^）)]+)[）)])?\s*[：:]\s*(.*)$/);
+        if (m) {
+          characters.push({ name: m[1].trim(), role: (m[2] || "角色").trim(), voice: (m[3] || "").trim() });
+        } else if (clean) {
+          characters.push({ name: clean, role: "角色", voice: "" });
+        }
+      }
+    }
+    return { styleGuide, usageNote, characters };
+  }
+
+  function parseCopywritingSceneSpec(spec) {
+    const lines = String(spec || "").split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let heading = "";
+    let narration = "";
+    let toneHint = "";
+    const dialogue = [];
+    const uiCopy = [];
+    let section = "";
+    for (const line of lines) {
+      if (line.startsWith("【场景标题】")) {
+        heading = line.replace(/^【场景标题】/, "").trim();
+        section = "";
+      } else if (line.startsWith("【开场简报／旁白】") || line.startsWith("【开场简报/旁白】")) {
+        narration = line.replace(/^【开场简报[／/]旁白】/, "").trim();
+        section = "";
+      } else if (line.startsWith("【角色对白】")) {
+        section = "dialogue";
+      } else if (line.startsWith("【界面与提示文案】")) {
+        section = "ui";
+      } else if (line.startsWith("【口吻提示】")) {
+        toneHint = line.replace(/^【口吻提示】/, "").trim();
+        section = "";
+      } else if (/^[-•]/.test(line)) {
+        const clean = line.replace(/^[-•]\s*/, "").trim();
+        if (section === "dialogue") {
+          const m = clean.match(/^([^：:]{1,28})[：:]\s*(.+)$/);
+          if (m) dialogue.push({ speaker: m[1].trim(), line: m[2].trim() });
+          else if (clean && !clean.startsWith("（本场以旁白")) dialogue.push({ speaker: "台词", line: clean });
+        } else if (section === "ui") {
+          const m = clean.match(/^([^：:]{1,36})[：:]\s*(.+)$/);
+          if (m) uiCopy.push({ where: m[1].trim(), text: m[2].trim() });
+          else if (clean) uiCopy.push({ where: "界面提示", text: clean });
+        }
+      }
+    }
+    return { heading, narration, toneHint, dialogue, uiCopy };
+  }
+
+  function collectCopywritingPack(session) {
+    const narItems = session?.step3?.reduced_requirements?.narrative?.stage_deliverables || [];
+    const allItems = [...narItems];
+    if (!allItems.length && session?.step3) {
+      Object.values(session.step3.system_fills || {}).forEach((sf) => {
+        (sf.common_deliverables || []).forEach((d) => {
+          if (d.discipline === "narrative") allItems.push(d);
+        });
+      });
+      Object.values(session.step3.world_fills || {}).forEach((wf) => {
+        (wf.deliverables || []).forEach((d) => {
+          if (d.discipline === "narrative") allItems.push(d);
+        });
+      });
+    }
+    const guideItem = allItems.find((d) => String(d.req_id || "").startsWith("NAR-COPY-GUIDE")) || null;
+    const sceneItems = allItems.filter(
+      (d) => String(d.req_id || "").startsWith("NAR-COPY-") && !String(d.req_id || "").startsWith("NAR-COPY-GUIDE")
+    );
+    const guide = guideItem ? { ...parseCopywritingGuideSpec(guideItem.deliverable_spec), item: guideItem } : null;
+    const scenes = sceneItems.map((it) => {
+      const sceneIdMatch = String(it.req_id || "").match(/^NAR-COPY-(.+?)(?:-\d+)?$/);
+      return {
+        req_id: it.req_id,
+        scene_id: sceneIdMatch ? sceneIdMatch[1] : "",
+        tree_path: it.tree_path || "",
+        title: it.title || it.req_id,
+        acceptance_criteria: it.acceptance_criteria || [],
+        ...parseCopywritingSceneSpec(it.deliverable_spec),
+      };
+    });
+    return { guide, scenes, totalCount: (guide ? 1 : 0) + scenes.length };
+  }
+
+  function openHumanNotesOf(session) {
+    return (session?.human_notes || []).filter((n) => n.status === "OPEN");
+  }
+
+  function openNotesRibbonHtml(session, contextHint) {
+    const openNotes = openHumanNotesOf(session);
+    if (!openNotes.length) return "";
+    const latest = openNotes[openNotes.length - 1];
+    return `
+      <div class="open-notes-ribbon">
+        <div class="open-notes-ribbon-left">
+          <span class="open-notes-dot" aria-hidden="true"></span>
+          <span>有 <b>${openNotes.length}</b> 条待带入发言：</span>
+          <span class="open-notes-preview" title="${esc(latest.text)}">「${esc(shortText(latest.text, 56))}」· ${esc(contextHint)}</span>
+        </div>
+        <button type="button" class="quiet-btn btn-xs" data-open-human-notes>查看 / 补充</button>
+      </div>
+    `;
+  }
+
+  function formatGlobalConstraintsBlock(label, obj) {
+    if (!obj || typeof obj !== "object") return "";
+    const entries = Object.entries(obj).filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "");
+    if (!entries.length) return "";
+    const rows = entries
+      .map(([k, v]) => {
+        const keyZh = PLAIN_FALLBACK_TERMS[k] || k;
+        const valText = Array.isArray(v)
+          ? v.map((x) => (typeof x === "object" ? JSON.stringify(x) : humanizeText(x))).join("、")
+          : typeof v === "object"
+            ? JSON.stringify(v)
+            : humanizeText(v);
+        return `• <b>${esc(keyZh)}</b>：${esc(valText)}`;
+      })
+      .join("<br/>");
+    return `<div class="kv-card"><div class="k">${esc(label)}</div><div class="v">${rows}</div></div>`;
+  }
+
+  function formatSymbolRegistryHtml(sr) {
+    if (!sr) return "";
+    const states = sr.states || [];
+    const events = sr.events || [];
+    const inputs = sr.inputs || [];
+    if (!states.length && !events.length && !inputs.length) return "";
+    const renderTbl = (title, rows, cols) => {
+      if (!rows.length) return "";
+      return `
+        <div style="margin-top:8px;">
+          <div class="opinion-kicker">${esc(title)}（${rows.length}）</div>
+          <table class="symbol-table">
+            <thead><tr>${cols.map((c) => `<th>${esc(c.label)}</th>`).join("")}</tr></thead>
+            <tbody>
+              ${rows
+                .map(
+                  (r) =>
+                    `<tr>${cols
+                      .map((c) => `<td>${c.code ? `<code>${esc(r[c.key] || "")}</code>` : esc(humanizeText(r[c.key] || ""))}</td>`)
+                      .join("")}</tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>`;
+    };
+    return `
+      <details class="opinion-more">
+        <summary>查看冻结符号表（状态 ${states.length} · 事件 ${events.length} · 输入 ${inputs.length}）</summary>
+        <div class="opinion-more-body">
+          ${renderTbl("状态符号 (ST_*)", states, [
+            { key: "id", label: "符号", code: true },
+            { key: "value_type", label: "类型" },
+            { key: "owner_sys", label: "归属", code: true },
+            { key: "meaning", label: "含义" },
+          ])}
+          ${renderTbl("事件符号 (EVT_*)", events, [
+            { key: "id", label: "符号", code: true },
+            { key: "owner_sys", label: "归属", code: true },
+            { key: "meaning", label: "含义" },
+          ])}
+          ${renderTbl("输入符号 (IN_*)", inputs, [
+            { key: "id", label: "符号", code: true },
+            { key: "owner_sys", label: "归属", code: true },
+            { key: "description", label: "说明" },
+          ])}
+        </div>
+      </details>
+    `;
+  }
+
+  function syncFloatingPanelsLayout() {
+    const hnPanel = $("human-note-panel");
+    const chatShell = $("chat-shell");
+    if (!hnPanel) return;
+    const chatVisible = Boolean(state.chatOpen && chatShell && !chatShell.classList.contains("hidden"));
+    const wideViewport = window.innerWidth >= 960;
+    hnPanel.classList.toggle("chat-open-offset", Boolean(state.humanNotesOpen && chatVisible && wideViewport));
+  }
+
   /* ---------------- AI 策划圆桌实时聊天室 & 讨论复现 ---------------- */
   const CHAT_ROSTER = [
     { key: "lead_designer", name: "主策划", suit: "★" },
@@ -812,7 +1124,10 @@
             : "讨论实况";
       }
     }
-    if (!hasActivity || hideInModels) return;
+    if (!hasActivity || hideInModels) {
+      syncFloatingPanelsLayout();
+      return;
+    }
 
     pill.classList.toggle("hidden", state.chatOpen);
     pill.classList.toggle("is-live", typingList.length > 0 || state.chatReplaying);
@@ -830,7 +1145,10 @@
     }
     if (pillCount) pillCount.textContent = String(state.chatMessages.length);
 
-    if (!state.chatOpen) return;
+    if (!state.chatOpen) {
+      syncFloatingPanelsLayout();
+      return;
+    }
 
     const subEl = $("chat-head-sub");
     if (subEl) {
@@ -908,13 +1226,20 @@
       feedEl.innerHTML = msgHtml + typingHtml || `<div class="panel-hint" style="text-align:center; padding:18px 0;">点击生成或提交，AI 团队就会在这里展开讨论。</div>`;
       feedEl.scrollTop = feedEl.scrollHeight;
     }
+    syncFloatingPanelsLayout();
   }
 
   function setChatOpen(open, { manual = false } = {}) {
     state.chatOpen = Boolean(open);
     if (manual && !open) state.chatMinimizedByUser = true;
     if (manual && open) state.chatMinimizedByUser = false;
+    if (state.chatOpen && window.innerWidth < 960 && state.humanNotesOpen) {
+      state.humanNotesOpen = false;
+      renderTopbar();
+      renderHumanNotePanel();
+    }
     renderChatDock();
+    syncFloatingPanelsLayout();
   }
 
   function stopDiscussionReplay() {
@@ -1262,6 +1587,21 @@
                   <option value="">自动（默认内置引擎）</option>
                 </select>
               </div>
+              <div class="field">
+                <label>输入解析方式</label>
+                <select id="s0-input-mode" class="select-box">
+                  <option value="natural_language">自然语言灵感段（自动提炼锚点）</option>
+                  <option value="form">表单精准约束（严格按表单定界）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>参考或延续项目<span class="field-note">（可选）</span></label>
+                <input id="s0-ref-project" class="input" placeholder="参考作品气质或已有项目 ID" />
+              </div>
+              <div class="field full">
+                <label>排雷禁忌 / 避坑要求<span class="field-note">（明确不想做的元素，逗号或换行分隔）</span></label>
+                <input id="s0-negatives" class="input" placeholder="例如：不要数值养成、不要长对话树、不要平台跳跃" />
+              </div>
               <div class="field full">
                 <label>优先方向<span class="field-note">（可选 1~4 项，按先后顺序逐维定调）</span></label>
                 <div class="pillar-picker" id="s0-pillars"></div>
@@ -1325,11 +1665,18 @@
         box.appendChild(btn);
       });
 
-      $("s0-opt-summary").textContent = pickedPillars.length
-        ? ` · ${pickedPillars.map((p) => PILLAR_ZH[p]).join(" > ")}`
-        : "";
+      const negCount = ($("s0-negatives")?.value || "")
+        .split(/[，,\n；;]+/)
+        .map((x) => x.trim())
+        .filter(Boolean).length;
+      const summaryParts = [];
+      if (pickedPillars.length) summaryParts.push(pickedPillars.map((p) => PILLAR_ZH[p]).join(" > "));
+      if (negCount) summaryParts.push(`${negCount} 条避坑`);
+      $("s0-opt-summary").textContent = summaryParts.length ? ` · ${summaryParts.join(" · ")}` : "";
     }
     renderPillarChips();
+    const negInputEl = $("s0-negatives");
+    if (negInputEl) negInputEl.oninput = renderPillarChips;
 
     if (IN_STUDIO) {
       fetch("/api/studio/engine-plugins?probe=0")
@@ -1372,14 +1719,22 @@
       state.chatMessages = [];
       startLiveWait({ speaker_key: "lead_designer", speaker_name: "主策划", suit: "★" }, "正在阅读你的想法并召集发牌小组…", { openDrawer: true });
       try {
+        const negList = ($("s0-negatives")?.value || "")
+          .split(/[，,\n；;]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const refProj = ($("s0-ref-project")?.value || "").trim() || null;
+        const inputMode = $("s0-input-mode")?.value || "natural_language";
         const data = await api("POST", "/api/projects", {
           project_name: $("s0-name").value.trim(),
-          input_mode: "natural_language",
+          input_mode: inputMode,
           raw_paragraph: text,
           seed_idea: text,
+          negatives: negList,
           scope_tier: $("s0-scope").value,
           ideation_mode: $("s0-ideation").value,
           lead_pillars: pickedPillars.length ? pickedPillars : null,
+          reference_or_parent_project: refProj,
           preferred_engine_plugin: ($("s0-engine-plugin")?.value || "").trim() || null,
         });
         finishLiveWait();
@@ -1430,7 +1785,10 @@
     const nextZh = nextLeadPillar ? PILLAR_ZH[nextLeadPillar] || nextLeadPillar : "";
     const gridCls = aliveCards.length <= 3 ? "card-table-grid cols-3" : "card-table-grid";
     const seenCount = (ps.seen_angle_ids?.length || 0) || aliveCards.length;
-    const totalAnglesForPillar = state.meta?.angle_deck?.pillar_counts?.[ps.pillar]?.total || 48;
+    const pillarAngleMeta = state.meta?.angle_deck?.pillar_counts?.[ps.pillar] || { regular: 30, wildcard: 18, total: 48 };
+    const totalAnglesForPillar = pillarAngleMeta.total || 48;
+    const openNotes = openHumanNotesOf(s);
+    const hasOpenNotes = openNotes.length > 0;
 
     // 顺序优先级步骤条（先选完主维度，再自动承接进入下一维度）
     const stepperHtml = leadPillars
@@ -1572,18 +1930,23 @@
 
     if (checkedIds.length === 0) {
       primaryBtnText = "勾选融合区卡片";
-    } else if (checkedIds.length === 1) {
+    } else if (checkedIds.length === 1 && !hasOpenNotes && !fusionMatches) {
       primaryBtnText = lockBtnLabel;
       primaryAction = "commit";
       canCommit = true;
     } else if (!fusionMatches) {
-      primaryBtnText = fusionUI.requiresPrimary
-        ? `按主次融合检验 (${checkedIds.length} 张)`
-        : `编织叙事定调 (${checkedIds.length} 张)`;
+      if (checkedIds.length === 1 && hasOpenNotes) {
+        captionHtml = `<span class="warn">✎ 有 ${openNotes.length} 条待带入发言</span> · 先融合预览让系统按你的话改写定调，再锁定进入下一步`;
+        primaryBtnText = "按我的发言融合预览 (1 张)";
+      } else {
+        primaryBtnText = fusionUI.requiresPrimary
+          ? `按主次融合检验 (${checkedIds.length} 张)`
+          : `编织叙事定调 (${checkedIds.length} 张)`;
+      }
       primaryAction = "fuse";
     } else if (fusion.overall === "COMPATIBLE") {
       dockExtraCls = " compatible";
-      const okReason = fusion.pair_results[0]?.reason || "所选卡牌组合契合顺畅";
+      const okReason = fusion.pair_results[0]?.reason || (hasOpenNotes ? "已结合你的想法完成融合定调" : "所选卡牌组合契合顺畅");
       captionHtml = `<span class="ok">✓ 融合通过</span> · ${esc(okReason)}`;
       primaryBtnText = lockBtnLabel;
       primaryAction = "commit";
@@ -1611,9 +1974,12 @@
         .join("");
       previewCardHtml = `
         <div class="game-card gold-card fusion-preview-card">
-          <div class="fp-head">
-            <span class="fp-badge">${suit} 融合定调预览</span>
-            <strong class="fp-title">${esc(fusion.synthesized_title || `${curZh}融合方案`)}</strong>
+          <div class="fp-head-row">
+            <div class="fp-head">
+              <span class="fp-badge">${suit} 融合定调预览</span>
+              <strong class="fp-title">${esc(fusion.synthesized_title || `${curZh}融合方案`)}</strong>
+            </div>
+            <button type="button" class="quiet-btn btn-xs" id="btn-fp-add-note" title="写下补充想法并让系统按你的话改写这条融合定调">✎ 按我的想法改这条定调</button>
           </div>
           <p class="fp-pitch">${esc(fusion.synthesized_pitch)}</p>
           ${rolesHtml ? `<div class="fp-roles">${rolesHtml}</div>` : ""}
@@ -1696,7 +2062,7 @@
       <div class="stage-bar">
         <div class="stage-bar-left">
           <div class="pillar-stepper">${stepperHtml}</div>
-          <span class="stage-tag">第 ${ps.reroll_count + 1} 次 Roll · 「${curZh}」专属词库已看 ${seenCount}/${totalAnglesForPillar} 视角</span>
+          <span class="stage-tag" title="「${curZh}」视角池：${pillarAngleMeta.regular || 30} 个常规视角 + ${pillarAngleMeta.wildcard || 18} 个脑洞视角">第 ${ps.reroll_count + 1} 次 Roll · 「${curZh}」已看 ${seenCount}/${totalAnglesForPillar} 视角（${pillarAngleMeta.regular || 30} 常规 + ${pillarAngleMeta.wildcard || 18} 脑洞）</span>
         </div>
         <div class="stage-bar-tools">
           <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图：概念总览、首屏线框与场景路线">看白板设计图</button>
@@ -1706,6 +2072,7 @@
       </div>
 
       ${upstreamBannerHtml}
+      ${openNotesRibbonHtml(s, "融合预览与锁定时会按你的话改写定调")}
 
       <section class="${gridCls}" id="card-table-grid">${cardsHtml}</section>
 
@@ -1713,6 +2080,14 @@
     `;
 
     attachCardGlint(container);
+
+    const fpNoteBtn = $("btn-fp-add-note");
+    if (fpNoteBtn) {
+      fpNoteBtn.onclick = () => {
+        playTone("pick");
+        openHumanNotePanelWithTarget("step1_fusion");
+      };
+    }
 
     // 点击已承接前置维度标签，查看已锁定卡片详情
     container.querySelectorAll("[data-inspect-upstream]").forEach((btn) => {
@@ -1981,11 +2356,18 @@
     const feasText = card.feasibility === "GREEN" ? "体量合适，可直接落地" : "创意出彩，建议精简范围落地";
     const labels = PILLAR_CARD_LABELS[card.pillar] || PILLAR_CARD_LABELS.gameplay;
     const pZh = PILLAR_ZH[card.pillar] || card.pillar;
+    const roleHintZh = CARD_ROLE_HINT_ZH[card.card_role_hint] || card.card_role_hint || "核心骨架卡";
     openModal(
       `${card.title}`,
       `${pZh}维度 · 切入角度：${card.angle_name} · ${feasText}`,
       `
+        <div class="card-meta-pills">
+          ${card.dimension ? `<span class="meta-pill">切面 · ${esc(card.dimension)}</span>` : ""}
+          <span class="meta-pill${card.is_wildcard ? " gold" : ""}">${card.is_wildcard ? "✦ 脑洞视角" : "常规视角"}</span>
+          <span class="meta-pill">${esc(roleHintZh)}</span>
+        </div>
         <div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">${esc(labels.pitch)}</div><div class="v">${esc(card.pitch || "")}</div></div>
+        ${card.ten_sec_hook ? `<div class="kv-card"><div class="k">十秒吸睛钩子</div><div class="v">${esc(card.ten_sec_hook)}</div></div>` : ""}
         <div class="kv-card"><div class="k">${esc(labels.core_verb)}</div><div class="v">${esc(card.core_verb)}</div></div>
         <div class="kv-card"><div class="k">${esc(labels.tension_tradeoff)}</div><div class="v">${esc(card.tension_tradeoff)}</div></div>
         <div class="kv-card"><div class="k">${esc(labels.angle_hook)}</div><div class="v">${esc(card.angle_hook)}</div></div>
@@ -2133,6 +2515,7 @@
                           decNote ? `<span class="panel-hint" style="align-self:center;">${esc(decNote)}</span>` : ""
                         }`
                       : `
+                        <input class="input" data-pa-note="${esc(p.proposal_id)}" placeholder="可选：给主策划的补充备注" style="flex:1; min-width:140px; padding:5px 9px; font-size:12px;" />
                         <button class="quiet-btn gold-outline" data-pa="${esc(p.proposal_id)}" data-act="ACCEPT" title="按这条建议修改下一版方案">采纳</button>
                         ${isHard ? "" : `<button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="REJECT_TO_BACKLOG" title="这一版不改，放进以后备选灵感">暂不采用</button>`}
                         <button class="quiet-btn" data-pa="${esc(p.proposal_id)}" data-act="ESCALATE_TO_PILE_B" title="拿不准，交给圆桌讨论或让我二选一">有争议，交大家讨论</button>
@@ -2278,15 +2661,98 @@
           .join("")
       : `<div class="panel-hint" style="text-align:center;">本轮没有跨部门观点分歧。</div>`;
 
+    const subByRole = Object.fromEntries((s2.submissions || []).map((sub) => [sub.reviewer_role, sub]));
+    const roundtableStripHtml = `
+      <div class="roundtable-strip" aria-label="四位圆桌评委状态">
+        ${REVIEWER_ROLES_ORDER.map((role) => {
+          const isFailed = failedReviewers.includes(role);
+          const sub = subByRole[role];
+          const propCount = sub ? (sub.proposals || []).length : 0;
+          const isPassed = Boolean(sub && sub.verdict === "PASS" && propCount === 0);
+          const cls = isFailed ? "failed" : isPassed ? "passed" : propCount > 0 ? "has-props" : "";
+          const statusText = isFailed
+            ? "未完成"
+            : isPassed
+              ? "✓ 直接通过"
+              : propCount > 0
+                ? `${propCount} 条意见`
+                : "待评审";
+          return `
+            <div class="rt-seat ${cls}" title="${esc(isFailed ? (reviewErrors[role] || "评审调用失败") : `${ROLE_ZH[role] || role}：${statusText}`)}">
+              <span class="rt-seat-name">${ROLE_SUIT[role] || "✦"} ${esc(ROLE_ZH[role] || role)}</span>
+              <span class="rt-seat-status">${esc(statusText)}</span>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    `;
+
+    const pb = skel.pillar_brief;
+    const pillarBriefHtml =
+      pb && Array.isArray(pb.statements) && pb.statements.length
+        ? `
+          <details class="pillar-brief-box">
+            <summary>
+              <span>${PILLAR_SUIT[pb.pillar] || "✦"} 主导方向开局定调备忘 · ${esc(PILLAR_ZH[pb.pillar] || pb.pillar)}（${esc(ROLE_ZH[pb.author_role] || pb.author_role || "主策划")}）</span>
+              <span class="panel-hint">${pb.statements.length} 条硬性方向原则 ▾</span>
+            </summary>
+            <ul class="pillar-brief-list">
+              ${pb.statements.map((st) => `<li>${esc(humanizeText(st))}</li>`).join("")}
+            </ul>
+          </details>
+        `
+        : "";
+
+    const humanAbRulingNote = latestDiff?.notes?._human_ab_ruling || "";
+    const reviewerDiffNotes = latestDiff?.notes
+      ? Object.entries(latestDiff.notes).filter(([k, v]) => k !== "_human_ab_ruling" && String(v || "").trim())
+      : [];
     const verdictHtml = latestDiff
       ? `
-        <div class="verdict-strip">
-          ${Object.entries(latestDiff.reviewer_verdicts)
-            .map(([r, v]) => `<div class="seal-mini-card"><span class="status-dot ${v === "OK" ? "ok" : "danger"}"></span><span>${ROLE_SUIT[r] || ""} ${ROLE_ZH[r] || r} · ${v === "OK" ? "确认通过" : "提出异议"}</span></div>`)
-            .join("")}
+        <div>
+          <div class="verdict-strip">
+            ${Object.entries(latestDiff.reviewer_verdicts || {})
+              .map(([r, v]) => {
+                const noteText = latestDiff.notes?.[r] ? humanizeText(latestDiff.notes[r]) : "";
+                const vLabel =
+                  v === "OK"
+                    ? "确认通过"
+                    : v === "HARD_CONSTRAINT_UNFIXED"
+                      ? "硬性红线未解"
+                      : "提出异议";
+                return `<div class="seal-mini-card" title="${esc(noteText || vLabel)}"><span class="status-dot ${v === "OK" ? "ok" : "danger"}"></span><span>${ROLE_SUIT[r] || ""} ${ROLE_ZH[r] || r} · ${vLabel}</span></div>`;
+              })
+              .join("")}
+          </div>
+          ${humanAbRulingNote ? `<div class="ruling-banner" style="margin-top:10px;">✦ <b>导演拍板终局生效：</b>${esc(humanizeText(humanAbRulingNote))}</div>` : ""}
+          ${
+            reviewerDiffNotes.length
+              ? `<div class="verdict-notes-box">${reviewerDiffNotes
+                  .map(
+                    ([r, n]) =>
+                      `<div class="verdict-note-row"><strong>${ROLE_SUIT[r] || "✦"} ${esc(ROLE_ZH[r] || r)}</strong><span>${esc(shortText(humanizeText(n), 150))}</span></div>`
+                  )
+                  .join("")}</div>`
+              : ""
+          }
         </div>
       `
       : "";
+
+    const sharedEntitiesHtml = (skelRoot.shared_entities || []).length
+      ? `<div class="summary-sub"><div class="opinion-kicker">共享实体</div><div class="ds-chips">${skelRoot.shared_entities
+          .map((e) => `<span class="draft-chip" title="${esc(humanizeText(e.role_summary || ""))}">${esc(e.name || e.entity_id)}</span>`)
+          .join("")}</div></div>`
+      : "";
+    const globalConstraintBlocks = [
+      formatGlobalConstraintsBlock("全局玩法规则", skelRoot.system_global_constraints),
+      formatGlobalConstraintsBlock("全局叙事规则", skelRoot.narrative_global_constraints),
+      formatGlobalConstraintsBlock("全局美术规则", skelRoot.art_global_constraints),
+      formatGlobalConstraintsBlock("全局音频规则", skelRoot.audio_global_constraints),
+    ]
+      .filter(Boolean)
+      .join("");
+    const symbolRegistryDetailsHtml = formatSymbolRegistryHtml(skel.symbol_registry);
 
     const sysSummaryHtml = (skel.systems || [])
       .map((x) => `<span class="draft-chip">⬡ ${esc(x.title || x.sys_id)}${x.focus_tier === "ANCHOR" ? " ★" : ""}</span>`)
@@ -2351,11 +2817,13 @@
                     ? ""
                     : `<span class="panel-hint">方案已锁定；如需大改，可在定稿页使用「局部修改出新版」</span>`
               }
+              ${!isFrozen && alignStatus !== "PENDING" ? `<button class="ghost-btn btn-xs" id="btn-align-reset" title="清除核对状态，重新核对游戏速览">重置核对</button>` : ""}
             </div>
           </div>
           <details class="summary-details">
-            <summary>展开方案细节（核心循环 · ${(skel.systems || []).length} 个系统 · ${(skel.world_regions || []).reduce((n, r) => n + (r.leaves?.length || 0), 0)} 个场景）</summary>
+            <summary>展开方案细节（核心循环 · ${(skel.systems || []).length} 个系统 · ${(skel.world_regions || []).reduce((n, r) => n + (r.leaves?.length || 0), 0)} 个场景 · 符号表与全局约束）</summary>
             <div class="summary-details-body">
+              ${skelRoot.commercial_positioning ? `<div class="summary-sub"><div class="opinion-kicker">商业定位</div><p class="ds-loop">${esc(humanizeText(skelRoot.commercial_positioning))}</p></div>` : ""}
               ${coreLoopPlain ? `<div class="summary-sub"><div class="opinion-kicker">核心循环</div><p class="ds-loop">${esc(coreLoopPlain)}</p></div>` : ""}
               <div class="summary-sub">
                 <div class="opinion-kicker">方案包含</div>
@@ -2364,9 +2832,16 @@
                   ${sceneSummaryHtml ? `<div class="ds-row"><span class="ds-label">关键场景</span><div class="ds-chips">${sceneSummaryHtml}</div></div>` : ""}
                 </div>
               </div>
+              ${sharedEntitiesHtml}
+              ${globalConstraintBlocks ? `<div class="summary-sub">${globalConstraintBlocks}</div>` : ""}
+              ${symbolRegistryDetailsHtml ? `<div class="summary-sub">${symbolRegistryDetailsHtml}</div>` : ""}
             </div>
           </details>
         </section>
+
+        ${openNotesRibbonHtml(s, "下一次合稿时会优先落实你的补充想法")}
+        ${pillarBriefHtml}
+        ${roundtableStripHtml}
 
         ${
           isReviewIncomplete
@@ -2494,24 +2969,55 @@
       };
     }
 
+    const alignResetBtn = $("btn-align-reset");
+    if (alignResetBtn) {
+      alignResetBtn.onclick = async () => {
+        alignResetBtn.disabled = true;
+        playTone("pick");
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/alignment`, {
+            action: "reset",
+          });
+          applySessionPayload(data, { autoFollowStage: false });
+          toast("已重置游戏速览核对状态", "ok");
+        } catch (err) {
+          alignResetBtn.disabled = false;
+          toast(err.message, "err");
+        }
+      };
+    }
+
     const diffBtn = $("btn-view-diff");
     if (diffBtn && latestDiff) {
       diffBtn.onclick = () => {
         const diffChanges = latestDiff.changes || [];
         const affectedPaths = Array.from(new Set(diffChanges.flatMap((c) => c.target_tree_paths || [])));
         const changeLines = diffChanges.length
-          ? diffChanges.map((c) => `• ${esc(shortText(humanizeText(c.summary), 130))}`).join("<br/>")
+          ? diffChanges.map((c) => `• ${esc(shortText(humanizeText(c.summary), 160))}`).join("<br/>")
           : "这一版没有改动内容";
+        const blastList = latestDiff.blast_radius_summary || [];
+        const blastHtml = blastList.length
+          ? `<div class="kv-card"><div class="k">影响范围核对（Blast Radius）</div><div class="v">${blastList.map((b) => `• ${esc(humanizeText(b))}`).join("<br/>")}</div></div>`
+          : "";
+        const notesObj = latestDiff.notes || {};
+        const abRuling = notesObj._human_ab_ruling || "";
+        const roleNotesHtml = Object.entries(notesObj)
+          .filter(([k, v]) => k !== "_human_ab_ruling" && String(v || "").trim())
+          .map(([r, n]) => `• <b>${esc(ROLE_ZH[r] || r)}</b>：${esc(humanizeText(n))}`)
+          .join("<br/>");
         openModal(
           "上次合稿改了什么",
-          `从 ${latestDiff.from_version} 更新到 ${latestDiff.to_version}`,
+          `从 ${latestDiff.from_version} 更新到 ${latestDiff.to_version} · 共 ${s2.diff_reviews.length} 轮合稿复核`,
           `
+            ${abRuling ? `<div class="ruling-banner" style="margin-bottom:10px;">✦ <b>导演拍板终局裁决：</b>${esc(humanizeText(abRuling))}</div>` : ""}
             <div class="kv-card"><div class="k">这次采纳 / 定下了什么</div><div class="v">${changeLines}</div></div>
             ${
               affectedPaths.length
                 ? `<div class="kv-card"><div class="k">涉及的设计</div><div class="v"><div class="ds-chips">${targetChips(affectedPaths, 12)}</div></div></div>`
                 : ""
             }
+            ${blastHtml}
+            ${roleNotesHtml ? `<div class="kv-card"><div class="k">各评委复核意见</div><div class="v">${roleNotesHtml}</div></div>` : ""}
             <div class="panel-hint">如果评委复核后还有异议，可以在本页继续调整后再次合稿。</div>
           `
         );
@@ -2551,10 +3057,13 @@
     container.querySelectorAll("[data-pa]").forEach((btn) => {
       btn.onclick = async () => {
         playTone("pick");
+        const noteEl = btn.closest(".opinion-actions")?.querySelector("[data-pa-note]");
+        const leadNote = noteEl ? noteEl.value.trim() : "";
         try {
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/pile-a`, {
             proposal_id: btn.dataset.pa,
             action: btn.dataset.act,
+            ...(leadNote ? { lead_note: leadNote } : {}),
           });
           applySessionPayload(data, { autoFollowStage: false });
         } catch (err) {
@@ -2650,12 +3159,14 @@
         const inputs = (it.inputs || []).map((x) => humanizeText(x));
         const rules = (it.business_rules || []).map((x) => humanizeText(x));
         const edge = (it.edge_cases || []).map((x) => humanizeText(x));
-        const acceptance = (it.acceptance_criteria || []).map((x) => humanizeText(x));
+        const acceptanceRaw = Array.isArray(it.acceptance_criteria) ? it.acceptance_criteria.filter((x) => String(x || "").trim()) : [];
+        const acceptanceParsed = acceptanceRaw.map(parseAcceptanceCriterion);
+        const acceptance = acceptanceParsed.map((p) => p.bodyPlain || p.bodyRaw);
         const title = humanizeText(it.title || it.req_id || "未命名要求");
         const rId = String(it.req_id || "");
         const treePath = String(it.tree_path || "");
         const gddRef = String(it.linked_gdd_ref || "");
-        const searchBlob = [title, rId, DISC_ZH[disc], specFull, ...inputs, ...rules, ...edge, ...acceptance]
+        const searchBlob = [title, rId, DISC_ZH[disc], specFull, ...inputs, ...rules, ...edge, ...acceptance, ...acceptanceRaw]
           .join(" ")
           .toLowerCase();
         const uiRelated = REQ_UI_KEYWORDS.some((k) =>
@@ -2663,6 +3174,10 @@
             ? new RegExp(`(^|[^a-z])${k.toLowerCase()}([^a-z]|$)`, "i").test(searchBlob)
             : searchBlob.includes(k.toLowerCase())
         );
+        const isCopywriting = rId.startsWith("NAR-COPY-");
+        const hasTarget = acceptanceParsed.some((p) => p.strength === "TARGET");
+        const hasHard = acceptanceParsed.some((p) => p.strength === "HARD");
+        const hasAdvisory = acceptanceParsed.some((p) => p.strength === "ADVISORY");
         const leadFull = specFull || rules.join("；") || inputs.join("；") || acceptance[0] || "";
         items.push({
           key: `${disc}:${rId || idx}`,
@@ -2680,6 +3195,12 @@
           rules,
           edge,
           acceptance,
+          acceptanceRaw,
+          acceptanceParsed,
+          isCopywriting,
+          hasTarget,
+          hasHard,
+          hasAdvisory,
           leadShort: shortText(leadFull, 160),
           searchBlob,
           uiRelated,
@@ -2725,8 +3246,8 @@
     if (item.edge.length) {
       parts.push(`<div class="req-section"><div class="opinion-kicker">边界情况</div><ul>${item.edge.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`);
     }
-    if (item.acceptance.length) {
-      parts.push(`<div class="req-section"><div class="opinion-kicker">验收标准</div><ul>${item.acceptance.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>`);
+    if (item.acceptanceRaw && item.acceptanceRaw.length) {
+      parts.push(`<div class="req-section"><div class="opinion-kicker">验收标准与强度分级</div>${renderAcceptanceCriteriaList(item.acceptanceRaw)}</div>`);
     }
     return parts.join("");
   }
@@ -2739,19 +3260,23 @@
     const prio = prioText
       ? `<span class="req-prio" title="优先级 ${esc(item.priority)}">${esc(prioText)}</span>`
       : "";
+    const targetCount = (item.acceptanceParsed || []).filter((p) => p.strength === "TARGET").length;
     const lead = item.leadShort || "这条要求没有文字说明，展开后可查看验收标准。";
     const detailBody = requirementDetailHtml(item);
     const hasDetail = Boolean(
       detailBody &&
-        (item.specFull !== item.leadShort || item.inputs.length || item.rules.length || item.edge.length || item.acceptance.length)
+        (item.specFull !== item.leadShort || item.inputs.length || item.rules.length || item.edge.length || item.acceptanceRaw.length)
     );
     return `
       <article class="game-card req-card">
         <div class="req-card-head">
           <div class="req-badges">
             <span class="req-disc-badge disc-${item.disc}">${item.discSuit} ${esc(item.discLabel)}</span>
+            ${item.isCopywriting ? `<span class="ac-badge target">文案定稿</span>` : ""}
+            ${targetCount ? `<span class="ac-badge target" title="包含可量化、预授权区间内可调目标">可调目标 ×${targetCount}</span>` : ""}
             ${item.uiRelated ? `<span class="req-ui-tag">UI / 可读性</span>` : ""}
             ${prio}
+            ${item.reqId ? `<span class="ac-id-code">${esc(item.reqId)}</span>` : ""}
           </div>
           <h4>${esc(item.title)}</h4>
         </div>
@@ -2759,7 +3284,7 @@
         <p class="req-lead">${esc(lead)}</p>
         ${
           hasDetail
-            ? `<details class="opinion-more"><summary>展开完整要求${item.acceptance.length ? `与 ${item.acceptance.length} 条验收标准` : ""}</summary><div class="opinion-more-body req-detail-body">${detailBody}</div></details>`
+            ? `<details class="opinion-more"><summary>展开完整要求${item.acceptanceRaw.length ? `与 ${item.acceptanceRaw.length} 条验收标准` : ""}</summary><div class="opinion-more-body req-detail-body">${detailBody}</div></details>`
             : ""
         }
       </article>
@@ -2772,16 +3297,36 @@
       toast("详细设计还没生成，暂时没有具体要求可看", "");
       return;
     }
-    const counts = { all: items.length, ui: items.filter((i) => i.uiRelated).length };
+    const counts = {
+      all: items.length,
+      ui: items.filter((i) => i.uiRelated).length,
+      copy: items.filter((i) => i.isCopywriting).length,
+      target: items.filter((i) => i.hasTarget).length,
+      advisory: items.filter((i) => i.hasAdvisory).length,
+    };
     REQ_DISCIPLINES.forEach((d) => {
       counts[d] = items.filter((i) => i.disc === d).length;
     });
+    const acTotals = items.reduce(
+      (acc, it) => {
+        (it.acceptanceParsed || []).forEach((p) => {
+          if (p.strength === "TARGET") acc.target += 1;
+          else if (p.strength === "ADVISORY") acc.advisory += 1;
+          else acc.hard += 1;
+        });
+        return acc;
+      },
+      { hard: 0, target: 0, advisory: 0 }
+    );
     let activeFilter = initialFilter;
     let query = "";
     const chips = [
       { key: "all", label: `全部 ${counts.all}` },
       ...REQ_DISCIPLINES.map((d) => ({ key: d, label: `${DISC_ZH[d]} ${counts[d]}` })),
+      ...(counts.copy ? [{ key: "copy", label: `文案与对白 ${counts.copy}` }] : []),
       { key: "ui", label: `UI / 可读性 ${counts.ui}` },
+      ...(counts.target ? [{ key: "target", label: `含可调目标 ${counts.target}` }] : []),
+      ...(counts.advisory ? [{ key: "advisory", label: `含打磨建议 ${counts.advisory}` }] : []),
     ];
     const echoFor = (disc) => {
       const tbl = state.session?.step3?.reduced_requirements?.[disc] || {};
@@ -2804,8 +3349,13 @@
     };
     openModal(
       "具体要求清单",
-      `四张纯需求表 · 共 ${items.length} 条；这些是各部门接下来会照着做的具体标准，可按部门、关键词或 UI / 可读性筛选。`,
+      `四张纯需求表 · 共 ${items.length} 条；验收意图已按硬底线 / 可调目标 / 打磨建议分层标注。`,
       `
+        <div class="ac-summary-strip">
+          <span class="ac-badge hard">硬底线 HARD · ${acTotals.hard}</span>
+          <span class="ac-badge target">可调目标 TARGET · ${acTotals.target}</span>
+          <span class="ac-badge advisory">打磨建议 ADVISORY · ${acTotals.advisory}</span>
+        </div>
         <div class="req-toolbar">
           <div class="req-filter-chips" id="req-filter-chips">
             ${chips
@@ -2815,7 +3365,7 @@
               )
               .join("")}
           </div>
-          <input id="req-search" class="input" placeholder="搜关键词，例如：前摇读条、朱红、对白、结算、覆盖层……" autocomplete="off" />
+          <input id="req-search" class="input" placeholder="搜关键词，例如：前摇读条、朱红、对白、结算、TARGET……" autocomplete="off" />
         </div>
         <div id="req-echo-slot"></div>
         <div class="panel-hint" id="req-count"></div>
@@ -2834,17 +3384,28 @@
         .filter(Boolean);
       const filtered = items.filter((it) => {
         if (activeFilter === "ui" && !it.uiRelated) return false;
-        if (activeFilter !== "all" && activeFilter !== "ui" && it.disc !== activeFilter) return false;
+        else if (activeFilter === "copy" && !it.isCopywriting) return false;
+        else if (activeFilter === "target" && !it.hasTarget) return false;
+        else if (activeFilter === "advisory" && !it.hasAdvisory) return false;
+        else if (REQ_DISCIPLINES.includes(activeFilter) && it.disc !== activeFilter) return false;
         if (queries.length && !queries.every((q) => it.searchBlob.includes(q))) return false;
         return true;
       });
       if (echoSlot) {
-        echoSlot.innerHTML = activeFilter !== "all" && activeFilter !== "ui" ? echoFor(activeFilter) : "";
+        echoSlot.innerHTML = REQ_DISCIPLINES.includes(activeFilter) ? echoFor(activeFilter) : "";
       }
       if (countEl) {
-        countEl.textContent = `当前显示 ${filtered.length} / ${items.length} 条${
-          activeFilter === "ui" ? " · 只保留界面、读条、批注、对白与提示文案相关要求" : ""
-        }`;
+        const filterNote =
+          activeFilter === "ui"
+            ? " · 只保留界面、读条、批注、对白与提示文案相关要求"
+            : activeFilter === "copy"
+              ? " · 仅显示角色名册、场景旁白、角色对白与界面文案"
+              : activeFilter === "target"
+                ? " · 仅显示含 L1 预授权可调数值目标（TARGET）的要求"
+                : activeFilter === "advisory"
+                  ? " · 仅显示含可裁剪打磨建议（ADVISORY）的要求"
+                  : "";
+        countEl.textContent = `当前显示 ${filtered.length} / ${items.length} 条${filterNote}`;
       }
       if (listEl) {
         listEl.innerHTML = filtered.length
@@ -2872,6 +3433,112 @@
     draw();
   }
 
+  /* ---------------- 文案与角色名册专用弹层（NAR-COPY-GUIDE + NAR-COPY-*） ---------------- */
+  function openCopywritingModal() {
+    const pack = collectCopywritingPack(state.session);
+    if (!pack.totalCount) {
+      toast("当前方案尚未生成玩家可见文案包（完成详细设计后自动产出）", "");
+      return;
+    }
+    const guideHtml = pack.guide
+      ? `
+        <div class="copy-guide-card">
+          <div class="opinion-kicker">整体文案基调（${esc(pack.guide.item?.req_id || "NAR-COPY-GUIDE")}）</div>
+          <div class="copy-guide-text">${esc(pack.guide.styleGuide || "短促、克制、有画面感的中文，口吻统一。")}</div>
+          ${pack.guide.usageNote ? `<div class="panel-hint" style="margin-top:6px;">${esc(pack.guide.usageNote)}</div>` : ""}
+        </div>
+        ${
+          pack.guide.characters.length
+            ? `
+              <div class="opinion-kicker" style="margin-bottom:8px;">全局角色名册（${pack.guide.characters.length} 位）</div>
+              <div class="copy-char-grid">
+                ${pack.guide.characters
+                  .map(
+                    (c) => `
+                      <div class="copy-char-card">
+                        <div class="copy-char-head">
+                          <strong>${esc(c.name)}</strong>
+                          <span class="copy-char-role">${esc(c.role)}</span>
+                        </div>
+                        <div class="copy-char-voice">${esc(c.voice || "口吻与全局基调一致")}</div>
+                      </div>`
+                  )
+                  .join("")}
+              </div>
+            `
+            : ""
+        }
+      `
+      : "";
+
+    const scenesHtml = pack.scenes.length
+      ? `
+        <div class="opinion-kicker" style="margin-bottom:8px;">逐场景玩家可见台词与界面文案（${pack.scenes.length} 个场景）</div>
+        <div class="copy-scene-list">
+          ${pack.scenes
+            .map(
+              (sc) => `
+                <article class="copy-scene-card">
+                  <div class="copy-scene-head">
+                    <h4>✦ ${esc(sc.heading || sc.title)}</h4>
+                    <span class="ac-id-code">${esc(sc.req_id)}</span>
+                  </div>
+                  ${sc.narration ? `<div class="copy-narration"><span class="opinion-kicker" style="display:block; margin-bottom:3px;">开场简报 / 旁白</span>${esc(sc.narration)}</div>` : ""}
+                  ${
+                    sc.dialogue.length
+                      ? `
+                        <div>
+                          <div class="opinion-kicker" style="margin-bottom:5px;">角色对白（${sc.dialogue.length} 句）</div>
+                          <div class="copy-dialogue-list">
+                            ${sc.dialogue
+                              .map(
+                                (d) =>
+                                  `<div class="copy-dialogue-line"><span class="copy-speaker">${esc(d.speaker)}</span><span>「${esc(d.line)}」</span></div>`
+                              )
+                              .join("")}
+                          </div>
+                        </div>
+                      `
+                      : `<div class="panel-hint">本场以旁白与界面文案承担表达，不设长对白。</div>`
+                  }
+                  ${
+                    sc.uiCopy.length
+                      ? `
+                        <div>
+                          <div class="opinion-kicker" style="margin-bottom:5px;">界面与提示文案（${sc.uiCopy.length} 处）</div>
+                          <div class="copy-ui-grid">
+                            ${sc.uiCopy
+                              .map(
+                                (u) =>
+                                  `<div class="copy-ui-item"><span class="copy-ui-where">${esc(u.where)}</span><span class="copy-ui-text">${esc(u.text)}</span></div>`
+                              )
+                              .join("")}
+                          </div>
+                        </div>
+                      `
+                      : ""
+                  }
+                  ${sc.toneHint ? `<div class="panel-hint">口吻提示：${esc(sc.toneHint)}</div>` : ""}
+                  ${
+                    sc.acceptance_criteria.length
+                      ? `<details class="opinion-more"><summary>查看本场文案验收标准（${sc.acceptance_criteria.length} 条）</summary><div class="opinion-more-body">${renderAcceptanceCriteriaList(sc.acceptance_criteria)}</div></details>`
+                      : ""
+                  }
+                </article>`
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+    openModal(
+      "文案与角色名册",
+      `玩家进入游戏后会直接看到的中文台词、角色名与界面文字（共 ${pack.guide?.characters.length || 0} 位角色 · ${pack.scenes.length} 个场景）`,
+      `${guideHtml}${scenesHtml}`,
+      { wide: true }
+    );
+  }
+
   /* ---------------- Step 3 · 展开设计 ---------------- */
   function renderStep3(container) {
     const s = state.session;
@@ -2896,8 +3563,12 @@
               <h2>展开详细设计</h2>
               <span class="stage-tag">${skel.systems.length} 个核心系统 · ${skel.world_regions.reduce((a, r) => a + r.leaves.length, 0)} 个关键场景</span>
             </div>
-            <button class="primary-btn" id="btn-run-step3">生成详细设计 →</button>
+            <div class="stage-bar-tools">
+              <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图">看白板设计图</button>
+              <button class="primary-btn" id="btn-run-step3">生成详细设计 →</button>
+            </div>
           </div>
+          ${openNotesRibbonHtml(s, "生成详细设计与文案包时会优先落实你的发言")}
           <div class="game-card gold-card outline-preview-card">
             <div class="outline-cols">
               <div class="outline-group">
@@ -2976,9 +3647,48 @@
     const echoCards = ["system", "narrative", "art", "audio"]
       .map((d) => {
         const ec = s3.understanding_echoes[d];
-        return ec ? `<article class="game-card echo-play-card"><h4>${DISC_SUIT[d]} ${DISC_ZH[d]}</h4><p>${esc(humanizeText(ec.summary))}</p></article>` : "";
+        if (!ec) return "";
+        const anti = Array.isArray(ec.anti_examples) ? ec.anti_examples.filter(Boolean) : [];
+        return `
+          <article class="game-card echo-play-card">
+            <h4>${DISC_SUIT[d]} ${DISC_ZH[d]}</h4>
+            <p>${esc(humanizeText(ec.summary))}</p>
+            ${
+              anti.length
+                ? `<details class="opinion-more" style="margin-top:8px;"><summary>不要做成什么样（${anti.length}）</summary><div class="opinion-more-body">${anti
+                    .map((x) => `• ${esc(humanizeText(x))}`)
+                    .join("<br/>")}</div></details>`
+                : ""
+            }
+          </article>`;
       })
       .join("");
+
+    const copyPack = collectCopywritingPack(s);
+    const matrixRules = Array.isArray(s3.system_interaction_matrix) ? s3.system_interaction_matrix : [];
+    const matrixHtml = matrixRules.length
+      ? `
+        <div>
+          <div class="section-label-row">
+            <h3>跨系统并发仲裁矩阵（${matrixRules.length} 条）</h3>
+            <span class="panel-hint">多套玩法同帧触发时的先后结算与冲突裁决规则</span>
+          </div>
+          <div class="matrix-grid">
+            ${matrixRules
+              .map((m) => {
+                const pairLabels = (m.pair || []).map((id) => targetLabel(id));
+                return `
+                  <article class="matrix-card">
+                    <div class="matrix-pair">${pairLabels.map((x) => `<span>${esc(x)}</span>`).join("<span>⇄</span>")}</div>
+                    <div class="matrix-detail"><strong>并发时机：</strong>${esc(humanizeText(m.concurrent_trigger))}</div>
+                    <div class="matrix-detail"><strong>裁决规则：</strong>${esc(humanizeText(m.resolution_rule))}</div>
+                  </article>`;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
 
     container.innerHTML = `
       <div class="table-section">
@@ -2989,12 +3699,15 @@
           </div>
           <div class="stage-bar-tools">
             <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图">看白板设计图</button>
+            ${copyPack.totalCount ? `<button class="quiet-btn gold-outline" id="btn-view-copywriting" title="查看全局角色名册、场景旁白、角色对白与界面文案">文案与角色名册（${copyPack.scenes.length} 场）</button>` : ""}
             <button class="quiet-btn gold-outline" id="btn-view-requirements">具体要求（${requirementTotalCount(s)} 条）</button>
             <button class="quiet-btn" id="btn-preview-gdd">预览策划案</button>
             <button class="primary-btn" id="btn-run-step4">质量体检 →</button>
           </div>
         </div>
+        ${openNotesRibbonHtml(s, "可在质量体检或下一版修订中参考你的发言")}
         <div class="deck-spread-row">${sysCards}${worldCards}</div>
+        ${matrixHtml}
         <div>
           <div class="section-label-row">
             <h3>四部门对齐摘要</h3>
@@ -3009,13 +3722,25 @@
       el.onclick = () => {
         playTone("pick");
         const sf = s3.system_fills[el.dataset.inspectSys];
+        const sd = sf.system_deliverable || {};
+        const acHtml = renderAcceptanceCriteriaList(sd.acceptance_criteria || []);
+        const commonHtml = (sf.common_deliverables || []).length
+          ? `<div class="kv-card"><div class="k">附带跨部门共用要求（${sf.common_deliverables.length} 项）</div><div class="v">${sf.common_deliverables
+              .map((cd) => `• <b>[${esc(DISC_ZH[cd.discipline] || cd.discipline)}]</b> ${esc(humanizeText(cd.title))} <span class="ac-id-code">${esc(cd.req_id)}</span>`)
+              .join("<br/>")}</div></div>`
+          : "";
         openModal(
-          sf.system_deliverable.title,
-          "核心系统 · 详细规则",
+          sd.title || sf.sys_id,
+          `核心系统 · ${sf.sys_id} (${sf.gdd_id})`,
           `
-            <div class="kv-card"><div class="k">玩法规则拆解</div><div class="v">何时触发：${esc(humanizeText(sf.entry_trigger))}<br/>核心规则：${esc(humanizeText(sf.core_rules))}<br/>成功条件：${esc(humanizeText(sf.win_exit))}<br/>失败后果：${esc(humanizeText(sf.fail_exit))}<br/>验收标准：${esc(humanizeText(sf.acceptance_oracle))}</div></div>
+            <div class="kv-card"><div class="k">玩法规则拆解</div><div class="v"><b>何时触发：</b>${esc(humanizeText(sf.entry_trigger))}<br/><b>核心规则：</b>${esc(humanizeText(sf.core_rules))}<br/><b>成功条件：</b>${esc(humanizeText(sf.win_exit))}<br/><b>失败后果：</b>${esc(humanizeText(sf.fail_exit))}<br/><b>体验意图：</b>${esc(humanizeText(sf.experience_intent || "-"))}<br/><b>验收口径：</b>${esc(humanizeText(sf.acceptance_oracle))}</div></div>
             ${sf.anchor_polish_note ? `<div class="kv-card" style="border-color:var(--gold-border-soft)"><div class="k" style="color:var(--gold)">★ 重点体验打磨说明</div><div class="v">${esc(humanizeText(sf.anchor_polish_note))}</div></div>` : ""}
-          `
+            ${(sd.business_rules || []).length ? `<div class="kv-card"><div class="k">系统细则（${sd.business_rules.length} 条）</div><div class="v">${sd.business_rules.map((r) => `• ${esc(humanizeText(r))}`).join("<br/>")}</div></div>` : ""}
+            ${(sd.edge_cases || []).length ? `<div class="kv-card"><div class="k">边界情况</div><div class="v">${sd.edge_cases.map((r) => `• ${esc(humanizeText(r))}`).join("<br/>")}</div></div>` : ""}
+            ${acHtml ? `<div class="kv-card"><div class="k">验收标准与强度分级</div><div class="v">${acHtml}</div></div>` : ""}
+            ${commonHtml}
+          `,
+          { wide: true }
         );
       };
     });
@@ -3023,18 +3748,74 @@
       el.onclick = () => {
         playTone("pick");
         const wf = s3.world_fills[el.dataset.inspectWorld];
+        const copyDeliv = (wf.deliverables || []).find((d) => String(d.req_id || "").startsWith("NAR-COPY-"));
+        const parsedCopy = copyDeliv ? parseCopywritingSceneSpec(copyDeliv.deliverable_spec) : null;
+        const copyPreviewHtml = parsedCopy
+          ? `
+            <div class="kv-card" style="border-color:var(--gold-border-soft);">
+              <div class="k" style="color:var(--gold);">✦ 本场玩家可见文案（${esc(copyDeliv.req_id)}）</div>
+              <div class="v">
+                ${parsedCopy.narration ? `<div class="copy-narration" style="margin-bottom:8px;">${esc(parsedCopy.narration)}</div>` : ""}
+                ${
+                  parsedCopy.dialogue.length
+                    ? `<div class="copy-dialogue-list" style="margin-bottom:8px;">${parsedCopy.dialogue
+                        .map((d) => `<div class="copy-dialogue-line"><span class="copy-speaker">${esc(d.speaker)}</span><span>「${esc(d.line)}」</span></div>`)
+                        .join("")}</div>`
+                    : ""
+                }
+                ${
+                  parsedCopy.uiCopy.length
+                    ? `<div class="copy-ui-grid">${parsedCopy.uiCopy
+                        .map((u) => `<div class="copy-ui-item"><span class="copy-ui-where">${esc(u.where)}</span><span class="copy-ui-text">${esc(u.text)}</span></div>`)
+                        .join("")}</div>`
+                    : ""
+                }
+              </div>
+            </div>
+          `
+          : "";
+        const skippedEntries = Object.entries(wf.skipped_disciplines || {});
+        const skippedHtml = skippedEntries.length
+          ? `<div class="kv-card"><div class="k">本场按需跳过工种</div><div class="v">${skippedEntries
+              .map(([d, reason]) => `• <b>${esc(DISC_ZH[d] || d)}</b>：${esc(humanizeText(reason))}`)
+              .join("<br/>")}</div></div>`
+          : "";
+        const otherDeliverables = (wf.deliverables || []).filter((d) => d !== copyDeliv);
+        const delivHtml = otherDeliverables.length
+          ? otherDeliverables
+              .map((d) => {
+                const acHtml = renderAcceptanceCriteriaList(d.acceptance_criteria || []);
+                return `
+                  <div class="kv-card">
+                    <div class="k">${DISC_SUIT[d.discipline] || "✦"} ${esc(DISC_ZH[d.discipline] || d.discipline)} · ${esc(humanizeText(d.title))} <span class="ac-id-code">${esc(d.req_id)}</span></div>
+                    <div class="v">${esc(shortText(humanizeText(d.deliverable_spec || ""), 220))}</div>
+                    ${acHtml ? `<details class="opinion-more" style="margin-top:6px;"><summary>验收标准（${(d.acceptance_criteria || []).length} 条）</summary><div class="opinion-more-body">${acHtml}</div></details>` : ""}
+                  </div>`;
+              })
+              .join("")
+          : "";
         openModal(
           `关键场景 · ${sceneTitleMap[wf.scene_id] || wf.scene_id}`,
           `关联系统：${requirementScopeLabels({ treePath: wf.tree_path, linkedGddRef: (wf.linked_gdd_refs || [])[0] || "" }).join("、") || "按场景需要"}`,
           `
             <div class="kv-card"><div class="k">场景情绪节奏</div><div class="v">${wf.emotion_beats.map((b) => esc(humanizeText(b))).join("<br/>")}</div></div>
-            <div class="kv-card"><div class="k">涉及的制作清单（${wf.deliverables.length} 项）</div><div class="v">${wf.deliverables.map((d) => `• ${esc(d.title)}`).join("<br/>")}</div></div>
-          `
+            ${copyPreviewHtml}
+            ${delivHtml}
+            ${skippedHtml}
+          `,
+          { wide: true }
         );
       };
     });
+    const copyBtn = $("btn-view-copywriting");
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        playTone("pick");
+        openCopywritingModal();
+      };
+    }
     $("btn-preview-gdd").onclick = () =>
-      openModal("完整策划案预览", "完整的玩法、剧情与视听方案总览", `<pre class="code-block">${esc(s3.reduced_master_gdd_md)}</pre>`);
+      openModal("完整策划案预览", "完整的玩法、剧情与视听方案总览", `<pre class="code-block">${esc(s3.reduced_master_gdd_md)}</pre>`, { wide: true });
     $("btn-view-requirements").onclick = () => {
       playTone("pick");
       openRequirementsModal("all");
@@ -3061,11 +3842,152 @@
     };
   }
 
-  /* ---------------- Step 4 · 质量体检 ---------------- */
+  /* ---------------- Step 4 · 质量体检（含轮次历史、熔断续修与单节点定向修补） ---------------- */
+  const STEP4_MECHANICAL_CODES = new Set([
+    "DUPLICATE_REQ_ID",
+    "CANON_RULE_MISMATCH",
+    "CANON_CONTRADICTS_SEED",
+    "UNDECLARED_STATE_REF",
+    "UNDECLARED_EVENT_REF",
+    "UNDECLARED_CANON_REF",
+    "MISSING_UNDERSTANDING_ECHO",
+  ]);
+  const STEP4_AUTOFIX_MECH_CODES = new Set([
+    "UNDECLARED_STATE_REF",
+    "UNDECLARED_EVENT_REF",
+    "DUPLICATE_REQ_ID",
+    "CANON_RULE_MISMATCH",
+    "CANON_CONTRADICTS_SEED",
+  ]);
+
+  function findStep4PatchTarget(session, treePath) {
+    const p = String(treePath || "").trim();
+    if (!p || !session?.step3) return null;
+    for (const sf of Object.values(session.step3.system_fills || {})) {
+      if (sf.tree_path === p || sf.sys_id === p) return { kind: "system", node: sf, treePath: sf.tree_path };
+    }
+    for (const wf of Object.values(session.step3.world_fills || {})) {
+      if (wf.tree_path === p || wf.scene_id === p) return { kind: "world", node: wf, treePath: wf.tree_path };
+    }
+    return null;
+  }
+
+  function openStep4PatchModal(treePath, issue) {
+    const s = state.session;
+    const hit = findStep4PatchTarget(s, treePath);
+    if (!hit) {
+      toast("该问题对应的节点不支持单节点定向补丁，可使用自动修复或在下一版修订。", "");
+      return;
+    }
+    const isSys = hit.kind === "system";
+    const node = hit.node;
+    const formHtml = isSys
+      ? `
+        <div class="patch-form-grid">
+          <div class="field"><label>何时触发 (entry_trigger)</label><textarea id="patch-entry_trigger" class="input" rows="2">${esc(node.entry_trigger || "")}</textarea></div>
+          <div class="field"><label>核心规则 (core_rules)</label><textarea id="patch-core_rules" class="input" rows="3">${esc(node.core_rules || "")}</textarea></div>
+          <div class="field"><label>成功条件 (win_exit)</label><textarea id="patch-win_exit" class="input" rows="2">${esc(node.win_exit || "")}</textarea></div>
+          <div class="field"><label>失败后果 (fail_exit)</label><textarea id="patch-fail_exit" class="input" rows="2">${esc(node.fail_exit || "")}</textarea></div>
+          <div class="field"><label>体验意图 (experience_intent)</label><textarea id="patch-experience_intent" class="input" rows="2">${esc(node.experience_intent || "")}</textarea></div>
+          <div class="field"><label>验收口径 (acceptance_oracle)</label><textarea id="patch-acceptance_oracle" class="input" rows="2">${esc(node.acceptance_oracle || "")}</textarea></div>
+          <div class="field"><label>重点打磨说明 (anchor_polish_note)</label><textarea id="patch-anchor_polish_note" class="input" rows="2">${esc(node.anchor_polish_note || "")}</textarea></div>
+        </div>
+      `
+      : `
+        <div class="patch-form-grid">
+          <div class="field">
+            <label>场景情绪节拍（每行 1 拍）</label>
+            <textarea id="patch-emotion_beats" class="input" rows="6">${esc((node.emotion_beats || []).join("\n"))}</textarea>
+          </div>
+        </div>
+      `;
+
+    openModal(
+      `定向修补节点 · ${targetLabel(hit.treePath)}`,
+      `修改后将消耗 1 轮定向补丁并自动重新装配与体检（路径：${hit.treePath}）`,
+      `
+        ${
+          issue
+            ? `<div class="kv-card" style="border-color:rgba(207,160,88,0.4);"><div class="k" style="color:var(--warn);">对应体检问题</div><div class="v">${esc(humanizeText(issue.message))}${issue.suggested_fix ? `<br/><b>建议：</b>${esc(humanizeText(issue.suggested_fix))}` : ""}</div></div>`
+            : ""
+        }
+        ${formHtml}
+        <div class="form-footer">
+          <span class="panel-hint">仅提交发生改动的字段；自动重跑 Tree Reduce 与 Step 4 体检。</span>
+          <button class="primary-btn" id="btn-submit-step4-patch">应用定向修补并重检 →</button>
+        </div>
+      `,
+      { wide: true }
+    );
+
+    const submitBtn = $("btn-submit-step4-patch");
+    if (submitBtn) {
+      submitBtn.onclick = async () => {
+        const updates = {};
+        if (isSys) {
+          ["entry_trigger", "core_rules", "win_exit", "fail_exit", "experience_intent", "acceptance_oracle", "anchor_polish_note"].forEach((k) => {
+            const val = ($("patch-" + k)?.value ?? "").trim();
+            if (val !== String(node[k] || "").trim()) updates[k] = val;
+          });
+        } else {
+          const beats = ($("patch-emotion_beats")?.value || "")
+            .split(/\r?\n/)
+            .map((x) => x.trim())
+            .filter(Boolean);
+          if (JSON.stringify(beats) !== JSON.stringify(node.emotion_beats || [])) {
+            updates.emotion_beats = beats;
+          }
+        }
+        if (!Object.keys(updates).length) {
+          toast("还没有修改任何字段内容", "");
+          return;
+        }
+        submitBtn.disabled = true;
+        submitBtn.textContent = "正在修补并重检…";
+        playTone("fuse");
+        try {
+          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step4/patch`, {
+            tree_path: hit.treePath,
+            field_updates: updates,
+          });
+          closeModal();
+          applySessionPayload(data, { autoFollowStage: false });
+          state.viewStep = "step4";
+          renderAll();
+          toast(data.audit_report?.passed ? "定向修补成功，已通过全部体检项" : "定向修补已完成，请查看最新体检结果", "ok");
+        } catch (err) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "应用定向修补并重检 →";
+          toast(err.message, "err");
+        }
+      };
+    }
+  }
+
   function renderStep4(container) {
     const s = state.session;
-    const report = s.step4_reports.length ? s.step4_reports[s.step4_reports.length - 1] : null;
-    if (!report) return renderStep3(container);
+    const reports = s.step4_reports || [];
+    if (!reports.length) return renderStep3(container);
+    const latestIdx = reports.length - 1;
+    const viewIdx =
+      state.step4SelectedRoundIdx !== null && state.step4SelectedRoundIdx >= 0 && state.step4SelectedRoundIdx <= latestIdx
+        ? state.step4SelectedRoundIdx
+        : latestIdx;
+    const report = reports[viewIdx];
+    const latestReport = reports[latestIdx];
+    const maxRounds = Number(state.meta?.policy?.max_step4_patch_rounds || 2);
+    const hardCap = maxRounds + 3;
+    const patchRounds = Number(s.step4_patch_rounds || 0);
+
+    const isIssueFixable = (iss) =>
+      STEP4_AUTOFIX_MECH_CODES.has(iss.code) ||
+      (!STEP4_MECHANICAL_CODES.has(iss.code) && Boolean(String(iss.suggested_fix || "").trim()));
+    const hasFixableIssues = (latestReport.issues || []).some(isIssueFixable);
+    const canProceedStep5 = Boolean(latestReport.passed || latestReport.fuse_tripped_for_human);
+    const canAutoFix =
+      !latestReport.passed &&
+      (!latestReport.fuse_tripped_for_human || (hasFixableIssues && patchRounds < hardCap));
+    const canManualPatch = patchRounds < maxRounds;
 
     const checkLabels = {
       five_slots_complete: "系统规则完整",
@@ -3083,16 +4005,49 @@
       .map(([k, label]) => `<div class="game-card audit-seal-card"><span>${label}</span><span class="status-dot ${report.mechanical_checks[k] ? "ok" : "danger"}"></span></div>`)
       .join("");
 
+    const roundBarHtml =
+      reports.length > 1
+        ? `
+          <div class="audit-round-bar" aria-label="体检轮次记录">
+            <span class="panel-hint">体检记录：</span>
+            ${reports
+              .map(
+                (r, idx) =>
+                  `<button type="button" class="audit-round-pill${idx === viewIdx ? " active" : ""}" data-s4-round="${idx}">第 ${r.round_index || idx + 1} 轮${idx === latestIdx ? "（最新）" : ""} · ${r.passed ? "通过" : `${(r.issues || []).length} 待修`}</button>`
+              )
+              .join("")}
+          </div>
+        `
+        : "";
+
+    const fuseBannerHtml =
+      latestReport.fuse_tripped_for_human && !latestReport.passed
+        ? `
+          <div class="audit-fuse-banner">
+            <div>
+              <strong>⚠ 已触发自动修补熔断（已修补 ${patchRounds} 轮）</strong>
+              <div>${
+                canAutoFix
+                  ? `检测到仍有可自动修补项（符号补齐/语义改写），可继续使用扩展自动修补（上限 ${hardCap} 轮），或直接进入 Step 5 由你人工裁决与符号豁免签批。`
+                  : "已达修补上限，请进入 Step 5 审阅遗留项，由你人工决定定稿或显式签批豁免。"
+              }</div>
+            </div>
+          </div>
+        `
+        : "";
+
     const issuesHtml = (report.issues || []).length
       ? `
         <div class="audit-issues-list">
           ${report.issues
-            .map((iss) => {
+            .map((iss, idx) => {
               const msgFull = humanizeText(iss.message);
-              const msgShort = shortText(msgFull, 96);
+              const msgShort = shortText(msgFull, 110);
               const fixFull = humanizeText(iss.suggested_fix);
-              const fixShort = shortText(fixFull, 96);
+              const fixShort = shortText(fixFull, 110);
               const hasMore = msgFull !== msgShort || fixFull !== fixShort;
+              const isMech = iss.layer === "4A_MECHANICAL";
+              const patchTarget = viewIdx === latestIdx ? findStep4PatchTarget(s, iss.target_tree_path) : null;
               const more = hasMore
                 ? `
                   <details class="opinion-more">
@@ -3111,10 +4066,22 @@
                     <span class="opinion-role">${esc(targetLabel(iss.target_tree_path || "整体方案"))}</span>
                     <span class="sev-pill ${iss.severity === "BLOCKING" ? "hard" : "soft"}">${iss.severity === "BLOCKING" ? "需修复" : "建议优化"}</span>
                   </div>
+                  <div class="issue-meta-row">
+                    <span class="issue-layer-tag ${isMech ? "mech" : "exp"}">${isMech ? "4A 机械检查" : "4B 体验体检"}</span>
+                    ${iss.code ? `<span class="ac-id-code">${esc(iss.code)}</span>` : ""}
+                    ${iss.symbol ? `<span class="issue-symbol-code" title="自动修复可补齐声明，或在 Step 5 由导演显式签批豁免">缺失符号：${esc(iss.symbol)}</span>` : ""}
+                  </div>
                   <div class="opinion-kicker" style="margin-top:8px;">哪里不对</div>
                   <div class="opinion-body">${esc(msgShort)}</div>
                   ${fixFull ? `<div class="opinion-block opinion-fix" style="margin-top:8px;"><div class="opinion-kicker">建议怎么改</div><div class="opinion-fix-text">${esc(fixShort)}</div></div>` : ""}
                   ${more}
+                  ${
+                    patchTarget
+                      ? `<div class="audit-issue-foot">
+                          <button type="button" class="quiet-btn btn-xs" data-patch-idx="${idx}" ${canManualPatch ? "" : `disabled title="已达定向补丁上限（${maxRounds} 轮），请使用扩展自动修复或移步 Step 5 人工裁决"`}>✎ 定向修补该节点</button>
+                        </div>`
+                      : ""
+                  }
                 </article>
               `;
             })
@@ -3123,35 +4090,65 @@
       `
       : "";
 
-    const canProceedStep5 = Boolean(report.passed || report.fuse_tripped_for_human);
+    const autoFixLabel = latestReport.fuse_tripped_for_human
+      ? `✦ 继续扩展自动修复 (${patchRounds}/${hardCap})`
+      : "✦ 一键自动修复并重检";
 
     container.innerHTML = `
-      <div class="table-section" style="max-width:880px;">
+      <div class="table-section" style="max-width:920px;">
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>质量体检</h2>
-            <span class="stage-tag">${report.passed ? "9/9 项全部通过" : `${report.issues.length} 项待修`} · 前5分钟新概念 ${report.first_5min_new_concepts}/3</span>
+            <span class="stage-tag">${report.passed ? "9/9 项全部通过" : `${report.issues.length} 项待修`} · 前5分钟新概念 ${report.first_5min_new_concepts}/3 · 重点模块 ${report.anchor_module_count ?? 0}/2 · 已修补 ${patchRounds} 轮</span>
           </div>
           <div class="stage-bar-tools">
+            <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图">看白板设计图</button>
+            <button class="quiet-btn" id="btn-step4-requirements">具体要求</button>
             <button class="ghost-btn" id="btn-re-audit">重检</button>
-            ${!canProceedStep5 ? `<button class="primary-btn" id="btn-step4-autofix">✦ 一键自动修复并重检</button>` : ""}
+            ${canAutoFix ? `<button class="primary-btn" id="btn-step4-autofix">${autoFixLabel}</button>` : ""}
             <button class="${canProceedStep5 ? "primary-btn" : "quiet-btn"}" id="btn-goto-step5" ${canProceedStep5 ? "" : "disabled"}>确认定稿 →</button>
           </div>
         </div>
+        ${roundBarHtml}
+        ${fuseBannerHtml}
         <div class="audit-seal-grid">${sealCards}</div>
         <div class="game-card gold-card" style="padding:15px 20px; display:flex; align-items:center; justify-content:space-between; gap:12px;">
-          <span style="font-size:13.5px; color:var(--text-sub);">${esc(shortText(humanizeText(report.auditor_notes), 160))}</span>
+          <span style="font-size:13.5px; color:var(--text-sub);">${esc(shortText(humanizeText(report.auditor_notes), 180))}</span>
           <span class="sev-pill ${report.passed ? "ok" : "hard"}">${report.passed ? "通过" : `${report.issues.length} 待修`}</span>
         </div>
         ${issuesHtml}
       </div>
     `;
 
+    container.querySelectorAll("[data-s4-round]").forEach((btn) => {
+      btn.onclick = () => {
+        state.step4SelectedRoundIdx = Number(btn.dataset.s4Round);
+        renderStep4(container);
+      };
+    });
+    container.querySelectorAll("[data-patch-idx]").forEach((btn) => {
+      btn.onclick = () => {
+        const iss = (report.issues || [])[Number(btn.dataset.patchIdx)];
+        if (iss) openStep4PatchModal(iss.target_tree_path, iss);
+      };
+    });
+    const reqBtn = $("btn-step4-requirements");
+    if (reqBtn) reqBtn.onclick = () => openRequirementsModal("all");
+
     $("btn-re-audit").onclick = async () => {
-      const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step4/audit`, {});
-      applySessionPayload(data, { autoFollowStage: false });
-      state.viewStep = "step4";
-      renderAll();
+      const btn = $("btn-re-audit");
+      btn.disabled = true;
+      btn.textContent = "重检中…";
+      try {
+        const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step4/audit`, {});
+        applySessionPayload(data, { autoFollowStage: false });
+        state.viewStep = "step4";
+        renderAll();
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "重检";
+        toast(err.message, "err");
+      }
     };
     const autoFixBtn = $("btn-step4-autofix");
     if (autoFixBtn) {
@@ -3167,7 +4164,7 @@
           toast(data.audit_report?.passed ? "已自动修复并通过全部体检项" : "已完成本轮修复，请查看最新体检结果", "ok");
         } catch (err) {
           autoFixBtn.disabled = false;
-          autoFixBtn.textContent = "✦ 一键自动修复并重检";
+          autoFixBtn.textContent = autoFixLabel;
           toast(err.message, "err");
         }
       };
@@ -3176,6 +4173,41 @@
       state.viewStep = "step5";
       renderAll();
     };
+  }
+
+  function renderDiffSummaryCard(diff) {
+    if (!diff || !diff.changes) return "";
+    const ch = diff.changes || {};
+    const added = ch.added_ids || [];
+    const modified = ch.modified_ids || [];
+    const deprecated = ch.deprecated_ids || [];
+    const unchanged = ch.unchanged_ids || [];
+    return `
+      <div class="diff-summary-card">
+        <div class="pitch-head">
+          <div class="pitch-head-left">
+            <span class="ds-badge">版本变更对比 · ${esc(diff.from_version || "")} → ${esc(diff.to_version || "")}</span>
+            ${diff.change_request_id ? `<span class="ac-id-code">${esc(diff.change_request_id)}</span>` : ""}
+          </div>
+          <span class="sev-pill ${diff.global_constraints_changed ? "hard" : "ok"}">${diff.global_constraints_changed ? "全局规则有变动" : "全局规则保持不变"}</span>
+        </div>
+        <div class="diff-chips-row">
+          <span class="diff-chip added">新增 ${added.length}</span>
+          <span class="diff-chip modified">修订 ${modified.length}</span>
+          <span class="diff-chip deprecated">废弃 ${deprecated.length}</span>
+          <span class="diff-chip unchanged">100% 复用 ${unchanged.length}</span>
+        </div>
+        ${
+          modified.length || added.length || deprecated.length
+            ? `<details class="opinion-more"><summary>查看受影响条目明细</summary><div class="opinion-more-body">
+                ${added.length ? `<div><b>新增：</b>${added.map((x) => `<code>${esc(x)}</code>`).join("、")}</div>` : ""}
+                ${modified.length ? `<div style="margin-top:4px;"><b>修订：</b>${modified.map((m) => `<code>${esc(m.req_id || m)}</code>${m.reason ? `（${esc(shortText(humanizeText(m.reason), 80))}）` : ""}`).join("<br/>")}</div>` : ""}
+                ${deprecated.length ? `<div style="margin-top:4px;"><b>废弃：</b>${deprecated.map((x) => `<code>${esc(x)}</code>`).join("、")}</div>` : ""}
+              </div></details>`
+            : ""
+        }
+      </div>
+    `;
   }
 
   /* ---------------- Step 5 · 确认定稿 ---------------- */
@@ -3191,13 +4223,67 @@
     const promiseRaw = String(rev.core_experience_promise || "").trim();
     const promiseFull = promiseRaw && promiseRaw !== String(rev.ten_sec_store_pitch || "").trim() ? humanizeText(promiseRaw) : "";
     const promiseShow = promiseFull ? shortText(promiseFull, 160) : "";
+    const copyPack = collectCopywritingPack(s);
 
     const echoBrief = ["system", "narrative", "art", "audio"]
       .map((d) => {
         const ec = (rev.understanding_echoes || {})[d];
-        return ec ? `<div class="kv-card"><div class="k">${DISC_SUIT[d]} ${DISC_ZH[d]}</div><div class="v">${esc(humanizeText(ec.summary))}</div></div>` : "";
+        if (!ec) return "";
+        const anti = Array.isArray(ec.anti_examples) ? ec.anti_examples.filter(Boolean) : [];
+        return `
+          <div class="kv-card">
+            <div class="k">${DISC_SUIT[d]} ${DISC_ZH[d]}</div>
+            <div class="v">${esc(humanizeText(ec.summary))}</div>
+            ${anti.length ? `<details class="opinion-more" style="margin-top:6px;"><summary>绝不做成（${anti.length}）</summary><div class="opinion-more-body">${anti.map((x) => `• ${esc(humanizeText(x))}`).join("<br/>")}</div></details>` : ""}
+          </div>`;
       })
       .join("");
+
+    const delivCounts = rev.deliverable_counts || {};
+    const hasDelivCounts = REQ_DISCIPLINES.some((d) => Number(delivCounts[d] || 0) > 0);
+    const countsBarHtml = hasDelivCounts
+      ? `
+        <div class="step5-counts-bar" aria-label="四张纯需求表条目统计">
+          ${REQ_DISCIPLINES.map(
+            (d) => `<div class="step5-count-cell"><span>${DISC_SUIT[d]} ${DISC_ZH[d]}</span><strong>${Number(delivCounts[d] || 0)}</strong></div>`
+          ).join("")}
+        </div>
+      `
+      : "";
+
+    const auditIssues = rev.audit_issues || [];
+    const showFuseWaiver = !isFrozen && rev.audit_passed === false && Boolean(rev.audit_fuse_tripped);
+    const waivableSymbolIssues = auditIssues.filter(
+      (i) => i.layer === "4A_MECHANICAL" && i.symbol && i.severity === "BLOCKING"
+    );
+    const waivableSymbols = Array.from(new Set(waivableSymbolIssues.map((i) => i.symbol)));
+    const fuseWaiverHtml = showFuseWaiver
+      ? `
+        <div class="step5-waiver-box">
+          <div class="step5-waiver-title">⚠ 体检熔断待人工裁决（遗留 ${auditIssues.length} 项）</div>
+          <div class="step5-waiver-list">
+            ${auditIssues
+              .slice(0, 6)
+              .map(
+                (i) =>
+                  `<div>• ${i.symbol ? `<code>${esc(i.symbol)}</code> ` : ""}${esc(shortText(humanizeText(i.message), 110))}</div>`
+              )
+              .join("")}
+            ${auditIssues.length > 6 ? `<div class="panel-hint">…… 另有 ${auditIssues.length - 6} 项，可返回 Step 4 查看完整体检清单</div>` : ""}
+          </div>
+          ${
+            waivableSymbols.length
+              ? `
+                <label class="waiver-check-row">
+                  <input type="checkbox" id="signoff-waive-symbols" />
+                  <span>我已审阅上述未声明符号（${waivableSymbols.map((sym) => `<code>${esc(sym)}</code>`).join("、")}），确认显式签批豁免——定稿时将写入 <code>step4_waivers.json</code> 并在备注附 <code>[WAIVE_STEP4_SYMBOLS]</code>。</span>
+                </label>
+              `
+              : `<div class="panel-hint">可返回 Step 4 继续修补，或由你在备注说明后直接人工拍板定稿。</div>`
+          }
+        </div>
+      `
+      : "";
 
     const sparks = (rev.golden_sparks || [])
       .map(
@@ -3215,6 +4301,18 @@
       )
       .join("");
 
+    const normalBacklog = rev.normal_backlog || [];
+    const normalBacklogHtml = normalBacklog.length
+      ? `
+        <details class="opinion-more">
+          <summary>暂不纳入本版的旁路灵感备忘（${normalBacklog.length} 条，仅存档案不进排期）</summary>
+          <div class="opinion-more-body">${normalBacklog.map((b) => `• ${esc(humanizeText(b.text))}`).join("<br/>")}</div>
+        </details>
+      `
+      : "";
+
+    const diffSummaryHtml = renderDiffSummaryCard(s.last_diff_summary);
+
     const actionBarHtml = isFrozen
       ? `
         <div class="signoff-bar" style="justify-content:space-between; flex-wrap:wrap;">
@@ -3229,20 +4327,29 @@
         </div>
       `
       : `
-        <div class="signoff-bar">
-          <input id="signoff-note" class="input" placeholder="定稿备注（可选）" />
+        <div class="signoff-bar" style="flex-wrap:wrap;">
+          <input id="signoff-approver" class="input" value="${esc(s.signoff?.approved_by || "human_director")}" placeholder="签批人" style="max-width:150px;" title="签批人署名（写入 manifest.json 与豁免凭证）" />
+          <input id="signoff-note" class="input" placeholder="定稿备注（可选）" style="flex:1; min-width:200px;" />
           <button class="primary-btn" id="btn-freeze-signoff">✦ 确认定稿并导出</button>
         </div>
       `;
 
+    const shaShort = s.frozen_canonical_sha256 ? s.frozen_canonical_sha256.slice(0, 12) : "";
+
     container.innerHTML = `
-      <div class="table-section" style="max-width:820px;">
+      <div class="table-section" style="max-width:860px;">
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>${isFrozen ? "已定稿导出" : "确认定稿"}</h2>
+            ${
+              isFrozen && shaShort
+                ? `<button type="button" class="sha-pill" id="btn-copy-sha" title="点击复制完整规范化 SHA-256 摘要：${esc(s.frozen_canonical_sha256)}">SHA ${esc(shaShort)}…</button>`
+                : ""
+            }
           </div>
           <div class="stage-bar-tools">
             <button class="quiet-btn" data-open-design-boards title="看当前方案的白板设计图">看白板设计图</button>
+            ${copyPack.totalCount ? `<button class="quiet-btn" id="btn-step5-copywriting">文案与角色名册</button>` : ""}
             <button class="quiet-btn gold-outline" id="btn-step5-requirements">具体要求（${requirementTotalCount(s)} 条）</button>
             <button class="quiet-btn" id="btn-open-adr">决策记录 (${(rev.adr_summaries || []).length})</button>
           </div>
@@ -3251,7 +4358,8 @@
         <div class="game-card gold-card signoff-card">
           <div class="pitch-head">
             <div class="pitch-head-left">
-              <span class="ds-badge">游戏速览</span>
+              <span class="ds-badge">游戏速览 · ${esc(s.spec_version)}</span>
+              ${s.parent_version ? `<span class="panel-hint">继承自 ${esc(s.parent_version)}</span>` : ""}
             </div>
             <div class="pitch-head-right">
               <span class="sev-pill ${alignStatus === "CONFIRMED" ? "ok" : "soft"}">${alignStatus === "CONFIRMED" ? "✓ 信息已对齐" : "待你核对"}</span>
@@ -3259,6 +4367,7 @@
           </div>
           <p class="signoff-pitch">${esc(finalPitchShow)}</p>
           ${promiseShow ? `<p class="pitch-promise"><span class="pitch-promise-label">核心体验</span>${esc(promiseShow)}</p>` : ""}
+          ${rev.commercial_positioning ? `<p class="pitch-promise"><span class="pitch-promise-label">商业定位</span>${esc(shortText(humanizeText(rev.commercial_positioning), 160))}</p>` : ""}
           <div class="pitch-align-bar">
             <span class="pitch-align-question">${
               alignStatus === "CONFIRMED" ? "已确认：这就是你要做的游戏。" : "最后对一下：这是你想做的游戏吗？"
@@ -3267,8 +4376,12 @@
               ${alignStatus !== "CONFIRMED" ? `<button class="quiet-btn gold-outline" id="btn-step5-align-confirm">✓ 对，就是这个</button>` : ""}
             </div>
           </div>
+          ${countsBarHtml}
+          ${diffSummaryHtml}
+          ${fuseWaiverHtml}
           <div class="signoff-echo-grid">${echoBrief}</div>
           ${sparks}
+          ${normalBacklogHtml}
           ${actionBarHtml}
         </div>
       </div>
@@ -3279,6 +4392,24 @@
       playTone("pick");
       openRequirementsModal("all");
     };
+    const s5CopyBtn = $("btn-step5-copywriting");
+    if (s5CopyBtn) {
+      s5CopyBtn.onclick = () => {
+        playTone("pick");
+        openCopywritingModal();
+      };
+    }
+    const copyShaBtn = $("btn-copy-sha");
+    if (copyShaBtn && s.frozen_canonical_sha256) {
+      copyShaBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(s.frozen_canonical_sha256);
+          toast("已复制冻结包 SHA-256 摘要", "ok");
+        } catch (_) {
+          toast(`摘要：${s.frozen_canonical_sha256}`, "");
+        }
+      };
+    }
     const step5AlignBtn = $("btn-step5-align-confirm");
     if (step5AlignBtn) {
       step5AlignBtn.onclick = async () => {
@@ -3318,9 +4449,15 @@
         freezeBtn.disabled = true;
         playTone("stamp");
         try {
+          const approver = ($("signoff-approver")?.value || "").trim() || "human_director";
+          let noteText = ($("signoff-note")?.value || "").trim();
+          const waiveChecked = Boolean($("signoff-waive-symbols")?.checked);
+          if (waiveChecked && !noteText.includes("[WAIVE_STEP4_SYMBOLS]")) {
+            noteText = noteText ? `${noteText} [WAIVE_STEP4_SYMBOLS]` : "[WAIVE_STEP4_SYMBOLS]";
+          }
           const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step5/freeze`, {
-            approved_by: "human_director",
-            note: $("signoff-note").value.trim(),
+            approved_by: approver,
+            note: noteText,
           });
           await refreshProjectsList();
           applySessionPayload(data, { autoFollowStage: true });
@@ -3395,10 +4532,12 @@
     $("drawer-subtitle").textContent = `${s.project_name || s.project_id} · ${s.spec_version}`;
 
     const tabs = [
-      { id: "boundary", label: "背景与筛掉方案" },
+      { id: "boundary", label: "背景与锚点" },
       { id: "tree", label: "设计大纲" },
-      { id: "adr", label: `决策记录 (${s.adr_entries.length})` },
-      { id: "canon", label: `核心设定 (${s.canon_entries.length})` },
+      { id: "adr", label: `决策记录 (${(s.adr_entries || []).length})` },
+      { id: "canon", label: `核心设定 (${(s.canon_entries || []).length})` },
+      { id: "notes", label: `我的发言 (${(s.human_notes || []).length})` },
+      { id: "backlog", label: `灵感与版本 (${(s.backlog_ideas || []).length})` },
     ];
     const tabsEl = $("drawer-tabs");
     tabsEl.innerHTML = "";
@@ -3425,10 +4564,27 @@
       const b = s.boundary || {};
       const ps = activePillarState();
       const dead = ps ? ps.cards.filter((c) => c.destroyed_by_guard) : [];
+      const anchors = b.explicit_anchors || [];
+      const openSlots = b.open_slots_for_step1 || [];
       body.innerHTML = `
         <div class="kv-card"><div class="k">你的原始想法</div><div class="v">${esc(b.seed_idea)}</div></div>
-        <div class="kv-card"><div class="k">项目设定</div><div class="v">规模：${esc(SCOPE_ZH[b.scope_tier] || b.scope_tier)}<br/>优先方向：${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")}<br/>创意方式：${esc(IDEATION_ZH[b.ideation_mode] || b.ideation_mode)}</div></div>
-        ${b.negatives && b.negatives.length ? `<div class="kv-card"><div class="k">你提到的避坑要求</div><div class="v">${b.negatives.map((n) => `• ${esc(n)}`).join("<br/>")}</div></div>` : ""}
+        <div class="kv-card"><div class="k">项目设定</div><div class="v">
+          规模：${esc(SCOPE_ZH[b.scope_tier] || b.scope_tier)}<br/>
+          优先方向：${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")}<br/>
+          叙事浓度：${esc(NARRATIVE_WEIGHT_ZH[b.narrative_weight_tier] || b.narrative_weight_tier || "-")}<br/>
+          创意方式：${esc(IDEATION_ZH[b.ideation_mode] || b.ideation_mode)} · ${b.input_mode === "form" ? "表单模式" : "自然语言模式"}
+          ${b.preferred_engine_plugin ? `<br/>目标引擎插件：<code>${esc(b.preferred_engine_plugin)}</code>` : ""}
+          ${b.reference_or_parent_project ? `<br/>参考/延续项目：${esc(b.reference_or_parent_project)}` : ""}
+        </div></div>
+        ${b.negatives && b.negatives.length ? `<div class="kv-card"><div class="k">你提到的避坑要求（${b.negatives.length}）</div><div class="v">${b.negatives.map((n) => `• ${esc(n)}`).join("<br/>")}</div></div>` : ""}
+        ${
+          anchors.length
+            ? `<div class="kv-card" style="border-color:var(--gold-border-soft);"><div class="k" style="color:var(--gold);">原文提炼的显式锚点（${anchors.length}）</div><div class="v">${anchors
+                .map((a) => `• <b>${esc(humanizeText(a.key))}</b>：${esc(humanizeText(a.value))}${a.source_quote ? `<br/><span style="color:var(--text-muted); font-size:11.5px;">　原文：「${esc(a.source_quote)}」</span>` : ""}`)
+                .join("<br/>")}</div></div>`
+            : ""
+        }
+        ${openSlots.length ? `<div class="kv-card"><div class="k">留给 Step 1 自由发挥的开放槽位</div><div class="v">${openSlots.map((sl) => `• ${esc(humanizeText(sl))}`).join("<br/>")}</div></div>` : ""}
         <div class="kv-card"><div class="k">系统自动筛掉的不合适方案（${dead.length} 个）</div><div class="v">${
           dead.length ? dead.map((c) => `• 「${esc(c.title)}」${esc(c.screen_note)}`).join("<br/>") : "本轮没有被筛掉的方案"
         }</div></div>
@@ -3439,7 +4595,7 @@
         ? skel.systems
             .map(
               (x) =>
-                `• <b>${esc(x.title || x.name || "未命名系统")}</b>：${esc(
+                `• <b>${esc(x.title || x.name || "未命名系统")}</b> <span class="ac-id-code">${esc(x.sys_id)}</span>：${esc(
                   stripLegacyMergeNote(humanizeText(x.brief_goal || x.summary || x.player_feeling || ""))
                 )}`
             )
@@ -3456,30 +4612,102 @@
             })
             .join("<br/>") || "暂无"
         : "暂无";
+      const pb = skel?.pillar_brief;
+      const pbCard =
+        pb && pb.statements?.length
+          ? `<div class="kv-card" style="border-color:var(--gold-border-soft);"><div class="k" style="color:var(--gold);">开局定调备忘 · ${esc(PILLAR_ZH[pb.pillar] || pb.pillar)}</div><div class="v">${pb.statements.map((st) => `• ${esc(humanizeText(st))}`).join("<br/>")}</div></div>`
+          : "";
+      const root = skel?.root || {};
+      const entitiesCard = (root.shared_entities || []).length
+        ? `<div class="kv-card"><div class="k">共享实体（${root.shared_entities.length}）</div><div class="v">${root.shared_entities
+            .map((e) => `• <b>${esc(e.name || e.entity_id)}</b>${e.role_summary ? `：${esc(humanizeText(e.role_summary))}` : ""}`)
+            .join("<br/>")}</div></div>`
+        : "";
+      const gcCards = [
+        formatGlobalConstraintsBlock("全局玩法规则", root.system_global_constraints),
+        formatGlobalConstraintsBlock("全局叙事规则", root.narrative_global_constraints),
+        formatGlobalConstraintsBlock("全局美术规则", root.art_global_constraints),
+        formatGlobalConstraintsBlock("全局音频规则", root.audio_global_constraints),
+      ].join("");
+      const matrix = s.step3?.system_interaction_matrix || [];
+      const matrixCard = matrix.length
+        ? `<div class="kv-card"><div class="k">跨系统并发仲裁矩阵（${matrix.length}）</div><div class="v">${matrix
+            .map((m) => `• <b>${(m.pair || []).map((x) => esc(targetLabel(x))).join(" ⇄ ")}</b>：${esc(humanizeText(m.concurrent_trigger))} → ${esc(humanizeText(m.resolution_rule))}`)
+            .join("<br/>")}</div></div>`
+        : "";
       body.innerHTML = skel
         ? `
-          <div class="kv-card"><div class="k">大纲版本 ${esc(skel.version)}</div><div class="v">核心系统 ${skel.systems.length} 个 · 场景区域 ${skel.world_regions.length} 个</div></div>
+          <div class="kv-card"><div class="k">大纲版本 ${esc(skel.version)}</div><div class="v">核心系统 ${skel.systems.length} 个 · 场景区域 ${skel.world_regions.length} 个${root.commercial_positioning ? `<br/>商业定位：${esc(humanizeText(root.commercial_positioning))}` : ""}</div></div>
+          ${pbCard}
           <div class="kv-card"><div class="k">核心系统</div><div class="v">${sysRows}</div></div>
           <div class="kv-card"><div class="k">场景区域</div><div class="v">${regionRows}</div></div>
+          ${entitiesCard}
+          ${gcCards}
+          ${formatSymbolRegistryHtml(skel.symbol_registry)}
+          ${matrixCard}
         `
         : `<div class="panel-hint">选完创意方向后，这里会展示完整的设计大纲。</div>`;
     } else if (tabId === "adr") {
-      body.innerHTML = s.adr_entries.length
+      body.innerHTML = (s.adr_entries || []).length
         ? s.adr_entries
             .map(
               (a, idx) => `
                 <div class="kv-card">
-                  <div class="k">${esc(adrTriggerLabel(a.trigger))} · 决策 ${idx + 1}</div>
-                  <div class="v"><b>最终决定：</b>${esc(humanizeText(a.decision))}<br/><b>为什么这样定：</b>${esc(humanizeText(a.rationale))}</div>
+                  <div class="k">${esc(adrTriggerLabel(a.trigger))} · 决策 ${idx + 1} ${a.status === "SUPERSEDED" ? "(已替代)" : ""}</div>
+                  <div class="v"><b>最终决定：</b>${esc(humanizeText(a.decision))}<br/><b>为什么这样定：</b>${esc(humanizeText(a.rationale))}${
+                (a.impacted_refs || []).length
+                  ? `<div style="margin-top:6px;" class="ds-chips">${a.impacted_refs.map((r) => `<span class="opinion-target-chip">${esc(targetLabel(r))}</span>`).join("")}</div>`
+                  : ""
+              }</div>
                 </div>
               `
             )
             .join("")
         : `<div class="panel-hint">暂无重要决策记录。</div>`;
     } else if (tabId === "canon") {
-      body.innerHTML = s.canon_entries
-        .map((c) => `<div class="kv-card"><div class="k">${esc(c.name)}</div><div class="v">${c.immutable_facts.map((f) => `• ${esc(f)}`).join("<br/>")}</div></div>`)
-        .join("");
+      body.innerHTML = (s.canon_entries || []).length
+        ? s.canon_entries
+            .map(
+              (c) =>
+                `<div class="kv-card"><div class="k">${esc(c.name)}${c.category ? ` · ${esc(c.category)}` : ""}</div><div class="v">${c.immutable_facts.map((f) => `• ${esc(f)}`).join("<br/>")}</div></div>`
+            )
+            .join("")
+        : `<div class="panel-hint">暂无核心世界观设定。</div>`;
+    } else if (tabId === "notes") {
+      body.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <span class="panel-hint">待带入 ${openHumanNotesOf(s).length} 条 · 共 ${(s.human_notes || []).length} 条发言</span>
+          <button type="button" class="quiet-btn btn-xs" id="drawer-add-note">✎ 写一条新发言</button>
+        </div>
+        ${humanNotesHtml(0, "all")}
+      `;
+      const addBtn = $("drawer-add-note");
+      if (addBtn) {
+        addBtn.onclick = () => {
+          closeDrawer();
+          openHumanNotePanelWithTarget("auto");
+        };
+      }
+      body.querySelectorAll("[data-del-note]").forEach((btn) => {
+        btn.onclick = async () => {
+          await deleteHumanNote(btn.dataset.delNote);
+          renderDrawerTab("notes");
+        };
+      });
+    } else if (tabId === "backlog") {
+      const sparks = (s.backlog_ideas || []).filter((b) => b.kind === "GOLDEN_SPARK");
+      const normals = (s.backlog_ideas || []).filter((b) => b.kind !== "GOLDEN_SPARK");
+      body.innerHTML = `
+        ${renderDiffSummaryCard(s.last_diff_summary)}
+        <div class="kv-card" style="border-color:var(--gold-border-soft);"><div class="k" style="color:var(--gold);">★ 超体量高光提案（${sparks.length}）</div><div class="v">${
+          sparks.length
+            ? sparks.map((b) => `• ${b.adopted_by_human ? "<b>[已加入本版]</b> " : ""}${esc(humanizeText(b.text))}${b.scope_cost ? `（${esc(b.scope_cost)}）` : ""}`).join("<br/>")
+            : "暂无高光提案"
+        }</div></div>
+        <div class="kv-card"><div class="k">普通旁路备忘（${normals.length}）</div><div class="v">${
+          normals.length ? normals.map((b) => `• ${esc(humanizeText(b.text))}`).join("<br/>") : "暂无旁路备忘"
+        }</div></div>
+      `;
     }
   }
 
@@ -3497,6 +4725,104 @@
       .join("");
   }
 
+  function hasRfcV2Fields(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    return (
+      obj.schema_version === "change_request/v2" ||
+      Boolean(obj.escalation_context) ||
+      Boolean(obj.capability_boundary) ||
+      (Array.isArray(obj.proven_capabilities) && obj.proven_capabilities.length > 0) ||
+      (Array.isArray(obj.unachievable_or_conflicting) && obj.unachievable_or_conflicting.length > 0) ||
+      (Array.isArray(obj.l2_adjustment_history) && obj.l2_adjustment_history.length > 0) ||
+      (Array.isArray(obj.recommended_l1_options) && obj.recommended_l1_options.length > 0)
+    );
+  }
+
+  function renderRfcV2CapabilityHtml(v2) {
+    if (!hasRfcV2Fields(v2)) return "";
+    const proven = Array.isArray(v2.proven_capabilities) ? v2.proven_capabilities : [];
+    const unachievable = Array.isArray(v2.unachievable_or_conflicting) ? v2.unachievable_or_conflicting : [];
+    const boundary = v2.capability_boundary || {};
+    const works = Array.isArray(boundary.what_works_reliably) ? boundary.what_works_reliably : [];
+    const fails = Array.isArray(boundary.what_fails_reliably) ? boundary.what_fails_reliably : [];
+    const adjHist = Array.isArray(v2.l2_adjustment_history) ? v2.l2_adjustment_history : [];
+    const options = Array.isArray(v2.recommended_l1_options) ? v2.recommended_l1_options : [];
+    const escCtx = v2.escalation_context || null;
+
+    const provenGrouped = { seam_verified: [], solo_and_merged: [], solo_only: [] };
+    proven.forEach((p) => {
+      const sc = p.verified_scope || "solo_only";
+      (provenGrouped[sc] = provenGrouped[sc] || []).push(p);
+    });
+
+    const provenLines = Object.entries(provenGrouped)
+      .filter(([, arr]) => arr.length)
+      .map(
+        ([sc, arr]) =>
+          `<div><b>${esc(CAP_SCOPE_ZH[sc] || sc)}：</b>${arr
+            .map((p) => `<code>${esc(p.req_id || p.task_id || "")}</code>${p.summary ? ` ${esc(shortText(p.summary, 42))}` : ""}`)
+            .join("、")}</div>`
+      )
+      .join("");
+
+    const failLines = unachievable
+      .map(
+        (u) =>
+          `<div>• <code>${esc(u.req_id || u.clause_id || u.scope_id || "冲突项")}</code>：${esc(humanizeText(u.reason || u.summary || u.message || JSON.stringify(u)))}</div>`
+      )
+      .join("");
+
+    const optionsHtml = options.length
+      ? `
+        <div>
+          <div class="opinion-kicker" style="margin-bottom:5px;">L2 推荐修订方案（点击直接填入「打算怎么改」）</div>
+          <div class="rfc-option-list">
+            ${options
+              .map((rawOpt, idx) => {
+                const opt = typeof rawOpt === "string" ? { label: rawOpt, requested_delta: rawOpt } : (rawOpt || {});
+                const label = opt.label || opt.title || `方案 ${idx + 1}`;
+                const desc = opt.requested_delta || opt.description || opt.summary || label;
+                const trade = opt.tradeoff ? ` · 代价：${opt.tradeoff}` : "";
+                return `<button type="button" class="rfc-option-btn" data-rfc-opt="${idx}"><strong>${esc(label)}</strong><div>${esc(desc)}${esc(trade)}</div></button>`;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+    return `
+      <div class="rfc-v2-panel">
+        <div class="pitch-head">
+          <span class="ds-badge">执行层能力边界报告 · change_request/v2</span>
+          ${escCtx?.failed_scope || escCtx?.scope_id ? `<span class="ac-id-code">受阻域：${esc(escCtx.failed_scope || escCtx.scope_id)}</span>` : ""}
+        </div>
+        <div class="rfc-cap-cols">
+          <div class="rfc-cap-box ok">
+            <div class="opinion-kicker" style="color:var(--ok);">✓ 已证实能做到（保留基线）</div>
+            ${provenLines || ""}
+            ${works.length ? `<div>${works.map((w) => `• ${esc(humanizeText(w))}`).join("<br/>")}</div>` : ""}
+            ${!provenLines && !works.length ? `<span class="panel-hint">暂无已证实条目</span>` : ""}
+          </div>
+          <div class="rfc-cap-box danger">
+            <div class="opinion-kicker" style="color:#eb9d8f;">✕ 反复受阻 / 无法兼得</div>
+            ${failLines || ""}
+            ${fails.length ? `<div>${fails.map((f) => `• ${esc(humanizeText(f))}`).join("<br/>")}</div>` : ""}
+            ${!failLines && !fails.length ? `<span class="panel-hint">见下方问题描述</span>` : ""}
+          </div>
+        </div>
+        ${
+          adjHist.length
+            ? `<details class="opinion-more"><summary>查看 L2 已尝试的调标记录（${adjHist.length} 次）</summary><div class="opinion-more-body">${adjHist
+                .map((h) => `• ${esc(h.ccr_id || h.clause_id || "调标")}：${esc(humanizeText(h.summary || h.reason || JSON.stringify(h)))}`)
+                .join("<br/>")}</div></details>`
+            : ""
+        }
+        ${optionsHtml}
+      </div>
+    `;
+  }
+
   function openDeltaRfcModal(prefill = null) {
     const s = state.session;
     const allReqs = [];
@@ -3504,6 +4830,8 @@
       for (const item of s.step3.reduced_requirements[d]?.stage_deliverables || []) allReqs.push(item.req_id);
     }
     const defaultImpact = allReqs.includes("SYS-002") ? "SYS-002, AUD-002" : allReqs.slice(0, 2).join(", ");
+    let v2Payload = prefill && hasRfcV2Fields(prefill) ? { ...prefill } : null;
+
     const rfcIdVal = prefill?.request_id || `CR-${Date.now().toString().slice(-6)}`;
     const rfcTierVal = prefill?.delta_tier || "TIER_A_LOCAL_TUNING";
     const rfcReqsVal = Array.isArray(prefill?.impacted_req_ids)
@@ -3511,15 +4839,33 @@
       : prefill?.impacted_req_ids || defaultImpact;
     const rfcProbVal = prefill?.problem_statement || "试玩反馈高危警示偏晚，玩家误以为仍处于安全区。";
     const rfcDeltaVal = prefill?.requested_delta || "将高危警示与紧绷音乐轨切入阈值从 60 下调至 50。";
-    const rfcSourceVal = prefill?.trigger_source || "playtest_feedback";
+    const rfcSourceVal = DELTA_SOURCE_ZH[prefill?.trigger_source] ? prefill.trigger_source : "playtest_feedback";
+
+    const sourceOptionsHtml = Object.entries(DELTA_SOURCE_ZH)
+      .map(([k, label]) => `<option value="${k}" ${rfcSourceVal === k ? "selected" : ""}>${esc(label)}</option>`)
+      .join("");
 
     openModal(
       prefill ? `修改需求 · ${rfcIdVal}` : "基于当前版本做局部修改",
-      `在 ${s.spec_version} 基础上定向调整部分内容，自动生成新版并对比改动`,
+      `在 ${s.spec_version} 基础上定向调整部分内容，自动生成新版并对比改动（支持 change_request/v1 与 v2）`,
       `
+        <details class="opinion-more" style="margin-bottom:10px;">
+          <summary>导入 L2 导出的变更单 JSON（change_request/v2）</summary>
+          <div class="opinion-more-body" style="display:flex; flex-direction:column; gap:8px;">
+            <textarea id="rfc-import-raw" class="input" rows="4" placeholder='粘贴 L2 导出的 change_request JSON，将自动解析能力边界与推荐修订方案'></textarea>
+            <div style="display:flex; justify-content:flex-end;">
+              <button type="button" class="quiet-btn gold-outline btn-xs" id="btn-rfc-import-apply">解析并填入表单</button>
+            </div>
+          </div>
+        </details>
+        <div id="rfc-v2-slot">${renderRfcV2CapabilityHtml(v2Payload)}</div>
         <div class="field-grid">
           <div class="field"><label>修改编号</label><input id="rfc-id" class="input" value="${esc(rfcIdVal)}" /></div>
           <div class="field">
+            <label>触发来源</label>
+            <select id="rfc-source" class="select-box">${sourceOptionsHtml}</select>
+          </div>
+          <div class="field full">
             <label>修改范围</label>
             <select id="rfc-tier" class="select-box">
               <option value="TIER_A_LOCAL_TUNING" ${rfcTierVal === "TIER_A_LOCAL_TUNING" ? "selected" : ""}>小幅微调（直接修改对应模块并出新版）</option>
@@ -3527,30 +4873,133 @@
               <option value="TIER_C_CORE_PIVOT" ${rfcTierVal === "TIER_C_CORE_PIVOT" ? "selected" : ""}>大改核心方向</option>
             </select>
           </div>
-          <div class="field full"><label>涉及的任务编号（可选：${esc(allReqs.join(", "))}）</label><input id="rfc-reqs" class="input" value="${esc(rfcReqsVal)}" /></div>
-          <div class="field full"><label>发现了什么问题</label><input id="rfc-prob" class="input" value="${esc(rfcProbVal)}" /></div>
-          <div class="field full"><label>打算怎么改</label><input id="rfc-delta" class="input" value="${esc(rfcDeltaVal)}" /></div>
+          <div class="field full">
+            <label>涉及的任务编号（点击下方标签可快速勾选）</label>
+            <input id="rfc-reqs" class="input" value="${esc(rfcReqsVal)}" />
+            ${
+              allReqs.length
+                ? `<div class="rfc-req-picker" id="rfc-req-picker">${allReqs
+                    .map((rid) => `<button type="button" class="rfc-req-chip" data-rfc-pick="${esc(rid)}">${esc(rid)}</button>`)
+                    .join("")}</div>`
+                : ""
+            }
+          </div>
+          <div class="field full"><label>发现了什么问题</label><textarea id="rfc-prob" class="input" rows="2">${esc(rfcProbVal)}</textarea></div>
+          <div class="field full"><label>打算怎么改</label><textarea id="rfc-delta" class="input" rows="3">${esc(rfcDeltaVal)}</textarea></div>
         </div>
         <div class="form-footer">
-          <span class="panel-hint">小幅微调会自动更新对应文档并生成对比清单</span>
+          <span class="panel-hint" id="rfc-schema-hint">${v2Payload ? "将携带 change_request/v2 能力边界基线提交" : "小幅微调会自动更新对应文档并生成对比清单"}</span>
           <button class="primary-btn" id="btn-submit-rfc">生成新版本 →</button>
         </div>
-      `
+      `,
+      { wide: true }
     );
+
+    const syncReqChips = () => {
+      const picked = new Set(
+        ($("rfc-reqs")?.value || "")
+          .split(/[，,\s]+/)
+          .map((x) => x.trim())
+          .filter(Boolean)
+      );
+      document.querySelectorAll("[data-rfc-pick]").forEach((btn) => {
+        btn.classList.toggle("picked", picked.has(btn.dataset.rfcPick));
+      });
+    };
+    const bindV2OptionButtons = () => {
+      const opts = Array.isArray(v2Payload?.recommended_l1_options) ? v2Payload.recommended_l1_options : [];
+      document.querySelectorAll("[data-rfc-opt]").forEach((btn) => {
+        btn.onclick = () => {
+          const rawOpt = opts[Number(btn.dataset.rfcOpt)];
+          if (!rawOpt) return;
+          const opt = typeof rawOpt === "string" ? { label: rawOpt, requested_delta: rawOpt } : rawOpt;
+          const deltaText = opt.requested_delta || opt.description || opt.summary || opt.label || "";
+          if (deltaText && $("rfc-delta")) $("rfc-delta").value = deltaText;
+          if (opt.delta_tier && $("rfc-tier")) $("rfc-tier").value = opt.delta_tier;
+          playTone("pick");
+          toast("已按推荐方案填入修改内容", "ok");
+        };
+      });
+    };
+    syncReqChips();
+    bindV2OptionButtons();
+
+    const reqsInput = $("rfc-reqs");
+    if (reqsInput) reqsInput.oninput = syncReqChips;
+    document.querySelectorAll("[data-rfc-pick]").forEach((btn) => {
+      btn.onclick = () => {
+        const rid = btn.dataset.rfcPick;
+        const cur = ($("rfc-reqs")?.value || "")
+          .split(/[，,\s]+/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+        const next = cur.includes(rid) ? cur.filter((x) => x !== rid) : [...cur, rid];
+        if ($("rfc-reqs")) $("rfc-reqs").value = next.join(", ");
+        syncReqChips();
+      };
+    });
+
+    const importBtn = $("btn-rfc-import-apply");
+    if (importBtn) {
+      importBtn.onclick = () => {
+        const raw = ($("rfc-import-raw")?.value || "").trim();
+        if (!raw) {
+          toast("请先粘贴变更单 JSON 内容", "");
+          return;
+        }
+        try {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed !== "object") throw new Error("需要 JSON 对象");
+          if (parsed.request_id && $("rfc-id")) $("rfc-id").value = parsed.request_id;
+          if (parsed.trigger_source && DELTA_SOURCE_ZH[parsed.trigger_source] && $("rfc-source")) {
+            $("rfc-source").value = parsed.trigger_source;
+          }
+          if (parsed.delta_tier && $("rfc-tier")) $("rfc-tier").value = parsed.delta_tier;
+          if (Array.isArray(parsed.impacted_req_ids) && $("rfc-reqs")) {
+            $("rfc-reqs").value = parsed.impacted_req_ids.join(", ");
+            syncReqChips();
+          }
+          if (parsed.problem_statement && $("rfc-prob")) $("rfc-prob").value = parsed.problem_statement;
+          if (parsed.requested_delta && $("rfc-delta")) $("rfc-delta").value = parsed.requested_delta;
+          v2Payload = hasRfcV2Fields(parsed) ? parsed : null;
+          if ($("rfc-v2-slot")) $("rfc-v2-slot").innerHTML = renderRfcV2CapabilityHtml(v2Payload);
+          if ($("rfc-schema-hint")) {
+            $("rfc-schema-hint").textContent = v2Payload
+              ? "已解析 change_request/v2，提交时将保留完整能力边界基线"
+              : "已导入变更单字段";
+          }
+          bindV2OptionButtons();
+          toast("变更单已解析并填入表单", "ok");
+        } catch (err) {
+          toast(`JSON 解析失败：${err.message}`, "err");
+        }
+      };
+    }
+
     $("btn-submit-rfc").onclick = async () => {
       const btn = $("btn-submit-rfc");
       btn.disabled = true;
       try {
         const reqs = $("rfc-reqs").value.split(/[，,\s]+/).map((x) => x.trim()).filter(Boolean);
-        const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/delta-rfc`, {
+        const body = {
+          schema_version: v2Payload ? "change_request/v2" : "change_request/v1",
           request_id: $("rfc-id").value.trim(),
           base_spec_version: s.spec_version,
-          trigger_source: rfcSourceVal,
+          trigger_source: $("rfc-source")?.value || rfcSourceVal,
           delta_tier: $("rfc-tier").value,
           impacted_req_ids: reqs,
           problem_statement: $("rfc-prob").value.trim(),
           requested_delta: $("rfc-delta").value.trim(),
-        });
+        };
+        if (v2Payload) {
+          if (v2Payload.escalation_context) body.escalation_context = v2Payload.escalation_context;
+          if (Array.isArray(v2Payload.proven_capabilities)) body.proven_capabilities = v2Payload.proven_capabilities;
+          if (Array.isArray(v2Payload.unachievable_or_conflicting)) body.unachievable_or_conflicting = v2Payload.unachievable_or_conflicting;
+          if (v2Payload.capability_boundary) body.capability_boundary = v2Payload.capability_boundary;
+          if (Array.isArray(v2Payload.l2_adjustment_history)) body.l2_adjustment_history = v2Payload.l2_adjustment_history;
+          if (Array.isArray(v2Payload.recommended_l1_options)) body.recommended_l1_options = v2Payload.recommended_l1_options;
+        }
+        const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/delta-rfc`, body);
         closeModal();
         await refreshProjectsList();
         applySessionPayload(data, { autoFollowStage: true });
@@ -4146,11 +5595,44 @@
     return "general";
   }
 
-  function humanNotesHtml(limit = 0) {
-    const notes = [...(state.session?.human_notes || [])].reverse();
-    const shown = limit > 0 ? notes.slice(0, limit) : notes;
+  function resolvedHumanNoteTarget() {
+    if (state.humanNoteTarget && state.humanNoteTarget !== "auto") return state.humanNoteTarget;
+    return humanNoteTargetNow();
+  }
+
+  function openHumanNotePanelWithTarget(target = "auto") {
+    if (!state.session) return;
+    state.humanNoteTarget = target || "auto";
+    state.humanNotesOpen = true;
+    if (window.innerWidth < 960 && state.chatOpen) {
+      state.chatOpen = false;
+      renderChatDock();
+    }
+    renderTopbar();
+    renderHumanNotePanel();
+    syncFloatingPanelsLayout();
+    setTimeout(() => {
+      const ta = $("human-note-input");
+      if (ta) ta.focus();
+    }, 0);
+  }
+
+  function humanNotesHtml(limit = 0, filter = "all") {
+    const all = [...(state.session?.human_notes || [])].reverse();
+    const filtered = all.filter((n) => {
+      if (filter === "open") return n.status === "OPEN";
+      if (filter === "applied") return n.status === "APPLIED";
+      return true;
+    });
+    const shown = limit > 0 ? filtered.slice(0, limit) : filtered;
     if (!shown.length) {
-      return `<div class="hn-empty">还没有写下想法。融合卡后冒出新点子、看着设计图想改哪里，都可以直接说。</div>`;
+      return `<div class="hn-empty">${
+        filter === "open"
+          ? "当前没有待带入的发言。"
+          : filter === "applied"
+            ? "还没有已落实的发言记录。"
+            : "还没有写下想法。融合卡后冒出新点子、看着设计图想改哪里，都可以直接说。"
+      }</div>`;
     }
     return shown
       .map((n) => {
@@ -4175,17 +5657,31 @@
     if (!panel) return;
     const show = Boolean(state.humanNotesOpen && state.session);
     panel.classList.toggle("hidden", !show);
+    syncFloatingPanelsLayout();
     if (!show) return;
+    const allNotes = state.session?.human_notes || [];
+    const openCnt = allNotes.filter((n) => n.status === "OPEN").length;
+    const appliedCnt = allNotes.length - openCnt;
+    const summaryEl = $("human-note-summary");
+    if (summaryEl) summaryEl.textContent = `待带入 ${openCnt} · 已落实 ${appliedCnt}`;
+    const filterWrap = $("human-note-filters");
+    if (filterWrap) {
+      filterWrap.querySelectorAll("[data-hn-filter]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.hnFilter === state.humanNoteFilter);
+      });
+    }
+    const sel = $("human-note-target-select");
+    if (sel) sel.value = state.humanNoteTarget || "auto";
     const list = $("human-note-list");
     if (list) {
-      list.innerHTML = humanNotesHtml(0);
+      list.innerHTML = humanNotesHtml(0, state.humanNoteFilter);
       list.querySelectorAll("[data-del-note]").forEach((btn) => {
         btn.onclick = () => deleteHumanNote(btn.dataset.delNote);
       });
     }
     const hint = $("human-note-target-hint");
     if (hint) {
-      const target = humanNoteTargetNow();
+      const target = resolvedHumanNoteTarget();
       const targetZh = HUMAN_NOTE_TARGET_ZH[target] || "整体想法";
       hint.textContent = target === "step1_fusion"
         ? `现在说的会用于：${targetZh}（会按你的话重新融合并刷新设计图）`
@@ -4249,6 +5745,9 @@
     }
     const active = boards.find((b) => b.id === boardId) || boards[0];
     state.designBoardModalId = active.id;
+    state.designBoardZoom = 1;
+    const allNotes = state.session?.human_notes || [];
+    const openCnt = allNotes.filter((n) => n.status === "OPEN").length;
     const tabs = boards
       .map((b) => {
         const label = String(b.title || "").replace(/^白板设计图\s*·\s*/, "") || b.id;
@@ -4258,7 +5757,16 @@
     const html = `
       <div class="db-modal">
         <div class="db-main">
-          <div class="db-tabs">${tabs}</div>
+          <div class="db-topbar">
+            <div class="db-tabs">${tabs}</div>
+            <div class="db-tools">
+              <button type="button" class="quiet-btn btn-xs" id="btn-db-zoom-out" title="缩小">−</button>
+              <span class="db-zoom-val" id="db-zoom-val">100%</span>
+              <button type="button" class="quiet-btn btn-xs" id="btn-db-zoom-in" title="放大">+</button>
+              <button type="button" class="quiet-btn btn-xs" id="btn-db-zoom-fit" title="恢复适应窗口">适应</button>
+              <button type="button" class="quiet-btn btn-xs gold-outline" id="btn-db-download" title="下载当前白板 SVG 文件">下载 SVG</button>
+            </div>
+          </div>
           <div class="db-canvas" id="db-canvas">${active.svg || ""}</div>
           <div class="db-foot panel-hint">这是按当前方案画的白板设计图（静态 SVG，不走生图模型），会随你的发言、卡片融合与合稿刷新；左侧/右侧批注就是人类发言在成稿上的留痕。</div>
         </div>
@@ -4267,8 +5775,11 @@
           <p class="panel-hint">想改布局、画面焦点、文案、角色气质或界面简繁，直接写在这里；它会进入下一步 L1 生成，并刷新设计图。</p>
           <textarea id="db-note-input" class="input" rows="4" placeholder="例如：首屏别放这么多字；把目标提示改成图标；主角想更沉默一点……"></textarea>
           <button type="button" class="primary-btn" id="btn-db-note-submit">记下，并让 L1 下一步照改 →</button>
-          <div class="db-notes-head">最近的发言</div>
-          <div class="db-notes-list" id="db-notes-list">${humanNotesHtml(4)}</div>
+          <div class="db-notes-head" style="display:flex; justify-content:space-between; align-items:center;">
+            <span>最近的发言（待带入 ${openCnt} / 共 ${allNotes.length}）</span>
+            ${allNotes.length ? `<button type="button" class="ghost-btn btn-xs" id="btn-db-all-notes">全部</button>` : ""}
+          </div>
+          <div class="db-notes-list" id="db-notes-list">${humanNotesHtml(4, "all")}</div>
         </aside>
       </div>`;
     openModal("白板设计图 · 当前方案长什么样", active.subtitle || "静态白板草图，随方案实时刷新", html, { wide: true });
@@ -4277,6 +5788,42 @@
     body.querySelectorAll("[data-db-tab]").forEach((btn) => {
       btn.onclick = () => openDesignBoardModal(btn.dataset.dbTab);
     });
+    const applyZoom = (nextZoom) => {
+      state.designBoardZoom = Math.max(0.6, Math.min(2.2, Number(nextZoom.toFixed(2))));
+      const svgEl = $("db-canvas")?.querySelector("svg");
+      if (svgEl) {
+        svgEl.style.width = `${Math.round(state.designBoardZoom * 100)}%`;
+        svgEl.style.minWidth = state.designBoardZoom < 1 ? "0px" : "720px";
+      }
+      if ($("db-zoom-val")) $("db-zoom-val").textContent = `${Math.round(state.designBoardZoom * 100)}%`;
+    };
+    if ($("btn-db-zoom-out")) $("btn-db-zoom-out").onclick = () => applyZoom(state.designBoardZoom - 0.2);
+    if ($("btn-db-zoom-in")) $("btn-db-zoom-in").onclick = () => applyZoom(state.designBoardZoom + 0.2);
+    if ($("btn-db-zoom-fit")) $("btn-db-zoom-fit").onclick = () => applyZoom(1);
+    if ($("btn-db-download")) {
+      $("btn-db-download").onclick = () => {
+        try {
+          const blob = new Blob([active.svg || ""], { type: "image/svg+xml;charset=utf-8" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `${state.session?.project_id || "game"}-${active.id || "board"}.svg`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          toast("已开始下载白板 SVG", "ok");
+        } catch (err) {
+          toast(`导出失败：${err.message}`, "err");
+        }
+      };
+    }
+    if ($("btn-db-all-notes")) {
+      $("btn-db-all-notes").onclick = () => {
+        closeModal();
+        openArchiveDrawer("notes");
+      };
+    }
     const submitBtn = $("btn-db-note-submit");
     if (submitBtn) {
       submitBtn.onclick = async () => {
@@ -4323,14 +5870,12 @@
     if ($("btn-human-note")) {
       $("btn-human-note").onclick = () => {
         playTone("pick");
-        state.humanNotesOpen = !state.humanNotesOpen;
-        renderTopbar();
-        renderHumanNotePanel();
         if (state.humanNotesOpen) {
-          setTimeout(() => {
-            const ta = $("human-note-input");
-            if (ta) ta.focus();
-          }, 0);
+          state.humanNotesOpen = false;
+          renderTopbar();
+          renderHumanNotePanel();
+        } else {
+          openHumanNotePanelWithTarget(state.humanNoteTarget || "auto");
         }
       };
     }
@@ -4341,13 +5886,38 @@
         renderHumanNotePanel();
       };
     }
-    if ($("btn-human-note-submit")) {
-      $("btn-human-note-submit").onclick = async () => {
-        const ta = $("human-note-input");
-        const target = humanNoteTargetNow();
-        const ok = await submitHumanNote(ta?.value || "", target);
-        if (ok && ta) ta.value = "";
+    const hnFilters = $("human-note-filters");
+    if (hnFilters) {
+      hnFilters.querySelectorAll("[data-hn-filter]").forEach((btn) => {
+        btn.onclick = () => {
+          state.humanNoteFilter = btn.dataset.hnFilter || "all";
+          renderHumanNotePanel();
+        };
+      });
+    }
+    const hnTargetSel = $("human-note-target-select");
+    if (hnTargetSel) {
+      hnTargetSel.onchange = () => {
+        state.humanNoteTarget = hnTargetSel.value || "auto";
+        renderHumanNotePanel();
       };
+    }
+    const doSubmitHumanNote = async () => {
+      const ta = $("human-note-input");
+      const target = resolvedHumanNoteTarget();
+      const ok = await submitHumanNote(ta?.value || "", target);
+      if (ok && ta) ta.value = "";
+    };
+    if ($("btn-human-note-submit")) {
+      $("btn-human-note-submit").onclick = doSubmitHumanNote;
+    }
+    if ($("human-note-input")) {
+      $("human-note-input").addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          doSubmitHumanNote();
+        }
+      });
     }
     if ($("btn-design-boards-top")) {
       $("btn-design-boards-top").onclick = () => {
@@ -4357,11 +5927,20 @@
     }
     document.addEventListener("click", (e) => {
       const trigger = e.target && e.target.closest ? e.target.closest("[data-open-design-boards]") : null;
-      if (!trigger) return;
-      e.preventDefault();
-      playTone("pick");
-      openDesignBoardModal();
+      if (trigger) {
+        e.preventDefault();
+        playTone("pick");
+        openDesignBoardModal();
+        return;
+      }
+      const noteTrigger = e.target && e.target.closest ? e.target.closest("[data-open-human-notes]") : null;
+      if (noteTrigger) {
+        e.preventDefault();
+        playTone("pick");
+        openHumanNotePanelWithTarget("auto");
+      }
     });
+    window.addEventListener("resize", syncFloatingPanelsLayout);
     if ($("chat-pill")) {
       $("chat-pill").onclick = () => setChatOpen(true, { manual: true });
     }
@@ -4400,7 +5979,18 @@
       if (switcher && !switcher.contains(e.target)) setProjectMenuOpen(false);
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && state.projectMenuOpen) setProjectMenuOpen(false);
+      if (e.key !== "Escape") return;
+      if (!$("modal-box").classList.contains("hidden")) {
+        closeModal();
+      } else if (state.projectMenuOpen) {
+        setProjectMenuOpen(false);
+      } else if (!$("side-drawer").classList.contains("hidden")) {
+        closeDrawer();
+      } else if (state.humanNotesOpen) {
+        state.humanNotesOpen = false;
+        renderTopbar();
+        renderHumanNotePanel();
+      }
     });
 
     try {

@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-23（编排层两轮 BUG 审计修复整合至 `origin/new-SE@2a20609`）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 最后更新：2026-12-23（全三层与 Studio 前端 UI 升级及跨层桥接补齐，基于 `origin/new-SE@90b818e`）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -110,6 +110,17 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 审计记 `auto_approver`，不得冒充人工。
 
 ## 3. 当前状态（2026-12-23）
+
+- **全三层与 Studio UI 升级及跨层桥接补齐（2026-12-23，本地单测/无头 DOM/Mock HTTP 探针证据，非真实 API / 非真机浏览器目视）**：
+  - 范围：
+    - 跨层后端桥接：`model_library.py`（补齐 `exec::total_qa` 第 11 角色路由与独立性安全降级、保留 `escalation`）、`studio/server.py`（初始化 `autorun_jobs`、扩展长超时代理后缀、支持 `change_request/v2` 回流透传、`_collect_live_applied_models` 补齐 `exec::total_qa`）、`se_contracts/integration.py` & `execution_plane/total_merger.py`（快照投影新增 `packages` / `completion_blockers` / `missing_expected_groups`）；
+    - L1 讨论台：`deliberation_frontend/`（`index.html`/`styles.css`/`app.js` 补齐新增能力与体验更新）；
+    - L2 编排台与架构画布：`frontend/`（`index.html`/`app.js`/`styles.css`/`architecture.html`/`architecture.js`/`architecture.css` 新增「契约与治理」面板、G2 场景审批/重审、独立 L2 模型配置、异步 `/control-jobs/step`、CR v2、`XINTEG` 进度与证据/归因抽屉、R-02 试点徽标及 SSE 实时刷新）；
+    - L3 执行台与大屏：`frontend/`（`execution.js`/`screen.html`/`screen.js` 补齐 `NO_VERDICT`/`stale`/`real_entry`/`seam_receipts`/`completion_blockers`/`DIRTY` 复验清脏、`reject_total` 范围选择、`activate` 审批字段、`autorun_chain`、恢复/死信/11 角色直连 Roster 编辑器及大屏通用组名与 CLI 模式）；
+    - Studio 门户：`studio_frontend/`（`index.html`/`app.js`/`styles.css` 补齐 L3 `mixed` 有效模式显示、`mode_mismatch`/`mode_notice` 提示、`exclude_expensive` 透传、L3 实时证据兜底及 CR v2 字段中继）；
+    - 新增测试：`tests/test_ui_bridge_and_projections.py`（4 项）。
+  - 验证结果：全部修改 JS 文件 `node --check`（含 `deliberation_frontend/app.js`）通过；`node tests/test_arch_viz_frontend.mjs` **641 checks 通过**；`node tests/ui_truth_frontend.test.mjs` 通过；无头 DOM 脚本 55 checks 通过；`py_compile` 通过；`python -m unittest tests.test_ui_bridge_and_projections tests.test_architecture_ui_and_model_roles tests.test_studio_unified tests.test_roster_defaults tests.test_model_library_and_fixes tests.test_model_circuit_breaker -v` **48/48 OK（58.763s）**；隔离临时目录三层合并 `StudioHTTPServer` 实时 HTTP 探针验证 15 静态路由 + 8 API 路由全返回 200。
+  - 未完成：尚未在可见桌面浏览器做人工视觉/交互验收，亦未执行真实付费 API 全链路运行。
 
 - **L2 编排层两轮客观审计与 BUG 修复（2026-12-23，已变基至 `origin/new-SE@2a20609`，单测/夹具证据，非真实 API）**：
   - 范围：整合 20 个 `orchestrator/` 模块修复与 `tests/test_orchestrator_bug_audit_fixes.py`（21 项），保留远端 `52191ad`（§8.1 回执重铸、§8.6 熔断、QA 格式治理）与 `2a20609`（浮点容差、建图交付项、HTTP/网关限额、接缝分层、`XINTEG` fail-closed、委托分支校验）全部改动。

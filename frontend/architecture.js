@@ -322,6 +322,8 @@
         module_blocks: arr(rm.module_blocks).map(String),
         cyclic: rm.cyclic === true,
         xintegr_ids: arr(rm.xintegr_ids).map(String),
+        pilot_role: str(rm.pilot_role, ""),
+        pilot: rm.pilot === true,
       };
     });
 
@@ -437,23 +439,53 @@
     const xintegr = arr(raw.xintegr).map((x, i) => {
       const nid = str(x.node_id, `XINTEG-${i + 1}`);
       const triggers = arr(x.trigger_task_ids).map(String).filter(Boolean);
+      const triggerRows = arr(x.triggers).length
+        ? arr(x.triggers).map((tr) => {
+            const tid = str(tr && tr.task_id, "");
+            const live = liveTasks[tid] || {};
+            const stRow = stateKey(live.state || (tr && tr.state));
+            return {
+              task_id: tid,
+              title: str((tr && tr.title) || live.title, tid),
+              state: stRow,
+              done: Boolean((tr && tr.done === true) || stRow === "SUCCEEDED" || (live.skip && live.skip.waiver === true)),
+            };
+          })
+        : triggers.map((tid) => {
+            const live = liveTasks[tid] || {};
+            const stRow = stateKey(live.state || "PENDING");
+            return {
+              task_id: tid,
+              title: str(live.title, tid),
+              state: stRow,
+              done: Boolean(stRow === "SUCCEEDED" || (live.skip && live.skip.waiver === true)),
+            };
+          });
       const mids = Array.from(new Set([
         ...arr(x.module_ids).map(resolveMod),
         ...triggers.map((tid) => taskToMod.get(tid) || ""),
       ].filter(Boolean)));
       const st = stateKey(x.state);
+      const computedDone = triggerRows.filter((tr) => tr.done).length;
+      const done = (x.done !== undefined && x.done !== null && Number.isFinite(Number(x.done)))
+        ? Number(x.done)
+        : computedDone;
+      const total = (x.total !== undefined && x.total !== null && Number(x.total) > 0)
+        ? Number(x.total)
+        : triggers.length;
       return {
         node_id: nid,
         title: str(x.title, nid),
         module_ids: mids,
         trigger_task_ids: triggers,
+        triggers: triggerRows,
         state: st,
         state_zh: taskStateZh(st, x.status_zh || x.state_zh),
         symbols: arr(x.symbols).map(String),
         checks: arr(x.checks).map(String),
         rationale: str(x.rationale, ""),
-        done: Number(x.done) || 0,
-        total: Number(x.total) || triggers.length,
+        done,
+        total,
         seam_receipt: x.seam_receipt || null,
         receipt_status: str(x.receipt_status || (x.seam_receipt && x.seam_receipt.status) || "", ""),
         head_tree_sha256: str(x.head_tree_sha256 || (x.seam_receipt && x.seam_receipt.head_tree_sha256) || "", ""),
@@ -536,6 +568,8 @@
       unassigned,
       arbitration: arr(raw.arbitration),
       proposals: arr(descoping.proposals),
+      descoping,
+      pilot: raw.pilot && typeof raw.pilot === "object" ? raw.pilot : null,
       stats: raw.stats || {
         modules_total: modules.length,
         modules_done: modules.filter((m) => m.state === "DONE").length,
@@ -1306,6 +1340,7 @@
             <span class="mod-wave-tag">第 ${(mod.wave || 0) + 1} 波</span>
             <span class="mod-state-pill st-${esc(mod.state)}">${esc(moduleStateZh(mod.state))}</span>
             ${mod.core ? `<span class="mod-core-tag">核心</span>` : ""}
+            ${mod.pilot_role === "pilot" ? `<span class="mod-pilot-tag is-pilot" title="R-02 垂直切片试点模块">试点切片</span>` : mod.pilot_role === "expansion" ? `<span class="mod-pilot-tag is-expansion" title="R-02 扩面模块（需试点通过后解锁）">扩面</span>` : ""}
             <button type="button" class="mod-collapse-btn" data-collapse-mod="${esc(mod.module_id)}" title="${isCol ? "展开小任务" : "收起小任务"}">${isCol ? "▸" : "▾"}</button>
           </div>
           <div class="mod-title" title="${esc(mod.title)}（${esc(mod.module_id)}）">${esc(mod.title)}</div>
@@ -1482,9 +1517,15 @@
       const mod = t.module_id ? findModule(t.module_id) : null;
       const liveDetail = state.liveTaskCache[t.task_id] || {};
       const liveTask = liveDetail.task || t.live || {};
-      const attempts = Number(liveTask.attempts || liveTask.attempt || 0);
-      const lastError = str(liveTask.last_error || liveDetail.last_error, "");
-      const writeScope = arr(liveTask.write_scope || liveDetail.write_scope);
+      const attemptsFailed = Number(liveTask.attempts_failed ?? liveTask.attempts ?? liveTask.attempt ?? 0);
+      const attemptEpoch = Number(liveTask.attempt_epoch || 0);
+      const lastError = str(liveTask.last_error || liveDetail.last_error || liveDetail.latest_report, "");
+      const writeScope = arr(
+        (liveTask.writable_paths && liveTask.writable_paths.length ? liveTask.writable_paths : null)
+        || (liveDetail.trace && liveDetail.trace.writable_paths && liveDetail.trace.writable_paths.length ? liveDetail.trace.writable_paths : null)
+        || liveTask.write_scope
+        || liveDetail.write_scope
+      );
       const links = state.arch.cross_links.filter((l) => l.from_task === t.task_id || l.to_task === t.task_id);
       const downstreamTasks = state.arch.modules.flatMap((m) => m.tasks)
         .concat(state.arch.unassigned)
@@ -1511,7 +1552,7 @@
             <span>当前状态：${esc(t.state_zh)}</span>
           </div>
           <div class="status-hero-desc">${esc(TASK_STATE_EXPLAIN[t.state] || "任务处于当前编排状态。")}</div>
-          ${attempts > 0 ? `<div class="d-muted">已执行轮次：第 ${attempts} 次尝试</div>` : ""}
+          ${attemptsFailed > 0 || attemptEpoch > 0 ? `<div class="d-muted">失败重试：${attemptsFailed} 次${attemptEpoch > 0 ? ` · 代次 #${attemptEpoch}` : ""}</div>` : ""}
           ${t.skip_waiver ? `<div class="d-note-warn">已通过豁免跳过${t.skip_reason ? `：${esc(t.skip_reason)}` : ""}</div>` : ""}
           ${lastError ? `<div class="d-note-warn">最近异常：${esc(lastError)}</div>` : ""}
         </div>
@@ -1599,19 +1640,44 @@
           const st = sr ? String(sr.status || sr.verdict || "PENDING").toUpperCase() : "";
           const stLabel = { PASS: "已通过", PASSED: "已通过", FAILED: "未通过", FAIL: "未通过", PENDING: "待核验", SUPERSEDED: "已过期" }[st] || st;
           const recs = sr && Array.isArray(sr.check_records) ? sr.check_records : [];
+          const fmtEvidence = (ev) => {
+            if (!ev || typeof ev !== "object") return ev ? String(ev) : "";
+            const bits = [];
+            if (Array.isArray(ev.pending) && ev.pending.length) bits.push(`待合流符号(${ev.pending.length})：${ev.pending.slice(0, 6).join("、")}${ev.pending.length > 6 ? "…" : ""}`);
+            if (Array.isArray(ev.missing_symbols) && ev.missing_symbols.length) bits.push(`缺失符号：${ev.missing_symbols.slice(0, 6).join("、")}`);
+            if (Array.isArray(ev.missing_files) && ev.missing_files.length) bits.push(`缺失文件：${ev.missing_files.slice(0, 4).join("、")}`);
+            if (Array.isArray(ev.failed_checks) && ev.failed_checks.length) bits.push(`失败项：${ev.failed_checks.slice(0, 4).join("；")}`);
+            if (ev.reason) bits.push(String(ev.reason));
+            if (ev.summary) bits.push(String(ev.summary));
+            return bits.join(" · ");
+          };
+          const soloPassed = dg && Array.isArray(dg.solo_passed_tasks) ? dg.solo_passed_tasks : [];
+          const culprits = dg && Array.isArray(dg.culprit_tasks) ? dg.culprit_tasks : [];
+          const suspects = dg && Array.isArray(dg.suspect_tasks) ? dg.suspect_tasks : [];
+          const impactedReqs = Array.from(new Set([
+            ...culprits,
+            ...suspects,
+            ...x.trigger_task_ids,
+          ].filter((id) => /^(SYS|NAR|ART|AUD)-/i.test(String(id)))));
+          const exportReqs = impactedReqs.length ? impactedReqs : x.trigger_task_ids;
           return `
             <div class="drawer-section">
               <div class="drawer-sec-title"><span>接缝回执（真实执行证据）</span>${st ? `<span class="d-chip">${esc(stLabel)}</span>` : ""}</div>
               ${sr && sr.head_tree_sha256 ? `<div class="drawer-code-sub">树摘要：${esc(String(sr.head_tree_sha256).slice(0, 16))}…</div>` : ""}
               ${sr && sr.seam_runner_code_digest ? `<div class="drawer-code-sub">执行器摘要：${esc(String(sr.seam_runner_code_digest).slice(0, 16))}…</div>` : ""}
-              ${recs.length ? `<ol class="d-ordered">${recs.map((r) => `<li>${esc(r.check_id || "")} · ${esc(r.result || "")} (${esc(r.run_mode || "")})</li>`).join("")}</ol>` : ""}
+              ${recs.length ? `<ol class="d-ordered">${recs.map((r) => {
+                const evText = fmtEvidence(r.evidence);
+                return `<li><strong>${esc(r.check_id || "")}</strong> · ${esc(r.result || "")} (${esc(r.run_mode || "")})${r.detail ? `<div class="d-muted">${esc(r.detail)}</div>` : ""}${evText ? `<div class="d-muted">${esc(evText)}</div>` : ""}</li>`;
+              }).join("")}</ol>` : ""}
             </div>
             ${dg ? `<div class="drawer-section">
-              <div class="drawer-sec-title"><span>故障归因诊断</span><span class="d-chip">${esc(dg.attribution_confidence || "LOW")}</span></div>
+              <div class="drawer-sec-title"><span>故障归因诊断</span><span class="d-chip">${esc(dg.attribution_confidence || "LOW")}</span>${dg.failure_category ? `<span class="d-chip">${esc(dg.failure_category)}</span>` : ""}</div>
               <div class="drawer-summary">${esc(dg.reason || "")}</div>
-              ${Array.isArray(dg.suspect_tasks) && dg.suspect_tasks.length ? `<div class="chip-wrap">${dg.suspect_tasks.map(taskChip).join("")}</div>` : ""}
+              ${culprits.length ? `<div class="d-muted">高置信责任任务：</div><div class="chip-wrap">${culprits.map(taskChip).join("")}</div>` : ""}
+              ${suspects.length ? `<div class="d-muted">疑似受影响集合：</div><div class="chip-wrap">${suspects.map(taskChip).join("")}</div>` : ""}
+              ${soloPassed.length ? `<div class="d-muted">仅单测通过（不替集成免责）：</div><div class="chip-wrap">${soloPassed.map(taskChip).join("")}</div>` : ""}
               ${Array.isArray(dg.seam_pair) && dg.seam_pair.length ? `<div class="drawer-code-sub">接缝组合：${esc(dg.seam_pair.join(" × "))}</div>` : ""}
-              ${(st === "FAILED" || st === "FAIL") ? `<button type="button" class="tb-btn gold-outline" id="btn-export-crv2" data-cp="${esc(x.node_id)}" style="margin-top:8px">导出 change_request/v2</button>` : ""}
+              ${(st === "FAILED" || st === "FAIL") ? `<div class="chip-wrap" style="margin-top:8px"><button type="button" class="tb-btn gold-outline" id="btn-export-crv2" data-cp="${esc(x.node_id)}" data-reqs="${esc(exportReqs.join(","))}">导出 change_request/v2</button><span id="crv2-export-status" class="d-muted"></span></div>` : ""}
             </div>` : ""}
           `;
         })()}
@@ -1657,6 +1723,15 @@
         </div>
         ${a.strategy_summary ? `<div class="drawer-summary">${esc(a.strategy_summary)}</div>` : ""}
         ${a.fallback_reason ? `<div class="d-note-warn">规划回退说明：${esc(a.fallback_reason)}</div>` : ""}
+        ${a.pilot ? `<div class="drawer-section">
+          <div class="drawer-sec-title"><span>R-02 垂直切片闸门</span><span class="d-chip">${a.pilot.gate_passed ? "已通过 · 扩面解锁" : a.pilot.gate_active ? "待切片通过" : "已关闭"}</span></div>
+          <div class="d-muted">试点模块：${esc((a.pilot.pilot_module_ids || []).join("、") || "—")} · 试点组：${esc((a.pilot.pilot_group_ids || []).join("、") || "—")}</div>
+          ${a.pilot.reason ? `<div class="d-muted">${esc(a.pilot.reason)}</div>` : ""}
+        </div>` : ""}
+        ${a.proposals && a.proposals.length ? `<div class="drawer-section">
+          <div class="drawer-sec-title"><span>减重提案状态</span><span class="drawer-sec-count">${a.proposals.length} 条</span></div>
+          <ul class="d-list">${a.proposals.map((p) => `<li><strong>${esc(p.proposal_id || "")}</strong> · ${esc(PROPOSAL_STATUS_ZH[p.status] || p.status || "")}（${arr(p.changes).length} 项变更）${p.rationale ? ` — ${esc(p.rationale)}` : ""}</li>`).join("")}</ul>
+        </div>` : ""}
         ${a.risks.length ? `<div class="drawer-section">
           <div class="drawer-sec-title"><span>规划风险与缓解措施</span><span class="drawer-sec-count">${a.risks.length} 条</span></div>
           <ul class="d-list">${a.risks.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
@@ -1682,21 +1757,45 @@
     if (exportBtn) {
       exportBtn.addEventListener("click", async () => {
         const cp = exportBtn.getAttribute("data-cp") || "";
+        const reqs = (exportBtn.getAttribute("data-reqs") || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const statusEl = document.getElementById("crv2-export-status");
         exportBtn.disabled = true;
+        exportBtn.textContent = "导出中…";
         try {
           const r = await fetch(`${API_BASE}/api/projects/${encodeURIComponent(state.projectId)}/change-requests/v2`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               trigger_source: "verification_escalation",
-              impacted_req_ids: [],
+              impacted_req_ids: reqs,
               problem_statement: `接缝检查点 ${cp} 回执失败，需人工/L1 审阅能力边界。`,
               requested_delta: `请审阅 ${cp} 失败证据并决定最小修订方案。`,
             }),
           });
-          exportBtn.textContent = r.ok ? "已导出 change_request/v2" : `导出失败 (${r.status})`;
-        } catch {
-          exportBtn.textContent = "导出失败";
+          const data = await r.json().catch(() => ({}));
+          if (r.ok && data.change_request) {
+            const crObj = data.change_request;
+            exportBtn.textContent = `已导出 ${crObj.request_id || "change_request/v2"}`;
+            if (statusEl) {
+              statusEl.innerHTML = `<button type="button" class="d-chip d-chip-btn" id="btn-copy-crv2">复制 JSON</button>`;
+              const copyBtn = document.getElementById("btn-copy-crv2");
+              if (copyBtn) {
+                copyBtn.addEventListener("click", () => {
+                  navigator.clipboard?.writeText(JSON.stringify(crObj, null, 2)).then(() => {
+                    copyBtn.textContent = "已复制 ✓";
+                  }).catch(() => {});
+                });
+              }
+            }
+          } else {
+            exportBtn.disabled = false;
+            exportBtn.textContent = "重试导出 change_request/v2";
+            if (statusEl) statusEl.textContent = data.message || `导出失败 (HTTP ${r.status})`;
+          }
+        } catch (err) {
+          exportBtn.disabled = false;
+          exportBtn.textContent = "重试导出 change_request/v2";
+          if (statusEl) statusEl.textContent = err && err.message ? err.message : "网络错误";
         }
       });
     }
@@ -1816,8 +1915,16 @@
           plan.error || "请在编排工作台确认项目已完成架构拆解后刷新本页。",
           true
         );
+        if (plan.status === "planning" || plan.planning) {
+          scheduleArchPlanPoll(pid);
+        } else {
+          stopArchPlanPoll();
+        }
+        connectArchSse(pid);
         return;
       }
+      stopArchPlanPoll();
+      connectArchSse(pid);
 
       els.emptyState.classList.add("hidden");
       const spec = state.arch.spec_version || (state.session && state.session.spec_version) || "";
@@ -2121,6 +2228,54 @@
 
   if (els.btnBackOrch) {
     els.btnBackOrch.href = API_BASE ? `${API_BASE}/` : "./";
+  }
+
+  let archEventSource = null;
+  let archSsePid = "";
+  let archSseDebounce = null;
+  let archPlanPollTimer = null;
+
+  function stopArchPlanPoll() {
+    if (archPlanPollTimer) {
+      clearTimeout(archPlanPollTimer);
+      archPlanPollTimer = null;
+    }
+  }
+
+  function scheduleArchPlanPoll(pid) {
+    stopArchPlanPoll();
+    archPlanPollTimer = setTimeout(() => {
+      archPlanPollTimer = null;
+      if (state.projectId === pid) void loadProject(pid, true);
+    }, 3000);
+  }
+
+  function connectArchSse(pid) {
+    if (!pid || typeof EventSource === "undefined") return;
+    if (archEventSource && archSsePid === pid) return;
+    if (archEventSource) {
+      archEventSource.close();
+      archEventSource = null;
+    }
+    archSsePid = pid;
+    const since = Number(state.session && state.session.last_event_seq) || 0;
+    archEventSource = new EventSource(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/events/stream?since_seq=${since}`);
+    const onEv = () => {
+      if (state.projectId !== pid) return;
+      if (archSseDebounce) clearTimeout(archSseDebounce);
+      archSseDebounce = setTimeout(() => {
+        archSseDebounce = null;
+        if (state.projectId === pid) void loadProject(pid, true);
+      }, 450);
+    };
+    [
+      "PROJECT_STATE_CHANGED", "GATE_G1_CONFIRMED", "GATE_G2_DECIDED", "GATE_G4_RELEASED",
+      "E1_GROUP_DISPATCHED", "E8_TECH_ACCEPTED", "E8_TECH_REJECTED", "E8_MILESTONE_ACTIVE",
+      "XINTEG_VERIFIED", "SEAM_RECEIPT_VERIFIED", "SEAM_RECEIPT_REJECTED",
+      "DESCOPING_PROPOSED", "DESCOPING_APPROVED", "DESCOPING_REJECTED",
+      "ACCEPTANCE_SCENARIOS_APPROVED", "CCR_SUBMITTED", "CCR_DECIDED",
+      "ARCHITECTURE_PLANNED", "DELTA_UPGRADE_APPLIED", "QA_FINAL_COMPLETED",
+    ].forEach((evName) => archEventSource.addEventListener(evName, onEv));
   }
 
   // 启动加载

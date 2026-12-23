@@ -3968,6 +3968,26 @@ class TotalMerger:
             self.store.list_seam_receipts(project_id, spec_version, head_tree_sha256=cur_tree)
             if cur_tree else []
         )
+        package_summaries = [
+            {
+                "group_id": gid,
+                "status": pkg.get("status"),
+                "package_sha256": pkg.get("package_sha256"),
+                "merge_revision": int(pkg.get("merge_revision") or 0),
+                "promotion_pending": bool(pkg.get("promotion_pending")),
+                "attempt": int(pkg.get("attempt") or 0),
+                "merged_at": pkg.get("merged_at"),
+                "failure": pkg.get("failure"),
+            }
+            for gid, pkg in sorted(latest.items())
+        ]
+        comp_blockers: Dict[str, List[str]] = {}
+        missing_expected: List[str] = []
+        if row.get("state") != TotalIntegrationState.RELEASED.value:
+            try:
+                comp_blockers, missing_expected, _ = self._completion_blockers(project_id, spec_version)
+            except Exception:
+                comp_blockers, missing_expected = {}, []
         return IntegrationSnapshot(
             state=TotalIntegrationState(row.get("state") or "COLLECTING"),
             rework_generation=self._rework_generation(row),
@@ -3982,6 +4002,9 @@ class TotalMerger:
             qa_final=qa_summary,
             final_delivery=delivery,
             seam_receipts=seam_receipts,
+            completion_blockers=comp_blockers,
+            missing_expected_groups=missing_expected,
+            packages=package_summaries,
         )
 
     def snapshot_projection(self, project_id: str, spec_version: str) -> Dict[str, Any]:

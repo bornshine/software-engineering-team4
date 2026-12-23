@@ -30,9 +30,14 @@ _EXECUTION_PROXY_TIMEOUT_SEC = 120.0
 _EXECUTION_LONG_PROXY_TIMEOUT_SEC = 240.0
 _EXECUTION_LONG_ACTION_SUFFIXES = (
     "/execution/autorun",
+    "/execution/autorun_chain",
     "/execution/submit",
     "/execution/candidate",
     "/execution/deliver",
+    "/execution/receive",
+    "/execution/activate",
+    "/execution/declare_complete",
+    "/execution/run_qa_final",
     "/execution/ai-settings/test",
 )
 
@@ -128,6 +133,9 @@ class StudioHTTPServer(ThreadingHTTPServer):
         self.deliberation_engine._orch_registry = self.orchestrator_engine.orchestrator_registry
         self.execution_url = (execution_url or "").strip().rstrip("/") or None
         self.execution_runtime = execution_runtime
+        from execution_plane.autorun_jobs import AutorunJobs
+
+        self.autorun_jobs = AutorunJobs()
         self.studio_frontend_dir = studio_frontend_dir.resolve()
         self.deliberation_frontend_dir = deliberation_frontend_dir.resolve()
         self.orchestrator_frontend_dir = orchestrator_frontend_dir.resolve()
@@ -898,26 +906,73 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         requested_delta = str(body.get("requested_delta", "")).strip()
         delta_tier = str(body.get("delta_tier", "TIER_A_LOCAL_TUNING")).strip() or "TIER_A_LOCAL_TUNING"
         auto_submit = bool(body.get("auto_submit", False))
-
-        cr = o_eng.create_change_request(
-            project_id,
-            trigger_source=trigger_source,
-            impacted_req_ids=impacted_req_ids,
-            problem_statement=problem_statement,
-            requested_delta=requested_delta,
+        v2_optional_keys = (
+            "escalation_context",
+            "proven_capabilities",
+            "unachievable_or_conflicting",
+            "capability_boundary",
+            "l2_adjustment_history",
+            "recommended_l1_options",
+        )
+        is_v2 = (
+            str(body.get("schema_version") or "").strip() == "change_request/v2"
+            or trigger_source in ("l1_contradiction_ccr", "verification_escalation")
+            or any(body.get(k) is not None for k in v2_optional_keys)
         )
 
-        has_snapshot = d_eng.store.load_tree_snapshot_session(project_id, cr.base_spec_version) is not None
-        prefill_rfc = {
-            "request_id": cr.request_id,
-            "project_id": project_id,
-            "base_spec_version": cr.base_spec_version,
-            "trigger_source": cr.trigger_source,
-            "delta_tier": delta_tier,
-            "impacted_req_ids": list(cr.impacted_req_ids),
-            "problem_statement": cr.problem_statement,
-            "requested_delta": cr.requested_delta,
-        }
+        if is_v2:
+            v2_payload: Dict[str, Any] = {
+                "trigger_source": trigger_source,
+                "impacted_req_ids": impacted_req_ids,
+                "problem_statement": problem_statement,
+                "requested_delta": requested_delta,
+            }
+            for k in v2_optional_keys:
+                if body.get(k) is not None:
+                    v2_payload[k] = body.get(k)
+            cr_dict = o_eng.export_change_request_v2(project_id, v2_payload)["change_request"]
+            if body.get("proven_capabilities") is not None and isinstance(body.get("proven_capabilities"), list):
+                cr_dict = {**cr_dict, "proven_capabilities": list(body["proven_capabilities"])}
+            base_spec_version = str(cr_dict.get("base_spec_version") or "")
+            prefill_rfc: Dict[str, Any] = {
+                "schema_version": "change_request/v2",
+                "request_id": cr_dict["request_id"],
+                "project_id": project_id,
+                "base_spec_version": base_spec_version,
+                "trigger_source": cr_dict["trigger_source"],
+                "delta_tier": delta_tier,
+                "impacted_req_ids": list(cr_dict.get("impacted_req_ids") or []),
+                "problem_statement": cr_dict.get("problem_statement") or "",
+                "requested_delta": cr_dict.get("requested_delta") or "",
+                "escalation_context": cr_dict.get("escalation_context"),
+                "proven_capabilities": list(cr_dict.get("proven_capabilities") or []),
+                "unachievable_or_conflicting": list(cr_dict.get("unachievable_or_conflicting") or []),
+                "capability_boundary": cr_dict.get("capability_boundary"),
+                "l2_adjustment_history": list(cr_dict.get("l2_adjustment_history") or []),
+                "recommended_l1_options": list(cr_dict.get("recommended_l1_options") or []),
+            }
+        else:
+            cr = o_eng.create_change_request(
+                project_id,
+                trigger_source=trigger_source,
+                impacted_req_ids=impacted_req_ids,
+                problem_statement=problem_statement,
+                requested_delta=requested_delta,
+            )
+            cr_dict = cr.model_dump(mode="json")
+            base_spec_version = cr.base_spec_version
+            prefill_rfc = {
+                "request_id": cr.request_id,
+                "project_id": project_id,
+                "base_spec_version": base_spec_version,
+                "trigger_source": cr.trigger_source,
+                "delta_tier": delta_tier,
+                "impacted_req_ids": list(cr.impacted_req_ids),
+                "problem_statement": cr.problem_statement,
+                "requested_delta": cr.requested_delta,
+            }
+
+        has_snapshot = d_eng.store.load_tree_snapshot_session(project_id, base_spec_version) is not None
 
         submitted = False
         d_sess_payload: Optional[Dict[str, Any]] = None
@@ -928,7 +983,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             d_sess_payload = d_sess.model_dump(mode="json")
 
         return {
-            "change_request": cr.model_dump(mode="json"),
+            "change_request": cr_dict,
             "has_deliberation_snapshot": has_snapshot,
             "submitted": submitted,
             "deliberation_session": d_sess_payload,
@@ -1224,6 +1279,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     l3_map[f"exec::reviewer:{disc}"] = _fmt(rev)
                 l3_map["exec::dispatch"] = _fmt(roster.get("dispatch"))
                 l3_map["exec::merge"] = _fmt(roster.get("merge"))
+                if roster.get("total_qa") is not None:
+                    l3_map["exec::total_qa"] = _fmt(roster.get("total_qa"))
         except Exception:
             pass
         return {

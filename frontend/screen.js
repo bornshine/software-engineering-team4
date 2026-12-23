@@ -18,6 +18,10 @@ const EVENT = {
   total_merge_rejected: "总合流退回", total_package_merged: "已合入总工程",
   total_package_superseded: "改版替代", total_completion_declared: "已宣布全部交完",
   qa_final_completed: "终检完成", total_accepted: "总验收通过", total_rejected: "总验收打回",
+  seam_verify_passed: "接缝核验通过", seam_verify_failed: "接缝核验失败",
+  seam_rework_limit_reached: "接缝返工达上限", autorun_retries_reset: "已重置自动重试计数",
+  baseline_rebound: "已重绑基线", criteria_change_request: "已提交验收标准变更",
+  version_restored: "已回退历史版本",
 };
 const TSTATE = {
   COLLECTING: "收集小任务包", QA_FINAL_RUNNING: "终检中",
@@ -32,13 +36,20 @@ const GNAME = (g) => {
   if (!g) return "";
   if (g.includes("BOOTSTRAP")) return "基础工程组";
   if (g.includes("INTEG-RUNTIME")) return "运行时联调组";
-  if (g.includes("M01-CORE")) return "模块一 · 核心";
-  if (g.includes("M01-MEDIA")) return "模块一 · 视听";
-  if (g.includes("M02-CORE")) return "模块二 · 核心";
-  if (g.includes("M02-MEDIA")) return "模块二 · 视听";
-  if (g.includes("M01")) return "第一模块组";
-  if (g.includes("M02")) return "第二模块组";
+  const m = String(g).match(/(?:^|[-_])(M\d+)(?:-(CORE|MEDIA|AUDIO|ART|SYS|NAR))?/i);
+  if (m) {
+    const suffixMap = { CORE: "核心", MEDIA: "视听", AUDIO: "音频", ART: "美术", SYS: "程序", NAR: "叙事" };
+    const suf = m[2] ? ` · ${suffixMap[m[2].toUpperCase()] || m[2]}` : "";
+    return `模块 ${m[1].toUpperCase()}${suf}`;
+  }
   return g;
+};
+const WORKER_MODE_ZH = (mode) => {
+  const m = String(mode || "").toLowerCase();
+  if (m === "api" || m === "live") return "实机 AI";
+  if (m === "cli") return "本地 CLI";
+  if (m === "mock") return "Mock 仿真";
+  return mode || "未知";
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
@@ -59,7 +70,7 @@ async function refresh() {
     }
     const snap = await (await fetch(`api/projects/${encodeURIComponent(target)}`)).json();
     if (id !== req) return;
-    $("screen-version").textContent = `${snap.spec_version} · 计划 r${snap.plan_revision} · ${snap.worker_mode === "api" ? "实机 AI" : "Mock 仿真"} · 事件 #${snap.last_event_seq}`;
+    $("screen-version").textContent = `${snap.spec_version} · 计划 r${snap.plan_revision} · ${WORKER_MODE_ZH(snap.worker_mode)} · 事件 #${snap.last_event_seq}`;
     const items = snap.groups.flatMap((g) => g.items.map((i) => ({ ...i, group_id: g.group_id })));
     const working = items.filter((i) => i.state === "EXECUTING");
     const pending = items.filter((i) => i.state === "PENDING_GOD");
@@ -100,11 +111,24 @@ async function refresh() {
       const inFlight = TCOUNT.reduce((s, [k]) => s + (k === "superseded" ? 0 : Number(counts[k] || 0)), 0);
       const pct = expTotal ? Math.min(100, Math.round((expMerged / expTotal) * 100)) : inFlight ? Math.round((merged / inFlight) * 100) : 0;
       const qa = integ.qa_final;
+      const seamList = Array.isArray(integ.seam_receipts) ? integ.seam_receipts : [];
+      const seamPass = seamList.filter((r) => String(r.status || "").toUpperCase() === "PASS").length;
+      const seamFail = seamList.filter((r) => ["FAIL", "FAILED"].includes(String(r.status || "").toUpperCase())).length;
+      const qaModeText = !qa
+        ? ""
+        : qa.verification_mode === "real"
+          ? (qa.release_eligible ? "真实证据 · 可发布" : "真实证据 · 不可发布")
+          : qa.verification_mode === "mock"
+            ? "Mock 证据（不可发布）"
+            : "模式未知（不可发布）";
+      const qaVerdictText = qa?.verdict === "NO_VERDICT"
+        ? "未裁定 (NO_VERDICT)"
+        : qa?.passed ? "通过" : "未通过";
       integEl.innerHTML =
         `<h2><span>总工程进度 · ${esc(TSTATE[integ.state] || integ.state || "—")}</span><small>${expTotal ? `${expMerged} / ${expTotal} 组已合流` : `已合流 ${merged} 包`} · ${pct}%</small></h2>`
         + `<div class="bar is-ok"><i style="width:${pct}%"></i></div>`
-        + `<div class="chips">${TCOUNT.map(([k, l]) => `<span class="chip ${k === "merged" && counts[k] ? "done" : ["rejected", "suspended_req_defect", "dirty"].includes(k) && counts[k] ? "pend" : ""}">${l} ${Number(counts[k] || 0)}</span>`).join("")}</div>`
-        + (qa ? `<div class="sub" style="margin-top:10px">终检（QA-FINAL）：${qa.passed ? "通过" : "未通过"}${qa.verification_mode === "mock" ? " · Mock 证据（不可发布）" : " · 真实证据"}${qa.release_eligible ? " · 可发布" : ""}</div>` : "");
+        + `<div class="chips">${TCOUNT.map(([k, l]) => `<span class="chip ${k === "merged" && counts[k] ? "done" : ["rejected", "suspended_req_defect", "dirty"].includes(k) && counts[k] ? "pend" : ""}">${l} ${Number(counts[k] || 0)}</span>`).join("")}${seamList.length ? `<span class="chip ${seamFail ? "pend" : "done"}">接缝回执 ${seamPass}/${seamList.length}${seamFail ? `（失败 ${seamFail}）` : ""}</span>` : ""}</div>`
+        + (qa ? `<div class="sub" style="margin-top:10px">终检（QA-FINAL）：${esc(qaVerdictText)} · ${esc(qaModeText)}${qa.stale ? " · 已过期" : ""}</div>` : "");
     } else {
       integEl.innerHTML = `<h2>总工程进度</h2><div class="empty">总合流器状态尚未接入</div>`;
     }

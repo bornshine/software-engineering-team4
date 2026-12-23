@@ -77,6 +77,7 @@
     poolExcludeExpensive: false,
     poolAllowNonMagpie: true,
     poolBusy: false,
+    poolLastNotice: [],
     // 引擎插件中心状态
     pluginData: null,
     pluginBusy: false,
@@ -115,7 +116,7 @@
     return { color: "var(--text-muted, #8a8f98)", border: "var(--border, rgba(255,255,255,0.14))", bg: "rgba(255,255,255,0.04)" };
   }
 
-  function resolveLayerMock(status, name) {
+  function resolveLayerMode(status, name) {
     const s = status && typeof status === "object" ? status : {};
     const nested =
       (s.modes && typeof s.modes === "object" && s.modes) ||
@@ -131,37 +132,36 @@
       node && typeof node === "object" ? node.mode : undefined,
     ];
     for (const candidate of candidates) {
-      if (typeof candidate === "boolean") return candidate;
+      if (typeof candidate === "boolean") return { mock: candidate, mode: candidate ? "mock" : "live" };
       if (typeof candidate === "string") {
         const low = candidate.toLowerCase();
-        if (low === "mock" || low === "simulation") return true;
-        if (low === "live" || low === "real" || low === "api") return false;
+        if (low === "mock" || low === "simulation") return { mock: true, mode: "mock" };
+        if (low === "live" || low === "real" || low === "api") return { mock: false, mode: "live" };
+        if (low === "mixed") return { mock: null, mode: "mixed" };
       }
     }
-    return null;
+    return { mock: null, mode: "unknown" };
   }
 
   function resolveEffectiveModes(status) {
     const s = status && typeof status === "object" ? status : {};
     const rawMode = String(s.mode || s.overall_mode || "").toLowerCase();
-    const flags = {
-      deliberation: resolveLayerMock(s, "deliberation"),
-      orchestrator: resolveLayerMock(s, "orchestrator"),
-      execution: resolveLayerMock(s, "execution"),
-    };
-    const known = Object.values(flags).filter((v) => typeof v === "boolean");
     const layers = {};
     for (const name of ["deliberation", "orchestrator", "execution"]) {
-      const flag = flags[name];
-      const mode = flag === true ? "mock" : flag === false ? "live" : "unknown";
-      layers[name] = { mock: flag, mode, label: modeZh(mode) };
+      const resolved = resolveLayerMode(s, name);
+      layers[name] = { mock: resolved.mock, mode: resolved.mode, label: modeZh(resolved.mode) };
     }
+    const knownModes = Object.values(layers)
+      .map((l) => l.mode)
+      .filter((m) => m !== "unknown");
     let overall = "unknown";
-    if (known.length === 3) {
-      if (known.every(Boolean)) overall = "mock";
-      else if (known.every((v) => !v)) overall = "live";
+    if (knownModes.includes("mixed")) {
+      overall = "mixed";
+    } else if (knownModes.length === 3) {
+      if (knownModes.every((m) => m === "mock")) overall = "mock";
+      else if (knownModes.every((m) => m === "live")) overall = "live";
       else overall = "mixed";
-    } else if (known.some(Boolean)) {
+    } else if (knownModes.includes("mock")) {
       overall = "mixed";
     } else if (["live", "mock", "mixed"].includes(rawMode)) {
       overall = rawMode;
@@ -268,7 +268,7 @@
     return merged;
   }
 
-  function buildProjectTruthView(pid, stateName, evidence, session, link) {
+  function buildProjectTruthView(pid, stateName, evidence, session, link, execution = null) {
     const ev = evidence && typeof evidence === "object" ? evidence : {};
     const sessRaw =
       session && typeof session === "object"
@@ -277,18 +277,31 @@
           : session
         : {};
     const l = link && typeof link === "object" ? link : {};
+    const execRaw = execution && typeof execution === "object" ? execution : {};
+    const l3Integration =
+      execRaw.integration && typeof execRaw.integration === "object"
+        ? execRaw.integration
+        : sessRaw.integration && typeof sessRaw.integration === "object"
+          ? sessRaw.integration
+          : null;
+    const l3Qa = l3Integration && l3Integration.qa_final && typeof l3Integration.qa_final === "object" ? l3Integration.qa_final : null;
     let report = ev.qa_final_report && typeof ev.qa_final_report === "object" ? ev.qa_final_report : null;
     if (!report && (ev.verification_mode !== undefined || ev.build_smoke !== undefined || ev.l2_report !== undefined)) {
       report = ev;
+    }
+    if (!report && l3Qa) {
+      report = l3Qa;
     }
     const extra = collectVerificationExtra(sessRaw, l);
     const r = report || {};
     const bs =
       r.build_smoke && typeof r.build_smoke === "object"
         ? r.build_smoke
-        : extra.build_smoke && typeof extra.build_smoke === "object"
-          ? extra.build_smoke
-          : {};
+        : l3Qa && l3Qa.build_smoke && typeof l3Qa.build_smoke === "object"
+          ? l3Qa.build_smoke
+          : extra.build_smoke && typeof extra.build_smoke === "object"
+            ? extra.build_smoke
+            : {};
     const l2 =
       r.l2_report && typeof r.l2_report === "object"
         ? r.l2_report
@@ -298,6 +311,7 @@
 
     const modeRaw = firstPresent(
       r.verification_mode,
+      l3Qa ? l3Qa.verification_mode : undefined,
       extra.verification_mode,
       sessRaw.verification_mode,
       l.verification_mode,
@@ -318,24 +332,48 @@
         extra.build_smoke_reason
       ) || ""
     );
-    const l2_decision = String(firstPresent(r.l2_decision, l2.decision, extra.l2_decision) || "").toUpperCase();
+    const l2_decision = String(
+      firstPresent(r.l2_decision, l2.decision, r.verdict, l3Qa ? l3Qa.verdict : undefined, extra.l2_decision) || ""
+    ).toUpperCase();
     const l2_reviewer = String(
-      firstPresent(r.l2_reviewer, l2.reviewer_model, l2.reviewer, extra.l2_reviewer) || ""
+      firstPresent(r.l2_reviewer, l2.reviewer_model, l2.reviewer, l3Qa ? l3Qa.reviewer_model : undefined, extra.l2_reviewer) || ""
     );
     const reviewedRaw = firstPresent(
       r.l2_reviewed_files_count,
       r.reviewed_files_count,
+      l3Qa ? l3Qa.l2_reviewed_files_count : undefined,
+      l3Qa ? l3Qa.reviewed_files_count : undefined,
       extra.l2_reviewed_files_count,
       extra.reviewed_files_count
     );
     const reviewedNum = reviewedRaw === undefined || reviewedRaw === null ? NaN : Number(reviewedRaw);
     const l2_reviewed_files = Number.isFinite(reviewedNum) ? reviewedNum : null;
-    const blockingRaw = firstPresent(r.blocking_reasons, extra.blocking_reasons, sessRaw.blocking_reasons, l.blocking_reasons);
+    const blockingRaw = firstPresent(
+      r.blocking_reasons,
+      l3Qa ? l3Qa.blocking_reasons : undefined,
+      l3Integration ? l3Integration.release_blockers : undefined,
+      extra.blocking_reasons,
+      sessRaw.blocking_reasons,
+      l.blocking_reasons
+    );
     const blocking_reasons = Array.isArray(blockingRaw) ? blockingRaw.map((x) => String(x)) : [];
-    const passedRaw = firstPresent(r.passed, extra.passed);
+    const passedRaw = firstPresent(r.passed, l3Qa ? l3Qa.passed : undefined, extra.passed);
     const qa_passed = typeof passedRaw === "boolean" ? passedRaw : null;
-    const eligibleRaw = firstPresent(r.release_eligible, extra.release_eligible);
+    const eligibleRaw = firstPresent(r.release_eligible, l3Qa ? l3Qa.release_eligible : undefined, extra.release_eligible);
     const release_eligible = typeof eligibleRaw === "boolean" ? eligibleRaw : null;
+    const realEntryRaw = firstPresent(r.real_entry, l3Qa ? l3Qa.real_entry : undefined, l3Integration ? l3Integration.real_entry : undefined);
+    const real_entry = realEntryRaw && typeof realEntryRaw === "object" ? realEntryRaw : null;
+    const seamReceiptsRaw =
+      (Array.isArray(l3Integration?.seam_receipts) && l3Integration.seam_receipts) ||
+      (Array.isArray(sessRaw?.seam_receipts) && sessRaw.seam_receipts) ||
+      [];
+    const seam_summary = seamReceiptsRaw.length
+      ? {
+          total: seamReceiptsRaw.length,
+          passed: seamReceiptsRaw.filter((sr) => String(sr.status || "").toUpperCase() === "PASS").length,
+          failed: seamReceiptsRaw.filter((sr) => String(sr.status || "").toUpperCase() === "FAILED").length,
+        }
+      : null;
     // 证据目录索引：/evidence 会列出已归档报告文件，即使报告正文未随接口返回
     const evidenceIndex =
       (ev.evidence && typeof ev.evidence === "object" && ev.evidence) ||
@@ -352,7 +390,7 @@
         qa_report_files[0]
       ) || ""
     );
-    const verified_at = String(firstPresent(r.verified_at, extra.verified_at) || "");
+    const verified_at = String(firstPresent(r.verified_at, l3Qa ? l3Qa.verified_at : undefined, extra.verified_at) || "");
 
     const negatives = [];
     if (verification_mode === "mock") negatives.push("verification_mode=mock");
@@ -361,6 +399,9 @@
     if (build_smoke_run_mode === "MOCK") negatives.push("build_smoke.run_mode=MOCK");
     if (l2_reviewer && /mock/i.test(l2_reviewer)) negatives.push("l2_reviewer=mock");
     if (l2_reviewed_files === 0) negatives.push("l2_reviewed_files=0");
+    if (l2_decision === "NO_VERDICT") negatives.push("l2_decision=NO_VERDICT");
+    if (real_entry && real_entry.passed === false) negatives.push("real_entry=FAIL");
+    if (seam_summary && seam_summary.failed > 0) negatives.push(`seam_failed=${seam_summary.failed}`);
     if (blocking_reasons.length) negatives.push("blocking_reasons");
     if (qa_passed === false) negatives.push("qa_passed=false");
     if (release_eligible === false) negatives.push("release_eligible=false");
@@ -375,7 +416,9 @@
         l2_reviewer ||
         l2_reviewed_files !== null ||
         blocking_reasons.length ||
-        qa_passed !== null
+        qa_passed !== null ||
+        real_entry ||
+        seam_summary
     );
     const stateKey = stateName || sessRaw.project_state || l.l2_state || "";
     const truthTone = truth === "real" ? modeTone("live") : truth === "non_real" ? modeTone("mixed") : modeTone("unknown");
@@ -398,6 +441,8 @@
       blocking_reasons,
       qa_passed,
       release_eligible,
+      real_entry,
+      seam_summary,
       report_ref,
       qa_report_files,
       verified_at,
@@ -441,6 +486,17 @@
     chips.push(
       `<span class="studio-truth-chip" data-field="blocking_reasons" style="${chipStyle}">blocking_reasons：${esc(blockingText)}</span>`
     );
+    if (v.real_entry) {
+      const reText = v.real_entry.passed === true ? "通过" : v.real_entry.passed === false ? "失败" : String(v.real_entry.status || "未知");
+      chips.push(
+        `<span class="studio-truth-chip" data-field="real_entry" style="${chipStyle}">真实入口：${esc(reText)}${v.real_entry.engine ? ` (${esc(v.real_entry.engine)})` : ""}</span>`
+      );
+    }
+    if (v.seam_summary && v.seam_summary.total > 0) {
+      chips.push(
+        `<span class="studio-truth-chip" data-field="seam_receipts" style="${chipStyle}">接缝回执：${v.seam_summary.passed}/${v.seam_summary.total} 通过${v.seam_summary.failed ? ` · ${v.seam_summary.failed} 失败` : ""}</span>`
+      );
+    }
     const warningHtml = v.is_released_unverified
       ? `<span class="studio-truth-warning" style="font-weight:600; color:${v.truth === "non_real" ? "#f0b3a6" : "var(--gold-bright, #e0b35c)"};">⚠ ${
           v.truth === "non_real" ? "已发布但未经真实验收" : "已发布但验收真实性未知"
@@ -492,10 +548,10 @@
 
   function truthForLink(item) {
     const pid = item?.project_id || "";
-    if (!pid) return buildProjectTruthView("", "", null, null, null);
+    if (!pid) return buildProjectTruthView("", "", null, null, null, null);
     const cached = state.projectEvidence[pid] || {};
     const session = cached.session || (state.l2?.project_id === pid ? state.l2 : null);
-    return buildProjectTruthView(pid, item?.l2_state || session?.project_state || "", cached.evidence, session, item);
+    return buildProjectTruthView(pid, item?.l2_state || session?.project_state || "", cached.evidence, session, item, cached.execution);
   }
 
   function applyVerificationBanner(view, noteHtml = "") {
@@ -527,7 +583,7 @@
       </div>`;
       return;
     }
-    const view = buildProjectTruthView(pid, stateName, cached.evidence, session, link);
+    const view = buildProjectTruthView(pid, stateName, cached.evidence, session, link, cached.execution);
     if (cached.error && !view.has_data) {
       applyVerificationBanner(
         view,
@@ -555,20 +611,25 @@
     state.projectEvidence[pid] = { ...(cached || {}), loading: true, key };
     renderVerificationBanner();
     const base = `/orchestrator/api/projects/${encodeURIComponent(pid)}`;
+    const execUrl = `/execution/api/projects/${encodeURIComponent(pid)}/execution`;
     let evidenceRaw = null;
     let sessionRaw = null;
+    let execRaw = null;
     try {
-      const [evResp, seResp] = await Promise.all([
+      const [evResp, seResp, exResp] = await Promise.all([
         fetch(`${base}/evidence`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
         fetch(`${base}/session`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        fetch(execUrl).then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
       evidenceRaw = evResp && typeof evResp === "object" ? evResp : null;
       sessionRaw = seResp && seResp.session && typeof seResp.session === "object" ? seResp.session : null;
+      execRaw = exResp && typeof exResp === "object" ? exResp : null;
     } catch (_) {
       evidenceRaw = null;
       sessionRaw = null;
+      execRaw = null;
     }
-    const failed = !evidenceRaw && !sessionRaw;
+    const failed = !evidenceRaw && !sessionRaw && !execRaw;
     state.projectEvidence[pid] = {
       key,
       at: Date.now(),
@@ -576,6 +637,7 @@
       loading: false,
       evidence: evidenceRaw,
       session: sessionRaw,
+      execution: execRaw,
       error: failed ? "接口未返回验收证据" : "",
     };
     renderVerificationBanner();
@@ -1059,6 +1121,10 @@
       hydratePoolState(res);
       await refreshStudioStatus();
       const ap = res.applied || {};
+      const notices = [];
+      if (ap.mode_notice && ap.mode_notice.message) notices.push(String(ap.mode_notice.message));
+      if (ap.mode_mismatch) notices.push(String(ap.mode_mismatch));
+      state.poolLastNotice = notices;
       if (forceSingleModelId) {
         const picked = (res.models || []).find((m) => m.id === forceSingleModelId);
         const name = picked ? (picked.label || picked.model || picked.runtime) : forceSingleModelId;
@@ -1066,10 +1132,13 @@
       } else {
         toast(
           hasLive
-            ? `已同步生效到三层：L1(${ap.deliberation || 0}) · L2 QA(${ap.orchestrator || 0}) · L3(${ap.execution_mode || "api"})`
+            ? `已同步生效到三层：L1(${ap.deliberation || 0}) · L2(${ap.orchestrator || 0}) · L3(${ap.execution_mode || "api"})`
             : "当前无已启用实机模型，已切换为 Mock 仿真模式",
           "ok"
         );
+      }
+      for (const n of notices) {
+        toast(n, "warn");
       }
     } catch (err) {
       toast(err.message, "err");
@@ -1145,7 +1214,10 @@
       )
       .join("");
 
-    const warningsHtml = (diag.warnings || [])
+    const warningsHtml = [
+      ...(state.poolLastNotice || []),
+      ...(diag.warnings || []),
+    ]
       .map((w) => `<div class="warn-banner">⚠ ${esc(w)}</div>`)
       .join("");
 
@@ -1313,6 +1385,7 @@
             <span class="panel-sub" style="margin:0;">扫描来源（已取消白名单限制，完整扫描本机可用模型）：</span>
             <label class="filter-toggle-item"><input type="checkbox" id="mp-opt-cli" ${state.poolAllowCli ? "checked" : ""} ${state.poolBusy ? "disabled" : ""} /> 包含本地 CLI（如 agy-cli / codex-cli）</label>
             <label class="filter-toggle-item"><input type="checkbox" id="mp-opt-nonmagpie" ${state.poolAllowNonMagpie ? "checked" : ""} ${state.poolBusy ? "disabled" : ""} /> 包含 Ollama / LM Studio / 自定义网关</label>
+            <label class="filter-toggle-item"><input type="checkbox" id="mp-opt-exclude-expensive" ${state.poolExcludeExpensive ? "checked" : ""} ${state.poolBusy ? "disabled" : ""} /> 排除高价模型</label>
           </div>
           ${
             state.poolEndpoints.length
@@ -1379,7 +1452,7 @@
         const res = await apiPost("/api/studio/model-pool/refresh", {
           custom_endpoints: state.poolEndpoints,
           allow_cli: state.poolAllowCli,
-          exclude_expensive: false,
+          exclude_expensive: state.poolExcludeExpensive,
           allow_non_magpie: state.poolAllowNonMagpie,
         });
         hydratePoolState(res);
@@ -1405,6 +1478,12 @@
     if ($("mp-opt-nonmagpie")) {
       $("mp-opt-nonmagpie").onchange = (e) => {
         state.poolAllowNonMagpie = e.target.checked;
+        void doRefresh();
+      };
+    }
+    if ($("mp-opt-exclude-expensive")) {
+      $("mp-opt-exclude-expensive").onchange = (e) => {
+        state.poolExcludeExpensive = e.target.checked;
         void doRefresh();
       };
     }
@@ -1942,7 +2021,8 @@
           type: "studio:open-delta-rfc",
           project_id: msg.project_id,
           submitted: Boolean(msg.submitted),
-          prefill: msg.prefill_rfc || null,
+          prefill: msg.prefill_rfc || msg.change_request || null,
+          change_request: msg.change_request || null,
         });
         toast(
           msg.submitted ? "修改需求已同步回策划方案，请确认新版定稿" : "修改需求已转入策划构思页",

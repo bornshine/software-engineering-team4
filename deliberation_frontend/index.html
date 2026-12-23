@@ -101,8 +101,27 @@
       <p class="hn-hint">
         融合卡之后有新点子、看着设计图想改哪里，都可以直接写在这里。只把还没落实的少量发言带入下一次生成，不堆上下文。
       </p>
+      <div class="hn-controls">
+        <div id="human-note-filters" class="hn-filter-group" role="tablist" aria-label="发言状态筛选">
+          <button type="button" class="hn-filter-btn active" data-hn-filter="all">全部</button>
+          <button type="button" class="hn-filter-btn" data-hn-filter="open">待带入</button>
+          <button type="button" class="hn-filter-btn" data-hn-filter="applied">已落实</button>
+        </div>
+        <span id="human-note-summary" class="hn-summary"></span>
+      </div>
       <div id="human-note-list" class="hn-list"></div>
-      <textarea id="human-note-input" class="input hn-textarea" rows="4" placeholder="例如：这两张卡合起来，我想改成……；首屏不要放这么多字；主角其实是个……"></textarea>
+      <div class="hn-target-row">
+        <label for="human-note-target-select" class="hn-target-label">作用范围</label>
+        <select id="human-note-target-select" class="select-box hn-target-select">
+          <option value="auto">自动按当前步骤</option>
+          <option value="general">整体想法</option>
+          <option value="design_board">设计图修改</option>
+          <option value="step1_fusion">卡片融合</option>
+          <option value="step2">方案评审</option>
+          <option value="step3">详细设计</option>
+        </select>
+      </div>
+      <textarea id="human-note-input" class="input hn-textarea" rows="4" placeholder="例如：这两张卡合起来，我想改成……；首屏不要放这么多字；主角其实是个……（Ctrl+Enter 快速记下）"></textarea>
       <div class="hn-actions">
         <span id="human-note-target-hint" class="panel-hint"></span>
         <button id="btn-human-note-submit" type="button" class="primary-btn">记下，带入下一步 →</button>
