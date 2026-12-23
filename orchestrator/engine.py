@@ -117,7 +117,7 @@ from .architecture_planner import (
     plan_architecture,
     save_architecture,
 )
-from .dag_builder import build_task_graph
+from .dag_builder import build_task_graph, refresh_task_writable_paths
 from .delegation_contract import (
     MERGE_AUDIT_RECEIPT_SCHEMA,
     build_delivery_directive,
@@ -952,8 +952,11 @@ class OrchestratorEngine:
                 check_config, check_config_error = None, str(exc)
             gov_cfg = self._acceptance_governance_config()
             if gov_cfg.get("new_project_basis_version") == GOVERNED_BASIS_SCHEMA_VERSION:
+                from se_contracts.check_registry import get_registered_numeric_probes
+
                 contract = compile_acceptance_contract(
                     session, b, plan["groups"], architecture=architecture,
+                    registered_numeric_probes=get_registered_numeric_probes(),
                 )
                 plan["published_plan"] = publish_plan(
                     session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])},
@@ -980,7 +983,13 @@ class OrchestratorEngine:
             "paused_by_control": False,
         }
         if contract is not None:
-            state["seam_acceptance_contract"] = contract.model_dump(mode="json")
+            contract_dump = contract.model_dump(mode="json")
+            state["seam_acceptance_contract"] = contract_dump
+            state["acceptance_contract"] = contract_dump
+        if isinstance(plan.get("published_plan"), dict):
+            basis_now = ((plan["published_plan"].get("acceptance") or {}).get("acceptance_basis")) or {}
+            if basis_now.get("schema_version"):
+                state["basis_schema_version"] = str(basis_now["schema_version"])
         if architecture is not None:
             state["architecture_hash"] = plan.get("architecture_hash")
         self._save_e1_e8_state(session.project_id, state)
@@ -1583,6 +1592,31 @@ class OrchestratorEngine:
             pending_desc = [
                 p for p in (desc_state.get("proposals") or []) if isinstance(p, dict) and p.get("status") == "pending"
             ]
+            verified_sr = dict(state.get("verified_seam_receipts") or {})
+            latest_sr = dict(state.get("latest_seam_receipts") or {})
+            merged_sr: Dict[str, Dict[str, Any]] = {}
+            for _cp_id, _rec in verified_sr.items():
+                if isinstance(_rec, dict):
+                    merged_sr[_cp_id] = dict(_rec)
+            for _cp_id, _rec in latest_sr.items():
+                if isinstance(_rec, dict):
+                    merged_sr[_cp_id] = dict(_rec)
+            seam_diags: Dict[str, Dict[str, Any]] = {}
+            if any(str(r.get("status") or "").upper() in ("FAILED", "FAIL") for r in merged_sr.values()):
+                from .fault_localizer import diagnose_failure as _diagnose_seam_failure
+                _gov_cfg = self._acceptance_governance_config()
+                for _cp_id, _rec in merged_sr.items():
+                    if str(_rec.get("status") or "").upper() in ("FAILED", "FAIL"):
+                        seam_diags[_cp_id] = _diagnose_seam_failure(
+                            scope_id=_cp_id,
+                            session=session,
+                            bundle=bundle,
+                            e1_state=state,
+                            seam_receipt=_rec,
+                            auto_reopen_high_confidence_only=bool(
+                                _gov_cfg.get("auto_reopen_high_confidence_only", False)
+                            ),
+                        )
             return {
                 "project_id": session.project_id,
                 "spec_version": session.spec_version,
@@ -1603,6 +1637,8 @@ class OrchestratorEngine:
                 "qa_final": state.get("qa_final"),
                 "l3_integration": state.get("l3_integration"),
                 "l3_completion": state.get("l3_completion"),
+                "seam_receipts": merged_sr,
+                "seam_diagnoses": seam_diags,
                 "architecture": architecture_view,
                 "descoping": {
                     "summary": desc_state.get("summary"),
@@ -1932,6 +1968,8 @@ class OrchestratorEngine:
             if validation.load_mode == "NEW":
                 if force_new_project and existing is not None:
                     self.store.reset_project(bundle.manifest.project_id)
+                    if hasattr(self.channel, "reset_cursor"):
+                        self.channel.reset_cursor(bundle.manifest.project_id)
                 return self._init_new_project(bundle, validation.warnings, engine_plugin_id=engine_plugin_id), "NEW"
             if validation.load_mode == "RESUME":
                 assert existing is not None
@@ -2252,6 +2290,7 @@ class OrchestratorEngine:
                     or ""
                 ).strip()
                 base_tp = session.tech_profile
+                old_engine_plugin_id = str(getattr(base_tp, "engine_plugin_id", "") or "").strip() if base_tp is not None else ""
                 # P1-3: 引擎缺失明确报错，不默认 web-canvas-ts/HTML。
                 if base_tp is None and not req_plugin_id:
                     raise OrchestratorError(
@@ -2315,10 +2354,23 @@ class OrchestratorEngine:
                 if commit:
                     session.git_commits.append(commit)
                 session.project_state = transition_project_state(session.project_state, ProjectState.RUNNING)
+                new_engine_plugin_id = str(getattr(session.tech_profile, "engine_plugin_id", "") or "").strip()
+                engine_changed = bool(old_engine_plugin_id and new_engine_plugin_id and new_engine_plugin_id != old_engine_plugin_id)
+                if engine_changed:
+                    refresh_task_writable_paths(session.tasks, new_engine_plugin_id)
                 self._refresh_dependencies_locked(session)
                 session.gate_decisions.append(
                     GateDecision(gate_id="G1", target=project_id, option="APPROVE_TECH_PROFILE", note=note, decided_by=actor, decided_at=utc_now_iso())
                 )
+                if engine_changed:
+                    e1_path = self._e1_e8_state_path(project_id)
+                    if e1_path.is_file():
+                        try:
+                            prior_e1 = json.loads(e1_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            prior_e1 = {}
+                        if not prior_e1.get("dispatched"):
+                            e1_path.unlink(missing_ok=True)
                 self._load_e1_e8_state(session, bundle)
                 self.store.save_session(session)
                 self._emit(
@@ -2790,33 +2842,55 @@ class OrchestratorEngine:
                     registered_numeric_probes=get_registered_numeric_probes(),
                 )
             workdir = self.workspace_mgr.main_workspace(project_id)
-            qa_cfg = self._effective_qa_config()
+            qa_cfg = self.qa_registry.get_qa_spec()
+            state_events = session.state_events
+            is_mock = self.is_mock_mode()
+            contract_rev = contract.contract_revision
+        # Author LLM seam scenarios outside self._lock to avoid blocking the engine.
+        with self._scenario_author_lock_for(project_id):
             active = author_seam_scenarios_for_matrix(
                 workdir,
                 bundle,
                 contract,
-                session.state_events,
+                state_events,
                 checkpoint_id=checkpoint_id,
                 qa_config=qa_cfg,
-                is_mock_mode=self.is_mock_mode(),
+                is_mock_mode=is_mock,
             )
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            plan_groups = (state.get("plan") or {}).get("groups") or {}
+            arch = self._get_architecture(project_id, session.spec_version)
+            latest_contract = self._load_acceptance_contract(state) or contract
             if active:
-                contract = compile_acceptance_contract(
+                latest_contract = compile_acceptance_contract(
                     session,
                     bundle,
                     plan_groups,
                     architecture=arch,
                     registered_numeric_probes=get_registered_numeric_probes(),
                     active_seam_scenarios=active,
-                    contract_revision=contract.contract_revision,
+                    contract_revision=max(latest_contract.contract_revision, contract_rev),
                 )
-            state["seam_acceptance_contract"] = contract.model_dump(mode="json")
+            contract_dump = latest_contract.model_dump(mode="json")
+            state["seam_acceptance_contract"] = contract_dump
+            state["acceptance_contract"] = contract_dump
             self._save_e1_e8_state(project_id, state)
             return {
                 "project_id": project_id,
                 "active_seam_scenarios": active,
-                "contract_revision": contract.contract_revision,
+                "contract_revision": latest_contract.contract_revision,
             }
+
+    @staticmethod
+    def _effective_basis_schema_version(state: Dict[str, Any]) -> str:
+        published = ((state.get("plan") or {}).get("published_plan")) or {}
+        basis = (published.get("acceptance") or {}).get("acceptance_basis") or {}
+        if isinstance(basis, dict) and basis.get("schema_version"):
+            return str(basis["schema_version"])
+        return str(state.get("basis_schema_version") or "acceptance-basis/v2")
 
     def get_acceptance_contract(self, project_id: str) -> Dict[str, Any]:
         """Read-only acceptance contract & governance summary (A2)."""
@@ -2830,7 +2904,7 @@ class OrchestratorEngine:
             return {
                 "project_id": project_id,
                 "spec_version": session.spec_version,
-                "basis_schema_version": state.get("basis_schema_version") or "acceptance-basis/v2",
+                "basis_schema_version": self._effective_basis_schema_version(state),
                 "acceptance_contract": (state.get("seam_acceptance_contract") or state.get("acceptance_contract")),
                 "migration_diff_v2_v3": state.get("migration_diff_v2_v3"),
                 "g2_reapproval_required": bool(state.get("g2_reapproval_required", False)),
@@ -2869,7 +2943,7 @@ class OrchestratorEngine:
             return {
                 "project_id": project_id,
                 "spec_version": session.spec_version,
-                "basis_schema_version": state.get("basis_schema_version") or "acceptance-basis/v2",
+                "basis_schema_version": self._effective_basis_schema_version(state),
                 "receipts": merged_receipts,
                 "verified_seam_receipts": verified,
                 "diagnoses": diagnoses,
@@ -2955,7 +3029,9 @@ class OrchestratorEngine:
                     architecture=self._get_architecture(project_id, session.spec_version),
                     registered_numeric_probes=get_registered_numeric_probes(),
                 )
-                state["seam_acceptance_contract"] = contract.model_dump(mode="json")
+                contract_dump = contract.model_dump(mode="json")
+                state["seam_acceptance_contract"] = contract_dump
+                state["acceptance_contract"] = contract_dump
             ccr_data = dict(payload or {})
             ccr_data.setdefault("project_id", project_id)
             ccr_data.setdefault("spec_version", session.spec_version)
@@ -2970,7 +3046,7 @@ class OrchestratorEngine:
 
     def decide_project_ccr(self, project_id: str, ccr_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         """Stage B: decide a pending CCR (human or B3-gated auto policy)."""
-        from .acceptance_governor import decide_ccr
+        from .acceptance_governor import _ensure_gov_state, decide_ccr, evaluate_shadow_mode_exit_gate
 
         with self._lock:
             session = self._load_session(project_id)
@@ -2980,6 +3056,13 @@ class OrchestratorEngine:
             if contract is None:
                 raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_MISSING", "项目缺少 acceptance_contract/v1。")
             gov_cfg = self._acceptance_governance_config()
+            gov_state = _ensure_gov_state(state)
+            exit_gate = evaluate_shadow_mode_exit_gate(
+                gov_state.get("shadow_records") or [],
+                incident_count=int(gov_state.get("incident_count", 0) or 0),
+                owner_signoff=gov_state.get("b3_owner_signoff")
+                or (gov_cfg.get("envelope_policy") or {}).get("b3_owner_signoff"),
+            )
             try:
                 updated, decision, adj = decide_ccr(
                     state,
@@ -2991,10 +3074,15 @@ class OrchestratorEngine:
                     new_threshold=payload.get("new_threshold"),
                     use_auto_policy=bool(payload.get("use_auto_policy", False)),
                     raw_policy=gov_cfg.get("envelope_policy"),
-                    b3_exit_gate_passed=bool(payload.get("b3_exit_gate_passed", False)),
+                    b3_exit_gate_passed=bool(exit_gate.get("passed", False)),
                 )
             except KeyError as exc:
                 raise OrchestratorError("ERR_CCR_NOT_FOUND", str(exc)) from exc
+            except ValueError as exc:
+                raise OrchestratorError("ERR_CCR_INVALID_STATE", str(exc)) from exc
+            contract_dump = updated.model_dump(mode="json")
+            state["seam_acceptance_contract"] = contract_dump
+            state["acceptance_contract"] = contract_dump
             self._save_e1_e8_state(project_id, state)
             self._emit(session, "CCR_DECIDED", payload=decision.model_dump(mode="json"))
             self.store.save_session(session)
@@ -3019,6 +3107,9 @@ class OrchestratorEngine:
                 updated, adj = revoke_adjustment(state, contract, change_id, actor=actor)
             except KeyError as exc:
                 raise OrchestratorError("ERR_ADJUSTMENT_NOT_FOUND", str(exc)) from exc
+            contract_dump = updated.model_dump(mode="json")
+            state["seam_acceptance_contract"] = contract_dump
+            state["acceptance_contract"] = contract_dump
             self._save_e1_e8_state(project_id, state)
             self._emit(session, "CONTRACT_ADJUSTMENT_REVOKED", payload={"change_id": change_id, "actor": actor, "contract_revision": updated.contract_revision})
             self.store.save_session(session)
@@ -3059,6 +3150,13 @@ class OrchestratorEngine:
             if isinstance(cp, dict) and cp.get("checkpoint_id")
         }
         seam_clauses = list((((basis.get("seam_contract") or basis.get("acceptance_contract")) or {}).get("seam_clauses")) or [])
+        approved_files = ((basis.get("scenario_approval") or {}).get("files")) or {}
+        approved_scenario_digests: Dict[str, str] = {}
+        if isinstance(approved_files, dict):
+            for _rel, _meta in approved_files.items():
+                if isinstance(_meta, dict) and _meta.get("sha256"):
+                    _norm = str(_rel or "").replace("\\", "/").lstrip("./")
+                    approved_scenario_digests[_norm] = str(_meta["sha256"])
         accepted: List[str] = []
         rejected: List[Dict[str, Any]] = []
         for raw in seam_receipts or []:
@@ -3080,6 +3178,7 @@ class OrchestratorEngine:
                 expected_head_tree=head_tree_sha256,
                 expected_basis_sha256=basis_sha,
                 expected_group_revisions=expected_group_revisions,
+                approved_scenario_digests=approved_scenario_digests or None,
                 require_real=require_real,
             )
             if not ok:
@@ -3094,6 +3193,7 @@ class OrchestratorEngine:
                 "head_tree_sha256": head_tree_sha256,
                 "runner_env_digest": raw.get("runner_env_digest"),
                 "seam_runner_code_digest": raw.get("seam_runner_code_digest"),
+                "group_revisions": dict(raw.get("group_revisions") or {}),
                 "status": SeamReceiptStatus.PASS.value,
                 "verified_at": raw.get("verified_at"),
             }
@@ -3122,7 +3222,7 @@ class OrchestratorEngine:
     ) -> Dict[str, Any]:
         """L2 Layer 1 + Layer 2 audit of L3-reported seam receipts and XINTEG projection."""
         with self._lock:
-            session = self.store.load_session(project_id)
+            session = self._load_session(project_id)
             state = self._load_e1_e8_state(session)
             result = self._audit_and_project_seam_receipts_locked(
                 session,
@@ -3394,8 +3494,26 @@ class OrchestratorEngine:
                 ):
                     _existing_invalid = True
                     break
+        _pending_allowed_paths: Set[str] = set()
+        if pending_scenario and isinstance(existing, dict):
+            for _rid, _entry in pending_scenario:
+                _req = _entry.get("request") if isinstance(_entry.get("request"), dict) else {}
+                _tid = str(_req.get("task_id") or "")
+                _task = session.tasks.get(_tid)
+                if _task is not None and _task.req_id:
+                    _pending_allowed_paths.add(f"{get_scenario_dir(_task.req_id)}index.yaml")
+            for _rel in set(existing) | set(files):
+                if _rel in _pending_allowed_paths:
+                    continue
+                if existing.get(_rel) != files.get(_rel):
+                    from se_contracts.write_scope import is_seam_scenario_path
+                    if not is_seam_scenario_path(_rel):
+                        raise OrchestratorError(
+                            "ERR_ACCEPTANCE_BATCH_ACTIVE",
+                            f"待冻结 CCR 仅允许修改相关场景文件，拒绝无关变更：{_rel}",
+                        )
         migrating = bool(state["dispatched"]) and (
-            existing is None or existing == files or _existing_invalid)
+            existing is None or existing == files or _existing_invalid or bool(pending_scenario))
         if state["dispatched"] and not migrating:
             raise OrchestratorError(
                 "ERR_ACCEPTANCE_BATCH_ACTIVE", "已有派发授权，请通过新需求版本重新批准并验收。")
@@ -3408,12 +3526,26 @@ class OrchestratorEngine:
         seam_args = {}
         if restore_seams:
             if compiled is None:
+                from se_contracts.check_registry import get_registered_numeric_probes
+
                 compiled = compile_acceptance_contract(
                     session, bundle, plan["groups"],
-                    architecture=self._get_architecture(session.project_id, session.spec_version))
-                state["seam_acceptance_contract"] = compiled.model_dump(mode="json")
+                    architecture=self._get_architecture(session.project_id, session.spec_version),
+                    registered_numeric_probes=get_registered_numeric_probes(),
+                )
+                contract_dump = compiled.model_dump(mode="json")
+                state["seam_acceptance_contract"] = contract_dump
+                state["acceptance_contract"] = contract_dump
             if seam and seam.get("contract_sha256") != compiled.contract_sha256():
                 raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_DRIFT", "无法按原接缝契约恢复检查点和运行器摘要。")
+            seam = compiled.summary()
+            checkpoints = compiled.seam_checkpoints
+            digests = compiled.trusted_seam_runner_digests
+        elif (
+            compiled is not None
+            and isinstance(seam, dict)
+            and compiled.contract_revision > int(seam.get("contract_revision") or 0)
+        ):
             seam = compiled.summary()
             checkpoints = compiled.seam_checkpoints
             digests = compiled.trusted_seam_runner_digests
@@ -3438,6 +3570,10 @@ class OrchestratorEngine:
             previous_contract=old_contract if compile_intent else None,
             migration=migration, **seam_args)
         published_now = plan["published_plan"]
+        _basis_final = ((published_now.get("acceptance") or {}).get("acceptance_basis")) or {}
+        if isinstance(_basis_final, dict) and _basis_final.get("schema_version"):
+            state["basis_schema_version"] = str(_basis_final["schema_version"])
+        state["g2_reapproval_required"] = False
         for rid, entry in pending_scenario:
             adj = entry.get("adjudication") or {}
             decision_record = {
@@ -3461,12 +3597,20 @@ class OrchestratorEngine:
             state.setdefault("scenario_refreeze_decisions", {})[rid] = deepcopy(
                 decision_record)
             request = entry.get("request") if isinstance(entry.get("request"), dict) else {}
-            grant = (state.get("dispatched") or {}).get(entry.get("group_id"))
+            gid = entry.get("group_id")
+            grant = (state.get("dispatched") or {}).get(gid)
             if grant is not None:
                 grant.update(status="REWORK_REQUESTED",
                              rework_task_ids=[request.get("task_id")],
                              criteria_change_id=rid)
-                self._release_group_budget_reservation(session, state, entry.get("group_id"))
+                grant.pop("pending_event", None)
+                state.setdefault("pending_deliveries", {}).pop(gid, None)
+                self._release_group_budget_reservation(session, state, gid)
+            _req_tid = request.get("task_id")
+            if _req_tid and _req_tid in session.tasks:
+                _rt = session.tasks[_req_tid]
+                if _rt.state in (TaskStatus.RUNNING, TaskStatus.WAITING_VERIFY, TaskStatus.SUCCEEDED):
+                    _rt.state = TaskStatus.FAILED
             self._emit(session, "CRITERIA_CHANGE_ADJUDICATED", payload={
                 "request_id": rid, "decision": "APPROVE",
                 "effective_via": "g2_scenario_refreeze",
@@ -4237,6 +4381,7 @@ class OrchestratorEngine:
                     rejected_messages[eid] = {"digest": digest, "reason": reason, "at": utc_now_iso()}
                 self._reject_incoming_message(project_id, session.spec_version, msg, reason)
 
+            buffered_seam_batches: List[Tuple[str, str, List[Any]]] = []
             for msg in messages:
                 ev = msg["event"]
                 eid = str(ev.get("event_id") or "")
@@ -4307,7 +4452,9 @@ class OrchestratorEngine:
                         # pending payload instead of dedup-swallowing it.
                         pending = state["pending_deliveries"].get(gid) or {}
                         old_payload = pending.get("delivery_payload") or {}
-                        if (payload.get("merge_audit_receipt")
+                        if (disp.get("status") not in ("MILESTONE_ACTIVE", "TECH_ACCEPTED", "REWORK_REQUESTED")
+                                and bool(pending)
+                                and payload.get("merge_audit_receipt")
                                 and not old_payload.get("merge_audit_receipt")):
                             state["pending_deliveries"][gid] = {
                                 "delivery_payload": payload,
@@ -4341,6 +4488,13 @@ class OrchestratorEngine:
                         and bool(payload.get("merge_audit_receipt")))
                     if disp.get("rework_stop") and not _is_requested_resend:
                         _reject_business(msg, eid, digest, "E8 返工已停止，须由 L2 重新授权")
+                        continue
+                    if disp.get("status") in ("MILESTONE_ACTIVE", "REWORK_REQUESTED"):
+                        ignored_deliveries.append(gid)
+                        if eid:
+                            seen_ids[eid] = digest
+                        self._save_e1_e8_state(project_id, state)
+                        self.channel.ack_incoming(project_id, session.spec_version, msg)
                         continue
                     if previous and disp.get("receipt"):
                         disp.setdefault("previous_receipts", []).append(disp.pop("receipt"))
@@ -4436,6 +4590,7 @@ class OrchestratorEngine:
                                 self._release_group_budget_reservation(session, state, gid)
                                 grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
                                              criteria_change_id=request["request_id"])
+                                grant.pop("pending_event", None)
                                 task.state = TaskStatus.FAILED
                                 record.update(status="APPROVED", auto_approver="L2_ENVELOPE_POLICY/v1",
                                               plan_sha256_after=advanced["plan_sha256"],
@@ -4469,22 +4624,13 @@ class OrchestratorEngine:
                             decided_by="orchestrator",
                         )
                         self._emit(session, "BUDGET_EXHAUSTED", payload={"reason": reason})
-                    # v6: when the report carries scheduling pressure, plan descoping automatically.
+                    # Buffer E12 seam_receipts until after _sync_l3_integration_qa_state refreshes authoritative head_tree.
                     if isinstance(payload.get("seam_receipts"), list) and payload["seam_receipts"]:
-                        head_tree = str(
-                            payload["seam_receipts"][0].get("head_tree_sha256") or ""
-                        )
-                        if head_tree:
-                            try:
-                                state["last_seam_audit"] = self._audit_and_project_seam_receipts_locked(
-                                    session,
-                                    state,
-                                    payload["seam_receipts"],
-                                    head_tree_sha256=head_tree,
-                                    require_real=not self.is_mock_mode(),
-                                )
-                            except Exception as exc:
-                                errors.append({"event_id": eid, "reason": f"接缝回执审计失败: {exc}"})
+                        buffered_seam_batches.append((
+                            eid,
+                            str(payload.get("head_tree") or ""),
+                            list(payload["seam_receipts"]),
+                        ))
                     try:
                         desc_outcome = self._maybe_auto_descope_locked(session, payload)
                         if desc_outcome is not None:
@@ -4534,6 +4680,29 @@ class OrchestratorEngine:
                 l3_qa_sync = self._sync_l3_integration_qa_state(project_id, session, state)
             except Exception as exc:  # 快照同步失败绝不影响投递/回执同步主流程
                 logger.warning("L3 QA 状态同步失败 [project=%s]: %s", project_id, exc)
+            if buffered_seam_batches:
+                auth_tree_fallback = str(
+                    (state.get("l3_integration") or {}).get("head_tree")
+                    or state.get("last_authoritative_head_tree")
+                    or ((state.get("last_l3_integration_receipt") or {}).get("integration") or {}).get("head_tree")
+                    or ""
+                )
+                for _b_eid, _b_tree, _b_receipts in buffered_seam_batches:
+                    try:
+                        _eff_tree = _b_tree or auth_tree_fallback
+                        if not _eff_tree:
+                            raise ValueError("缺少权威 head_tree，拒绝以自报回执树哈希自证。")
+                        state["last_seam_audit"] = self._audit_and_project_seam_receipts_locked(
+                            session,
+                            state,
+                            _b_receipts,
+                            head_tree_sha256=_eff_tree,
+                            require_real=not self.is_mock_mode(),
+                        )
+                    except Exception as exc:
+                        errors.append({"event_id": _b_eid, "reason": f"接缝回执审计失败: {exc}"})
+                self._save_e1_e8_state(project_id, state)
+                self.store.save_session(session)
             if l3_qa_sync is not None and l3_qa_sync.get("changed"):
                 self._save_e1_e8_state(project_id, state)
             confirmed, pending = (
@@ -4947,6 +5116,8 @@ class OrchestratorEngine:
             self._release_group_budget_reservation(session, state, entry["group_id"])
             grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
                          criteria_change_id=request_id)
+            grant.pop("pending_event", None)
+            state.setdefault("pending_deliveries", {}).pop(entry["group_id"], None)
             task.state = TaskStatus.FAILED
             out_of_envelope = request.get("change_type") == "RELAX_OUT_OF_ENVELOPE"
             decision_record = {
@@ -5095,6 +5266,8 @@ class OrchestratorEngine:
             self._release_group_budget_reservation(session, state, entry["group_id"])
             grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
                          criteria_change_id=request_id)
+            grant.pop("pending_event", None)
+            state.setdefault("pending_deliveries", {}).pop(entry["group_id"], None)
             task.state = TaskStatus.FAILED
             state.setdefault("independent_review_decisions", {})[request_id] = deepcopy(record)
             entry.update(
@@ -5194,6 +5367,8 @@ class OrchestratorEngine:
             self._release_group_budget_reservation(session, state, group_id)
             grant.update(status="REWORK_REQUESTED", rework_task_ids=[task_id],
                          criteria_change_id=withdrawal_id)
+            grant.pop("pending_event", None)
+            state.setdefault("pending_deliveries", {}).pop(group_id, None)
             task = session.tasks.get(task_id)
             if task is not None:
                 task.state = TaskStatus.FAILED
@@ -5594,6 +5769,14 @@ class OrchestratorEngine:
                     grant.update(status="REWORK_REQUESTED",
                                  rework_task_ids=sorted(expected_tasks),
                                  projection_resign_reason=reason)
+                    grant.pop("pending_event", None)
+                    state.setdefault("pending_deliveries", {}).pop(gid, None)
+                    self._release_group_budget_reservation(session, state, gid)
+                    for _tid in expected_tasks:
+                        _t = session.tasks.get(_tid)
+                        if _t is not None and _t.state in (TaskStatus.RUNNING, TaskStatus.WAITING_VERIFY):
+                            _t.state = TaskStatus.FAILED
+                    self.store.save_session(session)
                     grants = grant.setdefault("projection_recovery", {})
                     grants[key] = {"action": action, "at": now_iso,
                                    "actor": "system_auto_recovery"}
@@ -5698,10 +5881,13 @@ class OrchestratorEngine:
             "state": integ_state,
             "head_commit": integration.get("head_commit"),
             "head_commit_short": integration.get("head_commit_short"),
+            "head_tree": integration.get("head_tree"),
             "synced_at": now_iso,
             "qa_final": qa,
             "spec_version": session.spec_version,
         }
+        if integration.get("head_tree"):
+            state["last_authoritative_head_tree"] = str(integration["head_tree"])
         published = (state.get("plan") or {}).get("published_plan")
         local = published_acceptance_evidence(published) or {}
         generation = (qa or {}).get("rework_generation")
@@ -5737,15 +5923,21 @@ class OrchestratorEngine:
             summary["recovery_redispatch_groups"] = recovery["redispatch_groups"]
         if recovery.get("audit"):
             summary["projection_recovery"] = recovery["audit"]
+        _recovery_meta = {
+            "projection_recovery": list(summary.get("projection_recovery") or []),
+            "recovery_redispatch_groups": list(summary.get("recovery_redispatch_groups") or []),
+        }
         if approved_scenario_files(published) is not None:
             if plan_sha != local.get("plan_sha256"):
                 return {"changed": False, "state": integ_state, "ignored_reason": "execution_plan_drift",
-                        "expected_plan_sha256": local.get("plan_sha256"), "observed_plan_sha256": plan_sha}
+                        "expected_plan_sha256": local.get("plan_sha256"), "observed_plan_sha256": plan_sha,
+                        **_recovery_meta}
             projection_identity = state.get("l3_reconciliation") or {}
             if (projection_identity.get("plan_sha256") == plan_sha
                     and type(current_generation) is int
                     and current_generation < projection_identity["generation"]):
-                return {"changed": False, "state": integ_state, "ignored_reason": "stale_execution_snapshot"}
+                return {"changed": False, "state": integ_state, "ignored_reason": "stale_execution_snapshot",
+                        **_recovery_meta}
             if type(current_generation) is int:
                 state["l3_reconciliation"] = {"plan_sha256": plan_sha, "generation": current_generation}
         if (session.project_state == ProjectState.AWAITING_RELEASE
@@ -5766,7 +5958,7 @@ class OrchestratorEngine:
                 "project_state": session.project_state.value, "reason": "l3_release_rework"})
             if qa is None or generation != current_generation:
                 return {"changed": True, "failed": False, "state": integ_state,
-                        "project_state": session.project_state.value}
+                        "project_state": session.project_state.value, **_recovery_meta}
         # P1-2: reject_total 打回事件作为一等状态同步到 L2 dispatched
         # （REWORK_REQUESTED + rework 记录），判据见 apply_l3_rework_sync。
         # 同步结果记入 state["l3_rework_sync"] 并发事件，sync_execution
@@ -5839,15 +6031,18 @@ class OrchestratorEngine:
                             "rework_generation"))))):
                 ignored = "completion_receipt_invalid"
         if ignored:
-            return {"changed": False, "state": integ_state, "ignored_reason": ignored}
+            return {"changed": False, "state": integ_state, "ignored_reason": ignored, **_recovery_meta}
         state["l3_qa_cursor"] = {"plan_sha256": local["plan_sha256"], "generation": generation,
                                  "verified_at": verified_at}
         if qa is None or qa.get("passed") is not False:
             # P0 完成态回写：passed + L3 完成态（待总验收/已发布）才投影，
             # 单纯 passed 但仍 COLLECTING 保持旧行为（不假完成）。
             if integ_state in ("AWAITING_TOTAL_ACCEPTANCE", "RELEASED") and qa.get("passed") is True:
-                return self._project_l3_completion(
+                _comp = self._project_l3_completion(
                     project_id, session, state, integration, qa, summary, now_iso)
+                if isinstance(_comp, dict):
+                    return {**_comp, **_recovery_meta}
+                return _comp
             state["l3_integration"] = {
                 **summary,
                 "qa_final_passed": qa.get("passed") if isinstance(qa, dict) else None,
@@ -5857,6 +6052,7 @@ class OrchestratorEngine:
                 "failed": False,
                 "state": integ_state,
                 "qa_final_passed": qa.get("passed") if isinstance(qa, dict) else None,
+                **_recovery_meta,
             }
 
         blocking = [str(x) for x in (qa.get("blocking_reasons") or [])]
@@ -5880,10 +6076,11 @@ class OrchestratorEngine:
                 "state": integ_state,
                 "qa_final_passed": False,
                 "acknowledged": True,
+                **_recovery_meta,
             }
         if session.project_state == ProjectState.QA_FAILED and state.get("l3_qa_failure_notified") == dedup:
             state["l3_integration"] = {**summary, "qa_final_failed": True}
-            return {"changed": False, "failed": True, "state": integ_state, "qa_final_passed": False}
+            return {"changed": False, "failed": True, "state": integ_state, "qa_final_passed": False, **_recovery_meta}
         if session.project_state == ProjectState.AWAITING_RELEASE and integ_state in {"COLLECTING", "REWORK"}:
             if projected.get("verified_at") and verified_at > projected["verified_at"]:
                 state.setdefault("l3_completion_history", []).append(projected)
@@ -5899,6 +6096,7 @@ class OrchestratorEngine:
                 "state": integ_state,
                 "qa_final_passed": False,
                 "ignored_reason": "l2_state_" + session.project_state.value,
+                **_recovery_meta,
             }
         if session.project_state != ProjectState.QA_FAILED:
             session.project_state = transition_project_state(session.project_state, ProjectState.QA_FAILED)
@@ -5999,6 +6197,7 @@ class OrchestratorEngine:
             "qa_final_passed": False,
             "project_state": session.project_state.value,
             "dedup": dedup,
+            **_recovery_meta,
         }
 
     # ------------------------------------------------------------------
@@ -6388,6 +6587,11 @@ class OrchestratorEngine:
             dispatch_rec = state["dispatched"].get(group_id)
             if not dispatch_rec:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", f"执行组 {group_id} 尚未派发，不能接收 E8 交付。")
+            if dispatch_rec.get("status") == "REWORK_REQUESTED":
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    f"执行组 {group_id} 已进入 REWORK_REQUESTED（待重新授权/派发），拒绝接收旧授权交付。",
+                )
             if dispatch_rec.get("status") == "MILESTONE_ACTIVE":
                 receipt = dispatch_rec.get("receipt")
                 if receipt and (delivery_payload is None or (
@@ -7276,7 +7480,8 @@ class OrchestratorEngine:
                 session = self._load_session(project_id)
                 qa_task = session.tasks.get("QA-FINAL")
                 qa_ready = (
-                    session.project_state == ProjectState.RUNNING
+                    self.integration_owner == INTEGRATION_OWNER_ORCHESTRATOR
+                    and session.project_state == ProjectState.RUNNING
                     and qa_task is not None
                     and qa_task.state in (TaskStatus.PENDING, TaskStatus.READY)
                     and all(self._task_satisfied(session.tasks.get(d)) for d in qa_task.depends_on)

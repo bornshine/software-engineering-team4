@@ -70,6 +70,7 @@ def _task_snapshot(task: Any) -> Dict[str, Any]:
         "is_critical": bool(getattr(task, "is_critical", False)),
         "delta_tag": getattr(task, "delta_tag", None),
         "attempts_failed": int(getattr(task, "attempts_failed", 0) or 0),
+        "decision_kind": str(_enum_value(getattr(task, "decision_kind", None)) or "") or None,
         "skip": {
             "waiver": getattr(getattr(task, "skip", None), "waiver", None),
             "reason": str(getattr(getattr(task, "skip", None), "reason", "") or ""),
@@ -205,6 +206,7 @@ PROPOSAL_STATUS_ZH = {
     "pending": "待审批",
     "approved": "已批准",
     "rejected": "已驳回",
+    "superseded": "已失效",
 }
 IN_FLIGHT_TASK_STATES = {"RUNNING", "WAITING_VERIFY", "WAITING_DECISION"}
 ACTIVE_GROUP_STATUSES = {"DISPATCHED", "TECH_ACCEPTED", "MILESTONE_ACTIVE"}
@@ -291,7 +293,7 @@ def _arch_task_is_done(task: Optional[Dict[str, Any]]) -> bool:
     if str(task.get("state") or "") == "SUCCEEDED":
         return True
     skip = task.get("skip")
-    return isinstance(skip, dict) and skip.get("waiver") is True
+    return str(task.get("state") or "") == "SKIPPED" and isinstance(skip, dict) and skip.get("waiver") is True
 
 
 def _arch_task_is_failed(task: Optional[Dict[str, Any]]) -> bool:
@@ -356,9 +358,16 @@ def _build_descoping_projection(
     for proposal in proposals_out:
         if proposal["status"] != "approved":
             continue
+        decision = proposal.get("decision") if isinstance(proposal.get("decision"), dict) else {}
+        approved_tids = set(_as_str_list(decision.get("approved_task_ids"))) if decision.get("approved_task_ids") is not None else None
+        rejected_tids = set(_as_str_list(decision.get("rejected_task_ids"))) if decision.get("rejected_task_ids") is not None else set()
         for change in proposal["changes"]:
             tid = change["task_id"]
             if not tid or tid in tiers_map or change["to_tier"] == "Q3":
+                continue
+            if tid in rejected_tids:
+                continue
+            if approved_tids is not None and tid not in approved_tids:
                 continue
             tiers_map[tid] = {
                 "tier": change["to_tier"],
@@ -659,6 +668,7 @@ def _build_pilot_projection(
         task_hours={str(tid): float((t or {}).get("estimate_hours", 0.0) or 0.0) for tid, t in tasks.items()},
         task_attempts={str(tid): int((t or {}).get("attempts_failed", 0) or 0) for tid, t in tasks.items()},
         task_waived={str(tid): bool(((t or {}).get("skip") or {}).get("waiver")) for tid, t in tasks.items()},
+        task_decisions={str(tid): (t or {}).get("decision_kind") for tid, t in tasks.items()},
         expansion_group_ids=expansion_group_ids or None,
     )
     pilot_set = set(pilot_group_ids)
@@ -780,7 +790,7 @@ def _build_architecture_view(
             estimate = 0.0
         raw_skip = src.get("skip") if isinstance(src.get("skip"), dict) else {}
         skip = {"waiver": raw_skip.get("waiver"), "reason": str(raw_skip.get("reason") or "")}
-        done = present and (state == "SUCCEEDED" or skip["waiver"] is True)
+        done = present and (state == "SUCCEEDED" or (state == "SKIPPED" and skip["waiver"] is True))
         descoped = tier != "Q3"
         return {
             "task_id": tid,
@@ -869,7 +879,13 @@ def _build_architecture_view(
         gids = {str(node["group_id"]) for node in nodes if node.get("group_id")}
         for group in group_rows:
             gid = str(group.get("group_id") or "")
-            if gid and str(group.get("module_id") or "") in (orig_mid, gdd_ref):
+            if not gid:
+                continue
+            arch_mid = str(group.get("architecture_module_id") or "")
+            if arch_mid:
+                if arch_mid == orig_mid:
+                    gids.add(gid)
+            elif not gids and str(group.get("module_id") or "") in (orig_mid, gdd_ref):
                 gids.add(gid)
         gids_sorted = sorted(gids)
 
@@ -969,9 +985,13 @@ def _build_architecture_view(
                     "done": _arch_task_is_done(t) if t else False,
                 }
             )
+        _ov = overview if isinstance(overview, dict) else {}
+        _ov_integ = _ov.get("integration") if isinstance(_ov.get("integration"), dict) else {}
+        _ov_l3_integ = _ov.get("l3_integration") if isinstance(_ov.get("l3_integration"), dict) else {}
         raw_seam_receipts = (
-            (overview or {}).get("seam_receipts")
-            or (overview or {}).get("integration", {}).get("seam_receipts")
+            _ov.get("seam_receipts")
+            or _ov_integ.get("seam_receipts")
+            or _ov_l3_integ.get("seam_receipts")
             or {}
         )
         seam_rec_map: Dict[str, Dict[str, Any]] = {}
@@ -981,7 +1001,7 @@ def _build_architecture_view(
             for rec in raw_seam_receipts:
                 if isinstance(rec, dict) and rec.get("checkpoint_id"):
                     seam_rec_map[str(rec["checkpoint_id"])] = rec
-        seam_diag_map = (overview or {}).get("seam_diagnoses") if isinstance((overview or {}).get("seam_diagnoses"), dict) else {}
+        seam_diag_map = _ov.get("seam_diagnoses") if isinstance(_ov.get("seam_diagnoses"), dict) else {}
         seam_rec = seam_rec_map.get(node_id)
         seam_diag = seam_diag_map.get(node_id)
         node_out = {
@@ -1365,6 +1385,7 @@ def build_project_topology(
                     "title": tid,
                     "kind": "",
                     "role": "",
+                    "priority": "",
                     "state": "MISSING",
                     "depends_on": [],
                     "landing": False,
@@ -1389,7 +1410,7 @@ def build_project_topology(
         done = sum(
             1
             for row in task_rows
-            if row["state"] == "SUCCEEDED" or row.get("skip", {}).get("waiver") is True
+            if row["state"] == "SUCCEEDED" or (row["state"] == "SKIPPED" and row.get("skip", {}).get("waiver") is True)
         )
         total = len(task_rows)
         progress_pct = round(done * 100.0 / total, 1) if total else 0.0
@@ -1427,6 +1448,7 @@ def build_project_topology(
                 "group_id": gid,
                 "group_kind": kind,
                 "module_id": module_id,
+                "architecture_module_id": str(entry.get("architecture_module_id") or "") or None,
                 "module_title": module_title,
                 "title": module_title,
                 "gdd_ref": module_id,
@@ -1531,7 +1553,7 @@ def build_project_topology(
                 "module_id": module_id,
                 "title": meta_mod.get("title")
                 or (mod_group_rows[0]["module_title"] if mod_group_rows else module_id),
-                "priority": meta_mod.get("priority") or (mod_group_rows[0]["tasks"][0]["priority"] if mod_group_rows and mod_group_rows[0]["tasks"] else ""),
+                "priority": meta_mod.get("priority") or (mod_group_rows[0]["tasks"][0].get("priority", "") if mod_group_rows and mod_group_rows[0]["tasks"] else ""),
                 "focus_tier": meta_mod.get("focus_tier"),
                 "pillar_origin": meta_mod.get("pillar_origin"),
                 "summary": meta_mod.get("summary") or "",

@@ -89,6 +89,15 @@ def reconcile_delta_upgrade(
             {"session": session.spec_version, "from": diff.from_version, "to": diff.to_version},
         )
 
+    # P1-3: 引擎信息必须贯穿建图；先校验再排空/清工作树，避免失败造成不可逆破坏。
+    _engine_plugin_id = str(
+        getattr(session.tech_profile, "engine_plugin_id", "") or "").strip()
+    if not _engine_plugin_id:
+        raise OrchestratorError(
+            "ERR_ENGINE_PLUGIN_MISSING",
+            "项目缺少已确认的引擎插件（tech_profile.engine_plugin_id），"
+            "升版建图无法确定写域；请先经 G1 确认引擎。")
+
     # 步骤 0：项目切入 APPLYING_DELTA，排空全部在途任务
     session.project_state = transition_project_state(session.project_state, ProjectState.APPLYING_DELTA)
     store.append_event(
@@ -133,14 +142,6 @@ def reconcile_delta_upgrade(
                 changed_contract_ids.add(k)
 
     # 步骤 3：确定性建出新版 TaskGraph 并估算工期
-    # P1-3: 引擎信息必须贯穿建图；缺失明确报错，不默认 HTML 写域。
-    _engine_plugin_id = str(
-        getattr(session.tech_profile, "engine_plugin_id", "") or "").strip()
-    if not _engine_plugin_id:
-        raise OrchestratorError(
-            "ERR_ENGINE_PLUGIN_MISSING",
-            "项目缺少已确认的引擎插件（tech_profile.engine_plugin_id），"
-            "升版建图无法确定写域；请先经 G1 确认引擎。")
     new_graph = build_task_graph(new_bundle, engine_plugin_id=_engine_plugin_id)
     apply_estimates(new_graph.tasks, config)
     new_task_map: Dict[str, TaskRecord] = {t.task_id: t for t in new_graph.tasks}
@@ -227,6 +228,8 @@ def reconcile_delta_upgrade(
             integ_id = f"INTEG-{old_task.gdd_ref}"
             if integ_id in new_task_map:
                 seeds.add(integ_id)
+        if "INTEG-RUNTIME" in new_task_map:
+            seeds.add("INTEG-RUNTIME")
         if dep_id not in existing_tombstones:
             wpaths = (
                 old_task.writable_paths
@@ -248,8 +251,16 @@ def reconcile_delta_upgrade(
             if dep_commit:
                 session.git_commits.append(dep_commit)
 
-    # 只保留新图中存在的种子节点
-    valid_seeds = {s for s in seeds if s in new_task_map}
+    # 只保留新图中存在的种子节点；A1：solo_only 阻断复用的任务也提前加入脏传播闭包
+    solo_only_blocked: Set[str] = {
+        tid
+        for tid, old_t in session.tasks.items()
+        if tid in new_task_map
+        and old_t.state == TaskStatus.SUCCEEDED
+        and verified_scopes is not None
+        and verified_scopes.get(tid) == "solo_only"
+    }
+    valid_seeds = {s for s in seeds if s in new_task_map} | solo_only_blocked
 
     # 步骤 5：下游传递闭包（A1：同时纳管受影响的 XINTEG-* / 下游 INTEG-* / QA-FINAL）
     dirty = _collect_downstream_closure(valid_seeds, new_graph.edges)
@@ -315,6 +326,10 @@ def reconcile_delta_upgrade(
             new_t.history = list(old_t.history)
             new_t.delta_tag = "DIRTY_RERUN"
             dirty_ids.append(tid)
+            if tid in solo_only_blocked:
+                msg = f"DELTA_REUSE_BLOCKED: {tid} 仅具备 solo_only 证据，未合流/未过接缝，禁止直接复用。"
+                warnings.append(msg)
+                store.append_event(session, "CONSISTENCY_WARNING", task_id=tid, payload={"message": msg})
         elif old_t.state == TaskStatus.SUCCEEDED:
             # A1 (v2.4 §7.2): solo_only evidence MUST NOT be reused as merged/seam-verified.
             scope = verified_scopes.get(tid) if verified_scopes is not None else None

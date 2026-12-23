@@ -147,10 +147,6 @@ def build_backfill_architecture(
             xintegr_tasks.append(task)
             continue
         tasks_by_id[tid_s] = task
-    for tid, task in list(session.tasks.items()):
-        # tolerate task ids that differ from their dict key (defensive)
-        if tid not in tasks_by_id:
-            tasks_by_id[tid] = task
 
     # ------------------------------------------------------------------
     # modules and task membership

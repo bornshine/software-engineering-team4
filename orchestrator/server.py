@@ -187,10 +187,10 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             )
         if length <= 0:
             return {}
-        raw = self.rfile.read(length).decode("utf-8")
-        if not raw.strip():
-            return {}
         try:
+            raw = self.rfile.read(length).decode("utf-8")
+            if not raw.strip():
+                return {}
             obj = json.loads(raw)
             return obj if isinstance(obj, dict) else {}
         except Exception as exc:
@@ -235,10 +235,11 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
     def _stream_events(self, project_id: str, engine: OrchestratorEngine, since_seq: int) -> None:
         engine.get_session(project_id)
+        self.close_connection = True
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         q: queue.Queue[Dict[str, Any]] = queue.Queue()
@@ -247,21 +248,31 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
             if ev.get("project_id") == project_id:
                 q.put(ev)
 
+        last_sent_seq = int(since_seq or 0)
         engine.subscribe_sse(_on_ev)
         try:
             for old in engine.store.read_events(project_id, since_seq=since_seq):
-                chunk = f"id: {old.get('seq', 0)}\nevent: {old.get('event_type', 'message')}\ndata: {json.dumps(old, ensure_ascii=False)}\n\n"
+                old_seq = int(old.get("seq", 0) or 0)
+                if old_seq > last_sent_seq:
+                    last_sent_seq = old_seq
+                chunk = f"id: {old_seq}\nevent: {old.get('event_type', 'message')}\ndata: {json.dumps(old, ensure_ascii=False)}\n\n"
                 self.wfile.write(chunk.encode("utf-8"))
             self.wfile.flush()
             while True:
                 try:
                     ev = q.get(timeout=15.0)
-                    chunk = f"id: {ev.get('seq', 0)}\nevent: {ev.get('event_type', 'message')}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                    ev_seq = int(ev.get("seq", 0) or 0)
+                    if ev_seq and ev_seq <= last_sent_seq:
+                        continue
+                    if ev_seq > last_sent_seq:
+                        last_sent_seq = ev_seq
+                    chunk = f"id: {ev_seq}\nevent: {ev.get('event_type', 'message')}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     self.wfile.write(chunk.encode("utf-8"))
                 except queue.Empty:
                     self.wfile.write(b": heartbeat\n\n")
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except Exception:
+            # Headers already committed (200 OK text/event-stream); never emit HTTP 500 JSON into stream body.
             pass
         finally:
             engine.unsubscribe_sse(_on_ev)
@@ -448,14 +459,22 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/events", path)
             if m:
-                since = int((qs.get("since_seq") or ["0"])[0])
+                raw_since = (qs.get("since_seq") or ["0"])[0]
+                try:
+                    since = int(raw_since or 0)
+                except (TypeError, ValueError) as exc:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", f"since_seq 参数须为整数: {raw_since!r}") from exc
                 self._send_json(200, {"events": engine.store.read_events(m.group(1), since_seq=since)})
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/events/stream", path)
             if m:
                 last_id = self.headers.get("Last-Event-ID") or (qs.get("since_seq") or ["0"])[0]
-                self._stream_events(m.group(1), engine, int(last_id or 0))
+                try:
+                    since_stream = int(last_id or 0)
+                except (TypeError, ValueError) as exc:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", f"since_seq/Last-Event-ID 须为整数: {last_id!r}") from exc
+                self._stream_events(m.group(1), engine, since_stream)
                 return
 
             self._send_error_json(404, "ERR_NOT_FOUND", f"未找到编排器接口: {path}")
@@ -565,10 +584,19 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 if body.get("schema_version") == "change_request/v2":
                     self._send_json(200, engine.export_change_request_v2(m.group(1), body))
                     return
+                raw_req_ids = body.get("impacted_req_ids")
+                if raw_req_ids is None:
+                    raw_req_ids = body.get("affected_req_ids")
+                if raw_req_ids is None:
+                    impacted_req_ids = []
+                elif isinstance(raw_req_ids, list):
+                    impacted_req_ids = [str(x) for x in raw_req_ids]
+                else:
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "impacted_req_ids/affected_req_ids 须为数组。")
                 cr = engine.create_change_request(
                     m.group(1),
                     trigger_source=str(body.get("trigger_source") or "playtest_feedback"),
-                    impacted_req_ids=list(body.get("impacted_req_ids") or body.get("affected_req_ids") or []),
+                    impacted_req_ids=impacted_req_ids,
                     problem_statement=str(body.get("problem_statement") or body.get("summary") or "变更请求"),
                     requested_delta=str(body.get("requested_delta") or body.get("summary") or "按反馈微调"),
                 )

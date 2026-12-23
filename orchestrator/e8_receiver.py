@@ -17,7 +17,7 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 from tempfile import TemporaryDirectory
@@ -857,7 +857,11 @@ def receive_e8_package(
                     raise IntegrationError("E8_TASK_SET_MISMATCH", f"交付项不属于派单任务: {tid}")
                 manifest_files: List[ArtifactFile] = []
                 for entry in files:
-                    path = str(entry["path"])
+                    raw_path = str(entry["path"])
+                    norm_path = PurePosixPath(raw_path.replace("\\", "/")).as_posix()
+                    if "\\" in raw_path or raw_path != norm_path or norm_path.startswith(("/", "../")) or norm_path in ("", "."):
+                        raise IntegrationError("E8_PATH_NOT_CANONICAL", f"交付文件路径未规范化：{raw_path}")
+                    path = norm_path
                     expected_sha = str(entry["sha256"])
                     if path in seen_paths:
                         raise IntegrationError("E8_DUPLICATE_PATH", f"多个交付项声明了同一路径：{path}")

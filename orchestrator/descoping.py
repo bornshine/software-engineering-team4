@@ -1335,9 +1335,10 @@ def _pick_best(
     """
     factors = planner.policy["factors"]
     best: Optional[Dict[str, Any]] = None
+    allowed_auths = ("auto", "human") if authorization == "human" else (authorization,)
     for tid in planner.production_ids:
         ev = planner.evaluate(tid, tiers, counts)
-        if ev["kind"] != "eligible" or ev["authorization"] != authorization:
+        if ev["kind"] != "eligible" or ev["authorization"] not in allowed_auths:
             continue
         cur_tier = _rec_tier(tiers.get(tid))
         to_tier = ev["to_tier"]
@@ -1888,6 +1889,16 @@ def _plan_descoping_impl(
     applied_tids: List[str] = []
     max_iters = int(qi["total_step_cap"])
     iterations = 0
+    best_auto_snap = (
+        copy.deepcopy(tiers),
+        list(applied),
+        list(applied_tids),
+        dict(overrides_cur),
+        bundle_cur,
+        cp_cur,
+        total_cur,
+        dict(counts),
+    )
     while iterations < max_iters:
         gap_now = round(need_target - (cp_before - cp_cur), 2)
         if gap_now <= 0:
@@ -1906,7 +1917,22 @@ def _plan_descoping_impl(
         cp_cur = float(bundle_cur["cp"])
         total_cur = float(bundle_cur["total"])
         counts = planner.counts(tiers)
+        if cp_cur < best_auto_snap[5] - 1e-6:
+            best_auto_snap = (
+                copy.deepcopy(tiers),
+                list(applied),
+                list(applied_tids),
+                dict(overrides_cur),
+                bundle_cur,
+                cp_cur,
+                total_cur,
+                dict(counts),
+            )
         iterations += 1
+    # Roll back trailing zero-CP-gain tier_class=1 steps that never unlocked a CP drop.
+    if len(applied) > len(best_auto_snap[1]):
+        tiers, applied, applied_tids, overrides_cur, bundle_cur, cp_cur, total_cur, counts = best_auto_snap
+        work["tiers"] = tiers
 
     cp_gain_auto = round(cp_before - cp_cur, 2)
     gap_after_auto = round(need_target - cp_gain_auto, 2)
@@ -1921,6 +1947,15 @@ def _plan_descoping_impl(
     bundle_sim = bundle_cur
     overrides_sim = dict(overrides_cur)
     if gap_after_auto > 0:
+        best_sim_snap = (
+            copy.deepcopy(sim_tiers),
+            list(pending_changes),
+            dict(overrides_sim),
+            bundle_sim,
+            cp_sim,
+            total_sim,
+            dict(sim_counts),
+        )
         sim_iters = 0
         while sim_iters < max_iters:
             gap_now = round(need_target - (cp_before - cp_sim), 2)
@@ -1939,7 +1974,19 @@ def _plan_descoping_impl(
             cp_sim = float(bundle_sim["cp"])
             total_sim = float(bundle_sim["total"])
             sim_counts = planner.counts(sim_tiers)
+            if cp_sim < best_sim_snap[4] - 1e-6:
+                best_sim_snap = (
+                    copy.deepcopy(sim_tiers),
+                    list(pending_changes),
+                    dict(overrides_sim),
+                    bundle_sim,
+                    cp_sim,
+                    total_sim,
+                    dict(sim_counts),
+                )
             sim_iters += 1
+        if len(pending_changes) > len(best_sim_snap[1]):
+            sim_tiers, pending_changes, overrides_sim, bundle_sim, cp_sim, total_sim, sim_counts = best_sim_snap
 
     projected_cp = cp_sim
     projected_total = total_sim

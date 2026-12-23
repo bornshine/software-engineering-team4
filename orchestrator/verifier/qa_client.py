@@ -33,6 +33,8 @@ QA_DEFAULT_TIMEOUT_SEC = 180
 QA_MAX_TIMEOUT_SEC = 180  # 与共享 QA 一致，脚本请求 600 秒也截断
 QA_DEFAULT_MAX_ATTEMPTS = 2
 QA_HARD_MAX_ATTEMPTS = 4
+QA_DEFAULT_MAX_TOKENS = 24576
+QA_MAX_TOKENS = 32768
 
 
 def _bounded_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
@@ -66,7 +68,11 @@ class QaModelRegistry:
         self._load_disk()
         # 统一模式解析：显式硬约束 > 持久化 > 默认 live；持久化自相矛盾直接抛明确错误码。
         self.force_mock = self._resolve_force_mock()
-        self._spec["mode"] = "mock" if self.force_mock else "api"
+        self._spec["mode"] = "mock" if self.force_mock else self._live_adapter_mode()
+
+    def _live_adapter_mode(self, raw_mode: Any = None) -> str:
+        candidate = str(raw_mode if raw_mode is not None else self._spec.get("mode") or "api").strip().lower()
+        return "cli" if candidate == "cli" else "api"
 
     def _persisted_mode_payload(self) -> Dict[str, Any]:
         payload: Dict[str, Any] = {}
@@ -132,13 +138,15 @@ class QaModelRegistry:
             # 走 state_root 持久化设置，不进仓库配置。
             "api_key": "",
             "stream": qa_cfg.get("stream") is True,
-            "max_tokens": _bounded_int(qa_cfg.get("max_tokens"), 24576, minimum=1, maximum=32768),
             "vision": bool(qa_cfg.get("vision", True)),
             "timeout_sec": _bounded_int(
                 qa_cfg.get("timeout_sec"), QA_DEFAULT_TIMEOUT_SEC, minimum=1, maximum=QA_MAX_TIMEOUT_SEC
             ),
             "max_attempts": _bounded_int(
                 qa_cfg.get("max_attempts"), QA_DEFAULT_MAX_ATTEMPTS, minimum=1, maximum=QA_HARD_MAX_ATTEMPTS
+            ),
+            "max_tokens": _bounded_int(
+                qa_cfg.get("max_tokens"), QA_DEFAULT_MAX_TOKENS, minimum=1, maximum=QA_MAX_TOKENS
             ),
             "fallback_model": str(qa_cfg.get("fallback_model", "") or ""),
             "api_backoff": self._api_backoff(),
@@ -165,6 +173,15 @@ class QaModelRegistry:
                 # 只记录持久化内容；模式判定统一交给 inspect_pool_mode。
                 self._persisted = dict(raw)
                 self._spec.update({k: v for k, v in raw.items() if k in self._spec})
+                self._spec["timeout_sec"] = _bounded_int(
+                    self._spec.get("timeout_sec"), QA_DEFAULT_TIMEOUT_SEC, minimum=1, maximum=QA_MAX_TIMEOUT_SEC
+                )
+                self._spec["max_attempts"] = _bounded_int(
+                    self._spec.get("max_attempts"), QA_DEFAULT_MAX_ATTEMPTS, minimum=1, maximum=QA_HARD_MAX_ATTEMPTS
+                )
+                self._spec["max_tokens"] = _bounded_int(
+                    self._spec.get("max_tokens"), QA_DEFAULT_MAX_TOKENS, minimum=1, maximum=QA_MAX_TOKENS
+                )
                 mode_payload = self._persisted_mode_payload()
                 if mode_payload:
                     resolution = inspect_pool_mode(False, False, mode_payload)
@@ -177,8 +194,8 @@ class QaModelRegistry:
         if stored is None:
             stored = False
         payload = dict(self._spec)
-        # mode 是旧口径（api|mock），与持久化偏好保持一致；运行期 --mock 硬约束不污染磁盘偏好。
-        payload["mode"] = "mock" if stored else "api"
+        # mode 是旧口径（api|cli|mock），保留 live adapter=cli，运行期 --mock 硬约束不污染磁盘偏好。
+        payload["mode"] = "mock" if stored else self._live_adapter_mode(self._spec.get("mode"))
         payload["force_mock"] = stored
         payload["pool_mode"] = "mock" if stored else "live"
         atomic_write_text(self.settings_file, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -188,7 +205,7 @@ class QaModelRegistry:
     def get_qa_spec(self) -> Dict[str, Any]:
         self._load_disk()
         self.force_mock = self._resolve_force_mock()
-        self._spec["mode"] = "mock" if self.force_mock else "api"
+        self._spec["mode"] = "mock" if self.force_mock else self._live_adapter_mode()
         spec = dict(self._spec)
         spec["pool_mode"] = self.pool_mode()
         spec["effective_mode"] = self.pool_mode()
@@ -196,7 +213,15 @@ class QaModelRegistry:
         return spec
 
     def get_settings_snapshot(self) -> Dict[str, Any]:
-        spec = self.get_qa_spec()
+        self._load_disk()
+        resolution = self.mode_resolution()
+        if resolution.error_code:
+            spec = dict(self._spec)
+            spec["pool_mode"] = self.pool_mode()
+            spec["effective_mode"] = self.pool_mode()
+            spec["api_backoff"] = self._api_backoff()
+        else:
+            spec = self.get_qa_spec()
         public = {k: v for k, v in spec.items() if k != "api_key"}
         public["has_api_key"] = bool(spec.get("api_key")) or bool(
             os.environ.get(str(spec.get("api_key_env") or ""), "").strip())
@@ -205,12 +230,11 @@ class QaModelRegistry:
             "force_mock": self.force_mock,
             "pool_mode": spec.get("pool_mode", "live"),
             "effective_mode": spec.get("effective_mode", "live"),
-            "mode_source": self.mode_resolution().source,
+            "mode_source": resolution.source,
             "qa_verifier": public,
             "roles": {QA_ROLE: public},
             "local_runtimes": detect_local_runtimes(),
         }
-        resolution = self.mode_resolution()
         if resolution.error_code:
             snapshot["mode_error"] = {
                 "error_code": resolution.error_code,
@@ -302,8 +326,11 @@ class QaModelRegistry:
                         "live 模式下不能把 L2 QA 模型设为 mock；如需离线演示请显式切换到 mock 模式。",
                         {"role": QA_ROLE, "adapter": "mock", "pool_mode": "live"},
                     )
-                # 持久化仍写旧口径 api|mock，保持现有配置文件格式兼容。
-                updates = {**updates, "mode": "mock" if normalized_incoming == "mock" else "api"}
+                # 持久化保留旧口径 api|cli|mock，避免静默把 cli 覆盖为 api。
+                updates = {
+                    **updates,
+                    "mode": "mock" if normalized_incoming == "mock" else self._live_adapter_mode(incoming_mode),
+                }
             for key in (
                 "mode",
                 "provider",
@@ -319,20 +346,25 @@ class QaModelRegistry:
                 "fallback_model",
             ):
                 if key in updates and updates[key] is not None:
-                    if key in ("timeout_sec", "max_attempts"):
-                        new_spec[key] = _bounded_int(
-                            updates[key],
-                            QA_DEFAULT_MAX_ATTEMPTS if key == "max_attempts" else QA_DEFAULT_TIMEOUT_SEC,
-                            minimum=1,
-                            maximum=QA_HARD_MAX_ATTEMPTS if key == "max_attempts" else QA_MAX_TIMEOUT_SEC,
-                        )
+                    if key in ("timeout_sec", "max_attempts", "max_tokens"):
+                        if key == "max_tokens":
+                            new_spec[key] = _bounded_int(
+                                updates[key], QA_DEFAULT_MAX_TOKENS, minimum=1, maximum=QA_MAX_TOKENS
+                            )
+                        else:
+                            new_spec[key] = _bounded_int(
+                                updates[key],
+                                QA_DEFAULT_MAX_ATTEMPTS if key == "max_attempts" else QA_DEFAULT_TIMEOUT_SEC,
+                                minimum=1,
+                                maximum=QA_HARD_MAX_ATTEMPTS if key == "max_attempts" else QA_MAX_TIMEOUT_SEC,
+                            )
                     else:
                         new_spec[key] = updates[key]
             if "api_key" in updates and isinstance(updates["api_key"], str) and updates["api_key"].strip():
                 new_spec["api_key"] = updates["api_key"].strip()
             if updates.get("clear_api_key"):
                 new_spec["api_key"] = ""
-        new_spec["mode"] = "mock" if effective_mock else "api"
+        new_spec["mode"] = "mock" if effective_mock else self._live_adapter_mode(new_spec.get("mode"))
         # 统一契约校验（live 进程拒绝 mock 槽位；mock 必须显式）。
         from_l2_qa_spec(new_spec, force_mock=effective_mock).validate()
         self._spec = new_spec

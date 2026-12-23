@@ -567,15 +567,15 @@ def validate_pilot_profile(
     raw_tasks = raw.get("task_ids", raw.get("pilot_task_ids"))
     task_ids: List[str] = []
     if raw_tasks is None:
-        closure_all, _ext = _closure([t for m in modules for t in mod_tasks.get(m, [])], deps, known)
-        # 依赖落在切片外模块时，自动扩充切片模块（与确定性基线一致）
-        extra_mods = [
-            m for m in mod_order if m not in modules and any(task_module.get(t) == m for t in closure_all)
-        ]
+        orig_mods = list(modules)
+        closed_mods, _closure_set, _ext_set = _closure_modules(
+            modules, deps, task_module, mod_tasks, known, mod_order
+        )
+        extra_mods = [m for m in closed_mods if m not in orig_mods]
         if extra_mods:
-            modules = [m for m in mod_order if m in set(modules) | set(extra_mods)]
+            modules = list(closed_mods)
             warnings.append(f"W_PILOT_MODULES_AUGMENTED: 补全依赖闭包追加切片模块 {extra_mods}")
-        task_ids = [t for t in tasks if t in set(t for m in modules for t in mod_tasks.get(m, []))]
+        task_ids = [t for t in tasks if t in _closure_set]
         warnings.append("W_PILOT_TASKS_DERIVED: LLM 未声明 pilot_profile.task_ids，已按切片模块依赖闭包推导")
     else:
         parsed = _str_list(raw_tasks)
@@ -871,7 +871,11 @@ def validate_pilot_profile(
             raw_dx = item.get("xintegr_ids")
             dx: List[str] = []
             if raw_dx is not None:
-                parsed_dx = _str_list(raw_dx) if isinstance(raw_dx, list) and raw_dx else []
+                parsed_dx = (
+                    []
+                    if (isinstance(raw_dx, list) and not raw_dx)
+                    else (_str_list(raw_dx) if isinstance(raw_dx, list) else None)
+                )
                 if parsed_dx is None:
                     errors.append(f"E_PILOT_DELIVERABLE_XINTEG: 交付项 {did} 的 xintegr_ids 必须是数组")
                     parsed_dx = []

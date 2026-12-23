@@ -78,10 +78,19 @@ def build_e1_plan(
 
     if template is not None:
         is_v2 = template.get("schema_version") == "execution-template/v2"
+        seen_template_tids: Dict[str, str] = {}
         for g in template.get("groups", []):
             gid = str(g["group_id"])
+            if gid in groups:
+                raise OrchestratorError("ERR_EXEC_CONFIG", f"E1 模板存在重复 group_id: {gid}")
             items = list(g.get("items") or [])
             tids = [str(it["task_id"]) for it in items]
+            for tid_chk in tids:
+                if tid_chk in seen_template_tids:
+                    raise OrchestratorError(
+                        "ERR_EXEC_CONFIG",
+                        f"E1 模板任务 {tid_chk} 同时属于多个组: {seen_template_tids[tid_chk]} 与 {gid}",
+                    )
             sources = [tasks.get(tid) for tid in tids]
             is_integration = g.get("group_kind") == "integration"
             if is_integration and any(t is None for t in sources):
@@ -141,6 +150,8 @@ def build_e1_plan(
                 "reuse_groups": sorted({t.reuse_group for t in sources if t.reuse_group}),
                 "required": True if is_integration else g.get("required", True),
             }
+            for tid_chk in tids:
+                seen_template_tids[tid_chk] = gid
         # Ensure TECH-001 always has a BOOTSTRAP group when TECH-001 is present and not already assigned
         if "TECH-001" in tasks and not any("TECH-001" in grp["task_ids"] for grp in groups.values()):
             boot_gid = "TG-BOOTSTRAP-TECH"
@@ -243,6 +254,7 @@ def build_e1_plan(
         group.setdefault("required", True)
     validate_dag_acyclic(list(tasks.values()))
     _propagate_group_dependencies(groups, tasks)
+    _validate_group_dag(groups)
     task_edges = {tid: sorted(t.depends_on) for tid, t in sorted(tasks.items())}
     graph_sha = stable_json_sha256({"groups": groups, "task_edges": task_edges})
     plan: Dict[str, Any] = {
@@ -422,3 +434,37 @@ def _propagate_group_dependencies(groups: Dict[str, Dict[str, Any]], tasks: Dict
         }
         if upstream_groups:
             grp["depends_on"] = sorted(set(grp.get("depends_on") or []) | upstream_groups)
+
+
+def _validate_group_dag(groups: Dict[str, Dict[str, Any]]) -> None:
+    """Reject unknown group dependencies and group-level cycles after edge propagation."""
+    from collections import deque
+
+    for gid, grp in sorted(groups.items()):
+        for dep in grp.get("depends_on") or []:
+            if dep not in groups:
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFIG",
+                    f"E1 组 {gid} 引用了不存在或已跳过的依赖组: {dep}",
+                )
+    in_deg: Dict[str, int] = {gid: 0 for gid in groups}
+    succ: Dict[str, List[str]] = {gid: [] for gid in groups}
+    for gid, grp in groups.items():
+        for dep in grp.get("depends_on") or []:
+            in_deg[gid] += 1
+            succ[dep].append(gid)
+    queue = deque(sorted(gid for gid, deg in in_deg.items() if deg == 0))
+    visited = 0
+    while queue:
+        cur = queue.popleft()
+        visited += 1
+        for nxt in succ[cur]:
+            in_deg[nxt] -= 1
+            if in_deg[nxt] == 0:
+                queue.append(nxt)
+    if visited != len(groups):
+        cyc = sorted(gid for gid, deg in in_deg.items() if deg > 0)
+        raise OrchestratorError(
+            "ERR_EXEC_CONFIG",
+            f"E1 组依赖图存在循环依赖: {cyc}",
+        )

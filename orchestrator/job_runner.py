@@ -126,7 +126,17 @@ class OrchestrationJobRunner:
             self._persist_locked(job)
             snapshot = dict(job)
 
-        self._pool.submit(self._run_job, job_id)
+        try:
+            self._pool.submit(self._run_job, job_id)
+        except Exception as exc:
+            with self._lock:
+                job = self._jobs[job_id]
+                job["status"] = "FAILED"
+                job["error"] = {"error_code": "ERR_INTERNAL", "message": f"异步任务提交失败: {exc}", "details": {}}
+                job["finished_at"] = utc_now_iso()
+                self._persist_locked(job)
+                self._events[job_id].set()
+            raise
         return snapshot
 
     def _run_job(self, job_id: str) -> None:
@@ -173,7 +183,10 @@ class OrchestrationJobRunner:
                 self._persist_locked(job)
                 self._events[job_id].set()
         except Exception as exc:
-            self._engine._record_runtime_error(project_id, f"control_job:{action}", exc)
+            try:
+                self._engine._record_runtime_error(project_id, f"control_job:{action}", exc)
+            except Exception:
+                logger.exception("Failed to record runtime error for job %s (%s/%s)", job_id, project_id, action)
             with self._lock:
                 job = self._jobs[job_id]
                 job["status"] = "FAILED"
@@ -189,6 +202,24 @@ class OrchestrationJobRunner:
                 job["finished_at"] = utc_now_iso()
                 self._persist_locked(job)
                 self._events[job_id].set()
+        finally:
+            with self._lock:
+                job = self._jobs.get(job_id)
+                if job is not None and job.get("status") == "RUNNING":
+                    job["status"] = "FAILED"
+                    job["error"] = job.get("error") or {
+                        "error_code": "ERR_INTERNAL",
+                        "message": "异步任务异常中断未写入终态。",
+                        "details": {},
+                    }
+                    job["finished_at"] = job.get("finished_at") or utc_now_iso()
+                    try:
+                        self._persist_locked(job)
+                    except Exception:
+                        logger.exception("Failed to persist terminal state for job %s", job_id)
+                ev = self._events.get(job_id)
+                if ev is not None:
+                    ev.set()
 
     def get_job(self, project_id: str, job_id: str) -> Dict[str, Any]:
         with self._lock:

@@ -1,5 +1,9 @@
 from __future__ import annotations
-from se_contracts.release_plan import runtime_task
+from se_contracts.release_plan import (
+    RUNTIME_TASK_ID as RUNTIME_INTEG_TASK_ID,
+    runtime_scope_for,
+    runtime_task,
+)
 
 from collections import deque
 from typing import Any, Dict, List, Optional
@@ -37,12 +41,15 @@ def refresh_task_writable_paths(
     tasks = list(tasks_obj.values()) if isinstance(tasks_obj, dict) else list(tasks_obj)
     refreshed: List[str] = []
     for task in tasks:
-        task.writable_paths = get_task_writable_paths(
-            task.kind,
-            req_id=task.req_id,
-            gdd_ref=task.gdd_ref,
-            engine_plugin_id=resolved,
-        )
+        if task.task_id == RUNTIME_INTEG_TASK_ID:
+            task.writable_paths = list(runtime_scope_for(resolved))
+        else:
+            task.writable_paths = get_task_writable_paths(
+                task.kind,
+                req_id=task.req_id,
+                gdd_ref=task.gdd_ref,
+                engine_plugin_id=resolved,
+            )
         refreshed.append(task.task_id)
     return refreshed
 

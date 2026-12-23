@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 import re
+import threading
 import time
 from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List, Optional, Tuple
@@ -277,8 +278,37 @@ class SpoolExecutionChannel(ExecutionChannel):
         for r in ("orchestrator", "execution"):
             for k in ("messages", "acks"):
                 (self.root / r / k).mkdir(parents=True, exist_ok=True)
+        self._seq_lock = threading.Lock()
         self._seq_file = self.root / "orchestrator" / ".seq"
-        self._seq = int(self._seq_file.read_text(encoding="utf-8").strip()) if self._seq_file.is_file() else 0
+        seq_from_file = 0
+        if self._seq_file.is_file():
+            try:
+                raw_seq = self._seq_file.read_text(encoding="utf-8").strip()
+                if raw_seq:
+                    seq_from_file = max(0, int(raw_seq))
+            except (OSError, ValueError):
+                seq_from_file = 0
+        max_disk_seq = 0
+        msg_dir = self.root / self.role / "messages"
+        if msg_dir.is_dir():
+            for p in msg_dir.glob("*.json"):
+                prefix = p.name.split("-", 1)[0]
+                if len(prefix) == 20 and prefix.isdigit():
+                    max_disk_seq = max(max_disk_seq, int(prefix))
+        self._seq = max(seq_from_file, max_disk_seq)
+
+    def _write_seq_atomic(self, seq: int) -> None:
+        raw = str(int(seq)).encode("utf-8")
+        stream = NamedTemporaryFile(dir=self._seq_file.parent, prefix=".seq-tmp-", delete=False)
+        tmp = Path(stream.name)
+        try:
+            with stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self._seq_file)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _sign(self, body: Dict[str, Any]) -> Dict[str, Any]:
         return {**body, "mac": hmac.digest(self.send_key, payload_bytes(body), hashlib.sha256).hex()}
@@ -329,51 +359,55 @@ class SpoolExecutionChannel(ExecutionChannel):
                 f"执行通道绑定 {self.project_id}@{self.spec_version}，当前项目 {project_id}@{spec_version} 不匹配。",
             )
         emitted_by, payload = _resolve_event_identity(event_type, payload, actor)
-        if event_id:
-            if not re.fullmatch(r"[A-Za-z0-9-]{1,64}", event_id):
-                raise OrchestratorError("ERR_EXEC_CHANNEL", f"event_id 格式非法: {event_id!r}")
-            # 重送同一待发事件：spool 里已有该事件文件则原样复用，
-            # 不写新序号文件（新序号会改变消息摘要、被执行层判为 ID 冲突）。
-            existing = sorted((self.root / self.role / "messages").glob(f"*-{event_id}.json"))
-            if existing:
-                msg = json.loads(existing[0].read_bytes())
-                msg.pop("mac", None)
-                ev = msg.get("event") or {}
-                if (
-                    ev.get("event_type") != event_type
-                    or ev.get("payload") != payload
-                    or (msg.get("attachment") or {}) != (attachment or {})
-                ):
-                    raise OrchestratorError(
-                        "ERR_EXEC_CONFLICT", "event_id 已绑定其他待发事件内容，拒绝复用。"
-                    )
-                return msg
-        self._seq += 1
-        self._seq_file.write_text(str(self._seq), encoding="utf-8")
-        event = {
-            "event_id": event_id or str(uuid4()),
-            "event_type": event_type,
-            "interface_version": INTERFACE_VERSION_V3,
-            "source": self.role,
-            "project_id": project_id,
-            "spec_version": spec_version,
-            "emitted_at": emitted_at or utc_now_iso(),
-            "emitted_by": emitted_by,
-            "payload": payload,
-        }
-        msg = {
-            "protocol": self.protocol,
-            "channel_id": self.channel_id,
-            "kind": "message",
-            "sender": self.role,
-            "recipient": self.peer,
-            "sequence": self._seq,
-            "event": event,
-            "attachment": attachment or {},
-        }
-        name = f"{self._seq:020d}-{event['event_id']}.json"
-        self._write_atomic(self.root / self.role / "messages" / name, self._sign(msg))
-        return msg
+        with self._seq_lock:
+            if event_id:
+                if not re.fullmatch(r"[0-9a-f-]{36}", event_id):
+                    raise OrchestratorError("ERR_EXEC_CHANNEL", f"event_id 格式非法（须匹配 UUID 规范）: {event_id!r}")
+                # 重送同一待发事件：精确匹配 filename 的 event_id 段，避免后缀误撞。
+                msg_dir = self.root / self.role / "messages"
+                existing = sorted(
+                    p for p in msg_dir.glob("*.json")
+                    if len(p.name) > 26 and p.name[20] == "-" and p.name[21:-5] == event_id
+                )
+                if existing:
+                    msg = json.loads(existing[0].read_bytes())
+                    msg.pop("mac", None)
+                    ev = msg.get("event") or {}
+                    if (
+                        ev.get("event_type") != event_type
+                        or ev.get("payload") != payload
+                        or (msg.get("attachment") or {}) != (attachment or {})
+                    ):
+                        raise OrchestratorError(
+                            "ERR_EXEC_CONFLICT", "event_id 已绑定其他待发事件内容，拒绝复用。"
+                        )
+                    return msg
+            self._seq += 1
+            self._write_seq_atomic(self._seq)
+            event = {
+                "event_id": event_id or str(uuid4()),
+                "event_type": event_type,
+                "interface_version": INTERFACE_VERSION_V3,
+                "source": self.role,
+                "project_id": project_id,
+                "spec_version": spec_version,
+                "emitted_at": emitted_at or utc_now_iso(),
+                "emitted_by": emitted_by,
+                "payload": payload,
+            }
+            msg = {
+                "protocol": self.protocol,
+                "channel_id": self.channel_id,
+                "kind": "message",
+                "sender": self.role,
+                "recipient": self.peer,
+                "sequence": self._seq,
+                "event": event,
+                "attachment": attachment or {},
+            }
+            name = f"{self._seq:020d}-{event['event_id']}.json"
+            self._write_atomic(self.root / self.role / "messages" / name, self._sign(msg))
+            return msg
 
     def poll_incoming(self, project_id: str, spec_version: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         inbox = self.root / self.peer / "messages"
@@ -649,6 +683,23 @@ class HttpExecutionChannel(ExecutionChannel):
         """Return the persisted resolved-prefix cursor for tests/observability."""
         return self._poll_cursors.get(self._cursor_key(project_id, spec_version), 0)
 
+    def reset_cursor(self, project_id: str, spec_version: Optional[str] = None) -> None:
+        """Reset HTTP poll cursors & pending state for a project (e.g., force_new_project)."""
+        keys = [
+            k for k in (
+                set(self._poll_cursors)
+                | set(self._max_seen_seq)
+                | set(self._pending_valid)
+                | set(self._rejected_seqs)
+            )
+            if k[0] == project_id and (spec_version is None or k[1] == spec_version)
+        ]
+        for k in keys:
+            self._poll_cursors.pop(k, None)
+            self._max_seen_seq.pop(k, None)
+            self._pending_valid.pop(k, None)
+            self._rejected_seqs.pop(k, None)
+
     def _advance_cursor(self, key: Tuple[str, str]) -> None:
         max_seen = self._max_seen_seq.get(key, 0)
         pending = self._pending_valid.get(key) or {}
@@ -734,6 +785,7 @@ class HttpExecutionChannel(ExecutionChannel):
         pending_for_key = self._pending_valid.setdefault(key, {})
         limit = self.page_limit
         pages = 0
+        scan_clean = False
 
         while True:
             if pages >= self.max_pages:
@@ -754,6 +806,7 @@ class HttpExecutionChannel(ExecutionChannel):
                 errors.append({"reason": "执行层轮询响应缺少 messages 列表。", "rejected": True})
                 break
             if not raw_messages:
+                scan_clean = True
                 break
             has_more = result.get("has_more") if isinstance(result.get("has_more"), bool) else None
             page_max = page_cursor
@@ -807,12 +860,18 @@ class HttpExecutionChannel(ExecutionChannel):
                 break
             page_cursor = page_max
             if has_more is False:
+                scan_clean = True
                 break
             if has_more is True:
                 continue
             if len(raw_messages) < limit:
+                scan_clean = True
                 break
             # No explicit has_more: a full page may have more rows.
+        if scan_clean and pending_for_key:
+            stale_seqs = [seq for seq in list(pending_for_key) if seq > cursor and seq not in seen_in_call]
+            for seq in stale_seqs:
+                pending_for_key.pop(seq, None)
         self._advance_cursor(key)
         return matched, errors
 

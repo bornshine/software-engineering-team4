@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-23（formal 门禁复核）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 最后更新：2026-12-23（编排层两轮 BUG 审计修复整合至 `origin/new-SE@2a20609`）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -38,6 +38,12 @@ QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-proto
 
 ### 2.1 编排器（L2）内置 Agent 与确定性子系统
 
+- 2026-12-23 L2 编排层两轮 BUG 审计修复（20 个 `orchestrator/` 模块，已整合至 `origin/new-SE@2a20609`，详见第 3 节）：
+  - `engine.py`：接缝场景锁外异步编写与 `qa_registry.get_qa_spec()` 配置读取；`acceptance_contract` / `seam_acceptance_contract` 双键持久化统一；G2 场景重冻结安全清理（保留远端 `restore_seams` / `ERR_ACCEPTANCE_CONTRACT_DRIFT` 恢复与 `validate_published_plan()` 可重放契约）；E12 `seam_receipts` 延后至 `_sync_l3_integration_qa_state` 刷新权威 `head_tree` 后审计；`MILESTONE_ACTIVE` / `REWORK_REQUESTED` 状态防迟到交付回退；投影自愈与返工/撤回/复核挂起字段清理；G1 切引擎刷新写域并清理未派发旧 `e1_e8_state.json`；`decide_project_ccr` 服务端计算 `b3_exit_gate_passed`；`control("step")` 校验 `integration_owner`；`force_new_project` 重置通道游标；`get_execution_overview` 透出 `seam_receipts` / `seam_diagnoses`。
+  - `acceptance_governor.py` / `acceptance_migration.py` / `fault_localizer.py` / `delta_reconciler.py`：终态 CCR 禁复判、`new_threshold` 经自动包络复核、`EQUIVALENT_MEASUREMENT` 计入 `adjustment_count`、同 scope 待决 CCR 保留锁与 `b3_owner_signoff` 回退；`v2→v3` 按真实 `task_acceptance["tasks"]` 与 `acceptance_contract["tasks"]` 做结构 diff 并补全 seam 字段；符号归属优先 `owner_req`、路径归属取最长前缀、混合未归因记录不判 `HIGH`；依赖闭包标脏纳入 `INTEG-RUNTIME` / `solo_only_blocked` 并前置校验引擎。
+  - `architecture_planner.py` / `architect_registry.py` / `architecture_backfill.py` / `pilot_profile.py` / `verifier/qa_client.py`：`mode="cli"` 端到端贯通、`link_id`/`XINTEG` 去重、`force_mock` 优先初始化与组合注册表路由一致、回填跳过重插 `XINTEG-*`、不动点闭包 3 元解包、QA 配置边界钳制及 `mode_error` 无异常快照。
+  - `dag_builder.py` / `cpm.py` / `descoping.py` / `topology.py` / `job_runner.py` / `state_store.py` / `e1_planner.py` / `e8_receiver.py` / `execution_channel.py` / `server.py`：保留 `INTEG-RUNTIME` 写域、0 工期拓扑排队、AUTO 回滚同步 `work["tiers"]` 与 HUMAN 阶段模拟、拓扑空值/子模块隔离/豁免口径、作业终态兜底、状态重置与事件锁读、组 DAG 校验与非规范产物路径拒绝、spool 原子序号与 cursor 重置、SSE 断连去重与请求参数校验。
+
 - 2026-12-23 入口组先触发可选 XINTEG-STATIC-PREVIEW，未合流符号记 pending。全组 XINTEG-STATIC-01 仍为发布必需，E1 读取失败暂停激活。
 
 - 2026-12-23 Godot 全链脚本启用 v3 与可执行 XINTEG，进波前检查冻结接缝。两处独立 QA 使用 glm-5.4，传输失败可降级 kimi-k2.7-code，流式、16384 tokens、超时截至 180 秒。QA 先归一响应，纠正时附原上下文及上轮回答前 4000 字，空内容或 length 按传输失败处理。GLM 建图请求低推理量，解析失败回喂摘录修复。
@@ -46,7 +52,6 @@ QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-proto
 - 2026-12-23 真跑 seam-verify3：接缝契约真生成（XINTEG-STATIC-01，8 组触发，basis 三字段齐），L2 QA 格式纠正 0 次（上轮 221）；场景著写补 reasoning_effort/max_tokens、恒真场景剔除、校验失败切 fallback 模型；生产者文件字段别名归一。未 RELEASED：SYS-002 卡 SYS.L1.v1 返工 26 次挂起，仅 TECH/M06 激活，seam receipts 仍 0、INTEG 未启动；SYS 任务 repair_round escalated 有记录（R-03 局部证据）。全量门禁 122/126，清理运行时插件状态后 2 模块转绿，有效 124/126，余 2 环境红。
 
 - 2026-12-23 formal 补齐 G2 接缝恢复。优先沿用冻结依据，缺字段时从已编译契约恢复或按接缝治理配置重编译，已有接缝摘要不匹配则阻断。已冻结场景不能跳过缺字段修复，无接缝项目不注入。L2 审阅按 AC 标注确定性实测 PASS，已有结构化判卷的 AC 跳过 SYS 历史反驳。
-
 - 20261222 优化包本地验证：独立 QA 摘录预算关键文件（契约必备/运行时入口/声明测试/AC 点名，与 contract_grounding key_paths 同口径）按单文件硬上限（契约 24K、验收绑定按既有上限放大至 48K）优先全量摘录，剩余总预算（90K/验收绑定 150K，不变）水位均分非关键文件；关键文件超硬上限或总预算耗尽仍标 truncated 并按未证实拒绝，key_file_excerpt_status 与实际摘录同源（附 excerpt_chars/excerpt_limit）。此前按文件数均分使 game/src/main.gd（9166–9354 字节）被截断、INTEG 两波被拒（opt_wave7-15）。格式纠正仅传问题、缺失 AC 和已覆盖摘要，最多两轮，耗尽按 NO_VERDICT 处理。调用配置 max_tokens 默认 24576、上限 32768。L2 与共享接入校验仅对签批且纳入 handoff 哈希的 Step 4 符号豁免核对全量实际缺口，L2 warnings 记录符号和签批人。其他拦截器与 HARD 不变。
 
 > **维护要求**：每次修改编排器架构、Agent 角色/提示词/路由、门禁与验收策略、L2↔L3 协议或拓扑可视化并验证通过后，**必须同步更新本节与第 3 节现状**。
@@ -105,6 +110,15 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 审计记 `auto_approver`，不得冒充人工。
 
 ## 3. 当前状态（2026-12-23）
+
+- **L2 编排层两轮客观审计与 BUG 修复（2026-12-23，已变基至 `origin/new-SE@2a20609`，单测/夹具证据，非真实 API）**：
+  - 范围：整合 20 个 `orchestrator/` 模块修复与 `tests/test_orchestrator_bug_audit_fixes.py`（21 项），保留远端 `52191ad`（§8.1 回执重铸、§8.6 熔断、QA 格式治理）与 `2a20609`（浮点容差、建图交付项、HTTP/网关限额、接缝分层、`XINTEG` fail-closed、委托分支校验）全部改动。
+  - 门禁与复验（变基至 `2a20609` 并解决冲突后新鲜实跑）：
+    - `py_compile`：20 个 `orchestrator/` 修改模块与 `tests/test_orchestrator_bug_audit_fixes.py` 全部通过；
+    - 定向回归（20 模块，含 `test_orchestrator_bug_audit_fixes`、`test_g2_seam_republish`、`test_new_se_execution_contract`、`test_fix412_g3`、`test_a0a_seam_governance`~`test_stage_b_ccr_governor`、`test_ccr_general_adjudication`、`test_ccr_boundary_flows`、`test_projection_recovery`、`test_v6_architecture`、`test_r02_vertical_slice`、`test_architecture_ui_and_model_roles`、`test_transport_and_gate_limits`、`test_l2_qa_format_repair`、`test_l2_l3_model_resilience`、`test_protocol_security`、`test_e12_sender`）：**190/190 OK**（270.717s）；
+    - 前端断言：`node tests/ui_truth_frontend.test.mjs` 通过、`node tests/test_arch_viz_frontend.mjs` **641 checks 通过**；
+    - 全量门禁 `python tools/test_gate.py full --jobs 8`：**128 模块 / 123 通过 / 5 失败**（`1263 ran / 14 skipped / 4 failures / 3 errors / 790.98s`）；`test_new_se_execution_contract`、`test_fix412_g3`、`test_orchestrator_bug_audit_fixes`、`test_model_circuit_breaker`、`test_l2_qa_format_repair`、`test_transport_and_gate_limits`、`test_mock_e2e_flow`、`test_total_merger` 均已通过；其余 5 模块均为 Windows 沙箱/环境限制：`test_engine_plugins_godot_html`（Godot CLI `Access is denied`）、`test_execution_remote`（沙箱回环端口 SYN 超时；独立探针确认 `app.py --mock` `channel=spool` 在 2.49s 返回 200 OK）、`test_l3_release_hard_gate`（Edge CDP `WebSocketTimeoutException` / `real_entry_failed: Connection timed out`）、`test_single_chain_release_e2e`（`jobs=8` 并发下 `.se-total.json` 未归因阻断）、`test_viz_topology`（2x `WinError 5` 拉起 `node` 子进程）。
+  - 未完成：本轮均为本地单测/夹具证据，未执行真实付费 API 全链路收敛或 Godot 4 CLI 发布验证。
 
 - 本轮六件已修（回放浮点、建图交付项、HTTP 与网关等待上限、接缝分层、XINTEG 读失败阻断、委托分支校验），待队友真 API 验证。延后记账：模型独立性全套、凭据 env 白名单、Studio 异步化、QA 重试放大器、RELEASED 测试覆盖、PR #23/main 角色。
 

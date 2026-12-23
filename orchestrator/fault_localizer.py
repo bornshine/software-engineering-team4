@@ -76,8 +76,9 @@ def _owners_of_symbol(symbol: str, session: SessionState, bundle: Optional[Hando
     if se is not None:
         for collection in (se.states, se.events, se.inputs):
             for item in collection or []:
-                if getattr(item, "id", None) == symbol and getattr(item, "req_id", None):
-                    owners.add(str(item.req_id))
+                owner = getattr(item, "owner_req", None) or getattr(item, "req_id", None)
+                if getattr(item, "id", None) == symbol and owner:
+                    owners.add(str(owner))
     if not owners and bundle is not None:
         for sys_item in bundle.system_requirements.stage_deliverables:
             ids = {s.id for s in sys_item.exposed_state_ids} | {e.id for e in sys_item.emitted_event_ids}
@@ -87,11 +88,27 @@ def _owners_of_symbol(symbol: str, session: SessionState, bundle: Optional[Hando
 
 
 def _owners_of_path(path: str, session: SessionState) -> List[str]:
-    owners: List[str] = []
+    norm_path = str(path or "").replace("\\", "/").lstrip("./")
+    best_len = -1
+    best_owners: List[str] = []
     for tid, task in sorted((session.tasks or {}).items()):
-        if _path_matches_writable(path, task.writable_paths):
-            owners.append(tid)
-    return owners
+        for wp in task.writable_paths or []:
+            norm_wp = str(wp or "").replace("\\", "/").lstrip("./")
+            if not norm_wp:
+                continue
+            if norm_wp.endswith("/"):
+                matched = norm_path.startswith(norm_wp)
+            else:
+                matched = norm_path == norm_wp or norm_path.startswith(norm_wp + "/")
+            if not matched:
+                continue
+            plen = len(norm_wp)
+            if plen > best_len:
+                best_len = plen
+                best_owners = [tid]
+            elif plen == best_len and tid not in best_owners:
+                best_owners.append(tid)
+    return sorted(best_owners)
 
 
 def diagnose_failure(
@@ -169,10 +186,13 @@ def diagnose_failure(
             path_owners: Set[str] = set()
             has_replay_failure = False
             has_asset_failure = False
+            has_unattributed_failure = False
             for cr in failed_records:
                 cid = str(cr.get("check_id") or "")
                 ev = cr.get("evidence") if isinstance(cr.get("evidence"), dict) else {}
                 evidence_chain.append({"source": "seam_receipt", "check_id": cid, "seam_id": cr.get("seam_id"), "evidence": ev})
+                rec_sym_owners: Set[str] = set()
+                rec_path_owners: Set[str] = set()
                 if cid == "SEAM.REPLAY.CROSS_MODULE":
                     has_replay_failure = True
                 elif cid == "SEAM.ASSET.INDEX_BINDING":
@@ -180,26 +200,35 @@ def diagnose_failure(
                     for ref in ev.get("missing_refs") or []:
                         if isinstance(ref, dict):
                             if ref.get("req_id"):
-                                path_owners.add(str(ref["req_id"]))
+                                rec_path_owners.add(str(ref["req_id"]))
                             if ref.get("identifier"):
-                                symbol_owners.update(_owners_of_symbol(str(ref["identifier"]), session, bundle))
+                                rec_sym_owners.update(_owners_of_symbol(str(ref["identifier"]), session, bundle))
                             if ref.get("path"):
-                                path_owners.update(_owners_of_path(str(ref["path"]), session))
+                                rec_path_owners.update(_owners_of_path(str(ref["path"]), session))
+                    if not (rec_sym_owners or rec_path_owners):
+                        has_unattributed_failure = True
                 elif cid == "SEAM.CONTRACT.SYMBOL_CLOSURE":
                     for item in ev.get("unknown_ids") or []:
                         if isinstance(item, dict):
                             if item.get("identifier"):
-                                symbol_owners.update(_owners_of_symbol(str(item["identifier"]), session, bundle))
+                                rec_sym_owners.update(_owners_of_symbol(str(item["identifier"]), session, bundle))
                             if item.get("path"):
-                                path_owners.update(_owners_of_path(str(item["path"]), session))
+                                rec_path_owners.update(_owners_of_path(str(item["path"]), session))
                     for item in ev.get("contract_conflicts") or []:
                         if isinstance(item, dict):
                             for p in item.get("paths") or []:
-                                path_owners.update(_owners_of_path(str(p), session))
+                                rec_path_owners.update(_owners_of_path(str(p), session))
+                    if not (rec_sym_owners or rec_path_owners):
+                        has_unattributed_failure = True
                 elif cid == "SEAM.BUILD_AND_ENTRY_STATIC":
                     for err in ev.get("entry_errors") or []:
                         if _is_infra_text(str(err)):
                             return _pack("INFRA", f"构建/入口静态环境异常：{err}", [])
+                    has_unattributed_failure = True
+                else:
+                    has_unattributed_failure = True
+                symbol_owners.update(rec_sym_owners)
+                path_owners.update(rec_path_owners)
 
             all_owners = sorted(symbol_owners | path_owners)
             if has_replay_failure:
@@ -214,19 +243,19 @@ def diagnose_failure(
                     all_owners or [t for t in solo_passed if task_to_group.get(t) in set(seam_receipt.get("group_revisions") or {})][:2],
                     seam_pair=pair or None,
                 )
-            if len(all_owners) == 1 and (symbol_owners or path_owners):
+            if len(all_owners) == 1 and (symbol_owners or path_owners) and not has_unattributed_failure:
                 kind_label = "资产索引绑定" if has_asset_failure else "唯一写域/唯一声明符号"
                 return _pack(
                     "HIGH",
                     f"{kind_label}确定性定位到单一责任任务 {all_owners[0]}。",
                     all_owners,
                 )
-            if len(all_owners) >= 2:
+            if all_owners and (len(all_owners) >= 2 or has_unattributed_failure):
                 return _pack(
                     "MEDIUM",
-                    f"接缝检查涉及多个候选任务/写域 {all_owners}，交人工/QA 分诊。",
+                    f"接缝检查涉及多个候选任务/写域或存在未归因失败 {all_owners}，交人工/QA 分诊。",
                     all_owners,
-                    seam_pair=all_owners[:2],
+                    seam_pair=all_owners[:2] if len(all_owners) >= 2 else None,
                 )
             return _pack(
                 "LOW",

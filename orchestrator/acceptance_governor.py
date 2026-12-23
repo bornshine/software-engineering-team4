@@ -65,7 +65,8 @@ def normalize_envelope_policy(raw_policy: Optional[Dict[str, Any]]) -> Dict[str,
     merged["max_project_auto_adjustments"] = max(
         0, int(merged.get("max_project_auto_adjustments", 4) or 0)
     )
-    ratio = float(merged.get("max_target_step_ratio", 0.5) or 0.5)
+    ratio_raw = merged.get("max_target_step_ratio", 0.5)
+    ratio = 0.5 if ratio_raw is None else float(ratio_raw)
     merged["max_target_step_ratio"] = max(0.0, min(ratio, 0.5))
     return merged
 
@@ -435,12 +436,19 @@ def decide_ccr(
     if not isinstance(raw_ccr, dict):
         raise KeyError(f"未找到 CCR：{ccr_id}")
     ccr = CriteriaChangeRequest.model_validate(raw_ccr)
+    if ccr.status != "AWAITING_CCR_DECISION":
+        raise ValueError(f"CCR {ccr_id} 已处于终态 {ccr.status}，不能重复裁决。")
     prev_dec = gov["decisions"].get(ccr_id) or {}
     shadow_rec = str(prev_dec.get("shadow_recommendation") or "REQUIRES_HUMAN")
 
     if use_auto_policy:
+        eval_ccr = (
+            ccr.model_copy(update={"proposed_threshold": float(new_threshold)})
+            if new_threshold is not None
+            else ccr
+        )
         eval_res = evaluate_ccr_envelope(
-            ccr,
+            eval_ccr,
             contract,
             raw_policy,
             session_auto_adjustments_used=int(gov.get("project_auto_adjustments_used", 0) or 0),
@@ -462,7 +470,7 @@ def decide_ccr(
         approved_by = "auto_approver"
         auto_approver = eval_res["auto_approver"]
         quota_cost = int(eval_res["quota_cost"])
-        target_val = new_threshold if new_threshold is not None else eval_res["suggested_threshold"]
+        target_val = eval_res["suggested_threshold"]
         outcome = "AUTO_APPROVED"
     else:
         approved_by = str(actor or "human_director")
@@ -480,10 +488,7 @@ def decide_ccr(
             }
         )
 
-    # Clear lock on terminal resolution.
-    if gov["locked_scopes"].get(ccr.scope_id) == ccr_id:
-        gov["locked_scopes"].pop(ccr.scope_id, None)
-
+    # Update scope lock only after marking this CCR resolved below (handle concurrent CCRs).
     adj_record: Optional[ContractAdjustmentRecord] = None
     updated_contract = contract
     new_basis_sha: Optional[str] = None
@@ -518,7 +523,9 @@ def decide_ccr(
                 new_val = {"active_threshold": tc["target_spec"].get("active_threshold")}
             else:
                 prev_val = {"status": tc.get("status", "ACTIVE")}
-                new_val = {"note": reason or ccr.reason}
+                if quota_cost > 0:
+                    tc["adjustment_count"] = int(tc.get("adjustment_count", 0)) + quota_cost
+                new_val = {"note": reason or ccr.reason, "adjustment_count": int(tc.get("adjustment_count", 0))}
             break
 
         updated_contract = AcceptanceContractV1.model_validate(updated_dict)
@@ -539,7 +546,9 @@ def decide_ccr(
             created_at=utc_now_iso(),
         )
         gov["adjustments"].append(adj_record.model_dump(mode="json"))
-        e1_state["acceptance_contract"] = updated_contract.model_dump(mode="json")
+        contract_dump = updated_contract.model_dump(mode="json")
+        e1_state["acceptance_contract"] = contract_dump
+        e1_state["seam_acceptance_contract"] = contract_dump
         new_basis_sha = stable_json_sha256(
             {"contract_sha256": updated_contract.contract_sha256(), "revision": updated_contract.contract_revision}
         )
@@ -549,6 +558,19 @@ def decide_ccr(
         gov["ccrs"][ccr_id]["status"] = "APPROVED"
     else:
         gov["ccrs"][ccr_id]["status"] = "REJECTED"
+
+    remaining_pending = [
+        other_id
+        for other_id, other_raw in (gov.get("ccrs") or {}).items()
+        if other_id != ccr_id
+        and isinstance(other_raw, dict)
+        and other_raw.get("scope_id") == ccr.scope_id
+        and other_raw.get("status") == "AWAITING_CCR_DECISION"
+    ]
+    if remaining_pending:
+        gov["locked_scopes"][ccr.scope_id] = sorted(remaining_pending)[0]
+    elif gov["locked_scopes"].get(ccr.scope_id) == ccr_id or ccr.scope_id in gov["locked_scopes"]:
+        gov["locked_scopes"].pop(ccr.scope_id, None)
 
     decision = CCRDecision(
         ccr_id=ccr_id,
@@ -605,7 +627,9 @@ def revoke_adjustment(
     target_adj["revoked_at"] = utc_now_iso()
     if target_adj.get("ccr_id") in gov["ccrs"]:
         gov["ccrs"][target_adj["ccr_id"]]["status"] = "REVOKED"
-    e1_state["acceptance_contract"] = updated_contract.model_dump(mode="json")
+    contract_dump = updated_contract.model_dump(mode="json")
+    e1_state["acceptance_contract"] = contract_dump
+    e1_state["seam_acceptance_contract"] = contract_dump
     e1_state["invalidated_basis_sha256"] = e1_state.get("active_basis_sha256")
     e1_state["active_basis_sha256"] = stable_json_sha256(
         {"contract_sha256": updated_contract.contract_sha256(), "revision": updated_contract.contract_revision}
@@ -633,7 +657,7 @@ def build_fidelity_summary(e1_state: Dict[str, Any], *, raw_policy: Optional[Dic
         "locked_scopes": dict(gov.get("locked_scopes") or {}),
         "shadow_exit_gate": evaluate_shadow_mode_exit_gate(
             gov.get("shadow_records") or [],
-            owner_signoff=gov.get("b3_owner_signoff"),
+            owner_signoff=gov.get("b3_owner_signoff") or (raw_policy or {}).get("b3_owner_signoff"),
             incident_count=int(gov.get("incident_count", 0) or 0),
         ),
     }

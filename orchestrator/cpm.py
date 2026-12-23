@@ -128,7 +128,34 @@ def _compute_resource_waits(
     §6.5 资源约束等待提示（仅在甘特图单独标注，不污染理论 slack）：
     基于并发槽位上限与同 reuse_group 串行约束 (C-1) 估算资源排队额外等待工时。
     """
-    ordered = sorted(tasks, key=lambda t: (t.es, KIND_ORDER[t.kind], t.task_id))
+    import heapq
+
+    in_deg: Dict[str, int] = {t.task_id: 0 for t in tasks}
+    dependents: Dict[str, List[str]] = {t.task_id: [] for t in tasks}
+    for t in tasks:
+        for dep in t.depends_on:
+            if dep in task_map:
+                in_deg[t.task_id] += 1
+                dependents[dep].append(t.task_id)
+
+    heap: List[Any] = []
+    for t in tasks:
+        if in_deg[t.task_id] == 0:
+            heapq.heappush(heap, (t.es, KIND_ORDER[t.kind], t.task_id))
+
+    ordered: List[TaskRecord] = []
+    while heap:
+        _, _, tid = heapq.heappop(heap)
+        ordered.append(task_map[tid])
+        for succ in dependents[tid]:
+            in_deg[succ] -= 1
+            if in_deg[succ] == 0:
+                st = task_map[succ]
+                heapq.heappush(heap, (st.es, KIND_ORDER[st.kind], st.task_id))
+    if len(ordered) < len(tasks):
+        seen = {t.task_id for t in ordered}
+        ordered.extend(sorted((t for t in tasks if t.task_id not in seen), key=lambda t: (t.es, KIND_ORDER[t.kind], t.task_id)))
+
     slot_free_times: Dict[str, List[float]] = {}
     reuse_free_at: Dict[str, float] = {}
     res_ef: Dict[str, float] = {}

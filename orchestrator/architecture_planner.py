@@ -1058,9 +1058,11 @@ def validate_and_normalize(
                 warnings.append(f"W_LINK_SYMBOL: {a}->{b} 的符号 {ss} 不在交接包契约中，已剔除")
         lid = str(raw.get("link_id") or "").strip()
         if not lid or lid in seen_lids:
-            lid = f"L-{len(links) + 1:03d}"
+            seq = len(links) + 1
+            lid = f"L-{seq:03d}"
             while lid in seen_lids:
-                lid = f"L-{len(links) + 2:03d}"
+                seq += 1
+                lid = f"L-{seq:03d}"
         seen_lids.add(lid)
         links.append(
             {
@@ -1202,8 +1204,17 @@ def validate_and_normalize(
             if len(xintegr) >= MAX_XINTEG:
                 warnings.append(f"W_XINTEG_TRIM: 自动补充的 {d_x['node_id']} 超出上限 {MAX_XINTEG}，已跳过")
                 continue
-            xintegr.append(dict(d_x))
-            auto_notes.append(f"XINTEG {d_x['node_id']}")
+            item_x = dict(d_x)
+            base_xid = str(item_x["node_id"])
+            xid = base_xid
+            suffix = 2
+            while xid in seen_xids:
+                xid = f"{base_xid}-{suffix}"
+                suffix += 1
+            item_x["node_id"] = xid
+            seen_xids.add(xid)
+            xintegr.append(item_x)
+            auto_notes.append(f"XINTEG {xid}")
             continue
         # Merge: triggers must cover derived triggers; checks/symbols union.
         merged_triggers = sorted(set(existing["trigger_task_ids"]) | set(d_x["trigger_task_ids"]))
@@ -1336,8 +1347,10 @@ def normalize_arch_config(config: Any) -> Dict[str, Any]:
     for key in DEFAULT_ARCHITECT_CONFIG:
         if key in block and block[key] is not None:
             cfg[key] = block[key]
+    if "api_key" in block and isinstance(block["api_key"], str) and block["api_key"].strip():
+        cfg["api_key"] = block["api_key"].strip()
     cfg["mode"] = str(cfg.get("mode") or ("api" if cfg.get("enabled") else "off")).lower()
-    cfg["enabled"] = bool(cfg.get("enabled")) and cfg["mode"] in ("api", "llm", "mock")
+    cfg["enabled"] = bool(cfg.get("enabled")) and cfg["mode"] in ("api", "llm", "cli", "mock")
     return cfg
 
 
@@ -1345,12 +1358,13 @@ def _build_client(cfg: Dict[str, Any]):
     from se_llm import HttpLlmClient
 
     api_key_env = str(cfg.get("api_key_env") or "MAGPIE_API_KEY")
+    direct_key = str(cfg.get("api_key") or "").strip()
     return HttpLlmClient(
         provider=str(cfg.get("provider") or "magpie"),
         model=str(cfg.get("model") or DEFAULT_ARCHITECT_CONFIG["model"]),
         api_base=str(cfg.get("api_base") or "").strip() or None,
         api_key_env=api_key_env,
-        api_key=os.environ.get(api_key_env) or None,
+        api_key=direct_key or os.environ.get(api_key_env) or None,
         max_retries=0,
         reasoning_effort="low" if str(cfg.get("model")).lower().startswith("glm") else None,
     )
@@ -1455,10 +1469,12 @@ def plan_architecture(
         meta["latency_ms"] = int((time.monotonic() - started) * 1000)
         return ArchitecturePlanResult(plan=normalized, meta=meta)
 
-    llm_wanted = (mode in ("api", "llm", "mock")) and not force_deterministic
+    llm_wanted = (
+        bool(cfg.get("enabled"))
+        and (mode in ("api", "llm", "cli", "mock"))
+        and not force_deterministic
+    )
     if not llm_wanted:
-        if mode in ("api", "llm") and cfg.get("enabled") is False and mode == "off":
-            meta["fallback_reason"] = "llm_disabled"
         if is_mock and mode == "off":
             meta["fallback_reason"] = None
         return det(None if mode == "deterministic" else "llm_disabled")
@@ -1479,9 +1495,15 @@ def plan_architecture(
     max_attempts = max(1, int(cfg.get("max_attempts", 1)))
     try:
         if client is None:
-            if not os.environ.get(str(cfg.get("api_key_env") or "MAGPIE_API_KEY")):
-                raise OrchestratorError("ERR_ARCH_LLM", f"缺少 API Key 环境变量 {cfg.get('api_key_env')}")
-            client = _build_client(cfg)
+            if mode == "cli":
+                from .architect_registry import CliArchitectClient
+
+                client = CliArchitectClient(cfg)
+            else:
+                direct_key = str(cfg.get("api_key") or "").strip()
+                if not direct_key and not os.environ.get(str(cfg.get("api_key_env") or "MAGPIE_API_KEY")):
+                    raise OrchestratorError("ERR_ARCH_LLM", f"缺少 API Key 环境变量 {cfg.get('api_key_env')}")
+                client = _build_client(cfg)
     except Exception as exc:
         meta["errors"] = [f"E_CLIENT: {exc}"]
         meta["latency_ms"] = int((time.monotonic() - started) * 1000)

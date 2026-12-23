@@ -139,9 +139,11 @@ class ArchitectModelRegistry:
         self._force_mock_locked = bool(self._cli_force_mock or self._config_test_mode)
         self._stored_force_mock: Optional[bool] = None
         self._notice: Optional[Dict[str, Any]] = None
+        self.force_mock = bool(self._force_mock_locked)
         self._spec: Dict[str, Any] = self._default_spec()
         self._load_disk()
         self.force_mock = bool(self._force_mock_locked or self._stored_force_mock)
+        self._spec["mode"] = "mock" if self.force_mock else self._spec["adapter"]
 
     # ---- defaults / persistence -------------------------------------------------
 
@@ -278,7 +280,7 @@ class ArchitectModelRegistry:
                 "max_repair_rounds": spec["max_repair_rounds"],
                 "fallback": spec["fallback"],
                 "record_plan": spec["record_plan"],
-                "mode": "off" if not self.can_generate() else ("mock" if spec["adapter"] == "mock" else "api"),
+                "mode": "off" if not self.can_generate() else ("mock" if (self.force_mock or spec["adapter"] == "mock") else spec["adapter"]),
                 "enabled": bool(self.can_generate()),
             }
         )
@@ -441,7 +443,15 @@ class ArchitectModelRegistry:
         spec = self.get_arch_spec()
         merged = dict(spec)
         if isinstance(payload, dict):
-            merged.update({k: v for k, v in payload.items() if v not in (None, "")})
+            nested = payload.get("architect")
+            if not isinstance(nested, dict):
+                roles = payload.get("roles")
+                if isinstance(roles, dict) and isinstance(roles.get(ARCHITECT_ROLE), dict):
+                    nested = roles.get(ARCHITECT_ROLE)
+            src = nested if isinstance(nested, dict) else payload
+            merged.update({k: v for k, v in src.items() if v not in (None, "")})
+            if not src.get("adapter") and src.get("mode"):
+                merged["adapter"] = self._normalize_adapter({"mode": src["mode"]})
         if merged.get("adapter") == "mock" or self.force_mock:
             return {"ok": True, "mode": "mock", "role": ARCHITECT_ROLE, "message": "DAG 架构师 Mock 模式就绪（将使用确定性架构基线）。"}
         if merged.get("adapter") == "cli":
@@ -554,14 +564,19 @@ class CompositeOrchestratorRegistry:
     def test_connection(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         payload = payload if isinstance(payload, dict) else {}
         role = str(payload.get("role") or (payload.get("architect") and ARCHITECT_ROLE) or "").upper()
-        if role == ARCHITECT_ROLE or isinstance(payload.get("architect"), dict):
+        roles = payload.get("roles")
+        if (
+            role == ARCHITECT_ROLE
+            or isinstance(payload.get("architect"), dict)
+            or (isinstance(roles, dict) and isinstance(roles.get(ARCHITECT_ROLE), dict))
+        ):
             return self.arch_registry.test_connection(payload)
         return self.qa_registry.test_connection(payload)
 
     # convenience passthroughs used by the orchestrator/Studio
     @property
     def force_mock(self) -> bool:
-        return bool(self.arch_registry.force_mock and getattr(self.qa_registry, "force_mock", False))
+        return bool(self.arch_registry.force_mock or getattr(self.qa_registry, "force_mock", False))
 
     def get_arch_spec(self) -> Dict[str, Any]:
         return self.arch_registry.get_arch_spec()

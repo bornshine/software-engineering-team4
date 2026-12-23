@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sys
@@ -162,17 +163,24 @@ class StateStore:
             return evt
 
     def read_events(self, project_id: str, since_seq: int = 0) -> List[Dict[str, Any]]:
-        epath = self.events_file(project_id)
-        if not epath.exists():
-            return []
-        events: List[Dict[str, Any]] = []
-        for line in epath.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            item = json.loads(line)
-            if int(item.get("seq", 0)) > since_seq:
-                events.append(item)
-        return events
+        with self._lock:
+            epath = self.events_file(project_id)
+            if not epath.exists():
+                return []
+            events: List[Dict[str, Any]] = []
+            for line in epath.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                    logging.getLogger("orchestrator.state_store").warning(
+                        "Skipping corrupt event line in %s: %s", epath, exc
+                    )
+                    continue
+                if isinstance(item, dict) and int(item.get("seq", 0) or 0) > since_seq:
+                    events.append(item)
+            return events
 
     def reset_project(self, project_id: str) -> None:
         """清理项目持久化状态（force_new_project 重载时使用）。
@@ -186,7 +194,14 @@ class StateStore:
             if not target.exists():
                 self._seq_cache.pop(project_id, None)
                 return
-            for name in ("session_state.json", "events.jsonl", "e1_e8_state.json", "qa_final_report.json"):
+            for name in (
+                "session_state.json",
+                "events.jsonl",
+                "e1_e8_state.json",
+                "qa_final_report.json",
+                "architecture_plan.json",
+                "descoping_state.json",
+            ):
                 fpath = target / name
                 if fpath.exists():
                     try:
