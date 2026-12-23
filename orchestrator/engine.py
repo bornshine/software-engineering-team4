@@ -1293,17 +1293,21 @@ class OrchestratorEngine:
         ``audit_and_project_seam_receipts``.
         """
         gov_cfg = self._acceptance_governance_config()
-        e1_path = self._e1_e8_state_path(session.project_id)
-        if gov_cfg.get("executable_xinteg_enabled") and e1_path.is_file():
+        if gov_cfg.get("executable_xinteg_enabled"):
             try:
+                e1_path = self._e1_e8_state_path(session.project_id)
                 e1_state = json.loads(e1_path.read_text(encoding="utf-8"))
+                if e1_state.get("spec_version") != session.spec_version:
+                    raise ValueError("E1 spec_version mismatch")
                 pub = (e1_state.get("plan") or {}).get("published_plan") or {}
                 basis = ((pub.get("acceptance") or {}).get("acceptance_basis") or {})
                 has_seams = bool(pub.get("seam_checkpoints") or basis.get("seam_checkpoints") or basis.get("seam_contract"))
-                if e1_state.get("spec_version") == session.spec_version and has_seams:
+                if has_seams:
                     return []
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("XINTEG 暂停激活，E1 状态读取失败 [project=%s error=%s]",
+                               session.project_id, type(exc).__name__)
+                return []
         arch = self._get_architecture(session.project_id, session.spec_version)
         if not arch:
             return []
@@ -5324,12 +5328,13 @@ class OrchestratorEngine:
         local_basis = ((local_pub.get("acceptance") or {}).get("acceptance_basis") or {})
         has_local_seams = bool(local_pub.get("seam_checkpoints") or local_basis.get("seam_checkpoints") or local_basis.get("seam_contract"))
         if target == ProjectState.RELEASED and has_local_seams:
-            l3_receipts = integration.get("seam_receipts") or delivery.get("seam_receipts") or []
+            l3_receipts = (integration.get("seam_receipts") or delivery.get("seam_receipts")
+                           or qa.get("seam_receipts") or full_report.get("seam_receipts") or [])
             harness = getattr(getattr(session, "tech_profile", None), "runtime_harness", None) or {}
             rerun_ok, rerun_err_code, rerun_detail = l2_independent_rerun_hard_replay_seams(
                 project_id=project_id,
                 spec_version=session.spec_version,
-                delivery=delivery,
+                delivery={**delivery, "head_tree": head_tree or delivery.get("head_tree")},
                 published_plan=local_pub,
                 l3_seam_receipts=l3_receipts,
                 session=session,

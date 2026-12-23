@@ -35,8 +35,9 @@ class _FakeResponse:
     def __init__(self, payload: dict) -> None:
         self._body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size) -> bytes:
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
 
     def __enter__(self) -> "_FakeResponse":
         return self

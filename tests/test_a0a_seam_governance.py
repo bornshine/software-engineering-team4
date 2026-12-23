@@ -90,6 +90,7 @@ from se_contracts.seam_runner import (
     audit_seam_receipt,
     run_seam_build_and_entry_static,
     run_seam_checkpoint,
+    l2_independent_rerun_hard_replay_seams,
     seam_runner_code_digest,
 )
 
@@ -552,12 +553,12 @@ class TestA0a2CompilerAndBasisV3(unittest.TestCase):
             pub_v3["acceptance"]["acceptance_basis"]["schema_version"],
             GOVERNED_BASIS_SCHEMA_VERSION,
         )
-        self.assertEqual(len(pub_v3["seam_checkpoints"]), 1)
+        self.assertEqual(len(pub_v3["seam_checkpoints"]), 2)
         validate_published_plan(session, pub_v3)
         ev_v3 = published_acceptance_evidence(pub_v3)
         assert ev_v3 is not None
         self.assertEqual(ev_v3["basis_schema_version"], GOVERNED_BASIS_SCHEMA_VERSION)
-        self.assertEqual(ev_v3["seam_checkpoints_count"], 1)
+        self.assertEqual(ev_v3["seam_checkpoints_count"], 2)
 
         # Legacy v1/v2 publish_plan remains untouched
         pub_legacy = publish_plan(session, plan_input, bundle=bundle)
@@ -635,6 +636,43 @@ class TestA0a3LedgerRecoveryAndAudit(unittest.TestCase):
                 }
             )
         return commit, tree
+
+    def test_preview_defers_unmerged_symbols_and_cannot_release(self):
+        merger = self._make_merger()
+        full, preview = self.published["seam_checkpoints"]
+        self.assertTrue(full["required"])
+        self.assertFalse(preview["required"])
+        self.assertEqual(set(full["trigger_groups"]), set(self.groups))
+        self.assertEqual(set(preview["trigger_groups"]), {"TG-BOOTSTRAP-TECH", "TG-INTEG-RUNTIME"})
+        self.groups = {g: self.groups[g] for g in preview["trigger_groups"]}
+        self._seed_merged_groups(merger, {"game/index.html": GOOD_HTML, "game/src/main.js": GOOD_MAIN_JS})
+        records = merger.run_pending_seams(PROJECT, SPEC)
+        self.assertEqual([r["checkpoint_id"] for r in records], [preview["checkpoint_id"]])
+        self.assertEqual(records[0]["status"], SeamReceiptStatus.PASS.value)
+        self.assertIn("ST_DOOR_STATE", records[0]["check_records"][0]["evidence"]["pending"])
+        ok, _, _ = l2_independent_rerun_hard_replay_seams(
+            project_id=PROJECT, spec_version=SPEC, session=self.session, bundle=self.bundle,
+            delivery={"head_tree": records[0]["head_tree_sha256"]},
+            published_plan=self.published, l3_seam_receipts=records,
+        )
+        self.assertFalse(ok)
+        with self.assertRaises(IntegrationError):
+            merger.declare_complete(PROJECT, SPEC, declared_by="tester")
+        with self.assertRaises(IntegrationError):
+            merger.run_qa_final(PROJECT, SPEC, session=self.session, bundle=self.bundle)
+
+    def test_full_receipt_allows_static_release_audit(self):
+        merger = self._make_merger()
+        _, tree = self._seed_merged_groups(
+            merger, {"game/index.html": GOOD_HTML, "game/src/main.js": GOOD_MAIN_JS, **GOOD_ASSET_FILES}
+        )
+        records = merger.run_pending_seams(PROJECT, SPEC)
+        self.assertEqual([r["checkpoint_id"] for r in records], [STATIC_SEAM_CHECKPOINT_ID])
+        ok, _, detail = l2_independent_rerun_hard_replay_seams(
+            project_id=PROJECT, spec_version=SPEC, session=self.session, bundle=self.bundle,
+            delivery={"head_tree": tree}, published_plan=self.published, l3_seam_receipts=records,
+        )
+        self.assertTrue(ok, detail)
 
     def test_recovery_loop_supersede_rework_limit_and_env_invalidation(self) -> None:
         merger = self._make_merger(max_seam_rework_attempts=2)

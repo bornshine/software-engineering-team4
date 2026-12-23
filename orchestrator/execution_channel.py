@@ -8,6 +8,7 @@ Supports:
 
 from __future__ import annotations
 
+from se_llm.http_limits import MAX_BRIDGE_BYTES, read_body
 import hashlib
 import hmac
 import json
@@ -513,7 +514,7 @@ class HttpExecutionChannel(ExecutionChannel):
             req = Request(f"{self._api_base}{path}", data=raw_body, headers=headers, method=method)
             try:
                 with urlopen(req, timeout=self.timeout_sec) as resp:
-                    raw = resp.read()
+                    raw = read_body(resp, self.timeout_sec, MAX_BRIDGE_BYTES)
                 obj = json.loads(raw.decode("utf-8"))
                 if not isinstance(obj, dict):
                     raise OrchestratorError("ERR_EXEC_CONFLICT", "执行层 HTTP 响应不是 JSON 对象。")
@@ -521,7 +522,7 @@ class HttpExecutionChannel(ExecutionChannel):
             except HTTPError as exc:
                 retry_after = exc.headers.get("Retry-After") if getattr(exc, "headers", None) is not None else None
                 try:
-                    detail = json.loads(exc.read().decode("utf-8"))
+                    detail = json.loads(read_body(exc, 5, 65536).decode("utf-8"))
                     message = detail.get("message") if isinstance(detail, dict) else None
                 except Exception:
                     message = None
@@ -601,7 +602,7 @@ class HttpExecutionChannel(ExecutionChannel):
             method="POST",
         )
         with urlopen(req, timeout=30) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            return json.loads(read_body(resp, 30, MAX_BRIDGE_BYTES).decode("utf-8"))
 
     def send_event(
         self,

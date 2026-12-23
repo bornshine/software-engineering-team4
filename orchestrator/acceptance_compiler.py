@@ -16,6 +16,8 @@ from __future__ import annotations
 from typing import AbstractSet, Any, Dict, List, Optional, Sequence
 
 from se_contracts.seam_governance import (
+    STATIC_PREVIEW_ID,
+    STATIC_SEAM_CHECKPOINT_ID,
     SEAM_ASSET_INDEX_BINDING_CHECK_ID,
     SEAM_BUILD_ENTRY_STATIC_CHECK_ID,
     SEAM_REPLAY_CROSS_MODULE_CHECK_ID,
@@ -31,7 +33,6 @@ from se_contracts.seam_governance import (
 from se_contracts.schemas import HandoffBundle, OrchestratorError, SessionState
 from se_contracts.seam_runner import seam_runner_code_digest
 
-STATIC_SEAM_CHECKPOINT_ID = "XINTEG-STATIC-01"
 REPLAY_SEAM_CHECKPOINT_ID = "XINTEG-REPLAY-01"
 
 
@@ -250,6 +251,16 @@ def compile_acceptance_contract(
             source="architecture_plan" if architecture else "handoff_derived",
         )
     ]
+    if static_triggers != checkpoint_triggers:
+        # Reuse the same clauses, but never the required full-tree receipt.
+        seam_checkpoints.append(SeamCheckpointSpec(
+            checkpoint_id=STATIC_PREVIEW_ID,
+            title="入口合流静态预检",
+            trigger_groups=static_triggers,
+            seam_clause_ids=static_clause_ids,
+            required=False,
+            source=seam_checkpoints[0].source,
+        ))
     if active_replay_ids:
         seam_checkpoints.append(
             SeamCheckpointSpec(

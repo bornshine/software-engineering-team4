@@ -165,6 +165,23 @@ def _run_godot_case(case, executable):
 
 
 class TestReplaySemanticsFixtures(unittest.TestCase):
+    def test_fractional_steps_and_strict_types(self):
+        case = _load_cases()[0]
+        scenario = case["scenario"]
+        godot = _find_godot()
+        for delta, count, expected, passed in [
+            ("+0.1", 3, 0.3, True), ("+0.1", 3, 0.4, False),
+            ("+1", 1, True, False), ("+1", 1, "1", False),
+        ]:
+            case["impl"]["transitions"][0]["set_state"]["value"] = delta
+            scenario["steps"] = [{"frame": i + 1, "actions": [{"input": "IN_HIT"}]} for i in range(count)]
+            scenario["expect"]["final_state"]["value"] = expected
+            with self.subTest(expected=repr(expected)):
+                self.assertEqual(_run_python(case)["passed"], passed)
+                self.assertEqual(_run_mjs(case)["passed"], passed)
+                if godot:
+                    self.assertEqual(_run_godot_case(case, godot)["passed"], passed)
+
     def test_fixture_covers_five_boundaries_with_before_after_contrast(self) -> None:
         cases = _load_cases()
         covered = {case["boundary"] for case in cases}

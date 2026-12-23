@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from se_llm.http_limits import gateway_slot, read_body
 import json
 import logging
 import math
@@ -461,10 +462,10 @@ class HttpLlmClient:
             )
             use_local_sem = is_loopback_url(req.full_url)
             try:
-                guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
+                guard = gateway_slot(get_local_gateway_semaphore, bounded_timeout) if use_local_sem else nullcontext()
                 with guard:
                     with open_http_request(req, timeout=bounded_timeout) as resp:
-                        raw = json.loads(resp.read().decode("utf-8"))
+                        raw = json.loads(read_body(resp, bounded_timeout).decode("utf-8"))
                 content = self.extract_content(raw, protocol)
                 try:
                     parsed = extract_json_object(content)
@@ -476,7 +477,7 @@ class HttpLlmClient:
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", errors="replace")[:240]
+                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:240]
                 except Exception:
                     pass
                 try:
@@ -564,7 +565,7 @@ class HttpLlmClient:
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", errors="replace")[:240]
+                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:240]
             except Exception:
                 pass
             return {

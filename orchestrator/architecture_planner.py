@@ -366,6 +366,10 @@ def _arch_output_schema_text(context: Dict[str, Any]) -> str:
                 "title": "最小可玩闭环（占位示例，按实际路径改写）",
                 "modules": ["M01", "M03"],
                 "task_ids": ["SYS-001", "REQ-NARR-SCN001"],
+                "deliverables": [
+                    {"module_id": "M01", "task_ids": ["SYS-001"]},
+                    {"module_id": "M03", "task_ids": ["REQ-NARR-SCN001"]},
+                ],
                 "interaction_path": {"xintegr_ids": ["XINTEG-M01-M03"]},
                 "budget": {"max_tasks": 2, "max_groups": 2, "max_hours": 8, "max_failed_attempts": 1},
                 "exit_criteria": {

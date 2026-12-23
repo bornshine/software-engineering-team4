@@ -28,6 +28,8 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .seam_governance import (
+    STATIC_PREVIEW_ID,
+    STATIC_SEAM_CHECKPOINT_ID,
     ERR_L2_SEAM_RERUN_DISAGREEMENT,
     ERR_SEAM_RECEIPT_INCOMPLETE,
     ERR_SEAM_RUNNER_DIGEST_UNTRUSTED,
@@ -134,6 +136,7 @@ def run_seam_symbol_closure(
     bundle: Any,
     *,
     seam_id: str,
+    pending_reqs: Optional[set[str]] = None,
     run_mode: str = "REAL",
 ) -> SeamCheckRecord:
     """Cross-module symbol closure scan over the merged tree (reuses CONTRACT.ID.CLOSED)."""
@@ -144,12 +147,17 @@ def run_seam_symbol_closure(
     effective_contract = sys_contract_for_checks(session, bundle)
     allowed_ids = flatten_contract_ids(contract_id_whitelist(effective_contract))
 
+    pending_ids = set()
+    for item in getattr(getattr(bundle, "system_requirements", None), "stage_deliverables", []) or []:
+        if item.req_id in (pending_reqs or ()):
+            pending_ids.update(d.id for d in item.exposed_state_ids + item.emitted_event_ids)
+            pending_ids.update(i for i in item.inputs if i.startswith("IN_"))
     unknown_ids: List[Dict[str, str]] = []
     files = _iter_merged_code_files(workdir, engine_id)
     for p in files:
         rel = p.relative_to(workdir).as_posix()
         content = p.read_text(encoding="utf-8", errors="ignore")
-        for ident in sorted(set(find_unknown_contract_ids(content, allowed_ids))):
+        for ident in sorted(set(find_unknown_contract_ids(content, allowed_ids | pending_ids))):
             unknown_ids.append({"path": rel, "identifier": ident})
 
     contract_conflicts = _check_generated_contract_conflicts(workdir)
@@ -165,6 +173,7 @@ def run_seam_symbol_closure(
             "namespaces": ["ST_", "EVT_", "IN_"],
             "checked_files": len(files),
             "unknown_ids": unknown_ids,
+            **({"pending": sorted(pending_ids)} if pending_reqs else {}),
             "contract_conflicts": contract_conflicts,
         },
     )
@@ -217,6 +226,7 @@ def run_seam_asset_index_binding(
     bundle: Any,
     *,
     seam_id: str,
+    pending_reqs: Optional[set[str]] = None,
     run_mode: str = "REAL",
 ) -> SeamCheckRecord:
     """Deterministic static scan verifying narrative/art/audio asset bindings & index files (A1).
@@ -244,6 +254,8 @@ def run_seam_asset_index_binding(
         table = getattr(bundle, attr, None)
         for item in getattr(table, "stage_deliverables", None) or []:
             req_id = str(getattr(item, "req_id", "") or "")
+            if req_id in (pending_reqs or ()):
+                continue
             linked_states = [str(x) for x in (getattr(item, "linked_state_ids", None) or []) if x]
             trigger_events = [str(x) for x in (getattr(item, "trigger_event_ids", None) or []) if x]
             if linked_states or trigger_events:
@@ -329,6 +341,8 @@ def run_seam_asset_index_binding(
                 }
             )
 
+    pending = [r for r in missing_refs if pending_reqs and r["kind"] == "missing_asset_file"]
+    missing_refs = [r for r in missing_refs if r not in pending]
     passed = not missing_refs
     return SeamCheckRecord(
         seam_id=seam_id,
@@ -342,6 +356,7 @@ def run_seam_asset_index_binding(
             "checked_indexes": checked_indexes,
             "checked_asset_files": checked_asset_files,
             "missing_refs": missing_refs,
+            **({"pending": pending} if pending_reqs else {}),
         },
     )
 
@@ -604,10 +619,13 @@ def run_seam_checkpoint(
     replay_cmd: Optional[str] = None,
     attempt: int = 1,
     rework_attempt: int = 0,
+    pending_reqs: Optional[set[str]] = None,
     run_mode: str = "REAL",
 ) -> SeamVerifyReceipt:
     """Execute all active seam clauses belonging to one checkpoint and return a frozen receipt."""
     checkpoint_id = str(checkpoint.get("checkpoint_id") or "")
+    if checkpoint_id != STATIC_PREVIEW_ID or checkpoint.get("required", True):
+        pending_reqs = None
     wanted_ids = set(str(x) for x in (checkpoint.get("seam_clause_ids") or []))
     records: List[SeamCheckRecord] = []
     collected_digests: Dict[str, str] = {}
@@ -625,7 +643,7 @@ def run_seam_checkpoint(
         if check_id == SEAM_SYMBOL_CLOSURE_CHECK_ID:
             records.append(
                 run_seam_symbol_closure(
-                    workdir, session, bundle, seam_id=seam_id, run_mode=run_mode
+                    workdir, session, bundle, seam_id=seam_id, run_mode=run_mode, pending_reqs=pending_reqs
                 )
             )
         elif check_id == SEAM_BUILD_ENTRY_STATIC_CHECK_ID:
@@ -644,7 +662,7 @@ def run_seam_checkpoint(
         elif check_id == SEAM_ASSET_INDEX_BINDING_CHECK_ID:
             records.append(
                 run_seam_asset_index_binding(
-                    workdir, session, bundle, seam_id=seam_id, run_mode=run_mode
+                    workdir, session, bundle, seam_id=seam_id, run_mode=run_mode, pending_reqs=pending_reqs
                 )
             )
         elif check_id == SEAM_REPLAY_CROSS_MODULE_CHECK_ID:
@@ -747,8 +765,31 @@ def l2_independent_rerun_hard_replay_seams(
         ):
             hard_replay_cps.append(cp)
 
+    def finish(detail):
+        # Legacy bases have no preview. Layered plans must prove the full scan
+        # independently of whether they also contain a HARD replay.
+        by_id = {cp["checkpoint_id"]: cp for cp in checkpoints if isinstance(cp, dict) and cp.get("checkpoint_id")}
+        if STATIC_PREVIEW_ID in by_id:
+            full = by_id.get(STATIC_SEAM_CHECKPOINT_ID) or {}
+            groups = set(full.get("trigger_groups") or [])
+            for row in l3_seam_receipts or []:
+                if not isinstance(row, dict) or row.get("checkpoint_id") != STATIC_SEAM_CHECKPOINT_ID:
+                    continue
+                if not groups or not groups.issubset(row.get("group_revisions") or {}):
+                    continue
+                ok, _, _ = audit_seam_receipt(
+                    row, checkpoint=full, seam_clauses=seam_clauses,
+                    trusted_seam_runner_digests=basis.get("trusted_seam_runner_digests") or [],
+                    expected_head_tree=delivery.get("head_tree"), expected_basis_sha256=basis_sha,
+                )
+                if ok:
+                    break
+            else:
+                return False, ERR_SEAM_RECEIPT_INCOMPLETE, {"checkpoint_id": STATIC_SEAM_CHECKPOINT_ID}
+        return True, None, detail
+
     if not hard_replay_cps:
-        return True, None, {"checked_checkpoints": []}
+        return finish({"checked_checkpoints": []})
 
     local_digest = seam_runner_code_digest()
     trusted = {str(d) for d in (basis.get("trusted_seam_runner_digests") or []) if d}
@@ -830,7 +871,7 @@ def l2_independent_rerun_hard_replay_seams(
                     "l2_receipt": l2_dict,
                 }
 
-    return True, None, {"checked_checkpoints": checked, "l2_receipts": l2_receipts}
+    return finish({"checked_checkpoints": checked, "l2_receipts": l2_receipts})
 
 
 def audit_seam_receipt(

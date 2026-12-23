@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from se_llm.http_limits import MAX_BRIDGE_BYTES, read_body
 import argparse
 from http.client import HTTPConnection
 import json
@@ -26,7 +27,7 @@ def _probe_execution_mode(execution_url: str) -> str | None:
     try:
         conn.request("GET", "/api/health")
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = read_body(resp, 1.5, MAX_BRIDGE_BYTES)
         if resp.status != 200:
             return None
         data = json.loads(raw.decode("utf-8"))

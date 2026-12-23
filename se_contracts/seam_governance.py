@@ -522,6 +522,10 @@ class SeamClause(BaseModel):
     deferred_reason: Optional[str] = None
 
 
+STATIC_SEAM_CHECKPOINT_ID = "XINTEG-STATIC-01"
+STATIC_PREVIEW_ID = "XINTEG-STATIC-PREVIEW"
+
+
 class SeamCheckpointSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

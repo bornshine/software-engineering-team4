@@ -12,6 +12,7 @@ from datetime import timezone
 from email.utils import parsedate_to_datetime
 from graphlib import TopologicalSorter
 from http.client import HTTPException
+from se_llm.http_limits import read_body
 import hashlib
 import json
 import logging
@@ -1378,7 +1379,7 @@ class Calls:
                     payload["stream"] = True
                 request.data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             with self._resolve_opener(request.full_url).open(request, timeout=timeout) as response:
-                body = response.read(MAX_RESPONSE_BYTES + 1)
+                body = read_body(response, timeout, MAX_RESPONSE_BYTES)
             if len(body) > MAX_RESPONSE_BYTES:
                 return None
             raw = json.loads(body)
@@ -1630,7 +1631,7 @@ class Calls:
                                 },
                             ) from None
                     else:
-                        raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
+                        raw_bytes = read_body(response, timeout, MAX_RESPONSE_BYTES)
                         # 非流式响应同样不把「只有 reasoning」直接判死：先看 finish_reason，
                         # 只有 reasoning 时允许补一次重试（截断交给后面的 output_truncated）。
                         if not reasoning_only_retried and attempt < total_attempts:
@@ -1662,7 +1663,7 @@ class Calls:
                 self.last_upstream_status = int(exc.code)
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", errors="replace")[:320]
+                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
                 except Exception:
                     pass
                 try:

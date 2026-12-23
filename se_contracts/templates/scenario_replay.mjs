@@ -196,9 +196,12 @@ export function evaluateScenario(scenario, implOverride = null) {
     impl.eval_mode || ""
   );
 
+  const equal = (a, b) => typeof a === "number" && typeof b === "number"
+    ? Math.abs(a - b) < 1e-9 : a === b;
+  const display = v => typeof v === "number" ? v.toPrecision(17) : JSON.stringify(v);
   for (const [k, expectedVal] of Object.entries(expect.final_state || {})) {
-    if (state[k] !== expectedVal) {
-      errors.push(`期望 ${k}=${JSON.stringify(expectedVal)}，实际=${JSON.stringify(state[k])}`);
+    if (!equal(state[k], expectedVal)) {
+      errors.push(`期望 ${k}=${JSON.stringify(expectedVal)}，实际=${display(state[k])}`);
     }
   }
   for (const ev of expect.events_include || []) {
@@ -215,8 +218,8 @@ export function evaluateScenario(scenario, implOverride = null) {
     for (const [k, expectedVal] of Object.entries(expect.states)) {
       if (declaredStates.size > 0 && !declaredStates.has(k)) {
         errors.push(`Expected state ${k} not declared in system implementation.`);
-      } else if (transitions.length > 0 && k in state && state[k] !== expectedVal) {
-        errors.push(`State mismatch for ${k}: expected=${JSON.stringify(expectedVal)}, actual=${JSON.stringify(state[k])}`);
+      } else if (transitions.length > 0 && k in state && !equal(state[k], expectedVal)) {
+        errors.push(`State mismatch for ${k}: expected=${JSON.stringify(expectedVal)}, actual=${display(state[k])}`);
       }
     }
   }

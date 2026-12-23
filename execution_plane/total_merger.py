@@ -59,6 +59,8 @@ from tempfile import TemporaryDirectory
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from se_contracts.seam_governance import (
+    STATIC_PREVIEW_ID,
+    STATIC_SEAM_CHECKPOINT_ID,
     ERR_SEAM_RECEIPTS_MISSING_OR_FAILED,
     ERR_SEAM_REWORK_LIMIT_REACHED,
     SeamReceiptStatus,
@@ -3665,6 +3667,9 @@ class TotalMerger:
             triggers = [str(g) for g in (cp.get("trigger_groups") or [])]
             if not triggers or all(g in merged_groups for g in triggers):
                 ready.append(cp)
+        # An optional preview is redundant once its required full scan is ready.
+        if any(cp.get("required", True) and cp.get("checkpoint_id") == STATIC_SEAM_CHECKPOINT_ID for cp in ready):
+            ready = [cp for cp in ready if cp["checkpoint_id"] != STATIC_PREVIEW_ID or cp.get("required", True)]
         return ready, revs
 
     def _latest_session_bundle(
@@ -3811,8 +3816,15 @@ class TotalMerger:
                     if not effective_replay_cmd:
                         harness = getattr(getattr(sess, "tech_profile", None), "runtime_harness", None) or {}
                         effective_replay_cmd = str(harness.get("scenario_replay") or "").strip() or None
+                    pending_reqs = set()
+                    if cp_id == STATIC_PREVIEW_ID and not cp.get("required", True):
+                        for gid, group in seam_ctx["published_plan"]["groups"].items():
+                            if gid not in revs:
+                                for tid in group.get("task_ids", []):
+                                    pending_reqs.add(getattr(sess.tasks.get(tid), "req_id", None) or tid)
                     seam_receipt = run_seam_checkpoint(
                         checkout,
+                        pending_reqs=pending_reqs,
                         project_id=project_id,
                         spec_version=spec_version,
                         checkpoint=cp,

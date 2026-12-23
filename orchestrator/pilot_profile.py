@@ -821,9 +821,16 @@ def validate_pilot_profile(
                 errors.append(f"E_PILOT_DELIVERABLES: deliverables[{i}] 必须是对象")
                 continue
             mid = str(item.get("module_id") or "").strip()
+            if not mid:
+                owners = {task_module.get(t) for t in (_str_list(item.get("task_ids")) or [])}
+                if len(owners) != 1 or not owners.issubset(modules):
+                    warnings.append(f"W_PILOT_DELIVERABLES_DERIVED: deliverables[{i}] 无法定位模块，按切片补齐")
+                    continue
+                mid = owners.pop()
             if mid not in modules:
                 errors.append(
                     f"E_PILOT_DELIVERABLE_MODULE: deliverables[{i}].module_id {mid!r} 不是切片模块 {modules} 之一"
+                    '，示例 {"module_id":"M01","task_ids":["SYS-001"]}'
                 )
                 continue
             did = item.get("id")
@@ -905,6 +912,11 @@ def validate_pilot_profile(
                     "acceptance": acceptance,
                 }
             )
+        if not deliverables and not errors:
+            deliverables = [
+                _auto_deliverable(mid, mod_tasks[mid], titles, xintegr_ids, xintegr)
+                for mid in modules if mod_tasks.get(mid)
+            ]
         deliverables.sort(key=lambda d: modules.index(d["module_id"]))
     # 交付清单必须覆盖切片模块的全部任务；缺项自动归入对应模块交付项（warning），不静默遗漏
     if deliverables:

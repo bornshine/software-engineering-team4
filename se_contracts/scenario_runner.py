@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from se_llm.http_limits import gateway_slot, read_body
 import json
 import logging
 import math
@@ -744,17 +745,17 @@ def _author_scenarios_via_llm(
                 method="POST",
             )
             try:
-                guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
+                guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
                 with guard:
                     with open_http_request(req, timeout=timeout_sec) as resp:
-                        raw = json.loads(resp.read().decode("utf-8"))
+                        raw = json.loads(read_body(resp, timeout_sec).decode("utf-8"))
                 content = str(((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
                 parsed = extract_json_object(content)
                 return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", errors="replace")[:320]
+                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
                 except Exception:
                     pass
                 try:
@@ -951,7 +952,7 @@ def author_scenarios_for_sys(
                 for _mi,_model in enumerate(_models):
                   _cfg=dict(qa_config); _cfg["model"]=_model; _cfg["fallback_model"]=""
                   revision = force_revision_note
-                  for attempt in range(3):
+                  for attempt in range(2):
                     scenarios = _author_scenarios_via_llm(
                         bundle, sys_item, contract, _cfg, force_revision_note=revision,
                     )
@@ -1752,8 +1753,14 @@ def run_scenarios_replay_with_evidence(
             state, emitted = _apply_builtin_demo_rules(sc)
 
         for k, expected_v in sc.expect.final_state.items():
-            if state.get(k) != expected_v:
-                sc_errors.append(f"{sc.scenario_id}: 期望 {k}={expected_v}，实际={state.get(k)}")
+            actual = state.get(k)
+            if type(actual) in (float, int) and type(expected_v) in (float, int):
+                equal = abs(actual - expected_v) < 1e-9
+            else:
+                equal = type(actual) is type(expected_v) and actual == expected_v
+            if not equal:
+                shown = format(actual, ".17g") if isinstance(actual, float) else repr(actual)
+                sc_errors.append(f"{sc.scenario_id}: 期望 {k}={expected_v!r}，实际={shown}")
         for req_ev in sc.expect.events_include:
             if req_ev not in emitted:
                 sc_errors.append(f"{sc.scenario_id}: 期望触发事件 {req_ev} 未触发（实际={emitted}）")
@@ -2143,11 +2150,11 @@ def _author_one_seam_scenario_via_llm(
         headers["Authorization"] = f"Bearer {api_key}"
     timeout = clamp_http_timeout(qa_config.get("timeout_sec"), default=60.0)
     req = urllib.request.Request(f"{api_base}/chat/completions", data=body, headers=headers, method="POST")
-    sem = get_local_gateway_semaphore() if is_loopback_url(api_base) else nullcontext()
+    sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(api_base) else nullcontext()
     try:
         with sem:
             with open_http_request(req, timeout=timeout) as resp:
-                raw_resp = json.loads(resp.read().decode("utf-8"))
+                raw_resp = json.loads(read_body(resp, timeout).decode("utf-8"))
         content = raw_resp["choices"][0]["message"]["content"]
         parsed = extract_json_object(content)
         if not isinstance(parsed, dict):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from se_llm.http_limits import read_body
 import json
 import os
 import shutil
@@ -66,10 +67,10 @@ def _http_get_json(url: str, *, headers: Optional[Dict[str, str]] = None, timeou
         if is_loopback_url(url):
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                raw = read_body(resp, timeout).decode("utf-8", errors="replace")
         else:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                raw = read_body(resp, timeout).decode("utf-8", errors="replace")
         return True, json.loads(raw), ""
     except urllib.error.HTTPError as exc:
         return False, None, f"HTTP {exc.code}"

@@ -55,7 +55,8 @@ static func canon_input(value: String) -> String:
 	return text
 
 static func equal(a: Variant, b: Variant) -> bool:
-	# JSON numbers parse as floats. Avoid invalid cross-type Variant comparisons.
+	if typeof(a) in [TYPE_FLOAT, TYPE_INT] and typeof(b) in [TYPE_FLOAT, TYPE_INT]:
+		return abs(a - b) < 1e-9
 	return typeof(a) == typeof(b) and a == b
 
 static func matches(value: Variant, condition: Variant) -> bool:
@@ -486,7 +487,7 @@ func _init() -> void:
 	if typeof(expected_final) == TYPE_DICTIONARY:
 		for k in expected_final.keys():
 			if not RuleRuntime.equal(state.get(k), expected_final[k]):
-				errors.append("期望 %s=%s，实际=%s" % [str(k), JSON.stringify(expected_final[k]), JSON.stringify(state.get(k))])
+				errors.append("期望 %s=%s，实际=%s" % [str(k), JSON.stringify(expected_final[k], "", true, true), JSON.stringify(state.get(k), "", true, true)])
 	var include_events = expect.get("events_include", [])
 	if typeof(include_events) == TYPE_ARRAY:
 		for ev in include_events:

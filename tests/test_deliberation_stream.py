@@ -38,8 +38,9 @@ class _FakeResp:
         msg["Content-Type"] = content_type
         self.headers = msg
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size) -> bytes:
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
 
     def __enter__(self):
         return self
