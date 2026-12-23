@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from se_llm.http_limits import gateway_slot, read_body
 import json
 import os
 import threading
@@ -93,7 +94,7 @@ def _parse_sse_chat_completion(body: bytes) -> Dict[str, Any]:
     return {"choices": [{"finish_reason": finish_reason, "delta": {"content": "".join(parts)}}]}
 
 
-def _read_response_json(resp: Any, *, protocol: str, stream: bool) -> Dict[str, Any]:
+def _read_response_json(resp: Any, *, protocol: str, stream: bool, timeout: float = 180) -> Dict[str, Any]:
     """读取响应体并解析为 dict。
 
     openai_compat 且请求了 stream 时按 SSE 解析；若服务端忽略 stream 直接
@@ -101,7 +102,7 @@ def _read_response_json(resp: Any, *, protocol: str, stream: bool) -> Dict[str, 
     则按原 JSON 路径解析。
     """
     try:
-        body = resp.read()
+        body = read_body(resp, timeout)
     except Exception as exc:  # IncompleteRead: 流式响应尾部断连时用已读部分
         body = getattr(exc, "partial", b"") or b""
         if not body:
@@ -366,10 +367,10 @@ class ApiRuntimeAdapter:
         for attempt in range(total_attempts):
             calls += 1
             try:
-                global_guard = _get_local_gateway_semaphore() if use_local_sem else nullcontext()
+                global_guard = gateway_slot(_get_local_gateway_semaphore, http_timeout) if use_local_sem else nullcontext()
                 with global_guard:
                     with _open_http_request(req, timeout=http_timeout) as resp:
-                        raw = _read_response_json(resp, protocol=protocol, stream=include_stream)
+                        raw = _read_response_json(resp, protocol=protocol, stream=include_stream, timeout=http_timeout)
                 choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) else {}
                 finish_reason = choice0.get("finish_reason") if isinstance(choice0, dict) else None
                 content = self._extract_content(raw, protocol)
@@ -421,7 +422,7 @@ class ApiRuntimeAdapter:
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
-                    detail = exc.read().decode("utf-8", errors="replace")[:320]
+                    detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
                 except Exception:
                     pass
                 last_err = f"HTTP {exc.code}: {detail or exc.reason}"

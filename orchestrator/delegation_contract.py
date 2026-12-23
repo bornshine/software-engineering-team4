@@ -13,6 +13,7 @@ block does not break the current execution layer.
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
@@ -196,8 +197,26 @@ def normalize_delegation_config(config: Optional[Mapping[str, Any]] = None) -> D
         raw = config.get("delegation")
         if isinstance(raw, Mapping):
             block = raw
+        elif "delegation" in config:
+            logging.warning("delegation 配置须为对象")
+    flags = {"l2_keeps_e8_gate", "require_receipt", "allow_l2_rework_on_failure"}
+    strings = {"mode", "commit_author_email", "commit_message_template"}
+    for key, value in block.items():
+        if key not in flags | strings | {"target_branch"}:
+            logging.warning("未知 delegation 配置键 %s", key)
+        elif ((key in flags and not isinstance(value, bool))
+              or (key in strings and (not isinstance(value, str) or not value.strip()))):
+            logging.warning("delegation.%s 配置值非法", key)
+    branch = block.get("target_branch", "main")
+    if (not isinstance(branch, str) or not branch or branch in {"@", "HEAD"}
+            or branch.startswith("-") or branch.endswith(".") or ".." in branch or "@{" in branch
+            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", branch)
+            or any(not part or part.startswith(".") or part.endswith(".lock") for part in branch.split("/"))):
+        logging.warning("delegation.target_branch 非法")
+        raise ValueError("delegation.target_branch 非法")
     mode = str(block.get("mode") or "delegated").lower()
     if mode not in ("delegated", "legacy"):
+        logging.warning("delegation.mode 非法，使用 delegated")
         mode = "delegated"
     return {
         "mode": mode,
@@ -205,7 +224,7 @@ def normalize_delegation_config(config: Optional[Mapping[str, Any]] = None) -> D
         # True = current behaviour (safe fallback); delegated mode is negotiated dynamically
         # through merge_audit_receipt + executor capabilities in a later L3 release.
         "l2_keeps_e8_gate": bool(block.get("l2_keeps_e8_gate", True)),
-        "target_branch": str(block.get("target_branch") or "main"),
+        "target_branch": branch,
         "commit_author_email": str(block.get("commit_author_email") or "execution@local"),
         "commit_message_template": str(
             block.get("commit_message_template") or "[{spec_version}] {group_id}: {summary}"

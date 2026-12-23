@@ -53,8 +53,9 @@ class _FakeResponse:
     def __init__(self, payload: dict) -> None:
         self._body = json.dumps(payload).encode("utf-8")
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size) -> bytes:
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
 
     def __enter__(self) -> "_FakeResponse":
         return self
@@ -180,7 +181,7 @@ class TestL2QAModelResilience(unittest.TestCase):
             ).encode() + b"\r\n\r\n"
 
         first = _FakeResponse({})
-        first.read = Mock(return_value=event({"content": '{"decision":'}) + b"data: [DONE]\n")
+        first.read = Mock(side_effect=[event({"content": '{"decision":'}) + b"data: [DONE]\n", b""])
         body = (
             b": heartbeat\n\ndata: {\"choices\":[]}\n\n"
             + event({"reasoning_content": "忽略推理"})
@@ -223,10 +224,10 @@ class TestL2QAModelResilience(unittest.TestCase):
         from se_contracts.level2_qa import _read_l2_qa_response
 
         resp = Mock()
-        resp.read.return_value = (
+        resp.read.side_effect = [
             b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n'
-            b'data: [DONE]\n\ndata: {"error":"ignored"}\n'
-        )
+            b'data: [DONE]\n\ndata: {"error":"ignored"}\n', b""
+        ]
         choice = _read_l2_qa_response(resp, stream=True)["choices"][0]
         self.assertEqual(choice, {"message": {"content": "ok"}, "finish_reason": "stop"})
         resp.read.side_effect = IncompleteRead(b"")
@@ -1037,7 +1038,7 @@ class TestL2QANoFalseGreenCriteria(unittest.TestCase):
             with self.subTest(content=content):
                 with patch(
                     "orchestrator.verifier.level2_qa.open_http_request",
-                    return_value=self._api_response(content),
+                    side_effect=lambda *args, **kwargs: self._api_response(content),
                 ) as request:
                     with self.assertRaises(OrchestratorError) as raised:
                         self._run(self.ctx, is_mock_mode=False, qa_config=self.qa_config)

@@ -32,6 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures" / "handoff" / "xiyou-nverguo" / "v1.0.0"
 
 MAIN_JS = (
+    "import { createRuntime as sharedCreateRuntime } from './platform/rule_runtime.mjs';\n"
+    "export { sharedCreateRuntime };\n"
     "export function createRuntime({ systems, state }) {\n"
     "  let seq = 0;\n"
     "  function processInput(input) {\n"
@@ -40,9 +42,25 @@ MAIN_JS = (
     "  }\n"
     "  return { state, processInput };\n"
     "}\n"
+    "export function startGame() {\n"
+    "  const btn = typeof document !== 'undefined' && document.querySelector"
+    " ? document.querySelector('[data-testid=\"game-start\"]') : null;\n"
+    "  const stateEl = typeof document !== 'undefined' && document.querySelector"
+    " ? document.querySelector('[data-testid=\"game-state\"]') : null;\n"
+    "  let progress = 0;\n"
+    "  if (btn && stateEl) {\n"
+    "    btn.addEventListener('click', () => {\n"
+    "      progress += 1;\n"
+    "      stateEl.dataset.gameState = progress >= 1 ? 'won' : 'playing';\n"
+    "    });\n"
+    "  }\n"
+    "  return { ready: true };\n"
+    "}\n"
 )
 INDEX_HTML = (
     "<!doctype html><html><body><div id=\"app\"></div>"
+    "<button data-testid=\"game-start\" type=\"button\">开始</button>"
+    "<output data-testid=\"game-state\" data-game-state=\"playing\"></output>"
     "<script type=\"module\" src=\"./src/main.js\"></script></body></html>\n"
 )
 RUNTIME_TEST = (
@@ -72,8 +90,9 @@ class _FakeResponse:
     def __init__(self, payload: dict) -> None:
         self._body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
-    def read(self) -> bytes:
-        return self._body
+    def read(self, size) -> bytes:
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
 
     def __enter__(self) -> "_FakeResponse":
         return self

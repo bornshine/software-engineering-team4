@@ -29,6 +29,7 @@ BOUNDARIES = {
     "save_load",
     "frame_policy",
     "tautology_empty_transitions",
+    "staged_eval",
 }
 
 
@@ -119,6 +120,13 @@ def _load_replay_template():
     return module.REPLAY_TEMPLATE
 
 
+def _load_rule_runtime_template():
+    import importlib
+
+    module = importlib.import_module("plugins.engines.godot4-2d.plugin")
+    return module.RULE_RUNTIME_TEMPLATE
+
+
 def _run_godot_case(case, executable):
     with tempfile.TemporaryDirectory(prefix="replay_godot_") as tmp:
         root = Path(tmp)
@@ -129,6 +137,9 @@ def _run_godot_case(case, executable):
         scenario_path.write_text(json.dumps(case["scenario"], ensure_ascii=False), encoding="utf-8")
         harness = root / "replay.gd"
         harness.write_text(_load_replay_template(), encoding="utf-8")
+        runtime_path = root / "tools" / "rule_runtime.gd"
+        runtime_path.parent.mkdir(parents=True, exist_ok=True)
+        runtime_path.write_text(_load_rule_runtime_template(), encoding="utf-8")
         env = dict(os.environ)
         env["XDG_DATA_HOME"] = str(root / "xdg-data")
         env["XDG_CONFIG_HOME"] = str(root / "xdg-config")
@@ -154,6 +165,23 @@ def _run_godot_case(case, executable):
 
 
 class TestReplaySemanticsFixtures(unittest.TestCase):
+    def test_fractional_steps_and_strict_types(self):
+        case = _load_cases()[0]
+        scenario = case["scenario"]
+        godot = _find_godot()
+        for delta, count, expected, passed in [
+            ("+0.1", 3, 0.3, True), ("+0.1", 3, 0.4, False),
+            ("+1", 1, True, False), ("+1", 1, "1", False),
+        ]:
+            case["impl"]["transitions"][0]["set_state"]["value"] = delta
+            scenario["steps"] = [{"frame": i + 1, "actions": [{"input": "IN_HIT"}]} for i in range(count)]
+            scenario["expect"]["final_state"]["value"] = expected
+            with self.subTest(expected=repr(expected)):
+                self.assertEqual(_run_python(case)["passed"], passed)
+                self.assertEqual(_run_mjs(case)["passed"], passed)
+                if godot:
+                    self.assertEqual(_run_godot_case(case, godot)["passed"], passed)
+
     def test_fixture_covers_five_boundaries_with_before_after_contrast(self) -> None:
         cases = _load_cases()
         covered = {case["boundary"] for case in cases}
@@ -178,6 +206,9 @@ class TestReplaySemanticsFixtures(unittest.TestCase):
 
     def test_godot_template_contains_all_five_boundary_rules(self) -> None:
         template = _load_replay_template()
+        runtime = _load_rule_runtime_template()
+        self.assertIn("rule_runtime.gd", template)
+        combined = template + "\n" + runtime
         for marker in (
             "_scenario_tautology_reason",
             "saved_states",
@@ -188,7 +219,10 @@ class TestReplaySemanticsFixtures(unittest.TestCase):
             "act_mode",
             "_canon_input",
         ):
-            self.assertIn(marker, template)
+            self.assertIn(marker, combined)
+        # T2：Godot 共享运行时同样支持 eval_mode=staged 两阶段求值。
+        for marker in ("eval_mode", "staged", "phase", "post"):
+            self.assertIn(marker, combined)
 
     def test_godot_engine_matches_fixtures_when_cli_available(self) -> None:
         executable = _find_godot()

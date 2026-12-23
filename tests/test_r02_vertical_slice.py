@@ -332,6 +332,32 @@ class PilotProfilePlanTests(unittest.TestCase):
         self.assertEqual(profile["policy"]["enforcement"], "gate")
         self.assertEqual(profile["policy"]["release"], "after_pilot_passed")
 
+    def test_deliverable_module_inference_and_validation(self):
+        for value in (None, "", "M99"):
+            raw = copy.deepcopy(self.plan)
+            items = raw["pilot_profile"]["deliverables"]
+            items[0].pop("module_id")
+            if value is not None:
+                items[0]["module_id"] = value
+            items[1] = {"task_ids": ["UNKNOWN"]}
+            normalized, errors, warnings = self._validate(raw)
+            if value == "M99":
+                self.assertIn("E_PILOT_DELIVERABLE_MODULE", str(errors))
+                self.assertIn('"task_ids"', str(errors))
+            else:
+                self.assertFalse(errors, errors)
+                self.assertIn("W_PILOT_DELIVERABLES_DERIVED", str(warnings))
+                restored = normalized["pilot_profile"]["deliverables"]
+                self.assertEqual([d["module_id"] for d in restored], ["M01", "M02"])
+                self.assertEqual(restored[0]["id"], items[0]["id"])
+
+    def test_all_deliverables_without_ownership_use_defaults(self):
+        raw = copy.deepcopy(self.plan)
+        raw["pilot_profile"]["deliverables"] = [{}]
+        normalized, errors, _ = self._validate(raw)
+        self.assertFalse(errors, errors)
+        self.assertEqual(normalized["pilot_profile"]["deliverables"], self.plan["pilot_profile"]["deliverables"])
+
     def test_02_llm_profile_is_validated_for_closure_budget_exit_policy(self):
         base = copy.deepcopy(self.plan)
         base["source"] = "llm"

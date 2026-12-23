@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from se_llm.http_limits import gateway_slot, read_body
 import base64
 import hashlib
 import inspect
@@ -400,10 +401,10 @@ def _qa_response_details(data, parsed):
             "content_head": _redact_l2_qa_text(content)[:180]}
 
 
-def _read_l2_qa_response(resp: Any, *, stream: bool) -> Dict[str, Any]:
+def _read_l2_qa_response(resp: Any, *, stream: bool, timeout: float = 180) -> Dict[str, Any]:
     """将 OpenAI SSE 增量还原为下游审阅、纠正流程使用的 message。"""
     try:
-        body = resp.read()
+        body = read_body(resp, timeout)
     except IncompleteRead as exc:
         if not exc.partial:
             raise
@@ -470,7 +471,6 @@ def _call_l2_qa_model(
 ) -> Tuple[Dict[str, Any], int]:
     """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request."""
     use_local_sem = is_loopback_url(api_base)
-    guard = get_local_gateway_semaphore() if use_local_sem else nullcontext()
     with_rf = True
     with_temp = True
     with_reasoning = True
@@ -501,16 +501,17 @@ def _call_l2_qa_model(
             method="POST",
         )
         try:
+            guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
             with guard:
                 with open_http_request(req, timeout=timeout_sec) as resp:
-                    raw = _read_l2_qa_response(resp, stream=stream)
+                    raw = _read_l2_qa_response(resp, stream=stream, timeout=timeout_sec)
             if not isinstance(raw, dict):
                 raise ValueError("L2 QA 模型响应不是 JSON 对象")
             return raw, requests_made
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", errors="replace")[:320]
+                detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
             except Exception:
                 pass
             try:

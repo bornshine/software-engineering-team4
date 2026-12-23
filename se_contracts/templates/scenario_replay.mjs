@@ -2,6 +2,10 @@
 /**
  * Authoritative scenario/v1 deterministic replay harness (injected by L2 Orchestrator).
  *
+ * 回放求值核心统一来自平台共享规则运行时 `./rule_runtime.mjs`（同一目录随
+ * 回放器落盘；游戏运行时使用同一份 `game/src/platform/rule_runtime.mjs`），
+ * 本文件只负责场景加载、恒真/空 transitions 拦截、CLI 输出与断言比对。
+ *
  * Exports evaluateScenario / runScenario / replayScenario, and supports direct CLI invocation.
  * Always exits 0 on structured evaluation (reporting assertion mismatches in errors[]).
  */
@@ -9,11 +13,18 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  applyTransitions,
+  canonInput,
+  whenStateConditionMatches,
+} from "./rule_runtime.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 // When injected at game/tools/scenario_replay.mjs, gameRoot is game/
 const gameRoot = path.resolve(__dirname, "..");
+
+export { applyTransitions, canonInput, whenStateConditionMatches };
 
 function outputResult(result) {
   process.stdout.write(JSON.stringify(result) + "\n");
@@ -43,153 +54,6 @@ export function loadSystemSpec(reqId) {
     }
   }
   return null;
-}
-
-function toComparableNumber(value) {
-  if (typeof value === "number") return Number.isFinite(value) ? value : NaN;
-  if (typeof value === "string" && value.trim() !== "") {
-    const num = Number(value);
-    return Number.isFinite(num) ? num : NaN;
-  }
-  return NaN;
-}
-
-// 与 Python 解释器 (_canonical_input_id) 保持一致：去空白、双前缀折叠、
-// IN_SE_DRIVE/SE_DRIVE 映射到契约驱动输入 se_drive。
-export function canonInput(value) {
-  let text = String(value ?? "").trim();
-  const upper = text.toUpperCase();
-  if (upper === "IN_SE_DRIVE" || upper === "SE_DRIVE") return "se_drive";
-  while (text.startsWith("IN_IN_")) {
-    text = text.slice(3);
-  }
-  return text;
-}
-
-function whenStateConditionMatches(actual, condition, key, ruleIndex, diagnostics) {
-  if (condition === null || typeof condition !== "object" || Array.isArray(condition)) {
-    return actual === condition;
-  }
-  let matched = true;
-  for (const [op, expected] of Object.entries(condition)) {
-    let ok = false;
-    if (op === "eq") {
-      ok = actual === expected;
-    } else if (op === "ne") {
-      ok = actual !== expected;
-    } else if (op === "lt" || op === "lte" || op === "gt" || op === "gte") {
-      const a = toComparableNumber(actual);
-      const b = toComparableNumber(expected);
-      if (Number.isFinite(a) && Number.isFinite(b)) {
-        if (op === "lt") ok = a < b;
-        else if (op === "lte") ok = a <= b;
-        else if (op === "gt") ok = a > b;
-        else ok = a >= b;
-      }
-    } else if (op === "in") {
-      if (Array.isArray(expected)) {
-        ok = expected.includes(actual);
-      } else {
-        diagnostics.push(
-          `rule[${ruleIndex}] when_state.${key}.in 需要数组条件，已按不匹配处理`
-        );
-      }
-    } else {
-      diagnostics.push(
-        `rule[${ruleIndex}] when_state.${key} 含未知操作符 ${op}，已按不匹配处理`
-      );
-    }
-    if (!ok) matched = false;
-  }
-  return matched;
-}
-
-export function applyTransitions(scenario, transitions, initialStateDefaults = {}, framePolicy = {}) {
-  // 系统 initial_state 给出状态默认值（含实现内部锁标记等），场景 initial_state
-  // 提供的字段优先；此前只取场景字段会让 when_state 引用内部状态时永不匹配。
-  let state = { ...(initialStateDefaults || {}), ...(scenario.initial_state || {}) };
-  const emitted = [];
-  const savedStates = new Map();
-  const diagnostics = [];
-  const policy = framePolicy && typeof framePolicy === "object" && !Array.isArray(framePolicy)
-    ? framePolicy
-    : {};
-  const breakEvent = String(policy.break_priority_event || "");
-  const suppressedOnBreak = new Set(
-    Array.isArray(policy.suppressed_on_break) ? policy.suppressed_on_break.map(String) : []
-  );
-  let ruleIndex = 0;
-  for (const step of scenario.steps || []) {
-    const frameEmitted = [];
-    for (const act of step.actions || []) {
-      // L2-3: save/load ops snapshot/restore exposed state only; they never emit.
-      const actOp = String(act.op || "").trim().toLowerCase();
-      const actSlot = String(act.slot || "").trim();
-      if (actOp === "save" && actSlot) {
-        savedStates.set(actSlot, { ...state });
-        continue;
-      }
-      if (actOp === "load" && actSlot) {
-        if (savedStates.has(actSlot)) {
-          state = { ...savedStates.get(actSlot) };
-        } else {
-          diagnostics.push(`load 引用了尚未保存的 slot: ${actSlot}`);
-        }
-        continue;
-      }
-      const actInput = act.input;
-      const actEvent = act.inject_event;
-      // 证据语义：inject_event 只是输入刺激（用于匹配规则的 on_event），绝不进入 emitted；
-      // emitted 只包含实现规则 emit_events/emit_event 真正产生的事件。
-      for (const rule of transitions) {
-        ruleIndex += 1;
-        if (!rule || typeof rule !== "object") continue;
-        if (rule.on_input && canonInput(rule.on_input) !== canonInput(actInput)) continue;
-        if (rule.on_event && rule.on_event !== actEvent) continue;
-        // action 未声明 mode 时不约束规则；双方都声明时才要求一致（与 Python/Godot 对齐）。
-        if (rule.mode && act.mode && rule.mode !== act.mode) continue;
-        const whenSt = rule.when_state || {};
-        let matched = true;
-        for (const [k, v] of Object.entries(whenSt)) {
-          if (!whenStateConditionMatches(state[k], v, k, ruleIndex, diagnostics)) {
-            matched = false;
-            break;
-          }
-        }
-        if (!matched) continue;
-        const setSt = rule.set_state || {};
-        for (const [k, expr] of Object.entries(setSt)) {
-          if (typeof expr === "string" && (expr.startsWith("+") || expr.startsWith("-"))) {
-            const cur = Number(state[k] ?? 0);
-            const delta = Number(expr);
-            let nxt = Number.isFinite(cur) && Number.isFinite(delta) ? cur + delta : cur;
-            const bounds = rule.clamp && rule.clamp[k];
-            if (Array.isArray(bounds) && bounds.length === 2) {
-              nxt = Math.max(Number(bounds[0]), Math.min(Number(bounds[1]), nxt));
-            }
-            state[k] = nxt;
-          } else {
-            state[k] = expr;
-          }
-        }
-        const evList = Array.isArray(rule.emit_events)
-          ? rule.emit_events
-          : rule.emit_event
-            ? [rule.emit_event]
-            : [];
-        for (const ev of evList) {
-          frameEmitted.push(String(ev));
-        }
-      }
-    }
-    // 同一结算帧内若产生 break_priority_event，压制 suppressed_on_break 事件。
-    const suppressFrame = Boolean(breakEvent) && frameEmitted.includes(breakEvent);
-    for (const ev of frameEmitted) {
-      if (suppressFrame && suppressedOnBreak.has(ev)) continue;
-      emitted.push(ev);
-    }
-  }
-  return { state, emitted, diagnostics };
 }
 
 function collectInjectedEvents(scenario) {
@@ -328,12 +192,16 @@ export function evaluateScenario(scenario, implOverride = null) {
     scenario || {},
     transitions,
     implInitialState,
-    implFramePolicy
+    implFramePolicy,
+    impl.eval_mode || ""
   );
 
+  const equal = (a, b) => typeof a === "number" && typeof b === "number"
+    ? Math.abs(a - b) < 1e-9 : a === b;
+  const display = v => typeof v === "number" ? v.toPrecision(17) : JSON.stringify(v);
   for (const [k, expectedVal] of Object.entries(expect.final_state || {})) {
-    if (state[k] !== expectedVal) {
-      errors.push(`期望 ${k}=${JSON.stringify(expectedVal)}，实际=${JSON.stringify(state[k])}`);
+    if (!equal(state[k], expectedVal)) {
+      errors.push(`期望 ${k}=${JSON.stringify(expectedVal)}，实际=${display(state[k])}`);
     }
   }
   for (const ev of expect.events_include || []) {
@@ -350,8 +218,8 @@ export function evaluateScenario(scenario, implOverride = null) {
     for (const [k, expectedVal] of Object.entries(expect.states)) {
       if (declaredStates.size > 0 && !declaredStates.has(k)) {
         errors.push(`Expected state ${k} not declared in system implementation.`);
-      } else if (transitions.length > 0 && k in state && state[k] !== expectedVal) {
-        errors.push(`State mismatch for ${k}: expected=${JSON.stringify(expectedVal)}, actual=${JSON.stringify(state[k])}`);
+      } else if (transitions.length > 0 && k in state && !equal(state[k], expectedVal)) {
+        errors.push(`State mismatch for ${k}: expected=${JSON.stringify(expectedVal)}, actual=${display(state[k])}`);
       }
     }
   }

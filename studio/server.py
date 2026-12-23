@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from se_llm.http_limits import MAX_BRIDGE_BYTES, read_body
 import json
 import logging
 import mimetypes
@@ -77,7 +78,7 @@ def _fetch_l3_json(execution_url: str, path: str, timeout: float = 1.5) -> Dict[
     try:
         conn.request("GET", path, headers={"Accept": "application/json"})
         resp = conn.getresponse()
-        raw = resp.read()
+        raw = read_body(resp, timeout, MAX_BRIDGE_BYTES)
     finally:
         conn.close()
     if resp.status != 200:
@@ -540,7 +541,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             conn.request("GET", "/api/health")
             resp = conn.getresponse()
-            raw = resp.read()
+            raw = read_body(resp, 1.5, MAX_BRIDGE_BYTES)
             if resp.status != 200:
                 return False, [], None, None
             data = json.loads(raw.decode("utf-8"))
@@ -614,7 +615,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     headers={"Content-Type": "application/json", "Origin": origin},
                 )
                 resp = conn.getresponse()
-                resp.read()
+                read_body(resp, 15, MAX_BRIDGE_BYTES)
                 return resp.status == 200
             except Exception:
                 return False
@@ -637,7 +638,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 headers={"Content-Type": "application/json", "Origin": origin},
             )
             resp = conn.getresponse()
-            resp.read()
+            read_body(resp, 15, MAX_BRIDGE_BYTES)
             return resp.status == 200
         except Exception:
             return False
@@ -1014,7 +1015,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             conn.request("GET", route, headers={"Origin": origin})
             resp = conn.getresponse()
-            raw = resp.read()
+            raw = read_body(resp, 15, MAX_BRIDGE_BYTES)
             if resp.status != 200:
                 return False
             cur = json.loads(raw.decode("utf-8"))
@@ -1027,7 +1028,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 headers={"Content-Type": "application/json", "Origin": origin},
             )
             post_resp = conn.getresponse()
-            post_resp.read()
+            read_body(post_resp, 15, MAX_BRIDGE_BYTES)
             return post_resp.status == 200
         except (HTTPException, OSError, ValueError, KeyError):
             return False
@@ -1122,7 +1123,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             conn.request("GET", "/execution/api/projects", headers={"Origin": f"http://{host}:{port}"})
             resp = conn.getresponse()
-            raw = resp.read()
+            raw = read_body(resp, 5, MAX_BRIDGE_BYTES)
             if resp.status != 200:
                 return []
             data = json.loads(raw.decode("utf-8"))
@@ -1201,7 +1202,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             headers={"Origin": f"http://{host}:{port}"},
                         )
                         resp = conn.getresponse()
-                        raw = resp.read()
+                        raw = read_body(resp, 5, MAX_BRIDGE_BYTES)
                         if resp.status == 200:
                             roster = json.loads(raw.decode("utf-8")).get("roster")
                     finally:

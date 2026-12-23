@@ -13,6 +13,7 @@ Godot AI MCP 服务由 Godot 编辑器中的 ``addons/godot_ai`` 插件自动启
 
 from __future__ import annotations
 
+from se_llm.http_limits import read_body
 import json
 import os
 from pathlib import Path
@@ -193,7 +194,7 @@ class GodotAiMcpClient:
         )
         try:
             with self._opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
+                raw = read_body(resp, self.timeout).decode("utf-8", errors="replace")
                 sid = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id")
                 if sid:
                     self.session_id = sid
@@ -201,7 +202,7 @@ class GodotAiMcpClient:
         except urllib.error.HTTPError as exc:
             body = ""
             try:
-                body = exc.read().decode("utf-8", errors="replace")
+                body = read_body(exc, 5, 65536).decode("utf-8", errors="replace")
             except Exception:
                 pass
             if exc.code == 401:

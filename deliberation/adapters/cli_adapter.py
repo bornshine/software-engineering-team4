@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from se_llm.http_limits import read_body
 import json
 import os
 import shutil
@@ -82,7 +83,7 @@ def detect_local_magpie() -> Dict[str, Any]:
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open(req, timeout=0.5) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
+            raw = json.loads(read_body(resp, 0.5).decode("utf-8"))
         data = raw.get("data") if isinstance(raw, dict) else []
         if isinstance(data, list):
             info["running"] = True
