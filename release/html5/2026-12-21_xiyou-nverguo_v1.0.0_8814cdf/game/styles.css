@@ -1,0 +1,42 @@
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #1a1410;
+  color: #e8dcc0;
+  font-family: "Noto Serif SC", serif;
+}
+#app {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  min-height: 100vh;
+}
+#game-canvas {
+  width: 100%;
+  max-width: 1280px;
+  aspect-ratio: 16 / 9;
+  border: 1px solid #5a4a32;
+  background: #241c14;
+}
+#hud {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+#hud button {
+  padding: 10px 28px;
+  font-size: 18px;
+  background: #7a2a1e;
+  color: #f5e8c8;
+  border: 1px solid #c8a060;
+  border-radius: 4px;
+  cursor: pointer;
+}
+#hud button:hover {
+  background: #963526;
+}
+#hud output {
+  font-size: 16px;
+  color: #c8a060;
+}

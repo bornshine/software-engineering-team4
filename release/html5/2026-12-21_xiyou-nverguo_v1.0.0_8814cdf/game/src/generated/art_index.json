@@ -1,0 +1,220 @@
+{
+  "items": [
+    {
+      "asset_id": "ART-001-STAGE0",
+      "req_id": "ART-001",
+      "file": "game/assets/art/art-001/art-001_stage0.svg",
+      "kind": "overlay",
+      "size_px": [
+        256,
+        256
+      ],
+      "reuse_group": "UI_INK_SEAL_SET",
+      "base_frame_id": "ART-001-BASE-SEAL",
+      "variant": "stage0",
+      "binds": {
+        "state_id": "ST_WATER_CURSE_STAGE",
+        "value": 0
+      },
+      "intent": "未染：共享圆形底框，仅焦墨细环，无水纹，负空间最大，与1/2/3档靠水纹圈数与墨核区分",
+      "source_route": "procedural",
+      "state": "stage0"
+    },
+    {
+      "asset_id": "ART-001-STAGE1",
+      "req_id": "ART-001",
+      "file": "game/assets/art/art-001/art-001_stage1.svg",
+      "kind": "overlay",
+      "size_px": [
+        256,
+        256
+      ],
+      "reuse_group": "UI_INK_SEAL_SET",
+      "base_frame_id": "ART-001-BASE-SEAL",
+      "variant": "stage1",
+      "binds": {
+        "state_id": "ST_WATER_CURSE_STAGE",
+        "value": 1
+      },
+      "intent": "微澜：同一底框上叠加单条石青水纹弧线，缩略尺度下与0档靠青色弧线区分",
+      "source_route": "procedural",
+      "state": "stage1"
+    },
+    {
+      "asset_id": "ART-001-STAGE2",
+      "req_id": "ART-001",
+      "file": "game/assets/art/art-001/art-001_stage2.svg",
+      "kind": "overlay",
+      "size_px": [
+        256,
+        256
+      ],
+      "reuse_group": "UI_INK_SEAL_SET",
+      "base_frame_id": "ART-001-BASE-SEAL",
+      "variant": "stage2",
+      "binds": {
+        "state_id": "ST_WATER_CURSE_STAGE",
+        "value": 2
+      },
+      "intent": "显相：双条对向石青水纹加中央焦墨点，密度与墨点在缩略下明显重于1档",
+      "source_route": "procedural",
+      "state": "stage2"
+    },
+    {
+      "asset_id": "ART-001-STAGE3",
+      "req_id": "ART-001",
+      "file": "game/assets/art/art-001/art-001_stage3.svg",
+      "kind": "overlay",
+      "size_px": [
+        256,
+        256
+      ],
+      "reuse_group": "UI_INK_SEAL_SET",
+      "base_frame_id": "ART-001-BASE-SEAL",
+      "variant": "stage3",
+      "binds": {
+        "state_id": "ST_WATER_CURSE_STAGE",
+        "value": 3
+      },
+      "intent": "满溢：石青染底、三圈粗水纹、实心墨核加朱砂警示环，明暗与色相双重差异，1秒可辨",
+      "source_route": "procedural",
+      "state": "stage3"
+    },
+    {
+      "asset_id": "ART-001-EDGE-INK",
+      "req_id": "ART-001",
+      "file": "game/assets/art/art-001/art-001_edge_ink.svg",
+      "kind": "overlay",
+      "size_px": [
+        1280,
+        720
+      ],
+      "reuse_group": "UI_INK_SEAL_SET",
+      "base_frame_id": "ART-001-BASE-SEAL",
+      "variant": "edge_ink_filter",
+      "binds": {
+        "state_id": "ST_WATER_CURSE_STAGE",
+        "value": 3
+      },
+      "intent": "边缘染墨滤镜：焦墨/石青仅覆盖画面四边（底部收边限于y>=694），中央字幕区(约y=560-700中段)与呈证热区完全留空，不遮挡交互",
+      "source_route": "procedural",
+      "state": "edge_ink_filter"
+    },
+    {
+      "asset_id": "ART-002-01",
+      "req_id": "ART-002",
+      "file": "game/assets/art/art-002/art-002_01.svg",
+      "kind": "portrait",
+      "size_px": [
+        128,
+        128
+      ],
+      "reuse_group": "CHAR_PORTRAIT_DIFF",
+      "base_frame_id": "ART002_BASE_COURT",
+      "variant": "taishi_calm",
+      "intent": "太师平静档：共享基础体块（头圆+袍身剪影），墨色衣袍与宣纸底强明度差实现图底分离；平直眉眼，乌纱帽两侧展翅，胡须以低透明度墨色表现；对应 ST_COURT_SUSPICION 低区间常态。",
+      "source_route": "procedural",
+      "state": "taishi_calm"
+    },
+    {
+      "asset_id": "ART-002-02",
+      "req_id": "ART-002",
+      "file": "game/assets/art/art-002/art-002_02.svg",
+      "kind": "portrait",
+      "size_px": [
+        128,
+        128
+      ],
+      "reuse_group": "CHAR_PORTRAIT_DIFF",
+      "base_frame_id": "ART002_BASE_COURT",
+      "variant": "taishi_probe",
+      "intent": "太师试探档：复用同一基础体块几何，仅叠加单侧挑眉与半眯眼线条及袖前探手暗示，不重画全身动态；对应中段疑心试探氛围。",
+      "source_route": "procedural",
+      "state": "taishi_probe"
+    },
+    {
+      "asset_id": "ART-002-03",
+      "req_id": "ART-002",
+      "file": "game/assets/art/art-002/art-002_03.svg",
+      "kind": "portrait",
+      "size_px": [
+        128,
+        128
+      ],
+      "reuse_group": "CHAR_PORTRAIT_DIFF",
+      "base_frame_id": "ART002_BASE_COURT",
+      "variant": "taishi_stern",
+      "intent": "太师峻厉档：复用同一基础体块，改换陡峭斜眉、锐利眼线并以朱砂额纹做功能色聚焦；轮廓不变仅眉眼差分，对应高疑心压迫感。",
+      "source_route": "procedural",
+      "state": "taishi_stern"
+    },
+    {
+      "asset_id": "ART-002-04",
+      "req_id": "ART-002",
+      "file": "game/assets/art/art-002/art-002_04.svg",
+      "kind": "portrait",
+      "size_px": [
+        128,
+        128
+      ],
+      "reuse_group": "CHAR_PORTRAIT_DIFF",
+      "base_frame_id": "ART002_BASE_COURT",
+      "variant": "sovereign_calm",
+      "intent": "国主平静档：共享同一基础体块几何（头圆+袍身剪影），叠加金冠三角与青绶（curse_tint）区分身份，平眉静目；与宣纸底保持清晰明度差。",
+      "source_route": "procedural",
+      "state": "sovereign_calm"
+    },
+    {
+      "asset_id": "ART-002-05",
+      "req_id": "ART-002",
+      "file": "game/assets/art/art-002/art-002_05.svg",
+      "kind": "portrait",
+      "size_px": [
+        128,
+        128
+      ],
+      "reuse_group": "CHAR_PORTRAIT_DIFF",
+      "base_frame_id": "ART002_BASE_COURT",
+      "variant": "sovereign_probe",
+      "intent": "国主试探档：复用同一基础体块，仅改单侧扬眉与侧目眼线，青绶位置不变，不重画全身动态；表现国主将信将疑的中段疑心。",
+      "source_route": "procedural",
+      "state": "sovereign_probe"
+    },
+    {
+      "asset_id": "ART-002-06",
+      "req_id": "ART-002",
+      "file": "game/assets/art/art-002/art-002_06.svg",
+      "kind": "portrait",
+      "size_px": [
+        128,
+        128
+      ],
+      "reuse_group": "CHAR_PORTRAIT_DIFF",
+      "base_frame_id": "ART002_BASE_COURT",
+      "variant": "sovereign_stern",
+      "intent": "国主峻厉档：复用同一基础体块，压眉竖目并加朱砂冠缨一点聚焦，轮廓与体块不变；对应疑心值逼近高危的峻厉神态。",
+      "source_route": "procedural",
+      "state": "sovereign_stern"
+    },
+    {
+      "asset_id": "ART-002-07",
+      "req_id": "ART-002",
+      "file": "game/assets/art/art-002/art-002_07.svg",
+      "kind": "ui_frame",
+      "size_px": [
+        128,
+        128
+      ],
+      "reuse_group": "CHAR_PORTRAIT_DIFF",
+      "base_frame_id": "ART002_BASE_COURT",
+      "variant": "suspicion_crack_frame",
+      "binds": {
+        "state_id": "ST_COURT_SUSPICION",
+        "value": 80
+      },
+      "intent": "案台朱砂裂纹警示框：墨色案台沿线上以 accent_signal 折线裂纹与低透明度朱砂晕警示，仅当 ST_COURT_SUSPICION >= 80 显示；与宣纸底图底分离清晰。",
+      "source_route": "procedural",
+      "state": "on"
+    }
+  ]
+}

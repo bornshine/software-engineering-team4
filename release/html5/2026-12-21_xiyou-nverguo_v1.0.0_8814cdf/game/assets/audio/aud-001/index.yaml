@@ -1,0 +1,35 @@
+items:
+- asset_id: aud-001_drink_water
+  req_id: AUD-001
+  file: game/assets/audio/aud-001/aud-001_01.wav
+  kind: sfx
+  duration_sec: 1.2
+  gain_db: -3
+  binds:
+    event_trigger:
+      event_id: EVT_DRINK_RIVER_WATER
+  intent: 初饮水声异响：低沉浑浊水声吞咽后接下沉闷低频嗡鸣与木鱼闷击，音色压抑不祥，峰值留 -3dB 余量不削波，与破咒清越石磬形成鲜明情绪反差
+- asset_id: aud-001_curse_drip
+  req_id: AUD-001
+  file: game/assets/audio/aud-001/aud-001_02.wav
+  kind: sfx
+  duration_sec: 1.0
+  gain_db: -6
+  binds:
+    state_range:
+      state_id: ST_WATER_CURSE_STAGE
+      min: 1
+      max: 3
+  intent: 印记每升一档的低频水滴余韵，复用变调3档：ST_WATER_CURSE_STAGE 从1增至3时，水滴中心频率从 220 Hz 逐档降至 165
+    Hz 再降至 110 Hz（对数下坠曲线），余韵变长、音色更沉，峰值 -6dB 不削波
+- asset_id: aud-001_break_curse
+  req_id: AUD-001
+  file: game/assets/audio/aud-001/aud-001_03.wav
+  kind: sfx
+  duration_sec: 2.0
+  gain_db: -2
+  binds:
+    event_trigger:
+      event_id: EVT_BREAK_CURSE
+  intent: 破咒清越石磬：明亮石磬泛音列（基频约 880 Hz）配极简古琴扫弦点缀，悠长清透衰减，释然明朗，与饮水的浑浊压抑形成鲜明情绪反差，峰值 -2dB
+    不削波
