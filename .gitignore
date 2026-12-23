@@ -42,3 +42,6 @@ desktop.ini
 .studio_engine_plugins.json
 handoff/
 workspace/
+
+# 真跑运行态（脚本已移 tools/，运行态不入仓）
+run_state/

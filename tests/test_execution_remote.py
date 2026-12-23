@@ -44,6 +44,8 @@ class RemoteExecutionTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.spool = self.root / "spool"
+        (self.root / "engine-settings.json").write_text(
+            json.dumps({"default_plugin_id": "web-canvas-ts"}), encoding="utf-8")
         self.keys = {role: secrets.token_hex(32) for role in (AUTHORITY, WORKER)}
         channel_id = uuid4().hex
         self.ports: dict[str, int] = {}
@@ -84,6 +86,14 @@ class RemoteExecutionTest(unittest.TestCase):
                 [
                     sys.executable,
                     "-B",
+                    # 两个 CLI 自动预载交接包，隔离开发机 Studio 的默认引擎。
+                    "-c",
+                    "import runpy, sys; from pathlib import Path; "
+                    "from engine_plugins import registry; "
+                    "registry._GLOBAL_REGISTRY = registry.EnginePluginRegistry("
+                    "settings_path=Path(sys.argv.pop(1))); "
+                    "sys.argv.pop(0); runpy.run_path(sys.argv[0], run_name='__main__')",
+                    str(self.root / "engine-settings.json"),
                     entry,
                     "--mock",
                     "--config",

@@ -258,7 +258,7 @@ class TestDecoupledArchitecture(unittest.TestCase):
 
     def test_02_full_decoupled_lifecycle_bootstrap_4_disciplines_and_g4_release(self) -> None:
         engine, channel = self._make_l2_engine(templates=[str(XIYOU_V2_TPL)])
-        sess, mode = engine.load_project(FIXTURE_V1)
+        sess, mode = engine.load_project(FIXTURE_V1, engine_plugin_id="web-canvas-ts")
         self.assertEqual(mode, "NEW")
         self.assertEqual(sess.project_state, ProjectState.AWAITING_TECH_CONFIRM)
 

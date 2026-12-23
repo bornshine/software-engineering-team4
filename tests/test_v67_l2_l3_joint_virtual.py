@@ -140,7 +140,7 @@ class TestL2L3RuntimeIntegrationVirtual(unittest.TestCase):
                 force_mock=True,
                 integration_owner="orchestrator",
             )
-            sess, _mode = o_eng.load_project(FIXTURE)
+            sess, _mode = o_eng.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
             pid = sess.project_id
             self.assertEqual(pid, "xiyou-nverguo")
             o_eng.apply_gate_decision(

@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-21（深夜合并后补记）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 最后更新：2026-12-23（formal 门禁复核）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -38,6 +38,13 @@ QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-proto
 
 ### 2.1 编排器（L2）内置 Agent 与确定性子系统
 
+- 2026-12-23 Godot 全链脚本启用 v3 与可执行 XINTEG，进波前检查冻结接缝。两处独立 QA 使用 glm-5.4，传输失败可降级 kimi-k2.7-code，流式、16384 tokens、超时截至 180 秒。QA 先归一响应，纠正时附原上下文及上轮回答前 4000 字，空内容或 length 按传输失败处理。GLM 建图请求低推理量，解析失败回喂摘录修复。
+
+- 2026-12-23 L2 QA 在 mock 与模型路径均保留完整 contract strength 审计 JSON，避免按字符截断 advisory_findings。判卷口径不变。
+- 2026-12-23 真跑 seam-verify3：接缝契约真生成（XINTEG-STATIC-01，8 组触发，basis 三字段齐），L2 QA 格式纠正 0 次（上轮 221）；场景著写补 reasoning_effort/max_tokens、恒真场景剔除、校验失败切 fallback 模型；生产者文件字段别名归一。未 RELEASED：SYS-002 卡 SYS.L1.v1 返工 26 次挂起，仅 TECH/M06 激活，seam receipts 仍 0、INTEG 未启动；SYS 任务 repair_round escalated 有记录（R-03 局部证据）。全量门禁 122/126，清理运行时插件状态后 2 模块转绿，有效 124/126，余 2 环境红。
+
+- 2026-12-23 formal 补齐 G2 接缝恢复。优先沿用冻结依据，缺字段时从已编译契约恢复或按接缝治理配置重编译，已有接缝摘要不匹配则阻断。已冻结场景不能跳过缺字段修复，无接缝项目不注入。L2 审阅按 AC 标注确定性实测 PASS，已有结构化判卷的 AC 跳过 SYS 历史反驳。
+
 - 20261222 优化包本地验证：独立 QA 摘录预算关键文件（契约必备/运行时入口/声明测试/AC 点名，与 contract_grounding key_paths 同口径）按单文件硬上限（契约 24K、验收绑定按既有上限放大至 48K）优先全量摘录，剩余总预算（90K/验收绑定 150K，不变）水位均分非关键文件；关键文件超硬上限或总预算耗尽仍标 truncated 并按未证实拒绝，key_file_excerpt_status 与实际摘录同源（附 excerpt_chars/excerpt_limit）。此前按文件数均分使 game/src/main.gd（9166–9354 字节）被截断、INTEG 两波被拒（opt_wave7-15）。格式纠正仅传问题、缺失 AC 和已覆盖摘要，最多两轮，耗尽按 NO_VERDICT 处理。调用配置 max_tokens 默认 24576、上限 32768。L2 与共享接入校验仅对签批且纳入 handoff 哈希的 Step 4 符号豁免核对全量实际缺口，L2 warnings 记录符号和签批人。其他拦截器与 HARD 不变。
 
 > **维护要求**：每次修改编排器架构、Agent 角色/提示词/路由、门禁与验收策略、L2↔L3 协议或拓扑可视化并验证通过后，**必须同步更新本节与第 3 节现状**。
@@ -64,7 +71,7 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
 
 **整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
 
-- **共享规则运行时与判卷归属（2026-12-22，已整合远端 665a5a5，待真实 API 真跑）**：`se_contracts/templates/rule_runtime.mjs`（`createRuntime/init/step/stepFrame`，`when_state` 全算子 `eq/ne/lt/lte/gt/gte/in`、增量/clamp、`frame_policy`、save/load、`eval_mode` 缺省 sequential / `staged` 两阶段）为回放与 INTEG 共用唯一实现，Godot 对应 `game/tools/rule_runtime.gd`；`se_contracts/integ_runtime.py` 静态门要求联调 import/preload 共享运行时；`acceptance_contract.py` 匹配器可注册（`register_check_matcher/list_check_matchers`，内置规则按优先序注册）且条款带 `verdict_owner`（deterministic/qa_rubric），`contract_checks.py` 仅 deterministic 归属允许确定性覆盖并记 `deterministic_overrides`；L2 QA 提示词对确定性实测 PASS 条款加 `deterministic_verified/qa_marker` 标注，`_refute_sys_contract_claim` 收窄为仅无结构化 verdict 历史兜底。
+- **共享规则运行时与判卷归属（2026-12-22，已整合远端 665a5a5，待真实 API 真跑）**：`se_contracts/templates/rule_runtime.mjs`（`createRuntime/init/step/stepFrame`，`when_state` 全算子 `eq/ne/lt/lte/gt/gte/in`、增量/clamp、`frame_policy`、save/load、`eval_mode` 缺省 sequential / `staged` 两阶段）为回放与 INTEG 共用唯一实现，Godot 对应 `game/tools/rule_runtime.gd`；`execution_plane/integ_runtime.py` 静态门检查规则求值代码的 import/preload，单独提及文件名不算装配；`acceptance_contract.py` 匹配器可注册（`register_check_matcher/list_check_matchers`，内置规则按优先序注册）且条款带 `verdict_owner`（deterministic/qa_rubric），`contract_checks.py` 仅 deterministic 归属允许确定性覆盖并记 `deterministic_overrides`；L2 QA 提示词对确定性实测 PASS 条款加 `deterministic_verified/qa_marker` 标注，`_refute_sys_contract_claim` 收窄为仅无结构化 verdict 历史兜底。
 
 本地评审中的新 G2 批次使用 `acceptance-basis/v3`，冻结逐任务验收项、原文溯源、
 检查配置、场景文件与调标包络。E1/E8 按授权核对计划和验收摘要；L2 对 L3 快照执行
@@ -95,7 +102,13 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 - **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
 审计记 `auto_approver`，不得冒充人工。
 
-## 3. 当前状态（2026-12-21）
+## 3. 当前状态（2026-12-23）
+
+- QA 格式、配置、建图与接缝修复本地验证通过，指定四模块 55 项及相邻回归 20 项。使用夹具和 HTTP 桩，尚未验证真实模型恢复率或新批次接缝回执。
+
+- 2026-12-23 formal 原红 18 模块复跑 237 项，222 通过、1 跳过、2 失败（本地设置缺失）、12 错误（11 项套接字受限、1 项缺 Chromium）。恢复入口夹具并隔离 Web 测试选型与升级测试 roster。原失败中 4 项受套接字限制未到原断言。详见 `docs/12_23_formal_gate_repair.md`，未复跑全量或真实 API。
+
+- **formal 本地 T1～T5 验收**。补齐 Python staged 两阶段快照、回放器配套运行时落盘、G2 接缝恢复与 L2 判卷标注。定向 G2 3/3、规则 11/11、熔断 17/17。执行契约缺省 4/5（缺目标分支，首次交付无回执），测试进程内提供 delegation.target_branch=new-SE 后 5/5。Godot 4.7.2 Linux 无头实跑 12 组回放夹具（含 3 组 staged）与插件构建/冒烟/回放通过，Godot 发布入口模块 11/11、入口契约 24/24。插件模块另有 2 项套接字受限报错、1 项无 MCP 服务跳过。未跑真实模型 API 或全链发布。
 
 - **20261222 优化包本地回归**（单测/夹具，无真实 API 发布证据）
   - O1a/O7：Godot 脚本按组和错误码计波，同组连续两波 E8_L2_QA_MODEL_FAILED 返回 8。全链终局核对 RELEASED、real QA 资格、交付标签和同提交同树回执，缺证返回 9。dry-config 和 l1 单阶段成功不代表发布。
@@ -361,6 +374,14 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
 
 ### 8.1 P0 合并后虚拟门禁 1 红：缺回执补发链与旧测试口径冲突，且存在无回执交付死锁
 
+> **状态（2026-12-23，人类已裁决选项 1 并修复，待全量门禁与真实 API 真跑）**：缺回执交付收到
+> `resend_request` 时清 `v6_delivered_emitted_for` 并以 `receipt_resend_requested_at` 为门重铸
+> `merge_audit_receipt`（复用 manifest 漂移重铸参数组装，铸后复验；首次发出/reconcile 不触发）；
+> 重铸失败回报 `delegation.receipt_status="remint_failed"`，L2 改判非可重试新码
+> `DELEGATED_RECEIPT_REMINT_FAILED`（不带 retryable/resend_request），走现有返工分支可重派新 E1。
+> 首次铸造失败跳过的本地目标分支更新在重铸成功时补齐（仅创建/快进，分叉报错）。
+> 测试改新语义并新增重铸失败重派用例。
+
 - 当前 `new-SE@81f57ba` 全量门禁：**119 模块 / 118 通过 / 1 失败**（1148 ran / 12 skipped / 1 failure / 0 errors，383.14s）。
   失败：`tests/test_new_se_execution_contract.py:138` `TestNewSEExecutionContract.test_merged_delivery_without_receipt_can_be_redispatched`，
   断言 `self.eng.dispatch_ready_groups(PROJECT)["dispatched_groups"] == [BOOT]`，实际 `[]`（期望 `['TG-BOOTSTRAP-TECH']`）。
@@ -457,6 +478,15 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
   并与收敛硬闸/运营反馈区分“无法修复”和“未能定位”。
 
 ### 8.6 P1 模型路由与 roster 独立性
+
+> **状态（2026-12-23，最小集已修复，Studio 异步化延后）**：任务级模型熔断（连续失败阈值 2、
+> 冷却 600s 半开试探、切同档替代且禁 qwen3.7-plus/deepseek-v4-pro、事件可观测）与 JSON 解析护栏
+> （围栏/废话提取、结构化 `MODEL_JSON_INVALID` 错误）已落地 `execution_plane/ai.py`；
+> producer 与 total_qa 同 provider+同 model（规范化去 `auto/` 前缀、mock 占位豁免）保存时硬拦截，
+> 现行 fixture 与 `Roster.defaults()` 自检通过。真跑脚本脱敏移 `tools/run_fullchain_godot.py`
+> （密钥只认环境变量、Godot 路径认 `SE_GODOT_EXECUTABLE`、生产 qwen3.8-max/QA 与 total_qa qwen4-max），
+> 三个引用测试改指 `tools/` 并删 skip 守卫。Studio 启动异步化延后：规划结果改写任务图且
+> `load_project` 全程持引擎锁，只提前监听业务仍阻塞，须引擎状态机+前端单独立项。
 
 - 本轮 glm-5.4 对 INTEG 大包两次 300s 超时；qwen4-max 对 SYS-001 首次返回 17k 字非 JSON 文本（重试后成功）；
   为续跑将 system 生产者切到 `auto/qwen4-max`（备份 `.team/1221_roster_glm_before_switch.json`），

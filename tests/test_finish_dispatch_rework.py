@@ -25,7 +25,7 @@ from execution_plane.integ_runtime import (
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "run_state" / "run_fullchain_godot.py"
+SCRIPT = ROOT / "tools" / "run_fullchain_godot.py"
 
 
 def _params(sys_ids=("SYS-001",), engine="godot4-2d"):
@@ -153,8 +153,6 @@ def _load_script():
 
 class TestReworkRecoveryScript(unittest.TestCase):
     def setUp(self):
-        if not SCRIPT.is_file():
-            self.skipTest(f"local runner script not present: {SCRIPT}")
         self.mod = _load_script()
 
     def test_rejected_group_needs_redispatch_not_actionable(self):

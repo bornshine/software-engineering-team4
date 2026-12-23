@@ -197,7 +197,7 @@ class TestSelectiveReworkEndToEnd(unittest.TestCase):
             )
             project = "xiyou-nverguo"
             spec = "v1.0.0"
-            engine.load_project(FIXTURE)
+            engine.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
             engine.apply_gate_decision(project, "G1", {"note": "approve"})
             first = engine.dispatch_ready_groups(project)
             self.assertEqual(first["dispatched_groups"], ["TG-BOOTSTRAP-TECH"])

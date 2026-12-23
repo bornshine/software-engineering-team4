@@ -150,7 +150,7 @@ class PackageFactory:
              "execution_templates": [str(V2_TPL)]},
             base_dir=ROOT, force_mock=True,
         )
-        self.session = rt.load_handoff(FIXTURE)
+        self.session = rt.load_handoff(FIXTURE, engine_plugin_id="web-canvas-ts")
         self.bundle = rt._bundles[PROJECT]
         template = load_templates([str(V2_TPL)], ROOT)[(PROJECT, SPEC)]
         self.plan = build_execution_plan(self.session, self.bundle, template=template)
@@ -366,7 +366,7 @@ class ServiceChainFixture(unittest.TestCase):
         self.root = Path(temp.name)
         self.state_root = self.root / "state"
         self.rt = self._new_runtime()
-        self.rt.load_handoff(FIXTURE)
+        self.rt.load_handoff(FIXTURE, engine_plugin_id="web-canvas-ts")
 
     def _new_runtime(self, extra_config: dict | None = None):
         from execution_plane.server import StandaloneExecutionRuntime
@@ -660,7 +660,7 @@ class TestServiceIdempotencyAndCompletion(ServiceChainFixture):
         )
         self.state_root = self.root / "state_two_groups"
         self.rt = self._new_runtime({"execution_templates": [str(tpl)]})
-        self.rt.load_handoff(FIXTURE)
+        self.rt.load_handoff(FIXTURE, engine_plugin_id="web-canvas-ts")
 
     def test_expected_manifest_qa_final_and_accept_total(self):
         self._switch_to_two_group_plan()
@@ -1567,7 +1567,7 @@ class TestTotalEventsNotInRemoteOutbox(ServiceChainFixture):
             # spool; spool pilot requires a fresh state dir, bridge is the
             # additive transport for an existing local project).
             self.rt = self._new_runtime({"execution_http_bridge": True})
-            self.rt.load_handoff(FIXTURE)
+            self.rt.load_handoff(FIXTURE, engine_plugin_id="web-canvas-ts")
             self.produce_all(BOOT)
             self.cmd("candidate", BOOT)
             self.cmd("deliver", BOOT)

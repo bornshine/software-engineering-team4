@@ -1152,12 +1152,19 @@ def _rule_runtime_violations(
     if not core:
         return []
     combined = "\n".join(text for _, text in core)
-    if "rule_runtime" in combined:
+    # 文件名出现在注释或普通字符串中不能证明已装配共享运行时。
+    if godot:
+        combined = re.sub(r"(?m)#.*$", "", combined)
+        shared_import = r"""\bpreload\s*\(\s*['"]res://tools/rule_runtime\.gd['"]\s*\)"""
+    else:
+        combined = re.sub(r"(?m)//.*$|/\*[\s\S]*?\*/", "", combined)
+        shared_import = (r"""\bimport\s*(?:\(\s*|[^;'"]*?\bfrom\s*)"""
+                         r"""['"](?:\.\.?/)+platform/rule_runtime\.mjs['"]""")
+    if re.search(shared_import, combined):
         return []
     # 只有真正在代码里自行实现规则/算子求值（且未引用共享运行时）才判违规；
     # 纯装配/空桩（历史夹具）不误报，由其它验收门判定实现是否落地。
-    import re as _re
-    if not _re.search(
+    if not re.search(
         r"when_state|whenState|applyTransitions|transitionMatches|matchWhenState|"
         r"evalTransitions|whenStateConditionMatches",
         combined,

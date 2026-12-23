@@ -30,7 +30,7 @@ except Exception:  # pragma: no cover - 极端环境下退回内置默认
 
 QA_ROLE = "ROLE_QA_INTEG"
 QA_DEFAULT_TIMEOUT_SEC = 180
-QA_MAX_TIMEOUT_SEC = 180
+QA_MAX_TIMEOUT_SEC = 180  # 与共享 QA 一致，脚本请求 600 秒也截断
 QA_DEFAULT_MAX_ATTEMPTS = 2
 QA_HARD_MAX_ATTEMPTS = 4
 
@@ -113,7 +113,7 @@ class QaModelRegistry:
         # 真实测评默认：L2 独立 QA 走本机 magpie HTTP 网关便宜档；CLI 仅作为显式可选（mode=cli）。
         default_provider = "magpie"
         default_runtime = "api" if str(qa_cfg.get("mode", "api")).lower() != "cli" else "codex-cli"
-        default_model = "auto/deepseek-v4-pro" if default_provider == "magpie" else "gpt-4o-mini"
+        default_model = "auto/qwen4-max" if default_provider == "magpie" else "gpt-4o-mini"
         default_base = (
             DEFAULT_MAGPIE_API_BASE
             if str(qa_cfg.get("provider", default_provider)).lower() == "magpie"
@@ -131,6 +131,8 @@ class QaModelRegistry:
             # 环境变量注入（HttpLlmClient 环境变量优先）；UI 录入的密钥
             # 走 state_root 持久化设置，不进仓库配置。
             "api_key": "",
+            "stream": qa_cfg.get("stream") is True,
+            "max_tokens": _bounded_int(qa_cfg.get("max_tokens"), 24576, minimum=1, maximum=32768),
             "vision": bool(qa_cfg.get("vision", True)),
             "timeout_sec": _bounded_int(
                 qa_cfg.get("timeout_sec"), QA_DEFAULT_TIMEOUT_SEC, minimum=1, maximum=QA_MAX_TIMEOUT_SEC
@@ -310,6 +312,8 @@ class QaModelRegistry:
                 "api_base",
                 "api_key_env",
                 "vision",
+                "stream",
+                "max_tokens",
                 "timeout_sec",
                 "max_attempts",
                 "fallback_model",
@@ -365,7 +369,7 @@ class QaModelRegistry:
             }
         client = HttpLlmClient(
             provider=str(merged.get("provider") or "magpie"),
-            model=str(merged.get("model") or "auto/deepseek-v4-pro"),
+            model=str(merged.get("model") or "auto/qwen4-max"),
             api_base=str(merged.get("api_base") or "") or None,
             api_key_env=str(merged.get("api_key_env") or "MAGPIE_API_KEY"),
             api_key=str(merged.get("api_key") or "") or None,

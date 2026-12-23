@@ -5,11 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-try:  # run_state/ 为远端 665a5a5 本地脚本，仓库未随提交携带（缺失时跳过 3 项依赖用例）
-    from run_state.run_fullchain_godot import WaveFailures, released
-except ModuleNotFoundError:  # pragma: no cover - depends on local run_state checkout
-    WaveFailures = None  # type: ignore[assignment]
-    released = None  # type: ignore[assignment]
+from tools.run_fullchain_godot import WaveFailures, released
 from se_contracts import level2_qa as qa
 from se_contracts.contract_validator import validate_handoff_for_execution
 from se_contracts.hashing import stable_json_sha256
@@ -28,7 +24,6 @@ class OptimizationTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    @unittest.skipUnless(WaveFailures is not None, "run_state 本地脚本未随仓库提交")
     def test_wave(self):
         waves = WaveFailures()
         code = "E8_L2_QA_MODEL_FAILED"
@@ -37,7 +32,6 @@ class OptimizationTests(unittest.TestCase):
         self.assertTrue(waves.record(4, "A", code))
         self.assertEqual(waves.counts, {code: 4})
 
-    @unittest.skipUnless(WaveFailures is not None, "run_state 本地脚本未随仓库提交")
     def test_machine_delivery(self):
         waves = WaveFailures()
         delivery = dict(status="DELIVERED", total_submission="pending_machine_failure",
@@ -47,7 +41,6 @@ class OptimizationTests(unittest.TestCase):
         delivery["total_submission"] = "submitted"
         self.assertIsNone(waves.machine_failure(3, "INTEG", delivery))
 
-    @unittest.skipUnless(released is not None, "run_state 本地脚本未随仓库提交")
     def test_release(self):
         head = dict(head_commit="commit", head_tree="tree")
         receipt = dict(head, release_tag="release/v1", qa_final_sha256="digest")
@@ -88,8 +81,8 @@ class OptimizationTests(unittest.TestCase):
         for call in request.call_args_list[1:]:
             self.assertEqual(call.kwargs["max_tokens"], 26000)
             messages = call.kwargs["messages"]
-            self.assertEqual(len(messages), 1)
-            self.assertNotIn("artifact_excerpts", str(messages))
+            self.assertEqual(messages[:-2], request.call_args_list[0].kwargs["messages"])
+            self.assertEqual(messages[-2], {"role": "assistant", "content": content})
             self.assertIn("SYS-001-AC2", str(messages))
             self.assertIn("first evidence", str(messages))
 

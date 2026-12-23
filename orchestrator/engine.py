@@ -3332,58 +3332,24 @@ class OrchestratorEngine:
                         }
         return files
 
-    def _restore_seam_publish_kwargs(
-        self, session, bundle, plan, old_plan, state
-    ) -> Dict[str, Any]:
-        """T5: rebuild the seam-governance publish args for a G2 re-freeze.
-
-        G2 ``approve_scenarios`` re-publishes the plan; without carrying the
-        seam fields over, the frozen ``acceptance_basis`` silently loses
-        ``seam_contract`` / ``seam_checkpoints`` / ``trusted_seam_runner_digests``
-        and every downstream seam check fail-opens (AGENTS.md §8.2).  Recovery
-        order: previously frozen basis (byte-identical re-publish), the persisted
-        compiled contract in ``state["seam_acceptance_contract"]``, then a fresh
-        deterministic compile when the project is on the governed v3 basis.
-        Projects without seam governance return ``{}`` so the legacy publish
-        path keeps writing exactly the fields it wrote before.
-        """
-        basis = (old_plan or {}).get("acceptance") or {}
-        basis = basis.get("acceptance_basis") if isinstance(basis, dict) else None
-        if not isinstance(basis, dict):
-            basis = {}
-        seam_contract = basis.get("seam_contract")
-        seam_checkpoints = basis.get("seam_checkpoints")
-        trusted_digests = basis.get("trusted_seam_runner_digests")
-        if (seam_contract is not None or seam_checkpoints is not None
-                or trusted_digests is not None):
-            return {
-                "acceptance_contract": seam_contract,
-                "seam_checkpoints": seam_checkpoints,
-                "trusted_seam_runner_digests": trusted_digests,
-            }
-        contract = self._load_acceptance_contract(state if isinstance(state, dict) else {})
-        if contract is None:
-            gov_cfg = self._acceptance_governance_config()
-            if gov_cfg.get("new_project_basis_version") != GOVERNED_BASIS_SCHEMA_VERSION:
-                return {}
-            contract = compile_acceptance_contract(
-                session, bundle, plan["groups"],
-                architecture=self._get_architecture(
-                    session.project_id, session.spec_version),
-            )
-        return {
-            "acceptance_contract": contract.summary(),
-            "seam_checkpoints": [cp.model_dump(mode="json") for cp in contract.seam_checkpoints],
-            "trusted_seam_runner_digests": list(contract.trusted_seam_runner_digests),
-        }
-
     def _approve_scenarios(self, session, bundle, actor, note, manifest_sha256):
         state = self._load_e1_e8_state(session, bundle)
         plan = state["plan"]
         files = self._scenario_approval_files(session, bundle, plan["groups"])
         if manifest_sha256 != stable_json_sha256(files):
             raise OrchestratorError("ERR_ACCEPTANCE_SCENARIO_DRIFT", "审批摘要与当前场景不一致。")
-        existing = approved_scenario_files(plan.get("published_plan"))
+        old_plan = plan.get("published_plan") or {}
+        existing = approved_scenario_files(old_plan)
+        # 接缝摘要、检查点和可信运行器同源恢复，已冻结但丢字段的计划也须重发。
+        basis = old_plan.get("acceptance", {}).get("acceptance_basis", {})
+        seam = basis.get("seam_contract")
+        checkpoints = basis.get("seam_checkpoints")
+        digests = basis.get("trusted_seam_runner_digests")
+        compiled = self._load_acceptance_contract(state)
+        restore_seams = not (seam and checkpoints and digests) and bool(
+            compiled or seam or checkpoints or digests or old_plan.get("seam_checkpoints")
+            or self._acceptance_governance_config().get("new_project_basis_version")
+            == GOVERNED_BASIS_SCHEMA_VERSION)
         check_config = build_project_check_config(session, bundle, self.config, self.base_dir)
         evidence = published_acceptance_evidence(plan.get("published_plan")) or {}
         pending_scenario = [
@@ -3392,7 +3358,8 @@ class OrchestratorEngine:
             and entry.get("status") == "APPROVED_PENDING_SCENARIO_G2"]
         if (existing == files and evidence.get("check_config_sha256") == check_config["config_sha256"]
                 and evidence.get("handoff_sha256") == session.canonical_sha256
-                and not pending_scenario):
+                and not pending_scenario and not restore_seams
+                and (not seam or old_plan.get("seam_checkpoints") == checkpoints)):
             return session
         # 旧批次迁移：计划从未冻结（existing 为 None）但已有派发时，允许
         # 一次性批准当前场景并记录 supersedes 链；已冻结计划变更场景仍须
@@ -3428,15 +3395,28 @@ class OrchestratorEngine:
         if state["dispatched"] and not migrating:
             raise OrchestratorError(
                 "ERR_ACCEPTANCE_BATCH_ACTIVE", "已有派发授权，请通过新需求版本重新批准并验收。")
-        old_plan = plan.get("published_plan") or {}
         plan["revision_seq"] += 1
         approval = {"version": plan["revision_seq"], "approved_by": actor, "approved_at": utc_now_iso(),
                     "manifest_sha256": manifest_sha256, "files": files}
         if migrating:
             approval["supersedes_plan_sha256"] = old_plan.get("plan_sha256")
             approval["migrated_dispatched_groups"] = sorted(state["dispatched"])
-        old_contract = (old_plan.get("acceptance", {}).get("acceptance_basis", {})
-                        .get("acceptance_contract"))
+        seam_args = {}
+        if restore_seams:
+            if compiled is None:
+                compiled = compile_acceptance_contract(
+                    session, bundle, plan["groups"],
+                    architecture=self._get_architecture(session.project_id, session.spec_version))
+                state["seam_acceptance_contract"] = compiled.model_dump(mode="json")
+            if seam and seam.get("contract_sha256") != compiled.contract_sha256():
+                raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_DRIFT", "无法按原接缝契约恢复检查点和运行器摘要。")
+            seam = compiled.summary()
+            checkpoints = compiled.seam_checkpoints
+            digests = compiled.trusted_seam_runner_digests
+        if seam:
+            seam_args = dict(acceptance_contract=seam, seam_checkpoints=checkpoints,
+                             trusted_seam_runner_digests=digests)
+        old_contract = basis.get("acceptance_contract")
         compile_intent = not migrating or bool(old_contract)
         migration = None
         if compile_intent and old_contract:
@@ -3445,10 +3425,6 @@ class OrchestratorEngine:
                 "reason": "G2 场景冻结迁移重发布：保留验收契约变更链并追加 MIGRATION_REPUBLISH",
                 "at": approval["approved_at"],
             }
-        # T5: G2 重发布保留接缝治理字段（旧计划/已编译契约/新编译），
-        # 未启用接缝治理的项目不注入任何空字段。
-        seam_publish = self._restore_seam_publish_kwargs(
-            session, bundle, plan, old_plan, state)
         plan["published_plan"] = publish_plan(
             session, {**plan, "task_edges": l3_task_edges(plan["task_edges"])}, bundle=bundle,
             check_config=check_config,
@@ -3456,8 +3432,7 @@ class OrchestratorEngine:
             compile_intent=compile_intent,
             envelope_policy=(self.config.get("envelope_policy") or {}).get(session.project_id),
             previous_contract=old_contract if compile_intent else None,
-            migration=migration,
-            **seam_publish)
+            migration=migration, **seam_args)
         published_now = plan["published_plan"]
         for rid, entry in pending_scenario:
             adj = entry.get("adjudication") or {}
@@ -6492,7 +6467,12 @@ class OrchestratorEngine:
         delegated_error_code = ""
         if delegation_cfg["mode"] == "delegated":
             raw_receipt = delivery_payload.get("merge_audit_receipt")
-            if raw_receipt is not None:
+            delegation = delivery_payload.get("delegation")
+            if (raw_receipt is None and isinstance(delegation, dict)
+                    and delegation.get("receipt_status") == "remint_failed"):
+                delegated_error = "执行层补发时重铸 merge_audit_receipt 失败"
+                delegated_error_code = "DELEGATED_RECEIPT_REMINT_FAILED"
+            elif raw_receipt is not None:
                 evidence = delivery_payload.get("verification_evidence")
                 mock_audit = delivery_mode == "mock" or (
                     isinstance(evidence, dict) and evidence.get("verification_mode") == "mock"
@@ -6535,7 +6515,9 @@ class OrchestratorEngine:
                     "evidence": {"delegation_mode": delegation_cfg["mode"]},
                 },
             }
-            if delegated_error_code == "DELEGATED_RECEIPT_REQUIRED":
+            if delegated_error_code == "DELEGATED_RECEIPT_REMINT_FAILED":
+                receipt["failure"]["evidence"]["receipt_errors"] = delegation.get("receipt_errors") or []
+            elif delegated_error_code == "DELEGATED_RECEIPT_REQUIRED":
                 # 拒收方最清楚缺什么：显式请求 L3 补发同一候选包并
                 # 带上 merge_audit_receipt + verification_evidence。
                 # L3 收到后清 v6_delivered_emitted_for 标记，reconcile
@@ -6696,6 +6678,8 @@ class OrchestratorEngine:
                     **(receipt.get("resend_request") or {}),
                     "requested_at": now_iso,
                 }
+            elif (receipt.get("failure") or {}).get("code") == "DELEGATED_RECEIPT_REMINT_FAILED":
+                rec_entry.pop("receipt_resend_requested", None)
             # Keep pending_deliveries until MILESTONE_ACTIVE so operator can re-run receive after dirty/base drift!
 
             if verdict == "TECH_REJECTED":
