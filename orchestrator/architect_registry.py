@@ -34,7 +34,12 @@ from se_contracts.model_pool import (
 from se_contracts.state_owner import atomic_write_text
 from se_llm import CliLlmClient, HttpLlmClient, detect_local_runtimes
 
-from orchestrator.architecture_planner import DEFAULT_ARCHITECT_CONFIG, normalize_arch_config
+from orchestrator.architecture_planner import (
+    ARCHITECT_REASONING_EFFORTS,
+    DEFAULT_ARCHITECT_CONFIG,
+    normalize_arch_config,
+    normalize_reasoning_effort,
+)
 
 ARCHITECT_ROLE = "ROLE_DAG_ARCHITECT"
 ARCHITECT_DEFAULT_TIMEOUT_SEC = 120
@@ -51,6 +56,7 @@ _PLANNER_KEYS = (
     "temperature",
     "max_attempts",
     "max_repair_rounds",
+    "reasoning_effort",
     "fallback",
     "record_plan",
 )
@@ -189,6 +195,7 @@ class ArchitectModelRegistry:
                 block.get("max_attempts"), ARCHITECT_DEFAULT_MAX_ATTEMPTS, minimum=1, maximum=ARCHITECT_MAX_ATTEMPTS
             ),
             "max_repair_rounds": _bounded_int(block.get("max_repair_rounds"), 2, minimum=0, maximum=5),
+            "reasoning_effort": normalize_reasoning_effort(block.get("reasoning_effort")),
             "fallback": str(block.get("fallback", DEFAULT_ARCHITECT_CONFIG["fallback"]) or "deterministic"),
             "record_plan": bool(block.get("record_plan", True)),
         }
@@ -217,12 +224,14 @@ class ArchitectModelRegistry:
                 "temperature",
                 "max_attempts",
                 "max_repair_rounds",
+                "reasoning_effort",
                 "fallback",
                 "record_plan",
             ):
                 if key in raw and raw[key] is not None:
                     self._spec[key] = raw[key]
             self._spec["adapter"] = self._normalize_adapter(self._spec)
+            self._spec["reasoning_effort"] = normalize_reasoning_effort(self._spec.get("reasoning_effort"))
             self._spec["mode"] = "mock" if self.force_mock else self._spec["adapter"]
         except Exception:
             pass
@@ -278,6 +287,7 @@ class ArchitectModelRegistry:
                 "temperature": spec["temperature"],
                 "max_attempts": spec["max_attempts"],
                 "max_repair_rounds": spec["max_repair_rounds"],
+                "reasoning_effort": spec.get("reasoning_effort", ""),
                 "fallback": spec["fallback"],
                 "record_plan": spec["record_plan"],
                 "mode": "off" if not self.can_generate() else ("mock" if (self.force_mock or spec["adapter"] == "mock") else spec["adapter"]),
@@ -393,6 +403,15 @@ class ArchitectModelRegistry:
                 )
             if "max_repair_rounds" in updates and updates["max_repair_rounds"] is not None:
                 new_spec["max_repair_rounds"] = _bounded_int(updates["max_repair_rounds"], 2, minimum=0, maximum=5)
+            if "reasoning_effort" in updates and updates["reasoning_effort"] is not None:
+                raw_effort = str(updates["reasoning_effort"]).strip().lower()
+                if raw_effort and raw_effort not in ARCHITECT_REASONING_EFFORTS:
+                    raise PoolModeError(
+                        ERR_SLOT_INVALID,
+                        f"不支持的 reasoning_effort：{raw_effort}（仅允许留空或 {'/'.join(ARCHITECT_REASONING_EFFORTS)}）。",
+                        {"role": ARCHITECT_ROLE, "reasoning_effort": raw_effort},
+                    )
+                new_spec["reasoning_effort"] = raw_effort
             if "record_plan" in updates and updates["record_plan"] is not None:
                 new_spec["record_plan"] = bool(updates["record_plan"])
             if isinstance(updates.get("api_key"), str) and updates["api_key"].strip():
@@ -483,6 +502,12 @@ class ArchitectModelRegistry:
             api_key_env=str(merged.get("api_key_env") or "MAGPIE_API_KEY"),
             api_key=str(merged.get("api_key") or "") or None,
             max_retries=0,
+            reasoning_effort=(
+                normalize_reasoning_effort(
+                    merged.get("reasoning_effort")
+                )
+                or ("low" if str(merged.get("model") or "").lower().startswith("glm") else None)
+            ),
         )
         return client.ping(timeout_sec=35)
 

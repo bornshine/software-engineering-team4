@@ -201,6 +201,74 @@ class ArchitecturePlannerTests(unittest.TestCase):
         self.assertEqual(result.plan["source"], "deterministic_fallback")
         self.assertEqual([m["module_id"] for m in result.plan["modules"]], ["M01", "M02", "M03", "M04"])
 
+    def test_wrong_module_and_omitted_task_are_deterministically_repaired(self):
+        raw = copy.deepcopy(self.plan0)
+        raw.pop("pilot_profile", None)
+        mod_gdd = {m["module_id"]: m["gdd_ref"] for m in raw["modules"]}
+        wrong = next(t for t in raw["tasks"] if t["kind"] != "TECH")
+        wrong_gdd = mod_gdd[wrong["module_id"]]
+        wrong["module_id"] = next(mid for mid, gdd in mod_gdd.items() if gdd != wrong_gdd)
+        omitted = next(
+            t for t in raw["tasks"]
+            if t["task_id"] != wrong["task_id"] and t["kind"] != "TECH"
+        )
+        raw["tasks"].remove(omitted)
+        normalized, errs, warns = ap.validate_and_normalize(
+            raw, self.bundle, self.baseline, source="llm"
+        )
+        self.assertFalse(errs, errs)
+        joined_warns = "\n".join(warns)
+        self.assertIn("W_TASK_MODULE_RELOCATED", joined_warns)
+        self.assertIn("W_COVERAGE_AUTOFILL", joined_warns)
+        final_tasks = {t["task_id"]: t for t in normalized["tasks"]}
+        self.assertEqual(final_tasks[wrong["task_id"]]["module_id"],
+                         next(m["module_id"] for m in normalized["modules"]
+                              if m["gdd_ref"] == wrong_gdd))
+        self.assertIn(omitted["task_id"], final_tasks)
+        self.assertGreaterEqual(len(final_tasks[omitted["task_id"]]["substeps"]), 2)
+        self.assertTrue(final_tasks[omitted["task_id"]]["acceptance_focus"])
+
+    def test_oversized_module_is_split_without_losing_tasks(self):
+        modules = [{
+            "module_id": "M01-A",
+            "title": "跨工种实现",
+            "gdd_ref": "GDD-M01",
+            "task_ids": [f"T{i:02d}" for i in range(8)],
+        }]
+        tasks = [
+            {"task_id": f"T{i:02d}", "kind": "SYS" if i < 5 else "NAR", "module_id": "M01-A"}
+            for i in range(8)
+        ]
+        result, warnings = ap._split_oversized_modules(modules, tasks)
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["module_id"], "M01-A")
+        self.assertTrue(all(len(m["task_ids"]) <= 6 for m in result))
+        flattened = [t for m in result for t in m["task_ids"]]
+        self.assertEqual(sorted(flattened), [f"T{i:02d}" for i in range(8)])
+        self.assertEqual(len(set(flattened)), 8)
+        self.assertEqual(len({m["module_id"] for m in result}), 2)
+        for task in tasks:
+            owner = next(m for m in result if task["task_id"] in m["task_ids"])
+            self.assertEqual(task["module_id"], owner["module_id"])
+        self.assertTrue(any("W_MODULE_SPLIT" in w for w in warnings))
+        self.assertEqual({next(m["module_id"] for m in result if f"T{i:02d}" in m["task_ids"]) for i in range(5)}, {"M01-A"})
+        self.assertEqual({next(m["module_id"] for m in result if f"T{i:02d}" in m["task_ids"]) for i in range(5, 8)}, {"M01-A-2"})
+
+    def test_invalid_pilot_profile_is_derived_on_repair_round(self):
+        raw = copy.deepcopy(self.plan0)
+        raw["source"] = "llm"
+        raw["pilot_profile"]["modules"] = ["M01"]
+        client = FakeClient([copy.deepcopy(raw), copy.deepcopy(raw)])
+        result = ap.plan_architecture(
+            self.bundle, self.baseline, config=self.llm_cfg, client=client, is_mock=False
+        )
+        self.assertEqual(result.source, "llm_repaired")
+        self.assertTrue(result.meta["repaired"])
+        self.assertEqual(result.meta["attempts"], 2)
+        self.assertIn("W_PILOT_REPAIR_DERIVED", "\n".join(result.meta["warnings"]))
+        self.assertIsInstance(result.plan["pilot_profile"], dict)
+        self.assertTrue(result.plan["pilot_profile"].get("modules"))
+
     def test_llm_exception_falls_back(self):
         client = FakeClient([RuntimeError("network down")])
         result = ap.plan_architecture(

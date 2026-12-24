@@ -57,6 +57,15 @@ MAX_XINTEG = 12
 MAX_CHECKS = 10
 MAX_SYMBOLS = 8
 
+ARCHITECT_REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def normalize_reasoning_effort(value: Any) -> str:
+    """Return a gateway-supported effort, or "" to preserve the client default."""
+    effort = str(value or "").strip().lower()
+    return effort if effort in ARCHITECT_REASONING_EFFORTS else ""
+
+
 DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     "mode": "off",  # off | deterministic | api | mock
     "enabled": False,
@@ -69,6 +78,9 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     "temperature": 0.2,
     "max_attempts": 1,
     "max_repair_rounds": 2,
+    # 空值保持旧行为（glm→low，其他→客户端默认）；qwen4-max 等可显式设 none
+    # 避免把 max_tokens 全部花在 reasoning 上返回空正文（2026-12-24 真跑）。
+    "reasoning_effort": "",
     "fallback": "deterministic",
     "record_plan": True,
     # R-02 扩面闸门：auto = 新架构计划一律携带 pilot_profile（最小垂直切片），扩面组必须等切片
@@ -153,6 +165,80 @@ def _production_tasks(baseline_graph: Dict[str, TaskRecord]) -> List[TaskRecord]
 
 def _task_module_map(tasks: Sequence[Dict[str, Any]]) -> Dict[str, str]:
     return {str(t["task_id"]): str(t["module_id"]) for t in tasks}
+
+
+def _split_oversized_modules(
+    modules: List[Dict[str, Any]],
+    tasks: Sequence[Dict[str, Any]],
+    max_tasks: int = 6,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Split modules over the cohesion limit without dropping or inventing tasks.
+
+    LLMs commonly return valid coverage in one broad module (for example seven
+    SYS/NAR/ART/AUD tasks under one GDD slice).  Keep same-kind work together,
+    pack chunks up to the limit, and retarget the tasks to the resulting module
+    IDs before links/checkpoints are derived from them.
+    """
+    if max_tasks < 1:
+        raise ValueError("max_tasks must be positive")
+    task_by_id = {str(t["task_id"]): t for t in tasks}
+    used_ids = {str(m["module_id"]) for m in modules}
+    result: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+
+    def new_id(seed: str) -> str:
+        prefix = re.sub(r"[^A-Za-z0-9_-]", "-", seed)[:24] or "M"
+        candidate = prefix
+        seq = 2
+        while candidate in used_ids:
+            suffix = f"-{seq}"
+            candidate = f"{prefix[:24 - len(suffix)]}{suffix}"
+            seq += 1
+        used_ids.add(candidate)
+        return candidate
+
+    for module in modules:
+        task_ids = [str(t) for t in module.get("task_ids", [])]
+        if len(task_ids) <= max_tasks:
+            result.append(module)
+            continue
+        by_kind: Dict[str, List[str]] = {}
+        for tid in task_ids:
+            kind = str(task_by_id.get(tid, {}).get("kind") or "OTHER")
+            by_kind.setdefault(kind, []).append(tid)
+        chunks: List[List[str]] = []
+        for kind_ids in by_kind.values():
+            chunks.extend(
+                kind_ids[start:start + max_tasks]
+                for start in range(0, len(kind_ids), max_tasks)
+            )
+        packed: List[List[str]] = []
+        for chunk in chunks:
+            if packed and len(packed[-1]) + len(chunk) <= max_tasks:
+                packed[-1].extend(chunk)
+            else:
+                packed.append(list(chunk))
+        split_ids: List[str] = []
+        for index, group in enumerate(packed):
+            if index == 0:
+                owner = module
+                owner["task_ids"] = sorted(group)
+            else:
+                owner = copy.deepcopy(module)
+                owner["module_id"] = new_id(f"{module['module_id']}-{index + 1}")
+                suffix = f"（拆分{index + 1}）"
+                title = str(module.get("title") or module["module_id"])
+                owner["title"] = (title[:max(0, 60 - len(suffix))] + suffix).strip()
+                owner["task_ids"] = sorted(group)
+            split_ids.append(owner["module_id"])
+            for tid in group:
+                task_by_id[tid]["module_id"] = owner["module_id"]
+            result.append(owner)
+        warnings.append(
+            f"W_MODULE_SPLIT: 模块 {module['module_id']} 含 {len(task_ids)} 个任务（>{max_tasks}），"
+            f"已按工种拆分为 {'、'.join(split_ids)}"
+        )
+    return result, warnings
 
 
 def _allowed_symbols(bundle: HandoffBundle) -> Set[str]:
@@ -896,6 +982,31 @@ def validate_and_normalize(
         errors.append("E_MODULES_EMPTY: 没有有效模块")
         return {}, errors, warnings
 
+    def ensure_module_for_gdd(gdd_ref: str) -> Dict[str, Any]:
+        """Repair an omitted GDD slice instead of dropping valid production tasks."""
+        for existing in modules:
+            if existing["gdd_ref"] == gdd_ref:
+                return existing
+        seq = len(modules) + 1
+        while f"M{seq:02d}" in mod_by_id:
+            seq += 1
+        mid = f"M{seq:02d}"
+        g = gdds[gdd_ref]
+        priority = _clean_text(getattr(g, "priority", "P2"), 8) or "P2"
+        created = {
+            "module_id": mid,
+            "title": _clean_text(f"{getattr(g, 'title', gdd_ref)}｜补全模块", 60) or f"{gdd_ref} 补全模块",
+            "gdd_ref": gdd_ref,
+            "pillar": _clean_text(getattr(g, "pillar_origin", ""), 24),
+            "priority": priority,
+            "core": priority == "P0",
+            "summary": _clean_text(f"{gdd_ref} 的校验补全子模块，承接模型遗漏或放错位置的生产任务。", 160),
+            "task_ids": [],
+        }
+        modules.append(created)
+        mod_by_id[mid] = created
+        return created
+
     # ---------------- tasks ----------------
     raw_tasks = plan.get("tasks")
     if not isinstance(raw_tasks, list) or not raw_tasks:
@@ -914,16 +1025,16 @@ def validate_and_normalize(
             errors.append(f"E_TASK_DUP: 任务重复出现: {tid}")
             continue
         seen_tids.add(tid)
-        mid = str(raw.get("module_id") or "").strip()
-        if mid not in mod_by_id:
-            errors.append(f"E_TASK_MODULE: 任务 {tid} 引用了不存在的模块 {mid!r}")
-            continue
         src = task_meta[tid]
-        if src.gdd_ref != mod_by_id[mid]["gdd_ref"]:
-            errors.append(
-                f"E_MODULE_TASK_MISMATCH: 任务 {tid} 属于 {src.gdd_ref}，不能放入 GDD 为 {mod_by_id[mid]['gdd_ref']} 的模块 {mid}"
+        mid = str(raw.get("module_id") or "").strip()
+        owner = mod_by_id.get(mid)
+        if owner is None or owner["gdd_ref"] != src.gdd_ref:
+            target_module = ensure_module_for_gdd(src.gdd_ref)
+            warnings.append(
+                f"W_TASK_MODULE_RELOCATED: 任务 {tid} 属于 {src.gdd_ref}，"
+                f"已从 {mid or '空模块'} 移入同 GDD 的模块 {target_module['module_id']}"
             )
-            continue
+            mid = target_module["module_id"]
         # substeps
         raw_steps = raw.get("substeps")
         substeps: List[str] = []
@@ -982,7 +1093,29 @@ def validate_and_normalize(
     # coverage
     missing = [tid for tid in prod_ids if tid not in seen_tids]
     if missing:
-        errors.append(f"E_COVERAGE_MISSING: 以下生产任务未被覆盖: {missing}")
+        for tid in missing:
+            t = task_meta[tid]
+            target_module = ensure_module_for_gdd(t.gdd_ref)
+            d = deliverables.get(tid)
+            deps = sorted(set(t.depends_on) & (prod_set | {"TECH-001"}))
+            if "TECH-001" in baseline_graph and "TECH-001" not in deps:
+                deps = ["TECH-001"] + deps
+            tasks.append(
+                {
+                    "task_id": tid,
+                    "module_id": target_module["module_id"],
+                    "kind": t.kind.value,
+                    "title": _clean_text(t.title, 80),
+                    "gdd_ref": t.gdd_ref,
+                    "priority": t.priority,
+                    "substeps": _default_substeps(t, d),
+                    "acceptance_focus": _default_acceptance_focus(d),
+                    "rationale": "模型漏列该生产任务，已按基线依赖与交付验收标准补全。",
+                    "depends_on": deps,
+                }
+            )
+            seen_tids.add(tid)
+            warnings.append(f"W_COVERAGE_AUTOFILL: 已补全模型遗漏的生产任务 {tid}（模块 {target_module['module_id']}）")
     dup_mods: Dict[str, List[str]] = {}
     for t in tasks:
         dup_mods.setdefault(t["module_id"], []).append(t["task_id"])
@@ -1001,6 +1134,9 @@ def validate_and_normalize(
             return {}, errors + ["E_MODULES_EMPTY: 所有模块均为空"], warnings
 
     # Keep only tasks whose module still exists (none dropped when module has tasks).
+    modules, split_warnings = _split_oversized_modules(modules, tasks)
+    warnings.extend(split_warnings)
+    mod_by_id = {m["module_id"]: m for m in modules}
     task_modules = _task_module_map(tasks)
 
     # task-level DAG acyclicity (production + TECH)
@@ -1347,6 +1483,7 @@ def normalize_arch_config(config: Any) -> Dict[str, Any]:
     for key in DEFAULT_ARCHITECT_CONFIG:
         if key in block and block[key] is not None:
             cfg[key] = block[key]
+    cfg["reasoning_effort"] = normalize_reasoning_effort(cfg.get("reasoning_effort"))
     if "api_key" in block and isinstance(block["api_key"], str) and block["api_key"].strip():
         cfg["api_key"] = block["api_key"].strip()
     cfg["mode"] = str(cfg.get("mode") or ("api" if cfg.get("enabled") else "off")).lower()
@@ -1359,14 +1496,18 @@ def _build_client(cfg: Dict[str, Any]):
 
     api_key_env = str(cfg.get("api_key_env") or "MAGPIE_API_KEY")
     direct_key = str(cfg.get("api_key") or "").strip()
+    model = str(cfg.get("model") or DEFAULT_ARCHITECT_CONFIG["model"])
+    effort = normalize_reasoning_effort(cfg.get("reasoning_effort"))
+    if not effort and model.lower().startswith("glm"):
+        effort = "low"
     return HttpLlmClient(
         provider=str(cfg.get("provider") or "magpie"),
-        model=str(cfg.get("model") or DEFAULT_ARCHITECT_CONFIG["model"]),
+        model=model,
         api_base=str(cfg.get("api_base") or "").strip() or None,
         api_key_env=api_key_env,
         api_key=direct_key or os.environ.get(api_key_env) or None,
         max_retries=0,
-        reasoning_effort="low" if str(cfg.get("model")).lower().startswith("glm") else None,
+        reasoning_effort=effort or None,
     )
 
 
@@ -1564,6 +1705,18 @@ def plan_architecture(
             # against a dead gateway), so fail over to the deterministic baseline now.
             # (Within a single round, `max_attempts` still controls retries.)
             break
+        if (
+            round_idx > 0
+            and isinstance(raw, dict)
+            and "pilot_profile" in raw
+            and any(str(e).startswith("E_PILOT_") for e in last_errors)
+        ):
+            # A declared pilot slice that failed structural validation must not trap
+            # repair rounds in repeated invalid task/module references.  Drop only that
+            # derived R-02 view; validate_and_normalize then derives the deterministic
+            # closed slice from the repaired module/task plan.
+            raw = {k: v for k, v in raw.items() if k != "pilot_profile"}
+            warnings_acc.append("W_PILOT_REPAIR_DERIVED: 无效的 pilot_profile 未沿用，改由确定性闭包推导")
         normalized, errs, warns = validate_and_normalize(raw, bundle, baseline_graph, source="llm")
         if not errs:
             errs = llm_quality_errors(normalized, context)
