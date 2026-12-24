@@ -1500,8 +1500,14 @@ def plan_architecture(
 
                 client = CliArchitectClient(cfg)
             else:
+                provider_lc = str(cfg.get("provider") or "").strip().lower()
                 direct_key = str(cfg.get("api_key") or "").strip()
-                if not direct_key and not os.environ.get(str(cfg.get("api_key_env") or "MAGPIE_API_KEY")):
+                key_env = str(cfg.get("api_key_env") or "MAGPIE_API_KEY")
+                if (
+                    not direct_key
+                    and not os.environ.get(key_env)
+                    and provider_lc not in ("magpie", "ollama", "lmstudio")
+                ):
                     raise OrchestratorError("ERR_ARCH_LLM", f"缺少 API Key 环境变量 {cfg.get('api_key_env')}")
                 client = _build_client(cfg)
     except Exception as exc:

@@ -12,6 +12,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -238,6 +239,32 @@ class ArchitecturePlannerTests(unittest.TestCase):
         self.assertEqual(result.source, "deterministic_fallback")
         self.assertIn("llm_unavailable", result.meta["fallback_reason"])
         self.assertEqual(result.meta["attempts"], 0)
+
+    def test_magpie_provider_without_env_key_builds_client(self):
+        cfg = {"dag_architect": {
+            "enabled": True, "mode": "api", "provider": "magpie", "model": "auto/deepseek-v4.1-flash",
+            "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "max_repair_rounds": 0,
+        }}
+        old = os.environ.pop("MAGPIE_API_KEY", None)
+        built = {}
+
+        class _BoomClient:
+            def call_json(self, *args, **kwargs):
+                raise RuntimeError("stop after client build")
+
+        def _fake_build(c):
+            built["cfg"] = dict(c)
+            return _BoomClient()
+
+        try:
+            with patch.object(ap, "_build_client", side_effect=_fake_build):
+                result = ap.plan_architecture(self.bundle, self.baseline, config=cfg, client=None, is_mock=False)
+        finally:
+            if old is not None:
+                os.environ["MAGPIE_API_KEY"] = old
+        self.assertIn("cfg", built)
+        self.assertNotIn("llm_unavailable", result.meta.get("fallback_reason") or "")
+        self.assertEqual(result.meta["attempts"], 1)
 
     def test_mock_mode_and_disabled_mode_use_deterministic(self):
         off_cfg = {"dag_architect": {"enabled": False, "mode": "off"}}

@@ -128,6 +128,214 @@ let l3CriteriaMetaData = null;
 let runtimeStatusData = null;
 let descopingData = null;
 let pendingScenarioApproval = null;
+let activeControlJob = null;
+let controlJobAttachToken = 0;
+let prepareG2Busy = false;
+const EXCLUSIVE_CONTROL_ACTIONS = new Set(["step", "dispatch", "sync", "e8_receive", "activate"]);
+
+function normalizeDispatchBlockers(dispatchBlockers, scenarioAuthoringErrors) {
+  const out = [];
+  const seen = new Set();
+  const pushText = (text) => {
+    const clean = String(text || "").trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  const formatFailure = (f, fallbackGroup = "") => {
+    if (typeof f === "string") return fallbackGroup ? `${fallbackGroup}：${f}` : f;
+    if (!f || typeof f !== "object") return "";
+    const gid = f.group_id || fallbackGroup || "";
+    const tid = f.task_id || f.req_id || "";
+    const head = [gid, tid].filter(Boolean).join(" / ");
+    const code = f.code ? `[${f.code}] ` : "";
+    const msg = f.message || f.reason || "";
+    const firstSub = Array.isArray(f.errors) && f.errors.length ? String(f.errors[0]).trim() : "";
+    const body = `${code}${msg || firstSub || JSON.stringify(f)}`;
+    const tail = firstSub && msg && !msg.includes(firstSub) ? `（根因：${firstSub}）` : "";
+    return `${head ? `${head}：` : ""}${body}${tail}`;
+  };
+  if (Array.isArray(dispatchBlockers)) {
+    for (const item of dispatchBlockers) {
+      pushText(formatFailure(item));
+    }
+  } else if (dispatchBlockers && typeof dispatchBlockers === "object") {
+    for (const [gid, entry] of Object.entries(dispatchBlockers)) {
+      if (typeof entry === "string") {
+        pushText(`${gid}：${entry}`);
+      } else if (Array.isArray(entry)) {
+        for (const sub of entry) pushText(formatFailure(sub, gid));
+      } else if (entry && typeof entry === "object") {
+        if (Array.isArray(entry.failures) && entry.failures.length) {
+          for (const f of entry.failures) pushText(formatFailure(f, gid));
+        } else {
+          pushText(formatFailure(entry, gid));
+        }
+      }
+    }
+  }
+  if (Array.isArray(scenarioAuthoringErrors)) {
+    for (const errItem of scenarioAuthoringErrors) {
+      pushText(formatFailure(errItem));
+    }
+  }
+  return out;
+}
+
+function applyDispatchOutcomeToG2State(projectId, disp, { switchToGates = false, toastOnResult = false } = {}) {
+  const payload = disp && typeof disp === "object" ? disp : {};
+  const blockers = normalizeDispatchBlockers(payload.dispatch_blockers, payload.scenario_authoring_errors);
+  if (payload.scenario_approval_required || payload.manifest_sha256) {
+    pendingScenarioApproval = {
+      project_id: projectId,
+      manifest_sha256: payload.manifest_sha256 || "",
+      scenario_files: payload.scenario_files || {},
+      dispatch_blockers: payload.dispatch_blockers || {},
+      scenario_authoring_errors: payload.scenario_authoring_errors || [],
+    };
+    if (switchToGates) {
+      document.querySelector('[data-side="gates"]')?.click();
+    }
+    if (toastOnResult) {
+      if (payload.manifest_sha256) {
+        showToast("验收场景清单已就绪，请在右侧 G2 核对并批准冻结！");
+      } else if (blockers.length) {
+        showToast(`G2 场景编写受阻：${blockers[0]}`, "error");
+      } else {
+        showToast("需先在右侧准备并批准 G2 验收场景清单。");
+      }
+    }
+  } else if (Array.isArray(payload.dispatched_groups) && payload.dispatched_groups.length) {
+    pendingScenarioApproval = null;
+    if (toastOnResult) {
+      showToast(`已派发制作组至产出验收层：${payload.dispatched_groups.join("、")}`);
+    }
+  }
+  return blockers;
+}
+
+function syncControlActionButtons() {
+  const btnEl = document.getElementById("btn-auto-run");
+  if (!btnEl) return;
+  const hasActiveJob = Boolean(activeControlJob && activeControlJob.project_id === currentProjectId);
+  const busy = Boolean(autoRunBusy || prepareG2Busy || hasActiveJob);
+  btnEl.disabled = busy;
+  if (hasActiveJob) {
+    btnEl.textContent = "后台推进中…";
+  } else if (autoRunBusy) {
+    btnEl.textContent = "推进中…";
+  } else if (prepareG2Busy) {
+    btnEl.textContent = "准备场景中…";
+  } else {
+    btnEl.textContent = "开始制作";
+  }
+}
+
+function getDispatchedRunningGroups() {
+  const map = executionOverview?.dispatched || {};
+  return Object.entries(map)
+    .filter(([, rec]) => rec && rec.status === "DISPATCHED")
+    .map(([gid]) => gid);
+}
+
+function presentDispatchResult(disp, blockers, { recv = [], allowGenericSync = false } = {}) {
+  const payload = disp && typeof disp === "object" ? disp : {};
+  const groups = Array.isArray(payload.dispatched_groups) ? payload.dispatched_groups : [];
+  const pg = payload.pilot_gate && typeof payload.pilot_gate === "object" ? payload.pilot_gate : null;
+  const pgStatus = String(pg?.status || payload.status || "").toLowerCase();
+  const isWaitingPilot = Boolean(pg && pg.blocked && (!pgStatus || pgStatus === "waiting_pilot"));
+  const runningGroups = getDispatchedRunningGroups();
+  const hasRealErrors =
+    (Array.isArray(payload.scenario_authoring_errors) && payload.scenario_authoring_errors.length > 0) ||
+    (Array.isArray(payload.dispatch_errors) && payload.dispatch_errors.length > 0);
+
+  if (groups.length) {
+    pendingScenarioApproval = null;
+    const suffix = isWaitingPilot
+      ? "（请前往「03 执行产出」推进；扩面组将待试点切片闭环后自动解锁）"
+      : "（请前往「03 执行产出」推进）";
+    showToast(`已派发制作组至产出验收层：${groups.join("、")}${suffix}`);
+    return;
+  }
+  if (Array.isArray(payload.scenario_authoring_errors) && payload.scenario_authoring_errors.length) {
+    showToast(`场景编写异常：${blockers[0] || payload.scenario_authoring_errors.map((e) => e.message || e).join("；")}`, "error");
+    return;
+  }
+  if (Array.isArray(payload.dispatch_errors) && payload.dispatch_errors.length) {
+    showToast(`派发失败：${payload.dispatch_errors.map((e) => e.message || e.group_id || e).join("；")}`, "error");
+    return;
+  }
+  if (recv.length) {
+    showToast(`已接收第三层交付包：${recv.join("、")}`);
+    document.querySelector('[data-side="gates"]')?.click();
+    return;
+  }
+  if (pg && pg.blocked && !isWaitingPilot) {
+    showToast(`垂直切片闸门阻断：${pg.reason || "请先检查试点切片状态"}`, "error");
+    return;
+  }
+  if (!hasRealErrors && (runningGroups.length || isWaitingPilot)) {
+    const runText = runningGroups.length
+      ? `${runningGroups.join("、")} 正在第三层执行中，请前往「03 执行产出」推进；`
+      : "";
+    const pilotText = isWaitingPilot
+      ? "扩面组将待试点切片闭环后自动解锁。"
+      : "";
+    showToast(`${runText}${pilotText}`.trim() || "已同步编排与执行状态");
+    return;
+  }
+  if (blockers.length) {
+    showToast(`当前无可派发组：${blockers[0]}`, "error");
+    return;
+  }
+  if (allowGenericSync) {
+    showToast("已同步编排与执行状态");
+  } else {
+    showToast("当前没有可启动的制作分组");
+  }
+}
+
+function attachActiveControlJob(projectId, jobId, action = "dispatch") {
+  if (!projectId || !jobId) return;
+  if (activeControlJob && activeControlJob.project_id === projectId && activeControlJob.job_id === jobId) {
+    syncControlActionButtons();
+    return;
+  }
+  activeControlJob = { project_id: projectId, job_id: jobId, action: action || "dispatch", status: "RUNNING" };
+  const token = ++controlJobAttachToken;
+  syncControlActionButtons();
+  try {
+    renderSideGates();
+  } catch {
+    // 页面尚未完成首轮渲染时跳过
+  }
+  waitControlJob(projectId, jobId)
+    .then(async (res) => {
+      if (token !== controlJobAttachToken || currentProjectId !== projectId) return;
+      const disp = res?.dispatched || res || {};
+      const blockers = applyDispatchOutcomeToG2State(projectId, disp, {
+        switchToGates: Boolean(disp?.scenario_approval_required),
+        toastOnResult: true,
+      });
+      if (!disp?.scenario_approval_required && !(disp?.dispatched_groups || []).length) {
+        presentDispatchResult(disp, blockers, { recv: res?.synced?.received_deliveries || [], allowGenericSync: true });
+      } else if (disp?.dispatched_groups?.length && disp?.pilot_gate?.blocked) {
+        presentDispatchResult(disp, blockers, { recv: res?.synced?.received_deliveries || [], allowGenericSync: true });
+      }
+      activeControlJob = null;
+      syncControlActionButtons();
+      await refreshSession();
+    })
+    .catch((err) => {
+      if (token !== controlJobAttachToken || currentProjectId !== projectId) return;
+      activeControlJob = null;
+      syncControlActionButtons();
+      showToast(err.message || "后台控制任务失败", "error");
+      try {
+        renderSideGates();
+      } catch {}
+    });
+}
 
 /* ---------------- v6 架构规划（planning）状态：旧项目按需补齐模块化 DAG ----------------
  * 数据来源：GET /api/projects/{pid}/topology 的兄弟键 planning（不在 architecture 里）。
@@ -205,10 +413,116 @@ function notifyStudio(type, payload = {}) {
   }
 }
 
-function emitL2State() {
+const STUDIO_PROJECT_KEY = "rjgc_studio_active_project_v1";
+const L2_VIEW_PREFS_KEY = "rjgc_l2_view_prefs_v1";
+let studioExpectedProjectId = "";
+
+function safeReadStorage(key) {
+  try {
+    return typeof window !== "undefined" && window.localStorage ? window.localStorage.getItem(key) || "" : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function safeWriteStorage(key, val) {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      if (val) window.localStorage.setItem(key, String(val));
+      else window.localStorage.removeItem(key);
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function saveL2ViewPrefs() {
+  if (EXECUTION_ENTRY) return;
+  const activeTab = document.querySelector(".tab-btn.active")?.getAttribute?.("data-tab") || "dag";
+  const activeSide = document.querySelector(".side-tab-btn.active")?.getAttribute?.("data-side") || "task";
+  safeWriteStorage(L2_VIEW_PREFS_KEY, JSON.stringify({
+    tab: activeTab,
+    side: activeSide,
+    dag_view: dagViewMode || "architecture",
+  }));
+}
+
+function restoreL2ViewPrefs() {
+  if (EXECUTION_ENTRY) return;
+  try {
+    const raw = safeReadStorage(L2_VIEW_PREFS_KEY);
+    if (!raw) return;
+    const prefs = JSON.parse(raw);
+    if (prefs && typeof prefs === "object") {
+      if (prefs.dag_view === "swimlane" || prefs.dag_view === "architecture") {
+        dagViewMode = prefs.dag_view;
+        document.querySelectorAll(".dag-view-btn").forEach((b) => {
+          b.classList.toggle("active", b.getAttribute?.("data-dag-view") === dagViewMode);
+        });
+      }
+      if (prefs.tab && prefs.tab !== "dag") {
+        const btn = document.querySelector(`.tab-btn[data-tab="${prefs.tab}"]`);
+        if (btn && typeof btn.click === "function") btn.click();
+      }
+      if (prefs.side && prefs.side !== "task") {
+        const sBtn = document.querySelector(`.side-tab-btn[data-side="${prefs.side}"]`);
+        if (sBtn && typeof sBtn.click === "function") sBtn.click();
+      }
+    }
+  } catch (_) {
+    /* ignore */
+  }
+}
+
+function pickPreferredProjectId(list, preferredIds = []) {
+  const arr = Array.isArray(list) ? list : [];
+  for (const id of preferredIds) {
+    if (id && arr.some((p) => p.project_id === id)) return id;
+  }
+  if (!arr.length) return "";
+  const sorted = [...arr].sort((a, b) => {
+    const ta = String(a?.updated_at || a?.last_updated || a?.created_at || "");
+    const tb = String(b?.updated_at || b?.last_updated || b?.created_at || "");
+    return tb.localeCompare(ta);
+  });
+  return sorted[0]?.project_id || arr[0]?.project_id || "";
+}
+
+function renderL2SyncNotice(missingProjectId) {
+  if (typeof document === "undefined") return;
+  let el = document.getElementById("l2-sync-notice");
+  if (!missingProjectId) {
+    if (el) el.remove();
+    return;
+  }
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "l2-sync-notice";
+    el.className = "gov-alert";
+    el.style.cssText = "margin:8px 16px 0; padding:8px 12px; font-size:12px;";
+    const host = document.querySelector(".main-layout") || document.body;
+    if (host && host.parentNode && host !== document.body) {
+      host.parentNode.insertBefore(el, host);
+    } else if (host && host.insertBefore) {
+      host.insertBefore(el, host.firstChild || null);
+    }
+  }
+  el.textContent = `当前在工作台选中的项目「${missingProjectId}」尚未送入制作排程，请先在「01 策划构思」完成定稿并点击「送入制作」。`;
+}
+
+function emitL2State(opts = {}) {
   if (!IN_STUDIO) return;
+  const userSelected = Boolean(opts.userSelected);
+  const fromStudio = Boolean(opts.fromStudio);
+  if (studioExpectedProjectId && studioExpectedProjectId !== currentProjectId && !userSelected) {
+    return;
+  }
   if (EXECUTION_ENTRY) {
-    notifyStudio("studio:l3-state", { project_id: sessionData?.project_id || currentProjectId });
+    notifyStudio("studio:l3-state", {
+      project_id: sessionData?.project_id || currentProjectId,
+      user_selected: userSelected,
+      from_studio: fromStudio,
+    });
     return;
   }
   const s = sessionData;
@@ -223,6 +537,8 @@ function emitL2State() {
     pending_gates: waitingTasks + projGate,
     change_requests_count: (s?.change_requests || []).length,
     projects_count: projectsMeta.length,
+    user_selected: userSelected,
+    from_studio: fromStudio,
   });
 }
 
@@ -281,13 +597,61 @@ async function waitControlJob(projectId, jobOrId, { timeoutMs = 10 * 60 * 1000, 
   }
 }
 
-async function runExecutionDispatch(payload = {}) {
-  const job = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/execution/dispatch`, payload);
-  // New contract: 202 + job_id. Fall back transparently for an older synchronous server (200 + dispatched_groups).
-  if (job && job.job_id && job.status) {
-    return await waitControlJob(currentProjectId, job);
+async function runExclusiveControlJob(url, payload = {}, fallbackSyncUrl = null) {
+  const pid = currentProjectId;
+  const setActive = (jobId, action) => {
+    activeControlJob = { project_id: pid, job_id: jobId, action: action || "control", status: "RUNNING" };
+    controlJobAttachToken += 1;
+    syncControlActionButtons();
+    try { renderSideGates(); } catch {}
+  };
+  const clearActive = () => {
+    if (activeControlJob && activeControlJob.project_id === pid) {
+      activeControlJob = null;
+    }
+    syncControlActionButtons();
+  };
+  try {
+    const job = await apiPost(url, payload);
+    // New contract: 202 + job_id. Fall back transparently for an older synchronous server.
+    if (job && job.job_id && job.status) {
+      setActive(job.job_id, job.action || "control");
+      try {
+        return await waitControlJob(pid, job);
+      } finally {
+        clearActive();
+      }
+    }
+    return job || {};
+  } catch (err) {
+    if (
+      err &&
+      err.status === 409 &&
+      err.data?.error_code === "ERR_JOB_CONFLICT" &&
+      err.data?.details?.active_job_id
+    ) {
+      const actJobId = err.data.details.active_job_id;
+      const actName = err.data.details.active_action || "control";
+      showToast(`检测到已有进行中的后台控制任务（${actName}），已自动接入等待完成…`);
+      setActive(actJobId, actName);
+      try {
+        return await waitControlJob(pid, actJobId);
+      } finally {
+        clearActive();
+      }
+    }
+    if (fallbackSyncUrl && err && err.status === 404) {
+      return await apiPost(fallbackSyncUrl, payload);
+    }
+    throw err;
   }
-  return job || {};
+}
+
+async function runExecutionDispatch(payload = {}) {
+  return await runExclusiveControlJob(
+    `/api/projects/${encodeURIComponent(currentProjectId)}/execution/dispatch`,
+    payload
+  );
 }
 
 async function studioPost(url, payload = {}) {
@@ -318,17 +682,23 @@ async function bootstrap() {
   if (IN_STUDIO) document.body.classList.add("in-studio");
   bindStaticEvents();
   await Promise.all([refreshProjectsList(), loadEnginePlugins()]);
+  const urlPid = new URLSearchParams(window.location.search).get("project") || "";
+  const storedPid = safeReadStorage(STUDIO_PROJECT_KEY);
+  const preferredPid = urlPid || storedPid;
   if (EXECUTION_ENTRY) {
     document.body.classList.add("execution-only");
     document.title = "产出验收 · 游策工作台";
     const bt = document.querySelector(".brand-title");
     if (bt) bt.textContent = "产出验收";
-    const target = new URLSearchParams(window.location.search).get("project");
-    if (target && projectsMeta.some(({ project_id }) => project_id === target)) {
-      currentProjectId = target;
-      document.getElementById("project-select").value = target;
-    } else if (projectsMeta.length > 0 && !currentProjectId) {
-      currentProjectId = projectsMeta[0].project_id;
+    if (preferredPid) {
+      currentProjectId = preferredPid;
+      studioExpectedProjectId = preferredPid;
+      const pSel = document.getElementById("project-select");
+      if (pSel && projectsMeta.some(({ project_id }) => project_id === preferredPid)) {
+        pSel.value = preferredPid;
+      }
+    } else if (!currentProjectId) {
+      currentProjectId = pickPreferredProjectId(projectsMeta, []);
     }
     const execToolsEl = document.getElementById("execution-tools");
     if (execToolsEl) {
@@ -340,17 +710,28 @@ async function bootstrap() {
       executionBoard.open(currentProjectId, null);
       executionChecks.sync(currentProjectId);
     }
-    emitL2State();
+    emitL2State({ userSelected: false, fromStudio: Boolean(urlPid) });
     return;
   }
   const execToolsEl = document.getElementById("execution-tools");
   if (execToolsEl) execToolsEl.hidden = true;
   const l2ModelsBtn = document.getElementById("btn-l2-models");
   if (l2ModelsBtn && !IN_STUDIO) l2ModelsBtn.classList.remove("hidden");
-  if (projectsMeta.length > 0 && !currentProjectId) {
-    currentProjectId = projectsMeta[0].project_id;
+  if (preferredPid && projectsMeta.some((p) => p.project_id === preferredPid)) {
+    currentProjectId = preferredPid;
+    studioExpectedProjectId = preferredPid;
+    renderL2SyncNotice("");
+  } else if (preferredPid) {
+    studioExpectedProjectId = preferredPid;
+    currentProjectId = "";
+    renderL2SyncNotice(preferredPid);
+  } else if (!currentProjectId) {
+    currentProjectId = pickPreferredProjectId(projectsMeta, []);
   }
+  restoreL2ViewPrefs();
   if (currentProjectId) {
+    const pSel = document.getElementById("project-select");
+    if (pSel) pSel.value = currentProjectId;
     await refreshSession();
     connectSSE(currentProjectId);
   }
@@ -421,12 +802,13 @@ async function refreshSession() {
   if (reqPid !== currentProjectId) return;
   // 非阻塞并行拉取契约/接缝/CCR/减重/运行态只读视图，兼容旧后端与单测桩
   const encPid = encodeURIComponent(reqPid);
-  const [acRes, srRes, l3CcrRes, rtRes, descRes] = await Promise.all([
+  const [acRes, srRes, l3CcrRes, rtRes, descRes, jobsRes] = await Promise.all([
     apiGet(`/api/projects/${encPid}/acceptance-contract`).catch(() => null),
     apiGet(`/api/projects/${encPid}/seam-receipts`).catch(() => null),
     apiGet(`/api/projects/${encPid}/execution/criteria-change-requests`).catch(() => null),
     apiGet(`/api/projects/${encPid}/runtime-status`).catch(() => null),
     apiGet(`/api/projects/${encPid}/descoping`).catch(() => null),
+    apiGet(`/api/projects/${encPid}/control-jobs`).catch(() => null),
   ]);
   if (reqPid !== currentProjectId) return;
   acceptanceContractData = acRes;
@@ -435,6 +817,18 @@ async function refreshSession() {
   l3CriteriaRequestsData = l3CriteriaMetaData ? (l3CriteriaMetaData.requests || {}) : null;
   runtimeStatusData = rtRes;
   descopingData = descRes;
+  const controlJobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : [];
+  const runningJob = controlJobs.find(
+    (j) => j && EXCLUSIVE_CONTROL_ACTIONS.has(j.action) && (j.status === "PENDING" || j.status === "RUNNING")
+  );
+  if (runningJob) {
+    if (!activeControlJob || activeControlJob.project_id !== reqPid || activeControlJob.job_id !== runningJob.job_id) {
+      attachActiveControlJob(reqPid, runningJob.job_id, runningJob.action);
+    }
+  } else if (activeControlJob && activeControlJob.project_id === reqPid && !autoRunBusy && !prepareG2Busy) {
+    activeControlJob = null;
+  }
+  syncControlActionButtons();
   if (sseEvents.length === 0 && sessSeq > 0) {
     const evResp = await apiGet(`/api/projects/${encPid}/events?since_seq=${Math.max(0, sessSeq - 80)}`).catch(() => null);
     if (reqPid === currentProjectId && evResp && Array.isArray(evResp.events)) {
@@ -442,10 +836,36 @@ async function refreshSession() {
       if (sseEvents.length) sseLastSeq = Math.max(sseLastSeq, Number(sseEvents[sseEvents.length - 1].seq || 0));
     }
   }
+  const pubApproval = executionOverview?.plan?.published_plan?.acceptance?.acceptance_basis?.scenario_approval;
   if (pendingScenarioApproval && pendingScenarioApproval.project_id === reqPid) {
-    const pubApproval = executionOverview?.plan?.published_plan?.acceptance?.acceptance_basis?.scenario_approval;
     if (pubApproval && pubApproval.manifest_sha256 === pendingScenarioApproval.manifest_sha256 && !acceptanceContractData?.g2_reapproval_required) {
       pendingScenarioApproval = null;
+    }
+  }
+  if (!runningJob && (!pendingScenarioApproval || pendingScenarioApproval.project_id !== reqPid)) {
+    const lastDispJob = controlJobs.find(
+      (j) => j && j.status === "SUCCEEDED" && (j.action === "dispatch" || j.action === "step")
+    );
+    if (lastDispJob) {
+      const disp = lastDispJob.action === "step" ? (lastDispJob.result?.dispatched || {}) : (lastDispJob.result || {});
+      const alreadyApprovedAfter = Boolean(
+        pubApproval &&
+        !acceptanceContractData?.g2_reapproval_required &&
+        (
+          (disp.manifest_sha256 && pubApproval.manifest_sha256 === disp.manifest_sha256) ||
+          (pubApproval.approved_at && lastDispJob.finished_at && String(pubApproval.approved_at) >= String(lastDispJob.finished_at))
+        )
+      );
+      const dispatchedCount = Object.keys(executionOverview?.dispatched || {}).length;
+      if (disp.scenario_approval_required && !alreadyApprovedAfter && (dispatchedCount === 0 || acceptanceContractData?.g2_reapproval_required)) {
+        pendingScenarioApproval = {
+          project_id: reqPid,
+          manifest_sha256: disp.manifest_sha256 || "",
+          scenario_files: disp.scenario_files || {},
+          dispatch_blockers: disp.dispatch_blockers || {},
+          scenario_authoring_errors: disp.scenario_authoring_errors || [],
+        };
+      }
     }
   }
   // /topology 响应新增的兄弟键 planning（status/planning/can_generate/backfill_mode/error…）同步到前端状态；
@@ -2853,20 +3273,23 @@ function renderSideGates() {
     const pend = pendingScenarioApproval && pendingScenarioApproval.project_id === currentProjectId ? pendingScenarioApproval : null;
     const scFiles = pend?.scenario_files ? Object.entries(pend.scenario_files) : [];
     const manifestSha = pend?.manifest_sha256 || "";
-    const blockers = Array.isArray(pend?.dispatch_blockers) ? pend.dispatch_blockers : [];
+    const blockers = normalizeDispatchBlockers(pend?.dispatch_blockers, pend?.scenario_authoring_errors);
+    const activeJobForProj = activeControlJob && activeControlJob.project_id === currentProjectId ? activeControlJob : null;
+    const jobBusy = Boolean(prepareG2Busy || activeJobForProj);
     html += `
       <div class="gate-card">
         <h4>G2 · 验收场景审批与冻结</h4>
         <div style="color:var(--text-sub)">${acceptanceContractData?.g2_reapproval_required ? "契约已升版/迁移，需重新确认并冻结当前验收场景后才可派发。" : "正式派发前需人类导演确认并冻结已编写的验收场景文件。"}</div>
+        ${activeJobForProj ? `<div class="gov-note" style="margin-top:4px">后台任务运行中：<code>${esc(activeJobForProj.action)}</code>（${esc(String(activeJobForProj.job_id || "").slice(0, 8))}…），完成后会自动更新状态。</div>` : ""}
         ${manifestSha ? `<div class="gov-note" style="margin-top:4px">场景清单摘要：<code title="${esc(manifestSha)}">${esc(manifestSha.slice(0, 16))}…</code>（${scFiles.length} 份文件）</div>` : ""}
         ${scFiles.length ? `<ul class="gov-list">${scFiles.slice(0, 8).map(([fp, sha]) => `<li><code>${esc(fp)}</code> · ${esc(String(sha).slice(0, 10))}</li>`).join("")}${scFiles.length > 8 ? `<li>…共 ${scFiles.length} 份</li>` : ""}</ul>` : ""}
-        ${blockers.length ? `<div class="gov-alert">当前派发阻断：${esc(blockers.map((b) => typeof b === "string" ? b : (b.reason || JSON.stringify(b))).join("；"))}</div>` : ""}
+        ${blockers.length ? `<div class="gov-alert"><strong>当前派发阻断（${blockers.length}）：</strong><ul class="gov-list" style="margin-top:4px">${blockers.map((b) => `<li>${esc(b)}</li>`).join("")}</ul></div>` : ""}
         <div class="form-row"><label>批准人（actor）</label><input id="g2-sc-actor" value="human_director" /></div>
         <div class="form-row"><label>审批备注</label><input id="g2-sc-note" placeholder="已核对场景覆盖核心玩法与终局判定" /></div>
         <div class="btn-row">
           ${manifestSha
-            ? `<button class="primary-btn" onclick="submitG2ApproveScenarios('${esc(manifestSha)}')">✦ 批准并冻结验收场景</button>`
-            : `<button class="primary-btn" onclick="prepareG2Scenarios()">准备待审批场景清单</button>`}
+            ? `<button class="primary-btn" onclick="submitG2ApproveScenarios('${esc(manifestSha)}')" ${jobBusy ? "disabled" : ""}>✦ 批准并冻结验收场景</button>`
+            : `<button class="primary-btn" onclick="prepareG2Scenarios()" ${jobBusy ? "disabled" : ""}>${jobBusy ? "后台场景编写中，请稍候…" : "准备待审批场景清单"}</button>`}
         </div>
       </div>`;
   }
@@ -3209,25 +3632,30 @@ window.submitG1 = async () => {
 };
 
 window.prepareG2Scenarios = async () => {
+  if (prepareG2Busy || !currentProjectId) return;
+  prepareG2Busy = true;
+  syncControlActionButtons();
+  try { renderSideGates(); } catch {}
   try {
     const res = await runExecutionDispatch({});
-    if (res && (res.scenario_approval_required || res.manifest_sha256)) {
-      pendingScenarioApproval = {
-        project_id: currentProjectId,
-        manifest_sha256: res.manifest_sha256 || "",
-        scenario_files: res.scenario_files || {},
-        dispatch_blockers: res.dispatch_blockers || [],
-      };
-      showToast("已计算最新待审批验收场景清单，请核对后批准冻结。");
-    } else if (res?.dispatched_groups?.length) {
-      pendingScenarioApproval = null;
-      showToast(`已派发制作组：${res.dispatched_groups.join("、")}`);
-    } else {
-      showToast("未发现待审批的新场景清单。");
+    const blockers = applyDispatchOutcomeToG2State(currentProjectId, res, {
+      switchToGates: false,
+      toastOnResult: true,
+    });
+    if (!(res && (res.scenario_approval_required || res.manifest_sha256)) && !(res?.dispatched_groups?.length)) {
+      if (blockers.length) {
+        showToast(`准备场景清单受阻：${blockers[0]}`, "error");
+      } else {
+        showToast("未发现待审批的新场景清单。");
+      }
     }
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");
+  } finally {
+    prepareG2Busy = false;
+    syncControlActionButtons();
+    try { renderSideGates(); } catch {}
   }
 };
 
@@ -3655,6 +4083,7 @@ function bindStaticEvents() {
       } else {
         executionBoard.close();
       }
+      saveL2ViewPrefs();
     });
   });
 
@@ -3663,6 +4092,7 @@ function bindStaticEvents() {
       const target = btn.getAttribute("data-side");
       document.querySelectorAll(".side-tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
       document.querySelectorAll(".side-content").forEach((c) => c.classList.toggle("active", c.id === `side-${target}`));
+      saveL2ViewPrefs();
     });
   });
 
@@ -3679,6 +4109,7 @@ function bindStaticEvents() {
       const view = btn.getAttribute("data-dag-view");
       dagViewMode = view === "swimlane" ? "swimlane" : "architecture";
       document.querySelectorAll(".dag-view-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      saveL2ViewPrefs();
       renderDagView();
     });
   });
@@ -3689,6 +4120,9 @@ function bindStaticEvents() {
 
   document.getElementById("project-select").addEventListener("change", async (e) => {
     currentProjectId = e.target.value;
+    studioExpectedProjectId = "";
+    safeWriteStorage(STUDIO_PROJECT_KEY, currentProjectId);
+    renderL2SyncNotice("");
     archPlanActivateProject(currentProjectId); // 立即停掉旧项目的规划轮询并清空 planning/error
     selectedGroupId = null;
     topologyMeta = null;
@@ -3700,13 +4134,18 @@ function bindStaticEvents() {
     sseEvents = [];
     sseLastSeq = 0;
     pendingScenarioApproval = null;
+    activeControlJob = null;
+    controlJobAttachToken += 1;
+    prepareG2Busy = false;
     acceptanceContractData = null;
     seamReceiptsData = null;
     l3CriteriaRequestsData = null;
     l3CriteriaMetaData = null;
     runtimeStatusData = null;
     descopingData = null;
+    syncControlActionButtons();
     await refreshSession();
+    emitL2State({ userSelected: true });
     connectSSE(currentProjectId);
   });
 
@@ -3715,13 +4154,21 @@ function bindStaticEvents() {
       const handoffDir = document.getElementById("fixture-select").value;
       const res = await apiPost("/api/projects/load", { handoff_dir: handoffDir });
       currentProjectId = res.session.project_id;
+      studioExpectedProjectId = "";
+      safeWriteStorage(STUDIO_PROJECT_KEY, currentProjectId);
+      renderL2SyncNotice("");
       archPlanActivateProject(currentProjectId);
       sseEvents = [];
       sseLastSeq = 0;
       pendingScenarioApproval = null;
+      activeControlJob = null;
+      controlJobAttachToken += 1;
+      prepareG2Busy = false;
+      syncControlActionButtons();
       showToast(`加载成功 (${res.load_mode})：${res.session.spec_version}`);
       await refreshProjectsList();
       await refreshSession();
+      emitL2State({ userSelected: true });
       connectSSE(currentProjectId);
     } catch (err) {
       showToast(err.message, "error");
@@ -3742,13 +4189,21 @@ function bindStaticEvents() {
       if (!window.confirm(`确认以全新项目重置 ${v1.label || v1.path}？此操作将清空当前项目运行进度。`)) return;
       const res = await apiPost("/api/projects/load", { handoff_dir: v1.path, force_new_project: true });
       currentProjectId = res.session.project_id;
+      studioExpectedProjectId = "";
+      safeWriteStorage(STUDIO_PROJECT_KEY, currentProjectId);
+      renderL2SyncNotice("");
       archPlanActivateProject(currentProjectId);
       sseEvents = [];
       sseLastSeq = 0;
       pendingScenarioApproval = null;
+      activeControlJob = null;
+      controlJobAttachToken += 1;
+      prepareG2Busy = false;
+      syncControlActionButtons();
       showToast("已全新初始化 v1.0.0");
       await refreshProjectsList();
       await refreshSession();
+      emitL2State({ userSelected: true });
       connectSSE(currentProjectId);
     } catch (err) {
       showToast(err.message, "error");
@@ -3756,24 +4211,19 @@ function bindStaticEvents() {
   });
 
   async function runAsyncStep() {
-    try {
-      const job = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control-jobs/step`, {});
-      if (job && job.job_id && job.status) {
-        return await waitControlJob(currentProjectId, job);
-      }
-      return job || {};
-    } catch (err) {
-      if (err && err.status === 404) {
-        return await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/step`, {});
-      }
-      throw err;
-    }
+    return await runExclusiveControlJob(
+      `/api/projects/${encodeURIComponent(currentProjectId)}/control-jobs/step`,
+      {},
+      `/api/projects/${encodeURIComponent(currentProjectId)}/control/step`
+    );
   }
 
   document.getElementById("btn-auto-run").addEventListener("click", async () => {
-    if (autoRunBusy || !currentProjectId) return;
-    const btnEl = document.getElementById("btn-auto-run");
-    const origText = btnEl ? btnEl.textContent : "开始制作";
+    if (autoRunBusy || prepareG2Busy || !currentProjectId) return;
+    if (activeControlJob && activeControlJob.project_id === currentProjectId) {
+      showToast(`后台任务 ${activeControlJob.action} 正在运行，请等待完成…`);
+      return;
+    }
     try {
       if (sessionData?.project_state === "AWAITING_TECH_CONFIRM") {
         document.querySelector('[data-side="gates"]')?.click();
@@ -3791,63 +4241,37 @@ function bindStaticEvents() {
         return;
       }
       autoRunBusy = true;
-      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "推进中…"; }
+      syncControlActionButtons();
       if (sessionData?.project_state === "PAUSED") {
         await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/resume`, {});
       }
       const res = await runAsyncStep();
       const disp = res.dispatched || res || {};
-      const groups = disp.dispatched_groups || [];
       const recv = (res.synced && res.synced.received_deliveries) || [];
+      const blockers = normalizeDispatchBlockers(disp.dispatch_blockers, disp.scenario_authoring_errors);
       if (disp.scenario_approval_required) {
-        pendingScenarioApproval = {
-          project_id: currentProjectId,
-          manifest_sha256: disp.manifest_sha256 || "",
-          scenario_files: disp.scenario_files || {},
-          dispatch_blockers: disp.dispatch_blockers || [],
-        };
-        document.querySelector('[data-side="gates"]')?.click();
-        showToast("验收场景已就绪，请在右侧 G2 审批并冻结场景后再继续派发！");
-      } else if (disp.pilot_gate && disp.pilot_gate.blocked) {
-        showToast(`垂直切片闸门阻断：${disp.pilot_gate.reason || "请先完成试点切片模块"}`, "error");
-      } else if (Array.isArray(disp.scenario_authoring_errors) && disp.scenario_authoring_errors.length) {
-        showToast(`场景编写异常：${disp.scenario_authoring_errors.map((e) => e.message || e).join("；")}`, "error");
-      } else if (Array.isArray(disp.dispatch_errors) && disp.dispatch_errors.length) {
-        showToast(`派发失败：${disp.dispatch_errors.map((e) => e.message || e.group_id || e).join("；")}`, "error");
-      } else if (groups.length) {
-        showToast(`已派发制作组至产出验收层：${groups.join("、")}`);
-      } else if (recv.length) {
-        showToast(`已接收第三层交付包：${recv.join("、")}`);
-        document.querySelector('[data-side="gates"]')?.click();
-      } else if (Array.isArray(disp.dispatch_blockers) && disp.dispatch_blockers.length) {
-        showToast(`当前无可派发组：${disp.dispatch_blockers.map((b) => typeof b === "string" ? b : (b.reason || b.group_id || JSON.stringify(b))).join("；")}`);
+        applyDispatchOutcomeToG2State(currentProjectId, disp, { switchToGates: true, toastOnResult: true });
       } else {
-        showToast("已同步编排与执行状态");
+        presentDispatchResult(disp, blockers, { recv, allowGenericSync: true });
       }
       await refreshSession();
     } catch (err) {
       showToast(err.message, "error");
     } finally {
       autoRunBusy = false;
-      if (btnEl) { btnEl.disabled = false; btnEl.textContent = origText; }
+      syncControlActionButtons();
     }
   });
 
   document.getElementById("btn-run-wave").addEventListener("click", async () => {
     try {
       const res = await runExecutionDispatch({});
-      if (res && res.scenario_approval_required) {
-        pendingScenarioApproval = {
-          project_id: currentProjectId,
-          manifest_sha256: res.manifest_sha256 || "",
-          scenario_files: res.scenario_files || {},
-          dispatch_blockers: res.dispatch_blockers || [],
-        };
-        document.querySelector('[data-side="gates"]')?.click();
-        showToast("需先在右侧批准并冻结 G2 验收场景");
-      } else {
-        const groups = res.dispatched_groups || [];
-        showToast(groups.length ? `已启动制作分组：${groups.join("、")}` : "当前没有可启动的制作分组");
+      const blockers = applyDispatchOutcomeToG2State(currentProjectId, res, {
+        switchToGates: Boolean(res && res.scenario_approval_required),
+        toastOnResult: Boolean(res && res.scenario_approval_required),
+      });
+      if (!(res && res.scenario_approval_required)) {
+        presentDispatchResult(res, blockers, { allowGenericSync: false });
       }
       await refreshSession();
     } catch (err) {
@@ -4046,32 +4470,52 @@ function bindStaticEvents() {
       const msg = ev.data || {};
       if (msg.type === "studio:select-project") {
         try {
+          if (!msg.project_id) return;
+          studioExpectedProjectId = msg.project_id;
           await refreshProjectsList();
-          if (msg.project_id && projectsMeta.some((p) => p.project_id === msg.project_id)) {
+          if (EXECUTION_ENTRY) {
             currentProjectId = msg.project_id;
-            archPlanActivateProject(currentProjectId);
             const pSel = document.getElementById("project-select");
-            if (pSel) pSel.value = currentProjectId;
-            selectedGroupId = null;
-            topologyMeta = null;
-            topologyModel = null;
-            loadedTopologyProjectId = null;
-            evidenceProjectId = null;
-            evidenceStateKey = null;
-            qaEvidence = null;
-            sseEvents = [];
-            sseLastSeq = 0;
-            pendingScenarioApproval = null;
-            acceptanceContractData = null;
-            seamReceiptsData = null;
-            l3CriteriaRequestsData = null;
-            l3CriteriaMetaData = null;
-            runtimeStatusData = null;
-            descopingData = null;
-          }
-          if (currentProjectId) {
-            await refreshSession();
-            connectSSE(currentProjectId);
+            if (pSel && projectsMeta.some((p) => p.project_id === msg.project_id)) {
+              pSel.value = currentProjectId;
+            }
+            executionBoard.open(currentProjectId, null);
+            executionChecks.sync(currentProjectId);
+            emitL2State({ userSelected: false, fromStudio: true });
+          } else if (projectsMeta.some((p) => p.project_id === msg.project_id)) {
+            renderL2SyncNotice("");
+            if (currentProjectId === msg.project_id && sessionData?.project_id === msg.project_id) {
+              await refreshSession();
+            } else {
+              currentProjectId = msg.project_id;
+              archPlanActivateProject(currentProjectId);
+              const pSel = document.getElementById("project-select");
+              if (pSel) pSel.value = currentProjectId;
+              selectedGroupId = null;
+              topologyMeta = null;
+              topologyModel = null;
+              loadedTopologyProjectId = null;
+              evidenceProjectId = null;
+              evidenceStateKey = null;
+              qaEvidence = null;
+              sseEvents = [];
+              sseLastSeq = 0;
+              pendingScenarioApproval = null;
+              activeControlJob = null;
+              controlJobAttachToken += 1;
+              prepareG2Busy = false;
+              acceptanceContractData = null;
+              seamReceiptsData = null;
+              l3CriteriaRequestsData = null;
+              l3CriteriaMetaData = null;
+              runtimeStatusData = null;
+              descopingData = null;
+              syncControlActionButtons();
+              await refreshSession();
+              connectSSE(currentProjectId);
+            }
+          } else {
+            renderL2SyncNotice(msg.project_id);
           }
         } catch (err) {
           showToast(err.message, "error");
