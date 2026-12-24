@@ -16,6 +16,7 @@ import yaml
 
 from .context import task_owned_contract_symbols
 from .hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from .process_runner import run_configured_command
 from .seam_governance import SEAM_SCENARIO_SCHEMA_VERSION, SeamScenarioSpec
 from .scenario_policy import (
     SCENARIO_BUNDLE_SCHEMA,
@@ -1428,14 +1429,9 @@ def _run_via_external_harness(
                     run_env = dict(os.environ)
                     run_env["npm_config_loglevel"] = "silent"
                     run_env.setdefault("npm_config_update_notifier", "false")
-                proc = subprocess.run(
+                proc = run_configured_command(
                     cmd,
-                    shell=True,
-                    cwd=str(run_cwd),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
+                    cwd=run_cwd,
                     timeout=timeout_sec,
                     env=run_env,
                 )
@@ -2048,14 +2044,9 @@ def run_seam_scenarios_replay(
                     run_cwd = workdir / "game"
             sc_errors: List[str] = []
             try:
-                proc = subprocess.run(
+                proc = run_configured_command(
                     cmd,
-                    cwd=str(run_cwd),
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
+                    cwd=run_cwd,
                     timeout=timeout_sec,
                 )
             except subprocess.TimeoutExpired:

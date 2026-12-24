@@ -7,15 +7,16 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
-from orchestrator.acceptance_compiler import compile_acceptance_contract
-from orchestrator.acceptance_migration import diff_v2_vs_v3_clauses
 from orchestrator.fault_localizer import diagnose_failure
 from orchestrator.server import OrchestratorHTTPServer
+from se_contracts.level2_qa import _coerce_verify_finding
+from se_contracts.protocol import CONTROL_ACTIONS, ROUTES_V2
 from se_contracts.schemas import (
     ApprovalSignature,
     ArtRequirements,
@@ -172,8 +173,24 @@ class _FakeEngine:
     def export_change_request_v2(self, pid: str, payload: dict):
         return {"change_request": {"schema_version": "change_request/v2", "project_id": pid, **payload}}
 
-    def migrate_acceptance_basis_v2_to_v3(self, pid: str, *, actor: str = "human_director", note: str = ""):
-        return {"project_id": pid, "schema_version": "acceptance-basis/v3", "actor": actor, "note": note, "requires_g2_reapproval": True}
+    def criteria_change_requests(self, pid: str):
+        return {}
+
+    def get_criteria_change_governance_summary(self, pid: str):
+        return {
+            "fidelity_summary": {
+                "total_requests": 0,
+                "pending_requests": 0,
+                "approved_requests": 0,
+                "auto_approved_requests": 0,
+                "withdrawn_requests": 0,
+                "rejected_requests": 0,
+                "resolved_requests": 0,
+                "change_log_count": 0,
+            },
+            "change_log": [],
+            "acceptance_contract_revision": 1,
+        }
 
 
 class TestA2LocalizerAndMigration(unittest.TestCase):
@@ -240,22 +257,24 @@ class TestA2LocalizerAndMigration(unittest.TestCase):
         self.assertEqual(d_low["attribution_confidence"], "LOW")
         self.assertEqual(d_low["recommended_action"], "HUMAN_TRIAGE")
 
-    def test_v2_to_v3_clause_diff_migration(self):
-        bundle, session, e1_state = _fixture()
-        contract = compile_acceptance_contract(session, bundle, e1_state["plan"]["groups"])
+    def test_protocol_routes_and_verify_finding_coercion(self):
+        self.assertIn("ccr_decision", ROUTES_V2["orchestrator"])
+        self.assertIn("criteria_change_request", ROUTES_V2["execution"])
+        self.assertIn("ADOPT_CONTRACT_REVISION", CONTROL_ACTIONS)
 
-        old_basis = {
-            "schema_version": "acceptance-basis/v2",
-            "task_acceptance": {
-                "SYS-001": ["[SYS-001-AC1][TARGET range=80ms~150ms target<=120ms] 延迟"],
-                "SYS-002": ["[SYS-002-AC1][HARD] 触发 EVT_B"],
-            },
-        }
-        diff = diff_v2_vs_v3_clauses(old_basis, contract)
-        self.assertTrue(diff["requires_g2_reapproval"])
-        self.assertIn("SYS-001", diff["dirty_tasks"])
-        self.assertIn("SYS-002", diff["inheritable_tasks"])
-        self.assertTrue(len(diff["dirty_seams"]) >= 2)
+        f_ok = _coerce_verify_finding(
+            {"ac_id": "AC1", "result": "FAIL", "defect_type": "IMPLEMENTATION", "failure_category": "UI_OCCLUSION", "failing_symbol_or_path": "game/src/hud.js"},
+            "AC1",
+        )
+        self.assertEqual(f_ok.failure_category, "UI_OCCLUSION")
+        self.assertEqual(f_ok.failing_symbol_or_path, "game/src/hud.js")
+
+        f_bad = _coerce_verify_finding(
+            {"ac_id": "AC1", "result": "FAIL", "failure_category": "NOT_A_CATEGORY", "failing_symbol_or_path": "free text prose here"},
+            "AC1",
+        )
+        self.assertIsNone(f_bad.failure_category)
+        self.assertIsNone(f_bad.failing_symbol_or_path)
 
     def test_a2_http_routes(self):
         with TemporaryDirectory() as td:
@@ -277,14 +296,28 @@ class TestA2LocalizerAndMigration(unittest.TestCase):
                 )
                 with urllib.request.urlopen(req, timeout=5) as r:
                     self.assertEqual(json.loads(r.read())["change_request"]["schema_version"], "change_request/v2")
-                req2 = urllib.request.Request(
-                    f"{base}/api/projects/demo-a2/acceptance-contract/migrate-v3",
-                    data=json.dumps({"actor": "lead", "note": "upgrade"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req2, timeout=5) as r:
-                    self.assertTrue(json.loads(r.read())["requires_g2_reapproval"])
+                # All removed parallel CCR & v2->v3 migration routes must return 404.
+                for method, path, body in (
+                    ("GET", "/api/projects/demo-a2/ccrs", None),
+                    ("POST", "/api/projects/demo-a2/ccrs", {"reason": "removed"}),
+                    ("POST", "/api/projects/demo-a2/ccrs/CCR-1/decision", {"approve": True}),
+                    ("POST", "/api/projects/demo-a2/acceptance-contract/changes/c1/revoke", {"actor": "director"}),
+                    ("POST", "/api/projects/demo-a2/acceptance-contract/migrate-v3", {"actor": "lead"}),
+                ):
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    headers = {"Content-Type": "application/json"} if data is not None else {}
+                    bad_req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(bad_req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 404, f"{method} {path} should return 404")
+                    ctx.exception.close()
+                with urllib.request.urlopen(f"{base}/api/projects/demo-a2/execution/criteria-change-requests", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    payload = json.loads(r.read())
+                    self.assertIn("requests", payload)
+                    self.assertIn("fidelity_summary", payload)
+                    self.assertIn("change_log", payload)
+                    self.assertEqual(payload["acceptance_contract_revision"], 1)
             finally:
                 server.shutdown()
                 server.server_close()

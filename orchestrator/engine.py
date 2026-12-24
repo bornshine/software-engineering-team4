@@ -785,8 +785,8 @@ class OrchestratorEngine:
         for cb in list(self._sse_listeners):
             try:
                 cb(ev)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("SSE listener callback failed [event=%s]: %s", event_type, exc)
         return ev
 
     def _record_runtime_error(self, project_id: str, source: str, exc: BaseException) -> None:
@@ -983,9 +983,7 @@ class OrchestratorEngine:
             "paused_by_control": False,
         }
         if contract is not None:
-            contract_dump = contract.model_dump(mode="json")
-            state["seam_acceptance_contract"] = contract_dump
-            state["acceptance_contract"] = contract_dump
+            state["acceptance_contract"] = contract.model_dump(mode="json")
         if isinstance(plan.get("published_plan"), dict):
             basis_now = ((plan["published_plan"].get("acceptance") or {}).get("acceptance_basis")) or {}
             if basis_now.get("schema_version"):
@@ -2098,7 +2096,7 @@ class OrchestratorEngine:
         _delta_verified_scopes: Optional[Dict[str, str]] = None
         _delta_seam_checkpoints: Optional[List[Dict[str, Any]]] = None
         _delta_seam_clauses: Optional[List[Dict[str, Any]]] = None
-        _raw_seam_contract = old_state.get("seam_acceptance_contract") or (
+        _raw_seam_contract = self._get_acceptance_contract_raw(old_state) or (
             (((old_state.get("plan") or {}).get("published_plan") or {}).get("acceptance") or {})
             .get("acceptance_basis", {})
             .get("seam_contract")
@@ -2811,9 +2809,6 @@ class OrchestratorEngine:
             "executable_xinteg_enabled": bool(block.get("executable_xinteg_enabled", False)),
             "max_seam_rework_attempts": max(1, int(block.get("max_seam_rework_attempts", 2))),
             "auto_reopen_high_confidence_only": bool(block.get("auto_reopen_high_confidence_only", False)),
-            "ccr_enabled": bool(block.get("ccr_enabled", False)),
-            "l3_substantive_failures_before_ccr": max(1, int(block.get("l3_substantive_failures_before_ccr", 2))),
-            "envelope_policy": dict(block.get("envelope_policy") or {}) if isinstance(block.get("envelope_policy"), dict) else {},
         }
 
     def prepare_seam_scenarios_for_project(
@@ -2874,9 +2869,7 @@ class OrchestratorEngine:
                     active_seam_scenarios=active,
                     contract_revision=max(latest_contract.contract_revision, contract_rev),
                 )
-            contract_dump = latest_contract.model_dump(mode="json")
-            state["seam_acceptance_contract"] = contract_dump
-            state["acceptance_contract"] = contract_dump
+            state["acceptance_contract"] = latest_contract.model_dump(mode="json")
             self._save_e1_e8_state(project_id, state)
             return {
                 "project_id": project_id,
@@ -2892,23 +2885,62 @@ class OrchestratorEngine:
             return str(basis["schema_version"])
         return str(state.get("basis_schema_version") or "acceptance-basis/v2")
 
-    def get_acceptance_contract(self, project_id: str) -> Dict[str, Any]:
-        """Read-only acceptance contract & governance summary (A2)."""
-        from .acceptance_governor import build_fidelity_summary
+    @staticmethod
+    def _build_criteria_fidelity_summary(e1_state: Dict[str, Any]) -> Dict[str, Any]:
+        """Summarize the single authoritative ``criteria_change_requests`` ledger."""
+        auth_reqs = e1_state.get("criteria_change_requests")
+        auth_values = [v for v in auth_reqs.values() if isinstance(v, dict)] if isinstance(auth_reqs, dict) else []
+        pending_requests = sum(
+            1 for v in auth_values if str(v.get("status") or "") in ("AWAITING_DECISION", "APPROVED_PENDING_SCENARIO_G2")
+        )
+        approved_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "APPROVED")
+        auto_approved_requests = sum(
+            1
+            for v in auth_values
+            if str(v.get("status") or "") == "APPROVED"
+            and (
+                str(v.get("approval_mode") or "").lower() == "auto"
+                or bool(v.get("auto_approver"))
+                or str((v.get("decision") or {}).get("approval_mode") or "").lower() == "auto"
+                or bool((v.get("decision") or {}).get("auto_approver"))
+            )
+        )
+        withdrawn_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "WITHDRAWN")
+        rejected_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "REJECTED")
+        resolved_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "RESOLVED")
+        published = ((e1_state.get("plan") or {}).get("published_plan") or {})
+        pub_contract = ((published.get("acceptance") or {}).get("acceptance_basis") or {}).get("acceptance_contract")
+        raw_change_log = pub_contract.get("change_log") if isinstance(pub_contract, dict) else None
+        change_log_count = len(raw_change_log) if isinstance(raw_change_log, (list, dict)) else 0
+        return {
+            "total_requests": len(auth_values),
+            "pending_requests": pending_requests,
+            "approved_requests": approved_requests,
+            "auto_approved_requests": auto_approved_requests,
+            "withdrawn_requests": withdrawn_requests,
+            "rejected_requests": rejected_requests,
+            "resolved_requests": resolved_requests,
+            "change_log_count": change_log_count,
+        }
 
+    def get_acceptance_contract(self, project_id: str) -> Dict[str, Any]:
+        """Read-only acceptance contract & seam governance summary."""
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
             state = self._load_e1_e8_state(session, bundle)
-            gov_cfg = self._acceptance_governance_config()
+            published = (state.get("plan") or {}).get("published_plan") or {}
+            basis = (published.get("acceptance") or {}).get("acceptance_basis") or {}
+            task_contract = basis.get("acceptance_contract") or state.get("acceptance_contract")
+            seam_contract = self._get_acceptance_contract_raw(state) or basis.get("seam_contract")
             return {
                 "project_id": project_id,
                 "spec_version": session.spec_version,
                 "basis_schema_version": self._effective_basis_schema_version(state),
-                "acceptance_contract": (state.get("seam_acceptance_contract") or state.get("acceptance_contract")),
-                "migration_diff_v2_v3": state.get("migration_diff_v2_v3"),
+                "acceptance_contract": task_contract or seam_contract,
+                "seam_contract": seam_contract,
                 "g2_reapproval_required": bool(state.get("g2_reapproval_required", False)),
-                "fidelity_summary": build_fidelity_summary(state, raw_policy=gov_cfg.get("envelope_policy")),
+                "fidelity_summary": self._build_criteria_fidelity_summary(state),
             }
 
     def get_seam_receipts(self, project_id: str) -> Dict[str, Any]:
@@ -2979,27 +3011,12 @@ class OrchestratorEngine:
             self.store.save_session(session)
             return {"change_request": cr.model_dump(mode="json")}
 
-    def migrate_acceptance_basis_v2_to_v3(
-        self,
-        project_id: str,
-        *,
-        actor: str = "human_director",
-        note: str = "",
-    ) -> Dict[str, Any]:
-        """Explicit operator-invoked ``v2 -> v3`` clause-diff migration (A2)."""
-        from .acceptance_migration import migrate_project_v2_to_v3
-
-        return migrate_project_v2_to_v3(self, project_id, actor=actor, note=note)
-
     def get_criteria_change_governance_summary(self, project_id: str) -> Dict[str, Any]:
         """Single authoritative CCR fidelity summary & published contract change_log."""
-        from .acceptance_governor import build_fidelity_summary
-
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
             state = self._load_e1_e8_state(session, bundle)
-            gov_cfg = self._acceptance_governance_config()
             published = (state.get("plan") or {}).get("published_plan") or {}
             pub_contract = ((published.get("acceptance") or {}).get("acceptance_basis") or {}).get("acceptance_contract")
             raw_log = pub_contract.get("change_log") if isinstance(pub_contract, dict) else None
@@ -3008,18 +3025,24 @@ class OrchestratorEngine:
             if isinstance(pub_contract, dict):
                 revision = pub_contract.get("revision") if pub_contract.get("revision") is not None else pub_contract.get("contract_revision")
             if revision is None:
-                compiled = state.get("seam_acceptance_contract") or state.get("acceptance_contract")
+                compiled = self._get_acceptance_contract_raw(state)
                 if isinstance(compiled, dict):
                     revision = compiled.get("contract_revision")
             return {
-                "fidelity_summary": build_fidelity_summary(state, raw_policy=gov_cfg.get("envelope_policy")),
+                "fidelity_summary": self._build_criteria_fidelity_summary(state),
                 "change_log": change_log,
                 "acceptance_contract_revision": revision,
             }
 
     @staticmethod
+    def _get_acceptance_contract_raw(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Single read entrypoint; falls back to legacy ``seam_acceptance_contract`` key on old state."""
+        raw = state.get("acceptance_contract") or state.get("seam_acceptance_contract")
+        return raw if isinstance(raw, dict) else None
+
+    @staticmethod
     def _load_acceptance_contract(state: Dict[str, Any]) -> Optional[AcceptanceContractV1]:
-        raw = (state.get("seam_acceptance_contract") or state.get("acceptance_contract"))
+        raw = OrchestratorEngine._get_acceptance_contract_raw(state)
         if not isinstance(raw, dict):
             return None
         try:
@@ -3296,13 +3319,12 @@ class OrchestratorEngine:
             try:
                 e1_data = json.loads(e1_path.read_text(encoding="utf-8"))
                 contract_raw = (
-                    e1_data.get("seam_acceptance_contract")
+                    self._get_acceptance_contract_raw(e1_data)
                     or (
                         (((e1_data.get("plan") or {}).get("published_plan") or {}).get("acceptance") or {})
                         .get("acceptance_basis", {})
                         .get("seam_contract")
                     )
-                    or e1_data.get("acceptance_contract")
                 )
             except Exception:
                 contract_raw = None
@@ -3432,9 +3454,7 @@ class OrchestratorEngine:
                     architecture=self._get_architecture(session.project_id, session.spec_version),
                     registered_numeric_probes=get_registered_numeric_probes(),
                 )
-                contract_dump = compiled.model_dump(mode="json")
-                state["seam_acceptance_contract"] = contract_dump
-                state["acceptance_contract"] = contract_dump
+                state["acceptance_contract"] = compiled.model_dump(mode="json")
             if seam and seam.get("contract_sha256") != compiled.contract_sha256():
                 raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_DRIFT", "无法按原接缝契约恢复检查点和运行器摘要。")
             seam = compiled.summary()
@@ -4192,8 +4212,13 @@ class OrchestratorEngine:
             try:
                 reject(project_id, spec_version, msg_or_id, reason)
                 return True
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "reject_incoming failed [project=%s event=%s]: %s",
+                    project_id,
+                    event_id,
+                    exc,
+                )
         request_fn = getattr(self.channel, "_request", None)
         mark_fn = getattr(self.channel, "_mark_acked", None)
         if callable(request_fn):
@@ -4207,14 +4232,20 @@ class OrchestratorEngine:
                     sequence = msg_or_id.get("sequence") if isinstance(msg_or_id, dict) else None
                     mark_fn(project_id, spec_version, event_id, sequence if type(sequence) is int else None)
                 return True
-            except Exception:
-                pass
-        try:
-            if isinstance(msg_or_id, dict):
-                self.channel.ack_incoming(project_id, spec_version, msg_or_id)
-                return True
-        except Exception:
-            pass
+            except Exception as exc:
+                logger.warning(
+                    "protocol/reject RPC failed [project=%s event=%s]: %s",
+                    project_id,
+                    event_id,
+                    exc,
+                )
+        # Fail-closed: never fall back to ack_incoming when rejection fails,
+        # otherwise a business-invalid L3 message would be silently dropped.
+        logger.warning(
+            "Unable to quarantine rejected L3 message [project=%s event=%s]; leaving un-acked",
+            project_id,
+            event_id,
+        )
         return False
 
     def sync_execution(self, project_id: str) -> Dict[str, Any]:
@@ -5591,8 +5622,8 @@ class OrchestratorEngine:
                 try:
                     self._emit(session, "L3_PROJECTION_ISSUE_DETECTED", payload={
                         "group_id": gid, "issue": deepcopy(issue), "key": key})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to emit L3_PROJECTION_ISSUE_DETECTED [group=%s]: %s", gid, exc)
             grant = (state.get("dispatched") or {}).get(gid)
             snap_group = snap_groups.get(gid) if isinstance(snap_groups, dict) else None
             if not isinstance(grant, dict) or not isinstance(snap_group, dict):
@@ -5610,8 +5641,8 @@ class OrchestratorEngine:
                 result["changed"] = True
                 try:
                     self._emit(session, "L3_PROJECTION_ESCALATED", payload=escalations[key])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to emit L3_PROJECTION_ESCALATED [group=%s]: %s", gid, exc)
                 continue
             artifacts_digest, task_ids = self._projection_artifacts_digest(snap_group)
             baseline = baselines.get(gid)
@@ -5712,8 +5743,8 @@ class OrchestratorEngine:
                 result["changed"] = True
                 try:
                     self._emit(session, "L3_PROJECTION_ESCALATED", payload=record)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to emit L3_PROJECTION_ESCALATED [group=%s]: %s", gid, exc)
                 continue
             if action is None:
                 continue
@@ -5730,8 +5761,8 @@ class OrchestratorEngine:
             result["changed"] = True
             try:
                 self._emit(session, "L3_PROJECTION_AUTO_RECOVERED", payload=record)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to emit L3_PROJECTION_AUTO_RECOVERED [group=%s]: %s", gid, exc)
         return result
 
     def _sync_l3_integration_qa_state(

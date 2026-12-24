@@ -240,8 +240,8 @@ class OrchestrationJobRunner:
                 if fp.stem not in mem:
                     try:
                         mem[fp.stem] = json.loads(fp.read_text(encoding="utf-8"))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Skipping corrupt job record %s: %s", fp.name, exc)
         items = sorted(mem.values(), key=lambda x: str(x.get("created_at", "")), reverse=True)
         return items[:limit]
 

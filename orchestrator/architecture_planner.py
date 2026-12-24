@@ -54,6 +54,7 @@ MAX_SUBSTEPS = 6
 MAX_ACCEPTANCE_FOCUS = 6
 MAX_LINKS = 80
 MAX_XINTEG = 12
+MAX_RECOMMENDED_MODULES = 8
 MAX_CHECKS = 10
 MAX_SYMBOLS = 8
 
@@ -1138,6 +1139,11 @@ def validate_and_normalize(
     # Keep only tasks whose module still exists (none dropped when module has tasks).
     modules, split_warnings = _split_oversized_modules(modules, tasks)
     warnings.extend(split_warnings)
+    if len(modules) > MAX_RECOMMENDED_MODULES:
+        warnings.append(
+            f"W_TOO_MANY_MODULES: 当前拆分出 {len(modules)} 个模块（建议 ≤{MAX_RECOMMENDED_MODULES}），"
+            "过多任务组会放大串联失败与限流风险，建议检查粒度"
+        )
     mod_by_id = {m["module_id"]: m for m in modules}
     task_modules = _task_module_map(tasks)
 

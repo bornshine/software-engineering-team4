@@ -13,13 +13,6 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
-from orchestrator.acceptance_governor import (
-    decide_ccr,
-    normalize_envelope_policy,
-    revoke_adjustment,
-    submit_ccr,
-)
-from orchestrator.acceptance_migration import diff_v2_vs_v3_clauses
 from orchestrator.architect_registry import ArchitectModelRegistry, CompositeOrchestratorRegistry
 from orchestrator.architecture_backfill import build_backfill_architecture
 from orchestrator.architecture_planner import normalize_arch_config, plan_architecture, validate_and_normalize
@@ -70,13 +63,6 @@ from se_contracts.schemas import (
     TaskRecord,
     TaskStatus,
     TechProfile,
-)
-from se_contracts.seam_governance import (
-    AcceptanceContractV1,
-    CriteriaChangeRequest,
-    TargetEnvelope,
-    TargetSpec,
-    TaskAcceptanceClause,
 )
 
 
@@ -153,46 +139,6 @@ def _mini_bundle(project_id: str = "audit-fix", spec_version: str = "v1.0.0", *,
     )
 
 
-def _mini_contract(project_id: str = "audit-fix", spec_version: str = "v1.0.0") -> AcceptanceContractV1:
-    return AcceptanceContractV1(
-        project_id=project_id,
-        spec_version=spec_version,
-        handoff_sha256="a" * 64,
-        contract_revision=1,
-        task_clauses=[
-            TaskAcceptanceClause(
-                clause_id="TC-SYS-001-AC1",
-                task_id="SYS-001",
-                source_req_id="SYS-001",
-                source_ac_id="SYS-001-AC1",
-                source_text="[SYS-001-AC1][TARGET range=80ms~150ms target<=100ms] 响应延迟",
-                observable_statement="响应延迟 <= 100ms",
-                strength="TARGET",
-                check_type="deterministic_script",
-                registered_check_id="AUD.DUCKING.LATENCY_MS",
-                target_spec=TargetSpec(
-                    direction="upper_bound",
-                    initial_target=100.0,
-                    active_threshold=100.0,
-                    unit="ms",
-                    auto_adjustable=True,
-                    authorized_envelope=TargetEnvelope(min=80.0, max=150.0, raw="80ms~150ms"),
-                ),
-            ),
-            TaskAcceptanceClause(
-                clause_id="TC-SYS-001-AC2",
-                task_id="SYS-001",
-                source_req_id="SYS-001",
-                source_ac_id="SYS-001-AC2",
-                source_text="[SYS-001-AC2][HARD] 触发 EVT_DOOR",
-                observable_statement="触发 EVT_DOOR",
-                strength="HARD",
-                check_type="deterministic_script",
-            ),
-        ],
-    )
-
-
 def _mini_session(project_id: str = "audit-fix", spec_version: str = "v1.0.0") -> SessionState:
     return SessionState(
         project_id=project_id,
@@ -233,117 +179,6 @@ def _mini_session(project_id: str = "audit-fix", spec_version: str = "v1.0.0") -
             ),
         },
     )
-
-
-class TestGovernorAndMigrationFixes(unittest.TestCase):
-    def test_decide_ccr_blocks_envelope_bypass_terminal_reuse_and_tracks_concurrent_locks(self):
-        policy = {
-            "enabled": True,
-            "shadow_mode": False,
-            "max_target_step_ratio": 0.0,
-            "max_auto_adjustments_per_scope": 2,
-            "max_project_auto_adjustments": 4,
-        }
-        norm = normalize_envelope_policy(policy)
-        self.assertEqual(norm["max_target_step_ratio"], 0.0)
-
-        live_policy = {**policy, "max_target_step_ratio": 0.5}
-        contract = _mini_contract()
-        state: dict = {"seam_acceptance_contract": contract.model_dump(mode="json")}
-
-        ccr1 = CriteriaChangeRequest(
-            ccr_id="CCR-001", project_id="audit-fix", spec_version="v1.0.0",
-            scope_id="SYS-001", clause_id="TC-SYS-001-AC1",
-            change_type="IN_ENVELOPE_TARGET", proposed_threshold=120.0, reason="latency",
-        )
-        ccr2 = CriteriaChangeRequest(
-            ccr_id="CCR-002", project_id="audit-fix", spec_version="v1.0.0",
-            scope_id="SYS-001", clause_id="TC-SYS-001-AC1",
-            change_type="CLARIFY", reason="clarify wording",
-        )
-        submit_ccr(state, contract, ccr1, raw_policy=live_policy)
-        submit_ccr(state, contract, ccr2, raw_policy=live_policy)
-        self.assertEqual(state["ccr_governance"]["locked_scopes"].get("SYS-001"), "CCR-002")
-
-        # Attempting to inject out-of-envelope threshold=999.0 under auto policy must fail closed.
-        _, dec_bypass, adj_bypass = decide_ccr(
-            state, contract, "CCR-001", approve=True, new_threshold=999.0,
-            use_auto_policy=True, raw_policy=live_policy, b3_exit_gate_passed=True,
-        )
-        self.assertEqual(dec_bypass.outcome, "REQUIRES_HUMAN")
-        self.assertIsNone(adj_bypass)
-
-        # Approving CCR-002 keeps SYS-001 locked because CCR-001 is still pending.
-        updated, dec2, _ = decide_ccr(
-            state, contract, "CCR-002", approve=True, actor="human_director", raw_policy=live_policy
-        )
-        self.assertEqual(dec2.outcome, "HUMAN_APPROVED")
-        self.assertEqual(state["ccr_governance"]["locked_scopes"].get("SYS-001"), "CCR-001")
-        # Both persistence keys stay synchronized.
-        self.assertEqual(state["seam_acceptance_contract"]["contract_revision"], updated.contract_revision)
-        self.assertEqual(state["acceptance_contract"]["contract_revision"], updated.contract_revision)
-
-        # Re-deciding terminal CCR-002 raises ValueError.
-        with self.assertRaises(ValueError):
-            decide_ccr(state, updated, "CCR-002", approve=False, actor="human_director")
-
-        # Approving CCR-001 clears the lock.
-        updated2, _, adj1 = decide_ccr(
-            state, updated, "CCR-001", approve=True, actor="human_director",
-            new_threshold=120.0, raw_policy=live_policy,
-        )
-        self.assertNotIn("SYS-001", state["ccr_governance"]["locked_scopes"])
-        assert adj1 is not None
-        revoked, _ = revoke_adjustment(state, updated2, adj1.change_id, actor="human_director")
-        self.assertEqual(state["seam_acceptance_contract"]["contract_revision"], revoked.contract_revision)
-        self.assertEqual(state["acceptance_contract"]["contract_revision"], revoked.contract_revision)
-
-    def test_equivalent_measurement_auto_approval_increments_clause_adjustment_count(self):
-        policy = {"enabled": True, "shadow_mode": False, "max_auto_adjustments_per_scope": 2, "max_project_auto_adjustments": 4}
-        contract = _mini_contract()
-        state: dict = {}
-        ccr = CriteriaChangeRequest(
-            ccr_id="CCR-EQ", project_id="audit-fix", spec_version="v1.0.0",
-            scope_id="SYS-001", clause_id="TC-SYS-001-AC1",
-            change_type="EQUIVALENT_MEASUREMENT", alias_id="ALIAS_OK", reason="equiv",
-        )
-        alias_table = {
-            "ALIAS_OK": {
-                "human_approved": True,
-                "version": "1",
-                "preserves_coverage": True,
-                "approved_by": "owner",
-                "clause_id": "TC-SYS-001-AC1",
-            }
-        }
-        submit_ccr(state, contract, ccr, raw_policy=policy, approved_alias_table=alias_table)
-        updated, dec, _ = decide_ccr(
-            state, contract, "CCR-EQ", approve=True, use_auto_policy=True,
-            raw_policy=policy, b3_exit_gate_passed=True, approved_alias_table=alias_table,
-        )
-        self.assertEqual(dec.outcome, "AUTO_APPROVED")
-        tc = next(c for c in updated.task_clauses if c.clause_id == "TC-SYS-001-AC1")
-        self.assertEqual(tc.adjustment_count, 1)
-
-    def test_diff_v2_vs_v3_recognizes_real_v2_criteria_sha256_summary(self):
-        contract = _mini_contract()
-        old_basis = {
-            "schema_version": "acceptance-basis/v2",
-            "task_acceptance": {
-                "source": "handoff_bundle",
-                "tasks": [
-                    {
-                        "task_id": "SYS-001",
-                        "ac_ids": ["SYS-001-AC1", "SYS-001-AC2"],
-                        "criteria_sha256": stable_json_sha256([tc.source_text for tc in contract.task_clauses]),
-                    }
-                ],
-                "sha256": "0" * 64,
-            },
-        }
-        diff = diff_v2_vs_v3_clauses(old_basis, contract)
-        self.assertEqual(diff["inheritable_tasks"], ["SYS-001"])
-        self.assertEqual(diff["dirty_tasks"], [])
 
 
 class TestFaultLocalizerAndDeltaFixes(unittest.TestCase):
@@ -1060,6 +895,23 @@ class TestServerChannelStoreRunnerPlannerFixes(unittest.TestCase):
         validate_published_plan(session, pub2, bundle=bundle, check_config=check_cfg)
         self.assertEqual(state2["criteria_change_requests"]["CCR-G2-1"]["status"], "APPROVED")
         self.assertFalse(state2.get("g2_reapproval_required", False))
+
+    def test_reject_incoming_message_fails_closed_without_ack(self):
+        with TemporaryDirectory() as tmp:
+            eng = OrchestratorEngine(
+                config={"integration_owner": "execution", "test_mode": {"all_workers_mock": True}},
+                base_dir=Path(tmp),
+                force_mock=True,
+            )
+            msg = {"event": {"event_id": str(uuid4())}, "sequence": 7}
+            with patch.object(eng.channel, "reject_incoming", side_effect=RuntimeError("spool down"), create=True), \
+                 patch.object(eng.channel, "_request", side_effect=RuntimeError("http down"), create=True), \
+                 patch.object(eng.channel, "ack_incoming") as mock_ack:
+                with self.assertLogs("orchestrator.engine", level="WARNING") as logs:
+                    ok = eng._reject_incoming_message("proj-x", "v1.0.0", msg, "bad payload")
+            self.assertFalse(ok)
+            mock_ack.assert_not_called()
+            self.assertTrue(any("leaving un-acked" in line for line in logs.output))
 
 
 if __name__ == "__main__":

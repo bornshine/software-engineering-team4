@@ -2342,7 +2342,6 @@ class DeliberationEngine:
                 if cleaned != raw_val:
                     setattr(rule, field, cleaned)
                     fixes_applied += 1
-                fixes_applied += 1
 
         # 2. 清理场景填写与跨部门交付项中的占位词/黑名单
         for wf in candidate.step3.world_fills.values():

@@ -508,7 +508,7 @@ class TestUiBridgeAndProjections(unittest.TestCase):
     def test_g2_dispatch_blockers_and_job_conflict_recovery_contract(self) -> None:
         app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
         index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("app.js?v=7.0.4", index_html)
+        self.assertIn("app.js?v=7.0.5", index_html)
         for token in (
             "normalizeDispatchBlockers",
             "applyDispatchOutcomeToG2State",

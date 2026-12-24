@@ -39,7 +39,7 @@ if not RUN.is_absolute(): RUN = ROOT / RUN
 ENGINE_ID = "godot4-2d"
 PROJECT_ID = os.environ.get("SE_PROJECT_ID", "one-click-door-godot")
 BATCH = os.environ.get("SE_BATCH_LABEL", PROJECT_ID)
-#: 禁令模型：qwen3.7-plus（券互斥产生现金应付）、deepseek-v4-pro（停用）。不得作为实际调用模型。
+#: 禁令模型：与 ``se_contracts.model_pool.BANNED_MODELS`` 保持一致；--dry-config 不 import 产品代码。
 FORBIDDEN = {"qwen3.7-plus", "deepseek-v4-pro"}
 AUTO = "operator_auto_approval"  # 自动审批留痕标识，不冒充 human_director 逐项审
 #: 真实运行启动时由 refresh_model_catalog() 填充；dry-config/单测保持 None。
@@ -78,8 +78,9 @@ def refresh_model_catalog(api_base, env="SE_REAL_API_KEY"):
     req = urllib.request.Request(api_base.rstrip("/") + "/models",
                                  headers={"Authorization": f"Bearer {key}"})
     try:
+        from se_llm.http_limits import read_body
         with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = json.load(resp)
+            payload = json.loads(read_body(resp, label="refresh_model_catalog").decode("utf-8"))
     except Exception as exc:
         raise SystemExit(f"无法读取模型清单 {api_base}/models: {type(exc).__name__}: {exc}")
     ids = {str(item.get("id") or "") for item in payload.get("data", []) if isinstance(item, dict)}
@@ -253,7 +254,7 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
         "qa_verifier": {"mode": "api", "provider": "compatible",
                         "model": _check_model("glm-5.4"), "fallback_model": _check_model("qwen4-max"),
                         "api_base": api_base, "api_key_env": "QA_API_KEY", "stream": True,
-                        "timeout_sec": 600, "max_attempts": 3, "max_tokens": 16384},
+                        "timeout_sec": 180, "max_attempts": 3, "max_tokens": 16384},
         "policy": {"max_attempts": 3, "human_spot_check": []},  # yaml 默认 ["AUD"]，真跑清空
         # 预算：首派 slice=剩余/候选数，单候选时预留顶满 cap，settle 不释放
         # （HTML 日志 reserved 涨到 cap 后 dispatch 被拒）。起步给大 cap，

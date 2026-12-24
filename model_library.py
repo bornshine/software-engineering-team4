@@ -7,7 +7,17 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from se_contracts.model_pool import BANNED_MODELS
+
 DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+
+
+def is_banned_model(model: Any) -> bool:
+    """Return True if ``model`` is in the global ``BANNED_MODELS`` blacklist."""
+    name = str(model or "").strip().lower()
+    while name.startswith("auto/"):
+        name = name[len("auto/"):]
+    return name in BANNED_MODELS
 
 # ---------------------------------------------------------------------------
 # 统一三层 5 档能力模型库（31+ 角色按能力特点合并，同时强制保持作者 vs 审者与发牌池异构）
@@ -245,9 +255,16 @@ def filter_auto_discovered_entries(
     kept: List[Dict[str, Any]] = []
     allowlisted: List[Dict[str, Any]] = []
     free_suffix: List[Dict[str, Any]] = []
-    dropped = {"cli": 0, "non_magpie": 0, "expensive": 0, "non_whitelist": 0, "free_suffix_skipped": 0, "unavailable": 0}
+    dropped = {
+        "cli": 0, "non_magpie": 0, "expensive": 0,
+        "non_whitelist": 0, "free_suffix_skipped": 0,
+        "unavailable": 0, "banned": 0,
+    }
     for raw in entries or []:
         if not isinstance(raw, dict):
+            continue
+        if is_banned_model(raw.get("model")):
+            dropped["banned"] += 1
             continue
         if is_cli_pool_entry(raw):
             if allow_cli:
@@ -1237,6 +1254,7 @@ def resolve_all_layer_routing(
         and m.get("available", True)
         and m.get("modality", "chat") == "chat"
         and m.get("adapter") != "mock"
+        and not is_banned_model(m.get("model"))
     ]
     if not chat_enabled:
         chat_enabled = [
@@ -1245,6 +1263,7 @@ def resolve_all_layer_routing(
             if m.get("available", True)
             and m.get("modality", "chat") == "chat"
             and m.get("adapter") != "mock"
+            and not is_banned_model(m.get("model"))
         ]
 
     if not chat_enabled:
@@ -1293,7 +1312,12 @@ def resolve_all_layer_routing(
     by_model = {m["model"]: m for m in chat_enabled if m.get("model")}
     # 显式单模型或按 Agent 手工指定时，允许选中池内任意可用对话模型（即使尚未勾选全局启用）
     all_chat_pool = [
-        m for m in pool if m.get("available", True) and m.get("modality", "chat") == "chat" and m.get("adapter") != "mock"
+        m
+        for m in pool
+        if m.get("available", True)
+        and m.get("modality", "chat") == "chat"
+        and m.get("adapter") != "mock"
+        and not is_banned_model(m.get("model"))
     ]
     all_by_id = {m["id"]: m for m in all_chat_pool}
     all_by_model = {m["model"]: m for m in all_chat_pool if m.get("model")}
@@ -1353,6 +1377,7 @@ def resolve_all_layer_routing(
         scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
         return [(s[0], s[3]) for s in scored], avoid_vendors
 
+    banned_overrides: List[str] = []
     for r_meta in target_roles:
         role_key = r_meta["key"]
         ranked, avoid_vendors = _rank_for_role(r_meta)
@@ -1360,15 +1385,18 @@ def resolve_all_layer_routing(
         picked: Optional[Dict[str, Any]] = None
         source = "auto"
         if override_ref:
-            hit = (
-                by_id.get(override_ref)
-                or by_model.get(override_ref)
-                or all_by_id.get(override_ref)
-                or all_by_model.get(override_ref)
-            )
-            if hit is not None:
-                picked = hit
-                source = "manual"
+            if is_banned_model(override_ref.rsplit("::", 1)[-1]):
+                banned_overrides.append(f"{role_key}->{override_ref}")
+            else:
+                hit = (
+                    by_id.get(override_ref)
+                    or by_model.get(override_ref)
+                    or all_by_id.get(override_ref)
+                    or all_by_model.get(override_ref)
+                )
+                if hit is not None:
+                    picked = hit
+                    source = "manual"
         if picked is None:
             if single_target is not None:
                 picked = single_target
@@ -1440,6 +1468,11 @@ def resolve_all_layer_routing(
     )
 
     warnings: List[str] = []
+    if banned_overrides:
+        warnings.append(
+            "以下角色手工指定了禁用模型，已自动忽略并改由模型池重新认领："
+            + "、".join(banned_overrides)
+        )
     if len(chat_enabled) == 1 or strategy == "single_model":
         warnings.append("当前为单模型模式，创作与审校共用同一模型；启用 2 家以上不同厂商模型/CLI 可自动实现异构审校。")
     elif len(enabled_vendors) < 3:
@@ -1812,9 +1845,47 @@ class ModelPoolStore:
     def has_enabled_live_models(self) -> bool:
         with self._lock:
             return any(
-                m.get("enabled") and m.get("available", True) and m.get("modality", "chat") == "chat" and m.get("adapter") != "mock"
+                m.get("enabled")
+                and m.get("available", True)
+                and m.get("modality", "chat") == "chat"
+                and m.get("adapter") != "mock"
+                and not is_banned_model(m.get("model"))
                 for m in self.models
             )
+
+    def export_role_claims(self) -> Dict[str, Any]:
+        """统一视图：由当前模型池按能力与异构约束向三层角色派发认领结果。"""
+        with self._lock:
+            routing, diagnostics = resolve_all_layer_routing(
+                self.models,
+                strategy=self.strategy,
+                single_model_id=self.single_model_id,
+                overrides=self.overrides,
+            )
+            by_layer: Dict[str, Dict[str, Dict[str, Any]]] = {
+                "deliberation": {},
+                "orchestrator": {},
+                "execution": {},
+            }
+            for row in routing:
+                layer = str(row.get("layer") or "deliberation")
+                by_layer.setdefault(layer, {})[str(row["key"])] = {
+                    "role_id": row.get("role_id", row["key"]),
+                    "model_id": row.get("model_id", ""),
+                    "model": row.get("model", ""),
+                    "adapter": row.get("adapter", "mock"),
+                    "provider": row.get("provider", "mock"),
+                    "vendor": row.get("vendor", "none"),
+                    "source": row.get("source", "auto"),
+                    "reason": row.get("reason", ""),
+                }
+            return {
+                "strategy": self.strategy,
+                "single_model_id": self.single_model_id,
+                "banned_models": sorted(BANNED_MODELS),
+                "claims": by_layer,
+                "diagnostics": diagnostics,
+            }
 
     def expand_deliberation_agents(self) -> List[Dict[str, Any]]:
         with self._lock:

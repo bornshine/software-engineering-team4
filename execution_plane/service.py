@@ -901,8 +901,8 @@ def _roster_mode(roster) -> str:
             mode = str(getter()).strip().lower()
             if mode in ("live", "mock"):
                 return mode
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to read roster effective_mode: %s", exc)
     raw = str(getattr(roster, "mode", "") or "").strip().lower()
     return "mock" if raw == "mock" else "live"
 
@@ -3031,8 +3031,8 @@ class ExecutionService:
             try:
                 from se_contracts.contracts_builder import build_state_events_contract
                 session.state_events, _ = build_state_events_contract(bundle)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to rebuild state_events contract [project=%s]: %s", session.project_id, exc)
 
     @staticmethod
     def _events(db, key, since, limit=100):
@@ -3781,8 +3781,8 @@ class ExecutionService:
                             " WHERE project_id=? AND spec_version=? AND command_id=? AND owner=?",
                             (time.time(), *key, command_id, owner),
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Command heartbeat update failed [command=%s]: %s", command_id, exc)
 
         heartbeat = threading.Thread(target=_heartbeat, daemon=True,
                                      name=f"exec-command-{command_id[:8]}")
@@ -3875,8 +3875,8 @@ class ExecutionService:
                             " AND status='in_progress'",
                             (*key, command_id, owner),
                         )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to record failed command state [command=%s]: %s", command_id, exc)
             raise
         finally:
             heartbeat_stop.set()

@@ -533,7 +533,7 @@ def _safe_extract_tar(tar_bytes: bytes, dest_dir: Path) -> None:
             target = (dest_root / name).resolve()
             if not target.is_relative_to(dest_root) and target != dest_root:
                 raise ValueError(f"归档成员越界：{member.name!r}")
-        tf.extractall(path=dest_root)
+        tf.extractall(path=dest_root, filter="data")
 
 
 def pack_tree_archive(repo_dir: Path, head_commit: str, blob_store: ArtifactBlobStore) -> Tuple[str, str]:

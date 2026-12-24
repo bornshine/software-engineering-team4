@@ -1,14 +1,14 @@
-"""L3 Roster 11 角色默认模型表断言（速度优化配置，2026-12-17 拍板）。
+"""L3 Roster 11 角色默认模型表断言（2026-12-24 对齐网关实测可用模型）。
 
 覆盖：
-- ``Roster.defaults()`` 11 角色默认 model 名逐一等于拍板表
-  （程序/叙事/美术/音频 × 执行/验收 + 分派 + 合流 + 总合流 QA）
+- ``Roster.defaults()`` 11 角色默认 model 名逐一等于 ``se_contracts.model_pool`` 单一事实源
+  （程序/叙事/美术/音频 × 执行/验收 + 分派 + 合流 + 总合流 QA），且不含禁用模型
 - 只换 model 名：adapter/provider 占位语义不变
   （生产/验收/分派/合流为未配置的 api 占位，total_qa 为 mock 占位）
 - ``se_contracts.model_pool`` 的 L3_DEFAULT_* 常量与 Roster 默认一致，
   且 ``to_l3_roster`` 缺槽回退（dispatch/merge/total_qa）同表
 - total_qa 与 merge 不同 provider+model 的独立性校验保留
-- 存量 roster（无 total_qa）加载补默认仍为 qwen4-max mock 占位
+- 存量 roster（无 total_qa）加载补默认仍为 glm-5.4 mock 占位
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import unittest
 
 from execution_plane.ai import Roster, default_total_qa, validated_roster
 from se_contracts.model_pool import (
+    BANNED_MODELS,
     L3_DEFAULT_DISPATCH_MODEL,
     L3_DEFAULT_MERGE_MODEL,
     L3_DEFAULT_PRODUCER_MODELS,
@@ -26,22 +27,22 @@ from se_contracts.model_pool import (
     to_l3_roster,
 )
 
-#: 拍板表（system=程序 / narrative=叙事 / art=美术 / audio=音频）
+#: 网关实测可用默认表（system=程序 / narrative=叙事 / art=美术 / audio=音频）
 EXPECTED_PRODUCERS = {
-    "system": "qwen3-coder-flash",
+    "system": "qwen3.8-max",
     "narrative": "qwen4-max",
-    "art": "qwen3.7-plus",
-    "audio": "qwen-flash",
+    "art": "qwen3.8-max",
+    "audio": "qwen3.8-flash",
 }
 EXPECTED_REVIEWERS = {
     "system": "glm-5.4",
     "narrative": "glm-5.3",
-    "art": "deepseek-v4.1-flash-1214",
+    "art": "deepseek-v4.1-flash",
     "audio": "deepseek-v4.1-flash",
 }
-EXPECTED_DISPATCH = "qwen-flash"
-EXPECTED_MERGE = "kimi-k2.7-code"
-EXPECTED_TOTAL_QA = "qwen4-max"
+EXPECTED_DISPATCH = "qwen3.8-flash"
+EXPECTED_MERGE = "kimi-k3.1-pro"
+EXPECTED_TOTAL_QA = "glm-5.4"
 
 
 class TestRosterDefaultModels(unittest.TestCase):
@@ -106,6 +107,12 @@ class TestRosterDefaultModels(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             validated_roster(payload)
         self.assertIn("total_qa", str(ctx.exception))
+
+    def test_no_default_model_is_banned(self) -> None:
+        roster = Roster.defaults()
+        for role, agent in roster.models().items():
+            normalized = str(agent.model or "").strip().lower().removeprefix("auto/")
+            self.assertNotIn(normalized, BANNED_MODELS, f"默认角色 {role} 命中禁用模型 {agent.model}")
 
     def test_legacy_roster_without_total_qa_gets_new_default(self) -> None:
         legacy = Roster.defaults().model_dump(mode="json")

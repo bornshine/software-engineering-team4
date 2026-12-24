@@ -2915,14 +2915,11 @@ function renderGovernanceView() {
   const ac = acceptanceContractData || {};
   const contract = ac.acceptance_contract || null;
   const basisVer = ac.basis_schema_version || executionOverview?.plan?.published_plan?.acceptance?.acceptance_basis?.schema_version || "acceptance-basis/v2";
-  const migDiff = ac.migration_diff_v2_v3 || null;
   const g2Reapprove = Boolean(ac.g2_reapproval_required);
   const seamMap = seamReceiptsData?.receipts || executionOverview?.seam_receipts || {};
   const seamDiags = seamReceiptsData?.diagnoses || executionOverview?.seam_diagnoses || {};
   const seamEntries = Object.entries(seamMap);
   const fidelity = l3CriteriaMetaData?.fidelity_summary || ac.fidelity_summary || {};
-  const exitGate = fidelity.shadow_exit_gate || fidelity.b3_exit_gate || {};
-  const lockedScopes = fidelity.locked_scopes || {};
   const changeLog = Array.isArray(l3CriteriaMetaData?.change_log) ? l3CriteriaMetaData.change_log : [];
   const l3Ccrs = Object.entries(l3CriteriaRequestsData || {});
   const descState = descopingData?.state || {};
@@ -2945,23 +2942,11 @@ function renderGovernanceView() {
     return parts.join(" · ");
   };
 
-  // 1. 验收契约与 v2->v3 迁移
+  // 1. 验收契约与版本基线
   const taskClauseCount = Array.isArray(contract?.task_clauses) ? contract.task_clauses.length : Object.keys(contract?.tasks || {}).length;
   const seamClauseCount = Array.isArray(contract?.seam_clauses) ? contract.seam_clauses.length : 0;
   const seamCpCount = Array.isArray(contract?.seam_checkpoints) ? contract.seam_checkpoints.length : 0;
   const isV2 = String(basisVer).includes("v2");
-  const migDiffHtml = migDiff
-    ? `<div class="gov-subblock">
-        <div class="gov-subtitle">最近 v2 → v3 迁移 Diff</div>
-        <div class="gov-chip-row">
-          <span class="gov-chip">变严条款 ${Array.isArray(migDiff.strictened_clauses) ? migDiff.strictened_clauses.length : 0}</span>
-          <span class="gov-chip">新增接缝 ${Array.isArray(migDiff.new_seam_clauses) ? migDiff.new_seam_clauses.length : 0}</span>
-          <span class="gov-chip">标脏任务 ${Array.isArray(migDiff.dirty_tasks) ? migDiff.dirty_tasks.length : 0}</span>
-          <span class="gov-chip">沿用条款 ${Array.isArray(migDiff.preserved_clauses) ? migDiff.preserved_clauses.length : 0}</span>
-        </div>
-        ${Array.isArray(migDiff.dirty_tasks) && migDiff.dirty_tasks.length ? `<div class="gov-note">标脏任务：<code>${esc(migDiff.dirty_tasks.join("、"))}</code></div>` : ""}
-      </div>`
-    : "";
 
   const contractHtml = `
     <section class="gov-card">
@@ -2971,12 +2956,11 @@ function renderGovernanceView() {
           <div class="gov-note">当前依据 <code>${esc(basisVer)}</code>${contract ? ` · 修订 r${esc(contract.contract_revision ?? 1)} · 单任务条款 ${taskClauseCount} · 接缝条款 ${seamClauseCount} · 检查点 ${seamCpCount}` : " · 尚未编译 acceptance_contract/v1"}</div>
         </div>
         <div class="gov-head-actions">
-          ${isV2 ? `<button type="button" class="primary-btn btn-xs" onclick="migrateBasisV2ToV3()">升级为 acceptance-basis/v3</button>` : `<span class="gov-pill is-ok">v3 已启用</span>`}
+          ${isV2 ? `<span class="gov-chip">旧版 v2（新项目默认 v3）</span>` : `<span class="gov-pill is-ok">v3 已启用</span>`}
           ${g2Reapprove ? `<button type="button" class="primary-btn btn-xs" onclick="document.querySelector('[data-side=gates]')?.click()">⚠ 前往 G2 重新冻结场景</button>` : ""}
         </div>
       </div>
       ${g2Reapprove ? `<div class="gov-alert">契约升版或迁移后需要经 G2 重新审批并冻结验收场景，之后才可继续派发。</div>` : ""}
-      ${migDiffHtml}
     </section>`;
 
   // 2. 接缝验证回执与故障归因
@@ -3029,18 +3013,14 @@ function renderGovernanceView() {
       }
     </section>`;
 
-  // 3. 统一验收标准变更请求（CCR）与包络治理 + L1 裁决回填
-  const shadowRecordsCount = Number(exitGate.sample_count ?? fidelity.shadow_sample_count ?? 0);
-  const agreementPct = exitGate.agreement_rate != null ? `${Math.round(Number(exitGate.agreement_rate) * 100)}%` : "—";
-  const falseRelaxPct = exitGate.false_relaxation_rate != null ? `${Math.round(Number(exitGate.false_relaxation_rate) * 100)}%` : "—";
-  const lockedEntries = Object.entries(lockedScopes);
+  // 3. 统一验收标准变更请求（CCR）与 L1 裁决回填
   const crsList = sessionData.change_requests || [];
   const ccrHtml = `
     <section class="gov-card">
       <div class="gov-card-head">
         <div>
-          <h4>验收标准变更请求（CCR）与包络治理 (${l3Ccrs.length})</h4>
-          <div class="gov-note">单一权威入口（<code>/execution/criteria-change-requests</code>）· 影子模式：<strong>${fidelity.shadow_mode === false ? "已开启自动包络" : "开启（仅建议，人工审批）"}</strong> · B3 退出闸门：${exitGate.passed ? "已达标" : "未达标"}（样本 ${shadowRecordsCount}/50 · 一致率 ${agreementPct} · 误放宽率 ${falseRelaxPct}）</div>
+          <h4>验收标准变更请求（CCR）(${l3Ccrs.length})</h4>
+          <div class="gov-note">单一权威入口（<code>/execution/criteria-change-requests</code>）· 人工审批裁决与签名撤回</div>
         </div>
       </div>
       <div class="gov-chip-row" style="margin-bottom:8px">
@@ -3050,7 +3030,6 @@ function renderGovernanceView() {
         <span class="gov-chip">已驳回 ${Number(fidelity.rejected_requests ?? 0)}</span>
         <span class="gov-chip">变更记录 ${Number(fidelity.change_log_count ?? changeLog.length)}</span>
       </div>
-      ${lockedEntries.length ? `<div class="gov-alert">当前锁定 Scope：${lockedEntries.map(([sc, cid]) => `<code>${esc(sc)}</code>（待决 ${esc(cid)}）`).join("、")}</div>` : ""}
       ${l3Ccrs.length ? l3Ccrs.map(([rid, entry]) => {
         const req = entry.request || {};
         const st = String(entry.status || "AWAITING_DECISION");
@@ -3808,22 +3787,7 @@ window.submitG4 = async (option) => {
   }
 };
 
-/* ---------------- 治理面板交互动作（迁移 / CCR / L3 签名 CCR / 减重 / 接缝 / 运行态） ---------------- */
-window.migrateBasisV2ToV3 = async () => {
-  if (!currentProjectId) return;
-  if (!window.confirm("确认将该项目的验收契约从 v2 迁移至 acceptance-basis/v3？变严条款与新增接缝将标脏并要求重新走 G2 审批场景。")) return;
-  try {
-    const res = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/acceptance-contract/migrate-v3`, {
-      actor: "human_director",
-      note: "通过编排工作台执行显式 v2→v3 迁移",
-    });
-    showToast(`已迁移至 v3（标脏 ${Array.isArray(res?.diff?.dirty_tasks) ? res.diff.dirty_tasks.length : 0} 项任务），请前往 G2 重新冻结场景`);
-    await refreshSession();
-  } catch (err) {
-    showToast(err.message, "error");
-  }
-};
-
+/* ---------------- 治理面板交互动作（L3 签名 CCR / 减重 / 接缝 / 运行态） ---------------- */
 window.exportSeamCrV2 = async (cpId, reqsCsv) => {
   if (!currentProjectId) return;
   const reqs = String(reqsCsv || "").split(/[，,\s]+/).map((s) => s.trim()).filter(Boolean);

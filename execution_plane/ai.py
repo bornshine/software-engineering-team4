@@ -33,6 +33,7 @@ from pydantic import ConfigDict, Field, ValidationError, field_validator, model_
 from se_contracts.budget import BudgetGuard
 from se_contracts.hashing import compute_file_sha256, stable_json_sha256
 from se_contracts.model_pool import (
+    BANNED_MODELS,
     ERR_MOCK_NOT_EXPLICIT,
     L3_DEFAULT_DISPATCH_MODEL,
     L3_DEFAULT_MERGE_MODEL,
@@ -966,8 +967,8 @@ def _env_positive_float(name: str, default: float) -> float:
 DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 2
 #: 熔断冷却时间（秒）：冷却结束允许一次半开试探，成功清零、失败重新计时。
 DEFAULT_CIRCUIT_COOLDOWN_SECONDS = 600.0
-#: 熔断替代硬禁令：qwen3.7-plus（券互斥现金应付，已停用）、deepseek-v4-pro（老大指令不碰）。
-CIRCUIT_BANNED_MODELS = frozenset({"qwen3.7-plus", "deepseek-v4-pro"})
+#: 熔断替代硬禁令（单一事实源见 ``se_contracts.model_pool.BANNED_MODELS``）。
+CIRCUIT_BANNED_MODELS = BANNED_MODELS
 #: 无 fallback_model 且 roster 同工种 reviewer 不可用时的预置同档映射（按规范化模型名）。
 CIRCUIT_PEER_MODELS = {
     "qwen3.8-max": "qwen4-max",

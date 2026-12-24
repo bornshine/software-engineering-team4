@@ -7,6 +7,10 @@ so all three planes can depend on it without cycles.
 
 Design rules
 ------------
+0. Architecture split: this module is the **contract layer** (``BANNED_MODELS``,
+   ``ModelPool``/``ModelSlot`` mode validation, and fallback defaults). Dynamic
+   **pool-claims-roles** routing across L1/L2/L3 lives in ``model_library.py``
+   (``ModelPoolStore.export_role_claims`` / ``resolve_all_layer_routing``).
 1. ``mode`` on the wire is only ever ``"live"`` or ``"mock"``.  ``"mixed"`` is a
    *derived, display-only* state (``ModelPool.display_mode()``); it is never persisted.
 2. Real (``live``) mode is the default.  Mock mode must be explicitly requested and
@@ -560,28 +564,33 @@ def to_l2_qa_spec(pool: ModelPool, *, role: str = L2_QA_ROLE) -> Dict[str, Any]:
 
 L3_DISCIPLINES: Tuple[str, ...] = ("system", "narrative", "art", "audio")
 
-#: L3 Roster 11 角色默认模型名（速度优化配置，2026-12-17 拍板）——单一事实源：
+#: 全局禁用模型黑名单（单一事实源）：
+#: - qwen3.7-plus：20% 优惠与学生代金券互斥，产生现金应付；
+#: - deepseek-v4-pro：停用。
+BANNED_MODELS: frozenset[str] = frozenset({"qwen3.7-plus", "deepseek-v4-pro"})
+
+#: L3 Roster 11 角色默认模型名（2026-12-24 对齐网关实测可用模型）——单一事实源：
 #: ``execution_plane.ai.Roster.defaults()`` 与下方 ``to_l3_roster`` 缺槽回退
 #: 共用本表，避免两处默认表漂移。只预填 model 名，adapter/provider 语义不变
 #: （生产/验收/分派/合流仍为未配置的 api 占位，total_qa 仍为 mock 占位，
-#: 切 live 只改 adapter/provider/base-url）。每工种执行与验收异家族，
-#: total_qa（qwen4-max）与 merge（kimi-k2.7-code）异家族且更重速度，
-#: 满足独立验收的 provider+model 异构校验。
+#: 切 live 只改 adapter/provider/base-url）。每工种执行（qwen 家族）与验收
+#: （glm / deepseek 家族）异家族，total_qa（glm-5.4）与所有 qwen 生产及
+#: merge（kimi-k3.1-pro）异家族，满足独立验收异构校验，且不含任何禁用/下线模型。
 L3_DEFAULT_PRODUCER_MODELS: Dict[str, str] = {
-    "system": "qwen3-coder-flash",
+    "system": "qwen3.8-max",
     "narrative": "qwen4-max",
-    "art": "qwen3.7-plus",
-    "audio": "qwen-flash",
+    "art": "qwen3.8-max",
+    "audio": "qwen3.8-flash",
 }
 L3_DEFAULT_REVIEWER_MODELS: Dict[str, str] = {
     "system": "glm-5.4",
     "narrative": "glm-5.3",
-    "art": "deepseek-v4.1-flash-1214",
+    "art": "deepseek-v4.1-flash",
     "audio": "deepseek-v4.1-flash",
 }
-L3_DEFAULT_DISPATCH_MODEL = "qwen-flash"
-L3_DEFAULT_MERGE_MODEL = "kimi-k2.7-code"
-L3_DEFAULT_TOTAL_QA_MODEL = "qwen4-max"
+L3_DEFAULT_DISPATCH_MODEL = "qwen3.8-flash"
+L3_DEFAULT_MERGE_MODEL = "kimi-k3.1-pro"
+L3_DEFAULT_TOTAL_QA_MODEL = "glm-5.4"
 L3_MODEL_FIELDS: Tuple[str, ...] = (
     "adapter",
     "provider",
@@ -698,9 +707,9 @@ def to_l3_roster(pool: ModelPool) -> Dict[str, Any]:
             "merge",
             _slot_to_model(ModelSlot(role="merge", model=L3_DEFAULT_MERGE_MODEL)),
         ),
-        # total_qa defaults to the mock placeholder (qwen4-max pick: a
-        # different family from the kimi-k2.7-code merge slot, chosen for
-        # speed) until configured live -- unusable for live merge/QA-FINAL,
+        # total_qa defaults to the mock placeholder (glm-5.4 pick: a
+        # different family from qwen producers and kimi-k3.1-pro merge)
+        # until configured live -- unusable for live merge/QA-FINAL,
         # never release evidence; roundtrip must preserve a configured live
         # slot verbatim.
         "total_qa": tail.get(
@@ -713,6 +722,7 @@ def to_l3_roster(pool: ModelPool) -> Dict[str, Any]:
 
 __all__ = [
     "ADAPTERS",
+    "BANNED_MODELS",
     "DisplayMode",
     "ERR_MOCK_NOT_EXPLICIT",
     "ERR_MODE_CONFLICT",

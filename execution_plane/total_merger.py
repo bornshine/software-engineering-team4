@@ -3302,8 +3302,8 @@ class TotalMerger:
             ):
                 try:
                     return FinalDelivery.model_validate(row["final_delivery"])
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to validate persisted FinalDelivery [project=%s]: %s", project_id, exc)
             if row.get("state") == TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value:
                 return self._build_final_delivery(project_id, spec_version)
             return None

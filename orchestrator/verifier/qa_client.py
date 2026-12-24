@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+
+logger = logging.getLogger(__name__)
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -186,8 +189,8 @@ class QaModelRegistry:
                 if mode_payload:
                     resolution = inspect_pool_mode(False, False, mode_payload)
                     self._stored_force_mock = (resolution.mode == "mock") if resolution.ok else None
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load QA model settings: %s", exc)
 
     def _save_disk(self, stored_mock: Optional[bool] = None) -> None:
         stored = self._stored_force_mock if stored_mock is None else bool(stored_mock)

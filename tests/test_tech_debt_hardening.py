@@ -1,0 +1,228 @@
+"""Self-contained regression tests for unified model-pool role claiming and tech-debt hardening."""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+import unittest
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from model_library import (
+    ModelPoolStore,
+    filter_auto_discovered_entries,
+    is_banned_model,
+    normalize_pool_entry,
+    resolve_all_layer_routing,
+)
+from orchestrator.engine import OrchestratorEngine
+from se_contracts.level2_qa import _merge_sharded_reports, _plan_evidence_shards
+from se_contracts.model_pool import BANNED_MODELS
+from se_contracts.process_runner import run_configured_command
+from se_contracts.schemas import Level2Report, VerifyFinding
+
+
+class TestUnifiedModelPoolRoleClaiming(unittest.TestCase):
+    def test_filter_always_drops_banned_models_even_when_expensive_allowed(self) -> None:
+        entries = [
+            {
+                "id": "magpie::auto/qwen3.7-plus",
+                "adapter": "api",
+                "provider": "magpie",
+                "model": "auto/qwen3.7-plus",
+                "enabled": True,
+                "available": True,
+            },
+            {
+                "id": "magpie::auto/deepseek-v4-pro",
+                "adapter": "api",
+                "provider": "magpie",
+                "model": "auto/deepseek-v4-pro",
+                "enabled": True,
+                "available": True,
+            },
+            {
+                "id": "magpie::auto/glm-5.4",
+                "adapter": "api",
+                "provider": "magpie",
+                "model": "auto/glm-5.4",
+                "enabled": True,
+                "available": True,
+            },
+        ]
+        kept, dropped = filter_auto_discovered_entries(
+            entries, allow_cli=False, exclude_expensive=False, allow_non_magpie=True
+        )
+        self.assertEqual([m["model"] for m in kept], ["auto/glm-5.4"])
+        self.assertEqual(dropped["banned"], 2)
+
+    def test_routing_ignores_banned_override_and_warns(self) -> None:
+        pool = [
+            normalize_pool_entry(
+                {
+                    "id": "magpie::auto/deepseek-v4-pro",
+                    "adapter": "api",
+                    "provider": "magpie",
+                    "model": "auto/deepseek-v4-pro",
+                    "vendor": "deepseek",
+                    "modality": "chat",
+                    "enabled": True,
+                    "available": True,
+                    "tags": ["code", "review"],
+                }
+            ),
+            normalize_pool_entry(
+                {
+                    "id": "magpie::auto/qwen3.8-max",
+                    "adapter": "api",
+                    "provider": "magpie",
+                    "model": "auto/qwen3.8-max",
+                    "vendor": "qwen",
+                    "modality": "chat",
+                    "enabled": True,
+                    "available": True,
+                    "tags": ["code"],
+                }
+            ),
+            normalize_pool_entry(
+                {
+                    "id": "magpie::auto/glm-5.4",
+                    "adapter": "api",
+                    "provider": "magpie",
+                    "model": "auto/glm-5.4",
+                    "vendor": "zhipu",
+                    "modality": "chat",
+                    "enabled": True,
+                    "available": True,
+                    "tags": ["review", "vision"],
+                }
+            ),
+        ]
+        rows, diag = resolve_all_layer_routing(
+            pool,
+            overrides={"lead_designer": "magpie::auto/deepseek-v4-pro"},
+        )
+        for row in rows:
+            self.assertFalse(is_banned_model(row["model"]), f"{row['key']} claimed banned model {row['model']}")
+        self.assertTrue(any("禁用模型" in w for w in diag["warnings"]))
+
+    def test_store_export_role_claims_groups_all_three_layers(self) -> None:
+        store = ModelPoolStore(settings_path=None, auto_discover=False)
+        store.models = [
+            normalize_pool_entry(
+                {
+                    "id": "magpie::auto/qwen3.8-max",
+                    "adapter": "api",
+                    "provider": "magpie",
+                    "runtime": "api",
+                    "model": "auto/qwen3.8-max",
+                    "vendor": "qwen",
+                    "modality": "chat",
+                    "enabled": True,
+                    "available": True,
+                    "tags": ["code", "architect"],
+                }
+            ),
+            normalize_pool_entry(
+                {
+                    "id": "magpie::auto/glm-5.4",
+                    "adapter": "api",
+                    "provider": "magpie",
+                    "runtime": "api",
+                    "model": "auto/glm-5.4",
+                    "vendor": "zhipu",
+                    "modality": "chat",
+                    "enabled": True,
+                    "available": True,
+                    "tags": ["review", "vision"],
+                }
+            ),
+        ]
+        claims = store.export_role_claims()
+        self.assertEqual(claims["banned_models"], sorted(BANNED_MODELS))
+        self.assertTrue(claims["claims"]["deliberation"])
+        self.assertTrue(claims["claims"]["orchestrator"])
+        self.assertTrue(claims["claims"]["execution"])
+
+
+class TestProcessRunnerHardening(unittest.TestCase):
+    def test_simple_command_runs_without_shell(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cmd = f'"{sys.executable}" -c "print(123)"'
+            with patch("se_contracts.process_runner.subprocess.run", wraps=__import__("subprocess").run) as spy:
+                proc = run_configured_command(cmd, cwd=pathlib.Path(tmp), timeout=10)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout.strip(), "123")
+            self.assertFalse(spy.call_args.kwargs["shell"])
+
+    def test_shell_operator_command_logs_warning_and_falls_back(self) -> None:
+        with TemporaryDirectory() as tmp:
+            cmd = f'"{sys.executable}" -c "print(1)" && "{sys.executable}" -c "print(2)"'
+            with self.assertLogs("se_contracts.process_runner", level="WARNING") as logs:
+                proc = run_configured_command(cmd, cwd=pathlib.Path(tmp), timeout=10)
+            self.assertEqual(proc.returncode, 0)
+            self.assertIn("1", proc.stdout)
+            self.assertIn("2", proc.stdout)
+            self.assertTrue(any("shell=True fallback" in line for line in logs.output))
+
+
+class TestEvidenceSharding(unittest.TestCase):
+    def test_plan_shards_separates_truncated_key_files(self) -> None:
+        files = ["game/src/a.gd", "game/src/b.gd", "game/src/helper.gd"]
+        shards = _plan_evidence_shards(files, ["game/src/a.gd", "game/src/b.gd"])
+        self.assertIsNotNone(shards)
+        assert shards is not None
+        self.assertEqual(shards, [["game/src/a.gd"], ["game/src/b.gd"], ["game/src/helper.gd"]])
+
+    def test_plan_shards_single_file_returns_none(self) -> None:
+        self.assertIsNone(_plan_evidence_shards(["game/src/huge.gd"], ["game/src/huge.gd"]))
+
+    def test_merge_sharded_reports_fail_wins_conservatively(self) -> None:
+        acs = [{"ac_id": "AC-1"}, {"ac_id": "AC-2"}]
+        r1 = Level2Report(
+            decision="PASS",
+            reviewer_model="m1",
+            findings=[
+                VerifyFinding(ac_id="AC-1", result="PASS", evidence="ok"),
+                VerifyFinding(ac_id="AC-2", result="PASS", evidence="ok"),
+            ],
+            notes="shard1",
+        )
+        r2 = Level2Report(
+            decision="FAIL",
+            reviewer_model="m1",
+            findings=[
+                VerifyFinding(ac_id="AC-1", result="PASS", evidence="ok longer"),
+                VerifyFinding(ac_id="AC-2", result="FAIL", defect_type="IMPLEMENTATION", evidence="broken"),
+            ],
+            notes="shard2",
+        )
+        merged = _merge_sharded_reports([r1, r2], acs)
+        self.assertEqual(merged.decision, "FAIL")
+        by_ac = {f.ac_id: f for f in merged.findings}
+        self.assertEqual(by_ac["AC-1"].result, "PASS")
+        self.assertEqual(by_ac["AC-2"].result, "FAIL")
+        self.assertIn("evidence_sharded: 2 shards", merged.notes)
+
+
+class TestEngineSingleContractKey(unittest.TestCase):
+    def test_reads_canonical_and_legacy_keys(self) -> None:
+        self.assertEqual(
+            OrchestratorEngine._get_acceptance_contract_raw(
+                {"acceptance_contract": {"v": 2}, "seam_acceptance_contract": {"v": 1}}
+            ),
+            {"v": 2},
+        )
+        self.assertEqual(
+            OrchestratorEngine._get_acceptance_contract_raw({"seam_acceptance_contract": {"v": 1}}),
+            {"v": 1},
+        )
+        self.assertIsNone(OrchestratorEngine._get_acceptance_contract_raw({}))
+
+    def test_engine_no_longer_writes_legacy_dual_key(self) -> None:
+        src = pathlib.Path("orchestrator/engine.py").read_text(encoding="utf-8")
+        self.assertNotIn('state["seam_acceptance_contract"] =', src)
+
+
+if __name__ == "__main__":
+    unittest.main()

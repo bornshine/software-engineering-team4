@@ -740,8 +740,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             try:
                 res = srv.execution_runtime.set_default_roster(default_roster)
                 updated_l3 = list(res.get("updated_projects") or [])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to set default L3 roster: %s", exc)
         elif srv.execution_url:
             self._sync_default_execution_roster_over_http(srv.execution_url, default_roster)
             l3_pids = self._list_execution_projects_over_http(srv.execution_url)
@@ -800,8 +800,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 d_sess_hint = d_eng.store.load_session(project_id)
                 if d_sess_hint and d_sess_hint.boundary and d_sess_hint.boundary.preferred_engine_plugin:
                     req_engine_plugin = d_sess_hint.boundary.preferred_engine_plugin
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to read preferred_engine_plugin hint [project=%s]: %s", project_id, exc)
 
         if not target_dir.exists():
             raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", f"交接包目录不存在: {target_dir.as_posix()}")
@@ -823,8 +823,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 d_sess_allow = d_eng.store.load_session(project_id)
                 if d_sess_allow and d_sess_allow.frozen_handoff_dir:
                     allowed_roots.append(Path(d_sess_allow.frozen_handoff_dir).resolve())
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to resolve frozen_handoff_dir root [project=%s]: %s", project_id, exc)
         if not any(target_dir.is_relative_to(root) for root in allowed_roots):
             raise OrchestratorError("ERR_PATH_NOT_ALLOWED", f"handoff_dir 超出允许根目录范围: {target_dir.as_posix()}")
 
@@ -1129,8 +1129,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         srv.execution_runtime.ai_settings(pid, {"revision": cur["revision"], "roster": new_roster})
                         updated_projects.append(pid)
                         continue
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        logger.warning("Failed to expand L3 roster [project=%s]: %s", pid, exc)
                 if srv.execution_url:
                     if self._sync_execution_ai_over_http(
                         srv.execution_url,
@@ -1210,8 +1210,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     prov = str(a.get("provider") or a.get("runtime") or "")
                     mod = str(a.get("model") or "")
                     l1_map[k] = f"{prov} · {mod}" if mod else prov
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to snapshot L1 model settings: %s", exc)
         l2_qa = ""
         l2_arch = ""
         try:
@@ -1223,8 +1223,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     prov = str(qa.get("provider") or qa.get("runtime") or "")
                     mod = str(qa.get("model") or "")
                     l2_qa = f"{prov} · {mod}" if mod else prov
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to snapshot L2 QA model settings: %s", exc)
         try:
             arch = srv.orchestrator_engine.arch_registry.get_arch_spec()
             if isinstance(arch, dict):
@@ -1234,8 +1234,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     prov = str(arch.get("provider") or arch.get("runtime") or "")
                     mod = str(arch.get("model") or "")
                     l2_arch = f"{prov} · {mod}" if mod else prov
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to snapshot L2 architect model settings: %s", exc)
         l3_map: Dict[str, str] = {}
         try:
             roster = None
@@ -1281,8 +1281,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 l3_map["exec::merge"] = _fmt(roster.get("merge"))
                 if roster.get("total_qa") is not None:
                     l3_map["exec::total_qa"] = _fmt(roster.get("total_qa"))
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Failed to snapshot L3 model settings: %s", exc)
         return {
             "deliberation": l1_map,
             "orchestrator_qa": l2_qa,

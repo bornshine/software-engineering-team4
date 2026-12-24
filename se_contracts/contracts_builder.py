@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
+
+logger = logging.getLogger(__name__)
 from typing import Dict, List, Optional, Set, Tuple
 
 from .hashing import stable_json_sha256
@@ -295,8 +298,8 @@ def get_task_writable_paths(
             )
             if custom_paths is not None:
                 return list(custom_paths)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Engine plugin writable paths lookup failed [plugin=%s]: %s", engine_plugin_id, exc)
     if kind == TaskKind.TECH:
         return ["game/"]
     if kind == TaskKind.SYS and req_id:

@@ -21,7 +21,10 @@ This module owns:
 from __future__ import annotations
 
 import json
+import logging
 import threading
+
+logger = logging.getLogger(__name__)
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -235,8 +238,8 @@ class ArchitectModelRegistry:
             self._spec["adapter"] = self._normalize_adapter(self._spec)
             self._spec["reasoning_effort"] = normalize_reasoning_effort(self._spec.get("reasoning_effort"))
             self._spec["mode"] = "mock" if self.force_mock else self._spec["adapter"]
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load architect model settings: %s", exc)
 
     def _save_disk(self) -> None:
         payload = dict(self._spec)

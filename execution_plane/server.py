@@ -385,8 +385,8 @@ class StandaloneExecutionRuntime:
             tmp = self._loaded_projects_path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             tmp.replace(self._loaded_projects_path)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to persist loaded_projects.json: %s", exc)
 
     def _integration_config(self) -> Tuple[str, bool]:
         """integration_owner / total_merge_require_human_approval from config.
@@ -903,8 +903,8 @@ class StandaloneExecutionRuntime:
                     cur = self.ai_settings(pid)
                     self.ai_settings(pid, {"revision": cur["revision"], "roster": self._default_roster})
                     updated.append(pid)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to propagate default roster [project=%s]: %s", pid, exc)
             raw_mode = str(
                 self._default_roster.get("pool_mode") or self._default_roster.get("mode") or "live"
             ).strip().lower()
@@ -970,8 +970,8 @@ class StandaloneExecutionRuntime:
                             session,
                             {"revision": cur["revision"], "roster": self._default_roster},
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning("Failed to apply default roster on load [project=%s]: %s", session.project_id, exc)
             # 第 10 项启动对账：合流成功后、状态投影写入前中断的，
             # 按交付包摘要恢复投影且不重复合流；到期冻结一并处理。
             # 无已落盘计划时 service.reconcile 直接返回，不误建总工程。

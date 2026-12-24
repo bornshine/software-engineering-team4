@@ -29,6 +29,7 @@ import yaml
 
 from .check_registry import CHECK_VERSION
 from .hashing import compute_file_sha256
+from .process_runner import run_configured_command
 from .schemas import (
     SAFE_IDENTIFIER_RE,
     CheckEvidenceRecord,
@@ -441,14 +442,9 @@ class WorkspaceManager:
                 if label == "smoke" and smoke_req_scope:
                     step_env = dict(os.environ)
                     step_env["SE_SMOKE_REQ_IDS"] = ",".join(smoke_req_scope)
-                proc = subprocess.run(
+                proc = run_configured_command(
                     cmd,
-                    shell=True,
-                    cwd=str(run_cwd),
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
+                    cwd=run_cwd,
                     timeout=timeout_sec,
                     env=step_env,
                 )

@@ -610,18 +610,6 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.export_change_request_v2(m.group(1), body))
                 return
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/acceptance-contract/migrate-v3", path)
-            if m:
-                self._send_json(
-                    200,
-                    engine.migrate_acceptance_basis_v2_to_v3(
-                        m.group(1),
-                        actor=str(body.get("actor") or "human_director"),
-                        note=str(body.get("note") or ""),
-                    ),
-                )
-                return
-
             m = re.fullmatch(r"/api/projects/([^/]+)/control/([a-z_]+)", path)
             if m:
                 self._send_json(200, engine.control(m.group(1), m.group(2)))

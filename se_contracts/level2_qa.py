@@ -2193,6 +2193,73 @@ def _defer_art_aesthetics(findings: List[VerifyFinding]) -> List[str]:
     return reviews
 
 
+def _plan_evidence_shards(
+    effective_files: List[str],
+    truncated_key_files: Sequence[str],
+    *,
+    max_shards: int = 4,
+) -> Optional[List[List[str]]]:
+    """Split ``effective_files`` into bounded shards so truncated key files get dedicated budgets."""
+    if len(effective_files) <= 1 or not truncated_key_files:
+        return None
+    truncated_set = {_norm_rel_path(p) for p in truncated_key_files if p}
+    primary: List[str] = [p for p in effective_files if _norm_rel_path(p) in truncated_set]
+    others: List[str] = [p for p in effective_files if _norm_rel_path(p) not in truncated_set]
+    if not primary:
+        return None
+    if len(primary) > max_shards:
+        return None
+    shards: List[List[str]] = [[p] for p in primary]
+    if others:
+        if len(shards) < max_shards:
+            shards.append(list(others))
+        else:
+            for idx, path in enumerate(others):
+                shards[idx % len(shards)].append(path)
+    return [s for s in shards if s]
+
+
+def _merge_sharded_reports(reports: Sequence[Level2Report], acs: Sequence[Dict[str, Any]]) -> Level2Report:
+    """Conservatively merge shard QA reports: any FAIL wins; PASS requires every shard PASS."""
+    by_ac: Dict[str, List[VerifyFinding]] = {}
+    for rep in reports:
+        for finding in rep.findings:
+            by_ac.setdefault(finding.ac_id, []).append(finding)
+    merged_findings: List[VerifyFinding] = []
+    ordered_ac_ids: List[str] = []
+    for ac in acs:
+        aid = str(ac.get("ac_id") or "").strip() if isinstance(ac, dict) else ""
+        if aid and aid not in ordered_ac_ids:
+            ordered_ac_ids.append(aid)
+    for aid in by_ac:
+        if aid not in ordered_ac_ids:
+            ordered_ac_ids.append(aid)
+    for aid in ordered_ac_ids:
+        items = by_ac.get(aid) or []
+        if not items:
+            continue
+        fails = [f for f in items if f.result == "FAIL"]
+        if fails:
+            merged_findings.append(fails[0])
+        else:
+            merged_findings.append(max(items, key=lambda f: len(f.evidence or "")))
+    decision = "FAIL" if (
+        any(r.decision == "FAIL" for r in reports)
+        or any(f.result == "FAIL" for f in merged_findings)
+    ) else "PASS"
+    reviewers = list(dict.fromkeys(r.reviewer_model for r in reports if r.reviewer_model))
+    notes = (
+        f"[L2-4 evidence_sharded: {len(reports)} shards] "
+        + " | ".join(r.notes[:180] for r in reports if r.notes)
+    )
+    return Level2Report(
+        decision=decision,  # type: ignore[arg-type]
+        reviewer_model=reviewers[0] if reviewers else "l2-qa",
+        findings=merged_findings,
+        notes=notes[:1500],
+    )
+
+
 def run_level2_qa(
     task: TaskRecord,
     ctx: Dict[str, Any],
@@ -2206,6 +2273,7 @@ def run_level2_qa(
     raise_on_invalid_checks: bool = False,
     qa_config: Dict[str, Any] | None = None,
     approved_scenarios_frozen: bool = False,
+    _shard_depth: int = 0,
 ) -> Level2Report:
     """
     §8.3 独立 QA L2 审阅（与作者不同实例、全新会话）：
@@ -2424,7 +2492,49 @@ def run_level2_qa(
     gate = evaluate_l2_contract_grounding(task, ctx, workdir, manifest_files, excerpts=api_excerpts)
     if ctx.get("acceptance_contract_sha256") and gate.get("truncated_key_files"):
         incomplete = set(gate["truncated_key_files"])
-        # 证据预算超限不再硬阻断：降级为可重试的「证据不全」NO_VERDICT（不产生语义判卷）。
+        if _shard_depth == 0 and len(effective_files) > 1:
+            shards = _plan_evidence_shards(effective_files, list(gate["truncated_key_files"]))
+            if shards and len(shards) > 1:
+                shards_fit = True
+                for shard in shards:
+                    shard_excerpts, _ = collect_artifact_excerpts(
+                        workdir,
+                        shard,
+                        include_images=False,
+                        **_l2_excerpt_budget(ctx, workdir, shard),
+                    )
+                    shard_gate = evaluate_l2_contract_grounding(
+                        task, ctx, workdir, manifest_files, excerpts=shard_excerpts
+                    )
+                    if shard_gate.get("truncated_key_files"):
+                        shards_fit = False
+                        break
+                if shards_fit:
+                    logger.info(
+                        "L2 QA 证据自动分片审阅 [task=%s shards=%s truncated=%s]",
+                        task.task_id,
+                        len(shards),
+                        sorted(incomplete),
+                    )
+                    shard_reports = [
+                        run_level2_qa(
+                            task,
+                            ctx,
+                            l1_report,
+                            bundle,
+                            workdir,
+                            changed_files=shard,
+                            candidate_files=manifest_files,
+                            is_mock_mode=False,
+                            raise_on_invalid_checks=raise_on_invalid_checks,
+                            qa_config=qa_config,
+                            approved_scenarios_frozen=approved_scenarios_frozen,
+                            _shard_depth=_shard_depth + 1,
+                        )
+                        for shard in shards
+                    ]
+                    return _merge_sharded_reports(shard_reports, acs)
+        # 单文件本身超过硬上限或分片上限不足：降级为可重试的「证据不全」NO_VERDICT（不产生语义判卷）。
         raise OrchestratorError(
             "ERR_L2_QA_EVIDENCE_INCOMPLETE",
             "独立审阅所需关键文件超出证据预算，证据不全（NO_VERDICT），可扩充预算或分片续读后重试。",

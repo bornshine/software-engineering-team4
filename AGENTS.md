@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-24（新增 §4.6 L2↔L3 对接合作规范；L2 G2 阻断展示/409 作业接管/`waiting_pilot` 提示修正、Magpie 本地建图修复、三层统一项目联动与刷新保留现场、计时/单输入系统场景编写加固；基于 `origin/new-SE@a7373ce`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-24（删减收敛完成：彻底移除平行 Stage B `acceptance_governor`/`acceptance_migration`/Stage B1 死代码与前端死按钮，修复 `deliberation/engine.py` `fixes_applied` 计数 bug；定版 §2.2 功能边界并新增 §4.7 代码规范——强制统一模型池、HTTP 限额、禁静默吞错、单一事实源等；基于 `origin/new-SE@9e23b70`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -70,11 +70,29 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
    - **接入安检**：`handoff_loader.py`、`contract_validator.py`（规范化 SHA-256、兼容 v1.0~v1.2、物理隔离 `ideas_backlog.md`）。
    - **建图排期与减重**：`dag_builder.py`（Kahn 判环）、`estimator.py`、`cpm.py`（关键路径与 4 级优先级）、`tech_bootstrap.py`（`ST_*/EVT_*/IN_*` 契约与独占写域）、`descoping.py`（`Q3→Q0` 减重与核心保护）。
    - **调度/收敛/升版**：`engine.py`、`project_fsm.py`（7 态与 G1~G4 门禁）、`job_runner.py`、`budget_guard.py`、`context_packer.py`（L2-5 契约 ID 白名单与内部符号分离）、`delta_reconciler.py`（L2-6 返工上限/停滞检测/`QA_FAILED` 终态/Delta RFC 精确复用）、`change_request.py`。
-   - **沙箱 Git / L1 校验 / 协议桥 / 可视化**：`git_sandbox.py`、`workspace_manager.py`、`harness_bootstrap.py`、`verifier/level1.py`、`check_registry.py`（`EXTENDED_CHECKS` 登记 4 项 `SEAM.*` 接缝检查与 2 项数值探针 `AUD.DUCKING.LATENCY_MS`/`PERF.FRAME_RATE.FPS`，不动 27 项 YAML 计数）、`deliverable_audit.py`、`e1_planner.py`、`e8_receiver.py`、`delegation_contract.py`、`execution_channel.py`、`integration_contract.py`、`topology.py`（只读拓扑、`arch.risks` 格式化与 `xintegr` 节点接缝回执/诊断投影）、`server.py`（含独立架构画布 `/architecture.html`、`/architecture/`，及接缝观测/迁移/CCR/撤回接口：`GET /acceptance-contract`、`GET /seam-receipts`、`POST /change-requests/v2`、`POST /acceptance-contract/migrate-v3`、`GET/POST /ccrs`、`POST /ccrs/<id>/decision`、`POST /acceptance-contract/changes/<id>/revoke`）。
-   - **L2 接缝治理、置信度归因、迁移与 Shadow-Mode 包络（A0a~Stage B2，2026-12-21，整合于 `origin/new-SE@bc5fb20` 之上）**：
-     - 与远端 `se_contracts/acceptance_contract.py`（单任务可执行契约与签名 CCR）零冲突并存，新增共享底座 `se_contracts/seam_governance.py`（冻结 `SeamVerifyReceipt`、`SeamReceiptStatus` 状态机、6 错误码、`[TARGET range=MIN~MAX target<=V]`/`target>=V` 零猜测解析器、`evaluate_target_threshold`/`resolve_threshold_ref`、`seam_scenario/v1`、结构化三元失败指纹 `compute_substantive_error_fingerprint` 与 `SubstantiveFailureTracker`）及 `se_contracts/seam_runner.py`（`seam_runner_code_digest()`、`SEAM.CONTRACT.SYMBOL_CLOSURE`、`SEAM.BUILD_AND_ENTRY_STATIC`、`SEAM.ASSET.INDEX_BINDING`、`SEAM.REPLAY.CROSS_MODULE`、`pack_tree_archive`/`extract_tree_from_delivery` 双模取树、L2 本地强制复跑 `HARD` 回放接缝 `l2_independent_rerun_hard_replay_seams` 与 Layer 1/2/3 防自证核销）。
-     - L2 编排器模块：`orchestrator/acceptance_compiler.py`（编译 `seam_clauses`/`seam_checkpoints`、R5-4 入口触发组硬校验、绑定资产交付物时自动发出 `SEAM.ASSET.INDEX_BINDING`）、`orchestrator/fault_localizer.py`（`fault_diagnosis/v1` 四级置信度 `INFRA`/`HIGH`/`MEDIUM`/`LOW`，保留 `solo_passed_tasks` 不替集成免责，`auto_reopen_high_confidence_only` 默认 `false`）、`orchestrator/acceptance_migration.py`（显式 `v2→v3` 条款 diff 迁移，变严/新接缝标脏且强制重走 G2 审批）、`orchestrator/acceptance_governor.py`（7 条 0-Token 包络守卫、Shadow Mode 默认开启恒返回 `REQUIRES_HUMAN`、`HARD`/冲突降档/`Q0` 硬锁仅人工、一键 `revoke`、`evaluate_shadow_mode_exit_gate` 强制 `N>=50` / 一致率 `>=90%` / 误放宽 `0%` / 零事故 / 负责人签批）、`orchestrator/change_request.py`（`change_request/v2` 与 `proven_capabilities` 三级分类）、`orchestrator/delta_reconciler.py`（依赖闭包含受影响 `XINTEG-*`/`QA-FINAL` 标脏，严格排除 `solo_only` 复用）；`se_contracts/release_plan.py` 以增量字段 `basis["seam_contract"]`/`seam_checkpoints`/`trusted_seam_runner_digests` 与远端 `basis["acceptance_contract"]` 零冲突共存；`se_contracts/scenario_runner.py` 增量支持 `seam_scenario/v1` 与 `author_seam_scenarios_for_matrix`（只引符号 `threshold_ref`）；`se_contracts/schemas.py::VerifyFinding` 与 `se_contracts/level2_qa.py` 新增可选结构化 `failure_category`（10 枚举）与 `failing_symbol_or_path`；`se_contracts/protocol.py` 新增 `ccr_decision` 与 `ADOPT_CONTRACT_REVISION`。
-     - L3 与前端配套：`execution_plane/total_store.py` 新增独立台账表 `total_seam_receipts`（6 元幂等主键含 `runner_env_digest`，不污染 `TotalPackageStatus`）；`execution_plane/total_merger.py` 两阶段 `promotion_pending` 提交 + `reconcile()` 崩溃恢复 + `_completion_blockers()` 阻断 `declare_complete`/`run_qa_final` + `FinalDelivery.tree_archive_ref`；`execution_plane/service.py` 写事务前附带 `seam_receipts`；`frontend/architecture.js` 在 `XINTEG` 抽屉展示真实接缝回执、归因诊断与导出 `change_request/v2` 按钮；`orchestrator_runtime.yaml` 默认 `ccr_enabled: false`、`envelope_policy.enabled: false`、`shadow_mode: true`。
+   - **沙箱 Git / L1 校验 / 协议桥 / 可视化**：`git_sandbox.py`、`workspace_manager.py`、`harness_bootstrap.py`、`verifier/level1.py`、`check_registry.py`（`EXTENDED_CHECKS` 登记 4 项 `SEAM.*` 接缝检查与 2 项数值探针 `AUD.DUCKING.LATENCY_MS`/`PERF.FRAME_RATE.FPS`，不动 27 项 YAML 计数）、`deliverable_audit.py`、`e1_planner.py`、`e8_receiver.py`、`delegation_contract.py`、`execution_channel.py`、`integration_contract.py`、`topology.py`（只读拓扑、`arch.risks` 格式化与 `xintegr` 节点接缝回执/诊断投影）、`server.py`（含独立架构画布 `/architecture.html`、`/architecture/`，以及唯一 CCR/接缝观测接口：`GET /acceptance-contract`、`GET /seam-receipts`、`POST /change-requests/v2`、`GET /execution/criteria-change-requests` 及 `adjudicate`/`reject`/`withdraw`/`review` 四条动作路由）。
+   - **L2 接缝治理与故障归因（已于 2026-12-24 收口：保留接缝与归因核心，删除重复 Stage B `acceptance_governor`/`acceptance_migration` 与 `/ccrs`/`/migrate-v3`/`/revoke` 平行路由）**：
+     - 保留共享底座 `se_contracts/seam_governance.py`（已裁去 Stage B1 死 CCR DTO/追踪器，聚焦冻结 `SeamVerifyReceipt`、`SeamReceiptStatus` 状态机、6 错误码、`[TARGET range=MIN~MAX target<=V]`/`target>=V` 解析器与 `seam_scenario/v1`）及 `se_contracts/seam_runner.py`（`seam_runner_code_digest()`、`SEAM.CONTRACT.SYMBOL_CLOSURE`、`SEAM.BUILD_AND_ENTRY_STATIC`、`SEAM.ASSET.INDEX_BINDING`、`SEAM.REPLAY.CROSS_MODULE`、双模取树与 L2 本地强制复跑 `HARD` 回放接缝）。
+     - 保留 L2 编排器模块：`orchestrator/acceptance_compiler.py`（编译 `seam_clauses`/`seam_checkpoints`、R5-4 入口触发组硬校验、绑定资产交付物时自动发出 `SEAM.ASSET.INDEX_BINDING`）、`orchestrator/fault_localizer.py`（`fault_diagnosis/v1` 四级置信度 `INFRA`/`HIGH`/`MEDIUM`/`LOW`，保留 `solo_passed_tasks` 不替集成免责，`auto_reopen_high_confidence_only` 默认 `false`）、`orchestrator/change_request.py`（`change_request/v2` 与 `proven_capabilities` 三级分类）、`orchestrator/delta_reconciler.py`（依赖闭包含受影响 `XINTEG-*`/`QA-FINAL` 标脏，严格排除 `solo_only` 复用）；唯一单任务验收契约与 CCR 审批/撤回/等价复核/迁移链统一走 `se_contracts/acceptance_contract.py` + `contract_checks.py` + `/execution/criteria-change-requests*`；`engine._build_criteria_fidelity_summary` 直接汇总权威 `criteria_change_requests` 台账。
+     - L3 与前端配套：`execution_plane/total_store.py` 独立台账表 `total_seam_receipts`（6 元幂等主键含 `runner_env_digest`，不污染 `TotalPackageStatus`）；`execution_plane/total_merger.py` 两阶段 `promotion_pending` 提交 + `reconcile()` 崩溃恢复 + `_completion_blockers()` 阻断 `declare_complete`/`run_qa_final` + `FinalDelivery.tree_archive_ref`；`execution_plane/service.py` 写事务前附带 `seam_receipts`；`frontend/architecture.js` 在 `XINTEG` 抽屉展示真实接缝回执、归因诊断与导出 `change_request/v2` 按钮；`frontend/app.js` 已删除死 `migrateBasisV2ToV3` / Shadow-Mode 退出闸门展示，仅保留单一权威 CCR 面板。
+
+### 2.2 功能范围定版（收敛期冻结清单，2026-12-24）
+
+在 `new-SE` 开启 `XINTEG-STATIC-01` 接缝硬门并稳定完成全链路真 API `RELEASED` 之前，**功能集合锁死如下，禁止再叠加新框架**：
+
+- **保留并打磨的核心能力（正式交付面）**：
+  1. **L1 讨论层（`Napori232`）**：Step0–Step5 流程、白板设计图、人类实时发言区「我想说」、符号闭合与验收意图标记（`[HARD]`/`[TARGET range=...]`/`[ADVISORY]`）、冻结 `HandoffBundle` 与 Delta RFC。
+  2. **L2 编排层（`osjkasi`）**：LLM 架构 DAG 拆解（`dag_architect`）、确定性 Kahn 建图/CPM 排期、R-02 垂直切片闸门、E12 减重、E1 授权派单、E8 回执对账与独立双盲 QA、**单一**验收契约（`acceptance-basis/v3` + `acceptance_contract.py` + `contract_checks.py`）与唯一 CCR 入口（`/execution/criteria-change-requests/*`）、跨模块 `XINTEG` 接缝核验（`acceptance_compiler.py` + `seam_runner.py` + `fault_localizer.py`）、独立全屏架构画布（`/architecture/`）。
+  3. **L3 执行层（`bornshine`）**：11 角色生产/审校/修复收敛、跨家族模型熔断与降级、总合流器（`TotalMerger`）与 `total_seam_receipts` 台账、HTML5 / Godot 4 双引擎插件与真实入口硬门（`html_release_entry.py` / `godot_release_entry.py`）、`tools/run_fullchain_godot.py`（含 `--stop-after-groups` 与 `--max-stale-waves` Canary 模式）。
+  4. **统一工作台与归档**：Studio 门户（`studio/`、`studio_frontend/`）、L3 实时大屏（`/screen/`）、`release/` 真 API 成品归档、`docs/reports/` 报告归档、`herme/` 速览文档。
+- **已删除（禁止死灰复燃）**：
+  - `orchestrator/acceptance_governor.py`（Shadow-Mode 平行包络治理）、`orchestrator/acceptance_migration.py`（平行 `v2→v3` diff 迁移器）、`se_contracts/seam_governance.py` 中 Stage B1 死 CCR DTO/追踪器、`tests/test_stage_b_ccr_governor.py`；
+  - 全部 5 条平行 HTTP 路由：`GET/POST /ccrs`、`POST /ccrs/<id>/decision`、`POST /acceptance-contract/changes/<id>/revoke`、`POST /acceptance-contract/migrate-v3`（已加 404 防回归断言锁死）；
+  - `orchestrator_runtime.yaml` 中休眠 `ccr_enabled` / `l3_substantive_failures_before_ccr` / `envelope_policy` 块及 `frontend/app.js` 死 `migrateBasisV2ToV3` 按钮与 B3 退出闸门展示。
+- **延后（全链真 API `RELEASED` 之前禁止立项）**：
+  - 自动包络调标 / Shadow Mode B3 退出闸门（统一等人工 CCR 全链稳定后再议）；
+  - 证据预算自动分片续读、Studio 启动异步化、额外可视化皮肤或新 L1 玩法视图；
+  - 任何试图把 JSON `transitions` DSL 扩张成图灵完备脚本的新规则。
 
 **整条链共同负责，不分层甩锅**：哪层出问题就地修哪层，计划、验收、发布一起复验。
 
@@ -355,7 +373,7 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 
 ### 4.1 反膨胀与防踩坑硬规矩（AI 与成员强制遵守）
 
-- **严禁“零冲突并存”造第二套轮子**：新增契约、CCR、审批、迁移、校验或 HTTP 路由前，必须先全仓检索是否已有同类实现；**只允许改造/合并进既有单一实现，禁止起新字段名或新路由并行共存**（历史教训：12-21 同日落地两套 CCR/验收契约导致 G2 重发布丢字段 fail-open；2026-12-24 阶段 1 `osjkasi` 已完成两套 CCR 路由与 `frontend/app.js` 统一收口）。
+- **严禁“零冲突并存”造第二套轮子**：新增契约、CCR、审批、迁移、校验或 HTTP 路由前，必须先全仓检索是否已有同类实现；**只允许改造/合并进既有单一实现，禁止起新字段名或新路由并行共存**（历史教训：12-21 同日落地两套 CCR/验收契约导致 G2 重发布丢字段 fail-open；2026-12-24 已完成彻底清理，平行模块与 5 条冗余路由均已删除并由 404 测试锁死）。
 - **严禁无 Git 历史快照覆盖与巨型提交**：所有合入必须基于 `origin/new-SE` 增量提交，禁止把脱离 Git 元数据的整文件“重构覆盖版”直接推主线覆盖他人修复；单次提交/PR 尽量控制在 **≤800 行有效代码**，大改动必须拆小 PR 逐批合入。
 - **禁止“正则反驳 LLM”与通用层游戏硬编码**：可确定性判定的条款（回放、符号、入口、数值范围）必须由确定性门前置判死并标明事实，**禁止再往 `se_contracts/level2_qa.py` 追加中文措辞正则去和 LLM 吵架**；严禁往 `orchestrator/`、`execution_plane/`、`se_contracts/` 写死单个游戏的状态名、推进量或题材特判。
 - **克制巨石膨胀与摘要互锁**：`execution_plane/service.py`、`orchestrator/engine.py`、`se_contracts/scenario_runner.py` 已严重巨石化，严禁继续往单文件成百上千行堆砌，新逻辑先拆独立模块；**新增 `*_sha256` / `*_digest` / `*_generation` 硬阻断门必须先论证必要性**——仅「最终发布树、批准场景、必做组集合」作为不可变发布硬门，批次标签、临时运行参数、重启配置等过程态严禁与不可变摘要互锁。
@@ -487,6 +505,74 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **回执漂移与补发死锁（12-20~23）**：同包快速返回旧回执、头提交漂移后仍复用；缺 `merge_audit_receipt` 时重派与补发都卡死；补发按 live 摘要重算失败 → 回执绑定冻结项目清单、只复用匹配当前验收依据的新回执；补发/重铸失败要有显式 `resend_request`/新 E1 出路（`ff59155`/`81f57ba`/`52191ad`）。
 - **无界返工与连坐（12-19~22）**：不设上限导致同一指纹 47 代；PASS 后“发现→追问→自动重跑”仍空转；单点失败被脚本扩至全部 8 组打回 → 只重开点名组、依赖闭包标 `DIRTY`、代次递增且受重试上限/无进展熔断约束（`v6.6`、`7d5b214`）。
 - **假绿与证据不足（12-19~24）**：多处接口 200、5/6 组合流但核心未接入、靠手改账本续跑；mock 808 项通过时仍有 L3-1~13 未修；真 API 发布只验证了单步游玩→胜，未做人工全流程试玩 → 只认必需组全量合流、真实入口与发布硬门，报告必须明示证据强度与未覆盖项。
+
+### 4.7 代码规范（由高频踩坑提炼，PR 审阅硬门）
+
+> 以下每条均来自本仓库真实事故与代码扫描，所有负责人与 AI 新增/修改代码必须逐条自查；违者直接打回，不予合入 `new-SE`。
+
+1. **必须走统一模型池，严禁硬编码模型名或绕过模式校验**
+   - 所有模型选择、槽位映射、`live`/`mock` 模式判定与 `fallback_model` 路由**必须经 `se_contracts/model_pool.py`（`ModelPool` / `resolve_pool_mode`）与 `model_library.py`（`ModelPoolStore` / `resolve_all_layer_routing`）**；
+   - **严禁**在业务代码、默认值或运行脚本里硬编码具体模型字符串或绕过 `/models` 存在性校验（历史教训：`tools/run_fullchain_godot.py` 硬编码 4 个已下线模型，导致 2026-12-24 L1 Step 2 直接 HTTP 404；扫描发现 `execution_plane/ai.py`、`escalation.py`、`architecture_planner.py` 仍残留硬编码模型名，后续触及须一并迁入模型池）；
+   - 必须遵守禁用模型黑名单（`qwen3.7-plus`、`deepseek-v4-pro`）及**跨家族独立性硬约束**（`producer`、`reviewer`、`total_qa`、`merge` 不得同源自审，`fallback_model` 同样受限）；
+   - `mock` 模式必须显式开启，配置冲突须抛 `PoolModeError`，**严禁静默把 `live` 降级为 `mock` 或用桩冒充真跑**。
+2. **所有 LLM/网关 HTTP 请求必须走 `se_llm/http_limits.py`**
+   - 禁止新增裸 `urllib.request.urlopen()` 无界读包调用；必须使用 `open_http_request` + `read_body`（带总时长 deadline、字节上限与分块读取）及带超时的信号量；
+   - HTTP 200 空正文（reasoning-only）按传输失败重试；`finish_reason` 为 `length`/`max_tokens` 或顶层 JSON 未闭合时必须抛 `ModelJsonError`，**严禁静默提取内嵌子 JSON 对象**；
+   - 推理型模型须显式支持 `reasoning_effort` 配置，防止 `max_tokens` 全耗在推理上返回空正文。
+3. **禁止静默吞错（`except Exception: pass`）与错误语义混淆**
+   - 涉及状态机、E1 授权、接缝回执、发布门禁与持久化读写一律 **fail-closed**——必须记录结构化日志并显式抛出或暂停激活（历史扫描：`orchestrator/` 曾有 15 处 `except Exception: pass`，其中 `engine.py` 8 处，直接导致 XINTEG 读失败放行）；
+   - 网络超时 / 429 / 5xx / JSON 截断一律归为 `NO_VERDICT` 或传输失败（`retryable=true`），**严禁记成内容质量 FAIL 触发返工或用 HTTP 200 包裹业务失败**。
+4. **单一事实源，禁止“四处手抄规则”与正则反驳 LLM**
+   - 单系统允许的 `inputs`/`states`/`events` 白名单统一调用 `se_contracts.task_owned_contract_symbols` 与 `StateEventsContract`；
+   - 回放与真游戏共用唯一规则解释器 `se_contracts/templates/rule_runtime.mjs|.gd`；确定性检查结论优先覆盖模型自述，**禁止再往 `se_contracts/level2_qa.py` 追加中文措辞正则去反驳 LLM**，也禁止写死单个游戏的状态名、推进数值或题材词。
+5. **严禁越界先推、巨石继续膨胀与残留未测脏代码**
+   - 严格遵守 §4.3 目录归属：改动他人目录或共享层（`se_contracts/`、`se_llm/`）必须走分支/PR 等对应负责人确认后再合入 `new-SE`，**严禁“先推主线再写请负责人复核”**；
+   - 严禁继续往巨石单文件（`service.py` 7.6K / `engine.py` 7.3K / `total_merger.py` 3.9K / `frontend/app.js` 6.8K / `deliberation_frontend/app.js` 5.9K）无节制堆砌新功能，新增逻辑优先拆成职责单一的小模块（单函数简洁、无无用导入/死分支）；
+   - **严禁带着已知 bug 推送**（反面教材：`af49e2e` 明知 `deliberation/engine.py` 留有无条件 `fixes_applied += 1` 缩进 bug 仍直接推上 `new-SE`，已于 2026-12-24 修复）。
+6. **架构拆粒度控制（防止串联概率衰减）**
+   - L2 架构拆解小游戏/垂直切片建议控制在 **≤6–8 个任务组**；禁止把简单项目过度切分为 16 组 / 56 任务，避免 LLM 串联直通率指数衰减与 429 雪崩。
+7. **过程态与发布不可变锚点解耦**
+   - 仅「最终发布树、G2 批准场景清单、必做组集合」绑定强不可变 SHA-256 发布硬门；**严禁**将 `SE_BATCH_LABEL`、临时 `selection_source`、重启时间、非功能性目录刷新等过程态纳入不可变摘要互锁。
+8. **测试自包含与密钥零入库**
+   - 新增/修改测试必须自包含：涉及引擎插件或模型设置的测试必须显式传参或使用受控夹具/`TemporaryDirectory`，**严禁隐式读取 `.studio_engine_plugins.json`、`.orchestrator/_qa_settings.json` 等 gitignored 文件**；Windows 权限或外部 CLI 缺失时显式 `skipTest`；
+   - 配置中只允许写 `api_key_env` 变量名，**严禁**在源码、YAML、JSON、测试、日志、报告与提交说明中写入或打印明文密钥；
+   - 所有报告统一入 `docs/reports/`，真 API `RELEASED` 成品统一入 `release/<html5|godot>/`（禁放 Mock），人类全景文档统一入 `herme/`；根目录禁止散落文件。
+
+### 4.8 使用 AI Agent 开发的高频失误根因与防复发规范
+
+> 2026-12-24 暗疾体检复盘：本仓库许多重复且隐蔽的 bug 并非业务本身多复杂，而是**多人并行用 AI Agent 局部迭代**时反复踩中同一类工程陷阱。以下把根因与硬性动作写死，**人和 AI 每次开工前、提交前均须对照**。
+
+#### 4.8.1 五大高频根因（为什么用 Agent 越改越多暗疾）
+
+1. **跨会话失忆 & 照抄过期上下文**：Agent 不知道某模型已停用/下线，直接从旧文档或旧测试里把 `qwen3.7-plus`、`deepseek-v4-pro`、`qwen3-coder-flash`、`kimi-k2.7-code`、`deepseek-v4.1-flash-1214` 原样搬进 `se_contracts/model_pool.py` 与 `orchestrator_runtime.yaml`，甚至写进 `tests/test_roster_defaults.py` 当“黄金标准”锁死。
+2. **局部最优与“零冲突并存”补丁癖**：Agent 遇到冲突或不熟悉既有实现时，倾向“另起一套字段/模块/路由”来规避改动风险，结果长出两套平行 CCR、8 处 `seam_acceptance_contract` / `acceptance_contract` 双键，以及 3 处各自维护的禁用模型名单。
+3. **用静默兜底换“表面绿灯”**：为了让测试或流程“先跑下去”，Agent 习惯写 `except Exception: pass`、拒收失败退回 `ack_incoming`（静默吞掉非法 L3 消息）、用中文正则反驳 LLM、以及改了注释却没改值（如 `tools/run_fullchain_godot.py` 注释写 180s、代码仍写 `timeout_sec: 600`）。
+4. **Mock 自证与未测先推**：单测只验证完美桩和本机 gitignored 状态，不跑真网关/`--dry-config`/契约级回放；改动后不复核 `git diff`，甚至带着明显缩进 bug（如 `fixes_applied += 1`）就推上主线。
+5. **巨石文件上反复局部追加**：`service.py`（7.9K）、`engine.py`（7.6K）、`total_merger.py`（4.1K）远超 Agent 单次上下文舒适区，局部补丁看不见全貌，导致常量分裂、死代码沉积、小游戏被拆成 16 组 56 任务。
+
+#### 4.8.2 开工前 & 提交前硬性清单（防复发）
+
+- **先搜后建（Search Before Create）**：新增 DTO、路由、常量、黑名单、配置字段前，先全仓搜索同义实现；已有事实源必须复用或收敛，禁止再造平行副本（如禁用模型只改 `se_contracts.model_pool.BANNED_MODELS`）。
+- **默认表与测试禁锁禁用/过期模型**：凡涉及模型默认表、YAML 或脚本，提交前对照 `BANNED_MODELS` 与网关 `/models` 清单；单测必须加“不包含禁用模型”断言，禁止把历史快照模型名当永久真理。
+- **失败必须显式可见（Fail-Closed）**：除明确无副作用的可选清理外，禁止 `except Exception: pass`；涉及拒收、授权、回执、持久化的异常必须 `logger.warning/error` 并返回失败/阻塞状态，绝不能退回 `ack` 或返回成功。
+- **注释、常量、测试同源复核**：改配置上限/超时/路由时，必须顺带核对相邻注释与 `git diff`；对 `run_fullchain_godot.py` 改动必须附跑 `python tools/run_fullchain_godot.py dry-config`。
+- **给 Agent 下任务必附三要素**：① 允许改动的目录/文件边界；② “禁改门禁/禁新造平行机制/禁静默兜底”；③ 明确要跑的定向 L0 + 差异自查命令（不满足不得宣称完成）。
+
+#### 4.8.3 历史技术债偿还状态（2026-12-24 已核销 vs 分期）
+
+**已在本轮核销（附定向回归单测 `tests/test_tech_debt_hardening.py`）**：
+
+- **统一「模型池认领角色」契约收口**：明确 `se_contracts/model_pool.py` 为契约层（`BANNED_MODELS`、模式校验、缺槽默认回退）、`model_library.py` 为认领层（`ModelPoolStore.export_role_claims()` / `resolve_all_layer_routing()`）；`filter_auto_discovered_entries()` 与 `resolve_all_layer_routing()` 强制拦截 `BANNED_MODELS`（即使关闭贵模型过滤或手工 override 也自动忽略并告警）。
+- **`orchestrator/engine.py` 双键收口**：全部 3 处 `state["seam_acceptance_contract"] = ...` 双写已移除，统一写 `state["acceptance_contract"]` 并经 `_get_acceptance_contract_raw()` 单口读取（兼容老状态文件只读回退）。
+- **配置命令 `shell=True` 收口**：新增 `se_contracts/process_runner.py`（`run_configured_command`），无 shell 控制符的命令一律分词 + `shutil.which` 解析并走 `shell=False`；仅在含 `&&`/`||`/`|` 等显式运算符时告警回退 `shell=True`。已接入 `integration_workspace.py` 与 `scenario_runner.py` 全部 3 处调用点。
+- **L2 QA 证据预算自动分片**：`se_contracts/level2_qa.py` 在多文件关键摘录超预算时自动按 `_plan_evidence_shards`（≤4 片）独立预检与分片审阅，经 `_merge_sharded_reports` 保守汇总（任一片 FAIL 即 FAIL）；仅单文件自身超硬上限或超分片上限时才报 `ERR_L2_QA_EVIDENCE_INCOMPLETE`（`NO_VERDICT`）。
+- **静默吞错清理**：全仓 prod `except ...: pass` 从 89 处降至 64 处（`orchestrator/engine.py` 8→0、`studio/server.py` 9→1、`execution_plane/service.py` 7→3），剩余主要为 `unlink`/`close`/`chmod`/`rfile.read`/SQLite 幂等 DDL 等无副作用清理。
+
+**仍需分期偿还（不建议单轮大拆，避免在真 API 基线前引入大面积回归风险）**：
+
+- `se_contracts/level2_qa.py` 中隔离在 `_is_legacy_xiyou_sys_context()` 白名单后的遗留 `_SYS_*_RE` 正则（仍被 `tests/test_rule_semantics_repair.py` 回归覆盖）及 `scenario_runner.py`/`integ_runtime.py`/`context.py` 遗留题材词，待旧项目彻底下线后统一移除；
+- 33 个 ≥1,000 行巨石文件（`service.py` 7.9K、`engine.py` 7.6K、`total_merger.py` 4.1K、`frontend/app.js` 7.2K、`deliberation_frontend/app.js` 6.2K）按职责边界分阶段拆分，每批拆完须过全量 L0 + 跨层 E2E；
+- `run_fullchain_godot.py` 仍保持 `--dry-config` 不 import 产品代码的独立性，后续可把 L1/L2/L3 装配也改为读取 `ModelPoolStore.export_role_claims()` 导出的统一角色认领表。
 
 ## 5. 模型与计费
 
