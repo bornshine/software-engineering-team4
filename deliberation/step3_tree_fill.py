@@ -24,6 +24,15 @@ from .schemas import (
 
 ALL_DISCIPLINES: List[DisciplineName] = ["system", "narrative", "art", "audio"]
 
+FROZEN_CANONICAL_RULE = (
+    "【冻结骨架唯一事实源】payload.frozen_skeleton 是整部游戏已冻结的设定底稿，payload.seed_idea 是最高边界。"
+    "其中已定稿的玩法名词、物件/角色/场景专名、门禁句与评语原句、候选词与按钮短词、数字、胜负条件及对应关系，"
+    "各工种必须逐字沿用，不得改写成同义句、换字、另起新句或新增与之矛盾的说法；"
+    "你的工种需要写到这些专名、原句或数值时，先从 frozen_skeleton 对应节点的 brief_goal / delta_brief / "
+    "shared_kit_summary 等处找出原文照抄；不需要重复时也绝不得写出与它冲突的另一版。"
+    "镜头、动效、声音、界面结构可以展开为可验收需求，但玩家可见文字与规则事实以冻结骨架为唯一口径。"
+)
+
 DISCIPLINE_ROLE_ZH = {
     "system": "程序系统",
     "narrative": "叙事文案",
@@ -370,6 +379,7 @@ def run_step3_tree_fill(
                 f"{ACCEPTANCE_INTENT_RULE}"
                 f"{UI_SIMPLICITY_HARD_RULE}"
                 f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+                f"{FROZEN_CANONICAL_RULE}"
                 "一次性产出本系统的 5 槽位、系统需求卡与跨场景通用表现需求（不得重复拆分具体场景资产）。"
                 '严格只输出一个合法 JSON 对象：{"anchor_heading": str, "entry_trigger": str, "core_rules": str, '
                 '"win_exit": str, "fail_exit": str, "experience_intent": str, "acceptance_oracle": str, "anchor_polish_note": str, '
@@ -389,6 +399,7 @@ def run_step3_tree_fill(
                 "root": skeleton.root.model_dump(mode="json"),
                 "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
                 "system_node": sys_node.model_dump(mode="json"),
+                "frozen_skeleton": skeleton.model_dump(mode="json"),
                 "human_directives": directives,
             },
             timeout_sec=180,
@@ -479,11 +490,13 @@ def run_step3_tree_fill(
             '你是本场景内容牵头方。在唤醒其他工种前，先写 5 行极简场景情绪节拍卡（起承转合与静默/高潮拐点），供其余工种同步对齐。'
             f"{UI_SIMPLICITY_HARD_RULE}"
             f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+            f"{FROZEN_CANONICAL_RULE}"
             '严格只输出一个合法 JSON 对象：{"emotion_beats": [str, str, str, str, str]}。',
             {
                 "leaf": leaf.model_dump(mode="json"),
                 "parent_summary": parent_summary,
                 "root_promise": skeleton.root.core_experience_promise,
+                "frozen_skeleton": skeleton.model_dump(mode="json"),
                 "human_directives": directives,
             },
         )
@@ -510,6 +523,7 @@ def run_step3_tree_fill(
                     f"{ACCEPTANCE_INTENT_RULE}"
                     f"{UI_SIMPLICITY_HARD_RULE}"
                     f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+                    f"{FROZEN_CANONICAL_RULE}"
                     "严格依据本场景 5 行情绪节拍卡与冻结符号表产出场景绑定需求，绝不越界重写全局系统或已冻结设定。"
                     '严格只输出一个合法 JSON 对象：{"deliverable": {"req_id": str, "discipline": "' + disc + '", '
                     '"tree_path": str, "title": str, "linked_gdd_ref": str, "priority": "P0"|"P1"|"P2", "size_hint": "S"|"M"|"L", '
@@ -524,6 +538,7 @@ def run_step3_tree_fill(
                     "emotion_beats": beats,
                     "symbol_registry": skeleton.symbol_registry.model_dump(mode="json"),
                     "canon_entries": [c.model_dump(mode="json") for c in canon_entries],
+                    "frozen_skeleton": skeleton.model_dump(mode="json"),
                     "human_directives": directives,
                 },
                 timeout_sec=180,
@@ -624,7 +639,10 @@ def run_step3_tree_fill(
     tree_reduce(boundary, skeleton, step3)
 
     # ---- 3D：四工种通读各自归并后的整张需求表，生成全局 understanding_echo ----
-    generate_whole_table_echoes(boundary, step3, registry, human_directives=directives, emit=emit)
+    generate_whole_table_echoes(
+        boundary, step3, registry, skeleton=skeleton,
+        human_directives=directives, emit=emit,
+    )
     # 回填进归并草稿
     for disc in ALL_DISCIPLINES:
         if disc in step3.understanding_echoes and disc in step3.reduced_requirements:
@@ -694,7 +712,9 @@ def generate_copywriting_pack(
                         {
                             "discipline": d.discipline,
                             "title": d.title,
-                            "spec_excerpt": short_text(d.deliverable_spec, 220),
+                            "spec_excerpt": d.deliverable_spec,
+                            "deliverable_spec": d.deliverable_spec,
+                            "acceptance_criteria": list(d.acceptance_criteria),
                         }
                         for d in wf.deliverables
                     ],
@@ -704,17 +724,18 @@ def generate_copywriting_pack(
         {
             "sys_id": sf.sys_id,
             "title": sf.system_deliverable.title,
-            "entry_trigger": short_text(sf.entry_trigger, 160),
-            "core_rules": short_text(sf.core_rules, 320),
-            "win_exit": short_text(sf.win_exit, 160),
-            "fail_exit": short_text(sf.fail_exit, 160),
-            "experience_intent": short_text(sf.experience_intent, 160),
+            "entry_trigger": sf.entry_trigger,
+            "core_rules": sf.core_rules,
+            "win_exit": sf.win_exit,
+            "fail_exit": sf.fail_exit,
+            "experience_intent": sf.experience_intent,
+            "business_rules": list(sf.system_deliverable.business_rules),
         }
         for sf in step3.system_fills.values()
     ]
     resp = adp.invoke(
         "step3_copywriting",
-        COPYWRITING_PROMPT + "\n" + HUMAN_DIRECTIVES_PROMPT_RULE,
+        COPYWRITING_PROMPT + "\n" + HUMAN_DIRECTIVES_PROMPT_RULE + "\n" + FROZEN_CANONICAL_RULE,
         {
             "project_id": boundary.project_id,
             "project_name": boundary.project_name,
@@ -726,6 +747,7 @@ def generate_copywriting_pack(
                 "shared_entities": [e.model_dump(mode="json") for e in skeleton.root.shared_entities],
             },
             "canon": [c.model_dump(mode="json") for c in canon_entries],
+            "frozen_skeleton": skeleton.model_dump(mode="json"),
             "systems": systems_payload,
             "scenes": scenes_payload,
             "human_directives": directives,
@@ -1208,6 +1230,7 @@ def generate_whole_table_echoes(
     step3: Step3State,
     registry: AdapterRegistry,
     *,
+    skeleton: Optional[GameTreeSkeleton] = None,
     human_directives: Optional[List[str]] = None,
     emit: Optional[LiveEmitter] = None,
 ) -> None:
@@ -1223,21 +1246,23 @@ def generate_whole_table_echoes(
             "step3_understanding_echo",
             f'你是 {disc} 专家。通读已归并的整张 {disc} 纯需求表，用 <=150 字大白话输出反向复述，验证对整部游戏体验理解无跑偏。'
             f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
+            "复述只能压缩与转述表内明确写出的事实；不得另造专名、原文台词、数字或与表内/冻结骨架不一致的新说法。"
             '严格只输出一个合法 JSON 对象：{"summary": str, "anti_examples": [str, str]}。',
             {
                 "project_id": boundary.project_id,
                 "seed_idea": boundary.seed_idea,
                 "discipline": disc,
                 "global_constraints": tbl.get("global_constraints", {}),
+                "frozen_skeleton": skeleton.model_dump(mode="json") if skeleton is not None else None,
+                "milestone_scope": tbl.get("milestone_scope", ""),
                 "deliverables_summary": [
                     {
                         "req_id": x["req_id"],
                         "title": x["title"],
                         "linked_gdd_ref": x["linked_gdd_ref"],
-                        "spec_excerpt": short_text(
-                            str(x.get("deliverable_spec") or "；".join(str(r) for r in x.get("business_rules", []))),
-                            140,
-                        ),
+                        "deliverable_spec": str(x.get("deliverable_spec") or ""),
+                        "business_rules": list(x.get("business_rules", [])),
+                        "acceptance_criteria": list(x.get("acceptance_criteria", [])),
                     }
                     for x in tbl.get("stage_deliverables", [])
                 ],

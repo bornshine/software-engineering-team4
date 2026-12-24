@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -2124,7 +2125,10 @@ class DeliberationEngine:
 
         # 锁外执行确定性 Tree Reduce 与整表复述模型调用
         tree_reduce(candidate.boundary, candidate.step2.frozen_skeleton, candidate.step3)
-        generate_whole_table_echoes(candidate.boundary, candidate.step3, self.registry)
+        generate_whole_table_echoes(
+            candidate.boundary, candidate.step3, self.registry,
+            skeleton=candidate.step2.frozen_skeleton,
+        )
         for d, echo in candidate.step3.understanding_echoes.items():
             if d in candidate.step3.reduced_requirements:
                 candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
@@ -2230,8 +2234,62 @@ class DeliberationEngine:
 
         def _clean_text(val: str) -> str:
             s = PLACEHOLDER_RE.sub("按当前体验方案执行", val or "")
-            s = HOW_BLACKLIST_RE.sub("交互表现层", s)
+            # 连同版本号和「引擎」后缀一起替换，避免留下「… 4 引擎」这类半截实现词
+            s = re.sub(
+                r"\b(?:Godot|Unity|Unreal|UE5)\b(?:\s*\d+(?:\.\d+)*)?\s*(?:引擎|engine)?",
+                "通用表现层",
+                s,
+                flags=re.IGNORECASE,
+            )
+            s = HOW_BLACKLIST_RE.sub("通用表现层", s)
             return s.strip()
+
+        def _clean_str_list(vals: Any) -> Tuple[List[str], bool]:
+            src = [str(x or "") for x in (vals or [])]
+            cleaned = [_clean_text(x) for x in src]
+            return cleaned, cleaned != src
+
+        def _clean_deliverable(item: Any) -> int:
+            """清洗任一交付项里的玩家可见/规则文本；保留 ID、路径与符号引用不动。"""
+            n = 0
+            for field in ("title", "deliverable_spec"):
+                raw_v = str(getattr(item, field, "") or "")
+                cleaned_v = _clean_text(raw_v)
+                if cleaned_v and cleaned_v != raw_v:
+                    setattr(item, field, cleaned_v)
+                    n += 1
+            for field in ("inputs", "business_rules", "edge_cases"):
+                raw_list = list(getattr(item, field, []) or [])
+                cleaned_list, changed = _clean_str_list(raw_list)
+                if changed:
+                    setattr(item, field, cleaned_list)
+                    n += 1
+            cleaned_ac, ac_changed = _clean_acceptance(getattr(item, "acceptance_criteria", []))
+            if ac_changed:
+                item.acceptance_criteria = cleaned_ac
+                n += 1
+            return n
+
+        def _clean_json_strings(val: Any) -> Tuple[Any, int]:
+            """递归清洗冻结骨架里的文本事实（冻结设定是在 Step2 写出的，可能夹带实现词）。"""
+            if isinstance(val, str):
+                cleaned = _clean_text(val)
+                return cleaned, int(cleaned != val)
+            if isinstance(val, list):
+                out, n = [], 0
+                for x in val:
+                    c, k = _clean_json_strings(x)
+                    out.append(c)
+                    n += k
+                return out, n
+            if isinstance(val, dict):
+                out_d, n = {}, 0
+                for k, v in val.items():
+                    c, m = _clean_json_strings(v)
+                    out_d[k] = c
+                    n += m
+                return out_d, n
+            return val, 0
 
         def _clean_acceptance(val: Any) -> Tuple[List[str], bool]:
             """验收标准是 List[str]，必须逐元素清洗并保持列表类型，绝不能 str() 整体替换。"""
@@ -2245,6 +2303,13 @@ class DeliberationEngine:
 
         # 锁外执行清洗、节奏校准、Tree Reduce 与整表复述 LLM 调用
         fixes_applied = self._declare_missing_symbols(candidate, _last.issues if _last else [])
+        # 0. 冻结骨架自身若含引擎名/占位词，tree_reduce 会把它抄进需求表；先在副本上洗净再归并
+        _sk = candidate.step2.frozen_skeleton
+        if _sk is not None:
+            _sk_data, _sk_changed = _clean_json_strings(_sk.model_dump(mode="json"))
+            if _sk_changed:
+                candidate.step2.frozen_skeleton = _sk.__class__.model_validate(_sk_data)
+                fixes_applied += _sk_changed
         # 1. 清理系统 5 槽位缺失、占位词与底层技术实现黑名单
         for sf in candidate.step3.system_fills.values():
             title = sf.system_deliverable.title or sf.sys_id
@@ -2261,15 +2326,22 @@ class DeliberationEngine:
                 if cleaned != raw_val:
                     setattr(sf, slot_name, cleaned)
                     fixes_applied += 1
-            for d_field in ("title", "deliverable_spec"):
-                raw_d = str(getattr(sf.system_deliverable, d_field, "") or "")
-                cleaned_d = _clean_text(raw_d)
-                if cleaned_d and cleaned_d != raw_d:
-                    setattr(sf.system_deliverable, d_field, cleaned_d)
+            for slot_name in ("anchor_heading", "experience_intent", "anchor_polish_note"):
+                raw_val = str(getattr(sf, slot_name, "") or "")
+                cleaned = _clean_text(raw_val)
+                if cleaned != raw_val:
+                    setattr(sf, slot_name, cleaned)
                     fixes_applied += 1
-            cleaned_ac, ac_changed = _clean_acceptance(sf.system_deliverable.acceptance_criteria)
-            if ac_changed:
-                sf.system_deliverable.acceptance_criteria = cleaned_ac
+            fixes_applied += _clean_deliverable(sf.system_deliverable)
+            for common_item in sf.common_deliverables:
+                fixes_applied += _clean_deliverable(common_item)
+        for rule in candidate.step3.system_interaction_matrix:
+            for field in ("concurrent_trigger", "resolution_rule"):
+                raw_val = str(getattr(rule, field, "") or "")
+                cleaned = _clean_text(raw_val)
+                if cleaned != raw_val:
+                    setattr(rule, field, cleaned)
+                    fixes_applied += 1
                 fixes_applied += 1
 
         # 2. 清理场景填写与跨部门交付项中的占位词/黑名单
@@ -2279,16 +2351,7 @@ class DeliberationEngine:
                 wf.emotion_beats = new_beats
                 fixes_applied += 1
             for item in wf.deliverables:
-                for field in ("title", "deliverable_spec"):
-                    raw_v = str(getattr(item, field, "") or "")
-                    cleaned_v = _clean_text(raw_v)
-                    if cleaned_v and cleaned_v != raw_v:
-                        setattr(item, field, cleaned_v)
-                        fixes_applied += 1
-                cleaned_ac, ac_changed = _clean_acceptance(item.acceptance_criteria)
-                if ac_changed:
-                    item.acceptance_criteria = cleaned_ac
-                    fixes_applied += 1
+                fixes_applied += _clean_deliverable(item)
 
         # 2.5 重复 req_id 去重（多 SYS 的 common_deliverables 常撞号）+ 模板 Canon 与种子对齐
         _seen_req = set()
@@ -2335,7 +2398,13 @@ class DeliberationEngine:
 
         candidate.step4_patch_rounds += 1
         tree_reduce(candidate.boundary, candidate.step2.frozen_skeleton, candidate.step3)
-        generate_whole_table_echoes(candidate.boundary, candidate.step3, self.registry, emit=emit)
+        generate_whole_table_echoes(
+            candidate.boundary,
+            candidate.step3,
+            self.registry,
+            skeleton=candidate.step2.frozen_skeleton,
+            emit=emit,
+        )
         for d, echo in candidate.step3.understanding_echoes.items():
             if d in candidate.step3.reduced_requirements:
                 candidate.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")
@@ -2383,6 +2452,9 @@ class DeliberationEngine:
                     "逐条对照 issues 的 suggested_fix 改写方向，只修改 issue 指向的对象："
                     "understanding_echoes 中对应工种的 summary，或 canon_entries 中对应 canon 的 immutable_facts。"
                     "所有改写必须与 seed_idea 严格对齐，不得派生种子中不存在的功能、系统或情绪误导。"
+                    "payload.frozen_skeleton 是冻结的设定原文：复述或改写里出现的专名、门禁句、评语、候选词、按钮短词与规则事实，"
+                    "必须逐字引用其中已定稿的原句，不得另造同义句、换字或引入冻结骨架中不存在的新说法；"
+                    "若某工种表内文字与冻结骨架冲突，以冻结骨架为准改写该复述。"
                     "未提及的工种与 canon 一律不要出现在补丁里。"
                     '严格只输出一个合法 JSON 对象：{"echo_summaries": {discipline: 新summary}, '
                     '"canon_facts": {canon_id: [facts]}}；无需修改的键省略，全部无需修改时输出空对象。'
@@ -2404,6 +2476,10 @@ class DeliberationEngine:
                         str(k): v.model_dump(mode="json") for k, v in candidate.step3.understanding_echoes.items()
                     },
                     "canon_entries": [c.model_dump(mode="json") for c in candidate.canon_entries],
+                    "frozen_skeleton": (
+                        candidate.step2.frozen_skeleton.model_dump(mode="json")
+                        if candidate.step2.frozen_skeleton is not None else None
+                    ),
                 },
             )
             if not resp.ok:
@@ -2556,7 +2632,10 @@ class DeliberationEngine:
         # 锁外执行 Delta 相关的整表复述 / 增量抽牌模型调用
         if rfc.delta_tier == "TIER_A_LOCAL_TUNING":
             if session.boundary and session.step2.frozen_skeleton:
-                generate_whole_table_echoes(session.boundary, session.step3, self.registry)
+                generate_whole_table_echoes(
+                    session.boundary, session.step3, self.registry,
+                    skeleton=session.step2.frozen_skeleton,
+                )
                 for d, echo in session.step3.understanding_echoes.items():
                     if d in session.step3.reduced_requirements:
                         session.step3.reduced_requirements[d]["understanding_echo"] = echo.model_dump(mode="json")

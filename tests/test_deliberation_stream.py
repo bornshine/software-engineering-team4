@@ -100,6 +100,26 @@ class TestStreamSupport(unittest.TestCase):
         self.assertEqual(out.payload.get("result"), "完整")
         self.assertEqual(out.calls_used, 2)
 
+    def test_empty_200_content_is_retried_as_transport_failure(self):
+        """网关 200 但正文为空（如 reasoning-only）不得当 JSON 格式错直接失败。"""
+        adapter = _make_adapter()
+        empty = (
+            _sse_chunk("", finish_reason="stop") + "data: [DONE]\n\n"
+        ).encode("utf-8")
+        ok = (
+            _sse_chunk('{"result": "重试成功"}', finish_reason="stop")
+            + "data: [DONE]\n\n"
+        ).encode("utf-8")
+        responses = iter([
+            _FakeResp(empty, "text/event-stream"),
+            _FakeResp(ok, "text/event-stream"),
+        ])
+        with mock.patch.object(api_adapter, "_open_http_request", side_effect=lambda req, *, timeout: next(responses)):
+            out = adapter.invoke("step2", "sys", {"a": 1}, max_attempts=2)
+        self.assertTrue(out.ok, out.error_message)
+        self.assertEqual(out.payload.get("result"), "重试成功")
+        self.assertEqual(out.calls_used, 2)
+
     def test_plain_json_fallback_when_server_ignores_stream(self):
         """服务端忽略 stream 参数、返回普通 JSON（Content-Type 非 SSE）时按原路径解析。"""
         adapter = _make_adapter()

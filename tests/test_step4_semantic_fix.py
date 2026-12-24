@@ -188,6 +188,65 @@ class TestStep4SemanticFix(unittest.TestCase):
         entry = next(c for c in sess2.canon_entries if c.canon_id == "CANON-SEM-1")
         self.assertEqual(entry.immutable_facts, ["玩家通过单次点击开门推进游戏。"])
 
+    def test_autofix_cleans_frozen_skeleton_and_all_deliverable_text(self) -> None:
+        """冻结骨架与全部交付字段的引擎词必须被机械清洗，语义补丁必须拿到清洗后的骨架。"""
+        eng = _make_engine(self._tmp)
+        pid = "sem-fix-clean-scope"
+        sess = _drive_to_step3_done(eng, pid)
+        sk = sess.step2.frozen_skeleton
+        assert sk is not None
+        sk.milestone_scope = "纯 2D，Godot 4 引擎竖切片"
+        sk.root.ten_sec_store_pitch = "用 Unity 做的单键开门小游戏"
+        sk.systems[0].brief_goal = "用 Godot 4 引擎执行核心规则"
+        sf = next(iter(sess.step3.system_fills.values()))
+        sf.entry_trigger = "用 Godot 4 引擎触发本系统"
+        sf.experience_intent = "Unity 引擎下的紧张体验"
+        sf.system_deliverable.business_rules.append("用 GDScript 写状态机")
+        sf.system_deliverable.inputs.append("Godot 4 手柄输入")
+        sf.system_deliverable.edge_cases.append("Unity 崩溃时重开")
+        if sf.common_deliverables:
+            sf.common_deliverables[0].deliverable_spec += " Godot 4 引擎渲染。"
+        wf = next(iter(sess.step3.world_fills.values()))
+        wf.emotion_beats[0] += "（Godot 4 引擎震动）"
+        wf.deliverables[0].deliverable_spec += " Godot 4 引擎演出。"
+        eng.store.save_session(sess)
+        _inject_semantic_report(eng, pid)
+
+        stub = _StubLeadAdapter(_ok_patch({"echo_summaries": {"system": "单次点击开门，一按即胜。"}}))
+        eng.registry._adapters["lead_designer"] = stub
+
+        sess2, report = eng.step4_auto_fix(pid)
+
+        self.assertTrue(report.passed)
+        sk2 = sess2.step2.frozen_skeleton
+        assert sk2 is not None
+        self.assertNotIn("Godot", sk2.milestone_scope)
+        self.assertNotIn("Unity", sk2.root.ten_sec_store_pitch)
+        self.assertNotIn("Godot", sk2.systems[0].brief_goal)
+        self.assertIn("通用表现层", sk2.milestone_scope)
+        sf2 = next(iter(sess2.step3.system_fills.values()))
+        self.assertNotIn("Godot", sf2.entry_trigger)
+        self.assertNotIn("Unity", sf2.experience_intent)
+        for field in ("inputs", "business_rules", "edge_cases"):
+            joined = " ".join(getattr(sf2.system_deliverable, field))
+            self.assertNotIn("Godot", joined)
+            self.assertNotIn("GDScript", joined)
+            self.assertNotIn("Unity", joined)
+        if sf2.common_deliverables:
+            self.assertNotIn("Godot", sf2.common_deliverables[0].deliverable_spec)
+        wf2 = next(iter(sess2.step3.world_fills.values()))
+        self.assertNotIn("Godot", " ".join(wf2.emotion_beats))
+        self.assertNotIn("Godot", wf2.deliverables[0].deliverable_spec)
+        reduced_dump = repr(sess2.step3.reduced_requirements)
+        self.assertNotIn("Godot", reduced_dump)
+        self.assertNotIn("Unity", reduced_dump)
+        # 语义补丁在清洗后的骨架上运行：不能把旧的 Godot 口径回填给 lead_designer
+        self.assertEqual(len(stub.calls), 1)
+        payload_sk = stub.calls[0]["payload"]["frozen_skeleton"]
+        self.assertNotIn("Godot", payload_sk["milestone_scope"])
+        self.assertNotIn("Godot", payload_sk["systems"][0]["brief_goal"])
+        self.assertEqual(payload_sk["milestone_scope"], sk2.milestone_scope)
+
     def test_fuse_relaxed_when_fixable_issues_remain(self) -> None:
         eng = _make_engine(self._tmp)
         pid = "sem-fix-fuse"

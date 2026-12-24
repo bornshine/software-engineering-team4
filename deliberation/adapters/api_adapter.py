@@ -374,6 +374,15 @@ class ApiRuntimeAdapter:
                 choice0 = (raw.get("choices") or [{}])[0] if isinstance(raw.get("choices"), list) else {}
                 finish_reason = choice0.get("finish_reason") if isinstance(choice0, dict) else None
                 content = self._extract_content(raw, protocol)
+                if not content.strip():
+                    # 网关偶发 200 + finish_reason=stop 但正文为空（reasoning 模型
+                    # 只返回思考流或上游瞬时截断）。这不是格式错误，不能消耗
+                    # JSON 修复机会后直接失败；按传输失败重试，耗尽后明确报空。
+                    last_err = "返回内容为空"
+                    if attempt + 1 < total_attempts:
+                        time.sleep(self.backoff_base_sec * (2**attempt))
+                        continue
+                    break
                 if finish_reason == "length" and protocol == "openai_compat" and not length_retry_used:
                     length_retry_used = True
                     cur_max_tokens = 32000
