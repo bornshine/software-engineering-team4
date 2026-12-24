@@ -110,14 +110,63 @@ def godot_executable():
 
 
 # ---------------------------------------------------------------- 模型装配
+def _normalize_claim_model(name):
+    """剥离 magpie auto/ 前缀以适配兼容网关裸模型名。"""
+    raw = str(name or "").strip()
+    while raw.lower().startswith("auto/"):
+        raw = raw[len("auto/"):].strip()
+    return raw
+
+
+def load_model_claims(path):
+    """加载统一模型池导出的 model-claims/v1 JSON 文件（不 import 产品代码）。"""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        raise SystemExit(f"模型认领文件不存在: {p}")
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise SystemExit(f"无法解析模型认领文件 {p}: {type(exc).__name__}: {exc}")
+    if not isinstance(data, dict) or not isinstance(data.get("claims"), dict):
+        raise SystemExit(f"模型认领文件格式无效（缺少 claims 对象）: {p}")
+    return data
+
+
+def _claim_model(model_claims, layer, *keys, default):
+    """按层与角色键读取认领模型名（自动剥离 auto/ 前缀），缺省或 mock 回退默认值。"""
+    if not model_claims:
+        return default
+    layer_map = (model_claims.get("claims") or {}).get(layer) or {}
+    if not isinstance(layer_map, dict):
+        return default
+    for key in keys:
+        entry = layer_map.get(key)
+        if entry is None:
+            continue
+        if isinstance(entry, dict):
+            if str(entry.get("adapter") or "").strip().lower() == "mock":
+                continue
+            raw = entry.get("model")
+        else:
+            raw = entry
+        text = str(raw or "").strip()
+        if text:
+            return _normalize_claim_model(text)
+    return default
+
+
 def _check_model(name):
-    assert name not in FORBIDDEN, f"禁止模型: {name}"
-    assert not name.startswith("auto/"), f"magpie 模型名未换百炼名: {name}"
-    if MODEL_CATALOG is not None and name not in MODEL_CATALOG:
+    raw = str(name or "").strip()
+    bare = _normalize_claim_model(raw)
+    if bare.lower() in FORBIDDEN:
+        raise SystemExit(f"禁止模型: {raw}")
+    if raw.lower().startswith("auto/"):
+        raise SystemExit(f"magpie 模型名未换百炼名: {raw}")
+    if MODEL_CATALOG is not None and raw not in MODEL_CATALOG:
         raise SystemExit(
-            f"模型 {name} 不在网关 /models 清单中；请更新 run_fullchain_godot.py 的有效模型映射，"
+            f"模型 {raw} 不在网关 /models 清单中；请更新 run_fullchain_godot.py 的有效模型映射，"
             "或在真实网关恢复该模型后再运行。")
-    return name
+    return raw
 
 
 def l3_model(api_base, name, env="SE_REAL_API_KEY", strong=False):
@@ -130,36 +179,38 @@ def l3_model(api_base, name, env="SE_REAL_API_KEY", strong=False):
             "reasoning_stall_sec": 120}
 
 
-def build_roster(api_base):
+def build_roster(api_base, *, model_claims=None):
     """11 角色：4 执行 + 4 验收 + 分派 + 合流 + 总合流 QA + 程序升级档。"""
+    cm = lambda role_id, default: _claim_model(  # noqa: E731
+        model_claims, "execution", f"exec::{role_id}", role_id, default=default)
     return {
         "mode": "live",
         "producers": [
             # 各工种生产者配跨家族 fallback_model（429/故障自动降级），且严格避开同工种 reviewer 与 total_qa(glm-5.4)。
             {"id": "system", "discipline": "system",
-             **l3_model(api_base, "qwen3.8-max", strong=True),
+             **l3_model(api_base, cm("producer:system", "qwen3.8-max"), strong=True),
              "fallback_model": _check_model("kimi-k3.1-pro")},
             {"id": "narrative", "discipline": "narrative",
-             **l3_model(api_base, "qwen3.8-max", strong=True),
+             **l3_model(api_base, cm("producer:narrative", "qwen3.8-max"), strong=True),
              "fallback_model": _check_model("kimi-k3.1-pro")},
             {"id": "art", "discipline": "art",
-             **l3_model(api_base, "qwen3.8-max", strong=True),
+             **l3_model(api_base, cm("producer:art", "qwen3.8-max"), strong=True),
              "fallback_model": _check_model("deepseek-v4.1-flash")},
             {"id": "audio", "discipline": "audio",
-             **l3_model(api_base, "qwen3.8-max", strong=True),
+             **l3_model(api_base, cm("producer:audio", "qwen3.8-max"), strong=True),
              "fallback_model": _check_model("kimi-k3.1-pro")},
         ],
         "reviewers": {  # 与同工种执行跨家族（模型表硬规则，ai_settings 保存时拦截同模型同提供商）
-            "system": l3_model(api_base, "deepseek-v4.1-flash", strong=True),
-            "narrative": l3_model(api_base, "glm-5.4", strong=True),
-            "art": l3_model(api_base, "kimi-k3.1-pro", strong=True),
-            "audio": l3_model(api_base, "glm-5.4", strong=True),
+            "system": l3_model(api_base, cm("reviewer:system", "deepseek-v4.1-flash"), strong=True),
+            "narrative": l3_model(api_base, cm("reviewer:narrative", "glm-5.4"), strong=True),
+            "art": l3_model(api_base, cm("reviewer:art", "kimi-k3.1-pro"), strong=True),
+            "audio": l3_model(api_base, cm("reviewer:audio", "glm-5.4"), strong=True),
         },
-        "dispatch": l3_model(api_base, "qwen3.8-flash"),
-        "merge": l3_model(api_base, "kimi-k3.1-pro", strong=True),
+        "dispatch": l3_model(api_base, cm("dispatch", "qwen3.8-flash")),
+        "merge": l3_model(api_base, cm("merge", "kimi-k3.1-pro"), strong=True),
         # glm-5.4 与生产 qwen3.8-max 异构；fallback qwen4-max 与 merge kimi 异构。
         # fallback 只在传输失败时降级，判卷标准不变。
-        "total_qa": {**l3_model(api_base, "glm-5.4", env="QA_API_KEY", strong=True),
+        "total_qa": {**l3_model(api_base, cm("total_qa", "glm-5.4"), env="QA_API_KEY", strong=True),
                      "max_tokens": 16384, "fallback_model": _check_model("qwen4-max")},
         # 升级档统一 qwen4-max。
         "escalation": {"system": {"enabled": True, "rework_threshold": 2,
@@ -178,12 +229,13 @@ def l1_spec(api_base, name):
             "api_key_env": "SE_REAL_API_KEY"}
 
 
-def build_l1_config(api_base):
+def build_l1_config(api_base, *, model_claims=None):
     """deliberation_runtime.yaml 的等价装配：本机网关 adapter 全部换成兼容接口
     （provider=compatible, api_base=SE_API_BASE, 裸模型名）。
     state/handoff/memory 全指向 run_state/l1，避免持久化 settings 覆盖
     （_runtime_settings.json / _model_pool.json 在 state_root 下）。"""
-    s = lambda n: l1_spec(api_base, n)  # noqa: E731
+    s = lambda role_key, default: l1_spec(  # noqa: E731
+        api_base, _claim_model(model_claims, "deliberation", role_key, default=default))
     return {
         "state_root": str(RUN / "l1" / ".deliberation"),
         "handoff_root": str(RUN / "l1" / "handoff"),
@@ -192,17 +244,27 @@ def build_l1_config(api_base):
         "runtime_adapters": {
             # qwen3.8-max 在 Step2 大 JSON 起草上实测数分钟不出正文/空响应；
             # L1 主策与评审改用 qwen4-max（同网关稳定快速），L3 仍保留强档生产。
-            "lead_designer": s("qwen4-max"),
-            "card_draw_pool": [s("qwen3.8-flash"), s("qwen4-max"), s("glm-5.4")],
-            "feasibility_and_fusion_judge": s("glm-5.4"),
+            "lead_designer": s("lead_designer", "qwen4-max"),
+            "card_draw_pool": [
+                s("card_pool:0", "qwen3.8-flash"),
+                s("card_pool:1", "qwen4-max"),
+                s("card_pool:2", "glm-5.4"),
+            ],
+            "feasibility_and_fusion_judge": s("feasibility_and_fusion_judge", "glm-5.4"),
             "roundtable_reviewers": {
-                "commercial_player": s("qwen4-max"), "narrative": s("glm-5.4"),
-                "tech": s("deepseek-v4.1-flash"), "art": s("kimi-k3.1-pro")},
-            "conflict_triage": s("deepseek-v4.1-flash"),
+                "commercial_player": s("reviewer:commercial_player", "qwen4-max"),
+                "narrative": s("reviewer:narrative", "glm-5.4"),
+                "tech": s("reviewer:tech", "deepseek-v4.1-flash"),
+                "art": s("reviewer:art", "kimi-k3.1-pro"),
+            },
+            "conflict_triage": s("conflict_triage", "deepseek-v4.1-flash"),
             "tree_fill_specialists": {
-                "system": s("qwen4-max"), "narrative": s("glm-5.4"),
-                "art": s("kimi-k3.1-pro"), "audio": s("deepseek-v4.1-flash")},
-            "post_write_auditor": s("glm-5.4"),
+                "system": s("specialist:system", "qwen4-max"),
+                "narrative": s("specialist:narrative", "glm-5.4"),
+                "art": s("specialist:art", "kimi-k3.1-pro"),
+                "audio": s("specialist:audio", "deepseek-v4.1-flash"),
+            },
+            "post_write_auditor": s("post_write_auditor", "glm-5.4"),
         },
         "policy": {"max_skeleton_revisions": 2, "max_pile_b_rounds": 2,
                    "max_step4_patch_rounds": 2, "max_first_5min_concepts": 3,
@@ -215,11 +277,18 @@ def build_l1_config(api_base):
     }
 
 
-def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, dag_mode="api"):
+def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, dag_mode="api",
+                    model_claims=None):
     """orchestrator_runtime.yaml 等价装配（不读 yaml，运行现场配置独立；
     fresh state_root 避开 _architect_settings.json 持久化覆盖）。
     dag_mode='api' 开 LLM 建图；'off' 则 _plan_and_compile_architecture 返回 None，
     走 dag_builder 确定性基线（HTML 真跑用的就是 off）。"""
+    arch_model = _claim_model(
+        model_claims, "orchestrator", "orch::ROLE_DAG_ARCHITECT", "ROLE_DAG_ARCHITECT",
+        default="deepseek-v4.1-flash")
+    qa_model = _claim_model(
+        model_claims, "orchestrator", "orch::ROLE_QA_INTEG", "ROLE_QA_INTEG",
+        default="glm-5.4")
     return {
         "acceptance_governance": {"new_project_basis_version": "acceptance-basis/v3",
                                   "executable_xinteg_enabled": True},
@@ -237,7 +306,7 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
             # opencode-go/deepseek-v4.1-flash 容易触 429 且 16K 易截断。改用本机网关
             # deepseek-v4.1-flash（reasoning_effort=none）+ 跨家族 fallback kimi-k3.1-pro，
             # 并将 max_tokens 给足 32768（ARCHITECT_MAX_TOKENS_LIMIT），L2 QA 仍保持 glm-5.4 异构。
-            "provider": "compatible", "model": _check_model("deepseek-v4.1-flash"),
+            "provider": "compatible", "model": _check_model(arch_model),
             "fallback_model": _check_model("kimi-k3.1-pro"),
             "api_base": api_base, "api_key_env": "SE_REAL_API_KEY",
             # 大 handoff 的架构 JSON 生成实测超过 300s；用足架构师通道允许的 600s 单次预算，
@@ -252,7 +321,7 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
         },
         # L2 QA（终检/合流复验）同总合流用 glm-5.4（流式，QA 超时上限 180 秒）；fallback 只在传输失败时降级。
         "qa_verifier": {"mode": "api", "provider": "compatible",
-                        "model": _check_model("glm-5.4"), "fallback_model": _check_model("qwen4-max"),
+                        "model": _check_model(qa_model), "fallback_model": _check_model("qwen4-max"),
                         "api_base": api_base, "api_key_env": "QA_API_KEY", "stream": True,
                         "timeout_sec": 180, "max_attempts": 3, "max_tokens": 16384},
         "policy": {"max_attempts": 3, "human_spot_check": []},  # yaml 默认 ["AUD"]，真跑清空
@@ -287,14 +356,15 @@ def assert_no_forbidden(obj, path="$"):
 
 
 # ---------------------------------------------------------------- L1 驱动
-def run_l1(api_base, *, allow_fuse_waiver=False):
+def run_l1(api_base, *, allow_fuse_waiver=False, model_claims=None):
     """Step0->Step5 全自动驱动（人工关口显式自动审批+留痕）。返回 handoff 目录。
     顺序照 tests/test_deliberation_v2.py::_run_to_frozen_v1（mock 已验证路径）。"""
     sys.path.insert(0, str(ROOT))
     from deliberation.engine import DeliberationEngine
     from deliberation.schemas import Step0FormInput
 
-    eng = DeliberationEngine(build_l1_config(api_base), base_dir=ROOT, force_mock=False)
+    eng = DeliberationEngine(build_l1_config(api_base, model_claims=model_claims),
+                             base_dir=ROOT, force_mock=False)
     assert not eng.is_mock_mode()
     try:
         sess = eng.get_session(PROJECT_ID)
@@ -430,11 +500,11 @@ def make_exec(state_dir, shared, contracts=None):
     return rt, srv
 
 
-def make_engine(api_base, base, port, *, dag_mode="api"):
+def make_engine(api_base, base, port, *, dag_mode="api", model_claims=None):
     from orchestrator.engine import OrchestratorEngine
     return OrchestratorEngine(
         build_l2_config(api_base, base / "orch", base / "ws", base / "shared",
-                        base / "exec", port, dag_mode=dag_mode),
+                        base / "exec", port, dag_mode=dag_mode, model_claims=model_claims),
         base_dir=ROOT, force_mock=False, integration_owner="execution")
 
 
@@ -476,7 +546,7 @@ def _check_published_seams(published):
 
 
 def plan_and_contract(api_base, handoff, base, *, dag_mode="api",
-                      allow_arch_fallback=False):
+                      allow_arch_fallback=False, model_claims=None):
     """第一遍：exec 无契约 + engine dag 开，load+G1 后读 published plan 定契约。
     与 HTML 的 phase0(mock, dag off) 不同：LLM 建图结果不可预知，契约必须
     在真 plan 出来之后定；第二遍同 state 目录 RESUME 重启带契约的 exec，
@@ -486,7 +556,8 @@ def plan_and_contract(api_base, handoff, base, *, dag_mode="api",
     shared.mkdir(parents=True, exist_ok=True)
     exec_rt, srv = make_exec(base / "exec", shared)
     try:
-        engine = make_engine(api_base, base, srv.server_port, dag_mode=dag_mode)
+        engine = make_engine(api_base, base, srv.server_port, dag_mode=dag_mode,
+                             model_claims=model_claims)
         session, mode = engine.load_project(handoff, engine_plugin_id=ENGINE_ID)
         pid, spec = session.project_id, session.spec_version
         tp = session.tech_profile
@@ -858,11 +929,11 @@ def restore_merged_blocked_reason(gid, grp, qa_rejected_groups=()):
 
 def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, max_waves=24,
              restore_merged=False, max_stale_waves=3, allow_operator_reopen=False,
-             stop_after_groups=()):
+             stop_after_groups=(), model_claims=None):
     base = RUN / "real"
     pid, spec, contract = plan_and_contract(
         api_base, handoff, base, dag_mode=dag_mode,
-        allow_arch_fallback=allow_arch_fallback)
+        allow_arch_fallback=allow_arch_fallback, model_claims=model_claims)
 
     # 第二遍：同 state 重启，exec 带发布契约，engine RESUME 校验 plan 不变
     shared = base / "shared"
@@ -872,7 +943,8 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
     waves_used = 0
     exec_rt, srv = make_exec(base / "exec", shared, contracts=[contract])
     try:
-        engine = make_engine(api_base, base, srv.server_port, dag_mode=dag_mode)
+        engine = make_engine(api_base, base, srv.server_port, dag_mode=dag_mode,
+                             model_claims=model_claims)
         session, mode = engine.load_project(handoff, engine_plugin_id=ENGINE_ID)
         assert session.project_id == pid
         state = engine._load_e1_e8_state(engine.get_session(pid))
@@ -884,7 +956,8 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
         exec_rt.load_handoff(handoff, engine_plugin_id=ENGINE_ID,
                              selection_source="l3_handoff_explicit")
         cur = exec_rt.ai_settings(pid)
-        exec_rt.ai_settings(pid, {"revision": cur["revision"], "roster": build_roster(api_base),
+        exec_rt.ai_settings(pid, {"revision": cur["revision"],
+            "roster": build_roster(api_base, model_claims=model_claims),
             "force": True, "actor": AUTO,
             "reason": f"{AUTO}: 批次 {BATCH} 运营强制装配本轮 roster（审计留痕）"})
         eff = exec_rt.ai_settings(pid)
@@ -1525,13 +1598,18 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
 
 
 # ---------------------------------------------------------------- 入口
-def dry_config():
+def dry_config(model_claims=None):
     """只装配+校验配置（假 api_base），不读密钥、不 import 产品、不调 API。"""
+    if model_claims is None:
+        env_claims = (os.environ.get("SE_MODEL_CLAIMS_FILE") or "").strip()
+        if env_claims:
+            model_claims = load_model_claims(env_claims)
     fake = "https://example.invalid/v1"
-    cfg = {"l1": build_l1_config(fake),
+    cfg = {"l1": build_l1_config(fake, model_claims=model_claims),
            "l2": build_l2_config(fake, RUN / "real/orch", RUN / "real/ws",
-                                 RUN / "real/shared", RUN / "real/exec", 0),
-           "roster": build_roster(fake),
+                                 RUN / "real/shared", RUN / "real/exec", 0,
+                                 model_claims=model_claims),
+           "roster": build_roster(fake, model_claims=model_claims),
            "exec": build_exec_config(RUN / "real/exec", RUN / "real/shared")}
     assert_no_forbidden(cfg)
     print(json.dumps(cfg, ensure_ascii=False, indent=1))
@@ -1544,6 +1622,8 @@ def build_arg_parser():
     ap.add_argument("phase", choices=["dry-config", "l1", "l2l3", "all"], nargs="?",
                     default="dry-config")
     ap.add_argument("--handoff", type=pathlib.Path, help="l2l3 阶段的 handoff 目录")
+    ap.add_argument("--model-claims", type=str, default="",
+                    help="统一模型池导出的 model-claims/v1 JSON 路径（也可用环境变量 SE_MODEL_CLAIMS_FILE）")
     ap.add_argument("--dag-mode", choices=["api", "off"], default="api")
     ap.add_argument("--allow-arch-fallback", action="store_true",
                     help="LLM 建图回退确定性基线时仍继续")
@@ -1566,8 +1646,10 @@ def build_arg_parser():
 def main(argv=None):
     ap = build_arg_parser()
     args = ap.parse_args(argv)
+    claims_path = (args.model_claims or os.environ.get("SE_MODEL_CLAIMS_FILE") or "").strip()
+    model_claims = load_model_claims(claims_path) if claims_path else None
     if args.phase == "dry-config":
-        return dry_config()
+        return dry_config(model_claims=model_claims)
     RUN.mkdir(parents=True, exist_ok=True)
     if os.environ.get("SE_FRESH") == "1" and args.phase == "all":
         existing = [x.name for x in RUN.iterdir() if x.name not in ()]
@@ -1577,7 +1659,8 @@ def main(argv=None):
     enable_godot_plugin()
     handoff = args.handoff
     if args.phase in ("l1", "all"):
-        handoff = run_l1(api_base, allow_fuse_waiver=args.allow_step4_fuse_waiver)
+        handoff = run_l1(api_base, allow_fuse_waiver=args.allow_step4_fuse_waiver,
+                         model_claims=model_claims)
         (RUN / "handoff_path.txt").write_text(str(handoff))
         if args.phase == "l1":
             return 0
@@ -1590,7 +1673,8 @@ def main(argv=None):
                     restore_merged=args.restore_merged,
                     max_stale_waves=args.max_stale_waves,
                     allow_operator_reopen=args.allow_operator_reopen,
-                    stop_after_groups=parse_stop_after_groups(args.stop_after_groups))
+                    stop_after_groups=parse_stop_after_groups(args.stop_after_groups),
+                    model_claims=model_claims)
 
 
 if __name__ == "__main__":

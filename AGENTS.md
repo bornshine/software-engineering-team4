@@ -566,13 +566,16 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **`orchestrator/engine.py` 双键收口**：全部 3 处 `state["seam_acceptance_contract"] = ...` 双写已移除，统一写 `state["acceptance_contract"]` 并经 `_get_acceptance_contract_raw()` 单口读取（兼容老状态文件只读回退）。
 - **配置命令 `shell=True` 收口**：新增 `se_contracts/process_runner.py`（`run_configured_command`），无 shell 控制符的命令一律分词 + `shutil.which` 解析并走 `shell=False`；仅在含 `&&`/`||`/`|` 等显式运算符时告警回退 `shell=True`。已接入 `integration_workspace.py` 与 `scenario_runner.py` 全部 3 处调用点。
 - **L2 QA 证据预算自动分片**：`se_contracts/level2_qa.py` 在多文件关键摘录超预算时自动按 `_plan_evidence_shards`（≤4 片）独立预检与分片审阅，经 `_merge_sharded_reports` 保守汇总（任一片 FAIL 即 FAIL）；仅单文件自身超硬上限或超分片上限时才报 `ERR_L2_QA_EVIDENCE_INCOMPLETE`（`NO_VERDICT`）。
+- **模型池认领导出 CLI 与全链脚本接入（Batch 1）**：新增 `tools/export_model_claims.py`（导出脱敏 `model-claims/v1` 快照，支持 `--settings`/`--no-discover`/`-o`）；`tools/run_fullchain_godot.py` 新增可选 `--model-claims` / `SE_MODEL_CLAIMS_FILE` 读取统一认领表并剥离 `auto/` 前缀、统一经 `_check_model()` 拦禁用/过期模型，同时保持 `dry-config` 零产品代码 import（附 `tests/test_model_claims_cli.py`）。
+- **遗留 `xiyou` 正则模块隔离（Batch 2）**：将 `se_contracts/level2_qa.py` 中 `_SYS_*_RE` 与 `_refute_sys_contract_claim` 整体提取至独立模块 `se_contracts/_legacy_sys_rebuttal.py`（零反向导入，`level2_qa.py` 净减 324 行，规则摘要哈希完全不变；附 `tests/test_legacy_sys_rebuttal_isolation.py`）。
 - **静默吞错清理**：全仓 prod `except ...: pass` 从 89 处降至 64 处（`orchestrator/engine.py` 8→0、`studio/server.py` 9→1、`execution_plane/service.py` 7→3），剩余主要为 `unlink`/`close`/`chmod`/`rfile.read`/SQLite 幂等 DDL 等无副作用清理。
+- **全量 L0 门禁基线（2026-12-24）**：`python tools/test_gate.py full --jobs 8` **138/138 PASS / 1329 ran / 14 skipped / 0 failures / 0 errors / 281.61s**；`ui_truth_frontend_ok`、`arch_viz_frontend_ok (641 checks)`、`dry-config` 全绿。
 
-**仍需分期偿还（不建议单轮大拆，避免在真 API 基线前引入大面积回归风险）**：
+**仍需分期偿还（等干净基线通过真 API 测试后再拆，避免重构与业务逻辑问题混杂）**：
 
-- `se_contracts/level2_qa.py` 中隔离在 `_is_legacy_xiyou_sys_context()` 白名单后的遗留 `_SYS_*_RE` 正则（仍被 `tests/test_rule_semantics_repair.py` 回归覆盖）及 `scenario_runner.py`/`integ_runtime.py`/`context.py` 遗留题材词，待旧项目彻底下线后统一移除；
-- 33 个 ≥1,000 行巨石文件（`service.py` 7.9K、`engine.py` 7.6K、`total_merger.py` 4.1K、`frontend/app.js` 7.2K、`deliberation_frontend/app.js` 6.2K）按职责边界分阶段拆分，每批拆完须过全量 L0 + 跨层 E2E；
-- `run_fullchain_godot.py` 仍保持 `--dry-config` 不 import 产品代码的独立性，后续可把 L1/L2/L3 装配也改为读取 `ModelPoolStore.export_role_claims()` 导出的统一角色认领表。
+- **Batch 3（L3 巨石拆分，`bornshine`）**：`execution_plane/service.py`（7,932 行）与 `execution_plane/total_merger.py`（4,079 行）按 Mixin 零行为改动拆分；
+- **Batch 4（L2 巨石拆分，`osjkasi`）**：`orchestrator/engine.py`（7,588 行）与 `orchestrator/descoping.py`（2,516 行）按 Mixin/Planner 零行为改动拆分；
+- **遗留退役清理**：待旧 `xiyou` 项目彻底下线后整文件移除 `se_contracts/_legacy_sys_rebuttal.py` 及 `scenario_runner.py`/`integ_runtime.py`/`context.py` 遗留题材词。
 
 ## 5. 模型与计费
 
