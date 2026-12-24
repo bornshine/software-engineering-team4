@@ -44,7 +44,8 @@
 ## 五、门禁与测试
 
 - 全量 `python tools/test_gate.py full --jobs 8`（15:01–15:15，`.team/l2_resolve_20261224/full_gate_after_gate_timeout.log`）：**133 模块 / 133 通过 / 0 失败；1294 ran / 17 skipped / 0 failures / 0 errors；840.13s；PASS**。
-- ⚠️ 该次门禁在 15:26 之后的 planner 拆模块/新回归改动**之前**；此后只跑了 `tests.test_v6_architecture`（23 tests OK，`.team/l2_resolve_20261224/test_v6_architecture_split.log`）与 arch repair tests（22 OK，`arch_repair_tests.log`），**未再全量门禁**。
+- 该次门禁在 15:26 之后的 planner 拆模块/新回归改动**之前**（当时只另跑了 `tests.test_v6_architecture` 23 OK 与 arch repair 22 OK）。
+- **补跑（最新源码，含 17:26 三提交）**：`python tools/test_gate.py full --jobs 8`，18:11–18:24，`.team/l2_resolve_20261224/full_gate_final_1811.log`：**133 模块 / 133 通过 / 0 失败；1297 ran / 17 skipped / 0 failures / 0 errors；796.63s；PASS**。
 - 前轮修复：`test_check_presentation.py` 改指 12-24 新包；`test_playwindow::test_symlinks` 无权限时 skip；`test_total_merger` 偶发超时经单跑通过（`.team/l2_resolve_20261224/test_total_merger_targeted.log`）。
 
 ## 六、未闭环项
@@ -52,7 +53,7 @@
 1. **SYS-001 需负责人拍板**：第 3 轮收敛硬闸，自动审批不得重开；需决定是否按「验收标准不变」再授权一轮，或修改契约/场景口径（须走 G2/TARGET 变更路径）。
 2. 证据预算自动分片/摘要续读仍未实现（`se_contracts/level2_qa.py:2425-2436` 抛 `ERR_L2_QA_EVIDENCE_INCOMPLETE`）。
 3. G2 重冻结 L2→L3 重派端到端测试仍缺（代码在 `orchestrator/engine.py:4979-5006`、`:3358-3527`）。
-4. 最新源码改动后未重跑全量门禁。
+4. ~~最新源码改动后未重跑全量门禁~~ → 已在 18:11–18:24 补跑 133/133 PASS（`full_gate_final_1811.log`）。
 
 ## 七、证据路径
 
@@ -61,3 +62,4 @@
 - L2 状态：`.team/l2_resolve_20261224/realrun9/real/orch/one-click-door-godot/{session_state.json,architecture_plan.json,e1_e8_state.json,events.jsonl}`
 - L1 handoff：`.team/l2_resolve_20261224/realrun1/l1/handoff/one-click-door-godot/v1.0.0`
 - 门禁日志：`.team/l2_resolve_20261224/full_gate_after_gate_timeout.log`
+- 最终门禁日志（最新源码）：`.team/l2_resolve_20261224/full_gate_final_1811.log`

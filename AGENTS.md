@@ -115,8 +115,8 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
   - 真实 L1 handoff 冻结（`realrun1/l1/handoff/one-click-door-godot/v1.0.0`，`8425a9ba5b678534`）；L2 真 LLM 建图成功（`arch source llm_repaired`, 无确定性回退，`published plan 64153aa80384f1db`，16 组/56 任务）；场景经 operator auto 审批后派发，L3 真跑 24 波，仅 `TG-BOOTSTRAP-TECH` 的 TECH-001 通过并 activate（唯一成功任务），其余 14 组因挂起未激活。
   - 卡点：**SYS-001 收敛硬闸第 3 轮 `WAITING_DISPOSITION`**（block `ab944e24-…`，round 3，fp `9d21adee…`，blocked 10:00:39Z）。47 版全部 REJECT；第 47 版 `SYS.L1.v1` 13 条 failed（SC02/SC05/SC06 断言失败，SC01/03/04 PASS）。前两轮曾 `operator_auto_approver` RETRY_ORIGINAL 解挂（round 1/2），第 3 轮未再解挂。**需负责人拍板**（再授权或改契约/场景，须走 G2/TARGET 变更）。
   - 当日修复提交：L1 Step4 冻结骨架清洗与空正文重试、L2 架构师 reasoning_effort/建图确定性修复、tools 全链脚本网关模型校验与测试环境自包含。
-  - 门禁：`full_gate_after_gate_timeout.log` 133 模块 133 通过 / 1294 ran / 17 skipped（15:01–15:15）；此后 planner 拆模块改动后仅跑 `test_v6_architecture` 23 OK + arch repair 22 OK，**未重跑全量门禁**。
-  - 仍未闭环：证据预算自动分片（`se_contracts/level2_qa.py:2425-2436`）、G2 重冻结 L2→L3 重派 E2E 测试、最新源码后全量门禁。
+  - 门禁：最新源码（含 17:26 三提交）全量 `python tools/test_gate.py full --jobs 8` **133/133 PASS / 1297 ran / 17 skipped / 796.63s**（`full_gate_final_1811.log`，18:11–18:24）；此前一手为 `full_gate_after_gate_timeout.log` 133/133（1294 ran）。
+  - 仍未闭环：证据预算自动分片（`se_contracts/level2_qa.py:2425-2436`）、G2 重冻结 L2→L3 重派 E2E 测试。
 
 - **L2 交互根治、三层项目统一联动与场景编写加固（2026-12-24，基于 `a7373ce`，待跨负责人复核 `se_contracts/` 与 `deliberation_frontend/`）**：
   - L2 编排前端与本地建图（`osjkasi` 范围）：`frontend/app.js`（`?v=7.0.4`）与 `frontend/index.html` 修复字典形态 `dispatch_blockers`/`scenario_authoring_errors` 展示、刷新后从 `/control-jobs` 恢复 G2 审批与运行中按钮态、`409 ERR_JOB_CONFLICT` 自动接入 `active_job_id` 轮询，以及 `waiting_pilot` 误报红框与派发提示顺序（新增 `presentDispatchResult`）；`orchestrator/architecture_planner.py` 对本地 `magpie`/`ollama`/`lmstudio` provider 不再在缺 `MAGPIE_API_KEY` 环境变量时提前报错退回 `deterministic_fallback`。
