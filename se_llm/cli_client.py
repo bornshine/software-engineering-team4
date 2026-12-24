@@ -149,8 +149,22 @@ def extract_json_object(raw_text: str) -> Dict[str, Any]:
 
     best_obj: Optional[Dict[str, Any]] = None
     best_span = -1
+    first_brace = text.find("{")
+    starts_with_object = first_brace >= 0 and not text[:first_brace].strip()
     for strict_mode in (True, False):
         decoder = json.JSONDecoder(strict=strict_mode)
+        if starts_with_object:
+            # When the text begins directly with '{', a failed decode at index 0
+            # means the top-level JSON object is broken or truncated (e.g. hit
+            # max_tokens). Never skip past index 0 to silently return an inner
+            # child object from inside the unclosed outer JSON.
+            try:
+                obj, _end = decoder.raw_decode(text, first_brace)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+            continue
         for idx, ch in enumerate(text):
             if ch != "{":
                 continue

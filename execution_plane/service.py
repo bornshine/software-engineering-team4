@@ -165,7 +165,7 @@ SCHEDULE_PRESSURE_FORCE_DEDUP_SECONDS = 60.0
 #: AI.REVIEW.v1 只做静态审阅：以可见全文 + 确定性 L1/FILE.MANIFEST 检查为准，
 #: 不要求 reviewer 执行 node/build/test；实际运行验证由 L2 receive / QA-FINAL 执行。
 #: Godot SYS 通用生产规则（由契约/验收条款生成具体数值与标识，不写游戏专属状态名）。
-GODOT_SYS_RULES = (
+GODOT_SYS_PRODUCE_RULES = (
     "Godot SYS 只负责 game/src/systems/<小写req_id>/<小写req_id>_system.json 和授权域内测试。"
     "主场景、se_drive 接线由 INTEG 负责，回放器由平台提供。禁止要求 SYS 修改这些文件。"
     "inputs/states/events 必须逐字复制 state_event_contract 声明的契约 ID 字符串数组。"
@@ -173,6 +173,9 @@ GODOT_SYS_RULES = (
     "每个动作依次匹配 transitions 的 on_input/on_event 和可选 mode，缺省按声明顺序逐条生效；"
     "推荐声明顶层 \"eval_mode\": \"staged\"：阶段 1 推进规则基于动作前快照求值、阶段 2 评估 "
     "\"phase\": \"post\" 阈值/终局规则（基于更新后状态），避免顺序写反与分档级联。"
+    "【staged 阶段 2 单快照硬约束】阶段 2 所有 \"phase\": \"post\"（或无触发器）规则共享同一份阶段 1 结束后的 "
+    "post_snapshot，彼此看不到对方写入；严禁编写「规则 A（phase=post）写中间字段 → 规则 B（phase=post）读取该中间字段」"
+    "的链式双 post 规则（前置写入放阶段 1，或合并为单条 post 规则）。"
     "when_state 仅匹配已存在字段的字面量相等或 {eq,ne,lt,lte,gt,gte,in}；set_state 直接赋值或用带符号数字字符串增减，"
     "仅增减支持 clamp 的 [下限,上限]。用 emit_events 数组发事件。"
     "禁止发明契约外内部状态，只用契约 states；每个契约 input 必须被至少一条 transitions 规则处理（确定性门）。"
@@ -184,6 +187,34 @@ GODOT_SYS_RULES = (
     "输入 ID 必须与契约逐字一致，禁止双前缀（如 IN_IN_X）；契约给什么写什么，"
     "推进规则 on_input 必须是场景实际发送的输入，否则回放进度恒为 0 被 QA 打回。"
 )
+#: 向后兼容别名：保留旧导入名 GODOT_SYS_RULES 指向生产规则。
+GODOT_SYS_RULES = GODOT_SYS_PRODUCE_RULES
+
+#: SYS 声明式静态审校共同边界（Godot / HTML 通用，严禁以实时演出/时钟要求否决已过 L1 的单步声明式实现）。
+SYS_DECLARATIVE_REVIEW_BOUNDARY = (
+    "【SYS 声明式静态审校边界（必须严格遵守）】"
+    "1. 声明式能力边界：*_system.json 是纯离散声明式状态机，共享规则运行时（rule_runtime.gd / rule_runtime.mjs）"
+    "无真实时钟、帧动画补间、音频播放/静默时长或像素渲染能力；凡涉及物理时长（如演出秒数、静默间隔、定时呼吸自停）、"
+    "视觉排版/像素间隙或音效表现的验收条款，在 SYS 静态审校中只核查 notes/配置参数声明是否落入目标范围（TARGET range），"
+    "实际演出、计时与视听呈现归 ART/AUD/INTEG 承担，严禁要求在 *_system.json 中凭空造出平台不存在的时钟/tick 规则。"
+    "2. SYS.L1.v1 冻结场景权威：当 checks 中的 SYS.L1.v1 确定性场景回放已全部 PASS 时，"
+    "若冻结场景本身是单帧单动作直接到达终态（例如单步 playing -> won、进度直接到达 1.0），"
+    "在阶段 1 推进状态并由阶段 2 post 规则转终局是声明式回放语义下的唯一合法写法；"
+    "审校严禁以「单动作到达终局绕过了动画演出/静默/计时器」为由判 FAIL，亦不得要求违背冻结场景帧数与动作序列的改法。"
+    "3. 保留真缺陷严审：审校仍须严格拦截 inputs/states/events 与本任务 state_event_contract 不符、"
+    "漏处理输入或分支、条件写反、违反禁止项、死规则（如引用未声明键或 staged 链式双 post 规则导致后置规则永远不命中）"
+    "或测试造假/按场景编号硬编码。"
+)
+
+#: Godot SYS 独立审校规则（与生产规则拆分，避免拿生产长文或实时游戏标准误杀声明式状态机）。
+GODOT_SYS_REVIEW_RULES = (
+    "Godot SYS 只负责 game/src/systems/<小写req_id>/<小写req_id>_system.json 和授权域内测试；"
+    "主场景、se_drive 接线由 INTEG 负责，回放器由平台提供，禁止要求 SYS 修改这些文件。"
+    + SYS_DECLARATIVE_REVIEW_BOUNDARY
+)
+
+#: 非 Godot（如 HTML/Web）SYS 独立审校规则。
+SYS_REVIEW_RULES = SYS_DECLARATIVE_REVIEW_BOUNDARY
 
 SYS_PRODUCE_RULES = (
     "硬性要求（必须全部满足）："
@@ -219,6 +250,8 @@ SYS_PRODUCE_RULES = (
     "10. 推荐顶层声明 \"eval_mode\": \"staged\"（两阶段求值）：推进规则（on_input + set_state 增量）"
     "在阶段 1 基于动作前快照评估，达阈值后的终局/溢出规则写 \"phase\": \"post\" 在阶段 2 基于更新后状态"
     "评估，避免同动作分档级联穿透与规则顺序写反（缺省仍为 sequential 完全向后兼容）。"
+    "注意阶段 2 所有 \"phase\": \"post\" 规则共享同一份阶段 1 结束后的 post_snapshot，彼此看不到对方写入，"
+    "严禁编写「A(post) 写中间字段 → B(post) 读该字段」的链式双 post 规则（前置写入放阶段 1，或合并为单条 post 规则）。"
     "最终红线（任一不满足即不合格）：返回 JSON 的 files[].path 必须全部是相对 POSIX 路径（正斜杠）、"
     "全部位于授权写域内、路径不得重复；禁止绝对路径、盘符、反斜杠；"
     "所有文件禁止出现 placeholder、占位、TODO、未实现、暂假设、可能失败、for now、we assume 或空桩函数；"
@@ -275,12 +308,30 @@ def _sys_input_ids(ctx):
     from se_contracts.contracts_builder import is_requirement_input_id
 
     inputs = (ctx.get("requirement") or {}).get("inputs")
-    # 旧交接包的 inputs 是自然语言动作描述，仍按契约映射。
-    if not isinstance(inputs, list) or not all(
+    if isinstance(inputs, list) and inputs and all(
         is_requirement_input_id(value) for value in inputs
     ):
-        return None
-    return inputs
+        return list(dict.fromkeys(inputs))
+    # 当 requirement.inputs 含自然语言动作描述（如 "对外验收开门调用 se_drive(action)..."）
+    # 时，回退从 state_event_contract.inputs 提取规范化 ID 列表（保序去重，兼容 dict 与 str）。
+    contract = ctx.get("state_event_contract") if isinstance(ctx.get("state_event_contract"), dict) else {}
+    contract_inputs = contract.get("inputs")
+    if isinstance(contract_inputs, list):
+        fallback_ids: list[str] = []
+        for entry in contract_inputs:
+            if isinstance(entry, dict):
+                raw_id = entry.get("id")
+            elif isinstance(entry, str):
+                raw_id = entry
+            else:
+                raw_id = None
+            if isinstance(raw_id, str):
+                cid = raw_id.strip()
+                if is_requirement_input_id(cid) and cid not in fallback_ids:
+                    fallback_ids.append(cid)
+        if fallback_ids:
+            return fallback_ids
+    return None
 
 
 def _normalize_sys_inputs(entries, req_id, inputs, round_no, session=None, *, bundle=None):
@@ -6404,6 +6455,7 @@ class ExecutionService:
         producer = agent.id if agent else "deterministic_mock"
         producer_model_used = ""
         producer_served_model = ""
+        producer_fallback_used = False
         declared_bases = {}
         live_producer = agent is not None and agent.adapter != "mock"
         # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
@@ -6528,7 +6580,7 @@ class ExecutionService:
                         # 联调口径：接运行时而非再写 SYS，SYS 全量业务硬要求不下发。
                         replay_rules = _integ_produce_rules(_integ_params(session, bundle))
                     elif is_godot_sys:
-                        replay_rules = GODOT_SYS_RULES
+                        replay_rules = GODOT_SYS_PRODUCE_RULES
                     elif task.kind == TaskKind.SYS:
                         replay_rules = SYS_PRODUCE_RULES
                     if (item.get("claim") or {}).get("strategy") == "rebuild_sys":
@@ -6610,6 +6662,7 @@ class ExecutionService:
                                     declared_bases[norm] = normalized_base[norm]
                     producer_model_used = getattr(calls, "last_model_used", "") or agent.model
                     producer_served_model = getattr(calls, "last_served_model", "") or ""
+                    producer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
                 else:
                     result = MockWorker(task.role).run(ctx, root, 30)
                     require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
@@ -6742,7 +6795,10 @@ class ExecutionService:
                         (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech
                          else REVIEW_INSTRUCTIONS + _integ_review_note(
                              _integ_params(session, bundle)) if is_integ_runtime
-                         else REVIEW_INSTRUCTIONS + GODOT_SYS_RULES if is_godot_sys
+                         else REVIEW_INSTRUCTIONS + GODOT_SYS_REVIEW_RULES if is_godot_sys
+                         else REVIEW_INSTRUCTIONS + SYS_REVIEW_RULES if (
+                             not item.get("derived") and task.kind == TaskKind.SYS
+                         )
                          else REVIEW_INSTRUCTIONS)
                         # 审校同步可见同一批验收回放场景原文（无场景为空串，提示不变）。
                         + (contract_acceptance_prompt(review_task)
@@ -6953,6 +7009,10 @@ class ExecutionService:
                     "attempt": version,
                     "repair_round": record["round"],
                     "base_artifact_sha256": base_artifact_sha256,
+                    "expected_base_sha256_by_path": {
+                        entry["path"]: entry["sha256"]
+                        for entry in current_files if entry["path"] in authorized_set
+                    },
                     "write_scope": item["write_scope"],
                     "failed_checks": localized["failed_checks"],
                     "acceptance_criteria": localized["acceptance_criteria"],
@@ -7054,6 +7114,7 @@ class ExecutionService:
                 **({"worker_model": producer_served_model or producer_model_used or agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
                     "requested_model": producer_model_used or agent.model,
                     **({"served_model": producer_served_model} if producer_served_model else {}),
+                    **({"fallback_used": True, "fallback_model": agent.fallback_model} if producer_fallback_used and agent.fallback_model else {}),
                     "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {}),
                 **({"repair": repair_audit} if repair_audit is not None else {})}
 

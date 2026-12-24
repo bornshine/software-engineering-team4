@@ -134,11 +134,19 @@ def build_roster(api_base):
     return {
         "mode": "live",
         "producers": [
-            {"id": "system", "discipline": "system", **l3_model(api_base, "qwen3.8-max", strong=True)},
+            # 各工种生产者配跨家族 fallback_model（429/故障自动降级），且严格避开同工种 reviewer 与 total_qa(glm-5.4)。
+            {"id": "system", "discipline": "system",
+             **l3_model(api_base, "qwen3.8-max", strong=True),
+             "fallback_model": _check_model("kimi-k3.1-pro")},
             {"id": "narrative", "discipline": "narrative",
-             **l3_model(api_base, "qwen3.8-max", strong=True)},
-            {"id": "art", "discipline": "art", **l3_model(api_base, "qwen3.8-max", strong=True)},
-            {"id": "audio", "discipline": "audio", **l3_model(api_base, "qwen3.8-max", strong=True)},
+             **l3_model(api_base, "qwen3.8-max", strong=True),
+             "fallback_model": _check_model("kimi-k3.1-pro")},
+            {"id": "art", "discipline": "art",
+             **l3_model(api_base, "qwen3.8-max", strong=True),
+             "fallback_model": _check_model("deepseek-v4.1-flash")},
+            {"id": "audio", "discipline": "audio",
+             **l3_model(api_base, "qwen3.8-max", strong=True),
+             "fallback_model": _check_model("kimi-k3.1-pro")},
         ],
         "reviewers": {  # 与同工种执行跨家族（模型表硬规则，ai_settings 保存时拦截同模型同提供商）
             "system": l3_model(api_base, "deepseek-v4.1-flash", strong=True),
@@ -224,15 +232,17 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
         "delegation": {"target_branch": "new-SE", "l2_keeps_e8_gate": False},
         "dag_architect": {
             "mode": dag_mode, "enabled": dag_mode == "api",
-            # glm-5.4 对完整 L1 handoff 建图 300s 超时；qwen4-max 即使关闭推理仍在 15:05
-            # 被上游网关 502 中断（单次约 7m22，无正文）。架构改用实测毫秒级首包、支持
-            # reasoning_effort=none 的 deepseek-v4.1-flash；L2 QA 仍保留 glm-5.4 跨家族审阅。
-            "provider": "compatible", "model": _check_model("opencode-go/deepseek-v4.1-flash"),
+            # glm-5.4 对完整 L1 handoff 建图 300s 超时；qwen4-max 曾被网关 502 中断；
+            # opencode-go/deepseek-v4.1-flash 容易触 429 且 16K 易截断。改用本机网关
+            # deepseek-v4.1-flash（reasoning_effort=none）+ 跨家族 fallback kimi-k3.1-pro，
+            # 并将 max_tokens 给足 32768（ARCHITECT_MAX_TOKENS_LIMIT），L2 QA 仍保持 glm-5.4 异构。
+            "provider": "compatible", "model": _check_model("deepseek-v4.1-flash"),
+            "fallback_model": _check_model("kimi-k3.1-pro"),
             "api_base": api_base, "api_key_env": "SE_REAL_API_KEY",
             # 大 handoff 的架构 JSON 生成实测超过 300s；用足架构师通道允许的 600s 单次预算，
             # 避免第一次到点被掐断、第二次重跑同样内容再次超时。
-            "timeout_sec": 600, "max_tokens": 16384, "temperature": 0.2,
-            # 真跑实测：默认推理会把 16K 全花在 reasoning 而 content 为空；
+            "timeout_sec": 600, "max_tokens": 32768, "temperature": 0.2,
+            # 真跑实测：默认推理会把预算耗在 reasoning 而 content 为空；
             # 该网关对 none 明确支持，确保完整 handoff 的建图正文有预算。
             "reasoning_effort": "none",
             "max_attempts": 1, "max_repair_rounds": 5,
@@ -709,6 +719,60 @@ class WaveFailures:
         return stop
 
 
+class StaleWaveGuard:
+    """连续停滞早停守卫：连续 N 波既无新任务 APPROVED 也无新组激活时提前止损。"""
+
+    def __init__(self, max_stale_waves: int = 3):
+        self.max_stale_waves = max(0, int(max_stale_waves or 0))
+        self.consecutive = 0
+
+    def record(self, *, progressed_groups: bool, approved_before, approved_after):
+        if self.max_stale_waves <= 0:
+            self.consecutive = 0
+            return False, 0
+        before_set = set(approved_before or ())
+        after_set = set(approved_after or ())
+        if progressed_groups or bool(after_set - before_set):
+            self.consecutive = 0
+            return False, 0
+        self.consecutive += 1
+        return self.consecutive >= self.max_stale_waves, self.consecutive
+
+
+def parse_stop_after_groups(raw) -> list:
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        items = [str(x).strip() for x in raw]
+    else:
+        items = [part.strip() for part in str(raw).split(",")]
+    out = []
+    for gid in items:
+        if gid and gid not in out:
+            out.append(gid)
+    return out
+
+
+def canary_targets_satisfied(activated, stop_after_groups) -> bool:
+    targets = parse_stop_after_groups(stop_after_groups)
+    if not targets:
+        return False
+    active_set = set(activated or ())
+    return all(gid in active_set for gid in targets)
+
+
+def approved_task_ids_from_snapshot(snapshot, group_ids=None) -> set:
+    groups = (snapshot or {}).get("groups") or {}
+    target_gids = list(group_ids) if group_ids is not None else list(groups.keys())
+    approved = set()
+    for gid in target_gids:
+        grp = groups.get(gid) or {}
+        for tid, item in (grp.get("items") or {}).items():
+            if isinstance(item, dict) and item.get("state") == "APPROVED":
+                approved.add(f"{gid}/{tid}")
+    return approved
+
+
 def released(integration):
     qa = integration.get("qa_final") or {}
     delivery = integration.get("final_delivery") or {}
@@ -792,7 +856,8 @@ def restore_merged_blocked_reason(gid, grp, qa_rejected_groups=()):
 
 
 def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, max_waves=24,
-             restore_merged=False):
+             restore_merged=False, max_stale_waves=3, allow_operator_reopen=False,
+             stop_after_groups=()):
     base = RUN / "real"
     pid, spec, contract = plan_and_contract(
         api_base, handoff, base, dag_mode=dag_mode,
@@ -801,6 +866,8 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
     # 第二遍：同 state 重启，exec 带发布契约，engine RESUME 校验 plan 不变
     shared = base / "shared"
     failures = WaveFailures()
+    stale_guard = StaleWaveGuard(max_stale_waves=max_stale_waves)
+    canary_targets = parse_stop_after_groups(stop_after_groups)
     waves_used = 0
     exec_rt, srv = make_exec(base / "exec", shared, contracts=[contract])
     try:
@@ -826,9 +893,12 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
         operator_reopens = {}
         qa_rejected_groups = set()  # 本运行 QA-FINAL 打回组：禁 restore 旧版
         def operator_reopen_parked(gid):
-            """收敛硬闸/NO_VERDICT 挂起的运营裁决解挂（approval_mode=operator，
-            授权来源=老大限定尝试次数续跑指令，审计记 operator_auto_approver，
-            不冒充人工）。每任务每脚本运行最多解挂 2 次，防无限重开烧轮次。"""
+            """收敛硬闸/NO_VERDICT 挂起的运营裁决解挂（approval_mode=operator）。
+
+            默认关闭（allow_operator_reopen=False），仅显式传 --allow-operator-reopen 时解挂；
+            每任务每脚本运行最多解挂 2 次，防无限重开烧轮次。"""
+            if not allow_operator_reopen:
+                return False
             snap = exec_rt.get_snapshot(pid)
             grp = ((snap.get("groups") or {}).get(gid) or {})
             reopened = False
@@ -1049,6 +1119,10 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
         rejects = {}
         for outer in range(1, 5):
             for wave in range(1, max_waves + 1):
+                if canary_targets_satisfied(activated, canary_targets):
+                    log("CANARY PASS: 目标组全部激活完成", canary_targets, "activated", sorted(activated),
+                        "waves_used", waves_used)
+                    return 0
                 pending = group_order(
                     g for g in contract["required_groups"] if g not in activated)
                 if not pending:
@@ -1097,6 +1171,8 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
                 progressed = False
                 wave_revision_before = sum(
                     int(snap_group(g).get("state_revision") or 0) for g in pending)
+                wave_approved_before = approved_task_ids_from_snapshot(
+                    exec_rt.get_snapshot(pid), pending)
                 for gid in pending:
                     # pilot 闸未过时扩面组未派发，autorun 会无单可跑；切片组先行，
                     # 切片激活后下一波 dispatch 自动释放扩面组。
@@ -1316,6 +1392,21 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
                             rejects[gid] = rejects.get(gid, 0) + 1
                         if failures.record(waves_used, gid, e):
                             return 8
+                if canary_targets_satisfied(activated, canary_targets):
+                    log("CANARY PASS: 目标组全部激活完成", canary_targets, "activated", sorted(activated),
+                        "waves_used", waves_used)
+                    return 0
+                wave_approved_after = approved_task_ids_from_snapshot(
+                    exec_rt.get_snapshot(pid), pending)
+                stale_stop, stale_count = stale_guard.record(
+                    progressed_groups=progressed,
+                    approved_before=wave_approved_before,
+                    approved_after=wave_approved_after,
+                )
+                if stale_stop:
+                    log("STOP: 连续停滞波次达上限（无新任务 APPROVED 且无新组激活），提前止损",
+                        f"{stale_count}/{stale_guard.max_stale_waves}", pending, rejects)
+                    return 4
                 if not progressed and all(rejects.get(g, 0) >= 4 for g in pending):
                     log("STOP: 待激活组连续不收敛", pending, rejects)
                     return 4
@@ -1328,6 +1419,10 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
                         pending, rejects)
                     return 7
             log("activated", sorted(activated))
+            if canary_targets_satisfied(activated, canary_targets):
+                log("CANARY PASS: 目标组全部激活完成", canary_targets, "activated", sorted(activated),
+                    "waves_used", waves_used)
+                return 0
             missing = [g for g in contract["required_groups"] if g not in activated]
             if missing:
                 # 未全激活不许 declare_complete（fullchain14 在此误闯终检）。
@@ -1443,7 +1538,7 @@ def dry_config():
     return 0
 
 
-def main():
+def build_arg_parser():
     ap = argparse.ArgumentParser(description="SE Godot 全链路真跑草案")
     ap.add_argument("phase", choices=["dry-config", "l1", "l2l3", "all"], nargs="?",
                     default="dry-config")
@@ -1453,12 +1548,23 @@ def main():
                     help="LLM 建图回退确定性基线时仍继续")
     ap.add_argument("--max-waves", type=int, default=24,
                     help="波次预算上限（老大限定尝试次数时用）")
+    ap.add_argument("--max-stale-waves", type=int, default=3,
+                    help="连续无新任务 APPROVED 且无新组激活的最大停滞波次（默认 3，0 表示关闭早停）")
+    ap.add_argument("--allow-operator-reopen", action="store_true", default=False,
+                    help="允许自动调用 operator_reopen_parked 解挂收敛硬闸（默认关闭）")
+    ap.add_argument("--stop-after-groups", type=str, default="",
+                    help="逗号分隔的目标组列表（如 TG-BOOTSTRAP-TECH,TG-M01-A）；全部激活后以退出码 0 提前完成 Canary 验收")
     ap.add_argument("--allow-step4-fuse-waiver", action="store_true",
                     help="L1 Step4 熔断时豁免冻结")
     ap.add_argument("--restore-merged", action="store_true",
                     help="误判 reject_total 恢复：已合流组经 restore_version "
                          "回退源版本并重新过合流复验（运营显式开启）")
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv=None):
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
     if args.phase == "dry-config":
         return dry_config()
     RUN.mkdir(parents=True, exist_ok=True)
@@ -1480,7 +1586,10 @@ def main():
     return run_l2l3(api_base, pathlib.Path(handoff), dag_mode=args.dag_mode,
                     allow_arch_fallback=args.allow_arch_fallback,
                     max_waves=args.max_waves,
-                    restore_merged=args.restore_merged)
+                    restore_merged=args.restore_merged,
+                    max_stale_waves=args.max_stale_waves,
+                    allow_operator_reopen=args.allow_operator_reopen,
+                    stop_after_groups=parse_stop_after_groups(args.stop_after_groups))
 
 
 if __name__ == "__main__":

@@ -99,6 +99,169 @@ def contract_id_whitelist(contract: Any) -> Dict[str, List[str]]:
     return whitelist
 
 
+def _item_field(item: Any, field: str, default: Any = None) -> Any:
+    if isinstance(item, dict):
+        return item.get(field, default)
+    return getattr(item, field, default)
+
+
+def _dedupe_ids(values: Any) -> List[str]:
+    out: List[str] = []
+    for raw in values or []:
+        cid = _declared_id(raw)
+        if cid and cid not in out:
+            out.append(cid)
+    return out
+
+
+def task_owned_contract_symbols(
+    sys_item: Any,
+    contract: Any,
+) -> Dict[str, Any]:
+    """单一事实源：计算单个 SYS 任务允许使用的契约符号集合。
+
+    供 ``se_contracts.context.pack_task_context``（打包给生产者与 ``AI.REVIEW.v1`` 的
+    ``state_event_contract``）和 ``se_contracts.scenario_runner``（场景编写提示与
+    ``validate_scenarios``）共同调用，确保三方看到的允许 ``inputs`` / ``states`` /
+    ``events`` 集合 100% 同源一致，杜绝「场景允许跨系统符号、回放强查 inputs、审校
+    禁声明外系统符号」的三方死锁。
+
+    返回字段：
+    - ``req_id``：系统需求 ID；
+    - ``inputs``：本任务允许在 ``steps[].actions[].input`` 与 ``state_event_contract.inputs`` 使用的输入 ID；
+    - ``states``：本任务允许在 ``expect.final_state`` 与 ``state_event_contract.states`` 使用的状态 ID；
+    - ``events``：本任务拥有且允许在 ``expect.events_include`` 断言发射的事件 ID（无自有事件时为 ``[]``）；
+    - ``context_events``：``events`` 并上本任务在契约 ``referenced_by`` 中引用的事件（用于
+      ``state_event_contract.events`` / ``frame_policy`` / ``inject_event`` 兼容，如西游破咒压制外事件）；
+    - ``consumer_only``：当且仅当系统自身无暴露状态且无自有/引用事件（如纯表现/构图编排型
+      ``SYS-004``）时为 ``True``；此时 ``events`` 严格为空 ``[]``，``states`` 确定性推导为
+      共享其 ``owned_inputs`` 的上游/同辈系统所拥有的状态（若无共享输入则回退全契约状态），
+      且与 ``pack_task_context`` 给出的 ``state_event_contract.states`` 完全一致。
+
+    向后兼容：若旧测试夹具未填写 ``req_id`` / ``owner_req`` / ``referenced_by`` 归属元数据，
+    温和回退至契约内全部声明项，避免误伤老夹具；一旦归属元数据存在则 100% 强制归属边界。
+    """
+    req_id = str(_item_field(sys_item, "req_id", "") or "").strip()
+    contract_states = _contract_section_items(contract, "states")
+    contract_events = _contract_section_items(contract, "events")
+    contract_inputs = _contract_section_items(contract, "inputs")
+
+    all_state_ids = _dedupe_ids(contract_states)
+    all_event_ids = _dedupe_ids(contract_events)
+    all_input_ids = _dedupe_ids(contract_inputs)
+    all_state_set = set(all_state_ids)
+    all_event_set = set(all_event_ids)
+
+    # 1. inputs：严格按 req_id 归属；仅当整张契约完全缺失 req_id 元数据时回退旧夹具。
+    has_input_req_meta = any(bool(str(_item_field(i, "req_id", "") or "").strip()) for i in contract_inputs)
+    owned_inputs: List[str] = []
+    for inp in contract_inputs:
+        cid = _declared_id(inp)
+        ireq = str(_item_field(inp, "req_id", "") or "").strip()
+        if cid and req_id and ireq == req_id and cid not in owned_inputs:
+            owned_inputs.append(cid)
+    if not owned_inputs and contract_inputs and not has_input_req_meta:
+        owned_inputs = list(all_input_ids)
+
+    # 2. states：sys_item.exposed_state_ids ∪ contract.states(owner_req==req_id or req_id in referenced_by)
+    exposed_states = _dedupe_ids(_item_field(sys_item, "exposed_state_ids", []) or [])
+    has_state_owner_meta = any(
+        bool(str(_item_field(s, "owner_req", "") or "").strip())
+        or bool(_item_field(s, "referenced_by", []) or [])
+        for s in contract_states
+    )
+    direct_state_set: Set[str] = set()
+    for cid in exposed_states:
+        if not all_state_set or cid in all_state_set:
+            direct_state_set.add(cid)
+    for st in contract_states:
+        cid = _declared_id(st)
+        if not cid:
+            continue
+        owner = str(_item_field(st, "owner_req", "") or "").strip()
+        refs = [str(r).strip() for r in (_item_field(st, "referenced_by", []) or [])]
+        if req_id and (owner == req_id or req_id in refs):
+            direct_state_set.add(cid)
+    owned_states = [cid for cid in all_state_ids if cid in direct_state_set]
+    for cid in exposed_states:
+        if cid in direct_state_set and cid not in owned_states:
+            owned_states.append(cid)
+
+    # 3. events：owned_events 仅含本系统发射的事件（emitted_event_ids ∪ owner_req==req_id）；
+    #    context_events 额外包含 referenced_by 命中的跨系统引用事件（供 frame_policy / 审校兼容）。
+    emitted_events = _dedupe_ids(_item_field(sys_item, "emitted_event_ids", []) or [])
+    has_event_owner_meta = any(
+        bool(str(_item_field(e, "owner_req", "") or "").strip())
+        or bool(_item_field(e, "referenced_by", []) or [])
+        for e in contract_events
+    )
+    owned_event_set: Set[str] = set()
+    for cid in emitted_events:
+        if not all_event_set or cid in all_event_set:
+            owned_event_set.add(cid)
+    ref_event_set: Set[str] = set()
+    for ev in contract_events:
+        cid = _declared_id(ev)
+        if not cid:
+            continue
+        owner = str(_item_field(ev, "owner_req", "") or "").strip()
+        refs = [str(r).strip() for r in (_item_field(ev, "referenced_by", []) or [])]
+        if req_id and owner == req_id:
+            owned_event_set.add(cid)
+        if req_id and req_id in refs:
+            ref_event_set.add(cid)
+    owned_events = [cid for cid in all_event_ids if cid in owned_event_set]
+    for cid in emitted_events:
+        if cid in owned_event_set and cid not in owned_events:
+            owned_events.append(cid)
+    context_event_set = owned_event_set | ref_event_set
+    context_events = [cid for cid in all_event_ids if cid in context_event_set]
+    for cid in owned_events:
+        if cid not in context_events:
+            context_events.append(cid)
+
+    # 4. 旧夹具兼容 & 纯消费/编排型系统（如 SYS-004：无自有状态、无自有/引用事件）
+    consumer_only = False
+    if not owned_states and not context_events:
+        if contract_states and not has_state_owner_meta:
+            owned_states = list(all_state_ids)
+        if contract_events and not has_event_owner_meta:
+            owned_events = list(all_event_ids)
+            context_events = list(all_event_ids)
+        if not owned_states and not owned_events and contract_states and has_state_owner_meta:
+            # 现代契约中确属无自有状态/无自有事件的纯消费编排系统（如 SYS-004）：
+            # - events 严格保持 []（严禁在单任务场景断言发射其他系统事件）；
+            # - states 推导为共享其 owned_inputs 的其他系统所拥有的状态（零交集时回退全契约状态），
+            #   同时注入 pack_task_context 与 validate_scenarios，彻底消除自相矛盾死锁。
+            consumer_only = True
+            owned_input_set = set(owned_inputs)
+            peer_reqs: Set[str] = set()
+            for inp in contract_inputs:
+                cid = _declared_id(inp)
+                ireq = str(_item_field(inp, "req_id", "") or "").strip()
+                if cid in owned_input_set and ireq and ireq != req_id:
+                    peer_reqs.add(ireq)
+            peer_state_set = {
+                _declared_id(st)
+                for st in contract_states
+                if _declared_id(st)
+                and str(_item_field(st, "owner_req", "") or "").strip() in peer_reqs
+            }
+            if peer_state_set:
+                owned_states = [cid for cid in all_state_ids if cid in peer_state_set]
+            else:
+                owned_states = list(all_state_ids)
+
+    return {
+        "req_id": req_id,
+        "inputs": owned_inputs,
+        "states": owned_states,
+        "events": owned_events,
+        "context_events": context_events,
+        "consumer_only": consumer_only,
+    }
+
+
 def flatten_contract_ids(whitelist: Any) -> Set[str]:
     """把 contract_id_whitelist 结果或任意 ID 可迭代对象摊平为集合。"""
     allowed: Set[str] = set()
@@ -474,6 +637,9 @@ def scenario_prompt_section(scenarios: Any, *, audience: str = "produce") -> str
             "expect.events_exclude，且 covers 所列验收标准确被实现覆盖；"
             "任一场景的语义方向写反、漏处理某个 action、或 expect 不满足，"
             "即判 FAIL 并在 reason 中指明 scenario_id 与不满足的 expect 条目。"
+            "审校推演必须严格遵循冻结场景的帧数与动作序列：当确定性检查 SYS.L1.v1 已全部 PASS "
+            "且冻结场景本身为单帧单动作直达终态时，不得以「缺少多帧动画/物理时长/静默计时器」为由"
+            "推翻已通过回放的单步声明式实现。"
         )
     else:
         directive = (
@@ -584,6 +750,7 @@ def _build_output_contract(
     未知或未指定引擎时回退到历史默认的 Web/TS 清单，保证向后兼容。
     """
     slug = (task.req_id or task.gdd_ref or task.task_id).lower()
+    sys_owned_symbols: Optional[Dict[str, Any]] = None
     if task.kind == TaskKind.TECH:
         engine_id = _resolve_tech_engine_id(engine_plugin_id)
         spec, known = get_engine_deliverable_spec(engine_id)
@@ -660,6 +827,10 @@ def _build_output_contract(
                 "无 on_input/on_event 的阈值/终局规则（增量与终局判定不再依赖书写顺序）。"
                 "staged 下把推进规则与溢出/终局规则分开写：推进规则照常 on_input + set_state 增量，"
                 "达阈值后才该发生的状态切换/完成事件放 `\"phase\": \"post\"` 规则。"
+                "【staged 阶段 2 单快照硬约束】阶段 2 所有 `\"phase\": \"post\"`（或无触发器）规则"
+                "共享同一份阶段 1 结束后的 `post_snapshot`，两条 `post` 规则彼此看不到对方刚写入的状态；"
+                "严禁编写「规则 A（phase=post）写中间字段 → 规则 B（phase=post）读取该中间字段」的链式双 post 规则"
+                "（前置状态写入必须放阶段 1，或将同一动作内的终局结算合并为单条 post 规则）。"
                 "若需求涉及互斥分支（例如昼夜翻转 DAY→NIGHT 与 NIGHT→DAY），必须用 mode 或内部守卫键"
                 "让一次动作只命中互斥分支之一，避免一次输入连续迁移两次。"
             ),
@@ -855,6 +1026,7 @@ def pack_task_context(
               if _godot else "game/src/main.js 与 game/index.html")
     _required = (["game/project.godot", "game/scenes/main.tscn", "game/src/main.gd"]
                  if _godot else ["game/src/main.js", "game/index.html"])
+    sys_owned_symbols: Optional[Dict[str, Any]] = None
     if task.kind == TaskKind.TECH:
         discipline_gc = bundle.system_requirements.global_constraints
         if bundle.system_requirements.understanding_echo is not None:
@@ -961,15 +1133,9 @@ def pack_task_context(
             if not r.pair or task.req_id in r.pair
         ]
         acceptance_list = build_acceptance_criteria(item.req_id, item.acceptance_criteria)
-        relevant_state_ids = {s.id for s in item.exposed_state_ids}
-        relevant_event_ids = {e.id for e in item.emitted_event_ids}
-        if contract:
-            for s in contract.states:
-                if item.req_id in s.referenced_by:
-                    relevant_state_ids.add(s.id)
-            for e in contract.events:
-                if item.req_id in e.referenced_by:
-                    relevant_event_ids.add(e.id)
+        sys_owned_symbols = task_owned_contract_symbols(item, contract)
+        relevant_state_ids = set(sys_owned_symbols["states"])
+        relevant_event_ids = set(sys_owned_symbols["context_events"])
     elif task.kind == TaskKind.NAR and task.req_id:
         item = next(d for d in bundle.narrative_requirements.stage_deliverables if d.req_id == task.req_id)
         requirement_obj = item.model_dump(mode="json")
@@ -1068,16 +1234,29 @@ def pack_task_context(
             e.model_dump(mode="json") for e in contract.events if e.id in relevant_event_ids
         ]
         if task.kind in (TaskKind.TECH, TaskKind.SYS, TaskKind.INTEG, TaskKind.QA_FINAL):
-            target_reqs = (
-                {task.req_id}
-                if task.kind == TaskKind.SYS
-                else set(task.depends_on)
-                if task.kind == TaskKind.INTEG
-                else {i.req_id for i in contract.inputs}
-            )
-            se_payload["inputs"] = [
-                i.model_dump(mode="json") for i in contract.inputs if i.req_id in target_reqs
-            ]
+            if task.kind == TaskKind.SYS and sys_owned_symbols is not None:
+                allowed_input_ids = list(sys_owned_symbols["inputs"])
+                allowed_input_set = set(allowed_input_ids)
+                chosen_by_id: Dict[str, Dict[str, Any]] = {}
+                for i in contract.inputs:
+                    if i.id not in allowed_input_set:
+                        continue
+                    if i.req_id == task.req_id or i.id not in chosen_by_id:
+                        chosen_by_id[i.id] = i.model_dump(mode="json")
+                se_payload["inputs"] = [
+                    chosen_by_id[cid] for cid in allowed_input_ids if cid in chosen_by_id
+                ]
+            else:
+                target_reqs = (
+                    {task.req_id}
+                    if task.kind == TaskKind.SYS
+                    else set(task.depends_on)
+                    if task.kind == TaskKind.INTEG
+                    else {i.req_id for i in contract.inputs}
+                )
+                se_payload["inputs"] = [
+                    i.model_dump(mode="json") for i in contract.inputs if i.req_id in target_reqs
+                ]
 
     # 裁剪：去反向索引 referenced_by；脚手架/绑定工种再去散文 meaning 与 source_text。
     keep_meaning = task.kind not in MEANINGLESS_TASK_KINDS

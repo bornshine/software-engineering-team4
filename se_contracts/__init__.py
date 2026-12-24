@@ -10,6 +10,7 @@ from .check_registry import (
     load_check_registry,
     validate_evidence_record,
 )
+from .context import task_owned_contract_symbols
 from .handoff import compute_canonical_sha256, load_handoff_bundle
 from .hashing import (
     TEXT_SUFFIXES,
@@ -106,6 +107,7 @@ __all__ = [
     "payload_bytes",
     "sign_envelope",
     "stable_json_sha256",
+    "task_owned_contract_symbols",
     "utc_now_iso",
     "validate_evidence_record",
     "verify_envelope",

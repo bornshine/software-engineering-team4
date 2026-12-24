@@ -543,5 +543,49 @@ class TestMockWorkerSysStillPassesMockReplay(unittest.TestCase):
             self.assertTrue(all(isinstance(item, str) for item in impl["events"]))
 
 
+class TestSysInputIdsNaturalLanguageFallback(unittest.TestCase):
+    """Phase 2B B2：requirement.inputs 含自然语言时回退读取 state_event_contract.inputs。"""
+
+    def test_natural_language_inputs_fallback_to_contract_and_prompt(self) -> None:
+        from execution_plane.service import _sys_input_ids, _sys_input_prompt
+
+        ctx_nl = {
+            "requirement": {
+                "inputs": [
+                    "IN_PRESS_BUTTON",
+                    "IN_CONFIRM_RESTART",
+                    "对外验收开门调用 se_drive(action)，action=finish 时等价于按下按钮",
+                ]
+            },
+            "state_event_contract": {
+                "inputs": [
+                    {"id": "IN_PRESS_BUTTON", "req_id": "SYS-001"},
+                    {"id": "IN_CONFIRM_RESTART", "req_id": "SYS-001"},
+                    {"id": "IN_SE_DRIVE_ACTION", "req_id": "SYS-001"},
+                    {"id": "IN_PRESS_BUTTON", "req_id": "SYS-001"},
+                ]
+            },
+        }
+        self.assertEqual(
+            _sys_input_ids(ctx_nl),
+            ["IN_PRESS_BUTTON", "IN_CONFIRM_RESTART", "IN_SE_DRIVE_ACTION"],
+        )
+        prompt = _sys_input_prompt(ctx_nl)
+        self.assertIn("IN_SE_DRIVE_ACTION", prompt)
+        self.assertIn("IN_PRESS_BUTTON", prompt)
+
+        # 兼容纯字符串条目
+        ctx_str_fallback = {
+            "requirement": {"inputs": ["自然语言动作"]},
+            "state_event_contract": {"inputs": ["IN_ACTION_A", "IN_ACTION_B", "IN_ACTION_A"]},
+        }
+        self.assertEqual(_sys_input_ids(ctx_str_fallback), ["IN_ACTION_A", "IN_ACTION_B"])
+
+        # 两处均无合法 ID 时返回 None
+        self.assertIsNone(
+            _sys_input_ids({"requirement": {"inputs": ["自然语言动作"]}, "state_event_contract": {"inputs": []}})
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

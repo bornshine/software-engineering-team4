@@ -534,6 +534,9 @@ class TestApplyRepairPatch(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.reason, "base_mismatch")
         self.assertEqual(ctx.exception.violations, [{"path": "game/styles.css", "reason": "base_sha256_mismatch"}])
+        self.assertIn("game/styles.css", ctx.exception.message)
+        self.assertIn(f"expected={declared['game/styles.css'][:12]}...", ctx.exception.message)
+        self.assertIn("actual=ffffffffffff...", ctx.exception.message)
 
     def test_patch_too_large_is_rejected_before_apply(self) -> None:
         base, declared, artifact_sha = self._base()
@@ -616,6 +619,15 @@ class TestRepairBudget(unittest.TestCase):
 
 
 class TestProduceRepairRound(_RepairBase):
+    def test_repair_input_includes_expected_base_sha256_by_path_and_instructions_cite_it(self) -> None:
+        self.assertIn("expected_base_sha256_by_path", REPAIR_INSTRUCTIONS)
+        calls = _RepairFakeCalls()
+        self._produce(calls, repair={"enabled": True, "max_rounds": 1})
+        self.assertEqual(len(calls.repair_inputs), 1)
+        r_in = calls.repair_inputs[0]
+        expected_map = {f["path"]: f["sha256"] for f in r_in["authorized_files"]}
+        self.assertEqual(r_in.get("expected_base_sha256_by_path"), expected_map)
+
     def test_quality_failure_is_repaired_in_task_and_re_reviewed(self) -> None:
         calls = _RepairFakeCalls()
         rt, _session, artifact = self._produce(calls, repair={"enabled": True})

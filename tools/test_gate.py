@@ -44,15 +44,41 @@ DEFAULT_TIMEOUT = 900.0
 # suites (measured with ``tools/test_gate.py timing``; see docs/test_gate.md).
 FAST_EXCLUDE = frozenset(
     {
+        "test_autorun_chain",
         "test_decoupled_architecture",
         "test_deliberation_v2",
         "test_execution_remote",
+        "test_integ_runtime",
         "test_integrated_features",
+        "test_l3_release_hard_gate",
         "test_mock_e2e_flow",
         "test_orchestrator_v1",
+        "test_qa_final_no_verdict",
+        "test_single_chain_release_e2e",
         "test_studio_unified",
         "test_total_merger",
     }
+)
+
+# Longest-Processing-Time (LPT) first ordering for parallel pool submission:
+# starting known 60s-500s modules at t=0 eliminates tail-latency drag where
+# alphabetically late modules like test_total_merger used to start last.
+SLOW_FIRST_MODULES: tuple[str, ...] = (
+    "test_total_merger",
+    "test_single_chain_release_e2e",
+    "test_integ_runtime",
+    "test_l3_release_hard_gate",
+    "test_autorun_chain",
+    "test_qa_final_no_verdict",
+    "test_decoupled_architecture",
+    "test_new_se_execution_contract",
+    "test_r02_vertical_slice",
+    "test_l26_rework_convergence",
+    "test_mock_e2e_flow",
+    "test_fix412_g4",
+    "test_fix412_g2",
+    "test_deliberation_v2",
+    "test_v6_delegation_adapter",
 )
 
 
@@ -730,6 +756,41 @@ def _run_module(module: str, timeout: float) -> ModuleResult:
         )
 
 
+def order_modules_lpt(modules: list[str]) -> list[str]:
+    """Schedule known slow modules first (LPT), preserving order for the rest."""
+    rank = {name: idx for idx, name in enumerate(SLOW_FIRST_MODULES)}
+    slow = sorted((m for m in modules if m in rank), key=lambda m: rank[m])
+    rest = [m for m in modules if m not in rank]
+    return slow + rest
+
+
+def _parse_filter_tokens(values: list[str] | None) -> list[str]:
+    tokens: list[str] = []
+    for raw in values or []:
+        for part in str(raw).split(","):
+            tok = part.strip()
+            if tok and tok not in tokens:
+                tokens.append(tok)
+    return tokens
+
+
+def filter_modules(
+    modules: list[str],
+    *,
+    only: list[str] | None = None,
+    exclude: list[str] | None = None,
+) -> list[str]:
+    """Filter test modules by repeated or comma-separated substring patterns."""
+    selected = list(modules)
+    only_tokens = _parse_filter_tokens(only)
+    if only_tokens:
+        selected = [m for m in selected if any(tok in m for tok in only_tokens)]
+    exclude_tokens = _parse_filter_tokens(exclude)
+    if exclude_tokens:
+        selected = [m for m in selected if not any(tok in m for tok in exclude_tokens)]
+    return selected
+
+
 def run_modules(
     modules: list[str],
     jobs: int,
@@ -763,12 +824,13 @@ def run_modules(
             )
 
     workers = max(1, min(jobs, total))
+    scheduled = order_modules_lpt(modules) if workers > 1 else list(modules)
     if workers == 1:
-        for module in modules:
+        for module in scheduled:
             report(_run_module(module, timeout))
     else:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            future_map = {pool.submit(_run_module, module, timeout): module for module in modules}
+            future_map = {pool.submit(_run_module, module, timeout): module for module in scheduled}
             for future in concurrent.futures.as_completed(future_map):
                 report(future.result())
     for attempt in range(1, retry + 1):
@@ -866,9 +928,13 @@ def _validate_jobs(jobs: int) -> int:
 # subcommands
 # ---------------------------------------------------------------------------
 def cmd_full(args: argparse.Namespace) -> int:
-    modules = discover_modules()
+    modules = filter_modules(
+        discover_modules(),
+        only=getattr(args, "only", None),
+        exclude=getattr(args, "exclude", None),
+    )
     if not modules:
-        print(f"No test modules found under {TESTS_DIR}", file=sys.stderr)
+        print(f"No test modules matched under {TESTS_DIR}", file=sys.stderr)
         return 1
     jobs = _validate_jobs(args.jobs)
     if not args.quiet:
@@ -885,7 +951,11 @@ def cmd_full(args: argparse.Namespace) -> int:
 
 def cmd_fast(args: argparse.Namespace) -> int:
     all_modules = discover_modules()
-    fast_modules = [m for m in all_modules if m not in FAST_EXCLUDE]
+    fast_modules = filter_modules(
+        [m for m in all_modules if m not in FAST_EXCLUDE],
+        only=getattr(args, "only", None),
+        exclude=getattr(args, "exclude", None),
+    )
     if args.list:
         print(f"Fast subset: {len(fast_modules)}/{len(all_modules)} modules")
         for module in fast_modules:
@@ -895,7 +965,7 @@ def cmd_fast(args: argparse.Namespace) -> int:
             print(f"  {module}")
         return 0
     if not fast_modules:
-        print(f"No fast test modules found under {TESTS_DIR}", file=sys.stderr)
+        print(f"No fast test modules matched under {TESTS_DIR}", file=sys.stderr)
         return 1
     jobs = _validate_jobs(args.jobs)
     if not args.quiet:
@@ -1020,12 +1090,28 @@ def build_parser() -> argparse.ArgumentParser:
             "retry is reported as OK (flaky) and does not fail the gate (default: 0)",
         )
 
+    def add_filter_options(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--only",
+            action="append",
+            default=[],
+            help="keep only modules matching any substring (repeatable or comma-separated)",
+        )
+        p.add_argument(
+            "--exclude",
+            action="append",
+            default=[],
+            help="skip modules matching any substring (repeatable or comma-separated)",
+        )
+
     p_full = sub.add_parser("full", help="run all tests/test_*.py modules in parallel")
     add_run_options(p_full)
+    add_filter_options(p_full)
     p_full.set_defaults(func=cmd_full)
 
     p_fast = sub.add_parser("fast", help="run the fast subset (slow modules excluded)")
     add_run_options(p_fast)
+    add_filter_options(p_fast)
     p_fast.add_argument("--list", action="store_true", help="list fast/excluded modules and exit")
     p_fast.set_defaults(func=cmd_fast)
 

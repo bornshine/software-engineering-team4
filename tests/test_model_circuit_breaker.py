@@ -289,6 +289,71 @@ class RosterIndependenceTests(unittest.TestCase):
     def test_defaults_pass(self):
         Roster.defaults()
 
+    def test_producer_fallback_cannot_match_reviewer_or_total_qa(self):
+        payload = _roster_payload("auto/qwen3.8-max", "auto/qwen4-max")
+        payload["producers"][0]["fallback_model"] = "auto/glm-5.4"  # matches system reviewer
+        with self.assertRaises(OrchestratorError) as raised:
+            validated_roster(payload)
+        self.assertEqual(raised.exception.code, "ERR_EXEC_AI_CONFIG")
+        self.assertIn("reviewer:system", str(raised.exception))
+
+        payload2 = _roster_payload("auto/qwen3.8-max", "auto/qwen4-max")
+        payload2["producers"][0]["fallback_model"] = "qwen4-max"  # matches total_qa (ignoring auto/)
+        with self.assertRaises(OrchestratorError) as raised2:
+            validated_roster(payload2)
+        self.assertEqual(raised2.exception.code, "ERR_EXEC_AI_CONFIG")
+        self.assertIn("total_qa", str(raised2.exception))
+
+        # Cross-family fallback distinct from reviewer and total_qa passes cleanly.
+        payload3 = _roster_payload("auto/qwen3.8-max", "auto/qwen4-max")
+        payload3["producers"][0]["fallback_model"] = "auto/kimi-k3.1-pro"
+        roster = validated_roster(payload3)
+        self.assertEqual(roster.producers[0].fallback_model, "auto/kimi-k3.1-pro")
+
+    def test_producer_429_switches_to_cross_family_fallback_model(self):
+        from io import BytesIO
+        from unittest.mock import Mock
+        from urllib.error import HTTPError
+        from execution_plane.ai import Producer
+
+        seen_models: list[str] = []
+
+        def fake_open(request, timeout=None):
+            body = json.loads(request.data.decode("utf-8"))
+            seen_models.append(body["model"])
+            if body["model"] == "qwen3.8-max":
+                raise HTTPError(request.full_url, 429, "Too Many Requests", {}, BytesIO(b"rate limited"))
+            return BytesIO(json.dumps({
+                "model": "kimi-k3.1-pro",
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"files": [{"path": "a.json", "content": "{}"}]}'}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 10},
+            }).encode("utf-8"))
+
+        opener = Mock()
+        opener.open.side_effect = fake_open
+        calls = Calls(
+            BudgetGuard({}),
+            opener=opener,
+            circuit_breaker=ModelCircuitBreaker(threshold=99, cooldown_sec=600.0, clock=FakeClock()),
+        )
+        producer = Producer(
+            id="system",
+            discipline="system",
+            provider="compatible",
+            model="qwen3.8-max",
+            fallback_model="kimi-k3.1-pro",
+            api_base="http://127.0.0.1:9/v1",
+            max_attempts=2,
+            retry_backoff_sec=0.0,
+        )
+        result = calls.call(producer, "Return JSON.", {"task_id": "SYS-002"})
+        self.assertEqual(seen_models, ["qwen3.8-max", "qwen3.8-max", "kimi-k3.1-pro"])
+        self.assertEqual(result["files"][0]["path"], "a.json")
+        self.assertTrue(calls.last_used_fallback)
+        self.assertEqual(calls.last_model_used, "kimi-k3.1-pro")
+        self.assertEqual(calls.failed_attempts_by_reason.get("http_429"), 2)
+        self.assertIsNone(calls.last_error)
+
 
 if __name__ == "__main__":
     unittest.main()

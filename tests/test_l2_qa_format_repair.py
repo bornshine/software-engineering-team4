@@ -150,3 +150,46 @@ class FormatTests(unittest.TestCase):
         payload = json.loads(request.call_args.args[0].data)
         self.assertEqual(payload["reasoning_effort"], "low")
         self.assertIn("invalid_json_excerpt", payload["messages"][1]["content"])
+
+    def test_truncated_outer_json_raises_and_bumps_max_tokens(self):
+        from se_llm.cli_client import extract_json_object
+        from se_llm.http_client import ModelJsonError
+
+        # Exact E2 reproduction: outer JSON truncated at max_tokens while containing a complete inner task dict.
+        truncated = (
+            '{\n  "strategy_summary": "split modules",\n  "tasks": [\n'
+            '    {"task_id": "SYS-001", "module_id": "M01", "substeps": ["s1", "s2"], '
+            '"acceptance_focus": ["ac1"], "rationale": "r", "depends_on": []}\n'
+            '  ],\n  "xintegr": [{"node_id": "XINTEG-M01-M02", "symbols": ["ST_OPEN'
+        )
+        with self.assertRaises(ValueError):
+            extract_json_object(truncated)
+
+        fixture = architecture.ArchitecturePlannerTests
+        fixture.setUpClass()
+        cfg = {
+            "dag_architect": {
+                **fixture.llm_cfg["dag_architect"],
+                "max_tokens": 16384,
+            }
+        }
+        client = planner._build_client({"model": "deepseek-v4.1-flash", "provider": "compatible",
+                                        "api_base": "https://example.invalid/v1"})
+        with patch.object(client, "resolve_api_key", return_value="fixture"), patch(
+                "se_llm.http_client.open_http_request", side_effect=[
+                    io.BytesIO(json.dumps(response(truncated, "length")[0]).encode())]):
+            with self.assertRaises(ModelJsonError) as err:
+                client.call_json("sys", "user", max_tokens=16384)
+            self.assertEqual(err.exception.finish_reason, "length")
+
+        with patch.object(client, "resolve_api_key", return_value="fixture"), patch(
+                "se_llm.http_client.open_http_request", side_effect=[
+                    io.BytesIO(json.dumps(response(truncated, "length")[0]).encode()),
+                    io.BytesIO(json.dumps(response(json.dumps(fixture.plan0))[0]).encode())]) as request:
+            result = planner.plan_architecture(fixture.bundle, fixture.baseline,
+                                               config=cfg, client=client)
+        self.assertEqual(result.source, "llm_repaired")
+        self.assertEqual(result.meta["finish_reason"], "length")
+        self.assertTrue(any("E_TRUNCATED" in e for e in result.meta["errors"]))
+        second_payload = json.loads(request.call_args_list[1].args[0].data)
+        self.assertEqual(second_payload["max_tokens"], 32768)

@@ -512,6 +512,35 @@ class Roster(Policy):
                         f"（{self.total_qa.provider}/{self.total_qa.model}）；"
                         "总合流独立 QA 须与生产者异构。"
                     )
+                fb_model = normalize_model_identity(agent.fallback_model)
+                if (
+                    fb_model
+                    and agent.provider == self.total_qa.provider
+                    and fb_model == total_qa_model
+                ):
+                    raise ValueError(
+                        f"producer:{agent.id} 的 fallback_model 不得与 total_qa 使用相同 provider+model"
+                        f"（{self.total_qa.provider}/{self.total_qa.model}）；"
+                        "备用生产模型亦须与总合流独立 QA 异构。"
+                    )
+        # 生产者 fallback_model 亦不得与同工种验收 AI 同 provider+model，
+        # 否则 429/故障降级会退化成同源审校。
+        for agent in self.producers:
+            if agent.adapter == "mock":
+                continue
+            fb_model = normalize_model_identity(agent.fallback_model)
+            if not fb_model:
+                continue
+            reviewer = self.reviewer_for(agent.discipline)
+            if reviewer is None or reviewer.adapter == "mock":
+                continue
+            reviewer_model = normalize_model_identity(reviewer.model)
+            if reviewer_model and agent.provider == reviewer.provider and fb_model == reviewer_model:
+                raise ValueError(
+                    f"producer:{agent.id} 的 fallback_model 不得与同工种 reviewer:{agent.discipline} "
+                    f"使用相同 provider+model（{reviewer.provider}/{reviewer.model}）；"
+                    "备用生产模型须与验收 AI 异构。"
+                )
         self.validate_pool()
         return self
 
@@ -2576,39 +2605,52 @@ def apply_repair_patch(
     if not base_by_path:
         raise RepairPatchRejected("invalid_patch", "基版本无文件，无法应用局部修复。")
     echoed = result.get("base_artifact_sha256")
-    if not isinstance(echoed, str) or echoed.strip().lower() != str(base_artifact_sha256).strip().lower():
+    expected_art_sha = str(base_artifact_sha256).strip().lower()
+    if not isinstance(echoed, str) or echoed.strip().lower() != expected_art_sha:
+        actual_art_sha = echoed.strip().lower() if isinstance(echoed, str) else "<missing>"
         raise RepairPatchRejected(
             "base_mismatch",
-            "修复返回的 base_artifact_sha256 缺失或与当前已验证版本摘要不符，拒绝应用任何补丁。",
+            f"修复返回的 base_artifact_sha256 缺失或与当前已验证版本摘要不符"
+            f"（expected={expected_art_sha[:12]}... actual={actual_art_sha[:12]}...），拒绝应用任何补丁。",
             violations=[{"path": None, "reason": "base_artifact_sha256_mismatch"}],
         )
     authorized = {path for path in (authorized_files or []) if isinstance(path, str)}
     scope = list(write_scope or [])
     seen: set[str] = set()
     violations: list[dict] = []
+    violation_notes: list[str] = []
     pending: list[tuple[str, bytes, int]] = []
     for index, entry in enumerate(patches):
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
             violations.append({"path": None, "reason": f"invalid_patch_entry[{index}]"})
+            violation_notes.append(f"<batch>（invalid_patch_entry[{index}]）")
             continue
         path = entry["path"]
         path_issue = _artifact_path_violation(path, seen, scope)
         seen.add(path.casefold())
         if path_issue is not None:
             violations.append({"path": path, "reason": path_issue})
+            violation_notes.append(f"{path}（{path_issue}）")
             continue
         if path not in authorized or path not in base_by_path:
             violations.append({"path": path, "reason": "not_authorized"})
+            violation_notes.append(f"{path}（not_authorized）")
             continue
         base_entry = base_by_path[path]
         base_sha = entry.get("base_sha256")
-        if not isinstance(base_sha, str) or base_sha.strip().lower() != base_entry["sha256"].lower():
+        expected_file_sha = base_entry["sha256"].lower()
+        if not isinstance(base_sha, str) or base_sha.strip().lower() != expected_file_sha:
+            actual_file_sha = base_sha.strip().lower() if isinstance(base_sha, str) else "<missing>"
             violations.append({"path": path, "reason": "base_sha256_mismatch"})
+            violation_notes.append(
+                f"{path}（base_sha256_mismatch: expected={expected_file_sha[:12]}... actual={actual_file_sha[:12]}...）"
+            )
             continue
         try:
             data, chars = _repair_patch_payload(path, entry)
         except (ValueError, TypeError) as exc:
             violations.append({"path": path, "reason": f"invalid_content: {exc}"})
+            violation_notes.append(f"{path}（invalid_content: {exc}）")
             continue
         pending.append((path, data, chars))
     if violations:
@@ -2619,9 +2661,7 @@ def apply_repair_patch(
             stop_reason = "base_mismatch"
         else:
             stop_reason = "invalid_patch"
-        message = "修复补丁校验未通过，整批拒绝（未应用任何文件）：" + "；".join(
-            f"{item.get('path') or '<batch>'}（{item['reason']}）" for item in violations
-        )
+        message = "修复补丁校验未通过，整批拒绝（未应用任何文件）：" + "；".join(violation_notes)
         raise RepairPatchRejected(stop_reason, message, violations=violations)
     patch_chars = sum(chars for _, _, chars in pending)
     if patch_chars > max_patch_chars:

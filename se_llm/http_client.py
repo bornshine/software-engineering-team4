@@ -314,6 +314,43 @@ def extract_llm_content(raw: Dict[str, Any], protocol: str) -> str:
     return "" if content is None else str(content)
 
 
+def extract_llm_finish_reason(raw: Dict[str, Any], protocol: str) -> Optional[str]:
+    if protocol == "google_native":
+        cand = (raw.get("candidates") or [{}])[0]
+        return cand.get("finishReason") if isinstance(cand, dict) else None
+    if protocol == "anthropic_native":
+        return raw.get("stop_reason")
+    choice = (raw.get("choices") or [{}])[0]
+    return choice.get("finish_reason") if isinstance(choice, dict) else None
+
+
+def is_truncated_finish_reason(finish_reason: Any) -> bool:
+    return str(finish_reason or "").strip().lower() in {"length", "max_tokens"}
+
+
+def _parse_complete_json_object(raw_text: str) -> Dict[str, Any]:
+    """Parse a complete top-level JSON object (optional outer code fence), never an inner fragment."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ValueError("返回内容为空")
+    candidates = [text]
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            inner = "\n".join(lines[1:-1]).strip()
+            if inner:
+                candidates.append(inner)
+    for candidate in candidates:
+        for strict_mode in (True, False):
+            try:
+                parsed = json.loads(candidate, strict=strict_mode)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                continue
+    raise ValueError("输出被截断且无法作为完整 JSON 对象解析")
+
+
 class ModelJsonError(ValueError):
     def __init__(self, content, finish_reason):
         super().__init__("模型输出无法解析为 JSON")
@@ -467,11 +504,14 @@ class HttpLlmClient:
                     with open_http_request(req, timeout=bounded_timeout) as resp:
                         raw = json.loads(read_body(resp, bounded_timeout).decode("utf-8"))
                 content = self.extract_content(raw, protocol)
+                finish_reason = extract_llm_finish_reason(raw, protocol)
                 try:
-                    parsed = extract_json_object(content)
+                    if is_truncated_finish_reason(finish_reason):
+                        parsed = _parse_complete_json_object(content)
+                    else:
+                        parsed = extract_json_object(content)
                 except ValueError as exc:
-                    choice = (raw.get("choices") or [{}])[0]
-                    raise ModelJsonError(content, choice.get("finish_reason")) from exc
+                    raise ModelJsonError(content, finish_reason) from exc
                 pt, ct, cost = extract_usage_and_cost(raw, protocol, self.model)
                 return parsed, pt, ct, cost
             except urllib.error.HTTPError as exc:

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import yaml
 
+from .context import task_owned_contract_symbols
 from .hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
 from .seam_governance import SEAM_SCENARIO_SCHEMA_VERSION, SeamScenarioSpec
 from .scenario_policy import (
@@ -676,30 +677,52 @@ def _author_scenarios_via_llm(
         if sys_item.req_id in a.impacted_refs or sys_item.linked_gdd_ref in a.impacted_refs
     ]
     ac_list = [{"ac_id": f"{sys_item.req_id}-AC{i}", "text": txt} for i, txt in enumerate(sys_item.acceptance_criteria, start=1)]
-    seen_input_ids: Set[str] = set()
-    all_contract_inputs: List[Dict[str, Any]] = []
+    owned_symbols = task_owned_contract_symbols(sys_item, contract)
+    owned_input_ids = list(owned_symbols["inputs"])
+    owned_state_ids = list(owned_symbols["states"])
+    owned_event_ids = list(owned_symbols["events"])
+    owned_input_set = set(owned_input_ids)
+    owned_state_set = set(owned_state_ids)
+    owned_event_set = set(owned_event_ids)
+    contract_inputs_by_id: Dict[str, Dict[str, Any]] = {}
     for inp in contract.inputs:
-        if inp.id in seen_input_ids:
+        if inp.id not in owned_input_set:
             continue
-        seen_input_ids.add(inp.id)
-        all_contract_inputs.append(inp.model_dump(mode="json"))
+        if inp.req_id == sys_item.req_id or inp.id not in contract_inputs_by_id:
+            contract_inputs_by_id[inp.id] = inp.model_dump(mode="json")
+    owned_input_defs = [contract_inputs_by_id[cid] for cid in owned_input_ids if cid in contract_inputs_by_id]
+    owned_state_defs = [s.model_dump(mode="json") for s in contract.states if s.id in owned_state_set]
+    owned_event_defs = [e.model_dump(mode="json") for e in contract.events if e.id in owned_event_set]
+    all_contract_event_ids = [e.id for e in contract.events]
     coverage_reqs = derive_coverage_requirements(sys_item, contract)
     user_payload = {
         "req_id": sys_item.req_id,
         "requirement": sys_item.model_dump(mode="json"),
         "acceptance_criteria": ac_list,
-        "contract_states": [s.model_dump(mode="json") for s in contract.states],
-        "contract_events": [e.model_dump(mode="json") for e in contract.events],
-        "contract_inputs": [i.model_dump(mode="json") for i in contract.inputs if i.req_id == sys_item.req_id],
-        "all_contract_inputs": all_contract_inputs,
+        "owned_inputs": owned_input_ids,
+        "owned_states": owned_state_ids,
+        "owned_events": owned_event_ids,
+        "consumer_only": bool(owned_symbols["consumer_only"]),
+        "contract_states": owned_state_defs,
+        "contract_events": owned_event_defs,
+        "contract_inputs": owned_input_defs,
+        "all_contract_events_for_exclude_or_inject": all_contract_event_ids,
         "coverage_requirements": coverage_reqs,
         "relevant_adrs": rel_adrs,
         "required_final_bounds": state_bounds(sys_item),
         "revision_note": force_revision_note,
     }
     sys_prompt = (
-        "你是独立 QA 场景设计师。只根据需求卡、共享契约和 ADR 编写可机读的 scenario/v1 验收场景。"
+        "你是独立 QA 场景设计师。只根据需求卡、本系统归属契约和 ADR 编写可机读的 scenario/v1 验收场景。"
         "必须覆盖 acceptance_criteria 中的每一条 ac_id；只能引用契约内声明的状态、事件和输入 ID。"
+        "【单系统归属硬边界（违反将被确定性校验拦截）】"
+        "本场景集只测当前单任务系统（req_id），跨系统联动由独立 XINTEG 接缝场景负责，严禁越界要求本系统声明或发射其他系统符号："
+        "1) steps[].actions[].input 只能使用本系统 owned_inputs（即 contract_inputs），严禁使用其他系统的输入 ID；"
+        "2) expect.final_state 的键只能使用本系统 owned_states（即 contract_states）；"
+        "3) expect.events_include 只能使用本系统 owned_events（即 contract_events）；若 owned_events 为空（如纯表现/消费型系统 consumer_only=true），"
+        "则 expect.events_include 必须为空数组 []，仅通过 expect.final_state 断言状态变化；"
+        "4) expect.events_exclude 与 steps[].actions[].inject_event 允许引用全项目事件（all_contract_events_for_exclude_or_inject），"
+        "用于验证禁止误触发或外部事件刺激。"
         "每个场景须断言状态变化或非注入事件。初值检查请结合输入驱动的变化，required_final_bounds 两端均须分别作为终值。"
         "渐进、持续或累积规则须按动作逐步推进，不得把一次普通输入等同于瞬间达边界；"
         "数值与阈值单一事实源（与生产者共享，契约驱动）：数值、阈值与终值边界一律取自 requirement 与 acceptance_criteria 的声明；"
@@ -707,8 +730,8 @@ def _author_scenarios_via_llm(
         "同一输入存在多分支时必须用 actions.mode 区分，mode 语义须与需求/验收条款约定一致且模式匹配以回放器语义为准（规则与动作双方都声明 mode 时才要求一致）；"
         "frame 间隔不表达时长，禁止靠 frame 差区分分支。期望值只能由上述约定与需求数值推出。"
         "严禁恒真与回显：expect.events_include 绝不能全部来自同场景 steps 中的 inject_event（例如计时/事件系统严禁先 inject_event: EVT_TIMER_TICK 再断言 events_include: [\"EVT_TIMER_TICK\"]）；"
-        "若场景使用 inject_event 刺激并断言状态变化（final_state 与 initial_state 不同），同场景 steps 必须同时包含至少一个合法契约 input 动作（优先 contract_inputs，涉及跨系统联动/计时推进时可用 all_contract_inputs），不得仅靠 inject_event 驱动状态变化；"
-        "若 coverage_requirements.negative_required 为真，必须至少编写 1 个包含合法契约 input 动作、断言 events_exclude 且同时具备真实状态变化或非注入 events_include 的反向场景（禁止空跑）。"
+        "若场景使用 inject_event 刺激并断言状态变化（final_state 与 initial_state 不同），同场景 steps 必须同时包含至少一个本系统 owned_inputs 中的合法 input 动作，不得仅靠 inject_event 驱动状态变化；"
+        "若 coverage_requirements.negative_required 为真，必须至少编写 1 个包含本系统 owned_inputs 中合法 input 动作、断言 events_exclude 且同时具备真实状态变化或非注入 owned_events 的反向场景（禁止空跑）。"
         "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
         '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
@@ -992,14 +1015,17 @@ def author_scenarios_for_sys(
                             raise
                         revision = (
                             f"{force_revision_note}\n上次校验失败：{gap.message}。"
-                            "请返回修正后的完整场景集。每个场景必须断言状态变化"
-                            "（expect.final_state 与 initial_state 不同）或实现发出的非注入事件；"
+                            "请返回修正后的完整场景集。每个场景必须严格遵守单系统归属边界："
+                            "steps[].actions[].input 只能使用本系统 owned_inputs，"
+                            "expect.final_state 的键只能使用本系统 owned_states，"
+                            "expect.events_include 只能使用本系统 owned_events（无自有事件时必须为空 []）；"
+                            "跨系统禁忌事件仅允许写在 expect.events_exclude。"
+                            "每个场景必须断言状态变化（expect.final_state 与 initial_state 不同）或实现发出的非注入事件；"
                             "严禁把 inject_event 注入的事件放进 expect.events_include（禁止回显）；"
-                            "使用 inject_event 且断言状态变化时，必须在同场景 steps 中包含至少一个合法契约 input 动作"
-                            "（优先 contract_inputs，跨系统联动/计时推进可用 all_contract_inputs）；"
-                            "若 coverage_requirements.negative_required 为真，反向场景须同时带 input、"
-                            "events_exclude 以及真实状态变化或非注入 events_include；"
-                            "边界场景须用契约输入驱动，在 expect.final_state 断言"
+                            "使用 inject_event 且断言状态变化时，必须在同场景 steps 中包含至少一个本系统 owned_inputs 中的合法 input 动作；"
+                            "若 coverage_requirements.negative_required 为真，反向场景须同时带本系统 input、"
+                            "events_exclude 以及真实状态变化或非注入 owned_events；"
+                            "边界场景须用本系统 owned_inputs 驱动，在 expect.final_state 断言"
                             "到达上下界的终值，不能仅设置初值。"
                         )
                   if _last_gap is None:
@@ -1199,10 +1225,17 @@ def validate_scenarios(
     sys_item: SystemDeliverable,
     contract: StateEventsContract,
 ) -> None:
-    """§8.1 步骤 2：校验场景 Schema、全 ac_id 覆盖与引用合法性。"""
+    """§8.1 步骤 2：校验场景 Schema、全 ac_id 覆盖、单系统归属边界与引用合法性。"""
     declared_states = {s.id for s in contract.states}
     declared_events = {e.id for e in contract.events}
     declared_inputs = {i.id for i in contract.inputs}
+    owned_symbols = task_owned_contract_symbols(sys_item, contract)
+    allowed_inputs = list(owned_symbols["inputs"])
+    allowed_states = list(owned_symbols["states"])
+    allowed_events = list(owned_symbols["events"])
+    allowed_input_set = set(allowed_inputs)
+    allowed_state_set = set(allowed_states)
+    allowed_event_set = set(allowed_events)
     expected_acs = {f"{sys_item.req_id}-AC{idx}" for idx in range(1, len(sys_item.acceptance_criteria) + 1)}
     covered_acs: Set[str] = set()
 
@@ -1216,6 +1249,21 @@ def validate_scenarios(
                     f"场景 {sc.scenario_id} 引用了契约外状态 {st_id}。",
                     {"scenario_id": sc.scenario_id, "state_id": st_id},
                 )
+        foreign_final_states = [
+            st_id for st_id in sc.expect.final_state.keys() if st_id not in allowed_state_set
+        ]
+        if foreign_final_states:
+            raise OrchestratorError(
+                "ERR_SCENARIO_INVALID",
+                f"场景 {sc.scenario_id} 的 expect.final_state 断言了非本系统({sys_item.req_id})归属状态 "
+                f"{foreign_final_states}；仅允许使用本系统状态: {allowed_states}。",
+                {
+                    "scenario_id": sc.scenario_id,
+                    "req_id": sys_item.req_id,
+                    "foreign_states": foreign_final_states,
+                    "allowed_states": allowed_states,
+                },
+            )
         for ev_id in sc.expect.events_include + sc.expect.events_exclude:
             if ev_id not in declared_events:
                 raise OrchestratorError(
@@ -1223,6 +1271,22 @@ def validate_scenarios(
                     f"场景 {sc.scenario_id} 引用了契约外事件 {ev_id}。",
                     {"scenario_id": sc.scenario_id, "event_id": ev_id},
                 )
+        foreign_events_inc = [
+            ev_id for ev_id in sc.expect.events_include if ev_id not in allowed_event_set
+        ]
+        if foreign_events_inc:
+            raise OrchestratorError(
+                "ERR_SCENARIO_INVALID",
+                f"场景 {sc.scenario_id} 的 expect.events_include 断言了非本系统({sys_item.req_id})归属事件 "
+                f"{foreign_events_inc}；仅允许使用本系统事件: {allowed_events}（跨系统禁忌事件请改写到 expect.events_exclude）。",
+                {
+                    "scenario_id": sc.scenario_id,
+                    "req_id": sys_item.req_id,
+                    "foreign_events": foreign_events_inc,
+                    "allowed_events": allowed_events,
+                },
+            )
+        foreign_inputs: List[str] = []
         for step in sc.steps:
             for act in step.actions:
                 if "op" in act:
@@ -1236,11 +1300,27 @@ def validate_scenarios(
                         "ERR_SCENARIO_INVALID",
                         f"场景 {sc.scenario_id} 注入了契约外事件 {act['inject_event']}。",
                     )
-                if "input" in act and act["input"] not in declared_inputs:
-                    raise OrchestratorError(
-                        "ERR_SCENARIO_INVALID",
-                        f"场景 {sc.scenario_id} 使用了契约外输入 {act['input']}。",
-                    )
+                if "input" in act:
+                    inp_id = act["input"]
+                    if inp_id not in declared_inputs:
+                        raise OrchestratorError(
+                            "ERR_SCENARIO_INVALID",
+                            f"场景 {sc.scenario_id} 使用了契约外输入 {inp_id}。",
+                        )
+                    if inp_id not in allowed_input_set and inp_id not in foreign_inputs:
+                        foreign_inputs.append(inp_id)
+        if foreign_inputs:
+            raise OrchestratorError(
+                "ERR_SCENARIO_INVALID",
+                f"场景 {sc.scenario_id} 使用了非本系统({sys_item.req_id})归属输入 "
+                f"{foreign_inputs}；仅允许使用本系统输入: {allowed_inputs}（跨系统输入联动请留给 XINTEG 接缝场景）。",
+                {
+                    "scenario_id": sc.scenario_id,
+                    "req_id": sys_item.req_id,
+                    "foreign_inputs": foreign_inputs,
+                    "allowed_inputs": allowed_inputs,
+                },
+            )
 
     missing = expected_acs - covered_acs
     if missing:

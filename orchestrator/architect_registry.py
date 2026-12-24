@@ -177,6 +177,7 @@ class ArchitectModelRegistry:
             "provider": provider,
             "runtime": runtime,
             "model": model,
+            "fallback_model": str(block.get("fallback_model", DEFAULT_ARCHITECT_CONFIG["fallback_model"]) or "").strip(),
             "api_base": api_base,
             "api_key_env": str(block.get("api_key_env", DEFAULT_ARCHITECT_CONFIG["api_key_env"]) or "MAGPIE_API_KEY"),
             # P2-7: 配置文件明文 api_key 不再读取，只经 api_key_env 环境变量注入。
@@ -216,6 +217,7 @@ class ArchitectModelRegistry:
                 "provider",
                 "runtime",
                 "model",
+                "fallback_model",
                 "api_base",
                 "api_key_env",
                 "api_key",
@@ -282,6 +284,7 @@ class ArchitectModelRegistry:
         cfg.update(
             {
                 "model": spec["model"],
+                "fallback_model": spec.get("fallback_model", ""),
                 "timeout_sec": spec["timeout_sec"],
                 "max_tokens": spec["max_tokens"],
                 "temperature": spec["temperature"],

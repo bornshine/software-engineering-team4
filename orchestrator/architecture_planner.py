@@ -71,6 +71,7 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "provider": "magpie",
     "model": "auto/glm-5.4",
+    "fallback_model": "",
     "api_base": "http://127.0.0.1:3425/v1",
     "api_key_env": "MAGPIE_API_KEY",
     "timeout_sec": 120.0,
@@ -485,7 +486,8 @@ def build_arch_prompts(
 输出要求（架构规划 JSON，不要任何解释文字）：
 - modules 数量至少 {min_modules} 个（= GDD 数 {len(gdd_ids)} + 额外拆分）；每个 GDD 至少 2 个子模块（如果该 GDD 的生产任务 >= 3）；单个模块 2~5 个任务为宜，不得超过 6 个。
 - 建议拆法：先按“玩法/系统机制”“叙事绑定”“美术/UI 表现”“音频”等职责内聚拆分子模块，再按子模块聚合任务；模块标题要对联调和可视化有意义（如“M03 叙事绑定·雾夜电报与身份牌”），不要只写 GDD 原名。
-- 所有 {context.get('counts', {}).get('task_count', 0)} 个任务必须覆盖且仅覆盖一次；每个任务给 2~4 条 substeps + 1~3 条 acceptance_focus + rationale。
+- 所有 {context.get('counts', {}).get('task_count', 0)} 个任务必须覆盖且仅覆盖一次；每个任务给 2~3 条精炼 substeps（每条 <= 40 字）+ 1~2 条 acceptance_focus（每条 <= 45 字）+ 简短 rationale（<= 40 字）。
+- 输出紧凑 JSON（避免多余缩进空行与冗长散文），确保完整输出不触发 max_tokens 截断。
 - interaction_rules 共 {context.get('counts', {}).get('interaction_rule_count', 0)} 条：每条都要在 arbitration 中出现（participants 用原 pair）；若 pair 分属不同模块，必须被某个 xintegr 的 trigger_task_ids 覆盖这两个任务。
 - 除交互矩阵外，上下文里 exposed_state_ids/emitted_event_ids 与 referenced_ids 有交集的跨模块任务对，也要有 cross_links（kind=contract）与覆盖它们的 xintegr。
 - 跨模块软关联（cross_links/arbitration）不参与调度；硬依赖 depends_on 只写真实前置，跨模块硬依赖尽量 <= 3 条，且模块级不得成环。
@@ -1656,11 +1658,14 @@ def plan_architecture(
         meta["latency_ms"] = int((time.monotonic() - started) * 1000)
         return det(f"llm_unavailable: {exc}", source="deterministic_fallback")
 
-    from se_llm.http_client import ModelJsonError
+    from se_llm.http_client import ModelJsonError, is_truncated_finish_reason
     from se_contracts.level2_qa import _redact_l2_qa_text
 
     previous_plan: Optional[Dict[str, Any]] = None
     last_errors: List[str] = []
+    current_max_tokens = max(512, int(cfg.get("max_tokens", 6144)))
+    fallback_model = str(cfg.get("fallback_model") or "").strip()
+    fallback_switched = False
     for round_idx in range(max_repair + 1):
         sys_prompt, user_prompt = build_arch_prompts(context, previous_plan=previous_plan, errors=last_errors)
         raw: Any = None
@@ -1674,7 +1679,7 @@ def plan_architecture(
                     user_prompt,
                     timeout_sec=float(cfg.get("timeout_sec", 120.0)),
                     temperature=float(cfg.get("temperature", 0.2)),
-                    max_tokens=int(cfg.get("max_tokens", 6144)),
+                    max_tokens=current_max_tokens,
                     max_attempts=1,
                 )
                 calls += 1
@@ -1685,16 +1690,81 @@ def plan_architecture(
                 break
             except (ModelJsonError, json.JSONDecodeError) as exc:
                 content = _redact_l2_qa_text(exc.doc if isinstance(exc, json.JSONDecodeError) else exc.content)
-                meta.update(content_head=content[:180], finish_reason=getattr(exc, "finish_reason", None))
+                finish_reason = getattr(exc, "finish_reason", None)
+                meta.update(content_head=content[:180], finish_reason=finish_reason)
                 parse_failed = True
                 previous_plan = {"invalid_json_excerpt": content[:4000]}
-                last_errors = ["E_JSON: 上轮 JSON 无法解析，请结合原始上下文重写完整架构 JSON。"]
+                if is_truncated_finish_reason(finish_reason):
+                    next_tokens = min(32768, max(current_max_tokens * 2, 32768))
+                    if next_tokens > current_max_tokens:
+                        warnings_acc.append(
+                            f"W_ARCH_MAX_TOKENS_BUMP: 检测到 finish_reason={finish_reason}，"
+                            f"下轮 max_tokens 由 {current_max_tokens} 提升至 {next_tokens}"
+                        )
+                        current_max_tokens = next_tokens
+                    last_errors = [
+                        f"E_TRUNCATED: 上轮输出达到 max_tokens 上限被截断（finish_reason={finish_reason}）。"
+                        "请显著精简文案（每条 substeps/acceptance_focus <= 30 字、rationale <= 30 字，"
+                        "输出紧凑无缩进 JSON），结合原始上下文重写完整架构 JSON。"
+                    ]
+                else:
+                    last_errors = ["E_JSON: 上轮 JSON 无法解析，请结合原始上下文重写完整架构 JSON。"]
                 errors.extend(last_errors)
                 calls += 1
                 break
             except Exception as exc:
                 round_exc = f"{type(exc).__name__}: {exc}"
                 raw = None
+                if (
+                    not fallback_switched
+                    and mode != "cli"
+                    and fallback_model
+                    and fallback_model != str(meta.get("model") or "")
+                ):
+                    fallback_switched = True
+                    fallback_cfg = {**cfg, "model": fallback_model}
+                    try:
+                        fallback_client = _build_client(fallback_cfg)
+                        meta["attempts"] = int(meta.get("attempts", 0)) + 1
+                        raw, pt, ct, cost = fallback_client.call_json(
+                            sys_prompt,
+                            user_prompt,
+                            timeout_sec=float(cfg.get("timeout_sec", 120.0)),
+                            temperature=float(cfg.get("temperature", 0.2)),
+                            max_tokens=current_max_tokens,
+                            max_attempts=1,
+                        )
+                        client = fallback_client
+                        meta["model"] = fallback_model
+                        meta["fallback_model_used"] = fallback_model
+                        warnings_acc.append(
+                            f"W_ARCH_FALLBACK_MODEL: 主模型 {cfg.get('model')} 调用失败（{round_exc}），"
+                            f"已切换备用架构模型 {fallback_model}"
+                        )
+                        calls += 1
+                        total_prompt += int(pt or 0)
+                        total_completion += int(ct or 0)
+                        total_cost += float(cost or 0.0)
+                        round_exc = None
+                        break
+                    except (ModelJsonError, json.JSONDecodeError) as fb_exc:
+                        content = _redact_l2_qa_text(
+                            fb_exc.doc if isinstance(fb_exc, json.JSONDecodeError) else fb_exc.content
+                        )
+                        finish_reason = getattr(fb_exc, "finish_reason", None)
+                        meta["model"] = fallback_model
+                        meta["fallback_model_used"] = fallback_model
+                        meta.update(content_head=content[:180], finish_reason=finish_reason)
+                        client = fallback_client
+                        parse_failed = True
+                        previous_plan = {"invalid_json_excerpt": content[:4000]}
+                        last_errors = ["E_JSON: 备用模型 JSON 无法解析，请结合原始上下文重写完整架构 JSON。"]
+                        errors.extend(last_errors)
+                        calls += 1
+                        break
+                    except Exception as fb_exc:
+                        round_exc = f"{round_exc}; fallback({fallback_model}): {type(fb_exc).__name__}: {fb_exc}"
+                        raw = None
         if parse_failed:
             continue
         if round_exc is not None or raw is None:
