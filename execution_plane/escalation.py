@@ -26,6 +26,8 @@ from typing import Literal, Mapping, Optional
 
 from pydantic import Field, model_validator
 
+from se_contracts.model_pool import normalize_model_bare_name
+
 from .config import Policy
 
 logger = logging.getLogger("execution_plane.escalation")
@@ -128,6 +130,23 @@ def rework_breakdown(item: Mapping) -> dict:
     }
 
 
+def is_cli_model_compatible(provider: str, model: str) -> bool:
+    """Return True if ``model`` belongs to the family accepted by the CLI ``provider``."""
+    prov = str(provider or "").strip().lower()
+    bare = normalize_model_bare_name(model)
+    if not bare:
+        return False
+    if prov == "agy-cli":
+        return any(tok in bare for tok in ("gemini", "claude", "agy"))
+    if prov == "gemini-cli":
+        return "gemini" in bare
+    if prov == "claude-cli":
+        return "claude" in bare
+    if prov == "codex-cli":
+        return any(tok in bare for tok in ("gpt", "codex", "o1", "o3", "o4"))
+    return False
+
+
 def resolve_escalation(agent, reviewer, *, discipline: str, item: Mapping,
                        policies: Optional[Mapping] = None):
     """Return ``(effective_agent, event_or_None)`` for one production attempt.
@@ -169,6 +188,23 @@ def resolve_escalation(agent, reviewer, *, discipline: str, item: Mapping,
         # producer ran a stronger live model.
         event["reason"] = "mock_producer_not_escalated"
         logger.info("模型升级跳过（mock 生产者）: %s", event)
+        return agent, event
+    if getattr(agent, "adapter", "") == "cli" and not is_cli_model_compatible(
+        getattr(agent, "provider", ""), escalation_model
+    ):
+        # Escalation only swaps model name without changing provider/adapter:
+        # never slap an API model (e.g. qwen4-max) onto a headless CLI runtime.
+        event["reason"] = "cli_adapter_incompatible"
+        logger.warning(
+            "模型升级被拒绝：升级模型 %s 与 CLI 适配器 %s 不兼容 "
+            "[task=%s discipline=%s rework=%s]，继续使用原模型 %s。",
+            escalation_model,
+            event["original_provider"],
+            event["task_id"],
+            kind,
+            event["rework_count"],
+            event["original_model"],
+        )
         return agent, event
     if escalation_model == (getattr(agent, "model", "") or ""):
         event["reason"] = "already_on_escalation_model"

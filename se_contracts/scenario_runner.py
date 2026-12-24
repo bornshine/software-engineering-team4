@@ -51,6 +51,29 @@ from se_llm import (
 logger = logging.getLogger("se_contracts.scenario_runner")
 SCENARIO_AUTHOR_MAX_ATTEMPTS = 4
 SCENARIO_AUTHOR_MAX_FORMAT_REBUILDS = 2
+_CLI_QA_PROVIDERS = ("agy-cli", "gemini-cli", "claude-cli", "codex-cli")
+
+
+def _resolve_cli_qa_runtime(qa_config: Optional[Dict[str, Any]]) -> str:
+    """Return CLI runtime name if qa_config targets a local headless CLI, else empty string."""
+    if not isinstance(qa_config, dict):
+        return ""
+    raw_mode = str(qa_config.get("mode") or "").strip().lower()
+    raw_adapter = str(qa_config.get("adapter") or "").strip().lower()
+    provider = str(qa_config.get("provider") or "").strip().lower()
+    runtime = str(qa_config.get("runtime") or "").strip().lower()
+    if (
+        raw_mode == "cli"
+        or raw_adapter == "cli"
+        or provider in _CLI_QA_PROVIDERS
+        or runtime in _CLI_QA_PROVIDERS
+    ):
+        if runtime in _CLI_QA_PROVIDERS:
+            return runtime
+        if provider in _CLI_QA_PROVIDERS:
+            return provider
+        return runtime or provider
+    return ""
 #: 权威回放器模板（E8 也会注入同一份）；真实通道在工作区缺少该脚本时据此补齐。
 AUTHORITATIVE_REPLAY_TEMPLATE = Path(__file__).resolve().parent / "templates" / "scenario_replay.mjs"
 _REPLAY_HARNESS_RE = re.compile(r"(?P<path>[^\s\"']*tools[/\\]scenario_replay\.mjs)")
@@ -628,8 +651,11 @@ def _author_scenarios_via_llm(
 ) -> List[ScenarioSpec]:
     """真实模式下由独立 QA 模型（绝不接触作者代码）编写声明式 scenario/v1 验收场景（支持 Magpie 网关）。"""
     provider = str(qa_config.get("provider") or "openai").strip().lower()
+    cli_runtime = _resolve_cli_qa_runtime(qa_config)
     raw_base = str(qa_config.get("api_base") or "").strip()
-    if provider == "magpie":
+    if cli_runtime:
+        api_base = ""
+    elif provider == "magpie":
         api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
     else:
         api_base = (
@@ -643,18 +669,25 @@ def _author_scenarios_via_llm(
     api_key = (
         str(qa_config.get("api_key") or "").strip()
         or (os.environ.get(key_env, "").strip() if key_env else "")
-        or os.environ.get("QA_API_KEY")
-        or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
-        or os.environ.get("OPENAI_API_KEY", "")
-    )
-    if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
-        api_key = "magpie"
-    if not api_key:
-        raise OrchestratorError(
-            "ERR_L2_QA_MODEL_FAILED",
-            "未配置 QA_API_KEY / OPENAI_API_KEY，无法调用独立 QA 模型编写验收场景",
-            {"reason": "missing_api_key", "provider": provider, "model": str(qa_config.get("model") or "")},
+        or (
+            ""
+            if cli_runtime
+            else (
+                os.environ.get("QA_API_KEY")
+                or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
+                or os.environ.get("OPENAI_API_KEY", "")
+            )
         )
+    )
+    if not cli_runtime:
+        if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
+            api_key = "magpie"
+        if not api_key:
+            raise OrchestratorError(
+                "ERR_L2_QA_MODEL_FAILED",
+                "未配置 QA_API_KEY / OPENAI_API_KEY，无法调用独立 QA 模型编写验收场景",
+                {"reason": "missing_api_key", "provider": provider, "model": str(qa_config.get("model") or "")},
+            )
 
     model_name = str(qa_config.get("model") or "gpt-4o-mini")
     fallback_model = str(qa_config.get("fallback_model") or "").strip()
@@ -759,6 +792,48 @@ def _author_scenarios_via_llm(
         while attempts_used < max_attempts:
             attempts_used += 1
             attempts_total += 1
+            if cli_runtime:
+                import se_llm.cli_client as _cli_client_mod
+
+                cli_client = _cli_client_mod.CliLlmClient(
+                    runtime=cli_runtime,
+                    model=active_model,
+                    api_key_env=key_env,
+                    api_key=api_key or None,
+                )
+                try:
+                    with tempfile.TemporaryDirectory(prefix="se-scen-cli-") as cli_cwd:
+                        cli_res = cli_client.invoke(
+                            "scenario_author",
+                            sys_prompt,
+                            user_payload,
+                            timeout_sec=max(15, int(timeout_sec)),
+                            cwd=cli_cwd,
+                        )
+                    if not cli_res.ok:
+                        last_error = str(cli_res.error_message or f"{cli_runtime} 调用失败")
+                        if attempts_used < max_attempts:
+                            time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                            continue
+                        break
+                    parsed = (
+                        cli_res.payload
+                        if isinstance(cli_res.payload, dict)
+                        else extract_json_object(cli_res.raw_text)
+                    )
+                    return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
+                except ValueError as exc:
+                    last_error = f"响应解析失败: {exc}"
+                    if attempts_used < max_attempts:
+                        time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                        continue
+                    break
+                except Exception as exc:
+                    last_error = f"{type(exc).__name__}: {exc}"
+                    if attempts_used < max_attempts:
+                        time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                        continue
+                    break
             req_obj: Dict[str, Any] = {
                 "model": active_model,
                 "messages": [
@@ -968,12 +1043,14 @@ def author_scenarios_for_sys(
     scenarios: List[ScenarioSpec] = []
 
     if not is_mock_mode and qa_config is not None:
+        cli_runtime = _resolve_cli_qa_runtime(qa_config)
         provider = str(qa_config.get("provider") or "openai").strip().lower()
         raw_base = str(qa_config.get("api_base") or "").strip()
         is_local = provider == "magpie" or is_loopback_url(raw_base)
         key_env = str(qa_config.get("api_key_env") or "").strip()
         has_key = bool(
-            is_local
+            cli_runtime
+            or is_local
             or str(qa_config.get("api_key") or "").strip()
             or (os.environ.get(key_env, "").strip() if key_env else "")
             or os.environ.get("QA_API_KEY")
@@ -2201,11 +2278,12 @@ def _author_one_seam_scenario_via_llm(
     qa_config: Dict[str, Any],
 ) -> Optional[SeamScenarioSpec]:
     """Ask ROLE_QA_INTEG to author one non-tautological ``seam_scenario/v1`` JSON."""
+    cli_runtime = _resolve_cli_qa_runtime(qa_config)
     api_base = str(qa_config.get("api_base") or "").rstrip("/")
     model = str(qa_config.get("model") or "").strip()
     api_key_env = str(qa_config.get("api_key_env") or "OPENAI_API_KEY").strip()
     api_key = str(qa_config.get("api_key") or os.environ.get(api_key_env, "")).strip()
-    if not api_base or not model:
+    if not cli_runtime and (not api_base or not model):
         return None
     declared_inputs = sorted({i.id for i in state_events.inputs})
     declared_states = sorted({s.id for s in state_events.states})
@@ -2224,29 +2302,55 @@ def _author_one_seam_scenario_via_llm(
         "declared_states": declared_states,
         "declared_events": declared_events,
     }
-    body = json.dumps(
-        {
-            "model": model,
-            "temperature": 0.1,
-            "messages": [
-                {"role": "system", "content": sys_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
-        },
-        ensure_ascii=False,
-    ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     timeout = clamp_http_timeout(qa_config.get("timeout_sec"), default=60.0)
-    req = urllib.request.Request(f"{api_base}/chat/completions", data=body, headers=headers, method="POST")
-    sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(api_base) else nullcontext()
     try:
-        with sem:
-            with open_http_request(req, timeout=timeout) as resp:
-                raw_resp = json.loads(read_body(resp, timeout).decode("utf-8"))
-        content = raw_resp["choices"][0]["message"]["content"]
-        parsed = extract_json_object(content)
+        if cli_runtime:
+            import se_llm.cli_client as _cli_client_mod
+
+            cli_client = _cli_client_mod.CliLlmClient(
+                runtime=cli_runtime,
+                model=model,
+                api_key_env=api_key_env,
+                api_key=api_key or None,
+            )
+            with tempfile.TemporaryDirectory(prefix="se-seam-cli-") as cli_cwd:
+                cli_res = cli_client.invoke(
+                    "seam_scenario_author",
+                    sys_prompt,
+                    user_payload,
+                    timeout_sec=max(15, int(timeout)),
+                    cwd=cli_cwd,
+                )
+            if not cli_res.ok:
+                logger.warning("ROLE_QA_INTEG CLI 接缝场景编写失败 [%s]: %s", seam_id, cli_res.error_message)
+                return None
+            parsed = (
+                cli_res.payload
+                if isinstance(cli_res.payload, dict)
+                else extract_json_object(cli_res.raw_text)
+            )
+        else:
+            body = json.dumps(
+                {
+                    "model": model,
+                    "temperature": 0.1,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                    ],
+                },
+                ensure_ascii=False,
+            ).encode("utf-8")
+            headers = {"Content-Type": "application/json"}
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            req = urllib.request.Request(f"{api_base}/chat/completions", data=body, headers=headers, method="POST")
+            sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(api_base) else nullcontext()
+            with sem:
+                with open_http_request(req, timeout=timeout) as resp:
+                    raw_resp = json.loads(read_body(resp, timeout).decode("utf-8"))
+            content = raw_resp["choices"][0]["message"]["content"]
+            parsed = extract_json_object(content)
         if not isinstance(parsed, dict):
             return None
         parsed["schema_version"] = SEAM_SCENARIO_SCHEMA_VERSION

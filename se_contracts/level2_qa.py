@@ -9,6 +9,7 @@ import logging
 import mimetypes
 import os
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -295,6 +296,29 @@ def resolve_l2_qa_route(
             "vision_enabled": False,
         }
     provider = str(cfg.get("provider") or "openai").strip().lower()
+    raw_mode = str(cfg.get("mode") or "").strip().lower()
+    raw_adapter = str(cfg.get("adapter") or "").strip().lower()
+    raw_runtime = str(cfg.get("runtime") or "").strip().lower()
+    if (
+        raw_mode == "cli"
+        or raw_adapter == "cli"
+        or provider in _CLI_QA_PROVIDERS
+        or raw_runtime in _CLI_QA_PROVIDERS
+    ):
+        runtime = (
+            raw_runtime
+            if raw_runtime in _CLI_QA_PROVIDERS
+            else (provider if provider in _CLI_QA_PROVIDERS else (raw_runtime or provider))
+        )
+        return {
+            "provider": provider if provider in _CLI_QA_PROVIDERS else runtime,
+            "adapter": "cli",
+            "runtime": runtime,
+            "api_base": "",
+            "model": model_name,
+            "fallback_model": fallback_model,
+            "vision_enabled": False,
+        }
     raw_base = str(cfg.get("api_base") or "").strip()
     if provider == "magpie":
         api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
@@ -455,6 +479,103 @@ def _read_l2_qa_response(resp: Any, *, stream: bool, timeout: float = 180) -> Di
     if reasoning_len:
         choice["reasoning_len"] = reasoning_len
     return {"choices": [choice]}
+
+
+_CLI_QA_PROVIDERS = ("agy-cli", "gemini-cli", "claude-cli", "codex-cli")
+
+
+def _messages_to_cli_prompt(messages: List[Dict[str, Any]]) -> Tuple[str, Dict[str, Any]]:
+    system_parts: List[str] = []
+    conv_messages: List[Dict[str, Any]] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = msg.get("content")
+        if isinstance(content, list):
+            text_parts = [
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ]
+            content_text = "\n".join(p for p in text_parts if p)
+        else:
+            content_text = str(content or "")
+        if role == "system":
+            if content_text.strip():
+                system_parts.append(content_text.strip())
+        else:
+            conv_messages.append({"role": role, "content": content_text})
+    system_prompt = "\n\n".join(system_parts) or "你是独立 QA 审阅员，请严格按要求返回合法 JSON 对象。"
+    return system_prompt, {"messages": conv_messages}
+
+
+def _call_l2_qa_cli_model(
+    model_name: str,
+    *,
+    runtime: str,
+    key_env: str,
+    api_key: str,
+    messages: List[Dict[str, Any]],
+    timeout_sec: float,
+    attempts: int,
+    base_sec: float,
+) -> Tuple[Dict[str, Any], int]:
+    """Bounded headless CLI call loop returning an OpenAI-compatible choices payload."""
+    import se_llm.cli_client as _cli_client_mod
+
+    system_prompt, user_payload = _messages_to_cli_prompt(messages)
+    client = _cli_client_mod.CliLlmClient(
+        runtime=runtime,
+        model=model_name,
+        api_key_env=key_env,
+        api_key=api_key or None,
+    )
+    total_attempts = max(1, int(attempts))
+    requests_made = 0
+    last_error = ""
+    for attempt_index in range(total_attempts):
+        requests_made += 1
+        with tempfile.TemporaryDirectory(prefix="se-l2-qa-cli-") as cli_cwd:
+            res = client.invoke(
+                "l2_qa",
+                system_prompt,
+                user_payload,
+                timeout_sec=max(15, int(timeout_sec)),
+                cwd=cli_cwd,
+            )
+        if res.ok:
+            if isinstance(res.payload, dict):
+                content_text = json.dumps(res.payload, ensure_ascii=False)
+            else:
+                content_text = str(res.raw_text or "")
+            return {
+                "choices": [
+                    {
+                        "message": {"content": content_text},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }, requests_made
+        last_error = str(res.error_message or f"{runtime} 调用失败")
+        if attempt_index + 1 < total_attempts:
+            time.sleep(min(max(0.0, float(base_sec)) * (2 ** attempt_index), L2_QA_MAX_BACKOFF_SEC))
+            continue
+    reason = "timeout" if "超时" in last_error else "cli_error"
+    raise OrchestratorError(
+        "ERR_L2_QA_MODEL_FAILED",
+        f"L2 QA CLI ({runtime}) 调用失败（{model_name}）：{last_error}",
+        {
+            "provider": runtime,
+            "adapter": "cli",
+            "model": model_name,
+            "attempts": requests_made,
+            "timeout_sec": timeout_sec,
+            "error_type": "qa_transport_error",
+            "verdict": "NO_VERDICT",
+            "reason": reason,
+        },
+    )
 
 
 def _call_l2_qa_model(
@@ -2118,23 +2239,32 @@ def run_level2_qa(
     fallback_model = route["fallback_model"]
     vision_enabled = route["vision_enabled"]
 
+    is_cli = route.get("adapter") == "cli"
+    cli_runtime = str(route.get("runtime") or provider) if is_cli else ""
     key_env = str(cfg.get("api_key_env") or "").strip()
     api_key = (
         str(cfg.get("api_key") or "").strip()
         or (os.environ.get(key_env, "").strip() if key_env else "")
-        or os.environ.get("QA_API_KEY")
-        or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
-        or os.environ.get("OPENAI_API_KEY", "")
-    )
-    if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
-        api_key = "magpie"
-    if not api_key:
-        logger.error("L2 QA 模型调用失败：未配置 API 密钥（model=%s）。", model_name)
-        raise OrchestratorError(
-            "ERR_L2_QA_MODEL_FAILED",
-            "未配置 QA_API_KEY / OPENAI_API_KEY，无法执行真实 L2 QA 审阅",
-            {"provider": "l2_qa", "model": model_name, "attempts": 0, "reason": "missing_api_key"},
+        or (
+            ""
+            if is_cli
+            else (
+                os.environ.get("QA_API_KEY")
+                or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
+                or os.environ.get("OPENAI_API_KEY", "")
+            )
         )
+    )
+    if not is_cli:
+        if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
+            api_key = "magpie"
+        if not api_key:
+            logger.error("L2 QA 模型调用失败：未配置 API 密钥（model=%s）。", model_name)
+            raise OrchestratorError(
+                "ERR_L2_QA_MODEL_FAILED",
+                "未配置 QA_API_KEY / OPENAI_API_KEY，无法执行真实 L2 QA 审阅",
+                {"provider": "l2_qa", "model": model_name, "attempts": 0, "reason": "missing_api_key"},
+            )
 
     # 真实 API 路径同样先做确定性文件存在性校验：不得把缺失/空交付交给模型"自由裁量"。
     api_excerpts, _ = collect_artifact_excerpts(
@@ -2246,7 +2376,19 @@ def run_level2_qa(
         fallback_model or "-",
     )
     def checked_call(model, **kwargs):
-        response, count = _call_l2_qa_model(model, **kwargs)
+        if is_cli:
+            response, count = _call_l2_qa_cli_model(
+                model,
+                runtime=cli_runtime,
+                key_env=key_env,
+                api_key=api_key,
+                messages=kwargs["messages"],
+                timeout_sec=kwargs["timeout_sec"],
+                attempts=kwargs["attempts"],
+                base_sec=kwargs["base_sec"],
+            )
+        else:
+            response, count = _call_l2_qa_model(model, **kwargs)
         choice = (response.get("choices") or [{}])[0] or {}
         content = (choice.get("message") or {}).get("content")
         if choice.get("finish_reason") == "length" or not isinstance(content, str) or not content.strip():

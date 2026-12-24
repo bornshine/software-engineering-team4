@@ -42,7 +42,9 @@ from se_contracts.model_pool import (
     L3_DEFAULT_TOTAL_QA_MODEL,
     PoolModeError,
     from_l3_roster,
+    is_banned_model,
     normalize_mode,
+    normalize_model_bare_name,
 )
 from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError
 from se_contracts.write_scope import is_path_allowed
@@ -80,6 +82,7 @@ from .escalation import (
     EscalationDiscipline,
     EscalationPolicy,
     default_escalation_policies,
+    is_cli_model_compatible,
     merge_escalation_policies,
     resolve_escalation,
 )
@@ -978,11 +981,8 @@ CIRCUIT_PEER_MODELS = {
 
 
 def normalize_model_identity(value) -> str:
-    """模型名规范化比较口径：去 auto/ 路由前缀、忽略大小写与首尾空白。"""
-    name = str(value or "").strip().lower()
-    while name.startswith("auto/"):
-        name = name[len("auto/"):]
-    return name
+    """模型名规范化比较口径：去池 ID / 渠道 / 路由前缀（含 ``auto/``、``opencode-go/`` 等）、忽略大小写。"""
+    return normalize_model_bare_name(value)
 
 
 def _circuit_key_for(spec: "Model", context: dict) -> tuple | None:
@@ -1283,7 +1283,9 @@ class Calls:
             candidates.append(peer)
         for name in candidates:
             normalized = normalize_model_identity(name)
-            if not normalized or normalized == current or normalized in CIRCUIT_BANNED_MODELS:
+            if not normalized or normalized == current or is_banned_model(name) or normalized in CIRCUIT_BANNED_MODELS:
+                continue
+            if spec.adapter == "cli" and not is_cli_model_compatible(spec.provider, name):
                 continue
             model_name = str(name).strip()
             if prefixed and not model_name.lower().startswith("auto/"):
@@ -1298,10 +1300,20 @@ class Calls:
         fallback = None
         fallback_name = (spec.fallback_model or "").strip()
         if fallback_name and fallback_name != spec.model:
-            try:
-                fallback = spec.model_copy(update={"model": fallback_name})
-            except Exception:
-                fallback = None
+            if is_banned_model(fallback_name):
+                logger.warning("跳过禁用备用模型 [primary=%s fallback=%s]。", spec.model, fallback_name)
+            elif spec.adapter == "cli" and not is_cli_model_compatible(spec.provider, fallback_name):
+                logger.warning(
+                    "跳过跨协议不兼容备用模型 [provider=%s primary=%s fallback=%s]。",
+                    spec.provider,
+                    spec.model,
+                    fallback_name,
+                )
+            else:
+                try:
+                    fallback = spec.model_copy(update={"model": fallback_name})
+                except Exception:
+                    fallback = None
         try:
             return self._call_primary(spec, instructions, context, attempts=spec.max_attempts)
         except OrchestratorError as primary_exc:
@@ -1977,7 +1989,7 @@ class Calls:
             with TemporaryDirectory(prefix="se-exec-cli-") as folder:
                 result = worker.invoke(
                     "execution",
-                    f"{instructions}\n仅返回结果数据，不执行命令或访问文件。",
+                    f"{instructions}\n仅返回结果数据，不执行命令，除读取提示文件外不修改工作区文件。",
                     context,
                     timeout_sec=int(timeout),
                     cwd=folder,

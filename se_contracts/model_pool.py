@@ -569,6 +569,24 @@ L3_DISCIPLINES: Tuple[str, ...] = ("system", "narrative", "art", "audio")
 #: - deepseek-v4-pro：停用。
 BANNED_MODELS: frozenset[str] = frozenset({"qwen3.7-plus", "deepseek-v4-pro"})
 
+
+def normalize_model_bare_name(model: Any) -> str:
+    """Strip pool ID / channel / route prefixes (``id::``, ``channel/``, ``free-``/``auto-``)."""
+    name = str(model or "").strip().lower()
+    if "::" in name:
+        name = name.rsplit("::", 1)[-1].strip()
+    if "/" in name:
+        name = name.rsplit("/", 1)[-1].strip()
+    for prefix in ("free-", "auto-"):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return name
+
+
+def is_banned_model(model: Any) -> bool:
+    """Return True if ``model`` matches ``BANNED_MODELS`` under any channel/route prefix."""
+    return normalize_model_bare_name(model) in BANNED_MODELS
+
 #: L3 Roster 11 角色默认模型名（2026-12-24 对齐网关实测可用模型）——单一事实源：
 #: ``execution_plane.ai.Roster.defaults()`` 与下方 ``to_l3_roster`` 缺槽回退
 #: 共用本表，避免两处默认表漂移。只预填 model 名，adapter/provider 语义不变
@@ -750,7 +768,9 @@ __all__ = [
     "from_l2_qa_spec",
     "from_l3_roster",
     "inspect_pool_mode",
+    "is_banned_model",
     "normalize_mode",
+    "normalize_model_bare_name",
     "resolve_pool_mode",
     "to_l1_specs",
     "to_l2_qa_spec",

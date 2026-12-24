@@ -7,17 +7,9 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from se_contracts.model_pool import BANNED_MODELS
+from se_contracts.model_pool import BANNED_MODELS, is_banned_model
 
 DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
-
-
-def is_banned_model(model: Any) -> bool:
-    """Return True if ``model`` is in the global ``BANNED_MODELS`` blacklist."""
-    name = str(model or "").strip().lower()
-    while name.startswith("auto/"):
-        name = name[len("auto/"):]
-    return name in BANNED_MODELS
 
 # ---------------------------------------------------------------------------
 # 统一三层 5 档能力模型库（31+ 角色按能力特点合并，同时强制保持作者 vs 审者与发牌池异构）
@@ -1051,7 +1043,7 @@ def infer_model_metadata(model_id: str, *, provider: str = "magpie", adapter: st
                 tags.append("fast")
             if any(k in low_m for k in ("neon", "high", "xhigh", "orchestrator", "opus", "sonnet")):
                 tags.append("architect")
-            if any(k in low_m for k in ("carbon", "neon", "claude", "orchestrator")):
+            if any(k in low_m for k in ("carbon", "neon", "helium", "claude", "orchestrator")):
                 tags.extend(["code", "gameplay"])
             if any(k in low_m for k in ("neon", "hydrogen", "claude")):
                 tags.extend(["narrative", "creative"])
@@ -1862,6 +1854,7 @@ class ModelPoolStore:
                 single_model_id=self.single_model_id,
                 overrides=self.overrides,
             )
+            by_id = {m["id"]: m for m in self.models}
             by_layer: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "deliberation": {},
                 "orchestrator": {},
@@ -1869,12 +1862,18 @@ class ModelPoolStore:
             }
             for row in routing:
                 layer = str(row.get("layer") or "deliberation")
+                model_id = row.get("model_id", "")
+                src = by_id.get(model_id) if model_id else None
+                adapter = row.get("adapter", "mock")
                 by_layer.setdefault(layer, {})[str(row["key"])] = {
                     "role_id": row.get("role_id", row["key"]),
-                    "model_id": row.get("model_id", ""),
+                    "model_id": model_id,
                     "model": row.get("model", ""),
-                    "adapter": row.get("adapter", "mock"),
+                    "adapter": adapter,
                     "provider": row.get("provider", "mock"),
+                    "runtime": str(src.get("runtime") or "") if src else ("mock" if adapter == "mock" else ""),
+                    "api_base": str(src.get("api_base") or "") if src else "",
+                    "api_key_env": str(src.get("api_key_env") or "") if src else "",
                     "vendor": row.get("vendor", "none"),
                     "source": row.get("source", "auto"),
                     "reason": row.get("reason", ""),

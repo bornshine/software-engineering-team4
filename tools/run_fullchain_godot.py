@@ -30,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from uuid import uuid4
 
@@ -77,10 +78,17 @@ def refresh_model_catalog(api_base, env="SE_REAL_API_KEY"):
     key = os.environ.get(env, "")
     req = urllib.request.Request(api_base.rstrip("/") + "/models",
                                  headers={"Authorization": f"Bearer {key}"})
+    host = (urllib.parse.urlsplit(api_base).hostname or "").strip().lower()
+    is_loopback = host in {"127.0.0.1", "localhost", "::1"}
     try:
         from se_llm.http_limits import read_body
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = json.loads(read_body(resp, label="refresh_model_catalog").decode("utf-8"))
+        if is_loopback:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            ctx = opener.open(req, timeout=30)
+        else:
+            ctx = urllib.request.urlopen(req, timeout=30)
+        with ctx as resp:
+            payload = json.loads(read_body(resp, timeout=30).decode("utf-8"))
     except Exception as exc:
         raise SystemExit(f"无法读取模型清单 {api_base}/models: {type(exc).__name__}: {exc}")
     ids = {str(item.get("id") or "") for item in payload.get("data", []) if isinstance(item, dict)}
@@ -110,12 +118,81 @@ def godot_executable():
 
 
 # ---------------------------------------------------------------- 模型装配
+_VALID_NON_MAGPIE_API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible"}
+_CLI_DEFAULT_KEY_ENV = {
+    "agy-cli": "GEMINI_API_KEY",
+    "gemini-cli": "GEMINI_API_KEY",
+    "claude-cli": "ANTHROPIC_API_KEY",
+    "codex-cli": "OPENAI_API_KEY",
+}
+_FALLBACK_CANDIDATES = (
+    "kimi-k3.1-pro",
+    "deepseek-v4.1-flash",
+    "qwen4-max",
+    "glm-5.4",
+    "qwen3.8-max",
+    "qwen3.8-flash",
+)
+
+
+def _bare_model_for_forbidden(name):
+    """剥离路由前缀（::、channel/、free-、auto-）以执行全渠道禁用模型校验。"""
+    raw = str(name or "").strip().lower()
+    if "::" in raw:
+        raw = raw.rsplit("::", 1)[-1].strip()
+    while "/" in raw:
+        raw = raw.rsplit("/", 1)[-1].strip()
+    while True:
+        if raw.startswith("free-"):
+            raw = raw[len("free-"):].strip()
+        elif raw.startswith("auto-"):
+            raw = raw[len("auto-"):].strip()
+        else:
+            break
+    return raw
+
+
 def _normalize_claim_model(name):
-    """剥离 magpie auto/ 前缀以适配兼容网关裸模型名。"""
+    """剥离 magpie auto/ 前缀；保留显式渠道名（如 doubao-work/glm-5.4）。"""
     raw = str(name or "").strip()
     while raw.lower().startswith("auto/"):
         raw = raw[len("auto/"):].strip()
     return raw
+
+
+def _resolve_api_provider(claim):
+    if not claim:
+        return "compatible"
+    prov = str(claim.get("provider") or "").strip().lower()
+    if prov in _VALID_NON_MAGPIE_API_PROVIDERS:
+        return prov
+    return "compatible"
+
+
+def _resolve_cli_runtime(claim):
+    for val in ((claim or {}).get("runtime"), (claim or {}).get("provider")):
+        text = str(val or "").strip()
+        if text and text.lower() not in ("api", "cli", "mock", "compatible", "magpie"):
+            return text
+    return "agy-cli"
+
+
+def _pick_fallback_model(preferred, *, exclude=()):
+    """挑选不与主模型/验收/QA 冲突的 API fallback_model（无冲突时保留 preferred）。"""
+    blocked = {str(x or "").strip().lower() for x in exclude if str(x or "").strip()}
+    pref = str(preferred or "").strip()
+    if pref and pref.lower() not in blocked and _bare_model_for_forbidden(pref) not in FORBIDDEN:
+        if MODEL_CATALOG is None or pref in MODEL_CATALOG:
+            return _check_model(pref)
+    for cand in _FALLBACK_CANDIDATES:
+        if cand.lower() in blocked:
+            continue
+        if _bare_model_for_forbidden(cand) in FORBIDDEN:
+            continue
+        if MODEL_CATALOG is not None and cand not in MODEL_CATALOG:
+            continue
+        return _check_model(cand)
+    return ""
 
 
 def load_model_claims(path):
@@ -132,37 +209,65 @@ def load_model_claims(path):
     return data
 
 
-def _claim_model(model_claims, layer, *keys, default):
-    """按层与角色键读取认领模型名（自动剥离 auto/ 前缀），缺省或 mock 回退默认值。"""
+def _claim_entry(model_claims, layer, *keys):
+    """按层与角色键读取认领字典（含 adapter/provider/runtime/model/api_base/api_key_env）。
+
+    未认领、缺失或 adapter=='mock' 时返回 None。
+    """
     if not model_claims:
-        return default
+        return None
     layer_map = (model_claims.get("claims") or {}).get(layer) or {}
     if not isinstance(layer_map, dict):
-        return default
+        return None
     for key in keys:
         entry = layer_map.get(key)
         if entry is None:
             continue
         if isinstance(entry, dict):
-            if str(entry.get("adapter") or "").strip().lower() == "mock":
+            adapter = str(entry.get("adapter") or "api").strip().lower()
+            if adapter == "mock":
                 continue
-            raw = entry.get("model")
-        else:
-            raw = entry
-        text = str(raw or "").strip()
-        if text:
-            return _normalize_claim_model(text)
-    return default
+            raw_model = str(entry.get("model") or "").strip()
+            if not raw_model:
+                continue
+            provider = str(entry.get("provider") or "").strip()
+            runtime = str(entry.get("runtime") or "").strip()
+            return {
+                "adapter": adapter,
+                "provider": provider,
+                "runtime": runtime or (provider if adapter == "cli" else "api"),
+                "model": _normalize_claim_model(raw_model),
+                "api_base": str(entry.get("api_base") or "").strip(),
+                "api_key_env": str(entry.get("api_key_env") or "").strip(),
+            }
+        raw_model = str(entry or "").strip()
+        if not raw_model:
+            continue
+        return {
+            "adapter": "api",
+            "provider": "",
+            "runtime": "api",
+            "model": _normalize_claim_model(raw_model),
+            "api_base": "",
+            "api_key_env": "",
+        }
+    return None
 
 
-def _check_model(name):
+def _claim_model(model_claims, layer, *keys, default):
+    """按层与角色键读取认领模型名（自动剥离 auto/ 前缀），缺省或 mock 回退默认值。"""
+    entry = _claim_entry(model_claims, layer, *keys)
+    return entry["model"] if entry else default
+
+
+def _check_model(name, *, is_cli=False):
     raw = str(name or "").strip()
-    bare = _normalize_claim_model(raw)
-    if bare.lower() in FORBIDDEN:
+    bare_forbidden = _bare_model_for_forbidden(raw)
+    if bare_forbidden in FORBIDDEN:
         raise SystemExit(f"禁止模型: {raw}")
     if raw.lower().startswith("auto/"):
         raise SystemExit(f"magpie 模型名未换百炼名: {raw}")
-    if MODEL_CATALOG is not None and raw not in MODEL_CATALOG:
+    if not is_cli and MODEL_CATALOG is not None and raw not in MODEL_CATALOG:
         raise SystemExit(
             f"模型 {raw} 不在网关 /models 清单中；请更新 run_fullchain_godot.py 的有效模型映射，"
             "或在真实网关恢复该模型后再运行。")
@@ -179,63 +284,130 @@ def l3_model(api_base, name, env="SE_REAL_API_KEY", strong=False):
             "reasoning_stall_sec": 120}
 
 
+def _l3_spec_from_claim(api_base, claim, default_model, *, env="SE_REAL_API_KEY", strong=False):
+    if claim and claim.get("adapter") == "cli":
+        rt = _resolve_cli_runtime(claim)
+        key_env = claim.get("api_key_env") or _CLI_DEFAULT_KEY_ENV.get(rt, "GEMINI_API_KEY")
+        return {
+            "adapter": "cli",
+            "provider": rt,
+            "model": _check_model(claim["model"], is_cli=True),
+            "api_base": "",
+            "api_key_env": key_env,
+            "timeout_sec": 300,
+            "max_attempts": 2,
+        }
+    name = claim["model"] if claim else default_model
+    resolved_base = (claim.get("api_base") if claim else "") or api_base
+    provider = _resolve_api_provider(claim)
+    spec = l3_model(resolved_base, name, env=env, strong=strong)
+    spec["provider"] = provider
+    return spec
+
+
 def build_roster(api_base, *, model_claims=None):
-    """11 角色：4 执行 + 4 验收 + 分派 + 合流 + 总合流 QA + 程序升级档。"""
-    cm = lambda role_id, default: _claim_model(  # noqa: E731
-        model_claims, "execution", f"exec::{role_id}", role_id, default=default)
+    """11 角色：4 执行 + 4 验收 + 分派 + 合流 + 总合流 QA + 程序/美术升级档。"""
+    ec = lambda role_id: _claim_entry(  # noqa: E731
+        model_claims, "execution", f"exec::{role_id}", role_id)
+    reviewers = {  # 与同工种执行跨家族（模型表硬规则，ai_settings 保存时拦截同模型同提供商）
+        "system": _l3_spec_from_claim(api_base, ec("reviewer:system"), "deepseek-v4.1-flash", strong=True),
+        "narrative": _l3_spec_from_claim(api_base, ec("reviewer:narrative"), "glm-5.4", strong=True),
+        "art": _l3_spec_from_claim(api_base, ec("reviewer:art"), "kimi-k3.1-pro", strong=True),
+        "audio": _l3_spec_from_claim(api_base, ec("reviewer:audio"), "glm-5.4", strong=True),
+    }
+    total_qa_claim = ec("total_qa")
+    total_qa_spec = _l3_spec_from_claim(api_base, total_qa_claim, "glm-5.4", env="QA_API_KEY", strong=True)
+    if total_qa_spec["adapter"] != "cli":
+        total_qa_spec["max_tokens"] = 16384
+        total_qa_fb = _pick_fallback_model("qwen4-max", exclude=(total_qa_spec["model"],))
+        if total_qa_fb:
+            total_qa_spec["fallback_model"] = total_qa_fb
+
+    producers = []
+    producer_specs = {}
+    for disc, default_fb in (
+        ("system", "kimi-k3.1-pro"),
+        ("narrative", "kimi-k3.1-pro"),
+        ("art", "deepseek-v4.1-flash"),
+        ("audio", "kimi-k3.1-pro"),
+    ):
+        spec = _l3_spec_from_claim(api_base, ec(f"producer:{disc}"), "qwen3.8-max", strong=True)
+        producer_specs[disc] = spec
+        entry = {"id": disc, "discipline": disc, **spec}
+        # CLI 槽位绝不附加不兼容的 API fallback_model；API 槽位避免与主模型/reviewer/total_qa 冲突。
+        if spec["adapter"] != "cli":
+            excludes = [spec["model"]]
+            rev_spec = reviewers[disc]
+            if rev_spec["adapter"] != "cli" and rev_spec["provider"] == spec["provider"]:
+                excludes.append(rev_spec["model"])
+            if total_qa_spec["adapter"] != "cli" and total_qa_spec["provider"] == spec["provider"]:
+                excludes.append(total_qa_spec["model"])
+            fb = _pick_fallback_model(default_fb, exclude=excludes)
+            if fb:
+                entry["fallback_model"] = fb
+        producers.append(entry)
+
     return {
         "mode": "live",
-        "producers": [
-            # 各工种生产者配跨家族 fallback_model（429/故障自动降级），且严格避开同工种 reviewer 与 total_qa(glm-5.4)。
-            {"id": "system", "discipline": "system",
-             **l3_model(api_base, cm("producer:system", "qwen3.8-max"), strong=True),
-             "fallback_model": _check_model("kimi-k3.1-pro")},
-            {"id": "narrative", "discipline": "narrative",
-             **l3_model(api_base, cm("producer:narrative", "qwen3.8-max"), strong=True),
-             "fallback_model": _check_model("kimi-k3.1-pro")},
-            {"id": "art", "discipline": "art",
-             **l3_model(api_base, cm("producer:art", "qwen3.8-max"), strong=True),
-             "fallback_model": _check_model("deepseek-v4.1-flash")},
-            {"id": "audio", "discipline": "audio",
-             **l3_model(api_base, cm("producer:audio", "qwen3.8-max"), strong=True),
-             "fallback_model": _check_model("kimi-k3.1-pro")},
-        ],
-        "reviewers": {  # 与同工种执行跨家族（模型表硬规则，ai_settings 保存时拦截同模型同提供商）
-            "system": l3_model(api_base, cm("reviewer:system", "deepseek-v4.1-flash"), strong=True),
-            "narrative": l3_model(api_base, cm("reviewer:narrative", "glm-5.4"), strong=True),
-            "art": l3_model(api_base, cm("reviewer:art", "kimi-k3.1-pro"), strong=True),
-            "audio": l3_model(api_base, cm("reviewer:audio", "glm-5.4"), strong=True),
-        },
-        "dispatch": l3_model(api_base, cm("dispatch", "qwen3.8-flash")),
-        "merge": l3_model(api_base, cm("merge", "kimi-k3.1-pro"), strong=True),
+        "producers": producers,
+        "reviewers": reviewers,
+        "dispatch": _l3_spec_from_claim(api_base, ec("dispatch"), "qwen3.8-flash"),
+        "merge": _l3_spec_from_claim(api_base, ec("merge"), "kimi-k3.1-pro", strong=True),
         # glm-5.4 与生产 qwen3.8-max 异构；fallback qwen4-max 与 merge kimi 异构。
         # fallback 只在传输失败时降级，判卷标准不变。
-        "total_qa": {**l3_model(api_base, cm("total_qa", "glm-5.4"), env="QA_API_KEY", strong=True),
-                     "max_tokens": 16384, "fallback_model": _check_model("qwen4-max")},
-        # 升级档统一 qwen4-max。
-        "escalation": {"system": {"enabled": True, "rework_threshold": 2,
-                                  "model": _check_model("qwen4-max")},
-                       "art": {"enabled": True, "rework_threshold": 2,
-                               "model": _check_model("qwen4-max")}},
+        "total_qa": total_qa_spec,
+        # 升级档统一 qwen4-max；CLI 生产者禁用 API 升级档避免跨协议套用。
+        "escalation": {
+            "system": {
+                "enabled": producer_specs["system"]["adapter"] != "cli",
+                "rework_threshold": 2,
+                "model": _check_model("qwen4-max"),
+            },
+            "art": {
+                "enabled": producer_specs["art"]["adapter"] != "cli",
+                "rework_threshold": 2,
+                "model": _check_model("qwen4-max"),
+            },
+        },
     }
 
 
-def l1_spec(api_base, name):
+def l1_spec(api_base, name, *, claim=None):
     """L1 runtime_adapters 角色。注意 _normalize_spec 只保留
     adapter/provider/runtime/model/api_base/api_key_env/api_key(+fallback)，
     写 timeout/stream/max_tokens 会被静默丢弃，故不写。"""
-    return {"adapter": "api", "provider": "compatible", "runtime": "api",
-            "model": _check_model(name), "api_base": api_base,
+    if claim and claim.get("adapter") == "cli":
+        rt = _resolve_cli_runtime(claim)
+        raw_prov = str(claim.get("provider") or "").strip()
+        provider = (
+            raw_prov
+            if raw_prov and raw_prov.lower() not in ("api", "cli", "mock", "compatible", "magpie")
+            else rt
+        )
+        key_env = claim.get("api_key_env") or _CLI_DEFAULT_KEY_ENV.get(rt, "GEMINI_API_KEY")
+        return {
+            "adapter": "cli",
+            "provider": provider,
+            "runtime": rt,
+            "model": _check_model(claim["model"], is_cli=True),
+            "api_base": "",
+            "api_key_env": key_env,
+        }
+    model_name = claim["model"] if claim else name
+    resolved_base = (claim.get("api_base") if claim else "") or api_base
+    provider = _resolve_api_provider(claim)
+    return {"adapter": "api", "provider": provider, "runtime": "api",
+            "model": _check_model(model_name), "api_base": resolved_base,
             "api_key_env": "SE_REAL_API_KEY"}
 
 
 def build_l1_config(api_base, *, model_claims=None):
     """deliberation_runtime.yaml 的等价装配：本机网关 adapter 全部换成兼容接口
-    （provider=compatible, api_base=SE_API_BASE, 裸模型名）。
+    （provider=compatible, api_base=SE_API_BASE, 裸模型名），CLI 角色保持 cli。
     state/handoff/memory 全指向 run_state/l1，避免持久化 settings 覆盖
     （_runtime_settings.json / _model_pool.json 在 state_root 下）。"""
     s = lambda role_key, default: l1_spec(  # noqa: E731
-        api_base, _claim_model(model_claims, "deliberation", role_key, default=default))
+        api_base, default, claim=_claim_entry(model_claims, "deliberation", role_key))
     return {
         "state_root": str(RUN / "l1" / ".deliberation"),
         "handoff_root": str(RUN / "l1" / "handoff"),
@@ -283,12 +455,80 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
     fresh state_root 避开 _architect_settings.json 持久化覆盖）。
     dag_mode='api' 开 LLM 建图；'off' 则 _plan_and_compile_architecture 返回 None，
     走 dag_builder 确定性基线（HTML 真跑用的就是 off）。"""
-    arch_model = _claim_model(
-        model_claims, "orchestrator", "orch::ROLE_DAG_ARCHITECT", "ROLE_DAG_ARCHITECT",
-        default="deepseek-v4.1-flash")
-    qa_model = _claim_model(
-        model_claims, "orchestrator", "orch::ROLE_QA_INTEG", "ROLE_QA_INTEG",
-        default="glm-5.4")
+    arch_claim = _claim_entry(
+        model_claims, "orchestrator", "orch::ROLE_DAG_ARCHITECT", "ROLE_DAG_ARCHITECT")
+    qa_claim = _claim_entry(
+        model_claims, "orchestrator", "orch::ROLE_QA_INTEG", "ROLE_QA_INTEG")
+
+    if arch_claim and arch_claim.get("adapter") == "cli":
+        arch_rt = _resolve_cli_runtime(arch_claim)
+        arch_key_env = arch_claim.get("api_key_env") or _CLI_DEFAULT_KEY_ENV.get(arch_rt, "GEMINI_API_KEY")
+        dag_architect = {
+            "mode": "cli" if dag_mode != "off" else "off",
+            "enabled": dag_mode != "off",
+            "provider": arch_rt,
+            "runtime": arch_rt,
+            "model": _check_model(arch_claim["model"], is_cli=True),
+            "fallback_model": "",
+            "api_base": "",
+            "api_key_env": arch_key_env,
+            "timeout_sec": 600, "max_tokens": 32768, "temperature": 0.2,
+            "reasoning_effort": "none",
+            "max_attempts": 1, "max_repair_rounds": 5,
+            "fallback": "deterministic", "record_plan": True,
+            "pilot_gate": "auto",
+        }
+    else:
+        arch_model = _check_model(arch_claim["model"] if arch_claim else "deepseek-v4.1-flash")
+        arch_base = (arch_claim.get("api_base") if arch_claim else "") or api_base
+        arch_provider = _resolve_api_provider(arch_claim)
+        arch_fallback = _pick_fallback_model("kimi-k3.1-pro", exclude=(arch_model,))
+        dag_architect = {
+            "mode": dag_mode, "enabled": dag_mode == "api",
+            # glm-5.4 对完整 L1 handoff 建图 300s 超时；qwen4-max 曾被网关 502 中断；
+            # opencode-go/deepseek-v4.1-flash 容易触 429 且 16K 易截断。改用本机网关
+            # deepseek-v4.1-flash（reasoning_effort=none）+ 跨家族 fallback kimi-k3.1-pro，
+            # 并将 max_tokens 给足 32768（ARCHITECT_MAX_TOKENS_LIMIT），L2 QA 仍保持 glm-5.4 异构。
+            "provider": arch_provider, "model": arch_model,
+            "fallback_model": arch_fallback,
+            "api_base": arch_base, "api_key_env": "SE_REAL_API_KEY",
+            # 大 handoff 的架构 JSON 生成实测超过 300s；用足架构师通道允许的 600s 单次预算，
+            # 避免第一次到点被掐断、第二次重跑同样内容再次超时。
+            "timeout_sec": 600, "max_tokens": 32768, "temperature": 0.2,
+            # 真跑实测：默认推理会把预算耗在 reasoning 而 content 为空；
+            # 该网关对 none 明确支持，确保完整 handoff 的建图正文有预算。
+            "reasoning_effort": "none",
+            "max_attempts": 1, "max_repair_rounds": 5,
+            "fallback": "deterministic", "record_plan": True,
+            "pilot_gate": "auto",  # R-02 扩面闸默认开；off 是运营开关，真跑不关
+        }
+
+    if qa_claim and qa_claim.get("adapter") == "cli":
+        qa_rt = _resolve_cli_runtime(qa_claim)
+        qa_key_env = qa_claim.get("api_key_env") or _CLI_DEFAULT_KEY_ENV.get(qa_rt, "GEMINI_API_KEY")
+        qa_verifier = {
+            "mode": "cli",
+            "adapter": "cli",
+            "provider": qa_rt,
+            "runtime": qa_rt,
+            "model": _check_model(qa_claim["model"], is_cli=True),
+            "fallback_model": "",
+            "api_base": "",
+            "api_key_env": qa_key_env,
+            "timeout_sec": 180,
+            "max_attempts": 3,
+        }
+    else:
+        qa_model = _check_model(qa_claim["model"] if qa_claim else "glm-5.4")
+        qa_base = (qa_claim.get("api_base") if qa_claim else "") or api_base
+        qa_provider = _resolve_api_provider(qa_claim)
+        qa_fallback = _pick_fallback_model("qwen4-max", exclude=(qa_model,))
+        # L2 QA（终检/合流复验）同总合流用 glm-5.4（流式，QA 超时上限 180 秒）；fallback 只在传输失败时降级。
+        qa_verifier = {"mode": "api", "provider": qa_provider,
+                       "model": qa_model, "fallback_model": qa_fallback,
+                       "api_base": qa_base, "api_key_env": "QA_API_KEY", "stream": True,
+                       "timeout_sec": 180, "max_attempts": 3, "max_tokens": 16384}
+
     return {
         "acceptance_governance": {"new_project_basis_version": "acceptance-basis/v3",
                                   "executable_xinteg_enabled": True},
@@ -300,30 +540,8 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
         # 必须显式写 False——默认值 True 曾让 receive 在 pending 为空时
         # 误报「旧路径已禁用」，掩盖总合流拒收（fullchain14）。
         "delegation": {"target_branch": "new-SE", "l2_keeps_e8_gate": False},
-        "dag_architect": {
-            "mode": dag_mode, "enabled": dag_mode == "api",
-            # glm-5.4 对完整 L1 handoff 建图 300s 超时；qwen4-max 曾被网关 502 中断；
-            # opencode-go/deepseek-v4.1-flash 容易触 429 且 16K 易截断。改用本机网关
-            # deepseek-v4.1-flash（reasoning_effort=none）+ 跨家族 fallback kimi-k3.1-pro，
-            # 并将 max_tokens 给足 32768（ARCHITECT_MAX_TOKENS_LIMIT），L2 QA 仍保持 glm-5.4 异构。
-            "provider": "compatible", "model": _check_model(arch_model),
-            "fallback_model": _check_model("kimi-k3.1-pro"),
-            "api_base": api_base, "api_key_env": "SE_REAL_API_KEY",
-            # 大 handoff 的架构 JSON 生成实测超过 300s；用足架构师通道允许的 600s 单次预算，
-            # 避免第一次到点被掐断、第二次重跑同样内容再次超时。
-            "timeout_sec": 600, "max_tokens": 32768, "temperature": 0.2,
-            # 真跑实测：默认推理会把预算耗在 reasoning 而 content 为空；
-            # 该网关对 none 明确支持，确保完整 handoff 的建图正文有预算。
-            "reasoning_effort": "none",
-            "max_attempts": 1, "max_repair_rounds": 5,
-            "fallback": "deterministic", "record_plan": True,
-            "pilot_gate": "auto",  # R-02 扩面闸默认开；off 是运营开关，真跑不关
-        },
-        # L2 QA（终检/合流复验）同总合流用 glm-5.4（流式，QA 超时上限 180 秒）；fallback 只在传输失败时降级。
-        "qa_verifier": {"mode": "api", "provider": "compatible",
-                        "model": _check_model(qa_model), "fallback_model": _check_model("qwen4-max"),
-                        "api_base": api_base, "api_key_env": "QA_API_KEY", "stream": True,
-                        "timeout_sec": 180, "max_attempts": 3, "max_tokens": 16384},
+        "dag_architect": dag_architect,
+        "qa_verifier": qa_verifier,
         "policy": {"max_attempts": 3, "human_spot_check": []},  # yaml 默认 ["AUD"]，真跑清空
         # 预算：首派 slice=剩余/候选数，单候选时预留顶满 cap，settle 不释放
         # （HTML 日志 reserved 涨到 cap 后 dispatch 被拒）。起步给大 cap，
@@ -347,6 +565,8 @@ def build_exec_config(state_dir, shared, contracts=None):
 def assert_no_forbidden(obj, path="$"):
     if isinstance(obj, dict):
         for k, v in obj.items():
+            if k in ("model", "fallback_model") and isinstance(v, str) and v.strip():
+                assert _bare_model_for_forbidden(v) not in FORBIDDEN, f"{path}.{k}={v}"
             assert_no_forbidden(v, f"{path}.{k}")
     elif isinstance(obj, list):
         for i, v in enumerate(obj):

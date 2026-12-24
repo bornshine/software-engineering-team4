@@ -235,7 +235,7 @@ class CliRuntimeAdapter:
 
     def _clean_model(self) -> str:
         m = self.model.strip()
-        return "" if m in GENERIC_MODEL_PLACEHOLDERS else m
+        return "" if (m in GENERIC_MODEL_PLACEHOLDERS or m == self.runtime) else m
 
     def _build_command(
         self,
@@ -244,6 +244,7 @@ class CliRuntimeAdapter:
         codex_out_file: Optional[Path] = None,
         structured_only: bool = False,
         agy_prompt: Optional[str] = None,
+        agy_prompt_file: Optional[Path] = None,
         timeout_sec: int = 180,
     ) -> List[str]:
         use_model = self._clean_model()
@@ -256,6 +257,12 @@ class CliRuntimeAdapter:
                 "--print-timeout",
                 f"{max(15, int(timeout_sec))}s",
             ]
+            if agy_prompt_file is not None:
+                cmd.extend([
+                    "--add-dir",
+                    str(agy_prompt_file.parent),
+                    "--dangerously-skip-permissions",
+                ])
             if use_model:
                 cmd.extend(["--model", use_model])
             cmd.extend(["-p", agy_prompt or ""])
@@ -325,7 +332,8 @@ class CliRuntimeAdapter:
         if self.runtime == "agy-cli":
             stdin_payload = None
             if len(prompt) > 22000:
-                fd, tmp_p = tempfile.mkstemp(prefix="delib_agy_prompt_", suffix=".txt")
+                tmp_dir = cwd if cwd and Path(cwd).is_dir() else None
+                fd, tmp_p = tempfile.mkstemp(dir=tmp_dir, prefix="se_agy_prompt_", suffix=".txt")
                 os.close(fd)
                 agy_prompt_file = Path(tmp_p)
                 agy_prompt_file.write_text(prompt, encoding="utf-8")
@@ -341,6 +349,7 @@ class CliRuntimeAdapter:
             codex_out_file=codex_out,
             structured_only=cwd is not None,
             agy_prompt=agy_prompt_arg,
+            agy_prompt_file=agy_prompt_file,
             timeout_sec=timeout_sec,
         )
         env = _build_cli_env(

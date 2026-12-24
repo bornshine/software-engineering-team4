@@ -406,6 +406,8 @@ def discover_local_ecosystem(
                 "gemini-4-carbon-medium",
                 "gemini-4-hydrogen-medium",
                 "gemini-4-hydrogen-low",
+                "gemini-helium-high",
+                "gemini-helium-medium",
             }
             for sm in sub_models:
                 mid = str(sm.get("id") or "").strip()
