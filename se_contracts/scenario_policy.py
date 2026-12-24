@@ -43,6 +43,12 @@ _NEGATIVE_HINTS = (
 _PHASE_HINTS = ("阶段切换", "日切", "昼夜", "进入次日", "跨日", "回合切换")
 _SETTLEMENT_HINTS = ("终局", "结算", "第七日", "第7日", "第 7 日", "结局分支")
 _SAVE_LOAD_HINTS = ("存读档", "存档", "读档", "save/load", "save-load", "saveload")
+_SAVE_LOAD_NEGATION_RE = re.compile(
+    r"(?:无|没有|不含|不包含|不支持|无需|不涉及|不新增|不提供|不得|禁止|严禁|不可|不能|不要|非|免|\bno\b|\bwithout\b|\bforbid\w*|\bdisable\w*)",
+    re.I,
+)
+_COUNTEREXAMPLE_RE = re.compile(r"反例\s*[:：].*$")
+_MONOTONIC_INC_RE = re.compile(r"单向|不可逆|只增不减|单调递增|绝不回退|不回退|不递减|monotonic|non-decreasing", re.I)
 _DAY_RE = re.compile(r"第\s*([零一二三四五六七八九十百\d]+)\s*日")
 _RANGE_RE = re.compile(r"(-?\d+)\s*(?:\.\.|~|～|至|-)\s*(-?\d+)")
 
@@ -125,6 +131,40 @@ def _phase_input_ids(sys_item: SystemDeliverable, contract: StateEventsContract)
     return ids
 
 
+def _requires_save_load(text: str) -> bool:
+    """Return True only when a positive (non-negated, non-counterexample) clause asks for save/load."""
+    for raw_clause in re.split(r"[\n。；;]+", text or ""):
+        clause = _COUNTEREXAMPLE_RE.sub("", raw_clause).strip()
+        if not clause:
+            continue
+        low = clause.lower()
+        if not any(h in low for h in _SAVE_LOAD_HINTS):
+            continue
+        if _SAVE_LOAD_NEGATION_RE.search(clause):
+            continue
+        return True
+    return False
+
+
+def _monotonic_increasing_states(sys_item: SystemDeliverable) -> Set[str]:
+    """Identify bounded numeric states whose spec declares them monotonic non-decreasing."""
+    mono: Set[str] = set()
+    rules_text = "\n".join(str(r) for r in (sys_item.business_rules or []) + (sys_item.acceptance_criteria or []))
+    for st in sys_item.exposed_state_ids or []:
+        st_id = str(getattr(st, "id", "") or "")
+        if not st_id:
+            continue
+        meaning = str(getattr(st, "meaning", "") or "")
+        if _MONOTONIC_INC_RE.search(meaning):
+            mono.add(st_id)
+            continue
+        for line in rules_text.splitlines():
+            if st_id in line and _MONOTONIC_INC_RE.search(line):
+                mono.add(st_id)
+                break
+    return mono
+
+
 def derive_coverage_requirements(sys_item: SystemDeliverable, contract: StateEventsContract) -> Dict[str, Any]:
     text = _req_text(sys_item, contract)
     days_seen: List[int] = []
@@ -149,7 +189,7 @@ def derive_coverage_requirements(sys_item: SystemDeliverable, contract: StateEve
         "phase_input_ids": sorted(phase_ids),
         "required_days": max(days_seen) if days_seen else (1 if phase_required else 0),
         "settlement_required": settlement_required,
-        "save_load_required": any(h in text for h in _SAVE_LOAD_HINTS),
+        "save_load_required": _requires_save_load(text),
     }
 
 
@@ -207,6 +247,7 @@ def build_coverage(scenarios: Sequence[ScenarioSpec], sys_item: SystemDeliverabl
     reqs = derive_coverage_requirements(sys_item, contract)
     req_id = sys_item.req_id
     bounds = state_bounds(sys_item)
+    monotonic_inc = _monotonic_increasing_states(sys_item)
     phase_ids = set(reqs["phase_input_ids"])
     days = int(reqs["required_days"] or 0)
 
@@ -234,13 +275,20 @@ def build_coverage(scenarios: Sequence[ScenarioSpec], sys_item: SystemDeliverabl
         for st_id, (lo, hi) in bounds.items():
             if st_id in (sc.expect.final_state or {}):
                 try:
-                    final_val = int(sc.expect.final_state[st_id])
+                    final_val = float(sc.expect.final_state[st_id])
                 except (TypeError, ValueError):
                     continue
                 if final_val == lo:
                     low_hit.add(st_id)
                 if final_val == hi:
                     high_hit.add(st_id)
+                if st_id in monotonic_inc and has_input and not _tautology_risk(sc):
+                    init_raw = (sc.initial_state or {}).get(st_id)
+                    try:
+                        if init_raw is not None and float(init_raw) == lo and final_val > lo:
+                            low_hit.add(st_id)
+                    except (TypeError, ValueError):
+                        pass
         phase_actions = sum(
             1 for step in (sc.steps or []) for act in (step.actions or [])
             if str(act.get("input") or "") in phase_ids

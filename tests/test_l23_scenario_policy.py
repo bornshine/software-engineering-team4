@@ -279,6 +279,75 @@ class TestL23ScenarioPolicy(unittest.TestCase):
         self.assertEqual(45, out["state"]["ST_COURT_SUSPICION"])
         self.assertEqual([], out["emitted"])
 
+    def test_negated_save_load_and_monotonic_lower_bound(self) -> None:
+        from se_contracts.scenario_policy import derive_coverage_requirements
+        from se_contracts.schemas import (
+            EventContractItem,
+            EventDef,
+            InputActionDef,
+            ScenarioExpect,
+            ScenarioSpec,
+            ScenarioStep,
+            StateContractItem,
+            StateDef,
+            StateEventsContract,
+            SystemDeliverable,
+        )
+
+        sys_item = SystemDeliverable(
+            req_id="SYS-MONO",
+            title="单向石门核心",
+            linked_gdd_ref="GDD-01",
+            priority="P0",
+            business_rules=[
+                "系统不新增任何菜单、设置、存档/读档提示，严禁出现存档控件。",
+                "ST_DOOR_PROGRESS 严格单调递增，从 0.0 推进至 1.0，绝不回退。",
+            ],
+            acceptance_criteria=[
+                "[SYS-MONO-AC1][HARD] 点击推门后 ST_DOOR_PROGRESS 由 0.0 推进至 1.0；反例：存在存档按钮。",
+            ],
+            exposed_state_ids=[
+                StateDef(
+                    id="ST_DOOR_PROGRESS",
+                    value_type="float(0..1)",
+                    meaning="石门开启单向进度（0.0 全闭至 1.0 全开），绝不回退。",
+                )
+            ],
+            emitted_event_ids=[
+                EventDef(id="EVT_DOOR_OPENED", meaning="石门打开")
+            ],
+            inputs=["IN_PUSH_DOOR"],
+        )
+        contract = StateEventsContract(
+            source_sha256="test",
+            states=[
+                StateContractItem(
+                    id="ST_DOOR_PROGRESS",
+                    value_type="float(0..1)",
+                    owner_req="SYS-MONO",
+                    meaning="石门开启单向进度（0.0 全闭至 1.0 全开），绝不回退。",
+                )
+            ],
+            events=[EventContractItem(id="EVT_DOOR_OPENED", owner_req="SYS-MONO", meaning="石门打开")],
+            inputs=[InputActionDef(id="IN_PUSH_DOOR", req_id="SYS-MONO", source_text="IN_PUSH_DOOR")],
+        )
+        reqs = derive_coverage_requirements(sys_item, contract)
+        self.assertFalse(reqs["save_load_required"])
+
+        sc = ScenarioSpec(
+            scenario_id="SYS-MONO-S01",
+            req_id="SYS-MONO",
+            covers=["SYS-MONO-AC1"],
+            initial_state={"ST_DOOR_PROGRESS": 0.0},
+            steps=[ScenarioStep(frame=1, actions=[{"input": "IN_PUSH_DOOR"}])],
+            expect=ScenarioExpect(final_state={"ST_DOOR_PROGRESS": 1.0}, events_include=["EVT_DOOR_OPENED"]),
+        )
+        cov = build_coverage([sc], sys_item, contract)
+        cats = {g["category"] for g in cov["gaps"] if g.get("applicable", True)}
+        self.assertNotIn("save_load", cats)
+        self.assertNotIn("boundary_low", cats)
+        self.assertNotIn("boundary_high", cats)
+
 
 if __name__ == "__main__":
     unittest.main()
