@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-23（formal 门禁复核）。任何 AI 或成员接手本仓库，先读本文件，再读 README 与相关 docs。
+> 最后更新：2026-12-24（L2 G2 阻断展示/409 作业接管/`waiting_pilot` 提示修正、Magpie 本地建图修复、三层统一项目联动与刷新保留现场、计时/单输入系统场景编写加固；基于 `origin/new-SE@a7373ce`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -38,6 +38,12 @@ QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-proto
 
 ### 2.1 编排器（L2）内置 Agent 与确定性子系统
 
+- 2026-12-23 L2 编排层两轮 BUG 审计修复（20 个 `orchestrator/` 模块，已整合至 `origin/new-SE@2a20609`，详见第 3 节）：
+  - `engine.py`：接缝场景锁外异步编写与 `qa_registry.get_qa_spec()` 配置读取；`acceptance_contract` / `seam_acceptance_contract` 双键持久化统一；G2 场景重冻结安全清理（保留远端 `restore_seams` / `ERR_ACCEPTANCE_CONTRACT_DRIFT` 恢复与 `validate_published_plan()` 可重放契约）；E12 `seam_receipts` 延后至 `_sync_l3_integration_qa_state` 刷新权威 `head_tree` 后审计；`MILESTONE_ACTIVE` / `REWORK_REQUESTED` 状态防迟到交付回退；投影自愈与返工/撤回/复核挂起字段清理；G1 切引擎刷新写域并清理未派发旧 `e1_e8_state.json`；`decide_project_ccr` 服务端计算 `b3_exit_gate_passed`；`control("step")` 校验 `integration_owner`；`force_new_project` 重置通道游标；`get_execution_overview` 透出 `seam_receipts` / `seam_diagnoses`。
+  - `acceptance_governor.py` / `acceptance_migration.py` / `fault_localizer.py` / `delta_reconciler.py`：终态 CCR 禁复判、`new_threshold` 经自动包络复核、`EQUIVALENT_MEASUREMENT` 计入 `adjustment_count`、同 scope 待决 CCR 保留锁与 `b3_owner_signoff` 回退；`v2→v3` 按真实 `task_acceptance["tasks"]` 与 `acceptance_contract["tasks"]` 做结构 diff 并补全 seam 字段；符号归属优先 `owner_req`、路径归属取最长前缀、混合未归因记录不判 `HIGH`；依赖闭包标脏纳入 `INTEG-RUNTIME` / `solo_only_blocked` 并前置校验引擎。
+  - `architecture_planner.py` / `architect_registry.py` / `architecture_backfill.py` / `pilot_profile.py` / `verifier/qa_client.py`：`mode="cli"` 端到端贯通、`link_id`/`XINTEG` 去重、`force_mock` 优先初始化与组合注册表路由一致、回填跳过重插 `XINTEG-*`、不动点闭包 3 元解包、QA 配置边界钳制及 `mode_error` 无异常快照。
+  - `dag_builder.py` / `cpm.py` / `descoping.py` / `topology.py` / `job_runner.py` / `state_store.py` / `e1_planner.py` / `e8_receiver.py` / `execution_channel.py` / `server.py`：保留 `INTEG-RUNTIME` 写域、0 工期拓扑排队、AUTO 回滚同步 `work["tiers"]` 与 HUMAN 阶段模拟、拓扑空值/子模块隔离/豁免口径、作业终态兜底、状态重置与事件锁读、组 DAG 校验与非规范产物路径拒绝、spool 原子序号与 cursor 重置、SSE 断连去重与请求参数校验。
+
 - 2026-12-23 入口组先触发可选 XINTEG-STATIC-PREVIEW，未合流符号记 pending。全组 XINTEG-STATIC-01 仍为发布必需，E1 读取失败暂停激活。
 
 - 2026-12-23 Godot 全链脚本启用 v3 与可执行 XINTEG，进波前检查冻结接缝。两处独立 QA 使用 glm-5.4，传输失败可降级 kimi-k2.7-code，流式、16384 tokens、超时截至 180 秒。QA 先归一响应，纠正时附原上下文及上轮回答前 4000 字，空内容或 length 按传输失败处理。GLM 建图请求低推理量，解析失败回喂摘录修复。
@@ -46,7 +52,6 @@ QA-FINAL 在总工程跑，只把审计回执交回 L2。L2↔L3 走 `exec-proto
 - 2026-12-23 真跑 seam-verify3：接缝契约真生成（XINTEG-STATIC-01，8 组触发，basis 三字段齐），L2 QA 格式纠正 0 次（上轮 221）；场景著写补 reasoning_effort/max_tokens、恒真场景剔除、校验失败切 fallback 模型；生产者文件字段别名归一。未 RELEASED：SYS-002 卡 SYS.L1.v1 返工 26 次挂起，仅 TECH/M06 激活，seam receipts 仍 0、INTEG 未启动；SYS 任务 repair_round escalated 有记录（R-03 局部证据）。全量门禁 122/126，清理运行时插件状态后 2 模块转绿，有效 124/126，余 2 环境红。
 
 - 2026-12-23 formal 补齐 G2 接缝恢复。优先沿用冻结依据，缺字段时从已编译契约恢复或按接缝治理配置重编译，已有接缝摘要不匹配则阻断。已冻结场景不能跳过缺字段修复，无接缝项目不注入。L2 审阅按 AC 标注确定性实测 PASS，已有结构化判卷的 AC 跳过 SYS 历史反驳。
-
 - 20261222 优化包本地验证：独立 QA 摘录预算关键文件（契约必备/运行时入口/声明测试/AC 点名，与 contract_grounding key_paths 同口径）按单文件硬上限（契约 24K、验收绑定按既有上限放大至 48K）优先全量摘录，剩余总预算（90K/验收绑定 150K，不变）水位均分非关键文件；关键文件超硬上限或总预算耗尽仍标 truncated 并按未证实拒绝，key_file_excerpt_status 与实际摘录同源（附 excerpt_chars/excerpt_limit）。此前按文件数均分使 game/src/main.gd（9166–9354 字节）被截断、INTEG 两波被拒（opt_wave7-15）。格式纠正仅传问题、缺失 AC 和已覆盖摘要，最多两轮，耗尽按 NO_VERDICT 处理。调用配置 max_tokens 默认 24576、上限 32768。L2 与共享接入校验仅对签批且纳入 handoff 哈希的 Step 4 符号豁免核对全量实际缺口，L2 warnings 记录符号和签批人。其他拦截器与 HARD 不变。
 
 > **维护要求**：每次修改编排器架构、Agent 角色/提示词/路由、门禁与验收策略、L2↔L3 协议或拓扑可视化并验证通过后，**必须同步更新本节与第 3 节现状**。
@@ -104,7 +109,42 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 - **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
 审计记 `auto_approver`，不得冒充人工。
 
-## 3. 当前状态（2026-12-23）
+## 3. 当前状态（2026-12-24）
+
+- **L2 交互根治、三层项目统一联动与场景编写加固（2026-12-24，基于 `a7373ce`，待跨负责人复核 `se_contracts/` 与 `deliberation_frontend/`）**：
+  - L2 编排前端与本地建图（`osjkasi` 范围）：`frontend/app.js`（`?v=7.0.4`）与 `frontend/index.html` 修复字典形态 `dispatch_blockers`/`scenario_authoring_errors` 展示、刷新后从 `/control-jobs` 恢复 G2 审批与运行中按钮态、`409 ERR_JOB_CONFLICT` 自动接入 `active_job_id` 轮询，以及 `waiting_pilot` 误报红框与派发提示顺序（新增 `presentDispatchResult`）；`orchestrator/architecture_planner.py` 对本地 `magpie`/`ollama`/`lmstudio` provider 不再在缺 `MAGPIE_API_KEY` 环境变量时提前报错退回 `deterministic_fallback`。
+  - 三层统一项目联动与刷新保留现场（涉及 `studio_frontend/`、`frontend/`、`deliberation_frontend/`）：统一持久化 `rjgc_studio_active_project_v1`、`rjgc_studio_active_layer_v1` 与 URL `#layer=&project=`；`studio_frontend/app.js`（`?v=7.0.1`）刷新时向 iframe 注入 `?project=` 并广播 `studio:select-project`，拦截非用户触发的旧项目反向覆写；`deliberation_frontend/app.js`（`?v=7.0.1`）改为优先恢复当前项目与 `view_step`，空缓存按 `updated_at` 选最近项目（修复总回退字母序 `proj-25e762`）；`frontend/app.js` 保留 L2 视图偏好并在未送入项目时显示 `#l2-sync-notice`。
+  - 计时/单输入系统场景编写加固（涉及双签共享层 `se_contracts/scenario_runner.py`，未放宽任何防假绿门禁）：`_author_scenarios_via_llm` 新增 `all_contract_inputs` 与 `coverage_requirements` 载荷，强化首轮与 `revision` 的反 `inject_event` 回显、带 `input` 状态变化与 `negative_required` 约束提示。
+  - 验证范围：`py_compile` + 三前端 `node --check` + `ui_truth_frontend.test.mjs` + `test_arch_viz_frontend.mjs`（641 checks）+ 无头 DOM（87 checks）+ 定向 6 模块单测全绿（提交前新鲜复跑确认）；真实 API 实跑方面仅观察到 `proj-6cd5b6` 已过 G2 场景冻结并成功派发 `TG-BOOTSTRAP-TECH`（`TECH-001`），**尚未完成真机浏览器目视与完整 L1 Canary / L2 全链真实 API 复验**。
+- **L3 整包试玩窗（2026-12-24）**：执行页可选 HTML 与 Godot Web 整包直接玩，展示版本并预留 signoff（head 为空，签核流程未做）；只发现 release/build 成品包，运行时总工程当前版未接入。已补 Godot 4.7.2 Web 导出模板并导出 BubbleDoor 到 build/godot-web（wasm 约 39.5MB，产物不入库）；本机 Chromium 经独立执行页与 Studio 代理两条路径实玩验证：HTML《西行因果录》点击推进至第 2 日、Godot 按压松手推进石门层数，试玩窗测试 7/7。实玩暴露的游戏本体问题已修（2026-12-24）：Godot 内嵌 Noto Sans CJK SC 子集字体重打包 v1.0.1_fontfix、导出脚本加 CJK 字体检查防线；HTML 美术 SVG 按场景/状态真渲染、路径清单与 ST_ 内部名移出画面、tools/check_presentation.py 表现层检查防线。遗留：Godot HUD 计数与标题重叠、HTML 差分图为抽象几何非人像。
+
+- **阶段 1 L2 减法收口：双 CCR 平行路由与治理 UI 统一 + 自包含测试修复（2026-12-24，基于 `0353dd2`）**：
+  - 删除 `orchestrator/server.py` 与 `orchestrator/engine.py` 中 4 条平行 Stage B CCR 路由与门面方法（`GET/POST /ccrs`、`POST /ccrs/<id>/decision`、`POST /acceptance-contract/changes/<id>/revoke` 及 `get_ccrs`/`submit_project_ccr`/`decide_project_ccr`/`revoke_project_contract_adjustment`），净减 109 行；
+  - 统一收口至权威入口 `GET /api/projects/<id>/execution/criteria-change-requests`（附加 `fidelity_summary`、`change_log`、`acceptance_contract_revision`）与既有 `adjudicate`/`reject`/`withdraw`/`review` 4 条动作路由；`orchestrator/acceptance_governor.py` 保留为纯包络/影子评估工具库，且 `build_fidelity_summary` 改读单一权威 `criteria_change_requests` 与 `acceptance_contract.change_log`；
+  - `frontend/app.js`（`?v=7.0.1`）合并两张 CCR 卡片为单一「验收标准变更请求（CCR）与包络治理」卡片，删除 `ccrsData`/`decideStageBCcr`/`submitNewStageBCcr`/`revokeContractAdjustment`，修正 `withdraw` 仅在已生效 `APPROVED` 条目显示，补齐 `review` 证据表单与 `expected_plan_sha256`/`expected_acceptance_basis_sha256`；
+  - 同步修复两项 L0 既有红：`tests/test_integrated_features.py` 执行角色数断言由 `10` 更新为 `11` 并校验 `exec::total_qa`；`tests/test_model_pool.py` 改读无凭据受控快照 `fixtures/config/l1_runtime_settings_live.json` 与 `fixtures/config/l2_qa_settings_live.json`（与 `l3_roster_live.json` 同口径，满足 §4.1 自包含要求）；
+  - 验证：`py_compile` + `node --check` + 秘钥扫描通过；`node tests/ui_truth_frontend.test.mjs`、`node tests/test_arch_viz_frontend.mjs`（641 checks）、无头 DOM（63 checks）通过；定向 L0 回归 9 模块 **67/67 OK（63.750s）**；修复后 4 模块 **59/59 OK（29.369s）**（含 `test_integrated_features` 4/4、`test_model_pool` 45/45、`test_stage_b_ccr_governor` 5/5、`test_ui_bridge_and_projections` 5/5）；全量门禁 `python tools/test_gate.py full --jobs 8`（修复上述两项测试前实跑）**129 模块 / 122 通过 / 7 失败**（余 5 项均为 Windows 沙箱限制，非代码回归）。
+  - 未动共享双签层 `se_contracts/`、`se_llm/` 及其他负责人源码目录（`deliberation/`、`execution_plane/`、`plugins/`、`tools/`、`herme/`、`release/`）。
+
+- **全三层与 Studio UI 升级及跨层桥接补齐（2026-12-23，本地单测/无头 DOM/Mock HTTP 探针证据，非真实 API / 非真机浏览器目视）**：
+  - 范围：
+    - 跨层后端桥接：`model_library.py`（补齐 `exec::total_qa` 第 11 角色路由与独立性安全降级、保留 `escalation`）、`studio/server.py`（初始化 `autorun_jobs`、扩展长超时代理后缀、支持 `change_request/v2` 回流透传、`_collect_live_applied_models` 补齐 `exec::total_qa`）、`se_contracts/integration.py` & `execution_plane/total_merger.py`（快照投影新增 `packages` / `completion_blockers` / `missing_expected_groups`）；
+    - L1 讨论台：`deliberation_frontend/`（`index.html`/`styles.css`/`app.js` 补齐新增能力与体验更新）；
+    - L2 编排台与架构画布：`frontend/`（`index.html`/`app.js`/`styles.css`/`architecture.html`/`architecture.js`/`architecture.css` 新增「契约与治理」面板、G2 场景审批/重审、独立 L2 模型配置、异步 `/control-jobs/step`、CR v2、`XINTEG` 进度与证据/归因抽屉、R-02 试点徽标及 SSE 实时刷新）；
+    - L3 执行台与大屏：`frontend/`（`execution.js`/`screen.html`/`screen.js` 补齐 `NO_VERDICT`/`stale`/`real_entry`/`seam_receipts`/`completion_blockers`/`DIRTY` 复验清脏、`reject_total` 范围选择、`activate` 审批字段、`autorun_chain`、恢复/死信/11 角色直连 Roster 编辑器及大屏通用组名与 CLI 模式）；
+    - Studio 门户：`studio_frontend/`（`index.html`/`app.js`/`styles.css` 补齐 L3 `mixed` 有效模式显示、`mode_mismatch`/`mode_notice` 提示、`exclude_expensive` 透传、L3 实时证据兜底及 CR v2 字段中继）；
+    - 新增测试：`tests/test_ui_bridge_and_projections.py`（4 项）。
+  - 验证结果：全部修改 JS 文件 `node --check`（含 `deliberation_frontend/app.js`）通过；`node tests/test_arch_viz_frontend.mjs` **641 checks 通过**；`node tests/ui_truth_frontend.test.mjs` 通过；无头 DOM 脚本 55 checks 通过；`py_compile` 通过；`python -m unittest tests.test_ui_bridge_and_projections tests.test_architecture_ui_and_model_roles tests.test_studio_unified tests.test_roster_defaults tests.test_model_library_and_fixes tests.test_model_circuit_breaker -v` **48/48 OK（58.763s）**；隔离临时目录三层合并 `StudioHTTPServer` 实时 HTTP 探针验证 15 静态路由 + 8 API 路由全返回 200。
+  - 未完成：尚未在可见桌面浏览器做人工视觉/交互验收，亦未执行真实付费 API 全链路运行。
+
+- **L2 编排层两轮客观审计与 BUG 修复（2026-12-23，已变基至 `origin/new-SE@2a20609`，单测/夹具证据，非真实 API）**：
+  - 范围：整合 20 个 `orchestrator/` 模块修复与 `tests/test_orchestrator_bug_audit_fixes.py`（21 项），保留远端 `52191ad`（§8.1 回执重铸、§8.6 熔断、QA 格式治理）与 `2a20609`（浮点容差、建图交付项、HTTP/网关限额、接缝分层、`XINTEG` fail-closed、委托分支校验）全部改动。
+  - 门禁与复验（变基至 `2a20609` 并解决冲突后新鲜实跑）：
+    - `py_compile`：20 个 `orchestrator/` 修改模块与 `tests/test_orchestrator_bug_audit_fixes.py` 全部通过；
+    - 定向回归（20 模块，含 `test_orchestrator_bug_audit_fixes`、`test_g2_seam_republish`、`test_new_se_execution_contract`、`test_fix412_g3`、`test_a0a_seam_governance`~`test_stage_b_ccr_governor`、`test_ccr_general_adjudication`、`test_ccr_boundary_flows`、`test_projection_recovery`、`test_v6_architecture`、`test_r02_vertical_slice`、`test_architecture_ui_and_model_roles`、`test_transport_and_gate_limits`、`test_l2_qa_format_repair`、`test_l2_l3_model_resilience`、`test_protocol_security`、`test_e12_sender`）：**190/190 OK**（270.717s）；
+    - 前端断言：`node tests/ui_truth_frontend.test.mjs` 通过、`node tests/test_arch_viz_frontend.mjs` **641 checks 通过**；
+    - 全量门禁 `python tools/test_gate.py full --jobs 8`：**128 模块 / 123 通过 / 5 失败**（`1263 ran / 14 skipped / 4 failures / 3 errors / 790.98s`）；`test_new_se_execution_contract`、`test_fix412_g3`、`test_orchestrator_bug_audit_fixes`、`test_model_circuit_breaker`、`test_l2_qa_format_repair`、`test_transport_and_gate_limits`、`test_mock_e2e_flow`、`test_total_merger` 均已通过；其余 5 模块均为 Windows 沙箱/环境限制：`test_engine_plugins_godot_html`（Godot CLI `Access is denied`）、`test_execution_remote`（沙箱回环端口 SYN 超时；独立探针确认 `app.py --mock` `channel=spool` 在 2.49s 返回 200 OK）、`test_l3_release_hard_gate`（Edge CDP `WebSocketTimeoutException` / `real_entry_failed: Connection timed out`）、`test_single_chain_release_e2e`（`jobs=8` 并发下 `.se-total.json` 未归因阻断）、`test_viz_topology`（2x `WinError 5` 拉起 `node` 子进程）。
+  - 未完成：本轮均为本地单测/夹具证据，未执行真实付费 API 全链路收敛或 Godot 4 CLI 发布验证。
 
 - 本轮六件已修（回放浮点、建图交付项、HTTP 与网关等待上限、接缝分层、XINTEG 读失败阻断、委托分支校验），待队友真 API 验证。延后记账：模型独立性全套、凭据 env 白名单、Studio 异步化、QA 重试放大器、RELEASED 测试覆盖、PR #23/main 角色。
 
@@ -293,12 +333,61 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **提交说明三段**：逐项列；未到项；当前卡点与下一步。
 只推已验证的改动，半成品留本地并在说明中标注。
 - **密钥**：只经环境变量注入，绝不进仓库、日志、提交说明。
-⚠️ 已知问题：`orchestrator_runtime.yaml` 含明文 `api_key` 字段随仓库分发，
-待轮换并迁移到 `api_key_env`；在修复前不要再往任何配置文件里写明文密钥。
+⚠️ 已知问题：`orchestrator_runtime.yaml` 当前 `api_key` 已清空为 `""`（走 `api_key_env: "MAGPIE_API_KEY"`），但历史提交曾含明文密钥，仍待负责人完成密钥轮换；不要再往任何配置文件里写明文密钥。
 - **不绕过**：不改数据库、不锁场景、不降验收标准来维持全绿；
 碰到问题修问题，重大架构/验收标准变更先报负责人。
 - **证据口径**：汇报区分 mock/桩证据与真实 API 证据；
 「组已合流」≠「整链可发布」；虚拟验证不算真跑。
+
+### 4.1 反膨胀与防踩坑硬规矩（AI 与成员强制遵守）
+
+- **严禁“零冲突并存”造第二套轮子**：新增契约、CCR、审批、迁移、校验或 HTTP 路由前，必须先全仓检索是否已有同类实现；**只允许改造/合并进既有单一实现，禁止起新字段名或新路由并行共存**（历史教训：12-21 同日落地两套 CCR/验收契约导致 G2 重发布丢字段 fail-open；2026-12-24 阶段 1 `osjkasi` 已完成两套 CCR 路由与 `frontend/app.js` 统一收口）。
+- **严禁无 Git 历史快照覆盖与巨型提交**：所有合入必须基于 `origin/new-SE` 增量提交，禁止把脱离 Git 元数据的整文件“重构覆盖版”直接推主线覆盖他人修复；单次提交/PR 尽量控制在 **≤800 行有效代码**，大改动必须拆小 PR 逐批合入。
+- **禁止“正则反驳 LLM”与通用层游戏硬编码**：可确定性判定的条款（回放、符号、入口、数值范围）必须由确定性门前置判死并标明事实，**禁止再往 `se_contracts/level2_qa.py` 追加中文措辞正则去和 LLM 吵架**；严禁往 `orchestrator/`、`execution_plane/`、`se_contracts/` 写死单个游戏的状态名、推进量或题材特判。
+- **克制巨石膨胀与摘要互锁**：`execution_plane/service.py`、`orchestrator/engine.py`、`se_contracts/scenario_runner.py` 已严重巨石化，严禁继续往单文件成百上千行堆砌，新逻辑先拆独立模块；**新增 `*_sha256` / `*_digest` / `*_generation` 硬阻断门必须先论证必要性**——仅「最终发布树、批准场景、必做组集合」作为不可变发布硬门，批次标签、临时运行参数、重启配置等过程态严禁与不可变摘要互锁。
+- **单测环境自包含**：新增/修改测试严禁隐式依赖本机 gitignored 配置（如 `.studio_engine_plugins.json`、`.orchestrator/_qa_settings.json`），涉及引擎插件或模型设置的测试必须显式传入或使用临时隔离目录。
+- **目录归档纪律（禁止根目录散落文件）**：所有 API 测试报告、阶段审计与修复记录统一写入 `docs/reports/`；经真实 API 全链 `RELEASED` 的可运行成品统一归档至 `release/<html5|godot>/`（禁放 Mock 产物）；面向人类的新人/展示项目全景说明维护在 `herme/`。严禁再往仓库根目录丢散落 `.md`/`.txt` 报告或重复目录。
+
+### 4.2 三级验证漏斗（不必每次减法都跑全链，也严禁攒几万行不测 API）
+
+- **L0 虚拟门禁（0 元，每次提交必跑）**：定向单测 + 全量 `tools/test_gate.py`。
+  - **适用范围**：删除死代码/休眠治理模块、合并重复路由、拆文件重构、前端/UI/文档修改。此类纯结构减法 **不需要跑真实 API**，L0 全绿即可合入。
+- **L1 迷你 Canary 真 API 冒烟（低成本、3–5 分钟，改主链行为必跑）**：固定极简项目仅跑 **2 组（`TECH` + 1 个最小 `SYS` + 1 次真实 L2 QA）**。
+  - **适用范围**：改动 LLM 提示词（`context.py`）、LLM I/O 协议/超时/解析（`se_llm/`、`ai.py`）、L2 QA 判卷（`level2_qa.py`）、回放运行时（`scenario_runner.py` / `rule_runtime`）、E1/E8 回执同步协议。用于提前抓真实模型格式/截断/超时/摘要漂移，**无需每次跑完整 8 组**。
+- **L2 完整全链真 API 验收（里程碑级，冻结期集中跑 1 次）**：完整 L1→L2→L3→真实入口→`RELEASED`。仅在阶段性收敛或发布候选时统一执行；真跑期间主线冻结无关新特性，避免边跑边叠大改。
+
+### 4.3 成员权限与三层负责人权责（严格按 GitHub ID 绑定）
+
+- **唯一写代码与合入权限（仅限三人）**：本仓库产品源码、契约、配置与 `new-SE` 推送/合入权限**仅限以下三位核心负责人**：
+  - **L1 设计/讨论层负责人 + L2 阶段全链验收官（`Napori232`）**：负责 `deliberation/`、`deliberation_frontend/`、`data/`、`herme/`、`release/`，并统筹冻结窗口后的 L2 完整全链真 API 验收与放行；不跨界改 L2/L3 调度与执行逻辑。
+  - **L2 编排层负责人（`osjkasi`）**：负责 `orchestrator/`、`frontend/`（编排/架构画布）、`studio/`。掌管架构 DAG 拆解、CPM 排期调度、R-02 切片与 E12 减重、E1/E8 对账、**单一**验收契约 + 跨模块 XINTEG 接缝治理与独立复验入口；不再叠加平行休眠治理子系统。
+  - **L3 执行层负责人（`bornshine`）**：负责 `execution_plane/`、`plugins/`、`tools/`。聚焦生产/审校/修复收敛、总合流、引擎插件（HTML/Godot 一致性）、真实入口门、模型熔断与 L1 迷你 Canary 脚本；不得绕过 L2 验收依据。
+- **其余人员与测试角色——仅测试权限（只读禁改）**：除 `Napori232`、`osjkasi`、`bornshine` 外，仓库其他成员（如 `yuhshan1`、`Febro886` 等）、测试同学及测试执行代理/AI（如 DSH）**仅具备运行测试、记录日志、提报缺陷与归档测试证据的权限**——**严禁直接修改产品源码、单元测试断言、契约/配置文件或向 `new-SE` 推送代码**；发现任何问题一律按 §4.5 输出报告交由对应层负责人修复。
+- **共享底座 `se_contracts/` 与 `se_llm/`（跨层宪法，双签合入制）**：任何修改 `se_contracts/`（契约/提示词/回放/L2 QA）或 `se_llm/`（传输/超时/解析）的改动，**必须经受影响的对应层负责人（`Napori232` / `osjkasi` / `bornshine`）共同确认**再合入 `new-SE`，并按 4.2 走对应验证级别。
+- **当前阶段总原则**：全链稳定 `RELEASED` 之前，**冻结所有非必需治理新特性**，优先做减法（合二为一、削弱过程态摘要互锁、拆巨石、稳模型底座）。
+
+### 4.4 标准迭代与提测工作流（Freeze-Fix-Canary-Verify 闭环）
+
+> 历史教训：此前「各自随意往 `new-SE` 推大改（顺带加新特性）→ `Napori232` 集中跑全链 API → 一次爆 15~20 个问题 → 测试期间远端又塞新提交打废基线」导致修复永远追不上新增故障。此后所有轮次强制执行以下 5 步闭环：
+
+1. **Step 0 · 锁范围 & 冻特性**：每轮开始前只锁定 **本轮要清零的 P0 清单**，明确指派唯一责任人（`Napori232` / `osjkasi` / `bornshine`）；**修复轮期间严禁往 `new-SE` 夹带任何无关新特性或新治理框架**。
+2. **Step 1 · 开发者自检准入（不达标不提测）**：
+   - 按 4.1 控规模（单 PR ≤800 行、按目录边界提交、动 `se_contracts/` 或 `se_llm/` 必双签）；
+   - **提测硬门槛**：纯结构/减法改动，开发者自跑 **L0 全量门禁全绿**；凡动提示词、QA、回放、回执、模型路由的改动，开发者必须自跑 **1 次 L1 迷你 Canary（2 组真 API，3–5 分钟）** 并在提交说明贴通过证据。**绝不把漏导入、fail-open、格式崩等低级问题留到最终全链测试**。
+3. **Step 2 · 冻结 `new-SE` 测试窗口**：本轮 P0 全部过准入门禁合入 `new-SE` 后，锁定测试基线 commit（可打 `rc/YYYYMMDD` 标记）。**在全链测试出报告前，其他人暂停往 `new-SE` 推送新提交**（新改动先留各自本地分支），杜绝“边测边变基线”。
+4. **Step 3 · 集中全链 API 核销（`Napori232` 主导，可指派测试角色按 §4.5 执行）**：只测冻结基线，报告只聚焦三件事——① 上轮 P0 逐项核销（PASS / 仍红）；② 新暴露问题按 P0/P1/P2 分级并直接点名唯一责任人（`Napori232` / `osjkasi` / `bornshine`）；③ 明确放行或打回。跨层分歧/重大契约变更一律停手交人类拍板，禁止 AI 或测试角色自行改代码修绿。
+5. **Step 4 · 放行或滚入下轮**：全链 `RELEASED` 且 0 P0 即归档成品与报告、解冻主线；仍有 P0 则只针对 P0 回到 Step 0，**P0 未清零前持续冻结新功能**。
+
+### 4.5 接到「跑 API 测试」指令时的标准执行 SOP（给测试人员与所有 AI）
+
+收到“跑 API 测试”时，**先按以下 6 步执行，不满足前置条件直接暂停汇报，不得硬跑**：
+
+1. **确认档位与权限**：明确本次是 **L1 迷你 Canary（2 组，3–5 分钟）** 还是 **L2 完整全链验收（冻结基线冲 `RELEASED`）**；未指明时默认先问清或先跑 L1 Canary。测试执行者无源码修改权限，全程只读观测。
+2. **核对基线干净**：执行 `git status` 与 `git rev-parse --short HEAD`；L2 全链测试必须跑在**已冻结、无未提交脏改动的明确 commit**（或在独立隔离 worktree 切出该 commit），记录精确 commit SHA。
+3. **先过 L0 门禁**：未通过定向/全量 L0 虚拟门禁（含导入与单测检查）禁止进入真 API 消耗额度。
+4. **隔离运行**：必须使用全新隔离 `runtime root`（如临时目录，不污染仓库与生产状态），密钥仅经环境变量注入，**严禁在测试过程中修改源码、改 SQLite、锁场景或降标准来“修绿”**。
+5. **止损护栏**：单组同错误码/同指纹连续 2–3 波无进展或外部网关持续 502/429 时立即停波止损并保留日志，不盲目空烧预算。
+6. **标准交付报告**：报告固定写入 `docs/reports/`，只写清 5 项——① 测试 commit SHA 与档位（L1/L2）；② 上轮 P0 逐项核销结果；③ 用量/耗时/最终状态（`RELEASED` 或卡点）；④ 新问题清单（按 P0/P1/P2 分级并唯一指派 `Napori232` / `osjkasi` / `bornshine`）；⑤ 证据路径（日志/SQLite/隔离仓），**严禁自行改代码，交 `Napori232` 与对应负责人排期修复**。
 
 ## 5. 模型与计费
 
@@ -373,7 +462,7 @@ Godot 正式发布限制继续生效，真实入口证据齐备前只出内部�
 
 ## 8. 待人类裁决的核心问题（2026-12-21 合并后；AI 禁止自行修复）
 
-> 以下问题已由本轮真实 API 测试（基线 `8814cdf`，结果 RELEASED，报告 `12_21_API测试报告_8814cdf.md`）
+> 以下问题已由本轮真实 API 测试（基线 `8814cdf`，结果 RELEASED，报告 `docs/reports/12_21_API测试报告_8814cdf.md`）
 > 与合并远端 `9138385/ff59155/81f57ba` 后的全量虚拟门禁实证。负责人明确要求：**不要由 AI 自行修改代码/测试/契约来“修绿”或绕过，交人类决策后再立项**。
 
 ### 8.1 P0 合并后虚拟门禁 1 红：缺回执补发链与旧测试口径冲突，且存在无回执交付死锁

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>ART-001 stage2 显相：双圈水纹与墨点</title>
+  <circle cx="128" cy="128" r="96" fill="#F3EDE0" stroke="#1F2428" stroke-width="8" fill-opacity="0.15"/>
+  <circle cx="128" cy="128" r="72" fill="none" stroke="#1F2428" stroke-width="4" stroke-opacity="0.35"/>
+  <path d="M76 112 Q102 92 128 112 T180 112" fill="none" stroke="#2E6F7E" stroke-width="8" stroke-linecap="round"/>
+  <path d="M76 148 Q102 168 128 148 T180 148" fill="none" stroke="#2E6F7E" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="128" cy="128" r="10" fill="#1F2428"/>
+</svg>

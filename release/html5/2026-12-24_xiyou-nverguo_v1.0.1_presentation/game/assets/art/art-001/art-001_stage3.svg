@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>ART-001 stage3 满溢：三圈水纹、实心墨核与朱砂警示</title>
+  <circle cx="128" cy="128" r="96" fill="#2E6F7E" stroke="#1F2428" stroke-width="8" fill-opacity="0.35"/>
+  <circle cx="128" cy="128" r="72" fill="none" stroke="#1F2428" stroke-width="4" stroke-opacity="0.6"/>
+  <path d="M68 100 Q98 78 128 100 T188 100" fill="none" stroke="#2E6F7E" stroke-width="10" stroke-linecap="round"/>
+  <path d="M64 128 Q96 152 128 128 T192 128" fill="none" stroke="#2E6F7E" stroke-width="10" stroke-linecap="round"/>
+  <path d="M68 156 Q98 178 128 156 T188 156" fill="none" stroke="#2E6F7E" stroke-width="10" stroke-linecap="round"/>
+  <circle cx="128" cy="128" r="18" fill="#1F2428"/>
+  <circle cx="128" cy="128" r="26" fill="none" stroke="#B83227" stroke-width="6"/>
+</svg>

@@ -451,7 +451,66 @@ class StandaloneExecutionRuntime:
             require_published_plan=True,
             check_config_provider=lambda session, bundle: build_project_check_config(
                 session, bundle, self.config, self.base_dir),
+            # T5：接缝静态检查点真实执行 build+smoke（复用 WorkspaceManager.run_build_and_smoke），
+            # 不再因未注入 runner 而跳过构建冒烟（AGENTS.md §8.2 fail-open）。
+            seam_build_smoke_runner=self._seam_build_smoke_runner,
         )
+
+    def _seam_build_smoke_runner(self, workdir) -> Dict[str, Any]:
+        """SEAM.BUILD_AND_ENTRY_STATIC 使用的真实 build/smoke 执行器。
+
+        从隔离 checkout 的 ``contracts/tech_profile.yaml`` 读取 ``runtime_harness``
+        并复用 ``WorkspaceManager.run_build_and_smoke`` 实跑构建与冒烟（run_mode=REAL）；
+        任何缺失/异常都返回 FAIL（不静默放行）。runner 签名仅接收 workdir，project/spec
+        从 TotalMerger 的 total_integration 目录布局解析。
+        """
+        from types import SimpleNamespace
+
+        from se_contracts.integration_workspace import WorkspaceManager
+        from se_contracts.schemas import TechProfile
+
+        try:
+            workdir = Path(workdir)
+            total_root = (self.state_root / "total_integration").resolve()
+            rel_parts: Tuple[str, ...] = ()
+            try:
+                rel_parts = workdir.resolve().relative_to(total_root).parts
+            except Exception:
+                rel_parts = ()
+            project_id = rel_parts[0] if len(rel_parts) > 0 else "seam-project"
+            spec_version = rel_parts[1] if len(rel_parts) > 1 else "seam-spec"
+            profile_path = workdir / "contracts" / "tech_profile.yaml"
+            if not profile_path.is_file():
+                return {"result": "FAIL", "run_mode": "NONE",
+                        "reason": "seam build/smoke: 缺少 contracts/tech_profile.yaml"}
+            raw_profile = yaml.safe_load(profile_path.read_text(encoding="utf-8")) or {}
+            profile = TechProfile.model_validate(raw_profile)
+            if not (profile.runtime_harness or {}).get("build") and not (
+                    profile.runtime_harness or {}).get("smoke"):
+                return {"result": "FAIL", "run_mode": "NONE",
+                        "reason": "seam build/smoke: tech_profile.runtime_harness 未声明 build/smoke 命令"}
+            sess = SimpleNamespace(
+                project_id=project_id, spec_version=spec_version, tech_profile=profile)
+            manager = WorkspaceManager(
+                total_root, self.state_root, evidence_log_writer=self._write_total_evidence_log)
+            ok, rec, log_path = manager.run_build_and_smoke(
+                sess, target_dir=workdir, stage="SEAM", target_id="BUILD_ENTRY_STATIC",
+                attempt=1, is_mock_mode=False, force_run=True, timeout_sec=180)
+            result = str(getattr(rec, "result", "") or ("PASS" if ok else "FAIL")).upper()
+            evidence = getattr(rec, "evidence", None)
+            if not isinstance(evidence, dict):
+                model_dump = getattr(rec, "model_dump", None)
+                evidence = (model_dump(mode="json") if callable(model_dump) else {}).get("evidence") or {}
+            return {
+                "result": result if result in {"PASS", "FAIL"} else "FAIL",
+                "run_mode": str(getattr(rec, "run_mode", "") or "NONE"),
+                "reason": str(evidence.get("error") or evidence.get("reason") or ""),
+                "command": str(evidence.get("build_and_smoke_commands") or ""),
+                "log_path": log_path or "",
+            }
+        except Exception as exc:
+            return {"result": "FAIL", "run_mode": "NONE",
+                    "reason": f"seam build/smoke runner error: {exc}"}
 
     def _total_qa_config(self, *args, **kwargs) -> Dict[str, Any]:
         service = getattr(self, "service", None)
@@ -2466,6 +2525,36 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             logger.debug("execution client disconnected while serving static: %s", exc)
         return True
 
+    def _playwindow(self, path: str) -> None:
+        from .playwindow import discover_packages, resolve_file
+        import shutil
+
+        packages = discover_packages()
+        if path == "/api/playwindow/packages":
+            self._send_json(200, {"packages": [p.metadata() for p in packages.values()]})
+            return
+        package_id, _, relative = path[len("/playwindow/"):].partition("/")
+        try:
+            package = packages[package_id]
+            file, mime = resolve_file(package, relative)
+            stream = file.open("rb")
+        except (KeyError, ValueError, OSError, RuntimeError):
+            self._send_error_json(404, "ERR_PLAYWINDOW_FILE", "试玩文件不存在")
+            return
+        with stream:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(file.stat().st_size))
+            self.send_header("Cache-Control", "no-store")
+            if package.kind == "godot-web":
+                self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+                self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+            elif self.headers.get("Origin") == "null":
+                # Sandbox without allow-same-origin uses an opaque origin for ES modules.
+                self.send_header("Access-Control-Allow-Origin", "null")
+            self.end_headers()
+            shutil.copyfileobj(stream, self.wfile)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         raw_path = unquote(parsed.path)
@@ -2473,6 +2562,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
 
         try:
+            play_path, _ = self._strip_prefix(raw_path)
+            if play_path == "/api/playwindow/packages" or play_path.startswith("/playwindow/"):
+                self._playwindow(play_path)
+                return
             raw_path = self._validated_path(raw_path)
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/jobs/([a-f0-9]{32})", self._strip_prefix(raw_path)[0])
             if m:

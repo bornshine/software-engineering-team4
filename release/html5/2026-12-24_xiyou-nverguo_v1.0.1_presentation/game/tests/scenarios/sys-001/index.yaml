@@ -1,0 +1,142 @@
+schema_version: scenario_bundle/v2
+req_id: SYS-001
+spec_version: v1.0.0
+policy_version: scenario-policy/v1
+fingerprint: 05aea91aa6ea236bc3b5eab36424c1fcb09f477fa59c6d918719b8128e32ae6f
+coverage:
+  req_id: SYS-001
+  policy_version: scenario-policy/v1
+  status: complete
+  requirements:
+    policy_version: scenario-policy/v1
+    ac_ids:
+    - SYS-001-AC1
+    - SYS-001-AC2
+    positive_required: true
+    negative_required: true
+    boundary_required: true
+    state_bounds:
+      ST_WATER_CURSE_STAGE:
+      - 0
+      - 3
+    phase_required: false
+    phase_input_ids: []
+    required_days: 0
+    settlement_required: false
+    save_load_required: false
+  covered:
+    ac_ids:
+    - SYS-001-AC1
+    - SYS-001-AC2
+    positive: true
+    negative: true
+    boundary_low:
+    - ST_WATER_CURSE_STAGE
+    boundary_high:
+    - ST_WATER_CURSE_STAGE
+    max_phase_actions: 0
+    settlement: false
+    save_load: false
+  tautology_risks: []
+  gaps:
+  - category: phase_day
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: settlement
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: save_load
+    message: 不适用（需求未声明）
+    applicable: false
+revision_note: ''
+scenarios:
+- schema_version: scenario/v1
+  scenario_id: SYS-001-SC1
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC1
+  initial_state:
+    ST_WATER_CURSE_STAGE: 0
+  steps:
+  - frame: 1
+    actions:
+    - inject_event: EVT_DRINK_RIVER_WATER
+  - frame: 2
+    actions:
+    - input: IN_CONCEAL_DISGUISE
+  - frame: 3
+    actions:
+    - input: IN_CONCEAL_DISGUISE
+  expect:
+    final_state:
+      ST_WATER_CURSE_STAGE: 3
+    events_include: []
+    events_exclude:
+    - EVT_BREAK_CURSE
+    - EVT_DEBATE_EXPOSED
+- schema_version: scenario/v1
+  scenario_id: SYS-001-SC2
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC2
+  initial_state:
+    ST_WATER_CURSE_STAGE: 3
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SPRING_SAMPLE_SAMPLE
+    - inject_event: EVT_DEBATE_EXPOSED
+  expect:
+    final_state:
+      ST_WATER_CURSE_STAGE: 0
+    events_include:
+    - EVT_BREAK_CURSE
+    events_exclude: []
+- schema_version: scenario/v1
+  scenario_id: SYS-001-SC3
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC1
+  initial_state:
+    ST_WATER_CURSE_STAGE: 0
+  steps:
+  - frame: 1
+    actions:
+    - inject_event: EVT_DRINK_RIVER_WATER
+  - frame: 2
+    actions:
+    - input: IN_CONCEAL_DISGUISE
+  - frame: 3
+    actions:
+    - input: IN_CONCEAL_DISGUISE
+  - frame: 4
+    actions:
+    - input: IN_CONCEAL_DISGUISE
+  expect:
+    final_state:
+      ST_WATER_CURSE_STAGE: 3
+    events_include:
+    - EVT_DEBATE_EXPOSED
+    events_exclude:
+    - EVT_BREAK_CURSE
+- schema_version: scenario/v1
+  scenario_id: SYS-001-SC4
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC2
+  initial_state:
+    ST_WATER_CURSE_STAGE: 2
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SPRING_SAMPLE_SAMPLE
+  - frame: 2
+    actions:
+    - input: IN_CONCEAL_DISGUISE
+  expect:
+    final_state:
+      ST_WATER_CURSE_STAGE: 0
+    events_include:
+    - EVT_BREAK_CURSE
+    events_exclude:
+    - EVT_DEBATE_EXPOSED

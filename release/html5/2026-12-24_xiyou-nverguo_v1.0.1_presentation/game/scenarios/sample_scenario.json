@@ -1,0 +1,25 @@
+{
+  "schema": "scenario/v1",
+  "id": "TECH-001-SAMPLE",
+  "initial_state": {
+    "ST_WATER_CURSE_STAGE": 0,
+    "ST_COURT_SUSPICION": 20
+  },
+ "steps": [
+    {
+      "actions": [
+        { "inject_event": "EVT_DRINK_RIVER_WATER" }
+      ]
+    },
+    {
+      "actions": [
+        { "input": "IN_CONCEAL_DISGUISE" },
+        { "input": "IN_ADVANCE_PHASE_SWITCH_PHASE", "context": { "day": 2 } }
+      ]
+    }
+  ],
+  "expect": {
+    "final_frame_count": 2,
+    "event_ids_seen": ["EVT_DRINK_RIVER_WATER"]
+  }
+}

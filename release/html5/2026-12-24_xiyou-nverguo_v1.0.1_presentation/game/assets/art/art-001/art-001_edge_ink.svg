@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <title>ART-001 边缘染墨滤镜：仅覆盖画面四边，中央字幕区与呈证热区留空</title>
+  <path d="M0 0 H1280 V90 Q960 130 640 90 Q320 130 0 90 Z" fill="#1F2428" fill-opacity="0.28"/>
+  <path d="M0 720 H1280 V702 Q960 694 640 702 Q320 694 0 702 Z" fill="#1F2428" fill-opacity="0.28"/>
+  <path d="M0 0 H70 Q110 240 70 360 Q110 480 70 720 H0 Z" fill="#2E6F7E" fill-opacity="0.22"/>
+  <path d="M1280 0 H1210 Q1170 240 1210 360 Q1170 480 1210 720 H1280 Z" fill="#2E6F7E" fill-opacity="0.22"/>
+</svg>

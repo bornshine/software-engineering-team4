@@ -1,0 +1,13 @@
+{"items": [
+{"line_id":"NAR002-L01","req_id":"NAR-002","speaker":"太师","order":1,"variant":"low_suspicion","text":"贵客远来，未验文牒。且先依礼陈述来历，本座静听。","when":{"state_condition":{"state_id":"ST_COURT_SUSPICION","values":[0,39]}}},
+{"line_id":"NAR002-L02","req_id":"NAR-002","speaker":"女儿国主","order":2,"variant":"low_suspicion","text":"太师既请贵客自陈，本宫便添一句：朱砂呈词尚未落笔，先生可从容。","when":{"state_condition":{"state_id":"ST_COURT_SUSPICION","values":[0,39]}}},
+{"line_id":"NAR002-L03","req_id":"NAR-002","speaker":"太师","order":3,"variant":"mid_suspicion","text":"言辞避重就轻。子母河水性、通关文牒存疑之处，贵客须逐条答来。","when":{"state_condition":{"state_id":"ST_COURT_SUSPICION","values":[40,79]}}},
+{"line_id":"NAR002-L04","req_id":"NAR-002","speaker":"女儿国主","order":4,"variant":"mid_suspicion","text":"太师问得细，是敬重礼法。先生答得实，也算全了本宫颜面。","when":{"state_condition":{"state_id":"ST_COURT_SUSPICION","values":[40,79]}}},
+{"line_id":"NAR002-L05","req_id":"NAR-002","speaker":"太师","order":5,"variant":"high_suspicion","text":"满朝已然哗然，贵客仍执一词？再无实证，休怪旧礼不饶！","when":{"state_condition":{"state_id":"ST_COURT_SUSPICION","values":[80,99]}}},
+{"line_id":"NAR002-L06","req_id":"NAR-002","speaker":"女儿国主","order":6,"variant":"high_suspicion","text":"太师息怒。刀斧易出，真话难求。且容先生最后一陈，再论罪不迟。","when":{"state_condition":{"state_id":"ST_COURT_SUSPICION","values":[80,99]}}},
+{"line_id":"NAR002-L07","req_id":"NAR-002","speaker":"太师","order":7,"variant":"exposed","text":"身份败露，铁证在案！来人，将这来历不明之辈押下，以正国法！","when":{"event_trigger":{"event_id":"EVT_DEBATE_EXPOSED"}}},
+{"line_id":"NAR002-L08","req_id":"NAR-002","speaker":"女儿国主","order":8,"variant":"exposed","text":"慢着。太师执法，本宫不拦。只是这真话，本宫还想亲自听完。","when":{"event_trigger":{"event_id":"EVT_DEBATE_EXPOSED"}}},
+{"line_id":"NAR002-L09","req_id":"NAR-002","speaker":"女儿国主","order":9,"variant":"exposed","text":"子母河水映的从来不是身孕，是过境之人不敢落笔的真话。先生，落笔吧。","when":{"event_trigger":{"event_id":"EVT_DEBATE_EXPOSED"}}},
+{"line_id":"NAR002-L10","req_id":"NAR-002","speaker":"太师","order":10,"variant":"exposed","text":"国主偏袒外人，成何体统！本师即刻启奏旧例，请国主三思。","when":{"event_trigger":{"event_id":"EVT_DEBATE_EXPOSED"}}}
+],
+"notes":{"gradient":"低区间(0-39)礼节探询；中区间(40-79)逐条紧逼；高区间(80-99)厉声威胁；暴露事件正面摊牌","canon_guard":"国主全程不直接羁押、不表态袒护，只借太师礼法之势引真话，符合 CANON-CHAR-01"}}

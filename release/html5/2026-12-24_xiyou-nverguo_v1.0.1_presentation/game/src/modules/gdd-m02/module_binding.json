@@ -1,0 +1,16 @@
+{
+  "gdd_id": "GDD-M02",
+  "spec_version": "v1.0.0",
+  "bound_events": [
+    "EVT_DRINK_RIVER_WATER",
+    "EVT_BREAK_CURSE",
+    "EVT_DEBATE_EXPOSED"
+  ],
+  "children": [
+    "ART-002",
+    "AUD-002",
+    "NAR-002",
+    "SYS-002"
+  ],
+  "generated_by": "orchestrator_deterministic_registry"
+}

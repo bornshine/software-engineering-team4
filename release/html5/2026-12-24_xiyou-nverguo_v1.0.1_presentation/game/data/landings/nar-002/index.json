@@ -1,0 +1,12 @@
+{
+  "source_task_id": "NAR-002",
+  "source_version": 1,
+  "source_sha256": "652b8e7813eafb48db04a30fb89845fcf91be250399cf4ee73ce98cdfba506e9",
+  "references": [
+    {
+      "path": "game/data/narrative/nar-002/index.yaml",
+      "sha256": "d57897c56b9c00b726721a184c163c18cc667bf82717f353a680a138b1aaf562"
+    }
+  ],
+  "implementation_notes": "SYS-LND-NAR-002：落地运行时索引接入，确保运行时索引引用 NAR-002 已批准的叙事文件及其版本（index.yaml，sha256 d57897c5…）。来源任务 NAR-002 v1（sha256 652b8e78…），引用文件 game/data/narrative/nar-002/index.yaml。实现顺序：1) 核对 NAR-002 任务范围、依赖与写域，确认验收口径；2) 按核心验收标准实现（三个疑心区间语气梯度清晰可辨，国主台词保持借势试探立场，不与 CANON-CHAR-01 吃书）；3) 自测/校验并整理交付物。模块定位：「七日朝议质询与朱砂呈词循环」的叙事与场景逻辑子模块（GDD-M02）。契约护栏：EVT_DEBATE_EXPOSED、ST_COURT_SUSPICION 在 XINTEG 联调通过前不得删除或改名。substeps 为执行层建议，不改变任务 ID、写域或验收标准；cross_links 为软关联，不产生新 E1 派发。"
+}

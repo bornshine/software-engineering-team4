@@ -1,0 +1,64 @@
+{
+  "schema_version": "system/v1",
+  "req_id": "SYS-002",
+  "title": "七日朝议质询与疑心值结算系统",
+  "inputs": ["IN_SUBMIT_EVIDENCE_SUBMIT", "IN_ADVANCE_PHASE_SWITCH_PHASE"],
+  "states": ["ST_COURT_SUSPICION"],
+  "events": ["EVT_DEBATE_EXPOSED"],
+  "initial_state": {
+    "ST_COURT_SUSPICION": 20,
+    "currentDay": 1,
+    "phase": "day",
+    "submittedEvidence": [],
+    "evidenceSeq": 0
+  },
+  "transitions": [
+    {
+      "on_input": "IN_SUBMIT_EVIDENCE_SUBMIT",
+      "mode": "valid_proof",
+      "set_state": {"ST_COURT_SUSPICION": "-15", "evidenceSeq": "+1"},
+      "clamp": {"ST_COURT_SUSPICION": [0, 100]},
+      "emit_events": []
+    },
+    {
+      "on_input": "IN_SUBMIT_EVIDENCE_SUBMIT",
+      "mode": "bad_forged",
+      "set_state": {"ST_COURT_SUSPICION": "+25", "evidenceSeq": "+1"},
+      "clamp": {"ST_COURT_SUSPICION": [0, 100]},
+      "emit_events": []
+    },
+    {
+      "on_input": "IN_SUBMIT_EVIDENCE_SUBMIT",
+      "when_state": {"ST_COURT_SUSPICION": {"gte": 100}},
+      "set_state": {"ST_COURT_SUSPICION": 100},
+      "emit_events": ["EVT_DEBATE_EXPOSED"]
+    },
+    {
+      "on_input": "IN_ADVANCE_PHASE_SWITCH_PHASE",
+      "when_state": {"phase": "day"},
+      "set_state": {"phase": "night"},
+      "emit_events": []
+    },
+    {
+      "on_input": "IN_ADVANCE_PHASE_SWITCH_PHASE",
+      "when_state": {"phase": "night", "currentDay": {"lt": 7}},
+      "set_state": {"phase": "day", "currentDay": "+1"},
+      "clamp": {"currentDay": [1, 7]},
+      "emit_events": []
+    },
+    {
+      "on_input": "IN_ADVANCE_PHASE_SWITCH_PHASE",
+      "when_state": {"phase": "night", "currentDay": {"gte": 7}},
+      "set_state": {"phase": "day"},
+      "emit_events": []
+    }
+  ],
+  "frame_policy": {
+    "break_priority_event": "EVT_DEBATE_EXPOSED",
+    "suppressed_on_break": []
+  },
+  "notes": {
+    "determinism": "所有事件与状态变化仅由输入动作顺序推导，无随机与时间来源。",
+    "submittedEvidence": "已呈递证物记录保存在共享状态 submittedEvidence 中，存读档随共享状态整体还原，保证 ST_COURT_SUSPICION 与证物集合一致。"
+  }
+}

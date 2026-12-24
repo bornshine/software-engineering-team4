@@ -1,0 +1,15 @@
+{
+  "name": "xiyou-causal-record",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node tools/build_check.mjs",
+    "test": "node tools/run_smoke_tests.mjs",
+    "replay": "node tools/scenario_replay.mjs",
+    "perf": "node tools/perf_probe.mjs",
+    "saveload-check": "node tools/save_load_check.mjs",
+    "preview": "node tools/render_preview.mjs",
+    "start": "node tools/serve.mjs"
+  }
+}

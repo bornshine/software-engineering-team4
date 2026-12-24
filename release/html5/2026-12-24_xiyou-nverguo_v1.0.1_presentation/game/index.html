@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>西行因果录</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <main id="app">
+    <canvas id="game-canvas" width="1280" height="720"></canvas>
+    <div id="hud">
+      <button data-testid="game-start" type="button">开始</button>
+      <button data-action="evidence" type="button" disabled>呈递证物 E（疑心-15，剩 2 件）</button>
+      <button data-action="conceal" type="button" disabled>伪装隐瞒 C（疑心-10，诅咒+1）</button>
+      <button data-action="sample" type="button" disabled>落胎泉取样 S（夜间，锁咒，疑心+10）</button>
+      <button data-action="advance" type="button" disabled>推进昼夜 Enter（次日疑心+5）</button>
+      <button data-action="sound" type="button">声音：关</button>
+      <output data-testid="game-state" data-game-state="ready"></output>
+    </div>
+  </main>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

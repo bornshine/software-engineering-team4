@@ -1,0 +1,56 @@
+items:
+- asset_id: aud-002_01_calm_guqin_loop
+  req_id: AUD-002
+  file: game/assets/audio/aud-002/aud-002_01.wav
+  kind: bgm_layer
+  duration_sec: 4.0
+  loop: true
+  gain_db: -12
+  binds:
+    state_range:
+      state_id: ST_COURT_SUSPICION
+      min: 0
+      max: 100
+  intent: 常态平静轨，极简古琴与箫的 4 秒无缝循环切片，BPM=60（每切片 4 拍），疑心 0-100 全程存在作为底轨；当疑心升至 >=60 时本轨以约
+    1.5 秒等功率交叉淡出至 -18dB，与紧绷轨同 BPM 对齐淡入淡出，保证平滑无节拍错位；EVT_DEBATE_EXPOSED 触发时本轨在 150ms
+    内骤降至 -40dB 以下，为惊堂警示留出清晰度（响度层级第二层）。
+- asset_id: aud-002_02_tense_strings_loop
+  req_id: AUD-002
+  file: game/assets/audio/aud-002/aud-002_02.wav
+  kind: bgm_layer
+  duration_sec: 4.0
+  loop: true
+  gain_db: -14
+  binds:
+    state_range:
+      state_id: ST_COURT_SUSPICION
+      min: 60
+      max: 100
+  intent: 紧绷弦音叠层，与常态轨同 BPM=60、同 4 秒循环长度、同相位起点，故可等功率交叉淡入淡出；疑心从 60 升至 100 时叠层音量由 -24dB
+    线性升至 -12dB，且弦音中心频率随疑心值从 220Hz 线性滑升至 330Hz，制造持续紧绷感；疑心跌破 60 时 1.5 秒平滑淡出；EVT_DEBATE_EXPOSED
+    触发时与常态轨一起在 150ms 内被压低至 -40dB 以下。
+- asset_id: aud-002_03_exposed_gavel_hit
+  req_id: AUD-002
+  file: game/assets/audio/aud-002/aud-002_03.wav
+  kind: sfx
+  duration_sec: 1.5
+  gain_db: 0
+  binds:
+    event_trigger:
+      event_id: EVT_DEBATE_EXPOSED
+  intent: 惊堂木与石磬重击警示 SFX，绑定 EVT_DEBATE_EXPOSED，响度层级第一层（最清晰）；起音 10ms 内达峰值以配合 BGM 在
+    150ms 内的骤降压低，首击后约 0.5 秒处附一次较轻的磬音衰减收尾，全程克制无交响铜管。
+- asset_id: aud-002_04_court_wind_amb
+  req_id: AUD-002
+  file: game/assets/audio/aud-002/aud-002_04.wav
+  kind: ambience
+  duration_sec: 6.0
+  loop: true
+  gain_db: -26
+  binds:
+    state_range:
+      state_id: ST_COURT_SUSPICION
+      min: 0
+      max: 1
+  intent: 殿堂微风的 6 秒无缝循环环境底噪，绑定疑心低值区间 [0,1] 表示朝议常态起始即存在；中心频率在 45-55Hz 间约 8 秒正弦漂移以模拟殿堂风声起伏，疑心升高时仍保持
+    -26dB 微弱底噪不喧宾夺主，EVT_DEBATE_EXPOSED 触发时随 BGM 一并在 150ms 内压低。

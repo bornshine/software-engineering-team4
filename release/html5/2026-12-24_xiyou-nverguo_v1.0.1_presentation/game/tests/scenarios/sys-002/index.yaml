@@ -1,0 +1,183 @@
+schema_version: scenario_bundle/v2
+req_id: SYS-002
+spec_version: v1.0.0
+policy_version: scenario-policy/v1
+fingerprint: bf8c3c0ca0ec60c6840172b3ab14be74d92198dd52cbbf2da7937b14d2462d6e
+coverage:
+  req_id: SYS-002
+  policy_version: scenario-policy/v1
+  status: complete
+  requirements:
+    policy_version: scenario-policy/v1
+    ac_ids:
+    - SYS-002-AC1
+    - SYS-002-AC2
+    positive_required: true
+    negative_required: true
+    boundary_required: true
+    state_bounds:
+      ST_COURT_SUSPICION:
+      - 0
+      - 100
+    phase_required: true
+    phase_input_ids:
+    - IN_ADVANCE_PHASE_SWITCH_PHASE
+    required_days: 7
+    settlement_required: true
+    save_load_required: true
+  covered:
+    ac_ids:
+    - SYS-002-AC1
+    - SYS-002-AC2
+    positive: true
+    negative: true
+    boundary_low:
+    - ST_COURT_SUSPICION
+    boundary_high:
+    - ST_COURT_SUSPICION
+    max_phase_actions: 7
+    settlement: true
+    save_load: true
+  tautology_risks: []
+  gaps: []
+revision_note: ''
+scenarios:
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S01
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC1
+  initial_state:
+    ST_COURT_SUSPICION: 10
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: valid_proof
+  - frame: 2
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: bad_forged
+  - frame: 3
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: bad_forged
+  - frame: 4
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: bad_forged
+  - frame: 5
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: bad_forged
+  expect:
+    final_state:
+      ST_COURT_SUSPICION: 100
+    events_include:
+    - EVT_DEBATE_EXPOSED
+    events_exclude: []
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S02
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC2
+  initial_state:
+    ST_COURT_SUSPICION: 20
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: bad_forged
+  - frame: 2
+    actions:
+    - op: save
+      slot: slot_a
+  - frame: 3
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: bad_forged
+  - frame: 4
+    actions:
+    - op: load
+      slot: slot_a
+  expect:
+    final_state:
+      ST_COURT_SUSPICION: 45
+    events_include: []
+    events_exclude:
+    - EVT_DEBATE_EXPOSED
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S03
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC1
+  initial_state:
+    ST_COURT_SUSPICION: 10
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: valid_proof
+  expect:
+    final_state:
+      ST_COURT_SUSPICION: 0
+    events_include: []
+    events_exclude:
+    - EVT_DEBATE_EXPOSED
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S04
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC1
+  initial_state:
+    ST_COURT_SUSPICION: 90
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: bad_forged
+  expect:
+    final_state:
+      ST_COURT_SUSPICION: 100
+    events_include:
+    - EVT_DEBATE_EXPOSED
+    events_exclude: []
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S05
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC1
+  initial_state:
+    ST_COURT_SUSPICION: 20
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_ADVANCE_PHASE_SWITCH_PHASE
+  - frame: 2
+    actions:
+    - input: IN_ADVANCE_PHASE_SWITCH_PHASE
+  - frame: 3
+    actions:
+    - input: IN_ADVANCE_PHASE_SWITCH_PHASE
+  - frame: 4
+    actions:
+    - input: IN_ADVANCE_PHASE_SWITCH_PHASE
+  - frame: 5
+    actions:
+    - input: IN_ADVANCE_PHASE_SWITCH_PHASE
+  - frame: 6
+    actions:
+    - input: IN_ADVANCE_PHASE_SWITCH_PHASE
+  - frame: 7
+    actions:
+    - input: IN_ADVANCE_PHASE_SWITCH_PHASE
+  - frame: 8
+    actions:
+    - input: IN_SUBMIT_EVIDENCE_SUBMIT
+      mode: valid_proof
+  expect:
+    final_state:
+      ST_COURT_SUSPICION: 5
+    events_include: []
+    events_exclude:
+    - EVT_DEBATE_EXPOSED
