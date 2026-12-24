@@ -1,0 +1,22 @@
+{
+  "role": "ROLE_QA_INTEG",
+  "mode": "api",
+  "provider": "magpie",
+  "runtime": "api",
+  "model": "auto/qwen3.8-max",
+  "api_base": "http://127.0.0.1:3425/v1",
+  "api_key_env": "MAGPIE_API_KEY",
+  "api_key": "",
+  "stream": false,
+  "vision": true,
+  "timeout_sec": 180,
+  "max_attempts": 2,
+  "max_tokens": 24576,
+  "fallback_model": "auto/glm-5.4",
+  "api_backoff": {
+    "max_retries": 3,
+    "base_sec": 2.0
+  },
+  "force_mock": false,
+  "pool_mode": "live"
+}

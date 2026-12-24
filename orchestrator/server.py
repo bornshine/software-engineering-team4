@@ -413,15 +413,17 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, engine.get_seam_receipts(m.group(1)))
                 return
 
-            m = re.fullmatch(r"/api/projects/([^/]+)/ccrs", path)
-            if m:
-                self._send_json(200, engine.get_ccrs(m.group(1)))
-                return
-
             m = re.fullmatch(r"/api/projects/([^/]+)/handoff-contract", path)
             requests = re.fullmatch(r"/api/projects/([^/]+)/execution/criteria-change-requests", path)
             if requests:
-                self._send_json(200, {"requests": engine.criteria_change_requests(requests.group(1))})
+                pid = requests.group(1)
+                payload: Dict[str, Any] = {"requests": engine.criteria_change_requests(pid)}
+                summary_fn = getattr(engine, "get_criteria_change_governance_summary", None)
+                if callable(summary_fn):
+                    extra = summary_fn(pid)
+                    if isinstance(extra, dict):
+                        payload.update(extra)
+                self._send_json(200, payload)
                 return
             if m:
                 self._send_json(200, engine.get_execution_handoff_contract(m.group(1)))
@@ -616,28 +618,6 @@ class OrchestratorRequestHandler(BaseHTTPRequestHandler):
                         m.group(1),
                         actor=str(body.get("actor") or "human_director"),
                         note=str(body.get("note") or ""),
-                    ),
-                )
-                return
-
-            m = re.fullmatch(r"/api/projects/([^/]+)/ccrs", path)
-            if m:
-                self._send_json(200, engine.submit_project_ccr(m.group(1), body))
-                return
-
-            m = re.fullmatch(r"/api/projects/([^/]+)/ccrs/([^/]+)/decision", path)
-            if m:
-                self._send_json(200, engine.decide_project_ccr(m.group(1), m.group(2), body))
-                return
-
-            m = re.fullmatch(r"/api/projects/([^/]+)/acceptance-contract/changes/([^/]+)/revoke", path)
-            if m:
-                self._send_json(
-                    200,
-                    engine.revoke_project_contract_adjustment(
-                        m.group(1),
-                        m.group(2),
-                        actor=str(body.get("actor") or "human_director"),
                     ),
                 )
                 return

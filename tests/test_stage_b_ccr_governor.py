@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -151,24 +152,17 @@ class _FakeBEngine:
         self.state: dict = {}
         self.contract = contract
 
-    def get_ccrs(self, pid: str):
-        return {"project_id": pid, "ccrs": list((self.state.get("ccr_governance") or {}).get("ccrs", {}).values())}
+    def criteria_change_requests(self, pid: str):
+        return {}
 
-    def submit_project_ccr(self, pid: str, payload: dict):
-        ccr = CriteriaChangeRequest(project_id=pid, spec_version="v1.0.0", **payload)
-        return submit_ccr(self.state, self.contract, ccr, raw_policy={"enabled": False, "shadow_mode": True})
+    def get_criteria_change_governance_summary(self, pid: str):
+        from orchestrator.acceptance_governor import build_fidelity_summary
 
-    def decide_project_ccr(self, pid: str, ccr_id: str, payload: dict):
-        self.contract, dec, adj = decide_ccr(
-            self.state, self.contract, ccr_id, approve=bool(payload.get("approve", False)),
-            actor=str(payload.get("actor") or "human_director"),
-            new_threshold=payload.get("new_threshold"),
-        )
-        return {"decision": dec.model_dump(mode="json"), "adjustment": adj.model_dump(mode="json") if adj else None}
-
-    def revoke_project_contract_adjustment(self, pid: str, change_id: str, *, actor: str = "human_director"):
-        self.contract, adj = revoke_adjustment(self.state, self.contract, change_id, actor=actor)
-        return {"adjustment": adj, "contract_revision": self.contract.contract_revision}
+        return {
+            "fidelity_summary": build_fidelity_summary(self.state, raw_policy={"enabled": False, "shadow_mode": True}),
+            "change_log": [],
+            "acceptance_contract_revision": self.contract.contract_revision,
+        }
 
 
 class TestStageBCCRGovernor(unittest.TestCase):
@@ -324,6 +318,7 @@ class TestStageBCCRGovernor(unittest.TestCase):
         )
 
     def test_stage_b_http_routes(self):
+        """Parallel /ccrs routes stay removed (404); canonical CCR route serves fidelity_summary."""
         contract, _ = _make_b_contract()
         eng = _FakeBEngine(contract)
         with TemporaryDirectory() as td:
@@ -333,41 +328,31 @@ class TestStageBCCRGovernor(unittest.TestCase):
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
-                req_sub = urllib.request.Request(
-                    f"{base}/api/projects/demo-b/ccrs",
-                    data=json.dumps({
-                        "ccr_id": "CCR-HTTP-1",
-                        "scope_id": "SYS-001",
-                        "clause_id": "CL-SYS-001-AC2",
-                        "change_type": "IN_ENVELOPE_TARGET",
-                        "reason": "http test",
-                        "proposed_threshold": 100.0,
-                    }).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req_sub, timeout=5) as r:
-                    self.assertEqual(json.loads(r.read())["locked_scope"], "SYS-001")
-                with urllib.request.urlopen(f"{base}/api/projects/demo-b/ccrs", timeout=5) as r:
-                    self.assertEqual(len(json.loads(r.read())["ccrs"]), 1)
-                req_dec = urllib.request.Request(
-                    f"{base}/api/projects/demo-b/ccrs/CCR-HTTP-1/decision",
-                    data=json.dumps({"approve": True, "actor": "director", "new_threshold": 100.0}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req_dec, timeout=5) as r:
-                    dec_data = json.loads(r.read())
-                    self.assertEqual(dec_data["decision"]["outcome"], "HUMAN_APPROVED")
-                    cid = dec_data["adjustment"]["change_id"]
-                req_rev = urllib.request.Request(
-                    f"{base}/api/projects/demo-b/acceptance-contract/changes/{cid}/revoke",
-                    data=json.dumps({"actor": "director"}).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(req_rev, timeout=5) as r:
-                    self.assertTrue(json.loads(r.read())["adjustment"]["revoked"])
+                # All 4 legacy parallel routes must return 404 (anti-regression lock).
+                for method, path, body in (
+                    ("GET", "/api/projects/demo-b/ccrs", None),
+                    ("POST", "/api/projects/demo-b/ccrs", {"scope_id": "SYS-001", "clause_id": "CL-SYS-001-AC2", "change_type": "CLARIFY", "reason": "removed"}),
+                    ("POST", "/api/projects/demo-b/ccrs/CCR-HTTP-1/decision", {"approve": True, "actor": "director"}),
+                    ("POST", "/api/projects/demo-b/acceptance-contract/changes/c1/revoke", {"actor": "director"}),
+                ):
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    headers = {"Content-Type": "application/json"} if data is not None else {}
+                    req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(ctx.exception.code, 404, f"{method} {path} should be removed (404)")
+                    ctx.exception.close()
+
+                # Canonical unified CCR endpoint must return 200 with requests + fidelity_summary + change_log.
+                with urllib.request.urlopen(f"{base}/api/projects/demo-b/execution/criteria-change-requests", timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    payload = json.loads(r.read())
+                    self.assertIn("requests", payload)
+                    self.assertIn("fidelity_summary", payload)
+                    self.assertIn("change_log", payload)
+                    self.assertEqual(payload["acceptance_contract_revision"], contract.contract_revision)
+                    self.assertIn("pending_requests", payload["fidelity_summary"])
+                    self.assertIn("shadow_exit_gate", payload["fidelity_summary"])
             finally:
                 server.shutdown()
                 server.server_close()

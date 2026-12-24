@@ -157,7 +157,9 @@ class TestIntegratedFeatures(unittest.TestCase):
             orch_keys = {row["key"] for row in by_layer["orchestrator"]}
             self.assertIn("orch::ROLE_QA_INTEG", orch_keys)
             self.assertIn("orch::ROLE_DAG_ARCHITECT", orch_keys)
-            self.assertEqual(len(by_layer["execution"]), 10)
+            self.assertEqual(len(by_layer["execution"]), 11)
+            exec_keys = {row["key"] for row in by_layer["execution"]}
+            self.assertIn("exec::total_qa", exec_keys)
             # 每个工作 Agent 都有基于本地模型的 Top-3 推荐及推荐理由
             for row in live_snap["all_routing"]:
                 self.assertGreaterEqual(len(row["recommendations"]), 3)

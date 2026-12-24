@@ -2991,131 +2991,30 @@ class OrchestratorEngine:
 
         return migrate_project_v2_to_v3(self, project_id, actor=actor, note=note)
 
-    def get_ccrs(self, project_id: str) -> Dict[str, Any]:
-        """Stage B: list CCRs, decisions, adjustments, shadow exit gate & locked scopes."""
-        from .acceptance_governor import _ensure_gov_state, build_fidelity_summary
+    def get_criteria_change_governance_summary(self, project_id: str) -> Dict[str, Any]:
+        """Single authoritative CCR fidelity summary & published contract change_log."""
+        from .acceptance_governor import build_fidelity_summary
 
         with self._lock:
             session = self._load_session(project_id)
             bundle = self._get_bundle(session)
             state = self._load_e1_e8_state(session, bundle)
-            gov = _ensure_gov_state(state)
             gov_cfg = self._acceptance_governance_config()
+            published = (state.get("plan") or {}).get("published_plan") or {}
+            pub_contract = ((published.get("acceptance") or {}).get("acceptance_basis") or {}).get("acceptance_contract")
+            raw_log = pub_contract.get("change_log") if isinstance(pub_contract, dict) else None
+            change_log = list(raw_log) if isinstance(raw_log, list) else (list(raw_log.values()) if isinstance(raw_log, dict) else [])
+            revision = None
+            if isinstance(pub_contract, dict):
+                revision = pub_contract.get("revision") if pub_contract.get("revision") is not None else pub_contract.get("contract_revision")
+            if revision is None:
+                compiled = state.get("seam_acceptance_contract") or state.get("acceptance_contract")
+                if isinstance(compiled, dict):
+                    revision = compiled.get("contract_revision")
             return {
-                "project_id": project_id,
-                "ccrs": list((gov.get("ccrs") or {}).values()),
-                "decisions": dict(gov.get("decisions") or {}),
-                "adjustments": list(gov.get("adjustments") or []),
-                "locked_scopes": dict(gov.get("locked_scopes") or {}),
                 "fidelity_summary": build_fidelity_summary(state, raw_policy=gov_cfg.get("envelope_policy")),
-            }
-
-    def submit_project_ccr(self, project_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Stage B: submit a CCR into ``AWAITING_CCR_DECISION`` (shadow recommendation only)."""
-        from se_contracts.seam_governance import CriteriaChangeRequest
-        from se_contracts.check_registry import get_registered_numeric_probes
-        from .acceptance_governor import submit_ccr
-
-        with self._lock:
-            session = self._load_session(project_id)
-            bundle = self._get_bundle(session)
-            state = self._load_e1_e8_state(session, bundle)
-            contract = self._load_acceptance_contract(state)
-            if contract is None:
-                contract = compile_acceptance_contract(
-                    session,
-                    bundle,
-                    (state.get("plan") or {}).get("groups") or {},
-                    architecture=self._get_architecture(project_id, session.spec_version),
-                    registered_numeric_probes=get_registered_numeric_probes(),
-                )
-                contract_dump = contract.model_dump(mode="json")
-                state["seam_acceptance_contract"] = contract_dump
-                state["acceptance_contract"] = contract_dump
-            ccr_data = dict(payload or {})
-            ccr_data.setdefault("project_id", project_id)
-            ccr_data.setdefault("spec_version", session.spec_version)
-            ccr_data.setdefault("ccr_id", f"CCR-{len((state.get('ccr_governance') or {}).get('ccrs') or {}) + 1:03d}")
-            ccr = CriteriaChangeRequest.model_validate(ccr_data)
-            gov_cfg = self._acceptance_governance_config()
-            res = submit_ccr(state, contract, ccr, raw_policy=gov_cfg.get("envelope_policy"))
-            self._save_e1_e8_state(project_id, state)
-            self._emit(session, "CCR_SUBMITTED", payload={"ccr_id": ccr.ccr_id, "scope_id": ccr.scope_id, "clause_id": ccr.clause_id})
-            self.store.save_session(session)
-            return res
-
-    def decide_project_ccr(self, project_id: str, ccr_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Stage B: decide a pending CCR (human or B3-gated auto policy)."""
-        from .acceptance_governor import _ensure_gov_state, decide_ccr, evaluate_shadow_mode_exit_gate
-
-        with self._lock:
-            session = self._load_session(project_id)
-            bundle = self._get_bundle(session)
-            state = self._load_e1_e8_state(session, bundle)
-            contract = self._load_acceptance_contract(state)
-            if contract is None:
-                raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_MISSING", "项目缺少 acceptance_contract/v1。")
-            gov_cfg = self._acceptance_governance_config()
-            gov_state = _ensure_gov_state(state)
-            exit_gate = evaluate_shadow_mode_exit_gate(
-                gov_state.get("shadow_records") or [],
-                incident_count=int(gov_state.get("incident_count", 0) or 0),
-                owner_signoff=gov_state.get("b3_owner_signoff")
-                or (gov_cfg.get("envelope_policy") or {}).get("b3_owner_signoff"),
-            )
-            try:
-                updated, decision, adj = decide_ccr(
-                    state,
-                    contract,
-                    ccr_id,
-                    approve=bool(payload.get("approve", False)),
-                    actor=str(payload.get("actor") or "human_director"),
-                    reason=str(payload.get("reason") or ""),
-                    new_threshold=payload.get("new_threshold"),
-                    use_auto_policy=bool(payload.get("use_auto_policy", False)),
-                    raw_policy=gov_cfg.get("envelope_policy"),
-                    b3_exit_gate_passed=bool(exit_gate.get("passed", False)),
-                )
-            except KeyError as exc:
-                raise OrchestratorError("ERR_CCR_NOT_FOUND", str(exc)) from exc
-            except ValueError as exc:
-                raise OrchestratorError("ERR_CCR_INVALID_STATE", str(exc)) from exc
-            contract_dump = updated.model_dump(mode="json")
-            state["seam_acceptance_contract"] = contract_dump
-            state["acceptance_contract"] = contract_dump
-            self._save_e1_e8_state(project_id, state)
-            self._emit(session, "CCR_DECIDED", payload=decision.model_dump(mode="json"))
-            self.store.save_session(session)
-            return {
-                "decision": decision.model_dump(mode="json"),
-                "adjustment": adj.model_dump(mode="json") if adj else None,
-                "contract_revision": updated.contract_revision,
-            }
-
-    def revoke_project_contract_adjustment(self, project_id: str, change_id: str, *, actor: str = "human_director") -> Dict[str, Any]:
-        """Stage B: one-click human revoke of a contract adjustment."""
-        from .acceptance_governor import revoke_adjustment
-
-        with self._lock:
-            session = self._load_session(project_id)
-            bundle = self._get_bundle(session)
-            state = self._load_e1_e8_state(session, bundle)
-            contract = self._load_acceptance_contract(state)
-            if contract is None:
-                raise OrchestratorError("ERR_ACCEPTANCE_CONTRACT_MISSING", "项目缺少 acceptance_contract/v1。")
-            try:
-                updated, adj = revoke_adjustment(state, contract, change_id, actor=actor)
-            except KeyError as exc:
-                raise OrchestratorError("ERR_ADJUSTMENT_NOT_FOUND", str(exc)) from exc
-            contract_dump = updated.model_dump(mode="json")
-            state["seam_acceptance_contract"] = contract_dump
-            state["acceptance_contract"] = contract_dump
-            self._save_e1_e8_state(project_id, state)
-            self._emit(session, "CONTRACT_ADJUSTMENT_REVOKED", payload={"change_id": change_id, "actor": actor, "contract_revision": updated.contract_revision})
-            self.store.save_session(session)
-            return {
-                "adjustment": adj,
-                "contract_revision": updated.contract_revision,
+                "change_log": change_log,
+                "acceptance_contract_revision": revision,
             }
 
     @staticmethod

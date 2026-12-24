@@ -12,6 +12,12 @@ Implements ``docs/12_21_l2_acceptance_governance_and_integration_escalation.md``
 - ``submit_ccr`` / ``decide_ccr`` / ``revoke_adjustment`` / ``build_fidelity_summary``
   manage ``AWAITING_CCR_DECISION`` locking, contract revision bumping, old basis
   invalidation, and one-click human rollback.
+
+Note (2026-12-24 Stage-1 consolidation):
+  Parallel HTTP routes under ``/api/projects/<id>/ccrs`` and
+  ``/acceptance-contract/changes/<id>/revoke`` have been removed. All HTTP CCR
+  operations are unified under ``/api/projects/<id>/execution/criteria-change-requests``.
+  This module remains the pure envelope/shadow/exit-gate evaluation library.
 """
 
 from __future__ import annotations
@@ -638,17 +644,56 @@ def revoke_adjustment(
 
 
 def build_fidelity_summary(e1_state: Dict[str, Any], *, raw_policy: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Build acceptance fidelity & quota usage summary for G4 / QA_FINAL_REPORT."""
+    """Build acceptance fidelity & quota usage summary for G4 / QA_FINAL_REPORT.
+
+    Reads the single authoritative ``criteria_change_requests`` ledger and published
+    ``acceptance_contract.change_log`` alongside any legacy envelope helper state.
+    """
     gov = _ensure_gov_state(e1_state)
     policy = normalize_envelope_policy(raw_policy)
     adjustments = list(gov.get("adjustments") or [])
     active_auto = [a for a in adjustments if a.get("auto_approver") and not a.get("revoked")]
     active_human = [a for a in adjustments if not a.get("auto_approver") and not a.get("revoked")]
     revoked = [a for a in adjustments if a.get("revoked")]
+
+    auth_reqs = e1_state.get("criteria_change_requests")
+    auth_values = [v for v in auth_reqs.values() if isinstance(v, dict)] if isinstance(auth_reqs, dict) else []
+    pending_requests = sum(
+        1 for v in auth_values if str(v.get("status") or "") in ("AWAITING_DECISION", "APPROVED_PENDING_SCENARIO_G2")
+    )
+    approved_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "APPROVED")
+    auto_approved_requests = sum(
+        1
+        for v in auth_values
+        if str(v.get("status") or "") == "APPROVED"
+        and (
+            str(v.get("approval_mode") or "").lower() == "auto"
+            or bool(v.get("auto_approver"))
+            or str((v.get("decision") or {}).get("approval_mode") or "").lower() == "auto"
+            or bool((v.get("decision") or {}).get("auto_approver"))
+        )
+    )
+    withdrawn_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "WITHDRAWN")
+    rejected_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "REJECTED")
+    resolved_requests = sum(1 for v in auth_values if str(v.get("status") or "") == "RESOLVED")
+
+    published = ((e1_state.get("plan") or {}).get("published_plan") or {})
+    pub_contract = ((published.get("acceptance") or {}).get("acceptance_basis") or {}).get("acceptance_contract")
+    raw_change_log = pub_contract.get("change_log") if isinstance(pub_contract, dict) else None
+    change_log_count = len(raw_change_log) if isinstance(raw_change_log, (list, dict)) else 0
+
     return {
         "policy_id": policy["policy_id"],
         "shadow_mode": bool(policy["shadow_mode"]),
         "envelope_enabled": bool(policy["enabled"]),
+        "total_requests": len(auth_values),
+        "pending_requests": pending_requests,
+        "approved_requests": approved_requests,
+        "auto_approved_requests": auto_approved_requests,
+        "withdrawn_requests": withdrawn_requests,
+        "rejected_requests": rejected_requests,
+        "resolved_requests": resolved_requests,
+        "change_log_count": change_log_count,
         "project_auto_adjustments_used": int(gov.get("project_auto_adjustments_used", 0) or 0),
         "max_project_auto_adjustments": int(policy["max_project_auto_adjustments"]),
         "active_auto_adjustments": len(active_auto),

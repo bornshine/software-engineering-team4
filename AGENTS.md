@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-24（里程碑 `0.0.1`：整合 `origin/new-SE@45223fe` 全三层 UI 与 L2 两轮审计修复，规范仓库目录 `docs/reports/`、`release/`、`herme/`，确立 §4.1–§4.5 防膨胀规矩、成员只读测试权限边界与 5 步提测 SOP）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-24（阶段 1 `osjkasi` L2 减法收口：已统一两套平行 CCR 路由与治理 UI 至单一入口 `/api/projects/<id>/execution/criteria-change-requests` 并补齐 `withdraw`/`review` 交互；基于 `0.0.1` / `origin/new-SE@12e0d73`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -109,7 +109,15 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 - **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
 审计记 `auto_approver`，不得冒充人工。
 
-## 3. 当前状态（2026-12-23）
+## 3. 当前状态（2026-12-24）
+
+- **阶段 1 L2 减法收口：双 CCR 平行路由与治理 UI 统一 + 自包含测试修复（2026-12-24，基于 `0353dd2`）**：
+  - 删除 `orchestrator/server.py` 与 `orchestrator/engine.py` 中 4 条平行 Stage B CCR 路由与门面方法（`GET/POST /ccrs`、`POST /ccrs/<id>/decision`、`POST /acceptance-contract/changes/<id>/revoke` 及 `get_ccrs`/`submit_project_ccr`/`decide_project_ccr`/`revoke_project_contract_adjustment`），净减 109 行；
+  - 统一收口至权威入口 `GET /api/projects/<id>/execution/criteria-change-requests`（附加 `fidelity_summary`、`change_log`、`acceptance_contract_revision`）与既有 `adjudicate`/`reject`/`withdraw`/`review` 4 条动作路由；`orchestrator/acceptance_governor.py` 保留为纯包络/影子评估工具库，且 `build_fidelity_summary` 改读单一权威 `criteria_change_requests` 与 `acceptance_contract.change_log`；
+  - `frontend/app.js`（`?v=7.0.1`）合并两张 CCR 卡片为单一「验收标准变更请求（CCR）与包络治理」卡片，删除 `ccrsData`/`decideStageBCcr`/`submitNewStageBCcr`/`revokeContractAdjustment`，修正 `withdraw` 仅在已生效 `APPROVED` 条目显示，补齐 `review` 证据表单与 `expected_plan_sha256`/`expected_acceptance_basis_sha256`；
+  - 同步修复两项 L0 既有红：`tests/test_integrated_features.py` 执行角色数断言由 `10` 更新为 `11` 并校验 `exec::total_qa`；`tests/test_model_pool.py` 改读无凭据受控快照 `fixtures/config/l1_runtime_settings_live.json` 与 `fixtures/config/l2_qa_settings_live.json`（与 `l3_roster_live.json` 同口径，满足 §4.1 自包含要求）；
+  - 验证：`py_compile` + `node --check` + 秘钥扫描通过；`node tests/ui_truth_frontend.test.mjs`、`node tests/test_arch_viz_frontend.mjs`（641 checks）、无头 DOM（63 checks）通过；定向 L0 回归 9 模块 **67/67 OK（63.750s）**；修复后 4 模块 **59/59 OK（29.369s）**（含 `test_integrated_features` 4/4、`test_model_pool` 45/45、`test_stage_b_ccr_governor` 5/5、`test_ui_bridge_and_projections` 5/5）；全量门禁 `python tools/test_gate.py full --jobs 8`（修复上述两项测试前实跑）**129 模块 / 122 通过 / 7 失败**（余 5 项均为 Windows 沙箱限制，非代码回归）。
+  - 未动共享双签层 `se_contracts/`、`se_llm/` 及其他负责人源码目录（`deliberation/`、`execution_plane/`、`plugins/`、`tools/`、`herme/`、`release/`）。
 
 - **全三层与 Studio UI 升级及跨层桥接补齐（2026-12-23，本地单测/无头 DOM/Mock HTTP 探针证据，非真实 API / 非真机浏览器目视）**：
   - 范围：
@@ -318,8 +326,7 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **提交说明三段**：逐项列；未到项；当前卡点与下一步。
 只推已验证的改动，半成品留本地并在说明中标注。
 - **密钥**：只经环境变量注入，绝不进仓库、日志、提交说明。
-⚠️ 已知问题：`orchestrator_runtime.yaml` 含明文 `api_key` 字段随仓库分发，
-待轮换并迁移到 `api_key_env`；在修复前不要再往任何配置文件里写明文密钥。
+⚠️ 已知问题：`orchestrator_runtime.yaml` 当前 `api_key` 已清空为 `""`（走 `api_key_env: "MAGPIE_API_KEY"`），但历史提交曾含明文密钥，仍待负责人完成密钥轮换；不要再往任何配置文件里写明文密钥。
 - **不绕过**：不改数据库、不锁场景、不降验收标准来维持全绿；
 碰到问题修问题，重大架构/验收标准变更先报负责人。
 - **证据口径**：汇报区分 mock/桩证据与真实 API 证据；
@@ -327,7 +334,7 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 
 ### 4.1 反膨胀与防踩坑硬规矩（AI 与成员强制遵守）
 
-- **严禁“零冲突并存”造第二套轮子**：新增契约、CCR、审批、迁移、校验或 HTTP 路由前，必须先全仓检索是否已有同类实现；**只允许改造/合并进既有单一实现，禁止起新字段名或新路由并行共存**（历史教训：12-21 同日落地两套 CCR/验收契约导致 G2 重发布丢字段 fail-open；现有两套 CCR 路由待阶段 1 由 `osjkasi` 联动 `frontend/app.js` 统一收口）。
+- **严禁“零冲突并存”造第二套轮子**：新增契约、CCR、审批、迁移、校验或 HTTP 路由前，必须先全仓检索是否已有同类实现；**只允许改造/合并进既有单一实现，禁止起新字段名或新路由并行共存**（历史教训：12-21 同日落地两套 CCR/验收契约导致 G2 重发布丢字段 fail-open；2026-12-24 阶段 1 `osjkasi` 已完成两套 CCR 路由与 `frontend/app.js` 统一收口）。
 - **严禁无 Git 历史快照覆盖与巨型提交**：所有合入必须基于 `origin/new-SE` 增量提交，禁止把脱离 Git 元数据的整文件“重构覆盖版”直接推主线覆盖他人修复；单次提交/PR 尽量控制在 **≤800 行有效代码**，大改动必须拆小 PR 逐批合入。
 - **禁止“正则反驳 LLM”与通用层游戏硬编码**：可确定性判定的条款（回放、符号、入口、数值范围）必须由确定性门前置判死并标明事实，**禁止再往 `se_contracts/level2_qa.py` 追加中文措辞正则去和 LLM 吵架**；严禁往 `orchestrator/`、`execution_plane/`、`se_contracts/` 写死单个游戏的状态名、推进量或题材特判。
 - **克制巨石膨胀与摘要互锁**：`execution_plane/service.py`、`orchestrator/engine.py`、`se_contracts/scenario_runner.py` 已严重巨石化，严禁继续往单文件成百上千行堆砌，新逻辑先拆独立模块；**新增 `*_sha256` / `*_digest` / `*_generation` 硬阻断门必须先论证必要性**——仅「最终发布树、批准场景、必做组集合」作为不可变发布硬门，批次标签、临时运行参数、重启配置等过程态严禁与不可变摘要互锁。

@@ -123,8 +123,8 @@ let sseRefreshTimer = null;
 let autoRunBusy = false;
 let acceptanceContractData = null;
 let seamReceiptsData = null;
-let ccrsData = null;
 let l3CriteriaRequestsData = null;
+let l3CriteriaMetaData = null;
 let runtimeStatusData = null;
 let descopingData = null;
 let pendingScenarioApproval = null;
@@ -421,10 +421,9 @@ async function refreshSession() {
   if (reqPid !== currentProjectId) return;
   // 非阻塞并行拉取契约/接缝/CCR/减重/运行态只读视图，兼容旧后端与单测桩
   const encPid = encodeURIComponent(reqPid);
-  const [acRes, srRes, ccrRes, l3CcrRes, rtRes, descRes] = await Promise.all([
+  const [acRes, srRes, l3CcrRes, rtRes, descRes] = await Promise.all([
     apiGet(`/api/projects/${encPid}/acceptance-contract`).catch(() => null),
     apiGet(`/api/projects/${encPid}/seam-receipts`).catch(() => null),
-    apiGet(`/api/projects/${encPid}/ccrs`).catch(() => null),
     apiGet(`/api/projects/${encPid}/execution/criteria-change-requests`).catch(() => null),
     apiGet(`/api/projects/${encPid}/runtime-status`).catch(() => null),
     apiGet(`/api/projects/${encPid}/descoping`).catch(() => null),
@@ -432,8 +431,8 @@ async function refreshSession() {
   if (reqPid !== currentProjectId) return;
   acceptanceContractData = acRes;
   seamReceiptsData = srRes;
-  ccrsData = ccrRes;
-  l3CriteriaRequestsData = l3CcrRes && typeof l3CcrRes === "object" ? (l3CcrRes.requests || {}) : null;
+  l3CriteriaMetaData = l3CcrRes && typeof l3CcrRes === "object" ? l3CcrRes : null;
+  l3CriteriaRequestsData = l3CriteriaMetaData ? (l3CriteriaMetaData.requests || {}) : null;
   runtimeStatusData = rtRes;
   descopingData = descRes;
   if (sseEvents.length === 0 && sessSeq > 0) {
@@ -593,11 +592,9 @@ function connectSSE(projectId) {
     "SEAM_RECEIPT_VERIFIED",
     "SEAM_RECEIPT_REJECTED",
     "SEAM_FAULT_DIAGNOSED",
-    "CCR_SUBMITTED",
-    "CCR_DECIDED",
-    "CONTRACT_ADJUSTMENT_REVOKED",
     "CRITERIA_CHANGE_RECEIVED",
     "CRITERIA_CHANGE_ADJUDICATED",
+    "CRITERIA_CHANGE_REVIEWED",
     "CRITERIA_CHANGE_REJECTED",
     "CRITERIA_CHANGE_WITHDRAWN",
     "CRITERIA_CHANGE_RESOLVED_BY_DELTA_RFC",
@@ -632,9 +629,6 @@ function hasPendingG2ScenarioApproval() {
 }
 
 function countGovernancePending() {
-  const ccrs = Array.isArray(ccrsData?.ccrs) ? ccrsData.ccrs : [];
-  const decisions = ccrsData?.decisions || {};
-  const pendingCcrs = ccrs.filter((c) => c && c.ccr_id && !decisions[c.ccr_id] && c.status !== "APPROVED" && c.status !== "REJECTED").length;
   const l3Reqs = Object.values(l3CriteriaRequestsData || {});
   const pendingL3Ccrs = l3Reqs.filter((r) => r && (r.status === "AWAITING_DECISION" || r.status === "APPROVED_PENDING_SCENARIO_G2")).length;
   const pendingDesc = Array.isArray(descopingData?.pending_proposals)
@@ -642,7 +636,7 @@ function countGovernancePending() {
     : Number(executionOverview?.descoping?.pending_count || 0);
   const seamMap = seamReceiptsData?.receipts || executionOverview?.seam_receipts || {};
   const failedSeams = Object.values(seamMap).filter((r) => r && ["FAILED", "FAIL"].includes(String(r.status || "").toUpperCase())).length;
-  return { pendingCcrs, pendingL3Ccrs, pendingDesc, failedSeams, total: pendingCcrs + pendingL3Ccrs + pendingDesc + failedSeams };
+  return { pendingL3Ccrs, pendingDesc, failedSeams, total: pendingL3Ccrs + pendingDesc + failedSeams };
 }
 
 function renderAll() {
@@ -718,7 +712,6 @@ function renderKpis() {
     waitingTasks.length
     + pendingProjectGates
     + (needScenarioApproval ? 1 : 0)
-    + govPending.pendingCcrs
     + govPending.pendingL3Ccrs
     + govPending.pendingDesc
     + legacyPending;
@@ -2507,12 +2500,10 @@ function renderGovernanceView() {
   const seamMap = seamReceiptsData?.receipts || executionOverview?.seam_receipts || {};
   const seamDiags = seamReceiptsData?.diagnoses || executionOverview?.seam_diagnoses || {};
   const seamEntries = Object.entries(seamMap);
-  const ccrs = Array.isArray(ccrsData?.ccrs) ? ccrsData.ccrs : [];
-  const ccrDecisions = ccrsData?.decisions || {};
-  const adjustments = Array.isArray(ccrsData?.adjustments) ? ccrsData.adjustments : [];
-  const lockedScopes = ccrsData?.locked_scopes || {};
-  const fidelity = ccrsData?.fidelity_summary || ac.fidelity_summary || {};
+  const fidelity = l3CriteriaMetaData?.fidelity_summary || ac.fidelity_summary || {};
   const exitGate = fidelity.shadow_exit_gate || fidelity.b3_exit_gate || {};
+  const lockedScopes = fidelity.locked_scopes || {};
+  const changeLog = Array.isArray(l3CriteriaMetaData?.change_log) ? l3CriteriaMetaData.change_log : [];
   const l3Ccrs = Object.entries(l3CriteriaRequestsData || {});
   const descState = descopingData?.state || {};
   const descProposals = Array.isArray(descState.proposals) ? descState.proposals : [];
@@ -2618,101 +2609,84 @@ function renderGovernanceView() {
       }
     </section>`;
 
-  // 3. Stage B CCR 治理、Shadow Mode / B3 退出闸门 & 一键撤回
+  // 3. 统一验收标准变更请求（CCR）与包络治理 + L1 裁决回填
   const shadowRecordsCount = Number(exitGate.sample_count ?? fidelity.shadow_sample_count ?? 0);
   const agreementPct = exitGate.agreement_rate != null ? `${Math.round(Number(exitGate.agreement_rate) * 100)}%` : "—";
   const falseRelaxPct = exitGate.false_relaxation_rate != null ? `${Math.round(Number(exitGate.false_relaxation_rate) * 100)}%` : "—";
   const lockedEntries = Object.entries(lockedScopes);
+  const crsList = sessionData.change_requests || [];
   const ccrHtml = `
     <section class="gov-card">
       <div class="gov-card-head">
         <div>
-          <h4>Stage B 验收标准变更（CCR）与 Shadow Mode 包络</h4>
-          <div class="gov-note">影子模式：<strong>${fidelity.shadow_mode === false ? "已开启自动包络" : "开启（仅建议，人工审批）"}</strong> · B3 退出闸门：${exitGate.passed ? "已达标" : "未达标"}（样本 ${shadowRecordsCount}/50 · 一致率 ${agreementPct} · 误放宽率 ${falseRelaxPct}）</div>
+          <h4>验收标准变更请求（CCR）与包络治理 (${l3Ccrs.length})</h4>
+          <div class="gov-note">单一权威入口（<code>/execution/criteria-change-requests</code>）· 影子模式：<strong>${fidelity.shadow_mode === false ? "已开启自动包络" : "开启（仅建议，人工审批）"}</strong> · B3 退出闸门：${exitGate.passed ? "已达标" : "未达标"}（样本 ${shadowRecordsCount}/50 · 一致率 ${agreementPct} · 误放宽率 ${falseRelaxPct}）</div>
         </div>
+      </div>
+      <div class="gov-chip-row" style="margin-bottom:8px">
+        <span class="gov-chip">待裁决 ${Number(fidelity.pending_requests ?? l3Ccrs.filter(([, e]) => ["AWAITING_DECISION", "APPROVED_PENDING_SCENARIO_G2"].includes(String(e?.status || ""))).length)}</span>
+        <span class="gov-chip">已批准 ${Number(fidelity.approved_requests ?? 0)}</span>
+        <span class="gov-chip">已撤回 ${Number(fidelity.withdrawn_requests ?? 0)}</span>
+        <span class="gov-chip">已驳回 ${Number(fidelity.rejected_requests ?? 0)}</span>
+        <span class="gov-chip">变更记录 ${Number(fidelity.change_log_count ?? changeLog.length)}</span>
       </div>
       ${lockedEntries.length ? `<div class="gov-alert">当前锁定 Scope：${lockedEntries.map(([sc, cid]) => `<code>${esc(sc)}</code>（待决 ${esc(cid)}）`).join("、")}</div>` : ""}
-      ${ccrs.length ? ccrs.map((c) => {
-        const cid = c.ccr_id || "";
-        const dec = ccrDecisions[cid] || null;
-        const st = dec ? (dec.decision || (dec.approved ? "APPROVED" : "REJECTED")) : (c.status || "AWAITING_CCR_DECISION");
-        const isPending = !dec && !["APPROVED", "REJECTED"].includes(String(st).toUpperCase());
-        return `<div class="gov-item">
-          <div class="gov-item-head">
-            <strong><code>${esc(cid)}</code> · ${esc(c.scope_id || "")} / ${esc(c.clause_id || "")}</strong>
-            <span class="gov-pill ${isPending ? "is-warn" : ""}">${esc(st)}</span>
-            ${c.change_kind ? `<span class="gov-chip">${esc(c.change_kind)}</span>` : ""}
-          </div>
-          <div class="gov-note">${esc(c.rationale || c.reason || "")}${c.proposed_threshold != null ? ` · 提议阈值：<code>${esc(c.proposed_threshold)}</code>` : ""}</div>
-          ${c.shadow_recommendation ? `<div class="gov-note">Shadow 建议：<code>${esc(typeof c.shadow_recommendation === "string" ? c.shadow_recommendation : JSON.stringify(c.shadow_recommendation))}</code></div>` : ""}
-          ${isPending ? `<div class="gov-inline-form">
-            <input id="ccr-thresh-${esc(cid)}" placeholder="可选新阈值（留空沿用提议）" value="${c.proposed_threshold != null ? esc(c.proposed_threshold) : ""}" />
-            <input id="ccr-reason-${esc(cid)}" placeholder="审批说明" />
-            <button type="button" class="primary-btn btn-xs" onclick="decideStageBCcr('${esc(cid)}', true)">批准</button>
-            <button type="button" class="quiet-btn btn-xs danger-outline" onclick="decideStageBCcr('${esc(cid)}', false)">驳回</button>
-          </div>` : (dec?.reason ? `<div class="gov-note">裁决备注（${esc(dec.decided_by || dec.actor || "")}）：${esc(dec.reason)}</div>` : "")}
-        </div>`;
-      }).join("") : `<div class="gov-note">暂无 Stage B CCR 记录。</div>`}
-      ${adjustments.length ? `<div class="gov-subblock">
-        <div class="gov-subtitle">已生效调标历史（支持一键撤回）</div>
-        ${adjustments.map((adj) => {
-          const aid = adj.change_id || adj.adjustment_id || "";
-          const revoked = Boolean(adj.revoked || adj.status === "REVOKED");
-          return `<div class="gov-item-head" style="margin-top:4px">
-            <span><code>${esc(aid)}</code> · ${esc(adj.clause_id || "")} · ${esc(adj.before_value ?? "")} → ${esc(adj.after_value ?? "")}${revoked ? "（已撤回）" : ""}</span>
-            ${!revoked && aid ? `<button type="button" class="quiet-btn btn-xs danger-outline" onclick="revokeContractAdjustment('${esc(aid)}')">撤回此调标</button>` : ""}
-          </div>`;
-        }).join("")}
-      </div>` : ""}
-      <details class="gov-details">
-        <summary>+ 手动提交 Stage B CCR</summary>
-        <div class="gov-form-grid">
-          <input id="new-ccr-scope" placeholder="scope_id（如 SYS-001 或 XINTEG-STATIC-01）" />
-          <input id="new-ccr-clause" placeholder="clause_id（如 SYS-001-AC1）" />
-          <select id="new-ccr-kind">
-            <option value="IN_ENVELOPE_TARGET">IN_ENVELOPE_TARGET（包络内调标）</option>
-            <option value="CLARIFY">CLARIFY（口径澄清）</option>
-            <option value="EQUIVALENT_MEASUREMENT">EQUIVALENT_MEASUREMENT（等价度量）</option>
-            <option value="EXCEED_ENVELOPE">EXCEED_ENVELOPE（超包络/需升级L1）</option>
-          </select>
-          <input id="new-ccr-threshold" placeholder="提议新数值阈值（可选）" />
-          <input id="new-ccr-rationale" placeholder="申请原因与实测证据" />
-          <button type="button" class="primary-btn btn-xs" onclick="submitNewStageBCcr()">提交 CCR</button>
-        </div>
-      </details>
-    </section>`;
-
-  // 4. L3 签名验收标准变更请求（Signed Criteria Change Requests） & Delta RFC 裁决回填
-  const crsList = sessionData.change_requests || [];
-  const l3CcrHtml = `
-    <section class="gov-card">
-      <div class="gov-card-head">
-        <div>
-          <h4>第三层签名验收变更请求 (${l3Ccrs.length}) & L1 裁决回填</h4>
-          <div class="gov-note">处理 L3 提交的签名 <code>criteria_change_request</code>（裁决/驳回/撤回/复核）以及导出至 L1 的 CR 终态回填。</div>
-        </div>
-      </div>
       ${l3Ccrs.length ? l3Ccrs.map(([rid, entry]) => {
         const req = entry.request || {};
         const st = String(entry.status || "AWAITING_DECISION");
-        const canAct = st === "AWAITING_DECISION" || st === "APPROVED_PENDING_SCENARIO_G2";
+        const isAwaiting = st === "AWAITING_DECISION";
+        const isPendingG2 = st === "APPROVED_PENDING_SCENARIO_G2";
+        const canWithdraw = st === "APPROVED" && !entry.withdrawal;
+        const canReview = isAwaiting && (entry.envelope_check === "requires_independent_review" || req.change_type === "EQUIVALENT_MEASUREMENT");
+        const dec = entry.decision || null;
+        const wd = entry.withdrawal || null;
+        const rv = entry.review || null;
         return `<div class="gov-item">
           <div class="gov-item-head">
-            <strong><code>${esc(rid)}</code> · ${esc(req.task_id || entry.group_id || "")}</strong>
-            <span class="gov-pill ${canAct ? "is-warn" : ""}">${esc(st)}</span>
+            <strong><code>${esc(rid)}</code> · ${esc(req.task_id || entry.group_id || "")}${req.ac_id ? ` / ${esc(req.ac_id)}` : ""}</strong>
+            <span class="gov-pill ${isAwaiting || isPendingG2 ? "is-warn" : st === "APPROVED" ? "is-ok" : ""}">${esc(st)}</span>
             ${req.change_type ? `<span class="gov-chip">${esc(req.change_type)}</span>` : ""}
+            ${entry.envelope_check ? `<span class="gov-chip">${esc(entry.envelope_check)}</span>` : ""}
           </div>
           <div class="gov-note">原因：${esc(req.reason || req.rationale || "—")}${entry.group_id ? ` · 组 ${esc(entry.group_id)}` : ""}</div>
-          ${canAct ? `<div class="gov-inline-form">
+          ${req.proposed_standard ? `<div class="gov-note">提议标准：${esc(req.proposed_standard)}</div>` : ""}
+          ${dec?.reason ? `<div class="gov-note">裁决备注（${esc(dec.actor || "")}）：${esc(dec.reason)}</div>` : ""}
+          ${rv?.reason ? `<div class="gov-note">独立复核（${esc(rv.reviewer || "")} · ${esc(rv.decision || "")}）：${esc(rv.reason)}</div>` : ""}
+          ${wd?.reason ? `<div class="gov-note">已撤回（${esc(wd.actor || "")}）：${esc(wd.reason)}</div>` : ""}
+          ${isPendingG2 ? `<div class="gov-note">已批准但需经 G2 重新冻结验收场景后生效。<button type="button" class="quiet-btn btn-xs" style="margin-left:6px" onclick="document.querySelector('[data-side=gates]')?.click()">前往 G2 →</button></div>` : ""}
+          ${isAwaiting ? `<div class="gov-inline-form">
             <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="裁决人 actor" />
-            <input id="l3ccr-sig-${esc(rid)}" placeholder="签名（批准/撤回时填写）" />
+            <input id="l3ccr-sig-${esc(rid)}" placeholder="签名（批准时必填）" />
             <input id="l3ccr-reason-${esc(rid)}" placeholder="裁决理由" />
             <button type="button" class="primary-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','adjudicate')">批准裁决</button>
             <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','reject')">驳回</button>
-            <button type="button" class="quiet-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','withdraw')">撤回</button>
+          </div>` : ""}
+          ${canReview ? `<div class="gov-inline-form" style="margin-top:4px">
+            <select id="l3ccr-role-${esc(rid)}">
+              <option value="human_director">human_director</option>
+              <option value="independent_qa">independent_qa</option>
+            </select>
+            <input id="l3ccr-evpath-${esc(rid)}" placeholder="复核证据路径（如 evidence/check.json）" />
+            <input id="l3ccr-evsha-${esc(rid)}" placeholder="证据 sha256（可选）" />
+            <button type="button" class="quiet-btn btn-xs" onclick="actL3CriteriaChange('${esc(rid)}','review')">独立复核通过</button>
+          </div>` : ""}
+          ${isPendingG2 ? `<div class="gov-inline-form" style="margin-top:4px">
+            <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="驳回人 actor" />
+            <input id="l3ccr-reason-${esc(rid)}" placeholder="驳回理由" />
+            <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','reject')">驳回</button>
+          </div>` : ""}
+          ${canWithdraw ? `<div class="gov-inline-form" style="margin-top:4px">
+            <input id="l3ccr-actor-${esc(rid)}" value="human_director" placeholder="撤回人 actor" />
+            <input id="l3ccr-sig-${esc(rid)}" placeholder="人工签名" />
+            <input id="l3ccr-reason-${esc(rid)}" placeholder="撤回理由" />
+            <button type="button" class="quiet-btn btn-xs danger-outline" onclick="actL3CriteriaChange('${esc(rid)}','withdraw')">人工签名撤回</button>
           </div>` : ""}
         </div>`;
-      }).join("") : `<div class="gov-note">暂无第三层提交的签名验收变更请求。</div>`}
+      }).join("") : `<div class="gov-note">暂无验收标准变更请求（CCR）。</div>`}
+      ${changeLog.length ? `<div class="gov-subblock">
+        <div class="gov-subtitle">已生效验收契约变更记录 (${changeLog.length})</div>
+        <ul class="gov-list">${changeLog.slice(-10).reverse().map((cl) => `<li><code>${esc(cl.kind || cl.change_type || "change")}</code> · ${esc(cl.request_id || cl.change_id || "")}${cl.actor ? ` · ${esc(cl.actor)}` : ""}${cl.reason ? ` — ${esc(cl.reason)}` : ""}</li>`).join("")}</ul>
+      </div>` : ""}
       ${crsList.length ? `<div class="gov-subblock">
         <div class="gov-subtitle">记录 L1 Delta RFC 裁决结果 (${crsList.length})</div>
         ${crsList.slice(-6).reverse().map((cr) => `
@@ -2792,7 +2766,7 @@ function renderGovernanceView() {
       </div>` : ""}
     </section>`;
 
-  box.innerHTML = contractHtml + seamsHtml + ccrHtml + l3CcrHtml + descHtml + runtimeHtml;
+  box.innerHTML = contractHtml + seamsHtml + ccrHtml + descHtml + runtimeHtml;
 }
 
 function renderInternalsView() {
@@ -2935,8 +2909,7 @@ function renderSideGates() {
   const govP = countGovernancePending();
   if (govP.total > 0) {
     const bits = [];
-    if (govP.pendingCcrs) bits.push(`Stage B CCR ${govP.pendingCcrs} 条`);
-    if (govP.pendingL3Ccrs) bits.push(`L3 签名变更 ${govP.pendingL3Ccrs} 条`);
+    if (govP.pendingL3Ccrs) bits.push(`待裁决 CCR ${govP.pendingL3Ccrs} 条`);
     if (govP.pendingDesc) bits.push(`减重提案 ${govP.pendingDesc} 条`);
     if (govP.failedSeams) bits.push(`失败接缝 ${govP.failedSeams} 项`);
     html += `<div class="gate-card">
@@ -3440,79 +3413,59 @@ window.exportSeamCrV2 = async (cpId, reqsCsv) => {
   }
 };
 
-window.decideStageBCcr = async (ccrId, approve) => {
-  if (!currentProjectId) return;
-  try {
-    const threshRaw = (document.getElementById(`ccr-thresh-${ccrId}`)?.value || "").trim();
-    const reason = (document.getElementById(`ccr-reason-${ccrId}`)?.value || "").trim();
-    const payload = { approve: Boolean(approve), actor: "human_director", reason };
-    if (threshRaw !== "") {
-      const num = Number(threshRaw);
-      payload.new_threshold = Number.isFinite(num) ? num : threshRaw;
-    }
-    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/ccrs/${encodeURIComponent(ccrId)}/decision`, payload);
-    showToast(approve ? `已批准 CCR ${ccrId}` : `已驳回 CCR ${ccrId}`);
-    await refreshSession();
-  } catch (err) {
-    showToast(err.message, "error");
-  }
-};
-
-window.submitNewStageBCcr = async () => {
-  if (!currentProjectId) return;
-  const scope_id = (document.getElementById("new-ccr-scope")?.value || "").trim();
-  const clause_id = (document.getElementById("new-ccr-clause")?.value || "").trim();
-  const change_kind = document.getElementById("new-ccr-kind")?.value || "IN_ENVELOPE_TARGET";
-  const threshRaw = (document.getElementById("new-ccr-threshold")?.value || "").trim();
-  const rationale = (document.getElementById("new-ccr-rationale")?.value || "").trim();
-  if (!scope_id || !clause_id || !rationale) {
-    showToast("请填写 scope_id、clause_id 与申请原因。", "error");
-    return;
-  }
-  const payload = { scope_id, clause_id, change_kind, rationale };
-  if (threshRaw !== "") {
-    const num = Number(threshRaw);
-    payload.proposed_threshold = Number.isFinite(num) ? num : threshRaw;
-  }
-  try {
-    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/ccrs`, payload);
-    showToast("已提交 Stage B CCR，等待人工审批");
-    await refreshSession();
-  } catch (err) {
-    showToast(err.message, "error");
-  }
-};
-
-window.revokeContractAdjustment = async (changeId) => {
-  if (!currentProjectId) return;
-  if (!window.confirm(`确认撤回契约调标 ${changeId}？撤回后将恢复原阈值并递增契约版本。`)) return;
-  try {
-    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/acceptance-contract/changes/${encodeURIComponent(changeId)}/revoke`, {
-      actor: "human_director",
-    });
-    showToast(`已撤回调标 ${changeId}`);
-    await refreshSession();
-  } catch (err) {
-    showToast(err.message, "error");
-  }
-};
-
 window.actL3CriteriaChange = async (reqId, op) => {
   if (!currentProjectId) return;
   const actor = (document.getElementById(`l3ccr-actor-${reqId}`)?.value || "human_director").trim() || "human_director";
   const signature = (document.getElementById(`l3ccr-sig-${reqId}`)?.value || "").trim();
   const reason = (document.getElementById(`l3ccr-reason-${reqId}`)?.value || "").trim();
   const entry = (l3CriteriaRequestsData || {})[reqId] || {};
+  const req = entry.request || {};
+  const pubPlan = executionOverview?.plan?.published_plan || {};
+  const expected_plan_sha256 = pubPlan.plan_sha256 || entry.plan_sha256_after || entry.plan_sha256 || "";
+  const expected_acceptance_basis_sha256 =
+    pubPlan.acceptance?.acceptance_basis_sha256
+    || entry.acceptance_basis_sha256_after
+    || entry.acceptance_basis_sha256
+    || "";
   try {
-    const payload = {
-      actor,
-      signature: signature || `human-sig:${actor}:${reqId}`,
-      reason: reason || (op === "reject" ? "人工驳回" : op === "withdraw" ? "人工撤回" : "人工裁决通过"),
-      request_sha256: entry.request_sha256 || "",
-      group_id: entry.group_id || "",
-      authorization_id: entry.authorization_id || "",
-    };
-    if (op === "adjudicate") payload.decision = "APPROVE";
+    let payload;
+    if (op === "review") {
+      const reviewerRole = (document.getElementById(`l3ccr-role-${reqId}`)?.value || "human_director").trim();
+      const evPath = (document.getElementById(`l3ccr-evpath-${reqId}`)?.value || "").trim();
+      const evSha = (document.getElementById(`l3ccr-evsha-${reqId}`)?.value || "").trim();
+      if (!evPath) {
+        showToast("独立复核需要填写证据路径（evidence path）。", "error");
+        return;
+      }
+      const evRef = { path: evPath };
+      if (evSha) evRef.sha256 = evSha;
+      payload = {
+        reviewer: actor,
+        reviewer_role: reviewerRole,
+        decision: "APPROVE",
+        reason: reason || "独立复核通过",
+        scope: {
+          task_id: req.task_id || "",
+          group_id: entry.group_id || "",
+          ac_id: req.ac_id || "",
+        },
+        evidence: [evRef],
+        plan_sha256: expected_plan_sha256,
+        acceptance_basis_sha256: expected_acceptance_basis_sha256,
+      };
+    } else {
+      payload = {
+        actor,
+        signature: signature || `human-sig:${actor}:${reqId}`,
+        reason: reason || (op === "reject" ? "人工驳回" : op === "withdraw" ? "人工版本化撤回" : "人工裁决通过"),
+        request_sha256: entry.request_sha256 || "",
+        group_id: entry.group_id || "",
+        authorization_id: entry.authorization_id || "",
+        expected_plan_sha256,
+        expected_acceptance_basis_sha256,
+      };
+      if (op === "adjudicate") payload.decision = "APPROVE";
+    }
     await apiPost(
       `/api/projects/${encodeURIComponent(currentProjectId)}/execution/criteria-change-requests/${encodeURIComponent(reqId)}/${op}`,
       payload
@@ -3749,8 +3702,8 @@ function bindStaticEvents() {
     pendingScenarioApproval = null;
     acceptanceContractData = null;
     seamReceiptsData = null;
-    ccrsData = null;
     l3CriteriaRequestsData = null;
+    l3CriteriaMetaData = null;
     runtimeStatusData = null;
     descopingData = null;
     await refreshSession();
@@ -4111,8 +4064,8 @@ function bindStaticEvents() {
             pendingScenarioApproval = null;
             acceptanceContractData = null;
             seamReceiptsData = null;
-            ccrsData = null;
             l3CriteriaRequestsData = null;
+            l3CriteriaMetaData = null;
             runtimeStatusData = null;
             descopingData = null;
           }

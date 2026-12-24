@@ -476,6 +476,35 @@ class TestUiBridgeAndProjections(unittest.TestCase):
             self.assertIn("completion_blockers", proj)
             self.assertTrue(any("dirty" in str(k).lower() for k in proj["completion_blockers"].keys()))
 
+    def test_single_canonical_ccr_route_contract(self) -> None:
+        server_src = (REPO_ROOT / "orchestrator" / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("/ccrs", server_src)
+        self.assertNotIn("/acceptance-contract/changes/", server_src)
+        self.assertIn("/execution/criteria-change-requests", server_src)
+
+        engine_src = (REPO_ROOT / "orchestrator" / "engine.py").read_text(encoding="utf-8")
+        for removed in (
+            "def get_ccrs(",
+            "def submit_project_ccr(",
+            "def decide_project_ccr(",
+            "def revoke_project_contract_adjustment(",
+        ):
+            self.assertNotIn(removed, engine_src)
+
+        app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+        for removed in (
+            "/ccrs",
+            "ccrsData",
+            "pendingCcrs",
+            "decideStageBCcr",
+            "submitNewStageBCcr",
+            "revokeContractAdjustment",
+        ):
+            self.assertNotIn(removed, app_js)
+        self.assertIn("/execution/criteria-change-requests", app_js)
+        self.assertIn("expected_plan_sha256", app_js)
+        self.assertIn("expected_acceptance_basis_sha256", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

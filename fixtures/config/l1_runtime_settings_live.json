@@ -1,0 +1,144 @@
+{
+  "force_mock": false,
+  "pool_mode": "live",
+  "agents": {
+    "lead_designer": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/qwen3.8-max",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "feasibility_and_fusion_judge": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/deepseek-v4.1-flash",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "conflict_triage": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/deepseek-v4.1-flash",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "post_write_auditor": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/glm-5.4",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "reviewer:commercial_player": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/glm-5.3-flash",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "reviewer:narrative": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/glm-5.4",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": "",
+      "fallback": {
+        "model": "auto/deepseek-v4.1-flash"
+      }
+    },
+    "reviewer:tech": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/deepseek-v4.1-flash",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "reviewer:art": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/qwen3.8-max",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "specialist:system": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/qwen3.8-max",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "specialist:narrative": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/glm-5.4",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "specialist:art": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/qwen3.8-max",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "specialist:audio": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/deepseek-v4.1-flash",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "card_pool:0": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/glm-5.3-flash",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "card_pool:1": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/deepseek-v4.1-flash",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    },
+    "card_pool:2": {
+      "adapter": "api",
+      "provider": "magpie",
+      "runtime": "api",
+      "model": "auto/glm-5.4",
+      "api_base": "http://127.0.0.1:3425/v1",
+      "api_key_env": "MAGPIE_API_KEY",
+      "api_key": ""
+    }
+  }
+}
