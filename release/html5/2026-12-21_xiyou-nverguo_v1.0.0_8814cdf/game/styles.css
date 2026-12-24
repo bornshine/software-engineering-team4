@@ -21,6 +21,9 @@ html, body {
 }
 #hud {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  max-width: 1280px;
   align-items: center;
   gap: 16px;
 }
@@ -39,4 +42,14 @@ html, body {
 #hud output {
   font-size: 16px;
   color: #c8a060;
+}
+
+#hud button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+#hud button[data-action] {
+  background: #3a2c1c;
+  font-size: 15px;
+  padding: 10px 16px;
 }

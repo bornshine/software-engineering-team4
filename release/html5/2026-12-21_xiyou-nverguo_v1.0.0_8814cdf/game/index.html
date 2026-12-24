@@ -11,6 +11,10 @@
     <canvas id="game-canvas" width="1280" height="720"></canvas>
     <div id="hud">
       <button data-testid="game-start" type="button">开始</button>
+      <button data-action="evidence" type="button" disabled>呈递证物 E（疑心-15，剩 2 件）</button>
+      <button data-action="conceal" type="button" disabled>伪装隐瞒 C（疑心-10，诅咒+1）</button>
+      <button data-action="sample" type="button" disabled>落胎泉取样 S（夜间，锁咒，疑心+10）</button>
+      <button data-action="advance" type="button" disabled>推进昼夜 Enter（次日疑心+5）</button>
       <output data-testid="game-state" data-game-state="ready"></output>
     </div>
   </main>

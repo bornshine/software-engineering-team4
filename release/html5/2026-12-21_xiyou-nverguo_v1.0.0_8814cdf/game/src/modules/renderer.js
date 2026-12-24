@@ -7,7 +7,8 @@ import { resolveIndexPath } from './gdd-m01/runtime_core.js';
 
 const SUSPICION_LIMIT = 100;
 
-export function deriveGameStatus(state) {
+export function deriveGameStatus(state, play) {
+  if (play && play.deadlineLost) return 'lost';
   if (!state || typeof state !== 'object') return 'ready';
   const curse = typeof state.ST_WATER_CURSE_STAGE === 'number' ? state.ST_WATER_CURSE_STAGE : 0;
   const suspicion = typeof state.ST_COURT_SUSPICION === 'number' ? state.ST_COURT_SUSPICION : 0;
@@ -22,10 +23,10 @@ export function createRenderer(options) {
   const stateNode = options && options.stateNode;
   const ctx = canvas && typeof canvas.getContext === 'function' ? canvas.getContext('2d') : null;
 
-  function draw(core) {
+  function draw(core, play) {
     const state = core.state;
     const feedback = core.getFeedback();
-    const status = deriveGameStatus(state);
+    const status = deriveGameStatus(state, play);
     if (ctx) {
       const w = canvas.width || 1280;
       const h = canvas.height || 720;
@@ -71,14 +72,26 @@ export function createRenderer(options) {
         ctx.fillText('音频: ' + resolveIndexPath(item.file), 64, y);
         y += 28;
       }
+      if (play) {
+        ctx.font = '20px serif';
+        ctx.fillStyle = '#d8c8a0';
+        const phaseText = (play.phase || state.phase) === 'night' ? '夜晚' : '白天';
+        ctx.fillText('第 ' + day + '/7 日 · ' + phaseText + ' · 真证物剩 ' + play.evidenceLeft +
+          ' 件 · 诅咒' + (state.curseLocked ? '已锁' : '未锁'), 64, h - 120);
+        ctx.fillStyle = '#f0d8a8';
+        ctx.fillText(play.message || '', 64, h - 88);
+        ctx.fillStyle = '#9a8a68';
+        ctx.font = '17px serif';
+        ctx.fillText('选择：呈递证物 E / 伪装隐瞒 C / 落胎泉取样 S（夜间）/ 推进昼夜 Enter', 64, h - 56);
+      }
       if (status === 'won' || status === 'lost') {
         ctx.fillStyle = status === 'won' ? '#c8e0a0' : '#e0a0a0';
         ctx.font = '28px serif';
-        ctx.fillText(status === 'won' ? '因果已解 · 通关' : '因果缠身 · 败局', 64, h - 48);
+        ctx.fillText(status === 'won' ? '因果已解 · 通关' : '因果缠身 · 败局', 64, h - 160);
       }
     }
     if (stateNode) {
-      const phase = state.phase || 'day';
+      const phase = (play && play.phase) || state.phase || 'day';
       const day = typeof state.currentDay === 'number' ? state.currentDay : 1;
       stateNode.dataset.gameState = status;
       stateNode.textContent =

@@ -67,22 +67,32 @@ assert.ok(stateNodeStub.textContent.includes('curse=1'), 'HUD reflects shared st
 // 首次绘制后 data-game-state 精确等于 playing（发布门精确匹配，不得带后缀）。
 assert.equal(stateNodeStub.dataset.gameState, 'playing', 'initial draw writes exact playing status');
 
-// 键盘输入驱动证物呈递：疑心真实下降。
-const beforeSuspicion = app.core.state.ST_COURT_SUSPICION;
-assert.equal(typeof listeners['window:keydown'], 'function');
-listeners['window:keydown']({ key: 'e' });
-assert.equal(app.core.state.ST_COURT_SUSPICION, beforeSuspicion - 15);
-assert.equal(stateNodeStub.dataset.gameState, 'playing', 'still exact playing mid-session');
-
-// 点击一次开始按钮：真实核心流程结算到终局 won，data-game-state 精确更新。
+// 可玩性层：点开始只开局不自动跑完，玩家逐回合选择。
 assert.equal(typeof listeners['button:click'], 'function');
-const frameBeforeClick = app.core.state.frame;
 listeners['button:click']();
-assert.ok(app.core.state.frame > frameBeforeClick, 'start click drives real core frames');
+assert.equal(app.play.started, true);
+assert.notEqual(stateNodeStub.dataset.gameState, 'won', 'start no longer auto-plays to won');
+const key = (k) => listeners['window:keydown']({ key: k });
+// 赢路径：第1日伪装(疑心20->10,诅咒1->2) -> 入夜取样锁咒(疑心->20) -> 第2日(+5)呈递(->10)
+// -> 第3日(+5)呈递(->0) 锁咒且疑心清零 won。
+key('c');
+assert.equal(app.core.state.ST_COURT_SUSPICION, 10);
+assert.equal(app.core.state.ST_WATER_CURSE_STAGE, 2);
+key('Enter'); // 入夜
+key('s');
 assert.equal(app.core.state.curseLocked, true);
-assert.equal(app.core.state.ST_WATER_CURSE_STAGE, 0);
+assert.equal(app.core.state.ST_COURT_SUSPICION, 20);
+key('Enter'); // 第2日 +5
+assert.equal(app.core.state.ST_COURT_SUSPICION, 25);
+key('e');
+assert.equal(app.core.state.ST_COURT_SUSPICION, 10);
+assert.equal(app.play.evidenceLeft, 1);
+key('Enter'); key('Enter'); // 第3日 +5
+assert.equal(app.core.state.ST_COURT_SUSPICION, 15);
+key('e');
 assert.equal(app.core.state.ST_COURT_SUSPICION, 0);
-assert.equal(stateNodeStub.dataset.gameState, 'won', 'session settles to exact won terminal state');
+assert.equal(app.core.state.ST_WATER_CURSE_STAGE, 0);
+assert.equal(stateNodeStub.dataset.gameState, 'won', 'player choices settle to exact won');
 assert.ok(stateNodeStub.textContent.includes('won'), 'HUD text reflects terminal state');
 assert.ok(app.core.getFeedback().narrative.length > 0, 'terminal feedback still from index');
 
