@@ -106,7 +106,14 @@ def _clean_text(value: Any, limit: int) -> str:
     if value is None:
         return ""
     text = " ".join(str(value).replace("\r", " ").replace("\n", " ").split())
-    return text[:limit].strip()
+    if len(text) <= limit:
+        return text.strip()
+    cut = limit
+    # Avoid chopping ASCII identifiers (e.g. ST_DOOR_PROGRESS -> ST_DOOR_PR) in half.
+    if cut > 0 and re.match(r"[A-Za-z0-9_]", text[cut - 1]) and re.match(r"[A-Za-z0-9_]", text[cut]):
+        while cut > 0 and re.match(r"[A-Za-z0-9_]", text[cut - 1]):
+            cut -= 1
+    return (text[:cut] if cut > 0 else text[:limit]).rstrip(" ,，、;；:：").strip()
 
 
 def _tokenize(text: Any) -> List[str]:
@@ -818,7 +825,7 @@ def _derive_relations(
             if s in allowed:
                 need["symbols"].add(s)
         if text:
-            need["checks"].append(f"联调验证 {a} 与 {b} 的并发/裁决规则：{_clean_text(text, 150)}")
+            need["checks"].append(f"联调验证 {a} 与 {b} 的并发/裁决规则：{_clean_text(text, 320)}")
             need["rationale"].append(f"{a}×{b} 存在跨模块并发裁决约束")
 
     for link in list(links):
@@ -1292,7 +1299,7 @@ def validate_and_normalize(
             if ss in allowed and ss not in syms:
                 syms.append(ss)
         checks_raw = raw.get("checks") if isinstance(raw.get("checks"), list) else []
-        checks = [c for c in (_clean_text(x, 180) for x in checks_raw) if c][:MAX_CHECKS]
+        checks = [c for c in (_clean_text(x, 360) for x in checks_raw) if c][:MAX_CHECKS]
         gdd_refs = sorted({mod_by_id[m]["gdd_ref"] for m in mods_derived if m in mod_by_id})
         xintegr.append(
             {

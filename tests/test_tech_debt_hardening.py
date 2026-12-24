@@ -224,5 +224,39 @@ class TestEngineSingleContractKey(unittest.TestCase):
         self.assertNotIn('state["seam_acceptance_contract"] =', src)
 
 
+class TestXintegrTruncationAndSymbolGuard(unittest.TestCase):
+    def test_clean_text_never_splits_contract_identifier(self) -> None:
+        from orchestrator.architecture_planner import _clean_text
+
+        raw = "并发裁决：先锁定 ST_INPUT_CONSUMED=true，再启动 ST_DOOR_PROGRESS 推进至 1.0"
+        # Cut right inside ST_DOOR_PROGRESS
+        cut_pos = raw.index("ST_DOOR_PROGRESS") + len("ST_DOOR_PR")
+        cleaned = _clean_text(raw, cut_pos)
+        self.assertNotIn("ST_DOOR_PR", cleaned)
+        self.assertIn("ST_INPUT_CONSUMED", cleaned)
+
+    def test_evaluate_xintegr_check_ignores_truncated_non_contract_fragment(self) -> None:
+        from execution_plane.total_adapter import evaluate_xintegr_check
+
+        with TemporaryDirectory() as tmp:
+            res = evaluate_xintegr_check(
+                "联调验证 ST_GAME_STATE 与截断残片 ST_DOOR_PR",
+                root=pathlib.Path(tmp),
+                candidate_paths={"ST_GAME_STATE": ["game/src/main.gd"]},
+                known_symbols={"ST_GAME_STATE", "ST_DOOR_PROGRESS"},
+            )
+            res_missing = evaluate_xintegr_check(
+                "联调验证 EVT_MISSING_TEST",
+                root=pathlib.Path(tmp),
+                candidate_paths={"ST_GAME_STATE": ["game/src/main.gd"]},
+                known_symbols={"ST_GAME_STATE", "ST_DOOR_PROGRESS"},
+            )
+        self.assertEqual(res["status"], "PASS")
+        self.assertIn("ST_GAME_STATE", res["detail"])
+        self.assertNotIn("ST_DOOR_PR", res["detail"])
+        self.assertEqual(res_missing["status"], "FAIL")
+        self.assertIn("EVT_MISSING_TEST", res_missing["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -110,6 +110,7 @@ from .total_adapter import (
     collect_contract_symbols,
     collect_xintegr_checks,
     evaluate_xintegr_check,
+    filter_truncated_symbols,
     is_delegated,
     scan_tree_for_symbols,
 )
@@ -1526,11 +1527,27 @@ def _verify_in_worktree(
     xintegr_results: List[Dict[str, Any]] = []
     if v6:
         guarded = [entry["symbol"] for entry in collect_contract_symbols(v6)]
+        known_contract_symbols: set[str] = set(guarded)
+        se_contract = getattr(session, "state_events", None)
+        if se_contract is not None:
+            for item_s in getattr(se_contract, "states", None) or []:
+                if getattr(item_s, "id", None):
+                    known_contract_symbols.add(str(item_s.id))
+            for item_e in getattr(se_contract, "events", None) or []:
+                if getattr(item_e, "id", None):
+                    known_contract_symbols.add(str(item_e.id))
+            for item_i in getattr(se_contract, "inputs", None) or []:
+                if getattr(item_i, "id", None):
+                    known_contract_symbols.add(str(item_i.id))
         xintegr_raw = collect_xintegr_checks(v6)
         wanted = set(guarded)
         for item in xintegr_raw:
             if isinstance(item["raw"], str):
-                wanted.update(re.findall(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b", item["raw"]))
+                found_syms = filter_truncated_symbols(
+                    re.findall(r"\b(?:ST|EVT|IN)_[A-Z0-9_]+\b", item["raw"]),
+                    known_contract_symbols or None,
+                )
+                wanted.update(found_syms)
             elif isinstance(item["raw"], dict) and item["raw"].get("symbol"):
                 wanted.add(str(item["raw"]["symbol"]))
         candidate_paths = scan_tree_for_symbols(workdir, sorted(wanted))
@@ -1560,6 +1577,7 @@ def _verify_in_worktree(
         for item in xintegr_raw:
             result = evaluate_xintegr_check(
                 item["raw"], root=workdir, candidate_paths=candidate_paths,
+                known_symbols=known_contract_symbols or None,
             )
             result = {"node_id": item["node_id"], **result}
             xintegr_results.append(result)

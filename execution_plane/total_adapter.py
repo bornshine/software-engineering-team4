@@ -583,11 +583,34 @@ def collect_xintegr_checks(v6: Dict[str, Any] | None) -> List[Dict[str, Any]]:
     return checks
 
 
+def filter_truncated_symbols(
+    symbols: Iterable[str],
+    known_symbols: Optional[Iterable[str]] = None,
+) -> List[str]:
+    """Drop unknown tokens that are strict prefixes of a declared contract symbol.
+
+    Prevents prose-truncation artifacts (e.g. ``ST_DOOR_PR`` from ``ST_DOOR_PROGRESS``)
+    from causing false missing-symbol failures while preserving genuinely undeclared
+    symbols (e.g. ``EVT_MISSING_TEST``) so real contract gaps still FAIL.
+    """
+    unique = sorted({str(s) for s in symbols if s})
+    if not known_symbols:
+        return unique
+    known_set = {str(s) for s in known_symbols if s}
+    if not known_set:
+        return unique
+    return [
+        s for s in unique
+        if s in known_set or not any(k.startswith(s) and len(k) > len(s) for k in known_set)
+    ]
+
+
 def evaluate_xintegr_check(
     raw: Any,
     *,
     root: Path,
     candidate_paths: Dict[str, List[str]],
+    known_symbols: Optional[Iterable[str]] = None,
 ) -> Dict[str, Any]:
     """Execute one xintegr check deterministically, or route prose to QA-FINAL.
 
@@ -633,7 +656,7 @@ def evaluate_xintegr_check(
     for prefix in ("run:", "cmd:", "command:"):
         if lowered.startswith(prefix):
             return _run_xintegr_command(text[len(prefix):].strip(), root=root, name=text)
-    symbols = sorted(set(_SYMBOL_RE.findall(text)))
+    symbols = filter_truncated_symbols(_SYMBOL_RE.findall(text), known_symbols)
     if symbols:
         missing = [s for s in symbols if not candidate_paths.get(s)]
         return {"name": text, "executable": True,
