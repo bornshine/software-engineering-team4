@@ -33,7 +33,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
 DEFAULT_JOBS = max(1, min(8, os.cpu_count() or 1))
-DEFAULT_TIMEOUT = 600.0
+# test_total_merger runs 27 real state-machine tests sequentially; 2026-12-24 L0
+# measured 604.9s on this Windows host (all OK), just over the old 600s module cap.
+DEFAULT_TIMEOUT = 900.0
 
 # ---------------------------------------------------------------------------
 # fast subset

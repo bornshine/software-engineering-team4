@@ -10,7 +10,10 @@
 - SE_RUN_DIR：运行现场目录，缺省为仓库根下 run_state/。
 --dry-config 不读密钥、不调 API、不 import 产品代码。
 
-模型口径：生产 qwen3.8-max；QA（L2 qa_verifier / 总合流 total_qa）用 glm-5.4，升级档 qwen4-max。
+模型口径（2026-12-24 对齐本机网关实际可用模型）：生产 qwen3.8-max；QA（L2
+qa_verifier / 总合流 total_qa）用 glm-5.4，fallback/升级档 qwen4-max；其他工种使用
+网关已存在的 deepseek-v4.1-flash / kimi-k3.1-pro / qwen3.8-flash。真实运行启动时
+先核对 `{SE_API_BASE}/models`，过期或不存在的模型在消耗任何调用前即失败。
 禁令模型见 FORBIDDEN（qwen3.7-plus 券互斥现金应付；deepseek-v4-pro 停用）。
 
 人工关口：全部显式自动审批并留痕（approved_by/actor/note/audit_id 写明
@@ -27,6 +30,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.request
 from uuid import uuid4
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]      # 仓库根（tools 的上级）
@@ -38,6 +42,8 @@ BATCH = os.environ.get("SE_BATCH_LABEL", PROJECT_ID)
 #: 禁令模型：qwen3.7-plus（券互斥产生现金应付）、deepseek-v4-pro（停用）。不得作为实际调用模型。
 FORBIDDEN = {"qwen3.7-plus", "deepseek-v4-pro"}
 AUTO = "operator_auto_approval"  # 自动审批留痕标识，不冒充 human_director 逐项审
+#: 真实运行启动时由 refresh_model_catalog() 填充；dry-config/单测保持 None。
+MODEL_CATALOG = None
 
 
 def log(*a):
@@ -61,6 +67,30 @@ def inject_keys():
     return os.environ["SE_API_BASE"].rstrip("/")
 
 
+def refresh_model_catalog(api_base, env="SE_REAL_API_KEY"):
+    """核对 `{api_base}/models` 并启用启动期模型存在性校验。
+
+    网关同时返回渠道全名（如 opencode-go/qwen3.8-max）和可被兼容接口直接
+    调用的裸名；这里收录两种形式。只用于阻止过期模型进入真实调用，不改路由。
+    """
+    global MODEL_CATALOG
+    key = os.environ.get(env, "")
+    req = urllib.request.Request(api_base.rstrip("/") + "/models",
+                                 headers={"Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = json.load(resp)
+    except Exception as exc:
+        raise SystemExit(f"无法读取模型清单 {api_base}/models: {type(exc).__name__}: {exc}")
+    ids = {str(item.get("id") or "") for item in payload.get("data", []) if isinstance(item, dict)}
+    ids.discard("")
+    bare = {name.rsplit("/", 1)[-1] for name in ids if not name.startswith("auto/")}
+    if not bare:
+        raise SystemExit(f"模型清单为空或不可识别: {api_base}/models")
+    MODEL_CATALOG = ids | bare
+    return sorted(x for x in MODEL_CATALOG if x and "/" not in x)
+
+
 def godot_executable():
     """SE_GODOT_EXECUTABLE 优先；缺省尝试 PATH 中的 godot4 / godot；找不到明确报错。"""
     configured = (os.environ.get("SE_GODOT_EXECUTABLE") or "").strip()
@@ -82,6 +112,10 @@ def godot_executable():
 def _check_model(name):
     assert name not in FORBIDDEN, f"禁止模型: {name}"
     assert not name.startswith("auto/"), f"magpie 模型名未换百炼名: {name}"
+    if MODEL_CATALOG is not None and name not in MODEL_CATALOG:
+        raise SystemExit(
+            f"模型 {name} 不在网关 /models 清单中；请更新 run_fullchain_godot.py 的有效模型映射，"
+            "或在真实网关恢复该模型后再运行。")
     return name
 
 
@@ -109,15 +143,15 @@ def build_roster(api_base):
         "reviewers": {  # 与同工种执行跨家族（模型表硬规则，ai_settings 保存时拦截同模型同提供商）
             "system": l3_model(api_base, "deepseek-v4.1-flash", strong=True),
             "narrative": l3_model(api_base, "glm-5.4", strong=True),
-            "art": l3_model(api_base, "kimi-k2.7-code", strong=True),
+            "art": l3_model(api_base, "kimi-k3.1-pro", strong=True),
             "audio": l3_model(api_base, "glm-5.4", strong=True),
         },
-        "dispatch": l3_model(api_base, "qwen3.7-max"),
-        "merge": l3_model(api_base, "kimi-k2.7-code", strong=True),
-        # 同提示词小样本形状合规 glm-5.4、kimi 各 3/3，qwen4-max 1/3；与生产 qwen3.8-max 异构。
+        "dispatch": l3_model(api_base, "qwen3.8-flash"),
+        "merge": l3_model(api_base, "kimi-k3.1-pro", strong=True),
+        # glm-5.4 与生产 qwen3.8-max 异构；fallback qwen4-max 与 merge kimi 异构。
         # fallback 只在传输失败时降级，判卷标准不变。
         "total_qa": {**l3_model(api_base, "glm-5.4", env="QA_API_KEY", strong=True),
-                     "max_tokens": 16384, "fallback_model": _check_model("kimi-k2.7-code")},
+                     "max_tokens": 16384, "fallback_model": _check_model("qwen4-max")},
         # 升级档统一 qwen4-max。
         "escalation": {"system": {"enabled": True, "rework_threshold": 2,
                                   "model": _check_model("qwen4-max")},
@@ -147,17 +181,19 @@ def build_l1_config(api_base):
         "memory_root": str(RUN / "l1" / ".deliberation" / "memory"),
         "angle_deck_path": str(ROOT / "data" / "angle_cards.yaml"),
         "runtime_adapters": {
-            "lead_designer": s("qwen3.7-max"),
-            "card_draw_pool": [s("qwen3-coder-flash"), s("qwen3.7-max"), s("glm-5.3")],
-            "feasibility_and_fusion_judge": s("glm-5.3"),
+            # qwen3.8-max 在 Step2 大 JSON 起草上实测数分钟不出正文/空响应；
+            # L1 主策与评审改用 qwen4-max（同网关稳定快速），L3 仍保留强档生产。
+            "lead_designer": s("qwen4-max"),
+            "card_draw_pool": [s("qwen3.8-flash"), s("qwen4-max"), s("glm-5.4")],
+            "feasibility_and_fusion_judge": s("glm-5.4"),
             "roundtable_reviewers": {
-                "commercial_player": s("qwen3.7-max"), "narrative": s("glm-5.3"),
-                "tech": s("qwen3-coder-flash"), "art": s("deepseek-v4.1-flash-1214")},
-            "conflict_triage": s("qwen3-coder-flash"),
+                "commercial_player": s("qwen4-max"), "narrative": s("glm-5.4"),
+                "tech": s("deepseek-v4.1-flash"), "art": s("kimi-k3.1-pro")},
+            "conflict_triage": s("deepseek-v4.1-flash"),
             "tree_fill_specialists": {
-                "system": s("qwen3-coder-flash"), "narrative": s("qwen3.7-max"),
-                "art": s("qwen3.7-max"), "audio": s("qwen3-coder-flash")},
-            "post_write_auditor": s("glm-5.3"),
+                "system": s("qwen4-max"), "narrative": s("glm-5.4"),
+                "art": s("kimi-k3.1-pro"), "audio": s("deepseek-v4.1-flash")},
+            "post_write_auditor": s("glm-5.4"),
         },
         "policy": {"max_skeleton_revisions": 2, "max_pile_b_rounds": 2,
                    "max_step4_patch_rounds": 2, "max_first_5min_concepts": 3,
@@ -188,16 +224,24 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
         "delegation": {"target_branch": "new-SE", "l2_keeps_e8_gate": False},
         "dag_architect": {
             "mode": dag_mode, "enabled": dag_mode == "api",
-            "provider": "compatible", "model": _check_model("glm-5.3"),
+            # glm-5.4 对完整 L1 handoff 建图 300s 超时；qwen4-max 即使关闭推理仍在 15:05
+            # 被上游网关 502 中断（单次约 7m22，无正文）。架构改用实测毫秒级首包、支持
+            # reasoning_effort=none 的 deepseek-v4.1-flash；L2 QA 仍保留 glm-5.4 跨家族审阅。
+            "provider": "compatible", "model": _check_model("opencode-go/deepseek-v4.1-flash"),
             "api_base": api_base, "api_key_env": "SE_REAL_API_KEY",
-            "timeout_sec": 300, "max_tokens": 16384, "temperature": 0.2,
-            "max_attempts": 2, "max_repair_rounds": 2,
+            # 大 handoff 的架构 JSON 生成实测超过 300s；用足架构师通道允许的 600s 单次预算，
+            # 避免第一次到点被掐断、第二次重跑同样内容再次超时。
+            "timeout_sec": 600, "max_tokens": 16384, "temperature": 0.2,
+            # 真跑实测：默认推理会把 16K 全花在 reasoning 而 content 为空；
+            # 该网关对 none 明确支持，确保完整 handoff 的建图正文有预算。
+            "reasoning_effort": "none",
+            "max_attempts": 1, "max_repair_rounds": 5,
             "fallback": "deterministic", "record_plan": True,
             "pilot_gate": "auto",  # R-02 扩面闸默认开；off 是运营开关，真跑不关
         },
         # L2 QA（终检/合流复验）同总合流用 glm-5.4（流式，QA 超时上限 180 秒）；fallback 只在传输失败时降级。
         "qa_verifier": {"mode": "api", "provider": "compatible",
-                        "model": _check_model("glm-5.4"), "fallback_model": _check_model("kimi-k2.7-code"),
+                        "model": _check_model("glm-5.4"), "fallback_model": _check_model("qwen4-max"),
                         "api_base": api_base, "api_key_env": "QA_API_KEY", "stream": True,
                         "timeout_sec": 600, "max_attempts": 3, "max_tokens": 16384},
         "policy": {"max_attempts": 3, "human_spot_check": []},  # yaml 默认 ["AUD"]，真跑清空
@@ -282,6 +326,20 @@ def run_l1(api_base, *, allow_fuse_waiver=False):
             raise RuntimeError("Step1 所有 GREEN 组合 INCOMPATIBLE，需人工选卡")
         sess = eng.step1_confirm_pillar(PROJECT_ID)
         log("L1 pillar locked, stage", sess.stage.value)
+
+    # Step2 起草可能遇到模型空响应/传输抖动（step1_confirm_pillar 已把失败
+    # 记进会话而不清 Step1 锁柱）；若未产出骨架则沿用引擎的草稿重试入口，
+    # 不清空已锁维度，也不让后续合稿反复报 NO_SKELETON。
+    for _draft_try in range(3):
+        if sess.step2.current_skeleton is not None:
+            break
+        log("L1 step2 draft retry", _draft_try, "last_error", str(sess.step2.last_error)[:160])
+        try:
+            sess = eng.step2_retry_draft(PROJECT_ID)
+        except Exception as e:
+            log("L1 step2 draft retry failed", _draft_try, str(e)[:160])
+            if _draft_try == 2:
+                raise
 
     # 圆桌评审失败者单独重试（IncompleteRead 等传输失败不拖死全链）
     for _try in range(4):
@@ -1408,6 +1466,7 @@ def main():
         existing = [x.name for x in RUN.iterdir() if x.name not in ()]
         assert not existing, f"fresh 现场非空: {existing}"
     api_base = inject_keys()
+    refresh_model_catalog(api_base)
     enable_godot_plugin()
     handoff = args.handoff
     if args.phase in ("l1", "all"):

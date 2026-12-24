@@ -49,7 +49,10 @@ class TestDispatchPendingResend(ServiceChainFixture):
                                       send_key_env="SE_TEST_L3_KEY", receive_key_env="SE_TEST_L2_KEY")
         self._l2_config = l2
         self.eng = OrchestratorEngine(l2, base_dir=ROOT, force_mock=True)
-        self.eng.load_project(FIXTURE)
+        # ServiceChainFixture 固定加载 web-canvas-ts；L2 也必须显式同引擎，
+        # 不读取本机 .studio_engine_plugins.json 的默认选型（否则本机切到
+        # Godot 后，同一夹具会出现 L2/L3 验收依据 engine 不一致的假失败）。
+        self.eng.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
         self.eng.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
         return super()._new_runtime({**l3, "execution_templates": []})
 

@@ -101,8 +101,15 @@ class PlaywindowTests(unittest.TestCase):
     def test_symlinks(self):
         secret = self.root / "secret"
         secret.write_text("outside")
-        (self.game / "link").symlink_to(secret)
-        (self.game.parent.parent / "alias").symlink_to(self.game.parent, target_is_directory=True)
+        try:
+            (self.game / "link").symlink_to(secret)
+            (self.game.parent.parent / "alias").symlink_to(self.game.parent, target_is_directory=True)
+        except OSError as exc:
+            # Windows 未授予 SeCreateSymbolicLinkPrivilege（WinError 1314）时
+            # 无法构造软链夹具；这是环境能力缺失，不是产品断言失败。
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("当前 Windows 会话无符号链接权限，无法构造软链夹具")
+            raise
         self.assertEqual(playwindow.discover_packages(), self.packages)
         self.assertEqual(get(f"/playwindow/{self.html.id}/link")[0], 404)
 

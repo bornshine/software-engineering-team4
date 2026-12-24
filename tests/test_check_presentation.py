@@ -7,7 +7,8 @@ from pathlib import Path
 from tools.check_presentation import check_game
 
 ROOT = Path(__file__).resolve().parent.parent
-GAME = (ROOT / "release/html5/2026-12-21_xiyou-nverguo_v1.0.0_8814cdf/game")
+# 指向已修复表现层的归档包；12-21 旧包保留作历史证据，不再作为通过样本。
+GAME = (ROOT / "release/html5/2026-12-24_xiyou-nverguo_v1.0.1_presentation/game")
 
 
 def make_game(root: Path, renderer_js: str, *, with_art=True, with_audio=False):

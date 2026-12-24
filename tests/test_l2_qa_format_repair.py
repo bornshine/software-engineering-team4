@@ -92,8 +92,27 @@ class FormatTests(unittest.TestCase):
             "new_project_basis_version": "acceptance-basis/v3", "executable_xinteg_enabled": True})
         roster = Roster.model_validate(runner.build_roster(base))
         for cfg in (QaModelRegistry(config, state_root=root).get_qa_spec(), roster.total_qa_config()):
-            self.assertEqual((cfg["model"], cfg["fallback_model"]), ("glm-5.4", "kimi-k2.7-code"))
+            self.assertEqual((cfg["model"], cfg["fallback_model"]), ("glm-5.4", "qwen4-max"))
             self.assertEqual((cfg["stream"], cfg["max_tokens"], cfg["timeout_sec"]), (True, 16384, 180))
+
+    def test_catalog_blocks_retired_models(self):
+        base = "https://example.invalid/v1"
+        old = runner.MODEL_CATALOG
+        self.addCleanup(setattr, runner, "MODEL_CATALOG", old)
+        runner.MODEL_CATALOG = {
+            "deepseek-v4.1-flash", "glm-5.4", "kimi-k3.1-pro",
+            "qwen3.8-flash", "qwen3.8-max", "qwen4-max",
+        }
+        roster = Roster.model_validate(runner.build_roster(base))
+        self.assertEqual(roster.total_qa_config()["model"], "glm-5.4")
+        self.assertEqual(roster.total_qa_config()["fallback_model"], "qwen4-max")
+        for stale in ("qwen3.7-max", "qwen3-coder-flash", "kimi-k2.7-code",
+                      "deepseek-v4.1-flash-1214"):
+            with self.assertRaises(SystemExit):
+                runner._check_model(stale)
+        # dry-config 不联网时仍保持静态可用映射；真实运行由 /models 清单拦截过期模型。
+        runner.MODEL_CATALOG = None
+        self.assertEqual(runner._check_model("qwen3.8-flash"), "qwen3.8-flash")
 
     def test_seam_stop(self):
         cp = [{"checkpoint_id": "X", "trigger_groups": ["G"]}]

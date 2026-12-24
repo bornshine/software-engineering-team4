@@ -45,7 +45,9 @@ class TestNewSEExecutionContract(ServiceChainFixture):
             return result
 
         with patch("orchestrator.engine.plan_architecture", side_effect=plan_with_hard_edge):
-            self.eng.load_project(FIXTURE)
+            # 与 ServiceChainFixture 的 L3 会话显式同一引擎，测试不依赖
+            # 本机 .studio_engine_plugins.json 中用户选择的默认引擎。
+            self.eng.load_project(FIXTURE, engine_plugin_id="web-canvas-ts")
         self.eng.apply_gate_decision(PROJECT, "G1", {"option": "confirm"})
         return super()._new_runtime({**l3, "execution_templates": []})
 
