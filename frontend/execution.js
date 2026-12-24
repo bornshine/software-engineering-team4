@@ -898,6 +898,67 @@ const executionBoard = (() => {
     return `<div class="exec-preview-grid">${cards}</div>`;
   }
 
+  if (status && globalThis.location?.pathname.startsWith("/execution/")) {
+    const play = document.createElement("button");
+    play.className = "quiet-btn";
+    play.textContent = "试玩窗";
+    status.before(play);
+    play.onclick = async () => {
+      const backdrop = document.getElementById("modal-backdrop");
+      const body = document.getElementById("modal-body");
+      const title = document.getElementById("modal-title");
+      title.textContent = "试玩窗";
+      const panel = document.createElement("div");
+      panel.textContent = "正在查找游戏包…";
+      body.replaceChildren(panel);
+      backdrop.classList.remove("hidden");
+      const card = body.closest(".modal-card");
+      const previous = card.style.width;
+      card.style.width = "min(110vh, 94vw)";
+      const observer = new MutationObserver(() => {
+        if (!backdrop.classList.contains("hidden") && panel.isConnected) return;
+        observer.disconnect();
+        panel.remove();
+        card.style.width = previous;
+      });
+      observer.observe(backdrop, { attributes: true, attributeFilter: ["class"] });
+      observer.observe(body, { childList: true });
+      try {
+        // API_BASE is "/execution" on the execution entry both direct and
+        // behind the Studio proxy; IN_STUDIO is false for a top-level
+        // proxied page, which made the fetch 404 there.
+        const prefix = API_BASE;
+        const response = await fetch(prefix + "/api/playwindow/packages");
+        if (!response.ok) throw new Error("HTTP " + response.status);
+        const { packages } = await response.json();
+        if (!panel.isConnected) return;
+        if (!packages.length) {
+          panel.textContent = "暂无可试玩的 HTML 或 Godot Web 整包。";
+          return;
+        }
+        panel.innerHTML = '<select aria-label="游戏版本" style="max-width:100%"></select><div class="exec-modal-iframe-wrap"></div>';
+        const select = panel.querySelector("select");
+        for (const p of packages) select.add(new Option(p.title + " · " + p.version_label, p.id));
+        select.onchange = () => {
+          const p = packages[select.selectedIndex];
+          title.textContent = "试玩窗 · " + p.title;
+          const frame = document.createElement("iframe");
+          frame.title = p.title + " · " + p.version_label;
+          // Godot uses same-origin workers and IndexedDB, and the Studio
+          // proxy drops CORS headers opaque-origin module imports need.
+          // Only install trusted local packages.
+          frame.sandbox = "allow-scripts allow-same-origin";
+          frame.allow = "fullscreen; gamepad";
+          frame.src = prefix + p.entry_url;
+          panel.lastElementChild.replaceChildren(frame);
+        };
+        select.onchange();
+      } catch (error) {
+        panel.textContent = "加载试玩包失败：" + error.message;
+      }
+    };
+  }
+
   async function openPreviewModal(groupId, taskId, relPath, kind, version) {
     const backdrop = document.getElementById("modal-backdrop");
     const titleEl = document.getElementById("modal-title");

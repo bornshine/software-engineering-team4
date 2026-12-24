@@ -1,0 +1,81 @@
+items:
+- asset_id: ART-001-STAGE0
+  req_id: ART-001
+  file: game/assets/art/art-001/art-001_stage0.svg
+  kind: overlay
+  size_px:
+  - 256
+  - 256
+  reuse_group: UI_INK_SEAL_SET
+  base_frame_id: ART-001-BASE-SEAL
+  variant: stage0
+  binds:
+    state_id: ST_WATER_CURSE_STAGE
+    value: 0
+  intent: 未染：共享圆形底框，仅焦墨细环，无水纹，负空间最大，与1/2/3档靠水纹圈数与墨核区分
+  source_route: procedural
+  state: stage0
+- asset_id: ART-001-STAGE1
+  req_id: ART-001
+  file: game/assets/art/art-001/art-001_stage1.svg
+  kind: overlay
+  size_px:
+  - 256
+  - 256
+  reuse_group: UI_INK_SEAL_SET
+  base_frame_id: ART-001-BASE-SEAL
+  variant: stage1
+  binds:
+    state_id: ST_WATER_CURSE_STAGE
+    value: 1
+  intent: 微澜：同一底框上叠加单条石青水纹弧线，缩略尺度下与0档靠青色弧线区分
+  source_route: procedural
+  state: stage1
+- asset_id: ART-001-STAGE2
+  req_id: ART-001
+  file: game/assets/art/art-001/art-001_stage2.svg
+  kind: overlay
+  size_px:
+  - 256
+  - 256
+  reuse_group: UI_INK_SEAL_SET
+  base_frame_id: ART-001-BASE-SEAL
+  variant: stage2
+  binds:
+    state_id: ST_WATER_CURSE_STAGE
+    value: 2
+  intent: 显相：双条对向石青水纹加中央焦墨点，密度与墨点在缩略下明显重于1档
+  source_route: procedural
+  state: stage2
+- asset_id: ART-001-STAGE3
+  req_id: ART-001
+  file: game/assets/art/art-001/art-001_stage3.svg
+  kind: overlay
+  size_px:
+  - 256
+  - 256
+  reuse_group: UI_INK_SEAL_SET
+  base_frame_id: ART-001-BASE-SEAL
+  variant: stage3
+  binds:
+    state_id: ST_WATER_CURSE_STAGE
+    value: 3
+  intent: 满溢：石青染底、三圈粗水纹、实心墨核加朱砂警示环，明暗与色相双重差异，1秒可辨
+  source_route: procedural
+  state: stage3
+- asset_id: ART-001-EDGE-INK
+  req_id: ART-001
+  file: game/assets/art/art-001/art-001_edge_ink.svg
+  kind: overlay
+  size_px:
+  - 1280
+  - 720
+  reuse_group: UI_INK_SEAL_SET
+  base_frame_id: ART-001-BASE-SEAL
+  variant: edge_ink_filter
+  binds:
+    state_id: ST_WATER_CURSE_STAGE
+    value: 3
+  intent: 边缘染墨滤镜：焦墨/石青仅覆盖画面四边（底部收边限于y>=694），中央字幕区(约y=560-700中段)与呈证热区完全留空，不遮挡交互
+  source_route: procedural
+  state: edge_ink_filter

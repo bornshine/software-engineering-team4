@@ -1,0 +1,284 @@
+{
+  "items": [
+    {
+      "line_id": "NAR-001-L01",
+      "req_id": "NAR-001",
+      "speaker": "玄奘（心声）",
+      "text": "不过一瓢河水，凉意入喉，何至于此。",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_DRINK_RIVER_WATER"
+        }
+      },
+      "order": 1
+    },
+    {
+      "line_id": "NAR-001-L02",
+      "req_id": "NAR-001",
+      "speaker": "玄奘（心声）",
+      "text": "腹中微澜，似有暗流。且按下不提，明日再作计较。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_WATER_CURSE_STAGE",
+          "values": [
+            1
+          ]
+        }
+      },
+      "order": 2
+    },
+    {
+      "line_id": "NAR-001-L03",
+      "req_id": "NAR-001",
+      "speaker": "玄奘（心声）",
+      "text": "朝堂之上，一句遮掩换来半日安稳。侥幸二字，终究靠不住。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_WATER_CURSE_STAGE",
+          "values": [
+            1
+          ]
+        }
+      },
+      "order": 3
+    },
+    {
+      "line_id": "NAR-001-L04",
+      "req_id": "NAR-001",
+      "speaker": "玄奘（心声）",
+      "text": "印记渐显，衣带之下已难自欺。再瞒下去，恐累及同行之人。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_WATER_CURSE_STAGE",
+          "values": [
+            2
+          ]
+        }
+      },
+      "order": 4
+    },
+    {
+      "line_id": "NAR-001-L05",
+      "req_id": "NAR-001",
+      "speaker": "玄奘（心声）",
+      "text": "国主目光如水，看破不说破。我避得了一时，避不了因果。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_WATER_CURSE_STAGE",
+          "values": [
+            2
+          ]
+        }
+      },
+      "order": 5
+    },
+    {
+      "line_id": "NAR-001-L06",
+      "req_id": "NAR-001",
+      "speaker": "玄奘（心声）",
+      "text": "满溢之相再无遮拦。与其在朝堂上支吾，不如直言求泉。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_WATER_CURSE_STAGE",
+          "values": [
+            3
+          ]
+        }
+      },
+      "order": 6
+    },
+    {
+      "line_id": "NAR-001-L07",
+      "req_id": "NAR-001",
+      "speaker": "玄奘（心声）",
+      "text": "事已至此，隐瞒反成负累。真话虽难出口，却是唯一去路。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_WATER_CURSE_STAGE",
+          "values": [
+            3
+          ]
+        }
+      },
+      "order": 7
+    },
+    {
+      "line_id": "NAR-001-L08",
+      "req_id": "NAR-001",
+      "speaker": "女儿国主",
+      "text": "法师肯以真面目示人，这落胎泉便不算白费。子母河水映的，从来不是身孕，是过境之人不敢落笔的真话。",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_BREAK_CURSE"
+        }
+      },
+      "order": 8
+    },
+    {
+      "line_id": "NAR-001-L09",
+      "req_id": "NAR-001",
+      "speaker": "玄奘",
+      "text": "此番因果，贫僧记下了。他日西行回望，子母河畔这一课，不敢或忘。",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_BREAK_CURSE"
+        }
+      },
+      "order": 9
+    },
+    {
+      "line_id": "NAR002-L01",
+      "req_id": "NAR-002",
+      "speaker": "太师",
+      "order": 1,
+      "variant": "low_suspicion",
+      "text": "贵客远来，未验文牒。且先依礼陈述来历，本座静听。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_COURT_SUSPICION",
+          "values": [
+            0,
+            39
+          ]
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L02",
+      "req_id": "NAR-002",
+      "speaker": "女儿国主",
+      "order": 2,
+      "variant": "low_suspicion",
+      "text": "太师既请贵客自陈，本宫便添一句：朱砂呈词尚未落笔，先生可从容。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_COURT_SUSPICION",
+          "values": [
+            0,
+            39
+          ]
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L03",
+      "req_id": "NAR-002",
+      "speaker": "太师",
+      "order": 3,
+      "variant": "mid_suspicion",
+      "text": "言辞避重就轻。子母河水性、通关文牒存疑之处，贵客须逐条答来。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_COURT_SUSPICION",
+          "values": [
+            40,
+            79
+          ]
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L04",
+      "req_id": "NAR-002",
+      "speaker": "女儿国主",
+      "order": 4,
+      "variant": "mid_suspicion",
+      "text": "太师问得细，是敬重礼法。先生答得实，也算全了本宫颜面。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_COURT_SUSPICION",
+          "values": [
+            40,
+            79
+          ]
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L05",
+      "req_id": "NAR-002",
+      "speaker": "太师",
+      "order": 5,
+      "variant": "high_suspicion",
+      "text": "满朝已然哗然，贵客仍执一词？再无实证，休怪旧礼不饶！",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_COURT_SUSPICION",
+          "values": [
+            80,
+            99
+          ]
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L06",
+      "req_id": "NAR-002",
+      "speaker": "女儿国主",
+      "order": 6,
+      "variant": "high_suspicion",
+      "text": "太师息怒。刀斧易出，真话难求。且容先生最后一陈，再论罪不迟。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_COURT_SUSPICION",
+          "values": [
+            80,
+            99
+          ]
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L07",
+      "req_id": "NAR-002",
+      "speaker": "太师",
+      "order": 7,
+      "variant": "exposed",
+      "text": "身份败露，铁证在案！来人，将这来历不明之辈押下，以正国法！",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_DEBATE_EXPOSED"
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L08",
+      "req_id": "NAR-002",
+      "speaker": "女儿国主",
+      "order": 8,
+      "variant": "exposed",
+      "text": "慢着。太师执法，本宫不拦。只是这真话，本宫还想亲自听完。",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_DEBATE_EXPOSED"
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L09",
+      "req_id": "NAR-002",
+      "speaker": "女儿国主",
+      "order": 9,
+      "variant": "exposed",
+      "text": "子母河水映的从来不是身孕，是过境之人不敢落笔的真话。先生，落笔吧。",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_DEBATE_EXPOSED"
+        }
+      }
+    },
+    {
+      "line_id": "NAR002-L10",
+      "req_id": "NAR-002",
+      "speaker": "太师",
+      "order": 10,
+      "variant": "exposed",
+      "text": "国主偏袒外人，成何体统！本师即刻启奏旧例，请国主三思。",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_DEBATE_EXPOSED"
+        }
+      }
+    }
+  ]
+}

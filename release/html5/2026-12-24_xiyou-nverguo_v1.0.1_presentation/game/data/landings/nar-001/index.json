@@ -1,0 +1,12 @@
+{
+  "source_task_id": "NAR-001",
+  "source_version": 1,
+  "source_sha256": "06a09282b048c8759c2ac8c6fd1521d3e6b422521a160502fbfb5935e14e32fb",
+  "references": [
+    {
+      "path": "game/data/narrative/nar-001/index.yaml",
+      "sha256": "16abe8ce8d3998a0c787bffa392a07889dada9d7c9a12f8658e33f8207686248"
+    }
+  ],
+  "implementation_notes": "运行时索引接入说明（SYS-LND-NAR-001）：运行时索引须引用本组已批准的叙事文件 game/data/narrative/nar-001/index.yaml（sha256: 16abe8ce8d3998a0c787bffa392a07889dada9d7c9a12f8658e33f8207686248），来源任务 NAR-001 v1（sha256: 06a09282b048c8759c2ac8c6fd1521d3e6b422521a160502fbfb5935e14e32fb）。验收标准 AC1：运行时索引引用本组已批准的叙事文件及版本。契约护栏：EVT_BREAK_CURSE、EVT_DRINK_RIVER_WATER、ST_WATER_CURSE_STAGE 为跨模块消费符号，XINTEG 联调通过前不得删除或改名。叙事内容须符合全局克制古雅语调，覆盖 ST_WATER_CURSE_STAGE=1/2/3 与两个触发事件，无空文本分支。"
+}

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <title>ART-002-02</title>
+  <polygon points="32,66 51,34 88,43 91,80 56,95" fill="#2E6F7E" fill-opacity="0.8" stroke="#1F2428" stroke-width="2" />
+  <line x1="64" y1="64" x2="17" y2="68" stroke="#B83227" stroke-width="2" />
+  <line x1="64" y1="64" x2="32" y2="30" stroke="#B83227" stroke-width="2" />
+  <line x1="64" y1="64" x2="70" y2="18" stroke="#B83227" stroke-width="2" />
+  <line x1="64" y1="64" x2="103" y2="40" stroke="#B83227" stroke-width="2" />
+  <line x1="64" y1="64" x2="107" y2="80" stroke="#B83227" stroke-width="2" />
+  <line x1="64" y1="64" x2="78" y2="108" stroke="#B83227" stroke-width="2" />
+  <line x1="64" y1="64" x2="38" y2="102" stroke="#B83227" stroke-width="2" />
+  <circle cx="44" cy="117" r="3" fill="#1F2428" />
+  <circle cx="64" cy="117" r="3" fill="#1F2428" />
+  <circle cx="83" cy="117" r="3" fill="#1F2428" />
+</svg>

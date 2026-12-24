@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>ART-001 stage1 微澜：单圈石青水纹</title>
+  <circle cx="128" cy="128" r="96" fill="#F3EDE0" stroke="#1F2428" stroke-width="8" fill-opacity="0.15"/>
+  <circle cx="128" cy="128" r="72" fill="none" stroke="#1F2428" stroke-width="4" stroke-opacity="0.35"/>
+  <path d="M76 128 Q102 108 128 128 T180 128" fill="none" stroke="#2E6F7E" stroke-width="8" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,52 @@
+{
+  "schema_version": "system/v1",
+  "req_id": "SYS-001",
+  "title": "子母河因果印记状态机",
+  "gdd_ref": "GDD-M01",
+  "priority": "P0",
+  "states": ["ST_WATER_CURSE_STAGE"],
+  "events": ["EVT_DRINK_RIVER_WATER", "EVT_BREAK_CURSE", "EVT_DEBATE_EXPOSED"],
+  "inputs": ["IN_CONCEAL_DISGUISE", "IN_SPRING_SAMPLE_SAMPLE"],
+  "initial_state": {
+    "ST_WATER_CURSE_STAGE": 0,
+    "curseLocked": false
+  },
+  "frame_policy": {
+    "break_priority_event": "EVT_BREAK_CURSE",
+    "suppressed_on_break": ["EVT_DEBATE_EXPOSED"]
+  },
+  "transitions": [
+    {
+      "id": "spring_sample_break_curse",
+      "on_input": "IN_SPRING_SAMPLE_SAMPLE",
+      "when_state": {"curseLocked": false},
+      "set_state": {"ST_WATER_CURSE_STAGE": 0, "curseLocked": true},
+      "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]},
+      "emit_events": ["EVT_BREAK_CURSE"]
+    },
+    {
+      "id": "drink_river_water_first_stain",
+      "on_event": "EVT_DRINK_RIVER_WATER",
+      "when_state": {"ST_WATER_CURSE_STAGE": 0, "curseLocked": false},
+      "set_state": {"ST_WATER_CURSE_STAGE": 1},
+      "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]},
+      "emit_events": ["EVT_DRINK_RIVER_WATER"]
+    },
+    {
+      "id": "conceal_overflow_exposed",
+      "on_input": "IN_CONCEAL_DISGUISE",
+      "when_state": {"ST_WATER_CURSE_STAGE": 3, "curseLocked": false},
+      "set_state": {"ST_WATER_CURSE_STAGE": 3},
+      "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]},
+      "emit_events": ["EVT_DEBATE_EXPOSED"]
+    },
+    {
+      "id": "conceal_increment_stage",
+      "on_input": "IN_CONCEAL_DISGUISE",
+      "when_state": {"ST_WATER_CURSE_STAGE": {"lt": 3}, "curseLocked": false},
+      "set_state": {"ST_WATER_CURSE_STAGE": "+1"},
+      "clamp": {"ST_WATER_CURSE_STAGE": [0, 3]},
+      "emit_events": []
+    }
+  ]
+}

@@ -2525,6 +2525,36 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             logger.debug("execution client disconnected while serving static: %s", exc)
         return True
 
+    def _playwindow(self, path: str) -> None:
+        from .playwindow import discover_packages, resolve_file
+        import shutil
+
+        packages = discover_packages()
+        if path == "/api/playwindow/packages":
+            self._send_json(200, {"packages": [p.metadata() for p in packages.values()]})
+            return
+        package_id, _, relative = path[len("/playwindow/"):].partition("/")
+        try:
+            package = packages[package_id]
+            file, mime = resolve_file(package, relative)
+            stream = file.open("rb")
+        except (KeyError, ValueError, OSError, RuntimeError):
+            self._send_error_json(404, "ERR_PLAYWINDOW_FILE", "试玩文件不存在")
+            return
+        with stream:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(file.stat().st_size))
+            self.send_header("Cache-Control", "no-store")
+            if package.kind == "godot-web":
+                self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+                self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+            elif self.headers.get("Origin") == "null":
+                # Sandbox without allow-same-origin uses an opaque origin for ES modules.
+                self.send_header("Access-Control-Allow-Origin", "null")
+            self.end_headers()
+            shutil.copyfileobj(stream, self.wfile)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         raw_path = unquote(parsed.path)
@@ -2532,6 +2562,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
 
         try:
+            play_path, _ = self._strip_prefix(raw_path)
+            if play_path == "/api/playwindow/packages" or play_path.startswith("/playwindow/"):
+                self._playwindow(play_path)
+                return
             raw_path = self._validated_path(raw_path)
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/jobs/([a-f0-9]{32})", self._strip_prefix(raw_path)[0])
             if m:
