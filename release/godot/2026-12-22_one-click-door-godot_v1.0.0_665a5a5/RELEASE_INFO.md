@@ -12,7 +12,7 @@
 | **负责人** | `bornshine`（执行层负责人） |
 
 ## 归档待补件
-- [ ] 请 `bornshine` 将本批次隔离发布仓的 `game/` 工程或导出可执行包/录屏文件放入本目录，用于统一展示与复验。
+- [x] `bornshine` 已于 2026-12-24 补入成品包 `one-click-door-godot-v1.0.0-RELEASED.zip`（完整 `game/` 工程，含 wav 音频；解压后用 Godot 4.7 打开 `game/project.godot` 试玩，连按气泡涨到阈值松手砸门）。
 
 ## 诚实边界说明
 - 本批次 `RELEASED` 时接缝检查（O6）尚未强制开启；后续 `52191ad` / `2a20609` 正在推进开启 `XINTEG-STATIC-01` 接缝门后的新批次全链路真跑。
