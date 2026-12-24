@@ -1294,6 +1294,75 @@ class Calls:
                 return spec.model_copy(update={"model": model_name})
             except Exception:
                 continue
+        if spec.adapter == "cli" and roster is not None:
+            # CLI 连续熔断且无同 provider 替代时，从同 Roster 内健康的 live API 槽位接管，
+            # 仍严守禁令与「执行 vs 验收」不碰撞。
+            avoid: set[tuple[str, str]] = set()
+            is_producer = False
+            role_discipline = None
+            for agent in getattr(roster, "producers", None) or []:
+                if agent is spec or (
+                    getattr(agent, "provider", None) == spec.provider
+                    and normalize_model_identity(getattr(agent, "model", "")) == current
+                ):
+                    is_producer = True
+                    role_discipline = getattr(agent, "discipline", None)
+                    break
+            if is_producer and role_discipline:
+                try:
+                    rev = roster.reviewer_for(role_discipline)
+                    if rev is not None:
+                        avoid.add((str(rev.provider), normalize_model_identity(rev.model)))
+                except Exception:
+                    pass
+                pool_peers = list(getattr(roster, "producers", None) or [])
+            else:
+                reviewers_map = getattr(roster, "reviewers", None) or {}
+                for disc, rev in reviewers_map.items():
+                    if rev is spec or (
+                        getattr(rev, "provider", None) == spec.provider
+                        and normalize_model_identity(getattr(rev, "model", "")) == current
+                    ):
+                        role_discipline = disc
+                        break
+                if role_discipline:
+                    for agent in getattr(roster, "producers", None) or []:
+                        if getattr(agent, "discipline", None) == role_discipline:
+                            avoid.add((str(agent.provider), normalize_model_identity(agent.model)))
+                pool_peers = list(reviewers_map.values())
+                total_qa = getattr(roster, "total_qa", None)
+                if total_qa is not None:
+                    pool_peers.append(total_qa)
+            for peer in pool_peers:
+                if getattr(peer, "adapter", None) != "api":
+                    continue
+                peer_norm = normalize_model_identity(getattr(peer, "model", ""))
+                if not peer_norm or is_banned_model(peer.model) or peer_norm in CIRCUIT_BANNED_MODELS:
+                    continue
+                if (str(peer.provider), peer_norm) in avoid:
+                    continue
+                try:
+                    return spec.model_copy(
+                        update={
+                            "adapter": peer.adapter,
+                            "provider": peer.provider,
+                            "model": peer.model,
+                            "api_base": peer.api_base,
+                            "api_key_env": peer.api_key_env,
+                            "api_key": peer.api_key,
+                            "fallback_model": peer.fallback_model,
+                            "timeout_sec": peer.timeout_sec,
+                            "max_attempts": peer.max_attempts,
+                            "reasoning_effort": peer.reasoning_effort,
+                            "max_tokens": peer.max_tokens,
+                            "stream": peer.stream,
+                            "stream_idle_timeout": peer.stream_idle_timeout,
+                            "reasoning_guard_sec": peer.reasoning_guard_sec,
+                            "reasoning_stall_sec": peer.reasoning_stall_sec,
+                        }
+                    )
+                except Exception:
+                    continue
         return None
 
     def _call_with_configured_fallback(self, spec: Model, instructions: str, context: dict) -> dict:

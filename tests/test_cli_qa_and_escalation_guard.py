@@ -445,6 +445,35 @@ class TestEscalationAndCircuitBreakerGuards(unittest.TestCase):
             self.assertEqual(CliRuntimeAdapter("role", runtime=rt, model=rt)._clean_model(), "")
         self.assertEqual(CliLlmClient(runtime="agy-cli", model="gemini-helium-high")._clean_model(), "gemini-helium-high")
 
+    def test_cli_circuit_breaker_fails_over_to_live_api_roster_peer(self) -> None:
+        from execution_plane.ai import Roster
+
+        roster = Roster.model_validate({
+            "mode": "live",
+            "producers": [
+                {"id": "system", "discipline": "system", "adapter": "cli", "provider": "agy-cli", "model": "gemini-helium-high"},
+                {"id": "narrative", "discipline": "narrative", "adapter": "api", "provider": "compatible", "model": "opencode-go/qwen3.8-max", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "SE_REAL_API_KEY"},
+                {"id": "art", "discipline": "art", "adapter": "api", "provider": "compatible", "model": "opencode-go/qwen3.8-max", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "SE_REAL_API_KEY"},
+                {"id": "audio", "discipline": "audio", "adapter": "api", "provider": "compatible", "model": "opencode-go/deepseek-v4.1-flash", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "SE_REAL_API_KEY"},
+            ],
+            "reviewers": {
+                "system": {"adapter": "api", "provider": "compatible", "model": "opencode-go/qwen4-max", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "SE_REAL_API_KEY"},
+                "narrative": {"adapter": "cli", "provider": "agy-cli", "model": "gemini-helium-medium"},
+                "art": {"adapter": "cli", "provider": "agy-cli", "model": "gemini-helium-high"},
+                "audio": {"adapter": "cli", "provider": "agy-cli", "model": "gemini-helium-medium"},
+            },
+            "dispatch": {"adapter": "api", "provider": "compatible", "model": "opencode-go/qwen3.8-flash", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "SE_REAL_API_KEY"},
+            "merge": {"adapter": "cli", "provider": "agy-cli", "model": "gemini-helium-medium"},
+            "total_qa": {"adapter": "api", "provider": "compatible", "model": "opencode-go/glm-5.4", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "QA_API_KEY"},
+        })
+        calls = Calls(BudgetGuard({}), circuit_breaker=ModelCircuitBreaker(threshold=2, cooldown_sec=60.0), roster=roster)
+        alt = calls._circuit_alternate(roster.producers[0])
+        self.assertIsNotNone(alt)
+        self.assertEqual(alt.adapter, "api")
+        self.assertEqual(alt.provider, "compatible")
+        self.assertEqual(alt.model, "opencode-go/qwen3.8-max")
+        self.assertEqual(alt.api_base, "http://127.0.0.1:3425/v1")
+
 
 if __name__ == "__main__":
     unittest.main()
