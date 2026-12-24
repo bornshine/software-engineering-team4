@@ -428,17 +428,75 @@
     }
   }
 
-  function emitL1State() {
+  const STUDIO_PROJECT_KEY = "rjgc_studio_active_project_v1";
+  const L1_VIEW_PREFS_KEY = "rjgc_l1_view_prefs_v1";
+
+  function safeReadStorage(key) {
+    try {
+      return typeof window !== "undefined" && window.localStorage ? window.localStorage.getItem(key) || "" : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function safeWriteStorage(key, val) {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        if (val) window.localStorage.setItem(key, String(val));
+        else window.localStorage.removeItem(key);
+      }
+    } catch (_) {
+      /* ignore storage errors */
+    }
+  }
+
+  function readL1ViewPrefs() {
+    try {
+      const raw = safeReadStorage(L1_VIEW_PREFS_KEY);
+      const obj = raw ? JSON.parse(raw) : null;
+      return obj && typeof obj === "object" ? obj : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function saveL1ViewPrefs(extra = {}) {
+    const payload = {
+      project_id: state.currentProjectId || state.session?.project_id || "",
+      view_step: state.viewStep || "step0",
+      page_mode: state.pageMode || "workspace",
+      creating_new: Boolean(state.viewStep === "step0" && extra.creating_new !== false),
+      ...extra,
+    };
+    safeWriteStorage(L1_VIEW_PREFS_KEY, JSON.stringify(payload));
+  }
+
+  function pickMostRecentProject(projects) {
+    if (!Array.isArray(projects) || !projects.length) return null;
+    const sorted = [...projects].sort((a, b) => {
+      const ta = String(a?.updated_at || a?.created_at || "");
+      const tb = String(b?.updated_at || b?.created_at || "");
+      return tb.localeCompare(ta);
+    });
+    return sorted[0] || null;
+  }
+
+  function emitL1State(opts = {}) {
     const s = state.session;
+    const userSelected = Boolean(opts.userSelected);
+    const fromStudio = Boolean(opts.fromStudio);
     notifyStudio("studio:l1-state", {
       project_id: s?.project_id || null,
       project_name: s?.project_name || s?.boundary?.project_name || s?.project_id || null,
       spec_version: s?.spec_version || null,
       stage: s?.stage || null,
+      view_step: state.viewStep || "step0",
       frozen_handoff_dir: s?.frozen_handoff_dir || null,
       frozen_canonical_sha256: s?.frozen_canonical_sha256 || null,
       page_mode: state.pageMode,
       projects_count: state.projects.length,
+      user_selected: userSelected,
+      from_studio: fromStudio,
     });
   }
 
@@ -529,7 +587,10 @@
     }
   }
 
-  function applySessionPayload(data, { autoFollowStage = true, triggerDeal = false } = {}) {
+  function applySessionPayload(
+    data,
+    { autoFollowStage = true, triggerDeal = false, userSelected = false, fromStudio = false, preserveViewStep = null } = {}
+  ) {
     state.session = data.session;
     state.directorReview = data.director_review || null;
     state.reader = data.reader || null;
@@ -541,7 +602,15 @@
       hit.spec_version = data.session.spec_version;
       if (data.session.project_name) hit.project_name = data.session.project_name;
     }
-    if (autoFollowStage) state.viewStep = stageToStepKey(data.session.stage);
+    if (preserveViewStep && STEPS.some((st) => st.key === preserveViewStep)) {
+      state.viewStep = preserveViewStep;
+    } else if (autoFollowStage) {
+      state.viewStep = stageToStepKey(data.session.stage);
+    }
+    if (state.currentProjectId) {
+      safeWriteStorage(STUDIO_PROJECT_KEY, state.currentProjectId);
+    }
+    saveL1ViewPrefs({ creating_new: state.viewStep === "step0" });
     if (triggerDeal) {
       state.dealAnimKey += 1;
       playTone("deal");
@@ -552,7 +621,7 @@
     renderAll();
     if (state.humanNotesOpen) renderHumanNotePanel();
     syncFloatingPanelsLayout();
-    emitL1State();
+    emitL1State({ userSelected, fromStudio });
     loadProjectDiscussion(state.currentProjectId);
   }
 
@@ -1468,7 +1537,7 @@
           setProjectMenuOpen(false);
           playTone("pick");
           state.pageMode = "workspace";
-          await loadProject(p.project_id);
+          await loadProject(p.project_id, { userSelected: true });
         };
         menuList.appendChild(item);
       }
@@ -1493,6 +1562,7 @@
       btn.onclick = () => {
         state.pageMode = "workspace";
         state.viewStep = st.key;
+        saveL1ViewPrefs({ creating_new: st.key === "step0" });
         renderAll();
       };
       nav.appendChild(btn);
@@ -1739,7 +1809,7 @@
         });
         finishLiveWait();
         await refreshProjectsList();
-        applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
+        applySessionPayload(data, { autoFollowStage: true, triggerDeal: true, userSelected: true });
         const modeLabel = IDEATION_ZH[data.session.boundary?.ideation_mode] || "多角度发散脑洞";
         const isAuto = $("s0-ideation").value === "auto";
         toast(isAuto ? `已按你的想法自动采用「${modeLabel}」` : `已生成「${modeLabel}」创意牌`, "ok");
@@ -5846,9 +5916,15 @@
     const res = await api("GET", "/api/projects");
     state.projects = res.projects || [];
   }
-  async function loadProject(pid) {
+  async function loadProject(pid, opts = {}) {
     const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
-    applySessionPayload(data, { autoFollowStage: true, triggerDeal: true });
+    applySessionPayload(data, {
+      autoFollowStage: true,
+      triggerDeal: true,
+      userSelected: Boolean(opts.userSelected),
+      fromStudio: Boolean(opts.fromStudio),
+      preserveViewStep: opts.preserveViewStep || null,
+    });
   }
 
   async function boot() {
@@ -5971,6 +6047,7 @@
       playTone("pick");
       state.pageMode = "workspace";
       state.viewStep = "step0";
+      saveL1ViewPrefs({ creating_new: true });
       renderAll();
     };
     document.addEventListener("click", (e) => {
@@ -6000,13 +6077,37 @@
         state.pageMode = "models";
         state.modelsLayer = { "#models-library": "library", "#models-orch": "orchestrator", "#models-execution": "execution" }[location.hash] || "library";
         renderAll();
-      } else if (state.projects.length) {
-        await loadProject(state.projects[0].project_id);
+        emitL1State();
       } else {
-        state.viewStep = "step0";
-        renderAll();
+        const urlPid = new URLSearchParams(location.search).get("project") || "";
+        const storedPid = safeReadStorage(STUDIO_PROJECT_KEY);
+        const prefs = readL1ViewPrefs();
+        if (!urlPid && prefs?.creating_new) {
+          state.viewStep = "step0";
+          renderAll();
+          emitL1State();
+        } else {
+          const targetPid =
+            [urlPid, storedPid, prefs?.project_id].find(
+              (id) => id && state.projects.some((p) => p.project_id === id)
+            ) || pickMostRecentProject(state.projects)?.project_id;
+          if (targetPid) {
+            const keepStep =
+              prefs && prefs.project_id === targetPid && prefs.view_step && prefs.view_step !== "step0"
+                ? prefs.view_step
+                : null;
+            await loadProject(targetPid, {
+              userSelected: false,
+              fromStudio: Boolean(urlPid),
+              preserveViewStep: keepStep,
+            });
+          } else {
+            state.viewStep = "step0";
+            renderAll();
+            emitL1State();
+          }
+        }
       }
-      emitL1State();
     } catch (err) {
       toast(`加载失败：${err.message}`, "err");
     }
@@ -6017,10 +6118,13 @@
         const msg = ev.data || {};
         if (msg.type === "studio:select-project" && msg.project_id) {
           try {
+            if (msg.project_id === state.currentProjectId && state.pageMode === "workspace" && state.viewStep !== "step0") {
+              return;
+            }
             state.pageMode = "workspace";
             await refreshProjectsList();
             if (state.projects.some((p) => p.project_id === msg.project_id)) {
-              await loadProject(msg.project_id);
+              await loadProject(msg.project_id, { userSelected: false, fromStudio: true });
             } else {
               renderAll();
               toast(`策划构思中暂无项目 ${msg.project_id}，可在此新建或切换其他项目`, "");

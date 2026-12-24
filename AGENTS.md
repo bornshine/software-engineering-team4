@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-24（阶段 1 `osjkasi` L2 减法收口：已统一两套平行 CCR 路由与治理 UI 至单一入口 `/api/projects/<id>/execution/criteria-change-requests` 并补齐 `withdraw`/`review` 交互；基于 `0.0.1` / `origin/new-SE@12e0d73`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-24（L2 G2 阻断展示/409 作业接管/`waiting_pilot` 提示修正、Magpie 本地建图修复、三层统一项目联动与刷新保留现场、计时/单输入系统场景编写加固；基于 `origin/new-SE@a7373ce`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -110,6 +110,12 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 审计记 `auto_approver`，不得冒充人工。
 
 ## 3. 当前状态（2026-12-24）
+
+- **L2 交互根治、三层项目统一联动与场景编写加固（2026-12-24，基于 `a7373ce`，待跨负责人复核 `se_contracts/` 与 `deliberation_frontend/`）**：
+  - L2 编排前端与本地建图（`osjkasi` 范围）：`frontend/app.js`（`?v=7.0.4`）与 `frontend/index.html` 修复字典形态 `dispatch_blockers`/`scenario_authoring_errors` 展示、刷新后从 `/control-jobs` 恢复 G2 审批与运行中按钮态、`409 ERR_JOB_CONFLICT` 自动接入 `active_job_id` 轮询，以及 `waiting_pilot` 误报红框与派发提示顺序（新增 `presentDispatchResult`）；`orchestrator/architecture_planner.py` 对本地 `magpie`/`ollama`/`lmstudio` provider 不再在缺 `MAGPIE_API_KEY` 环境变量时提前报错退回 `deterministic_fallback`。
+  - 三层统一项目联动与刷新保留现场（涉及 `studio_frontend/`、`frontend/`、`deliberation_frontend/`）：统一持久化 `rjgc_studio_active_project_v1`、`rjgc_studio_active_layer_v1` 与 URL `#layer=&project=`；`studio_frontend/app.js`（`?v=7.0.1`）刷新时向 iframe 注入 `?project=` 并广播 `studio:select-project`，拦截非用户触发的旧项目反向覆写；`deliberation_frontend/app.js`（`?v=7.0.1`）改为优先恢复当前项目与 `view_step`，空缓存按 `updated_at` 选最近项目（修复总回退字母序 `proj-25e762`）；`frontend/app.js` 保留 L2 视图偏好并在未送入项目时显示 `#l2-sync-notice`。
+  - 计时/单输入系统场景编写加固（涉及双签共享层 `se_contracts/scenario_runner.py`，未放宽任何防假绿门禁）：`_author_scenarios_via_llm` 新增 `all_contract_inputs` 与 `coverage_requirements` 载荷，强化首轮与 `revision` 的反 `inject_event` 回显、带 `input` 状态变化与 `negative_required` 约束提示。
+  - 验证范围：`py_compile` + 三前端 `node --check` + `ui_truth_frontend.test.mjs` + `test_arch_viz_frontend.mjs`（641 checks）+ 无头 DOM（87 checks）+ 定向 6 模块单测全绿（提交前新鲜复跑确认）；真实 API 实跑方面仅观察到 `proj-6cd5b6` 已过 G2 场景冻结并成功派发 `TG-BOOTSTRAP-TECH`（`TECH-001`），**尚未完成真机浏览器目视与完整 L1 Canary / L2 全链真实 API 复验**。
 
 - **阶段 1 L2 减法收口：双 CCR 平行路由与治理 UI 统一 + 自包含测试修复（2026-12-24，基于 `0353dd2`）**：
   - 删除 `orchestrator/server.py` 与 `orchestrator/engine.py` 中 4 条平行 Stage B CCR 路由与门面方法（`GET/POST /ccrs`、`POST /ccrs/<id>/decision`、`POST /acceptance-contract/changes/<id>/revoke` 及 `get_ccrs`/`submit_project_ccr`/`decide_project_ccr`/`revoke_project_contract_adjustment`），净减 109 行；

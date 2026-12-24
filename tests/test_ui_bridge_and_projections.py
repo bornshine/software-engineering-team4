@@ -505,6 +505,44 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         self.assertIn("expected_plan_sha256", app_js)
         self.assertIn("expected_acceptance_basis_sha256", app_js)
 
+    def test_g2_dispatch_blockers_and_job_conflict_recovery_contract(self) -> None:
+        app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+        index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("app.js?v=7.0.4", index_html)
+        for token in (
+            "normalizeDispatchBlockers",
+            "applyDispatchOutcomeToG2State",
+            "presentDispatchResult",
+            "getDispatchedRunningGroups",
+            "waiting_pilot",
+            "runExclusiveControlJob",
+            "attachActiveControlJob",
+            "ERR_JOB_CONFLICT",
+            "active_job_id",
+            "/control-jobs",
+            "syncControlActionButtons",
+        ):
+            self.assertIn(token, app_js)
+
+    def test_unified_project_sync_and_refresh_persistence_contract(self) -> None:
+        studio_js = (REPO_ROOT / "studio_frontend" / "app.js").read_text(encoding="utf-8")
+        studio_html = (REPO_ROOT / "studio_frontend" / "index.html").read_text(encoding="utf-8")
+        delib_js = (REPO_ROOT / "deliberation_frontend" / "app.js").read_text(encoding="utf-8")
+        delib_html = (REPO_ROOT / "deliberation_frontend" / "index.html").read_text(encoding="utf-8")
+        l2_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn("app.js?v=7.0.1", studio_html)
+        self.assertIn("app.js?v=7.0.1", delib_html)
+        for src in (studio_js, delib_js, l2_js):
+            self.assertIn("rjgc_studio_active_project_v1", src)
+        self.assertIn("setActiveProject", studio_js)
+        self.assertIn("rjgc_studio_active_layer_v1", studio_js)
+        self.assertIn("pickMostRecentProject", delib_js)
+        self.assertIn("rjgc_l1_view_prefs_v1", delib_js)
+        self.assertIn("pickPreferredProjectId", l2_js)
+        self.assertIn("rjgc_l2_view_prefs_v1", l2_js)
+        self.assertIn("renderL2SyncNotice", l2_js)
+
 
 if __name__ == "__main__":
     unittest.main()

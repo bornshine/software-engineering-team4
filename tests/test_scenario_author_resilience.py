@@ -161,6 +161,73 @@ class TestScenarioAuthorResilience(unittest.TestCase):
         self.assertGreaterEqual(len(scenarios), 1)
         self.assertGreaterEqual(len(rels), 1)
 
+    def test_llm_prompt_and_payload_include_all_inputs_coverage_and_anti_tautology_rules(self) -> None:
+        captured: list[dict] = []
+
+        def _capture(req, *, timeout):
+            payload = json.loads(req.data.decode("utf-8"))
+            captured.append(payload)
+            scenario = {
+                "schema_version": "scenario/v1",
+                "scenario_id": f"{self.sys_item.req_id}-S01",
+                "req_id": self.sys_item.req_id,
+                "covers": [f"{self.sys_item.req_id}-AC1"],
+                "initial_state": {},
+                "steps": [],
+                "expect": {"final_state": {}, "events_include": [], "events_exclude": []},
+            }
+            return _FakeResponse(
+                {"choices": [{"message": {"content": json.dumps({"scenarios": [scenario]}, ensure_ascii=False)}}]}
+            )
+
+        with patch("se_contracts.scenario_runner.open_http_request", side_effect=_capture), patch(
+            "se_contracts.scenario_runner.time.sleep"
+        ):
+            _author_scenarios_via_llm(
+                self.bundle,
+                self.sys_item,
+                self.contract,
+                self._qa_config(max_attempts=1),
+            )
+
+        self.assertEqual(len(captured), 1)
+        messages = captured[0]["messages"]
+        sys_msg = messages[0]["content"]
+        user_obj = json.loads(messages[1]["content"])
+        self.assertIn("all_contract_inputs", user_obj)
+        self.assertIn("coverage_requirements", user_obj)
+        self.assertIn("negative_required", user_obj["coverage_requirements"])
+        self.assertIn("严禁恒真与回显", sys_msg)
+        self.assertIn("all_contract_inputs", sys_msg)
+        self.assertIn("coverage_requirements.negative_required", sys_msg)
+
+        with tempfile.TemporaryDirectory(prefix="scenario_author_rev_") as tmp:
+            with patch(
+                "se_contracts.scenario_runner._author_scenarios_via_llm",
+                side_effect=[[], []],
+            ) as mock_llm, patch(
+                "se_contracts.scenario_runner.validate_scenarios",
+                side_effect=[
+                    OrchestratorError("ERR_SCENARIO_INVALID", "期望事件全部由 inject_event 注入提供"),
+                    OrchestratorError("ERR_SCENARIO_INVALID", "期望事件全部由 inject_event 注入提供"),
+                    None,
+                ],
+            ):
+                author_scenarios_for_sys(
+                    self.bundle,
+                    self.sys_item,
+                    self.contract,
+                    Path(tmp),
+                    is_mock_mode=False,
+                    qa_config=self._qa_config(fallback_model=""),
+                    error_out=[],
+                )
+        self.assertGreaterEqual(mock_llm.call_count, 2)
+        second_rev = mock_llm.call_args_list[1].kwargs.get("force_revision_note", "")
+        self.assertIn("inject_event", second_rev)
+        self.assertIn("all_contract_inputs", second_rev)
+        self.assertIn("events_exclude", second_rev)
+
 
 if __name__ == "__main__":
     unittest.main()

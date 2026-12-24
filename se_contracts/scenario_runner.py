@@ -23,6 +23,7 @@ from .scenario_policy import (
     state_bounds,
     build_coverage,
     compute_scenario_fingerprint,
+    derive_coverage_requirements,
     inspect_scenario_bundle,
     read_scenario_bundle,
 )
@@ -675,6 +676,14 @@ def _author_scenarios_via_llm(
         if sys_item.req_id in a.impacted_refs or sys_item.linked_gdd_ref in a.impacted_refs
     ]
     ac_list = [{"ac_id": f"{sys_item.req_id}-AC{i}", "text": txt} for i, txt in enumerate(sys_item.acceptance_criteria, start=1)]
+    seen_input_ids: Set[str] = set()
+    all_contract_inputs: List[Dict[str, Any]] = []
+    for inp in contract.inputs:
+        if inp.id in seen_input_ids:
+            continue
+        seen_input_ids.add(inp.id)
+        all_contract_inputs.append(inp.model_dump(mode="json"))
+    coverage_reqs = derive_coverage_requirements(sys_item, contract)
     user_payload = {
         "req_id": sys_item.req_id,
         "requirement": sys_item.model_dump(mode="json"),
@@ -682,6 +691,8 @@ def _author_scenarios_via_llm(
         "contract_states": [s.model_dump(mode="json") for s in contract.states],
         "contract_events": [e.model_dump(mode="json") for e in contract.events],
         "contract_inputs": [i.model_dump(mode="json") for i in contract.inputs if i.req_id == sys_item.req_id],
+        "all_contract_inputs": all_contract_inputs,
+        "coverage_requirements": coverage_reqs,
         "relevant_adrs": rel_adrs,
         "required_final_bounds": state_bounds(sys_item),
         "revision_note": force_revision_note,
@@ -695,6 +706,9 @@ def _author_scenarios_via_llm(
         "需求未给数值时禁止发明任意常量或照抄其他题材常量；验收条款声明 TARGET range 时预期值须落在其数值上下限内；"
         "同一输入存在多分支时必须用 actions.mode 区分，mode 语义须与需求/验收条款约定一致且模式匹配以回放器语义为准（规则与动作双方都声明 mode 时才要求一致）；"
         "frame 间隔不表达时长，禁止靠 frame 差区分分支。期望值只能由上述约定与需求数值推出。"
+        "严禁恒真与回显：expect.events_include 绝不能全部来自同场景 steps 中的 inject_event（例如计时/事件系统严禁先 inject_event: EVT_TIMER_TICK 再断言 events_include: [\"EVT_TIMER_TICK\"]）；"
+        "若场景使用 inject_event 刺激并断言状态变化（final_state 与 initial_state 不同），同场景 steps 必须同时包含至少一个合法契约 input 动作（优先 contract_inputs，涉及跨系统联动/计时推进时可用 all_contract_inputs），不得仅靠 inject_event 驱动状态变化；"
+        "若 coverage_requirements.negative_required 为真，必须至少编写 1 个包含合法契约 input 动作、断言 events_exclude 且同时具备真实状态变化或非注入 events_include 的反向场景（禁止空跑）。"
         "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
         '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
@@ -979,7 +993,12 @@ def author_scenarios_for_sys(
                         revision = (
                             f"{force_revision_note}\n上次校验失败：{gap.message}。"
                             "请返回修正后的完整场景集。每个场景必须断言状态变化"
-                            "（expect.final_state 与 initial_state 不同）或实现发出的事件；"
+                            "（expect.final_state 与 initial_state 不同）或实现发出的非注入事件；"
+                            "严禁把 inject_event 注入的事件放进 expect.events_include（禁止回显）；"
+                            "使用 inject_event 且断言状态变化时，必须在同场景 steps 中包含至少一个合法契约 input 动作"
+                            "（优先 contract_inputs，跨系统联动/计时推进可用 all_contract_inputs）；"
+                            "若 coverage_requirements.negative_required 为真，反向场景须同时带 input、"
+                            "events_exclude 以及真实状态变化或非注入 events_include；"
                             "边界场景须用契约输入驱动，在 expect.final_state 断言"
                             "到达上下界的终值，不能仅设置初值。"
                         )

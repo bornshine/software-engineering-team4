@@ -54,8 +54,31 @@
     custom: "自定义",
   };
 
+  const STUDIO_PROJECT_KEY = "rjgc_studio_active_project_v1";
+  const STUDIO_LAYER_KEY = "rjgc_studio_active_layer_v1";
+
+  function safeReadStorage(key) {
+    try {
+      return typeof window !== "undefined" && window.localStorage ? window.localStorage.getItem(key) || "" : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function safeWriteStorage(key, val) {
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        if (val) window.localStorage.setItem(key, String(val));
+        else window.localStorage.removeItem(key);
+      }
+    } catch (_) {
+      /* ignore storage errors */
+    }
+  }
+
   const state = {
     activeLayer: "deliberation",
+    activeProjectId: "",
     activeOverlay: null, // null | "models" | "plugins"
     l1: null,
     l2: null,
@@ -538,12 +561,65 @@
 
   function findActiveProjectId() {
     return (
-      state.l2?.project_id ||
+      state.activeProjectId ||
       state.l1?.project_id ||
+      state.l2?.project_id ||
       state.l3?.project_id ||
       (state.studioStatus?.links || [])[0]?.project_id ||
       ""
     );
+  }
+
+  function updateStudioHash(layer, projectId) {
+    if (typeof window === "undefined" || typeof history === "undefined") return;
+    const params = new URLSearchParams();
+    params.set("layer", layer || state.activeLayer || "deliberation");
+    if (projectId) params.set("project", projectId);
+    const nextHash = `#${params.toString()}`;
+    if (window.location.hash !== nextHash) {
+      history.replaceState(null, "", nextHash);
+    }
+  }
+
+  function frameHasSrc(frame) {
+    if (!frame) return false;
+    if (typeof frame.getAttribute === "function") {
+      return Boolean(frame.getAttribute("src") || frame.src);
+    }
+    return Boolean(frame.src);
+  }
+
+  function appendProjectParam(basePath, projectId) {
+    const clean = String(basePath || "").trim();
+    if (!projectId) return clean;
+    const urlObj = new URL(clean, window.location.origin || "http://127.0.0.1");
+    urlObj.searchParams.set("project", projectId);
+    return `${urlObj.pathname}${urlObj.search}${urlObj.hash}`;
+  }
+
+  function setActiveProject(projectId, { sourceLayer = null, broadcast = true, persist = true } = {}) {
+    const pid = String(projectId || "").trim();
+    if (!pid) return;
+    state.activeProjectId = pid;
+    if (persist) {
+      safeWriteStorage(STUDIO_PROJECT_KEY, pid);
+      updateStudioHash(state.activeLayer, pid);
+    }
+    if (broadcast) {
+      const originLayer = sourceLayer || "studio";
+      if (originLayer !== "deliberation" && state.l1?.project_id !== pid) {
+        postToFrame("frame-deliberation", { type: "studio:select-project", project_id: pid, source_layer: originLayer });
+      }
+      if (originLayer !== "orchestrator" && state.l2?.project_id !== pid) {
+        postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: pid, source_layer: originLayer });
+      }
+      if (originLayer !== "execution" && frameHasSrc($("frame-execution")) && state.l3?.project_id !== pid) {
+        postToFrame("frame-execution", { type: "studio:select-project", project_id: pid, source_layer: originLayer });
+      }
+    }
+    renderHeader();
+    refreshActiveProjectEvidence(false);
+    renderVerificationBanner();
   }
 
   function truthForLink(item) {
@@ -717,35 +793,38 @@
   function switchLayer(layer, { projectId = null, silentHash = false } = {}) {
     const target = ["orchestrator", "execution"].includes(layer) ? layer : "deliberation";
     state.activeLayer = target;
+    safeWriteStorage(STUDIO_LAYER_KEY, target);
     setOverlay(null);
+
+    if (projectId) {
+      setActiveProject(projectId, { sourceLayer: "studio", broadcast: true, persist: true });
+    }
+    const effectivePid =
+      projectId || state.activeProjectId || state.l1?.project_id || state.l2?.project_id || state.l3?.project_id || "";
 
     $("frame-deliberation").classList.toggle("active", target === "deliberation");
     $("frame-orchestrator").classList.toggle("active", target === "orchestrator");
     $("frame-execution").classList.toggle("active", target === "execution");
 
     if (!silentHash) {
-      const nextHash = `#layer=${target}`;
-      if (window.location.hash !== nextHash) {
-        history.replaceState(null, "", nextHash);
-      }
+      updateStudioHash(target, effectivePid);
     }
 
     if (target === "execution") {
       const frame = $("frame-execution");
-      const pid = projectId || state.l2?.project_id || state.l1?.project_id;
-      if (!frame.hasAttribute("src")) {
-        frame.src = `/execution/${pid ? `?project=${encodeURIComponent(pid)}` : ""}`;
+      if (!frameHasSrc(frame)) {
+        frame.src = `/execution/${effectivePid ? `?project=${encodeURIComponent(effectivePid)}` : ""}`;
       } else {
-        if (pid) postToFrame("frame-execution", { type: "studio:select-project", project_id: pid });
+        if (effectivePid) postToFrame("frame-execution", { type: "studio:select-project", project_id: effectivePid, source_layer: "studio" });
         postToFrame("frame-execution", { type: "studio:shown" });
       }
     } else if (target === "orchestrator") {
-      if (projectId) {
-        postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: projectId });
+      if (effectivePid && state.l2?.project_id !== effectivePid) {
+        postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: effectivePid, source_layer: "studio" });
       }
       setTimeout(() => postToFrame("frame-orchestrator", { type: "studio:shown" }), 40);
-    } else if (projectId) {
-      postToFrame("frame-deliberation", { type: "studio:select-project", project_id: projectId });
+    } else if (projectId || (effectivePid && state.l1?.project_id !== effectivePid && state.l1?.view_step !== "step0")) {
+      postToFrame("frame-deliberation", { type: "studio:select-project", project_id: effectivePid, source_layer: "studio" });
     }
   }
 
@@ -769,7 +848,7 @@
     }
 
     // 统一项目徽章
-    const activePid = state.l1?.project_id || state.l2?.project_id || state.l3?.project_id || "";
+    const activePid = state.activeProjectId || state.l1?.project_id || state.l2?.project_id || state.l3?.project_id || "";
     const activeLink = (status?.links || []).find((x) => x.project_id === activePid);
     const projPill = $("studio-active-project");
     if (activePid) {
@@ -1982,10 +2061,22 @@
     });
 
     $("frame-deliberation").addEventListener("load", () => {
+      if (state.activeProjectId) {
+        postToFrame("frame-deliberation", { type: "studio:select-project", project_id: state.activeProjectId, source_layer: "studio" });
+      }
       postToFrame("frame-deliberation", { type: "studio:request-state" });
     });
     $("frame-orchestrator").addEventListener("load", () => {
+      if (state.activeProjectId) {
+        postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: state.activeProjectId, source_layer: "studio" });
+      }
       postToFrame("frame-orchestrator", { type: "studio:request-state" });
+    });
+    $("frame-execution").addEventListener("load", () => {
+      if (state.activeProjectId) {
+        postToFrame("frame-execution", { type: "studio:select-project", project_id: state.activeProjectId, source_layer: "studio" });
+      }
+      postToFrame("frame-execution", { type: "studio:request-state" });
     });
 
     window.addEventListener("message", async (ev) => {
@@ -1993,18 +2084,35 @@
       const msg = ev.data || {};
       if (msg.type === "studio:l1-state") {
         state.l1 = msg;
+        if (
+          msg.project_id &&
+          (msg.user_selected === true ||
+            !state.activeProjectId ||
+            (state.activeLayer === "deliberation" && msg.project_id !== state.activeProjectId && msg.from_studio !== true))
+        ) {
+          setActiveProject(msg.project_id, { sourceLayer: "deliberation", broadcast: true, persist: true });
+        }
         await refreshStudioStatus();
         refreshActiveProjectEvidence(false);
       } else if (msg.type === "studio:l2-state") {
         state.l2 = msg;
+        if (msg.project_id && (msg.user_selected === true || !state.activeProjectId)) {
+          setActiveProject(msg.project_id, { sourceLayer: "orchestrator", broadcast: true, persist: true });
+        }
         await refreshStudioStatus();
         refreshActiveProjectEvidence(false);
       } else if (msg.type === "studio:l3-state") {
         state.l3 = msg;
+        if (msg.project_id && (msg.user_selected === true || !state.activeProjectId)) {
+          setActiveProject(msg.project_id, { sourceLayer: "execution", broadcast: true, persist: true });
+        }
         renderHeader();
         refreshActiveProjectEvidence(false);
         renderVerificationBanner();
       } else if (msg.type === "studio:pushed-to-orchestrator") {
+        if (msg.project_id) {
+          setActiveProject(msg.project_id, { sourceLayer: "deliberation", broadcast: false, persist: true });
+        }
         await refreshStudioStatus();
         switchLayer("orchestrator", { projectId: msg.project_id });
         const disp = (msg.dispatched_groups || []).length ? ` · 已派发 ${msg.dispatched_groups.join("、")}` : "";
@@ -2040,8 +2148,27 @@
 
   function boot() {
     bindEvents();
-    const initLayer = new URLSearchParams(window.location.hash.slice(1)).get("layer") || "deliberation";
+    const hashParams = new URLSearchParams(window.location.hash.slice(1));
+    const initLayer = hashParams.get("layer") || safeReadStorage(STUDIO_LAYER_KEY) || "deliberation";
+    const initProject = hashParams.get("project") || safeReadStorage(STUDIO_PROJECT_KEY) || "";
+    if (initProject) {
+      state.activeProjectId = initProject;
+      for (const [fid, basePath] of [
+        ["frame-deliberation", "/deliberation/"],
+        ["frame-orchestrator", "/orchestrator/"],
+      ]) {
+        const frame = $(fid);
+        if (!frame) continue;
+        const curSrc = (typeof frame.getAttribute === "function" ? frame.getAttribute("src") : frame.src) || basePath;
+        const nextSrc = appendProjectParam(curSrc, initProject);
+        if (nextSrc !== curSrc) {
+          if (typeof frame.setAttribute === "function") frame.setAttribute("src", nextSrc);
+          frame.src = nextSrc;
+        }
+      }
+    }
     switchLayer(initLayer, { silentHash: true });
+    updateStudioHash(state.activeLayer, state.activeProjectId);
     updateModeIndicator(null);
     renderVerificationBanner();
     refreshStudioStatus();
@@ -2060,6 +2187,14 @@
     renderProjectTruthBanner,
     applyVerificationBanner,
     collectVerificationExtra,
+    setActiveProject,
+    getStudioState: () => ({
+      activeLayer: state.activeLayer,
+      activeProjectId: state.activeProjectId,
+      l1: state.l1,
+      l2: state.l2,
+      l3: state.l3,
+    }),
   };
   if (typeof globalThis !== "undefined") globalThis.__studioUiTruth__ = uiTruthApi;
   if (typeof document !== "undefined" && typeof window !== "undefined") boot();
