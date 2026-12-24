@@ -81,6 +81,8 @@ def refresh_model_catalog(api_base, env="SE_REAL_API_KEY"):
     host = (urllib.parse.urlsplit(api_base).hostname or "").strip().lower()
     is_loopback = host in {"127.0.0.1", "localhost", "::1"}
     try:
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
         from se_llm.http_limits import read_body
         if is_loopback:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
