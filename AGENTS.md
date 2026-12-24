@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-24（删减收敛完成：彻底移除平行 Stage B `acceptance_governor`/`acceptance_migration`/Stage B1 死代码与前端死按钮，修复 `deliberation/engine.py` `fixes_applied` 计数 bug；定版 §2.2 功能边界并新增 §4.7 代码规范——强制统一模型池、HTTP 限额、禁静默吞错、单一事实源等；基于 `origin/new-SE@9e23b70`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-25（完成统一模型池 `--model-claims` 落地、L2 QA 证据分片与历史 SYS 反驳隔离、混合 CLI+HTTP 模型池加固与 XINTEG 契约符号截断 P0 修复；通过 **L1 Canary 2 组真实 API Godot 实测 PASS**（`TG-BOOTSTRAP-TECH` + `TG-M01` 激活，Google Gemini Helium + Anthropic Claude Sonnet 5.5 via `agy-cli` + 本机 Godot 4.7.2 无头引擎，报告 `docs/reports/12_25_L1_canary_godot_agy_multivendor_report.md`）；基于 `origin/new-SE@aa9d363`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -127,7 +127,17 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 - **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
 审计记 `auto_approver`，不得冒充人工。
 
-## 3. 当前状态（2026-12-24）
+## 3. 当前状态（2026-12-25）
+
+- **L1 Canary（2 组真 API Godot）实测 PASS（2026-12-25，基于 `origin/new-SE@aa9d363`，隔离 runtime，本机 Godot 4.7.2 无头控制台引擎，报告 `docs/reports/12_25_L1_canary_godot_agy_multivendor_report.md`；注意：仅 L1 Canary PASS，尚未 L2 全链 `RELEASED`）**：
+  - **动态模型池零硬编码实证**：因 `opencode-go` 周限额 429，全程通过 `tools/export_model_claims.py` 导出的 `--model-claims` 多厂商 `agy-cli` 池（Google `gemini-helium-high/medium` + `gemini-4-carbon-medium` 与 Anthropic `claude-sonnet-5-5-high/medium/low` 跨厂商异构，生产与独立 QA 严格分离）驱动真跑。
+  - **2 组目标全部激活（退出码 `0`，耗时 `18m10s`，用波 `2 / 6`）**：
+    - `TG-BOOTSTRAP-TECH`（`TECH-001`）：v1 经独立 QA 打回后 v2 修复通过，Godot 4.7.2 无头导入与单测 PASS、L2 独立 QA（`claude-sonnet-5-5-high`, `mode=real`）PASS，`MERGED`（commit `3df644b69e68` / tree `2f7460a5dc3e`）并激活 `TG-BOOTSTRAP-TECH-M0`。
+    - `TG-M01`（`SYS-001`）：**首版一次通过**（3 calls，0 错误），Godot 4.7.2 真实场景回放 PASS、`INTEG.BUILD.SMOKE` PASS、17 项合流核验（含全部 8 项 `V6.XINTEG.*`）PASS、L2 独立 QA（`claude-sonnet-5-5-high`, `mode=real`）PASS，`MERGED`（commit `02d68020d06e` / tree `506bab749b7e`）并激活 `TG-M01-M1`。
+  - **本轮落地的关键修复链（`58a14cb`..`aa9d363`）**：
+    - 批次 1+2 技术债清理（`235991a`）：`tools/export_model_claims.py` + `run_fullchain_godot.py --model-claims`；`se_contracts/_legacy_sys_rebuttal.py` 抽离；L0 全量门禁 `python tools/test_gate.py full --jobs 8` **138/138 模块 / 1,329 用例全绿（281.61s）**。
+    - 混合 CLI+HTTP 模型池与 L1/L2/L3 实测问题修复（`61eb891`、`42207c9`、`379a7c5`、`ab56c54`、`ded2b40`、`67dc563`、`aa9d363`）：修复 `agy-cli` >22KB 权限死锁、L2 QA / 场景作者 `adapter="cli"` 支持、本地网关 `reasoning_effort="none"` 与重试上限、否定语境误判存档与单调状态假矛盾、CLI→API 熔断切流，以及 `architecture_planner._clean_text` 截断契约符号 `ST_DOOR_PROGRESS → ST_DOOR_PR` 导致 `TG-M01` 6 次被 `V6.XINTEG.XINTEG-CORE-BEAT.4` 误拒的 P0 bug（本轮直接复测 PASS，定向 68/68 L0 回归通过）。
+  - **仍待推进**：同波第二切片 `TG-M04`（`SYS-002`）连续 2 次同错误指纹触发收敛硬闸 `WAITING_DISPOSITION`（`block_id=4c880bb1-db82-47cd-8eb9-cb05f630ba0e`），其余 7 组与 `TG-INTEG-RUNTIME` / `QA-FINAL` 尚未跑完；大文件分批拆分（Batch 3/4）与产品通用性清理待 Canary 后择机启动。
 
 - **真实全链 realrun9 未 RELEASED（2026-12-24，隔离 runtime，本机 magpie 网关，报告 `docs/reports/12_24_L2_L3_realrun9_run_report.md`）**：
   - 真实 L1 handoff 冻结（`realrun1/l1/handoff/one-click-door-godot/v1.0.0`，`8425a9ba5b678534`）；L2 真 LLM 建图成功（`arch source llm_repaired`, 无确定性回退，`published plan 64153aa80384f1db`，16 组/56 任务）；场景经 operator auto 审批后派发，L3 真跑 24 波，仅 `TG-BOOTSTRAP-TECH` 的 TECH-001 通过并 activate（唯一成功任务），其余 14 组因挂起未激活。
