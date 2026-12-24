@@ -162,6 +162,7 @@ class ApiRuntimeAdapter:
         api_key: Optional[str] = None,
         max_retries: int = 3,
         backoff_base_sec: float = 2.0,
+        reasoning_effort: Optional[str] = None,
     ) -> None:
         self.role = role
         self.provider = provider.strip().lower() or "openai"
@@ -176,6 +177,11 @@ class ApiRuntimeAdapter:
         self._inline_api_key = (api_key or "").strip()
         self.max_retries = max_retries
         self.backoff_base_sec = backoff_base_sec
+        if reasoning_effort is not None:
+            self.reasoning_effort = str(reasoning_effort).strip().lower()
+        else:
+            env_effort = (os.environ.get("SE_DELIB_REASONING_EFFORT") or "").strip().lower()
+            self.reasoning_effort = env_effort or ("none" if self._is_local_gateway() else "")
 
     def _is_local_gateway(self) -> bool:
         target = self.raw_api_base or self.api_base
@@ -217,6 +223,7 @@ class ApiRuntimeAdapter:
         include_temperature: bool = True,
         max_tokens: Optional[int] = None,
         include_stream: bool = True,
+        include_reasoning: bool = True,
     ) -> tuple[urllib.request.Request, str]:
         temp = 0.7 if task_kind in ("step1_draw_card", "step1_draw_cards_batch") else 0.25
         # 紧凑序列化：不发送多余空白，降低大载荷（如整份骨架 JSON）的 token 与传输开销
@@ -292,6 +299,8 @@ class ApiRuntimeAdapter:
             # 百炼等兼容网关对非流式大响应会断连（403/RemoteDisconnected/IncompleteRead），
             # 实证同载荷 stream=true 返回 200，故 openai_compat 默认走流式。
             req_payload["stream"] = True
+        if include_reasoning and self.reasoning_effort:
+            req_payload["reasoning_effort"] = self.reasoning_effort
         body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             f"{base}/chat/completions",
@@ -340,6 +349,7 @@ class ApiRuntimeAdapter:
         include_rf = True
         include_temp = True
         include_stream = True
+        include_reasoning = bool(self.reasoning_effort)
         cur_max_tokens: Optional[int] = None
         cur_sys_prompt = system_prompt
         req, protocol = self._build_http_request(
@@ -351,6 +361,7 @@ class ApiRuntimeAdapter:
             include_temperature=include_temp,
             max_tokens=cur_max_tokens,
             include_stream=include_stream,
+            include_reasoning=include_reasoning,
         )
         use_local_sem = is_loopback_url(req.full_url)
         http_timeout = max(30, min(timeout_sec, 180))
@@ -358,7 +369,8 @@ class ApiRuntimeAdapter:
         length_retry_used = False
         last_err = ""
         calls = 0
-        total_attempts = self.max_retries + 2
+        # 防止单专员因 5 次 × 180s 超时放大成 15 分钟卡死并占满网关并发槽位
+        total_attempts = max(1, min(3, self.max_retries + 1))
         if max_attempts is not None:
             try:
                 total_attempts = max(1, min(total_attempts, int(max_attempts)))
@@ -395,6 +407,7 @@ class ApiRuntimeAdapter:
                         include_temperature=include_temp,
                         max_tokens=cur_max_tokens,
                         include_stream=include_stream,
+                        include_reasoning=include_reasoning,
                     )
                     continue
                 parsed = extract_json_object(content)
@@ -425,6 +438,7 @@ class ApiRuntimeAdapter:
                         include_temperature=include_temp,
                         max_tokens=cur_max_tokens,
                         include_stream=include_stream,
+                        include_reasoning=include_reasoning,
                     )
                     continue
                 break
@@ -438,6 +452,9 @@ class ApiRuntimeAdapter:
                 low = detail.lower()
                 if exc.code == 400 and protocol == "openai_compat":
                     rebuilt = False
+                    if include_reasoning and ("reasoning_effort" in low or "reasoning" in low):
+                        include_reasoning = False
+                        rebuilt = True
                     if include_temp and "temperature" in low:
                         include_temp = False
                         rebuilt = True
@@ -462,6 +479,7 @@ class ApiRuntimeAdapter:
                             include_temperature=include_temp,
                             max_tokens=cur_max_tokens,
                             include_stream=include_stream,
+                            include_reasoning=include_reasoning,
                         )
                         continue
                 if _is_quota_exhausted(exc.code, detail):

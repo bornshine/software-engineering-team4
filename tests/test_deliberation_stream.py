@@ -184,6 +184,47 @@ class TestStreamSupport(unittest.TestCase):
         self.assertEqual(protocol2, "anthropic_native")
         self.assertNotIn(b"stream", req2.data)
 
+    def test_local_gateway_sends_reasoning_effort_none_and_strips_on_400(self):
+        adapter = ApiRuntimeAdapter(
+            "specialist:narrative",
+            provider="compatible",
+            model="opencode-go/qwen3.8-max",
+            api_base="http://127.0.0.1:3425/v1",
+            api_key="magpie",
+            backoff_base_sec=0.0,
+        )
+        err_detail = b'{"error": {"message": "unsupported parameter: reasoning_effort"}}'
+        http_err = urllib.error.HTTPError(
+            "http://127.0.0.1:3425/v1/chat/completions",
+            400,
+            "Bad Request",
+            Message(),
+            io.BytesIO(err_detail),
+        )
+        ok_body = json.dumps(
+            {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok": true}'}}]}
+        ).encode("utf-8")
+        seen_payloads = []
+
+        def fake_open(req, *, timeout):
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            if len(seen_payloads) == 1:
+                raise http_err
+            return _FakeResp(ok_body, "application/json")
+
+        with mock.patch.object(api_adapter, "_open_http_request", side_effect=fake_open):
+            out = adapter.invoke("step3_fill", "sys", {"a": 1})
+        self.assertTrue(out.ok, out.error_message)
+        self.assertEqual(seen_payloads[0].get("reasoning_effort"), "none")
+        self.assertNotIn("reasoning_effort", seen_payloads[1])
+
+    def test_total_attempts_capped_at_three(self):
+        adapter = _make_adapter()
+        with mock.patch.object(api_adapter, "_open_http_request", side_effect=TimeoutError("timed out")):
+            out = adapter.invoke("step3_fill", "sys", {"a": 1})
+        self.assertFalse(out.ok)
+        self.assertEqual(out.calls_used, 3)
+
 
 if __name__ == "__main__":
     unittest.main()
