@@ -304,7 +304,7 @@ class TestL23ScenarioPolicy(unittest.TestCase):
                 "ST_DOOR_PROGRESS 严格单调递增，从 0.0 推进至 1.0，绝不回退。",
             ],
             acceptance_criteria=[
-                "[SYS-MONO-AC1][HARD] 点击推门后 ST_DOOR_PROGRESS 由 0.0 推进至 1.0；反例：存在存档按钮。",
+                "[SYS-MONO-AC1][HARD] 点击推门后 ST_DOOR_PROGRESS 由 0.0 推进至 1.0；反例为存在菜单/设置/存档/重试控件。",
             ],
             exposed_state_ids=[
                 StateDef(

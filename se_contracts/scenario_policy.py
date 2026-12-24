@@ -47,7 +47,7 @@ _SAVE_LOAD_NEGATION_RE = re.compile(
     r"(?:无|没有|不含|不包含|不支持|无需|不涉及|不新增|不提供|不得|禁止|严禁|不可|不能|不要|非|免|\bno\b|\bwithout\b|\bforbid\w*|\bdisable\w*)",
     re.I,
 )
-_COUNTEREXAMPLE_RE = re.compile(r"反例\s*[:：].*$")
+_COUNTEREXAMPLE_RE = re.compile(r"(?:反例|负面示例|错误示例|禁止示例|counterexample)\s*(?:[:：为是]|包括)?.*$", re.I)
 _MONOTONIC_INC_RE = re.compile(r"单向|不可逆|只增不减|单调递增|绝不回退|不回退|不递减|monotonic|non-decreasing", re.I)
 _DAY_RE = re.compile(r"第\s*([零一二三四五六七八九十百\d]+)\s*日")
 _RANGE_RE = re.compile(r"(-?\d+)\s*(?:\.\.|~|～|至|-)\s*(-?\d+)")
