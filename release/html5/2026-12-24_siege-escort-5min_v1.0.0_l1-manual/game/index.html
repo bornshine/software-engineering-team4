@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>红章断桥 · 器械截获与运输护送</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <main class="stage-wrap" aria-label="红章断桥中世纪器械护送战场">
+    <canvas id="battlefield" width="1280" height="720"></canvas>
+
+    <!-- 极简纯图标版画 HUD（零文字噪音，对白/标题页自动隐藏） -->
+    <header id="hud-top" class="hud-top hidden">
+      <div class="hud-cluster">
+        <span id="hud-act" class="act-seal" title="第一幕 · 巧取夺械">壹</span>
+        <div id="hud-player-hp" class="player-hp-strip" title="沈骁轻甲护心（弹反/暗夜影袭可恢复 1 格）"></div>
+        <button id="btn-torch" type="button" class="icon-btn torch lit" title="切换火把：炽火 / 暗夜 (Q)">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+            <path id="ico-torch-path" d="M12 2c2.5 3.6 5.5 6.4 5.5 10.2A5.5 5.5 0 0 1 6.5 12.2C6.5 9.2 8.4 6.7 10 4.8c.2 1.8 1.2 2.9 2.3 3.2C11.4 5.8 11.4 3.8 12 2z" />
+          </svg>
+          <kbd>Q</kbd>
+        </button>
+        <span id="hud-stealth" class="icon-badge exposed" title="行踪暴露 · 追兵压境">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
+            <path id="ico-eye-path" d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6-10-6-10-6zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" />
+          </svg>
+        </span>
+        <span id="hud-clock" class="clock-tag">0:00</span>
+      </div>
+
+      <!-- 中央极简载重路程轴 + 木锤耐久格 + Boss 铁印条 -->
+      <div class="hud-center-wrap">
+        <div class="hud-route" title="攻城木锤推进进度与耐久">
+          <div class="route-line-row">
+            <div class="route-track">
+              <div id="hud-progress-fill" class="route-fill"></div>
+              <span id="hud-ram-marker" class="route-marker" style="left: 0%">
+                <svg viewBox="0 0 20 14" aria-hidden="true">
+                  <path d="M2 9L5 3h9l3 6H2zm3 3a2 2 0 1 0 0-4 2 2 0 0 0 0 4zm10 0a2 2 0 1 0 0-4 2 2 0 0 0 0 4z" />
+                </svg>
+              </span>
+            </div>
+            <svg class="gate-ico" viewBox="0 0 20 20" aria-hidden="true">
+              <path d="M3 18V7l7-5 7 5v11h-4v-6H7v6H3z" />
+            </svg>
+          </div>
+          <div id="hud-ram-hp" class="ram-hp-strip" aria-label="载重耐久"></div>
+        </div>
+
+        <div id="hud-boss-bar" class="boss-bar hidden" aria-label="断桥铁监 铁砧·霍恩">
+          <span class="boss-name">铁砧·霍恩</span>
+          <div id="hud-boss-seals" class="boss-seals"></div>
+        </div>
+      </div>
+
+      <div class="hud-cluster">
+        <div id="hud-roster" class="roster-strip" title="铁盾营士卒状态"></div>
+        <div class="form-group" role="group" aria-label="三军阵切换">
+          <button type="button" class="form-btn active" data-form="ESCORT" title="[1] 护车推阵 · 最大推力">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 14l3-7h12l3 7H3zm4 5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5zm10 0a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5z"/></svg>
+            <kbd>1</kbd>
+          </button>
+          <button type="button" class="form-btn" data-form="CIRCLE" title="[2] 环身圆阵 · 举盾挡箭·隐蔽潜行">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2L4 5.5v6.2c0 5 3.4 9.6 8 10.8 4.6-1.2 8-5.8 8-10.8V5.5L12 2z"/></svg>
+            <kbd>2</kbd>
+          </button>
+          <button type="button" class="form-btn" data-form="SNAKE" title="[3] 一字长蛇 · 疾冲穿刺·七进七出">
+            <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 13h14v3l6-4-6-4v3H2v2z"/></svg>
+            <kbd>3</kbd>
+          </button>
+        </div>
+        <button id="btn-codex" type="button" class="icon-btn" title="战法卷轴 / 机制图鉴 (Tab)">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 15h-2v-2h2v2zm1.5-6.6c-.9.7-1.5 1.3-1.5 2.6h-2v-.5c0-1.5.7-2.4 1.8-3.2.7-.5 1.2-1 1.2-1.8a2 2 0 0 0-4 0H8a4 4 0 0 1 8 0c0 1.4-.6 2.2-1.5 2.9z"/></svg>
+        </button>
+        <button id="btn-mute" type="button" class="icon-btn" title="开关声景">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path id="ico-mute-path" d="M3 9v6h4l5 5V4L7 9H3zm13.5 3A4.5 4.5 0 0 0 14 7.97v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/></svg>
+        </button>
+        <button id="btn-reset" type="button" class="icon-btn danger" title="重开本局">
+          <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.75 10h-2.1A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- 典雅开场标题画面（替代杂乱简报盒） -->
+    <section id="title-overlay" class="title-overlay" aria-label="红章断桥开场标题">
+      <div class="title-card">
+        <div class="title-header">
+          <div class="title-seal">红章<br />断桥</div>
+          <div class="title-meta">
+            <h1>红章断桥</h1>
+            <p class="title-sub">器械截获 · 明暗潜行 · 三阵破城</p>
+          </div>
+        </div>
+
+        <div class="intent-row" role="radiogroup" aria-label="起手战法立意">
+          <button type="button" class="plan-card" data-plan="FIRE_SNAKE">
+            <strong>炽火急行</strong>
+            <span>亮火 [3] 长蛇疾冲清道，切 [1] 全速飙车冲关</span>
+          </button>
+          <button type="button" class="plan-card" data-plan="DARK_CIRCLE">
+            <strong>暗夜影袭</strong>
+            <span>熄火 [2] 圆阵零箭雨偷运，影步绕背一击秒杀</span>
+          </button>
+          <button type="button" class="plan-card" data-plan="HOLD_SACRIFICE">
+            <strong>立旗断后</strong>
+            <span>窄口 [F] 死士断后卡追兵，[G] 吹哨灵活召回</span>
+          </button>
+        </div>
+
+        <div class="title-actions">
+          <button id="btn-open-codex-title" type="button" class="ghost-btn">战法卷轴（机制图鉴）</button>
+          <button id="btn-start" type="button" class="march-btn">拔刀出击</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第一幕互动教学极简按键胶囊（仅第一幕教学节拍时浮现，完成即隐去） -->
+    <div id="tutorial-pill" class="tutorial-pill hidden" aria-live="polite">
+      <div id="tut-dots" class="tut-dots"></div>
+      <kbd id="tut-keys"></kbd>
+      <span id="tut-hint"></span>
+    </div>
+
+    <!-- 武士零 × 任天堂式底部剧场对话框（含角色版画肖像与打字机对白） -->
+    <section id="dialogue-box" class="dialogue-box hidden" aria-label="角色剧情对话">
+      <div id="dlg-portrait" class="dlg-portrait" aria-hidden="true"></div>
+      <div class="dlg-body">
+        <div class="dlg-speaker-row">
+          <strong id="dlg-name"></strong>
+          <span id="dlg-title"></span>
+        </div>
+        <p id="dlg-text"></p>
+      </div>
+      <div class="dlg-controls">
+        <button id="btn-dlg-next" type="button" class="dlg-next-btn">继续 ▾</button>
+        <button id="btn-dlg-skip" type="button" class="dlg-skip-btn">跳过 (Esc)</button>
+      </div>
+    </section>
+
+    <!-- 战法卷轴（机制与车具图鉴弹窗，游戏中按 Tab/? 随时暂停查阅） -->
+    <section id="codex-modal" class="codex-modal hidden" role="dialog" aria-modal="true" aria-label="战法卷轴">
+      <div class="codex-scroll">
+        <div class="codex-head">
+          <div>
+            <h2>战法卷轴 · 器械与机制图鉴</h2>
+            <p>所有机制收纳于此卷，战场画面保持纯净无字干扰；按 Tab / Esc 随时收卷续战</p>
+          </div>
+          <button id="btn-close-codex" type="button" class="march-btn small">收卷续战</button>
+        </div>
+
+        <div class="codex-grid">
+          <article class="codex-card">
+            <div class="codex-art">
+              <svg viewBox="0 0 120 56"><rect x="14" y="28" width="84" height="10" fill="#171512"/><polygon points="22,28 34,10 82,10 92,28" fill="#6D593A" stroke="#171512" stroke-width="2"/><rect x="82" y="21" width="24" height="10" fill="#262A30"/><circle cx="32" cy="44" r="8" fill="#917852" stroke="#171512" stroke-width="3"/><circle cx="80" cy="44" r="8" fill="#917852" stroke="#171512" stroke-width="3"/><polygon points="84,8 90,1 96,8" fill="#E29E52"/></svg>
+            </div>
+            <h3>一 · 攻城木锤（核心载重）与 3 甲容错</h3>
+            <ul>
+              <li><strong>唯一胜负核心</strong>：护送木锤撞开城门即胜；木锤耐久（12格）归零即败。</li>
+              <li><strong>急行推运</strong>：士卒贴车 +1.0 推力，主角贴车按 <b>D</b> 亲推再加 <b>+1.6 推力</b>，炽火下可高速飙车冲关！</li>
+              <li><strong>护甲回复</strong>：沈骁拥有 <b>3 格轻甲</b>，完美弹反或暗夜影袭可恢复 1 格护甲。</li>
+            </ul>
+          </article>
+
+          <article class="codex-card">
+            <div class="codex-art">
+              <svg viewBox="0 0 120 56"><rect x="0" y="0" width="120" height="56" fill="#121822"/><polygon points="62,24 114,6 114,50" fill="rgba(220,48,38,0.36)" stroke="#F7F0DF" stroke-dasharray="4 3"/><rect x="52" y="18" width="12" height="30" fill="#484E56"/><circle cx="28" cy="30" r="16" fill="rgba(232,223,204,0.25)"/><rect x="23" y="20" width="10" height="26" fill="#E8DFCC"/><path d="M35 28L51 22" stroke="#DC3026" stroke-width="2.5"/></svg>
+            </div>
+            <h3>二 · 炽火急行 vs 暗夜影袭（Q）</h3>
+            <ul>
+              <li><strong>炽火亮灯</strong>：木锤极速飙车与全图视野，但暴露招来箭雨、追兵与巨监精准锁定。</li>
+              <li><strong>暗夜影步</strong>：移速依旧迅捷、<strong>翻滚更快更短 CD</strong>；对未警戒敌人出刀触发<strong>长距影袭一击秒杀</strong>（无视塔盾/架刀）！</li>
+              <li><strong>真隐匿红利</strong>：熄火 1.65 秒即入隐匿——<strong>弩手全瞎零箭雨、追兵近乎停刷</strong>，木锤仍保 72% 稳健推速，还能打乱断桥巨监瞄准！</li>
+            </ul>
+          </article>
+
+          <article class="codex-card">
+            <div class="codex-art">
+              <svg viewBox="0 0 120 56"><ellipse cx="38" cy="44" rx="26" ry="7" fill="none" stroke="#171512" stroke-dasharray="4 3" stroke-width="1.6"/><rect x="20" y="20" width="8" height="22" fill="#484E56"/><rect x="34" y="16" width="10" height="26" fill="#171512"/><rect x="49" y="20" width="8" height="22" fill="#484E56"/><path d="M74 34h36" stroke="#BA251E" stroke-width="3"/><polygon points="114,34 104,28 104,40" fill="#BA251E"/><rect x="76" y="20" width="7" height="18" fill="#484E56"/><rect x="88" y="20" width="7" height="18" fill="#484E56"/><rect x="100" y="18" width="8" height="20" fill="#171512"/></svg>
+            </div>
+            <h3>三 · 三军阵与调兵（1/2/3 · F · G）</h3>
+            <ul>
+              <li><b>[1] 护车推阵</b>：全员贴车全力推运（最高推力），配合炽火飙车最爽。</li>
+              <li><b>[2] 环身圆阵</b>：围主将 360° 举盾，替主挡箭且箭伤 -75%、缩窄暗夜发现距，靠车仍可 0.72× 推运。</li>
+              <li><b>[3] 一字长蛇</b>：排单列随主将 1.38× 疾冲齐刺杀穿敌阵；<b>[F]</b> 插旗留 1 兵断后，<b>[G]</b> 吹哨归阵。</li>
+            </ul>
+          </article>
+
+          <article class="codex-card">
+            <div class="codex-art">
+              <svg viewBox="0 0 120 56"><rect x="34" y="6" width="52" height="36" fill="#171512" stroke="#DC3026" stroke-width="1.8"/><rect x="44" y="16" width="10" height="4" fill="#DC3026"/><rect x="66" y="16" width="10" height="4" fill="#DC3026"/><rect x="10" y="32" width="22" height="18" fill="#262A30" stroke="#F7F0DF" stroke-width="1.8"/><rect x="88" y="20" width="20" height="16" fill="#917852" stroke="#171512" stroke-width="1.8"/><rect x="0" y="46" width="120" height="10" fill="#6D593A"/></svg>
+            </div>
+            <h3>四 · 断桥巨监「铁砧·霍恩」（控车与双流派）</h3>
+            <ul>
+              <li><strong>绝不堵门但擅控车</strong>：巨监在深渊后方双臂齐发——<strong>火油落地成焦油滩减速、铁桩砸地阻车（2刀劈碎）、巨拳重砸震退震僵</strong>！</li>
+              <li><strong>流派① 急行冲门</strong>：开炽火急行砍桩避红框（或熄火干扰瞄准），顶住前后夹击冲破城门！</li>
+              <li><strong>流派② 破拳轰渊</strong>：弹反巨拳星光再斩碎、<b>左键劈返火油桶</b>直轰面门——碎其 3 印轰入深渊！</li>
+            </ul>
+          </article>
+        </div>
+
+        <div class="codex-keys-bar">
+          <span><b>A / D</b> 移动·贴车亲推</span>
+          <span><b>左键 / J</b> 劈砍·弹反·暗杀·劈返箭/油桶</span>
+          <span><b>空格 / 右键</b> 无敌翻滚</span>
+          <span><b>Q</b> 炽火/暗夜</span>
+          <span><b>1 / 2 / 3</b> 护车/圆阵/长蛇</span>
+          <span><b>F / G</b> 插旗死守 / 吹哨集结</span>
+          <span><b>R</b> 瞬返检查点</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 武士零式极速折戟瞬返条 -->
+    <div id="death-banner" class="death-banner hidden" role="alert">
+      <div class="death-info">
+        <strong id="death-title">【重戟斩落】</strong>
+        <span id="death-detail"></span>
+      </div>
+      <div class="death-actions">
+        <button id="btn-rewind" type="button" class="rewind-btn">瞬返本幕（空格 / R）</button>
+        <button id="btn-full-restart" type="button" class="wood-btn">重开</button>
+      </div>
+    </div>
+
+    <!-- 破城终局朱章海报结算（极简酷炫、图标与数据可视化，零啰嗦大段文字） -->
+    <section id="settle-overlay" class="settle-overlay hidden" aria-label="破城胜利结算">
+      <div class="settle-poster">
+        <div class="settle-hero">
+          <div id="settle-seal" class="settle-seal">全师<br />破城</div>
+          <div class="settle-title-block">
+            <div class="settle-kicker">红章断桥 · 破城终局</div>
+            <h2 id="settle-title">破城</h2>
+            <div id="settle-meta" class="settle-meta"></div>
+          </div>
+        </div>
+
+        <div class="settle-metrics">
+          <div class="metric-tile">
+            <span class="metric-label">斩敌</span>
+            <strong id="m-kills" class="metric-num">0</strong>
+            <div id="m-kills-sub" class="metric-sub"></div>
+          </div>
+
+          <div class="metric-tile">
+            <span class="metric-label">巨监铁印</span>
+            <div id="m-boss-gems" class="metric-gems"></div>
+            <div id="m-boss-sub" class="metric-sub"></div>
+          </div>
+
+          <div class="metric-tile">
+            <span class="metric-label">铁盾余部</span>
+            <div id="m-allies-icons" class="metric-allies"></div>
+            <div id="m-allies-sub" class="metric-sub"></div>
+          </div>
+
+          <div class="metric-tile">
+            <span class="metric-label">炽火 · 暗夜</span>
+            <div class="split-meter">
+              <div id="m-lit-bar" class="split-lit" style="width: 50%"></div>
+              <div id="m-dark-bar" class="split-dark" style="width: 50%"></div>
+            </div>
+            <div id="m-light-sub" class="metric-sub"></div>
+          </div>
+        </div>
+
+        <div class="settle-footer">
+          <div id="mod-grid" class="mod-pills" role="radiogroup" aria-label="挑战变异档"></div>
+          <button id="btn-victory-replay" type="button" class="restart-btn">再战一局</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="js/spec.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/engine.js"></script>
+  <script src="js/renderer.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
