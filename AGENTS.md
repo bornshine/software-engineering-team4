@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-24（L2 G2 阻断展示/409 作业接管/`waiting_pilot` 提示修正、Magpie 本地建图修复、三层统一项目联动与刷新保留现场、计时/单输入系统场景编写加固；基于 `origin/new-SE@a7373ce`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-24（新增 §4.6 L2↔L3 对接合作规范；L2 G2 阻断展示/409 作业接管/`waiting_pilot` 提示修正、Magpie 本地建图修复、三层统一项目联动与刷新保留现场、计时/单输入系统场景编写加固；基于 `origin/new-SE@a7373ce`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -388,6 +388,91 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 4. **隔离运行**：必须使用全新隔离 `runtime root`（如临时目录，不污染仓库与生产状态），密钥仅经环境变量注入，**严禁在测试过程中修改源码、改 SQLite、锁场景或降标准来“修绿”**。
 5. **止损护栏**：单组同错误码/同指纹连续 2–3 波无进展或外部网关持续 502/429 时立即停波止损并保留日志，不盲目空烧预算。
 6. **标准交付报告**：报告固定写入 `docs/reports/`，只写清 5 项——① 测试 commit SHA 与档位（L1/L2）；② 上轮 P0 逐项核销结果；③ 用量/耗时/最终状态（`RELEASED` 或卡点）；④ 新问题清单（按 P0/P1/P2 分级并唯一指派 `Napori232` / `osjkasi` / `bornshine`）；⑤ 证据路径（日志/SQLite/隔离仓），**严禁自行改代码，交 `Napori232` 与对应负责人排期修复**。
+
+### 4.6 L2↔L3 对接合作规范（接口、时序、交接物与故障归属）
+
+> 本节依据 `docs/reports/` 的分层检验（12-19/12-20）、首次真实 API 全链发布与后续修复（12-21~24）沉淀。关键提交：契约/包络/场景/返工 `02de979`、`cc46f9d`、`1347e05`、`718a796`、`6c071a6`、`7d5b214`、`d426279`、`7d548b2`；回执/投影/授权 `e05b61b`、`0b57213`、`9138385`、`ff59155`、`81f57ba`、`52191ad`；入口/接缝/联调 `8814cdf`、`2a20609`、`7e498d2`、`fde4b0c`、`665a5a5`、`a7373ce`。一句话：**L2 定标准、发授权、做裁决与投影；L3 按标准生产、合流、自检并交证据；双方只认同一份冻结计划与验收依据，只经契约和协议对接。** 本节是 L2/L3 联调与返工的强制流程，与 §4.3 权限、§4.4/§4.5 测试纪律并用。**适用范围：以 `integration_owner=execution`（L3 总合流 + `published_plan`）为正式路径；`integration_owner=orchestrator` 的 legacy L2 E8 分支仅兼容旧项目，不得作为新链联调口径或发布证据。**
+
+#### 4.6.1 权责与唯一事实源
+
+| 角色 | 只负责 | 不负责 / 禁区 |
+| :--- | :--- | :--- |
+| **L1**（`Napori232`） | 冻结 `HandoffBundle`、定义游戏需求与带强度标记的验收**意图**；变更只走新 handoff 版本或 Delta RFC；`Napori232` 同时是 L2 阶段全链验收官（§4.3） | 不以 L1 身份直接操作 L2/L3 运行态、计划、回执或投影；不把需求缺陷留给下游“凑绿”；验收/放行仍按 §4.3 权责走 |
+| **L2**（`osjkasi`） | 编译并冻结验收契约、场景与 `acceptance_basis`；发布 `published_plan`；G2 场景审批入口、按组发 E1、对账 E8 与返工、独立 QA/复验、状态投影、发布后回写 | **不生产游戏内容**；不直接改 L3 库/回执/候选提交；不接受不匹配当前依据的 L3 报告；`auto_approver` 不得冒充人工 |
+| **L3**（`bornshine`） | 接管发布计划、按授权生产与总合流、接缝核验、QA-FINAL、真实入口执行、`FinalDelivery`/回执与隔离仓发布硬门 | 不自己定义/放宽验收标准；不绕过 L2 的权限与回执直接进入完成态；不把 mock 或日志当发布证据 |
+| **共享底座 / 测试角色** | `se_contracts/`、`se_llm/` 改动双签（§4.3）；测试角色只读运行、留证、报问题 | 测试角色及非三位负责人不修源码/断言/配置修绿；跨层分歧停手交人类 |
+
+- **唯一计划**：L2 发布的 `published_plan`（`plan_version`、`plan_sha256`、`groups`、任务/边、`acceptance` 等）；L3 经 `adopt_published_plan_graph`/`validate_published_plan` 接管到自己的会话图，**不得另建平行任务表或组清单**。
+- **唯一验收依据**：新项目用 `acceptance-basis/v3`（编译后 `acceptance_contract`、逐任务 AC、检查注册表与阈值、经 G2 批准的 `scenario/v1`/`seam_scenario/v1` 清单及摘要、组规则、会话/交接摘要）；L3 的 QA-FINAL 与发布门都校验它，L2 只按它验收。
+- **唯一授权/交付通道**：`exec-protocol/v2`（HMAC-SHA256 `mac` 信封 + 内容寻址 `ArtifactBlobStore`，spool 共享目录或 HTTP 桥）。L2→L3 路由为 `group_dispatched`（**E1 是按组授权**，不是任务清单；任务表/handoff 由 L3 预载）、`task_package_tech_result`、`project_review_result`、`execution_control`、`ccr_decision`；L3→L2 路由为 `task_package_delivered`（E8 交付）、`criteria_change_request`、`execution_integration_receipt`、`execution_status_report`。委托模式下 E8 必须带逐组合流回执 `merge_audit_receipt`；L2 回 `TECH_ACCEPTED`/`TECH_REJECTED`/`SUSPENDED_REQ_DEFECT`。交付含 `QaFinalReport`、`total_seam_receipts`、真实候选提交/树；`l2_keeps_e8_gate=true` 是旧 E8 独立验收兜底，不能据此跳过委托回执校验。
+- **唯一完成证据**：隔离 Git 中的真实 `candidate_commit`/树与 `FinalDelivery`、匹配当前计划/依据/审批/返工代次的签名回执；**HTTP 200、模型自述、测试桩均不是完成证据**。只有 L2 投影 `RELEASED` 才算项目发布；L3 不得自行宣告整链 `RELEASED`，L2 也不得代替 L3 改其状态库。
+
+#### 4.6.2 标准对接时序（每轮都按序，不得跳步）
+
+| 步骤 | 责任方 | 必须完成的事实与交接物 | 通过条件 / 阻断规则 |
+| :--- | :--- | :--- | :--- |
+| **0 联调准备** | 双方 | 锁定干净基线 commit；各自过 L0；新建隔离 runtime root；确认 L2/L3 均为 live 配置、模型/备用模型真实可用且 provider 与网关 `/v1/models` 一致 | 不干净、模型不存在或仍指向旧桩配置不开跑；**配置格式自检通过 ≠ 模型可用/链路可跑**（12-24 全链脚本硬编码过期模型名，Step 1 后 Step 2 即 404 `ERR_STEP2_DRAFT_FAILED`） |
+| **1 冻结计划与依据** | L2 | 过 G1 → 架构规划 → 编译验收契约 → 生成 `acceptance_basis/v3` → `publish_plan`（含 `seam_contract`/`seam_checkpoints`/`trusted_seam_runner_digests`） | 产出可校验的 `published_plan` 与 `plan_sha256`；无计划不派单 |
+| **2 场景预备与 G2** | L2（独立 `ROLE_QA_INTEG`）+ G2 审批人 | 正式项目首次派发先在锁外准备场景并返回 `scenario_approval_required`+`manifest_sha256`+逐文件摘要（HTTP 202 异步作业须轮询 `control-jobs/<id>`）；人工提交 G2 `approve_scenarios`（含 `manifest_sha256`、`actor`）；L2 按实际字节复验后重发布计划 | 冻结场景字节与清单；**重发布必须保留接缝字段**（12-21 集成曾漏接缝契约/检查点/信任摘要致接缝回执为 0，`d426279` 修复）；缺 G2 批准、缺场景文件或摘要漂移即阻断，不得先派单后补 |
+| **3 E1 派发与 L3 接管** | L2→L3 | L2 按组签发绑定当前 `plan_sha256`、`acceptance_basis_sha256`、批准记录的 E1（`authorization_id`/`group_id`/`revision_seq`）；L3 以 `event_id+digest` 幂等校验并 adopt 计划图、写入 `dispatched[gid]`/`acceptance_binding` 后回执确认 | L3 未知任务、缺组、子集、`null` 一律结构化拒绝；**完成范围由 `published_plan` 的必需组全量推出，`expected_groups` 必须等于当前计划必需组（可选组按 ReleaseContract 规则）**，`set_expected_groups` 仅显式设置入口且须与计划一致；不一致时不生产、不完成 |
+| **4 组内生产、审校、总合流** | L3（L2 独立 QA 为外审） | 任务在隔离工作区按写域生产 → L1 确定性检查 → 独立 QA → 主线程串行合入 → `TotalMerger` 总合流（两阶段提交 + `reconcile()` 恢复）；产生逐组合流回执与 `total_seam_receipts`；激活须显式人类 `approved_by`/`audit_id` | 组级必须 `MERGED` 且回执齐全、无 `DIRTY` 残留；打回只重开被点名组/失败任务，依赖闭包与下游组标 `DIRTY` 复验，**不整组连坐、不长期依赖 `solo_passed` 免责**；`DIRTY` 复验复用存量授权载荷，已 `MERGED` 组内容仍不可变（`9138385`）；不得无审批自动激活 |
+| **5 QA-FINAL 与真实入口** | L3（`total_merger`/`run_qa_final`） | 所有必需组 `MERGED`、`_completion_blockers` 清空后才能 `declare_complete`→`run_qa_final`；执行确定性契约检查、独立 L2 QA、构建/冒烟、**真实入口**（HTML 浏览器可玩 `playing → won`；Godot 本机引擎无头主场景 + 终局断言）与接缝终局核验 | 只接受 `PASS` 交付；`REJECT` 才可按范围打回；`NO_VERDICT`（证据不全/传输失败等，`retryable=true`）**不判质量失败、不自动返工**，按 `blocking_reasons` 补证/恢复/升级人工；任何失败态都**不得再调 `accept_total`** |
+| **6 E8 交付与 L2 对账** | L3→L2 | L3 交付 `FinalDelivery`+合流回执+`QaFinalReport`+接缝回执；L2 `receive`/`sync` 对照当前计划、验收依据、批准场景、候选提交/树与返工代次 | 匹配才接受并投影组状态；回执非法/缺摘要/候选或契约漂移→拒绝或结构化错误，由 L3 重投新包/新候选提交/新回执；**旧回执留档不复用**，禁止手改摘要/账本。回执绑定冻结候选清单 `artifact_manifest_sha256`（补发不得按 live 摘要重算，`ff59155`）；缺回执经 `resend_request` 由 L3 即时补发（`81f57ba`），重铸失败 `DELEGATED_RECEIPT_REMINT_FAILED` 时由 L2 重派新 E1（`52191ad`）。对账/投影自愈仅限上游回执验真且产物/范围未变（授权/回执/基线漂移），同一问题最多 2 次后升级人工（`e05b61b`/`0b57213`） |
+| **7 打回、返工、再授权** | L2→L3 | 显式范围内在 L3 接口 `reject_total`（或组/单包 `TECH_REJECTED`）→ 递增 `rework_generation`、置 `REWORK`/按失败子集重排；L2 调 `execution/sync` 生成 `REWORK_REQUESTED` 的新 E1 与授权；L3 仅对受影响组/任务重产并重走 4~6 | **只 `reject_total` 不同步/不重新授权，L2 不会自动重派**；受影响组须有新候选提交、新代次、新回执（旧代次报告留档不可复用）；L2 撤回旧投影并保留审计；重派须匹配 `release_rework_receipt` |
+| **8 发布硬门与留档** | L3 发布门 + L2 | L3 校验必需组、QA-FINAL 真实入口、`ReleaseContract`（`approval_id`/`plan_sha256`/引擎/场景摘要/清单等）、Git 树与标签在同一引用事务内完成；L2 依据权威回执投影 `AWAITING_RELEASE→RELEASED`；报告入 `docs/reports/`，真跑成品才归档 `release/` | 证据不齐不打 tag、不投影 `RELEASED`；mock/桩只能证明机制，**不得作为发布证据**；发布后任何返工都撤回旧投影并重新走流程 |
+
+#### 4.6.3 变更、CCR 与升版纪律
+
+- **标准只能由 L2 经 G2/契约变更**：L3 发现契约不可实现/自相矛盾时，只能提交带签名、结构化 `failure_category`/`failing_symbol_or_path` 与证据的 `criteria_change_request`，相关任务阻塞在 `AWAITING_CCR_DECISION`；L3 不得自批、不得静默改阈值/场景/验收。
+- **包络内自治必须显式开启且可审计**：只有显式启用 `envelope_policy` 且经 0-Token 校验可证明属于原 TARGET 数值微调/收紧等包络内动作，L2 才可自动批准并记 `auto_approver`（默认关闭/Shadow）；放宽、删项、降 HARD 指标、改场景或范围、等价测量复核超界一律人工 G2/G3。SYS/场景类 CCR 人工批准后仅进入待 G2 重冻结，不得直接生效。
+- **L1 意图矛盾走 Delta RFC**：L2 产出新 handoff 版本/新规格，不逼 L3 在下游“凑绿”；任何升版/改需求/改验收都必须 **版本 +1、重新冻结与批准、重新签发 E1**，旧依据下未完成/已完成的回执按依赖闭包失效；受影响组 `REWORK_REQUESTED`，不得覆盖已批准场景字节。禁止 L3 因返工失败自行提阈值或让 L2 代替 G2 改场景。
+- **确定性事实优先于模型自述**：可由注册表、场景回放、入口契约实测判定的条款（HARD、TARGET 数值区间、建议项）由 0-Token 确定性门裁决并覆盖 QA 的自由文本结论；不可编译的契约项须显式标 `uncompiled`，QA 不得以措辞推翻确定性结论或失败事实（`d426279`/`7d548b2`）。
+
+#### 4.6.4 异常归属与标准处置（禁止绕过）
+
+**总则**：先找“被破坏的第一条不变量”，按事实定唯一主责并修根因，禁止用副作用修补掩盖症状；跨层争议或需改验收硬门时停手交人类裁决。
+
+| 现象 | 先核对 | 主责与标准动作 |
+| :--- | :--- | :--- |
+| 计划缺组/未知任务（如缺 `TG-INTEG-RUNTIME`、`XINTEG-*`）；L3 可少组合流或完成 | L2 `published_plan`/E1 与 L3 adopt 后的会话图、`set_expected_groups`、完成 blockers | 计划缺失→L2 修图并重新发布/授权；L3 未接管或接受子集→L3 修为必须完整 adopting 且拒绝子集/null；不带病继续 |
+| 回执/清单/候选哈希不一致、旧摘要或 `candidate_commit=null` | plan/basis/approval id、manifest/package 摘要、候选 commit/tree、返工代次 | 生产或候选信息问题→L3 重打新包、新候选、新回执；对账/验签问题→L2 修对账/签名；禁止手改 SQLite、manifest 摘要或旧回执 |
+| 场景缺失/每次随机重著/161 字节摘要漂移；QA 已批场景与执行不一致 | `scenario_bundle` 清单/摘要、G2 批准记录、组级 L2 QA 实际场景 | 场景作者化/清单绑定/审批缺失→L2 修场景预热、单源冻结与 manifest 校验；L3 停止合流并等待；不得每次合流临时重写或跳过 |
+| QA-FINAL 的 `FAILED`/`REJECT` 与 `NO_VERDICT` 混淆；HTTP 200 却业务失败 | 响应 status/verdict/`blocking_reasons`/`retryable`、真实入口证据、QA 报告 | PASS 才继续；REJECT（`ERR_TOTAL_QA_FINAL_NOT_PASSED` 等）由 L2 定范围返工，L3 在新树/新代次修内容重跑；NO_VERDICT/传输失败不得计返工、不得打回组，按可重试语义补证/换可用模型/升级人工；`release_blockers` 与业务状态不一致由 L3 修状态同步 |
+| 接缝回执缺失/`SEAM.*` 失败/只静态 PASS | `total_seam_receipts`、runner/env digest、批准接缝场景、L2 本地复跑 | L3 修接缝产物/合流台账与回执；L2 对 HARD 接缝本机独立复跑并拒绝不一致；不得空壳 PASS、不得以 mock 接缝或跳过回执放行 |
+| 429/超时/404 模型、非 JSON、流式截断、模型名过期 | 真实请求日志、网关模型列表、实时 roster/fallback、错误分类 | 生产调用→L3；L2 QA 调用→L2；配置过期→配置归属方。记录模型身份与换模型原因，走退避/熔断/降级备用再人工升级；**不得把传输错误记成内容 FAIL，不得静默改用桩**；同错误指纹 2–3 波无进展立即止损 |
+
+**一律禁止**：为过门禁直接改 L3 SQLite/`.se-total.json`、回执/摘要、批准场景、`acceptance_basis`；少传/清空 `expected_groups` 或绕过人工门；运行中偷换 roster/模型不记录；把测试桩/伪造回执/空实现/骨架当真实交付；以 HTTP 200、UI 自述或“组已合流”替代真实发布证据。曾经出现的“多处 200、5/6 组合流却核心未接入、靠手改账本续跑”（12-19 检验）即为反面教材。
+
+常用机器阻断码（以代码常量为准，`service` 可能包装为 `ERR_EXEC_CONFLICT` 或机器失败对象，应按原因链判责）：`ERR_ACCEPTANCE_BASIS_UNAPPROVED`、`ERR_ACCEPTANCE_SCENARIO_DRIFT`、`ERR_ACCEPTANCE_CONTEXT_DRIFT`、`ERR_TOTAL_DIRTY_PACKAGES`、`ERR_SEAM_RECEIPTS_MISSING_OR_FAILED`、`ERR_L2_SEAM_RERUN_DISAGREEMENT`、`ERR_TOTAL_QA_FINAL_NOT_PASSED`、`ERR_TOTAL_MOCK_NOT_RELEASABLE`。
+
+#### 4.6.5 联调交接单（缺项可退回）
+
+提出联调、移交缺陷或要求对方复验时必须一次写清下列事实，避免“只看一句报错”跨层猜责：
+
+```text
+项目 / 目标组：project_id / group_id / 期望阶段
+冻结基线：commit SHA（L2、L3 各自工作树干净）+ plan_version + plan_sha256
+验收依据：acceptance_basis 版本/摘要 + 批准的 scenario manifest_sha256 + 验收契约版本
+授权与代次：authorization_id / E1、E8 事件或回执 id / rework_round 或 generation
+当前事实：期望状态 vs 实测状态 + 结构化业务错误码 / verdict / blocking_reasons / retryable
+证据：隔离 runtime root、日志、隔离仓 commit/tree、QA 与接缝回执路径、真实/桩模型身份
+请求事项：唯一主责人（Napori232 / osjkasi / bornshine）与期望动作（修复 / 复验 / G2/G3 裁决）
+```
+
+#### 4.6.6 联调验证与交接门槛
+
+- **跨层改动先补契约级测试**：任何改动 E1/E8 载荷、发布计划、回执、场景清单、状态投影或协议字段，除单测外必须有跨层测试驱动**真实 HTTP/spool、L2 编排器、L3 执行层与 TotalMerger、隔离 Git**；模型可替换为桩但须明确标注，真实入口（浏览器/引擎）与 Git 不得打桩。参照 `tests/test_single_chain_release_e2e.py` 的结构，不以假通道/假状态自证。
+- **三级推进**：提交前 L0 全量绿 → 改提示词/QA/回放/回执/模型路由必须 L1 迷你 Canary 真 API 通过 → 里程碑候选才在**冻结基线**上跑 L2 全链真 API。`docs/reports/` 写清 commit、档位、P0 核销、用量/耗时、最终状态与证据路径（§4.4/§4.5）；mock/夹具/单测通过不等于真实 API 收敛。
+- **证据分级**：夹具/mock 只能证明机制；服务启动、HTTP 200、仅直调脚本都不等于真实入口。真 API 报告须写清模型/预算、实际入口强度（HTML 浏览器点击 vs Godot 无头直调 `se_drive`/输入注入差异）以及未覆盖流程（如仅验证单步“游玩→胜”、未做人工全流程试玩）。
+- **每次对接修复完成以可复验产物为准**：L2/L3 双方各自在交接单更新结果（通过/仍红+证据），只有满足本节时序中“通过条件”的才可置 done；共享契约或角色/路由/门禁变更须同步更新 §2.1、第 3 节和本节，并随代码同一提交推送。
+
+#### 4.6.7 历史事故对照（复盘与回归用，规则见上文）
+
+- **计划漏组 / L3 自建任务表（12-19）**：E1 漏联调组而 L3 自建 6 组，导致 E1 永不派发 → 发现缺组先核对 `published_plan`/E1 与 L3 adopt 结果，禁止少组合流或各自维护组清单。
+- **场景与契约双源（12-19~23）**：场景每次随机重著、批准清单未随合流传递、回放运行时与真游戏各一套（9 个回放场景通过而 `{lt:3}` 在真实游戏不触发）→ 单源冻结清单 + v3 契约 + 注册表确定性结论优先，G2 重发布必须保留接缝字段。
+- **回执漂移与补发死锁（12-20~23）**：同包快速返回旧回执、头提交漂移后仍复用；缺 `merge_audit_receipt` 时重派与补发都卡死；补发按 live 摘要重算失败 → 回执绑定冻结项目清单、只复用匹配当前验收依据的新回执；补发/重铸失败要有显式 `resend_request`/新 E1 出路（`ff59155`/`81f57ba`/`52191ad`）。
+- **无界返工与连坐（12-19~22）**：不设上限导致同一指纹 47 代；PASS 后“发现→追问→自动重跑”仍空转；单点失败被脚本扩至全部 8 组打回 → 只重开点名组、依赖闭包标 `DIRTY`、代次递增且受重试上限/无进展熔断约束（`v6.6`、`7d5b214`）。
+- **假绿与证据不足（12-19~24）**：多处接口 200、5/6 组合流但核心未接入、靠手改账本续跑；mock 808 项通过时仍有 L3-1~13 未修；真 API 发布只验证了单步游玩→胜，未做人工全流程试玩 → 只认必需组全量合流、真实入口与发布硬门，报告必须明示证据强度与未覆盖项。
 
 ## 5. 模型与计费
 
