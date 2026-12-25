@@ -1,0 +1,329 @@
+{
+  "items": [
+    {
+      "asset_id": "art-common-001_01",
+      "req_id": "ART-COMMON-001",
+      "file": "game/assets/art/art-common-001/art-common-001_01.svg",
+      "kind": "ui_frame",
+      "size_px": [
+        320,
+        120
+      ],
+      "reuse_group": "COMMON_UI_BTN",
+      "base_frame_id": "push_btn_base",
+      "variant": "normal",
+      "state": "on",
+      "binds": {
+        "state_id": "ST_BUTTON_VISIBLE",
+        "value": 1
+      },
+      "intent": "常态：深石底+浅金细轮廓，亮字「推开」，外缘一圈极细呼吸微光环位于热区之外；热区 x20 y20 w280 h80 固定。",
+      "source_route": "procedural"
+    },
+    {
+      "asset_id": "art-common-001_02",
+      "req_id": "ART-COMMON-001",
+      "file": "game/assets/art/art-common-001/art-common-001_02.svg",
+      "kind": "ui_frame",
+      "size_px": [
+        320,
+        120
+      ],
+      "reuse_group": "COMMON_UI_BTN",
+      "base_frame_id": "push_btn_base",
+      "variant": "hover_focus",
+      "state": "hover",
+      "binds": {
+        "state_id": "ST_BUTTON_VISIBLE",
+        "value": 1
+      },
+      "intent": "悬停/聚焦态：轮廓线加粗提亮并加内发光底色，尺寸与热区不变，无气泡无额外文字。",
+      "source_route": "procedural"
+    },
+    {
+      "asset_id": "art-common-001_03",
+      "req_id": "ART-COMMON-001",
+      "file": "game/assets/art/art-common-001/art-common-001_03.svg",
+      "kind": "ui_frame",
+      "size_px": [
+        320,
+        120
+      ],
+      "reuse_group": "COMMON_UI_BTN",
+      "base_frame_id": "push_btn_base",
+      "variant": "pressed",
+      "state": "st_input_consumed_true",
+      "binds": {
+        "state_id": "ST_INPUT_CONSUMED",
+        "value": 1
+      },
+      "intent": "按下态：内容整体轻微下压缩至约97%，底色更暗，亮边闪回一圈细线；热区外框不变，克制无霓虹。",
+      "source_route": "procedural"
+    },
+    {
+      "asset_id": "art-common-001_04",
+      "req_id": "ART-COMMON-001",
+      "file": "game/assets/art/art-common-001/art-common-001_04.svg",
+      "kind": "ui_frame",
+      "size_px": [
+        320,
+        120
+      ],
+      "reuse_group": "COMMON_UI_BTN",
+      "base_frame_id": "push_btn_base",
+      "variant": "exit",
+      "state": "open",
+      "binds": {
+        "state_id": "ST_BUTTON_VISIBLE",
+        "value": 0
+      },
+      "intent": "退场态（0.3秒内淡出的中途帧）：同一块体整体收束缩至94%并降至低透明度，无文字残留于终局；运行时动画结束后节点隐藏并禁用输入。",
+      "source_route": "procedural"
+    },
+    {
+      "asset_id": "art-scn001-base",
+      "req_id": "ART-SCN001",
+      "file": "game/assets/art/art-scn001/art-scn001-base.svg",
+      "kind": "vector",
+      "size_px": [
+        1280,
+        720
+      ],
+      "reuse_group": "scn001_stone_door",
+      "base_frame_id": "art-scn001-base",
+      "variant": "base",
+      "intent": "基础帧·石室空镜：低饱和压暗石室壁面、中央紧闭双扇石门与中缝暖金细线，不含按钮、微光环与叙事文字，为同组状态提供统一门体基础体块。",
+      "source_route": "procedural",
+      "state": "base"
+    },
+    {
+      "asset_id": "art-scn001-standard",
+      "req_id": "ART-SCN001",
+      "file": "game/assets/art/art-scn001/art-scn001-standard.svg",
+      "kind": "vector",
+      "size_px": [
+        1280,
+        720
+      ],
+      "reuse_group": "scn001_stone_door",
+      "base_frame_id": "art-scn001-base",
+      "variant": "standard",
+      "intent": "standard 档首屏：同屏四元素（石门主体、推开按钮、单行短语、贴合按钮外缘的椭圆微光环），门中缝、按钮热区与微光环全程无遮挡；对应 ST_DOOR_PROGRESS=0、ST_BUTTON_VISIBLE=true、ST_NARRATIVE_STATE=closed_prompt。",
+      "source_route": "procedural",
+      "state": "standard"
+    },
+    {
+      "asset_id": "art-scn001-beat",
+      "req_id": "ART-SCN001",
+      "file": "game/assets/art/art-scn001/art-scn001-beat.svg",
+      "kind": "vector",
+      "size_px": [
+        1280,
+        720
+      ],
+      "reuse_group": "scn001_stone_door",
+      "base_frame_id": "art-scn001-base",
+      "variant": "beat",
+      "intent": "on_beat 档触发后：双扇向外滑开、门缝破晓光束以多层多边形增宽增亮，按钮实体已退场仅留收束中的双弧微光环，保留原句单行短语；对应 ST_CLICK_FEEL_TIER=on_beat、ST_DOOR_PROGRESS 中段、ST_BUTTON_VISIBLE=false。",
+      "source_route": "procedural",
+      "state": "beat"
+    },
+    {
+      "asset_id": "art-scn001-final",
+      "req_id": "ART-SCN001",
+      "file": "game/assets/art/art-scn001/art-scn001-final.svg",
+      "kind": "vector",
+      "size_px": [
+        1280,
+        720
+      ],
+      "reuse_group": "scn001_stone_door",
+      "base_frame_id": "art-scn001-base",
+      "variant": "final",
+      "intent": "终局定格：石门完全洞开，双扇收束为两侧窄条，门后暖金破晓强光以多边形铺展与同心圆光核呈现，按钮、微光环与叙事短语全部退场且无第二句文字；对应 ST_DOOR_PROGRESS=1、ST_NARRATIVE_STATE=faded_out、EVT_VIEW_WON_SETTLED。",
+      "source_route": "procedural",
+      "state": "final"
+    },
+    {
+      "asset_id": "com-art-001-btn-idle",
+      "req_id": "COM-ART-001",
+      "file": "game/assets/art/com-art-001/com-art-001_01_idle.svg",
+      "kind": "vector",
+      "size_px": [
+        320,
+        220
+      ],
+      "reuse_group": "minimal_ui_kit",
+      "base_frame_id": "com-art-001_base",
+      "variant": "idle",
+      "binds": {
+        "state_id": "ST_BUTTON_VISIBLE",
+        "value": 1
+      },
+      "intent": "开局待机档，ST_BUTTON_VISIBLE 为 true 且 ST_BEAT_PHASE 处于 0.5 呼吸基相时的最暗微光环，环光只沿按钮同一圆角轮廓外扩 6px，与按钮构成单一视觉单元，暖白推开在暗调石面上高对比可读，无刻度条、游标、进度弧或角标。",
+      "source_route": "procedural",
+      "state": "idle"
+    },
+    {
+      "asset_id": "com-art-001-btn-beat-peak",
+      "req_id": "COM-ART-001",
+      "file": "game/assets/art/com-art-001/com-art-001_02_beat_peak.svg",
+      "kind": "vector",
+      "size_px": [
+        320,
+        220
+      ],
+      "reuse_group": "minimal_ui_kit",
+      "base_frame_id": "com-art-001_base",
+      "variant": "beat_peak",
+      "binds": {
+        "state_id": "ST_BEAT_PHASE",
+        "value": 0
+      },
+      "intent": "重拍档，EVT_BEAT_PULSE 瞬间按钮面板提亮一档，同一圆角轮廓的微光环外扩至 9px 并叠加一层极淡外晕，亮度仅到 0.56，余光可感知而不频闪、不抢石门焦点。",
+      "source_route": "procedural",
+      "state": "beat_peak"
+    },
+    {
+      "asset_id": "com-art-001-btn-hover",
+      "req_id": "COM-ART-001",
+      "file": "game/assets/art/com-art-001/com-art-001_03_hover.svg",
+      "kind": "vector",
+      "size_px": [
+        320,
+        220
+      ],
+      "reuse_group": "minimal_ui_kit",
+      "base_frame_id": "com-art-001_base",
+      "variant": "hover",
+      "binds": {
+        "state_id": "ST_CLICK_FEEL_TIER",
+        "value": 0
+      },
+      "intent": "悬停微反馈档，按钮石材面由 panel_dark 提到 panel_lit，微光环透明度升至 0.48 仍严格贴合圆角外缘，热区与可视轮廓完全重合，文字保持高对比不被动效遮蔽。",
+      "source_route": "procedural",
+      "state": "hover"
+    },
+    {
+      "asset_id": "com-art-001-btn-pressed-standard",
+      "req_id": "COM-ART-001",
+      "file": "game/assets/art/com-art-001/com-art-001_04_pressed_standard.svg",
+      "kind": "vector",
+      "size_px": [
+        320,
+        220
+      ],
+      "reuse_group": "minimal_ui_kit",
+      "base_frame_id": "com-art-001_base",
+      "variant": "pressed_standard",
+      "binds": {
+        "state_id": "ST_CLICK_FEEL_TIER",
+        "value": 1
+      },
+      "intent": "标准按下档，ST_CLICK_FEEL_TIER 为 standard 时按钮整体内缩 3px、面板压暗，环光随轮廓同步内收至 0.40，按下即进入收束退场，视觉位移干脆无残影。",
+      "source_route": "procedural",
+      "state": "pressed"
+    },
+    {
+      "asset_id": "com-art-001-btn-pressed-on-beat",
+      "req_id": "COM-ART-001",
+      "file": "game/assets/art/com-art-001/com-art-001_05_pressed_on_beat.svg",
+      "kind": "vector",
+      "size_px": [
+        320,
+        220
+      ],
+      "reuse_group": "minimal_ui_kit",
+      "base_frame_id": "com-art-001_base",
+      "variant": "pressed_on_beat",
+      "binds": {
+        "state_id": "ST_CLICK_FEEL_TIER",
+        "value": 2
+      },
+      "intent": "重拍按下档，ST_CLICK_FEEL_TIER 为 on_beat 时内缩几何不变但环光收紧提亮至 0.72 并带一层柔和外晕，与开门更盛光束呼应，仍不拆分出独立节拍元素也不遮挡文字。",
+      "source_route": "procedural",
+      "state": "pressed"
+    },
+    {
+      "asset_id": "com-art-001-btn-dismiss-mid",
+      "req_id": "COM-ART-001",
+      "file": "game/assets/art/com-art-001/com-art-001_06_dismiss_mid.svg",
+      "kind": "vector",
+      "size_px": [
+        320,
+        220
+      ],
+      "reuse_group": "minimal_ui_kit",
+      "base_frame_id": "com-art-001_base",
+      "variant": "dismiss_mid",
+      "intent": "收束退场中间帧，EVT_DOOR_OPEN_REQUESTED 后 0.10 秒画面，按钮与环光按同一中心等比缩至约 0.7 且整体透明度 0.58，轮廓与文字仍可辨认，为 0.20 秒内彻底消失做无缝过渡。",
+      "source_route": "procedural",
+      "state": "dismiss_mid"
+    },
+    {
+      "asset_id": "com-art-001-btn-hidden",
+      "req_id": "COM-ART-001",
+      "file": "game/assets/art/com-art-001/com-art-001_07_hidden.svg",
+      "kind": "vector",
+      "size_px": [
+        320,
+        220
+      ],
+      "reuse_group": "minimal_ui_kit",
+      "base_frame_id": "com-art-001_base",
+      "variant": "hidden",
+      "binds": {
+        "state_id": "ST_BUTTON_VISIBLE",
+        "value": 0
+      },
+      "intent": "退场终态档，ST_BUTTON_VISIBLE 为 false 后画布全透明，无按钮、无环光、无半透明残影与阴影残留，交互热区一并失效，不占据石门与破晓光束画面。",
+      "source_route": "procedural",
+      "state": "hidden"
+    },
+    {
+      "asset_id": "com-art-002-closed-prompt",
+      "req_id": "COM-ART-002",
+      "file": "game/assets/art/com-art-002/com-art-002_01.svg",
+      "kind": "overlay",
+      "size_px": [
+        720,
+        96
+      ],
+      "base_frame_id": "com-art-002-base",
+      "variant": "closed_prompt",
+      "intent": "已关闭·静候：零底框单行浅暖色短语，固定于安全避让带，明度0.94、细字距，任何分辨率不折行不压门缝与按钮热区",
+      "source_route": "procedural",
+      "state": "closed"
+    },
+    {
+      "asset_id": "com-art-002-dawn-beam",
+      "req_id": "COM-ART-002",
+      "file": "game/assets/art/com-art-002/com-art-002_02.svg",
+      "kind": "overlay",
+      "size_px": [
+        720,
+        96
+      ],
+      "base_frame_id": "com-art-002-base",
+      "variant": "closed_prompt_dawn_beam",
+      "intent": "微开破晓：门缝暖光渐亮阶段保持原句，用浅暖白填充叠加极薄暖金描边提升对比，字形不变、保持单行≤16汉字，无阴影残留",
+      "source_route": "procedural",
+      "state": "closed"
+    },
+    {
+      "asset_id": "com-art-002-faded-out",
+      "req_id": "COM-ART-002",
+      "file": "game/assets/art/com-art-002/com-art-002_03.svg",
+      "kind": "overlay",
+      "size_px": [
+        720,
+        96
+      ],
+      "base_frame_id": "com-art-002-base",
+      "variant": "faded_out",
+      "intent": "全开后终局：ST_NARRATIVE_STATE=faded_out，保留同位几何占位但整体透明，不出现第二句尾声与残影",
+      "source_route": "procedural",
+      "state": "faded_out"
+    }
+  ]
+}

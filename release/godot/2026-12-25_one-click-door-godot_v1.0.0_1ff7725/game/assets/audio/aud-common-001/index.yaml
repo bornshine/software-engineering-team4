@@ -1,0 +1,57 @@
+items:
+- asset_id: aud_common_001_01_push_confirm
+  req_id: AUD-COMMON-001
+  file: game/assets/audio/aud-common-001/aud-common-001_01.wav
+  kind: sfx
+  duration_sec: 0.6
+  loop: false
+  gain_db: -2.0
+  binds:
+    event_trigger:
+      event_id: EVT_DOOR_OPEN_REQUESTED
+  intent: 按下确认瞬音：仅在 ST_GAME_STATE 为 playing 且首次发出 EVT_DOOR_OPEN_REQUESTED 时于 0.01
+    秒内即时起音（起音延迟严格 <= 0.05 秒），呈现沉稳短促的古老石质扣动与低频木石共鸣（基频 85 Hz 至 180 Hz 干净起振并自然衰减）；ST_CLICK_FEEL_TIER
+    为 standard 时完整响亮可闻，为 on_beat 时同轨增强 60 Hz 低频冲击厚度；复用单一开门反馈声道确保全系统并发音轨严格不超过 3 层（石室底噪、心跳鼓点、开门反馈），ST_GAME_STATE
+    切为 won 后终局重复点击绝不重播，全程严禁任何错误蜂鸣、失败音效、警报声或街机连击电子音。
+- asset_id: aud_common_001_02_door_slide_main
+  req_id: AUD-COMMON-001
+  file: game/assets/audio/aud-common-001/aud-common-001_02.wav
+  kind: sfx
+  duration_sec: 3.2
+  loop: false
+  gain_db: -1.8
+  binds:
+    state_range:
+      state_id: ST_DOOR_PROGRESS
+      min: 0
+      max: 1
+  intent: 石门摩擦开启主音效：随 ST_DOOR_PROGRESS 从 0 单向递增至 1，主共鸣中心频率由紧闭闷沉的 110 Hz 平滑线性上扬扩展至开阔通透的
+    680 Hz，声场由幽闭石室自然过渡到洞开破晓的空间释放感；ST_CLICK_FEEL_TIER 为 standard 时输出完整饱满的正向石材滑动摩擦与温暖破晓泛音，为
+    on_beat 时在同一开门反馈通道内叠加 55 Hz 至 95 Hz 浑厚低频共鸣而不新增并发音轨，确保与石室底噪、正在平滑淡出的心跳鼓点合计并发严格 <=
+    3 层且零叠加破音，终局 ST_GAME_STATE 锁定 won 期间绝不重播。
+- asset_id: aud_common_001_03_dawn_swell
+  req_id: AUD-COMMON-001
+  file: game/assets/audio/aud-common-001/aud-common-001_03.wav
+  kind: sfx
+  duration_sec: 2.8
+  loop: false
+  gain_db: -3.0
+  binds:
+    event_trigger:
+      event_id: EVT_GAME_WON
+  intent: 破晓过渡与鼓点退场衔接音：在 EVT_GAME_WON 触发（ST_GAME_STATE 由 playing 单向切至 won）瞬间与开门反馈通道同轨包络融合（不额外占用第
+    4 层音轨，严格限制系统总并发 <= 3 层），伴随心跳鼓点平滑压低淡出而舒缓铺开温暖和煦的破晓空气共鸣（160 Hz 至 520 Hz 柔和展开）；standard
+    与 on_beat 两档均清晰正向可闻（on_beat 低频余韵更温润深沉），终局重复点击不重播，无任何负面提示音、警报或尖锐电子音。
+- asset_id: aud_common_001_04_open_complete_resonance
+  req_id: AUD-COMMON-001
+  file: game/assets/audio/aud-common-001/aud-common-001_04.wav
+  kind: sfx
+  duration_sec: 4.0
+  loop: false
+  gain_db: -3.5
+  binds:
+    event_trigger:
+      event_id: EVT_DOOR_OPEN_COMPLETED
+  intent: 完全洞开收尾破晓余韵：当 ST_DOOR_PROGRESS 抵达 1.0 发出 EVT_DOOR_OPEN_COMPLETED 时（此时心跳鼓点已完成平滑淡出），在开门反馈通道内无缝接续石门完全停稳后的开阔破晓余音（220
+    Hz 至 440 Hz 纯净温暖泛音缓慢自然衰减归于宁静），此时仅余石室底噪与本余韵共 2 层并发（严格 <= 3 层预算且无爆音），ST_GAME_STATE
+    处于 won 终局时任何重复输入均不重播开门音效。

@@ -1,0 +1,133 @@
+{
+  "schema_version": "system/v1",
+  "system_id": "SYS-001",
+  "req_id": "SYS-001",
+  "title": "石门推开与胜负核心",
+  "eval_mode": "staged",
+  "inputs": [
+    "IN_IN_PUSH_DOOR",
+    "IN_SE_DRIVE_ACTION"
+  ],
+  "states": [
+    "ST_GAME_STATE",
+    "ST_DOOR_PROGRESS",
+    "ST_INPUT_CONSUMED"
+  ],
+  "events": [
+    "EVT_DOOR_OPEN_REQUESTED",
+    "EVT_GAME_WON",
+    "EVT_DOOR_OPEN_COMPLETED"
+  ],
+  "initial_state": {
+    "ST_GAME_STATE": "playing",
+    "ST_DOOR_PROGRESS": 0.0,
+    "ST_INPUT_CONSUMED": false,
+    "doorCompleted": false
+  },
+  "parameters": {
+    "visual_response_target_sec": 0.1,
+    "visual_response_range_sec": [
+      0.05,
+      0.2
+    ],
+    "door_open_duration_target_sec": 1.8,
+    "door_open_duration_range_sec": [
+      1.0,
+      2.8
+    ],
+    "door_progress_step_per_tick": 0.25,
+    "element_budget_max": 4,
+    "narrative_prompt_max_chars": 16
+  },
+  "transitions": [
+    {
+      "on_input": "IN_IN_PUSH_DOOR",
+      "when_state": {
+        "ST_GAME_STATE": "won",
+        "ST_INPUT_CONSUMED": true,
+        "ST_DOOR_PROGRESS": {
+          "lt": 1.0
+        }
+      },
+      "set_state": {
+        "ST_DOOR_PROGRESS": "+0.25"
+      },
+      "clamp": {
+        "ST_DOOR_PROGRESS": [
+          0.0,
+          1.0
+        ]
+      },
+      "emit_events": []
+    },
+    {
+      "on_input": "IN_SE_DRIVE_ACTION",
+      "mode": "finish",
+      "when_state": {
+        "ST_GAME_STATE": "won",
+        "ST_INPUT_CONSUMED": true,
+        "ST_DOOR_PROGRESS": {
+          "lt": 1.0
+        }
+      },
+      "set_state": {
+        "ST_DOOR_PROGRESS": "+0.25"
+      },
+      "clamp": {
+        "ST_DOOR_PROGRESS": [
+          0.0,
+          1.0
+        ]
+      },
+      "emit_events": []
+    },
+    {
+      "on_input": "IN_IN_PUSH_DOOR",
+      "when_state": {
+        "ST_GAME_STATE": "playing",
+        "ST_INPUT_CONSUMED": false
+      },
+      "set_state": {
+        "ST_GAME_STATE": "won",
+        "ST_INPUT_CONSUMED": true
+      },
+      "emit_events": [
+        "EVT_DOOR_OPEN_REQUESTED",
+        "EVT_GAME_WON"
+      ]
+    },
+    {
+      "on_input": "IN_SE_DRIVE_ACTION",
+      "mode": "finish",
+      "when_state": {
+        "ST_GAME_STATE": "playing",
+        "ST_INPUT_CONSUMED": false
+      },
+      "set_state": {
+        "ST_GAME_STATE": "won",
+        "ST_INPUT_CONSUMED": true
+      },
+      "emit_events": [
+        "EVT_DOOR_OPEN_REQUESTED",
+        "EVT_GAME_WON"
+      ]
+    },
+    {
+      "phase": "post",
+      "when_state": {
+        "ST_GAME_STATE": "won",
+        "ST_DOOR_PROGRESS": {
+          "gte": 1.0
+        },
+        "doorCompleted": false
+      },
+      "set_state": {
+        "ST_DOOR_PROGRESS": 1.0,
+        "doorCompleted": true
+      },
+      "emit_events": [
+        "EVT_DOOR_OPEN_COMPLETED"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,65 @@
+items:
+- asset_id: art-common-001_01
+  req_id: ART-COMMON-001
+  file: game/assets/art/art-common-001/art-common-001_01.svg
+  kind: ui_frame
+  size_px:
+  - 320
+  - 120
+  reuse_group: COMMON_UI_BTN
+  base_frame_id: push_btn_base
+  variant: normal
+  state: 'on'
+  binds:
+    state_id: ST_BUTTON_VISIBLE
+    value: 1
+  intent: 常态：深石底+浅金细轮廓，亮字「推开」，外缘一圈极细呼吸微光环位于热区之外；热区 x20 y20 w280 h80 固定。
+  source_route: procedural
+- asset_id: art-common-001_02
+  req_id: ART-COMMON-001
+  file: game/assets/art/art-common-001/art-common-001_02.svg
+  kind: ui_frame
+  size_px:
+  - 320
+  - 120
+  reuse_group: COMMON_UI_BTN
+  base_frame_id: push_btn_base
+  variant: hover_focus
+  state: hover
+  binds:
+    state_id: ST_BUTTON_VISIBLE
+    value: 1
+  intent: 悬停/聚焦态：轮廓线加粗提亮并加内发光底色，尺寸与热区不变，无气泡无额外文字。
+  source_route: procedural
+- asset_id: art-common-001_03
+  req_id: ART-COMMON-001
+  file: game/assets/art/art-common-001/art-common-001_03.svg
+  kind: ui_frame
+  size_px:
+  - 320
+  - 120
+  reuse_group: COMMON_UI_BTN
+  base_frame_id: push_btn_base
+  variant: pressed
+  state: st_input_consumed_true
+  binds:
+    state_id: ST_INPUT_CONSUMED
+    value: 1
+  intent: 按下态：内容整体轻微下压缩至约97%，底色更暗，亮边闪回一圈细线；热区外框不变，克制无霓虹。
+  source_route: procedural
+- asset_id: art-common-001_04
+  req_id: ART-COMMON-001
+  file: game/assets/art/art-common-001/art-common-001_04.svg
+  kind: ui_frame
+  size_px:
+  - 320
+  - 120
+  reuse_group: COMMON_UI_BTN
+  base_frame_id: push_btn_base
+  variant: exit
+  state: open
+  binds:
+    state_id: ST_BUTTON_VISIBLE
+    value: 0
+  intent: 退场态（0.3秒内淡出的中途帧）：同一块体整体收束缩至94%并降至低透明度，无文字残留于终局；运行时动画结束后节点隐藏并禁用输入。
+  source_route: procedural

@@ -1,0 +1,9 @@
+{
+  "name": "one-click-door-godot",
+  "private": true,
+  "godot": {
+    "main_scene": "res://scenes/main.tscn",
+    "language": "gdscript"
+  },
+  "version": "0.1.0"
+}

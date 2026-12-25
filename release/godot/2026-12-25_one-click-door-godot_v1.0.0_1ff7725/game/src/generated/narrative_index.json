@@ -1,0 +1,86 @@
+{
+  "items": [
+    {
+      "line_id": "NAR-COPY-GUIDE-001",
+      "req_id": "NAR-COPY-GUIDE",
+      "speaker": "无名低语",
+      "text": "推开它，去见光。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": [
+            0
+          ]
+        }
+      },
+      "order": 1,
+      "variant": "door_prompt",
+      "note": "门前短语基准样例（单行、8字符、6个汉字）；开局与开门期保持原句，石门完全洞开后平滑淡出，无第二句尾声。"
+    },
+    {
+      "line_id": "NAR-COPY-GUIDE-002",
+      "req_id": "NAR-COPY-GUIDE",
+      "speaker": "界面标签",
+      "text": "推开",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": [
+            0
+          ]
+        }
+      },
+      "order": 2,
+      "variant": "button_label",
+      "note": "主操作按钮标签基准样例（2个汉字，属非角色界面标签，符合2至4个汉字规范）。"
+    },
+    {
+      "line_id": "LNE_LOW_WHISPER_DOOR",
+      "req_id": "NAR-COPY-SCN-001",
+      "speaker": "无名低语",
+      "text": "推开它，去见光。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": [
+            "playing"
+          ]
+        }
+      },
+      "order": 1,
+      "variant": "door_front_phrase",
+      "note": "首屏与开门过程中唯一同屏可见叙事文本，单行单句，8个汉字"
+    },
+    {
+      "line_id": "LNE_LOW_WHISPER_DOOR",
+      "req_id": "NAR-SCN-001",
+      "speaker": "无名低语",
+      "text": "推开它，去见光。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": [
+            "playing"
+          ]
+        }
+      },
+      "order": 1,
+      "variant": "door_front_phrase",
+      "note": "首屏与开门过程中唯一同屏可见叙事文本，单行单句，8个汉字；洞开后淡出且无第二句尾声。"
+    },
+    {
+      "line_id": "LNE_LOW_WHISPER_DOOR_DURING_OPEN",
+      "req_id": "NAR-SCN-001",
+      "speaker": "无名低语",
+      "text": "推开它，去见光。",
+      "when": {
+        "event_trigger": {
+          "event_id": "EVT_DOOR_OPEN_REQUESTED"
+        }
+      },
+      "order": 2,
+      "variant": "during_open",
+      "note": "开门过程中保持原句不改；达到1.0触发EVT_DOOR_OPEN_COMPLETED后淡出。"
+    }
+  ]
+}

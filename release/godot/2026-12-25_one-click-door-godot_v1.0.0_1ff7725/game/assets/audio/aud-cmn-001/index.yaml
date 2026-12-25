@@ -1,0 +1,57 @@
+items:
+- asset_id: aud-cmn-001_heartbeat_pulse
+  req_id: AUD-CMN-001
+  file: game/assets/audio/aud-cmn-001/aud-cmn-001_heartbeat_pulse.wav
+  kind: sfx
+  duration_sec: 0.9
+  gain_db: -14.0
+  binds:
+    event_trigger:
+      event_id: EVT_BEAT_PULSE
+  intent: 单一低沉柔和心跳鼓点脉冲，基频约52Hz缓慢下潜至42Hz，起音12ms无爆音，尾音自然衰减；响应EVT_BEAT_PULSE，每2.0秒一拍，音量克制不制造倒计时压迫，只占心跳层1轨；收到EVT_PUSH_FEEDBACK_TRIGGERED后0.25秒内平滑淡出（最迟0.5秒）。
+- asset_id: aud-cmn-001_heartbeat_bed
+  req_id: AUD-CMN-001
+  file: game/assets/audio/aud-cmn-001/aud-cmn-001_heartbeat_bed.wav
+  kind: ambience
+  duration_sec: 4.0
+  loop: true
+  gain_db: -24.0
+  binds:
+    state_range:
+      state_id: ST_BEAT_PHASE
+      min: 0
+      max: 1
+  intent: 可无缝循环的心跳鼓点呼吸底床：相位ST_BEAT_PHASE从0→1匀速推进（2.0秒一轮）时，鼓点包络与低频中心在45-55Hz之间随相位正弦轻幅漂移、周期约8秒，0.0与1.0回到重拍点，保持静谧克制；循环点零交叉平滑衔接，全程不新增并发轨（与脉冲共用心跳层）。
+- asset_id: aud-cmn-001_door_open_standard
+  req_id: AUD-CMN-001
+  file: game/assets/audio/aud-cmn-001/aud-cmn-001_door_open_standard.wav
+  kind: sfx
+  duration_sec: 2.2
+  gain_db: -12.0
+  binds:
+    event_trigger:
+      event_id: EVT_PUSH_FEEDBACK_TRIGGERED
+  intent: standard档位开门反馈：厚重石材摩擦中低频（约180-420Hz）叠加温暖正向破晓共鸣（八度泛音、缓慢上行至约520Hz），起音短促无爆音，尾音2.2秒自然衰减；始终为正向共鸣，严禁错误蜂鸣、失败音或警报，standard亦完整满足开场反馈。
+- asset_id: aud-cmn-001_door_open_on_beat
+  req_id: AUD-CMN-001
+  file: game/assets/audio/aud-cmn-001/aud-cmn-001_door_open_on_beat.wav
+  kind: sfx
+  duration_sec: 3.2
+  gain_db: -9.0
+  binds:
+    event_trigger:
+      event_id: EVT_PUSH_FEEDBACK_TRIGGERED
+  intent: on_beat档位开门强化反馈：在standard石材摩擦与破晓共鸣基础上叠加更饱满的低频冲击（约70-140Hz次低频体感层，厚度约+5dB）及更长破晓余韵（谱峰延续至3.2秒、约-9dB衰减）；用于ST_CLICK_FEEL_TIER=on_beat，替代standard播放，正向共振，严禁警报或失败音。
+- asset_id: aud-cmn-001_stone_ambience
+  req_id: AUD-CMN-001
+  file: game/assets/audio/aud-cmn-001/aud-cmn-001_stone_ambience.wav
+  kind: ambience
+  duration_sec: 6.0
+  loop: true
+  gain_db: -26.0
+  binds:
+    state_range:
+      state_id: ST_BEAT_PHASE
+      min: 0
+      max: 1
+  intent: 石室空气底噪层：低频带通噪声约90-260Hz，随机微动呼吸，中心频率随ST_BEAT_PHASE在0→1间以约8秒周期在60-75Hz正弦漂移，循环段首尾零交叉并交叉淡化衔接；始终占底噪1轨，与心跳（1轨）、开门（1轨）合计恒≤3轨，不抢鼓点与破晓共鸣。

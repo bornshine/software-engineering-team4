@@ -1,0 +1,74 @@
+items:
+- asset_id: audio-scn001_stone_room_ambience
+  req_id: AUDIO-SCN001
+  file: game/assets/audio/audio-scn001/audio-scn001_stone_room_ambience.wav
+  kind: ambience
+  duration_sec: 6.0
+  loop: true
+  gain_db: -26.0
+  binds:
+    state_range:
+      state_id: ST_DOOR_PROGRESS
+      min: 0
+      max: 1
+  intent: 石室空气底噪层：低频宽带噪声约80-240Hz，带粗糙石材混响感；ST_DOOR_PROGRESS从0增至1时中心频率在60-75Hz间以约8秒周期正弦漂移，音量保持极低并全程循环，不因状态突变；开门高潮时由侧链轻微避让但不消失。
+- asset_id: audio-scn001_heartbeat_pulse
+  req_id: AUDIO-SCN001
+  file: game/assets/audio/audio-scn001/audio-scn001_heartbeat_pulse.wav
+  kind: sfx
+  duration_sec: 0.9
+  gain_db: -14.0
+  binds:
+    event_trigger:
+      event_id: EVT_BEAT_PULSE
+  intent: 单一低沉心跳鼓点脉冲，基频约52Hz缓慢下潜至42Hz，起音12ms无爆音、尾音自然衰减；严格锁定2.0秒周期响应EVT_BEAT_PULSE，在playing态循环；首次EVT_DOOR_OPEN_REQUESTED或EVT_PUSH_FEEDBACK_TRIGGERED后立即开始0.25秒内平滑淡出，不得在开门过程持续敲击。
+- asset_id: audio-scn001_door_open_standard
+  req_id: AUDIO-SCN001
+  file: game/assets/audio/audio-scn001/audio-scn001_door_open_standard.wav
+  kind: sfx
+  duration_sec: 2.2
+  gain_db: -12.0
+  binds:
+    event_trigger:
+      event_id: EVT_PUSH_FEEDBACK_TRIGGERED
+  intent: standard档位点击开门反馈：厚重石材摩擦中低频约180-420Hz叠加温暖破晓共鸣，起音短促小于150ms，尾音2.2秒自然衰减；仅用于ST_CLICK_FEEL_TIER=standard，始终正向共鸣，严禁错误蜂鸣、失败音或警报。
+- asset_id: audio-scn001_door_open_on_beat
+  req_id: AUDIO-SCN001
+  file: game/assets/audio/audio-scn001/audio-scn001_door_open_on_beat.wav
+  kind: sfx
+  duration_sec: 3.2
+  gain_db: -9.0
+  binds:
+    event_trigger:
+      event_id: EVT_PUSH_FEEDBACK_TRIGGERED
+  intent: on_beat档位点击开门强化反馈：在standard石材摩擦与破晓共鸣基础上叠加约70-140Hz次低频冲击与更饱满共振泛音，低频能量较standard约+5dB，尾音延续至3.2秒；仅用于ST_CLICK_FEEL_TIER=on_beat并替代standard播放，正向共振，严禁警报或失败音。
+- asset_id: audio-scn001_door_slide
+  req_id: AUDIO-SCN001
+  file: game/assets/audio/audio-scn001/audio-scn001_door_slide.wav
+  kind: sfx
+  duration_sec: 4.0
+  gain_db: -10.0
+  binds:
+    event_trigger:
+      event_id: EVT_DOOR_OPEN_REQUESTED
+  intent: 石门开启过程声：低频隆隆声约40-120Hz叠加石块摩擦与门缝风吸感，随ST_DOOR_PROGRESS从0.0线性增至1.0而音量由低到峰值，起音即时小于150ms，峰值对齐EVT_DOOR_OPEN_COMPLETED；不新增并发层，与反馈共用开门层。
+- asset_id: audio-scn001_dawn_resonance
+  req_id: AUDIO-SCN001
+  file: game/assets/audio/audio-scn001/audio-scn001_dawn_resonance.wav
+  kind: sfx
+  duration_sec: 4.5
+  gain_db: -11.0
+  binds:
+    event_trigger:
+      event_id: EVT_DOOR_OPEN_COMPLETED
+  intent: 破晓强光对应的开阔共鸣余韵：温暖高频弦乐长音与空灵风铃合成Pad，约480-1600Hz缓慢上行后自然衰减，总时长4.5秒，满足至少3秒情绪沉淀；在EVT_VIEW_WON_SETTLED后继续自然衰减直至静音，不加任何UI提示音、胜利号角或第二句配音。
+- asset_id: audio-scn001_dawn_resonance_tail
+  req_id: AUDIO-SCN001
+  file: game/assets/audio/audio-scn001/audio-scn001_dawn_resonance_tail.wav
+  kind: sfx
+  duration_sec: 4.0
+  gain_db: -15.0
+  binds:
+    event_trigger:
+      event_id: EVT_VIEW_WON_SETTLED
+  intent: 终局稳态后的环境余韵收束：延续破晓Pad高频尾音约600-1400Hz并叠加极低石室底噪残响，4.0秒内平滑衰减至静音；仅作自然余韵，严禁任何胜利提示音、UI音效或额外文案配音。

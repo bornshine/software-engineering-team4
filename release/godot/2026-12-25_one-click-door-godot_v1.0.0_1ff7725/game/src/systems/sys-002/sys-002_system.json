@@ -1,0 +1,193 @@
+{
+  "schema_version": "system/v1",
+  "req_id": "SYS-002",
+  "module_id": "M04",
+  "gdd_ref": "GDD-M02",
+  "title": "心跳节拍呼吸与反馈强度",
+  "eval_mode": "staged",
+  "inputs": [
+    "IN_IN_PUSH_DOOR_2"
+  ],
+  "states": [
+    "ST_BEAT_PHASE",
+    "ST_CLICK_FEEL_TIER"
+  ],
+  "events": [
+    "EVT_DOOR_OPEN_REQUESTED",
+    "EVT_BEAT_PULSE",
+    "EVT_PUSH_FEEDBACK_TRIGGERED"
+  ],
+  "initial_state": {
+    "ST_BEAT_PHASE": 0.0,
+    "ST_CLICK_FEEL_TIER": "none"
+  },
+  "frame_policy": {
+    "break_priority_event": "EVT_PUSH_FEEDBACK_TRIGGERED",
+    "suppressed_on_break": [
+      "EVT_BEAT_PULSE"
+    ]
+  },
+  "parameters": {
+    "beat_period_seconds": 2.0,
+    "on_beat_half_window_seconds": 0.15,
+    "on_beat_phase_ranges": [
+      [0.0, 0.075],
+      [0.925, 1.0]
+    ],
+    "phase_step_per_tick": 0.01,
+    "feedback_response_target_ms": 30,
+    "feedback_response_max_ms": 80,
+    "max_screen_elements": 4,
+    "allow_judgment_text": false,
+    "allow_combo_or_score": false,
+    "feedback_profiles": {
+      "standard": {
+        "beam_brightness_peak": 1.0,
+        "shockwave_scale": 1.0,
+        "camera_shake_amplitude": 1.0,
+        "low_freq_gain_db": 0.0
+      },
+      "on_beat": {
+        "beam_brightness_peak": 1.45,
+        "shockwave_scale": 1.4,
+        "camera_shake_amplitude": 1.35,
+        "low_freq_gain_db": 3.5
+      }
+    }
+  },
+  "transitions": [
+    {
+      "on_input": "IN_IN_PUSH_DOOR_2",
+      "mode": "push",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "gte": 0.0,
+          "lte": 0.075
+        }
+      },
+      "set_state": {
+        "ST_CLICK_FEEL_TIER": "on_beat"
+      },
+      "emit_events": [
+        "EVT_PUSH_FEEDBACK_TRIGGERED"
+      ]
+    },
+    {
+      "on_input": "IN_IN_PUSH_DOOR_2",
+      "mode": "push",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "gte": 0.925,
+          "lte": 1.0
+        }
+      },
+      "set_state": {
+        "ST_CLICK_FEEL_TIER": "on_beat"
+      },
+      "emit_events": [
+        "EVT_PUSH_FEEDBACK_TRIGGERED"
+      ]
+    },
+    {
+      "on_input": "IN_IN_PUSH_DOOR_2",
+      "mode": "push",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "gt": 0.075,
+          "lt": 0.925
+        }
+      },
+      "set_state": {
+        "ST_CLICK_FEEL_TIER": "standard"
+      },
+      "emit_events": [
+        "EVT_PUSH_FEEDBACK_TRIGGERED"
+      ]
+    },
+    {
+      "on_event": "EVT_DOOR_OPEN_REQUESTED",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "gte": 0.0,
+          "lte": 0.075
+        }
+      },
+      "set_state": {
+        "ST_CLICK_FEEL_TIER": "on_beat"
+      },
+      "emit_events": [
+        "EVT_PUSH_FEEDBACK_TRIGGERED"
+      ]
+    },
+    {
+      "on_event": "EVT_DOOR_OPEN_REQUESTED",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "gte": 0.925,
+          "lte": 1.0
+        }
+      },
+      "set_state": {
+        "ST_CLICK_FEEL_TIER": "on_beat"
+      },
+      "emit_events": [
+        "EVT_PUSH_FEEDBACK_TRIGGERED"
+      ]
+    },
+    {
+      "on_event": "EVT_DOOR_OPEN_REQUESTED",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "gt": 0.075,
+          "lt": 0.925
+        }
+      },
+      "set_state": {
+        "ST_CLICK_FEEL_TIER": "standard"
+      },
+      "emit_events": [
+        "EVT_PUSH_FEEDBACK_TRIGGERED"
+      ]
+    },
+    {
+      "phase": "post",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "lt": 0.99
+        }
+      },
+      "set_state": {
+        "ST_BEAT_PHASE": "+0.01"
+      },
+      "clamp": {
+        "ST_BEAT_PHASE": [
+          0.0,
+          1.0
+        ]
+      },
+      "emit_events": []
+    },
+    {
+      "phase": "post",
+      "when_state": {
+        "ST_CLICK_FEEL_TIER": "none",
+        "ST_BEAT_PHASE": {
+          "gte": 0.99
+        }
+      },
+      "set_state": {
+        "ST_BEAT_PHASE": 0.0
+      },
+      "emit_events": [
+        "EVT_BEAT_PULSE"
+      ]
+    }
+  ]
+}

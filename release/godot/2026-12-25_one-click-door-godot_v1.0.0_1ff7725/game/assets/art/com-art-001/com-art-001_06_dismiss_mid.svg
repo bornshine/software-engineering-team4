@@ -1,0 +1,8 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='320' height='220' viewBox='0 0 320 220'>
+  <title>COM-ART-001 收束退场中间帧</title>
+  <g id='unit' opacity='0.58'>
+    <rect x='75' y='76' width='170' height='68' rx='15' fill='none' stroke='#C9A24B' stroke-width='1.1' stroke-opacity='0.30'/>
+    <rect x='80' y='81' width='160' height='58' rx='10' fill='#141A21' fill-opacity='0.94' stroke='#C9A24B' stroke-width='1' stroke-opacity='0.42'/>
+    <text x='160' y='121' text-anchor='middle' font-family='Noto Sans SC, Microsoft YaHei, sans-serif' font-size='30' font-weight='700' letter-spacing='4' fill='#E8D9B8' fill-opacity='0.62'>推开</text>
+  </g>
+</svg>

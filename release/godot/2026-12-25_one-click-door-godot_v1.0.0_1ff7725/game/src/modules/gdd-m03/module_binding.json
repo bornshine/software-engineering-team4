@@ -1,0 +1,19 @@
+{
+  "gdd_id": "GDD-M03",
+  "spec_version": "v1.0.0",
+  "bound_events": [
+    "EVT_DOOR_OPEN_REQUESTED",
+    "EVT_GAME_WON",
+    "EVT_DOOR_OPEN_COMPLETED",
+    "EVT_BEAT_PULSE",
+    "EVT_PUSH_FEEDBACK_TRIGGERED",
+    "EVT_VIEW_WON_SETTLED"
+  ],
+  "children": [
+    "ART-SCN001",
+    "COM-ART-001",
+    "COM-ART-002",
+    "SYS-003"
+  ],
+  "generated_by": "orchestrator_deterministic_registry"
+}

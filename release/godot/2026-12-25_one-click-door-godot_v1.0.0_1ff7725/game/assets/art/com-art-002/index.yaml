@@ -1,0 +1,37 @@
+items:
+- asset_id: com-art-002-closed-prompt
+  req_id: COM-ART-002
+  file: game/assets/art/com-art-002/com-art-002_01.svg
+  kind: overlay
+  size_px:
+  - 720
+  - 96
+  base_frame_id: com-art-002-base
+  variant: closed_prompt
+  intent: 已关闭·静候：零底框单行浅暖色短语，固定于安全避让带，明度0.94、细字距，任何分辨率不折行不压门缝与按钮热区
+  source_route: procedural
+  state: closed
+- asset_id: com-art-002-dawn-beam
+  req_id: COM-ART-002
+  file: game/assets/art/com-art-002/com-art-002_02.svg
+  kind: overlay
+  size_px:
+  - 720
+  - 96
+  base_frame_id: com-art-002-base
+  variant: closed_prompt_dawn_beam
+  intent: 微开破晓：门缝暖光渐亮阶段保持原句，用浅暖白填充叠加极薄暖金描边提升对比，字形不变、保持单行≤16汉字，无阴影残留
+  source_route: procedural
+  state: closed
+- asset_id: com-art-002-faded-out
+  req_id: COM-ART-002
+  file: game/assets/art/com-art-002/com-art-002_03.svg
+  kind: overlay
+  size_px:
+  - 720
+  - 96
+  base_frame_id: com-art-002-base
+  variant: faded_out
+  intent: 全开后终局：ST_NARRATIVE_STATE=faded_out，保留同位几何占位但整体透明，不出现第二句尾声与残影
+  source_route: procedural
+  state: faded_out

@@ -1,0 +1,142 @@
+{
+  "schema_version": "narrative-copy-guide/v1",
+  "req_id": "NAR-COPY-GUIDE",
+  "module_id": "M03",
+  "gdd_ref": "GDD-M01",
+  "title": "全局角色名册与文案风格（文案总则）",
+  "weight_tier": "LORE_LIGHT_ATMOSPHERE",
+  "tone": {
+    "summary": "静谧、克制、微带仪式感的古老石室氛围，零说教、零幽默喧哗。",
+    "keywords": ["静谧", "克制", "古老石室", "微带仪式感"],
+    "avoid": ["说教", "幽默", "喧哗", "现代口语", "规则讲解腔"]
+  },
+  "text_budget": {
+    "narrative_max_lines": 1,
+    "narrative_max_sentences": 1,
+    "narrative_max_hanzi": 16,
+    "button_label_min_hanzi": 2,
+    "button_label_max_hanzi": 4,
+    "allow_second_paragraph": false,
+    "allow_long_subtitle": false,
+    "allow_multiline_description": false,
+    "allow_epilogue_line": false,
+    "allow_popup_copy": false
+  },
+  "roster": [
+    {
+      "name": "无名低语",
+      "identity": "门前短语的唯一发声者，非实体角色，仅为石室中回荡的一句古老低语。",
+      "is_entity": false,
+      "voice_tone": "极简、空灵、克制，字数极少，仅传达推门前的屏息感与仪式感。",
+      "usage_scope": "开局与开门过程中门前唯一可见的一句短语。",
+      "style_constraints": [
+        "单行、不超过16个汉字",
+        "短促有画面感，不把规则说明写成台词",
+        "严禁透露系统机制、判定逻辑、鼓点评分或操作教程"
+      ]
+    }
+  ],
+  "ui_label_categories": [
+    {
+      "name": "界面标签",
+      "is_character": false,
+      "usage_scope": "仅用于唯一主操作按钮的短动词标签（2至4个汉字），不作为叙事角色登场。",
+      "canonical_examples": ["推开"]
+    }
+  ],
+  "hard_rules": [
+    "各场景对白与界面文案必须沿用本名册中的角色名与口吻；新增主要角色须先在本总则登记。",
+    "同屏可见叙事文本严格限1句、单行、不超过16个汉字。",
+    "按钮标签严格限2至4个汉字（如「推开」）。",
+    "全游戏零第二段文案、零标题长副标、零多行说明、零第二句尾声。",
+    "玩家可见文案零工程代号、零事件与状态符号、零现代术语、零占位词。",
+    "仅保留玩家当下必需的唯一行动提示，不堆叠无来源或难懂的解释。"
+  ],
+  "forbidden_rules": [
+    "禁止长篇世界观解说",
+    "禁止重复教学与二次确认提示",
+    "禁止显示节拍评语、连击、分数与胜利弹窗长文",
+    "禁止无来源装饰性文字与占位词",
+    "禁止内部代号、术语与工程编号"
+  ],
+  "forbidden_terms": [
+    "TODO",
+    "TBD",
+    "FIXME",
+    "PLACEHOLDER",
+    "占位",
+    "测试",
+    "调试",
+    "连击",
+    "得分",
+    "分数",
+    "评语",
+    "完美",
+    "不错",
+    "失误",
+    "重试",
+    "确认",
+    "取消",
+    "存档",
+    "教程",
+    "提示：",
+    "ST_",
+    "EVT_",
+    "IN_",
+    "SYS-",
+    "NAR-",
+    "GDD-",
+    "ADR-"
+  ],
+  "fade_out_policy": {
+    "opening_and_during_open": "门前短语保持原句「推开它，去见光。」单行可见，不改写、不追加。",
+    "after_door_fully_open": "石门完全洞开后，原句平滑淡出，此后不再出现第二句尾声、弹窗文案或任何新文字。",
+    "no_ambiguity": "明确禁止「淡出或切换为尾声」等歧义写法；唯一合法终局表现是原句淡出且零新文案。"
+  },
+  "boundary_review": {
+    "removed_elements": [
+      "教学引导与操作说明段落",
+      "二次确认对话框文案",
+      "节拍评语、连击数与分数文本",
+      "胜利弹窗长文与重试按钮文案",
+      "第二句尾声、角标与无来源装饰文字"
+    ],
+    "retained_player_visible_elements": [
+      "门前短语（1句，单行，不超过16个汉字）",
+      "主操作按钮标签（2至4个汉字）"
+    ],
+    "status": "verified"
+  },
+  "items": [
+    {
+      "line_id": "NAR-COPY-GUIDE-001",
+      "req_id": "NAR-COPY-GUIDE",
+      "speaker": "无名低语",
+      "text": "推开它，去见光。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": [0]
+        }
+      },
+      "order": 1,
+      "variant": "door_prompt",
+      "note": "门前短语基准样例（单行、8字符、6个汉字）；开局与开门期保持原句，石门完全洞开后平滑淡出，无第二句尾声。"
+    },
+    {
+      "line_id": "NAR-COPY-GUIDE-002",
+      "req_id": "NAR-COPY-GUIDE",
+      "speaker": "界面标签",
+      "text": "推开",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": [0]
+        }
+      },
+      "order": 2,
+      "variant": "button_label",
+      "note": "主操作按钮标签基准样例（2个汉字，属非角色界面标签，符合2至4个汉字规范）。"
+    }
+  ]
+}

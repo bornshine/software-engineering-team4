@@ -1,0 +1,19 @@
+{
+  "modules": [
+    {
+      "gdd_id": "GDD-M01",
+      "task_id": "INTEG-GDD-M01",
+      "module_dir": "game/src/modules/gdd-m01/"
+    },
+    {
+      "gdd_id": "GDD-M02",
+      "task_id": "INTEG-GDD-M02",
+      "module_dir": "game/src/modules/gdd-m02/"
+    },
+    {
+      "gdd_id": "GDD-M03",
+      "task_id": "INTEG-GDD-M03",
+      "module_dir": "game/src/modules/gdd-m03/"
+    }
+  ]
+}

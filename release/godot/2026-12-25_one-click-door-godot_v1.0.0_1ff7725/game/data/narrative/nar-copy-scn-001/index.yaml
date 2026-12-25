@@ -1,0 +1,71 @@
+{
+  "schema_version": "narrative-copy-scene/v1",
+  "req_id": "NAR-COPY-SCN-001",
+  "tree_path": "WORLD/REG-001/SCN-001",
+  "module_id": "M03",
+  "gdd_ref": "GDD-M01",
+  "title": "「石门单屏」角色对白与界面文案",
+  "canon_source": "game/data/narrative/nar-copy-guide/index.yaml",
+  "tone": "静谧、克制、微带仪式感的古老石室氛围，零说教、零幽默喧哗。",
+  "text_budget": {
+    "narrative_max_lines": 1,
+    "narrative_max_sentences": 1,
+    "narrative_max_hanzi": 16,
+    "button_label_min_hanzi": 2,
+    "button_label_max_hanzi": 4,
+    "allow_second_paragraph": false,
+    "allow_long_subtitle": false,
+    "allow_multiline_description": false,
+    "allow_epilogue_line": false,
+    "allow_popup_copy": false
+  },
+  "ui_labels": [
+    {
+      "label_id": "LBL_PUSH_DOOR",
+      "req_id": "NAR-COPY-SCN-001",
+      "speaker": "界面标签",
+      "text": "推开",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": ["playing"]
+        }
+      },
+      "fade_out": "首次有效点击后随按钮及边缘微光环平滑退场",
+      "order": 0
+    }
+  ],
+  "fade_out": {
+    "trigger": "EVT_DOOR_OPEN_COMPLETED",
+    "target": "LNE_LOW_WHISPER_DOOR",
+    "effect": "原句平滑淡出消失，此后直至画面定格不再出现任何第二句尾声或新文案",
+    "on_complete": "画面定格于洞开的破晓光影，无第二句尾声、无弹窗、无分数、无评语、无重试按钮"
+  },
+  "forbidden_after_complete": [
+    "第二句尾声",
+    "第二段文案",
+    "弹窗文案",
+    "标题长副标",
+    "多行说明",
+    "额外角标文本",
+    "菜单",
+    "重试按钮文案"
+  ],
+  "items": [
+    {
+      "line_id": "LNE_LOW_WHISPER_DOOR",
+      "req_id": "NAR-COPY-SCN-001",
+      "speaker": "无名低语",
+      "text": "推开它，去见光。",
+      "when": {
+        "state_condition": {
+          "state_id": "ST_GAME_STATE",
+          "values": ["playing"]
+        }
+      },
+      "order": 1,
+      "variant": "door_front_phrase",
+      "note": "首屏与开门过程中唯一同屏可见叙事文本，单行单句，8个汉字"
+    }
+  ]
+}

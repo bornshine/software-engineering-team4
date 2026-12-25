@@ -1,0 +1,315 @@
+schema_version: scenario_bundle/v2
+req_id: SYS-002
+spec_version: v1.0.0
+policy_version: scenario-policy/v1
+fingerprint: 68e315450f297ba9188622d2ec81cae62633eb4ea6856efea200586f94477b5d
+coverage:
+  req_id: SYS-002
+  policy_version: scenario-policy/v1
+  status: complete
+  requirements:
+    policy_version: scenario-policy/v1
+    ac_ids:
+    - SYS-002-AC1
+    - SYS-002-AC2
+    - SYS-002-AC3
+    - SYS-002-AC4
+    - SYS-002-AC5
+    - SYS-002-AC6
+    - SYS-002-AC7
+    - SYS-002-AC8
+    positive_required: true
+    negative_required: true
+    boundary_required: true
+    state_bounds:
+      ST_BEAT_PHASE:
+      - 0
+      - 1
+      ST_CLICK_FEEL_TIER:
+      - 0
+      - 0
+    phase_required: false
+    phase_input_ids: []
+    required_days: 0
+    settlement_required: false
+    save_load_required: false
+  covered:
+    ac_ids:
+    - SYS-002-AC1
+    - SYS-002-AC2
+    - SYS-002-AC3
+    - SYS-002-AC4
+    - SYS-002-AC5
+    - SYS-002-AC6
+    - SYS-002-AC7
+    - SYS-002-AC8
+    positive: true
+    negative: true
+    boundary_low:
+    - ST_BEAT_PHASE
+    boundary_high:
+    - ST_BEAT_PHASE
+    max_phase_actions: 0
+    settlement: false
+    save_load: false
+  tautology_risks: []
+  gaps:
+  - category: phase_day
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: settlement
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: save_load
+    message: 不适用（需求未声明）
+    applicable: false
+revision_note: ''
+scenarios:
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S01-idle-breathing-wrap
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC1
+  - SYS-002-AC6
+  initial_state:
+    ST_BEAT_PHASE: 0.99
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+      mode: idle
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+      mode: idle
+  - frame: 3
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+      mode: idle
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: none
+    events_include:
+    - EVT_BEAT_PULSE
+    events_exclude:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    - EVT_GAME_WON
+    - EVT_DOOR_OPEN_COMPLETED
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S02-on-beat-phase-0
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC2
+  - SYS-002-AC7
+  - SYS-002-AC8
+  initial_state:
+    ST_BEAT_PHASE: 0.0
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_BEAT_PHASE: 0.0
+      ST_CLICK_FEEL_TIER: on_beat
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S03-on-beat-phase-1
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC2
+  - SYS-002-AC7
+  initial_state:
+    ST_BEAT_PHASE: 1.0
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_BEAT_PHASE: 1.0
+      ST_CLICK_FEEL_TIER: on_beat
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S04-on-beat-boundary-0075
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC2
+  initial_state:
+    ST_BEAT_PHASE: 0.075
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: on_beat
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S05-on-beat-boundary-0925
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC2
+  initial_state:
+    ST_BEAT_PHASE: 0.925
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: on_beat
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S06-on-beat-pre-beat-095
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC2
+  - SYS-002-AC8
+  initial_state:
+    ST_BEAT_PHASE: 0.95
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: on_beat
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S07-standard-mid-phase
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC3
+  - SYS-002-AC5
+  - SYS-002-AC7
+  - SYS-002-AC8
+  initial_state:
+    ST_BEAT_PHASE: 0.5
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: standard
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S08-standard-just-outside-window-low
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC3
+  initial_state:
+    ST_BEAT_PHASE: 0.076
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: standard
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S09-standard-just-outside-window-high
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC3
+  initial_state:
+    ST_BEAT_PHASE: 0.924
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: standard
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S10-repeat-click-locks-on-beat
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC4
+  - SYS-002-AC2
+  initial_state:
+    ST_BEAT_PHASE: 0.95
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  - frame: 3
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: on_beat
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-002-S11-repeat-click-locks-standard
+  req_id: SYS-002
+  covers:
+  - SYS-002-AC4
+  - SYS-002-AC3
+  - SYS-002-AC5
+  initial_state:
+    ST_BEAT_PHASE: 0.5
+    ST_CLICK_FEEL_TIER: none
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  - frame: 3
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  - frame: 4
+    actions:
+    - input: IN_IN_PUSH_DOOR_2
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: standard
+    events_include:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    events_exclude:
+    - EVT_BEAT_PULSE

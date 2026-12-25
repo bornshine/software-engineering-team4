@@ -23,7 +23,8 @@ release/
 | 引擎 | 目录 | 对应基线 | 状态 | 验收证据与试玩方式 |
 |---|---|---|---|---|
 | **HTML5** | `html5/2026-12-21_xiyou-nverguo_v1.0.0_8814cdf/` | `new-SE@8814cdf` | **✅ 已归档完整 61 文件** | 62 次真实调用 / $1.13，真实 Edge 浏览器点击 `playing→won`；进入 `game/` 执行 `node tools/serve.mjs` 即可浏览器打开 |
-| **Godot 4** | `godot/2026-12-22_one-click-door-godot_v1.0.0_665a5a5/` | `new-SE@665a5a5` | **✅ 已归档成品包 zip（`one-click-door-godot-v1.0.0-RELEASED.zip`，93.9KB，含完整 `game/` 工程与 wav 音频）** | 6/6 组真跑合流、Godot 4.7.2 无头导入+主场景终局断言通过、`release/v1.0.0` |
+| **Godot 4** | `godot/2026-12-22_one-click-door-godot_v1.0.0_665a5a5/` | `new-SE@665a5a5` | **✅ 已归档成品包 zip（`one-click-door-godot-v1.0.0-RELEASED.zip`，93.9KB，含完整 `game/` 工程与 wav 音频）** | 6/6 组真跑合流、Godot 4.7.2 无头导入+主场景终局断言通过、`release/v1.0.0`（当时 O6 接缝未开启） |
+| **Godot 4（`v3 + XINTEG-STATIC-01`）** | `godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/` | `new-SE@1ff7725` | **✅ 已归档完整 125 文件（1,874.3 KB，含 4 套 SVG 美术 / 3 套 WAV 音频 / 叙事 / 3 份 SYS / 集成测试）** | 9/9 组全真 API 合流（`--model-claims` 跨厂商动态模型池，158 次调用 / `$12.03`）、**`XINTEG-STATIC-01` 3 项接缝检查全 `REAL PASS`**、`QA-FINAL` (`glm-5.4`) + 本机 Godot 4.7.2 真实入口 `playing→won` 与 `runtime_integration.gd` 全过、`release/v1.0.0`；用 Godot 4.7.2 打开 `game/project.godot` 按 F5 即玩 |
 
 ## L1 真实 API 冻结 + 人工/AI 协作落地标杆版（非 L2→L3 全自动 `RELEASED`）
 

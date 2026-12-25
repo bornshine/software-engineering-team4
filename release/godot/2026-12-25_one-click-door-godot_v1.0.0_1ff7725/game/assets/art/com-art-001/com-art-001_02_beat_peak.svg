@@ -1,0 +1,10 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='320' height='220' viewBox='0 0 320 220'>
+  <title>COM-ART-001 重拍微脉动</title>
+  <g id='unit'>
+    <rect x='32' y='54' width='256' height='112' rx='30' fill='none' stroke='#C9A24B' stroke-width='3' stroke-opacity='0.10'/>
+    <rect x='39' y='61' width='242' height='98' rx='23' fill='none' stroke='#C9A24B' stroke-width='1.6' stroke-opacity='0.52'/>
+    <rect x='48' y='70' width='224' height='80' rx='14' fill='#18202A' fill-opacity='0.96' stroke='#C9A24B' stroke-width='1.1' stroke-opacity='0.68'/>
+    <path d='M64 78 H256' stroke='#F2E6C9' stroke-opacity='0.14' stroke-width='1'/>
+    <text x='160' y='128' text-anchor='middle' font-family='Noto Sans SC, Microsoft YaHei, sans-serif' font-size='44' font-weight='700' letter-spacing='6' fill='#F2E6C9'>推开</text>
+  </g>
+</svg>

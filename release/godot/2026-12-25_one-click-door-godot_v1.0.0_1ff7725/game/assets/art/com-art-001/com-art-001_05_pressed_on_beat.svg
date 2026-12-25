@@ -1,0 +1,10 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='320' height='220' viewBox='0 0 320 220'>
+  <title>COM-ART-001 重拍按下强反馈</title>
+  <g id='unit'>
+    <rect x='37' y='59' width='246' height='102' rx='26' fill='none' stroke='#C9A24B' stroke-width='4' stroke-opacity='0.16'/>
+    <rect x='44' y='66' width='232' height='88' rx='19' fill='none' stroke='#C9A24B' stroke-width='1.9' stroke-opacity='0.72'/>
+    <rect x='51' y='73' width='218' height='74' rx='12' fill='#1A222C' fill-opacity='0.96' stroke='#C9A24B' stroke-width='1.4' stroke-opacity='0.85'/>
+    <path d='M67 81 H253' stroke='#F2E6C9' stroke-opacity='0.18' stroke-width='1'/>
+    <text x='160' y='129' text-anchor='middle' font-family='Noto Sans SC, Microsoft YaHei, sans-serif' font-size='41' font-weight='700' letter-spacing='6' fill='#F2E6C9'>推开</text>
+  </g>
+</svg>

@@ -1,0 +1,293 @@
+schema_version: scenario_bundle/v2
+req_id: SYS-001
+spec_version: v1.0.0
+policy_version: scenario-policy/v1
+fingerprint: 1b5779dcb72319cd6cf3d19b40660241cfc6259f700b705d74dc783ecf25eb10
+coverage:
+  req_id: SYS-001
+  policy_version: scenario-policy/v1
+  status: complete
+  requirements:
+    policy_version: scenario-policy/v1
+    ac_ids:
+    - SYS-001-AC1
+    - SYS-001-AC2
+    - SYS-001-AC3
+    - SYS-001-AC4
+    - SYS-001-AC5
+    - SYS-001-AC6
+    - SYS-001-AC7
+    - SYS-001-AC8
+    - SYS-001-AC9
+    positive_required: true
+    negative_required: true
+    boundary_required: true
+    state_bounds:
+      ST_DOOR_PROGRESS:
+      - 0
+      - 1
+    phase_required: false
+    phase_input_ids: []
+    required_days: 0
+    settlement_required: false
+    save_load_required: false
+  covered:
+    ac_ids:
+    - SYS-001-AC1
+    - SYS-001-AC2
+    - SYS-001-AC3
+    - SYS-001-AC4
+    - SYS-001-AC5
+    - SYS-001-AC6
+    - SYS-001-AC7
+    - SYS-001-AC8
+    - SYS-001-AC9
+    positive: true
+    negative: true
+    boundary_low:
+    - ST_DOOR_PROGRESS
+    boundary_high:
+    - ST_DOOR_PROGRESS
+    max_phase_actions: 0
+    settlement: false
+    save_load: false
+  tautology_risks: []
+  gaps:
+  - category: phase_day
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: settlement
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: save_load
+    message: 不适用（需求未声明）
+    applicable: false
+revision_note: ''
+scenarios:
+- schema_version: scenario/v1
+  scenario_id: SYS-001-S01-first-push-wins
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC1
+  - SYS-001-AC2
+  - SYS-001-AC6
+  initial_state:
+    ST_GAME_STATE: playing
+    ST_DOOR_PROGRESS: 0.0
+    ST_INPUT_CONSUMED: false
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  expect:
+    final_state:
+      ST_GAME_STATE: won
+      ST_INPUT_CONSUMED: true
+    events_include:
+    - EVT_DOOR_OPEN_REQUESTED
+    - EVT_GAME_WON
+    events_exclude:
+    - EVT_BEAT_PULSE
+    - EVT_VIEW_WON_SETTLED
+- schema_version: scenario/v1
+  scenario_id: SYS-001-S02-drive-finish-full-open
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC3
+  - SYS-001-AC7
+  initial_state:
+    ST_GAME_STATE: playing
+    ST_DOOR_PROGRESS: 0.0
+    ST_INPUT_CONSUMED: false
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: finish
+  - frame: 2
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: finish
+  - frame: 3
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: finish
+  - frame: 4
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: finish
+  - frame: 5
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: finish
+  - frame: 6
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: finish
+  expect:
+    final_state:
+      ST_GAME_STATE: won
+      ST_DOOR_PROGRESS: 1.0
+      ST_INPUT_CONSUMED: true
+    events_include:
+    - EVT_DOOR_OPEN_REQUESTED
+    - EVT_GAME_WON
+    - EVT_DOOR_OPEN_COMPLETED
+    events_exclude:
+    - EVT_VIEW_WON_SETTLED
+- schema_version: scenario/v1
+  scenario_id: SYS-001-S03-progress-upper-bound-completed
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC4
+  - SYS-001-AC7
+  initial_state:
+    ST_GAME_STATE: playing
+    ST_DOOR_PROGRESS: 0.0
+    ST_INPUT_CONSUMED: false
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  - frame: 3
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  - frame: 4
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  - frame: 5
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  - frame: 6
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  expect:
+    final_state:
+      ST_GAME_STATE: won
+      ST_DOOR_PROGRESS: 1.0
+      ST_INPUT_CONSUMED: true
+    events_include:
+    - EVT_DOOR_OPEN_REQUESTED
+    - EVT_GAME_WON
+    - EVT_DOOR_OPEN_COMPLETED
+    events_exclude:
+    - EVT_BEAT_PULSE
+- schema_version: scenario/v1
+  scenario_id: SYS-001-S04-progress-lower-bound-at-trigger
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC1
+  - SYS-001-AC4
+  initial_state:
+    ST_GAME_STATE: playing
+    ST_DOOR_PROGRESS: 0.0
+    ST_INPUT_CONSUMED: false
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  expect:
+    final_state:
+      ST_GAME_STATE: won
+      ST_DOOR_PROGRESS: 0.0
+      ST_INPUT_CONSUMED: true
+    events_include:
+    - EVT_DOOR_OPEN_REQUESTED
+    - EVT_GAME_WON
+    events_exclude:
+    - EVT_VIEW_WON_SETTLED
+- schema_version: scenario/v1
+  scenario_id: SYS-001-S05-reentry-ignored-negative
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC5
+  initial_state:
+    ST_GAME_STATE: playing
+    ST_DOOR_PROGRESS: 0.0
+    ST_INPUT_CONSUMED: false
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  - frame: 3
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: finish
+  - frame: 4
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: unknown
+  - frame: 5
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  expect:
+    final_state:
+      ST_GAME_STATE: won
+      ST_INPUT_CONSUMED: true
+    events_include:
+    - EVT_DOOR_OPEN_REQUESTED
+    - EVT_GAME_WON
+    events_exclude:
+    - EVT_BEAT_PULSE
+    - EVT_VIEW_WON_SETTLED
+- schema_version: scenario/v1
+  scenario_id: SYS-001-S06-unknown-action-silent-then-push
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC9
+  - SYS-001-AC5
+  initial_state:
+    ST_GAME_STATE: playing
+    ST_DOOR_PROGRESS: 0.0
+    ST_INPUT_CONSUMED: false
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_SE_DRIVE_ACTION
+      mode: unknown
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  expect:
+    final_state:
+      ST_GAME_STATE: won
+      ST_INPUT_CONSUMED: true
+    events_include:
+    - EVT_DOOR_OPEN_REQUESTED
+    - EVT_GAME_WON
+    events_exclude:
+    - EVT_PUSH_FEEDBACK_TRIGGERED
+    - EVT_VIEW_WON_SETTLED
+- schema_version: scenario/v1
+  scenario_id: SYS-001-S07-beat-decoupled-and-element-budget
+  req_id: SYS-001
+  covers:
+  - SYS-001-AC2
+  - SYS-001-AC8
+  initial_state:
+    ST_GAME_STATE: playing
+    ST_DOOR_PROGRESS: 0.0
+    ST_INPUT_CONSUMED: false
+  steps:
+  - frame: 1
+    actions:
+    - inject_event: EVT_BEAT_PULSE
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR
+  expect:
+    final_state:
+      ST_GAME_STATE: won
+      ST_INPUT_CONSUMED: true
+    events_include:
+    - EVT_DOOR_OPEN_REQUESTED
+    - EVT_GAME_WON
+    events_exclude:
+    - EVT_VIEW_WON_SETTLED
+    - EVT_PUSH_FEEDBACK_TRIGGERED

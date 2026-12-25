@@ -1,0 +1,54 @@
+items:
+- asset_id: art-scn001-base
+  req_id: ART-SCN001
+  file: game/assets/art/art-scn001/art-scn001-base.svg
+  kind: vector
+  size_px:
+  - 1280
+  - 720
+  reuse_group: scn001_stone_door
+  base_frame_id: art-scn001-base
+  variant: base
+  intent: 基础帧·石室空镜：低饱和压暗石室壁面、中央紧闭双扇石门与中缝暖金细线，不含按钮、微光环与叙事文字，为同组状态提供统一门体基础体块。
+  source_route: procedural
+  state: base
+- asset_id: art-scn001-standard
+  req_id: ART-SCN001
+  file: game/assets/art/art-scn001/art-scn001-standard.svg
+  kind: vector
+  size_px:
+  - 1280
+  - 720
+  reuse_group: scn001_stone_door
+  base_frame_id: art-scn001-base
+  variant: standard
+  intent: standard 档首屏：同屏四元素（石门主体、推开按钮、单行短语、贴合按钮外缘的椭圆微光环），门中缝、按钮热区与微光环全程无遮挡；对应 ST_DOOR_PROGRESS=0、ST_BUTTON_VISIBLE=true、ST_NARRATIVE_STATE=closed_prompt。
+  source_route: procedural
+  state: standard
+- asset_id: art-scn001-beat
+  req_id: ART-SCN001
+  file: game/assets/art/art-scn001/art-scn001-beat.svg
+  kind: vector
+  size_px:
+  - 1280
+  - 720
+  reuse_group: scn001_stone_door
+  base_frame_id: art-scn001-base
+  variant: beat
+  intent: on_beat 档触发后：双扇向外滑开、门缝破晓光束以多层多边形增宽增亮，按钮实体已退场仅留收束中的双弧微光环，保留原句单行短语；对应 ST_CLICK_FEEL_TIER=on_beat、ST_DOOR_PROGRESS
+    中段、ST_BUTTON_VISIBLE=false。
+  source_route: procedural
+  state: beat
+- asset_id: art-scn001-final
+  req_id: ART-SCN001
+  file: game/assets/art/art-scn001/art-scn001-final.svg
+  kind: vector
+  size_px:
+  - 1280
+  - 720
+  reuse_group: scn001_stone_door
+  base_frame_id: art-scn001-base
+  variant: final
+  intent: 终局定格：石门完全洞开，双扇收束为两侧窄条，门后暖金破晓强光以多边形铺展与同心圆光核呈现，按钮、微光环与叙事短语全部退场且无第二句文字；对应 ST_DOOR_PROGRESS=1、ST_NARRATIVE_STATE=faded_out、EVT_VIEW_WON_SETTLED。
+  source_route: procedural
+  state: final

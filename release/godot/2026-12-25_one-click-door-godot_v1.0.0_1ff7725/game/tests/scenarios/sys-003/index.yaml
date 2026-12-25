@@ -1,0 +1,186 @@
+schema_version: scenario_bundle/v2
+req_id: SYS-003
+spec_version: v1.0.0
+policy_version: scenario-policy/v1
+fingerprint: 2fb697af2a2f7afa451faeead17390af3ef5a9901dd023bd886e654a5282dea2
+coverage:
+  req_id: SYS-003
+  policy_version: scenario-policy/v1
+  status: complete
+  requirements:
+    policy_version: scenario-policy/v1
+    ac_ids:
+    - SYS-003-AC1
+    - SYS-003-AC2
+    - SYS-003-AC3
+    - SYS-003-AC4
+    - SYS-003-AC5
+    - SYS-003-AC6
+    - SYS-003-AC7
+    - SYS-003-AC8
+    positive_required: true
+    negative_required: true
+    boundary_required: false
+    state_bounds: {}
+    phase_required: false
+    phase_input_ids: []
+    required_days: 0
+    settlement_required: false
+    save_load_required: false
+  covered:
+    ac_ids:
+    - SYS-003-AC1
+    - SYS-003-AC2
+    - SYS-003-AC3
+    - SYS-003-AC4
+    - SYS-003-AC5
+    - SYS-003-AC6
+    - SYS-003-AC7
+    - SYS-003-AC8
+    positive: true
+    negative: true
+    boundary_low: []
+    boundary_high: []
+    max_phase_actions: 0
+    settlement: false
+    save_load: false
+  tautology_risks: []
+  gaps:
+  - category: phase_day
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: settlement
+    message: 不适用（需求未声明）
+    applicable: false
+  - category: save_load
+    message: 不适用（需求未声明）
+    applicable: false
+revision_note: ''
+scenarios:
+- schema_version: scenario/v1
+  scenario_id: SYS-003-SC-001-standard-full-flow
+  req_id: SYS-003
+  covers:
+  - SYS-003-AC1
+  - SYS-003-AC2
+  - SYS-003-AC3
+  - SYS-003-AC4
+  - SYS-003-AC5
+  - SYS-003-AC6
+  - SYS-003-AC7
+  - SYS-003-AC8
+  initial_state:
+    ST_DOOR_PROGRESS: 0.0
+    ST_BEAT_PHASE: 0.5
+    ST_CLICK_FEEL_TIER: none
+    ST_NARRATIVE_STATE: closed_prompt
+    ST_BUTTON_VISIBLE: true
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_3
+      mode: standard
+  - frame: 2
+    actions:
+    - inject_event: EVT_DOOR_OPEN_COMPLETED
+  expect:
+    final_state:
+      ST_DOOR_PROGRESS: 1.0
+      ST_CLICK_FEEL_TIER: standard
+      ST_NARRATIVE_STATE: faded_out
+      ST_BUTTON_VISIBLE: false
+    events_include:
+    - EVT_VIEW_WON_SETTLED
+    events_exclude: []
+- schema_version: scenario/v1
+  scenario_id: SYS-003-SC-002-opening-phrase-kept
+  req_id: SYS-003
+  covers:
+  - SYS-003-AC1
+  - SYS-003-AC2
+  - SYS-003-AC3
+  - SYS-003-AC4
+  - SYS-003-AC5
+  initial_state:
+    ST_DOOR_PROGRESS: 0.0
+    ST_BEAT_PHASE: 0.5
+    ST_CLICK_FEEL_TIER: none
+    ST_NARRATIVE_STATE: closed_prompt
+    ST_BUTTON_VISIBLE: true
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_3
+      mode: standard
+  expect:
+    final_state:
+      ST_NARRATIVE_STATE: closed_prompt
+      ST_BUTTON_VISIBLE: false
+    events_include: []
+    events_exclude:
+    - EVT_VIEW_WON_SETTLED
+    - EVT_GAME_WON
+- schema_version: scenario/v1
+  scenario_id: SYS-003-SC-003-on-beat-full-flow
+  req_id: SYS-003
+  covers:
+  - SYS-003-AC4
+  - SYS-003-AC5
+  - SYS-003-AC6
+  - SYS-003-AC7
+  - SYS-003-AC8
+  initial_state:
+    ST_DOOR_PROGRESS: 0.0
+    ST_BEAT_PHASE: 0.03
+    ST_CLICK_FEEL_TIER: none
+    ST_NARRATIVE_STATE: closed_prompt
+    ST_BUTTON_VISIBLE: true
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_3
+      mode: on_beat
+  - frame: 2
+    actions:
+    - inject_event: EVT_DOOR_OPEN_COMPLETED
+  expect:
+    final_state:
+      ST_CLICK_FEEL_TIER: on_beat
+      ST_NARRATIVE_STATE: faded_out
+      ST_BUTTON_VISIBLE: false
+    events_include:
+    - EVT_VIEW_WON_SETTLED
+    events_exclude: []
+- schema_version: scenario/v1
+  scenario_id: SYS-003-SC-004-negative-repeat-request
+  req_id: SYS-003
+  covers:
+  - SYS-003-AC3
+  - SYS-003-AC4
+  - SYS-003-AC5
+  initial_state:
+    ST_DOOR_PROGRESS: 0.0
+    ST_BEAT_PHASE: 0.5
+    ST_CLICK_FEEL_TIER: none
+    ST_NARRATIVE_STATE: closed_prompt
+    ST_BUTTON_VISIBLE: true
+  steps:
+  - frame: 1
+    actions:
+    - input: IN_IN_PUSH_DOOR_3
+      mode: standard
+  - frame: 2
+    actions:
+    - input: IN_IN_PUSH_DOOR_3
+      mode: standard
+  - frame: 3
+    actions:
+    - inject_event: EVT_DOOR_OPEN_REQUESTED
+  expect:
+    final_state:
+      ST_NARRATIVE_STATE: closed_prompt
+      ST_BUTTON_VISIBLE: false
+    events_include: []
+    events_exclude:
+    - EVT_VIEW_WON_SETTLED
+    - EVT_GAME_WON

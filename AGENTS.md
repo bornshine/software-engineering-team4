@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-25（完成统一模型池 `--model-claims` 落地、L2 QA 证据分片与历史 SYS 反驳隔离、混合 CLI+HTTP 模型池加固与 XINTEG 契约符号截断 P0 修复；通过 **L1 Canary 2 组真实 API Godot 实测 PASS**（`TG-BOOTSTRAP-TECH` + `TG-M01` 激活，Google Gemini Helium + Anthropic Claude Sonnet 5.5 via `agy-cli` + 本机 Godot 4.7.2 无头引擎，报告 `docs/reports/12_25_L1_canary_godot_agy_multivendor_report.md`）；基于 `origin/new-SE@aa9d363`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-25（**`new-SE` 首次在开启 `acceptance-basis/v3` + `XINTEG-STATIC-01` 跨模块接缝硬门 + `--model-claims` 统一动态跨厂商模型池下达成 Godot 4.7.2 全链路真 API `RELEASED`**（`one-click-door-godot` 9/9 必需组合流、`XINTEG-STATIC-01` 3 项接缝全 `REAL PASS`、`QA-FINAL` + 本机 Godot 4.7.2 真实入口 `playing→won` 与 `runtime_integration.gd` 全过，tag `release/v1.0.0`，成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`，报告 `docs/reports/12_25_L2_fullchain_godot_released_report.md`）；基于 `origin/new-SE@1ff7725`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -11,11 +11,8 @@
 
 已实证的里程碑：
 
-- **HTML 版已真跑 RELEASED 一次**（2026-12-17，`bornshinenew` 分支，tag `release/v1.0.0`）：
-执行层用真实 API 生产六个包（TECH / M01 / M02 / 联调等），QA-FINAL 真跑通过，
-产物为可玩的 HTML 游戏。这证明执行层单独能出可玩游戏，**不证明 new-SE 整条链**。
-- **Godot 全链路真跑进行中**（2026-12-19 起）：L1 讨论真跑完成、handoff 冻结，
-L2 建图通过，L3 派单生产中（见第 3 节）。尚未 RELEASED，游戏尚不能交付试玩。
+- **HTML 版已真跑 RELEASED**（2026-12-21，`new-SE@8814cdf`，tag `release/v1.0.0`）：6/6 组真 API 合流，真实 Edge 浏览器点击 `playing→won` 验收通过，成品已归档 `release/html5/2026-12-21_xiyou-nverguo_v1.0.0_8814cdf/`。
+- **Godot 4 全链路（含 `v3 + XINTEG-STATIC-01` 接缝硬门）已真跑 RELEASED**（2026-12-25，`new-SE@1ff7725`，tag `release/v1.0.0`）：L1 冻结 handoff → L2 纯 LLM 建图（9 组，`pilot=True`）→ L3 全部 9/9 组真 API 合流 → `XINTEG-STATIC-01` 3 项接缝硬门 `REAL PASS` → `QA-FINAL` 与本机 Godot 4.7.2 无头真实入口 `playing→won` 通过 → `RELEASED`（见第 3 节），完整 125 文件成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`（待成员本机 GUI 打开目视试玩复验）。
 
 ## 2. 三层架构与分工
 
@@ -129,7 +126,16 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 
 ## 3. 当前状态（2026-12-25）
 
-- **L1 Canary（2 组真 API Godot）实测 PASS（2026-12-25，基于 `origin/new-SE@aa9d363`，隔离 runtime，本机 Godot 4.7.2 无头控制台引擎，报告 `docs/reports/12_25_L1_canary_godot_agy_multivendor_report.md`；注意：仅 L1 Canary PASS，尚未 L2 全链 `RELEASED`）**：
+- **L2 全链路真实 API Godot 4.7.2 达成 `RELEASED`（2026-12-25，基于 `origin/new-SE@1ff7725`，隔离 runtime `%TEMP%\se_fullchain_d2b40ee\run`，本机 Godot 4.7.2 无头控制台引擎，报告 `docs/reports/12_25_L2_fullchain_godot_released_report.md`，成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`）**：
+  - **首次在 `acceptance-basis/v3` + `XINTEG-STATIC-01` 接缝硬门 + 统一 `--model-claims` 动态跨厂商模型池下全链 `RELEASED`**：
+    - L1 冻结 handoff `2a8b8865e0ac20df` → L2 纯 LLM 建图（`gemini-helium-high`, `llm_repaired`, `fallback_reason=None`, `plan a2b2cff4a1709bf9`, 9 组, `pilot=True`）→ G2 冻结场景 `88391b7e63633d7b`（`claude-sonnet-5-5-high`, 0 空步）→ **9/9 必需组全部 `MERGED / MILESTONE_ACTIVE`**（`verification_mode=real`, `upstream_mock_groups=[]`, 158 次计费调用 / `$12.0317`）；
+    - **`XINTEG-STATIC-01` 接缝硬门实跑 `PASS`**（`@4431e83b6b30`）：`SEAM.CONTRACT.SYMBOL_CLOSURE`、`SEAM.BUILD_AND_ENTRY_STATIC`、`SEAM.ASSET.INDEX_BINDING` 全部 `PASS (REAL)`；
+    - **`QA-FINAL` (`qa_final_report/v2`) 实跑 `PASS`**：`verification_mode=real`, `release_eligible=true`, `release_blockers=[]`, 独立 QA `glm-5.4` 审阅 204 份文件 `PASS`，本机 Godot 4.7.2 无头入口 `se_drive("finish")` 观测 `playing → won` `PASS`，产物 `res://tests/integration/runtime_integration.gd` 直跑 `rc=0`（0 failures），打标 `release/v1.0.0`（`4431e83b6b30` / `tree 228f5cec74ad`）。
+  - **途中实跑定位并修复的 8 项关键缺陷（`d2b40ee..1ff7725`，未放宽任何门禁）**：
+    - 空步不可满足场景拦截（`d2b40ee`）、`executable_xinteg_enabled + pilot_gate=auto` 架构 XINTEG 节点安全投影防扩面死锁（`c7f0b46`）、Windows Godot 清理 `[WinError 145]`（`4bbdcf3`）、`.godot/` 缓存剥离 + `core.longpaths=true` 与 L1 空 AC 桩接地兜底（`f6960e6`）、`--model-claims` 池内 fallback/escalation 约束（`1e19fd5`）、Godot `INTEG-RUNTIME` `ST_GAME_STATE` 派生终局跨模块声明注入与有界 getter/局部变量分析（`80ab953` + `283875d`）、**加固 `INTEG.BUILD.SMOKE` 拦截 Godot exit 0 下的 `SCRIPT ERROR / Parse Error` 及非静态 `RuleRuntime.create_runtime(...)` 调用**（`aa0fb6b`）、修复 `run_fullchain_godot.py` 将 `TG-INTEG-RUNTIME` 的 `INTEG.*` 拒收路由到 item 返工（`1ff7725`）。
+  - **诚实边界与下一步**：本次在途中修 bug / 切额度多次同目录断点续跑收敛，且使用 `operator_auto_approval` / `--allow-operator-reopen`（审计已明记）；尚未做「从零一键单次无断点跑完」复验，亦待成员用本机 Godot 4.7.2 GUI 打开归档工程目视体验。后续按优先级推进：产品通用性清理（开放原生多厂商/Gemini/Anthropic/OpenAI 端点与 `ModelPoolStore` 发现）→ Batch 3/4 大文件拆分。
+
+- **L1 Canary（2 组真 API Godot）实测 PASS（2026-12-25，基于 `origin/new-SE@aa9d363`，报告 `docs/reports/12_25_L1_canary_godot_agy_multivendor_report.md`）**：
   - **动态模型池零硬编码实证**：因 `opencode-go` 周限额 429，全程通过 `tools/export_model_claims.py` 导出的 `--model-claims` 多厂商 `agy-cli` 池（Google `gemini-helium-high/medium` + `gemini-4-carbon-medium` 与 Anthropic `claude-sonnet-5-5-high/medium/low` 跨厂商异构，生产与独立 QA 严格分离）驱动真跑。
   - **2 组目标全部激活（退出码 `0`，耗时 `18m10s`，用波 `2 / 6`）**：
     - `TG-BOOTSTRAP-TECH`（`TECH-001`）：v1 经独立 QA 打回后 v2 修复通过，Godot 4.7.2 无头导入与单测 PASS、L2 独立 QA（`claude-sonnet-5-5-high`, `mode=real`）PASS，`MERGED`（commit `3df644b69e68` / tree `2f7460a5dc3e`）并激活 `TG-BOOTSTRAP-TECH-M0`。

@@ -1,0 +1,243 @@
+{
+  "items": [
+    {
+      "asset_id": "aud-cmn-001_heartbeat_pulse",
+      "req_id": "AUD-CMN-001",
+      "file": "game/assets/audio/aud-cmn-001/aud-cmn-001_heartbeat_pulse.wav",
+      "kind": "sfx",
+      "duration_sec": 0.9,
+      "gain_db": -14.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_BEAT_PULSE"
+        }
+      },
+      "intent": "单一低沉柔和心跳鼓点脉冲，基频约52Hz缓慢下潜至42Hz，起音12ms无爆音，尾音自然衰减；响应EVT_BEAT_PULSE，每2.0秒一拍，音量克制不制造倒计时压迫，只占心跳层1轨；收到EVT_PUSH_FEEDBACK_TRIGGERED后0.25秒内平滑淡出（最迟0.5秒）。"
+    },
+    {
+      "asset_id": "aud-cmn-001_heartbeat_bed",
+      "req_id": "AUD-CMN-001",
+      "file": "game/assets/audio/aud-cmn-001/aud-cmn-001_heartbeat_bed.wav",
+      "kind": "ambience",
+      "duration_sec": 4.0,
+      "loop": true,
+      "gain_db": -24.0,
+      "binds": {
+        "state_range": {
+          "state_id": "ST_BEAT_PHASE",
+          "min": 0,
+          "max": 1
+        }
+      },
+      "intent": "可无缝循环的心跳鼓点呼吸底床：相位ST_BEAT_PHASE从0→1匀速推进（2.0秒一轮）时，鼓点包络与低频中心在45-55Hz之间随相位正弦轻幅漂移、周期约8秒，0.0与1.0回到重拍点，保持静谧克制；循环点零交叉平滑衔接，全程不新增并发轨（与脉冲共用心跳层）。"
+    },
+    {
+      "asset_id": "aud-cmn-001_door_open_standard",
+      "req_id": "AUD-CMN-001",
+      "file": "game/assets/audio/aud-cmn-001/aud-cmn-001_door_open_standard.wav",
+      "kind": "sfx",
+      "duration_sec": 2.2,
+      "gain_db": -12.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_PUSH_FEEDBACK_TRIGGERED"
+        }
+      },
+      "intent": "standard档位开门反馈：厚重石材摩擦中低频（约180-420Hz）叠加温暖正向破晓共鸣（八度泛音、缓慢上行至约520Hz），起音短促无爆音，尾音2.2秒自然衰减；始终为正向共鸣，严禁错误蜂鸣、失败音或警报，standard亦完整满足开场反馈。"
+    },
+    {
+      "asset_id": "aud-cmn-001_door_open_on_beat",
+      "req_id": "AUD-CMN-001",
+      "file": "game/assets/audio/aud-cmn-001/aud-cmn-001_door_open_on_beat.wav",
+      "kind": "sfx",
+      "duration_sec": 3.2,
+      "gain_db": -9.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_PUSH_FEEDBACK_TRIGGERED"
+        }
+      },
+      "intent": "on_beat档位开门强化反馈：在standard石材摩擦与破晓共鸣基础上叠加更饱满的低频冲击（约70-140Hz次低频体感层，厚度约+5dB）及更长破晓余韵（谱峰延续至3.2秒、约-9dB衰减）；用于ST_CLICK_FEEL_TIER=on_beat，替代standard播放，正向共振，严禁警报或失败音。"
+    },
+    {
+      "asset_id": "aud-cmn-001_stone_ambience",
+      "req_id": "AUD-CMN-001",
+      "file": "game/assets/audio/aud-cmn-001/aud-cmn-001_stone_ambience.wav",
+      "kind": "ambience",
+      "duration_sec": 6.0,
+      "loop": true,
+      "gain_db": -26.0,
+      "binds": {
+        "state_range": {
+          "state_id": "ST_BEAT_PHASE",
+          "min": 0,
+          "max": 1
+        }
+      },
+      "intent": "石室空气底噪层：低频带通噪声约90-260Hz，随机微动呼吸，中心频率随ST_BEAT_PHASE在0→1间以约8秒周期在60-75Hz正弦漂移，循环段首尾零交叉并交叉淡化衔接；始终占底噪1轨，与心跳（1轨）、开门（1轨）合计恒≤3轨，不抢鼓点与破晓共鸣。"
+    },
+    {
+      "asset_id": "aud_common_001_01_push_confirm",
+      "req_id": "AUD-COMMON-001",
+      "file": "game/assets/audio/aud-common-001/aud-common-001_01.wav",
+      "kind": "sfx",
+      "duration_sec": 0.6,
+      "loop": false,
+      "gain_db": -2.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_DOOR_OPEN_REQUESTED"
+        }
+      },
+      "intent": "按下确认瞬音：仅在 ST_GAME_STATE 为 playing 且首次发出 EVT_DOOR_OPEN_REQUESTED 时于 0.01 秒内即时起音（起音延迟严格 <= 0.05 秒），呈现沉稳短促的古老石质扣动与低频木石共鸣（基频 85 Hz 至 180 Hz 干净起振并自然衰减）；ST_CLICK_FEEL_TIER 为 standard 时完整响亮可闻，为 on_beat 时同轨增强 60 Hz 低频冲击厚度；复用单一开门反馈声道确保全系统并发音轨严格不超过 3 层（石室底噪、心跳鼓点、开门反馈），ST_GAME_STATE 切为 won 后终局重复点击绝不重播，全程严禁任何错误蜂鸣、失败音效、警报声或街机连击电子音。"
+    },
+    {
+      "asset_id": "aud_common_001_02_door_slide_main",
+      "req_id": "AUD-COMMON-001",
+      "file": "game/assets/audio/aud-common-001/aud-common-001_02.wav",
+      "kind": "sfx",
+      "duration_sec": 3.2,
+      "loop": false,
+      "gain_db": -1.8,
+      "binds": {
+        "state_range": {
+          "state_id": "ST_DOOR_PROGRESS",
+          "min": 0,
+          "max": 1
+        }
+      },
+      "intent": "石门摩擦开启主音效：随 ST_DOOR_PROGRESS 从 0 单向递增至 1，主共鸣中心频率由紧闭闷沉的 110 Hz 平滑线性上扬扩展至开阔通透的 680 Hz，声场由幽闭石室自然过渡到洞开破晓的空间释放感；ST_CLICK_FEEL_TIER 为 standard 时输出完整饱满的正向石材滑动摩擦与温暖破晓泛音，为 on_beat 时在同一开门反馈通道内叠加 55 Hz 至 95 Hz 浑厚低频共鸣而不新增并发音轨，确保与石室底噪、正在平滑淡出的心跳鼓点合计并发严格 <= 3 层且零叠加破音，终局 ST_GAME_STATE 锁定 won 期间绝不重播。"
+    },
+    {
+      "asset_id": "aud_common_001_03_dawn_swell",
+      "req_id": "AUD-COMMON-001",
+      "file": "game/assets/audio/aud-common-001/aud-common-001_03.wav",
+      "kind": "sfx",
+      "duration_sec": 2.8,
+      "loop": false,
+      "gain_db": -3.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_GAME_WON"
+        }
+      },
+      "intent": "破晓过渡与鼓点退场衔接音：在 EVT_GAME_WON 触发（ST_GAME_STATE 由 playing 单向切至 won）瞬间与开门反馈通道同轨包络融合（不额外占用第 4 层音轨，严格限制系统总并发 <= 3 层），伴随心跳鼓点平滑压低淡出而舒缓铺开温暖和煦的破晓空气共鸣（160 Hz 至 520 Hz 柔和展开）；standard 与 on_beat 两档均清晰正向可闻（on_beat 低频余韵更温润深沉），终局重复点击不重播，无任何负面提示音、警报或尖锐电子音。"
+    },
+    {
+      "asset_id": "aud_common_001_04_open_complete_resonance",
+      "req_id": "AUD-COMMON-001",
+      "file": "game/assets/audio/aud-common-001/aud-common-001_04.wav",
+      "kind": "sfx",
+      "duration_sec": 4.0,
+      "loop": false,
+      "gain_db": -3.5,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_DOOR_OPEN_COMPLETED"
+        }
+      },
+      "intent": "完全洞开收尾破晓余韵：当 ST_DOOR_PROGRESS 抵达 1.0 发出 EVT_DOOR_OPEN_COMPLETED 时（此时心跳鼓点已完成平滑淡出），在开门反馈通道内无缝接续石门完全停稳后的开阔破晓余音（220 Hz 至 440 Hz 纯净温暖泛音缓慢自然衰减归于宁静），此时仅余石室底噪与本余韵共 2 层并发（严格 <= 3 层预算且无爆音），ST_GAME_STATE 处于 won 终局时任何重复输入均不重播开门音效。"
+    },
+    {
+      "asset_id": "audio-scn001_stone_room_ambience",
+      "req_id": "AUDIO-SCN001",
+      "file": "game/assets/audio/audio-scn001/audio-scn001_stone_room_ambience.wav",
+      "kind": "ambience",
+      "duration_sec": 6.0,
+      "loop": true,
+      "gain_db": -26.0,
+      "binds": {
+        "state_range": {
+          "state_id": "ST_DOOR_PROGRESS",
+          "min": 0,
+          "max": 1
+        }
+      },
+      "intent": "石室空气底噪层：低频宽带噪声约80-240Hz，带粗糙石材混响感；ST_DOOR_PROGRESS从0增至1时中心频率在60-75Hz间以约8秒周期正弦漂移，音量保持极低并全程循环，不因状态突变；开门高潮时由侧链轻微避让但不消失。"
+    },
+    {
+      "asset_id": "audio-scn001_heartbeat_pulse",
+      "req_id": "AUDIO-SCN001",
+      "file": "game/assets/audio/audio-scn001/audio-scn001_heartbeat_pulse.wav",
+      "kind": "sfx",
+      "duration_sec": 0.9,
+      "gain_db": -14.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_BEAT_PULSE"
+        }
+      },
+      "intent": "单一低沉心跳鼓点脉冲，基频约52Hz缓慢下潜至42Hz，起音12ms无爆音、尾音自然衰减；严格锁定2.0秒周期响应EVT_BEAT_PULSE，在playing态循环；首次EVT_DOOR_OPEN_REQUESTED或EVT_PUSH_FEEDBACK_TRIGGERED后立即开始0.25秒内平滑淡出，不得在开门过程持续敲击。"
+    },
+    {
+      "asset_id": "audio-scn001_door_open_standard",
+      "req_id": "AUDIO-SCN001",
+      "file": "game/assets/audio/audio-scn001/audio-scn001_door_open_standard.wav",
+      "kind": "sfx",
+      "duration_sec": 2.2,
+      "gain_db": -12.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_PUSH_FEEDBACK_TRIGGERED"
+        }
+      },
+      "intent": "standard档位点击开门反馈：厚重石材摩擦中低频约180-420Hz叠加温暖破晓共鸣，起音短促小于150ms，尾音2.2秒自然衰减；仅用于ST_CLICK_FEEL_TIER=standard，始终正向共鸣，严禁错误蜂鸣、失败音或警报。"
+    },
+    {
+      "asset_id": "audio-scn001_door_open_on_beat",
+      "req_id": "AUDIO-SCN001",
+      "file": "game/assets/audio/audio-scn001/audio-scn001_door_open_on_beat.wav",
+      "kind": "sfx",
+      "duration_sec": 3.2,
+      "gain_db": -9.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_PUSH_FEEDBACK_TRIGGERED"
+        }
+      },
+      "intent": "on_beat档位点击开门强化反馈：在standard石材摩擦与破晓共鸣基础上叠加约70-140Hz次低频冲击与更饱满共振泛音，低频能量较standard约+5dB，尾音延续至3.2秒；仅用于ST_CLICK_FEEL_TIER=on_beat并替代standard播放，正向共振，严禁警报或失败音。"
+    },
+    {
+      "asset_id": "audio-scn001_door_slide",
+      "req_id": "AUDIO-SCN001",
+      "file": "game/assets/audio/audio-scn001/audio-scn001_door_slide.wav",
+      "kind": "sfx",
+      "duration_sec": 4.0,
+      "gain_db": -10.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_DOOR_OPEN_REQUESTED"
+        }
+      },
+      "intent": "石门开启过程声：低频隆隆声约40-120Hz叠加石块摩擦与门缝风吸感，随ST_DOOR_PROGRESS从0.0线性增至1.0而音量由低到峰值，起音即时小于150ms，峰值对齐EVT_DOOR_OPEN_COMPLETED；不新增并发层，与反馈共用开门层。"
+    },
+    {
+      "asset_id": "audio-scn001_dawn_resonance",
+      "req_id": "AUDIO-SCN001",
+      "file": "game/assets/audio/audio-scn001/audio-scn001_dawn_resonance.wav",
+      "kind": "sfx",
+      "duration_sec": 4.5,
+      "gain_db": -11.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_DOOR_OPEN_COMPLETED"
+        }
+      },
+      "intent": "破晓强光对应的开阔共鸣余韵：温暖高频弦乐长音与空灵风铃合成Pad，约480-1600Hz缓慢上行后自然衰减，总时长4.5秒，满足至少3秒情绪沉淀；在EVT_VIEW_WON_SETTLED后继续自然衰减直至静音，不加任何UI提示音、胜利号角或第二句配音。"
+    },
+    {
+      "asset_id": "audio-scn001_dawn_resonance_tail",
+      "req_id": "AUDIO-SCN001",
+      "file": "game/assets/audio/audio-scn001/audio-scn001_dawn_resonance_tail.wav",
+      "kind": "sfx",
+      "duration_sec": 4.0,
+      "gain_db": -15.0,
+      "binds": {
+        "event_trigger": {
+          "event_id": "EVT_VIEW_WON_SETTLED"
+        }
+      },
+      "intent": "终局稳态后的环境余韵收束：延续破晓Pad高频尾音约600-1400Hz并叠加极低石室底噪残响，4.0秒内平滑衰减至静音；仅作自然余韵，严禁任何胜利提示音、UI音效或额外文案配音。"
+    }
+  ]
+}
