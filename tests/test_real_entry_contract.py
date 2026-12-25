@@ -182,6 +182,67 @@ class GodotEntryContractTests(unittest.TestCase):
         }
         self.assertEqual(check_godot_entry_contract(files), [])
 
+    def test_derived_se_state_via_runtime_core_getter_and_local_var_passes(self):
+        files = {
+            "game/scripts/runtime_core.gd": (
+                "extends RefCounted\n"
+                "var shared_state: Dictionary = {}\n"
+                "func get_se_state() -> String:\n"
+                '\treturn str(shared_state.get("ST_GAME_STATE", "playing"))\n'
+            ),
+            "game/src/main.gd": (
+                "extends Node2D\n"
+                'var se_state: String = "playing"\n'
+                "var _core = null\n"
+                "func _sync() -> void:\n"
+                "\tvar observed: String = str(_core.get_se_state())\n"
+                '\tif observed != "":\n'
+                "\t\tse_state = observed\n"
+                "func se_drive(action: String) -> void:\n"
+                "\t_sync()\n"
+            ),
+            "game/src/systems/sys-001/sys-001_system.json":
+                self.BATCH2_SYSTEM,
+        }
+        self.assertEqual(check_godot_entry_contract(files), [])
+
+    def test_unused_getter_without_se_state_assignment_still_rejected(self):
+        files = {
+            "game/scripts/runtime_core.gd": (
+                "extends RefCounted\n"
+                "var shared_state: Dictionary = {}\n"
+                "func get_se_state() -> String:\n"
+                '\treturn str(shared_state.get("ST_GAME_STATE", "playing"))\n'
+            ),
+            "game/src/main.gd": (
+                "extends Node2D\n"
+                'var se_state: String = "playing"\n'
+                "func se_drive(action: String) -> void:\n"
+                "\tpass\n"
+            ),
+            "game/src/systems/sys-001/sys-001_system.json":
+                self.BATCH2_SYSTEM,
+        }
+        errors = check_godot_entry_contract(files)
+        self.assertTrue(any("终局" in e for e in errors), errors)
+
+    def test_overwritten_local_var_breaks_derivation_and_is_rejected(self):
+        files = {
+            "game/src/main.gd": (
+                "extends Node2D\n"
+                'var se_state: String = "playing"\n'
+                "var shared_state: Dictionary = {}\n"
+                "func se_drive(action: String) -> void:\n"
+                '\tvar observed: String = str(shared_state.get("ST_GAME_STATE", "playing"))\n'
+                '\tobserved = "playing"\n'
+                "\tse_state = observed\n"
+            ),
+            "game/src/systems/sys-001/sys-001_system.json":
+                self.BATCH2_SYSTEM,
+        }
+        errors = check_godot_entry_contract(files)
+        self.assertTrue(any("终局" in e for e in errors), errors)
+
     def test_derived_se_state_passes_from_checkout_dir(self):
         # 调用方传 checkout 目录：声明 JSON 须被收集（旧后缀表漏 .json）。
         with TemporaryDirectory() as temp:

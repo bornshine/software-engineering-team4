@@ -492,22 +492,126 @@ _SHARED_GAME_STATE_RE = re.compile(
     r"""(?:\.get\s*\(\s*&?[\"']ST_GAME_STATE[\"']"""
     r"""|\[\s*&?[\"']ST_GAME_STATE[\"']\s*\])""")
 _TERMINAL_LITERAL_RE = re.compile(r"""[\"'](?:won|lost)(?::[^\"']*)?[\"']""")
+_GD_FUNC_HEADER_RE = re.compile(
+    r"^\s*(?:static\s+)?func\s+([A-Za-z_]\w*)\s*\(", re.MULTILINE)
+_GD_VAR_ASSIGN_RE = re.compile(
+    r"^\s*var\s+([A-Za-z_]\w*)(?:\s*:\s*[^=\n]+)?\s*(?<![=!<>+\-*/])=(?!=)(.*)$",
+    re.DOTALL)
+_GD_PLAIN_ASSIGN_RE = re.compile(
+    r"^\s*(?:self\.)?([A-Za-z_]\w*)\s*(?<![=!<>+\-*/])=(?!=)(.*)$",
+    re.DOTALL)
+_GD_SE_STATE_ASSIGN_RE = re.compile(
+    r"\b(?:self\.)?se_state\b[^=\n]*(?<![=!<>+\-*/])=(?!=)(.*)$",
+    re.DOTALL)
+
+
+def _split_gd_blocks(code: str) -> List[tuple[str, str]]:
+    """按顶层/类内 func 边界切分 GDScript 文本，返回 (func_name, body) 列表。"""
+    matches = list(_GD_FUNC_HEADER_RE.finditer(code))
+    if not matches:
+        return [("", code)]
+    blocks: List[tuple[str, str]] = []
+    if matches[0].start() > 0:
+        blocks.append(("", code[:matches[0].start()]))
+    for idx, match in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(code)
+        blocks.append((match.group(1), code[match.end():end]))
+    return blocks
+
+
+def _iter_gd_statements(body: str) -> List[str]:
+    """按括号配平规则合并多行逻辑语句。"""
+    stmts: List[str] = []
+    buf: List[str] = []
+    depth = 0
+    for line in body.splitlines():
+        buf.append(line)
+        for ch in line:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+        if depth == 0:
+            joined = "\n".join(buf)
+            if joined.strip():
+                stmts.append(joined)
+            buf = []
+    if buf:
+        joined = "\n".join(buf)
+        if joined.strip():
+            stmts.append(joined)
+    return stmts
+
+
+def _expr_reads_shared_state(
+    expr: str, getters: set[str], local_vars: set[str]
+) -> bool:
+    if _SHARED_GAME_STATE_RE.search(expr):
+        return True
+    if getters and any(
+        re.search(rf"\b{re.escape(name)}\s*\(", expr) for name in getters
+    ):
+        return True
+    if local_vars and any(
+        re.search(rf"\b{re.escape(var)}\b", expr) for var in local_vars
+    ):
+        return True
+    return False
 
 
 def _se_state_derived_from_shared(code: str) -> bool:
-    """se_state 是否由共享状态 ST_GAME_STATE 派生（赋值或 getter 返回）。"""
-    for match in re.finditer(r"\bse_state\b[^=\n]*=(?!=)", code):
-        if _SHARED_GAME_STATE_RE.search(_assignment_rhs(code, match.end())):
-            return True
-    getter = re.search(r"^\s*func\s+se_get_state\s*\(", code, re.MULTILINE)
-    if getter:
-        body = code[getter.end():]
-        nxt = re.search(r"^func\s", body, re.MULTILINE)
-        if nxt:
-            body = body[:nxt.start()]
-        for ret in re.finditer(r"\breturn\b([^\n]*)", body):
-            if _SHARED_GAME_STATE_RE.search(ret.group(1)):
+    """se_state 是否由共享状态 ST_GAME_STATE 派生（直接、经模块 getter 或局部中间变量）。"""
+    blocks = _split_gd_blocks(code)
+    getters: set[str] = set()
+    # 有界不动点（最多 4 跳）：识别真正 return 了 ST_GAME_STATE 的辅助 getter 方法
+    # （例如 runtime_core.gd 的 func get_se_state() -> String: return str(shared_state.get("ST_GAME_STATE", ...))）。
+    for _ in range(4):
+        added = False
+        for fname, body in blocks:
+            if not fname or fname in getters:
+                continue
+            local_vars: set[str] = set()
+            for stmt in _iter_gd_statements(body):
+                m_var = _GD_VAR_ASSIGN_RE.match(stmt) or _GD_PLAIN_ASSIGN_RE.match(stmt)
+                if m_var:
+                    vname, rhs = m_var.group(1), m_var.group(2)
+                    if vname != "se_state":
+                        if _expr_reads_shared_state(rhs, getters, local_vars):
+                            local_vars.add(vname)
+                        else:
+                            local_vars.discard(vname)
+                m_ret = re.search(r"\breturn\b(.*)$", stmt, re.DOTALL)
+                if m_ret and _expr_reads_shared_state(
+                    m_ret.group(1), getters, local_vars
+                ):
+                    getters.add(fname)
+                    added = True
+                    break
+        if not added:
+            break
+
+    for fname, body in blocks:
+        local_vars = set()
+        for stmt in _iter_gd_statements(body):
+            m_se = _GD_SE_STATE_ASSIGN_RE.search(stmt)
+            if m_se and _expr_reads_shared_state(
+                m_se.group(1), getters, local_vars
+            ):
                 return True
+            if fname == "se_get_state":
+                m_ret = re.search(r"\breturn\b(.*)$", stmt, re.DOTALL)
+                if m_ret and _expr_reads_shared_state(
+                    m_ret.group(1), getters, local_vars
+                ):
+                    return True
+            m_var = _GD_VAR_ASSIGN_RE.match(stmt) or _GD_PLAIN_ASSIGN_RE.match(stmt)
+            if m_var:
+                vname, rhs = m_var.group(1), m_var.group(2)
+                if vname != "se_state":
+                    if _expr_reads_shared_state(rhs, getters, local_vars):
+                        local_vars.add(vname)
+                    else:
+                        local_vars.discard(vname)
     return False
 
 

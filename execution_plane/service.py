@@ -99,6 +99,7 @@ from .config import DISCIPLINES
 from .integ_runtime import (
     collect_reference as _collect_integ_reference,
     enrich_context as _enrich_integ_context,
+    existing_system_declaration_texts as _integ_existing_declaration_texts,
     existing_system_declarations as _integ_existing_declarations,
     integ_params as _integ_params,
     is_integ_task,
@@ -1483,6 +1484,17 @@ class ExecutionService:
         except Exception:
             return None
         return _integ_existing_declarations(repo)
+
+    def _integ_existing_declaration_texts(self, session):
+        """总工程 head 真实存在的 *_system.json 原文映射，供联调静态门校验 ST_GAME_STATE 派生终局。"""
+        merger = self._get_total_merger()
+        if merger is None:
+            return {}
+        try:
+            repo = merger.repo_path(session.project_id, session.spec_version)
+        except Exception:
+            return {}
+        return _integ_existing_declaration_texts(repo)
 
     def release_plan(self, project_id, spec_version):
         with closing(self._connect()) as db:
@@ -6304,6 +6316,7 @@ class ExecutionService:
                 system_declarations=_integ_system_declarations(session, bundle),
                 engine=getattr(session.tech_profile, "engine_plugin_id", None),
                 existing_paths=self._integ_existing_declaration_paths(session),
+                existing_declaration_texts=self._integ_existing_declaration_texts(session),
                 warnings=static_warnings,
             )
             checks.append({
@@ -6730,6 +6743,7 @@ class ExecutionService:
                 system_declarations=_integ_system_declarations(session, bundle),
                 engine=getattr(session.tech_profile, "engine_plugin_id", None),
                 existing_paths=self._integ_existing_declaration_paths(session),
+                existing_declaration_texts=self._integ_existing_declaration_texts(session),
                 warnings=static_warnings,
             )
             checks.append({
@@ -6927,6 +6941,7 @@ class ExecutionService:
                         system_declarations=_integ_system_declarations(session, bundle),
                         engine=getattr(session.tech_profile, "engine_plugin_id", None),
                         existing_paths=self._integ_existing_declaration_paths(session),
+                        existing_declaration_texts=self._integ_existing_declaration_texts(session),
                         warnings=repair_warnings,
                     )
                     new_checks.append({

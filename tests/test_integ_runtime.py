@@ -8,6 +8,7 @@ plan 扩展（既有 state 不冻结）、mock 全链六组合入 + expected 六
 from __future__ import annotations
 
 import copy
+import json
 import re
 import tempfile
 import unittest
@@ -778,6 +779,77 @@ class TestExistingPlanExtension(ChainFixture):
         # 后续组照常派发合入（plan 扩展已落盘）。
         self.merge_group(M01_CORE)
         self.assertEqual(self.integration()["counts"]["merged"], 2)
+
+
+class GodotDerivedTerminalStaticGateTest(unittest.TestCase):
+    def test_godot_derived_se_state_passes_with_merged_system_declaration_texts(self) -> None:
+        from execution_plane.integ_runtime import static_violations
+
+        decl_path = "game/src/systems/sys-001/sys-001_system.json"
+        decl_text = json.dumps({
+            "req_id": "SYS-001",
+            "inputs": ["IN_PUSH_DOOR"],
+            "states": ["ST_GAME_STATE"],
+            "events": ["EVT_GAME_WON"],
+            "initial_state": {"ST_GAME_STATE": "playing"},
+            "transitions": [
+                {"on_input": "IN_PUSH_DOOR", "set_state": {"ST_GAME_STATE": "won"}, "emit_events": ["EVT_GAME_WON"]}
+            ],
+        })
+        files = [
+            {"path": "game/project.godot", "text": 'config_version=5\n[application]\nrun/main_scene="res://scenes/main.tscn"\n'},
+            {"path": "game/scenes/main.tscn", "text": '[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://src/main.gd" id="1"]\n[node name="Main" type="Node2D"]\nscript = ExtResource("1")\n'},
+            {"path": "game/src/main.gd", "text": (
+                'extends Node2D\n'
+                'const RuleRuntime = preload("res://tools/rule_runtime.gd")\n'
+                'var se_state: String = "playing"\n'
+                'var _state: Dictionary = {"ST_GAME_STATE": "playing"}\n'
+                'var _rt = null\n'
+                'func _ready() -> void:\n'
+                '    var spec = JSON.parse_string(FileAccess.get_file_as_string("res://src/systems/sys-001/sys-001_system.json"))\n'
+                '    _rt = RuleRuntime.new().create_runtime(spec)\n'
+                '    _state = _rt.init()\n'
+                'func se_drive(action: String) -> void:\n'
+                '    if action == "finish":\n'
+                '        var out = _rt.step(_state, {"input": "IN_PUSH_DOOR"})\n'
+                '        _state = out["state"]\n'
+                '        se_state = str(_state.get("ST_GAME_STATE", "playing"))\n'
+            )},
+            {"path": "game/tests/integration/runtime_integration.gd", "text": (
+                'extends SceneTree\n'
+                'const RuleRuntime = preload("res://tools/rule_runtime.gd")\n'
+                'func _init() -> void:\n'
+                '    var raw = FileAccess.get_file_as_string("res://src/systems/sys-001/sys-001_system.json")\n'
+                '    var spec = JSON.parse_string(raw)\n'
+                '    var rt = RuleRuntime.new().create_runtime(spec)\n'
+                '    var st = rt.init()\n'
+                '    assert(st.get("ST_GAME_STATE") == "playing")\n'
+                '    quit(0)\n'
+            )},
+        ]
+        # Passing merged *_system.json texts resolves the ST_GAME_STATE -> won Catch-22 cleanly!
+        viols_ok = static_violations(
+            files,
+            system_declarations=[decl_path],
+            engine="godot4-2d",
+            existing_paths=[decl_path],
+            existing_declaration_texts={decl_path: decl_text},
+        )
+        self.assertEqual(viols_ok, [])
+
+        # Without terminal set_state in the declaration, the gate MUST still fail!
+        decl_no_win = json.dumps({
+            "req_id": "SYS-001",
+            "transitions": [{"on_input": "IN_PUSH_DOOR", "set_state": {"ST_GAME_STATE": "playing"}}],
+        })
+        viols_bad = static_violations(
+            files,
+            system_declarations=[decl_path],
+            engine="godot4-2d",
+            existing_paths=[decl_path],
+            existing_declaration_texts={decl_path: decl_no_win},
+        )
+        self.assertTrue(any("缺终局状态 won/lost" in v for v in viols_bad), viols_bad)
 
 
 if __name__ == "__main__":

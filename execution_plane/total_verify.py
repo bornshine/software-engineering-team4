@@ -99,6 +99,7 @@ from se_contracts.write_scope import is_path_allowed
 from .integ_runtime import (
     GROUP_ID as INTEG_GROUP_ID,
     enrich_context as _enrich_integ_context,
+    existing_system_declaration_texts as _integ_existing_declaration_texts,
     existing_system_declarations as _integ_existing_declarations,
     is_integ_task,
     static_violations as _integ_static_violations,
@@ -1313,6 +1314,7 @@ def _verify_in_worktree(
             system_declarations=_integ_system_declarations(session, bundle),
             engine=getattr(session.tech_profile, "engine_plugin_id", None),
             existing_paths=_integ_existing_declarations(workdir),
+            existing_declaration_texts=_integ_existing_declaration_texts(workdir),
             warnings=static_warnings,
         )
         if violations:

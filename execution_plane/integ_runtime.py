@@ -25,7 +25,7 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from se_contracts.entry_contract import (
     check_godot_entry_contract,
@@ -1049,6 +1049,26 @@ def existing_system_declarations(root: Any) -> Optional[List[str]]:
     )
 
 
+def existing_system_declaration_texts(root: Any) -> Dict[str, str]:
+    """读取总工程/候选合流树中真实存在的 *_system.json 原文映射，供 real-entry/v1 终局派生校验使用。"""
+    if root is None:
+        return {}
+    base = Path(root)
+    if not base.is_dir() or not (base / "game").is_dir():
+        return {}
+    texts: Dict[str, str] = {}
+    for path in sorted(base.glob("game/src/systems/*/*_system.json")):
+        if not path.is_file():
+            continue
+        try:
+            texts[path.relative_to(base).as_posix()] = path.read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            continue
+    return texts
+
+
 def filter_existing_declarations(
     declarations: Sequence[str],
     existing_paths: Optional[Iterable[str]],
@@ -1185,7 +1205,10 @@ def _rule_runtime_violations(
 
 
 def _entry_contract_violations(
-    file_list: List[Dict[str, Any]], *, godot: bool
+    file_list: List[Dict[str, Any]],
+    *,
+    godot: bool,
+    existing_declaration_texts: Optional[Mapping[str, str]] = None,
 ) -> List[str]:
     """联调候选含入口文件全文时前移执行 real-entry/v1 严格静态预检。"""
     texts = {
@@ -1193,6 +1216,12 @@ def _entry_contract_violations(
         for entry in file_list
         if isinstance(entry.get("text"), str) and entry.get("path")
     }
+    if existing_declaration_texts:
+        # 注入总工程已合入的 *_system.json 原文：联调写域禁写 *_system.json，
+        # 若不带入已合入声明，check_godot_entry_contract 对 ST_GAME_STATE 派生终局永远缺声明证据。
+        for rel, content in existing_declaration_texts.items():
+            if rel and isinstance(content, str) and rel not in texts:
+                texts[str(rel)] = content
     if godot:
         if "game/src/main.gd" not in texts:
             return []
@@ -1214,6 +1243,7 @@ def static_violations(
     system_declarations: Optional[Sequence[str]] = None,
     engine: Any = None,
     existing_paths: Optional[Iterable[str]] = None,
+    existing_declaration_texts: Optional[Mapping[str, str]] = None,
     warnings: Optional[List[str]] = None,
 ) -> List[str]:
     """确定性静态门：必备文件（含集成测试）、骨架残留、入口引用、写域，
@@ -1366,7 +1396,13 @@ def static_violations(
     violations.extend(_rule_runtime_violations(file_list, declarations, godot=godot))
     # 真实入口契约静态预检前移（T3）：候选含入口文件全文时直接拦截缺 testid、
     # 缺终局状态、拼 :后缀、空壳硬写终局等缺陷，不再拖到 QA-FINAL 才暴露。
-    violations.extend(_entry_contract_violations(file_list, godot=godot))
+    violations.extend(
+        _entry_contract_violations(
+            file_list,
+            godot=godot,
+            existing_declaration_texts=existing_declaration_texts,
+        )
+    )
     return violations
 
 
