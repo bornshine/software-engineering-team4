@@ -1147,9 +1147,12 @@ def group_snapshot_actionable(grp):
         return True
     if not grp.get("mutable"):
         return False
+    items = list((grp.get("items") or {}).values())
+    if items and all(it.get("state") == "APPROVED" for it in items):
+        return True
     return any(it.get("state") in (
         "QUEUED", "REJECTED_BY_GOD", "SCREEN_REJECTED", "PENDING_GOD",
-        "EXECUTING") for it in (grp.get("items") or {}).values())
+        "EXECUTING") for it in items)
 
 
 def _feedback_texts(grp):
@@ -1632,17 +1635,33 @@ def run_l2l3(api_base, handoff, *, dag_mode="api", allow_arch_fallback=False, ma
                                     progressed = True
                                     continue
                                 if evidence.startswith("INTEG."):
-                                    res = exec_rt.apply_command(pid, "resolve", {
-                                        "command_id": str(uuid4()), "spec_version": spec,
-                                        "group_id": gid,
-                                        "authorization_id": grp["manifest"]["authorization_id"],
-                                        "expected_revision": grp["state_revision"],
-                                        "candidate_id": grp["candidate"]["candidate_id"],
-                                        "package_sha256": grp["candidate"]["package_sha256"],
-                                        "review_id": pending_review.get("review_id"),
-                                        "scope": "merge_itself", "evidence": evidence,
-                                        "reason": f"{AUTO}: 联调检查失败，运营裁定重打包返工"})
-                                    log(gid, "operator resolve merge_itself", evidence, str(res)[:200])
+                                    _cand_items = (grp.get("candidate") or {}).get("items") or (grp.get("items") or {})
+                                    if "INTEG-RUNTIME" in _cand_items:
+                                        _detail_snip = str(failure.get("detail") or evidence)[:500]
+                                        res = exec_rt.apply_command(pid, "resolve", {
+                                            "command_id": str(uuid4()), "spec_version": spec,
+                                            "group_id": gid,
+                                            "authorization_id": grp["manifest"]["authorization_id"],
+                                            "expected_revision": grp["state_revision"],
+                                            "candidate_id": grp["candidate"]["candidate_id"],
+                                            "package_sha256": grp["candidate"]["package_sha256"],
+                                            "review_id": pending_review.get("review_id"),
+                                            "scope": "item", "target_task_id": "INTEG-RUNTIME",
+                                            "evidence": evidence,
+                                            "reason": f"{AUTO}: 联调检查失败，运营裁定 INTEG-RUNTIME 返工修复：{_detail_snip}"})
+                                        log(gid, "operator resolve item rework INTEG-RUNTIME", evidence, str(res)[:200])
+                                    else:
+                                        res = exec_rt.apply_command(pid, "resolve", {
+                                            "command_id": str(uuid4()), "spec_version": spec,
+                                            "group_id": gid,
+                                            "authorization_id": grp["manifest"]["authorization_id"],
+                                            "expected_revision": grp["state_revision"],
+                                            "candidate_id": grp["candidate"]["candidate_id"],
+                                            "package_sha256": grp["candidate"]["package_sha256"],
+                                            "review_id": pending_review.get("review_id"),
+                                            "scope": "merge_itself", "evidence": evidence,
+                                            "reason": f"{AUTO}: 联调检查失败，运营裁定重打包返工"})
+                                        log(gid, "operator resolve merge_itself", evidence, str(res)[:200])
                                     progressed = True
                                     continue
                                 # 2026-12-20: L1 回放失败 evidence 为场景 ID
