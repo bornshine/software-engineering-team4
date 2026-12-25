@@ -45,6 +45,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 from base64 import b64decode
 from dataclasses import dataclass, field
@@ -1634,7 +1635,13 @@ def _verify_in_worktree(
             ERR_BASE_CHANGED, "验证期间总工程 HEAD 已变化，请重新合流。",
             {"expected": base, "check_id": "PACKAGE.GIT_TREE"},
         )
+    # 清理 Godot 等引擎在 BUILD.SMOKE / 回放期间产生的临时编辑缓存（.godot/），
+    # 绝不纳入候选提交树，同时规避 Windows 下 .godot/editor/*.sample-folding-*.cfg 超长路径报错。
+    for cache_dir in (workdir / "game" / ".godot", workdir / ".godot"):
+        if cache_dir.is_dir():
+            shutil.rmtree(cache_dir, ignore_errors=True)
     git._run_git(["config", "core.autocrlf", "false"])
+    git._run_git(["config", "core.longpaths", "true"])
     run_git(git, ["add", "-A"], cwd=workdir)
     l2_reviewer_mock = any(
         "mock" in str((rep or {}).get("reviewer_model") or "").lower()

@@ -932,6 +932,62 @@ def build_acceptance_criteria(req_id: str, criteria_texts: List[str]) -> List[Di
     return [{"ac_id": f"{req_id}-AC{idx}", "text": txt} for idx, txt in enumerate(criteria_texts, start=1)]
 
 
+def _fallback_discipline_acceptance_criteria(
+    item: Any,
+    discipline_gc: Dict[str, Any],
+    siblings: Sequence[Any],
+) -> List[Dict[str, str]]:
+    """Synthesize grounded, reviewable ACs when an L1 NAR/ART/AUD stub omits acceptance_criteria.
+
+    Never relaxes L2 QA's non-empty AC requirement: instead pulls real constraints
+    from same-tree_path/same-GDD sibling deliverables and discipline global_constraints
+    so L2 QA audits real requirements rather than deadlocking on ``insufficient_criteria``.
+    """
+    req_id = str(getattr(item, "req_id", "") or "TASK")
+    tree_path = str(getattr(item, "tree_path", "") or "").strip()
+    gdd_ref = str(getattr(item, "linked_gdd_ref", "") or "").strip()
+    texts: List[str] = []
+
+    def _add(raw: Any) -> None:
+        t = str(raw or "").strip()
+        if t and t not in texts:
+            texts.append(t)
+
+    # 1) Prefer same tree_path siblings (e.g. NAR-COPY-SCN-001 alongside NAR-SCN-001)
+    for sib in siblings:
+        if getattr(sib, "req_id", None) == req_id:
+            continue
+        sib_tp = str(getattr(sib, "tree_path", "") or "").strip()
+        if tree_path and sib_tp == tree_path:
+            for ac in getattr(sib, "acceptance_criteria", None) or []:
+                _add(ac)
+                if len(texts) >= 4:
+                    break
+        if len(texts) >= 4:
+            break
+
+    # 2) Discipline global constraints (readability_ac / text_budget / tone / forbidden_text / style)
+    if isinstance(discipline_gc, dict):
+        for key in ("readability_ac", "text_budget", "tone", "style_guide", "art_style", "audio_style", "budget"):
+            val = discipline_gc.get(key)
+            if isinstance(val, str) and val.strip():
+                _add(f"[HARD] 遵循学科全局约束（{key}）：{val.strip()[:240]}")
+            if len(texts) >= 4:
+                break
+        forbidden = discipline_gc.get("forbidden_text") or discipline_gc.get("forbidden")
+        if isinstance(forbidden, list) and forbidden and len(texts) < 4:
+            joined = "、".join(str(x).strip() for x in forbidden[:6] if str(x).strip())
+            if joined:
+                _add(f"[HARD] 严禁违反学科禁忌项：{joined}。")
+
+    # 3) Fallback grounded in linked_gdd_ref + asset schema conformance
+    if not texts:
+        scope = f"（关联 {gdd_ref}）" if gdd_ref else ""
+        _add(f"[HARD] 交付物{scope}符合本工种资产模式与项目全局约束，无占位词、工程代号或越界字段。")
+
+    return build_acceptance_criteria(req_id, texts[:4])
+
+
 def _slim_state_event_contract(
     se_payload: Dict[str, Any],
     *,
@@ -1143,6 +1199,10 @@ def pack_task_context(
         if bundle.narrative_requirements.understanding_echo is not None:
             understanding_echo = bundle.narrative_requirements.understanding_echo.model_dump(mode="json")
         acceptance_list = build_acceptance_criteria(item.req_id, item.acceptance_criteria)
+        if not acceptance_list:
+            acceptance_list = _fallback_discipline_acceptance_criteria(
+                item, discipline_gc, bundle.narrative_requirements.stage_deliverables
+            )
         relevant_state_ids = set(item.linked_state_ids)
         relevant_event_ids = set(item.trigger_event_ids)
         canon_refs = list(item.canon_refs)
@@ -1154,6 +1214,10 @@ def pack_task_context(
         if bundle.art_requirements.understanding_echo is not None:
             understanding_echo = bundle.art_requirements.understanding_echo.model_dump(mode="json")
         acceptance_list = build_acceptance_criteria(item.req_id, item.acceptance_criteria)
+        if not acceptance_list:
+            acceptance_list = _fallback_discipline_acceptance_criteria(
+                item, discipline_gc, bundle.art_requirements.stage_deliverables
+            )
         relevant_state_ids = set(item.linked_state_ids)
         relevant_event_ids = set(item.trigger_event_ids)
         asset_schema = schemas.get("art_asset", {})
@@ -1165,6 +1229,10 @@ def pack_task_context(
         if bundle.audio_requirements.understanding_echo is not None:
             understanding_echo = bundle.audio_requirements.understanding_echo.model_dump(mode="json")
         acceptance_list = build_acceptance_criteria(item.req_id, item.acceptance_criteria)
+        if not acceptance_list:
+            acceptance_list = _fallback_discipline_acceptance_criteria(
+                item, discipline_gc, bundle.audio_requirements.stage_deliverables
+            )
         relevant_state_ids = set(item.linked_state_ids)
         relevant_event_ids = set(item.trigger_event_ids)
         # intent 是索引层的说明字段。仅扩展任务视图，保留原始契约及其哈希。

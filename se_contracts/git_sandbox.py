@@ -75,6 +75,7 @@ class GitSandbox:
         self._run_git(["config", "user.email", "orchestrator@rjgc-game.local"])
         self._run_git(["config", "core.quotepath", "false"])
         self._run_git(["config", "core.autocrlf", "false"])
+        self._run_git(["config", "core.longpaths", "true"])
         self._run_git(["add", "."])
         self._run_git(["commit", "-m", f"[{spec_version}] init workspace for {project_id}"])
         ok, rev = self._run_git(["rev-parse", "--short", "HEAD"])

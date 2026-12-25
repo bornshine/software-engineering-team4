@@ -258,5 +258,39 @@ class TestXintegrTruncationAndSymbolGuard(unittest.TestCase):
         self.assertIn("EVT_MISSING_TEST", res_missing["detail"])
 
 
+class TestGodotCacheAndEmptyDisciplineAcFallback(unittest.TestCase):
+    def test_empty_discipline_ac_inherits_sibling_and_global_constraints(self) -> None:
+        from types import SimpleNamespace
+        from se_contracts.context import _fallback_discipline_acceptance_criteria
+
+        stub = SimpleNamespace(
+            req_id="NAR-SCN-001",
+            tree_path="WORLD/REG-001/SCN-001",
+            linked_gdd_ref="GDD-M01",
+            acceptance_criteria=[],
+        )
+        sibling = SimpleNamespace(
+            req_id="NAR-COPY-SCN-001",
+            tree_path="WORLD/REG-001/SCN-001",
+            linked_gdd_ref="GDD-M01",
+            acceptance_criteria=["[HARD] 同屏叙事文本不超过16汉字。"],
+        )
+        acs = _fallback_discipline_acceptance_criteria(
+            stub,
+            {"readability_ac": "门全开后短语淡出。", "forbidden_text": ["占位词"]},
+            [stub, sibling],
+        )
+        self.assertGreaterEqual(len(acs), 2)
+        self.assertTrue(all(a["ac_id"].startswith("NAR-SCN-001-AC") for a in acs))
+        self.assertTrue(any("不超过16汉字" in a["text"] for a in acs))
+        self.assertTrue(any("淡出" in a["text"] for a in acs))
+
+    def test_total_verify_cleans_godot_cache_and_enables_longpaths(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        src = (repo_root / "execution_plane" / "total_verify.py").read_text(encoding="utf-8")
+        self.assertIn('workdir / "game" / ".godot"', src)
+        self.assertIn('"core.longpaths", "true"', src)
+
+
 if __name__ == "__main__":
     unittest.main()
