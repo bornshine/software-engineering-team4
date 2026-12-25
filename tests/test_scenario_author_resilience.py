@@ -231,6 +231,34 @@ class TestScenarioAuthorResilience(unittest.TestCase):
         self.assertIn("inject_event", second_rev)
         self.assertIn("owned_inputs", second_rev)
         self.assertIn("events_exclude", second_rev)
+        self.assertIn("steps=[]", second_rev)
+
+    def test_empty_steps_scenario_with_positive_expectation_rejected(self) -> None:
+        from se_contracts.scenario_policy import build_coverage
+        from se_contracts.scenario_runner import find_tautological_scenarios, validate_scenarios
+        from se_contracts.schemas import ScenarioExpect, ScenarioSpec
+
+        state_id = self.sys_item.exposed_state_ids[0].id
+        event_id = self.sys_item.emitted_event_ids[0].id
+        empty_steps_sc = ScenarioSpec(
+            scenario_id="SCN-EMPTY-STEPS-IMPOSSIBLE",
+            req_id=self.sys_item.req_id,
+            covers=[f"{self.sys_item.req_id}-AC1"],
+            initial_state={state_id: 0.99},
+            steps=[],
+            expect=ScenarioExpect(
+                final_state={state_id: 0.0},
+                events_include=[event_id],
+                events_exclude=[],
+            ),
+        )
+        taut_errors = find_tautological_scenarios([empty_steps_sc])
+        self.assertTrue(taut_errors, "空 steps 即使带有正向状态/事件断言也必须被拦截")
+        self.assertIn("空步", taut_errors[0])
+        with self.assertRaises(OrchestratorError):
+            validate_scenarios([empty_steps_sc], self.sys_item, self.contract)
+        cov = build_coverage([empty_steps_sc], self.sys_item, self.contract)
+        self.assertIn("SCN-EMPTY-STEPS-IMPOSSIBLE", cov["tautology_risks"])
 
 
 if __name__ == "__main__":

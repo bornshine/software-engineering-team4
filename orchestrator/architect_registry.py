@@ -107,14 +107,17 @@ class CliArchitectClient:
     ) -> tuple[Any, int, int, float]:
         # temperature / max_tokens / extra attempts are not exposed by CLI runtimes;
         # the planner still applies its own repair loop on top of this single call.
+        from tempfile import TemporaryDirectory
         from se_contracts.schemas import OrchestratorError
 
-        res = self._cli.invoke(
-            "arch_plan",
-            system_prompt,
-            {"instructions": user_prompt},
-            timeout_sec=int(timeout_sec),
-        )
+        with TemporaryDirectory(prefix="se-arch-cli-") as cli_cwd:
+            res = self._cli.invoke(
+                "arch_plan",
+                system_prompt,
+                {"instructions": user_prompt},
+                timeout_sec=int(timeout_sec),
+                cwd=cli_cwd,
+            )
         if not res.ok:
             raise OrchestratorError(
                 "ERR_ARCH_LLM",

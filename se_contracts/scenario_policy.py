@@ -229,8 +229,11 @@ def _save_load_ok(sc: ScenarioSpec) -> bool:
 
 
 def _tautology_risk(sc: ScenarioSpec) -> bool:
-    """Cheap structural detection of circular assertions (full check lives in runner)."""
-    injected = {str(a["inject_event"]) for a in _iter_actions(sc) if a.get("inject_event")}
+    """Cheap structural detection of circular or empty-step assertions (full check lives in runner)."""
+    actions = list(_iter_actions(sc))
+    if not actions:
+        return True
+    injected = {str(a["inject_event"]) for a in actions if a.get("inject_event")}
     if sc.expect.events_include and all(ev in injected for ev in sc.expect.events_include):
         return True
     changed = [k for k, v in (sc.expect.final_state or {}).items() if sc.initial_state.get(k) != v]

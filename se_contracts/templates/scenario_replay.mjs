@@ -75,7 +75,17 @@ function hasInputAction(scenario) {
   return false;
 }
 
+function hasAnyAction(scenario) {
+  for (const step of (scenario && scenario.steps) || []) {
+    if (Array.isArray(step && step.actions) && step.actions.length > 0) return true;
+  }
+  return false;
+}
+
 export function scenarioTautologyReason(scenario) {
+  if (!hasAnyAction(scenario)) {
+    return "场景 steps 不包含任何可执行动作（空步），回放器不会触发任何状态转移（空步场景，禁止作为验收依据）";
+  }
   const initial = (scenario && scenario.initial_state) || {};
   const expect = (scenario && scenario.expect) || {};
   const injected = collectInjectedEvents(scenario);

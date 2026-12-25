@@ -296,7 +296,20 @@ func _has_input_action(scenario: Dictionary) -> bool:
 					return true
 	return false
 
+func _has_any_action(scenario: Dictionary) -> bool:
+	var steps = scenario.get("steps", [])
+	if typeof(steps) == TYPE_ARRAY:
+		for step in steps:
+			if typeof(step) != TYPE_DICTIONARY:
+				continue
+			var actions = step.get("actions", [])
+			if typeof(actions) == TYPE_ARRAY and not actions.is_empty():
+				return true
+	return false
+
 func _scenario_tautology_reason(scenario: Dictionary) -> String:
+	if not _has_any_action(scenario):
+		return "场景 steps 不包含任何可执行动作（空步），回放器不会触发任何状态转移（空步场景，禁止作为验收依据）"
 	var initial = scenario.get("initial_state", {})
 	if typeof(initial) != TYPE_DICTIONARY:
 		initial = {}

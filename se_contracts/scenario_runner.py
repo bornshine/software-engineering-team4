@@ -440,11 +440,19 @@ def _scenario_has_input_action(sc: ScenarioSpec) -> bool:
 
 
 def _scenario_tautology_reason(sc: ScenarioSpec) -> Optional[str]:
-    """返回恒真/空跑原因；返回 None 表示场景具备可被实现证伪的正向断言。"""
+    """返回恒真/空跑/空步原因；返回 None 表示场景具备可被实现证伪的可执行正向断言。"""
     exp = sc.expect
     injected = _scenario_injected_events(sc)
     expected_events = set(exp.events_include)
     state_changes = [k for k, v in exp.final_state.items() if sc.initial_state.get(k) != v]
+    # 0) 空步场景（steps 为空或所有 step.actions 为空）：回放器不会执行任何状态转移，
+    #    无论断言变化（永不可达）还是断言不变（恒真空跑）都属于非法场景，禁止冻结。
+    has_any_action = any(bool(step.actions) for step in (sc.steps or []))
+    if not has_any_action:
+        return (
+            "场景 steps 不包含任何可执行动作（空步），回放器不会触发任何状态转移；"
+            "期望状态变化或事件在数学上不可达（空步场景，禁止作为验收依据）"
+        )
     # 1) 期望事件全部由 inject_event 提供：断言的是注入回显本身，不能证明实现发出了事件。
     if expected_events and expected_events.issubset(injected):
         return (
@@ -757,7 +765,9 @@ def _author_scenarios_via_llm(
         "则 expect.events_include 必须为空数组 []，仅通过 expect.final_state 断言状态变化；"
         "4) expect.events_exclude 与 steps[].actions[].inject_event 允许引用全项目事件（all_contract_events_for_exclude_or_inject），"
         "用于验证禁止误触发或外部事件刺激。"
-        "每个场景须断言状态变化或非注入事件。初值检查请结合输入驱动的变化，required_final_bounds 两端均须分别作为终值。"
+        "每个场景须断言状态变化或非注入事件。每个场景的 steps 必须非空且至少包含 1 个合法动作（严禁 steps=[]，严禁编造未在 contract_inputs 中声明的 tick/timer 输入，否则被清洗为空步后将被确定性校验拦截）；"
+        "若系统存在周期/呼吸/自动推进规则但无独立 tick 输入，请通过设定不同 initial_state 相位并用本系统 contract_inputs 中的合法 input（可配不同 mode）驱动验证。"
+        "初值检查请结合输入驱动的变化，required_final_bounds 两端均须分别作为终值。"
         "渐进、持续或累积规则须按动作逐步推进，不得把一次普通输入等同于瞬间达边界；"
         "数值与阈值单一事实源（与生产者共享，契约驱动）：数值、阈值与终值边界一律取自 requirement 与 acceptance_criteria 的声明；"
         "需求未给数值时禁止发明任意常量或照抄其他题材常量；验收条款声明 TARGET range 时预期值须落在其数值上下限内；"
@@ -1098,6 +1108,7 @@ def author_scenarios_for_sys(
                             "expect.final_state 的键只能使用本系统 owned_states，"
                             "expect.events_include 只能使用本系统 owned_events（无自有事件时必须为空 []）；"
                             "跨系统禁忌事件仅允许写在 expect.events_exclude。"
+                            "每个场景的 steps 必须非空且至少包含 1 个合法动作（严禁 steps=[] 或使用未声明输入导致清洗后为空步）；"
                             "每个场景必须断言状态变化（expect.final_state 与 initial_state 不同）或实现发出的非注入事件；"
                             "严禁把 inject_event 注入的事件放进 expect.events_include（禁止回显）；"
                             "使用 inject_event 且断言状态变化时，必须在同场景 steps 中包含至少一个本系统 owned_inputs 中的合法 input 动作；"
