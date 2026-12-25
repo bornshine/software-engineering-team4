@@ -1289,28 +1289,105 @@ class OrchestratorEngine:
         save_architecture(self._architecture_path(bundle.manifest.project_id), result)
         return result
 
+    @staticmethod
+    def _delegated_xintegr_receipt_evidence(
+        nid: str,
+        triggers: Sequence[str],
+        e1_state: Dict[str, Any],
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Verify audited MILESTONE_ACTIVE delegated receipts prove ``V6.XINTEG.<nid>.*`` PASS.
+
+        Returns structured evidence records only when every plan group covering
+        ``triggers`` is ``MILESTONE_ACTIVE`` with an audited ``delegated_receipt``
+        (``verdict == TECH_ACCEPTED``) and at least one matching ``V6.XINTEG.<nid>``
+        check exists with 100% ``PASS`` status (zero failures).  Never rubber-stamps.
+        """
+        plan_groups = (e1_state.get("plan") or {}).get("groups") or {}
+        dispatched = e1_state.get("dispatched") or {}
+        trigger_set = {str(t) for t in triggers if t}
+        if not trigger_set or not isinstance(plan_groups, dict) or not isinstance(dispatched, dict):
+            return None
+        covering_gids = [
+            str(gid)
+            for gid, entry in plan_groups.items()
+            if isinstance(entry, dict) and trigger_set.intersection(str(t) for t in (entry.get("task_ids") or []))
+        ]
+        if not covering_gids:
+            return None
+        prefix = f"V6.XINTEG.{nid}."
+        exact = f"V6.XINTEG.{nid}"
+        matched: List[Dict[str, Any]] = []
+        for gid in sorted(covering_gids):
+            rec = dispatched.get(gid)
+            if not isinstance(rec, dict) or rec.get("status") != "MILESTONE_ACTIVE":
+                return None
+            rcpt = rec.get("receipt")
+            if not isinstance(rcpt, dict):
+                return None
+            if str(rcpt.get("verdict") or "") != "TECH_ACCEPTED":
+                return None
+            if str(rcpt.get("verification_mode") or "") != "delegated_receipt":
+                return None
+            checks = rcpt.get("verification")
+            if not isinstance(checks, list):
+                checks = (rcpt.get("verification_summary") or {}).get("checks") or []
+            for item in checks:
+                if not isinstance(item, dict):
+                    continue
+                cname = str(item.get("name") or item.get("check_id") or "")
+                if cname != exact and not cname.startswith(prefix):
+                    continue
+                status = str(item.get("status") or item.get("result") or "").upper()
+                if status != "PASS":
+                    return None
+                matched.append(
+                    {
+                        "group_id": gid,
+                        "check": cname,
+                        "status": "PASS",
+                        "evidence_ref": item.get("evidence_ref"),
+                    }
+                )
+        return matched if matched else None
+
     def _activate_xintegr_locked(
-        self, session: SessionState, merged_commit: Optional[str] = None
+        self,
+        session: SessionState,
+        merged_commit: Optional[str] = None,
+        *,
+        e1_state: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
-        """Mark XINTEG coordination checkpoints satisfied once all trigger tasks succeeded.
+        """Mark XINTEG coordination checkpoints satisfied once verified.
 
         For projects with ``seam_checkpoints`` / ``seam_contract`` (when
-        ``executable_xinteg_enabled`` is active), rubber-stamping is DISABLED: XINTEG nodes
-        stay PENDING until L2 audits a trusted ``SeamVerifyReceipt`` via
-        ``audit_and_project_seam_receipts``.
+        ``executable_xinteg_enabled`` is active):
+        - Compiled seam checkpoints (e.g. ``XINTEG-STATIC-01``) are NEVER activated
+          here; they stay PENDING until audited via ``audit_and_project_seam_receipts``.
+        - Architecture-planner per-module XINTEG nodes (e.g. ``XINTEG-M01-M04``) are
+          NOT rubber-stamped either; they are projected only when all covering groups
+          are ``MILESTONE_ACTIVE`` with audited ``delegated_receipt`` evidence proving
+          real ``V6.XINTEG.<nid>.*`` checks passed (0 failures).
         """
         gov_cfg = self._acceptance_governance_config()
+        has_seams = False
+        seam_cp_ids: set = set()
+        loaded_e1: Optional[Dict[str, Any]] = e1_state if isinstance(e1_state, dict) else None
         if gov_cfg.get("executable_xinteg_enabled"):
             try:
-                e1_path = self._e1_e8_state_path(session.project_id)
-                e1_state = json.loads(e1_path.read_text(encoding="utf-8"))
-                if e1_state.get("spec_version") != session.spec_version:
+                if loaded_e1 is None:
+                    e1_path = self._e1_e8_state_path(session.project_id)
+                    loaded_e1 = json.loads(e1_path.read_text(encoding="utf-8"))
+                if loaded_e1.get("spec_version") != session.spec_version:
                     raise ValueError("E1 spec_version mismatch")
-                pub = (e1_state.get("plan") or {}).get("published_plan") or {}
+                pub = (loaded_e1.get("plan") or {}).get("published_plan") or {}
                 basis = ((pub.get("acceptance") or {}).get("acceptance_basis") or {})
-                has_seams = bool(pub.get("seam_checkpoints") or basis.get("seam_checkpoints") or basis.get("seam_contract"))
-                if has_seams:
-                    return []
+                raw_cps = pub.get("seam_checkpoints") or basis.get("seam_checkpoints") or []
+                seam_cp_ids = {
+                    str(cp.get("checkpoint_id"))
+                    for cp in raw_cps
+                    if isinstance(cp, dict) and cp.get("checkpoint_id")
+                }
+                has_seams = bool(seam_cp_ids or basis.get("seam_contract"))
             except Exception as exc:
                 logger.warning("XINTEG 暂停激活，E1 状态读取失败 [project=%s error=%s]",
                                session.project_id, type(exc).__name__)
@@ -1324,6 +1401,8 @@ class OrchestratorEngine:
         while changed:
             changed = False
             for nid, node in nodes.items():
+                if has_seams and nid in seam_cp_ids:
+                    continue
                 task = session.tasks.get(nid)
                 if task is None or task.state in (TaskStatus.SUCCEEDED, TaskStatus.SKIPPED):
                     continue
@@ -1340,6 +1419,13 @@ class OrchestratorEngine:
                 )
                 if not ok:
                     continue
+                receipt_evidence: Optional[List[Dict[str, Any]]] = None
+                if has_seams:
+                    if loaded_e1 is None:
+                        continue
+                    receipt_evidence = self._delegated_xintegr_receipt_evidence(nid, triggers, loaded_e1)
+                    if not receipt_evidence:
+                        continue
                 evidence = [
                     {
                         "task_id": tid,
@@ -1357,9 +1443,11 @@ class OrchestratorEngine:
                     "trigger_task_ids": triggers,
                     "checks": node.get("checks", []),
                     "evidence": evidence,
-                    "verification_mode": "checkpoint",
-                    "verified_by": "orchestrator",
+                    "verification_mode": "delegated_xintegr_receipt" if receipt_evidence else "checkpoint",
+                    "verified_by": "orchestrator_receipt_audit" if receipt_evidence else "orchestrator",
                 }
+                if receipt_evidence:
+                    payload["receipt_checks"] = receipt_evidence
                 self._emit(session, "XINTEG_VERIFIED", task_id=nid, payload=payload)
                 activated.append(nid)
                 changed = True
@@ -3719,6 +3807,9 @@ class OrchestratorEngine:
                 return {"dispatched_groups": [], "paused": True}
 
             self._refresh_dependencies_locked(session)
+            if self._activate_xintegr_locked(session, e1_state=state):
+                self._refresh_dependencies_locked(session)
+                self.store.save_session(session)
             plan_groups = state["plan"]["groups"]
             architecture = self._get_architecture(project_id, session.spec_version)
             desc_state = self._descoping_state(project_id, session.spec_version) if architecture is not None else None
@@ -7025,7 +7116,7 @@ class OrchestratorEngine:
                             integ_task.artifacts = [ArtifactFile(path=binding_rel, sha256=tree_files[binding_rel])]
 
             self._refresh_dependencies_locked(session)
-            xintegr_activated = self._activate_xintegr_locked(session, merged_commit)
+            xintegr_activated = self._activate_xintegr_locked(session, merged_commit, e1_state=state)
             if xintegr_activated:
                 self._refresh_dependencies_locked(session)
             self._refresh_cpm_locked(session)

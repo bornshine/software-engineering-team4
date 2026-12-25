@@ -1009,6 +1009,93 @@ class TestA0a3LedgerRecoveryAndAudit(unittest.TestCase):
         reloaded_ok = eng.store.load_session(PROJECT)
         self.assertEqual(reloaded_ok.tasks[STATIC_SEAM_CHECKPOINT_ID].state, TaskStatus.SUCCEEDED)
 
+    def test_arch_xintegr_requires_audited_delegated_receipt_under_seams(self) -> None:
+        """Under executable_xinteg_enabled + seams, arch XINTEG nodes (e.g. XINTEG-M01-M04)
+        are never rubber-stamped, yet project to SUCCEEDED once all covering groups are
+        MILESTONE_ACTIVE with audited V6.XINTEG.<nid>.* PASS checks — preventing pilot-gate deadlock.
+        """
+        eng = OrchestratorEngine(
+            {
+                "state_root": str(self.tmp / "orch_pilot_state"),
+                "workspace_root": str(self.tmp / "orch_pilot_ws"),
+                "handoff_root": str(self.tmp / "handoff"),
+                "acceptance_governance": {
+                    "new_project_basis_version": "acceptance-basis/v3",
+                    "executable_xinteg_enabled": True,
+                },
+            },
+            base_dir=REPO_ROOT,
+            force_mock=True,
+        )
+        arch_xid = "XINTEG-M01-M04"
+        self.session.tasks["SYS-001"].state = TaskStatus.SUCCEEDED
+        self.session.tasks[arch_xid] = TaskRecord(
+            task_id=arch_xid,
+            title="模块跨接缝",
+            kind=TaskKind.INTEG,
+            dev_stage="DEV_STAGE_2",
+            role="ROLE_TECH_LEAD",
+            priority="P0",
+            depends_on=["SYS-001"],
+            writable_paths=[],
+        )
+        self.session.tasks[STATIC_SEAM_CHECKPOINT_ID] = TaskRecord(
+            task_id=STATIC_SEAM_CHECKPOINT_ID,
+            title="静态接缝检查点",
+            kind=TaskKind.INTEG,
+            dev_stage="DEV_STAGE_3",
+            role="ROLE_TECH_LEAD",
+            priority="P0",
+            depends_on=["SYS-001"],
+            writable_paths=[],
+        )
+        eng.store.save_session(self.session)
+        arch_payload = {
+            "spec_version": SPEC,
+            "xintegr": [
+                {"node_id": arch_xid, "title": "M01×M04", "module_ids": ["M01"], "trigger_task_ids": ["SYS-001"], "checks": ["SYM"]},
+                {"node_id": STATIC_SEAM_CHECKPOINT_ID, "title": "STATIC", "module_ids": ["M01"], "trigger_task_ids": ["SYS-001"], "checks": []},
+            ],
+        }
+        eng._get_architecture = lambda _pid, _sv=None: arch_payload  # type: ignore[method-assign]
+
+        # 1) Without MILESTONE_ACTIVE delegated receipt carrying V6.XINTEG.XINTEG-M01-M04.* PASS -> must NOT activate.
+        e1_no_rcpt = {
+            "project_id": PROJECT,
+            "spec_version": SPEC,
+            "plan": {
+                "revision_seq": 1,
+                "groups": {"TG-M01": {"group_id": "TG-M01", "task_ids": ["SYS-001"]}},
+                "published_plan": self.published,
+            },
+            "dispatched": {"TG-M01": {"status": "MILESTONE_ACTIVE", "receipt": {"verdict": "TECH_ACCEPTED", "verification_mode": "delegated_receipt", "verification": []}}},
+        }
+        self.assertEqual(eng._activate_xintegr_locked(self.session, e1_state=e1_no_rcpt), [])
+        self.assertEqual(self.session.tasks[arch_xid].state, TaskStatus.PENDING)
+        self.assertEqual(self.session.tasks[STATIC_SEAM_CHECKPOINT_ID].state, TaskStatus.PENDING)
+
+        # 2) With audited delegated receipt proving V6.XINTEG.XINTEG-M01-M04.4 PASS -> arch node activates,
+        #    while compiled seam checkpoint XINTEG-STATIC-01 still stays PENDING!
+        e1_pass = {
+            **e1_no_rcpt,
+            "dispatched": {
+                "TG-M01": {
+                    "status": "MILESTONE_ACTIVE",
+                    "receipt": {
+                        "verdict": "TECH_ACCEPTED",
+                        "verification_mode": "delegated_receipt",
+                        "verification": [
+                            {"name": f"V6.XINTEG.{arch_xid}.4", "status": "PASS", "evidence_ref": "total-verify:x:1"}
+                        ],
+                    },
+                }
+            },
+        }
+        activated = eng._activate_xintegr_locked(self.session, e1_state=e1_pass)
+        self.assertEqual(activated, [arch_xid])
+        self.assertEqual(self.session.tasks[arch_xid].state, TaskStatus.SUCCEEDED)
+        self.assertEqual(self.session.tasks[STATIC_SEAM_CHECKPOINT_ID].state, TaskStatus.PENDING)
+
 
 if __name__ == "__main__":
     unittest.main()
