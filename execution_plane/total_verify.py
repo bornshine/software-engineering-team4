@@ -1001,7 +1001,9 @@ def verify_package(
     base = clean_head(git)  # PROJECT_DIRTY / GIT_ERROR are machine-class
     outcome.integration_base = base
     verify_root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="total-cand-", dir=verify_root) as temp:
+    # Windows 上 Godot 退出后 .godot/editor 偶发文件句柄滞后释放，触发 WinError 145；
+    # 忽略临时目录收尾清理误差，避免把已完成的校验/QA 结果误打成机器异常 OSError。
+    with TemporaryDirectory(prefix="total-cand-", dir=verify_root, ignore_cleanup_errors=True) as temp:
         workdir = Path(temp) / "candidate"
         if not git.create_worktree(workdir, base):
             raise IntegrationError(

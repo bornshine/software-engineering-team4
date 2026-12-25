@@ -2559,7 +2559,7 @@ class TotalMerger:
             sources = optional_withdrawal_paths(history, gid)
             verify_root = self._verify_root(project_id, spec_version)
             verify_root.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(prefix="optional-withdrawal-", dir=verify_root) as temp:
+            with TemporaryDirectory(prefix="optional-withdrawal-", dir=verify_root, ignore_cleanup_errors=True) as temp:
                 checkout = Path(temp) / "wt"
                 if not git.create_worktree(checkout, head):
                     raise IntegrationError(ERR_WORKTREE_CREATE, "无法创建可选组撤除检出。")
@@ -2879,7 +2879,7 @@ class TotalMerger:
         deliverable_audit: Dict[str, Any] = {}
         release_evidence = None
         release_gate_error = None
-        with TemporaryDirectory(prefix="total-qafinal-", dir=verify_root) as temp:
+        with TemporaryDirectory(prefix="total-qafinal-", dir=verify_root, ignore_cleanup_errors=True) as temp:
             checkout = Path(temp) / "wt"
             if not git.create_worktree(checkout, head_commit):
                 raise IntegrationError(

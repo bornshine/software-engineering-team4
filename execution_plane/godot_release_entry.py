@@ -229,7 +229,7 @@ def run_godot_entry(checkout, checks, *, godot_executable=None):
         }
         for case in checks
     ]
-    with TemporaryDirectory(prefix="se-release-godot-") as temp:
+    with TemporaryDirectory(prefix="se-release-godot-", ignore_cleanup_errors=True) as temp:
         temp_root = Path(temp)
         project = temp_root / "game"
         shutil.copytree(
