@@ -851,6 +851,100 @@ class GodotDerivedTerminalStaticGateTest(unittest.TestCase):
         )
         self.assertTrue(any("缺终局状态 won/lost" in v for v in viols_bad), viols_bad)
 
+    def test_l2_contract_grounding_injects_workdir_system_declaration_texts(self) -> None:
+        from se_contracts.level2_qa import evaluate_l2_contract_grounding
+        from se_contracts.schemas import TaskKind, TaskRecord
+
+        decl_rel = "game/src/systems/sys-001/sys-001_system.json"
+        decl_text = json.dumps({
+            "req_id": "SYS-001",
+            "inputs": ["IN_PUSH_DOOR"],
+            "states": ["ST_GAME_STATE"],
+            "events": ["EVT_GAME_WON"],
+            "initial_state": {"ST_GAME_STATE": "playing"},
+            "transitions": [
+                {"on_input": "IN_PUSH_DOOR", "set_state": {"ST_GAME_STATE": "won"}, "emit_events": ["EVT_GAME_WON"]}
+            ],
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "game/src/systems/sys-001").mkdir(parents=True)
+            (root / decl_rel).write_text(decl_text, encoding="utf-8")
+            (root / "game/scenes").mkdir(parents=True)
+            (root / "game/scripts").mkdir(parents=True)
+            (root / "game/tests/integration").mkdir(parents=True)
+            (root / "game/project.godot").write_text(
+                'config_version=5\n[application]\nrun/main_scene="res://scenes/main.tscn"\n',
+                encoding="utf-8",
+            )
+            (root / "game/scenes/main.tscn").write_text(
+                '[gd_scene load_steps=2 format=3]\n'
+                '[ext_resource type="Script" path="res://src/main.gd" id="1"]\n'
+                '[node name="Main" type="Node2D"]\nscript = ExtResource("1")\n',
+                encoding="utf-8",
+            )
+            (root / "game/scripts/runtime_core.gd").write_text(
+                'extends RefCounted\n'
+                'const RuleRuntime = preload("res://tools/rule_runtime.gd")\n'
+                'var shared_state: Dictionary = {"ST_GAME_STATE": "playing"}\n'
+                'var _rt = null\n'
+                'func load_specs() -> void:\n'
+                '    var spec = JSON.parse_string(FileAccess.get_file_as_string("res://src/systems/sys-001/sys-001_system.json"))\n'
+                '    _rt = RuleRuntime.new().create_runtime(spec)\n'
+                '    shared_state = _rt.init()\n'
+                'func get_se_state() -> String:\n'
+                '    return str(shared_state.get("ST_GAME_STATE", "playing"))\n'
+                'func drive_finish() -> void:\n'
+                '    shared_state = _rt.step(shared_state, {"input": "IN_PUSH_DOOR"})["state"]\n',
+                encoding="utf-8",
+            )
+            (root / "game/src/main.gd").write_text(
+                'extends Node2D\n'
+                'const RuntimeCore = preload("res://scripts/runtime_core.gd")\n'
+                'var se_state: String = "playing"\n'
+                'var _core = null\n'
+                'func _ready() -> void:\n'
+                '    _core = RuntimeCore.new()\n'
+                '    _core.load_specs()\n'
+                'func se_drive(action: String) -> void:\n'
+                '    if action == "finish":\n'
+                '        _core.drive_finish()\n'
+                '    var next_se: String = _core.get_se_state()\n'
+                '    se_state = next_se\n',
+                encoding="utf-8",
+            )
+            (root / "game/tests/integration/runtime_integration.gd").write_text(
+                'extends SceneTree\n'
+                'const RuleRuntime = preload("res://tools/rule_runtime.gd")\n'
+                'func _init() -> void:\n'
+                '    var spec = JSON.parse_string(FileAccess.get_file_as_string("res://src/systems/sys-001/sys-001_system.json"))\n'
+                '    var rt = RuleRuntime.new().create_runtime(spec)\n'
+                '    assert(rt.init().get("ST_GAME_STATE") == "playing")\n'
+                '    quit(0)\n',
+                encoding="utf-8",
+            )
+            task = TaskRecord(
+                task_id="INTEG-RUNTIME",
+                kind=TaskKind.SYS,
+                title="运行时联调",
+                dev_stage="DEV_STAGE_3",
+                role="ROLE_SYS",
+            )
+            ctx = {
+                "output_contract": {"engine_plugin_id": "godot4-2d"},
+                "integ_params": {"system_req_ids": ["SYS-001"]},
+            }
+            candidate_files = [
+                "game/project.godot",
+                "game/scenes/main.tscn",
+                "game/scripts/runtime_core.gd",
+                "game/src/main.gd",
+                "game/tests/integration/runtime_integration.gd",
+            ]
+            res = evaluate_l2_contract_grounding(task, ctx, root, candidate_files)
+            self.assertEqual(res["violations"], [], res)
+            self.assertEqual(res["precheck"]["runtime_static_violations"], [], res)
+
 
 if __name__ == "__main__":
     unittest.main()

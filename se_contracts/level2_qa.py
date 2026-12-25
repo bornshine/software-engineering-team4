@@ -3108,11 +3108,18 @@ def evaluate_l2_contract_grounding(
         if _existing is not None:
             _existing = sorted(set(_existing) | {
                 rel for rel in manifest if rel.endswith("_system.json")})
+        _existing_decl_texts = runtime_mod.existing_system_declaration_texts(workdir)
+        for rel in manifest:
+            if rel.endswith("_system.json") and rel not in _existing_decl_texts:
+                entry = ex_by.get(rel)
+                if entry and entry.get("kind") == "text" and not entry.get("truncated"):
+                    _existing_decl_texts[rel] = str(entry.get("content") or "")
         try:
             runtime_static_violations = [str(v) for v in runtime_mod.static_violations(
                 static_files, engine=_engine,
                 system_declarations=_declarations,
                 existing_paths=_existing,
+                existing_declaration_texts=_existing_decl_texts,
                 warnings=runtime_static_warnings)]
         except Exception as exc:  # fail closed：静态门本身故障不能放行
             runtime_static_violations = [
