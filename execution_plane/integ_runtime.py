@@ -529,8 +529,10 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "入口脚本；联调核心放 game/scripts/，场景放 game/scenes/。"
             "集成测试 game/tests/integration/runtime_integration.gd 为可无头"
             "运行的 GDScript（extends SceneTree 或等价入口，失败 quit(非零)）。"
-            "规则求值必须 preload(\"res://tools/rule_runtime.gd\") 并调用 "
-            "create_runtime(spec) / step(state, action, dt_ms = 0)，禁止自写 "
+            "规则求值必须 const RuleRuntime = preload(\"res://tools/rule_runtime.gd\") "
+            "并先实例化再调用 RuleRuntime.new().create_runtime(spec)（create_runtime 是实例方法，"
+            "严禁直接写 RuleRuntime.create_runtime(spec)），再用返回实例调用 init() / "
+            "step(state, action, dt_ms = 0.0)，禁止自写 "
             "when_state 算子匹配器；game/tools/ 是平台受管只读面。"
             + GODOT_FINISH_RULE)
     else:
@@ -1181,6 +1183,28 @@ def _rule_runtime_violations(
         shared_import = (r"""\bimport\s*(?:\(\s*|[^;'"]*?\bfrom\s*)"""
                          r"""['"](?:\.\.?/)+platform/rule_runtime\.mjs['"]""")
     if re.search(shared_import, combined):
+        if godot:
+            # Godot 4 中 res://tools/rule_runtime.gd 的 create_runtime 是实例方法，
+            # 直接在 preload 常量上调用 RuleRuntime.create_runtime(...) 会触发硬 Parse Error。
+            bad_calls: List[str] = []
+            for entry in file_list:
+                fpath = str(entry.get("path") or "")
+                ftext = entry.get("text")
+                if not fpath.endswith(".gd") or not isinstance(ftext, str):
+                    continue
+                stripped = re.sub(r"(?m)#.*$", "", ftext)
+                aliases = re.findall(
+                    r"""\b(?:const|var)\s+([A-Za-z_]\w*)\s*(?::[^=\n]+)?=\s*preload\s*\(\s*['"]res://tools/rule_runtime\.gd['"]\s*\)""",
+                    stripped,
+                )
+                for alias in aliases:
+                    if re.search(rf"\b{re.escape(alias)}\s*\.\s*create_runtime\s*\(", stripped):
+                        bad_calls.append(
+                            f"{fpath} 直接调用了非静态方法 {alias}.create_runtime(...)，"
+                            f"必须先实例化改为 {alias}.new().create_runtime(...)"
+                        )
+            if bad_calls:
+                return bad_calls
         return []
     # 只有真正在代码里自行实现规则/算子求值（且未引用共享运行时）才判违规；
     # 纯装配/空桩（历史夹具）不误报，由其它验收门判定实现是否落地。

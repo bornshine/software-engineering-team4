@@ -460,6 +460,19 @@ class WorkspaceManager:
                     diag = "\n".join(x for x in (cleaned_err, (proc.stdout or "").strip()) if x).strip()
                     fail_summary = f"{label} exit={proc.returncode}: {(diag or (proc.stderr or '').strip())[:360]}"
                     break
+                if "godot" in cmd.lower():
+                    # Godot 4 --headless --editor --quit 在存在 GDScript Parse Error 时仍可能返回 exit 0，
+                    # 必须与 godot_release_entry 保持同口径拦截脚本编译/加载错误，禁止坏脚本漏进 QA-FINAL。
+                    combined_out = "\n".join(x for x in (proc.stderr or "", proc.stdout or "") if x)
+                    script_err_lines = [
+                        ln.strip()
+                        for ln in combined_out.splitlines()
+                        if any(tok in ln for tok in ("SCRIPT ERROR", "Parse Error", "Failed to load script"))
+                    ]
+                    if script_err_lines:
+                        ok_all = False
+                        fail_summary = f"{label} godot script error: {' | '.join(script_err_lines[:4])[:400]}"
+                        break
             except subprocess.TimeoutExpired:
                 exit_codes[label] = None
                 ok_all = False

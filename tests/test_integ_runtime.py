@@ -945,6 +945,87 @@ class GodotDerivedTerminalStaticGateTest(unittest.TestCase):
             self.assertEqual(res["violations"], [], res)
             self.assertEqual(res["precheck"]["runtime_static_violations"], [], res)
 
+    def test_godot_direct_static_create_runtime_call_is_rejected(self) -> None:
+        from execution_plane.integ_runtime import static_violations
+
+        decl_path = "game/src/systems/sys-001/sys-001_system.json"
+        decl_text = json.dumps({
+            "req_id": "SYS-001",
+            "transitions": [{"on_input": "IN_PUSH_DOOR", "set_state": {"ST_GAME_STATE": "won"}}],
+        })
+        files = [
+            {"path": "game/project.godot", "text": 'config_version=5\n[application]\nrun/main_scene="res://scenes/main.tscn"\n'},
+            {"path": "game/scenes/main.tscn", "text": '[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://src/main.gd" id="1"]\n[node name="Main" type="Node2D"]\nscript = ExtResource("1")\n'},
+            {"path": "game/src/main.gd", "text": (
+                'extends Node2D\n'
+                'const RuleRuntime = preload("res://tools/rule_runtime.gd")\n'
+                'var se_state: String = "playing"\n'
+                'var _state: Dictionary = {"ST_GAME_STATE": "playing"}\n'
+                'func se_drive(action: String) -> void:\n'
+                '    if action == "finish":\n'
+                '        var rt = RuleRuntime.create_runtime({})\n'
+                '        _state = rt.step(_state, {"input": "IN_PUSH_DOOR"})["state"]\n'
+                '        se_state = str(_state.get("ST_GAME_STATE", "playing"))\n'
+            )},
+            {"path": "game/tests/integration/runtime_integration.gd", "text": (
+                'extends SceneTree\n'
+                'func _init() -> void:\n'
+                '    var _raw = FileAccess.get_file_as_string("res://src/systems/sys-001/sys-001_system.json")\n'
+                '    quit(0)\n'
+            )},
+        ]
+        viols = static_violations(
+            files,
+            system_declarations=[decl_path],
+            engine="godot4-2d",
+            existing_paths=[decl_path],
+            existing_declaration_texts={decl_path: decl_text},
+        )
+        self.assertTrue(any("RuleRuntime.new().create_runtime" in v for v in viols), viols)
+
+    def test_build_smoke_fails_when_godot_exits_zero_with_script_parse_error(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from se_contracts.integration_workspace import WorkspaceManager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "game").mkdir()
+            mgr = WorkspaceManager(
+                workspace_root=root,
+                state_root=root,
+                evidence_log_writer=lambda pid, name, txt: f"logs/{name}",
+            )
+            fake_session = SimpleNamespace(
+                project_id="p1",
+                spec_version="v1",
+                tech_profile=SimpleNamespace(
+                    runtime_harness={
+                        "build": "godot4 --headless --path . --editor --quit",
+                        "unit_test": "godot4 --headless --path . --script res://tools/run_unit_tests.gd",
+                    }
+                ),
+            )
+            fake_proc = SimpleNamespace(
+                returncode=0,
+                stdout="Godot Engine v4.7.2",
+                stderr='SCRIPT ERROR: Parse Error: Could not preload resource script "res://scripts/feedback_resolver.gd".\nERROR: Failed to load script "res://src/main.gd" with error "Parse error".',
+            )
+            with patch("se_contracts.integration_workspace.run_configured_command", return_value=fake_proc):
+                ok, rec, _ = mgr.run_build_and_smoke(
+                    fake_session,
+                    target_dir=root,
+                    stage="TOTAL_MERGE",
+                    target_id="TG-INTEG-RUNTIME",
+                    attempt=1,
+                    is_mock_mode=False,
+                    force_run=True,
+                    require_both=True,
+                )
+            self.assertFalse(ok)
+            self.assertEqual(rec.result, "FAIL")
+            self.assertIn("godot script error", str(rec.evidence.get("error", "")))
+
 
 if __name__ == "__main__":
     unittest.main()
