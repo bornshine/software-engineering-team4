@@ -307,6 +307,36 @@ def _l3_spec_from_claim(api_base, claim, default_model, *, env="SE_REAL_API_KEY"
     return spec
 
 
+def _claims_api_models(model_claims) -> list:
+    models = []
+    if not isinstance(model_claims, dict):
+        return models
+    for layer_map in (model_claims.get("claims") or {}).values():
+        if not isinstance(layer_map, dict):
+            continue
+        for entry in layer_map.values():
+            if isinstance(entry, dict) and entry.get("adapter") == "api" and entry.get("model"):
+                name = str(entry["model"]).strip()
+                if name.startswith("auto/"):
+                    name = name[len("auto/"):]
+                if name and name not in models:
+                    models.append(name)
+    return models
+
+
+def _pick_pool_fallback(model_claims, default_fb, *, exclude=()):
+    """When --model-claims is provided, pick fallback strictly from in-pool API models."""
+    if model_claims is not None:
+        excluded = {str(x) for x in exclude if x}
+        excluded_bare = {_bare_model_for_forbidden(x) for x in excluded}
+        for cand in _claims_api_models(model_claims):
+            bare = _bare_model_for_forbidden(cand)
+            if cand not in excluded and bare not in excluded_bare and bare not in FORBIDDEN:
+                return _check_model(cand)
+        return ""
+    return _pick_fallback_model(default_fb, exclude=exclude)
+
+
 def build_roster(api_base, *, model_claims=None):
     """11 角色：4 执行 + 4 验收 + 分派 + 合流 + 总合流 QA + 程序/美术升级档。"""
     ec = lambda role_id: _claim_entry(  # noqa: E731
@@ -321,7 +351,7 @@ def build_roster(api_base, *, model_claims=None):
     total_qa_spec = _l3_spec_from_claim(api_base, total_qa_claim, "glm-5.4", env="QA_API_KEY", strong=True)
     if total_qa_spec["adapter"] != "cli":
         total_qa_spec["max_tokens"] = 16384
-        total_qa_fb = _pick_fallback_model("qwen4-max", exclude=(total_qa_spec["model"],))
+        total_qa_fb = _pick_pool_fallback(model_claims, "qwen4-max", exclude=(total_qa_spec["model"],))
         if total_qa_fb:
             total_qa_spec["fallback_model"] = total_qa_fb
 
@@ -340,14 +370,36 @@ def build_roster(api_base, *, model_claims=None):
         if spec["adapter"] != "cli":
             excludes = [spec["model"]]
             rev_spec = reviewers[disc]
-            if rev_spec["adapter"] != "cli" and rev_spec["provider"] == spec["provider"]:
+            if rev_spec["adapter"] != "cli":
                 excludes.append(rev_spec["model"])
-            if total_qa_spec["adapter"] != "cli" and total_qa_spec["provider"] == spec["provider"]:
+            if total_qa_spec["adapter"] != "cli":
                 excludes.append(total_qa_spec["model"])
-            fb = _pick_fallback_model(default_fb, exclude=excludes)
+            fb = _pick_pool_fallback(model_claims, default_fb, exclude=excludes)
             if fb:
                 entry["fallback_model"] = fb
         producers.append(entry)
+
+    escalation = {}
+    for disc in ("system", "art"):
+        p_spec = producer_specs[disc]
+        r_spec = reviewers[disc]
+        if p_spec["adapter"] == "cli":
+            escalation[disc] = {"enabled": False, "rework_threshold": 2, "model": ""}
+        elif model_claims is not None:
+            esc_model = _pick_pool_fallback(
+                model_claims, "", exclude=(p_spec["model"], r_spec["model"], total_qa_spec["model"])
+            )
+            escalation[disc] = {
+                "enabled": bool(esc_model),
+                "rework_threshold": 2,
+                "model": esc_model,
+            }
+        else:
+            escalation[disc] = {
+                "enabled": True,
+                "rework_threshold": 2,
+                "model": _check_model("qwen4-max"),
+            }
 
     return {
         "mode": "live",
@@ -355,22 +407,10 @@ def build_roster(api_base, *, model_claims=None):
         "reviewers": reviewers,
         "dispatch": _l3_spec_from_claim(api_base, ec("dispatch"), "qwen3.8-flash"),
         "merge": _l3_spec_from_claim(api_base, ec("merge"), "kimi-k3.1-pro", strong=True),
-        # glm-5.4 与生产 qwen3.8-max 异构；fallback qwen4-max 与 merge kimi 异构。
+        # glm-5.4 与生产 qwen3.8-max 异构；fallback 与主模型异构。
         # fallback 只在传输失败时降级，判卷标准不变。
         "total_qa": total_qa_spec,
-        # 升级档统一 qwen4-max；CLI 生产者禁用 API 升级档避免跨协议套用。
-        "escalation": {
-            "system": {
-                "enabled": producer_specs["system"]["adapter"] != "cli",
-                "rework_threshold": 2,
-                "model": _check_model("qwen4-max"),
-            },
-            "art": {
-                "enabled": producer_specs["art"]["adapter"] != "cli",
-                "rework_threshold": 2,
-                "model": _check_model("qwen4-max"),
-            },
-        },
+        "escalation": escalation,
     }
 
 
@@ -484,7 +524,7 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
         arch_model = _check_model(arch_claim["model"] if arch_claim else "deepseek-v4.1-flash")
         arch_base = (arch_claim.get("api_base") if arch_claim else "") or api_base
         arch_provider = _resolve_api_provider(arch_claim)
-        arch_fallback = _pick_fallback_model("kimi-k3.1-pro", exclude=(arch_model,))
+        arch_fallback = _pick_pool_fallback(model_claims, "kimi-k3.1-pro", exclude=(arch_model,))
         dag_architect = {
             "mode": dag_mode, "enabled": dag_mode == "api",
             # glm-5.4 对完整 L1 handoff 建图 300s 超时；qwen4-max 曾被网关 502 中断；
@@ -524,7 +564,7 @@ def build_l2_config(api_base, state_dir, ws_dir, shared, exec_state, port, *, da
         qa_model = _check_model(qa_claim["model"] if qa_claim else "glm-5.4")
         qa_base = (qa_claim.get("api_base") if qa_claim else "") or api_base
         qa_provider = _resolve_api_provider(qa_claim)
-        qa_fallback = _pick_fallback_model("qwen4-max", exclude=(qa_model,))
+        qa_fallback = _pick_pool_fallback(model_claims, "qwen4-max", exclude=(qa_model,))
         # L2 QA（终检/合流复验）同总合流用 glm-5.4（流式，QA 超时上限 180 秒）；fallback 只在传输失败时降级。
         qa_verifier = {"mode": "api", "provider": qa_provider,
                        "model": qa_model, "fallback_model": qa_fallback,
