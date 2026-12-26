@@ -1,0 +1,1227 @@
+"""QA-FINAL, audit backfill, release hard gate, and total acceptance mixin for TotalMerger."""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any, Dict, List, Optional, Tuple
+
+from se_contracts.hashing import stable_json_sha256
+from se_contracts.integration import (
+    ERR_TOTAL_DIRTY_PACKAGES,
+    ERR_TOTAL_MOCK_NOT_RELEASABLE,
+    ERR_TOTAL_NOT_COMPLETE,
+    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+    ERR_TOTAL_STATE_CONFLICT,
+    ERR_WORKTREE_CREATE,
+    EVENT_QA_FINAL_COMPLETED,
+    EVENT_TOTAL_ACCEPTED,
+    EVENT_TOTAL_REJECTED,
+    TOTAL_EVENT_SOURCE,
+    TOTAL_MANIFEST_FILENAME,
+    FinalDelivery,
+    IntegrationError,
+    IntegrationSnapshot,
+    PackageReceiptIndexEntry,
+    QaFinalReport,
+    TotalIntegrationState,
+    TotalPackageStatus,
+    candidate_ref_for,
+    release_tag_for,
+)
+from se_contracts.schemas import ArtifactManifest, HandoffBundle, Level2Report, SessionState, TaskKind
+from se_contracts.seam_governance import (
+    ERR_SEAM_RECEIPTS_MISSING_OR_FAILED,
+    ERR_SEAM_REWORK_LIMIT_REACHED,
+)
+from se_contracts.write_scope import get_scenario_dir
+
+from ._merger_helpers import (
+    QA_VERDICT_NO_VERDICT,
+    _coerce_bundle,
+    _coerce_session,
+    _tm,
+    _validate_id,
+)
+from .release_evidence import RELEASE_ENTRY_ENGINES
+from .total_adapter import is_delegated
+
+logger = logging.getLogger("execution_plane.total_merger")
+
+
+class _TotalMergerQaFinalMixin:
+    """Audit backfill, optional withdrawal, release hard gate, QA-FINAL, and total acceptance."""
+
+    def _release_withdrawals(self, project_id, spec_version):
+        return [event["payload"] for event in self.store.list_events(
+            project_id, spec_version, event_type="total_optional_withdrawal", limit=None)]
+
+    def _backfill_release_receipts(self, project_id, spec_version, contract, session, bundle, config):
+        plan = self.release_plan_provider(project_id, spec_version)
+        revisions = {item["from_plan_sha256"]: item["change_id"]
+                     for item in (plan or {}).get("acceptance_revisions", [])}
+        if not contract.audit_backfill and not revisions:
+            return
+        git = self._git(project_id, spec_version)
+        head = _tm().clean_head(git)
+        acceptance = self._acceptance_evidence(project_id, spec_version) or {}
+        packages = self.store.list_packages(project_id, spec_version)
+        on_main = _tm().run_git(git, ["rev-list", "--first-parent", "--reverse", head]).splitlines()
+        by_commit = {row.get("candidate_commit"): row for row in packages}
+        if set(contract.audit_backfill) - set(on_main[1:]):
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审批的回填提交不在当前合流履历。",
+                                   {"reason": "backfill_candidate_unverifiable"})
+        for commit in on_main[1:]:
+            row = by_commit.get(commit)
+            entry = ((row or {}).get("payload") or {}).get("group_entry") or {}
+            grant_graph = (entry.get("release_authorization") or {}).get("graph_sha256")
+            change_id = revisions.get(grant_graph) if grant_graph in contract.superseded_plan_sha256s else None
+            audit_id = contract.audit_backfill.get(commit) or (f"CCR-{change_id}" if change_id else None)
+            if not audit_id:
+                continue
+            if row is None or row["status"] not in {"MERGED", "SUPERSEDED"}:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "审计回填找不到原合流候选。",
+                                       {"reason": "backfill_candidate_unverifiable", "candidate_commit": commit})
+            original = row.get("receipt") or {}
+            independent = original.get("release_receipt") or {}
+            if (contract.binding_matches(independent.get("release_binding"))
+                    and independent.get("acceptance_basis_sha256") == acceptance.get("acceptance_basis_sha256")
+                    and independent.get("task_evidence_sha256")):
+                continue
+            gid = row["group_id"]
+            group_entry, artifacts, original_session, original_bundle, synthetic, _ = self._package_context(
+                project_id, spec_version, row)
+            current_manifest = ((plan.get("dispatched") or {}).get(gid) or {}).get("manifest") or {}
+            authorization = group_entry.get("release_authorization")
+            if not authorization:
+                v6 = group_entry.get("v6") or {}
+                delegated = original.get("merge_audit_receipt") or {}
+                audit = _tm().validate_merge_audit_receipt(
+                    delegated, original.get("verification_evidence"), group_id=gid,
+                    authorization_id=current_manifest.get("authorization_id"),
+                    revision_seq=current_manifest.get("revision_seq"), task_ids=v6.get("task_ids"),
+                    candidate_id=row.get("candidate_id"), manifest_sha256=stable_json_sha256(current_manifest),
+                    target_branch=(v6.get("delegation") or {}).get("target_branch"),
+                )
+                if (current_manifest.get("authorization_id") and audit["valid"]
+                        and delegated.get("git_commit_sha") == commit
+                        and delegated.get("git_tree_sha") == row["candidate_tree"]):
+                    authorization = {
+                        "authorization_id": current_manifest["authorization_id"],
+                        "revision_seq": current_manifest.get("revision_seq"),
+                        "graph_sha256": current_manifest.get("graph_sha256"),
+                        "manifest_sha256": stable_json_sha256(current_manifest),
+                    }
+            # 原授权核验两条等价路径：
+            # 1) 组未重派单：原授权 manifest 与当前派单 manifest 摘要一致；
+            # 2) 组已重派单（计划迁移后新 authorization/revision/graph）：
+            #    当前 manifest 必然与原授权不同，改按合流当时留下的证据链
+            #    核验原授权——graph 须在运营契约承认的 superseded 链内
+            #    （与 build_candidate_receipt 同一口径）、任务范围与当前
+            #    published_plan 逐项一致、v6 上下文与原授权一致，且在场的
+            #    委托合流回执/原生发布回执须全部按原授权校验通过（至少
+            #    一件在场）。任一在场证据校验失败即不可核验，不跳过。
+            matches_current = bool(
+                current_manifest and authorization
+                and authorization.get("manifest_sha256") == stable_json_sha256(current_manifest))
+            original_chain = False
+            if authorization and authorization.get("authorization_id") and not matches_current:
+                v6 = group_entry.get("v6") or {}
+                published_group = (((plan.get("published_plan") or {}).get("groups") or {})
+                                   .get(gid) or {})
+                graph_ok = authorization.get("graph_sha256") in {
+                    contract.plan_sha256, *contract.superseded_plan_sha256s}
+                scope_ok = bool(
+                    gid in contract.required_groups + contract.optional_groups
+                    and published_group.get("task_ids")
+                    and set(published_group["task_ids"])
+                    == {str(t) for t in group_entry.get("task_ids") or []})
+                v6_ok = not v6 or (
+                    v6.get("authorization_id") == authorization.get("authorization_id")
+                    and v6.get("revision_seq") == authorization.get("revision_seq")
+                    and v6.get("artifact_manifest_sha256")
+                    == authorization.get("manifest_sha256"))
+                delegated = original.get("merge_audit_receipt") or {}
+                delegated_ok = None
+                if delegated:
+                    audit = _tm().validate_merge_audit_receipt(
+                        delegated, original.get("verification_evidence"), group_id=gid,
+                        authorization_id=authorization.get("authorization_id"),
+                        revision_seq=authorization.get("revision_seq"),
+                        task_ids=v6.get("task_ids") or group_entry.get("task_ids"),
+                        candidate_id=row.get("candidate_id"),
+                        manifest_sha256=authorization.get("manifest_sha256"),
+                        target_branch=(v6.get("delegation") or {}).get("target_branch"),
+                    )
+                    delegated_ok = bool(
+                        audit["valid"]
+                        and delegated.get("git_commit_sha") == commit
+                        and delegated.get("git_tree_sha") == row["candidate_tree"]
+                        and delegated.get("integration_base") == row.get("integration_base"))
+                native_ok = None
+                if independent:
+                    native_ok = bool(
+                        independent.get("authorization") == authorization
+                        and independent.get("group_id") == gid
+                        and independent.get("package_sha256") == row["package_sha256"]
+                        and independent.get("candidate_id") == row.get("candidate_id")
+                        and independent.get("candidate_commit") == commit
+                        and independent.get("candidate_tree") == row.get("candidate_tree")
+                        and independent.get("integration_base") == row.get("integration_base")
+                        and independent.get("receipt_sha256") == stable_json_sha256(
+                            {k: v for k, v in independent.items() if k != "receipt_sha256"}))
+                if delegated_ok is False and native_ok and _tm()._delegated_evidence_ref_drift_only(
+                        audit.get("errors"), delegated, original.get("verification_evidence")) \
+                        and delegated.get("git_commit_sha") == commit \
+                        and delegated.get("git_tree_sha") == row["candidate_tree"] \
+                        and delegated.get("integration_base") == row.get("integration_base"):
+                    # 旧批次兼容：dirty 复验覆盖 verification_evidence
+                    # 致委托回执仅 evidence_ref 漂移；身份绑定全验 +
+                    # 原生回执全验兜底，不免核验（见 helper 说明）。
+                    delegated_ok = True
+                evidence = [ok for ok in (delegated_ok, native_ok) if ok is not None]
+                original_chain = bool(
+                    graph_ok and scope_ok and v6_ok and evidence and all(evidence))
+            if (not authorization or not authorization.get("authorization_id")
+                    or not (matches_current or original_chain)
+                    or _tm().head_tree(git, commit) != row.get("candidate_tree")
+                    or synthetic or original.get("verification_mode") != "real"):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "原提交或原授权无法审计核验，须重建候选。",
+                                       {"reason": "backfill_authorization_unverifiable", "candidate_commit": commit,
+                                        "group_id": gid})
+            verify_session, verify_bundle = session or original_session, bundle or original_bundle
+            frozen = self._frozen_scenarios(project_id, spec_version, verify_session, verify_bundle, synthetic)
+            effective_contract = self._effective_scenario_contract(project_id, spec_version, contract)
+            _tm().verify_scenario_binding(git, head, effective_contract.scenario_files, complete=False)
+            repro_key = stable_json_sha256({"audit_backfill": commit, **contract.identity})
+            try:
+                # Audit-backfill reverification retry: only machine-class
+                # (NO_VERDICT/transport) failures retry, up to 5 attempts,
+                # judged structurally (_backfill_*_is_machine_failure).
+                # Semantic TECH_REJECTED never retries. Each failure is
+                # logged so the cause is visible in run logs.
+                outcome = None
+                for attempt in range(1, 6):
+                    try:
+                        outcome = _tm().verify_package(
+                            self._manager, git, self._verify_root(project_id, spec_version),
+                            (session or original_session).model_copy(deep=True), bundle or original_bundle,
+                            group_entry=group_entry, artifacts=artifacts, package_sha256=repro_key,
+                            candidate_id=row["candidate_id"], qa_config=config, blob_store=self.blob_store,
+                            approved_scenarios=frozen,
+                            published_plan=(plan or {}).get("published_plan") if frozen is not None else None,
+                        )
+                    except Exception as exc:  # QA transport raises, not outcome
+                        text = str(exc)
+                        print(f"[backfill] {gid} attempt {attempt}/5 exception={text[:600]}",
+                              flush=True)
+                        # 只重试机器类（NO_VERDICT/传输）失败，结构化判定；
+                        # 语义失败与文本含数字子串一律不重试。
+                        if attempt == 5 or not _tm()._backfill_exception_is_machine_failure(exc):
+                            raise
+                        continue
+                    if outcome.verdict == "TECH_ACCEPTED" and outcome.verification_mode == "real":
+                        break
+                    failure_text = str(getattr(outcome, "failure", "") or "")
+                    print(f"[backfill] {gid} attempt {attempt}/5 verdict={outcome.verdict} "
+                          f"mode={outcome.verification_mode} failure={failure_text[:6000]}",
+                          flush=True)
+                    # 语义 TECH_REJECTED/SUSPENDED 不重试：重试只会重复同一
+                    # 判定并白烧真 API；机器类失败才进入下一 attempt。
+                    if not _tm()._backfill_outcome_is_machine_failure(outcome):
+                        break
+                if outcome.verdict != "TECH_ACCEPTED" or outcome.verification_mode != "real":
+                    raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "旧候选未通过当前审批场景复验。",
+                                           {"reason": "backfill_reverification_failed", "candidate_commit": commit,
+                                            "group_id": gid, "verdict": outcome.verdict,
+                                            "verification_mode": outcome.verification_mode,
+                                            "failure": str(getattr(outcome, "failure", "") or "")[:2000]})
+                reverified_commit = outcome.candidate_commit
+                outcome.candidate_commit = commit
+                outcome.candidate_tree = row["candidate_tree"]
+                outcome.integration_base = row["integration_base"]
+                outcome.managed_outputs = sorted(
+                    set(original.get("managed_outputs") or [])
+                    | set(getattr(outcome, "managed_outputs", None) or []))
+                outcome.tree_files = {**(original.get("tree_files") or {}),
+                                      **(getattr(outcome, "tree_files", None) or {})}
+                proof = _tm().build_candidate_receipt(
+                    git, row, outcome, {**group_entry, "release_authorization": authorization},
+                    artifacts, [], _tm().previous_writers(
+                        git, row["integration_base"], packages,
+                        extra_receipts=self._release_withdrawals(project_id, spec_version)),
+                    contract=effective_contract, reverified_commit=reverified_commit,
+                )
+                self._bind_acceptance_receipt(proof, contract, project_id, spec_version, outcome)
+            finally:
+                git._run_git(["update-ref", "-d", candidate_ref_for(gid, repro_key)])
+            proof.pop("receipt_sha256")
+            proof.update(origin="audit_backfill", audit_id=audit_id,
+                         reverified_against=head, original_receipt_sha256=stable_json_sha256(original))
+            proof["receipt_sha256"] = stable_json_sha256(proof)
+            row = self.store.update_package(
+                project_id, spec_version, gid, row["package_sha256"],
+                receipt={**original, "release_receipt": proof,
+                         "backfill_previous_receipt": original,
+                         "l1_reports": outcome.l1_reports, "l2_reports": outcome.l2_reports,
+                         "backfill_original_authorization": authorization,
+                         "backfill_verification": outcome.verification},
+            )
+            packages = [row if item.get("candidate_commit") == commit else item for item in packages]
+
+    def _withdraw_failed_optionals(self, project_id, spec_version, contract):
+        git = self._git(project_id, spec_version)
+        packages = self.store.list_packages(project_id, spec_version)
+        latest = self._latest_by_group(packages)
+        plan = self.release_plan_provider(project_id, spec_version)
+        for gid in contract.optional_groups:
+            failed = latest.get(gid) or {}
+            if failed.get("status") not in {"REJECTED", "SUSPENDED_REQ_DEFECT"}:
+                continue
+            head = _tm().clean_head(git)
+            if not any(row["group_id"] == gid and row.get("candidate_commit")
+                       and _tm().is_ancestor(git, row["candidate_commit"], head) for row in packages):
+                continue
+            failure_sha = stable_json_sha256({"package": failed["package_sha256"],
+                                              "failure": failed.get("failure")})
+            withdrawals = self._release_withdrawals(project_id, spec_version)
+            if any(receipt["group_id"] == gid and receipt["failure_sha256"] == failure_sha
+                   and _tm().is_ancestor(git, receipt["candidate_commit"], head) for receipt in withdrawals):
+                self._supersede_withdrawn(project_id, spec_version, git, head, packages, gid)
+                continue
+            downstream, _source = self._downstream_closure(
+                project_id, spec_version, gid, plan.get("groups"))
+            if any((latest.get(dep) or {}).get("status") == TotalPackageStatus.MERGED.value
+                   for dep in downstream):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "失败的可选组已有合流依赖方，不能安全撤除。",
+                                       {"reason": "optional_withdrawal_has_dependents", "group_id": gid})
+            history = _tm().verify_release_history(git, head, packages, extra_receipts=withdrawals)
+            sources = _tm().optional_withdrawal_paths(history, gid)
+            verify_root = self._verify_root(project_id, spec_version)
+            verify_root.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix="optional-withdrawal-", dir=verify_root, ignore_cleanup_errors=True) as temp:
+                checkout = Path(temp) / "wt"
+                if not git.create_worktree(checkout, head):
+                    raise IntegrationError(ERR_WORKTREE_CREATE, "无法创建可选组撤除检出。")
+                try:
+                    for path, source in sources.items():
+                        if source:
+                            _tm().run_git(git, ["--literal-pathspecs", "restore", "--source", source,
+                                          "--staged", "--worktree", "--", path], cwd=checkout)
+                        elif (checkout / path).is_file():
+                            _tm().run_git(git, ["--literal-pathspecs", "rm", "--", path], cwd=checkout)
+                    manifest_path = checkout / TOTAL_MANIFEST_FILENAME
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                    manifest["packages"] = [entry for entry in manifest["packages"] if entry["group_id"] != gid]
+                    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                                             encoding="utf-8", newline="\n")
+                    _tm().run_git(git, ["add", "--", TOTAL_MANIFEST_FILENAME], cwd=checkout)
+                    _tm().run_git(git, ["commit", "--allow-empty", "-m", f"Withdraw failed optional group {gid}"],
+                            cwd=checkout)
+                    commit = _tm().run_git(git, ["rev-parse", "HEAD"], cwd=checkout)
+                    receipt = _tm().build_withdrawal_receipt(git, gid, head, commit, sources, contract, failure_sha)
+                    self.store.add_event(project_id, spec_version, "total_optional_withdrawal",
+                                         receipt, source=TOTAL_EVENT_SOURCE)
+                    _tm().publish_candidate(git, candidate_commit=commit, candidate_tree=receipt["candidate_tree"],
+                                      integration_base=head)
+                finally:
+                    git.remove_worktree(checkout)
+            self._sync_head(project_id, spec_version)
+            self._supersede_withdrawn(project_id, spec_version, git, commit, packages, gid)
+
+    def _supersede_withdrawn(self, project_id, spec_version, git, head, packages, group_id):
+        for row in packages:
+            if (row["group_id"] == group_id and row["status"] in {"MERGED", "DIRTY"}
+                    and row.get("candidate_commit") and _tm().is_ancestor(git, row["candidate_commit"], head)):
+                self.store.update_package(
+                    project_id, spec_version, group_id, row["package_sha256"],
+                    status=TotalPackageStatus.SUPERSEDED.value, promotion_pending=False,
+                )
+
+    def _release_gate(self, project_id, spec_version, git, head, *, engine=None):
+        contract = self._release_contract(project_id, spec_version)
+        if contract.engine not in RELEASE_ENTRY_ENGINES or (engine and engine != contract.engine):
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "所选引擎没有匹配的真实入口发布验收。",
+                                   {"reason": "release_entry_unsupported", "engine": engine or contract.engine})
+        packages = self.store.list_packages(project_id, spec_version)
+        latest = self._latest_by_group(packages)
+        missing = [gid for gid in contract.required_groups
+                   if (latest.get(gid) or {}).get("status") != TotalPackageStatus.MERGED.value]
+        if missing:
+            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "必需组尚未全部合流。",
+                                   {"reason": "required_groups_incomplete", "missing_groups": missing})
+        history = _tm().verify_release_history(git, head, packages,
+                                         extra_receipts=self._release_withdrawals(project_id, spec_version))
+        approved_groups = set(contract.required_groups + contract.optional_groups)
+        current_plan = self.release_plan_provider(project_id, spec_version)
+        published = current_plan.get("published_plan") or {}
+        effective = self._effective_scenario_contract(project_id, spec_version, contract)
+        acceptance_evidence = _tm().published_acceptance_evidence(published)
+        group_task_evidence = {}
+        withdrawals = self._release_withdrawals(project_id, spec_version)
+        for gid in contract.optional_groups:
+            failed = latest.get(gid) or {}
+            if failed.get("status") == TotalPackageStatus.MERGED.value:
+                continue
+            if not any(row["group_id"] == gid and row.get("candidate_commit")
+                       and _tm().is_ancestor(git, row["candidate_commit"], head) for row in packages):
+                continue
+            failed_identity = stable_json_sha256({"package": failed.get("package_sha256"),
+                                                  "failure": failed.get("failure")})
+            if not any(receipt["group_id"] == gid and receipt["failure_sha256"] == failed_identity
+                       and receipt["receipt_sha256"] in history["receipts"] for receipt in withdrawals):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "失败的可选组尚未安全撤除。",
+                                       {"reason": "optional_withdrawal_required", "group_id": gid})
+        for gid, row in latest.items():
+            if row["status"] != TotalPackageStatus.MERGED.value:
+                continue
+            receipt = row.get("receipt") or {}
+            independent = receipt.get("release_receipt") or {}
+            dispatch = (current_plan.get("dispatched") or {}).get(gid) or {}
+            manifest = dispatch.get("manifest") or {}
+            authorization = independent.get("authorization") or {}
+            # audit_backfill 回执绑定原授权（重派单后与当前 manifest
+            # 必然不同）：以回填时核验过的 backfill_original_authorization
+            # 为准（verify_release_history 已校验一致），不要求等于
+            # 当前派单；原生回执仍须绑定当前 manifest。
+            if independent.get("origin") == "audit_backfill":
+                authorization_ok = bool(
+                    authorization
+                    and authorization == receipt.get("backfill_original_authorization"))
+            else:
+                authorization_ok = bool(
+                    manifest.get("authorization_id")
+                    and authorization.get("authorization_id") == manifest["authorization_id"]
+                    and authorization.get("manifest_sha256") == stable_json_sha256(manifest))
+            # 历史 rework_stop 已被 L2 TECH_ACCEPTED 当前包 supersede
+            # 时不阻断发布门（与 _completion_blockers 同口径，波69/79）。
+            _audit = ((dispatch.get("delivery") or {}).get("e8_audit") or {})
+            _accepted = (_audit.get("status") == "TECH_ACCEPTED"
+                         and _audit.get("package_sha256") == row["package_sha256"])
+            if (gid not in approved_groups or not row.get("candidate_commit")
+                    or (dispatch.get("rework_stop") and not _accepted)
+                    or any(old.get("package_sha256") == row["package_sha256"]
+                           for old in dispatch.get("revoked_deliveries") or [])
+                    or independent.get("receipt_sha256") not in history["receipts"]
+                    or not contract.binding_matches(independent.get("release_binding"))
+                    or not authorization_ok
+                    or receipt.get("verification_mode") != "real"):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "组缺少绑定当前审批的有效合流回执。",
+                                       {"reason": "active_candidate_receipt_invalid", "group_id": gid})
+            l1 = receipt.get("l1_reports") or {}
+            l2 = receipt.get("l2_reports") or {}
+            tasks = published["groups"][gid]["task_ids"]
+            task_sha = stable_json_sha256({"l1": l1, "l2": l2})
+            if (independent.get("acceptance_basis_sha256") != acceptance_evidence["acceptance_basis_sha256"]
+                    or independent.get("task_evidence_sha256") != task_sha
+                    or any(l1.get(tid, {}).get("passed") is not True
+                           or l2.get(tid, {}).get("decision") != "PASS" for tid in tasks)):
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "组验收证据缺失或与当前依据不符。",
+                                       {"reason": "group_task_evidence_invalid", "group_id": gid})
+            group_task_evidence[gid] = task_sha
+            v6 = ((((row.get("payload") or {}).get("group_entry") or {}).get("v6")) or {})
+            if is_delegated(v6):
+                audit_receipt = receipt.get("merge_audit_receipt") or {}
+                audit = _tm().validate_merge_audit_receipt(
+                    audit_receipt, receipt.get("verification_evidence"), group_id=gid,
+                    authorization_id=v6.get("authorization_id"), revision_seq=v6.get("revision_seq"),
+                    task_ids=v6.get("task_ids"), candidate_id=row.get("candidate_id"),
+                    manifest_sha256=v6.get("artifact_manifest_sha256"),
+                    target_branch=v6["delegation"]["target_branch"],
+                )
+                drift_compat = (
+                    independent.get("origin") == "audit_backfill"
+                    and _tm()._delegated_evidence_ref_drift_only(
+                        audit.get("errors"), audit_receipt,
+                        receipt.get("verification_evidence")))
+                if ((not audit["valid"] and not drift_compat)
+                        or audit_receipt.get("git_commit_sha") != row["candidate_commit"]
+                        or audit_receipt.get("git_tree_sha") != row["candidate_tree"]):
+                    raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "委托合流回执无效。",
+                                           {"reason": "delegated_receipt_invalid", "group_id": gid})
+        active_tasks = {tid for gid, row in latest.items()
+                        if row["status"] == TotalPackageStatus.MERGED.value
+                        for tid in published["groups"][gid]["task_ids"]}
+        active_scenarios = {f"{get_scenario_dir(task['req_id'])}index.yaml"
+                            for task in published["acceptance"]["acceptance_basis"]["task_acceptance"]["tasks"]
+                            if task["task_id"] in active_tasks and task["kind"] == "SYS" and task["req_id"]}
+        _tm().verify_scenario_binding(
+            git, head, {path: effective.scenario_files[path] for path in sorted(active_scenarios)}, complete=True)
+        gate = {**contract.identity, "plan_version": published["plan_version"],
+                "history_sha256": stable_json_sha256(history), "history_receipts": history["receipts"],
+                "acceptance_evidence": acceptance_evidence,
+                "acceptance_basis_sha256": acceptance_evidence["acceptance_basis_sha256"],
+                "group_task_evidence": group_task_evidence}
+        return contract, gate
+
+    def run_qa_final(
+        self,
+        project_id: str,
+        spec_version: str,
+        *,
+        triggered_by: str = TOTAL_EVENT_SOURCE,
+        session=None,
+        bundle=None,
+    ) -> QaFinalReport:
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        sess_in = _coerce_session(session)
+        bund_in = _coerce_bundle(bundle)
+        with self._lock_for(project_id, spec_version):
+            row = self._ensure_integration(
+                project_id, spec_version, session=sess_in, bundle=bund_in
+            )
+            if row.get("state") == TotalIntegrationState.RELEASED.value:
+                raise IntegrationError(
+                    ERR_TOTAL_STATE_CONFLICT, "总工程已 RELEASED，不能再跑 QA-FINAL。", {}
+                )
+            completion = row.get("completion")
+            if completion and int(completion.get("rework_generation") or 0) != self._rework_generation(row):
+                # Stale completion from before a rework: it must not carry
+                # QA-FINAL (or the release gate) under the new generation.
+                self.store.update_integration(
+                    project_id, spec_version, completion=None,
+                    state=TotalIntegrationState.COLLECTING.value,
+                )
+                row = self.store.get_integration(project_id, spec_version) or row
+            if not row.get("completion"):
+                self._maybe_auto_complete(project_id, spec_version)
+                row = self.store.get_integration(project_id, spec_version) or row
+            if not row.get("completion"):
+                blockers, missing, merged_count = self._completion_blockers(
+                    project_id, spec_version
+                )
+                dirty = blockers.get(TotalPackageStatus.DIRTY.value) or []
+                seam_limit = blockers.get("SEAM_REWORK_LIMIT_REACHED") or []
+                seam_missing = blockers.get("SEAM_RECEIPTS_MISSING_OR_FAILED") or []
+                if seam_limit and len(blockers) == 1:
+                    raise IntegrationError(
+                        ERR_SEAM_REWORK_LIMIT_REACHED,
+                        f"QA-FINAL 前置不满足：接缝检查点连续返工达上限 {seam_limit}。",
+                        {"blocking_checkpoints": seam_limit, "blockers": blockers},
+                    )
+                if seam_missing and len(blockers) == 1:
+                    raise IntegrationError(
+                        ERR_SEAM_RECEIPTS_MISSING_OR_FAILED,
+                        f"QA-FINAL 前置不满足：当前 head 缺少必需的接缝 PASS 回执 {seam_missing}。",
+                        {"blocking_checkpoints": seam_missing, "blockers": blockers},
+                    )
+                if dirty and len(blockers) == 1:
+                    raise IntegrationError(
+                        ERR_TOTAL_DIRTY_PACKAGES,
+                        f"QA-FINAL 前置不满足：下游组标脏待复验 {dirty}。",
+                        {"blocking_groups": dirty, "blockers": blockers},
+                    )
+                raise IntegrationError(
+                    ERR_TOTAL_NOT_COMPLETE,
+                    "QA-FINAL 前置不满足：尚未完成（清单未齐且未宣布交完）或存在阻塞包。",
+                    {"blocking_groups": sorted({g for gs in blockers.values() for g in gs}),
+                     "blockers": blockers, "missing_expected": missing,
+                     "merged_count": merged_count},
+                )
+            self._raise_if_blocked(project_id, spec_version, "run_qa_final")
+            # Refuse live->mock QA fallback before any state change, so a
+            # blocked config leaves the integration untouched (not stuck in
+            # QA_FINAL_RUNNING).
+            config = self._qa_config()
+            if not _tm().is_mock_qa_config(config):
+                contract = self._release_contract(project_id, spec_version, required=False)
+                if contract:
+                    current_session, current_bundle, synthetic = self._qa_context(
+                        project_id, spec_version, sess_in, bund_in)
+                    try:
+                        self._frozen_scenarios(project_id, spec_version, current_session, current_bundle, synthetic)
+                    except IntegrationError:
+                        # The locked runner records the context rejection as the QA report.
+                        pass
+                    else:
+                        self._backfill_release_receipts(
+                            project_id, spec_version, contract, current_session, current_bundle, config)
+                        self._withdraw_failed_optionals(project_id, spec_version, contract)
+            self.store.update_integration(
+                project_id, spec_version,
+                state=TotalIntegrationState.QA_FINAL_RUNNING.value,
+            )
+            return self._run_qa_final_locked(
+                project_id, spec_version, triggered_by=triggered_by,
+                session=sess_in, bundle=bund_in,
+            )
+
+    def _qa_context(
+        self, project_id: str, spec_version: str,
+        session: Optional[SessionState], bundle: Optional[HandoffBundle],
+    ) -> Tuple[SessionState, HandoffBundle, bool]:
+        if session is None or bundle is None:
+            for row in reversed(self.store.list_packages(project_id, spec_version)):
+                payload = row.get("payload") or {}
+                if session is None:
+                    session = _coerce_session(payload.get("session"))
+                if bundle is None:
+                    bundle = _coerce_bundle(payload.get("bundle"))
+                if session is not None and bundle is not None:
+                    break
+        sess, synthetic_session = _tm().ensure_session(project_id, spec_version, session)
+        sess = sess.model_copy(deep=True)
+        _tm().ensure_task(sess, "QA-FINAL")
+        bund, synthetic_bundle = _tm().ensure_bundle(project_id, spec_version, bundle, sess)
+        return sess, bund, synthetic_session or synthetic_bundle
+
+    def _run_qa_final_locked(
+        self, project_id: str, spec_version: str, *,
+        triggered_by: str, session: Optional[SessionState], bundle: Optional[HandoffBundle],
+    ) -> QaFinalReport:
+        git = self._git(project_id, spec_version)
+        # Stamp the report with the generation QA started under; a rework
+        # landing mid-QA bumps the generation and the report goes stale.
+        rework_generation = self._rework_generation(
+            self.store.get_integration(project_id, spec_version))
+        head_commit = _tm().clean_head(git)  # dirty total repo: machine-class, retryable
+        head_tree_value = _tm().head_tree(git, head_commit)
+        sess, bund, synthetic = self._qa_context(project_id, spec_version, session, bundle)
+        qa_config = self._qa_config()
+        is_mock = _tm().is_mock_qa_config(qa_config)
+        context_error = None
+        if not is_mock:
+            try:
+                self._frozen_scenarios(project_id, spec_version, sess, bund, synthetic)
+            except IntegrationError as exc:
+                context_error = exc
+        packages = self.store.list_packages(project_id, spec_version)
+        latest = self._latest_by_group(packages)
+        current_plan = self._current_plan(project_id, spec_version)
+        groups = (current_plan.get("published_plan") or {}).get("groups") or {}
+        # A formal scope can omit only explicitly optional groups. The release
+        # gate independently requires every required group and audits withdrawals.
+        omitted_tasks = {tid for gid, entry in groups.items() if entry.get("required") is False
+                         and (latest.get(gid) or {}).get("status") != TotalPackageStatus.MERGED.value
+                         for tid in entry["task_ids"]}
+        if is_mock:
+            merged_tasks = {tid for row in latest.values() if row["status"] == TotalPackageStatus.MERGED.value
+                            for tid in ((row.get("payload") or {}).get("group_entry") or {}).get("task_ids", [])}
+            if merged_tasks:
+                omitted_tasks = set(sess.tasks) - merged_tasks
+        scoped_out_sys = []
+        for tid in sorted(omitted_tasks):
+            task = sess.tasks.get(tid)
+            if task is not None and task.kind == TaskKind.SYS:
+                scoped_out_sys.append(tid)
+                del sess.tasks[tid]
+        qa_task = sess.tasks["QA-FINAL"]
+        upstream_mock_groups = sorted({
+            r["group_id"] for r in packages
+            if r["status"] == TotalPackageStatus.MERGED.value
+            and (r.get("receipt") or {}).get("verification_mode") == "mock"
+        })
+
+        verify_root = self._verify_root(project_id, spec_version)
+        verify_root.mkdir(parents=True, exist_ok=True)
+        l2_error: Optional[Dict[str, Any]] = None
+        deliverable_audit: Dict[str, Any] = {}
+        release_evidence = None
+        release_gate_error = None
+        with TemporaryDirectory(prefix="total-qafinal-", dir=verify_root, ignore_cleanup_errors=True) as temp:
+            checkout = Path(temp) / "wt"
+            if not git.create_worktree(checkout, head_commit):
+                raise IntegrationError(
+                    ERR_WORKTREE_CREATE, "无法创建 QA-FINAL 隔离检出。", {"head_commit": head_commit}
+                )
+            try:
+                if not is_mock:
+                    try:
+                        if context_error is not None:
+                            raise context_error
+                        engine = getattr(sess.tech_profile, "engine_plugin_id", None)
+                        if not engine:
+                            raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "正式终检缺少引擎选择。",
+                                                   {"reason": "release_engine_missing"})
+                        contract, gate = self._release_gate(project_id, spec_version, git, head_commit, engine=engine)
+                        entry, steps = _tm().run_release_entry(checkout, contract)
+                        from .release_evidence import entry_verification_strength
+
+                        release_evidence = {**gate, "engine": engine, "head_commit": head_commit,
+                                            "head_tree": head_tree_value, "entry": entry,
+                                            "entry_result": "PASS", "steps": steps,
+                                            "verification_strength": entry_verification_strength(engine)}
+                    except IntegrationError as exc:
+                        release_gate_error = {"reason": exc.evidence.get("reason", exc.code),
+                                              "detail": str(exc), "evidence": exc.evidence}
+                    except Exception as exc:
+                        release_gate_error = {"reason": "real_entry_failed", "detail": str(exc)}
+                    if release_gate_error:
+                        print(f"[qa-final] release_gate_error={str(release_gate_error)[:4000]}",
+                              flush=True)
+                manifest = ArtifactManifest(task_id="QA-FINAL", attempt=1, files=[])
+                l1_rep = _tm().run_level1_checks(
+                    sess, bund, qa_task, manifest, checkout, [], is_mock_mode=is_mock
+                )
+                bs_ok, bs_rec, bs_log = self._manager.run_build_and_smoke(
+                    sess, target_dir=checkout, stage="QA_FINAL_REPORT",
+                    target_id="QA-FINAL", attempt=1, is_mock_mode=is_mock,
+                    candidate_commit=head_commit, candidate_tree=head_tree_value,
+                    integration_base=head_commit,
+                )
+                reviewed_files = sorted(
+                    p.relative_to(checkout).as_posix()
+                    for p in checkout.rglob("*")
+                    if p.is_file()
+                    and p.relative_to(checkout).parts
+                    and p.relative_to(checkout).parts[0] in ("game", "contracts")
+                    and ".git" not in p.parts
+                )
+                if self.deliverable_auditor is not None:
+                    try:
+                        deliverable_audit = dict(self.deliverable_auditor(sess, checkout) or {})
+                    except Exception as exc:
+                        deliverable_audit = {"passed": False, "errors": [f"auditor failed: {exc}"]}
+                qa_ctx = _tm()._pack_context_safe(sess, bund, qa_task)
+                if release_gate_error:
+                    # F19: prerequisites failed before L2 QA could run.
+                    # Record NO_VERDICT explicitly -- never fabricate an
+                    # L2 QA FAIL / l2_qa_not_passed for a QA that did not
+                    # execute.  Entry/gate detail rides in
+                    # release_gate_error on the report and event.
+                    l2_error = {
+                        "error_code": "ERR_TOTAL_QA_PREREQUISITES",
+                        "message": "终检前置证据校验失败，L2 QA 未执行（NO_VERDICT）。",
+                        "details": release_gate_error,
+                    }
+                    logger.warning(
+                        "QA-FINAL prerequisites failed, L2 QA not executed "
+                        "[%s]: %s", project_id, release_gate_error)
+                    l2_rep = Level2Report(
+                        decision="SKIPPED",
+                        reviewer_model=str((qa_config or {}).get("model") or "l2-qa"),
+                        findings=[],
+                        notes=("L2 QA 未执行：终检前置证据校验失败"
+                               f"（{release_gate_error.get('reason')}）："
+                               f"{release_gate_error.get('detail', '')}"),
+                    )
+                else:
+                    try:
+                        l2_rep = _tm().run_level2_qa(
+                            qa_task, qa_ctx, l1_rep, bund, checkout,
+                            changed_files=reviewed_files, is_mock_mode=is_mock,
+                            qa_config=qa_config or {},
+                        )
+                    except Exception as exc:
+                        l2_error = {
+                            "error_code": getattr(exc, "code", type(exc).__name__),
+                            "message": getattr(exc, "message", str(exc)),
+                            "details": getattr(exc, "details", {}) or {},
+                        }
+                        if _tm().is_qa_transport_error(l2_error):
+                            # P0-4: transport failure is NO_VERDICT,
+                            # retryable/resumable, not a product reject.
+                            logger.warning(
+                                "QA-FINAL L2 QA transport failed (NO_VERDICT) "
+                                "[%s]: %s", project_id, l2_error["message"])
+                            l2_rep = Level2Report(
+                                decision="SKIPPED",
+                                reviewer_model=str(
+                                    (qa_config or {}).get("model") or "l2-qa"),
+                                findings=[],
+                                notes=(f"L2 QA 传输失败，未产生判定（NO_VERDICT，"
+                                       f"可重试/续复验）：{l2_error['message']}"),
+                            )
+                        else:
+                            logger.warning("QA-FINAL L2 QA failed [%s]: %s",
+                                           project_id, l2_error["message"])
+                            l2_rep = Level2Report(
+                                decision="FAIL",
+                                reviewer_model=str(
+                                    (qa_config or {}).get("model") or "l2-qa"),
+                                findings=[],
+                                notes=f"L2 QA 模型调用失败：{l2_error['message']}",
+                            )
+            finally:
+                git.remove_worktree(checkout)
+
+        l2_mock = str(l2_rep.reviewer_model or "").lower().startswith("mock") or "mock" in str(
+            l2_rep.reviewer_model or ""
+        ).lower()
+        verification_mode = "mock" if (is_mock or upstream_mock_groups or l2_mock) else "real"
+        blocking: List[str] = []
+        release_blockers: List[str] = []
+        notes: List[str] = []
+        if synthetic:
+            notes.append("synthetic_context: session/bundle 缺失，终检使用合成最小上下文")
+        if scoped_out_sys:
+            notes.append(
+                "qa_scope: 终检范围限于已合入总工程的 SYS，未合入 SYS 不在终检范围: "
+                + ",".join(scoped_out_sys))
+
+        def mark_mock_only(reason: str) -> None:
+            # Mock evidence only bars release in mock mode; mixed into a real
+            # run it blocks passed outright (legacy engine parity).
+            if is_mock:
+                release_blockers.append(reason)
+            else:
+                blocking.append(reason)
+
+        acceptance_evidence = self._acceptance_evidence(project_id, spec_version)
+        if acceptance_evidence and not acceptance_evidence["legacy_plan"] \
+                and not acceptance_evidence["acceptance_basis_valid"]:
+            blocking.append("acceptance_basis_mismatch")
+        elif acceptance_evidence and acceptance_evidence["legacy_plan"]:
+            notes.append("legacy_published_plan: 发布计划无 acceptance_basis，"
+                         "最终报告未绑定统一验收判据摘要")
+        if not l1_rep.passed:
+            blocking.append("l1_checks_failed")
+            failed = [r for r in l1_rep.check_records if r.result not in ("PASS",)]
+            print("[qa-final] l1_failed=" + str(
+                [(r.check_id, r.result, str(getattr(r, 'detail', ''))[:300],
+                  str(getattr(r, 'evidence', ''))[:500]) for r in failed])[:6000],
+                flush=True)
+        if release_gate_error:
+            blocking.append(release_gate_error["reason"])
+            blocking.append("qa_final_no_verdict")
+            notes.append(
+                "qa_final_no_verdict: 终检前置失败，L2 QA 未执行；"
+                f"release_gate_error={release_gate_error}")
+        if not bs_ok:
+            blocking.append("build_smoke_failed")
+        if l2_rep.decision != "PASS":
+            if release_gate_error:
+                pass  # F19: not executed != QA judged not-passed
+            elif l2_error and _tm().is_qa_transport_error(l2_error):
+                blocking.append("l2_qa_transport_failed")
+                blocking.append("qa_final_no_verdict")
+                notes.append(
+                    "qa_final_no_verdict: L2 QA 传输失败（断连/超时/限流/5xx），"
+                    "未产生判定；可重试/续复验，不打回生产者。")
+            else:
+                blocking.append("l2_qa_not_passed")
+        if is_mock:
+            release_blockers.append("mock_mode_not_release_eligible")
+            notes.append("mock_mode_debug_verification: passed 仅为单元测试/调试替身证据，不可发布（release_eligible=False）")
+            notes.append(
+                "accept_policy: mock 报告最多停在 AWAITING_TOTAL_ACCEPTANCE，accept_total 必须拒绝"
+                "（TOTAL_MOCK_NOT_RELEASABLE）；发布须真 API QA-FINAL 报告 passed 且 "
+                "verification_mode=real 且 release_eligible=True。"
+            )
+        if upstream_mock_groups:
+            mark_mock_only("upstream_mock_verification:" + ",".join(upstream_mock_groups[:4]))
+        if any(rec.result == "NOT_RUN" for rec in l1_rep.check_records):
+            blocking.append("l1_check_not_run")
+        if l1_rep.manual_required:
+            blocking.append(
+                "l1_manual_required:" + ",".join(str(x) for x in l1_rep.manual_required[:3])
+            )
+        replay_blocking, replay_notes = _tm().scenario_replay_outcomes(l1_rep.check_records)
+        notes.extend(replay_notes)
+        for reason in replay_blocking:
+            mark_mock_only(reason)
+        if bs_rec.result != "PASS" or bs_rec.run_mode != "REAL":
+            mark_mock_only(f"build_smoke_not_real:{bs_rec.result}/{bs_rec.run_mode}")
+        if l2_mock:
+            mark_mock_only("l2_qa_mock_reviewer")
+        if not reviewed_files:
+            blocking.append("l2_qa_reviewed_zero_files")
+        if deliverable_audit and not deliverable_audit.get("passed", True):
+            for err in deliverable_audit.get("errors") or ["deliverable_audit_failed"]:
+                # Frozen convention: real blocks passed; mock only release.
+                if verification_mode == "real":
+                    blocking.append(f"deliverable:{err}")
+                else:
+                    release_blockers.append(f"deliverable:{err}")
+        profile = sess.tech_profile
+        engine_selection = {
+            "engine_plugin_id": getattr(profile, "engine_plugin_id", None),
+            "source": getattr(profile, "engine_selection_source", None),
+            "reason": getattr(profile, "engine_selection_reason", None),
+            "valid": bool(
+                profile is not None
+                and getattr(profile, "engine_plugin_id", None)
+                and getattr(profile, "engine_selection_source", None)
+                not in (None, "", "auto_builtin_fallback", "legacy_default")
+                and (not deliverable_audit
+                     or deliverable_audit.get("checks", {}).get("engine_plugin_registered") is True)
+            ),
+        }
+        if not engine_selection["valid"]:
+            if verification_mode == "real":
+                blocking.append("engine_selection_not_traceable")
+            else:
+                release_blockers.append("engine_selection_not_traceable")
+
+        passed = bool(l1_rep.passed and bs_ok and l2_rep.decision == "PASS" and not blocking)
+        stale_reason: Optional[str] = None
+        try:
+            current_head = _tm().main_head(git)
+            current_tree = _tm().head_tree(git, current_head)
+            dirty = _tm().run_git(git, ["status", "--porcelain", "--untracked-files=all"])
+        except IntegrationError:
+            current_head, current_tree, dirty = None, None, "unknown"
+        if current_head != head_commit or current_tree != head_tree_value or dirty:
+            stale_reason = "main_changed_or_dirty_during_qa_final"
+            if "main_changed_or_dirty_during_qa_final" not in blocking:
+                blocking.append("main_changed_or_dirty_during_qa_final")
+            passed = False
+        release_blockers = list(dict.fromkeys([*blocking, *release_blockers]))
+        release_eligible = bool(passed and verification_mode == "real" and not release_blockers)
+        verdict_info = _tm().qa_final_verdict(
+            passed=passed, blocking_reasons=blocking,
+            release_gate_error=release_gate_error, l2_error=l2_error)
+        if verdict_info["verdict"] == QA_VERDICT_NO_VERDICT:
+            # NO_VERDICT never releases and never counts as QA rejection.
+            release_eligible = False
+
+        report = QaFinalReport(
+            project_id=project_id,
+            spec_version=spec_version,
+            head_commit=head_commit,
+            head_tree=head_tree_value,
+            passed=passed,
+            release_eligible=release_eligible,
+            blocking_reasons=blocking,
+            release_blockers=release_blockers,
+            verification_notes=notes,
+            verification_mode=verification_mode,  # type: ignore[arg-type]
+            rework_generation=rework_generation,
+            upstream_mock_groups=upstream_mock_groups,
+            stale_reason=stale_reason,
+            verified_at=_tm().utc_now_iso(),
+            l1_report=l1_rep.model_dump(mode="json"),
+            build_smoke=bs_rec.model_dump(mode="json"),
+            build_smoke_log_path=bs_log,
+            l2_report=l2_rep.model_dump(mode="json"),
+            l2_reviewed_files_count=len(reviewed_files),
+            deliverable_audit=deliverable_audit,
+            engine_selection=engine_selection,
+            triggered_by=triggered_by,
+            synthetic_context=synthetic,
+            scoped_out_sys_tasks=scoped_out_sys,
+            release_evidence=release_evidence,
+            release_gate_error=release_gate_error,
+            # F19/P0-4 three-state verdict (extra fields, backward
+            # compatible: passed/blocking_reasons keep legacy meaning).
+            verdict=verdict_info["verdict"],
+            verdict_reason=verdict_info["verdict_reason"],
+            retryable=verdict_info["retryable"],
+            l2_qa_executed=verdict_info["l2_qa_executed"],
+            acceptance_evidence=acceptance_evidence,
+            acceptance_basis_sha256=(acceptance_evidence or {}).get("acceptance_basis_sha256"),
+            plan_sha256=(acceptance_evidence or {}).get("plan_sha256"),
+            check_config_sha256=(acceptance_evidence or {}).get("check_config_sha256"),
+            **({"check_version": acceptance_evidence["check_version"]}
+               if acceptance_evidence and acceptance_evidence.get("check_version") else {}),
+            **({"l2_error": l2_error} if l2_error else {}),
+        )
+        if passed:
+            next_state = TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value
+            self.store.update_integration(
+                project_id, spec_version,
+                qa_final_report=report.model_dump(mode="json"),
+                state=next_state,
+                head_commit=head_commit, head_tree=head_tree_value,
+            )
+        elif verdict_info["verdict"] == QA_VERDICT_NO_VERDICT:
+            # NO_VERDICT: QA produced no judgement, so producers are not
+            # bounced and completion is retained -- run_qa_final can be
+            # re-run directly (续复验) once prerequisites/transport heal.
+            # The report still binds head+generation, so accept_total
+            # cannot use it (passed=False, state != AWAITING).
+            next_state = TotalIntegrationState.COLLECTING.value
+            self.store.update_integration(
+                project_id, spec_version,
+                qa_final_report=report.model_dump(mode="json"),
+                state=next_state,
+                head_commit=head_commit, head_tree=head_tree_value,
+            )
+        else:
+            # Back to COLLECTING for rework; completion cleared so a revised
+            # package set must re-complete (manifest auto re-triggers on merge,
+            # declared mode needs a fresh declare_complete).
+            next_state = TotalIntegrationState.COLLECTING.value
+            self.store.update_integration(
+                project_id, spec_version,
+                qa_final_report=report.model_dump(mode="json"),
+                completion=None,
+                state=next_state,
+                head_commit=head_commit, head_tree=head_tree_value,
+            )
+        self._emit(
+            project_id, spec_version, EVENT_QA_FINAL_COMPLETED,
+            {"passed": passed, "release_eligible": release_eligible,
+             "verdict": verdict_info["verdict"],
+             "verdict_reason": verdict_info["verdict_reason"],
+             "retryable": verdict_info["retryable"],
+             "l2_qa_executed": verdict_info["l2_qa_executed"],
+             "release_gate_error": release_gate_error,
+             "l2_error": l2_error,
+             "verification_mode": verification_mode, "head_commit": head_commit,
+             "blocking_reasons": blocking, "release_blockers": release_blockers,
+             "state": next_state,
+             "triggered_by": triggered_by},
+        )
+        return report
+
+    def _build_final_delivery(
+        self, project_id: str, spec_version: str, *, release_tag: Optional[str] = None
+    ) -> FinalDelivery:
+        row = self.store.get_integration(project_id, spec_version) or {}
+        head_commit, head_tree_value = self._sync_head(project_id, spec_version)
+        manifest: Dict[str, Any] = {}
+        manifest_path = self.repo_path(project_id, spec_version) / TOTAL_MANIFEST_FILENAME
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                manifest = {}
+        report = None
+        if isinstance(row.get("qa_final_report"), dict):
+            try:
+                report = QaFinalReport.model_validate(row["qa_final_report"])
+            except Exception:
+                report = None
+        receipts = []
+        for pkg in self.store.list_packages(project_id, spec_version):
+            if pkg["status"] not in (
+                TotalPackageStatus.MERGED.value, TotalPackageStatus.DIRTY.value
+            ):
+                continue
+            receipt = pkg.get("receipt") or {}
+            independent = receipt.get("release_receipt") or {}
+            receipts.append(
+                PackageReceiptIndexEntry(
+                    group_id=pkg["group_id"],
+                    package_sha256=pkg["package_sha256"],
+                    candidate_id=pkg.get("candidate_id"),
+                    status=TotalPackageStatus(pkg["status"]),
+                    candidate_commit=pkg.get("candidate_commit"),
+                    verification_mode=receipt.get("verification_mode"),
+                    merged_at=receipt.get("merged_at"),
+                    **({"release_receipt_sha256": independent["receipt_sha256"],
+                        "release_receipt_origin": independent["origin"]} if independent else {}),
+                )
+            )
+        commits = {(entry.group_id, entry.package_sha256): entry.candidate_commit
+                   for entry in receipts}
+        for package in manifest.get("packages") or []:
+            commit = commits.get((package.get("group_id"), package.get("package_sha256")))
+            if commit:
+                package["candidate_commit"] = commit
+        tree_archive_ref: Optional[str] = None
+        tree_archive_sha256: Optional[str] = None
+        if self.blob_store is not None and head_commit:
+            repo_dir = self.repo_path(project_id, spec_version)
+            if (repo_dir / ".git").exists():
+                try:
+                    tree_archive_ref, tree_archive_sha256 = _tm().pack_tree_archive(
+                        repo_dir, head_commit, self.blob_store
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "pack_tree_archive failed (%s/%s): %s", project_id, spec_version, exc
+                    )
+        return FinalDelivery(
+            project_id=project_id,
+            spec_version=spec_version,
+            repo_path=str(self.repo_path(project_id, spec_version)),
+            head_commit=head_commit,
+            head_tree=head_tree_value,
+            manifest=manifest if isinstance(manifest, dict) else {},
+            qa_final_report=report,
+            package_receipts=receipts,
+            release_tag=release_tag,
+            tree_archive_ref=tree_archive_ref,
+            tree_archive_sha256=tree_archive_sha256,
+        )
+
+    def final_delivery(self, project_id: str, spec_version: str) -> Optional[FinalDelivery]:
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        with self._lock_for(project_id, spec_version):
+            row = self.store.get_integration(project_id, spec_version)
+            if not row:
+                return None
+            if row.get("state") == TotalIntegrationState.RELEASED.value and isinstance(
+                row.get("final_delivery"), dict
+            ):
+                try:
+                    return FinalDelivery.model_validate(row["final_delivery"])
+                except Exception as exc:
+                    logger.warning("Failed to validate persisted FinalDelivery [project=%s]: %s", project_id, exc)
+            if row.get("state") == TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value:
+                return self._build_final_delivery(project_id, spec_version)
+            return None
+
+    def accept_total(
+        self, project_id: str, spec_version: str, *,
+        approved_by: str, audit_id: Optional[str] = None,
+    ) -> FinalDelivery:
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        with self._lock_for(project_id, spec_version):
+            row = self._ensure_integration(project_id, spec_version)
+            if row.get("state") == TotalIntegrationState.RELEASED.value:
+                stored = self.final_delivery(project_id, spec_version)
+                if stored is not None:
+                    return stored
+            if row.get("state") != TotalIntegrationState.AWAITING_TOTAL_ACCEPTANCE.value:
+                raise IntegrationError(
+                    ERR_TOTAL_STATE_CONFLICT,
+                    "总工程不在待总验收状态（须先 QA-FINAL 通过）。",
+                    {"state": row.get("state")},
+                )
+            report_data = row.get("qa_final_report")
+            report = None
+            if isinstance(report_data, dict):
+                try:
+                    report = QaFinalReport.model_validate(report_data)
+                except Exception:
+                    report = None
+            head_commit, _tree = self._sync_head(project_id, spec_version)
+            if report is None or not report.passed or report.head_commit != head_commit:
+                raise IntegrationError(
+                    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                    "QA-FINAL 报告未通过或未绑定当前 head，不能总验收。",
+                    {"report_head": report.head_commit if report else None,
+                     "head_commit": head_commit,
+                     "passed": report.passed if report else None},
+                )
+            generation = self._rework_generation(row)
+            completion = row.get("completion") or {}
+            if (report.rework_generation != generation
+                    or int(completion.get("rework_generation") or 0) != generation):
+                # Rework after QA-FINAL invalidates the old acceptance even
+                # when the Git head never moved (fix412 item 6).
+                raise IntegrationError(
+                    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                    "QA-FINAL 报告属于返工前的旧世代，不能总验收；"
+                    "须在新世代重新完成并重跑 QA-FINAL。",
+                    {"reason": "rework_generation_mismatch",
+                     "report_rework_generation": report.rework_generation,
+                     "completion_rework_generation": completion.get("rework_generation"),
+                     "rework_generation": generation,
+                     "head_commit": head_commit},
+                )
+            if report.verification_mode != "real" or report.upstream_mock_groups:
+                # Mock evidence is a unit-test/debug double only: it parks at
+                # AWAITING_TOTAL_ACCEPTANCE and can never RELEASE or tag.
+                raise IntegrationError(
+                    ERR_TOTAL_MOCK_NOT_RELEASABLE,
+                    "mock QA-FINAL 证据不可发布，不能总验收；"
+                    "须配置真实 total_qa 并以真 API 重跑 QA-FINAL"
+                    "（verification_mode=real 且 release_eligible=True）后再 accept。",
+                    {"verification_mode": report.verification_mode,
+                     "release_eligible": report.release_eligible,
+                     "release_blockers": report.release_blockers,
+                     "upstream_mock_groups": report.upstream_mock_groups,
+                     "state": row.get("state"), "head_commit": head_commit},
+                )
+            if not report.release_eligible or report.release_blockers:
+                raise IntegrationError(
+                    ERR_TOTAL_QA_FINAL_NOT_PASSED,
+                    "真实模式 QA-FINAL 报告不可发布（release_eligible=False），不能总验收。",
+                    {"release_blockers": report.release_blockers,
+                     "verification_mode": report.verification_mode,
+                     "release_eligible": report.release_eligible},
+                )
+            tag = release_tag_for(spec_version)
+            git = self._git(project_id, spec_version)
+            if _tm().clean_head(git) != head_commit or _tm().head_tree(git, head_commit) != report.head_tree:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布树已变化，必须重新终检。")
+            evidence = (report.model_extra or {}).get("release_evidence") or {}
+            if self.check_config_provider is not None:
+                sess, bund, synthetic = self._qa_context(project_id, spec_version, None, None)
+                self._frozen_scenarios(project_id, spec_version, sess, bund, synthetic)
+            contract, gate = self._release_gate(project_id, spec_version, git, head_commit,
+                                                engine=evidence.get("engine"))
+            try:
+                _tm().verify_entry_evidence(contract, evidence, gate, head_commit, report.head_tree)
+            except Exception:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "缺少当前发布树的真实入口通过证据。",
+                                       {"reason": "real_entry_evidence_missing_or_stale"})
+            if getattr(report, "acceptance_basis_sha256", None) != gate["acceptance_basis_sha256"]:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "终检报告的验收依据已变化。")
+            # Never move an existing release tag: same target is a no-op,
+            # a different target is a conflict for a human to resolve.
+            ok, existing = git._run_git(["rev-parse", "-q", "--verify", f"refs/tags/{tag}^{{commit}}"])
+            existing = existing.strip() if ok else ""
+            if existing and head_commit and existing != head_commit:
+                raise IntegrationError(
+                    ERR_TOTAL_STATE_CONFLICT,
+                    f"release tag {tag} 已存在且指向 {existing[:12]}，拒绝移动到 {head_commit[:12]}。",
+                    {"release_tag": tag, "tag_commit": existing, "head_commit": head_commit},
+                )
+            delivery = self._build_final_delivery(
+                project_id, spec_version, release_tag=tag
+            )
+            delivery_data = delivery.model_dump(mode="json")
+            delivery_data["accepted_by"] = approved_by
+            delivery_data["audit_id"] = audit_id
+            delivery_data["accepted_at"] = _tm().utc_now_iso()
+            delivery_data["release_receipt"] = {
+                "plan_sha256": getattr(report, "plan_sha256", None),
+                "acceptance_basis_sha256": getattr(report, "acceptance_basis_sha256", None),
+                "rework_generation": generation,
+                "head_commit": head_commit,
+                "head_tree": report.head_tree,
+                "release_tag": tag,
+                "qa_final_sha256": stable_json_sha256(report.model_dump(mode="json")),
+            }
+            if delivery.head_commit != head_commit or delivery.head_tree != report.head_tree:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "发布记录与终检树不一致。")
+            if self._release_contract(project_id, spec_version).identity != contract.identity:
+                raise IntegrationError(ERR_TOTAL_QA_FINAL_NOT_PASSED, "运营审批已变化，须重新终检。")
+            if not existing:
+                _tm().create_verified_tag(git, tag, head_commit)
+            self.store.update_integration(
+                project_id, spec_version,
+                state=TotalIntegrationState.RELEASED.value,
+                final_delivery=delivery_data,
+            )
+            self._emit(
+                project_id, spec_version, EVENT_TOTAL_ACCEPTED,
+                {"approved_by": approved_by, "audit_id": audit_id, "release_tag": tag,
+                 "head_commit": head_commit,
+                 "verification_mode": report.verification_mode,
+                 "release_eligible": report.release_eligible},
+            )
+            return FinalDelivery.model_validate(delivery_data)
+
+    def reject_total(
+        self, project_id: str, spec_version: str, *,
+        rejected_by: str, reason: str = "", audit_id: Optional[str] = None,
+    ) -> IntegrationSnapshot:
+        _validate_id(project_id, "project_id")
+        _validate_id(spec_version, "spec_version")
+        with self._lock_for(project_id, spec_version):
+            row = self._ensure_integration(project_id, spec_version)
+            if row.get("state") == TotalIntegrationState.RELEASED.value:
+                raise IntegrationError(
+                    ERR_TOTAL_STATE_CONFLICT,
+                    "总工程已 RELEASED，不能打回（改版请走新 spec_version）。", {},
+                )
+            generation = self._rework_generation(row) + 1
+            # F19: retain the QA-FINAL report as an audit snapshot instead
+            # of clearing it -- the failure root cause (incl.
+            # release_gate_error / entry detail) must stay queryable after
+            # reject.  Safety: state=REWORK + completion cleared + the
+            # report's older rework_generation mean accept_total and
+            # run_qa_final cannot reuse it; snapshot marks it stale.
+            qa_snapshot = row.get("qa_final_report") \
+                if isinstance(row.get("qa_final_report"), dict) else None
+            self.store.update_integration(
+                project_id, spec_version,
+                completion=None, final_delivery=None,
+                rework_generation=generation,
+                state=TotalIntegrationState.REWORK.value,
+            )
+            self._emit(
+                project_id, spec_version, EVENT_TOTAL_REJECTED,
+                {"rejected_by": rejected_by, "reason": reason, "audit_id": audit_id,
+                 "rework_generation": generation,
+                 "qa_final_report_retained": qa_snapshot is not None,
+                 "qa_final_verdict": (qa_snapshot or {}).get("verdict"),
+                 "qa_final_blocking_reasons":
+                     (qa_snapshot or {}).get("blocking_reasons"),
+                 "release_gate_error": (qa_snapshot or {}).get("release_gate_error"),
+                 "qa_final_report_sha256": (
+                     stable_json_sha256(qa_snapshot) if qa_snapshot else None)},
+            )
+            return self._snapshot(project_id, spec_version)
+

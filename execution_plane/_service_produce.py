@@ -1,0 +1,930 @@
+"""Live/mock production, heterogeneous AI review, R-03 bounded repair rounds, and AI failure/heartbeat mixin."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import logging
+import re
+import time
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from se_contracts.context import BOOTSTRAP_SKELETON_REVIEW_SCOPE
+from se_contracts.hashing import canonical_file_bytes, compute_file_sha256, stable_json_sha256
+from se_contracts.schemas import ArtifactFile, ArtifactManifest, OrchestratorError, TaskKind
+from se_contracts.write_scope import is_path_allowed
+
+from .ai import NOTE_MAX_CHARS, Calls, RepairPatchRejected
+from .integ_runtime import (
+    collect_reference as _collect_integ_reference,
+    enrich_context as _enrich_integ_context,
+    integ_params as _integ_params,
+    is_integ_task,
+    produce_rules_for as _integ_produce_rules,
+    review_note_for as _integ_review_note,
+    scope_override_for as _integ_scope_override,
+    static_violations as _integ_static_violations,
+    system_declarations_for as _integ_system_declarations,
+    write_scope_for as _integ_write_scope,
+)
+from .repair import REPAIR_INSTRUCTIONS, STOP_REASON_TEXT, calls_count
+from .rework import VERDICT_NO_VERDICT, VERDICT_REJECT
+from ._service_helpers import (
+    _check_audit_summary,
+    _check_failure_reason,
+    _feedback_list,
+    _repair_input_file,
+    require,
+)
+from ._service_prompts import (
+    ART_PRODUCTION_PROMPT,
+    BOOTSTRAP_REVIEW_INSTRUCTIONS,
+    BOOTSTRAP_TECH_PRODUCE_RULES,
+    GODOT_SYS_PRODUCE_RULES,
+    GODOT_SYS_REVIEW_RULES,
+    GODOT_TECH_PRODUCE_RULES,
+    REVIEW_INSTRUCTIONS,
+    SYS_PRODUCE_RULES,
+    SYS_REVIEW_RULES,
+    _svc,
+)
+
+logger = logging.getLogger("execution_plane.service")
+
+
+class _ServiceProduceMixin:
+    """Task production, AI review, R-03 bounded repair rounds, failure persistence, and claim heartbeat."""
+
+    def _produce(self, session, bundle, group, item, budget, *, agent=None, reviewer=None, calls=None, review_lock=None):
+        version = len(item["versions"]) + 1
+        initial_call_count = calls_count(calls)
+        producer = agent.id if agent else "deterministic_mock"
+        producer_model_used = ""
+        producer_served_model = ""
+        producer_fallback_used = False
+        declared_bases = {}
+        live_producer = agent is not None and agent.adapter != "mock"
+        # bootstrap/tech 身份：只有 TECH 工种走骨架审校口径，SYS 等全量审不变。
+        is_bootstrap_tech = False
+        is_integ_runtime = False
+        is_godot_sys = False
+        sys_inputs = None
+        input_normalizations = []
+        sys_prompt = ""
+        prev_fb = []
+        with TemporaryDirectory(prefix="se-exec-") as directory:
+            root = Path(directory)
+            if item.get("derived"):
+                source = group["items"][item["source_task_id"]]["versions"][-1]
+                references = [{"path": f["path"], "sha256": f["sha256"]} for f in source["files"]]
+                payload = {"source_task_id": item["source_task_id"], "source_version": source["version"],
+                           "source_sha256": source["sha256"], "references": references}
+                ctx = {"task_id": item["task_id"], "acceptance_criteria": item["acceptance_criteria"],
+                       "source": payload, "previous_feedback": _feedback_list(item.get("feedback"))}
+                landing = ({"implementation_notes": calls.note(calls.call(
+                    agent, '编写运行时索引接入说明。返回 {"summary":"..."}，仅使用给定文件与摘要。', ctx
+                ).get("summary"))} if live_producer else {})
+                path = f'{item["write_scope"][0]}index.json'
+                file = root / path
+                file.parent.mkdir(parents=True)
+                file.write_text(json.dumps({**payload, **landing}, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+                declared = {path: compute_file_sha256(file)}
+                checks = []
+            else:
+                task = session.tasks[item["source_task_id"]]
+                is_bootstrap_tech = task.kind == TaskKind.TECH
+                is_integ_runtime = is_integ_task(task.task_id)
+                if is_integ_runtime:
+                    # L1 写域检查用 task.writable_paths：按引擎覆盖，
+                    # 否则 Godot 联调文件会被 HTML 写域误杀。
+                    task = task.model_copy(update={"writable_paths": _integ_write_scope(
+                        getattr(session.tech_profile, "engine_plugin_id", None))})
+                published = None
+                if self.integration_owner == "execution":
+                    plan = self.release_plan(session.project_id, session.spec_version) or {}
+                    published = plan.get("published_plan")
+                authored = _svc()._stage_sys_scenarios(session, bundle, task, root, published_plan=published)
+                scenarios = [scenario.model_dump(mode="json") for scenario in authored]
+                ctx = _svc().pack_task_context(session, bundle, task, scenario_payloads=scenarios,
+                                        published_plan=published)
+                if is_integ_runtime:
+                    _enrich_integ_context(ctx, session, bundle)
+                    # 联调生产者必须对齐总工程 head 现有接口：注入只读摘录。
+                    merger = self._get_total_merger()
+                    repo = head = None
+                    if merger is not None:
+                        try:
+                            repo = merger.repo_path(session.project_id, session.spec_version)
+                            head = merger.head_commit(session.project_id, session.spec_version)
+                        except Exception:  # 参考摘录缺失不阻断生产（提示有通用口径）
+                            repo = head = None
+                    ctx["integ_reference"] = _collect_integ_reference(
+                        repo, head,
+                        engine=getattr(session.tech_profile, "engine_plugin_id", None))
+                is_godot_sys = (task.kind == TaskKind.SYS and not is_integ_runtime
+                                and getattr(session.tech_profile, "engine_plugin_id", None) == "godot4-2d")
+                prev_fb = _feedback_list(item.get("feedback"))
+                if item.get("versions"):
+                    last_checks = item["versions"][-1].get("checks") or []
+                    for chk in last_checks:
+                        if chk.get("result") == "FAIL":
+                            detail_msg = _check_failure_reason(chk)
+                            prev_fb.append({"source": chk.get("check_id", "CHECK"), "reason": detail_msg})
+                if task.kind == TaskKind.SYS and not is_integ_runtime:
+                    sys_inputs = _svc()._sys_input_ids(ctx)
+                    sys_prompt = _svc()._sys_input_prompt(ctx)
+                    # 总合流直接退回时，订单 reason 只有摘要，原文保存在拒收回执。
+                    rejection = group.get("last_total_rejection") or {}
+                    for tid, finding in _svc()._sys_qa_findings(rejection.get("failure")):
+                        if tid in (item["task_id"], item["source_task_id"]) and not any(
+                            finding in msg for msg in prev_fb if isinstance(msg, str)
+                        ):
+                            prev_fb.append(finding)
+                    if prev_fb:
+                        sys_prompt += "\n逐条修复 previous_feedback 中的 QA finding 和失败检查，按需求复核。\n"
+                ctx.update(attempt=version, injected_faults=[], previous_feedback=prev_fb)
+                if is_integ_runtime:
+                    # 旧授权可能带 HTML 写域：生产前按引擎刷新联调写域。
+                    item["write_scope"] = _integ_write_scope(
+                        getattr(session.tech_profile, "engine_plugin_id", None))
+                ctx["writable_paths"] = item["write_scope"]
+                ctx["runtime_limits"]["per_attempt_call_cap"] = budget["per_attempt_call_cap"]
+                item_guidance = _feedback_list(item.get("guidance_notes"))
+                if item_guidance:
+                    merged_guidance = _feedback_list(ctx.get("guidance_notes"))
+                    for note in item_guidance:
+                        if note not in merged_guidance:
+                            merged_guidance.append(note)
+                    ctx["guidance_notes"] = merged_guidance
+                if group.get("v6"):
+                    ctx["v6_directives"] = {
+                        key: copy.deepcopy(group["v6"].get(key))
+                        for key in ("architecture_directive", "quality_directives",
+                                    "delivery_directive", "capabilities")
+                        if group["v6"].get(key) is not None
+                    }
+                if live_producer:
+                    merger = self._get_total_merger()
+                    if merger is not None and hasattr(merger, "write_scope_base"):
+                        ctx["total_write_scope_base_sha256"] = merger.write_scope_base(
+                            session.project_id, session.spec_version, item["write_scope"])
+                    ctx["approved_dependencies"] = [{"task_id": dep, "files": [
+                        _svc().artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
+                        for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
+                    is_godot_tech = (
+                        is_bootstrap_tech and ctx["output_contract"].get("engine_plugin_id") == "godot4-2d"
+                    )
+                    replay_rules = ""
+                    if task.kind == TaskKind.TECH:
+                        # 骨架口径：TECH 只搭骨架，不下发 SYS 全量业务硬要求。
+                        replay_rules = (
+                            GODOT_TECH_PRODUCE_RULES
+                            if is_godot_tech
+                            else BOOTSTRAP_TECH_PRODUCE_RULES
+                        )
+                    elif is_integ_runtime:
+                        # 联调口径：接运行时而非再写 SYS，SYS 全量业务硬要求不下发。
+                        replay_rules = _integ_produce_rules(_integ_params(session, bundle))
+                    elif is_godot_sys:
+                        replay_rules = GODOT_SYS_PRODUCE_RULES
+                    elif task.kind == TaskKind.SYS:
+                        replay_rules = SYS_PRODUCE_RULES
+                    if (item.get("claim") or {}).get("strategy") == "rebuild_sys":
+                        replay_rules += (
+                            "常规返工已耗尽。本轮从空规则表重新推导，先按输入和 mode 分组，"
+                            "逐动作列出状态前后值及事件，再合并通用规则。逐场景检查缺省字段、"
+                            "同动作多规则串联和边界值。只提交重建后的文件，不输出推导过程。"
+                        )
+                    # 写域优先于通用硬性要求：写域为窄目录时，通用要求里
+                    # package.json/replay_harness/其它系统等域外文件一律不产出，
+                    # 否则模型照通用要求写必被写域护栏整批拒绝（SYS-001 实证）。
+                    scope_override = (_integ_scope_override(
+                        getattr(session.tech_profile, "engine_plugin_id", None))
+                        if is_integ_runtime else "")
+                    _scope = [str(p) for p in (item.get("write_scope") or [])]
+                    if not is_integ_runtime and _scope and all(p.rstrip("/") != "game" for p in _scope):
+                        scope_override = (
+                            "【写域覆盖规则，优先级最高，与上文冲突时以本条为准】"
+                            f"本任务授权写域仅为：{'、'.join(_scope)}。"
+                            "返回的每个 files[].path 必须位于上述写域内；"
+                            "上文提到的 game/package.json、game/src/replay_harness.*、"
+                            "game/data/save_schema.yaml、其它系统的 *_system.json、"
+                            "scripts/ 脚本等写域外文件一律不要产出（那些由骨架/其它任务负责，"
+                            "写了会被写域护栏整批拒绝）。本任务只需在写域内产出本系统声明文件"
+                            "（如 *_system.json：states/events/inputs 声明齐全，transitions 逐条"
+                            "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
+                            "及写域内测试文件。"
+                        )
+                    result = calls.call(agent,
+                        '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
+                        '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
+                        '对于 index.yaml，可以在 content 中使用等价的 JSON 对象文本，避免文本引号破坏 YAML；'
+                        '叙事台词必须严格遵守单句字数上限（如 ≤60 字，务必将每条 text 精炼在 35 字以内）。'
+                        '不要写场景验收文件或以模拟证明替代实际产物。'
+                        + ("" if is_bootstrap_tech else _svc().contract_acceptance_prompt(ctx))
+                        + replay_rules
+                        # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
+                        # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
+                        + sys_prompt
+                        + _svc().scenario_prompt_section(ctx.get("scenarios_readonly"))
+                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech)
+                        + scope_override
+                        + (ART_PRODUCTION_PROMPT if task.kind == TaskKind.ART else "")
+                        + _svc()._audio_prompt(ctx)
+                        + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
+                           "total_write_scope_base_sha256 读取的 base_sha256。"
+                           if ctx.get("total_write_scope_base_sha256") else ""), ctx)
+                    if is_godot_tech:
+                        _svc()._add_godot_metadata(result, ctx, session.project_id)
+                    if sys_inputs is not None:
+                        input_normalizations.extend(_svc()._normalize_sys_inputs(
+                            result.get("files"), task.req_id, sys_inputs, 0, session))
+                    manifest = _svc().materialize(result, ctx, root)
+                    for entry in result.get("files") or []:
+                        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                            base_sha = entry.get("base_sha256")
+                            if base_sha is not None:
+                                require(isinstance(base_sha, str) and re.fullmatch(r"[0-9a-f]{64}", base_sha),
+                                        "覆盖产物的 base_sha256 必须为 64 位十六进制 SHA-256。")
+                                declared_bases[entry["path"]] = base_sha
+                    scope_base = ctx.get("total_write_scope_base_sha256")
+                    if isinstance(scope_base, dict):
+                        normalized_base = {
+                            str(p).replace("\\", "/").lstrip("./"): str(h)
+                            for p, h in scope_base.items()
+                            if isinstance(p, str) and isinstance(h, str)
+                        }
+                        # 覆盖总工程已有文件时，base_sha256 是集成基的客观事实。
+                        # 模型漏写该字段时由编排器按写域基线哈希补齐，避免产物明明基于
+                        # 该文件却因 declared=None 被合流发布证据门误判为共享路径冲突。
+                        for entry in manifest.files:
+                            path = str(entry.path)
+                            if path in normalized_base and path not in declared_bases:
+                                declared_bases[path] = normalized_base[path]
+                        for entry in result.get("files") or []:
+                            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                                norm = str(entry["path"]).replace("\\", "/").lstrip("./")
+                                if norm in normalized_base and norm not in declared_bases:
+                                    declared_bases[norm] = normalized_base[norm]
+                    producer_model_used = getattr(calls, "last_model_used", "") or agent.model
+                    producer_served_model = getattr(calls, "last_served_model", "") or ""
+                    producer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
+                else:
+                    result = _svc().MockWorker(task.role).run(ctx, root, 30)
+                    require(result.ok and result.manifest is not None, "模拟 Worker 未生成有效的产物清单。")
+                    manifest = result.manifest
+                    producer_model_used = ""
+                    producer_served_model = ""
+                # Check the actual materialized file, including MockWorker and
+                # dual content/base64 responses where materialize chose one.
+                if sys_inputs is not None and task.req_id:
+                    slug = task.req_id.lower()
+                    for entry in manifest.files:
+                        if entry.path != f"game/src/systems/{slug}/{slug}_system.json":
+                            continue
+                        target = root / entry.path
+                        raw = canonical_file_bytes(target)
+                        require(hashlib.sha256(raw).hexdigest() == entry.sha256, "SYS 文件摘要不符。")
+                        raw, changes = _svc()._normalize_sys_bytes(entry.path, raw, task.req_id, sys_inputs, 0, session)
+                        if changes:
+                            target.write_bytes(raw)
+                            entry.sha256 = compute_file_sha256(target)
+                            input_normalizations.extend(changes)
+                declared = {entry.path: entry.sha256 for entry in manifest.files}
+                # 真实链路必须按真实口径做 L1（含外部 scenario harness）；只有 Mock 生产者
+                # 才允许走 mock 解释分支。此前这里漏传导致 live 生产误入 mock 分支，
+                # 模型把 inputs 写成对象数组时在 `set(...)` 处抛 TypeError（real-e2e 证据 346）。
+                if live_producer:
+                    _svc().stage_l1_replay_harness(session, task, root)
+                report = _svc().run_level1_checks_guarded(
+                    session,
+                    bundle,
+                    task,
+                    manifest,
+                    root,
+                    list(declared),
+                    is_mock_mode=not live_producer,
+                    published_plan=published,
+                )
+                checks = [{
+                    "check_id": f"{task.kind.value}.L1.v1",
+                    "result": "PASS" if report.passed and not report.manual_required else "FAIL",
+                    "detail": "共享编排 L1 确定性检查",
+                    "evidence": report.model_dump(mode="json"),
+                }]
+            files = []
+            for path, sha in declared.items():
+                require(is_path_allowed(path, item["write_scope"]), "Worker 产物超出子项写域。")
+                raw = canonical_file_bytes(root / path)
+                require(hashlib.sha256(raw).hexdigest() == sha, "Worker 产物与声明哈希不匹配。")
+                files.append(_svc().artifact_file(path, sha, raw))
+            require(bool(files), "产物清单不能为空。")
+        bindings = []
+        if item.get("derived"):
+            bindings.append(payload)
+            checks.append({"check_id": "SYS.LANDING.REF.v1", "result": "PASS",
+                           "detail": "已生成指向当前已批内容的运行时索引", "evidence": payload})
+        checks.append({"check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
+                       "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in files]})
+        if is_integ_runtime:
+            # 联调确定性静态门：必备入口文件、无骨架残留、index 引用、写域。
+            # 声明加载只要求总工程真实存在的声明（existing_paths），不存在
+            # 的 SYS 声明豁免并以 warnings 留痕，不静默。
+            static_warnings = []
+            violations = _integ_static_violations(
+                files,
+                system_declarations=_integ_system_declarations(session, bundle),
+                engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                existing_paths=self._integ_existing_declaration_paths(session),
+                existing_declaration_texts=self._integ_existing_declaration_texts(session),
+                warnings=static_warnings,
+            )
+            checks.append({
+                "check_id": "INTEG.RUNTIME.STATIC.v1",
+                "result": "FAIL" if violations else "PASS",
+                "detail": "；".join(violations) if violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）"
+                + ("；告警：" + "；".join(static_warnings) if static_warnings else ""),
+                "evidence": {"violations": violations, "warnings": static_warnings},
+            })
+        # R-03：初始审查只跑一次；质量失败且显式启用受限修复策略时，在同一次
+        # _produce、同一任务上下文内进入“受限修复回合”：只授权失败定位到的文件。
+        live_reviewer = reviewer is None or reviewer.adapter != "mock"
+        live_review_calls = 0
+        initial_live_review_calls = 0
+        repair_calls = 0
+        reviewer_model_used = ""
+        reviewer_fallback_used = False
+
+        def _run_review(cur_files, cur_declared, cur_checks):
+            """在给定候选文件上运行一次异构验收；把 AI.REVIEW.v1 追加进 cur_checks。"""
+            nonlocal live_review_calls, reviewer_model_used, reviewer_fallback_used
+            excerpts = _svc().review_text_excerpts(
+                cur_files,
+                per_file_limit=self.review_excerpt_limit,
+                total_budget=self.review_total_budget,
+            )
+            review_task = {k: v for k, v in ctx.items() if k != "previous_feedback"}
+            if is_integ_runtime and isinstance(review_task.get("integ_reference"), dict):
+                # 联调审校只核产物与 AC：总工程参考摘录是给生产者对齐接口
+                # 用的，整份再注入审校纯属重复上下文（曾与生产侧同为数万
+                # 字符），审校侧只留文件清单。
+                ref = review_task["integ_reference"]
+                review_task["integ_reference"] = {
+                    "source": ref.get("source"),
+                    "head_commit": ref.get("head_commit"),
+                    "note": "审校侧省略参考摘录正文，只核产物/AC/写域。",
+                    "files": [{"path": f.get("path")} for f in ref.get("files") or []
+                              if isinstance(f, dict)],
+                }
+            if is_bootstrap_tech:
+                # 骨架口径：剥掉 requirement 里的 SYS 业务规则注入，审校只看骨架面。
+                review_task = _svc().skeleton_review_context(review_task)
+            review_input = {"task": review_task, "artifact_sha256": stable_json_sha256(cur_declared),
+                            "files": [{
+                                "path": f["path"],
+                                "sha256": f["sha256"],
+                                "text_excerpt": ex["text_excerpt"],
+                                "text_chars": ex["text_chars"],
+                                "binary": ex["binary"],
+                                "binary_bytes": f.get("bytes"),
+                                **({"text_truncated": True, "truncated": True, "excerpt_limit": ex["excerpt_limit"]}
+                                   if ex["text_truncated"] or f.get("text_truncated") else {}),
+                            } for f, ex in zip(cur_files, excerpts)],
+                            "checks": [{"check_id": c["check_id"], "result": c["result"]} for c in cur_checks]}
+            if reviewer.adapter == "mock":
+                review = {"passed": all(check["result"] == "PASS" for check in cur_checks), "reason": "Mock 验收依据确定性检查结果。"}
+                reviewer_model_used = reviewer.model
+                reviewer_fallback_used = False
+            else:
+                with review_lock:
+                    review = calls.call(
+                        reviewer,
+                        (BOOTSTRAP_REVIEW_INSTRUCTIONS if is_bootstrap_tech
+                         else REVIEW_INSTRUCTIONS + _integ_review_note(
+                             _integ_params(session, bundle)) if is_integ_runtime
+                         else REVIEW_INSTRUCTIONS + GODOT_SYS_REVIEW_RULES if is_godot_sys
+                         else REVIEW_INSTRUCTIONS + SYS_REVIEW_RULES if (
+                             not item.get("derived") and task.kind == TaskKind.SYS
+                         )
+                         else REVIEW_INSTRUCTIONS)
+                        # 审校同步可见同一批验收回放场景原文（无场景为空串，提示不变）。
+                        + (_svc().contract_acceptance_prompt(review_task)
+                           if (not is_bootstrap_tech and review_task.get("acceptance_items")) else "")
+                        + _svc().scenario_prompt_section(
+                            review_task.get("scenarios_readonly"), audience="review"
+                        )
+                        + self._v6_prompt_text(group, item, is_tech=is_bootstrap_tech, review=True)
+                        + _svc()._audio_prompt(review_task, review=True),
+                        review_input,
+                    )
+                    live_review_calls += 1
+                reviewer_model_used = getattr(calls, "last_model_used", "") or reviewer.model
+                reviewer_served_model = getattr(calls, "last_served_model", "") or ""
+                reviewer_fallback_used = bool(getattr(calls, "last_used_fallback", False))
+            raw_passed = review.get("passed")
+            if type(raw_passed) is not bool:
+                dec = str(review.get("decision") or review.get("result") or "").strip().upper()
+                if dec in ("PASS", "PASSED", "TRUE"):
+                    raw_passed = True
+                elif dec in ("FAIL", "FAILED", "FALSE"):
+                    raw_passed = False
+                else:
+                    raise OrchestratorError("ERR_EXEC_AI_RESPONSE", "验收 AI 必须返回布尔判定。")
+            raw_reason = (
+                review.get("reason")
+                or review.get("summary")
+                or review.get("notes")
+                or review.get("detail")
+                or review.get("comment")
+                or review.get("evidence")
+            )
+            if isinstance(raw_reason, (dict, list)):
+                raw_reason = json.dumps(raw_reason, ensure_ascii=False)
+            if not isinstance(raw_reason, str) or not raw_reason.strip():
+                raw_reason = "异构验收 AI 核对通过。" if raw_passed else "异构验收 AI 核对未通过。"
+            detail_reason = raw_reason if raw_passed else _svc().prioritize_failure_text(raw_reason, NOTE_MAX_CHARS)
+            cur_checks.append({"check_id": "AI.REVIEW.v1", "result": "PASS" if raw_passed else "FAIL",
+                               "detail": calls.note(detail_reason),
+                               "evidence": {
+                                   "provider": reviewer.provider,
+                                   "model": reviewer_served_model or reviewer_model_used,
+                                   "requested_model": reviewer_model_used,
+                                   **({"served_model": reviewer_served_model} if reviewer_served_model else {}),
+                                   "adapter": reviewer.adapter,
+                                   **({"review_scope": BOOTSTRAP_SKELETON_REVIEW_SCOPE}
+                                      if is_bootstrap_tech else {}),
+                                   **({"fallback_used": True, "fallback_model": reviewer.fallback_model}
+                                      if reviewer_fallback_used else {}),
+                               }})
+
+        if reviewer and all(check["result"] == "PASS" for check in checks):
+            _run_review(files, declared, checks)
+        initial_live_review_calls = live_review_calls
+        initial_logical_calls = (1 if live_producer else 0) + live_review_calls
+        has_live_reviewer = reviewer is not None and reviewer.adapter != "mock"
+        repair_supported = not item.get("derived")
+
+        # ---------------- R-03 受限修复回合 ----------------
+        repair_policy = self.repair_policy
+        repair_audit = None
+        if repair_policy.get("enabled"):
+            repair_audit = {
+                "enabled": True,
+                "policy": {
+                    key: repair_policy[key]
+                    for key in ("max_rounds", "max_files", "max_patch_chars", "max_calls")
+                },
+                "attempted": False,
+                "outcome": "not_applicable" if not (live_producer and repair_supported and agent is not None)
+                else ("not_needed" if all(check["result"] == "PASS" for check in checks) else "escalated"),
+                "stop_reason": None,
+                "escalation": None,
+                "rounds": [],
+                "calls": {
+                    "initial": initial_logical_calls,
+                    "repair": 0,
+                    "re_reviews": 0,
+                    "total": initial_logical_calls,
+                },
+            }
+        repair_attempted = bool(
+            repair_policy.get("enabled") and live_producer and repair_supported and agent is not None
+            and any(check["result"] != "PASS" for check in checks)
+        )
+        if repair_attempted:
+            repair_audit["attempted"] = True
+            current_files, current_declared, current_checks = list(files), dict(declared), list(checks)
+            stop_reason = None
+            round_no = 0
+
+            def _run_repair_checks(candidate_files):
+                """在修复后的候选文件上重跑 L1、清单/联调静态门与复审（等价于一次完整审查）。"""
+                candidate_declared = {entry["path"]: entry["sha256"] for entry in candidate_files}
+                with TemporaryDirectory(prefix="se-exec-repair-") as repair_dir:
+                    repair_root = Path(repair_dir)
+                    for entry in candidate_files:
+                        target = repair_root / entry["path"]
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(_svc().artifact_bytes(entry))
+                    _svc()._stage_sys_scenarios(session, bundle, task, repair_root, published_plan=published)
+                    _svc().stage_l1_replay_harness(session, task, repair_root)
+                    candidate_manifest = ArtifactManifest(
+                        task_id=item["task_id"],
+                        attempt=version,
+                        files=[ArtifactFile(path=entry["path"], sha256=entry["sha256"]) for entry in candidate_files],
+                    )
+                    repair_report = _svc().run_level1_checks_guarded(
+                        session, bundle, task, candidate_manifest, repair_root,
+                        list(candidate_declared), is_mock_mode=False,
+                        published_plan=published,
+                    )
+                new_checks = [{
+                    "check_id": f"{task.kind.value}.L1.v1",
+                    "result": "PASS" if repair_report.passed and not repair_report.manual_required else "FAIL",
+                    "detail": "共享编排 L1 确定性检查",
+                    "evidence": repair_report.model_dump(mode="json"),
+                }, {
+                    "check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
+                    "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in candidate_files],
+                }]
+                if is_integ_runtime:
+                    repair_warnings = []
+                    repair_violations = _integ_static_violations(
+                        candidate_files,
+                        system_declarations=_integ_system_declarations(session, bundle),
+                        engine=getattr(session.tech_profile, "engine_plugin_id", None),
+                        existing_paths=self._integ_existing_declaration_paths(session),
+                        existing_declaration_texts=self._integ_existing_declaration_texts(session),
+                        warnings=repair_warnings,
+                    )
+                    new_checks.append({
+                        "check_id": "INTEG.RUNTIME.STATIC.v1",
+                        "result": "FAIL" if repair_violations else "PASS",
+                        "detail": "；".join(repair_violations) if repair_violations else "联调静态门通过（必备文件/无残留/入口引用/写域/集成测试真实声明）"
+                        + ("；告警：" + "；".join(repair_warnings) if repair_warnings else ""),
+                        "evidence": {"violations": repair_violations,
+                                     "warnings": repair_warnings},
+                    })
+                if reviewer and all(check["result"] == "PASS" for check in new_checks):
+                    _run_review(candidate_files, candidate_declared, new_checks)
+                return new_checks
+
+            while True:
+                if round_no >= repair_policy["max_rounds"]:
+                    stop_reason = "repair_limit_reached"
+                    break
+                base_artifact_sha256 = stable_json_sha256(current_declared)
+                localized = _svc().localize_repair_scope(
+                    current_files, current_checks, item.get("acceptance_criteria"),
+                    max_files=repair_policy["max_files"],
+                )
+                authorized_files = list(localized["authorized_files"])
+                record = {
+                    "round": round_no + 1,
+                    "base_artifact_sha256": base_artifact_sha256,
+                    "base_files": [
+                        {"path": entry["path"], "sha256": entry["sha256"]}
+                        for entry in current_files if entry["path"] in authorized_files
+                    ],
+                    "authorized_files": authorized_files,
+                    "failed_checks": localized["failed_checks"],
+                    "unmatched_checks": localized["unmatched_checks"],
+                    "acceptance_criteria": localized["acceptance_criteria"],
+                    "acceptance_criteria_source": localized["acceptance_criteria_source"],
+                    "model": None,
+                    "fallback_used": False,
+                    "outcome": None,
+                    "stop_reason": None,
+                    "violations": [],
+                    "detail": "",
+                    "changed_files": [],
+                    "preserved_files": [{"path": entry["path"], "sha256": entry["sha256"]} for entry in current_files],
+                    "checks": [_check_audit_summary(check) for check in current_checks],
+                    "artifact_sha256": base_artifact_sha256,
+                    "patch_chars": 0,
+                    "patch_reason": "",
+                }
+                if localized["stop_reason"] is not None:
+                    record["outcome"] = "rejected"
+                    record["stop_reason"] = localized["stop_reason"]
+                    record["detail"] = STOP_REASON_TEXT.get(localized["stop_reason"], "")
+                    repair_audit["rounds"].append(record)
+                    stop_reason = localized["stop_reason"]
+                    break
+                logical_used = (1 if live_producer else 0) + live_review_calls + repair_calls
+                counted = calls_count(calls)
+                actual_used = (
+                    counted - initial_call_count
+                    if counted is not None and initial_call_count is not None else logical_used
+                )
+                budget_stop = _svc().repair_budget_stop(
+                    repair_policy, budget,
+                    logical_used=logical_used,
+                    actual_used=actual_used,
+                    round_cost=_svc().repair_round_cost(live_reviewer=has_live_reviewer),
+                )
+                if budget_stop is not None:
+                    record["outcome"] = "rejected"
+                    record["stop_reason"] = budget_stop
+                    record["detail"] = STOP_REASON_TEXT.get(budget_stop, "")
+                    repair_audit["rounds"].append(record)
+                    stop_reason = budget_stop
+                    break
+                authorized_set = set(authorized_files)
+                repair_input = {
+                    "task_id": item["task_id"],
+                    "task": {k: v for k, v in ctx.items() if k != "previous_feedback"},
+                    "attempt": version,
+                    "repair_round": record["round"],
+                    "base_artifact_sha256": base_artifact_sha256,
+                    "expected_base_sha256_by_path": {
+                        entry["path"]: entry["sha256"]
+                        for entry in current_files if entry["path"] in authorized_set
+                    },
+                    "write_scope": item["write_scope"],
+                    "failed_checks": localized["failed_checks"],
+                    "acceptance_criteria": localized["acceptance_criteria"],
+                    "authorized_files": [
+                        _repair_input_file(entry) for entry in current_files if entry["path"] in authorized_set
+                    ],
+                    "preserved_files": [
+                        {"path": entry["path"], "sha256": entry["sha256"]}
+                        for entry in current_files if entry["path"] not in authorized_set
+                    ],
+                }
+                if sys_prompt and prev_fb:
+                    repair_input["task"]["previous_feedback"] = prev_fb
+                repair_result = calls.call(agent, REPAIR_INSTRUCTIONS + sys_prompt, repair_input)
+                repair_calls += 1
+                record["model"] = getattr(calls, "last_served_model", "") or getattr(calls, "last_model_used", "") or agent.model
+                record["requested_model"] = getattr(calls, "last_model_used", "") or agent.model
+                if getattr(calls, "last_served_model", ""):
+                    record["served_model"] = getattr(calls, "last_served_model", "")
+                record["fallback_used"] = bool(getattr(calls, "last_used_fallback", False))
+                round_no = record["round"]
+                try:
+                    patch_options = dict(
+                        base_artifact_sha256=base_artifact_sha256,
+                        authorized_files=authorized_files,
+                        write_scope=item["write_scope"],
+                        max_patch_chars=repair_policy["max_patch_chars"],
+                        max_files=repair_policy["max_files"],
+                    )
+                    applied = _svc().apply_repair_patch(repair_result, current_files, **patch_options)
+                    if sys_inputs is not None:
+                        # 原补丁和校正后补丁均须通过范围、大小、摘要及实际变更检查。
+                        # Use the bytes selected by the patch decoder, including
+                        # responses containing both content and base64.
+                        preview = {"files": [dict(f) for f in applied["files"]]}
+                        changes = _svc()._normalize_sys_artifact(task, bundle, preview, round_no=round_no, session=session)
+                        if changes:
+                            path = changes[0]["path"]
+                            corrected = next(f for f in preview["files"] if f["path"] == path)
+                            for patch in repair_result["patches"]:
+                                if patch["path"] == path:
+                                    patch["content"] = _svc().artifact_bytes(corrected).decode("utf-8")
+                                    patch.pop("base64", None)
+                            applied = _svc().apply_repair_patch(repair_result, current_files, **patch_options)
+                            input_normalizations.extend(changes)
+                except RepairPatchRejected as exc:
+                    record["outcome"] = "rejected"
+                    record["stop_reason"] = exc.reason
+                    record["violations"] = exc.violations
+                    record["detail"] = exc.message
+                    repair_audit["rounds"].append(record)
+                    stop_reason = exc.reason
+                    break
+                record["outcome"] = "applied"
+                record["changed_files"] = applied["changed"]
+                record["preserved_files"] = applied["preserved"]
+                record["artifact_sha256"] = applied["artifact_sha256"]
+                record["patch_chars"] = applied["patch_chars"]
+                record["patch_reason"] = applied["reason"]
+                current_files = applied["files"]
+                current_declared = {entry["path"]: entry["sha256"] for entry in current_files}
+                current_checks = _run_repair_checks(current_files)
+                record["checks"] = [_check_audit_summary(check) for check in current_checks]
+                repair_audit["rounds"].append(record)
+                if all(check["result"] == "PASS" for check in current_checks):
+                    stop_reason = None
+                    break
+                # 修复后仍有检查失败：还有轮次就继续（授权范围按新的失败面重新定位），
+                # 否则下一轮循环顶部以 repair_limit_reached 确定停因并升级。
+                stop_reason = None
+            repair_audit["calls"].update({
+                "repair": repair_calls,
+                "re_reviews": live_review_calls - initial_live_review_calls,
+                "total": initial_logical_calls + repair_calls + (live_review_calls - initial_live_review_calls),
+            })
+            files, declared, checks = current_files, current_declared, current_checks
+            if stop_reason is None and all(check["result"] == "PASS" for check in checks):
+                repair_audit["outcome"] = "repaired"
+                repair_audit["stop_reason"] = None
+                repair_audit["escalation"] = None
+                checks = checks + [_svc().repair_pass_check(repair_audit)]
+            else:
+                if stop_reason is None:
+                    stop_reason = "repair_limit_reached"
+                repair_audit["outcome"] = "escalated"
+                repair_audit["stop_reason"] = stop_reason
+                repair_audit["escalation"] = _svc().repair_escalation(stop_reason)
+                checks = checks + [_svc().repair_failure_check(repair_audit, stop_reason)]
+        sha256 = stable_json_sha256(declared)
+        for file in files:
+            if file["path"] in declared_bases:
+                file["base_sha256"] = declared_bases[file["path"]]
+        # mock 收紧：生产或审校任一为 mock，证据只能标 mock，不得冒充 real。
+        verification_mode = "real" if (live_producer and live_reviewer) else "mock"
+        return {"artifact_id": item["task_id"], "version": version, "sha256": sha256, "files": files, "bindings": bindings,
+                "checks": checks, "created_at": _svc().utc_now_iso(), "producer": producer,
+                "verification_mode": verification_mode,
+                **({"sys_input_normalizations": input_normalizations} if input_normalizations else {}),
+                **({"worker_model": producer_served_model or producer_model_used or agent.model or ("Mock" if agent.adapter == "mock" else "默认模型"),
+                    "requested_model": producer_model_used or agent.model,
+                    **({"served_model": producer_served_model} if producer_served_model else {}),
+                    **({"fallback_used": True, "fallback_model": agent.fallback_model} if producer_fallback_used and agent.fallback_model else {}),
+                    "worker_provider": agent.provider, "worker_mode": agent.adapter} if agent else {}),
+                **({"repair": repair_audit} if repair_audit is not None else {})}
+
+    def _record_ai_failure(self, session, bundle, action: str, body: dict, calls: Calls, exc: BaseException) -> None:
+        """Persist an L3 model-call failure as an event + recoverable state without losing other results."""
+        key = (session.project_id, session.spec_version)
+        error_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
+        message = self.guard.redact_text(exc.message if isinstance(exc, OrchestratorError) else str(exc))
+        details = self.guard.redact_obj(exc.details) if isinstance(exc, OrchestratorError) else {}
+        calls_error = getattr(calls, "last_error", None)
+        if isinstance(calls_error, dict):
+            calls_error = self.guard.redact_obj(calls_error)
+        now = _svc().utc_now_iso()
+        # 内部确定性检查错误（如 L1 检查器自身抛 TypeError）不属于模型输出错误：
+        # 记录清楚并允许重试，避免把「检查器崩了」误报成不可重试的产物缺陷。
+        retryable = error_code in {
+            "ERR_EXEC_AI_PROVIDER",
+            "ERR_EXEC_AI_RESPONSE",
+            "ERR_EXEC_L1_INTERNAL",
+        } or bool(details.get("retryable"))
+        # NO_VERDICT：传输/限流/超时/5xx/检查器崩溃没有产生验收结论，
+        # 与语义打回（REJECT）分离——不判失败、不打回生产者、不计返工。
+        machine = _svc().classify_machine_failure(
+            error_code, details, calls_error, message)
+        verdict = VERDICT_NO_VERDICT if machine else VERDICT_REJECT
+        error_entry = {
+            "at": now,
+            "action": action,
+            "error_code": error_code,
+            "message": message[:1000],
+            "details": details,
+            "calls_used": int(getattr(calls, "count", 0) or 0),
+            "cost": round(float(getattr(calls, "cost", 0.0) or 0.0), 6),
+            "retryable": retryable,
+            "calls_error": calls_error,
+            "verdict": verdict,
+            **({"machine_failure": machine} if machine else {}),
+        }
+        logger.warning(
+            "L3 AI call failed [project=%s action=%s task=%s error=%s]: %s",
+            session.project_id,
+            action,
+            body.get("task_id") if isinstance(body, dict) else None,
+            error_code,
+            message[:300],
+        )
+        try:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = self._load(db, key)
+                group = None
+                item = None
+                # 先验证授权与世代、再记录错误（清单第 11 项）：迟到的
+                # 旧授权/旧世代失败不得写 last_ai_error/feedback、不得改
+                # 状态或重试计数。旧实现先写错误再验 claim，且授权不匹配
+                # 时回落 group_id 查找，旧世代错误会污染新世代。
+                stale_reason = None
+                if plan:
+                    auth = body.get("authorization_id") if isinstance(body, dict) else None
+                    gid = body.get("group_id") if isinstance(body, dict) else None
+                    if auth is not None:
+                        group = next(
+                            (g for g in plan["dispatched"].values()
+                             if g["manifest"]["authorization_id"] == auth),
+                            None,
+                        )
+                        if group is None:
+                            stale_reason = "authorization_mismatch"
+                        elif isinstance(gid, str) and group["group_id"] != gid:
+                            stale_reason = "authorization_group_mismatch"
+                            group = None
+                    elif isinstance(gid, str):
+                        group = plan["dispatched"].get(gid)
+                    if group is not None and action == "submit":
+                        tid = body.get("task_id") if isinstance(body, dict) else None
+                        candidate_item = group["items"].get(tid) if isinstance(tid, str) else None
+                        claim = (candidate_item or {}).get("claim") or {}
+                        same_claim = (
+                            candidate_item is not None
+                            and candidate_item.get("state") == "EXECUTING"
+                            and claim.get("generation") == body.get("generation")
+                            and claim.get("token") == body.get("claim_token")
+                        )
+                        if same_claim:
+                            item = candidate_item
+                        else:
+                            stale_reason = "claim_replaced"
+                elif action == "submit":
+                    stale_reason = "plan_missing"
+                if stale_reason is not None:
+                    # 丢弃迟到错误：不写状态、不发事件、不保存计划。
+                    logger.warning(
+                        "Dropping stale L3 AI failure [project=%s action=%s task=%s "
+                        "error=%s reason=%s]: %s",
+                        session.project_id, action,
+                        body.get("task_id") if isinstance(body, dict) else None,
+                        error_code, stale_reason, message[:300],
+                    )
+                    return
+                if item is not None:
+                    item["last_ai_error"] = error_entry
+                    item["claim"] = None
+                    if machine:
+                        # 机器失败：不写 feedback（不是生产者的错）、不计
+                        # machine_gap/god 返工；连败达上限挂起待人工。
+                        streak = int(item.get("machine_failure_streak") or 0) + 1
+                        item["machine_failure_streak"] = streak
+                        error_entry["machine_failure_streak"] = streak
+                        if streak >= _svc().NO_VERDICT_MAX_MACHINE_RETRIES:
+                            self._park_item_for_human(
+                                db, key, group, item, kind="no_verdict",
+                                verdict=VERDICT_NO_VERDICT,
+                                reason=(f"机器失败（{machine['kind']}）连续 {streak} 次"
+                                        "仍无验收结论（NO_VERDICT），已挂起待人工；"
+                                        "未判失败、未打回生产者。"),
+                                extra={"machine_failure": machine,
+                                       "machine_failure_streak": streak})
+                        else:
+                            self._transition(
+                                db, key, group, item, "QUEUED", "execution",
+                                reason="ai_call_failed_no_verdict",
+                                error_code=error_code, verdict=verdict,
+                            )
+                    else:
+                        item["machine_failure_streak"] = 0
+                        # 把本次 AI 调用失败的原因写进 feedback，让下一次重试（同一 claim 生命周期内）
+                        # 能看到「上次为什么失败」，而不是从零开始重复同样的错误。
+                        failure_note = f"上次生成失败（{error_code}）：{message[:600]}"
+                        if retryable and failure_note not in _feedback_list(item.get("feedback")):
+                            item["feedback"] = _feedback_list(item.get("feedback")) + [failure_note]
+                        self._transition(
+                            db, key, group, item, "QUEUED", "execution",
+                            reason="ai_call_failed", error_code=error_code,
+                            verdict=verdict,
+                        )
+                    group["state_revision"] += 1
+                if group is not None and action != "submit":
+                    group["last_ai_error"] = error_entry
+                    if machine:
+                        # 回填复验/终检侧传输失败：只标记 NO_VERDICT 待重试，
+                        # 不得据此判终检失败（终检侧同名三态消费此标记）。
+                        group["no_verdict"] = {
+                            "verdict": VERDICT_NO_VERDICT,
+                            "action": action,
+                            "at": now,
+                            "machine_failure": machine,
+                            "error_code": error_code,
+                        }
+                    else:
+                        group.pop("no_verdict", None)
+                payload = {
+                    **error_entry,
+                    **({"group_id": group["group_id"]} if group is not None else {}),
+                    **({"task_id": body.get("task_id")} if isinstance(body, dict) and body.get("task_id") else {}),
+                }
+                self._emit(db, key, group, "ai_call_failed", payload, source="execution", actor="system")
+                if plan is not None:
+                    self._save(db, key, plan)
+        except Exception as record_exc:  # never mask the original model error
+            logger.error("Failed to persist L3 AI failure event: %s", record_exc)
+
+    def _renew_claim(self, session, body: dict) -> bool:
+        """模型调用期间续租当前 claim；token 不变，只把 expires_at 推后。
+
+        返回 True 表示续租成功。任何异常都不向外抛（心跳不得中断模型调用）：
+        续租失败时 submit 复核仍会给出 ``claim_expired``/``claim_replaced`` 的明确原因。
+        """
+        if not isinstance(body, dict):
+            return False
+        task_id = body.get("task_id")
+        group_id = body.get("group_id")
+        token = body.get("claim_token")
+        if not isinstance(task_id, str) or not isinstance(token, str):
+            return False
+        key = (session.project_id, session.spec_version)
+        try:
+            with closing(self._connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                plan = self._load(db, key)
+                if not plan:
+                    return False
+                group = None
+                if isinstance(group_id, str):
+                    group = plan.get("dispatched", {}).get(group_id)
+                if group is None:
+                    group = next(
+                        (g for g in plan.get("dispatched", {}).values() if task_id in (g.get("items") or {})),
+                        None,
+                    )
+                item = (group or {}).get("items", {}).get(task_id)
+                claim = (item or {}).get("claim")
+                if not claim or claim.get("token") != token:
+                    return False
+                if claim.get("expires_at", 0) <= time.time():
+                    return False
+                claim["expires_at"] = time.time() + _svc().CLAIM_SECONDS
+                self._save(db, key, plan)
+                return True
+        except Exception as exc:  # pragma: no cover - 心跳失败仅记录
+            logger.warning("L3 claim 续租失败 [project=%s task=%s]: %s", session.project_id, task_id, exc)
+            return False
+
