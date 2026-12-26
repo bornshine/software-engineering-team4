@@ -270,6 +270,7 @@ def freeze_handoff_bundle(
         manifest = {
             "contract_version": "layer1-handoff/v1.2",
             "project_id": session.project_id,
+            "project_name": (session.project_name or (session.boundary.project_name if session.boundary else "") or session.project_id).strip(),
             "spec_version": session.spec_version,
             "parent_version": session.parent_version,
             "canonical_sha256": canonical_sha,

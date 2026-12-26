@@ -114,6 +114,18 @@ let dagViewMode = "architecture"; // architecture | topology | swimlane
 let selectedGroupId = null;
 let topologyMeta = null;
 let topologyModel = null;
+let l3LiveSnapshot = null;
+let workflowUiState = {
+  zoom: 1,
+  autoFit: true,
+  statusFilter: "all",
+  showFineXintegr: false,
+  showCombineEdges: true,
+  stationsCollapsed: false,
+  collapsed: {},
+  expandedLists: {},
+  focus: null,
+};
 let topologyEndpointSupported = true;
 let loadedTopologyProjectId = null;
 let eventSource = null;
@@ -455,10 +467,8 @@ function restoreL2ViewPrefs() {
     const prefs = JSON.parse(raw);
     if (prefs && typeof prefs === "object") {
       if (prefs.dag_view === "swimlane" || prefs.dag_view === "architecture") {
-        dagViewMode = prefs.dag_view;
-        document.querySelectorAll(".dag-view-btn").forEach((b) => {
-          b.classList.toggle("active", b.getAttribute?.("data-dag-view") === dagViewMode);
-        });
+        // 统一收口为唯一制作工作流视图（旧偏好自动迁移）
+        dagViewMode = "architecture";
       }
       if (prefs.tab && prefs.tab !== "dag") {
         const btn = document.querySelector(`.tab-btn[data-tab="${prefs.tab}"]`);
@@ -737,6 +747,20 @@ async function bootstrap() {
   }
 }
 
+function projectDisplayName(pid) {
+  const clean = String(pid || "").trim();
+  if (!clean) return "";
+  if (sessionData && sessionData.project_id === clean && sessionData.project_name) {
+    return sessionData.project_name;
+  }
+  const hit = (projectsMeta || []).find((p) => p && p.project_id === clean);
+  if (hit && hit.project_name) return hit.project_name;
+  if (l3LiveSnapshot && l3LiveSnapshot.project_id === clean && l3LiveSnapshot.project_name) {
+    return l3LiveSnapshot.project_name;
+  }
+  return clean;
+}
+
 async function refreshProjectsList() {
   const res = await apiGet("/api/projects");
   projectsMeta = res.projects || [];
@@ -746,9 +770,15 @@ async function refreshProjectsList() {
 
   const pSel = document.getElementById("project-select");
   pSel.innerHTML = projectsMeta
-    .map((p) => `<option value="${esc(p.project_id)}">${esc(p.project_id)}</option>`)
+    .map((p) => {
+      const label = p.project_name || p.project_id;
+      return `<option value="${esc(p.project_id)}" title="项目标识：${esc(p.project_id)}">${esc(label)}</option>`;
+    })
     .join("");
-  if (currentProjectId) pSel.value = currentProjectId;
+  if (currentProjectId) {
+    pSel.value = currentProjectId;
+    pSel.title = `切换项目（当前标识：${currentProjectId}）`;
+  }
 
   const fSel = document.getElementById("fixture-select");
   fSel.innerHTML = fixturesMeta
@@ -800,17 +830,24 @@ async function refreshSession() {
     topologyMeta = null;
   }
   if (reqPid !== currentProjectId) return;
-  // 非阻塞并行拉取契约/接缝/CCR/减重/运行态只读视图，兼容旧后端与单测桩
+  // 非阻塞并行拉取契约/接缝/CCR/减重/运行态只读视图与 L3 实时岗位工作位（不可达时静默降级）
   const encPid = encodeURIComponent(reqPid);
-  const [acRes, srRes, l3CcrRes, rtRes, descRes, jobsRes] = await Promise.all([
+  const fetchL3Snap = (IN_STUDIO || API_BASE === "/orchestrator")
+    ? fetch(`/execution/api/projects/${encPid}/execution`)
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null)
+    : Promise.resolve(null);
+  const [acRes, srRes, l3CcrRes, rtRes, descRes, jobsRes, l3SnapRes] = await Promise.all([
     apiGet(`/api/projects/${encPid}/acceptance-contract`).catch(() => null),
     apiGet(`/api/projects/${encPid}/seam-receipts`).catch(() => null),
     apiGet(`/api/projects/${encPid}/execution/criteria-change-requests`).catch(() => null),
     apiGet(`/api/projects/${encPid}/runtime-status`).catch(() => null),
     apiGet(`/api/projects/${encPid}/descoping`).catch(() => null),
     apiGet(`/api/projects/${encPid}/control-jobs`).catch(() => null),
+    fetchL3Snap,
   ]);
   if (reqPid !== currentProjectId) return;
+  l3LiveSnapshot = l3SnapRes && typeof l3SnapRes === "object" ? l3SnapRes : null;
   acceptanceContractData = acRes;
   seamReceiptsData = srRes;
   l3CriteriaMetaData = l3CcrRes && typeof l3CcrRes === "object" ? l3CcrRes : null;
@@ -1084,7 +1121,22 @@ function renderHeader() {
   modePill.classList.toggle("pill-warn", mode.overall !== "live");
   modePill.classList.toggle("pill-ok", mode.overall === "live");
   modePill.classList.remove("hidden");
-  document.getElementById("hdr-project-id").textContent = s.project_id;
+  const displayName = s.project_name || projectDisplayName(s.project_id) || s.project_id;
+  const hdrPid = document.getElementById("hdr-project-id");
+  hdrPid.textContent = displayName;
+  hdrPid.dataset.projectId = s.project_id;
+  hdrPid.title = `项目标识：${s.project_id}`;
+  const pSel = document.getElementById("project-select");
+  if (pSel) {
+    pSel.title = `切换项目（当前标识：${s.project_id}）`;
+    const activeOpt = [...pSel.options].find((o) => o.value === s.project_id);
+    if (activeOpt && displayName && activeOpt.textContent !== displayName) {
+      activeOpt.textContent = displayName;
+    }
+  }
+  if (!EXECUTION_ENTRY && typeof document !== "undefined") {
+    document.title = `${displayName} · 制作排程`;
+  }
   document.getElementById("hdr-spec-version").textContent = s.spec_version;
   document.getElementById("hdr-parent-version").textContent = s.parent_version || "首版";
   document.getElementById("hdr-scope-tier").textContent = s.scope_tier;
@@ -1396,10 +1448,10 @@ function qaSummaryHtml(summary) {
     <div class="qa-summary-row"><span>验收模式</span><strong class="${summary.isReal ? "qa-real" : "qa-warn"}">${esc(
       modeText
     )}</strong></div>
-    <div class="qa-summary-row"><span>build_smoke</span><strong class="${
+    <div class="qa-summary-row"><span>构建冒烟</span><strong class="${
       summary.buildSmokeResult === "PASS" ? "qa-real" : "qa-warn"
     }">${esc(summary.buildSmokeResult)}${summary.buildSmokeReason ? ` · ${esc(summary.buildSmokeReason)}` : ""}</strong></div>
-    <div class="qa-summary-row"><span>L2 QA</span><strong>${esc(summary.l2Reviewer || "—")} / ${esc(
+    <div class="qa-summary-row"><span>独立终检</span><strong>${esc(summary.l2Reviewer || "—")} / ${esc(
       summary.l2Decision || "—"
     )} · 核查 ${esc(reviewedText)} 个文件（变更 ${esc(changedText)}）</strong></div>
     <div class="qa-summary-row"><span>验收结论</span><strong>${summary.passed ? "通过" : "未通过"}${
@@ -1410,7 +1462,7 @@ function qaSummaryHtml(summary) {
         ? `<div class="qa-summary-row"><span>绑定提交</span><code>${esc(String(summary.headCommit).slice(0, 12))}</code></div>`
         : ""
     }
-    <div class="qa-summary-block"><span>阻塞原因（blocking_reasons）</span>${blockingHtml}</div>
+    <div class="qa-summary-block"><span>阻塞原因</span>${blockingHtml}</div>
     ${summary.degradeNote ? `<div class="qa-degrade">${esc(summary.degradeNote)}</div>` : ""}
   </div>`;
 }
@@ -2602,11 +2654,12 @@ function renderTopology() {
 function renderDagView() {
   if (!sessionData) return;
   if (dagViewMode === "architecture") {
-    // v6 架构视图（模块化 DAG）。有 architecture 时渲染模块化 DAG；
-    // 旧项目没有 architecture 时按 /topology 的 planning 兄弟键显示占位/错误/横幅，
     const legacyEdgeCtrl = typeof document !== "undefined" ? document.getElementById("dag-legacy-edge-controls") : null;
     if (legacyEdgeCtrl) legacyEdgeCtrl.classList.add("hidden");
-    // 仅在提交前旧后端（无 planning）或规划被关闭时回退旧拓扑渲染。
+    // 统一工作流视图（从左到右 DAG + 实时岗位工作位看板）
+    if (typeof WorkflowDag !== "undefined" && topologyMeta && topologyMeta.workflow_dag) {
+      if (renderUnifiedWorkflowDag()) return;
+    }
     const { ui } = archPlanCurrentUi();
     if (ui.kind === "architecture") {
       if (renderArchitecture()) {
@@ -2668,6 +2721,17 @@ function renderDagView() {
 
 function redrawActiveDagEdges() {
   if (!sessionData) return;
+  const wrap = typeof document !== "undefined" ? document.getElementById("dag-canvas-wrap") : null;
+  if (wrap && wrap.classList.contains("wf-wrap") && typeof WorkflowDag !== "undefined") {
+    if (workflowUiState.autoFit) {
+      const fit = wfComputeFitZoom(wrap);
+      if (Math.abs(fit - workflowUiState.zoom) > 0.001) {
+        workflowUiState.zoom = fit;
+        wfApplyZoom(wrap);
+      }
+    }
+    return;
+  }
   if (dagViewMode === "architecture") {
     // v6.1: 架构视图在 Studio iframe 首次渲染时仍处于 display:none（宽度 0），auto-fit 只能回落到 100%；
     // 当 iframe 可见（studio:shown / resize）时重新按当前容器宽度适配一次，避免默认画布被裁切。
@@ -6448,7 +6512,6 @@ function buildArchitectureHtml(archOrTopology, opts) {
         <span id="arch-zoom-label" class="arch-zoom-label" title="当前缩放比例">${Math.round(zoom * 100)}%</span>
         <button type="button" class="arch-zoom-btn" data-arch-zoom="in" title="放大" aria-label="放大">＋</button>
         <button type="button" class="arch-zoom-btn arch-zoom-fit" data-arch-zoom="reset" title="适应宽度并重置缩放">适应</button>
-        <a class="arch-open-standalone-btn" data-arch-open-standalone="1" href="architecture.html${arch.project_id ? `?project=${encodeURIComponent(arch.project_id)}` : ""}" target="_blank" rel="noopener" title="在独立全屏画布中打开：可自由拖动模块、放大缩小、全中文规整连线与侧栏详情">独立画布 ↗</a>
       </div>
     </div>
     <div class="arch-hint">按硬依赖分波（W1、W2…）：同波模块可并行，软关联只提示不决定顺序；任务前 <span class="arch-seq-chip">#n</span> 表示模块内第 n 批依赖层级（同批可并行）。点击模块 / 任务 / 联调节点 / 关联边查看详情，再次点击取消聚焦；Ctrl + 滚轮缩放，拖拽空白处平移。</div>
@@ -6820,6 +6883,258 @@ function archFitZoom() {
   const avail = scroller.clientWidth - 2;
   if (!w || avail <= 0) return 1;
   return archClamp(avail / w, ARCH_LAYOUT.zoomMin, 1);
+}
+
+function wfApplyZoom(wrap) {
+  if (typeof document === "undefined" || !wrap) return;
+  const world = wrap.querySelector("[data-wf-world]");
+  const sizer = wrap.querySelector("[data-wf-sizer]");
+  if (!world) return;
+  const w = Number(world.getAttribute("data-world-w")) || 0;
+  const h = Number(world.getAttribute("data-world-h")) || 0;
+  const z = archClamp(Number(workflowUiState.zoom) || 1, WorkflowDag.LAYOUT.zoomMin, WorkflowDag.LAYOUT.zoomMax);
+  world.style.transform = `scale(${z})`;
+  if (sizer) {
+    sizer.style.width = `${Math.round(w * z)}px`;
+    sizer.style.height = `${Math.round(h * z)}px`;
+  }
+  const lbl = wrap.querySelector("[data-wf-zoom-label]");
+  if (lbl) lbl.textContent = `${Math.round(z * 100)}%`;
+}
+
+function wfComputeFitZoom(wrap) {
+  if (typeof document === "undefined" || !wrap) return 1;
+  const vp = wrap.querySelector("[data-wf-viewport]");
+  const world = wrap.querySelector("[data-wf-world]");
+  if (!vp || !world) return 1;
+  const w = Number(world.getAttribute("data-world-w")) || 0;
+  const avail = vp.clientWidth - 20;
+  if (!w || avail <= 120) return 1;
+  return archClamp(Math.min(1, avail / w), WorkflowDag.LAYOUT.zoomMin, 1);
+}
+
+function wfScrollToNode(wrap, nodeId) {
+  if (!wrap || !nodeId) return;
+  const vp = wrap.querySelector("[data-wf-viewport]");
+  const el = wrap.querySelector(`[data-wf-node="${CSS.escape ? CSS.escape(nodeId) : nodeId}"]`);
+  if (!vp || !el) return;
+  const z = Number(workflowUiState.zoom) || 1;
+  const left = (parseFloat(el.style.left) || 0) * z;
+  const top = (parseFloat(el.style.top) || 0) * z;
+  const w = (parseFloat(el.style.width) || 260) * z;
+  const h = (parseFloat(el.style.height) || 140) * z;
+  vp.scrollTo({
+    left: Math.max(0, left - (vp.clientWidth - w) / 2),
+    top: Math.max(0, top - (vp.clientHeight - h) / 2),
+    behavior: "smooth",
+  });
+}
+
+function renderUnifiedWorkflowDag() {
+  if (typeof document === "undefined" || typeof WorkflowDag === "undefined" || !sessionData || !topologyMeta) return false;
+  const wrap = document.getElementById("dag-canvas-wrap");
+  if (!wrap) return false;
+  const model = WorkflowDag.buildWorkflowModel(topologyMeta, sessionData, l3LiveSnapshot);
+  if (!model) return false;
+
+  const standaloneBtn = document.getElementById("btn-open-arch-standalone");
+  if (standaloneBtn && currentProjectId) {
+    standaloneBtn.href = `architecture.html?project=${encodeURIComponent(currentProjectId)}`;
+  }
+
+  const prevVp = wrap.querySelector("[data-wf-viewport]");
+  const keepScroll = prevVp ? { left: prevVp.scrollLeft, top: prevVp.scrollTop } : null;
+  if (workflowUiState.autoFit && prevVp) {
+    workflowUiState.zoom = wfComputeFitZoom(wrap);
+  }
+  const html = WorkflowDag.renderWorkflowDagHtml(model, workflowUiState);
+  if (!html) return false;
+
+  wrap.classList.remove("phase-wrap", "arch-plan-wrap", "arch-wrap");
+  wrap.classList.add("wf-wrap");
+  wrap.innerHTML = html;
+
+  if (workflowUiState.autoFit) {
+    const fitNow = wfComputeFitZoom(wrap);
+    if (Math.abs(fitNow - workflowUiState.zoom) > 0.001) workflowUiState.zoom = fitNow;
+  }
+  wfApplyZoom(wrap);
+  if (keepScroll) {
+    const vp = wrap.querySelector("[data-wf-viewport]");
+    if (vp) {
+      vp.scrollLeft = keepScroll.left;
+      vp.scrollTop = keepScroll.top;
+    }
+  }
+
+  // Bind unified workflow interactions
+  const rootEl = wrap.querySelector("[data-wf-root]");
+  if (rootEl) {
+    rootEl.addEventListener("click", (ev) => {
+      const target = ev.target;
+      if (!target || typeof target.closest !== "function") return;
+      const toggleStations = target.closest("[data-wf-toggle-stations]");
+      if (toggleStations) {
+        workflowUiState.stationsCollapsed = !workflowUiState.stationsCollapsed;
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      const filterBtn = target.closest("[data-wf-filter]");
+      if (filterBtn) {
+        workflowUiState.statusFilter = filterBtn.getAttribute("data-wf-filter") || "all";
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      if (target.closest("[data-wf-toggle-fine]")) {
+        workflowUiState.showFineXintegr = !workflowUiState.showFineXintegr;
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      if (target.closest("[data-wf-toggle-soft]")) {
+        workflowUiState.showCombineEdges = workflowUiState.showCombineEdges === false;
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      if (target.closest("[data-wf-clear-focus]")) {
+        workflowUiState.focus = null;
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      const zoomBtn = target.closest("[data-wf-zoom]");
+      if (zoomBtn) {
+        const act = zoomBtn.getAttribute("data-wf-zoom");
+        if (act === "in") {
+          workflowUiState.autoFit = false;
+          workflowUiState.zoom = archClamp(workflowUiState.zoom * 1.15, WorkflowDag.LAYOUT.zoomMin, WorkflowDag.LAYOUT.zoomMax);
+          wfApplyZoom(wrap);
+        } else if (act === "out") {
+          workflowUiState.autoFit = false;
+          workflowUiState.zoom = archClamp(workflowUiState.zoom / 1.15, WorkflowDag.LAYOUT.zoomMin, WorkflowDag.LAYOUT.zoomMax);
+          wfApplyZoom(wrap);
+        } else if (act === "fit") {
+          workflowUiState.autoFit = true;
+          workflowUiState.zoom = wfComputeFitZoom(wrap);
+          wfApplyZoom(wrap);
+        }
+        return;
+      }
+      if (target.closest("[data-wf-toggle-all-tasks]")) {
+        const modIds = (model.nodes || []).filter((n) => n.node_type === "module").map((n) => n.id);
+        const anyExpanded = modIds.some((id) => !workflowUiState.collapsed[id]);
+        modIds.forEach((id) => { workflowUiState.collapsed[id] = anyExpanded; });
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      const colBtn = target.closest("[data-wf-collapse]");
+      if (colBtn) {
+        ev.stopPropagation();
+        const mid = colBtn.getAttribute("data-wf-collapse");
+        workflowUiState.collapsed[mid] = !workflowUiState.collapsed[mid];
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      const expBtn = target.closest("[data-wf-expand-tasks]");
+      if (expBtn) {
+        ev.stopPropagation();
+        const mid = expBtn.getAttribute("data-wf-expand-tasks");
+        workflowUiState.expandedLists[mid] = !workflowUiState.expandedLists[mid];
+        renderUnifiedWorkflowDag();
+        return;
+      }
+      const jumpNodeBtn = target.closest("[data-wf-jump-node]");
+      if (jumpNodeBtn) {
+        ev.stopPropagation();
+        const nid = jumpNodeBtn.getAttribute("data-wf-jump-node");
+        if (nid) {
+          workflowUiState.focus = { type: "node", id: nid };
+          const nodeObj = model.nodeById && model.nodeById.get(nid);
+          const targetTid = nodeObj && (nodeObj.task_id || (nodeObj.tasks && nodeObj.tasks[0] && nodeObj.tasks[0].task_id));
+          if (targetTid && sessionData && sessionData.tasks && sessionData.tasks[targetTid] && typeof selectTask === "function") {
+            selectTask(targetTid);
+          } else {
+            renderUnifiedWorkflowDag();
+          }
+          requestAnimationFrame(() => wfScrollToNode(wrap, nid));
+        }
+        return;
+      }
+      const jumpTaskBtn = target.closest("[data-wf-jump-task]");
+      if (jumpTaskBtn) {
+        const tid = jumpTaskBtn.getAttribute("data-wf-jump-task");
+        const nid = (model.taskToNodeId && model.taskToNodeId.get(tid)) || tid;
+        workflowUiState.focus = { type: "task", id: tid };
+        if (workflowUiState.collapsed[nid]) workflowUiState.collapsed[nid] = false;
+        if (sessionData && sessionData.tasks && sessionData.tasks[tid] && typeof selectTask === "function") {
+          selectTask(tid);
+        } else {
+          renderUnifiedWorkflowDag();
+        }
+        requestAnimationFrame(() => wfScrollToNode(wrap, nid));
+        return;
+      }
+      const taskBtn = target.closest("[data-wf-task]");
+      if (taskBtn) {
+        ev.stopPropagation();
+        const tid = taskBtn.getAttribute("data-wf-task");
+        const same = workflowUiState.focus && workflowUiState.focus.type === "task" && workflowUiState.focus.id === tid;
+        workflowUiState.focus = same ? null : { type: "task", id: tid };
+        if (!same && sessionData && sessionData.tasks && sessionData.tasks[tid] && typeof selectTask === "function") {
+          selectTask(tid);
+        } else {
+          renderUnifiedWorkflowDag();
+        }
+        return;
+      }
+      const nodeEl = target.closest("[data-wf-node]");
+      if (nodeEl) {
+        const nid = nodeEl.getAttribute("data-wf-node");
+        const same = workflowUiState.focus && workflowUiState.focus.type === "node" && workflowUiState.focus.id === nid;
+        workflowUiState.focus = same ? null : { type: "node", id: nid };
+        const nodeObj = model.nodeById && model.nodeById.get(nid);
+        if (!same && nodeObj) {
+          const targetTid = nodeObj.task_id || (nodeObj.tasks && nodeObj.tasks[0] && nodeObj.tasks[0].task_id);
+          if (targetTid && sessionData && sessionData.tasks && sessionData.tasks[targetTid] && typeof selectTask === "function") {
+            selectTask(targetTid);
+            return;
+          }
+        }
+        renderUnifiedWorkflowDag();
+        return;
+      }
+    });
+
+    // Drag to pan + Ctrl+Wheel zoom on canvas viewport
+    const vp = rootEl.querySelector("[data-wf-viewport]");
+    if (vp) {
+      let pan = null;
+      vp.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || ev.target.closest("[data-wf-node], button")) return;
+        pan = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, sl: vp.scrollLeft, st: vp.scrollTop };
+        vp.classList.add("is-panning");
+      });
+      vp.addEventListener("pointermove", (ev) => {
+        if (!pan || pan.id !== ev.pointerId) return;
+        vp.scrollLeft = pan.sl - (ev.clientX - pan.x);
+        vp.scrollTop = pan.st - (ev.clientY - pan.y);
+      });
+      const endPan = () => {
+        if (!pan) return;
+        pan = null;
+        vp.classList.remove("is-panning");
+      };
+      vp.addEventListener("pointerup", endPan);
+      vp.addEventListener("pointercancel", endPan);
+      vp.addEventListener("wheel", (ev) => {
+        if (!ev.ctrlKey && !ev.metaKey) return;
+        ev.preventDefault();
+        workflowUiState.autoFit = false;
+        const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+        workflowUiState.zoom = archClamp(workflowUiState.zoom * factor, WorkflowDag.LAYOUT.zoomMin, WorkflowDag.LAYOUT.zoomMax);
+        wfApplyZoom(wrap);
+      }, { passive: false });
+    }
+  }
+  return true;
 }
 
 function renderArchitecture() {

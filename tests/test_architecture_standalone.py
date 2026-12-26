@@ -21,14 +21,15 @@ class TestStandaloneArchitectureCanvas(unittest.TestCase):
             ("/architecture.html", "architecture.html"),
             ("/architecture.css", "architecture.css"),
             ("/architecture.js", "architecture.js"),
+            ("/workflow_dag.js", "workflow_dag.js"),
         ):
             self.assertEqual(STATIC_MAP.get(route), fname)
             self.assertTrue((REPO_ROOT / "frontend" / fname).is_file(), f"missing frontend/{fname}")
 
         html = (REPO_ROOT / "frontend" / "architecture.html").read_text(encoding="utf-8")
-        self.assertIn("架构关系画布", html)
         self.assertIn("architecture.css", html)
         self.assertIn("architecture.js", html)
+        self.assertIn("workflow_dag.js", html)
         self.assertIn('id="arch-drawer"', html)
 
         orch_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")

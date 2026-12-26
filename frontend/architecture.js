@@ -1014,6 +1014,19 @@
     projectId: "",
     topology: null,
     session: null,
+    l3Snapshot: null,
+    workflowModel: null,
+    wfUi: {
+      zoom: 1,
+      autoFit: true,
+      statusFilter: "all",
+      showFineXintegr: false,
+      showCombineEdges: true,
+      stationsCollapsed: false,
+      collapsed: {},
+      expandedLists: {},
+      focus: null,
+    },
     arch: null,
     layout: null,
     routedEdges: [],
@@ -1820,8 +1833,12 @@
 
   function setFocus(nextFocus) {
     state.focus = nextFocus;
-    renderCanvas();
-    renderDrawer();
+    if (state.workflowModel && renderUnifiedStandaloneCanvas()) {
+      renderDrawer();
+    } else {
+      renderCanvas();
+      renderDrawer();
+    }
     if (nextFocus && nextFocus.type === "task" && nextFocus.id) {
       void fetchLiveTaskDetail(nextFocus.id);
     }
@@ -1837,7 +1854,9 @@
     els.projectSelect.replaceChildren(...list.map((p) => {
       const pid = typeof p === "string" ? p : str(p.project_id);
       const name = typeof p === "string" ? p : str(p.project_name || p.title || pid);
-      return new Option(name !== pid ? `${name}（${pid}）` : pid, pid);
+      const opt = new Option(name, pid);
+      opt.title = `项目标识：${pid}`;
+      return opt;
     }));
     const urlPid = new URLSearchParams(window.location.search).get("project") || "";
     const pids = list.map((p) => (typeof p === "string" ? p : str(p.project_id)));
@@ -1883,10 +1902,14 @@
 
     els.subtitle.textContent = "正在同步架构与实时状态…";
     try {
-      const [topoResp, sessResp, seamResp] = await Promise.all([
+      const l3Url = API_BASE === "/orchestrator"
+        ? `/execution/api/projects/${encodeURIComponent(pid)}/execution`
+        : "";
+      const [topoResp, sessResp, seamResp, l3Resp] = await Promise.all([
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/topology`),
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/session`).catch(() => null),
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/seam-receipts`).catch(() => null),
+        l3Url ? fetch(l3Url).catch(() => null) : Promise.resolve(null),
       ]);
       if (!topoResp.ok) throw new Error(`获取项目拓扑失败（HTTP ${topoResp.status}）`);
       state.topology = await topoResp.json();
@@ -1901,11 +1924,28 @@
       } else {
         state.seamReceipts = null;
       }
+      if (l3Resp && l3Resp.ok) {
+        state.l3Snapshot = await l3Resp.json().catch(() => null);
+      } else {
+        state.l3Snapshot = null;
+      }
 
+      const displayName = str(
+        (state.topology && state.topology.project_name) ||
+        (state.session && state.session.project_name) ||
+        pid
+      );
+      els.projectSelect.title = `当前项目标识：${pid}`;
+      document.title = `${displayName} · 制作工作流全屏画布`;
       state.arch = normalizeArchPayload(state.topology, state.session);
-      if (!state.arch) {
+      if (typeof window !== "undefined" && window.WorkflowDag && state.topology && state.topology.workflow_dag) {
+        state.workflowModel = window.WorkflowDag.buildWorkflowModel(state.topology, state.session, state.l3Snapshot);
+      } else {
+        state.workflowModel = null;
+      }
+      if (!state.arch && !state.workflowModel) {
         const plan = state.topology && state.topology.planning ? state.topology.planning : {};
-        els.subtitle.textContent = `${pid} · 架构方案尚未就绪`;
+        els.subtitle.textContent = `${displayName} · 架构方案尚未就绪`;
         els.sourcePill.classList.add("hidden");
         els.banner.classList.add("hidden");
         renderCanvas();
@@ -1927,24 +1967,220 @@
       connectArchSse(pid);
 
       els.emptyState.classList.add("hidden");
-      const spec = state.arch.spec_version || (state.session && state.session.spec_version) || "";
-      els.subtitle.textContent = `${spec ? `版本 ${spec} · ` : ""}${state.arch.modules.length} 模块 · ${state.arch.stats.tasks_total} 任务`;
-      els.sourcePill.textContent = state.arch.source_zh;
-      els.sourcePill.classList.remove("hidden");
+      const spec = (state.arch && state.arch.spec_version) || (state.session && state.session.spec_version) || "";
+      const modCount = state.arch ? state.arch.modules.length : ((state.workflowModel && state.workflowModel.counts && state.workflowModel.counts.modules_total) || 0);
+      const taskCount = state.arch ? state.arch.stats.tasks_total : ((state.workflowModel && state.workflowModel.live_counts && state.workflowModel.live_counts.total_tasks) || 0);
+      els.subtitle.textContent = `${displayName}${spec ? ` · ${spec}` : ""} · ${modCount} 模块 · ${taskCount} 任务`;
+      if (state.arch) {
+        els.sourcePill.textContent = state.arch.source_zh;
+        els.sourcePill.classList.remove("hidden");
+      } else {
+        els.sourcePill.classList.add("hidden");
+      }
 
-      if (state.arch.readonly) {
+      if (state.arch && state.arch.readonly) {
         els.banner.textContent = "提示：当前展示的是旧项目只读回填架构视图，仅用于关系诊断，不影响底层执行计划。";
         els.banner.classList.remove("hidden");
       } else {
         els.banner.classList.add("hidden");
       }
 
+      if (state.workflowModel && renderUnifiedStandaloneCanvas()) {
+        renderDrawer();
+        return;
+      }
       renderCanvas();
       renderDrawer();
     } catch (err) {
       els.subtitle.textContent = "加载失败";
       showEmpty("架构数据加载失败", err && err.message ? err.message : String(err), true);
     }
+  }
+
+  function renderUnifiedStandaloneCanvas() {
+    if (!state.workflowModel || typeof window === "undefined" || !window.WorkflowDag) return false;
+    const WFD = window.WorkflowDag;
+    let host = document.getElementById("arch-unified-host");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "arch-unified-host";
+      host.className = "arch-unified-host";
+      els.viewport.appendChild(host);
+    }
+    els.viewport.classList.add("is-unified-mode");
+    if (els.app) els.app.classList.add("is-unified-mode");
+    const prevVp = host.querySelector("[data-wf-viewport]");
+    const keepScroll = prevVp ? { left: prevVp.scrollLeft, top: prevVp.scrollTop } : null;
+    state.wfUi.focus = state.focus
+      ? (state.focus.type === "task"
+        ? { type: "task", id: state.focus.id }
+        : { type: "node", id: state.focus.id })
+      : null;
+    host.innerHTML = WFD.renderWorkflowDagHtml(state.workflowModel, state.wfUi);
+    const applyZ = () => {
+      const world = host.querySelector("[data-wf-world]");
+      const sizer = host.querySelector("[data-wf-sizer]");
+      if (!world) return;
+      const w = Number(world.getAttribute("data-world-w")) || 0;
+      const h = Number(world.getAttribute("data-world-h")) || 0;
+      const z = clamp(Number(state.wfUi.zoom) || 1, WFD.LAYOUT.zoomMin, WFD.LAYOUT.zoomMax);
+      world.style.transform = `scale(${z})`;
+      if (sizer) {
+        sizer.style.width = `${Math.round(w * z)}px`;
+        sizer.style.height = `${Math.round(h * z)}px`;
+      }
+      const lbl = host.querySelector("[data-wf-zoom-label]");
+      if (lbl) lbl.textContent = `${Math.round(z * 100)}%`;
+      if (els.zoomVal) els.zoomVal.textContent = `${Math.round(z * 100)}%`;
+    };
+    const computeFit = () => {
+      const vp = host.querySelector("[data-wf-viewport]");
+      const world = host.querySelector("[data-wf-world]");
+      if (!vp || !world) return 1;
+      const w = Number(world.getAttribute("data-world-w")) || 0;
+      const avail = vp.clientWidth - 24;
+      if (!w || avail <= 120) return 1;
+      return clamp(Math.min(1, avail / w), WFD.LAYOUT.zoomMin, 1);
+    };
+    if (state.wfUi.autoFit) {
+      state.wfUi.zoom = computeFit();
+    }
+    applyZ();
+    if (keepScroll) {
+      const vp = host.querySelector("[data-wf-viewport]");
+      if (vp) {
+        vp.scrollLeft = keepScroll.left;
+        vp.scrollTop = keepScroll.top;
+      }
+    }
+    const rootEl = host.querySelector("[data-wf-root]");
+    if (rootEl) {
+      rootEl.addEventListener("click", (ev) => {
+        const t = ev.target;
+        if (!t || typeof t.closest !== "function") return;
+        if (t.closest("[data-wf-toggle-stations]")) {
+          state.wfUi.stationsCollapsed = !state.wfUi.stationsCollapsed;
+          renderUnifiedStandaloneCanvas();
+          return;
+        }
+        const fBtn = t.closest("[data-wf-filter]");
+        if (fBtn) {
+          state.wfUi.statusFilter = fBtn.getAttribute("data-wf-filter") || "all";
+          renderUnifiedStandaloneCanvas();
+          return;
+        }
+        if (t.closest("[data-wf-toggle-fine]")) {
+          state.wfUi.showFineXintegr = !state.wfUi.showFineXintegr;
+          renderUnifiedStandaloneCanvas();
+          return;
+        }
+        if (t.closest("[data-wf-toggle-soft]")) {
+          state.wfUi.showCombineEdges = state.wfUi.showCombineEdges === false;
+          renderUnifiedStandaloneCanvas();
+          return;
+        }
+        if (t.closest("[data-wf-clear-focus]")) {
+          state.focus = null;
+          renderUnifiedStandaloneCanvas();
+          renderDrawer();
+          return;
+        }
+        const zBtn = t.closest("[data-wf-zoom]");
+        if (zBtn) {
+          const act = zBtn.getAttribute("data-wf-zoom");
+          if (act === "in") { state.wfUi.autoFit = false; state.wfUi.zoom = clamp(state.wfUi.zoom * 1.15, WFD.LAYOUT.zoomMin, WFD.LAYOUT.zoomMax); applyZ(); }
+          else if (act === "out") { state.wfUi.autoFit = false; state.wfUi.zoom = clamp(state.wfUi.zoom / 1.15, WFD.LAYOUT.zoomMin, WFD.LAYOUT.zoomMax); applyZ(); }
+          else if (act === "fit") { state.wfUi.autoFit = true; state.wfUi.zoom = computeFit(); applyZ(); }
+          return;
+        }
+        if (t.closest("[data-wf-toggle-all-tasks]")) {
+          const modIds = (state.workflowModel.nodes || []).filter((n) => n.node_type === "module").map((n) => n.id);
+          const anyExp = modIds.some((id) => !state.wfUi.collapsed[id]);
+          modIds.forEach((id) => { state.wfUi.collapsed[id] = anyExp; });
+          renderUnifiedStandaloneCanvas();
+          return;
+        }
+        const colBtn = t.closest("[data-wf-collapse]");
+        if (colBtn) {
+          ev.stopPropagation();
+          const mid = colBtn.getAttribute("data-wf-collapse");
+          state.wfUi.collapsed[mid] = !state.wfUi.collapsed[mid];
+          renderUnifiedStandaloneCanvas();
+          return;
+        }
+        const expBtn = t.closest("[data-wf-expand-tasks]");
+        if (expBtn) {
+          ev.stopPropagation();
+          const mid = expBtn.getAttribute("data-wf-expand-tasks");
+          state.wfUi.expandedLists[mid] = !state.wfUi.expandedLists[mid];
+          renderUnifiedStandaloneCanvas();
+          return;
+        }
+        const jumpNodeBtn = t.closest("[data-wf-jump-node]");
+        if (jumpNodeBtn) {
+          ev.stopPropagation();
+          const nid = jumpNodeBtn.getAttribute("data-wf-jump-node");
+          if (nid) {
+            const obj = state.workflowModel.nodeById && state.workflowModel.nodeById.get(nid);
+            const ntype = obj && (obj.node_type || obj.kind);
+            if (ntype === "module") state.focus = { type: "module", id: nid };
+            else if (ntype === "xintegr") state.focus = { type: "xintegr", id: nid };
+            else {
+              const tid = (obj && obj.task_id) || nid;
+              state.focus = { type: "task", id: tid };
+              void fetchLiveTaskDetail(tid);
+            }
+            renderUnifiedStandaloneCanvas();
+            renderDrawer();
+          }
+          return;
+        }
+        const jumpBtn = t.closest("[data-wf-jump-task]");
+        if (jumpBtn) {
+          const tid = jumpBtn.getAttribute("data-wf-jump-task");
+          const nid = (state.workflowModel.taskToNodeId && state.workflowModel.taskToNodeId.get(tid)) || tid;
+          if (state.wfUi.collapsed[nid]) state.wfUi.collapsed[nid] = false;
+          state.focus = { type: "task", id: tid };
+          renderUnifiedStandaloneCanvas();
+          renderDrawer();
+          void fetchLiveTaskDetail(tid);
+          return;
+        }
+        const taskBtn = t.closest("[data-wf-task]");
+        if (taskBtn) {
+          ev.stopPropagation();
+          const tid = taskBtn.getAttribute("data-wf-task");
+          const same = state.focus && state.focus.type === "task" && state.focus.id === tid;
+          state.focus = same ? null : { type: "task", id: tid };
+          renderUnifiedStandaloneCanvas();
+          renderDrawer();
+          if (!same) void fetchLiveTaskDetail(tid);
+          return;
+        }
+        const nodeEl = t.closest("[data-wf-node]");
+        if (nodeEl) {
+          const nid = nodeEl.getAttribute("data-wf-node");
+          const ntype = nodeEl.getAttribute("data-wf-type");
+          const same = state.focus && state.focus.id === nid;
+          if (same) {
+            state.focus = null;
+          } else if (ntype === "module") {
+            state.focus = { type: "module", id: nid };
+          } else if (ntype === "xintegr") {
+            state.focus = { type: "xintegr", id: nid };
+          } else {
+            const obj = state.workflowModel.nodeById && state.workflowModel.nodeById.get(nid);
+            const tid = (obj && obj.task_id) || nid;
+            state.focus = { type: "task", id: tid };
+            void fetchLiveTaskDetail(tid);
+          }
+          renderUnifiedStandaloneCanvas();
+          renderDrawer();
+          return;
+        }
+      });
+    }
+    return true;
   }
 
   // ==================== 交互：拖拽模块 / 平移画布 / 光标缩放 / 点击选中 ====================
@@ -2178,7 +2414,14 @@
     renderCanvas();
   });
 
-  document.getElementById("btn-fit-view").addEventListener("click", fitToView);
+  document.getElementById("btn-fit-view").addEventListener("click", () => {
+    if (state.workflowModel && els.viewport.classList.contains("is-unified-mode")) {
+      state.wfUi.autoFit = true;
+      renderUnifiedStandaloneCanvas();
+      return;
+    }
+    fitToView();
+  });
   document.getElementById("btn-hud-fit").addEventListener("click", fitToView);
   document.getElementById("btn-zoom-in").addEventListener("click", () => zoomAt(1.18));
   document.getElementById("btn-zoom-out").addEventListener("click", () => zoomAt(1 / 1.18));

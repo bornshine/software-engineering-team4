@@ -275,10 +275,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         l2_projects: List[Dict[str, Any]] = []
         for item in o_eng.list_projects():
             pid = item["project_id"]
+            pname = item.get("project_name") or pid
             try:
                 status = o_eng.get_runtime_status(pid)
                 l2_projects.append({
                     "project_id": pid,
+                    "project_name": pname,
                     "spec_version": item.get("spec_version"),
                     "channel": status.get("channel"),
                     "confirmed": (status.get("channel") or {}).get("confirmed", 0),
@@ -287,7 +289,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "last_error": status.get("last_error"),
                 })
             except Exception as exc:
-                l2_projects.append({"project_id": pid, "error": str(exc)})
+                l2_projects.append({"project_id": pid, "project_name": pname, "error": str(exc)})
         proxy = srv.execution_url
         l3: Dict[str, Any] = {
             "available": False,
@@ -308,6 +310,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         last_sync = remote.get("last_sync")
                         l3["projects"].append({
                             "project_id": snap.get("project_id"),
+                            "project_name": snap.get("project_name") or snap.get("project_id"),
                             "spec_version": snap.get("spec_version"),
                             "remote_role": snap.get("remote_role"),
                             "worker_mode": snap.get("worker_mode"),
@@ -447,7 +450,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             links.append(
                 {
                     "project_id": pid,
-                    "project_name": (l1.get("project_name") if l1 else None) or pid,
+                    "project_name": (l1.get("project_name") if l1 else None) or (l2.get("project_name") if l2 else None) or pid,
                     "l1_stage": l1_stage,
                     "l1_version": l1_ver,
                     "l1_frozen_dir": l1_frozen_dir or None,

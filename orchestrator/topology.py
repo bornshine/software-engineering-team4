@@ -726,6 +726,7 @@ def _build_architecture_view(
     integrations: List[Dict[str, Any]],
     project_id: str,
     spec_version: str,
+    project_name: str = "",
     pilot: Optional[Dict[str, Any]] = None,
     overview: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
@@ -1204,6 +1205,7 @@ def _build_architecture_view(
         "backfill_mode": "visual_only" if is_backfill else None,
         "strategy_summary": str(arch.get("strategy_summary") or ""),
         "project_id": str(project_id or ""),
+        "project_name": str(project_name or project_id or ""),
         "spec_version": str(spec_version or ""),
         "fallback_reason": arch.get("fallback_reason"),
         "risks": _format_risks_list(arch.get("risks")),
@@ -1764,6 +1766,7 @@ def build_project_topology(
     topology: Dict[str, Any] = {
         "schema_version": "project-topology/v1",
         "project_id": str(getattr(session, "project_id", "") or ""),
+        "project_name": str(getattr(session, "project_name", "") or getattr(session, "project_id", "") or ""),
         "spec_version": str(getattr(session, "spec_version", "") or ""),
         "project_state": project_state,
         "generated_from": "read_only_derived",
@@ -1788,9 +1791,10 @@ def build_project_topology(
             "dispatched_count": len(dispatched),
         },
     }
+    arch_view: Optional[Dict[str, Any]] = None
     if architecture is not None:
         # v6 modular DAG view, derived read-only from the persisted arch plan + live state.
-        topology["architecture"] = _build_architecture_view(
+        arch_view = _build_architecture_view(
             architecture,
             descoping,
             tasks=tasks,
@@ -1798,7 +1802,938 @@ def build_project_topology(
             integrations=integrations_out,
             project_id=topology["project_id"],
             spec_version=topology["spec_version"],
+            project_name=topology["project_name"],
             pilot=plan.get("pilot") if isinstance(plan.get("pilot"), dict) else None,
             overview=overview,
         )
+        topology["architecture"] = arch_view
+    topology["workflow_dag"] = _build_workflow_dag(
+        session=session,
+        tasks=tasks,
+        groups_out=groups_out,
+        integrations_out=integrations_out,
+        qa_out=qa_out,
+        overview=overview,
+        arch_view=arch_view,
+        project_id=topology["project_id"],
+        project_name=topology["project_name"],
+        spec_version=topology["spec_version"],
+    )
     return topology
+
+
+_DISCIPLINE_BY_KIND = {
+    "TECH": "tech",
+    "SYS": "system",
+    "NAR": "narrative",
+    "ART": "art",
+    "AUD": "audio",
+    "INTEG": "integration_qa",
+    "XINTEG": "integration_qa",
+    "QA_FINAL": "integration_qa",
+}
+_DISCIPLINE_BY_ROLE = {
+    "ROLE_TECH_LEAD": "tech",
+    "ROLE_SYS_DEV": "system",
+    "ROLE_NARRATIVE": "narrative",
+    "ROLE_ART_2D": "art",
+    "ROLE_AUDIO": "audio",
+    "ROLE_QA_INTEG": "integration_qa",
+}
+_DISCIPLINE_LABEL_ZH = {
+    "tech": "基础工程",
+    "system": "程序",
+    "narrative": "叙事",
+    "art": "美术",
+    "audio": "音频",
+    "integration_qa": "联调终检",
+}
+_STATION_FALLBACK_DEFS = (
+    ("tech", "基础工程", "★", 2),
+    ("system", "系统程序", "⬡", 4),
+    ("narrative", "剧情叙事", "✦", 3),
+    ("art", "2D 美术", "◈", 3),
+    ("audio", "音频声景", "♪", 3),
+)
+_ENGINE_LABEL_ZH = {
+    "web-canvas-ts": "HTML5 / Canvas 2D",
+    "html5-web": "HTML5 / Canvas 2D",
+    "godot4-2d": "Godot 4 (2D)",
+    "godot-2d": "Godot 4 (2D)",
+}
+
+
+def _task_discipline(task: Dict[str, Any]) -> str:
+    kind = str(task.get("kind") or "").upper()
+    if kind in _DISCIPLINE_BY_KIND:
+        return _DISCIPLINE_BY_KIND[kind]
+    role = str(task.get("role") or "")
+    if role in _DISCIPLINE_BY_ROLE:
+        return _DISCIPLINE_BY_ROLE[role]
+    tid = str(task.get("task_id") or "").upper()
+    for prefix, disc in (("TECH", "tech"), ("SYS", "system"), ("NAR", "narrative"), ("ART", "art"), ("AUD", "audio")):
+        if tid.startswith(prefix):
+            return disc
+    return "system"
+
+
+def _status_bucket(state: Any, *, done: bool = False) -> str:
+    st = str(state or "PENDING").upper()
+    if done or st in ("SUCCEEDED", "APPROVED", "DONE", "RELEASED", "MILESTONE_ACTIVE", "PASS"):
+        return "resolved"
+    if st in ("FAILED", "FAIL", "BLOCKED", "WAITING_DECISION", "PENDING_GOD", "SCREEN_REJECTED", "REJECTED_BY_GOD", "TECH_REJECTED", "REWORK_REQUESTED", "QA_FAILED"):
+        return "blocked"
+    if st in ("RUNNING", "EXECUTING", "SCREENING", "SUBMITTED", "WAITING_VERIFY", "VERIFYING", "ACTIVE", "DISPATCHED", "TECH_ACCEPTED", "QA_FINAL_RUNNING"):
+        return "running"
+    return "queued"
+
+
+def _bucket_label_zh(bucket: str) -> str:
+    return {
+        "resolved": "已解决",
+        "running": "正在运行",
+        "queued": "正在排队",
+        "blocked": "阻塞/异常",
+    }.get(bucket, "正在排队")
+
+
+def _module_bucket(done: int, total: int, running: int, failed: int, blocked: int, dispatched_active: bool = False) -> str:
+    if total > 0 and done >= total:
+        return "resolved"
+    if failed > 0 or blocked > 0:
+        return "blocked"
+    if running > 0 or dispatched_active:
+        return "running"
+    return "queued"
+
+
+def _build_station_fallback(
+    tasks: Dict[str, Dict[str, Any]],
+    overview: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Build honest L2-side fallback station board when L3 live snapshot is unavailable."""
+    ov = overview if isinstance(overview, dict) else {}
+    e12 = ov.get("last_e12_report") if isinstance(ov.get("last_e12_report"), dict) else {}
+    e12_cap = e12.get("capacity") if isinstance(e12.get("capacity"), dict) else {}
+    e12_slots = e12_cap.get("slots") if isinstance(e12_cap.get("slots"), dict) else {}
+    has_e12 = bool(e12_slots)
+
+    active_by: Dict[str, List[Dict[str, Any]]] = {d: [] for d, _, _, _ in _STATION_FALLBACK_DEFS}
+    queued_by: Dict[str, List[Dict[str, Any]]] = {d: [] for d, _, _, _ in _STATION_FALLBACK_DEFS}
+    done_by: Dict[str, int] = {d: 0 for d, _, _, _ in _STATION_FALLBACK_DEFS}
+    failed_by: Dict[str, int] = {d: 0 for d, _, _, _ in _STATION_FALLBACK_DEFS}
+    review_active: List[Dict[str, Any]] = []
+    integ_active: List[Dict[str, Any]] = []
+    integ_queued: List[Dict[str, Any]] = []
+
+    for tid, t in sorted(tasks.items()):
+        disc = _task_discipline(t)
+        st = str(t.get("state") or "PENDING").upper()
+        done = _arch_task_is_done(t)
+        row = {
+            "item_id": tid,
+            "task_id": tid,
+            "title": str(t.get("title") or tid),
+            "group_id": None,
+            "state": st,
+            "stage_zh": TASK_STATE_ZH.get(st, st),
+        }
+        if disc == "integration_qa":
+            if st in ("RUNNING", "WAITING_VERIFY"):
+                integ_active.append(row)
+            elif not done and st in ("READY", "PENDING"):
+                integ_queued.append({**row, "wait_reason": "等待上游模块完成"})
+            continue
+        if disc not in active_by:
+            continue
+        if st == "WAITING_DECISION":
+            review_active.append({**row, "discipline": disc, "stage_zh": "待人工确认"})
+        elif st in ("RUNNING", "WAITING_VERIFY"):
+            active_by[disc].append({**row, "stage_zh": "审核中" if st == "WAITING_VERIFY" else "执行中"})
+        elif done:
+            done_by[disc] += 1
+        elif st in ("FAILED", "BLOCKED"):
+            failed_by[disc] += 1
+            queued_by[disc].append({**row, "wait_reason": "需重做" if st == "FAILED" else "等待前置"})
+        else:
+            queued_by[disc].append({**row, "wait_reason": "就绪待派" if st == "READY" else "等待前置"})
+
+    stations: List[Dict[str, Any]] = []
+    total_used = 0
+    total_limit_raw = (e12_slots.get("total") or {}).get("limit") if isinstance(e12_slots.get("total"), dict) else None
+    total_limit = int(total_limit_raw) if isinstance(total_limit_raw, int) else 10
+    for disc, label, suit, default_lim in _STATION_FALLBACK_DEFS:
+        slot_rec = e12_slots.get(disc) if isinstance(e12_slots.get(disc), dict) else {}
+        limit = int(slot_rec["limit"]) if isinstance(slot_rec.get("limit"), int) else default_lim
+        used = int(slot_rec["used"]) if isinstance(slot_rec.get("used"), int) else len(active_by[disc])
+        total_used += used
+        stations.append({
+            "station_id": disc,
+            "label": label,
+            "suit": suit,
+            "kind": "producer",
+            "used": used,
+            "limit": limit,
+            "free": max(0, limit - used),
+            "is_full": used >= limit,
+            "project_used": len(active_by[disc]),
+            "other_projects_used": max(0, used - len(active_by[disc])),
+            "active_tasks": active_by[disc],
+            "queued_tasks": queued_by[disc],
+            "pending_review_count": sum(1 for r in review_active if r.get("discipline") == disc),
+            "done_count": done_by[disc],
+            "failed_count": failed_by[disc],
+        })
+    stations.append({
+        "station_id": "review",
+        "label": "审校与把关",
+        "suit": "◎",
+        "kind": "review",
+        "used": len(review_active),
+        "limit": None,
+        "free": None,
+        "is_full": False,
+        "project_used": len(review_active),
+        "other_projects_used": 0,
+        "active_tasks": review_active,
+        "queued_tasks": [],
+        "pending_review_count": len(review_active),
+        "done_count": sum(done_by.values()),
+        "failed_count": sum(failed_by.values()),
+    })
+    l3_integ = ov.get("l3_integration") if isinstance(ov.get("l3_integration"), dict) else {}
+    stations.append({
+        "station_id": "integration_qa",
+        "label": "总合流与终检",
+        "suit": "◆",
+        "kind": "integration",
+        "used": len(integ_active),
+        "limit": None,
+        "free": None,
+        "is_full": False,
+        "project_used": len(integ_active),
+        "other_projects_used": 0,
+        "active_tasks": integ_active,
+        "queued_tasks": integ_queued,
+        "pending_review_count": 0,
+        "done_count": sum(1 for t in tasks.values() if _task_discipline(t) == "integration_qa" and _arch_task_is_done(t)),
+        "failed_count": sum(1 for t in tasks.values() if _task_discipline(t) == "integration_qa" and str(t.get("state") or "") in FAILED_TASK_STATES),
+        "summary": {
+            "state": l3_integ.get("state"),
+            "merged": None,
+            "expected_merged": None,
+            "expected_total": None,
+            "qa_passed": (l3_integ.get("qa_final") or {}).get("passed") if isinstance(l3_integ.get("qa_final"), dict) else None,
+        },
+    })
+    return {
+        "schema_version": "station-board/v1",
+        "source": "orchestrator_e12" if has_e12 else "orchestrator_fallback",
+        "total": {
+            "used": total_used,
+            "limit": total_limit,
+            "free": max(0, total_limit - total_used),
+            "is_full": total_used >= total_limit,
+        },
+        "stations": stations,
+    }
+
+
+def _can_reach(adj: Dict[str, List[str]], start: str, target: str) -> bool:
+    if start == target:
+        return True
+    visited = {start}
+    stack = [start]
+    while stack:
+        cur = stack.pop()
+        for nxt in adj.get(cur, ()):
+            if nxt == target:
+                return True
+            if nxt not in visited:
+                visited.add(nxt)
+                stack.append(nxt)
+    return False
+
+
+def _build_workflow_dag(
+    *,
+    session: SessionState,
+    tasks: Dict[str, Dict[str, Any]],
+    groups_out: List[Dict[str, Any]],
+    integrations_out: List[Dict[str, Any]],
+    qa_out: List[Dict[str, Any]],
+    overview: Optional[Dict[str, Any]],
+    arch_view: Optional[Dict[str, Any]],
+    project_id: str,
+    project_name: str,
+    spec_version: str,
+) -> Dict[str, Any]:
+    """Read-only, project-agnostic DAG projection (workflow-dag/v2).
+
+    Emits a pure flat graph ``{nodes, edges}`` with ZERO hardcoded stage columns or
+    fixed pipeline frames. Every node describes only its own real identity, tasks,
+    and constituents; every edge describes a real dependency, producer->consumer
+    contract combination, arbitration rule, module join, or deliverable convergence.
+    Layout depth is computed purely from the graph's acyclic directed edges by the
+    frontend general DAG engine.
+    """
+    ov = overview if isinstance(overview, dict) else {}
+    dispatched_map = ov.get("dispatched") if isinstance(ov.get("dispatched"), dict) else {}
+    l3_integ = ov.get("l3_integration") if isinstance(ov.get("l3_integration"), dict) else {}
+    l3_comp = ov.get("l3_completion") if isinstance(ov.get("l3_completion"), dict) else {}
+    qa_summary = (
+        l3_integ.get("qa_final")
+        if isinstance(l3_integ.get("qa_final"), dict)
+        else (ov.get("qa_final") if isinstance(ov.get("qa_final"), dict) else {})
+    )
+    tp = getattr(session, "tech_profile", None)
+    engine_id = str(getattr(tp, "engine_plugin_id", "") or "web-canvas-ts")
+    engine_label = _ENGINE_LABEL_ZH.get(engine_id, engine_id)
+
+    def _enrich_task(t: Dict[str, Any], *, module_id: Optional[str] = None) -> Dict[str, Any]:
+        disc = _task_discipline(t)
+        st = str(t.get("state") or "PENDING").upper()
+        done = bool(t.get("done")) or _arch_task_is_done(t)
+        bucket = _status_bucket(st, done=done)
+        return {
+            "task_id": str(t.get("task_id") or ""),
+            "title": str(t.get("title") or t.get("task_id") or ""),
+            "kind": str(t.get("kind") or ""),
+            "role": str(t.get("role") or ""),
+            "discipline": disc,
+            "discipline_label": _DISCIPLINE_LABEL_ZH.get(disc, disc),
+            "priority": str(t.get("priority") or ""),
+            "state": st,
+            "state_label": TASK_STATE_ZH.get(st, st),
+            "status_bucket": bucket,
+            "status_bucket_label": _bucket_label_zh(bucket),
+            "done": done,
+            "seq": t.get("seq"),
+            "quality_tier": str(t.get("quality_tier") or "Q3"),
+            "descoped": bool(t.get("descoped")),
+            "group_id": t.get("group_id"),
+            "module_id": module_id,
+            "depends_on": _as_str_list(t.get("depends_on")),
+            "estimate_hours": float(t.get("estimate_hours", 0.0) or 0.0),
+        }
+
+    nodes_out: List[Dict[str, Any]] = []
+    node_by_id: Dict[str, Dict[str, Any]] = {}
+    task_owner_node: Dict[str, str] = {}
+
+    def _register_node(node: Dict[str, Any]) -> None:
+        nid = str(node["id"])
+        if nid in node_by_id:
+            return
+        nodes_out.append(node)
+        node_by_id[nid] = node
+        if node.get("task_id"):
+            task_owner_node.setdefault(str(node["task_id"]), nid)
+        for t in node.get("tasks") or []:
+            tid = str(t.get("task_id") or "")
+            if tid:
+                task_owner_node[tid] = nid
+
+    # 1. Bootstrap node (if TECH tasks exist)
+    boot_tasks = [t for tid, t in sorted(tasks.items()) if t.get("kind") == "TECH" or tid.startswith("TECH-")]
+    boot_groups = [g for g in groups_out if g.get("group_kind") == "bootstrap"]
+    has_bootstrap = bool(boot_tasks)
+    if boot_tasks:
+        bt_rows = [_enrich_task(t, module_id="BOOTSTRAP") for t in boot_tasks]
+        b_done = sum(1 for r in bt_rows if r["done"])
+        b_run = sum(1 for r in bt_rows if r["status_bucket"] == "running")
+        b_blk = sum(1 for r in bt_rows if r["status_bucket"] == "blocked")
+        b_gids = [g["group_id"] for g in boot_groups]
+        b_active = any(str((dispatched_map.get(gid) or {}).get("status") or "") in ACTIVE_GROUP_STATUSES for gid in b_gids)
+        b_bucket = _module_bucket(b_done, len(bt_rows), b_run, 0, b_blk, b_active)
+        _register_node({
+            "id": "BOOTSTRAP",
+            "kind": "bootstrap",
+            "node_type": "bootstrap",
+            "task_id": bt_rows[0]["task_id"],
+            "title": "基础工程与技术定型",
+            "subtitle": "引擎骨架 · 共享契约 · 可运行基线",
+            "group_ids": b_gids,
+            "status_bucket": b_bucket,
+            "status_bucket_label": _bucket_label_zh(b_bucket),
+            "state": "DONE" if b_bucket == "resolved" else ("ACTIVE" if b_bucket == "running" else ("BLOCKED" if b_bucket == "blocked" else "PENDING")),
+            "done": b_done,
+            "total": len(bt_rows),
+            "progress_pct": round(b_done * 100.0 / len(bt_rows), 1) if bt_rows else 0.0,
+            "tasks": bt_rows,
+            "constituents": [],
+            "combines_from": [],
+        })
+
+    # 2. Module nodes (prefer arch_view.modules; fallback to production groups)
+    gdd_integ_map: Dict[str, Dict[str, Any]] = {}
+    runtime_integ: Optional[Dict[str, Any]] = None
+    for integ in integrations_out:
+        tid = str(integ.get("task_id") or "")
+        if tid == "INTEG-RUNTIME":
+            runtime_integ = integ
+        elif tid.startswith("INTEG-"):
+            gdd_key = str(integ.get("module_id") or tid[len("INTEG-"):])
+            gdd_integ_map[gdd_key] = integ
+
+    module_nodes: List[Dict[str, Any]] = []
+    module_by_id: Dict[str, Dict[str, Any]] = {}
+    hard_dep_pairs: List[Tuple[str, str, str]] = []
+    # Aggregated contract / arbitration links between distinct modules: (src, dst) -> info
+    cross_pair_map: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    if arch_view and arch_view.get("modules"):
+        for mod in arch_view["modules"]:
+            mid = str(mod["module_id"])
+            gdd_ref = str(mod.get("gdd_ref") or "")
+            target_integ = gdd_integ_map.get(gdd_ref) or gdd_integ_map.get(mid)
+            merge_target_id = target_integ["task_id"] if target_integ else None
+            t_rows = [_enrich_task(t, module_id=mid) for t in _as_list(mod.get("tasks"))]
+            done = sum(1 for r in t_rows if r["done"])
+            running = sum(1 for r in t_rows if r["status_bucket"] == "running")
+            blocked = sum(1 for r in t_rows if r["status_bucket"] == "blocked")
+            queued = max(0, len(t_rows) - done - running - blocked)
+            gids = _as_str_list(mod.get("group_ids"))
+            disp_active = any(str((dispatched_map.get(gid) or {}).get("status") or "") in ACTIVE_GROUP_STATUSES for gid in gids)
+            bucket = _module_bucket(done, len(t_rows), running, 0, blocked, disp_active)
+            node = {
+                "id": mid,
+                "kind": "module",
+                "module_id": mid,
+                "node_type": "module",
+                "title": str(mod.get("title") or mid),
+                "gdd_ref": gdd_ref,
+                "merge_target_id": merge_target_id,
+                "core": bool(mod.get("core")),
+                "priority": str(mod.get("priority") or ""),
+                "pilot_role": mod.get("pilot_role"),
+                "order": int(mod.get("order") or 0),
+                "module_depends_on": _as_str_list(mod.get("module_depends_on")),
+                "module_blocks": _as_str_list(mod.get("module_blocks")),
+                "group_ids": gids,
+                "group_status": dict(mod.get("group_status") or {}),
+                "xintegr_ids": _as_str_list(mod.get("xintegr_ids")),
+                "state": str(mod.get("state") or "PENDING"),
+                "state_label": str(mod.get("state_label") or ""),
+                "status_bucket": bucket,
+                "status_bucket_label": _bucket_label_zh(bucket),
+                "done": done,
+                "total": len(t_rows),
+                "running": running,
+                "queued": queued,
+                "blocked": blocked,
+                "progress_pct": round(done * 100.0 / len(t_rows), 1) if t_rows else 0.0,
+                "tasks": t_rows,
+                "constituents": [],
+                "combines_from": [],
+            }
+            module_nodes.append(node)
+            module_by_id[mid] = node
+            _register_node(node)
+            for dep_mid in node["module_depends_on"]:
+                hard_dep_pairs.append((dep_mid, mid, f"前置模块依赖：{dep_mid} → {mid}"))
+
+        for link in _as_list(arch_view.get("cross_links")):
+            if not isinstance(link, dict):
+                continue
+            src = str(link.get("from_module") or "")
+            dst = str(link.get("to_module") or "")
+            if not src or not dst or src == dst:
+                continue
+            lkind = str(link.get("kind") or "contract").lower()
+            is_hard = bool(link.get("hard")) and lkind == "dependency"
+            syms = _as_str_list(link.get("symbols"))
+            rat = str(link.get("rationale") or "").strip()
+            if is_hard:
+                hard_dep_pairs.append((src, dst, rat or f"硬依赖：{src} → {dst}"))
+                continue
+            pair = (src, dst)
+            rec = cross_pair_map.setdefault(
+                pair,
+                {"from": src, "to": dst, "relation": "combine", "symbols": [], "rationales": [], "has_arbitration": False},
+            )
+            if lkind == "arbitration":
+                rec["has_arbitration"] = True
+            for s in syms:
+                if s not in rec["symbols"]:
+                    rec["symbols"].append(s)
+            if rat and rat not in rec["rationales"]:
+                rec["rationales"].append(rat)
+    else:
+        prod_groups = [g for g in groups_out if g.get("group_kind") == "production"]
+        boot_ids = {g["group_id"] for g in boot_groups}
+        prod_ids = {g["group_id"] for g in prod_groups}
+        for idx, g in enumerate(prod_groups):
+            gid = g["group_id"]
+            gdd_ref = str(g.get("gdd_ref") or g.get("module_id") or gid)
+            target_integ = gdd_integ_map.get(gdd_ref)
+            t_rows = [_enrich_task({**t, "group_id": gid}, module_id=gid) for t in _as_list(g.get("tasks"))]
+            done = sum(1 for r in t_rows if r["done"])
+            running = sum(1 for r in t_rows if r["status_bucket"] == "running")
+            blocked = sum(1 for r in t_rows if r["status_bucket"] == "blocked")
+            queued = max(0, len(t_rows) - done - running - blocked)
+            disp_active = str(g.get("status") or "") in ACTIVE_GROUP_STATUSES
+            bucket = _module_bucket(done, len(t_rows), running, 0, blocked, disp_active)
+            deps = [d for d in _as_str_list(g.get("depends_on")) if d in prod_ids and d not in boot_ids]
+            node = {
+                "id": gid,
+                "kind": "module",
+                "module_id": gid,
+                "node_type": "module",
+                "title": str(g.get("module_title") or gid),
+                "gdd_ref": gdd_ref,
+                "merge_target_id": target_integ["task_id"] if target_integ else None,
+                "core": True,
+                "priority": "P0",
+                "pilot_role": g.get("pilot_role"),
+                "order": idx + 1,
+                "module_depends_on": deps,
+                "module_blocks": [],
+                "group_ids": [gid],
+                "group_status": {gid: str(g.get("status") or "PENDING")},
+                "xintegr_ids": [],
+                "state": "DONE" if bucket == "resolved" else ("ACTIVE" if bucket == "running" else "PENDING"),
+                "state_label": _bucket_label_zh(bucket),
+                "status_bucket": bucket,
+                "status_bucket_label": _bucket_label_zh(bucket),
+                "done": done,
+                "total": len(t_rows),
+                "running": running,
+                "queued": queued,
+                "blocked": blocked,
+                "progress_pct": round(done * 100.0 / len(t_rows), 1) if t_rows else 0.0,
+                "tasks": t_rows,
+                "constituents": [],
+                "combines_from": [],
+            }
+            module_nodes.append(node)
+            module_by_id[gid] = node
+            _register_node(node)
+            for dep_gid in deps:
+                hard_dep_pairs.append((dep_gid, gid, f"前置模块依赖：{dep_gid} → {gid}"))
+
+    # 3. Join / Merge nodes (INTEG-GDD-* + executable XINTEG-*)
+    merge_nodes: List[Dict[str, Any]] = []
+    fine_xintegr_nodes: List[Dict[str, Any]] = []
+    modules_by_integ: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for m in module_nodes:
+        if m.get("merge_target_id"):
+            modules_by_integ[str(m["merge_target_id"])].append(m)
+
+    for gdd_key in sorted(gdd_integ_map.keys()):
+        integ = gdd_integ_map[gdd_key]
+        iid = str(integ["task_id"])
+        src_mods = modules_by_integ.get(iid) or []
+        if not src_mods:
+            # Also resolve upstream owners directly from INTEG task's depends_on
+            dep_owner_ids = []
+            for dep_tid in _as_str_list(integ.get("depends_on")):
+                own = task_owner_node.get(dep_tid)
+                if own and own in module_by_id and own not in dep_owner_ids:
+                    dep_owner_ids.append(own)
+            src_mods = [module_by_id[mid] for mid in dep_owner_ids]
+        src_ids = [m["id"] for m in src_mods]
+        constituents = [{"id": m["id"], "module_id": m["id"], "title": m["title"], "status_bucket": m["status_bucket"]} for m in src_mods]
+        done_mods = sum(1 for m in src_mods if m["status_bucket"] == "resolved")
+        raw_title = str(integ.get("title") or iid).split("· 模块联调")[0].strip()
+        st = str(integ.get("state") or "PENDING").upper()
+        bucket = _status_bucket(st)
+        mnode = {
+            "id": iid,
+            "kind": "join",
+            "task_id": iid,
+            "node_type": "module_merge",
+            "gdd_ref": gdd_key,
+            "title": f"{raw_title} · 模块合并",
+            "source_module_ids": src_ids,
+            "source_modules": constituents,
+            "constituents": constituents,
+            "done_modules": done_mods,
+            "total_modules": len(src_mods),
+            "state": st,
+            "state_label": TASK_STATE_ZH.get(st, st),
+            "status_bucket": bucket,
+            "status_bucket_label": _bucket_label_zh(bucket),
+            "is_executable_seam": True,
+            "tasks": [],
+            "combines_from": [],
+        }
+        merge_nodes.append(mnode)
+        _register_node(mnode)
+
+    xintegr_src = _as_list((arch_view or {}).get("xintegr"))
+    has_module_merges = bool(merge_nodes)
+    for x in xintegr_src:
+        if not isinstance(x, dict):
+            continue
+        xid = str(x.get("node_id") or x.get("task_id") or "")
+        if not xid:
+            continue
+        src_ids = [mid for mid in _as_str_list(x.get("module_ids")) if mid in module_by_id]
+        st = str(x.get("state") or "PENDING").upper()
+        receipt = x.get("seam_receipt") if isinstance(x.get("seam_receipt"), dict) else None
+        checks = _as_str_list(x.get("checks"))
+        is_exec = bool(
+            xid.upper().startswith("XINTEG-STATIC")
+            or receipt is not None
+            or x.get("group_id")
+            or any(c.startswith("SEAM.") for c in checks)
+            or not has_module_merges
+        )
+        effective_st = str((receipt or {}).get("status") or st).upper()
+        bucket = _status_bucket(effective_st)
+        constituents = [{"id": mid, "module_id": mid, "title": module_by_id[mid]["title"], "status_bucket": module_by_id[mid]["status_bucket"]} for mid in src_ids]
+        x_entry = {
+            "id": xid,
+            "kind": "join",
+            "task_id": xid,
+            "node_type": "xintegr",
+            "title": str(x.get("title") or xid),
+            "source_module_ids": src_ids,
+            "source_modules": constituents,
+            "constituents": constituents,
+            "trigger_task_ids": _as_str_list(x.get("trigger_task_ids")),
+            "symbols": _as_str_list(x.get("symbols")),
+            "checks": checks,
+            "state": effective_st,
+            "state_label": TASK_STATE_ZH.get(effective_st, effective_st),
+            "status_bucket": bucket,
+            "status_bucket_label": _bucket_label_zh(bucket),
+            "is_executable_seam": is_exec,
+            "seam_receipt": receipt,
+            "diagnosis": x.get("diagnosis"),
+            "tasks": [],
+            "combines_from": [],
+        }
+        if is_exec:
+            merge_nodes.append(x_entry)
+            _register_node(x_entry)
+        else:
+            fine_xintegr_nodes.append(x_entry)
+
+    # 4. Global runtime integration node (INTEG-RUNTIME, when present)
+    runtime_node_id: Optional[str] = None
+    if runtime_integ is not None:
+        rt_id = str(runtime_integ["task_id"])
+        rt_st = str(runtime_integ.get("state") or "PENDING").upper()
+        rt_bucket = _status_bucket(rt_st)
+        prod_total = len([g for g in groups_out if g.get("group_kind") in ("production", "bootstrap")])
+        prod_merged = sum(1 for g in groups_out if g.get("group_kind") in ("production", "bootstrap") and g.get("status") == "MILESTONE_ACTIVE")
+        runtime_node_id = rt_id
+        _register_node({
+            "id": rt_id,
+            "kind": "join",
+            "task_id": rt_id,
+            "node_type": "runtime_merge",
+            "title": "全局运行时总合流",
+            "subtitle": f"全模块装配与运行基线 · {engine_label}",
+            "state": rt_st,
+            "state_label": TASK_STATE_ZH.get(rt_st, rt_st),
+            "status_bucket": rt_bucket,
+            "status_bucket_label": _bucket_label_zh(rt_bucket),
+            "merged_groups": prod_merged,
+            "total_groups": prod_total,
+            "head_commit_short": l3_integ.get("head_commit_short"),
+            "tasks": [],
+            "constituents": [],
+            "combines_from": [],
+        })
+
+    # 5. Final Deliverable / QA-FINAL terminal node
+    qa_node = qa_out[0] if qa_out else None
+    qa_tid = qa_node["task_id"] if qa_node else "QA-FINAL"
+    qa_st = str((qa_node or {}).get("state") or "PENDING").upper()
+    proj_st = str(_enum_value(getattr(session, "project_state", "")) or "")
+    qa_passed = qa_summary.get("passed") if isinstance(qa_summary.get("passed"), bool) else (qa_st == "SUCCEEDED" or proj_st == "RELEASED")
+    release_tag = l3_comp.get("release_tag") or (qa_summary.get("release_tag") if isinstance(qa_summary, dict) else None)
+    ver_mode = str((qa_summary or {}).get("verification_mode") or "").lower() or None
+    real_entry = (qa_summary or {}).get("real_entry") if isinstance((qa_summary or {}).get("real_entry"), dict) else None
+    real_entry_passed = real_entry.get("passed") if isinstance(real_entry, dict) else None
+    if proj_st == "RELEASED":
+        deliv_bucket = "resolved"
+        deliv_label = "已产出最终交付包"
+    elif proj_st == "QA_FAILED" or qa_st in FAILED_TASK_STATES:
+        deliv_bucket = "blocked"
+        deliv_label = "终检未通过"
+    elif proj_st == "AWAITING_RELEASE" or qa_st == "SUCCEEDED":
+        deliv_bucket = "resolved"
+        deliv_label = "终检通过 · 待封版"
+    elif qa_st in IN_FLIGHT_TASK_STATES or str(l3_integ.get("state") or "") == "QA_FINAL_RUNNING":
+        deliv_bucket = "running"
+        deliv_label = "终检验收中"
+    else:
+        deliv_bucket = "queued"
+        deliv_label = "等待上游合流"
+
+    prod_total_all = len([g for g in groups_out if g.get("group_kind") in ("production", "bootstrap", "integration")])
+    prod_done_all = sum(1 for g in groups_out if g.get("group_kind") in ("production", "bootstrap", "integration") and g.get("status") == "MILESTONE_ACTIVE")
+    final_deliverable = {
+        "id": "FINAL-DELIVERABLE",
+        "kind": "deliverable",
+        "task_id": qa_tid,
+        "node_type": "deliverable",
+        "title": "最终可玩交付产物",
+        "project_id": project_id,
+        "project_name": project_name or project_id,
+        "spec_version": spec_version,
+        "engine_plugin_id": engine_id,
+        "engine_label": engine_label,
+        "project_state": proj_st,
+        "state": qa_st,
+        "state_label": deliv_label,
+        "status_bucket": deliv_bucket,
+        "status_bucket_label": _bucket_label_zh(deliv_bucket),
+        "integration_state": l3_integ.get("state"),
+        "merged_groups": prod_done_all,
+        "total_groups": prod_total_all,
+        "head_commit_short": l3_integ.get("head_commit_short") or (str(l3_comp.get("head_commit") or "")[:8] or None),
+        "qa_passed": qa_passed if (qa_summary or proj_st in ("RELEASED", "AWAITING_RELEASE", "QA_FAILED")) else None,
+        "release_eligible": (qa_summary or {}).get("release_eligible"),
+        "verification_mode": ver_mode,
+        "real_entry_passed": real_entry_passed,
+        "release_tag": release_tag,
+        "report_ref": getattr(session, "qa_final_report_ref", None) or l3_comp.get("report_ref"),
+        "artifact_summary": (
+            f"已封版 {release_tag} · {engine_label}"
+            if release_tag
+            else (
+                f"{engine_label} · 已合流 {prod_done_all}/{prod_total_all} 组"
+                if prod_total_all
+                else f"{engine_label} · 终验交付包"
+            )
+        ),
+        "tasks": [],
+        "constituents": [],
+        "combines_from": [],
+    }
+    _register_node(final_deliverable)
+
+    # 6. Extract additional direct cross-node task dependencies from session.tasks / session.edges
+    #    (automatically captures arbitrary topologies like JoinA -> Module4 or Module1 -> Module3
+    #     even when architecture_plan didn't explicitly repeat them!)
+    for tid, t in sorted(tasks.items()):
+        dst_nid = task_owner_node.get(tid)
+        if not dst_nid or dst_nid in ("BOOTSTRAP", runtime_node_id, "FINAL-DELIVERABLE"):
+            continue
+        dst_node = node_by_id.get(dst_nid)
+        if not dst_node or dst_node.get("node_type") in ("module_merge", "xintegr"):
+            continue
+        for dep_tid in _as_str_list(t.get("depends_on")):
+            src_nid = task_owner_node.get(dep_tid)
+            if not src_nid or src_nid == dst_nid or src_nid == "BOOTSTRAP":
+                continue
+            hard_dep_pairs.append((src_nid, dst_nid, f"任务前置依赖：{dep_tid} → {tid}"))
+
+    # 7. Assemble unified directed DAG edges with strict acyclic-spine guarantee
+    edges_out: List[Dict[str, Any]] = []
+    seen_pair_rel: set[Tuple[str, str, str]] = set()
+    seen_any_pair: set[Tuple[str, str]] = set()
+    spine_adj: Dict[str, List[str]] = defaultdict(list)
+
+    def _add_edge(
+        src: str,
+        dst: str,
+        relation: str,
+        label: str,
+        *,
+        symbols: Optional[List[str]] = None,
+        rationale: str = "",
+        is_primary: bool = True,
+        allow_back_cycle: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        if not src or not dst or src == dst:
+            return None
+        if src not in node_by_id or dst not in node_by_id:
+            return None
+        key = (src, dst, relation)
+        if key in seen_pair_rel:
+            return None
+        would_cycle = _can_reach(spine_adj, dst, src)
+        if would_cycle and not allow_back_cycle:
+            return None
+        seen_pair_rel.add(key)
+        seen_any_pair.add((src, dst))
+        directed = not would_cycle
+        if directed:
+            spine_adj[src].append(dst)
+        entry = {
+            "id": f"e-{len(edges_out) + 1:03d}",
+            "from": src,
+            "to": dst,
+            "relation": relation,
+            "kind": relation,  # compat alias
+            "label": label,
+            "symbols": list(symbols or []),
+            "rationale": rationale,
+            "directed": directed,
+            "is_primary": bool(is_primary and directed),
+            "is_cyclic_back": bool(would_cycle),
+        }
+        edges_out.append(entry)
+        return entry
+
+    # Tier 1: Hard dependencies (module_depends_on + cross-node task depends_on)
+    hard_dedup: Dict[Tuple[str, str], str] = {}
+    for src, dst, lbl in hard_dep_pairs:
+        if src in node_by_id and dst in node_by_id and src != dst:
+            hard_dedup.setdefault((src, dst), lbl)
+    for (src, dst), lbl in sorted(hard_dedup.items()):
+        _add_edge(src, dst, "dependency", lbl, is_primary=True, allow_back_cycle=False)
+
+    # Tier 2: Directed producer -> consumer contract & arbitration links between modules
+    # Sort deterministically: arbitration first, then higher symbol count, then lexicographical
+    cross_items = sorted(
+        cross_pair_map.values(),
+        key=lambda r: (0 if r["has_arbitration"] else 1, -len(r["symbols"]), r["from"], r["to"]),
+    )
+    for rec in cross_items:
+        src, dst = rec["from"], rec["to"]
+        if (src, dst) in seen_any_pair:
+            continue
+        rel = "arbitration" if rec["has_arbitration"] else "combine"
+        syms = rec["symbols"]
+        sym_preview = "、".join(syms[:3]) + (f" 等 {len(syms)} 项" if len(syms) > 3 else "")
+        if rel == "arbitration":
+            lbl = f"结合与仲裁：{src} → {dst}" + (f"（{sym_preview}）" if sym_preview else "")
+        else:
+            lbl = f"结合前置模块：{src} → {dst}" + (f"（消费 {sym_preview}）" if sym_preview else "")
+        _add_edge(
+            src,
+            dst,
+            rel,
+            lbl,
+            symbols=syms,
+            rationale="；".join(rec["rationales"][:2]),
+            is_primary=True,
+            allow_back_cycle=True,
+        )
+
+    # Tier 3: Module Merge / Join edges (constituents -> merge node)
+    module_connected_to_merge: set[str] = set()
+    for mn in merge_nodes:
+        rel = "merge" if mn["node_type"] == "module_merge" else "seam"
+        for src_mid in mn.get("source_module_ids") or []:
+            if src_mid in node_by_id:
+                _add_edge(
+                    src_mid,
+                    mn["id"],
+                    rel,
+                    f"{src_mid} 合并入 {mn['title']}",
+                    is_primary=True,
+                    allow_back_cycle=False,
+                )
+                module_connected_to_merge.add(src_mid)
+
+    # Tier 4: Bootstrap dispatch ONLY to true entry roots (nodes with no non-bootstrap upstream in spine)
+    if has_bootstrap:
+        has_non_boot_in: set[str] = set()
+        for src, outs in spine_adj.items():
+            if src == "BOOTSTRAP":
+                continue
+            for dst in outs:
+                has_non_boot_in.add(dst)
+        root_targets = [m["id"] for m in module_nodes if m["id"] not in has_non_boot_in]
+        if not root_targets:
+            root_targets = [mn["id"] for mn in merge_nodes if mn["id"] not in has_non_boot_in]
+        if not root_targets and runtime_node_id:
+            root_targets = [runtime_node_id]
+        if not root_targets:
+            root_targets = ["FINAL-DELIVERABLE"]
+        for dst in root_targets:
+            _add_edge(
+                "BOOTSTRAP",
+                dst,
+                "dispatch",
+                f"技术定型完成 → 启动 {dst}",
+                is_primary=True,
+                allow_back_cycle=False,
+            )
+
+    # Tier 5: Convergence to runtime_merge / FINAL-DELIVERABLE for any open leaf nodes
+    terminal_sink = runtime_node_id or "FINAL-DELIVERABLE"
+    # Any merge node that doesn't already feed another module/join connects to terminal_sink
+    for mn in merge_nodes:
+        mid = mn["id"]
+        has_downstream_work = any(
+            dst not in (runtime_node_id, "FINAL-DELIVERABLE")
+            for dst in spine_adj.get(mid, ())
+        )
+        if not has_downstream_work:
+            _add_edge(
+                mid,
+                terminal_sink,
+                "converge" if runtime_node_id else "deliver",
+                f"{mn['title']} → 汇入总合流" if runtime_node_id else f"{mn['title']} → 终验交付",
+                is_primary=True,
+                allow_back_cycle=False,
+            )
+
+    # Any module not connected to a merge node and without downstream module/join feeds terminal_sink
+    for m in module_nodes:
+        mid = m["id"]
+        if mid in module_connected_to_merge:
+            continue
+        if not spine_adj.get(mid):
+            _add_edge(
+                mid,
+                terminal_sink,
+                "converge" if runtime_node_id else "deliver",
+                f"{mid} → 汇入总合流" if runtime_node_id else f"{mid} → 终验交付",
+                is_primary=True,
+                allow_back_cycle=False,
+            )
+
+    if runtime_node_id:
+        _add_edge(
+            runtime_node_id,
+            "FINAL-DELIVERABLE",
+            "deliver",
+            "全局合流通过 → 终验并产出最终文件",
+            is_primary=True,
+            allow_back_cycle=False,
+        )
+
+    # 8. Populate combines_from[] on every module/node from real incoming module edges
+    for e in edges_out:
+        if e["relation"] not in ("dependency", "combine", "arbitration"):
+            continue
+        src_node = node_by_id.get(e["from"])
+        dst_node = node_by_id.get(e["to"])
+        if not src_node or not dst_node:
+            continue
+        if src_node["id"] == "BOOTSTRAP":
+            continue
+        dst_node["combines_from"].append({
+            "id": src_node["id"],
+            "title": src_node.get("title") or src_node["id"],
+            "relation": e["relation"],
+            "symbols": e.get("symbols") or [],
+            "rationale": e.get("rationale") or e.get("label") or "",
+        })
+
+    # Summary counts across all real tasks
+    bucket_counts = {"resolved": 0, "running": 0, "queued": 0, "blocked": 0}
+    for t in tasks.values():
+        b = _status_bucket(t.get("state"), done=_arch_task_is_done(t))
+        bucket_counts[b] += 1
+
+    return {
+        "schema_version": "workflow-dag/v2",
+        "project_id": project_id,
+        "project_name": project_name or project_id,
+        "spec_version": spec_version,
+        "nodes": nodes_out,
+        "edges": edges_out,
+        "fine_xintegr": fine_xintegr_nodes,
+        "final_deliverable": final_deliverable,
+        "station_fallback": _build_station_fallback(tasks, overview),
+        "counts": {
+            **bucket_counts,
+            "total_tasks": len(tasks),
+            "nodes_total": len(nodes_out),
+            "edges_total": len(edges_out),
+            "modules_total": len(module_nodes),
+            "merge_nodes_total": len(merge_nodes),
+            "fine_xintegr_total": len(fine_xintegr_nodes),
+        },
+    }

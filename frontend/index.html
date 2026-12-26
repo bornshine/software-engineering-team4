@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>制作排程 · 第二层编排工程台</title>
-<link rel="stylesheet" href="styles.css?v=7.0.1" />
+<link rel="stylesheet" href="styles.css?v=7.1.0" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -117,12 +117,7 @@
             <button class="seg-btn tab-btn hidden" data-tab="execution" type="button">产出验收</button>
           </div>
           <div class="edge-controls" id="dag-toolbar">
-            <span class="edge-label">视图</span>
-            <div class="seg-switch seg-compact" id="dag-view-switch" role="group" aria-label="制作流程视图">
-              <button class="seg-btn dag-view-btn active" data-dag-view="architecture" type="button" title="v6.2 模块化架构视图：模块卡片 + 任务 + 波次顺序 + 跨模块关联 + 联调节点">架构视图</button>
-              <button class="seg-btn dag-view-btn" data-dag-view="swimlane" type="button" title="v6.2 模块 × 四阶段泳道：每个模块一行，四个阶段各自的小任务 + 前置/下游 + 联调检查点">四阶段泳道</button>
-            </div>
-            <a id="btn-open-arch-standalone" class="arch-open-standalone-btn" href="architecture.html" target="_blank" rel="noopener" title="在独立全屏页面打开架构关系画布（支持拖动模块、放大缩小、规整连线与全中文详情）">独立架构画布 ↗</a>
+            <a id="btn-open-arch-standalone" class="arch-open-standalone-btn" href="architecture.html" target="_blank" rel="noopener" title="在独立全屏画布中打开制作工作流 DAG 与岗位工作位实时看板">全屏画布 ↗</a>
             <span id="dag-legacy-edge-controls" class="dag-legacy-edge-controls hidden">
               <span class="edge-label">连线</span>
               <div class="seg-switch seg-compact">
@@ -134,20 +129,8 @@
           </div>
         </div>
 
-        <!-- 制作流程 -->
+        <!-- 制作流程（统一左→右 DAG 分派汇聚视图 + 实时岗位工作位看板） -->
         <div id="tab-dag" class="tab-content active">
-          <div class="legend-strip">
-            <span><i class="dot st-PENDING"></i>未开始</span>
-            <span><i class="dot st-READY"></i>待执行</span>
-            <span><i class="dot st-RUNNING"></i>制作中</span>
-            <span><i class="dot st-WAITING_VERIFY"></i>审核中</span>
-            <span><i class="dot st-WAITING_DECISION"></i>待你确认</span>
-            <span><i class="dot st-SUCCEEDED"></i>已完成</span>
-            <span><i class="dot st-FAILED"></i>需重做</span>
-            <span><i class="dot st-BLOCKED"></i>受阻</span>
-            <span class="leg-sep" aria-hidden="true">|</span>
-            <span><i class="line-gold"></i>核心主线</span>
-          </div>
           <div id="dag-canvas-wrap" class="dag-wrap"></div>
         </div>
 
@@ -224,8 +207,9 @@
     </div>
   </div>
 
-  <script src="execution.js?v=7.0.0"></script>
-  <script src="execution-checks.js?v=7.0.0"></script>
-<script src="app.js?v=7.0.5"></script>
+  <script src="workflow_dag.js?v=7.1.0"></script>
+  <script src="execution.js?v=7.1.0"></script>
+  <script src="execution-checks.js?v=7.1.0"></script>
+<script src="app.js?v=7.1.0"></script>
 </body>
 </html>

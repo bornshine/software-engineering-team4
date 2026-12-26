@@ -96,6 +96,7 @@ class Manifest(BaseModel):
 
     contract_version: str
     project_id: Identifier
+    project_name: Optional[str] = None
     spec_version: Identifier
     parent_version: Optional[Identifier] = None
     canonical_sha256: str
@@ -752,6 +753,7 @@ class GitCommitEntry(BaseModel):
 class SessionState(BaseModel):
     schema_version: str = "orchestrator_session/v1"
     project_id: Identifier
+    project_name: str = ""
     spec_version: Identifier
     parent_version: Optional[Identifier] = None
     canonical_sha256: str

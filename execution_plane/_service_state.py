@@ -19,6 +19,7 @@ from se_contracts.integration import (
 from se_contracts.protocol import IntegrationError
 from se_contracts.schemas import OrchestratorError, ProjectState, TaskKind, TaskStatus
 
+from .capacity import build_station_board
 from .integ_runtime import plan_extension_added_groups
 from .remote import ROUTES
 from .rework import active_freezes, downstream
@@ -665,16 +666,40 @@ class _ServiceStateMixin:
                     "confirmed": sync_row[3], "pending": sync_row[4], "errors": json.loads(sync_row[5]),
                 } if sync_row else None),
             }
+        integration_proj = self._integration_projection(db, key)
+        all_plans = [plan] if plan else []
+        for pid_row, spec_row, state_row in db.execute(
+            "SELECT project_id, spec_version, state FROM execution_plans"
+        ):
+            if (pid_row, spec_row) == key:
+                continue
+            try:
+                other_plan = json.loads(state_row)
+            except ValueError:
+                continue
+            if isinstance(other_plan, dict) and isinstance(other_plan.get("dispatched"), dict):
+                all_plans.append(other_plan)
+        station_board = build_station_board(
+            all_plans,
+            plan or graph,
+            session,
+            self.capacity_limits,
+            time.time(),
+            integration=integration_proj,
+            template=self.templates.get(key),
+        )
         return {
             "interface_version": INTERFACE_VERSION,
             "integration_owner": self.integration_owner,
-            "integration": self._integration_projection(db, key),
+            "integration": integration_proj,
             **({"remote_role": role, "remote": remote_status} if role else {}),
             "project_id": key[0],
+            "project_name": getattr(session, "project_name", "") or key[0],
             "spec_version": key[1],
             "worker_mode": "api" if not self.force_mock and _roster_is_live(self._roster(db, key[0])[1]) else "deterministic_mock",
             "e8_mode": "real" if self.e8_check_config else "pilot",
             "capacity": capacity,
+            "station_board": station_board,
             "historical_deliveries": history,
             "can_dispatch": any(entry["can_dispatch"] for entry in entries),
             "dispatch_blocker": _svc().dispatch_blocker(session),
@@ -1173,9 +1198,12 @@ class _ServiceStateMixin:
             ],
         }
         return {
-            "project_id": session.project_id, "spec_version": snap["spec_version"],
+            "project_id": session.project_id,
+            "project_name": getattr(session, "project_name", "") or session.project_id,
+            "spec_version": snap["spec_version"],
             "worker_mode": snap["worker_mode"], "last_event_seq": snap["last_event_seq"],
             "plan_revision": snap["plan"]["revision_seq"], "capacity": snap.get("capacity"),
+            "station_board": snap.get("station_board"),
             "integration": screen_integration,
             "groups": out_groups, "events": events[:15],
         }

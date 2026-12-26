@@ -26,7 +26,7 @@ from se_contracts.contracts_builder import (
     get_task_writable_paths,
     propose_tech_profile,
 )
-from se_contracts.handoff import load_handoff_bundle
+from se_contracts.handoff import load_handoff_bundle, resolve_project_display_name
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.schemas import (
     SAFE_IDENTIFIER_RE,
@@ -73,6 +73,7 @@ STATIC_MAP = {
     "/index.html": "index.html",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
+    "/workflow_dag.js": "workflow_dag.js",
     "/execution.js": "execution.js",
     "/execution-checks.js": "execution-checks.js",
     "/screen.html": "screen.html",
@@ -99,6 +100,7 @@ def _build_local_session_from_bundle(
     *,
     engine_plugin_id: Optional[str] = None,
     selection_source: Optional[str] = None,
+    base_dir: Optional[Path] = None,
 ) -> SessionState:
     """Build a standalone L3 mirror SessionState directly from an immutable L1 handoff bundle."""
     if isinstance(engine_plugin_id, str):
@@ -188,8 +190,16 @@ def _build_local_session_from_bundle(
     se_contract, _ = build_state_events_contract(bundle)
     asset_contract = build_asset_schemas_contract()
     budget_cfg = config.get("budget", {})
+    display_name = resolve_project_display_name(
+        bundle.manifest.project_id,
+        manifest=bundle.manifest,
+        handoff_dir=handoff_dir,
+        master_gdd_markdown=bundle.master_gdd_markdown,
+        base_dir=base_dir,
+    )
     return SessionState(
         project_id=bundle.manifest.project_id,
+        project_name=display_name,
         spec_version=bundle.manifest.spec_version,
         parent_version=bundle.manifest.parent_version,
         scope_tier=bundle.manifest.scope_tier,
@@ -957,6 +967,7 @@ class StandaloneExecutionRuntime:
                 self.config,
                 engine_plugin_id=engine_plugin_id,
                 selection_source=selection_source,
+                base_dir=self.base_dir,
             )
             self._bundles[session.project_id] = bundle
             self._sessions[session.project_id] = session
@@ -986,6 +997,23 @@ class StandaloneExecutionRuntime:
     def list_projects(self) -> List[str]:
         with self._lock:
             return sorted(self._sessions.keys())
+
+    def list_project_items(self) -> List[Dict[str, str]]:
+        with self._lock:
+            items: List[Dict[str, str]] = []
+            for pid in sorted(self._sessions.keys()):
+                sess = self._sessions[pid]
+                name = str(getattr(sess, "project_name", "") or "").strip()
+                if not name or name == pid:
+                    name = resolve_project_display_name(
+                        pid,
+                        handoff_dir=Path(sess.handoff_dir) if getattr(sess, "handoff_dir", None) else None,
+                        base_dir=self.base_dir,
+                    )
+                    if name:
+                        sess.project_name = name
+                items.append({"project_id": pid, "project_name": name or pid})
+            return items
 
     def _require_project(self, project_id: str) -> Tuple[SessionState, HandoffBundle]:
         session = self._sessions.get(project_id)
@@ -2603,7 +2631,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             path, is_screen = self._strip_prefix(raw_path)
 
             if path == "/screen/api/projects" or path == "/api/screen/projects":
-                self._send_json(200, {"projects": rt.list_projects()})
+                self._send_json(200, {"projects": rt.list_projects(), "project_items": rt.list_project_items()})
                 return
             m = re.fullmatch(r"(?:/screen)?/api/screen/projects/([^/]+)", path) or re.fullmatch(
                 r"/screen/api/projects/([^/]+)", path
@@ -2613,7 +2641,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/projects":
-                self._send_json(200, {"projects": [{"project_id": pid} for pid in rt.list_projects()]})
+                self._send_json(200, {"projects": rt.list_project_items()})
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution", path)

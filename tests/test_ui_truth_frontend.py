@@ -62,12 +62,19 @@ class TestUiTruthStaticSources(unittest.TestCase):
             "l2_reviewed_files_count",
             "blocking_reasons",
             "reviewer_model",
+            "shouldShowVerificationBanner",
+            "formatBlockingReasonZh",
             "未经真实验收",
-            "验收真实性未知",
-            "未获取到 QA-FINAL 验收摘要",
+            "真实验收通过",
+            "缺少终检报告",
             "/evidence",
         ):
             self.assertIn(needle, self.studio, f"studio app.js 缺少 QA-FINAL 真实性要素：{needle}")
+        # 回归保护：顶栏横幅不再直接裸露英文 snake_case 标签或刷屏“未知”胶囊
+        self.assertNotIn("verification_mode：", self.studio)
+        self.assertNotIn("build_smoke：", self.studio)
+        self.assertNotIn("blocking_reasons：", self.studio)
+        self.assertNotIn("未获取到 QA-FINAL 验收摘要", self.studio)
 
     def test_execution_distinguishes_pass_fail_not_run(self) -> None:
         self.assertIn("normalizeVerificationResult", self.execution)

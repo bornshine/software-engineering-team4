@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, unquote, urlparse, urlsplit
 
+from se_contracts.handoff import resolve_project_display_name
 from se_contracts.schemas import SAFE_IDENTIFIER_RE, OrchestratorError
 
 from .engine import OrchestratorEngine
@@ -31,6 +32,7 @@ STATIC_MAP = {
     "/architecture.html": "architecture.html",
     "/architecture.css": "architecture.css",
     "/architecture.js": "architecture.js",
+    "/workflow_dag.js": "workflow_dag.js",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
     "/execution.js": "execution.js",
@@ -108,10 +110,16 @@ def _scan_handoff_root(root: Path, base_dir: Path, *, source: str, prefix: str) 
                     rel_path = resolved.relative_to(base_dir.resolve()).as_posix()
                 except ValueError:
                     rel_path = resolved.as_posix()
+                display_name = resolve_project_display_name(
+                    proj_dir.name,
+                    handoff_dir=resolved,
+                    base_dir=base_dir,
+                )
                 out.append(
                     {
-                        "label": f"{prefix}{proj_dir.name} ({ver_dir.name})",
+                        "label": f"{prefix}{display_name} ({ver_dir.name})",
                         "project_id": proj_dir.name,
+                        "project_name": display_name,
                         "spec_version": ver_dir.name,
                         "path": rel_path,
                         "source": source,

@@ -224,7 +224,7 @@ function loadExecution() {
 
   assert.equal(ui.projectStateLabel("RELEASED", "real"), "已发布");
   assert.ok(ui.projectStateLabel("RELEASED", "non_real").includes("未经真实验收"));
-  assert.ok(ui.projectStateLabel("RELEASED", "unknown").includes("验收真实性未知"));
+  assert.ok(ui.projectStateLabel("RELEASED", "unknown").includes("缺少终检报告"));
   assert.equal(ui.projectStateLabel("RUNNING", "unknown"), "制作中", "非 RELEASED 状态不应被加警示后缀");
 }
 
@@ -304,10 +304,11 @@ const MOCK_QA_REPORT = {
     "proj-cc59fe",
     "RELEASED",
     { qa_final_report_ref: "evidence/QA_FINAL_REPORT/qa_final_v1.0.0.json", qa_final_report: MOCK_QA_REPORT },
-    { project_state: "RELEASED" },
-    { project_id: "proj-cc59fe", l2_state: "RELEASED" }
+    { project_state: "RELEASED", project_name: "雾港旧案" },
+    { project_id: "proj-cc59fe", project_name: "雾港旧案", l2_state: "RELEASED" }
   );
   assert.equal(view.truth, "non_real");
+  assert.equal(view.project_name, "雾港旧案");
   assert.equal(view.verification_mode, "mock");
   assert.equal(view.build_smoke_result, "NOT_RUN");
   assert.equal(view.build_smoke_reason, "mock_mode_skipped_real_build_smoke");
@@ -318,19 +319,20 @@ const MOCK_QA_REPORT = {
   assert.ok(view.stateLabel.includes("未经真实验收"), `RELEASED 文案必须带警示：${view.stateLabel}`);
 
   const banner = ui.renderProjectTruthBanner(view);
+  assert.ok(banner.includes("雾港旧案"), "横幅必须优先显示中文项目名");
   assert.ok(banner.includes("已发布但未经真实验收"), "非真实 RELEASED 必须显式警示");
-  assert.ok(banner.includes("verification_mode：mock（仿真）"));
-  assert.ok(banner.includes("build_smoke：NOT_RUN/NONE"));
-  assert.ok(banner.includes("mock_mode_skipped_real_build_smoke"));
-  assert.ok(banner.includes("mock-heterogeneous-qa"));
-  assert.ok(banner.includes("核查 0 份文件"));
-  assert.ok(banner.includes("blocking_reasons"));
-  assert.ok(banner.includes("mock_mode_not_release_eligible"));
+  assert.ok(banner.includes("仿真模式（Mock）"), banner);
+  assert.ok(banner.includes("构建冒烟未运行"), banner);
+  assert.ok(banner.includes("仿真审校 0 份文件"), banner);
+  assert.ok(banner.includes("仿真模式不可正式发布"), banner);
   assert.ok(banner.includes('data-field="l2_qa"'));
+  assert.ok(!banner.includes("verification_mode："), "不得暴露英文内部键 verification_mode");
+  assert.ok(!banner.includes("build_smoke："), "不得暴露英文内部键 build_smoke");
+  assert.ok(!banner.includes("blocking_reasons："), "不得暴露英文内部键 blocking_reasons");
 }
 
 /* ------------------------------------------------------------------ *
- * 4. Studio：真实验收通过时不得误报
+ * 4. Studio：真实验收通过时极简绿色摘要，不误报、无“未知”噪音
  * ------------------------------------------------------------------ */
 {
   const { ui } = loadStudioApp();
@@ -350,48 +352,55 @@ const MOCK_QA_REPORT = {
         verified_at: "2026-12-16T17:37:20Z",
       },
     },
-    null,
+    { project_name: "灯塔守夜人" },
     null
   );
   assert.equal(realView.truth, "real");
   assert.equal(realView.is_released_unverified, false);
   assert.equal(realView.stateLabel, "已发布");
   const banner = ui.renderProjectTruthBanner(realView);
+  assert.ok(banner.includes("灯塔守夜人"));
   assert.ok(!banner.includes("未经真实验收"), "真实验收通过时不应出现警示");
-  assert.ok(banner.includes("verification_mode：real（真实）"));
-  assert.ok(banner.includes("核查 42 份文件"));
-  assert.ok(banner.includes("QA-FINAL：通过"));
+  assert.ok(banner.includes("真实验收通过"));
+  assert.ok(banner.includes("构建冒烟通过"));
+  assert.ok(banner.includes("独立审校 42 份文件"));
+  assert.ok(!banner.includes("未知"), "真实验收不得出现未知噪音");
+  assert.ok(!banner.includes("blocking_reasons"));
 }
 
 /* ------------------------------------------------------------------ *
- * 5. Studio：接口未返回验收字段时优雅降级为“未知”
+ * 5. Studio：制作中空态彻底隐藏；已发布缺报告时仅给单行精简警示
  * ------------------------------------------------------------------ */
 {
-  const { ui } = loadStudioApp();
+  const { ui, document } = loadStudioApp();
   const emptyView = ui.buildProjectTruthView(
     "proj-unknown",
     "RELEASED",
     null,
-    { project_state: "RELEASED" },
-    { project_id: "proj-unknown", l2_state: "RELEASED" }
+    { project_state: "RELEASED", project_name: "孤岛星火" },
+    { project_id: "proj-unknown", project_name: "孤岛星火", l2_state: "RELEASED" }
   );
   assert.equal(emptyView.truth, "unknown");
   assert.equal(emptyView.has_data, false);
   assert.equal(emptyView.verification_mode, "unknown");
-  assert.equal(emptyView.build_smoke_result, "未知");
   assert.equal(emptyView.l2_reviewed_files, null);
-  assert.ok(emptyView.stateLabel.includes("验收真实性未知"));
+  assert.ok(emptyView.stateLabel.includes("缺少终检报告"));
   const banner = ui.renderProjectTruthBanner(emptyView);
-  assert.ok(banner.includes("验收真实性：未知"));
-  assert.ok(banner.includes("未获取到 QA-FINAL 验收摘要"));
-  assert.ok(banner.includes("已发布但验收真实性未知"));
+  assert.ok(banner.includes("孤岛星火"));
+  assert.ok(banner.includes("已发布（缺少终检报告）"));
+  assert.ok(banner.includes("尚无终检报告"));
+  assert.ok(!banner.includes("verification_mode"), "缺报告时不得铺满英文未知胶囊");
+  assert.ok(!banner.includes("build_smoke"));
 
-  // 非 RELEASED 且无数据：不误加“已发布”警示
-  const running = ui.buildProjectTruthView("p", "RUNNING", null, null, null);
+  // 制作中且无 QA-FINAL 报告与阻塞项：横幅彻底隐藏（0px 占用，零未知刷屏）
+  const running = ui.buildProjectTruthView("proj-6cd5b6", "RUNNING", null, { project_name: "灯塔守夜人" }, null);
   assert.equal(running.is_released_unverified, false);
-  assert.ok(!ui.renderProjectTruthBanner(running).includes("已发布但"));
+  assert.equal(ui.shouldShowVerificationBanner(running), false);
+  assert.equal(ui.renderProjectTruthBanner(running), "");
+  const hiddenEl = ui.applyVerificationBanner(running);
+  assert.equal(hiddenEl.classList.contains("hidden"), true, "制作中空态必须彻底隐藏验收条带");
 
-  // 只有证据索引、没有报告正文（现场 /evidence 当前行为）：仍如实说明“已归档但接口未返回正文”
+  // 只有证据索引、没有报告正文：如实简洁提示
   const indexOnly = ui.buildProjectTruthView(
     "proj-cc59fe",
     "RELEASED",
@@ -408,9 +417,9 @@ const MOCK_QA_REPORT = {
   assert.equal(indexOnly.has_data, false);
   assert.equal(indexOnly.qa_report_files.length, 1);
   const indexBanner = ui.renderProjectTruthBanner(indexOnly);
-  assert.ok(indexBanner.includes("已归档 QA-FINAL 报告"));
+  assert.ok(indexBanner.includes("已归档报告"));
   assert.ok(indexBanner.includes("qa_final_v1.0.0.json"));
-  assert.ok(indexBanner.includes("接口未返回报告正文"));
+  assert.ok(indexBanner.includes("未读取到正文"));
 }
 
 /* ------------------------------------------------------------------ *
@@ -477,10 +486,9 @@ const MOCK_QA_REPORT = {
   );
   const banner = ui.applyVerificationBanner(view);
   assert.ok(banner, "验收真实性条带必须挂载到页面");
-  assert.equal(banner.classList.contains("hidden"), false, "有项目时必须展示验收真实性条带");
+  assert.equal(banner.classList.contains("hidden"), false, "非真实已发布时必须展示警示条带");
   assert.ok(banner.innerHTML.includes("已发布但未经真实验收"));
   assert.ok(banner.innerHTML.includes('data-truth="non_real"'));
-  assert.ok(banner.innerHTML.includes("已发布（未经真实验收）"), banner.innerHTML);
   const shell = document.querySelector(".studio-shell");
   assert.ok(shell.children.some((child) => child.id === "studio-verification-banner"), "条带必须在 .studio-shell 内");
 }

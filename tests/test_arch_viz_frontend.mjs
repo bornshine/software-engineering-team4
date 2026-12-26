@@ -1653,9 +1653,9 @@ ok(!phaseHtml.includes("arch-readonly-banner"), "phase: live (non-backfill) topo
 ok(app.buildPhaseSwimlaneHtml({}, {}) === "" && app.buildPhaseSwimlaneHtml(null) === "" && app.buildPhaseSwimlaneHtml({ schema_version: "project-topology/v1", modules: [] }) === "", "phase: empty/legacy input returns empty string");
 
 const indexHtmlText = fs.readFileSync(new URL("../frontend/index.html", import.meta.url), "utf8");
-ok(indexHtmlText.includes('data-dag-view="architecture"') && indexHtmlText.includes('data-dag-view="swimlane"'), "index: architecture + swimlane buttons present");
+ok(indexHtmlText.includes("workflow_dag.js") && indexHtmlText.includes('id="btn-open-arch-standalone"'), "index: unified workflow_dag + single full-screen canvas button present");
 ok(!indexHtmlText.includes('data-dag-view="topology"') && !indexHtmlText.includes("模块脉络"), "index: old 模块脉络 button removed");
-ok(indexHtmlText.includes("四阶段泳道") && indexHtmlText.includes("模块 × 四阶段"), "index: swimlane button describes module × four stages");
+ok(!indexHtmlText.includes('data-dag-view="swimlane"') && !indexHtmlText.includes("四阶段泳道"), "index: four-stage swimlane removed in favor of unified workflow view");
 const cssText = fs.readFileSync(new URL("../frontend/styles.css", import.meta.url), "utf8");
 ok(cssText.includes(".phase-lane-grid") && cssText.includes(".phase-board-scroll") && cssText.includes(".phase-matrix-table"), "css: phase swimlane/matrix styles present");
 ok(cssText.includes("body.in-studio .phase-main") && cssText.includes("grid-template-columns: 184px repeat(4, minmax(150px, 1fr))") && cssText.includes(".phase-main { align-items: flex-start; flex-direction: column; }"), "css: studio stacking + 4-stage grid");

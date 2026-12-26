@@ -58,10 +58,23 @@ async function refresh() {
   const id = ++req;
   try {
     const raw = await (await fetch("api/projects")).json();
-    const projects = Array.isArray(raw) ? raw : (raw.projects || []);
+    const projectItems = Array.isArray(raw?.project_items)
+      ? raw.project_items
+      : (Array.isArray(raw) ? raw : (raw.projects || [])).map((p) =>
+          typeof p === "string"
+            ? { project_id: p, project_name: p }
+            : { project_id: p.project_id, project_name: p.project_name || p.project_id }
+        );
+    const projects = projectItems.map((p) => p.project_id);
     if (id !== req) return;
     const cur = $("screen-project").value;
-    $("screen-project").replaceChildren(...projects.map((p) => new Option(p, p)));
+    $("screen-project").replaceChildren(
+      ...projectItems.map((p) => {
+        const opt = new Option(p.project_name || p.project_id, p.project_id);
+        opt.title = `项目标识：${p.project_id}`;
+        return opt;
+      })
+    );
     if (projects.includes(cur)) $("screen-project").value = cur;
     const target = $("screen-project").value;
     if (!target) {

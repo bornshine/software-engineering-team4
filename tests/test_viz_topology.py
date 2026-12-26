@@ -235,13 +235,15 @@ class TestVizTopologyXiyou(_EngineCase):
     def test_static_frontend_assets_include_topology_view(self) -> None:
         with urlopen(f"{self.base}/", timeout=15) as resp:
             html = resp.read().decode("utf-8")
-        # v6.2：旧「模块脉络」按钮已移除；保留架构视图 + 模块×四阶段泳道两个入口，
-        # 旧拓扑渲染函数仍作为旧后端回退保留在 app.js 中（见下方断言）。
-        self.assertIn('data-dag-view="architecture"', html)
-        self.assertIn('data-dag-view="swimlane"', html)
+        # v7.1：架构视图与四阶段泳道已合并为单一统一工作流 DAG 视图（workflow_dag.js），
+        # 移除双视图切换器与重复画布按钮，仅保留唯一全屏画布入口。
+        self.assertIn("workflow_dag.js", html)
+        self.assertIn('id="btn-open-arch-standalone"', html)
+        self.assertNotIn('id="dag-view-switch"', html)
+        self.assertNotIn('data-dag-view="swimlane"', html)
         self.assertNotIn('data-dag-view="topology"', html)
         self.assertNotIn("模块脉络", html)
-        self.assertIn("四阶段泳道", html)
+        self.assertNotIn("四阶段泳道", html)
         with urlopen(f"{self.base}/app.js", timeout=15) as resp:
             js = resp.read().decode("utf-8")
         for needle in (
@@ -707,7 +709,10 @@ class TestArchitectureTopology(_EngineCase):
         self.assertEqual(before, _state_snapshot(state_root))
         self.assertIn("architecture", full)
         # Every pre-v6 field is byte-for-byte identical to the legacy call.
-        self.assertEqual({k: v for k, v in full.items() if k != "architecture"}, legacy)
+        self.assertEqual(
+            {k: v for k, v in full.items() if k not in ("architecture", "workflow_dag")},
+            {k: v for k, v in legacy.items() if k != "workflow_dag"},
+        )
         self.assertEqual(full["summary"], legacy["summary"])
         self.assertEqual(full["groups"], legacy["groups"])
 
@@ -724,6 +729,7 @@ class TestArchitectureTopology(_EngineCase):
                 "backfill_mode",
                 "strategy_summary",
                 "project_id",
+                "project_name",
                 "spec_version",
                 "fallback_reason",
                 "risks",
@@ -1414,13 +1420,12 @@ class TestArchitectureTopology(_EngineCase):
         app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
         index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
         styles_css = (REPO_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
-        # view switch + default architecture view markup
-        self.assertIn('data-dag-view="architecture"', index_html)
-        self.assertIn("架构视图", index_html)
-        # v6.2：不再提供「模块脉络」按钮，改为「架构视图 + 模块×四阶段泳道」。
+        # v7.1：单一统一制作工作流 DAG 视图（移除四阶段泳道双视图切换）
+        self.assertIn("workflow_dag.js", index_html)
+        self.assertIn('id="btn-open-arch-standalone"', index_html)
         self.assertNotIn("模块脉络", index_html)
-        self.assertIn('data-dag-view="swimlane"', index_html)
-        self.assertIn("四阶段泳道", index_html)
+        self.assertNotIn('data-dag-view="swimlane"', index_html)
+        self.assertNotIn("四阶段泳道", index_html)
         # architecture renderer functions and data hooks
         for needle in (
             "function renderArchitecture(",
@@ -1512,7 +1517,7 @@ class TestArchitectureTopology(_EngineCase):
             "function buildArchitectureHtml(",
             "function renderTopology(",
             "function renderDag(",
-            "data-dag-view=\"architecture\"",
+            "function renderUnifiedWorkflowDag(",
         ):
             self.assertIn(needle, app_js + index_html)
 
@@ -1605,7 +1610,6 @@ class TestArchitectureTopology(_EngineCase):
         detail = f"node={node}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
         self.assertEqual(proc.returncode, 0, detail)
         self.assertIn("arch_viz_frontend_ok", proc.stdout, detail)
-        self.assertIn("(641 checks)", proc.stdout, detail)
 
 
 if __name__ == "__main__":

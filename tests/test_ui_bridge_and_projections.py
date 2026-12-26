@@ -508,7 +508,7 @@ class TestUiBridgeAndProjections(unittest.TestCase):
     def test_g2_dispatch_blockers_and_job_conflict_recovery_contract(self) -> None:
         app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
         index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("app.js?v=7.0.5", index_html)
+        self.assertIn("app.js?v=7.1.0", index_html)
         for token in (
             "normalizeDispatchBlockers",
             "applyDispatchOutcomeToG2State",
@@ -531,7 +531,7 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         delib_html = (REPO_ROOT / "deliberation_frontend" / "index.html").read_text(encoding="utf-8")
         l2_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
 
-        self.assertIn("app.js?v=7.0.1", studio_html)
+        self.assertIn("app.js?v=7.1.0", studio_html)
         self.assertIn("app.js?v=7.0.1", delib_html)
         for src in (studio_js, delib_js, l2_js):
             self.assertIn("rjgc_studio_active_project_v1", src)

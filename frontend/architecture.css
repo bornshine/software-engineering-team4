@@ -1262,3 +1262,33 @@ html, body {
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid var(--border);
 }
+
+
+/* 全屏独立画布复用统一 WorkflowDag 模式 */
+.arch-studio.is-unified-mode .tb-center,
+.arch-studio.is-unified-mode #btn-reset-layout,
+.arch-studio.is-unified-mode #arch-source-pill,
+.arch-viewport.is-unified-mode .arch-world,
+.arch-viewport.is-unified-mode .arch-grid-bg,
+.arch-viewport.is-unified-mode .hud-stats,
+.arch-viewport.is-unified-mode .hud-bottom-left {
+  display: none !important;
+}
+.arch-unified-host {
+  position: absolute;
+  inset: 0;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 4;
+}
+.arch-unified-host .wf-root {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.arch-unified-host .wf-canvas-viewport {
+  flex: 1 1 auto;
+  max-height: none;
+  min-height: 360px;
+}

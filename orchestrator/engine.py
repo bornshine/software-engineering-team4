@@ -58,7 +58,7 @@ from se_contracts.contracts_builder import (
     propose_tech_profile,
 )
 from se_contracts.git_sandbox import GitSandbox
-from se_contracts.handoff import load_handoff_bundle
+from se_contracts.handoff import load_handoff_bundle, resolve_project_display_name
 from se_contracts.hashing import DELIVERY_INDEX_FIELDS, canonical_file_bytes, compute_file_sha256, delivery_index_matches, stable_json_sha256
 from se_contracts.write_scope import get_scenario_dir
 from se_contracts.integration import (
@@ -516,6 +516,20 @@ class OrchestratorEngine(
         safe = self.guard.redact_obj(state)
         atomic_write_text(self._e1_e8_state_path(project_id), json.dumps(safe, ensure_ascii=False, indent=2) + "\n")
 
+    def _resolve_session_display_name(self, sess: SessionState) -> str:
+        cur = str(getattr(sess, "project_name", "") or "").strip()
+        if cur and cur != sess.project_id:
+            return cur
+        hdir = Path(sess.handoff_dir) if getattr(sess, "handoff_dir", None) else None
+        resolved = resolve_project_display_name(
+            sess.project_id,
+            handoff_dir=hdir,
+            base_dir=self.base_dir,
+        )
+        if resolved and resolved != cur:
+            sess.project_name = resolved
+        return resolved or sess.project_id
+
     def list_projects(self) -> List[Dict[str, Any]]:
         with self._lock:
             out: List[Dict[str, Any]] = []
@@ -525,6 +539,7 @@ class OrchestratorEngine(
                     out.append(
                         {
                             "project_id": sess.project_id,
+                            "project_name": self._resolve_session_display_name(sess),
                             "spec_version": sess.spec_version,
                             "project_state": sess.project_state.value,
                             "scope_tier": sess.scope_tier,
@@ -539,6 +554,7 @@ class OrchestratorEngine(
         sess = self.store.load_session(project_id)
         if sess is None:
             raise OrchestratorError("ERR_PROJECT_NOT_FOUND", f"项目不存在: {project_id}")
+        self._resolve_session_display_name(sess)
         return sess
 
     def get_session(self, project_id: str) -> SessionState:
@@ -616,6 +632,7 @@ class OrchestratorEngine(
                         )
             return {
                 "project_id": session.project_id,
+                "project_name": self._resolve_session_display_name(session),
                 "spec_version": session.spec_version,
                 "project_state": session.project_state.value,
                 "channel_mode": self.channel.mode,
@@ -771,6 +788,7 @@ class OrchestratorEngine(
             files_map = self.store.list_evidence_files(project_id)
             return {
                 "project_id": project_id,
+                "project_name": self._resolve_session_display_name(session),
                 "spec_version": session.spec_version,
                 "qa_final_report_ref": session.qa_final_report_ref,
                 "qa_final_report": qa_report,

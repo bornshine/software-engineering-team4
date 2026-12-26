@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional
 import yaml
 from pydantic import ValidationError
@@ -33,8 +35,141 @@ from .schemas import (
     ManifestFileEntry,
     NarrativeRequirements,
     OrchestratorError,
+    SAFE_IDENTIFIER_RE,
     SystemRequirements,
 )
+
+_MASTER_GDD_TITLE_RE = re.compile(r"^\s*#\s*《([^》\r\n]+)》")
+
+
+def _read_deliberation_project_name(delib_root: Path, project_id: str) -> str:
+    """Read-only JSON metadata lookup for legacy handoffs missing manifest.project_name.
+
+    Zero imports from deliberation/: reads only <delib_root>/<project_id>/session.json.
+    """
+    if not SAFE_IDENTIFIER_RE.fullmatch(project_id):
+        return ""
+    try:
+        root_resolved = delib_root.resolve()
+        sess_path = (root_resolved / project_id / "session.json").resolve()
+        if not sess_path.is_relative_to(root_resolved) or not sess_path.is_file():
+            return ""
+        raw = json.loads(sess_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return ""
+        name = str(raw.get("project_name") or "").strip()
+        if not name and isinstance(raw.get("boundary"), dict):
+            name = str(raw["boundary"].get("project_name") or "").strip()
+        return name if name and name != project_id else ""
+    except Exception:
+        return ""
+
+
+def _extract_gdd_heading_name(markdown_text: Optional[str], project_id: str) -> str:
+    if not markdown_text:
+        return ""
+    first_line = str(markdown_text).splitlines()[0] if str(markdown_text).splitlines() else ""
+    match = _MASTER_GDD_TITLE_RE.match(first_line)
+    if not match:
+        return ""
+    cand = match.group(1).strip()
+    return cand if cand and cand != project_id else ""
+
+
+def resolve_project_display_name(
+    project_id: str,
+    *,
+    manifest: Any = None,
+    handoff_dir: Optional[Path] = None,
+    master_gdd_markdown: Optional[str] = None,
+    base_dir: Optional[Path] = None,
+) -> str:
+    """Resolve human-readable display name for L2/L3 while preserving English project_id slug.
+
+    Resolution order:
+    1. manifest.project_name (or manifest.json on disk in handoff_dir)
+    2. Read-only lookup of .deliberation/<project_id>/session.json (legacy projects)
+    3. MASTER_GDD.md '# 《...》' heading (if different from project_id)
+    4. Fallback to project_id
+    """
+    pid = str(project_id or "").strip()
+    if not pid:
+        return ""
+
+    # 1. Explicit manifest.project_name
+    if manifest is not None:
+        m_name = str(
+            manifest.get("project_name", "")
+            if isinstance(manifest, dict)
+            else getattr(manifest, "project_name", "") or ""
+        ).strip()
+        if m_name and m_name != pid:
+            return m_name
+
+    resolved_hdir: Optional[Path] = None
+    if handoff_dir is not None:
+        try:
+            resolved_hdir = Path(handoff_dir).resolve()
+            mpath = resolved_hdir / "manifest.json"
+            if manifest is None and mpath.is_file():
+                mraw = json.loads(mpath.read_text(encoding="utf-8"))
+                if isinstance(mraw, dict):
+                    m_name = str(mraw.get("project_name") or "").strip()
+                    if m_name and m_name != pid:
+                        return m_name
+        except Exception:
+            resolved_hdir = None
+
+    # 2. Legacy project fallback: read-only .deliberation/<pid>/session.json
+    delib_roots: List[Path] = []
+    seen_roots: set[str] = set()
+
+    def _add_delib_root(p: Path) -> None:
+        try:
+            rp = p.resolve()
+        except Exception:
+            return
+        key = rp.as_posix().lower()
+        if key not in seen_roots:
+            seen_roots.add(key)
+            delib_roots.append(rp)
+
+    for env_key in ("SE_DELIBERATION_STATE_ROOT", "DELIBERATION_STATE_ROOT"):
+        env_val = str(os.environ.get(env_key) or "").strip()
+        if env_val:
+            _add_delib_root(Path(env_val))
+    if base_dir is not None:
+        _add_delib_root(Path(base_dir) / ".deliberation")
+    if resolved_hdir is not None:
+        cur = resolved_hdir
+        for _ in range(4):
+            _add_delib_root(cur / ".deliberation")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    _add_delib_root(Path.cwd() / ".deliberation")
+
+    for droot in delib_roots:
+        found = _read_deliberation_project_name(droot, pid)
+        if found:
+            return found
+
+    # 3. MASTER_GDD.md heading
+    gdd_text = master_gdd_markdown
+    if gdd_text is None and resolved_hdir is not None:
+        try:
+            gdd_path = resolved_hdir / "MASTER_GDD.md"
+            if gdd_path.is_file():
+                with gdd_path.open("r", encoding="utf-8") as fh:
+                    gdd_text = fh.readline()
+        except Exception:
+            gdd_text = None
+    gdd_name = _extract_gdd_heading_name(gdd_text, pid)
+    if gdd_name:
+        return gdd_name
+
+    # 4. Fallback
+    return pid
 
 
 def _load_yaml_file(path: Path) -> Any:

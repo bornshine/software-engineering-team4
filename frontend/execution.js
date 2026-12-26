@@ -237,6 +237,7 @@ const executionBoard = (() => {
     }
     notifyStudio("studio:l3-state", {
       project_id: selection?.project || null,
+      project_name: snapshot.project_name || selection?.project || null,
       spec_version: snapshot.spec_version,
       worker_mode: snapshot.worker_mode,
       approved,
@@ -244,6 +245,10 @@ const executionBoard = (() => {
       pending,
       groups_count: Object.keys(snapshot.groups || {}).length,
     });
+    const verEl = document.getElementById("hdr-spec-version");
+    if (verEl && snapshot.spec_version && typeof EXECUTION_ENTRY !== "undefined" && EXECUTION_ENTRY) {
+      verEl.textContent = snapshot.spec_version;
+    }
   }
 
   function isGroupDirty(groupId) {
@@ -594,7 +599,7 @@ const executionBoard = (() => {
 
     const topVisuals = `
       ${snapshot.remote_role ? `<p class="exec-note">E1/E8 ${snapshot.remote?.mode === "http" ? "HTTP 桥" : "共享目录通道"} · ${snapshot.remote_role === "execution" ? "执行端" : "编排端"}${
-        snapshot.remote ? ` · ${esc(snapshot.remote.project_id)}@${esc(snapshot.remote.spec_version)} · ${esc(snapshot.remote.channel_id)} · 已确认 ${snapshot.remote.outbox?.confirmed ?? 0} · 待确认 ${snapshot.remote.outbox?.pending ?? 0}` : ""
+        snapshot.remote ? ` · <span title="项目标识：${esc(snapshot.remote.project_id)}">${esc(snapshot.project_name || snapshot.remote.project_id)}</span>@${esc(snapshot.remote.spec_version)} · ${esc(snapshot.remote.channel_id)} · 已确认 ${snapshot.remote.outbox?.confirmed ?? 0} · 待确认 ${snapshot.remote.outbox?.pending ?? 0}` : ""
       }${snapshot.remote?.last_sync?.errors?.length ? ` · 最近错误：${esc(snapshot.remote.last_sync.errors.map((e) => e.reason || e.file || JSON.stringify(e)).join(" · "))}` : ""}</p>` : ""}
     ` + renderKpiStrip(totals) + renderPipelineGraph() + renderTotalIntegration() + renderAiRosterPanel() + spoolDeadLettersHtml;
 

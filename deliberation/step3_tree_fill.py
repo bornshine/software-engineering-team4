@@ -1024,8 +1024,9 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
 
     # DFS 主干①：SYSTEMS/*
     gdd_modules: List[Dict[str, Any]] = []
+    display_title = (boundary.project_name or "").strip() or boundary.project_id
     md_sections: List[str] = [
-        f"# 《{boundary.project_id}》核心总策划案（MASTER_GDD）",
+        f"# 《{display_title}》核心总策划案（MASTER_GDD）",
         "",
         f"> **体量档位**：`{boundary.scope_tier}` · **主导支柱**：`{' > '.join(boundary.lead_pillars)}` · **阶段范围**：`{skeleton.milestone_scope}`",
         "",

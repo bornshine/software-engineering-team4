@@ -689,8 +689,16 @@ class _EngineArchitectureMixin:
         asset_contract = _eng().build_asset_schemas_contract()
         budget_cfg = self.config.get("budget", {})
 
+        resolved_name = _eng().resolve_project_display_name(
+            bundle.manifest.project_id,
+            manifest=bundle.manifest,
+            handoff_dir=Path(bundle.source_dir),
+            master_gdd_markdown=bundle.master_gdd_markdown,
+            base_dir=self.base_dir,
+        )
         session = SessionState(
             project_id=bundle.manifest.project_id,
+            project_name=resolved_name,
             spec_version=bundle.manifest.spec_version,
             parent_version=bundle.manifest.parent_version,
             handoff_dir=str(bundle.source_dir),
@@ -750,6 +758,15 @@ class _EngineArchitectureMixin:
     def _recover_existing_session(self, session: SessionState, bundle: HandoffBundle) -> SessionState:
         self.workspace_mgr.cleanup_all_verify_worktrees(session.project_id)
         session.handoff_dir = str(bundle.source_dir)
+        resolved_name = _eng().resolve_project_display_name(
+            bundle.manifest.project_id,
+            manifest=bundle.manifest,
+            handoff_dir=Path(bundle.source_dir),
+            master_gdd_markdown=bundle.master_gdd_markdown,
+            base_dir=self.base_dir,
+        )
+        if resolved_name and (not session.project_name or session.project_name == session.project_id):
+            session.project_name = resolved_name
         # 契约注册表口径修正后旧会话仍存旧派生 ID（如 IN_IN_PRESS_2）：
         # 恢复时按当前口径重建，显式 ID 原样登记，场景/生产者口径对齐。
         rebuilt, _warns = _eng().build_state_events_contract(bundle, session.state_events)
@@ -837,6 +854,15 @@ class _EngineArchitectureMixin:
         )
         for gid in list((old_state.get("dispatched") or {}).keys()):
             self._release_group_budget_reservation(session, old_state, gid)
+        upgraded_name = _eng().resolve_project_display_name(
+            new_bundle.manifest.project_id,
+            manifest=new_bundle.manifest,
+            handoff_dir=Path(new_bundle.source_dir),
+            master_gdd_markdown=new_bundle.master_gdd_markdown,
+            base_dir=self.base_dir,
+        )
+        if upgraded_name and (not session.project_name or upgraded_name != session.project_id):
+            session.project_name = upgraded_name
         self.store.save_session(session)
 
         # Rebuild E1 plan for the new spec version

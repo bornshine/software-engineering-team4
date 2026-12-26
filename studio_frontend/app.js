@@ -119,7 +119,54 @@
      界面真实性（UI Truth）：三层有效模式、RELEASED 验收警示、QA-FINAL 摘要
      ========================================================================== */
   const MODE_ZH = { live: "实时", mock: "仿真", mixed: "混合", unknown: "未知" };
-  const VERIFICATION_TRUTH_ZH = { real: "真实验收", non_real: "非真实验收", unknown: "验收真实性未知" };
+  const VERIFICATION_TRUTH_ZH = { real: "真实验收", non_real: "非真实验收", unknown: "缺少终检报告" };
+  const BLOCKING_REASON_ZH = {
+    mock_mode_not_release_eligible: "仿真模式不可正式发布",
+    mock_mode_skipped_real_build_smoke: "仿真模式跳过真实构建冒烟",
+    l2_qa_not_passed: "独立终检未通过",
+    real_entry_failed: "真实入口运行未通过",
+    build_smoke_failed: "构建冒烟失败",
+    build_command_failed: "构建命令执行失败",
+  };
+
+  function formatBlockingReasonZh(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    if (BLOCKING_REASON_ZH[s]) return BLOCKING_REASON_ZH[s];
+    if (s.startsWith("build_smoke_not_real")) return "未执行真实构建冒烟";
+    if (s.startsWith("seam_failed")) return `接缝核验失败（${s.split("=")[1] || "存在失败项"}）`;
+    if (s.startsWith("real_entry")) return "真实入口验收未通过";
+    return s;
+  }
+
+  function formatBuildSmokeZh(result, runMode, reason) {
+    const r = String(result || "").toUpperCase();
+    const base =
+      r === "PASS"
+        ? "构建冒烟通过"
+        : r === "FAIL"
+          ? "构建冒烟失败"
+          : r === "NOT_RUN"
+            ? "构建冒烟未运行"
+            : "";
+    if (!base) return "";
+    const modeSuffix = runMode === "MOCK" ? "（仿真）" : "";
+    const reasonZh = reason ? formatBlockingReasonZh(reason) : "";
+    return reasonZh ? `${base}${modeSuffix} · ${reasonZh}` : `${base}${modeSuffix}`;
+  }
+
+  function resolveProjectDisplayName(pid, link, session, execution, evidence) {
+    const cleanPid = String(pid || "").trim();
+    const foundLink = link || (state.studioStatus?.links || []).find((x) => x.project_id === cleanPid) || null;
+    const raw = firstPresent(
+      foundLink?.project_name,
+      session?.project_name,
+      execution?.project_name,
+      evidence?.project_name,
+      cleanPid
+    );
+    return String(raw || cleanPid || "");
+  }
 
   function modeZh(mode) {
     return MODE_ZH[String(mode || "").toLowerCase()] || "未知";
@@ -264,7 +311,7 @@
     const base = PROD_STATE_ZH[stateKey] || stateKey || "待启动";
     if (stateKey === "RELEASED") {
       if (truth === "non_real") return `${base}（未经真实验收）`;
-      if (truth === "unknown") return `${base}（验收真实性未知）`;
+      if (truth === "unknown") return `${base}（缺少终检报告）`;
     }
     return base;
   }
@@ -444,9 +491,19 @@
         seam_summary
     );
     const stateKey = stateName || sessRaw.project_state || l.l2_state || "";
-    const truthTone = truth === "real" ? modeTone("live") : truth === "non_real" ? modeTone("mixed") : modeTone("unknown");
+    const resolvedPid = pid || sessRaw.project_id || l.project_id || "";
+    const resolvedName = resolveProjectDisplayName(resolvedPid, l, sessRaw, execRaw, ev);
+    const has_blocker = Boolean(
+      stateKey === "QA_FAILED" ||
+        qa_passed === false ||
+        blocking_reasons.length > 0 ||
+        (seam_summary && seam_summary.failed > 0) ||
+        (real_entry && real_entry.passed === false)
+    );
+    const truthTone = truth === "real" ? modeTone("live") : truth === "non_real" || has_blocker ? modeTone("mixed") : modeTone("unknown");
     return {
-      project_id: pid || sessRaw.project_id || l.project_id || "",
+      project_id: resolvedPid,
+      project_name: resolvedName,
       state: stateKey,
       stateLabel: projectStateLabel(stateKey, truth),
       truth,
@@ -454,11 +511,11 @@
       truthColor: truthTone.color,
       verification_mode,
       verification_mode_label:
-        verification_mode === "mock" ? "mock（仿真）" : verification_mode === "real" ? "real（真实）" : "未知",
-      build_smoke_result: build_smoke_result || "未知",
+        verification_mode === "mock" ? "仿真模式" : verification_mode === "real" ? "真实验收" : "",
+      build_smoke_result: build_smoke_result || "",
       build_smoke_run_mode,
       build_smoke_reason,
-      l2_decision: l2_decision || "未知",
+      l2_decision: l2_decision || "",
       l2_reviewer: l2_reviewer || "",
       l2_reviewed_files,
       blocking_reasons,
@@ -470,75 +527,120 @@
       qa_report_files,
       verified_at,
       has_data,
+      has_blocker,
       is_released_unverified: stateKey === "RELEASED" && truth !== "real",
       negatives,
     };
   }
 
+  function shouldShowVerificationBanner(view) {
+    const v = view || {};
+    if (!v.project_id) return false;
+    if (v.has_blocker) return true;
+    if (v.state === "RELEASED" || v.state === "AWAITING_RELEASE" || v.state === "QA_FAILED") return true;
+    return Boolean(v.has_data);
+  }
+
   function renderProjectTruthBanner(view) {
     const v = view || {};
-    if (!v.project_id) return "";
+    if (!shouldShowVerificationBanner(v)) return "";
+    const displayName = v.project_name || v.project_id;
     const chipStyle =
-      "padding:1px 7px; border-radius:999px; border:1px solid var(--border); background:rgba(255,255,255,0.04); color:var(--text-sub); white-space:nowrap;";
+      "padding:1px 8px; border-radius:999px; border:1px solid var(--border); background:rgba(255,255,255,0.04); color:var(--text-sub); white-space:nowrap;";
+    const warnChipStyle =
+      "padding:1px 8px; border-radius:999px; border:1px solid rgba(196,90,69,0.45); background:rgba(196,90,69,0.12); color:#f0b3a6; white-space:nowrap;";
+    const okChipStyle =
+      "padding:1px 8px; border-radius:999px; border:1px solid rgba(108,184,140,0.4); background:rgba(108,184,140,0.1); color:var(--ok, #6fbf95); white-space:nowrap;";
+
     const chips = [];
-    chips.push(
-      `<span class="studio-truth-chip" data-field="verification_mode" style="${chipStyle}">verification_mode：${esc(v.verification_mode_label || "未知")}</span>`
-    );
-    chips.push(
-      `<span class="studio-truth-chip" data-field="qa_final" style="${chipStyle}">QA-FINAL：${
-        v.qa_passed === true ? "通过" : v.qa_passed === false ? "未通过" : "未知"
-      }${v.release_eligible === false ? " · 不可发布" : ""}</span>`
-    );
-    const bsRun = v.build_smoke_run_mode ? `/${esc(v.build_smoke_run_mode)}` : "";
-    const bsReason = v.build_smoke_reason ? `（${esc(v.build_smoke_reason)}）` : "";
-    chips.push(
-      `<span class="studio-truth-chip" data-field="build_smoke" style="${chipStyle}">build_smoke：${esc(v.build_smoke_result || "未知")}${bsRun}${bsReason}</span>`
-    );
-    chips.push(
-      `<span class="studio-truth-chip" data-field="l2_qa" style="${chipStyle}">L2 QA：${esc(
-        v.l2_reviewer || "未知"
-      )} · 核查 ${v.l2_reviewed_files === null || v.l2_reviewed_files === undefined ? "未知" : esc(v.l2_reviewed_files)} 份文件${
-        v.l2_decision && v.l2_decision !== "未知" ? ` · 结论 ${esc(v.l2_decision)}` : ""
-      }</span>`
-    );
-    const blockingText = v.blocking_reasons && v.blocking_reasons.length
-      ? v.blocking_reasons.join("；")
-      : v.has_data
-        ? "无"
-        : "未知";
-    chips.push(
-      `<span class="studio-truth-chip" data-field="blocking_reasons" style="${chipStyle}">blocking_reasons：${esc(blockingText)}</span>`
-    );
-    if (v.real_entry) {
-      const reText = v.real_entry.passed === true ? "通过" : v.real_entry.passed === false ? "失败" : String(v.real_entry.status || "未知");
+    const readableBlockers = (v.blocking_reasons || []).map(formatBlockingReasonZh).filter(Boolean);
+    if (v.real_entry && v.real_entry.passed === false && !readableBlockers.some((b) => b.includes("真实入口"))) {
+      readableBlockers.unshift("真实入口验收未通过");
+    }
+    if (v.seam_summary && v.seam_summary.failed > 0) {
+      readableBlockers.unshift(`接缝核验失败 ${v.seam_summary.failed} 项`);
+    }
+
+    // 状态 1：真实验收通过（极简绿色信任条，绝不输出“未知”或英文内部键）
+    if (v.truth === "real" && !v.has_blocker) {
+      if (v.real_entry && v.real_entry.passed === true) {
+        chips.push(
+          `<span class="studio-truth-chip" data-field="real_entry" style="${okChipStyle}">真实入口通过${
+            v.real_entry.engine ? `（${esc(v.real_entry.engine)}）` : ""
+          }</span>`
+        );
+      } else if (v.build_smoke_result === "PASS") {
+        chips.push(`<span class="studio-truth-chip" data-field="build_smoke" style="${okChipStyle}">构建冒烟通过</span>`);
+      }
+      if (v.l2_reviewed_files !== null && v.l2_reviewed_files !== undefined) {
+        chips.push(
+          `<span class="studio-truth-chip" data-field="l2_qa" style="${chipStyle}">独立审校 ${esc(v.l2_reviewed_files)} 份文件</span>`
+        );
+      }
+      if (v.seam_summary && v.seam_summary.total > 0) {
+        chips.push(
+          `<span class="studio-truth-chip" data-field="seam_receipts" style="${chipStyle}">接缝 ${v.seam_summary.passed}/${v.seam_summary.total} 通过</span>`
+        );
+      }
+      return `<div class="studio-truth-inner" data-truth="real" style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; max-width:100%;">
+        <span class="studio-truth-title" title="项目标识：${esc(v.project_id)}" style="font-weight:600; color:var(--text);">${esc(displayName)}</span>
+        <span class="studio-truth-verdict" style="font-weight:600; color:${esc(v.truthColor || "var(--ok, #6fbf95)")};">✓ 真实验收通过</span>
+        ${chips.join("")}
+      </div>`;
+    }
+
+    // 状态 2：待封版/已发布但缺少终检报告（单行轻量提示，零“未知”刷屏胶囊）
+    if (!v.has_data && !v.has_blocker) {
+      const note =
+        v.qa_report_files && v.qa_report_files.length
+          ? `已归档报告 ${v.qa_report_files[0]}，但未读取到正文`
+          : "尚无终检报告，无法确认真实验收";
+      const headWarn =
+        v.state === "RELEASED" ? "⚠ 已发布（缺少终检报告）" : "⚠ 待封版（缺少终检报告）";
+      return `<div class="studio-truth-inner" data-truth="unknown" style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; max-width:100%;">
+        <span class="studio-truth-title" title="项目标识：${esc(v.project_id)}" style="font-weight:600; color:var(--text);">${esc(displayName)}</span>
+        <span class="studio-truth-warning" style="font-weight:600; color:var(--gold-bright, #e0b35c);">${headWarn}</span>
+        <span class="studio-truth-unknown" style="color:var(--text-muted, #8a8f98);">${esc(note)}</span>
+      </div>`;
+    }
+
+    // 状态 3 & 4：非真实验收（Mock/跳检）或存在真实阻塞/终检失败
+    const isReleasedFake = v.state === "RELEASED" && v.truth === "non_real";
+    const headline = isReleasedFake
+      ? "⚠ 已发布但未经真实验收"
+      : v.state === "QA_FAILED" || v.qa_passed === false
+        ? "⚠ 终检未通过"
+        : v.truth === "non_real"
+          ? "⚠ 非真实验收（不可正式发布）"
+          : "⚠ 存在发布阻塞项";
+
+    if (v.verification_mode === "mock") {
+      chips.push(`<span class="studio-truth-chip" data-field="verification_mode" style="${warnChipStyle}">仿真模式（Mock）</span>`);
+    }
+    const bsText = formatBuildSmokeZh(v.build_smoke_result, v.build_smoke_run_mode, v.build_smoke_reason);
+    if (bsText && v.build_smoke_result !== "PASS") {
+      chips.push(`<span class="studio-truth-chip" data-field="build_smoke" style="${warnChipStyle}">${esc(bsText)}</span>`);
+    }
+    if (v.l2_reviewed_files !== null && v.l2_reviewed_files !== undefined) {
+      const reviewerHint = v.l2_reviewer && /mock/i.test(v.l2_reviewer) ? "仿真审校" : "独立审校";
       chips.push(
-        `<span class="studio-truth-chip" data-field="real_entry" style="${chipStyle}">真实入口：${esc(reText)}${v.real_entry.engine ? ` (${esc(v.real_entry.engine)})` : ""}</span>`
+        `<span class="studio-truth-chip" data-field="l2_qa" style="${chipStyle}">${reviewerHint} ${esc(v.l2_reviewed_files)} 份文件</span>`
       );
     }
-    if (v.seam_summary && v.seam_summary.total > 0) {
+    if (readableBlockers.length) {
+      const shown = readableBlockers.slice(0, 2);
+      const extraCount = readableBlockers.length - shown.length;
+      const fullTip = readableBlockers.join("；");
       chips.push(
-        `<span class="studio-truth-chip" data-field="seam_receipts" style="${chipStyle}">接缝回执：${v.seam_summary.passed}/${v.seam_summary.total} 通过${v.seam_summary.failed ? ` · ${v.seam_summary.failed} 失败` : ""}</span>`
+        `<span class="studio-truth-chip" data-field="blocking_reasons" title="${esc(fullTip)}" style="${warnChipStyle}">阻塞：${esc(
+          shown.join(" · ")
+        )}${extraCount > 0 ? ` 等 ${readableBlockers.length} 项` : ""}</span>`
       );
     }
-    const warningHtml = v.is_released_unverified
-      ? `<span class="studio-truth-warning" style="font-weight:600; color:${v.truth === "non_real" ? "#f0b3a6" : "var(--gold-bright, #e0b35c)"};">⚠ ${
-          v.truth === "non_real" ? "已发布但未经真实验收" : "已发布但验收真实性未知"
-        }</span>`
-      : "";
-    const unknownHtml = !v.has_data
-      ? v.qa_report_files && v.qa_report_files.length
-        ? `<span class="studio-truth-unknown" style="color:var(--text-muted, #8a8f98);">已归档 QA-FINAL 报告 <code>${esc(
-            v.qa_report_files[0]
-          )}</code>，但接口未返回报告正文，验收真实性：未知</span>`
-        : `<span class="studio-truth-unknown" style="color:var(--text-muted, #8a8f98);">未获取到 QA-FINAL 验收摘要（接口未返回或尚无可信报告），验收真实性：未知</span>`
-      : "";
-    return `<div class="studio-truth-inner" data-truth="${esc(v.truth || "unknown")}" style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; max-width:100%;">
-      <span class="studio-truth-title" style="font-weight:600; color:var(--text);">验收真实性 · ${esc(v.project_id)}</span>
-      <span class="studio-truth-state" data-state="${esc(v.state || "")}">${esc(v.stateLabel || "")}</span>
-      <span class="studio-truth-verdict" style="font-weight:600; color:${esc(v.truthColor || "var(--text-muted)")};">${esc(v.truthLabel || "验收真实性未知")}</span>
-      ${warningHtml}
+    return `<div class="studio-truth-inner" data-truth="${esc(v.truth || "non_real")}" style="display:flex; align-items:center; flex-wrap:wrap; gap:8px; max-width:100%;">
+      <span class="studio-truth-title" title="项目标识：${esc(v.project_id)}" style="font-weight:600; color:var(--text);">${esc(displayName)}</span>
+      <span class="studio-truth-warning" style="font-weight:600; color:#f0b3a6;">${esc(headline)}</span>
       ${chips.join("")}
-      ${unknownHtml}
     </div>`;
   }
 
@@ -633,8 +735,14 @@
   function applyVerificationBanner(view, noteHtml = "") {
     const el = ensureVerificationBanner();
     if (!el) return null;
+    const html = renderProjectTruthBanner(view);
+    if (!html) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return el;
+    }
     el.classList.remove("hidden");
-    el.innerHTML = `${renderProjectTruthBanner(view)}${noteHtml}`;
+    el.innerHTML = `${html}${noteHtml}`;
     return el;
   }
 
@@ -647,27 +755,22 @@
       el.innerHTML = "";
       return;
     }
-    el.classList.remove("hidden");
     const cached = state.projectEvidence[pid] || {};
     const link = (state.studioStatus?.links || []).find((x) => x.project_id === pid) || null;
     const session = cached.session || (state.l2?.project_id === pid ? state.l2 : null);
     const stateName = cached.session?.project_state || state.l2?.project_state || link?.l2_state || "";
     if (!cached.loaded && !cached.error) {
-      el.innerHTML = `<div class="studio-truth-inner" style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <span style="font-weight:600;">验收真实性 · ${esc(pid)}</span>
-        <span style="color:var(--text-muted);">正在读取最近 QA-FINAL 摘要…（接口未返回时显示“未知”）</span>
-      </div>`;
+      el.classList.add("hidden");
+      el.innerHTML = "";
       return;
     }
     const view = buildProjectTruthView(pid, stateName, cached.evidence, session, link, cached.execution);
-    if (cached.error && !view.has_data) {
-      applyVerificationBanner(
-        view,
-        `<div style="color:var(--text-muted); margin-top:2px;">无法读取验收证据：${esc(cached.error)}（已降级显示为未知）</div>`
-      );
-    } else {
-      applyVerificationBanner(view);
+    if (!shouldShowVerificationBanner(view)) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
     }
+    applyVerificationBanner(view);
   }
 
   async function fetchProjectEvidence(pid, { force = false } = {}) {
@@ -959,17 +1062,23 @@
           ? `<span class="truth-tag" style="font-size:11px; padding:1px 7px; border-radius:999px; border:1px solid ${
               truth.truth === "non_real" ? "rgba(196,90,69,0.55)" : "var(--border)"
             }; color:${truth.truth === "non_real" ? "#f0b3a6" : "var(--text-muted)"};">${
-              truth.truth === "non_real" ? "⚠ 未经真实验收" : "验收真实性未知"
+              truth.truth === "non_real" ? "⚠ 未经真实验收" : "缺少终检报告"
             }</span>`
           : "";
+        const bsPart = formatBuildSmokeZh(truth.build_smoke_result, truth.build_smoke_run_mode, "");
+        const verifyParts = [
+          truth.truthLabel,
+          truth.verification_mode_label && truth.verification_mode_label !== truth.truthLabel ? truth.verification_mode_label : "",
+          bsPart,
+          truth.l2_reviewed_files === null ? "" : `审校 ${truth.l2_reviewed_files} 份`,
+          truth.blocking_reasons.length ? `阻塞：${truth.blocking_reasons.slice(0, 2).map(formatBlockingReasonZh).join("、")}` : "",
+        ].filter(Boolean);
         const verifyLine = truth.has_data
           ? `<div class="link-verification" style="font-size:11px; color:${truth.truth === "non_real" ? "#f0b3a6" : "var(--text-muted)"};">
-              验收：${esc(truth.truthLabel)} · verification_mode ${esc(truth.verification_mode_label)} · build_smoke ${esc(truth.build_smoke_result)}${
-                truth.l2_reviewed_files === null ? "" : ` · L2 核查 ${esc(truth.l2_reviewed_files)} 份文件`
-              }${truth.blocking_reasons.length ? ` · 阻塞：${esc(truth.blocking_reasons.slice(0, 3).join("、"))}` : ""}
+              验收：${esc(verifyParts.join(" · "))}
             </div>`
           : item.l2_state === "RELEASED"
-            ? `<div class="link-verification" style="font-size:11px; color:var(--text-muted);">验收摘要：未知（尚未读取到 QA-FINAL 报告）</div>`
+            ? `<div class="link-verification" style="font-size:11px; color:var(--text-muted);">尚未读取到终检报告</div>`
             : "";
         return `
           <div class="link-row">
@@ -1032,10 +1141,10 @@
     const l2 = transport.l2 || {};
     const l3 = transport.l3 || {};
     const errors = [...(l2.last_errors || []), ...(l3.last_errors || [])].filter(Boolean);
-    const l2Projects = (l2.projects || []).map((p) => `<span>${esc(p.project_id)} @ ${esc(p.spec_version)} · 确认 ${esc(p.confirmed ?? 0)} · 待确认 ${esc(p.pending ?? 0)}</span>`).join("");
+    const l2Projects = (l2.projects || []).map((p) => `<span title="项目标识：${esc(p.project_id)}">${esc(p.project_name || p.project_id)} @ ${esc(p.spec_version)} · 确认 ${esc(p.confirmed ?? 0)} · 待确认 ${esc(p.pending ?? 0)}</span>`).join("");
     const l3Projects = (l3.projects || []).map((p) => p.error
-      ? `<span>${esc(p.project_id)} · 不可读：${esc(p.error)}</span>`
-      : `<span>${esc(p.project_id)} @ ${esc(p.spec_version)} · 角色 ${esc(p.remote_role || "未配置")} · 模式 ${esc(p.channel_mode || "未配置")} · 确认 ${esc(p.confirmed ?? 0)} · 待确认 ${esc(p.pending ?? 0)}</span>`).join("");
+      ? `<span title="项目标识：${esc(p.project_id)}">${esc(p.project_name || p.project_id)} · 不可读：${esc(p.error)}</span>`
+      : `<span title="项目标识：${esc(p.project_id)}">${esc(p.project_name || p.project_id)} @ ${esc(p.spec_version)} · 角色 ${esc(p.remote_role || "未配置")} · 模式 ${esc(p.channel_mode || "未配置")} · 确认 ${esc(p.confirmed ?? 0)} · 待确认 ${esc(p.pending ?? 0)}</span>`).join("");
     const modeText = transport.connected ? `已接通 · ${transport.mode}` : `未接通 · ${transport.mode || "unknown"}`;
     el.innerHTML = `
       <div class="link-row">
@@ -2184,6 +2293,8 @@
     updateModeIndicator,
     projectStateLabel,
     buildProjectTruthView,
+    shouldShowVerificationBanner,
+    formatBlockingReasonZh,
     renderProjectTruthBanner,
     applyVerificationBanner,
     collectVerificationExtra,
