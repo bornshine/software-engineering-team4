@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-25（**`new-SE` 首次在开启 `acceptance-basis/v3` + `XINTEG-STATIC-01` 跨模块接缝硬门 + `--model-claims` 统一动态跨厂商模型池下达成 Godot 4.7.2 全链路真 API `RELEASED`**（`one-click-door-godot` 9/9 必需组合流、`XINTEG-STATIC-01` 3 项接缝全 `REAL PASS`、`QA-FINAL` + 本机 Godot 4.7.2 真实入口 `playing→won` 与 `runtime_integration.gd` 全过，tag `release/v1.0.0`，成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`，报告 `docs/reports/12_25_L2_fullchain_godot_released_report.md`）；基于 `origin/new-SE@1ff7725`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-26（完成**产品通用性清理**（全链原生 Google Gemini / Anthropic HTTP 协议支持与 `ModelPoolStore` 通用默认发现，保留 `BANNED_MODELS` 强拦截）、**Batch 3 L3 巨石拆分**（`service.py` 7,947→1,009 行 + 8 模块、`total_merger.py` 4,079→639 行 + 4 模块）与 **Batch 4 L2 巨石拆分**（`engine.py` 7,679→941 行 + 7 模块、`descoping.py` 2,516→155 行 + 3 模块），顺手修复 `_dispatch_ready_groups_locked` 未限定 `executable_xinteg_enabled` 触发 `test_r02_vertical_slice` 的回归；全量 L0 门禁 **141/141 PASS / 1,383 ran / 14 skipped / 0 failures / 0 errors / 277.37s**）。此前已于 2026-12-25 达成 **`new-SE` 首次开启 `acceptance-basis/v3` + `XINTEG-STATIC-01` 跨模块接缝硬门 + `--model-claims` 的 Godot 4.7.2 全链路真 API `RELEASED`**（成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -584,13 +584,15 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **L2 QA 证据预算自动分片**：`se_contracts/level2_qa.py` 在多文件关键摘录超预算时自动按 `_plan_evidence_shards`（≤4 片）独立预检与分片审阅，经 `_merge_sharded_reports` 保守汇总（任一片 FAIL 即 FAIL）；仅单文件自身超硬上限或超分片上限时才报 `ERR_L2_QA_EVIDENCE_INCOMPLETE`（`NO_VERDICT`）。
 - **模型池认领导出 CLI 与全链脚本接入（Batch 1）**：新增 `tools/export_model_claims.py`（导出脱敏 `model-claims/v1` 快照，支持 `--settings`/`--no-discover`/`-o`）；`tools/run_fullchain_godot.py` 新增可选 `--model-claims` / `SE_MODEL_CLAIMS_FILE` 读取统一认领表并剥离 `auto/` 前缀、统一经 `_check_model()` 拦禁用/过期模型，同时保持 `dry-config` 零产品代码 import（附 `tests/test_model_claims_cli.py`）。
 - **遗留 `xiyou` 正则模块隔离（Batch 2）**：将 `se_contracts/level2_qa.py` 中 `_SYS_*_RE` 与 `_refute_sys_contract_claim` 整体提取至独立模块 `se_contracts/_legacy_sys_rebuttal.py`（零反向导入，`level2_qa.py` 净减 324 行，规则摘要哈希完全不变；附 `tests/test_legacy_sys_rebuttal_isolation.py`）。
+- **产品通用性清理（2026-12-26）**：`se_llm/http_client.py` 收敛为多厂商 HTTP 单一事实源（`normalize_http_provider`、`default_api_base_for_provider`、`build_messages_http_request`、`normalize_llm_response_to_choices`、`extract_llm_reasoning_length`），全面打通原生 Google Gemini REST（`:generateContent`）、Anthropic Messages（`/v1/messages`）与本地 `ollama`/`lmstudio` 在 `se_contracts/level2_qa.py`、`se_contracts/scenario_runner.py`、`execution_plane/ai.py`、`orchestrator/verifier/qa_client.py` 与 `orchestrator/architect_registry.py` 的调用与密钥解析；`model_library.py` 改为通用产品默认（`allow_cli=True`、`exclude_expensive=False`、`allow_non_magpie=True`，保留 opt-in 成本过滤与全局 `BANNED_MODELS` 强拦截），清空测试期 `UNAVAILABLE_MAGPIE_MODELS`（如 `auto/subq-savant-1.4-free`）与 `GATEWAY_SKIP_PATTERNS`，修复 HTTP `provider="gemini"` 误判为 CLI 的问题；新增 `tests/test_product_universality.py`（17 项）。
+- **Batch 3（L3 巨石零行为改动拆分，2026-12-26）**：`execution_plane/service.py`（7,947→1,009 行，拆为 `_service_{prompts,helpers,state,remote,total,dispatch,review,produce}.py` 8 个领域模块，全量重导出 197 符号与 153 方法）与 `execution_plane/total_merger.py`（4,079→639 行，拆为 `_merger_{helpers,git,verify,qa_final}.py` 4 个领域模块，全量重导出 145 符号与 75 方法）；所有可 monkeypatch 依赖经 `_svc()` / `_tm()` 动态解析，零跨层导入，零测试修改。
+- **Batch 4（L2 巨石零行为改动拆分，2026-12-26）**：`orchestrator/engine.py`（7,679→941 行，拆为 `_engine_{helpers,architecture,gates,dispatch,ccr,projection,reception}.py` 7 个领域模块，全量重导出 157 符号与 124 方法）与 `orchestrator/descoping.py`（2,516→155 行，拆为 `_descoping_{state,simulation,proposals}.py` 3 个领域模块）；动态解析经 `_eng()` / `_descoping_mod()`，零跨层导入；同步修复 `orchestrator/_engine_dispatch.py` 中 `_activate_xintegr_locked` 未限定 `executable_xinteg_enabled` 导致 `test_r02_vertical_slice` 误放行的既有回归（`c7f0b46` 引入）。
 - **静默吞错清理**：全仓 prod `except ...: pass` 从 89 处降至 64 处（`orchestrator/engine.py` 8→0、`studio/server.py` 9→1、`execution_plane/service.py` 7→3），剩余主要为 `unlink`/`close`/`chmod`/`rfile.read`/SQLite 幂等 DDL 等无副作用清理。
-- **全量 L0 门禁基线（2026-12-24）**：`python tools/test_gate.py full --jobs 8` **138/138 PASS / 1329 ran / 14 skipped / 0 failures / 0 errors / 281.61s**；`ui_truth_frontend_ok`、`arch_viz_frontend_ok (641 checks)`、`dry-config` 全绿。
+- **全量 L0 门禁基线（2026-12-26）**：`python tools/test_gate.py full --jobs 8` **141/141 PASS / 1,383 ran / 14 skipped / 0 failures / 0 errors / 277.37s**；`ui_truth_frontend_ok`、`arch_viz_frontend_ok (641 checks)`、`dry-config` 全绿。
 
-**仍需分期偿还（等干净基线通过真 API 测试后再拆，避免重构与业务逻辑问题混杂）**：
+**仍需分期偿还（低优先级后续清理）**：
 
-- **Batch 3（L3 巨石拆分，`bornshine`）**：`execution_plane/service.py`（7,932 行）与 `execution_plane/total_merger.py`（4,079 行）按 Mixin 零行为改动拆分；
-- **Batch 4（L2 巨石拆分，`osjkasi`）**：`orchestrator/engine.py`（7,588 行）与 `orchestrator/descoping.py`（2,516 行）按 Mixin/Planner 零行为改动拆分；
+- **L1 HTTP 适配统一**：将 `deliberation/adapters/api_adapter.py` 自建 Google/Anthropic 请求构造改为复用 `se_llm/http_client.py`；
 - **遗留退役清理**：待旧 `xiyou` 项目彻底下线后整文件移除 `se_contracts/_legacy_sys_rebuttal.py` 及 `scenario_runner.py`/`integ_runtime.py`/`context.py` 遗留题材词。
 
 ## 5. 模型与计费
