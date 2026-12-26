@@ -58,9 +58,16 @@ from se_llm.cli_client import (
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
     HttpLlmClient,
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    extract_llm_content,
+    extract_llm_finish_reason,
+    extract_llm_reasoning_length,
     extract_usage_and_cost,
-    is_retryable_http_error,
     is_loopback_url,
+    is_retryable_http_error,
+    is_truncated_finish_reason,
+    normalize_http_provider,
 )
 
 try:
@@ -175,7 +182,7 @@ DEFAULT_REASONING_STALL_SECONDS = 45
 #: 非法模型 JSON 诊断时保留的 content 头部字符数。
 CONTENT_HEAD_CHARS = 500
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
-API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible", "magpie"}
+API_PROVIDERS = {"openai", "deepseek", "google", "anthropic", "compatible", "magpie", "ollama", "lmstudio"}
 CLI_PROVIDERS = {"agy-cli", "codex-cli", "claude-cli", "gemini-cli"}
 logger = logging.getLogger("execution_plane.ai")
 
@@ -285,6 +292,8 @@ class Model(Policy):
         "anthropic",
         "compatible",
         "magpie",
+        "ollama",
+        "lmstudio",
         "agy-cli",
         "codex-cli",
         "claude-cli",
@@ -317,6 +326,27 @@ class Model(Policy):
     reasoning_guard_sec: int = Field(default=0, ge=0, le=600)
     #: 推理停滞窗口（秒）：这么久内收不到任何 chunk（模型卡死/空转）才中止；0 表示用默认 45s。
     reasoning_stall_sec: int = Field(default=0, ge=0, le=600)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_provider_and_env(cls, data):
+        if not isinstance(data, dict):
+            return data
+        payload = dict(data)
+        raw_provider = payload.get("provider")
+        if isinstance(raw_provider, str):
+            low = raw_provider.strip().lower()
+            if low == "gemini":
+                payload["provider"] = "google"
+            elif low == "claude":
+                payload["provider"] = "anthropic"
+            elif low:
+                payload["provider"] = low
+        if not payload.get("api_key_env") and payload.get("provider"):
+            prov = str(payload["provider"]).strip().lower()
+            if prov and prov != "mock":
+                payload["api_key_env"] = default_api_key_env_for_provider(prov)
+        return payload
 
     @field_validator("reasoning_effort")
     @classmethod
@@ -371,8 +401,19 @@ class Model(Policy):
         found = (self.api_key or "").strip() or os.environ.get(self.api_key_env, "").strip()
         if found:
             return found
+        if self.provider == "google" and self.api_key_env in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                val = os.environ.get(env_name, "").strip()
+                if val:
+                    return val
+        if self.provider == "anthropic" and self.api_key_env == "ANTHROPIC_API_KEY":
+            val = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+            if val:
+                return val
         if self.provider == "magpie":
             return os.environ.get("MAGPIE_API_KEY", "").strip() or "magpie"
+        if self.provider in ("ollama", "lmstudio") and (not self.api_base or is_loopback_url(self.api_base)):
+            return "local"
         if is_loopback_url(self.api_base):
             return "magpie"
         return ""
@@ -951,6 +992,13 @@ def _message_diagnostics(raw: dict, protocol: str) -> dict:
                 "reasoning_chars": len(str(reasoning)) if reasoning else 0,
                 "finish_reason": choice.get("finish_reason"),
             }
+        if protocol in ("google_native", "anthropic_native"):
+            content = extract_llm_content(raw, protocol)
+            return {
+                "content_chars": len(content),
+                "reasoning_chars": extract_llm_reasoning_length(raw, protocol),
+                "finish_reason": extract_llm_finish_reason(raw, protocol),
+            }
     except Exception:  # pragma: no cover - 诊断字段永不掩盖主错误
         pass
     return {}
@@ -1500,12 +1548,13 @@ class Calls:
 
     def _call_api(self, spec: Model, instructions: str, context: dict, *, attempts: int) -> dict:
         secret = spec.access_key()
-        base = spec.api_base or {
-            "magpie": os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE,
-            "openai": "https://api.openai.com/v1",
-            "deepseek": "https://api.deepseek.com/v1",
-        }.get(spec.provider)
-        client = HttpLlmClient(provider=spec.provider, model=spec.model, api_base=base)
+        provider = normalize_http_provider(spec.provider)
+        base = spec.api_base or (
+            default_api_base_for_provider(provider)
+            if provider in ("magpie", "openai", "deepseek", "ollama", "lmstudio")
+            else None
+        )
+        client = HttpLlmClient(provider=provider, model=spec.model, api_base=base)
         include_temp = True
         include_rf = True
         # 请求侧收敛推理长度：magpie 便宜推理模型默认关闭推理并给足输出上限，
@@ -1814,6 +1863,17 @@ class Calls:
                     if use_stream and "stream" in low and not (mentions_temp or mentions_effort or mentions_max):
                         use_stream = False
                         rebuilt = True
+                elif exc.code == 400 and protocol == "google_native":
+                    if include_temp and "temperature" in low:
+                        include_temp = False
+                        rebuilt = True
+                    if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
+                        include_rf = False
+                        rebuilt = True
+                elif exc.code == 400 and protocol == "anthropic_native":
+                    if include_temp and "temperature" in low:
+                        include_temp = False
+                        rebuilt = True
                 if rebuilt and rebuilds < 4:
                     self._record_non_billable("param_rebuild")
                     rebuilds += 1
@@ -1918,7 +1978,7 @@ class Calls:
                 ) from None
         self.last_upstream_status = 200
         if isinstance(raw, dict):
-            served = str(raw.get("model") or "").strip()
+            served = str(raw.get("model") or raw.get("modelVersion") or "").strip()
             if served:
                 self.last_served_model = served
         try:
@@ -1935,15 +1995,8 @@ class Calls:
                 },
             ) from None
         self.cost += cost
-        choices = raw.get("choices")
         diagnostics = _message_diagnostics(raw, protocol)
-        if (
-            protocol == "openai_compat"
-            and isinstance(choices, list)
-            and choices
-            and isinstance(choices[0], dict)
-            and choices[0].get("finish_reason") == "length"
-        ):
+        if is_truncated_finish_reason(extract_llm_finish_reason(raw, protocol)):
             raise OrchestratorError(
                 "ERR_EXEC_AI_RESPONSE",
                 f"模型 {spec.model} 的输出达到长度上限，结果不完整。",

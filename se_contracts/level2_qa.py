@@ -50,6 +50,15 @@ from se_llm import (
     is_loopback_url,
     open_http_request,
 )
+from se_llm.http_client import (
+    DEFAULT_OPENAI_API_BASE,
+    build_messages_http_request,
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    normalize_http_provider,
+    normalize_llm_response_to_choices,
+    resolve_provider_api_key,
+)
 
 # Logger name kept as the legacy "orchestrator.level2_qa" after the sink into
 # se_contracts so existing log capture/assertions keep matching.
@@ -319,15 +328,17 @@ def resolve_l2_qa_route(
             "fallback_model": fallback_model,
             "vision_enabled": False,
         }
+    provider = normalize_http_provider(provider)
     raw_base = str(cfg.get("api_base") or "").strip()
-    if provider == "magpie":
-        api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
+    if raw_base:
+        api_base = raw_base.rstrip("/")
+    elif provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio"):
+        api_base = default_api_base_for_provider(provider)
     else:
         api_base = (
-            raw_base
-            or os.environ.get("QA_BASE_URL")
+            os.environ.get("QA_BASE_URL")
             or os.environ.get("OPENAI_BASE_URL")
-            or "https://api.openai.com/v1"
+            or DEFAULT_OPENAI_API_BASE
         ).rstrip("/")
     return {
         "provider": provider,
@@ -589,9 +600,15 @@ def _call_l2_qa_model(
     base_sec: float,
     stream: bool = False,
     max_tokens: int = 24576,
+    provider: str = "openai",
 ) -> Tuple[Dict[str, Any], int]:
-    """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request."""
-    use_local_sem = is_loopback_url(api_base)
+    """Single bounded L2 QA HTTP call loop. Every loop iteration is one real request.
+
+    Supports OpenAI-compatible gateways (OpenAI / DeepSeek / Magpie / Ollama / LM Studio / custom),
+    native Google Gemini REST (``:generateContent``), and native Anthropic Messages REST (``/v1/messages``).
+    Native Google/Anthropic calls gracefully fall back to non-stream JSON responses.
+    """
+    prov = normalize_http_provider(provider)
     with_rf = True
     with_temp = True
     with_reasoning = True
@@ -602,57 +619,74 @@ def _call_l2_qa_model(
         requests_made += 1
         # max_tokens 必须显式给足：服务端默认上限会截断长 findings JSON
         # （Unterminated string），QA 结论整包作废（2026-12-20 真跑实证）。
-        payload: Dict[str, Any] = {"model": model_name, "messages": messages,
-                                   "max_tokens": max_tokens}
+        reasoning_effort: Optional[str] = None
         if with_reasoning:
             # glm 系只认 low/high/max 且默认推理易超时：直接 low；
             # 其余模型 none。400 不兼容时下方去参重建兜底。
-            payload["reasoning_effort"] = (
-                "low" if model_name.lower().startswith("glm") else "none")
-        if stream:
-            payload["stream"] = True
-        if with_temp:
-            payload["temperature"] = 0.1
-        if with_rf:
-            payload["response_format"] = {"type": "json_object"}
-        req = urllib.request.Request(
-            f"{api_base}/chat/completions",
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            method="POST",
+            reasoning_effort = "low" if model_name.lower().startswith("glm") else "none"
+        req, protocol = build_messages_http_request(
+            provider=prov,
+            model=model_name,
+            api_key=api_key,
+            messages=messages,
+            api_base=api_base,
+            include_response_format=with_rf,
+            include_temperature=with_temp,
+            reasoning_effort=reasoning_effort,
+            temperature=0.1,
+            max_tokens=max_tokens,
+            stream=stream,
         )
+        use_local_sem = is_loopback_url(req.full_url)
         try:
             guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
             with guard:
                 with open_http_request(req, timeout=timeout_sec) as resp:
-                    raw = _read_l2_qa_response(resp, stream=stream, timeout=timeout_sec)
+                    if protocol == "openai_compat":
+                        raw = _read_l2_qa_response(resp, stream=stream, timeout=timeout_sec)
+                    else:
+                        raw = json.loads(read_body(resp, timeout_sec).decode("utf-8"))
             if not isinstance(raw, dict):
                 raise ValueError("L2 QA 模型响应不是 JSON 对象")
+            if protocol != "openai_compat":
+                raw = normalize_llm_response_to_choices(raw, protocol)
             return raw, requests_made
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
                 detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
-            except Exception:
-                pass
+            except Exception as read_exc:
+                logger.debug("L2 QA HTTPError body read failed: %s", read_exc)
             try:
                 exc.close()
-            except Exception:
-                pass
+            except Exception as close_exc:
+                logger.debug("L2 QA HTTPError close failed: %s", close_exc)
             low = detail.lower()
             rebuilt = False
             if exc.code == 400:
-                if with_reasoning and "reasoning_effort" in low:
-                    # glm 等模型不接受 reasoning_effort=none（只认
-                    # low/high/max）：去掉该参数重建请求，不降判卷标准。
-                    with_reasoning = False
-                    rebuilt = True
-                if with_temp and "temperature" in low:
-                    with_temp = False
-                    rebuilt = True
-                if with_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
-                    if "temperature" not in low or "response_format" in low or "json_object" in low:
+                if protocol == "openai_compat":
+                    if with_reasoning and "reasoning_effort" in low:
+                        # glm 等模型不接受 reasoning_effort=none（只认
+                        # low/high/max）：去掉该参数重建请求，不降判卷标准。
+                        with_reasoning = False
+                        rebuilt = True
+                    if with_temp and "temperature" in low:
+                        with_temp = False
+                        rebuilt = True
+                    if with_rf and any(k in low for k in ("response_format", "json_object", "unsupported", "invalid")):
+                        if "temperature" not in low or "response_format" in low or "json_object" in low:
+                            with_rf = False
+                            rebuilt = True
+                elif protocol == "google_native":
+                    if with_temp and "temperature" in low:
+                        with_temp = False
+                        rebuilt = True
+                    if with_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
                         with_rf = False
+                        rebuilt = True
+                elif protocol == "anthropic_native":
+                    if with_temp and "temperature" in low:
+                        with_temp = False
                         rebuilt = True
             last_failure = {
                 "reason": "http_error",
@@ -663,9 +697,10 @@ def _call_l2_qa_model(
             retryable = is_retryable_http_error(exc)
             if attempt_index + 1 < total_attempts and (rebuilt or retryable):
                 logger.warning(
-                    "L2 QA 模型请求第 %s/%s 次失败（model=%s, %s），将重试。",
+                    "L2 QA 模型请求第 %s/%s 次失败（provider=%s, model=%s, %s），将重试。",
                     attempt_index + 1,
                     total_attempts,
+                    prov,
                     model_name,
                     last_failure["message"][:200],
                 )
@@ -692,9 +727,10 @@ def _call_l2_qa_model(
             retryable = is_retryable_http_error(exc)
             if retryable and attempt_index + 1 < total_attempts:
                 logger.warning(
-                    "L2 QA 模型请求第 %s/%s 次失败（model=%s, %s），将重试。",
+                    "L2 QA 模型请求第 %s/%s 次失败（provider=%s, model=%s, %s），将重试。",
                     attempt_index + 1,
                     total_attempts,
+                    prov,
                     model_name,
                     last_failure["message"][:200],
                 )
@@ -704,6 +740,7 @@ def _call_l2_qa_model(
     failure = last_failure or {"reason": "unknown", "error_type": "Error", "message": "模型调用失败"}
     details: Dict[str, Any] = {
         "provider": "l2_qa",
+        "upstream_provider": prov,
         "model": model_name,
         "attempts": requests_made,
         "verdict": "NO_VERDICT",
@@ -2242,28 +2279,22 @@ def run_level2_qa(
     is_cli = route.get("adapter") == "cli"
     cli_runtime = str(route.get("runtime") or provider) if is_cli else ""
     key_env = str(cfg.get("api_key_env") or "").strip()
-    api_key = (
-        str(cfg.get("api_key") or "").strip()
-        or (os.environ.get(key_env, "").strip() if key_env else "")
-        or (
-            ""
-            if is_cli
-            else (
-                os.environ.get("QA_API_KEY")
-                or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
-                or os.environ.get("OPENAI_API_KEY", "")
-            )
+    if is_cli:
+        api_key = str(cfg.get("api_key") or "").strip() or (os.environ.get(key_env, "").strip() if key_env else "")
+    else:
+        api_key = (
+            str(cfg.get("api_key") or "").strip()
+            or (os.environ.get(key_env, "").strip() if key_env else "")
+            or os.environ.get("QA_API_KEY", "").strip()
+            or resolve_provider_api_key(provider, api_key="", api_key_env="", api_base=api_base)
         )
-    )
-    if not is_cli:
-        if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
-            api_key = "magpie"
         if not api_key:
-            logger.error("L2 QA 模型调用失败：未配置 API 密钥（model=%s）。", model_name)
+            expected_env = key_env or default_api_key_env_for_provider(provider)
+            logger.error("L2 QA 模型调用失败：未配置 API 密钥（provider=%s, model=%s）。", provider, model_name)
             raise OrchestratorError(
                 "ERR_L2_QA_MODEL_FAILED",
-                "未配置 QA_API_KEY / OPENAI_API_KEY，无法执行真实 L2 QA 审阅",
-                {"provider": "l2_qa", "model": model_name, "attempts": 0, "reason": "missing_api_key"},
+                f"未配置 QA_API_KEY / {expected_env}，无法执行真实 L2 QA 审阅",
+                {"provider": "l2_qa", "upstream_provider": provider, "model": model_name, "attempts": 0, "reason": "missing_api_key"},
             )
 
     # 真实 API 路径同样先做确定性文件存在性校验：不得把缺失/空交付交给模型"自由裁量"。
@@ -2388,7 +2419,7 @@ def run_level2_qa(
                 base_sec=kwargs["base_sec"],
             )
         else:
-            response, count = _call_l2_qa_model(model, **kwargs)
+            response, count = _call_l2_qa_model(model, provider=provider, **kwargs)
         choice = (response.get("choices") or [{}])[0] or {}
         content = (choice.get("message") or {}).get("content")
         if choice.get("finish_reason") == "length" or not isinstance(content, str) or not content.strip():

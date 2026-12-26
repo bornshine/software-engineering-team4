@@ -20,9 +20,64 @@ from .cli_client import extract_json_object
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+DEFAULT_OPENAI_API_BASE = "https://api.openai.com/v1"
+DEFAULT_DEEPSEEK_API_BASE = "https://api.deepseek.com/v1"
+DEFAULT_GOOGLE_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_ANTHROPIC_API_BASE = "https://api.anthropic.com/v1"
+DEFAULT_OLLAMA_API_BASE = "http://127.0.0.1:11434/v1"
+DEFAULT_LMSTUDIO_API_BASE = "http://127.0.0.1:1234/v1"
 # Hard ceiling on retry amplification so a mis-configured caller cannot multiply
 # attempts across layers (shared transport must stay bounded).
 MAX_HTTP_RETRIES = 4
+
+
+def normalize_http_provider(provider: Any) -> str:
+    """Normalize HTTP provider aliases (``gemini`` -> ``google``, ``claude`` -> ``anthropic``)."""
+    prov = str(provider or "openai").strip().lower()
+    if prov == "gemini":
+        return "google"
+    if prov == "claude":
+        return "anthropic"
+    return prov or "openai"
+
+
+def default_api_key_env_for_provider(provider: Any) -> str:
+    """Return the canonical API key env var name for any supported provider/CLI runtime."""
+    p = str(provider or "").strip().lower()
+    if p == "magpie":
+        return "MAGPIE_API_KEY"
+    if p in ("google", "gemini", "gemini-cli", "agy-cli"):
+        return "GEMINI_API_KEY"
+    if p in ("anthropic", "claude", "claude-cli"):
+        return "ANTHROPIC_API_KEY"
+    if p == "deepseek":
+        return "DEEPSEEK_API_KEY"
+    if p == "ollama":
+        return "OLLAMA_API_KEY"
+    return "OPENAI_API_KEY"
+
+
+def default_api_base_for_provider(provider: Any) -> str:
+    """Return the official/default base URL for an HTTP LLM provider (empty for custom ``compatible``)."""
+    prov = normalize_http_provider(provider)
+    if prov == "magpie":
+        return (os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).strip().rstrip("/")
+    if prov == "google":
+        return DEFAULT_GOOGLE_API_BASE
+    if prov == "anthropic":
+        return DEFAULT_ANTHROPIC_API_BASE
+    if prov == "deepseek":
+        return DEFAULT_DEEPSEEK_API_BASE
+    if prov == "ollama":
+        raw_host = (os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip().rstrip("/")
+        if not raw_host.startswith(("http://", "https://")):
+            raw_host = f"http://{raw_host}"
+        return raw_host if raw_host.endswith("/v1") else f"{raw_host}/v1"
+    if prov == "lmstudio":
+        return (os.environ.get("LMSTUDIO_BASE_URL") or DEFAULT_LMSTUDIO_API_BASE).strip().rstrip("/")
+    if prov == "compatible":
+        return ""
+    return (os.environ.get("OPENAI_BASE_URL") or DEFAULT_OPENAI_API_BASE).strip().rstrip("/")
 _LOCAL_GATEWAY_LOCK = threading.Lock()
 _LOCAL_GATEWAY_SEM: Optional[threading.Semaphore] = None
 _LOCAL_GATEWAY_SEM_LIMIT: int = 0
@@ -184,6 +239,7 @@ def resolve_provider_api_key(
     api_key_env: str = "",
     api_base: str = "",
 ) -> str:
+    prov = normalize_http_provider(provider)
     if api_key.strip():
         return api_key.strip()
     if api_key_env and os.environ.get(api_key_env, "").strip():
@@ -193,15 +249,270 @@ def resolve_provider_api_key(
         "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         "anthropic": ("ANTHROPIC_API_KEY",),
         "deepseek": ("DEEPSEEK_API_KEY", "OPENAI_API_KEY"),
+        "ollama": ("OLLAMA_API_KEY", "OPENAI_API_KEY"),
+        "lmstudio": ("OPENAI_API_KEY",),
         "openai": ("OPENAI_API_KEY",),
     }
-    for k in fallback.get(provider, ("OPENAI_API_KEY",)):
+    for k in fallback.get(prov, ("OPENAI_API_KEY",)):
         v = os.environ.get(k, "").strip()
         if v:
             return v
-    if provider == "magpie" or is_loopback_url(api_base):
+    if prov == "magpie" or is_loopback_url(api_base):
         return "magpie"
+    if prov in ("ollama", "lmstudio") and not api_base:
+        return "local"
     return ""
+
+
+def _parse_data_url_image(url: str) -> Optional[Tuple[str, str]]:
+    """Parse ``data:<mime>;base64,<payload>`` into ``(mime_type, base64_data)``."""
+    raw = str(url or "").strip()
+    if not raw.startswith("data:") or ";base64," not in raw:
+        return None
+    header, b64 = raw[5:].split(";base64,", 1)
+    mime = header.strip() or "image/png"
+    data = b64.strip()
+    if not data:
+        return None
+    return mime, data
+
+
+def _extract_system_and_conversation(
+    messages: Any,
+) -> Tuple[str, list[Tuple[str, Any]]]:
+    system_parts: list[str] = []
+    conv: list[Tuple[str, Any]] = []
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        content = msg.get("content")
+        if role == "system":
+            if isinstance(content, list):
+                text = "\n".join(
+                    str(p.get("text") or "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+                )
+            else:
+                text = str(content or "")
+            if text.strip():
+                system_parts.append(text.strip())
+        else:
+            norm_role = "assistant" if role in ("assistant", "model") else "user"
+            conv.append((norm_role, content))
+    return "\n\n".join(system_parts), conv
+
+
+def _to_google_parts(content: Any) -> list[Dict[str, Any]]:
+    if isinstance(content, list):
+        parts: list[Dict[str, Any]] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").strip().lower()
+            if itype == "text":
+                text = str(item.get("text") or "")
+                if text:
+                    parts.append({"text": text})
+            elif itype == "image_url":
+                img_obj = item.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else img_obj
+                parsed = _parse_data_url_image(str(url or ""))
+                if parsed is not None:
+                    mime, b64 = parsed
+                    parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+        return parts or [{"text": ""}]
+    return [{"text": "" if content is None else str(content)}]
+
+
+def _to_anthropic_content(content: Any) -> Any:
+    if isinstance(content, list):
+        blocks: list[Dict[str, Any]] = []
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            itype = str(item.get("type") or "").strip().lower()
+            if itype == "text":
+                text = str(item.get("text") or "")
+                if text:
+                    blocks.append({"type": "text", "text": text})
+            elif itype == "image_url":
+                img_obj = item.get("image_url")
+                url = img_obj.get("url") if isinstance(img_obj, dict) else img_obj
+                parsed = _parse_data_url_image(str(url or ""))
+                if parsed is not None:
+                    mime, b64 = parsed
+                    blocks.append(
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": mime, "data": b64},
+                        }
+                    )
+        return blocks or [{"type": "text", "text": ""}]
+    return "" if content is None else str(content)
+
+
+def _merge_anthropic_content(first: Any, second: Any) -> Any:
+    if isinstance(first, str) and isinstance(second, str):
+        return f"{first}\n\n{second}" if first and second else (first or second)
+    left = [{"type": "text", "text": first}] if isinstance(first, str) else list(first)
+    right = [{"type": "text", "text": second}] if isinstance(second, str) else list(second)
+    return left + right
+
+
+def _is_native_google(prov: str, raw_base: str) -> bool:
+    if prov != "google":
+        return False
+    low = raw_base.lower()
+    return not raw_base or ("openai" not in low and not low.endswith("/chat/completions"))
+
+
+def _is_native_anthropic(prov: str, raw_base: str) -> bool:
+    if prov != "anthropic":
+        return False
+    low = raw_base.lower()
+    return not raw_base or ("openai" not in low and not low.endswith("/chat/completions"))
+
+
+def build_messages_http_request(
+    *,
+    provider: str,
+    model: str,
+    api_key: str,
+    messages: list[Dict[str, Any]],
+    api_base: str = "",
+    include_response_format: bool = True,
+    include_temperature: bool = True,
+    reasoning_effort: Optional[str] = None,
+    temperature: float = 0.2,
+    max_tokens: Optional[int] = None,
+    stream: bool = False,
+) -> Tuple[urllib.request.Request, str]:
+    """Build a provider-native or OpenAI-compatible HTTP request from OpenAI-shaped messages.
+
+    Supports multi-turn conversations and ``image_url`` base64 data URI vision blocks
+    across Google Gemini native (``:generateContent``), Anthropic native (``/v1/messages``),
+    and OpenAI-compatible endpoints (OpenAI / DeepSeek / Magpie / Ollama / LM Studio / custom).
+    """
+    prov = normalize_http_provider(provider)
+    raw_base = (api_base or "").strip().rstrip("/")
+
+    if _is_native_google(prov, raw_base):
+        base = raw_base or DEFAULT_GOOGLE_API_BASE
+        clean_model = model[7:] if str(model).startswith("models/") else str(model)
+        url = base if base.endswith(":generateContent") else f"{base}/models/{clean_model}:generateContent"
+        prompt_sys, conv = _extract_system_and_conversation(messages)
+        contents: list[Dict[str, Any]] = []
+        for role, content in conv:
+            g_role = "model" if role == "assistant" else "user"
+            parts = _to_google_parts(content)
+            if contents and contents[-1]["role"] == g_role:
+                contents[-1]["parts"].extend(parts)
+            else:
+                contents.append({"role": g_role, "parts": parts})
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": ""}]}]
+        gen_cfg: Dict[str, Any] = {}
+        if include_temperature:
+            gen_cfg["temperature"] = temperature
+        if include_response_format:
+            gen_cfg["responseMimeType"] = "application/json"
+        if max_tokens:
+            gen_cfg["maxOutputTokens"] = max_tokens
+        payload_obj: Dict[str, Any] = {"contents": contents}
+        if prompt_sys:
+            payload_obj["systemInstruction"] = {"parts": [{"text": prompt_sys}]}
+        if gen_cfg:
+            payload_obj["generationConfig"] = gen_cfg
+        body = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+        return (
+            urllib.request.Request(
+                url,
+                data=body,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                method="POST",
+            ),
+            "google_native",
+        )
+
+    if _is_native_anthropic(prov, raw_base):
+        if not raw_base:
+            url = f"{DEFAULT_ANTHROPIC_API_BASE}/messages"
+        elif raw_base.endswith("/messages"):
+            url = raw_base
+        elif raw_base.endswith("/v1"):
+            url = f"{raw_base}/messages"
+        else:
+            url = f"{raw_base}/v1/messages"
+        prompt_sys, conv = _extract_system_and_conversation(messages)
+        anth_messages: list[Dict[str, Any]] = []
+        for role, content in conv:
+            a_role = "assistant" if role == "assistant" else "user"
+            a_content = _to_anthropic_content(content)
+            if anth_messages and anth_messages[-1]["role"] == a_role:
+                anth_messages[-1]["content"] = _merge_anthropic_content(anth_messages[-1]["content"], a_content)
+            else:
+                anth_messages.append({"role": a_role, "content": a_content})
+        if not anth_messages:
+            anth_messages = [{"role": "user", "content": ""}]
+        elif anth_messages[0]["role"] != "user":
+            anth_messages.insert(0, {"role": "user", "content": "请继续。"})
+        system_text = prompt_sys
+        if include_response_format:
+            json_hint = "严格只输出合法 JSON 对象。"
+            if json_hint not in system_text:
+                system_text = f"{system_text}\n{json_hint}" if system_text else json_hint
+        payload_obj = {
+            "model": model,
+            "max_tokens": max_tokens or 4096,
+            "messages": anth_messages,
+        }
+        if include_temperature:
+            payload_obj["temperature"] = temperature
+        if system_text:
+            payload_obj["system"] = system_text
+        body = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+        return (
+            urllib.request.Request(
+                url,
+                data=body,
+                headers={
+                    "x-api-key": api_key,
+                    "anthropic-version": "2023-06-01",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            ),
+            "anthropic_native",
+        )
+
+    base = raw_base or default_api_base_for_provider(prov) or DEFAULT_OPENAI_API_BASE
+    url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+    req_payload: Dict[str, Any] = {
+        "model": model,
+        "messages": list(messages),
+    }
+    if reasoning_effort:
+        req_payload["reasoning_effort"] = reasoning_effort
+    if include_temperature:
+        req_payload["temperature"] = temperature
+    if max_tokens:
+        req_payload["max_tokens"] = max_tokens
+    if include_response_format:
+        req_payload["response_format"] = {"type": "json_object"}
+    if stream:
+        req_payload["stream"] = True
+    body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
+    return (
+        urllib.request.Request(
+            url,
+            data=body,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            method="POST",
+        ),
+        "openai_compat",
+    )
 
 
 def build_llm_http_request(
@@ -218,114 +529,109 @@ def build_llm_http_request(
     temperature: float = 0.2,
     max_tokens: Optional[int] = None,
 ) -> Tuple[urllib.request.Request, str]:
-    prov = (provider or "openai").strip().lower()
-    raw_base = (api_base or "").strip().rstrip("/")
-
-    if prov == "google" and (not raw_base or "openai" not in raw_base.lower()):
-        base = raw_base or "https://generativelanguage.googleapis.com/v1beta"
-        url = f"{base}/models/{model}:generateContent"
-        gen_cfg: Dict[str, Any] = {"temperature": temperature, "responseMimeType": "application/json"}
-        if max_tokens:
-            gen_cfg["maxOutputTokens"] = max_tokens
-        body = json.dumps(
-            {
-                "systemInstruction": {"parts": [{"text": prompt_sys}]},
-                "contents": [{"role": "user", "parts": [{"text": prompt_user}]}],
-                "generationConfig": gen_cfg,
-            }
-        ).encode("utf-8")
-        return (
-            urllib.request.Request(
-                url,
-                data=body,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                method="POST",
-            ),
-            "google_native",
-        )
-
-    if prov == "anthropic" and not raw_base:
-        body = json.dumps(
-            {
-                "model": model,
-                "max_tokens": max_tokens or 4096,
-                "temperature": temperature,
-                "system": f"{prompt_sys}\n严格只输出合法 JSON 对象。",
-                "messages": [{"role": "user", "content": prompt_user}],
-            }
-        ).encode("utf-8")
-        return (
-            urllib.request.Request(
-                "https://api.anthropic.com/v1/messages",
-                data=body,
-                headers={
-                    "x-api-key": api_key,
-                    "anthropic-version": "2023-06-01",
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            ),
-            "anthropic_native",
-        )
-
-    if prov == "magpie":
-        base = raw_base or (os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
-    elif prov == "deepseek":
-        base = raw_base or "https://api.deepseek.com/v1"
-    else:
-        base = raw_base or (os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-
-    req_payload: Dict[str, Any] = {
-        "model": model,
-        "messages": [
+    return build_messages_http_request(
+        provider=provider,
+        model=model,
+        api_key=api_key,
+        messages=[
             {"role": "system", "content": prompt_sys},
             {"role": "user", "content": prompt_user},
         ],
-    }
-    if reasoning_effort:
-        req_payload["reasoning_effort"] = reasoning_effort
-    if include_temperature:
-        req_payload["temperature"] = temperature
-    if max_tokens:
-        req_payload["max_tokens"] = max_tokens
-    if include_response_format:
-        req_payload["response_format"] = {"type": "json_object"}
-    body = json.dumps(req_payload, ensure_ascii=False).encode("utf-8")
-    return (
-        urllib.request.Request(
-            f"{base}/chat/completions",
-            data=body,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            method="POST",
-        ),
-        "openai_compat",
+        api_base=api_base,
+        include_response_format=include_response_format,
+        include_temperature=include_temperature,
+        reasoning_effort=reasoning_effort,
+        temperature=temperature,
+        max_tokens=max_tokens,
     )
 
 
 def extract_llm_content(raw: Dict[str, Any], protocol: str) -> str:
     if protocol == "google_native":
-        parts = raw.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-        return "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict))
+        cands = raw.get("candidates") or []
+        cand = cands[0] if cands and isinstance(cands[0], dict) else {}
+        parts = (cand.get("content") or {}).get("parts") or []
+        return "".join(
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and p.get("thought") is not True
+        )
     if protocol == "anthropic_native":
-        blocks = raw.get("content", [])
+        blocks = raw.get("content") or []
         return "".join(str(b.get("text", "")) for b in blocks if isinstance(b, dict) and b.get("type") == "text")
-    msg = raw.get("choices", [{}])[0].get("message", {}) or {}
+    choices = raw.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message") or {}
     content = msg.get("content")
     return "" if content is None else str(content)
 
 
+def extract_llm_reasoning_length(raw: Dict[str, Any], protocol: str) -> int:
+    if protocol == "google_native":
+        cands = raw.get("candidates") or []
+        cand = cands[0] if cands and isinstance(cands[0], dict) else {}
+        parts = (cand.get("content") or {}).get("parts") or []
+        return sum(
+            len(str(p.get("text", "")))
+            for p in parts
+            if isinstance(p, dict) and p.get("thought") is True
+        )
+    if protocol == "anthropic_native":
+        blocks = raw.get("content") or []
+        return sum(
+            len(str(b.get("thinking") or b.get("text") or ""))
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "thinking"
+        )
+    choices = raw.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message") or {}
+    return len(str(msg.get("reasoning_content") or msg.get("reasoning") or ""))
+
+
 def extract_llm_finish_reason(raw: Dict[str, Any], protocol: str) -> Optional[str]:
     if protocol == "google_native":
-        cand = (raw.get("candidates") or [{}])[0]
+        cands = raw.get("candidates") or []
+        cand = cands[0] if cands and isinstance(cands[0], dict) else None
         return cand.get("finishReason") if isinstance(cand, dict) else None
     if protocol == "anthropic_native":
         return raw.get("stop_reason")
-    choice = (raw.get("choices") or [{}])[0]
+    choices = raw.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else None
     return choice.get("finish_reason") if isinstance(choice, dict) else None
 
 
 def is_truncated_finish_reason(finish_reason: Any) -> bool:
     return str(finish_reason or "").strip().lower() in {"length", "max_tokens"}
+
+
+def normalize_llm_response_to_choices(raw: Dict[str, Any], protocol: str) -> Dict[str, Any]:
+    """Normalize Google/Anthropic native JSON responses into OpenAI ``choices`` shape."""
+    if protocol == "openai_compat":
+        return raw
+    content = extract_llm_content(raw, protocol)
+    raw_finish = extract_llm_finish_reason(raw, protocol)
+    if is_truncated_finish_reason(raw_finish):
+        finish_reason = "length"
+    elif raw_finish is None or str(raw_finish).strip().lower() in ("stop", "end_turn"):
+        finish_reason = "stop"
+    else:
+        finish_reason = str(raw_finish).strip().lower()
+    choice: Dict[str, Any] = {
+        "message": {"content": content},
+        "finish_reason": finish_reason,
+    }
+    reasoning_len = extract_llm_reasoning_length(raw, protocol)
+    if reasoning_len:
+        choice["reasoning_len"] = reasoning_len
+    out: Dict[str, Any] = {"choices": [choice]}
+    if raw.get("model") or raw.get("modelVersion"):
+        out["model"] = str(raw.get("model") or raw.get("modelVersion"))
+    if isinstance(raw.get("usage"), dict):
+        out["usage"] = raw["usage"]
+    elif isinstance(raw.get("usageMetadata"), dict):
+        out["usageMetadata"] = raw["usageMetadata"]
+    return out
 
 
 def _parse_complete_json_object(raw_text: str) -> Dict[str, Any]:
@@ -373,16 +679,13 @@ class HttpLlmClient:
         backoff_base_sec: float = 2.0,
         reasoning_effort: Optional[str] = None,
     ) -> None:
-        self.provider = (provider or "openai").strip().lower()
+        self.provider = normalize_http_provider(provider)
         self.model = model
         self.reasoning_effort = reasoning_effort
         self.raw_api_base = (api_base or "").strip().rstrip("/")
-        if self.provider == "magpie":
-            default_base = os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE
-            self.api_base = (self.raw_api_base or default_base).rstrip("/")
-        else:
-            self.api_base = (self.raw_api_base or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-        self.api_key_env = api_key_env
+        default_base = default_api_base_for_provider(self.provider) or DEFAULT_OPENAI_API_BASE
+        self.api_base = (self.raw_api_base or default_base).rstrip("/")
+        self.api_key_env = (api_key_env or "").strip() or default_api_key_env_for_provider(self.provider)
         self._inline_api_key = (api_key or "").strip()
         self.max_retries = min(max(0, int(max_retries)), MAX_HTTP_RETRIES)
         self.backoff_base_sec = max(0.0, float(backoff_base_sec))
@@ -538,6 +841,20 @@ class HttpLlmClient:
                             include_rf = False
                             rebuilt = True
                     if rebuilt:
+                        continue
+                elif exc.code == 400 and protocol == "google_native":
+                    rebuilt = False
+                    if include_temp and "temperature" in low:
+                        include_temp = False
+                        rebuilt = True
+                    if include_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
+                        include_rf = False
+                        rebuilt = True
+                    if rebuilt:
+                        continue
+                elif exc.code == 400 and protocol == "anthropic_native":
+                    if include_temp and "temperature" in low:
+                        include_temp = False
                         continue
                 if is_retryable_http_error(exc) and attempt + 1 < bounded_attempts:
                     logger.warning(

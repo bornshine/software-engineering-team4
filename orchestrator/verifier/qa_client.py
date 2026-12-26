@@ -25,11 +25,13 @@ from se_llm import (
     HttpLlmClient,
     detect_local_runtimes,
 )
-
-try:  # 与 L1/L3 共用同一 magpie 网关地址常量
-    from se_llm.http_client import DEFAULT_MAGPIE_API_BASE
-except Exception:  # pragma: no cover - 极端环境下退回内置默认
-    DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+from se_llm.http_client import (
+    DEFAULT_MAGPIE_API_BASE,
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    is_loopback_url,
+    normalize_http_provider,
+)
 
 QA_ROLE = "ROLE_QA_INTEG"
 QA_DEFAULT_TIMEOUT_SEC = 180
@@ -119,23 +121,29 @@ class QaModelRegistry:
 
     def _default_spec(self) -> Dict[str, Any]:
         qa_cfg = dict(self.config.get("qa_verifier") or self.config.get("workers", {}).get(QA_ROLE) or {})
-        # 真实测评默认：L2 独立 QA 走本机 magpie HTTP 网关便宜档；CLI 仅作为显式可选（mode=cli）。
+        raw_mode = str(qa_cfg.get("mode", "api") or "api").strip().lower()
         default_provider = "magpie"
-        default_runtime = "api" if str(qa_cfg.get("mode", "api")).lower() != "cli" else "codex-cli"
-        default_model = "auto/qwen4-max" if default_provider == "magpie" else "gpt-4o-mini"
-        default_base = (
-            DEFAULT_MAGPIE_API_BASE
-            if str(qa_cfg.get("provider", default_provider)).lower() == "magpie"
-            else ""
-        )
+        raw_provider = str(qa_cfg.get("provider", default_provider) or default_provider).strip().lower()
+        provider = raw_provider if raw_mode in ("cli", "mock") else normalize_http_provider(raw_provider)
+        default_runtime = "api" if raw_mode != "cli" else "codex-cli"
+        default_model = "auto/qwen4-max" if provider == "magpie" else "gpt-4o-mini"
+        if raw_mode in ("cli", "mock"):
+            default_base = ""
+        elif provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio"):
+            default_base = default_api_base_for_provider(provider)
+        else:
+            default_base = ""
+        default_key_env = default_api_key_env_for_provider(provider)
+        raw_api_base = qa_cfg.get("api_base")
+        api_base = str(raw_api_base if raw_api_base is not None else default_base).strip()
         return {
             "role": QA_ROLE,
             "mode": "mock" if self.force_mock else str(qa_cfg.get("mode", "api")),
-            "provider": str(qa_cfg.get("provider", default_provider)),
+            "provider": provider,
             "runtime": str(qa_cfg.get("runtime", default_runtime)),
             "model": str(qa_cfg.get("model", default_model)),
-            "api_base": str(qa_cfg.get("api_base", default_base)),
-            "api_key_env": str(qa_cfg.get("api_key_env", "MAGPIE_API_KEY")),
+            "api_base": api_base,
+            "api_key_env": str(qa_cfg.get("api_key_env") or default_key_env),
             # P2-7: 配置文件明文 api_key 不再读取，密钥只经 api_key_env
             # 环境变量注入（HttpLlmClient 环境变量优先）；UI 录入的密钥
             # 走 state_root 持久化设置，不进仓库配置。
@@ -226,8 +234,22 @@ class QaModelRegistry:
         else:
             spec = self.get_qa_spec()
         public = {k: v for k, v in spec.items() if k != "api_key"}
-        public["has_api_key"] = bool(spec.get("api_key")) or bool(
-            os.environ.get(str(spec.get("api_key_env") or ""), "").strip())
+        prov_norm = normalize_http_provider(spec.get("provider") or "")
+        key_env_name = str(spec.get("api_key_env") or "").strip()
+        is_local_http = (
+            spec.get("mode") == "api"
+            and (
+                prov_norm in ("ollama", "lmstudio")
+                or is_loopback_url(str(spec.get("api_base") or ""))
+            )
+            and prov_norm != "magpie"
+        )
+        public["has_api_key"] = (
+            bool(spec.get("api_key"))
+            or bool(os.environ.get(key_env_name, "").strip())
+            or (prov_norm == "google" and key_env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY") and bool(os.environ.get("GOOGLE_API_KEY", "").strip()))
+            or is_local_http
+        )
         snapshot = {
             "layer": "orchestrator_qa_only",
             "force_mock": self.force_mock,
@@ -301,6 +323,7 @@ class QaModelRegistry:
 
         # 事务式更新：在副本上应用全部变更并校验，失败时不留半成品。
         new_spec = dict(self._spec)
+        prev_provider = str(new_spec.get("provider") or "").strip().lower()
         updates = payload.get("qa_verifier") or (payload.get("roles") or {}).get(QA_ROLE)
         if updates is None and isinstance(payload.get("agents"), list):
             for entry in payload["agents"]:
@@ -367,6 +390,19 @@ class QaModelRegistry:
                 new_spec["api_key"] = updates["api_key"].strip()
             if updates.get("clear_api_key"):
                 new_spec["api_key"] = ""
+            resolved_live_mode = self._live_adapter_mode(new_spec.get("mode"))
+            if not effective_mock and resolved_live_mode == "api":
+                new_provider = normalize_http_provider(new_spec.get("provider") or "magpie")
+                new_spec["provider"] = new_provider
+                if new_provider != prev_provider:
+                    if "api_base" not in updates or updates.get("api_base") is None:
+                        new_spec["api_base"] = (
+                            default_api_base_for_provider(new_provider)
+                            if new_provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio")
+                            else ""
+                        )
+                    if "api_key_env" not in updates or not str(updates.get("api_key_env") or "").strip():
+                        new_spec["api_key_env"] = default_api_key_env_for_provider(new_provider)
         new_spec["mode"] = "mock" if effective_mock else self._live_adapter_mode(new_spec.get("mode"))
         # 统一契约校验（live 进程拒绝 mock 槽位；mock 必须显式）。
         from_l2_qa_spec(new_spec, force_mock=effective_mock).validate()
@@ -402,11 +438,25 @@ class QaModelRegistry:
                 "latency_sec": res.runtime_sec,
                 "error_message": res.error_message,
             }
+        provider = normalize_http_provider(merged.get("provider") or "magpie")
+        provider_changed = isinstance(payload, dict) and bool(payload.get("provider")) and (
+            normalize_http_provider(payload.get("provider")) != normalize_http_provider(spec.get("provider") or "")
+        )
+        api_base = (
+            str(payload.get("api_base") or "").strip()
+            if (provider_changed and isinstance(payload, dict))
+            else str(merged.get("api_base") or "").strip()
+        )
+        api_key_env = (
+            str(payload.get("api_key_env") or "").strip()
+            if (provider_changed and isinstance(payload, dict))
+            else str(merged.get("api_key_env") or "").strip()
+        ) or default_api_key_env_for_provider(provider)
         client = HttpLlmClient(
-            provider=str(merged.get("provider") or "magpie"),
+            provider=provider,
             model=str(merged.get("model") or "auto/qwen4-max"),
-            api_base=str(merged.get("api_base") or "") or None,
-            api_key_env=str(merged.get("api_key_env") or "MAGPIE_API_KEY"),
+            api_base=api_base or None,
+            api_key_env=api_key_env,
             api_key=str(merged.get("api_key") or "") or None,
             max_retries=int((merged.get("api_backoff") or {}).get("max_retries", 3)),
             backoff_base_sec=float((merged.get("api_backoff") or {}).get("base_sec", 2.0)),

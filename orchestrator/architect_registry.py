@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,12 @@ from se_contracts.model_pool import (
 )
 from se_contracts.state_owner import atomic_write_text
 from se_llm import CliLlmClient, HttpLlmClient, detect_local_runtimes
+from se_llm.http_client import (
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    is_loopback_url,
+    normalize_http_provider,
+)
 
 from orchestrator.architecture_planner import (
     ARCHITECT_REASONING_EFFORTS,
@@ -173,9 +180,18 @@ class ArchitectModelRegistry:
             # model centre, but planning is disabled through ``_config_enabled``.
             adapter = "api"
         model = str(block.get("model", DEFAULT_ARCHITECT_CONFIG["model"]) or DEFAULT_ARCHITECT_CONFIG["model"])
-        provider = str(block.get("provider", DEFAULT_ARCHITECT_CONFIG["provider"]) or "magpie")
+        raw_provider = str(block.get("provider", DEFAULT_ARCHITECT_CONFIG["provider"]) or "magpie").strip().lower()
+        provider = raw_provider if adapter in ("cli", "mock") else normalize_http_provider(raw_provider)
         runtime = str(block.get("runtime") or ("api" if adapter != "cli" else provider))
-        api_base = str(block.get("api_base", DEFAULT_ARCHITECT_CONFIG["api_base"]) or "")
+        if adapter in ("cli", "mock"):
+            default_base = ""
+        elif provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio"):
+            default_base = default_api_base_for_provider(provider)
+        else:
+            default_base = ""
+        raw_api_base = block.get("api_base")
+        api_base = str(raw_api_base if raw_api_base is not None else default_base).strip()
+        default_key_env = default_api_key_env_for_provider(provider)
         spec: Dict[str, Any] = {
             "role": ARCHITECT_ROLE,
             "mode": adapter if adapter != "api" else "api",
@@ -185,7 +201,7 @@ class ArchitectModelRegistry:
             "model": model,
             "fallback_model": str(block.get("fallback_model", DEFAULT_ARCHITECT_CONFIG["fallback_model"]) or "").strip(),
             "api_base": api_base,
-            "api_key_env": str(block.get("api_key_env", DEFAULT_ARCHITECT_CONFIG["api_key_env"]) or "MAGPIE_API_KEY"),
+            "api_key_env": str(block.get("api_key_env") or default_key_env),
             # P2-7: 配置文件明文 api_key 不再读取，只经 api_key_env 环境变量注入。
             "api_key": "",
             "timeout_sec": _bounded_int(
@@ -287,6 +303,16 @@ class ArchitectModelRegistry:
         spec = self.get_arch_spec()
         cfg = dict(DEFAULT_ARCHITECT_CONFIG)
         cfg.update({k: spec[k] for k in ("provider", "api_base", "api_key_env", "api_key") if k in spec})
+        # Allow GOOGLE_API_KEY seamlessly when provider is google and GEMINI_API_KEY is unset.
+        prov_norm = normalize_http_provider(cfg.get("provider") or "")
+        if (
+            spec["adapter"] == "api"
+            and prov_norm == "google"
+            and cfg.get("api_key_env") == "GEMINI_API_KEY"
+            and not os.environ.get("GEMINI_API_KEY", "").strip()
+            and os.environ.get("GOOGLE_API_KEY", "").strip()
+        ):
+            cfg["api_key_env"] = "GOOGLE_API_KEY"
         cfg.update(
             {
                 "model": spec["model"],
@@ -310,7 +336,22 @@ class ArchitectModelRegistry:
     def get_settings_snapshot(self) -> Dict[str, Any]:
         spec = self.get_arch_spec()
         public = {k: v for k, v in spec.items() if k != "api_key"}
-        public["has_api_key"] = bool(spec.get("api_key"))
+        prov_norm = normalize_http_provider(spec.get("provider") or "")
+        key_env_name = str(spec.get("api_key_env") or "").strip()
+        is_local_http = (
+            spec.get("adapter") == "api"
+            and (
+                prov_norm in ("ollama", "lmstudio")
+                or is_loopback_url(str(spec.get("api_base") or ""))
+            )
+            and prov_norm != "magpie"
+        )
+        public["has_api_key"] = (
+            bool(spec.get("api_key"))
+            or bool(os.environ.get(key_env_name, "").strip())
+            or (prov_norm == "google" and key_env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY") and bool(os.environ.get("GOOGLE_API_KEY", "").strip()))
+            or is_local_http
+        )
         snap: Dict[str, Any] = {
             "layer": "orchestrator_architect",
             "force_mock": self.force_mock,
@@ -351,6 +392,7 @@ class ArchitectModelRegistry:
                 return self.get_settings_snapshot()
 
             new_spec = dict(self._spec)
+            prev_provider = str(new_spec.get("provider") or "").strip().lower()
             explicit_mode: Optional[bool] = None
             if payload.get("force_mock") is not None:
                 explicit_mode = bool(payload["force_mock"])
@@ -453,6 +495,17 @@ class ArchitectModelRegistry:
             else:
                 new_spec["adapter"] = "api"
                 new_spec["mode"] = "api"
+                new_provider = normalize_http_provider(new_spec.get("provider") or "magpie")
+                new_spec["provider"] = new_provider
+                if new_provider != prev_provider:
+                    if "api_base" not in updates or updates.get("api_base") is None:
+                        new_spec["api_base"] = (
+                            default_api_base_for_provider(new_provider)
+                            if new_provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio")
+                            else ""
+                        )
+                    if "api_key_env" not in updates or not str(updates.get("api_key_env") or "").strip():
+                        new_spec["api_key_env"] = default_api_key_env_for_provider(new_provider)
                 if not new_spec.get("runtime") or str(new_spec.get("runtime")) in ("mock", "cli"):
                     new_spec["runtime"] = "api"
                 if not str(new_spec.get("model") or "").strip():
@@ -504,11 +557,30 @@ class ArchitectModelRegistry:
                 "latency_sec": res.runtime_sec,
                 "error_message": res.error_message,
             }
+        provider = normalize_http_provider(merged.get("provider") or "magpie")
+        src_payload = payload if isinstance(payload, dict) else {}
+        nested = src_payload.get("architect") if isinstance(src_payload.get("architect"), dict) else None
+        if nested is None and isinstance(src_payload.get("roles"), dict) and isinstance(src_payload["roles"].get(ARCHITECT_ROLE), dict):
+            nested = src_payload["roles"][ARCHITECT_ROLE]
+        eff_src = nested if isinstance(nested, dict) else src_payload
+        provider_changed = bool(eff_src.get("provider")) and (
+            normalize_http_provider(eff_src.get("provider")) != normalize_http_provider(spec.get("provider") or "")
+        )
+        api_base = (
+            str(eff_src.get("api_base") or "").strip()
+            if provider_changed
+            else str(merged.get("api_base") or "").strip()
+        )
+        api_key_env = (
+            str(eff_src.get("api_key_env") or "").strip()
+            if provider_changed
+            else str(merged.get("api_key_env") or "").strip()
+        ) or default_api_key_env_for_provider(provider)
         client = HttpLlmClient(
-            provider=str(merged.get("provider") or "magpie"),
+            provider=provider,
             model=str(merged.get("model") or DEFAULT_ARCHITECT_CONFIG["model"]),
-            api_base=str(merged.get("api_base") or "") or None,
-            api_key_env=str(merged.get("api_key_env") or "MAGPIE_API_KEY"),
+            api_base=api_base or None,
+            api_key_env=api_key_env,
             api_key=str(merged.get("api_key") or "") or None,
             max_retries=0,
             reasoning_effort=(

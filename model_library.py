@@ -2,14 +2,20 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from se_contracts.model_pool import BANNED_MODELS, is_banned_model
+from se_llm.http_client import (
+    DEFAULT_MAGPIE_API_BASE,
+    default_api_key_env_for_provider,
+    normalize_http_provider,
+)
 
-DEFAULT_MAGPIE_API_BASE = "http://127.0.0.1:3425/v1"
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # 统一三层 5 档能力模型库（31+ 角色按能力特点合并，同时强制保持作者 vs 审者与发牌池异构）
@@ -116,10 +122,11 @@ def _magpie_spec(model: str, *, api_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict
 
 
 # ---------------------------------------------------------------------------
-# 模型池自动发现策略（2026-12-17 用户授权升级）：
-# - 绝不自动纳入任何本地 CLI（codex-cli / gemini-cli / claude-cli / agy-cli）；
-# - 默认放行「便宜/免费档 + 已实测选定的上位替代模型」，其余贵模型（kimi-k3*、minimax-m4 等）仍拦截。
-# 显式手工添加（origin=manual）与显式开关（allow_cli=True / exclude_expensive=False）不受限制。
+# 模型池自动发现策略（通用产品默认：开放多厂商/本地网关/本地 CLI，全局强拦截 BANNED_MODELS）：
+# - 默认放行所有非禁用模型（含 Gemini / Claude / GPT / DeepSeek / Qwen / Ollama / LM Studio / 本地 CLI）；
+# - 仅当调用方显式开启 opt-in 成本过滤（exclude_expensive=True / allow_cli=False / allow_non_magpie=False）时
+#   才套用下方的便宜档白名单与高价模式过滤；
+# - se_contracts.model_pool.BANNED_MODELS 始终无条件拦截。
 # ---------------------------------------------------------------------------
 
 CHEAP_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
@@ -129,10 +136,7 @@ CHEAP_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
     "auto/qwen3.8-flash",
 )
 
-# 用户授权：真实链路返工过慢，已选定的上位替代模型（贵一点可接受）默认放行。
-# - L3 producer: auto/qwen3.8-max（2026-12-23 老大决定 deepseek-v4-pro 全换）
-# - L3 reviewer / L2 QA primary: auto/qwen4-max
-# - fallback / 降级候选: auto/glm-5.4、auto/step-5、auto/mimo-v2.6-pro
+# 显式开启 exclude_expensive=True 时额外放行的上位替代模型
 PREMIUM_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
     "auto/qwen3.8-max",
     "auto/qwen4-max",
@@ -143,15 +147,10 @@ PREMIUM_MAGPIE_ALLOWLIST: Tuple[str, ...] = (
 
 SELECTED_MAGPIE_ALLOWLIST: Tuple[str, ...] = CHEAP_MAGPIE_ALLOWLIST + PREMIUM_MAGPIE_ALLOWLIST
 
-# 实测不可用/不可靠的便宜档：不得进入默认白名单、预设或 roster 默认值。
-# - auto/muse-ember-1.1-free：HTTP 403（OpenCode Go 地域不可用）；
-# - auto/subq-savant-1.4-free：TECH-001 级大 context 150s 无首包。
-UNAVAILABLE_MAGPIE_MODELS: Tuple[str, ...] = (
-    "auto/muse-ember-1.1-free",
-    "auto/subq-savant-1.4-free",
-)
+# 保留导出符号作兼容；不再硬编码开发期下线的临时测试模型名，禁用模型统一由 BANNED_MODELS 管控。
+UNAVAILABLE_MAGPIE_MODELS: Tuple[str, ...] = ()
 
-# 已知贵模型 / 高价档位特征（命中即不自动纳入运行时模型池）
+# 已知贵模型 / 高价档位特征（仅在显式开启 exclude_expensive=True 时生效）
 EXPENSIVE_MODEL_PATTERNS: Tuple[str, ...] = (
     "kimi-k3",
     "kimi-k2",
@@ -182,8 +181,9 @@ EXPENSIVE_MODEL_PATTERNS: Tuple[str, ...] = (
     "jev-1.14",
 )
 
-# provider/runtime 中出现这些标记一律视为本地 CLI（不是本机 magpie HTTP 网关）
-CLI_PROVIDER_MARKERS: Tuple[str, ...] = ("cli", "gemini", "codex", "agy", "claude-code")
+# provider/runtime 中出现这些标记一律视为本地 CLI（避免把原生 HTTP provider="gemini" 误判为 CLI）
+CLI_PROVIDER_MARKERS: Tuple[str, ...] = ("cli", "claude-code")
+_EXACT_CLI_PROVIDERS: Tuple[str, ...] = ("agy", "agy-cli", "codex-cli", "claude-cli", "gemini-cli", "claude-code")
 
 
 def is_cli_pool_entry(entry: Dict[str, Any]) -> bool:
@@ -196,7 +196,7 @@ def is_cli_pool_entry(entry: Dict[str, Any]) -> bool:
         return True
     for field in ("provider", "runtime"):
         value = str(entry.get(field) or "").strip().lower()
-        if value and any(marker in value for marker in CLI_PROVIDER_MARKERS):
+        if value and (value in _EXACT_CLI_PROVIDERS or any(marker in value for marker in CLI_PROVIDER_MARKERS)):
             return True
     return False
 
@@ -220,7 +220,7 @@ def is_cheap_magpie_candidate(entry: Dict[str, Any], *, allow_free_suffix: bool 
     model = str(entry.get("model") or "").strip().lower()
     if adapter != "api" or provider != "magpie" or not model:
         return False
-    if model in UNAVAILABLE_MAGPIE_MODELS:
+    if is_banned_model(model) or model in UNAVAILABLE_MAGPIE_MODELS:
         return False
     if model in SELECTED_MAGPIE_ALLOWLIST:
         return True
@@ -232,17 +232,17 @@ def is_cheap_magpie_candidate(entry: Dict[str, Any], *, allow_free_suffix: bool 
 def filter_auto_discovered_entries(
     entries: List[Dict[str, Any]],
     *,
-    allow_cli: bool = False,
-    exclude_expensive: bool = True,
-    allow_non_magpie: bool = False,
+    allow_cli: bool = True,
+    exclude_expensive: bool = False,
+    allow_non_magpie: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
     """
-    过滤自动发现结果：默认只保留本机 magpie 便宜/免费白名单档。
+    过滤自动发现结果：默认通用放行全部非禁用模型（含多厂商 API / Ollama / LM Studio / 本地 CLI），
+    并始终强制拦截 ``se_contracts.model_pool.BANNED_MODELS``。
 
     - allow_cli=False：丢弃全部本地 CLI 候选；
-    - exclude_expensive=True：丢弃已知贵模型与所有非白名单档位；
-    - allow_non_magpie=False：丢弃 Ollama / LM Studio / 自定义端点等非 magpie 来源；
-    - 若当前网关没有任何白名单档位，退化为「*-free」档位（仍然排除贵模型与 CLI）。
+    - exclude_expensive=True：丢弃已知贵模型与非便宜白名单档位；
+    - allow_non_magpie=False：丢弃 Ollama / LM Studio / 自定义端点等非 magpie 来源。
     """
     kept: List[Dict[str, Any]] = []
     allowlisted: List[Dict[str, Any]] = []
@@ -344,23 +344,18 @@ DEFAULT_PRESET_ID = "magpie_free_economy"
 
 
 def default_env_for_provider(provider: str) -> str:
-    p = (provider or "").strip().lower()
-    if p == "magpie":
-        return "MAGPIE_API_KEY"
-    if p in ("google", "gemini-cli", "agy-cli"):
-        return "GEMINI_API_KEY"
-    if p in ("anthropic", "claude-cli"):
-        return "ANTHROPIC_API_KEY"
-    if p == "deepseek":
-        return "DEEPSEEK_API_KEY"
-    return "OPENAI_API_KEY"
+    return default_api_key_env_for_provider(provider)
 
 
 def normalize_slot_spec(spec: Dict[str, Any], *, fallback_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict[str, Any]:
     adapter = str(spec.get("adapter", "api")).strip().lower()
     if adapter not in ("mock", "api", "cli"):
         adapter = "api"
-    provider = str(spec.get("provider", "magpie" if adapter == "api" else "mock")).strip().lower()
+    raw_provider = str(spec.get("provider", "magpie" if adapter == "api" else "mock")).strip().lower()
+    if adapter == "api":
+        provider = normalize_http_provider(raw_provider)
+    else:
+        provider = raw_provider
     if adapter == "cli" and provider not in ("agy-cli", "codex-cli", "claude-cli", "gemini-cli"):
         provider = str(spec.get("runtime", "codex-cli")).strip().lower() or "codex-cli"
     # api 模式的 runtime 仅作元数据展示：默认写成 "api"，不再默认成某个本地 CLI 名字。
@@ -450,7 +445,12 @@ def _to_execution_model_spec(slot_spec: Dict[str, Any]) -> Dict[str, Any]:
         if slot_spec.get("api_key"):
             out["api_key"] = slot_spec["api_key"]
         return out
-    exec_provider = provider if provider in ("magpie", "openai", "deepseek", "google", "anthropic", "compatible") else "compatible"
+    p_norm = normalize_http_provider(provider)
+    exec_provider = (
+        p_norm
+        if p_norm in ("magpie", "openai", "deepseek", "google", "anthropic", "ollama", "lmstudio", "compatible")
+        else "compatible"
+    )
     out = {
         "adapter": "api",
         "provider": exec_provider,
@@ -490,8 +490,8 @@ class ModelLibraryStore:
                         merged = dict(self._slots[sid])
                         merged.update(slots[sid])
                         self._slots[sid] = normalize_slot_spec(merged)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load model library settings from %s: %s", self.settings_path, exc)
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -740,8 +740,8 @@ DEFAULT_MODEL_POOL: List[Dict[str, Any]] = [
     },
 ]
 
-# 已知失效/区域受限的网关模型黑名单，避免同步把报错模型自动启用进池子
-GATEWAY_SKIP_PATTERNS = ("muse-ember", "deepseek-flash", "subq-savant", "iceman-contributor", "beam-contributor")
+# 保留导出符号作兼容；不再用开发期临时渠道名静默隐藏用户网关模型，禁用模型统一由 BANNED_MODELS 管控。
+GATEWAY_SKIP_PATTERNS: Tuple[str, ...] = ()
 
 DELIBERATION_ROUTING_ROLES: List[Dict[str, Any]] = [
     {
@@ -1121,7 +1121,7 @@ def infer_model_metadata(model_id: str, *, provider: str = "magpie", adapter: st
             tags.append("fast")
         if any(k in tail for k in ("step-5", "max", "pro", "opus", "sonnet", "gpt-6", "gpt-5", "gpt-4.1", "gemini-4", "gemini-2.5-pro", "r1", ":70b", ":72b", ":32b")):
             tags.append("architect")
-        if any(k in tail for k in ("deepseek", "codex", "coder", "codestral", "devstral", "gpt-", "claude", "qwen", "qwq", "r1")):
+        if any(k in tail for k in ("deepseek", "codex", "coder", "codestral", "devstral", "gpt-", "claude", "gemini", "qwen", "qwq", "r1")):
             tags.append("code")
             tags.append("gameplay")
         if any(k in tail for k in ("minimax", "kimi", "step-5", "claude", "doubao", "qwen3", "qwen2.5", "llama")):
@@ -1521,9 +1521,9 @@ class ModelPoolStore:
         settings_path: Optional[Path] = None,
         *,
         auto_discover: bool = True,
-        allow_cli: bool = False,
-        exclude_expensive: bool = True,
-        allow_non_magpie: bool = False,
+        allow_cli: bool = True,
+        exclude_expensive: bool = False,
+        allow_non_magpie: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         self.settings_path = settings_path
@@ -1534,7 +1534,8 @@ class ModelPoolStore:
         self.models: List[Dict[str, Any]] = []
         self.last_discovery: Optional[Dict[str, Any]] = None
         self.last_filter: Dict[str, int] = {}
-        # 真实测评默认策略：不带本地 CLI、不用贵模型（可用显式参数/配置覆盖）
+        # 通用产品默认策略：开放本机全部运行网关（Magpie / Ollama / LM Studio / 自定义）与本地 CLI；
+        # 仍可通过显式参数或持久化 discovery_filter_prefs 按需收紧成本过滤。
         self.auto_discover_allow_cli: bool = bool(allow_cli)
         self.auto_discover_exclude_expensive: bool = bool(exclude_expensive)
         self.auto_discover_allow_non_magpie: bool = bool(allow_non_magpie)
@@ -1578,8 +1579,8 @@ class ModelPoolStore:
                         item["origin"] = "discovered" if item.get("provider") == "magpie" else "manual"
                     loaded.append(normalize_pool_entry(item))
                 self.models = loaded
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to load model pool settings from %s: %s", self.settings_path, exc)
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -1731,11 +1732,16 @@ class ModelPoolStore:
                 is_local = m["adapter"] == "cli" or (
                     m["adapter"] == "api"
                     and (
-                        m["provider"] == "magpie"
+                        m["provider"] in ("magpie", "ollama", "lmstudio")
                         or m["api_base"].startswith(("http://127.0.0.1", "http://localhost"))
                     )
                 )
-                has_key = bool(m.get("api_key") or os.environ.get(m["api_key_env"], "").strip() or is_local)
+                has_key = bool(
+                    m.get("api_key")
+                    or os.environ.get(m["api_key_env"], "").strip()
+                    or (m.get("provider") == "google" and os.environ.get("GOOGLE_API_KEY", "").strip())
+                    or is_local
+                )
                 models_out.append({k: v for k, v in m.items() if k != "api_key"} | {"has_api_key": has_key})
 
             return {

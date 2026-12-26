@@ -47,6 +47,15 @@ from se_llm import (
     is_loopback_url,
     open_http_request,
 )
+from se_llm.http_client import (
+    DEFAULT_OPENAI_API_BASE,
+    build_messages_http_request,
+    default_api_base_for_provider,
+    default_api_key_env_for_provider,
+    extract_llm_content,
+    normalize_http_provider,
+    resolve_provider_api_key,
+)
 
 logger = logging.getLogger("se_contracts.scenario_runner")
 SCENARIO_AUTHOR_MAX_ATTEMPTS = 4
@@ -658,42 +667,38 @@ def _author_scenarios_via_llm(
     force_revision_note: str = "",
 ) -> List[ScenarioSpec]:
     """真实模式下由独立 QA 模型（绝不接触作者代码）编写声明式 scenario/v1 验收场景（支持 Magpie 网关）。"""
-    provider = str(qa_config.get("provider") or "openai").strip().lower()
+    raw_provider = str(qa_config.get("provider") or "openai").strip().lower()
     cli_runtime = _resolve_cli_qa_runtime(qa_config)
+    provider = raw_provider if cli_runtime else normalize_http_provider(raw_provider)
     raw_base = str(qa_config.get("api_base") or "").strip()
     if cli_runtime:
         api_base = ""
-    elif provider == "magpie":
-        api_base = (raw_base or os.environ.get("MAGPIE_BASE_URL") or DEFAULT_MAGPIE_API_BASE).rstrip("/")
+    elif raw_base:
+        api_base = raw_base.rstrip("/")
+    elif provider in ("magpie", "google", "anthropic", "deepseek", "ollama", "lmstudio"):
+        api_base = default_api_base_for_provider(provider)
     else:
         api_base = (
-            raw_base
-            or os.environ.get("QA_BASE_URL")
+            os.environ.get("QA_BASE_URL")
             or os.environ.get("OPENAI_BASE_URL")
-            or "https://api.openai.com/v1"
+            or DEFAULT_OPENAI_API_BASE
         ).rstrip("/")
 
     key_env = str(qa_config.get("api_key_env") or "").strip()
-    api_key = (
-        str(qa_config.get("api_key") or "").strip()
-        or (os.environ.get(key_env, "").strip() if key_env else "")
-        or (
-            ""
-            if cli_runtime
-            else (
-                os.environ.get("QA_API_KEY")
-                or (os.environ.get("MAGPIE_API_KEY", "").strip() if provider == "magpie" else "")
-                or os.environ.get("OPENAI_API_KEY", "")
-            )
+    if cli_runtime:
+        api_key = str(qa_config.get("api_key") or "").strip() or (os.environ.get(key_env, "").strip() if key_env else "")
+    else:
+        api_key = (
+            str(qa_config.get("api_key") or "").strip()
+            or (os.environ.get(key_env, "").strip() if key_env else "")
+            or os.environ.get("QA_API_KEY", "").strip()
+            or resolve_provider_api_key(provider, api_key="", api_key_env="", api_base=api_base)
         )
-    )
-    if not cli_runtime:
-        if not api_key and (provider == "magpie" or is_loopback_url(api_base)):
-            api_key = "magpie"
         if not api_key:
+            expected_env = key_env or default_api_key_env_for_provider(provider)
             raise OrchestratorError(
                 "ERR_L2_QA_MODEL_FAILED",
-                "未配置 QA_API_KEY / OPENAI_API_KEY，无法调用独立 QA 模型编写验收场景",
+                f"未配置 QA_API_KEY / {expected_env}，无法调用独立 QA 模型编写验收场景",
                 {"reason": "missing_api_key", "provider": provider, "model": str(qa_config.get("model") or "")},
             )
 
@@ -844,61 +849,72 @@ def _author_scenarios_via_llm(
                         time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
                         continue
                     break
-            req_obj: Dict[str, Any] = {
-                "model": active_model,
-                "messages": [
+            # 显式给足输出额度并压低推理：glm 系默认推理会长考/截断
+            # （2026-12-23 真跑场景著写挂 15 分钟实证，与 level2_qa 同口径）。
+            reasoning_effort: Optional[str] = None
+            if with_reasoning:
+                reasoning_effort = "low" if active_model.lower().startswith("glm") else "none"
+            req, protocol = build_messages_http_request(
+                provider=provider,
+                model=active_model,
+                api_key=api_key,
+                messages=[
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_text},
                 ],
-            }
-            # 显式给足输出额度并压低推理：glm 系默认推理会长考/截断
-            # （2026-12-23 真跑场景著写挂 15 分钟实证，与 level2_qa 同口径）。
-            req_obj["max_tokens"] = 16384
-            if with_reasoning:
-                req_obj["reasoning_effort"] = (
-                    "low" if active_model.lower().startswith("glm") else "none")
-            if with_temp:
-                req_obj["temperature"] = 0.1
-            if with_rf:
-                req_obj["response_format"] = {"type": "json_object"}
-            req = urllib.request.Request(
-                f"{api_base}/chat/completions",
-                data=json.dumps(req_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                method="POST",
+                api_base=api_base,
+                include_response_format=with_rf,
+                include_temperature=with_temp,
+                reasoning_effort=reasoning_effort,
+                temperature=0.1,
+                max_tokens=16384,
             )
+            use_local_sem = is_loopback_url(req.full_url)
             try:
                 guard = gateway_slot(get_local_gateway_semaphore, timeout_sec) if use_local_sem else nullcontext()
                 with guard:
                     with open_http_request(req, timeout=timeout_sec) as resp:
                         raw = json.loads(read_body(resp, timeout_sec).decode("utf-8"))
-                content = str(((raw.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                content = extract_llm_content(raw, protocol)
                 parsed = extract_json_object(content)
                 return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
             except urllib.error.HTTPError as exc:
                 detail = ""
                 try:
                     detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:320]
-                except Exception:
-                    pass
+                except Exception as read_exc:
+                    logger.debug("Scenario author HTTPError body read failed: %s", read_exc)
                 try:
                     exc.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    logger.debug("Scenario author HTTPError close failed: %s", close_exc)
                 low = detail.lower()
                 rebuilt = False
-                if exc.code == 400 and with_reasoning and "reasoning_effort" in low:
-                    with_reasoning = False
-                    rebuilt = True
-                if exc.code == 400 and with_temp and "temperature" in low:
-                    with_temp = False
-                    rebuilt = True
-                if exc.code == 400 and with_rf and any(
-                    k in low for k in ("response_format", "json_object", "unsupported", "invalid")
-                ):
-                    if "temperature" not in low or "response_format" in low or "json_object" in low:
-                        with_rf = False
-                        rebuilt = True
+                if exc.code == 400:
+                    if protocol == "openai_compat":
+                        if with_reasoning and "reasoning_effort" in low:
+                            with_reasoning = False
+                            rebuilt = True
+                        if with_temp and "temperature" in low:
+                            with_temp = False
+                            rebuilt = True
+                        if with_rf and any(
+                            k in low for k in ("response_format", "json_object", "unsupported", "invalid")
+                        ):
+                            if "temperature" not in low or "response_format" in low or "json_object" in low:
+                                with_rf = False
+                                rebuilt = True
+                    elif protocol == "google_native":
+                        if with_temp and "temperature" in low:
+                            with_temp = False
+                            rebuilt = True
+                        if with_rf and any(k in low for k in ("responsemimetype", "response_mime_type", "json")):
+                            with_rf = False
+                            rebuilt = True
+                    elif protocol == "anthropic_native":
+                        if with_temp and "temperature" in low:
+                            with_temp = False
+                            rebuilt = True
                 if rebuilt and format_rebuilds < SCENARIO_AUTHOR_MAX_FORMAT_REBUILDS:
                     format_rebuilds += 1
                     attempts_used -= 1
@@ -1054,17 +1070,17 @@ def author_scenarios_for_sys(
 
     if not is_mock_mode and qa_config is not None:
         cli_runtime = _resolve_cli_qa_runtime(qa_config)
-        provider = str(qa_config.get("provider") or "openai").strip().lower()
+        provider = normalize_http_provider(qa_config.get("provider") or "openai")
         raw_base = str(qa_config.get("api_base") or "").strip()
-        is_local = provider == "magpie" or is_loopback_url(raw_base)
+        is_local = provider in ("magpie", "ollama", "lmstudio") or is_loopback_url(raw_base)
         key_env = str(qa_config.get("api_key_env") or "").strip()
         has_key = bool(
             cli_runtime
             or is_local
             or str(qa_config.get("api_key") or "").strip()
             or (os.environ.get(key_env, "").strip() if key_env else "")
-            or os.environ.get("QA_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("QA_API_KEY", "").strip()
+            or resolve_provider_api_key(provider, api_key="", api_key_env="", api_base=raw_base)
         )
         if has_key:
             try:
@@ -2290,11 +2306,22 @@ def _author_one_seam_scenario_via_llm(
 ) -> Optional[SeamScenarioSpec]:
     """Ask ROLE_QA_INTEG to author one non-tautological ``seam_scenario/v1`` JSON."""
     cli_runtime = _resolve_cli_qa_runtime(qa_config)
-    api_base = str(qa_config.get("api_base") or "").rstrip("/")
+    raw_provider = str(qa_config.get("provider") or "openai").strip().lower()
+    provider = raw_provider if cli_runtime else normalize_http_provider(raw_provider)
+    raw_base = str(qa_config.get("api_base") or "").strip().rstrip("/")
+    api_base = raw_base or ("" if cli_runtime else default_api_base_for_provider(provider))
     model = str(qa_config.get("model") or "").strip()
-    api_key_env = str(qa_config.get("api_key_env") or "OPENAI_API_KEY").strip()
-    api_key = str(qa_config.get("api_key") or os.environ.get(api_key_env, "")).strip()
-    if not cli_runtime and (not api_base or not model):
+    api_key_env = str(qa_config.get("api_key_env") or "").strip()
+    if cli_runtime:
+        api_key = str(qa_config.get("api_key") or "").strip() or (os.environ.get(api_key_env, "").strip() if api_key_env else "")
+    else:
+        api_key = (
+            str(qa_config.get("api_key") or "").strip()
+            or (os.environ.get(api_key_env, "").strip() if api_key_env else "")
+            or os.environ.get("QA_API_KEY", "").strip()
+            or resolve_provider_api_key(provider, api_key="", api_key_env="", api_base=api_base)
+        )
+    if not cli_runtime and (not model or (not api_base and provider == "compatible") or not api_key):
         return None
     declared_inputs = sorted({i.id for i in state_events.inputs})
     declared_states = sorted({s.id for s in state_events.states})
@@ -2341,26 +2368,25 @@ def _author_one_seam_scenario_via_llm(
                 else extract_json_object(cli_res.raw_text)
             )
         else:
-            body = json.dumps(
-                {
-                    "model": model,
-                    "temperature": 0.1,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-                    ],
-                },
-                ensure_ascii=False,
-            ).encode("utf-8")
-            headers = {"Content-Type": "application/json"}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-            req = urllib.request.Request(f"{api_base}/chat/completions", data=body, headers=headers, method="POST")
-            sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(api_base) else nullcontext()
+            req, protocol = build_messages_http_request(
+                provider=provider,
+                model=model,
+                api_key=api_key,
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                ],
+                api_base=api_base,
+                include_response_format=True,
+                include_temperature=True,
+                temperature=0.1,
+                max_tokens=4096,
+            )
+            sem = gateway_slot(get_local_gateway_semaphore, timeout) if is_loopback_url(req.full_url) else nullcontext()
             with sem:
                 with open_http_request(req, timeout=timeout) as resp:
                     raw_resp = json.loads(read_body(resp, timeout).decode("utf-8"))
-            content = raw_resp["choices"][0]["message"]["content"]
+            content = extract_llm_content(raw_resp, protocol)
             parsed = extract_json_object(content)
         if not isinstance(parsed, dict):
             return None

@@ -400,7 +400,7 @@ class TestL3Migration(unittest.TestCase):
 
 
 class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
-    """默认自动发现不得带入本地 CLI 与未授权贵模型，只留 magpie 便宜/免费档与已选定上位替代档。"""
+    """通用默认自动发现放行多厂商/本地网关/本地 CLI，全局硬拦截 BANNED_MODELS；支持显式 opt-in 成本过滤。"""
 
     def test_model_pool_default_filter_blocks_cli_and_expensive(self) -> None:
         from model_library import ModelPoolStore, is_expensive_model
@@ -419,6 +419,8 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
                     {"id": "magpie::auto/qwen3.8-max", "adapter": "api", "provider": "magpie", "model": "auto/qwen3.8-max", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
                     {"id": "magpie::auto/mimo-v2.6-pro", "adapter": "api", "provider": "magpie", "model": "auto/mimo-v2.6-pro", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
                     {"id": "magpie::auto/minimax-m4", "adapter": "api", "provider": "magpie", "model": "auto/minimax-m4", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/qwen3.7-plus", "adapter": "api", "provider": "magpie", "model": "auto/qwen3.7-plus", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
+                    {"id": "magpie::auto/deepseek-v4-pro", "adapter": "api", "provider": "magpie", "model": "auto/deepseek-v4-pro", "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "source_id": "magpie", "source_name": "Magpie"},
                     {"id": "cli::codex-cli", "adapter": "cli", "provider": "codex-cli", "runtime": "codex-cli", "model": "", "api_key_env": "OPENAI_API_KEY", "source_id": "cli:codex-cli", "source_name": "Codex CLI (本地)", "source_kind": "cli"},
                     {"id": "cli::agy-cli::gemini-4-neon-high", "adapter": "cli", "provider": "agy-cli", "runtime": "agy-cli", "model": "gemini-4-neon-high", "api_key_env": "GEMINI_API_KEY", "source_id": "cli:agy-cli", "source_name": "Antigravity (agy) CLI", "source_kind": "cli"},
                 ],
@@ -426,8 +428,25 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
                 "magpie": {"running": True, "models": []},
                 "env_keys": {},
             }
-            snap = pool.refresh_local_models(discovery_override=discovery, save=False)
-            models = snap["models"]
+            # 1) 通用默认：保留全部非禁用模型（含本地 CLI 与旗舰模型），严格拦截 BANNED_MODELS
+            universal = pool.refresh_local_models(discovery_override=discovery, save=False)
+            universal_ids = {m["id"] for m in universal["models"]}
+            self.assertIn("cli::codex-cli", universal_ids)
+            self.assertIn("cli::agy-cli::gemini-4-neon-high", universal_ids)
+            self.assertIn("magpie::auto/kimi-k3.1-pro", universal_ids)
+            self.assertNotIn("magpie::auto/qwen3.7-plus", universal_ids)
+            self.assertNotIn("magpie::auto/deepseek-v4-pro", universal_ids)
+            self.assertEqual(universal["discovery_filter"]["banned"], 2)
+
+            # 2) 显式开启成本与来源过滤（opt-in）：只保留 magpie 白名单档，丢弃 CLI / 贵模型 / 禁用模型
+            restricted = pool.refresh_local_models(
+                discovery_override=discovery,
+                save=False,
+                allow_cli=False,
+                exclude_expensive=True,
+                allow_non_magpie=False,
+            )
+            models = restricted["models"]
             self.assertEqual(
                 sorted(m["id"] for m in models),
                 [
@@ -442,28 +461,17 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
             self.assertTrue(all(m["adapter"] == "api" and m["provider"] == "magpie" for m in models))
             self.assertFalse(any(m["adapter"] == "cli" for m in models))
             self.assertFalse(any(is_expensive_model(m["model"]) for m in models))
-            self.assertEqual(snap["diagnostics"]["enabled_cli_models"], 0)
-            self.assertGreaterEqual(snap["discovery_filter"]["cli"], 1)
-            # 未获授权的贵模型仍被拦截：kimi-k3.1-pro / minimax-m4
-            self.assertGreaterEqual(snap["discovery_filter"]["expensive"], 2)
-
-            # 显式开关可恢复旧行为（保留手工/显式启用能力）
-            legacy = pool.refresh_local_models(
-                discovery_override=discovery,
-                save=False,
-                allow_cli=True,
-                exclude_expensive=False,
-                allow_non_magpie=True,
-            )
-            ids = {m["id"] for m in legacy["models"]}
-            self.assertIn("cli::codex-cli", ids)
-            self.assertIn("magpie::auto/step-5", ids)
+            self.assertEqual(restricted["diagnostics"]["enabled_cli_models"], 0)
+            self.assertGreaterEqual(restricted["discovery_filter"]["cli"], 1)
+            self.assertGreaterEqual(restricted["discovery_filter"]["expensive"], 2)
+            self.assertEqual(restricted["discovery_filter"]["banned"], 2)
 
     def test_model_library_presets_use_approved_magpie_models_only(self) -> None:
         from model_library import (
             MODEL_LIBRARY_PRESETS,
             SELECTED_MAGPIE_ALLOWLIST,
             UNAVAILABLE_MAGPIE_MODELS,
+            is_banned_model,
             is_expensive_model,
         )
 
@@ -473,29 +481,31 @@ class TestModelPoolAutoDiscoverDefaultPolicy(unittest.TestCase):
                 self.assertEqual(spec["provider"], "magpie", (preset["id"], sid))
                 self.assertEqual(spec["runtime"], "api", (preset["id"], sid))
                 self.assertFalse(is_expensive_model(spec["model"]), (preset["id"], sid, spec["model"]))
+                self.assertFalse(is_banned_model(spec["model"]), (preset["id"], sid, spec["model"]))
                 self.assertIn(spec["model"], SELECTED_MAGPIE_ALLOWLIST, (preset["id"], sid, spec["model"]))
                 self.assertNotIn(spec["model"], UNAVAILABLE_MAGPIE_MODELS, (preset["id"], sid, spec["model"]))
 
     def test_unavailable_magpie_models_removed_from_allowlist_presets_and_roster(self) -> None:
         from model_library import CHEAP_MAGPIE_ALLOWLIST, MODEL_LIBRARY_PRESETS, is_cheap_magpie_candidate
+        from se_contracts.model_pool import BANNED_MODELS, is_banned_model
 
-        unavailable = ("auto/muse-ember-1.1-free", "auto/subq-savant-1.4-free")
-        for model in unavailable:
-            self.assertNotIn(model, CHEAP_MAGPIE_ALLOWLIST)
+        for banned in BANNED_MODELS:
+            self.assertNotIn(f"auto/{banned}", CHEAP_MAGPIE_ALLOWLIST)
             self.assertFalse(
                 is_cheap_magpie_candidate(
-                    {"adapter": "api", "provider": "magpie", "model": model}
+                    {"adapter": "api", "provider": "magpie", "model": f"auto/{banned}"}
                 )
             )
             for preset in MODEL_LIBRARY_PRESETS.values():
-                self.assertNotIn(model, [spec["model"] for spec in preset["slots"].values()])
+                for spec in preset["slots"].values():
+                    self.assertFalse(is_banned_model(spec["model"]))
 
         roster = json.loads(L3_ROSTER.read_text(encoding="utf-8"))
         models = [agent["model"] for agent in roster["producers"]]
         models += [agent["model"] for agent in roster["reviewers"].values()]
         models += [roster["dispatch"]["model"], roster["merge"]["model"]]
-        for model in unavailable:
-            self.assertNotIn(model, models)
+        for model in models:
+            self.assertFalse(is_banned_model(model), model)
         for agent in roster["producers"] + list(roster["reviewers"].values()) + [roster["dispatch"], roster["merge"]]:
             self.assertEqual(agent.get("reasoning_effort"), "none")
             self.assertGreaterEqual(int(agent.get("max_tokens") or 0), 8192)
