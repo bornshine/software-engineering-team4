@@ -324,7 +324,7 @@ class _TotalMergerVerifyMixin:
         remove_paths = [p for p in remove_paths if p not in other_owned]
 
         merged_at = _tm().utc_now_iso()
-        qa_config = self._qa_config()
+        qa_config = self._qa_config(project_id)
         published = self._current_plan(project_id, spec_version).get("published_plan")
         frozen = (self._frozen_scenarios(project_id, spec_version, sess, bund, synthetic)
                   if _tm().approved_scenario_files(published) is not None
@@ -731,7 +731,7 @@ class _TotalMergerVerifyMixin:
         group_entry, artifacts, sess, bund, synthetic, _plan = self._package_context(
             project_id, spec_version, row
         )
-        qa_config = self._qa_config()
+        qa_config = self._qa_config(project_id)
         published = self._current_plan(project_id, spec_version).get("published_plan")
         frozen = (self._frozen_scenarios(project_id, spec_version, sess, bund, synthetic)
                   if _tm().approved_scenario_files(published) is not None

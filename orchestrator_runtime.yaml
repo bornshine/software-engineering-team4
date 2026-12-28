@@ -30,7 +30,7 @@ policy:
     AUD: 2
     INTEG: 5
     QA_FINAL: 3
-  human_spot_check: [AUD]             # 未配置视觉模型时自动加入 ART
+  human_spot_check: []                # 美术/音频人工审核已统一由第三层执行层 PENDING_GOD（可看图/试听）负责，第二层不再重复二次抽检拦截
   oversized_task_hours: 16
 
 budget:

@@ -90,10 +90,27 @@ def run_step4_audit(
 
     gdd_index = step3.reduced_gdd_index
     modules = gdd_index.get("modules", [])
-    gdd_ids: Set[str] = {str(m["gdd_id"]) for m in modules}
+    gdd_ids: Set[str] = set()
+    duplicate_gdd_ids: List[str] = []
+    for mod in modules:
+        gid = str(mod.get("gdd_id") or "")
+        if gid in gdd_ids and gid not in duplicate_gdd_ids:
+            duplicate_gdd_ids.append(gid)
+        if gid:
+            gdd_ids.add(gid)
 
-    # 1. 5 槽位完备性
+    # 1. 5 槽位完备性 & 模块编号唯一性
     slots_ok = True
+    for dup_gid in duplicate_gdd_ids:
+        slots_ok = False
+        _add(
+            "4A_MECHANICAL",
+            "DUPLICATE_GDD_ID",
+            f"SYSTEMS/{dup_gid}",
+            f"模块编号「{dup_gid}」在模块索引中重复出现，会导致编排层无法建图。",
+            symbol=dup_gid,
+            fix=f"合并重复的「{dup_gid}」模块条目或为不同系统分配唯一编号。",
+        )
     for mod in modules:
         mod_title = str(mod.get("title") or mod.get("gdd_id") or "未命名模块")
         for slot in ("entry_trigger", "core_rules", "win_exit", "fail_exit", "acceptance_oracle"):

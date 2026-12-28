@@ -1007,12 +1007,95 @@ class OrchestratorEngine(
                 "artifacts": files_map,
             }
 
+    def _auto_settle_delegated_deliveries(
+        self, project_id: str, *, actor: str = "human_director"
+    ) -> Dict[str, Any]:
+        """Auto-audit and activate L3-merged delegated deliveries under execution ownership.
+
+        When ``integration_owner == "execution"`` and delegation mode is ``delegated``,
+        L3 has already verified and merged the package and sent ``merge_audit_receipt``.
+        The UI hides legacy L2 receive/activate buttons in this mode, so ``control("step")``
+        must settle audited delegated receipts to release budget and unlock downstream waves.
+        """
+        summary: Dict[str, Any] = {
+            "received_groups": [],
+            "activated_groups": [],
+            "pending_spot_check": [],
+            "errors": [],
+        }
+        if self.integration_owner != INTEGRATION_OWNER_EXECUTION:
+            return summary
+        delegation_cfg = self._delegation_config()
+        if delegation_cfg.get("mode") != "delegated":
+            return summary
+
+        with self._lock:
+            session = self._load_session(project_id)
+            bundle = self._get_bundle(session)
+            state = self._load_e1_e8_state(session, bundle)
+            dispatched = state.get("dispatched") or {}
+            pending = state.get("pending_deliveries") or {}
+            to_receive: List[str] = []
+            already_accepted: List[str] = []
+            for gid, p_rec in pending.items():
+                payload = (p_rec or {}).get("delivery_payload") if isinstance(p_rec, dict) else None
+                d_rec = dispatched.get(gid) or {}
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("merge_audit_receipt")
+                    and d_rec.get("status") not in ("MILESTONE_ACTIVE", "TECH_ACCEPTED")
+                ):
+                    to_receive.append(gid)
+            for gid, d_rec in dispatched.items():
+                if (
+                    isinstance(d_rec, dict)
+                    and d_rec.get("status") == "TECH_ACCEPTED"
+                    and str((d_rec.get("receipt") or {}).get("verification_mode") or "") == "delegated_receipt"
+                ):
+                    already_accepted.append(gid)
+
+        to_activate: List[str] = list(already_accepted)
+        for gid in to_receive:
+            try:
+                rec = self.receive_e8_package(project_id, gid)
+                summary["received_groups"].append(gid)
+                if isinstance(rec, dict) and rec.get("verdict") == "TECH_ACCEPTED":
+                    if gid not in to_activate:
+                        to_activate.append(gid)
+                elif isinstance(rec, dict) and rec.get("verdict") == "TECH_REJECTED":
+                    fail_detail = (rec.get("failure") or {}).get("detail") or "E8 委托回执校验未通过"
+                    summary["errors"].append({"group_id": gid, "stage": "receive", "error": str(fail_detail)})
+            except Exception as exc:
+                summary["errors"].append({"group_id": gid, "stage": "receive", "error": str(exc)})
+
+        for gid in to_activate:
+            try:
+                self.activate_milestone(project_id, gid, actor=actor)
+                summary["activated_groups"].append(gid)
+            except OrchestratorError as exc:
+                if exc.code == "ERR_GATE_NOT_READY":
+                    summary["pending_spot_check"].append(gid)
+                else:
+                    summary["errors"].append({"group_id": gid, "stage": "activate", "error": str(exc)})
+            except Exception as exc:
+                summary["errors"].append({"group_id": gid, "stage": "activate", "error": str(exc)})
+
+        return summary
+
     def control(self, project_id: str, action: str, *, actor: str = "human_director") -> Dict[str, Any]:
         if action == "step":
             # Never hold the project lock across dispatch: missing SYS scenarios may need a slow
             # scenario-authoring LLM call, which dispatch_ready_groups() runs outside self._lock.
-            dispatched = self.dispatch_ready_groups(project_id)
+            # Sync E8 deliveries & settle delegated L3-merged receipts BEFORE dispatching, so a
+            # freshly merged group immediately releases budget & unlocks the next wave.
             synced = self.sync_execution(project_id)
+            settled = self._auto_settle_delegated_deliveries(project_id, actor=actor)
+            if settled["activated_groups"]:
+                try:
+                    synced = self.sync_execution(project_id)
+                except Exception as exc:
+                    logger.warning("Post-settle sync_execution failed [project=%s]: %s", project_id, exc)
+            dispatched = self.dispatch_ready_groups(project_id)
             qa_res = None
             with self._lock:
                 session = self._load_session(project_id)
@@ -1032,6 +1115,7 @@ class OrchestratorEngine(
                 "project_state": project_state,
                 "dispatched": dispatched,
                 "synced": synced,
+                "settled": settled,
                 "qa_final": qa_res,
             }
         with self._lock:

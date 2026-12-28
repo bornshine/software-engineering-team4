@@ -217,11 +217,18 @@ class TestArchitectAndQaClientCompatibility(unittest.TestCase):
         }
         fake_client = mock.Mock()
         fake_client.call_json.side_effect = RuntimeError("reached_client_call")
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("OLLAMA_NONEXISTENT_TEST_KEY", None)
-            with mock.patch("orchestrator.architecture_planner._build_client", return_value=fake_client):
-                with self.assertRaises(Exception) as ctx:
-                    plan_architecture(bundle, baseline, config=cfg)
+        with tempfile.TemporaryDirectory(prefix="se_test_arch_pool_") as tmp:
+            isolated_pool = Path(tmp) / "model_pool.json"
+            isolated_pool.write_text('{"models": []}\n', encoding="utf-8")
+            with mock.patch.dict(
+                os.environ,
+                {"SE_MODEL_POOL_PATH": str(isolated_pool)},
+                clear=False,
+            ):
+                os.environ.pop("OLLAMA_NONEXISTENT_TEST_KEY", None)
+                with mock.patch("orchestrator.architecture_planner._build_client", return_value=fake_client):
+                    with self.assertRaises(Exception) as ctx:
+                        plan_architecture(bundle, baseline, config=cfg)
         self.assertNotIn("缺少 API Key", str(ctx.exception))
         self.assertIn("reached_client_call", str(ctx.exception))
 

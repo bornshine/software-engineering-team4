@@ -583,7 +583,11 @@ def _build_local_session_from_bundle(
         _add(au.req_id, au.title, TaskKind.AUD, "ROLE_AUDIO", au.linked_gdd_ref, au.priority)
 
     integ_ids: List[str] = []
+    seen_gdd_ids: set[str] = set()
     for mod in bundle.gdd_index.modules:
+        if mod.gdd_id in seen_gdd_ids:
+            continue
+        seen_gdd_ids.add(mod.gdd_id)
         iid = f"INTEG-{mod.gdd_id}"
         tasks[iid] = TaskRecord(
             task_id=iid,
@@ -593,7 +597,7 @@ def _build_local_session_from_bundle(
             role="ROLE_TECH_LEAD",
             gdd_ref=mod.gdd_id,
             priority=mod.priority,
-            depends_on=mod_children.get(mod.gdd_id) or ["TECH-001"],
+            depends_on=list(dict.fromkeys(mod_children.get(mod.gdd_id) or [])) or ["TECH-001"],
             writable_paths=[f"game/src/modules/{mod.gdd_id.lower()}/", f"game/tests/integration/{mod.gdd_id.lower()}/"],
         )
         integ_ids.append(iid)

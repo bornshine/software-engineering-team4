@@ -193,6 +193,11 @@ DEFAULT_REASONING_GUARD_SECONDS = 240
 #: 停滞窗口：这么久内「没有任何 chunk」才判定卡死/空转。
 #: 取 45s：慢但正常的推理会持续吐 chunk，20s 会把「稍慢」误判成停滞。
 DEFAULT_REASONING_STALL_SECONDS = 45
+#: 推理字符失控硬上限（仅当 content_chars == 0 时生效）：正常强模型长推理约 15k~26k 字符，
+#: 忽略 reasoning_effort=none 的模型（如 kimi-k3/minimax-m4）会在 240s 内狂吐 56k~103k 字符
+#: reasoning 且 content=0；设 36000 字符上限可在 ~50s 提前中止并切健康模型，避免 3×240s 白烧 12 分钟。
+#: 环境变量 SE_EXEC_AI_REASONING_GUARD_CHARS=0 可显式关闭。
+DEFAULT_REASONING_GUARD_CHARS = 36000
 #: 非法模型 JSON 诊断时保留的 content 头部字符数。
 CONTENT_HEAD_CHARS = 500
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -285,6 +290,17 @@ def default_reasoning_guard_seconds() -> int:
 def default_reasoning_stall_seconds() -> int:
     value = _env_positive_int("SE_EXEC_AI_REASONING_STALL_SEC", DEFAULT_REASONING_STALL_SECONDS)
     return min(value, default_reasoning_guard_seconds())
+
+
+def default_reasoning_guard_chars() -> int:
+    raw = os.environ.get("SE_EXEC_AI_REASONING_GUARD_CHARS", "").strip()
+    if raw == "":
+        return DEFAULT_REASONING_GUARD_CHARS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_REASONING_GUARD_CHARS
+    return max(0, value)
 
 
 def _default_reasoning_effort_for_spec(spec: "Model") -> str:
@@ -1028,7 +1044,11 @@ def _read_stream_response(
         if content_parts:
             # 已开始产出正式内容：退出失控判定窗口。
             reasoning_started = None
-        elif reasoning_parts and (reasoning_guard_seconds > 0 or reasoning_stall_seconds > 0):
+        elif reasoning_parts and (
+            reasoning_guard_seconds > 0
+            or reasoning_guard_chars > 0
+            or reasoning_stall_seconds > 0
+        ):
             elapsed = _monotonic() - (reasoning_started or started)
             reasoning_chars = reasoning_chars_seen
             outcome.reasoning_only_seconds = round(elapsed, 3)
@@ -1726,7 +1746,7 @@ class Calls:
             use_stream = bool(spec.stream)
         idle_timeout = float(spec.stream_idle_timeout or 0) or float(default_stream_idle_timeout())
         guard_seconds = float(spec.reasoning_guard_sec or 0) or float(default_reasoning_guard_seconds())
-        guard_chars = _env_positive_int("SE_EXEC_AI_REASONING_GUARD_CHARS", 0)
+        guard_chars = default_reasoning_guard_chars()
         stall_seconds = float(spec.reasoning_stall_sec or 0) or float(default_reasoning_stall_seconds())
         prompt_user = json.dumps(context, ensure_ascii=False)
         stream_options_base = (
@@ -1745,8 +1765,11 @@ class Calls:
         attempt = 0
         rebuilds = 0
         stream_fallback_done = False
-        #: ``reasoning_only``（流正常结束但只有 reasoning）只额外重试一次。
+        #: ``reasoning_only`` / ``reasoning_runaway`` / 纯 reasoning 超时最多额外重试一次，
+        #: 避免把 3 次重试全烧在忽略 reasoning_effort=none 的同一模型上。
         reasoning_only_retried = False
+        reasoning_runaway_retried = False
+        reasoning_timeout_retried = False
         used_stream = False
         while attempt < total_attempts:
             attempt += 1
@@ -1832,11 +1855,12 @@ class Calls:
                                 "reasoning_effort": effort or None,
                                 "max_tokens": max_tokens or None,
                             }
-                            if attempt < total_attempts:
+                            if attempt < total_attempts and not reasoning_runaway_retried:
+                                reasoning_runaway_retried = True
                                 if outcome.reasoning_stalled:
                                     logger.warning(
                                         "执行 AI 推理停滞中止 [model=%s attempt=%s/%s]: %ss 内没有任何 chunk"
-                                        "（已收 reasoning %s 字符、content=0），判定卡死并重试。",
+                                        "（已收 reasoning %s 字符、content=0），判定卡死并重试一次。",
                                         spec.model,
                                         attempt,
                                         total_attempts,
@@ -1846,13 +1870,14 @@ class Calls:
                                 else:
                                     logger.warning(
                                         "执行 AI 推理失控中止 [model=%s attempt=%s/%s]: %.1fs 内只有 reasoning"
-                                        "（%s 字符）无 content，超过 guard %.0fs，重试。",
+                                        "（%s 字符）无 content，超过阈值（%.0fs / %s 字符），重试一次。",
                                         spec.model,
                                         attempt,
                                         total_attempts,
                                         outcome.reasoning_only_seconds or 0.0,
                                         outcome.reasoning_chars,
                                         guard_seconds,
+                                        guard_chars,
                                     )
                                 continue
                             raise OrchestratorError(
@@ -1864,7 +1889,15 @@ class Calls:
                         if outcome.timed_out:
                             if outcome.content_chars == 0 and outcome.reasoning_chars == 0:
                                 self._record_non_billable("timeout")
-                            if attempt < total_attempts:
+                            is_pure_reasoning_timeout = (
+                                outcome.content_chars == 0 and outcome.reasoning_chars > 0
+                            )
+                            can_retry_timeout = attempt < total_attempts and (
+                                not is_pure_reasoning_timeout or not reasoning_timeout_retried
+                            )
+                            if can_retry_timeout:
+                                if is_pure_reasoning_timeout:
+                                    reasoning_timeout_retried = True
                                 logger.warning(
                                     "执行 AI 流式请求第 %s/%s 次超时 [model=%s]: 已收 content=%s reasoning=%s 字符，将重试。",
                                     attempt,
@@ -1923,19 +1956,17 @@ class Calls:
                                 "max_tokens": max_tokens or None,
                             }
                             if finish == "length":
-                                # 输出被 max_tokens 截断：继续加预算意义有限，
-                                # 统一按 output_truncated 处理并重试。
+                                # 输出被 max_tokens 截断：同参数原地重试会重复撞上限，
+                                # 与非流式路径一致立即按 output_truncated 抛出以便上层换模型/缩包。
                                 detail = {**base_detail, "reason": "output_truncated"}
-                                if attempt < total_attempts:
-                                    logger.warning(
-                                        "执行 AI 输出被长度截断 [model=%s attempt=%s/%s]: finish_reason=length、"
-                                        "content=0、reasoning=%s 字符，重试。",
-                                        spec.model,
-                                        attempt,
-                                        total_attempts,
-                                        outcome.reasoning_chars,
-                                    )
-                                    continue
+                                logger.warning(
+                                    "执行 AI 输出被长度截断 [model=%s attempt=%s/%s]: finish_reason=length、"
+                                    "content=0、reasoning=%s 字符，立即结束以便降级换模型。",
+                                    spec.model,
+                                    attempt,
+                                    total_attempts,
+                                    outcome.reasoning_chars,
+                                )
                                 raise OrchestratorError(
                                     "ERR_EXEC_AI_RESPONSE",
                                     f"模型 {spec.model} 的输出达到长度上限，结果不完整。",

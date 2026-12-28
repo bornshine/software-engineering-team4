@@ -13,7 +13,7 @@ from http import HTTPStatus
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 from urllib.parse import quote, unquote, urlparse, urlsplit
 
 from deliberation.engine import DeliberationEngine
@@ -503,6 +503,139 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             },
         }
 
+    def _normalize_l3_live_summary(self, pid: str, ls: Dict[str, Any]) -> Dict[str, Any]:
+        integ = ls.get("integration") if isinstance(ls.get("integration"), dict) else {}
+        fd = integ.get("final_delivery") if isinstance(integ.get("final_delivery"), dict) else {}
+        qa = integ.get("qa_final") if isinstance(integ.get("qa_final"), dict) else {}
+        release_tag = integ.get("release_tag") or fd.get("release_tag") or None
+        raw_state = integ.get("state")
+        if raw_state:
+            state = str(raw_state)
+        elif release_tag or qa.get("release_eligible") is True:
+            state = "RELEASED"
+        else:
+            state = "COLLECTING"
+        pending_raw = ls.get("pending_reviews")
+        executing_raw = ls.get("executing")
+        pending_count = len(pending_raw) if isinstance(pending_raw, list) else int(pending_raw or 0)
+        executing_count = len(executing_raw) if isinstance(executing_raw, list) else int(executing_raw or 0)
+        return {
+            "project_id": str(ls.get("project_id") or pid),
+            "project_name": str(ls.get("project_name") or pid),
+            "spec_version": ls.get("spec_version"),
+            "present": True,
+            "state": state,
+            "total_groups": int(ls.get("total_groups") or 0),
+            "merged_groups": int(ls.get("merged_groups") or 0),
+            "total_tasks": int(ls.get("total_tasks") or 0),
+            "approved_tasks": int(ls.get("approved_tasks") or 0),
+            "pending_reviews": pending_count,
+            "executing_count": executing_count,
+            "busy": bool(ls.get("busy")),
+            "release_tag": release_tag,
+        }
+
+    def _summarize_l3_snapshot(
+        self, pid: str, snap: Dict[str, Any], active_autoruns: Sequence[Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        groups_map = snap.get("groups") or {}
+        plan_groups = (snap.get("plan") or {}).get("groups") or []
+        total_groups = len(plan_groups) or len(groups_map)
+        integ = snap.get("integration") if isinstance(snap.get("integration"), dict) else {}
+        integ_counts = integ.get("counts") if isinstance(integ.get("counts"), dict) else {}
+        merged_groups = int(integ_counts.get("merged") or 0)
+        if merged_groups == 0:
+            merged_groups = sum(
+                1
+                for g in groups_map.values()
+                if isinstance(g, dict)
+                and str((g.get("delivery") or {}).get("status") or "") in ("MILESTONE_ACTIVE", "MERGED")
+            )
+        total_tasks = 0
+        approved_tasks = 0
+        executing_count = 0
+        pending_reviews = 0
+        for g in groups_map.values():
+            if not isinstance(g, dict):
+                continue
+            deliv = g.get("delivery")
+            pr = g.get("pending_review")
+            for it in (g.get("items") or {}).values():
+                if not isinstance(it, dict):
+                    continue
+                total_tasks += 1
+                st = str(it.get("state") or "")
+                if st == "APPROVED":
+                    approved_tasks += 1
+                elif st == "EXECUTING":
+                    executing_count += 1
+                elif st == "PENDING_GOD" and not deliv and not pr:
+                    pending_reviews += 1
+        if executing_count == 0 and active_autoruns:
+            executing_count = len(active_autoruns)
+        fd = integ.get("final_delivery") if isinstance(integ.get("final_delivery"), dict) else {}
+        qa = integ.get("qa_final") if isinstance(integ.get("qa_final"), dict) else {}
+        release_tag = integ.get("release_tag") or fd.get("release_tag") or None
+        raw_state = integ.get("state")
+        if raw_state:
+            state = str(raw_state)
+        elif release_tag or qa.get("release_eligible") is True:
+            state = "RELEASED"
+        else:
+            state = "COLLECTING"
+        return {
+            "project_id": str(snap.get("project_id") or pid),
+            "project_name": str(snap.get("project_name") or pid),
+            "spec_version": snap.get("spec_version"),
+            "present": True,
+            "state": state,
+            "total_groups": total_groups,
+            "merged_groups": merged_groups,
+            "total_tasks": total_tasks,
+            "approved_tasks": approved_tasks,
+            "pending_reviews": pending_reviews,
+            "executing_count": executing_count,
+            "busy": bool(active_autoruns or executing_count > 0),
+            "release_tag": release_tag,
+        }
+
+    def _collect_l3_live_summaries(self, pids: Sequence[str], *, l3_connected: bool) -> Dict[str, Dict[str, Any]]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        unique_pids = [str(p) for p in dict.fromkeys(pids) if p]
+        if not unique_pids:
+            return {}
+        summaries: Dict[str, Dict[str, Any]] = {}
+        if srv.execution_runtime is not None:
+            rt = srv.execution_runtime
+            for pid in unique_pids:
+                try:
+                    if hasattr(rt, "get_live_status_snapshot"):
+                        snap = rt.get_live_status_snapshot(pid)
+                    else:
+                        snap = rt.get_snapshot(pid)
+                    active_autoruns = rt.active_autoruns_for(pid) if hasattr(rt, "active_autoruns_for") else []
+                    summaries[pid] = self._summarize_l3_snapshot(pid, snap, active_autoruns)
+                except Exception as exc:
+                    logger.debug("Failed to collect in-process L3 live summary [project=%s]: %s", pid, exc)
+            return summaries
+        if srv.execution_url and l3_connected:
+            exec_url = srv.execution_url
+
+            def _fetch_one(pid: str) -> Tuple[str, Optional[Dict[str, Any]]]:
+                try:
+                    path = f"/execution/api/projects/{quote(pid, safe='')}/live-status"
+                    ls = _fetch_l3_json(exec_url, path, timeout=1.5)
+                    return pid, self._normalize_l3_live_summary(pid, ls)
+                except Exception as exc:
+                    logger.debug("Failed to collect HTTP L3 live summary [project=%s]: %s", pid, exc)
+                    return pid, None
+
+            with ThreadPoolExecutor(max_workers=min(4, len(unique_pids))) as pool:
+                for pid, row in pool.map(_fetch_one, unique_pids):
+                    if row is not None:
+                        summaries[pid] = row
+        return summaries
+
     def _build_studio_status(self) -> Dict[str, Any]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         d_eng = srv.deliberation_engine
@@ -550,11 +683,33 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             l2_items.append(enriched)
             l2_map[pid] = enriched
 
-        all_pids = list(dict.fromkeys([*l1_map.keys(), *l2_map.keys()]))
+        l3_projects: List[str] = []
+        l3_connected = False
+        execution_mock: Optional[bool] = None
+        execution_mode: Optional[str] = None
+        if srv.execution_runtime is not None:
+            l3_connected = True
+            l3_projects = srv.execution_runtime.list_projects()
+            execution_mode = srv.execution_runtime.effective_mode()
+        elif srv.execution_url:
+            l3_connected, l3_projects, _force_mock, execution_mode = self._probe_execution_health(srv.execution_url)
+        if execution_mode == "mock":
+            execution_mock = True
+        elif execution_mode == "live":
+            execution_mock = False
+        elif execution_mode == "mixed":
+            execution_mock = None
+
+        l3_summaries = self._collect_l3_live_summaries(l3_projects, l3_connected=l3_connected)
+        l3_set = set(l3_projects)
+
+        all_pids = list(dict.fromkeys([*l1_map.keys(), *l2_map.keys(), *l3_projects]))
         links: List[Dict[str, Any]] = []
         for pid in all_pids:
             l1 = l1_map.get(pid)
             l2 = l2_map.get(pid)
+            l3_present = pid in l3_set
+            l3_info = l3_summaries.get(pid)
             l1_stage = l1["stage"] if l1 else None
             l1_ver = l1["spec_version"] if l1 else None
             l1_frozen_dir = l1["frozen_handoff_dir"] if l1 else ""
@@ -577,13 +732,39 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     sync_status = "L1_IN_PROGRESS"
             elif l1:
                 sync_status = "READY_TO_PUSH" if (l1_stage == "FROZEN" and l1_has_frozen) else "L1_IN_PROGRESS"
-            else:
+            elif l2:
                 sync_status = "L2_ONLY"
+            else:
+                sync_status = "L3_ONLY"
+
+            l3_total_groups = int(l3_info.get("total_groups", 0)) if l3_info else 0
+            l3_merged_groups = int(l3_info.get("merged_groups", 0)) if l3_info else 0
+            l3_total_tasks = int(l3_info.get("total_tasks", 0)) if l3_info else 0
+            l3_approved_tasks = int(l3_info.get("approved_tasks", 0)) if l3_info else 0
+            if l3_present and l3_total_groups > 0:
+                unified_progress_pct = min(100, round(l3_merged_groups / l3_total_groups * 100))
+                unified_progress_label = f"已完成 {l3_merged_groups}/{l3_total_groups} 组 ({unified_progress_pct}%)"
+            elif l3_present and l3_total_tasks > 0:
+                unified_progress_pct = min(100, round(l3_approved_tasks / l3_total_tasks * 100))
+                unified_progress_label = f"已通过 {l3_approved_tasks}/{l3_total_tasks} 任务 ({unified_progress_pct}%)"
+            elif l2:
+                unified_progress_pct = min(100, round(float(l2.get("progress_cp") or 0.0)))
+                unified_progress_label = f"排程 {unified_progress_pct}%"
+            else:
+                unified_progress_pct = 0
+                unified_progress_label = "策划中" if l1_stage != "FROZEN" else "待送入制作"
+
+            project_name = (
+                (l1.get("project_name") if l1 else None)
+                or (l2.get("project_name") if l2 else None)
+                or (l3_info.get("project_name") if l3_info else None)
+                or pid
+            )
 
             links.append(
                 {
                     "project_id": pid,
-                    "project_name": (l1.get("project_name") if l1 else None) or (l2.get("project_name") if l2 else None) or pid,
+                    "project_name": project_name,
                     "l1_stage": l1_stage,
                     "l1_version": l1_ver,
                     "l1_frozen_dir": l1_frozen_dir or None,
@@ -595,26 +776,25 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "l2_pending_gates": l2.get("pending_gates", 0) if l2 else 0,
                     "l2_change_requests": l2.get("change_requests", []) if l2 else [],
                     "sync_status": sync_status,
+                    "in_l1": bool(l1),
+                    "in_l2": bool(l2),
+                    "in_l3": bool(l3_present),
+                    "l3_present": bool(l3_present),
+                    "l3_state": l3_info.get("state") if l3_info else None,
+                    "l3_total_groups": l3_total_groups,
+                    "l3_merged_groups": l3_merged_groups,
+                    "l3_total_tasks": l3_total_tasks,
+                    "l3_approved_tasks": l3_approved_tasks,
+                    "l3_pending_reviews": int(l3_info.get("pending_reviews", 0)) if l3_info else 0,
+                    "l3_executing": int(l3_info.get("executing_count", 0)) if l3_info else 0,
+                    "l3_busy": bool(l3_info.get("busy", False)) if l3_info else False,
+                    "l3_release_tag": l3_info.get("release_tag") if l3_info else None,
+                    "unified_progress_pct": unified_progress_pct,
+                    "unified_progress_label": unified_progress_label,
                 }
             )
 
         handoff_root = o_eng._resolve_root(o_eng.config.get("handoff_root", "handoff/"))
-        l3_projects: List[str] = []
-        l3_connected = False
-        execution_mock: Optional[bool] = None
-        execution_mode: Optional[str] = None
-        if srv.execution_runtime is not None:
-            l3_connected = True
-            l3_projects = srv.execution_runtime.list_projects()
-            execution_mode = srv.execution_runtime.effective_mode()
-        elif srv.execution_url:
-            l3_connected, l3_projects, _force_mock, execution_mode = self._probe_execution_health(srv.execution_url)
-        if execution_mode == "mock":
-            execution_mock = True
-        elif execution_mode == "live":
-            execution_mock = False
-        elif execution_mode == "mixed":
-            execution_mock = None
 
         plugin_reg = get_engine_plugin_registry(o_eng.base_dir)
         plugin_list = plugin_reg.list_plugins(enabled_only=True)
@@ -660,9 +840,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "execution": {
                 "connected": l3_connected,
                 "projects": l3_projects,
+                "project_summaries": l3_summaries,
                 "count": len(l3_projects),
                 "url": srv.execution_url or ("in-process" if srv.execution_runtime is not None else None),
             },
+            "unified_project_count": len(links),
             "models_summary": {
                 "enabled_count": len(pool_models),
                 "has_live_models": bool(pool_models),

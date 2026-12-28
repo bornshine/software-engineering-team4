@@ -215,7 +215,7 @@ class _ServiceTotalMixin:
         if not project_id:
             key = getattr(self._total_event_local, "key", None)
             project_id = key[0] if key else None
-        roster = _svc().Roster.defaults()
+        roster = getattr(self, "default_roster", None) or _svc().Roster.defaults()
         if project_id:
             try:
                 with closing(self._connect()) as db:

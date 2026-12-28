@@ -19,6 +19,19 @@ from se_contracts.schemas import (
 from ._engine_helpers import _eng
 from .architecture_planner import ArchitecturePlanResult
 
+_REPLAN_LOCKED_REASON = (
+    "项目已批准验收场景或已派发任务至执行层，不能中途重写已锁定的任务图；"
+    "当前架构图可直接正常推进，请前往「03 执行产出」继续制作。"
+)
+_REPLAN_LOCKED_TASK_STATES = frozenset(
+    {
+        TaskStatus.RUNNING,
+        TaskStatus.SUCCEEDED,
+        TaskStatus.WAITING_DECISION,
+        TaskStatus.FAILED,
+    }
+)
+
 
 class _EngineArchitectureMixin:
     """Architecture planning, backfill, XINTEG activation, descoping, and project bootstrap/upgrade mixin."""
@@ -120,11 +133,36 @@ class _EngineArchitectureMixin:
         except Exception:
             return "off"
 
+    def _replan_lock_reason_locked(self, session: SessionState) -> Optional[str]:
+        """Return a human-readable lock reason if task-graph replanning is unsafe.
+
+        Replanning rewrites task IDs/XINTEG checkpoints and resets undispatched
+        E1 state, so it must be refused once any group has been dispatched, G2
+        scenarios have been approved/frozen, or any task has entered active or
+        terminal execution.  Must be called with ``self._lock`` held.
+        """
+        e1_path = self._e1_e8_state_path(session.project_id)
+        if e1_path.is_file():
+            try:
+                e1_data = json.loads(e1_path.read_text(encoding="utf-8"))
+            except Exception:
+                e1_data = {}
+            if isinstance(e1_data, dict) and e1_data.get("spec_version") == session.spec_version:
+                if bool(e1_data.get("dispatched")):
+                    return _REPLAN_LOCKED_REASON
+                published = (e1_data.get("plan") or {}).get("published_plan") or {}
+                if _eng().approved_scenario_files(published) is not None:
+                    return _REPLAN_LOCKED_REASON
+        for task in session.tasks.values():
+            if task.state in _REPLAN_LOCKED_TASK_STATES:
+                return _REPLAN_LOCKED_REASON
+        return None
+
     def get_architecture_status(self, project_id: str) -> Dict[str, Any]:
         """Planning/display state contract consumed by the studio UI (``planning`` key).
 
-        Shape: ``{status, planning, architecture_enabled, can_generate, error,
-        backfill_mode, source, fallback_reason, model, provider, mode,
+        Shape: ``{status, planning, architecture_enabled, can_generate, can_replan,
+        error, backfill_mode, source, fallback_reason, model, provider, mode,
         started_at, finished_at}``.
         """
         with self._lock:
@@ -135,11 +173,13 @@ class _EngineArchitectureMixin:
             tasks_exist = self._session_has_plannable_tasks(session)
             reg_enabled = bool(self.arch_registry.can_generate())
             reg_mode = self._arch_registry_mode()
+            replan_blocked_reason = self._replan_lock_reason_locked(session)
             base: Dict[str, Any] = {
                 "status": "missing",
                 "planning": False,
                 "architecture_enabled": bool(reg_enabled or tasks_exist),
                 "can_generate": bool(tasks_exist or reg_enabled),
+                "can_replan": replan_blocked_reason is None,
                 "error": None,
                 "backfill_mode": None,
                 "source": None,
@@ -203,44 +243,186 @@ class _EngineArchitectureMixin:
             return base
 
     def start_architecture_planning(self, project_id: str, *, force: bool = False) -> Dict[str, Any]:
-        """Ensure a displayable modular architecture exists for ``project_id``.
+        """Ensure a displayable modular architecture exists, or replan when ``force=True``.
 
-        Legacy projects (tasks exist, no arch plan) get a synchronous, read-only
-        backfill (fast: derived from existing tasks + GDD interaction matrix). Real
-        LLM planning only happens when a project is initialised/imported in v6 mode
-        (``_init_new_project``); it is never re-run against a live legacy session.
-        Idempotent: repeated calls and ``force`` return the current status.
+        - ``force=False``: idempotent status probe; legacy projects without an
+          architecture plan receive a display-only backfill cached on disk.
+        - ``force=True``: contract-safe replanning.  Refuses to mutate task IDs
+          when E1 dispatch or G2 scenario approval has already locked the graph
+          (returning ``replan_blocked=True, can_replan=False``).  Before lock,
+          runs ``_plan_and_compile_architecture`` outside ``self._lock`` and
+          atomically replaces ``architecture_plan.json``, session tasks/edges,
+          CPM, and undispatched E1 state.  Legacy projects with
+          ``dag_architect.mode == "off"`` remain idempotent visual-only backfill.
         """
+        if not force:
+            with self._lock:
+                session = self._load_session(project_id)
+                spec = session.spec_version
+                run = self._arch_runs.setdefault(project_id, {})
+                real = self._get_architecture(project_id, spec)
+                if real is not None:
+                    return self.get_architecture_status(project_id)
+                if run.get("status") == "planning":
+                    return self.get_architecture_status(project_id)
+                if self._session_has_plannable_tasks(session):
+                    run["status"] = "ready"
+                    run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
+                    run["finished_at"] = _eng().utc_now_iso()
+                    run["error"] = None
+                    try:
+                        display = self._get_architecture_display(project_id, spec, persist=True)
+                    except Exception as exc:  # pragma: no cover - defensive
+                        run["status"] = "failed"
+                        run["error"] = self.guard.redact_text(str(exc))
+                        return self.get_architecture_status(project_id)
+                    if display is None:
+                        run["status"] = "failed"
+                        run["error"] = "无法从当前任务与策划案回填模块化架构。"
+                    return self.get_architecture_status(project_id)
+                if self.arch_registry.can_generate():
+                    run["status"] = "failed"
+                    run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
+                    run["finished_at"] = _eng().utc_now_iso()
+                    run["error"] = "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。"
+                return self.get_architecture_status(project_id)
+
         with self._lock:
             session = self._load_session(project_id)
             spec = session.spec_version
             run = self._arch_runs.setdefault(project_id, {})
-            real = self._get_architecture(project_id, spec)
-            if real is not None:
-                return self.get_architecture_status(project_id)
+            blocked_reason = self._replan_lock_reason_locked(session)
+            if blocked_reason is not None:
+                return {
+                    **self.get_architecture_status(project_id),
+                    "replan_blocked": True,
+                    "replan_blocked_reason": blocked_reason,
+                    "can_replan": False,
+                }
             if run.get("status") == "planning":
                 return self.get_architecture_status(project_id)
-            if self._session_has_plannable_tasks(session):
-                run["status"] = "ready"
-                run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
-                run["finished_at"] = _eng().utc_now_iso()
-                run["error"] = None
-                try:
-                    display = self._get_architecture_display(project_id, spec, persist=True)
-                except Exception as exc:  # pragma: no cover - defensive
-                    run["status"] = "failed"
-                    run["error"] = self.guard.redact_text(str(exc))
-                    return self.get_architecture_status(project_id)
-                if display is None:
-                    run["status"] = "failed"
-                    run["error"] = "无法从当前任务与策划案回填模块化架构。"
+            cfg_mode = str(_eng().normalize_arch_config(self.config).get("mode") or "off").lower()
+            arch_mode_on = bool(self.arch_registry.can_generate() and cfg_mode != "off")
+            if not arch_mode_on:
+                if self._session_has_plannable_tasks(session):
+                    run["status"] = "ready"
+                    run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
+                    run["finished_at"] = _eng().utc_now_iso()
+                    run["error"] = None
+                    try:
+                        display = self._get_architecture_display(project_id, spec, persist=True)
+                    except Exception as exc:  # pragma: no cover - defensive
+                        run["status"] = "failed"
+                        run["error"] = self.guard.redact_text(str(exc))
+                        return self.get_architecture_status(project_id)
+                    if display is None:
+                        run["status"] = "failed"
+                        run["error"] = "无法从当前任务与策划案回填模块化架构。"
                 return self.get_architecture_status(project_id)
-            if self.arch_registry.can_generate():
+            if not self._session_has_plannable_tasks(session):
                 run["status"] = "failed"
                 run["started_at"] = run.get("started_at") or _eng().utc_now_iso()
                 run["finished_at"] = _eng().utc_now_iso()
                 run["error"] = "当前项目尚无任务基线，无法生成模块化架构；请先完成项目初始化。"
-            return self.get_architecture_status(project_id)
+                return self.get_architecture_status(project_id)
+            bundle = self._get_bundle(session)
+            engine_plugin_id = getattr(session.tech_profile, "engine_plugin_id", None)
+            baseline_graph = _eng().build_task_graph(bundle, engine_plugin_id=engine_plugin_id)
+            _eng().apply_estimates(baseline_graph.tasks, self.config)
+            run["status"] = "planning"
+            run["started_at"] = _eng().utc_now_iso()
+            run["finished_at"] = None
+            run["error"] = None
+
+        replan_exc: Optional[Exception] = None
+        arch_result: Optional[ArchitecturePlanResult] = None
+        try:
+            arch_result = self._plan_and_compile_architecture(
+                bundle, baseline_graph, engine_plugin_id=engine_plugin_id, persist=False
+            )
+        except Exception as exc:
+            replan_exc = exc
+
+        with self._lock:
+            session = self._load_session(project_id)
+            run = self._arch_runs.setdefault(project_id, {})
+            if replan_exc is not None:
+                err_msg = self.guard.redact_text(str(replan_exc))
+                run["status"] = "failed"
+                run["finished_at"] = _eng().utc_now_iso()
+                run["error"] = err_msg
+                return {
+                    **self.get_architecture_status(project_id),
+                    "status": "failed",
+                    "planning": False,
+                    "error": err_msg,
+                    "replan_error": err_msg,
+                    "replanned": False,
+                    "replan_blocked": False,
+                }
+            if arch_result is None:
+                run["status"] = "ready"
+                run["finished_at"] = _eng().utc_now_iso()
+                run["error"] = None
+                return {
+                    **self.get_architecture_status(project_id),
+                    "replanned": False,
+                    "replan_blocked": False,
+                }
+            blocked_now = self._replan_lock_reason_locked(session)
+            if blocked_now is not None:
+                run["status"] = (
+                    "ready" if self._get_architecture(project_id, session.spec_version) is not None else "failed"
+                )
+                run["finished_at"] = _eng().utc_now_iso()
+                run["error"] = None
+                return {
+                    **self.get_architecture_status(project_id),
+                    "replanned": False,
+                    "replan_blocked": True,
+                    "replan_blocked_reason": blocked_now,
+                    "can_replan": False,
+                }
+            _eng().apply_estimates(baseline_graph.tasks, self.config)
+            _eng().save_architecture(self._architecture_path(project_id), arch_result)
+            session.tasks = {t.task_id: t for t in baseline_graph.tasks}
+            session.edges = [
+                [dep, t.task_id]
+                for t in baseline_graph.tasks
+                for dep in t.depends_on
+                if dep in session.tasks
+            ]
+            self._refresh_dependencies_locked(session)
+            self._refresh_cpm_locked(session)
+            e1_path = self._e1_e8_state_path(project_id)
+            if e1_path.is_file():
+                e1_path.unlink(missing_ok=True)
+            self._load_e1_e8_state(session, bundle)
+            self.store.save_session(session)
+            plan = arch_result.plan
+            self._emit(
+                session,
+                "ARCHITECTURE_PLANNED",
+                payload={
+                    "source": arch_result.source,
+                    "model": arch_result.meta.get("model"),
+                    "module_count": len(plan.get("modules", [])),
+                    "task_count": len(plan.get("tasks", [])),
+                    "cross_link_count": len(plan.get("cross_links", [])),
+                    "xintegr_count": len(plan.get("xintegr", [])),
+                    "architecture_hash": arch_result.meta.get("plan_hash"),
+                    "fallback_reason": arch_result.meta.get("fallback_reason"),
+                    "replanned": True,
+                },
+            )
+            run["status"] = "ready"
+            run["finished_at"] = _eng().utc_now_iso()
+            run["error"] = None
+            return {
+                **self.get_architecture_status(project_id),
+                "replanned": True,
+                "replan_blocked": False,
+            }
 
     def _descoping_state(self, project_id: str, spec_version: Optional[str] = None) -> Dict[str, Any]:
         # descoping.load_state/save_state resolve paths as
@@ -275,7 +457,12 @@ class _EngineArchitectureMixin:
         )
 
     def _plan_and_compile_architecture(
-        self, bundle: HandoffBundle, graph: Any, *, engine_plugin_id: Optional[str] = None
+        self,
+        bundle: HandoffBundle,
+        graph: Any,
+        *,
+        engine_plugin_id: Optional[str] = None,
+        persist: bool = True,
     ) -> Optional[ArchitecturePlanResult]:
         """Run the LLM architect (or deterministic fallback) and refine the baseline graph.
 
@@ -308,7 +495,8 @@ class _EngineArchitectureMixin:
         graph.tasks = ordered
         result.meta["spec_version"] = bundle.manifest.spec_version
         result.meta["project_id"] = bundle.manifest.project_id
-        _eng().save_architecture(self._architecture_path(bundle.manifest.project_id), result)
+        if persist:
+            _eng().save_architecture(self._architecture_path(bundle.manifest.project_id), result)
         return result
 
     @staticmethod

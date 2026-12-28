@@ -581,12 +581,12 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         for token in (".exec-prestage-card", ".exec-loading-card", ".exec-working-banner", ".exec-btn-loading"):
             self.assertIn(token, l2_css)
 
-        for token in ("force_rework_pending: true", "reset_retries: true", "optimisticBusy", "待排程派发"):
+        for token in ("force_rework_pending: true", "reset_retries: true", "optimisticBusy", "待派发"):
             self.assertIn(token, studio_js)
 
         # EXECUTION_ENTRY fast-path opens executionBoard without waiting for loadEnginePlugins
         boot_idx = l2_js.index("async function bootstrap()")
-        boot_block = l2_js[boot_idx : boot_idx + 2800]
+        boot_block = l2_js[boot_idx : boot_idx + 6000]
         self.assertLess(boot_block.index("if (EXECUTION_ENTRY)"), boot_block.index("loadEnginePlugins()"))
 
         # Live game window must strictly isolate to current project (never fall back to release/html5 xiyou packages)

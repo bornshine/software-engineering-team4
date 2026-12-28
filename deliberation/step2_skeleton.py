@@ -292,6 +292,8 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
         out["pillar_brief"] = None
 
     clean_systems: List[Dict[str, Any]] = []
+    seen_sys_ids: set[str] = set()
+    seen_gdd_ids: set[str] = set()
     for idx, s in enumerate(_as_list(out.get("systems")), start=1):
         if isinstance(s, str):
             s = {"title": s}
@@ -328,10 +330,25 @@ def _sanitize_skeleton_dict(raw: Dict[str, Any], boundary: Optional[Step0Boundar
                 "needs_common_sfx",
             },
         )
-        sid = str(item.get("sys_id") or f"SYS-{idx:03d}")
+        sid = str(item.get("sys_id") or f"SYS-{idx:03d}").strip()
+        if not sid or sid in seen_sys_ids:
+            n = idx
+            while f"SYS-{n:03d}" in seen_sys_ids:
+                n += 1
+            sid = f"SYS-{n:03d}"
+        seen_sys_ids.add(sid)
         item["sys_id"] = sid
-        item.setdefault("tree_path", f"SYSTEMS/{sid}")
-        item.setdefault("gdd_id", f"GDD-M{idx:02d}")
+        item["tree_path"] = str(item.get("tree_path") or f"SYSTEMS/{sid}").strip() or f"SYSTEMS/{sid}"
+        gid = str(item.get("gdd_id") or f"GDD-M{idx:02d}").strip()
+        # 严格保证每个系统节点对应唯一的 GDD-Mxx 模块编号，避免两个系统共占 GDD-M01
+        # 导致下游 gdd_index 出现重复模块、L2 建图产生重复 INTEG-GDD-M01 并误报 ERR_DAG_CYCLE。
+        if not gid or gid in seen_gdd_ids:
+            n = idx
+            while f"GDD-M{n:02d}" in seen_gdd_ids:
+                n += 1
+            gid = f"GDD-M{n:02d}"
+        seen_gdd_ids.add(gid)
+        item["gdd_id"] = gid
         item["title"] = str(item.get("title") or "").strip()
         if item.get("pillar_origin") not in ("narrative", "gameplay", "art", "audio"):
             item["pillar_origin"] = default_pillar

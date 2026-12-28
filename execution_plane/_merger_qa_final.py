@@ -525,7 +525,7 @@ class _TotalMergerQaFinalMixin:
             # Refuse live->mock QA fallback before any state change, so a
             # blocked config leaves the integration untouched (not stuck in
             # QA_FINAL_RUNNING).
-            config = self._qa_config()
+            config = self._qa_config(project_id)
             if not _tm().is_mock_qa_config(config):
                 contract = self._release_contract(project_id, spec_version, required=False)
                 if contract:
@@ -596,7 +596,7 @@ class _TotalMergerQaFinalMixin:
         head_commit = _tm().clean_head(git)  # dirty total repo: machine-class, retryable
         head_tree_value = _tm().head_tree(git, head_commit)
         sess, bund, synthetic = self._qa_context(project_id, spec_version, session, bundle)
-        qa_config = self._qa_config()
+        qa_config = self._qa_config(project_id)
         is_mock = _tm().is_mock_qa_config(qa_config)
         context_error = None
         if not is_mock:

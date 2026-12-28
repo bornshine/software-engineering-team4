@@ -279,9 +279,15 @@ def build_task_graph(
         )
 
     integ_ids: List[str] = []
+    seen_gdd_ids: set[str] = set()
     for mod in bundle.gdd_index.modules:
+        # 兼容历史已冻结 L1 包（gdd_index.modules 含重复 gdd_id，如两个 GDD-M01）：
+        # 按 gdd_id 去重合并为一个 INTEG-<gdd_id> 联调节点，防止生成重复 task_id 误触发 ERR_DAG_CYCLE。
+        if mod.gdd_id in seen_gdd_ids:
+            continue
+        seen_gdd_ids.add(mod.gdd_id)
         integ_id = f"INTEG-{mod.gdd_id}"
-        deps = module_children.get(mod.gdd_id, []) or [TECH_TASK_ID]
+        deps = list(dict.fromkeys(module_children.get(mod.gdd_id, []))) or [TECH_TASK_ID]
         tasks.append(
             TaskRecord(
                 task_id=integ_id,
@@ -291,7 +297,7 @@ def build_task_graph(
                 role="ROLE_TECH_LEAD",
                 gdd_ref=mod.gdd_id,
                 priority=mod.priority,
-                depends_on=list(deps),
+                depends_on=deps,
                 writable_paths=get_task_writable_paths(
                     TaskKind.INTEG,
                     gdd_ref=mod.gdd_id,
@@ -352,12 +358,23 @@ def build_task_graph(
 
 
 def validate_dag_acyclic(tasks: List[TaskRecord]) -> List[str]:
-    """Kahn 算法拓扑排序，同时检出缺边与环路（ERR_DAG_CYCLE）。"""
-    ids = {t.task_id for t in tasks}
+    """Kahn 算法拓扑排序，同时检出重复节点、缺边与环路（ERR_DAG_CYCLE）。"""
+    ids: set[str] = set()
+    duplicate_ids: List[str] = []
+    for t in tasks:
+        if t.task_id in ids and t.task_id not in duplicate_ids:
+            duplicate_ids.append(t.task_id)
+        ids.add(t.task_id)
+    if duplicate_ids:
+        raise OrchestratorError(
+            "ERR_DAG_CYCLE",
+            f"任务依赖图存在重复任务 ID：{', '.join(duplicate_ids)}，无法完成拓扑排序。",
+            {"duplicate_task_ids": duplicate_ids},
+        )
     in_degree: Dict[str, int] = {t.task_id: 0 for t in tasks}
     successors: Dict[str, List[str]] = {t.task_id: [] for t in tasks}
     for t in tasks:
-        for dep in t.depends_on:
+        for dep in dict.fromkeys(t.depends_on):
             if dep not in ids:
                 raise OrchestratorError(
                     "ERR_DAG_CYCLE",

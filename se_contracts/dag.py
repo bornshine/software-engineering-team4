@@ -9,12 +9,23 @@ from .schemas import OrchestratorError, TaskRecord
 
 
 def validate_dag_acyclic(tasks: List[TaskRecord]) -> List[str]:
-    """Kahn topological sort, detecting missing dependencies and cycles (ERR_DAG_CYCLE)."""
-    ids = {t.task_id for t in tasks}
+    """Kahn topological sort, detecting duplicate task IDs, missing dependencies and cycles (ERR_DAG_CYCLE)."""
+    ids: set[str] = set()
+    duplicate_ids: List[str] = []
+    for t in tasks:
+        if t.task_id in ids and t.task_id not in duplicate_ids:
+            duplicate_ids.append(t.task_id)
+        ids.add(t.task_id)
+    if duplicate_ids:
+        raise OrchestratorError(
+            "ERR_DAG_CYCLE",
+            f"任务依赖图存在重复任务 ID：{', '.join(duplicate_ids)}，无法完成拓扑排序。",
+            {"duplicate_task_ids": duplicate_ids},
+        )
     in_degree: Dict[str, int] = {t.task_id: 0 for t in tasks}
     successors: Dict[str, List[str]] = {t.task_id: [] for t in tasks}
     for t in tasks:
-        for dep in t.depends_on:
+        for dep in dict.fromkeys(t.depends_on):
             if dep not in ids:
                 raise OrchestratorError(
                     "ERR_DAG_CYCLE",

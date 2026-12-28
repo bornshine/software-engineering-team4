@@ -455,9 +455,14 @@ function applyDispatchOutcomeToG2State(projectId, disp, { switchToGates = false,
 function syncControlActionButtons() {
   const btnEl = document.getElementById("btn-auto-run");
   if (!btnEl) return;
+  const hasProj = Boolean(currentProjectId);
   const hasActiveJob = Boolean(activeControlJob && activeControlJob.project_id === currentProjectId);
-  const busy = Boolean(autoRunBusy || prepareG2Busy || hasActiveJob);
+  const busy = Boolean(!hasProj || autoRunBusy || prepareG2Busy || hasActiveJob);
   btnEl.disabled = busy;
+  const pauseBtn = document.getElementById("btn-pause");
+  if (pauseBtn) pauseBtn.disabled = !hasProj;
+  const cancelBtn = document.getElementById("btn-cancel-running");
+  if (cancelBtn) cancelBtn.disabled = !hasProj;
   if (hasActiveJob) {
     btnEl.textContent = "后台推进中…";
   } else if (autoRunBusy) {
@@ -823,6 +828,125 @@ function renderL2SyncNotice(missingProjectId) {
   el.textContent = `当前在工作台选中的项目「${missingProjectId}」尚未送入制作排程，请先在「01 策划构思」完成定稿并点击「送入制作」。`;
 }
 
+function clearL2StaleProjectView(missingPid) {
+  disconnectSSE();
+  archPlanStopPoll();
+  archPlanState.pid = null;
+  archPlanState.planning = null;
+  archPlanState.error = null;
+  currentProjectId = "";
+  sessionData = null;
+  topologyMeta = null;
+  topologyModel = null;
+  executionOverview = null;
+  l3LiveSnapshot = null;
+  selectedTaskId = null;
+  selectedGroupId = null;
+  selectedTaskDetail = null;
+  pendingScenarioApproval = null;
+  activeControlJob = null;
+  controlJobAttachToken += 1;
+  prepareG2Busy = false;
+  loadedTopologyProjectId = null;
+  evidenceProjectId = null;
+  evidenceStateKey = null;
+  qaEvidence = null;
+  sseEvents = [];
+  sseLastSeq = 0;
+  acceptanceContractData = null;
+  seamReceiptsData = null;
+  l3CriteriaRequestsData = null;
+  l3CriteriaMetaData = null;
+  runtimeStatusData = null;
+  descopingData = null;
+  renderL2SyncNotice("");
+  if (typeof document === "undefined") return;
+  const label = missingPid ? String(missingPid) : "当前项目";
+  const hdrName = document.getElementById("hdr-project-name");
+  if (hdrName) {
+    hdrName.textContent = label;
+    hdrName.title = `项目标识：${label}`;
+    hdrName.classList.remove("hidden");
+  }
+  const specEl = document.getElementById("hdr-spec-version");
+  if (specEl) specEl.textContent = "—";
+  const statePill = document.getElementById("hdr-project-state");
+  if (statePill) {
+    statePill.textContent = "未送入制作";
+    statePill.title = "";
+    statePill.classList.remove("pill-warn");
+  }
+  const wBtn = document.getElementById("btn-warnings");
+  if (wBtn) wBtn.classList.add("hidden");
+  const wDrawer = document.getElementById("warnings-drawer");
+  if (wDrawer) {
+    wDrawer.classList.add("hidden");
+    wDrawer.innerHTML = "";
+  }
+  const actionBar = document.getElementById("l2-action-bar");
+  if (actionBar) {
+    actionBar.classList.add("hidden");
+    actionBar.innerHTML = "";
+  }
+  for (const id of ["btn-auto-run", "btn-pause", "btn-cancel-running"]) {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = true;
+  }
+  const autoBtn = document.getElementById("btn-auto-run");
+  if (autoBtn) autoBtn.textContent = "开始制作";
+  const cpPct = document.getElementById("kpi-cp-pct");
+  if (cpPct) cpPct.textContent = "—";
+  const cpBar = document.getElementById("kpi-cp-bar");
+  if (cpBar) cpBar.style.width = "0%";
+  const cpDet = document.getElementById("kpi-cp-detail");
+  if (cpDet) cpDet.textContent = "未送入制作";
+  const allPct = document.getElementById("kpi-all-pct");
+  if (allPct) allPct.textContent = "—";
+  const allBar = document.getElementById("kpi-all-bar");
+  if (allBar) allBar.style.width = "0%";
+  const allDet = document.getElementById("kpi-all-detail");
+  if (allDet) allDet.textContent = "尚无任务";
+  const gateCnt = document.getElementById("kpi-gate-count");
+  if (gateCnt) gateCnt.textContent = "0 项";
+  const sideBadge = document.getElementById("side-gate-badge");
+  if (sideBadge) sideBadge.textContent = "0";
+  document.querySelector(".kpi-gates")?.classList.remove("gold-card");
+  for (const id of ["btn-quick-g1", "btn-quick-g2-scenarios", "btn-quick-g4", "tab-gov-badge"]) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("hidden");
+  }
+  const dagWrap = document.getElementById("dag-canvas-wrap");
+  if (dagWrap) {
+    dagWrap.innerHTML = `
+      <div class="l2-empty-card" role="status">
+        <span class="l2-empty-badge">未送入制作</span>
+        <h3 class="l2-empty-title">项目「${esc(label)}」尚在策划构思阶段</h3>
+        <p class="l2-empty-desc">项目「${esc(label)}」尚在策划构思阶段，还没有送入制作排程。完成策划定稿后点击「送入制作」，即可在此查看模块流程图与排程。</p>
+        <div class="l2-empty-actions">
+          <button type="button" class="primary-btn" id="btn-l2-empty-back-l1">← 返回策划构思继续定稿</button>
+        </div>
+      </div>`;
+    const backBtn = document.getElementById("btn-l2-empty-back-l1");
+    if (backBtn) {
+      backBtn.onclick = () => {
+        if (IN_STUDIO) {
+          notifyStudio("studio:switch-layer", { layer: "deliberation", project_id: missingPid || "" });
+        } else {
+          showToast("请在工作台顶栏切回「01 策划构思」继续定稿");
+        }
+      };
+    }
+  }
+  const detailBox = document.getElementById("task-detail-box");
+  if (detailBox) detailBox.innerHTML = `<div class="empty-tip">项目尚未送入制作排程，暂无任务详情。</div>`;
+  const gatesBox = document.getElementById("gates-todo-box");
+  if (gatesBox) gatesBox.innerHTML = `<div class="empty-tip">暂无待确认事项。</div>`;
+  for (const id of ["gantt-container", "delta-container", "governance-container"]) {
+    const box = document.getElementById(id);
+    if (box) box.innerHTML = `<div class="empty-tip">项目尚未送入制作排程。</div>`;
+  }
+}
+
 function emitL2State(opts = {}) {
   if (!IN_STUDIO) return;
   const userSelected = Boolean(opts.userSelected);
@@ -1020,6 +1144,12 @@ async function bootstrap() {
     if (preferredPid) {
       currentProjectId = preferredPid;
       studioExpectedProjectId = preferredPid;
+      const hdrNameFast = document.getElementById("hdr-project-name");
+      if (hdrNameFast) {
+        hdrNameFast.textContent = projectDisplayName(currentProjectId);
+        hdrNameFast.title = `项目标识：${currentProjectId}`;
+        hdrNameFast.classList.remove("hidden");
+      }
       // 极速首屏：直接开启执行层拉取与加载态，不阻塞在 error-catalog / project-list / engine-plugins 上
       executionBoard.open(currentProjectId, null);
       executionChecks.sync(currentProjectId);
@@ -1032,6 +1162,12 @@ async function bootstrap() {
       if (pSel && projectsMeta.some(({ project_id }) => project_id === preferredPid)) {
         pSel.value = preferredPid;
       }
+      const hdrNameRef = document.getElementById("hdr-project-name");
+      if (hdrNameRef) {
+        hdrNameRef.textContent = projectDisplayName(preferredPid);
+        hdrNameRef.title = `项目标识：${preferredPid}`;
+        hdrNameRef.classList.remove("hidden");
+      }
       return;
     }
     if (!currentProjectId) {
@@ -1040,6 +1176,12 @@ async function bootstrap() {
     if (currentProjectId) {
       if (pSel && projectsMeta.some(({ project_id }) => project_id === currentProjectId)) {
         pSel.value = currentProjectId;
+      }
+      const hdrName = document.getElementById("hdr-project-name");
+      if (hdrName) {
+        hdrName.textContent = projectDisplayName(currentProjectId);
+        hdrName.title = `项目标识：${currentProjectId}`;
+        hdrName.classList.remove("hidden");
       }
       executionBoard.open(currentProjectId, null);
       executionChecks.sync(currentProjectId);
@@ -1060,8 +1202,7 @@ async function bootstrap() {
     renderL2SyncNotice("");
   } else if (preferredPid) {
     studioExpectedProjectId = preferredPid;
-    currentProjectId = "";
-    renderL2SyncNotice(preferredPid);
+    clearL2StaleProjectView(preferredPid);
   } else if (!currentProjectId) {
     currentProjectId = pickPreferredProjectId(projectsMeta, []);
   }
@@ -1496,6 +1637,16 @@ function renderHeader() {
   hdrPid.textContent = displayName;
   hdrPid.dataset.projectId = s.project_id;
   hdrPid.title = `项目标识：${s.project_id}`;
+  const hdrName = document.getElementById("hdr-project-name");
+  if (hdrName) {
+    hdrName.textContent = displayName;
+    hdrName.title = `项目标识：${s.project_id}`;
+    hdrName.classList.remove("hidden");
+  }
+  for (const id of ["btn-pause", "btn-cancel-running"]) {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = false;
+  }
   const pSel = document.getElementById("project-select");
   if (pSel) {
     pSel.title = `切换项目（当前标识：${s.project_id}）`;
@@ -1722,22 +1873,51 @@ function renderL2ActionBar() {
             <button type="button" class="primary-btn" onclick="document.getElementById('btn-quick-g4')?.click()">前往封版确认 →</button>
           </div>
         </div>`;
+    } else if (s.project_state === "PAUSED") {
+      html += `
+        <div class="l2-ab-card is-warn">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge warn">已暂停</span><span>当前制作已暂停，恢复后可继续派发与执行</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong></div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="primary-btn" onclick="resumeL2FromBar()">▶ 恢复制作</button>
+          </div>
+        </div>`;
     } else if (activeJobForProj || dispatchedKeys.length > 0) {
-      if (!IN_STUDIO) {
-        // 以 L3 实时快照为唯一事实源：绝不把 L2 已派发但实际空闲的 47 个任务假标成绿灯“正在工作”！
-        const l3Groups = l3LiveSnapshot?.groups && typeof l3LiveSnapshot.groups === "object" ? Object.values(l3LiveSnapshot.groups) : [];
-        const l3Executing = [];
-        let l3PendingHuman = 0;
-        for (const gObj of l3Groups) {
-          for (const it of Object.values(gObj?.items || {})) {
-            if (!it) continue;
-            if (it.state === "EXECUTING") l3Executing.push(it.title || it.task_id);
-            else if (it.state === "PENDING_GOD") l3PendingHuman += 1;
-          }
+      const l3Groups = l3LiveSnapshot?.groups && typeof l3LiveSnapshot.groups === "object" ? Object.values(l3LiveSnapshot.groups) : [];
+      const l3Executing = [];
+      let l3PendingHuman = 0;
+      let l3QueuedOrRunnable = 0;
+      for (const gObj of l3Groups) {
+        for (const it of Object.values(gObj?.items || {})) {
+          if (!it) continue;
+          if (it.state === "EXECUTING") l3Executing.push(it.title || it.task_id);
+          else if (it.state === "PENDING_GOD") l3PendingHuman += 1;
+          else if (it.state === "QUEUED" || it.state === "RUNNABLE") l3QueuedOrRunnable += 1;
         }
-        const l3Merged = Number(l3LiveSnapshot?.integration?.counts?.merged || 0);
-        const l3Rejected = Number(l3LiveSnapshot?.integration?.counts?.rejected || 0);
-        const realCompletedGrp = Math.max(completedGrpCount, l3Merged);
+      }
+      const l3Merged = Number(l3LiveSnapshot?.integration?.counts?.merged || 0);
+      const l3Rejected = Number(l3LiveSnapshot?.integration?.counts?.rejected || 0);
+      const realCompletedGrp = Math.max(completedGrpCount, l3Merged);
+      if (IN_STUDIO) {
+        const l3StateRaw = String(l3LiveSnapshot?.project_state || s.project_state || "").toUpperCase();
+        const notFinished = l3StateRaw !== "RELEASED" && (totalGrpPlanCount === 0 || realCompletedGrp < totalGrpPlanCount || l3QueuedOrRunnable > 0 || l3Executing.length > 0);
+        if (dispatchedKeys.length > 0 && notFinished) {
+          const totalLabel = totalGrpPlanCount > 0 ? String(totalGrpPlanCount) : String(dispatchedKeys.length);
+          const handoffBadge = l3Executing.length > 0 ? `<span class="l2-ab-badge live"><span class="l2-pulse-dot"></span>执行中</span>` : `<span class="l2-ab-badge gold">已派发</span>`;
+          html += `
+            <div class="l2-ab-card is-gold">
+              <div class="l2-ab-main">
+                <div class="l2-ab-title">${handoffBadge}<span>已向执行层派发 ${esc(dispatchedKeys.length)} 组（当前已完成 ${esc(realCompletedGrp)} / ${esc(totalLabel)} 组）</span>${devHoursPill}</div>
+              </div>
+              <div class="l2-ab-actions">
+                <button type="button" class="primary-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:switch-layer',layer:'execution',project_id:'${esc(s.project_id)}'},window.location.origin);}">前往「03 执行产出」推进与试玩 →</button>
+              </div>
+            </div>`;
+        }
+      } else {
+        // 以 L3 实时快照为唯一事实源：绝不把 L2 已派发但实际空闲的 47 个任务假标成绿灯“正在工作”！
         const progressText = totalGrpPlanCount > 0 ? `已完成 ${realCompletedGrp} / ${totalGrpPlanCount} 组` : `已派发 ${dispatchedKeys.length} 组`;
         const isTrulyWorking = Boolean(activeJobForProj || l3Executing.length > 0);
         const whoWorking = activeJobForProj
@@ -1777,8 +1957,9 @@ function renderL2ActionBar() {
         </div>`;
     }
 
-    // 2) 架构建图降级常驻告警条（绝不静默吞掉 401/502）
+    // 2) 架构建图降级常驻告警条（绝不静默吞掉 401/502；已派发锁定项目改为温和提示）
     if (archFallback) {
+      const canReplan = topologyMeta?.planning?.can_replan !== false && dispatchedKeys.length === 0;
       const rawReason = String(archMeta.fallback_reason || "");
       const friendlyReason = rawReason.includes("401")
         ? "当前模型密钥无效或已过期，已临时切回规则建图。"
@@ -1787,16 +1968,26 @@ function renderL2ActionBar() {
           : rawReason.toLowerCase().includes("timeout")
             ? "模型响应超时，已临时切回规则建图。"
             : "模型调用未成功，已临时切回规则拆分。";
-      html += `
-        <div class="l2-ab-card is-warn">
-          <div class="l2-ab-main">
-            <div class="l2-ab-title"><span class="l2-ab-badge warn">⚠ 架构图已降级</span><span>本次使用了规则建图方案，未走 AI 架构师</span></div>
-            <div class="l2-ab-sub">${esc(friendlyReason)}${rawReason ? ` <details style="display:inline-block;margin-left:6px"><summary style="cursor:pointer;color:var(--text-muted)">查看工程细节</summary><span style="font-family:var(--font-mono);font-size:11px">${esc(rawReason)}</span></details>` : ""}</div>
-          </div>
-          <div class="l2-ab-actions">
-            <button type="button" class="quiet-btn" onclick="replanL2Architecture()">换健康模型重新建图</button>
-          </div>
-        </div>`;
+      if (canReplan) {
+        html += `
+          <div class="l2-ab-card is-warn">
+            <div class="l2-ab-main">
+              <div class="l2-ab-title"><span class="l2-ab-badge warn">⚠ 架构图已降级</span><span>本次使用了规则建图方案，未走 AI 架构师</span></div>
+              <div class="l2-ab-sub">${esc(friendlyReason)}${rawReason ? ` <details style="display:inline-block;margin-left:6px"><summary style="cursor:pointer;color:var(--text-muted)">查看工程细节</summary><span style="font-family:var(--font-mono);font-size:11px">${esc(rawReason)}</span></details>` : ""}</div>
+            </div>
+            <div class="l2-ab-actions">
+              <button type="button" class="quiet-btn" onclick="replanL2Architecture()">换健康模型重新建图</button>
+              <button type="button" class="quiet-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:open-models'},window.location.origin);}else{showToast('请前往工作台顶栏「模型中心」切换健康模型。','warn');}">去模型中心换模型</button>
+            </div>
+          </div>`;
+      } else {
+        html += `
+          <div class="l2-ab-card is-idle">
+            <div class="l2-ab-main">
+              <div class="l2-ab-title"><span class="l2-ab-badge idle">规则建图</span><span>当前使用规则拆分的模块图（已锁定并派发至执行层，不影响正常制作）</span></div>
+            </div>
+          </div>`;
+      }
     }
 
     bar.innerHTML = html;
@@ -1837,10 +2028,41 @@ window.submitG1FromBar = async () => {
   }
 };
 
+window.resumeL2FromBar = async () => {
+  try {
+    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/control/resume`, {});
+    showToast("已恢复制作");
+    await refreshSession();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
 window.replanL2Architecture = async () => {
   try {
     showToast("正在重新调用架构师建图…");
-    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/architecture/plan`, { force: true });
+    const resp = await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/architecture/plan`, { force: true });
+    if (resp?.replan_blocked) {
+      showToast(resp.replan_blocked_reason || "项目已派发执行，无法中途改写任务图", "warn");
+      await refreshSession();
+      return;
+    }
+    if (resp?.status === "planning" || resp?.planning) {
+      showToast("AI 架构师正在后台重新绘制 DAG，请稍候…");
+      archPlanEnsurePoll(currentProjectId);
+      return;
+    }
+    if (resp?.status === "failed" || resp?.error) {
+      showToast("重新建图失败：" + (resp.error || "未知错误"), "error");
+      await refreshSession();
+      return;
+    }
+    if (resp?.source === "deterministic_fallback") {
+      showToast("AI 架构师调用未成功，仍保持规则建图：" + (resp.fallback_reason || "请先在模型中心切换健康的 API 模型"), "error");
+      await refreshSession();
+      return;
+    }
+    showToast("AI 架构师重新建图成功！", "ok");
     await refreshSession();
   } catch (err) {
     showToast(err.message, "error");
@@ -5012,7 +5234,56 @@ function bindStaticEvents() {
       if (disp.scenario_approval_required) {
         applyDispatchOutcomeToG2State(currentProjectId, disp, { switchToGates: true, toastOnResult: true });
       } else {
-        presentDispatchResult(disp, blockers, { recv, allowGenericSync: true });
+        // 如果已派发任务正躺在执行层队列里等待开工，点击「开始制作」应直接拉起执行层开干，
+        // 避免 L2 反复提示「费用被在途预留占满」而 L3 纹丝不动。
+        let triggeredL3 = false;
+        if (IN_STUDIO && currentProjectId) {
+          try {
+            const lsResp = await fetch(`/execution/api/projects/${encodeURIComponent(currentProjectId)}/live-status`);
+            if (lsResp.ok) {
+              const ls = await lsResp.json().catch(() => null);
+              const runnable = Array.isArray(ls?.runnable_groups) ? ls.runnable_groups : [];
+              const l3Busy = Boolean(ls?.busy) || (Array.isArray(ls?.active_autoruns) && ls.active_autoruns.length > 0);
+              if (l3Busy) {
+                triggeredL3 = true;
+                showToast("执行层 AI 正在制作中，可切到「03 执行产出」查看实时进度与试玩窗。", "ok");
+              } else if (runnable.length > 0) {
+                const waveResp = await fetch(`/execution/api/projects/${encodeURIComponent(currentProjectId)}/execution/autorun_wave`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    max_parallel_groups: 4,
+                    approve_pending: false,
+                    max_workers_per_group: 2,
+                  }),
+                });
+                const waveData = await waveResp.json().catch(() => ({}));
+                if (waveResp.ok || waveResp.status === 202) {
+                  triggeredL3 = true;
+                  const gNames = runnable.slice(0, 3).map((g) => g.title || g.group_id).join("、");
+                  showToast(`已启动执行层开始制作（${gNames}${runnable.length > 3 ? ` 等 ${runnable.length} 组` : ""}）！`, "ok");
+                  notifyStudio("studio:l2-started-execution", {
+                    project_id: currentProjectId,
+                    job_id: waveData?.job_id || "",
+                    label: `开始制作（${gNames}）`,
+                  });
+                } else if (waveResp.status === 409) {
+                  triggeredL3 = true;
+                  showToast("执行层已有任务在后台推进中，请稍候查看进度。", "ok");
+                } else {
+                  const errMsg = waveData?.message || waveData?.error || `HTTP ${waveResp.status}`;
+                  showToast(`执行层启动失败：${errMsg}`, "error");
+                  triggeredL3 = true;
+                }
+              }
+            }
+          } catch (_) {
+            /* fallback to standard L2 toast */
+          }
+        }
+        if (!triggeredL3) {
+          presentDispatchResult(disp, blockers, { recv, allowGenericSync: true });
+        }
       }
       await refreshSession();
     } catch (err) {
@@ -5268,6 +5539,12 @@ function bindStaticEvents() {
             if (pSel && projectsMeta.some((p) => p.project_id === msg.project_id)) {
               pSel.value = currentProjectId;
             }
+            const hdrName = document.getElementById("hdr-project-name");
+            if (hdrName) {
+              hdrName.textContent = projectDisplayName(currentProjectId);
+              hdrName.title = `项目标识：${currentProjectId}`;
+              hdrName.classList.remove("hidden");
+            }
             executionBoard.open(currentProjectId, null);
             executionChecks.sync(currentProjectId);
             emitL2State({ userSelected: false, fromStudio: true });
@@ -5304,7 +5581,7 @@ function bindStaticEvents() {
               connectSSE(currentProjectId);
             }
           } else {
-            renderL2SyncNotice(msg.project_id);
+            clearL2StaleProjectView(msg.project_id);
           }
         } catch (err) {
           showToast(err.message, "error");
@@ -5682,6 +5959,9 @@ function normalizePlanning(raw) {
     planning: raw.planning === true || status === "planning",
     architecture_enabled: raw.architecture_enabled !== false,
     can_generate: raw.can_generate === true,
+    can_replan: typeof raw.can_replan === "boolean" ? raw.can_replan : null,
+    replan_blocked: raw.replan_blocked === true,
+    replan_blocked_reason: optStr(raw.replan_blocked_reason),
     error: optStr(raw.error),
     backfill_mode: backfill === "full" || backfill === "visual_only" ? backfill : null,
     source: optStr(raw.source),

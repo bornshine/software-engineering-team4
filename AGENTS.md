@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-28（完成 **P0 组内实测反馈紧急修复：① 平台受管运行时文件（`game/tools/rule_runtime.mjs` / `rule_runtime.gd`、`game/src/platform/*`）归属白名单补齐（`execution_plane/total_verify.py` + `release_evidence.py`），根治 `TECH-001` 总合流 `unattributed_candidate_change` 误拒；② L3 人工触发强制返工（`force_rework_pending=True` + `reset_retries=True`）贯通后端 `execution_plane/server.py` 与 Studio/L3 两个自动返工按钮，修复点击返工 0 新事件卡 0/16；③ L3 视觉加载态与实时执行态（顶栏流动条 / 首屏骨架卡 / 脉冲+秒表横幅 / 按钮局部 spinner + 后端 `busy`/`active_autoruns`）；④ L3 加载提速（`EXECUTION_ENTRY` 极速直连首屏 + `refreshAux` 非阻塞后台刷新）及未入 L3（404 `ERR_PROJECT_NOT_FOUND` 或 0 组待派发）改为 Quiet Card Table 柔和引导卡消除误报红框；⑤ 含同库 Step 2 空骨架自修与统一中文错误字典 `se_contracts/error_catalog.py`；全量 L0 门禁 164/164 PASS / 1,526 ran / 0 failures / 0 errors + 4 套前端 JS 测试全绿**。此前已完成 L3 三档切片检验与去形式主义大改 + `EnginePlugin` 双引擎解耦 + 平台级 0-Token 22.05kHz 复古多音色音频合成器 + `rule_runtime.mjs` 真 `dtMs/on_tick` 推进与 `html5_media_runtime.mjs` + 无头 Edge 7 项真可玩硬门 + `project60` G2 根治 + HTTP/1.1 SSE 死锁解除与 `/live-status` 550 倍提速 + L1 全套升级；已于 2026-12-25 达成 Godot 4.7.2 全链路真 API `RELEASED`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-29（**长会话交接沉淀与最新未提交批次（基于 `new-SE@725af4d`）：① 三层项目真相源（`L1∪L2∪L3`）+ Studio 顶栏唯一切换/徽章绑定当前项目/未到达层清场空态；② DAG `force=true` 真重规划 + G2/派发后锁定 + 封死旧存档 `fallback: deterministic` 回灌 + 架构师提示词强制垂直可玩切片；③ L2 `control(step)` 自动 `receive_e8_package` 结算解锁下一波 + 网页「开始制作」直连 L3 `/execution/autorun_wave` + 持续自动制作 + 取消 L2 重复 `human_spot_check`；④ `INTEG-RUNTIME` 返工带被拒版本原文并走增量补丁合并 + `rule_runtime` 接口契约与只读原文入上下文 + 36,000 字推理护栏与长度截断快速切模；⑤ 测试强制临时 `SE_MODEL_POOL_PATH` 隔离；本次规范沉淀实跑 33 项 Python + 4 套前端 JS 全绿；`proj-df2bf6` 实测 6/6 组 17/17 任务合流但 `l3_state=COLLECTING`，尚未 QA-FINAL/RELEASED**；此前 2026-12-28 完成 **P0 组内实测反馈紧急修复：① 平台受管运行时文件（`game/tools/rule_runtime.mjs` / `rule_runtime.gd`、`game/src/platform/*`）归属白名单补齐（`execution_plane/total_verify.py` + `release_evidence.py`），根治 `TECH-001` 总合流 `unattributed_candidate_change` 误拒；② L3 人工触发强制返工（`force_rework_pending=True` + `reset_retries=True`）贯通后端 `execution_plane/server.py` 与 Studio/L3 两个自动返工按钮，修复点击返工 0 新事件卡 0/16；③ L3 视觉加载态与实时执行态（顶栏流动条 / 首屏骨架卡 / 脉冲+秒表横幅 / 按钮局部 spinner + 后端 `busy`/`active_autoruns`）；④ L3 加载提速（`EXECUTION_ENTRY` 极速直连首屏 + `refreshAux` 非阻塞后台刷新）及未入 L3（404 `ERR_PROJECT_NOT_FOUND` 或 0 组待派发）改为 Quiet Card Table 柔和引导卡消除误报红框；⑤ 含同库 Step 2 空骨架自修与统一中文错误字典 `se_contracts/error_catalog.py`；全量 L0 门禁 164/164 PASS / 1,526 ran / 0 failures / 0 errors + 4 套前端 JS 测试全绿**。此前已完成 L3 三档切片检验与去形式主义大改 + `EnginePlugin` 双引擎解耦 + 平台级 0-Token 22.05kHz 复古多音色音频合成器 + `rule_runtime.mjs` 真 `dtMs/on_tick` 推进与 `html5_media_runtime.mjs` + 无头 Edge 7 项真可玩硬门 + `project60` G2 根治 + HTTP/1.1 SSE 死锁解除与 `/live-status` 550 倍提速 + L1 全套升级；已于 2026-12-25 达成 Godot 4.7.2 全链路真 API `RELEASED`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -58,7 +58,7 @@ L2 编排层零生产型 Worker（`orchestrator_produces_game_artifacts: false`�
 1. **DAG 架构师（`ROLE_DAG_ARCHITECT` / 槽位 `orch::ROLE_DAG_ARCHITECT`）**
    - **模块**：`orchestrator/architecture_planner.py`、`architecture_compiler.py`、`architect_registry.py`、`architecture_backfill.py`、`pilot_profile.py`
    - **配置与接口**：`orchestrator_runtime.yaml` → `dag_architect`（持久化 `_architect_settings.json`）；`GET/POST /api/settings/architect-model` 与 `/test`；支持 HTTP API 与本地 CLI（`CliArchitectClient`）。
-   - **职责与护栏**：将第一层冻结 `HandoffBundle` 拆解为模块化架构方案（`modules` × 微步骤 × `cross_links` / `arbitration` × `XINTEG` 联调检查点 × `risks` 风险与缓解措施 × 可选 R-02 `pilot_profile`）。不合规输出自动修复（默认 2 轮），仍失败则确定性回退并在 `architecture_plan.json.meta` 记 `fallback_reason`；旧项目回填视图严格标 `backfill: true, executable: false`（只读诊断）；R-02 垂直切片扩面闸门由 `pilot_gate: auto` 强制执行，LLM 不可自行关闭。
+   - **职责与护栏**：将第一层冻结 `HandoffBundle` 拆解为模块化架构方案（`modules` × 微步骤 × `cross_links` / `arbitration` × `XINTEG` 联调检查点 × `risks` 风险与缓解措施 × 可选 R-02 `pilot_profile`）。不合规输出自动修复（默认 2 轮）；**默认 `fallback: error` 禁止静默降级为确定性建图**——失败先经模型池探活切模重试，仍失败显式抛 `ERR_ARCH_PLAN_FAILED` 停机，仅显式 opt-in 的 `deterministic` 模式用于测试/离线；旧版 `_architect_settings.json` 的 `fallback: deterministic` 不得覆写运行配置（`architecture_plan.json.meta.fallback_reason` 只作诊断）。`POST /api/projects/<id>/architecture/plan {"force": true}` 在尚未批准 G2 场景且未派发 E1 时可真实重调架构师并刷新任务图；已锁定后返回 `can_replan: false` 与原因。提示词强制按**垂直可玩切片**打包（同一玩法闭环的 `SYS+ART+AUD+NAR` 同组），禁止按纯工种横切成孤岛；旧项目回填视图严格标 `backfill: true, executable: false`（只读诊断）；R-02 垂直切片扩面闸门由 `pilot_gate: auto` 强制执行，LLM 不可自行关闭。
 2. **独立 QA 与验收场景审阅员（`ROLE_QA_INTEG` / 槽位 `orch::ROLE_QA_INTEG`）**
    - **模块**：`orchestrator/verifier/qa_client.py`、`level2_qa.py`（下沉至 `se_contracts/level2_qa.py`）、`scenario_runner.py`（下沉至 `se_contracts/scenario_runner.py`）
    - **配置与接口**：`orchestrator_runtime.yaml` → `qa_verifier`（持久化 `_qa_settings.json`）；`GET/POST /api/settings/qa-model` 与 `/test`；支持多模态 `vision: true` 与 `fallback_model` 降级（硬上限 `timeout_sec <= 180s`、`max_attempts <= 4`）。
@@ -124,7 +124,17 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 - **人工关口默认开**：`approve_pending` 默认停待人工审批；自动审批须显式开启，
 审计记 `auto_approver`，不得冒充人工。
 
-## 3. 当前状态（2026-12-25）
+## 3. 当前状态（2026-12-29）
+
+- **长会话交接沉淀与 2026-12-29 最新未提交批次（基线 `new-SE@725af4d`；以下均经源码/接口/测试复核，不以长会话自述为准）**：
+  - **长会话退役**：Orca/Antigravity Gemini 会话 `1af3fbd5-9341-483f-af07-0986187514be`（标题 `Continue Orca session work`，工作区 `D:/software-engineering`，2,600+ 步 / 53MB，续接 2,708 步的 `59244b3a-df16-4082-bf24-f946526087ac`）已过长并出现凭记忆写错接口/方法名、事实漂移；**不再续用**，后续新开会话以本文件与 `docs/12_28_live_playtest_backlog.md` 为准（纪律见 §4.8.4）。
+  - **三层项目对齐**：`studio/server.py` 的 `/api/studio/status` 合并 `L1∪L2∪L3` 项目清单与计数，输出 `in_l1/in_l2/in_l3` 与统一 `unified_progress_pct/label`（进入 L3 按已合流组/总组数优先，否则按任务或 L2 CPM）；Studio 顶栏成为唯一项目切换入口，嵌入模式隐藏子层重复 `<select>` 及 L2 重复启停按钮；`01/02/03` 徽章严格绑定当前 `activeProjectId`；切到未进入 L2 或 L1 无档案项目时清空旧画布/KPI/详情并显示空态引导；L2 已派发项目显示「前往 03 执行产出」而非失效的重新建图；新增 `tests/test_studio_project_alignment.py`（3 项）。
+  - **DAG 真重规划与 L2→L3 闭环**：`orchestrator/_engine_architecture.py`（`force=true` 重规划/锁定/`can_replan`）、`architect_registry.py`（旧存档不得回灌 `deterministic`）、`architecture_planner.py`（垂直切片提示词）、`orchestrator_runtime.yaml`（`human_spot_check: []`，取消 L2 对 L3 已人工审核项的二次抽检）、`orchestrator/engine.py`（`control("step")` 先同步 E8 并自动 `receive_e8_package` 审计激活已合流委托里程碑、释放预算解锁下一波）、`frontend/app.js`（L2「开始制作」真实触发 L3 `POST /execution/autorun_wave`（下划线）并支持连续自动制作、`settled.errors` 红色弹窗可见）、`studio_frontend/app.js`（持续制作按钮 + 同步解锁下一波）。新增 `tests/test_dag_replan_and_pool_isolation.py`（7 项）。
+  - **INTEG-RUNTIME 返工与模型调用护栏**：`execution_plane/integ_runtime.py` 在提示词明文写入 `rule_runtime.mjs` 真实 API 契约（`canonInput(str)` 只收字符串、返回字段 `emitted`、时间推进用 `tick()/stepFrame()`）并将只读运行时源码纳入参考；`execution_plane/_service_produce.py` 返工时把上一版被拒文件原文叠加进 `integ_reference` 并启用增量修补模式（AI 只回需改文件，其余未改动写域文件自动继承，支持 `delete_paths`）；`execution_plane/ai.py` 新增 `DEFAULT_REASONING_GUARD_CHARS=36000`（`content=0` 超阈值提前中止，`SE_EXEC_AI_REASONING_GUARD_CHARS=0` 可关）、`finish_reason=length` 立即失败以便切模、推理失控/纯推理超时最多重试 1 次；`se_contracts/context.py` 将无 `req_id` 的 L2 合成任务告警降为 debug。新增 `tests/test_integ_rework_and_reasoning_guard.py`（7 项）。
+  - **测试模型池隔离**：`tools/test_gate.py` 与 `tests/test_l1_l2_provider_resilience.py` 为测试子进程强制临时 `SE_MODEL_POOL_PATH`，单测不得写脏本机 `%LOCALAPPDATA%\se-game-studio\model_pool.json`；实查本机模型池 204 条、`reached_client_call` 污染 0 条。
+  - **验证与实时状态（本次规范沉淀实测）**：`test_dag_replan_and_pool_isolation` + `test_integ_rework_and_reasoning_guard` + `test_studio_project_alignment` + `test_l1_l2_provider_resilience` 共 **33/33 OK（26.9s）**；4 套前端 JS 测试全绿（含 `test_arch_viz_frontend` 641 checks）。`:8080` Studio / `:8081` L3 在运行；`proj-df2bf6` 实测 **6/6 组、17/17 任务合流**、`unified_progress_label="已完成 6/6 组 (100%)"`，但 `l3_state=COLLECTING`、`integration.qa_final=null`，**尚未 QA-FINAL/RELEASED**；`proj-fd4776` 仅 L1 已冻结未进 L2。未复跑全量 L0（上一基线 175/175，2026-12-28）。
+  - **台账与在研**：`docs/12_28_live_playtest_backlog.md` 是本轮实测问题总台账（完成项已勾选、随修复更新）。仍未完成：最小人类交付单元收口为「完整可玩切片」+ 首个切片自带增量运行时入口 + 音画同帧探针（`|Δt|≤50ms`）+ 切片定向修改 UI、生图模型接入（暂缓）、`TECH-001`/`INTEG-RUNTIME` 编译契约补齐（`NO_COMPILED_CONTRACT_RAW_L1_FALLBACK` 尚存）。
+  - **L1→L2 `ERR_DAG_CYCLE` 误报修复（2026-12-29，本地验证通过）**：根因是历史 L1 骨架把多个系统共用同一 `gdd_id`，`gdd_index.modules` 出现重复 `GDD-M01`，L2 `build_task_graph` 生成重复 `INTEG-GDD-M01` 任务节点被 Kahn 校验误报为环路。已修：`deliberation/step2_skeleton.py` 骨架归一为 `sys_id`/`gdd_id` 补齐去重，`step3_tree_fill.py` 对历史重复 `gdd_id` 合并模块条目，`step4_auditor.py` 新增 `DUPLICATE_GDD_ID` BLOCKING；`orchestrator/dag_builder.py`、`execution_plane/server.py`、`execution_plane/integ_runtime.py`、`se_contracts/integ_runtime_contract.py` 对历史冻结 handoff 按 `gdd_id` 去重；`se_contracts/dag.py` 与 `orchestrator/dag_builder.py` 的 Kahn 校验明确区分重复任务 ID 与真环路。隔离实测：`handoff/proj-fd4776/v1.0.0`（含两份 `GDD-M01`）L2 建图 28 任务/74 边、唯一 `INTEG-GDD-M01`，L3 本地会话同形；Studio `POST /api/studio/handoff-to-orchestrator`（mock 隔离）自动启动路径返回 200、`l3_loaded=true`、`auto_started=true`；相关既有回归 66+91 项全绿，live `:8080/:8081` 已重启加载修复（未新增/保留测试文件）。
 
 - **模型池配置改为机器本地持久化（2026-12-29）**：模型池 JSON 默认存放在各用户本机目录（Windows `%LOCALAPPDATA%\se-game-studio\model_pool.json`；Linux/macOS `~/.config/se-game-studio/model_pool.json`），支持 `SE_MODEL_POOL_PATH` 环境变量或 `model_pool.settings_path/path` 配置覆盖；首次启动自动迁移旧 `.deliberation/_model_pool.json`。已有本地配置时，启动与打开模型中心不再自动重扫/重探（仅显式「刷新扫描」「测通当前列表」触发）；`/api/studio/model-pool` 默认读取本地存档。L2 架构师/场景作者与 L3 auto-failover 统一走共享查找函数（本地路径优先、旧路径兜底）。新增 `tests/test_local_model_pool_persistence.py`（8 项），相关后端 213 项 + 4 套前端 JS 测试全绿。
 
@@ -407,6 +417,8 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **单测环境自包含**：新增/修改测试严禁隐式依赖本机 gitignored 配置（如 `.studio_engine_plugins.json`、`.orchestrator/_qa_settings.json`），涉及引擎插件或模型设置的测试必须显式传入或使用临时隔离目录。
 - **目录归档纪律（禁止根目录散落文件）**：所有 API 测试报告、阶段审计与修复记录统一写入 `docs/reports/`；经真实 API 全链 `RELEASED` 的可运行成品统一归档至 `release/<html5|godot>/`（禁放 Mock 产物）；面向人类的新人/展示项目全景说明维护在 `herme/`。严禁再往仓库根目录丢散落 `.md`/`.txt` 报告或重复目录。
 - **UI 与视觉统一规范（强制）**：后续所有 AI 与成员修改或新增任何前端页面（`studio_frontend/`、`deliberation_frontend/`、`frontend/` 及新页面），**必须遵循** [`docs/ui_design_system.md`](docs/ui_design_system.md)（唯一视觉标准，以 L1「沉静卡牌桌」Token、五态语义动效、常驻错误提示与 4 项核心信息原则为准；严禁硬编码角色数量、把过期 `RUNNING` 标成绿灯、裸抛原始 JSON 或新建平行主题文件）。
+- **垂直可玩切片与检验去重（2026-12-29 定版）**：L2 建图必须按玩法闭环垂直切片（同切片包含程序+叙事+美术+音频），最小人类可验收交付单元是「完整可玩切片」而非工种孤岛；按 `target_dev_hours` 动态控制任务量（60 秒小游戏 ≤4–6 组），禁止再按工种硬拆。组级只保留 0-Token 确定性快检（文件规范/规则回放/编译冒烟/跨模块接缝静态门），最终总装后统一做一次 QA-FINAL 真实入口 + 人工审核；L2 不再对 L3 已人工审核项重复抽检（`human_spot_check: []`）。
+- **禁止静默兜底与模型/返工防呆（2026-12-29）**：L2 架构师默认 `fallback: error`（失败先探活切模、仍失败显式报错），禁止静默 `deterministic_fallback` 或旧存档回灌；`INTEG-RUNTIME` 等大包返工必须携带上一版被拒原文并走增量补丁合并（只改出错文件、其余自动继承）；推理字符护栏默认 36,000 字（`SE_EXEC_AI_REASONING_GUARD_CHARS` 可调/关闭），`finish_reason=length` 立即失败切模，推理失控/纯推理超时最多重试 1 次，禁止同一坏模型死磕 3×240s；测试必须隔离 `SE_MODEL_POOL_PATH`，不得写本机模型池。
 
 ### 4.2 三级验证漏斗（不必每次减法都跑全链，也严禁攒几万行不测 API）
 
@@ -586,6 +598,9 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **注释、常量、测试同源复核**：改配置上限/超时/路由时，必须顺带核对相邻注释与 `git diff`；对 `run_fullchain_godot.py` 改动必须附跑 `python tools/run_fullchain_godot.py dry-config`。
 - **给 Agent 下任务必附三要素**：① 允许改动的目录/文件边界；② “禁改门禁/禁新造平行机制/禁静默兜底”；③ 明确要跑的定向 L0 + 差异自查命令（不满足不得宣称完成）。
 
+- **跨层调用先查定义再写**：任何路由/方法名必须先用 `rg` 读真实定义并跑至少一条真实调用路径或定向测试，禁止凭记忆；跨层 HTTP 路由以下划线为准（`POST /execution/autorun_wave` 不是 `autorun-wave`），委托回执结算方法是 `receive_e8_package`（不是 `receive_execution_delivery`）；结算/派发结果中的错误必须经 UI `settled.errors` 弹窗可见，禁止 `try/except` 吞掉。
+- **长会话强制交接**：见 §4.8.4；不得以无限堆积对话上下文代替把实证结论落盘本文件与台账。
+
 #### 4.8.3 历史技术债偿还状态（2026-12-24 已核销 vs 分期）
 
 **已在本轮核销（附定向回归单测 `tests/test_tech_debt_hardening.py`）**：
@@ -606,6 +621,11 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 
 - **L1 HTTP 适配统一**：将 `deliberation/adapters/api_adapter.py` 自建 Google/Anthropic 请求构造改为复用 `se_llm/http_client.py`；
 - **遗留退役清理**：待旧 `xiyou` 项目彻底下线后整文件移除 `se_contracts/_legacy_sys_rebuttal.py` 及 `scenario_runner.py`/`integ_runtime.py`/`context.py` 遗留题材词。
+
+#### 4.8.4 长会话幻觉与交接规范（2026-12-29 新增，强制）
+
+- **实例**：Orca/Antigravity Gemini 会话 `1af3fbd5-9341-483f-af07-0986187514be`（标题 `Continue Orca session work`，工作区 `D:/software-engineering`，2,600+ 步 / 53MB）续接自 2,708 步的 `59244b3a-df16-4082-bf24-f946526087ac`；累计 5,300+ 步后出现自相矛盾、接口/方法名凭记忆写错（`/autorun-wave`、`receive_execution_delivery`）、事实漂移与重复报错已完成项。
+- **规则**：① 单个 AI 会话达到一个里程碑或上下文接近模型窗口/明显变慢时，必须先交接再新开，不得无限续接；② 交接必须把已实证现状、未决/在研项、基线 commit、验证证据与下一步写入本文件 §3 及 `docs/12_28_live_playtest_backlog.md`（或对应台账）；③ 长会话里的任何结论（代码/测试/接口/状态）写入规范或提交前，必须用源码、测试或接口实查复核，**不以对话记忆作为事实源**；④ 新会话开工先读本文件与台账，不把旧会话措辞当需求；⑤ 出现「凭记忆写错接口/状态」立即登记本清单并补回归测试。
 
 ## 5. 模型与计费
 

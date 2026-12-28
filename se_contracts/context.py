@@ -1457,11 +1457,18 @@ def pack_task_context(
             payload["requirement"].pop("acceptance_criteria", None)
         payload.update(compiled)
     if not payload.get("acceptance_items"):
-        # 遗留入口/旧批次无编译契约：回退 L1 原文口径，显式告警不得静默。
-        # 不新增顶层键（下游 context 指纹与旧契约锁定固定键集合），经日志告警。
-        logger.warning(
-            "NO_COMPILED_CONTRACT_RAW_L1_FALLBACK project=%s task=%s spec=%s",
-            getattr(session, "project_id", ""), getattr(task, "task_id", ""),
-            getattr(session, "spec_version", ""),
-        )
+        # L2 合成的基础设施任务（如 TECH-001 / INTEG-RUNTIME，req_id 为空）不在 L1
+        # 四张需求表内，本就无 L1 编译条款；仅对真正的 L1 需求任务打印 WARNING，避免刷屏。
+        if getattr(task, "req_id", None):
+            logger.warning(
+                "NO_COMPILED_CONTRACT_RAW_L1_FALLBACK project=%s task=%s spec=%s",
+                getattr(session, "project_id", ""), getattr(task, "task_id", ""),
+                getattr(session, "spec_version", ""),
+            )
+        else:
+            logger.debug(
+                "NO_COMPILED_CONTRACT_SYNTHETIC_TASK project=%s task=%s spec=%s",
+                getattr(session, "project_id", ""), getattr(task, "task_id", ""),
+                getattr(session, "spec_version", ""),
+            )
     return payload

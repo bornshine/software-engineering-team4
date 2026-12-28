@@ -304,6 +304,7 @@
     errorCatalogLoaded: false,
     projects: [],
     currentProjectId: null,
+    missingInL1ProjectId: "",
     session: null,
     directorReview: null,
     reader: null,
@@ -722,6 +723,7 @@
     data,
     { autoFollowStage = true, triggerDeal = false, userSelected = false, fromStudio = false, preserveViewStep = null } = {}
   ) {
+    state.missingInL1ProjectId = "";
     state.session = data.session;
     state.directorReview = data.director_review || null;
     state.reader = data.reader || null;
@@ -1786,12 +1788,55 @@
     if (state.pageMode !== "workspace" || !state.session || state.viewStep !== "step3" || state.step3PollProjectId !== state.currentProjectId) {
       stopStep3ProgressPoll();
     }
+    if (state.missingInL1ProjectId && !state.session) {
+      renderMissingInL1Notice(stage, state.missingInL1ProjectId);
+      return;
+    }
     if (!state.session || state.viewStep === "step0") renderStep0(stage);
     else if (state.viewStep === "step1") renderStep1(stage);
     else if (state.viewStep === "step2") renderStep2(stage);
     else if (state.viewStep === "step3") renderStep3(stage);
     else if (state.viewStep === "step4") renderStep4(stage);
     else renderStep5(stage);
+  }
+
+  function renderMissingInL1Notice(container, missingPid) {
+    const label = esc(missingPid);
+    container.innerHTML = `
+      <section class="l1-missing-card" role="status">
+        <span class="l1-missing-badge">暂无策划会话</span>
+        <h2 class="l1-missing-title">当前选中的项目「${label}」在策划构思中暂无会话记录</h2>
+        <p class="l1-missing-desc">（来自外部导入或夹具）你可以切换去「02 制作排程 / 03 执行产出」查看，或直接新建一个游戏策划。</p>
+        <div class="l1-missing-actions">
+          <button type="button" class="primary-btn" id="btn-l1-missing-new">✦ 新建游戏策划</button>
+          ${IN_STUDIO ? `
+            <button type="button" class="quiet-btn" id="btn-l1-missing-go-l2">前往 02 制作排程 →</button>
+            <button type="button" class="quiet-btn" id="btn-l1-missing-go-l3">前往 03 执行产出 →</button>
+          ` : ""}
+        </div>
+      </section>
+    `;
+    const newBtn = $("btn-l1-missing-new");
+    if (newBtn) {
+      newBtn.onclick = () => {
+        state.missingInL1ProjectId = "";
+        state.currentProjectId = "";
+        state.session = null;
+        state.pageMode = "workspace";
+        state.viewStep = "step0";
+        saveL1ViewPrefs({ creating_new: true });
+        renderAll();
+        emitL1State();
+      };
+    }
+    const goL2 = $("btn-l1-missing-go-l2");
+    if (goL2) {
+      goL2.onclick = () => notifyStudio("studio:switch-layer", { layer: "orchestrator", project_id: missingPid });
+    }
+    const goL3 = $("btn-l1-missing-go-l3");
+    if (goL3) {
+      goL3.onclick = () => notifyStudio("studio:switch-layer", { layer: "execution", project_id: missingPid });
+    }
   }
 
   /* ---------------- Step 0 · 写灵感（零废话、零重复标题） ---------------- */
@@ -6860,6 +6905,7 @@
     $("btn-new-project").onclick = () => {
       setProjectMenuOpen(false);
       playTone("pick");
+      state.missingInL1ProjectId = "";
       state.pageMode = "workspace";
       state.viewStep = "step0";
       saveL1ViewPrefs({ creating_new: true });
@@ -6932,20 +6978,49 @@
         const msg = ev.data || {};
         if (msg.type === "studio:select-project" && msg.project_id) {
           try {
-            if (msg.project_id === state.currentProjectId && state.pageMode === "workspace" && state.viewStep !== "step0") {
+            if (
+              msg.project_id === state.currentProjectId &&
+              state.pageMode === "workspace" &&
+              state.viewStep !== "step0" &&
+              !state.missingInL1ProjectId
+            ) {
               return;
             }
             state.pageMode = "workspace";
             await refreshProjectsList();
             if (state.projects.some((p) => p.project_id === msg.project_id)) {
+              state.missingInL1ProjectId = "";
               await loadProject(msg.project_id, { userSelected: false, fromStudio: true });
             } else {
+              stopStep3ProgressPoll();
+              disconnectLiveStream({ immediate: true });
+              if (state.sse) {
+                state.sse.close();
+                state.sse = null;
+              }
+              state.currentProjectId = "";
+              state.session = null;
+              state.directorReview = null;
+              state.reader = null;
+              state.designBoards = [];
+              state.missingInL1ProjectId = msg.project_id;
               renderAll();
-              toast(`策划构思中暂无项目 ${msg.project_id}，可在此新建或切换其他项目`, "");
             }
           } catch (err) {
             toast(err.message, "err");
           }
+        } else if (msg.type === "studio:new-project") {
+          state.missingInL1ProjectId = "";
+          state.currentProjectId = "";
+          state.session = null;
+          state.directorReview = null;
+          state.reader = null;
+          state.designBoards = [];
+          state.pageMode = "workspace";
+          state.viewStep = "step0";
+          saveL1ViewPrefs({ creating_new: true });
+          renderAll();
+          emitL1State();
         } else if (msg.type === "studio:open-delta-rfc") {
           try {
             state.pageMode = "workspace";

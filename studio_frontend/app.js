@@ -32,6 +32,7 @@
     UPGRADE_AVAILABLE: "有新版可同步",
     L1_IN_PROGRESS: "策划中",
     L2_ONLY: "制作中",
+    L3_ONLY: "仅执行层",
   };
 
   const VENDOR_ZH = {
@@ -112,6 +113,7 @@
     // 跨层统一实时状态 + 全局停机/人工审核大弹窗
     liveStatus: null,
     liveStatusPid: "",
+    continuousRunPid: "",
     attentionOpen: false,
     attentionDismissedKey: "",
     attentionRenderedSig: "",
@@ -720,19 +722,26 @@
     const pid = String(projectId || "").trim();
     if (!pid) return;
     state.activeProjectId = pid;
+    if (state.liveStatus && state.liveStatus.project_id !== pid) {
+      state.liveStatus = null;
+      state.liveStatusPid = "";
+    }
+    if (state.continuousRunPid && state.continuousRunPid !== pid) {
+      state.continuousRunPid = "";
+    }
     if (persist) {
       safeWriteStorage(STUDIO_PROJECT_KEY, pid);
       updateStudioHash(state.activeLayer, pid);
     }
     if (broadcast) {
       const originLayer = sourceLayer || "studio";
-      if (originLayer !== "deliberation" && state.l1?.project_id !== pid) {
+      if (originLayer !== "deliberation") {
         postToFrame("frame-deliberation", { type: "studio:select-project", project_id: pid, source_layer: originLayer });
       }
-      if (originLayer !== "orchestrator" && state.l2?.project_id !== pid) {
+      if (originLayer !== "orchestrator") {
         postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: pid, source_layer: originLayer });
       }
-      if (originLayer !== "execution" && frameHasSrc($("frame-execution")) && state.l3?.project_id !== pid) {
+      if (originLayer !== "execution" && frameHasSrc($("frame-execution"))) {
         postToFrame("frame-execution", { type: "studio:select-project", project_id: pid, source_layer: originLayer });
       }
     }
@@ -810,13 +819,15 @@
     renderVerificationBanner();
     const base = `/orchestrator/api/projects/${encodeURIComponent(pid)}`;
     const execUrl = `/execution/api/projects/${encodeURIComponent(pid)}/execution`;
-    const execProjects = Array.isArray(state.studioStatus?.execution?.projects)
-      ? state.studioStatus.execution.projects
+    const execProjectIds = Array.isArray(state.studioStatus?.execution?.projects)
+      ? state.studioStatus.execution.projects.map((p) => (typeof p === "string" ? p : p?.project_id)).filter(Boolean)
       : null;
     const likelyInL3 = Boolean(
       state.activeLayer === "execution" ||
         state.l3?.project_id === pid ||
-        (execProjects && execProjects.some((p) => p && p.project_id === pid)) ||
+        (execProjectIds && execProjectIds.includes(pid)) ||
+        link?.l3_present ||
+        link?.in_l3 ||
         (link?.l2_state && !["LOADED", "AWAITING_TECH_CONFIRM"].includes(link.l2_state))
     );
     let evidenceRaw = null;
@@ -1004,66 +1015,100 @@
 
     // 统一项目徽章
     const activePid = state.activeProjectId || state.l1?.project_id || state.l2?.project_id || state.l3?.project_id || "";
-    const activeLink = (status?.links || []).find((x) => x.project_id === activePid);
+    const activeLink = (status?.links || []).find((x) => x.project_id === activePid) || null;
+    const activeLive = (state.liveStatus && state.liveStatus.project_id === activePid) ? state.liveStatus : null;
     const projPill = $("studio-active-project");
     if (activePid) {
-      projPill.textContent = activeLink?.project_name || activePid;
+      const displayLabel = activeLink?.project_name || activePid;
+      projPill.textContent = displayLabel;
+      projPill.title = `点击切换项目（当前：${displayLabel}）`;
       projPill.classList.remove("hidden");
     } else {
       projPill.classList.add("hidden");
     }
 
-    // L1 徽章
-    const l1 = state.l1;
-    if (l1 && l1.project_id) {
-      $("l1-status-badge").textContent = STAGE_SHORT[l1.stage] || "进行中";
-    } else if (status?.deliberation?.count > 0) {
-      const first = status.deliberation.projects[0];
-      $("l1-status-badge").textContent = STAGE_SHORT[first.stage] || "进行中";
-    } else {
-      $("l1-status-badge").textContent = "新建项目";
-    }
-
-    // L2 徽章
-    const l2 = state.l2;
-    if (l2 && l2.project_id) {
-      const gateStr = l2.pending_gates > 0 ? ` · ${l2.pending_gates} 待确认` : "";
-      $("l2-status-badge").textContent = `${l2.progress_cp ?? 0}%${gateStr}`;
-      const l2Link = activeLink || (status?.links || []).find((x) => x.project_id === l2.project_id) || { project_id: l2.project_id, l2_state: l2.project_state };
-      const l2Truth = truthForLink(l2Link);
-      $("l2-status-badge").title = projectStateLabel(l2.project_state || l2Link.l2_state || "", l2Truth.truth);
-    } else if (status?.orchestrator?.count > 0) {
-      const first = status.orchestrator.projects[0];
-      const firstLink = (status?.links || []).find((x) => x.project_id === first.project_id);
-      const firstTruth = truthForLink(firstLink || { project_id: first.project_id, l2_state: first.project_state });
-      $("l2-status-badge").textContent = projectStateLabel(first.project_state, firstTruth.truth);
-      $("l2-status-badge").title = firstTruth.truth === "real" ? "验收真实性：真实验收" : `验收真实性：${firstTruth.truthLabel}`;
-    } else {
-      $("l2-status-badge").textContent = "等待定稿";
-      $("l2-status-badge").title = "";
-    }
-
-    // L3 徽章
-    const l3 = state.l3;
-    const execInfo = status?.execution;
-    const l3MatchesActive = Boolean(l3 && (!activePid || !l3.project_id || l3.project_id === activePid));
-    const execProjectIds = Array.isArray(execInfo?.projects) ? execInfo.projects.map((p) => p?.project_id).filter(Boolean) : null;
-    const activeKnownNotInL3 = Boolean(
-      activePid &&
-        execProjectIds !== null &&
-        !execProjectIds.includes(activePid) &&
-        !(state.liveStatus && state.liveStatus.project_id === activePid)
-    );
-    if (l3MatchesActive && typeof l3.total === "number" && l3.total > 0) {
-      $("l3-status-badge").textContent = `${l3.approved}/${l3.total} 通过`;
-    } else if (execInfo?.connected) {
-      if (activeKnownNotInL3) {
-        $("l3-status-badge").textContent = "待排程派发";
+    // L1 策划徽章（严格绑定 activePid）
+    const l1Badge = $("l1-status-badge");
+    if (activePid) {
+      const l1Stage = (state.l1 && state.l1.project_id === activePid)
+        ? state.l1.stage
+        : (activeLink?.l1_stage || "");
+      if (l1Stage) {
+        l1Badge.textContent = STAGE_SHORT[l1Stage] || "进行中";
       } else {
-        $("l3-status-badge").textContent = execInfo.count > 0 ? `${execInfo.count} 项目就绪` : "已连接";
+        l1Badge.textContent = "无策划档";
       }
     } else {
-      $("l3-status-badge").textContent = "未连接";
+      l1Badge.textContent = "新建项目";
+    }
+
+    // L2 制作徽章（严格绑定 activePid，并与 L3 组进度对齐）
+    const l2Badge = $("l2-status-badge");
+    if (activePid) {
+      const hasL2 = Boolean(activeLink?.in_l2 || activeLink?.l2_state || (state.l2 && state.l2.project_id === activePid));
+      if (!hasL2) {
+        l2Badge.textContent = "未送入";
+        l2Badge.title = "该项目尚未送入制作排程";
+      } else {
+        const l2Matches = Boolean(state.l2 && state.l2.project_id === activePid);
+        const l2State = (l2Matches && state.l2.project_state) || activeLink?.l2_state || "";
+        const l2PendingGates = l2Matches ? Number(state.l2.pending_gates || 0) : 0;
+        const l2ProgressCp = l2Matches && typeof state.l2.progress_cp === "number"
+          ? state.l2.progress_cp
+          : Number(activeLink?.l2_progress_cp ?? 0);
+        const gateStr = l2PendingGates > 0 ? ` · ${l2PendingGates} 待确认` : "";
+        const l2TotalG = Number(activeLive?.total_groups ?? activeLink?.l3_total_groups ?? 0);
+        const l2MergedG = Number(activeLive?.merged_groups ?? activeLink?.l3_merged_groups ?? 0);
+        const hasL3Groups = Boolean((activeLive && l2TotalG > 0) || (activeLink?.l3_present && l2TotalG > 0));
+        if (hasL3Groups) {
+          l2Badge.textContent = `${l2MergedG}/${l2TotalG} 组${gateStr}`;
+        } else if (Math.round(l2ProgressCp) === 0 && l2State && ["AWAITING_TECH_CONFIRM", "AWAITING_RELEASE", "PAUSED", "BLOCKED", "QA_FAILED"].includes(l2State)) {
+          l2Badge.textContent = `${projectStateLabel(l2State)}${gateStr}`;
+        } else {
+          l2Badge.textContent = `${Math.round(l2ProgressCp)}%${gateStr}`;
+        }
+        const l2Link = activeLink || { project_id: activePid, l2_state: l2State };
+        const l2Truth = truthForLink(l2Link);
+        l2Badge.title = projectStateLabel(l2State || l2Link.l2_state || "", l2Truth.truth);
+      }
+    } else {
+      l2Badge.textContent = "等待定稿";
+      l2Badge.title = "";
+    }
+
+    // L3 执行徽章（严格绑定 activePid，绝不显示全局项目数）
+    const l3 = state.l3;
+    const l3Badge = $("l3-status-badge");
+    const execInfo = status?.execution;
+    const execProjectIds = Array.isArray(execInfo?.projects)
+      ? execInfo.projects.map((p) => (typeof p === "string" ? p : p?.project_id)).filter(Boolean)
+      : null;
+    if (!execInfo?.connected) {
+      l3Badge.textContent = "未连接";
+    } else if (activePid) {
+      const ls = activeLive;
+      const l3MatchesActive = Boolean(l3 && l3.project_id === activePid);
+      const inL3 = Boolean(ls || activeLink?.l3_present || activeLink?.in_l3 || (execProjectIds && execProjectIds.includes(activePid)));
+      if (!inL3) {
+        l3Badge.textContent = "待派发";
+      } else {
+        const totalG = Number(ls?.total_groups ?? activeLink?.l3_total_groups ?? 0);
+        const mergedG = Number(ls?.merged_groups ?? activeLink?.l3_merged_groups ?? 0);
+        const totalT = Number(ls?.total_tasks ?? activeLink?.l3_total_tasks ?? (l3MatchesActive ? l3?.total : 0) ?? 0);
+        const approvedT = Number(ls?.approved_tasks ?? activeLink?.l3_approved_tasks ?? (l3MatchesActive ? l3?.approved : 0) ?? 0);
+        const l3State = String(ls?.project_state ?? ls?.l3_state ?? activeLink?.l3_state ?? "").toUpperCase();
+        if (l3State === "RELEASED") {
+          l3Badge.textContent = "已发布";
+        } else if (totalG > 0) {
+          l3Badge.textContent = `${mergedG}/${totalG} 组`;
+        } else if (totalT > 0) {
+          l3Badge.textContent = `${approvedT}/${totalT} 通过`;
+        } else {
+          l3Badge.textContent = "已就绪";
+        }
+      }
+    } else {
+      l3Badge.textContent = "待选择";
     }
 
     // L1 -> L2 桥接按钮
@@ -1108,14 +1153,41 @@
       平台有效模式：<strong>${esc(modes.overallLabel)}</strong> · L1 策划 ${esc(modes.layers.deliberation.label)} · L2 编排 ${esc(modes.layers.orchestrator.label)} · L3 执行 ${esc(modes.layers.execution.label)}
     </div>`;
 
+    const activePid = state.activeProjectId || state.l1?.project_id || state.l2?.project_id || state.l3?.project_id || "";
+    const execInfo = state.studioStatus?.execution;
+    const execProjectIds = Array.isArray(execInfo?.projects)
+      ? execInfo.projects.map((p) => (typeof p === "string" ? p : p?.project_id)).filter(Boolean)
+      : [];
+
     listEl.innerHTML = modeLineHtml + links
       .map((item) => {
+        const isActive = item.project_id === activePid;
         const truth = truthForLink(item);
         const l2StateLabel = item.l2_state ? projectStateLabel(item.l2_state, truth.truth) : "";
-        const l1Text = item.l1_stage ? `策划：${STAGE_SHORT[item.l1_stage] || "进行中"}` : "策划：—";
+        const l1Text = item.l1_stage
+          ? `策划：${STAGE_SHORT[item.l1_stage] || "进行中"}`
+          : (item.in_l1 === false ? "策划：无策划档" : "策划：—");
         const l2Text = item.l2_state
-          ? `制作：${l2StateLabel} (${item.l2_progress_cp}%)`
-          : "制作：未开始";
+          ? `排程：${l2StateLabel}${typeof item.l2_progress_cp === "number" ? ` (${Math.round(item.l2_progress_cp)}%)` : ""}`
+          : (item.in_l2 === false ? "排程：未送入" : "排程：未开始");
+        const itemInL3 = Boolean(item.l3_present || item.in_l3 || execProjectIds.includes(item.project_id));
+        const itemL3TotalG = Number(item.l3_total_groups ?? 0);
+        const itemL3MergedG = Number(item.l3_merged_groups ?? 0);
+        const itemL3TotalT = Number(item.l3_total_tasks ?? 0);
+        const itemL3ApprovedT = Number(item.l3_approved_tasks ?? 0);
+        const itemL3State = String(item.l3_state || "").toUpperCase();
+        const l3Text = !itemInL3
+          ? "执行：待派发"
+          : itemL3State === "RELEASED"
+            ? "执行：已发布"
+            : itemL3TotalG > 0
+              ? `执行：${itemL3MergedG}/${itemL3TotalG} 组`
+              : itemL3TotalT > 0
+                ? `执行：${itemL3ApprovedT}/${itemL3TotalT} 通过`
+                : "执行：已就绪";
+        const unifiedProg = item.unified_progress_label
+          ? `<span class="link-unified-prog">${esc(item.unified_progress_label)}</span>`
+          : (typeof item.unified_progress_pct === "number" ? `<span class="link-unified-prog">${Math.round(item.unified_progress_pct)}%</span>` : "");
         const canPush = item.l1_has_frozen_bundle && item.l1_frozen_dir;
         const pushLabel = item.l2_state
           ? item.l1_version !== item.l2_version
@@ -1145,29 +1217,50 @@
             ? `<div class="link-verification" style="font-size:11px; color:var(--text-muted);">尚未读取到终检报告</div>`
             : "";
         return `
-          <div class="link-row">
-            <div class="link-row-top">
-              <div><span class="link-title">${esc(item.project_name)}</span></div>
+          <div class="link-row${isActive ? " is-active" : ""}" data-project-row="${esc(item.project_id)}">
+            <div class="link-row-top link-row-switch" role="button" tabindex="0" data-switch-project="${esc(item.project_id)}" title="点击切换到此项目（保持当前页面）">
+              <div><span class="link-title">${isActive ? "● " : ""}${esc(item.project_name || item.project_id)}</span></div>
               <div style="display:flex; align-items:center; gap:6px;">
                 ${warningTag}
                 <span class="sync-tag ${esc(item.sync_status)}">${esc(SYNC_LABEL[item.sync_status] || "进行中")}</span>
               </div>
             </div>
-            <div class="link-meta">
+            <div class="link-row-layers">
               <span>${esc(l1Text)}</span>
+              <span>·</span>
               <span>${esc(l2Text)}</span>
+              <span>·</span>
+              <span>${esc(l3Text)}</span>
+              ${unifiedProg}
             </div>
             ${verifyLine}
             <div class="link-actions">
               ${item.l1_stage ? `<button class="studio-btn btn-xs" data-open-l1="${esc(item.project_id)}">策划构思</button>` : ""}
               ${canPush ? `<button class="studio-btn btn-xs gold-outline" data-push-l2="${esc(item.project_id)}" data-push-dir="${esc(item.l1_frozen_dir)}">${pushLabel}</button>` : ""}
               ${item.l2_state ? `<button class="studio-btn btn-xs" data-open-l2="${esc(item.project_id)}">制作排程</button>` : ""}
-              ${item.l2_state ? `<button class="studio-btn btn-xs" data-open-l3="${esc(item.project_id)}">产出验收</button>` : ""}
+              ${(item.l2_state || itemInL3) ? `<button class="studio-btn btn-xs" data-open-l3="${esc(item.project_id)}">执行产出</button>` : ""}
             </div>
           </div>`;
       })
       .join("");
 
+    listEl.querySelectorAll("[data-switch-project]").forEach((rowHead) => {
+      const pick = () => {
+        const pid = rowHead.dataset.switchProject;
+        if (!pid) return;
+        setActiveProject(pid, { sourceLayer: "studio", broadcast: true, persist: true });
+        setLinksOpen(false);
+      };
+      rowHead.onclick = pick;
+      if (rowHead.addEventListener) {
+        rowHead.addEventListener("keydown", (ev) => {
+          if (ev.key === "Enter" || ev.key === " ") {
+            ev.preventDefault();
+            pick();
+          }
+        });
+      }
+    });
     listEl.querySelectorAll("[data-open-l1]").forEach((btn) => {
       btn.onclick = () => {
         setLinksOpen(false);
@@ -1231,6 +1324,8 @@
     state.linksOpen = Boolean(open);
     $("links-popover").classList.toggle("hidden", !state.linksOpen);
     $("btn-links-toggle").setAttribute("aria-expanded", String(state.linksOpen));
+    const pill = $("studio-active-project");
+    if (pill) pill.setAttribute("aria-expanded", String(state.linksOpen));
     if (state.linksOpen) {
       refreshStudioStatus();
       loadLinkEvidenceForLinks();
@@ -2534,11 +2629,23 @@
       await pushProjectToOrchestrator(pid, btn.dataset.pushDir || "", { autoStart: true });
     });
 
+    $("studio-active-project").addEventListener("click", (e) => {
+      e.stopPropagation();
+      setLinksOpen(!state.linksOpen);
+    });
     $("btn-links-toggle").addEventListener("click", (e) => {
       e.stopPropagation();
       setLinksOpen(!state.linksOpen);
     });
     $("btn-links-refresh").addEventListener("click", () => refreshStudioStatus());
+    const popNewBtn = $("btn-popover-new-project");
+    if (popNewBtn) {
+      popNewBtn.addEventListener("click", () => {
+        setLinksOpen(false);
+        switchLayer("deliberation");
+        postToFrame("frame-deliberation", { type: "studio:new-project" });
+      });
+    }
 
     $("btn-studio-models").addEventListener("click", () => {
       if (state.activeOverlay === "models") {
@@ -2559,7 +2666,8 @@
     document.addEventListener("click", (e) => {
       if (!state.linksOpen) return;
       const wrap = document.querySelector(".links-wrap");
-      if (wrap && !wrap.contains(e.target)) setLinksOpen(false);
+      const pill = $("studio-active-project");
+      if (wrap && !wrap.contains(e.target) && !(pill && pill.contains(e.target))) setLinksOpen(false);
     });
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
@@ -2671,6 +2779,13 @@
           msg.submitted ? "修改需求已同步回策划方案，请确认新版定稿" : "修改需求已转入策划构思页",
           "ok"
         );
+      } else if (msg.type === "studio:l2-started-execution") {
+        const pid = String(msg.project_id || state.activeProjectId || "").trim();
+        if (pid && msg.job_id) {
+          startStudioJobPoller(pid, String(msg.job_id), String(msg.label || "并行推进"));
+        }
+        postToFrame("frame-execution", { type: "studio:refresh-execution" });
+        void pollActiveProjectLive();
       } else if (msg.type === "studio:switch-layer") {
         switchLayer(msg.layer, { projectId: msg.project_id || null });
       } else if (msg.type === "studio:open-models") {
@@ -2737,11 +2852,19 @@
       });
     }
 
-    // 2) L2 关键关口（G1 选技术栈 / G4 封版）
+    // 2) L2 关键关口（G1 选技术栈 / G4 封版 / 其他待确认抽检或决策项）
     if (link?.l2_state === "AWAITING_TECH_CONFIRM") {
       items.push({ kind: "l2_gate", id: `gate:G1:${pid}`, priority: 2, gate: "G1", title: "请确认游戏技术栈（HTML5 Web / Godot 4）" });
     } else if (link?.l2_state === "AWAITING_RELEASE") {
       items.push({ kind: "l2_gate", id: `gate:G4:${pid}`, priority: 2, gate: "G4", title: "终检已就绪，请确认是否封版发布" });
+    } else if (Number(link?.l2_pending_gates || 0) > 0) {
+      items.push({
+        kind: "l2_gate",
+        id: `gate:G2:${pid}:${link.l2_pending_gates}`,
+        priority: 2,
+        gate: "G2",
+        title: `制作排程有 ${link.l2_pending_gates} 项待确认/抽检放行，放行后即可解锁下一波`,
+      });
     }
 
     // 3) L3 组级人工裁决（pending_review）
@@ -2903,18 +3026,40 @@
     strip.className = `studio-live-strip ${stripCls}`;
     const nextRun = ls?.next_runnable || null;
     const runnableGroups = Array.isArray(ls?.runnable_groups) ? ls.runnable_groups : [];
+    const needsL2WaveUnlock = Boolean(
+      !isWorking &&
+      totalGroups > 0 &&
+      mergedGroups > 0 &&
+      mergedGroups < totalGroups &&
+      runnableGroups.length === 0 &&
+      !nextRun &&
+      items.length === 0 &&
+      ls?.integration?.state !== "RELEASED" &&
+      link?.l2_state === "RUNNING"
+    );
+    if (needsL2WaveUnlock) {
+      pillCls = "idle";
+      pillText = `◎ 已合流 ${mergedGroups}/${totalGroups} 组，待同步解锁下一波任务`;
+    }
     const progressLabel = totalGroups > 0
       ? `已完成 ${mergedGroups} / ${totalGroups} 组（${pct}%）${totalTasks ? ` · 任务 ${approvedTasks}/${totalTasks}` : ""}`
       : `核心进度 ${pct}%`;
 
     const isWaveBusy = state.attentionBusy && state.attentionBusyAction === "run-wave";
     const isNextBusy = state.attentionBusy && state.attentionBusyAction === "run-next";
+    const isUnlockBusy = state.attentionBusy && state.attentionBusyAction === "sync-next-wave";
+    const remainingGroups = Math.max(0, totalGroups - mergedGroups);
+    const isContinuousActive = Boolean(state.continuousRunPid && state.continuousRunPid === pid);
     const runActionHtml = !isWorking
       ? runnableGroups.length >= 2
-        ? `<button type="button" class="studio-btn ${isWaveBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>${isWaveBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动并行波次…` : `⚡ 并行推进 ${Math.min(4, runnableGroups.length)} 组`}</button>`
+        ? `<button type="button" class="sls-cta-run ${isWaveBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>${isWaveBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动自动制作…` : `▶ 持续自动制作（并行 ${Math.min(4, runnableGroups.length)} 组 · 遇中断自动停）`}</button>`
         : nextRun
-        ? `<button type="button" class="studio-btn ${isNextBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-next" data-group="${esc(nextRun.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isNextBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在推进…` : `▶ 运行下一组：${esc(nextRun.title.slice(0, 14))}`}</button>`
+        ? `<button type="button" class="sls-cta-run ${isNextBusy ? "is-busy-btn" : ""}" data-studio-live-act="run-next" data-group="${esc(nextRun.group_id)}" ${state.attentionBusy ? "disabled" : ""}>${isNextBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在启动自动制作…` : `▶ 持续自动制作：${esc(nextRun.title.slice(0, 14))}（遇中断自动停）`}</button>`
+        : needsL2WaveUnlock
+        ? `<button type="button" class="sls-cta-run ${isUnlockBusy ? "is-busy-btn" : ""}" data-studio-live-act="sync-next-wave" ${state.attentionBusy ? "disabled" : ""}>${isUnlockBusy ? `<span class="sls-btn-spinner" aria-hidden="true"></span>正在解锁并继续…` : `▶ 解锁并继续自动制作（剩 ${remainingGroups} 组）`}</button>`
         : ""
+      : isContinuousActive
+      ? `<button type="button" class="sls-cta-stop" data-studio-live-act="stop-continuous" title="本波完成后停下，不再自动启动下一波">⏸ 跑完本波停下</button>`
       : "";
 
     strip.innerHTML = `
@@ -3093,6 +3238,86 @@
     return detail || codeLabel || "后台执行任务失败，请查看执行层详情";
   }
 
+  async function syncL2AndUnlockNextWave(pid, { quiet = false } = {}) {
+    if (!pid) return null;
+    if (state.attentionBusy && state.attentionBusyAction === "sync-next-wave") return null;
+    const prevBusy = state.attentionBusy;
+    if (!quiet) {
+      state.attentionBusy = true;
+      state.attentionBusyAction = "sync-next-wave";
+      state.optimisticBusy = { group_id: "", label: "正在同步合流回执并解锁下一波…", startedAt: Date.now() };
+      renderStudioLiveStrip();
+    }
+    try {
+      const submitResp = await fetch(`/orchestrator/api/projects/${encodeURIComponent(pid)}/control-jobs/step`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const submitData = await submitResp.json().catch(() => ({}));
+      if (!submitResp.ok) {
+        if (!quiet) toast(submitData.message || `同步失败 (${submitResp.status})`, "err");
+        return null;
+      }
+      let result = submitData?.result || null;
+      const jobId = submitData?.job_id;
+      if (jobId && !["SUCCEEDED", "FAILED"].includes(String(submitData?.status || "").toUpperCase())) {
+        for (let i = 0; i < 60; i += 1) {
+          await new Promise((r) => setTimeout(r, 800));
+          const jr = await fetch(`/orchestrator/api/projects/${encodeURIComponent(pid)}/control-jobs/${encodeURIComponent(jobId)}`);
+          if (!jr.ok) break;
+          const jd = await jr.json().catch(() => ({}));
+          const st = String(jd?.status || "").toUpperCase();
+          if (st === "SUCCEEDED") {
+            result = jd?.result || {};
+            break;
+          }
+          if (st === "FAILED") {
+            if (!quiet) toast(`同步解锁失败：${jd?.error || "未知错误"}`, "err");
+            return null;
+          }
+        }
+      }
+      const disp = result?.dispatched || {};
+      const dispGroups = Array.isArray(disp.dispatched_groups) ? disp.dispatched_groups : [];
+      const activated = Array.isArray(result?.settled?.activated_groups) ? result.settled.activated_groups : [];
+      const settleErrors = Array.isArray(result?.settled?.errors) ? result.settled.errors : [];
+      const pendingSpot = Array.isArray(result?.settled?.pending_spot_check) ? result.settled.pending_spot_check : [];
+      if (settleErrors.length > 0) {
+        const firstErr = settleErrors[0];
+        toast(`同步结算 ${firstErr?.group_id || ""} 失败：${firstErr?.error || "未知错误"}`, "err");
+      } else if (pendingSpot.length > 0) {
+        toast(`执行组 ${pendingSpot.join("、")} 在制作排程存在待人工放行项，请前往「02 制作排程 → 待你确认」放行。`, "warn");
+      } else if (disp.scenario_approval_required) {
+        toast("已解锁下一波，请前往「02 制作排程」审批新增验收场景后继续。", "warn");
+      } else if (dispGroups.length > 0) {
+        toast(`已解锁并派发下一波：${dispGroups.join("、")}，可直接点击继续推进！`, "ok");
+      } else if (!quiet) {
+        if (activated.length > 0) {
+          toast(`已激活 ${activated.join("、")}，暂无更多可立即派发组（请查看排程依赖）。`, "ok");
+        } else if (disp.reason) {
+          toast(disp.reason, "warn");
+        } else {
+          toast("已完成同步检查。", "ok");
+        }
+      }
+      return result;
+    } catch (err) {
+      if (!quiet) toast(err?.message || "同步解锁失败", "err");
+      return null;
+    } finally {
+      if (!quiet) {
+        state.optimisticBusy = null;
+        state.attentionBusy = prevBusy;
+        state.attentionBusyAction = "";
+      }
+      postToFrame("frame-execution", { type: "studio:refresh-execution" });
+      postToFrame("frame-orchestrator", { type: "studio:shown" });
+      await refreshStudioStatus();
+      await pollActiveProjectLive();
+    }
+  }
+
   function startStudioJobPoller(pid, jobId, label = "后台执行") {
     if (!pid || !jobId) return;
     cancelStudioJobPoller();
@@ -3121,6 +3346,7 @@
           if (mySeq !== _studioJobPollSeq || resolveLiveProjectId() !== pid) return;
           if (job?.status === "failed") {
             cancelStudioJobPoller();
+            if (state.continuousRunPid === pid) state.continuousRunPid = "";
             toast(`${label}失败：${formatStudioJobError(job)}`, "err");
             postToFrame("frame-execution", { type: "studio:refresh-execution" });
             void pollActiveProjectLive();
@@ -3132,8 +3358,41 @@
             if (note) {
               toast(`${label}完成：${note}`, "ok");
             }
-            postToFrame("frame-execution", { type: "studio:refresh-execution" });
-            void pollActiveProjectLive();
+            // L3 组/波次完成后，自动触发 L2 同步接收回执并解锁下一波；若无中断且持续模式开启则默认自动续跑！
+            void (async () => {
+              const stepRes = await syncL2AndUnlockNextWave(pid, { quiet: true });
+              if (resolveLiveProjectId() !== pid) return;
+              const nextBundle = buildAttentionBundle();
+              if (nextBundle.items.length > 0) {
+                state.continuousRunPid = "";
+                renderStudioLiveStrip();
+                return;
+              }
+              const lsNow = state.liveStatus && state.liveStatus.project_id === pid ? state.liveStatus : null;
+              const totG = Number(lsNow?.total_groups || 0);
+              const mrgG = Number(lsNow?.merged_groups || 0);
+              if (totG > 0 && mrgG >= totG) {
+                state.continuousRunPid = "";
+                toast("🎉 全部制作组已合流完成！可前往检查试玩或终检封版。", "ok");
+                renderStudioLiveStrip();
+                return;
+              }
+              const settleErrs = Array.isArray(stepRes?.settled?.errors) ? stepRes.settled.errors : [];
+              if (settleErrs.length > 0 || stepRes?.dispatched?.scenario_approval_required) {
+                state.continuousRunPid = "";
+                renderStudioLiveStrip();
+                return;
+              }
+              const nextRunnable = Array.isArray(lsNow?.runnable_groups) ? lsNow.runnable_groups : [];
+              const nowBusy = Boolean(lsNow?.busy) || _hasActiveAutoruns(lsNow?.active_autoruns);
+              if (state.continuousRunPid === pid && !nowBusy && nextRunnable.length > 0) {
+                if (nextRunnable.length >= 2) {
+                  void handleStudioLiveAction("run-wave", "", "");
+                } else {
+                  void handleStudioLiveAction("run-next", nextRunnable[0].group_id || "", "");
+                }
+              }
+            })();
             return;
           }
         }
@@ -3255,7 +3514,37 @@
       openModelsPanel({ refresh: false });
       return;
     }
+    if (action === "stop-continuous") {
+      state.continuousRunPid = "";
+      toast("已设为本波完成后暂停，不再自动启动下一波。", "ok");
+      renderStudioLiveStrip();
+      return;
+    }
+    if (action === "sync-next-wave") {
+      state.continuousRunPid = pid;
+      const stepRes = await syncL2AndUnlockNextWave(pid, { quiet: false });
+      const nextBundle = buildAttentionBundle();
+      const lsNow = state.liveStatus && state.liveStatus.project_id === pid ? state.liveStatus : null;
+      const nextRunnable = Array.isArray(lsNow?.runnable_groups) ? lsNow.runnable_groups : [];
+      const nowBusy = Boolean(lsNow?.busy) || _hasActiveAutoruns(lsNow?.active_autoruns);
+      if (
+        state.continuousRunPid === pid &&
+        nextBundle.items.length === 0 &&
+        !(stepRes?.settled?.errors?.length) &&
+        !stepRes?.dispatched?.scenario_approval_required &&
+        !nowBusy &&
+        nextRunnable.length > 0
+      ) {
+        if (nextRunnable.length >= 2) {
+          void handleStudioLiveAction("run-wave", "", "");
+        } else {
+          void handleStudioLiveAction("run-next", nextRunnable[0].group_id || "", "");
+        }
+      }
+      return;
+    }
     if (action === "run-wave" || action === "run-next") {
+      state.continuousRunPid = pid;
       const modes = resolveEffectiveModes(state.studioStatus);
       const activeLink = (state.studioStatus?.links || []).find((x) => x && x.project_id === pid) || null;
       if (activeLink?.l2_state === "AWAITING_TECH_CONFIRM") {

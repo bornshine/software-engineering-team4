@@ -240,9 +240,17 @@ PRODUCE_RULES = (
     "推进 inputs 与 inject_event（EVT_*）；初始值取契约/声明默认值，业务规则"
     "由声明 transitions 数据驱动，不在运行时重写 SYS 分支、不改声明本身。"
     "规则求值必须 import 平台共享规则运行时 game/src/platform/rule_runtime.mjs "
-    "（如 `import { createRuntime } from '../platform/rule_runtime.mjs'`，"
+    "（如 `import { createRuntime, canonInput } from '../platform/rule_runtime.mjs'`，"
     "main.js 用 `./platform/rule_runtime.mjs`）：createRuntime(spec) 后 "
-    "init(overrideState) 与 step(state, action, dtMs = 0) 执行 transitions；"
+    "init(overrideState)、step(state, action, dtMs = 0)、tick(state, dtMs) 与 "
+    "stepFrame(state, actions, dtMs = 0) 执行 transitions/tick_rules；"
+    "严格遵守 rule_runtime.mjs 真实 API 契约："
+    "(a) canonInput(str) 只接受字符串输入 ID（严禁传 action 对象，否则变 \"[object Object]\"），"
+    "rt.step() 内部已自动对 action.input 调用 canonInput；"
+    "(b) step/tick/stepFrame 返回值固定为 { state, emitted, diagnostics, dt_ms }，"
+    "事件数组字段名是 emitted（不是 events/emitted_events）；"
+    "(c) 实时时间推进（tick_rules/on_tick）必须调用 rt.tick(state, dtMs) 或 "
+    "rt.stepFrame(state, actions, dtMs)（rt.step 仅执行单动作 on_input/on_event，不跑 tick_rules）。"
     "禁止在联调代码里手写 when_state 算子匹配器（eq/ne/lt/lte/gt/gte/in/mode/clamp）"
     "或另一套顺序求值。game/src/platform/ 是平台受管只读文件，禁止产出/修改/删除。"
     + _plugin_media_guidance("html5-web")
@@ -670,7 +678,14 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "数据，浏览器与集成测试共用同一核心；顶层访问 document/window/"
             "canvas 前加 typeof 守卫，Node import 全部产物不崩。规则求值必须 "
             "import 平台共享规则运行时 game/src/platform/rule_runtime.mjs"
-            "（createRuntime(spec) 后 init/step(state, action, dtMs = 0)），"
+            "（createRuntime(spec) 后 init/step/tick/stepFrame）："
+            "严格遵守 rule_runtime.mjs 真实 API 契约——"
+            "(a) canonInput(str) 只接受字符串输入 ID（严禁传 action 对象，否则变 \"[object Object]\"），"
+            "rt.step() 内部已自动规范化 action.input；"
+            "(b) step/tick/stepFrame 返回值固定为 { state, emitted, diagnostics, dt_ms }，"
+            "读取事件必须读 result.emitted（不是 events/emitted_events）；"
+            "(c) 实时时间推进（tick_rules/on_tick）必须调用 rt.tick(state, dtMs) 或 "
+            "rt.stepFrame(state, actions, dtMs)（rt.step 只处理单动作，不执行 tick_rules）。"
             "禁止手写 when_state 算子匹配器或另一套求值；game/src/platform/ 是"
             "平台受管只读面，禁止产出/修改。"
             + media_guidance
@@ -891,7 +906,7 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
     params = integ_params(session, bundle)
     modules: List[str] = []
     try:
-        modules = [m.gdd_id for m in bundle.gdd_index.modules]
+        modules = list(dict.fromkeys(m.gdd_id for m in bundle.gdd_index.modules))
     except Exception:  # 合成 bundle 形状异常时不阻断，提示仍自洽
         pass
     ctx["acceptance_criteria"] = acceptance_criteria_for(params)
@@ -1071,6 +1086,9 @@ def collect_reference(
                         add(rel)
         write_domain = list(rels)
         add("game/package.json")
+        # 只读平台规则运行时契约原文（非写域，殿后不挤占写域预算），避免生产者臆造
+        # canonInput(actionObj) / result.events / step() 跑 tick 等接口错配。
+        add("game/tools/rule_runtime.gd" if godot else "game/src/platform/rule_runtime.mjs")
         for pattern in _REFERENCE_GLOBS:
             for path in sorted(root.glob(pattern)):
                 if path.is_file():

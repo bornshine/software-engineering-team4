@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -710,24 +711,46 @@ def _parse_output(module: str, output: str, returncode: int, elapsed: float) -> 
     return result
 
 
-def _run_module(module: str, timeout: float) -> ModuleResult:
-    env = os.environ.copy()
+def _build_module_env(
+    tmp_dir: Path | None = None,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build subprocess environment with an isolated empty model pool file.
+
+    Unless ``SE_TEST_KEEP_REAL_POOL=1`` is explicitly set, each test module
+    gets a fresh temp JSON file via ``SE_MODEL_POOL_PATH`` so pool failover /
+    probe calls inside tests can never contaminate the operator's real
+    ``%LOCALAPPDATA%\\se-game-studio\\model_pool.json`` or fall back to legacy
+    ``.deliberation/_model_pool.json``.
+    """
+    env = dict(base_env) if base_env is not None else os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env["PYTHONUNBUFFERED"] = "1"
+    if tmp_dir is not None and env.get("SE_TEST_KEEP_REAL_POOL") != "1":
+        pool_path = tmp_dir / "model_pool.json"
+        if not pool_path.is_file():
+            pool_path.write_text('{"models": []}\n', encoding="utf-8")
+        env["SE_MODEL_POOL_PATH"] = str(pool_path)
+    return env
+
+
+def _run_module(module: str, timeout: float) -> ModuleResult:
     cmd = [sys.executable, "-m", "unittest", f"tests.{module}"]
     start = time.perf_counter()
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(ROOT),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout if timeout and timeout > 0 else None,
-        )
+        with tempfile.TemporaryDirectory(prefix="se_test_pool_") as tmp_dir:
+            env = _build_module_env(Path(tmp_dir))
+            proc = subprocess.run(
+                cmd,
+                cwd=str(ROOT),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout if timeout and timeout > 0 else None,
+            )
         elapsed = time.perf_counter() - start
         return _parse_output(module, proc.stdout or "", proc.returncode, elapsed)
     except subprocess.TimeoutExpired as exc:

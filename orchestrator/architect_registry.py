@@ -290,7 +290,14 @@ class ArchitectModelRegistry:
                     self._spec[key] = raw[key]
             self._spec["adapter"] = self._normalize_adapter(self._spec)
             self._spec["reasoning_effort"] = normalize_reasoning_effort(self._spec.get("reasoning_effort"))
-            self._spec["fallback"] = str(self._spec.get("fallback") or "").strip() or "error"
+            # 历史旧版 _architect_settings.json 可能残留 "fallback": "deterministic"；
+            # 当运行配置已禁止静默回退（fallback != deterministic）时，磁盘旧存档不得将其覆写回 deterministic。
+            cfg_fb = str((self.config.get("dag_architect") or {}).get("fallback") or "error").strip().lower()
+            raw_fb = str(self._spec.get("fallback") or "").strip().lower()
+            if not self.force_mock and cfg_fb != "deterministic" and raw_fb == "deterministic":
+                self._spec["fallback"] = "error"
+            else:
+                self._spec["fallback"] = raw_fb or "error"
             self._spec["mode"] = "mock" if self.force_mock else self._spec["adapter"]
         except Exception as exc:
             logger.warning("Failed to load architect model settings: %s", exc)

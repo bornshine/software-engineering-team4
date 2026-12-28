@@ -386,7 +386,7 @@ def enrich_context(ctx: Dict[str, Any], session: Any, bundle: Any) -> Dict[str, 
     params = integ_params(session, bundle)
     modules: List[str] = []
     try:
-        modules = [m.gdd_id for m in bundle.gdd_index.modules]
+        modules = list(dict.fromkeys(m.gdd_id for m in bundle.gdd_index.modules))
     except Exception:  # 合成 bundle 形状异常时不阻断，提示仍自洽
         pass
     ctx["acceptance_criteria"] = acceptance_criteria_for(params)

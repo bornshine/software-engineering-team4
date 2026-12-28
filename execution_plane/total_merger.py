@@ -404,7 +404,7 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
     def _git(self, project_id: str, spec_version: str) -> GitSandbox:
         return GitSandbox(self.repo_path(project_id, spec_version))
 
-    def _qa_config(self) -> Optional[Dict[str, Any]]:
+    def _qa_config(self, project_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Resolve QA config, refusing any live->mock silent fallback.
 
         Provider failure raises (never falls back to a static/absent config
@@ -416,7 +416,13 @@ class TotalMerger(_TotalMergerGitMixin, _TotalMergerVerifyMixin, _TotalMergerQaF
         """
         if self.qa_config_provider is not None:
             try:
-                config = self.qa_config_provider()
+                if project_id:
+                    try:
+                        config = self.qa_config_provider(project_id)
+                    except TypeError:
+                        config = self.qa_config_provider()
+                else:
+                    config = self.qa_config_provider()
             except IntegrationError:
                 raise
             except Exception as exc:

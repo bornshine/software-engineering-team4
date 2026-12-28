@@ -616,7 +616,7 @@ class _TotalMergerGitMixin:
         groups = [_validate_id(g, "expected_group") for g in expected_groups]
         with self._lock_for(project_id, spec_version):
             plan = self._current_plan(project_id, spec_version)
-            if self.require_published_plan and not _tm().is_mock_qa_config(self._qa_config()) and not plan.get("published_plan"):
+            if self.require_published_plan and not _tm().is_mock_qa_config(self._qa_config(project_id)) and not plan.get("published_plan"):
                 raise IntegrationError(ERR_TOTAL_STATE_CONFLICT, "正式完成范围须由 L2 发布计划确定。")
             planned = set(self._planned_groups(plan))
             if set(groups) != planned or len(groups) != len(planned):
@@ -637,7 +637,7 @@ class _TotalMergerGitMixin:
         # The persisted list only opts into automatic completion. Without
         # an approved optional exemption every planned group must merge.
         plan = self._current_plan(project_id, spec_version)
-        formal = self.require_published_plan and not _tm().is_mock_qa_config(self._qa_config())
+        formal = self.require_published_plan and not _tm().is_mock_qa_config(self._qa_config(project_id))
         if formal and _tm().approved_scenario_files(plan.get("published_plan")) is None:
             blockers["APPROVED_ACCEPTANCE_BASIS_REQUIRED"] = []
             return blockers, [], 0

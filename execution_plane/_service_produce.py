@@ -484,6 +484,46 @@ class _ServiceProduceMixin:
                     ctx["integ_reference"] = _collect_integ_reference(
                         repo, head,
                         engine=getattr(session.tech_profile, "engine_plugin_id", None))
+                    # 返工上下文对齐：若上一版候选项因总合流/L2 QA 被退回，总工程 HEAD
+                    # 仍停留在旧骨架，不含上一版联调代码；把 item["versions"][-1]["files"]
+                    # 的原文叠加进 integ_reference，确保 AI 直接看到 QA 指出的代码行，
+                    # 避免盲修陷入超长 reasoning 死循环。
+                    if item.get("versions"):
+                        prev_ver_files = item["versions"][-1].get("files") or []
+                        blob_store = getattr(self.remote, "blob_store", None)
+                        prev_entries = []
+                        prev_paths = set()
+                        for pf in prev_ver_files:
+                            if not isinstance(pf, dict) or not pf.get("path"):
+                                continue
+                            norm_p = str(pf["path"]).replace("\\", "/").lstrip("./")
+                            try:
+                                raw_b = _svc().artifact_bytes(pf, blob_store=blob_store)
+                                text_val = raw_b.decode("utf-8")
+                            except Exception:
+                                continue
+                            cap = 24000
+                            entry = {
+                                "path": norm_p,
+                                "text_excerpt": text_val[:cap],
+                                "write_domain": True,
+                                "source": "previous_rejected_version",
+                            }
+                            if len(text_val) > cap:
+                                entry["truncated"] = True
+                                entry["text_chars"] = len(text_val)
+                            prev_entries.append(entry)
+                            prev_paths.add(norm_p)
+                        if prev_entries:
+                            kept_head = [
+                                e for e in (ctx["integ_reference"].get("files") or [])
+                                if not (
+                                    isinstance(e, dict)
+                                    and str(e.get("path") or "").replace("\\", "/").lstrip("./") in prev_paths
+                                )
+                            ]
+                            ctx["integ_reference"]["files"] = prev_entries + kept_head
+                            ctx["integ_reference"]["previous_version_overlaid"] = True
                 is_godot_sys = (task.kind == TaskKind.SYS and not is_integ_runtime
                                 and getattr(session.tech_profile, "engine_plugin_id", None) == "godot4-2d")
                 prev_fb = _feedback_list(item.get("feedback"))
@@ -630,6 +670,19 @@ class _ServiceProduceMixin:
                                 "编码验收场景 expect 的状态变化与事件触发，语义方向以场景原文为准）"
                                 "及写域内测试文件。"
                             )
+                        integ_incremental_rework = bool(
+                            is_integ_runtime
+                            and item.get("versions")
+                            and (item.get("claim") or {}).get("strategy") != "rebuild_sys"
+                        )
+                        integ_rework_patch_prompt = (
+                            "【返工增量修补模式】integ_reference 中标有 source=\"previous_rejected_version\" "
+                            "的条目即是你上一版完整提交原文。本轮返工只需在 files 中返回**需要修改或新增的文件**"
+                            "（例如只返回被 QA 点名有缺陷的那 1~2 个文件），未列出的上一版写域文件将由平台自动"
+                            "原样保留合并（如需显式删除旧文件可附加 \"delete_paths\":[\"...\"]），严禁整包重抄"
+                            "未改动文件以免触发输出长度截断。"
+                            if integ_incremental_rework else ""
+                        )
                         result = calls.call(agent,
                             '按游戏需求、技术契约、output_contract、previous_feedback 和验收标准完成该工种任务。只输出 JSON {"files":[{"path":"...",'
                             '"content":"..."}]}。二进制使用 base64 字段替代 content。仅使用授权写域。'
@@ -638,6 +691,7 @@ class _ServiceProduceMixin:
                             '不要写场景验收文件或以模拟证明替代实际产物。'
                             + ("" if is_bootstrap_tech else _svc().contract_acceptance_prompt(ctx))
                             + replay_rules
+                            + integ_rework_patch_prompt
                             # 有验收回放场景时把场景原文显式写进提示并要求逐条自检
                             # （与 ctx["scenarios_readonly"] 同源；无场景为空串，提示不变）。
                             + sys_prompt
@@ -649,6 +703,54 @@ class _ServiceProduceMixin:
                             + ("若覆盖总工程中的现有文件，files 条目必须明确声明从 "
                                "total_write_scope_base_sha256 读取的 base_sha256。"
                                if ctx.get("total_write_scope_base_sha256") else ""), ctx)
+                        # INTEG-RUNTIME 返工自动继承上一版未改动写域文件：允许 AI 只输出需修改的
+                        # 1~2 个文件，避免 8 文件整包重抄撞 max_tokens / 超长 reasoning 超时。
+                        if integ_incremental_rework and isinstance(result, dict):
+                            returned_files = list(result.get("files") or [])
+                            returned_paths = {
+                                str(e.get("path") or "").replace("\\", "/").lstrip("./")
+                                for e in returned_files
+                                if isinstance(e, dict) and isinstance(e.get("path"), str)
+                            }
+                            delete_paths = {
+                                str(p).replace("\\", "/").lstrip("./")
+                                for p in (result.get("delete_paths") or [])
+                                if isinstance(p, str)
+                            }
+                            blob_store = getattr(self.remote, "blob_store", None)
+                            carried = []
+                            for pf in (item["versions"][-1].get("files") or []):
+                                if not isinstance(pf, dict) or not pf.get("path"):
+                                    continue
+                                norm_p = str(pf["path"]).replace("\\", "/").lstrip("./")
+                                if norm_p in returned_paths or norm_p in delete_paths:
+                                    continue
+                                if not is_path_allowed(norm_p, item["write_scope"]):
+                                    continue
+                                try:
+                                    raw_b = _svc().artifact_bytes(pf, blob_store=blob_store)
+                                except Exception:
+                                    continue
+                                try:
+                                    text_val = raw_b.decode("utf-8")
+                                    if "\x00" in text_val:
+                                        raise UnicodeDecodeError("utf-8", raw_b, 0, 1, "nul")
+                                    carried.append({"path": norm_p, "content": text_val})
+                                except UnicodeDecodeError:
+                                    import base64 as _b64
+                                    carried.append({
+                                        "path": norm_p,
+                                        "base64": _b64.b64encode(raw_b).decode("ascii"),
+                                    })
+                                returned_paths.add(norm_p)
+                            if carried:
+                                result = dict(result)
+                                result["files"] = returned_files + carried
+                                logger.info(
+                                    "INTEG-RUNTIME 返工增量合并：AI 返回 %d 个修改文件，自动继承上一版 %d 个未改动文件。",
+                                    len(returned_files),
+                                    len(carried),
+                                )
                         if is_godot_tech:
                             _svc()._add_godot_metadata(result, ctx, session.project_id)
                         if sys_inputs is not None:

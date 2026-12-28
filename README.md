@@ -3,7 +3,7 @@
 > 输入一个游戏想法，经 **策划构思（L1）→ 制作排程与验收控制（L2）→ 独立执行与合流（L3）** 三层多智能体协作，自动产出一个**人能直接上手游玩、通过真实引擎入口验收**的 **HTML5 / Godot 4** 游戏。
 
 [![Tag](https://img.shields.io/badge/release-1.0.0-brightgreen)](https://github.com/bornshine/software-engineering-team4/releases/tag/1.0.0)
-[![L0 Gate](https://img.shields.io/badge/L0%20gate-148%2F148%20PASS-success)](#三常用命令与测试门禁)
+[![L0 Gate](https://img.shields.io/badge/L0%20gate-179%2F179%20PASS-success)](#三常用命令与测试门禁)
 [![UI Standard](https://img.shields.io/badge/UI%20Spec-Quiet%20Card%20Table-d4b475)](docs/ui_design_system.md)
 
 > [!CAUTION]
@@ -16,7 +16,25 @@
 
 ---
 
-## 一、系统怎么用（标准全流程指南）
+## 一、使用教程：系统怎么用（从零到可玩试玩）
+
+> 按下面的顺序一步步操作即可。第一次用建议先跑一遍 **「5 分钟体验路径」**（离线 Mock 模式，零 API Key），熟悉三层界面与操作节奏后，再切真实 API 出可玩成品。
+
+### 快速上手：5 分钟体验路径（Mock 模式）
+
+1. 安装依赖：`pip install -r requirements.txt`（Python 3.11+；仅 HTML5/前端断言需要 Node.js 18+）。
+2. 启动离线 Mock 工作台：
+
+```powershell
+python run_all.py --mock --demo-seed --studio-port 8080 --execution-port 8081
+```
+
+3. 浏览器打开 **`http://127.0.0.1:8080/`**，确认顶栏可以在 `01 策划构思` / `02 制作排程` / `03 执行产出` 之间切换。
+4. 在 `01 策划构思` 的 Step 0 输入游戏想法并选定工期，依次走完 Step 1–5 后冻结，点顶栏 `→` 送入 L2。
+5. 在 `02 制作排程` 的 G1 显式选定技术栈（体验路径选 **HTML5 Web**）→ 批准 G2 → 到 `03 执行产出` 点并行推进，观察实时进度与试玩窗。
+6. 想产出真正的可玩成品：去掉 `--mock`，先做完下面的「第 1 步（强制前置）」，再走同一套流程即可。
+
+> 真实 API 模式启动前的检查清单：模型池已扫描并点过 **「⚡ 测通当前列表」**、主备模型有 `✓ 实测通过`、技术栈已明确选定（HTML5 Web 或 Godot 4）。缺一项系统会门禁拦停，不会带着错误配置硬跑。
 
 ### 第 0 步：准备环境与启动工作台
 
@@ -89,6 +107,19 @@ python run_all.py --mock --demo-seed --studio-port 8080 --execution-port 8081
 
 ---
 
+### 常见问题与排错（FAQ）
+
+- **报 `ERR_MODEL_NOT_CONFIGURED` / 页面提示模型未配置**：到右上角「模型中心」配置并启用至少一个模型，点击「测通当前列表」等它变为 `✓ 实测通过`；确认对应 API 环境变量已设置（如 `OPENAI_API_KEY`、`GEMINI_API_KEY`、`DEEPSEEK_API_KEY`）。只想先看界面就用 `--mock` 模式。
+- **报 `ERR_ENGINE_NOT_SELECTED` / 启动按钮不可点**：没有显式选定技术栈。到 G1 关口点选 **HTML5 Web** 或 **Godot 4** 后再启动（选 Godot 4 需本机有 Godot 4.7.x）。
+- **L2 报 `ERR_ARCH_PLAN_FAILED`**：建图架构师调用全部失败，系统已按规矩不静默回退。先检查模型池并测通多个健康模型（运行期会先探活再切换），再重试建图。
+- **看到 `ERR_DAG_CYCLE` 或重复任务节点**：多因历史 L1 骨架里多个系统共用同一个 `gdd_id` 导致；现已修复（Step2/3 自动归一与合并、Step4 以 `DUPLICATE_GDD_ID` 拦截、L2/L3 按 `gdd_id` 去重、Kahn 校验区分重复 ID 与真环路）。新项目按 Step 4 审计提示处理即可；旧项目可重新跑一次 L1 审计后重新冻结。
+- **模型池配置不对 / 启动后没有自动刷新模型**：模型池 JSON 是机器本地持久化的（Windows 在 `%LOCALAPPDATA%\se-game-studio\model_pool.json`，Linux/macOS 在 `~/.config/se-game-studio/model_pool.json`，可用 `SE_MODEL_POOL_PATH` 覆盖）。启动与打开模型中心不会自动重扫，改动后请手动点「刷新扫描」与「测通当前列表」。
+- **试玩窗打不开或样式/资源缺失**：请统一从 Studio 的 `8080` 入口访问，不要直接打开 `8081`；重启服务后刷新页面即可。测试/调试时建议用临时 `SE_MODEL_POOL_PATH`，不要污染本机模型池。
+- **端口被占用或想换端口**：启动时传 `--studio-port <port> --execution-port <port>` 即可（默认 8080 / 8081）。
+- **重启后之前的项目还在吗**：在。项目状态保存在 `.deliberation/`、`.orchestrator/`、`.execution_plane/` 与 `handoff/` 中，重启服务不会清空。
+
+---
+
 ## 二、核心架构与已实证里程碑
 
 物理拆分为 **2 个共享底座**（`se_contracts/`、`se_llm/`）+ **3 个零跨层导入的独立层**（`deliberation/`、`orchestrator/`、`execution_plane/`）：
@@ -108,6 +139,7 @@ flowchart LR
 | **HTML5 全链路真 API `RELEASED`** | `new-SE@8814cdf` (2026-12-21) | 6/6 组真 API 合流，真实 Edge 点击 `playing→won` 通过 | `release/html5/2026-12-21_xiyou-nverguo_v1.0.0_8814cdf/` |
 | **Godot 4 全链路真 API `RELEASED`（`v3 + XINTEG-STATIC-01`）** | `new-SE@1ff7725` (2026-12-25) | 9/9 组真 API 合流、`XINTEG-STATIC-01` 3 项硬门 `REAL PASS`、Godot 4.7.2 无头 `playing→won` 通过 | `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/` |
 | **并行波次 + 模型池探活 + 跨层实况室 + 极速校验与 SVG MVP 实跑** | `new-SE` (2026-12-28) | 多组并行 `autorun_wave` + 先探活再切模 + 跨层 L2/L3「多 Agent 实况室」+ 启动前置门禁 + 禁用建图静默回退 + 树状切片内聚；全量 L0 门禁 **148/148 PASS（1,431 ran / 0 failures）**；真 API 跑通 `proj-040363` HTML5 SVG 游戏 **31/31 组（53/53 任务，152 SVG + 78 WAV，Edge 无头零报错）** | `.execution_plane/total_integration/proj-040363/v1.0.0/repo/game/` |
+| **三层项目对齐 + DAG 真重规划 + 增量返工 + L1→L2 环路误报根治** | `new-SE` (2026-12-29) | 三层项目清单统一为 `L1∪L2∪L3` 真相源；DAG `force=true` 真重规划、G2/派发后锁定、旧存档禁止回灌 `deterministic`；`control(step)` 自动结算 E8 解锁下一波；`INTEG-RUNTIME` 返工携带被拒原文走增量补丁 + 36,000 字推理护栏/长度截断立即切模；模型池改为机器本地持久化、测试强制临时 `SE_MODEL_POOL_PATH` 隔离；历史重复 `gdd_id` 被 Kahn 误报为环路的根因已根治（Step2/3 归一 + Step4 `DUPLICATE_GDD_ID` 阻断 + L2/L3 按 `gdd_id` 去重）；全量 L0 门禁 **179/179 PASS（1,710 ran / 14 skipped / 0 failures）** + 4 套前端 JS 测试全绿（含 `test_arch_viz_frontend` 641 checks） | `docs/12_28_live_playtest_backlog.md` |
 
 ---
 
@@ -159,7 +191,7 @@ software-engineering-team4/
 ├── release/                            # 真 API 验收成品库
 ├── herme/                              # 5 分钟速览中心
 ├── docs/                               # 契约、UI 设计规范（docs/ui_design_system.md）与实测清单
-└── tests/                              # 148+ Python 单测模块与 4 套 Node 前端测试
+└── tests/                              # 170+ Python 单测模块与 4 套 Node 前端测试
 ```
 
 | 文档 | 说明 |

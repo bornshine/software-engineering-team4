@@ -1372,22 +1372,34 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
             if cd.discipline == "narrative" and cd.req_id.startswith("NAR-COPY-GUIDE"):
                 copy_guide_lines.extend(f"- {ln.strip()}" for ln in cd.deliverable_spec.splitlines() if ln.strip())
 
-        gdd_modules.append(
-            {
-                "gdd_id": sys_node.gdd_id,
-                "title": sys_node.title,
-                "pillar_origin": sys_node.pillar_origin,
-                "priority": sys_node.priority,
-                "focus_tier": sys_node.focus_tier,
-                "anchor_heading": sf.anchor_heading,
-                "entry_trigger": sf.entry_trigger,
-                "core_rules": sf.core_rules,
-                "win_exit": sf.win_exit,
-                "fail_exit": sf.fail_exit,
-                "experience_intent": sf.experience_intent,
-                "acceptance_oracle": sf.acceptance_oracle,
-            }
-        )
+        # 历史骨架若存在多个系统节点共用同一 gdd_id，在 gdd_index 中按 gdd_id 合并为单一模块，
+        # 保留全部规则/出口与验收判据，保证 gdd_index.modules[*].gdd_id 严格唯一。
+        existing_mod = next((m for m in gdd_modules if m.get("gdd_id") == sys_node.gdd_id), None)
+        if existing_mod is not None:
+            for field in ("entry_trigger", "core_rules", "win_exit", "fail_exit", "experience_intent", "acceptance_oracle"):
+                extra = str(getattr(sf, field, "") or "").strip()
+                if extra and extra not in str(existing_mod.get(field) or ""):
+                    prev = str(existing_mod.get(field) or "").strip()
+                    existing_mod[field] = f"{prev}\n\n[{sys_node.title}] {extra}" if prev else extra
+            if sys_node.title and sys_node.title not in str(existing_mod.get("title") or ""):
+                existing_mod["title"] = f"{existing_mod['title']} / {sys_node.title}"
+        else:
+            gdd_modules.append(
+                {
+                    "gdd_id": sys_node.gdd_id,
+                    "title": sys_node.title,
+                    "pillar_origin": sys_node.pillar_origin,
+                    "priority": sys_node.priority,
+                    "focus_tier": sys_node.focus_tier,
+                    "anchor_heading": sf.anchor_heading,
+                    "entry_trigger": sf.entry_trigger,
+                    "core_rules": sf.core_rules,
+                    "win_exit": sf.win_exit,
+                    "fail_exit": sf.fail_exit,
+                    "experience_intent": sf.experience_intent,
+                    "acceptance_oracle": sf.acceptance_oracle,
+                }
+            )
         md_sections.extend(
             [
                 sf.anchor_heading,
