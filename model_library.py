@@ -1899,8 +1899,11 @@ class ModelPoolStore:
         self.auto_discover_allow_non_magpie: bool = bool(allow_non_magpie)
         self._loaded_from_disk = False
         self._load()
-        if auto_discover:
-            self.refresh_local_models(save=False)
+        # The persisted local pool is the operator's source of truth: only run
+        # one discovery scan on a truly fresh install (no saved pool file).
+        # Existing configs are loaded as-is without re-probing every startup.
+        if auto_discover and not self._loaded_from_disk:
+            self.refresh_local_models(save=True)
 
     def _load(self) -> None:
         if self.settings_path is None or not self.settings_path.exists():
@@ -1937,8 +1940,27 @@ class ModelPoolStore:
                         item["origin"] = "discovered" if item.get("provider") == "magpie" else "manual"
                     loaded.append(normalize_pool_entry(item))
                 self.models = loaded
+            saved_discovery = saved.get("last_discovery")
+            if isinstance(saved_discovery, dict):
+                self.last_discovery = saved_discovery
         except Exception as exc:
             logger.warning("Failed to load model pool settings from %s: %s", self.settings_path, exc)
+
+    @staticmethod
+    def _compact_discovery(discovery: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Secret-free lightweight discovery summary persisted with the local pool."""
+        if not isinstance(discovery, dict):
+            return None
+        return {
+            "scanned_at": discovery.get("scanned_at") or "",
+            "sources": list(discovery.get("sources") or []),
+            "clis": list(discovery.get("clis") or []),
+            "env_keys": dict(discovery.get("env_keys") or {}),
+            "custom_endpoints": list(discovery.get("custom_endpoints") or []),
+            "magpie": dict(discovery.get("magpie") or {}),
+            "ollama": dict(discovery.get("ollama") or {}),
+            "lmstudio": dict(discovery.get("lmstudio") or {}),
+        }
 
     def _save(self) -> None:
         if self.settings_path is None:
@@ -1955,6 +1977,7 @@ class ModelPoolStore:
                 "allow_non_magpie": self.auto_discover_allow_non_magpie,
             },
             "models": self.models,
+            "last_discovery": self._compact_discovery(self.last_discovery),
         }
         tmp = self.settings_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -2143,7 +2166,7 @@ class ModelPoolStore:
         with self._lock:
             if not self._loaded_from_disk and self.settings_path and self.settings_path.exists():
                 self._load()
-            if refresh or self.last_discovery is None:
+            if refresh:
                 return self.refresh_local_models(save=False)
             return self._build_snapshot_locked()
 

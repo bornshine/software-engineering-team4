@@ -713,7 +713,8 @@ const MOCK_QA_REPORT = {
   );
   assert.equal(ui.buildModelPoolUrl({ projectId: "proj-1" }), "/api/studio/model-pool?project_id=proj-1");
   assert.ok(studioSrc.includes("project_id=${encodeURIComponent(pid)}"), "模型池 URL 必须对 project_id 做 encodeURIComponent");
-  assert.ok(studioSrc.includes('apiGet(buildModelPoolUrl({ refresh: true, projectId: activePid }))'));
+  assert.ok(studioSrc.includes('apiGet(buildModelPoolUrl({ refresh: false, projectId: activePid }))'));
+  assert.ok(!studioSrc.includes('apiGet(buildModelPoolUrl({ refresh: true, projectId: activePid }))'), "打开模型中心不得自动重扫模型池");
   assert.ok(studioSrc.includes("hydratePoolStateWithLive"));
   assert.ok(studioSrc.includes("project_id: resolveLiveProjectId() || undefined"));
   assert.ok(studioSrc.includes("msg.l3_loaded === false && msg.l3_configured !== false"));

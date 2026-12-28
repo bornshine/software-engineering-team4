@@ -1512,7 +1512,7 @@
     const activePid = resolveLiveProjectId();
     const poolProjectChanged = activePid !== state.poolProjectId;
     if (!state.poolData || refresh || poolProjectChanged) {
-      root.innerHTML = `<div class="panel-inner"><div class="sp-card"><p class="panel-sub">正在实时扫描本机模型网关（Magpie / Ollama / LM Studio）与本地 CLI…</p></div></div>`;
+      root.innerHTML = `<div class="panel-inner"><div class="sp-card"><p class="panel-sub">${refresh ? "正在刷新本机模型网关（Magpie / Ollama / LM Studio）与本地 CLI…" : "正在读取本地模型池配置…"}</p></div></div>`;
       try {
         if (refresh) {
           const data = await apiPost("/api/studio/model-pool/refresh", {
@@ -1524,7 +1524,9 @@
           });
           await hydratePoolStateWithLive(data);
         } else {
-          const data = await apiGet(buildModelPoolUrl({ refresh: true, projectId: activePid }));
+          // Load the persisted local pool as-is; re-scanning/probing only runs
+          // when the operator explicitly clicks refresh/probe.
+          const data = await apiGet(buildModelPoolUrl({ refresh: false, projectId: activePid }));
           hydratePoolState(data);
           state.poolProjectId = activePid;
         }

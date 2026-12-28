@@ -2516,8 +2516,10 @@ class StandaloneExecutionRuntime:
             with state_lock:
                 if pool_failovers_used >= max_pool_failovers:
                     return False
-                pool_path = self.base_dir / ".deliberation" / "_model_pool.json"
-                if not pool_path.is_file():
+                from se_contracts.model_pool import find_model_pool_path
+
+                pool_path = find_model_pool_path(self.base_dir, self.state_root)
+                if pool_path is None or not pool_path.is_file():
                     return False
                 try:
                     from model_library import ModelPoolStore

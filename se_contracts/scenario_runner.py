@@ -23,7 +23,7 @@ from .level2_qa import (
     _update_endpoint_caps,
     extract_upstream_error_message,
 )
-from .model_pool import normalize_model_bare_name
+from .model_pool import find_model_pool_path, normalize_model_bare_name
 from .process_runner import run_configured_command
 from .seam_governance import SEAM_SCENARIO_SCHEMA_VERSION, SeamScenarioSpec
 from .scenario_policy import (
@@ -731,11 +731,7 @@ def _find_scenario_model_pool_path(qa_config: Dict[str, Any]) -> Tuple[Optional[
     if explicit:
         cand = Path(str(explicit))
         return (cand if cand.is_file() else None), True
-    for base in (Path.cwd(), Path(__file__).resolve().parents[1]):
-        cand = base / ".deliberation" / "_model_pool.json"
-        if cand.is_file():
-            return cand, False
-    return None, False
+    return find_model_pool_path(Path.cwd(), Path(__file__).resolve().parents[1]), False
 
 
 def _pool_contains_model_or_cli(pool_path: Path, failed_model: str, qa_config: Dict[str, Any]) -> bool:

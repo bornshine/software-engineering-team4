@@ -30,7 +30,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 from se_contracts.dag import validate_dag_acyclic
 from se_contracts.hashing import stable_json_sha256
 from se_contracts.integ_runtime_contract import TASK_ID as RUNTIME_INTEG_TASK_ID
-from se_contracts.model_pool import normalize_model_bare_name
+from se_contracts.model_pool import find_model_pool_path, normalize_model_bare_name
 from se_contracts.schemas import (
     HandoffBundle,
     OrchestratorError,
@@ -221,11 +221,7 @@ def _target_dev_hours(bundle: HandoffBundle) -> Optional[float]:
 
 
 def _find_model_pool_path() -> Optional[Path]:
-    for base in (Path.cwd(), Path(__file__).resolve().parents[1]):
-        cand = base / ".deliberation" / "_model_pool.json"
-        if cand.is_file():
-            return cand
-    return None
+    return find_model_pool_path(Path.cwd(), Path(__file__).resolve().parents[1])
 
 
 def _split_oversized_modules(

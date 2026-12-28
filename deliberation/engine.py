@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import logging
 import os
 import re
+import shutil
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -13,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from model_library import ModelLibraryStore, ModelPoolStore
 from pydantic import ValidationError
+from se_contracts.model_pool import local_model_pool_path, resolve_model_pool_store_path
 
 from .adapters.base import AdapterRegistry, build_adapter_registry
 from .delta_rfc import apply_tier_a_local_delta, bump_spec_version, compute_deterministic_diff_summary
@@ -140,8 +143,24 @@ class DeliberationEngine:
         self.model_library = ModelLibraryStore(state_root / "_model_library.json")
         # 默认无白名单截断：实时扫描本机全部可用网关（Magpie / Ollama / LM Studio）与本地 CLI。
         mp_cfg = config.get("model_pool") if isinstance(config.get("model_pool"), dict) else {}
+        pool_path = resolve_model_pool_store_path(
+            state_root,
+            self.base_dir,
+            mp_cfg.get("settings_path") or mp_cfg.get("path"),
+        )
+        if pool_path == local_model_pool_path() and not pool_path.is_file():
+            legacy_pool = state_root / "_model_pool.json"
+            if legacy_pool.is_file():
+                try:
+                    pool_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(legacy_pool, pool_path)
+                except OSError as exc:
+                    logging.getLogger(__name__).warning(
+                        "Failed to migrate legacy model pool %s -> %s: %s",
+                        legacy_pool, pool_path, exc,
+                    )
         self.model_pool = ModelPoolStore(
-            state_root / "_model_pool.json",
+            pool_path,
             auto_discover=bool(mp_cfg.get("auto_discover", not force_mock)),
             allow_cli=bool(mp_cfg.get("auto_discover_allow_cli", True)),
             exclude_expensive=bool(mp_cfg.get("exclude_expensive", False)),

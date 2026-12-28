@@ -126,6 +126,8 @@ Godot 用本机引擎无头导入 + 运行主场景 + 终局断言）全部通�
 
 ## 3. 当前状态（2026-12-25）
 
+- **模型池配置改为机器本地持久化（2026-12-29）**：模型池 JSON 默认存放在各用户本机目录（Windows `%LOCALAPPDATA%\se-game-studio\model_pool.json`；Linux/macOS `~/.config/se-game-studio/model_pool.json`），支持 `SE_MODEL_POOL_PATH` 环境变量或 `model_pool.settings_path/path` 配置覆盖；首次启动自动迁移旧 `.deliberation/_model_pool.json`。已有本地配置时，启动与打开模型中心不再自动重扫/重探（仅显式「刷新扫描」「测通当前列表」触发）；`/api/studio/model-pool` 默认读取本地存档。L2 架构师/场景作者与 L3 auto-failover 统一走共享查找函数（本地路径优先、旧路径兜底）。新增 `tests/test_local_model_pool_persistence.py`（8 项），相关后端 213 项 + 4 套前端 JS 测试全绿。
+
 - **全链路鲁棒性大修 + 深审 P0/P1 清零（2026-12-28，基于 `new-SE@6240641`）**：
   - **模型调用层彻底去 Magpie 硬编码**：L1/L2/L3 共享调用层的 reasoning_effort/流式/max_tokens/思考看门狗/熔断/Peer 升级不再只认 `provider == "magpie"`；跨厂商返工不再硬切不存在的 `qwen4-max`；OpenAI 兼容流式发送 `stream_options.include_usage` 并在 400 时自动剔除缓存，缺失 usage 时按文本估算 token 且不再伪造 `$0.01/次`；上游 HTTP 错误体保留首尾真实原因并进入异常/事件 details；Ollama 本地扫描免 Key/45s 冷启动探活、OpenAI `o1/o3/gpt-5` 自动改用 `max_completion_tokens`、Anthropic/Google 原生 base 识别对齐。
   - **Provider 切换与模型配置**：Studio / L1 / L2 / L3 前后端在 provider 切换时自动重置旧 Magpie 默认 `api_base/api_key_env`（用户自定义值保留）；非 Magpie 空 model 明确报配置错误，不再静默套 `gpt-4o-mini`/`auto/glm-5.4`；API Key 不再跨厂商回退 `OPENAI_API_KEY`。
