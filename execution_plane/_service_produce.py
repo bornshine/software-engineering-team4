@@ -11,6 +11,7 @@ import re
 import struct
 import time
 import wave
+import xml.etree.ElementTree as ET
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -313,6 +314,76 @@ def _inspect_wav_telemetry(files, root: Path):
     }
 
 
+_SVG_GRAPHIC_TAGS = frozenset({
+    "path", "rect", "circle", "ellipse", "polygon",
+    "polyline", "line", "text", "g", "image",
+})
+
+
+def _svg_local_tag(tag: str) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _inspect_svg_telemetry(files, root: Path):
+    """Fast 0-token stdlib XML sanity check for materialized .svg files."""
+    svg_entries = [f for f in (files or []) if str(f.get("path") or "").lower().endswith(".svg")]
+    if not svg_entries:
+        return None
+    items = []
+    warnings = []
+    for entry in svg_entries:
+        rel_path = str(entry.get("path") or "")
+        svg_path = root / rel_path
+        info = {
+            "path": rel_path,
+            "valid": False,
+            "bytes": 0,
+            "graphic_elements": 0,
+            "warnings": [],
+        }
+        try:
+            raw = svg_path.read_bytes()
+            info["bytes"] = len(raw)
+            if len(raw) <= 60:
+                info["warnings"].append("svg_too_small")
+            elem = ET.fromstring(raw.decode("utf-8", errors="strict"))
+            if _svg_local_tag(elem.tag) != "svg":
+                info["warnings"].append("root_not_svg")
+            else:
+                graphic_count = sum(
+                    1
+                    for node in elem.iter()
+                    if node is not elem and _svg_local_tag(node.tag) in _SVG_GRAPHIC_TAGS
+                )
+                info["graphic_elements"] = graphic_count
+                if graphic_count < 1:
+                    info["warnings"].append("no_graphic_elements")
+            info["valid"] = not info["warnings"]
+        except (ET.ParseError, UnicodeDecodeError, OSError):
+            info["warnings"].append("invalid_svg_xml")
+        for w in info["warnings"]:
+            warnings.append(f"{rel_path}: {w}")
+        items.append(info)
+    passed = all(it["valid"] for it in items)
+    detail = f"已校验 {len(items)} 个 SVG 文件"
+    if warnings:
+        detail += "；告警：" + "；".join(warnings)
+    return {
+        "check_id": "ART.SVG.PHYSICAL.v1",
+        "result": "PASS" if passed else "FAIL",
+        "detail": detail,
+        "evidence": {
+            "schema_version": "ART.SVG.PHYSICAL.v1",
+            "svg_count": len(items),
+            "files": items,
+            "warnings": warnings,
+            "passed": passed,
+        },
+    }
+
+
 class _ServiceProduceMixin:
     """Task production, AI review, R-03 bounded repair rounds, failure persistence, and claim heartbeat."""
 
@@ -605,6 +676,10 @@ class _ServiceProduceMixin:
                         "detail": wav_detail,
                         "evidence": wav_telemetry,
                     })
+            if not item.get("derived") and task.kind == TaskKind.ART:
+                svg_check = _inspect_svg_telemetry(files, root)
+                if svg_check is not None:
+                    checks.append(svg_check)
         bindings = []
         if item.get("derived"):
             bindings.append(payload)
@@ -743,22 +818,30 @@ class _ServiceProduceMixin:
                                       if reviewer_fallback_used else {}),
                                }})
 
-        if reviewer and all(check["result"] == "PASS" for check in checks):
-            if _lean_verify_enabled() and not is_integ_runtime:
+        is_tier1_lean = (
+            _lean_verify_enabled()
+            and task.kind in (TaskKind.ART, TaskKind.AUD, TaskKind.NAR)
+            and not is_integ_runtime
+            and not is_bootstrap_tech
+        )
+        if reviewer:
+            if is_tier1_lean:
+                all_det_ok = all(check["result"] == "PASS" for check in checks)
                 checks.append({
                     "check_id": "AI.REVIEW.v1",
-                    "result": "PASS",
+                    "result": "PASS" if all_det_ok else "FAIL",
                     "detail": (
-                        "精简极速校验：L1 确定性检查与写域/格式/回放规则已全部通过，"
-                        "跳过单任务冗余纯文本 AI 复审（重型体验验收统一在联调与 QA-FINAL 执行）。"
+                        "精简分层验收（小粒 0-Token 物理/契约硬检通过，跳过纯文本盲审）"
+                        if all_det_ok
+                        else "物理/契约硬检未通过，需自修"
                     ),
                     "evidence": {
-                        "lean_fasttrack": True,
-                        "skipped_llm_review": True,
-                        "task_kind": task.kind.value,
+                        "run_mode": "LEAN_PHYSICAL_ONLY",
+                        "lean_skipped": True,
+                        "discipline": task.kind.value,
                     },
                 })
-            else:
+            elif all(check["result"] == "PASS" for check in checks):
                 _run_review(files, declared, checks)
         initial_live_review_calls = live_review_calls
         initial_logical_calls = (1 if live_producer else 0) + live_review_calls
@@ -819,6 +902,16 @@ class _ServiceProduceMixin:
                         list(candidate_declared), is_mock_mode=False,
                         published_plan=published,
                     )
+                    repair_wav_telemetry = (
+                        _inspect_wav_telemetry(candidate_files, repair_root)
+                        if (not item.get("derived") and task.kind == TaskKind.AUD)
+                        else None
+                    )
+                    repair_svg_check = (
+                        _inspect_svg_telemetry(candidate_files, repair_root)
+                        if (not item.get("derived") and task.kind == TaskKind.ART)
+                        else None
+                    )
                 new_checks = [{
                     "check_id": f"{task.kind.value}.L1.v1",
                     "result": "PASS" if repair_report.passed and not repair_report.manual_required else "FAIL",
@@ -828,6 +921,18 @@ class _ServiceProduceMixin:
                     "check_id": "FILE.MANIFEST.v1", "result": "PASS", "detail": "已核对文件、SHA-256 与写域",
                     "evidence": [{"path": f["path"], "sha256": f["sha256"]} for f in candidate_files],
                 }]
+                if repair_wav_telemetry is not None:
+                    wav_detail = f"已校验 {repair_wav_telemetry['wav_count']} 个 WAV 波形"
+                    if repair_wav_telemetry["warnings"]:
+                        wav_detail += "；告警：" + "；".join(repair_wav_telemetry["warnings"])
+                    new_checks.append({
+                        "check_id": "AUDIO.WAVEFORM.v1",
+                        "result": "PASS" if (repair_wav_telemetry["passed"] or not live_producer) else "FAIL",
+                        "detail": wav_detail,
+                        "evidence": repair_wav_telemetry,
+                    })
+                if repair_svg_check is not None:
+                    new_checks.append(repair_svg_check)
                 if is_integ_runtime:
                     repair_warnings = []
                     repair_violations = _integ_static_violations(
@@ -846,22 +951,24 @@ class _ServiceProduceMixin:
                         "evidence": {"violations": repair_violations,
                                      "warnings": repair_warnings},
                     })
-                if reviewer and all(check["result"] == "PASS" for check in new_checks):
-                    if _lean_verify_enabled() and not is_integ_runtime:
+                if reviewer:
+                    if is_tier1_lean:
+                        all_det_ok = all(check["result"] == "PASS" for check in new_checks)
                         new_checks.append({
                             "check_id": "AI.REVIEW.v1",
-                            "result": "PASS",
+                            "result": "PASS" if all_det_ok else "FAIL",
                             "detail": (
-                                "精简极速校验：修复后 L1 确定性检查已全部通过，"
-                                "跳过单任务冗余纯文本 AI 复审。"
+                                "精简分层验收（小粒 0-Token 物理/契约硬检通过，跳过纯文本盲审）"
+                                if all_det_ok
+                                else "物理/契约硬检未通过，需自修"
                             ),
                             "evidence": {
-                                "lean_fasttrack": True,
-                                "skipped_llm_review": True,
-                                "task_kind": task.kind.value,
+                                "run_mode": "LEAN_PHYSICAL_ONLY",
+                                "lean_skipped": True,
+                                "discipline": task.kind.value,
                             },
                         })
-                    else:
+                    elif all(check["result"] == "PASS" for check in new_checks):
                         _run_review(candidate_files, candidate_declared, new_checks)
                 return new_checks
 

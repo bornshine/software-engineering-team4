@@ -11,10 +11,16 @@
  *   let state = rt.init(overrideState);
  *   const out = rt.step(state, action, dtMs = 0);
  *   // out = { state, emitted, diagnostics, dt_ms }
+ *   const tickOut = rt.tick(state, dtMs);
  *   const frameOut = rt.stepFrame(state, actions, dtMs = 0);
  *
- * 说明：dtMs 目前不参与声明式判定（回放器不提供真实时刻），保留参数是为了
- * 以后强实时物理与帧时间驱动的规则可以直接消费，不需要改调用签名。
+ * 说明：
+ * - dtMs === 0（回放器离线路径）严格保持既有纯声明式语义，100% 向后兼容；
+ * - dtMs > 0 时执行 spec.tick_rules 与 transitions 中带 on_tick: true 的实时推进规则，
+ *   支持 delta_per_sec、clamp、wrap（含 emit_on_wrap 周期跨越事件）、set_state 与 emit_events，
+ *   并在 tick 结束后运行 phase === "post" / 无触发器阈值规则（如 ST_RUN_TIME <= 0 触发终局）。
+ * - params.live_single_mode === true（缺省 false）时，若实时动作未声明 action.mode 且命中
+ *   多个带不同 rule.mode 的 on_input 规则，仅执行首个匹配的 mode 分组，避免单次点击同时触发互斥分支。
  *
  * 求值模式（顶层可选字段 ``eval_mode``）：
  * - 缺省 / "sequential"：按数组顺序逐条判定，when_state 读当前（可能已被
@@ -151,12 +157,114 @@ function hasTrigger(rule) {
   return Boolean(rule.on_input) || Boolean(rule.on_event);
 }
 
-function applyRulesSequential(state, transitions, action, ctx) {
+function isTickRule(rule) {
+  return Boolean(rule.on_tick);
+}
+
+function isTickOnlyRule(rule) {
+  return isTickRule(rule) && !hasTrigger(rule);
+}
+
+function clampValue(val, clampMap, key) {
+  const bounds = isPlainObject(clampMap) ? clampMap[key] : null;
+  if (Array.isArray(bounds) && bounds.length === 2) {
+    const lo = Number(bounds[0]);
+    const hi = Number(bounds[1]);
+    if (Number.isFinite(lo) && Number.isFinite(hi)) {
+      return Math.max(lo, Math.min(hi, val));
+    }
+  }
+  return val;
+}
+
+function wrapEvents(rule) {
+  if (Array.isArray(rule.emit_on_wrap)) return rule.emit_on_wrap.map(String);
+  if (rule.emit_on_wrap) return [String(rule.emit_on_wrap)];
+  return [];
+}
+
+function applyOneTickRule(state, rule, dtSec, ruleIndex, diagnostics) {
+  const whenSt = isPlainObject(rule.when_state) ? rule.when_state : {};
+  for (const [k, v] of Object.entries(whenSt)) {
+    if (!whenStateConditionMatches(state[k], v, k, ruleIndex, diagnostics)) {
+      return [];
+    }
+  }
   const emitted = [];
+  const deltas = isPlainObject(rule.delta_per_sec) ? rule.delta_per_sec : {};
+  for (const [k, rawRate] of Object.entries(deltas)) {
+    const rate = Number(rawRate);
+    const cur = Number(state[k] ?? 0);
+    if (!Number.isFinite(cur) || !Number.isFinite(rate)) continue;
+    let nxt = cur + rate * dtSec;
+    nxt = clampValue(nxt, rule.clamp, k);
+    state[k] = nxt;
+  }
+  const wraps = isPlainObject(rule.wrap) ? rule.wrap : {};
+  const onWrapEvents = wrapEvents(rule);
+  let totalWrapCount = 0;
+  for (const [k, bounds] of Object.entries(wraps)) {
+    if (!Array.isArray(bounds) || bounds.length !== 2) continue;
+    const lo = Number(bounds[0]);
+    const hi = Number(bounds[1]);
+    const span = hi - lo;
+    const cur = Number(state[k]);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || !Number.isFinite(span) || span <= 0 || !Number.isFinite(cur)) {
+      continue;
+    }
+    if (cur >= hi) {
+      const count = Math.floor((cur - lo) / span);
+      const wrapped = lo + ((cur - lo) % span);
+      state[k] = wrapped >= hi ? lo : wrapped;
+      totalWrapCount += count;
+    } else if (cur < lo) {
+      const count = Math.ceil((lo - cur) / span);
+      const wrapped = lo + ((((cur - lo) % span) + span) % span);
+      state[k] = wrapped >= hi ? lo : wrapped;
+      totalWrapCount += count;
+    }
+  }
+  if (totalWrapCount > 0 && onWrapEvents.length > 0) {
+    for (let i = 0; i < totalWrapCount; i += 1) {
+      emitted.push(...onWrapEvents);
+    }
+  }
+  applySetState(state, rule);
+  emitted.push(...ruleEvents(rule));
+  return emitted;
+}
+
+function applyPostThresholdRules(state, transitions, ctx) {
+  const emitted = [];
+  const postSnapshot = { ...state };
+  const dummyAction = {};
   for (const rule of transitions) {
     ctx.ruleIndex += 1;
-    if (!isPlainObject(rule)) continue;
+    if (!isPlainObject(rule) || isTickRule(rule)) continue;
+    if (!isPostRule(rule) && hasTrigger(rule)) continue;
+    if (!ruleMatches(rule, postSnapshot, dummyAction, ctx.ruleIndex, ctx.diagnostics)) continue;
+    applySetState(state, rule);
+    emitted.push(...ruleEvents(rule));
+  }
+  return emitted;
+}
+
+function applyRulesSequential(state, transitions, action, ctx) {
+  const emitted = [];
+  const enforceSingleMode = Boolean(ctx.liveSingleMode) && Boolean(action.input) && !action.mode;
+  let chosenMode = null;
+  for (const rule of transitions) {
+    ctx.ruleIndex += 1;
+    if (!isPlainObject(rule) || isTickOnlyRule(rule)) continue;
     if (!ruleMatches(rule, state, action, ctx.ruleIndex, ctx.diagnostics)) continue;
+    if (enforceSingleMode && rule.on_input && rule.mode) {
+      const ruleMode = String(rule.mode);
+      if (chosenMode === null) {
+        chosenMode = ruleMode;
+      } else if (ruleMode !== chosenMode) {
+        continue;
+      }
+    }
     applySetState(state, rule);
     emitted.push(...ruleEvents(rule));
   }
@@ -165,12 +273,22 @@ function applyRulesSequential(state, transitions, action, ctx) {
 
 function applyRulesStaged(state, transitions, action, ctx) {
   const emitted = [];
+  const enforceSingleMode = Boolean(ctx.liveSingleMode) && Boolean(action.input) && !action.mode;
+  let chosenMode = null;
   // 阶段 1：输入/事件匹配，全部 when_state 基于本动作开始前的快照求值。
   const inputSnapshot = { ...state };
   for (const rule of transitions) {
     ctx.ruleIndex += 1;
-    if (!isPlainObject(rule) || isPostRule(rule) || !hasTrigger(rule)) continue;
+    if (!isPlainObject(rule) || isTickOnlyRule(rule) || isPostRule(rule) || !hasTrigger(rule)) continue;
     if (!ruleMatches(rule, inputSnapshot, action, ctx.ruleIndex, ctx.diagnostics)) continue;
+    if (enforceSingleMode && rule.on_input && rule.mode) {
+      const ruleMode = String(rule.mode);
+      if (chosenMode === null) {
+        chosenMode = ruleMode;
+      } else if (ruleMode !== chosenMode) {
+        continue;
+      }
+    }
     applySetState(state, rule);
     emitted.push(...ruleEvents(rule));
   }
@@ -178,7 +296,7 @@ function applyRulesStaged(state, transitions, action, ctx) {
   const postSnapshot = { ...state };
   for (const rule of transitions) {
     ctx.ruleIndex += 1;
-    if (!isPlainObject(rule)) continue;
+    if (!isPlainObject(rule) || isTickOnlyRule(rule)) continue;
     if (!isPostRule(rule) && hasTrigger(rule)) continue;
     if (!ruleMatches(rule, postSnapshot, action, ctx.ruleIndex, ctx.diagnostics)) continue;
     applySetState(state, rule);
@@ -191,14 +309,20 @@ function applyRulesStaged(state, transitions, action, ctx) {
  * 创建共享规则运行时。
  *
  * @param {object} spec 系统声明（*_system.json）或其等价对象，读取
- *   transitions / initial_state / frame_policy / eval_mode。
- * @param {object} params 可选覆盖（initial_state、frame_policy、eval_mode）。
+ *   transitions / tick_rules / initial_state / frame_policy / eval_mode。
+ * @param {object} params 可选覆盖（initial_state、frame_policy、eval_mode、tick_rules、live_single_mode）。
  */
 export function createRuntime(spec = {}, params = {}) {
   const safeSpec = isPlainObject(spec) ? spec : {};
   const overrides = isPlainObject(params) ? params : {};
   const diagnostics = [];
   const transitions = Array.isArray(safeSpec.transitions) ? safeSpec.transitions : [];
+  const explicitTickRules = Array.isArray(overrides.tick_rules)
+    ? overrides.tick_rules
+    : (Array.isArray(safeSpec.tick_rules) ? safeSpec.tick_rules : []);
+  const transitionTickRules = transitions.filter((r) => isPlainObject(r) && isTickRule(r));
+  const tickRules = [...explicitTickRules.filter(isPlainObject), ...transitionTickRules];
+  const liveSingleMode = Boolean(overrides.live_single_mode);
   const initialDefaults = isPlainObject(overrides.initial_state)
     ? overrides.initial_state
     : (isPlainObject(safeSpec.initial_state) ? safeSpec.initial_state : {});
@@ -216,7 +340,7 @@ export function createRuntime(spec = {}, params = {}) {
       : []
   );
   const savedStates = new Map();
-  const ctx = { ruleIndex: 0, diagnostics };
+  const ctx = { ruleIndex: 0, diagnostics, liveSingleMode };
   const applyRules = evalMode === EVAL_MODE_STAGED ? applyRulesStaged : applyRulesSequential;
 
   // 系统 initial_state 给出状态默认值（含实现内部锁标记等），调用方覆盖优先。
@@ -246,6 +370,27 @@ export function createRuntime(spec = {}, params = {}) {
     return { state: current, emitted, diagnostics, dt_ms: dtMs };
   }
 
+  // 实时 tick 步进：dtMs <= 0 或无 tick 规则时为空操作，不改变状态。
+  function tick(state, dtMs = 0) {
+    const current = { ...(isPlainObject(state) ? state : {}) };
+    const safeDt = Number(dtMs);
+    if (!Number.isFinite(safeDt) || safeDt <= 0 || tickRules.length === 0) {
+      return { state: current, emitted: [], diagnostics, dt_ms: safeDt };
+    }
+    const dtSec = safeDt / 1000;
+    const emitted = [];
+    for (const rule of tickRules) {
+      ctx.ruleIndex += 1;
+      emitted.push(...applyOneTickRule(current, rule, dtSec, ctx.ruleIndex, ctx.diagnostics));
+    }
+    emitted.push(...applyPostThresholdRules(current, transitions, ctx));
+    const suppressTick = Boolean(breakEvent) && emitted.includes(breakEvent);
+    const finalEmitted = suppressTick
+      ? emitted.filter((ev) => !suppressedOnBreak.has(ev))
+      : emitted;
+    return { state: current, emitted: finalEmitted, diagnostics, dt_ms: safeDt };
+  }
+
   // 帧步进：同一结算帧内若产生 break_priority_event，压制 suppressed_on_break 事件。
   function stepFrame(state, actions = [], dtMs = 0) {
     let current = { ...(isPlainObject(state) ? state : {}) };
@@ -254,6 +399,12 @@ export function createRuntime(spec = {}, params = {}) {
       const out = step(current, act, dtMs);
       current = out.state;
       frameEmitted.push(...out.emitted);
+    }
+    const safeDt = Number(dtMs);
+    if (Number.isFinite(safeDt) && safeDt > 0 && tickRules.length > 0) {
+      const tickOut = tick(current, safeDt);
+      current = tickOut.state;
+      frameEmitted.push(...tickOut.emitted);
     }
     const suppressFrame = Boolean(breakEvent) && frameEmitted.includes(breakEvent);
     const emitted = suppressFrame
@@ -265,11 +416,14 @@ export function createRuntime(spec = {}, params = {}) {
   return {
     init,
     step,
+    tick,
     stepFrame,
     diagnostics,
     transitions,
+    tick_rules: tickRules,
     frame_policy: framePolicy,
     eval_mode: evalMode,
+    live_single_mode: liveSingleMode,
   };
 }
 

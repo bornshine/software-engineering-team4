@@ -4,7 +4,8 @@ Solves the structural gap where text LLMs cannot reliably emit binary WAV PCM or
 - The LLM produces the declarative `index.yaml` intent (items, bindings, size_px, duration_sec).
 - This module normalizes deterministic LLM mistakes (bare filenames, missing duration/size,
   missing trigger_event_ids bindings, missing reuse_group base_frame_id) and synthesizes
-  valid, L1-compliant SVG and 16-bit mono PCM WAV files (peak <= 0.42 full scale, exact duration).
+  valid, L1-compliant SVG and 16-bit mono PCM WAV files (rich retro game audio,
+  22.05kHz default, safely peak-normalized < 32700, exact duration).
 """
 
 from __future__ import annotations
@@ -318,45 +319,691 @@ def _state_svg_lines(state: str, w: int, h: int, colors: List[str],
 
 
 
+# --- Rich pure-stdlib retro game audio synthesizer (0-Token, 0 external deps) ---
+
+_BPM_RE = re.compile(r"(?<![A-Za-z0-9_])(\d{2,3}(?:\.\d+)?)\s*bpm(?![A-Za-z0-9_])", re.IGNORECASE)
+_GAIN_DB_RE = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*dB(?![A-Za-z0-9_])", re.IGNORECASE)
+_HZ_RE = re.compile(r"(\d+(?:\.\d+)?)\s*Hz(?![A-Za-z0-9_])", re.IGNORECASE)
+
+_AUDIO_CATEGORY_KEYWORDS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("miss", (
+        "miss", "jam", "fail", "error", "denied", "insufficient", "wrong",
+        "hurt", "damage", "defeat", "penalty", "lose", "bad", "broken",
+        "漏拍", "卡壳", "失败", "不足", "失误", "错误", "受损", "扣除", "警告",
+    )),
+    ("upgrade", (
+        "upgrade", "level_up", "levelup", "level up", "level", "victory",
+        "win", "settle", "unlock", "fanfare", "clear", "complete", "rank",
+        "升级", "通关", "结算", "胜利", "解锁", "晋级", "成就",
+    )),
+    ("hammer", (
+        "hammer", "anvil", "forge", "beat", "tick", "impact", "strike",
+        "tap", "knock", "kick", "thump", "drum", "clang", "whack", "footstep",
+        "punch", "锤", "敲", "锻造", "打铁", "节拍", "拍点", "撞击", "脚步",
+    )),
+    ("ui", (
+        "pause", "resume", "menu", "button", "hover", "select", "confirm",
+        "cancel", "toggle", "tab", "click", "ui", "暂停", "恢复", "菜单",
+        "按钮", "悬停", "选择", "确认", "取消", "切换",
+    )),
+    ("coin", (
+        "coin", "gold", "gem", "collect", "pickup", "score", "combo",
+        "reward", "perfect", "bling", "chime", "sparkle", "hit", "金币",
+        "得分", "连击", "奖励", "命中", "拾取", "收集", "完美", "暴击",
+    )),
+)
+
+_BGM_KEYWORDS = (
+    "bgm", "music", "loop", "theme", "soundtrack", "groove", "melody",
+    "主旋律", "背景音乐", "循环", "配乐",
+)
+_AMBIENCE_KEYWORDS = (
+    "ambience", "ambient", "wind", "rain", "breeze", "forest", "ocean",
+    "atmosphere", "drone", "pad", "bed", "氛围", "环境", "风声", "雨声", "底噪",
+)
+
+# Pentatonic / major scale semitone offsets relative to root
+_MAJOR_SCALE = (0, 2, 4, 5, 7, 9, 11, 12, 14, 16)
+_BGM_ROOTS = (261.63, 293.66, 349.23, 392.00, 220.00)  # C4, D4, F4, G4, A3
+_COIN_ROOTS = (987.77, 880.00, 1046.50, 783.99)        # B5, A5, C6, G5
+_UPGRADE_ROOTS = (523.25, 587.33, 440.00, 392.00)      # C5, D5, A4, G4
+
+
+class _LCG:
+    """Deterministic linear congruential PRNG returning floats in [-1.0, 1.0]."""
+
+    __slots__ = ("_state",)
+
+    def __init__(self, seed: int) -> None:
+        self._state = (seed ^ 0x5DEECE66D) & 0xFFFFFFFF
+        if self._state == 0:
+            self._state = 0x12345678
+
+    def next_float(self) -> float:
+        self._state = (1664525 * self._state + 1013904223) & 0xFFFFFFFF
+        return (self._state / 2147483647.5) - 1.0
+
+
+def _seed_int(*parts: str) -> int:
+    digest = hashlib.sha256("|".join(str(p or "") for p in parts).encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little")
+
+
+def _osc_triangle(phase: float) -> float:
+    u = (phase / (2.0 * math.pi)) % 1.0
+    if u < 0.5:
+        return 4.0 * u - 1.0
+    return 3.0 - 4.0 * u
+
+
+def _osc_soft_square(phase: float) -> float:
+    # Band-limited 3-harmonic additive square (warm NES/GameBoy chiptune tone)
+    return 0.78 * (
+        math.sin(phase)
+        + math.sin(3.0 * phase) / 3.0
+        + math.sin(5.0 * phase) / 5.0
+    )
+
+
+def _osc_fm_bell(phase: float, mod_ratio: float, mod_index: float) -> float:
+    return math.sin(phase + mod_index * math.sin(phase * mod_ratio))
+
+
+def _osc_warm_sine(phase: float) -> float:
+    return (
+        0.82 * math.sin(phase)
+        + 0.14 * math.sin(2.0 * phase)
+        + 0.04 * math.sin(3.0 * phase)
+    )
+
+
+def _lp_alpha(cutoff_hz: float, sample_rate: int) -> float:
+    dt = 1.0 / float(max(1, sample_rate))
+    rc = 1.0 / (2.0 * math.pi * max(20.0, cutoff_hz))
+    return dt / (rc + dt)
+
+
+def _env_exp(t: float, attack: float, decay_rate: float) -> float:
+    if t < 0.0:
+        return 0.0
+    if attack > 0.0 and t < attack:
+        return t / attack
+    return math.exp(-decay_rate * max(0.0, t - attack))
+
+
+def _semi(freq_hz: float, semitones: float) -> float:
+    return freq_hz * (2.0 ** (semitones / 12.0))
+
+
+def classify_audio_category(
+    *,
+    category: str | None = None,
+    asset_id: str = "",
+    kind: str = "",
+    title: str = "",
+    description: str = "",
+    intent: str = "",
+    notes: str = "",
+) -> str:
+    """Classify an audio cue into a semantic game-audio synthesis preset."""
+    if category:
+        cat = str(category).strip().lower()
+        aliases = {
+            "bgm_loop": "bgm", "music": "bgm", "loop": "bgm", "theme": "bgm",
+            "ambient": "ambience", "env": "ambience", "pad": "ambience",
+            "hit": "coin", "reward": "coin", "collect": "coin", "gold": "coin",
+            "beat": "hammer", "impact": "hammer", "strike": "hammer", "tap": "hammer",
+            "level_up": "upgrade", "levelup": "upgrade", "win": "upgrade",
+            "victory": "upgrade", "unlock": "upgrade", "settle": "upgrade",
+            "jam": "miss", "fail": "miss", "error": "miss", "denied": "miss",
+            "pause": "ui", "resume": "ui", "menu": "ui", "button": "ui", "click": "ui",
+        }
+        cat = aliases.get(cat, cat)
+        if cat in ("coin", "hammer", "upgrade", "miss", "ui", "bgm", "ambience", "tone"):
+            return cat
+
+    kind_low = str(kind or "").strip().lower()
+    meta = f"{asset_id} {kind} {title} {description} {intent} {notes}".lower()
+
+    # Dedicated loop/music kinds win unless explicitly marked as SFX
+    is_explicit_sfx = kind_low in ("sfx", "se", "fx", "foley", "ui_sfx")
+    if not is_explicit_sfx:
+        if any(k in kind_low for k in ("bgm", "music", "theme", "loop")) and "amb" not in kind_low:
+            return "bgm"
+        if any(k in kind_low for k in ("amb", "env", "bed", "atmo", "drone")):
+            return "ambience"
+        if any(k in meta for k in _BGM_KEYWORDS):
+            return "bgm"
+        if any(k in meta for k in _AMBIENCE_KEYWORDS):
+            return "ambience"
+
+    for cat, keys in _AUDIO_CATEGORY_KEYWORDS:
+        if any(k in meta for k in keys):
+            return cat
+
+    if any(k in meta for k in _AMBIENCE_KEYWORDS):
+        return "ambience"
+    if any(k in meta for k in _BGM_KEYWORDS):
+        return "bgm"
+    return "tone"
+
+
+def _render_coin(n_frames: int, sr: int, dur: float, seed: int, freq_hint: float | None) -> List[float]:
+    buf = [0.0] * n_frames
+    base = freq_hint if (freq_hint and freq_hint >= 400.0) else _COIN_ROOTS[seed % len(_COIN_ROOTS)]
+    # Classic two-note ascending coin (B5 -> E6, +5 semitones) or three-note combo sparkle
+    use_three = dur >= 0.36 and ((seed >> 3) % 2 == 0)
+    if use_three:
+        ratios = (1.0, 2.0 ** (4.0 / 12.0), 2.0 ** (7.0 / 12.0))
+        note_starts = (0.0, min(0.085, dur * 0.24), min(0.175, dur * 0.48))
+    else:
+        ratios = (1.0, 2.0 ** (5.0 / 12.0))
+        note_starts = (0.0, min(0.08, dur * 0.26))
+    phase = 0.0
+    sparkle_phase = 0.0
+    for i in range(n_frames):
+        t = i / float(sr)
+        idx = 0
+        for j in range(1, len(note_starts)):
+            if t >= note_starts[j]:
+                idx = j
+        local_t = t - note_starts[idx]
+        is_last = idx == len(note_starts) - 1
+        note_f = base * ratios[idx]
+        vibrato = 1.0 + (0.004 * math.sin(2.0 * math.pi * 11.0 * local_t) if is_last and local_t > 0.08 else 0.0)
+        phase += 2.0 * math.pi * note_f * vibrato / sr
+        sparkle_phase += 2.0 * math.pi * note_f * 2.0 / sr
+        mod_idx = 2.1 * math.exp(-16.0 * local_t)
+        decay_rate = 5.2 if is_last else 11.0
+        env = _env_exp(local_t, 0.003, decay_rate)
+        bell = _osc_fm_bell(phase, 2.0, mod_idx)
+        chip = _osc_soft_square(phase)
+        shimmer = 0.22 * math.sin(sparkle_phase) * math.exp(-12.0 * local_t)
+        buf[i] = env * (0.58 * bell + 0.30 * chip + shimmer)
+    return buf
+
+
+def _render_hammer(n_frames: int, sr: int, dur: float, seed: int, freq_hint: float | None, bpm: float | None) -> List[float]:
+    buf = [0.0] * n_frames
+    rng = _LCG(seed)
+    lp_val = 0.0
+    lp_a = _lp_alpha(2600.0, sr)
+    base_hi = min(420.0, max(160.0, freq_hint)) if freq_hint else (225.0 + (seed % 50))
+    base_lo = max(52.0, base_hi * 0.28)
+    # Single punchy hit for short SFX; steady beat train for longer cues (>= 0.85s)
+    beat_sec = 60.0 / max(60.0, min(200.0, bpm or 120.0))
+    if dur >= 0.85 and beat_sec < dur * 0.8:
+        hits = [k * beat_sec for k in range(int(dur / beat_sec) + 1) if k * beat_sec < dur - 0.05]
+    else:
+        hits = [0.0]
+    phase = 0.0
+    ping_phase = 0.0
+    prev_hit = -1
+    ping_freq = 1080.0 + (seed % 320)
+    for i in range(n_frames):
+        t = i / float(sr)
+        hit_idx = 0
+        for h_i in range(1, len(hits)):
+            if t >= hits[h_i]:
+                hit_idx = h_i
+        if hit_idx != prev_hit:
+            prev_hit = hit_idx
+            phase = 0.0
+            ping_phase = 0.0
+        lt = t - hits[hit_idx]
+        # Tactile pitch-drop thump (anvil/woodblock/kick)
+        inst_f = base_lo + (base_hi - base_lo) * math.exp(-42.0 * lt)
+        phase += 2.0 * math.pi * inst_f / sr
+        ping_phase += 2.0 * math.pi * ping_freq / sr
+        body_env = _env_exp(lt, 0.002, 19.0)
+        body = math.tanh(1.65 * _osc_triangle(phase)) * body_env
+        # Crisp filtered noise transient (18ms)
+        noise_raw = rng.next_float()
+        lp_val += lp_a * (noise_raw - lp_val)
+        trans_env = _env_exp(lt, 0.001, 95.0)
+        trans = lp_val * trans_env * 0.95
+        # Subtle metallic anvil ping
+        ping_env = _env_exp(lt, 0.001, 46.0)
+        ping = _osc_fm_bell(ping_phase, 2.76, 1.4 * ping_env) * ping_env * 0.34
+        buf[i] = 0.72 * body + 0.45 * trans + ping
+    return buf
+
+
+def _render_upgrade(n_frames: int, sr: int, dur: float, seed: int, freq_hint: float | None) -> List[float]:
+    buf = [0.0] * n_frames
+    root = freq_hint if (freq_hint and 220.0 <= freq_hint <= 1046.5) else _UPGRADE_ROOTS[seed % len(_UPGRADE_ROOTS)]
+    notes = (root, _semi(root, 4), _semi(root, 7), _semi(root, 12))
+    step = min(0.125, max(0.055, dur * 0.19))
+    starts = (0.0, step, step * 2.0, step * 3.0)
+    lead_ph = 0.0
+    harm_ph = 0.0
+    oct_ph = 0.0
+    for i in range(n_frames):
+        t = i / float(sr)
+        idx = 0
+        for j in range(1, len(starts)):
+            if t >= starts[j]:
+                idx = j
+        lt = t - starts[idx]
+        is_last = idx == len(starts) - 1
+        nf = notes[idx]
+        vib = 1.0 + (0.005 * math.sin(2.0 * math.pi * 6.5 * lt) if is_last and lt > 0.06 else 0.0)
+        lead_ph += 2.0 * math.pi * nf * vib / sr
+        harm_ph += 2.0 * math.pi * _semi(root, 7) / sr
+        oct_ph += 2.0 * math.pi * _semi(root, 4) / sr
+        if is_last:
+            env = _env_exp(lt, 0.006, max(1.8, 3.0 / max(0.3, dur - starts[-1])))
+            mod_idx = 1.5 * math.exp(-5.0 * lt)
+            chord = (
+                0.44 * _osc_soft_square(lead_ph)
+                + 0.30 * _osc_fm_bell(lead_ph, 2.0, mod_idx)
+                + 0.22 * _osc_triangle(harm_ph)
+                + 0.18 * _osc_triangle(oct_ph)
+            )
+            buf[i] = env * chord
+        else:
+            env = _env_exp(lt, 0.004, 10.0)
+            buf[i] = env * (0.58 * _osc_soft_square(lead_ph) + 0.40 * _osc_triangle(lead_ph))
+    return buf
+
+
+def _render_miss(n_frames: int, sr: int, dur: float, seed: int, freq_hint: float | None) -> List[float]:
+    buf = [0.0] * n_frames
+    rng = _LCG(seed ^ 0xA5A5)
+    lp_val = 0.0
+    lp_a = _lp_alpha(700.0, sr)
+    high_f = freq_hint if (freq_hint and 120.0 <= freq_hint <= 360.0) else 146.83  # D3
+    low_f = _semi(high_f, -4.0)  # ~Bb2 descending interval
+    # Keep effective body compact (<= 0.35s) even if requested dur is longer
+    body_dur = min(dur, 0.35)
+    split = body_dur * 0.42
+    ph = 0.0
+    for i in range(n_frames):
+        t = i / float(sr)
+        if t < split:
+            lt = t
+            f_now = high_f * (1.0 - 0.06 * min(1.0, lt / max(0.05, split)))
+            env = _env_exp(lt, 0.004, 9.0)
+        else:
+            lt = t - split
+            f_now = low_f * (1.0 - 0.09 * min(1.0, lt / max(0.08, body_dur)))
+            env = _env_exp(lt, 0.004, 9.5) * (0.85 if t < body_dur else math.exp(-7.0 * (t - body_dur)))
+        ph += 2.0 * math.pi * max(55.0, f_now) / sr
+        noise_raw = rng.next_float()
+        lp_val += lp_a * (noise_raw - lp_val)
+        thud = 0.25 * lp_val * _env_exp(t, 0.002, 55.0)
+        # Warm triangle + mild soft square harmonic (never harsh buzz)
+        tone = 0.72 * _osc_triangle(ph) + 0.22 * _osc_soft_square(ph)
+        buf[i] = env * tone + thud
+    return buf
+
+
+def _render_ui(n_frames: int, sr: int, dur: float, seed: int, freq_hint: float | None, meta_low: str) -> List[float]:
+    buf = [0.0] * n_frames
+    rng = _LCG(seed ^ 0x3C3C)
+    lp_val = 0.0
+    lp_a = _lp_alpha(1900.0, sr)
+    is_pause_or_back = any(k in meta_low for k in ("pause", "cancel", "back", "close", "暂停", "取消", "关闭"))
+    hi_f = freq_hint if (freq_hint and 300.0 <= freq_hint <= 1400.0) else 659.25  # E5
+    lo_f = _semi(hi_f, -7.0)  # A4
+    n1, n2 = (hi_f, lo_f) if is_pause_or_back else (lo_f, hi_f)
+    split = min(0.075, dur * 0.36)
+    ph = 0.0
+    for i in range(n_frames):
+        t = i / float(sr)
+        if t < split:
+            lt = t
+            f_now = n1
+            env = _env_exp(lt, 0.003, 18.0)
+        else:
+            lt = t - split
+            f_now = n2
+            env = _env_exp(lt, 0.003, 14.0)
+        ph += 2.0 * math.pi * f_now / sr
+        lp_val += lp_a * (rng.next_float() - lp_val)
+        wood = 0.22 * lp_val * _env_exp(lt, 0.001, 180.0)
+        marimba = 0.65 * _osc_warm_sine(ph) + 0.35 * _osc_triangle(ph)
+        buf[i] = env * marimba + wood
+    return buf
+
+
+def _render_bgm(n_frames: int, sr: int, dur: float, seed: int, freq_hint: float | None, bpm: float | None) -> List[float]:
+    buf = [0.0] * n_frames
+    rng = _LCG(seed ^ 0x77AA)
+    hp_prev = 0.0
+    hp_raw_prev = 0.0
+    snare_lp = 0.0
+    snare_a = _lp_alpha(2200.0, sr)
+    tempo = max(84.0, min(168.0, float(bpm or (112, 120, 126, 132)[seed % 4])))
+    beat_sec = 60.0 / tempo
+    eighth_sec = beat_sec * 0.5
+    root = freq_hint if (freq_hint and 180.0 <= freq_hint <= 440.0) else _BGM_ROOTS[seed % len(_BGM_ROOTS)]
+    # I - V - vi - IV chord progression (scale degrees: 0, 4, 5, 3)
+    prog_roots = (0, 7, 9, 5)
+    prog_thirds = (4, 11, 12, 9)
+    prog_fifths = (7, 14, 16, 12)
+    # Deterministic cheerful 8-step melody motif (None = rest, int = index into _MAJOR_SCALE)
+    motif_pool = (
+        (0, 2, 4, None, 5, 4, 2, None),
+        (4, None, 5, 4, 2, 4, 0, None),
+        (0, 4, 2, 5, 4, None, 2, 1),
+        (2, 4, 7, None, 5, 4, 2, 0),
+    )
+    motif_a = motif_pool[seed % len(motif_pool)]
+    motif_b = motif_pool[(seed >> 4) % len(motif_pool)]
+
+    bass_ph = 0.0
+    lead_ph = 0.0
+    arp_ph = 0.0
+    kick_ph = 0.0
+    prev_beat_idx = -1
+    prev_kick_idx = -1
+    for i in range(n_frames):
+        t = i / float(sr)
+        beat_pos = t / beat_sec
+        bar_idx = int(beat_pos // 4) % 4
+        beat_in_bar = beat_pos % 4.0
+        eighth_idx = int(t / eighth_sec)
+        eighth_t = t - eighth_idx * eighth_sec
+        step_in_bar = eighth_idx % 8
+
+        chord_root_semi = prog_roots[bar_idx]
+        # Track 1: bouncy warm triangle bassline (root / fifth groove)
+        bass_step_semi = chord_root_semi if step_in_bar in (0, 1, 4, 5) else chord_root_semi + (7 if step_in_bar in (2, 6) else 12)
+        bass_f = _semi(root * 0.5, bass_step_semi)
+        if step_in_bar % 2 == 0 or step_in_bar == 5:
+            bass_lt = t - (eighth_idx * eighth_sec)
+            bass_env = _env_exp(bass_lt, 0.005, 6.5)
+        else:
+            bass_env = 0.0
+        bass_ph += 2.0 * math.pi * bass_f / sr
+        bass = 0.34 * bass_env * _osc_triangle(bass_ph)
+
+        # Track 2: cheerful band-limited soft-square melody with rests & staccato
+        motif = motif_a if bar_idx in (0, 2) else motif_b
+        deg = motif[step_in_bar]
+        if deg is not None:
+            lead_semi = _MAJOR_SCALE[deg % len(_MAJOR_SCALE)] + (0 if bar_idx < 2 else (2 if bar_idx == 2 else 0))
+            lead_f = _semi(root * 2.0, lead_semi)
+            lead_ph += 2.0 * math.pi * lead_f / sr
+            lead_env = _env_exp(eighth_t, 0.004, 8.5)
+            # Staccato clip at 82% of eighth note for crisp retro articulation
+            if eighth_t > eighth_sec * 0.82:
+                lead_env *= max(0.0, 1.0 - (eighth_t - eighth_sec * 0.82) / max(0.01, eighth_sec * 0.18))
+            lead = 0.25 * lead_env * _osc_soft_square(lead_ph)
+        else:
+            lead = 0.0
+
+        # Track 3: subtle triangle chord arpeggio sparkle
+        arp_semi = (chord_root_semi, prog_thirds[bar_idx], prog_fifths[bar_idx])[eighth_idx % 3]
+        arp_f = _semi(root, arp_semi)
+        arp_ph += 2.0 * math.pi * arp_f / sr
+        arp = 0.10 * _env_exp(eighth_t, 0.005, 11.0) * _osc_triangle(arp_ph)
+
+        # Track 4: soft kick on beats 1 & 3, snare on beats 2 & 4, crisp hi-hat on off-beats
+        beat_idx = int(beat_pos)
+        beat_lt = t - beat_idx * beat_sec
+        kick = 0.0
+        snare = 0.0
+        if beat_idx % 2 == 0:
+            if beat_idx != prev_kick_idx:
+                prev_kick_idx = beat_idx
+                kick_ph = 0.0
+            kf = 48.0 + 105.0 * math.exp(-34.0 * beat_lt)
+            kick_ph += 2.0 * math.pi * kf / sr
+            kick = 0.30 * _env_exp(beat_lt, 0.002, 16.0) * _osc_triangle(kick_ph)
+        else:
+            if beat_idx != prev_beat_idx:
+                prev_beat_idx = beat_idx
+            nr = rng.next_float()
+            snare_lp += snare_a * (nr - snare_lp)
+            snare = 0.15 * _env_exp(beat_lt, 0.001, 26.0) * snare_lp
+        raw_n = rng.next_float()
+        hp = 0.82 * (hp_prev + raw_n - hp_raw_prev)
+        hp_prev = hp
+        hp_raw_prev = raw_n
+        hat = 0.0
+        if step_in_bar % 2 == 1:
+            hat = 0.11 * _env_exp(eighth_t, 0.001, 58.0) * hp
+
+        buf[i] = bass + lead + arp + kick + snare + hat
+
+    # Smooth loop boundary crossfade so repeating BGM never clicks
+    xf = min(int(0.035 * sr), n_frames // 8)
+    if xf > 4:
+        for i in range(xf):
+            w = i / float(xf)
+            tail = buf[n_frames - xf + i]
+            buf[i] = buf[i] * w + tail * (1.0 - w)
+    return buf
+
+
+def _render_ambience(n_frames: int, sr: int, dur: float, seed: int, freq_hint: float | None, meta_low: str) -> List[float]:
+    buf = [0.0] * n_frames
+    rng = _LCG(seed ^ 0x9911)
+    lp1 = 0.0
+    lp2 = 0.0
+    root = freq_hint if (freq_hint and 85.0 <= freq_hint <= 260.0) else (130.81, 146.83, 110.00, 164.81)[seed % 4]
+    freqs = (root, _semi(root, 7), _semi(root, 12), _semi(root, 14))  # lush open 9th/fifth pad
+    phases = [0.0, 0.0, 0.0, 0.0]
+    noise_mix = 0.22 if any(k in meta_low for k in ("rain", "wind", "ocean", "breeze", "雨", "风")) else 0.12
+    lfo_rate = 0.22 + 0.07 * (seed % 3)
+    for i in range(n_frames):
+        t = i / float(sr)
+        lfo = 0.5 + 0.5 * math.sin(2.0 * math.pi * lfo_rate * t)
+        shimmer_lfo = 0.5 + 0.5 * math.sin(2.0 * math.pi * (lfo_rate * 0.63) * t + 1.1)
+        pad = 0.0
+        for k, f in enumerate(freqs):
+            detune = 1.0 + (0.0025 if k % 2 == 0 else -0.0025) * shimmer_lfo
+            phases[k] += 2.0 * math.pi * f * detune / sr
+            pad += (0.34 if k < 2 else 0.18) * (0.65 * _osc_warm_sine(phases[k]) + 0.35 * _osc_triangle(phases[k]))
+        # Gentle two-stage low-pass air/wind texture
+        cutoff = 380.0 + 420.0 * lfo
+        alpha = _lp_alpha(cutoff, sr)
+        n = rng.next_float()
+        lp1 += alpha * (n - lp1)
+        lp2 += alpha * (lp1 - lp2)
+        env = 0.72 + 0.28 * lfo
+        buf[i] = env * (0.72 * pad + noise_mix * 2.2 * lp2)
+    return buf
+
+
+def _render_tone(
+    n_frames: int,
+    sr: int,
+    dur: float,
+    seed: int,
+    freq_hz: float,
+    freq_end_hz: float | None,
+    drift_period_sec: float | None,
+) -> List[float]:
+    buf = [0.0] * n_frames
+    phase = 0.0
+    oct_phase = 0.0
+    is_drift = bool(freq_end_hz and drift_period_sec)
+    for i in range(n_frames):
+        t = i / float(sr)
+        if is_drift:
+            inst = (
+                (freq_hz + freq_end_hz) * 0.5
+                + (freq_end_hz - freq_hz) * 0.5
+                * math.sin(2.0 * math.pi * t / drift_period_sec - math.pi * 0.5)
+            )
+            env = 0.85 + 0.15 * math.sin(2.0 * math.pi * t / max(0.5, drift_period_sec))
+        else:
+            inst = freq_hz
+            decay_rate = min(8.0, 2.2 / max(0.15, dur))
+            env = _env_exp(t, 0.005, decay_rate) if dur <= 1.2 else (0.75 + 0.25 * math.sin(2.0 * math.pi * 2.2 * t))
+        phase += 2.0 * math.pi * max(40.0, inst) / sr
+        oct_phase += 2.0 * math.pi * max(80.0, inst * 2.0) / sr
+        buf[i] = env * (0.58 * _osc_warm_sine(phase) + 0.28 * _osc_triangle(phase) + 0.14 * math.sin(oct_phase))
+    return buf
+
+
 def synthesize_wav_bytes(
     *,
     duration_sec: float = 1.2,
     freq_hz: float = 440.0,
     freq_end_hz: float | None = None,
     drift_period_sec: float | None = None,
-    sample_rate: int = 16000,
-    peak_ratio: float = 0.42,
+    sample_rate: int = 22050,
+    peak_ratio: float = 0.78,
+    category: str | None = None,
+    asset_id: str = "",
+    kind: str = "",
+    title: str = "",
+    description: str = "",
+    intent: str = "",
+    notes: str = "",
+    bpm: float | None = None,
+    gain_db: float | None = None,
 ) -> bytes:
-    """Generate a valid, non-clipping 16-bit mono PCM WAV matching exact duration_sec."""
+    """Generate a rich, musical, non-clipping 16-bit mono PCM WAV matching exact duration_sec."""
     dur = max(0.1, min(30.0, float(duration_sec)))
-    amp = int(32767 * max(0.05, min(0.85, peak_ratio)))
-    n_frames = max(1, int(round(dur * sample_rate)))
+    sr = max(8000, min(96000, int(sample_rate)))
+    n_frames = max(1, int(round(dur * sr)))
+    seed = _seed_int(asset_id, kind, title, description, intent, f"{freq_hz:.1f}")
+    meta_low = f"{asset_id} {kind} {title} {description} {intent} {notes}".lower()
+
+    has_metadata = any((category, asset_id, kind, title, description, intent, notes))
+    if freq_end_hz and drift_period_sec and not category:
+        chosen = "tone"
+    elif has_metadata:
+        chosen = classify_audio_category(
+            category=category, asset_id=asset_id, kind=kind,
+            title=title, description=description, intent=intent, notes=notes,
+        )
+    else:
+        chosen = "tone"
+
+    freq_hint: float | None = float(freq_hz) if (freq_hz and abs(float(freq_hz) - 440.0) > 1e-3) else None
+    if chosen == "coin":
+        samples = _render_coin(n_frames, sr, dur, seed, freq_hint)
+    elif chosen == "hammer":
+        samples = _render_hammer(n_frames, sr, dur, seed, freq_hint, bpm)
+    elif chosen == "upgrade":
+        samples = _render_upgrade(n_frames, sr, dur, seed, freq_hint)
+    elif chosen == "miss":
+        samples = _render_miss(n_frames, sr, dur, seed, freq_hint)
+    elif chosen == "ui":
+        samples = _render_ui(n_frames, sr, dur, seed, freq_hint, meta_low)
+    elif chosen == "bgm":
+        samples = _render_bgm(n_frames, sr, dur, seed, freq_hint, bpm)
+    elif chosen == "ambience":
+        samples = _render_ambience(n_frames, sr, dur, seed, freq_hint, meta_low)
+    else:
+        samples = _render_tone(n_frames, sr, dur, seed, float(freq_hz), freq_end_hz, drift_period_sec)
+
+    # Remove any DC offset before anti-click fade & normalization
+    dc = sum(samples) / float(n_frames)
+    if abs(dc) > 1e-9:
+        samples = [s - dc for s in samples]
+
+    # Clean anti-click fade-in (5ms, well inside 150ms onset limit) & fade-out (22ms)
+    fade_in = max(1, min(n_frames // 20, int(0.005 * sr)))
+    fade_out = max(1, min(n_frames // 8, int(0.022 * sr)))
+    for i in range(fade_in):
+        samples[i] *= i / float(fade_in)
+    for i in range(fade_out):
+        idx = n_frames - 1 - i
+        if idx >= 0:
+            samples[idx] *= i / float(fade_out)
+
+    # Safe peak normalization (default ~0.78 * 32767, strictly < 32700)
+    peak = max((abs(s) for s in samples), default=0.0)
+    if peak < 1e-6:
+        samples = [0.5 * math.sin(2.0 * math.pi * 440.0 * i / sr) for i in range(n_frames)]
+        peak = 0.5
+    target_ratio = max(0.05, min(0.85, float(peak_ratio)))
+    if gain_db is not None:
+        try:
+            target_ratio = max(0.05, min(0.92, target_ratio * (10.0 ** (float(gain_db) / 20.0))))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    scale = (min(32699.0, 32767.0 * target_ratio)) / peak
+
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        fade = max(1, min(n_frames // 10, int(0.02 * sample_rate)))
-        frames = bytearray()
-        phase = 0.0
-        for i in range(n_frames):
-            env = 1.0
-            if i < fade:
-                env = i / fade
-            elif i > n_frames - fade:
-                env = max(0.0, (n_frames - i) / fade)
-            if freq_end_hz and drift_period_sec:
-                phase_t = i / sample_rate
-                inst = (freq_hz + freq_end_hz) / 2 + (freq_end_hz - freq_hz) / 2 * math.sin(2.0 * math.pi * phase_t / drift_period_sec - math.pi / 2)
-                # integrate instantaneous frequency numerically via cumulative phase
-                phase += 2.0 * math.pi * inst / sample_rate
-                sample = int(amp * env * math.sin(phase))
-            else:
-                sample = int(amp * env * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
-            sample = max(-32766, min(32766, sample))
-            frames.extend(struct.pack("<h", sample))
-        wf.writeframes(bytes(frames))
+        wf.setframerate(sr)
+        pcm = struct.pack(
+            f"<{n_frames}h",
+            *(max(-32699, min(32699, int(round(s * scale)))) for s in samples),
+        )
+        wf.writeframes(pcm)
     return buf.getvalue()
+
+
+def _extract_audio_synth_kwargs(item: Dict[str, Any], *, duration_sec: float, default_freq: float | None = None) -> Dict[str, Any]:
+    """Extract semantic metadata and optional numeric hints (Hz/BPM/gain_db) from an AUD item."""
+    intent = str(item.get("intent") or "")
+    title = str(item.get("title") or item.get("name") or "")
+    description = str(item.get("description") or item.get("desc") or "")
+    notes = str(item.get("notes") or "")
+    binds = item.get("binds") if isinstance(item.get("binds"), dict) else {}
+    et = binds.get("event_trigger")
+    ev_id = ""
+    if isinstance(et, dict):
+        ev_id = str(et.get("event_id") or "")
+    elif isinstance(et, str):
+        ev_id = et
+    combined = f"{title} {description} {intent} {notes}"
+
+    kwargs: Dict[str, Any] = {
+        "duration_sec": duration_sec,
+        "asset_id": str(item.get("asset_id") or ""),
+        "kind": str(item.get("kind") or ""),
+        "title": title,
+        "description": description,
+        "intent": f"{intent} {ev_id}".strip(),
+        "notes": notes,
+    }
+    if item.get("category"):
+        kwargs["category"] = str(item["category"])
+
+    # Frequency hints
+    explicit_freq: float | None = None
+    if item.get("freq_hz") is not None:
+        try:
+            explicit_freq = max(50.0, min(4000.0, float(item["freq_hz"])))
+        except (TypeError, ValueError):
+            pass
+    hz = [float(x) for x in _HZ_RE.findall(combined)]
+    per = re.search(r"(\d+(?:\.\d+)?)\s*秒周期", combined)
+    if len(hz) >= 2 and per:
+        kwargs["freq_hz"] = min(hz)
+        kwargs["freq_end_hz"] = max(hz)
+        kwargs["drift_period_sec"] = float(per.group(1))
+    elif explicit_freq is not None:
+        kwargs["freq_hz"] = explicit_freq
+    elif len(hz) == 1 and 50.0 <= hz[0] <= 4000.0:
+        kwargs["freq_hz"] = hz[0]
+    elif default_freq is not None:
+        kwargs["freq_hz"] = default_freq
+
+    # BPM hint
+    if item.get("bpm") is not None:
+        try:
+            kwargs["bpm"] = max(60.0, min(200.0, float(item["bpm"])))
+        except (TypeError, ValueError):
+            pass
+    else:
+        bm = _BPM_RE.search(combined)
+        if bm:
+            kwargs["bpm"] = max(60.0, min(200.0, float(bm.group(1))))
+
+    # gain_db hint
+    if item.get("gain_db") is not None:
+        try:
+            kwargs["gain_db"] = max(-24.0, min(6.0, float(item["gain_db"])))
+        except (TypeError, ValueError):
+            pass
+    else:
+        gm = _GAIN_DB_RE.search(combined)
+        if gm:
+            kwargs["gain_db"] = max(-24.0, min(6.0, float(gm.group(1))))
+    return kwargs
 
 
 def _parse_pivot_px(raw: Any, width: int, height: int) -> Optional[Tuple[int, int]]:
@@ -621,16 +1268,7 @@ def synthesize_single_asset(
             dur = float(item.get("duration_sec") or 1.2)
         except (TypeError, ValueError):
             dur = 1.2
-        intent = str(item.get("intent") or "")
-        hz = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*Hz", intent)]
-        per = re.search(r"(\d+(?:\.\d+)?)\s*秒周期", intent)
-        if len(hz) >= 2 and per:
-            data = synthesize_wav_bytes(duration_sec=dur, freq_hz=min(hz),
-                                        freq_end_hz=max(hz),
-                                        drift_period_sec=float(per.group(1)))
-        else:
-            seed = int(hashlib.sha256(str(item.get("asset_id") or "").encode()).hexdigest()[:4], 16)
-            data = synthesize_wav_bytes(duration_sec=dur, freq_hz=330.0 + (seed % 440))
+        data = synthesize_wav_bytes(**_extract_audio_synth_kwargs(item, duration_sec=dur))
         out_path.write_bytes(data)
     else:
         raise OrchestratorError("ERR_ASSET_SYNTH", f"未知资产工种: {kind}")
@@ -810,14 +1448,7 @@ def materialize_assets(
             item["file"] = rel_file
             out_path = workdir / rel_file
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            freq = 330.0 + ((idx * 110) % 440)
-            intent = str(item.get("intent") or "")
-            hz = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)\s*Hz", intent)]
-            per = re.search(r"(\d+(?:\.\d+)?)\s*秒周期", intent)
-            if len(hz) >= 2 and per:
-                out_path.write_bytes(synthesize_wav_bytes(duration_sec=dur, freq_hz=min(hz), freq_end_hz=max(hz), drift_period_sec=float(per.group(1))))
-            else:
-                out_path.write_bytes(synthesize_wav_bytes(duration_sec=dur, freq_hz=freq))
+            out_path.write_bytes(synthesize_wav_bytes(**_extract_audio_synth_kwargs(item, duration_sec=dur)))
             produced[rel_file] = out_path
             normalized_items.append(item)
 
@@ -832,7 +1463,7 @@ def materialize_assets(
                 rel_file = f"{base_scope}{slug}_{idx:02d}.wav"
                 out_path = workdir / rel_file
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_bytes(synthesize_wav_bytes(duration_sec=1.0, freq_hz=440.0 + offset * 60.0))
+                out_path.write_bytes(synthesize_wav_bytes(duration_sec=1.0, asset_id=asset_id, kind="sfx", intent=ev))
                 produced[rel_file] = out_path
                 normalized_items.append(
                     {

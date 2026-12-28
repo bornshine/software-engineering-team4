@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from model_library import ModelLibraryStore, ModelPoolStore
 from pydantic import ValidationError
@@ -140,8 +142,16 @@ class DeliberationEngine:
         self._prefetch_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="step1-prefetch")
         self._prefetch_cache: Dict[str, Tuple[Tuple[Any, ...], Future[PillarIdeationState]]] = {}
         self._pending_delta_reasons: Dict[str, Dict[str, str]] = {}
+        self._failover_lock = threading.Lock()
+        self._failover_observers_lock = threading.Lock()
+        self._active_failover_observers: List[Callable[[Dict[str, Any]], None]] = []
+        self._step3_progress_lock = threading.Lock()
+        self._step3_progress: Dict[str, Dict[str, Any]] = {}
+        self._step3_threads: Dict[str, threading.Thread] = {}
         # Decoupled: L1 never imports L2 orchestrator internals; Studio may inject L2's QA-only registry.
         self._orch_registry: Any = None
+        self.registry.set_failover_handler(self._handle_runtime_model_failover)
+        self.registry.add_failover_listener(self._on_registry_failover)
 
     def _resolve_path(self, raw: str) -> Path:
         p = Path(raw)
@@ -1923,8 +1933,112 @@ class DeliberationEngine:
         finally:
             safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
 
+    def _add_failover_observer(self, observer: Callable[[Dict[str, Any]], None]) -> None:
+        with self._failover_observers_lock:
+            if observer not in self._active_failover_observers:
+                self._active_failover_observers.append(observer)
+
+    def _remove_failover_observer(self, observer: Callable[[Dict[str, Any]], None]) -> None:
+        with self._failover_observers_lock:
+            self._active_failover_observers = [fn for fn in self._active_failover_observers if fn is not observer]
+
+    def _on_registry_failover(self, event: Dict[str, Any]) -> None:
+        with self._failover_observers_lock:
+            observers = list(self._active_failover_observers)
+        for fn in observers:
+            try:
+                fn(dict(event))
+            except Exception:
+                pass
+
+    def _handle_runtime_model_failover(
+        self,
+        *,
+        agent_key: str,
+        failed_provider: str,
+        failed_model: str,
+        error_message: str,
+        tried: set[Tuple[str, str]],
+    ) -> Any:
+        """运行期自动切模处理器：锁内去重 + 先探活后切换，避免并发线程重复探活/切模。"""
+        if self.registry.force_mock:
+            return None
+        with self._failover_lock:
+            # 并发去重：若另一工作线程已将该槽位切离 failed_model，直接复用新适配器，不重复探活
+            cur_adp: Any = None
+            if agent_key.startswith("card_pool:"):
+                try:
+                    idx = int(agent_key.split(":", 1)[1])
+                    if 0 <= idx < len(self.registry._card_pool):
+                        cur_adp = self.registry._card_pool[idx]
+                except ValueError:
+                    cur_adp = None
+            else:
+                cur_adp = self.registry._adapters.get(agent_key)
+            if cur_adp is not None:
+                cur_mode = str(getattr(cur_adp, "mode", "mock") or "mock")
+                cur_model = str(getattr(cur_adp, "model", "") or "")
+                cur_pair = (str(getattr(cur_adp, "provider", "") or ""), cur_model)
+                if cur_mode != "mock" and cur_model != failed_model and cur_pair not in tried:
+                    return cur_adp
+
+            # note: model_pool deliberation rows use raw agent_key as `key` (not `delib::...`)
+            result = self.model_pool.failover_failed_model(
+                failed_model=failed_model,
+                role_key=agent_key,
+                error_message=error_message,
+                verify_probe=True,
+                max_probe_tries=4,
+            )
+            new_spec: Optional[Dict[str, Any]] = None
+            if isinstance(result.get("replacement"), dict):
+                new_spec = dict(result["replacement"])
+            elif result.get("switched"):
+                new_model_id = str(result.get("new_model_id") or "").strip()
+                src = None
+                if new_model_id:
+                    src = next((m for m in self.model_pool.models if m.get("id") == new_model_id), None)
+                if src is not None:
+                    new_spec = {
+                        "adapter": src.get("adapter"),
+                        "provider": src.get("provider"),
+                        "runtime": src.get("runtime"),
+                        "model": src.get("model"),
+                        "api_base": src.get("api_base", ""),
+                        "api_key_env": src.get("api_key_env", ""),
+                        "api_key": src.get("api_key", ""),
+                    }
+                else:
+                    expanded = self.model_pool.expand_deliberation_agents()
+                    hit = next((x for x in expanded if x.get("key") == agent_key), None)
+                    if hit is not None:
+                        new_spec = dict(hit)
+            if not new_spec:
+                return None
+            new_adapter = str(new_spec.get("adapter") or "mock").strip().lower()
+            new_model = str(new_spec.get("model") or "").strip()
+            new_provider = str(new_spec.get("provider") or "").strip()
+            if new_adapter == "mock" or not new_model:
+                return None
+            if (new_provider, new_model) in tried:
+                return None
+            return self.registry.replace_agent_spec(agent_key, new_spec)
+
     def step2_merge_and_verify(self, project_id: str, *, stream_id: Optional[str] = None) -> DeliberationSession:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
+
+        def _on_failover(ev: Dict[str, Any]) -> None:
+            safe_emit(
+                emit,
+                str(ev.get("agent_key") or "lead_designer"),
+                str(ev.get("to_model") or ""),
+                kind="message",
+                step="step2",
+                text=f"模型 {ev.get('from_model', '')} 调用失败，已自动探活切换至 {ev.get('to_model', '')} 并重试",
+                tag="自动切模",
+            )
+
+        self._add_failover_observer(_on_failover)
         try:
             with self._lock:
                 session = self.get_session(project_id)
@@ -2015,6 +2129,7 @@ class DeliberationEngine:
                 self._save_session(session)
                 return session
         finally:
+            self._remove_failover_observer(_on_failover)
             safe_emit(emit, "lead_designer", "", kind="done", step="step2", text="")
 
     # ------------------------------------------------------------------
@@ -2057,8 +2172,240 @@ class DeliberationEngine:
                 sys_tbl["global_constraints"] = gc
             gc["target_dev_hours"] = hours
 
+    @staticmethod
+    def _sanitize_step3_progress(raw: Dict[str, Any]) -> Dict[str, Any]:
+        out = {k: v for k, v in raw.items() if k != "started_mono"}
+        out["active_workers"] = list(raw.get("active_workers") or [])
+        out["failovers"] = [dict(x) for x in (raw.get("failovers") or [])]
+        if raw.get("status") == "running" and raw.get("started_mono") is not None:
+            out["elapsed_sec"] = round(max(0.0, time.monotonic() - float(raw["started_mono"])), 1)
+        return out
+
+    @staticmethod
+    def _build_default_step3_progress(session: Optional[DeliberationSession], project_id: str) -> Dict[str, Any]:
+        skel = session.step2.frozen_skeleton if session is not None else None
+        systems_total = len(skel.systems) if skel is not None else 0
+        scenes_total = sum(len(r.leaves) for r in skel.world_regions) if skel is not None else 0
+        echoes_total = 4
+        if session is not None and session.step3.system_fills:
+            sys_done = len(session.step3.system_fills)
+            scn_done = len(session.step3.world_fills)
+            sys_tot = max(systems_total, sys_done)
+            scn_tot = max(scenes_total, scn_done)
+            total_units = sys_tot + scn_tot + 2 + echoes_total
+            return {
+                "project_id": project_id,
+                "status": "done",
+                "phase": "done",
+                "phase_label": "全部完成",
+                "systems_done": sys_done,
+                "systems_total": sys_tot,
+                "scenes_done": scn_done,
+                "scenes_total": scn_tot,
+                "matrix_done": True,
+                "copywriting_done": True,
+                "echoes_done": len(session.step3.understanding_echoes),
+                "echoes_total": echoes_total,
+                "completed_units": total_units,
+                "total_units": total_units,
+                "percent": 100,
+                "current_label": "详细设计已全部生成",
+                "active_workers": [],
+                "elapsed_sec": 0.0,
+                "started_at": "",
+                "failovers": [],
+                "error": "",
+                "error_code": "",
+            }
+        total_units = systems_total + scenes_total + 2 + echoes_total
+        return {
+            "project_id": project_id,
+            "status": "idle",
+            "phase": "idle",
+            "phase_label": "等待生成",
+            "systems_done": 0,
+            "systems_total": systems_total,
+            "scenes_done": 0,
+            "scenes_total": scenes_total,
+            "matrix_done": False,
+            "copywriting_done": False,
+            "echoes_done": 0,
+            "echoes_total": echoes_total,
+            "completed_units": 0,
+            "total_units": total_units,
+            "percent": 0,
+            "current_label": "",
+            "active_workers": [],
+            "elapsed_sec": 0.0,
+            "started_at": "",
+            "failovers": [],
+            "error": "",
+            "error_code": "",
+        }
+
+    def get_step3_progress(self, project_id: str) -> Dict[str, Any]:
+        with self._step3_progress_lock:
+            cur = self._step3_progress.get(project_id)
+            if cur is not None:
+                return self._sanitize_step3_progress(cur)
+        session = self.get_session(project_id)
+        return self._build_default_step3_progress(session, project_id)
+
+    def _init_step3_progress_locked(
+        self,
+        project_id: str,
+        *,
+        systems_total: int,
+        scenes_total: int,
+        preserve_if_running: bool = False,
+    ) -> Dict[str, Any]:
+        existing = self._step3_progress.get(project_id)
+        if preserve_if_running and existing is not None and existing.get("status") == "running":
+            return existing
+        now_iso = utc_now_iso()
+        now_mono = time.monotonic()
+        total_units = systems_total + scenes_total + 2 + 4
+        state: Dict[str, Any] = {
+            "project_id": project_id,
+            "status": "running",
+            "phase": "init",
+            "phase_label": "正在准备并行撰写",
+            "systems_done": 0,
+            "systems_total": systems_total,
+            "scenes_done": 0,
+            "scenes_total": scenes_total,
+            "matrix_done": False,
+            "copywriting_done": False,
+            "echoes_done": 0,
+            "echoes_total": 4,
+            "completed_units": 0,
+            "total_units": total_units,
+            "percent": 0,
+            "current_label": "正在召集各工种专家并行展开…",
+            "active_workers": [],
+            "elapsed_sec": 0.0,
+            "started_at": now_iso,
+            "started_mono": now_mono,
+            "failovers": [],
+            "error": "",
+            "error_code": "",
+        }
+        self._step3_progress[project_id] = state
+        return state
+
+    def start_step3_tree_fill_async(
+        self,
+        project_id: str,
+        *,
+        stream_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        with self._lock:
+            session = self.get_session(project_id)
+            if session.boundary is None or session.step2.frozen_skeleton is None:
+                raise DeliberationError("ERR_STEP3_SKELETON_NOT_FROZEN", "骨架尚未在 Step 2E 冻结，无法执行 Step 3 填肉。")
+            skel = session.step2.frozen_skeleton
+            systems_total = len(skel.systems)
+            scenes_total = sum(len(r.leaves) for r in skel.world_regions)
+
+        with self._step3_progress_lock:
+            t = self._step3_threads.get(project_id)
+            cur = self._step3_progress.get(project_id)
+            if t is not None and t.is_alive() and cur is not None and cur.get("status") == "running":
+                return self._sanitize_step3_progress(cur)
+            init_state = self._init_step3_progress_locked(
+                project_id,
+                systems_total=systems_total,
+                scenes_total=scenes_total,
+                preserve_if_running=False,
+            )
+            snapshot = self._sanitize_step3_progress(init_state)
+
+            def _worker() -> None:
+                try:
+                    self.step3_run_tree_fill(project_id, stream_id=stream_id)
+                except Exception:
+                    pass
+                finally:
+                    with self._step3_progress_lock:
+                        if self._step3_threads.get(project_id) is threading.current_thread():
+                            self._step3_threads.pop(project_id, None)
+
+            thread = threading.Thread(
+                target=_worker,
+                name=f"step3-fill-{project_id[:16]}",
+                daemon=True,
+            )
+            self._step3_threads[project_id] = thread
+            thread.start()
+            return snapshot
+
     def step3_run_tree_fill(self, project_id: str, *, stream_id: Optional[str] = None) -> DeliberationSession:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
+
+        def _on_failover(ev: Dict[str, Any]) -> None:
+            record = {
+                "agent_key": str(ev.get("agent_key") or ""),
+                "from_model": str(ev.get("from_model") or ""),
+                "to_model": str(ev.get("to_model") or ""),
+                "reason": str(ev.get("reason") or "")[:240],
+                "at": str(ev.get("at") or utc_now_iso()),
+            }
+            with self._step3_progress_lock:
+                prog = self._step3_progress.get(project_id)
+                if prog is not None and prog.get("status") == "running":
+                    fos = list(prog.get("failovers") or [])
+                    fos.append(record)
+                    prog["failovers"] = fos[-30:]
+                    prog["current_label"] = f"模型 {record['from_model']} 调用失败，已自动切换至 {record['to_model']}"
+            safe_emit(
+                emit,
+                record["agent_key"] or "lead_designer",
+                record["to_model"],
+                kind="message",
+                step="step3",
+                text=f"模型 {record['from_model']} 调用失败，已自动探活切换至 {record['to_model']} 并重试",
+                tag="自动切模",
+            )
+
+        def _on_progress(snap: Dict[str, Any]) -> None:
+            if not isinstance(snap, dict):
+                return
+            with self._step3_progress_lock:
+                cur = self._step3_progress.get(project_id)
+                if cur is None:
+                    return
+                started_at = cur.get("started_at", "")
+                started_mono = cur.get("started_mono")
+                failovers = list(cur.get("failovers") or [])
+                for k in (
+                    "phase",
+                    "phase_label",
+                    "systems_done",
+                    "systems_total",
+                    "scenes_done",
+                    "scenes_total",
+                    "matrix_done",
+                    "copywriting_done",
+                    "echoes_done",
+                    "echoes_total",
+                    "completed_units",
+                    "total_units",
+                    "percent",
+                    "current_label",
+                    "active_workers",
+                ):
+                    if k in snap:
+                        cur[k] = list(snap[k]) if k == "active_workers" and isinstance(snap[k], list) else snap[k]
+                cur["project_id"] = project_id
+                cur["status"] = "running"
+                cur["started_at"] = started_at
+                cur["started_mono"] = started_mono
+                cur["failovers"] = failovers
+                if started_mono is not None:
+                    cur["elapsed_sec"] = round(max(0.0, time.monotonic() - float(started_mono)), 1)
+
+        progress_initialized = False
+        self._add_failover_observer(_on_failover)
         try:
             with self._lock:
                 session = self.get_session(project_id)
@@ -2069,14 +2416,30 @@ class DeliberationEngine:
                 skeleton_copy = session.step2.frozen_skeleton.model_copy(deep=True)
                 canon_copy = [c.model_copy(deep=True) for c in session.canon_entries]
                 human_directives = self._open_human_note_texts(session)
+            systems_total = len(skeleton_copy.systems)
+            scenes_total = sum(len(r.leaves) for r in skeleton_copy.world_regions)
+            with self._step3_progress_lock:
+                self._init_step3_progress_locked(
+                    project_id,
+                    systems_total=systems_total,
+                    scenes_total=scenes_total,
+                    preserve_if_running=True,
+                )
+                progress_initialized = True
+
             # 锁外执行 Step 3 全部 LLM 填充（历史最长 500s+）
+            fill_kwargs: Dict[str, Any] = {
+                "human_directives": human_directives,
+                "emit": emit,
+            }
+            if "on_progress" in inspect.signature(run_step3_tree_fill).parameters:
+                fill_kwargs["on_progress"] = _on_progress
             new_step3 = run_step3_tree_fill(
                 boundary_copy,
                 skeleton_copy,
                 canon_copy,
                 self.registry,
-                human_directives=human_directives,
-                emit=emit,
+                **fill_kwargs,
             )
             with self._lock:
                 session = self.get_session(project_id)
@@ -2095,8 +2458,64 @@ class DeliberationEngine:
                     },
                 )
                 self._save_session(session)
-                return session
+            with self._step3_progress_lock:
+                prog = self._step3_progress.get(project_id)
+                if prog is not None:
+                    sys_done = len(session.step3.system_fills)
+                    scn_done = len(session.step3.world_fills)
+                    total_units = max(sys_done, systems_total) + max(scn_done, scenes_total) + 2 + 4
+                    started_mono = prog.get("started_mono")
+                    prog.update(
+                        {
+                            "status": "done",
+                            "phase": "done",
+                            "phase_label": "全部完成",
+                            "systems_done": sys_done,
+                            "systems_total": max(sys_done, systems_total),
+                            "scenes_done": scn_done,
+                            "scenes_total": max(scn_done, scenes_total),
+                            "matrix_done": True,
+                            "copywriting_done": True,
+                            "echoes_done": len(session.step3.understanding_echoes),
+                            "echoes_total": 4,
+                            "completed_units": total_units,
+                            "total_units": total_units,
+                            "percent": 100,
+                            "current_label": "详细设计已全部生成",
+                            "active_workers": [],
+                            "error": "",
+                            "error_code": "",
+                            "elapsed_sec": round(max(0.0, time.monotonic() - float(started_mono)), 1)
+                            if started_mono is not None
+                            else float(prog.get("elapsed_sec") or 0.0),
+                        }
+                    )
+            return session
+        except Exception as exc:
+            if progress_initialized:
+                err_msg = str(getattr(exc, "message", "") or exc)
+                err_code = str(getattr(exc, "code", "ERR_STEP3_FAILED") or "ERR_STEP3_FAILED")
+                with self._step3_progress_lock:
+                    prog = self._step3_progress.get(project_id)
+                    if prog is not None:
+                        started_mono = prog.get("started_mono")
+                        prog.update(
+                            {
+                                "status": "error",
+                                "phase": "error",
+                                "phase_label": "生成中断",
+                                "active_workers": [],
+                                "current_label": err_msg[:120],
+                                "error": err_msg,
+                                "error_code": err_code,
+                                "elapsed_sec": round(max(0.0, time.monotonic() - float(started_mono)), 1)
+                                if started_mono is not None
+                                else float(prog.get("elapsed_sec") or 0.0),
+                            }
+                        )
+            raise
         finally:
+            self._remove_failover_observer(_on_failover)
             safe_emit(emit, "lead_designer", "", kind="done", step="step3", text="")
 
     # ------------------------------------------------------------------

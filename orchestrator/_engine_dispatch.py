@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import yaml
 from copy import deepcopy
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from se_contracts.hashing import DELIVERY_INDEX_FIELDS
@@ -122,6 +126,107 @@ class _EngineDispatchMixin:
             reserved_cost=float(reserved.get("cost", 0.0) or 0.0),
         )
         reserved["settled"] = True
+
+    def _try_reload_l3_binding(
+        self,
+        project_id: str,
+        session: SessionState,
+        state: Dict[str, Any],
+        pending: Dict[str, Any],
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        """Attempt one-shot L3 pre-merge binding reconciliation after a stale HTTP 409.
+
+        When L2 switches engine (``force_new_project`` / G1 engine change), L3's
+        ``_loaded_projects.json`` may still hold the previous pre-merge engine or
+        ``plan_sha256`` binding. Returns ``(True, response_body)`` only when L3
+        responds with HTTP 200 OK; any error (older L3 404, already-merged 409,
+        network timeout) fails gracefully and returns ``(False, None)``.
+        """
+        channel = getattr(self, "channel", None)
+        if channel is None:
+            return False, None
+        base_url = str(getattr(channel, "base_url", "") or "").rstrip("/")
+        mode = str(getattr(channel, "mode", "") or "").lower()
+        if not base_url and mode != "http":
+            return False, None
+        has_merged = any(
+            isinstance(rec, dict) and rec.get("status") in ("MILESTONE_ACTIVE", "TECH_ACCEPTED")
+            for rec in (state.get("dispatched") or {}).values()
+        )
+        if has_merged:
+            return False, None
+
+        attachment = pending.get("attachment") if isinstance(pending.get("attachment"), dict) else {}
+        handoff_dir = str(attachment.get("handoff_dir") or session.handoff_dir or "")
+        engine_plugin_id = attachment.get("engine_plugin_id") or (
+            session.tech_profile.engine_plugin_id if session.tech_profile is not None else None
+        )
+        current_plan_sha256 = (
+            ((attachment.get("published_plan") or {}).get("plan_sha256"))
+            or (((state.get("plan") or {}).get("published_plan") or {}).get("plan_sha256"))
+        )
+        api_base = str(getattr(channel, "_api_base", "") or "").rstrip("/")
+        if not api_base:
+            if not base_url:
+                return False, None
+            api_base = f"{base_url}/api" if base_url.endswith("/execution") else f"{base_url}/execution/api"
+        url = f"{api_base}/projects/{quote(str(project_id), safe='')}/reload-binding"
+        body = {
+            "handoff_dir": handoff_dir,
+            "engine_plugin_id": engine_plugin_id,
+            "plan_sha256": current_plan_sha256,
+        }
+        try:
+            req = Request(
+                url,
+                data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=8.0) as resp:
+                status = getattr(resp, "status", None)
+                if status is None:
+                    status = resp.getcode()
+                raw = resp.read()
+                if int(status or 0) != 200:
+                    return False, None
+                parsed: Dict[str, Any] = {}
+                if raw:
+                    try:
+                        loaded = json.loads(raw.decode("utf-8"))
+                        if isinstance(loaded, dict):
+                            parsed = loaded
+                    except Exception:
+                        parsed = {}
+                return True, parsed
+        except HTTPError as exc:
+            try:
+                exc.close()
+            except Exception:
+                pass
+            _eng().logger.info(
+                "L3 reload-binding declined [project=%s http=%s url=%s]",
+                project_id,
+                exc.code,
+                url,
+            )
+            return False, None
+        except (URLError, TimeoutError, ConnectionError, OSError) as exc:
+            _eng().logger.info(
+                "L3 reload-binding skipped [project=%s url=%s]: %s",
+                project_id,
+                url,
+                exc,
+            )
+            return False, None
+        except Exception as exc:
+            _eng().logger.warning(
+                "L3 reload-binding unexpected error [project=%s url=%s]: %s",
+                project_id,
+                url,
+                exc,
+            )
+            return False, None
 
     def dispatch_ready_groups(self, project_id: str, *, group_id: Optional[str] = None) -> Dict[str, Any]:
         """Lock QA acceptance scenarios for SYS tasks, then issue E1_DISPATCH authorizations to L3.
@@ -374,29 +479,72 @@ class _EngineDispatchMixin:
 
             dispatch_errors = []
 
+            reconcile_attempted = False
+
             def send_pending(record):
+                nonlocal reconcile_attempted
                 pending = record["pending_event"]
-                try:
-                    self.channel.send_event(
-                        project_id, session.spec_version, "group_dispatched",
-                        pending["payload"], attachment=pending.get("attachment") or {},
-                        event_id=pending["event_id"], emitted_at=pending.get("emitted_at"),
-                    )
-                except Exception as exc:
-                    error = self.guard.redact_obj({
-                        "group_id": record["group_id"], "event_id": pending["event_id"],
-                        "authorization_id": record["authorization_id"], "at": _eng().utc_now_iso(),
-                        "code": getattr(exc, "code", type(exc).__name__),
-                        "message": str(exc)[:1000], "retryable": True,
-                        "http_status": exc.details.get("http_status") if isinstance(exc, OrchestratorError) else None,
-                    })
-                    record["last_dispatch_error"] = error
-                    dispatch_errors.append(error)
-                    self._save_e1_e8_state(project_id, state)
-                    self._emit(session, "E1_GROUP_DISPATCH_FAILED", payload=error)
-                    return False
-                record.pop("last_dispatch_error", None)
-                return True
+                last_exc: Optional[Exception] = None
+                for attempt in range(2):
+                    try:
+                        self.channel.send_event(
+                            project_id, session.spec_version, "group_dispatched",
+                            pending["payload"], attachment=pending.get("attachment") or {},
+                            event_id=pending["event_id"], emitted_at=pending.get("emitted_at"),
+                        )
+                        if attempt == 1:
+                            record["binding_reconciled_at"] = _eng().utc_now_iso()
+                        record.pop("last_dispatch_error", None)
+                        return True
+                    except Exception as exc:
+                        last_exc = exc
+                        http_status = (
+                            exc.details.get("http_status")
+                            if isinstance(exc, OrchestratorError) and isinstance(exc.details, dict)
+                            else None
+                        )
+                        is_conflict = (
+                            http_status == 409
+                            or (getattr(exc, "code", None) == "ERR_EXEC_CONFLICT" and http_status is None)
+                        )
+                        if attempt == 0 and not reconcile_attempted and is_conflict:
+                            reconcile_attempted = True
+                            reloaded, reload_resp = self._try_reload_l3_binding(
+                                project_id, session, state, pending
+                            )
+                            if reloaded:
+                                _eng().logger.info(
+                                    "L3 pre-merge binding auto-reconciled [project=%s group=%s]; retrying E1 dispatch",
+                                    project_id,
+                                    record["group_id"],
+                                )
+                                self._emit(
+                                    session,
+                                    "L3_BINDING_AUTO_RECONCILED",
+                                    payload={
+                                        "group_id": record["group_id"],
+                                        "event_id": pending["event_id"],
+                                        "engine_plugin_id": (pending.get("attachment") or {}).get("engine_plugin_id"),
+                                        "plan_sha256": ((pending.get("attachment") or {}).get("published_plan") or {}).get("plan_sha256"),
+                                        "reloaded": True,
+                                        **({"response": self.guard.redact_obj(reload_resp)} if isinstance(reload_resp, dict) and reload_resp else {}),
+                                    },
+                                )
+                                continue
+                        break
+                assert last_exc is not None
+                error = self.guard.redact_obj({
+                    "group_id": record["group_id"], "event_id": pending["event_id"],
+                    "authorization_id": record["authorization_id"], "at": _eng().utc_now_iso(),
+                    "code": getattr(last_exc, "code", type(last_exc).__name__),
+                    "message": str(last_exc)[:1000], "retryable": True,
+                    "http_status": last_exc.details.get("http_status") if isinstance(last_exc, OrchestratorError) else None,
+                })
+                record["last_dispatch_error"] = error
+                dispatch_errors.append(error)
+                self._save_e1_e8_state(project_id, state)
+                self._emit(session, "E1_GROUP_DISPATCH_FAILED", payload=error)
+                return False
 
             for idx, entry in enumerate(candidates):
                 if entry["group_id"] in pending_gids:

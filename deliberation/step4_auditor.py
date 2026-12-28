@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, Set
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
 from .plain_language import DISCIPLINE_ZH, PLAIN_WRITING_RULES, UI_SIMPLICITY_HARD_RULE
+from .step3_tree_fill import is_canonical_tree_path, normalize_canonical_tree_path
 from .schemas import (
     AuditIssue,
     BacklogIdea,
@@ -267,6 +268,33 @@ def run_step4_audit(
             fix="补齐四部门的方案理解复述，确保大家理解一致。",
         )
 
+    # 7. tree_path 五类统一前缀规范巡检（WARNING，不阻断既有历史夹具）
+    tree_path_canonical_ok = True
+    for disc in ("system", "narrative", "art", "audio"):
+        tbl = step3.reduced_requirements.get(disc, {})  # type: ignore[arg-type]
+        for item in tbl.get("stage_deliverables", []):
+            tpath = str(item.get("tree_path", "") or "").strip()
+            path_ok = is_canonical_tree_path(tpath) and (
+                disc != "system" or tpath.startswith("SYSTEMS/")
+            )
+            if not path_ok:
+                tree_path_canonical_ok = False
+                suggested = normalize_canonical_tree_path(
+                    tpath,
+                    discipline=disc,
+                    req_id=str(item.get("req_id", "") or ""),
+                    reuse_group=item.get("reuse_group"),
+                    title=str(item.get("title", "") or ""),
+                )
+                _add(
+                    "4A_MECHANICAL",
+                    "TREE_PATH_NON_CANONICAL",
+                    tpath or str(item.get("req_id", disc)),
+                    f"「{item.get('title') or item.get('req_id')}」的归档路径不在统一规范前缀下（建议改为 {suggested}）。",
+                    severity="WARNING",
+                    fix=f"将路径规范为 {suggested}（统一归入 SHARED/CHAR、SHARED/UI、SHARED/AUDIO、WORLD 或 SYSTEMS 五类前缀）。",
+                )
+
     # ---- 4B：异构单轮轻量体验与保真体检 ----
     auditor = registry.get("post_write_auditor")
     safe_emit(emit, "post_write_auditor", auditor, kind="typing", step="step4", text="正在以全新玩家视角冷读盲测整份策划案…")
@@ -351,6 +379,7 @@ def run_step4_audit(
         "pacing_and_cognitive_load_audit": pacing_mech_ok and other_checks_ok,
         "understanding_echo_aligned": echo_present_ok and other_checks_ok,
         "feasibility_cold_reader_audit": other_checks_ok,
+        "tree_path_canonical": tree_path_canonical_ok,
     }
 
     return Step4AuditReport(

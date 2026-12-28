@@ -3,10 +3,12 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Protocol
+from typing import Any, Callable, Dict, List, Literal, Optional, Protocol, Tuple
 
 from se_contracts.model_pool import (
     ERR_MODE_CONFLICT,
@@ -169,6 +171,190 @@ AGENT_CATALOG: List[Dict[str, Any]] = [
 ]
 
 
+_FAILOVER_HTTP_STATUS_RE = re.compile(r"\b(401|403|404|408|429|500|502|503|504)\b")
+_FAILOVER_ERROR_KEYWORDS: Tuple[str, ...] = (
+    "timeout",
+    "timed out",
+    "超时",
+    "empty content",
+    "no content",
+    "空内容",
+    "未返回有效 json",
+    "json 解析失败",
+    "json解析失败",
+    "invalid json",
+    "jsondecodeerror",
+    "rate limit",
+    "ratelimit",
+    "too many requests",
+    "限流",
+    "quota",
+    "配额",
+    "overloaded",
+    "exhausted",
+    "insufficient",
+    "connection",
+    "refused",
+    "reset",
+    "unreachable",
+    "bad gateway",
+    "service unavailable",
+    "authentication",
+    "unauthorized",
+    "forbidden",
+    "invalid api key",
+    "api key",
+    "model not found",
+    "not found",
+    "unavailable",
+    "cli exited",
+    "exited non-zero",
+    "non-zero",
+    "exit code",
+    "退出码",
+)
+
+
+def _is_failover_worthy_error(error_message: str) -> bool:
+    """判断错误是否属于可自动切模恢复的传输/鉴权/限流/空响应/JSON解析类故障。"""
+    msg = str(error_message or "").strip().lower()
+    if not msg:
+        return False
+    if _FAILOVER_HTTP_STATUS_RE.search(msg):
+        return True
+    return any(kw in msg for kw in _FAILOVER_ERROR_KEYWORDS)
+
+
+class _FailoverRuntimeAdapter:
+    """
+    运行期透明自动切模代理：
+    - 仅在 live 模式且注册了 failover_handler 时由 registry.get()/card_pool() 返回；
+    - raw adapter 仍保存在 registry._adapters 中，不破坏既有单测直接替换/读取行为；
+    - 失败时优先尝试同角色 fallback，再回调 registry._failover_handler（模型池先探活后切换）。
+    """
+
+    def __init__(
+        self,
+        registry: "AdapterRegistry",
+        agent_key: str,
+        primary: RuntimeAdapter,
+        max_failovers: int = 2,
+    ) -> None:
+        self._registry = registry
+        self._agent_key = agent_key
+        self._current: RuntimeAdapter = primary
+        self._max_failovers = max(0, int(max_failovers))
+
+    @property
+    def role(self) -> str:
+        return str(getattr(self._current, "role", self._agent_key))
+
+    @property
+    def mode(self) -> Literal["mock", "api", "cli"]:
+        return getattr(self._current, "mode", "mock")
+
+    @property
+    def provider(self) -> str:
+        return str(getattr(self._current, "provider", ""))
+
+    @property
+    def model(self) -> str:
+        return str(getattr(self._current, "model", ""))
+
+    def invoke(
+        self,
+        task_kind: str,
+        system_prompt: str,
+        user_payload: Dict[str, Any],
+        *,
+        timeout_sec: int = 120,
+        max_attempts: Optional[int] = None,
+    ) -> AdapterResponse:
+        current = self._current
+        resp = current.invoke(
+            task_kind,
+            system_prompt,
+            user_payload,
+            timeout_sec=timeout_sec,
+            max_attempts=max_attempts,
+        )
+        if resp.ok:
+            return resp
+        if getattr(current, "mode", "mock") not in ("api", "cli"):
+            return resp
+        if not _is_failover_worthy_error(resp.error_message):
+            return resp
+
+        tried: set[Tuple[str, str]] = {
+            (str(getattr(current, "provider", "") or ""), str(getattr(current, "model", "") or ""))
+        }
+        for _ in range(self._max_failovers):
+            next_adp: Optional[RuntimeAdapter] = None
+            fallback = self._registry.get_fallback(self._agent_key)
+            if fallback is not None and getattr(fallback, "mode", "mock") != "mock":
+                fb_pair = (
+                    str(getattr(fallback, "provider", "") or ""),
+                    str(getattr(fallback, "model", "") or ""),
+                )
+                if fb_pair not in tried:
+                    next_adp = fallback
+
+            if next_adp is None:
+                handler = self._registry._get_failover_handler()
+                if handler is None:
+                    break
+                try:
+                    next_adp = handler(
+                        agent_key=self._agent_key,
+                        failed_provider=str(getattr(current, "provider", "") or ""),
+                        failed_model=str(getattr(current, "model", "") or ""),
+                        error_message=str(resp.error_message or ""),
+                        tried=set(tried),
+                    )
+                except Exception:
+                    break
+
+            if next_adp is None or getattr(next_adp, "mode", "mock") == "mock":
+                break
+            next_pair = (
+                str(getattr(next_adp, "provider", "") or ""),
+                str(getattr(next_adp, "model", "") or ""),
+            )
+            if next_pair in tried:
+                break
+
+            event = {
+                "agent_key": self._agent_key,
+                "from_model": str(getattr(current, "model", "") or ""),
+                "to_model": str(getattr(next_adp, "model", "") or ""),
+                "from_provider": str(getattr(current, "provider", "") or ""),
+                "to_provider": str(getattr(next_adp, "provider", "") or ""),
+                "task_kind": str(task_kind or ""),
+                "reason": str(resp.error_message or "")[:240],
+                "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            self._registry._notify_failover(event)
+
+            current = next_adp
+            self._current = next_adp
+            tried.add(next_pair)
+            resp = current.invoke(
+                task_kind,
+                system_prompt,
+                user_payload,
+                timeout_sec=timeout_sec,
+                max_attempts=max_attempts,
+            )
+            if resp.ok:
+                return resp
+            if getattr(current, "mode", "mock") not in ("api", "cli"):
+                return resp
+            if not _is_failover_worthy_error(resp.error_message):
+                return resp
+
+        return resp
+
+
 class AdapterRegistry:
     """
     按角色解析、缓存并支持「零重启实时热插拔」的 RuntimeAdapter 注册表：
@@ -196,6 +382,8 @@ class AdapterRegistry:
         self._adapters: Dict[str, RuntimeAdapter] = {}
         self._fallbacks: Dict[str, RuntimeAdapter] = {}
         self._card_pool: List[RuntimeAdapter] = []
+        self._failover_handler: Optional[Callable[..., Optional[RuntimeAdapter]]] = None
+        self._failover_listeners: List[Callable[[Dict[str, Any]], None]] = []
         self._init_default_specs()
         self._load_persisted_settings()
         self._stored_force_mock = self._read_stored_mock()
@@ -460,13 +648,87 @@ class AdapterRegistry:
         self._fallbacks = new_fallbacks
         self._card_pool = new_pool
 
+    def set_failover_handler(
+        self,
+        handler: Optional[Callable[..., Optional[RuntimeAdapter]]],
+    ) -> None:
+        with self._lock:
+            self._failover_handler = handler
+
+    def _get_failover_handler(self) -> Optional[Callable[..., Optional[RuntimeAdapter]]]:
+        with self._lock:
+            return self._failover_handler
+
+    def add_failover_listener(self, listener: Callable[[Dict[str, Any]], None]) -> None:
+        with self._lock:
+            if listener not in self._failover_listeners:
+                self._failover_listeners.append(listener)
+
+    def remove_failover_listener(self, listener: Callable[[Dict[str, Any]], None]) -> None:
+        with self._lock:
+            self._failover_listeners = [fn for fn in self._failover_listeners if fn is not listener]
+
+    def _notify_failover(self, event: Dict[str, Any]) -> None:
+        with self._lock:
+            listeners = list(self._failover_listeners)
+        for fn in listeners:
+            try:
+                fn(dict(event))
+            except Exception:
+                pass
+
+    def replace_agent_spec(self, key: str, spec_updates: Dict[str, Any]) -> RuntimeAdapter:
+        """在锁内仅重建并替换单个槽位的适配器（不影响其余角色），存在 settings_path 时落盘。"""
+        with self._lock:
+            if key not in self._specs:
+                raise KeyError(f"Unknown agent key: {key}")
+            merged = dict(self._specs[key])
+            for field_name in ("adapter", "provider", "runtime", "model", "api_base", "api_key_env"):
+                if field_name in spec_updates and spec_updates[field_name] is not None:
+                    merged[field_name] = spec_updates[field_name]
+            if spec_updates.get("clear_api_key"):
+                merged["api_key"] = ""
+            elif spec_updates.get("api_key"):
+                merged["api_key"] = str(spec_updates["api_key"]).strip()
+            if isinstance(spec_updates.get("fallback"), dict):
+                merged["fallback"] = spec_updates["fallback"]
+            elif spec_updates.get("clear_fallback"):
+                merged.pop("fallback", None)
+            normalized = self._normalize_spec(merged)
+            candidate_specs = dict(self._specs)
+            candidate_specs[key] = normalized
+            self._validate_specs(candidate_specs, self.force_mock)
+
+            if key.startswith("card_pool:"):
+                idx = int(key.split(":", 1)[1])
+                new_adp = self._make_adapter(f"card_gen:{idx + 1}", normalized)
+                self._specs[key] = normalized
+                if 0 <= idx < len(self._card_pool):
+                    self._card_pool[idx] = new_adp
+            else:
+                new_adp = self._make_adapter(key, normalized)
+                self._specs[key] = normalized
+                self._adapters[key] = new_adp
+                fb_spec = normalized.get("fallback")
+                if isinstance(fb_spec, dict) and fb_spec.get("model"):
+                    self._fallbacks[key] = self._make_adapter(f"{key}:fallback", fb_spec)
+                elif spec_updates.get("clear_fallback"):
+                    self._fallbacks.pop(key, None)
+
+            if self.settings_path is not None:
+                self._persist_settings()
+            return new_adp
+
     def get(self, key: str) -> RuntimeAdapter:
         with self._lock:
             if key not in self._adapters:
                 from .mock_adapter import MockRuntimeAdapter
 
                 return MockRuntimeAdapter(role=key, provider="mock", model="mock-fallback")
-            return self._adapters[key]
+            adp = self._adapters[key]
+            if self.force_mock or self._failover_handler is None or getattr(adp, "mode", "mock") == "mock":
+                return adp
+            return _FailoverRuntimeAdapter(registry=self, agent_key=key, primary=adp, max_failovers=2)
 
     def get_fallback(self, key: str) -> Optional[RuntimeAdapter]:
         """返回同角色备用模型适配器（未配置备用模型时返回 None）。"""
@@ -475,7 +737,22 @@ class AdapterRegistry:
 
     def card_pool(self) -> List[RuntimeAdapter]:
         with self._lock:
-            return list(self._card_pool)
+            if self.force_mock or self._failover_handler is None:
+                return list(self._card_pool)
+            out: List[RuntimeAdapter] = []
+            for idx, adp in enumerate(self._card_pool):
+                if getattr(adp, "mode", "mock") == "mock":
+                    out.append(adp)
+                else:
+                    out.append(
+                        _FailoverRuntimeAdapter(
+                            registry=self,
+                            agent_key=f"card_pool:{idx}",
+                            primary=adp,
+                            max_failovers=2,
+                        )
+                    )
+            return out
 
     def get_settings_snapshot(self) -> Dict[str, Any]:
         """返回供前端「设置」面板展示与编辑的安全快照（附本机可用 CLI 探测，严禁明文回传已存 API Key）。"""

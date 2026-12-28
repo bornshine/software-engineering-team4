@@ -53,6 +53,8 @@ from se_llm.http_client import (
     default_api_base_for_provider,
     default_api_key_env_for_provider,
     extract_llm_content,
+    extract_llm_finish_reason,
+    is_truncated_finish_reason,
     normalize_http_provider,
     resolve_provider_api_key,
 )
@@ -468,9 +470,10 @@ def _scenario_tautology_reason(sc: ScenarioSpec) -> Optional[str]:
             f"期望事件 {sorted(expected_events)} 全部由 inject_event 注入提供（回显），"
             "不能证明实现产生了任何事件（恒真场景，禁止作为通过依据）"
         )
-    # 2) 既无事件断言也无状态变化（纯负向断言/空转）。
-    if not expected_events and not state_changes:
-        return "场景未断言任何状态变化或事件（空跑/同义反复场景，禁止作为通过依据）"
+    # 2) 既无事件断言也无状态变化；仅当带 input 动作且断言 events_exclude 时视为合法负向/抑制断言。
+    is_input_negative = bool(exp.events_exclude) and _scenario_has_input_action(sc)
+    if not expected_events and not state_changes and not is_input_negative:
+        return "场景未断言任何状态变化、非注入事件或带 input 驱动的 events_exclude 负向抑制（空跑/同义反复场景，禁止作为通过依据）"
     # 3) 期望状态变化完全由注入事件驱动：没有任何 input 动作驱动实现逻辑。
     if state_changes and injected and not _scenario_has_input_action(sc):
         return (
@@ -483,10 +486,10 @@ def _scenario_tautology_reason(sc: ScenarioSpec) -> Optional[str]:
 def find_tautological_scenarios(scenarios: List[ScenarioSpec]) -> List[str]:
     """
     识别“空跑/同义反复”场景：
-    - 没有任何正向断言（既未断言实现发出的事件，也未断言终态相对初态发生变化）；
+    - 没有任何正向断言且也不是带 input 驱动的 events_exclude 负向/抑制场景；
     - 期望事件集合完全由 inject_event 注入提供（回显注入事件）；
     - 期望状态变化完全由 inject_event 注入造成（无任何 input 动作驱动实现）。
-    仅包含 events_exclude 等负向断言无法证明实现真的执行了逻辑，同样视为空跑。
+    无 input 动作的裸 events_exclude 无法证明实现真的执行了逻辑，同样视为空跑。
     """
     errors: List[str] = []
     for sc in scenarios:
@@ -658,6 +661,240 @@ def _input_driven_scenario(
     )
 
 
+def _looks_truncated_json(content: str) -> bool:
+    """Detect unbalanced JSON containers when a gateway omits finish_reason."""
+    text = str(content or "").strip()
+    if not text:
+        return False
+    opens = text.count("{") - text.count("}")
+    open_brackets = text.count("[") - text.count("]")
+    return (opens > 0 or open_brackets > 0) and not text.endswith("}")
+
+
+def _diagnose_json_parse_error(content: str, exc: ValueError) -> str:
+    """Produce a concise diagnostic containing JSONDecodeError location when available."""
+    cause = exc.__cause__
+    if isinstance(cause, json.JSONDecodeError):
+        return f"JSONDecodeError(pos={cause.pos}, line={cause.lineno}, col={cause.colno}): {cause.msg}"
+    text = str(content or "").strip()
+    if text.startswith(("{", "[")):
+        try:
+            json.loads(text)
+        except json.JSONDecodeError as dec_exc:
+            return f"JSONDecodeError(pos={dec_exc.pos}, line={dec_exc.lineno}, col={dec_exc.colno}): {dec_exc.msg}"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _json_repair_instruction(*, truncated: bool, detail: str) -> str:
+    if truncated:
+        return (
+            "\n\n【解析修复指令】上一次输出因过长被截断（length），"
+            "请精简场景数量（合并覆盖多条 AC 与上下界，控制在 4~6 个紧凑场景内），"
+            "严禁写冗长注释，只输出完整闭合的 JSON 对象。"
+        )
+    return (
+        f"\n\n【解析修复指令】上一次输出无法解析为合法 JSON（{detail}），"
+        "严禁输出 markdown 代码块、解释文字或尾随逗号，请直接输出单个严格合法的 JSON 对象。"
+    )
+
+
+def _is_synthetic_test_host(api_base: str) -> bool:
+    """Guard against unit tests accidentally probing or mutating the repo model pool."""
+    raw = str(api_base or "").strip().lower()
+    if not raw:
+        return False
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(raw).hostname or "").strip().lower()
+    except Exception:
+        return False
+    return (
+        host.endswith(".invalid")
+        or host.endswith(".example")
+        or host in ("example.com", "example.org", "example.net", "test.local", "fake")
+    )
+
+
+def _find_scenario_model_pool_path(qa_config: Dict[str, Any]) -> Tuple[Optional[Path], bool]:
+    """Return ``(pool_path, is_explicit)`` for bounded ModelPoolStore failover."""
+    explicit = qa_config.get("model_pool_path")
+    if explicit:
+        cand = Path(str(explicit))
+        return (cand if cand.is_file() else None), True
+    for base in (Path.cwd(), Path(__file__).resolve().parents[1]):
+        cand = base / ".deliberation" / "_model_pool.json"
+        if cand.is_file():
+            return cand, False
+    return None, False
+
+
+def _pool_contains_model_or_cli(pool_path: Path, failed_model: str, qa_config: Dict[str, Any]) -> bool:
+    """Read-only check so synthetic unit-test models never mutate the repo pool."""
+    target = str(failed_model or "").strip()
+    cli_rt = _resolve_cli_qa_runtime(qa_config)
+    if cli_rt:
+        return True
+    if not target:
+        return False
+    try:
+        raw = json.loads(pool_path.read_text(encoding="utf-8"))
+        models = raw.get("models") if isinstance(raw, dict) else []
+        if not isinstance(models, list):
+            return False
+        for entry in models:
+            if not isinstance(entry, dict):
+                continue
+            mid = str(entry.get("id") or "").strip()
+            mname = str(entry.get("model") or "").strip()
+            if target == mname or target == mid or (mid and mid.endswith(f"::{target}")):
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _try_pool_failover_qa_config(
+    qa_config: Dict[str, Any],
+    failed_model: str,
+    error_message: str,
+    tried_models: Set[str],
+    *,
+    probe_fn: Optional[Any] = None,
+) -> Optional[Dict[str, Any]]:
+    """Rotate QA scenario authoring to a verified healthy model from ModelPoolStore."""
+    if os.environ.get("SE_DISABLE_QA_POOL_FAILOVER", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    if qa_config.get("allow_pool_failover") is False:
+        return None
+    if str(qa_config.get("mode") or "").strip().lower() == "mock":
+        return None
+    pool_path, is_explicit = _find_scenario_model_pool_path(qa_config)
+    if pool_path is None:
+        return None
+    if not is_explicit:
+        raw_base = str(qa_config.get("api_base") or "").strip()
+        cli_rt = _resolve_cli_qa_runtime(qa_config)
+        if (not raw_base and not cli_rt) or _is_synthetic_test_host(raw_base):
+            return None
+        if not _pool_contains_model_or_cli(pool_path, failed_model, qa_config):
+            return None
+    try:
+        from model_library import ModelPoolStore
+
+        store = ModelPoolStore(pool_path, auto_discover=False)
+        fo = store.failover_failed_model(
+            failed_model=str(failed_model or ""),
+            role_key="orch::ROLE_QA_INTEG",
+            error_message=str(error_message or "")[:240],
+            verify_probe=True,
+            max_probe_tries=4,
+            probe_fn=probe_fn,
+        )
+    except Exception as exc:
+        logger.warning("Scenario authoring ModelPoolStore failover failed: %s: %s", type(exc).__name__, exc)
+        return None
+    if not fo.get("switched") or not fo.get("new_model"):
+        return None
+    new_model = str(fo["new_model"]).strip()
+    if not new_model or new_model in tried_models:
+        return None
+    new_model_id = str(fo.get("new_model_id") or "")
+    new_entry = next(
+        (m for m in getattr(store, "models", []) if str(m.get("id") or "") == new_model_id),
+        {},
+    )
+    new_provider = str(fo.get("new_provider") or new_entry.get("provider") or "").strip()
+    new_adapter = str(fo.get("new_adapter") or new_entry.get("adapter") or "api").strip().lower()
+    updated = dict(qa_config)
+    updated["model"] = new_model
+    updated["fallback_model"] = ""
+    if new_provider:
+        updated["provider"] = new_provider
+    updated["adapter"] = new_adapter
+    if new_adapter == "cli" or new_provider in _CLI_QA_PROVIDERS:
+        updated["mode"] = "cli"
+        updated["runtime"] = str(new_entry.get("runtime") or new_provider)
+    else:
+        updated["mode"] = "api"
+        updated.pop("runtime", None)
+        if new_entry.get("api_base"):
+            updated["api_base"] = str(new_entry["api_base"])
+        if new_entry.get("api_key_env"):
+            updated["api_key_env"] = str(new_entry["api_key_env"])
+        if new_entry.get("api_key"):
+            updated["api_key"] = str(new_entry["api_key"])
+        else:
+            updated.pop("api_key", None)
+    return updated
+
+
+def _collect_scenario_validation_issues(
+    scenarios: List[ScenarioSpec],
+    sys_item: SystemDeliverable,
+    contract: StateEventsContract,
+) -> List[str]:
+    """Collect ALL invalid/foreign/missing-AC/tautology reasons without short-circuiting on [0]."""
+    issues: List[str] = []
+    declared_states = {s.id for s in contract.states}
+    declared_events = {e.id for e in contract.events}
+    declared_inputs = {i.id for i in contract.inputs}
+    owned_symbols = task_owned_contract_symbols(sys_item, contract)
+    allowed_inputs = list(owned_symbols["inputs"])
+    allowed_states = list(owned_symbols["states"])
+    allowed_events = list(owned_symbols["events"])
+    allowed_input_set = set(allowed_inputs)
+    allowed_state_set = set(allowed_states)
+    allowed_event_set = set(allowed_events)
+    expected_acs = {f"{sys_item.req_id}-AC{idx}" for idx in range(1, len(sys_item.acceptance_criteria) + 1)}
+    covered_acs: Set[str] = set()
+
+    for sc in scenarios:
+        for ac in sc.covers:
+            covered_acs.add(ac)
+        bad_states = [
+            st_id for st_id in list(sc.initial_state.keys()) + list(sc.expect.final_state.keys())
+            if st_id not in declared_states
+        ]
+        if bad_states:
+            issues.append(f"场景 {sc.scenario_id} 引用了契约外状态 {sorted(set(bad_states))}")
+        foreign_final = [st_id for st_id in sc.expect.final_state.keys() if st_id not in allowed_state_set]
+        if foreign_final:
+            issues.append(
+                f"场景 {sc.scenario_id} expect.final_state 含非本系统归属状态 {foreign_final}（仅允许 {allowed_states}）"
+            )
+        bad_events = [ev for ev in sc.expect.events_include + sc.expect.events_exclude if ev not in declared_events]
+        if bad_events:
+            issues.append(f"场景 {sc.scenario_id} 引用了契约外事件 {sorted(set(bad_events))}")
+        foreign_events = [ev for ev in sc.expect.events_include if ev not in allowed_event_set]
+        if foreign_events:
+            issues.append(
+                f"场景 {sc.scenario_id} expect.events_include 含非本系统归属事件 {foreign_events}（仅允许 {allowed_events}）"
+            )
+        foreign_inputs: List[str] = []
+        for step in sc.steps:
+            for act in step.actions:
+                if "op" in act and (str(act.get("op")) not in ("save", "load") or not str(act.get("slot") or "").strip()):
+                    issues.append(f"场景 {sc.scenario_id} 含非法存档动作 {act}")
+                if "inject_event" in act and act["inject_event"] not in declared_events:
+                    issues.append(f"场景 {sc.scenario_id} 注入了契约外事件 {act['inject_event']}")
+                if "input" in act:
+                    inp_id = act["input"]
+                    if inp_id not in declared_inputs:
+                        issues.append(f"场景 {sc.scenario_id} 使用了契约外输入 {inp_id}")
+                    elif inp_id not in allowed_input_set and inp_id not in foreign_inputs:
+                        foreign_inputs.append(inp_id)
+        if foreign_inputs:
+            issues.append(
+                f"场景 {sc.scenario_id} 使用了非本系统归属输入 {foreign_inputs}（仅允许 {allowed_inputs}）"
+            )
+    missing_acs = sorted(expected_acs - covered_acs)
+    if missing_acs:
+        issues.append(f"未被验收场景覆盖的条款: {missing_acs}")
+    issues.extend(find_tautological_scenarios(scenarios))
+    return issues
+
+
 def _author_scenarios_via_llm(
     bundle: HandoffBundle,
     sys_item: SystemDeliverable,
@@ -780,7 +1017,9 @@ def _author_scenarios_via_llm(
         "frame 间隔不表达时长，禁止靠 frame 差区分分支。期望值只能由上述约定与需求数值推出。"
         "严禁恒真与回显：expect.events_include 绝不能全部来自同场景 steps 中的 inject_event（例如计时/事件系统严禁先 inject_event: EVT_TIMER_TICK 再断言 events_include: [\"EVT_TIMER_TICK\"]）；"
         "若场景使用 inject_event 刺激并断言状态变化（final_state 与 initial_state 不同），同场景 steps 必须同时包含至少一个本系统 owned_inputs 中的合法 input 动作，不得仅靠 inject_event 驱动状态变化；"
-        "若 coverage_requirements.negative_required 为真，必须至少编写 1 个包含本系统 owned_inputs 中合法 input 动作、断言 events_exclude 且同时具备真实状态变化或非注入 owned_events 的反向场景（禁止空跑）。"
+        "若 coverage_requirements.negative_required 为真，必须至少编写 1 个包含本系统 owned_inputs 中合法 input 动作并断言 events_exclude 的反向/抑制场景"
+        "（允许在锁死/暂停/不足等条件保持 final_state 不变且 events_include 为空，但严禁缺少 input 动作的空跑）。"
+        "请保持场景紧凑高密度：优先合并覆盖多条 AC、边界与正负路径，控制在 3~6 个精炼场景内，严禁输出 15~20 个冗余场景导致输出截断，只输出紧凑 JSON。"
         "可从接近边界的合法初值验证越界钳制，另用重复动作验证过程。frame 跳号不会自动补动作。"
         "注意：steps[].actions 的每个对象只能包含字符串键 input（或 inject_event）与可选字符串键 mode（用于区分同一输入的不同幅度/分支，严禁使用数值键如 delta/amount）。"
         '严格返回 JSON: {"scenarios": [{"schema_version": "scenario/v1", "scenario_id": "...", "req_id": "...", "covers": ["..."], "initial_state": {...}, "steps": [{"frame": 1, "actions": [{"input": "...", "mode": "..."} | {"inject_event": "..."}]}], "expect": {"final_state": {...}, "events_include": [...], "events_exclude": [...]}}]}'
@@ -804,6 +1043,7 @@ def _author_scenarios_via_llm(
         with_reasoning = True
         format_rebuilds = 0
         attempts_used = 0
+        repair_hint = ""
         while attempts_used < max_attempts:
             attempts_used += 1
             attempts_total += 1
@@ -816,15 +1056,20 @@ def _author_scenarios_via_llm(
                     api_key_env=key_env,
                     api_key=api_key or None,
                 )
+                cli_payload = dict(user_payload)
+                if repair_hint:
+                    cli_payload["revision_note"] = f"{force_revision_note}{repair_hint}"
+                cli_raw_text = ""
                 try:
                     with tempfile.TemporaryDirectory(prefix="se-scen-cli-") as cli_cwd:
                         cli_res = cli_client.invoke(
                             "scenario_author",
                             sys_prompt,
-                            user_payload,
+                            cli_payload,
                             timeout_sec=max(15, int(timeout_sec)),
                             cwd=cli_cwd,
                         )
+                    cli_raw_text = str(cli_res.raw_text or "")
                     if not cli_res.ok:
                         last_error = str(cli_res.error_message or f"{cli_runtime} 调用失败")
                         if attempts_used < max_attempts:
@@ -834,11 +1079,14 @@ def _author_scenarios_via_llm(
                     parsed = (
                         cli_res.payload
                         if isinstance(cli_res.payload, dict)
-                        else extract_json_object(cli_res.raw_text)
+                        else extract_json_object(cli_raw_text)
                     )
                     return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
                 except ValueError as exc:
-                    last_error = f"响应解析失败: {exc}"
+                    detail = _diagnose_json_parse_error(cli_raw_text, exc)
+                    truncated = _looks_truncated_json(cli_raw_text)
+                    last_error = f"响应解析失败 (len={len(cli_raw_text)}, truncated={truncated}): {detail}"
+                    repair_hint = _json_repair_instruction(truncated=truncated, detail=detail)
                     if attempts_used < max_attempts:
                         time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
                         continue
@@ -860,7 +1108,7 @@ def _author_scenarios_via_llm(
                 api_key=api_key,
                 messages=[
                     {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": user_text},
+                    {"role": "user", "content": user_text + repair_hint},
                 ],
                 api_base=api_base,
                 include_response_format=with_rf,
@@ -876,7 +1124,25 @@ def _author_scenarios_via_llm(
                     with open_http_request(req, timeout=timeout_sec) as resp:
                         raw = json.loads(read_body(resp, timeout_sec).decode("utf-8"))
                 content = extract_llm_content(raw, protocol)
-                parsed = extract_json_object(content)
+                finish_reason = extract_llm_finish_reason(raw, protocol)
+                try:
+                    parsed = extract_json_object(content)
+                except ValueError as exc:
+                    truncated = is_truncated_finish_reason(finish_reason) or _looks_truncated_json(content)
+                    detail = _diagnose_json_parse_error(content, exc)
+                    last_error = (
+                        f"响应解析失败 (finish_reason={finish_reason or 'unknown'}, "
+                        f"len={len(content)}, truncated={truncated}): {detail}"
+                    )
+                    logger.warning(
+                        "Scenario author JSON parse failed (model=%s, attempt=%s/%s): %s",
+                        active_model, attempts_used, max_attempts, last_error,
+                    )
+                    repair_hint = _json_repair_instruction(truncated=truncated, detail=detail)
+                    if attempts_used < max_attempts:
+                        time.sleep(min(base_backoff * (2 ** (attempts_used - 1)), 10.0))
+                        continue
+                    break
                 return _sanitize_authored_scenarios(parsed.get("scenarios") or [], sys_item, contract)
             except urllib.error.HTTPError as exc:
                 detail = ""
@@ -1084,58 +1350,149 @@ def author_scenarios_for_sys(
         )
         if has_key:
             try:
-                # 校验失败也切 fallback 模型重试（不只传输失败）：主模型
-                # 反复产恒真/缺覆盖场景时换脑子（2026-12-23 真跑实证）。
-                _models=[str(qa_config.get("model") or "")]
-                _fb=str(qa_config.get("fallback_model") or "").strip()
-                if _fb and _fb not in _models: _models.append(_fb)
-                _last_gap=None
-                for _mi,_model in enumerate(_models):
-                  _cfg=dict(qa_config); _cfg["model"]=_model; _cfg["fallback_model"]=""
-                  revision = force_revision_note
-                  for attempt in range(2):
-                    scenarios = _author_scenarios_via_llm(
-                        bundle, sys_item, contract, _cfg, force_revision_note=revision,
-                    )
-                    # 个别恒真场景直接剔除：剩余场景仍覆盖全部 AC 时不整集作废
-                    # （2026-12-23 真跑 SYS-001 一条空跑场景拖垮整集实证）。
-                    _taut = {e.split(":", 1)[0] for e in find_tautological_scenarios(scenarios)}
-                    if _taut and len(_taut) < len(scenarios):
-                        _kept = [s for s in scenarios if s.scenario_id not in _taut]
-                        _need = {f"{req_id}-AC{i}" for i in range(1, len(sys_item.acceptance_criteria) + 1)}
-                        if _need.issubset({c for s in _kept for c in s.covers}):
+                # 校验失败也切 fallback 模型重试（不只传输失败）；
+                # 最多 2 次通过 ModelPoolStore 探活轮转到池内健康模型。
+                _candidate_cfgs: List[Dict[str, Any]] = []
+                _primary_cfg = dict(qa_config)
+                _primary_cfg["fallback_model"] = ""
+                _candidate_cfgs.append(_primary_cfg)
+                _fb = str(qa_config.get("fallback_model") or "").strip()
+                if _fb and _fb != str(qa_config.get("model") or ""):
+                    _fb_cfg = dict(qa_config)
+                    _fb_cfg["model"] = _fb
+                    _fb_cfg["fallback_model"] = ""
+                    _candidate_cfgs.append(_fb_cfg)
+                _tried_models: Set[str] = set()
+                _pool_failovers_used = 0
+                _last_gap: Optional[OrchestratorError] = None
+                _ci = 0
+                while _ci < len(_candidate_cfgs):
+                    _cfg = _candidate_cfgs[_ci]
+                    _ci += 1
+                    _model = str(_cfg.get("model") or "")
+                    _tried_models.add(_model)
+                    revision = force_revision_note
+                    _prev_issue_sig: Optional[str] = None
+                    _model_call_failed = False
+                    for attempt in range(3):
+                        try:
+                            scenarios = _author_scenarios_via_llm(
+                                bundle, sys_item, contract, _cfg, force_revision_note=revision,
+                            )
+                        except OrchestratorError as call_err:
+                            _last_gap = call_err
+                            _model_call_failed = True
+                            break
+                        # 个别恒真场景直接剔除：若剩余场景完整通过校验+覆盖策略则立即接受；
+                        # 若至少仍覆盖全部 AC 则保留干净子集进入后续合并校验与反馈。
+                        _pruned_taut: List[str] = []
+                        _taut = {e.split(":", 1)[0] for e in find_tautological_scenarios(scenarios)}
+                        if _taut and len(_taut) < len(scenarios):
+                            _kept = [s for s in scenarios if s.scenario_id not in _taut]
+                            _need = {f"{req_id}-AC{i}" for i in range(1, len(sys_item.acceptance_criteria) + 1)}
+                            if _need.issubset({c for s in _kept for c in s.covers}):
+                                logger.warning(
+                                    "Scenario authoring dropped tautological %s for %s; kept %d",
+                                    sorted(_taut), req_id, len(_kept))
+                                _pruned_taut = sorted(_taut)
+                                scenarios = _kept
+                        val_err: Optional[OrchestratorError] = None
+                        cov_err: Optional[OrchestratorError] = None
+                        try:
+                            validate_scenarios(scenarios, sys_item, contract)
+                        except OrchestratorError as exc:
+                            if exc.code != "ERR_SCENARIO_INVALID":
+                                raise
+                            val_err = exc
+                        if val_err is None:
+                            try:
+                                assert_scenario_coverage(scenarios, sys_item, contract)
+                                _last_gap = None
+                                break
+                            except OrchestratorError as exc:
+                                if exc.code != "ERR_SCENARIO_COVERAGE_GAP":
+                                    raise
+                                cov_err = exc
+                        else:
+                            # 不被 ERR_SCENARIO_INVALID 短路：同步评估完整校验问题与覆盖缺口。
+                            try:
+                                assert_scenario_coverage(scenarios, sys_item, contract)
+                            except OrchestratorError as exc:
+                                if exc.code == "ERR_SCENARIO_COVERAGE_GAP":
+                                    cov_err = exc
+                        combined_parts: List[str] = []
+                        if val_err is not None:
+                            extra_val = _collect_scenario_validation_issues(scenarios, sys_item, contract)
+                            taut_list = (val_err.details or {}).get("tautology_errors") if isinstance(val_err.details, dict) else None
+                            detail_items: List[str] = []
+                            for item_msg in [val_err.message, *(taut_list or []), *extra_val]:
+                                text_msg = str(item_msg or "").strip()
+                                if text_msg and text_msg not in detail_items:
+                                    detail_items.append(text_msg)
+                            combined_parts.append("；".join(detail_items))
+                        if _pruned_taut:
+                            combined_parts.append(f"已自动剔除恒真场景 {_pruned_taut}，请勿重新生成")
+                        if cov_err is not None:
+                            cov_report = (cov_err.details or {}).get("coverage") if isinstance(cov_err.details, dict) else None
+                            gap_msgs = (
+                                [str(g.get("message") or "") for g in (cov_report.get("gaps") or []) if g.get("applicable", True)]
+                                if isinstance(cov_report, dict) else []
+                            )
+                            gap_text = "；".join(m for m in gap_msgs if m) or cov_err.message
+                            combined_parts.append(f"覆盖缺口：{gap_text}")
+                        combined_msg = " | ".join(p for p in combined_parts if p)
+                        _last_gap = val_err or cov_err
+                        if val_err is not None and cov_err is not None:
+                            _last_gap = OrchestratorError(
+                                val_err.code,
+                                combined_msg,
+                                {**(val_err.details or {}), "coverage_gaps": (cov_err.details or {}).get("coverage")},
+                            )
+                        issue_sig = f"{_last_gap.code if _last_gap else ''}::{combined_msg}"
+                        if _prev_issue_sig is not None and issue_sig == _prev_issue_sig:
                             logger.warning(
-                                "Scenario authoring dropped tautological %s for %s; kept %d",
-                                sorted(_taut), req_id, len(_kept))
-                            scenarios = _kept
-                    try:
-                        validate_scenarios(scenarios, sys_item, contract)
-                        assert_scenario_coverage(scenarios, sys_item, contract)
-                        _last_gap=None
-                        break
-                    except OrchestratorError as gap:
-                        _last_gap=gap
-                        if gap.code not in ("ERR_SCENARIO_INVALID", "ERR_SCENARIO_COVERAGE_GAP"):
-                            raise
+                                "Scenario authoring stagnated on identical error for %s (model=%s); stopping retries",
+                                req_id, _model,
+                            )
+                            break
+                        _prev_issue_sig = issue_sig
                         revision = (
-                            f"{force_revision_note}\n上次校验失败：{gap.message}。"
+                            f"{force_revision_note}\n上次校验失败：{combined_msg}。"
                             "请返回修正后的完整场景集。每个场景必须严格遵守单系统归属边界："
                             "steps[].actions[].input 只能使用本系统 owned_inputs，"
                             "expect.final_state 的键只能使用本系统 owned_states，"
                             "expect.events_include 只能使用本系统 owned_events（无自有事件时必须为空 []）；"
                             "跨系统禁忌事件仅允许写在 expect.events_exclude。"
                             "每个场景的 steps 必须非空且至少包含 1 个合法动作（严禁 steps=[] 或使用未声明输入导致清洗后为空步）；"
-                            "每个场景必须断言状态变化（expect.final_state 与 initial_state 不同）或实现发出的非注入事件；"
+                            "每个场景必须断言状态变化（expect.final_state 与 initial_state 不同）、实现发出的非注入事件，"
+                            "或带本系统 owned_inputs input 动作且断言非空 events_exclude 的负向/抑制场景；"
                             "严禁把 inject_event 注入的事件放进 expect.events_include（禁止回显）；"
                             "使用 inject_event 且断言状态变化时，必须在同场景 steps 中包含至少一个本系统 owned_inputs 中的合法 input 动作；"
-                            "若 coverage_requirements.negative_required 为真，反向场景须同时带本系统 input、"
-                            "events_exclude 以及真实状态变化或非注入 owned_events；"
+                            "若 coverage_requirements.negative_required 为真，反向场景须带本系统 input 与非空 events_exclude"
+                            "（允许在锁定/暂停/不足条件下保持终态不变）；"
                             "边界场景须用本系统 owned_inputs 驱动，在 expect.final_state 断言"
                             "到达上下界的终值，不能仅设置初值。"
                         )
-                  if _last_gap is None:
-                    break
-                  logger.warning("Scenario authoring model %s validation failed for %s; trying next", _model, req_id)
+                    if _last_gap is None:
+                        break
+                    logger.warning(
+                        "Scenario authoring model %s failed for %s (%s); trying next",
+                        _model, req_id, "call_error" if _model_call_failed else "validation_failed",
+                    )
+                    if _ci >= len(_candidate_cfgs) and _pool_failovers_used < 2:
+                        fo_cfg = _try_pool_failover_qa_config(
+                            _cfg,
+                            _model,
+                            f"{_last_gap.code}: {_last_gap.message}",
+                            _tried_models,
+                        )
+                        if fo_cfg is not None:
+                            _pool_failovers_used += 1
+                            logger.warning(
+                                "Scenario authoring ModelPoolStore failover #%d for %s: %s -> %s",
+                                _pool_failovers_used, req_id, _model, fo_cfg.get("model"),
+                            )
+                            _candidate_cfgs.append(fo_cfg)
                 if _last_gap is not None:
                     raise _last_gap
             except Exception as exc:

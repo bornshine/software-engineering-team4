@@ -32,9 +32,91 @@ from se_contracts.entry_contract import (
     check_html_entry_contract,
 )
 from se_contracts.schemas import TaskKind, TaskRecord
+from se_contracts.state_owner import atomic_write_text
 from se_contracts.write_scope import is_path_allowed
 
 logger = logging.getLogger(__name__)
+
+_TEMPLATE_DIR = Path(__file__).resolve().parents[1] / "se_contracts" / "templates"
+RULE_RUNTIME_TEMPLATE = _TEMPLATE_DIR / "rule_runtime.mjs"
+HTML5_MEDIA_RUNTIME_TEMPLATE = _TEMPLATE_DIR / "html5_media_runtime.mjs"
+PLATFORM_RULE_RUNTIME_REL = "game/src/platform/rule_runtime.mjs"
+PLATFORM_HTML5_MEDIA_RUNTIME_REL = "game/src/platform/html5_media_runtime.mjs"
+
+
+def _resolve_engine_plugin(engine_plugin_id: Optional[str] = None):
+    """解析引擎插件实例（兼容已发现但非默认的插件，失败安全返回 None）。"""
+    try:
+        from engine_plugins.registry import get_engine_plugin_registry
+
+        registry = get_engine_plugin_registry()
+    except Exception as exc:
+        logger.warning("无法初始化引擎插件注册表: %s", exc)
+        return None
+    pid = str(engine_plugin_id or "").strip().lower() or None
+    if pid:
+        plugin = registry.get(pid)
+        if plugin is not None:
+            return plugin
+        try:
+            return registry.resolve(pid)
+        except Exception as exc:
+            logger.warning("未找到引擎插件 %s: %s", pid, exc)
+            return None
+    try:
+        return registry.resolve(None)
+    except Exception as exc:
+        logger.warning("无法解析默认引擎插件: %s", exc)
+        return None
+
+
+def _plugin_media_guidance(engine_plugin_id: Optional[str] = None) -> str:
+    plugin = _resolve_engine_plugin(engine_plugin_id)
+    if plugin is None:
+        return ""
+    try:
+        return str(plugin.get_runtime_media_guidance() or "").strip()
+    except Exception as exc:
+        logger.warning("读取引擎插件 %s 媒体规范失败: %s", engine_plugin_id, exc)
+        return ""
+
+
+def verify_workspace_playability(
+    workspace: Path,
+    *,
+    engine_plugin_id: Optional[str] = None,
+    timeout_sec: float = 25.0,
+) -> Dict[str, Any]:
+    """跨引擎可玩性硬门入口：委托给对应 EnginePlugin.verify_playable_entry()。"""
+    plugin = _resolve_engine_plugin(engine_plugin_id)
+    if plugin is None:
+        pid = str(engine_plugin_id or "unknown").strip().lower() or "unknown"
+        return {
+            "ok": True,
+            "skipped": True,
+            "engine_plugin_id": pid,
+            "checks": {},
+            "failures": [],
+            "details": {"reason": f"engine_plugin_unavailable:{pid}"},
+        }
+    return plugin.verify_playable_entry(Path(workspace), timeout_sec=timeout_sec)
+
+
+def provision_html5_platform_runtime(workspace: Path) -> List[str]:
+    """将平台受管只读 HTML5 运行时模板（规则运行时 + 实时媒体宿主）落盘到工作区。"""
+    root = Path(workspace)
+    written: List[str] = []
+    for src, rel in (
+        (RULE_RUNTIME_TEMPLATE, PLATFORM_RULE_RUNTIME_REL),
+        (HTML5_MEDIA_RUNTIME_TEMPLATE, PLATFORM_HTML5_MEDIA_RUNTIME_REL),
+    ):
+        if not src.is_file():
+            continue
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(target, src.read_text(encoding="utf-8"))
+        written.append(rel)
+    return written
 
 GROUP_ID = "TG-INTEG-RUNTIME"
 TASK_ID = "INTEG-RUNTIME"
@@ -163,7 +245,8 @@ PRODUCE_RULES = (
     "init(overrideState) 与 step(state, action, dtMs = 0) 执行 transitions；"
     "禁止在联调代码里手写 when_state 算子匹配器（eq/ne/lt/lte/gt/gte/in/mode/clamp）"
     "或另一套顺序求值。game/src/platform/ 是平台受管只读文件，禁止产出/修改/删除。"
-    "3. generated 反馈：加载 game/src/generated/ 的 narrative/art/audio "
+    + _plugin_media_guidance("html5-web")
+    + "3. generated 反馈：加载 game/src/generated/ 的 narrative/art/audio "
     "索引与 modules_registry，状态/事件变化后按 binds/when 通用解析——"
     "when.state_condition{state_id,values}、when.event_trigger{event_id}、"
     "binds{state_id,value}、binds.event_trigger{event_id} 都兼容（字段缺失跳过"
@@ -521,6 +604,10 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
     godot = params.get("engine_family") == "godot"
     scope = "、".join(params.get("write_scope") or [])
     required = "、".join(params.get("required_files") or [])
+    plugin_id = str(params.get("engine_plugin_id") or "").strip().lower()
+    if not plugin_id:
+        plugin_id = "godot4-2d" if godot else "html5-web"
+    media_guidance = _plugin_media_guidance(plugin_id)
     if godot:
         entry_rules = (
             "入口形态：game/project.godot（config_version=5、run/main_scene="
@@ -534,7 +621,8 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "严禁直接写 RuleRuntime.create_runtime(spec)），再用返回实例调用 init() / "
             "step(state, action, dt_ms = 0.0)，禁止自写 "
             "when_state 算子匹配器；game/tools/ 是平台受管只读面。"
-            + GODOT_FINISH_RULE)
+            + GODOT_FINISH_RULE
+            + media_guidance)
     else:
         entry_rules = (
             "入口形态：纯运行时核心放写域模块目录（如 "
@@ -545,7 +633,9 @@ def produce_rules_for(params: Dict[str, Any]) -> str:
             "import 平台共享规则运行时 game/src/platform/rule_runtime.mjs"
             "（createRuntime(spec) 后 init/step(state, action, dtMs = 0)），"
             "禁止手写 when_state 算子匹配器或另一套求值；game/src/platform/ 是"
-            "平台受管只读面，禁止产出/修改。集成测试必交付 "
+            "平台受管只读面，禁止产出/修改。"
+            + media_guidance
+            + "集成测试必交付 "
             "game/tests/integration/runtime_integration.test.mjs 与 "
             "main_dom_smoke.test.mjs（node 可直跑、无第三方包、禁 jsdom、禁 "
             "import.meta patch/globalThis.import 改写模块解析，不改 "

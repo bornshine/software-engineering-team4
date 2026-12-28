@@ -1816,3 +1816,221 @@ class Godot4Plugin(GameEnginePlugin):
                 if required not in normalized:
                     errors.append(f"TECH-001 缺少 Godot 工程必需文件: {required}")
         return errors
+
+    def get_runtime_media_guidance(self) -> str:
+        return (
+            "Godot 4 实时与真实媒体硬要求："
+            "（a）单一权威状态源：在 main.gd 维持唯一权威 se_state 状态源（严禁拆出脱离系统的空壳状态），所有节点与 HUD 必须读同一份由输入与帧步进更新的权威状态；"
+            "（b）实时帧推进与确定性入口：使用 _process(delta) 推进计时器、节拍与动画游标，同时保留确定性可测的 se_drive(action: String) -> void 入口；"
+            "（c）真实美术渲染：通过 Sprite2D / Texture2D（load()/preload() 自 res://assets/art/...）加载并展示真实生成的 SVG/PNG/WebP 资源；"
+            "（d）真实音频播放：通过 AudioStreamPlayer / AudioStreamWAV（load()/preload() 自 res://assets/audio/...）加载并播放真实生成的 WAV/OGG 资源，"
+            "严禁仅靠 print 日志或元数据字段假装已接媒体。"
+        )
+
+    def verify_playable_entry(
+        self,
+        workspace: Path,
+        *,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        root = Path(workspace) / "game"
+        project_godot = root / "project.godot"
+        art_suffixes = {".svg", ".png", ".jpg", ".jpeg", ".webp"}
+        audio_suffixes = {".wav", ".mp3", ".ogg"}
+
+        def _collect(subdir: str, suffixes: set[str]) -> List[str]:
+            base = root / "assets" / subdir
+            if not base.is_dir():
+                return []
+            return sorted(
+                p.relative_to(root).as_posix()
+                for p in base.rglob("*")
+                if p.is_file() and p.suffix.lower() in suffixes
+            )
+
+        art_files = _collect("art", art_suffixes)
+        audio_files = _collect("audio", audio_suffixes)
+
+        project_text = ""
+        project_godot_exists = project_godot.is_file()
+        main_scene_res = ""
+        main_scene_path: Optional[Path] = None
+        if project_godot_exists:
+            try:
+                project_text = project_godot.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                project_text = ""
+            m_scene = re.search(r'^\s*run/main_scene\s*=\s*"([^"]+)"', project_text, re.MULTILINE)
+            if m_scene:
+                main_scene_res = m_scene.group(1).strip()
+                if main_scene_res.startswith("res://"):
+                    cand = (root / main_scene_res[len("res://"):]).resolve()
+                    try:
+                        cand.relative_to(root.resolve())
+                        main_scene_path = cand
+                    except ValueError:
+                        main_scene_path = None
+
+        main_scene_text = ""
+        main_scene_exists = bool(main_scene_path and main_scene_path.is_file())
+        if main_scene_exists and main_scene_path is not None:
+            try:
+                main_scene_text = main_scene_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                main_scene_text = ""
+            if "[gd_scene" not in main_scene_text:
+                main_scene_exists = False
+
+        # 解析主场景引用的 .gd 脚本，未引用时回退到 game/src/main.gd
+        main_script_path: Optional[Path] = None
+        main_script_res = ""
+        if main_scene_text:
+            m_gd = re.search(r'path\s*=\s*"(res://[^"]+\.gd)"', main_scene_text)
+            if m_gd:
+                main_script_res = m_gd.group(1).strip()
+                cand = (root / main_script_res[len("res://"):]).resolve()
+                try:
+                    cand.relative_to(root.resolve())
+                    main_script_path = cand
+                except ValueError:
+                    main_script_path = None
+        if main_script_path is None:
+            fallback_gd = root / "src" / "main.gd"
+            if fallback_gd.is_file():
+                main_script_path = fallback_gd
+                main_script_res = "res://src/main.gd"
+
+        main_script_text = ""
+        main_script_exists = bool(main_script_path and main_script_path.is_file())
+        if main_script_exists and main_script_path is not None:
+            try:
+                main_script_text = main_script_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                main_script_text = ""
+
+        has_state_hook = bool(
+            re.search(r"\b(?:var\s+se_state|func\s+se_get_state)\b", main_script_text)
+        )
+        has_drive_or_process = bool(
+            re.search(r"\bfunc\s+(?:se_drive|_process)\s*\(", main_script_text)
+        )
+        entry_hooks_present = bool(main_script_exists and has_state_hook and has_drive_or_process)
+
+        # 汇总工程运行时源代码（排除 tools/tests/addons）核对真实媒体接线
+        source_chunks: List[str] = []
+        if root.is_dir():
+            for ext in ("*.gd", "*.tscn"):
+                for path in sorted(root.rglob(ext)):
+                    if not path.is_file():
+                        continue
+                    rel = path.relative_to(root).as_posix()
+                    if rel.startswith(("tools/", "tests/", "addons/")):
+                        continue
+                    try:
+                        source_chunks.append(path.read_text(encoding="utf-8", errors="replace"))
+                    except OSError:
+                        continue
+        combined_source = "\n".join(source_chunks)
+
+        if art_files:
+            has_art_node_or_type = bool(
+                re.search(r"\b(?:Sprite2D|AnimatedSprite2D|TextureRect|Texture2D)\b", combined_source)
+            )
+            has_art_load = bool(
+                re.search(r"\b(?:load|preload)\s*\(|res://assets/art/|Image\.load_from_file", combined_source)
+            )
+            art_assets_wired = bool(has_art_node_or_type and has_art_load)
+        else:
+            art_assets_wired = True
+
+        if audio_files:
+            has_audio_node_or_type = bool(
+                re.search(r"\b(?:AudioStreamPlayer2D|AudioStreamPlayer|AudioStreamWAV|AudioStreamOggVorbis|AudioStreamMP3)\b", combined_source)
+            )
+            has_audio_load = bool(
+                re.search(r"\b(?:load|preload)\s*\(|res://assets/audio/", combined_source)
+            )
+            audio_assets_wired = bool(has_audio_node_or_type and has_audio_load)
+        else:
+            audio_assets_wired = True
+
+        checks: Dict[str, bool] = {
+            "project_godot_exists": project_godot_exists and bool(main_scene_res),
+            "main_scene_exists": main_scene_exists,
+            "main_script_exists": main_script_exists,
+            "entry_hooks_present": entry_hooks_present,
+            "art_assets_wired": art_assets_wired,
+            "audio_assets_wired": audio_assets_wired,
+        }
+        failures: List[str] = []
+        if not project_godot_exists:
+            failures.append("缺少 Godot 工程入口 game/project.godot")
+        elif not main_scene_res:
+            failures.append("game/project.godot 未声明 run/main_scene")
+        if not main_scene_exists:
+            failures.append(f"Godot 主场景缺失或缺少 [gd_scene] 头: {main_scene_res or 'res://scenes/main.tscn'}")
+        if not main_script_exists:
+            failures.append(f"Godot 主脚本缺失: {main_script_res or 'res://src/main.gd'}")
+        elif not entry_hooks_present:
+            missing_hooks: List[str] = []
+            if not has_state_hook:
+                missing_hooks.append("se_state / se_get_state")
+            if not has_drive_or_process:
+                missing_hooks.append("se_drive / _process")
+            failures.append(f"Godot 主脚本缺少可玩入口钩子: {', '.join(missing_hooks)}")
+        if not art_assets_wired:
+            failures.append(
+                f"项目包含 {len(art_files)} 个美术资源（如 {art_files[0]}），但未检测到 Sprite2D/Texture2D 加载引用（load/preload/res://assets/art/）"
+            )
+        if not audio_assets_wired:
+            failures.append(
+                f"项目包含 {len(audio_files)} 个音频资源（如 {audio_files[0]}），但未检测到 AudioStreamPlayer/AudioStreamWAV 加载引用（load/preload/res://assets/audio/）"
+            )
+
+        details: Dict[str, Any] = {
+            "project_godot_exists": project_godot_exists,
+            "main_scene": main_scene_res,
+            "main_script": main_script_res,
+            "art_asset_count": len(art_files),
+            "audio_asset_count": len(audio_files),
+            "headless_parse_skipped": True,
+        }
+
+        env = self.detect_environment()
+        godot_exe = str(env.executable_path or "").strip()
+        if godot_exe and Path(godot_exe).is_file() and project_godot_exists and main_scene_exists:
+            details["headless_parse_skipped"] = False
+            details["godot_executable"] = godot_exe
+            try:
+                proc = subprocess.run(
+                    [godot_exe, "--headless", "--path", str(root), "--quit"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=max(5.0, min(float(timeout_sec), 60.0)),
+                    check=False,
+                )
+                output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+                has_script_error = ("SCRIPT ERROR" in output) or ("Parse Error" in output)
+                headless_ok = (proc.returncode == 0) and (not has_script_error)
+                checks["headless_parse_ok"] = headless_ok
+                details["headless_rc"] = proc.returncode
+                details["headless_output_excerpt"] = output[:1200]
+                if not headless_ok:
+                    failures.append(
+                        f"Godot 无头解析检查未通过（rc={proc.returncode}）: {output[:300] or '未知错误'}"
+                    )
+            except Exception as exc:
+                checks["headless_parse_ok"] = False
+                details["headless_error"] = str(exc)
+                failures.append(f"Godot 无头解析检查执行异常: {exc}")
+
+        return {
+            "ok": all(checks.values()),
+            "skipped": False,
+            "engine_plugin_id": "godot4-2d",
+            "checks": checks,
+            "failures": failures,
+            "details": details,
+        }

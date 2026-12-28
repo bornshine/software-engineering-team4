@@ -154,10 +154,24 @@
   - 已完成：新增 `tree_lca_distance` 与 `apply_art_anchor_dependencies`（共享角色/美术锚点前置下游匹配 `ART` 任务）；L3 生产 `ART` 任务时自动从已合入总工程抽取 `style_anchor_reference`（≤4KB 母版 SVG/色板摘要）注入上下文；`AUD` 任务附带 0-Token `AUDIO.WAVEFORM.v1` 物理时长/前导静音检测。
 - [ ] **最小人类交付单元收口为「完整可玩切片」+ 首个切片自带增量运行时入口 + 运行时音画同帧探针（`|Δt|≤50ms`）+ 切片定向修改 UI**（留待下一里程碑整体演进，当前已通过极速精简校验 `SE_EXEC_LEAN_VERIFY=1` 与单组秒检大幅提速）。
 
-### P1 · 动态工期与切片体量管理
+### P1 · 动态工期与 L1 质量升级（2026-12-28 14:40 更新）
 
 - [x] **打通 L1 `target_dev_hours` 到 L2 编排上下文、快照与 UI 展示**（`deliberation/`、`orchestrator/engine.py`、`orchestrator/architecture_planner.py`、`frontend/app.js`）
   - 已完成：Step 0 工期设定随冻结交付包透传至 L2 `architecture_planner` 上下文、`e1_e8_state.json`、`get_session_snapshot` 及 L2 顶部 `⏱ 规定工期 Xh` 徽标（后续可进一步联动自动 `Q3→Q0` 减重）。
+- [x] **L1 运行期自动探活切模容灾 + Step 3 异步细粒度实时子进度**（`deliberation/adapters/base.py`、`deliberation/engine.py`、`deliberation/server.py`、`deliberation/step3_tree_fill.py`、`deliberation_frontend/app.js`、`styles.css`）
+  - 已完成：live 模式下遇 `401/429/502`/超时/空内容/无效 JSON 自动优先切同角色备用或调 `ModelPoolStore.failover_failed_model(..., verify_probe=True)` 探活切模重试（带并发去重锁、最多 2 次、mock 与临时测试目录严格隔离）；新增 `GET /api/projects/<pid>/step3/progress` 与 `POST /api/projects/<pid>/step3/fill {"async": true}`（`202` 非阻塞，同步调用 100% 向后兼容）；前端 Quiet Card Table 进度卡片实时展示 `系统 X/N · 场景 Y/M · 文案主笔 · 理解回读 Z/4`、活跃工种与自动切模记录（刷新页面自动续连）。
+- [x] **L1 白板设计图升级为低保真 UI 线框原型 + 关卡/场景动线图**（`deliberation/design_boards.py`）
+  - 已完成：保持 0-Token 确定性 SVG、`concept / screen / flow` 三图 ID 与 `human_notes` 便签兼容，升级为闭环核心循环图 + 重点/常规模块层级 + 工期徽标（`concept`）、16:9 视口外框 + 动态 HUD/判定条/安全区/底栏按钮/引线批注（`screen`）、大区泳道 + 缩略卡片 + 曲箭头转场 + 胜负出口（`flow`）。
+- [x] **L1 统一规范 5 类 `tree_path` 树前缀体系 + Step 4 审计检查**（`deliberation/step3_tree_fill.py`、`deliberation/step4_auditor.py`、`orchestrator/dag_builder.py`）
+  - 已完成：定义 `SHARED/CHAR/`、`SHARED/UI/`、`SHARED/AUDIO/`、`WORLD/`、`SYSTEMS/` 规范前缀与 `normalize_canonical_tree_path(...)` 归约清洗，写入 Step 3 提示词，Step 4 增设 `TREE_PATH_NON_CANONICAL` 告警检查，L2 `_ANCHOR_ART_PREFIXES` 对齐纳入 `SHARED/UI/` 精确 `reuse_group` 锚点匹配。
+- [x] **L1 Step 0 / Step 1 锚点锁定与 `refine` 优先推荐**（`deliberation/step0_boundary.py`、`deliberation/step1_ideation.py`）
+  - 已完成：自动提取并锁定 `美术风格`、`单局时长` 与 `对标参考游戏` 锚点；种子已明确 ≥2 类创意锚点时默认推荐 `refine`；Step 1 抽卡与融合提示词禁止推翻用户锁定的画风与单局微循环节奏。
+- [x] **浏览器 6 连接 HTTP/1.1 SSE 死锁解除 + L3 `/live-status` 550 倍提速 + 全屏画布非阻塞**（`deliberation_frontend/app.js`、`studio_frontend/app.js`、`frontend/app.js`、`frontend/execution.js`、`frontend/architecture.js`、`execution_plane/server.py`、`execution_plane/_service_state.py`）
+  - 已完成：移除 L1 空监听 `connectSSE`，按需开关 `liveSse`，隐藏 iframe 断开 SSE，L3 素材 `loading="lazy"` + `preload="none"`；`/live-status` 走轻量投影与缓存从 `2,100ms` 降至 `3.8ms`。
+- [x] **根治 `project60` G2 JSON/场景连环报错 + `IN_IN_*` 输入污染 + `orchestrator_runtime.yaml` 清理 + L2 顶部 G2 阻断条误显**（`se_contracts/contracts_builder.py`、`se_contracts/scenario_policy.py`、`se_contracts/scenario_runner.py`、`orchestrator_runtime.yaml`、`orchestrator/architect_registry.py`、`frontend/app.js`）
+  - 已完成：提取裸 `IN_*` 杜绝 `IN_IN_*`；解除输入驱动反向场景与恒真空跑的逻辑打架；不再短路吞掉覆盖率缺口；新增 `finish_reason` 截断感知与模型池探活切模；支持 `SE_SCENARIO_LEAN_MODE=1`；清理残留 `fallback: deterministic` 与硬编码 `fallback_model`。
+- [x] **L3 三档切片检验去形式主义 + `EnginePlugin` 双引擎解耦 + 0-Token 复古音频合成器 + 构建语法报错自动返工 + L2 切引擎防 `409` `/reload-binding`**（`execution_plane/ai.py`、`execution_plane/_service_produce.py`、`execution_plane/server.py`、`execution_plane/asset_synth.py`、`execution_plane/integ_runtime.py`、`execution_plane/html_release_entry.py`、`engine_plugins/contracts.py`、`plugins/engines/html5-web/plugin.py`、`plugins/engines/godot4-2d/plugin.py`、`se_contracts/templates/rule_runtime.mjs`、`se_contracts/templates/html5_media_runtime.mjs`、`se_contracts/harness_bootstrap.py`、`orchestrator/_engine_dispatch.py`、`run_all.py`）
+  - 已完成：`SE_EXEC_LEAN_VERIFY=1` 下 0-Token `dispatch`/`merge_ai` + 跳过 `ART/AUD/NAR` 纯文本 `AI.REVIEW.v1` 改走 0-Token SVG/WAV 物理硬检；`verify_playable_entry` 与 `get_runtime_media_guidance` 下沉进 `GameEnginePlugin`（HTML5/Godot 4 对等解耦）；22.05kHz 复古多音色 DSP 合成器已落地并重合成 `proj-040363` 全 78 WAV；`run_all.py` 默认开启 `SE_EXEC_LEAN_VERIFY=1` 与 `SE_SCENARIO_LEAN_MODE=1`。
 
 ### P2 · 延后增强
 

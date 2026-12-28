@@ -317,6 +317,9 @@
     syncState: "idle", // "idle" | "ok" | "offline"
     l1SyncTimer: null,
     l1SyncInFlight: false,
+    step3PollTimer: null,
+    step3PollProjectId: null,
+    step3Progress: null,
     pileBQueue: [],
     pileBRunning: false,
     pileBActiveId: "",
@@ -331,6 +334,15 @@
     soundOn: true,
     sse: null,
     liveSse: null,
+    liveSseCloseTimer: null,
+    studioLayerActive: (() => {
+      if (typeof window === "undefined" || window.parent === window) return true;
+      try {
+        return Boolean(window.frameElement?.classList?.contains("active"));
+      } catch (_) {
+        return true;
+      }
+    })(),
     chatOpen: false,
     chatMinimizedByUser: false,
     chatMessages: [],
@@ -614,6 +626,10 @@
     state.directorReview = data.director_review || null;
     state.reader = data.reader || null;
     state.designBoards = data.design_boards || [];
+    if (state.currentProjectId && state.currentProjectId !== data.session.project_id) {
+      stopStep3ProgressPoll();
+      state.step3Progress = null;
+    }
     state.currentProjectId = data.session.project_id;
     const hit = state.projects.find((p) => p.project_id === data.session.project_id);
     if (hit) {
@@ -1341,6 +1357,7 @@
 
   function startLiveWait(initialSpeaker, initialText, { openDrawer = true } = {}) {
     stopDiscussionReplay();
+    connectLiveStream();
     state.chatTyping = {
       [initialSpeaker.speaker_key || "lead_designer"]: {
         speaker_key: initialSpeaker.speaker_key || "lead_designer",
@@ -1357,6 +1374,7 @@
   function finishLiveWait() {
     state.chatTyping = {};
     renderChatDock();
+    disconnectLiveStream();
   }
 
   function handleLiveEvent(msg) {
@@ -1384,12 +1402,38 @@
     }
   }
 
+  function disconnectLiveStream({ immediate = false } = {}) {
+    if (state.liveSseCloseTimer) {
+      clearTimeout(state.liveSseCloseTimer);
+      state.liveSseCloseTimer = null;
+    }
+    if (!state.liveSse) return;
+    if (immediate) {
+      state.liveSse.close();
+      state.liveSse = null;
+      return;
+    }
+    state.liveSseCloseTimer = setTimeout(() => {
+      state.liveSseCloseTimer = null;
+      if (state.liveSse) {
+        state.liveSse.close();
+        state.liveSse = null;
+      }
+    }, 400);
+  }
+
   function connectLiveStream() {
+    if (state.liveSseCloseTimer) {
+      clearTimeout(state.liveSseCloseTimer);
+      state.liveSseCloseTimer = null;
+    }
+    if (new URLSearchParams(location.search).get("nosse") === "1") return;
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (state.liveSse && state.liveSse.readyState !== 2) return;
     if (state.liveSse) {
       state.liveSse.close();
       state.liveSse = null;
     }
-    if (new URLSearchParams(location.search).get("nosse") === "1") return;
     try {
       const es = new EventSource(withApiBase(`/api/live/stream?channel=${encodeURIComponent(STREAM_ID)}`));
       ["phase", "typing", "message", "done"].forEach((evName) => {
@@ -1474,15 +1518,11 @@
   }
 
   function connectSSE(projectId) {
+    // 已停用无监听器的常驻事件流，避免占满 HTTP/1.1 同源 6 连接池；
+    // L1 状态同步统一由 startL1SyncPolling() 与 step3/progress 轮询负责。
     if (state.sse) {
       state.sse.close();
       state.sse = null;
-    }
-    if (!projectId || new URLSearchParams(location.search).get("nosse") === "1") return;
-    try {
-      state.sse = new EventSource(withApiBase(`/api/projects/${encodeURIComponent(projectId)}/events/stream`));
-    } catch (_) {
-      /* 忽略 */
     }
   }
 
@@ -1642,6 +1682,9 @@
     if (state.pageMode === "models") {
       renderModelsPage(stage);
       return;
+    }
+    if (state.pageMode !== "workspace" || !state.session || state.viewStep !== "step3" || state.step3PollProjectId !== state.currentProjectId) {
+      stopStep3ProgressPoll();
     }
     if (!state.session || state.viewStep === "step0") renderStep0(stage);
     else if (state.viewStep === "step1") renderStep1(stage);
@@ -3795,6 +3838,199 @@
   }
 
   /* ---------------- Step 3 · 展开设计 ---------------- */
+  function stopStep3ProgressPoll() {
+    if (state.step3PollTimer) {
+      clearTimeout(state.step3PollTimer);
+      state.step3PollTimer = null;
+    }
+    state.step3PollProjectId = null;
+  }
+
+  function shortStep3Model(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "备用模型";
+    return s.includes("/") ? s.split("/").pop() : s;
+  }
+
+  function humanizeStep3Error(raw) {
+    const txt = String(raw || "")
+      .replace(/Traceback[\s\S]*$/i, "")
+      .replace(/^\[?ERR_[A-Z0-9_]+\]?\s*:?\s*/i, "")
+      .trim();
+    if (!txt) return "生成详细设计时遇到中断，请稍后重试。";
+    return txt.length > 220 ? `${txt.slice(0, 220)}…` : txt;
+  }
+
+  function renderStep3ProgressHtml(prog) {
+    if (!prog || prog.status === "idle") return "";
+    const status = prog.status || "running";
+    const pct = Math.max(0, Math.min(100, Math.round(Number(prog.percent || 0))));
+    const elapsed = Math.max(0, Math.round(Number(prog.elapsed_sec || 0)));
+    const sysDone = Number(prog.systems_done || 0);
+    const sysTot = Number(prog.systems_total || 0);
+    const scnDone = Number(prog.scenes_done || 0);
+    const scnTot = Number(prog.scenes_total || 0);
+    const echoDone = Number(prog.echoes_done || 0);
+    const echoTot = Number(prog.echoes_total || 4);
+    const copyDone = Boolean(prog.copywriting_done);
+    const copyStateText = copyDone
+      ? "已完成"
+      : prog.phase === "copywriting" || (prog.active_workers || []).some((w) => String(w).includes("文案") || String(w).includes("叙事"))
+      ? "进行中"
+      : "待开始";
+    const phaseLabel =
+      status === "error"
+        ? "生成已中断"
+        : status === "done"
+        ? "全部完成"
+        : prog.phase_label || "并行撰写中";
+    const workers = Array.isArray(prog.active_workers) ? prog.active_workers.filter(Boolean) : [];
+    const failovers = Array.isArray(prog.failovers) ? prog.failovers : [];
+
+    const workersHtml = workers.length
+      ? `<div class="s3-progress-workers">${workers
+          .map(
+            (w) =>
+              `<span class="s3-worker-chip"><span class="s3-worker-dot" aria-hidden="true"></span>${esc(w)}</span>`
+          )
+          .join("")}</div>`
+      : "";
+
+    const failoversHtml = failovers.length
+      ? `<div class="s3-progress-failovers">${failovers
+          .slice(-4)
+          .map(
+            (f) =>
+              `<span class="s3-failover-pill">已自动切模：${esc(shortStep3Model(f.from_model))} → ${esc(shortStep3Model(f.to_model))}</span>`
+          )
+          .join("")}</div>`
+      : "";
+
+    const errorHtml =
+      status === "error"
+        ? `<div class="s3-progress-error"><strong>本次生成未完成：</strong>${esc(humanizeStep3Error(prog.error))}</div>`
+        : "";
+
+    const milestoneText =
+      status === "error"
+        ? "你可以检查模型连接后点击右上角「重试生成详细设计」。"
+        : prog.current_label || "正在推进详细设计生成…";
+
+    return `
+      <div class="s3-progress-head">
+        <div class="s3-progress-title-row">
+          <span class="s3-progress-phase ${status === "error" ? "is-err" : status === "done" ? "is-done" : "is-run"}">${esc(phaseLabel)}</span>
+          <span class="s3-progress-elapsed">已耗时 ${elapsed}s</span>
+        </div>
+        <span class="s3-progress-pct">${pct}%</span>
+      </div>
+      <div class="s3-progress-track" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+        <div class="s3-progress-fill ${status === "running" ? "is-animated" : ""} ${status === "error" ? "is-err" : ""}" style="width:${pct}%"></div>
+      </div>
+      <div class="s3-progress-metrics">
+        <span class="s3-metric-pill ${sysTot > 0 && sysDone >= sysTot ? "is-done" : ""}">系统 ${sysDone}/${sysTot}</span>
+        <span class="s3-metric-pill ${scnTot > 0 && scnDone >= scnTot ? "is-done" : ""}">场景 ${scnDone}/${scnTot}</span>
+        <span class="s3-metric-pill ${copyDone ? "is-done" : ""}">文案主笔（${copyStateText}）</span>
+        <span class="s3-metric-pill ${echoTot > 0 && echoDone >= echoTot ? "is-done" : ""}">理解回读 ${echoDone}/${echoTot}</span>
+      </div>
+      ${workersHtml}
+      <div class="s3-progress-milestone">${esc(milestoneText)}</div>
+      ${failoversHtml}
+      ${errorHtml}
+    `;
+  }
+
+  function updateStep3ProgressPanel(prog) {
+    const panel = $("step3-progress-panel");
+    const btn = $("btn-run-step3");
+    if (!panel) return;
+    if (!prog || prog.status === "idle") {
+      panel.classList.add("hidden");
+      panel.innerHTML = "";
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "生成详细设计 →";
+      }
+      return;
+    }
+    panel.classList.remove("hidden");
+    panel.classList.toggle("is-error", prog.status === "error");
+    panel.innerHTML = renderStep3ProgressHtml(prog);
+    if (btn) {
+      if (prog.status === "running") {
+        btn.disabled = true;
+        btn.textContent = "各专家并行撰写中…";
+      } else if (prog.status === "error") {
+        btn.disabled = false;
+        btn.textContent = "重试生成详细设计 →";
+      } else {
+        btn.disabled = false;
+        btn.textContent = "生成详细设计 →";
+      }
+    }
+  }
+
+  function startStep3ProgressPoll(pid) {
+    stopStep3ProgressPoll();
+    state.step3PollProjectId = pid;
+    connectLiveStream();
+
+    const tick = async () => {
+      if (
+        state.pageMode !== "workspace" ||
+        state.viewStep !== "step3" ||
+        state.currentProjectId !== pid ||
+        state.step3PollProjectId !== pid
+      ) {
+        stopStep3ProgressPoll();
+        disconnectLiveStream();
+        return;
+      }
+      try {
+        const prog = await api("GET", `/api/projects/${encodeURIComponent(pid)}/step3/progress`);
+        if (
+          state.pageMode !== "workspace" ||
+          state.viewStep !== "step3" ||
+          state.currentProjectId !== pid ||
+          state.step3PollProjectId !== pid
+        ) {
+          return;
+        }
+        state.step3Progress = prog;
+        if (prog.status === "done") {
+          stopStep3ProgressPoll();
+          updateStep3ProgressPanel(prog);
+          const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+          finishLiveWait();
+          applySessionPayload(data, { autoFollowStage: true });
+          toast("详细设计已生成", "ok");
+          return;
+        }
+        if (prog.status === "error") {
+          stopStep3ProgressPoll();
+          finishLiveWait();
+          updateStep3ProgressPanel(prog);
+          toast(humanizeStep3Error(prog.error), "err");
+          return;
+        }
+        if (prog.status === "idle") {
+          stopStep3ProgressPoll();
+          disconnectLiveStream();
+          updateStep3ProgressPanel(prog);
+          return;
+        }
+        updateStep3ProgressPanel(prog);
+        state.step3PollTimer = setTimeout(tick, 1200);
+      } catch (_) {
+        if (state.step3PollProjectId === pid && state.viewStep === "step3" && state.currentProjectId === pid) {
+          state.step3PollTimer = setTimeout(tick, 2000);
+        }
+      }
+    };
+
+    state.step3PollTimer = setTimeout(tick, 1200);
+  }
+
   function renderStep3(container) {
     const s = state.session;
     const skel = s.step2.frozen_skeleton;
@@ -3825,6 +4061,7 @@
             </div>
           </div>
           ${openNotesRibbonHtml(s, "生成详细设计与文案包时会优先落实你的发言")}
+          <div id="step3-progress-panel" class="s3-progress-panel hidden" aria-live="polite"></div>
           <div class="game-card gold-card outline-preview-card">
             <div class="outline-cols">
               <div class="outline-group">
@@ -3839,26 +4076,88 @@
           </div>
         </div>
       `;
+
+      const pid = s.project_id;
+      if (state.step3Progress && state.step3Progress.project_id === pid && state.step3Progress.status !== "idle") {
+        updateStep3ProgressPanel(state.step3Progress);
+        if (state.step3Progress.status === "running") {
+          startStep3ProgressPoll(pid);
+        }
+      }
+
+      // 页面刷新或切回 Step 3 时，自动探查后端是否已有运行中的生成任务并接续进度条
+      void (async () => {
+        try {
+          const prog = await api("GET", `/api/projects/${encodeURIComponent(pid)}/step3/progress`);
+          if (state.viewStep !== "step3" || state.currentProjectId !== pid || state.pageMode !== "workspace") return;
+          if (prog && prog.status === "running") {
+            state.step3Progress = prog;
+            updateStep3ProgressPanel(prog);
+            startStep3ProgressPoll(pid);
+          } else if (prog && prog.status === "error") {
+            state.step3Progress = prog;
+            updateStep3ProgressPanel(prog);
+          } else if (prog && prog.status === "done") {
+            const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+            if (Object.keys(data?.session?.step3?.system_fills || {}).length > 0) {
+              applySessionPayload(data, { autoFollowStage: true });
+            }
+          }
+        } catch (_) {
+          /* 忽略探活失败，保留手动按钮 */
+        }
+      })();
+
       $("btn-run-step3").onclick = async () => {
         const el = $("btn-run-step3");
         el.disabled = true;
         el.textContent = "各专家并行撰写中…";
         playTone("deal");
-        startLiveWait({ speaker_key: "specialist:system", speaker_name: "系统专家", suit: "⬡" }, "正在召集各部门同时展开系统规则与场景细节…", { openDrawer: true });
+        startLiveWait(
+          { speaker_key: "specialist:system", speaker_name: "系统专家", suit: "⬡" },
+          "正在召集各部门同时展开系统规则与场景细节…",
+          { openDrawer: true }
+        );
         try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step3/fill`, {});
+          const res = await api("POST", `/api/projects/${encodeURIComponent(pid)}/step3/fill`, { async: true });
+          if (res && res.accepted && res.progress) {
+            state.step3Progress = res.progress;
+            updateStep3ProgressPanel(res.progress);
+            startStep3ProgressPoll(pid);
+            return;
+          }
           finishLiveWait();
-          applySessionPayload(data, { autoFollowStage: true });
+          applySessionPayload(res, { autoFollowStage: true });
           toast("详细设计已生成", "ok");
         } catch (err) {
           finishLiveWait();
-          el.disabled = false;
-          el.textContent = "生成详细设计 →";
-          toast(err.message, "err");
+          const errProg = {
+            project_id: pid,
+            status: "error",
+            phase: "error",
+            phase_label: "生成已中断",
+            percent: 0,
+            elapsed_sec: 0,
+            systems_done: 0,
+            systems_total: skel.systems.length,
+            scenes_done: 0,
+            scenes_total: skel.world_regions.reduce((a, r) => a + r.leaves.length, 0),
+            copywriting_done: false,
+            echoes_done: 0,
+            echoes_total: 4,
+            active_workers: [],
+            failovers: [],
+            error: err.message,
+          };
+          state.step3Progress = errProg;
+          updateStep3ProgressPanel(errProg);
+          toast(humanizeStep3Error(err.message), "err");
         }
       };
       return;
     }
+
+    stopStep3ProgressPoll();
 
     const sysTierMap = Object.fromEntries(skel.systems.map((x) => [x.sys_id, x.focus_tier]));
     const sysCards = Object.values(s3.system_fills)
@@ -6129,7 +6428,7 @@
   }
 
   async function pollL1BackendOnce() {
-    if (document.hidden || state.l1SyncInFlight) return;
+    if (document.hidden || !state.studioLayerActive || state.l1SyncInFlight) return;
     if (state.pageMode !== "workspace" || !state.currentProjectId || state.viewStep === "step0") return;
     state.l1SyncInFlight = true;
     try {
@@ -6300,7 +6599,15 @@
     if ($("btn-chat-replay")) {
       $("btn-chat-replay").onclick = () => replayDiscussion();
     }
-    connectLiveStream();
+    const closeAllSse = () => {
+      disconnectLiveStream({ immediate: true });
+      if (state.sse) {
+        state.sse.close();
+        state.sse = null;
+      }
+    };
+    window.addEventListener("pagehide", closeAllSse);
+    window.addEventListener("beforeunload", closeAllSse);
     $("btn-settings").onclick = () => {
       state.pageMode = state.pageMode === "models" ? "workspace" : "models";
       renderAll();
@@ -6449,6 +6756,20 @@
                 enabled.map((p) => `<option value="${esc(p.plugin_id)}">${esc(p.manifest?.name || p.plugin_id)}</option>`).join("");
             })
             .catch(() => {});
+        } else if (msg.type === "studio:layer-active") {
+          const nextActive = Boolean(msg.active);
+          const becameActive = nextActive && !state.studioLayerActive;
+          state.studioLayerActive = nextActive;
+          if (!nextActive) {
+            if (!state.step3PollProjectId && !Object.keys(state.chatTyping || {}).length) {
+              disconnectLiveStream({ immediate: true });
+            }
+          } else if (becameActive) {
+            void pollL1BackendOnce();
+            if (state.step3PollProjectId || Object.keys(state.chatTyping || {}).length) {
+              connectLiveStream();
+            }
+          }
         } else if (msg.type === "studio:request-state") {
           emitL1State();
         }

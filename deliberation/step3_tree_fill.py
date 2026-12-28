@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
@@ -23,6 +24,182 @@ from .schemas import (
 )
 
 ALL_DISCIPLINES: List[DisciplineName] = ["system", "narrative", "art", "audio"]
+
+CANONICAL_TREE_PREFIXES: Tuple[str, ...] = (
+    "SHARED/CHAR/",
+    "SHARED/UI/",
+    "SHARED/AUDIO/",
+    "WORLD/",
+    "SYSTEMS/",
+)
+
+CANONICAL_TREE_PATH_RULE = (
+    "【统一归档路径规范（tree_path 仅允许以下 5 类前缀）】"
+    "SHARED/CHAR/<角色名或编号>：跨场景复用的角色/主角/NPC 视觉与设定母版；"
+    "SHARED/UI/<组件名>：全局 HUD、按钮、弹窗、字体/图标等跨场景共享 UI 视觉与文案总则；"
+    "SHARED/AUDIO/<音色或母带名>：全局共享音效、母带/闪避、通用 BGM 骨架；"
+    "WORLD/<大区编号>/<场景编号>：绑定具体场景的叙事、场景美术、场景音频"
+    "（同场景不同工种必须共享同一 WORLD/<大区>/<场景> 前缀，便于下游按树距离同切片打包）；"
+    'SYSTEMS/<系统编号>：纯程序系统规则交付（仅限 discipline == "system"）。'
+)
+
+_CHAR_HINT_RE = re.compile(
+    r"(?:^|[^A-Z0-9])(CHAR|CHARACTER|HERO|PROTAGONIST|NPC|DRAGON|PLAYER|AVATAR|PORTRAIT|SPRITE|BOSS|ENEMY|MONSTER)(?:$|[^A-Z0-9])"
+    r"|主角|角色|人物|立绘|恶龙|怪物|小怪",
+    re.IGNORECASE,
+)
+_TRAILING_DISC_TAGS = frozenset({"ART", "AUDIO", "AUD", "NARRATIVE", "NAR", "SYSTEM", "SYS"})
+
+
+def _clean_tree_segments(raw_path: Optional[str]) -> List[str]:
+    if not raw_path:
+        return []
+    text = str(raw_path).strip().replace("\\", "/").strip("/")
+    return [seg.strip() for seg in text.split("/") if seg.strip() and seg.strip() not in (".", "..")]
+
+
+def _is_char_related(*texts: Optional[str]) -> bool:
+    for t in texts:
+        if t and _CHAR_HINT_RE.search(str(t)):
+            return True
+    return False
+
+
+def is_canonical_tree_path(tree_path: str) -> bool:
+    """判定 tree_path 是否严格符合 L1 五类规范前缀且包含非空叶子段。"""
+    if not tree_path or not isinstance(tree_path, str):
+        return False
+    raw = tree_path.strip()
+    if not raw or "\\" in raw or raw.startswith("/") or raw.endswith("/") or "//" in raw:
+        return False
+    segs = [s.strip() for s in raw.split("/")]
+    if any(not s or s in (".", "..") for s in segs):
+        return False
+    for prefix in CANONICAL_TREE_PREFIXES:
+        if raw.startswith(prefix):
+            prefix_segs = len(prefix.rstrip("/").split("/"))
+            return len(segs) > prefix_segs
+    return False
+
+
+def normalize_canonical_tree_path(
+    raw_path: str,
+    *,
+    discipline: str,
+    req_id: str = "",
+    default_path: str = "",
+    reuse_group: Optional[str] = None,
+    title: str = "",
+) -> str:
+    """确定性把 LLM 输出的历史/杂乱 tree_path 归一到五类统一规范前缀。"""
+    disc = str(discipline or "").strip().lower()
+    raw_segs = _clean_tree_segments(raw_path)
+    def_segs = _clean_tree_segments(default_path)
+    upper = [s.upper() for s in raw_segs]
+    def_upper = [s.upper() for s in def_segs]
+    rg_segs = _clean_tree_segments(reuse_group or "")
+    rid_clean = str(req_id or "").strip()
+    rid_segs = _clean_tree_segments(rid_clean)
+
+    def _fallback_leaf(extra: Optional[str] = None) -> str:
+        for cand in (rg_segs, rid_segs, _clean_tree_segments(extra)):
+            if cand:
+                return "/".join(cand)
+        return "CORE"
+
+    # system 工种必须落在 SYSTEMS/<ID>
+    if disc == "system":
+        if len(raw_segs) >= 2 and upper[0] == "SYSTEMS":
+            return "SYSTEMS/" + "/".join(raw_segs[1:])
+        if len(def_segs) >= 2 and def_upper[0] == "SYSTEMS":
+            return "SYSTEMS/" + "/".join(def_segs[1:])
+        return "SYSTEMS/" + (rid_segs[0] if rid_segs else _fallback_leaf("/".join(raw_segs)))
+
+    # 非 system 工种：已规范的 WORLD / SHARED/{CHAR,UI,AUDIO}
+    if len(raw_segs) >= 2 and upper[0] == "WORLD":
+        w_segs = list(raw_segs[1:])
+        if w_segs and w_segs[-1].upper() in _TRAILING_DISC_TAGS:
+            if len(raw_segs) >= 4 or (
+                len(def_segs) >= 2 and def_upper[0] == "WORLD" and upper[:-1] == def_upper
+            ):
+                w_segs = w_segs[:-1]
+        if w_segs:
+            return "WORLD/" + "/".join(w_segs)
+
+    if len(raw_segs) >= 3 and upper[0] == "SHARED" and upper[1] in ("CHAR", "UI", "AUDIO"):
+        return f"SHARED/{upper[1]}/" + "/".join(raw_segs[2:])
+
+    # 历史/杂乱共享美术路径
+    if len(raw_segs) >= 2 and tuple(upper[:2]) in (
+        ("SHARED", "ART"),
+        ("ART", "COMMON"),
+        ("COMMON", "ART"),
+        ("ASSETS", "ART"),
+    ):
+        leaf = "/".join(raw_segs[2:]) or _fallback_leaf()
+        bucket = "SHARED/CHAR" if _is_char_related(leaf, title, rid_clean, reuse_group) else "SHARED/UI"
+        return f"{bucket}/{leaf}"
+
+    # 历史/杂乱共享叙事/文案总则路径
+    if len(raw_segs) >= 2 and tuple(upper[:2]) == ("COPY", "GUIDE"):
+        return "SHARED/UI/COPY-GUIDE"
+    if len(raw_segs) >= 2 and tuple(upper[:2]) in (
+        ("SHARED", "NARRATIVE"),
+        ("NARRATIVE", "COMMON"),
+        ("NAR", "COMMON"),
+    ):
+        leaf = "/".join(raw_segs[2:]) or "COPY-GUIDE"
+        bucket = "SHARED/CHAR" if _is_char_related(leaf, title, rid_clean, reuse_group) else "SHARED/UI"
+        return f"{bucket}/{leaf}"
+
+    # 历史/杂乱共享音频路径
+    if len(raw_segs) >= 2 and tuple(upper[:2]) in (
+        ("AUDIO", "COMMON"),
+        ("SHARED", "SFX"),
+        ("SHARED", "BGM"),
+    ):
+        leaf = "/".join(raw_segs[2:]) or (upper[1] if upper[1] != "COMMON" else _fallback_leaf())
+        return f"SHARED/AUDIO/{leaf}"
+    if len(raw_segs) >= 2 and upper[0] in ("SFX", "BGM"):
+        return "SHARED/AUDIO/" + "/".join(raw_segs[1:])
+
+    # Step 3A common_deliverables 常把 art/audio/narrative 挂在 SYSTEMS/<SYS-ID>[/<sub...>]
+    if len(raw_segs) >= 2 and upper[0] == "SYSTEMS":
+        sub_leaf = "/".join(raw_segs[2:])
+        leaf = sub_leaf or ("/".join(rg_segs) if rg_segs else raw_segs[1])
+        if disc == "audio":
+            return f"SHARED/AUDIO/{leaf}"
+        if disc == "art":
+            bucket = "SHARED/CHAR" if _is_char_related(leaf, title, rid_clean, reuse_group) else "SHARED/UI"
+            return f"{bucket}/{leaf}"
+        if disc == "narrative":
+            if rid_clean.upper().startswith("NAR-COPY-GUIDE"):
+                return "SHARED/UI/COPY-GUIDE"
+            bucket = "SHARED/CHAR" if _is_char_related(leaf, title, rid_clean, reuse_group) else "SHARED/UI"
+            return f"{bucket}/{leaf}"
+
+    # 仅写了 SHARED/CHAR、SHARED/UI、SHARED/AUDIO 缺少叶子
+    if len(raw_segs) == 2 and upper[0] == "SHARED" and upper[1] in ("CHAR", "UI", "AUDIO"):
+        return f"SHARED/{upper[1]}/{_fallback_leaf()}"
+
+    # 空路径或无前缀路径：优先沿用规范的 WORLD/* default_path，否则按工种推导
+    if len(def_segs) >= 2 and def_upper[0] == "WORLD":
+        return normalize_canonical_tree_path(
+            "/".join(def_segs),
+            discipline=disc,
+            req_id=rid_clean,
+            default_path="",
+            reuse_group=reuse_group,
+            title=title,
+        )
+
+    slug = "/".join(raw_segs) or _fallback_leaf()
+    if disc == "audio":
+        return f"SHARED/AUDIO/{slug}"
+    if disc == "narrative" and rid_clean.upper().startswith("NAR-COPY-GUIDE"):
+        return "SHARED/UI/COPY-GUIDE"
+    bucket = "SHARED/CHAR" if _is_char_related(slug, title, rid_clean, reuse_group) else "SHARED/UI"
+    return f"{bucket}/{slug}"
 
 FROZEN_CANONICAL_RULE = (
     "【冻结骨架唯一事实源】payload.frozen_skeleton 是整部游戏已冻结的设定底稿，payload.seed_idea 是最高边界。"
@@ -79,6 +256,7 @@ COPYWRITING_PROMPT = (
     "6. scenes[*].acceptance_criteria 每项也按 L1 验收意图格式书写：以 [HARD] / [TARGET range=min~max] / "
     "[TARGET range=min~max target<=V]（越小越好） / [TARGET range=min~max target>=V]（越大越好） / "
     "[ADVISORY] 开头，写清玩家可观察的结果，不写测试脚本、场景文件路径或运行命令。\n"
+    f"{CANONICAL_TREE_PATH_RULE}\n"
     f"{UI_SIMPLICITY_HARD_RULE}\n"
     "严格只输出一个合法 JSON 对象："
     '{"style_guide": str, "characters": [{"name": str, "role": str, "voice": str}], '
@@ -243,6 +421,14 @@ def _sanitize_deliverable_dict(
         out["discipline"] = default_disc if default_disc in ("system", "narrative", "art", "audio") else "system"
     out.setdefault("tree_path", default_tree_path)
     out.setdefault("title", f"{out['req_id']} 交付需求")
+    out["tree_path"] = normalize_canonical_tree_path(
+        str(out.get("tree_path") or ""),
+        discipline=out["discipline"],
+        req_id=str(out.get("req_id") or ""),
+        default_path=default_tree_path,
+        reuse_group=str(out.get("reuse_group") or "") or None,
+        title=str(out.get("title") or ""),
+    )
 
     # 1.4 & 1.6: linked_gdd_ref 归一化（兼容 list / 分号拼接 / 非法占位如 GDD-GLOBAL）
     raw_ref = out.get("linked_gdd_ref")
@@ -347,6 +533,7 @@ def run_step3_tree_fill(
     *,
     human_directives: Optional[List[str]] = None,
     emit: Optional[LiveEmitter] = None,
+    on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Step3State:
     """
     Step 3 · 沿同一棵冻结骨架树单遍填充：
@@ -377,6 +564,7 @@ def run_step3_tree_fill(
                 "你是程序系统纯需求专家。严格遵循“只写 What 不写 How”，严禁出现任何引擎名/脚本后缀/类名。"
                 f"{STEP3_ROLE_HINTS['system']}"
                 f"{ACCEPTANCE_INTENT_RULE}"
+                f"{CANONICAL_TREE_PATH_RULE}"
                 f"{UI_SIMPLICITY_HARD_RULE}"
                 f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
                 f"{FROZEN_CANONICAL_RULE}"
@@ -521,6 +709,7 @@ def run_step3_tree_fill(
                 (
                     f"你是{DISCIPLINE_ROLE_ZH.get(disc, disc)}纯需求专家。{STEP3_ROLE_HINTS.get(disc, '')}"
                     f"{ACCEPTANCE_INTENT_RULE}"
+                    f"{CANONICAL_TREE_PATH_RULE}"
                     f"{UI_SIMPLICITY_HARD_RULE}"
                     f"{HUMAN_DIRECTIVES_PROMPT_RULE}"
                     f"{FROZEN_CANONICAL_RULE}"
@@ -584,6 +773,64 @@ def run_step3_tree_fill(
     for disc in ("narrative", "art", "audio"):
         safe_emit(emit, f"specialist:{disc}", registry.get(f"specialist:{disc}"), kind="typing", step="step3", text="正在同步展开关键场景情绪节拍与工种详设清单…")
 
+    progress_lock = threading.Lock()
+    systems_total = len(skeleton.systems)
+    systems_done = 0
+    scenes_total = len(all_leaves)
+    scenes_done = 0
+    matrix_done = False
+    copywriting_done = False
+    echoes_total = len(ALL_DISCIPLINES)
+    echoes_done = 0
+    total_units = max(1, systems_total + scenes_total + 1 + 1 + echoes_total)
+    sys_title_map = {s.sys_id: s.title for s in skeleton.systems}
+    scene_title_map = {lf.scene_id: lf.title for _, lf in all_leaves}
+    active_workers: List[str] = (
+        [f"系统 · {s.title}" for s in skeleton.systems]
+        + ["并发仲裁矩阵"]
+        + [f"场景 · {lf.title}" for _, lf in all_leaves]
+    )
+
+    def _emit_progress(phase: str, phase_label: str, current_label: str = "") -> None:
+        if on_progress is None:
+            return
+        with progress_lock:
+            completed_units = (
+                systems_done
+                + scenes_done
+                + (1 if matrix_done else 0)
+                + (1 if copywriting_done else 0)
+                + echoes_done
+            )
+            percent = 100 if phase == "done" else min(100, int(round(completed_units * 100 / total_units)))
+            payload: Dict[str, Any] = {
+                "phase": phase,
+                "phase_label": phase_label,
+                "systems_done": systems_done,
+                "systems_total": systems_total,
+                "scenes_done": scenes_done,
+                "scenes_total": scenes_total,
+                "matrix_done": matrix_done,
+                "copywriting_done": copywriting_done,
+                "echoes_done": echoes_done,
+                "echoes_total": echoes_total,
+                "completed_units": completed_units,
+                "total_units": total_units,
+                "percent": percent,
+                "current_label": current_label,
+                "active_workers": list(active_workers)[:8],
+            }
+        try:
+            on_progress(payload)
+        except Exception:
+            pass
+
+    def _remove_worker(label: str) -> None:
+        if label in active_workers:
+            active_workers.remove(label)
+
+    _emit_progress("filling", "并行展开系统与场景", f"正在启动 {len(active_workers)} 项并行任务")
+
     sys_map: Dict[str, SystemNodeFill] = {}
     world_map: Dict[str, WorldSceneFill] = {}
     total_tasks = len(skeleton.systems) + len(all_leaves) + 1
@@ -600,6 +847,10 @@ def run_step3_tree_fill(
             if kind == "sys":
                 sf = f.result()
                 sys_map[sf.sys_id] = sf
+                with progress_lock:
+                    systems_done += 1
+                    _remove_worker(f"系统 · {sys_title_map.get(sf.sys_id, sf.system_deliverable.title)}")
+                _emit_progress("filling", "并行展开系统与场景", f"已完成系统 · {sf.system_deliverable.title}")
                 safe_emit(
                     emit,
                     "specialist:system",
@@ -611,9 +862,18 @@ def run_step3_tree_fill(
                 )
             elif kind == "matrix":
                 step3.system_interaction_matrix = f.result()
+                with progress_lock:
+                    matrix_done = True
+                    _remove_worker("并发仲裁矩阵")
+                _emit_progress("filling", "并行展开系统与场景", "已完成并发仲裁矩阵")
             else:
                 wf = f.result()
                 world_map[wf.scene_id] = wf
+                sc_label = scene_title_map.get(wf.scene_id, wf.scene_id)
+                with progress_lock:
+                    scenes_done += 1
+                    _remove_worker(f"场景 · {sc_label}")
+                _emit_progress("filling", "并行展开系统与场景", f"已完成场景 · {sc_label}")
                 first_beat = wf.emotion_beats[0] if wf.emotion_beats else "已完成场景节奏编排"
                 safe_emit(
                     emit,
@@ -633,15 +893,37 @@ def run_step3_tree_fill(
             step3.world_fills[lf.scene_id] = world_map[lf.scene_id]
 
     # ---- 3B+：文案填充（玩法/美术/音频定稿后，由叙事文案主笔写出玩家可见文案，并入现有叙事需求表） ----
+    with progress_lock:
+        active_workers = ["文案主笔"]
+    _emit_progress("copywriting", "撰写场景文案", "正在撰写角色名册与各场景文案")
     generate_copywriting_pack(boundary, skeleton, canon_entries, step3, registry, human_directives=directives, emit=emit)
+    with progress_lock:
+        copywriting_done = True
+        active_workers = []
+    _emit_progress("copywriting", "撰写场景文案", "已完成场景文案")
 
     # ---- 3C：$0 Python DFS Tree Reduce 确定性归并 ----
+    with progress_lock:
+        active_workers = ["确定性归并器"]
+    _emit_progress("reducing", "归并策划案与需求表", "正在归并总策划案与四张纯需求表")
     tree_reduce(boundary, skeleton, step3)
 
     # ---- 3D：四工种通读各自归并后的整张需求表，生成全局 understanding_echo ----
+    with progress_lock:
+        active_workers = [f"理解复述 · {DISCIPLINE_ROLE_ZH.get(d, d)}" for d in ALL_DISCIPLINES]
+    _emit_progress("echoes", "四部门理解复述", "四部门正在独立通读总表并复述理解")
+
+    def _on_echo_done(disc: str) -> None:
+        nonlocal echoes_done
+        disc_zh = DISCIPLINE_ROLE_ZH.get(disc, disc)
+        with progress_lock:
+            echoes_done += 1
+            _remove_worker(f"理解复述 · {disc_zh}")
+        _emit_progress("echoes", "四部门理解复述", f"已完成复述 · {disc_zh}")
+
     generate_whole_table_echoes(
         boundary, step3, registry, skeleton=skeleton,
-        human_directives=directives, emit=emit,
+        human_directives=directives, emit=emit, on_echo_done=_on_echo_done,
     )
     # 回填进归并草稿
     for disc in ALL_DISCIPLINES:
@@ -649,6 +931,9 @@ def run_step3_tree_fill(
             step3.reduced_requirements[disc]["understanding_echo"] = step3.understanding_echoes[disc].model_dump(
                 mode="json"
             )
+    with progress_lock:
+        active_workers = []
+    _emit_progress("done", "全部完成", "策划案与四张纯需求表已生成完毕")
     return step3
 
 
@@ -876,12 +1161,20 @@ def generate_copywriting_pack(
             linked_ref = leaf.linked_gdd_refs[0] if leaf.linked_gdd_refs else default_gdd_ref
             if linked_ref not in sys_title_by_gdd and sys_title_by_gdd:
                 linked_ref = default_gdd_ref
+            copy_req_id = _add_req_id(f"NAR-COPY-{leaf.scene_id}")
+            copy_title = f"「{leaf.title}」角色对白与界面文案"
             wf.deliverables.append(
                 DeliverableDraft(
-                    req_id=_add_req_id(f"NAR-COPY-{leaf.scene_id}"),
+                    req_id=copy_req_id,
                     discipline="narrative",
-                    tree_path=leaf.tree_path,
-                    title=f"「{leaf.title}」角色对白与界面文案",
+                    tree_path=normalize_canonical_tree_path(
+                        leaf.tree_path,
+                        discipline="narrative",
+                        req_id=copy_req_id,
+                        default_path=leaf.tree_path,
+                        title=copy_title,
+                    ),
+                    title=copy_title,
                     linked_gdd_ref=linked_ref,
                     priority="P0",
                     size_hint="S",
@@ -910,12 +1203,20 @@ def generate_copywriting_pack(
             voice = c.get("voice") or "口吻与全局基调一致"
             guide_lines.append(f"- {c['name']}（{role}）：{voice}")
         guide_lines.append("【使用说明】各场景角色对白与界面文案必须沿用本名册中的角色名与口吻；新登场角色需在本总则内登记。")
+        guide_req_id = _add_req_id("NAR-COPY-GUIDE")
+        guide_title = "全局角色名册与文案风格（文案总则）"
         sf_anchor.common_deliverables.append(
             DeliverableDraft(
-                req_id=_add_req_id("NAR-COPY-GUIDE"),
+                req_id=guide_req_id,
                 discipline="narrative",
-                tree_path=anchor_sys.tree_path,
-                title="全局角色名册与文案风格（文案总则）",
+                tree_path=normalize_canonical_tree_path(
+                    anchor_sys.tree_path,
+                    discipline="narrative",
+                    req_id=guide_req_id,
+                    default_path="SHARED/UI/COPY-GUIDE",
+                    title=guide_title,
+                ),
+                title=guide_title,
                 linked_gdd_ref=anchor_sys.gdd_id,
                 priority="P0",
                 size_hint="S",
@@ -956,11 +1257,19 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
     art_items: List[Dict[str, Any]] = []
     aud_items: List[Dict[str, Any]] = []
 
-    def _serialize_deliverable(d: DeliverableDraft) -> Dict[str, Any]:
+    def _serialize_deliverable(d: DeliverableDraft, *, default_path: str = "") -> Dict[str, Any]:
+        canon_path = normalize_canonical_tree_path(
+            d.tree_path,
+            discipline=d.discipline,
+            req_id=d.req_id,
+            default_path=default_path,
+            reuse_group=d.reuse_group,
+            title=d.title,
+        )
         if d.discipline == "system":
             return {
                 "req_id": d.req_id,
-                "tree_path": d.tree_path,
+                "tree_path": canon_path,
                 "title": d.title,
                 "linked_gdd_ref": d.linked_gdd_ref,
                 "priority": d.priority,
@@ -975,7 +1284,7 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
         if d.discipline == "narrative":
             return {
                 "req_id": d.req_id,
-                "tree_path": d.tree_path,
+                "tree_path": canon_path,
                 "title": d.title,
                 "linked_gdd_ref": d.linked_gdd_ref,
                 "priority": d.priority,
@@ -989,7 +1298,7 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
         if d.discipline == "art":
             out: Dict[str, Any] = {
                 "req_id": d.req_id,
-                "tree_path": d.tree_path,
+                "tree_path": canon_path,
                 "title": d.title,
                 "linked_gdd_ref": d.linked_gdd_ref,
                 "priority": d.priority,
@@ -1004,7 +1313,7 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
             return out
         return {
             "req_id": d.req_id,
-            "tree_path": d.tree_path,
+            "tree_path": canon_path,
             "title": d.title,
             "linked_gdd_ref": d.linked_gdd_ref,
             "priority": d.priority,
@@ -1048,7 +1357,7 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
         # 兼容历史填肉数据：LLM 可能把 req_id 写成 REQ-SYS-001 等别名；归并前强制归一为骨架 sys_id，
         # 否则按 owner_sys == req_id 的符号归属判断会把全部 state/event 过滤为空，触发跨表闭合误报。
         sf.system_deliverable.req_id = sys_node.sys_id
-        bucket_map["system"].append(_serialize_deliverable(sf.system_deliverable))
+        bucket_map["system"].append(_serialize_deliverable(sf.system_deliverable, default_path=sys_node.tree_path))
         copy_guide_lines: List[str] = []
         for cd in sf.common_deliverables:
             bucket_map[cd.discipline].append(_serialize_deliverable(cd))
@@ -1103,7 +1412,7 @@ def tree_reduce(boundary: Step0Boundary, skeleton: GameTreeSkeleton, step3: Step
             for beat in wf.emotion_beats:
                 md_sections.append(f"- {beat}")
             for d in wf.deliverables:
-                bucket_map[d.discipline].append(_serialize_deliverable(d))
+                bucket_map[d.discipline].append(_serialize_deliverable(d, default_path=wf.tree_path))
                 if d.discipline == "narrative" and d.req_id.startswith("NAR-COPY-"):
                     md_sections.append(f"- **场景文案（{d.title}）**：")
                     md_sections.extend(f"  - {ln.strip()}" for ln in d.deliverable_spec.splitlines() if ln.strip())
@@ -1234,6 +1543,7 @@ def generate_whole_table_echoes(
     skeleton: Optional[GameTreeSkeleton] = None,
     human_directives: Optional[List[str]] = None,
     emit: Optional[LiveEmitter] = None,
+    on_echo_done: Optional[Callable[[str], None]] = None,
 ) -> None:
     """Step 3D：四工种各自通读归并后的整张需求表，独立生成 ≤150 字全局 understanding_echo。"""
     for d in ALL_DISCIPLINES:
@@ -1282,6 +1592,11 @@ def generate_whole_table_echoes(
         for f in as_completed(futs):
             disc, echo = f.result()
             step3.understanding_echoes[disc] = echo
+            if on_echo_done is not None:
+                try:
+                    on_echo_done(disc)
+                except Exception:
+                    pass
             safe_emit(
                 emit,
                 f"specialist:{disc}",

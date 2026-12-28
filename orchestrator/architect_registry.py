@@ -219,7 +219,7 @@ class ArchitectModelRegistry:
             ),
             "max_repair_rounds": _bounded_int(block.get("max_repair_rounds"), 2, minimum=0, maximum=5),
             "reasoning_effort": normalize_reasoning_effort(block.get("reasoning_effort")),
-            "fallback": str(block.get("fallback", DEFAULT_ARCHITECT_CONFIG["fallback"]) or "deterministic"),
+            "fallback": str(block.get("fallback", DEFAULT_ARCHITECT_CONFIG["fallback"]) or "").strip() or "error",
             "record_plan": bool(block.get("record_plan", True)),
         }
         return spec
@@ -256,6 +256,7 @@ class ArchitectModelRegistry:
                     self._spec[key] = raw[key]
             self._spec["adapter"] = self._normalize_adapter(self._spec)
             self._spec["reasoning_effort"] = normalize_reasoning_effort(self._spec.get("reasoning_effort"))
+            self._spec["fallback"] = str(self._spec.get("fallback") or "").strip() or "error"
             self._spec["mode"] = "mock" if self.force_mock else self._spec["adapter"]
         except Exception as exc:
             logger.warning("Failed to load architect model settings: %s", exc)
@@ -323,7 +324,7 @@ class ArchitectModelRegistry:
                 "max_attempts": spec["max_attempts"],
                 "max_repair_rounds": spec["max_repair_rounds"],
                 "reasoning_effort": spec.get("reasoning_effort", ""),
-                "fallback": spec["fallback"],
+                "fallback": str(spec.get("fallback") or "").strip() or "error",
                 "record_plan": spec["record_plan"],
                 "mode": "off" if not self.can_generate() else ("mock" if (self.force_mock or spec["adapter"] == "mock") else spec["adapter"]),
                 "enabled": bool(self.can_generate()),

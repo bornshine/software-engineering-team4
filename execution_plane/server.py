@@ -5,7 +5,7 @@ from __future__ import annotations
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import json
 import logging
 import mimetypes
@@ -66,8 +66,78 @@ _AUTORUN_CHAIN_REPLAY_LIMIT = 64
 _AUTO_REWORKABLE_TOTAL_CODES = frozenset({
     "E8_L2_QA_FAILED",
     "E8_BUILD_SMOKE_FAILED",
+    "E8_UNIT_TEST_FAILED",
     "E8_SEAM_VERIFY_FAILED",
+    "ERR_COMPILE",
+    "BUILD.SMOKE",
+    "CONTRACT.ID.CLOSED",
 })
+_DETERMINISTIC_TOTAL_REJECT_CODES = frozenset({
+    "E8_BUILD_SMOKE_FAILED",
+    "E8_UNIT_TEST_FAILED",
+    "ERR_COMPILE",
+    "BUILD.SMOKE",
+    "CONTRACT.ID.CLOSED",
+})
+_DETERMINISTIC_TOTAL_REJECT_MARKERS = (
+    "e8_build_smoke_failed",
+    "e8_unit_test_failed",
+    "syntaxerror",
+    "referenceerror",
+    "err_compile",
+    "build.smoke",
+    "parse error",
+    "contract.id.closed",
+)
+_HUMAN_ONLY_TOTAL_REJECT_CODES = frozenset({
+    "SUSPENDED_REQ_DEFECT",
+    "E8_ARTIFACT_DIGEST",
+})
+
+
+def _extract_deterministic_rejection_code(
+    pending_review: Optional[Dict[str, Any]],
+    failure: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Return matching deterministic build/syntax/test rejection code if safe to auto-rework."""
+    pr = pending_review if isinstance(pending_review, dict) else {}
+    fail = failure if isinstance(failure, dict) else {}
+    raw_code = str(pr.get("failure_code") or fail.get("code") or "").strip().upper()
+    if raw_code in _HUMAN_ONLY_TOTAL_REJECT_CODES:
+        return None
+    if raw_code in _DETERMINISTIC_TOTAL_REJECT_CODES:
+        return raw_code
+    haystack_parts = [
+        str(pr.get("reason") or ""),
+        str(pr.get("proposed_evidence") or ""),
+        str(fail.get("detail") or ""),
+        str(fail.get("code") or ""),
+    ]
+    ev = fail.get("evidence")
+    if isinstance(ev, (dict, list)):
+        try:
+            haystack_parts.append(json.dumps(ev, ensure_ascii=False))
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(ev, str):
+        haystack_parts.append(ev)
+    haystack = " ".join(haystack_parts).lower()
+    for marker in _DETERMINISTIC_TOTAL_REJECT_MARKERS:
+        if marker in haystack:
+            return raw_code or marker.upper()
+    return None
+
+
+def _is_auto_reworkable_total_rejection(
+    pending_review: Optional[Dict[str, Any]],
+    failure: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """True only when a total_reject pending_review is a deterministic build/syntax/test failure."""
+    if not isinstance(pending_review, dict):
+        return False
+    if str(pending_review.get("stage") or "").strip() != "total_reject":
+        return False
+    return _extract_deterministic_rejection_code(pending_review, failure) is not None
 
 
 def _autorun_chain_clock() -> float:
@@ -566,6 +636,13 @@ class StandaloneExecutionRuntime:
         self._autorun_chain_replays: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._sessions: Dict[str, SessionState] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
+        self._snapshot_cache_lock = threading.Lock()
+        self._snapshot_cache: Dict[Tuple[str, str], Tuple[Tuple[Any, ...], float, Any]] = {}
+        self._snapshot_flight_locks: Dict[Tuple[str, str], threading.Lock] = {}
+        self._snapshot_mutation_gen: Dict[str, int] = {}
+        self._snapshot_global_gen: int = 0
+        self._active_autoruns: Dict[str, int] = {}
+        self._snapshot_cache_ttl: float = 1.5
         self._default_roster_path = self.state_root / "_default_ai_roster.json"
         self._default_roster: Optional[Dict[str, Any]] = self._load_default_roster()
         self._loaded_projects_path = self.state_root / "_loaded_projects.json"
@@ -682,6 +759,7 @@ class StandaloneExecutionRuntime:
             try:
                 self.service.reconcile(session, bundle, recovery_only=True,
                                        merger_reconcile=False)
+                self.invalidate_snapshot_cache(session.project_id)
                 reconciled.append(session.project_id)
             except Exception as exc:
                 errors.append({"project_id": session.project_id,
@@ -1263,6 +1341,7 @@ class StandaloneExecutionRuntime:
             raw_mode = str(
                 self._default_roster.get("pool_mode") or self._default_roster.get("mode") or "live"
             ).strip().lower()
+            self.invalidate_snapshot_cache()
             return {"updated_projects": updated, "mode": "mock" if raw_mode == "mock" else "live"}
 
     def effective_mode(self) -> str:
@@ -1337,7 +1416,106 @@ class StandaloneExecutionRuntime:
                 logger.exception(
                     "startup execution reconcile failed [project=%s]",
                     session.project_id)
+            self.invalidate_snapshot_cache(session.project_id)
             return session
+
+    def reload_project_binding(
+        self,
+        project_id: str,
+        *,
+        handoff_dir: str,
+        engine_plugin_id: str,
+        plan_sha256: str = "",
+    ) -> Dict[str, Any]:
+        """Safely reload a project's handoff & engine binding ONLY when 0 packages are merged."""
+        if not project_id or not isinstance(project_id, str):
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少有效的 project_id。")
+        raw_hdir = str(handoff_dir or "").strip()
+        if not raw_hdir:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
+        req_engine = str(engine_plugin_id or "").strip().lower()
+        if not req_engine:
+            raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 engine_plugin_id 参数。")
+        target = Path(raw_hdir).expanduser()
+        if not target.is_absolute():
+            target = self.base_dir / target
+        target = target.resolve()
+        if not target.is_dir() or not (target / "manifest.json").is_file():
+            raise OrchestratorError("ERR_HANDOFF_NOT_FOUND", "handoff_dir 不存在或缺少 manifest.json。")
+
+        merged_count = 0
+        with self._lock:
+            db_path = Path(self.service.database)
+            if db_path.is_file():
+                with closing(sqlite3.connect(str(db_path), timeout=30.0)) as db:
+                    has_tp = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='total_packages'"
+                    ).fetchone()
+                    if has_tp:
+                        row = db.execute(
+                            "SELECT COUNT(*) FROM total_packages "
+                            "WHERE project_id=? AND status IN ('MERGED', 'ACCEPTED', 'MILESTONE_ACTIVE', 'ACTIVE')",
+                            (project_id,),
+                        ).fetchone()
+                        merged_count = int(row[0] or 0) if row else 0
+            if merged_count > 0:
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    f"项目 {project_id} 已有 {merged_count} 个已合流包，禁止切换引擎重载绑定。",
+                    {"merged_packages": merged_count, "project_id": project_id},
+                )
+            # Validate handoff & engine plugin BEFORE clearing stale pre-merge DB rows.
+            from se_contracts.contract_validator import validate_handoff_for_execution
+
+            auxiliary_mode = str((self.config or {}).get("ingest", {}).get("auxiliary_files", "compat"))
+            validated_bundle = validate_handoff_for_execution(target, auxiliary_mode=auxiliary_mode)
+            if validated_bundle.manifest.project_id != project_id:
+                raise OrchestratorError(
+                    "ERR_EXEC_CONFLICT",
+                    f"reload_project_binding 的 handoff 项目 ID ({validated_bundle.manifest.project_id}) 与目标 ({project_id}) 不一致。",
+                )
+            propose_tech_profile(
+                validated_bundle,
+                engine_plugin_id=req_engine,
+                selection_source="engine_switch_reload",
+            )
+            if db_path.is_file():
+                with closing(sqlite3.connect(str(db_path), timeout=30.0)) as db, db:
+                    has_ep = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_plans'"
+                    ).fetchone()
+                    if has_ep:
+                        db.execute("DELETE FROM execution_plans WHERE project_id=?", (project_id,))
+                    has_ti = db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='total_integration'"
+                    ).fetchone()
+                    if has_ti:
+                        db.execute(
+                            "DELETE FROM total_integration WHERE project_id=? AND (head_commit IS NULL OR head_commit='')",
+                            (project_id,),
+                        )
+            sess = self.load_handoff(
+                target,
+                engine_plugin_id=req_engine,
+                selection_source="engine_switch_reload",
+                _persist=True,
+            )
+            save_gens = getattr(self.service, "_save_gens", None)
+            if isinstance(save_gens, dict):
+                for k in [key for key in save_gens if key[0] == project_id]:
+                    save_gens.pop(k, None)
+            self.invalidate_snapshot_cache(project_id)
+            return {
+                "ok": True,
+                "project_id": sess.project_id,
+                "spec_version": sess.spec_version,
+                "engine_plugin_id": sess.tech_profile.engine_plugin_id if sess.tech_profile else req_engine,
+                "engine_selection_source": sess.tech_profile.engine_selection_source if sess.tech_profile else "engine_switch_reload",
+                "handoff_dir": sess.handoff_dir,
+                "merged_packages": 0,
+                "previous_plan_sha256": str(plan_sha256 or "").strip(),
+                "plan_sha256_reset": True,
+            }
 
     def list_projects(self) -> List[str]:
         with self._lock:
@@ -1372,9 +1550,179 @@ class StandaloneExecutionRuntime:
         with self._lock:
             return self._require_project(project_id)
 
+    def _ensure_snapshot_cache_state(self) -> None:
+        if not hasattr(self, "_snapshot_cache_lock"):
+            self._snapshot_cache_lock = threading.Lock()
+            self._snapshot_cache = {}
+            self._snapshot_flight_locks = {}
+            self._snapshot_mutation_gen = {}
+            self._snapshot_global_gen = 0
+            self._active_autoruns = {}
+            self._snapshot_cache_ttl = 1.5
+
+    def invalidate_snapshot_cache(self, project_id: Optional[str] = None) -> None:
+        self._ensure_snapshot_cache_state()
+        with self._snapshot_cache_lock:
+            if project_id is None:
+                self._snapshot_global_gen += 1
+                self._snapshot_cache.clear()
+            else:
+                self._snapshot_mutation_gen[project_id] = self._snapshot_mutation_gen.get(project_id, 0) + 1
+                for k in [k for k in self._snapshot_cache if k[0] == project_id]:
+                    self._snapshot_cache.pop(k, None)
+
+    def _snapshot_flight_lock(self, project_id: str, variant: str) -> threading.Lock:
+        self._ensure_snapshot_cache_state()
+        key = (project_id, variant)
+        with self._snapshot_cache_lock:
+            lock = self._snapshot_flight_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._snapshot_flight_locks[key] = lock
+            return lock
+
+    def _snapshot_cache_key(self, project_id: str, session: SessionState) -> Optional[Tuple[Any, ...]]:
+        self._ensure_snapshot_cache_state()
+        svc = getattr(self, "service", None)
+        if svc is None or not hasattr(svc, "database") or not hasattr(svc, "_connect"):
+            return None
+        db_path = getattr(svc, "database", None)
+        if db_path is None or not Path(db_path).exists():
+            return None
+        spec = session.spec_version
+        key = (project_id, spec)
+        try:
+            with closing(svc._connect()) as db:
+                ev_row = db.execute(
+                    "SELECT COALESCE(MAX(seq), 0), COUNT(*) FROM execution_events "
+                    "WHERE project_id=? AND spec_version=?",
+                    key,
+                ).fetchone()
+                ev_seq, ev_cnt = int(ev_row[0] or 0), int(ev_row[1] or 0)
+                usage_row = db.execute(
+                    "SELECT COALESCE(SUM(calls_used), 0), COALESCE(SUM(cost_used), 0), "
+                    "COALESCE(MAX(updated_at), 0) FROM execution_usage "
+                    "WHERE project_id=? AND spec_version=?",
+                    key,
+                ).fetchone()
+                calls_u = int(usage_row[0] or 0)
+                cost_u = round(float(usage_row[1] or 0.0), 6)
+                usage_ts = float(usage_row[2] or 0.0)
+                ai_row = db.execute(
+                    "SELECT COALESCE(revision, 0) FROM execution_ai_settings WHERE project_id=?",
+                    (project_id,),
+                ).fetchone()
+                ai_rev = int(ai_row[0] or 0) if ai_row else 0
+                try:
+                    ti_row = db.execute(
+                        "SELECT state_revision, updated_at, state, head_commit, rework_generation "
+                        "FROM total_integration WHERE project_id=? AND spec_version=?",
+                        key,
+                    ).fetchone()
+                    ti_sig = tuple(ti_row) if ti_row else ()
+                except sqlite3.OperationalError:
+                    ti_sig = ()
+                try:
+                    te_row = db.execute(
+                        "SELECT COALESCE(MAX(id), 0) FROM total_events "
+                        "WHERE project_id=? AND spec_version=?",
+                        key,
+                    ).fetchone()
+                    te_max = int(te_row[0] or 0) if te_row else 0
+                except sqlite3.OperationalError:
+                    te_max = 0
+                try:
+                    tp_row = db.execute(
+                        "SELECT COUNT(*) FROM total_packages "
+                        "WHERE project_id=? AND spec_version=?",
+                        key,
+                    ).fetchone()
+                    tp_cnt = int(tp_row[0] or 0) if tp_row else 0
+                except sqlite3.OperationalError:
+                    tp_cnt = 0
+            save_gens = getattr(svc, "_save_gens", None)
+            save_gen = int(save_gens.get(key, 0)) if isinstance(save_gens, dict) else 0
+            with self._snapshot_cache_lock:
+                global_gen = self._snapshot_global_gen
+                mut_gen = self._snapshot_mutation_gen.get(project_id, 0)
+                active_ar = self._active_autoruns.get(project_id, 0)
+            return (
+                global_gen,
+                mut_gen,
+                save_gen,
+                active_ar,
+                spec,
+                str(getattr(session, "project_state", "")),
+                bool(getattr(svc, "force_mock", False)),
+                ev_seq,
+                ev_cnt,
+                calls_u,
+                cost_u,
+                usage_ts,
+                ai_rev,
+                ti_sig,
+                te_max,
+                tp_cnt,
+            )
+        except Exception:
+            return None
+
+    def _get_cached_snapshot(self, project_id: str, variant: str, session: SessionState, builder):
+        self._ensure_snapshot_cache_state()
+        cache_slot = (project_id, variant)
+        ttl = float(getattr(self, "_snapshot_cache_ttl", 1.5))
+        ck = self._snapshot_cache_key(project_id, session)
+        if ck is None:
+            return builder()
+        now = time.monotonic()
+        with self._snapshot_cache_lock:
+            entry = self._snapshot_cache.get(cache_slot)
+            if entry is not None and entry[0] == ck and (now - entry[1]) < ttl:
+                return entry[2]
+        flight = self._snapshot_flight_lock(project_id, variant)
+        with flight:
+            ck = self._snapshot_cache_key(project_id, session)
+            if ck is None:
+                return builder()
+            now = time.monotonic()
+            with self._snapshot_cache_lock:
+                entry = self._snapshot_cache.get(cache_slot)
+                if entry is not None and entry[0] == ck and (now - entry[1]) < ttl:
+                    return entry[2]
+            value = builder()
+            after_ck = self._snapshot_cache_key(project_id, session)
+            if after_ck == ck:
+                with self._snapshot_cache_lock:
+                    self._snapshot_cache[cache_slot] = (ck, time.monotonic(), value)
+            return value
+
+    def _build_light_snapshot(self, session: SessionState, bundle: HandoffBundle) -> Dict[str, Any]:
+        try:
+            return self.service.snapshot(session, bundle, include_heavy=False)
+        except TypeError:
+            return self.service.snapshot(session, bundle)
+
     def get_snapshot(self, project_id: str) -> Dict[str, Any]:
         session, bundle = self._project_refs(project_id)
         return self.service.snapshot(session, bundle)
+
+    def get_live_status_snapshot(self, project_id: str) -> Dict[str, Any]:
+        session, bundle = self._project_refs(project_id)
+        return self._get_cached_snapshot(
+            project_id,
+            "light",
+            session,
+            lambda: self._build_light_snapshot(session, bundle),
+        )
+
+    def get_snapshot_json(self, project_id: str) -> bytes:
+        session, bundle = self._project_refs(project_id)
+        return self._get_cached_snapshot(
+            project_id,
+            "full_json",
+            session,
+            lambda: (json.dumps(self.service.snapshot(session, bundle), ensure_ascii=False) + "\n").encode("utf-8"),
+        )
 
     def get_screen(self, project_id: str) -> Dict[str, Any]:
         session, bundle = self._project_refs(project_id)
@@ -1390,7 +1738,10 @@ class StandaloneExecutionRuntime:
         if body is None:  # 只读不拿写锁
             return self.service.ai_settings(session, None)
         with self._lock:  # 写 roster 仍串行化
-            return self.service.ai_settings(session, body)
+            try:
+                return self.service.ai_settings(session, body)
+            finally:
+                self.invalidate_snapshot_cache(project_id)
 
     def health_snapshot(self) -> Dict[str, Any]:
         """F9：/api/health 快路径——不拿 _lock、不查 DB、不逐项目读 roster。
@@ -1424,8 +1775,12 @@ class StandaloneExecutionRuntime:
                     session, calls=calls, cost=cost,
                     authorization_id=body.get("authorization_id"),
                 )
+            self.invalidate_snapshot_cache(project_id)
 
-        return self.service.execute_command(session, bundle, action, body, allow_live=allow_live, on_usage=_on_usage)
+        try:
+            return self.service.execute_command(session, bundle, action, body, allow_live=allow_live, on_usage=_on_usage)
+        finally:
+            self.invalidate_snapshot_cache(project_id)
 
     def _autorun_project_lock(self, project_id: str) -> threading.Lock:
         """同一项目同一时刻只允许一个 autorun 驱动，避免并发 claim/重复提交。"""
@@ -1484,6 +1839,22 @@ class StandaloneExecutionRuntime:
                 locks[project_id] = lock
             return lock
 
+    def _autorun_enter(self, project_id: str) -> None:
+        self._ensure_snapshot_cache_state()
+        with self._snapshot_cache_lock:
+            self._active_autoruns[project_id] = self._active_autoruns.get(project_id, 0) + 1
+        self.invalidate_snapshot_cache(project_id)
+
+    def _autorun_exit(self, project_id: str) -> None:
+        self._ensure_snapshot_cache_state()
+        with self._snapshot_cache_lock:
+            cur = self._active_autoruns.get(project_id, 0)
+            if cur <= 1:
+                self._active_autoruns.pop(project_id, None)
+            else:
+                self._active_autoruns[project_id] = cur - 1
+        self.invalidate_snapshot_cache(project_id)
+
     def autorun_group(
         self,
         project_id: str,
@@ -1501,14 +1872,18 @@ class StandaloneExecutionRuntime:
             else self._autorun_project_lock(project_id)
         )
         with lock:
-            return self._autorun_group_impl(
-                project_id,
-                group_id=explicit_gid or None,
-                approve_pending=approve_pending,
-                allow_live=allow_live,
-                max_workers=max_workers,
-                reset_retries=reset_retries,
-            )
+            self._autorun_enter(project_id)
+            try:
+                return self._autorun_group_impl(
+                    project_id,
+                    group_id=explicit_gid or None,
+                    approve_pending=approve_pending,
+                    allow_live=allow_live,
+                    max_workers=max_workers,
+                    reset_retries=reset_retries,
+                )
+            finally:
+                self._autorun_exit(project_id)
 
     def autorun_wave(
         self,
@@ -1821,16 +2196,20 @@ class StandaloneExecutionRuntime:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", "command_id 必须为非空字符串（<=200 字符）。")
             command_id = command_id.strip()
         with self._autorun_project_lock(project_id):
-            return self._autorun_chain_impl(
-                project_id,
-                max_groups=max_groups,
-                max_errors=max_errors,
-                max_duration_sec=max_duration_sec,
-                approve_pending=approve_pending,
-                allow_live=allow_live,
-                max_workers=max_workers,
-                command_id=command_id,
-            )
+            self._autorun_enter(project_id)
+            try:
+                return self._autorun_chain_impl(
+                    project_id,
+                    max_groups=max_groups,
+                    max_errors=max_errors,
+                    max_duration_sec=max_duration_sec,
+                    approve_pending=approve_pending,
+                    allow_live=allow_live,
+                    max_workers=max_workers,
+                    command_id=command_id,
+                )
+            finally:
+                self._autorun_exit(project_id)
 
     def _autorun_group_impl(
         self,
@@ -2016,6 +2395,7 @@ class StandaloneExecutionRuntime:
             with self._lock:
                 sess_for_reset, _ = self._require_project(project_id)
                 self.service.reset_autorun_retries(sess_for_reset, target_gid)
+            self.invalidate_snapshot_cache(project_id)
             snap = self.get_snapshot(project_id)
 
         steps: List[Dict[str, Any]] = []
@@ -2047,9 +2427,118 @@ class StandaloneExecutionRuntime:
                     return None
             return code
 
+        def _resolve_deterministic_pending_review(grp_obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            if _auto_total_rework_depth >= max_auto_total_rework:
+                return None
+            pr = grp_obj.get("pending_review")
+            if not isinstance(pr, dict):
+                return None
+            last_rej = grp_obj.get("last_total_rejection")
+            failure = last_rej.get("failure") if isinstance(last_rej, dict) else None
+            if not _is_auto_reworkable_total_rejection(pr, failure):
+                return None
+            code = _extract_deterministic_rejection_code(pr, failure) or "DETERMINISTIC_BUILD_FAILURE"
+            items_map = grp_obj.get("items") or {}
+            cand = grp_obj.get("candidate") or {}
+            cand_items = cand.get("items") or {}
+            if not cand.get("candidate_id") or not cand.get("package_sha256") or not pr.get("review_id"):
+                return None
+            proposed_scope = str(pr.get("proposed_scope") or "").strip().lower()
+            chosen_scope: Optional[str] = None
+            chosen_tid: Optional[str] = None
+            if proposed_scope in ("total_merge", "merge_itself", "orchestrator_merge"):
+                chosen_scope = "total_merge" if proposed_scope == "orchestrator_merge" else proposed_scope
+            else:
+                prop_tid = pr.get("proposed_task_id")
+                if isinstance(prop_tid, str) and prop_tid in items_map and prop_tid in cand_items:
+                    it = items_map[prop_tid]
+                    if isinstance(it, dict) and it.get("rigidity") != "RIGID" and not it.get("sampled"):
+                        chosen_scope = "item"
+                        chosen_tid = prop_tid
+                if chosen_scope is None:
+                    reason_text = str(pr.get("reason") or "")
+                    for tid in cand_items:
+                        it = items_map.get(tid)
+                        if (
+                            f"[{tid}]" in reason_text
+                            and isinstance(it, dict)
+                            and it.get("rigidity") != "RIGID"
+                            and not it.get("sampled")
+                        ):
+                            chosen_scope = "item"
+                            chosen_tid = tid
+                            break
+                if chosen_scope is None:
+                    for tid in cand_items:
+                        it = items_map.get(tid)
+                        if isinstance(it, dict) and it.get("rigidity") != "RIGID" and not it.get("sampled"):
+                            chosen_scope = "item"
+                            chosen_tid = tid
+                            break
+            if chosen_scope is None:
+                return None
+            return {
+                "code": code,
+                "review_id": pr["review_id"],
+                "candidate_id": cand["candidate_id"],
+                "package_sha256": cand["package_sha256"],
+                "scope": chosen_scope,
+                "target_task_id": chosen_tid,
+                "evidence": pr.get("proposed_evidence"),
+                "reason": str(pr.get("reason") or code),
+            }
+
         def _maybe_auto_rework_total(record_step) -> None:
             nonlocal snap, stopped_reason
             cur_grp = (snap.get("groups") or {}).get(target_gid) or {}
+            resolved_plan = _resolve_deterministic_pending_review(cur_grp)
+            if resolved_plan is not None:
+                auth_id_val = (cur_grp.get("manifest") or {}).get("authorization_id")
+                resolve_body: Dict[str, Any] = {
+                    "spec_version": spec_version,
+                    "group_id": target_gid,
+                    "authorization_id": auth_id_val,
+                    "expected_revision": cur_grp["state_revision"],
+                    "review_id": resolved_plan["review_id"],
+                    "candidate_id": resolved_plan["candidate_id"],
+                    "package_sha256": resolved_plan["package_sha256"],
+                    "scope": resolved_plan["scope"],
+                    "reason": f"自动打回确定性构建/语法错误并重修：{resolved_plan['reason'][:1600]}",
+                    "command_id": str(uuid4()),
+                }
+                if resolved_plan.get("target_task_id"):
+                    resolve_body["target_task_id"] = resolved_plan["target_task_id"]
+                if resolved_plan.get("evidence"):
+                    resolve_body["evidence"] = resolved_plan["evidence"]
+                try:
+                    snap = self.apply_command(project_id, "resolve", resolve_body, allow_live=allow_live)
+                except Exception as exc:
+                    _capture_error("auto_resolve_total_reject", exc, resolved_plan.get("target_task_id"))
+                    return
+                record_step({
+                    "action": "auto_resolve_total_reject",
+                    "group_id": target_gid,
+                    "attempt": _auto_total_rework_depth + 1,
+                    "scope": resolved_plan["scope"],
+                    "target_task_id": resolved_plan.get("target_task_id"),
+                    "code": resolved_plan["code"],
+                })
+                stopped_reason = None
+                sub = self._autorun_group_impl(
+                    project_id,
+                    group_id=target_gid,
+                    approve_pending=approve_pending,
+                    allow_live=allow_live,
+                    max_workers=max_workers,
+                    reset_retries=False,
+                    _auto_total_rework_depth=_auto_total_rework_depth + 1,
+                )
+                snap = sub["snapshot"]
+                for s_item in sub.get("steps") or []:
+                    record_step(s_item)
+                errors.extend(sub.get("errors") or [])
+                stopped_reason = sub.get("stopped_reason")
+                return
             code = _auto_rework_code_for(cur_grp)
             if not code:
                 return
@@ -2185,6 +2674,28 @@ class StandaloneExecutionRuntime:
                 stopped_reason = "总合流验证通过，等待人工批准生效（activate）。"
 
         _initial_grp = (snap.get("groups") or {}).get(target_gid) or {}
+        if isinstance(_initial_grp.get("pending_review"), dict):
+            _maybe_auto_rework_total(lambda step: steps.append(step))
+            final_grp_pr = (snap.get("groups") or {}).get(target_gid) or {}
+            if isinstance(final_grp_pr.get("pending_review"), dict):
+                if stopped_reason is None:
+                    stopped_reason = "总合流退回待人工裁决，已停止自动推进。"
+                return {
+                    "snapshot": snap,
+                    "steps": steps,
+                    "group_id": target_gid,
+                    "delivered": bool(final_grp_pr.get("delivery")),
+                    "errors": errors,
+                    "stopped_reason": stopped_reason,
+                }
+            return {
+                "snapshot": snap,
+                "steps": steps,
+                "group_id": target_gid,
+                "delivered": bool(final_grp_pr.get("delivery")),
+                "errors": errors,
+                "stopped_reason": stopped_reason,
+            }
         if (_initial_grp.get("delivery") or {}).get("status") in ("DELIVERED", "MILESTONE_ACTIVE"):
             _autorun_total_merge(lambda step: steps.append(step))
             delivered = bool((snap.get("groups") or {}).get(target_gid, {}).get("delivery"))
@@ -3192,6 +3703,8 @@ class StandaloneExecutionRuntime:
                 )
             except ValueError as exc:
                 raise OrchestratorError("ERR_SCHEMA_INVALID", str(exc)) from exc
+            finally:
+                self.invalidate_snapshot_cache(project_id)
         summary: Dict[str, Any] = {
             "project_id": report["project_id"],
             "spec_version": report["spec_version"],
@@ -3219,7 +3732,10 @@ class StandaloneExecutionRuntime:
     def reject_protocol(self, project_id: str, event_id: Any, reason: Any = "") -> Dict[str, Any]:
         with self._lock:
             session, _bundle = self._require_project(project_id)
-            return self.service.reject_protocol_event(session, event_id, str(reason or ""))
+            try:
+                return self.service.reject_protocol_event(session, event_id, str(reason or ""))
+            finally:
+                self.invalidate_snapshot_cache(project_id)
 
     def receive_protocol(self, project_id: str, event: Any, attachment: Any) -> Dict[str, Any]:
         with self._lock:
@@ -3266,12 +3782,18 @@ class StandaloneExecutionRuntime:
         session, bundle = self._project_refs(project_id)
         # F9：receive 可能跨总合流/模型长调用，锁外执行；并发由 service
         # 侧 DB 事务与协议序号校验串行化，只读接口不再被它阻塞。
-        return self.service.receive_protocol_event(session, bundle, event, attachment)
+        try:
+            return self.service.receive_protocol_event(session, bundle, event, attachment)
+        finally:
+            self.invalidate_snapshot_cache(project_id)
 
     def ack_protocol(self, project_id: str, event_id: Any) -> Dict[str, Any]:
         with self._lock:
             session, _bundle = self._require_project(project_id)
-            return self.service.ack_protocol_event(session, event_id)
+            try:
+                return self.service.ack_protocol_event(session, event_id)
+            finally:
+                self.invalidate_snapshot_cache(project_id)
 
 
 class ExecutionHTTPServer(ThreadingHTTPServer):
@@ -3305,8 +3827,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         return
 
-    def _send_json(self, code: int, data: Any) -> None:
-        body = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+    def _send_json_bytes(self, code: int, body: bytes) -> None:
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -3317,6 +3838,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         except _DISCONNECT_ERRORS as exc:
             # 只捕获客户端断连异常，不改变正常响应行为。
             logger.debug("execution client disconnected while sending json: %s", exc)
+
+    def _send_json(self, code: int, data: Any) -> None:
+        body = (json.dumps(data, ensure_ascii=False) + "\n").encode("utf-8")
+        self._send_json_bytes(code, body)
 
     def _send_error_json(self, code: int, err_code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         try:
@@ -3395,7 +3920,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
         rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
         try:
-            snap = rt.get_snapshot(project_id)
+            if hasattr(rt, "get_live_status_snapshot"):
+                snap = rt.get_live_status_snapshot(project_id)
+            else:
+                snap = rt.get_snapshot(project_id)
         except Exception as exc:
             self._send_error_json(404, "ERR_PROJECT_NOT_FOUND", f"执行层未加载项目 {project_id}: {exc}")
             return
@@ -3774,7 +4302,11 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution", path)
             if m:
-                self._send_json(200, rt.get_snapshot(m.group(1)))
+                pid = m.group(1)
+                if hasattr(rt, "get_snapshot_json"):
+                    self._send_json_bytes(200, rt.get_snapshot_json(pid))
+                else:
+                    self._send_json(200, rt.get_snapshot(pid))
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/ai-settings", path)
@@ -3973,6 +4505,43 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                         "engine_selection_source": sess.tech_profile.engine_selection_source if sess.tech_profile else None,
                     },
                 )
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/reload-binding", path)
+            if m:
+                if not is_local_operator(self) or self.headers.get_content_type() != "application/json":
+                    self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求重载项目绑定。")
+                    return
+                hdir = body.get("handoff_dir")
+                if not hdir or not isinstance(hdir, str):
+                    raise OrchestratorError("ERR_SCHEMA_INVALID", "缺少 handoff_dir 参数。")
+                target = Path(hdir).expanduser()
+                if not target.is_absolute():
+                    target = rt.base_dir / target
+                target = target.resolve()
+                allowed_roots = [
+                    (rt.base_dir / "handoff").resolve(),
+                    (rt.base_dir / "fixtures" / "handoff").resolve(),
+                ]
+                cfg = rt.config if isinstance(rt.config, dict) else {}
+                for raw_root in [cfg.get("handoff_root"), *((cfg.get("server") or {}).get("allowed_handoff_roots") or [])]:
+                    if not raw_root:
+                        continue
+                    root_path = Path(str(raw_root)).expanduser()
+                    if not root_path.is_absolute():
+                        root_path = rt.base_dir / root_path
+                    allowed_roots.append(root_path.resolve())
+                if not any(target.is_relative_to(root) for root in allowed_roots):
+                    self._send_error_json(403, "ERR_PATH_NOT_ALLOWED", "handoff_dir 超出允许的根目录范围。")
+                    return
+                req_engine = str(body.get("engine_plugin_id") or "").strip().lower()
+                res = rt.reload_project_binding(
+                    m.group(1),
+                    handoff_dir=str(target),
+                    engine_plugin_id=req_engine,
+                    plan_sha256=str(body.get("plan_sha256") or ""),
+                )
+                self._send_json(200, res)
                 return
 
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun", path)

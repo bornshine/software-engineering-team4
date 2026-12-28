@@ -1905,14 +1905,15 @@
       const l3Url = API_BASE === "/orchestrator"
         ? `/execution/api/projects/${encodeURIComponent(pid)}/execution`
         : "";
-      const [topoResp, sessResp, seamResp, l3Resp] = await Promise.all([
+      const [topoResp, sessResp, seamResp] = await Promise.all([
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/topology`),
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/session`).catch(() => null),
         fetch(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/seam-receipts`).catch(() => null),
-        l3Url ? fetch(l3Url).catch(() => null) : Promise.resolve(null),
       ]);
+      if (state.projectId !== pid) return;
       if (!topoResp.ok) throw new Error(`获取项目拓扑失败（HTTP ${topoResp.status}）`);
       state.topology = await topoResp.json();
+      if (state.projectId !== pid) return;
       if (sessResp && sessResp.ok) {
         const sr = await sessResp.json();
         state.session = sr.session || sr;
@@ -1924,10 +1925,9 @@
       } else {
         state.seamReceipts = null;
       }
-      if (l3Resp && l3Resp.ok) {
-        state.l3Snapshot = await l3Resp.json().catch(() => null);
-      } else {
+      if (l3SnapshotPid !== pid) {
         state.l3Snapshot = null;
+        l3SnapshotPid = pid;
       }
 
       const displayName = str(
@@ -1987,10 +1987,35 @@
 
       if (state.workflowModel && renderUnifiedStandaloneCanvas()) {
         renderDrawer();
-        return;
+      } else {
+        renderCanvas();
+        renderDrawer();
       }
-      renderCanvas();
-      renderDrawer();
+
+      // 异步补充 L3 执行态徽章，不阻塞首屏架构画布渲染
+      if (l3Url) {
+        const reqSeq = ++l3FetchSeq;
+        fetch(l3Url)
+          .then((resp) => (resp && resp.ok ? resp.json() : null))
+          .then((l3Snap) => {
+            if (reqSeq !== l3FetchSeq || state.projectId !== pid || !l3Snap) return;
+            state.l3Snapshot = l3Snap;
+            l3SnapshotPid = pid;
+            if (typeof window !== "undefined" && window.WorkflowDag && state.topology && state.topology.workflow_dag) {
+              state.workflowModel = window.WorkflowDag.buildWorkflowModel(state.topology, state.session, state.l3Snapshot);
+            }
+            const nextModCount = state.arch ? state.arch.modules.length : ((state.workflowModel && state.workflowModel.counts && state.workflowModel.counts.modules_total) || 0);
+            const nextTaskCount = state.arch ? state.arch.stats.tasks_total : ((state.workflowModel && state.workflowModel.live_counts && state.workflowModel.live_counts.total_tasks) || 0);
+            els.subtitle.textContent = `${displayName}${spec ? ` · ${spec}` : ""} · ${nextModCount} 模块 · ${nextTaskCount} 任务`;
+            if (state.workflowModel && renderUnifiedStandaloneCanvas()) {
+              renderDrawer();
+            } else {
+              renderCanvas();
+              renderDrawer();
+            }
+          })
+          .catch(() => { /* ignore background L3 enrichment failure */ });
+      }
     } catch (err) {
       els.subtitle.textContent = "加载失败";
       showEmpty("架构数据加载失败", err && err.message ? err.message : String(err), true);
@@ -2477,6 +2502,20 @@
   let archSsePid = "";
   let archSseDebounce = null;
   let archPlanPollTimer = null;
+  let l3FetchSeq = 0;
+  let l3SnapshotPid = "";
+
+  function disconnectArchSse() {
+    if (archSseDebounce) {
+      clearTimeout(archSseDebounce);
+      archSseDebounce = null;
+    }
+    if (archEventSource) {
+      archEventSource.close();
+      archEventSource = null;
+    }
+    archSsePid = "";
+  }
 
   function stopArchPlanPoll() {
     if (archPlanPollTimer) {
@@ -2495,11 +2534,9 @@
 
   function connectArchSse(pid) {
     if (!pid || typeof EventSource === "undefined") return;
+    if (typeof document !== "undefined" && document.hidden) return;
     if (archEventSource && archSsePid === pid) return;
-    if (archEventSource) {
-      archEventSource.close();
-      archEventSource = null;
-    }
+    disconnectArchSse();
     archSsePid = pid;
     const since = Number(state.session && state.session.last_event_seq) || 0;
     archEventSource = new EventSource(`${API_BASE}/api/projects/${encodeURIComponent(pid)}/events/stream?since_seq=${since}`);
@@ -2519,6 +2556,24 @@
       "ACCEPTANCE_SCENARIOS_APPROVED", "CCR_SUBMITTED", "CCR_DECIDED",
       "ARCHITECTURE_PLANNED", "DELTA_UPGRADE_APPLIED", "QA_FINAL_COMPLETED",
     ].forEach((evName) => archEventSource.addEventListener(evName, onEv));
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    const cleanupArchConnections = () => {
+      disconnectArchSse();
+      stopArchPlanPoll();
+    };
+    window.addEventListener("pagehide", cleanupArchConnections);
+    window.addEventListener("beforeunload", cleanupArchConnections);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        disconnectArchSse();
+      } else if (state.projectId) {
+        connectArchSse(state.projectId);
+      }
+    });
   }
 
   // 启动加载

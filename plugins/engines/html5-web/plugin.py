@@ -30,6 +30,7 @@ from se_contracts.state_owner import atomic_write_text
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REPLAY_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "scenario_replay.mjs"
 RULE_RUNTIME_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "rule_runtime.mjs"
+HTML5_MEDIA_RUNTIME_TEMPLATE_PATH = REPO_ROOT / "se_contracts" / "templates" / "html5_media_runtime.mjs"
 
 # 内嵌权威回放模板的兜底副本（正常仓库中直接读取 se_contracts/templates/scenario_replay.mjs）
 FALLBACK_REPLAY_TEMPLATE = r'''#!/usr/bin/env node
@@ -1084,6 +1085,15 @@ def _rule_runtime_template() -> str:
     return ""
 
 
+def _html5_media_runtime_template() -> str:
+    if HTML5_MEDIA_RUNTIME_TEMPLATE_PATH.is_file():
+        try:
+            return HTML5_MEDIA_RUNTIME_TEMPLATE_PATH.read_text(encoding="utf-8")
+        except Exception:
+            pass
+    return ""
+
+
 class HTML5WebPlugin(GameEnginePlugin):
     """HTML5 + 原生 JavaScript + Canvas 2D 执行层游戏引擎插件（零构建）。"""
 
@@ -1218,6 +1228,11 @@ class HTML5WebPlugin(GameEnginePlugin):
             for rel in ("game/tools/rule_runtime.mjs", "game/src/platform/rule_runtime.mjs"):
                 atomic_write_text(workspace / rel, runtime_text)
                 modified.append(rel)
+            media_runtime_text = _html5_media_runtime_template()
+            if media_runtime_text:
+                media_rel = "game/src/platform/html5_media_runtime.mjs"
+                atomic_write_text(workspace / media_rel, media_runtime_text)
+                modified.append(media_rel)
 
         # 2. 注入无头构建/冒烟/性能/存读档/预览/本地静态服务器工具脚本
         for rel, content in TOOL_FILES.items():
@@ -1288,6 +1303,58 @@ class HTML5WebPlugin(GameEnginePlugin):
             "系统数据保持 game/src/systems/<req>/<req>_system.json 的 JSON 格式，可直接由 Node 无头回放脚本读取；"
             "交互逻辑应能在浏览器直接打开并通过本地静态服务器试玩。"
         )
+
+    def get_runtime_media_guidance(self) -> str:
+        return (
+            "HTML5 实时与真实媒体硬要求："
+            "（a）单一权威状态源：严禁在 main.js 保留脱离系统的空壳 RuntimeKernel，所有 DOM/画布渲染必须读同一份由输入与 tick 更新的权威状态；"
+            "（b）先 canonInput 再路由：系统声明 inputs 与玩家输入都先经 canonInput 归一化再做过滤匹配，防止前缀不一致漏派发；"
+            "（c）真实 SVG 绘制与真实 WAV 播放：必须通过 Image/drawImage（new Image + ctx.drawImage，或 "
+            "`import { createMediaAssetBank, createPlayableGameHost } from \"./platform/html5_media_runtime.mjs\"`）"
+            "加载绘制真实 SVG 并通过 AudioContext/<audio>（或 html5_media_runtime.mjs）解码播放真实 WAV，"
+            "严禁仅写 canvas.dataset.activeArt / canvas.dataset.activeAudio 假装已接媒体；"
+            "（d）实时主循环：浏览器动画、倒计时与节拍游标由 requestAnimationFrame delta time（dtMs 传入 stepFrame/tickHooks）驱动，"
+            "离线测试传显式 dtMs 保持确定性。"
+        )
+
+    def verify_playable_entry(
+        self,
+        workspace: Path,
+        *,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        # 延迟导入，避免 engine_plugins 在模块加载期耦合 execution_plane。
+        from execution_plane.html_release_entry import probe_html_playability
+
+        try:
+            report = probe_html_playability(workspace, timeout_sec=timeout_sec)
+        except RuntimeError as exc:
+            msg = str(exc)
+            if "Chromium" in msg or "浏览器" in msg:
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "engine_plugin_id": "html5-web",
+                    "checks": {},
+                    "failures": [],
+                    "details": {"reason": msg},
+                }
+            return {
+                "ok": False,
+                "skipped": False,
+                "engine_plugin_id": "html5-web",
+                "checks": {"entry_loaded": False},
+                "failures": [msg],
+                "details": {"error": msg},
+            }
+        return {
+            "ok": bool(report.get("ok")),
+            "skipped": False,
+            "engine_plugin_id": "html5-web",
+            "checks": dict(report.get("checks") or {}),
+            "failures": list(report.get("failures") or []),
+            "details": dict(report.get("details") or {}),
+        }
 
     def validate_artifact_files(
         self,

@@ -247,6 +247,11 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                 self._handle_sse(m.group(1))
                 return
 
+            m = re.match(r"^/api/projects/([^/]+)/step3/progress$", path)
+            if m:
+                self._send_json(200, engine.get_step3_progress(m.group(1)))
+                return
+
             m = re.match(r"^/api/projects/([^/]+)/handoff-files$", path)
             if m:
                 self._send_json(200, {"files": engine.list_handoff_files(m.group(1))})
@@ -478,8 +483,12 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
 
             m = re.match(r"^/api/projects/([^/]+)/step3/fill$", path)
             if m:
-                sess = engine.step3_run_tree_fill(m.group(1), stream_id=stream_id)
-                self._send_json(200, self._session_response(engine, sess.project_id))
+                if bool(body.get("async")):
+                    prog = engine.start_step3_tree_fill_async(m.group(1), stream_id=stream_id)
+                    self._send_json(202, {"accepted": True, "progress": prog})
+                else:
+                    sess = engine.step3_run_tree_fill(m.group(1), stream_id=stream_id)
+                    self._send_json(200, self._session_response(engine, sess.project_id))
                 return
 
             m = re.match(r"^/api/projects/([^/]+)/step4/audit$", path)

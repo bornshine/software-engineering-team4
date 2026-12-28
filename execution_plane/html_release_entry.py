@@ -12,6 +12,7 @@ operator-approved selectors still run in the real browser unchanged
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -22,6 +23,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
+from typing import Any, Dict, List
 from urllib.parse import urlsplit
 from urllib.request import build_opener, ProxyHandler
 
@@ -31,6 +33,17 @@ from se_contracts.entry_contract import (
     HTML_STATE_SELECTOR,
     check_html_entry_contract,
     format_entry_contract_errors,
+)
+
+_ART_SUFFIXES = frozenset({".svg", ".png", ".jpg", ".jpeg", ".webp"})
+_AUDIO_SUFFIXES = frozenset({".wav", ".mp3", ".ogg", ".m4a"})
+_HUD_SELECTORS = (
+    "[data-state-id]",
+    "#hud-time",
+    "#hud-coin",
+    "#hud-combo-mult",
+    '[data-testid="game-state"]',
+    '[data-testid="game-phase"]',
 )
 
 
@@ -66,13 +79,57 @@ class _BrowserPage:
         self.deadline = deadline
         self.contract_hint = contract_hint
         self.sequence = 0
-        self.errors = []
+        self.errors: List[str] = []
+        self.failed_requests: List[Dict[str, Any]] = []
+        self._request_urls: Dict[str, str] = {}
         self.responses = {}
+
+    def _is_ignored_local_url(self, url: str) -> bool:
+        try:
+            return urlsplit(url).path == "/favicon.ico"
+        except ValueError:
+            return False
 
     def _send(self, method, params):
         self.sequence += 1
         self.connection.send(json.dumps({"id": self.sequence, "method": method, "params": params}))
         return self.sequence
+
+    def _handle_event(self, message: Dict[str, Any]) -> None:
+        method = message.get("method")
+        params = message.get("params") or {}
+        if method == "Fetch.requestPaused":
+            url = (params.get("request") or {}).get("url", "")
+            allowed = url.startswith(self.origin + "/")
+            if allowed:
+                self._send("Fetch.continueRequest", {"requestId": params["requestId"]})
+            else:
+                self._send("Fetch.failRequest", {"requestId": params["requestId"], "errorReason": "BlockedByClient"})
+        elif method == "Runtime.exceptionThrown":
+            details = params.get("exceptionDetails") or {}
+            exc_obj = details.get("exception") or {}
+            text = exc_obj.get("description") or details.get("text") or "JavaScript 异常"
+            self.errors.append(str(text))
+        elif method == "Network.requestWillBeSent":
+            req_id = params.get("requestId")
+            url = (params.get("request") or {}).get("url", "")
+            if req_id and url:
+                self._request_urls[str(req_id)] = url
+        elif method == "Network.responseReceived":
+            resp = params.get("response") or {}
+            url = str(resp.get("url") or "")
+            status = int(resp.get("status") or 0)
+            if url.startswith(self.origin + "/") and status >= 400:
+                if not (status == 404 and self._is_ignored_local_url(url)):
+                    self.failed_requests.append({"url": url, "status": status, "reason": f"HTTP {status}"})
+        elif method == "Network.loadingFailed":
+            req_id = str(params.get("requestId") or "")
+            url = self._request_urls.get(req_id, "")
+            error_text = str(params.get("errorText") or "loadingFailed")
+            if params.get("canceled") or error_text == "net::ERR_BLOCKED_BY_CLIENT":
+                return
+            if url.startswith(self.origin + "/") and not self._is_ignored_local_url(url):
+                self.failed_requests.append({"url": url, "status": 0, "reason": error_text})
 
     def call(self, method, **params):
         request_id = self._send(method, params)
@@ -84,20 +141,16 @@ class _BrowserPage:
             message = json.loads(self.connection.recv())
             if "id" in message:
                 self.responses[message["id"]] = message
-            elif message.get("method") == "Fetch.requestPaused":
-                request = message["params"]
-                url = request["request"]["url"]
-                allowed = url.startswith(self.origin + "/")
-                if allowed:
-                    self._send("Fetch.continueRequest", {"requestId": request["requestId"]})
-                else:
-                    self._send("Fetch.failRequest", {"requestId": request["requestId"], "errorReason": "BlockedByClient"})
-            elif message.get("method") == "Runtime.exceptionThrown":
-                self.errors.append(message["params"]["exceptionDetails"].get("text", "JavaScript 异常"))
+            else:
+                self._handle_event(message)
         response = self.responses.pop(request_id)
         if "error" in response:
             raise RuntimeError(f"{method}: {response['error'].get('message')}")
         return response.get("result", {})
+
+    def drain_events(self):
+        """Force a round-trip so queued CDP Runtime/Network events are processed."""
+        self.call("Runtime.evaluate", expression="1", returnByValue=True)
 
     def evaluate(self, javascript):
         result = self.call("Runtime.evaluate", expression=javascript, returnByValue=True)
@@ -139,44 +192,48 @@ class _BrowserPage:
             time.sleep(0.02)
         raise RuntimeError(f"真实入口页面未在限定时间内加载完成: {last_error or 'timeout'}")
 
-    def click(self, selector):
+    def click(self, selector, *, allow_missing=False, scroll_into_view=True):
+        scroll_stmt = "node.scrollIntoView({block:'center'}); " if scroll_into_view else ""
         expression = (
             f"(() => {{const node = document.querySelector({json.dumps(selector)}); "
-            "if (!node) return null; node.scrollIntoView({block:'center'}); "
+            f"if (!node) return null; {scroll_stmt}"
             "const rect = node.getBoundingClientRect(); if (!rect.width || !rect.height) return null; "
             "return {x: rect.x + rect.width / 2, y: rect.y + rect.height / 2};})()"
         )
         point = self.evaluate(expression)
         if not point:
+            if allow_missing:
+                return False
             hint = f" {self.contract_hint}" if self.contract_hint else ""
             raise AssertionError(
                 f"找不到可点击的真实入口控件：selector={selector}"
                 f"（节点缺失、隐藏或无尺寸）。{hint}")
         self.call("Input.dispatchMouseEvent", type="mousePressed", button="left", clickCount=1, **point)
         self.call("Input.dispatchMouseEvent", type="mouseReleased", button="left", clickCount=1, **point)
+        return True
 
 
-def run_html_entry(checkout, checks, *, browser_executable=None):
-    """Run approved observations using real pointer input and fresh page loads."""
+def _collect_asset_files(root: Path, subdir: str, suffixes: frozenset[str]) -> List[str]:
+    base = root / "assets" / subdir
+    if not base.is_dir():
+        return []
+    found: List[str] = []
+    for path in sorted(base.rglob("*")):
+        if path.is_file() and path.suffix.lower() in suffixes:
+            found.append(path.relative_to(root).as_posix())
+    return found
+
+
+@contextmanager
+def _open_html_session(
+    root: Path,
+    browser_executable,
+    *,
+    timeout_sec: float = 30.0,
+    contract_hint: str = "",
+):
     from websocket import create_connection
 
-    root = checkout / "game"
-    if not (root / "index.html").is_file():
-        raise RuntimeError("总工程缺少真实 HTML 入口 game/index.html。")
-    # F18：契约选择器的用例先做确定性预检，缺 testid/状态节点时
-    # 不启动浏览器就给出可执行错误；旧批准选择器不预检拦截，
-    # 但失败信息同样附带契约诊断（不降标准、不绕过浏览器实测）。
-    contract_errors = check_html_entry_contract(checkout)
-    uses_contract = any(
-        step.click == HTML_START_SELECTOR
-        or (step.selector == HTML_STATE_SELECTOR
-            and step.attribute == HTML_STATE_ATTRIBUTE)
-        for case in checks for step in case.steps
-    )
-    if uses_contract and contract_errors:
-        raise AssertionError(format_entry_contract_errors(contract_errors))
-    contract_hint = (
-        format_entry_contract_errors(contract_errors) if contract_errors else "")
     executable = _browser_executable(browser_executable)
     handler = partial(_GameHandler, directory=str(root))
     with (
@@ -190,13 +247,14 @@ def run_html_entry(checkout, checks, *, browser_executable=None):
         try:
             browser = subprocess.Popen(
                 [executable, "--headless=new", "--no-first-run", "--disable-background-networking",
-                 "--disable-sync", "--proxy-server=127.0.0.1:9", "--proxy-bypass-list=127.0.0.1",
+                 "--disable-sync", "--window-size=1280,720",
+                 "--proxy-server=127.0.0.1:9", "--proxy-bypass-list=127.0.0.1",
                  "--remote-debugging-address=127.0.0.1", "--remote-debugging-port=0",
                  f"--user-data-dir={profile}", "about:blank"],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + max(5.0, float(timeout_sec))
             port_file = Path(profile) / "DevToolsActivePort"
             while not port_file.is_file() and time.monotonic() < deadline and browser.poll() is None:
                 time.sleep(0.05)
@@ -214,25 +272,13 @@ def run_html_entry(checkout, checks, *, browser_executable=None):
             try:
                 page = _BrowserPage(connection, origin, deadline, contract_hint)
                 page.call("Runtime.enable")
+                page.call("Network.enable")
                 page.call("Fetch.enable", patterns=[{"urlPattern": "*"}])
-                completed = []
-                for case in checks:
-                    navigation = page.call("Page.navigate", url=f"{origin}/index.html")
-                    if navigation.get("errorText"):
-                        raise RuntimeError("无法加载真实 HTML 入口。")
-                    page.wait_ready()
-                    for step in case.steps:
-                        page.observe(step, step.before)
-                        page.click(step.click)
-                        page.observe(step, step.after)
-                        completed.append({"case": case.id, "step": step.id, "outcome": step.outcome})
-                if page.errors:
-                    raise RuntimeError("真实入口执行期间出现未处理的 JavaScript 异常。")
+                yield page, origin
                 try:
                     page.call("Browser.close")
                 except Exception:
                     pass  # some Chromium versions close the socket before replying
-                return completed
             finally:
                 connection.close()
         finally:
@@ -260,3 +306,352 @@ def run_html_entry(checkout, checks, *, browser_executable=None):
                         browser.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         pass
+
+
+_PROBE_CONTROLS_JS = r"""
+(() => {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const isVisible = (el) => {
+    if (!el || el.hidden) return false;
+    const cs = window.getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+    if (Number.parseFloat(cs.opacity || '1') <= 0) return false;
+    return true;
+  };
+  const inspect = (el, label) => {
+    const r = el.getBoundingClientRect();
+    const hasSize = r.width > 0 && r.height > 0;
+    const inViewport = (
+      hasSize &&
+      r.top >= 0 &&
+      r.left >= 0 &&
+      r.bottom <= vh &&
+      r.right <= vw
+    );
+    return {
+      label,
+      top: Math.round(r.top * 100) / 100,
+      left: Math.round(r.left * 100) / 100,
+      bottom: Math.round(r.bottom * 100) / 100,
+      right: Math.round(r.right * 100) / 100,
+      width: Math.round(r.width * 100) / 100,
+      height: Math.round(r.height * 100) / 100,
+      has_size: hasSize,
+      in_viewport: inViewport,
+    };
+  };
+  const issues = [];
+  const controls = [];
+  const startNode = document.querySelector('[data-testid="game-start"]');
+  if (!startNode) {
+    issues.push('缺少 [data-testid="game-start"] 开始按钮');
+  } else {
+    const info = inspect(startNode, '[data-testid="game-start"]');
+    controls.push(info);
+    if (!info.in_viewport) {
+      issues.push(
+        `开始按钮 ${info.label} 未完整落入视口 (${vw}x${vh})：top=${info.top}, left=${info.left}, bottom=${info.bottom}, right=${info.right}, size=${info.width}x${info.height}`
+      );
+    }
+  }
+  const inputButtons = Array.from(document.querySelectorAll('button[data-input-id]'));
+  for (let i = 0; i < inputButtons.length; i += 1) {
+    const btn = inputButtons[i];
+    if (!isVisible(btn)) continue;
+    const label = btn.id
+      ? `#${btn.id}`
+      : `button[data-input-id="${btn.getAttribute('data-input-id') || ''}"]#${i}`;
+    const info = inspect(btn, label);
+    controls.push(info);
+    if (!info.in_viewport) {
+      issues.push(
+        `交互按钮 ${info.label} 超出视口 (${vw}x${vh}) 或无尺寸：top=${info.top}, left=${info.left}, bottom=${info.bottom}, right=${info.right}, size=${info.width}x${info.height}`
+      );
+    }
+  }
+  return {
+    viewport: { width: vw, height: vh },
+    controls,
+    issues,
+    ok: issues.length === 0,
+  };
+})()
+"""
+
+_PROBE_CANVAS_JS = r"""
+(() => {
+  const canvas = document.querySelector('#game-canvas') || document.querySelector('canvas');
+  if (!canvas) {
+    return { has_canvas: false, png: null, tainted: false, error: null };
+  }
+  try {
+    return {
+      has_canvas: true,
+      width: canvas.width,
+      height: canvas.height,
+      png: canvas.toDataURL('image/png'),
+      tainted: false,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      has_canvas: true,
+      width: canvas.width,
+      height: canvas.height,
+      png: null,
+      tainted: true,
+      error: String(err),
+    };
+  }
+})()
+"""
+
+
+def _build_hud_snapshot_js() -> str:
+    selectors_json = json.dumps(list(_HUD_SELECTORS))
+    return (
+        "(() => {"
+        f"  const selectors = {selectors_json};"
+        "  const isVisible = (el) => {"
+        "    if (!el || el.hidden) return false;"
+        "    const cs = window.getComputedStyle(el);"
+        "    if (cs.display === 'none' || cs.visibility === 'hidden') return false;"
+        "    if (Number.parseFloat(cs.opacity || '1') <= 0) return false;"
+        "    return true;"
+        "  };"
+        "  const seen = new Set();"
+        "  const items = [];"
+        "  for (const sel of selectors) {"
+        "    const nodes = Array.from(document.querySelectorAll(sel));"
+        "    nodes.forEach((node, idx) => {"
+        "      if (seen.has(node) || !isVisible(node)) return;"
+        "      seen.add(node);"
+        "      const key = node.id ? `#${node.id}` : ("
+        "        node.getAttribute('data-state-id') ? `[data-state-id=\"${node.getAttribute('data-state-id')}\"]` : ("
+        "          node.getAttribute('data-testid') ? `[data-testid=\"${node.getAttribute('data-testid')}\"]` : `${sel}#${idx}`"
+        "        )"
+        "      );"
+        "      items.push({"
+        "        key,"
+        "        text: (node.textContent || '').trim(),"
+        "        gameState: node.getAttribute('data-game-state')"
+        "      });"
+        "    });"
+        "  }"
+        "  return items;"
+        "})()"
+    )
+
+
+_PROBE_MEDIA_JS = r"""
+(() => {
+  const telemetry = window.__SE_RUNTIME_TELEMETRY__ || {};
+  const imgs = Array.from(document.querySelectorAll('img'));
+  const loadedDomImgs = imgs.filter((img) => img.complete && img.naturalWidth > 0).length;
+  const domAudios = document.querySelectorAll('audio').length;
+  const renderedSvgCount = Number(telemetry.renderedSvgCount || 0);
+  const loadedSvgCount = Number(telemetry.loadedSvgCount || 0);
+  const audioDecodedCount = Number(telemetry.audioDecodedCount || 0);
+  const audioPlayedCount = Number(telemetry.audioPlayedCount || 0);
+  return {
+    telemetry: {
+      renderedSvgCount,
+      loadedSvgCount,
+      audioDecodedCount,
+      audioPlayedCount,
+    },
+    loadedDomImgs,
+    domAudios,
+    svg_or_image_rendered: Boolean(renderedSvgCount > 0 || loadedSvgCount > 0 || loadedDomImgs > 0),
+    audio_wired: Boolean(audioDecodedCount > 0 || audioPlayedCount > 0 || domAudios > 0),
+  };
+})()
+"""
+
+
+def probe_html_playability(
+    checkout,
+    *,
+    browser_executable=None,
+    wait_after_input_ms: int = 900,
+    timeout_sec: float = 25.0,
+) -> Dict[str, Any]:
+    """Probe a built HTML5 game in headless Chromium for real playability signals."""
+    checkout_path = Path(checkout)
+    root = checkout_path / "game"
+    if not (root / "index.html").is_file():
+        raise RuntimeError("总工程缺少真实 HTML 入口 game/index.html。")
+
+    art_files = _collect_asset_files(root, "art", _ART_SUFFIXES)
+    audio_files = _collect_asset_files(root, "audio", _AUDIO_SUFFIXES)
+    hud_js = _build_hud_snapshot_js()
+
+    with _open_html_session(root, browser_executable, timeout_sec=timeout_sec) as (page, origin):
+        navigation = page.call("Page.navigate", url=f"{origin}/index.html")
+        if navigation.get("errorText"):
+            raise RuntimeError("无法加载真实 HTML 入口。")
+        page.wait_ready()
+        # Let startup scripts / initial paint / first async fetches settle.
+        time.sleep(0.2)
+        page.drain_events()
+
+        viewport_report = page.evaluate(_PROBE_CONTROLS_JS) or {"ok": False, "issues": ["无法检测控件视口位置"], "controls": []}
+        canvas_before = page.evaluate(_PROBE_CANVAS_JS) or {"has_canvas": False, "png": None, "tainted": False}
+        hud_before = page.evaluate(hud_js) or []
+
+        start_clicked = page.click(HTML_START_SELECTOR, allow_missing=True, scroll_into_view=False)
+        canvas_clicked = page.click("#game-canvas", allow_missing=True, scroll_into_view=False)
+        if not canvas_clicked and canvas_before.get("has_canvas"):
+            canvas_clicked = page.click("canvas", allow_missing=True, scroll_into_view=False)
+
+        time.sleep(max(0.0, float(wait_after_input_ms) / 1000.0))
+        page.drain_events()
+
+        canvas_after = page.evaluate(_PROBE_CANVAS_JS) or {"has_canvas": False, "png": None, "tainted": False}
+        hud_after = page.evaluate(hud_js) or []
+        media_evidence = page.evaluate(_PROBE_MEDIA_JS) or {
+            "telemetry": {},
+            "loadedDomImgs": 0,
+            "domAudios": 0,
+            "svg_or_image_rendered": False,
+            "audio_wired": False,
+        }
+
+        js_errors = list(page.errors)
+        failed_requests = list(page.failed_requests)
+
+    no_js_errors = len(js_errors) == 0
+    no_failed_assets = len(failed_requests) == 0
+    controls_in_viewport = bool(viewport_report.get("ok"))
+
+    has_canvas = bool(canvas_before.get("has_canvas") or canvas_after.get("has_canvas"))
+    if has_canvas:
+        before_png = canvas_before.get("png")
+        after_png = canvas_after.get("png")
+        canvas_tainted = bool(canvas_before.get("tainted") or canvas_after.get("tainted"))
+        canvas_changed = bool(not canvas_tainted and before_png and after_png and before_png != after_png)
+    else:
+        canvas_tainted = False
+        canvas_changed = True
+
+    before_map = {item["key"]: (item.get("text", ""), item.get("gameState")) for item in hud_before}
+    after_map = {item["key"]: (item.get("text", ""), item.get("gameState")) for item in hud_after}
+    hud_changes: List[Dict[str, Any]] = []
+    for key in sorted(set(before_map) | set(after_map)):
+        if before_map.get(key) != after_map.get(key):
+            hud_changes.append({"key": key, "before": before_map.get(key), "after": after_map.get(key)})
+    hud_or_state_changed = len(hud_changes) > 0
+
+    has_art_assets = len(art_files) > 0
+    has_audio_assets = len(audio_files) > 0
+    art_assets_rendered = bool(media_evidence.get("svg_or_image_rendered")) if has_art_assets else True
+    audio_assets_wired = bool(media_evidence.get("audio_wired")) if has_audio_assets else True
+
+    checks = {
+        "no_js_errors": no_js_errors,
+        "no_failed_assets": no_failed_assets,
+        "controls_in_viewport": controls_in_viewport,
+        "canvas_changed": canvas_changed,
+        "hud_or_state_changed": hud_or_state_changed,
+        "art_assets_rendered": art_assets_rendered,
+        "audio_assets_wired": audio_assets_wired,
+    }
+
+    failures: List[str] = []
+    if not no_js_errors:
+        failures.append(f"运行期出现 {len(js_errors)} 个未捕获 JavaScript 异常：{js_errors[0]}")
+    if not no_failed_assets:
+        sample = failed_requests[0]
+        failures.append(
+            f"存在 {len(failed_requests)} 个本地资源请求失败（如 {sample.get('url')} -> {sample.get('reason')}）"
+        )
+    if not controls_in_viewport:
+        failures.extend(str(msg) for msg in (viewport_report.get("issues") or ["关键交互按钮未完整落入视口"]))
+    if not canvas_changed:
+        if canvas_tainted:
+            failures.append("无法读取 canvas 像素（跨域污染导致 toDataURL 失败）")
+        else:
+            failures.append("点击开始/画布并等待后，canvas 画面像素未发生任何变化（疑似静态空壳）")
+    if not hud_or_state_changed:
+        failures.append("点击开始/画布并等待后，所有可见 HUD/状态读数均未发生变化（疑似逻辑未接线或冻结）")
+    if not art_assets_rendered:
+        failures.append(
+            f"项目包含 {len(art_files)} 个美术资源（如 {art_files[0]}），但浏览器未检测到任何已加载/绘制的 SVG 或图片（疑似纯 fillRect 占位）"
+        )
+    if not audio_assets_wired:
+        failures.append(
+            f"项目包含 {len(audio_files)} 个音频资源（如 {audio_files[0]}），但浏览器未检测到任何已解码/播放音频或 <audio> 元素（疑似未真正接线音频）"
+        )
+
+    return {
+        "ok": all(checks.values()),
+        "checks": checks,
+        "failures": failures,
+        "details": {
+            "js_errors": js_errors,
+            "failed_requests": failed_requests,
+            "viewport": viewport_report.get("viewport"),
+            "controls": viewport_report.get("controls", []),
+            "start_clicked": start_clicked,
+            "canvas_clicked": canvas_clicked,
+            "has_canvas": has_canvas,
+            "canvas_tainted": canvas_tainted,
+            "canvas_before_len": len(canvas_before.get("png") or ""),
+            "canvas_after_len": len(canvas_after.get("png") or ""),
+            "hud_before_count": len(hud_before),
+            "hud_after_count": len(hud_after),
+            "hud_changes": hud_changes,
+            "art_asset_count": len(art_files),
+            "audio_asset_count": len(audio_files),
+            "media_evidence": media_evidence,
+            "wait_after_input_ms": int(wait_after_input_ms),
+        },
+    }
+
+
+def run_html_entry(checkout, checks, *, browser_executable=None, verify_playability=False):
+    """Run approved observations using real pointer input and fresh page loads."""
+    root = Path(checkout) / "game"
+    if not (root / "index.html").is_file():
+        raise RuntimeError("总工程缺少真实 HTML 入口 game/index.html。")
+    # F18：契约选择器的用例先做确定性预检，缺 testid/状态节点时
+    # 不启动浏览器就给出可执行错误；旧批准选择器不预检拦截，
+    # 但失败信息同样附带契约诊断（不降标准、不绕过浏览器实测）。
+    contract_errors = check_html_entry_contract(checkout)
+    uses_contract = any(
+        step.click == HTML_START_SELECTOR
+        or (step.selector == HTML_STATE_SELECTOR
+            and step.attribute == HTML_STATE_ATTRIBUTE)
+        for case in checks for step in case.steps
+    )
+    if uses_contract and contract_errors:
+        raise AssertionError(format_entry_contract_errors(contract_errors))
+    contract_hint = (
+        format_entry_contract_errors(contract_errors) if contract_errors else "")
+    with _open_html_session(
+        root,
+        browser_executable,
+        timeout_sec=30.0,
+        contract_hint=contract_hint,
+    ) as (page, origin):
+        completed = []
+        for case in checks:
+            navigation = page.call("Page.navigate", url=f"{origin}/index.html")
+            if navigation.get("errorText"):
+                raise RuntimeError("无法加载真实 HTML 入口。")
+            page.wait_ready()
+            for step in case.steps:
+                page.observe(step, step.before)
+                page.click(step.click)
+                page.observe(step, step.after)
+                completed.append({"case": case.id, "step": step.id, "outcome": step.outcome})
+        if page.errors:
+            raise RuntimeError("真实入口执行期间出现未处理的 JavaScript 异常。")
+    if verify_playability:
+        report = probe_html_playability(checkout, browser_executable=browser_executable)
+        if not report["ok"]:
+            raise AssertionError(
+                "HTML 真实浏览器可玩性硬门未通过：" + "；".join(report["failures"])
+            )
+    return completed

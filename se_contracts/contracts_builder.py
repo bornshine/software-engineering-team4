@@ -36,6 +36,15 @@ KNOWN_INPUT_TOKENS = {
     "切换": "SWITCH_PHASE",
     "跳过": "SKIP",
     "重开": "RESTART",
+    "倒计时": "TICK",
+    "时间推进": "TICK",
+    "自然推进": "TICK",
+    "开局": "START",
+    "开始": "START",
+    "暂停": "PAUSE",
+    "锤击": "HAMMER",
+    "落锤": "HAMMER",
+    "升级": "UPGRADE",
 }
 
 
@@ -89,6 +98,17 @@ def is_requirement_input_id(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", value) is not None
 
 
+def extract_explicit_input_id(source_text: object) -> Optional[str]:
+    """从如 'IN_PAUSE：暂停或继续单局' 的描述中提取显式 IN_* 动作标识（折叠误写的 IN_IN_ 前缀）。"""
+    if not isinstance(source_text, str):
+        return None
+    m = re.match(r"^\s*(IN_[A-Z0-9][A-Z0-9_]*)(?=\s*(?:[：:—–\-（(]|\s|$))", source_text)
+    if not m:
+        return None
+    token = re.sub(r"^(?:IN_)+", "IN_", m.group(1))
+    return token if re.fullmatch(r"IN_[A-Z0-9][A-Z0-9_]*", token) else None
+
+
 def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int) -> str:
     """为系统输入自然语言描述生成稳定、唯一的 IN_* 动作标识符。"""
     matched_parts: List[str] = []
@@ -99,6 +119,8 @@ def _derive_input_id(req_id: str, source_text: str, used_ids: Set[str], idx: int
         candidate = f"IN_{'_'.join(matched_parts[:2])}"
     else:
         ascii_words = re.findall(r"[A-Za-z0-9]+", source_text.upper())
+        while ascii_words and ascii_words[0] == "IN":
+            ascii_words.pop(0)
         if ascii_words:
             candidate = f"IN_{'_'.join(ascii_words[:3])}"
         else:
@@ -185,11 +207,16 @@ def build_state_events_contract(
         for inp in previous_contract.inputs:
             prev_by_key[(inp.req_id, inp.source_text)] = inp.id
 
-    # 先预留所有显式 ID，避免旧映射或自然语言派生名抢占后续需求的动作。
-    used_input_ids = {
-        text for req in bundle.system_requirements.stage_deliverables
-        for text in req.inputs if is_requirement_input_id(text)
-    }
+    # 先预留所有显式 ID（含 'IN_PAUSE：...' 头部标识），避免旧映射或自然语言派生名抢占后续需求的动作。
+    used_input_ids: Set[str] = set()
+    for req in bundle.system_requirements.stage_deliverables:
+        for text in req.inputs:
+            if is_requirement_input_id(text):
+                used_input_ids.add(text)
+            else:
+                explicit_id = extract_explicit_input_id(text)
+                if explicit_id:
+                    used_input_ids.add(explicit_id)
     inputs: List[InputActionDef] = []
     new_or_changed_inputs: List[str] = []
 
@@ -201,6 +228,12 @@ def build_state_events_contract(
                 inputs.append(InputActionDef(id=text, req_id=sys_item.req_id, source_text=text))
                 if previous_contract is not None and prev_by_key.get(key) != text:
                     new_or_changed_inputs.append(text)
+                continue
+            explicit_id = extract_explicit_input_id(text)
+            if explicit_id:
+                inputs.append(InputActionDef(id=explicit_id, req_id=sys_item.req_id, source_text=text))
+                if previous_contract is not None and prev_by_key.get(key) != explicit_id:
+                    new_or_changed_inputs.append(explicit_id)
                 continue
             if key in prev_by_key and prev_by_key[key] not in used_input_ids:
                 in_id = prev_by_key[key]

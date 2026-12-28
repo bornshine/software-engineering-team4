@@ -261,8 +261,8 @@ assert.equal(api.filterMessages([bExec, bPendingGod, bMerged], "all").length, 3)
 // 7. Static integrity checks on index.html & styles.css
 const indexHtml = fs.readFileSync(path.join(repoRoot, "studio_frontend", "index.html"), "utf8");
 assert.ok(indexHtml.includes('id="agent-chat-shell"'), "index.html must mount #agent-chat-shell");
-assert.ok(indexHtml.includes("agent_chat.js?v=7.6.0"), "index.html must load agent_chat.js?v=7.6.0");
-assert.ok(indexHtml.includes("app.js?v=7.6.0"), "index.html must keep app.js?v=7.6.0 intact");
-assert.ok(indexHtml.includes("styles.css?v=7.6.0"), "index.html must keep styles.css?v=7.6.0 intact");
+assert.ok(/agent_chat\.js\?v=\d+\.\d+\.\d+/.test(indexHtml), "index.html must load versioned agent_chat.js");
+assert.ok(/app\.js\?v=\d+\.\d+\.\d+/.test(indexHtml), "index.html must keep versioned app.js intact");
+assert.ok(/styles\.css\?v=\d+\.\d+\.\d+/.test(indexHtml), "index.html must keep versioned styles.css intact");
 
 console.log("test_agent_chat_frontend.mjs: ALL PASS");

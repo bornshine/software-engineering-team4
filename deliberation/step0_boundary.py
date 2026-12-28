@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from typing import List, Optional, Tuple
+from typing import List, Literal, Optional, Sequence, Tuple
 
 from .adapters.base import AdapterRegistry
 from .live_chat import LiveEmitter, safe_emit
@@ -46,6 +46,273 @@ _REFERENCE_GAME_PATTERNS = (
 _REF_STOPWORDS = frozenset(
     {"游戏", "小游戏", "玩法", "感觉", "风格", "观感", "体验", "模式", "机制", "的感觉", "的风格", "这个", "这种", "那种"}
 )
+
+
+_ART_STYLE_EXACT_RE = re.compile(
+    r"(?:"
+    r"美式漫画像素风|美漫像素风|复古像素风|手绘像素风|像素风|像素画风|像素风格|像素美术"
+    r"|国风水墨|水墨画风|水墨风|水墨美术|国风工笔|工笔画风|工笔风"
+    r"|低多边形|low[- ]?poly"
+    r"|手绘绘本|绘本画风|绘本风|手绘风|手绘画风"
+    r"|暗黑哥特|哥特画风|哥特风"
+    r"|扁平矢量|矢量风|扁平风"
+    r"|复古街机|街机画风|街机风"
+    r"|赛博朋克|cyberpunk|蒸汽朋克|废土风|波普风"
+    r"|二次元赛璐璐|赛璐璐|卡通渲染|cel[- ]?shad(?:ed|ing)"
+    r"|3D写实|次时代写实"
+    r"|美漫风|美漫|美式卡通|日漫风|Q版卡通|Q版"
+    r"|水彩风|水彩画风|油画风|油画画风|版画风|木刻版画|浮世绘|皮影风|剪纸风|黏土风|折纸风|剪影风|素描风|黑白线稿|粗描边|厚涂|胶片风|霓虹风|涂鸦风|治愈风|童话风|怪诞风|暗黑风|复古风|极简风|抽象风"
+    r"|(?<![A-Za-z0-9])(?:8|16|32)[- ]?bit(?![A-Za-z0-9])"
+    r")",
+    re.IGNORECASE,
+)
+
+_ART_STYLE_SUFFIX_RE = re.compile(
+    r"([\u4e00-\u9fa5A-Za-z0-9·-]{2,10})(画风|风格|美术)",
+)
+
+_ART_STYLE_LEADING_TRIM_RE = re.compile(
+    r"^(?:我想做|想做|做成|做一个|做一款|想要|采用|使用|选用|偏爱|偏向|偏好|喜欢|主打|要求|设定为|定为|改成|换成|保持|锁定|配合|营造|打造|走|用|偏|带|为|是|有|的)+",
+)
+
+_ART_STYLE_BAD_CORE = frozenset(
+    {
+        "游戏",
+        "小游戏",
+        "整体",
+        "这个",
+        "这种",
+        "那种",
+        "哪个",
+        "什么",
+        "所有",
+        "全部",
+        "基础",
+        "核心",
+        "主要",
+        "默认",
+        "参考",
+        "类似",
+        "以上",
+        "其他",
+        "统一",
+        "加强",
+        "强化",
+        "突出",
+        "重视",
+        "注重",
+        "独特",
+        "鲜明",
+        "角色",
+        "场景",
+        "界面",
+        "我的",
+        "你的",
+        "他的",
+        "玩法",
+        "叙事",
+        "剧情",
+        "音乐",
+        "音频",
+        "不要",
+        "禁止",
+        "拒绝",
+        "没有",
+        "缺乏",
+        "配合",
+        "营造",
+        "打造",
+        "负责",
+        "擅长",
+        "以及",
+        "或者",
+    }
+)
+
+_ART_STYLE_NEG_WORDS = ("不要", "禁止", "禁", "拒绝", "别用", "别做", "非", "避免", "不用", "不含")
+
+
+def _extract_art_style_anchors(
+    seed_idea: str,
+    *,
+    exclude_ref_games: Optional[Sequence[str]] = None,
+) -> List[str]:
+    """Extract explicit art-style phrases from seed text without capturing reference games or negations."""
+    if not seed_idea:
+        return []
+    ref_names = {str(x).strip() for x in (exclude_ref_games or []) if str(x).strip()}
+    for r_name, _ in _extract_reference_game_hints(seed_idea):
+        ref_names.add(r_name)
+    book_spans = [(m.start(), m.end()) for m in re.finditer(r"《[^》]+》", seed_idea)]
+
+    candidates: List[Tuple[int, int, str]] = []
+
+    def _is_negated(start: int, text: str = "") -> bool:
+        prefix = seed_idea[max(0, start - 5) : start]
+        if any(neg in prefix for neg in _ART_STYLE_NEG_WORDS):
+            return True
+        if text:
+            if any(text.startswith(neg) for neg in _ART_STYLE_NEG_WORDS):
+                return True
+        return False
+
+    def _overlaps_book_title(start: int, end: int) -> bool:
+        return any(not (end <= bs or start >= be) for bs, be in book_spans)
+
+    def _is_ref_game(text: str) -> bool:
+        core = re.sub(r"(?:画风|风格|美术|的)$", "", text).strip("《》 ")
+        if not core:
+            return True
+        if core in ref_names:
+            return True
+        return any(rn and (core == rn or core.endswith(rn)) for rn in ref_names)
+
+    for m in _ART_STYLE_EXACT_RE.finditer(seed_idea):
+        start, end = m.start(), m.end()
+        val = m.group(0).strip("，。、；,.!！?？：:《》「」“”()（） ")
+        if not val or _is_negated(start, val) or _overlaps_book_title(start, end) or _is_ref_game(val):
+            continue
+        candidates.append((start, end, val))
+
+    for m in _ART_STYLE_SUFFIX_RE.finditer(seed_idea):
+        raw_start, end = m.start(), m.end()
+        raw_val = m.group(0)
+        suffix = m.group(2)
+        if _overlaps_book_title(raw_start, end):
+            continue
+        # 修剪前面的动词/介词，同时保留真实原文偏移
+        trimmed = _ART_STYLE_LEADING_TRIM_RE.sub("", raw_val).strip("，。、；,.!！?？：:《》「」“”()（） ")
+        if not trimmed or not trimmed.endswith(suffix):
+            continue
+        offset = raw_val.find(trimmed)
+        start = raw_start + max(0, offset)
+        core = trimmed[: -len(suffix)].strip()
+        if not core or len(core) < 1 or core in _ART_STYLE_BAD_CORE:
+            continue
+        if len(core) == 1 and suffix == "美术":
+            continue
+        if suffix == "美术" and core in ("做", "搞", "偏", "重", "看", "玩", "写", "画", "靠", "带"):
+            continue
+        if _is_negated(start, trimmed) or _is_negated(raw_start, raw_val) or _is_ref_game(trimmed):
+            continue
+        candidates.append((start, start + len(trimmed), trimmed))
+
+    # 优先保留更长的匹配，剔除被更长风格短语覆盖的子串（例如保留“美漫像素风”而丢弃“像素风”）
+    candidates.sort(key=lambda item: (-(item[1] - item[0]), item[0]))
+    accepted: List[Tuple[int, int, str]] = []
+    seen_lower: set[str] = set()
+    for start, end, val in candidates:
+        if any(not (end <= a_s or start >= a_e) for a_s, a_e, _ in accepted):
+            continue
+        key = val.lower()
+        if key in seen_lower:
+            continue
+        seen_lower.add(key)
+        accepted.append((start, end, val))
+
+    accepted.sort(key=lambda item: item[0])
+    return [val for _, _, val in accepted]
+
+
+_SESSION_DUR_EN_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|min|seconds?|secs?|sec|s)(?![A-Za-z])",
+    re.IGNORECASE,
+)
+_SESSION_DUR_ZH_RE = re.compile(
+    r"(?:单局|一局|每局|本局)?\s*(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半]+)\s*(?:分钟|秒钟|秒)(?:一局|短局|快节奏|小游戏|倒计时|限时|以内|左右)?",
+)
+_SESSION_DUR_HOURS_RE = re.compile(
+    r"(?:单局|一局|每局|本局|游玩|通关)\s*(?:\d+(?:\.\d+)?|[一二两三四五六七八九十半]+)\s*(?:小时|钟头)",
+)
+_SESSION_DUR_DEV_PREFIXES = (
+    "开发周期",
+    "开发时间",
+    "开发工期",
+    "制作周期",
+    "制作时间",
+    "研发周期",
+    "总工期",
+    "规定工期",
+    "规定时间",
+    "项目规定时间",
+    "工期",
+    "周期",
+    "限期",
+    "交付",
+)
+_SESSION_DUR_DEV_SUFFIXES = (
+    "做完",
+    "做好",
+    "完成",
+    "交付",
+    "上线",
+    "开发完",
+    "赶出",
+    "提交",
+)
+
+
+def _extract_session_duration_anchors(seed_idea: str) -> List[str]:
+    """Extract explicit per-run session duration phrases, distinct from dev hours."""
+    if not seed_idea:
+        return []
+    raw_hits: List[Tuple[int, int, str]] = []
+    for pat in (_SESSION_DUR_ZH_RE, _SESSION_DUR_EN_RE, _SESSION_DUR_HOURS_RE):
+        for m in pat.finditer(seed_idea):
+            start, end = m.start(), m.end()
+            quote = m.group(0).strip("，。、；,.!！?？ ")
+            if not quote:
+                continue
+            prefix = seed_idea[max(0, start - 8) : start]
+            suffix = seed_idea[end : min(len(seed_idea), end + 6)]
+            if any(bad in prefix for bad in _SESSION_DUR_DEV_PREFIXES):
+                continue
+            if any(bad in suffix for bad in _SESSION_DUR_DEV_SUFFIXES):
+                continue
+            # 去掉末尾多余的“小游戏”，保持锚点精炼如“1分钟” / “3分钟一局” / “30秒快节奏”
+            if quote.endswith("小游戏"):
+                quote = quote[: -len("小游戏")].strip()
+                end = start + len(quote)
+            if quote:
+                raw_hits.append((start, end, quote))
+
+    raw_hits.sort(key=lambda item: (-(item[1] - item[0]), item[0]))
+    accepted: List[Tuple[int, int, str]] = []
+    seen_lower: set[str] = set()
+    for start, end, quote in raw_hits:
+        if any(not (end <= a_s or start >= a_e) for a_s, a_e, _ in accepted):
+            continue
+        k = quote.lower()
+        if k in seen_lower:
+            continue
+        seen_lower.add(k)
+        accepted.append((start, end, quote))
+
+    accepted.sort(key=lambda item: item[0])
+    return [quote for _, _, quote in accepted]
+
+
+def recommend_ideation_mode(
+    seed_idea: str,
+    explicit_anchors: Optional[Sequence[ExplicitAnchor]] = None,
+) -> Literal["refine", "diverge"]:
+    """
+    当种子中已明确给出 >= 2 类硬锁定锚点（美术风格、单局时长、对标参考游戏）时，
+    推荐走 `refine`（按原设细化）；否则（仅泛泛题材或单类风格+类型词）推荐 `diverge`（发散头脑风暴）。
+    """
+    anchors = list(explicit_anchors or [])
+    anchor_keys = {a.key for a in anchors if str(a.value).strip()}
+    text = (seed_idea or "").strip()
+
+    explicit_score = 0
+    if "美术风格" in anchor_keys or "art_style" in anchor_keys or _extract_art_style_anchors(text):
+        explicit_score += 1
+    if "单局时长" in anchor_keys or "session_duration" in anchor_keys or _extract_session_duration_anchors(text):
+        explicit_score += 1
+    if "对标参考游戏" in anchor_keys or "reference_game" in anchor_keys or _extract_reference_game_hints(text):
+        explicit_score += 1
+
+    return "refine" if explicit_score >= 2 else "diverge"
 
 
 def _extract_reference_game_hints(raw_text: str) -> List[Tuple[str, str]]:
@@ -244,6 +511,7 @@ def run_step0_boundary(
     )
     dev_hours_quote = ""
 
+    rec_mode: Optional[str] = None
     if form.input_mode == "natural_language":
         raw_para = raw_para or seed
         if not raw_para:
@@ -256,6 +524,8 @@ def run_step0_boundary(
                 "你是轻量边界提取器。仅提取原文已明确说出口的约束，严禁脑补玩法；"
                 "若原文提到「类似XX / 像XX / 具有XX观感 / 模仿XX / 对标XX」（即便可能是错别字或简称，如“财富磨坊/财富模仿”），"
                 "必须将其识别为【对标参考游戏】填入 reference_games，并在 explicit_anchors 中标记 key=\"对标参考游戏\"；"
+                "若原文明确写了画风/美术风格（如“美漫像素风/水墨风/赛博朋克”），必须标记 key=\"美术风格\"；"
+                "若原文明确写了单局玩法时长（如“1分钟/60秒/3分钟一局”，区别于开发工期），必须标记 key=\"单局时长\"；"
                 "严禁把对标游戏名称当成模糊名词丢进 open_slots_for_step1（open_slots 应只写需要细化的具体游戏机制与体验范围）。"
                 "自动从 [narrative, gameplay, art, audio] 中判断最适合本作的 1~2 个主导维度（按优先级排序返回 recommended_lead_pillars），"
                 "并自动判断灵感成熟度推荐 diverge 或 refine。"
@@ -323,8 +593,6 @@ def run_step0_boundary(
             )
         ]
         rec_mode = parsed.get("recommended_ideation_mode")
-        if form.ideation_mode == "auto":
-            ideation_mode = rec_mode if rec_mode in ("diverge", "refine") else "diverge"
         _check_hard_flaws(seed, negatives, raw_para)
     else:
         if not seed:
@@ -333,7 +601,44 @@ def run_step0_boundary(
             lead_pillars = _infer_lead_pillars_from_text(combined_source)
         _check_hard_flaws(seed, negatives, "")
         explicit_anchors.append(ExplicitAnchor(key="seed_idea", value=seed, source_quote=seed))
+        for r_name, r_quote in _extract_reference_game_hints(seed):
+            explicit_anchors.append(
+                ExplicitAnchor(key="对标参考游戏", value=r_name, source_quote=r_quote)
+            )
         open_slots = ["核心操作动词", "博弈代价曲线", "视觉与叙事抓手"]
+
+    # 无论表单模式还是自然语言模式，确定性锁定显式「美术风格」与「单局时长」锚点
+    existing_ref_values = [
+        a.value for a in explicit_anchors if a.key in ("对标参考游戏", "reference_game")
+    ]
+    existing_art_values = {
+        a.value.strip().lower() for a in explicit_anchors if a.key in ("美术风格", "art_style")
+    }
+    for style in _extract_art_style_anchors(combined_source, exclude_ref_games=existing_ref_values):
+        if style.lower() not in existing_art_values and style in combined_source:
+            existing_art_values.add(style.lower())
+            explicit_anchors.append(
+                ExplicitAnchor(key="美术风格", value=style, source_quote=style)
+            )
+
+    existing_dur_values = {
+        a.value.strip().lower() for a in explicit_anchors if a.key in ("单局时长", "session_duration")
+    }
+    for dur in _extract_session_duration_anchors(combined_source):
+        if dur.lower() not in existing_dur_values and dur in combined_source:
+            existing_dur_values.add(dur.lower())
+            explicit_anchors.append(
+                ExplicitAnchor(key="单局时长", value=dur, source_quote=dur)
+            )
+
+    if form.ideation_mode in ("", "auto", None):
+        det_rec = recommend_ideation_mode(combined_source, explicit_anchors)
+        if form.input_mode == "natural_language" and rec_mode == "refine":
+            ideation_mode = "refine"
+        else:
+            ideation_mode = det_rec
+    else:
+        ideation_mode = form.ideation_mode
 
     if target_dev_hours is None and form.input_mode == "natural_language":
         extracted_hours = _extract_target_dev_hours(raw_para)

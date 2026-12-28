@@ -233,12 +233,26 @@ def _normalize_sys_inputs(entries, req_id, inputs, round_no, session=None, *, bu
             if bundle is not None and contract:
                 from se_contracts.contracts_builder import _derive_input_id
                 used = set()
+                used_legacy_in = set()
                 current = {a.id for a in contract.inputs}
                 for req in bundle.system_requirements.stage_deliverables:
                     for idx, text in enumerate(req.inputs, 1):
                         old = _derive_input_id(req.req_id, text, used, idx)
-                        if req.req_id == req_id and text in inputs and old not in current and old not in inputs:
-                            aliases.setdefault(old, text)
+                        legacy_candidates = [old]
+                        # 兼容历史版本 _derive_input_id 未剥除前导 IN_ 时生成的 IN_IN_* / IN_IN_*_2
+                        if isinstance(text, str) and text.upper().startswith("IN_"):
+                            base_in = f"IN_{text.upper()}"
+                            cand = base_in
+                            suf = 2
+                            while cand in used_legacy_in:
+                                cand = f"{base_in}_{suf}"
+                                suf += 1
+                            used_legacy_in.add(cand)
+                            legacy_candidates.append(cand)
+                        if req.req_id == req_id and text in inputs:
+                            for cand in legacy_candidates:
+                                if cand not in current and cand not in inputs:
+                                    aliases.setdefault(cand, text)
                     if req.req_id == req_id:
                         break
             transitions = doc.get("transitions")
@@ -407,7 +421,10 @@ BOOTSTRAP_TECH_PRODUCE_RULES = (
     + "2. 工程入口有实质逻辑：output_contract.required_files 全部交付；入口（按所选引擎的 "
     "index.html/main.tscn 与 main.js/main.ts/main.gd）非空壳/非占位，含真实初始化、渲染或场景装配、"
     "输入监听与主循环/帧推进骨架，能独立启动到初始画面/初始状态；不要求可玩玩法。"
-    "html5-web 选型时 game/index.html 必须以 script 标签引用 ./src/main.js（入口接线，冒烟硬查）。"
+    "html5-web 选型时 game/index.html 必须以 script 标签引用 ./src/main.js（入口接线，冒烟硬查）；"
+    "页面样式使用响应式安全布局（min-height: 100vh; overflow-y: auto，避免 HUD/按钮被裁出视口），"
+    "main.js 暴露可插拔宿主挂载点（便于后续联调接入 ./platform/html5_media_runtime.mjs），"
+    "不要在骨架里写死与运行时冲突的灰盒 RuntimeKernel。"
     "3. 构建/冒烟可跑：game/package.json 的 scripts.build/scripts.test（及 runtime_harness 声明的"
     "骨架脚本）目标文件必须真实存在、非 echo/占位命令、离线可直接执行成功"
     "（仅用 Node 内置能力或引擎无头能力，不依赖未安装的第三方包或网络下载）；"

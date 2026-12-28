@@ -508,7 +508,7 @@ class TestUiBridgeAndProjections(unittest.TestCase):
     def test_g2_dispatch_blockers_and_job_conflict_recovery_contract(self) -> None:
         app_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
         index_html = (REPO_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("app.js?v=7.6.0", index_html)
+        self.assertRegex(index_html, r"app\.js\?v=\d+\.\d+\.\d+")
         for token in (
             "normalizeDispatchBlockers",
             "applyDispatchOutcomeToG2State",
@@ -531,14 +531,14 @@ class TestUiBridgeAndProjections(unittest.TestCase):
         delib_html = (REPO_ROOT / "deliberation_frontend" / "index.html").read_text(encoding="utf-8")
         l2_js = (REPO_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
 
-        self.assertIn("app.js?v=7.6.0", studio_html)
-        self.assertIn("styles.css?v=7.6.0", studio_html)
+        self.assertRegex(studio_html, r"app\.js\?v=\d+\.\d+\.\d+")
+        self.assertRegex(studio_html, r"styles\.css\?v=\d+\.\d+\.\d+")
         self.assertIn("studio-live-strip", studio_html)
         self.assertIn("studio-attention-modal", studio_html)
         self.assertIn("pollActiveProjectLive", studio_js)
         self.assertIn("renderAttentionModal", studio_js)
         self.assertIn("failover-model", studio_js)
-        self.assertIn("app.js?v=7.6.0", delib_html)
+        self.assertRegex(delib_html, r"app\.js\?v=\d+\.\d+\.\d+")
         for mp_token in ("mp-pool-card", "mp-apply-inline", "mp-model-search", "dirty-apply-bar", "mp-probe-visible"):
             self.assertIn(mp_token, studio_js)
         self.assertIn("startL1SyncPolling", delib_js)

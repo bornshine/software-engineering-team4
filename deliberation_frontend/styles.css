@@ -3506,6 +3506,162 @@ summary:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
+/* ---------------- Step 3 · 详细设计实时进度卡片 ---------------- */
+.s3-progress-panel {
+  margin-bottom: 14px;
+  padding: 15px 18px;
+  border-radius: var(--radius-panel);
+  border: 1px solid var(--gold-border-soft);
+  background: linear-gradient(180deg, var(--surface-top) 0%, var(--surface) 100%);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.s3-progress-panel.is-error {
+  border-color: var(--danger);
+  background: linear-gradient(180deg, var(--danger-soft) 0%, var(--surface) 100%);
+}
+.s3-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.s3-progress-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.s3-progress-phase {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.s3-progress-phase.is-run { color: var(--gold-bright); }
+.s3-progress-phase.is-done { color: var(--ok-text); }
+.s3-progress-phase.is-err { color: var(--danger-text); }
+.s3-progress-elapsed {
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.s3-progress-pct {
+  font-family: var(--font-mono);
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--gold);
+  font-variant-numeric: tabular-nums;
+}
+.s3-progress-track {
+  position: relative;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+.s3-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, var(--gold) 0%, var(--gold-bright) 100%);
+  transition: width 0.45s var(--ease-out);
+  position: relative;
+}
+.s3-progress-fill.is-err {
+  background: var(--danger);
+}
+@keyframes s3ProgressShimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(200%); }
+}
+.s3-progress-fill.is-animated::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent 0%, rgba(255, 255, 255, 0.35) 50%, transparent 100%);
+  animation: s3ProgressShimmer 1.6s ease-in-out infinite;
+}
+.s3-progress-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.s3-metric-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-well);
+  color: var(--text-sub);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.s3-metric-pill.is-done {
+  border-color: var(--gold-border-soft);
+  background: var(--ok-soft);
+  color: var(--ok-text);
+}
+.s3-progress-workers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.s3-worker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text-sub);
+  font-size: 11.5px;
+}
+@keyframes s3PulseDot {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+.s3-worker-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--ok);
+  animation: s3PulseDot 1.3s ease-in-out infinite;
+}
+.s3-progress-milestone {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  line-height: 1.5;
+}
+.s3-progress-failovers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.s3-failover-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--gold-border-soft);
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  font-size: 11.5px;
+}
+.s3-progress-error {
+  padding: 9px 12px;
+  border-radius: var(--radius-btn);
+  border: 1px solid var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger-text);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
 @media (max-width: 960px) {
   .roundtable-strip,
   .step5-counts-bar,

@@ -94,6 +94,17 @@ from .escalation import (
     resolve_escalation,
 )
 
+
+def _lean_coord_enabled() -> bool:
+    """Return True when lean mode replaces dispatch/merge pseudo-AI with 0-token determinism."""
+    lean = str(os.environ.get("SE_EXEC_LEAN_VERIFY") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    require_merge_ai = str(os.environ.get("SE_EXEC_REQUIRE_MERGE_AI") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    return lean and not require_merge_ai
+
 DISCIPLINES = ("system", "narrative", "art", "audio")
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 CALL_TIMEOUT = 240
@@ -2920,7 +2931,10 @@ class ExecutionAiRunner:
             )
             needed = int(has_prod) + int(roster.reviewer_for(discipline).adapter != "mock")
         else:
-            needed = int((roster.dispatch if action == "dispatch" else roster.merge).adapter != "mock")
+            if _lean_coord_enabled():
+                needed = 0
+            else:
+                needed = int((roster.dispatch if action == "dispatch" else roster.merge).adapter != "mock")
         with self._lock:
             if key in self._inflight:
                 raise OrchestratorError("ERR_EXEC_CONFLICT", "此执行操作正在调用模型，请稍后刷新。")
@@ -2994,11 +3008,16 @@ class ExecutionAiRunner:
                     "model_escalation": escalation_event}
 
         if action == "dispatch":
-            if roster.dispatch.adapter == "mock":
+            lean_dispatch = roster.dispatch.adapter != "mock" and _lean_coord_enabled()
+            if roster.dispatch.adapter == "mock" or lean_dispatch:
                 first = prepared["groups"][0]
                 result = {
                     "group_id": first["group_id"],
-                    "reason": "Mock 分派选择首个就绪组。",
+                    "reason": (
+                        "确定性分派（遵循 L2 就绪顺序，0-Token）"
+                        if lean_dispatch
+                        else "Mock 分派选择首个就绪组。"
+                    ),
                     "assignments": {
                         task["task_id"]: next(
                             agent.id
@@ -3045,7 +3064,7 @@ class ExecutionAiRunner:
                 "group_id": group_id,
                 "plan_pin": prepared["plan_pin"],
                 "decision": {
-                    "model": roster.dispatch.model or roster.dispatch.provider,
+                    "model": "deterministic-lean" if lean_dispatch else (roster.dispatch.model or roster.dispatch.provider),
                     "reason": calls.note(result.get("reason")),
                     "assignments": assignments,
                 },
@@ -3056,9 +3075,17 @@ class ExecutionAiRunner:
             tid: {"depends_on": item["depends_on"], "files": prepared["package"]["items"][tid]["files"]}
             for tid, item in group["items"].items()
         }
-        if roster.merge.adapter == "mock":
+        lean_merge = roster.merge.adapter != "mock" and _lean_coord_enabled()
+        if roster.merge.adapter == "mock" or lean_merge:
             graph = {tid: item["depends_on"] for tid, item in inputs.items()}
-            result = {"order": list(TopologicalSorter(graph).static_order()), "summary": "Mock 合流按子项依赖排列。"}
+            result = {
+                "order": list(TopologicalSorter(graph).static_order()),
+                "summary": (
+                    "确定性 Kahn 拓扑合流（0-Token）"
+                    if lean_merge
+                    else "Mock 合流按子项依赖排列。"
+                ),
+            }
         else:
             with self.workers.role(project, "merge"):
                 result = calls.call(
@@ -3081,7 +3108,7 @@ class ExecutionAiRunner:
         return {
             "package_sha256": prepared["package_sha256"],
             "merge_ai": {
-                "model": roster.merge.model or roster.merge.provider,
+                "model": "deterministic-lean" if lean_merge else (roster.merge.model or roster.merge.provider),
                 "order": order,
                 "summary": calls.note(result.get("summary")),
             },

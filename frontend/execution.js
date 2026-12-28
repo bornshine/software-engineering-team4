@@ -49,6 +49,14 @@ const executionBoard = (() => {
   let deadLettersList = null;
   let recentEvents = [];
   let stream;
+  let studioLayerActive = (() => {
+    if (typeof window === "undefined" || window.parent === window) return true;
+    try {
+      return Boolean(window.frameElement?.classList?.contains("active"));
+    } catch {
+      return true;
+    }
+  })();
   let selectedGroupId;
   let live = false;
   let busy = false;
@@ -295,10 +303,15 @@ const executionBoard = (() => {
     }
   }
 
-  function close() {
-    visible = false;
+  function disconnect() {
     stream?.close();
     stream = null;
+    live = false;
+  }
+
+  function close() {
+    visible = false;
+    disconnect();
     clearTimeout(leaseTimer);
     clearInterval(capacityTimer);
     capacityTimer = null;
@@ -308,7 +321,12 @@ const executionBoard = (() => {
 
   function open(project, version) {
     visible = true;
-    if (!capacityTimer) capacityTimer = setInterval(() => void refresh(), 5000);
+    if (!capacityTimer) {
+      capacityTimer = setInterval(() => {
+        if (!visible || !studioLayerActive || (typeof document !== "undefined" && document.hidden)) return;
+        void refresh();
+      }, 5000);
+    }
     sync(project, version);
   }
 
@@ -320,8 +338,7 @@ const executionBoard = (() => {
       void refresh();
       return;
     }
-    stream?.close();
-    stream = null;
+    disconnect();
     selection = next;
     snapshot = null;
     aiRoster = null;
@@ -341,7 +358,8 @@ const executionBoard = (() => {
   }
 
   function connect() {
-    if (!snapshot || stream || !selection) return;
+    if (!snapshot || stream || !selection || !visible) return;
+    if (!studioLayerActive || (typeof document !== "undefined" && document.hidden)) return;
     const current = selection;
     const connection = new EventSource(`${withApiBase(current.url)}/events/stream?since_seq=${snapshot.last_event_seq}`);
     stream = connection;
@@ -1103,7 +1121,7 @@ const executionBoard = (() => {
                   const url = artifactFileUrl(gObj.group_id, it.task_id, f.path, art.version);
                   return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#101216;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);">
                     <span style="font-size:12px;color:var(--text);">♪ ${esc(String(f.path || "").split("/").pop())}</span>
-                    <audio controls preload="metadata" src="${esc(url)}" style="height:32px;flex:1;min-width:220px;"></audio>
+                    <audio controls preload="none" src="${esc(url)}" style="height:32px;flex:1;min-width:220px;"></audio>
                   </div>`;
                 }).join("")}</div>`);
               }
@@ -1112,7 +1130,7 @@ const executionBoard = (() => {
                   const url = artifactFileUrl(gObj.group_id, it.task_id, f.path, art.version);
                   const fname = String(f.path || "").split("/").pop();
                   return `<a href="${esc(url)}" target="_blank" rel="noopener" style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:8px;background:#0c0d11;border:1px solid rgba(255,255,255,0.12);text-decoration:none;color:var(--text-muted);font-size:11px;">
-                    <img src="${esc(url)}" alt="${esc(fname)}" style="width:100%;height:120px;object-fit:contain;background:#08090c;border-radius:5px;display:block;" />
+                    <img src="${esc(url)}" alt="${esc(fname)}" loading="lazy" style="width:100%;height:120px;object-fit:contain;background:#08090c;border-radius:5px;display:block;" />
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(fname)}</span>
                   </a>`;
                 }).join("")}</div>`);
@@ -1244,7 +1262,7 @@ const executionBoard = (() => {
                     const url = artifactFileUrl(m.groupId, m.taskId, f.path, m.version);
                     return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#101216;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);">
                       <span style="font-size:12px;color:var(--text);">♪ ${esc(String(f.path || "").split("/").pop())}</span>
-                      <audio controls preload="metadata" src="${esc(url)}" style="height:30px;flex:1;min-width:200px;"></audio>
+                      <audio controls preload="none" src="${esc(url)}" style="height:30px;flex:1;min-width:200px;"></audio>
                     </div>`;
                   }).join("")}
                 </div>` : ""}
@@ -1433,7 +1451,7 @@ const executionBoard = (() => {
             <div class="exec-preview-card kind-audio">
               <div class="exec-preview-audio-box">
                 <div class="exec-preview-name" title="${esc(file.path)}">♪ ${esc(shortName)} <small>${esc(sizeLabel)}</small></div>
-                <audio controls preload="metadata" src="${esc(url)}"></audio>
+                <audio controls preload="none" src="${esc(url)}"></audio>
               </div>
               <div class="exec-preview-foot">
                 <a class="quiet-btn btn-xs" href="${esc(url)}" target="_blank" rel="noopener">新窗口打开 ↗</a>
@@ -2605,6 +2623,41 @@ const executionBoard = (() => {
     } else {
       void apply(action, button.dataset.task);
     }
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", disconnect);
+    window.addEventListener("beforeunload", disconnect);
+    window.addEventListener("message", (ev) => {
+      if (ev.origin !== window.location.origin) return;
+      const msg = ev.data || {};
+      if (msg.type === "studio:layer-active") {
+        const nextActive = Boolean(msg.active);
+        const becameActive = nextActive && !studioLayerActive;
+        studioLayerActive = nextActive;
+        if (!studioLayerActive) {
+          disconnect();
+        } else if (becameActive && visible && selection && !(typeof document !== "undefined" && document.hidden)) {
+          connect();
+          void refresh();
+        }
+      } else if (msg.type === "studio:shown") {
+        studioLayerActive = true;
+        if (visible && selection && !(typeof document !== "undefined" && document.hidden)) {
+          connect();
+          void refresh();
+        }
+      }
+    });
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        disconnect();
+      } else if (visible && selection && studioLayerActive) {
+        connect();
+        void refresh();
+      }
+    });
   }
   if (typeof globalThis !== "undefined") {
     globalThis.__executionUiTruth__ = {

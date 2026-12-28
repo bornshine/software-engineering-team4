@@ -129,6 +129,14 @@ let workflowUiState = {
 let topologyEndpointSupported = true;
 let loadedTopologyProjectId = null;
 let eventSource = null;
+let studioLayerActive = (() => {
+  if (typeof window === "undefined" || window.parent === window) return true;
+  try {
+    return Boolean(window.frameElement?.classList?.contains("active"));
+  } catch {
+    return true;
+  }
+})();
 let sseEvents = [];
 let sseLastSeq = 0;
 let sseRefreshTimer = null;
@@ -1045,8 +1053,7 @@ async function refreshModeAndEvidence() {
   layerMode = mode;
 }
 
-function connectSSE(projectId) {
-  if (EXECUTION_ENTRY) return;
+function disconnectSSE() {
   if (eventSource) {
     eventSource.close();
     eventSource = null;
@@ -1055,6 +1062,13 @@ function connectSSE(projectId) {
     clearTimeout(sseRefreshTimer);
     sseRefreshTimer = null;
   }
+}
+
+function connectSSE(projectId) {
+  if (EXECUTION_ENTRY) return;
+  disconnectSSE();
+  if (!projectId) return;
+  if (!studioLayerActive || (typeof document !== "undefined" && document.hidden)) return;
   const tailSeq = sseEvents.length ? Number(sseEvents[sseEvents.length - 1].seq || 0) : 0;
   const lastSeq = Math.max(sseLastSeq, Number(sessionData?.last_event_seq || 0), tailSeq);
   sseLastSeq = lastSeq;
@@ -1364,19 +1378,39 @@ function renderL2ActionBar() {
         </div>`;
     } else if (needG2) {
       const startBlocked = Boolean(activeJobForProj || modelBlocked || !prestart.engine_selected);
-      html += `
-        <div class="l2-ab-card is-gold">
-          <div class="l2-ab-main">
-            <div class="l2-ab-title"><span class="l2-ab-badge gold">待你批准验收标准</span><span>已生成 ${scFiles.length || "多"} 份玩法验收标准，批准后立刻派发执行层写代码</span>${devHoursPill}</div>
-            <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong> · 这些标准用于确保赢输规则不被修改（底层依赖等待项已自动折叠）。</div>
-          </div>
-          <div class="l2-ab-actions">
-            ${manifestSha
-              ? `<button type="button" class="primary-btn" onclick="submitG2ApproveScenarios('${esc(manifestSha)}')" ${startBlocked ? "disabled" : ""}>✦ 一键批准并立即开工</button>`
-              : `<button type="button" class="primary-btn" onclick="prepareG2Scenarios()" ${startBlocked ? "disabled" : ""}>准备待审批场景清单</button>`}
-            <button type="button" class="quiet-btn" onclick="document.querySelector('[data-side=gates]')?.click()">查看考卷详情</button>
-          </div>
-        </div>`;
+      const g2Blockers = normalizeDispatchBlockers(pend?.dispatch_blockers, pend?.scenario_authoring_errors);
+      const hasManifest = Boolean(manifestSha);
+      const g2PrepBlocked = g2Blockers.length > 0 && (!hasManifest || scFiles.length === 0);
+      if (g2PrepBlocked) {
+        const readyLabel = scFiles.length > 0 ? `已就绪 ${scFiles.length} 份` : "尚未生成完整清单";
+        const firstBlocker = g2Blockers[0] || "";
+        html += `
+          <div class="l2-ab-card is-warn" role="alert">
+            <div class="l2-ab-main">
+              <div class="l2-ab-title"><span class="l2-ab-badge warn">验收场景准备受阻（${g2Blockers.length} 项待重试）</span><span>${esc(readyLabel)}，暂不可批准开工</span>${devHoursPill}</div>
+              <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong>${firstBlocker ? ` · 首条阻断：${esc(firstBlocker)}` : ""}</div>
+            </div>
+            <div class="l2-ab-actions">
+              <button type="button" class="primary-btn" onclick="prepareG2Scenarios()" ${startBlocked ? "disabled" : ""}>重新准备验收场景</button>
+              <button type="button" class="quiet-btn" onclick="document.querySelector('[data-side=gates]')?.click()">查看阻断详情</button>
+            </div>
+          </div>`;
+      } else {
+        const countText = scFiles.length > 0 ? String(scFiles.length) : "多";
+        html += `
+          <div class="l2-ab-card is-gold">
+            <div class="l2-ab-main">
+              <div class="l2-ab-title"><span class="l2-ab-badge gold">待你批准验收标准</span><span>已生成 ${countText} 份玩法验收标准，批准后立刻派发执行层写代码</span>${devHoursPill}</div>
+              <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong> · 这些标准用于确保赢输规则不被修改（底层依赖等待项已自动折叠）。</div>
+            </div>
+            <div class="l2-ab-actions">
+              ${hasManifest
+                ? `<button type="button" class="primary-btn" onclick="submitG2ApproveScenarios('${esc(manifestSha)}')" ${startBlocked ? "disabled" : ""}>✦ 一键批准并立即开工</button>`
+                : `<button type="button" class="primary-btn" onclick="prepareG2Scenarios()" ${startBlocked ? "disabled" : ""}>准备待审批场景清单</button>`}
+              <button type="button" class="quiet-btn" onclick="document.querySelector('[data-side=gates]')?.click()">查看考卷详情</button>
+            </div>
+          </div>`;
+      }
     } else if (s.project_state === "AWAITING_RELEASE") {
       html += `
         <div class="l2-ab-card is-gold">
@@ -4827,11 +4861,36 @@ function bindStaticEvents() {
     }
   });
 
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", disconnectSSE);
+    window.addEventListener("beforeunload", disconnectSSE);
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        disconnectSSE();
+      } else if (studioLayerActive && !EXECUTION_ENTRY && currentProjectId) {
+        connectSSE(currentProjectId);
+        void refreshSession().catch(() => {});
+      }
+    });
+  }
+
   if (IN_STUDIO) {
     window.addEventListener("message", async (ev) => {
       if (ev.origin !== window.location.origin) return;
       const msg = ev.data || {};
-      if (msg.type === "studio:select-project") {
+      if (msg.type === "studio:layer-active") {
+        const nextActive = Boolean(msg.active);
+        const becameActive = nextActive && !studioLayerActive;
+        studioLayerActive = nextActive;
+        if (!studioLayerActive) {
+          if (!EXECUTION_ENTRY) disconnectSSE();
+        } else if (becameActive && !EXECUTION_ENTRY && currentProjectId) {
+          await refreshSession().catch(() => {});
+          connectSSE(currentProjectId);
+        }
+      } else if (msg.type === "studio:select-project") {
         try {
           if (!msg.project_id) return;
           studioExpectedProjectId = msg.project_id;
@@ -4884,11 +4943,15 @@ function bindStaticEvents() {
           showToast(err.message, "error");
         }
       } else if (msg.type === "studio:shown") {
+        studioLayerActive = true;
         await Promise.all([refreshProjectsList().catch(() => {}), loadEnginePlugins().catch(() => {})]);
         if (EXECUTION_ENTRY) {
           if (currentProjectId) executionBoard.open(currentProjectId, null);
         } else {
-          if (currentProjectId) await refreshSession().catch(() => {});
+          if (currentProjectId) {
+            await refreshSession().catch(() => {});
+            connectSSE(currentProjectId);
+          }
           if (sessionData && document.getElementById("tab-dag")?.classList.contains("active")) {
             requestAnimationFrame(() => redrawActiveDagEdges());
           }

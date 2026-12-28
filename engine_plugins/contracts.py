@@ -271,3 +271,33 @@ class GameEnginePlugin(ABC):
         返回错误描述列表；返回空列表表示校验通过。
         """
         return []
+
+    def get_runtime_media_guidance(self) -> str:
+        """
+        第三层 INTEG-RUNTIME 联调期：返回引擎专属的实时主循环、单一权威状态源、
+        真实美术渲染与真实音频播放规范说明。
+        默认返回空字符串，保持未覆盖该钩子的自定义/模板插件 100% 向后兼容。
+        """
+        return ""
+
+    def verify_playable_entry(
+        self,
+        workspace: Path,
+        *,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        """
+        跨引擎可玩性与真实媒体硬门核验钩子。
+
+        统一返回结构：
+        ``{ok, skipped, engine_plugin_id, checks, failures, details}``。
+        默认实现返回 ``skipped=True``，确保未实现探测器的插件向后兼容。
+        """
+        return {
+            "ok": True,
+            "skipped": True,
+            "engine_plugin_id": self.manifest().plugin_id,
+            "checks": {},
+            "failures": [],
+            "details": {"reason": "plugin_has_no_playability_probe"},
+        }

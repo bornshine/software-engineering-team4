@@ -15,7 +15,7 @@ from .tech_bootstrap import get_scenario_dir, get_task_writable_paths
 TECH_TASK_ID = "TECH-001"
 FINAL_TASK_ID = "QA-FINAL"
 
-_ANCHOR_ART_PREFIXES = ("SHARED/ART/", "ART/COMMON/", "SHARED/CHAR/")
+_ANCHOR_ART_PREFIXES = ("SHARED/ART/", "ART/COMMON/", "SHARED/CHAR/", "SHARED/UI/")
 _GENERIC_ART_STEM_TOKENS = frozenset({
     "art", "shared", "common", "base", "set", "ui", "char", "asset", "assets",
     "main", "default", "style", "kit", "pack", "icon", "icons", "v1", "v2",

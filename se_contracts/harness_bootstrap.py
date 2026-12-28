@@ -17,9 +17,11 @@ from .state_owner import atomic_write_text
 __all__ = [
     "TEMPLATE_PATH",
     "RULE_RUNTIME_TEMPLATE_PATH",
+    "HTML5_MEDIA_RUNTIME_TEMPLATE_PATH",
     "HARNESS_REL_PATH",
     "HARNESS_RULE_RUNTIME_REL",
     "PLATFORM_RULE_RUNTIME_REL",
+    "PLATFORM_HTML5_MEDIA_RUNTIME_REL",
     "CANONICAL_REPLAY_CMD",
     "inject_authoritative_replay_harness",
     "inject_rule_runtime_assets",
@@ -27,14 +29,16 @@ __all__ = [
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "scenario_replay.mjs"
 RULE_RUNTIME_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "rule_runtime.mjs"
+HTML5_MEDIA_RUNTIME_TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "html5_media_runtime.mjs"
 HARNESS_REL_PATH = "game/tools/scenario_replay.mjs"
 HARNESS_RULE_RUNTIME_REL = "game/tools/rule_runtime.mjs"
 PLATFORM_RULE_RUNTIME_REL = "game/src/platform/rule_runtime.mjs"
+PLATFORM_HTML5_MEDIA_RUNTIME_REL = "game/src/platform/html5_media_runtime.mjs"
 CANONICAL_REPLAY_CMD = "node tools/scenario_replay.mjs {scenario_file}"
 
 
 def inject_rule_runtime_assets(workspace: Path) -> List[str]:
-    """把共享规则运行时落盘到回放器旁与平台受管路径（游戏运行时按相对路径导入）。"""
+    """把共享规则运行时与 HTML5 实时媒体宿主落盘到回放器旁与平台受管路径（游戏运行时按相对路径导入）。"""
     modified: List[str] = []
     if not RULE_RUNTIME_TEMPLATE_PATH.is_file():
         return modified
@@ -44,6 +48,12 @@ def inject_rule_runtime_assets(workspace: Path) -> List[str]:
         target.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_text(target, text)
         modified.append(rel)
+    if HTML5_MEDIA_RUNTIME_TEMPLATE_PATH.is_file():
+        media_text = HTML5_MEDIA_RUNTIME_TEMPLATE_PATH.read_text(encoding="utf-8")
+        media_target = workspace / PLATFORM_HTML5_MEDIA_RUNTIME_REL
+        media_target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(media_target, media_text)
+        modified.append(PLATFORM_HTML5_MEDIA_RUNTIME_REL)
     return modified
 
 

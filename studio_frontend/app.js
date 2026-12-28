@@ -906,6 +906,21 @@
     renderAttentionModal();
   }
 
+  function broadcastLayerActive(activeLayer) {
+    const mapping = {
+      deliberation: "frame-deliberation",
+      orchestrator: "frame-orchestrator",
+      execution: "frame-execution",
+    };
+    for (const [layerName, frameId] of Object.entries(mapping)) {
+      postToFrame(frameId, {
+        type: "studio:layer-active",
+        layer: layerName,
+        active: layerName === activeLayer,
+      });
+    }
+  }
+
   function switchLayer(layer, { projectId = null, silentHash = false } = {}) {
     const target = ["orchestrator", "execution"].includes(layer) ? layer : "deliberation";
     state.activeLayer = target;
@@ -921,6 +936,7 @@
     $("frame-deliberation").classList.toggle("active", target === "deliberation");
     $("frame-orchestrator").classList.toggle("active", target === "orchestrator");
     $("frame-execution").classList.toggle("active", target === "execution");
+    broadcastLayerActive(target);
 
     if (!silentHash) {
       updateStudioHash(target, effectivePid);
@@ -1188,6 +1204,7 @@
   }
 
   async function refreshStudioStatus() {
+    if (typeof document !== "undefined" && document.hidden) return;
     try {
       state.studioStatus = await apiGet("/api/studio/status");
       const engEl = $("studio-active-engine");
@@ -2420,18 +2437,21 @@
       if (state.activeProjectId) {
         postToFrame("frame-deliberation", { type: "studio:select-project", project_id: state.activeProjectId, source_layer: "studio" });
       }
+      postToFrame("frame-deliberation", { type: "studio:layer-active", layer: "deliberation", active: state.activeLayer === "deliberation" });
       postToFrame("frame-deliberation", { type: "studio:request-state" });
     });
     $("frame-orchestrator").addEventListener("load", () => {
       if (state.activeProjectId) {
         postToFrame("frame-orchestrator", { type: "studio:select-project", project_id: state.activeProjectId, source_layer: "studio" });
       }
+      postToFrame("frame-orchestrator", { type: "studio:layer-active", layer: "orchestrator", active: state.activeLayer === "orchestrator" });
       postToFrame("frame-orchestrator", { type: "studio:request-state" });
     });
     $("frame-execution").addEventListener("load", () => {
       if (state.activeProjectId) {
         postToFrame("frame-execution", { type: "studio:select-project", project_id: state.activeProjectId, source_layer: "studio" });
       }
+      postToFrame("frame-execution", { type: "studio:layer-active", layer: "execution", active: state.activeLayer === "execution" });
       postToFrame("frame-execution", { type: "studio:request-state" });
     });
 
@@ -3079,8 +3099,22 @@
     renderVerificationBanner();
     refreshStudioStatus();
     void pollActiveProjectLive();
-    setInterval(refreshStudioStatus, 10000);
-    setInterval(pollActiveProjectLive, 3500);
+    setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void refreshStudioStatus();
+    }, 10000);
+    setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      void pollActiveProjectLive();
+    }, 3500);
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) {
+          void refreshStudioStatus();
+          void pollActiveProjectLive();
+        }
+      });
+    }
   }
 
   const uiTruthApi = {

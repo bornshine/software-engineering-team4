@@ -296,8 +296,11 @@ def main() -> None:
     if not shared_blob_dir.is_absolute():
         shared_blob_dir = ((runtime_root or base_dir) / shared_blob_dir).resolve()
     shared_blob_dir.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("SE_EXEC_LEAN_VERIFY", "1")
+    os.environ.setdefault("SE_SCENARIO_LEAN_MODE", "1")
     env = prepare_runtime_env(os.environ, shared_blob_dir)
     env.setdefault("SE_EXEC_LEAN_VERIFY", "1")
+    env.setdefault("SE_SCENARIO_LEAN_MODE", "1")
     env.setdefault("MAGPIE_MAX_CONCURRENCY", "4")
 
     if args.transport == "spool":
