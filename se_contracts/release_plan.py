@@ -529,7 +529,10 @@ def _task_graph_compatible(session, edges, local_edges):
             return False
         extra = deps - base
         if tid == "QA-FINAL":
-            if not extra <= extra_keys:
+            allowed_qa_extra = set(extra_keys)
+            if RUNTIME_TASK_ID in graph:
+                allowed_qa_extra.add(RUNTIME_TASK_ID)
+            if not extra <= allowed_qa_extra:
                 return False
         elif tid in production:
             if not extra <= (production | {"TECH-001"}) - {tid}:

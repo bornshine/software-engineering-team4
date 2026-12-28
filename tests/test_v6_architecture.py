@@ -190,8 +190,10 @@ class ArchitecturePlannerTests(unittest.TestCase):
     def test_llm_always_coarse_falls_back_to_deterministic(self):
         coarse = _coarse_plan(self.plan0)
         client = FakeClient([coarse, copy.deepcopy(coarse)])
+        cfg = copy.deepcopy(self.llm_cfg)
+        cfg["dag_architect"]["fallback"] = "deterministic"
         result = ap.plan_architecture(
-            self.bundle, self.baseline, config=self.llm_cfg, client=client, is_mock=False
+            self.bundle, self.baseline, config=cfg, client=client, is_mock=False
         )
         self.assertEqual(result.source, "deterministic_fallback")
         self.assertEqual(result.meta["source"], "deterministic_fallback")
@@ -271,8 +273,10 @@ class ArchitecturePlannerTests(unittest.TestCase):
 
     def test_llm_exception_falls_back(self):
         client = FakeClient([RuntimeError("network down")])
+        cfg = copy.deepcopy(self.llm_cfg)
+        cfg["dag_architect"]["fallback"] = "deterministic"
         result = ap.plan_architecture(
-            self.bundle, self.baseline, config=self.llm_cfg, client=client, is_mock=False
+            self.bundle, self.baseline, config=cfg, client=client, is_mock=False
         )
         self.assertEqual(result.source, "deterministic_fallback")
         self.assertIn("E_LLM_CALL", "\n".join(result.meta["errors"]))
@@ -283,6 +287,7 @@ class ArchitecturePlannerTests(unittest.TestCase):
         # first call instead of retrying 1 + max_repair_rounds times.
         cfg = copy.deepcopy(self.llm_cfg)
         cfg["dag_architect"]["max_repair_rounds"] = 3
+        cfg["dag_architect"]["fallback"] = "deterministic"
         client = FakeClient([TimeoutError("timed out")])
         result = ap.plan_architecture(
             self.bundle, self.baseline, config=cfg, client=client, is_mock=False
@@ -297,6 +302,7 @@ class ArchitecturePlannerTests(unittest.TestCase):
         cfg = {"dag_architect": {
             "enabled": True, "mode": "api", "provider": "fake", "model": "fake-arch",
             "api_key_env": "RJGC_TEST_MISSING_ARCH_KEY_DOES_NOT_EXIST", "max_repair_rounds": 0,
+            "fallback": "deterministic",
         }}
         old = os.environ.pop("RJGC_TEST_MISSING_ARCH_KEY_DOES_NOT_EXIST", None)
         try:
@@ -312,6 +318,7 @@ class ArchitecturePlannerTests(unittest.TestCase):
         cfg = {"dag_architect": {
             "enabled": True, "mode": "api", "provider": "magpie", "model": "auto/deepseek-v4.1-flash",
             "api_base": "http://127.0.0.1:3425/v1", "api_key_env": "MAGPIE_API_KEY", "max_repair_rounds": 0,
+            "fallback": "deterministic",
         }}
         old = os.environ.pop("MAGPIE_API_KEY", None)
         built = {}

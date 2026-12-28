@@ -383,8 +383,23 @@
     .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .cols { grid-template-columns: 1fr; }
   }
+
+  /* 内嵌紧凑模式（?embed=1）：缩小大屏高度与留白，去掉多余头栏 */
+  html.is-embed body { min-height: 0; }
+  html.is-embed main { max-width: none; padding: 8px 10px 12px; gap: 8px; }
+  html.is-embed header.screen-header { padding: 8px 12px; border-radius: 10px; }
+  html.is-embed h1 { font-size: 14px; }
+  html.is-embed .screen-suit { width: 26px; height: 26px; font-size: 12px; }
+  html.is-embed .screen-controls { display: none; }
+  html.is-embed .stats { gap: 8px; }
+  html.is-embed .stat { padding: 8px 10px; border-radius: 10px; }
+  html.is-embed .stat b { font-size: 18px; }
+  html.is-embed .screen-card { padding: 10px 12px; border-radius: 10px; }
+  html.is-embed .screen-card h2 { font-size: 12.5px; margin-bottom: 6px; }
+  html.is-embed .cols { gap: 8px; }
+  html.is-embed #screen-groups { display: none; }
 </style>
-<script src="screen.js?v=7.0.0" defer></script>
+<script src="screen.js?v=7.4.1" defer></script>
 </head>
 <body>
 <main>

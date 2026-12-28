@@ -5,12 +5,14 @@ from __future__ import annotations
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
+from contextlib import nullcontext
 import json
 import logging
 import mimetypes
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -58,6 +60,14 @@ _AUTORUN_LOCK_REGISTRY_GUARD = threading.Lock()
 # 人工激活门或 L2 交接边界，TECH_REJECTED 是失败终态，均不可配置为可继续终态。
 _AUTORUN_CHAIN_TERMINAL_STATUSES = ("MILESTONE_ACTIVE",)
 _AUTORUN_CHAIN_REPLAY_LIMIT = 64
+# 纯自动（AUTO）组在总合流被这些确定性构建/QA/接缝问题退回时，允许在有界预算内
+# 自动打回 AI 返工重修，绝不打断人类；篡改/摘要异常（如 E8_ARTIFACT_DIGEST）、
+# 需求缺陷挂起（SUSPENDED_REQ_DEFECT）与 RIGID 人工审美项仍立即停下。
+_AUTO_REWORKABLE_TOTAL_CODES = frozenset({
+    "E8_L2_QA_FAILED",
+    "E8_BUILD_SMOKE_FAILED",
+    "E8_SEAM_VERIFY_FAILED",
+})
 
 
 def _autorun_chain_clock() -> float:
@@ -66,6 +76,268 @@ def _autorun_chain_clock() -> float:
     # time.monotonic() can stay on the same tick for consecutive calls and
     # make tiny positive budgets non-deterministic.
     return time.perf_counter()
+
+
+_DISCIPLINE_ORDER = ("system", "narrative", "art", "audio", "tech")
+
+
+def _infer_discipline_from_task_id(task_id: str) -> Optional[str]:
+    tid = str(task_id or "").strip().upper()
+    if tid.startswith("SYS-"):
+        return "system"
+    if tid.startswith(("NAR-", "SCN-")):
+        return "narrative"
+    if tid.startswith("ART-"):
+        return "art"
+    if tid.startswith(("AUD-", "SFX-")):
+        return "audio"
+    if tid.startswith("TECH-"):
+        return "tech"
+    return None
+
+
+def _infer_group_discipline(
+    grp: Optional[Dict[str, Any]],
+    plan_entry: Optional[Dict[str, Any]] = None,
+) -> str:
+    """从 dispatched items、plan entry 或 task_ids 前缀提取组的主工种。"""
+    if isinstance(grp, dict):
+        counts: Dict[str, int] = {}
+        fallback_counts: Dict[str, int] = {}
+        for tid, item in (grp.get("items") or {}).items():
+            if not isinstance(item, dict):
+                continue
+            disc = str(item.get("discipline") or "").strip().lower()
+            if not disc:
+                disc = _infer_discipline_from_task_id(tid) or ""
+            if not disc:
+                continue
+            fallback_counts[disc] = fallback_counts.get(disc, 0) + 1
+            if not str(tid).upper().startswith("SYS-LND-"):
+                counts[disc] = counts.get(disc, 0) + 1
+        chosen = counts or fallback_counts
+        if chosen:
+            return max(
+                chosen.items(),
+                key=lambda kv: (kv[1], -_DISCIPLINE_ORDER.index(kv[0]) if kv[0] in _DISCIPLINE_ORDER else -99),
+            )[0]
+    if isinstance(plan_entry, dict):
+        for key in ("disciplines", "disciplines_present"):
+            raw = plan_entry.get(key)
+            if isinstance(raw, (list, tuple)):
+                for item in raw:
+                    disc = str(item or "").strip().lower()
+                    if disc:
+                        return disc
+        for tid in plan_entry.get("task_ids") or []:
+            disc = _infer_discipline_from_task_id(str(tid))
+            if disc:
+                return disc
+    return "system"
+
+
+def _is_dispatched_group_runnable(
+    grp: Optional[Dict[str, Any]],
+    approve_pending: bool = False,
+) -> bool:
+    """判断已派发组当前是否可继续自动推进（不把纯待人工审组纳入自动波次）。"""
+    if not isinstance(grp, dict) or not grp.get("mutable"):
+        return False
+    if isinstance(grp.get("pending_review"), dict):
+        return False
+    deliv = grp.get("delivery")
+    if isinstance(deliv, dict) and deliv:
+        return str(deliv.get("status") or "") == "DELIVERED"
+    items_map = grp.get("items") or {}
+    items = [it for it in items_map.values() if isinstance(it, dict)]
+    if not items:
+        return False
+    if approve_pending:
+        for it in items:
+            st = str(it.get("state") or "")
+            if it.get("can_claim") or st in ("EXECUTING", "PENDING_GOD"):
+                return True
+            if st == "WAITING_DISPOSITION":
+                blk = it.get("blocking") or {}
+                if blk and blk.get("kind") not in ("convergence_gate", "no_verdict"):
+                    return True
+        return all(str(it.get("state") or "") == "APPROVED" for it in items)
+    if any(it.get("can_claim") or str(it.get("state") or "") == "EXECUTING" for it in items):
+        return True
+    return all(str(it.get("state") or "") == "APPROVED" for it in items)
+
+
+def _infer_group_remaining_disciplines(
+    grp: Optional[Dict[str, Any]],
+    plan_entry: Optional[Dict[str, Any]] = None,
+) -> set[str]:
+    """收集组内所有未通过（非 APPROVED）子项的工种集合；未派发组从 plan entry 提取全部工种。"""
+    discs: set[str] = set()
+    if isinstance(grp, dict) and isinstance(grp.get("items"), dict) and grp["items"]:
+        for tid, item in grp["items"].items():
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("state") or "").strip().upper() == "APPROVED":
+                continue
+            disc = str(item.get("discipline") or "").strip().lower()
+            if not disc:
+                disc = _infer_discipline_from_task_id(tid) or ""
+            if disc:
+                discs.add(disc)
+        return discs
+    if isinstance(plan_entry, dict):
+        for key in ("disciplines", "disciplines_present"):
+            raw = plan_entry.get(key)
+            if isinstance(raw, (list, tuple, set)):
+                for item in raw:
+                    disc = str(item or "").strip().lower()
+                    if disc:
+                        discs.add(disc)
+        for tid in plan_entry.get("task_ids") or []:
+            disc = _infer_discipline_from_task_id(str(tid))
+            if disc:
+                discs.add(disc)
+        if discs:
+            return discs
+    return {_infer_group_discipline(grp, plan_entry)}
+
+
+def _parse_byte_range(range_header: str, total: int) -> Tuple[str, Optional[Tuple[int, int]]]:
+    """解析单段 HTTP Range: bytes=... 请求头。
+
+    返回:
+    - ("none", None): 无 Range 或非 bytes 单位 / 多段不支持（回退 200 整包）
+    - ("ok", (start, end)): 合法且可满足的闭区间 [start, end]
+    - ("unsatisfiable", None): 越界或空资源（应返回 416）
+    """
+    raw = str(range_header or "").strip()
+    if not raw or not raw.lower().startswith("bytes="):
+        return ("none", None)
+    spec = raw[6:].strip()
+    if not spec or "," in spec or "-" not in spec:
+        return ("none", None)
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    if total <= 0:
+        return ("unsatisfiable", None)
+    if not start_s and not end_s:
+        return ("unsatisfiable", None)
+    try:
+        if not start_s:
+            suffix = int(end_s)
+            if suffix <= 0:
+                return ("unsatisfiable", None)
+            start = max(0, total - suffix)
+            end = total - 1
+        elif not end_s:
+            start = int(start_s)
+            if start < 0 or start >= total:
+                return ("unsatisfiable", None)
+            end = total - 1
+        else:
+            start = int(start_s)
+            end = int(end_s)
+            if start < 0 or end < start or start >= total:
+                return ("unsatisfiable", None)
+            end = min(end, total - 1)
+    except ValueError:
+        return ("unsatisfiable", None)
+    return ("ok", (start, end))
+
+
+def _select_discipline_diverse_groups(
+    candidates: List[Dict[str, Any]],
+    limit: int,
+    *,
+    require_disjoint_disciplines: Optional[bool] = None,
+) -> List[Dict[str, Any]]:
+    """按工种轮询挑选多样化候选组。
+
+    当候选携带 ``disciplines``（剩余未通过子项工种集合）或显式指定
+    ``require_disjoint_disciplines=True`` 时，严格确保同波次选中组的工种集合互不重叠，
+    防止混合工种组（如 ``{system, art}``）与单工种组（如 ``{art}``）并发抢锁。
+    """
+    if limit <= 0 or not candidates:
+        return []
+    enforce_disjoint = (
+        any("disciplines" in c for c in candidates)
+        if require_disjoint_disciplines is None
+        else bool(require_disjoint_disciplines)
+    )
+
+    def _cand_discs(cand: Dict[str, Any]) -> set[str]:
+        if "disciplines" in cand and cand["disciplines"] is not None:
+            return {
+                str(d).strip().lower()
+                for d in cand["disciplines"]
+                if str(d or "").strip()
+            }
+        primary = str(cand.get("discipline") or "system").strip().lower() or "system"
+        return {primary}
+
+    selected: List[Dict[str, Any]] = []
+    selected_ids: set[str] = set()
+    used_disciplines: set[str] = set()
+    by_disc: Dict[str, List[Dict[str, Any]]] = {}
+    for cand in candidates:
+        disc = str(cand.get("discipline") or "system").strip().lower() or "system"
+        by_disc.setdefault(disc, []).append(cand)
+    disc_order = [d for d in _DISCIPLINE_ORDER if d in by_disc] + [
+        d for d in by_disc if d not in _DISCIPLINE_ORDER
+    ]
+    round_idx = 0
+    while len(selected) < limit:
+        progressed = False
+        for disc in disc_order:
+            bucket = by_disc[disc]
+            if round_idx < len(bucket):
+                cand = bucket[round_idx]
+                gid = str(cand.get("group_id") or "")
+                if gid and gid not in selected_ids:
+                    cdiscs = _cand_discs(cand)
+                    if enforce_disjoint and (cdiscs & used_disciplines):
+                        continue
+                    selected.append(cand)
+                    selected_ids.add(gid)
+                    if enforce_disjoint:
+                        used_disciplines.update(cdiscs)
+                    progressed = True
+                    if len(selected) >= limit:
+                        break
+        if not progressed:
+            break
+        round_idx += 1
+    if len(selected) < limit:
+        for cand in candidates:
+            gid = str(cand.get("group_id") or "")
+            if gid and gid not in selected_ids:
+                cdiscs = _cand_discs(cand)
+                if enforce_disjoint and (cdiscs & used_disciplines):
+                    continue
+                selected.append(cand)
+                selected_ids.add(gid)
+                if enforce_disjoint:
+                    used_disciplines.update(cdiscs)
+                if len(selected) >= limit:
+                    break
+    return selected
+
+
+def _is_base_changed_error(exc: BaseException) -> bool:
+    code = str(getattr(exc, "code", "") or "")
+    if code == "ERR_BASE_CHANGED":
+        return True
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict) and str(details.get("code") or "") == "ERR_BASE_CHANGED":
+        return True
+    return "ERR_BASE_CHANGED" in str(exc)
+
+
+def _is_sqlite_busy_error(exc: BaseException) -> bool:
+    if isinstance(exc, sqlite3.OperationalError):
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+    return False
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 STATIC_MAP = {
@@ -285,8 +557,12 @@ class StandaloneExecutionRuntime:
         for event_args, event_kwargs in self._pending_total_events:
             self.service.record_total_event(*event_args, **event_kwargs)
         self._pending_total_events = []
+        self._install_fast_sqlite_connections()
         self._lock = threading.RLock()
         self._autorun_locks: Dict[str, threading.Lock] = {}
+        self._autorun_group_locks: Dict[Tuple[str, str], threading.Lock] = {}
+        self._total_merge_locks: Dict[str, threading.Lock] = {}
+        self._dispatch_locks: Dict[str, threading.Lock] = {}
         self._autorun_chain_replays: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._sessions: Dict[str, SessionState] = {}
         self._bundles: Dict[str, HandoffBundle] = {}
@@ -299,6 +575,75 @@ class StandaloneExecutionRuntime:
         self._reconcile_thread: Optional[threading.Thread] = None
         self._restore_persisted_projects()
         self._start_periodic_reconcile()
+
+    def _install_fast_sqlite_connections(self) -> None:
+        """避免并发多组下每次 _connect() 重复执行 PRAGMA journal_mode=WAL / DDL 引起 Windows SQLite 互等。"""
+        svc = getattr(self, "service", None)
+        if svc is None:
+            return
+        orig_svc_connect = getattr(svc, "_connect_unlocked", None)
+        db_path = getattr(svc, "database", None)
+        if callable(orig_svc_connect) and db_path is not None:
+            try:
+                conn = orig_svc_connect()
+                conn.close()
+
+                def _fast_service_connect():
+                    if not Path(db_path).exists():
+                        return orig_svc_connect()
+                    db = sqlite3.connect(db_path, timeout=30.0)
+                    db.execute("PRAGMA busy_timeout=30000")
+                    return db
+
+                svc._connect_unlocked = _fast_service_connect
+            except Exception as exc:
+                logger.debug("fast service sqlite connector skipped: %s", exc)
+        merger = getattr(svc, "_total_merger", None)
+        store = getattr(merger, "store", None) if merger is not None else None
+        orig_store_connect = getattr(store, "_connect", None) if store is not None else None
+        store_db_path = getattr(store, "db_path", None) if store is not None else None
+        if callable(orig_store_connect) and store_db_path is not None:
+            try:
+                conn = orig_store_connect()
+                conn.close()
+
+                def _fast_store_connect():
+                    if not Path(store_db_path).exists():
+                        return orig_store_connect()
+                    db = sqlite3.connect(str(store_db_path), timeout=30.0)
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA busy_timeout=30000")
+                    db.execute("PRAGMA synchronous=NORMAL")
+                    return db
+
+                store._connect = _fast_store_connect
+                # Break AB-BA deadlocks between ExecutionService (holds SQLite BEGIN IMMEDIATE
+                # then calls _snapshot -> merger.snapshot_projection -> merger._lock_for / store._lock)
+                # and TotalMerger writers (hold merger._lock_for / store._lock then acquire SQLite
+                # write lock). Both snapshot reads and TotalStore transactions are self-contained WAL ops.
+                if hasattr(store, "_lock"):
+                    store._lock = nullcontext()
+            except Exception as exc:
+                logger.debug("fast store sqlite connector skipped: %s", exc)
+        if merger is not None and callable(getattr(merger, "_snapshot", None)):
+            try:
+                from se_contracts.integration import IntegrationSnapshot
+
+                def _lockfree_snapshot_projection(project_id: str, spec_version: str) -> Dict[str, Any]:
+                    if (
+                        not isinstance(project_id, str)
+                        or not isinstance(spec_version, str)
+                        or ".." in project_id
+                        or ".." in spec_version
+                        or not SAFE_IDENTIFIER_RE.fullmatch(project_id)
+                        or not SAFE_IDENTIFIER_RE.fullmatch(spec_version)
+                    ):
+                        return IntegrationSnapshot().to_projection()
+                    return merger._snapshot(project_id, spec_version).to_projection()
+
+                merger.snapshot_projection = _lockfree_snapshot_projection
+            except Exception as exc:
+                logger.debug("lockfree merger snapshot_projection skipped: %s", exc)
 
     def _reconcile_interval_seconds(self) -> float:
         raw = (self.config or {}).get("execution_reconcile_interval_seconds", 300)
@@ -1096,6 +1441,49 @@ class StandaloneExecutionRuntime:
                 locks[project_id] = lock
             return lock
 
+    def _autorun_group_lock(self, project_id: str, group_id: str) -> threading.Lock:
+        """同一 (project_id, group_id) 互斥，允许不同独立组真正并行生产。"""
+        guard = getattr(self, "_lock", None) or _AUTORUN_LOCK_REGISTRY_GUARD
+        key = (project_id, group_id)
+        with guard:
+            locks = getattr(self, "_autorun_group_locks", None)
+            if locks is None:
+                locks = {}
+                self._autorun_group_locks = locks
+            lock = locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                locks[key] = lock
+            return lock
+
+    def _total_merge_lock(self, project_id: str) -> threading.Lock:
+        """串行化同一项目总工程 Git 合流（receive），避免并发撞 HEAD。"""
+        guard = getattr(self, "_lock", None) or _AUTORUN_LOCK_REGISTRY_GUARD
+        with guard:
+            locks = getattr(self, "_total_merge_locks", None)
+            if locks is None:
+                locks = {}
+                self._total_merge_locks = locks
+            lock = locks.get(project_id)
+            if lock is None:
+                lock = threading.Lock()
+                locks[project_id] = lock
+            return lock
+
+    def _dispatch_lock(self, project_id: str) -> threading.Lock:
+        """串行化同一项目派发（dispatch），避免并发争抢 plan.revision_seq。"""
+        guard = getattr(self, "_lock", None) or _AUTORUN_LOCK_REGISTRY_GUARD
+        with guard:
+            locks = getattr(self, "_dispatch_locks", None)
+            if locks is None:
+                locks = {}
+                self._dispatch_locks = locks
+            lock = locks.get(project_id)
+            if lock is None:
+                lock = threading.Lock()
+                locks[project_id] = lock
+            return lock
+
     def autorun_group(
         self,
         project_id: str,
@@ -1106,15 +1494,301 @@ class StandaloneExecutionRuntime:
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
     ) -> Dict[str, Any]:
-        with self._autorun_project_lock(project_id):
+        explicit_gid = str(group_id).strip() if group_id else ""
+        lock = (
+            self._autorun_group_lock(project_id, explicit_gid)
+            if explicit_gid
+            else self._autorun_project_lock(project_id)
+        )
+        with lock:
             return self._autorun_group_impl(
                 project_id,
-                group_id=group_id,
+                group_id=explicit_gid or None,
                 approve_pending=approve_pending,
                 allow_live=allow_live,
                 max_workers=max_workers,
                 reset_retries=reset_retries,
             )
+
+    def autorun_wave(
+        self,
+        project_id: str,
+        *,
+        group_ids: Optional[List[str]] = None,
+        max_parallel_groups: int = 4,
+        approve_pending: Optional[bool] = None,
+        allow_live: bool = True,
+        max_workers_per_group: int = 2,
+        reset_retries: bool = False,
+    ) -> Dict[str, Any]:
+        """并行推进一批互不依赖的可运行组（按工种轮询挑选，总合流与派发按项目串行）。"""
+        from uuid import uuid4
+
+        approve_resolved, _approval_source = self._autorun_auto_approve(approve_pending)
+        snap = self.get_snapshot(project_id)
+        if snap.get("paused"):
+            return {
+                "project_id": project_id,
+                "wave_groups": [],
+                "results": {},
+                "delivered_groups": [],
+                "pending_review_groups": [],
+                "failed_groups": [],
+                "steps": [],
+                "errors": [],
+                "delivered": False,
+                "paused_for_human": False,
+                "stopped_reason": "paused",
+                "snapshot": snap,
+            }
+        if snap.get("authorization_revoked"):
+            return {
+                "project_id": project_id,
+                "wave_groups": [],
+                "results": {},
+                "delivered_groups": [],
+                "pending_review_groups": [],
+                "failed_groups": [],
+                "steps": [],
+                "errors": [],
+                "delivered": False,
+                "paused_for_human": False,
+                "stopped_reason": "authorization_revoked",
+                "snapshot": snap,
+            }
+
+        max_parallel = max(1, min(6, int(max_parallel_groups or 4)))
+        groups_map = snap.get("groups") or {}
+        plan_entries = (snap.get("plan") or {}).get("groups") or []
+        plan_by_gid = {
+            str(e.get("group_id")): e
+            for e in plan_entries
+            if isinstance(e, dict) and e.get("group_id")
+        }
+
+        if group_ids:
+            dedup: List[str] = []
+            for raw_gid in group_ids:
+                gid = str(raw_gid or "").strip()
+                if gid and gid not in dedup:
+                    dedup.append(gid)
+            selected_gids = dedup[:max_parallel]
+        else:
+            candidates: List[Dict[str, Any]] = []
+            seen_cands: set[str] = set()
+            for gid, grp in groups_map.items():
+                if not _is_dispatched_group_runnable(grp, approve_resolved):
+                    continue
+                if gid in seen_cands:
+                    continue
+                seen_cands.add(gid)
+                candidates.append({
+                    "group_id": gid,
+                    "discipline": _infer_group_discipline(grp, plan_by_gid.get(gid)),
+                    "disciplines": _infer_group_remaining_disciplines(grp, plan_by_gid.get(gid)),
+                })
+            for entry in plan_entries:
+                if not isinstance(entry, dict) or not entry.get("can_dispatch"):
+                    continue
+                gid = str(entry.get("group_id") or "")
+                if not gid or gid in groups_map or gid in seen_cands:
+                    continue
+                seen_cands.add(gid)
+                candidates.append({
+                    "group_id": gid,
+                    "discipline": _infer_group_discipline(None, entry),
+                    "disciplines": _infer_group_remaining_disciplines(None, entry),
+                })
+            chosen = _select_discipline_diverse_groups(
+                candidates,
+                max_parallel,
+                require_disjoint_disciplines=not bool(getattr(self.service, "force_mock", False)),
+            )
+            selected_gids = [str(c["group_id"]) for c in chosen]
+
+        if not selected_gids:
+            return {
+                "project_id": project_id,
+                "wave_groups": [],
+                "results": {},
+                "delivered_groups": [],
+                "pending_review_groups": [],
+                "failed_groups": [],
+                "steps": [],
+                "errors": [],
+                "delivered": False,
+                "paused_for_human": False,
+                "stopped_reason": "no_runnable_groups",
+                "snapshot": snap,
+            }
+
+        results: Dict[str, Any] = {}
+        delivered_groups: List[str] = []
+        pending_review_groups: List[str] = []
+        failed_groups: List[str] = []
+        all_steps: List[Dict[str, Any]] = []
+        all_errors: List[Dict[str, Any]] = []
+        to_run: List[str] = []
+
+        # 派发未授权但就绪的选中组：按项目串行获取最新 plan.revision_seq 后再并行 fan-out。
+        for gid in selected_gids:
+            if gid in (snap.get("groups") or {}):
+                to_run.append(gid)
+                continue
+            with self._dispatch_lock(project_id):
+                snap = self.get_snapshot(project_id)
+                if gid in (snap.get("groups") or {}):
+                    to_run.append(gid)
+                    continue
+                plan_entry = next(
+                    (
+                        e for e in ((snap.get("plan") or {}).get("groups") or [])
+                        if isinstance(e, dict) and str(e.get("group_id") or "") == gid
+                    ),
+                    None,
+                )
+                if not plan_entry or not plan_entry.get("can_dispatch"):
+                    err_entry = {
+                        "group_id": gid,
+                        "action": "dispatch",
+                        "error_code": "ERR_EXEC_CONFLICT",
+                        "message": f"组 {gid} 当前不可派发。",
+                    }
+                    all_errors.append(err_entry)
+                    failed_groups.append(gid)
+                    results[gid] = {
+                        "group_id": gid,
+                        "delivered": False,
+                        "steps": [],
+                        "errors": [err_entry],
+                        "stopped_reason": err_entry["message"],
+                    }
+                    continue
+                try:
+                    snap = self.apply_command(
+                        project_id,
+                        "dispatch",
+                        {
+                            "spec_version": snap["spec_version"],
+                            "group_id": gid,
+                            "plan_revision": snap["plan"]["revision_seq"],
+                            "command_id": str(uuid4()),
+                        },
+                        allow_live=allow_live,
+                    )
+                    all_steps.append({"action": "dispatch", "group_id": gid})
+                    to_run.append(gid)
+                except Exception as exc:
+                    err_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
+                    err_msg = exc.message if isinstance(exc, OrchestratorError) else str(exc)
+                    err_entry = {
+                        "group_id": gid,
+                        "action": "dispatch",
+                        "error_code": err_code,
+                        "message": err_msg,
+                    }
+                    all_errors.append(err_entry)
+                    failed_groups.append(gid)
+                    results[gid] = {
+                        "group_id": gid,
+                        "delivered": False,
+                        "steps": [],
+                        "errors": [err_entry],
+                        "stopped_reason": f"派发失败：{err_msg}",
+                    }
+
+        def _run_one(gid: str) -> Dict[str, Any]:
+            with self._autorun_group_lock(project_id, gid):
+                return self._autorun_group_impl(
+                    project_id,
+                    group_id=gid,
+                    approve_pending=approve_pending,
+                    allow_live=allow_live,
+                    max_workers=max_workers_per_group,
+                    reset_retries=reset_retries,
+                )
+
+        raw_results: Dict[str, Any] = {}
+        if to_run:
+            with ThreadPoolExecutor(max_workers=len(to_run), thread_name_prefix="l3-wave") as pool:
+                future_map = {pool.submit(_run_one, gid): gid for gid in to_run}
+                for fut, gid in list(future_map.items()):
+                    try:
+                        raw_results[gid] = fut.result()
+                    except Exception as exc:
+                        err_code = exc.code if isinstance(exc, OrchestratorError) else type(exc).__name__
+                        err_msg = exc.message if isinstance(exc, OrchestratorError) else str(exc)
+                        raw_results[gid] = {
+                            "group_id": gid,
+                            "delivered": False,
+                            "steps": [],
+                            "errors": [{
+                                "group_id": gid,
+                                "action": "autorun_wave",
+                                "error_code": err_code,
+                                "message": err_msg,
+                            }],
+                            "stopped_reason": f"并行执行异常：{err_msg}",
+                        }
+
+        final_snap = self.get_snapshot(project_id)
+        final_groups = final_snap.get("groups") or {}
+
+        for gid in to_run:
+            res = raw_results.get(gid) or {}
+            compact = {k: v for k, v in res.items() if k != "snapshot"}
+            compact.setdefault("group_id", gid)
+            results[gid] = compact
+            for st in compact.get("steps") or []:
+                st_copy = dict(st)
+                st_copy.setdefault("group_id", gid)
+                all_steps.append(st_copy)
+            grp_errors = []
+            for er in compact.get("errors") or []:
+                er_copy = dict(er)
+                er_copy.setdefault("group_id", gid)
+                grp_errors.append(er_copy)
+                all_errors.append(er_copy)
+            grp_obj = final_groups.get(gid) or {}
+            deliv_status = str((grp_obj.get("delivery") or {}).get("status") or "")
+            items_obj = grp_obj.get("items") or {}
+            has_pending_human = any(
+                isinstance(it, dict) and (
+                    str(it.get("state") or "") == "PENDING_GOD"
+                    or (str(it.get("state") or "") == "WAITING_DISPOSITION" and it.get("blocking"))
+                )
+                for it in items_obj.values()
+            )
+            stop_txt = str(compact.get("stopped_reason") or "")
+            if grp_errors or deliv_status == "TECH_REJECTED":
+                failed_groups.append(gid)
+            elif compact.get("delivered") or deliv_status in ("MILESTONE_ACTIVE", "TECH_ACCEPTED", "DELIVERED"):
+                delivered_groups.append(gid)
+            elif has_pending_human or any(k in stop_txt for k in ("待人工", "PENDING_GOD", "WAITING_DISPOSITION", "待审批", "人工裁决")):
+                pending_review_groups.append(gid)
+            else:
+                failed_groups.append(gid)
+
+        stopped_reason: Optional[str] = None
+        if pending_review_groups and not delivered_groups and not failed_groups:
+            stopped_reason = f"待人工审核：{', '.join(pending_review_groups)}"
+        elif failed_groups and not delivered_groups and not pending_review_groups:
+            stopped_reason = f"并行推进失败：{', '.join(failed_groups)}"
+
+        return {
+            "project_id": project_id,
+            "wave_groups": selected_gids,
+            "results": results,
+            "delivered_groups": delivered_groups,
+            "pending_review_groups": pending_review_groups,
+            "failed_groups": failed_groups,
+            "steps": all_steps,
+            "errors": all_errors,
+            "delivered": bool(delivered_groups),
+            "paused_for_human": bool(pending_review_groups),
+            "stopped_reason": stopped_reason,
+            "snapshot": final_snap,
+        }
 
     def autorun_chain(
         self,
@@ -1167,6 +1841,7 @@ class StandaloneExecutionRuntime:
         allow_live: bool = True,
         max_workers: Optional[int] = None,
         reset_retries: bool = False,
+        _auto_total_rework_depth: int = 0,
     ) -> Dict[str, Any]:
         """自动驱动已授权组走完 claim -> submit -> (可选 approve) -> candidate -> deliver -> 总合流 receive。
 
@@ -1189,6 +1864,69 @@ class StandaloneExecutionRuntime:
         stopped_reason: Optional[str] = None
         max_item_retries = self._autorun_max_item_retries()
         state_lock = threading.RLock()
+        pool_failovers_used = 0
+        max_pool_failovers = 2
+
+        def _try_pool_model_failover(exc: BaseException, task_id: str, discipline: str) -> bool:
+            nonlocal pool_failovers_used
+            service = getattr(self, "service", None)
+            if not allow_live or service is None or getattr(service, "force_mock", False):
+                return False
+            # Isolated TemporaryDirectory unit tests must never read/mutate repo's live .deliberation/_model_pool.json
+            try:
+                if not Path(service.state_root).resolve().is_relative_to(Path(self.base_dir).resolve()):
+                    return False
+            except Exception:
+                return False
+            err_code = str(getattr(exc, "code", "") or "")
+            if err_code not in ("ERR_EXEC_AI_PROVIDER", "ERR_EXEC_AI_RESPONSE"):
+                return False
+            details = getattr(exc, "details", None) if isinstance(getattr(exc, "details", None), dict) else {}
+            failed_model = str(details.get("model") or "").strip()
+            with state_lock:
+                if pool_failovers_used >= max_pool_failovers:
+                    return False
+                pool_path = self.base_dir / ".deliberation" / "_model_pool.json"
+                if not pool_path.is_file():
+                    return False
+                try:
+                    from model_library import ModelPoolStore
+
+                    pool_store = ModelPoolStore(pool_path, auto_discover=False)
+                    if not failed_model:
+                        cur_ro = self.ai_settings(project_id).get("roster") or {}
+                        for prod in cur_ro.get("producers") or []:
+                            if isinstance(prod, dict) and prod.get("discipline") == discipline:
+                                failed_model = str(prod.get("model") or "").strip()
+                                break
+                    if not failed_model:
+                        return False
+                    res_fo = pool_store.failover_failed_model(
+                        failed_model=failed_model,
+                        role_key=f"exec::producer:{discipline}",
+                        error_message=str(getattr(exc, "message", None) or exc)[:220],
+                    )
+                    if not res_fo.get("switched"):
+                        return False
+                    cur_ro = self.ai_settings(project_id).get("roster") or self._default_roster
+                    new_roster = pool_store.expand_execution_roster(cur_ro, mode="api")
+                    self.set_default_roster(new_roster)
+                    pool_failovers_used += 1
+                    steps.append({
+                        "action": "auto_model_failover",
+                        "task_id": task_id,
+                        "discipline": discipline,
+                        "from_model": failed_model,
+                        "to_model": res_fo.get("new_model") or res_fo.get("new_model_id"),
+                    })
+                    logger.warning(
+                        "L3 auto model failover [project=%s group=%s task=%s disc=%s %s -> %s]",
+                        project_id, target_gid, task_id, discipline, failed_model, res_fo.get("new_model"),
+                    )
+                    return True
+                except Exception as fo_exc:
+                    logger.debug("L3 auto model failover skipped: %s", fo_exc)
+                    return False
 
         def _rebuild_sys(item, retries_used):
             # One bounded strategy change after ordinary retries, including resumed groups.
@@ -1242,32 +1980,34 @@ class StandaloneExecutionRuntime:
                     target_gid = gid
                     break
         if not target_gid:
-            # 若暂无已授权组但有可本地派发的组，尝试先 dispatch
-            ready_entry = next((g for g in (snap.get("plan", {}).get("groups") or []) if g.get("can_dispatch")), None)
-            if ready_entry:
-                try:
-                    snap = self.apply_command(
-                        project_id,
-                        "dispatch",
-                        {
-                            "spec_version": spec_version,
+            # 若暂无已授权组但有可本地派发的组，尝试先 dispatch（按项目串行化 plan.revision_seq）
+            with self._dispatch_lock(project_id):
+                snap = self.get_snapshot(project_id)
+                ready_entry = next((g for g in (snap.get("plan", {}).get("groups") or []) if g.get("can_dispatch")), None)
+                if ready_entry:
+                    try:
+                        snap = self.apply_command(
+                            project_id,
+                            "dispatch",
+                            {
+                                "spec_version": spec_version,
+                                "group_id": ready_entry["group_id"],
+                                "plan_revision": snap["plan"]["revision_seq"],
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                    except Exception as exc:
+                        _capture_error("dispatch", exc)
+                        return {
+                            "snapshot": snap,
+                            "steps": [],
                             "group_id": ready_entry["group_id"],
-                            "plan_revision": snap["plan"]["revision_seq"],
-                            "command_id": str(uuid4()),
-                        },
-                        allow_live=allow_live,
-                    )
-                except Exception as exc:
-                    _capture_error("dispatch", exc)
-                    return {
-                        "snapshot": snap,
-                        "steps": [],
-                        "group_id": ready_entry["group_id"],
-                        "delivered": False,
-                        "errors": errors,
-                        "stopped_reason": stopped_reason,
-                    }
-                target_gid = ready_entry["group_id"]
+                            "delivered": False,
+                            "errors": errors,
+                            "stopped_reason": stopped_reason,
+                        }
+                    target_gid = ready_entry["group_id"]
         if not target_gid or target_gid not in (snap.get("groups") or {}):
             return {"snapshot": snap, "steps": [], "group_id": target_gid, "delivered": False, "errors": errors,
                     "stopped_reason": stopped_reason}
@@ -1280,6 +2020,95 @@ class StandaloneExecutionRuntime:
 
         steps: List[Dict[str, Any]] = []
 
+        max_auto_total_rework = min(2, max(1, max_item_retries)) if max_item_retries > 0 else 0
+
+        def _auto_rework_code_for(grp_obj: Dict[str, Any]) -> Optional[str]:
+            if _auto_total_rework_depth >= max_auto_total_rework:
+                return None
+            if not grp_obj.get("mutable") or grp_obj.get("candidate"):
+                return None
+            deliv_status = str((grp_obj.get("delivery") or {}).get("status") or "")
+            if deliv_status not in ("", "TECH_REJECTED"):
+                return None
+            last_rej = grp_obj.get("last_total_rejection")
+            if not isinstance(last_rej, dict):
+                return None
+            code = str((last_rej.get("failure") or {}).get("code") or "").strip().upper()
+            if code not in _AUTO_REWORKABLE_TOTAL_CODES:
+                return None
+            rej_items = [
+                it for it in (grp_obj.get("items") or {}).values()
+                if isinstance(it, dict) and it.get("state") == "REJECTED_BY_GOD"
+            ]
+            if not rej_items:
+                return None
+            for it in rej_items:
+                if it.get("rigidity") == "RIGID" or it.get("sampled") or not it.get("can_claim"):
+                    return None
+            return code
+
+        def _maybe_auto_rework_total(record_step) -> None:
+            nonlocal snap, stopped_reason
+            cur_grp = (snap.get("groups") or {}).get(target_gid) or {}
+            code = _auto_rework_code_for(cur_grp)
+            if not code:
+                return
+            record_step({
+                "action": "auto_total_rework",
+                "group_id": target_gid,
+                "attempt": _auto_total_rework_depth + 1,
+                "code": code,
+            })
+            stopped_reason = None
+            sub = self._autorun_group_impl(
+                project_id,
+                group_id=target_gid,
+                approve_pending=approve_pending,
+                allow_live=allow_live,
+                max_workers=max_workers,
+                reset_retries=False,
+                _auto_total_rework_depth=_auto_total_rework_depth + 1,
+            )
+            snap = sub["snapshot"]
+            for s_item in sub.get("steps") or []:
+                record_step(s_item)
+            errors.extend(sub.get("errors") or [])
+            stopped_reason = sub.get("stopped_reason")
+
+        def _apply_deliver_locked(grp_obj: Dict[str, Any], auth_id_val: str) -> Dict[str, Any]:
+            last_exc: Optional[BaseException] = None
+            with self._total_merge_lock(project_id):
+                for _attempt in range(3):
+                    try:
+                        return self.apply_command(
+                            project_id,
+                            "deliver",
+                            {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": auth_id_val,
+                                "expected_revision": grp_obj["state_revision"],
+                                "candidate_id": grp_obj["candidate"]["candidate_id"],
+                                "package_sha256": grp_obj["candidate"]["package_sha256"],
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                    except Exception as exc:
+                        last_exc = exc
+                        if _attempt < 2 and _is_sqlite_busy_error(exc):
+                            time.sleep(0.15 * (_attempt + 1))
+                            fresh = self.get_snapshot(project_id)
+                            fresh_grp = (fresh.get("groups") or {}).get(target_gid) or {}
+                            if fresh_grp.get("delivery"):
+                                return fresh
+                            if fresh_grp.get("candidate"):
+                                grp_obj = fresh_grp
+                            continue
+                        raise
+            assert last_exc is not None
+            raise last_exc
+
         def _autorun_total_merge(record_step) -> None:
             nonlocal snap, stopped_reason
             service = getattr(self, "service", None)
@@ -1290,41 +2119,68 @@ class StandaloneExecutionRuntime:
                     return
             except Exception:
                 return
-            snap = self.get_snapshot(project_id)
-            grp = (snap.get("groups") or {}).get(target_gid) or {}
-            delivery = grp.get("delivery") or {}
-            dirty = False
-            if delivery.get("status") == "MILESTONE_ACTIVE" and grp.get("candidate"):
-                merger = service._get_total_merger()
-                dirty = bool(merger is not None and hasattr(merger, "package_status")
-                             and merger.package_status(project_id, spec_version, target_gid,
-                                                       grp["candidate"]["package_sha256"]) == "DIRTY")
-            if (delivery.get("status") != "DELIVERED" and not dirty) or not grp.get("candidate"):
-                return
-            try:
-                snap = self.apply_command(
-                    project_id,
-                    "receive",
-                    {
-                        "spec_version": spec_version,
-                        "group_id": target_gid,
-                        "authorization_id": grp["manifest"]["authorization_id"],
-                        "expected_revision": grp["state_revision"],
-                        "candidate_id": grp["candidate"]["candidate_id"],
-                        "package_sha256": grp["candidate"]["package_sha256"],
-                        "command_id": str(uuid4()),
-                    },
-                    allow_live=allow_live,
-                )
-                record_step({"action": "receive", "group_id": target_gid})
-            except Exception as exc:
-                _capture_error("receive", exc)
-                snap = self.get_snapshot(project_id)
+            receive_ok = False
+            base_retried = False
+            busy_retries = 0
+            with self._total_merge_lock(project_id):
+                while True:
+                    snap = self.get_snapshot(project_id)
+                    grp = (snap.get("groups") or {}).get(target_gid) or {}
+                    delivery = grp.get("delivery") or {}
+                    dirty = False
+                    if delivery.get("status") == "MILESTONE_ACTIVE" and grp.get("candidate"):
+                        merger = service._get_total_merger()
+                        dirty = bool(
+                            merger is not None
+                            and hasattr(merger, "package_status")
+                            and merger.package_status(
+                                project_id, spec_version, target_gid, grp["candidate"]["package_sha256"]
+                            ) == "DIRTY"
+                        )
+                    if (delivery.get("status") != "DELIVERED" and not dirty) or not grp.get("candidate"):
+                        return
+                    try:
+                        snap = self.apply_command(
+                            project_id,
+                            "receive",
+                            {
+                                "spec_version": spec_version,
+                                "group_id": target_gid,
+                                "authorization_id": grp["manifest"]["authorization_id"],
+                                "expected_revision": grp["state_revision"],
+                                "candidate_id": grp["candidate"]["candidate_id"],
+                                "package_sha256": grp["candidate"]["package_sha256"],
+                                "command_id": str(uuid4()),
+                            },
+                            allow_live=allow_live,
+                        )
+                        record_step({"action": "receive", "group_id": target_gid})
+                        receive_ok = True
+                        break
+                    except Exception as exc:
+                        if not base_retried and _is_base_changed_error(exc):
+                            base_retried = True
+                            logger.info(
+                                "Retrying total merge receive after ERR_BASE_CHANGED [project=%s group=%s]",
+                                project_id, target_gid,
+                            )
+                            continue
+                        if busy_retries < 2 and _is_sqlite_busy_error(exc):
+                            busy_retries += 1
+                            time.sleep(0.15 * busy_retries)
+                            continue
+                        _capture_error("receive", exc)
+                        snap = self.get_snapshot(project_id)
+                        return
+            if not receive_ok:
                 return
             grp = (snap.get("groups") or {}).get(target_gid) or {}
             status = (grp.get("delivery") or {}).get("status")
             if status == "TECH_REJECTED":
                 stopped_reason = "总合流退回，已生成判责提案，等待返工或上帝裁决。"
+                _maybe_auto_rework_total(record_step)
+            elif not status and isinstance(grp.get("last_total_rejection"), dict):
+                _maybe_auto_rework_total(record_step)
             elif status == "TECH_ACCEPTED":
                 stopped_reason = "总合流验证通过，等待人工批准生效（activate）。"
 
@@ -1438,8 +2294,10 @@ class StandaloneExecutionRuntime:
                             )
                             steps.append({"action": "submit", "task_id": tid})
                         except Exception as exc:
-                            _capture_error("submit", exc, tid)
-                            failed_tasks.add(tid)
+                            disc_for_fo = str(item.get("discipline") or "system")
+                            if not _try_pool_model_failover(exc, tid, disc_for_fo):
+                                _capture_error("submit", exc, tid)
+                                failed_tasks.add(tid)
                             snap = self.get_snapshot(project_id)
                         progressed = True
                         break
@@ -1496,20 +2354,7 @@ class StandaloneExecutionRuntime:
 
                 if grp.get("candidate") and not grp.get("delivery"):
                     try:
-                        snap = self.apply_command(
-                            project_id,
-                            "deliver",
-                            {
-                                "spec_version": spec_version,
-                                "group_id": target_gid,
-                                "authorization_id": auth_id,
-                                "expected_revision": grp["state_revision"],
-                                "candidate_id": grp["candidate"]["candidate_id"],
-                                "package_sha256": grp["candidate"]["package_sha256"],
-                                "command_id": str(uuid4()),
-                            },
-                            allow_live=allow_live,
-                        )
+                        snap = _apply_deliver_locked(grp, auth_id)
                         steps.append({"action": "deliver", "group_id": target_gid})
                         _autorun_total_merge(lambda step: steps.append(step))
                     except Exception as exc:
@@ -1564,6 +2409,9 @@ class StandaloneExecutionRuntime:
                         snap_local = self.apply_command(project_id, "submit", submit_body, allow_live=allow_live)
                         _record_step({"action": "submit", "task_id": task_id})
                     except Exception as exc:
+                        disc_for_fo = str(((snap.get("groups") or {}).get(target_gid, {}).get("items", {}).get(task_id) or {}).get("discipline") or "system")
+                        if _try_pool_model_failover(exc, task_id, disc_for_fo):
+                            return
                         _capture_error("submit", exc, task_id)
                         _mark_failed(task_id)
                         return
@@ -1776,20 +2624,7 @@ class StandaloneExecutionRuntime:
 
                     if grp.get("candidate") and not grp.get("delivery"):
                         try:
-                            self.apply_command(
-                                project_id,
-                                "deliver",
-                                {
-                                    "spec_version": spec_version,
-                                    "group_id": target_gid,
-                                    "authorization_id": auth_id,
-                                    "expected_revision": grp["state_revision"],
-                                    "candidate_id": grp["candidate"]["candidate_id"],
-                                    "package_sha256": grp["candidate"]["package_sha256"],
-                                    "command_id": str(uuid4()),
-                                },
-                                allow_live=allow_live,
-                            )
+                            _apply_deliver_locked(grp, auth_id)
                             _record_step({"action": "deliver", "group_id": target_gid})
                             _autorun_total_merge(_record_step)
                         except Exception as exc:
@@ -2071,17 +2906,19 @@ class StandaloneExecutionRuntime:
                 dispatch_failed = False
                 if candidate_mode == "dispatch":
                     try:
-                        self.apply_command(
-                            project_id,
-                            "dispatch",
-                            {
-                                "spec_version": snap["spec_version"],
-                                "group_id": gid,
-                                "plan_revision": snap["plan"]["revision_seq"],
-                                "command_id": str(uuid4()),
-                            },
-                            allow_live=allow_live,
-                        )
+                        with self._dispatch_lock(project_id):
+                            fresh_snap = self.get_snapshot(project_id)
+                            self.apply_command(
+                                project_id,
+                                "dispatch",
+                                {
+                                    "spec_version": fresh_snap["spec_version"],
+                                    "group_id": gid,
+                                    "plan_revision": fresh_snap["plan"]["revision_seq"],
+                                    "command_id": str(uuid4()),
+                                },
+                                allow_live=allow_live,
+                            )
                     except Exception as exc:
                         entry_err = _exc_entry("dispatch", exc, gid)
                         res = {"steps": [], "errors": [entry_err], "stopped_reason": f"派发失败：{entry_err['message']}",
@@ -2553,6 +3390,289 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             logger.debug("execution client disconnected while serving static: %s", exc)
         return True
 
+    def _live_status(self, project_id: str) -> None:
+        from urllib.parse import quote
+
+        rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
+        try:
+            snap = rt.get_snapshot(project_id)
+        except Exception as exc:
+            self._send_error_json(404, "ERR_PROJECT_NOT_FOUND", f"执行层未加载项目 {project_id}: {exc}")
+            return
+
+        groups_map = snap.get("groups") or {}
+        plan_groups = (snap.get("plan") or {}).get("groups") or []
+        total_groups = len(plan_groups) or len(groups_map)
+        integ = snap.get("integration") or {}
+        integ_counts = integ.get("counts") or {}
+        merged_groups = int(integ_counts.get("merged") or 0)
+        if merged_groups == 0:
+            merged_groups = sum(
+                1 for g in groups_map.values()
+                if isinstance(g, dict) and str((g.get("delivery") or {}).get("status") or "") in ("MILESTONE_ACTIVE", "MERGED")
+            )
+
+        total_tasks = 0
+        approved_tasks = 0
+        executing: List[Dict[str, Any]] = []
+        pending_reviews: List[Dict[str, Any]] = []
+        pending_group_reviews: List[Dict[str, Any]] = []
+        ai_errors: List[Dict[str, Any]] = []
+        next_runnable: Optional[Dict[str, Any]] = None
+
+        for gid, g in groups_map.items():
+            if not isinstance(g, dict):
+                continue
+            items_map = g.get("items") or {}
+            first_title = next((str(it.get("title") or "") for it in items_map.values() if isinstance(it, dict) and it.get("title")), gid)
+            deliv = g.get("delivery")
+            pr = g.get("pending_review")
+            if isinstance(pr, dict):
+                pending_group_reviews.append({
+                    "group_id": gid,
+                    "title": first_title,
+                    "reason": str(pr.get("reason") or "需要人工裁决"),
+                    "stage": str(pr.get("stage") or ""),
+                })
+            if not deliv and g.get("mutable") and next_runnable is None:
+                has_rigid = any(
+                    isinstance(it, dict) and (it.get("rigidity") == "RIGID" or it.get("sampled"))
+                    for it in items_map.values()
+                )
+                next_runnable = {
+                    "group_id": gid,
+                    "title": first_title,
+                    "has_rigid": has_rigid,
+                }
+            group_is_executing = any(
+                isinstance(it, dict) and str(it.get("state") or "") == "EXECUTING"
+                for it in items_map.values()
+            )
+            group_ai_err_added = False
+            for tid, it in items_map.items():
+                if not isinstance(it, dict):
+                    continue
+                total_tasks += 1
+                st = str(it.get("state") or "")
+                if st == "APPROVED":
+                    approved_tasks += 1
+                elif st == "EXECUTING":
+                    executing.append({
+                        "group_id": gid,
+                        "task_id": tid,
+                        "title": str(it.get("title") or tid),
+                        "discipline": str(it.get("discipline") or ""),
+                    })
+                elif st == "PENDING_GOD" and not deliv and not pr:
+                    art = it.get("artifact") or {}
+                    checks = art.get("checks") or []
+                    ai_rev = next((c for c in checks if isinstance(c, dict) and c.get("check_id") == "AI.REVIEW.v1"), None)
+                    files_out = []
+                    for f in (art.get("files") or []):
+                        if isinstance(f, dict) and f.get("path"):
+                            files_out.append({"path": f["path"], "kind": f.get("kind")})
+                    pending_reviews.append({
+                        "group_id": gid,
+                        "task_id": tid,
+                        "title": str(it.get("title") or tid),
+                        "discipline": str(it.get("discipline") or ""),
+                        "rigidity": str(it.get("rigidity") or ""),
+                        "state_revision": it.get("state_revision"),
+                        "group_state_revision": g.get("state_revision"),
+                        "authorization_id": (g.get("manifest") or {}).get("authorization_id"),
+                        "spec_version": snap.get("spec_version"),
+                        "version": art.get("version"),
+                        "artifact_sha256": art.get("sha256"),
+                        "files": files_out,
+                        "acceptance_criteria": it.get("acceptance_criteria") or [],
+                        "ai_review_summary": str((ai_rev or {}).get("detail") or (ai_rev or {}).get("message") or "")[:240],
+                    })
+                ae = it.get("last_ai_error")
+                if isinstance(ae, dict) and not it.get("artifact") and not deliv and not group_is_executing and not group_ai_err_added:
+                    group_ai_err_added = True
+                    ai_errors.append({
+                        "group_id": gid,
+                        "task_id": tid,
+                        "title": str(it.get("title") or tid),
+                        "discipline": str(it.get("discipline") or ""),
+                        "model": str(ae.get("model") or (ae.get("details") or {}).get("model") or ""),
+                        "message": str(ae.get("message") or ae.get("error_code") or "模型调用失败")[:180],
+                    })
+
+        rejected_packages: List[Dict[str, Any]] = []
+        for p in (integ.get("packages") or []):
+            if not isinstance(p, dict):
+                continue
+            pst = str(p.get("status") or "")
+            if pst in ("REJECTED", "SUSPENDED_REQ_DEFECT"):
+                gid = str(p.get("group_id") or "")
+                g_obj = groups_map.get(gid) or {}
+                first_title = next((str(it.get("title") or "") for it in (g_obj.get("items") or {}).values() if isinstance(it, dict) and it.get("title")), gid)
+                fail = p.get("failure") if isinstance(p.get("failure"), dict) else {}
+                ev = fail.get("evidence") if isinstance(fail.get("evidence"), dict) else {}
+                rejected_packages.append({
+                    "group_id": gid,
+                    "title": first_title,
+                    "status": pst,
+                    "code": str(fail.get("code") or pst),
+                    "raw_detail": str(fail.get("detail") or "")[:1200],
+                    "finding_count": len(ev.get("findings") or []) if isinstance(ev.get("findings"), list) else 0,
+                })
+
+        # 检测是否存在实时总工程试玩入口
+        live_preview_url: Optional[str] = None
+        try:
+            tm = getattr(rt.service, "total_merger", None)
+            ti_root = Path(tm.total_root).resolve() if (tm is not None and getattr(tm, "total_root", None)) else (Path(getattr(rt.service, "state_root", Path(".execution_plane"))) / "total_integration").resolve()
+            proj_dir = (ti_root / project_id).resolve()
+            spec_ver = str(snap.get("spec_version") or "")
+            if proj_dir.is_relative_to(ti_root) and proj_dir.is_dir():
+                cands = [proj_dir / spec_ver / "repo"] if spec_ver else []
+                for ch in sorted(proj_dir.iterdir(), reverse=True):
+                    if ch.is_dir() and (ch / "repo").is_dir() and (ch / "repo") not in cands:
+                        cands.append(ch / "repo")
+                repo_root = next((c for c in cands if c.is_dir()), None)
+                if repo_root is not None:
+                    found = next((e for e in ("game/index.html", "index.html") if (repo_root / e).is_file()), None)
+                    if found:
+                        live_preview_url = f"/execution/api/projects/{quote(project_id, safe='')}/live-preview/{found}"
+        except Exception:
+            live_preview_url = None
+
+        plan_by_gid = {
+            str(e.get("group_id")): e
+            for e in plan_groups
+            if isinstance(e, dict) and e.get("group_id")
+        }
+        runnable_candidates: List[Dict[str, Any]] = []
+        seen_runnable: set[str] = set()
+        for gid, g in groups_map.items():
+            if not isinstance(g, dict):
+                continue
+            items_map = g.get("items") or {}
+            first_title = next((str(it.get("title") or "") for it in items_map.values() if isinstance(it, dict) and it.get("title")), gid)
+            if _is_dispatched_group_runnable(g, approve_pending=False) and gid not in seen_runnable:
+                seen_runnable.add(gid)
+                has_rigid = any(
+                    isinstance(it, dict) and (it.get("rigidity") == "RIGID" or it.get("sampled"))
+                    for it in items_map.values()
+                )
+                runnable_candidates.append({
+                    "group_id": gid,
+                    "title": first_title,
+                    "discipline": _infer_group_discipline(g, plan_by_gid.get(gid)),
+                    "has_rigid": has_rigid,
+                })
+        for entry in plan_groups:
+            if not isinstance(entry, dict) or not entry.get("can_dispatch"):
+                continue
+            gid = str(entry.get("group_id") or "")
+            if not gid or gid in groups_map or gid in seen_runnable:
+                continue
+            seen_runnable.add(gid)
+            title = str(entry.get("title") or entry.get("checkpoint") or gid)
+            policies = entry.get("item_policies") if isinstance(entry.get("item_policies"), dict) else {}
+            has_rigid = any(
+                isinstance(pol, dict) and str(pol.get("rigidity") or "").upper() == "RIGID"
+                for pol in policies.values()
+            )
+            runnable_candidates.append({
+                "group_id": gid,
+                "title": title,
+                "discipline": _infer_group_discipline(None, entry),
+                "has_rigid": has_rigid,
+            })
+        runnable_groups = _select_discipline_diverse_groups(runnable_candidates, 8)
+
+        self._send_json(200, {
+            "project_id": project_id,
+            "project_name": snap.get("project_name") or project_id,
+            "spec_version": snap.get("spec_version"),
+            "paused": bool(snap.get("paused")),
+            "authorization_revoked": bool(snap.get("authorization_revoked")),
+            "total_groups": total_groups,
+            "merged_groups": merged_groups,
+            "total_tasks": total_tasks,
+            "approved_tasks": approved_tasks,
+            "executing": executing,
+            "pending_reviews": pending_reviews,
+            "pending_group_reviews": pending_group_reviews,
+            "rejected_packages": rejected_packages,
+            "ai_errors": ai_errors,
+            "next_runnable": next_runnable,
+            "runnable_groups": runnable_groups,
+            "live_preview_available": bool(live_preview_url),
+            "live_preview_url": live_preview_url,
+            "last_event_seq": snap.get("last_event_seq"),
+        })
+
+    def _live_preview(self, project_id: str, relative: str) -> None:
+        import mimetypes
+        import shutil
+        from urllib.parse import quote
+
+        rt: StandaloneExecutionRuntime = self.server.runtime  # type: ignore[attr-defined]
+        tm = getattr(rt.service, "total_merger", None)
+        if tm is not None and getattr(tm, "total_root", None):
+            ti_root = Path(tm.total_root).resolve()
+        else:
+            ti_root = (Path(getattr(rt.service, "state_root", Path(".execution_plane"))) / "total_integration").resolve()
+        proj_dir = (ti_root / project_id).resolve()
+        if not proj_dir.is_relative_to(ti_root) or not proj_dir.is_dir():
+            self._send_json(200, {"available": False, "entry_url": None}) if not relative else self._send_error_json(404, "ERR_LIVE_PREVIEW", "暂无可试玩总工程")
+            return
+        spec_ver = ""
+        try:
+            sess = rt._sessions.get(project_id)
+            if sess is not None:
+                spec_ver = str(getattr(sess, "spec_version", "") or "")
+        except Exception:
+            spec_ver = ""
+        candidates = []
+        if spec_ver:
+            candidates.append(proj_dir / spec_ver / "repo")
+        for child in sorted(proj_dir.iterdir(), reverse=True):
+            if child.is_dir():
+                repo = child / "repo"
+                if repo.is_dir() and repo not in candidates:
+                    candidates.append(repo)
+        repo_root = next((c.resolve() for c in candidates if c.is_dir()), None)
+        if repo_root is None:
+            self._send_json(200, {"available": False, "entry_url": None}) if not relative else self._send_error_json(404, "ERR_LIVE_PREVIEW", "暂无可试玩总工程")
+            return
+        if not relative:
+            entry_candidates = ("game/index.html", "index.html")
+            found = next((e for e in entry_candidates if (repo_root / e).is_file()), None)
+            self._send_json(200, {
+                "available": bool(found),
+                "entry_url": f"/api/projects/{quote(project_id, safe='')}/live-preview/{found}" if found else None,
+            })
+            return
+        rel_clean = relative.lstrip("/").replace("\\", "/")
+        target = (repo_root / rel_clean).resolve()
+        if not target.is_relative_to(repo_root) or not target.is_file():
+            self._send_error_json(404, "ERR_LIVE_PREVIEW_FILE", "试玩文件不存在")
+            return
+        suffix = target.suffix.lower()
+        mime_overrides = {
+            ".mjs": "application/javascript; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".html": "text/html; charset=utf-8",
+            ".htm": "text/html; charset=utf-8",
+            ".svg": "image/svg+xml; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".wasm": "application/wasm",
+        }
+        mime = mime_overrides.get(suffix) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        with target.open("rb") as stream:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(target.stat().st_size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            shutil.copyfileobj(stream, self.wfile)
+
     def _playwindow(self, path: str) -> None:
         from .playwindow import discover_packages, resolve_file
         import shutil
@@ -2593,6 +3713,14 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             play_path, _ = self._strip_prefix(raw_path)
             if play_path == "/api/playwindow/packages" or play_path.startswith("/playwindow/"):
                 self._playwindow(play_path)
+                return
+            m_ls = re.fullmatch(r"/api/projects/([^/]+)/live-status", play_path)
+            if m_ls:
+                self._live_status(m_ls.group(1))
+                return
+            m_lp = re.fullmatch(r"/api/projects/([^/]+)/live-preview(?:/(.*))?", play_path)
+            if m_lp:
+                self._live_preview(m_lp.group(1), m_lp.group(2) or "")
                 return
             raw_path = self._validated_path(raw_path)
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/jobs/([a-f0-9]{32})", self._strip_prefix(raw_path)[0])
@@ -2671,18 +3799,35 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     rel_path=rel_file,
                     version=ver,
                 )
+                total = len(raw)
+                range_status, byte_range = _parse_byte_range(self.headers.get("Range", ""), total)
                 try:
-                    self.send_response(HTTPStatus.OK)
+                    if range_status == "unsatisfiable":
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.send_header("Content-Range", f"bytes */{total}")
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
+                    if range_status == "ok" and byte_range is not None:
+                        start, end = byte_range
+                        payload = raw[start : end + 1]
+                        self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                        self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    else:
+                        payload = raw
+                        self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", mime)
-                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("Content-Length", str(len(payload)))
                     self.send_header("Cache-Control", "no-store")
                     self.send_header("Accept-Ranges", "bytes")
                     if mime.startswith("image/svg+xml"):
-                        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+                        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
                     elif mime.startswith("text/html"):
                         self.send_header("Content-Security-Policy", "sandbox allow-scripts")
                     self.end_headers()
-                    self.wfile.write(raw)
+                    self.wfile.write(payload)
                 except _DISCONNECT_ERRORS as exc:
                     logger.debug("execution client disconnected while sending artifact: %s", exc)
                 return
@@ -2833,14 +3978,35 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun", path)
             if m:
                 allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
+                raw_gid = body.get("group_id")
+                gid_str = str(raw_gid).strip() if raw_gid else ""
                 status, res = self.server.autorun_jobs.submit(
                     rt.autorun_group,
                     m.group(1),
-                    group_id=body.get("group_id"),
+                    group_id=gid_str or None,
                     approve_pending=body.get("approve_pending"),
                     allow_live=allow_live,
                     max_workers=body.get("max_workers"),
                     reset_retries=bool(body.get("reset_retries", False)),
+                    _job_kind="group" if gid_str else "project",
+                    _job_group_id=gid_str or None,
+                )
+                self._send_json(status, res)
+                return
+
+            m = re.fullmatch(r"/api/projects/([^/]+)/execution/autorun_wave", path)
+            if m:
+                allow_live = is_local_operator(self) and self.headers.get_content_type() == "application/json"
+                status, res = self.server.autorun_jobs.submit(
+                    rt.autorun_wave,
+                    m.group(1),
+                    group_ids=body.get("group_ids"),
+                    max_parallel_groups=body.get("max_parallel_groups", 4),
+                    approve_pending=body.get("approve_pending"),
+                    allow_live=allow_live,
+                    max_workers_per_group=body.get("max_workers_per_group", 2),
+                    reset_retries=bool(body.get("reset_retries", False)),
+                    _job_kind="wave",
                 )
                 self._send_json(status, res)
                 return
@@ -2858,6 +4024,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                     allow_live=allow_live,
                     max_workers=body.get("max_workers"),
                     command_id=body.get("command_id"),
+                    _job_kind="chain",
                 )
                 self._send_json(status, res)
                 return
@@ -2910,7 +4077,11 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 if m.group(2) in {"dead_letters", "replay_dead_letter"} and not allow_live:
                     self._send_error_json(403, "ERR_FORBIDDEN", "仅允许本机同源 JSON 请求。")
                     return
-                res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
+                if m.group(2) == "dispatch":
+                    with rt._dispatch_lock(m.group(1)):
+                        res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
+                else:
+                    res = rt.apply_command(m.group(1), m.group(2), body, allow_live=allow_live)
                 is_qa_failed = (
                     m.group(2) == "run_qa_final"
                     and isinstance(res, dict)

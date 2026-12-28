@@ -5,15 +5,29 @@ import json
 import logging
 import os
 import threading
+import time
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from se_contracts.model_pool import BANNED_MODELS, is_banned_model
+from se_llm.cli_client import CliLlmClient, resolve_cli_executable
 from se_llm.http_client import (
     DEFAULT_MAGPIE_API_BASE,
+    build_messages_http_request,
     default_api_key_env_for_provider,
+    extract_llm_content,
+    extract_llm_finish_reason,
+    get_local_gateway_semaphore,
+    is_loopback_url,
     normalize_http_provider,
+    open_http_request,
+    resolve_provider_api_key,
 )
+from se_llm.http_limits import gateway_slot, read_body
 
 logger = logging.getLogger(__name__)
 
@@ -1174,6 +1188,14 @@ def normalize_pool_entry(raw: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
     source_kind = str(raw.get("source_kind") or ("cli" if spec["adapter"] == "cli" else "manual")).strip().lower()
     source_id = str(raw.get("source_id") or (f"cli:{spec['runtime']}" if spec["adapter"] == "cli" else spec["provider"])).strip()
     source_name = str(raw.get("source_name") or ("本地 CLI" if spec["adapter"] == "cli" else ("Magpie 反代网关" if spec["provider"] == "magpie" else "手动添加"))).strip()
+    probe_status = str(raw.get("probe_status") or "").strip().lower()
+    if probe_status not in ("ok", "fail"):
+        probe_status = ""
+    raw_lat = raw.get("probe_latency_sec")
+    try:
+        probe_latency_sec = round(float(raw_lat), 3) if raw_lat is not None and raw_lat != "" else None
+    except (TypeError, ValueError):
+        probe_latency_sec = None
     return {
         **spec,
         "model": model,
@@ -1190,7 +1212,184 @@ def normalize_pool_entry(raw: Dict[str, Any], *, fallback_base: str = DEFAULT_MA
         "source_name": source_name,
         "available": bool(raw.get("available", True)),
         "cli_path": str(raw.get("cli_path") or ""),
+        "probe_status": probe_status,
+        "probe_latency_sec": probe_latency_sec,
+        "probe_error": str(raw.get("probe_error") or "").strip()[:240],
+        "probed_at": str(raw.get("probed_at") or "").strip(),
     }
+
+
+def probe_pool_model(
+    entry: Dict[str, Any],
+    *,
+    api_timeout_sec: int = 18,
+    cli_timeout_sec: int = 35,
+) -> Dict[str, Any]:
+    """轻量单模型实时探活（单次请求、无重试），供 failover 切换前预检与批量测通复用。"""
+    started = time.perf_counter()
+    entry_id = str(entry.get("id") or "").strip()
+    adapter = str(entry.get("adapter") or "api").strip().lower()
+    raw_model = str(entry.get("model") or "").strip()
+
+    if raw_model and is_banned_model(raw_model):
+        return {
+            "id": entry_id,
+            "ok": False,
+            "latency_sec": 0.0,
+            "error_message": f"模型 {raw_model} 位于禁用黑名单中",
+        }
+
+    if adapter == "mock":
+        return {
+            "id": entry_id,
+            "ok": True,
+            "latency_sec": 0.0,
+            "error_message": "",
+        }
+
+    try:
+        api_to = max(3, min(60, int(api_timeout_sec or 18)))
+    except (TypeError, ValueError):
+        api_to = 18
+    try:
+        cli_to = max(5, min(120, int(cli_timeout_sec or 35)))
+    except (TypeError, ValueError):
+        cli_to = 35
+
+    if adapter == "cli":
+        rt = str(entry.get("runtime") or entry.get("provider") or "codex-cli").strip().lower()
+        if rt not in ("agy-cli", "codex-cli", "claude-cli", "gemini-cli"):
+            prov_rt = str(entry.get("provider") or "").strip().lower()
+            rt = prov_rt if prov_rt in ("agy-cli", "codex-cli", "claude-cli", "gemini-cli") else "codex-cli"
+        if resolve_cli_executable(rt) is None:
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": f"本机未检测到 CLI '{rt}'，请安装或切回其他可用 CLI / API。",
+            }
+        client = CliLlmClient(
+            runtime=rt,
+            model=raw_model or "default",
+            api_key_env=str(entry.get("api_key_env") or ""),
+            api_key=str(entry.get("api_key") or ""),
+        )
+        res = client.invoke(
+            "connection_ping",
+            '你是连接测试助手。请严格只返回 JSON 对象：{"ping":"ok"}，不要输出任何其他字符。',
+            {"ping": "hello"},
+            timeout_sec=cli_to,
+        )
+        return {
+            "id": entry_id,
+            "ok": bool(res.ok),
+            "latency_sec": round(float(res.runtime_sec or (time.perf_counter() - started)), 3),
+            "error_message": "" if res.ok else str(res.error_message or "").strip()[:240],
+        }
+
+    # adapter == "api"（支持 OpenAI 兼容 / Magpie / DeepSeek / Google Gemini / Anthropic / Ollama / LM Studio）
+    provider = normalize_http_provider(entry.get("provider") or "magpie")
+    api_base = str(entry.get("api_base") or "").strip()
+    api_key_env = str(entry.get("api_key_env") or "").strip() or default_api_key_env_for_provider(provider)
+    api_key = resolve_provider_api_key(
+        provider,
+        api_key=str(entry.get("api_key") or ""),
+        api_key_env=api_key_env,
+        api_base=api_base,
+    )
+    if not api_key:
+        return {
+            "id": entry_id,
+            "ok": False,
+            "latency_sec": round(time.perf_counter() - started, 3),
+            "error_message": f"未配置 API 密钥（环境变量 {api_key_env} 为空）",
+        }
+
+    try:
+        req, protocol = build_messages_http_request(
+            provider=provider,
+            model=raw_model,
+            api_key=api_key,
+            messages=[{"role": "user", "content": "Reply OK."}],
+            api_base=api_base,
+            include_response_format=False,
+            include_temperature=False,
+            max_tokens=16,
+            stream=False,
+        )
+        use_local_sem = is_loopback_url(req.full_url)
+        guard = gateway_slot(get_local_gateway_semaphore, api_to) if use_local_sem else nullcontext()
+        with guard:
+            with open_http_request(req, timeout=api_to) as resp:
+                raw = json.loads(read_body(resp, api_to).decode("utf-8"))
+        if isinstance(raw, dict) and raw.get("error"):
+            err_obj = raw.get("error")
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": str(err_msg or "网关返回错误对象")[:240],
+            }
+        if not isinstance(raw, dict):
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": "响应体非合法 JSON 对象",
+            }
+        if protocol == "google_native" and not raw.get("candidates"):
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": "响应缺少 candidates 字段",
+            }
+        if protocol == "anthropic_native" and not raw.get("content"):
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": "响应缺少 content 字段",
+            }
+        if protocol == "openai_compat" and not raw.get("choices"):
+            return {
+                "id": entry_id,
+                "ok": False,
+                "latency_sec": round(time.perf_counter() - started, 3),
+                "error_message": "响应缺少 choices 字段",
+            }
+        _ = extract_llm_content(raw, protocol)
+        _ = extract_llm_finish_reason(raw, protocol)
+        return {
+            "id": entry_id,
+            "ok": True,
+            "latency_sec": round(time.perf_counter() - started, 3),
+            "error_message": "",
+        }
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = read_body(exc, 5, 65536).decode("utf-8", errors="replace")[:240]
+        except Exception:
+            pass
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return {
+            "id": entry_id,
+            "ok": False,
+            "latency_sec": round(time.perf_counter() - started, 3),
+            "error_message": f"HTTP {exc.code}: {detail or exc.reason}"[:240],
+        }
+    except Exception as exc:
+        return {
+            "id": entry_id,
+            "ok": False,
+            "latency_sec": round(time.perf_counter() - started, 3),
+            "error_message": str(exc)[:240],
+        }
 
 
 def _explain_recommendation(
@@ -1239,7 +1438,7 @@ def resolve_all_layer_routing(
     """
     ov = overrides or {}
     target_roles = roles if roles is not None else ALL_LAYER_ROUTING_ROLES
-    chat_enabled = [
+    all_enabled_chat = [
         m
         for m in pool
         if m.get("enabled")
@@ -1248,8 +1447,19 @@ def resolve_all_layer_routing(
         and m.get("adapter") != "mock"
         and not is_banned_model(m.get("model"))
     ]
+    failed_enabled_ids = [m["id"] for m in all_enabled_chat if m.get("probe_status") == "fail"]
+    healthy_enabled_chat = [m for m in all_enabled_chat if m.get("probe_status") != "fail"]
+    chat_enabled = healthy_enabled_chat if healthy_enabled_chat else all_enabled_chat
     if not chat_enabled:
         chat_enabled = [
+            m
+            for m in pool
+            if m.get("available", True)
+            and m.get("modality", "chat") == "chat"
+            and m.get("adapter") != "mock"
+            and not is_banned_model(m.get("model"))
+            and m.get("probe_status") != "fail"
+        ] or [
             m
             for m in pool
             if m.get("available", True)
@@ -1314,6 +1524,14 @@ def resolve_all_layer_routing(
     all_by_id = {m["id"]: m for m in all_chat_pool}
     all_by_model = {m["model"]: m for m in all_chat_pool if m.get("model")}
 
+    def _probe_tier(entry: Dict[str, Any]) -> int:
+        status = str(entry.get("probe_status") or "").strip().lower()
+        if status == "ok":
+            return 2
+        if status == "fail":
+            return 0
+        return 1
+
     single_target: Optional[Dict[str, Any]] = None
     if strategy == "single_model":
         single_target = (
@@ -1321,7 +1539,14 @@ def resolve_all_layer_routing(
             or by_model.get(single_model_id)
             or all_by_id.get(single_model_id)
             or all_by_model.get(single_model_id)
-            or chat_enabled[0]
+            or max(
+                chat_enabled,
+                key=lambda m: (
+                    _probe_tier(m),
+                    1 if m.get("free_priority") else 0,
+                    m["id"],
+                ),
+            )
         )
 
     chosen_by_role: Dict[str, Dict[str, Any]] = {}
@@ -1341,7 +1566,7 @@ def resolve_all_layer_routing(
         # 其余角色不设 prefer_api，评分与旧版完全一致。
         prefer_api = bool(role_meta.get("prefer_api"))
 
-        scored: List[Tuple[float, int, str, Dict[str, Any]]] = []
+        scored: List[Tuple[int, float, int, str, Dict[str, Any]]] = []
         for m in chat_enabled:
             score = 0.0
             m_tags = set(m.get("tags") or [])
@@ -1363,11 +1588,17 @@ def resolve_all_layer_routing(
                     score += max(2.0, 8.0 - idx * 2.0)
             if m.get("vendor") in avoid_vendors:
                 score -= 18.0
+            p_tier = _probe_tier(m)
+            if p_tier == 2:
+                score += 12.0
+            elif p_tier == 0:
+                score -= 40.0
             score -= usage_count.get(m["id"], 0) * 1.2
-            scored.append((score, 1 if m.get("free_priority") else 0, m["id"], m))
+            # 实测 ok (2) 永远强优先于未测试 "" (1)，未测试强优先于失败 "fail" (0)
+            scored.append((p_tier, score, 1 if m.get("free_priority") else 0, m["id"], m))
 
-        scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-        return [(s[0], s[3]) for s in scored], avoid_vendors
+        scored.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+        return [(s[1], s[4]) for s in scored], avoid_vendors
 
     banned_overrides: List[str] = []
     for r_meta in target_roles:
@@ -1465,6 +1696,12 @@ def resolve_all_layer_routing(
             "以下角色手工指定了禁用模型，已自动忽略并改由模型池重新认领："
             + "、".join(banned_overrides)
         )
+    if failed_enabled_ids:
+        warnings.append(
+            f"当前有 {len(failed_enabled_ids)} 个已启用模型最近一次实测失败，自动推荐已优先跳过；建议点击「测通当前列表」并停用失败模型。"
+        )
+    if not any(m.get("probe_status") in ("ok", "fail") for m in chat_enabled):
+        warnings.append("当前启用池尚未做连通性实测；建议在候选模型池点击「⚡ 测通当前列表」确认后再开工。")
     if len(chat_enabled) == 1 or strategy == "single_model":
         warnings.append("当前为单模型模式，创作与审校共用同一模型；启用 2 家以上不同厂商模型/CLI 可自动实现异构审校。")
     elif len(enabled_vendors) < 3:
@@ -1670,9 +1907,13 @@ class ModelPoolStore:
                 if norm["modality"] == "embedding":
                     norm["enabled"] = False
                 elif norm["id"] in prev_by_id:
-                    norm["enabled"] = bool(prev_by_id[norm["id"]].get("enabled", True))
-                    if prev_by_id[norm["id"]].get("api_key"):
-                        norm["api_key"] = prev_by_id[norm["id"]]["api_key"]
+                    prev = prev_by_id[norm["id"]]
+                    norm["enabled"] = bool(prev.get("enabled", True))
+                    if prev.get("api_key"):
+                        norm["api_key"] = prev["api_key"]
+                    for pf in ("probe_status", "probe_latency_sec", "probe_error", "probed_at"):
+                        if prev.get(pf) not in (None, ""):
+                            norm[pf] = prev[pf]
                 elif norm.get("source_id") == "magpie":
                     if magpie_has_free:
                         norm["enabled"] = bool(norm.get("free_priority"))
@@ -1698,7 +1939,7 @@ class ModelPoolStore:
 
             if save:
                 self._save()
-            snap = self.get_snapshot(refresh=False)
+            snap = self._build_snapshot_locked()
             snap["discovered_count"] = len(next_discovered)
             snap["discovery_filter"] = {
                 **dict(filter_stats),
@@ -1710,73 +1951,75 @@ class ModelPoolStore:
             }
             return snap
 
+    def _build_snapshot_locked(self) -> Dict[str, Any]:
+        all_routing, all_diag = resolve_all_layer_routing(
+            self.models,
+            strategy=self.strategy,
+            single_model_id=self.single_model_id,
+            overrides=self.overrides,
+        )
+        delib_routing = [r for r in all_routing if r["layer"] == "deliberation"]
+        orch_routing = [r for r in all_routing if r["layer"] == "orchestrator"]
+        exec_routing = [r for r in all_routing if r["layer"] == "execution"]
+
+        models_out: List[Dict[str, Any]] = []
+        for m in self.models:
+            is_local = m["adapter"] == "cli" or (
+                m["adapter"] == "api"
+                and (
+                    m["provider"] in ("magpie", "ollama", "lmstudio")
+                    or m["api_base"].startswith(("http://127.0.0.1", "http://localhost"))
+                )
+            )
+            has_key = bool(
+                m.get("api_key")
+                or os.environ.get(m["api_key_env"], "").strip()
+                or (m.get("provider") == "google" and os.environ.get("GOOGLE_API_KEY", "").strip())
+                or is_local
+            )
+            models_out.append({k: v for k, v in m.items() if k != "api_key"} | {"has_api_key": has_key})
+
+        return {
+            "strategy": self.strategy,
+            "single_model_id": self.single_model_id,
+            "overrides": dict(self.overrides),
+            "custom_endpoints": list(self.custom_endpoints),
+            "strategies": list(POOL_STRATEGIES),
+            "tag_labels": dict(POOL_TAG_LABELS),
+            "models": models_out,
+            "discovery_filter": {
+                **dict(self.last_filter),
+                "allow_cli": self.auto_discover_allow_cli,
+                "exclude_expensive": self.auto_discover_exclude_expensive,
+                "allow_non_magpie": self.auto_discover_allow_non_magpie,
+            },
+            "routing": delib_routing,
+            "routing_by_layer": {
+                "deliberation": delib_routing,
+                "orchestrator": orch_routing,
+                "execution": exec_routing,
+            },
+            "all_routing": all_routing,
+            "diagnostics": all_diag,
+            "discovery": self.last_discovery,
+            "local_env": {
+                "clis": (self.last_discovery or {}).get("clis", []),
+                "magpie": (self.last_discovery or {}).get("magpie", {}),
+                "ollama": (self.last_discovery or {}).get("ollama", {}),
+                "lmstudio": (self.last_discovery or {}).get("lmstudio", {}),
+                "env_keys": (self.last_discovery or {}).get("env_keys", {}),
+                "sources": (self.last_discovery or {}).get("sources", []),
+                "scanned_at": (self.last_discovery or {}).get("scanned_at", ""),
+            },
+        }
+
     def get_snapshot(self, *, refresh: bool = False) -> Dict[str, Any]:
         with self._lock:
             if not self._loaded_from_disk and self.settings_path and self.settings_path.exists():
                 self._load()
             if refresh or self.last_discovery is None:
                 return self.refresh_local_models(save=False)
-
-            all_routing, all_diag = resolve_all_layer_routing(
-                self.models,
-                strategy=self.strategy,
-                single_model_id=self.single_model_id,
-                overrides=self.overrides,
-            )
-            delib_routing = [r for r in all_routing if r["layer"] == "deliberation"]
-            orch_routing = [r for r in all_routing if r["layer"] == "orchestrator"]
-            exec_routing = [r for r in all_routing if r["layer"] == "execution"]
-
-            models_out: List[Dict[str, Any]] = []
-            for m in self.models:
-                is_local = m["adapter"] == "cli" or (
-                    m["adapter"] == "api"
-                    and (
-                        m["provider"] in ("magpie", "ollama", "lmstudio")
-                        or m["api_base"].startswith(("http://127.0.0.1", "http://localhost"))
-                    )
-                )
-                has_key = bool(
-                    m.get("api_key")
-                    or os.environ.get(m["api_key_env"], "").strip()
-                    or (m.get("provider") == "google" and os.environ.get("GOOGLE_API_KEY", "").strip())
-                    or is_local
-                )
-                models_out.append({k: v for k, v in m.items() if k != "api_key"} | {"has_api_key": has_key})
-
-            return {
-                "strategy": self.strategy,
-                "single_model_id": self.single_model_id,
-                "overrides": dict(self.overrides),
-                "custom_endpoints": list(self.custom_endpoints),
-                "strategies": list(POOL_STRATEGIES),
-                "tag_labels": dict(POOL_TAG_LABELS),
-                "models": models_out,
-                "discovery_filter": {
-                    **dict(self.last_filter),
-                    "allow_cli": self.auto_discover_allow_cli,
-                    "exclude_expensive": self.auto_discover_exclude_expensive,
-                    "allow_non_magpie": self.auto_discover_allow_non_magpie,
-                },
-                "routing": delib_routing,
-                "routing_by_layer": {
-                    "deliberation": delib_routing,
-                    "orchestrator": orch_routing,
-                    "execution": exec_routing,
-                },
-                "all_routing": all_routing,
-                "diagnostics": all_diag,
-                "discovery": self.last_discovery,
-                "local_env": {
-                    "clis": (self.last_discovery or {}).get("clis", []),
-                    "magpie": (self.last_discovery or {}).get("magpie", {}),
-                    "ollama": (self.last_discovery or {}).get("ollama", {}),
-                    "lmstudio": (self.last_discovery or {}).get("lmstudio", {}),
-                    "env_keys": (self.last_discovery or {}).get("env_keys", {}),
-                    "sources": (self.last_discovery or {}).get("sources", []),
-                    "scanned_at": (self.last_discovery or {}).get("scanned_at", ""),
-                },
-            }
+            return self._build_snapshot_locked()
 
     def update(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1812,6 +2055,298 @@ class ModelPoolStore:
                 self.models = next_models
             self._save()
             return self.get_snapshot(refresh=False)
+
+    def probe_enabled_models(
+        self,
+        *,
+        only_unprobed: bool = False,
+        include_failed: bool = True,
+        model_ids: Optional[List[str]] = None,
+        disable_failed: bool = False,
+        api_timeout_sec: int = 18,
+        cli_timeout_sec: int = 35,
+        probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """并发批量预检池内已启用对话模型，并持久化 probe_status / latency / error。"""
+        id_filter = {str(x).strip() for x in (model_ids or []) if str(x).strip()} or None
+        with self._lock:
+            targets: List[Dict[str, Any]] = []
+            for m in self.models:
+                if (m.get("modality") or "chat") != "chat" or m.get("adapter") == "mock":
+                    continue
+                if is_banned_model(m.get("model")):
+                    continue
+                if id_filter is not None:
+                    if m.get("id") not in id_filter:
+                        continue
+                elif not m.get("enabled"):
+                    continue
+                status = str(m.get("probe_status") or "").strip().lower()
+                if only_unprobed and status != "":
+                    continue
+                if not include_failed and status == "fail":
+                    continue
+                targets.append(dict(m))
+
+        def _run_one(entry: Dict[str, Any]) -> Dict[str, Any]:
+            eid = str(entry.get("id") or "")
+            try:
+                raw = (
+                    probe_fn(entry)
+                    if probe_fn is not None
+                    else probe_pool_model(
+                        entry,
+                        api_timeout_sec=api_timeout_sec,
+                        cli_timeout_sec=cli_timeout_sec,
+                    )
+                ) or {}
+            except Exception as exc:
+                return {
+                    "id": eid,
+                    "ok": False,
+                    "latency_sec": 0.0,
+                    "error_message": str(exc)[:240],
+                }
+            ok = bool(raw.get("ok"))
+            try:
+                lat = round(float(raw.get("latency_sec") or 0.0), 3)
+            except (TypeError, ValueError):
+                lat = 0.0
+            return {
+                "id": eid,
+                "ok": ok,
+                "latency_sec": lat,
+                "error_message": "" if ok else str(raw.get("error_message") or "").strip()[:240],
+            }
+
+        results: List[Dict[str, Any]] = []
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(6, len(targets))) as ex:
+                results = list(ex.map(_run_one, targets))
+
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        by_id = {r["id"]: r for r in results}
+        ok_cnt = 0
+        fail_cnt = 0
+        disabled_cnt = 0
+        with self._lock:
+            for m in self.models:
+                r = by_id.get(m.get("id"))
+                if r is None:
+                    continue
+                if r["ok"]:
+                    m["probe_status"] = "ok"
+                    m["probe_error"] = ""
+                    ok_cnt += 1
+                else:
+                    m["probe_status"] = "fail"
+                    m["probe_error"] = r["error_message"]
+                    fail_cnt += 1
+                    if disable_failed and m.get("enabled"):
+                        m["enabled"] = False
+                        disabled_cnt += 1
+                m["probe_latency_sec"] = r["latency_sec"]
+                m["probed_at"] = now_iso
+            self._save()
+            snap = self._build_snapshot_locked()
+        snap["probe_summary"] = {
+            "probed": len(results),
+            "ok": ok_cnt,
+            "fail": fail_cnt,
+            "disabled": disabled_cnt,
+            "only_unprobed": bool(only_unprobed),
+            "include_failed": bool(include_failed),
+            "probed_at": now_iso,
+            "results": results,
+        }
+        return snap
+
+    def failover_failed_model(
+        self,
+        *,
+        failed_model: str = "",
+        failed_model_id: str = "",
+        role_key: str = "",
+        error_message: str = "",
+        verify_probe: bool = True,
+        max_probe_tries: int = 5,
+        api_timeout_sec: int = 18,
+        cli_timeout_sec: int = 35,
+        probe_fn: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """将运行期失败的模型标记为 fail，清除指向它的覆盖项，并在分配前对未实测候选做探活验证。"""
+        try:
+            max_tries = max(1, min(12, int(max_probe_tries)))
+        except (TypeError, ValueError):
+            max_tries = 5
+
+        target_id = str(failed_model_id or "").strip()
+        target_model = str(failed_model or "").strip()
+        norm_role = str(role_key or "").strip()
+
+        with self._lock:
+            matched: Optional[Dict[str, Any]] = None
+            for m in self.models:
+                mid = str(m.get("id") or "")
+                mname = str(m.get("model") or "")
+                if (target_id and mid == target_id) or (target_model and (mname == target_model or mid.endswith(f"::{target_model}"))):
+                    matched = m
+                    break
+
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if matched is not None:
+                matched["probe_status"] = "fail"
+                matched["probe_error"] = str(error_message or "运行期调用失败，已自动切至池内下一个健康模型")[:240]
+                matched["probed_at"] = now_iso
+                failed_id = str(matched.get("id") or "")
+                failed_name = str(matched.get("model") or target_model)
+                # 清除强制指向这个已失效模型的手动覆盖，否则路由无法切换
+                for k in list(self.overrides.keys()):
+                    if self.overrides.get(k) in (failed_id, failed_name):
+                        del self.overrides[k]
+                if self.single_model_id in (failed_id, failed_name):
+                    self.single_model_id = ""
+            else:
+                failed_id = target_id
+                failed_name = target_model
+            self._save()
+
+        probed_attempts: List[Dict[str, Any]] = []
+        tried_ids: set[str] = {failed_id} if failed_id else set()
+        switched = False
+        verified_by_probe = False
+        new_model_id = ""
+        new_src: Optional[Dict[str, Any]] = None
+        new_probe_status = ""
+
+        for _attempt in range(max_tries):
+            cand_copy: Optional[Dict[str, Any]] = None
+            cand_id = ""
+            with self._lock:
+                routing, _diag = resolve_all_layer_routing(
+                    self.models,
+                    strategy=self.strategy,
+                    single_model_id=self.single_model_id,
+                    overrides=self.overrides,
+                )
+                by_id = {m["id"]: m for m in self.models}
+                new_row = None
+                if norm_role:
+                    for row in routing:
+                        if (
+                            row.get("key") == norm_role
+                            or row.get("role_id") == norm_role
+                            or f"{row.get('layer')}::{row.get('role_id')}" == norm_role
+                        ):
+                            new_row = row
+                            break
+                if new_row is None:
+                    # 若未指定 role_key，找任意一个未试过的执行层角色作为代表
+                    new_row = next(
+                        (
+                            r
+                            for r in routing
+                            if r.get("layer") == "execution"
+                            and r.get("model_id")
+                            and r.get("model_id") not in tried_ids
+                        ),
+                        None,
+                    )
+
+                cand_id = str((new_row or {}).get("model_id") or "")
+                cand_src = by_id.get(cand_id) if cand_id else None
+                if (
+                    cand_src is None
+                    or not cand_id
+                    or cand_id == failed_id
+                    or cand_id in tried_ids
+                    or cand_src.get("adapter") == "mock"
+                    or cand_src.get("probe_status") == "fail"
+                ):
+                    break
+
+                cand_status = str(cand_src.get("probe_status") or "").strip().lower()
+                if verify_probe and cand_status != "ok":
+                    # 释放 self._lock 后再执行网络/CLI 探活，避免长时间阻塞读写
+                    cand_copy = dict(cand_src)
+                else:
+                    new_model_id = cand_id
+                    new_src = dict(cand_src)
+                    new_probe_status = cand_status
+                    verified_by_probe = False
+                    switched = True
+                    self._save()
+                    break
+
+            assert cand_copy is not None
+            try:
+                raw_probe = (
+                    probe_fn(cand_copy)
+                    if probe_fn is not None
+                    else probe_pool_model(
+                        cand_copy,
+                        api_timeout_sec=api_timeout_sec,
+                        cli_timeout_sec=cli_timeout_sec,
+                    )
+                ) or {}
+            except Exception as exc:
+                raw_probe = {
+                    "id": cand_id,
+                    "ok": False,
+                    "latency_sec": 0.0,
+                    "error_message": str(exc)[:240],
+                }
+            probe_ok = bool(raw_probe.get("ok"))
+            try:
+                probe_lat = round(float(raw_probe.get("latency_sec") or 0.0), 3)
+            except (TypeError, ValueError):
+                probe_lat = 0.0
+            probe_err = str(raw_probe.get("error_message") or "").strip()[:240]
+            probe_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            with self._lock:
+                tried_ids.add(cand_id)
+                cand_live = next((m for m in self.models if m.get("id") == cand_id), None)
+                probed_attempts.append(
+                    {
+                        "id": cand_id,
+                        "model": str((cand_live or cand_copy).get("model") or ""),
+                        "ok": probe_ok,
+                        "latency_sec": probe_lat,
+                        "error_message": "" if probe_ok else probe_err,
+                    }
+                )
+                if cand_live is not None:
+                    cand_live["probe_latency_sec"] = probe_lat
+                    cand_live["probed_at"] = probe_ts
+                    if probe_ok:
+                        cand_live["probe_status"] = "ok"
+                        cand_live["probe_error"] = ""
+                    else:
+                        cand_live["probe_status"] = "fail"
+                        cand_live["probe_error"] = probe_err or "failover 预检失败"
+                self._save()
+                if probe_ok:
+                    new_model_id = cand_id
+                    new_src = dict(cand_live or cand_copy)
+                    new_probe_status = "ok"
+                    verified_by_probe = True
+                    switched = True
+                    break
+
+        return {
+            "switched": switched,
+            "failed_model_id": failed_id,
+            "failed_model": failed_name,
+            "role_key": norm_role,
+            "new_model_id": new_model_id if switched else "",
+            "new_model": str((new_src or {}).get("model") or "") if switched else "",
+            "new_provider": str((new_src or {}).get("provider") or "") if switched else "",
+            "new_adapter": str((new_src or {}).get("adapter") or "") if switched else "",
+            "verified_by_probe": verified_by_probe,
+            "new_probe_status": new_probe_status if switched else "",
+            "probed_attempts": probed_attempts,
+        }
 
     def sync_from_gateway(self, gateway_models: List[str], *, api_base: str = DEFAULT_MAGPIE_API_BASE) -> Dict[str, Any]:
         """兼容接口：触发实时全量本地模型扫描并返回最新模型池。"""

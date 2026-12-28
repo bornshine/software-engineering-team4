@@ -932,10 +932,12 @@ def resolve_pile_b_conflict(
     conflict_id: str,
     preferred_exit: str = "COMPROMISE_THIRD_WAY",
     human_choice: str | None = None,
+    direct_side: str | None = None,
+    custom_decision: str | None = None,
     emit: Optional[LiveEmitter] = None,
 ) -> ConflictItem:
     """
-    Step 2D-B：堆 B 涉事方迷你专场（严格 3 条死出口）：
+    Step 2D-B：堆 B 涉事方迷你专场（严格 3 条死出口 + 人类直选/自定义定案 0 LLM 即时生效）：
     - COMPROMISE_THIRD_WAY（≤2 轮折中第三方案）
     - PILLAR_WEIGHT_RULING（按 lead_pillars 权重拍板并写不可变 ADR）
     - HUMAN_AB_CHOICE（打包清晰代价对比 A/B 选择题，由人类导演一键定调并写 ADR）
@@ -943,6 +945,55 @@ def resolve_pile_b_conflict(
     conflict = next((c for c in step2.pile_b_conflicts if c.conflict_id == conflict_id), None)
     if conflict is None:
         raise DeliberationError("ERR_STEP2_CONFLICT_NOT_FOUND", f"未找到堆 B 冲突 {conflict_id}。")
+
+    # 人类直接填写定案（0 Token 即时生效）
+    if custom_decision is not None and str(custom_decision).strip():
+        text = str(custom_decision).strip()
+        conflict.exit_type = "HUMAN_AB_CHOICE"
+        conflict.final_decision = text
+        conflict.all_parties_bottom_line_safe = True
+        conflict.status = "RESOLVED"
+        adr = _append_adr(
+            adr_entries,
+            trigger=f"step2_pile_b_custom:{conflict.conflict_id}",
+            context=conflict.triage_reason,
+            decision=text,
+            rationale="人类导演直接填写最终定案。",
+            impacted_refs=_infer_impacted_refs(step2.current_skeleton, conflict.target_tree_paths),
+        )
+        conflict.adr_ref = adr.adr_id
+        return conflict
+
+    # 人类直接采用左右任意一方主张（0 Token 即时生效，无需等待 AI 生成 A/B）
+    if direct_side in ("left", "right"):
+        side_idx = 0 if direct_side == "left" else 1
+        prop_id = (
+            conflict.competing_proposals[side_idx]
+            if side_idx < len(conflict.competing_proposals)
+            else ""
+        )
+        prop = next(
+            (p for sub in step2.submissions for p in sub.proposals if p.proposal_id == prop_id),
+            None,
+        )
+        if prop is None:
+            raise DeliberationError("ERR_STEP2_CONFLICT_NOT_FOUND", f"未找到冲突 {conflict_id} 对应的主张 {prop_id}。")
+        decision_text = str(prop.proposed_alternative or prop.failure_reason or prop_id).strip()
+        conflict.chosen_human_option = "A" if direct_side == "left" else "B"  # type: ignore[assignment]
+        conflict.exit_type = "HUMAN_AB_CHOICE"
+        conflict.final_decision = decision_text
+        conflict.all_parties_bottom_line_safe = True
+        conflict.status = "RESOLVED"
+        adr = _append_adr(
+            adr_entries,
+            trigger=f"step2_pile_b_direct:{conflict.conflict_id}",
+            context=conflict.triage_reason,
+            decision=decision_text,
+            rationale=f"人类导演直接采用 {prop.reviewer_role} 的主张（{prop_id}）。",
+            impacted_refs=_infer_impacted_refs(step2.current_skeleton, conflict.target_tree_paths),
+        )
+        conflict.adr_ref = adr.adr_id
+        return conflict
 
     # 人类对 A/B 选择题做最终拍板
     if human_choice is not None:

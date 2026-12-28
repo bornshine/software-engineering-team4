@@ -2149,30 +2149,69 @@ class Calls:
         return self.guard.redact_text(value.strip()[:NOTE_MAX_CHARS])
 
 
+def _resolve_discipline_wait_sec(wait_timeout: float | None = None) -> float:
+    if wait_timeout is not None:
+        try:
+            return max(0.0, float(wait_timeout))
+        except (TypeError, ValueError):
+            return 180.0
+    raw = os.environ.get("SE_EXEC_DISCIPLINE_WAIT_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 180.0
+
+
 class ProjectWorkers:
-    def __init__(self):
+    def __init__(self, default_wait_sec: float | None = None):
         self._producer_locks = {}
         self._role_locks = {}
         self._last_producer = {}
         self._lock = Lock()
+        self._default_wait_sec = default_wait_sec
 
-    def reserve(self, project, roster, discipline, preferred=None):
-        with self._lock:
-            target_discipline = discipline
-            options = [spec for spec in roster.producers if spec.discipline == target_discipline]
-            if not options and target_discipline == "tech":
-                # TECH-001 bootstrap group routes to a system producer when no dedicated tech producer is listed
-                target_discipline = "system"
+    def reserve(self, project, roster, discipline, preferred=None, wait_timeout: float | None = None):
+        timeout_sec = _resolve_discipline_wait_sec(
+            self._default_wait_sec if wait_timeout is None else wait_timeout
+        )
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            single_lock = None
+            single_spec = None
+            key = None
+            with self._lock:
+                target_discipline = discipline
                 options = [spec for spec in roster.producers if spec.discipline == target_discipline]
-            key = (project, target_discipline)
-            start = next((index + 1 for index, spec in enumerate(options) if spec.id == self._last_producer.get(key)), 0)
-            choices = options[start:] + options[:start]
-            choices.sort(key=lambda spec: spec.id != preferred)
-            for spec in choices:
-                lock = self._producer_locks.setdefault((project, spec.id), Lock())
-                if lock.acquire(blocking=False):
-                    self._last_producer[key] = spec.id
-                    return spec, lock
+                if not options and target_discipline == "tech":
+                    # TECH-001 bootstrap group routes to a system producer when no dedicated tech producer is listed
+                    target_discipline = "system"
+                    options = [spec for spec in roster.producers if spec.discipline == target_discipline]
+                if not options:
+                    break
+                key = (project, target_discipline)
+                start = next((index + 1 for index, spec in enumerate(options) if spec.id == self._last_producer.get(key)), 0)
+                choices = options[start:] + options[:start]
+                choices.sort(key=lambda spec: spec.id != preferred)
+                for spec in choices:
+                    lock = self._producer_locks.setdefault((project, spec.id), Lock())
+                    if lock.acquire(blocking=False):
+                        self._last_producer[key] = spec.id
+                        return spec, lock
+                if len(choices) == 1:
+                    single_spec = choices[0]
+                    single_lock = self._producer_locks[(project, single_spec.id)]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if single_lock is not None and single_spec is not None and key is not None:
+                if single_lock.acquire(timeout=remaining):
+                    with self._lock:
+                        self._last_producer[key] = single_spec.id
+                    return single_spec, single_lock
+                break
+            time.sleep(min(0.1, remaining))
         raise OrchestratorError("ERR_EXEC_CONFLICT", "此工种的执行 AI 正忙，请稍后重试。")
 
     def role(self, project, role):

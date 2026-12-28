@@ -194,6 +194,38 @@ def prepare_runtime_env(
     return env
 
 
+def _detect_persisted_l3_transport(l3_state_dir: Path) -> str | None:
+    """Inspect existing execution.sqlite3 binding to prevent silent transport mismatch 500s."""
+    import sqlite3
+
+    db_path = l3_state_dir / "execution.sqlite3"
+    if not db_path.is_file():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+        try:
+            tbl = con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_remote_binding'"
+            ).fetchone()
+            if not tbl:
+                return None
+            row = con.execute("SELECT binding FROM execution_remote_binding WHERE slot=1").fetchone()
+            if not row or not row[0]:
+                return None
+            parsed = json.loads(row[0])
+            if isinstance(parsed, list) and parsed:
+                proto = str(parsed[0] or "").strip().lower()
+                if proto == "http-bridge/v1":
+                    return "http"
+                if proto == "exec-protocol/v2":
+                    return "spool"
+        finally:
+            con.close()
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="一键拉起独立解耦的三层服务（L1+L2+L3 + Studio 轻聚合门户）")
     parser.add_argument("--studio-port", type=int, default=8080, help="Studio 统一门户端口 (默认 8080)")
@@ -206,7 +238,12 @@ def main() -> None:
         help="独立第三层执行服务端口 (默认 8081；兼容 --execution-port)",
     )
     parser.add_argument("--shared-blob-dir", default=".shared_artifacts", help="HTTP 模式共享产物目录（默认 .shared_artifacts）")
-    parser.add_argument("--transport", choices=("spool", "http"), default="spool")
+    parser.add_argument(
+        "--transport",
+        choices=("auto", "spool", "http"),
+        default="auto",
+        help="L2↔L3 传输模式：auto（默认，自动匹配已有 L3 库绑定，新库用 spool）/ spool / http",
+    )
     parser.add_argument("--mock", action="store_true", help="Mock 离线仿真模式")
     parser.add_argument("--execution-demo", action="store_true", help="两端加载内置西游执行模板（同一模板）")
     parser.add_argument("--execution-template", action="append", metavar="YAML", help="两端显式加载同一执行模板 YAML")
@@ -236,11 +273,32 @@ def main() -> None:
         l1_state = None
         l1_memory = None
         handoff_root = None
+    l3_state_dir = l3_state if l3_state is not None else (base_dir / ".execution_plane")
+    persisted_transport = _detect_persisted_l3_transport(l3_state_dir)
+    if args.transport == "auto":
+        effective_transport = persisted_transport or "spool"
+        if persisted_transport:
+            print(
+                f"[run_all] Auto-detected L3 binding '{persisted_transport}' in {l3_state_dir / 'execution.sqlite3'}",
+                flush=True,
+            )
+    else:
+        if persisted_transport and args.transport != persisted_transport:
+            raise SystemExit(
+                f"[run_all] 传输模式冲突：目标状态库 {l3_state_dir / 'execution.sqlite3'} 已绑定 "
+                f"'{persisted_transport}'，但本次显式指定了 '--transport {args.transport}'。"
+                f"请改用 '--transport {persisted_transport}'，或指定一个新的 '--runtime-root' 隔离目录。"
+            )
+        effective_transport = args.transport
+    args.transport = effective_transport
+
     shared_blob_dir = spool_dir / "artifacts" if args.transport == "spool" else Path(args.shared_blob_dir)
     if not shared_blob_dir.is_absolute():
         shared_blob_dir = ((runtime_root or base_dir) / shared_blob_dir).resolve()
     shared_blob_dir.mkdir(parents=True, exist_ok=True)
     env = prepare_runtime_env(os.environ, shared_blob_dir)
+    env.setdefault("SE_EXEC_LEAN_VERIFY", "1")
+    env.setdefault("MAGPIE_MAX_CONCURRENCY", "4")
 
     if args.transport == "spool":
         channel_id = _resolve_channel_id(spool_dir, args.channel_id)

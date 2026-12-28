@@ -313,6 +313,13 @@
     humanNoteTarget: "auto",
     step4SelectedRoundIdx: null,
     viewStep: "step0",
+    lastSyncLabel: "",
+    syncState: "idle", // "idle" | "ok" | "offline"
+    l1SyncTimer: null,
+    l1SyncInFlight: false,
+    pileBQueue: [],
+    pileBRunning: false,
+    pileBActiveId: "",
     pageMode: "workspace", // "workspace" | "models"
     modelsLayer: "deliberation",
     modelsProjectId: null,
@@ -405,9 +412,21 @@
   function toast(msg, kind = "") {
     const el = document.createElement("div");
     el.className = `toast ${kind}`;
-    el.textContent = msg;
+    const span = document.createElement("span");
+    span.className = "toast-text";
+    span.textContent = msg;
+    el.appendChild(span);
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "toast-close";
+    closeBtn.setAttribute("aria-label", "关闭提示");
+    closeBtn.textContent = "×";
+    closeBtn.onclick = () => el.remove();
+    el.appendChild(closeBtn);
     $("toast-root").appendChild(el);
-    setTimeout(() => el.remove(), 3400);
+    if (kind !== "err") {
+      setTimeout(() => el.remove(), 3400);
+    }
   }
 
   const API_BASE = window.location.pathname.startsWith("/deliberation") ? "/deliberation" : "";
@@ -1486,6 +1505,19 @@
     menu.classList.toggle("hidden", !state.projectMenuOpen);
   }
 
+  function formatDevHours(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    return Number.isInteger(n) ? String(n) : String(Number(n.toFixed(1)));
+  }
+
+  function devHoursBadgeHtml(session, fallbackHours = null) {
+    const raw = session?.boundary?.target_dev_hours ?? fallbackHours;
+    const label = formatDevHours(raw);
+    if (!label) return "";
+    return `<span class="dev-hours-badge" title="立项时设定的项目规定开发工期上限">⏱ 规定工期：${esc(label)} 小时</span>`;
+  }
+
   /* ---------------- 顶栏 ---------------- */
   function renderTopbar() {
     const switcher = $("project-switcher");
@@ -1546,7 +1578,20 @@
     }
 
     const s = state.session;
-    metaSub.textContent = showVersion && s ? s.spec_version : "";
+    if (showVersion && s) {
+      const stInfo = projectStageLabel(s.stage);
+      const syncSuffix =
+        state.syncState === "offline"
+          ? " · 后端离线"
+          : state.lastSyncLabel
+            ? ` · 已同步 ${state.lastSyncLabel}`
+            : "";
+      const hoursLabel = formatDevHours(s.boundary?.target_dev_hours);
+      const hoursSuffix = hoursLabel ? ` · ⏱ 规定工期：${hoursLabel} 小时` : "";
+      metaSub.textContent = `${s.spec_version} · ${stInfo.text}${hoursSuffix}${syncSuffix}`;
+    } else {
+      metaSub.textContent = "";
+    }
 
     const nav = $("step-nav");
     nav.innerHTML = "";
@@ -1610,6 +1655,7 @@
   function renderStep0(container) {
     let optOpen = false;
     let pickedPillars = [];
+    let selectedHoursPreset = "";
 
     container.innerHTML = `
       <section class="step0-wrap">
@@ -1628,6 +1674,22 @@
             class="hero-textarea"
             placeholder="例如：雨夜复古当铺，客人来典当记忆换情报，我每收下一段回忆都会忘掉一件自己的往事……"
           ></textarea>
+
+          <div class="dev-time-bar" id="s0-dev-time-bar" role="group" aria-label="项目规定时间（开发工期）">
+            <span class="dev-time-label">⏱ 项目规定时间</span>
+            <div class="dev-time-chips">
+              <button type="button" class="dev-time-chip active" data-hours="">不限</button>
+              <button type="button" class="dev-time-chip" data-hours="12">12h<span class="dtc-sub">极速原型</span></button>
+              <button type="button" class="dev-time-chip" data-hours="24">24h<span class="dtc-sub">1天</span></button>
+              <button type="button" class="dev-time-chip" data-hours="48">48h<span class="dtc-sub">2天</span></button>
+              <button type="button" class="dev-time-chip" data-hours="72">72h<span class="dtc-sub">3天</span></button>
+              <button type="button" class="dev-time-chip" data-hours="custom">自定义</button>
+            </div>
+            <div class="dev-time-custom hidden" id="s0-dev-time-custom-wrap">
+              <input id="s0-dev-hours-custom" class="input dev-time-input" type="number" min="1" max="2000" step="1" placeholder="1~2000" aria-label="自定义开发工期小时数" />
+              <span class="dev-time-unit">小时</span>
+            </div>
+          </div>
 
           <div id="s0-opt-panel" class="opt-panel hidden">
             <div class="field-grid cols-3">
@@ -1763,6 +1825,24 @@
         .catch(() => {});
     }
 
+    const devTimeBar = $("s0-dev-time-bar");
+    const devTimeCustomWrap = $("s0-dev-time-custom-wrap");
+    const devTimeCustomInput = $("s0-dev-hours-custom");
+    if (devTimeBar) {
+      devTimeBar.querySelectorAll(".dev-time-chip").forEach((chip) => {
+        chip.onclick = () => {
+          playTone("pick");
+          selectedHoursPreset = chip.dataset.hours ?? "";
+          devTimeBar.querySelectorAll(".dev-time-chip").forEach((c) => {
+            c.classList.toggle("active", c === chip);
+          });
+          const isCustom = selectedHoursPreset === "custom";
+          if (devTimeCustomWrap) devTimeCustomWrap.classList.toggle("hidden", !isCustom);
+          if (isCustom && devTimeCustomInput) devTimeCustomInput.focus();
+        };
+      });
+    }
+
     $("s0-opt-toggle").onclick = () => {
       optOpen = !optOpen;
       $("s0-opt-panel").classList.toggle("hidden", !optOpen);
@@ -1782,6 +1862,42 @@
         toast("先随便写几句游戏想法吧", "err");
         $("s0-nl").focus();
         return;
+      }
+      let targetDevHours = null;
+      if (selectedHoursPreset === "custom") {
+        const rawHours = (devTimeCustomInput?.value || "").trim();
+        const parsedHours = Number(rawHours);
+        if (!rawHours || !Number.isFinite(parsedHours) || parsedHours < 1 || parsedHours > 2000) {
+          toast("请输入 1~2000 之间的规定工期小时数", "err");
+          if (devTimeCustomInput) devTimeCustomInput.focus();
+          return;
+        }
+        targetDevHours = parsedHours;
+      } else if (selectedHoursPreset !== "") {
+        targetDevHours = Number(selectedHoursPreset);
+      }
+      // 开工前模型就绪检查（仅 live 模式拦截，mock/离线/接口不可达时静默放行）
+      if (state.meta?.mode !== "mock") {
+        try {
+          const poolData = await api("GET", "/api/settings/model-pool");
+          const poolIsMock = Boolean(
+            poolData?.force_mock || poolData?.pool_mode === "mock" || poolData?.effective_mode === "mock"
+          );
+          if (!poolIsMock && poolData && Array.isArray(poolData.models)) {
+            const liveEnabled = poolData.models.filter((m) => {
+              if (!m || m.enabled === false) return false;
+              const adapter = String(m.adapter || "").toLowerCase();
+              const modelName = String(m.model || "").trim().toLowerCase();
+              return adapter !== "mock" && modelName !== "" && !modelName.startsWith("mock");
+            });
+            if (liveEnabled.length === 0) {
+              toast("请先在顶栏「模型中心」配置并测通可用模型后再开始创作", "err");
+              return;
+            }
+          }
+        } catch (_) {
+          // 接口不可达或测试桩环境：优雅放行，不阻塞演示或单测
+        }
       }
       const btn = $("s0-submit");
       btn.disabled = true;
@@ -1806,6 +1922,7 @@
           lead_pillars: pickedPillars.length ? pickedPillars : null,
           reference_or_parent_project: refProj,
           preferred_engine_plugin: ($("s0-engine-plugin")?.value || "").trim() || null,
+          target_dev_hours: targetDevHours,
         });
         finishLiveWait();
         await refreshProjectsList();
@@ -2132,6 +2249,7 @@
       <div class="stage-bar">
         <div class="stage-bar-left">
           <div class="pillar-stepper">${stepperHtml}</div>
+          ${devHoursBadgeHtml(s)}
           <span class="stage-tag" title="「${curZh}」视角池：${pillarAngleMeta.regular || 30} 个常规视角 + ${pillarAngleMeta.wildcard || 18} 个脑洞视角">第 ${ps.reroll_count + 1} 次 Roll · 「${curZh}」已看 ${seenCount}/${totalAnglesForPillar} 视角（${pillarAngleMeta.regular || 30} 常规 + ${pillarAngleMeta.wildcard || 18} 脑洞）</span>
         </div>
         <div class="stage-bar-tools">
@@ -2616,7 +2734,7 @@
               `
               : "";
 
-            const renderSide = (prop, tag) => {
+            const renderSide = (prop, tag, sideKey) => {
               const claimFull = humanizeText(prop.proposed_alternative);
               const claimShort = shortText(claimFull, 64);
               const problemFull = humanizeText(prop.failure_reason);
@@ -2633,8 +2751,11 @@
                   </details>
                 `
                 : "";
+              const directBtn = sideKey
+                ? `<button class="quiet-btn gold-outline btn-xs" style="margin-top:10px; align-self:flex-start;" data-pb-direct="${esc(c.conflict_id)}" data-pb-side="${sideKey}" title="不等待 AI，直接采用这一方主张作为定案">✓ 直接采用这一方</button>`
+                : "";
               return `
-                <div class="duel-side-card">
+                <div class="duel-side-card" style="display:flex; flex-direction:column;">
                   <div class="opinion-head">
                     <span class="opinion-role">${ROLE_SUIT[prop.reviewer_role] || ""} ${esc(ROLE_ZH[prop.reviewer_role] || prop.reviewer_role)}</span>
                     <span class="sev-pill soft">${esc(tag)}</span>
@@ -2642,6 +2763,7 @@
                   <div class="opinion-kicker">主张</div>
                   <div class="opinion-body">${esc(claimShort)}</div>
                   ${more}
+                  ${c.status !== "RESOLVED" ? directBtn : ""}
                 </div>
               `;
             };
@@ -2650,19 +2772,19 @@
             if (leftP && rightP) {
               arenaHtml = `
                 <div class="duel-arena">
-                  ${renderSide(leftP, "一方")}
+                  ${renderSide(leftP, "一方", "left")}
                   <div class="duel-vs">VS</div>
-                  ${renderSide(rightP, "另一方")}
+                  ${renderSide(rightP, "另一方", "right")}
                 </div>
               `;
             } else if (leftP) {
               arenaHtml = `
                 <div class="duel-arena">
-                  ${renderSide(leftP, "提出方")}
+                  ${renderSide(leftP, "提出方", "left")}
                   <div class="duel-vs">?</div>
                   <div class="duel-side-card">
                     <div class="opinion-head"><span class="opinion-role">★ 主策划</span><span class="sev-pill soft">拿不准</span></div>
-                    <div class="opinion-body">这件事需要大家一起定，或者由你来二选一。</div>
+                    <div class="opinion-body">这件事需要大家一起定，或者由你直接拍板。</div>
                   </div>
                 </div>
               `;
@@ -2704,25 +2826,37 @@
             const decisionFull = humanizeText(c.final_decision);
             const decisionShort = shortText(decisionFull, 130);
             const resolvedMore = c.status === "RESOLVED" ? moreDetailsHtml(decisionFull, decisionShort, "展开完整决定") : "";
+            const qPos = state.pileBQueue.findIndex((item) => item.conflict_id === c.conflict_id);
+            const isBusy = state.pileBActiveId === c.conflict_id;
+            const queueBadge = isBusy
+              ? `<span class="sev-pill soft">处理中…</span>`
+              : qPos >= 0
+                ? `<span class="sev-pill soft">⏳ 排队中 (${qPos + 1})</span>`
+                : "";
             return `
               <div class="game-card ${c.status !== "RESOLVED" ? "gold-card" : ""} duel-table">
                 ${reasonHtml}
                 ${arenaHtml}
                 ${abHtml}
                 <div class="duel-exits">
+                  ${queueBadge}
                   ${
                     c.status === "RESOLVED"
                       ? `<span class="sev-pill ok">✓ ${esc(EXIT_ZH[c.exit_type] || "已解决")}</span><div class="opinion-body" style="flex:1; min-width:220px;">${esc(decisionShort)}</div>`
                       : c.status === "OPEN"
                         ? `
-                          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-left:auto;">
-                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY" title="让两边各退一步，合成一个新做法">折中处理</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING" title="按最优先的方向直接定，并记进决策记录">按核心方向拍板</button>
-                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE" title="整理成两个带代价对比的选项，让你来选">让我二选一</button>
+                          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-left:auto; align-items:center;">
+                            <button class="quiet-btn gold-outline" data-pb="${esc(c.conflict_id)}" data-exit="COMPROMISE_THIRD_WAY" ${isBusy || qPos >= 0 ? "disabled" : ""} title="让两边各退一步，合成一个新做法">折中处理</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="PILLAR_WEIGHT_RULING" ${isBusy || qPos >= 0 ? "disabled" : ""} title="按最优先的方向直接定，并记进决策记录">按核心方向拍板</button>
+                            <button class="quiet-btn" data-pb="${esc(c.conflict_id)}" data-exit="HUMAN_AB_CHOICE" ${isBusy || qPos >= 0 ? "disabled" : ""} title="整理成两个带代价对比的选项，让你来选">让我二选一</button>
                           </div>
                         `
                         : `<span class="panel-hint" style="color:var(--gold);">点选上方「方案 A」或「方案 B」</span>`
                   }
+                </div>
+                <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
+                  <input class="input" data-pb-custom-input="${esc(c.conflict_id)}" placeholder="${c.status === "RESOLVED" ? "想改定案？直接写新的决定…" : "或自己直接写定案（免等 AI）…"}" style="flex:1; min-width:220px; padding:6px 10px; font-size:12px;" />
+                  <button type="button" class="quiet-btn btn-xs" data-pb-custom-btn="${esc(c.conflict_id)}">${c.status === "RESOLVED" ? "重改定案" : "直接定案"}</button>
                 </div>
                 ${resolvedMore}
               </div>
@@ -2837,6 +2971,7 @@
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>评审方案</h2>
+            ${devHoursBadgeHtml(s)}
             <span class="stage-tag">${
               isFrozen
                 ? "大纲已锁定"
@@ -2868,6 +3003,7 @@
           </div>
           <p class="pitch-text">${esc(pitchShow)}</p>
           ${pitchFull !== pitchShow ? `<details class="opinion-more"><summary>展开完整简介</summary><div class="opinion-more-body">${esc(pitchFull)}</div></details>` : ""}
+          ${coreLoopPlain ? `<div class="pitch-loop-hero"><div class="opinion-kicker" style="margin-bottom:4px; color:var(--gold-bright);">一局怎么玩 · 玩家流程体验</div><p style="margin:0; line-height:1.6; color:var(--text);">${esc(coreLoopPlain)}</p><div class="flow-strip"><span>① 开局上手</span><span>→</span><span>② 核心操作与即时反馈</span><span>→</span><span>③ 爽点 / 风险抉择</span><span>→</span><span>④ 结算与重开</span></div></div>` : ""}
           ${promiseShow ? `<p class="pitch-promise"><span class="pitch-promise-label">核心体验</span>${esc(promiseShow)}</p>` : ""}
           ${alignFeedbackPlain ? `<div class="pitch-feedback-note"><span class="pitch-feedback-label">你的补充</span>${esc(alignFeedbackPlain)}</div>` : ""}
           <div class="pitch-align-bar">
@@ -3142,34 +3278,83 @@
       };
     });
 
-    container.querySelectorAll("[data-pb]").forEach((btn) => {
-      btn.onclick = async () => {
-        playTone("fuse");
-        try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/pile-b`, {
-            conflict_id: btn.dataset.pb,
-            preferred_exit: btn.dataset.exit,
-          });
-          applySessionPayload(data, { autoFollowStage: false });
-        } catch (err) {
-          toast(err.message, "err");
+    const enqueuePileB = (payload, okMsg = "") => {
+      const cid = payload.conflict_id;
+      if (state.pileBActiveId === cid || state.pileBQueue.some((x) => x.payload.conflict_id === cid)) {
+        toast("这条分歧已在排队处理中，请稍候", "");
+        return;
+      }
+      state.pileBQueue.push({ conflict_id: cid, payload, okMsg, project_id: s.project_id });
+      renderAll();
+      void drainPileBQueue();
+    };
+
+    const drainPileBQueue = async () => {
+      if (state.pileBRunning) return;
+      state.pileBRunning = true;
+      try {
+        while (state.pileBQueue.length) {
+          const item = state.pileBQueue.shift();
+          state.pileBActiveId = item.conflict_id;
+          renderAll();
+          try {
+            const data = await api(
+              "POST",
+              `/api/projects/${encodeURIComponent(item.project_id)}/step2/pile-b`,
+              item.payload
+            );
+            applySessionPayload(data, { autoFollowStage: false });
+            if (item.okMsg) toast(item.okMsg, "ok");
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            state.pileBActiveId = "";
+          }
         }
+      } finally {
+        state.pileBRunning = false;
+        renderAll();
+      }
+    };
+
+    container.querySelectorAll("[data-pb]").forEach((btn) => {
+      btn.onclick = () => {
+        playTone("fuse");
+        enqueuePileB({ conflict_id: btn.dataset.pb, preferred_exit: btn.dataset.exit }, "已处理该处分歧");
+      };
+    });
+
+    container.querySelectorAll("[data-pb-direct]").forEach((btn) => {
+      btn.onclick = () => {
+        playTone("stamp");
+        enqueuePileB(
+          { conflict_id: btn.dataset.pbDirect, direct_side: btn.dataset.pbSide },
+          "已直接采用该方主张"
+        );
+      };
+    });
+
+    container.querySelectorAll("[data-pb-custom-btn]").forEach((btn) => {
+      btn.onclick = () => {
+        const cid = btn.dataset.pbCustomBtn;
+        const inp = container.querySelector(`[data-pb-custom-input="${cid}"]`);
+        const text = (inp?.value || "").trim();
+        if (!text) {
+          toast("请先输入你的定案内容", "err");
+          return;
+        }
+        playTone("stamp");
+        enqueuePileB({ conflict_id: cid, custom_decision: text }, "已保存你的定案");
       };
     });
 
     container.querySelectorAll("[data-ab-conf]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         playTone("stamp");
-        try {
-          const data = await api("POST", `/api/projects/${encodeURIComponent(s.project_id)}/step2/pile-b`, {
-            conflict_id: btn.dataset.abConf,
-            human_choice: btn.dataset.abOpt,
-          });
-          applySessionPayload(data, { autoFollowStage: false });
-          toast(`已选定方案 ${btn.dataset.abOpt}`, "ok");
-        } catch (err) {
-          toast(err.message, "err");
-        }
+        enqueuePileB(
+          { conflict_id: btn.dataset.abConf, human_choice: btn.dataset.abOpt },
+          `已选定方案 ${btn.dataset.abOpt}`
+        );
       };
     });
 
@@ -3631,6 +3816,7 @@
           <div class="stage-bar">
             <div class="stage-bar-left">
               <h2>展开详细设计</h2>
+              ${devHoursBadgeHtml(s)}
               <span class="stage-tag">${skel.systems.length} 个核心系统 · ${skel.world_regions.reduce((a, r) => a + r.leaves.length, 0)} 个关键场景</span>
             </div>
             <div class="stage-bar-tools">
@@ -3765,6 +3951,7 @@
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>详细设计</h2>
+            ${devHoursBadgeHtml(s)}
             <span class="stage-tag">点击卡片看详情</span>
           </div>
           <div class="stage-bar-tools">
@@ -4169,6 +4356,7 @@
         <div class="stage-bar">
           <div class="stage-bar-left">
             <h2>质量体检</h2>
+            ${devHoursBadgeHtml(s)}
             <span class="stage-tag">${report.passed ? "9/9 项全部通过" : `${report.issues.length} 项待修`} · 前5分钟新概念 ${report.first_5min_new_concepts}/3 · 重点模块 ${report.anchor_module_count ?? 0}/2 · 已修补 ${patchRounds} 轮</span>
           </div>
           <div class="stage-bar-tools">
@@ -4429,6 +4617,7 @@
           <div class="pitch-head">
             <div class="pitch-head-left">
               <span class="ds-badge">游戏速览 · ${esc(s.spec_version)}</span>
+              ${devHoursBadgeHtml(s, rev.target_dev_hours)}
               ${s.parent_version ? `<span class="panel-hint">继承自 ${esc(s.parent_version)}</span>` : ""}
             </div>
             <div class="pitch-head-right">
@@ -4544,14 +4733,6 @@
     const deltaBtn = $("btn-open-delta");
     if (deltaBtn) deltaBtn.onclick = () => openDeltaRfcModal();
     const pushToOrch = async ({ autoStart, triggerBtn, idleLabel }) => {
-      if (!IN_STUDIO) {
-        openModal(
-          "策划方案已定稿",
-          "方案文件已导出，可在统一工作台中继续进入制作排程",
-          `<div class="kv-card"><div class="k">导出目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>`
-        );
-        return;
-      }
       triggerBtn.disabled = true;
       triggerBtn.textContent = autoStart ? "正在送入并启动编排…" : "正在送入制作…";
       playTone("fuse");
@@ -4561,13 +4742,25 @@
           handoff_dir: s.frozen_handoff_dir || "",
           auto_start: Boolean(autoStart),
         });
-        notifyStudio("studio:pushed-to-orchestrator", {
-          project_id: res.project_id,
-          spec_version: res.spec_version,
-          load_mode: res.load_mode,
-          auto_started: Boolean(res.auto_started),
-          dispatched_groups: res.dispatched_groups || [],
-        });
+        if (IN_STUDIO) {
+          notifyStudio("studio:pushed-to-orchestrator", {
+            project_id: res.project_id,
+            spec_version: res.spec_version,
+            load_mode: res.load_mode,
+            auto_started: Boolean(res.auto_started),
+            dispatched_groups: res.dispatched_groups || [],
+          });
+        } else {
+          const studioHref = `/#layer=orchestrator&project=${encodeURIComponent(res.project_id || s.project_id)}`;
+          openModal(
+            "已送入制作排程（L2）",
+            `项目 ${res.project_id || s.project_id} · ${res.spec_version || ""}`,
+            `<div class="kv-card"><div class="k">导出目录</div><div class="v"><code>${esc(s.frozen_handoff_dir || "")}</code></div></div>
+             <div style="margin-top:14px; display:flex; justify-content:flex-end;">
+               <a class="primary-btn" href="${esc(studioHref)}" style="text-decoration:none;">前往制作排程 →</a>
+             </div>`
+          );
+        }
         const dispMsg = (res.dispatched_groups || []).length
           ? `，已派发 ${res.dispatched_groups.join("、")}`
           : "";
@@ -4640,6 +4833,7 @@
         <div class="kv-card"><div class="k">你的原始想法</div><div class="v">${esc(b.seed_idea)}</div></div>
         <div class="kv-card"><div class="k">项目设定</div><div class="v">
           规模：${esc(SCOPE_ZH[b.scope_tier] || b.scope_tier)}<br/>
+          ${formatDevHours(b.target_dev_hours) ? `规定工期：${esc(formatDevHours(b.target_dev_hours))} 小时<br/>` : ""}
           优先方向：${(b.lead_pillars || []).map((x) => PILLAR_ZH[x] || x).join(" > ")}<br/>
           叙事浓度：${esc(NARRATIVE_WEIGHT_ZH[b.narrative_weight_tier] || b.narrative_weight_tier || "-")}<br/>
           创意方式：${esc(IDEATION_ZH[b.ideation_mode] || b.ideation_mode)} · ${b.input_mode === "form" ? "表单模式" : "自然语言模式"}
@@ -5916,8 +6110,88 @@
     const res = await api("GET", "/api/projects");
     state.projects = res.projects || [];
   }
+  function nowHms() {
+    const d = new Date();
+    return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+  }
+
+  function isUserEditingOrModalOpen() {
+    const modalOpen = Boolean($("modal-box") && !$("modal-box").classList.contains("hidden"));
+    const drawerOpen = Boolean($("side-drawer") && !$("side-drawer").classList.contains("hidden"));
+    const active = document.activeElement;
+    const typing = Boolean(active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName));
+    return modalOpen || drawerOpen || typing;
+  }
+
+  function setL1LoadingBar(active) {
+    const el = $("l1-top-loading-bar");
+    if (el) el.classList.toggle("active", Boolean(active));
+  }
+
+  async function pollL1BackendOnce() {
+    if (document.hidden || state.l1SyncInFlight) return;
+    if (state.pageMode !== "workspace" || !state.currentProjectId || state.viewStep === "step0") return;
+    state.l1SyncInFlight = true;
+    try {
+      const pid = state.currentProjectId;
+      const prev = state.session;
+      const prevSig = prev
+        ? `${prev.stage}|${prev.spec_version}|${prev.updated_at}|${prev.last_event_seq}|${prev.frozen_canonical_sha256 || ""}`
+        : "";
+      const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+      if (state.currentProjectId !== pid) return;
+      const next = data?.session;
+      if (!next) return;
+      const nextSig = `${next.stage}|${next.spec_version}|${next.updated_at}|${next.last_event_seq}|${next.frozen_canonical_sha256 || ""}`;
+      state.syncState = "ok";
+      state.lastSyncLabel = nowHms();
+      if (nextSig !== prevSig) {
+        if (isUserEditingOrModalOpen()) {
+          state.session = next;
+          state.directorReview = data.director_review || null;
+          state.reader = data.reader || null;
+          renderTopbar();
+          emitL1State();
+        } else {
+          const prevStage = prev?.stage || "";
+          const stageChanged = prevStage !== next.stage;
+          applySessionPayload(data, {
+            autoFollowStage: stageChanged,
+            triggerDeal: false,
+            userSelected: false,
+            fromStudio: false,
+          });
+          if (stageChanged) {
+            const stInfo = projectStageLabel(next.stage);
+            toast(`已同步后端最新状态：${stInfo.text}`, "ok");
+          }
+        }
+      } else {
+        renderTopbar();
+      }
+    } catch (_) {
+      state.syncState = "offline";
+      renderTopbar();
+    } finally {
+      state.l1SyncInFlight = false;
+      setL1LoadingBar(false);
+    }
+  }
+
+  function startL1SyncPolling() {
+    if (state.l1SyncTimer) clearInterval(state.l1SyncTimer);
+    state.l1SyncTimer = setInterval(() => {
+      void pollL1BackendOnce();
+    }, 5000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) void pollL1BackendOnce();
+    });
+  }
+
   async function loadProject(pid, opts = {}) {
     const data = await api("GET", `/api/projects/${encodeURIComponent(pid)}`);
+    state.syncState = "ok";
+    state.lastSyncLabel = nowHms();
     applySessionPayload(data, {
       autoFollowStage: true,
       triggerDeal: true,
@@ -6079,10 +6353,11 @@
         renderAll();
         emitL1State();
       } else {
-        const urlPid = new URLSearchParams(location.search).get("project") || "";
+        const params = new URLSearchParams(location.search);
+        const urlPid = params.get("project") || params.get("project_id") || "";
         const storedPid = safeReadStorage(STUDIO_PROJECT_KEY);
         const prefs = readL1ViewPrefs();
-        if (!urlPid && prefs?.creating_new) {
+        if (!urlPid && prefs?.creating_new && !state.projects.some((p) => p.project_id === storedPid)) {
           state.viewStep = "step0";
           renderAll();
           emitL1State();
@@ -6092,14 +6367,11 @@
               (id) => id && state.projects.some((p) => p.project_id === id)
             ) || pickMostRecentProject(state.projects)?.project_id;
           if (targetPid) {
-            const keepStep =
-              prefs && prefs.project_id === targetPid && prefs.view_step && prefs.view_step !== "step0"
-                ? prefs.view_step
-                : null;
+            // 始终以后端真实 session.stage 为唯一权威，避免 localStorage 旧步骤遮盖最新进度
             await loadProject(targetPid, {
               userSelected: false,
               fromStudio: Boolean(urlPid),
-              preserveViewStep: keepStep,
+              preserveViewStep: null,
             });
           } else {
             state.viewStep = "step0";
@@ -6107,6 +6379,7 @@
             emitL1State();
           }
         }
+        startL1SyncPolling();
       }
     } catch (err) {
       toast(`加载失败：${err.message}`, "err");

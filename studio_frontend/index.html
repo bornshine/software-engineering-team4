@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>沉静牌桌 · 全链路工作台</title>
-  <link rel="stylesheet" href="theme.css?v=7.0.0" />
-  <link rel="stylesheet" href="styles.css?v=7.0.0" />
+  <link rel="stylesheet" href="theme.css?v=7.6.0" />
+  <link rel="stylesheet" href="styles.css?v=7.6.0" />
 </head>
 <body>
   <div class="studio-shell">
@@ -47,8 +47,9 @@
           <span>模型中心</span>
           <span id="models-count-pill" class="count-dot">0</span>
         </button>
-        <button id="btn-studio-plugins" class="studio-btn" type="button" title="管理与扩展游戏引擎插件（Unity / Godot / Unreal 等）">
-          <span>引擎插件</span>
+        <button id="btn-studio-plugins" class="studio-btn" type="button" title="点击切换游戏引擎技术栈（HTML5 Web / Godot 4 等）">
+          <span>引擎</span>
+          <span id="studio-active-engine" class="count-dot">默认</span>
           <span id="plugins-count-pill" class="count-dot">1</span>
         </button>
         <div class="links-wrap">
@@ -77,6 +78,9 @@
       </div>
     </header>
 
+    <!-- 跨三层常驻实时状态条（第 2 层编排与第 3 层执行同步可见，单一事实源） -->
+    <section id="studio-live-strip" class="studio-live-strip hidden" aria-live="polite"></section>
+
     <main class="studio-stage">
       <iframe
         id="frame-deliberation"
@@ -100,8 +104,15 @@
     </main>
 
     <div id="studio-toast-root" class="studio-toast-root"></div>
+
+    <!-- 全局停机/人工审核大弹窗（任意层停留时，任务一暂停/待审/卡住立刻弹出） -->
+    <div id="studio-attention-modal" class="studio-attn-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="studio-attn-title"></div>
+
+    <!-- 跨层 L2/L3 多 Agent 实时实况聊天室（仅在制作排程/执行产出层且有激活项目时展示） -->
+    <aside id="agent-chat-shell" class="chat-shell hidden" aria-label="多 Agent 实时协作实况室"></aside>
   </div>
 
-  <script src="app.js?v=7.1.0"></script>
+  <script src="app.js?v=7.6.0"></script>
+  <script src="agent_chat.js?v=7.6.0"></script>
 </body>
 </html>

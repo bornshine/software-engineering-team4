@@ -116,8 +116,8 @@ let topologyMeta = null;
 let topologyModel = null;
 let l3LiveSnapshot = null;
 let workflowUiState = {
-  zoom: 1,
-  autoFit: true,
+  zoom: 0.9,
+  autoFit: false,
   statusFilter: "all",
   showFineXintegr: false,
   showCombineEdges: true,
@@ -163,7 +163,8 @@ function normalizeDispatchBlockers(dispatchBlockers, scenarioAuthoringErrors) {
     const code = f.code ? `[${f.code}] ` : "";
     const msg = f.message || f.reason || "";
     const firstSub = Array.isArray(f.errors) && f.errors.length ? String(f.errors[0]).trim() : "";
-    const body = `${code}${msg || firstSub || JSON.stringify(f)}`;
+    const msgText = msg || firstSub || "条件尚未满足";
+    const body = `${code}${msgText}`;
     const tail = firstSub && msg && !msg.includes(firstSub) ? `（根因：${firstSub}）` : "";
     return `${head ? `${head}：` : ""}${body}${tail}`;
   };
@@ -399,11 +400,28 @@ function esc(val) {
 
 function showToast(msg, kind = "ok") {
   const box = document.getElementById("toast-container");
+  if (!box) return;
   const el = document.createElement("div");
+  const isPersistent = kind === "error" || kind === "warn" || kind === "err";
   el.className = `toast toast-${kind}`;
-  el.textContent = msg;
+  el.setAttribute("role", isPersistent ? "alert" : "status");
+  if (isPersistent) {
+    const span = document.createElement("span");
+    span.textContent = msg;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "quiet-btn btn-xs";
+    closeBtn.textContent = "×";
+    closeBtn.setAttribute("aria-label", "关闭提示");
+    closeBtn.style.marginLeft = "8px";
+    closeBtn.onclick = () => el.remove();
+    el.appendChild(span);
+    el.appendChild(closeBtn);
+  } else {
+    el.textContent = msg;
+    setTimeout(() => el.remove(), 4500);
+  }
   box.appendChild(el);
-  setTimeout(() => el.remove(), 4500);
 }
 
 const EXECUTION_ENTRY = window.location.pathname.startsWith("/execution/");
@@ -692,7 +710,8 @@ async function bootstrap() {
   if (IN_STUDIO) document.body.classList.add("in-studio");
   bindStaticEvents();
   await Promise.all([refreshProjectsList(), loadEnginePlugins()]);
-  const urlPid = new URLSearchParams(window.location.search).get("project") || "";
+  const qParams = new URLSearchParams(window.location.search);
+  const urlPid = qParams.get("project") || qParams.get("project_id") || "";
   const storedPid = safeReadStorage(STUDIO_PROJECT_KEY);
   const preferredPid = urlPid || storedPid;
   if (EXECUTION_ENTRY) {
@@ -745,6 +764,40 @@ async function bootstrap() {
     await refreshSession();
     connectSSE(currentProjectId);
   }
+  startL2FallbackPolling();
+}
+
+function setL2LoadingBar(active) {
+  const el = document.getElementById("l2-top-loading-bar");
+  if (el) el.classList.toggle("active", Boolean(active));
+}
+
+let l2FallbackPollTimer = null;
+function startL2FallbackPolling() {
+  if (l2FallbackPollTimer) clearInterval(l2FallbackPollTimer);
+  l2FallbackPollTimer = setInterval(async () => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (EXECUTION_ENTRY) return;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    if (activeEl && ["INPUT", "TEXTAREA", "SELECT"].includes(activeEl.tagName)) return;
+    try {
+      await refreshProjectsList();
+      if (studioExpectedProjectId && !currentProjectId && projectsMeta.some((p) => p.project_id === studioExpectedProjectId)) {
+        currentProjectId = studioExpectedProjectId;
+        renderL2SyncNotice("");
+        const pSel = document.getElementById("project-select");
+        if (pSel) pSel.value = currentProjectId;
+        await refreshSession();
+        connectSSE(currentProjectId);
+        return;
+      }
+      if (currentProjectId) {
+        await refreshSession();
+      }
+    } catch {
+      /* ignore transient poll error */
+    }
+  }, 15000);
 }
 
 function projectDisplayName(pid) {
@@ -799,144 +852,146 @@ async function refreshSession() {
   }
   const reqPid = currentProjectId;
   archPlanActivateProject(reqPid);
-  const res = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/session`);
-  if (reqPid !== currentProjectId) return; // 请求期间已切换项目：丢弃旧响应，避免串项目
-  sessionData = res.session;
-  concurrencyMap = res.concurrency || concurrencyMap;
-  if (typeof res.mock_mode === "boolean") {
-    isMockMode = res.mock_mode;
-  }
-  if (Array.isArray(res.events_tail)) {
-    sseEvents = res.events_tail;
-  }
-  const sessSeq = Number(sessionData?.last_event_seq || 0);
-  if (sessSeq > sseLastSeq) sseLastSeq = sessSeq;
+  setL2LoadingBar(true);
   try {
-    executionOverview = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/execution`);
-  } catch {
-    executionOverview = null;
-  }
-  if (reqPid !== currentProjectId) return;
-  if (topologyEndpointSupported) {
-    try {
-      topologyMeta = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/topology`);
-    } catch (err) {
-      topologyMeta = null;
-      if (String((err && err.message) || "").includes("ERR_NOT_FOUND")) {
-        topologyEndpointSupported = false;
-      }
+    const res = await apiGet(`/api/projects/${encodeURIComponent(reqPid)}/session`);
+    if (reqPid !== currentProjectId) return; // 请求期间已切换项目：丢弃旧响应，避免串项目
+    sessionData = res.session;
+    concurrencyMap = res.concurrency || concurrencyMap;
+    if (typeof res.mock_mode === "boolean") {
+      isMockMode = res.mock_mode;
     }
-  } else {
-    topologyMeta = null;
-  }
-  if (reqPid !== currentProjectId) return;
-  // 非阻塞并行拉取契约/接缝/CCR/减重/运行态只读视图与 L3 实时岗位工作位（不可达时静默降级）
-  const encPid = encodeURIComponent(reqPid);
-  const fetchL3Snap = (IN_STUDIO || API_BASE === "/orchestrator")
-    ? fetch(`/execution/api/projects/${encPid}/execution`)
-        .then((r) => (r.ok ? r.json() : null))
-        .catch(() => null)
-    : Promise.resolve(null);
-  const [acRes, srRes, l3CcrRes, rtRes, descRes, jobsRes, l3SnapRes] = await Promise.all([
-    apiGet(`/api/projects/${encPid}/acceptance-contract`).catch(() => null),
-    apiGet(`/api/projects/${encPid}/seam-receipts`).catch(() => null),
-    apiGet(`/api/projects/${encPid}/execution/criteria-change-requests`).catch(() => null),
-    apiGet(`/api/projects/${encPid}/runtime-status`).catch(() => null),
-    apiGet(`/api/projects/${encPid}/descoping`).catch(() => null),
-    apiGet(`/api/projects/${encPid}/control-jobs`).catch(() => null),
-    fetchL3Snap,
-  ]);
-  if (reqPid !== currentProjectId) return;
-  l3LiveSnapshot = l3SnapRes && typeof l3SnapRes === "object" ? l3SnapRes : null;
-  acceptanceContractData = acRes;
-  seamReceiptsData = srRes;
-  l3CriteriaMetaData = l3CcrRes && typeof l3CcrRes === "object" ? l3CcrRes : null;
-  l3CriteriaRequestsData = l3CriteriaMetaData ? (l3CriteriaMetaData.requests || {}) : null;
-  runtimeStatusData = rtRes;
-  descopingData = descRes;
-  const controlJobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : [];
-  const runningJob = controlJobs.find(
-    (j) => j && EXCLUSIVE_CONTROL_ACTIONS.has(j.action) && (j.status === "PENDING" || j.status === "RUNNING")
-  );
-  if (runningJob) {
-    if (!activeControlJob || activeControlJob.project_id !== reqPid || activeControlJob.job_id !== runningJob.job_id) {
-      attachActiveControlJob(reqPid, runningJob.job_id, runningJob.action);
+    if (Array.isArray(res.events_tail)) {
+      sseEvents = res.events_tail;
     }
-  } else if (activeControlJob && activeControlJob.project_id === reqPid && !autoRunBusy && !prepareG2Busy) {
-    activeControlJob = null;
-  }
-  syncControlActionButtons();
-  if (sseEvents.length === 0 && sessSeq > 0) {
-    const evResp = await apiGet(`/api/projects/${encPid}/events?since_seq=${Math.max(0, sessSeq - 80)}`).catch(() => null);
-    if (reqPid === currentProjectId && evResp && Array.isArray(evResp.events)) {
-      sseEvents = evResp.events.slice(-80);
-      if (sseEvents.length) sseLastSeq = Math.max(sseLastSeq, Number(sseEvents[sseEvents.length - 1].seq || 0));
-    }
-  }
-  const pubApproval = executionOverview?.plan?.published_plan?.acceptance?.acceptance_basis?.scenario_approval;
-  if (pendingScenarioApproval && pendingScenarioApproval.project_id === reqPid) {
-    if (pubApproval && pubApproval.manifest_sha256 === pendingScenarioApproval.manifest_sha256 && !acceptanceContractData?.g2_reapproval_required) {
-      pendingScenarioApproval = null;
-    }
-  }
-  if (!runningJob && (!pendingScenarioApproval || pendingScenarioApproval.project_id !== reqPid)) {
-    const lastDispJob = controlJobs.find(
-      (j) => j && j.status === "SUCCEEDED" && (j.action === "dispatch" || j.action === "step")
-    );
-    if (lastDispJob) {
-      const disp = lastDispJob.action === "step" ? (lastDispJob.result?.dispatched || {}) : (lastDispJob.result || {});
-      const alreadyApprovedAfter = Boolean(
-        pubApproval &&
-        !acceptanceContractData?.g2_reapproval_required &&
-        (
-          (disp.manifest_sha256 && pubApproval.manifest_sha256 === disp.manifest_sha256) ||
-          (pubApproval.approved_at && lastDispJob.finished_at && String(pubApproval.approved_at) >= String(lastDispJob.finished_at))
-        )
-      );
-      const dispatchedCount = Object.keys(executionOverview?.dispatched || {}).length;
-      if (disp.scenario_approval_required && !alreadyApprovedAfter && (dispatchedCount === 0 || acceptanceContractData?.g2_reapproval_required)) {
-        pendingScenarioApproval = {
-          project_id: reqPid,
-          manifest_sha256: disp.manifest_sha256 || "",
-          scenario_files: disp.scenario_files || {},
-          dispatch_blockers: disp.dispatch_blockers || {},
-          scenario_authoring_errors: disp.scenario_authoring_errors || [],
-        };
-      }
-    }
-  }
-  // /topology 响应新增的兄弟键 planning（status/planning/can_generate/backfill_mode/error…）同步到前端状态；
-  // 旧后端没有该键时 normalizePlanning 返回 null（保持旧行为：静默回退旧拓扑）。
-  archPlanSyncTopology(topologyMeta);
-  if (loadedTopologyProjectId !== reqPid) {
-    loadedTopologyProjectId = reqPid;
-    selectedGroupId = null;
-    resetArchViewState();
-  }
-  await refreshModeAndEvidence();
-  if (reqPid !== currentProjectId) return;
-  topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
+    const sessSeq = Number(sessionData?.last_event_seq || 0);
+    if (sessSeq > sseLastSeq) sseLastSeq = sessSeq;
 
-  const taskIds = Object.keys(sessionData.tasks || {});
-  if (!selectedTaskId || !sessionData.tasks[selectedTaskId]) {
-    const waiting = taskIds.find((tid) => sessionData.tasks[tid].state === "WAITING_DECISION");
-    selectedTaskId = waiting || taskIds[0] || null;
-  }
-  if (selectedTaskId) {
-    try {
-      selectedTaskDetail = await apiGet(
-        `/api/projects/${encodeURIComponent(reqPid)}/tasks/${encodeURIComponent(selectedTaskId)}`
-      );
-    } catch {
-      selectedTaskDetail = null;
+    // 阶段 1（~15ms）：先立刻画出项目标题、状态、进度百分比与顶部行动条，杜绝白屏/假 0%
+    if (loadedTopologyProjectId !== reqPid) {
+      loadedTopologyProjectId = reqPid;
+      selectedGroupId = null;
+      resetArchViewState();
     }
+    const taskIdsFast = Object.keys(sessionData.tasks || {});
+    if (!selectedTaskId || !sessionData.tasks[selectedTaskId]) {
+      const waitingFast = taskIdsFast.find((tid) => sessionData.tasks[tid].state === "WAITING_DECISION");
+      selectedTaskId = waitingFast || taskIdsFast[0] || null;
+    }
+    topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
+    renderHeader();
+    renderKpis();
+    renderL2ActionBar();
+
+    // 阶段 2（~100ms）：并行拉取 execution 与 topology，立刻渲染流程图与侧栏
+    const encPid = encodeURIComponent(reqPid);
+    const [execRes, topoRes] = await Promise.all([
+      apiGet(`/api/projects/${encPid}/execution`).catch(() => null),
+      topologyEndpointSupported
+        ? apiGet(`/api/projects/${encPid}/topology`).catch((err) => {
+            if (String((err && err.message) || "").includes("ERR_NOT_FOUND")) {
+              topologyEndpointSupported = false;
+            }
+            return null;
+          })
+        : Promise.resolve(null),
+    ]);
+    if (reqPid !== currentProjectId) return;
+    executionOverview = execRes;
+    topologyMeta = topoRes;
+    archPlanSyncTopology(topologyMeta);
+    topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
+    renderAll();
+    executionBoard.sync(reqPid, sessionData.spec_version);
+    executionChecks.sync(reqPid);
+
+    // 阶段 3（非阻塞）：并行拉取慢接口（L3 3.5MB 快照 / Studio 状态 / 契约 / 接缝 / CCR / 任务详情），完成后增量刷新
+    const fetchL3Snap = (IN_STUDIO || API_BASE === "/orchestrator")
+      ? fetch(`/execution/api/projects/${encPid}/execution`)
+          .then((r) => (r.ok ? r.json() : null))
+          .catch(() => null)
+      : Promise.resolve(null);
+    const [acRes, srRes, l3CcrRes, rtRes, descRes, jobsRes, l3SnapRes, taskDetailRes] = await Promise.all([
+      apiGet(`/api/projects/${encPid}/acceptance-contract`).catch(() => null),
+      apiGet(`/api/projects/${encPid}/seam-receipts`).catch(() => null),
+      apiGet(`/api/projects/${encPid}/execution/criteria-change-requests`).catch(() => null),
+      apiGet(`/api/projects/${encPid}/runtime-status`).catch(() => null),
+      apiGet(`/api/projects/${encPid}/descoping`).catch(() => null),
+      apiGet(`/api/projects/${encPid}/control-jobs`).catch(() => null),
+      fetchL3Snap,
+      selectedTaskId
+        ? apiGet(`/api/projects/${encPid}/tasks/${encodeURIComponent(selectedTaskId)}`).catch(() => null)
+        : Promise.resolve(null),
+      refreshModeAndEvidence().catch(() => null),
+    ]);
+    if (reqPid !== currentProjectId) return;
+    l3LiveSnapshot = l3SnapRes && typeof l3SnapRes === "object" ? l3SnapRes : null;
+    acceptanceContractData = acRes;
+    seamReceiptsData = srRes;
+    l3CriteriaMetaData = l3CcrRes && typeof l3CcrRes === "object" ? l3CcrRes : null;
+    l3CriteriaRequestsData = l3CriteriaMetaData ? (l3CriteriaMetaData.requests || {}) : null;
+    runtimeStatusData = rtRes;
+    descopingData = descRes;
+    if (taskDetailRes !== null || selectedTaskId) selectedTaskDetail = taskDetailRes;
+    const controlJobs = Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : [];
+    const runningJob = controlJobs.find(
+      (j) => j && EXCLUSIVE_CONTROL_ACTIONS.has(j.action) && (j.status === "PENDING" || j.status === "RUNNING")
+    );
+    if (runningJob) {
+      if (!activeControlJob || activeControlJob.project_id !== reqPid || activeControlJob.job_id !== runningJob.job_id) {
+        attachActiveControlJob(reqPid, runningJob.job_id, runningJob.action);
+      }
+    } else if (activeControlJob && activeControlJob.project_id === reqPid && !autoRunBusy && !prepareG2Busy) {
+      activeControlJob = null;
+    }
+    syncControlActionButtons();
+    if (sseEvents.length === 0 && sessSeq > 0) {
+      const evResp = await apiGet(`/api/projects/${encPid}/events?since_seq=${Math.max(0, sessSeq - 80)}`).catch(() => null);
+      if (reqPid === currentProjectId && evResp && Array.isArray(evResp.events)) {
+        sseEvents = evResp.events.slice(-80);
+        if (sseEvents.length) sseLastSeq = Math.max(sseLastSeq, Number(sseEvents[sseEvents.length - 1].seq || 0));
+      }
+    }
+    const pubApproval = executionOverview?.plan?.published_plan?.acceptance?.acceptance_basis?.scenario_approval;
+    if (pendingScenarioApproval && pendingScenarioApproval.project_id === reqPid) {
+      if (pubApproval && pubApproval.manifest_sha256 === pendingScenarioApproval.manifest_sha256 && !acceptanceContractData?.g2_reapproval_required) {
+        pendingScenarioApproval = null;
+      }
+    }
+    if (!runningJob && (!pendingScenarioApproval || pendingScenarioApproval.project_id !== reqPid)) {
+      const lastDispJob = controlJobs.find(
+        (j) => j && j.status === "SUCCEEDED" && (j.action === "dispatch" || j.action === "step")
+      );
+      if (lastDispJob) {
+        const disp = lastDispJob.action === "step" ? (lastDispJob.result?.dispatched || {}) : (lastDispJob.result || {});
+        const alreadyApprovedAfter = Boolean(
+          pubApproval &&
+          !acceptanceContractData?.g2_reapproval_required &&
+          (
+            (disp.manifest_sha256 && pubApproval.manifest_sha256 === disp.manifest_sha256) ||
+            (pubApproval.approved_at && lastDispJob.finished_at && String(pubApproval.approved_at) >= String(lastDispJob.finished_at))
+          )
+        );
+        const dispatchedCount = Object.keys(executionOverview?.dispatched || {}).length;
+        if (disp.scenario_approval_required && !alreadyApprovedAfter && (dispatchedCount === 0 || acceptanceContractData?.g2_reapproval_required)) {
+          pendingScenarioApproval = {
+            project_id: reqPid,
+            manifest_sha256: disp.manifest_sha256 || "",
+            scenario_files: disp.scenario_files || {},
+            dispatch_blockers: disp.dispatch_blockers || {},
+            scenario_authoring_errors: disp.scenario_authoring_errors || [],
+          };
+        }
+      }
+    }
+    if (reqPid !== currentProjectId) return;
+    topologyModel = deriveTopology(sessionData, executionOverview, topologyMeta);
+    renderAll();
+    // 旧项目（无 architecture）：按 planning 自动触发一次规划 POST 并轮询；ready 后自动展示架构视图。
+    archPlanAfterRefresh(reqPid);
+  } finally {
+    setL2LoadingBar(false);
   }
-  if (reqPid !== currentProjectId) return;
-  renderAll();
-  executionBoard.sync(reqPid, sessionData.spec_version);
-  executionChecks.sync(reqPid);
-  // 旧项目（无 architecture）：按 planning 自动触发一次规划 POST 并轮询；ready 后自动展示架构视图。
-  archPlanAfterRefresh(reqPid);
 }
 
 async function refreshModeAndEvidence() {
@@ -1100,6 +1155,7 @@ function renderAll() {
   if (!sessionData) return;
   renderHeader();
   renderKpis();
+  renderL2ActionBar();
   renderDagView();
   renderGantt();
   renderDeltaView();
@@ -1165,6 +1221,297 @@ function renderHeader() {
     standaloneBtn.href = `architecture.html?project=${encodeURIComponent(s.project_id)}`;
   }
 }
+
+function getPrestartReadiness() {
+  const raw =
+    executionOverview?.prestart_readiness
+    || runtimeStatusData?.prestart_readiness
+    || sessionData?.prestart_readiness
+    || null;
+  const s = sessionData || {};
+  const engId = String(s.tech_profile?.engine_plugin_id || raw?.engine_plugin_id || "").trim() || null;
+  const engineSelected =
+    raw && typeof raw.engine_selected === "boolean"
+      ? raw.engine_selected
+      : Boolean(s.project_state !== "AWAITING_TECH_CONFIRM" && engId);
+  const effectiveMock = Boolean(isMockMode || (layerMode && layerMode.overall === "mock") || raw?.mock_mode);
+  const modelConfigured =
+    effectiveMock
+      ? true
+      : raw && typeof raw.model_configured === "boolean"
+        ? raw.model_configured
+        : true;
+  const blockingReasons = Array.isArray(raw?.blocking_reasons) ? raw.blocking_reasons.filter(Boolean) : [];
+  if (!engineSelected && !blockingReasons.length) {
+    blockingReasons.push("请先选定技术栈（HTML5 Web / Godot 4）后再开始");
+  }
+  if (!modelConfigured && !blockingReasons.some((r) => String(r).includes("模型"))) {
+    blockingReasons.push("尚未配置可用的 AI 模型，请先在「模型中心」完成配置并测通后再开始。");
+  }
+  return {
+    ready: Boolean(engineSelected && modelConfigured),
+    engine_selected: engineSelected,
+    engine_plugin_id: engId,
+    model_configured: modelConfigured,
+    mock_mode: effectiveMock,
+    blocking_reasons: blockingReasons,
+  };
+}
+
+function getProjectTargetDevHours() {
+  const raw =
+    sessionData?.target_dev_hours
+    ?? executionOverview?.target_dev_hours
+    ?? runtimeStatusData?.target_dev_hours
+    ?? null;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 1 && n <= 2000 ? n : null;
+}
+
+function formatTargetDevHoursBadge(hours) {
+  if (!hours) return "";
+  const label = Number.isInteger(hours) ? String(hours) : String(Number(hours.toFixed(1)));
+  return `<span class="l2-ab-badge idle" title="立项时设定的项目规定工期">⏱ 规定工期 ${esc(label)}h</span>`;
+}
+
+function checkPrestartAllowedForAction({ requireTechConfirmed = true } = {}) {
+  const ps = getPrestartReadiness();
+  if (!ps.mock_mode && !ps.model_configured) {
+    showToast("尚未配置可用的 AI 模型，请先在顶栏「模型中心」完成模型配置与连通性测通后再开始。", "error");
+    return false;
+  }
+  if (requireTechConfirmed && !ps.engine_selected) {
+    showToast("请先选定技术栈（HTML5 Web / Godot 4）后再开始。", "error");
+    return false;
+  }
+  return true;
+}
+
+function renderL2ActionBar() {
+  const bar = document.getElementById("l2-action-bar");
+  if (!bar || !sessionData) return;
+  try {
+    const s = sessionData;
+    const tp = s.tech_profile || {};
+    const engId = String(tp.engine_plugin_id || "").trim();
+    const engLabel =
+      !engId ? "尚未选定"
+      : engId === "html5-web" ? "HTML5 Web（浏览器秒开）"
+      : engId === "godot4-2d" ? "Godot 4 (2D · 需 MCP)"
+      : engId === "web-canvas-ts" ? "Web Canvas / TypeScript"
+      : engId;
+    const prestart = getPrestartReadiness();
+    const modelBlocked = !prestart.mock_mode && !prestart.model_configured;
+    const devHoursPill = formatTargetDevHoursBadge(getProjectTargetDevHours());
+    const dispatchedEntries = Object.entries(executionOverview?.dispatched || {});
+    const dispatchedKeys = dispatchedEntries.map(([k]) => k);
+    const completedGrpCount = dispatchedEntries.filter(([, r]) => r && ["MILESTONE_ACTIVE", "MERGED"].includes(String(r.status || ""))).length;
+    const totalGrpPlanCount = Number(executionOverview?.expected_groups?.length || (topologyModel?.groups?.length) || (Array.isArray(s.task_groups) ? s.task_groups.length : 0) || dispatchedKeys.length || 0);
+    const pendingReviewGrpCount = dispatchedEntries.filter(([, r]) => r && ["TECH_REJECTED", "TECH_ACCEPTED"].includes(String(r.status || ""))).length;
+    const activeJobForProj = activeControlJob && activeControlJob.project_id === currentProjectId ? activeControlJob : null;
+    const needG2 = hasPendingG2ScenarioApproval();
+    const pend = pendingScenarioApproval && pendingScenarioApproval.project_id === currentProjectId ? pendingScenarioApproval : null;
+    const manifestSha = pend?.manifest_sha256 || "";
+    const scFiles = pend?.scenario_files ? Object.entries(pend.scenario_files) : [];
+    const archMeta = s.architecture_meta || topologyMeta?.architecture?.meta || topologyModel?.architecture?.meta || null;
+    const archFallback = archMeta && archMeta.source === "deterministic_fallback";
+
+    let html = "";
+
+    // 0) 模型未配置常驻阻断提示（live 模式下绝不允许盲开）
+    if (modelBlocked) {
+      html += `
+        <div class="l2-ab-card is-warn" role="alert">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge warn">⚠ 未配置可用模型</span><span>尚未配置可用的 AI 模型，暂时无法启动制作</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">${esc(prestart.blocking_reasons.find((r) => String(r).includes("模型")) || "请先在顶栏「模型中心」完成模型配置与连通性测通后再开始。")}</div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="quiet-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:open-models'},window.location.origin);}else{showToast('请前往工作台顶栏「模型中心」配置可用模型。','warn');}">前往模型中心 →</button>
+          </div>
+        </div>`;
+    }
+
+    // 1) 唯一首要行动卡片（置顶全宽，不再藏进右侧「待你确认」tab）
+    if (s.project_state === "AWAITING_TECH_CONFIRM") {
+      const pluginsArr = Array.isArray(enginePluginsMeta) && enginePluginsMeta.length
+        ? enginePluginsMeta
+        : [
+            { plugin_id: "html5-web", manifest: { name: "HTML5 Web（浏览器秒开，推荐小游戏）" } },
+            { plugin_id: "godot4-2d", manifest: { name: "Godot 4（桌面工程，需 MCP）" } },
+          ];
+      const pluginOpts = pluginsArr.map((p) => {
+        const pid = p.plugin_id;
+        const pname = p.manifest?.name || pid;
+        const active = Boolean(engId && pid === engId);
+        const needPickCls = !engId ? " gold-outline" : "";
+        return `<button type="button" class="l2-eng-chip ${active ? "active" : ""}${needPickCls}" onclick="pickL2ActionEngine('${esc(pid)}')">${active ? "✓ " : ""}${esc(pname)}</button>`;
+      }).join("");
+      const g1Disabled = !engId || modelBlocked;
+      const g1Sub = !engId
+        ? `<strong style="color:var(--gold-bright)">请先选定技术栈（HTML5 Web / Godot 4）后再开始。</strong>`
+        : `当前已选：<strong>${esc(engLabel)}</strong>。点下方卡片可直接切换，确认后立即准备验收场景并启动制作。`;
+      html += `
+        <div class="l2-ab-card is-gold">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge gold">待你选技术栈</span><span>${!engId ? "请先选定技术栈（HTML5 Web / Godot 4）后再开始" : "先决定用什么引擎做这款游戏"}</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">${g1Sub}</div>
+            <div class="l2-eng-row">${pluginOpts}</div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="primary-btn" onclick="submitG1FromBar()" ${g1Disabled ? "disabled" : ""}>✦ 确认技术栈并准备开工</button>
+          </div>
+        </div>`;
+    } else if (needG2) {
+      const startBlocked = Boolean(activeJobForProj || modelBlocked || !prestart.engine_selected);
+      html += `
+        <div class="l2-ab-card is-gold">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge gold">待你批准验收标准</span><span>已生成 ${scFiles.length || "多"} 份玩法验收标准，批准后立刻派发执行层写代码</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong> · 这些标准用于确保赢输规则不被修改（底层依赖等待项已自动折叠）。</div>
+          </div>
+          <div class="l2-ab-actions">
+            ${manifestSha
+              ? `<button type="button" class="primary-btn" onclick="submitG2ApproveScenarios('${esc(manifestSha)}')" ${startBlocked ? "disabled" : ""}>✦ 一键批准并立即开工</button>`
+              : `<button type="button" class="primary-btn" onclick="prepareG2Scenarios()" ${startBlocked ? "disabled" : ""}>准备待审批场景清单</button>`}
+            <button type="button" class="quiet-btn" onclick="document.querySelector('[data-side=gates]')?.click()">查看考卷详情</button>
+          </div>
+        </div>`;
+    } else if (s.project_state === "AWAITING_RELEASE") {
+      html += `
+        <div class="l2-ab-card is-gold">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge gold">待发布封版</span><span>产物验收已就绪，请核对是否允许发布</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong></div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="primary-btn" onclick="document.getElementById('btn-quick-g4')?.click()">前往封版确认 →</button>
+          </div>
+        </div>`;
+    } else if (activeJobForProj || dispatchedKeys.length > 0) {
+      if (!IN_STUDIO) {
+        // 以 L3 实时快照为唯一事实源：绝不把 L2 已派发但实际空闲的 47 个任务假标成绿灯“正在工作”！
+        const l3Groups = l3LiveSnapshot?.groups && typeof l3LiveSnapshot.groups === "object" ? Object.values(l3LiveSnapshot.groups) : [];
+        const l3Executing = [];
+        let l3PendingHuman = 0;
+        for (const gObj of l3Groups) {
+          for (const it of Object.values(gObj?.items || {})) {
+            if (!it) continue;
+            if (it.state === "EXECUTING") l3Executing.push(it.title || it.task_id);
+            else if (it.state === "PENDING_GOD") l3PendingHuman += 1;
+          }
+        }
+        const l3Merged = Number(l3LiveSnapshot?.integration?.counts?.merged || 0);
+        const l3Rejected = Number(l3LiveSnapshot?.integration?.counts?.rejected || 0);
+        const realCompletedGrp = Math.max(completedGrpCount, l3Merged);
+        const progressText = totalGrpPlanCount > 0 ? `已完成 ${realCompletedGrp} / ${totalGrpPlanCount} 组` : `已派发 ${dispatchedKeys.length} 组`;
+        const isTrulyWorking = Boolean(activeJobForProj || l3Executing.length > 0);
+        const whoWorking = activeJobForProj
+          ? `编排后台正在处理：${activeJobForProj.action}`
+          : l3Executing.length > 0
+            ? `执行层正在做：${l3Executing.slice(0, 2).join("、")}${l3Executing.length > 2 ? ` 等 ${l3Executing.length} 项` : ""}`
+            : "当前空闲（执行层没有正在跑的任务）";
+        const alertParts = [];
+        if (l3PendingHuman > 0) alertParts.push(`◈ 待你审核 ${l3PendingHuman} 项`);
+        if (l3Rejected > 0) alertParts.push(`↻ ${l3Rejected} 组待返工`);
+        else if (pendingReviewGrpCount > 0) alertParts.push(`⚠ ${pendingReviewGrpCount} 组待核验`);
+        const alertBit = alertParts.length ? ` · ${alertParts.join(" · ")}` : "";
+        const cardCls = (l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "is-warn" : isTrulyWorking ? "is-live" : "is-idle";
+        const badgeCls = (l3PendingHuman > 0 || l3Rejected > 0 || pendingReviewGrpCount > 0) ? "warn" : isTrulyWorking ? "live" : "idle";
+        html += `
+          <div class="l2-ab-card ${cardCls}">
+            <div class="l2-ab-main">
+              <div class="l2-ab-title"><span class="l2-ab-badge ${badgeCls}">${isTrulyWorking ? `<span class="l2-pulse-dot"></span>` : ""}${esc(progressText)}</span><span>${esc(whoWorking)}${esc(alertBit)}</span>${devHoursPill}</div>
+              <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong> · 拖动下方流程图可左右查看全部阶段；滚轮上下看同层节点，点「适应」看全图。</div>
+            </div>
+            <div class="l2-ab-actions">
+              <button type="button" class="quiet-btn" onclick="if(window.parent!==window){window.parent.postMessage({type:'studio:switch-layer',layer:'execution',project_id:'${esc(s.project_id)}'},window.location.origin);}">去执行层看试玩窗与待审 →</button>
+            </div>
+          </div>`;
+      }
+    } else if (s.project_state === "RUNNING" && executionOverview !== null) {
+      const startBlocked = Boolean(activeJobForProj || modelBlocked || !prestart.engine_selected);
+      html += `
+        <div class="l2-ab-card is-idle">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge idle">空闲待开工</span><span>当前尚未向执行层派发任何任务</span>${devHoursPill}</div>
+            <div class="l2-ab-sub">工程栈：<strong>${esc(engLabel)}</strong> · 点击右侧按钮才会真正开始准备场景与派发制作。</div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="primary-btn" onclick="prepareG2Scenarios()" ${startBlocked ? "disabled" : ""}>✦ 立即准备并启动制作</button>
+          </div>
+        </div>`;
+    }
+
+    // 2) 架构建图降级常驻告警条（绝不静默吞掉 401/502）
+    if (archFallback) {
+      const rawReason = String(archMeta.fallback_reason || "");
+      const friendlyReason = rawReason.includes("401")
+        ? "当前模型密钥无效或已过期，已临时切回规则建图。"
+        : rawReason.includes("429")
+          ? "当前模型请求太频繁被限流，已临时切回规则建图。"
+          : rawReason.toLowerCase().includes("timeout")
+            ? "模型响应超时，已临时切回规则建图。"
+            : "模型调用未成功，已临时切回规则拆分。";
+      html += `
+        <div class="l2-ab-card is-warn">
+          <div class="l2-ab-main">
+            <div class="l2-ab-title"><span class="l2-ab-badge warn">⚠ 架构图已降级</span><span>本次使用了规则建图方案，未走 AI 架构师</span></div>
+            <div class="l2-ab-sub">${esc(friendlyReason)}${rawReason ? ` <details style="display:inline-block;margin-left:6px"><summary style="cursor:pointer;color:var(--text-muted)">查看工程细节</summary><span style="font-family:var(--font-mono);font-size:11px">${esc(rawReason)}</span></details>` : ""}</div>
+          </div>
+          <div class="l2-ab-actions">
+            <button type="button" class="quiet-btn" onclick="replanL2Architecture()">换健康模型重新建图</button>
+          </div>
+        </div>`;
+    }
+
+    bar.innerHTML = html;
+    bar.classList.toggle("hidden", !html);
+  } catch (err) {
+    console.error("renderL2ActionBar failed:", err);
+    bar.classList.add("hidden");
+  }
+}
+
+window.pickL2ActionEngine = (pluginId) => {
+  const sel = document.getElementById("g1-engine-plugin");
+  if (sel) sel.value = pluginId;
+  if (sessionData && sessionData.tech_profile) {
+    sessionData.tech_profile.engine_plugin_id = pluginId;
+  }
+  renderL2ActionBar();
+};
+
+window.submitG1FromBar = async () => {
+  const engId = String(sessionData?.tech_profile?.engine_plugin_id || document.getElementById("g1-engine-plugin")?.value || "").trim();
+  if (!engId) {
+    showToast("请先选定技术栈（HTML5 Web / Godot 4）后再开始。", "error");
+    return;
+  }
+  if (!checkPrestartAllowedForAction({ requireTechConfirmed: false })) return;
+  try {
+    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/gates/G1/decision`, {
+      decision: "APPROVE",
+      actor: "human_director",
+      engine_plugin_id: engId,
+    });
+    showToast(`已确认技术栈 ${engId}，正在准备验收场景…`);
+    await refreshSession();
+    if (typeof prepareG2Scenarios === "function") await prepareG2Scenarios();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
+
+window.replanL2Architecture = async () => {
+  try {
+    showToast("正在重新调用架构师建图…");
+    await apiPost(`/api/projects/${encodeURIComponent(currentProjectId)}/architecture/plan`, { force: true });
+    await refreshSession();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+};
 
 function renderKpis() {
   const cpm = sessionData.cpm || {};
@@ -3217,15 +3564,15 @@ function renderGovernanceView() {
           ${owner !== "execution" ? `<button type="button" class="quiet-btn btn-xs" onclick="triggerLegacyQaFinal()">运行 L2 QA-FINAL</button>` : ""}
         </div>
       </div>
-      ${rt.last_error ? `<div class="gov-alert">最近运行错误：${esc(typeof rt.last_error === "string" ? rt.last_error : (rt.last_error.message || JSON.stringify(rt.last_error)))}</div>` : ""}
-      ${rt.qa_final_failure ? `<div class="gov-alert">最近终检失败：${esc(typeof rt.qa_final_failure === "string" ? rt.qa_final_failure : (rt.qa_final_failure.reason || rt.qa_final_failure.message || JSON.stringify(rt.qa_final_failure)))}</div>` : ""}
+      ${rt.last_error ? `<div class="gov-alert">最近运行错误：${esc(typeof rt.last_error === "string" ? rt.last_error : (rt.last_error.message || "发生未知运行错误"))}</div>` : ""}
+      ${rt.qa_final_failure ? `<div class="gov-alert">最近终检失败：${esc(typeof rt.qa_final_failure === "string" ? rt.qa_final_failure : (rt.qa_final_failure.reason || rt.qa_final_failure.message || "终检未通过"))}</div>` : ""}
       ${convGroups.length ? `<div class="gov-subblock">
         <div class="gov-subtitle">返工收敛状态 (${convGroups.length} 组)</div>
         <ul class="gov-list">${convGroups.map(([gid, info]) => `<li><code>${esc(gid)}</code> · 返工 ${info.rounds ?? info.rework_rounds ?? 0} 轮${info.stopped ? ` · <strong style="color:var(--danger)">已停机（${esc(info.stop_reason || "达上限")}）</strong>` : ""}</li>`).join("")}</ul>
       </div>` : ""}
       ${escalations.length ? `<div class="gov-subblock">
         <div class="gov-subtitle">最近升级记录 (${escalations.length})</div>
-        <ul class="gov-list">${escalations.slice(-5).reverse().map((e) => `<li><code>${esc(e.group_id || e.task_id || "")}</code> · ${esc(e.reason || e.kind || JSON.stringify(e))}</li>`).join("")}</ul>
+        <ul class="gov-list">${escalations.slice(-5).reverse().map((e) => `<li><code>${esc(e.group_id || e.task_id || "")}</code> · ${esc(e.reason || e.kind || "需人工复核")}</li>`).join("")}</ul>
       </div>` : ""}
     </section>`;
 
@@ -3502,111 +3849,96 @@ function renderSideGates() {
   box.innerHTML = html;
 }
 
+function _l2ArtifactUrl(projectId, groupId, taskId, relPath, version) {
+  const qs = new URLSearchParams({ group_id: groupId, task_id: taskId, path: relPath });
+  if (version != null) qs.set("version", String(version));
+  return `/execution/api/projects/${encodeURIComponent(projectId)}/execution/artifact-file?${qs.toString()}`;
+}
+
 function renderTaskDetail() {
   const box = document.getElementById("task-detail-box");
   if (!selectedTaskId || !sessionData.tasks[selectedTaskId]) {
-    box.innerHTML = `<div style="color:var(--text-muted)">点击左侧任意任务卡片或模块组内任务，查看任务详情、所属组与依赖关系。</div>`;
+    box.innerHTML = `<div style="color:var(--text-muted);font-size:12.5px;">点击上方流程图中的任意任务或模块，即可在此查看它的美术图片 / 音频试听 / 状态与简明信息。</div>`;
     return;
   }
   const t = sessionData.tasks[selectedTaskId];
   const det = selectedTaskDetail || {};
-  const tr = det.trace || {};
   const model = topologyModel || deriveTopology(sessionData, executionOverview, topologyMeta);
   const ownerGid = model.taskOwner[selectedTaskId] || null;
   const ownerGroup = ownerGid ? model.groupMap[ownerGid] : null;
-  const row = model.taskRows[selectedTaskId] || null;
-  const integNode = model.integMap[selectedTaskId] || null;
-  const qaNode = model.qaMap[selectedTaskId] || null;
-  const lineage = row && row.lineage ? row.lineage : null;
   const upstream = (t.depends_on || []).length
     ? t.depends_on
     : (sessionData.edges || []).filter(([u, v]) => v === selectedTaskId).map(([u]) => u);
   const downstream = (sessionData.edges || []).filter(([u, v]) => u === selectedTaskId).map(([, v]) => v);
   const depLink = (id) => `<button type="button" class="dep-link" data-task-id="${esc(id)}" title="点击查看 ${esc(id)}">${esc(id)}</button>`;
-  const moduleTitle = ownerGroup
-    ? ownerGroup.module_title
-    : integNode
-    ? integNode.module_title
-    : t.gdd_ref
-    ? `模块 ${t.gdd_ref}`
-    : "";
-  const moduleId = ownerGroup ? ownerGroup.module_id : integNode ? integNode.module_id : t.gdd_ref || "";
-  let contextHtml = "";
-  if (ownerGroup) {
-    contextHtml = `
-      <div>所属模块：<strong>${esc(moduleTitle)}</strong> <code>${esc(moduleId)}</code></div>
-      <div>执行组：<code>${esc(ownerGroup.group_id)}</code> · 组状态：${esc(groupStatusLabel(ownerGroup.status))}</div>
-      <div>检查组/检查点：<code>${esc(ownerGroup.checkpoint)}</code>${ownerGroup.integration_id ? ` · 合流节点 <code>${esc(ownerGroup.integration_id)}</code>` : ""}</div>
-      <div>组内进度：${ownerGroup.done_count}/${ownerGroup.task_count} 任务完成（${ownerGroup.progress_pct}%）</div>`;
-  } else if (integNode) {
-    contextHtml = `
-      <div>所属模块：<strong>${esc(moduleTitle)}</strong> <code>${esc(moduleId)}</code></div>
-      <div>节点类型：模块联调合流检查点 <code>${esc(integNode.task_id)}</code></div>
-      <div>汇入组：${integNode.waiting_groups.map((g) => `<code>${esc(g)}</code>`).join(" + ") || "—"}${integNode.module_checkpoints.length ? `（上游检查点 <code>${esc(integNode.module_checkpoints.join("、"))}</code> → <code>${esc(integNode.task_id)}</code>）` : ""}</div>
-      <div>上游任务：${integNode.upstream_done_count}/${integNode.upstream_task_count} 完成</div>`;
-  } else if (qaNode) {
-    contextHtml = `
-      <div>节点类型：全域终验封版节点 <code>${esc(qaNode.task_id)}</code></div>
-      <div>汇入：${qaNode.integration_count} 个模块联调节点（${qaNode.integration_done_count}/${qaNode.integration_count} 完成）</div>
-      <div>等待联调节点：${qaNode.waiting_integrations.map((id) => `<code>${esc(id)}</code>`).join("、") || "—"}</div>`;
-  } else {
-    contextHtml = `<div>所属模块：${esc(moduleTitle || "未归入模块组")}${moduleId ? ` <code>${esc(moduleId)}</code>` : ""}</div>`;
-  }
-  const lineageHtml = lineage
-    ? `<div class="detail-section">
-        <h4>需求 / 场景血缘</h4>
-        ${lineage.tree_path ? `<div>策划树路径：<code>${esc(lineage.tree_path)}</code></div>` : ""}
-        ${(lineage.linked_state_ids || []).length ? `<div>关联状态：<code>${esc(lineage.linked_state_ids.slice(0, 8).join("、"))}</code>${lineage.linked_state_ids.length > 8 ? " …" : ""}</div>` : ""}
-        ${(lineage.trigger_event_ids || []).length ? `<div>触发事件：<code>${esc(lineage.trigger_event_ids.slice(0, 8).join("、"))}</code>${lineage.trigger_event_ids.length > 8 ? " …" : ""}</div>` : ""}
-        ${(lineage.canon_refs || []).length ? `<div>Canon：<code>${esc(lineage.canon_refs.join("、"))}</code></div>` : ""}
-        ${lineage.reuse_group ? `<div>复用组：<code>${esc(lineage.reuse_group)}</code></div>` : ""}
-      </div>`
-    : "";
 
-  let html = `
-    <div class="detail-section">
-      <h4>${esc(t.task_id)} · ${esc(t.title)}</h4>
-      <div>当前状态：<span class="state-pill st-${esc(t.state)}">${esc(taskStateLabel(t.state))}</span>${t.decision_kind ? `（${esc(DECISION_KIND_ZH[t.decision_kind] || t.decision_kind)}）` : ""}</div>
-      <div style="margin-top:4px;color:var(--text-muted)">负责分工：${esc(ROLE_LABEL_ZH[t.role] || t.role)} · ${esc(STAGE_LABEL_ZH[t.dev_stage] || t.dev_stage)}</div>
-      <div style="margin-top:4px;color:var(--text-muted)">计划排期：第 ${t.es}–${t.ef}h（预计 ${t.estimate_hours}h${t.delay_hours > 0 ? `，延期 ${t.delay_hours}h` : ""}）</div>
-      ${t.attempts_failed > 0 ? `<div style="margin-top:4px;color:var(--warn)">已重试 ${t.attempts_failed} 次</div>` : ""}
-    </div>
+  // 从 L3 实时快照提取该任务真实产出的图片 / 音频 / HTML 画面
+  const l3Item = ownerGid ? l3LiveSnapshot?.groups?.[ownerGid]?.items?.[selectedTaskId] : null;
+  const l3Art = l3Item?.artifact || null;
+  const l3Files = Array.isArray(l3Art?.files) ? l3Art.files : [];
+  const imgFiles = l3Files.filter((f) => /\.(svg|png|jpe?g|webp|gif)$/i.test(String(f.path || "")));
+  const audioFiles = l3Files.filter((f) => /\.(wav|mp3|ogg|flac|m4a)$/i.test(String(f.path || "")));
+  const otherFiles = l3Files.filter((f) => !/\.(svg|png|jpe?g|webp|gif|wav|mp3|ogg|flac|m4a)$/i.test(String(f.path || "")));
 
-    <div class="detail-section">
-      <h4>所属模块与执行组</h4>
-      ${contextHtml}
-      <div>对应需求：<code>${esc((row && row.req_id) || tr.req_id || t.req_id || "—")}</code></div>
-      <div>产出版本：${esc(tr.produced_in_version || t.produced_in_version || sessionData.spec_version || "—")}</div>
-    </div>
-
-    <div class="detail-section">
-      <h4>依赖与脉络</h4>
-      <div>上游依赖：${upstream.length ? upstream.map(depLink).join(" ") : `<span style="color:var(--text-muted)">无（起点）</span>`}</div>
-      <div style="margin-top:4px">下游任务：${downstream.length ? downstream.map(depLink).join(" ") : `<span style="color:var(--text-muted)">无（终端）</span>`}</div>
-      ${row && row.intra_depends_on && row.intra_depends_on.length ? `<div style="margin-top:4px">组内前置：${row.intra_depends_on.map(depLink).join(" ")}</div>` : ""}
-      ${row && row.landing ? `<div style="margin-top:4px">内容落地项：<code>${esc(row.landing_item_id)}</code>（执行层派生，汇总系统与叙事内容）</div>` : ""}
-      ${row && row.reuse_group ? `<div style="margin-top:4px">复用组：<code>${esc(row.reuse_group)}</code></div>` : ""}
-    </div>
-
-    ${lineageHtml}
-
-    <div class="detail-section">
-      <h4>产出文件 (${(t.artifacts || []).length})</h4>
-      ${(t.artifacts || []).map((a) => `<div>• <code>${esc(a.path)}</code></div>`).join("") || `<div style="color:var(--text-muted)">暂未生成产出文件</div>`}
-      ${
-        IN_STUDIO
-          ? `<div style="margin-top:8px;">
-               <button type="button" class="quiet-btn btn-xs" onclick="notifyStudio('studio:switch-layer', { layer: 'execution', project_id: currentProjectId })">🔍 前往执行层预览产出与人工检验 →</button>
-             </div>`
-          : ""
-      }
+  let mediaHtml = "";
+  if (l3Art && (imgFiles.length || audioFiles.length)) {
+    const imgGrid = imgFiles.length
+      ? `<div class="l2-media-grid">${imgFiles.map((f) => {
+          const url = _l2ArtifactUrl(currentProjectId, ownerGid, selectedTaskId, f.path, l3Art.version);
+          const name = String(f.path || "").split("/").pop();
+          return `<a class="l2-media-card" href="${esc(url)}" target="_blank" rel="noopener" title="点击放大查看 ${esc(f.path)}">
+            <img src="${esc(url)}" alt="${esc(name)}" loading="lazy" />
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(name)}</span>
+          </a>`;
+        }).join("")}</div>`
+      : "";
+    const audioList = audioFiles.length
+      ? `<div style="display:flex;flex-direction:column;gap:8px;margin-top:8px;">${audioFiles.map((f) => {
+          const url = _l2ArtifactUrl(currentProjectId, ownerGid, selectedTaskId, f.path, l3Art.version);
+          const name = String(f.path || "").split("/").pop();
+          return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#101216;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);">
+            <span style="font-size:12px;color:var(--text);">♪ ${esc(name)}</span>
+            <audio controls preload="metadata" src="${esc(url)}" style="height:32px;flex:1;min-width:200px;"></audio>
+          </div>`;
+        }).join("")}</div>`
+      : "";
+    mediaHtml = `<div class="detail-section" style="grid-column:1 / -1;">
+      <h4>实物预览（图 ${imgFiles.length} · 音 ${audioFiles.length}）</h4>
+      ${imgGrid}${audioList}
     </div>`;
-
-  if (det.latest_report) {
-    html += `<div class="detail-section"><h4>最新验收说明</h4><pre class="code-box">${esc(det.latest_report)}</pre></div>`;
+  } else {
+    const isMedia = ["art", "audio"].includes(String(t.role || "").toLowerCase());
+    mediaHtml = `<div class="detail-section">
+      <h4>实物预览</h4>
+      <div style="color:var(--text-muted);font-size:12px;">${isMedia ? "该美术/音频任务尚未产出可预览文件，产出后会直接在这里看图听音。" : "暂无可视图片或音频文件（代码/数据见下方折叠详情）。"}</div>
+      ${IN_STUDIO ? `<div style="margin-top:8px;"><button type="button" class="quiet-btn btn-xs" onclick="notifyStudio('studio:switch-layer', { layer: 'execution', project_id: currentProjectId })">去执行层看大屏与全部产出 →</button></div>` : ""}
+    </div>`;
   }
 
-  box.innerHTML = html;
+  const headHtml = `<div class="detail-section">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+      <strong style="font-size:13.5px;color:var(--text);">${esc(t.title)}</strong>
+      <span class="state-pill st-${esc(t.state)}">${esc(taskStateLabel(t.state))}</span>
+    </div>
+    <div style="font-size:12px;color:var(--text-muted);display:flex;gap:12px;flex-wrap:wrap;">
+      <span>分工：${esc(ROLE_LABEL_ZH[t.role] || t.role)}</span>
+      ${ownerGroup ? `<span>所属模块：${esc(ownerGroup.module_title || ownerGroup.group_id)}（${ownerGroup.done_count}/${ownerGroup.task_count}）</span>` : ""}
+      ${t.attempts_failed > 0 ? `<span style="color:var(--warn)">已重试 ${t.attempts_failed} 次</span>` : ""}
+    </div>
+    ${otherFiles.length ? `<div style="margin-top:8px;font-size:11.5px;color:var(--text-muted);">已产出文件：${otherFiles.length} 个（${esc(otherFiles.slice(0, 3).map((f) => String(f.path || "").split("/").pop()).join("、"))}${otherFiles.length > 3 ? "…" : ""}）</div>` : ""}
+  </div>`;
+
+  const techDetailsHtml = `<details style="grid-column:1 / -1;font-size:11.5px;color:var(--text-muted);padding-top:4px;">
+    <summary style="cursor:pointer;">展开工程详情与依赖（${esc(t.task_id)} · 上游 ${upstream.length} / 下游 ${downstream.length}）</summary>
+    <div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+      <div>上游依赖：${upstream.length ? upstream.map(depLink).join(" ") : "无（起点）"}</div>
+      <div>下游任务：${downstream.length ? downstream.map(depLink).join(" ") : "无（终端）"}</div>
+      ${ownerGroup ? `<div>执行组：<code>${esc(ownerGroup.group_id)}</code> · 组状态：${esc(groupStatusLabel(ownerGroup.status))} · 预计 ${t.estimate_hours}h</div>` : ""}
+      ${det.latest_report ? `<pre class="code-box" style="margin-top:6px;">${esc(det.latest_report)}</pre>` : ""}
+    </div>
+  </details>`;
+
+  box.innerHTML = `<div class="l2-detail-compact">${headHtml}${mediaHtml}${techDetailsHtml}</div>`;
   box.querySelectorAll(".dep-link").forEach((el) => {
     const tid = el.getAttribute("data-task-id");
     el.addEventListener("click", () => selectTask(tid));
@@ -3646,9 +3978,10 @@ window.submitG1 = async () => {
   try {
     const enginePluginId = (document.getElementById("g1-engine-plugin")?.value || sessionData.tech_profile?.engine_plugin_id || "").trim();
     if (!enginePluginId) {
-      showToast("请先显式选择一个游戏引擎插件后再确认技术方案。", "error");
+      showToast("请先选定技术栈（HTML5 Web / Godot 4）后再开始。", "error");
       return;
     }
+    if (!checkPrestartAllowedForAction({ requireTechConfirmed: false })) return;
     const techProfile = {
       ...sessionData.tech_profile,
       engine_plugin_id: enginePluginId,
@@ -3676,6 +4009,7 @@ window.submitG1 = async () => {
 
 window.prepareG2Scenarios = async () => {
   if (prepareG2Busy || !currentProjectId) return;
+  if (!checkPrestartAllowedForAction({ requireTechConfirmed: true })) return;
   prepareG2Busy = true;
   syncControlActionButtons();
   try { renderSideGates(); } catch {}
@@ -3703,6 +4037,7 @@ window.prepareG2Scenarios = async () => {
 };
 
 window.submitG2ApproveScenarios = async (manifestSha) => {
+  if (!checkPrestartAllowedForAction({ requireTechConfirmed: true })) return;
   try {
     const actor = (document.getElementById("g2-sc-actor")?.value || "human_director").trim() || "human_director";
     const note = (document.getElementById("g2-sc-note")?.value || "").trim();

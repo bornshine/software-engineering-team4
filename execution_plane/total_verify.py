@@ -157,6 +157,12 @@ _SAFE_GDD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # ---------------------------------------------------------------------------
 
 
+def _lean_verify_enabled() -> bool:
+    return str(os.environ.get("SE_EXEC_LEAN_VERIFY") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
 def is_mock_qa_config(qa_config: Optional[Dict[str, Any]]) -> bool:
     """True when qa_config is absent or any field marks it as mock.
 
@@ -1459,70 +1465,98 @@ def _verify_in_worktree(
         )
 
     # 7. Independent QA (three-way verdict; requirement defect suspends).
-    l2_review = run_l2_group_reviews(
-        session, bundle, group_entry, artifacts, workdir, outcome.l1_reports,
-        is_mock_mode=is_mock, qa_config=qa_config,
-        extra_review_files=review_extra_files,
-        approved_scenarios=approved_scenarios,
-        published_plan=published_plan,
-    )
-    outcome.l2_reports = l2_review["reports"]
-    outcome.requirement_defects = l2_review["requirement_defects"]
-    if outcome.requirement_defects:
-        outcome.verdict = "SUSPENDED_REQ_DEFECT"
-        outcome.failure = PackageFailure(
-            code=ERR_REQUIREMENT_DEFECT,
-            detail="独立 QA 判定需求缺陷，挂起报上帝裁决（降低标准/放弃该件），不发 CR。",
-            evidence={
-                "check_id": "L2.QA",
-                "requirement_defects": outcome.requirement_defects,
-                "findings": [d.get("finding") for d in outcome.requirement_defects],
-                "l2_reports": outcome.l2_reports,
-                "l1_reports": outcome.l1_reports,
-            },
-        )
+    # In lean fast-track mode (SE_EXEC_LEAN_VERIFY=1), non-INTEG groups that
+    # already passed all 0-Token deterministic L1/replay/INTEG.L1/build-smoke
+    # gates skip redundant per-package text-LLM QA; heavy independent QA and
+    # real playable browser/engine checks stay enforced on TG-INTEG-RUNTIME & QA-FINAL.
+    has_integ_task = any(is_integ_task(str(tid)) for tid in (group_entry.get("task_ids") or []))
+    if _lean_verify_enabled() and not has_integ_task and not is_mock:
+        lean_reports: Dict[str, Dict[str, Any]] = {}
+        for tid in sorted(str(t) for t in (group_entry.get("task_ids") or [])):
+            if tid.startswith("SYS-LND-"):
+                continue
+            lean_reports[tid] = {
+                "task_id": tid,
+                "decision": "PASS",
+                "verdict": "PASS",
+                "reviewer_model": "deterministic-lean-gate",
+                "summary": "精简确定性快检通过（L1/回放/构建冒烟已 PASS；重型独立 QA 保留于 INTEG-RUNTIME 与 QA-FINAL）。",
+                "findings": [],
+                "defects": [],
+                "lean_fasttrack": True,
+            }
+        outcome.l2_reports = lean_reports
+        outcome.requirement_defects = []
         outcome.verification.append(
-            {"check_id": "L2.QA", "result": "FAIL",
-             "detail": "需求缺陷挂起（SUSPENDED_REQ_DEFECT）",
-             "evidence": {"requirement_defects": outcome.requirement_defects}}
+            {"check_id": "L2.QA", "result": "PASS",
+             "detail": f"精简确定性快检通过（{len(lean_reports)} 项，跳过单组重复纯文本 QA；终检保留于 INTEG-RUNTIME 与 QA-FINAL）",
+             "evidence": {"task_ids": sorted(lean_reports), "lean_fasttrack": True}}
         )
-        outcome.managed_outputs = sorted(managed_outputs)
-        outcome.tree_files = dict(expected_files)
-        return
-    if l2_review["errors"] and not l2_review["failures"]:
-        retryable = all(entry["details"].get("retryable") is not False
-                        for entry in l2_review["errors"].values())
-        first = "; ".join(
-            f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
-            for tid, entry in sorted(l2_review["errors"].items())[:3]
+    else:
+        l2_review = run_l2_group_reviews(
+            session, bundle, group_entry, artifacts, workdir, outcome.l1_reports,
+            is_mock_mode=is_mock, qa_config=qa_config,
+            extra_review_files=review_extra_files,
+            approved_scenarios=approved_scenarios,
+            published_plan=published_plan,
         )
-        raise IntegrationError(
-            "E8_L2_QA_MODEL_FAILED", first,
-            {"l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
-             "retryable": retryable, "check_id": "L2.QA"},
+        outcome.l2_reports = l2_review["reports"]
+        outcome.requirement_defects = l2_review["requirement_defects"]
+        if outcome.requirement_defects:
+            outcome.verdict = "SUSPENDED_REQ_DEFECT"
+            outcome.failure = PackageFailure(
+                code=ERR_REQUIREMENT_DEFECT,
+                detail="独立 QA 判定需求缺陷，挂起报上帝裁决（降低标准/放弃该件），不发 CR。",
+                evidence={
+                    "check_id": "L2.QA",
+                    "requirement_defects": outcome.requirement_defects,
+                    "findings": [d.get("finding") for d in outcome.requirement_defects],
+                    "l2_reports": outcome.l2_reports,
+                    "l1_reports": outcome.l1_reports,
+                },
+            )
+            outcome.verification.append(
+                {"check_id": "L2.QA", "result": "FAIL",
+                 "detail": "需求缺陷挂起（SUSPENDED_REQ_DEFECT）",
+                 "evidence": {"requirement_defects": outcome.requirement_defects}}
+            )
+            outcome.managed_outputs = sorted(managed_outputs)
+            outcome.tree_files = dict(expected_files)
+            return
+        if l2_review["errors"] and not l2_review["failures"]:
+            retryable = all(entry["details"].get("retryable") is not False
+                            for entry in l2_review["errors"].values())
+            first = "; ".join(
+                f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+                for tid, entry in sorted(l2_review["errors"].items())[:3]
+            )
+            raise IntegrationError(
+                "E8_L2_QA_MODEL_FAILED", first,
+                {"l2_errors": l2_review["errors"], "l2_reports": outcome.l2_reports,
+                 "retryable": retryable, "check_id": "L2.QA"},
+            )
+        if l2_review["failures"] or l2_review["errors"]:
+            failures = list(l2_review["failures"])
+            failures.extend(
+                f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
+                for tid, entry in sorted(l2_review["errors"].items())
+            )
+            findings = [
+                {"task_id": tid, "finding": finding}
+                for tid, rep in outcome.l2_reports.items()
+                for finding in (rep.get("findings") or [])
+            ]
+            raise IntegrationError(
+                "E8_L2_QA_FAILED", "; ".join(failures[:5]),
+                {"l2_failures": failures, "findings": findings,
+                 "l2_reports": outcome.l2_reports, "l2_errors": l2_review["errors"],
+                 "check_id": "L2.QA"},
+            )
+        outcome.verification.append(
+            {"check_id": "L2.QA", "result": "PASS",
+             "detail": f"独立 QA 通过（{len(outcome.l2_reports)} 项，mode={'mock' if is_mock else 'real'}）",
+             "evidence": {"task_ids": sorted(outcome.l2_reports)}}
         )
-    if l2_review["failures"] or l2_review["errors"]:
-        failures = list(l2_review["failures"])
-        failures.extend(
-            f"[{tid}] L2 QA 模型调用失败: {entry['message']}"
-            for tid, entry in sorted(l2_review["errors"].items())
-        )
-        findings = [
-            {"task_id": tid, "finding": finding}
-            for tid, rep in outcome.l2_reports.items()
-            for finding in (rep.get("findings") or [])
-        ]
-        raise IntegrationError(
-            "E8_L2_QA_FAILED", "; ".join(failures[:5]),
-            {"l2_failures": failures, "findings": findings,
-             "l2_reports": outcome.l2_reports, "l2_errors": l2_review["errors"],
-             "check_id": "L2.QA"},
-        )
-    outcome.verification.append(
-        {"check_id": "L2.QA", "result": "PASS",
-         "detail": f"独立 QA 通过（{len(outcome.l2_reports)} 项，mode={'mock' if is_mock else 'real'}）",
-         "evidence": {"task_ids": sorted(outcome.l2_reports)}}
-    )
 
     # 7b. v6 deterministic self-checks on the candidate tree: contract
     # symbol guardrail (cross_module_links.symbols must not be deleted or

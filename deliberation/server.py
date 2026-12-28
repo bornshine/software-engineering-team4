@@ -463,6 +463,8 @@ class DeliberationRequestHandler(BaseHTTPRequestHandler):
                     conflict_id=str(body.get("conflict_id", "")),
                     preferred_exit=str(body.get("preferred_exit", "COMPROMISE_THIRD_WAY")),
                     human_choice=body.get("human_choice"),
+                    direct_side=body.get("direct_side"),
+                    custom_decision=body.get("custom_decision"),
                     stream_id=stream_id,
                 )
                 self._send_json(200, self._session_response(engine, sess.project_id))

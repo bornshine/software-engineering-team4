@@ -12,7 +12,7 @@ const executionBoard = (() => {
   const DISC_SUIT = { tech: "★", system: "⬡", narrative: "✦", art: "◈", audio: "♪" };
   const actionLabels = {
     dispatch: "开始本组制作", autorunreview: "▸ 运行生产（画面/音频停在人工检验）", autorun: "✦ 自动通过并提交总合流器",
-    autorun_chain: "⛓ 链式自动推进（跨组）", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
+    autorun_wave: "⚡ 并行推进本波", autorun_chain: "⛓ 链式自动推进（跨组）", claim: "认领制作", submit: "生成并提交", approve: "✓ 批准通过", reject: "✕ 退回修改",
     revoke: "撤销批准", candidate: "打包待交付", deliver: "提交总合流器",
     receive: "提交总合流器", activate: "确认合入总工程",
     declare_complete: "宣布全部交完", run_qa_final: "运行终检",
@@ -67,6 +67,15 @@ const executionBoard = (() => {
   let chainMaxGroups = 4;
   let chainMaxDurationSec = 1800;
   let chainApprovePending = false;
+  let liveWindowMode = "play"; // "screen" | "play"
+  let liveWindowHeight = 480; // 0 (collapsed) | 340 | 480 | 640
+  let liveHost = null;
+  let liveTopSlot = null;
+  let liveFrame = null;
+  let liveEmpty = null;
+  let liveCurrentSrc = "";
+  let liveCurrentProject = "";
+  let playPkgCache = { project: "", checkedAt: 0, url: "", label: "" };
 
   const selected = (project, version) => project
     ? { project, version: version || null, url: `/api/projects/${encodeURIComponent(project)}/execution` }
@@ -102,6 +111,190 @@ const executionBoard = (() => {
     return "text";
   }
 
+  function findLatestArtifactHtmlUrl() {
+    if (!snapshot) return null;
+    const entries = Object.values(snapshot.groups || {});
+    for (const gObj of entries) {
+      const items = Object.values(gObj?.items || {});
+      for (const it of items) {
+        const files = it?.artifact?.files || [];
+        const htmlFile = files.find((f) => /(?:^|\/)index\.html?$/i.test(String(f.path || "")))
+          || files.find((f) => /\.html?$/i.test(String(f.path || "")));
+        if (htmlFile) {
+          return {
+            url: artifactFileUrl(gObj.group_id, it.task_id, htmlFile.path, it.artifact.version),
+            label: `${it.task_id} · ${htmlFile.path}`,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  async function resolvePlayWindowUrl(projectId) {
+    const now = Date.now();
+    if (playPkgCache.project === projectId && now - playPkgCache.checkedAt < 8000 && playPkgCache.url) {
+      return playPkgCache;
+    }
+    const prefix = "/execution";
+    // 1) 优先直连当前项目总工程实时预览（相对路径 ./styles.css、./src/main.js 全部正常解析）
+    try {
+      const lpResp = await fetch(`${prefix}/api/projects/${encodeURIComponent(projectId)}/live-preview`);
+      if (lpResp.ok) {
+        const lp = await lpResp.json();
+        if (lp && lp.available && lp.entry_url) {
+          playPkgCache = {
+            project: projectId,
+            checkedAt: now,
+            url: `${prefix}${lp.entry_url}`,
+            label: `${snapshot?.project_name || projectId} · 当前总工程实时试玩`,
+          };
+          return playPkgCache;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    // 2) 其次匹配已归档试玩包
+    try {
+      const resp = await fetch(`${prefix}/api/playwindow/packages`);
+      if (resp.ok) {
+        const data = await resp.json();
+        const pkgs = Array.isArray(data?.packages) ? data.packages : [];
+        const match = pkgs.find((p) => String(p.id || "").includes(projectId) || String(p.title || "") === String(snapshot?.project_name || ""));
+        if (match && match.entry_url) {
+          playPkgCache = {
+            project: projectId,
+            checkedAt: now,
+            url: `${prefix}${match.entry_url}`,
+            label: `${match.title || projectId} · ${match.version_label || "可试玩"}`,
+          };
+          return playPkgCache;
+        }
+      }
+    } catch (_) { /* ignore */ }
+    playPkgCache = { project: projectId, checkedAt: now, url: "", label: "" };
+    return playPkgCache;
+  }
+
+  function ensureLiveHost() {
+    if (liveHost || !board || !board.parentNode || typeof document.createElement !== "function") return liveHost;
+    const host = document.createElement("section");
+    host.id = "exec-live-host";
+    host.className = "game-card";
+    host.style.cssText = "display:none;margin-bottom:12px;overflow:hidden;border:1px solid rgba(108,184,140,0.28);background:#121418;";
+    host.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 14px;border-bottom:1px solid rgba(255,255,255,0.08);background:rgba(255,255,255,0.02);flex-wrap:wrap;">
+        <div style="display:flex;align-items:center;gap:8px;font-size:12.5px;">
+          <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--ok,#6cb88c);box-shadow:0 0 0 3px rgba(108,184,140,0.2);"></span>
+          <strong style="color:var(--text,#f2efe8);">实时游戏试玩窗</strong>
+          <span id="exec-live-caption" style="color:var(--text-muted,#98968e);font-size:11.5px;">加载中…</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="quiet-btn btn-xs" data-live-mode="play">刷新试玩画面</button>
+          <span style="opacity:0.3">|</span>
+          <button type="button" class="quiet-btn btn-xs" data-live-h="340">小屏</button>
+          <button type="button" class="quiet-btn btn-xs" data-live-h="480">适中</button>
+          <button type="button" class="quiet-btn btn-xs" data-live-h="640">大屏</button>
+          <button type="button" class="quiet-btn btn-xs" data-live-h="0">收起</button>
+        </div>
+      </div>
+      <div id="exec-live-body" style="position:relative;width:100%;height:480px;background:#0e1013;">
+        <div id="exec-live-empty" style="display:none;padding:24px;text-align:center;color:var(--text-muted,#98968e);font-size:13px;"></div>
+        <iframe id="exec-live-frame" title="实时运营与游戏调试台" style="width:100%;height:100%;border:0;display:block;background:#0e1013;" sandbox="allow-scripts allow-same-origin" allow="fullscreen; gamepad"></iframe>
+      </div>`;
+    host.addEventListener("click", (ev) => {
+      const mBtn = ev.target.closest?.("[data-live-mode]");
+      if (mBtn) {
+        liveWindowMode = mBtn.dataset.liveMode === "play" ? "play" : "screen";
+        liveWindowHeight = mBtn.dataset.liveMode === "play" ? Math.max(liveWindowHeight || 560, 560) : (liveWindowHeight || 560);
+        void syncLiveWindow(true);
+        return;
+      }
+      const hBtn = ev.target.closest?.("[data-live-h]");
+      if (hBtn) {
+        liveWindowHeight = Number(hBtn.dataset.liveH || 0);
+        void syncLiveWindow(false);
+      }
+    });
+    if (typeof board.before === "function") {
+      const topSlot = document.createElement("div");
+      topSlot.id = "exec-top-slot";
+      topSlot.addEventListener("input", saveDraft);
+      topSlot.addEventListener("change", saveDraft);
+      topSlot.addEventListener("click", handleBoardClick);
+      board.before(topSlot);
+      board.before(host);
+      liveTopSlot = topSlot;
+    } else if (board.parentNode.insertBefore) {
+      board.parentNode.insertBefore(host, board);
+    }
+    liveHost = host;
+    liveFrame = host.querySelector?.("#exec-live-frame") || null;
+    liveEmpty = host.querySelector?.("#exec-live-empty") || null;
+    return liveHost;
+  }
+
+  async function syncLiveWindow(forceReload = false) {
+    const host = ensureLiveHost();
+    if (!host) return;
+    const shouldShow = Boolean(visible && selection && snapshot && !EXECUTION_SUMMARY);
+    host.style.display = shouldShow ? "block" : "none";
+    if (!shouldShow) return;
+
+    const proj = selection.project;
+    if (liveCurrentProject !== proj) {
+      liveCurrentProject = proj;
+      playPkgCache = { project: "", checkedAt: 0, url: "", label: "" };
+      forceReload = true;
+    }
+
+    const bodyWrap = host.querySelector?.("#exec-live-body");
+    if (bodyWrap) bodyWrap.style.display = liveWindowHeight > 0 ? "block" : "none";
+    if (bodyWrap && liveWindowHeight > 0) bodyWrap.style.height = `${liveWindowHeight}px`;
+
+    host.querySelectorAll?.("[data-live-mode]").forEach((b) => {
+      const active = b.dataset.liveMode === liveWindowMode;
+      b.classList?.toggle("primary-btn", active);
+      b.classList?.toggle("quiet-btn", !active);
+    });
+    host.querySelectorAll?.("[data-live-h]").forEach((b) => {
+      const active = Number(b.dataset.liveH) === liveWindowHeight;
+      b.classList?.toggle("is-active-filter", active);
+    });
+
+    if (liveWindowHeight === 0) return;
+    const capEl = host.querySelector?.("#exec-live-caption");
+    let nextSrc = "";
+    let captionText = "常驻运行中 · 无需另开页面";
+    if (liveWindowMode === "screen") {
+      nextSrc = `/screen/?project=${encodeURIComponent(proj)}&embed=1`;
+      captionText = `实时运行状态 · ${proj}（每 3 秒自动同步）`;
+    } else {
+      const resolved = await resolvePlayWindowUrl(proj);
+      if (resolved.url) {
+        nextSrc = resolved.url;
+        captionText = resolved.label || "游戏画面实时预览";
+      } else {
+        if (liveFrame) liveFrame.style.display = "none";
+        if (liveEmpty) {
+          liveEmpty.style.display = "block";
+          liveEmpty.textContent = "当前项目尚未生成可试玩的 HTML 画面。可先切回「实时运行状态」查看制作进度，产出 index.html 后这里会自动显示可交互画面。";
+        }
+        if (capEl) capEl.textContent = "暂无可试玩画面";
+        liveCurrentSrc = "";
+        return;
+      }
+    }
+    if (capEl) capEl.textContent = captionText;
+    if (liveEmpty) liveEmpty.style.display = "none";
+    if (liveFrame) {
+      liveFrame.style.display = "block";
+      if (forceReload || liveCurrentSrc !== nextSrc) {
+        liveCurrentSrc = nextSrc;
+        liveFrame.src = nextSrc;
+      }
+    }
+  }
+
   function close() {
     visible = false;
     stream?.close();
@@ -109,6 +302,8 @@ const executionBoard = (() => {
     clearTimeout(leaseTimer);
     clearInterval(capacityTimer);
     capacityTimer = null;
+    if (liveHost) liveHost.style.display = "none";
+    if (liveTopSlot) liveTopSlot.innerHTML = "";
   }
 
   function open(project, version) {
@@ -535,7 +730,13 @@ const executionBoard = (() => {
       artifact_state_changed: "产出状态更新",
       orchestrator_notice: "编排同步通知",
     };
-    const rows = recentEvents.slice(0, 10);
+    const cleanRows = recentEvents.filter((ev) => {
+      const et = String(ev?.event_type || "").trim();
+      if (!et || et === "exec_status") return false;
+      if (et === snapshot?.project_id || et.startsWith("proj-")) return false;
+      return true;
+    });
+    const rows = cleanRows.slice(0, 10);
     return `
       <section class="game-card exec-section" aria-label="实时执行事件流">
         <div class="exec-section-head">
@@ -558,7 +759,7 @@ const executionBoard = (() => {
                     </li>`
                 )
                 .join("")}</ol>`
-            : `<p class="exec-note">尚无执行事件。在「制作排程」确认 G1 技术方案并点击「开始制作」后，首批任务将实时流转至此。</p>`
+            : `<p class="exec-note">尚无业务动态。任务开始执行、合流验证或触发退回时会实时显示在这里。</p>`
         }
       </section>`;
   }
@@ -597,15 +798,199 @@ const executionBoard = (() => {
         </details>`
       : "";
 
-    const topVisuals = `
-      ${snapshot.remote_role ? `<p class="exec-note">E1/E8 ${snapshot.remote?.mode === "http" ? "HTTP 桥" : "共享目录通道"} · ${snapshot.remote_role === "execution" ? "执行端" : "编排端"}${
-        snapshot.remote ? ` · <span title="项目标识：${esc(snapshot.remote.project_id)}">${esc(snapshot.project_name || snapshot.remote.project_id)}</span>@${esc(snapshot.remote.spec_version)} · ${esc(snapshot.remote.channel_id)} · 已确认 ${snapshot.remote.outbox?.confirmed ?? 0} · 待确认 ${snapshot.remote.outbox?.pending ?? 0}` : ""
-      }${snapshot.remote?.last_sync?.errors?.length ? ` · 最近错误：${esc(snapshot.remote.last_sync.errors.map((e) => e.reason || e.file || JSON.stringify(e)).join(" · "))}` : ""}</p>` : ""}
-    ` + renderKpiStrip(totals) + renderPipelineGraph() + renderTotalIntegration() + renderAiRosterPanel() + spoolDeadLettersHtml;
+    const allPlanGroups = Array.isArray(snapshot.plan?.groups) ? snapshot.plan.groups : [];
+    const totalGrpCount = allPlanGroups.length || Number(totals.totalGroups || 0);
+    const mergedGrpCount = Number(snapshot.integration?.counts?.merged || 0);
+    const pctGrp = totalGrpCount > 0 ? Math.min(100, Math.round((mergedGrpCount / totalGrpCount) * 100)) : 0;
+    const activeItems = [];
+    const activeGroupIds = new Set();
+    for (const [gid, gObj] of Object.entries(snapshot.groups || {})) {
+      for (const [tid, it] of Object.entries(gObj?.items || {})) {
+        if (it && it.state === "EXECUTING") {
+          activeItems.push(`${tid}(${gid})`);
+          activeGroupIds.add(gid);
+        }
+      }
+    }
+    const reviewNeeded = Object.values(snapshot.groups || {}).filter(
+      (gObj) => gObj && (gObj.pending_review || gObj.delivery?.status === "TECH_REJECTED")
+    );
+    const hasRunnable = Object.values(snapshot.groups || {}).some((g) => g.mutable && !g.delivery);
+    const waitingAuth = allPlanGroups.length > 0 && allPlanGroups.every((e) => !snapshot.groups?.[e.group_id]);
+    const cap = snapshot.capacity || {};
+    const budget = cap.budget || {};
+    const _friendlyFailTitle = (code) => {
+      const c = String(code || "").toUpperCase();
+      if (c === "E8_L2_QA_FAILED") return "自动验收未通过（AI 写的代码没满足测试条件，可自动返工）";
+      if (c === "E8_BUILD_SMOKE_FAILED") return "构建/语法检查未通过（可自动打回重修）";
+      if (c === "E8_SEAM_VERIFY_FAILED") return "跨模块连接检查未通过（可自动打回重修）";
+      if (c === "SUSPENDED_REQ_DEFECT") return "发现需求本身有冲突（需要你确认需求）";
+      return "自动检查未通过";
+    };
+    const _groupHumanName = (gid) => {
+      const gObj = snapshot.groups?.[gid];
+      const firstTitle = gObj ? Object.values(gObj.items || {}).find((it) => it && it.title)?.title : "";
+      return firstTitle || gid;
+    };
+    const pkgRowsTop = Array.isArray(snapshot.integration?.packages) ? snapshot.integration.packages : [];
+    const rejectedPkgsTop = pkgRowsTop.filter((p) => p && (p.status === "REJECTED" || p.status === "SUSPENDED_REQ_DEFECT"));
+    const urgentAlertTopHtml = rejectedPkgsTop.length
+      ? `<div style="margin:0 0 10px;padding:12px 15px;border-radius:10px;border:1px solid rgba(207,160,88,0.62);background:rgba(207,160,88,0.1);color:#f2e6cf;" role="alert">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div style="flex:1;min-width:240px;">
+              <strong style="font-size:13.5px;color:var(--gold-bright);">↻ 有 ${rejectedPkgsTop.length} 项自动检查未通过（不需要你人工看代码）</strong>
+              ${rejectedPkgsTop.map((p) => {
+                const humanName = _groupHumanName(p.group_id);
+                const reasonZh = _friendlyFailTitle(p.failure?.code || p.status);
+                const rawDetail = String(p.failure?.detail || "").trim();
+                const findingCount = Array.isArray(p.failure?.evidence?.findings) ? p.failure.evidence.findings.length : 0;
+                return `<div style="margin-top:6px;font-size:12.5px;line-height:1.45;">
+                  <strong>${esc(humanName)}</strong> — ${esc(reasonZh)}${findingCount ? `（共 ${findingCount} 条机器意见）` : ""}
+                  ${rawDetail ? `<details style="margin-top:4px;font-size:11.5px;color:var(--text-muted);">
+                    <summary style="cursor:pointer;">查看技术细节（仅工程排查用）</summary>
+                    <pre style="white-space:pre-wrap;max-height:160px;overflow:auto;margin:6px 0 0;padding:8px;border-radius:6px;background:rgba(0,0,0,0.28);font-size:11px;">${esc(rawDetail.slice(0, 1200))}</pre>
+                  </details>` : ""}
+                </div>`;
+              }).join("")}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              ${rejectedPkgsTop.slice(0, 2).map((p) => `<button type="button" class="primary-btn btn-xs" data-exec-action="autorunreview" data-task="${esc(p.group_id)}" ${busy ? "disabled" : ""}>↻ 自动返工重修</button>`).join("")}
+            </div>
+          </div>
+        </div>`
+      : "";
+    const aiErrorGroups = [];
+    for (const gObj of Object.values(snapshot.groups || {})) {
+      if (!gObj || gObj.delivery) continue;
+      for (const it of Object.values(gObj.items || {})) {
+        const ae = it?.last_ai_error;
+        if (ae && !it.artifact) {
+          aiErrorGroups.push({
+            groupId: gObj.group_id,
+            taskTitle: it.title || it.task_id,
+            model: ae.model || ae.details?.model || "",
+            msg: String(ae.message || ae.error_code || "模型调用失败").slice(0, 140),
+          });
+          break; // 每组只报一条摘要，不刷屏
+        }
+      }
+    }
+    const aiErrBannerHtml = aiErrorGroups.length
+      ? `<div style="margin:0 0 10px;padding:10px 14px;border-radius:10px;border:1px solid rgba(196,90,69,0.75);background:rgba(196,90,69,0.14);color:#f8d9d2;font-size:12.5px;" role="alert">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <strong style="color:#ffb4a4;">⚠ 有 ${aiErrorGroups.length} 个组因模型调用失败卡住了：</strong>
+              ${aiErrorGroups.slice(0, 3).map((e) => `<div style="margin-top:4px;"><strong>${esc(e.taskTitle)}</strong> — ${esc(e.msg)}${e.model ? `（${esc(e.model)}）` : ""}</div>`).join("")}
+            </div>
+            <button type="button" class="quiet-btn btn-xs" data-exec-action="editl3roster">更换健康模型</button>
+          </div>
+        </div>`
+      : "";
+    const statusBannersHtml = [
+      snapshot.paused ? `<div class="exec-banner-warn" role="status">⏸ 编排层已暂停当前项目执行，恢复前新任务生产与交付受限。</div>` : "",
+      snapshot.authorization_revoked ? `<div class="exec-banner-alert" role="alert">⛔ 编排层已撤回执行授权，请前往第二层确认后再重新派发。</div>` : "",
+      budget.blocked ? `<div class="exec-error" role="alert">${esc(budget.reason)}</div>` : "",
+      urgentAlertTopHtml,
+      aiErrBannerHtml,
+    ].filter(Boolean).join("");
+
+    const runnableGroups = (() => {
+      const out = [];
+      const seen = new Set();
+      for (const [gid, g] of Object.entries(snapshot.groups || {})) {
+        if (!g || !g.mutable || g.pending_review) continue;
+        const delivStatus = String(g.delivery?.status || "");
+        let ok = false;
+        if (delivStatus) {
+          ok = delivStatus === "DELIVERED";
+        } else {
+          const items = Object.values(g.items || {}).filter((it) => it && typeof it === "object");
+          if (items.length > 0) {
+            ok = items.some((it) => it.can_claim || it.state === "EXECUTING")
+              || items.every((it) => it.state === "APPROVED");
+          }
+        }
+        if (ok && !seen.has(gid)) {
+          seen.add(gid);
+          out.push(g);
+        }
+      }
+      for (const entry of allPlanGroups) {
+        if (!entry || !entry.can_dispatch) continue;
+        const gid = entry.group_id;
+        if (gid && !snapshot.groups?.[gid] && !seen.has(gid)) {
+          seen.add(gid);
+          out.push(entry);
+        }
+      }
+      return out;
+    })();
+    const nextRunnable = Object.values(snapshot.groups || {}).find((g) => g && g.mutable && !g.delivery);
+    const totalTasksAll = Object.values(snapshot.groups || {}).reduce((acc, g) => acc + Object.keys(g?.items || {}).length, 0);
+    const approvedTasksAll = Object.values(snapshot.groups || {}).reduce((acc, g) => acc + Object.values(g?.items || {}).filter((it) => it && it.state === "APPROVED").length, 0);
+    const pendingTasksAll = Object.values(snapshot.groups || {}).reduce((acc, g) => acc + Object.values(g?.items || {}).filter((it) => it && it.state === "PENDING_GOD").length, 0);
+    const activeStatusLabel = activeItems.length
+      ? activeGroupIds.size > 1
+        ? `🟢 并行推进 ${activeGroupIds.size} 组（${activeItems.length} 项）：${esc(activeItems.slice(0, 2).join("、"))}`
+        : `🟢 正在做：${esc(activeItems.slice(0, 2).join("、"))}`
+      : "⚪ 当前空闲";
+    const runWaveOrNextBtn = runnableGroups.length >= 2
+      ? `<button type="button" class="primary-btn btn-xs" data-exec-action="autorun_wave" ${busy ? "disabled" : ""}>⚡ 并行推进 ${Math.min(4, runnableGroups.length)} 组（需人审项自动停）</button>`
+      : nextRunnable
+      ? (() => {
+          const hasRigid = Object.values(nextRunnable.items || {}).some((it) => it && (it.rigidity === "RIGID" || it.sampled));
+          const label = hasRigid
+            ? `▶ 运行 ${nextRunnable.group_id}（做好停在顶部等你审）`
+            : `▶ 运行 ${nextRunnable.group_id}（自动校验，无需人审）`;
+          return `<button type="button" class="primary-btn btn-xs" data-exec-action="autorunreview" data-task="${esc(nextRunnable.group_id)}" ${busy ? "disabled" : ""}>${esc(label)}</button>`;
+        })()
+      : "";
+    const fourInfoBar = IN_STUDIO
+      ? `${statusBannersHtml}`
+      : `
+      <section class="game-card" style="padding:12px 16px;margin-bottom:10px;border:1px solid rgba(212,180,117,0.34);background:linear-gradient(120deg,rgba(212,180,117,0.08),rgba(20,22,27,0.96) 55%);" aria-label="执行层极简大屏">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:220px;">
+            <div style="display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;">
+              <strong style="font-size:15px;color:var(--text);">已完成 ${mergedGrpCount} / ${totalGrpCount || 1} 组</strong>
+              <span style="font-size:12px;color:var(--gold-bright);">${pctGrp}% · 任务 ${approvedTasksAll}/${totalTasksAll}</span>
+              <span style="font-size:12px;color:var(--text-muted);">${activeStatusLabel}</span>
+              <span style="font-size:12px;color:${(pendingTasksAll || reviewNeeded.length) ? "var(--danger-text)" : "var(--ok)"};">${pendingTasksAll ? `◈ 待你审核 ${pendingTasksAll} 项` : reviewNeeded.length ? `⚠ ${reviewNeeded.length} 组待处理` : "✓ 暂无待审"}</span>
+            </div>
+            <div class="track" style="margin-top:6px;"><div class="fill fill-gold" style="width:${pctGrp}%"></div></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            ${runWaveOrNextBtn}
+            ${waitingAuth ? `<button type="button" class="primary-btn btn-xs" data-exec-action="g1">← 去编排层选栈派单</button>` : ""}
+            <button type="button" class="quiet-btn btn-xs" data-exec-action="refresh">↻ 刷新</button>
+          </div>
+        </div>
+      </section>
+      ${statusBannersHtml}
+    `;
+
+    // 收纳所有次要工程面板到单个默认折叠区，默认主界面只保留用户指定的 4 类信息
+    const advancedPanelHtml = `
+      <details class="exec-sub-panel" data-details="exec-advanced" style="margin-top:14px;">
+        <summary style="cursor:pointer;font-size:12.5px;color:var(--text-muted);">工程详情（高级 · 流水线 / 总合流台 / 角色阵容 / 实时动态）</summary>
+        <div style="margin-top:12px;display:flex;flex-direction:column;gap:12px;">
+          ${renderPipelineGraph()}
+          ${renderTotalIntegration()}
+          ${renderAiRosterPanel()}
+          ${spoolDeadLettersHtml}
+          ${renderLiveEventsCard()}
+        </div>
+      </details>`;
+
+    void syncLiveWindow(false);
 
     if (!group) {
-      board.innerHTML = `${errorBox}${topVisuals}${renderLiveEventsCard()}`;
-      for (const detail of board.querySelectorAll("details")) detail.open = openDetails.has(detail.dataset.details);
+      if (liveTopSlot) {
+        liveTopSlot.innerHTML = `${errorBox}${fourInfoBar}`;
+        board.innerHTML = "";
+      } else {
+        board.innerHTML = `${errorBox}${fourInfoBar}`;
+      }
       return;
     }
 
@@ -636,14 +1021,27 @@ const executionBoard = (() => {
 
     const groupBanners = [];
     if (group.authorization_blocker) {
-      groupBanners.push(`<div class="exec-banner-alert">授权阻断：${esc(typeof group.authorization_blocker === "string" ? group.authorization_blocker : (group.authorization_blocker.reason || JSON.stringify(group.authorization_blocker)))}</div>`);
+      const ab = group.authorization_blocker;
+      const abText = typeof ab === "string" ? ab : (ab.reason || ab.message || "当前执行组授权受阻，请展开排查详情。");
+      const abRaw = typeof ab === "object" ? `<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;">展开排查详情</summary><pre style="white-space:pre-wrap;font-size:11px;max-height:160px;overflow:auto;margin-top:4px;">${esc(JSON.stringify(ab, null, 2))}</pre></details>` : "";
+      groupBanners.push(`<div class="exec-banner-alert">授权阻断：${esc(abText)}${abRaw}</div>`);
     }
     if (group.rework_stop) {
-      groupBanners.push(`<div class="exec-banner-alert">返工已停机：${esc(typeof group.rework_stop === "string" ? group.rework_stop : (group.rework_stop.reason || JSON.stringify(group.rework_stop)))}（等待编排层重新授权派发）</div>`);
+      const rs = group.rework_stop;
+      const rsText = typeof rs === "string" ? rs : (rs.reason || rs.message || "返工已达到上限停机，等待编排层重新授权。");
+      const rsRaw = typeof rs === "object" ? `<details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;">展开排查详情</summary><pre style="white-space:pre-wrap;font-size:11px;max-height:160px;overflow:auto;margin-top:4px;">${esc(JSON.stringify(rs, null, 2))}</pre></details>` : "";
+      groupBanners.push(`<div class="exec-banner-alert">返工已停机：${esc(rsText)}（等待编排层重新授权派发）${rsRaw}</div>`);
     }
-    if (group.last_total_rejection) {
+    const groupPassed = group.delivery?.status === "MILESTONE_ACTIVE" || group.delivery?.status === "MERGED";
+    if (group.last_total_rejection && !groupPassed) {
       const rej = group.last_total_rejection;
-      groupBanners.push(`<div class="exec-banner-warn">最近总验收打回：${esc(rej.reason || JSON.stringify(rej))}${rej.rejected_by ? `（${esc(rej.rejected_by)}）` : ""}</div>`);
+      const shortRej = String(
+        rej.reason || rej.failure?.detail || rej.failure?.code || "上一版总合流校验未通过，请查看明细并返工。"
+      ).slice(0, 220);
+      groupBanners.push(`<div class="exec-banner-warn">
+        <strong>最近一次总合流未通过：</strong>${esc(shortRej)}${rej.rejected_by ? `（${esc(rej.rejected_by)}）` : ""}
+        <details style="margin-top:6px;"><summary style="cursor:pointer;font-size:11.5px;">展开原始排查记录</summary><pre style="white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto;margin-top:4px;">${esc(JSON.stringify(rej, null, 2))}</pre></details>
+      </div>`);
     }
     const baselineMismatch = Boolean(
       group.baseline_mismatch
@@ -660,52 +1058,218 @@ const executionBoard = (() => {
       </div>`);
     }
 
-    board.innerHTML = `${errorBox}${topVisuals}
-      <section class="game-card exec-section" aria-label="人工检验与产出工作台">
-        <div class="exec-section-head">
-          <div>
-            <h2>人工检验与产出工作台 · ${esc(group.group_id)}（${esc(snapshot.spec_version)}）</h2>
-            <p class="exec-note">${group.mutable ? "点击「运行生产（停在人工检验）」让 AI 跑出代码/图片/音频并停在待审核状态，逐项查看实物效果后再点「批准通过」或「退回修改」。" : (group.abandoned ? "本组已放弃。" : "本组已交付，下方可继续查看全部历史产出与检验记录。")}</p>
+    const pendingReviewItems = [];
+    for (const gObj of Object.values(snapshot.groups || {})) {
+      if (!gObj || gObj.delivery || gObj.pending_review) continue;
+      for (const it of Object.values(gObj.items || {})) {
+        if (it && it.state === "PENDING_GOD") pendingReviewItems.push({ group: gObj, item: it });
+      }
+    }
+    const inlineReviewHtml = pendingReviewItems.length
+      ? `<section class="game-card" style="padding:14px 16px;margin-bottom:12px;border:1px solid rgba(212,180,117,0.72);background:rgba(212,180,117,0.08);" aria-label="待你审核的内容">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+            <strong style="font-size:14px;color:var(--gold-bright);">◈ 待你审核（${pendingReviewItems.length} 项）— 对照清单看实物后决定通过或退回</strong>
+            <span class="exec-note">批准后合入游戏；退回后会按你的意见自动重做</span>
           </div>
-          <div class="exec-actions" style="margin:0;">
-            ${group.mutable && !group.delivery ? `${btn("autorunreview", group.group_id)}${btn("autorun", group.group_id, true)}` : ""}
-          </div>
-        </div>
-        ${groupBanners.join("")}
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            ${pendingReviewItems.map(({ group: gObj, item: it }) => {
+              const art = it.artifact;
+              const files = Array.isArray(art?.files) ? art.files : [];
+              const imgFiles = files.filter((f) => classifyFile(f) === "image");
+              const audioFiles = files.filter((f) => classifyFile(f) === "audio");
+              const htmlFiles = files.filter((f) => /\.html?$/i.test(String(f.path || "")));
+              const acList = Array.isArray(it.acceptance_criteria) ? it.acceptance_criteria : [];
+              const aiReview = (art?.checks || []).find((c) => c && c.check_id === "AI.REVIEW.v1");
+              const aiNote = aiReview ? String(aiReview.detail || aiReview.message || "").slice(0, 180) : "";
 
-        <div class="exec-inspect-bar">
-          <div class="exec-inspect-stats">
-            <span class="exec-inspect-chip ${pendingCount ? "is-alert" : ""}">待你检验 <strong>${pendingCount}</strong></span>
-            <span class="exec-inspect-chip">已产出可预览 <strong>${producedCount}</strong> / ${allItems.length}</span>
-            <span class="exec-inspect-chip is-ok">已批准通过 <strong>${approvedCount}</strong></span>
-          </div>
-          <div class="exec-inspect-filters">
-            <button type="button" class="quiet-btn btn-xs ${!pendingOnly && !producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="all">全部 (${allItems.length})</button>
-            <button type="button" class="quiet-btn btn-xs ${pendingOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="pending">◈ 仅看待你检验 (${pendingCount})</button>
-            <button type="button" class="quiet-btn btn-xs ${producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="produced">✦ 已有产出 (${producedCount})</button>
-          </div>
-        </div>
+              const acHtml = acList.length
+                ? `<div style="padding:10px 12px;border-radius:8px;background:rgba(212,180,117,0.07);border:1px solid rgba(212,180,117,0.28);margin-bottom:10px;">
+                    <div style="font-size:12px;font-weight:600;color:var(--gold-bright);margin-bottom:6px;">这次请你检查什么？（对照以下 ${acList.length} 条逐项确认）</div>
+                    <div style="display:flex;flex-direction:column;gap:5px;">
+                      ${acList.map((ac) => {
+                        const isHard = String(ac.strength || "").toUpperCase() === "HARD";
+                        return `<label style="display:flex;align-items:flex-start;gap:7px;font-size:12px;line-height:1.45;color:var(--text);cursor:pointer;">
+                          <input type="checkbox" style="margin-top:3px;" />
+                          <span><span style="display:inline-block;padding:0 5px;margin-right:5px;border-radius:4px;font-size:10.5px;background:${isHard ? "rgba(196,90,69,0.22)" : "rgba(255,255,255,0.08)"};color:${isHard ? "#ffb4a4" : "var(--text-muted)"};">${isHard ? "必看" : "建议"}</span>${esc(ac.text || ac.ac_id || "")}</span>
+                        </label>`;
+                      }).join("")}
+                    </div>
+                  </div>`
+                : `<div style="padding:8px 10px;border-radius:8px;background:rgba(255,255,255,0.04);font-size:12px;color:var(--text-muted);margin-bottom:10px;">这次请你检查：画面/声音是否清楚、是否符合游戏主题风格、有没有破图或静音错位。</div>`;
 
-        <div class="exec-disciplines">${group.progress.map(renderProgress).join("")}</div>
-        <form class="exec-tools" data-exec-filter style="margin-top:12px;">
-          <label>分工 <select name="discipline"><option value="">全部</option>${[...new Set(snapshot.plan.groups.flatMap((entry) => entry.disciplines_present || []))]
-            .map((id) => `<option value="${esc(id)}" ${id === discipline ? "selected" : ""}>${labels[id] || id}</option>`).join("")}</select></label>
-          <label>搜索 <input name="query" value="${esc(query)}" placeholder="任务编号或名称"></label>
-          <label><input name="pending" type="checkbox" ${pendingOnly ? "checked" : ""}> 仅看待检验</label>
-          <button class="quiet-btn btn-xs" type="submit">筛选</button>
-        </form>
-        <div class="exec-layout">
-          <section aria-labelledby="execution-items-title">
-            <h2 id="execution-items-title">产出实物预览与人工检验</h2>
-            ${items.map(renderItem).join("") || '<p class="exec-note">当前筛选条件下没有任务项。</p>'}
-          </section>
-          <section aria-labelledby="execution-delivery-title">
-            <h2 id="execution-delivery-title">总合流器 · 增量合入总工程</h2>
-            ${renderDelivery(group)}
-          </section>
-        </div>
-      </section>
-      ${renderLiveEventsCard()}`;
+              const allPreviewParts = [];
+              if (audioFiles.length && art) {
+                allPreviewParts.push(`<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">${audioFiles.map((f) => {
+                  const url = artifactFileUrl(gObj.group_id, it.task_id, f.path, art.version);
+                  return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#101216;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);">
+                    <span style="font-size:12px;color:var(--text);">♪ ${esc(String(f.path || "").split("/").pop())}</span>
+                    <audio controls preload="metadata" src="${esc(url)}" style="height:32px;flex:1;min-width:220px;"></audio>
+                  </div>`;
+                }).join("")}</div>`);
+              }
+              if (imgFiles.length && art) {
+                allPreviewParts.push(`<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px;margin-bottom:8px;">${imgFiles.map((f) => {
+                  const url = artifactFileUrl(gObj.group_id, it.task_id, f.path, art.version);
+                  const fname = String(f.path || "").split("/").pop();
+                  return `<a href="${esc(url)}" target="_blank" rel="noopener" style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:8px;background:#0c0d11;border:1px solid rgba(255,255,255,0.12);text-decoration:none;color:var(--text-muted);font-size:11px;">
+                    <img src="${esc(url)}" alt="${esc(fname)}" style="width:100%;height:120px;object-fit:contain;background:#08090c;border-radius:5px;display:block;" />
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(fname)}</span>
+                  </a>`;
+                }).join("")}</div>`);
+              }
+              if (htmlFiles.length && art) {
+                const hf = htmlFiles[0];
+                const url = artifactFileUrl(gObj.group_id, it.task_id, hf.path, art.version);
+                allPreviewParts.push(`<iframe src="${esc(url)}" title="${esc(it.title || it.task_id)}" sandbox="allow-scripts allow-same-origin" style="width:100%;height:340px;border:1px solid rgba(255,255,255,0.12);border-radius:8px;background:#0e1013;"></iframe>`);
+              }
+              const previewHtml = allPreviewParts.join("") || `<p class="exec-note">该任务暂无图片/音频/网页文件。</p>`;
+              const enabled = gObj.mutable && snapshot.remote_role !== "orchestrator";
+              return `<article style="padding:12px 14px;border-radius:10px;border:1px solid rgba(255,255,255,0.12);background:rgba(14,16,20,0.92);">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                  <div>
+                    <strong style="font-size:14px;color:var(--text);">${esc(it.title || it.task_id)}</strong>
+                    <span class="exec-note" style="margin-left:8px;">${esc(labels[it.discipline] || it.discipline)} · ${esc(gObj.group_id)} · 共 ${files.length} 个文件</span>
+                  </div>
+                  ${enabled ? `<div data-review-group="${esc(gObj.group_id)}" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                    <input type="text" data-feedback="${esc(it.task_id)}" value="${esc(drafts.get(it.task_id) || "")}" placeholder="退回原因（退回时必填）" style="min-width:200px;padding:5px 8px;border-radius:6px;border:1px solid rgba(255,255,255,0.16);background:#15181e;color:#f2efe8;" />
+                    <button type="button" class="primary-btn btn-xs" data-exec-action="approve" data-task="${esc(it.task_id)}">✓ 批准通过</button>
+                    <button type="button" class="quiet-btn btn-xs" data-exec-action="reject" data-task="${esc(it.task_id)}">↻ 退回重做</button>
+                  </div>` : ""}
+                </div>
+                ${acHtml}
+                ${aiNote ? `<div style="font-size:11.5px;color:var(--ok);margin-bottom:8px;">AI 预检摘要：${esc(aiNote)}${aiNote.length >= 180 ? "…" : ""}</div>` : ""}
+                ${previewHtml}
+              </article>`;
+            }).join("")}
+          </div>
+        </section>`
+      : "";
+
+    const advancedGroupPanelHtml = `
+      <details class="exec-sub-panel" data-details="exec-worktable" style="margin-top:10px;">
+        <summary style="cursor:pointer;font-size:12px;color:var(--text-muted);">详细任务清单与人工工作台（${esc(group.group_id)} · ${allItems.length} 项）</summary>
+        <section class="game-card exec-section" style="margin-top:10px;" aria-label="人工检验与产出工作台">
+          <div class="exec-section-head">
+            <div>
+              <h2>人工检验与产出工作台 · ${esc(group.group_id)}（${esc(snapshot.spec_version)}）</h2>
+              <p class="exec-note">${group.mutable ? "点击「运行生产（停在人工检验）」让 AI 跑出代码/图片/音频并停在待审核状态，逐项查看实物效果后再点「批准通过」或「退回修改」。" : (group.abandoned ? "本组已放弃。" : "本组已交付，下方可继续查看全部历史产出与检验记录。")}</p>
+            </div>
+            <div class="exec-actions" style="margin:0;">
+              ${group.mutable && !group.delivery ? `${btn("autorunreview", group.group_id)}${btn("autorun", group.group_id, true)}` : ""}
+            </div>
+          </div>
+          ${groupBanners.join("")}
+
+          <div class="exec-inspect-bar">
+            <div class="exec-inspect-stats">
+              <span class="exec-inspect-chip ${pendingCount ? "is-alert" : ""}">待你检验 <strong>${pendingCount}</strong></span>
+              <span class="exec-inspect-chip">已产出可预览 <strong>${producedCount}</strong> / ${allItems.length}</span>
+              <span class="exec-inspect-chip is-ok">已批准通过 <strong>${approvedCount}</strong></span>
+            </div>
+            <div class="exec-inspect-filters">
+              <button type="button" class="quiet-btn btn-xs ${!pendingOnly && !producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="all">全部 (${allItems.length})</button>
+              <button type="button" class="quiet-btn btn-xs ${pendingOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="pending">◈ 仅看待你检验 (${pendingCount})</button>
+              <button type="button" class="quiet-btn btn-xs ${producedOnly ? "is-active-filter" : ""}" data-exec-action="filtermode" data-task="produced">✦ 已有产出 (${producedCount})</button>
+            </div>
+          </div>
+
+          <div class="exec-disciplines">${group.progress.map(renderProgress).join("")}</div>
+          <form class="exec-tools" data-exec-filter style="margin-top:12px;">
+            <label>分工 <select name="discipline"><option value="">全部</option>${[...new Set(snapshot.plan.groups.flatMap((entry) => entry.disciplines_present || []))]
+              .map((id) => `<option value="${esc(id)}" ${id === discipline ? "selected" : ""}>${labels[id] || id}</option>`).join("")}</select></label>
+            <label>搜索 <input name="query" value="${esc(query)}" placeholder="任务编号或名称"></label>
+            <label><input name="pending" type="checkbox" ${pendingOnly ? "checked" : ""}> 仅看待检验</label>
+            <button class="quiet-btn btn-xs" type="submit">筛选</button>
+          </form>
+          <div class="exec-layout">
+            <section aria-labelledby="execution-items-title">
+              <h2 id="execution-items-title">产出实物预览与人工检验</h2>
+              ${items.map(renderItem).join("") || '<p class="exec-note">当前筛选条件下没有任务项。</p>'}
+            </section>
+            <section aria-labelledby="execution-delivery-title">
+              <h2 id="execution-delivery-title">总合流器 · 增量合入总工程</h2>
+              ${renderDelivery(group)}
+            </section>
+          </div>
+        </section>
+      </details>`;
+
+    const mediaTaskGroups = [];
+    for (const gObj of Object.values(snapshot.groups || {})) {
+      for (const it of Object.values(gObj?.items || {})) {
+        const art = it?.artifact;
+        if (!art || !Array.isArray(art.files)) continue;
+        const imgs = art.files.filter((f) => classifyFile(f) === "image");
+        const auds = art.files.filter((f) => classifyFile(f) === "audio");
+        if (imgs.length || auds.length) {
+          mediaTaskGroups.push({
+            groupId: gObj.group_id,
+            taskId: it.task_id,
+            title: it.title || it.task_id,
+            discipline: it.discipline,
+            state: it.state,
+            version: art.version,
+            imgs,
+            auds,
+            acList: Array.isArray(it.acceptance_criteria) ? it.acceptance_criteria : [],
+          });
+        }
+      }
+    }
+    const totalImgCount = mediaTaskGroups.reduce((s, m) => s + m.imgs.length, 0);
+    const totalAudCount = mediaTaskGroups.reduce((s, m) => s + m.auds.length, 0);
+    const mediaGalleryHtml = mediaTaskGroups.length
+      ? `<section class="game-card" style="padding:12px 14px;margin-top:10px;" aria-label="美术与音频实物直览">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
+            <strong style="font-size:13px;color:var(--text);">🎨 已产出美术与音频（图 ${totalImgCount} · 音 ${totalAudCount}）</strong>
+            <span class="exec-note">当前美术由文本 LLM 手写 SVG 几何图元生成（非生图模型）；点图可放大</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            ${mediaTaskGroups.map((m) => `
+              <div style="padding:10px 12px;border-radius:9px;background:rgba(255,255,255,0.025);border:1px solid rgba(255,255,255,0.08);">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                  <div>
+                    <strong style="font-size:12.5px;color:var(--text);">${esc(m.title)}</strong>
+                    <span class="exec-note" style="margin-left:8px;">${esc(labels[m.discipline] || m.discipline)} · ${esc(m.state === "APPROVED" ? "已通过" : m.state === "PENDING_GOD" ? "待你审核" : m.state)}</span>
+                  </div>
+                  ${m.acList.length ? `<details style="font-size:11.5px;color:var(--gold-bright);">
+                    <summary style="cursor:pointer;">查看这份产出的检验标准（${m.acList.length} 条）</summary>
+                    <ul style="margin:6px 0 0 18px;padding:0;color:var(--text-sub);line-height:1.5;max-width:720px;">
+                      ${m.acList.map((ac) => `<li><strong>${String(ac.strength || "").toUpperCase() === "HARD" ? "[必看]" : "[建议]"}</strong> ${esc(ac.text || "")}</li>`).join("")}
+                    </ul>
+                  </details>` : ""}
+                </div>
+                ${m.auds.length ? `<div style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;">
+                  ${m.auds.map((f) => {
+                    const url = artifactFileUrl(m.groupId, m.taskId, f.path, m.version);
+                    return `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#101216;padding:6px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);">
+                      <span style="font-size:12px;color:var(--text);">♪ ${esc(String(f.path || "").split("/").pop())}</span>
+                      <audio controls preload="metadata" src="${esc(url)}" style="height:30px;flex:1;min-width:200px;"></audio>
+                    </div>`;
+                  }).join("")}
+                </div>` : ""}
+                ${m.imgs.length ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px;">
+                  ${m.imgs.map((f) => {
+                    const url = artifactFileUrl(m.groupId, m.taskId, f.path, m.version);
+                    const fname = String(f.path || "").split("/").pop();
+                    return `<a href="${esc(url)}" target="_blank" rel="noopener" title="${esc(fname)}" style="display:flex;flex-direction:column;gap:4px;padding:6px;border-radius:8px;background:#101216;border:1px solid rgba(255,255,255,0.1);text-decoration:none;color:var(--text-muted);font-size:11px;">
+                      <img src="${esc(url)}" alt="${esc(fname)}" loading="lazy" style="width:100%;height:84px;object-fit:contain;background:#0b0c0f;border-radius:5px;display:block;" />
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(fname)}</span>
+                    </a>`;
+                  }).join("")}
+                </div>` : ""}
+              </div>
+            `).join("")}
+          </div>
+        </section>`
+      : "";
+
+    if (liveTopSlot) {
+      liveTopSlot.innerHTML = `${errorBox}${fourInfoBar}${inlineReviewHtml}`;
+      board.innerHTML = `${mediaGalleryHtml}`;
+    } else {
+      board.innerHTML = `${errorBox}${fourInfoBar}${inlineReviewHtml}${mediaGalleryHtml}`;
+    }
 
     for (const detail of board.querySelectorAll("details")) {
       detail.open = detail.dataset.details === "resolve" || openDetails.has(detail.dataset.details);
@@ -903,7 +1467,7 @@ const executionBoard = (() => {
     return `<div class="exec-preview-grid">${cards}</div>`;
   }
 
-  if (status && globalThis.location?.pathname.startsWith("/execution/")) {
+  if (false && status && globalThis.location?.pathname.startsWith("/execution/")) {
     const play = document.createElement("button");
     play.className = "quiet-btn";
     play.textContent = "试玩窗";
@@ -1213,24 +1777,40 @@ const executionBoard = (() => {
         </div>`
       : "";
     const pkgRows = Array.isArray(integ.packages) ? integ.packages : [];
+    const rejectedPkgs = pkgRows.filter((p) => p && (p.status === "REJECTED" || p.status === "SUSPENDED_REQ_DEFECT"));
+    const urgentAlertHtml = rejectedPkgs.length
+      ? `<div style="margin:10px 0 12px;padding:14px 16px;border-radius:12px;border:1px solid rgba(196,90,69,0.85);background:rgba(196,90,69,0.16);color:#f8d9d2;" role="alert">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:14px;color:#ffb4a4;">⚠ 执行已暂停：${rejectedPkgs.length} 个任务包被总合流退回</strong>
+              ${rejectedPkgs.map((p) => `<div style="margin-top:6px;font-size:12.5px;line-height:1.45;">
+                <code>${esc(p.group_id)}</code> · <strong>${esc(p.failure?.code || TOTAL_PACKAGE_LABELS[p.status] || p.status)}</strong>：${esc(String(p.failure?.detail || "构建或检查未通过，点击右侧按钮直接定位返工。").slice(0, 260))}
+              </div>`).join("")}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              ${rejectedPkgs.slice(0, 2).map((p) => `<button type="button" class="primary-btn btn-xs" data-exec-action="select" data-task="${esc(p.group_id)}">↻ 打开 ${esc(p.group_id)} 返工修复</button>`).join("")}
+            </div>
+          </div>
+        </div>`
+      : "";
     const pkgTableHtml = pkgRows.length
       ? `<details class="exec-sub-panel" data-details="total-pkgs" ${pkgRows.some((p) => p.status === "DIRTY" || p.status === "REJECTED") ? "open" : ""}>
-          <summary>总合流各组包状态（${pkgRows.length} 组${pkgRows.some((p) => p.status === "DIRTY") ? " · 含 DIRTY 待复验" : ""}）</summary>
+          <summary>总合流各组包状态（${pkgRows.length} 组${pkgRows.some((p) => p.status === "DIRTY") ? " · 含 DIRTY 待复验" : ""}${rejectedPkgs.length ? ` · 含 ${rejectedPkgs.length} 组已退回` : ""}）</summary>
           <table class="exec-pkg-table"><thead><tr><th>执行组</th><th>状态</th><th>修订</th><th>操作</th></tr></thead><tbody>
             ${pkgRows.map((p) => `<tr>
-              <td><code>${esc(p.group_id)}</code></td>
+              <td><code>${esc(p.group_id)}</code>${p.failure?.detail ? `<div class="exec-note" style="color:#f0b3a6;margin-top:2px;">${esc(String(p.failure.detail).slice(0, 140))}</div>` : ""}</td>
               <td>${esc(TOTAL_PACKAGE_LABELS[p.status] || p.status)}${p.promotion_pending ? "（待批快进）" : ""}</td>
               <td>r${esc(p.merge_revision ?? 0)}</td>
               <td>${p.status === "DIRTY" && snap.remote_role !== "orchestrator"
                 ? `<button type="button" class="primary-btn btn-xs" data-exec-action="dirty_reverify" data-task="${esc(p.group_id)}">复验清脏</button>`
-                : `<button type="button" class="quiet-btn btn-xs" data-exec-action="select" data-task="${esc(p.group_id)}">查看</button>`}</td>
+                : `<button type="button" class="${p.status === "REJECTED" ? "primary-btn" : "quiet-btn"} btn-xs" data-exec-action="select" data-task="${esc(p.group_id)}">${p.status === "REJECTED" ? "去返工" : "查看"}</button>`}</td>
             </tr>`).join("")}
           </tbody></table>
         </details>`
       : "";
-    const summariesHtml = (completion || qaHtml || finHtml || blockersHtml || seamHtml || pkgTableHtml)
+    const summariesHtml = `${urgentAlertHtml}${(completion || qaHtml || finHtml || blockersHtml || seamHtml || pkgTableHtml)
       ? `<div class="exec-total-summary-list">${completion}${qaHtml}${finHtml}${blockersHtml}</div>${seamHtml}${pkgTableHtml}`
-      : "";
+      : ""}`;
     const field = (name) => `total:${name}`;
     const input = (name, label, placeholder) =>
       `<label class="exec-feedback">${label}<input type="text" data-review-field="${field(name)}" value="${esc(drafts.get(field(name)) || "")}" placeholder="${esc(placeholder)}" maxlength="500"></label>`;
@@ -1367,8 +1947,8 @@ const executionBoard = (() => {
     const baselineNeedsConfirm = action === "resolve" && Boolean(
       group.baseline_mismatch || (group.baseline && snapshot.baseline && JSON.stringify(group.baseline) !== JSON.stringify(snapshot.baseline))
     );
-    return `<details class="exec-review" data-details="${action}">
-      <summary>${pending ? "等待人工确认（裁决打回）" : actionLabels[action]}</summary>
+    return `<details class="exec-review" data-details="${action}" ${pending ? "open" : ""}>
+      <summary>${pending ? "⚠ 等待人工确认（裁决打回并返工）" : actionLabels[action]}</summary>
       ${pending ? `<p class="exec-note">${esc(pending.reason)}</p>` : ""}
       <label>涉及范围<select name="target" data-review-field="${esc(field("target"))}">
         ${option("target", "", "待定位")}
@@ -1821,9 +2401,14 @@ const executionBoard = (() => {
     pendingOnly = fields.has("pending");
     render();
   });
-  board.addEventListener("click", (event) => {
+  board.addEventListener("click", handleBoardClick);
+  function handleBoardClick(event) {
     const button = event.target.closest("[data-exec-action]");
     if (!button) return;
+    const revGroupEl = button.closest("[data-review-group]");
+    if (revGroupEl?.dataset?.reviewGroup) {
+      selectedGroupId = revGroupEl.dataset.reviewGroup;
+    }
     const action = button.dataset.execAction;
     if (action === "openexecution") {
       notifyStudio("studio:switch-layer", { layer: "execution", project_id: selection.project });
@@ -1859,14 +2444,17 @@ const executionBoard = (() => {
       pendingOnly = mode === "pending";
       producedOnly = mode === "produced";
       render();
-    } else if (action === "autorun" || action === "autorunreview" || action === "autorun_chain") {
+    } else if (action === "autorun" || action === "autorunreview" || action === "autorun_chain" || action === "autorun_wave") {
       if (busy || !selection) return;
       const currentSel = selection;
       const isChain = action === "autorun_chain";
-      const approvePending = isChain ? chainApprovePending : action === "autorun";
+      const isWave = action === "autorun_wave";
+      const approvePending = isWave ? false : (isChain ? chainApprovePending : action === "autorun");
       busy = true;
       error = "";
-      notice = isChain
+      notice = isWave
+        ? "正在启动多组并行推进波次（工程/代码自动校验，画面与音频停在人工审核）…"
+        : isChain
         ? `正在执行 R-01 跨组链式自动推进（上限 ${chainMaxGroups} 组 / ${chainMaxDurationSec}s）…`
         : approvePending
         ? "正在自动执行当前产出组（通过全部校验并提交总合流器）…"
@@ -1877,7 +2465,9 @@ const executionBoard = (() => {
           return ticket;
         }
         const jobId = ticket.job_id;
-        notice = isChain
+        notice = isWave
+          ? `已提交并行推进波次（${jobId.slice(0, 8)}），多组正在后台同步推进…`
+          : isChain
           ? `已提交 R-01 链式自动推进任务（${jobId.slice(0, 8)}），正在后台跨组执行…`
           : approvePending
           ? `已提交自动执行任务（${jobId.slice(0, 8)}），正在后台推进生产与校验…`
@@ -1908,8 +2498,19 @@ const executionBoard = (() => {
         }
         throw new Error("等待后台执行任务超时，请刷新页面查看最新进度。");
       };
-      const reqUrl = isChain ? `${currentSel.url}/autorun_chain` : `${currentSel.url}/autorun`;
-      const reqBody = isChain
+      const reqUrl = isWave
+        ? `${currentSel.url}/autorun_wave`
+        : isChain
+        ? `${currentSel.url}/autorun_chain`
+        : `${currentSel.url}/autorun`;
+      const reqBody = isWave
+        ? {
+            max_parallel_groups: 4,
+            approve_pending: false,
+            max_workers_per_group: autorunMaxWorkers,
+            reset_retries: autorunResetRetries,
+          }
+        : isChain
         ? {
             max_groups: chainMaxGroups,
             max_duration_sec: chainMaxDurationSec,
@@ -1937,7 +2538,17 @@ const executionBoard = (() => {
           const stopMsg = res.stopped_reason || "";
           const stepCount = (res.steps || []).length;
 
-          if (isChain) {
+          if (isWave) {
+            const delivG = Array.isArray(res.delivered_groups) ? res.delivered_groups : [];
+            const pendG = Array.isArray(res.pending_review_groups) ? res.pending_review_groups : [];
+            const failG = Array.isArray(res.failed_groups) ? res.failed_groups : [];
+            const parts = [];
+            if (delivG.length) parts.push(`已交付 ${delivG.length} 组`);
+            if (pendG.length) parts.push(`${pendG.length} 组停在待你审核`);
+            if (failG.length) parts.push(`${failG.length} 组需处理`);
+            notice = `并行波次结束：${parts.length ? parts.join(" · ") : "本轮无新推进"}`;
+            if (errSummary) error = errSummary;
+          } else if (isChain) {
             const doneG = Array.isArray(res.groups_completed) ? res.groups_completed : [];
             notice = `R-01 链式推进结束：完成 ${doneG.length} 组${doneG.length ? `（${doneG.join("、")}）` : ""}${stopMsg ? ` · 停止原因：${stopMsg}` : ""}`;
             if (errSummary) error = errSummary;
@@ -1994,7 +2605,7 @@ const executionBoard = (() => {
     } else {
       void apply(action, button.dataset.task);
     }
-  });
+  }
   if (typeof globalThis !== "undefined") {
     globalThis.__executionUiTruth__ = {
       normalizeVerificationResult,

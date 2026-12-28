@@ -53,7 +53,19 @@ const WORKER_MODE_ZH = (mode) => {
 };
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
+const _urlParams = new URLSearchParams(window.location.search || "");
+const _preferredProject = (_urlParams.get("project") || "").trim();
+const _embedMode = _urlParams.get("embed") === "1";
+if (_embedMode && document.body) {
+  document.documentElement.classList.add("is-embed");
+  const mainEl = document.querySelector("main");
+  if (mainEl) mainEl.style.padding = "10px 12px 18px";
+  const hdr = document.querySelector("header.screen-header");
+  if (hdr) hdr.style.padding = "10px 14px";
+}
+
 let req = 0;
+let _appliedPreferred = false;
 async function refresh() {
   const id = ++req;
   try {
@@ -75,7 +87,12 @@ async function refresh() {
         return opt;
       })
     );
-    if (projects.includes(cur)) $("screen-project").value = cur;
+    if (!_appliedPreferred && _preferredProject && projects.includes(_preferredProject)) {
+      $("screen-project").value = _preferredProject;
+      _appliedPreferred = true;
+    } else if (projects.includes(cur)) {
+      $("screen-project").value = cur;
+    }
     const target = $("screen-project").value;
     if (!target) {
       $("screen-status").textContent = "当前没有已加载的项目。";
@@ -121,8 +138,8 @@ async function refresh() {
       const merged = Number(counts.merged || 0);
       const expTotal = Number(integ.expected_total || 0);
       const expMerged = Number(integ.expected_merged || 0);
-      const inFlight = TCOUNT.reduce((s, [k]) => s + (k === "superseded" ? 0 : Number(counts[k] || 0)), 0);
-      const pct = expTotal ? Math.min(100, Math.round((expMerged / expTotal) * 100)) : inFlight ? Math.round((merged / inFlight) * 100) : 0;
+      const taskPct = items.length ? Math.round((approved.length / items.length) * 100) : 0;
+      const pct = expTotal ? Math.min(100, Math.round((expMerged / expTotal) * 100)) : taskPct;
       const qa = integ.qa_final;
       const seamList = Array.isArray(integ.seam_receipts) ? integ.seam_receipts : [];
       const seamPass = seamList.filter((r) => String(r.status || "").toUpperCase() === "PASS").length;
@@ -138,7 +155,7 @@ async function refresh() {
         ? "未裁定 (NO_VERDICT)"
         : qa?.passed ? "通过" : "未通过";
       integEl.innerHTML =
-        `<h2><span>总工程进度 · ${esc(TSTATE[integ.state] || integ.state || "—")}</span><small>${expTotal ? `${expMerged} / ${expTotal} 组已合流` : `已合流 ${merged} 包`} · ${pct}%</small></h2>`
+        `<h2><span>总工程进度 · ${esc(TSTATE[integ.state] || integ.state || "—")}</span><small>${expTotal ? `${expMerged} / ${expTotal} 组已合流` : `已完成 ${approved.length} / ${items.length} 任务（已合流 ${merged} 组）`} · ${pct}%</small></h2>`
         + `<div class="bar is-ok"><i style="width:${pct}%"></i></div>`
         + `<div class="chips">${TCOUNT.map(([k, l]) => `<span class="chip ${k === "merged" && counts[k] ? "done" : ["rejected", "suspended_req_defect", "dirty"].includes(k) && counts[k] ? "pend" : ""}">${l} ${Number(counts[k] || 0)}</span>`).join("")}${seamList.length ? `<span class="chip ${seamFail ? "pend" : "done"}">接缝回执 ${seamPass}/${seamList.length}${seamFail ? `（失败 ${seamFail}）` : ""}</span>` : ""}</div>`
         + (qa ? `<div class="sub" style="margin-top:10px">终检（QA-FINAL）：${esc(qaVerdictText)} · ${esc(qaModeText)}${qa.stale ? " · 已过期" : ""}</div>` : "");
@@ -153,8 +170,9 @@ async function refresh() {
       return `<section class="screen-card"><h2><span>${esc(GNAME(g.group_id))}</span><small>${esc(g.group_id)}</small></h2><div class="sub">${GSTATE[g.status] || g.status}${g.depends_on?.length ? " · 前置 " + esc(g.depends_on.join("、")) : ""} · 已通过 ${done}/${g.items.length} (${pct}%)</div><div class="bar ${pct === 100 ? "is-ok" : ""}"><i style="width:${pct}%"></i></div><div class="chips">${chips}</div></section>`;
     }).join("");
 
-    $("events").innerHTML = (snap.events || []).length
-      ? snap.events.map((e) => `<div class="ev"><div><span class="ev-seq">#${e.seq ?? ""}</span><span>${esc(EVENT[e.type] || e.type || "")}</span>${e.task_id ? ` <span class="row-meta" style="display:inline;margin-left:6px">${esc(e.task_id)}</span>` : ""}</div><span class="ev-group">${esc(GNAME(e.group_id || ""))}</span></div>`).join("")
+    const meaningfulEvents = (snap.events || []).filter((e) => e && e.type !== "exec_status");
+    $("events").innerHTML = meaningfulEvents.length
+      ? meaningfulEvents.map((e) => `<div class="ev"><div><span class="ev-seq">#${e.seq ?? ""}</span><span>${esc(EVENT[e.type] || e.type || "")}</span>${e.task_id ? ` <span class="row-meta" style="display:inline;margin-left:6px">${esc(e.task_id)}</span>` : ""}</div><span class="ev-group">${esc(GNAME(e.group_id || ""))}</span></div>`).join("")
       : '<div class="empty">暂无动态</div>';
     $("screen-status").textContent = "";
   } catch (e) {

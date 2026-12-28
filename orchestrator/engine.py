@@ -30,8 +30,10 @@ from copy import deepcopy
 from functools import wraps
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 import threading
 import traceback
@@ -67,6 +69,7 @@ from se_contracts.integration import (
     INTEGRATION_OWNER_ORCHESTRATOR,
 )
 from se_contracts.level1 import run_level1_checks
+from se_contracts.model_pool import is_banned_model
 from se_contracts.protocol import IntegrationError, build_control_event_payload
 from se_contracts.scenario_runner import (
     author_scenarios_for_sys,
@@ -255,6 +258,7 @@ class OrchestratorEngine(
         # v6.1: per-project architecture backfill/planning status (display-only legacy
         # backfill never touches execution state).  Guarded by self._lock.
         self._arch_runs: Dict[str, Dict[str, Any]] = {}
+        self._target_dev_hours: Dict[str, Optional[float]] = {}
 
     def _init_channel(self, state_root: Path) -> ExecutionChannel:
         remote_cfg = self.config.get("execution_remote")
@@ -389,10 +393,215 @@ class OrchestratorEngine(
                 "qa_final": conv_state.get("qa_final"),
                 "l3_integration": conv_state.get("l3_integration"),
                 "l3_completion": conv_state.get("l3_completion"),
+                "prestart_readiness": self.get_prestart_readiness(sess),
+                "target_dev_hours": self._get_target_dev_hours_locked(sess, conv_state),
             }
 
     def is_mock_mode(self) -> bool:
         return bool(self.qa_registry.force_mock or self.qa_registry.get_qa_spec().get("mode") == "mock")
+
+    @staticmethod
+    def _coerce_dev_hours(raw: Any) -> Optional[float]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(val) or val < 1.0 or val > 2000.0:
+            return None
+        return val
+
+    @classmethod
+    def _extract_target_dev_hours_from_bundle(cls, bundle: Optional[HandoffBundle]) -> Optional[float]:
+        """Extract project target_dev_hours (1..2000) from a HandoffBundle if declared."""
+        if bundle is None:
+            return None
+        sys_req = getattr(bundle, "system_requirements", None)
+        gc = getattr(sys_req, "global_constraints", None) if sys_req is not None else None
+        if isinstance(gc, dict):
+            val = cls._coerce_dev_hours(gc.get("target_dev_hours"))
+            if val is not None:
+                return val
+        gdd_idx = getattr(bundle, "gdd_index", None)
+        if gdd_idx is not None:
+            pacing = getattr(gdd_idx, "pacing_summary", None)
+            if not isinstance(pacing, dict):
+                extras = getattr(gdd_idx, "model_extra", None)
+                if isinstance(extras, dict):
+                    pacing = extras.get("pacing_summary")
+                    val = cls._coerce_dev_hours(extras.get("target_dev_hours"))
+                    if val is not None:
+                        return val
+            if isinstance(pacing, dict):
+                val = cls._coerce_dev_hours(pacing.get("target_dev_hours"))
+                if val is not None:
+                    return val
+        md = str(getattr(bundle, "master_gdd_markdown", "") or "")
+        if md:
+            for pat in (
+                r"\*\*规定工期\*\*[：:]\s*`?(\d+(?:\.\d+)?)\s*(?:小时|h\b)",
+                r"(?:项目规定时间|规定工期)[：:\s]*`?(\d+(?:\.\d+)?)\s*(?:小时|h\b)",
+            ):
+                m = re.search(pat, md, flags=re.IGNORECASE)
+                if m:
+                    val = cls._coerce_dev_hours(m.group(1))
+                    if val is not None:
+                        return val
+        return None
+
+    def _get_target_dev_hours_locked(
+        self, session: SessionState, state: Optional[Dict[str, Any]] = None
+    ) -> Optional[float]:
+        pid = session.project_id
+        if pid in self._target_dev_hours:
+            return self._target_dev_hours[pid]
+        if isinstance(state, dict) and "target_dev_hours" in state:
+            val = self._coerce_dev_hours(state.get("target_dev_hours"))
+            self._target_dev_hours[pid] = val
+            return val
+        try:
+            bundle = self._get_bundle(session)
+        except Exception:
+            bundle = None
+        val = self._extract_target_dev_hours_from_bundle(bundle)
+        self._target_dev_hours[pid] = val
+        return val
+
+    def get_target_dev_hours(self, project_id: str) -> Optional[float]:
+        with self._lock:
+            session = self._load_session(project_id)
+            try:
+                state = self._load_e1_e8_state(session)
+            except Exception:
+                state = None
+            return self._get_target_dev_hours_locked(session, state)
+
+    def _check_tech_stack_selected(self, session: SessionState) -> Tuple[bool, str, Optional[str]]:
+        tp = getattr(session, "tech_profile", None)
+        engine_plugin_id = str(getattr(tp, "engine_plugin_id", "") or "").strip() or None
+        if session.project_state == ProjectState.AWAITING_TECH_CONFIRM or not engine_plugin_id:
+            return (
+                False,
+                "尚未选定游戏引擎技术栈（HTML5 Web / Godot 4），请先确认技术栈后再开始制作。",
+                engine_plugin_id,
+            )
+        return (True, "", engine_plugin_id)
+
+    def _check_live_model_readiness(self) -> Tuple[bool, str]:
+        """Verify live-mode AI model slots are configured and not banned.
+
+        Always returns ``(True, "")`` in mock/offline mode so mock unit tests are unaffected.
+        """
+        if (
+            self.is_mock_mode()
+            or getattr(self, "force_mock", False)
+            or bool((self.config.get("test_mode") or {}).get("all_workers_mock"))
+        ):
+            return (True, "")
+        try:
+            qa_spec = self.qa_registry.get_qa_spec()
+        except Exception:
+            qa_spec = {}
+        qa_mode = str(qa_spec.get("mode") or "").lower()
+        qa_model = str(qa_spec.get("model") or "").strip()
+        if not qa_model or qa_mode == "mock" or qa_model.lower().startswith("mock"):
+            return (False, "尚未配置可用的 AI 模型，请先在「模型中心」完成模型配置与连通性测通后再开始。")
+        if is_banned_model(qa_model):
+            return (False, f"当前模型「{qa_model}」已被禁用，请先在「模型中心」更换其他可用模型后再开始。")
+        try:
+            arch_spec = self.arch_registry.get_arch_spec()
+        except Exception:
+            arch_spec = {}
+        if str(arch_spec.get("effective_mode") or "").lower() == "api":
+            arch_model = str(arch_spec.get("model") or "").strip()
+            if not arch_model or arch_model.lower().startswith("mock"):
+                return (False, "尚未配置可用的 AI 模型，请先在「模型中心」完成模型配置与连通性测通后再开始。")
+            if is_banned_model(arch_model):
+                return (False, f"当前架构师模型「{arch_model}」已被禁用，请先在「模型中心」更换其他可用模型后再开始。")
+        return (True, "")
+
+    def get_prestart_readiness(self, session: SessionState) -> Dict[str, Any]:
+        engine_selected, engine_reason, engine_plugin_id = self._check_tech_stack_selected(session)
+        model_configured, model_reason = self._check_live_model_readiness()
+        blocking_reasons: List[str] = []
+        if not engine_selected and engine_reason:
+            blocking_reasons.append(engine_reason)
+        if not model_configured and model_reason:
+            blocking_reasons.append(model_reason)
+        return {
+            "ready": bool(engine_selected and model_configured),
+            "engine_selected": engine_selected,
+            "engine_plugin_id": engine_plugin_id,
+            "model_configured": model_configured,
+            "mock_mode": self.is_mock_mode(),
+            "blocking_reasons": blocking_reasons,
+        }
+
+    def get_session_snapshot(self, project_id: str) -> Dict[str, Any]:
+        with self._lock:
+            session = self._load_session(project_id)
+            try:
+                state = self._load_e1_e8_state(session)
+            except Exception:
+                state = None
+            return {
+                "session": session.model_dump(mode="json"),
+                "prestart_readiness": self.get_prestart_readiness(session),
+                "target_dev_hours": self._get_target_dev_hours_locked(session, state),
+                "mock_mode": self.is_mock_mode(),
+            }
+
+    def load_project(
+        self,
+        handoff_dir: Path,
+        *,
+        force_new_project: bool = False,
+        auxiliary_mode: Optional[str] = None,
+        strict_auxiliary: Optional[bool] = None,
+        engine_plugin_id: Optional[str] = None,
+    ) -> Tuple[SessionState, str]:
+        sess, load_mode = super().load_project(
+            handoff_dir,
+            force_new_project=force_new_project,
+            auxiliary_mode=auxiliary_mode,
+            strict_auxiliary=strict_auxiliary,
+            engine_plugin_id=engine_plugin_id,
+        )
+        with self._lock:
+            try:
+                bundle = self._get_bundle(sess)
+            except Exception:
+                bundle = None
+            hours = self._extract_target_dev_hours_from_bundle(bundle)
+            self._target_dev_hours[sess.project_id] = hours
+            if hours is not None:
+                try:
+                    state = self._load_e1_e8_state(sess, bundle)
+                    if state.get("target_dev_hours") != hours:
+                        state["target_dev_hours"] = hours
+                        self._save_e1_e8_state(sess.project_id, state)
+                except Exception:
+                    pass
+        return sess, load_mode
+
+    def _assert_prestart_ready_locked(self, session: SessionState) -> None:
+        engine_selected, engine_reason, _engine_plugin_id = self._check_tech_stack_selected(session)
+        if not engine_selected:
+            raise OrchestratorError("ERR_ENGINE_NOT_SELECTED", engine_reason)
+        model_configured, model_reason = self._check_live_model_readiness()
+        if not model_configured:
+            raise OrchestratorError("ERR_MODEL_NOT_CONFIGURED", model_reason)
+
+    def dispatch_ready_groups(self, project_id: str, *, group_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock:
+            session = self._load_session(project_id)
+            self._assert_prestart_ready_locked(session)
+        return super().dispatch_ready_groups(project_id, group_id=group_id)
+
+    def prepare_scenarios(self, project_id: str) -> Dict[str, Any]:
+        """Prepare G2 acceptance scenarios after enforcing mandatory pre-start gates."""
+        return self.dispatch_ready_groups(project_id)
 
     def _require_legacy_integration_owner(self, operation: str, group_id: Optional[str] = None) -> None:
         """owner=execution 时旧 E8 接收/生效/QA-FINAL 路径结构化禁用（不删代码）。
@@ -654,6 +863,8 @@ class OrchestratorEngine(
                 "seam_receipts": merged_sr,
                 "seam_diagnoses": seam_diags,
                 "architecture": architecture_view,
+                "prestart_readiness": self.get_prestart_readiness(session),
+                "target_dev_hours": self._get_target_dev_hours_locked(session, state),
                 "descoping": {
                     "summary": desc_state.get("summary"),
                     "pending_count": len(pending_desc),

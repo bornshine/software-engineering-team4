@@ -353,6 +353,96 @@ class DeliberationEngine:
     def sync_model_pool_gateway(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         return self.refresh_model_pool(payload)
 
+    def probe_model_pool(self, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """批量实测模型池内模型连通性，并将结果持久化到 _model_pool.json。"""
+        from concurrent.futures import ThreadPoolExecutor
+        from datetime import datetime, timezone
+
+        body = payload or {}
+        req_ids = body.get("model_ids") if isinstance(body.get("model_ids"), list) else None
+        only_enabled = bool(body.get("only_enabled", True))
+        disable_failed = bool(body.get("disable_failed", False))
+        try:
+            api_timeout = max(5, min(60, int(body.get("api_timeout_sec") or 20)))
+        except (TypeError, ValueError):
+            api_timeout = 20
+        try:
+            cli_timeout = max(10, min(90, int(body.get("cli_timeout_sec") or 45)))
+        except (TypeError, ValueError):
+            cli_timeout = 45
+
+        with self._lock:
+            id_filter = {str(x).strip() for x in req_ids if str(x).strip()} if req_ids else None
+            targets = []
+            for m in self.model_pool.models:
+                if (m.get("modality") or "chat") != "chat" or m.get("adapter") == "mock":
+                    continue
+                if id_filter is not None:
+                    if m.get("id") not in id_filter:
+                        continue
+                elif only_enabled and not m.get("enabled"):
+                    continue
+                targets.append(dict(m))
+
+        def _probe_one(m: Dict[str, Any]) -> Dict[str, Any]:
+            is_cli = m.get("adapter") == "cli"
+            res = self.test_agent_connection({
+                "adapter": m.get("adapter"),
+                "provider": m.get("provider"),
+                "runtime": m.get("runtime"),
+                "model": m.get("model") or ("default" if is_cli else ""),
+                "api_base": m.get("api_base") or "",
+                "api_key_env": m.get("api_key_env") or "",
+                **({"api_key": m["api_key"]} if m.get("api_key") else {}),
+                "timeout_sec": cli_timeout if is_cli else api_timeout,
+            })
+            return {
+                "id": m["id"],
+                "ok": bool(res.get("ok")),
+                "latency_sec": round(float(res.get("latency_sec") or 0.0), 3),
+                "error_message": str(res.get("error_message") or "").strip()[:240],
+            }
+
+        results: List[Dict[str, Any]] = []
+        if targets:
+            with ThreadPoolExecutor(max_workers=min(6, len(targets))) as ex:
+                results = list(ex.map(_probe_one, targets))
+
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        by_id = {r["id"]: r for r in results}
+        ok_cnt = 0
+        fail_cnt = 0
+        disabled_cnt = 0
+        with self._lock:
+            for m in self.model_pool.models:
+                r = by_id.get(m.get("id"))
+                if r is None:
+                    continue
+                if r["ok"]:
+                    m["probe_status"] = "ok"
+                    m["probe_error"] = ""
+                    ok_cnt += 1
+                else:
+                    m["probe_status"] = "fail"
+                    m["probe_error"] = r["error_message"]
+                    fail_cnt += 1
+                    if disable_failed and m.get("enabled"):
+                        m["enabled"] = False
+                        disabled_cnt += 1
+                m["probe_latency_sec"] = r["latency_sec"]
+                m["probed_at"] = now_iso
+            self.model_pool._save()
+            snap = self.model_pool.get_snapshot(refresh=False)
+        snap["probe_summary"] = {
+            "probed": len(results),
+            "ok": ok_cnt,
+            "fail": fail_cnt,
+            "disabled": disabled_cnt,
+            "probed_at": now_iso,
+            "results": results,
+        }
+        return snap
+
     def get_model_library(self) -> Dict[str, Any]:
         from .adapters.cli_adapter import detect_local_runtimes
 
@@ -514,6 +604,7 @@ class DeliberationEngine:
                         "scope_tier": boundary.scope_tier,
                         "lead_pillars": boundary.lead_pillars,
                         "ideation_mode": boundary.ideation_mode,
+                        "target_dev_hours": boundary.target_dev_hours,
                     },
                 )
                 first_pillar = boundary.lead_pillars[0]
@@ -1783,6 +1874,8 @@ class DeliberationEngine:
         conflict_id: str,
         preferred_exit: str = "COMPROMISE_THIRD_WAY",
         human_choice: Optional[str] = None,
+        direct_side: Optional[str] = None,
+        custom_decision: Optional[str] = None,
         stream_id: Optional[str] = None,
     ) -> DeliberationSession:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
@@ -1804,6 +1897,8 @@ class DeliberationEngine:
                 conflict_id=conflict_id,
                 preferred_exit=preferred_exit,
                 human_choice=human_choice,
+                direct_side=direct_side,
+                custom_decision=custom_decision,
                 emit=emit,
             )
             with self._lock:
@@ -1925,6 +2020,43 @@ class DeliberationEngine:
     # ------------------------------------------------------------------
     # Step 3 · 沿同一棵树单遍填充（3A + 3B 两拍 + 3C Reduce + 3D 整表复述）
     # ------------------------------------------------------------------
+    @staticmethod
+    def _apply_target_dev_hours_to_step3(session: DeliberationSession) -> None:
+        """若项目设定了规定开发工期，将其幂等地写入 MASTER_GDD、gdd_index 与 system_requirements 元数据，不破坏严格 manifest schema。"""
+        if session.boundary is None or session.boundary.target_dev_hours is None:
+            return
+        hours = float(session.boundary.target_dev_hours)
+        hours_label = f"{hours:g}"
+
+        md = session.step3.reduced_master_gdd_md or ""
+        if md and "**规定工期**：" not in md:
+            lines = md.splitlines()
+            inserted = False
+            for idx, ln in enumerate(lines[:10]):
+                if ln.startswith("> **体量档位**："):
+                    lines[idx] = f"{ln} · **规定工期**：`{hours_label} 小时`"
+                    inserted = True
+                    break
+            if not inserted:
+                insert_at = 1 if lines and lines[0].startswith("# ") else 0
+                lines.insert(insert_at, f"> **规定工期**：`{hours_label} 小时`")
+            session.step3.reduced_master_gdd_md = "\n".join(lines).rstrip() + "\n"
+
+        if isinstance(session.step3.reduced_gdd_index, dict) and session.step3.reduced_gdd_index:
+            pacing = session.step3.reduced_gdd_index.get("pacing_summary")
+            if not isinstance(pacing, dict):
+                pacing = {}
+                session.step3.reduced_gdd_index["pacing_summary"] = pacing
+            pacing["target_dev_hours"] = hours
+
+        sys_tbl = session.step3.reduced_requirements.get("system")
+        if isinstance(sys_tbl, dict):
+            gc = sys_tbl.get("global_constraints")
+            if not isinstance(gc, dict):
+                gc = {}
+                sys_tbl["global_constraints"] = gc
+            gc["target_dev_hours"] = hours
+
     def step3_run_tree_fill(self, project_id: str, *, stream_id: Optional[str] = None) -> DeliberationSession:
         emit, _ = self._make_live_emitter(project_id=project_id, stream_id=stream_id)
         try:
@@ -1950,6 +2082,7 @@ class DeliberationEngine:
                 session = self.get_session(project_id)
                 self._require_unchanged(session, base_token, project_id)
                 session.step3 = new_step3
+                self._apply_target_dev_hours_to_step3(session)
                 self._mark_human_notes_applied(session, "展开详细设计")
                 session.stage = DeliberationStage.STEP3_FILLED
                 self._append_event(
@@ -2528,7 +2661,9 @@ class DeliberationEngine:
     # ------------------------------------------------------------------
     def step5_get_review(self, project_id: str) -> Dict[str, Any]:
         session = self.get_session(project_id)
-        return build_director_review_summary(session)
+        summary = build_director_review_summary(session)
+        summary["target_dev_hours"] = session.boundary.target_dev_hours if session.boundary else None
+        return summary
 
     def step5_toggle_spark(self, project_id: str, *, idea_id: str, adopted: bool) -> DeliberationSession:
         with self._lock:
@@ -2565,6 +2700,7 @@ class DeliberationEngine:
                     reason_overrides=self._pending_delta_reasons.get(project_id),
                 )
 
+            self._apply_target_dev_hours_to_step3(session)
             out_dir, canonical_sha = freeze_handoff_bundle(
                 session,
                 handoff_root=self.handoff_root,

@@ -4,9 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>制作排程 · 第二层编排工程台</title>
-<link rel="stylesheet" href="styles.css?v=7.1.0" />
+<link rel="stylesheet" href="styles.css?v=7.6.0" />
 </head>
 <body>
+  <div id="l2-top-loading-bar" class="top-loading-bar" aria-hidden="true"></div>
   <div id="app" class="app-shell">
     <div class="table-corners" aria-hidden="true">
       <span class="tc tl"></span><span class="tc tr"></span>
@@ -61,6 +62,9 @@
     <!-- 提示展开条 -->
     <div id="warnings-drawer" class="warnings-banner hidden"></div>
 
+    <!-- 统一顶部唯一行动条（G1 选技术栈 / G2 置顶人话审批 / 真实工作状态 / 降级告警） -->
+    <section id="l2-action-bar" class="l2-action-bar hidden" aria-live="polite"></section>
+
     <!-- 简洁进度总览 -->
     <section class="kpi-strip">
       <div class="kpi-card game-card gold-card">
@@ -81,7 +85,7 @@
         <div class="kpi-sub num" id="kpi-all-detail">总工作量：0h</div>
       </div>
 
-      <div class="kpi-card game-card">
+      <div class="kpi-card game-card hidden" aria-hidden="true">
         <div class="kpi-head">
           <span>资源消耗</span>
           <strong id="kpi-budget-cost" class="num">$0.00</strong>
@@ -161,8 +165,8 @@
 
         <!-- 产出验收 -->
         <div id="tab-execution" class="tab-content" aria-label="产出验收">
-          <div id="execution-tools" class="exec-tools hidden">
-            <details id="execution-checks" class="exec-review">
+          <div id="execution-tools" class="exec-tools hidden" style="display:none!important;" aria-hidden="true">
+            <details id="execution-checks" class="exec-review hidden" style="display:none!important;">
               <summary>检查索引</summary>
               <div id="execution-checks-content"></div>
             </details>
@@ -207,9 +211,9 @@
     </div>
   </div>
 
-  <script src="workflow_dag.js?v=7.1.0"></script>
-  <script src="execution.js?v=7.1.0"></script>
+  <script src="workflow_dag.js?v=7.6.0"></script>
+  <script src="execution.js?v=7.6.0"></script>
   <script src="execution-checks.js?v=7.1.0"></script>
-<script src="app.js?v=7.1.0"></script>
+<script src="app.js?v=7.6.0"></script>
 </body>
 </html>

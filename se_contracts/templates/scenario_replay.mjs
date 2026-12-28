@@ -206,8 +206,48 @@ export function evaluateScenario(scenario, implOverride = null) {
     impl.eval_mode || ""
   );
 
-  const equal = (a, b) => typeof a === "number" && typeof b === "number"
-    ? Math.abs(a - b) < 1e-9 : a === b;
+  const toFiniteNumber = (v) => {
+    if (typeof v === "number") return Number.isFinite(v) ? v : null;
+    if (typeof v === "string") {
+      const s = v.trim();
+      if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) {
+        const n = Number(s);
+        return Number.isFinite(n) ? n : null;
+      }
+    }
+    return null;
+  };
+  const equal = (a, b) => {
+    if (typeof a === "number" && typeof b === "number") {
+      return Number.isFinite(a) && Number.isFinite(b) ? Math.abs(a - b) < 1e-9 : a === b;
+    }
+    if (typeof b === "string") {
+      const s = b.trim();
+      const cmp = s.match(/^(>=|<=|!=|==|>|<)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/);
+      if (cmp) {
+        const num = toFiniteNumber(a);
+        const rhs = Number(cmp[2]);
+        if (num === null || !Number.isFinite(rhs)) return false;
+        switch (cmp[1]) {
+          case ">": return num > rhs;
+          case ">=": return num >= rhs - 1e-9;
+          case "<": return num < rhs;
+          case "<=": return num <= rhs + 1e-9;
+          case "==": return Math.abs(num - rhs) < 1e-9;
+          case "!=": return Math.abs(num - rhs) >= 1e-9;
+        }
+      }
+      const rng = s.match(/^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:~|\.\.)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/);
+      if (rng) {
+        const num = toFiniteNumber(a);
+        const lo = Number(rng[1]);
+        const hi = Number(rng[2]);
+        if (num === null || !Number.isFinite(lo) || !Number.isFinite(hi)) return false;
+        return num >= lo - 1e-9 && num <= hi + 1e-9;
+      }
+    }
+    return a === b;
+  };
   const display = v => typeof v === "number" ? v.toPrecision(17) : JSON.stringify(v);
   for (const [k, expectedVal] of Object.entries(expect.final_state || {})) {
     if (!equal(state[k], expectedVal)) {

@@ -356,6 +356,23 @@ def draw_and_screen_pillar_cards(
             yellow_shrink_plan=d.get("yellow_shrink_plan") if lvl == "YELLOW" else None,
         )
 
+    ref_games = [
+        a.value
+        for a in (boundary.explicit_anchors or [])
+        if a.key in ("对标参考游戏", "reference_game") and str(a.value).strip()
+    ]
+    anchors_brief = [
+        {"key": a.key, "value": a.value, "source_quote": a.source_quote}
+        for a in (boundary.explicit_anchors or [])
+    ]
+    ref_game_rule = (
+        f"注意：用户指定了对标/参考游戏 {ref_games}。"
+        "你必须将其识别为【游戏体验与机制对标对象】（即便名称带口语化或错别字，也应理解为同类代表作/参考作），"
+        "提取该类游戏的核心循环、节奏与视觉观感来做创新变体，严禁将其拆成字面无关词或忽视对标关系！"
+        if ref_games
+        else ""
+    )
+
     def _draw_one(idx: int, angle: AngleCard, refine_variant: Optional[str]) -> IdeaCard:
         adapter = pool[idx % len(pool)]
         screen_hint = (
@@ -368,6 +385,7 @@ def draw_and_screen_pillar_cards(
             f"职责边界：{profile['scope_focus']}"
             f"严格越界禁令：{profile['forbid_bleed']}"
             f"{upstream_rule}"
+            f"{ref_game_rule}"
             f"若本维度融合区（tray_cards）里已有挑好的同维候选牌，可与之形成同维度互补，但绝不雷同。"
             "严格返回 JSON：{title, pitch, card_role_hint, core_verb, tension_tradeoff, angle_hook"
             + (", feasibility, screen_note, yellow_shrink_plan" if use_inline_screen else "")
@@ -384,6 +402,8 @@ def draw_and_screen_pillar_cards(
             "project_id": boundary.project_id,
             "project_name": boundary.project_name,
             "seed_idea": boundary.seed_idea,
+            "explicit_anchors": anchors_brief,
+            "reference_games": ref_games,
             "negatives": boundary.negatives,
             "pillar": pillar,
             "upstream_pillar_summary": upstream_block or upstream_pillar_summary,
@@ -418,6 +438,7 @@ def draw_and_screen_pillar_cards(
             f"职责边界：{profile['scope_focus']}"
             f"严格越界禁令：{profile['forbid_bleed']}"
             f"{upstream_rule}"
+            f"{ref_game_rule}"
             f"请严格按输入 angles 列表的顺序，一次性产出 {n_cards} 张彼此气质迥异、绝不雷同的【{p_zh}】卡片。"
             '严格只输出一个合法 JSON 对象：{"cards": [{"angle_id": str, "title": str, "pitch": str, '
             '"card_role_hint": "main"|"rule_mutator"|"flavor_plugin", "core_verb": str, '
@@ -444,6 +465,8 @@ def draw_and_screen_pillar_cards(
         payload: Dict[str, Any] = {
             "project_name": boundary.project_name,
             "seed_idea": boundary.seed_idea,
+            "explicit_anchors": anchors_brief,
+            "reference_games": ref_games,
             "scope_tier": boundary.scope_tier,
             "negatives": boundary.negatives,
             "pillar": pillar,

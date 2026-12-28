@@ -6,6 +6,9 @@ import logging
 import mimetypes
 import socket
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +31,9 @@ logger = logging.getLogger("studio.server")
 _DISCONNECT_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
 _EXECUTION_PROXY_TIMEOUT_SEC = 120.0
 _EXECUTION_LONG_PROXY_TIMEOUT_SEC = 240.0
+_L3_LINK_CACHE_TTL_SEC = 15.0
+_L3_LINK_CACHE_LOCK = threading.Lock()
+_L3_LINK_CACHE: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
 _EXECUTION_LONG_ACTION_SUFFIXES = (
     "/execution/autorun",
     "/execution/autorun_chain",
@@ -60,6 +66,7 @@ STUDIO_STATIC = {
     "/theme.css": "theme.css",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
+    "/agent_chat.js": "agent_chat.js",
 }
 
 
@@ -230,6 +237,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return True
         data = fpath.read_bytes()
         ctype, _ = mimetypes.guess_type(fpath.name)
+        if fpath.suffix.lower() in (".js", ".mjs"):
+            ctype = "application/javascript"
+        elif fpath.suffix.lower() == ".css":
+            ctype = "text/css"
+        elif fpath.suffix.lower() == ".html":
+            ctype = "text/html"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", f"{ctype or 'text/plain'}; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -276,17 +289,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         for item in o_eng.list_projects():
             pid = item["project_id"]
             pname = item.get("project_name") or pid
+            spec_v = str(item.get("spec_version") or "")
             try:
-                status = o_eng.get_runtime_status(pid)
+                rt_map = getattr(o_eng, "_runtime_status", None)
+                rt_st = rt_map.get(pid, {}) if isinstance(rt_map, dict) else {}
+                last_sync = o_eng._last_sync_summary(pid, spec_v) if hasattr(o_eng, "_last_sync_summary") else None
                 l2_projects.append({
                     "project_id": pid,
                     "project_name": pname,
-                    "spec_version": item.get("spec_version"),
-                    "channel": status.get("channel"),
-                    "confirmed": (status.get("channel") or {}).get("confirmed", 0),
-                    "pending": (status.get("channel") or {}).get("pending", 0),
-                    "last_sync": status.get("last_sync"),
-                    "last_error": status.get("last_error"),
+                    "spec_version": spec_v,
+                    "channel": l2_channel,
+                    "confirmed": (l2_channel or {}).get("confirmed", 0),
+                    "pending": (l2_channel or {}).get("pending", 0),
+                    "last_sync": last_sync,
+                    "last_error": rt_st.get("last_error"),
                 })
             except Exception as exc:
                 l2_projects.append({"project_id": pid, "project_name": pname, "error": str(exc)})
@@ -302,13 +318,24 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             try:
                 listing = _fetch_l3_json(proxy, "/api/projects")
                 pids = [str(p.get("project_id")) for p in listing.get("projects") or [] if p.get("project_id")]
-                for pid in pids:
+                now = time.monotonic()
+                cached_rows: Dict[str, Dict[str, Any]] = {}
+                stale_pids: List[str] = []
+                with _L3_LINK_CACHE_LOCK:
+                    for pid in pids:
+                        entry = _L3_LINK_CACHE.get((proxy, pid))
+                        if entry and (now - entry[0]) < _L3_LINK_CACHE_TTL_SEC:
+                            cached_rows[pid] = entry[1]
+                        else:
+                            stale_pids.append(pid)
+
+                def _fetch_one_l3_link(pid: str) -> Tuple[str, Dict[str, Any]]:
                     try:
                         snap = _fetch_l3_json(proxy, f"/api/projects/{quote(pid, safe='')}/execution")
                         remote = snap.get("remote") or {}
                         outbox = remote.get("outbox") or {}
                         last_sync = remote.get("last_sync")
-                        l3["projects"].append({
+                        return pid, {
                             "project_id": snap.get("project_id"),
                             "project_name": snap.get("project_name") or snap.get("project_id"),
                             "spec_version": snap.get("spec_version"),
@@ -320,9 +347,21 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                             "pending": outbox.get("pending", 0),
                             "last_sync": last_sync,
                             "last_error": _first_sync_error(last_sync),
-                        })
+                        }
                     except Exception as exc:
-                        l3["projects"].append({"project_id": pid, "error": str(exc)})
+                        return pid, {"project_id": pid, "error": str(exc)}
+
+                if stale_pids:
+                    with ThreadPoolExecutor(max_workers=min(4, len(stale_pids))) as pool:
+                        for pid, row in pool.map(_fetch_one_l3_link, stale_pids):
+                            cached_rows[pid] = row
+                            if "error" not in row:
+                                with _L3_LINK_CACHE_LOCK:
+                                    _L3_LINK_CACHE[(proxy, pid)] = (now, row)
+
+                for pid in pids:
+                    if pid in cached_rows:
+                        l3["projects"].append(cached_rows[pid])
                 l3["available"] = True
             except Exception as exc:
                 l3["error"] = str(exc)
@@ -724,6 +763,127 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             "l3_only_lock": bool(l3_locked and not upper_locked and not effective_mock),
         }
 
+    def _handle_probe_model_pool(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        only_unprobed = bool(body.get("only_unprobed", False))
+        has_include_failed = "include_failed" in body
+        if only_unprobed or has_include_failed:
+            req_ids = body.get("model_ids") if isinstance(body.get("model_ids"), list) else None
+            try:
+                api_timeout = max(5, min(60, int(body.get("api_timeout_sec") or 18)))
+            except (TypeError, ValueError):
+                api_timeout = 18
+            try:
+                cli_timeout = max(10, min(90, int(body.get("cli_timeout_sec") or 35)))
+            except (TypeError, ValueError):
+                cli_timeout = 35
+            snap = d_eng.model_pool.probe_enabled_models(
+                only_unprobed=only_unprobed,
+                include_failed=bool(body.get("include_failed", True)),
+                model_ids=req_ids,
+                disable_failed=bool(body.get("disable_failed", False)),
+                api_timeout_sec=api_timeout,
+                cli_timeout_sec=cli_timeout,
+            )
+        else:
+            snap = d_eng.probe_model_pool(body)
+
+        if bool(body.get("apply_after", False)):
+            try:
+                d_eng.apply_model_pool({"layers": ["deliberation"]})
+            except Exception as exc:
+                logger.debug("probe L1 apply skipped: %s", exc)
+            snap["sync"] = self._sync_pool_to_l2_and_l3(
+                project_id=str(body.get("project_id") or "").strip(),
+            )
+        return snap
+
+    def _handle_failover_model_pool(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        srv: StudioHTTPServer = self.server  # type: ignore[assignment]
+        d_eng = srv.deliberation_engine
+        project_id = str(body.get("project_id") or "").strip()
+        failed_model = str(body.get("failed_model") or "").strip()
+        failed_model_id = str(body.get("failed_model_id") or "").strip()
+        role_key = str(body.get("role_key") or "").strip()
+        error_message = str(body.get("error_message") or "").strip()
+        retry_group_id = str(body.get("retry_group_id") or "").strip()
+        verify_probe = bool(body.get("verify_probe", True))
+        try:
+            max_probe_tries = max(1, min(12, int(body.get("max_probe_tries") or 5)))
+        except (TypeError, ValueError):
+            max_probe_tries = 5
+        try:
+            api_timeout_sec = max(5, min(60, int(body.get("api_timeout_sec") or 18)))
+        except (TypeError, ValueError):
+            api_timeout_sec = 18
+        try:
+            cli_timeout_sec = max(10, min(90, int(body.get("cli_timeout_sec") or 35)))
+        except (TypeError, ValueError):
+            cli_timeout_sec = 35
+
+        failover_res = d_eng.model_pool.failover_failed_model(
+            failed_model=failed_model,
+            failed_model_id=failed_model_id,
+            role_key=role_key,
+            error_message=error_message,
+            verify_probe=verify_probe,
+            max_probe_tries=max_probe_tries,
+            api_timeout_sec=api_timeout_sec,
+            cli_timeout_sec=cli_timeout_sec,
+        )
+        # 同步到 L1 讨论层、L2 编排层与 L3 执行层
+        try:
+            d_eng.apply_model_pool({"layers": ["deliberation"]})
+        except Exception as exc:
+            logger.debug("failover L1 apply skipped: %s", exc)
+        sync_res = self._sync_pool_to_l2_and_l3(project_id=project_id)
+
+        autorun_res: Optional[Dict[str, Any]] = None
+        if retry_group_id and project_id and failover_res.get("switched"):
+            ar_body = {
+                "group_id": retry_group_id,
+                "approve_pending": bool(body.get("approve_pending", False)),
+                "max_workers": int(body.get("max_workers") or 2),
+                "reset_retries": True,
+            }
+            if srv.execution_runtime is not None:
+                try:
+                    autorun_res = srv.execution_runtime.autorun_group(
+                        project_id,
+                        group_id=retry_group_id,
+                        approve_pending=ar_body["approve_pending"],
+                        max_workers=ar_body["max_workers"],
+                        reset_retries=True,
+                    )
+                except Exception as exc:
+                    autorun_res = {"error": str(exc)}
+            elif srv.execution_url:
+                parsed = urlsplit(srv.execution_url)
+                host = parsed.hostname or "127.0.0.1"
+                port = parsed.port or 8081
+                conn = HTTPConnection(host, port, timeout=15)
+                try:
+                    conn.request(
+                        "POST",
+                        f"/execution/api/projects/{quote(project_id, safe='')}/execution/autorun",
+                        body=json.dumps(ar_body, ensure_ascii=False).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "Origin": f"http://{host}:{port}"},
+                    )
+                    resp = conn.getresponse()
+                    raw = read_body(resp, 15, MAX_BRIDGE_BYTES)
+                    autorun_res = json.loads(raw.decode("utf-8")) if raw else {"status_code": resp.status}
+                except Exception as exc:
+                    autorun_res = {"error": str(exc)}
+                finally:
+                    conn.close()
+        return {
+            "ok": bool(failover_res.get("switched")),
+            "failover": failover_res,
+            "sync": sync_res,
+            "autorun": autorun_res,
+        }
+
     def _sync_pool_to_l2_and_l3(self, *, project_id: str = "", force_mock: Optional[bool] = None) -> Dict[str, Any]:
         srv: StudioHTTPServer = self.server  # type: ignore[assignment]
         d_eng = srv.deliberation_engine
@@ -1001,7 +1161,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             port = parsed.port or 8081
             headers = {
                 name: self.headers[name]
-                for name in ("Accept", "Content-Type", "Origin", "Last-Event-ID")
+                for name in ("Accept", "Content-Type", "Origin", "Last-Event-ID", "Range", "If-Range")
                 if name in self.headers
             }
             body = None
@@ -1014,7 +1174,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 conn.request(method, self.path, body=body, headers=headers)
                 resp = conn.getresponse()
                 self.send_response(resp.status)
-                for name in ("Content-Type", "Content-Length", "Cache-Control", "Location", "Content-Security-Policy", "Accept-Ranges", "Content-Disposition"):
+                for name in ("Content-Type", "Content-Length", "Content-Range", "Cache-Control", "Location", "Content-Security-Policy", "Accept-Ranges", "Content-Disposition"):
                     val = resp.getheader(name)
                     if val:
                         self.send_header(name, val)
@@ -1477,6 +1637,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/studio/model-pool/test":
                 self._send_json(200, srv.deliberation_engine.test_agent_connection(body))
+                return
+
+            if path == "/api/studio/model-pool/probe":
+                self._send_json(200, self._handle_probe_model_pool(body))
+                return
+
+            if path == "/api/studio/model-pool/failover":
+                self._send_json(200, self._handle_failover_model_pool(body))
                 return
 
             if path == "/api/studio/engine-plugins/reload":

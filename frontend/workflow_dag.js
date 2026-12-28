@@ -16,10 +16,10 @@
   "use strict";
 
   const BUCKET_META = {
-    resolved: { label: "已解决", cls: "bk-resolved" },
-    running: { label: "正在运行", cls: "bk-running" },
-    queued: { label: "正在排队", cls: "bk-queued" },
-    blocked: { label: "阻塞/异常", cls: "bk-blocked" },
+    resolved: { label: "已完成", cls: "bk-resolved" },
+    running: { label: "正在制作", cls: "bk-running" },
+    queued: { label: "待办", cls: "bk-queued" },
+    blocked: { label: "异常/待审", cls: "bk-blocked" },
   };
 
   const DISC_LABEL = {
@@ -37,8 +37,8 @@
     SCREENING: { bucket: "running", label: "审校中" },
     PENDING_GOD: { bucket: "blocked", label: "待你审批" },
     APPROVED: { bucket: "resolved", label: "已通过" },
-    QUEUED: { bucket: "queued", label: "排队中" },
-    WAITING: { bucket: "queued", label: "待派发" },
+    QUEUED: { bucket: "queued", label: "待办" },
+    WAITING: { bucket: "queued", label: "未开始" },
     SCREEN_REJECTED: { bucket: "blocked", label: "需重做" },
     REJECTED_BY_GOD: { bucket: "blocked", label: "已退回" },
     BLOCKED: { bucket: "blocked", label: "前置受阻" },
@@ -115,7 +115,44 @@
   }
 
   function bucketLabel(bucket) {
-    return (BUCKET_META[bucket] && BUCKET_META[bucket].label) || "正在排队";
+    return (BUCKET_META[bucket] && BUCKET_META[bucket].label) || "待办";
+  }
+
+  function queuedVisualKindForTask(t) {
+    if (!t || t.status_bucket !== "queued") return "";
+    const l3St = str(t.l3_state, "").toUpperCase();
+    if (l3St === "QUEUED") return "is-ready-todo";
+    if (l3St === "WAITING") return "is-untouched";
+    const st = str(t.state, "").toUpperCase();
+    if (["QUEUED", "READY", "DISPATCHED"].includes(st)) return "is-ready-todo";
+    return "is-untouched";
+  }
+
+  function queuedVisualKindForNode(node) {
+    if (!node || node.status_bucket !== "queued") return "";
+    const nt = node.node_type || node.kind || "module";
+    if (["module_merge", "xintegr", "join", "runtime_merge", "deliverable"].includes(nt)) {
+      const l3St = str(node.l3_state, "").toUpperCase();
+      if (l3St === "QUEUED") return "is-ready-todo";
+      const st = str(node.state, "").toUpperCase();
+      if (["QUEUED", "READY", "DISPATCHED"].includes(st)) return "is-ready-todo";
+      return "is-untouched";
+    }
+    const tasks = arr(node.tasks);
+    if (tasks.length) {
+      if (tasks.some((t) => queuedVisualKindForTask(t) === "is-ready-todo")) {
+        return "is-ready-todo";
+      }
+      if (tasks.some((t) => t.status_bucket === "resolved")) {
+        return "is-ready-todo";
+      }
+      return "is-untouched";
+    }
+    const l3St = str(node.l3_state, "").toUpperCase();
+    if (l3St === "QUEUED") return "is-ready-todo";
+    const st = str(node.state, "").toUpperCase();
+    if (["QUEUED", "READY", "DISPATCHED"].includes(st)) return "is-ready-todo";
+    return "is-untouched";
   }
 
   function inferDiscipline(t) {
@@ -439,7 +476,7 @@
 
     const nodeById = new Map();
     const taskToNodeId = new Map();
-    const bucketCounts = { resolved: 0, running: 0, queued: 0, blocked: 0 };
+    const bucketCounts = { resolved: 0, running: 0, queued: 0, blocked: 0, queued_ready: 0, queued_untouched: 0 };
 
     for (const node of arr(model.nodes)) {
       nodeById.set(node.id, node);
@@ -458,9 +495,9 @@
           if (liveItem && liveItem.state) {
             const mapped = L3_ITEM_STAGE[String(liveItem.state).toUpperCase()];
             if (mapped) {
-              const canOverride =
-                mapped.bucket !== "queued" || (baseBk !== "running" && baseBk !== "resolved");
-              if (canOverride) {
+              // 以 L3 实时状态为准；仅当 L2 已明确 resolved 且 L3 未驳回/阻塞时保留 resolved
+              const keepL2Resolved = baseBk === "resolved" && mapped.bucket !== "blocked";
+              if (!keepL2Resolved) {
                 t.l3_state = liveItem.state;
                 t.status_bucket = mapped.bucket;
                 t.status_bucket_label = bucketLabel(mapped.bucket);
@@ -473,6 +510,15 @@
           const bk = t.status_bucket || baseBk;
           t.status_bucket = bk;
           t.status_bucket_label = bucketLabel(bk);
+          if (bk === "queued") {
+            t.queued_kind = queuedVisualKindForTask(t);
+            t.state_label = t.queued_kind === "is-untouched" ? "未开始" : "待办";
+            t.status_bucket_label = t.state_label;
+            if (t.queued_kind === "is-untouched") bucketCounts.queued_untouched += 1;
+            else bucketCounts.queued_ready += 1;
+          } else {
+            t.queued_kind = "";
+          }
           bucketCounts[bk] = (bucketCounts[bk] || 0) + 1;
         }
         node.done = node.tasks.filter((t) => t.status_bucket === "resolved").length;
@@ -482,10 +528,16 @@
         node.queued = Math.max(0, node.total - node.done - node.running - node.blocked);
         node.progress_pct = node.total ? Math.round((node.done / node.total) * 100) : 0;
         node.status_bucket = recomputeModuleBucket(node.tasks, node.status_bucket);
-        node.status_bucket_label = bucketLabel(node.status_bucket);
+        node.queued_kind = queuedVisualKindForNode(node);
+        node.status_bucket_label = node.status_bucket === "queued"
+          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(node.status_bucket);
       } else {
         node.status_bucket = node.status_bucket || statusBucket(node.state);
-        node.status_bucket_label = bucketLabel(node.status_bucket);
+        node.queued_kind = queuedVisualKindForNode(node);
+        node.status_bucket_label = node.status_bucket === "queued"
+          ? (node.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(node.status_bucket);
       }
     }
 
@@ -522,9 +574,11 @@
         if (l3Integ.head_commit_short) rtNode.head_commit_short = l3Integ.head_commit_short;
         if (l3Integ.state === "RELEASED" || l3Integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
           rtNode.status_bucket = "resolved";
+          rtNode.queued_kind = "";
           rtNode.status_bucket_label = bucketLabel("resolved");
         } else if (Number((l3Integ.counts || {}).verifying || 0) > 0) {
           rtNode.status_bucket = "running";
+          rtNode.queued_kind = "";
           rtNode.status_bucket_label = bucketLabel("running");
         }
       }
@@ -547,15 +601,21 @@
         if (fd && fd.release_tag) delivNode.release_tag = fd.release_tag;
         if (l3Integ.state === "RELEASED") {
           delivNode.status_bucket = "resolved";
+          delivNode.queued_kind = "";
           delivNode.state_label = "已产出最终交付包";
         } else if (l3Integ.state === "QA_FINAL_RUNNING") {
           delivNode.status_bucket = "running";
+          delivNode.queued_kind = "";
           delivNode.state_label = "终检验收中";
         } else if (l3Integ.state === "AWAITING_TOTAL_ACCEPTANCE") {
           delivNode.status_bucket = "resolved";
+          delivNode.queued_kind = "";
           delivNode.state_label = "终检通过 · 待封版";
         }
-        delivNode.status_bucket_label = bucketLabel(delivNode.status_bucket);
+        delivNode.queued_kind = queuedVisualKindForNode(delivNode);
+        delivNode.status_bucket_label = delivNode.status_bucket === "queued"
+          ? (delivNode.queued_kind === "is-untouched" ? "未开始" : "待办")
+          : bucketLabel(delivNode.status_bucket);
         if (delivNode.release_tag) {
           delivNode.artifact_summary = `已封版 ${delivNode.release_tag} · ${delivNode.engine_label}`;
         } else if (delivNode.total_groups) {
@@ -590,7 +650,7 @@
     const totalCountedTasks = bucketCounts.resolved + bucketCounts.running + bucketCounts.queued + bucketCounts.blocked;
     model.live_counts = totalCountedTasks > 0
       ? { ...bucketCounts, total_tasks: totalCountedTasks }
-      : (model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, total_tasks: 0 });
+      : (model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, queued_ready: 0, queued_untouched: 0, total_tasks: 0 });
     model.arch = (topology && topology.architecture) || null;
     return model;
   }
@@ -1328,10 +1388,16 @@
       || node.status_bucket === ctx.statusFilter
       || (Array.isArray(node.tasks) && node.tasks.some((t) => t.status_bucket === ctx.statusFilter));
     const dimmed = (ctx.lineage && !inLineage) || !statusMatch;
+    const nodeBk = node.status_bucket || "queued";
+    const nodeQueuedCls = nodeBk === "queued" ? (node.queued_kind || queuedVisualKindForNode(node)) : "";
+    const nodeBadgeLabel = nodeBk === "queued"
+      ? (nodeQueuedCls === "is-untouched" ? "未开始" : "待办")
+      : (node.status_bucket_label || bucketLabel(nodeBk));
     const cls = [
       "wf-node",
       `wf-type-${nt}`,
-      `bk-${node.status_bucket || "queued"}`,
+      `bk-${nodeBk}`,
+      nodeQueuedCls,
       isSelected ? "is-selected" : "",
       ctx.lineage && inLineage && !isSelected ? "is-lineage" : "",
       dimmed ? "is-dimmed" : "",
@@ -1339,16 +1405,20 @@
     const style = `left:${rect.x}px;top:${rect.y}px;width:${rect.w}px;height:${rect.h}px;`;
 
     if (nt === "bootstrap") {
-      const rows = arr(node.tasks).slice(0, 4).map((t) => `
-        <button type="button" class="wf-task-row bk-${t.status_bucket}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${t.state_label || t.status_bucket_label}`)}">
-          <span class="wf-bk-dot bk-${t.status_bucket}"></span>
+      const rows = arr(node.tasks).slice(0, 4).map((t) => {
+        const tq = t.status_bucket === "queued" ? (t.queued_kind || queuedVisualKindForTask(t)) : "";
+        const tLbl = t.status_bucket === "queued" ? (tq === "is-untouched" ? "未开始" : "待办") : (t.state_label || t.status_bucket_label);
+        return `
+        <button type="button" class="wf-task-row bk-${t.status_bucket}${tq ? ` ${tq}` : ""}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${tLbl}`)}">
+          <span class="wf-bk-dot bk-${t.status_bucket}${tq ? ` ${tq}` : ""}"></span>
           <span class="wf-task-title">${esc(t.title)}</span>
-          <span class="wf-task-st bk-${t.status_bucket}">${esc(t.state_label || t.status_bucket_label)}</span>
-        </button>`).join("");
+          <span class="wf-task-st bk-${t.status_bucket}${tq ? ` ${tq}` : ""}">${esc(tLbl)}</span>
+        </button>`;
+      }).join("");
       return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="bootstrap" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
         <header class="wf-node-head">
           <span class="wf-node-code">起点 · TECH</span>
-          <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+          <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
         </header>
         <div class="wf-node-title">${esc(node.title)}</div>
         <div class="wf-node-sub">${esc(node.subtitle || "")}</div>
@@ -1373,15 +1443,17 @@
           </div>`
         : "";
       const rows = isCollapsed
-        ? `<div class="wf-collapsed-hint">已收起 ${tasks.length} 项小任务（已解决 ${node.done}/${node.total}）</div>`
+        ? `<div class="wf-collapsed-hint">已收起 ${tasks.length} 项小任务（已完成 ${node.done}/${node.total}）</div>`
         : (visTasks.length
           ? visTasks.map((t) => {
               const tDim = ctx.statusFilter !== "all" && t.status_bucket !== ctx.statusFilter;
-              return `<button type="button" class="wf-task-row bk-${t.status_bucket}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}${tDim ? " is-dimmed" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${t.discipline_label || ""} · ${t.state_label || t.status_bucket_label}`)}">
-                <span class="wf-bk-dot bk-${t.status_bucket}"></span>
+              const tq = t.status_bucket === "queued" ? (t.queued_kind || queuedVisualKindForTask(t)) : "";
+              const tLbl = t.status_bucket === "queued" ? (tq === "is-untouched" ? "未开始" : "待办") : (t.state_label || t.status_bucket_label);
+              return `<button type="button" class="wf-task-row bk-${t.status_bucket}${tq ? ` ${tq}` : ""}${ctx.focusTaskId === t.task_id ? " is-selected" : ""}${tDim ? " is-dimmed" : ""}" data-wf-task="${esc(t.task_id)}" title="${esc(`${t.task_id} · ${t.title} · ${t.discipline_label || ""} · ${tLbl}`)}">
+                <span class="wf-bk-dot bk-${t.status_bucket}${tq ? ` ${tq}` : ""}"></span>
                 <span class="wf-disc-tag disc-${esc(t.discipline || "system")}">${esc(t.discipline_label || "")}</span>
                 <span class="wf-task-title">${esc(t.title)}</span>
-                <span class="wf-task-st bk-${t.status_bucket}">${esc(t.state_label || t.status_bucket_label)}</span>
+                <span class="wf-task-st bk-${t.status_bucket}${tq ? ` ${tq}` : ""}">${esc(tLbl)}</span>
               </button>`;
             }).join("")
           : `<div class="wf-collapsed-hint">尚未拆解子任务</div>`);
@@ -1394,14 +1466,14 @@
           <div class="wf-head-tags">
             ${node.core ? `<span class="wf-tag-core">核心</span>` : ""}
             ${node.pilot_role === "pilot" ? `<span class="wf-tag-pilot">试点</span>` : ""}
-            <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+            <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
             <button type="button" class="wf-collapse-icon" data-wf-collapse="${esc(node.id)}" title="${isCollapsed ? "展开任务" : "收起任务"}">${isCollapsed ? "▸" : "▾"}</button>
           </div>
         </header>
         <div class="wf-node-title" title="${esc(node.title)}">${esc(node.title)}</div>
         ${combineHtml}
         <div class="wf-node-prog">
-          <div class="wf-prog-bar"><i class="bk-${node.status_bucket}" style="width:${clamp(Number(node.progress_pct || 0), 0, 100)}%"></i></div>
+          <div class="wf-prog-bar"><i class="bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}" style="width:${clamp(Number(node.progress_pct || 0), 0, 100)}%"></i></div>
           <span class="wf-prog-num">${node.done || 0}/${node.total || 0}</span>
         </div>
         <div class="wf-task-list">${rows}${moreBtn}</div>
@@ -1425,7 +1497,7 @@
       return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="${esc(nt)}" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
         <header class="wf-node-head">
           <span class="wf-node-code">${esc(kindLabel)} · ${esc(node.id)}</span>
-          <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+          <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
         </header>
         <div class="wf-node-title" title="${esc(node.title)}">${esc(node.title)}</div>
         <div class="wf-merge-sources">${srcChips || `<span class="wf-node-sub">待关联模块</span>`}</div>
@@ -1438,12 +1510,12 @@
       return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="runtime_merge" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
         <header class="wf-node-head">
           <span class="wf-node-code">总合流 · RUNTIME</span>
-          <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.status_bucket_label)}</span>
+          <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(nodeBadgeLabel)}</span>
         </header>
         <div class="wf-node-title">${esc(node.title)}</div>
         <div class="wf-node-sub">${esc(node.subtitle || "")}</div>
         <div class="wf-node-prog">
-          <div class="wf-prog-bar"><i class="bk-${node.status_bucket}" style="width:${pct}%"></i></div>
+          <div class="wf-prog-bar"><i class="bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}" style="width:${pct}%"></i></div>
           <span class="wf-prog-num">${node.merged_groups || 0}/${node.total_groups || 0} 组</span>
         </div>
         ${node.head_commit_short ? `<div class="wf-node-sub">基线提交 <code>${esc(node.head_commit_short)}</code></div>` : ""}
@@ -1456,10 +1528,13 @@
       : node.qa_passed === false
         ? "✕ 终检未通过"
         : "等待全部上游合流后终检";
+    const delivBadgeLabel = nodeBk === "queued"
+      ? (nodeQueuedCls === "is-untouched" ? "未开始" : "待办")
+      : (node.state_label || nodeBadgeLabel);
     return `<article class="${cls}" data-wf-node="${esc(node.id)}" data-wf-type="deliverable" data-wf-rank="${rect.rank}" style="${style}" tabindex="0" role="button">
       <header class="wf-node-head">
         <span class="wf-node-code">✦ 最终交付产物</span>
-        <span class="wf-bk-badge bk-${node.status_bucket}">${esc(node.state_label || node.status_bucket_label)}</span>
+        <span class="wf-bk-badge bk-${nodeBk}${nodeQueuedCls ? ` ${nodeQueuedCls}` : ""}">${esc(delivBadgeLabel)}</span>
       </header>
       <div class="wf-node-title">${esc(node.project_name || node.title)}</div>
       <div class="wf-deliv-meta">
@@ -1482,11 +1557,25 @@
       const touchesFocus = ctx.focusNodeId && (e.from === ctx.focusNodeId || e.to === ctx.focusNodeId);
       const dimmed = Boolean(ctx.lineage) && !inLin;
       const rel = RELATION_META[e.relation] ? e.relation : "dependency";
+      const nodeMap = ctx && ctx.model && ctx.model.nodeById;
+      const fromNode = nodeMap ? nodeMap.get(e.from) : null;
+      const toNode = nodeMap ? nodeMap.get(e.to) : null;
+      const touchesRunning = Boolean(
+        (fromNode && fromNode.status_bucket === "running")
+        || (toNode && toNode.status_bucket === "running")
+      );
+      const isUntouchedEdge = Boolean(
+        fromNode && toNode
+        && fromNode.status_bucket === "queued" && fromNode.queued_kind === "is-untouched"
+        && toNode.status_bucket === "queued" && toNode.queued_kind === "is-untouched"
+      );
       const cls = [
         "wf-edge",
         `wf-edge-${rel}`,
         e.isSkip ? "is-skip" : "is-direct",
         e.isBack || e.is_cyclic_back ? "is-back" : "",
+        touchesRunning ? "is-active-flow" : "",
+        isUntouchedEdge ? "is-untouched" : "",
         inLin ? "is-lineage" : "",
         touchesFocus ? "is-direct-focus" : "",
         dimmed ? "is-dimmed" : "",
@@ -1538,7 +1627,7 @@
     const lineage = computeLineage(model, focus, edges);
     const focusNodeId = focus ? (focus.type === "task" ? (model.taskToNodeId.get(focus.id) || focus.id) : focus.id) : "";
     const focusTaskId = focus && focus.type === "task" ? focus.id : "";
-    const ctx = { collapsed, expandedLists, statusFilter, lineage, focusNodeId, focusTaskId };
+    const ctx = { model, collapsed, expandedLists, statusFilter, lineage, focusNodeId, focusTaskId };
 
     // Pure open DAG canvas: ZERO hardcoded column frames or fixed stage headers!
     const nodesHtml = layout.ranks.flatMap((rm) =>
@@ -1546,13 +1635,20 @@
     ).join("");
     const svgHtml = renderEdgesSvgHtml(layout, edges, ctx);
 
-    const counts = model.live_counts || model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, total_tasks: 0 };
+    const counts = model.live_counts || model.counts || { resolved: 0, running: 0, queued: 0, blocked: 0, queued_ready: 0, queued_untouched: 0, total_tasks: 0 };
+    const queuedReady = Number(counts.queued_ready || 0);
+    const queuedUntouched = Number(counts.queued_untouched || 0);
+    const queuedBtnLabel = queuedReady > 0 && queuedUntouched > 0
+      ? `待办 ${queuedReady} · 未开始 ${queuedUntouched}`
+      : (queuedUntouched > 0 && queuedReady === 0
+        ? `未开始 ${queuedUntouched}`
+        : `待办 ${counts.queued || 0}`);
     const filterBtns = [
       ["all", `全部 ${counts.total_tasks || 0}`],
-      ["resolved", `已解决 ${counts.resolved || 0}`],
-      ["running", `运行中 ${counts.running || 0}`],
-      ["queued", `排队中 ${counts.queued || 0}`],
-      ["blocked", `异常/待批 ${counts.blocked || 0}`],
+      ["resolved", `已完成 ${counts.resolved || 0}`],
+      ["running", `正在制作 ${counts.running || 0}`],
+      ["queued", queuedBtnLabel],
+      ["blocked", `异常/待审 ${counts.blocked || 0}`],
     ].map(([k, lbl]) =>
       `<button type="button" class="wf-filter-btn bk-${k}${statusFilter === k ? " is-active" : ""}" data-wf-filter="${k}">${esc(lbl)}</button>`
     ).join("");
@@ -1590,6 +1686,12 @@
           </div>
         </div>
         <div class="wf-canvas-legend" aria-hidden="true">
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-running"></i>正在制作</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-queued is-ready-todo"></i>待办</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-queued is-untouched"></i>未开始</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-resolved"></i>已完成</span>
+          <span class="wf-leg-state"><i class="wf-leg-swatch bk-blocked"></i>异常/待审</span>
+          <span class="wf-leg-sep">|</span>
           <span><i class="wf-leg-line k-dispatch"></i>启动分发</span>
           <span><i class="wf-leg-line k-dependency"></i>硬依赖</span>
           <span><i class="wf-leg-line k-combine"></i>模块契约结合</span>

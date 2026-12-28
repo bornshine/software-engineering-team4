@@ -1,6 +1,6 @@
 # AGENTS.md — 项目现状与协作规矩（给组内 AI 与成员）
 
-> 最后更新：2026-12-26（完成**产品通用性清理**（全链原生 Google Gemini / Anthropic HTTP 协议支持与 `ModelPoolStore` 通用默认发现，保留 `BANNED_MODELS` 强拦截）、**Batch 3 L3 巨石拆分**（`service.py` 7,947→1,009 行 + 8 模块、`total_merger.py` 4,079→639 行 + 4 模块）与 **Batch 4 L2 巨石拆分**（`engine.py` 7,679→941 行 + 7 模块、`descoping.py` 2,516→155 行 + 3 模块），顺手修复 `_dispatch_ready_groups_locked` 未限定 `executable_xinteg_enabled` 触发 `test_r02_vertical_slice` 的回归；全量 L0 门禁 **141/141 PASS / 1,383 ran / 14 skipped / 0 failures / 0 errors / 277.37s**）。此前已于 2026-12-25 达成 **`new-SE` 首次开启 `acceptance-basis/v3` + `XINTEG-STATIC-01` 跨模块接缝硬门 + `--model-claims` 的 Godot 4.7.2 全链路真 API `RELEASED`**（成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
+> 最后更新：2026-12-28（完成 **UI 视觉统一规范落地（`docs/ui_design_system.md`）+ L1 工期设定（`target_dev_hours`）+ 跨层常驻实时条/全局待审大弹窗（修复 3.5s 重绘销毁 `<audio>`/`<img>` 与 Range `206` 音频代理）+ L2/L3 跨层悬浮「多 Agent 实况室」（`studio_frontend/agent_chat.js`）+ L3 多组真并行波次（`autorun_wave` + SQLite 并发死锁修复 + 同工种有界排队）+ 模型池先探活再切换（`probe_pool_model`）+ 极速精简校验（`SE_EXEC_LEAN_VERIFY=1`）+ 禁用 L2 `api` 模式静默 `deterministic_fallback` + `tree_path` 垂直切片/LCA 树距离母版注入 + 模型与技术栈强制前置门禁 + `scenario_replay` 数值比较符修复 + 参考日志 Step 3 列表 `acceptance_criteria` 兼容**；全量 L0 门禁 **148/148 PASS / 1,431 ran / 14 skipped / 0 failures / 0 errors / 283.66s** + 4 套前端 JS 测试全绿；真实 API 跑通 **`proj-040363`（恶龙打工记）HTML5 SVG MVP 全 31/31 组（53/53 任务，152 SVG + 78 WAV + 44 JS/MJS，真实 Edge 无头启动零报错）**；重写 `README.md`）。此前已于 2026-12-25 达成 **`new-SE` 首次开启 `acceptance-basis/v3` + `XINTEG-STATIC-01` 跨模块接缝硬门 + `--model-claims` 的 Godot 4.7.2 全链路真 API `RELEASED`**（成品已归档 `release/godot/2026-12-25_one-click-door-godot_v1.0.0_1ff7725/`）。任何 AI 或成员接手本仓库，先读本文件，再读 `herme/` 与相关 `docs/`。
 > 本文件只写已实证的现状；状态变化后请随提交一起更新本文件对应段落。
 
 ## 1. 项目是什么
@@ -395,6 +395,7 @@ Godot TECH L1/audit 不再无条件要求 package.json（SSOT required_files 口
 - **克制巨石膨胀与摘要互锁**：`execution_plane/service.py`、`orchestrator/engine.py`、`se_contracts/scenario_runner.py` 已严重巨石化，严禁继续往单文件成百上千行堆砌，新逻辑先拆独立模块；**新增 `*_sha256` / `*_digest` / `*_generation` 硬阻断门必须先论证必要性**——仅「最终发布树、批准场景、必做组集合」作为不可变发布硬门，批次标签、临时运行参数、重启配置等过程态严禁与不可变摘要互锁。
 - **单测环境自包含**：新增/修改测试严禁隐式依赖本机 gitignored 配置（如 `.studio_engine_plugins.json`、`.orchestrator/_qa_settings.json`），涉及引擎插件或模型设置的测试必须显式传入或使用临时隔离目录。
 - **目录归档纪律（禁止根目录散落文件）**：所有 API 测试报告、阶段审计与修复记录统一写入 `docs/reports/`；经真实 API 全链 `RELEASED` 的可运行成品统一归档至 `release/<html5|godot>/`（禁放 Mock 产物）；面向人类的新人/展示项目全景说明维护在 `herme/`。严禁再往仓库根目录丢散落 `.md`/`.txt` 报告或重复目录。
+- **UI 与视觉统一规范（强制）**：后续所有 AI 与成员修改或新增任何前端页面（`studio_frontend/`、`deliberation_frontend/`、`frontend/` 及新页面），**必须遵循** [`docs/ui_design_system.md`](docs/ui_design_system.md)（唯一视觉标准，以 L1「沉静卡牌桌」Token、五态语义动效、常驻错误提示与 4 项核心信息原则为准；严禁硬编码角色数量、把过期 `RUNNING` 标成绿灯、裸抛原始 JSON 或新建平行主题文件）。
 
 ### 4.2 三级验证漏斗（不必每次减法都跑全链，也严禁攒几万行不测 API）
 

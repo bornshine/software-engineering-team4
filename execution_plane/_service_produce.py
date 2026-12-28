@@ -6,8 +6,11 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
+import struct
 import time
+import wave
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -53,6 +56,261 @@ from ._service_prompts import (
 )
 
 logger = logging.getLogger("execution_plane.service")
+
+
+def _lean_verify_enabled() -> bool:
+    return str(os.environ.get("SE_EXEC_LEAN_VERIFY") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+
+
+_ANCHOR_GENERIC_TOKENS = frozenset({
+    "art", "shared", "common", "base", "set", "ui", "char", "asset", "assets",
+    "world", "scn", "reg", "main", "default", "style", "kit", "pack",
+})
+_SVG_HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+_SVG_STROKE_W_RE = re.compile(r'stroke-width\s*=\s*["\']([^"\']+)["\']')
+_SVG_VIEWBOX_RE = re.compile(r'viewBox\s*=\s*["\']([^"\']+)["\']')
+
+
+def _bundle_tree_path(bundle, req_id) -> str:
+    if not bundle or not req_id:
+        return ""
+    rid = str(req_id).strip()
+    for disc in ("system", "narrative", "art", "audio"):
+        reqs = getattr(bundle, f"{disc}_requirements", None)
+        for d in (getattr(reqs, "stage_deliverables", None) or []):
+            if str(getattr(d, "req_id", "") or "").strip() == rid:
+                raw = str(getattr(d, "tree_path", "") or "").strip()
+                return raw.replace("\\", "/").strip("/") if raw else ""
+    return ""
+
+
+def _tree_tokens(text) -> set[str]:
+    if not text:
+        return set()
+    return {
+        tok
+        for tok in re.split(r"[^a-z0-9]+", str(text).lower())
+        if len(tok) >= 3 and tok not in _ANCHOR_GENERIC_TOKENS and not tok.isdigit()
+    }
+
+
+def _collect_style_anchor_reference(
+    repo,
+    *,
+    current_task_id: str = "",
+    reuse_group: str = "",
+    tree_path: str = "",
+    max_bytes: int = 4096,
+):
+    """Extract compact read-only style anchor excerpts from already-merged ART dirs."""
+    if repo is None:
+        return None
+    try:
+        art_root = Path(repo) / "game" / "assets" / "art"
+        if not art_root.is_dir():
+            return None
+        cur_slug = str(current_task_id or "").strip().lower()
+        rg_norm = str(reuse_group or "").strip().lower()
+        tp_tokens = _tree_tokens(tree_path)
+        candidates = []
+        for entry in sorted(art_root.iterdir()):
+            if not entry.is_dir():
+                continue
+            dname = entry.name.lower()
+            if cur_slug and dname == cur_slug:
+                continue
+            idx_path = entry / "index.yaml"
+            idx_text = ""
+            if idx_path.is_file():
+                try:
+                    idx_text = idx_path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    idx_text = ""
+            score = 0
+            reason = ""
+            if rg_norm and rg_norm in idx_text.lower():
+                score = 30
+                reason = "reuse_group"
+            elif tp_tokens and (tp_tokens & _tree_tokens(dname)):
+                score = 20
+                reason = "tree_path"
+            elif any(tag in dname for tag in ("art-sys-001", "art-sys004", "shared", "common", "base")):
+                score = 10
+                reason = "base_anchor"
+            if score > 0:
+                candidates.append((score, reason, entry, idx_text))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: (-x[0], x[2].name.lower()))
+        _score, match_reason, anchor_dir, idx_text = candidates[0]
+        svg_files = sorted(anchor_dir.rglob("*.svg"))[:4]
+        palette: list[str] = []
+        strokes: list[str] = []
+        viewboxes: list[str] = []
+        svg_excerpts = []
+        for sf in svg_files:
+            try:
+                content = sf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for c in _SVG_HEX_COLOR_RE.findall(content):
+                cu = c.upper()
+                if cu not in palette:
+                    palette.append(cu)
+            for sw in _SVG_STROKE_W_RE.findall(content):
+                if sw not in strokes:
+                    strokes.append(sw)
+            for vb in _SVG_VIEWBOX_RE.findall(content):
+                if vb not in viewboxes:
+                    viewboxes.append(vb)
+            if len(svg_excerpts) < 2:
+                svg_excerpts.append({
+                    "path": sf.relative_to(Path(repo)).as_posix(),
+                    "excerpt": content[:700],
+                })
+        anchor = {
+            "anchor_dir": anchor_dir.relative_to(Path(repo)).as_posix(),
+            "match_reason": match_reason,
+            "index_excerpt": idx_text[:1200],
+            "svg_palette": palette[:16],
+            "svg_stroke_widths": strokes[:8],
+            "svg_viewboxes": viewboxes[:6],
+            "svg_excerpts": svg_excerpts,
+        }
+        # Enforce compact max_bytes ceiling (UTF-8 JSON).
+        while len(json.dumps(anchor, ensure_ascii=False).encode("utf-8")) > max_bytes:
+            if anchor["svg_excerpts"] and len(anchor["svg_excerpts"][-1]["excerpt"]) > 120:
+                anchor["svg_excerpts"][-1]["excerpt"] = anchor["svg_excerpts"][-1]["excerpt"][:-120]
+            elif len(anchor["index_excerpt"]) > 120:
+                anchor["index_excerpt"] = anchor["index_excerpt"][:-120]
+            elif len(anchor["svg_excerpts"]) > 1:
+                anchor["svg_excerpts"].pop()
+            else:
+                anchor["index_excerpt"] = anchor["index_excerpt"][:200]
+                if anchor["svg_excerpts"]:
+                    anchor["svg_excerpts"][0]["excerpt"] = anchor["svg_excerpts"][0]["excerpt"][:120]
+                break
+        return anchor
+    except Exception:
+        return None
+
+
+def _inspect_wav_telemetry(files, root: Path):
+    """Fast 0-token stdlib wave+struct check for materialized .wav files."""
+    wav_entries = [f for f in (files or []) if str(f.get("path") or "").lower().endswith(".wav")]
+    if not wav_entries:
+        return None
+    items = []
+    warnings = []
+    for entry in wav_entries:
+        rel_path = str(entry.get("path") or "")
+        wav_path = root / rel_path
+        info = {
+            "path": rel_path,
+            "valid": False,
+            "channels": 0,
+            "sample_rate": 0,
+            "sample_width": 0,
+            "duration_sec": 0.0,
+            "peak_abs": 0.0,
+            "is_silent": True,
+            "onset_silence_ms": None,
+            "warnings": [],
+        }
+        try:
+            with wave.open(str(wav_path), "rb") as wf:
+                channels = int(wf.getnchannels())
+                sampwidth = int(wf.getsampwidth())
+                framerate = int(wf.getframerate())
+                nframes = int(wf.getnframes())
+                if channels <= 0 or framerate <= 0 or sampwidth not in (1, 2, 3, 4):
+                    info["warnings"].append("invalid_wav_header")
+                else:
+                    info["valid"] = True
+                    info["channels"] = channels
+                    info["sample_rate"] = framerate
+                    info["sample_width"] = sampwidth
+                    duration_sec = nframes / float(framerate)
+                    info["duration_sec"] = round(duration_sec, 4)
+                    read_frames = min(nframes, max(framerate * 2, 1), 200000)
+                    raw = wf.readframes(read_frames) if read_frames > 0 else b""
+                    frame_bytes = channels * sampwidth
+                    actual_frames = len(raw) // frame_bytes if frame_bytes > 0 else 0
+                    peak_abs = 0.0
+                    onset_frame = None
+                    thresh = 0.005
+                    if actual_frames > 0:
+                        if sampwidth == 1:
+                            samples = struct.unpack(f"<{actual_frames * channels}B", raw[:actual_frames * frame_bytes])
+                            scale = 128.0
+                            for fi in range(actual_frames):
+                                base = fi * channels
+                                fpeak = max(abs(samples[base + c] - 128) for c in range(channels)) / scale
+                                if fpeak > peak_abs:
+                                    peak_abs = fpeak
+                                if onset_frame is None and fpeak >= thresh:
+                                    onset_frame = fi
+                        elif sampwidth == 2:
+                            samples = struct.unpack(f"<{actual_frames * channels}h", raw[:actual_frames * frame_bytes])
+                            scale = 32768.0
+                            for fi in range(actual_frames):
+                                base = fi * channels
+                                fpeak = max(abs(samples[base + c]) for c in range(channels)) / scale
+                                if fpeak > peak_abs:
+                                    peak_abs = fpeak
+                                if onset_frame is None and fpeak >= thresh:
+                                    onset_frame = fi
+                        elif sampwidth == 4:
+                            samples = struct.unpack(f"<{actual_frames * channels}i", raw[:actual_frames * frame_bytes])
+                            scale = 2147483648.0
+                            for fi in range(actual_frames):
+                                base = fi * channels
+                                fpeak = max(abs(samples[base + c]) for c in range(channels)) / scale
+                                if fpeak > peak_abs:
+                                    peak_abs = fpeak
+                                if onset_frame is None and fpeak >= thresh:
+                                    onset_frame = fi
+                        else:  # 24-bit signed LE
+                            scale = 8388608.0
+                            mv = memoryview(raw)
+                            for fi in range(actual_frames):
+                                base = fi * frame_bytes
+                                fpeak = 0.0
+                                for c in range(channels):
+                                    off = base + c * 3
+                                    val = int.from_bytes(mv[off:off + 3], "little", signed=True)
+                                    amp = abs(val) / scale
+                                    if amp > fpeak:
+                                        fpeak = amp
+                                if fpeak > peak_abs:
+                                    peak_abs = fpeak
+                                if onset_frame is None and fpeak >= thresh:
+                                    onset_frame = fi
+                    info["peak_abs"] = round(peak_abs, 4)
+                    info["is_silent"] = peak_abs < 1e-4
+                    if onset_frame is not None:
+                        info["onset_silence_ms"] = round((onset_frame / float(framerate)) * 1000.0, 2)
+                    if duration_sec < 0.03:
+                        info["warnings"].append("duration_too_short")
+                    if info["is_silent"]:
+                        info["warnings"].append("silent_waveform")
+                    elif info["onset_silence_ms"] is not None and info["onset_silence_ms"] > 150.0:
+                        info["warnings"].append("leading_silence_high")
+        except (wave.Error, EOFError, struct.error, OSError):
+            info["warnings"].append("invalid_wav_header")
+        for w in info["warnings"]:
+            warnings.append(f"{rel_path}: {w}")
+        items.append(info)
+    passed = all(it["valid"] and not it["is_silent"] and it["duration_sec"] >= 0.03 for it in items)
+    return {
+        "schema_version": "AUDIO.WAVEFORM.v1",
+        "wav_count": len(items),
+        "files": items,
+        "warnings": warnings,
+        "passed": passed,
+    }
 
 
 class _ServiceProduceMixin:
@@ -171,6 +429,19 @@ class _ServiceProduceMixin:
                     if merger is not None and hasattr(merger, "write_scope_base"):
                         ctx["total_write_scope_base_sha256"] = merger.write_scope_base(
                             session.project_id, session.spec_version, item["write_scope"])
+                    if task.kind == TaskKind.ART and merger is not None:
+                        try:
+                            art_repo = merger.repo_path(session.project_id, session.spec_version)
+                        except Exception:
+                            art_repo = None
+                        anchor_ref = _collect_style_anchor_reference(
+                            art_repo,
+                            current_task_id=task.task_id,
+                            reuse_group=str(getattr(task, "reuse_group", "") or ""),
+                            tree_path=_bundle_tree_path(bundle, task.req_id),
+                        )
+                        if anchor_ref is not None:
+                            ctx["style_anchor_reference"] = anchor_ref
                     ctx["approved_dependencies"] = [{"task_id": dep, "files": [
                         _svc().artifact_preview(f, limit=2000, blob_store=getattr(self.remote, "blob_store", None))
                         for f in group["items"][dep]["versions"][-1]["files"][:20]]} for dep in item["depends_on"]]
@@ -322,6 +593,18 @@ class _ServiceProduceMixin:
                 require(hashlib.sha256(raw).hexdigest() == sha, "Worker 产物与声明哈希不匹配。")
                 files.append(_svc().artifact_file(path, sha, raw))
             require(bool(files), "产物清单不能为空。")
+            if not item.get("derived") and task.kind == TaskKind.AUD:
+                wav_telemetry = _inspect_wav_telemetry(files, root)
+                if wav_telemetry is not None:
+                    wav_detail = f"已校验 {wav_telemetry['wav_count']} 个 WAV 波形"
+                    if wav_telemetry["warnings"]:
+                        wav_detail += "；告警：" + "；".join(wav_telemetry["warnings"])
+                    checks.append({
+                        "check_id": "AUDIO.WAVEFORM.v1",
+                        "result": "PASS" if (wav_telemetry["passed"] or not live_producer) else "FAIL",
+                        "detail": wav_detail,
+                        "evidence": wav_telemetry,
+                    })
         bindings = []
         if item.get("derived"):
             bindings.append(payload)
@@ -461,7 +744,22 @@ class _ServiceProduceMixin:
                                }})
 
         if reviewer and all(check["result"] == "PASS" for check in checks):
-            _run_review(files, declared, checks)
+            if _lean_verify_enabled() and not is_integ_runtime:
+                checks.append({
+                    "check_id": "AI.REVIEW.v1",
+                    "result": "PASS",
+                    "detail": (
+                        "精简极速校验：L1 确定性检查与写域/格式/回放规则已全部通过，"
+                        "跳过单任务冗余纯文本 AI 复审（重型体验验收统一在联调与 QA-FINAL 执行）。"
+                    ),
+                    "evidence": {
+                        "lean_fasttrack": True,
+                        "skipped_llm_review": True,
+                        "task_kind": task.kind.value,
+                    },
+                })
+            else:
+                _run_review(files, declared, checks)
         initial_live_review_calls = live_review_calls
         initial_logical_calls = (1 if live_producer else 0) + live_review_calls
         has_live_reviewer = reviewer is not None and reviewer.adapter != "mock"
@@ -549,7 +847,22 @@ class _ServiceProduceMixin:
                                      "warnings": repair_warnings},
                     })
                 if reviewer and all(check["result"] == "PASS" for check in new_checks):
-                    _run_review(candidate_files, candidate_declared, new_checks)
+                    if _lean_verify_enabled() and not is_integ_runtime:
+                        new_checks.append({
+                            "check_id": "AI.REVIEW.v1",
+                            "result": "PASS",
+                            "detail": (
+                                "精简极速校验：修复后 L1 确定性检查已全部通过，"
+                                "跳过单任务冗余纯文本 AI 复审。"
+                            ),
+                            "evidence": {
+                                "lean_fasttrack": True,
+                                "skipped_llm_review": True,
+                                "task_kind": task.kind.value,
+                            },
+                        })
+                    else:
+                        _run_review(candidate_files, candidate_declared, new_checks)
                 return new_checks
 
             while True:

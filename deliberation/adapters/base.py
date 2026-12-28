@@ -587,11 +587,20 @@ class AdapterRegistry:
                 "error_message": "",
             }
 
+        raw_timeout = payload.get("timeout_sec")
+        try:
+            default_timeout = 55 if adapter.mode == "cli" else 25
+            timeout_sec = max(5, min(120, int(raw_timeout))) if raw_timeout is not None else default_timeout
+        except (TypeError, ValueError):
+            timeout_sec = 55 if adapter.mode == "cli" else 25
+        invoke_kwargs: Dict[str, Any] = {"timeout_sec": timeout_sec}
+        if adapter.mode == "api":
+            invoke_kwargs["max_attempts"] = 1
         resp = adapter.invoke(
             "connection_ping",
             '你是连接测试助手。请严格只返回 JSON 对象：{"ping":"ok"}，不要输出任何其他字符。',
             {"ping": "hello"},
-            timeout_sec=35,
+            **invoke_kwargs,
         )
         return {
             "ok": resp.ok,

@@ -15,19 +15,22 @@
   --surface-well: #111216;
 
   --border: rgba(255, 255, 255, 0.085);
-  --border-strong: rgba(255, 255, 255, 0.17);
+  --border-strong: rgba(255, 255, 255, 0.165);
   --inner-frame: rgba(255, 255, 255, 0.042);
 
   --text: #f2efe8;
   --text-sub: #d6d3cb;
+  --text-dim: #b4b2aa;
   --text-muted: #a19f97;
   --text-faint: #78766f;
 
   --gold: #d4b475;
+  --gold-bright: #e5ca93;
   --gold-soft: rgba(212, 180, 117, 0.13);
   --gold-border: rgba(212, 180, 117, 0.68);
   --gold-border-soft: rgba(212, 180, 117, 0.34);
   --gold-frame: rgba(212, 180, 117, 0.20);
+  --gold-ink: #151412;
 
   /* 四大游戏维度独立哑光高级色标（叙事金 / 玩法青 / 美术朱红 / 音频暮紫） */
   --p-narrative: #d4b475;
@@ -47,14 +50,34 @@
   --p-audio-border: rgba(159, 144, 219, 0.52);
 
   --ok: #6cb88c;
-  --ok-soft: rgba(108, 184, 140, 0.12);
+  --ok-text: #96ddb3;
+  --ok-soft: rgba(108, 184, 140, 0.13);
   --warn: #cfa058;
-  --warn-soft: rgba(207, 160, 88, 0.12);
+  --warn-text: #f0c97e;
+  --warn-soft: rgba(207, 160, 88, 0.13);
   --danger: #c45a45;
-  --danger-soft: rgba(196, 90, 69, 0.14);
+  --danger-text: #f0a695;
+  --danger-soft: rgba(196, 90, 69, 0.15);
+  --steel: #7ba1b7;
+  --steel-text: #a7cce2;
+  --steel-soft: rgba(123, 161, 183, 0.14);
+  --celadon: #6ca69e;
+  --celadon-text: #a9ded6;
+  --celadon-soft: rgba(108, 166, 158, 0.14);
+  --plum: #b18eb8;
+  --plum-text: #d3b8d9;
+  --plum-soft: rgba(177, 142, 184, 0.15);
 
   --radius-card: 16px;
+  --radius-panel: 14px;
+  --radius-control: 12px;
   --radius-btn: 10px;
+  --radius-chip: 8px;
+  --radius-pill: 999px;
+  --shadow-card: 0 14px 34px rgba(0, 0, 0, 0.42), 0 1px 0 rgba(255, 255, 255, 0.045) inset;
+  --shadow-modal: 0 24px 72px rgba(0, 0, 0, 0.68);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-card: cubic-bezier(0.22, 1, 0.36, 1);
   --font-sans: "Noto Sans SC", "PingFang SC", "DengXian", "Microsoft YaHei UI", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, monospace;
 }
@@ -531,6 +554,99 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
 }
 .hero-textarea::placeholder { color: #7f7d75; }
 .hero-textarea:focus { outline: none; border-color: var(--gold-border-soft); }
+
+/* Step 0 · 紧凑立项定调栏：项目规定时间（开发工期） */
+.dev-time-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  background: var(--surface-well);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.dev-time-label {
+  font-size: 12px;
+  color: var(--gold);
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.dev-time-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+.dev-time-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.02);
+  border: 1px solid var(--border);
+  color: var(--text-sub);
+  border-radius: 999px;
+  padding: 4px 11px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+.dev-time-chip .dtc-sub {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+.dev-time-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.dev-time-chip.active {
+  border-color: var(--gold-border);
+  background: var(--gold-soft);
+  color: var(--gold);
+  font-weight: 500;
+}
+.dev-time-chip.active .dtc-sub {
+  color: rgba(212, 180, 117, 0.8);
+}
+.dev-time-custom {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dev-time-input {
+  width: 84px;
+  padding: 4px 9px;
+  font-size: 12px;
+  font-family: var(--font-mono);
+  border-radius: 8px;
+}
+.dev-time-unit {
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+/* Step 1~5 · 醒目规定工期徽章 */
+.dev-hours-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--gold);
+  background: var(--gold-soft);
+  border: 1px solid var(--gold-border-soft);
+  padding: 2px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+  letter-spacing: 0.02em;
+}
 
 /* 更多设置折叠区（默认收起，保持极简） */
 .opt-toggle {
@@ -1446,10 +1562,69 @@ select.quiet-btn option { background: #17191d; color: var(--text); }
 .toast-root { position: fixed; bottom: 22px; right: 26px; display: flex; flex-direction: column; gap: 8px; z-index: 80; }
 .toast {
   background: #202228; border: 1px solid var(--border-strong); color: var(--text);
-  padding: 10px 16px; border-radius: 11px; font-size: 12.5px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.48);
+  padding: 10px 14px; border-radius: 11px; font-size: 12.5px; box-shadow: 0 12px 30px rgba(0, 0, 0, 0.48);
+  display: flex; align-items: flex-start; gap: 10px; max-width: 440px;
 }
+.toast-text { flex: 1; line-height: 1.45; word-break: break-word; }
+.toast-close {
+  background: transparent; border: 0; color: var(--text-muted); cursor: pointer;
+  font-size: 15px; line-height: 1; padding: 1px 3px; flex-shrink: 0;
+}
+.toast-close:hover { color: var(--text); }
 .toast.ok { border-color: rgba(108, 184, 140, 0.5); }
-.toast.err { border-color: rgba(196, 90, 69, 0.6); }
+.toast.err { border-color: rgba(196, 90, 69, 0.85); background: #2c1d1b; }
+
+.pitch-loop-hero {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid rgba(212, 180, 117, 0.34);
+  background: rgba(212, 180, 117, 0.08);
+}
+.flow-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-sub);
+}
+.flow-strip span:nth-child(odd) {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.top-loading-bar {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 3px;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: 0;
+  background: rgba(212, 180, 117, 0.12);
+  overflow: hidden;
+  transition: opacity 0.2s ease;
+}
+.top-loading-bar.active { opacity: 1; }
+.top-loading-bar::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: -35%;
+  width: 35%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--gold-bright), transparent);
+  animation: l1TopBarSlide 1.1s ease-in-out infinite;
+}
+@keyframes l1TopBarSlide {
+  0% { left: -35%; }
+  100% { left: 100%; }
+}
 
 .card-table-grid.is-rolling {
   opacity: 0.45;

@@ -1771,6 +1771,77 @@ def _apply_builtin_demo_rules(sc: ScenarioSpec) -> Tuple[Dict[str, Any], List[st
     return state, emitted
 
 
+_NUM_LITERAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_CMP_EXPR_RE = re.compile(
+    r"^(>=|<=|!=|==|>|<)\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$"
+)
+_RANGE_EXPR_RE = re.compile(
+    r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(?:~|\.\.)\s*"
+    r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$"
+)
+
+
+def _to_finite_number(value: Any) -> Optional[float]:
+    if type(value) in (int, float):
+        num = float(value)
+        return num if math.isfinite(num) else None
+    if isinstance(value, str):
+        s = value.strip()
+        if _NUM_LITERAL_RE.match(s):
+            try:
+                num = float(s)
+            except ValueError:
+                return None
+            return num if math.isfinite(num) else None
+    return None
+
+
+def _expected_state_matches(actual: Any, expected_v: Any) -> bool:
+    """Compare scenario actual state value against expected value.
+
+    Supports numeric comparator strings (`">1.0"`, `">=0"`, `"<5"`, `"<=3"`,
+    `"!=0"`, `"==2"`) and inclusive ranges (`"0.15~0.35"`, `"0..10"`) when
+    ``actual`` is numeric (int/float/numeric string, never bool).
+    Preserves exact literal equality for non-comparator strings, bools,
+    ints, floats, lists, and dicts.
+    """
+    if type(actual) in (float, int) and type(expected_v) in (float, int):
+        return (
+            math.isfinite(actual) and math.isfinite(expected_v)
+            and abs(actual - expected_v) < 1e-9
+        )
+    if isinstance(expected_v, str):
+        expr = expected_v.strip()
+        m_cmp = _CMP_EXPR_RE.match(expr)
+        if m_cmp:
+            num = _to_finite_number(actual)
+            rhs = float(m_cmp.group(2))
+            if num is None or not math.isfinite(rhs):
+                return False
+            op = m_cmp.group(1)
+            if op == ">":
+                return num > rhs
+            if op == ">=":
+                return num >= rhs - 1e-9
+            if op == "<":
+                return num < rhs
+            if op == "<=":
+                return num <= rhs + 1e-9
+            if op == "==":
+                return abs(num - rhs) < 1e-9
+            if op == "!=":
+                return abs(num - rhs) >= 1e-9
+        m_rng = _RANGE_EXPR_RE.match(expr)
+        if m_rng:
+            num = _to_finite_number(actual)
+            lo = float(m_rng.group(1))
+            hi = float(m_rng.group(2))
+            if num is None or not (math.isfinite(lo) and math.isfinite(hi)):
+                return False
+            return lo - 1e-9 <= num <= hi + 1e-9
+    return type(actual) is type(expected_v) and actual == expected_v
+
+
 def run_scenarios_replay_with_evidence(
     scenarios: List[ScenarioSpec],
     workdir: Path,
@@ -1953,10 +2024,7 @@ def run_scenarios_replay_with_evidence(
 
         for k, expected_v in sc.expect.final_state.items():
             actual = state.get(k)
-            if type(actual) in (float, int) and type(expected_v) in (float, int):
-                equal = abs(actual - expected_v) < 1e-9
-            else:
-                equal = type(actual) is type(expected_v) and actual == expected_v
+            equal = _expected_state_matches(actual, expected_v)
             if not equal:
                 shown = format(actual, ".17g") if isinstance(actual, float) else repr(actual)
                 sc_errors.append(f"{sc.scenario_id}: 期望 {k}={expected_v!r}，实际={shown}")

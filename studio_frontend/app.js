@@ -100,11 +100,22 @@
     poolExcludeExpensive: false,
     poolAllowNonMagpie: true,
     poolBusy: false,
+    poolDirty: false,
+    poolSearch: "",
+    poolFilterTab: "enabled", // "enabled" | "all" | "cli" | "manual"
     poolLastNotice: [],
     // 引擎插件中心状态
     pluginData: null,
     pluginBusy: false,
     scaffoldOpen: false,
+    // 跨层统一实时状态 + 全局停机/人工审核大弹窗
+    liveStatus: null,
+    liveStatusPid: "",
+    attentionOpen: false,
+    attentionDismissedKey: "",
+    attentionRenderedSig: "",
+    attentionBusy: false,
+    attentionFeedbacks: {},
   };
 
   function esc(val) {
@@ -722,6 +733,7 @@
     renderHeader();
     refreshActiveProjectEvidence(false);
     renderVerificationBanner();
+    void pollActiveProjectLive();
   }
 
   function truthForLink(item) {
@@ -891,6 +903,7 @@
     $("btn-layer-delib").classList.toggle("active", !overlay && state.activeLayer === "deliberation");
     $("btn-layer-orch").classList.toggle("active", !overlay && state.activeLayer === "orchestrator");
     $("btn-layer-exec").classList.toggle("active", !overlay && state.activeLayer === "execution");
+    renderAttentionModal();
   }
 
   function switchLayer(layer, { projectId = null, silentHash = false } = {}) {
@@ -912,6 +925,7 @@
     if (!silentHash) {
       updateStudioHash(target, effectivePid);
     }
+    renderStudioLiveStrip();
 
     if (target === "execution") {
       const frame = $("frame-execution");
@@ -1176,9 +1190,16 @@
   async function refreshStudioStatus() {
     try {
       state.studioStatus = await apiGet("/api/studio/status");
+      const engEl = $("studio-active-engine");
+      const ep = state.studioStatus?.engine_plugins_summary || state.studioStatus?.engine_plugins || state.pluginData || null;
+      const defId = ep?.default_plugin_id || ep?.active_plugin_id || "";
+      if (engEl && defId) {
+        engEl.textContent = defId === "html5-web" ? "HTML5" : defId === "godot4-2d" ? "Godot4" : defId === "web-canvas-ts" ? "WebTS" : defId;
+      }
       renderHeader();
       refreshActiveProjectEvidence(false);
       renderVerificationBanner();
+      void pollActiveProjectLive();
       if (state.linksOpen) {
         renderLinksPopover();
         loadLinkEvidenceForLinks();
@@ -1215,8 +1236,31 @@
     if (provider === "google" || provider === "gemini-cli" || provider === "agy-cli") return "GEMINI_API_KEY";
     if (provider === "anthropic" || provider === "claude-cli") return "ANTHROPIC_API_KEY";
     if (provider === "deepseek") return "DEEPSEEK_API_KEY";
+    if (provider === "ollama") return "OLLAMA_API_KEY";
     return "OPENAI_API_KEY";
   }
+
+  function defaultBaseFor(provider) {
+    if (provider === "magpie") return "http://127.0.0.1:3425/v1";
+    if (provider === "openai") return "https://api.openai.com/v1";
+    if (provider === "anthropic") return "https://api.anthropic.com/v1";
+    if (provider === "google") return "https://generativelanguage.googleapis.com/v1beta";
+    if (provider === "deepseek") return "https://api.deepseek.com/v1";
+    if (provider === "ollama") return "http://127.0.0.1:11434/v1";
+    if (provider === "lmstudio") return "http://127.0.0.1:1234/v1";
+    return "";
+  }
+
+  const KNOWN_DEFAULT_BASES = new Set([
+    "",
+    "http://127.0.0.1:3425/v1",
+    "https://api.openai.com/v1",
+    "https://api.anthropic.com/v1",
+    "https://generativelanguage.googleapis.com/v1beta",
+    "https://api.deepseek.com/v1",
+    "http://127.0.0.1:11434/v1",
+    "http://127.0.0.1:1234/v1",
+  ]);
 
   function hydratePoolState(data) {
     state.poolData = data;
@@ -1224,6 +1268,7 @@
     state.poolSingleId = data.single_model_id || "";
     state.poolOverrides = { ...(data.overrides || {}) };
     state.poolEndpoints = [...(data.custom_endpoints || [])];
+    state.poolDirty = false;
     const df = data.discovery_filter || {};
     if (typeof df.allow_cli === "boolean") state.poolAllowCli = df.allow_cli;
     if (typeof df.exclude_expensive === "boolean") state.poolExcludeExpensive = df.exclude_expensive;
@@ -1362,6 +1407,14 @@
 
   function renderModelsPanel() {
     const root = $("panel-models");
+    const prevScroll = root.scrollTop;
+    const prevRecScroll = root.querySelector(".rec-scroll-box")?.scrollTop || 0;
+    const prevPoolScroll = root.querySelector(".model-list.scrollable-pool")?.scrollTop || 0;
+    const prevFocusEl = document.activeElement;
+    const keepSearchFocus = Boolean(prevFocusEl && prevFocusEl.id === "mp-model-search");
+    const prevSelStart = keepSearchFocus ? prevFocusEl.selectionStart : null;
+    const prevSelEnd = keepSearchFocus ? prevFocusEl.selectionEnd : null;
+
     const data = state.poolData || {};
     const discovery = data.discovery || data.local_env || {};
     const sources = discovery.sources || [];
@@ -1372,9 +1425,31 @@
 
     const enabledChat = state.poolModels.filter((m) => m.enabled && m.available !== false && (m.modality || "chat") === "chat");
     const allChatModels = state.poolModels.filter((m) => m.available !== false && (m.modality || "chat") === "chat");
+    const cliModels = state.poolModels.filter((m) => m.adapter === "cli");
+    const manualModels = state.poolModels.filter((m) => m.origin === "manual");
     const cliCount = enabledChat.filter((m) => m.adapter === "cli").length;
     const activeSingleId = state.poolSingleId || (enabledChat[0]?.id || allChatModels[0]?.id || "");
     if (!state.poolSingleId && activeSingleId) state.poolSingleId = activeSingleId;
+
+    // 默认看已启用；若当前没有任何已启用模型或刚点「手动添加」，自动展示全部
+    let activeTab = state.poolFilterTab || "enabled";
+    if (activeTab === "enabled" && !state.poolModels.some((m) => m.enabled)) activeTab = "all";
+    const searchQ = (state.poolSearch || "").trim().toLowerCase();
+    const visibleModels = state.poolModels
+      .map((m, idx) => ({ m, idx }))
+      .filter(({ m }) => {
+        if (activeTab === "enabled" && !m.enabled) return false;
+        if (activeTab === "cli" && m.adapter !== "cli") return false;
+        if (activeTab === "manual" && m.origin !== "manual") return false;
+        if (searchQ) {
+          const hay = `${m.label || ""} ${m.model || ""} ${m.provider || ""} ${m.runtime || ""} ${m.vendor || ""} ${m.source_name || ""}`.toLowerCase();
+          if (!hay.includes(searchQ)) return false;
+        }
+        return true;
+      });
+
+    const activeStratMeta = strategies.find((s) => s.id === state.poolStrategy) || null;
+    const overrideCount = Object.keys(state.poolOverrides || {}).length;
 
     const sourcesHtml = sources
       .map((src) => {
@@ -1409,50 +1484,62 @@
       .map((w) => `<div class="warn-banner">⚠ ${esc(w)}</div>`)
       .join("");
 
-    const modelsHtml = state.poolModels.length
-      ? state.poolModels
-          .map((m, idx) => {
+    const modelsHtml = visibleModels.length
+      ? visibleModels
+          .map(({ m, idx }) => {
             const isCli = m.adapter === "cli";
-            const pOpts = isCli ? ["agy-cli", "claude-cli", "codex-cli", "gemini-cli"] : ["magpie", "compatible", "openai", "anthropic", "google", "deepseek"];
+            const pOpts = isCli
+              ? ["agy-cli", "claude-cli", "codex-cli", "gemini-cli"]
+              : ["magpie", "openai", "anthropic", "google", "deepseek", "ollama", "lmstudio", "compatible"];
             const curProv = pOpts.includes(isCli ? m.runtime : m.provider) ? (isCli ? m.runtime : m.provider) : pOpts[0];
             const tr = m._testRes;
+            const ps = m.probe_status || "";
+            const probeChip = ps === "ok"
+              ? `<span class="chip ok" title="上次实测：${esc(m.probed_at || "")}">✓ 实测 ${m.probe_latency_sec ?? 0}s</span>`
+              : ps === "fail"
+                ? `<span class="chip bad" title="${esc(m.probe_error || "实测失败")}">✗ 实测失败</span>`
+                : `<span class="chip">未测</span>`;
             const testHtml = tr
               ? `<div style="font-size:11.5px; color:${tr.ok ? "var(--ok)" : "#f0b3a6"}">${tr.ok ? `✓ 连通正常（${tr.latency_sec ?? 0}s）` : `✕ ${esc(tr.error_message || "连通失败")}`}</div>`
-              : "";
+              : ps === "fail" && m.probe_error
+                ? `<div style="font-size:11.5px; color:#f0b3a6">上次实测失败：${esc(m.probe_error)}</div>`
+                : "";
             const tagsHtml = (m.tags || [])
-              .slice(0, 5)
+              .slice(0, 4)
               .map((t) => `<span class="chip">${esc(tagLabels[t] || t)}</span>`)
               .join("");
             const isCurrentSingle = state.poolStrategy === "single_model" && state.poolSingleId === m.id;
             const isChat = (m.modality || "chat") === "chat";
             return `
-              <div class="model-row ${m.enabled ? "" : "is-disabled"} ${isCurrentSingle ? "is-single-target" : ""}">
+              <div class="model-row ${m.enabled ? "is-enabled" : "is-unchecked"} ${isCurrentSingle ? "is-single-target" : ""}">
                 <div class="model-row-main">
-                  <div class="model-row-left">
+                  <label class="model-row-left model-toggle-hit" title="${m.enabled ? "点击移出自动推荐候选池" : "点击勾选加入多模型候选池"}">
                     <input type="checkbox" data-mp-toggle="${idx}" ${m.enabled ? "checked" : ""} />
                     <div style="min-width:0;">
                       <div class="model-title-line">
                         <span class="status-dot ${m.enabled ? "ok" : "muted"}"></span>
                         <strong>${esc(m.label || m.model || m.runtime)}</strong>
+                        <span class="chip ${m.enabled ? "ok" : ""}">${m.enabled ? "已入池" : "未勾选"}</span>
+                        ${probeChip}
                         <span class="chip ${isCli ? "cli" : "gold"}">${esc(isCli ? "本地 CLI" : m.source_name || m.provider)}</span>
                         <span class="chip">${esc(VENDOR_ZH[m.vendor] || m.vendor || "自定义")}</span>
                         ${m.origin === "manual" ? `<span class="chip">手动</span>` : ""}
-                        ${isCurrentSingle ? `<span class="chip gold">★ 当前全局单模型</span>` : ""}
+                        ${isCurrentSingle ? `<span class="chip gold">★ 当前单模型</span>` : ""}
                       </div>
                       <div class="model-sub-line">
                         <code>${esc(isCli ? m.cli_path || m.runtime : m.model)}</code>
                         ${tagsHtml}
                       </div>
                     </div>
-                  </div>
+                  </label>
                   <div class="panel-actions">
-                    ${
-                      isChat
-                        ? `<button type="button" class="studio-btn btn-xs ${isCurrentSingle ? "gold-outline" : ""}" data-mp-use-single="${esc(m.id)}" ${state.poolBusy ? "disabled" : ""} title="一键将三层全部 Agent 切换为只用此模型并立即保存同步">${isCurrentSingle ? "✓ 全局单模型" : "⚡ 设为全局单模型"}</button>`
-                        : ""
-                    }
                     <button type="button" class="studio-btn btn-xs" data-mp-test="${idx}" ${m._testing ? "disabled" : ""}>${m._testing ? "测通中…" : "测通"}</button>
                     <button type="button" class="studio-btn btn-xs" data-mp-expand="${idx}">${m._expanded ? "收起 ▴" : "编辑 ▾"}</button>
+                    ${
+                      isChat
+                        ? `<button type="button" class="studio-btn btn-xs ${isCurrentSingle ? "gold-outline" : ""}" data-mp-use-single="${esc(m.id)}" ${state.poolBusy ? "disabled" : ""} title="将三层全部岗位切换为仅使用此单一模型并立即保存">${isCurrentSingle ? "✓ 全局单模型" : "设为单模型"}</button>`
+                        : ""
+                    }
                   </div>
                 </div>
                 ${testHtml}
@@ -1466,10 +1553,10 @@
                         <select class="sp-select" data-mp-field="provider" data-mp-idx="${idx}">
                           ${pOpts.map((p) => `<option value="${p}" ${curProv === p ? "selected" : ""}>${p}</option>`).join("")}
                         </select>
-                        <input class="sp-input" data-mp-field="model" data-mp-idx="${idx}" value="${esc(m.model || "")}" placeholder="${isCli ? "留空用默认模型" : "模型名，如 qwen2.5:14b"}" />
+                        <input class="sp-input" data-mp-field="model" data-mp-idx="${idx}" value="${esc(m.model || "")}" placeholder="${isCli ? "模型名（如 gemini-helium-high）" : "模型名（如 gemini-2.5-pro / qwen2.5:14b）"}" />
                         <input class="sp-input" data-mp-field="label" data-mp-idx="${idx}" value="${esc(m.label || "")}" placeholder="显示名称" />
-                        <input class="sp-input" data-mp-field="api_base" data-mp-idx="${idx}" value="${esc(m.api_base || "")}" placeholder="API Base URL" ${isCli ? "disabled" : ""} />
-                        <input class="sp-input" type="password" data-mp-field="_newKey" data-mp-idx="${idx}" value="${esc(m._newKey || "")}" placeholder="API Key（本地网关可留空）" />
+                        <input class="sp-input" data-mp-field="api_base" data-mp-idx="${idx}" value="${esc(m.api_base || "")}" placeholder="${isCli ? "本地 CLI 无需填 API Base" : "API Base URL"}" ${isCli ? "disabled" : ""} />
+                        <input class="sp-input" type="password" data-mp-field="_newKey" data-mp-idx="${idx}" value="${esc(m._newKey || "")}" placeholder="API Key（走环境变量或本地网关可留空）" />
                         <button type="button" class="studio-btn btn-xs danger-outline" data-mp-remove="${idx}">移出模型池</button>
                       </div>`
                     : ""
@@ -1477,7 +1564,9 @@
               </div>`;
           })
           .join("")
-      : `<div class="warn-banner">本机当前未扫描到任何运行中的本地模型网关或 CLI。请先启动 Magpie / Ollama / LM Studio 或安装 Claude / Codex / Gemini CLI 后点击右上角「↻ 刷新扫描本地模型」，或点击「+ 手动添加模型」。</div>`;
+      : state.poolModels.length
+        ? `<div class="warn-banner">当前筛选条件下没有匹配的模型。可以清空搜索词，或切换到「全部 (${state.poolModels.length})」查看并勾选本机已发现模型。</div>`
+        : `<div class="warn-banner">本机当前未扫描到任何运行中的本地模型网关或 CLI。请先启动 Magpie / Ollama / LM Studio 或安装 Claude / Codex / Gemini CLI 后点击右上角「↻ 刷新扫描」，或点击「+ 手动添加模型」。</div>`;
 
     // 三层 Agent 推荐列表（按层筛选）
     const filteredRouting = allRouting.filter(
@@ -1491,8 +1580,6 @@
     const liveForRole = (r) => {
       if (r.layer === "deliberation") return (liveApplied.deliberation || {})[r.key] || "";
       if (r.layer === "orchestrator") {
-        // Each orchestrator-side role (QA verifier / DAG architect) has its own live
-        // slot; prefer the per-role map and fall back to the legacy single QA field.
         const byKey = (liveApplied.orchestrator || {})[r.key];
         if (byKey) return byKey;
         if (r.key === "orch::ROLE_DAG_ARCHITECT") return liveApplied.orchestrator_arch || "";
@@ -1545,24 +1632,104 @@
       )
       .join("");
 
+    const singleModelBarHtml =
+      state.poolStrategy === "single_model"
+        ? `<div class="single-model-bar is-active">
+            <span class="single-model-label">🎯 指定单模型一键全托管：</span>
+            <select id="mp-single-select" class="sp-select" ${!allChatModels.length || state.poolBusy ? "disabled" : ""}>
+              ${
+                allChatModels.length
+                  ? allChatModels
+                      .map(
+                        (m) =>
+                          `<option value="${esc(m.id)}" ${activeSingleId === m.id ? "selected" : ""}>${esc(m.label || m.model || m.runtime)} · ${esc(m.adapter === "cli" ? "本地 CLI" : m.source_name || m.provider)}${m.enabled ? "" : "（未勾选，点击将自动启用）"}</option>`
+                      )
+                      .join("")
+                  : `<option value="">暂无可用模型，请先刷新扫描</option>`
+              }
+            </select>
+            <button type="button" class="studio-btn primary btn-xs" id="mp-apply-single" ${!allChatModels.length || state.poolBusy ? "disabled" : ""}>⚡ 一键全员使用此模型（同步三层）</button>
+          </div>`
+        : "";
+
+    const dirtyBannerHtml = state.poolDirty
+      ? `<div class="dirty-apply-bar">
+          <span>当前为 <strong>${esc(activeStratMeta ? activeStratMeta.name : state.poolStrategy)}</strong> 预览，尚未同步到三层服务；可继续调整下方任意岗位，或直接点右侧按钮生效。</span>
+          <button type="button" class="studio-btn primary btn-xs" id="mp-apply-inline" ${state.poolBusy ? "disabled" : ""}>✦ 立即应用到三层</button>
+        </div>`
+      : "";
+
     root.innerHTML = `
       <div class="panel-inner">
-        <div class="panel-header">
+        <div class="panel-header sticky-head">
           <div>
-            <h2>动态本地模型中心 · 三层 Agent 智能推荐</h2>
-            <p class="panel-sub">实时探测本机运行中的网关（Magpie / Ollama / LM Studio）与本地 CLI；未启动的反代服务不会伪造模型。上次扫描：${esc(discovery.scanned_at || "刚刚")}</p>
+            <h2>动态模型中心 · 三层 Agent 岗位配置</h2>
+            <p class="panel-sub">先选策略并在下方直接为 L1 / L2 / L3 岗位指定模型，再点右侧「保存并同步」生效 · 当前已入池 ${enabledChat.length} / 共 ${state.poolModels.length} 个模型</p>
           </div>
           <div class="panel-actions">
-            <button type="button" class="studio-btn" id="mp-refresh" ${state.poolBusy ? "disabled" : ""}>${state.poolBusy ? "扫描中…" : "↻ 刷新扫描本地模型"}</button>
+            ${state.poolDirty ? `<span class="chip gold">● 待保存</span>` : ""}
+            <button type="button" class="studio-btn" id="mp-refresh" ${state.poolBusy ? "disabled" : ""}>${state.poolBusy ? "扫描中…" : "↻ 刷新扫描"}</button>
             <button type="button" class="studio-btn" id="mp-add-manual">+ 手动添加模型</button>
             <button type="button" class="studio-btn primary" id="mp-apply-all" ${state.poolBusy ? "disabled" : ""}>✦ 保存并同步应用到三层</button>
             <button type="button" class="studio-btn" id="mp-close">返回工作台</button>
           </div>
         </div>
 
+        <div class="sp-card gold">
+          <div class="sp-card-head">
+            <div>
+              <span class="sp-card-title">① 选择调度策略 & 直接配置三层岗位模型</span>
+              <div class="panel-sub">${esc(activeStratMeta ? activeStratMeta.desc : "点击策略按钮即时重算三层推荐；点击任意岗位胶囊或下拉即可单独指定并立即保存。")}</div>
+            </div>
+            <div class="panel-actions">${strategyBtns}</div>
+          </div>
+          ${singleModelBarHtml}
+          ${dirtyBannerHtml}
+          ${warningsHtml}
+          <div class="sp-card-head" style="padding-top:6px; border-top:1px solid var(--border);">
+            <div class="layer-filter-tabs">
+              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "all" ? "gold-outline" : ""}" data-mp-lfilter="all">全部三层 (${allRouting.length})</button>
+              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "deliberation" ? "gold-outline" : ""}" data-mp-lfilter="deliberation">L1 策划构思</button>
+              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "orchestrator" ? "gold-outline" : ""}" data-mp-lfilter="orchestrator">L2 编排验收</button>
+              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "execution" ? "gold-outline" : ""}" data-mp-lfilter="execution">L3 产出执行</button>
+            </div>
+            <div class="panel-actions">
+              ${overrideCount ? `<button type="button" class="studio-btn btn-xs" id="mp-clear-overrides" ${state.poolBusy ? "disabled" : ""}>恢复自动推荐（清除 ${overrideCount} 项手动指定）</button>` : ""}
+              <button type="button" class="studio-btn btn-xs" id="mp-jump-pool">管理候选模型池 (${enabledChat.length}/${state.poolModels.length}) ↓</button>
+            </div>
+          </div>
+          <div class="rec-scroll-box">${recsHtml}</div>
+        </div>
+
+        <div class="sp-card" id="mp-pool-card">
+          <div class="sp-card-head">
+            <div>
+              <span class="sp-card-title">② 候选模型池（决定哪些模型可参与自动推荐与下拉选择）</span>
+              <div class="panel-sub">勾选复选框即可加入/移出多模型候选池；点击「编辑 ▾」修改型号或填 API Key；点击「测通」验证连通性。</div>
+            </div>
+            <div class="panel-actions">
+              <button type="button" class="studio-btn btn-xs gold-outline" id="mp-probe-visible" ${!visibleModels.length || state.poolBusy ? "disabled" : ""}>${state.poolBusy ? "实测中…" : "⚡ 测通当前列表"}</button>
+              <button type="button" class="studio-btn btn-xs" id="mp-keep-ok-only" ${!state.poolModels.some((m) => m.probe_status === "fail" && m.enabled) || state.poolBusy ? "disabled" : ""}>停用失败模型</button>
+              <button type="button" class="studio-btn btn-xs" id="mp-add-manual-2">+ 手动添加模型</button>
+              <button type="button" class="studio-btn btn-xs" id="mp-enable-visible" ${!visibleModels.length ? "disabled" : ""}>勾选当前列表</button>
+              <button type="button" class="studio-btn btn-xs" id="mp-disable-visible" ${!visibleModels.length ? "disabled" : ""}>取消当前列表</button>
+            </div>
+          </div>
+          <div class="pool-toolbar">
+            <div class="layer-filter-tabs">
+              <button type="button" class="studio-btn btn-xs ${activeTab === "enabled" ? "gold-outline" : ""}" data-mp-ftab="enabled">已入池 (${state.poolModels.filter((m) => m.enabled).length})</button>
+              <button type="button" class="studio-btn btn-xs ${activeTab === "all" ? "gold-outline" : ""}" data-mp-ftab="all">全部 (${state.poolModels.length})</button>
+              <button type="button" class="studio-btn btn-xs ${activeTab === "cli" ? "gold-outline" : ""}" data-mp-ftab="cli">本地 CLI (${cliModels.length})</button>
+              <button type="button" class="studio-btn btn-xs ${activeTab === "manual" ? "gold-outline" : ""}" data-mp-ftab="manual">手动添加 (${manualModels.length})</button>
+            </div>
+            <input id="mp-model-search" class="sp-input pool-search-input" value="${esc(state.poolSearch || "")}" placeholder="搜索模型名 / 厂商 / 来源（共 ${state.poolModels.length} 个）…" />
+          </div>
+          <div class="model-list scrollable-pool">${modelsHtml}</div>
+        </div>
+
         <div class="sp-card">
           <div class="sp-card-head">
-            <span class="sp-card-title">本机模型来源实时状态（${enabledChat.length} 可用对话模型 · 其中 ${cliCount} 个本地 CLI）</span>
+            <span class="sp-card-title">③ 本机模型来源与扫描设置（${enabledChat.length} 可用对话模型 · 其中 ${cliCount} 个本地 CLI · 上次扫描：${esc(discovery.scanned_at || "刚刚")}）</span>
             <div class="sp-inline-form">
               <input id="mp-custom-ep" class="sp-input" placeholder="添加自定义本地反代地址，如 http://127.0.0.1:8045/v1" />
               <button type="button" class="studio-btn btn-xs" id="mp-add-ep">添加并扫描</button>
@@ -1589,48 +1756,20 @@
               : ""
           }
         </div>
-
-        <div class="sp-card gold">
-          <div class="sp-card-head">
-            <span class="sp-card-title">推荐与调度策略（点击即实时重算下方三层分配）</span>
-            <div class="panel-actions">${strategyBtns}</div>
-          </div>
-          <div class="single-model-bar ${state.poolStrategy === "single_model" ? "is-active" : ""}">
-            <span class="single-model-label">🎯 指定单模型一键全托管：</span>
-            <select id="mp-single-select" class="sp-select" ${!allChatModels.length || state.poolBusy ? "disabled" : ""}>
-              ${
-                allChatModels.length
-                  ? allChatModels
-                      .map(
-                        (m) =>
-                          `<option value="${esc(m.id)}" ${activeSingleId === m.id ? "selected" : ""}>${esc(m.label || m.model || m.runtime)} · ${esc(m.adapter === "cli" ? "本地 CLI" : m.source_name || m.provider)}${m.enabled ? "" : "（未勾选，点击将自动启用）"}</option>`
-                      )
-                      .join("")
-                  : `<option value="">暂无可用模型，请先刷新扫描</option>`
-              }
-            </select>
-            <button type="button" class="studio-btn primary btn-xs" id="mp-apply-single" ${!allChatModels.length || state.poolBusy ? "disabled" : ""}>⚡ 一键全员使用此模型（同步三层）</button>
-          </div>
-          ${warningsHtml}
-          <div class="model-list">${modelsHtml}</div>
-        </div>
-
-        <div class="sp-card">
-          <div class="sp-card-head">
-            <div>
-              <span class="sp-card-title">各工作 Agent 本机模型与 CLI 推荐方案（覆盖 L1 策划 / L2 编排验收 / L3 执行生产）</span>
-              <div class="panel-sub">点击任意推荐胶囊可立即锁定该 Agent 的专属模型，保存后同步热生效至全部三层。</div>
-            </div>
-            <div class="layer-filter-tabs">
-              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "all" ? "gold-outline" : ""}" data-mp-lfilter="all">全部三层 (${allRouting.length})</button>
-              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "deliberation" ? "gold-outline" : ""}" data-mp-lfilter="deliberation">L1 策划构思</button>
-              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "orchestrator" ? "gold-outline" : ""}" data-mp-lfilter="orchestrator">L2 编排验收</button>
-              <button type="button" class="studio-btn btn-xs ${state.poolLayerFilter === "execution" ? "gold-outline" : ""}" data-mp-lfilter="execution">L3 产出执行</button>
-            </div>
-          </div>
-          ${recsHtml}
-        </div>
       </div>`;
+
+    root.scrollTop = prevScroll;
+    const recBoxEl = root.querySelector(".rec-scroll-box");
+    if (recBoxEl) recBoxEl.scrollTop = prevRecScroll;
+    const poolBoxEl = root.querySelector(".model-list.scrollable-pool");
+    if (poolBoxEl) poolBoxEl.scrollTop = prevPoolScroll;
+    if (keepSearchFocus && $("mp-model-search")) {
+      const sEl = $("mp-model-search");
+      sEl.focus();
+      if (prevSelStart !== null && prevSelEnd !== null) {
+        try { sEl.setSelectionRange(prevSelStart, prevSelEnd); } catch (_) { /* ignore */ }
+      }
+    }
 
     $("mp-close").onclick = () => setOverlay(null);
     const doRefresh = async () => {
@@ -1679,6 +1818,7 @@
     if ($("mp-single-select")) {
       $("mp-single-select").onchange = (e) => {
         state.poolSingleId = e.target.value;
+        state.poolDirty = true;
         if (state.poolStrategy === "single_model") {
           void previewPoolRouting();
         }
@@ -1693,6 +1833,25 @@
           return;
         }
         void applyPoolToAllLayers({ forceSingleModelId: chosen });
+      };
+    }
+
+    if ($("mp-apply-inline")) {
+      $("mp-apply-inline").onclick = () => void applyPoolToAllLayers();
+    }
+
+    if ($("mp-clear-overrides")) {
+      $("mp-clear-overrides").onclick = async () => {
+        state.poolOverrides = {};
+        state.poolDirty = true;
+        await previewPoolRouting();
+        toast("已清除手动指定，下方已恢复策略自动推荐；点击「立即应用到三层」生效", "ok");
+      };
+    }
+
+    if ($("mp-jump-pool")) {
+      $("mp-jump-pool").onclick = () => {
+        $("mp-pool-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
       };
     }
 
@@ -1721,13 +1880,14 @@
     root.querySelectorAll("[data-mp-strategy]").forEach((btn) => {
       btn.onclick = async () => {
         state.poolStrategy = btn.dataset.mpStrategy;
+        state.poolDirty = true;
         if (state.poolStrategy === "single_model" && !state.poolSingleId) {
           const first = state.poolModels.find((m) => m.enabled && (m.modality || "chat") === "chat");
           if (first) state.poolSingleId = first.id;
         }
         await previewPoolRouting();
         const stMeta = strategies.find((s) => s.id === state.poolStrategy);
-        toast(`已切换预览「${stMeta ? stMeta.name : state.poolStrategy}」，下方三层推荐已实时重算；点击「保存并同步应用到三层」生效`, "ok");
+        toast(`已切换预览「${stMeta ? stMeta.name : state.poolStrategy}」，下方三层岗位分配已重算；点击「立即应用到三层」生效`, "ok");
       };
     });
 
@@ -1738,7 +1898,75 @@
       };
     });
 
-    $("mp-add-manual").onclick = () => {
+    root.querySelectorAll("[data-mp-ftab]").forEach((btn) => {
+      btn.onclick = () => {
+        state.poolFilterTab = btn.dataset.mpFtab;
+        renderModelsPanel();
+      };
+    });
+
+    if ($("mp-model-search")) {
+      $("mp-model-search").oninput = (e) => {
+        state.poolSearch = e.target.value;
+        renderModelsPanel();
+      };
+    }
+
+    if ($("mp-probe-visible")) {
+      $("mp-probe-visible").onclick = async () => {
+        const ids = visibleModels.map(({ m }) => m.id).filter(Boolean);
+        if (!ids.length) return;
+        state.poolBusy = true;
+        renderModelsPanel();
+        try {
+          const res = await apiPost("/api/studio/model-pool/probe", {
+            model_ids: ids,
+            disable_failed: false,
+          });
+          hydratePoolState(res);
+          const sum = res.probe_summary || {};
+          toast(`实测完成：通过 ${sum.ok || 0} / 失败 ${sum.fail || 0}（失败模型将在自动推荐中被优先跳过）`, sum.fail ? "warn" : "ok");
+        } catch (err) {
+          toast(`批量测通失败：${err.message}`, "err");
+        } finally {
+          state.poolBusy = false;
+          renderModelsPanel();
+        }
+      };
+    }
+
+    if ($("mp-keep-ok-only")) {
+      $("mp-keep-ok-only").onclick = () => {
+        let count = 0;
+        for (const m of state.poolModels) {
+          if (m.enabled && m.probe_status === "fail") {
+            m.enabled = false;
+            count += 1;
+          }
+        }
+        state.poolDirty = true;
+        void previewPoolRouting();
+        toast(`已取消勾选 ${count} 个实测失败的模型；点击「立即应用到三层」生效`, "ok");
+      };
+    }
+
+    if ($("mp-enable-visible")) {
+      $("mp-enable-visible").onclick = () => {
+        for (const { idx } of visibleModels) state.poolModels[idx].enabled = true;
+        state.poolDirty = true;
+        void previewPoolRouting();
+      };
+    }
+
+    if ($("mp-disable-visible")) {
+      $("mp-disable-visible").onclick = () => {
+        for (const { idx } of visibleModels) state.poolModels[idx].enabled = false;
+        state.poolDirty = true;
+        void previewPoolRouting();
+      };
+    }
+
+    const addManualModel = () => {
       state.poolModels.unshift({
         id: `manual::${Date.now()}`,
         label: "自定义模型",
@@ -1746,8 +1974,8 @@
         provider: "openai",
         runtime: "codex-cli",
         model: "",
-        api_base: "",
-        api_key_env: "OPENAI_API_KEY",
+        api_base: defaultBaseFor("openai"),
+        api_key_env: defaultEnvFor("openai"),
         vendor: "custom",
         modality: "chat",
         tags: ["fast", "creative"],
@@ -1762,12 +1990,19 @@
         _testing: false,
         _testRes: null,
       });
+      state.poolFilterTab = "manual";
+      state.poolSearch = "";
+      state.poolDirty = true;
       renderModelsPanel();
+      $("mp-pool-card")?.scrollIntoView({ behavior: "smooth", block: "start" });
     };
+    $("mp-add-manual").onclick = addManualModel;
+    if ($("mp-add-manual-2")) $("mp-add-manual-2").onclick = addManualModel;
 
     root.querySelectorAll("[data-mp-toggle]").forEach((cb) => {
       cb.onchange = () => {
         state.poolModels[Number(cb.dataset.mpToggle)].enabled = cb.checked;
+        state.poolDirty = true;
         void previewPoolRouting();
       };
     });
@@ -1783,6 +2018,7 @@
     root.querySelectorAll("[data-mp-remove]").forEach((btn) => {
       btn.onclick = () => {
         state.poolModels.splice(Number(btn.dataset.mpRemove), 1);
+        state.poolDirty = true;
         renderModelsPanel();
       };
     });
@@ -1791,16 +2027,24 @@
       const i = Number(el.dataset.mpIdx);
       const field = el.dataset.mpField;
       const onChange = () => {
+        state.poolDirty = true;
         if (field === "adapter") {
           state.poolModels[i].adapter = el.value;
-          const nextP = el.value === "cli" ? "codex-cli" : "compatible";
+          const nextP = el.value === "cli" ? "agy-cli" : "openai";
           state.poolModels[i].provider = nextP;
           state.poolModels[i].runtime = nextP;
           state.poolModels[i].api_key_env = defaultEnvFor(nextP);
+          state.poolModels[i].api_base = el.value === "cli" ? "" : defaultBaseFor(nextP);
           renderModelsPanel();
         } else if (field === "provider") {
+          const prevBase = (state.poolModels[i].api_base || "").trim();
           state.poolModels[i].provider = el.value;
-          if (state.poolModels[i].adapter === "cli") state.poolModels[i].runtime = el.value;
+          if (state.poolModels[i].adapter === "cli") {
+            state.poolModels[i].runtime = el.value;
+            state.poolModels[i].api_base = "";
+          } else if (KNOWN_DEFAULT_BASES.has(prevBase)) {
+            state.poolModels[i].api_base = defaultBaseFor(el.value);
+          }
           state.poolModels[i].api_key_env = defaultEnvFor(el.value);
           renderModelsPanel();
         } else {
@@ -1827,6 +2071,9 @@
             api_key_env: m.api_key_env || defaultEnvFor(m.provider),
             ...(m._newKey ? { api_key: m._newKey } : {}),
           });
+          m.probe_status = m._testRes.ok ? "ok" : "fail";
+          m.probe_latency_sec = m._testRes.latency_sec ?? null;
+          m.probe_error = m._testRes.ok ? "" : (m._testRes.error_message || "");
         } catch (err) {
           m._testRes = { ok: false, error_message: err.message };
         } finally {
@@ -2255,11 +2502,561 @@
     });
   }
 
+  // ============================================================================
+  // 跨三层常驻实时状态条（2/3层完全一致）+ 任务停下即弹出全局处理大弹窗
+  // ============================================================================
+  const ATTN_DISMISS_STORAGE_KEY = "rjgc_studio_attn_dismissed_v1";
+  const DISC_ZH = { tech: "基础工程", system: "程序", narrative: "叙事", art: "美术", audio: "音频" };
+
+  function readDismissedAttnKey() {
+    try {
+      return typeof window !== "undefined" && window.sessionStorage
+        ? window.sessionStorage.getItem(ATTN_DISMISS_STORAGE_KEY) || ""
+        : state.attentionDismissedKey || "";
+    } catch (_) {
+      return state.attentionDismissedKey || "";
+    }
+  }
+
+  function writeDismissedAttnKey(val) {
+    state.attentionDismissedKey = val || "";
+    try {
+      if (typeof window !== "undefined" && window.sessionStorage) {
+        if (val) window.sessionStorage.setItem(ATTN_DISMISS_STORAGE_KEY, val);
+        else window.sessionStorage.removeItem(ATTN_DISMISS_STORAGE_KEY);
+      }
+    } catch (_) { /* ignore */ }
+  }
+
+  function resolveLiveProjectId() {
+    if (state.activeProjectId) return state.activeProjectId;
+    const links = state.studioStatus?.links || [];
+    const withL2 = links.find((x) => x && x.l2_state) || links[0];
+    return withL2 ? withL2.project_id : "";
+  }
+
+  function _attnArtifactUrl(pid, groupId, taskId, relPath, version) {
+    const qs = new URLSearchParams({ group_id: groupId, task_id: taskId, path: relPath });
+    if (version != null) qs.set("version", String(version));
+    return `/execution/api/projects/${encodeURIComponent(pid)}/execution/artifact-file?${qs.toString()}`;
+  }
+
+  function buildAttentionBundle() {
+    const pid = resolveLiveProjectId();
+    if (!pid) return { pid: "", items: [], key: "", urgent: false };
+    const ls = state.liveStatus && state.liveStatus.project_id === pid ? state.liveStatus : null;
+    const link = (state.studioStatus?.links || []).find((x) => x && x.project_id === pid) || null;
+    const items = [];
+
+    // 1) 最高优先级：L3 停在 PENDING_GOD 的人工审美审核（美术/音频）
+    for (const r of ls?.pending_reviews || []) {
+      items.push({
+        kind: "human_review",
+        id: `rev:${r.group_id}:${r.task_id}:v${r.version || 0}`,
+        priority: 1,
+        data: r,
+      });
+    }
+
+    // 2) L2 关键关口（G1 选技术栈 / G4 封版）
+    if (link?.l2_state === "AWAITING_TECH_CONFIRM") {
+      items.push({ kind: "l2_gate", id: `gate:G1:${pid}`, priority: 2, gate: "G1", title: "请确认游戏技术栈（HTML5 Web / Godot 4）" });
+    } else if (link?.l2_state === "AWAITING_RELEASE") {
+      items.push({ kind: "l2_gate", id: `gate:G4:${pid}`, priority: 2, gate: "G4", title: "终检已就绪，请确认是否封版发布" });
+    }
+
+    // 3) L3 组级人工裁决（pending_review）
+    for (const pg of ls?.pending_group_reviews || []) {
+      items.push({
+        kind: "group_review",
+        id: `pg:${pg.group_id}:${pg.stage}`,
+        priority: 3,
+        data: pg,
+      });
+    }
+
+    const executingGroupIds = new Set((ls?.executing || []).map((e) => e && e.group_id).filter(Boolean));
+
+    // 4) 模型调用失败卡住（401 / 429 / 空内容；正在重跑中的组忽略历史旧报错，避免边跑边报红）
+    for (const ae of ls?.ai_errors || []) {
+      if (executingGroupIds.has(ae.group_id)) continue;
+      items.push({
+        kind: "ai_error",
+        id: `aierr:${ae.group_id}:${ae.task_id}:${ae.model}`,
+        priority: 4,
+        data: ae,
+      });
+    }
+
+    // 5) 总合流退回 / 需求冲突（正在返工重跑中的组同样忽略旧退回记录）
+    for (const rp of ls?.rejected_packages || []) {
+      if (executingGroupIds.has(rp.group_id)) continue;
+      items.push({
+        kind: "rejected_pkg",
+        id: `rej:${rp.group_id}:${rp.code}:${rp.status}`,
+        priority: 5,
+        data: rp,
+      });
+    }
+
+    const key = items.length ? `${pid}|${items.map((x) => x.id).join(",")}` : "";
+    const urgent = items.some((x) => x.kind === "human_review" || x.kind === "l2_gate" || x.kind === "ai_error");
+    return { pid, ls, link, items, key, urgent };
+  }
+
+  function renderStudioLiveStrip() {
+    const strip = $("studio-live-strip");
+    if (!strip) return;
+    const bundle = buildAttentionBundle();
+    const { pid, ls, link, items } = bundle;
+    if (!pid || (!ls && !link?.l2_state)) {
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+
+    const totalGroups = Number(ls?.total_groups || 0);
+    const mergedGroups = Number(ls?.merged_groups || 0);
+    const totalTasks = Number(ls?.total_tasks || 0);
+    const approvedTasks = Number(ls?.approved_tasks || 0);
+    const pct = totalGroups > 0
+      ? Math.min(100, Math.round((mergedGroups / totalGroups) * 100))
+      : totalTasks > 0
+      ? Math.min(100, Math.round((approvedTasks / totalTasks) * 100))
+      : Math.round(Number(link?.l2_progress_cp || 0));
+
+    const execList = Array.isArray(ls?.executing) ? ls.executing : [];
+    const execGroupCnt = new Set(execList.map((e) => e?.group_id).filter(Boolean)).size;
+    const humanRevCnt = items.filter((x) => x.kind === "human_review").length;
+    const errCnt = items.filter((x) => x.kind === "ai_error" || x.kind === "rejected_pkg" || x.kind === "group_review").length;
+    const gateCnt = items.filter((x) => x.kind === "l2_gate").length;
+
+    let stripCls = "";
+    let pillCls = "idle";
+    let pillText = "⚪ 当前空闲（无正在执行的任务）";
+    if (execList.length > 0) {
+      stripCls = "is-working";
+      pillCls = "working";
+      const first = execList[0];
+      const disc = DISC_ZH[first.discipline] || first.discipline || "";
+      if (execGroupCnt > 1) {
+        pillText = `<span class="sls-pulse"></span>AI 正在并行推进 ${execGroupCnt} 组（${execList.length} 项）：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""} 等`;
+      } else {
+        pillText = `<span class="sls-pulse"></span>AI 正在做：${esc(first.title)}${disc ? `（${esc(disc)}）` : ""}${execList.length > 1 ? ` 等 ${execList.length} 项` : ""}`;
+      }
+    } else if (humanRevCnt > 0 || gateCnt > 0) {
+      stripCls = "is-attention";
+      pillCls = "attention";
+      pillText = `◈ 已暂停：${humanRevCnt > 0 ? `${humanRevCnt} 项美术/音频等你审核` : `${gateCnt} 项关口等你拍板`}`;
+    } else if (errCnt > 0) {
+      stripCls = "is-blocked";
+      pillCls = "blocked";
+      pillText = `⚠ 已暂停：${errCnt} 项异常待处理`;
+    }
+
+    strip.className = `studio-live-strip ${stripCls}`;
+    const nextRun = ls?.next_runnable || null;
+    const runnableGroups = Array.isArray(ls?.runnable_groups) ? ls.runnable_groups : [];
+    const progressLabel = totalGroups > 0
+      ? `已完成 ${mergedGroups} / ${totalGroups} 组（${pct}%）${totalTasks ? ` · 任务 ${approvedTasks}/${totalTasks}` : ""}`
+      : `核心进度 ${pct}%`;
+
+    const runActionHtml = execList.length === 0
+      ? runnableGroups.length >= 2
+        ? `<button type="button" class="studio-btn" data-studio-live-act="run-wave" ${state.attentionBusy ? "disabled" : ""}>⚡ 并行推进 ${Math.min(4, runnableGroups.length)} 组</button>`
+        : nextRun
+        ? `<button type="button" class="studio-btn" data-studio-live-act="run-next" data-group="${esc(nextRun.group_id)}" ${state.attentionBusy ? "disabled" : ""}>▶ 运行下一组：${esc(nextRun.title.slice(0, 14))}</button>`
+        : ""
+      : "";
+
+    strip.innerHTML = `
+      <div class="sls-left">
+        <div class="sls-progress-wrap">
+          <span class="sls-progress-text">${esc(progressLabel)}</span>
+          <div class="sls-track"><div class="sls-fill" style="width:${pct}%"></div></div>
+        </div>
+        <span class="sls-state-pill ${pillCls}">${pillText}</span>
+      </div>
+      <div class="sls-actions">
+        ${items.length > 0 ? `<button type="button" class="sls-cta-attn ${errCnt > 0 && humanRevCnt === 0 ? "is-danger" : ""}" data-studio-live-act="open-modal">⚡ 立即处理（${items.length} 项）</button>` : ""}
+        ${runActionHtml}
+        ${ls?.live_preview_available && state.activeLayer !== "execution" ? `<button type="button" class="studio-btn" data-studio-live-act="goto-exec">🎮 看试玩窗</button>` : ""}
+      </div>`;
+  }
+
+  function renderAttentionModal(force = false) {
+    const modal = $("studio-attention-modal");
+    if (!modal) return;
+    const bundle = buildAttentionBundle();
+    const { pid, items } = bundle;
+    if (!state.attentionOpen || !items.length || state.activeOverlay) {
+      modal.classList.add("hidden");
+      state.attentionRenderedSig = "";
+      return;
+    }
+    const sig = `${bundle.key}|open=${state.attentionOpen ? 1 : 0}|busy=${state.attentionBusy ? 1 : 0}|ov=${state.activeOverlay ? 1 : 0}`;
+    if (!force && state.attentionRenderedSig === sig && !modal.classList.contains("hidden")) {
+      return;
+    }
+    state.attentionRenderedSig = sig;
+    const hasHuman = items.some((x) => x.kind === "human_review");
+    const hasDanger = !hasHuman && items.some((x) => x.kind === "ai_error" || x.kind === "rejected_pkg");
+    const headline = hasHuman
+      ? `◈ 生产已暂停：有 ${items.filter((x) => x.kind === "human_review").length} 项内容需要你审核`
+      : items.some((x) => x.kind === "l2_gate")
+      ? `✦ 流程已暂停：需要你拍板确认`
+      : `⚠ 任务已暂停：有 ${items.length} 项问题需要你处理`;
+
+    const bodyHtml = items.map((entry) => {
+      if (entry.kind === "human_review") {
+        const r = entry.data;
+        const files = Array.isArray(r.files) ? r.files : [];
+        const imgs = files.filter((f) => /\.(svg|png|jpe?g|webp|gif)$/i.test(String(f.path || "")));
+        const auds = files.filter((f) => /\.(wav|mp3|ogg|flac|m4a)$/i.test(String(f.path || "")));
+        const acs = Array.isArray(r.acceptance_criteria) ? r.acceptance_criteria : [];
+        const fbVal = state.attentionFeedbacks[r.task_id] || "";
+        return `<div class="studio-attn-item">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+            <div>
+              <strong style="font-size:15px;color:var(--text);">${esc(r.title)}</strong>
+              <span style="margin-left:8px;font-size:12px;color:var(--text-muted);">${esc(DISC_ZH[r.discipline] || r.discipline)} · 共 ${files.length} 个文件</span>
+            </div>
+          </div>
+          ${acs.length ? `<div class="studio-attn-checklist">
+            <div style="font-size:12px;font-weight:700;color:var(--gold-bright);">这次请你检查什么？（看图/听音后逐条核对）</div>
+            ${acs.map((ac) => {
+              const hard = String(ac.strength || "").toUpperCase() === "HARD";
+              return `<label class="studio-attn-check-row"><input type="checkbox" style="margin-top:3px;" /><span><strong style="color:${hard ? "#ffb4a4" : "var(--text-muted)"};">[${hard ? "必看" : "建议"}]</strong> ${esc(ac.text || ac.ac_id || "")}</span></label>`;
+            }).join("")}
+          </div>` : ""}
+          ${r.ai_review_summary ? `<div style="font-size:12px;color:var(--ok);">AI 预检通过：${esc(r.ai_review_summary)}</div>` : ""}
+          ${auds.length ? `<div style="display:flex;flex-direction:column;gap:8px;">${auds.map((f) => {
+            const url = _attnArtifactUrl(pid, r.group_id, r.task_id, f.path, r.version);
+            return `<div style="display:flex;align-items:center;gap:10px;background:#0e1015;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);">
+              <span style="font-size:12px;">♪ ${esc(String(f.path || "").split("/").pop())}</span>
+              <audio controls preload="metadata" src="${esc(url)}" style="height:34px;flex:1;"></audio>
+            </div>`;
+          }).join("")}</div>` : ""}
+          ${imgs.length ? `<div class="studio-attn-media-grid">${imgs.map((f) => {
+            const url = _attnArtifactUrl(pid, r.group_id, r.task_id, f.path, r.version);
+            const fname = String(f.path || "").split("/").pop();
+            return `<a class="studio-attn-media-card" href="${esc(url)}" target="_blank" rel="noopener">
+              <img src="${esc(url)}" alt="${esc(fname)}" style="min-height:72px;max-height:150px;object-fit:contain;background-color:rgba(242,239,232,0.42);background-image:repeating-conic-gradient(rgba(242,239,232,0.48) 0% 25%, rgba(214,211,203,0.34) 0% 50%);background-size:12px 12px;" />
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(fname)}</span>
+            </a>`;
+          }).join("")}</div>` : ""}
+          <div class="studio-attn-actions">
+            <input class="studio-attn-input" type="text" data-attn-fb="${esc(r.task_id)}" value="${esc(fbVal)}" placeholder="如果不满意，写下修改意见后点「退回重做」…" />
+            <button type="button" class="sls-cta-attn" data-attn-act="approve" data-group="${esc(r.group_id)}" data-task="${esc(r.task_id)}" ${state.attentionBusy ? "disabled" : ""}>✓ 批准通过（继续）</button>
+            <button type="button" class="studio-btn" data-attn-act="reject" data-group="${esc(r.group_id)}" data-task="${esc(r.task_id)}" ${state.attentionBusy ? "disabled" : ""}>↻ 退回重做</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "l2_gate") {
+        return `<div class="studio-attn-item">
+          <strong style="font-size:14.5px;color:var(--gold-bright);">${esc(entry.title)}</strong>
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn" data-attn-act="goto-l2">前往制作排程确认 →</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "ai_error") {
+        const ae = entry.data;
+        return `<div class="studio-attn-item">
+          <div style="font-size:14px;font-weight:600;color:#ffb4a4;">模型调用失败：${esc(ae.title)}</div>
+          <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(ae.message)}${ae.model ? `（当前模型：<code>${esc(ae.model)}</code>）` : ""}</div>
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn" data-attn-act="failover-model" data-group="${esc(ae.group_id)}" data-task="${esc(ae.task_id)}" data-disc="${esc(ae.discipline || "")}" data-model="${esc(ae.model || "")}" data-err="${esc(ae.message || "")}" ${state.attentionBusy ? "disabled" : ""}>⚡ 自动换池内下一个模型并继续</button>
+            <button type="button" class="studio-btn" data-attn-act="open-models">查看模型池</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "rejected_pkg") {
+        const rp = entry.data;
+        const isReq = rp.status === "SUSPENDED_REQ_DEFECT";
+        const msg = isReq
+          ? "自动检查发现需求描述本身有冲突，需要你修改策划需求。"
+          : rp.code === "E8_L2_QA_FAILED"
+          ? "AI 写的代码/测试未通过自动验收，不需要你逐行查代码，点下方按钮直接让 AI 按意见自动返工即可。"
+          : "自动构建或接口检查未通过，点下方按钮直接让 AI 返工修复。";
+        return `<div class="studio-attn-item">
+          <div style="font-size:14px;font-weight:600;color:var(--gold-bright);">自动检查未通过：${esc(rp.title)}</div>
+          <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${esc(msg)}${rp.finding_count ? `（共 ${rp.finding_count} 条机器意见）` : ""}</div>
+          ${rp.raw_detail ? `<details style="font-size:11.5px;color:var(--text-muted);"><summary style="cursor:pointer;">查看技术细节（仅工程排查用）</summary><pre style="white-space:pre-wrap;max-height:150px;overflow:auto;margin-top:6px;padding:8px;border-radius:6px;background:rgba(0,0,0,0.35);font-size:11px;">${esc(rp.raw_detail)}</pre></details>` : ""}
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn" data-attn-act="rework-group" data-group="${esc(rp.group_id)}" ${state.attentionBusy ? "disabled" : ""}>↻ 让 AI 自动返工重修</button>
+          </div>
+        </div>`;
+      }
+      if (entry.kind === "group_review") {
+        const pg = entry.data;
+        return `<div class="studio-attn-item">
+          <div style="font-size:14px;font-weight:600;color:var(--gold-bright);">需要处理：${esc(pg.title)}</div>
+          <div style="font-size:12.5px;color:var(--text-sub);">${esc(pg.reason)}</div>
+          <div class="studio-attn-actions">
+            <button type="button" class="sls-cta-attn" data-attn-act="rework-group" data-group="${esc(pg.group_id)}" ${state.attentionBusy ? "disabled" : ""}>↻ 自动返工继续</button>
+          </div>
+        </div>`;
+      }
+      return "";
+    }).join("");
+
+    modal.innerHTML = `
+      <div class="studio-attn-card ${hasDanger ? "is-danger" : ""}">
+        <div class="studio-attn-head">
+          <div class="studio-attn-title" id="studio-attn-title">${esc(headline)}</div>
+          <button type="button" class="studio-btn" data-attn-act="dismiss">稍后处理 ✕</button>
+        </div>
+        <div class="studio-attn-body">${bodyHtml}</div>
+        <div class="studio-attn-foot">
+          <span style="font-size:11.5px;color:var(--text-muted);">收起后顶部状态条仍会保留「⚡ 立即处理」入口；有新任务暂停时会自动再弹出。</span>
+          <button type="button" class="studio-btn" data-attn-act="dismiss">稍后处理（收起到顶部）</button>
+        </div>
+      </div>`;
+    modal.classList.remove("hidden");
+  }
+
+  async function pollActiveProjectLive() {
+    if (typeof document !== "undefined" && document.hidden) return;
+    const pid = resolveLiveProjectId();
+    if (!pid) {
+      renderStudioLiveStrip();
+      return;
+    }
+    try {
+      const resp = await fetch(`/execution/api/projects/${encodeURIComponent(pid)}/live-status`);
+      if (resp.ok) {
+        state.liveStatus = await resp.json();
+        state.liveStatusPid = pid;
+      }
+    } catch (_) {
+      /* ignore transient */
+    }
+    renderStudioLiveStrip();
+    const bundle = buildAttentionBundle();
+    const dismissed = readDismissedAttnKey();
+    if (bundle.items.length > 0 && bundle.key && bundle.key !== dismissed && !state.activeOverlay && !state.attentionOpen) {
+      state.attentionOpen = true;
+    }
+    if (bundle.items.length === 0 && state.attentionOpen) {
+      state.attentionOpen = false;
+    }
+    // 避免用户在输入框打字时重绘丢焦点
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const typingInModal = Boolean(activeEl && activeEl.closest && activeEl.closest("#studio-attention-modal"));
+    if (!typingInModal) {
+      renderAttentionModal();
+    }
+  }
+
+  async function handleStudioLiveAction(action, groupId, taskId, extra = {}) {
+    const pid = resolveLiveProjectId();
+    if (!pid) return;
+    if (action === "failover-model") {
+      if (state.attentionBusy) return;
+      state.attentionBusy = true;
+      renderStudioLiveStrip();
+      renderAttentionModal();
+      try {
+        const res = await apiPost("/api/studio/model-pool/failover", {
+          project_id: pid,
+          failed_model: extra.model || "",
+          role_key: extra.disc ? `exec::producer:${extra.disc}` : "",
+          error_message: extra.err || "",
+          retry_group_id: groupId || "",
+          approve_pending: false,
+          max_workers: 2,
+        });
+        const fo = res?.failover || {};
+        if (res?.ok && fo.new_model) {
+          toast(`已自动从 ${fo.failed_model || "失效模型"} 切至池内下一个健康模型 ${fo.new_model} 并继续执行！`, "ok");
+          state.attentionOpen = false;
+          renderAttentionModal();
+        } else {
+          toast("模型池内暂无可自动切换的备用健康模型，请先打开模型中心扫描/测通。", "err");
+        }
+      } catch (err) {
+        toast(err.message || "自动切换模型失败", "err");
+      } finally {
+        state.attentionBusy = false;
+        void pollActiveProjectLive();
+      }
+      return;
+    }
+    if (action === "open-modal") {
+      state.attentionOpen = true;
+      renderAttentionModal();
+      return;
+    }
+    if (action === "dismiss") {
+      const bundle = buildAttentionBundle();
+      if (bundle.key) writeDismissedAttnKey(bundle.key);
+      state.attentionOpen = false;
+      renderAttentionModal();
+      return;
+    }
+    if (action === "goto-exec") {
+      state.attentionOpen = false;
+      renderAttentionModal();
+      switchLayer("execution", { projectId: pid });
+      return;
+    }
+    if (action === "goto-l2") {
+      state.attentionOpen = false;
+      renderAttentionModal();
+      switchLayer("orchestrator", { projectId: pid });
+      return;
+    }
+    if (action === "open-models") {
+      state.attentionOpen = false;
+      renderAttentionModal();
+      openModelsPanel({ refresh: false });
+      return;
+    }
+    if (action === "run-wave" || action === "run-next") {
+      const modes = resolveEffectiveModes(state.studioStatus);
+      const activeLink = (state.studioStatus?.links || []).find((x) => x && x.project_id === pid) || null;
+      if (activeLink?.l2_state === "AWAITING_TECH_CONFIRM") {
+        toast("请先前往「制作排程」选择并确认技术栈（HTML5 Web / Godot 4），再开始执行。", "warn");
+        return;
+      }
+      const execMode = modes.layers?.execution?.mode || modes.overall;
+      const ms = state.studioStatus?.models_summary;
+      const isLiveExec = execMode === "live" || (execMode === "mixed" && modes.rawMode !== "mock");
+      if (isLiveExec && ms && (Number(ms.enabled_count || 0) <= 0 || ms.has_live_models === false)) {
+        toast("当前处于真实模型模式，但尚未启用可用的健康模型。请先打开「模型中心」配置并测通模型后再开始。", "warn");
+        return;
+      }
+    }
+    if (action === "run-wave") {
+      if (state.attentionBusy) return;
+      state.attentionBusy = true;
+      renderStudioLiveStrip();
+      renderAttentionModal();
+      try {
+        const runnableCnt = Math.min(4, Math.max(2, (state.liveStatus?.runnable_groups || []).length));
+        await apiPost(`/execution/api/projects/${encodeURIComponent(pid)}/execution/autorun_wave`, {
+          max_parallel_groups: 4,
+          approve_pending: false,
+          max_workers_per_group: 2,
+        });
+        toast(`已启动并行波次（最多 ${runnableCnt} 组），AI 正在后台同步推进…`, "ok");
+        state.attentionOpen = false;
+        renderAttentionModal();
+      } catch (err) {
+        toast(err.message || "启动并行推进失败", "err");
+      } finally {
+        state.attentionBusy = false;
+        void pollActiveProjectLive();
+      }
+      return;
+    }
+    if (action === "run-next" || action === "rework-group") {
+      if (state.attentionBusy || !groupId) return;
+      state.attentionBusy = true;
+      renderStudioLiveStrip();
+      renderAttentionModal();
+      try {
+        await apiPost(`/execution/api/projects/${encodeURIComponent(pid)}/execution/autorun`, {
+          group_id: groupId,
+          approve_pending: false,
+          max_workers: 2,
+        });
+        toast(`已启动 ${groupId}，AI 正在后台执行…`, "ok");
+        state.attentionOpen = false;
+        renderAttentionModal();
+      } catch (err) {
+        toast(err.message || "启动失败", "err");
+      } finally {
+        state.attentionBusy = false;
+        void pollActiveProjectLive();
+      }
+      return;
+    }
+    if (action === "approve" || action === "reject") {
+      const ls = state.liveStatus;
+      const rev = (ls?.pending_reviews || []).find((r) => r.group_id === groupId && r.task_id === taskId);
+      if (!rev) {
+        toast("该审核项状态已变化，正在刷新…", "err");
+        void pollActiveProjectLive();
+        return;
+      }
+      const reason = String(state.attentionFeedbacks[taskId] || "").trim();
+      if (action === "reject" && !reason) {
+        toast("请先填写修改意见再点「退回重做」", "err");
+        return;
+      }
+      state.attentionBusy = true;
+      renderAttentionModal();
+      try {
+        await apiPost(`/execution/api/projects/${encodeURIComponent(pid)}/execution/${action}`, {
+          spec_version: rev.spec_version || ls.spec_version,
+          group_id: rev.group_id,
+          authorization_id: rev.authorization_id,
+          task_id: rev.task_id,
+          expected_revision: rev.state_revision,
+          artifact_version: rev.version,
+          sha256: rev.artifact_sha256,
+          reason,
+          command_id: (globalThis.crypto?.randomUUID?.() || `studio-${Date.now()}`),
+        });
+        delete state.attentionFeedbacks[taskId];
+        toast(action === "approve" ? `已批准 ${rev.title}！` : `已退回 ${rev.title}，等待重做`, "ok");
+        await pollActiveProjectLive();
+      } catch (err) {
+        toast(err.message || "提交审核失败", "err");
+      } finally {
+        state.attentionBusy = false;
+        renderAttentionModal();
+      }
+    }
+  }
+
+  function bindAttentionEvents() {
+    const strip = $("studio-live-strip");
+    if (strip) {
+      strip.addEventListener("click", (ev) => {
+        const btn = ev.target.closest?.("[data-studio-live-act]");
+        if (!btn) return;
+        void handleStudioLiveAction(btn.dataset.studioLiveAct, btn.dataset.group || "", btn.dataset.task || "");
+      });
+    }
+    const modal = $("studio-attention-modal");
+    if (modal) {
+      modal.addEventListener("input", (ev) => {
+        const inp = ev.target.closest?.("[data-attn-fb]");
+        if (inp) state.attentionFeedbacks[inp.dataset.attnFb] = inp.value;
+      });
+      modal.addEventListener("click", (ev) => {
+        if (ev.target === modal) {
+          void handleStudioLiveAction("dismiss", "", "");
+          return;
+        }
+        const btn = ev.target.closest?.("[data-attn-act]");
+        if (!btn) return;
+        void handleStudioLiveAction(btn.dataset.attnAct, btn.dataset.group || "", btn.dataset.task || "", {
+          disc: btn.dataset.disc || "",
+          model: btn.dataset.model || "",
+          err: btn.dataset.err || "",
+        });
+      });
+    }
+  }
+
   function boot() {
     bindEvents();
+    bindAttentionEvents();
     const hashParams = new URLSearchParams(window.location.hash.slice(1));
-    const initLayer = hashParams.get("layer") || safeReadStorage(STUDIO_LAYER_KEY) || "deliberation";
-    const initProject = hashParams.get("project") || safeReadStorage(STUDIO_PROJECT_KEY) || "";
+    const searchParams = new URLSearchParams(window.location.search);
+    const initLayer =
+      hashParams.get("layer") || searchParams.get("layer") || safeReadStorage(STUDIO_LAYER_KEY) || "deliberation";
+    const initProject =
+      hashParams.get("project") ||
+      hashParams.get("project_id") ||
+      searchParams.get("project") ||
+      searchParams.get("project_id") ||
+      safeReadStorage(STUDIO_PROJECT_KEY) ||
+      "";
     if (initProject) {
       state.activeProjectId = initProject;
       for (const [fid, basePath] of [
@@ -2281,7 +3078,9 @@
     updateModeIndicator(null);
     renderVerificationBanner();
     refreshStudioStatus();
+    void pollActiveProjectLive();
     setInterval(refreshStudioStatus, 10000);
+    setInterval(pollActiveProjectLive, 3500);
   }
 
   const uiTruthApi = {

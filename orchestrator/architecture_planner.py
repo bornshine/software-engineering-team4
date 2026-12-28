@@ -83,7 +83,7 @@ DEFAULT_ARCHITECT_CONFIG: Dict[str, Any] = {
     # 空值保持旧行为（glm→low，其他→客户端默认）；qwen4-max 等可显式设 none
     # 避免把 max_tokens 全部花在 reasoning 上返回空正文（2026-12-24 真跑）。
     "reasoning_effort": "",
-    "fallback": "deterministic",
+    "fallback": "error",
     "record_plan": True,
     # R-02 扩面闸门：auto = 新架构计划一律携带 pilot_profile（最小垂直切片），扩面组必须等切片
     # 验收通过才可派发；off = 只保留 profile 计划数据、不阻断派发（旧项目/无 pilot 计划的
@@ -176,17 +176,64 @@ def _task_module_map(tasks: Sequence[Dict[str, Any]]) -> Dict[str, str]:
     return {str(t["task_id"]): str(t["module_id"]) for t in tasks}
 
 
+def _deliverable_tree_path(deliverable: Any) -> str:
+    if deliverable is None:
+        return ""
+    raw = str(getattr(deliverable, "tree_path", "") or "").strip()
+    return raw.replace("\\", "/").strip("/") if raw else ""
+
+
+def _target_dev_hours(bundle: HandoffBundle) -> Optional[float]:
+    candidates: List[Any] = []
+    sys_reqs = getattr(bundle, "system_requirements", None)
+    if sys_reqs is not None:
+        candidates.append(getattr(sys_reqs, "target_dev_hours", None))
+        gc = getattr(sys_reqs, "global_constraints", None)
+        if isinstance(gc, dict):
+            candidates.append(gc.get("target_dev_hours"))
+    gdd_idx = getattr(bundle, "gdd_index", None)
+    if gdd_idx is not None:
+        candidates.append(getattr(gdd_idx, "target_dev_hours", None))
+        ps = getattr(gdd_idx, "pacing_summary", None)
+        if isinstance(ps, dict):
+            candidates.append(ps.get("target_dev_hours"))
+    manifest = getattr(bundle, "manifest", None)
+    if manifest is not None:
+        candidates.append(getattr(manifest, "target_dev_hours", None))
+    for val in candidates:
+        if type(val) in (int, float) and val > 0:
+            return float(val)
+        if isinstance(val, str):
+            try:
+                num = float(val.strip())
+                if num > 0:
+                    return num
+            except ValueError:
+                continue
+    return None
+
+
+def _find_model_pool_path() -> Optional[Path]:
+    for base in (Path.cwd(), Path(__file__).resolve().parents[1]):
+        cand = base / ".deliberation" / "_model_pool.json"
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _split_oversized_modules(
     modules: List[Dict[str, Any]],
     tasks: Sequence[Dict[str, Any]],
     max_tasks: int = 6,
+    *,
+    tree_paths: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Split modules over the cohesion limit without dropping or inventing tasks.
 
-    LLMs commonly return valid coverage in one broad module (for example seven
-    SYS/NAR/ART/AUD tasks under one GDD slice).  Keep same-kind work together,
-    pack chunks up to the limit, and retarget the tasks to the resulting module
-    IDs before links/checkpoints are derived from them.
+    When tasks carry `tree_path`, split by cohesive scene/subtree leaves first so
+    same-scene vertical slices (SYS/NAR/ART/AUD) stay together; only chunk if a
+    single leaf exceeds `max_tasks`. When no task in an oversized module has a
+    `tree_path`, fall back to legacy `by_kind` packing for backward compatibility.
     """
     if max_tasks < 1:
         raise ValueError("max_tasks must be positive")
@@ -194,6 +241,14 @@ def _split_oversized_modules(
     used_ids = {str(m["module_id"]) for m in modules}
     result: List[Dict[str, Any]] = []
     warnings: List[str] = []
+
+    def _tp_of(tid: str) -> str:
+        raw = ""
+        if tree_paths and tid in tree_paths:
+            raw = str(tree_paths.get(tid) or "")
+        if not raw:
+            raw = str(task_by_id.get(tid, {}).get("tree_path") or "")
+        return raw.strip().replace("\\", "/").strip("/")
 
     def new_id(seed: str) -> str:
         prefix = re.sub(r"[^A-Za-z0-9_-]", "-", seed)[:24] or "M"
@@ -211,16 +266,32 @@ def _split_oversized_modules(
         if len(task_ids) <= max_tasks:
             result.append(module)
             continue
-        by_kind: Dict[str, List[str]] = {}
-        for tid in task_ids:
-            kind = str(task_by_id.get(tid, {}).get("kind") or "OTHER")
-            by_kind.setdefault(kind, []).append(tid)
+        has_tree = any(_tp_of(tid) for tid in task_ids)
         chunks: List[List[str]] = []
-        for kind_ids in by_kind.values():
-            chunks.extend(
-                kind_ids[start:start + max_tasks]
-                for start in range(0, len(kind_ids), max_tasks)
-            )
+        if has_tree:
+            by_leaf: Dict[str, List[str]] = {}
+            for tid in sorted(task_ids):
+                tp = _tp_of(tid)
+                leaf = tp.upper() if tp else "~UNSCOPED"
+                by_leaf.setdefault(leaf, []).append(tid)
+            for leaf_key in sorted(by_leaf):
+                leaf_ids = sorted(by_leaf[leaf_key])
+                chunks.extend(
+                    leaf_ids[start:start + max_tasks]
+                    for start in range(0, len(leaf_ids), max_tasks)
+                )
+            split_mode_label = "树路径垂直切片"
+        else:
+            by_kind: Dict[str, List[str]] = {}
+            for tid in task_ids:
+                kind = str(task_by_id.get(tid, {}).get("kind") or "OTHER")
+                by_kind.setdefault(kind, []).append(tid)
+            for kind_ids in by_kind.values():
+                chunks.extend(
+                    kind_ids[start:start + max_tasks]
+                    for start in range(0, len(kind_ids), max_tasks)
+                )
+            split_mode_label = "工种"
         packed: List[List[str]] = []
         for chunk in chunks:
             if packed and len(packed[-1]) + len(chunk) <= max_tasks:
@@ -245,7 +316,7 @@ def _split_oversized_modules(
             result.append(owner)
         warnings.append(
             f"W_MODULE_SPLIT: 模块 {module['module_id']} 含 {len(task_ids)} 个任务（>{max_tasks}），"
-            f"已按工种拆分为 {'、'.join(split_ids)}"
+            f"已按{split_mode_label}拆分为 {'、'.join(split_ids)}"
         )
     return result, warnings
 
@@ -330,6 +401,7 @@ def build_arch_context(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
             "kind": t.kind.value,
             "title": _clean_text(t.title, 80),
             "gdd_ref": t.gdd_ref,
+            "tree_path": _deliverable_tree_path(d) or None,
             "priority": t.priority,
             "reuse_group": t.reuse_group,
             "size_hint": _clean_text(getattr(d, "size_hint", ""), 8) or None,
@@ -359,7 +431,8 @@ def build_arch_context(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
                 entry["referenced_ids"] = referenced[:12]
         tasks.append(entry)
     lead_pillars = list(getattr(getattr(bundle, "manifest", None), "lead_pillars", []) or [])
-    return {
+    target_hours = _target_dev_hours(bundle)
+    ctx_out: Dict[str, Any] = {
         "project_id": getattr(getattr(bundle, "manifest", None), "project_id", None),
         "spec_version": getattr(getattr(bundle, "manifest", None), "spec_version", None),
         "lead_pillars": lead_pillars,
@@ -372,6 +445,9 @@ def build_arch_context(bundle: HandoffBundle, baseline_graph: Dict[str, TaskReco
             "interaction_rule_count": len(_interaction_rules(bundle)),
         },
     }
+    if target_hours is not None:
+        ctx_out["target_dev_hours"] = target_hours
+    return ctx_out
 
 
 def min_modules_for(context: Dict[str, Any]) -> int:
@@ -399,7 +475,10 @@ _ARCH_SYSTEM_PROMPT = """你是一名严谨的游戏制作软件架构师兼编�
 7. 不得把 TECH-001、INTEG-*、QA-FINAL 写进 modules/tasks；它们由编排层自动生成。
 8. 所有输出用中文（ID/符号保持原样）。strategy_summary 用 2~3 句说明拆分策略、跨模块联调组织方式与关键路径取舍；risks 列出 2~4 条风险及缓解措施。
 9. symbols 只能使用上下文中真实出现的契约符号，不得臆造。
-10. pilot_profile（最小可玩垂直切片，先最小闭环、验收通过后再扩面）：选一条跨模块交互路径（通常一个 XINTEG 及其触发任务），声明切片模块与覆盖这些模块全部任务的依赖闭包 task_ids（必须包含全部前置依赖）；deliverables/budget/exit_criteria 必须与切片规模匹配，exit_criteria 的 require_* 不得关闭，policy.enforcement 固定为 gate、release 固定为 after_pilot_passed。未声明 pilot_profile 时校验器会按 XINTEG 自动推导一个确定性切片，不影响校验通过。"""
+10. pilot_profile（最小可玩垂直切片，先最小闭环、验收通过后再扩面）：选一条跨模块交互路径（通常一个 XINTEG 及其触发任务），声明切片模块与覆盖这些模块全部任务的依赖闭包 task_ids（必须包含全部前置依赖）；deliverables/budget/exit_criteria 必须与切片规模匹配，exit_criteria 的 require_* 不得关闭，policy.enforcement 固定为 gate、release 固定为 after_pilot_passed。未声明 pilot_profile 时校验器会按 XINTEG 自动推导一个确定性切片，不影响校验通过。
+11. 可玩垂直切片内聚（按 tree_path / gdd_ref）：优先把同一场景/功能子树下的 SYS + NAR + ART + AUD 组织进同一个可玩垂直切片模块，禁止按工种横向撕裂成纯 ART / 纯 AUD 孤立组。
+12. 树距离视觉一致性耦合：同一角色/场景子树下紧密耦合的美术资产，应通过 depends_on 依赖共享风格或角色锚点任务；不同关卡/敌人等远距子树保持解耦以利并行执行。
+13. 工期预算动态定容：当上下文提供 target_dev_hours 时，据此动态调整切片数量与粒度（工期越紧，切片越少、核心可玩闭环越优先）。"""
 
 
 def _arch_output_schema_text(context: Dict[str, Any]) -> str:
@@ -1144,7 +1223,12 @@ def validate_and_normalize(
             return {}, errors + ["E_MODULES_EMPTY: 所有模块均为空"], warnings
 
     # Keep only tasks whose module still exists (none dropped when module has tasks).
-    modules, split_warnings = _split_oversized_modules(modules, tasks)
+    task_tree_paths = {
+        tid: _deliverable_tree_path(deliverables.get(tid))
+        for tid in prod_ids
+        if _deliverable_tree_path(deliverables.get(tid))
+    }
+    modules, split_warnings = _split_oversized_modules(modules, tasks, tree_paths=task_tree_paths)
     warnings.extend(split_warnings)
     if len(modules) > MAX_RECOMMENDED_MODULES:
         warnings.append(
@@ -1589,10 +1673,19 @@ def plan_architecture(
     is_mock: bool = False,
     force_deterministic: bool = False,
 ) -> ArchitecturePlanResult:
-    """Plan the architecture. Never raises for LLM/network/parse problems: falls back."""
+    """Plan the architecture.
+
+    In offline modes (``off`` / ``deterministic`` / ``mock``) returns the
+    deterministic plan. In live ``api`` mode, silent fallback to the
+    deterministic baseline is disabled by default (``fallback="error"``):
+    raises ``OrchestratorError("ERR_ARCH_PLAN_FAILED", ...)`` unless the
+    caller explicitly sets ``config={"fallback": "deterministic"}``.
+    """
     started = time.monotonic()
     cfg = normalize_arch_config(config)
     mode = str(cfg["mode"])
+    fallback_policy = str(cfg.get("fallback") or "error").strip().lower()
+    client_was_injected = client is not None
     context = build_arch_context(bundle, baseline_graph)
     meta: Dict[str, Any] = {
         "schema_version": "arch-meta/v1",
@@ -1624,6 +1717,25 @@ def plan_architecture(
         meta["plan_hash"] = stable_json_sha256(normalized)
         meta["latency_ms"] = int((time.monotonic() - started) * 1000)
         return ArchitecturePlanResult(plan=normalized, meta=meta)
+
+    def fail_or_det(reason: str, *, err_list: Optional[List[str]] = None) -> ArchitecturePlanResult:
+        clean_reason = _clean_text(reason, 500)
+        if fallback_policy == "deterministic":
+            return det(clean_reason, source="deterministic_fallback")
+        meta["fallback_disabled"] = True
+        meta["fallback_reason"] = clean_reason
+        meta["latency_ms"] = int((time.monotonic() - started) * 1000)
+        raise OrchestratorError(
+            "ERR_ARCH_PLAN_FAILED",
+            f"DAG 架构师建图失败（已禁用静默机械回退）：{clean_reason}",
+            {
+                "fallback_disabled": True,
+                "errors": list(err_list if err_list is not None else meta.get("errors", [])),
+                "model": meta.get("model"),
+                "provider": meta.get("provider"),
+                "attempts": meta.get("attempts", 0),
+            },
+        )
 
     llm_wanted = (
         bool(cfg.get("enabled"))
@@ -1668,8 +1780,7 @@ def plan_architecture(
                 client = _build_client(cfg)
     except Exception as exc:
         meta["errors"] = [f"E_CLIENT: {exc}"]
-        meta["latency_ms"] = int((time.monotonic() - started) * 1000)
-        return det(f"llm_unavailable: {exc}", source="deterministic_fallback")
+        return fail_or_det(f"llm_unavailable: {exc}", err_list=meta["errors"])
 
     from se_llm.http_client import ModelJsonError, is_truncated_finish_reason
     from se_contracts.level2_qa import _redact_l2_qa_text
@@ -1679,6 +1790,7 @@ def plan_architecture(
     current_max_tokens = max(512, int(cfg.get("max_tokens", 6144)))
     fallback_model = str(cfg.get("fallback_model") or "").strip()
     fallback_switched = False
+    pool_retries_used = 0
     for round_idx in range(max_repair + 1):
         sys_prompt, user_prompt = build_arch_prompts(context, previous_plan=previous_plan, errors=last_errors)
         raw: Any = None
@@ -1778,6 +1890,94 @@ def plan_architecture(
                     except Exception as fb_exc:
                         round_exc = f"{round_exc}; fallback({fallback_model}): {type(fb_exc).__name__}: {fb_exc}"
                         raw = None
+                if (
+                    round_exc is not None
+                    and not client_was_injected
+                    and fallback_policy != "deterministic"
+                    and mode == "api"
+                    and pool_retries_used < 2
+                ):
+                    pool_path = _find_model_pool_path()
+                    if pool_path is not None:
+                        try:
+                            from model_library import ModelPoolStore
+
+                            pool_store = ModelPoolStore(pool_path, auto_discover=False)
+                        except Exception as pool_exc:
+                            warnings_acc.append(f"W_ARCH_POOL_LOAD_FAIL: {type(pool_exc).__name__}: {pool_exc}")
+                            pool_store = None
+                        while pool_store is not None and pool_retries_used < 2 and round_exc is not None:
+                            pool_retries_used += 1
+                            try:
+                                fo = pool_store.failover_failed_model(
+                                    failed_model=str(meta.get("model") or ""),
+                                    role_key="orch::ROLE_DAG_ARCHITECT",
+                                    error_message=round_exc,
+                                    verify_probe=True,
+                                )
+                            except Exception as fo_exc:
+                                warnings_acc.append(f"W_ARCH_POOL_FAILOVER_ERR: {type(fo_exc).__name__}: {fo_exc}")
+                                break
+                            if not fo.get("switched") or not fo.get("new_model"):
+                                break
+                            new_model_id = str(fo.get("new_model_id") or "")
+                            new_entry = next(
+                                (m for m in getattr(pool_store, "models", []) if str(m.get("id") or "") == new_model_id),
+                                {},
+                            )
+                            retry_cfg = {
+                                **cfg,
+                                "model": str(fo["new_model"]),
+                                "provider": str(fo.get("new_provider") or new_entry.get("provider") or cfg.get("provider") or ""),
+                            }
+                            if new_entry.get("api_base"):
+                                retry_cfg["api_base"] = str(new_entry["api_base"])
+                            if new_entry.get("api_key_env"):
+                                retry_cfg["api_key_env"] = str(new_entry["api_key_env"])
+                            if new_entry.get("api_key"):
+                                retry_cfg["api_key"] = str(new_entry["api_key"])
+                            try:
+                                retry_client = _build_client(retry_cfg)
+                                meta["attempts"] = int(meta.get("attempts", 0)) + 1
+                                meta["model"] = str(retry_cfg["model"])
+                                meta["provider"] = str(retry_cfg["provider"])
+                                raw, pt, ct, cost = retry_client.call_json(
+                                    sys_prompt,
+                                    user_prompt,
+                                    timeout_sec=float(cfg.get("timeout_sec", 120.0)),
+                                    temperature=float(cfg.get("temperature", 0.2)),
+                                    max_tokens=current_max_tokens,
+                                    max_attempts=1,
+                                )
+                                client = retry_client
+                                warnings_acc.append(
+                                    f"W_ARCH_POOL_FAILOVER: 已通过模型池第 {pool_retries_used} 次切至 {retry_cfg['model']}"
+                                )
+                                calls += 1
+                                total_prompt += int(pt or 0)
+                                total_completion += int(ct or 0)
+                                total_cost += float(cost or 0.0)
+                                round_exc = None
+                                break
+                            except (ModelJsonError, json.JSONDecodeError) as fo_json_exc:
+                                content = _redact_l2_qa_text(
+                                    fo_json_exc.doc if isinstance(fo_json_exc, json.JSONDecodeError) else fo_json_exc.content
+                                )
+                                finish_reason = getattr(fo_json_exc, "finish_reason", None)
+                                meta.update(content_head=content[:180], finish_reason=finish_reason)
+                                client = retry_client
+                                parse_failed = True
+                                previous_plan = {"invalid_json_excerpt": content[:4000]}
+                                last_errors = ["E_JSON: 模型池切换后 JSON 无法解析，请结合原始上下文重写完整架构 JSON。"]
+                                errors.extend(last_errors)
+                                calls += 1
+                                round_exc = None
+                                break
+                            except Exception as fo_call_exc:
+                                round_exc = f"{round_exc}; pool_failover({retry_cfg['model']}): {type(fo_call_exc).__name__}: {fo_call_exc}"
+                                raw = None
+                        if round_exc is None:
+                            break
         if parse_failed:
             continue
         if round_exc is not None or raw is None:
@@ -1843,8 +2043,7 @@ def plan_architecture(
         reason = prefix + "; ".join(last_errors[:6])
     else:
         reason = "llm_failed"
-    meta["latency_ms"] = int((time.monotonic() - started) * 1000)
-    return det(_clean_text(reason, 500), source="deterministic_fallback")
+    return fail_or_det(reason, err_list=errors)
 
 
 # ---------------------------------------------------------------------------

@@ -14,11 +14,27 @@ class AutorunJobs:
             return job if job and job["project_id"] == project else None
 
     def submit(self, run, project, **kwargs):
+        job_kind = str(kwargs.pop("_job_kind", "project") or "project")
+        job_group_id = kwargs.pop("_job_group_id", None)
+        if job_group_id is not None:
+            job_group_id = str(job_group_id).strip() or None
         job_id = uuid4().hex
-        ticket = dict(project_id=project, job_id=job_id, status="queued")
+        ticket = dict(project_id=project, job_id=job_id, status="queued", job_kind=job_kind)
+        if job_group_id:
+            ticket["group_id"] = job_group_id
         with self.lock:
             active = [j for j in self.jobs.values() if j["status"] in ("queued", "running")]
-            if any(j["project_id"] == project for j in active):
+            same_project = [j for j in active if j["project_id"] == project]
+            if job_kind == "group" and job_group_id:
+                busy = any(
+                    j.get("job_kind", "project") != "group"
+                    or not j.get("group_id")
+                    or j.get("group_id") == job_group_id
+                    for j in same_project
+                )
+            else:
+                busy = bool(same_project)
+            if busy:
                 return 409, {"error_code": "ERR_AUTORUN_BUSY"}
             if len(active) >= 8:
                 return 429, {"error_code": "ERR_AUTORUN_CAPACITY"}
@@ -37,8 +53,12 @@ class AutorunJobs:
             try:
                 result = run(project, **kwargs)
                 errors = result.get("errors")
+                is_wave = isinstance(result, dict) and "wave_groups" in result
                 if errors:
                     code = errors[0].get("error_code") or "ERR_AUTORUN_FAILED"
+                elif is_wave and (result.get("delivered_groups") or result.get("pending_review_groups")):
+                    update("succeeded", result=result)
+                    return
                 elif not result.get("steps"):
                     code = "ERR_AUTORUN_NOOP"
                 elif not result.get("delivered"):

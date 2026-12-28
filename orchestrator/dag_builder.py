@@ -6,13 +6,126 @@ from se_contracts.release_plan import (
 )
 
 from collections import deque
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from .schemas import HandoffBundle, OrchestratorError, TaskGraph, TaskKind, TaskRecord
 from .tech_bootstrap import get_scenario_dir, get_task_writable_paths
 
 TECH_TASK_ID = "TECH-001"
 FINAL_TASK_ID = "QA-FINAL"
+
+_ANCHOR_ART_PREFIXES = ("SHARED/ART/", "ART/COMMON/", "SHARED/CHAR/")
+_GENERIC_ART_STEM_TOKENS = frozenset({
+    "art", "shared", "common", "base", "set", "ui", "char", "asset", "assets",
+    "main", "default", "style", "kit", "pack", "icon", "icons", "v1", "v2",
+})
+
+
+def _normalize_tree_segments(tree_path: Optional[str]) -> List[str]:
+    if not tree_path:
+        return []
+    raw = str(tree_path).strip().replace("\\", "/").strip("/")
+    return [seg.strip().upper() for seg in raw.split("/") if seg.strip()]
+
+
+def tree_lca_distance(path_a: Optional[str], path_b: Optional[str]) -> int:
+    """Compute tree distance between two `/`-delimited `tree_path` strings via LCA.
+
+    - Identical leaf (`WORLD/REG-MILL/SCN-FLOOR` vs itself) -> ``0``
+    - Sibling leaves (`.../SCN-FLOOR` vs `.../SCN-ROOF`) -> ``2``
+    - Unrelated subtrees -> ``(len_a - lca) + (len_b - lca)``
+    - Missing either path -> ``99`` (do not falsely couple unknown paths)
+    """
+    segs_a = _normalize_tree_segments(path_a)
+    segs_b = _normalize_tree_segments(path_b)
+    if not segs_a or not segs_b:
+        return 99
+    lca = 0
+    limit = min(len(segs_a), len(segs_b))
+    while lca < limit and segs_a[lca] == segs_b[lca]:
+        lca += 1
+    return (len(segs_a) - lca) + (len(segs_b) - lca)
+
+
+def build_deliverable_tree_paths(bundle: HandoffBundle) -> Dict[str, str]:
+    """Read `{req_id: tree_path}` from all 4 disciplines in a HandoffBundle."""
+    out: Dict[str, str] = {}
+    for disc in ("system", "narrative", "art", "audio"):
+        reqs = getattr(bundle, f"{disc}_requirements", None)
+        if reqs is None:
+            continue
+        for d in getattr(reqs, "stage_deliverables", []) or []:
+            rid = str(getattr(d, "req_id", "") or "").strip()
+            tp = str(getattr(d, "tree_path", "") or "").strip()
+            if rid and tp:
+                out[rid] = tp.replace("\\", "/").strip("/")
+    return out
+
+
+def _art_stem_tokens(text: Optional[str]) -> set[str]:
+    if not text:
+        return set()
+    tokens = {
+        tok
+        for tok in re.split(r"[^a-z0-9]+", str(text).lower())
+        if len(tok) >= 3 and tok not in _GENERIC_ART_STEM_TOKENS and not tok.isdigit()
+    }
+    return tokens
+
+
+def apply_art_anchor_dependencies(
+    tasks: List[TaskRecord],
+    bundle: HandoffBundle,
+) -> List[Tuple[str, str]]:
+    """Wire shared style/character anchor ART tasks before matching downstream ART tasks.
+
+    An ART deliverable is treated as an anchor when its `tree_path` starts with
+    `SHARED/ART/`, `ART/COMMON/`, or `SHARED/CHAR/`. Downstream ART tasks that share
+    the same `reuse_group` (exact case-insensitive match) or normalized non-generic
+    character/UI stem depend on that anchor, verified acyclic via `validate_dag_acyclic`.
+    """
+    art_delivs: Dict[str, Any] = {}
+    art_reqs = getattr(bundle, "art_requirements", None)
+    for d in (getattr(art_reqs, "stage_deliverables", None) or []):
+        rid = str(getattr(d, "req_id", "") or "").strip()
+        if rid:
+            art_delivs[rid] = d
+
+    art_tasks = [t for t in tasks if t.kind == TaskKind.ART and t.req_id in art_delivs]
+    anchors: List[Tuple[TaskRecord, Any, str]] = []
+    for t in art_tasks:
+        d = art_delivs[t.req_id]
+        tp = str(getattr(d, "tree_path", "") or "").strip().replace("\\", "/").lstrip("/")
+        if tp and tp.upper().startswith(_ANCHOR_ART_PREFIXES):
+            anchors.append((t, d, tp))
+
+    added: List[Tuple[str, str]] = []
+    for anchor_t, anchor_d, anchor_tp in anchors:
+        anchor_rg = str(getattr(anchor_d, "reuse_group", "") or "").strip().lower()
+        leaf_seg = anchor_tp.rsplit("/", 1)[-1]
+        anchor_stems = _art_stem_tokens(leaf_seg) | _art_stem_tokens(anchor_d.req_id)
+        for t in art_tasks:
+            if t.task_id == anchor_t.task_id or anchor_t.task_id in t.depends_on:
+                continue
+            d = art_delivs[t.req_id]
+            d_tp = str(getattr(d, "tree_path", "") or "").strip().replace("\\", "/").lstrip("/")
+            if d_tp.upper().startswith(_ANCHOR_ART_PREFIXES):
+                continue
+            d_rg = str(getattr(d, "reuse_group", "") or "").strip().lower()
+            matched = bool(anchor_rg and d_rg and anchor_rg == d_rg)
+            if not matched and anchor_stems and anchor_tp.upper().startswith(("SHARED/CHAR/", "SHARED/ART/")):
+                d_tokens = _art_stem_tokens(d_tp) | _art_stem_tokens(d_rg)
+                matched = bool(anchor_stems & d_tokens)
+            if not matched:
+                continue
+            t.depends_on.append(anchor_t.task_id)
+            try:
+                validate_dag_acyclic(tasks)
+                added.append((anchor_t.task_id, t.task_id))
+            except OrchestratorError:
+                t.depends_on.pop()
+    return added
 
 
 def resolve_engine_plugin_id(engine_plugin_id: Optional[str] = None) -> Optional[str]:
@@ -219,6 +332,9 @@ def build_task_graph(
             ),
         )
     )
+
+    # 树距离/锚点依赖：共享美术/角色锚点前置下游匹配 ART 任务（保持无环）
+    apply_art_anchor_dependencies(tasks, bundle)
 
     # Kahn 环检测与规范化边表
     validate_dag_acyclic(tasks)
